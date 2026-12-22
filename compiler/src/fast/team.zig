@@ -1,8 +1,8 @@
 //! Spread one crate's items over the cores. Each lane owns its memory and its
 //! query stack; lanes meet only in the database, which any lane may ask.
 const std = @import("std");
-const WorkPool = @import("../fast/work_pool.zig").WorkPool;
-const WorkerCtx = @import("../fast/work_pool.zig").WorkerCtx;
+const WorkPool = @import("work_pool.zig").WorkPool;
+const WorkerCtx = @import("work_pool.zig").WorkerCtx;
 
 pub const Team = struct {
     /// Null inside a job of the pool, which cannot dispatch again.

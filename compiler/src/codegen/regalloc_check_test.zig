@@ -278,3 +278,28 @@ test "an incoming argument area survives a realigned stack on x86-64" {
         out.deinit(a);
     }
 }
+
+test "two equal constants from earlier blocks keep a register each" {
+    const a = testing.allocator;
+    var m = ssa.Module{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "twins", &.{}, .u64);
+    defer b.deinit();
+    var at: [3]u32 = undefined;
+    for (&at) |*x| x.* = try b.createBlock();
+    var eight: [2]u32 = undefined;
+    for (&eight, 0..) |*x, i| {
+        b.switchToBlock(at[i]);
+        x.* = try b.constU64(8);
+        try b.jump(at[i + 1]);
+        try b.sealBlock(at[i]);
+    }
+    b.switchToBlock(at[2]);
+    try b.sealBlock(at[2]);
+    try b.ret(try b.add(eight[0], eight[1]));
+    _ = try m.addFunction(a, try b.finish());
+    for ([_]x86.CodegenMode{ .native, .native_win64 }) |mode| {
+        var out = try x86.compileModule(a, &m, mode);
+        out.deinit(a);
+    }
+}

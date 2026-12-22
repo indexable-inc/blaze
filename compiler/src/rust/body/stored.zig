@@ -101,8 +101,13 @@ const Room = struct {
     }
 };
 
-/// Frees what the worker's checks used. Results stay.
+/// Frees what the worker's checks and the constants in its types used. Results stay.
 pub fn release(q: *Worker) void {
+    if (q.evaluator_scratch) |arena| {
+        arena.deinit();
+        q.evaluator_scratch = null;
+        q.evaluator = null;
+    }
     const room: *Room = @ptrCast(@alignCast(q.checker orelse return));
     std.debug.assert(room.depth == 0);
     room.arena.deinit();
@@ -277,7 +282,7 @@ pub fn closures(q: *Worker, owner: Def) query.Error![]const Closure {
         const args = try q.a.alloc(ty.Arg, cl.captures.len);
         defer q.a.free(args);
         for (cl.captures, args) |cap, *arg| arg.* = .of(.ty, cap.ty);
-        slot.* = .{ .def = cl.def, .value = .{ .kind = cl.kind, .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .has_self = false }, .captures = try q.db.types.list(args) } };
+        slot.* = .{ .def = cl.def, .value = .{ .kind = cl.kind, .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .bound = cl.signature.bound, .has_self = false }, .captures = try q.db.types.list(args) } };
     }
     std.mem.sortUnstable(Closure, out, {}, Closure.before);
     return out;

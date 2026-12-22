@@ -11,7 +11,8 @@ const ladder = @import("mod.zig");
 const ledger = @import("ledger.zig");
 const names = @import("names.zig");
 const bodies = @import("bodies.zig");
-const Library = @import("library.zig").Library;
+const sources = @import("../project/files.zig");
+const Library = @import("../project/library.zig").Library;
 const Edition = rust.ids.Edition;
 const State = rust.state.State;
 const now = @import("../accel/platform.zig").now;
@@ -95,32 +96,6 @@ fn judge(want: Want, all: []const Want, faults: []const Fault) struct { verdict:
     if (elsewhere) |f| return .{ .verdict = .line, .because = f };
     if (foreign) |f| return .{ .verdict = .other, .because = f };
     return .{ .verdict = if (refused) .missed else .accepted, .because = null };
-}
-
-/// Item queries write rustc's code in the reason.
-fn numbered(a: A, reason: S) ![]const u16 {
-    if (reason.len < 5 or reason[0] != 'E' or (reason.len > 5 and std.ascii.isAlphanumeric(reason[5]))) return &.{};
-    const n = std.fmt.parseUnsigned(u16, reason[1..5], 10) catch return &.{};
-    return a.dupe(u16, &.{n});
-}
-
-fn nameCodes(code: rust.defs.Code) []const u16 {
-    return switch (code) {
-        .syntax, .unresolved_macro, .no_rule_matched, .recursion_limit, .invalid_attribute, .compile_error, .gap => &.{},
-        .unresolved_import => &.{ 432, 433, 463 },
-        .unresolved_path => &.{ 261, 405, 408, 411, 412, 416, 423, 424, 425, 426, 433, 531, 532, 573, 574, 576 },
-        .ambiguous => &.{659},
-        .private => &.{ 603, 616, 624, 364, 365 },
-        .duplicate => &.{ 428, 403, 415, 416, 252, 254, 255, 260 },
-        .missing_file => &.{583},
-    };
-}
-
-fn flowCodes(a: A, code: @FieldType(rust.flow.Fault, "code")) ![]const u16 {
-    return switch (code) {
-        .lifetime => &.{ lifetime, 521, 621, 700, 310, 309 },
-        else => a.dupe(u16, &.{@backingInt(code)}),
-    };
 }
 
 fn parseLine(text: S, file: S) ?u32 {
@@ -294,8 +269,6 @@ const Checker = struct {
     a: A,
     out: std.ArrayList(Fault) = .empty,
     root: ?*const rust.names.Crate = null,
-    /// An item or a body stopped at something that was refused before.
-    cut: bool = false,
 
     fn put(c: *Checker, state: State, codes: []const u16, reason: S, at: ?rust.defs.Place, token: ?u32) !void {
         var line: u32 = 0;
@@ -314,106 +287,27 @@ const Checker = struct {
     /// Every fault of one program. Later stages do not run over names that did not resolve.
     fn check(c: *Checker, library: *const Library, case: Case) !void {
         const a = c.a;
-        var front = try rust.session.Session.init(a, library.front.crates.items);
-        front.base = library.db;
+        var front = try library.program(a);
         const root = front.add(.{
             .symbols = front.symbols,
             .id = @fromBackingInt(@as(u32, @intCast(front.crates.items.len))),
             .name = "case",
             .file = case.file,
-            .read = names.Reader.read,
+            .read = sources.Reader.read,
             .edition = case.edition,
             .libraries = library.front.crates.items,
             .cfg = .{ .flags = case.cfgs },
         }) catch |err| return c.failed(err, null);
         c.root = root;
-        for (root.faults()) |f| try c.put(f.code.state(), nameCodes(f.code), if (f.text.len != 0) f.text else @tagName(f.code), f.place, @backingInt(f.token));
-        if (c.out.items.len != 0) return;
         var db = front.queries(1) catch |err| return c.failed(err, null);
-        var q = db.worker(a, 0);
-        q.current = root.options.id;
-        q.query_scratch = a;
-        q.buildIndex() catch |err| try c.query(err, null);
-        const local = try a.create(rust.ty.Types.Local);
-        try local.init(a);
-        const ts: rust.ty.Types = .{ .global = db.types.global, .local = local };
-        var cache: rust.flow.Cache = .{};
-        const kinds = root.rows.items(.kind);
-        for (0..kinds.len) |i| {
-            const d = try rust.ids.Def.init(root.options.id, @intCast(i));
-            q.answer(d) catch |err| {
-                try c.query(err, root.row(d).place);
-                continue;
-            };
-            if (db.indexed) inline for (.{ rust.items.check.orphan, rust.items.check.coherence, rust.items.check.wellFormed }) |pass| {
-                pass(&q, d) catch |err| try c.query(err, root.row(d).place);
-            };
+        const report = rust.check.program(a, a, &db, &.{.{ .crate = root }}, .{}) catch |err| return c.failed(err, null);
+        for (report.faults) |f| {
+            if (f.cause == .cut) continue;
+            const own = if (f.at) |at| at.crate == root else false;
+            try c.put(f.state, f.codes, f.reason, if (own) f.at.?.place else null, if (own) f.at.?.token else null);
         }
-        for (kinds, 0..) |kind, i| {
-            const d = try rust.ids.Def.init(root.options.id, @intCast(i));
-            if (!hasBody(root, d, kind)) continue;
-            c.body(ts, &q, &cache, d, kind) catch |err| try c.query(err, root.row(d).place);
-        }
-        for (q.faults.items) |f| {
-            const own = f.def.crate == @backingInt(root.options.id);
-            try c.put(f.state, try numbered(a, f.reason), f.reason, if (own) root.row(f.def).place else null, null);
-        }
-        // Without a reason here it lies in the library, and what was not checked is not accepted.
-        if (c.cut and c.out.items.len == 0) try c.put(.gap, &.{}, "uses a refused item", null, null);
-    }
-
-    /// A reported query left its reason with the worker.
-    fn query(c: *Checker, err: anyerror, at: ?rust.defs.Place) !void {
-        if (err == error.Reported or err == error.Cycle) {
-            c.cut = true;
-            return;
-        }
-        try c.failed(err, at);
-    }
-
-    fn hasBody(root: *const rust.names.Crate, d: rust.ids.Def, kind: rust.defs.Kind) bool {
-        const p = root.row(d).place;
-        return switch (kind) {
-            .fn_, .assoc_fn, .const_, .assoc_const, .static => switch (root.ast(p.buffer).get(p.node)) {
-                .item_fn => |x| x.body != .none,
-                inline .item_const, .item_static => |x| x.value != .none,
-                else => false,
-            },
-            .anon_const => root.row(root.row(d).parent).kind == .field,
-            .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .use, .extern_crate, .macro, .global_asm, .foreign_mod, .foreign_type, .closure => false,
-        };
-    }
-
-    fn body(c: *Checker, ts: rust.ty.Types, q: *rust.session.Database.Worker, cache: *rust.flow.Cache, d: rust.ids.Def, kind: rust.defs.Kind) !void {
-        const root = c.root.?;
-        const checked = switch ((try rust.body.stored.checked(q, d)).*) {
-            .body => |*x| x,
-            .fault => |f| {
-                const n = @backingInt(f.code);
-                const codes: []const u16 = switch (f.code) {
-                    .gap, .other, .member_escapes => &.{},
-                    else => try c.a.dupe(u16, &.{n}),
-                };
-                return c.put(f.code.state(), codes, @tagName(f.code), f.origin.place, @backingInt(f.origin.token));
-            },
-            .refused => |r| {
-                try r.list(q);
-                return r.err;
-            },
-        };
-        if (kind == .anon_const) return;
-        const output = switch (kind) {
-            .fn_, .assoc_fn => blk: {
-                const args = ts.items(ts.get((try q.signature(d)).sig).sig.tys);
-                break :blk args[args.len - 1].term();
-            },
-            else => try q.typeOf(d),
-        };
-        const erased = try rust.types.fold.erase(ts, output);
-        switch (try rust.flow.runWithItems(c.a, ts, q, cache, &checked.h, &checked.t, erased, root.options.edition, true)) {
-            .body => {},
-            .fault => |f| try c.put(f.code.state(), try flowCodes(c.a, f.code), @tagName(f.code), f.origin.place, @backingInt(f.origin.token)),
-        }
+        // What was not checked is not accepted. Without a reason here it lies in the library.
+        if (c.out.items.len == 0 and report.status() != 0) try c.put(.gap, &.{}, "uses a refused item", null, null);
     }
 };
 
@@ -474,7 +368,7 @@ const Lane = struct {
     }
 
     fn work(fd: c_int, library: *const Library, io: Io, base: S, cases: []const Case, first: usize, step: usize) !void {
-        _ = names.enter(.{ .io = io, .base = base });
+        _ = sources.enter(.{ .io = io, .roots = &.{base} });
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         var i = first;
         while (i < cases.len) : (i += step) {
@@ -651,7 +545,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, output: ?S, w: 
     for (roots) |root| try corpus.collect(a, io, root);
     const cases = corpus.cases.items;
     if (cases.len == 0) return error.EmptyCorpus;
-    const library = try Library.load(a, io);
+    const library = try Library.load(a, a, io, null);
     const base = cases[0].file[0 .. std.mem.indexOf(u8, cases[0].file, "tests").? + "tests".len];
     const answers = try a.alloc([]const Fault, cases.len);
     @memset(answers, &.{});

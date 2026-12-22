@@ -156,11 +156,13 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var out: Product = .{};
+    try t.expectError(error.BodyFault, single(arena.allocator(), try std.mem.concat(arena.allocator(), u8, &.{ prefix, "#[thread_local] static T:i32=9; static N:i32=T; fn leaf()->i32{ N }", entry }), null, &out));
+    try t.expectEqualStrings("thread_local_in_constant", out.fault.?);
+    out = .{};
     try t.expectError(error.GapStartRuntime, single(arena.allocator(), "fn main() {}", null, &out));
 }
 
 test "rust.mono constants and statics keep their memory from evaluation to native code" {
-    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
     const t = std.testing;
     const head =
         \\#![feature(no_core,lang_items)]
@@ -173,6 +175,8 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         \\#[lang="freeze"] unsafe auto trait Freeze {} #[lang="sync"] unsafe auto trait Sync {} #[lang="drop"] trait Drop { fn drop(&mut self); }
         \\#[lang="panic_bounds_check"] fn failed(_: usize, _: usize) -> ! { loop {} }
         \\#[lang="unsafe_cell"] struct Cell<T>{v:T}
+        \\#[lang="unsize"] trait Unsize<T: PointeeSized>: PointeeSized {} #[lang="coerce_unsized"] trait CoerceUnsized<T> {}
+        \\impl<'a, 'b: 'a, T: PointeeSized + Unsize<U>, U: PointeeSized> CoerceUnsized<&'a U> for &'b T {}
         \\struct Point { a: u8, b: i32, c: [u16; 3] } impl Copy for Point {}
         \\enum Mode { Off, Level(i32), Pair(u8, i32) } impl Copy for Mode {}
         \\const fn point(b: i32) -> Point { Point { a: 3, b, c: [4, 5, 6] } }
@@ -186,9 +190,17 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         .{ "const D: &[u8; 4] = &[7, 8, 9, 10]; const X: i32 = D[3] as i32; fn run() -> i32 { X * 100 + D[1] as i32 }", 1008 },
         .{ "const P: &Point = &Q; static Q: Point = point(44); fn run() -> i32 { P.b + P.c[0] as i32 }", 48 },
         .{ "static A: i32 = 5; static B: i32 = 6; static T: (&i32, &i32) = (&B, &A); fn run() -> i32 { *T.0 * 10 + *T.1 }", 65 },
+        .{ "trait Cs { fn n(&self) -> i32; } struct Z(i32); impl Cs for Z { fn n(&self) -> i32 { self.0 } } struct Id(&'static (dyn Cs + Sync)); const K: Z = Z(7); static M: Id = Id(&K); fn run() -> i32 { M.0.n() }", 7 },
+        // Only data names either table, one constant reads another, and an upcast reads what lies before a table.
+        .{ "trait A { fn a(&self) -> i32; } trait B { fn b(&self) -> i32; } trait Both: A + B { fn c(&self) -> i32; } struct Z(i32); impl A for Z { fn a(&self) -> i32 { self.0 } } impl B for Z { fn b(&self) -> i32 { self.0 * 2 } } impl Both for Z { fn c(&self) -> i32 { self.0 * 3 } } const K: Z = Z(7); const C: &dyn Both = &K; const D: &dyn B = C; fn run() -> i32 { let up: &dyn B = C; C.c() * 10000 + up.b() * 100 + D.b() + C.a() }", 211421 },
         .{ "static A: i32 = 5; static T: &i32 = &A; const C: &i32 = &A; fn run() -> i32 { *T * 10 + *C }", 55 },
         .{ "static A: Cell<i32> = Cell { v: 5 }; fn run() -> i32 { let p = &A.v as *const i32 as *mut i32; unsafe { *p = 9; } A.v }", 9 },
         .{ "static mut A: (i32, i32) = (5, 6); fn run() -> i32 { unsafe { A.1 = 9; A.0 * 10 + A.1 } }", 59 },
+        .{ "fn add(n: i32) -> i32 { n + 1 } static F: fn(i32) -> i32 = add; fn run() -> i32 { F(4) }", 5 },
+        .{ "fn add(n: i32) -> i32 { n + 1 } fn double(n: i32) -> i32 { n * 2 } const T: [fn(i32) -> i32; 3] = [add, double, add]; fn at(i: usize, n: i32) -> i32 { T[i](n) } fn run() -> i32 { at(0, 4) * 100 + at(1, 4) * 10 + at(2, 6) }", 587 },
+        .{ "struct Ops { n: i32, run: fn(i32) -> i32, next: Next } enum Next { None, Some(&'static Ops) } fn same<T>(x: T) -> T { x } fn double(n: i32) -> i32 { n * 2 } static A: Ops = Ops { n: 7, run: double, next: Next::Some(&B) }; static B: Ops = Ops { n: 9, run: same::<i32>, next: Next::None }; fn go(o: &Ops) -> i32 { let n = (o.run)(o.n); match o.next { Next::None => n, Next::Some(o) => n * 10 + go(o) } } fn run() -> i32 { go(&A) }", 149 },
+        .{ "enum Hook { Off, On(fn() -> i32) } fn seven() -> i32 { 7 } static mut H: Hook = Hook::Off; static G: Hook = Hook::On(seven); fn call(h: &Hook) -> i32 { match h { Hook::Off => 1, Hook::On(f) => f() } } fn run() -> i32 { unsafe { let n = call(&*(&raw const H)); H = Hook::On(seven); n * 100 + call(&*(&raw const H)) * 10 + call(&G) } }", 177 },
+        .{ "static COUNT: fn(i32) -> i32 = count; fn count(n: i32) -> i32 { match n { 0 => 3, _ => COUNT(n - 1) + 1 } } fn run() -> i32 { COUNT(4) }", 7 },
         .{ "macro_rules! fold { ($($n:literal)*) => { 0 $(+ step::<$n>() * 3 + step::<{ $n + 1 }>())* } } fn step<const N: i32>() -> i32 { N } fn run() -> i32 { fold!(1 2) }", 14 },
         .{ "struct W<const M: Mode>; impl<const M: Mode> W<M> { fn get(&self) -> i32 { read(M) } } const L: Mode = Mode::Level(16); fn run() -> i32 { W::<L>.get() * 100 + W::<{ Mode::Pair(1, 2) }>.get() }", 1603 },
     }) |case| {
@@ -198,8 +210,7 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         var out: Product = .{};
         errdefer std.debug.print("case {s} fault {?s}\n", .{ case[0], out.fault });
         try single(a, try std.mem.concat(a, u8, &.{ head, case[0] }), null, &out);
-        var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
-        var image = try @import("../../codegen/jit.zig").JitArena.load(a, &code);
+        var image = try @import("../code/native_test.zig").publish(a, &out.module);
         defer image.deinit();
         const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
         try t.expectEqual(case[1], run());

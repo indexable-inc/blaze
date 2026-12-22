@@ -25,6 +25,13 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
                     abi = q.node(parent).item_foreign_mod.abi;
                     flags.is_extern = true;
                     flags.is_unsafe = !flags.is_safe;
+                } else if (q.kind(parent) == .impl) {
+                    // Without a trait to say it, `const impl` makes each of its functions const.
+                    const block = q.node(parent).item_impl;
+                    if (block.trait == .none and block.flags.is_const) {
+                        if (f.flags.is_const) return q.fail(d, "redundant const in a const impl");
+                        flags.is_const = true;
+                    }
                 }
             }
             var result = try function(q, d, &c, flags, try convention(q, owner, flags.is_extern, abi), f.params, f.ret);

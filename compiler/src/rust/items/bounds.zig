@@ -116,6 +116,9 @@ const Set = struct {
                     const args = try paths.args(q, d, c, m.def, binding.args, m.args);
                     if (tag == .assoc_eq) {
                         if (t.tag(binding.value) == .arg_const) return q.gap(d, "associated const equality");
+                        const object = c.object;
+                        defer c.object = object;
+                        c.object = .re_static;
                         try s.add(q, .{ .is_projection = .{
                             .regions = c.regions,
                             .def = m.def,
@@ -255,7 +258,7 @@ pub fn itemBounds(q: anytype, d: Def) Error![]const ty.Pred {
         return s.preds.items;
     }
     if (q.kind(d) != .opaque_type) return q.fail(d, "expected associated or opaque type");
-    const owner = q.parent(d) orelse return q.fail(d, "opaque without parent");
+    const owner = @import("../types/query.zig").definer(q, d) orelse return q.fail(d, "opaque without parent");
     const raw = try q.typeOf(d);
     const original = q.types.items(q.types.get(raw).alias.args);
     const count = if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) (try q.signature(owner)).regions else 0;
@@ -391,10 +394,10 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
     if (out.items.len == 0) return q.fail(d, "E0224");
     // A lifetime the trait asks of every implementor wins over the enclosing type's.
     const bound = if (explicit == null) if (principal) |tr| try objectDefault(q, d, tr.def, tr.args) else null else null;
-    // The object's own binder encloses its lifetime too.
+    // The object's own binder encloses its lifetime too. A body infers what it leaves out.
     const r: Term = bound orelse if (explicit orelse c.object) |x| @import("../types/fold.zig").shift(q.types, x, 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return q.fail(d, "object lifetime binder"),
-    } else .re_static;
+    } else if (c.holes == null) .re_static else .re_erased;
     return q.types.make(.{ .dynamic = .{ .regions = regions, .preds = try q.types.list(out.items), .region = r } });
 }

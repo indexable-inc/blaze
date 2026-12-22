@@ -330,21 +330,44 @@ fn settle(s: anytype, o: hir.Origin, flag: g.Place, mark: usize, yes: g.Block, n
 }
 
 /// Goes on in the current block when the value at `p` has the parts of `v`.
-fn same(s: anytype, o: hir.Origin, p: g.Place, t: ty.Ty, v: ty.Term, no: g.Block, depth: usize) anyerror!void {
+fn same(s: anytype, o: hir.Origin, p: g.Place, declared: ty.Ty, v: ty.Term, no: g.Block, depth: usize) anyerror!void {
     if (depth >= 128) return error.GapPatternDepth;
     const k = s.ts.get(v);
+    // A field declared as `T::Inner` has the type that its value has.
+    const t = if (s.ts.tag(declared) != .alias) declared else switch (k) {
+        inline .ct_int, .ct_tree => |x| x.ty,
+        else => return error.GapConstantPatternPart,
+    };
     if (k == .ct_int) {
         const n = k.ct_int;
         const next = try s.block();
-        try Subject.scalar(s, t);
-        switch (s.ts.get(t).prim) {
+        const bits = @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96;
+        const base = s.ts.bare(t);
+        if (s.ts.tag(base) == .ptr) {
+            // A switch takes a number.
+            const mark = s.active.items.len;
+            const at = try s.temp(.usize, o);
+            try s.assign(at, .{ .cast = .{ .kind = .expose_address, .ty = .usize, .value = .{ .copy = p } } }, o);
+            const pass = try s.block();
+            const fail = try s.block();
+            try s.branch(.{ .copy = at }, .usize, bits, pass, fail, o);
+            s.start(fail);
+            try s.deaths(mark, o);
+            s.finish(.{ .goto = no }, o);
+            s.start(pass);
+            try s.end(mark, o);
+            s.finish(.{ .goto = next }, o);
+            return s.start(next);
+        }
+        try Subject.scalar(s, base);
+        switch (s.ts.get(base).prim) {
             .f16, .f32, .f64, .f128 => {
                 const mark = s.active.items.len;
                 const flag = try s.temp(.bool, o);
                 try s.assign(flag, .{ .binary = .{ .op = .eq, .lhs = .{ .copy = p }, .rhs = .{ .constant = .{ .ty = t, .value = .{ .term = v } } } } }, o);
                 try settle(s, o, flag, mark, next, no);
             },
-            else => try s.branch(.{ .copy = p }, t, @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96, next, no, o),
+            else => try s.branch(.{ .copy = p }, base, bits, next, no, o),
         }
         return s.start(next);
     }
@@ -456,8 +479,6 @@ const Fields = struct {
         for (pats) |child| {
             const n = s.h.pats[@backingInt(child)];
             if (n != .rest and !(n == .bind and n.bind.sub != .none and nested(s, child) == null)) continue;
-            // A part of an array has another type.
-            if (n == .bind and s.ts.tag(parent.t) != .slice) return error.GapBoundSliceRest;
             rest = true;
         }
         const min: u32 = @intCast(pats.len - @intFromBool(rest));
@@ -506,8 +527,8 @@ const Fields = struct {
                 };
                 if (node == .bind and node.bind.sub != .none and nested(s, p) == null) {
                     it.rest = true;
-                    const middle = try s.project(base, .{ .subslice = .{ .from = @intCast(it.pos - 1), .to = @intCast(it.pats.len - it.pos), .from_end = true } });
-                    return .{ .pat = p, .index = it.pos - 1, .subject = .{ .t = it.parent.t, .value = .{ .move = middle } } };
+                    const step: g.Projection = .{ .subslice = .{ .from = @intCast(it.pos - 1), .to = @intCast(it.pats.len - it.pos), .from_end = true } };
+                    return .{ .pat = p, .index = it.pos - 1, .subject = .{ .t = try g.stepType(s.ts, it.parent.t, step), .value = .{ .move = try s.project(base, step) } } };
                 }
                 const offset = if (it.rest) it.pats.len - it.pos + 1 else it.pos - 1;
                 const field = try s.project(base, .{ .constant_index = .{ .offset = @intCast(offset), .min_len = seq.min, .from_end = it.rest } });
@@ -695,7 +716,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
 
 pub fn scrutinee(s: anytype, e: hir.Expr) anyerror!g.Operand {
     const i = @backingInt(e);
-    if (s.h.exprs[i] != .lit and s.t.adjust_at[i] == s.t.adjust_at[i + 1]) return Subject.view(s, s.t.expr_ty[i], try adjust.initial(s, e));
+    if ((s.h.exprs[i] != .lit or s.facts.promoted.base.contains(e)) and s.t.adjust_at[i] == s.t.adjust_at[i + 1]) return Subject.view(s, s.t.expr_ty[i], try adjust.initial(s, e));
     return s.operand(e);
 }
 

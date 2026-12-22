@@ -11,6 +11,7 @@ const T = ty.Term;
 const Worker = items.CrateDatabase.Worker;
 const Solver = solving.solve.Solver(*Worker);
 const intrinsics = @import("intrinsics.zig");
+const Interface = @import("../code/virtual.zig").Interface;
 const Symbol = struct { name: ids.Symbol, kind: enum { hook, internal, exported } };
 
 /// `def` is none when the program defines the symbol twice.
@@ -75,6 +76,37 @@ pub const Dispatch = struct {
         return .{ .name = try queue.q.symbol(try std.mem.concat(queue.scratch, u8, &.{ "__rdl_", name[start.len..] })), .kind = .internal };
     }
 
+    fn index(self: *Dispatch, queue: anytype) !void {
+        if (self.indexed) return;
+        const q = queue.q;
+        for (q.db.crates) |crate| {
+            for (crate.langItems()) |item| {
+                const parent = crate.row(item.def).parent;
+                if (parent != Def.none and crate.row(parent).kind == .foreign_mod) try self.hooks.put(queue.a, item.def, item.name);
+            }
+            for (crate.rows.items(.kind), 0..) |kind, i| {
+                if (kind != .fn_) continue;
+                const d = try Def.init(crate.options.id, @intCast(i));
+                if (q.node(d) != .item_fn or q.node(d).item_fn.body == .none) continue;
+                const found = try defined(q, d) orelse continue;
+                const weak = linkage(q, d) == .weak;
+                const slot = try self.providers.getOrPut(queue.a, found);
+                if (!slot.found_existing or (slot.value_ptr.weak and !weak)) {
+                    slot.value_ptr.* = .{ .def = d, .weak = weak };
+                } else if (!weak) slot.value_ptr.def = Def.none;
+            }
+        }
+        self.indexed = true;
+    }
+
+    /// The function that defines a runtime routine for code that names it by symbol alone.
+    pub fn routine(self: *Dispatch, queue: anytype, name: []const u8) !?Def {
+        try self.index(queue);
+        const found = self.providers.get(.{ .name = try queue.q.symbol(name), .kind = .exported }) orelse return null;
+        if (found.def == Def.none) return error.DuplicateInternalSymbol;
+        return found.def;
+    }
+
     fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
         const q = queue.q;
         const f = queue.ts.get(key).fn_def;
@@ -87,26 +119,7 @@ pub const Dispatch = struct {
             const owner = q.parent(f.def) orelse return key;
             if (q.kind(owner) != .foreign_mod or has(q, owner, "link") or has(q, f.def, "link_ordinal")) return key;
         }
-        if (!self.indexed) {
-            for (q.db.crates) |crate| {
-                for (crate.langItems()) |item| {
-                    const parent = crate.row(item.def).parent;
-                    if (parent != Def.none and crate.row(parent).kind == .foreign_mod) try self.hooks.put(queue.a, item.def, item.name);
-                }
-                for (crate.rows.items(.kind), 0..) |kind, i| {
-                    if (kind != .fn_) continue;
-                    const d = try Def.init(crate.options.id, @intCast(i));
-                    if (q.node(d) != .item_fn or q.node(d).item_fn.body == .none) continue;
-                    const found = try defined(q, d) orelse continue;
-                    const weak = linkage(q, d) == .weak;
-                    const slot = try self.providers.getOrPut(queue.a, found);
-                    if (!slot.found_existing or (slot.value_ptr.weak and !weak)) {
-                        slot.value_ptr.* = .{ .def = d, .weak = weak };
-                    } else if (!weak) slot.value_ptr.def = Def.none;
-                }
-            }
-            self.indexed = true;
-        }
+        try self.index(queue);
         const wanted: Symbol = replaceable orelse if (self.hooks.get(f.def)) |item| .{ .name = item, .kind = .hook } else .{
             .name = if (has(q, f.def, "link_name")) try q.symbol(try linkName(queue.scratch, q, f.def)) else q.name(f.def),
             .kind = if (has(q, f.def, "rustc_std_internal_symbol")) .internal else .exported,
@@ -201,7 +214,7 @@ pub const Dispatch = struct {
         return t;
     }
 
-    fn interface(self: *Dispatch, queue: anytype, object: T) anyerror![]const T {
+    fn interface(self: *Dispatch, queue: anytype, object: T) anyerror!Interface {
         const registry = &self.vtables;
         if (registry.interfaces.get(object)) |known| return known;
         const ts = queue.ts;
@@ -209,17 +222,18 @@ pub const Dispatch = struct {
         defer infer.deinit();
         infer.erased = true;
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
-        const slots = try solving.select.vtable(&solver, object);
-        defer queue.scratch.free(slots);
-        // A supertrait's own table has a reader only in an upcast, which `vtable` refuses.
+        const found = try solving.select.vtable(&solver, queue.scratch, object);
         var methods: std.ArrayList(solving.select.Instance) = .empty;
         defer methods.deinit(queue.scratch);
-        for (slots) |slot| switch (slot) {
-            .method => |m| try methods.append(queue.scratch, m),
-            // The glue of an object is a method that runs the glue of the value behind it.
-            .drop => if (queue.q.lang(.drop_glue)) |glue| try methods.append(queue.scratch, .{ .def = glue, .args = try ts.list(&.{.of(.ty, object)}) }),
-            .size, .alignment, .super_vptr => {},
-        };
+        // The glue of an object is a method that runs the glue of the value behind it.
+        if (queue.q.lang(.drop_glue)) |glue| try methods.append(queue.scratch, .{ .def = glue, .args = try ts.list(&.{.of(.ty, object)}) });
+        const shared: u32 = @intCast(methods.items.len);
+        const traits = try queue.scratch.alloc(T, found.shapes.len);
+        for (found.shapes, traits) |shape, *trait| {
+            const args = ts.items(try queue.concrete(shape.trait.args, T.no_args));
+            trait.* = try ts.make(.{ .exists_trait = .{ .trait = shape.trait.def, .args = try ts.list(args[1..]) } });
+        }
+        if (found.shapes.len != 0) for (found.shapes[found.shapes.len - 1].methods) |m| try methods.append(queue.scratch, found.methods[m]);
         if (methods.items.len == 0) return error.GapEmptyVtable;
         const keys = try queue.a.alloc(T, methods.items.len);
         for (methods.items, keys, 0..) |method, *key, i| {
@@ -235,11 +249,12 @@ pub const Dispatch = struct {
             } else signature;
             try registry.methods.put(queue.a, key.*, .{ .interface = object, .index = @intCast(i), .signature = taken, .owned = owned, .location = has(queue.q, method.def, "track_caller") });
         }
-        try registry.interfaces.put(queue.a, object, keys);
-        return keys;
+        const shape: Interface = try .arrange(queue.a, keys, shared, found.shapes, traits);
+        try registry.interfaces.put(queue.a, object, shape);
+        return shape;
     }
 
-    /// A pointer to one object becomes a pointer to another and keeps its table.
+    /// A pointer to one object becomes a pointer to another, so what both tables look like must be known.
     pub fn recast(self: *Dispatch, queue: anytype, from: T, to: T) !void {
         if (from == to) return;
         for ([_]T{ from, to }) |object| _ = try self.interface(queue, object);
@@ -253,12 +268,11 @@ pub const Dispatch = struct {
         const object = ends.to;
         if (ts.tag(object) != .dynamic) return;
         if (ts.tag(source) == .dynamic) {
-            try self.recast(queue, source, object);
-            if (!try self.vtables.covers(ts, source, object)) return error.GapObjectUpcast;
-            return;
+            return self.recast(queue, source, object);
         }
         if (self.vtables.tables.contains(.{ .interface = object, .source = source })) return;
-        const keys = try self.interface(queue, object);
+        const shape = try self.interface(queue, object);
+        const keys = shape.slots;
         const entries = try queue.a.alloc(T, keys.len);
         for (keys, entries) |key, *entry| {
             const f = ts.get(key).fn_def;
@@ -276,7 +290,7 @@ pub const Dispatch = struct {
         const info = try queue.layout.get(source);
         const module = &queue.out.module;
         try module.functions.resize(queue.a, queue.jobs.items.len);
-        try self.vtables.bind(queue.a, ts, module, &queue.ids, source, .{ .size = info.size, .alignment = info.alignment }, object, keys, entries);
+        try self.vtables.bind(queue.a, ts, module, &queue.ids, source, .{ .size = info.size, .alignment = info.alignment }, object, shape, entries);
     }
 };
 
@@ -400,12 +414,10 @@ pub const Family = struct {
             parts[child.args] = .of(.ty, try queue.represent(child.locals[0].ty, T.no_args));
             const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(parts), .flags = .{}, .abi = .empty } });
             // A scoring lane drops the parent's arena before visiting the child.
-            var body = child;
-            if (child.promoted.len != 0 or child.asms.len != 0) return error.GapClosureData;
-            inline for (.{ "locals", "blocks", "statements", "statement_origins", "operands", "projections", "targets", "annotations" }) |field| {
-                const slice = @field(child, field);
-                @field(body, field) = try a.dupe(std.meta.Elem(@TypeOf(slice)), slice);
-            }
+            if (child.asms.len != 0) return error.GapClosureData;
+            const promote = @import("../flow/build/promote.zig");
+            var body = try promote.columns(a, child);
+            body.promoted = try promote.Promotions.dupe(a, child.promoted);
             try self.items.put(a, key, .{ .body = body, .signature = sig });
         }
     }

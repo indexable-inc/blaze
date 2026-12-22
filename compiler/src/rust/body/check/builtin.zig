@@ -2,6 +2,7 @@ const std = @import("std");
 const h = @import("../hir.zig");
 const ty = @import("../../types/ty.zig");
 const T = ty.Term;
+const t = @import("../typed.zig");
 const ops = @import("ops.zig");
 const body = @import("mod.zig");
 
@@ -136,61 +137,46 @@ pub fn offset(c: anytype, e: h.Expr, x: @FieldType(h.Node, "offset_of")) anyerro
     var value = try c.written(x.ty, .{ .expr = e });
     var root = c.b.owner;
     while (c.q.parent(root)) |up| root = up;
-    for (c.b.list(x.fields)) |name| {
+    const start = c.offsets.items.len;
+    const names = c.b.list(x.fields);
+    var at: usize = 0;
+    while (at < names.len) : (at += 1) {
+        value = try @import("calls.zig").known(c, value);
+        var step: t.Offset = .{ .ty = value, .variant = 0, .field = undefined };
         switch (c.ts.get(value)) {
             .adt => |a| {
-                const fs = try body.fields(c, a.def);
-                const i = try body.fieldIndex(c, a.def, fs, name) orelse return c.fault(e, .no_field, value, .err);
-                if (!try @import("../visibility.zig").visible(c.q, fs[i], c.b.owner)) return c.fault(e, .private, value, .err);
-                value = try body.fieldType(c, fs[i], a.args);
+                const adt = try c.q.adt(a.def);
+                if (adt.kind == .enum_) {
+                    if (!@import("../../items/data.zig").hasFeature(c.q, root, "offset_of_enum")) return c.fault(e, .other, value, .err);
+                    step.variant = for (adt.variants, 0..) |v, i| {
+                        if (c.q.name(v.def) == names[at]) break @intCast(i);
+                    } else return c.fault(e, .other, value, .err);
+                    // A variant is no place of its own.
+                    at += 1;
+                    if (at == names.len) return c.fault(e, .other, value, .err);
+                }
+                const variant = adt.variants[step.variant];
+                const fs = try body.indexFields(c, variant.def, variant.fields);
+                step.field = try body.fieldIndex(c, variant.def, fs, names[at]) orelse return c.fault(e, .no_field, value, .err);
+                const f = fs[step.field];
+                if (adt.kind != .enum_ and !try @import("../visibility.zig").visible(c.q, f, c.b.owner)) return c.fault(e, .private, value, .err);
+                value = try body.fieldType(c, f, a.args);
             },
             .tuple => |tuple| {
-                const i = std.fmt.parseUnsigned(u32, c.q.text(name), 10) catch return c.fault(e, .no_field, value, .err);
+                step.field = std.fmt.parseUnsigned(u32, c.q.text(names[at]), 10) catch return c.fault(e, .no_field, value, .err);
                 const elems = c.ts.items(tuple.elems);
-                if (i >= elems.len) return c.fault(e, .no_field, value, .err);
-                value = elems[i].term();
+                if (step.field >= elems.len) return c.fault(e, .no_field, value, .err);
+                value = elems[step.field].term();
             },
             else => return error.OffsetOfBase,
         }
+        try c.offsets.append(c.a, step);
         // A slice's alignment is known, so its place is too.
         const slice = c.ts.tag(value) == .slice or value == T.prim(.str);
         if (slice and @import("../../items/data.zig").hasFeature(c.q, root, "offset_of_slice")) continue;
         const tr = c.q.lang(.sized) orelse continue;
         try c.pending.append(c.a, .{ .at = e, .pred = try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try c.ts.list(&.{.of(.ty, value)}), .polarity = .positive, .constness = .not } }) });
     }
+    c.resolution[@backingInt(e)] = .{ .offset = .{ .start = @intCast(start), .len = @intCast(c.offsets.items.len - start) } };
     return .usize;
-}
-
-// Item projection search reads where-clause indices from the owner's
-// declaration. They cannot index an expansion buffer, even for a nested
-// generic argument. Explicit qualifications do not search those clauses.
-pub fn checkBuffer(c: anytype, place: @import("../../names/defs.zig").Place, depth: u16) anyerror!void {
-    if (depth >= 256) return error.BodyTypeDepth;
-    const tree = @import("../../syntax/tree.zig");
-    const tr = &c.q.src(c.b.owner, place).tree;
-    const expanded = place.buffer != c.q.row(c.b.owner).place.buffer;
-    switch (tr.get(place.node)) {
-        .ty_macro => {
-            const out = c.q.db.crates[c.b.owner.crate].output(place) orelse return error.UnexpandedBodyType;
-            try checkBuffer(c, out, depth + 1);
-        },
-        inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ref, .ty_ptr, .ty_slice, .ty_array, .ty_tuple, .ty_union, .ty_via, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
-            if (tag == .path and expanded) {
-                if (x.qself != .none) {
-                    if (x.trait_len == 0 or x.segments.len != x.trait_len + 1) return error.ExpandedAssociatedType;
-                } else {
-                    const part = c.q.db.crates[c.b.owner.crate].path(place) orelse return error.UnresolvedExpandedType;
-                    if (part.unresolved != 0) return error.ExpandedAssociatedType;
-                }
-            }
-            inline for (comptime std.meta.fieldNames(@TypeOf(x))) |field| {
-                const child = @field(x, field);
-                if (@TypeOf(child) == tree.List) {
-                    for (tr.list(child)) |n| try checkBuffer(c, .{ .buffer = place.buffer, .node = n }, depth + 1);
-                }
-                if (@TypeOf(child) == tree.Index and child != .none) try checkBuffer(c, .{ .buffer = place.buffer, .node = child }, depth + 1);
-            }
-        },
-        else => {},
-    }
 }

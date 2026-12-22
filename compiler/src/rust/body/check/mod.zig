@@ -10,6 +10,7 @@ const calls = @import("calls.zig");
 const ops = @import("ops.zig");
 const Join = @import("join.zig").Join;
 const pattern = @import("pattern.zig").pattern;
+const scrutinee = @import("pattern.zig").scrutinee;
 const scope = @import("scope.zig");
 const comptime_check = @import("comptime.zig");
 const A = std.mem.Allocator;
@@ -42,6 +43,7 @@ fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Ed
     const m = b.pats.len;
     var table: types.infer.Table = .init(a, ts);
     table.erased = true;
+    table.home = b.owner.owner();
     return .{
         .a = a,
         .ts = ts,
@@ -59,8 +61,12 @@ fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Ed
         .pat_mode = try fill(a, t.BindingMode, m, .move),
         .pat_derefs = try fill(a, []const T, m, &.{}),
         .adjust_at = try fill(a, u32, n + 1, 0),
+        .spans = try fill(a, Span, n, .{}),
     };
 }
+
+/// The changes that checking an expression, with all below it, recorded.
+const Span = struct { from: usize = 0, to: usize = 0 };
 
 fn columns(c: anytype) anyerror!t.Typed {
     const a = c.a;
@@ -90,6 +96,7 @@ fn columns(c: anytype) anyerror!t.Typed {
         .ty_nodes = c.ty_nodes,
         .local_ty = c.local_ty,
         .resolution = c.resolution,
+        .offsets = c.offsets.items,
         .pat_resolution = c.pat_resolution,
         .pat_mode = c.pat_mode,
         .pat_derefs = c.pat_derefs,
@@ -137,7 +144,9 @@ pub fn Context(comptime Q: type) type {
         pat_mode: []t.BindingMode,
         pat_derefs: [][]const T,
         adjust_at: []u32,
+        offsets: std.ArrayList(t.Offset) = .empty,
         changes: std.ArrayList(struct { expr: E, adjustment: t.Adjust }) = .empty,
+        spans: []Span,
         annotations: std.ArrayList(t.Typed.Annotation) = .empty,
         /// Goals since the last `calls.solve`; undecided ones move to `waits`.
         pending: std.ArrayList(calls.Goal) = .empty,
@@ -145,8 +154,10 @@ pub fn Context(comptime Q: type) type {
         operators: std.ArrayList(@import("operator.zig").Use) = .empty,
         defaults: std.ArrayList(T) = .empty,
         diverging: std.ArrayList(T) = .empty,
-        /// Operand and target types of pointer casts whose pointee was `_`.
+        /// Operand and target types of pointer casts that inference has not closed.
         casts: std.ArrayList([2]T) = .empty,
+        /// Casts such as `f as _`, whose kind waits for a type that a later use gives.
+        late_casts: std.ArrayList(struct { value: E, source: T, target: T }) = .empty,
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
         failure: ?t.Fault = null,
         output: T = .err,
@@ -164,6 +175,8 @@ pub fn Context(comptime Q: type) type {
         depth: u32 = 0,
         /// Some pattern met an error union, so a match has members to narrow.
         union_patterns: bool = false,
+        /// The pattern being checked has a `ref mut` binding.
+        ref_mut: bool = false,
 
         pub const Refused = @import("../../types/infer.zig").Error || error{Reported};
         pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) Refused {
@@ -198,7 +211,7 @@ pub fn Context(comptime Q: type) type {
                 },
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
-                    c.const_context = if (s.constness == .const_) .maybe else .not;
+                    c.const_context = if (try @import("../../types/solve/builtin.zig").constBody(c.q, c.b.owner)) .maybe else .not;
                     const args = c.ts.items(c.ts.get(try types.fold.erase(c.ts, s.sig)).sig.tys);
                     if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
                     c.output = try @import("opaque.zig").output(c, args[args.len - 1].term(), s.is_async);
@@ -221,13 +234,53 @@ pub fn Context(comptime Q: type) type {
             // `&x as *const _` takes the operand's pointee unless a use chose another.
             for (c.casts.items) |pair| {
                 const to = c.ts.get(c.table.shallow(pair[1])).ptr.ty;
-                if (c.ts.tag(c.table.shallow(to)) != .infer) continue;
-                switch (c.ts.get(c.table.shallow(pair[0]))) {
-                    inline .ref, .ptr => |from| _ = try types.relate.eq(&c.table, to, from.ty),
-                    else => {},
-                }
+                const from = switch (c.ts.get(c.table.shallow(pair[0]))) {
+                    inline .ref, .ptr => |p| p.ty,
+                    else => continue,
+                };
+                // `&[] as *const [u8]` unsizes, so the elements are of one type. Two pointees
+                // that differ make another kind of cast, which writeback judges.
+                const x = c.ts.get(c.table.shallow(from));
+                const y = c.ts.get(c.table.shallow(to));
+                _ = if (x == .array and y == .slice) try types.relate.eq(&c.table, x.array.elem, y.slice.elem) else try types.relate.eq(&c.table, from, to);
             }
+            try c.lateCasts();
             try c.writeback();
+        }
+
+        /// A function's own arguments follow from the pointer that it became.
+        fn lateCasts(c: *C) anyerror!void {
+            for (c.late_casts.items) |x| {
+                const from = c.table.shallow(x.source);
+                const to = c.table.shallow(x.target);
+                if (castCoerces(c.ts.get(from), c.ts.get(to))) _ = try ops.coerce(c, x.value, from, to);
+            }
+            for (c.nested.items) |child| {
+                c.lend(child);
+                defer c.reclaim(child);
+                errdefer if (child.failure) |f| {
+                    c.failure = f;
+                };
+                try child.lateCasts();
+            }
+        }
+        /// Whether a cast between these types is a coercion, which can still teach a variable.
+        fn castCoerces(from: ty.Kind, to: ty.Kind) bool {
+            return (to == .fn_ptr and (from == .fn_def or from == .closure or from == .fn_ptr)) or
+                (from == .adt and to == .adt and from.adt.def == to.adt.def);
+        }
+
+        /// An inline constant shares its parent's variables. What it owes names its own
+        /// expressions, so each body keeps its own debts.
+        fn lend(c: *C, child: *C) void {
+            const own = child.table.owed;
+            child.table = c.table;
+            child.table.owed = own;
+        }
+        fn reclaim(c: *C, child: *C) void {
+            const own = c.table.owed;
+            c.table = child.table;
+            c.table.owed = own;
         }
 
         // Inline constants have separate locals and safety scopes, but their
@@ -242,9 +295,9 @@ pub fn Context(comptime Q: type) type {
             child.const_context = .const_;
             child.scopes = .{ .now = c.scopes.now, .chosen = c.scopes.chosen };
             child.output = expected orelse try c.fresh(.general);
-            child.table = c.table;
+            c.lend(child);
             child.waits.seen = c.table.journal.items.len;
-            defer c.table = child.table;
+            defer c.reclaim(child);
             errdefer if (child.failure) |f| {
                 c.failure = f;
             };
@@ -260,8 +313,8 @@ pub fn Context(comptime Q: type) type {
         fn writeback(c: *C) anyerror!void {
             try calls.solve(c, true);
             for (c.nested.items) |child| {
-                child.table = c.table;
-                defer c.table = child.table;
+                c.lend(child);
+                defer c.reclaim(child);
                 errdefer if (child.failure) |f| {
                     c.failure = f;
                 };
@@ -291,6 +344,7 @@ pub fn Context(comptime Q: type) type {
                 if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
                     try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
+            try c.sizes();
             for (c.changes.items) |*ch| ch.adjustment.target = try c.finish(ch.adjustment.target);
             for (c.pat_derefs) |ds| for (@constCast(ds)) |*v| {
                 v.* = try c.finish(v.*);
@@ -300,6 +354,7 @@ pub fn Context(comptime Q: type) type {
                 .const_param => |*v| v.* = try c.finish(v.*),
                 else => {},
             };
+            for (c.offsets.items) |*x| x.ty = try c.finish(x.ty);
             for (c.annotations.items) |*ann| {
                 ann.ty = try c.table.resolve(ann.ty);
                 if (ann.ty.isLocal()) return error.UnresolvedAnnotation;
@@ -310,6 +365,9 @@ pub fn Context(comptime Q: type) type {
                 cl.return_ty = try c.finish(cl.return_ty);
                 cl.yield_ty = try c.finish(cl.yield_ty);
                 cl.signature.sig = try c.finish(cl.signature.sig);
+                // What inference or an annotation made different is not what the bound says.
+                const named = try c.table.resolve(cl.signature.bound);
+                cl.signature.bound = if (try @import("../../types/fold.zig").erase(c.ts, named) == c.ts.get(cl.signature.sig).sig.tys) named else .no_args;
                 for (@constCast(cl.captures)) |*cap| {
                     cap.ty = try c.finish(cap.ty);
                     for (@constCast(cap.path)) |*step| if (step.* == .field) {
@@ -320,10 +378,39 @@ pub fn Context(comptime Q: type) type {
             try ops.validate(c);
             try comptime_check.contained(c);
         }
+        /// A binding holds its value, so its type has a known size.
+        fn sizes(c: *C) !void {
+            const sized = c.q.lang(.sized) orelse return;
+            var proven: std.AutoHashMapUnmanaged(T, void) = .empty;
+            var s = types.solve.Solver(Q).init(c.q, &c.table, c.cache, try calls.environment(c));
+            for (c.b.locals, c.local_ty) |local, v| {
+                // `items/wf.zig` checks a function's, by `unsized_fn_params`. Nothing checks a closure's yet.
+                if (local.kind == .param or local.kind == .self) continue;
+                switch (c.ts.get(v)) {
+                    .prim => |p| if (p != .str) continue,
+                    .ref, .ptr, .array, .fn_ptr, .fn_def, .closure, .arbitrary_int => continue,
+                    else => {},
+                }
+                if ((try proven.getOrPut(c.a, v)).found_existing) continue;
+                const goal = try s.traitGoal(sized, try c.ts.list(&.{.of(.ty, v)}));
+                const result = try s.prove(goal);
+                switch (result.status) {
+                    .yes => {},
+                    .no => return c.report(local.origin, .unsatisfied_bound, goal, result.failed orelse .err),
+                    .ambiguous => return error.GapBindingSize,
+                    .overflow => return error.ObligationOverflow,
+                }
+            }
+        }
         pub fn written(c: *C, id: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !T {
             const raw = try c.lowered(id);
+            const v = c.ty_nodes[@backingInt(id)];
             if (c.ts.tag(raw) != .infer) try c.annotate(raw, on);
-            return c.ty_nodes[@backingInt(id)];
+            // `<i32 as O>::X` names no lifetime, but its value can.
+            const f = c.ts.flags(raw);
+            const typed = on == .pat or on == .expr and c.b.exprs[@backingInt(on.expr)] == .cast;
+            if (typed and f.has_alias and !f.has_region and c.ts.flags(v).has_hidden) try c.annotations.append(c.a, .{ .ty = raw, .on = on });
+            return v;
         }
         /// Keeps the lifetimes that the source gives, which types erase.
         pub fn annotate(c: *C, raw: T, on: @FieldType(t.Typed.Annotation, "on")) !void {
@@ -347,7 +434,6 @@ pub fn Context(comptime Q: type) type {
                 return c.ty_nodes[i];
             }
             var context: @import("../../items/context.zig").Context = .{ .output = .re_erased, .holes = &c.table };
-            try @import("builtin.zig").checkBuffer(c, place, 0);
             const saved = .{ c.q.expansion, c.q.types };
             defer c.q.expansion, c.q.types = saved;
             // A type with `_` in it lives in the body's interner.
@@ -377,7 +463,9 @@ pub fn Context(comptime Q: type) type {
                 } else null,
                 else => expected,
             };
+            c.spans[@backingInt(e)].from = c.changes.items.len;
             var value = c.table.shallow(try c.infer(e, hint));
+            c.spans[@backingInt(e)].to = c.changes.items.len;
             // A declared type, such as a constant's, can name a projection.
             if (c.ts.tag(value) == .alias) value = try calls.known(c, value);
             c.expr_ty[@backingInt(e)] = value;
@@ -410,10 +498,9 @@ pub fn Context(comptime Q: type) type {
                     const target = try c.written(x.ty, .{ .expr = e });
                     const left = c.ts.get(c.table.shallow(source));
                     const right = c.ts.get(c.table.shallow(target));
-                    if (right == .ptr and c.ts.tag(c.table.shallow(right.ptr.ty)) == .infer) try c.casts.append(c.a, .{ source, target });
-                    if ((right == .fn_ptr and (left == .fn_def or left == .closure or left == .fn_ptr)) or
-                        (left == .adt and right == .adt and left.adt.def == right.adt.def))
-                        return ops.coerce(c, x.value, source, target);
+                    if (right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer)) try c.casts.append(c.a, .{ source, target });
+                    if (castCoerces(left, right)) return ops.coerce(c, x.value, source, target);
+                    if (left == .infer or right == .infer) try c.late_casts.append(c.a, .{ .value = x.value, .source = source, .target = target });
                     return target;
                 },
                 .block => |x| {
@@ -428,7 +515,7 @@ pub fn Context(comptime Q: type) type {
                             const hint = if (l.ty.unwrap()) |id| try c.written(id, .{ .pat = l.pat }) else null;
                             const value = if (l.init.unwrap()) |init| try c.expr(init, hint) else hint orelse try c.fresh(.general);
                             if (l.else_.unwrap()) |alt| _ = try c.expr(alt, .never);
-                            try pattern(c, l.pat, value, .move);
+                            if (l.init.unwrap()) |init| try scrutinee(c, l.pat, init, value) else try pattern(c, l.pat, value, .move);
                             if (c.lambda.scope) |closure| if (l.init.unwrap()) |init| {
                                 try closure.patterns.put(c.a, init, try c.a.dupe(h.Pat, &.{l.pat}));
                             };
@@ -468,7 +555,7 @@ pub fn Context(comptime Q: type) type {
                     return .unit;
                 },
                 .let_ => |x| {
-                    try pattern(c, x.pat, try c.expr(x.value, null), .move);
+                    try scrutinee(c, x.pat, x.value, try c.expr(x.value, null));
                     if (c.lambda.scope) |closure| try closure.patterns.put(c.a, x.value, try c.a.dupe(h.Pat, &.{x.pat}));
                     return .bool;
                 },
@@ -478,7 +565,7 @@ pub fn Context(comptime Q: type) type {
                     const arms = c.b.list(x.arms);
                     var covered: @import("../unions.zig").Covered = .{};
                     for (arms) |arm| {
-                        try pattern(c, arm.pat, v, .move);
+                        try scrutinee(c, arm.pat, x.value, v);
                         if (c.union_patterns) try covered.arm(c, arm);
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
                         const value = try c.expr(arm.body, expected);

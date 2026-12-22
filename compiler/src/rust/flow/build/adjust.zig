@@ -16,7 +16,13 @@ pub fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
         .unary => |v| if (v.op == .deref) return s.rawPlace(e),
         else => {},
     }
-    const temp = try s.temp(s.t.expr_ty[i], s.h.expr_origins[i]);
+    if (try s.promotions.place(s, e)) |p| return p;
+    const o = s.h.expr_origins[i];
+    const temp = if (s.facts.lasting.contains(e)) blk: {
+        const l = try s.local(s.t.expr_ty[i], true, .empty, o);
+        try s.emit(.{ .storage_live = l }, o);
+        break :blk g.Place.of(l);
+    } else try s.temp(s.t.expr_ty[i], o);
     try s.rawValue(e, temp);
     return temp;
 }
@@ -24,11 +30,24 @@ pub fn static(s: anytype, e: h.Expr) ?@import("../../ids.zig").Def {
     const r = s.t.resolution[@backingInt(e)];
     return if (r == .item and s.facts.statics.contains(r.item.def)) r.item.def else null;
 }
+/// A static whose address is one constant. Each thread has its own copy of the others.
+pub fn shared(s: anytype, e: h.Expr) ?@import("../../ids.zig").Def {
+    const def = static(s, e) orelse return null;
+    return if (s.facts.statics.get(def).?.thread) null else def;
+}
 pub fn address(s: anytype, e: h.Expr) anyerror!g.Place {
     const i = @backingInt(e);
     const o = s.h.expr_origins[i];
     const def = static(s, e) orelse return error.GapItemPlace;
-    const ptr = try s.ts.make(.{ .ptr = .{ .ty = s.t.expr_ty[i], .mutability = s.facts.statics.get(def).? } });
+    const info = s.facts.statics.get(def).?;
+    if (info.thread) {
+        // A reference, also to a `static mut`: borrows through a raw pointer could outlive the thread.
+        const ref = try s.ts.make(.{ .ref = .{ .region = .re_erased, .ty = s.t.expr_ty[i], .mutability = info.mutability } });
+        const tmp = try s.temp(ref, o);
+        try s.assign(tmp, .{ .thread_local = def }, o);
+        return s.project(tmp, .deref);
+    }
+    const ptr = try s.ts.make(.{ .ptr = .{ .ty = s.t.expr_ty[i], .mutability = info.mutability } });
     const tmp = try s.temp(ptr, o);
     try s.assign(tmp, .{ .use = .{ .constant = .{ .ty = ptr, .value = .{ .static = def } } } }, o);
     return s.project(tmp, .deref);
@@ -189,10 +208,10 @@ pub fn initializer(s: anytype, pat: h.Pat, e: h.Expr, mark: *usize) anyerror!g.O
         if (s.active.items.len > mark.* and s.active.items[mark.*] == p.local) mark.* += 1;
         return s.read(s.result(e), p);
     }
-    if (s.h.pats[j] != .bind) return @import("pattern.zig").scrutinee(s, e);
+    if (s.h.pats[j] != .bind or s.h.pats[j].bind.sub != .none) return @import("pattern.zig").scrutinee(s, e);
     if (s.h.exprs[i] == .borrow) {
         const b = s.h.exprs[i].borrow;
-        if (static(s, b.value) == null and !Promotions.eligible(s, b)) {
+        if (shared(s, b.value) == null and @import("promote.zig").Promotions.eligible(s, b) == null) {
             const p = try borrowed(s, b.value);
             if (s.active.items.len > mark.* and s.active.items[mark.*] == p.local) mark.* += 1;
             const o = s.h.expr_origins[i];
@@ -271,7 +290,7 @@ pub const Annotations = struct {
 
     pub fn collect(self: *Annotations, s: anytype) !void {
         for (s.t.annotations) |ann| {
-            if (!s.ts.flags(ann.ty).has_region or unconstrained(s, ann)) continue;
+            if (unconstrained(s, ann)) continue;
             switch (ann.on) {
                 .pat => |p| {
                     if (s.h.pats[@backingInt(p)] != .bind or s.t.pat_mode[@backingInt(p)] != .move) return error.GapPatternAnnotation;
@@ -316,72 +335,5 @@ pub const Annotations = struct {
         if (s.h.exprs[i] != .path or s.t.resolution[i] != .item) return false;
         const ctor = s.facts.constructors.get(s.t.resolution[i].item.def) orelse return false;
         return ctor.count == 0 and ctor.bare;
-    }
-};
-
-// The borrowed local belongs to the promoted allocation. Ending its storage
-// on return would invalidate the address stored in the enclosing graph.
-pub const Promotions = struct {
-    const std = @import("std");
-    entries: std.ArrayList(*g.Body) = .empty,
-
-    fn eligible(s: anytype, b: anytype) bool {
-        if (s.facts.promoted.contains(b.value)) return true;
-        if (b.raw or b.mutability == .mut) return false;
-        const i = @backingInt(b.value);
-        return s.h.exprs[i] == .lit and s.t.adjust_at[i] == s.t.adjust_at[i + 1];
-    }
-
-    fn names(v: g.Rvalue) bool {
-        return switch (v) {
-            .aggregate => |x| x.kind == .adt and x.kind.adt.written.len != 0,
-            inline .use, .repeat, .cast => |x| {
-                const op: g.Operand = if (@TypeOf(x) == g.Operand) x else x.value;
-                return op == .constant and op.constant.written.len != 0;
-            },
-            else => false,
-        };
-    }
-    pub fn emit(self: *Promotions, s: anytype, b: anytype, t: ty.Ty, d: g.Place, o: h.Origin) !bool {
-        if (!eligible(s, b)) return false;
-        const pointee = s.t.expr_ty[@backingInt(b.value)];
-        const p = g.Place.of(@fromBackingInt(1));
-        // The value names no local, so the same tables build it in a body of its own.
-        var made = std.meta.Child(@TypeOf(s)){ .facts = s.facts, .promotions = self.*, .a = s.a, .h = s.h, .t = s.t, .ts = s.ts, .overflow = s.overflow, .edition = s.edition, .annotations = s.annotations, .map = &.{}, .labels = &.{}, .depth = s.depth };
-        _ = try made.block();
-        _ = try made.local(t, true, .empty, o);
-        _ = try made.local(pointee, false, .empty, s.h.expr_origins[@backingInt(b.value)]);
-        try made.into(b.value, p);
-        if (made.blocks.items.len != 1) return error.PromotedControlFlow;
-        // Its regions are erased, so nothing would check a lifetime that the source names in it.
-        for (made.operands.items) |x| if (x == .constant and x.constant.written.len != 0) return error.GapRegionAnnotation;
-        for (made.statements.items) |x| switch (x) {
-            .assign => |v| if (names(v.value)) return error.GapRegionAnnotation,
-            .ascribe => return error.GapRegionAnnotation,
-            else => {},
-        };
-        try made.assign(.of(.ret), .{ .ref = .{ .place = p, .region = .erased, .kind = if (b.mutability == .mut) .mutable else .shared } }, o);
-        // Nothing here ends: a temporary may be what the value refers to.
-        var n: u32 = 0;
-        for (made.statements.items, made.origins.items) |x, at| if (x != .storage_live) {
-            made.statements.items[n] = x;
-            if (x == .assign and x.assign.value == .ref) made.statements.items[n].assign.value.ref.region = .erased;
-            made.origins.items[n] = at;
-            n += 1;
-        };
-        self.* = made.promotions;
-        const body = try s.a.create(g.Body);
-        body.* = .{ .phase = .lowered, .owner = s.h.owner, .args = 0, .locals = made.locals.items, .blocks = try s.a.dupe(g.BlockInfo, &.{.{ .origin = o, .statements = .{ .len = n }, .terminator = .return_ }}), .statements = made.statements.items[0..n], .statement_origins = made.origins.items[0..n], .projections = made.projections.items, .operands = made.operands.items, .targets = &.{}, .promoted = &.{}, .asms = &.{}, .annotations = &.{} };
-        const index = std.math.cast(u32, self.entries.items.len) orelse return error.TooManyPromotions;
-        try self.entries.append(s.a, body);
-        try s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = s.h.owner, .args = .no_args, .promoted = index } } } } }, o);
-        return true;
-    }
-
-    /// Every promoted body can refer to every other one of the same owner.
-    pub fn finish(self: *Promotions) ![]const *const g.Body {
-        for (self.entries.items) |body| body.promoted = self.entries.items;
-        for (self.entries.items) |body| try @import("../validate.zig").validate(body);
-        return self.entries.items;
     }
 };

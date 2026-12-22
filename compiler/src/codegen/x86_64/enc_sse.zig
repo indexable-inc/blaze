@@ -72,6 +72,8 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
             return;
         },
         .float_resize => {
+            // Halves need F16C, which the baseline lacks: the caller uses library routines.
+            if (!x.ty.isFloat() or !c.f.insts.items(.ty)[x.lhs].isFloat()) return error.UnsupportedOp;
             try b.appendSlice(a, from_rax);
             try b.appendSlice(a, if (single) "\xf2\x0f\x5a\xc0" else "\xf3\x0f\x5a\xc0");
             return b.appendSlice(a, to_bits);

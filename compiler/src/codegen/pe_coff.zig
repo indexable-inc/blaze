@@ -17,6 +17,7 @@ pub const DYNAMIC_BASE = 0x40;
 pub const NX_COMPAT = 0x100;
 pub const CNT_CODE = 0x20;
 pub const CNT_INITIALIZED_DATA = 0x40;
+pub const MEM_DISCARDABLE = 0x02000000;
 pub const MEM_READ = 0x40000000;
 pub const MEM_WRITE = 0x80000000;
 pub const MEM_EXECUTE = 0x20000000;
@@ -65,6 +66,12 @@ pub const Layout = struct {
     ilt_rva: u32,
     iat_rva: u32,
     iat_size: u32 = table_size,
+    /// In the data, before the bytes that each thread's block starts from.
+    tls_dir_rva: u32 = 0,
+    /// `.reloc`, in an image whose data holds addresses. The loader may move the image.
+    reloc_offset: u32 = 0,
+    reloc_rva: u32 = 0,
+    reloc_vsize: u32 = 0,
     size_of_image: u32,
     total_file_size: u32,
 
@@ -117,13 +124,14 @@ fn headers(b: []u8, l: Layout, entry: u32) void {
     @memcpy(b[PE_HEADER_OFFSET..][0..4], PE_SIGNATURE);
     const c = b[PE_HEADER_OFFSET + 4 ..];
     put(u16, c, 0, IMAGE_FILE_MACHINE_AMD64);
-    put(u16, c, 2, if (l.idata_vsize == 0) 2 else 3);
+    put(u16, c, 2, if (l.idata_vsize == 0) 2 else if (l.reloc_vsize == 0) 3 else 4);
     put(u16, c, 16, 240);
     put(u16, c, 18, IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_LARGE_ADDRESS_AWARE);
     const o = b[optional..];
     put(u16, o, 0, PE32PLUS_MAGIC);
     put(u32, o, 4, l.text_raw_size);
-    put(u32, o, 8, l.rdata_raw_size + l.idata_raw_size);
+    const reloc_raw = std.mem.alignForward(u32, l.reloc_vsize, FILE_ALIGNMENT);
+    put(u32, o, 8, l.rdata_raw_size + l.idata_raw_size + reloc_raw);
     put(u32, o, 16, entry);
     put(u32, o, 20, l.text_rva);
     put(u64, o, 24, DEFAULT_IMAGE_BASE);
@@ -142,11 +150,16 @@ fn headers(b: []u8, l: Layout, entry: u32) void {
     put(u32, o, 108, 16);
     put(u32, o, 120, l.import_dir_rva);
     put(u32, o, 124, l.import_dir_size);
+    put(u32, o, 152, l.reloc_rva);
+    put(u32, o, 156, l.reloc_vsize);
+    put(u32, o, 184, l.tls_dir_rva);
+    if (l.tls_dir_rva != 0) put(u32, o, 188, tls_dir_size);
     put(u32, o, 208, l.iat_rva);
     put(u32, o, 212, l.iat_size);
     section(b[sections..], ".text", l.text_vsize, l.text_rva, l.text_raw_size, l.text_offset, CNT_CODE | MEM_READ | MEM_EXECUTE);
     section(b[sections + 40 ..], ".rdata", l.rdata_vsize, l.rdata_rva, l.rdata_raw_size, l.rdata_offset, CNT_INITIALIZED_DATA | MEM_READ);
     if (l.idata_vsize != 0) section(b[sections + 80 ..], if (l.linked) ".data" else ".idata", l.idata_vsize, l.idata_rva, l.idata_raw_size, l.idata_offset, CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE);
+    if (l.reloc_vsize != 0) section(b[sections + 120 ..], ".reloc", l.reloc_vsize, l.reloc_rva, reloc_raw, l.reloc_offset, CNT_INITIALIZED_DATA | MEM_READ | MEM_DISCARDABLE);
 }
 
 fn imports(b: []u8, l: Layout) void {
@@ -193,7 +206,7 @@ pub const VerifiedPeInfo = struct {
     import_count: u32,
     wx_clean: bool,
 };
-pub const PeVerifyError = error{ InvalidLayout, InvalidEntry, InvalidHeaders, InvalidImports };
+pub const PeVerifyError = error{ InvalidLayout, InvalidEntry, InvalidHeaders, InvalidImports, InvalidRelocations, InvalidThreadLocals };
 /// Accept only the emitter's canonical profile. Read the three independent
 /// inputs at fixed offsets and compare every derived byte without ever
 /// dereferencing an untrusted section offset, directory RVA or thunk.
@@ -215,6 +228,7 @@ pub fn verifyPe32Plus(bytes: []const u8) PeVerifyError!VerifiedPeInfo {
 
 pub const Patch = @import("elf64.zig").Patch;
 pub const LinkInput = @import("elf64.zig").LinkInput;
+const DataPointer = @import("elf64.zig").DataPointer;
 pub const libraries = [_][]const u8{ dll, "ucrtbase.dll" };
 
 pub const Import = struct {
@@ -232,13 +246,56 @@ pub const Import = struct {
     }
 };
 
+const tls_dir_size = 40;
+/// The directory and the word where the loader writes the image's index.
+const tls_size = tls_dir_size + 8;
+/// The loader gets a block's size from the range of its start bytes only, so its zeros are part of
+/// the range too: they lie after what the file holds of the data. The directory goes before the range,
+/// which moves by a multiple of its alignment.
+const Tls = struct {
+    at: u32,
+    moved: u32,
+    size: u32,
+    alignment: u32,
+
+    fn of(threads: @import("../ir/ssa/mod.zig").Threads, globals_len: usize) !?Tls {
+        if (threads.offsets.len == 0) return null;
+        _ = try threads.template(globals_len);
+        // A block without a size gets no memory.
+        return .{ .at = threads.at, .moved = std.mem.alignForward(u32, tls_size, threads.alignment), .size = @max(threads.size, 8), .alignment = threads.alignment };
+    }
+    /// The addresses in the directory: start, end, index. No callbacks.
+    fn pointers(t: Tls) [3]DataPointer {
+        const start = t.at + t.moved;
+        return .{
+            .{ .at = t.at, .target = .{ .global = start } },
+            .{ .at = t.at + 8, .target = .{ .global = start + t.size } },
+            .{ .at = t.at + 16, .target = .{ .global = t.at + tls_dir_size } },
+        };
+    }
+    fn characteristics(t: Tls) u32 {
+        return (@as(u32, @ctz(t.alignment)) + 1) << 20;
+    }
+};
+/// Write the call-free access: the thread's vector of blocks, then this image's, then the offset.
+fn threadSite(site: *[thread_site]u8, index: u32, offset: u32) void {
+    @memcpy(site, "\x65\x48\x8b\x04\x25\x58\x00\x00\x00" ++ // mov rax, gs:[0x58]
+        "\x8b\x0d\x00\x00\x00\x00" ++ // mov ecx, [rip + index]
+        "\x48\x8b\x04\xc8" ++ // mov rax, [rax + rcx * 8]
+        "\x48\x8d\x80\x00\x00\x00\x00"); // lea rax, [rax + offset]
+    put(u32, site, 11, index);
+    put(u32, site, 22, offset);
+}
+const thread_site = @import("x86_64/module.zig").thread_site;
+
 // In linked images the third section holds globals. Imports live in .rdata.
-fn linkedLayout(text: usize, rdata: usize, data: usize, directory: usize, groups: usize, thunks: usize) PeError!Layout {
+// The file holds `raw` bytes of the data, rounded up. The loader clears the rest.
+fn linkedLayout(text: usize, rdata: usize, data: usize, raw: usize, directory: usize, groups: usize, thunks: usize, relocs: usize) PeError!Layout {
     var l = try Layout.init(text, rdata);
     if (data > 0x80000000 - l.idata_rva) return error.ImageTooLarge;
     l.linked = true;
     l.idata_vsize = @intCast(data);
-    l.idata_raw_size = std.mem.alignForward(u32, l.idata_vsize, FILE_ALIGNMENT);
+    l.idata_raw_size = std.mem.alignForward(u32, @intCast(@min(raw, data)), FILE_ALIGNMENT);
     l.size_of_image = l.idata_rva + std.mem.alignForward(u32, l.idata_vsize, SECTION_ALIGNMENT);
     l.total_file_size = l.idata_offset + l.idata_raw_size;
     l.import_dir_rva = if (groups == 0) 0 else l.rdata_rva + @as(u32, @intCast(directory));
@@ -246,7 +303,37 @@ fn linkedLayout(text: usize, rdata: usize, data: usize, directory: usize, groups
     l.ilt_rva = std.mem.alignForward(u32, l.import_dir_rva + l.import_dir_size, 8);
     l.iat_size = @intCast(thunks * 8);
     l.iat_rva = l.ilt_rva + l.iat_size;
+    if (relocs != 0) {
+        if (relocs > 0x80000000 - @as(u64, l.size_of_image)) return error.ImageTooLarge;
+        // A fourth section header does not fit in the first block.
+        inline for (.{ "headers_size", "text_offset", "rdata_offset", "idata_offset", "total_file_size" }) |name| @field(l, name) += FILE_ALIGNMENT;
+        l.reloc_offset = l.total_file_size;
+        l.reloc_rva = l.size_of_image;
+        l.reloc_vsize = @intCast(relocs);
+        l.size_of_image += std.mem.alignForward(u32, l.reloc_vsize, SECTION_ALIGNMENT);
+        l.total_file_size += std.mem.alignForward(u32, l.reloc_vsize, FILE_ALIGNMENT);
+    }
     return l;
+}
+
+const DIR64 = 10 << 12;
+/// One block a page of data, each a whole number of words. Returns the size, and writes to `out` when it has one.
+fn relocations(out: ?[]u8, data_rva: u32, pointers: []const DataPointer) usize {
+    var at: usize = 0;
+    var i: usize = 0;
+    while (i < pointers.len) {
+        const page = pointers[i].at / SECTION_ALIGNMENT;
+        const first = i;
+        while (i < pointers.len and pointers[i].at / SECTION_ALIGNMENT == page) i += 1;
+        const size = std.mem.alignForward(usize, 8 + 2 * (i - first), 4);
+        if (out) |b| {
+            put(u32, b, at, data_rva + page * SECTION_ALIGNMENT);
+            put(u32, b, at + 4, @intCast(size));
+            for (pointers[first..i], 0..) |p, k| put(u16, b, at + 8 + 2 * k, @intCast(DIR64 | p.at % SECTION_ALIGNMENT));
+        }
+        at += size;
+    }
+    return at;
 }
 
 // Standard PE checksum over headers, payload and padding.
@@ -282,7 +369,35 @@ pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
     const directory = std.mem.alignForward(usize, input.rodata.len, 8);
     const thunks = input.extern_syms.len + groups;
     const size = if (groups == 0) input.rodata.len else directory + std.mem.alignForward(usize, 20 * (groups + 1), 8) + 16 * thunks + names;
-    const l = try linkedLayout(input.code.len, size, input.globals.len, directory, groups, thunks);
+    const tls = try Tls.of(input.threads, input.globals.len);
+    const moved: u32 = if (tls) |t| t.moved else 0;
+    const data_pointers = try allocator.alloc(DataPointer, input.data_pointers.len + if (tls != null) @as(usize, 3) else 0);
+    defer allocator.free(data_pointers);
+    {
+        var to: usize = 0;
+        var placed = tls == null;
+        for (input.data_pointers, 0..) |p, i| {
+            if (@as(u64, p.at) + 8 > input.globals.len or (i != 0 and p.at < @as(u64, input.data_pointers[i - 1].at) + 8)) return error.InvalidPatch;
+            const inside = if (tls) |t| p.at >= t.at else false;
+            if (inside and !placed) {
+                data_pointers[to..][0..3].* = tls.?.pointers();
+                to += 3;
+                placed = true;
+            }
+            switch (p.target) {
+                // Where each thread's bytes start is no address that the program has.
+                .global => |offset| if (offset > if (tls) |t| t.at else input.globals.len) return error.InvalidPatch,
+                .image => {},
+            }
+            data_pointers[to] = .{ .at = if (inside) p.at + moved else p.at, .target = p.target };
+            to += 1;
+        }
+        if (!placed) data_pointers[to..][0..3].* = tls.?.pointers();
+    }
+    const raw = input.globals.len + moved;
+    const extent = if (tls) |t| @as(usize, t.at) + t.moved + t.size else raw;
+    var l = try linkedLayout(input.code.len, size, extent, raw, directory, groups, thunks, relocations(null, 0, data_pointers));
+    if (tls) |t| l.tls_dir_rva = l.idata_rva + t.at;
     const slots = try allocator.alloc(u32, input.extern_syms.len);
     defer allocator.free(slots);
     const b = try allocator.alloc(u8, l.total_file_size);
@@ -291,7 +406,13 @@ pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
     headers(b, l, l.textRva(input.entry_offset));
     const text = b[l.text_offset..][0..input.code.len];
     @memcpy(text, input.code);
-    @memcpy(b[l.idata_offset..][0..input.globals.len], input.globals);
+    const data = b[l.idata_offset..][0..raw];
+    const shared = if (tls) |t| t.at else input.globals.len;
+    @memcpy(data[0..shared], input.globals[0..shared]);
+    if (tls) |t| {
+        put(u32, data, t.at + 36, t.characteristics());
+        @memcpy(data[t.at + t.moved ..], input.globals[t.at..]);
+    }
     const r = b[l.rdata_offset..][0..l.rdata_vsize];
     @memcpy(r[0..input.rodata.len], input.rodata);
     var cursor = size - names;
@@ -320,11 +441,25 @@ pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
     }
     inline for (.{ input.global_patches, input.extern_patches }, 0..) |patches, kind| {
         for (patches) |p| {
-            if (p.offset > text.len or text.len - p.offset < 4 or p.target >= (if (kind == 0) input.globals.len else slots.len)) return error.InvalidPatch;
+            if (p.offset > text.len or text.len - p.offset < 4 or p.target >= (if (kind == 0) shared else slots.len)) return error.InvalidPatch;
             const target = if (kind == 0) l.idata_rva + p.target else slots[p.target];
             put(u32, text, p.offset, target - l.textRva(p.offset + 4));
         }
     }
+    for (input.thread_patches) |p| {
+        const offset = try input.threads.offset(p.target);
+        if (p.offset > text.len or text.len - p.offset < thread_site) return error.InvalidPatch;
+        const index = l.tls_dir_rva + tls_dir_size;
+        threadSite(text[p.offset..][0..thread_site], index - l.textRva(p.offset + 15), offset);
+    }
+    for (data_pointers) |p| {
+        const rva: u64 = switch (p.target) {
+            .image => |offset| if (offset < text.len) l.textRva(offset) else if (offset - text.len <= input.rodata.len) l.rdataRva(@intCast(offset - text.len)) else return error.InvalidPatch,
+            .global => |offset| l.idata_rva + offset,
+        };
+        put(u64, data, p.at, DEFAULT_IMAGE_BASE + rva);
+    }
+    if (l.reloc_vsize != 0) _ = relocations(b[l.reloc_offset..][0..l.reloc_vsize], l.idata_rva, data_pointers);
     put(u32, b, optional + 64, checksum(b));
     return b;
 }
@@ -340,16 +475,63 @@ fn verifyLinked(b: []const u8) PeVerifyError!VerifiedPeInfo {
     };
     const table = get(b, optional + 212);
     if (table % 8 != 0 or table > rsize or (groups == 0 and table != 0) or (groups != 0 and (dir % 8 != 0 or dir > rsize))) return error.InvalidImports;
-    const l = linkedLayout(get(b, sections + 8), rsize, get(b, sections + 88), dir, groups, table / 8) catch return error.InvalidLayout;
+    const relocs = get(b, optional + 156);
+    const tls = get(b, optional + 184);
+    const extent = get(b, sections + 88);
+    var l = linkedLayout(get(b, sections + 8), rsize, extent, if (tls == 0) extent else get(b, sections + 96), dir, groups, table / 8, relocs) catch return error.InvalidLayout;
+    l.tls_dir_rva = tls;
     if (b.len != l.total_file_size) return error.InvalidLayout;
     const entry = get(b, optional + 16);
     if (entry < l.text_rva or entry >= l.text_rva + l.text_vsize) return error.InvalidEntry;
-    var expected: [FILE_ALIGNMENT]u8 = @splat(0);
+    var expected: [2 * FILE_ALIGNMENT]u8 = @splat(0);
     headers(&expected, l, entry);
     put(u32, &expected, optional + 64, checksum(b));
-    if (!std.mem.eql(u8, &expected, b[0..FILE_ALIGNMENT])) return error.InvalidHeaders;
+    if (!std.mem.eql(u8, expected[0..l.headers_size], b[0..l.headers_size])) return error.InvalidHeaders;
+    if (relocs != 0) try verifyRelocations(b, l);
+    if (tls != 0) try verifyThreads(b, l);
     if (groups != 0) try verifyTables(b[l.rdata_offset..][0..rsize], l, dir, groups);
     return .{ .image_base = DEFAULT_IMAGE_BASE, .entry_rva = entry, .text_rva = l.text_rva, .text_vsize = l.text_vsize, .rdata_rva = l.rdata_rva, .rdata_vsize = rsize, .idata_rva = l.import_dir_rva, .idata_vsize = if (groups == 0) 0 else rsize - dir, .data_rva = if (l.idata_vsize == 0) 0 else l.idata_rva, .data_vsize = l.idata_vsize, .import_dir_rva = l.import_dir_rva, .iat_rva = l.iat_rva, .iat_size = table, .import_count = table / 8 - @as(u32, @intCast(groups)), .wx_clean = true };
+}
+
+/// The directory must be the one that `Tls` describes.
+fn verifyThreads(b: []const u8, l: Layout) PeVerifyError!void {
+    const at = l.tls_dir_rva -% l.idata_rva;
+    if (l.reloc_vsize == 0 or at % 8 != 0 or at > l.idata_raw_size or l.idata_raw_size - at < tls_size) return error.InvalidThreadLocals;
+    const d = b[l.idata_offset + at ..][0..tls_size];
+    const log2 = (get(d, 36) >> 20) -% 1;
+    if (log2 < 3 or log2 > 12) return error.InvalidThreadLocals;
+    const alignment = @as(u32, 1) << @intCast(log2);
+    const moved = std.mem.alignForward(u32, tls_size, alignment);
+    if (at % alignment != 0 or l.idata_vsize - at <= moved) return error.InvalidThreadLocals;
+    const want: Tls = .{ .at = at, .moved = moved, .size = l.idata_vsize - at - moved, .alignment = alignment };
+    var expected: [tls_size]u8 = @splat(0);
+    for (want.pointers()) |p| put(u64, &expected, p.at - at, DEFAULT_IMAGE_BASE + l.idata_rva + p.target.global);
+    put(u32, &expected, 36, want.characteristics());
+    if (!std.mem.eql(u8, d, &expected)) return error.InvalidThreadLocals;
+}
+
+/// The table must be what `relocations` writes for slots that hold addresses in the image.
+fn verifyRelocations(b: []const u8, l: Layout) PeVerifyError!void {
+    const r = b[l.reloc_offset..][0..l.reloc_vsize];
+    var at: usize = 0;
+    var floor: u64 = 0;
+    while (at < r.len) {
+        if (r.len - at < 12) return error.InvalidRelocations;
+        const page = get(r, at) -% l.idata_rva;
+        const size = get(r, at + 4);
+        if (page % SECTION_ALIGNMENT != 0 or page >= l.idata_vsize or (at != 0 and page < std.mem.alignBackward(u64, floor - 8, SECTION_ALIGNMENT) + SECTION_ALIGNMENT) or
+            size < 12 or size % 4 != 0 or size > r.len - at) return error.InvalidRelocations;
+        for (0..(size - 8) / 2) |k| {
+            const entry = std.mem.readInt(u16, r[at + 8 + 2 * k ..][0..2], .little);
+            if (entry == 0 and k != 0 and 8 + 2 * (k + 1) == size) break; // padding
+            const slot = @as(u64, page) + entry % SECTION_ALIGNMENT;
+            if (entry & 0xf000 != DIR64 or slot < floor or slot + 8 > @min(l.idata_vsize, l.idata_raw_size)) return error.InvalidRelocations;
+            const address = std.mem.readInt(u64, b[@intCast(l.idata_offset + slot)..][0..8], .little);
+            if (address < DEFAULT_IMAGE_BASE + l.text_rva or address > DEFAULT_IMAGE_BASE + l.reloc_rva) return error.InvalidRelocations;
+            floor = slot + 8;
+        }
+        at += size;
+    }
 }
 
 fn verifyTables(r: []const u8, l: Layout, dir: usize, groups: usize) PeVerifyError!void {

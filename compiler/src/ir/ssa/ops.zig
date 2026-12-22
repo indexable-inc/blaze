@@ -28,12 +28,18 @@ pub const IrType = enum(u8) {
     pair_ff,
     pair_if,
     pair_fi,
+    /// Both words in the first vector register: a 128-bit float.
+    pair_quad,
+    /// The words of a 128-bit float argument, always next to each other. The low one takes
+    /// the next vector register, the high one the upper half of the same register.
+    quad_lo,
+    quad_hi,
     // AAPCS64 passes an indirect result pointer in x8 outside the GP bank.
     arm_result,
     variadic_ptr,
 
     pub fn isPair(self: IrType) bool {
-        return self == .pair64 or self == .pair_ff or self == .pair_if or self == .pair_fi;
+        return self == .pair64 or self == .pair_ff or self == .pair_if or self == .pair_fi or self == .pair_quad;
     }
 
     pub fn isInt(self: IrType) bool {
@@ -41,7 +47,7 @@ pub const IrType = enum(u8) {
     }
 
     pub fn isIntOrPtr(self: IrType) bool {
-        return self == .ptr or self == .arm_result or self == .variadic_ptr or self.isInt();
+        return self == .ptr or self == .arm_result or self == .variadic_ptr or self == .quad_lo or self == .quad_hi or self.isInt();
     }
 
     pub fn isFloat(self: IrType) bool {
@@ -60,7 +66,7 @@ pub const IrType = enum(u8) {
             .u64x1, .u64x2 => .u64,
             .f32x2, .f32x4 => .f32,
             .f64x1, .f64x2 => .f64,
-            .pair64, .pair_ff, .pair_if, .pair_fi, .arm_result, .variadic_ptr, .void, .ptr, .i1, .u8, .u16, .u32, .u64, .f32, .f64 => self,
+            .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad, .quad_lo, .quad_hi, .arm_result, .variadic_ptr, .void, .ptr, .i1, .u8, .u16, .u32, .u64, .f32, .f64 => self,
         };
     }
 
@@ -70,8 +76,8 @@ pub const IrType = enum(u8) {
             .i1, .u8 => 1,
             .u16 => 2,
             .u32, .f32 => 4,
-            .u64, .ptr, .arm_result, .variadic_ptr, .f64, .u8x8, .u16x4, .u32x2, .u64x1, .f32x2, .f64x1 => 8,
-            .u8x16, .u16x8, .u32x4, .u64x2, .f32x4, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi => 16,
+            .u64, .ptr, .arm_result, .variadic_ptr, .f64, .quad_lo, .quad_hi, .u8x8, .u16x4, .u32x2, .u64x1, .f32x2, .f64x1 => 8,
+            .u8x16, .u16x8, .u32x4, .u64x2, .f32x4, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad => 16,
         };
     }
 };
@@ -330,6 +336,8 @@ pub const Op = enum(u8) {
     reinterpret = 78,
     argument_area = 79,
     trap = 80,
+    /// lhs numbers a thread-local of the module. The address is the calling thread's copy.
+    thread_addr = 81,
 
     // Only these positions carry ValueIds. All other fields are immediates
     // or indices into separate tables (phi inputs are visited by block).
@@ -349,7 +357,7 @@ pub const Op = enum(u8) {
             .atomic_cas => .{ .operands = .triple, .kind = .effectful },
             .call, .syscall => .{ .operands = .arguments, .kind = .effectful },
             .call_indirect => .{ .operands = .indirect, .kind = .effectful },
-            .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr => .{ .operands = .none, .kind = .pure },
+            .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr, .thread_addr => .{ .operands = .none, .kind = .pure },
             .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => .{ .operands = .lhs, .kind = .pure },
             .sub, .subs_b, .udiv, .sdiv, .urem, .shl, .lsr, .asr, .fadd, .fsub, .fmul, .fdiv => .{ .operands = .pair, .kind = .binary },
             .add, .mul, .umulh, .adds_c, .bit_and, .bit_or, .bit_xor => .{ .operands = .pair, .kind = .commutative },

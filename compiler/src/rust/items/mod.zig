@@ -100,6 +100,8 @@ pub fn Database(comptime Names: type) type {
             closures: *const fn (*Worker, Def) Error![]const @import("signature.zig").Closure,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
+            /// Whether a constant's value owes no drop and no shared reference can write to it.
+            inert: *const fn (*Worker, Def) Error!bool,
         };
 
         pub const Worker = struct {
@@ -116,6 +118,8 @@ pub fn Database(comptime Names: type) type {
             projection: ?*const @import("paths.zig").Projection = null,
             /// Kept by `Above.constant` between constants.
             evaluator: ?*anyopaque = null,
+            /// Scratch of an evaluator that a type created. `body/stored.zig` frees it with `checker`.
+            evaluator_scratch: ?*std.heap.ArenaAllocator = null,
             /// Kept by `Above.checked` between bodies.
             checker: ?*anyopaque = null,
             /// Cycles met so far. A failure that met one is not final.
@@ -193,6 +197,13 @@ pub fn Database(comptime Names: type) type {
             }
             pub fn unsizedTail(q: *Q, d: Def) Error!bool {
                 return (try cache.ask(q, d, .unsizedTail, bool, @import("tail.zig").unsizedTail)).*;
+            }
+            pub fn inert(q: *Q, d: Def) Error!bool {
+                return (try cache.ask(q, d, .inert, bool, readInert)).*;
+            }
+            fn readInert(q: *Q, d: Def) Error!bool {
+                const above = q.db.above orelse return q.gap(d, "constant without its body");
+                return above.inert(q, d);
             }
             pub fn trait(q: *Q, d: Def) Error!*const query.Trait {
                 return (try cache.ask(q, d, .trait, query.Trait, @import("data.zig").trait));
@@ -280,6 +291,14 @@ pub fn Database(comptime Names: type) type {
                 std.debug.assert(q.db.indexed);
                 return q.db.index.implsOf(tr, k);
             }
+            /// A const trait keeps this method out of constants, whatever an impl does.
+            pub fn keptFromConstants(q: *Q, d: Def) bool {
+                return @import("data.zig").hasAttribute(q, d, "rustc_non_const_trait_method");
+            }
+            /// Whether the source of crate `home` can rely on the impl `d`.
+            pub fn sees(q: *Q, home: ids.Crate, d: Def) bool {
+                return if (comptime @hasDecl(Names, "sees")) q.db.crates[@backingInt(home)].sees(d.owner()) else true;
+            }
             pub fn inherentImpls(q: *Q, k: query.SelfKey) []const Def {
                 std.debug.assert(q.db.indexed);
                 return q.db.index.inherentImpls(k);
@@ -333,10 +352,7 @@ pub fn Database(comptime Names: type) type {
                     raw = cell.load(.acquire);
                 }
                 if (raw == @backingInt(ty.Term.err)) return q.fail(d, "anonymous constant expected type");
-                const result: ty.Ty = @fromBackingInt(raw);
-                if (q.row(d).const_context == .inline_body and q.types.flags(result).has_region)
-                    return q.gap(d, "inline constant erased regions");
-                return result;
+                return @fromBackingInt(raw);
             }
 
             pub fn answer(q: *Q, d: Def) Error!void {

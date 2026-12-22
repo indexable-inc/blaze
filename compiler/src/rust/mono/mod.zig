@@ -8,6 +8,7 @@ const tys = @import("../types/ty.zig");
 const types = @import("../types/mod.zig");
 const cfg = @import("../flow/graph.zig");
 const code = @import("../code/lower.zig");
+const soft = @import("../code/soft.zig");
 const hir = @import("../body/hir.zig");
 const typed_tree = @import("../body/typed.zig");
 const flows = @import("../flow/mod.zig");
@@ -130,7 +131,7 @@ const Reveal = struct {
         if (s.ts.tag(x) != .alias) return x;
         const alias = s.ts.get(x).alias;
         if (alias.kind != .opaque_) return x;
-        const owner = s.q.parent(alias.def) orelse return error.GapOpaqueDefinition;
+        const owner = @import("../types/query.zig").definer(s.q, alias.def) orelse return error.GapOpaqueDefinition;
         // The impl that `Self` selects declares its own.
         if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return error.GapTraitOpaque;
         switch (s.q.kind(owner)) {
@@ -144,7 +145,7 @@ const Reveal = struct {
 };
 
 /// What item queries ask of the parts above them.
-pub const above: DB.Above = .{ .checked = &bodies.stored.compute, .closures = &bodies.stored.closures, .constant = &constantOf };
+pub const above: DB.Above = .{ .checked = &bodies.stored.compute, .closures = &bodies.stored.closures, .constant = &constantOf, .inert = &@import("../flow/build/promote.zig").inertConstant };
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
     return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args);
@@ -185,10 +186,12 @@ pub const Queue = struct {
     locations: @import("locations.zig").Locations = .{},
     dispatch: adapters.Dispatch = .{},
     closures: adapters.Family = .{},
+    routines: soft.Routines = .{},
     /// Null while the body's borrows are being proved, which can need the value of a constant.
     checked: IdMap(Def, ?Checked) = .empty,
     pool: code.constants.Pool,
     solve_cache: types.solve.Cache = .{},
+    type_names: types.digest.Names = .{},
     records: code.records_api.Table = .empty,
     layout: layouts.Cache(*DB.Worker),
 
@@ -212,6 +215,7 @@ pub const Queue = struct {
         queue.* = .{ .layout = .{ .arena = a, .types = q.types, .items = q }, .a = a, .scratch = arena.allocator(), .arena = arena, .q = q, .out = out, .c = try q.symbol("C"), .tupled = try q.symbol("rust-call"), .ts = .{ .global = q.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
         queue.layout.normalizer = .{ .context = queue, .run = Queue.normal };
         q.evaluator = queue;
+        q.evaluator_scratch = arena;
         return queue;
     }
 
@@ -289,7 +293,7 @@ pub const Queue = struct {
         defer self.program = previous;
         self.program = &program;
         const g = try self.specialize(generic, args, depth);
-        return code.evaluator.image(self.scratch, self.ts, &g, &program.bodies, 1000000, .{ .source = .{ .context = &program, .load = Program.load }, .pool = &self.pool, .table = &self.records, .intrinsics = &self.dispatch.intrinsics }, &self.pool);
+        return code.evaluator.image(self.scratch, self.ts, &g, &program.bodies, 1000000, .{ .source = .{ .context = &program, .load = Program.load }, .pool = &self.pool, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics }, &self.pool);
     }
 
     fn evaluate(self: *Queue, key: Item) anyerror!void {
@@ -330,20 +334,23 @@ pub const Queue = struct {
     }
 
     fn bind(self: *Queue, d: Def, depth: u32) anyerror!void {
-        if (has(self.q, d, "thread_local")) return error.GapThreadLocal;
+        const thread = has(self.q, d, "thread_local");
+        if (thread and self.program != null) return error.ThreadLocalInConstant;
         if (has(self.q, d, "linkage")) return error.GapLinkage;
         const node = self.q.node(d);
         if (node != .item_static or node.item_static.value == .none) return error.GapForeignStatic;
         const mutable = node.item_static.flags.is_mut;
         if (mutable and self.program != null) return error.MutableStaticInConstant;
-        if (self.pool.statics.contains(d)) return;
+        if (self.pool.statics.contains(d) or self.pool.threads.contains(d)) return;
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = d;
         };
         if (depth >= 128) return error.ConstantDepth;
         const body = try self.graph(try .closed(self, d, T.no_args));
         const image = try self.run(body, T.no_args, depth + 1);
-        try self.pool.static(d, image, mutable or !try self.frozen(try self.represent(body.locals[0].ty, T.no_args)));
+        const t = try self.represent(body.locals[0].ty, T.no_args);
+        const writable = mutable or !try self.frozen(t);
+        if (thread) try self.pool.threadLocal(d, t, image, writable) else try self.pool.static(d, image, writable);
     }
 
     /// Whether a shared reference to a value of `t` rules out writes to it.
@@ -550,7 +557,8 @@ pub const Queue = struct {
         };
     }
 
-    /// Every operation of a constant is checked, and of a function that runs in one.
+    /// Every operation of a constant is checked, and of a function that runs in one. A closure in a constant is neither:
+    /// it only runs in the program, and flow builds it without these checks.
     fn overflows(self: *const Queue, d: Def) bool {
         return self.program != null or (self.q.kind(d) != .fn_ and self.q.kind(d) != .assoc_fn);
     }
@@ -647,6 +655,14 @@ pub const Queue = struct {
                 block.* = .{ .origin = block.origin, .statements = .{}, .terminator = .unreachable_ };
                 continue;
             }
+            switch (block.terminator) {
+                // The type alone says which function runs, so the value may come from anywhere: `twice(&g)()`.
+                inline .call, .tail_call => |*c| if (c.callee != .constant) {
+                    const item = try cfg.operandType(self.ts, body.locals, body.projections, c.callee);
+                    if (self.ts.tag(item) == .fn_def) c.callee = .{ .constant = .{ .ty = item, .value = .zero_sized } };
+                },
+                else => {},
+            }
             block.* = try self.visit(block.*, args, depth, body);
             const range = block.statements;
             for (statements[range.start..][0..range.len]) |*stmt| {
@@ -716,7 +732,43 @@ pub const Queue = struct {
             if (try intrinsics.machine(self, rule, block.terminator.call.callee.constant.ty) == null) try rewrite.call(self, i, rule);
         }
         rewrite.finish();
+        if (self.program == null) try self.softFloats(&g, depth);
         return g;
+    }
+
+    /// Code calls these routines without naming them. That is no edge for effects: arithmetic has none.
+    fn softFloats(self: *Queue, g: *const Body, depth: u32) !void {
+        const row = ssa.convention.of(ssa.convention.host orelse return);
+        var set: soft.Set = .empty;
+        for (g.blocks) |block| for (try code.range(cfg.Statement, g.statements, block.statements)) |stmt| {
+            if (stmt != .assign) continue;
+            const operand = switch (stmt.assign.value) {
+                .binary => |x| x.lhs,
+                .cast => |x| x.value,
+                else => continue,
+            };
+            try soft.needs(self.ts, row, try cfg.operandType(self.ts, g.locals, g.projections, operand), stmt.assign.value, &set);
+        };
+        var it = set.iterator();
+        while (it.next()) |routine| {
+            if (self.routines.contains(routine)) continue;
+            const name = @tagName(routine);
+            if (try self.dispatch.routine(self, name)) |def| {
+                const key = try self.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
+                try self.demand(key, depth + 1);
+                const instance = self.ids.get(key) orelse return error.GapFloatRoutine;
+                if (self.ts.get(instance.signature).sig.abi != self.c) return error.GapFloatRoutine;
+                self.routines.put(routine, instance);
+            } else {
+                // `core` comes before the crate that defines them. Its position in `foreign` is never read.
+                const half: tys.Prim = if (row.half == .routine and @import("builtin").os.tag.isDarwin()) .u16 else .f16;
+                self.routines.put(routine, .{
+                    .id = std.math.maxInt(ssa.FnId),
+                    .symbol = try self.out.module.internExternSym(self.a, name),
+                    .signature = try routine.type(self.ts, self.c, half),
+                });
+            }
+        }
     }
 
     fn fields(self: *Queue, body: Body, dest: []cfg.Operand, r: cfg.Range, args: T, depth: u32) !void {
@@ -731,8 +783,10 @@ pub const Queue = struct {
             return if (self.ts.tag(v) == .list) self.concrete(v, args) else self.represent(v, args);
         }
         if (V == cfg.Rvalue and v == .cast and v.cast.kind == .witness) return .{ .use = try self.visit(v.cast.value, args, depth, parent) };
-        // This tier and its oracle both use panic=abort.
-        if (V == cfg.Unwind) return .unreachable_;
+        if (V == cfg.Unwind) return switch (@import("../package/cfg.zig").panic) {
+            .abort => .unreachable_,
+            .unwind => @compileError("code/ refuses every unwind edge"),
+        };
         var out = v;
         switch (@typeInfo(V)) {
             .@"struct" => inline for (comptime std.meta.fieldNames(V)) |field| {
@@ -749,6 +803,7 @@ pub const Queue = struct {
             .optional => if (v) |x| return try self.visit(x, args, depth, parent),
             else => {},
         }
+        if (V == cfg.Rvalue and v == .thread_local) try self.bind(v.thread_local, depth);
         if (V == cfg.Constant) {
             if (self.ts.tag(out.ty) == .fn_def) {
                 if (try self.dispatch.intrinsic(self, out.ty)) return out;
@@ -767,7 +822,13 @@ pub const Queue = struct {
                 .term, .zero_sized => {},
             }
             // Functions lower in parallel and cannot add data.
-            if (self.program == null) try self.pool.reach(self.ts, out);
+            if (self.program == null) {
+                try self.pool.reach(self.ts, out);
+                while (self.pool.wanted.pop()) |item| {
+                    try self.demand(item, depth + 1);
+                    try self.addressed(item, depth + 1);
+                }
+            }
         }
         return out;
     }
@@ -794,6 +855,7 @@ pub const Queue = struct {
             .records = &self.records,
             .pool = &self.pool,
             .c_abi = self.c,
+            .routines = &self.routines,
             .location = if (self.ids.get(job.key)) |instance| instance.location else false,
             .export_c = job.c,
             .target = ssa.convention.host,
@@ -855,11 +917,7 @@ pub const Queue = struct {
 
     // Freeze the instance table while the batch lowers. Scratch usage is
     // bounded by a batch of graphs plus one SSA function per worker.
-    fn measure(self: *Queue, root: *const names.Crate, backing: A, coverage: *Coverage, workers: ?*work.WorkPool) !void {
-        var arena = std.heap.ArenaAllocator.init(backing);
-        defer arena.deinit();
-        self.scratch = arena.allocator();
-        self.q.query_scratch = backing;
+    fn seedAll(self: *Queue, root: *const names.Crate, coverage: *Coverage) !void {
         for (root.rows.items(.kind), 0..) |kind, i| {
             if (kind != .fn_ and kind != .assoc_fn) continue;
             const d = try Def.init(root.options.id, @intCast(i));
@@ -867,6 +925,13 @@ pub const Queue = struct {
             self.out.step = null;
             self.seedConcrete(d) catch |err| try coverage.failed(self, prior, d, err);
         }
+    }
+
+    /// Like `finish`, but goes on after a failure and keeps no code.
+    fn measure(self: *Queue, backing: A, coverage: *Coverage, workers: ?*work.WorkPool) !void {
+        var arena = std.heap.ArenaAllocator.init(backing);
+        defer arena.deinit();
+        self.scratch = arena.allocator();
         const lanes = if (workers) |pool| pool.threadCount() else 0;
         const arenas = try self.a.alloc(std.heap.ArenaAllocator, lanes);
         for (arenas) |*slot| slot.* = .init(backing);
@@ -911,7 +976,7 @@ pub const Queue = struct {
         var i: usize = 0;
         while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
         try @import("effects/mod.zig").check(self);
-        try self.pool.finish();
+        try self.pool.finish(&self.ids);
         const n = self.jobs.items.len;
         try self.out.module.functions.resize(self.a, n);
         if (workers != null and n >= 2) {
@@ -985,7 +1050,10 @@ pub const Coverage = struct {
 
 const has = @import("../items/data.zig").hasAttribute;
 
-pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.WorkPool, out: *Product, measurement: ?struct { backing: A, coverage: *Coverage }) !void {
+/// Collects every failure instead of stopping at the first. `entry` starts where the program does.
+pub const Measurement = struct { backing: A, coverage: *Coverage, from: enum { crate, entry } = .crate };
+
+pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.WorkPool, out: *Product, measurement: ?Measurement) !void {
     var q = db.worker(db.types.allocator(), 0);
     defer bodies.stored.release(&q);
     q.current = root.options.id;
@@ -994,12 +1062,16 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         out.fault = q.faults.items[q.faults.items.len - 1].reason;
     };
     if (!db.indexed) try q.buildIndex();
+    if (measurement) |m| q.query_scratch = m.backing;
     const local = try a.create(tys.Types.Local);
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try root.intern("C"), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
     queue.layout.normalizer = .{ .context = &queue, .run = Queue.normal };
     q.evaluator = &queue;
-    if (measurement) |m| return queue.measure(root, m.backing, m.coverage, workers);
+    if (measurement) |m| if (m.from == .crate) {
+        try queue.seedAll(root, m.coverage);
+        return queue.measure(m.backing, m.coverage, workers);
+    };
     if (out.roots.len != 0) {
         if (out.test_mode) return error.ConflictingRoots;
         for (out.roots, 0..) |request, i| {
@@ -1071,6 +1143,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
             try queue.seed(exported);
         }
     }
+    if (measurement) |m| return queue.measure(m.backing, m.coverage, workers);
     try queue.finish(workers);
     if (wrap) {
         var b = try ssa.SsaBuilder.init(a, "", &.{ .u64, .u64 }, .u64);

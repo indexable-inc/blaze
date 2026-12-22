@@ -7,6 +7,7 @@ const ty = @import("../types/ty.zig");
 const ids = @import("../ids.zig");
 const code = @import("../code/lower.zig");
 const layouts = @import("../layout/mod.zig");
+const slices = @import("../code/slices.zig");
 const types = @import("../types/mod.zig");
 const fold = types.fold;
 const g = @import("../flow/graph.zig");
@@ -24,21 +25,32 @@ pub const Rule = union(enum) {
     unchecked: g.BinaryOp,
     checked: g.BinaryOp,
     /// A compile-time number about the type argument.
-    fact: enum { size, alignment, drops, variant, variant_value },
+    fact: enum { size, alignment, drops, variant, variant_value, variants },
     /// The same about the value a pointer names, which a wide pointer decides at run time.
     value_fact: @import("../code/measure.zig").Fact,
+    /// Where a field of a variant of the type argument starts.
+    field_offset,
+    /// The same, read from the vtable of an object.
+    table_fact: @import("../code/measure.zig").Fact,
     check: @FieldType(g.Rvalue, "runtime_check"),
     read,
     write,
     transmute,
     use,
     skip,
+    /// Fills a box that has no value yet, and returns it.
+    box_write,
+    /// Clears bits of an address.
+    mask,
+    /// Calls a function and says whether a panic was caught. With `cfg.panic` abort none ever is.
+    catch_panic,
     /// Panics when the type cannot hold the value: no value at all, or a filled one.
     valid: enum { inhabited, zero, one },
     type_id,
     type_name,
     /// The caller promises that the integer can hold the value.
     float_to_int,
+    int_to_int,
     discriminant,
     metadata,
     raw_ptr,
@@ -99,14 +111,22 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "align_of", Rule{ .fact = .alignment } },
     .{ "size_of_val", Rule{ .value_fact = .size } },
     .{ "align_of_val", Rule{ .value_fact = .alignment } },
+    .{ "vtable_size", Rule{ .table_fact = .size } },
+    .{ "vtable_align", Rule{ .table_fact = .alignment } },
     .{ "needs_drop", Rule{ .fact = .drops } },
     .{ "blaze_variant_index", Rule{ .fact = .variant } },
     .{ "blaze_variant_discriminant", Rule{ .fact = .variant_value } },
+    .{ "variant_count", Rule{ .fact = .variants } },
+    .{ "offset_of", .field_offset },
     .{ "ub_checks", Rule{ .check = .ub } },
-    .{ "contract_checks", Rule{ .check = .contracts } },
     .{ "overflow_checks", Rule{ .check = .overflow } },
     .{ "read_via_copy", .read },
     .{ "write_via_move", .write },
+    // Only the cache could tell the two apart.
+    .{ "nontemporal_store", .write },
+    .{ "write_box_via_move", .box_write },
+    .{ "ptr_mask", .mask },
+    .{ "catch_unwind", .catch_panic },
     .{ "transmute", .transmute },
     .{ "transmute_unchecked", .transmute },
     .{ "black_box", .use },
@@ -118,12 +138,18 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "type_id", .type_id },
     .{ "type_name", .type_name },
     .{ "float_to_int_unchecked", .float_to_int },
-    // Exact IEEE results are among those that the algebraic ones allow.
+    .{ "blaze_int_cast", .int_to_int },
+    // Exact IEEE results are among those that the algebraic and the fast ones allow.
     .{ "fadd_algebraic", Rule{ .binary = .add } },
     .{ "fsub_algebraic", Rule{ .binary = .sub } },
     .{ "fmul_algebraic", Rule{ .binary = .mul } },
     .{ "fdiv_algebraic", Rule{ .binary = .div } },
     .{ "frem_algebraic", Rule{ .binary = .rem } },
+    .{ "fadd_fast", Rule{ .binary = .add } },
+    .{ "fsub_fast", Rule{ .binary = .sub } },
+    .{ "fmul_fast", Rule{ .binary = .mul } },
+    .{ "fdiv_fast", Rule{ .binary = .div } },
+    .{ "frem_fast", Rule{ .binary = .rem } },
     .{ "discriminant_value", .discriminant },
     .{ "ptr_metadata", .metadata },
     .{ "aggregate_raw_ptr", .raw_ptr },
@@ -192,6 +218,14 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "simd_saturating_sub", Rule{ .vector = .{ .bits = .saturating_sub } } },
     .{ "simd_neg", Rule{ .vector = .neg } },
     .{ "simd_fabs", Rule{ .vector = .abs } },
+    .{ "simd_trunc", Rule{ .vector = .{ .round = .trunc } } },
+    .{ "simd_floor", Rule{ .vector = .{ .round = .floor } } },
+    .{ "simd_ceil", Rule{ .vector = .{ .round = .ceil } } },
+    .{ "simd_round", Rule{ .vector = .{ .round = .away } } },
+    .{ "simd_round_ties_even", Rule{ .vector = .{ .round = .even } } },
+    .{ "simd_fsqrt", Rule{ .vector = .sqrt } },
+    .{ "simd_fma", Rule{ .vector = .{ .fused = .exact } } },
+    .{ "simd_relaxed_fma", Rule{ .vector = .{ .fused = .relaxed } } },
     .{ "simd_cast", Rule{ .vector = .cast } },
     .{ "simd_as", Rule{ .vector = .cast } },
     .{ "simd_shuffle", Rule{ .vector = .shuffle } },
@@ -201,6 +235,10 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "simd_insert", Rule{ .vector = .insert } },
     .{ "simd_insert_dyn", Rule{ .vector = .insert } },
     .{ "simd_select", Rule{ .vector = .select } },
+    .{ "simd_masked_load", Rule{ .vector = .{ .memory = .masked_load } } },
+    .{ "simd_masked_store", Rule{ .vector = .{ .memory = .masked_store } } },
+    .{ "simd_gather", Rule{ .vector = .{ .memory = .gather } } },
+    .{ "simd_scatter", Rule{ .vector = .{ .memory = .scatter } } },
     .{ "simd_bitmask", Rule{ .vector = .bitmask } },
     .{ "simd_reduce_add_ordered", Rule{ .vector = .{ .fold = .add_ordered } } },
     .{ "simd_reduce_mul_ordered", Rule{ .vector = .{ .fold = .mul_ordered } } },
@@ -235,6 +273,7 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
         .caller_location => .caller_location,
         .distance => .pointer_distance,
         .raw_equal => .raw_equal,
+        .table_fact => |fact| if (fact == .size) .vtable_size else .vtable_alignment,
         .volatile_load => .volatile_load,
         .volatile_store => .volatile_store,
         .unaligned_volatile_load => .unaligned_volatile_load,
@@ -288,6 +327,12 @@ fn constant(ts: ty.Types, t: T, n: u128) !T {
 fn number(ts: ty.Types, t: T, n: u64) !g.Rvalue {
     const term = try constant(ts, t, n);
     return .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = term } } } };
+}
+
+/// The value of an argument that is a constant.
+fn argument(ts: ty.Types, op: g.Operand) !u32 {
+    if (op != .constant or op.constant.value != .term or ts.tag(op.constant.value.term) != .ct_int) return error.InvalidIntrinsic;
+    return ts.get(op.constant.value.term).ct_int.w0;
 }
 
 fn typeName(queue: anytype, t: T) ![]const u8 {
@@ -394,17 +439,17 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => return error.InvalidIntrinsic,
             inline .bits, .vector => |op| op.arity(),
             .fact, .check, .valid, .type_id, .type_name => 0,
             .skip => args.len,
-            .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume, .float_to_int => 1,
-            .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap, .three_way => 2,
-            .copy => 3,
+            .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume, .float_to_int, .int_to_int => 1,
+            .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap, .three_way, .field_offset, .box_write, .mask => 2,
+            .copy, .catch_panic => 3,
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => unreachable,
             .vector => |op| {
                 try vectors.lower(r, queue, block, op, args, c.dest, dest);
                 return r.jump(block, c);
@@ -414,6 +459,7 @@ pub const Rewrite = struct {
             .unchecked => |op| .{ .unchecked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .checked => |op| .{ .checked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .fact => |kind| try r.fact(queue, kind, generics[0].term(), dest),
+            .field_offset => try number(r.ts, dest, try r.fieldOffset(queue, generics[0].term(), args)),
             .value_fact => |kind| try r.fact(queue, if (kind == .size) .size else .alignment, generics[0].term(), dest),
             // Constant evaluation always looks for undefined behaviour. The run tier has every check off.
             .check => |kind| try number(r.ts, .bool, if (queue.program == null) 0 else if (kind == .ub) 1 else return error.GapConstantCheck),
@@ -454,23 +500,60 @@ pub const Rewrite = struct {
                 // Two types that differ only in their impls would pass a downcast.
                 if (try @import("../types/witness.zig").represent(r.ts, t) != t) return error.GapWitnessObject;
                 const wide: T = .prim(.u128);
-                const n = try constant(r.ts, wide, try types.digest.of(r.a, r.ts, queue.q, t));
+                const n = try constant(r.ts, wide, try types.digest.of(r.a, queue.a, r.ts, queue.q, &queue.type_names, t));
                 break :blk try r.transmute(queue, .{ .constant = .{ .ty = wide, .value = .{ .term = n } } }, dest);
             },
             .type_name => .{ .use = try queue.string(try typeName(queue, generics[0].term()), dest) },
-            .float_to_int => .{ .cast = .{ .kind = .float_to_int, .value = args[0], .ty = dest } },
+            inline .float_to_int, .int_to_int => |_, kind| .{ .cast = .{ .kind = @field(g.CastKind, @tagName(kind)), .value = args[0], .ty = dest } },
+            .box_write => blk: {
+                const t = generics[0].term();
+                if (t == T.unit) break :blk .{ .use = args[0] };
+                const box = try r.home(block, args[0]);
+                const ptr = try r.ts.make(.{ .ptr = .{ .ty = t, .mutability = .mut } });
+                const at = try r.temporary(block, ptr, try r.transmute(queue, .{ .copy = box }, ptr));
+                try r.push(block, .{ .assign = .{ .place = try r.extend(at, &.{.deref}), .value = .{ .use = args[1] } } });
+                break :blk .{ .use = .{ .move = box } };
+            },
+            .mask => blk: {
+                const address = try r.temporary(block, .usize, .{ .cast = .{ .kind = .expose_address, .value = args[0], .ty = .usize } });
+                const kept = try r.temporary(block, .usize, .{ .binary = .{ .op = .bit_and, .lhs = .{ .copy = address }, .rhs = args[1] } });
+                break :blk .{ .cast = .{ .kind = .with_exposed_provenance, .value = .{ .copy = kept }, .ty = dest } };
+            },
+            .catch_panic => {
+                comptime std.debug.assert(@import("../package/cfg.zig").panic == .abort);
+                if (dest != T.bool) return error.InvalidIntrinsic;
+                const run = try r.home(block, args[0]);
+                const first: u32 = @intCast(r.operands.items.len);
+                try r.operands.append(r.a, args[1]);
+                try r.push(block, .{ .assign = .{ .place = c.dest, .value = try number(r.ts, .bool, 0) } });
+                const nothing = try r.temporary(block, T.unit, null);
+                block.terminator = .{ .call = .{ .callee = .{ .copy = run }, .args = .{ .start = first, .len = 1 }, .dest = nothing, .target = c.target, .unwind = c.unwind } };
+                return;
+            },
             .discriminant => blk: {
                 const place = try r.extend(try r.home(block, args[0]), &.{.deref});
                 const t = try r.placeType(place);
                 const tagged = r.ts.tag(t) == .adt and (try queue.q.adt(r.ts.get(t).adt.def)).kind == .enum_;
                 break :blk if (tagged) .{ .discriminant = place } else try number(r.ts, dest, 0);
             },
-            .metadata => .{ .unary = .{ .op = .ptr_metadata, .value = args[0] } },
+            .metadata => blk: {
+                const plain: g.Rvalue = .{ .unary = .{ .op = .ptr_metadata, .value = args[0] } };
+                if (try r.metadata(queue, try r.typeOf(args[0])) != .vtable) break :blk plain;
+                const word = try r.temporary(block, try slices.vtableWord(r.ts), plain);
+                break :blk try r.transmute(queue, .{ .copy = word }, dest);
+            },
             .raw_ptr => blk: {
                 if (r.ts.tag(dest) != .ptr) return error.GapRawPointerKind;
                 const p = r.ts.get(dest).ptr;
                 if (try r.typeOf(args[1]) == T.unit) break :blk .{ .cast = .{ .kind = .ptr_to_ptr, .value = args[0], .ty = dest } };
-                break :blk .{ .aggregate = .{ .kind = .{ .raw_ptr = .{ .pointee = p.ty, .mutability = p.mutability } }, .fields = c.args } };
+                var fields = c.args;
+                if (try r.metadata(queue, dest) == .vtable) {
+                    const t = try slices.vtableWord(r.ts);
+                    const word = try r.temporary(block, t, try r.transmute(queue, args[1], t));
+                    fields = .{ .start = @intCast(r.operands.items.len), .len = 2 };
+                    try r.operands.appendSlice(r.a, &.{ args[0], .{ .copy = word } });
+                }
+                break :blk .{ .aggregate = .{ .kind = .{ .raw_ptr = .{ .pointee = p.ty, .mutability = p.mutability } }, .fields = fields } };
             },
             .element => blk: {
                 var at = try r.home(block, args[1]);
@@ -508,7 +591,8 @@ pub const Rewrite = struct {
     }
 
     /// Integers of one width and pointers with one kind of metadata keep their
-    /// bits under a plain cast, which both engines already lower.
+    /// bits under a plain cast, which both engines already lower. A cast between objects can move to
+    /// another table, and a transmute never does.
     pub fn transmute(r: *Rewrite, queue: anytype, value: g.Operand, dest: T) !g.Rvalue {
         const src = try r.typeOf(value);
         if (src == dest) return .{ .use = value };
@@ -519,7 +603,7 @@ pub const Rewrite = struct {
         const kind: g.CastKind = if (isInteger(r.ts, src) and isInteger(r.ts, dest))
             .int_to_int
         else if (try r.metadata(queue, src)) |x|
-            if (try r.metadata(queue, dest)) |y| if (x == y) .ptr_to_ptr else .transmute else .transmute
+            if (try r.metadata(queue, dest)) |y| if (x == y and x != .vtable) .ptr_to_ptr else .transmute else .transmute
         else
             .transmute;
         return .{ .cast = .{ .kind = kind, .value = value, .ty = dest } };
@@ -556,6 +640,19 @@ pub const Rewrite = struct {
         block.terminator = .{ .goto = c.target orelse return error.InvalidDivergingCall };
     }
 
+    fn fieldOffset(r: *Rewrite, queue: anytype, t: T, args: []const g.Operand) !u64 {
+        // The compiler writes these calls, with the numbers in place.
+        const variant = try argument(r.ts, args[0]);
+        const field = try argument(r.ts, args[1]);
+        const whole = try queue.layout.get(t);
+        const kind = if (r.ts.tag(t) == .adt) (try queue.q.adt(r.ts.get(t).adt.def)).kind else .struct_;
+        if (kind == .union_) return 0;
+        const offsets = if (kind == .enum_) (if (variant < whole.variants.len) whole.variants[variant].offsets else return error.InvalidIntrinsic) else whole.offsets;
+        // A vector lists no places: its only field starts at zero.
+        if (offsets.len == 0 and field == 0) return 0;
+        return if (field < offsets.len) offsets[field] else error.InvalidIntrinsic;
+    }
+
     fn fact(r: *Rewrite, queue: anytype, kind: @FieldType(Rule, "fact"), t: T, dest: T) !g.Rvalue {
         if (kind == .drops) {
             var table = types.infer.Table.init(r.a, r.ts);
@@ -563,6 +660,7 @@ pub const Rewrite = struct {
             var solver = types.solve.Solver(@TypeOf(queue.q)).init(queue.q, &table, &queue.solve_cache, T.no_args);
             return number(r.ts, dest, @intFromBool(try @import("../flow/drops/glue.zig").needsDrop(&solver, t)));
         }
+        if (kind == .variants) return number(r.ts, dest, if (r.ts.tag(t) == .adt) (try queue.q.adt(r.ts.get(t).adt.def)).variants.len else 0);
         if (kind == .variant or kind == .variant_value) {
             const v = try @import("../types/members.zig").variant(r.ts, queue.q, t, .blaze_variant_representing_type) orelse return error.InvalidIntrinsic;
             if (kind == .variant_value) for ((try queue.q.adt(r.ts.get(v.base).adt.def)).variants) |x| {

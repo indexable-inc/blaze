@@ -240,7 +240,7 @@ pub fn compileFunction(
                         .u32 => if (load) enc.ldar32(rt, ptr) else enc.stlr32(rt, ptr),
                         .u16 => if (load) enc.ldarh(rt, ptr) else enc.stlrh(rt, ptr),
                         .u8 => if (load) enc.ldarb(rt, ptr) else enc.stlrb(rt, ptr),
-                        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .arm_result, .variadic_ptr => return error.UnsupportedOp,
+                        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad, .quad_lo, .quad_hi, .arm_result, .variadic_ptr => return error.UnsupportedOp,
                     });
                     if (load and dst.tag != .none) try emitStoreToLoc(allocator, code, dst, rt);
                 },
@@ -282,9 +282,16 @@ pub fn compileFunction(
                     if (op == .extern_addr) {
                         try extern_patches.append(allocator, .{ .word_idx = patch_idx, .sym_id = lhss[i], .rd = rd });
                     } else {
-                        try global_patches.append(allocator, .{ .word_idx = patch_idx, .offset = lhss[i], .rd = rd });
+                        try global_patches.append(allocator, .{ .word_idx = patch_idx, .target = .{ .global = lhss[i] }, .rd = rd });
                     }
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+                },
+                .thread_addr => {
+                    if (mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
+                    const patch_idx: u32 = @intCast(code.items.len);
+                    try code.appendSlice(allocator, &.{ enc.NOP, enc.NOP, enc.NOP, enc.NOP });
+                    try global_patches.append(allocator, .{ .word_idx = patch_idx, .target = .{ .thread = lhss[i] }, .rd = 0 });
+                    try emitStoreToLoc(allocator, code, dst, 0);
                 },
                 .copy => {
                     const src_r = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
@@ -487,6 +494,9 @@ pub fn compileFunction(
                         if (func.ret_type == .pair_ff) {
                             try code.append(allocator, enc.fmovGprToD(0, 0));
                             try code.append(allocator, enc.fmovGprToD(1, 1));
+                        } else if (func.ret_type == .pair_quad) {
+                            try code.append(allocator, enc.fmovGprToD(0, 0));
+                            try code.append(allocator, enc.fmovGprToHigh(0, 1));
                         } else if (func.ret_type != .pair64) return error.UnsupportedOp;
                     } else if (lhss[i] != NONE) {
                         const rret = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], 0);

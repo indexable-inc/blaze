@@ -46,10 +46,16 @@ pub fn singleEdition(a: A, src: S, workers: ?*work.WorkPool, out: *Product, edit
 
 /// Compiles one file on top of the crates the session already holds.
 pub fn onTop(a: A, s: *Session, src: S, workers: ?*work.WorkPool, out: *Product, edition: Edition, deps: []const names.Dependency) !void {
+    const c = try add(s, src, out, edition, deps);
+    var db = try s.queries(1);
+    return mono.fromDatabase(a, &db, c, workers, out, null);
+}
+
+/// Adds one file as a crate. A name that does not resolve, here or below, refuses it.
+pub fn add(s: *Session, src: S, out: *Product, edition: Edition, deps: []const names.Dependency) !*const names.Crate {
     source = src;
     defer source = null;
     const c = try s.add(.{ .id = @fromBackingInt(@as(u32, @intCast(s.crates.items.len))), .symbols = s.symbols, .libraries = try s.preludes(deps), .edition = edition, .deps = deps, .name = "entry", .file = "entry.rs", .read = read, .cfg = .{ .flags = if (out.test_mode) &.{"test"} else &.{}, .values = out.cfg } });
     for (s.crates.items) |dep| if (s.base == null or @backingInt(dep.options.id) >= s.base.?.crates.len) try complete(dep, out);
-    var db = try s.queries(1);
-    return mono.fromDatabase(a, &db, c, workers, out, null);
+    return c;
 }

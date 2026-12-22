@@ -357,6 +357,11 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = op, .ty = to, .lhs = v });
     }
 
+    /// Between a half, whose bits are a `u16`, and a wider float.
+    pub fn resizeHalf(self: *SsaBuilder, value: ValueId, to: IrType) !ValueId {
+        return self.emitBody(.{ .op = .float_resize, .ty = to, .lhs = self.resolve(value) });
+    }
+
     pub fn u64ToF64(self: *SsaBuilder, lhs: ValueId) !ValueId {
         return self.emitBody(.{ .op = .u64_to_f64, .ty = .u64, .lhs = self.resolve(lhs) });
     }
@@ -579,6 +584,10 @@ pub const SsaBuilder = struct {
 
     pub fn globalAddr(self: *SsaBuilder, byte_offset: u32) !ValueId {
         return self.emitBody(.{ .op = .global_addr, .ty = .ptr, .lhs = byte_offset });
+    }
+
+    pub fn threadAddr(self: *SsaBuilder, number: u32) !ValueId {
+        return self.emitBody(.{ .op = .thread_addr, .ty = .ptr, .lhs = number });
     }
 
     pub fn externAddr(self: *SsaBuilder, sym_id: u32) !ValueId {
