@@ -215,7 +215,8 @@ fn constant(c: anytype, p: h.Pat, input: T, e: h.Expr) !void {
     c.pat_resolution[i] = c.resolution[@backingInt(e)];
     switch (c.pat_resolution[i]) {
         .item => |x| if (c.q.kind(x.def) != .const_ and c.q.kind(x.def) != .assoc_const) return error.PatternKind,
-        else => return error.ConstParameterPattern,
+        .const_param => return report(c, p, .open_constant, t, .err),
+        else => return error.PatternResolution,
     }
     // Matching compares structure, so the type has to promise that `==` does too.
     if (c.ts.tag(c.table.shallow(found)) != .adt) return;

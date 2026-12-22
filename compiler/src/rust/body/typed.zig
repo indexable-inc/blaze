@@ -137,6 +137,8 @@ pub const Code = enum(u16) {
     array_pattern_length = 527,
     array_pattern_minimum = 528,
     expected_sequence = 529,
+    /// A pattern names a constant whose value depends on a parameter.
+    open_constant = 158,
     thin_to_wide = 607,
     invalid_operand = 369,
     integer_out_of_range = 10001,

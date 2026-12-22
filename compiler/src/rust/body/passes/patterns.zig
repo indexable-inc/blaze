@@ -65,7 +65,7 @@ fn integers(bits: u8, signed: bool) Span {
 /// Values of the constants that patterns name. A constant counts as matching nothing until its value
 /// is needed to show that a match is exhaustive, so most are never evaluated here.
 const Constants = struct {
-    values: IdMap(hir.Expr, i130) = .empty,
+    values: IdMap(hir.Expr, ty.Term) = .empty,
     missing: std.ArrayList(hir.Expr) = .empty,
 
     fn deinit(x: *Constants, a: A) void {
@@ -79,35 +79,50 @@ const Constants = struct {
             const t_ = t.expr_ty[@backingInt(e)];
             var inner = t_;
             while (ts.tag(inner) == .ref) inner = ts.get(inner).ref.ty;
-            const of = ts.get(inner);
             // No list of these covers the type.
-            if (of == .prim and domain(ts, inner) == null) continue;
-            if (of != .prim or inner != t_) return error.ConstantPatternTree;
-            const item: ty.Term = switch (b.exprs[@backingInt(e)]) {
-                .const_block => |d| try ts.make(.{ .ct_unevaluated = .{ .def = d, .args = t.args } }),
-                else => switch (t.resolution[@backingInt(e)]) {
-                    .item => |r| try ts.make(.{ .ct_unevaluated = .{ .def = r.def, .args = r.args } }),
-                    else => return error.ConstantPatternOpen,
-                },
-            };
-            const v = try @import("../../types/solve/constant.zig").value(q, item, ts) orelse return error.ConstantPatternOpen;
-            if (ts.tag(v) != .ct_int) return error.ConstantPatternTree;
-            const n = ts.get(v).ct_int;
-            const raw = @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96;
-            try x.values.put(a, e, switch (of.prim) {
-                .char => scalar(@intCast(raw)),
-                .i8, .i16, .i32, .i64, .i128, .isize => signed: {
-                    const n_bits = width(of.prim);
-                    const low = raw & (@as(u128, std.math.maxInt(u128)) >> @intCast(128 - @as(u32, n_bits)));
-                    const span = integers(n_bits, true);
-                    break :signed if (low < span.end) low else @as(i130, low) + 2 * span.lo;
-                },
-                else => raw,
-            });
+            if (ts.tag(inner) == .prim and domain(ts, inner) == null) continue;
+            if (inner != t_) return error.GapReferenceConstantPattern;
+            const v = try value(ts, b, t, q, e) orelse return error.GapOpenConstantPattern;
+            try x.values.put(a, e, v);
         }
         x.missing.clearRetainingCapacity();
     }
+
+    /// Null when the value depends on a parameter.
+    fn value(ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, e: hir.Expr) !?ty.Term {
+        const item: struct { def: Def, args: ty.List } = switch (b.exprs[@backingInt(e)]) {
+            .const_block => |d| .{ .def = d, .args = t.args },
+            else => switch (t.resolution[@backingInt(e)]) {
+                .item => |r| .{ .def = r.def, .args = r.args },
+                else => return null,
+            },
+        };
+        return @import("../../types/solve/constant.zig").value(q, try ts.make(.{ .ct_unevaluated = .{ .def = item.def, .args = item.args } }), ts);
+    }
+
+    fn open(ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, e: hir.Expr) !bool {
+        if (b.exprs[@backingInt(e)] != .path) return false;
+        const r = t.resolution[@backingInt(e)];
+        if (r != .item or !ts.flags(r.item.args).has_param) return false;
+        return try value(ts, b, t, q, e) == null;
+    }
 };
+
+/// Where a number stands in the span of its type.
+pub fn position(ts: ty.Types, v: ty.Term) i130 {
+    const n = ts.get(v).ct_int;
+    const raw = @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96;
+    const k = ts.get(n.ty);
+    const bits, const signed = if (k == .arbitrary_int) .{ k.arbitrary_int.value.bits, k.arbitrary_int.value.signed } else switch (k.prim) {
+        .char => return scalar(@intCast(raw)),
+        .i8, .i16, .i32, .i64, .i128, .isize => .{ width(k.prim), true },
+        else => return raw,
+    };
+    if (!signed) return raw;
+    const low = raw & (@as(u128, std.math.maxInt(u128)) >> @intCast(128 - @as(u32, bits)));
+    const span = integers(bits, true);
+    return if (low < span.end) low else @as(i130, low) + 2 * span.lo;
+}
 
 fn scalar(x: u21) i130 {
     return if (x < 0xe000) x else x - 0x800;
@@ -130,6 +145,7 @@ pub fn irrefutable(b: *const hir.Body, p: hir.Pat, depth: u32) Error!bool {
 
 pub const Matrix = struct {
     a: A,
+    ts: ty.Types,
     b: *const hir.Body,
     bounds: Span,
     constants: *Constants,
@@ -150,7 +166,7 @@ pub const Matrix = struct {
         const negative = n == .unary and n.unary.op == .neg;
         const x = if (negative) m.b.exprs[@backingInt(n.unary.value)] else n;
         if (x != .lit) {
-            if (m.constants.values.get(e)) |v| return v;
+            if (m.constants.values.get(e)) |v| return position(m.ts, v);
             try m.constants.missing.append(m.a, e);
             return null;
         }
@@ -255,7 +271,7 @@ pub const Matrix = struct {
 pub fn analyze(a: A, ts: ty.Types, b: *const hir.Body, scrutinee: ty.Ty, arms: []const hir.Arm, useful: []bool) Error!bool {
     var constants: Constants = .{};
     defer constants.deinit(a);
-    var m: Matrix = .{ .a = a, .b = b, .bounds = domain(ts, scrutinee) orelse whole, .constants = &constants };
+    var m: Matrix = .{ .a = a, .ts = ts, .b = b, .bounds = domain(ts, scrutinee) orelse whole, .constants = &constants };
     defer m.deinit();
     for (arms, 0..) |arm, i| try m.add(arm.pat, i, 0);
     return m.solve(arms, useful);
@@ -269,6 +285,16 @@ fn binding(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, p: hir
 }
 
 pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype) !?typed.Fault {
+    for (b.pats, 0..) |node, i| {
+        const ends: [2]hir.Opt(hir.Expr) = switch (node) {
+            .path => |x| if (t.pat_resolution[i] == .variant) continue else .{ x.value, .none },
+            .range => |x| .{ x.start, x.end },
+            else => continue,
+        };
+        for (ends) |end| if (end.unwrap()) |e| {
+            if (try Constants.open(ts, b, t, q, e)) return .{ .code = .open_constant, .origin = b.pat_origins[i] };
+        };
+    }
     for (b.params) |p| if (try binding(a, ts, b, t, p, q, true)) |fault| return fault;
     for (b.stmts) |stmt| {
         if (stmt == .let and stmt.let.else_ == .none) {
@@ -311,11 +337,22 @@ pub fn bounds(ts: ty.Types, b: *const hir.Body, q: anytype, value: ty.Ty) !Span 
     };
 }
 
+/// The constant that a pattern compares with, when its value has parts.
+pub fn parts(m: *const Matrix, p: hir.Pat) ?ty.Term {
+    const e = switch (m.b.pats[@backingInt(p)]) {
+        .path => |x| x.value.unwrap() orelse return null,
+        .value => |x| x,
+        else => return null,
+    };
+    const v = m.constants.values.get(e) orelse return null;
+    return if (m.ts.tag(v) == .ct_tree) v else null;
+}
+
 pub fn flat(m: *Matrix, ts: ty.Types, t: *const typed.Typed, p: hir.Pat, i: usize, depth: u32) Error!void {
     if (depth > 256) return error.PatternDepth;
     const b = m.b;
     const index = @backingInt(p);
-    if (unions.tested(b, ts, t, p) != null) return error.PatternProduct;
+    if (parts(m, p) != null or unions.tested(b, ts, t, p) != null) return error.PatternProduct;
     switch (b.pats[index]) {
         .ref => |x| return flat(m, ts, t, x.pat, i, depth + 1),
         .bind => |x| if (x.sub.unwrap()) |s| return flat(m, ts, t, s, i, depth + 1),
@@ -367,11 +404,11 @@ pub fn coverage(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q
 }
 
 fn cover(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, scrutinee: ty.Ty, arms: []const hir.Arm, useful: []bool, valid: bool, constants: *Constants) !bool {
-    var m: Matrix = .{ .a = a, .b = b, .bounds = try bounds(ts, b, q, scrutinee), .constants = constants };
+    var m: Matrix = .{ .a = a, .ts = ts, .b = b, .bounds = try bounds(ts, b, q, scrutinee), .constants = constants };
     defer m.deinit();
     for (arms, 0..) |arm, i| flat(&m, ts, t, arm.pat, i, 0) catch |err| {
         if (err != error.PatternProduct) return err;
-        var z: @import("product.zig").Product = .{ .a = a, .ts = ts, .b = b, .t = t, .scratch = .{ .a = a, .b = b, .bounds = whole, .constants = constants } };
+        var z: @import("product.zig").Product = .{ .a = a, .ts = ts, .b = b, .t = t, .scratch = .{ .a = a, .ts = ts, .b = b, .bounds = whole, .constants = constants } };
         if (try z.solve(q, arms, useful)) return true;
         if (valid and z.hollow) return error.EmptyVariantProduct;
         return false;
@@ -464,7 +501,7 @@ test "rust.body coverage of open domains and constants" {
     const defs = " #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait Copy{} impl Copy for usize{} impl Copy for u8{} #[lang=\"structural_peq\"] trait Same{} " ++
         "const A:u8=1; const B:u8=A+1; const Z:usize=0; const M:i8=-128; const T:&str=\"t\"; const L:&[u8;2]=b\"ab\"; const Y:&u8=&3; " ++
         "struct P(u8); impl Same for P{} impl P{const Q:P=P(1); const N:u8=7;} struct R(u8); const X:R=R(1); " ++
-        "enum E{F,G} impl E{const F:u8=0; const H:E=E::G; fn m(&self)->u8{match self{Self::F=>1,Self::G=>2}} fn n(self)->u8{match self{Self::H=>1,_=>2}}} impl Same for E{} type W=E; trait K{const C:u8;} const V:Pair=(1,true); type Pair=(u8,bool);";
+        "enum E{F,G} impl E{const F:u8=0; const H:E=E::G; fn m(&self)->u8{match self{Self::F=>1,Self::G=>2}} fn n(self)->u8{match self{Self::H=>1,_=>2}}} impl Same for E{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} type W=E; struct J(E); impl Same for J{} impl J{const O:J=J(E::F); const T:J=J(E::G);} struct Y1<T>(T); impl<T> Y1<T>{const O:u8=1;} trait K{const C:u8;} const V:Pair=(1,true); type Pair=(u8,bool);";
     inline for ([_]struct { []const u8, ?Code }{
         .{ "fn f(x:usize)->u8{match x{0=>1,1..=9=>2,_=>3}}", null },
         .{ "fn f(x:usize)->u8{match x{0=>1,1..=9=>2}}", .non_exhaustive },
@@ -493,10 +530,19 @@ test "rust.body coverage of open domains and constants" {
         .{ "fn f(x:&u8)->u8{match x{Y=>1,_=>3}}", null },
         .{ "fn f(x:&u8)->u8{match x{A=>1,_=>3}}", .mismatched_types },
         .{ "fn f(x:E)->u8{match x{E::H=>1,W::F=>2,W::G=>3}}", null },
+        .{ "fn f(x:E)->u8{match x{E::H=>1,E::F=>2}}", null },
+        .{ "fn f(x:J)->u8{match x{J::O=>1,J::T=>2}}", null },
+        .{ "fn f(x:J)->u8{match x{J::O=>1}}", .non_exhaustive },
+        .{ "fn f(x:(J,bool))->u8{match x{(J::O,_)=>1,(J::T,true)=>2,(J(E::G),false)=>3}}", null },
+        .{ "fn f(x:Pair)->u8{match x{V=>1,(0|2..,_)=>2,(1,false)=>3}}", null },
+        .{ "fn f<const N:u8>(x:u8)->u8{match x{N=>1,_=>3}}", .open_constant },
+        .{ "fn f<T:K>(x:u8)->u8{match x{T::C=>1,_=>3}}", .open_constant },
+        .{ "fn f<T>(x:u8)->u8{match x{Y1::<T>::O=>1,_=>3}}", null },
+        .{ "fn f(x:[E;24])->u8{match x{[E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F]=>1,_=>3}}", null },
+        .{ "fn f(x:&[u8])->u8{match x{[b'!',b'E',b'L',b'E',b'M',b'E',b'N',b'T',..]=>1,[b'!',b'A',b'T',b'T',b'L',b'I',b'S',b'T',..]=>2,[b'?',..]=>3,_=>4}}", null },
         .{ "fn f(x:Pair)->u8{match x{V=>1,(_,true)=>2,(_,false)=>3}}", null },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         try std.testing.expectEqual(case[1], try check(case[0] ++ defs));
     }
-    try std.testing.expectError(error.ConstantPatternTree, check("fn f(x:E)->u8{match x{E::H=>1,E::F=>2}}" ++ defs));
 }
