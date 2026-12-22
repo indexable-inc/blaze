@@ -230,6 +230,8 @@ test "rust.body operator dispatch records method, output projection and implicit
 }
 
 pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
+    // Without the trait nothing can overload `*`.
+    if (c.q.lang(.deref) == null) return null;
     const target = c.q.lang(.deref_target) orelse return error.MissingDerefTarget;
     const next = try c.table.fresh(.ty, .general);
     const args = try c.ts.list(&.{.of(.ty, base)});

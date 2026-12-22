@@ -32,15 +32,15 @@ fn buildBlaze(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("run", "Run blaze CLI").dependOn(&run.step);
 
-    const ladder = b.addExecutable(.{ .name = "blaze-ladder", .root_module = b.createModule(.{
-        .root_source_file = b.path("src/ladder_main.zig"),
-        .target = target,
-        .optimize = .fast,
-        .link_libc = true,
-    }) });
-    const score = b.addRunArtifact(ladder);
-    score.addPassthruArgs();
-    b.step("ladder", "Score the front end over a directory of crates (optimised)").dependOn(&score.step);
+    // Unoptimised builds in 20 s and runs the library in 15 s, so an edit is judged with it.
+    // Rounds use the checked optimised one: 2 min to build. Never .fast: it scored freed memory.
+    const dev = ladderTool(b, target, "blaze-ladder-dev", .debug);
+    b.step("ladder-dev", "Install the unoptimised ladder").dependOn(&b.addInstallArtifact(dev, .{}).step);
+    const try_ = b.addRunArtifact(dev);
+    try_.addPassthruArgs();
+    b.step("ladder", "Score the front end over a directory of crates").dependOn(&try_.step);
+    const ladder = ladderTool(b, target, "blaze-ladder", .safe);
+    b.step("ladder-score", "Install the optimised, checked ladder that tools/round.sh runs").dependOn(&b.addInstallArtifact(ladder, .{}).step);
 
     // Run by path inside the build-script sandbox; see src/rust/host/README.md.
     const probe = b.addExecutable(.{ .name = "blaze-rustc", .root_module = b.createModule(.{
@@ -118,4 +118,13 @@ fn buildBlaze(b: *std.Build) void {
         if (correctness) gate.dependOn(&runner.step);
         b.step(step, description).dependOn(&runner.step);
     }
+}
+
+fn ladderTool(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    return b.addExecutable(.{ .name = name, .root_module = b.createModule(.{
+        .root_source_file = b.path("src/ladder_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) });
 }

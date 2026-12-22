@@ -84,7 +84,9 @@ const Queue = struct {
     promotions: adapters.Promotions = .{},
     dispatch: adapters.Dispatch = .{},
     closures: adapters.Family = .{},
-    checked: std.AutoHashMapUnmanaged(Def, Checked) = .empty,
+    /// Null while the body is being checked. A constant inside it re-enters
+    /// `graph` and may grow this map, so a finished body has its own address.
+    checked: std.AutoHashMapUnmanaged(Def, ?*const Checked) = .empty,
     pool: rust.code.constants.Pool,
     solve_cache: rust.types.solve.Cache = .{},
     records: rust.code.records_api.Table = .empty,
@@ -214,11 +216,9 @@ const Queue = struct {
         const prev = q.current;
         defer q.current = prev;
         q.current = d.owner();
-        const answer = try self.checked.getOrPut(self.a, d);
-        errdefer if (!answer.found_existing) {
-            _ = self.checked.remove(d);
-        };
-        if (!answer.found_existing) {
+        const checked = if (self.checked.get(d)) |known| known orelse return self.refused(.bodies, error.BodyNeedsItself) else checked: {
+            try self.checked.put(self.a, d, null);
+            errdefer _ = self.checked.remove(d);
             const h = rust.body.lower(self.scratch, home, d, home.symbols) catch |err| return self.refused(.bodies, err);
             const t = rust.body.checkCached(self.scratch, self.ts, q, &h, home.options.edition, &self.solve_cache) catch |err| return self.refused(.bodies, err);
             if (t.faults.len != 0) {
@@ -232,9 +232,11 @@ const Queue = struct {
                 self.out.fault = text.written();
                 return self.refused(.bodies, error.BodyFault);
             }
-            answer.value_ptr.* = .{ .h = h, .t = t };
-        }
-        const checked = answer.value_ptr;
+            const done = try self.scratch.create(Checked);
+            done.* = .{ .h = h, .t = t };
+            self.checked.putAssumeCapacity(d, done);
+            break :checked done;
+        };
         // Flow needs concrete ownership facts before it can elaborate drops.
         const typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
         const output = switch (q.kind(d)) {
