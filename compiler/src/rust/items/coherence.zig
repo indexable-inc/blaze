@@ -39,7 +39,7 @@ fn coverage(q: anytype, ts: ty.Types, d: Def, t: ty.Term, value: enum { needed, 
             (if (tr.crate == d.crate) Coverage.local else Coverage.foreign)
         else
             .foreign,
-        .alias => if (value == .open or ts.flags(t).has_infer) .uncovered else return q.fail(d, "orphan projection normalization"),
+        .alias => if (value == .open or t.isLocal()) .uncovered else return q.fail(d, "orphan projection normalization"),
         inline .pattern, .via => |p| coverage(q, ts, d, p.ty, value, depth + 1),
         else => .foreign,
     };
@@ -53,8 +53,8 @@ pub fn mayOwn(q: anytype, ts: ty.Types, d: Def, member: Def, t: ty.Term) bool {
         else => null,
     };
     if (nominal) |owner| if (owner.crate == d.crate) return true;
-    if (hasAttribute(q, member, "rustc_allow_incoherent_impl")) return true;
-    return nominal == null and hasAttribute(q, rootOf(q, d), "rustc_coherence_is_core");
+    if (hasAttribute(q, member, .rustc_allow_incoherent_impl)) return true;
+    return nominal == null and hasAttribute(q, rootOf(q, d), .rustc_coherence_is_core);
 }
 
 fn rootOf(q: anytype, d: Def) Def {
@@ -72,18 +72,18 @@ fn inherentOwner(q: anytype, d: Def, i: *const query.Impl) Error!void {
     };
     const code = if (nominal) |owner| blk: {
         if (owner.crate == d.crate) return;
-        if (!hasAttribute(q, owner, "rustc_has_incoherent_inherent_impls")) return q.fail(d, "E0116");
+        if (!hasAttribute(q, owner, .rustc_has_incoherent_inherent_impls)) return q.fail(d, "E0116");
         break :blk "E0116";
     } else blk: {
         const root = rootOf(q, d);
-        if (hasAttribute(q, root, "rustc_coherence_is_core")) return;
+        if (hasAttribute(q, root, .rustc_coherence_is_core)) return;
         // In compiler-internal crates permission is checked on each member.
         if (i.items.len == 0 and @import("data.zig").hasFeature(q, root, "rustc_attrs")) return;
         break :blk "E0390";
     };
     if (i.items.len == 0) return q.fail(d, code);
     for (i.items) |member| {
-        if (!hasAttribute(q, member, "rustc_allow_incoherent_impl")) return q.fail(member, code);
+        if (!hasAttribute(q, member, .rustc_allow_incoherent_impl)) return q.fail(member, code);
     }
 }
 
@@ -399,7 +399,7 @@ fn reachable(q: anytype, solver: anytype, d: Def, fact: ty.Term, input: ty.Term,
         const vars = try specialize.fresh(q, id, table);
         var aliases: std.ArrayList(types.relate.Deferred) = .empty;
         defer aliases.deinit(table.a);
-        const head = try types.relate.generalize(table, try types.fold.eraseFree(ts, try types.fold.subst(ts, header.args, vars)), &aliases, .refuse);
+        const head = try types.relate.generalize(table, try types.fold.substEraseFree(ts, header.args, vars), &aliases, .refuse);
         if (!try types.relate.eq(table, head, p.args)) continue;
         if ((try solver.prove(fact)).status == .no) continue;
         for (try q.predicates(id)) |bound| {

@@ -34,7 +34,7 @@ pub fn declared(q: anytype, d: Def, foreign: bool) !Row {
     if (node == .item_fn) {
         const range = node.item_fn.effects;
         if (range.start != range.end) {
-            const v = q.db.crates[d.crate].view(q.row(d).place.buffer);
+            const v = q.db.crates[d.crate].view(q.column(d, .place).buffer);
             var row: Row = 0;
             var i = @backingInt(range.start) + 2;
             while (i < @backingInt(range.end) - 1) : (i += 2) {
@@ -77,7 +77,7 @@ pub fn unwritten(q: anytype, d: Def) Row {
 
 /// `#[test]`, or below `#[cfg(test)]`.
 fn tested(q: anytype, d: Def) bool {
-    if (data.hasAttribute(q, d, "test")) return true;
+    if (data.hasAttribute(q, d, .@"test")) return true;
     var at: ?Def = d;
     while (at) |x| : (at = q.parent(x)) if (data.underTest(q, x)) return true;
     return false;

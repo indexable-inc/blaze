@@ -16,18 +16,31 @@ const Str = []const u8;
 const Dir = modules.Dir;
 const parking = std.Io.Threaded.global_single_threaded.io();
 
-pub const Parsed = struct { view: tt.View, src: Str, tree: tree.Tree, node: tree.Index };
+/// `lost` when the file has no tree: an empty one stands for it, with the reason in its `errors`.
+pub const Parsed = struct { view: tt.View, src: Str, tree: tree.Tree, node: tree.Index, lost: bool = false };
 pub const Loaded = struct { child: modules.Child, parsed: anyerror!Parsed };
 
 /// What makes a file's tree. `out` lives in `keep` at its exact size.
 pub fn parse(keep: A, scratch: *Scratch, symbols: *tt.Symbols, src: Str, edition: ids.Edition) !Parsed {
     const top = scratch.mark();
     defer scratch.rewind(top);
-    var view = try tt.lexInto(keep, scratch.allocator(), symbols, src, edition, .unspelled);
+    var tokens = try @import("../syntax/source.zig").lexInto(keep, scratch.allocator(), symbols, src, edition, .unspelled);
+    var view = tt.index(keep, symbols, tokens, @fromBackingInt(0)) catch |err| switch (err) {
+        error.MismatchedDelimiter, error.UnclosedDelimiter, error.InvalidToken => return lose(keep, &tokens, symbols, src, tt.broken(&tokens, symbols) orelse return err),
+        else => return err,
+    };
     const made = try @import("../syntax/parse.zig").parseFull(scratch.allocator(), &view.tokens);
+    if (made.tree.errors.items.len != 0) return lose(keep, &tokens, symbols, src, tt.broken(&tokens, symbols) orelse made.tree.errors.items[0]);
     try spell(scratch.allocator(), &made.tree, &view.tokens, symbols, src);
     view.tokens = try view.tokens.keep(keep);
     return .{ .view = view, .src = src, .tree = try made.tree.exact(keep, @import("attrs.zig").conditional(&made.tree, view)), .node = made.node };
+}
+
+fn lose(keep: A, tokens: *const Tokens, symbols: *tt.Symbols, src: Str, why: tree.Error) !Parsed {
+    var t: tree.Tree = .{};
+    const root = try t.add(keep, @fromBackingInt(0), .{ .root = .{ .attrs = .{}, .items = .{} } });
+    try t.errors.append(keep, why);
+    return .{ .view = .{ .tokens = try tokens.keep(keep), .symbols = symbols, .buffer = @fromBackingInt(0), .mates = .{} }, .src = src, .tree = t, .node = root, .lost = true };
 }
 
 /// Gives doc comments that a macro reads their text. The others have a node, and `proc.zig` finds theirs in the file.
@@ -220,3 +233,31 @@ pub const Queue = struct {
         } else q.left = 0;
     }
 };
+
+test "rust.names a file without a tree says at which token it broke" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    var scratch: Scratch = .init(t.allocator);
+    defer scratch.deinit();
+    for ([_]struct { Str, usize, Str }{
+        .{ "fn a() { (1 }", 9, "this bracket is never closed" },
+        .{ "fn a() { 1 } }", 13, "this bracket closes nothing" },
+        .{ "fn a() { 1) }", 10, "this bracket closes nothing" },
+        .{ "fn a() { if true { 1 }\nfn b() {}", 7, "this bracket is never closed" },
+        .{ "fn a() { \"abc }", 9, "this string has no end" },
+        .{ "fn a() { /* abc }", 9, "this comment has no end" },
+        .{ "fn a() { 1 + ; }", 13, "expected identifier" },
+    }) |case| {
+        const made = try parse(a, &scratch, syms, case[0], .rust2021);
+        const why = made.tree.errors.items[0];
+        try t.expect(made.lost);
+        try t.expectEqual(case[1], made.view.tokens.starts.?.at(@backingInt(why.token)));
+        try t.expectEqualStrings(case[2], why.message);
+    }
+    try t.expect(!(try parse(a, &scratch, syms, "fn a() { [(1)] }", .rust2021)).lost);
+}

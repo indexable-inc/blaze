@@ -75,8 +75,10 @@ pub const IrType = enum(u8) {
     }
 
     /// Whether a register that holds one type holds the other: the same kind of register, and as much of it.
+    /// A comparison fills its register, so it is a word of any width.
     pub fn sameRegister(self: IrType, other: IrType) bool {
-        return self == other or ((self.isInt() or self == .ptr) and (other.isInt() or other == .ptr) and self.byteWidth() == other.byteWidth());
+        const words = (self.isInt() or self == .ptr) and (other.isInt() or other == .ptr);
+        return self == other or (words and (self == .i1 or other == .i1 or self.byteWidth() == other.byteWidth()));
     }
 
     pub fn isVector(self: IrType) bool {

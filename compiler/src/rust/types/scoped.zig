@@ -53,5 +53,5 @@ pub fn header(q: anytype, table: anytype, d: Def) !struct { self: T, args: T } {
     }
     const list = try ts.list(args);
     const imp = try q.impl(d);
-    return .{ .self = try fold.erase(ts, try fold.subst(ts, imp.self, list)), .args = try fold.erase(ts, try fold.subst(ts, imp.trait.?.args, list)) };
+    return .{ .self = try fold.substErase(ts, imp.self, list), .args = try fold.substErase(ts, imp.trait.?.args, list) };
 }

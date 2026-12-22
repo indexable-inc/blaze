@@ -393,6 +393,12 @@ test "rust.body coverage of open domains and constants" {
     inline for ([_]struct { []const u8, ?Code }{
         .{ "fn f(x:usize)->u8{match x{0=>1,1..=9=>2,_=>3}}", null },
         .{ "fn f(x:usize)->u8{match x{0=>1,1..=9=>2}}", .non_exhaustive },
+        .{ "fn f(x:&str)->u8{match x{\"a\"..=\"b\"=>1,_=>2}}", .unordered_range },
+        .{ "fn f(x:bool)->u8{match x{false..=true=>1}}", .unordered_range },
+        .{ "fn f(x:bool)->u8{if x{return 1;}}", .missing_else },
+        .{ "fn f(x:bool)->u8{if x{}}", .mismatched_types },
+        .{ "fn f(x:bool){if x{1}}", .mismatched_types },
+        .{ "fn f()->u8{return;}", .missing_return_value },
         .{ "fn f(x:usize)->u8{match x{0..=9=>1,10.. =>2}}", null },
         .{ "fn f(x:usize)->u8{match x{0..=0xffff_ffff_ffff_ffff=>1}}", .non_exhaustive },
         .{ "fn f(x:isize)->u8{match x{..0=>1,0=>2,1.. =>3}}", null },
@@ -693,6 +699,17 @@ test "rust.body inference learns from every goal that has one answer" {
     try table.end();
 }
 
+test "rust.body a bound on an associated type is one on the parameter that it equals" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait De:Sized{fn read()->Self; fn go(&self){}} trait Own{type Owned;}" };
+    table.row("fn f<T:Own<Owned=U>,U>()->U where T::Owned:De{U::read()}", null);
+    table.row("fn f<T:Own<Owned=U>,U>()->U where T::Owned:De{T::Owned::read()}", null);
+    table.row("fn f<T:Own<Owned=U>,U>(u:U) where T::Owned:De{u.go()}", null);
+    table.row("fn f<T:Own<Owned=U>,U>(u:T::Owned) where T::Owned:De{u.go()}", null);
+    table.row("fn f<T:Own<Owned=U>,U,V>(v:V) where T::Owned:De{v.go()}", .no_method);
+    table.row("fn f<T:Own,U>(u:U) where T::Owned:De{u.go()}", .no_method);
+    try table.end();
+}
+
 test "rust.body bounds whose subjects are each other's associated types are not asked about in every order" {
     // Whether `<T as M>::O` is some other type leads through every such bound back to itself.
     const decl =
@@ -946,7 +963,7 @@ test "rust.body find a method on an opaque type, and behind an associated type i
 test "rust.body an operator that no right side fits is refused as the operator, not as a bound" {
     const defs = " #[lang=\"sized\"] trait S{} #[lang=\"add\"] trait Add<R=Self>{type O;fn add(self,r:R)->Self::O;} #[lang=\"add_assign\"] trait AddA<R=Self>{fn add_assign(&mut self,r:R);}" ++
         " #[lang=\"neg\"] trait Neg{type O;fn neg(self)->Self::O;} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type T:?S;fn deref(&self)->&Self::T;} #[lang=\"index\"] trait Index<I>{type O;fn index(&self,i:I)->&Self::O;}" ++
-        " struct N; struct V; impl Add<u8> for V{type O=u8;fn add(self,r:u8)->u8{r}} impl Index<u8> for V{type O=u8;fn index(&self,i:u8)->&u8{loop{}}} impl Add for i32{type O=i32;fn add(self,r:i32)->i32{r}} impl Add for f32{type O=f32;fn add(self,r:f32)->f32{r}}";
+        " struct N; struct V; impl Add<u8> for V{type O=u8;fn add(self,r:u8)->u8{r}} impl Index<u8> for V{type O=u8;fn index(&self,i:u8)->&u8{loop{}}} impl Add for i32{type O=i32;fn add(self,r:i32)->i32{r}} impl Add for f32{type O=f32;fn add(self,r:f32)->f32{r}} #[lang=\"deref_mut\"] trait DerefMut:Deref{fn deref_mut(&mut self)->&mut Self::T;} #[lang=\"index_mut\"] trait IndexMut<I>:Index<I>{fn index_mut(&mut self,i:I)->&mut Self::O;} struct Rc(P); struct P{x:u8} impl Deref for Rc{type T=P;fn deref(&self)->&P{&self.0}}";
     var table: Table = .{ .after = defs };
     inline for (.{
         .{ "fn f(a:N,b:N){a+b;}", .invalid_operand },
@@ -961,6 +978,16 @@ test "rust.body an operator that no right side fits is refused as the operator, 
         .{ "fn f(a:f32){a+1;}", .unsatisfied_bound },
         .{ "fn f(a:bool){a+1;}", .invalid_operand },
         .{ "fn f(a:i32,b:u8){a+b;}", .mismatched_types },
+        .{ "fn f(mut a:Rc){&mut *a;}", .fixed_borrow },
+        .{ "fn f(mut a:Rc){&mut a.x;}", .fixed_borrow },
+        .{ "fn f(mut a:Rc){*a=P{x:1};}", .fixed_assignment },
+        .{ "fn f(a:&mut Rc){a.x=1;}", .fixed_assignment },
+        .{ "fn f(a:&mut Rc){a.x+=1;}", .fixed_assignment },
+        .{ "fn f(mut a:V){a[0u8]=1;}", .fixed_assignment },
+        .{ "fn f(mut a:V){&mut a[0u8];}", .fixed_borrow },
+        .{ "fn f(mut a:V){a[N]=1;}", .unsatisfied_bound },
+        .{ "fn f(mut a:N){*a=1;}", .not_dereferencable },
+        .{ "fn f(mut a:N){a[0u8]=1;}", .not_indexable },
     }) |case| table.row(case[0], case[1]);
     try table.end();
 }
@@ -1150,6 +1177,7 @@ test "rust.body whole methods of axum, clap and hybrid-array" {
         var table: Table = .{ .after = array ++ prelude };
         table.row("impl<T,U:ArraySize> Array<T,U>{fn concat<N>(self,other:Array<T,N>)->Array<T,Sum<U,N>> where N:ArraySize, U:Add<N>, Sum<U,N>:ArraySize{let mut c=Array::uninit(); let (left,right)=c.split_at_mut(self.len()); for (val,dst) in self.into_iter().zip(left){dst.write(val);} for (val,dst) in other.into_iter().zip(right){dst.write(val);} unsafe{c.assume_init()}}}", null);
         table.row("impl<T,U:ArraySize> Array<T,U>{fn concat<N>(self,other:Array<T,N>)->Array<u8,Sum<U,N>> where N:ArraySize, U:Add<N>, Sum<U,N>:ArraySize{let mut c=Array::uninit(); let (left,right)=c.split_at_mut(self.len()); for (val,dst) in self.into_iter().zip(left){dst.write(val);} for (val,dst) in other.into_iter().zip(right){dst.write(val);} unsafe{c.assume_init()}}}", .mismatched_types);
+        table.row("fn f<U:ArraySize>(x:Owned<Option<u8>,U>){for Some(n) in x{}}", .refutable);
         rows.failed += table.rows.failed;
     }
     try rows.end();
@@ -1203,6 +1231,7 @@ test "rust.body an async function or block gives a future of its result" {
         " fn h<T:Fu>(t:T,x:T::Output){} async fn unit(){} async fn same(x:&u8)->&u8{x} fn never()->!{loop{}}" };
     table.row("async fn f()->u8{1}", null);
     table.row("async fn f()->u8{true}", true);
+    table.row("trait Ob{} async fn f()->dyn Ob{loop{}}", .object_return);
     table.row("fn f(){h(unit(),())}", null);
     table.row("fn f(){h(unit(),1u8)}", true);
     table.row("async fn f(a:&u8){h(same(a),a)}", null);
@@ -1706,6 +1735,21 @@ test "rust.body a bound of an associated type that names its own trait again" {
     try t.end();
 }
 
+test "rust.body what the value of a family with a lifetime of a function pointer owes belongs to the expression" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait Has:'static{type Of<'a>;} struct My<T>(T); impl<T:'static> Has for My<T>{type Of<'a> =&'a mut T;} struct Acc<T:'static,D:Has=My<T>>{g:fn(&mut T)->D::Of<'_>}" };
+    t.row("impl<T> Acc<T>{fn new()->Self{Self{g:|x|x}}}", null);
+    t.row("fn f<T:'static>()->Acc<T>{fn id<T>(x:&mut T)->&mut T{x} Acc{g:id}}", null);
+    t.row("impl<T> Acc<T>{fn new()->Self{Self{g:|_|0u8}}}", true);
+    // `D` is known after the literal, and the value of its family with it.
+    t.row("fn f<T:'static,D:Has>(g:fn(&mut T)->D::Of<'_>)->Acc<T,D>{let a=Acc{g}; a}", null);
+    t.row("fn f<T:'static>(g:fn(&mut T)->&mut T)->Acc<T>{let a=Acc{g}; a}", null);
+    t.row("fn f<T:'static>()->Acc<T>{fn id<T>(x:&mut T)->&mut T{x} let a=Acc{g:id}; a}", null);
+    t.row("fn f<T:'static,D:Has,E:Has>(g:fn(&mut T)->D::Of<'_>)->Acc<T,E>{let a=Acc{g}; a}", .projection_mismatch);
+    t.row("fn f<T:'static>(g:fn(&mut T)->&T)->Acc<T>{let a=Acc{g}; a}", .projection_mismatch);
+    t.row("fn f<T:'static>(g:fn(&mut T)->&mut T){let a=Acc{g};}", .undecided_bound);
+    try t.end();
+}
+
 test "rust.body undecided goals share a proof, but none is its own" {
     // Each adapter's trait goal and each projection on it repeat its bounds: 3^10 goals without sharing.
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait Q{} impl Q for u8{} trait P{type I;type S;} struct L<A>(A); impl<A:Q> P for L<A>{type I=A;type S=A;} struct M<X>(X); impl<X:P<I=I,S=S>,I,S> P for M<X>{type I=I;type S=S;} struct V<T>(T); impl<T> V<T>{fn new()->V<T>{loop{}} fn m(&self)->u8{1} fn set(&self,t:T){}} fn w<X:P>(x:X)->M<X>{loop{}} fn l<A>(v:&V<A>)->L<A>{loop{}}" };
@@ -1943,7 +1987,11 @@ test "rust.body what a value's own parts say comes before what a bound in scope 
     late.row("fn f()->Q<u8>{let mut x=Q::E; let y=Q::E; let h=||{x=y;}; c(h); x}", null);
     late.row("fn f()->Q<N>{let mut x=Q::E; let y=Q::E; let h=||{x=y;}; c(h); x}", .closure_kind);
     late.row("fn f()->Q<u8>{let mut x=Q::E; let y=Q::E; let h=||{x=y;}; g(h); x}", .closure_kind);
-    late.row("fn f()->Q<u8>{let mut x=Q::E; let y=Q::E; g(||{x=y;}); x}", .closure_kind);
+    late.row("fn f()->Q<u8>{let mut x=Q::E; let y=Q::E; g(||{x=y;}); x}", .fixed_assignment);
+    late.row("fn f(x:N){g(||{let y=x;});}", .moved_capture);
+    late.row("fn f(){let mut x=1; c(||{x=2;}); g(||{x+=1;});}", .fixed_assignment);
+    late.row("fn f(){let mut x=1; g(||{let y=&mut x;});}", .fixed_borrow);
+    late.row("fn f(x:N){let h=||{let y=x;}; c(h);}", .closure_kind);
     late.row("fn f(){let x=Q::E; let h=||x; h();}", .type_annotations_needed);
     try late.end();
     // `&V<?A>` is a `&[?X]` before anything says what `A` is.
@@ -2132,6 +2180,15 @@ test "rust.body a call through an AsyncFn bound returns a future of what the bou
     t.row("fn f(){let x:u8=h(async|n|n.n());}", null);
     t.row("fn f(){let x:N=h(async|n|n.n());}", true);
     t.row("fn f(){let x:u8=g(|n|async{n.n()});}", error.InferredMethodReceiver);
+    // Only what a later call asks of the future says what the closure's body gives.
+    const never = " trait Ro{type C;} fn m2<H:Ro,R>(h:H,f:impl AsyncFnOnce(W<H::C>)->W<R>)->impl Fu<Output=W<R>>{pe()} struct Pe<T>(T); impl<T> Fu for Pe<T>{type Output=T;} fn pe<T>()->Pe<T>{loop{}} struct W<R>(R); fn need(f:impl Fu<Output=W<u8>>){} fn m<R>(f:impl AsyncFnOnce(N)->W<R>)->impl Fu<Output=W<R>>{pe()} ";
+    t.row("fn f(){need(m(|_|pe()))}" ++ never, null);
+    t.row("fn f(){let x=m(|_|pe()); need(x);}" ++ never, null);
+    t.row("fn f(){let (n,x)=(1u8,m(|_|pe())); need(x);}" ++ never, null);
+    t.row("fn f<H:Ro>(h:H){let x=m2(h,|_|pe()); need(x);}" ++ never, null);
+    t.row("fn f(){need(m(|_|pe::<W<bool>>()))}" ++ never, true);
+    t.row("fn f(){need(m(p1))} fn p1<T>(n:N)->Pe<T>{loop{}}" ++ never, null);
+    t.row("fn f(){need(m(p1))} fn p1<T>(n:u8)->Pe<T>{loop{}}" ++ never, true);
     // An async closure is cloned and copied as its captures are.
     t.row("fn f(x:u8,d:D){cl(async move||{see(&d)}); cp(async move||{see(&x)}); cp(async||{see(&x)});}", null);
     t.row("fn f(d:D){let c=async move||{see(&d)}; let e=c.clone(); cl(c); cl(e);}", null);
