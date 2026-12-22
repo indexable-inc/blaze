@@ -70,16 +70,7 @@ const Counts = struct {
             if (crate.resolved != crate.total and crate.faults().len == 0) try c.note(keep, "unresolved names", 1);
         }
         const root = input.root;
-        const ts: rust.ty.Types = .{ .global = try a.create(rust.ty.Global), .local = try a.create(rust.ty.Types.Local) };
-        try ts.global.init(a);
-        try ts.local.?.init(a);
-        var db = try DB.init(a, symbols, ts.global, input.crates, sizes, 1);
-        var q = db.worker(a, 0);
-        q.current = root.options.id;
-        q.buildIndex() catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            error.Cycle, error.Reported => try c.note(keep, "incomplete impl index", 1),
-        };
+        var bodies: std.ArrayList(rust.ids.Def) = .empty;
         for (root.rows.items(.kind), 0..) |kind, i| {
             if (kind != .fn_ and kind != .assoc_fn and kind != .const_ and kind != .assoc_const and kind != .static) continue;
             const d = try rust.ids.Def.init(root.options.id, @intCast(i));
@@ -92,7 +83,29 @@ const Counts = struct {
                     continue;
                 },
             }
-            c.total += 1;
+            try bodies.append(a, d);
+        }
+        c.total = bodies.items.len;
+        const ts: rust.ty.Types = .{ .global = try a.create(rust.ty.Global), .local = try a.create(rust.ty.Types.Local) };
+        try ts.global.init(a);
+        try ts.local.?.init(a);
+        var db = DB.init(a, symbols, ts.global, input.crates, sizes, 1) catch |err| {
+            if (err != error.DuplicateLanguageItem) return err;
+            var seen = std.EnumSet(rust.query.LangItem).empty;
+            for (input.crates) |crate| for (crate.langItems()) |entry| {
+                const item = std.meta.stringToEnum(rust.query.LangItem, symbols.get(entry.name)) orelse continue;
+                if (seen.contains(item)) try c.note(keep, try std.fmt.allocPrint(a, "duplicate lang {s}", .{@tagName(item)}), 1);
+                seen.insert(item);
+            };
+            return err;
+        };
+        var q = db.worker(a, 0);
+        q.current = root.options.id;
+        q.buildIndex() catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.Cycle, error.Reported => try c.note(keep, "incomplete impl index", 1),
+        };
+        for (bodies.items) |d| {
             _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
             const reason = c.one(l.scratch.allocator(), ts, &q, root, d) catch |err| switch (err) {
                 error.OutOfMemory => return err,
