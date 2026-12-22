@@ -59,8 +59,6 @@ fn columns(c: anytype) anyerror!t.Typed {
     const a = c.a;
     const b = c.b;
     const n = b.exprs.len;
-    const ts = c.ts;
-    const q = c.q;
     const adjustments = try a.alloc(t.Adjust, c.changes.items.len);
     for (1..n + 1) |i| c.adjust_at[i] += c.adjust_at[i - 1];
     var k = c.changes.items.len;
@@ -89,7 +87,7 @@ fn columns(c: anytype) anyerror!t.Typed {
         .opaque_defs = c.hidden.items,
         .faults = &.{},
     };
-    if (try @import("../passes/mod.zig").run(a, ts, q, b, &result)) |f| return rejected(a, f);
+    if (try @import("../passes/mod.zig").checked(c, &result)) |f| return rejected(a, f);
     return result;
 }
 
@@ -114,6 +112,8 @@ pub fn Context(comptime Q: type) type {
         cache: *types.solve.Cache,
         env: ?T = null,
         scope: ?std.AutoHashMapUnmanaged(ids.Def, void) = null,
+        method_goals: std.AutoHashMapUnmanaged(T, bool) = .empty,
+        method_names: std.AutoHashMapUnmanaged(ids.Symbol, []const ids.Def) = .empty,
         expr_ty: []T,
         pat_ty: []T,
         local_ty: []T,
