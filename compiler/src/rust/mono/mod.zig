@@ -90,7 +90,7 @@ const Flow = struct {
 
     fn run(f: Flow, h: *const hir.Body, t: *const typed_tree.Typed, children: ?*std.ArrayList(Body), part: flows.Part) !flows.Result {
         const s = f.queue;
-        return flows.family(s.scratch, s.ts, s.q, &s.solve_cache, h, t, f.output, f.home.options.edition, f.overflow, children, part);
+        return flows.family(s.scratch, s.ts, s.q, if (part == .instance) &s.solve_cache else &s.proof_cache, h, t, f.output, f.home.options.edition, f.overflow, children, part);
     }
     fn body(f: Flow, h: *const hir.Body, t: *const typed_tree.Typed, children: *std.ArrayList(Body), part: flows.Part) !Body {
         const result = f.run(h, t, children, part) catch |err| return f.queue.refused(.flow, err);
@@ -134,16 +134,51 @@ const Reveal = struct {
         if (s.ts.tag(x) != .alias) return x;
         const alias = s.ts.get(x).alias;
         if (alias.kind != .opaque_) return x;
-        const owner = @import("../types/query.zig").definer(s.q, alias.def) orelse return error.GapOpaqueDefinition;
+        const query = @import("../types/query.zig");
+        const owner = query.definer(s.q, alias.def) orelse return error.GapOpaqueDefinition;
+        if (s.q.kind(owner) == .type_alias) {
+            var known: ?T = null;
+            for (s.q.opaqueOwners(owner)) |d| {
+                const value = try self.visit(try self.aliased(d, alias.def, alias.args));
+                if (known) |k| if (k != value) return error.GapOpaqueInstantiation;
+                known = value;
+            }
+            return known orelse error.GapOpaqueDefinition;
+        }
         // The impl that `Self` selects declares its own.
         if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return error.GapTraitOpaque;
         switch (s.q.kind(owner)) {
             .fn_, .assoc_fn => {},
             else => return error.GapOpaqueDefinition,
         }
-        for ((try s.checkedBody(owner)).body.t.opaque_defs) |found| if (found.def == alias.def)
-            return self.visit(try fold.subst(s.ts, found.ty, alias.args));
+        return self.visit(try fold.subst(s.ts, (try valueOf(s, owner, alias.def)).ty, alias.args));
+    }
+
+    fn valueOf(s: *Queue, owner: Def, def: Def) !typed_tree.Opaque {
+        for ((try s.checkedBody(owner)).body.t.opaque_defs) |found| if (found.def == def) return found;
         return error.GapOpaqueDefinition;
+    }
+
+    /// The value that `owner` gives the opaque type `def` of an alias. It is in the parameters of `owner`,
+    /// and the names that `owner` gave the alias's own say which of `args` each is.
+    fn aliased(self: *Reveal, owner: Def, def: Def, args: tys.List) !T {
+        const s = self.queue;
+        const found = try valueOf(s, owner, def);
+        const named = s.ts.items(found.args orelse return error.GapOpaqueDefinition);
+        const given = s.ts.items(args);
+        if (named.len != given.len) return error.GapOpaqueDefinition;
+        const generics = try s.q.generics(owner);
+        const own = s.ts.items(try s.q.identity(owner));
+        if (own.len != generics.count()) return error.GapOpaqueDefinition;
+        const out = try s.a.alloc(tys.Arg, own.len);
+        for (out, own) |*slot, param| {
+            // The body's check refused a value with a parameter that the alias does not name, so this one is not in it.
+            slot.* = if (param.sort == .region) .of(.region, .re_erased) else param;
+            if (param.sort != .region) for (named, given) |name, arg| if (name.term() == param.term()) {
+                slot.* = arg;
+            };
+        }
+        return fold.subst(s.ts, found.ty, try s.ts.list(out));
     }
 };
 
@@ -179,7 +214,7 @@ pub const Queue = struct {
     q: *DB.Worker,
     scratch: A,
     out: *Product,
-    c: ids.Symbol,
+    c: calls.Foreign,
     /// `extern "rust-call"`. Its last parameter is one tuple here, so it is Rust's own convention.
     tupled: ids.Symbol,
     jobs: std.ArrayList(Job) = .empty,
@@ -195,7 +230,10 @@ pub const Queue = struct {
     /// Null while the body's borrows are being proved, which can need the value of a constant.
     checked: IdMap(Def, ?Checked) = .empty,
     pool: code.constants.Pool,
+    /// For instances: it looks through opaque types.
     solve_cache: types.solve.Cache = .{},
+    /// For the proof of a body as its source says it.
+    proof_cache: types.solve.Cache = .{},
     type_names: types.digest.Names = .{},
     records: code.records_api.Table = .empty,
     layout: layouts.Cache(*DB.Worker),
@@ -211,6 +249,19 @@ pub const Queue = struct {
     arena: ?*std.heap.ArenaAllocator = null,
     answers: IdMap(Item, Answer) = .empty,
 
+    /// What asks a queue has its address, so it is where it stays by now.
+    fn attach(self: *Queue) void {
+        self.layout.normalizer = .{ .context = self, .run = Queue.normal };
+        self.solve_cache.reveal = .{ .context = self, .run = Queue.revealed };
+        self.proof_cache.proved = &self.solve_cache;
+        self.q.evaluator = self;
+    }
+
+    fn revealed(context: *anyopaque, t: T) anyerror!T {
+        var reveal: Reveal = .{ .queue = @ptrCast(@alignCast(context)) };
+        return reveal.visit(t);
+    }
+
     /// The worker's one evaluator: code generation's queue, or one that the first constant in a type creates.
     pub fn evaluator(q: *DB.Worker) !*Queue {
         if (q.evaluator) |queue| return @ptrCast(@alignCast(queue));
@@ -222,9 +273,8 @@ pub const Queue = struct {
         try local.init(a);
         const arena = try a.create(std.heap.ArenaAllocator);
         arena.* = .init(q.query_scratch orelse a);
-        queue.* = .{ .layout = .{ .arena = a, .types = q.types, .items = q }, .a = a, .scratch = arena.allocator(), .arena = arena, .q = q, .out = out, .c = try q.symbol("C"), .tupled = try q.symbol("rust-call"), .ts = .{ .global = q.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
-        queue.layout.normalizer = .{ .context = queue, .run = Queue.normal };
-        q.evaluator = queue;
+        queue.* = .{ .layout = .{ .arena = a, .types = q.types, .items = q }, .a = a, .scratch = arena.allocator(), .arena = arena, .q = q, .out = out, .c = try .init(q, .symbol), .tupled = try q.symbol("rust-call"), .ts = .{ .global = q.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
+        queue.attach();
         q.evaluator_scratch = arena;
         return queue;
     }
@@ -236,7 +286,7 @@ pub const Queue = struct {
         const fault = self.out.fault;
         const step = self.out.step;
         const at = self.out.constant;
-        const prior = self.q.faults.items.len;
+        const mark = self.q.mark();
         const answer: Answer = if (self.structural(key)) |t| .{ .value = t } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.GapOpenInstance => .open,
@@ -245,9 +295,9 @@ pub const Queue = struct {
                 self.q.cycles += 1;
                 break :cycle .cycle;
             },
-            else => .{ .fault = if (self.q.faults.items.len > prior) .{ .state = self.q.faults.items[prior].state, .text = self.q.faults.items[prior].reason } else .{ .state = .of(err), .text = self.out.fault orelse @errorName(err) } },
+            else => .{ .fault = if (self.q.since(mark)) |f| .{ .state = f.state, .text = f.reason } else .{ .state = .of(err), .text = self.out.fault orelse @errorName(err) } },
         };
-        self.q.faults.shrinkRetainingCapacity(prior);
+        self.q.forget(mark);
         self.out.fault = fault;
         self.out.step = step;
         self.out.constant = at;
@@ -380,7 +430,7 @@ pub const Queue = struct {
 
     fn normal(context: *anyopaque, t: T) anyerror!T {
         const self: *Queue = @ptrCast(@alignCast(context));
-        return self.represent(t, T.no_args);
+        return self.settled(try witness.represent(self.ts, try self.normalized(t, T.no_args)));
     }
 
     /// The type a value has in code. A function item keeps the name the program gives it, wherever it
@@ -417,7 +467,16 @@ pub const Queue = struct {
         return self.ts.make(.{ .fn_def = .{ .def = item.def, .args = try witness.represent(self.ts, item.args) } });
     }
 
+    /// The type that code uses for `term`, its layout recorded.
     pub fn concrete(self: *Queue, term: T, args: T) anyerror!T {
+        const result = try self.normalized(term, args);
+        try code.records_api.remember(&self.records, self.a, &self.layout, result);
+        return result;
+    }
+
+    /// Records nothing. A layout asks this for a field's type, also for the field behind a pointer to the
+    /// type that it is computing, whose own layout has no answer yet.
+    fn normalized(self: *Queue, term: T, args: T) anyerror!T {
         const ts = self.ts;
         var result = if (args == T.no_args) term else try fold.subst(ts, term, args);
         const open = ts.flags(result);
@@ -448,7 +507,6 @@ pub const Queue = struct {
         const f = ts.flags(result);
         if (f.has_err or f.has_infer or f.has_placeholder or f.has_param) return error.GapOpenInstance;
         if (f.has_alias) return error.GapInstanceNormalization;
-        try code.records_api.remember(&self.records, self.a, &self.layout, result);
         return result;
     }
 
@@ -487,37 +545,37 @@ pub const Queue = struct {
         if (signature.is_async) return error.GapAsyncBody;
         const sig = try self.represent(signature.sig, f.args);
         const abi = self.ts.get(sig).sig.abi;
-        if (abi != .empty and abi != self.c) {
+        if (abi != .empty and !self.c.has(abi)) {
             if (!std.mem.eql(u8, q.text(abi), "llvm-intrinsic")) return error.GapAbi;
             self.out.fault = try std.fmt.allocPrint(self.a, "GapVendorIntrinsic {s}", .{try adapters.linkName(self.a, q, f.def)});
             return error.GapVendorIntrinsic;
         }
         var c_sig = sig;
-        if (foreign) if (q.parent(f.def)) |owner| if (q.kind(owner) == .foreign_mod and abi == self.c and !has(q, owner, "link")) {
+        if (foreign) if (q.parent(f.def)) |owner| if (q.kind(owner) == .foreign_mod and self.c.has(abi) and !has(q, owner, "link")) {
             if (try self.globals.demand(self, try adapters.linkName(self.scratch, q, f.def), depth)) |id| {
                 return self.ids.put(self.a, key, .{ .id = id, .signature = sig });
             }
         };
         const symbol = if (self.dispatch.symbol(f.def)) |name| blk: {
             var s = self.ts.get(sig).sig;
-            s.abi = self.c;
+            s.abi = self.c.c;
             c_sig = try self.ts.make(.{ .sig = s });
             break :blk try self.out.module.internExternSym(self.a, name);
         } else if (foreign) blk: {
             const owner = q.parent(f.def) orelse return error.GapExternalSymbol;
             if (q.kind(owner) != .foreign_mod) return error.GapMethodDispatch;
-            if (abi != self.c) return error.GapForeignAbi;
+            if (!self.c.has(abi)) return error.GapForeignAbi;
             if (has(q, f.def, "link_ordinal")) return error.GapForeignName;
             break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self.a, q, owner, f.def));
         } else null;
-        if (symbol != null and abi == self.c) {
+        if (symbol != null and self.c.has(abi)) {
             const id = std.math.cast(u32, self.foreign.items.len) orelse return error.TooManyInstances;
             try self.foreign.append(self.a, f.def);
             return self.ids.put(self.a, key, .{ .id = id, .symbol = symbol, .signature = sig });
         }
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
         try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .location = try adapters.tracked(q, f.def) });
-        try self.jobs.append(self.a, .{ .external = symbol, .foreign = c_sig, .key = key, .depth = depth, .c = abi == self.c, .forward = forward });
+        try self.jobs.append(self.a, .{ .external = symbol, .foreign = c_sig, .key = key, .depth = depth, .c = self.c.has(abi), .forward = forward });
         if (forward) |to| if (to) |provider| try self.demand(provider, depth + 1);
         self.out.chain = @max(self.out.chain, depth);
     }
@@ -637,7 +695,7 @@ pub const Queue = struct {
         const instance = try unrolling.arguments(self.scratch, self.ts, args, base, checked.body.h.unrolled);
         var typed = try self.visit(checked.body.t, instance, 0, null);
         typed.args = instance;
-        const all = try unrolling.unroll(self, self.scratch, &checked.body.h, &typed, base, std.math.maxInt(u32));
+        const all = try self.unrolled(&checked.body.h, &typed, base, std.math.maxInt(u32));
         return flow.body(&all.h, &all.t, &children, .whole) catch |err| {
             if (err != error.FlowFault) return err;
             // A fault stays when copies are added, so its first copy is a binary search.
@@ -646,13 +704,22 @@ pub const Queue = struct {
             var high = all.copies;
             while (low < high) {
                 const most = low + (high - low) / 2;
-                const some = try unrolling.unroll(self, self.scratch, &checked.body.h, &typed, base, most);
+                const some = try self.unrolled(&checked.body.h, &typed, base, most);
                 const same = if (flow.run(&some.h, &some.t, &children, .whole)) |r| r == .fault and std.mem.eql(u8, @tagName(r.fault.code), fault) else |_| false;
                 if (same) high = most else low = most + 1;
             }
-            self.out.member = home.symbols.get((try unrolling.unroll(self, self.scratch, &checked.body.h, &typed, base, low)).last);
+            self.out.member = home.symbols.get((try self.unrolled(&checked.body.h, &typed, base, low)).last);
             return err;
         };
+    }
+
+    /// At most `most` copies of the members of each loop, with the types that only a member decides.
+    fn unrolled(self: *Queue, h: *const hir.Body, t: *const typed_tree.Typed, base: u32, most: u32) !unrolling.Body {
+        var all = try unrolling.unroll(self, self.scratch, h, t, base, most);
+        const args = all.t.args;
+        all.t = try self.visit(all.t, args, 0, null);
+        all.t.args = args;
+        return all;
     }
 
     // Instantiation never writes into the columns returned by flow.
@@ -781,7 +848,7 @@ pub const Queue = struct {
                 const key = try self.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
                 try self.demand(key, depth + 1);
                 const instance = self.ids.get(key) orelse return error.GapFloatRoutine;
-                if (self.ts.get(instance.signature).sig.abi != self.c) return error.GapFloatRoutine;
+                if (!self.c.has(self.ts.get(instance.signature).sig.abi)) return error.GapFloatRoutine;
                 self.routines.put(routine, instance);
             } else {
                 // `core` comes before the crate that defines them. Its position in `foreign` is never read.
@@ -789,7 +856,7 @@ pub const Queue = struct {
                 self.routines.put(routine, .{
                     .id = std.math.maxInt(ssa.FnId),
                     .symbol = try self.out.module.internExternSym(self.a, name),
-                    .signature = try routine.type(self.ts, self.c, half),
+                    .signature = try routine.type(self.ts, self.c.c, half),
                 });
             }
         }
@@ -805,7 +872,9 @@ pub const Queue = struct {
             // Drops are elaborated from these types, so each names what it owns.
             if (parent == null) {
                 const t = try fold.subst(self.ts, v, args);
-                return if (self.ts.flags(t).has_alias) self.concrete(t, T.no_args) else t;
+                // In the template of a member loop a type still names the member. `unrolled` resolves its copies.
+                const f = self.ts.flags(t);
+                return if (f.has_alias and !f.has_param) self.concrete(t, T.no_args) else t;
             }
             // A list holds the arguments of an item, which keep their witnesses.
             return if (self.ts.tag(v) == .list) self.concrete(v, args) else self.represent(v, args);
@@ -949,11 +1018,13 @@ pub const Queue = struct {
             },
             else => return false,
         };
-        return self.ts.get(sig).sig.abi == self.c;
+        return self.c.holds(self.ts.get(sig).sig.abi);
     }
 
-    /// Demands the function that tells the unwinder what a landing pad does.
+    /// Demands the function that tells the unwinder what a landing pad does. Every pad asks here first.
     pub fn personality(self: *Queue, depth: u32) !void {
+        // Windows raises structured exceptions, which need funclets in place of pads.
+        if (ssa.convention.host == .win64) return error.GapUnwindRuntime;
         if (self.out.module.personality != null) return;
         const d = self.q.lang(.eh_personality) orelse return;
         const key = try self.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
@@ -969,8 +1040,8 @@ pub const Queue = struct {
                 .resume_, .unreachable_ => {},
             }
             if (block.terminator == .unwind_resume and self.unwinding.@"resume" == null) {
-                // The Itanium interface, which Mach-O and ELF systems share. Windows has no such routine.
-                if (ssa.convention.host != .win64) self.unwinding.@"resume" = try self.out.module.internExternSym(self.a, "_Unwind_Resume");
+                // The Itanium interface, which Mach-O and ELF systems share.
+                self.unwinding.@"resume" = try self.out.module.internExternSym(self.a, "_Unwind_Resume");
             }
             if (code.unwind.edge(block.terminator) != .terminate) continue;
             const end: code.unwind.End = .of(block);
@@ -1157,9 +1228,8 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     if (measurement) |m| q.query_scratch = m.backing;
     const local = try a.create(tys.Types.Local);
     try local.init(a);
-    var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try root.intern("C"), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic() };
-    queue.layout.normalizer = .{ .context = &queue, .run = Queue.normal };
-    q.evaluator = &queue;
+    var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic() };
+    queue.attach();
     for (db.crates) |crate| for (crate.rows.items(.kind), 0..) |kind, i| {
         if (kind != .global_asm) continue;
         const d = try Def.init(crate.options.id, @intCast(i));
@@ -1213,7 +1283,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
                 3 => params[0].term() == T.i32 and queue.ts.tag(params[1].term()) == .ptr,
                 else => false,
             };
-            if (sig.abi != queue.c or !has(&q, d, "no_mangle") or !plain or params[params.len - 1].term() != T.i32) return error.GapMainAbi;
+            if (!queue.c.has(sig.abi) or !has(&q, d, "no_mangle") or !plain or params[params.len - 1].term() != T.i32) return error.GapMainAbi;
             try queue.seed(d);
         } else {
             if (sig.abi != .empty or sig.flags.is_unsafe or params.len != 1) return error.InvalidMain;

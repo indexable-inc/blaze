@@ -355,7 +355,7 @@ fn nameCodes(code: defs.Code) []const u16 {
 
 fn typedCodes(a: A, code: typed_tree.Code) A.Error![]const u16 {
     return switch (code) {
-        .gap, .other, .member_escapes => &.{},
+        .gap, .other, .member_escapes, .opaque_parameters => &.{},
         else => a.dupe(u16, &.{@backingInt(code)}),
     };
 }

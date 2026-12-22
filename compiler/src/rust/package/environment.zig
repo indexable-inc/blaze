@@ -24,7 +24,7 @@ pub fn planned(a: A, n: m.Node, opts: m.Options) ![]const m.Env {
     for (n.features) |feature| try out.append(a, .{ .name = try variable(a, "CARGO_FEATURE_", feature), .value = "1" });
     if (n.features.len != 0) try out.append(a, .{ .name = "CARGO_CFG_FEATURE", .value = try std.mem.join(a, ",", n.features) });
     var values: std.StringArrayHashMapUnmanaged(std.ArrayList(u8)) = .empty;
-    for (try cfg.flags(target)) |flag| {
+    for (try cfg.flags(target, if (n.host) .host else .target)) |flag| {
         const end = std.mem.findScalar(u8, flag, '=') orelse flag.len;
         const key = flag[0..end];
         if (std.mem.eql(u8, key, "debug_assertions") or std.mem.eql(u8, key, "test")) continue;

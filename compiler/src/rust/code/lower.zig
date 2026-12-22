@@ -352,6 +352,7 @@ pub const Context = struct {
             .use => |v| try c.operand(v),
             inline .binary, .unchecked => |x| blk: {
                 const left = try c.operandType(x.lhs);
+                if (places.pointer(c.ts, left)) break :blk try slices.compare(c, x.op, x.lhs, x.rhs);
                 if (wide(c.ts, left)) break :blk try limbs.compare(b, x.op, try c.pair(x.lhs), try c.pair(x.rhs), left == ty.Ty.prim(.i128));
                 const rhs = if ((x.op == .shl or x.op == .shr) and wide(c.ts, try c.operandType(x.rhs))) (try c.pair(x.rhs)).lo else try c.operand(x.rhs);
                 break :blk try binary(b, try c.integer(x.lhs), x.op, try c.operand(x.lhs), rhs);

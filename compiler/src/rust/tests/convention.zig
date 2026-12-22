@@ -427,7 +427,7 @@ fn agree(comptime target: Target, comptime s: Signature, a: A, types: *Types, bu
     errdefer std.debug.print("{t} args {any} result {t}\n", .{ target, s.args, s.result });
     const C = Convention(target, s);
     const zig_callee = @intFromPtr(&Callee(s, target).run);
-    const opts: abi.Options = .{ .records = &types.table, .c_abi = c_symbol, .target = target };
+    const opts: abi.Options = .{ .records = &types.table, .c_abi = .only(c_symbol), .target = target };
     var exported = opts;
     exported.export_c = true;
     var module: ssa.Module = .{};

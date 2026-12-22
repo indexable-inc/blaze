@@ -596,7 +596,9 @@ const Builder = struct {
                     .item => {},
                     .let => |l| {
                         const at = s.h.pat_origins[@backingInt(l.pat)];
+                        if (l.else_ != .none or s.h.pats[@backingInt(l.pat)] == .wild) try s.annotations.value(s, l.pat, null, at);
                         if (adjust.super(s, l)) |init| {
+                            try s.annotations.value(s, l.pat, null, at);
                             const base = s.active.items.len;
                             var kept = base;
                             const value = try adjust.initializer(s, l.pat, init, &kept);
@@ -624,6 +626,7 @@ const Builder = struct {
                             var base = s.active.items.len;
                             const value = if (l.init.unwrap()) |init| try adjust.initializer(s, l.pat, init, &base) else null;
                             const before = s.active.items.len;
+                            try s.annotations.value(s, l.pat, value, at);
                             try s.bind(l.pat, value, at);
                             const bindings = s.active.items[before..];
                             s.active.items.len = before;
@@ -639,7 +642,8 @@ const Builder = struct {
                     if (s.drops(l)) break true;
                 } else false;
                 if (waits) try s.tails.append(s.a, tail);
-                try s.optional(v.tail, d, o);
+                // A block that never ends has no value, whatever type it stands for.
+                if (v.tail != .none or s.t.expr_ty[i] != T.never) try s.optional(v.tail, d, o);
                 if (waits) s.tails.items.len -= 1;
                 if (!legacy or s.active.items.len == tail) {
                     try s.end(begin, o);
@@ -791,7 +795,9 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     }
     for (h.params, 1 + offset..) |p, i| {
         const j = @backingInt(p);
-        if (h.pats[j] != .bind and h.pats[j] != .wild) try s.bind(p, try s.read(s.locals.items[i].ty, .of(@fromBackingInt(@as(u32, @intCast(i))))), h.pat_origins[j]);
+        const at: g.Place = .of(@fromBackingInt(@as(u32, @intCast(i))));
+        try s.annotations.value(&s, p, .{ .copy = at }, h.pat_origins[j]);
+        if (h.pats[j] != .bind and h.pats[j] != .wild) try s.bind(p, try s.read(s.locals.items[i].ty, at), h.pat_origins[j]);
     }
     try s.into(h.value, .of(.ret));
     try s.end(0, o);

@@ -114,7 +114,9 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     {
         if (roots.len != 1) return error.GapConfinedRunner;
         var failed: usize = 0;
+        var chosen: usize = 0;
         for (fixtures) |sample| {
+            if (!wanted(opts.only, sample.file, &chosen)) continue;
             const path = try std.fs.path.join(a, &.{ roots[0], sample.file });
             const src = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(sample.source.len + 1)) catch |err| switch (err) {
                 error.FileNotFound, error.StreamTooLong => return error.GapConfinedRunner,
@@ -137,8 +139,9 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
         // The fixtures above have a core of their own, without a panic runtime.
         const panic = try library_cfg.panic();
         const lib = try library.Library.load(a, a, io, pool);
-        for ([_]programs.Program{.{ .name = "hello", .body = programs.hello }} ++ programs.all, 0..) |p, i| {
-            const source = if (i == 0) p.body else try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
+        for (programs.whole ++ programs.all, 0..) |p, i| {
+            if (!wanted(opts.only, p.name, &chosen)) continue;
+            const source = if (i < programs.whole.len) p.body else try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
             const start = now();
             // One refused program says nothing about the next, so go on and fail at the end.
             const made = try onLibrary(a, io, &lib, source, pool, w) orelse {
@@ -156,6 +159,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             try w.print("run: {s} executable matches rustc\n", .{p.name});
         }
         for (programs.packaged) |p| {
+            if (!wanted(opts.only, p.package, &chosen)) continue;
             const start = now();
             const source = try std.mem.concat(a, u8, &.{ programs.head, programs.put, p.body, "\n" });
             var unit: project.Unit = undefined;
@@ -177,9 +181,22 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             };
             try w.print("run: {s} confined executable matches rustc\n", .{p.package});
         }
+        if (chosen == 0) return error.UnknownProgram;
         try stats.print(w);
         return @intFromBool(failed != 0);
     }
+}
+
+/// `--only=a,b` runs the programs of those names.
+fn wanted(only: ?S, name: S, chosen: *usize) bool {
+    if (only) |text| {
+        var names_ = std.mem.splitScalar(u8, text, ',');
+        while (names_.next()) |n| {
+            if (std.mem.eql(u8, n, name)) break;
+        } else return false;
+    }
+    chosen.* += 1;
+    return true;
 }
 
 /// Each program sees only the library, never an earlier program. Null after `w` says why.
@@ -316,9 +333,6 @@ test "rust.mono code rung scores shared demands once in a package" {
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var out = std.Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{out.written()});
-    // The rung emits for this host only, and refuses the others by name.
-    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64)
-        return t.expectError(error.GapNativeTarget, @import("mod.zig").command(a, t.io, &.{ root, "--rung=code", "--jobs=1" }, &out.writer));
     try t.expectEqual(0, try @import("mod.zig").command(a, t.io, &.{ root, "--rung=code", "--jobs=1" }, &out.writer));
     try t.expect(std.mem.indexOf(u8, out.written(), "3 instances") != null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data =

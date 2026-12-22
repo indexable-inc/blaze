@@ -441,3 +441,93 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
         try t.expectEqual(expected, n.load(.monotonic));
     }
 }
+
+test "rust.body programs over one library share its answers and none of theirs" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Source = struct {
+        fn read(_: A, file: Str) !Str {
+            if (std.mem.eql(u8, file, "library")) return
+            \\#![no_core]
+            \\#[lang="sized"] pub trait Sized {}
+            \\#[lang="copy"] pub trait Copy {} impl Copy for i32 {}
+            \\pub trait Name { fn name(&self) -> i32; }
+            \\impl Name for i32 { fn name(&self) -> i32 { 1 } }
+            \\pub struct Pair<T>(pub T);
+            \\pub fn id<T>(x: T) -> T { x }
+            \\pub fn twice(x: i32) -> i32 { id(id(x)) }
+            \\pub fn wrong() -> i32 { true }
+            \\pub fn rests<T>(x: &T) -> i32 { x.name() }
+            \\pub fn broken(_: Missing) {}
+            ;
+            return
+            \\#![no_core] use library::{Name, Pair};
+            \\pub struct Mine; impl<T> Name for Pair<T> { fn name(&self) -> i32 { 2 } }
+            \\impl Name for Mine { fn name(&self) -> i32 { library::twice(3) } }
+            \\pub fn both(x: Mine) -> i32 { let p = library::id(Pair(x)); p.name() }
+            ;
+        }
+    };
+    var low = try rust.session.Session.init(a, &.{});
+    const library = try low.add(.{ .symbols = low.symbols, .id = @fromBackingInt(0), .name = "library", .file = "library", .read = Source.read, .edition = .rust2021 });
+    var base = try low.queries(1);
+    var first = base.worker(a, 0);
+    try first.buildIndex();
+    rust.body.stored.release(&first);
+    defer rust.body.stored.dismiss(&base);
+    var answers: [2][]const *const anyopaque = undefined;
+    for (&answers) |*answer| {
+        var high = try rust.session.Session.init(a, &.{library});
+        high.base = &base;
+        const root = try high.add(.{ .symbols = high.symbols, .id = @fromBackingInt(1), .name = "program", .file = "program", .read = Source.read, .edition = .rust2021, .deps = &.{.{ .name = "library", .crate = library }} });
+        try t.expectEqual(0, root.faults().len);
+        var db = try high.queries(1);
+        var q = db.worker(a, 0);
+        defer rust.body.stored.release(&q);
+        try q.buildIndex();
+        var seen: std.ArrayList(*const anyopaque) = .empty;
+        for ([_]*const rust.names.Crate{ library, root }) |c| for (0..c.rows.len) |i| {
+            const d = try rust.ids.Def.init(c.options.id, @intCast(i));
+            if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) continue;
+            const known = rust.body.stored.checked(&q, d) catch |err| {
+                try t.expectEqual(error.Reported, err);
+                continue;
+            };
+            if (c == library) try seen.append(a, known);
+            const name = c.text(q.name(d));
+            const good = !std.mem.eql(u8, name, "wrong") and !std.mem.eql(u8, name, "rests") and !std.mem.eql(u8, name, "broken");
+            errdefer std.debug.print("{s} {t}\n", .{ name, known.* });
+            if (q.row(d).place.node != .none and !(std.mem.eql(u8, name, "name") and q.kind(q.parent(d).?) == .trait)) try t.expectEqual(good, known.* == .body);
+        };
+        answer.* = seen.items;
+        // Each program reports the library's fault once, whoever met it first.
+        var missing: usize = 0;
+        for (q.faults.items) |f| missing += @intFromBool(f.def.crate == 0);
+        try t.expectEqual(1, missing);
+        // The same term from either side has one id, and only a program's own has its bit.
+        const mine = root.children(root.table.root);
+        const pair = for (library.children(library.table.root)) |d| {
+            if (std.mem.eql(u8, library.text(q.name(d)), "Pair")) break d;
+        } else unreachable;
+        const w = try q.reader();
+        const number: rust.ty.Kind = .{ .adt = .{ .def = pair, .args = try q.types.list(&.{.of(.ty, .i32)}) } };
+        try t.expectEqual(try w.types.make(number), try q.types.make(number));
+        const own = for (mine) |d| {
+            if (q.kind(d) == .struct_) break try q.typeOf(d);
+        } else unreachable;
+        try t.expect(@backingInt(own) & rust.ty.own_bit != 0);
+        try t.expect(@backingInt(try q.types.make(.{ .ref = .{ .region = .re_erased, .ty = own, .mutability = .not } })) & rust.ty.own_bit != 0);
+        // The library cannot ask about the program.
+        const prior = w.faults.items.len;
+        try t.expectError(error.Reported, w.typeOf(mine[1]));
+        try t.expectEqualStrings("the library asks about a crate above it", w.faults.items[prior].reason);
+    }
+    try t.expectEqualSlices(*const anyopaque, answers[0], answers[1]);
+    for (base.checks, 0..) |*n, i| {
+        const d = try rust.ids.Def.init(library.options.id, @intCast(i));
+        errdefer std.debug.print("{t} {d}\n", .{ library.row(d).kind, i });
+        try t.expect(n.load(.monotonic) <= 1);
+    }
+}

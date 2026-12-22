@@ -54,7 +54,10 @@ test "rust.code inline assembly runs with every kind of operand" {
         // A call of a function whose convention clobbers registers.
         .{
             "extern \"C\" fn add(a:u64,b:u64)->u64{a+b} fn f()->i32{let r:u64; unsafe{asm!(\"bl {f}\", f=sym add, inlateout(\"x0\") 30u64=>r, in(\"x1\") 7u64, clobber_abi(\"C\"));} r as i32}",
-            "extern \"sysv64\" fn unused(){} extern \"C\" fn add(a:u64,b:u64)->u64{a+b} fn f()->i32{let r:u64; unsafe{asm!(\"call {f}\", f=sym add, in(\"rdi\") 30u64, in(\"rsi\") 7u64, lateout(\"rax\") r, clobber_abi(\"C\"));} r as i32}",
+            "extern \"sysv64\" fn unused(){} extern \"C\" fn add(a:u64,b:u64)->u64{a+b} fn f()->i32{let r:u64; unsafe{asm!(" ++ (if (builtin.os.tag == .windows)
+                "\"sub rsp, 32\", \"call {f}\", \"add rsp, 32\", f=sym add, in(\"rcx\") 30u64, in(\"rdx\") 7u64, lateout(\"rax\") r, clobber_abi(\"C\")"
+            else
+                "\"call {f}\", f=sym add, in(\"rdi\") 30u64, in(\"rsi\") 7u64, lateout(\"rax\") r, clobber_abi(\"C\")") ++ ");} r as i32}",
         },
         // The address of a constant static and of one that changes.
         .{

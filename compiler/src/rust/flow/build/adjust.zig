@@ -342,17 +342,28 @@ pub fn borrow(s: anytype, b: anytype, p: g.Place, d: g.Place, o: h.Origin) !void
 
 pub const Annotations = struct {
     types: @import("std").ArrayList(ty.Ty) = .empty,
+    /// The type of a binding that takes the whole value: its local has it.
     patterns: IdMap(h.Pat, u32) = .empty,
+    /// The type of any other pattern: the value that it takes apart has it.
+    values: IdMap(h.Pat, u32) = .empty,
     casts: IdMap(h.Expr, u32) = .empty,
     written: @import("std").ArrayList(g.Written) = .empty,
     items: IdMap(h.Expr, g.WrittenRange) = .empty,
+
+    pub fn value(self: *const Annotations, s: anytype, p: h.Pat, v: ?g.Operand, o: h.Origin) !void {
+        const index = self.values.get(p) orelse return;
+        switch (v orelse return error.GapPatternAnnotation) {
+            .copy, .move => |taken| try s.emit(.{ .ascribe = .{ .place = taken, .annotation = index, .variance = .covariant } }, o),
+            else => return error.GapPatternAnnotation,
+        }
+    }
 
     pub fn collect(self: *Annotations, s: anytype) !void {
         for (s.t.annotations) |ann| {
             switch (ann.on) {
                 .pat => |p| {
-                    if (s.h.pats[@backingInt(p)] != .bind or s.t.pat_mode[@backingInt(p)] != .move) return error.GapPatternAnnotation;
-                    try self.patterns.put(s.a, p, @intCast(self.types.items.len));
+                    const simple = s.h.pats[@backingInt(p)] == .bind and s.t.pat_mode[@backingInt(p)] == .move;
+                    try (if (simple) &self.patterns else &self.values).put(s.a, p, @intCast(self.types.items.len));
                     try self.types.append(s.a, ann.ty);
                 },
                 .expr => |e| {
