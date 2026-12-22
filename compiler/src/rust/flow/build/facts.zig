@@ -34,6 +34,7 @@ pub const Facts = struct {
     /// See `check/loans.zig`.
     args: ty.List = .no_args,
     paid: ?*@import("../check/constrain.zig").Paid = null,
+    needs: ?*@import("../check/constrain.zig").Needs = null,
     part: Part = .whole,
     captured: []const typed.Capture = &.{},
     mutable: []const bool = &.{},
@@ -54,8 +55,6 @@ pub const Facts = struct {
     /// Types that nothing proves `Sized`. Their values have no temporary.
     unsized: IdMap(ty.Ty, void) = .empty,
     statics: IdMap(ids.Def, struct { mutability: ty.Mutability, thread: bool }) = .empty,
-    /// The body takes the address of a `#[thread_local]` static.
-    threads: bool = false,
     constants: IdMap(ids.Def, void) = .empty,
     /// Expressions whose value is made once and lives forever.
     promoted: @import("promote.zig").Roots = .{},
@@ -527,7 +526,6 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             const node = q.node(r.item.def);
             if (node != .item_static) return error.GapStaticOrigin;
             const thread = @import("../../items/data.zig").hasAttribute(q, r.item.def, "thread_local");
-            facts.threads = facts.threads or thread;
             try facts.statics.put(a, r.item.def, .{ .mutability = if (node.item_static.flags.is_mut) .mut else .not, .thread = thread });
         },
         .const_, .assoc_const => try facts.constants.put(a, r.item.def, {}),

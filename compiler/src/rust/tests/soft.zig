@@ -162,6 +162,8 @@ fn value(comptime T: type, rng: std.Random, i: usize) T {
 }
 
 test "rust.code soft floats agree with the evaluator and with Zig" {
+    // As in convention.zig.
+    if (@import("builtin").zig_backend == .stage2_x86_64) return error.SkipZigTest;
     if (native.callable.len == 0) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

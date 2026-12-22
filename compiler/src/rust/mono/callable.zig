@@ -2,6 +2,7 @@
 //! the `Fn` methods of closures, functions and function pointers, and the end of what a box owns. Each is a flow graph, so the
 //! evaluator, both targets and the drop glue read it like any other.
 const std = @import("std");
+const query = @import("../types/query.zig");
 const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
 const typing = @import("../types/mod.zig");
@@ -20,10 +21,7 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
         .closure => {
             var owner = q.parent(f.def) orelse return error.GapClosureOwner;
             while (q.kind(owner) == .closure) owner = q.parent(owner) orelse return error.GapClosureOwner;
-            const args = ts.items(f.args);
-            const n = (try q.generics(owner)).count();
-            if (n > args.len) return error.GapClosureOwner;
-            _ = try queue.graph(try .complete(queue, owner, try ts.list(args[0..n])));
+            _ = try queue.graph(try .complete(queue, owner, try query.front(q, ts, owner, f.args)));
             if (!queue.closures.items.contains(key)) return error.GapClosureOwner;
             return true;
         },
