@@ -49,7 +49,10 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
             return opaqueType(q, owner, &c, d);
         },
         .static, .const_, .assoc_const => c.output = .re_static,
-        .impl => c.impl_region = &header,
+        .impl => {
+            c.impl_region = &header;
+            c.shown = true;
+        },
         .field, .type_alias => {},
         .param_const, .assoc_type => c.named = true,
         else => return q.fail(d, "definition has no declared type"),
@@ -79,6 +82,12 @@ pub fn selfType(q: anytype, d: Def) Error!ty.Ty {
 
 pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Region {
     return noted(q, d, c, t, false);
+}
+
+/// Whether `d` is an `async fn` with a body: see `Context.shown`.
+pub fn shows(q: anytype, d: Def) bool {
+    const n = q.node(d);
+    return n == .item_fn and n.item_fn.flags.is_async and n.item_fn.body != .none;
 }
 
 /// The lifetime that a path does not show: `R` for `R<'_>`.
@@ -132,6 +141,7 @@ fn resolve(q: anytype, d: Def, c: *Context, t: tree.OptToken, unseen: bool) Erro
             return q.fail(d, "E0261");
         }
     }
+    if (unseen and c.shown and (c.impl_region != null or c.input)) return q.fail(d, "E0726");
     if (c.impl_region) |next| {
         const i = next.*;
         const g = try q.generics(if (q.kind(d) == .param_impl) q.parent(d) orelse return q.fail(d, "argument owner") else d);
