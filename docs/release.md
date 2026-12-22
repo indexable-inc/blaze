@@ -1,69 +1,64 @@
 ---
 status: current
-summary: "Releases: what release.yaml builds and publishes, the R2 layout, the smoke corpus and installing a channel."
+summary: "Releases: the three workflows, what an archive holds, the R2 layout, the smoke corpus and installing a channel."
 ---
 # Releases
 
-Both channels name `0.20261202.0`, for macOS on ARM64 and Linux on ARM64: the newest release that
-runs on both. `.github/workflows/channel.yml` moves a channel, after it installs the version on both
-systems and runs a program with it.
+Three workflows, each with one job to do:
 
-No release has been published since 8 December 2026. `.github/workflows/release.yaml` builds blaze with
-the release that `.github/blaze-cli-version` names; each of its runs since 3 December failed or was
-cancelled, and it has been switched off on GitHub since 11 December. It also writes `.gz` files that
-`site/install.sh` cannot install. Do not start it before it is replaced.
+| workflow | does |
+|---|---|
+| `archive.yml` | builds an archive for each system, uses it as a new user does, and publishes nothing. Pull requests that touch a release run it too. |
+| `release.yaml` | by hand, on `main`: runs `archive.yml`, signs the archives, publishes them to R2 and GitHub, then runs `install.yml`. It moves no channel. |
+| `channel.yml` | by hand: runs `install.yml` for a published version, then points `stable` or `canary` at it. |
 
-## Versioning
+    gh workflow run release.yaml -f version=0.20261222.0
+    gh workflow run channel.yml -f channel=canary -f version=0.20261222.0
 
-Public `stable` drops use Minecraft-style `MAJOR.MINOR` milestones (`0.1` -> `0.2` -> `0.3`...,
-with `0.X.Y` for bugfix patches between drops), while daily bleeding-edge builds on `canary` keep
-dated `0.YYYYMMDD.N` tags (`promote_stable=false`) so engineering ships continuously without
-burning public version numbers. `1.0` is cut once the core Rust drop-in contract is stabilized
-with few bugs on real macOS/Linux Cargo workspaces (including native `build.rs` / `-sys` crates);
-after `1.0`, releases continue on `1.x` (or year-based drops) and `2.0` is reserved for a genuine
-full-stack paradigm shift. See [landing](../.agents/skills/landing/SKILL.md).
+A version is `0.YYYYMMDD.N`. A version once published never changes; a bad one gets a successor.
+
+## What an archive holds
+
+`blaze` is the native compiler (`compiler/`). `blaze-old` beside it is the older Rust compiler, from the
+release `0.20261202.0`, the last one that it could build of itself. The native one starts it for each
+command in the table of `compiler/src/cli/older.zig`, and for options that it does not know itself.
+`release rows` fails when the native one passes what a row of the table is there for, so a row goes as
+soon as it can. `blaze --old COMMAND` and `blaze --new COMMAND` choose by hand.
+
+| system | archive holds |
+|---|---|
+| macOS on ARM64, Linux on ARM64 | both compilers |
+| Linux on x86-64 | the native compiler only: the older one was never published for it |
+| Windows | no archive |
+
+`compiler/tools/release` writes the archives and tests them. Nothing in it calls another program for
+that, and the same input gives the same bytes on every machine. It pins the older compiler's archives
+by SHA-256.
+
+The archive does not hold two things that the native compiler needs: the source of the standard library
+(9 MB) and, on macOS, Zig, whose C compiler build scripts use (54 MB). `compiler/src/store/pins.zig` pins
+both by SHA-256, and the first command that needs one fetches it into `~/.blaze`. The library is Rust's
+own with `compiler/library.patch`. After a change to the patch, run this and pin the checksum it prints:
+
+    cd compiler && zig build release -- library library.patch /tmp/native
 
 ## Where the bytes are
 
-Everything fetched from blaze's own releases comes from one place, the R2 bucket
-`blaze-releases` at its custom domain `https://blaze-releases.ix.dev`, served from Cloudflare's
-edge: a release's archive and sums, the channels' pointers, the standard library's source
-archive, install.sh's download (CI's stage 0 too, `.github/actions/blaze`) and the pinned LLVM
-(`pins/llvm.json`'s `release`, which `llvm.py fetch` reads). The v2 binary fetches none of it. GitHub's release CDN ran at 0.3 to 0.55 MB/s per download from a
-developer's Mac on 2026-11-05, minutes for a 155 MB archive. GitHub is no fallback: a key R2
-lacks is an error naming it (install.sh's `BLAZE_RELEASES` names another place laid out the same). Every
-byte is still checked against its pinned hash before use (the release's `SHA256SUMS` and
-`B3SUMS`, the library's digest, the pin's sha256), so the bucket and the edge are trusted for
-availability, not for content.
+Everything comes from one place, the R2 bucket `blaze-releases` at `https://blaze-releases.ix.dev`.
+GitHub has a copy of each release, for people; no program reads it. Every byte is checked against a
+pinned checksum or the release's `SHA256SUMS`.
 
 | key | what | `Cache-Control` |
 |---|---|---|
-| `v<version>/<asset>` | each asset of a release: `blaze-v<version>-<triple>.tar.gz` and its `.sha256`, `SHA256SUMS`, `B3SUMS`, `library-<digest>.tar.xz` | a year, `immutable` |
-| `channels/<channel>` | the version `stable` or `canary` names, and a newline | 60 s |
-| `native/<name>` | a pinned native input's archive (`llvm.json`'s targets), its name ending in its sha256's first 16 hex digits | a year, `immutable` |
-
-A version is one release for good, and a native archive's name carries its hash (a rebuild gets
-a new name), so the immutable keys never change bytes and are cached at the edge and by clients.
-
-`scripts-release/src/bin/r2_put.rs` owns the layout. The `release.yaml` workflow invokes
-`$BLAZE_SCRIPTS/r2_put` through `.github/scripts/release-publish.sh` with `"run": true` to upload
-release assets and channel pointers directly to R2. The uploader signs requests with pure-Rust AWS
-SigV4 and streams uploads through `curl` using `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, and
-`R2_SECRET_ACCESS_KEY`. A dry run without `"run": true` prints the planned `PUT` list.
-To backfill an existing release, set those variables and run these commands.
-
-    gh release download v0.2 -R indexable-inc/blaze -D out
-    blaze run -q -p scripts-release --bin r2_put -- '{"kind": "release", "tag": "v0.2", "dir": "out", "run": true}'
-
-R2 holds every release from v0.20261105.1 on (.1 and .4, the pin on 2026-11-05), v0.20261027.0
-(stable on 2026-11-05) and LLVM 23.1.4 at e152d9fa2bc2. A pin to an older release fails until it
-is put there the same way.
+| `v<version>/<asset>` | `blaze-v<version>-<triple>.tar.gz` and `SHA256SUMS` | a year, `immutable` |
+| `channels/<channel>` | the version that `stable` or `canary` names, and a newline | 60 s |
+| `native/<name>` | an input that blaze fetches; its name ends in the first 16 digits of its SHA-256 | a year, `immutable` |
+| `install.sh` | `site/install.sh` with stable's checksums in it; `channel.yml` writes it | 60 s |
 
 ## The smoke corpus
 
 `harness/smoke/` holds small programs that must build and run correctly with `blaze run` and
-`blaze test`, each with the output it must print, and the projects (`smoke.json`); the release
-smoke gate runs via `scripts/src/bin/smoke.rs` (`harness/versus/`).
+`blaze test`, each with the output it must print, and the projects (`smoke.json`). They run by hand with `scripts/src/bin/smoke.rs` (`harness/versus/`).
 
 - **std** (no dependencies):
   `HashMap` insert and iterate, `thread::spawn` + `join`, `thread_local!`, `Mutex`/`OnceLock`/
@@ -102,15 +97,9 @@ smoke gate runs via `scripts/src/bin/smoke.rs` (`harness/versus/`).
 
 ## Before a stable release
 
-Both must pass on the commit being tagged:
-
-1. `ci.yml`: the native compiler's tests on macOS, Linux and Windows.
-2. `ecosystem.yml`: the released Rust compiler builds every `stable-required` project in
-   `ci/ecosystem.json` and runs its smoke commands. `climbing` projects are reported and block nothing.
-
-Then install the archive with `site/install.sh` in an empty home on each system and run
-`blaze run` and `blaze test` on a new project. Publish only after that works. Two releases in
-December 2026 were published without this step, and could not run on the Macs people had.
+`channel.yml` refuses to move a channel to a version that fails `install.yml`. Before `stable`, `ci.yml`
+must pass on the commit, and `ecosystem.yml` for the version: it builds every `stable-required` project in
+`ci/ecosystem.json`.
 
 ## Hermetic CI
 
