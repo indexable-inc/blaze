@@ -184,7 +184,7 @@ pub const Table = struct {
         seen: IdMap(Term, void) = .empty,
         pub fn visit(w: *Watch, t: Term) anyerror!Term {
             const self = w.table;
-            if (!self.ts.flags(t).has_infer or (try w.seen.getOrPut(self.a, t)).found_existing) return t;
+            if (!t.isLocal() or (try w.seen.getOrPut(self.a, t)).found_existing) return t;
             if (self.root(t)) |id| {
                 const entry = try self.watched.getOrPutValue(self.a, id, 0);
                 entry.value_ptr.* |= w.set;
@@ -326,10 +326,7 @@ pub const Table = struct {
     // would require undo entries for ordinary reads in probes.
     pub fn root(self: *const Table, t: Term) ?u32 {
         if (!t.isLocal()) return null;
-        var id = switch (self.ts.get(t)) {
-            inline .infer, .re_infer, .ct_infer => |v| v.id,
-            else => return null,
-        };
+        var id = self.ts.variable(t) orelse return null;
         const parents = self.rows.items(.parent);
         while (parents[id] != id) id = parents[id];
         return id;

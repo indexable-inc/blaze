@@ -35,7 +35,7 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
 
 const Space = enum { local, label, lifetime, macro };
 const Key = struct { name: ids.Symbol, context: ids.Context, space: Space };
-const Entry = struct { key: Key, res: Res, prev: ?usize, label_scope: u32, region: usize = 0 };
+const Entry = struct { key: Key, res: Res, prev: ?usize, label_scope: u32, constants: u32, region: usize = 0 };
 const Region = struct {
     def: ids.Def,
     constrained: bool = false,
@@ -50,6 +50,8 @@ pub const Walk = struct {
     c: *Crate,
     owner: ids.Def,
     enclosing: ?ids.Def = null,
+    /// Those before the closure that comes next.
+    attrs: []const Place = &.{},
     at: Place,
     heads: IdMap(Key, usize) = .empty,
     stack: std.ArrayList(Entry) = .empty,
@@ -59,6 +61,8 @@ pub const Walk = struct {
     /// What `impl Trait` is outside a signature's own types: its own type, one more parameter, or not allowed.
     impls: enum { opaque_, parameter, refused } = .opaque_,
     barrier: u32 = 0,
+    /// How many constants inside the body are around this place.
+    constants: u32 = 0,
     depth: u32 = 0,
     recursion: u32 = 0,
     macro_depth: u32 = 0,
@@ -106,14 +110,14 @@ pub const Walk = struct {
         try w.c.record(w.at, .{ .res = res });
     }
     fn missing(w: *Walk, name: ids.Symbol) !void {
-        try w.c.fault(w.at, .unresolved_path, w.c.symbols.get(name));
+        try w.c.fault(w.at, if (w.c.outerParameter(w.owner, name, .types)) .outer_parameter else .unresolved_path, w.c.symbols.get(name));
         try w.set(.err);
     }
     fn push(w: *Walk, k: Key, res: Res) !void {
         const slot = try w.heads.getOrPut(w.a, k);
         const prev = if (slot.found_existing) slot.value_ptr.* else null;
         slot.value_ptr.* = w.stack.items.len;
-        try w.stack.append(w.a, .{ .key = k, .prev = prev, .res = res, .label_scope = w.barrier });
+        try w.stack.append(w.a, .{ .key = k, .prev = prev, .res = res, .label_scope = w.barrier, .constants = w.constants });
     }
     fn restore(w: *Walk, n: usize) void {
         while (w.stack.items.len > n) {
@@ -223,7 +227,13 @@ pub const Walk = struct {
         var first: ?Res = null;
         if (ns == .values and p.global == .no and p.qself == .none and segments.len == 1) {
             const k = w.key(t.token(segments[0]), .local);
-            if (w.lexical(k)) |e| first = e.res;
+            if (w.lexical(k)) |e| {
+                if (e.constants != w.constants) {
+                    try w.c.fault(w.at, .constant_local, w.c.symbols.get(k.name));
+                    return w.set(.err);
+                }
+                first = e.res;
+            }
         }
         var r = try w.c.resolvePath(w.owner, w.at, ns, first);
         // A module shadows a primitive as a prefix, never as a bare type.
@@ -243,14 +253,20 @@ pub const Walk = struct {
     }
     fn bind(w: *Walk, p: @FieldType(tree.Node, "pat_bind")) anyerror!void {
         const k = w.key(p.name, .local);
-        if (!p.flags.by_ref and !p.flags.is_mut and p.sub == .none) {
-            if (w.c.candidate(w.owner, k.name, .values)) |r| {
-                if (r == .def) {
-                    const row = w.c.row(r.def);
-                    if (row.kind == .const_ or row.kind == .assoc_const or row.kind == .param_const or row.kind == .constructor or row.kind == .variant) return w.set(r);
-                }
+        if (w.c.candidate(w.owner, k.name, .values)) |r| if (r == .def) {
+            const plain = !p.flags.by_ref and !p.flags.is_mut and p.sub == .none;
+            const constant_ = switch (w.c.row(r.def).kind) {
+                .const_, .assoc_const, .param_const, .variant => true,
+                .constructor => w.c.unit(r.def),
+                .static => false,
+                else => null,
+            };
+            if (constant_) |is| {
+                if (is and plain) return w.set(r);
+                // An opaque macro's own names meet none of its caller's.
+                if (w.macroContext(k.context) == .root) try w.c.fault(w.at, .shadowed, w.c.symbols.get(k.name));
             }
-        }
+        };
         var r: Res = .{ .local = w.at };
         // Each nested alternative inherits the first binding transitively.
         if (w.canonical) |range| {
@@ -298,6 +314,8 @@ pub const Walk = struct {
         }
         if (w.lexical(k)) |e| {
             if (e.label_scope == w.barrier) return w.set(e.res);
+            try w.c.fault(w.at, .outer_label, w.c.symbols.get(k.name));
+            return w.set(.err);
         }
         return w.missing(k.name);
     }
@@ -414,7 +432,10 @@ pub const Walk = struct {
         }
     }
     fn nested(w: *Walk, n: Index, kind: d.Kind) !ids.Def {
-        return w.c.add(.{ .kind = kind, .name = .empty, .vis = .{ .restricted = w.c.scope(w.owner) }, .parent = w.enclosing orelse w.owner, .place = .{ .buffer = w.at.buffer, .node = n } }, .{});
+        return w.attributed(n, kind, .{});
+    }
+    fn attributed(w: *Walk, n: Index, kind: d.Kind, attrs: @import("attrs.zig").Attrs) !ids.Def {
+        return w.c.add(.{ .kind = kind, .name = .empty, .vis = .{ .restricted = w.c.scope(w.owner) }, .parent = w.enclosing orelse w.owner, .place = .{ .buffer = w.at.buffer, .node = n } }, attrs);
     }
     fn constant(w: *Walk, n: Index, context: d.ConstContext) anyerror!void {
         if (n == .none) return;
@@ -422,6 +443,8 @@ pub const Walk = struct {
         defer w.enclosing = outer;
         w.enclosing = try w.nested(n, .anon_const);
         w.c.rows.items(.const_context)[w.enclosing.?.index] = context;
+        w.constants += 1;
+        defer w.constants -= 1;
         try w.visit(n);
     }
     /// A constant in a parameter's default belongs to the parameter: it sees only the parameters before it.
@@ -459,6 +482,8 @@ pub const Walk = struct {
         defer w.enclosing = outer;
         const barrier = w.barrier;
         defer w.barrier = barrier;
+        const constants = w.constants;
+        defer w.constants = constants;
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
@@ -473,7 +498,8 @@ pub const Walk = struct {
                 const feature = known("const_closures");
                 if (x.flags.is_const and old and !w.c.enables(feature) and !@import("stability.zig").allowed(w.c, w.at, token, feature))
                     try w.c.fault(w.at, .feature_gate, "const_closures");
-                w.enclosing = try w.nested(n, .closure);
+                w.enclosing = try w.attributed(n, .closure, .{ .places = w.attrs });
+                w.attrs = &.{};
                 if (x.flags.is_async) {
                     // `call_once` can need a future of its own. The place still finds the closure.
                     _ = try w.nested(n, .closure);
@@ -495,6 +521,7 @@ pub const Walk = struct {
                 .const_ => if (outer == null or !std.meta.eql(w.c.row(outer.?).place, w.at)) {
                     w.enclosing = try w.nested(n, .anon_const);
                     w.c.rows.items(.const_context)[w.enclosing.?.index] = .inline_body;
+                    w.constants += 1;
                 },
                 .async_, .async_move, .gen, .gen_move, .async_gen, .async_gen_move => {
                     w.enclosing = try w.nested(n, .closure);
@@ -504,7 +531,11 @@ pub const Walk = struct {
             else => {},
         }
         switch (node) {
-            inline .param, .param_self, .stmt_let, .stmt_expr, .stmt_macro, .arm, .pat_field, .expr_struct_field, .expr_attrs, .block => |x| if (!try w.enabled(w.at, x.attrs)) return,
+            inline .param, .param_self, .stmt_let, .stmt_expr, .stmt_macro, .arm, .pat_field, .expr_struct_field, .block => |x| if (!try w.enabled(w.at, x.attrs)) return,
+            .expr_attrs => |x| {
+                const attrs = try @import("attrs.zig").read(w.c, w.at, x.attrs) orelse return w.c.inactive.put(w.c.a, w.at, {});
+                if (t.tag(x.value) == .expr_closure) w.attrs = attrs.places;
+            },
             else => {},
         }
         switch (node) {
@@ -811,6 +842,56 @@ pub const Walk = struct {
         }
     }
 };
+
+test "rust.names a name of the item around, and a label outside a closure, are refused as such" {
+    const front = @import("crate.zig");
+    const Str = []const u8;
+    const fixture = struct {
+        fn read(_: A, source: Str) anyerror!Str {
+            return source;
+        }
+    };
+    inline for ([_]struct { Str, d.Code }{
+        .{ "fn f<T>() { fn g(x: T) {} }", .outer_parameter },
+        .{ "fn f<const N: usize>() { static X: usize = N; }", .outer_parameter },
+        .{ "fn f<'a>() { fn g(x: &'a u8) {} }", .outer_parameter },
+        .{ "struct S; impl S { fn f() { fn g(x: Self) {} } }", .outer_parameter },
+        .{ "trait R<T> { fn f() { struct Q(T); } }", .outer_parameter },
+        .{ "fn f<T>() { fn g() { T } }", .unresolved_path },
+        .{ "fn f() { fn g(x: T) {} }", .unresolved_path },
+        .{ "fn f() { 'a: loop { || { break 'a }; } }", .outer_label },
+        .{ "fn f() { 'a: loop {} break 'a; }", .unresolved_path },
+        .{ "fn f(x: u8) { fn g() { x; } }", .outer_local },
+        .{ "fn f() { let x = 1; { struct S; impl S { fn g() { || x; } } } }", .outer_local },
+        .{ "fn f() { { let x = 1; } fn g() { x; } }", .unresolved_path },
+        .{ "fn f() { fn g() { x; } let x = 1; }", .unresolved_path },
+        .{ "fn f() { fn g() { |x: u8| 1; x; } }", .unresolved_path },
+        .{ "fn f() { let x = 1; enum E { A = x } }", .constant_local },
+        .{ "fn f() { let x = 1; const Y: u8 = x; }", .constant_local },
+        .{ "fn f(x: usize) { [0; x]; }", .constant_local },
+        .{ "fn f(x: usize) { const { x }; }", .constant_local },
+        .{ "struct T(u8); fn f() { let T = 1; }", .shadowed },
+        .{ "struct U; fn f() { let ref U = 1; }", .shadowed },
+        .{ "const C: u8 = 1; fn f() { let mut C = 1; }", .shadowed },
+        .{ "static X: u8 = 1; fn f(X: u8) {}", .shadowed },
+        .{ "enum E { A(u8), B } use E::*; fn f() { let A = 1; }", .shadowed },
+        .{ "fn f<const N: usize>() { let mut N = 1; }", .shadowed },
+        .{ "enum E {} pub(in crate::E) struct S;", .no_module },
+        .{ "mod m {} pub(in crate::m) struct S;", .unrelated_module },
+        .{ "pub(in crate::none) struct S;", .unresolved_path },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(front.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2021 });
+        try std.testing.expectEqual(1, c.faults().len);
+        try std.testing.expectEqual(case[1], c.faults()[0].code);
+    }
+}
 
 test "rust.names macros written in a loop use its label, given blocks end statements, and an import does not see itself" {
     const front = @import("crate.zig");

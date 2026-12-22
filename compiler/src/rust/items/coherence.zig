@@ -39,7 +39,7 @@ fn coverage(q: anytype, ts: ty.Types, d: Def, t: ty.Term, value: enum { needed, 
             (if (tr.crate == d.crate) Coverage.local else Coverage.foreign)
         else
             .foreign,
-        .alias => if (value == .open or ts.flags(t).has_infer) .uncovered else return q.fail(d, "orphan projection normalization"),
+        .alias => if (value == .open or t.isLocal()) .uncovered else return q.fail(d, "orphan projection normalization"),
         inline .pattern, .via => |p| coverage(q, ts, d, p.ty, value, depth + 1),
         else => .foreign,
     };

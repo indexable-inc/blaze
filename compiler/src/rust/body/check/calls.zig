@@ -398,7 +398,7 @@ pub const Waits = struct {
         seen: IdMap(T, void) = .empty,
 
         pub fn visit(v: *Watch, t: T) anyerror!T {
-            if (v.table.ts.flags(t).has_infer) if (v.table.root(t)) |id| {
+            if (t.isLocal()) if (v.table.root(t)) |id| {
                 const head = try v.w.heads.getOrPut(v.table.a, id);
                 if (!head.found_existing) head.value_ptr.* = end;
                 if (head.value_ptr.* != end and v.w.links.items[head.value_ptr.*].slot == v.slot) return t;
@@ -406,7 +406,7 @@ pub const Waits = struct {
                 head.value_ptr.* = @intCast(v.w.links.items.len - 1);
                 return t;
             };
-            if (!v.bodies) return if (v.table.ts.flags(t).has_infer) fold.mapChildren(v.table.ts, t, v) else t;
+            if (!v.bodies) return if (t.isLocal()) fold.mapChildren(v.table.ts, t, v) else t;
             if ((try v.seen.getOrPut(v.table.a, t)).found_existing) return t;
             switch (v.table.ts.get(t)) {
                 inline .closure, .coroutine_closure => |x| if (v.table.closures.get(x.def)) |own| {
@@ -445,9 +445,7 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
             if (w.ready.items.len == 0) break;
         } else return error.ObligationDepth;
     }
-    if (final) for (w.slots.items) |slot| {
-        if (slot.state != .done) return c.fault(slot.goal.at, .type_annotations_needed, slot.goal.pred, .err);
-    };
+    if (final) if (try @import("refusal.zig").undecided(c)) |open| return c.fault(open[0], open[1].code, open[1].left, .err);
     if (final) try w.grounded(c);
 }
 
@@ -572,6 +570,11 @@ fn expand(c: anytype, s: anytype) !void {
 }
 
 pub fn freshArgs(c: anytype, def: Def) !T {
+    return openArgs(c, def, &.{});
+}
+
+/// The arguments that are `known`, and a variable for each other parameter.
+pub fn openArgs(c: anytype, def: Def, known_args: []const ?ty.Arg) !T {
     const g = try c.q.generics(def);
     if (g.count() == 0) return .no_args;
     var small: [16]ty.Arg = undefined;
@@ -579,7 +582,7 @@ pub fn freshArgs(c: anytype, def: Def) !T {
     defer if (args.len > small.len) c.a.free(args);
     for (args, 0..) |*a, i| {
         const p = g.at(@intCast(i));
-        a.* = .of(p.sort, if (p.sort == .region) .re_erased else try c.table.fresh(p.sort, .general));
+        a.* = if (i < known_args.len and known_args[i] != null) known_args[i].? else .of(p.sort, if (p.sort == .region) .re_erased else try c.table.fresh(p.sort, .general));
     }
     return c.ts.list(args);
 }
@@ -646,12 +649,19 @@ pub fn deferProjections(c: anytype, at: Expr, term: T) !T {
     const relate = @import("../../types/relate.zig");
     var obligations: std.ArrayList(relate.Deferred) = .empty;
     defer obligations.deinit(c.a);
+    // A goal about a value that lost the lifetimes of its binder can say nothing of them. `flow` relates the declared types.
+    var owes = true;
     const result = relate.generalize(&c.table, term, &obligations, .refuse) catch |err| blk: {
         if (err != error.EscapingAliasBinder) return err;
         var value = term;
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
-        // A value that still waits for a variable has no place to go to: this stays a named gap.
-        if ((try s.normalize(&value)).status != .yes) return err;
+        const mark = c.table.owed.items.len;
+        defer place(c, mark, at);
+        // `for<'a> fn(&'a mut ?T) -> ?D::Of<'a>`: the value comes with `?D`.
+        if ((try s.normalize(&value)).status != .yes) {
+            owes = false;
+            break :blk try relate.generalize(&c.table, term, &obligations, .erase);
+        }
         break :blk try relate.generalize(&c.table, value, &obligations, .keep);
     };
     for (obligations.items) |o| {
@@ -670,9 +680,19 @@ pub fn deferProjections(c: anytype, at: Expr, term: T) !T {
         }
         if (alias.kind != .projection) return error.UnnormalizedSignature;
         const pred = try c.ts.make(.{ .is_projection = .{ .regions = 0, .def = alias.def, .args = alias.args, .term = .of(.ty, o.target) } });
-        try c.pending.append(c.a, .{ .at = at, .pred = pred });
+        try c.pending.append(c.a, .{ .at = at, .pred = pred, .owes = owes });
     }
     return result;
+}
+
+/// Whether the call at `e` goes through a trait such as `Fn`.
+fn overloaded(c: anytype, e: Expr) bool {
+    if (comptime !@hasField(@TypeOf(c.*), "expr_ty")) return false;
+    const x = c.b.exprs[@backingInt(e)];
+    if (x != .call) return false;
+    var t = c.table.shallow(c.expr_ty[@backingInt(x.call.callee)]);
+    while (c.ts.tag(t) == .ref) t = c.table.shallow(c.ts.get(t).ref.ty);
+    return c.ts.tag(t) != .fn_def and c.ts.tag(t) != .fn_ptr;
 }
 
 /// The last `hidden` parameters come from the scope of the call.
@@ -685,7 +705,7 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
     if (all.len - 1 < outside) return c.fault(e, .argument_count, .err, .err);
     const inputs = all[@intFromBool(receiver) .. all.len - 1 - hidden];
     if (if (s.flags.variadic) args.len < inputs.len else args.len != inputs.len)
-        return c.fault(e, if (s.flags.variadic) .variadic_argument_count else .argument_count, .err, .err);
+        return c.fault(e, if (s.flags.variadic) .variadic_argument_count else if (overloaded(c, e)) .closure_argument_count else .argument_count, .err, .err);
     // `Pin::set(value: P::Target)`: an argument can need the type that the projection has already.
     if (c.ts.flags(sig).has_alias) for (inputs, c.ts.items(c.ts.get(sig).sig.tys)[@intFromBool(receiver)..][0..inputs.len]) |x, declared|
         if (c.ts.tag(declared.term()) == .alias and c.ts.tag(c.table.shallow(x.term())) == .infer) break try solve(c, false);
@@ -977,7 +997,7 @@ const Chain = struct {
     /// its own, so what the goals already say about the inside counts too.
     fn settled(c: anytype, t: T) !T {
         const v = try known(c, t);
-        if (!c.ts.flags(v).has_infer) return v;
+        if (!v.isLocal()) return v;
         try solve(c, false);
         return c.table.resolve(v);
     }
@@ -1019,7 +1039,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
         }
         if (!miss.retry()) break;
     }
-    if (miss.private) return error.PrivateMethod;
+    if (miss.private) return c.fault(e, .private_item, initial, .err);
     return c.fault(e, .no_method, initial, .err);
 }
 

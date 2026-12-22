@@ -11,9 +11,11 @@
 //! --rung stops there, into ladder-300.flow.ledger: `tools/fast.sh ladder --score --rung=flow` after an edit.
 //! --ranks=301-1000 scores those crates alone, so that several checkouts can share the 5,000.
 //! Saved to --ledger=FILE, or ~/.blaze/ladder-{300,5000}.ledger beside the one it replaces.
+//! A score starts only when the store has the outputs of 99% of the build scripts and macros it asks for, or with
+//! --without-outputs.
 //! --since=LEDGER scores only the crates that LEDGER has something against and a tenth of the others, in turn.
 //! The rest is skipped: it keeps an age in the new ledger and counts as nothing.
-//! --seconds=20: a crate that takes more processor time is `gap time`. One that crashes the scorer is `wrong crash`.
+//! --limit=300: a crate that needs more G instructions is `gap time`. One that crashes the scorer is `wrong crash`.
 //! zig build ladder -- --compare OLD NEW
 //! What was ok in ledger OLD and is not in NEW, by cause, with places. Exit 1 when there is any.
 //! zig build ladder -- --plan LEDGER [--top=12]
@@ -142,6 +144,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     if (@import("code.zig").isWorker(args)) std.process.exit(try @import("code.zig").worker(a, args[1]));
     if (@import("steady.zig").isWorker(args)) return @import("steady.zig").worker(a, io, args, w);
     if (args.len > 1 and std.mem.eql(u8, args[0], "--steady")) return @import("steady.zig").main(a, io, args[1..], w);
+    if (args.len != 0 and std.mem.eql(u8, args[0], "--edits")) return @import("edits.zig").command(a, io, args[1..], w);
     var opts: Options = .{};
     var roots: std.ArrayList([]const u8) = .empty;
     var fetch = false;
@@ -151,6 +154,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var build_scripts = false;
     var systems: ?[]const u8 = null;
     var ready = false;
+    var without_outputs = false;
     var programs: @import("scripts.zig").Programs = .all;
     var compare = false;
     var plan = false;
@@ -158,7 +162,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var blockers = false;
     var top: ?usize = null;
     var since: ?[]const u8 = null;
-    var seconds: ?u32 = null;
+    var limit: ?u32 = null;
     var ranks: ?@import("score.zig").Ranks = null;
     var part: ?[]const u8 = null;
     var part_stage: @import("names.zig").Stage = .score;
@@ -183,8 +187,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             slow = true;
         } else if (std.mem.startsWith(u8, arg, "--since=")) {
             since = arg["--since=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--seconds=")) {
-            seconds = try std.fmt.parseInt(u32, arg["--seconds=".len..], 10);
+        } else if (std.mem.startsWith(u8, arg, "--limit=")) {
+            limit = try std.fmt.parseInt(u32, arg["--limit=".len..], 10);
         } else if (std.mem.startsWith(u8, arg, "--part=")) {
             part = arg["--part=".len..];
         } else if (std.mem.startsWith(u8, arg, "--stage=")) {
@@ -205,6 +209,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             systems = arg["--systems=".len..];
         } else if (std.mem.eql(u8, arg, "--ready")) {
             ready = true;
+        } else if (std.mem.eql(u8, arg, "--without-outputs")) {
+            without_outputs = true;
         } else if (std.mem.eql(u8, arg, "--no-macros")) {
             programs = .scripts;
         } else if (std.mem.eql(u8, arg, "--only-macros")) {
@@ -251,7 +257,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         return @import("commands.zig").run(a, io, roots.items[0], roots.items[1], roots.items[2], try @import("../project/files.zig").corpus(a), ranks orelse .{ .last = 30 }, w);
     }
     if (ranks != null and (!score or all)) return error.RanksRequireScore;
-    if ((since != null or seconds != null) and !score) return error.PartialRequiresScore;
+    if ((since != null or limit != null) and !score) return error.PartialRequiresScore;
     if (compare) {
         if (score or roots.items.len != 2) return error.ExpectedTwoLedgers;
         return @import("compare.zig").run(a, io, roots.items[0], roots.items[1], w);
@@ -264,6 +270,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         if (score or roots.items.len != 2) return error.ExpectedLedgerAndText;
         return @import("rows.zig").run(a, io, roots.items[0], roots.items[1], w);
     }
+    if (without_outputs and !score) return error.WithoutOutputsRequiresScore;
     if (output != null and !score and opts.rung != .reject) return error.LedgerRequiresScore;
     if (score) {
         if (fetch or opts.oracle or opts.names_root != null or opts.all_files) return error.ScoreUsesPinnedInputs;
@@ -277,12 +284,12 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             .code => .code,
             .lex, .syntax, .graph, .run, .reject => return error.RungHasNoScore,
         };
-        return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (all) 5000 else 300 }, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .target = opts.target, .output = output, .since = since, .seconds = seconds orelse 20 }, w);
+        return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (all) 5000 else 300 }, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .target = opts.target, .output = output, .since = since, .limit = limit orelse 300, .without_outputs = without_outputs }, w);
     }
     if (systems != null and !build_scripts) return error.SystemsRequireScripts;
     if (ready) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
-        return @import("scripts.zig").finished(a, io, roots.items[0], if (all) 5000 else 300, w);
+        return @import("scripts.zig").finished(a, io, roots.items[0], if (all) 5000 else 300, opts.target, if (opts.jobs == 0) 4 else opts.jobs, w);
     }
     if (build_scripts) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;

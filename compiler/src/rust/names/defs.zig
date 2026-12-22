@@ -145,6 +145,20 @@ pub const Code = enum {
     syntax,
     unresolved_import,
     unresolved_path,
+    /// The name is a parameter, or `Self`, of an item around this one.
+    outer_parameter,
+    /// The label is outside the closure or block that would jump to it.
+    outer_label,
+    /// The name is a local of a function around this item.
+    outer_local,
+    /// A constant names a local, which has a value only when the program runs.
+    constant_local,
+    /// A binding has the name of a static, a constant or a constructor, which the pattern would mean instead.
+    shadowed,
+    /// `pub(in path)` names something else than a module.
+    no_module,
+    /// `pub(in path)` names a module that is not around the item.
+    unrelated_module,
     unresolved_macro,
     no_rule_matched,
     ambiguous,
@@ -164,7 +178,7 @@ pub const Code = enum {
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap, .missing_library => .gap,
-            .syntax, .unresolved_import, .unresolved_path, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate => .wrong,
+            .syntax, .unresolved_import, .unresolved_path, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate => .wrong,
         };
     }
 };

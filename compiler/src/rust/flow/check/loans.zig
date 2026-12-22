@@ -46,6 +46,14 @@ const Loan = struct {
     kind: g.BorrowKind,
     region: Node,
     origin: Origin,
+    /// The local that the reference is first put into.
+    holder: g.Local,
+    /// A closure or an `async` block captures it.
+    captured: bool = false,
+    /// Its closure alone may use the place, though the place could not be borrowed as `&mut` by name.
+    unique: bool,
+    /// The event that starts it.
+    issue: u32 = none,
     /// The next two-phase loan of the same temporary.
     next: u32 = none,
 };
@@ -63,6 +71,8 @@ const Event = struct {
     cut: bool = false,
     /// A drop that an assignment to the same place follows.
     replaced: bool = false,
+    /// The borrow of a `unique` loan that a closure captures.
+    capture: bool = false,
     /// A drop of what the local itself owns.
     owned: bool = false,
     use_ends: bool = false,
@@ -235,6 +245,10 @@ fn Analysis(comptime Q: type) type {
         // Which loans hold where. A slot is a local that can be used, or one that can be ended.
 
         slots: std.ArrayList(Slot) = .empty,
+        /// By local, then by local that a drop ends.
+        kinds: std.ArrayList(Slot) = .empty,
+        /// The nodes there are once `layout` has run. Every table by node has this many rows.
+        sized: u32 = 0,
         nodes: std.ArrayList(Node) = .empty,
         used: []u32 = &.{},
         dropped: []u32 = &.{},
@@ -413,9 +427,12 @@ fn Analysis(comptime Q: type) type {
                 .kind = kind,
                 .region = s.c.borrows[at] orelse return error.GapBorrowType,
                 .origin = s.at,
+                .holder = dest.local,
+                .unique = kind == .unique_capture or kind == .mutable and !s.b.locals[@backingInt(p.local)].mutable,
                 .next = if (kind == .two_phase) first.* else none,
             });
             if (kind == .two_phase) first.* = id;
+            s.loans.items[id].issue = @intCast(s.events.items.len);
             _ = try s.append(p, .issue, id);
         }
 
@@ -433,7 +450,31 @@ fn Analysis(comptime Q: type) type {
                     try s.read(v.lhs);
                     try s.read(v.rhs);
                 },
-                .aggregate => |v| for (s.b.operands[v.fields.start..][0..v.fields.len]) |op| try s.read(op),
+                .aggregate => |v| {
+                    const parts = s.b.operands[v.fields.start..][0..v.fields.len];
+                    for (parts) |op| try s.read(op);
+                    switch (v.kind) {
+                        // The borrows for it are the last ones made, in the order of the captures.
+                        .closure, .coroutine => {
+                            var i = parts.len;
+                            var left = s.loans.items;
+                            while (i > 0 and left.len > 0) {
+                                i -= 1;
+                                const loan = &left[left.len - 1];
+                                const from = switch (parts[i]) {
+                                    .copy, .move => |p| p.local,
+                                    .constant => continue,
+                                };
+                                if (from != loan.holder) continue;
+                                loan.captured = true;
+                                // Its access comes just before its issue.
+                                if (loan.unique) s.events.items[loan.issue - 1].capture = true;
+                                left.len -= 1;
+                            }
+                        },
+                        else => {},
+                    }
+                },
             }
             try s.replace(dest);
         }
@@ -572,12 +613,12 @@ fn Analysis(comptime Q: type) type {
             return s.sets[@as(usize, n) * s.width ..][0..s.width];
         }
         fn prepare(s: *S) !void {
-            s.heads = try s.a.alloc(u32, s.c.nodes);
+            s.heads = try s.a.alloc(u32, s.sized);
             @memset(s.heads, none);
-            s.queued = try s.a.alloc(bool, s.c.nodes);
+            s.queued = try s.a.alloc(bool, s.sized);
             @memset(s.queued, false);
             s.width = (s.c.rigid.items.len + 64) / 64;
-            s.sets = try s.a.alloc(u64, try std.math.mul(usize, s.width, s.c.nodes));
+            s.sets = try s.a.alloc(u64, try std.math.mul(usize, s.width, s.sized));
             @memset(s.sets, 0);
         }
         fn start(s: *S, n: Node, bit: usize) !void {
@@ -892,23 +933,36 @@ fn Analysis(comptime Q: type) type {
                 entry.value_ptr.* = seen.items;
             };
         }
+        /// The nodes that each local keeps, and those that its drop does. To ask for them can make nodes and edges, so
+        /// it comes before every table by node.
+        fn layout(s: *S) !void {
+            if (s.loans.items.len == 0 or s.refusal != null) return;
+            for (s.c.locals, 0..) |t, l| {
+                const from = s.nodes.items.len;
+                // The caller chooses what it does with the result.
+                for (try if (l == 0) s.c.all(t) else s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
+                try s.lasts(@fromBackingInt(@as(u32, @intCast(l))), from);
+            }
+            for (s.ended.keys(), s.ended.values()) |l, seen| {
+                const from = s.nodes.items.len;
+                for (seen) |t| for (try s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
+                try s.lasts(l, from);
+            }
+        }
+        fn lasts(s: *S, l: g.Local, from: usize) !void {
+            try s.kinds.append(s.a, .{ .local = l, .nodes = .{ .start = @intCast(from), .len = @intCast(s.nodes.items.len - from) } });
+        }
         fn arrange(s: *S) !void {
             s.used = try s.a.alloc(u32, s.b.locals.len);
             s.dropped = try s.a.alloc(u32, s.b.locals.len);
             @memset(s.used, none);
             @memset(s.dropped, none);
-            for (s.c.locals, s.used, 0..) |t, *out, l| {
-                const from = s.nodes.items.len;
-                // The caller chooses what it does with the result.
-                for (try if (l == 0) s.c.all(t) else s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
-                try s.slot(out, @fromBackingInt(@as(u32, @intCast(l))), from);
-            }
+            for (s.kinds.items[0..s.used.len], s.used) |x, *out| try s.slot(out, x);
             s.drops = @intCast(s.slots.items.len);
-            for (s.ended.keys(), s.ended.values()) |l, seen| if (s.used[@backingInt(l)] != none) {
-                const from = s.nodes.items.len;
-                for (seen) |t| for (try s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
-                try s.slot(&s.dropped[@backingInt(l)], l, from);
-            };
+            for (s.kinds.items[s.used.len..]) |x| {
+                const l = @backingInt(x.local);
+                if (s.used[l] != none) try s.slot(&s.dropped[l], x);
+            }
             s.under = try s.a.alloc(u32, s.steps.items.len);
             @memset(s.under, none);
             for (s.loans.items, 0..) |loan, i| {
@@ -921,13 +975,13 @@ fn Analysis(comptime Q: type) type {
             try s.sort();
             try s.liveness();
         }
-        /// A slot for the nodes since `from`, when a loan reaches one.
-        fn slot(s: *S, out: *u32, l: g.Local, from: usize) !void {
-            for (s.nodes.items[from..]) |n| {
+        /// A slot of its own when a loan reaches one of the nodes.
+        fn slot(s: *S, out: *u32, x: Slot) !void {
+            for (s.nodes.items[x.nodes.start..][0..x.nodes.len]) |n| {
                 if (s.reached(n)) break;
-            } else return s.nodes.shrinkRetainingCapacity(from);
+            } else return;
             out.* = @intCast(s.slots.items.len);
-            try s.slots.append(s.a, .{ .local = l, .nodes = .{ .start = @intCast(from), .len = @intCast(s.nodes.items.len - from) } });
+            try s.slots.append(s.a, x);
         }
         fn reached(s: *S, n: Node) bool {
             return s.held.after(n, 0) != s.held.width;
@@ -1023,8 +1077,11 @@ fn Analysis(comptime Q: type) type {
 
         // Where each loan holds.
 
+        fn holds(s: *S, n: Node, id: u32) bool {
+            return (Set{ .of = s.held, .row = n, .len = s.held.width }).has(id);
+        }
         fn row(s: *S, i: usize) Set {
-            return .{ .of = s.held, .row = s.c.nodes + i, .len = s.held.width };
+            return .{ .of = s.held, .row = s.sized + i, .len = s.held.width };
         }
 
         /// The first conflict with the loans that reach each node now.
@@ -1092,7 +1149,7 @@ fn Analysis(comptime Q: type) type {
         }
         fn gather(s: *S, slot_: usize, n: Node) !void {
             s.held.load(n);
-            _ = try s.held.join(s.c.nodes + slot_);
+            _ = try s.held.join(s.sized + slot_);
         }
 
         fn forward(s: *S, i: u32) !?Fault {
@@ -1184,7 +1241,7 @@ fn Analysis(comptime Q: type) type {
                         s.full.put(d, ev.access == .write);
                         try s.owes(d);
                     }
-                    if (s.check(ev)) |f| return f;
+                    if (try s.check(ev)) |f| return f;
                     if (!ev.cut) return null;
                     var link = s.under[ev.path];
                     while (link != none) {
@@ -1197,7 +1254,7 @@ fn Analysis(comptime Q: type) type {
                 },
                 else => {
                     if (ev.uses() or ev.access == .activate) if (try s.activate(ev)) |f| return f;
-                    if (s.check(ev)) |f| return f;
+                    if (try s.check(ev)) |f| return f;
                     if (ev.access == .suspended) {
                         try s.settle();
                         var it = s.scope.iterate();
@@ -1346,7 +1403,7 @@ fn Analysis(comptime Q: type) type {
             }
         }
 
-        fn check(s: *S, ev: Event) ?Fault {
+        fn check(s: *S, ev: Event) !?Fault {
             if (s.totals == null) return null;
             const depth: Depth, const against: Against = switch (ev.access) {
                 .read, .shared => .{ .deep, .exclusive },
@@ -1357,25 +1414,29 @@ fn Analysis(comptime Q: type) type {
                 .exclusive => .{ .deep, .any },
                 .write, .live, .dead => .{ .shallow, .any },
                 .drop => .{ .dropped, .any },
-                .returned, .unwound => return s.leave(ev.access == .unwound),
+                .returned, .unwound => return try s.leave(ev.access == .unwound),
                 .use, .activate, .issue, .suspended => return null,
             };
             const id = s.clash(ev.place, ev.path, depth, against) orelse return null;
             if (s.class(id) == .fake) return .{ .code = .tested, .origin = ev.origin };
             const code: fault.Code = switch (ev.access) {
                 .read, .peek, .length => .borrowed_use,
-                .shared => .conflict,
-                .reserve, .exclusive => if (s.class(id) == .shared) .conflict else .double_mut,
+                .shared => if (s.loans.items[id].captured and s.loans.items[id].unique) .before_capture else .conflict,
+                .reserve, .exclusive => if (s.loans.items[id].captured and s.loans.items[id].unique)
+                    if (ev.capture) .captured_twice else .before_capture
+                else if (ev.capture)
+                    .capture_after
+                else if (s.class(id) == .shared) .conflict else .double_mut,
                 .move => .borrowed_move,
                 .write => .borrowed_assign,
-                .drop => if (ev.replaced) .borrowed_assign else return s.outlived(id),
-                .live, .dead => return s.outlived(id),
+                .drop => if (ev.replaced) .borrowed_assign else return try s.outlived(id),
+                .live, .dead => return try s.outlived(id),
                 .returned, .unwound, .use, .activate, .issue, .suspended => unreachable,
             };
             return .{ .code = code, .origin = ev.origin, .of = if (ev.access == .move) g.placeType(s.ts, s.b.locals, s.b.projections, ev.place) catch null else null };
         }
         /// No local survives the body, except in a constant or a static.
-        fn leave(s: *S, unwinds: bool) ?Fault {
+        fn leave(s: *S, unwinds: bool) !?Fault {
             if ((if (unwinds) s.kept else s.open) == 0) return null;
             switch (s.q.kind(s.b.owner)) {
                 .static, .const_, .assoc_const, .anon_const => return null,
@@ -1384,23 +1445,47 @@ fn Analysis(comptime Q: type) type {
             var it = s.scope.iterate();
             while (it.next()) |id| {
                 if (s.holders[id] == 0 or s.loans.items[id].through) continue;
-                if (!unwinds or s.pinned.has(id)) return s.outlived(id);
+                if (!unwinds or s.pinned.has(id)) return try s.outlived(id);
             }
             unreachable;
         }
-        fn outlived(s: *S, id: u32) Fault {
+        fn outlived(s: *S, id: u32) !Fault {
+            const loan = &s.loans.items[id];
             const u = s.used[0];
-            const l = @backingInt(s.loans.items[id].place.local);
+            const l = @backingInt(loan.place.local);
             const temporary = l > s.b.args and s.b.locals[l].name == .empty;
-            const returned = u != none and s.row(u).has(id);
-            return .{ .code = if (returned) .escape else if (temporary) .temporary else .dangling, .origin = s.loans.items[id].origin };
+            // A constant returns nothing.
+            const returned = u != none and s.row(u).has(id) and switch (s.q.kind(s.b.owner)) {
+                .static, .const_, .assoc_const, .anon_const => false,
+                else => true,
+            };
+            const code: fault.Code = if (try s.destroys(loan.place))
+                .destroyed
+            else if (loan.captured and !temporary and (returned or s.handed(id)))
+                .captured_escape
+            else if (returned) .escape else if (temporary) .temporary else .dangling;
+            return .{ .code = code, .origin = loan.origin };
+        }
+        /// Whether one of the caller's lifetimes or `'static` holds the loan.
+        fn handed(s: *S, id: u32) bool {
+            for (s.c.rigid.items) |r| if (!r.placeholder and s.holds(r.node, id)) return true;
+            return s.holds(constrain.static, id);
+        }
+        /// Whether the place lies in a value whose own destructor runs.
+        fn destroys(s: *S, p: g.Place) !bool {
+            var t = s.shapes.local(p.local);
+            for (s.b.projection(p)) |x| {
+                if (x == .field and try s.owner(t)) return true;
+                t = try s.shapes.step(t, x);
+            }
+            return false;
         }
 
         fn judge(s: *S) !Loans {
             if (s.loans.items.len == 0) return .accepted;
             if (s.refusal) |e| return .{ .gap = e };
             // Each local has at most two slots.
-            const rows = try std.math.add(usize, s.c.nodes, 2 * s.b.locals.len + 1);
+            const rows = try std.math.add(usize, s.sized, 2 * s.b.locals.len + 1);
             s.held = try s.grid(rows, s.loans.items.len);
             try s.carry(true);
             try s.arrange();
@@ -1454,6 +1539,8 @@ fn Analysis(comptime Q: type) type {
                 block.edges_end = @intCast(s.edges.items.len);
             }
             try s.ends();
+            try s.layout();
+            s.sized = s.c.nodes;
             try s.prepare();
             try s.promises();
             var proof: Proof = .{};

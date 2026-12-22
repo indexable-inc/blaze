@@ -127,7 +127,7 @@ pub const Spot = struct {
 };
 
 pub const Crate = struct {
-    pub const unsaved = .{ "scratch", "work", "files", "reader" };
+    pub const unsaved = .{ "scratch", "work", "files", "reader", "raw" };
     /// Other crates point to it.
     pub const pointed = .{"table"};
     a: A,
@@ -141,8 +141,12 @@ pub const Crate = struct {
     /// Some type here is `blaze::linear` or `blaze::must_handle`.
     obligations: bool = false,
     bytes: usize = 0,
+    /// One of its files has no tree, so what else it seems to lack says nothing.
+    lost: bool = false,
     /// Names the text of the files that macros read inside another macro's arguments. No buffer shows that text.
     included: [32]u8 = @splat(0),
+    /// Files whose very text an `include` macro gave.
+    raw: List(Str) = .empty,
     total: usize = 0,
     resolved: usize = 0,
     buffers: List(defs.Source) = .empty,
@@ -160,6 +164,8 @@ pub const Crate = struct {
     builtins: builtin.State = .{},
     direct: Map(ids.Span, Def) = .empty,
     outputs: Map(Place, Place) = .empty,
+    /// The keys of `outputs`. Nearly every node is asked about, and hardly any has one.
+    called: defs.Inactive = .empty,
     /// The attributes of an item that a macro replaced and that had derives, with every `cfg_attr` replaced by what it gave.
     replaced: Map(Place, []const Place) = .empty,
     provided: Map(Place, *const Proc) = .empty,
@@ -418,7 +424,7 @@ pub const Crate = struct {
         }
     }
     pub fn output(c: *const Crate, p: Place) ?Place {
-        return c.outputs.get(p);
+        return if (c.called.contains(p)) c.outputs.get(p) else null;
     }
     pub fn expansion(c: *const Crate, p: Place) ?ids.Buffer {
         return (c.output(p) orelse return null).buffer;
@@ -503,6 +509,70 @@ pub const Crate = struct {
             return defs.integerName(c.text(name));
         }
         return null;
+    }
+    /// Whether an item around `owner` has the parameter, which no item inside may name.
+    pub fn outerParameter(c: *const Crate, owner: Def, name: Symbol, ns: defs.Namespace) bool {
+        const rows = c.home(owner).rows;
+        const kinds = rows.items(.kind);
+        const parents = rows.items(.parent);
+        var d = owner;
+        while (d != c.table.root) : (d = parents[d.index]) {
+            if (c.params.get(.{ .owner = d, .name = name })) |param| if ((kinds[param.index] == .param_const) == (ns == .values)) return true;
+            if (name == @import("../symbols.zig").known("Self")) switch (kinds[d.index]) {
+                .trait, .impl, .struct_, .union_, .enum_ => return true,
+                else => {},
+            };
+        }
+        return false;
+    }
+    /// Whether a function around the item of `owner` binds the name before that item, in a block still open there.
+    /// Only a name that means nothing asks.
+    fn outerLocal(c: *const Crate, owner: Def, name: Symbol) bool {
+        const rows = c.home(owner).rows;
+        const parents = rows.items(.parent);
+        const places = rows.items(.place);
+        var item = owner;
+        while (item != c.table.root) : (item = parents[item.index]) {
+            if (!c.isBlock(parents[item.index])) continue;
+            var body = parents[item.index];
+            while (c.isBlock(body)) body = parents[body.index];
+            if (body != c.table.root and c.binds(places[body.index], places[item.index], name)) return true;
+        }
+        return false;
+    }
+    fn isBlock(c: *const Crate, d: Def) bool {
+        const r = c.row(d);
+        return d != c.table.root and r.kind == .module and r.name == .empty;
+    }
+    fn binds(c: *const Crate, body: Place, item: Place, name: Symbol) bool {
+        if (body.buffer != item.buffer) return false;
+        const t = c.ast(body.buffer);
+        const tags = c.view(body.buffer).tokens.tags;
+        const first = @backingInt(t.token(body.node));
+        var i = @backingInt(t.token(item.node));
+        var closed: usize = 0;
+        while (i > first) {
+            i -= 1;
+            switch (tags[i]) {
+                .r_brace => closed += 1,
+                .l_brace => closed -|= 1,
+                else => if (closed == 0 and c.view(body.buffer).tokens.text.at(i) == name) for (0..t.len()) |n| {
+                    const node: tree.Index = @fromBackingInt(@as(u32, @intCast(n)));
+                    if (t.tag(node) == .pat_bind and @backingInt(t.as(.pat_bind, node).name) == i) return true;
+                },
+            }
+        }
+        return false;
+    }
+    /// Whether this constructor takes nothing.
+    pub fn unit(c: *const Crate, constructor: Def) bool {
+        const from = c.home(constructor);
+        const at = from.row(constructor).place;
+        const t = from.ast(at.buffer);
+        return switch (t.get(at.node)) {
+            inline .item_struct, .item_union, .variant => |x| t.tag(x.data) == .data_unit,
+            else => false,
+        };
     }
     pub fn segments(c: *const Crate, p: Place, buf: []Symbol) []Symbol {
         const t = c.ast(p.buffer);
@@ -608,7 +678,15 @@ pub const Crate = struct {
         if (problem == null and !global and seg.len > 1 and ns != .macros) {
             if (std.meta.stringToEnum(@import("defs.zig").Prim, c.text(seg[0]))) |prim| if (prim != .never) return .{ .res = .{ .prim = prim }, .unresolved = @intCast(seg.len - 1) };
         }
-        try c.fault(p, problem orelse .unresolved_path, c.text(seg[0]));
+        const outer = !global and c.outerParameter(owner, seg[0], if (seg.len > 1) .types else ns);
+        const in_constant = c.row(owner).kind == .const_ or c.row(owner).kind == .static or c.row(owner).kind == .enum_ or c.reader == .body and c.reader.body.constants != 0;
+        const code: defs.Code = problem orelse if (outer)
+            .outer_parameter
+        else if (!global and seg.len == 1 and ns == .values and c.outerLocal(owner, seg[0]))
+            if (in_constant) .constant_local else .outer_local
+        else
+            .unresolved_path;
+        try c.fault(p, code, c.text(seg[0]));
         return .{ .res = .err };
     }
     pub fn add(c: *Crate, r: defs.Row, m: attrs_mod.Attrs) !Def {
@@ -672,8 +750,12 @@ pub const Crate = struct {
         if (from == .file) try c.texts.put(c.a, tokens.buffer, try .of(c.a, from.file, src));
         try c.owners.addBuffer(c.work, kept.capacity());
         c.bytes += src.len;
+        c.lost = c.lost or parsed.lost;
         for (kept.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
-        if (from == .call) try c.outputs.put(c.work, from.call, p);
+        if (from == .call) {
+            try c.outputs.put(c.work, from.call, p);
+            try c.called.put(c.a, from.call, {});
+        }
         return p;
     }
     /// Leave the lane: what later stages read moves to `c.a` at its exact size.
@@ -783,7 +865,6 @@ pub fn build(a: A, o: Options) !Crate {
     const first = try files_mod.parse(a, c.scratch, o.symbols, try o.read(a, o.file), o.edition);
     try files.ask(c.scratch, &first, .root(o.file));
     const p = try c.source(first, .{ .file = o.file });
-    if (c.ast(p.buffer).tag(p.node) != .root) return error.InvalidCrateRoot;
     const node = c.ast(p.buffer).as(.root, p.node);
     const m = try attrs_mod.read(&c, p, node.attrs);
     _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, m orelse .{});

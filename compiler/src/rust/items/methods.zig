@@ -340,7 +340,7 @@ fn SuperTypes(comptime Q: type) type {
                 error.AmbiguousImpl => return t,
                 else => return err,
             } orelse return t;
-            if (ts.flags(inst.args).has_infer) return t;
+            if (inst.args.isLocal()) return t;
             const imp = try s.q.impl(inst.def);
             const member = imp.provides(s.q, p.def) orelse return t;
             if (s.q.node(member).item_type.flags.is_default or s.q.node(inst.def).item_impl.flags.is_default) return t;

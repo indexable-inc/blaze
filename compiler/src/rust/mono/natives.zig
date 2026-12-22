@@ -173,8 +173,10 @@ pub const Natives = struct {
             .item => unreachable,
         });
         if (n.index.get(name)) |id| return n.take(queue, id);
+        // C++'s ABI asks only for an address that no other image has. Its content is nobody's.
+        if (std.mem.eql(u8, name, if (apple) "___dso_handle" else "__dso_handle")) return n.defined.put(n.a, name, .{ .common = .{ .size = 8, .alignment = 8 } });
         // A linker makes these up.
-        for ([_]S{ "___dso_handle", "__dso_handle", "_GLOBAL_OFFSET_TABLE_", "__mh_execute_header" }) |made| {
+        for ([_]S{ "_GLOBAL_OFFSET_TABLE_", "__mh_execute_header" }) |made| {
             if (std.mem.eql(u8, name, made)) return n.refuse(queue, error.GapObjectSymbol, n.members.items[x.member].name, name);
         }
         if (std.mem.startsWith(u8, name, "section$") or std.mem.startsWith(u8, name, "segment$")) return n.refuse(queue, error.GapObjectSymbol, n.members.items[x.member].name, name);
@@ -208,6 +210,14 @@ pub const Natives = struct {
                 try code.appendNTimes(n.a, 0, at - code.items.len);
                 try code.appendSlice(n.a, s.bytes);
                 home.* = .{ .code = std.math.cast(u32, at) orelse return n.refuse(queue, error.GapObjectSection, n.members.items[x.member].name, "too large") };
+            },
+            .start => if (first) {
+                var addresses: usize = 0;
+                for (s.relocations) |r| addresses += @intFromBool(r.kind == .pointer and r.at % 8 == 0);
+                if (s.size != addresses * 8 or s.relocations.len != addresses) return n.refuse(queue, error.InvalidObject, n.members.items[x.member].name, s.name);
+                const at = try module.addGlobal(queue.a, s.bytes, @max(8, s.alignment));
+                home.* = .{ .global = at };
+                try queue.sections.natives.append(queue.a, .{ .at = at, .count = @intCast(addresses) });
             },
             .data => if (first) {
                 home.* = .{ .global = try module.addGlobal(queue.a, s.bytes, @max(8, s.alignment)) };

@@ -104,6 +104,18 @@ pub fn args(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, pref
         },
         else => if (i > stop) return q.fail(d, "E0747"),
     };
+    // All lifetimes are written or none is. One in the wrong place is another fault.
+    var regions: usize = 0;
+    for (nodes) |n| regions += @intFromBool(tr.tag(n) == .lifetime);
+    const written = regions != 0;
+    if (regions != 0) {
+        for (supplied.len..g.count()) |i| {
+            if (g.at(@intCast(i)).sort != .region) continue;
+            if (regions == 0) return q.fail(d, "E0107");
+            regions -= 1;
+        }
+        if (regions != 0) return q.fail(d, "E0107");
+    }
     if (supplied.len == g.count()) return if (stop == 0) prefix else q.fail(d, "E0107");
     var local: [12]ty.Arg = undefined;
     const all = if (g.count() <= local.len) local[0..g.count()] else try q.a.alloc(ty.Arg, g.count());
@@ -114,9 +126,10 @@ pub fn args(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, pref
         const n = if (at < stop) nodes[at] else Index.none;
         const region = n != .none and tr.tag(n) == .lifetime;
         if (p.sort == .region and !region) {
+            if (written) return q.fail(d, "E0747");
             // Only a type's own name may leave them out: what a trait's item borrows from is not to be seen there.
             if (q.kind(target) == .assoc_type) return q.fail(d, "E0107");
-            all[i] = .of(.region, try lo.lifetime(q, d, c, .none));
+            all[i] = .of(.region, try lo.hidden(q, d, c));
             continue;
         }
         if (n == .none) {
@@ -313,7 +326,7 @@ const Search = struct {
             const segments = tr.list(tr.as(.path, b.path).segments);
             const a = if (segments.len == 0) .none else tr.as(.segment, segments[segments.len - 1]).args;
             const input = a != .none and tr.tag(a) == .paren_args;
-            var ctx: Context = .{ .binder = names, .regions = names.len, .input = input, .shut = input };
+            var ctx: Context = .{ .binder = names, .regions = names.len, .input = input, .shut = input, .named = true };
             try s.bound(q, d, &ctx, b.path, subject);
         }
     }

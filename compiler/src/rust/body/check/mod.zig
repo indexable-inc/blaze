@@ -183,7 +183,8 @@ pub fn Context(comptime Q: type) type {
         irrefutable: bool = false,
 
         pub const Refused = @import("../../types/infer.zig").Error || error{Reported};
-        pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) Refused {
+        pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) anyerror {
+            if (code == .unsatisfied_bound) if (try @import("refusal.zig").of(c, e, left, right)) |own| return c.report(c.b.expr_origins[@backingInt(e)], own.code, own.left, own.right);
             return c.report(c.b.expr_origins[@backingInt(e)], code, left, right);
         }
         /// Resolves now: the probe that fails here rolls back the variables it made.
@@ -619,7 +620,7 @@ pub fn Context(comptime Q: type) type {
                     const right = c.ts.get(c.table.shallow(target));
                     try ops.castLiteral(c, x.value, source, target);
                     const left = c.ts.get(c.table.shallow(source));
-                    const open = right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer);
+                    const open = right == .ptr and (target.isLocal() or source.isLocal());
                     if (open or left == .infer or right == .infer) try c.late_casts.append(c.a, .{ .cast = e, .value = x.value, .source = source, .target = target });
                     return target;
                 },

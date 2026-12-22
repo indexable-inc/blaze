@@ -198,6 +198,28 @@ const known: []const []const u32 = blk: {
     break :blk &final;
 };
 
+/// Where the words of a term name other terms, so that a walk needs no `Kind`. Bit i is word i.
+const Layout = struct { terms: u8 = 0, defs: u8 = 0, binds: bool = false, own: Flags = .{} };
+const layouts: [std.enums.values(Tag).len]Layout = blk: {
+    @setEvalBranchQuota(10_000);
+    var out: [std.enums.values(Tag).len]Layout = @splat(.{});
+    for (std.meta.fieldNames(Kind), 0..) |name, i| {
+        const P = @FieldType(Kind, name);
+        if (@typeInfo(P) != .@"struct") continue;
+        for (std.meta.fieldNames(P), 1..) |field, at| {
+            const F = @FieldType(P, field);
+            if (F == Term or F == Arg) out[i].terms |= 1 << at;
+            if (F == Def) out[i].defs |= 1 << at;
+        }
+        out[i].binds = @hasField(P, "regions");
+        // What it adds itself, whatever its parts are. A `re_bound` has no parts.
+        if (out[i].terms != 0) out[i].own = Types.leaf(@unionInit(Kind, name, undefined));
+    }
+    break :blk out;
+};
+/// The bits of a word that are the term, in a `Term` and in an `Arg`.
+pub const id_bits: u32 = (1 << 30) - 1;
+
 fn head(tag: Tag, flags: Flags) u32 {
     var f = flags;
     f.tag = @backingInt(tag);
@@ -293,7 +315,7 @@ pub const Types = struct {
         return self.global.allocator();
     }
 
-    inline fn words(self: Types, t: Term) []const u32 {
+    pub inline fn words(self: Types, t: Term) []const u32 {
         const id = @backingInt(t);
         return if (id & local_bit != 0) self.local.?.get(id & ~local_bit) else self.global.get(id);
     }
@@ -382,6 +404,41 @@ pub const Types = struct {
         }
     }
 
+    /// The number of an inference variable, which is its last word.
+    pub inline fn variable(self: Types, t: Term) ?u32 {
+        const w = self.words(t);
+        return switch (@as(Tag, @fromBackingInt(@as(Flags, @bitCast(w[0])).tag))) {
+            .infer, .re_infer, .ct_infer => w[w.len - 1],
+            else => null,
+        };
+    }
+    /// The words of `t` that name terms, a bit for each. A list has as many as it is long.
+    pub inline fn parts(kind: Tag) u8 {
+        return layouts[@backingInt(kind)].terms;
+    }
+    pub inline fn binds(kind: Tag) bool {
+        return layouts[@backingInt(kind)].binds;
+    }
+    /// The term with these words, whose parts another term of the same kind had otherwise.
+    pub fn remade(self: Types, w: []u32) A.Error!Term {
+        const kind: Tag = @fromBackingInt(@as(Flags, @bitCast(w[0])).tag);
+        const layout = &layouts[@backingInt(kind)];
+        var f = layout.own;
+        var layer: u32 = 0;
+        var left = layout.terms;
+        while (left != 0) : (left &= left - 1) {
+            const part = w[@ctz(left)] & id_bits;
+            f = f.join(self.flags(@fromBackingInt(part)));
+            layer = @max(layer, part & layer_bits);
+        }
+        left = layout.defs;
+        while (left != 0) : (left &= left - 1)
+            layer = @max(layer, @as(u32, self.global.layerOfDef(@bitCast(w[@ctz(left)]))) << layer_shift);
+        if (layout.binds) f.outer -|= 1;
+        w[0] = head(kind, f);
+        return self.store(f, layer, w);
+    }
+
     fn store(self: Types, f: Flags, layer: u32, w: []const u32) A.Error!Term {
         if (!f.has_infer) return @fromBackingInt(try self.global.intern(layer, w));
         const id = try self.local.?.intern(w);
@@ -443,4 +500,23 @@ test "rust.types terms are unique, carry their facts and stay local with inferen
     try t.expect(!ptr.isLocal());
     var long: [100]Arg = @splat(.of(.ty, ptr));
     try t.expectEqualSlices(Arg, &long, ts.items(try ts.list(&long)));
+
+    // A term made from its words again is the same one, whatever its parts and names are.
+    @setEvalBranchQuota(100_000);
+    for ([_]Term{ ptr, ref, adt, try ts.make(.{ .param = .{ .index = 0, .name = .empty } }) }) |part| inline for (comptime std.meta.fieldNames(Kind)) |name| {
+        const P = @FieldType(Kind, name);
+        if (@typeInfo(P) != .@"struct") continue;
+        var payload: P = std.mem.zeroes(P);
+        inline for (comptime std.meta.fieldNames(P)) |field| {
+            const F = @FieldType(P, field);
+            if (F == Term) @field(payload, field) = part;
+            if (F == Arg) @field(payload, field) = .of(.ty, part);
+            if (F == Def) @field(payload, field) = def;
+        }
+        const made = try ts.make(@unionInit(Kind, name, payload));
+        var copy: [8]u32 = undefined;
+        const w = ts.words(made);
+        @memcpy(copy[0..w.len], w);
+        if (Types.parts(ts.tag(made)) != 0) try t.expectEqual(made, try ts.remade(copy[0..w.len]));
+    };
 }

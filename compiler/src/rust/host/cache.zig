@@ -225,7 +225,7 @@ pub const Cache = struct {
         if (self.immutable) if (self.hashes.get(path)) |digest| return digest;
         const digest = switch (kind) {
             .file => try Known.file(self.known, self.runner.io, Dir.cwd(), path),
-            .tree => try snapshot(a, self.runner.io, path, .package, self.known),
+            .tree => if (self.known) |k| try k.tree(a, path) else try snapshot(a, self.runner.io, path, .package, null),
         };
         if (self.immutable) try self.hashes.put(self.arena, try self.arena.dupe(u8, path), digest);
         return digest;
@@ -284,7 +284,7 @@ pub const Cache = struct {
         const id = try self.key(a, image, env, without);
         if (self.records.get(id)) |record| {
             const generated = try snapshot(a, io, out, .made, self.known);
-            if (!std.mem.eql(u8, &generated, &record.generated)) return error.ChangedHostOutput;
+            if (!std.mem.eql(u8, &generated, &record.generated)) return self.changed(out);
             return record.result;
         }
         const saved = if (self.store) |dir| try self.still(a, dir, id, out) else null;
@@ -304,7 +304,7 @@ pub const Cache = struct {
         result.out_dir = try self.arena.dupe(u8, out);
         const generated = try snapshot(a, io, out, .made, self.known);
         if (saved) |entry| {
-            if (!std.mem.eql(u8, &generated, &entry.generated)) return error.ChangedHostOutput;
+            if (!std.mem.eql(u8, &generated, &entry.generated)) return self.changed(out);
         } else if (self.store) |dir| {
             // Before the transcript, which counts only with them.
             const asked = try beside(a, id, ".asked");
@@ -315,6 +315,11 @@ pub const Cache = struct {
         result.digest = said(result.stdout, out, &generated);
         try self.records.put(self.arena, id, .{ .result = result, .generated = generated });
         return result;
+    }
+
+    fn changed(self: *Cache, out: S) !host.Output {
+        self.runner.diagnostic = try std.mem.concat(self.arena, u8, &.{ out, " is not as the recorded run left it" });
+        return error.ChangedHostOutput;
     }
 
     /// The grants of `image` are the runner's.
