@@ -43,17 +43,19 @@ fn buildBlaze(b: *std.Build) void {
 
     // Unoptimised builds in 20 s and runs the library in 15 s, so an edit is judged with it.
     // Rounds use the checked optimised one. Never .fast: it scored freed memory.
-    const dev = ladderTool(b, target, sources, "blaze-ladder-dev", .debug);
+    const dev = ladderTool(b, target, sources, "blaze-ladder-dev", .debug, null);
     const dev_step = b.step("ladder-dev", "Install the unoptimised ladder");
     dev_step.dependOn(&b.addInstallArtifact(dev, .{}).step);
     const try_ = b.addRunArtifact(dev);
     b.step("ladder", "Score the front end over a directory of crates").dependOn(&try_.step);
     const split = b.addExecutable(.{ .name = "split", .root_module = b.createModule(.{ .root_source_file = b.path("tools/split/main.zig"), .target = b.graph.host, .optimize = .safe }) });
+    const zig_lib = b.addExecutable(.{ .name = "zig-lib", .root_module = b.createModule(.{ .root_source_file = b.path("tools/zig_lib/main.zig"), .target = b.graph.host, .optimize = .safe }) });
+    const lib = zigLib(b, zig_lib);
     // One LLVM thread needs 2 min for it.
-    const ladder = if (target.result.os.tag == .macos) splitTool(b, target, digest_file, split, "blaze-ladder", "src/ladder_main.zig") else ladderTool(b, target, sources, "blaze-ladder", .safe);
+    const ladder = if (target.result.os.tag == .macos) splitTool(b, target, digest_file, split, lib, "blaze-ladder", "src/ladder_main.zig") else ladderTool(b, target, sources, "blaze-ladder", .safe, lib);
     const score_step = b.step("ladder-score", "Install the optimised, checked ladder that tools/round.sh runs");
     score_step.dependOn(&b.addInstallArtifact(ladder, .{}).step);
-    const user = if (target.result.os.tag == .macos) splitTool(b, target, digest_file, split, "blaze-user", "src/main.zig") else b.addExecutable(.{ .name = "blaze-user", .root_module = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true }) });
+    const user = if (target.result.os.tag == .macos) splitTool(b, target, digest_file, split, lib, "blaze-user", "src/main.zig") else b.addExecutable(.{ .name = "blaze-user", .zig_lib_dir = lib, .root_module = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true }) });
     const user_step = b.step("user", "Install the optimised, checked blaze that tools/commands.sh judges, with the tools that confine scripts");
     user_step.dependOn(&b.addInstallArtifact(user, .{}).step);
 
@@ -101,6 +103,7 @@ fn buildBlaze(b: *std.Build) void {
     check.dependOn(&converter_tests.step);
     const split_tests = b.addTest(.{ .name = "split", .root_module = split.root_module });
     check.dependOn(&b.addRunArtifact(split_tests).step);
+    check.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "zig-lib", .root_module = zig_lib.root_module })).step);
     // The order of the parts; it reads the whole tree, so it always runs.
     const layers = b.addRunArtifact(b.addExecutable(.{ .name = "layers", .root_module = b.createModule(.{ .root_source_file = b.path("layers.zig"), .target = b.graph.host }) }));
     layers.addDirectoryArg(b.path("src"));
@@ -179,8 +182,8 @@ fn buildBlaze(b: *std.Build) void {
 /// Of a first thread: src/fast/work_pool.zig says why.
 const stack_bytes = 256 * 1024 * 1024;
 
-fn ladderTool(b: *std.Build, target: std.Build.ResolvedTarget, sources: std.Build.Module.Import, name: []const u8, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
-    const exe = b.addExecutable(.{ .name = name, .root_module = b.createModule(.{
+fn ladderTool(b: *std.Build, target: std.Build.ResolvedTarget, sources: std.Build.Module.Import, name: []const u8, optimize: std.builtin.OptimizeMode, lib: ?std.Build.LazyPath) *std.Build.Step.Compile {
+    const exe = b.addExecutable(.{ .name = name, .zig_lib_dir = lib, .root_module = b.createModule(.{
         .root_source_file = b.path("src/ladder_main.zig"),
         .imports = &.{sources},
         .target = target,
@@ -191,8 +194,18 @@ fn ladderTool(b: *std.Build, target: std.Build.ResolvedTarget, sources: std.Buil
     return exe;
 }
 
+/// Zig's library with a limit to how much memory a checked build fills. See tools/zig_lib. Null, for the library
+/// itself, on Windows: a link takes a privilege there.
+fn zigLib(b: *std.Build, tool: *std.Build.Step.Compile) ?std.Build.LazyPath {
+    if (b.graph.host.result.os.tag == .windows) return null;
+    const run = b.addRunArtifact(tool);
+    run.addDirectoryArg(.zig_lib);
+    run.addFileArg(.{ .relative = .{ .base = .zig_lib, .sub_path = "std/mem/Allocator.zig" } });
+    return run.addOutputDirectoryArg("lib");
+}
+
 /// The same program as one of .safe, with LLVM at work on all parts at once. See tools/split.
-fn splitTool(b: *std.Build, target: std.Build.ResolvedTarget, digests: std.Build.LazyPath, split: *std.Build.Step.Compile, name: []const u8, root: []const u8) *std.Build.Step.Compile {
+fn splitTool(b: *std.Build, target: std.Build.ResolvedTarget, digests: std.Build.LazyPath, split: *std.Build.Step.Compile, lib: ?std.Build.LazyPath, name: []const u8, root: []const u8) *std.Build.Step.Compile {
     const triple = target.query.zigTriple(b.allocator) catch @panic("OOM");
     // Without a program to write, Zig stops before LLVM, 5 s in. It writes the module only when its own cache has no
     // answer, so the cache is a new directory each time.
@@ -200,6 +213,10 @@ fn splitTool(b: *std.Build, target: std.Build.ResolvedTarget, digests: std.Build
     front.addArgs(&.{ "--dep", "sources" });
     front.addPrefixedFileArg("-Mroot=", b.path(root));
     front.addPrefixedFileArg("-Msources=", digests);
+    if (lib) |l| {
+        front.addArg("--zig-lib-dir");
+        front.addDirectoryArg(l);
+    }
     front.addArg("--cache-dir");
     _ = front.addOutputDirectoryArg("cache");
     const whole = front.addPrefixedOutputFileArg("--verbose-llvm-bc=", b.fmt("{s}.bc", .{name}));
