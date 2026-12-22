@@ -110,7 +110,13 @@ pub fn itemsIn(edition: Edition, source: []const u8) !?[]const u8 {
 }
 
 const In = struct { dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false };
-fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, goals: usize, accepted: bool }) {
+/// How often the body's goals were tried until all were decided.
+pub fn tries(source: []const u8) !usize {
+    const out = try told(run(.body, .{}, source));
+    return if (out.code == null) out.tries else error.Refused;
+}
+
+fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, goals: usize, tries: usize, accepted: bool }) {
     said.clearRetainingCapacity();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -179,7 +185,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         .goal => goals_owed += 1,
         .result => {},
     };
-    return .{ .accepted = accepted, .code = if (out.faults.len == 0) null else out.faults[0].code, .outlives = outlives, .goals = goals_owed };
+    return .{ .accepted = accepted, .code = if (out.faults.len == 0) null else out.faults[0].code, .outlives = outlives, .goals = goals_owed, .tries = answers.settled.load(.monotonic) };
 }
 
 test "rust.types.solve overlap depends on whether downstream impls are possible" {
@@ -1767,6 +1773,32 @@ test "rust.types a type without variables is told apart from the bounds in scope
     t.row("fn f<P:Pa>()where N9:Mul<P::K>,Prod<N9,P::K>:Size {need::<Prod<N9,P::K>>()}", null);
     t.row("fn f<P:Pa>()where N9:Mul<P::K> {need::<<N9 as Le>::O>()}", null);
     try t.end();
+}
+
+// The variables of a closure's signature are in no goal's type. Trying it for each new fact made twice the nest cost 3.6 times the work.
+test "rust.body a goal about a closure waits for the variables of its signature" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} impl Copy for u8{}
+        \\ #[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang="fn_once_output"] type Output;} #[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A>{}
+        \\ trait Parser<I>{type Output; fn then<N,F>(self,f:F)->Then<Self,F> where Self:Sized,F:FnMut(Self::Output)->N,N:Parser<I>{loop{}} fn map<B,F>(self,f:F)->Map<Self,F> where Self:Sized,F:FnMut(Self::Output)->B{loop{}}}
+        \\ struct Then<P,F>(P,F); struct Map<P,F>(P,F); struct Any<I>(I); fn any<I>()->Any<I>{loop{}} impl<I> Parser<I> for Any<I>{type Output=u8;}
+        \\ impl<I,P:Parser<I>,N:Parser<I>,F:FnMut(P::Output)->N> Parser<I> for Then<P,F>{type Output=N::Output;} impl<I,P:Parser<I>,B,F:FnMut(P::Output)->B> Parser<I> for Map<P,F>{type Output=B;}
+    ;
+    const t = std.testing;
+    var count: [3]usize = undefined;
+    for ([_]usize{ 2, 4, 8 }, &count) |depth, *n| {
+        var src: std.ArrayList(u8) = .empty;
+        defer src.deinit(t.allocator);
+        try src.appendSlice(t.allocator, "fn f()->impl Parser<u8,Output=u8>{");
+        for (0..depth) |i| try src.print(t.allocator, "any().then(move |x{d}| ", .{i});
+        try src.appendSlice(t.allocator, "any()");
+        for (0..depth) |i| try src.print(t.allocator, ".map(move |y{d}| y{d}))", .{ i, i });
+        try src.appendSlice(t.allocator, "}" ++ decl);
+        n.* = try tries(src.items);
+    }
+    // Each goal is tried once or twice. Their number still grows faster than the program: a call around a nest
+    // asks about all of it for a new variable.
+    try t.expect(count[1] < 3 * count[0] and count[2] < 3 * count[1]);
 }
 
 // rustc says the same of each.

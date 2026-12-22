@@ -117,6 +117,8 @@ pub const Cache = struct {
     normalizations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     forms: [1024]Normal = @splat(.{}),
     evaluations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
+    /// How often a body tried one of its goals.
+    settled: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     slots: [4096]std.atomic.Value(u64) = @splat(.init(0)),
     /// Set before the first question by an owner that keeps the cache. The small tables are for one that does not.
     wide: ?*Wide = null,
