@@ -318,7 +318,10 @@ pub fn path(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         pos = segments.len - part.unresolved;
         const seg = segments[pos - 1];
         subject = switch (part.res) {
-            .arbitrary_int => return q.fail(d, "arbitrary-width integer type"),
+            .arbitrary_int => |v| if (segmentArgs(q, d, seg) == .none)
+                try q.types.make(.{ .arbitrary_int = .{ .value = .{ .signed = v.signed, .bits = v.bits } } })
+            else
+                return q.fail(d, "E0109"),
             .prim => |v| if (segmentArgs(q, d, seg) == .none) .prim(v) else return q.fail(d, "E0109"),
             .self_type => |v| blk: {
                 if (segmentArgs(q, d, seg) != .none) return q.fail(d, "E0109");

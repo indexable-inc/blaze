@@ -146,7 +146,7 @@ fn dropInner(s: anytype, t: Term, seen: *std.AutoHashMapUnmanaged(Term, bool), d
     if (depth >= 128) return error.DropOverflow;
     const ts = s.ts;
     switch (ts.get(t)) {
-        .prim, .fn_def, .fn_ptr, .ptr, .ref, .foreign => return false,
+        .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr, .ref, .foreign => return false,
         .dynamic => return true,
         .array => |arr| {
             const n = switch (ts.get(arr.len)) {

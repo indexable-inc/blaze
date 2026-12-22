@@ -175,7 +175,8 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     try q.buildIndex();
     const candidates = q.inherentImpls(.{ .arbitrary_int = .{ .signed = false, .bits = 24 } });
     try t.expectEqual(1, candidates.len);
-    try t.expectError(error.Reported, q.impl(candidates[0]));
+    const integer = q.types.get((try q.impl(candidates[0])).self).arbitrary_int.value;
+    try t.expect(!integer.signed and integer.bits == 24);
     try t.expectEqual(0, q.inherentImpls(.{ .arbitrary_int = .{ .signed = true, .bits = 24 } }).len);
     try t.expectError(error.Reported, q.answer(dep.children(dep.table.root)[1]));
     try q.answer(root.children(root.table.root)[0]);
