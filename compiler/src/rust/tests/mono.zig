@@ -238,6 +238,9 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
                 \\fn i()->i32{false}
                 \\fn j()->i32{g()}
                 \\fn k()->i32{h()}
+                \\struct Holds<T>{x:T}
+                \\struct Bad{n:i32,x:Holds}
+                \\fn l(b:&Bad)->i32{b.n}
             ;
         }
     };
@@ -254,7 +257,15 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
     try mono.fromDatabase(a, &db, root, lease.pool, &out, .{ .backing = t.allocator, .coverage = &coverage });
     errdefer for (coverage.failures.items) |f| std.debug.print("failure {t} {s}\n", .{ f.step, f.reason });
     try t.expectEqual(11, coverage.done.items.len);
-    for (coverage.failures.items) |f| try t.expectEqualStrings(coverage.failures.items[0].reason, f.reason);
-    try t.expect(coverage.failures.items.len != 0);
+    var refused: usize = 0;
+    for (coverage.failures.items) |f| {
+        if (std.mem.eql(u8, f.reason, @errorName(error.Reported))) {
+            // Its code met the refused field after the queries had run.
+            refused += 1;
+            try t.expectEqualStrings("E0107", f.why.?.reason);
+        } else try t.expectEqualStrings(coverage.failures.items[0].reason, f.reason);
+    }
+    try t.expectEqual(1, refused);
+    try t.expect(coverage.failures.items.len > 1);
     try t.expectEqual(2, out.chain);
 }

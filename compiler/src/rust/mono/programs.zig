@@ -2,8 +2,8 @@
 //! with the pinned sources and with rustc and compares every output.
 pub const Program = struct { name: []const u8, body: []const u8 };
 
-/// Std is linked, but only what `main` reaches becomes code.
-pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
+/// What `all` uses beyond stable Rust.
+pub const features = "#![feature(specialization, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n";
 /// Whole programs as a person writes them, with std's own start.
 pub const whole = [_]Program{
     .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },
@@ -41,6 +41,16 @@ pub const whole = [_]Program{
     \\    println!("{} {}", &(Unit)  [1], & Unit
     \\        [1]);
     \\    println!("{} {} {:?} {:?}", line!(), pass!(column!()), numbers!(), tokens!((line!(), column!())));
+    \\    std::panic::set_hook(Box::new(|p| println!("{} {:?}", p.location().unwrap(), p.payload().downcast_ref::<&str>())));
+    \\    let n = std::env::args().count();
+    \\    let all: [fn(usize); 10] = [|_| panic!(), |_| panic!("plain"), |n| panic!("gone {n}"), |n| panic!("gone {}", n), |n| std::panic::panic_any(n),
+    \\        |n| assert!(n == 0), |n| assert!(n == 0, "said"), |n| assert!(n == 0, "said {n}"), |_| unreachable!(), |n| unreachable!("at {}", n)];
+    \\    for f in all { let _ = std::panic::catch_unwind(|| f(n)); }
+    \\    let _ = std::panic::catch_unwind(|| tokens!(panic!("through {}", n)));
+    \\    let _ = std::panic::catch_unwind(|| pass!(assert!(n == 0, "through")));
+    \\    let _ = std::panic::catch_unwind(|| { if n == 1 { todo!("later") } });
+    \\    let _ = std::panic::catch_unwind(|| assert_ne!(n, 1));
+    \\    let _ = std::panic::take_hook();
     \\    assert_eq!(line(), "x", "{}", line());
     \\}
     },
@@ -172,6 +182,51 @@ pub const whole = [_]Program{
     \\}
     \\#[cfg(target_arch = "aarch64")] fn main() { unsafe { vendor::run() } }
     \\#[cfg(not(target_arch = "aarch64"))] fn main() {}
+    },
+    // The reference has a niche, so it is first in memory: an address of the pair must agree.
+    .{ .name = "niche_pair", .body =
+    \\struct A { n: u64, m: u64 }
+    \\#[inline(never)]
+    \\fn look(p: &(usize, &A)) -> bool { p.1.m == 7 }
+    \\#[inline(never)]
+    \\fn check<T>(x: T, f: impl Fn(&T) -> bool) -> Option<T> { if f(&x) { Some(x) } else { None } }
+    \\#[inline(never)]
+    \\fn read(x: (usize, &A)) -> u64 { x.0 as u64 * 100 + x.1.n }
+    \\fn main() {
+    \\    let v = vec![A { n: 1, m: 2 }, A { n: 3, m: 7 }];
+    \\    println!("{} {}", read((5, &v[0])), check((9, &v[1]), look).map_or(0, |t| t.0));
+    \\    println!("{:?}", v.iter().enumerate().find(|&(_, a)| a.m == 7).map(|t| t.0));
+    \\}
+    },
+    // An object type with a lifetime of its own, from a function item and from a closure.
+    .{ .name = "boxed_hook", .body =
+    \\struct Info<'a> { a: &'a str }
+    \\fn plain(i: &Info<'_>) { println!("plain {}", i.a); }
+    \\enum Hook { Default, Custom(Box<dyn Fn(&Info<'_>) + 'static + Sync + Send>) }
+    \\impl Hook {
+    \\    fn into_box(self) -> Box<dyn Fn(&Info<'_>) + 'static + Sync + Send> {
+    \\        match self { Hook::Default => Box::new(plain), Hook::Custom(h) => h }
+    \\    }
+    \\}
+    \\fn main() {
+    \\    Hook::Default.into_box()(&Info { a: "one" });
+    \\    Hook::Custom(Box::new(|i| println!("custom {}", i.a))).into_box()(&Info { a: "two" });
+    \\    drop(std::panic::take_hook());
+    \\}
+    },
+    // `stringify!` shows how a doc comment is spelled as an attribute.
+    .{ .name = "doc_spelling", .body =
+    \\macro_rules! shown { ($($t:tt)*) => { stringify!($($t)*) }; }
+    \\fn main() {
+    \\    println!("{}", shown!(
+    \\        /// a \\ b
+    \\        struct S;
+    \\    ));
+    \\    println!("{}", shown!(
+    \\        /// "quotes" and "#hashes"##
+    \\        struct S;
+    \\    ));
+    \\}
     },
 };
 pub const all = [_]Program{

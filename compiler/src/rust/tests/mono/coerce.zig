@@ -207,6 +207,28 @@ test "rust.code constants read and write packed fields" {
 }
 
 // The results are the ones of rustc.
+test "rust.code the fields of a packed value end where a reference may point" {
+    const items = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} impl<T:PointeeSized> Copy for *mut T{} " ++
+        "struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{if (self as *mut D as usize)&7==0{*self.0=*self.0*10+self.1;}}}} " ++
+        "#[repr(C,packed)] struct P{a:u8,x:D,y:D} #[repr(C,packed(2))] struct Q(u8,D,(D,u8)); #[repr(C,packed)] struct R{a:u8,x:D,y:D} impl Drop for R{fn drop(&mut self){let l=self.x.0; unsafe{*l=*l*10+7;}}} #[repr(C,packed)] struct G<T>(u8,T); fn f()->i32{let mut n=0; go(&mut n); n} ";
+    var rows: @import("../programs.zig").Rows = .{};
+    inline for (.{
+        .{ "fn go(l:*mut i32){let p=P{a:1,x:D(l,1),y:D(l,2)};}", 12 },
+        .{ "fn go(l:*mut i32){let p=Q(1,D(l,1),(D(l,2),3));}", 12 },
+        .{ "fn go(l:*mut i32){let p=R{a:1,x:D(l,1),y:D(l,2)};}", 712 },
+        .{ "fn go(l:*mut i32){let mut p=G(1,D(l,1)); p.1=D(l,2);}", 12 },
+        .{ "fn go(l:*mut i32){let p=P{a:1,x:D(l,1),y:D(l,2)}; let x=p.x; unsafe{*l=3;}}", 312 },
+    }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row[0], row[1]));
+    try rows.end();
+}
+
+// The bound on P says that its sum is U, and the value of U is that sum. The result is the one of rustc.
+test "rust.code a projection of an alias takes the alias's value before the bounds it declares" {
+    try @import("../programs.zig").expectSource("struct A;struct B;struct C;struct One; trait Plus<R>{type Out;} impl Plus<One> for A{type Out=B;} impl Plus<A> for B{type Out=C;} trait Num{const N:i32;} impl Num for C{const N:i32=37;} " ++
+        "trait Size:Sized{type P:Plus<Self,Out=Self::U>;type U;} impl<T> Size for T where T:Plus<One>,<T as Plus<One>>::Out:Plus<T>{type P=<T as Plus<One>>::Out;type U=<Self::P as Plus<T>>::Out;} fn f()->i32{<<A as Size>::U as Num>::N}", 37);
+}
+
+// The results are the ones of rustc.
 test "rust.code a constant comes from an impl for a static lifetime" {
     var failed: usize = 0;
     for ([_][]const u8{
@@ -296,7 +318,8 @@ test "rust.code a float literal beyond its type is infinity" {
     var rows: @import("../programs.zig").Rows = .{};
     const items = "#[lang=\"neg\"] trait Neg{type Output; fn neg(self)->Self::Output;} fn is(b:bool)->i32{if b{37}else{0}} ";
     inline for (.{
-        "fn f()->i32{let m=1e+16; let x:f16=65504.0; is(x<m)}",
+        // While compiling: x86-64 compares two f16 with a routine of the library, which a row does not have.
+        "const B:bool={let m=1e+16; let x:f16=65504.0; x<m}; fn f()->i32{is(B)}",
         "fn f()->i32{let m=1e39_f32; let x:f32=3.4e38; is(x<m && m==m+x)}",
         "fn f()->i32{let m=1e400_f64; let x:f64=1.7e308; is(x<m && m==m+x)}",
     }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row, 37));

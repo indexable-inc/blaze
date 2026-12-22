@@ -54,6 +54,8 @@ pub fn Database(comptime Names: type) type {
         /// Off in a program without linear types, which then pays nothing for them.
         obligations: bool = false,
 
+        /// Whoever maps an image sets `scratch` and `above`.
+        pub const unsaved = .{ "base", "idle", "told", "lock", "above" };
         const Told = struct { def: u64, fault: u64 };
 
         pub fn init(a: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32, above: ?*const Above) !DB {
@@ -123,7 +125,7 @@ pub fn Database(comptime Names: type) type {
             checked: *const fn (*Worker, Def) Error!query.Stored,
             graph: *const fn (q: *Worker, d: Def, in_const: bool) Error!query.Stored,
             closures: *const fn (*Worker, Def) Error![]const @import("signature.zig").Closure,
-            held: *const fn (*Worker, Def) Error![]const @import("signature.zig").Held,
+            held: *const fn (*Worker, Def) Error![]const query.Held,
             revealed: *const fn (*Worker, Def) Error!ty.Ty,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
@@ -152,6 +154,8 @@ pub fn Database(comptime Names: type) type {
             /// Cycles met so far. A failure that met one is not final.
             cycles: u32 = 0,
             holding: @import("holding.zig").Holding = .{},
+            /// Of modules, for `effects.zig`.
+            sans_io: IdMap(Def, bool) = .empty,
             memo: ?*Memo = null,
             /// The worker of the library that this one's questions about it run on.
             lent: ?*Worker = null,
@@ -276,89 +280,88 @@ pub fn Database(comptime Names: type) type {
                 return error.Reported;
             }
             pub fn generics(q: *Q, d: Def) Error!*const query.Generics {
-                return (try cache.ask(q, d, .generics, query.Generics, @import("generics.zig").generics));
+                return (try cache.ask(q, d, .generics, @import("generics.zig").generics));
             }
             pub fn identity(q: *Q, d: Def) Error!ty.List {
-                return (try cache.ask(q, d, .identity, ty.List, @import("generics.zig").identity)).*;
+                return (try cache.ask(q, d, .identity, @import("generics.zig").identity)).*;
             }
             pub fn param(q: *Q, d: Def) Error!ty.Term {
-                return (try cache.ask(q, d, .param, ty.Term, @import("generics.zig").param)).*;
+                return (try cache.ask(q, d, .param, @import("generics.zig").param)).*;
             }
             pub fn predicates(q: *Q, d: Def) Error![]const ty.Pred {
-                return (try cache.ask(q, d, .predicates, []const ty.Pred, @import("bounds.zig").predicates)).*;
+                return (try cache.ask(q, d, .predicates, @import("bounds.zig").predicates)).*;
             }
             pub fn superPredicates(q: *Q, d: Def) Error![]const ty.Pred {
-                return (try cache.ask(q, d, .superPredicates, []const ty.Pred, @import("bounds.zig").superPredicates)).*;
+                return (try cache.ask(q, d, .superPredicates, @import("bounds.zig").superPredicates)).*;
             }
             pub fn itemBounds(q: *Q, d: Def) Error![]const ty.Pred {
-                return (try cache.ask(q, d, .itemBounds, []const ty.Pred, @import("bounds.zig").itemBounds)).*;
+                return (try cache.ask(q, d, .itemBounds, @import("bounds.zig").itemBounds)).*;
             }
             pub fn typeOf(q: *Q, d: Def) Error!ty.Ty {
                 // Asking what type `x.m::<{ N }>()` gives its constant checks the body around it, which gives the type
                 // and then needs the value, so it asks again before the first question has its answer.
                 if (d.crate < q.db.crates.len and q.kind(d) == .anon_const and q.row(d).const_context == .argument) if (q.expected(d)) |t| return t;
-                return (try cache.ask(q, d, .typeOf, ty.Ty, @import("lower.zig").typeOf)).*;
+                return (try cache.ask(q, d, .typeOf, @import("lower.zig").typeOf)).*;
             }
             pub fn signature(q: *Q, d: Def) Error!query.Signature {
                 if (!q.db.indexed and q.kind(d) == .closure) return q.fail(d, "closure requires impl index");
-                return (try cache.ask(q, d, .signature, query.Signature, @import("signature.zig").signature)).*;
+                return (try cache.ask(q, d, .signature, @import("signature.zig").signature)).*;
             }
             pub fn closures(q: *Q, d: Def) Error![]const @import("signature.zig").Closure {
                 if (!q.db.indexed) return q.fail(d, "closure requires impl index");
-                const sig = @import("signature.zig");
-                return (try cache.ask(q, d, .closures, []const sig.Closure, sig.closures)).*;
+                return (try cache.ask(q, d, .closures, @import("signature.zig").closures)).*;
             }
             /// `body/stored.zig` gives it its type.
             pub fn checked(q: *Q, d: Def) Error!*const anyopaque {
-                return (try cache.ask(q, d, .checked, query.Stored, @import("signature.zig").checked)).body;
+                return (try cache.ask(q, d, .checked, @import("signature.zig").checked)).body;
             }
             /// `flow/stored.zig` gives it its type.
             pub fn graph(q: *Q, d: Def) Error!*const anyopaque {
-                return (try cache.ask(q, d, .graph, query.Stored, @import("signature.zig").graph)).body;
+                return (try cache.ask(q, d, .graph, @import("signature.zig").graph)).body;
             }
             /// The graph of a function where a constant calls it.
             pub fn graphInConst(q: *Q, d: Def) Error!*const anyopaque {
-                return (try cache.ask(q, d, .graphInConst, query.Stored, @import("signature.zig").graphInConst)).body;
+                return (try cache.ask(q, d, .graphInConst, @import("signature.zig").graphInConst)).body;
             }
             pub fn callable(q: *Q, d: Def) Error!query.Callable {
                 if (!q.db.indexed) return q.fail(d, "closure requires impl index");
-                return (try cache.ask(q, d, .callable, query.Callable, @import("signature.zig").callable)).*;
+                return (try cache.ask(q, d, .callable, @import("signature.zig").callable)).*;
             }
             pub fn coroutine(q: *Q, d: Def) Error!query.Coroutine {
-                return (try cache.ask(q, d, .coroutine, query.Coroutine, @import("signature.zig").coroutine)).*;
+                return (try cache.ask(q, d, .coroutine, @import("signature.zig").coroutine)).*;
             }
             pub fn held(q: *Q, d: Def) Error!ty.List {
                 return @import("signature.zig").held(q, d);
             }
-            pub fn suspended(q: *Q, d: Def) Error![]const @import("signature.zig").Held {
+            pub fn suspended(q: *Q, d: Def) Error![]const query.Held {
                 const sig = @import("signature.zig");
-                return (try cache.ask(q, d, .suspended, []const sig.Held, sig.suspended)).*;
+                return (try cache.ask(q, d, .suspended, sig.suspended)).*;
             }
             pub fn revealed(q: *Q, d: Def) Error!ty.Ty {
-                return (try cache.ask(q, d, .revealed, ty.Ty, @import("signature.zig").revealed)).*;
+                return (try cache.ask(q, d, .revealed, @import("signature.zig").revealed)).*;
             }
             pub fn adt(q: *Q, d: Def) Error!*const query.Adt {
-                return (try cache.ask(q, d, .adt, query.Adt, @import("data.zig").adt));
+                return (try cache.ask(q, d, .adt, @import("data.zig").adt));
             }
             pub fn unsizedTail(q: *Q, d: Def) Error!bool {
-                return (try cache.ask(q, d, .unsizedTail, bool, @import("tail.zig").unsizedTail)).*;
+                return (try cache.ask(q, d, .unsizedTail, @import("tail.zig").unsizedTail)).*;
             }
             pub fn inert(q: *Q, d: Def) Error!bool {
-                return (try cache.ask(q, d, .inert, bool, readInert)).*;
+                return (try cache.ask(q, d, .inert, readInert)).*;
             }
             fn readInert(q: *Q, d: Def) Error!bool {
                 const above = q.db.above orelse return q.gap(d, "constant without its body");
                 return above.inert(q, d);
             }
             pub fn trait(q: *Q, d: Def) Error!*const query.Trait {
-                return (try cache.ask(q, d, .trait, query.Trait, @import("data.zig").trait));
+                return (try cache.ask(q, d, .trait, @import("data.zig").trait));
             }
             /// Whether `dyn d` can exist.
             pub fn objectSafe(q: *Q, d: Def) Error!bool {
-                return (try cache.ask(q, d, .objectSafe, bool, @import("object.zig").compatible)).*;
+                return (try cache.ask(q, d, .objectSafe, @import("object.zig").compatible)).*;
             }
             pub fn impl(q: *Q, d: Def) Error!*const query.Impl {
-                return (try cache.ask(q, d, .impl, query.Impl, @import("data.zig").impl));
+                return (try cache.ask(q, d, .impl, @import("data.zig").impl));
             }
             pub inline fn row(q: *Q, d: Def) defs.Row {
                 return q.db.crates[d.crate].row(d);

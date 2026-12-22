@@ -232,15 +232,17 @@ test "rust.code a framework import reaches the library its block names" {
     inline for (.{
         .{ "#[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
         .{ "#[link(kind=\"framework\", name=\"CoreFoundation\",)]", null },
-        .{ "#[link(name=\"elsewhere\")]", error.GapLinkedLibrary },
         .{ "#[link(name=\"z\", modifiers=\"+verbatim\")]", error.GapLinkedLibrary },
+        .{ "#[link(name=\"c\")] #[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
+        .{ "#[link(name=\"nowhere\")]", error.GapLinkedLibrary },
+        .{ "#[link(name=\"z\")] #[link(name=\"objc\", kind=\"dylib\")]", error.GapLinkedLibrary },
         .{ "#[link(name=\"CoreFoundation\", kind=\"static\")]", error.GapLinkedLibrary },
         .{ "#[link(kind=\"framework\")]", error.GapLinkedLibrary },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        var out: mono.Product = .{ .cfg = &.{.{ .key = "target_os", .value = "macos" }} };
+        var out: mono.Product = .{};
         errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
         const answer = compile.single(a, head ++ case[0] ++ tail, null, &out);
         if (@as(?anyerror, case[1])) |fault| {
@@ -269,7 +271,7 @@ test "rust.code a library that a block names is loaded by its own path" {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        var out: mono.Product = .{ .cfg = &.{.{ .key = "target_os", .value = "macos" }} };
+        var out: mono.Product = .{};
         errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
         try compile.single(a, start ++ case[0] ++ " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { run() }", null, &out);
         for (out.module.extern_syms.items) |name| {

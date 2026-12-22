@@ -236,8 +236,10 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
             for (c.q.children(parent)) |item| {
                 if (c.q.name(item) != name or !isValue(c.q, item)) continue;
                 if (receiver != null and c.q.kind(item) != .assoc_fn) continue;
-                // The impl says why it failed.
-                if (@import("../../items/coherence.zig").mayOwn(c.q, c.ts, parent, item, base)) return error.Reported;
+                if (!@import("../../items/coherence.zig").mayOwn(c.q, c.ts, parent, item, base)) continue;
+                // Its own refusal is the reason for this one.
+                _ = try c.q.impl(parent);
+                return error.Reported;
             }
         };
     }
@@ -627,8 +629,12 @@ pub fn isValue(q: anytype, d: Def) bool {
     return q.kind(d) == .assoc_fn or q.kind(d) == .assoc_const;
 }
 
-/// Returns the arguments with the lifetimes that the source gives.
-pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.Args) anyerror!T {
+fn refuse(c: anytype, at: anytype, code: @import("../typed.zig").Code, found: T, expected: T) anyerror {
+    return if (@TypeOf(at) == hir.Pat) c.report(c.b.pat_origins[@backingInt(at)], code, found, expected) else c.fault(at, code, found, expected);
+}
+
+/// Returns the arguments with the lifetimes that the source gives. `at` is the expression or the pattern that has them.
+pub fn explicit(c: anytype, at: anytype, def: Def, args: T, syntax: *const hir.Path.Args) anyerror!T {
     const g = try c.q.generics(def);
     const all = c.ts.items(args);
     const raw = try c.a.dupe(ty.Arg, all);
@@ -643,7 +649,7 @@ pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.
         if (param.sort == .region and syntax.inferred_lifetimes) continue;
         const variable = all[position].term();
         const supplied = if (i == syntax.explicit.len) blk: {
-            const default = param.default orelse return c.fault(e, .wrong_generic_count, .err, .err);
+            const default = param.default orelse return refuse(c, at, .wrong_generic_count, .err, .err);
             break :blk try fold.erase(c.ts, try fold.subst(c.ts, default.term(), args));
         } else blk: {
             const arg = syntax.explicit[i];
@@ -670,9 +676,9 @@ pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.
                 },
             }
         };
-        if (!try eq(&c.table, variable, supplied)) return c.fault(e, .mismatched_types, variable, supplied);
+        if (!try eq(&c.table, variable, supplied)) return refuse(c, at, .mismatched_types, variable, supplied);
     }
-    if (i != syntax.explicit.len) return c.fault(e, .wrong_generic_count, .err, .err);
+    if (i != syntax.explicit.len) return refuse(c, at, .wrong_generic_count, .err, .err);
     return c.ts.list(raw);
 }
 

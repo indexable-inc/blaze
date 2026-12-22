@@ -10,6 +10,17 @@
 extern char **environ;
 extern int sandbox_init_with_parameters(const char *, unsigned long long, const char **, char **);
 
+// The system limits the processes of a user, not of a guest, and other work of this user starts some too. So the
+// limit leaves room for that work, and the supervisor counts the guest's own. A guest whose probe could not start
+// takes that for an answer. So a run that came near the limit does not count.
+enum { ROOM = 256, NEAR = 64, OWN = 16 };
+
+// Without a buffer the system only estimates the space needed.
+static int processes(uint32_t kind, uint32_t id) {
+    static pid_t pids[32768];
+    return proc_listpids(kind, id, pids, sizeof(pids)) / (int)sizeof(pid_t);
+}
+
 static int limit(int kind, rlim_t value) {
     struct rlimit bounds = {value, value};
     return setrlimit(kind, &bounds);
@@ -74,13 +85,9 @@ static int guest(int argc, char **argv) {
         if (n < 0 || (size_t)n >= sizeof(profile)-pos) return 64;
         pos += n;
     }
-    if (probe != argv[1]) {
-        // The limit counts every process of this user, so allow a few more than now.
-        // Without a buffer the answer is only an estimate of the space needed.
-        static pid_t pids[32768];
-        int used = proc_listpids(PROC_UID_ONLY, getuid(), pids, sizeof(pids)) / (int)sizeof(pid_t);
-        if (used <= 0 || limit(RLIMIT_NPROC, used + 16)) return 65;
-    }
+    // The guest shall not see this variable, with or without a probe.
+    const char *most = getenv("MOST");
+    if (!most || (probe != argv[1] && limit(RLIMIT_NPROC, atoi(most))) || unsetenv("MOST")) return 65;
     char *reason = NULL;
     if (sandbox_init_with_parameters(profile, 0, params, &reason)) {
         fprintf(stderr, "sandbox_init: %s\n", reason ? reason : "failed");
@@ -116,16 +123,20 @@ static int guest(int argc, char **argv) {
 #include <time.h>
 
 // Never rely on timers or descriptors controlled by the guest.
-static int supervise(pid_t pid) {
+static int supervise(pid_t pid, int most) {
     int queue = kqueue();
     if (queue < 0) return 71;
     struct kevent ev;
     EV_SET(&ev, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
     if (kevent(queue, &ev, 1, NULL, 0, NULL) < 0 && errno != ESRCH) return 71;
     const uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    int crowded = 0;
     for (;;) {
         int status;
+        if (processes(PROC_UID_ONLY, getuid()) + NEAR >= most) crowded = 1;
+        if (processes(PROC_PGRP_ONLY, pid) > OWN) return 76;
         int result = waitpid(pid, &status, WNOHANG);
+        if (result == pid && crowded) return 75;
         if (result == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 72;
         if (result < 0 || getppid() == 1) return 71;
         if (clock_gettime_nsec_np(CLOCK_MONOTONIC) - start > 5000000000ull) return 73;
@@ -151,11 +162,15 @@ int main(int argc, char **argv) {
         posix_spawn_file_actions_addinherit_np(&files, STDERR_FILENO)) return 71;
     char *path = argv[0];
     argv[0] = "@worker";
-    char *clean[] = {NULL};
+    int used = processes(PROC_UID_ONLY, getuid());
+    if (used <= 0) return 71;
+    char most[32];
+    snprintf(most, sizeof(most), "MOST=%d", used + ROOM);
+    char *clean[] = {most, NULL};
     pid_t pid;
     if (posix_spawn(&pid, path, &files, &attr, argv, clean)) return 71;
-    int code = supervise(pid);
-    if (code && code != 72) {
+    int code = supervise(pid, used + ROOM);
+    if (code && code != 72 && code != 75) {
         kill(pid, SIGKILL);
         waitpid(pid, NULL, 0);
     }

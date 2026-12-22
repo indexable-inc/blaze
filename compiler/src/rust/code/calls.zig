@@ -19,6 +19,7 @@ const Context = lower.Context;
 
 const constants = @import("constants.zig");
 const abi = @import("abi.zig");
+const aggregate = @import("aggregate.zig");
 const words = abi.words;
 const Cursor = abi.Cursor;
 const Plan = abi.Plan;
@@ -34,6 +35,7 @@ pub const definition = abi.definition;
 pub const Entry = struct {
     result: ?V,
     c_abi: bool,
+    registers: abi.Registers,
     indirect: ?V,
     location: V,
     pub fn finish(e: Entry, c: *Context) !void {
@@ -42,6 +44,13 @@ pub const Entry = struct {
         const result = c.body.locals[0].ty;
         const as = try abi.carrier(c.ts, c.records, result, e.c_abi);
         if (as != result) return e.pass(c, as, try values.load(c, as, c.homes.?[0].base));
+        if (e.c_abi and e.registers.len != 0 and try values.inMemory(c.ts, c.records, result)) {
+            const size = (try values.layoutOf(c.ts, c.records, result)).size;
+            const base = c.homes.?[0].base;
+            const slot = e.result orelse return c.b.ret(try floats.bits(c.b, try aggregate.load(c.b, e.registers, 0, size, base), c.b.ret_type));
+            for (0..e.registers.len) |i| try c.b.store64(slot, try aggregate.load(c.b, e.registers, @intCast(i), size, base), @intCast(8 * i));
+            return c.b.ret(slot);
+        }
         if (e.c_abi and records_api.nominal(c.ts, result)) {
             const rec = try records_api.lookup(c.records, result);
             if (rec.fields.len == 1 and rec.compact()) return c.b.ret(try c.read(0));
@@ -97,11 +106,16 @@ fn cParameter(c: *Context, dest: places.Slot, passed: abi.Passed, args: []const 
     switch (passed) {
         .registers => |r| {
             const regs = args[@intFromBool(r.pad)..][0..r.len];
+            if (memory) {
+                const size = (try values.layoutOf(c.ts, c.records, dest.t)).size;
+                for (regs, 0..) |v, k| try aggregate.store(c.b, r, @intCast(k), size, c.homes.?[dest.id].base, v);
+                return;
+            }
             if (r.len == 1) return receive(c, dest, regs[0]);
             for (regs, 0..) |v, k| try c.write(@intCast(dest.id + k), try floats.bits(c.b, v, .u64));
         },
         .stack => |s| {
-            if (s.size <= 8) return receive(c, dest, try s.load(c.b, area));
+            if (!memory and s.size <= 8) return receive(c, dest, try s.load(c.b, area));
             if (!memory) return receivePair(c, dest, area, s.offset);
             try arrays.copyBytes(c, c.homes.?[dest.id].base, try c.b.add(area, try c.b.constU64(s.offset)), s.size);
         },
@@ -159,7 +173,7 @@ fn hold(c: *Context, dest: places.Slot, as: ty.Ty, parts: [2]V, n: u2) !void {
 pub fn parameters(c: *Context, plan: *const Plan) !Entry {
     var args: [limit]V = undefined;
     const first: u32 = @intFromBool(plan.output.isPair());
-    if (first == 1) args[0] = try c.b.stackAlloc(16, 16);
+    if (first == 1) args[0] = try c.b.stackAlloc(plan.slot(), 16);
     for (first..@min(plan.count, limit)) |i| args[i] = try c.b.param(@intCast(i - first));
     const area = if (plan.bytes() != 0) try c.b.argumentArea(.incoming, plan.bytes(), plan.convention) else ssa.NONE;
     var cursor = if (plan.c) |p| p.start else null;
@@ -205,7 +219,7 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
             try c.write(@intCast(dest.id + j), v);
         }
     }
-    return .{ .location = if (plan.location) try wordAt(c.b, plan, &args, index) else ssa.NONE, .indirect = if (plan.indirect) args[0] else null, .c_abi = plan.c != null, .result = if (plan.result == 2) args[0] else null };
+    return .{ .location = if (plan.location) try wordAt(c.b, plan, &args, index) else ssa.NONE, .indirect = if (plan.indirect) args[0] else null, .c_abi = plan.c != null, .registers = plan.registers, .result = if (plan.result == 2) args[0] else null };
 }
 
 const Out = struct {
@@ -222,6 +236,12 @@ const Out = struct {
         if (value == .memory) {
             const info = (try records_api.lookup(c.records, item)).info;
             if (passed == .stack) return arrays.copyBytes(c, try b.add(o.area, try b.constU64(passed.stack.offset)), value.memory, info.size);
+            if (passed == .registers) {
+                const r = passed.registers;
+                if (r.pad) args[0] = try b.constU64(0);
+                for (args[@intFromBool(r.pad)..][0..r.len], r.types[0..r.len], 0..) |*arg, kind, k| arg.* = try floats.bits(b, try aggregate.load(b, r, @intCast(k), info.size, value.memory), kind);
+                return;
+            }
             const temp = try values.reserve(c, info);
             try arrays.copyBytes(c, temp, value.memory, info.size);
             return o.address(b, passed.pointer, temp);
@@ -376,7 +396,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     if (plan.bytes() != 0) out.area = try b.argumentArea(.outgoing, plan.bytes(), plan.convention);
     if (plan.count > limit) out.args[limit - 1] = try b.stackAlloc((plan.count - (limit - 1)) * 8, 8);
     if (plan.indirect) try out.push(b, try floats.bits(b, try dest.address(c), plan.params[0]));
-    const pair_slot = if (plan.output.isPair() or plan.indirect_pair) try b.stackAlloc(16, 16) else ssa.NONE;
+    const pair_slot = if (plan.output.isPair() or plan.indirect_pair) try b.stackAlloc(plan.slot(), 16) else ssa.NONE;
     if (pair_slot != ssa.NONE) try out.push(b, try floats.bits(b, pair_slot, plan.params[0]));
     var cursor = if (plan.c) |p| p.start else null;
     for (operands, 0..) |op, i| {
@@ -406,6 +426,10 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     if (as != dest.t) {
         const parts: [2]V = if (pair_slot != ssa.NONE) .{ try b.load64(pair_slot, 0), try b.load64(pair_slot, 8) } else .{ v, ssa.NONE };
         try hold(c, dest, as, parts, plan.result);
+    } else if (is_c and plan.registers.len != 0 and try values.inMemory(c.ts, c.records, dest.t)) {
+        const size = (try values.layoutOf(c.ts, c.records, dest.t)).size;
+        const base = try dest.address(c);
+        for (0..plan.registers.len) |i| try aggregate.store(b, plan.registers, @intCast(i), size, base, if (pair_slot != ssa.NONE) try b.load64(pair_slot, @intCast(8 * i)) else v);
     } else if (pair_slot != ssa.NONE) {
         const pair = Pair{ .lo = try b.load64(pair_slot, 0), .hi = try b.load64(pair_slot, 8) };
         try values.put(c, dest, .{ .pair = pair });

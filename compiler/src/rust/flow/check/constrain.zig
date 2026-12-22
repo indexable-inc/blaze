@@ -119,6 +119,7 @@ pub fn Constraints(comptime Q: type) type {
         sought: IdMap(T, void) = .empty,
         fields: IdMap(Part, T) = .empty,
         sources: IdMap(T, []const Row) = .empty,
+        meanings: IdMap(T, T) = .empty,
         lasting: IdMap(T, []const T) = .empty,
         goals: IdMap(T, void) = .empty,
         autos: IdMap(T, bool) = .empty,
@@ -798,7 +799,10 @@ pub fn Constraints(comptime Q: type) type {
         /// What a type owes for being written: its bounds, and `T: 'r` in `&'r T`.
         fn formed(s: *S, t: T, above: usize) anyerror!void {
             if (above == 128) return error.GapRegionDepth;
-            if (try s.quiet(t)) return;
+            // A parameter can stand for a type with lifetimes, and a debt can ask about it.
+            const generic = s.paid != null and (s.ts.flags(t).has_param or s.ts.flags(t).has_alias);
+            if (!generic and try s.quiet(t)) return;
+            if (s.ts.tag(t) == .param) return;
             // The language asks nothing about a type that names a binder.
             if (s.ts.flags(t).outer == 0) switch (s.ts.get(t)) {
                 .ref => |v| try s.outlive(v.ty, try s.free(v.region), 0),
@@ -895,7 +899,27 @@ pub fn Constraints(comptime Q: type) type {
                 if (hit) |p| if (!s.agree(p, row.pred)) return .several;
                 hit = row.pred;
             }
+            // `Field: Group<Scalar = Self> + MulAssign<Self::Scalar>` is a bound by `MulAssign<Self>` too.
+            if (hit == null) for (list) |row| {
+                if (row.def != def or !s.ts.flags(row.erased).has_alias or s.ts.tag(row.pred) != kind) continue;
+                if (try s.meaning(row) != erased) continue;
+                if (hit) |p| if (!s.agree(p, row.pred)) return .several;
+                hit = row.pred;
+            };
             return if (hit) |p| .{ .one = try s.landPred(try s.instantiate(p, .fresh)) } else .nothing;
+        }
+        /// The arguments of a bound with the values of the projections in them, without lifetimes.
+        fn meaning(s: *S, row: Row) !T {
+            const slot = try s.meanings.getOrPut(s.a, row.pred);
+            if (slot.found_existing) return slot.value_ptr.*;
+            // Finding such a value can ask for this bound.
+            slot.value_ptr.* = row.erased;
+            const out = try s.erase(switch (s.ts.get(try s.landPred(try s.instantiate(row.pred, .fresh)))) {
+                inline .is_trait, .is_projection => |v| v.args,
+                else => unreachable,
+            });
+            try s.meanings.put(s.a, row.pred, out);
+            return out;
         }
         /// A projection has one value, so several bounds that give it one all name that one.
         fn joined(s: *S, list: []const Row, def: Def, args: T, erased: T) !T {
@@ -971,7 +995,7 @@ pub fn Constraints(comptime Q: type) type {
             var solver = Solver.init(s.q, &s.table, s.cache, s.erased_env);
             solver.ts = s.ts;
             const inst = solver.selectImpl(tr, try s.erase(args)) catch |err| switch (err) {
-                error.OutOfMemory => return err,
+                error.OutOfMemory, error.Reported => return err,
                 // Lifetimes may decide between two impls.
                 else => {
                     try s.lose(&.{args});
@@ -1024,10 +1048,12 @@ pub fn Constraints(comptime Q: type) type {
                 if (s.q.kind(d) == .trait) {
                     try s.prove(try s.traitGoal(d, try query.front(s.q, s.ts, d, args)), depth);
                 }
-                // The signature names the header's own lifetimes through `Self`.
-                if (s.paid) |paid| if (s.q.kind(d) == .impl and (try s.q.impl(d)).trait == null) {
-                    try paid.put(s.a, .{ .def = d, .need = .header, .args = try s.erase(try query.front(s.q, s.ts, d, args)) }, {});
-                };
+                if (s.q.kind(d) == .impl and (try s.q.impl(d)).trait == null) {
+                    // The signature names the header's own lifetimes through `Self`.
+                    if (s.paid) |paid| try paid.put(s.a, .{ .def = d, .need = .header, .args = try s.erase(try query.front(s.q, s.ts, d, args)) }, {});
+                    // `S::new` names `S`, and the impl need not repeat what `S` asks.
+                    try s.formed(try s.land(try fold.subst(s.ts, (try s.q.impl(d)).self, args), .unknown), depth);
+                }
                 d = s.q.parent(d) orelse return;
                 switch (s.q.kind(d)) {
                     .fn_, .assoc_fn, .impl, .trait, .struct_, .enum_, .union_, .variant, .closure => {},
@@ -1097,8 +1123,7 @@ pub fn Constraints(comptime Q: type) type {
             }
             if (s.q.kind(tr) == .trait_alias) return s.demand(tr, args, depth + 1);
             if ((try s.q.trait(tr)).flags.auto) {
-                const auto: @import("auto.zig").Auto(Q) = .{ .a = s.a, .ts = s.ts, .q = s.q, .table = &s.table, .cache = s.cache, .env = s.erased_env, .known = &s.autos, .budget = &s.budget };
-                if (!try auto.holds(tr, s.ts.items(erased)[0].term(), 0)) try s.lose(&.{args});
+                if (!try s.auto().holds(tr, s.ts.items(erased)[0].term(), 0)) try s.conducted(tr, args, depth);
                 return;
             }
             if (lang) |item| switch (item) {
@@ -1170,6 +1195,42 @@ pub fn Constraints(comptime Q: type) type {
             }
         }
 
+        fn auto(s: *S) @import("auto.zig").Auto(Q) {
+            return .{ .a = s.a, .ts = s.ts, .q = s.q, .table = &s.table, .cache = s.cache, .env = s.erased_env, .known = &s.autos, .budget = &s.budget };
+        }
+        /// An auto trait that rests on which lifetimes the type has: an impl whose header says that
+        /// two of them are one, say. Every proof below that needs no lifetime ends at its own type.
+        fn conducted(s: *S, tr: Def, args: T, depth: usize) anyerror!void {
+            const self = s.ts.items(args)[0].term();
+            if (s.ts.tag(self) == .alias) return s.lose(&.{args});
+            if (try s.select(tr, args, depth) != null) return;
+            switch (s.ts.get(self)) {
+                .adt => |v| {
+                    const info = try s.q.adt(v.def);
+                    if (info.flags.phantom_data) return s.each(tr, v.args, depth);
+                    for (info.variants) |variant| for (variant.fields) |f|
+                        try s.each(tr, try s.ts.list(&.{.of(.ty, try s.land(try fold.subst(s.ts, try s.q.typeOf(f), v.args), .unknown))}), depth);
+                },
+                .coroutine => |v| {
+                    const captures = try s.captured(self);
+                    try s.each(tr, captures, depth);
+                    const proof = s.auto();
+                    // The locals that it keeps have lifetimes that nobody outside knows.
+                    for (s.ts.items(try fold.subst(s.ts, try s.q.held(v.def), v.args))[s.ts.items(captures).len..]) |arg| {
+                        if (!try proof.holds(tr, try s.erase(arg.term()), 0)) return error.GapOutlives;
+                    }
+                },
+                .closure => try s.each(tr, try s.captured(self), depth),
+                .tuple => |v| try s.each(tr, v.elems, depth),
+                inline .slice, .array => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.elem)}), depth),
+                .pattern => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.ty)}), depth),
+                else => try s.lose(&.{args}),
+            }
+        }
+        fn each(s: *S, tr: Def, list: T, depth: usize) !void {
+            for (s.ts.items(list)) |arg| if (arg.sort == .ty) try s.prove(try s.traitGoal(tr, try s.ts.list(&.{arg})), depth + 1);
+        }
+
         /// The value of a projection, or itself when nothing more is known.
         fn project(s: *S, t: T) anyerror!T {
             const slot = try s.projections.getOrPut(s.a, t);
@@ -1225,6 +1286,14 @@ pub fn Constraints(comptime Q: type) type {
                     return s.ts.items(try s.land(try s.signed(self, .no_args), .fresh))[@intFromBool(!returned)].term();
                 },
                 else => {},
+            };
+            // A bound on a parameter hides every impl, so the projection is a type of its own.
+            if (s.ts.tag(self) == .param) switch (try s.find(s.env, .is_trait, tr, try s.erase(header))) {
+                .one => |p| {
+                    try s.equate(s.ts.get(p).is_trait.args, header);
+                    return t;
+                },
+                .several, .nothing => {},
             };
             // An item that the impl leaves out is found below.
             if (try s.select(tr, header, 0)) |inst| if ((try s.q.impl(inst.def)).provides(s.q, alias.def)) |item| {
@@ -1945,6 +2014,7 @@ pub fn Constraints(comptime Q: type) type {
                     // What an argument of a projection needs is known even where its value leaves it out.
                     if (s.ts.flags(sig.sig).has_alias)
                         try s.implied(s.ts.get(try fold.open(s.ts, try fold.subst(s.ts, sig.sig, s.generic), s.late)).sig.tys, 0);
+                    try s.settle();
                     for (tys[0..params.len], params) |x, y| try s.equate(x.term(), y);
                     s.out = .returned;
                     try s.sub(ret, tys[params.len].term());
@@ -2015,6 +2085,47 @@ pub fn Constraints(comptime Q: type) type {
                     if (try s.quiet(ret)) return;
                     try s.sub(ret, try s.declared(try s.q.typeOf(owner), .unknown));
                 },
+            }
+        }
+        /// `&'b Self::Item` says what outlives `'b` with nodes of the impl that gives the item. Until the
+        /// body adds its own constraints, a node that is equal to a rigid one can be no other lifetime.
+        fn settle(s: *S) !void {
+            var rigid: std.AutoHashMapUnmanaged(Node, void) = .empty;
+            for (s.rigid.items) |r| try rigid.put(s.a, r.node, {});
+            try rigid.put(s.a, static, {});
+            var ends: std.AutoArrayHashMapUnmanaged(Node, void) = .empty;
+            for (s.known.items) |e| for ([_]Node{ e.from, e.to }) |n| if (!rigid.contains(n)) try ends.put(s.a, n, {});
+            if (ends.count() == 0) return;
+            var edges: std.AutoHashMapUnmanaged([2]Node, void) = .empty;
+            var next: std.AutoHashMapUnmanaged(Node, std.ArrayList(Node)) = .empty;
+            for (s.hard.items) |e| if (!e.guess and e.from != unknown and e.to != unknown) {
+                if ((try edges.getOrPut(s.a, .{ e.from, e.to })).found_existing or !edges.contains(.{ e.to, e.from })) continue;
+                for ([_][2]Node{ .{ e.from, e.to }, .{ e.to, e.from } }) |pair| {
+                    const slot = try next.getOrPutValue(s.a, pair[0], .empty);
+                    try slot.value_ptr.append(s.a, pair[1]);
+                }
+            };
+            var is: std.AutoHashMapUnmanaged(Node, Node) = .empty;
+            var queue: std.ArrayList(Node) = .empty;
+            for (0..s.rigid.items.len + 1) |r| {
+                const first = if (r == s.rigid.items.len) static else s.rigid.items[r].node;
+                queue.clearRetainingCapacity();
+                try queue.append(s.a, first);
+                var i: usize = 0;
+                while (i < queue.items.len) : (i += 1) {
+                    const list = next.get(queue.items[i]) orelse continue;
+                    for (list.items) |n| {
+                        if (rigid.contains(n)) continue;
+                        const slot = try is.getOrPut(s.a, n);
+                        if (slot.found_existing) continue;
+                        slot.value_ptr.* = first;
+                        try queue.append(s.a, n);
+                    }
+                }
+            }
+            for (s.known.items) |*e| {
+                e.from = is.get(e.from) orelse e.from;
+                e.to = is.get(e.to) orelse e.to;
             }
         }
         /// Each position has a lifetime that nothing is known about.

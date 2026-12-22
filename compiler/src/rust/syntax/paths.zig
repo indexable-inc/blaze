@@ -9,7 +9,7 @@ const attrs = @import("attrs.zig").attrs;
 
 pub const Mode = enum { ty, expr, simple };
 fn lt(tag: Tag) bool {
-    return tag == .lt or tag == .shl;
+    return tag == .lt or tag == .shl or tag == .l_arrow;
 }
 fn gt(tag: Tag) bool {
     return switch (tag) {

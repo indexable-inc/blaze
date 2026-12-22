@@ -1,6 +1,5 @@
 // The macro crate of the confined tests. verify.sh compiles it without its attributes, which
-// stand alone on their lines, as macros.zig does through the older compiler. The tests number
-// `same` and `opens` as 0 and 1.
+// stand alone on their lines, as macros.zig does for a macro crate.
 extern crate proc_macro;
 use proc_macro::{Ident, Span, TokenStream, TokenTree};
 
@@ -11,7 +10,7 @@ pub fn same(input: TokenStream) -> TokenStream { input }
 #[proc_macro]
 pub fn opens(_: TokenStream) -> TokenStream {
     let open = std::fs::read_dir("..").is_ok() || std::fs::read("/etc/hosts").is_ok() || std::env::var_os("BLAZE_MACRO_HOST").is_some();
-    TokenTree::Ident(Ident::new(if open { "true" } else { "false" }, Span::call_site())).into()
+    unit(if open { "Opened" } else { "Closed" })
 }
 
 fn unit(name: &str) -> TokenStream {

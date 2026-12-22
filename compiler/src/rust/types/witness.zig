@@ -78,7 +78,7 @@ pub fn direct(q: anytype, id: Def, imp: *const query.Impl) bool {
     return named(q, id) or query.SelfKey.of(q.types, imp.self) != .any;
 }
 
-fn replace(ts: ty.Types, args: Term, from: Term, to: Term) !Term {
+pub fn replace(ts: ty.Types, args: Term, from: Term, to: Term) !Term {
     const old = ts.items(args);
     var small: [16]Arg = undefined;
     const new = if (old.len <= small.len) small[0..old.len] else try ts.allocator().alloc(Arg, old.len);

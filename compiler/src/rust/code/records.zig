@@ -9,6 +9,7 @@ const C = lower.Context;
 const Slot = @import("places.zig").Slot;
 const ssa = @import("../../ir/ssa/mod.zig");
 const floats = @import("floats.zig");
+const Refusal = @import("../types/cache.zig").Fault;
 const Pair = @import("wide.zig").Pair;
 
 const values = @import("values.zig");
@@ -22,7 +23,10 @@ fn wordField(ts: ty.Types, t: ty.Ty) bool {
 
 /// A type of its own whose fields its declaration gives: a struct, union, enum, closure or coroutine.
 pub fn nominal(ts: ty.Types, t: ty.Ty) bool {
-    return ts.tag(t) == .adt or ts.tag(t) == .closure or ts.tag(t) == .coroutine;
+    return switch (ts.tag(t)) {
+        .adt, .closure, .coroutine => true,
+        else => false,
+    };
 }
 
 pub const Table = IdMap(ty.Ty, Record);
@@ -36,6 +40,8 @@ pub const Record = struct {
     pack: ?u32 = null,
     /// Why this type has no record. Only a use of the layout reports it.
     fault: ?anyerror = null,
+    /// The refused item behind `fault`, when that is `error.Reported` and the item is known.
+    why: ?Refusal = null,
 
     /// Its fields, if any, hold no bytes either.
     pub fn emptyRecord(rec: Record) bool {
@@ -148,7 +154,10 @@ pub fn remember(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty
     const t = ts.bare(whole);
     try inside(table, gpa, cache, t);
     switch (ts.tag(t)) {
-        .adt, .closure, .coroutine, .tuple => if (table.get(t)) |rec| if (rec.fault) |err| return err,
+        .adt, .closure, .coroutine, .tuple => if (table.get(t)) |rec| if (rec.fault) |err| {
+            if (comptime explains(@TypeOf(cache))) cache.items.why = rec.why;
+            return err;
+        },
         else => {},
     }
     var at = t;
@@ -168,12 +177,12 @@ fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty.Ty) !
             if ((tag != .adt and tag != .closure and tag != .coroutine and tag != .tuple) or table.contains(t)) return;
             const known = if (table.get(p.ty)) |pointee| if (pointee.fault == null) pointee.info.metadata else null else null;
             const metadata = if (known) |m| m else cache.metadata(p.ty);
-            const rec: Record = if (metadata) |m| .{ .fields = &.{}, .info = .{ .metadata = m }, .c = false } else |err| try failed(err);
+            const rec: Record = if (metadata) |m| .{ .fields = &.{}, .info = .{ .metadata = m }, .c = false } else |err| try failed(cache, err);
             return table.put(gpa, t, rec);
         },
         .adt, .closure, .coroutine, .tuple => {
             if (t == ty.Ty.unit or table.contains(t)) return;
-            const rec = Record.query(cache, t) catch |err| try failed(err);
+            const rec = Record.query(cache, t) catch |err| try failed(cache, err);
             try table.put(gpa, t, rec);
             for (rec.fields) |field| try inside(table, gpa, cache, field);
             if (rec.enumeration) |e| for (e.variants) |types| for (types) |field| try inside(table, gpa, cache, field);
@@ -181,9 +190,35 @@ fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty.Ty) !
         else => {},
     }
 }
-fn failed(err: anyerror) !Record {
+fn failed(cache: anytype, err: anyerror) !Record {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    return .{ .fields = &.{}, .info = .{}, .c = false, .fault = err };
+    const why = if (comptime explains(@TypeOf(cache))) if (err == error.Reported) cache.items.why else null else null;
+    return .{ .fields = &.{}, .info = .{}, .c = false, .fault = err, .why = why };
+}
+/// Whether the items behind a layout cache say which refused item an answer met.
+fn explains(comptime Cache: type) bool {
+    const Items = @FieldType(@typeInfo(Cache).pointer.child, "items");
+    return @typeInfo(Items) == .pointer and @hasField(@typeInfo(Items).pointer.child, "why");
+}
+
+/// The refused item behind the first record without a layout that `whole` reaches as `remember` walks it.
+/// Code reads records after the queries ran, so its error can only say that there is one.
+pub fn refusal(table: *const Table, ts: ty.Types, whole: ty.Ty, seen: *IdMap(ty.Ty, void), a: std.mem.Allocator) error{OutOfMemory}!?Refusal {
+    const t = ts.bare(whole);
+    switch (ts.get(t)) {
+        inline .array, .slice => |s| return refusal(table, ts, s.elem, seen, a),
+        else => {},
+    }
+    if ((try seen.getOrPut(a, t)).found_existing) return null;
+    if (table.getPtr(t)) |rec| {
+        if (rec.why) |why| return why;
+        for (rec.fields) |field| if (try refusal(table, ts, field, seen, a)) |why| return why;
+        if (rec.enumeration) |e| for (e.variants) |types| for (types) |field| if (try refusal(table, ts, field, seen, a)) |why| return why;
+    }
+    return switch (ts.get(t)) {
+        inline .ref, .ptr => |p| refusal(table, ts, p.ty, seen, a),
+        else => null,
+    };
 }
 
 /// A record whose fields travel as scalar words.
@@ -426,7 +461,11 @@ test "rust.code record field projections preserve both words" {
 }
 
 pub fn lookup(table: ?*const Table, t: ty.Ty) !Record {
-    const rec = (table orelse return error.GapRecordLayout).get(t) orelse return error.GapRecordLayout;
+    return (try find(table, t)).*;
+}
+/// The record in its table, until the table grows.
+pub fn find(table: ?*const Table, t: ty.Ty) !*const Record {
+    const rec = (table orelse return error.GapRecordLayout).getPtr(t) orelse return error.GapRecordLayout;
     if (rec.fault) |err| return err;
     return rec;
 }
@@ -454,59 +493,9 @@ fn last(table: ?*const Table, t: ty.Ty) !ty.Ty {
     return rec.fields[rec.fields.len - 1];
 }
 
-/// Some byte belongs to an integer or a pointer. Every C convention here passes such a record in memory once it is
-/// larger than two words: only floats and vectors alone can take registers then.
-pub fn holdsInteger(ts: ty.Types, records: ?*const Table, t: ty.Ty) bool {
-    return switch (ts.tag(t)) {
-        .ref, .ptr, .fn_ptr => true,
-        .prim => if (lower.Integer.of(ts, t)) |_| true else |_| false,
-        .array => if (values.layoutOf(ts, records, t)) |info| info.size != 0 and holdsInteger(ts, records, ts.get(t).array.elem) else |_| false,
-        .tuple => for (ts.items(ts.get(t).tuple.elems)) |elem| {
-            if (holdsInteger(ts, records, elem.term())) break true;
-        } else false,
-        .adt, .closure, .coroutine => fields: {
-            const rec = lookup(records, t) catch break :fields false;
-            if (rec.info.class == .vector) break :fields false;
-            break :fields for (rec.fields) |field| {
-                if (holdsInteger(ts, records, field)) break true;
-            } else false;
-        },
-        else => false,
-    };
-}
-
 const V = ssa.ValueId;
 test {
     _ = @import("large_oracle.zig");
-}
-
-test "rust.code only a large C record without integers can take registers" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const global = try a.create(ty.Global);
-    try global.init(a);
-    defer global.deinit();
-    const ts: ty.Types = .{ .global = global };
-    var table: Table = .{};
-    const double = ty.Ty.prim(.f64);
-    const flag = ty.Ty.prim(.bool);
-    const cases = [_]struct { []const ty.Ty, bool }{
-        .{ &.{ double, double, double }, false },
-        .{ &.{ double, double, flag }, true },
-        .{ &.{ ty.Ty.unit, double, double, double }, false },
-    };
-    for (cases, 40..) |case, i| for ([_]bool{ false, true }) |nested| {
-        const inner = try ts.make(.{ .adt = .{ .def = .fromRaw(@intCast(i)), .args = .no_args } });
-        const outer = try ts.make(.{ .adt = .{ .def = .fromRaw(@intCast(i + 40)), .args = .no_args } });
-        for ([_]struct { ty.Ty, []const ty.Ty }{ .{ inner, case[0] }, .{ outer, try a.dupe(ty.Ty, &.{inner}) } }) |row| {
-            const infos = try a.alloc(layout.Layout, row[1].len);
-            for (infos, row[1]) |*info, field| info.* = try values.layoutOf(ts, &table, field);
-            try table.put(a, row[0], .{ .fields = row[1], .info = try layout.record(a, infos, .{ .c = true }), .c = true });
-        }
-        try t.expectEqual(case[1], holdsInteger(ts, &table, if (nested) outer else inner));
-    };
 }
 
 test "rust.code C small records enter through registers and stack" {

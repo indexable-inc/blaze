@@ -60,6 +60,8 @@ pub const Product = struct {
     cfg: []const @import("../names/cfg.zig").Value = &.{},
     entry: ssa.FnId = 0,
     module: ssa.Module = .{},
+    /// What each function of `module` was made from.
+    owners: []const Def = &.{},
     chain: u32 = 0,
     effects: []const @import("../effect.zig").Row = &.{},
     fault: ?S = null,
@@ -360,7 +362,7 @@ pub const Queue = struct {
                 try self.bind(own, depth);
                 return self.pool.statics.put(self.pool.allocator, d, self.pool.statics.get(own) orelse return error.GapForeignStatic);
             }
-            const name = try adapters.importName(self.a, self.q, owner, d);
+            const name = try adapters.importName(self.a, self.q, owner, d, self.out.target);
             return self.pool.foreignStatic(d, try self.out.module.internExternSym(self.a, name));
         }
         errdefer if (self.out.constant == Def.none) {
@@ -472,12 +474,12 @@ pub const Queue = struct {
             var table = types.infer.Table.codegen(self.a, ts);
             defer table.deinit();
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
-            if ((try solver.normalize(&result)).status != .yes or result == before) return error.GapInstanceNormalization;
+            if ((try solver.normalize(&result)).status != .yes or result == before) return adapters.missing(self, before, before, error.GapInstanceNormalization);
         }
         result = try fold.eraseAll(ts, result);
         const f = ts.flags(result);
         if (f.has_err or f.has_infer or f.has_placeholder or f.has_param) return error.GapOpenInstance;
-        if (f.has_alias) return error.GapInstanceNormalization;
+        if (f.has_alias) return adapters.missing(self, result, result, error.GapInstanceNormalization);
         return result;
     }
 
@@ -541,7 +543,7 @@ pub const Queue = struct {
                 return error.UndefinedRustSymbol;
             }
             if (has(q, f.def, "link_ordinal")) return error.GapForeignName;
-            break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self.a, q, owner, f.def));
+            break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self.a, q, owner, f.def, self.out.target));
         } else null;
         if (symbol != null and (foreign_abi != null or self.dispatch.symbol(f.def) == null)) {
             const id = std.math.cast(u32, self.foreign.items.len) orelse return error.TooManyInstances;
@@ -842,6 +844,7 @@ pub const Queue = struct {
         var rewrite: intrinsics.Rewrite = .{ .a = self.scratch, .ts = self.ts, .b = &g, .blocks = blocks, .depth = depth };
         try @import("coerce.zig").structs(self, &rewrite, depth);
         for (blocks, 0..) |*block, i| {
+            if (block.terminator == .drop) try rewrite.drop(self, block);
             if (block.terminator != .call) continue;
             if (self.program == null) try assembly.call(self, &rewrite, i, args, depth);
             const rule = try self.dispatch.rule(self, block.terminator.call.callee) orelse continue;
@@ -1124,6 +1127,15 @@ pub const Queue = struct {
         }
     }
 
+    /// Why code for `job` met a type without a layout.
+    fn refusal(self: *Queue, job: Job, a: A) A.Error!@FieldType(DB.Worker, "why") {
+        // Only a job for a source body has one.
+        if (job.external != null or job.machine != null or job.bounds != null or job.shim != null or job.forward != null) return null;
+        var seen: IdMap(T, void) = .empty;
+        for (job.body.locals) |local| if (try code.records_api.refusal(&self.records, self.ts, local.ty, &seen, a)) |why| return why;
+        return null;
+    }
+
     /// Like `finish`, but goes on after a failure and keeps no code.
     fn measure(self: *Queue, backing: A, coverage: *Coverage, workers: ?*work.WorkPool) !void {
         var arena = std.heap.ArenaAllocator.init(backing);
@@ -1171,6 +1183,7 @@ pub const Queue = struct {
                 try coverage.spent.append(self.a, .{ .def = self.ts.get(job.key).fn_def.def, .instructions = price });
                 if (job.failure) |err| {
                     const d = self.ts.get(self.jobs.items[job.bounds orelse idx].key).fn_def.def;
+                    self.q.why = if (err == error.Reported) try self.refusal(job, arena.allocator()) else null;
                     try coverage.failed(self, self.q.faults.items.len, d, err);
                 } else if (self.sourced(job.key)) try coverage.done.append(self.a, self.ts.get(job.key).fn_def.def);
             }
@@ -1184,6 +1197,9 @@ pub const Queue = struct {
         try self.pool.finish(&self.ids);
         const n = self.jobs.items.len;
         try self.out.module.functions.resize(self.a, n);
+        const owners = try self.a.alloc(Def, n);
+        for (owners, self.jobs.items) |*d, job| d.* = self.ts.get(job.key).fn_def.def;
+        self.out.owners = owners;
         if (workers != null and n >= 2) {
             const arenas = try self.a.alloc(std.heap.ArenaAllocator, workers.?.threadCount());
             for (arenas) |*arena| arena.* = .init(std.heap.smp_allocator);

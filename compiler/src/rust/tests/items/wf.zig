@@ -137,6 +137,9 @@ test "rust.items a named type meets the bounds of what it names" {
         .{ "fn f<T:?Sized>()->T{loop{}}", "E0277" },
         .{ "static X:*const u8=0 as *const u8;", "E0277" },
         .{ "static mut X:*const u8=0 as *const u8;", null },
+        .{ "extern \"C\"{static X:*const u8;}", null },
+        .{ "extern \"C\"{type T; static X:T;}", null },
+        .{ "extern \"C\"{static X:[u8];}", "E0277" },
         .{ "trait P{type X;} impl<T> P for *mut T{type X=u8;} struct C<T:?Sized>(T); struct S(C<<*mut S as P>::X>); static X:S=0;", null },
         // What a trait asks of its impls.
         .{ "trait Q:A{} impl Q for u8{}", null },
