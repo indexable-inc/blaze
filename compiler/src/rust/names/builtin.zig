@@ -152,7 +152,7 @@ fn string(a: A, v: tt.View, at: u32, raw: []const u8, bytes: bool) !Tokens {
     return literal(a, v, at, if (bytes) .byte_str_lit else .str_lit, try quote(a, raw, bytes));
 }
 
-fn quote(a: A, raw: []const u8, bytes: bool) ![]const u8 {
+pub fn quote(a: A, raw: []const u8, bytes: bool) ![]const u8 {
     if (!bytes and !std.unicode.utf8ValidateSlice(raw)) return error.InvalidUtf8;
     const hex = "0123456789abcdef";
     var out: Bytes = .empty;
@@ -430,7 +430,7 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
             try c.fault(p, .compile_error, try input.message(c, scope, v, start, last));
             return error.BuiltinReported;
         },
-        .core_panic, .std_panic, .unreachable_, .@"asm", .naked_asm, .global_asm, .format_args, .format_args_nl, .const_format_args => return input.expand(c, h, scope, p, key, start, end, target),
+        .assert, .core_panic, .std_panic, .unreachable_, .@"asm", .naked_asm, .global_asm, .format_args, .format_args_nl, .const_format_args => return input.expand(c, h, scope, p, key, start, end, target),
         else => {},
     }
     if (key == .include or key == .include_str or key == .include_bytes) {
@@ -446,15 +446,6 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
         return result;
     }
     if (key == .concat) return string(c.a, v, start, try input.join(c, scope, v, start, end, 0), false);
-    if (key == .assert) {
-        const panic = lang(h, "panic") orelse return error.MissingLanguageItem;
-        const result = assertion(c.a, v, start, end, c.row(panic).name) catch |err| {
-            if (err == error.FormattedAssertion) return input.expand(c, h, scope, p, key, start, end, target);
-            return err;
-        };
-        try c.direct.put(c.a, .{ .buffer = target, .token = @intCast(result.tags.len - 6) }, panic);
-        return result;
-    }
     if (key == .option_env) {
         const some = lang(h, "Some") orelse return error.MissingLanguageItem;
         const none = lang(h, "None") orelse return error.MissingLanguageItem;
@@ -472,32 +463,6 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
         return error.MissingConstructor;
     }
     return run(c.a, name, v, start, end, options);
-}
-
-// Preserve call-site hygiene in the predicate. The generated callee resolves
-// directly to the language item, even when a local shadows its spelling.
-fn assertion(a: A, v: tt.View, start: u32, end: u32, panic: ids.Symbol) !Tokens {
-    if (start >= end) return error.MissingPredicate;
-    const parsed = try @import("../syntax/parse.zig").parse(a, &v.tokens, .expr, start);
-    if (parsed.tree.errors.items.len != 0 or parsed.end > end or parsed.end <= start) return error.InvalidPredicate;
-    const stop_at = parsed.end;
-    if (stop_at != end and (stop_at + 1 != end or v.tokens.tags[stop_at] != .comma)) return error.FormattedAssertion;
-    const msg = try std.mem.concat(a, u8, &.{ "assertion failed: ", try stringify(a, v, start, stop_at) });
-    const n: usize = stop_at - start;
-    const tags = try a.alloc(Tag, n + 11);
-    const text = try a.alloc(ids.Symbol, tags.len);
-    const origin = try a.alloc(Tokens.Origin, tags.len);
-    @memset(text, .empty);
-    @memset(origin, v.origin(start));
-    @memcpy(tags[0..3], &[_]Tag{ .kw_if, .bang, .l_paren });
-    text[0] = try v.symbols.intern("if");
-    @memcpy(tags[3..][0..n], v.tokens.tags[start..stop_at]);
-    @memcpy(text[3..][0..n], v.tokens.text[start..stop_at]);
-    for (origin[3..][0..n], start..) |*o, i| o.* = v.origin(@intCast(i));
-    @memcpy(tags[3 + n ..], &[_]Tag{ .r_paren, .l_brace, .ident, .l_paren, .str_lit, .r_paren, .r_brace, .eof });
-    text[n + 5] = panic;
-    text[n + 7] = try v.symbols.intern(try quote(a, msg, false));
-    return .{ .tags = tags, .text = text, .origin = origin, .edition = v.tokens.edition };
 }
 
 test "rust.builtin resolved aliases keep derive methods, user operands and program errors" {
