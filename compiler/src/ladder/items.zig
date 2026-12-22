@@ -62,7 +62,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
             for (targets) |target| if (target) |r| try r.count(keep, "incomplete impl index");
         },
     };
-    if (stage == .items or stage == .score) {
+    if (stage == .items or stage == .check or stage == .score) {
         var first = db.definitions.len;
         var end = first;
         for (targets, 0..) |target, i| {
@@ -89,7 +89,10 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
             for (l.q.faults.items) |f| {
                 var buffer: [512]u8 = undefined;
                 const key = std.fmt.bufPrint(&buffer, "{s} ({s}/{s})", .{ f.reason, @tagName(l.q.kind(f.def)), @tagName(l.q.node(f.def)) }) catch return error.OversizedDiagnostic;
-                if (targets[f.def.crate]) |r| try r.countAt(keep, key, db.crates[f.def.crate], l.q.row(f.def).place, null) else {
+                if (targets[f.def.crate]) |r| {
+                    if (f.reason.len < 5 or f.reason[0] != 'E' or !std.ascii.isDigit(f.reason[1])) r.incomplete = true;
+                    try r.countAt(keep, key, db.crates[f.def.crate], l.q.row(f.def).place, null);
+                } else {
                     for (targets) |target| if (target) |r| try r.count(keep, key);
                 }
             }
@@ -98,7 +101,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
     for (targets) |target| if (target) |r| {
         r.item_faults = r.counts.count();
     };
-    if (stage == .bodies or stage == .flow or stage == .score) try @import("bodies.zig").score(s, db, keep, backing, targets, stage != .bodies, team);
+    if (stage == .bodies or stage == .flow or stage == .check or stage == .score) try @import("bodies.zig").score(s, db, keep, backing, targets, stage != .bodies, team);
     if (stage == .code or stage == .score) try @import("code.zig").score(db, keep, backing, targets, stage == .code, team.pool);
 }
 

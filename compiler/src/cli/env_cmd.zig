@@ -72,7 +72,7 @@ pub fn command(init: std.process.Init, args: []const Bytes, out: *std.Io.Writer)
     if (eq(cmd, "hook")) return hook(init, args[1..], out, store);
     if (eq(cmd, "exec")) return execute(store, try std.process.currentPathAlloc(init.io, a), args[1..], out);
     const flag = eq(args[args.len - 1], "--json");
-    const json = flag or common.cfg.format == .json;
+    const json = flag;
     const n = args.len - @as(usize, @intFromBool(flag));
     if (eq(cmd, "delta") and n == 3) {
         const stats = try @import("../store/fn_delta.zig").compareDirectories(init.io, init.gpa, args[1], args[2]);
@@ -113,7 +113,7 @@ const Options = struct {
 
     fn parse(args: []const Bytes) !Options {
         if (args.len == 0 or std.mem.startsWith(u8, args[0], "--")) return error.MissingTool;
-        var preview = common.cfg.format == .json;
+        var preview = false;
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
             if (common.eq(args[i], "--")) {

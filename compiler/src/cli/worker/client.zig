@@ -3,7 +3,6 @@ const wire = @import("protocol.zig");
 const box = @import("sandbox.zig");
 pub const channel = if (@import("builtin").os.tag == .windows) @import("windows.zig") else @import("transport.zig");
 const Process = channel.Process;
-const Status = @import("../../report/mod.zig").TestStatus;
 
 fn start(kind: wire.Kind, bytes: []const u8) !Process {
     const header = try wire.Header.init(kind, bytes);
@@ -27,37 +26,3 @@ pub fn sandbox(a: std.mem.Allocator, request: box.Request) !box.Result {
     try p.receive(out, 5000);
     return .{ .value = r.value, .stdout = out };
 }
-
-pub const Session = struct {
-    process: ?Process = null,
-
-    pub fn close(self: *Session) void {
-        if (self.process) |*p| p.deinit();
-        self.process = null;
-    }
-
-    pub fn run(self: *Session, bytes: []const u8, index: u32, panic_expected: bool, timeout: u32) !Status {
-        var reply: wire.Reply = undefined;
-        if (self.process == null) {
-            self.process = try start(.tests, bytes);
-            try self.process.?.receive(std.mem.asBytes(&reply), 30000);
-            if (try reply.status() != .ready or reply.index != 0) return error.InvalidWorkerReply;
-        }
-        const p = &self.process.?;
-        try p.send(std.mem.asBytes(&index));
-        p.receive(std.mem.asBytes(&reply), timeout) catch |err| {
-            self.close();
-            return switch (@as(anyerror, err)) {
-                error.Timeout => .timeout,
-                error.Disconnected => .fail,
-                else => err,
-            };
-        };
-        if (reply.index != index) return error.InvalidWorkerReply;
-        return switch (try reply.status()) {
-            .passed => if (panic_expected) .fail else .pass,
-            .panicked => if (panic_expected) .pass else .fail,
-            else => error.InvalidWorkerReply,
-        };
-    }
-};
