@@ -120,6 +120,11 @@ pub const Index = struct {
                 var tr = Def.none;
                 if (path != .none) {
                     if (q.path(d, path)) |p| {
+                        // The names step has the fault, which can be the want of a script's output.
+                        if (p.res == .err) {
+                            try b.refuse(q.report(d, .blocked, "refused name"), d);
+                            continue;
+                        }
                         if (p.unresolved == 0 and p.res == .def and (q.kind(p.res.def) == .trait or q.kind(p.res.def) == .trait_alias)) tr = p.res.def;
                     }
                     if (tr == Def.none) {
@@ -128,12 +133,17 @@ pub const Index = struct {
                     }
                 }
                 // A failed self type may match any receiver for this trait.
+                var reported = false;
                 const k: SelfKey = if (q.typeOf(d)) |t| SelfKey.of(q.types, t) else |err| switch (err) {
                     error.OutOfMemory, error.GapTermSpace => return err,
-                    error.Cycle, error.Reported => .any,
+                    error.Reported => blk: {
+                        reported = true;
+                        break :blk .any;
+                    },
+                    error.Cycle => .any,
                 };
                 if (tr == Def.none and k == .any) {
-                    try b.reject(q, d, "unresolved inherent impl self type");
+                    if (reported) try b.refuse(error.Reported, d) else try b.reject(q, d, "unresolved inherent impl self type");
                     for (q.children(d)) |item| try b.add(.failed(q.name(item)), d);
                     continue;
                 }
@@ -215,8 +225,12 @@ const Builder = struct {
     const Link = struct { prev: u32, def: Def };
 
     fn reject(b: *Builder, q: anytype, d: Def, reason: []const u8) A.Error!void {
+        return b.refuse(q.fail(d, reason), d);
+    }
+    /// `said` is what the report of why gave.
+    fn refuse(b: *Builder, said: anyerror, d: Def) A.Error!void {
         try b.index.unplaced.append(b.a, d);
-        if (q.fail(d, reason) == error.OutOfMemory) return error.OutOfMemory;
+        if (said == error.OutOfMemory) return error.OutOfMemory;
     }
 
     fn add(b: *Builder, key: Key, d: Def) A.Error!void {
