@@ -1136,26 +1136,32 @@ pub fn Constraints(comptime Q: type) type {
 
         /// Whether an auto trait holds for a type whatever its lifetimes are.
         fn structural(s: *S, tr: Def, t: T, depth: usize) anyerror!bool {
+            return s.anyway(tr, try s.ts.list(&.{.of(.ty, t)}), depth);
+        }
+        /// The same for any trait. One that is not auto needs an impl.
+        fn anyway(s: *S, tr: Def, list: T, depth: usize) anyerror!bool {
             if (depth == 64) return false;
-            const goal = try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)}));
+            const goal = try s.traitGoal(tr, list);
             const slot = try s.autos.getOrPut(s.a, goal);
             // A cycle holds when the rest does.
             if (slot.found_existing) return slot.value_ptr.*;
             slot.value_ptr.* = true;
             try s.spend();
-            const answer = try s.regardless(tr, t, depth + 1);
+            const answer = try s.regardless(tr, list, depth + 1);
             try s.autos.put(s.a, goal, answer);
             return answer;
         }
-        fn regardless(s: *S, tr: Def, t: T, depth: usize) !bool {
-            switch (s.ts.get(t)) {
+        fn regardless(s: *S, tr: Def, list: T, depth: usize) !bool {
+            const t = s.ts.items(list)[0].term();
+            const auto = (try s.q.trait(tr)).flags.auto;
+            if (auto) switch (s.ts.get(t)) {
                 .prim, .arbitrary_int, .fn_def, .fn_ptr, .param, .alias, .dynamic, .foreign, .err => return true,
                 else => {},
-            }
+            };
             const snap = s.table.snapshot();
             defer s.table.rollback(snap);
             var solver = Solver.init(s.q, &s.table, s.cache, s.erased_env);
-            const found = solver.selectImpl(tr, try s.ts.list(&.{.of(.ty, t)})) catch |err| return if (err == error.OutOfMemory) err else false;
+            const found = solver.selectImpl(tr, list) catch |err| return if (err == error.OutOfMemory) err else false;
             if (found) |inst| {
                 const args = try s.table.resolve(inst.args);
                 if (s.ts.flags(args).has_infer) return false;
@@ -1169,14 +1175,14 @@ pub fn Constraints(comptime Q: type) type {
                         const inner = try s.erase(try fold.subst(s.ts, v.args, args));
                         // The solver proved it, and it names nothing that a lifetime could change.
                         if (v.regions == 0 and !s.ts.flags(inner).has_param and try s.quiet(inner)) continue;
-                        if (!(try s.q.trait(v.trait)).flags.auto) return false;
-                        if (!try s.structural(v.trait, s.ts.items(inner)[0].term(), depth)) return false;
+                        if (v.regions != 0 or !try s.anyway(v.trait, inner, depth)) return false;
                     },
                     .const_has_type => {},
                     else => return false,
                 };
                 return true;
             }
+            if (!auto) return false;
             switch (s.ts.get(t)) {
                 .adt => |v| {
                     const info = try s.q.adt(v.def);
@@ -1992,6 +1998,8 @@ pub fn Constraints(comptime Q: type) type {
                         const first = s.nodes;
                         const wanted = try s.land(x.term(), .fresh);
                         for (try s.all(wanted)) |p| if (p.node >= first) try s.both(p.node, try s.universal());
+                        // Whoever calls the closure proves that what it passes is well formed.
+                        try s.implied(wanted, 0);
                         try s.equate(wanted, y);
                     }
                     const wanted = try s.land(tys[tys.len - 1].term(), .fresh);

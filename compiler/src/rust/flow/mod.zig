@@ -29,31 +29,8 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
     var paid: Paid = .empty;
     const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, part, if (t.outlives.len == 0 or part == .instance) null else &paid);
     if (out == .fault or part == .instance) return out;
-    for (t.outlives) |o| {
-        if (paid.contains(.{ .def = o.def, .need = o.need, .args = o.args })) continue;
-        // An instance of a body can leave projections that the constraints resolve.
-        const types = @import("../types/mod.zig");
-        var table = types.infer.Table.init(a, ts);
-        table.erased = true;
-        var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
-        if (t.args == ty.List.no_args) {
-            var ignored: @import("build/facts.zig").Facts = .{};
-            solver.env = try @import("build/facts.zig").copyBounds(&ignored, a, ts, q, h.owner);
-        }
-        var args = o.args;
-        var need = o.need;
-        const status = (try solver.normalize(if (need == .goal) &need.goal else &args)).status;
-        // What this ignored has to be checked too, unless it was in the generic body.
-        if (t.args == ty.List.no_args) for (table.owed.items) |x| {
-            const fold = types.fold;
-            const debt: @import("check/constrain.zig").Debt = if (x.need == .goal)
-                .{ .def = .none, .need = .{ .goal = try @import("../types/outlives.zig").key(ts, try table.resolve(x.need.goal)) }, .args = .no_args }
-            else
-                .{ .def = x.def, .need = x.need, .args = try @import("../types/query.zig").front(q, ts, x.def, try fold.erase(ts, try table.resolve(x.args))) };
-            if (!paid.contains(debt)) return error.GapOutlives;
-        };
-        if (status != .yes or !paid.contains(.{ .def = o.def, .need = need, .args = args })) return error.GapOutlives;
-    }
+    var debts: @import("debts.zig").Debts(@TypeOf(q)) = .{ .a = a, .ts = ts, .q = q, .cache = cache, .paid = &paid, .generic = t.args == ty.List.no_args, .owner = h.owner };
+    for (t.outlives) |o| if (!try debts.settled(.{ .def = o.def, .need = o.need, .args = o.args })) return error.GapOutlives;
     return out;
 }
 fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, paid: ?*Paid) !Result {
