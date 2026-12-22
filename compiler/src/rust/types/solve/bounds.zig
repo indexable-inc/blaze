@@ -66,7 +66,7 @@ const Index = struct {
             else => return error.InvalidBoundSource,
         }
         var i: usize = 0;
-        var stable = !source.isLocal();
+        const stable = !source.isLocal();
         while (i < set.count()) : (i += 1) {
             if (i == 1024) return error.BoundOverflow;
             const p = set.keys()[i];
@@ -78,14 +78,37 @@ const Index = struct {
             if (k != .is_trait or k.is_trait.polarity != .positive) continue;
             const supers = try s.q.superPredicates(def);
             if (supers.len == 0) continue;
-            // Opened binder variables cannot survive the outer probe.
-            if (k.is_trait.regions != 0) stable = false;
-            const tr = s.ts.get(try root.instantiate(s, p, false)).is_trait;
-            for (supers) |sup| try set.put(a, try fold.subst(s.ts, sup, tr.args), {});
+            for (supers) |sup| {
+                if (key(s.ts.get(sup)) == null) continue;
+                try set.put(a, try implied(s.ts, k.is_trait, sup), {});
+            }
         }
         return stable;
     }
 };
+
+// Keep both binders closed until a matching goal is probed. Parent
+// regions follow the supertrait's own regions in the combined binder.
+fn implied(ts: ty.Types, parent: @FieldType(ty.Kind, "is_trait"), sup: Term) !Term {
+    if (parent.regions == 0) return fold.subst(ts, sup, parent.args);
+    var k = ts.get(sup);
+    switch (k) {
+        inline .is_trait, .is_projection => |*p| {
+            var buf: [256]ty.Arg = undefined;
+            if (parent.regions > buf.len or p.regions > buf.len - parent.regions) return error.BinderOverflow;
+            var args = parent.args;
+            if (p.regions != 0) {
+                for (buf[0..parent.regions], 0..) |*arg, i| arg.* = .of(.region, try ts.make(.{ .re_bound = .{ .depth = 0, .index = p.regions + @as(u32, @intCast(i)) } }));
+                args = try fold.open(ts, args, try ts.list(buf[0..parent.regions]));
+            }
+            p.regions += parent.regions;
+            p.args = try fold.subst(ts, p.args, args);
+            if (comptime @hasField(@TypeOf(p.*), "term")) p.term = .of(p.term.sort, try fold.subst(ts, p.term.term(), args));
+        },
+        else => return error.InvalidBoundGoal,
+    }
+    return ts.make(k);
+}
 
 const Search = struct {
     choice: ?Term = null,

@@ -337,6 +337,12 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
         try std.testing.expect((try fresh.prove(try w.goal(text))).status == .yes);
     }
     try std.testing.expectEqual(before + 1, table.bounds.builds);
+    const ranked = try ts.list(&.{.of(.ty, try w.goal("Z'0"))});
+    var probe = root.Solver(*World).init(&w, &table, &cache, ranked);
+    try std.testing.expect((try probe.prove(try w.goal("X'0"))).status == .yes);
+    try std.testing.expect((try probe.prove(try w.goal("Y'0"))).status == .yes);
+    try std.testing.expect((try probe.prove(try w.goal("X0"))).status == .no);
+    try std.testing.expectEqual(before + 2, table.bounds.builds);
 }
 
 // zig build test -Doptimize=ReleaseFast -Dfilter='rust.types adapter'
