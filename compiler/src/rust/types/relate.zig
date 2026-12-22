@@ -18,6 +18,15 @@ pub fn eq(table: *Table, a: Term, b: Term) Error!bool {
     return success;
 }
 
+/// Whether a value of one type can be moved to a place of the other in machine code. Types that differ only in how
+/// many lifetimes the binder of an fn pointer has are subtypes of each other, but stay two types for `TypeId`.
+pub fn interchangeable(ts: ty.Types, a: Term, b: Term) Error!bool {
+    if (a == b) return true;
+    var table: Table = .codegen(ts.allocator(), ts);
+    defer table.deinit();
+    return eq(&table, a, b);
+}
+
 fn variable(tag: ty.Tag) bool {
     return tag == .infer or tag == .ct_infer or tag == .re_infer;
 }

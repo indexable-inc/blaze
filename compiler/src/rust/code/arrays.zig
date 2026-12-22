@@ -1,4 +1,5 @@
 const std = @import("std");
+const interchangeable = @import("../types/relate.zig").interchangeable;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const layout = @import("../layout/mod.zig");
@@ -68,7 +69,7 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
     const b = c.b;
     switch (r) {
         .aggregate => |ag| {
-            if (ag.kind != .array or ag.kind.array != arr.elem or ag.fields.len != n) return error.InvalidArrayAggregate;
+            if (ag.kind != .array or !try interchangeable(c.ts, ag.kind.array, arr.elem) or ag.fields.len != n) return error.InvalidArrayAggregate;
             const fields = try lower.range(g.Operand, c.body.operands, ag.fields);
             const size = (try values.layoutOf(c.ts, c.records, arr.elem)).size;
             const types = try b.allocator.alloc(ty.Ty, fields.len);
@@ -83,7 +84,7 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
             try values.aggregate(c, dest, fields, types, offsets);
         },
         .repeat => |rep| {
-            if (try c.operandType(rep.value) != arr.elem or try length(c.ts, rep.len) != n) return error.InvalidRepeat;
+            if (!try interchangeable(c.ts, try c.operandType(rep.value), arr.elem) or try length(c.ts, rep.len) != n) return error.InvalidRepeat;
             const size = (try values.layoutOf(c.ts, c.records, arr.elem)).size;
             const v = try values.read(c, rep.value);
             if (n == 0 or size == 0) return;
@@ -97,11 +98,11 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
             const src = switch (op) {
                 .copy, .move => |p| try c.slot(p),
                 .constant => |k| {
-                    if (k.ty != dest.t) return error.InvalidArrayAssignment;
+                    if (!try interchangeable(c.ts, k.ty, dest.t)) return error.InvalidArrayAssignment;
                     return copyBytes(c, base, try lower.constants.composite(c, k), shape_info.size);
                 },
             };
-            if (src.t != dest.t) return error.InvalidArrayAssignment;
+            if (!try interchangeable(c.ts, src.t, dest.t)) return error.InvalidArrayAssignment;
             try copyBytes(c, base, try src.address(c), shape_info.size);
         },
         else => return error.GapArrayValue,

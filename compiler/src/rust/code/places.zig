@@ -4,6 +4,7 @@ pub const records_api = @import("records.zig");
 const slices = @import("slices.zig");
 const enums = @import("enums.zig");
 const std = @import("std");
+const interchangeable = @import("../types/relate.zig").interchangeable;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -418,7 +419,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
         // The word of an object beside its address is a pointer too.
         .unary => |x| if (x.op == .ptr_metadata) try slices.metadata(c, dest.t, x.value) else return error.GapPointerRvalue,
         .use => |op| blk: {
-            if (try c.operandType(op) != dest.t) return error.PointerTypeMismatch;
+            if (!try interchangeable(c.ts, try c.operandType(op), dest.t)) return error.PointerTypeMismatch;
             break :blk try c.operand(op);
         },
         inline .ref, .raw_ref => |x| blk: {

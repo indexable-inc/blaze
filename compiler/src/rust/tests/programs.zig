@@ -105,6 +105,22 @@ test "rust.code an enum behind pointers and elements that no step names" {
     try rows.end();
 }
 
+// The lifetimes of the two binders differ in number: `T` holds one of them.
+test "rust.code a value that holds an fn pointer passes for one whose binder has fewer lifetimes" {
+    const more = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} enum Op<T>{No,Yes(T)} struct Two<T>(T,i64,i64); struct M<T>{j:Op<fn(&T)->i32>,k:Two<fn(&T)->i32>} fn see(x:&&i32)->i32{**x} fn no(_:&&i32)->i32{0} " ++
+        "fn run<T>(j:Op<fn(&T)->i32>,x:&T)->i32{match j{Op::Yes(g)=>g(x),Op::No=>1}} ";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var rows: Rows = .{};
+    for ([_][]const u8{
+        "fn on(j:Op<fn(&&i32)->i32>)->i32{let n=37; run::<&i32>(j,&&n)} fn f()->i32{on(Op::Yes(see))}",
+        "fn set(m:&mut M<&i32>,j:Op<fn(&&i32)->i32>,k:Two<fn(&&i32)->i32>){m.j=j; m.k=k;} fn f()->i32{let n=30; let q=&n; let mut m:M<&i32>=M{j:Op::No,k:Two(no,1,2)}; set(&mut m,Op::Yes(see),Two(see,3,4)); let g=m.k.0; g(&q)+(m.k.1+m.k.2) as i32}",
+        "fn arr<'a>(j:[fn(&&i32)->i32;3])->[fn(&&'a i32)->i32;3]{j} fn tup<'a>(j:(i64,fn(&&i32)->i32,i64))->(i64,fn(&&'a i32)->i32,i64){j} fn f()->i32{let n=18; let [_,g,_]=arr([no,see,no]); let h=tup((1,see,1)).1; g(&&n)+h(&&n)+1}",
+        "const fn keep<'a>(j:[fn(&&i32)->i32;3])->(i64,[fn(&&'a i32)->i32;3]){(1,j)} const K:(i64,[fn(&&'static i32)->i32;3]) =keep([no,see,no]); fn f()->i32{let [_,g,_]=K.1; g(&&37)}",
+    }) |source| rows.check(expectSource(try std.mem.concat(arena.allocator(), u8, &.{ more, source }), 37));
+    try rows.end();
+}
+
 test "rust.code scalar record arguments and returns preserve the field" {
     const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} ";
     inline for (.{
