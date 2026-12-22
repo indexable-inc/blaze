@@ -4,7 +4,6 @@ const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const defs = @import("defs.zig");
 const tt = @import("tt.zig");
-const known = @import("../symbols.zig").known;
 const Crate = @import("crate.zig").Crate;
 const Def = ids.Def;
 
@@ -17,7 +16,7 @@ pub fn uses(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use)) !vo
         for (source.tree.rows.items(.tag), 0..) |tag, i| {
             if (tag != .path and tag != .use_tree) continue;
             const place: defs.Place = .{ .buffer = @fromBackingInt(@as(u32, @intCast(b))), .node = @fromBackingInt(@as(u32, @intCast(i))) };
-            const r = c.owners.path(place) orelse continue;
+            const r = c.path(place) orelse continue;
             if (r.res != .def) continue;
             if (c.needs(r.res.def)) |feature| {
                 try note(a, c, out, place, r.res.def, feature);
@@ -51,14 +50,14 @@ fn imports(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), owne
         names = all;
     }
     for (t.list(use.children)) |child| try imports(a, c, out, owner, .{ .buffer = place.buffer, .node = child }, names, global);
-    const r = c.owners.path(place) orelse return;
+    const r = c.path(place) orelse return;
     if (r.res != .def or c.needs(r.res.def) != null) return;
     try through(a, c, out, place, r.res.def, owner, names, global);
 }
 
 /// A stable item does not make the unstable modules before it usable.
 fn through(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), place: defs.Place, item: Def, owner: Def, names: []const ids.Symbol, global: bool) !void {
-    if (item.owner() == c.options.id or attribute(c, item, known("rustc_allowed_through_unstable_modules")) != null) return;
+    if (item.owner() == c.options.id or attribute(c, item, "rustc_allowed_through_unstable_modules") != null) return;
     for (1..names.len) |n| {
         // `$crate` and other marked names stand in library macros, which their own crate judges.
         const r = c.table.resolve(c.scope(owner), .types, names[0..n], global) orelse return;
@@ -76,8 +75,11 @@ fn note(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), place: 
 pub fn allowed(c: *const Crate, at: defs.Place, token: tree.Token, feature: ids.Symbol) bool {
     const source = &c.sources()[@backingInt(at.buffer)];
     if (source.from == .file) return false;
+    // A builtin names this definition itself.
+    if (c.direct.contains(.{ .buffer = at.buffer, .token = @backingInt(token) })) return true;
     const context = @backingInt(c.view(at.buffer).tokens.context(@backingInt(token)));
     if (context != 0 and context <= c.contexts.items.len) return allows(c, c.contexts.items[context - 1], feature);
+    if (passed(c, source, token)) return false;
     // An unmarked token is the caller's own, or output of a builtin. A builtin
     // attribute repeats only what the item itself holds.
     const call = source.from.call;
@@ -87,13 +89,28 @@ pub fn allowed(c: *const Crate, at: defs.Place, token: tree.Token, feature: ids.
         inline .item_macro_call, .ty_macro, .pat_macro, .stmt_macro, .expr_macro => |x| x.path,
         else => return false,
     };
-    const r = c.owners.path(.{ .buffer = call.buffer, .node = path }) orelse return false;
+    const r = c.path(.{ .buffer = call.buffer, .node = path }) orelse return false;
     if (r.res != .def) return false;
     return c.home(r.res.def).metadata.items[r.res.def.index].builtin != null and allows(c, r.res.def, feature);
 }
 
+/// Whether an expansion holds this token because the call's arguments do.
+fn passed(c: *const Crate, source: *const defs.Source, token: tree.Token) bool {
+    const i = @backingInt(token);
+    const span = (source.tokens.origin orelse return false)[i].span;
+    const args = switch (c.ast(source.from.call.buffer).get(source.from.call.node)) {
+        inline .item_macro_call, .ty_macro, .pat_macro, .stmt_macro, .expr_macro => |x| x.args,
+        else => return false,
+    };
+    const v = c.view(source.from.call.buffer);
+    for (@backingInt(args.start)..@backingInt(args.end)) |n| {
+        if (std.meta.eql(v.origin(@intCast(n)).span, span)) return v.tokens.text[n] == source.tokens.text[i];
+    }
+    return false;
+}
+
 fn allows(c: *const Crate, macro: Def, feature: ids.Symbol) bool {
-    const p = attribute(c, macro, known("allow_internal_unstable")) orelse return false;
+    const p = attribute(c, macro, "allow_internal_unstable") orelse return false;
     const h = c.home(macro);
     const args = h.ast(p.buffer).as(.attr, p.node).args;
     const v = h.view(p.buffer);
@@ -103,13 +120,13 @@ fn allows(c: *const Crate, macro: Def, feature: ids.Symbol) bool {
     return false;
 }
 
-fn attribute(c: *const Crate, d: Def, name: ids.Symbol) ?defs.Place {
+pub fn attribute(c: *const Crate, d: Def, name: []const u8) ?defs.Place {
     const h = c.home(d);
     for (c.attrs(d)) |p| {
         const t = h.ast(p.buffer);
         if (t.tag(p.node) != .attr) continue;
         const path = t.list(t.as(.path, t.as(.attr, p.node).path).segments);
-        if (path.len == 1 and h.symbol(p, t.token(path[0])) == name) return p;
+        if (path.len == 1 and std.mem.eql(u8, h.text(h.symbol(p, t.token(path[0]))), name)) return p;
     }
     return null;
 }

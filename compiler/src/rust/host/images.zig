@@ -422,7 +422,8 @@ fn replace(io: std.Io, path: S, text: S) !void {
 fn reason(text: S) ?S {
     var lines = std.mem.tokenizeScalar(u8, text, '\n');
     while (lines.next()) |line| {
-        if (std.mem.find(u8, line, "error")) |at| return line[at..];
+        // A stage of the timing report may have the word in its name.
+        for ([_]S{ "error: ", "error[" }) |start| if (std.mem.find(u8, line, start)) |at| return line[at..];
     }
     return null;
 }

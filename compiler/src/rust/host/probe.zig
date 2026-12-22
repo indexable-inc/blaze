@@ -267,6 +267,12 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     var named: std.ArrayList(stability.Use) = .empty;
     try stability.uses(mem, root, &named);
     for (named.items) |use| try verdict.note(true, try std.fmt.allocPrint(mem, "E0658 {s}", .{session.symbols.get(use.feature)}), top, use.place, null);
+    var written: std.ArrayList(gates.Use) = .empty;
+    try gates.uses(mem, root, &written);
+    for (written.items) |use| {
+        const text = try std.fmt.allocPrint(mem, "{s} {s}", .{ if (use.feature) "E0658" else "unjudged", use.what });
+        try verdict.note(use.feature, text, top, use.place, null);
+    }
     const local = try a.create(ty.Types.Local);
     defer a.destroy(local);
     try local.init(a);
@@ -288,6 +294,7 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     return verdict.result(a);
 }
 
+const gates = @import("../names/gates.zig");
 const stability = @import("../names/stability.zig");
 
 fn unstable(verdict: *Verdict, root: *const names.Crate, d: ids.Def, at: defs.Place, token: tree.Token, feature: ids.Symbol) !void {
@@ -335,7 +342,7 @@ fn features(mem: A, types: ty.Types, q: anytype, root: *const names.Crate, h: *c
             else => null,
         };
         if (used) |def| if (root.needs(def)) |feature| try unstable(verdict, root, h.owner, origin.place, origin.token, feature);
-        if (!constant or deferred) continue;
+        if (deferred) continue;
         const callee = switch (node) {
             // Naming a function is no call.
             .path => continue,
@@ -345,6 +352,10 @@ fn features(mem: A, types: ty.Types, q: anytype, root: *const names.Crate, h: *c
             },
             else => item orelse continue,
         };
+        if (!constant) {
+            if (stability.attribute(root, callee, "rustc_comptime") != null) try verdict.note(false, "compile-time function at run time", h.owner, origin.place, @backingInt(origin.token));
+            continue;
+        }
         // A trait or an impl states it for all its items.
         for ([_]?ids.Def{ callee, q.parent(callee) }) |def| {
             const word = data.constFeature(q, def orelse continue) orelse continue;
@@ -515,13 +526,16 @@ test "rust.host a compiler probe needs the feature of what it uses" {
     const t = std.testing;
     const Files = struct {
         threadlocal var text: S = "";
-        fn library(_: A, _: S) !S {
+        fn library(_: A, path: S) !S {
+            if (std.mem.endsWith(u8, path, "outer.rs")) return "#![unstable(feature = \"m\", issue = \"none\")] pub mod leaf {}";
+            if (!eql(path, "lib.rs")) return error.FileNotFound;
             return
             \\#![feature(no_core, lang_items, rustc_attrs, decl_macro, staged_api, m)] #![no_core] #![stable(feature = "s", since = "1")]
             \\#[lang = "sized"] #[stable(feature = "s", since = "1")] pub trait Sized {}
             \\#[lang = "copy"] #[stable(feature = "s", since = "1")] pub trait Copy {} impl Copy for u8 {}
             \\#[stable(feature = "s", since = "1")] pub mod prelude { pub mod rust_2021 { pub use crate::{Sized, Copy}; } } #[prelude_import] use prelude::rust_2021::*;
-            \\#[unstable(feature = "m", issue = "none")] pub mod hidden { pub fn inner() {} #[stable(feature = "s", since = "1")] pub fn kept() {} #[stable(feature = "s", since = "1")] #[rustc_allowed_through_unstable_modules] pub fn old() {} }
+            \\#[unstable(feature = "m", issue = "none")] pub mod hidden { mod data { pub mod leaf {} } pub mod deep { pub use super::data::leaf; } pub fn inner() {} #[stable(feature = "s", since = "1")] pub fn kept() {} #[stable(feature = "s", since = "1")] #[rustc_allowed_through_unstable_modules] pub fn old() {} }
+            \\pub mod outer;
             \\#[stable(feature = "s", since = "1")] pub struct A { #[unstable(feature = "f", issue = "none")] pub x: u8 }
             \\#[stable(feature = "s", since = "1")] impl A { #[unstable(feature = "f", issue = "none")] pub fn new() -> u8 { 1 } #[unstable(feature = "f", issue = "none")] pub fn get(&self) -> u8 { 1 } #[stable(feature = "s", since = "1")] pub fn old(&self) -> u8 { 1 } }
             \\#[stable(feature = "s", since = "1")] pub trait T { #[unstable(feature = "f", issue = "none")] fn more() {} }
@@ -546,6 +560,8 @@ test "rust.host a compiler probe needs the feature of what it uses" {
         .{ "pub use core::hidden::inner;", "m" },
         .{ "pub fn f() { core::hidden::kept() }", "m" },
         .{ "pub use core::{A, hidden::{kept as k}};", "m" },
+        .{ "pub use core::hidden::deep::leaf;", "m" },
+        .{ "pub use core::outer::leaf;", "m" },
         .{ "pub use core::hidden::old as k; pub fn f() { core::hidden::old() }", null },
         .{ "pub fn f(x: &core::A) -> u8 { x.x }", "f" },
         .{ "pub fn f(x: &core::A) -> u8 { x.get() }", "f" },
