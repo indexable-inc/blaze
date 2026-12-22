@@ -69,17 +69,7 @@ pub const Witness = struct {
     /// Something was refused for a reason that a later look cannot confirm.
     unsure: bool = false,
 
-    /// A file cannot change and keep its `ctime`.
-    pub const Identity = extern struct {
-        size: u64,
-        inode: u64,
-        mtime: [2]u64,
-        ctime: [2]u64,
-
-        fn of(stat: Io.File.Stat) Identity {
-            return .{ .size = stat.size, .inode = @intCast(stat.inode), .mtime = @bitCast(@as(i128, stat.mtime.nanoseconds)), .ctime = @bitCast(@as(i128, stat.ctime.nanoseconds)) };
-        }
-    };
+    pub const Identity = @import("../rust/host/known.zig").Identity;
 
     fn put(w: *Witness, file: S, is: ?Identity) !void {
         try w.lock.lock(w.io);

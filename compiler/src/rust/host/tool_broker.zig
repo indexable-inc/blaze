@@ -38,7 +38,7 @@ pub const Tools = struct {
     pub fn measure(a: A, io: Io, zig: S) ![32]u8 {
         var h = std.crypto.hash.Blake3.init(.{});
         cache.add(&h, &try cache.fileHash(io, Dir.cwd(), try join(a, &.{ zig, "zig" })));
-        cache.add(&h, &try cache.snapshot(a, io, try join(a, &.{ zig, "lib" }), .made));
+        cache.add(&h, &try cache.snapshot(a, io, try join(a, &.{ zig, "lib" }), .made, null));
         return cache.finish(&h);
     }
 };

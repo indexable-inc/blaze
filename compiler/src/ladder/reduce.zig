@@ -663,7 +663,7 @@ const Whole = struct {
 
     fn load(w: *Whole, a: A, io: Io, lib: *const Library, dir: S) !void {
         var cache = try project.registry(a, io);
-        var replay = try Replay.open(a, io, std.fs.path.dirname(cache.src_dir).?);
+        var replay = try Replay.open(a, io, std.fs.path.dirname(cache.src_dir).?, null);
         defer if (replay) |*r| r.close();
         const p = try project.Package.open(a, lib, &cache, if (replay) |*r| .{ .stored = r } else null, .{ .dir = dir, .roots = &.{ std.fs.path.dirname(dir) orelse dir, cache.src_dir }, .goal = .main });
         w.front = p.front;

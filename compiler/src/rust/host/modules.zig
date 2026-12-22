@@ -115,7 +115,7 @@ pub const Planner = struct {
             add(&h, &sources);
             for (extra) |dir| {
                 add(&h, dir);
-                add(&h, &if (self.cache) |cache| try cache.hashed(self.a, dir, .tree) else try @import("cache.zig").snapshot(self.a, self.io, dir, .package));
+                add(&h, &if (self.cache) |cache| try cache.hashed(self.a, dir, .tree) else try @import("cache.zig").snapshot(self.a, self.io, dir, .package, null));
             }
             sources = finish(&h);
         }
@@ -138,7 +138,7 @@ pub const Planner = struct {
 
     fn whole(self: *Planner, path: S) !Digest {
         const root = try self.roots.getOrPut(self.a, path);
-        if (!root.found_existing) root.value_ptr.* = if (self.cache) |cache| try cache.hashed(self.a, path, .tree) else try @import("cache.zig").snapshot(self.a, self.io, path, .package);
+        if (!root.found_existing) root.value_ptr.* = if (self.cache) |cache| try cache.hashed(self.a, path, .tree) else try @import("cache.zig").snapshot(self.a, self.io, path, .package, null);
         return root.value_ptr.*;
     }
 };

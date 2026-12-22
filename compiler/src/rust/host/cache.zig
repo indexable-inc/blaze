@@ -4,6 +4,7 @@
 const std = @import("std");
 const dense = @import("../../store/dense.zig");
 const host = @import("mod.zig");
+const Known = @import("known.zig").Known;
 const Env = @import("../package/model.zig").Env;
 const Unit = @import("../package/units.zig").Unit;
 const Runtime = @import("environment.zig").Runtime;
@@ -47,7 +48,7 @@ const Entry = struct {
     }
 };
 /// Names what a script or a macro can read below `path`. What it made itself holds no link.
-pub fn snapshot(a: A, io: std.Io, path: S, of: enum { package, made }) !Digest {
+pub fn snapshot(a: A, io: std.Io, path: S, of: enum { package, made }, known: ?*Known) !Digest {
     var dir = try Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
     var walk = try dir.walk(a);
@@ -67,7 +68,7 @@ pub fn snapshot(a: A, io: std.Io, path: S, of: enum { package, made }) !Digest {
         try entries.append(a, .{
             .path = try a.dupe(u8, item.path),
             .digest = switch (item.kind) {
-                .file => try fileHash(io, dir, item.path),
+                .file => try Known.file(known, io, dir, item.path),
                 .directory => null,
                 // A script can follow it only to what is hashed here or as another grant.
                 .sym_link => blk: {
@@ -134,21 +135,21 @@ test "rust.host a build does not change what a package is, and its files and lin
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     try tmp.dir.createDirPath(t.io, "target");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "target/kept", .data = "1" });
-    const first = try snapshot(a, t.io, base, .package);
+    const first = try snapshot(a, t.io, base, .package, null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "target/kept", .data = "2" });
-    const other = try snapshot(a, t.io, base, .package);
+    const other = try snapshot(a, t.io, base, .package, null);
     try t.expect(!std.mem.eql(u8, &first, &other)); // nothing says that it was built
     try tmp.dir.writeFile(t.io, .{ .sub_path = "target/CACHEDIR.TAG", .data = "" });
-    const marked = try snapshot(a, t.io, base, .package);
+    const marked = try snapshot(a, t.io, base, .package, null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "target/kept", .data = "3" });
-    try t.expectEqual(marked, try snapshot(a, t.io, base, .package));
+    try t.expectEqual(marked, try snapshot(a, t.io, base, .package, null));
     try tmp.dir.symLink(t.io, "a", "link", .{});
-    const linked = try snapshot(a, t.io, base, .package);
+    const linked = try snapshot(a, t.io, base, .package, null);
     try t.expect(!std.mem.eql(u8, &marked, &linked));
     try tmp.dir.deleteFile(t.io, "link");
     try tmp.dir.symLink(t.io, "b", "link", .{});
-    try t.expect(!std.mem.eql(u8, &linked, &try snapshot(a, t.io, base, .package)));
-    try t.expectError(error.UnsupportedHostFile, snapshot(a, t.io, base, .made));
+    try t.expect(!std.mem.eql(u8, &linked, &try snapshot(a, t.io, base, .package, null)));
+    try t.expectError(error.UnsupportedHostFile, snapshot(a, t.io, base, .made, null));
 }
 
 const Transcript = @import("records.zig").Transcript;
@@ -175,12 +176,13 @@ pub const Cache = struct {
     reruns: ?*@import("reruns.zig").Reruns = null,
     /// Names what expands the macros that a script calls.
     macros: S = "",
+    known: ?*Known = null,
 
     pub fn hashed(self: *Cache, a: A, path: S, kind: enum { file, tree }) !Digest {
         if (self.immutable) if (self.hashes.get(path)) |digest| return digest;
         const digest = switch (kind) {
-            .file => try fileHash(self.runner.io, Dir.cwd(), path),
-            .tree => try snapshot(a, self.runner.io, path, .package),
+            .file => try Known.file(self.known, self.runner.io, Dir.cwd(), path),
+            .tree => try snapshot(a, self.runner.io, path, .package, self.known),
         };
         if (self.immutable) try self.hashes.put(self.arena, try self.arena.dupe(u8, path), digest);
         return digest;
@@ -238,7 +240,7 @@ pub const Cache = struct {
         self.runner.program = image.program;
         const id = try self.key(a, image, env, without);
         if (self.records.get(id)) |record| {
-            const generated = try snapshot(a, io, out, .made);
+            const generated = try snapshot(a, io, out, .made, self.known);
             if (!std.mem.eql(u8, &generated, &record.generated)) return error.ChangedHostOutput;
             return record.result;
         }
@@ -257,7 +259,7 @@ pub const Cache = struct {
             break :blk try self.runner.run(self.arena, image.library, image.source, out, env);
         };
         result.out_dir = try self.arena.dupe(u8, out);
-        const generated = try snapshot(a, io, out, .made);
+        const generated = try snapshot(a, io, out, .made, self.known);
         if (saved) |entry| {
             if (!std.mem.eql(u8, &generated, &entry.generated)) return error.ChangedHostOutput;
         } else if (self.store) |dir| {

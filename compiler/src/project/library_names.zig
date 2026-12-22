@@ -61,7 +61,7 @@ pub fn read(a: A, backing: A, io: Io, dir: S, o: graph.Options, home: ?S, pool: 
     var units = try plan(a, io, dir, o);
     var roots: []const S = &.{dir};
     var uses: Uses = .{};
-    var replay = if (home) |h| try Replay.open(a, io, h) else null;
+    var replay = if (home) |h| try Replay.open(a, io, h, null) else null;
     defer if (replay) |*r| r.close();
     if (replay) |*r| {
         uses = try r.outputs(a, &units);

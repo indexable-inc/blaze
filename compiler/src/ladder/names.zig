@@ -770,7 +770,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         lane.library = base_library;
         lane.keys = known;
         if (shared) |*s| lane.held = .{ .shared = s, .waits = if (part) |p| &p.slots[i].waits else null };
-        if (dir_scripts) |home| lane.scripts = try Replay.open(lane.outputs.allocator(), io, home);
+        if (dir_scripts) |home| lane.scripts = try Replay.open(lane.outputs.allocator(), io, home, null);
         lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = if (corpus != null) packages.items[0].base else try path.join(a, &.{ dir, "src" }), .index_dir = try path.join(a, &.{ dir, "index" }) };
     }
     if (dir_scripts != null and lanes[0].scripts == null) try w.writeAll("no build script outputs with the keys of this source, so their crates are blocked; run: zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus\n");

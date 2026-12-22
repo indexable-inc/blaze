@@ -241,7 +241,7 @@ pub fn command(gpa: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
     try Dir.cwd().createDirPath(io, records);
     var records_dir = try Dir.cwd().openDir(io, records, .{});
     defer records_dir.close(io);
-    var replay = try Replay.open(keep, io, dir) orelse return error.NoStoredOutputs;
+    var replay = try Replay.open(keep, io, dir, null) orelse return error.NoStoredOutputs;
     defer replay.close();
     const lease = if (o.jobs == 1) null else try pool.acquirePool(io, o.jobs);
     defer if (lease) |l| l.release();
