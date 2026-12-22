@@ -319,6 +319,7 @@ test "rust.flow callable parameters take one argument tuple" {
         .{ "fn f<F:Fn(&mut i32)>(g:F,mut x:i32)->i32 {g(&mut x); x=2; g(&mut x); x}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f()->&'static R {&R{a:1}} struct R{a:i32} impl D for R{fn release(&mut self){}}", 515 },
         .{ .refused, "fn f<F:Fn(&i32)->&i32>(g:F,mut x:i32)->i32 {let r=g(&x); x=2; *r}", 506 },
         .{ .refused, "fn f<'a,F:FnMut(&'a i32)>(mut g:F,x:i32) {g(&x)}", 597 },
         .{ .refused, "fn f<'a,T:P<'a>>(mut t:T,x:i32) {t.put(&x)} trait P<'a>{fn put(&mut self,x:&'a i32);}", 597 },
@@ -583,6 +584,47 @@ test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
         .{ "fn f(mut x:i32)->i32 {let mut inc=|| {x+=1;}; inc(); x}", 0 },
         .{ "fn f(mut x:i32)->i32 {let get=|| x; x=2; get()}", 506 },
         .{ "fn f(mut x:i32)->i32 {let get=move || x; x=2; get()}", 0 },
+    });
+}
+
+test "rust.flow a borrowed constant lives forever" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f()->&'static [E] {&[E::A,E::B(3),E::C{x:-1}]} enum E{A,B(i32),C{x:i32}}", 0 },
+        .{ "fn f()->&'static [W;1] {&[W]} struct W;", 0 },
+        .{ "fn f()->&'static [(i32,&'static [i32;2]);2] {&[(1,&[2,3]),(4,&[5,6])]}", 0 },
+        .{ "fn f()->&'static R {&R{a:1,b:(2,-3)}} struct R{a:i32,b:(i32,i32)}", 0 },
+        .{ "fn f()->&'static R {&N} struct R{a:i32} const N:R=R{a:1};", 0 },
+        .{ "fn f()->&'static [i32;8] {&[7;8]}", 0 },
+        .{ "fn f<T>()->&'static [T] where T:'static {&[]}", 0 },
+        .{ "fn f<T>()->&'static mut [T;0] where T:'static {&mut []}", 0 },
+        .{ "fn f()->&'static O {&O::N} enum O{N,S(Own)} struct Own(i32);", 0 },
+        .{ "fn f()->&'static R {&R{g:h,s:&[1,2]}} struct R{g:fn()->i32,s:&'static [i32]} fn h()->i32{1}", 0 },
+        .{ "fn f(n:i32)->&'static R {&R{a:n}} struct R{a:i32}", 515 },
+        .{ "fn f()->&'static R {&g()} struct R{a:i32} fn g()->R{R{a:1}}", 515 },
+    });
+}
+
+test "rust.flow a struct takes the fields it does not name from its base" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(r:R)->R {R{a:Own(1),..r}} struct R{a:Own,b:Own,c:i32} struct Own(i32);", 0 },
+        .{ "fn f(r:R)->(R,Own) {(R{a:Own(1),..r},r.a)} struct R{a:Own,b:Own,c:i32} struct Own(i32);", 0 },
+        .{ "fn f(r:R)->(R,Own) {(R{a:Own(1),..r},r.b)} struct R{a:Own,b:Own,c:i32} struct Own(i32);", 382 },
+        .{ "fn f(r:&R)->R {R{a:Own(1),b:Own(2),..*r}} struct R{a:Own,b:Own,c:i32} struct Own(i32);", 0 },
+        .{ "fn f(r:&R)->R {R{a:Own(1),..*r}} struct R{a:Own,b:Own,c:i32} struct Own(i32);", 507 },
+        .{ "fn f()->R {R{a:Own(1),..g()}} struct R{a:Own,b:Own,c:i32} struct Own(i32); fn g()->R{loop{}}", 0 },
+        .{ "fn f()->[Own;3] {const N:Own=Own(1); [N;3]} struct Own(i32);", 0 },
+        .{ "fn f(x:&mut i32)->i32 {*(x as &i32)} ", 0 },
+    });
+}
+
+test "rust.flow a super let lives as long as a temporary in its place" {
+    // Checked against rustc by hand: the leading space keeps the unstable syntax from the oracle.
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ " fn f(x:Own)->i32 {let p={super let y=x; &y}; p.0} struct Own(i32);", 0 },
+        .{ " fn f(x:Own)->i32 {let p={let y=x; &y}; p.0} struct Own(i32);", 597 },
+        .{ " fn f(x:Own)->i32 {let p=(1,{super let mut y=x; &mut y}); p.1.0} struct Own(i32);", 0 },
+        .{ " fn f(x:Own)->i32 {g({super let y=x; &y})} fn g(x:&Own)->i32{x.0} struct Own(i32);", 0 },
+        .{ " fn f(x:Own)->i32 {let p=g({super let y=x; &y}); p.0} fn g(x:&Own)->&Own{x} struct Own(i32);", 597 },
     });
 }
 

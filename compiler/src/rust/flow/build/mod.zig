@@ -516,14 +516,24 @@ const Builder = struct {
             .match => try pattern.match(s, e, d),
             .if_ => try pattern.conditional(s, e, d),
             .block => |v| {
+                try adjust.outer(s, s.h.list(v.stmts));
+                const begin = s.active.items.len;
                 const exit = if (v.labelled) try s.block() else null;
-                if (exit) |x| s.labels[i] = .{ .exit = x, .head = null, .dest = d, .mark = mark };
+                if (exit) |x| s.labels[i] = .{ .exit = x, .head = null, .dest = d, .mark = begin };
                 for (s.h.list(v.stmts)) |st| switch (st) {
                     .expr => |x| try s.discard(x.value),
                     .item => {},
                     .let => |l| {
-                        if (l.init.unwrap()) |init| if (s.h.exprs[@backingInt(init)] == .use_temp) return error.GapSuperLet;
                         const at = s.h.pat_origins[@backingInt(l.pat)];
+                        if (adjust.super(s, l)) |init| {
+                            const base = s.active.items.len;
+                            var kept = base;
+                            const value = try adjust.initializer(s, l.pat, init, &kept);
+                            if (kept != base) return error.GapSuperLet;
+                            try s.initialize(l.pat, value, at);
+                            try s.end(base, at);
+                            continue;
+                        }
                         if (l.else_.unwrap()) |other| {
                             try pattern.letElse(s, l.pat, l.init.unwrap() orelse return error.MissingInitializer, other, at);
                         } else {
@@ -555,10 +565,10 @@ const Builder = struct {
                 const jumps = s.exits.items.len;
                 try s.optional(v.tail, d, o);
                 if (s.edition == .rust2024 or s.edition == .blaze) {
-                    try s.end(mark, o);
+                    try s.end(begin, o);
                 } else {
                     // Earlier editions keep tail temporaries in the enclosing statement.
-                    try s.outlive(mark, tail, jumps, o);
+                    try s.outlive(begin, tail, jumps, o);
                 }
                 if (exit) |x| {
                     s.finish(.{ .goto = x }, o);
@@ -615,8 +625,19 @@ const Builder = struct {
             .let_ => return error.GapLetChain,
             .repeat => |v| {
                 const array = s.ts.get(t);
-                if (array != .array or !try s.copyable(array.array.elem, 0)) return error.GapNonCopyRepeat;
-                try s.assign(d, .{ .repeat = .{ .value = try s.operand(v.value), .len = array.array.len } }, o);
+                if (array != .array) return error.GapNonCopyRepeat;
+                // A constant is made anew for each element.
+                const j = @backingInt(v.value);
+                const made: ?@FieldType(@FieldType(g.Constant, "value"), "item") = if (s.adjustments(v.value).len != 0) null else switch (s.h.exprs[j]) {
+                    .path => if (s.t.resolution[j] == .item and s.facts.constants.contains(s.t.resolution[j].item.def)) .{ .def = s.t.resolution[j].item.def, .args = s.t.resolution[j].item.args } else null,
+                    .const_block => |def| .{ .def = def, .args = s.facts.generics },
+                    else => null,
+                };
+                const value: g.Operand = if (made) |item| .{ .constant = .{ .ty = s.t.expr_ty[j], .value = .{ .item = item } } } else blk: {
+                    if (!try s.copyable(array.array.elem, 0)) return error.GapNonCopyRepeat;
+                    break :blk try s.operand(v.value);
+                };
+                try s.assign(d, .{ .repeat = .{ .value = value, .len = array.array.len } }, o);
             },
             .assign_pat => return error.GapAssignmentPattern,
             .become_ => return error.GapTailCall,
@@ -679,5 +700,5 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     try s.end(0, o);
     s.finish(.return_, o);
     if (env) |v| try v.rewrite(&s);
-    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + facts.captured.len + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(&s), .asms = &.{}, .annotations = s.annotations.types.items };
+    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + facts.captured.len + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(), .asms = &.{}, .annotations = s.annotations.types.items };
 }

@@ -334,6 +334,15 @@ test "rust.code closures over parts of a place run" {
     }) |row| try expectProgram(callable, prefix ++ row[0], row[1]);
 }
 
+test "rust.code borrowed constants, struct updates and repeated constants run" {
+    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} struct W(i32); enum E{A,B(i32),C{x:W}} ";
+    inline for (.{
+        .{ "fn g()->&'static [E;3]{&[E::A,E::B(3),E::C{x:W(-1)}]} fn v(e:&E)->i32{match e{E::A=>10,E::B(n)=>*n,E::C{x}=>x.0}} fn f()->i32{let [a,b,c]=g(); v(a)+v(b)+v(c)}", 12 },
+        .{ "struct P{a:W,b:W,c:i32} fn g(p:P)->P{P{b:W(5),..p}} fn f()->i32{let p=g(P{a:W(1),b:W(20),c:300}); p.a.0+p.b.0+p.c}", 306 },
+        .{ "fn f()->i32{const N:W=W(4); let [a,_,c]=[N;3]; a.0+c.0}", 8 },
+    }) |row| try expectSource(prefix ++ row[0], row[1]);
+}
+
 pub fn throughTemporary(a: std.mem.Allocator, ts: ty.Types, native_caller: *g.Body, item: ty.Ty, sig: ty.Sig) !void {
     const origin = native_caller.locals[0].origin;
     const ptr = try ts.make(.{ .fn_ptr = .{ .regions = 0, .sig = sig } });
