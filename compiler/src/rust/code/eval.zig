@@ -238,9 +238,10 @@ pub const Frame = struct {
         return .{ .elem = t, .len = len, .stride = elem.size, .shape = .{ .size = info.size, .alignment = info.alignment } };
     }
 
-    /// Work on many bytes at once counts as steps of 64 bytes each.
+    /// Work on many bytes at once counts as steps of 1024 bytes each, so that a table of 16 MB, which `new` makes and
+    /// two more functions hand on, is far from the limit.
     pub fn charge(self: *Frame, bytes: u64) !void {
-        return self.step(bytes / 64);
+        return self.step(bytes / 1024);
     }
     fn step(self: *Frame, n: u64) !void {
         if (n > self.fuel.*) return error.EvalLimit;

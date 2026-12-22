@@ -28,6 +28,9 @@ pub const Library = struct {
     refused: ?anyerror = null,
     /// Why the image of the names was not written.
     unsaved: ?anyerror = null,
+    /// The row and the bodies made of the last image that this process wrote. The next one goes on from there: with a row
+    /// of its own, what was saved above the last would lie on an image that nobody has.
+    written: struct { row: []const u64 = &.{}, bodies: u32 = 0 } = .{},
     /// The error in an answer that kept an image from being written, because no source names it.
     strange: ?anyerror = null,
     /// The outputs that its scripts have.
@@ -188,13 +191,14 @@ pub const Library = struct {
         if (l.unsaved) |err| return err;
         const place = l.place orelse return null;
         const more = if (l.dependencies) |*d| d.grown() else false;
-        if (l.image != null and l.db.?.memo.bodies.load(.monotonic) == 0 and !more) return null;
-        const old: []const u64 = if (l.image) |x| x.root.row else &.{};
-        const row = try backing.alloc(u64, old.len + 1);
-        defer backing.free(row);
+        const bodies = l.db.?.memo.bodies.load(.monotonic);
+        const old: []const u64 = if (l.written.row.len != 0) l.written.row else if (l.image) |x| x.root.row else &.{};
+        if (old.len != 0 and bodies == l.written.bodies and !more) return null;
+        const row = try l.front.a.alloc(u64, old.len + 1);
         @memcpy(row[0..old.len], old);
         place.io.random(std.mem.asBytes(&row[old.len]));
         const size = try library_image.save(place, l.names.?, &l.strange, backing, .{ .global = l.front.global.?, .db = l.db.?, .symbols = .{ .it = l.front.symbols }, .row = row }, if (l.image) |x| x.memory.len else usual);
+        l.written = .{ .row = row, .bodies = bodies };
         if (more) try l.dependencies.?.save(l, &l.strange, backing, row);
         return size;
     }

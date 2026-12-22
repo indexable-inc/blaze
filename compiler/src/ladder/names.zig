@@ -462,8 +462,12 @@ const Lane = struct {
         const judged = try a.alloc(bool, targets.len);
         const opens = if (depthOf(l.stage)) |depth| depth.opens() else false;
         for (targets, judged) |target, *one| one.* = target != null and opens;
-        db.passing = .{ .a = l.scratch.child_allocator, .until = .{ .readers = judged } };
-        defer @import("../rust/body/stored.zig").empty(&db);
+        var programs: u32 = 0;
+        for (targets) |target| programs += @intFromBool(target != null);
+        // What no reader came for goes with it.
+        var passing: @import("../fast/passing.zig") = .init(l.scratch.child_allocator);
+        defer passing.deinit();
+        db.passing = .{ .a = passing.allocator(), .until = .{ .readers = .{ .judged = judged, .programs = programs } } };
         try items.score(&p.front, &db, keep, l.scratch.child_allocator, targets, l.stage, l.target, l.team, l.keys);
     }
 };

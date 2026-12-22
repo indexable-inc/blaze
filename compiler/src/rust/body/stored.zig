@@ -279,7 +279,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
                 var expects: std.ArrayList(Checked.Kept.Expect) = .empty;
                 try expected(q, room.arena.allocator(), d, &expects);
                 if (q.db.passing) |passing| switch (passing.until) {
-                    .readers => |judged| kept.owed = .init(owing(q, d, b, judged[d.crate]).bits),
+                    .readers => |r| kept.owed = .init(owing(q, d, b, r.judged[d.crate]).bits),
                     .file => {},
                 };
                 kept.expects = try q.a.dupe(Checked.Kept.Expect, expects.items);
@@ -309,7 +309,8 @@ fn owing(q: *Worker, d: Def, b: Checked.Body, judged: bool) Checked.Readers {
     return .of(.{
         .judge = judged,
         .graph = true,
-        .graph_in_const = twice(q, d),
+        // The first graph takes this back where one serves both: whether it does is not asked for each body.
+        .graph_in_const = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn,
         .closures = b.t.closures.len != 0,
         .suspended = for (b.t.closures) |cl| {
             if (cl.coroutine != null or cl.task.len != 0) break true;
@@ -331,12 +332,6 @@ fn held(db: *CrateDatabase, row: usize) ?*Checked.Kept {
     const answer = db.memo.found(.checked, row) orelse return null;
     const known: *Checked = @ptrCast(@alignCast(@constCast(answer.body)));
     return if (known.* == .body and known.body.from == null) &known.body else null;
-}
-
-/// Frees the bodies that some reader never came for. Nobody asks `db` any more.
-pub fn empty(db: *CrateDatabase) void {
-    const passing = db.passing orelse return;
-    for (0..db.memo.rows) |row| if (held(db, row)) |kept| kept.free(passing.a);
 }
 
 fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {

@@ -38,7 +38,7 @@ const Run = struct {
         const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
         var db = try s.queries(1);
         var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{} };
-        const found = try check.program(mem, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, if (before == null) null else &past, depth);
+        const found = try check.program(mem, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, if (before == null) null else &past, depth, null);
         var out: std.ArrayList(u8) = .empty;
         try out.print(a, "{d} of {d} right\n", .{ found.checked, found.bodies });
         for (found.faults) |f| {
@@ -275,7 +275,7 @@ const State = struct {
 // `BLAZE_SECONDS` and `BLAZE_SEED` make it longer or another one.
 test "rust.reuse after any edits the report is that of a check from nothing" {
     const t = std.testing;
-    // A time and not a count, so that a busy machine makes fewer edits and not a failure. `tools/fast.sh random` gives more.
+    // A time and not a count, so that a busy machine makes fewer edits and not a failure. `dev fast random` gives more.
     var env = try t.environ.createMap(t.allocator);
     defer env.deinit();
     const given = env.get("BLAZE_SECONDS");
@@ -340,7 +340,7 @@ test "rust.check an impl without a header says nothing in a crate that cannot se
     const below = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "below", .file = "below.rs", .read = readTwo, .edition = .rust2021 });
     const above = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "above", .file = "above.rs", .read = readTwo, .edition = .rust2021, .deps = &.{.{ .name = "below", .crate = below }} });
     var db = try s.queries(1);
-    const found = try check.program(a, t.allocator, &db, &.{ .{ .crate = below }, .{ .crate = above } }, .{}, null, .flow);
+    const found = try check.program(a, t.allocator, &db, &.{ .{ .crate = below }, .{ .crate = above } }, .{}, null, .flow, null);
     try t.expect(found.faults.len != 0);
     for (found.faults) |f| {
         errdefer std.debug.print("{t} {s}\n", .{ f.cause, f.reason });

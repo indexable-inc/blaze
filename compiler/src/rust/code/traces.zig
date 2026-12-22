@@ -74,6 +74,10 @@ const Register = struct {
     last: union(enum) { unseen, live: u32, read: *Held } = .unseen,
     /// Read by a move since the last write.
     taken: bool = false,
+    /// The step that copied it last, and the versions that a copy and a second one took.
+    lent: u32 = 0,
+    lent_version: u32 = 0,
+    shared_version: u32 = 0,
     /// Dead, without a step that says so.
     gone: bool = false,
     /// The copy that wrote it, a step of the trace.
@@ -297,12 +301,19 @@ const Builder = struct {
         }
         defer x.last = .unseen;
         if (x.last == .read) {
+            if (!b.alone(x)) x.version += 1;
             x.last.read.after = .dead;
-            // A copy that took the bits along may still stand for them.
             return true;
         }
         x.version += 1;
         return false;
+    }
+    /// Whether the read that now ends the life of `x` is the only copy of its bits. That copy hands the end of the life
+    /// on to its own last read. Any other copy would find the register dead.
+    fn alone(b: *const Builder, x: *const Register) bool {
+        if (x.lent_version != x.version or x.shared_version == x.version) return false;
+        const by = &b.out.items[x.lent];
+        return by.* == .quick and by.quick.a == .held and &by.quick.a.held == x.last.read;
     }
     fn write(b: *Builder, r: u32) *Register {
         const x = b.at(r, .write);
@@ -385,6 +396,9 @@ const Builder = struct {
             s.needed = true;
         }
         x.from_version = s.version;
+        if (s.lent_version == s.version) s.shared_version = s.version;
+        s.lent_version = s.version;
+        s.lent = i;
     }
     /// Nothing reads the copy in `r` from here on. If all that did can read its source, the copy goes.
     fn settle(b: *Builder, r: u32) void {
@@ -555,7 +569,7 @@ test "rust.code.eval joined blocks compute what each step in memory does" {
             return @fromBackingInt(m.random.intRangeLessThan(u32, from, count));
         }
         fn some(m: *M) !void {
-            switch (m.random.uintLessThan(u8, 9)) {
+            switch (m.random.uintLessThan(u8, 10)) {
                 0, 1, 2 => {
                     const to = m.own();
                     if (m.random.boolean()) {
@@ -590,6 +604,22 @@ test "rust.code.eval joined blocks compute what each step in memory does" {
                     if (m.random.boolean()) try m.end(.{ .assert = .{ .cond = .{ .move = field(p, 1) }, .expected = false, .message = .{ .overflow = .add }, .target = @fromBackingInt(m.here() + 1), .unwind = .unreachable_ } });
                     try m.set(local(m.own()), .{ .use = .{ .move = field(p, 0) } });
                     try m.life(p, false);
+                },
+                9 => {
+                    // Copies that outlive what they copy, and are read in another order than they were made.
+                    const p = 8 + m.random.uintLessThan(u32, 2);
+                    try m.life(p, true);
+                    try m.set(local(p), .{ .checked = .{ .op = .add, .lhs = try m.operand(), .rhs = try m.operand() } });
+                    const path: @FieldType(graph.Place, "path") = .{ .start = 0, .len = 1 };
+                    for ([_]u32{ 3, 4 }) |to| {
+                        try m.life(to, true);
+                        try m.set(local(to), .{ .use = .{ .copy = .{ .local = @fromBackingInt(p), .path = path } } });
+                    }
+                    try m.set(local(10), .{ .use = .{ .copy = .{ .local = @fromBackingInt(p), .path = .{ .start = 1, .len = 1 } } } });
+                    try m.life(p, false);
+                    const last = m.random.intRangeAtMost(u32, 3, 4);
+                    try m.set(local(0), .{ .binary = .{ .op = .add, .lhs = .{ .copy = local(0) }, .rhs = .{ .copy = local(last) } } });
+                    try m.set(local(5), .{ .use = .{ .copy = local(7 - last) } });
                 },
                 else => unreachable,
             }

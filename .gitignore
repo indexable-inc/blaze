@@ -19,3 +19,6 @@ __pycache__/
 /crates/blaze-hvbox/
 
 /site/explore/wasm/target/
+
+# The maintainer's tools, built by `zig build dev` in compiler/ from tools/dev.
+/tools/bin/

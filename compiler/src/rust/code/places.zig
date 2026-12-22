@@ -434,9 +434,9 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
                 try lower.calls.checkItem(x.value);
                 const instance = (c.instances orelse return error.GapInstance).get(src) orelse return error.GapInstance;
                 // A foreign declaration is unsafe, and the function that defines its symbol need not be.
-                const to = c.ts.get(c.ts.get(dest.t).fn_ptr.sig).sig;
+                const to = c.ts.get(try @import("../types/fold.zig").called(c.ts, dest.t)).sig;
                 const from = c.ts.get(instance.signature).sig;
-                if (to.tys != from.tys or to.abi != from.abi or to.flags.variadic != from.flags.variadic) return error.CallSignatureMismatch;
+                if (!try interchangeable(c.ts, to.tys, from.tys) or to.abi != from.abi or to.flags.variadic != from.flags.variadic) return error.CallSignatureMismatch;
                 break :blk try @import("dispatch.zig").pointer(c, src);
             }
             if (x.kind == .with_exposed_provenance) {

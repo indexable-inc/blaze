@@ -23,7 +23,7 @@ fn expectCodes(a: std.mem.Allocator, more: S, source: S, want: []const u16) !voi
     var s: Session = try .init(a, &.{});
     const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
     var db = try s.queries(1);
-    const found = try check.program(a, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow);
+    const found = try check.program(a, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
     errdefer for (found.faults) |f| std.debug.print("{t} {s}\n", .{ f.cause, f.reason });
     var codes: std.ArrayList(u16) = .empty;
     // `cut` repeats that a body was refused.
@@ -69,6 +69,7 @@ test "rust.mono every constant and static has a value, used or not" {
         // An address is no value.
         .{ &.{}, "struct N(&'static N); static A: N = N(&B); static B: N = N(&A);" },
         .{ &.{80}, "#[rustc_intrinsic] const unsafe fn transmute<A, B>(a: A) -> B; const A: ! = unsafe { transmute(()) };" },
+        .{ &.{}, "#[rustc_intrinsic] const fn mul_with_overflow<T: Copy>(a: T, b: T) -> (T, bool); const fn m(a: usize, b: usize) -> (usize, bool) { let (x, y) = mul_with_overflow(a as usize, b as usize); (x as usize, y) } const A: (usize, bool) = m(3, 4);" },
         .{ &.{}, "const A: u8 = if false { 255 + 1 } else { 0 };" },
         .{ &.{80}, "const A: u8 = if true { 255 + 1 } else { 0 };" },
     }) |case| {

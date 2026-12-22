@@ -41,7 +41,7 @@ fn judge(q: anytype, d: Def, i: *const query.Impl, need: Def, item: Item) anyerr
     for (env, facts) |*arg, fact| arg.* = .of(.ty, try types.fold.eraseFree(ts, fact));
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &memo, try ts.list(env));
     // The library's own impls need the feature too.
-    const whole = q.langOf(need) == .const_param_ty and !@import("data.zig").hasFeature(q, .{ .crate = d.crate, .index = 0 }, "unsized_const_params");
+    const whole = q.langOf(need) == .const_param_ty and !try q.enables(d, "unsized_const_params");
     for ((try q.adt(self.def)).variants) |variant| for (variant.fields) |f| {
         const t = try types.fold.substEraseFree(ts, try q.typeOf(f), self.args);
         if (whole and @import("wf.zig").unsizes(ts, t)) return .{ .at = f, .code = code };

@@ -615,7 +615,12 @@ const Builder = struct {
             .ref => |mut| {
                 const src = switch (value) {
                     .copy, .move => |src| src,
-                    .constant => return error.GapRefTemporary,
+                    // The binding's own temporary: what the pattern tested is no place.
+                    .constant => temporary: {
+                        const own = try s.temp(s.ts.field(s.t.local_ty[@backingInt(s.h.pats[i].bind.local)], .ref, .ty), o);
+                        try s.assign(own, .{ .use = value }, o);
+                        break :temporary own;
+                    },
                 };
                 s.region += 1;
                 try s.assign(.of(l), .{ .ref = .{ .kind = if (mut == .mut) .mutable else .shared, .region = @fromBackingInt(s.region), .place = src } }, o);
@@ -720,6 +725,7 @@ const Builder = struct {
     }
     /// `let _ = e`. What the value borrows must still be there.
     fn ignore(s: *Builder, p: hir.Pat, e: E) anyerror!void {
+        try adjust.extends(s, p, e);
         const mark = s.active.items.len;
         const o = s.h.expr_origins[@backingInt(e)];
         const value = try s.temp(s.result(e), o);
@@ -971,16 +977,12 @@ const Builder = struct {
                             if (s.h.pats[@backingInt(l.pat)] == .wild) {
                                 if (l.init.unwrap()) |init| {
                                     // `_` looks at a place without a read or a move.
-                                    const seen = s.adjustments(init).len == 0 and switch (s.h.exprs[@backingInt(init)]) {
-                                        .local, .field, .index => true,
-                                        .path => s.t.resolution[@backingInt(init)] == .local,
-                                        .unary => |u| u.op == .deref,
-                                        else => false,
-                                    };
-                                    if (seen) {
+                                    if (s.adjustments(init).len == 0 and adjust.named(s, init)) {
+                                        const held = s.active.items.len;
                                         const looked = try s.place(init);
                                         try s.ascribe(l.pat, looked, at);
                                         try s.emit(.{ .mention = looked }, at);
+                                        try s.end(held, at);
                                     } else {
                                         try s.ignore(l.pat, init);
                                     }

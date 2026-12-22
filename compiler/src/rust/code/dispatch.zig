@@ -31,7 +31,7 @@ pub fn emit(c: *lower.Context, d: Drop, opts: calls.Options) !void {
     if (glue == .item) {
         const instances = opts.instances orelse return error.GapInstance;
         const instance = instances.get(glue.item) orelse return error.GapInstance;
-        if (instance.location or instance.symbol != null) return error.InvalidDropSignature;
+        if (instance.location() or instance.symbol() != null) return error.InvalidDropSignature;
         if (c.ts.tag(instance.signature) != .sig) return error.InvalidSignature;
         const sig = c.ts.get(instance.signature).sig;
         const types = c.ts.items(sig.tys);
@@ -57,7 +57,7 @@ pub fn checkReceiver(ts: ty.Types, t: ty.Ty, receiver: ty.Ty) !void {
 /// The address of `item` as a value of a function pointer type.
 pub fn pointer(c: *lower.Context, item: ty.Ty) !ssa.ValueId {
     const instance = (c.instances orelse return error.GapInstance).get(item) orelse return error.GapInstance;
-    return c.b.reinterpret(if (instance.symbol) |s| try c.b.externAddr(s) else try c.b.fnPtr(try instance.pointer()), .u64);
+    return c.b.reinterpret(if (instance.symbol()) |s| try c.b.externAddr(s) else try c.b.fnPtr(try instance.pointer()), .u64);
 }
 
 pub const Functions = struct {
@@ -211,8 +211,8 @@ pub fn assertion(c: *lower.Context, block: g.Block, check: @FieldType(g.Terminat
         _ = try lower.Integer.of(c.ts, t);
         words[i] = try calls.register(b, try c.operand(arg));
     }
-    if (instance.location) words[args.len] = try c.callerLocation();
-    const n = args.len + @intFromBool(instance.location);
+    if (instance.location()) words[args.len] = try c.callerLocation();
+    const n = args.len + @intFromBool(instance.location());
     _ = try b.invoke(try instance.callee(b), .{ .params = (&[_]ssa.IrType{ .u64, .u64, .u64 })[0..n], .result = .void }, words[0..n]);
     try @import("unwind.zig").leave(c, check.unwind);
     try b.trap();

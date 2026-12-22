@@ -1,7 +1,7 @@
 //! zig build host-scripts && zig-out/bin/blaze-ladder --scripts DIR [--all] [--jobs=4] [--no-macros | --only-macros] [--top=25]
 //! --ready in place of --scripts only says whether the store has what a score of those roots asks for.
 //! Runs, confined, the build scripts that the pinned sysroot and the first 300
-//! roots of DIR/top5000.tsv need (every root with --all). This compiler compiles
+//! roots of DIR/top5000.tsv need (every root with --all, some with --ranks=A-B), for the system that --target names. This compiler compiles
 //! a script that has no program yet, and refuses it by the causes if it cannot.
 //! So it does with the programs that run macro crates, which later rungs start;
 //! --no-macros leaves out those that do not exist yet and that no script calls. --only-macros makes them, and runs only the
@@ -21,6 +21,7 @@ const ledger = @import("ledger.zig");
 const system = @import("system.zig");
 const queued = @import("script_queue.zig");
 const Queue = queued.Queue;
+const Ranks = @import("score.zig").Ranks;
 const Spent = queued.Spent;
 const platform = @import("../accel/platform.zig");
 const host_program = @import("../project/host_program.zig");
@@ -136,11 +137,12 @@ pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
     return 0;
 }
 
-/// Whether the store has what the first `limit` roots ask for. Exit 1 when a score would not start.
-pub fn finished(a: A, io: Io, home: S, limit: usize, target: S, jobs: u32, w: *Io.Writer) !u8 {
+/// Whether the store has what the roots at `ranks` ask for. Exit 1 when a score would not start.
+pub fn finished(a: A, io: Io, home: S, ranks: Ranks, target: S, jobs: u32, w: *Io.Writer) !u8 {
     var packages: std.ArrayList(names.Package) = .empty;
-    if (!try names.ranked(a, io, home, limit, &packages)) return error.ExpectedOneCorpus;
-    const found = try @import("outputs.zig").count(a, io, home, packages.items, target, jobs) orelse {
+    if (!try names.ranked(a, io, home, ranks.last, &packages)) return error.ExpectedOneCorpus;
+    if (packages.items.len < ranks.first) return error.EmptyCorpus;
+    const found = try @import("outputs.zig").count(a, io, home, packages.items[ranks.first - 1 ..], target, jobs) orelse {
         try w.writeAll("no build script ran with the keys of this source\n");
         return 1;
     };
@@ -171,7 +173,7 @@ fn enqueue(queue: *Queue, a: A, cache: *host.Cache, registry: *graph.Cache, root
     try queue.add(a, cache, root, options, plan.units, plan.needed, programs != .scripts);
 }
 
-pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize, target: S, systems: ?S, lanes: u32, w: *Io.Writer) !u8 {
+pub fn run(gpa: A, io: Io, home: S, ranks: Ranks, programs: Programs, top: usize, target: S, systems: ?S, lanes: u32, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const keep = arena.allocator();
@@ -203,7 +205,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
     const setup: Setup = .{ .home = builder.store.home, .tools = builder.store.tools, .library = builder.store.library, .earlier = builder.store.earlier, .by = try std.fmt.allocPrint(keep, "{x}", .{&by}), .macros = compiles_macros };
     // Where the sources really lie.
     var src: S = undefined;
-    var queue = Queue{ .a = keep, .io = io, .w = w, .store = builder.store, .roots = limit };
+    var queue = Queue{ .a = keep, .io = io, .w = w, .store = builder.store, .roots = if (ranks.first == 1) ranks.last else 0, .abroad = !std.mem.eql(u8, target, (graph.Options{}).target) };
     {
         var live: Live = undefined;
         const lease = try pool.acquirePool(io, threads);
@@ -219,11 +221,12 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
         for (live.ran.keys(), live.ran.values()) |id, r| try queue.ran.put(keep, try std.fmt.allocPrint(keep, "{x}", .{&id}), r.checking);
         for (live.met.items) |r| try w.print("refused {s}: {s}: {s}\n", .{ r.script, r.err, r.detail });
         var packages: std.ArrayList(names.Package) = .empty;
-        if (!try names.ranked(keep, io, dir, limit, &packages)) return error.ExpectedOneCorpus;
-        if (packages.items.len == 0) return error.EmptyCorpus;
-        src = packages.items[0].base;
+        if (!try names.ranked(keep, io, dir, ranks.last, &packages)) return error.ExpectedOneCorpus;
+        if (packages.items.len < ranks.first) return error.EmptyCorpus;
+        const chosen = packages.items[ranks.first - 1 ..];
+        src = chosen[0].base;
         var registry: graph.Cache = .{ .a = keep, .io = io, .src_dir = src, .index_dir = try path.join(keep, &.{ dir, "index" }) };
-        for (packages.items) |pkg| {
+        for (chosen) |pkg| {
             _ = scratch.reset(.{ .retain_with_limit = 64 << 20 });
             try enqueue(&queue, scratch.allocator(), &cache, &registry, pkg.root, .{ .use_lock = false, .target = target }, programs);
         }
@@ -231,7 +234,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
             const table = try ledger.load(keep, io, ledger_file);
             const on_here = queue.plans.items.len;
             var met: std.StringArrayHashMapUnmanaged(void) = .empty;
-            for (packages.items) |pkg| {
+            for (chosen) |pkg| {
                 const root = table.getPtrConst(.corpus).getPtr(path.basename(pkg.root)) orelse continue;
                 _ = scratch.reset(.{ .retain_with_limit = 64 << 20 });
                 const a = scratch.allocator();

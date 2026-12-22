@@ -91,12 +91,24 @@ pub fn Database(comptime Names: type) type {
         pub const Passing = struct {
             a: A,
             until: union(enum) {
-                /// Each checked body until the last of its readers has left, for a program that is read once: see `Reader` in
-                /// `body/stored.zig`. By crate, whether `check.body` goes through its bodies.
-                readers: []const bool,
+                /// Each checked body until the last of its readers has left, and each graph that one instance has until that
+                /// instance is made: see `Reader` in `body/stored.zig` and `Stored.passed` in `flow/stored.zig`.
+                readers: Readers,
                 /// Checked bodies and graphs until a file has them: see `Bodies.settle` in `project/bodies.zig`.
                 file,
             },
+
+            pub const Readers = struct {
+                /// By crate, whether `check.body` goes through its bodies.
+                judged: []const bool,
+                /// How many programs are still to be made of these graphs. `mono.fromDatabase` counts down.
+                programs: u32,
+            };
+
+            /// Whether nobody reads a graph after the program that is made now.
+            pub fn last(p: Passing) bool {
+                return p.until == .readers and p.until.readers.programs == 1;
+            }
         };
         /// `mono/record.zig` gives them their type.
         pub const Instances = struct {
@@ -523,8 +535,10 @@ pub fn Database(comptime Names: type) type {
             pub fn links(q: *Q, from: Def, item: Def) bool {
                 return if (comptime @hasDecl(Names, "links")) q.db.crates[from.crate].links(item) else true;
             }
+            /// Whether the crate of `user` has `#![feature(..)]` for it.
             pub fn enables(q: *Q, user: Def, feature: []const u8) A.Error!bool {
-                return if (comptime @hasDecl(Names, "enables")) q.db.crates[user.crate].enables(try q.symbol(feature)) else false;
+                q.read(.{ .crate = user.crate, .index = 0 }, .shell);
+                return q.db.crates[user.crate].enables(try q.symbol(feature));
             }
             pub fn gated(q: *Q, from: Def, item: Def) bool {
                 return q.db.crates[from.crate].gated(item);
@@ -715,6 +729,7 @@ pub fn Database(comptime Names: type) type {
                         if (!flags.has_param and !flags.has_region and !flags.has_alias) return declared;
                     },
                     .argument => {},
+                    .block => return q.fail(d, "a block is no constant"),
                 }
                 const owner = q.parent(d) orelse return q.fail(d, "anonymous constant owner");
                 if (q.kind(owner) == .field or q.kind(owner) == .param_const) return q.typeOf(owner);
