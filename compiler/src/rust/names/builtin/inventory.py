@@ -1,4 +1,4 @@
-"""Audit dispatch keys and candidate gaps in complete names reports (--top=10000)."""
+"""Audit dispatch keys and candidate gaps in complete names reports (--top=10000 --failures)."""
 import argparse
 from collections import Counter
 from pathlib import Path
@@ -17,11 +17,16 @@ def inventory(root):
         path, line, attr = hit.split(":", 2)
         if path not in files:
             files[path] = (root / path).read_text().splitlines()
-        body = "\n".join(files[path][int(line):])
-        declaration = re.search(r"(?m)^\s*(?:pub\s+)?(?:macro_rules!|macro)\s+(\w+)", body)
-        if not declaration or "#[rustc_builtin_macro" in body[:declaration.start()]:
+        for index in range(int(line), len(files[path])):
+            source = files[path][index]
+            if re.match(marker, source):
+                raise ValueError(hit)
+            declaration = re.match(r"^\s*(?:pub\s+)?(?:macro_rules!|macro)\s+(\w+)", source)
+            if declaration:
+                name = declaration[1]
+                break
+        else:
             raise ValueError(hit)
-        name = declaration[1]
         yield re.match(marker, attr)[1] or name, name, str(Path(path)), int(line)
 
 
@@ -39,10 +44,23 @@ def audit(report, names):
     text = report.read_text()
     if not re.search(r"(?m)^names: \d+/\d+ crates", text) or not re.search(r"(?m)^wall ", text):
         raise ValueError(f"{report} has no names summary")
+    root = None
+    details = Counter()
     for line in text.splitlines():
+        package = re.match(r"^(/.+): \d+/\d+$", line)
+        if package:
+            root = Path(package[1]).name
+        detail = re.match(r"^  (\d+) (?:gap|unresolved_macro|no_rule_matched): (\w+)\b(.*)", line)
+        if root and detail and detail[2] in names:
+            details[root, detail[2] + detail[3]] += int(detail[1])
         hit = re.search(r"(\d+) faults: (?:gap|unresolved_macro|no_rule_matched): (\w+)\b", line)
         if hit and hit[2] in names:
             counts[hit[2]] += int(hit[1])
+    if details:
+        if sum(details.values()) != sum(counts.values()):
+            raise ValueError(f"{report} has truncated clusters, increase --top")
+        for (root, reason), count in sorted(details.items()):
+            print(f"  {root} {count} {reason}")
     print(report, "candidate gaps", sum(counts.values()), *(
         f"{key}={counts[key]}" for key in sorted(counts)
     ))

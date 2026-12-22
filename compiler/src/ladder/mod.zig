@@ -144,7 +144,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
 
 pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *Io.Writer) !u8 {
     if (opts.rung == .bodies) return @import("bodies.zig").run(a, io, roots, opts, w);
-    if (opts.rung == .names) return @import("names.zig").run(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, w);
+    if (opts.rung == .names) return @import("names.zig").run(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.failures, w);
     if (opts.names_root != null) return error.UnknownFlag;
     if (opts.rung == .items) {
         if (opts.oracle) {

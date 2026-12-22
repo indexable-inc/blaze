@@ -429,8 +429,8 @@ const Cluster = struct {
     }
 };
 
-pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, jobs: u32, unlocked: bool, w: *Io.Writer) !u8 {
-    return runStage(a, io, roots, top, names_root, jobs, unlocked, false, false, w);
+pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, jobs: u32, unlocked: bool, failures: bool, w: *Io.Writer) !u8 {
+    return runStage(a, io, roots, top, names_root, jobs, unlocked, false, failures, w);
 }
 
 pub fn runStage(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, jobs: u32, unlocked: bool, queries: bool, failures: bool, w: *Io.Writer) !u8 {
@@ -603,7 +603,7 @@ test "rust.names ladder groups inputs missing workspace configuration" {
     const a = arena.allocator();
     var out = Io.Writer.Allocating.init(a);
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    try t.expectEqual(1, try run(a, t.io, &.{base}, 5, null, 1, false, &out.writer));
+    try t.expectEqual(1, try run(a, t.io, &.{base}, 5, null, 1, false, false, &out.writer));
     try t.expect(std.mem.startsWith(u8, out.written(), "names: 0/2 crates"));
     try t.expect(std.mem.indexOf(u8, out.written(), "2 sole, 2 crates, 2 faults: WorkspaceEdition") != null);
     try t.expect(std.mem.endsWith(u8, out.written(), "a\n"));
@@ -631,9 +631,9 @@ test "rust.builtin root compile errors alone request one docs.rs replan" {
     }
     var out = Io.Writer.Allocating.init(a);
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    try t.expectEqual(1, try run(a, t.io, &.{base}, 10, null, 1, true, &out.writer));
+    try t.expectEqual(1, try run(a, t.io, &.{base}, 10, null, 1, true, true, &out.writer));
     try t.expect(std.mem.indexOf(u8, out.written(), "docs.rs features: 2 roots retried, 1 still blocked by compile_error") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "first-1.0.0 (docs.rs): resolved") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "second-1.0.0 (docs.rs): compile_error") != null);
-    try t.expect(std.mem.indexOf(u8, out.written(), "compile_error: blocked") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "  1 compile_error: blocked") != null);
 }
