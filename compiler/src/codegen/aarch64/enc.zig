@@ -183,6 +183,10 @@ pub inline fn ldarb(rt: u5, rn: u5) u32 {
     return 0x08DF_FC00 | (@as(u32, rn) << 5) | rt;
 }
 
+pub inline fn ldarh(rt: u5, rn: u5) u32 {
+    return 0x48DF_FC00 | (@as(u32, rn) << 5) | rt;
+}
+
 pub inline fn stlr64(rt: u5, rn: u5) u32 {
     return 0xC89F_FC00 | (@as(u32, rn) << 5) | rt;
 }
@@ -193,6 +197,10 @@ pub inline fn stlr32(rt: u5, rn: u5) u32 {
 
 pub inline fn stlrb(rt: u5, rn: u5) u32 {
     return 0x089F_FC00 | (@as(u32, rn) << 5) | rt;
+}
+
+pub inline fn stlrh(rt: u5, rn: u5) u32 {
+    return 0x489F_FC00 | (@as(u32, rn) << 5) | rt;
 }
 
 pub inline fn ldaxr64(rt: u5, rn: u5) u32 {
@@ -207,6 +215,10 @@ pub inline fn ldaxrb(rt: u5, rn: u5) u32 {
     return 0x085F_FC00 | (@as(u32, rn) << 5) | rt;
 }
 
+pub inline fn ldaxrh(rt: u5, rn: u5) u32 {
+    return 0x485F_FC00 | (@as(u32, rn) << 5) | rt;
+}
+
 pub inline fn stlxr64(rs: u5, rt: u5, rn: u5) u32 {
     return 0xC800_FC00 | (@as(u32, rs) << 16) | (@as(u32, rn) << 5) | rt;
 }
@@ -217,6 +229,10 @@ pub inline fn stlxr32(rs: u5, rt: u5, rn: u5) u32 {
 
 pub inline fn stlxrb(rs: u5, rt: u5, rn: u5) u32 {
     return 0x0800_FC00 | (@as(u32, rs) << 16) | (@as(u32, rn) << 5) | rt;
+}
+
+pub inline fn stlxrh(rs: u5, rt: u5, rn: u5) u32 {
+    return 0x4800_FC00 | (@as(u32, rs) << 16) | (@as(u32, rn) << 5) | rt;
 }
 
 pub inline fn clrex() u32 {
@@ -334,7 +350,9 @@ pub inline fn csneg(rd: u5, rn: u5, rm: u5, cond: Cond) u32 {
 
 // Unsigned-offset memory ops
 pub const ldrbImm = UnsignedOffset(0x3940_0000).encode;
+pub const ldrhImm = UnsignedOffset(0x7940_0000).encode;
 pub const strbImm = UnsignedOffset(0x3900_0000).encode;
+pub const strhImm = UnsignedOffset(0x7900_0000).encode;
 pub const ldr32Imm = UnsignedOffset(0xB940_0000).encode;
 pub const str32Imm = UnsignedOffset(0xB900_0000).encode;
 pub const ldr64Imm = UnsignedOffset(0xF940_0000).encode;
@@ -362,7 +380,12 @@ pub inline fn sfiStr64Uxtw(rt: u5, rm: u5) u32 {
     return 0xF820_4800 | (@as(u32, rm) << 16) | (@as(u32, SFI_BASE_REG) << 5) | rt;
 }
 
-// Scalar IEEE-754 f64 encoders (d0/d1 scratch, values carried in 64-bit GPRs)
+/// Scalar FP arithmetic and compare select single precision with ftype=00.
+/// Transfers to and from a GPR also clear sf to select W instead of X.
+pub inline fn precision(word: u32, single: bool) u32 {
+    return if (single) word & ~@as(u32, 0x8040_0000) else word;
+}
+
 pub inline fn fmovGprToD(vd: u5, rn: u5) u32 {
     return 0x9E67_0000 | (@as(u32, rn) << 5) | vd;
 }
@@ -565,6 +588,11 @@ pub inline fn ldurW(rt: u5, rn: u5, simm9: i9) u32 {
     return 0xB840_0000 | (offset << 12) | (@as(u32, rn) << 5) | rt;
 }
 
+pub inline fn ldurH(rt: u5, rn: u5, simm9: i9) u32 {
+    const offset: u32 = @as(u9, @bitCast(simm9));
+    return 0x7840_0000 | (offset << 12) | (@as(u32, rn) << 5) | rt;
+}
+
 pub inline fn ldurb(rt: u5, rn: u5, simm9: i9) u32 {
     const offset: u32 = @as(u9, @bitCast(simm9));
     return 0x3840_0000 | (offset << 12) | (@as(u32, rn) << 5) | rt;
@@ -578,6 +606,11 @@ pub inline fn stur(rt: u5, rn: u5, simm9: i9) u32 {
 pub inline fn sturW(rt: u5, rn: u5, simm9: i9) u32 {
     const offset: u32 = @as(u9, @bitCast(simm9));
     return 0xB800_0000 | (offset << 12) | (@as(u32, rn) << 5) | rt;
+}
+
+pub inline fn sturH(rt: u5, rn: u5, simm9: i9) u32 {
+    const offset: u32 = @as(u9, @bitCast(simm9));
+    return 0x7800_0000 | (offset << 12) | (@as(u32, rn) << 5) | rt;
 }
 
 pub inline fn sturb(rt: u5, rn: u5, simm9: i9) u32 {
@@ -598,12 +631,20 @@ pub inline fn ldrWRegShift(rt: u5, rn: u5, rm: u5, shifted: bool) u32 {
     return 0xB860_0000 | indexed(rt, rn, rm, shifted);
 }
 
+pub inline fn ldrHRegShift(rt: u5, rn: u5, rm: u5, shifted: bool) u32 {
+    return 0x7860_0000 | indexed(rt, rn, rm, shifted);
+}
+
 pub inline fn strRegShift(rt: u5, rn: u5, rm: u5, shifted: bool) u32 {
     return 0xF820_0000 | indexed(rt, rn, rm, shifted);
 }
 
 pub inline fn strWRegShift(rt: u5, rn: u5, rm: u5, shifted: bool) u32 {
     return 0xB820_0000 | indexed(rt, rn, rm, shifted);
+}
+
+pub inline fn strHRegShift(rt: u5, rn: u5, rm: u5, shifted: bool) u32 {
+    return 0x7820_0000 | indexed(rt, rn, rm, shifted);
 }
 
 pub inline fn strbReg(rt: u5, rn: u5, rm: u5) u32 {

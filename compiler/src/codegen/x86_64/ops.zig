@@ -9,7 +9,9 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
         .adds_c, .subs_b => {
             try c.read(x.lhs, .rax);
             try c.read(x.rhs, .r10);
-            if (x.op == .adds_c) try enc.addReg64(b, a, .rax, .r10) else try enc.subReg64(b, a, .rax, .r10);
+            if (c.f.insts.items(.ty)[x.lhs] == .u16) {
+                try b.appendSlice(a, &.{ 0x66, 0x44, if (x.op == .adds_c) 0x01 else 0x29, 0xd0 });
+            } else if (x.op == .adds_c) try enc.addReg64(b, a, .rax, .r10) else try enc.subReg64(b, a, .rax, .r10);
             // Both unsigned overflow and borrow are CF on x86.
             return b.appendSlice(a, &.{ 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0 }); // setc al; movzx eax,al
         },
@@ -19,14 +21,15 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
     try c.read(x.lhs, .r10);
     const wide = switch (x.ty) {
         .u64 => true,
-        .u32, .u8 => false,
-        .void, .i1, .ptr => return error.UnsupportedOp,
+        .u32, .u16, .u8 => false,
+        .void, .i1, .ptr, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2 => return error.UnsupportedOp,
     };
+    const word = x.ty == .u16;
     const byte = x.ty == .u8;
     const rex: u8 = if (wide) 0x49 else 0x41;
     // TSO provides acquire/release on naturally aligned loads/stores.
     if (x.op == .atomic_load or x.op == .atomic_rmw_and or x.op == .atomic_rmw_or or x.op == .atomic_rmw_xor) {
-        if (byte) try b.appendSlice(a, &.{ rex, 0x0f, 0xb6, 0x02 }) else try b.appendSlice(a, &.{ rex, 0x8b, 0x02 });
+        if (byte or word) try b.appendSlice(a, &.{ rex, 0x0f, if (word) 0xb7 else 0xb6, 0x02 }) else try b.appendSlice(a, &.{ rex, 0x8b, 0x02 });
         if (x.op == .atomic_load) return;
         try c.read(x.rhs, .r11);
         // Failed cmpxchg refreshes the expected value in RAX.
@@ -38,20 +41,21 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
             .atomic_rmw_xor => try enc.xorReg64(b, a, .rcx, .r11),
             else => unreachable,
         }
-        try cmpxchg(c, rex, byte);
+        try cmpxchg(c, rex, byte, word);
         return enc.jccRel8(b, a, .ne, back(c, retry));
     }
     try c.read(x.rhs, .rax);
+    if (x.op == .atomic_rmw_sub) try b.appendSlice(a, &.{ 0x48, 0xf7, 0xd8 }); // neg rax
+    if (word and x.op != .atomic_cas) try b.append(a, 0x66);
     switch (x.op) {
         .atomic_store => return b.appendSlice(a, &.{ rex, if (byte) 0x88 else 0x89, 0x02 }),
         .atomic_rmw_add, .atomic_rmw_sub => {
-            if (x.op == .atomic_rmw_sub) try b.appendSlice(a, &.{ 0x48, 0xf7, 0xd8 }); // neg rax
             try b.appendSlice(a, &.{ 0xf0, rex, 0x0f, if (byte) 0xc0 else 0xc1, 0x02 });
         },
         .atomic_rmw_xchg => try b.appendSlice(a, &.{ rex, if (byte) 0x86 else 0x87, 0x02 }),
         .atomic_cas => {
             try c.read(x.aux, .rcx);
-            try cmpxchg(c, rex, byte);
+            try cmpxchg(c, rex, byte, word);
             // On success even EAX can retain high bits from expected.
             if (x.ty == .u32) try b.appendSlice(a, &.{ 0x89, 0xc0 });
         },
@@ -60,7 +64,8 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
     if (byte) try b.appendSlice(a, &.{ 0x0f, 0xb6, 0xc0 });
 }
 
-fn cmpxchg(c: anytype, rex: u8, byte: bool) !void {
+fn cmpxchg(c: anytype, rex: u8, byte: bool, word: bool) !void {
+    if (word) try c.b.append(c.a, 0x66);
     // lock cmpxchg [r10],cl/ecx/rcx
     try c.b.appendSlice(c.a, &.{ 0xf0, rex, 0x0f, if (byte) 0xb0 else 0xb1, 0x0a });
 }

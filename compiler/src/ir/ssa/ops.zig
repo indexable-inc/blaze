@@ -7,15 +7,59 @@ pub const IrType = enum(u8) {
     u64 = 4,
     ptr = 5,
 
+    u16 = 6,
+    f32 = 7,
+    f64 = 8,
+    u8x8,
+    u8x16,
+    u16x4,
+    u16x8,
+    u32x2,
+    u32x4,
+    u64x1,
+    u64x2,
+    f32x2,
+    f32x4,
+    f64x1,
+    f64x2,
+
     pub fn isInt(self: IrType) bool {
-        return switch (self) {
-            .i1, .u8, .u32, .u64 => true,
-            .void, .ptr => false,
-        };
+        return self == .i1 or self == .u8 or self == .u16 or self == .u32 or self == .u64;
     }
 
     pub fn isIntOrPtr(self: IrType) bool {
-        return self != .void;
+        return self == .ptr or self.isInt();
+    }
+
+    pub fn isFloat(self: IrType) bool {
+        return self == .f32 or self == .f64;
+    }
+
+    pub fn isVector(self: IrType) bool {
+        return self.lane() != self;
+    }
+
+    pub fn lane(self: IrType) IrType {
+        return switch (self) {
+            .u8x8, .u8x16 => .u8,
+            .u16x4, .u16x8 => .u16,
+            .u32x2, .u32x4 => .u32,
+            .u64x1, .u64x2 => .u64,
+            .f32x2, .f32x4 => .f32,
+            .f64x1, .f64x2 => .f64,
+            .void, .ptr, .i1, .u8, .u16, .u32, .u64, .f32, .f64 => self,
+        };
+    }
+
+    pub fn byteWidth(self: IrType) u8 {
+        return switch (self) {
+            .void => 0,
+            .i1, .u8 => 1,
+            .u16 => 2,
+            .u32, .f32 => 4,
+            .u64, .ptr, .f64, .u8x8, .u16x4, .u32x2, .u64x1, .f32x2, .f64x1 => 8,
+            .u8x16, .u16x8, .u32x4, .u64x2, .f32x4, .f64x2 => 16,
+        };
     }
 };
 
@@ -201,6 +245,8 @@ pub const Op = enum(u8) {
     atomic_rmw_xor = 72,
     atomic_cas = 73,
     atomic_fence = 74,
+    load16 = 75,
+    store16 = 76,
 
     // Only these positions carry ValueIds. All other fields are immediates
     // or indices into separate tables (phi inputs are visited by block).
@@ -214,7 +260,7 @@ pub const Op = enum(u8) {
             .jump => .{ .operands = .none, .kind = .terminator },
             .branch, .ret => .{ .operands = .lhs, .kind = .terminator },
             .block, .atomic_fence => .{ .operands = .none, .kind = .statement },
-            .store8, .store32, .store64, .sfi_store8, .sfi_store64, .atomic_store => .{ .operands = .pair, .kind = .statement },
+            .store8, .store16, .store32, .store64, .sfi_store8, .sfi_store64, .atomic_store => .{ .operands = .pair, .kind = .statement },
             .atomic_load => .{ .operands = .lhs, .kind = .effectful },
             .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => .{ .operands = .pair, .kind = .effectful },
             .atomic_cas => .{ .operands = .triple, .kind = .effectful },
@@ -229,10 +275,25 @@ pub const Op = enum(u8) {
             .gep => .{ .operands = .pair, .kind = .pure },
             .select => .{ .operands = .triple, .kind = .pure },
             .param, .phi, .stack_alloc => .{ .operands = .none, .kind = .value },
-            .load8, .load32, .load64, .sfi_load8, .sfi_load64, .copy => .{ .operands = .lhs, .kind = .value },
+            .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .copy => .{ .operands = .lhs, .kind = .value },
             .memchr => .{ .operands = .triple, .kind = .value },
             .nop => .{ .operands = .none, .kind = .dead },
         };
+    }
+
+    /// Byte width of a plain scalar access. Atomics take their width from ty.
+    pub fn accessWidth(self: Op) u8 {
+        return switch (self) {
+            .store8, .load8 => 1,
+            .store16, .load16 => 2,
+            .store32, .load32 => 4,
+            .store64, .load64 => 8,
+            else => 0,
+        };
+    }
+
+    pub fn isStore(self: Op) bool {
+        return self == .store8 or self == .store16 or self == .store32 or self == .store64;
     }
 
     pub fn operands(self: Op) Operands {

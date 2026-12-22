@@ -48,7 +48,7 @@ pub fn run(allocator: Allocator, func: *ssa.Function, local: l1.DenseBitset, scr
         while (i > blocks[b].inst_start) {
             i -= 1;
             switch (ops[i]) {
-                .load8, .load32, .load64, .store8, .store32, .store64 => {},
+                .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64 => {},
                 else => continue,
             }
             const addr = lhs[i];

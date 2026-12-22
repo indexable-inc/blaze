@@ -16,9 +16,9 @@ fn observable(f: *const ssa.Function, x: ssa.Inst) bool {
     if (x.op.isSideEffecting()) return true;
     switch (x.op) {
         .sfi_load8, .sfi_load64 => return true,
-        .load8, .load32, .load64 => {
+        .load8, .load16, .load32, .load64 => {
             const ptr = f.insts.get(x.lhs);
-            const width: u64 = if (x.op == .load8) 1 else if (x.op == .load32) 4 else 8;
+            const width: u64 = x.op.accessWidth();
             return ptr.op != .stack_alloc or x.rhs + width > ptr.lhs;
         },
         .sdiv, .udiv, .urem => {
@@ -130,7 +130,7 @@ pub const Batch = struct {
                     cursor += count;
                 } else b.args[j] = switch (x.op) {
                     .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .atomic_fence, .nop, .phi, .call, .syscall => ssa.NONE,
-                    .atomic_load, .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => pair(x.lhs, none),
+                    .atomic_load, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => pair(x.lhs, none),
                     else => pair(x.lhs, x.rhs),
                 };
                 b.meta[j] = flags;

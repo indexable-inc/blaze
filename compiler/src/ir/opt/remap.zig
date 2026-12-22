@@ -41,6 +41,7 @@ pub fn operands(inst: *ssa.Inst, map: []const ssa.ValueId) void {
         .fcmp_lt,
         .fcmp_le,
         .store8,
+        .store16,
         .store32,
         .store64,
         .gep,
@@ -62,7 +63,7 @@ pub fn operands(inst: *ssa.Inst, map: []const ssa.ValueId) void {
             inst.rhs = value(map, inst.rhs);
             inst.aux = value(map, inst.aux);
         },
-        .atomic_load, .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
+        .atomic_load, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
             inst.lhs = value(map, inst.lhs);
         },
     }

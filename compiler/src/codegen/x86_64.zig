@@ -47,7 +47,7 @@ fn memoryOp(c: *Lower, x: ssa.Inst) CodegenError!void {
         },
         else => {},
     }
-    const store = x.op == .store8 or x.op == .store32 or x.op == .store64;
+    const store = x.op == .store8 or x.op == .store16 or x.op == .store32 or x.op == .store64;
     const off = if (store) x.aux else x.rhs;
     var base: Reg = .r10;
     var disp: i32 = 0;
@@ -78,15 +78,18 @@ fn memoryOp(c: *Lower, x: ssa.Inst) CodegenError!void {
             try enc.xorReg32(b, a, .rax, .rax);
             try enc.loadBase8(b, a, .rax, base, disp);
         },
+        .load16 => try enc.loadBase16(b, a, .rax, base, disp),
         .load32 => try enc.loadBase32(b, a, .rax, base, disp),
         .load64 => try enc.loadBase64(b, a, .rax, base, disp),
         .store8 => try enc.storeBase8(b, a, .rax, base, disp),
+        .store16 => try enc.storeBase16(b, a, .rax, base, disp),
         .store32 => try enc.storeBase32(b, a, .rax, base, disp),
         .store64 => try enc.storeBase64(b, a, .rax, base, disp),
         else => return error.UnsupportedOp,
     }
 }
 
+const scalar = @import("x86_64/scalar.zig");
 const floats = @import("x86_64/enc_sse.zig");
 const ops = @import("x86_64/ops.zig");
 
@@ -116,8 +119,10 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
     }
     try c.read(x.lhs, .rax);
     if (x.op == .shl or x.op == .lsr or x.op == .asr) {
+        if (x.op == .asr) try scalar.signed(c, x);
+        const mask: u8 = if (x.ty == .u16) 15 else 63;
         if (c.f.insts.items(.op)[x.rhs] == .const_u64) {
-            const k: u8 = @intCast(c.f.constValueAt(x.rhs) & 63);
+            const k: u8 = @intCast(c.f.constValueAt(x.rhs) & mask);
             if (k == 0) return;
             return switch (x.op) {
                 .shl => enc.shlImm64(b, a, .rax, k),
@@ -128,6 +133,7 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
         }
         if (!c.strict) {
             try c.read(x.rhs, .rcx);
+            if (mask == 15) try enc.andImm64(b, a, .rcx, 15);
             return switch (x.op) {
                 .shl => enc.shlCl64(b, a, .rax),
                 .lsr => enc.shrCl64(b, a, .rax),
@@ -152,6 +158,7 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
         return;
     }
     try c.read(x.rhs, .r10);
+    try scalar.signed(c, x);
     switch (x.op) {
         .add => try enc.addReg64(b, a, .rax, .r10),
         .sub => try enc.subReg64(b, a, .rax, .r10),
@@ -167,6 +174,10 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
             try enc.addReg64(b, a, .rax, .r10);
         },
         .umulh => {
+            if (x.ty == .u16) {
+                try enc.imulReg64(b, a, .rax, .r10);
+                return enc.shrImm64(b, a, .rax, 16);
+            }
             try enc.mulReg64(b, a, .r10);
             try enc.movReg64(b, a, .rax, .rdx);
         },
@@ -271,10 +282,6 @@ fn register(r: Reg) Loc {
 fn reg(loc: Loc) Reg {
     return @fromBackingInt(@intCast(loc.val));
 }
-fn argument(regs: []const u5, index: usize, stack: u32) Loc {
-    if (index < regs.len) return .{ .tag = .reg, .val = regs[index] };
-    return .{ .tag = .spill, .val = stack + @as(u32, @intCast(index - regs.len)) * 8 };
-}
 const Edge = struct { end: usize, block: ?u32 };
 const Lower = struct {
     a: Allocator,
@@ -368,7 +375,7 @@ const Lower = struct {
         }
         if (dst.tag == .spill) try enc.storeRsp64(c.b, c.a, r, @intCast(dst.val));
     }
-    fn parallel(c: *Lower, moves: []const common.Move) !void {
+    pub fn parallel(c: *Lower, moves: []const common.Move) !void {
         // r11 may hold an indirect target throughout argument shuffling.
         try common.emitParallelMoves(c.tmp, moves, @backingInt(Reg.rax), c);
     }
@@ -414,22 +421,21 @@ const Lower = struct {
             try enc.andImm64(b, a, .rsp, -@as(i32, @intCast(c.alignment)));
         }
         for (c.saves, 0..) |r, j| try enc.storeRsp64(b, a, @fromBackingInt(@intCast(r)), @intCast(c.save_offset + j * 8));
-        var params: std.ArrayListUnmanaged(common.Move) = .empty;
-        for (c.f.insts.items(.op), 0..) |op, i| if (op == .param and c.loc[i].tag != .none) {
-            try params.append(c.tmp, .{ .dst = c.loc[i], .src = argument(c.argRegs(), c.f.insts.items(.aux)[i], @as(u32, @intCast(c.frame)) + 16 + c.shadow()) });
-        };
-        try c.parallel(params.items);
+        try scalar.parameters(c, c.argRegs(), c.shadow());
+        if (c.f.ret_type.isVector() or (c.strict and c.f.ret_type.isFloat())) return error.UnsupportedOp;
         const starts = try c.tmp.alloc(usize, c.f.blocks.items.len);
         for (c.f.blocks.items, 0..) |blk, id| {
             starts[id] = b.items.len;
             var fused: ?Cond = null;
             for (blk.inst_start..blk.inst_end) |i| {
                 const x = c.f.insts.get(i);
+                if (x.ty.isVector() or (c.strict and (x.ty == .u16 or x.ty.isFloat()))) return error.UnsupportedOp;
                 if (!c.strict and c.use_count[i] == 1 and i + 1 < blk.inst_end and c.f.insts.items(.op)[i + 1] == .branch and c.f.insts.items(.lhs)[i + 1] == i) {
                     fused = condition(x.op);
                     if (fused != null) {
                         try c.read(x.lhs, .rax);
                         try c.read(x.rhs, .r10);
+                        try scalar.signed(c, x);
                         try enc.cmpReg64(b, a, .rax, .r10);
                         continue;
                     }
@@ -467,9 +473,10 @@ const Lower = struct {
                     },
                     .ret => {
                         if (x.lhs != ssa.NONE) try c.read(x.lhs, .rax);
+                        if (c.f.ret_type.isFloat()) try scalar.toXmm(c, 0, c.f.ret_type);
                         try c.finish();
                     },
-                    .load8, .load32, .load64, .store8, .store32, .store64, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => try memoryOp(c, x),
+                    .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => try memoryOp(c, x),
                     .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => if (c.strict) return error.UnsupportedOp else try floats.emit(c, x),
                     .adds_c, .subs_b, .atomic_fence => if (c.strict) return error.UnsupportedOp else try ops.emit(c, x),
                     .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .memchr => if (c.strict) return error.UnconfinedMemForbiddenInSfi else try ops.emit(c, x),
@@ -503,17 +510,8 @@ const Lower = struct {
                             }
                         }
                         const regs = if (x.op == .syscall) Config.ARG_REGS else c.argRegs();
-                        if (x.op == .syscall and args.len > regs.len) return error.TooManyCallArgs;
                         if (x.op == .call_indirect) try c.read(x.aux, .r11);
-                        // Store outgoing arguments before shuffling their sources.
-                        var moves: [Config.ARG_REGS.len]common.Move = undefined;
-                        for (args, 0..) |v, j| {
-                            const dst = if (x.op == .syscall and j == 3) register(.r10) else argument(regs, j, c.shadow());
-                            if (j >= regs.len) {
-                                try c.emitMove(dst, c.loc[v]);
-                            } else moves[j] = .{ .dst = dst, .src = c.loc[v] };
-                        }
-                        try c.parallel(moves[0..@min(regs.len, args.len)]);
+                        try scalar.arguments(c, args, regs, c.shadow(), x.op == .syscall);
                         if (x.op == .syscall) {
                             try enc.movImm32(b, a, .rax, x.aux);
                             try enc.syscall(b, a);
@@ -524,10 +522,14 @@ const Lower = struct {
                             const at = std.math.cast(u32, b.items.len) orelse return error.BranchOutOfRange;
                             try c.refs.append(a, .{ .call = .{ .word_idx = at - 4, .callee = x.aux } });
                         }
+                        if (x.ty.isFloat()) try scalar.fromXmm(c, 0, x.ty);
                     },
                     else => try instruction(c, i, x),
                 }
-                if (x.op.producesValue()) try c.emitMove(c.loc[i], register(.rax));
+                if (x.op.producesValue()) {
+                    if (x.ty == .u16) try scalar.narrow(c);
+                    try c.emitMove(c.loc[i], register(.rax));
+                }
             }
         }
         const exit = b.items.len;

@@ -62,7 +62,7 @@ const Write = struct {
             return true;
         }
         if (v.ty != ty) return false;
-        if (w.addr.width < 8 and v.op != .load8 and !(w.addr.width == 4 and v.op == .load32)) return false;
+        if (w.addr.width < 8 and (v.op.accessWidth() == 0 or v.op.accessWidth() > w.addr.width)) return false;
         f.insts.set(load, .{ .op = .copy, .ty = ty, .lhs = w.value });
         return true;
     }
@@ -117,12 +117,8 @@ pub fn run(f: *Function, forwarding_local: Bits) bool {
         var i = block.inst_start;
         while (i < block.inst_end) : (i += 1) {
             switch (ops[i]) {
-                .store8 => window.access(f, i, true, 1),
-                .store32 => window.access(f, i, true, 4),
-                .store64 => window.access(f, i, true, 8),
-                .load8 => window.access(f, i, false, 1),
-                .load32 => window.access(f, i, false, 4),
-                .load64 => window.access(f, i, false, 8),
+                .store8, .store16, .store32, .store64 => window.access(f, i, true, ops[i].accessWidth()),
+                .load8, .load16, .load32, .load64 => window.access(f, i, false, ops[i].accessWidth()),
                 .ret => for (window.pending[0..window.len]) |w| {
                     if (w.addr.base == .slot and forwarding_local.get(w.addr.ptr))
                         window.discard(f, w.id);

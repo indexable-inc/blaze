@@ -60,6 +60,7 @@ pub const SsaBuilder = struct {
     const PendingStore8 = struct { ptr: ValueId = NONE, base_off: u32 = 0, len: u8 = 0, bytes: [8]u8 = undefined };
     allocator: Allocator,
     name: []const u8,
+    attrs: ssa.Attributes = .{},
     param_types: [MAX_PARAMS]IrType = @splat(.void),
     param_count: u8 = 0,
     ret_type: IrType = .u64,
@@ -313,28 +314,33 @@ pub const SsaBuilder = struct {
         return self.binop(op, .i1, lhs, rhs);
     }
 
+    fn floatType(self: *SsaBuilder, lhs: ValueId) IrType {
+        const ty = self.insts.items(.ty)[self.resolve(lhs)];
+        return if (ty.isFloat()) ty else .u64;
+    }
+
     pub fn fadd(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
-        return self.binop(.fadd, .u64, lhs, rhs);
+        return self.binop(.fadd, self.floatType(lhs), lhs, rhs);
     }
 
     pub fn fsub(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
-        return self.binop(.fsub, .u64, lhs, rhs);
+        return self.binop(.fsub, self.floatType(lhs), lhs, rhs);
     }
 
     pub fn fmul(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
-        return self.binop(.fmul, .u64, lhs, rhs);
+        return self.binop(.fmul, self.floatType(lhs), lhs, rhs);
     }
 
     pub fn fdiv(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
-        return self.binop(.fdiv, .u64, lhs, rhs);
+        return self.binop(.fdiv, self.floatType(lhs), lhs, rhs);
     }
 
     pub fn fneg(self: *SsaBuilder, lhs: ValueId) !ValueId {
-        return self.emitBody(.{ .op = .fneg, .ty = .u64, .lhs = self.resolve(lhs) });
+        return self.emitBody(.{ .op = .fneg, .ty = self.floatType(lhs), .lhs = self.resolve(lhs) });
     }
 
     pub fn fsqrt(self: *SsaBuilder, lhs: ValueId) !ValueId {
-        return self.emitBody(.{ .op = .fsqrt, .ty = .u64, .lhs = self.resolve(lhs) });
+        return self.emitBody(.{ .op = .fsqrt, .ty = self.floatType(lhs), .lhs = self.resolve(lhs) });
     }
 
     pub fn u64ToF64(self: *SsaBuilder, lhs: ValueId) !ValueId {
@@ -445,6 +451,11 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = .load8, .ty = .u64, .lhs = self.resolve(ptr), .rhs = offset });
     }
 
+    pub fn load16(self: *SsaBuilder, ptr: ValueId, offset: u32) !ValueId {
+        self.flushPendingStores();
+        return self.emitBody(.{ .op = .load16, .ty = .u64, .lhs = self.resolve(ptr), .rhs = offset });
+    }
+
     pub fn load32(self: *SsaBuilder, ptr: ValueId, offset: u32) !ValueId {
         self.flushPendingStores();
         return self.emitBody(.{ .op = .load32, .ty = .u64, .lhs = self.resolve(ptr), .rhs = offset });
@@ -500,6 +511,11 @@ pub const SsaBuilder = struct {
         pending.bytes[pending.len] = byte;
         pending.len += 1;
         if (pending.len == 8) self.flushPendingStores();
+    }
+
+    pub fn store16(self: *SsaBuilder, ptr: ValueId, val: ValueId, offset: u32) !void {
+        self.flushPendingStores();
+        _ = try self.emitBody(.{ .op = .store16, .ty = .void, .lhs = self.resolve(ptr), .rhs = self.resolve(val), .aux = offset });
     }
 
     pub fn store32(self: *SsaBuilder, ptr: ValueId, val: ValueId, offset: u32) !void {

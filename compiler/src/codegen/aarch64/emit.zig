@@ -95,6 +95,7 @@ pub fn memoryOffset(mode: CodegenMode, op: Op, ptr: Loc, off: u32, size: u32, lo
     if (!mode.isSfi()) return total;
     const width: u32 = switch (op) {
         .load8, .store8 => 1,
+        .load16, .store16 => return denied,
         .load32, .store32 => 4,
         .load64, .store64 => 8,
         else => unreachable,
@@ -170,6 +171,16 @@ pub fn emitLoadMem(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), op:
                 try code.append(allocator, enc.ldrbImm(rt, SCR2, 0));
             }
         },
+        .load16 => {
+            if ((offset & 1) == 0 and (offset >> 1) <= 4095) {
+                try code.append(allocator, enc.ldrhImm(rt, base, @intCast(offset >> 1)));
+            } else if (offset <= 255) {
+                try code.append(allocator, enc.ldurH(rt, base, @intCast(offset)));
+            } else {
+                try emitAddImmLarge(allocator, code, SCR2, base, offset);
+                try code.append(allocator, enc.ldrhImm(rt, SCR2, 0));
+            }
+        },
         .load32 => {
             if ((offset & 3) == 0 and (offset >> 2) <= 4095) {
                 try code.append(allocator, enc.ldr32Imm(rt, base, @intCast(offset >> 2)));
@@ -202,6 +213,16 @@ pub fn emitStoreMem(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), op
             } else {
                 try emitAddImmLarge(allocator, code, SCR2, base, offset);
                 try code.append(allocator, enc.strbImm(rt, SCR2, 0));
+            }
+        },
+        .store16 => {
+            if ((offset & 1) == 0 and (offset >> 1) <= 4095) {
+                try code.append(allocator, enc.strhImm(rt, base, @intCast(offset >> 1)));
+            } else if (offset <= 255) {
+                try code.append(allocator, enc.sturH(rt, base, @intCast(offset)));
+            } else {
+                try emitAddImmLarge(allocator, code, SCR2, base, offset);
+                try code.append(allocator, enc.strhImm(rt, SCR2, 0));
             }
         },
         .store32 => {

@@ -43,7 +43,7 @@ test "hot RPO preserves phi edges before panic, exit and unreachable blocks" {
     const a = std.testing.allocator;
     var m: Module = .{};
     defer m.deinit(a);
-    const panic_id = try m.addFunction(a, .{ .name = "runtime_panic" });
+    const panic_id = try m.addFunction(a, .{ .name = "cold_path", .attrs = .{ .cold = true } });
     var b = try ssa.SsaBuilder.init(a, "layout", &.{.u64}, .u64);
     defer b.deinit();
     const entry = try b.createBlock();
@@ -387,15 +387,16 @@ test "loop egraph bounds hot self loops at 64 instructions" {
     const a = std.testing.allocator;
     var slab = try @import("../../../l1_frontier.zig").L1ScratchSlab.init(a);
     defer slab.deinit(a);
-    const Loop = struct { name: []const u8, size: usize, expect_edits: bool };
+    const Loop = struct { cold: bool = false, size: usize, expect_edits: bool };
     for ([_]Loop{
-        .{ .name = "hot", .size = 64, .expect_edits = true },
-        .{ .name = "hot", .size = 65, .expect_edits = false },
-        .{ .name = "panic_path", .size = 64, .expect_edits = false },
+        .{ .size = 64, .expect_edits = true },
+        .{ .size = 65, .expect_edits = false },
+        .{ .cold = true, .size = 64, .expect_edits = false },
     }) |loop| {
         const size = loop.size;
-        errdefer std.debug.print("loop: {s}, size: {d}\n", .{ loop.name, size });
-        var b = try ssa.SsaBuilder.init(a, loop.name, &.{ .u64, .u64 }, .u64);
+        errdefer std.debug.print("loop cold={}, size={d}\n", .{ loop.cold, size });
+        var b = try ssa.SsaBuilder.init(a, "loop", &.{ .u64, .u64 }, .u64);
+        b.attrs.cold = loop.cold;
         defer b.deinit();
         const entry = try b.createBlock();
         const head = try b.createBlock();
