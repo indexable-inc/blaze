@@ -286,15 +286,15 @@ pub fn find(q: anytype, d: Def) !?Rule {
     return error.GapIntrinsic;
 }
 
-/// The back end's own operation for this item, if a rewrite does not cover it.
-pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
+/// The back end's own operation for this item, if a rewrite does not cover it for a call in the body of `caller`.
+pub fn machine(queue: anytype, rule: Rule, key: T, caller: ?ids.Def) !?machine_ops.Binding {
     const ts = queue.ts;
     const op: machine_ops.Op = switch (rule) {
         .atomic => |kind| {
             try available(queue, kind, key);
             return .{ .atomic = try ordered(ts, kind, key) };
         },
-        .vector => |v| return if (try vectors.native(queue, v, key)) |op| .{ .vector = op } else null,
+        .vector => |v| return if (try vectors.native(queue, v, key, caller)) |op| .{ .vector = op } else null,
         .caller_location => .caller_location,
         .catch_panic => if (queue.panic == .unwind) blk: {
             try queue.personality(0);

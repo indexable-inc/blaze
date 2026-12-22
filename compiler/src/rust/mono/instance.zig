@@ -140,7 +140,7 @@ pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!
         if (queue.program == null) try assembly.call(queue, &rewrite, i, args, depth);
         const rule = try queue.dispatch.rule(queue, block.terminator.call.callee) orelse continue;
         if (rule == .symbol) continue;
-        const machine = try intrinsics.machine(queue, rule, block.terminator.call.callee.constant.ty) orelse {
+        const machine = try intrinsics.machine(queue, rule, block.terminator.call.callee.constant.ty, rewrite.owner) orelse {
             try rewrite.call(queue, i, rule);
             continue;
         };

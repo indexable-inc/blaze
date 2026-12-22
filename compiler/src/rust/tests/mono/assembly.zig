@@ -248,3 +248,36 @@ test "rust.code an intrinsic with two encodings takes the one of the function ar
         try std.testing.expect(found);
     }
 }
+
+test "rust.code what a function may use of the processor is what it and its crate name" {
+    const lib = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[rustc_builtin_macro] macro_rules! asm{()=>{}} #[repr(simd)] struct D([f64;8]); impl Duplicable for D{} #[repr(simd)] struct W([i32;8]); impl Duplicable for W{} " ++
+        "#[rustc_intrinsic] unsafe fn simd_fma<T>(x:T,y:T,z:T)->T; ";
+    const fuse = " unsafe fn g(){unsafe{let x=D([1.5;8]); simd_fma(x,x,x);}} ";
+    const load = " unsafe fn g(){let w:W; let from=W([1;8]); unsafe{asm!(\"vmovdqu ymm3, [rax]\", out(\"ymm3\") w, in(\"rax\") &raw const from);}} ";
+    const add = [_]u8{ 0xc4, 0xe2, 0xf1, 0xa8, 0xc3 };
+    const move = [_]u8{ 0xc5, 0xfe, 0x6f, 0x18 };
+    const fma: @import("../../names/cfg.zig").Value = .{ .key = "target_feature", .value = "fma" };
+    inline for (.{
+        .{ "#[target_feature(enable=\"avx512dq\")]", fuse, false, &add, null },
+        .{ "", fuse, true, &add, null },
+        .{ "#[target_feature(enable=\"avx2\")]", fuse, false, &add, error.GapVectorFused },
+        .{ "#[target_feature(enable=\"avx2\")]", load, false, &move, null },
+        .{ "", load, false, &move, error.AssemblyTargetFeature },
+    }, 0..) |row, i| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const linux = [_]@import("../../names/cfg.zig").Value{ .{ .key = "target_os", .value = "linux" }, .{ .key = "target_arch", .value = "x86_64" }, fma };
+        var product: mono.Product = .{ .target = .sysv, .cfg = linux[0..if (row[2]) 3 else 2] };
+        errdefer std.debug.print("row {d}: {?s}\n", .{ i, product.fault });
+        const source = try std.mem.concat(a, u8, &.{ mono.fixture[0..std.mem.find(u8, mono.fixture, "fn leaf").?], lib ++ row[0] ++ row[1] ++ "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{g()} 0}" });
+        const made = compile.single(a, source, null, &product);
+        if (@as(?anyerror, row[4])) |err| {
+            try std.testing.expectError(err, made);
+            continue;
+        }
+        try made;
+        const image = try @import("../../../codegen/x86_64.zig").compileModule(a, &product.module, .native);
+        try std.testing.expect(std.mem.find(u8, image.bytes.items, row[3]) != null);
+    }
+}
