@@ -333,7 +333,7 @@ const Builder = struct {
                 try s.assertion(.{ .copy = valid }, true, .{ .bounds = .{ .index = at, .len = len } }, o);
                 return s.project(root, .{ .index = index.local });
             },
-            .lit, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .pin_mut, .task_context, .zero_sized, .err => return error.GapTemporaryPlace,
+            .lit, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .yield_, .suspend_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .pin_mut, .task_context, .zero_sized, .err => return error.GapTemporaryPlace,
             .inline_for, .member => return error.GapMemberLoop,
         }
     }
@@ -746,8 +746,8 @@ const Builder = struct {
                 s.start(try s.block());
             },
             .closure => try closures.emit(s, i, t, d, o),
-            .yield_ => |value| {
-                const payload = if (value.unwrap()) |x| try s.operand(x) else unit;
+            .yield_, .suspend_ => {
+                const payload = if (s.h.exprs[i] == .yield_) if (s.h.exprs[i].yield_.unwrap()) |x| try s.operand(x) else unit else unit;
                 const next = try s.block();
                 const dropped: ?g.Block = for (s.active.items) |l| {
                     if (s.drops(l)) break try s.block();

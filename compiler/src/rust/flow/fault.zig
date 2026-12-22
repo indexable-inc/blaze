@@ -7,6 +7,8 @@ pub const Fault = struct {
 
 pub const Code = enum(u16) {
     lifetime = 1,
+    /// What a coroutine holds while it is suspended lacks an auto trait.
+    bound = 277,
     uninitialized = 381,
     moved = 382,
     immutable = 384,
