@@ -895,6 +895,8 @@ pub fn Solver(comptime Q: type) type {
                 const probe = s.table.snapshot();
                 defer s.table.rollback(probe);
                 if (try bounds.search(s, g, self) != null) return null;
+                // A bound hides the impl from the trait's items too: see `rigid`.
+                if (kind == .is_projection and try bounds.search(s, try s.traitGoal(tr, try query.front(s.q, ts, tr, all)), self) != null) return null;
             }
             if (s.q.langOf(tr) == .unsize) {
                 const target = ts.get(items[1].term());

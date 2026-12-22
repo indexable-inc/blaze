@@ -164,6 +164,9 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
     try c.table.block(d, outer);
     const ctx: Context = .{ .parent = d, .scope = d, .dir = Dir.root(from.file) };
     var w: Walk = .{ .c = c, .boundary = d, .around = around };
+    const outside = c.reader;
+    defer c.reader = outside;
+    c.reader = .{ .block = .{ .boundary = d, .around = around } };
     try w.statements(ctx, buf, list);
     try settle(&w);
     return d;
