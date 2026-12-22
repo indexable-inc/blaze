@@ -15,6 +15,7 @@ const Body = rust.graph.Body;
 const calls = rust.code.calls;
 pub const cache = @import("cache.zig");
 pub const runner = @import("runner.zig");
+pub const foreign_fixture = @embedFile("foreign.rs");
 pub const fixture = @embedFile("entry.rs");
 pub const reduced = @embedFile("reduced.rs");
 
@@ -27,7 +28,7 @@ pub const Product = struct {
     bytes: u64 = 0,
 };
 
-const Job = struct { key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
+const Job = struct { external: ?u32 = null, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
 const Checked = struct { h: rust.hir.Body, t: rust.typed.Typed };
 const Item = @FieldType(@FieldType(rust.graph.Constant, "value"), "item");
 
@@ -118,15 +119,23 @@ const Queue = struct {
         if (q.kind(f.def) != .fn_ and q.kind(f.def) != .assoc_fn) return error.GapCallableShim;
         if (has(q, f.def, "linkage")) return error.GapLinkage;
         if (has(q, f.def, "export_name")) return error.GapExportName;
-        if (q.node(f.def).item_fn.body == .none) return error.GapExternalSymbol;
+        const foreign = q.node(f.def).item_fn.body == .none;
         const signature = try q.signature(f.def);
         if (signature.is_async) return error.GapAsyncBody;
         const sig = try self.concrete(signature.sig, f.args);
         const abi = self.ts.get(sig).sig.abi;
         if (abi != .empty and abi != self.c) return error.GapAbi;
+        const symbol = if (foreign) blk: {
+            const owner = q.parent(f.def) orelse return error.GapExternalSymbol;
+            if (q.kind(owner) != .foreign_mod) return error.GapMethodDispatch;
+            if (abi != self.c) return error.GapForeignAbi;
+            if (has(q, owner, "link")) return error.GapLinkedLibrary;
+            if (has(q, f.def, "link_name") or has(q, f.def, "link_ordinal")) return error.GapForeignName;
+            break :blk try self.out.module.internExternSym(self.a, q.text(q.name(f.def)));
+        } else null;
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
         try self.ids.put(self.a, key, .{ .id = id, .signature = sig });
-        try self.jobs.append(self.a, .{ .key = key, .depth = depth, .c = abi == self.c });
+        try self.jobs.append(self.a, .{ .external = symbol, .key = key, .depth = depth, .c = abi == self.c });
         self.out.chain = @max(self.out.chain, depth);
     }
 
@@ -226,14 +235,15 @@ const Queue = struct {
 
     fn emit(self: *Queue, i: usize, a: A) !void {
         const job = self.jobs.items[i];
-        self.out.module.functions.items[i] = try rust.code.lowerWith(a, self.ts, &job.body, .{
+        const opts: calls.Options = .{
             .instances = &self.ids,
             .records = &self.records,
             .pool = &self.pool,
             .c_abi = self.c,
             .export_c = job.c,
             .target = if (@import("builtin").cpu.arch == .aarch64) (if (@import("builtin").os.tag == .macos) .apple_arm64 else .aapcs64) else if (@import("builtin").os.tag == .windows) .win64 else .sysv,
-        });
+        };
+        self.out.module.functions.items[i] = if (job.external) |symbol| try @import("foreign.zig").thunk(a, self.ts, self.ids.get(job.key).?.signature, symbol, opts) else try rust.code.lowerWith(a, self.ts, &job.body, opts);
     }
 
     const Parallel = struct {
@@ -250,6 +260,7 @@ const Queue = struct {
         var i: usize = 0;
         while (i < self.jobs.items.len) : (i += 1) {
             const job = self.jobs.items[i];
+            if (job.external != null) continue;
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
             const g = try self.specialize(try self.graph(f.def, f.args), f.args, job.depth);
@@ -381,6 +392,11 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
     try std.testing.expectEqual(2, out.module.functions.items.len);
     try std.testing.expectEqual(2, out.chain);
     out = .{};
+    if (@import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64) {
+        try single(arena.allocator(), foreign_fixture, null, &out);
+        try std.testing.expectEqual(1, out.module.extern_syms.items.len);
+        out = .{};
+    }
     try single(arena.allocator(), reduced, null, &out);
     try std.testing.expectEqual(2, out.module.functions.items.len);
 }
