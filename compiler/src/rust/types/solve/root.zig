@@ -219,6 +219,10 @@ pub fn Solver(comptime Q: type) type {
             const trait_args = if (n == items.len) args else try ts.list(items[0..n]);
             const neg = kind == .is_trait and kind.is_trait.polarity == .negative;
             const constness = if (kind == .is_trait) kind.is_trait.constness else .not;
+            if (s.q.kind(tr) == .trait_alias) {
+                if (neg or kind != .is_trait or constness != .not) return error.UnsupportedTraitAliasGoal;
+                return (try s.conditions(tr, trait_args, constness)).result;
+            }
             var chosen: ?Instance = null;
             const r = try s.choose(tr, trait_args, neg, constness, &chosen);
             if (chosen) |inst| {
@@ -349,6 +353,9 @@ pub fn Solver(comptime Q: type) type {
             const vars = try s.ts.list(fresh);
             const pattern = try fold.subst(s.ts, imp.trait.?.args, vars);
             if (!try eq(s.table, pattern, args)) return .{ .result = .{ .status = .no } };
+            return s.conditions(id, vars, constness);
+        }
+        fn conditions(s: *Self, id: Def, vars: Term, constness: ty.Constness) anyerror!Attempt {
             const predicates = try s.q.predicates(id);
             // A later projection can constrain an earlier obligation. Revisit
             // only stalled predicates while the set of answers grows.
@@ -384,4 +391,13 @@ pub fn Solver(comptime Q: type) type {
 }
 test {
     _ = @import("world.zig");
+}
+
+test "rust.types.solve trait aliases require every bound and associated equality" {
+    const t = @import("std").testing;
+    const check = @import("source_test.zig").check;
+    const defs = " #[lang=\"sized\"] trait S {} trait A {type X;} trait B {} trait Both=A<X=u8>+B; fn need<T:Both>(_:T){} struct V; impl A for V{type X=u8;}";
+    try t.expect(try check("fn f(){need(V)}" ++ defs ++ " impl B for V{}") == null);
+    try t.expect(try check("fn f(){need(V)}" ++ defs) == .unsatisfied_bound);
+    try t.expect(try check("fn f(){need(W)}" ++ defs ++ " struct W; impl B for W{} impl A for W{type X=u16;}") == .unsatisfied_bound);
 }
