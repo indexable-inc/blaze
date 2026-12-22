@@ -39,11 +39,13 @@ fn judge(a: std.mem.Allocator, src: []const u8, edition: Edition) !?[]const u8 {
     var cache: rust.flow.Cache = .{};
     for (0..names.rows.len) |i| {
         const d: rust.ids.Def = .{ .crate = 0, .index = @intCast(i) };
-        if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) continue;
-        if (q.node(d).item_fn.body == .none) continue;
+        const default = q.kind(d) == .anon_const and q.kind(q.parent(d).?) == .field;
+        if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn and !default) continue;
+        if (!default and q.node(d).item_fn.body == .none) continue;
         const h = try rust.body.lower(a, &names, d, symbols);
         const typed = try rust.body.check(a, ts, &q, &h, edition);
         if (typed.faults.len != 0) return @tagName(typed.faults[0].code);
+        if (default) continue;
         const sig = try q.signature(d);
         const terms = ts.items(ts.get(sig.sig).sig.tys);
         const out = try rust.flow.runWithItems(a, ts, &q, &cache, &h, &typed, try rust.types.fold.erase(ts, terms[terms.len - 1].term()), edition, false);
@@ -294,6 +296,7 @@ test "rust.ext_safe a path without its type takes the expected type" {
     ;
     const both = [_]Case{
         .{ src ++ "fn f() -> E { .A }", null },
+        .{ src ++ "impl u8 { const TOP: u8 = 9; } fn f() -> u8 { .TOP }", null },
         .{ src ++ "fn f() -> E { .B(1) }", null },
         .{ src ++ "fn f() -> E { .C { x: 1 } }", null },
         .{ src ++ "fn f() -> P { .{ a: 1, b: 2 } }", null },
@@ -304,9 +307,13 @@ test "rust.ext_safe a path without its type takes the expected type" {
         .{ src ++ "fn f(e: E) -> bool { e == .A }", null },
         .{ src ++ "fn f(e: &E) -> i32 { match e { .A => 0, .B(x) => *x, .C { x } => *x } }", null },
         .{ src ++ "fn f(p: P) -> i32 { let .{ a, .. } = p; a }", null },
+        .{ src ++ "struct D { a: i32, b: i32 = 2 } fn f() -> D { .{ a: 1, .. } }", null },
+        .{ src ++ "struct D<T> { a: T, b: i32 = 2 } fn f() -> D<u8> { D { a: 1, .. } }", null },
+        .{ src ++ "struct D { a: i32, b: i32 = 2 } fn f() -> D { .{ b: 1, .. } }", "missing_field" },
         .{ src ++ "macro_rules! m { ($e:expr) => { E::A }; (.A) => { 1 } } fn f() -> i32 { m!(.A) }", null },
         .{ src ++ "fn f() { let e = .A; }", "write_the_type" },
         .{ src ++ "fn f() { .A.go(); }", "write_the_type" },
+        .{ src ++ "struct D { a: i32 = true }", "mismatched_types" },
         .{ src ++ "fn f() -> E { .D }", "no_such_member" },
         .{ src ++ "fn f() -> E { .hid() }", "no_such_member" },
         .{ src ++ "fn f() -> E { .other() }", "mismatched_types" },

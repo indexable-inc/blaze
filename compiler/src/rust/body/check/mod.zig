@@ -553,7 +553,10 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     }
     switch (x.base) {
         .none => if (adt.kind != .union_ and x.fields.len != fs.len) return c.fault(e, .missing_field, result, .err),
-        .rest => return error.DefaultFields,
+        .rest => {
+            if (adt.kind != .struct_) return error.VariantDefaultFields;
+            for (fs, seen) |f, explicit| if (!explicit and try omitted.default(c.q, f) == null) return c.fault(e, .missing_field, result, .err);
+        },
         .value => |base| {
             const original = try c.expr(base, null);
             const k = c.ts.get(original);

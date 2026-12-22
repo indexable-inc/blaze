@@ -25,6 +25,13 @@ pub fn omitted(b: *const hir.Body, e: hir.Expr) bool {
     };
 }
 
+/// The constant that `S { .. }` uses for a field without a written value.
+pub fn default(q: anytype, field: ids.Def) !?ids.Def {
+    if (comptime !@hasDecl(@TypeOf(q.*), "find")) return error.DefaultFields;
+    const node = q.node(field).field.default;
+    return if (node == .none) null else q.find(field, node) orelse error.DefaultFieldConstant;
+}
+
 fn known(c: anytype, origin: hir.Origin, expected: ?T) !T {
     var t = c.table.shallow(expected orelse return c.report(origin, .write_the_type, .err, .err));
     if (c.ts.tag(t) == .infer) {

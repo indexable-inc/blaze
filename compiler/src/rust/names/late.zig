@@ -402,7 +402,7 @@ const Walk = struct {
             },
             .field => |p| {
                 try w.visit(p.ty);
-                try w.visit(p.default);
+                try w.constant(p.default, .argument);
             },
             .variant => |p| try w.constant(p.discriminant, .argument),
             .generics => |p| {
