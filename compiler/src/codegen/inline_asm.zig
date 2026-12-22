@@ -49,20 +49,27 @@ pub const Block = struct {
     exit: ?u32 = null,
 };
 
-const File = enum { gp, vector };
+/// A mask is a register `k1` to `k7` of AVX-512. No convention keeps one.
+const File = enum { gp, vector, mask };
 const Place = struct { file: File, n: u5 };
 const Set = struct {
     gp: u32 = 0,
     vector: u32 = 0,
+    mask: u32 = 0,
 
     fn bits(s: *Set, f: File) *u32 {
         return switch (f) {
             .gp => &s.gp,
             .vector => &s.vector,
+            .mask => &s.mask,
         };
     }
     fn has(s: Set, p: Place) bool {
-        const all = if (p.file == .gp) s.gp else s.vector;
+        const all = switch (p.file) {
+            .gp => s.gp,
+            .vector => s.vector,
+            .mask => s.mask,
+        };
         return all >> p.n & 1 != 0;
     }
     fn add(s: *Set, p: Place) void {
@@ -78,6 +85,8 @@ const Maker = struct {
     comments: asmr.Comments,
     /// One for each operand. Null for what is no register, or one that only a clobber names.
     places: []?Place,
+    /// Through which general register a narrow mask passes: one that holds nothing when masks move.
+    passing: u5 = 0,
     /// Taken while the inputs are read, and while the outputs are written.
     early: Set = .{},
     late: Set = .{},
@@ -109,11 +118,12 @@ const Maker = struct {
                 else => error.UnknownRegister,
             };
         }
-        for ([_][]const u8{ "k", "mm", "st(", "tmm" }) |prefix| if (std.mem.startsWith(u8, name, prefix)) return null;
+        // As in rustc, `k0` can only be written: no instruction takes it as a mask.
+        if (name.len == 2 and name[0] == 'k' and name[1] > '0' and name[1] < '8') return .{ .file = .mask, .n = @intCast(name[1] - '0') };
+        for ([_][]const u8{ "k0", "mm", "st(", "tmm" }) |prefix| if (std.mem.startsWith(u8, name, prefix)) return null;
         for ([_][]const u8{ "xmm", "ymm", "zmm" }) |prefix| if (std.mem.startsWith(u8, name, prefix)) {
             const n = std.fmt.parseInt(u5, name[3..], 10) catch return error.UnknownRegister;
-            // Only the moves of AVX-512 reach the rest.
-            return if (n > 15) null else .{ .file = .vector, .n = n };
+            return .{ .file = .vector, .n = n };
         };
         const r = x86.general(name) orelse return error.UnknownRegister;
         // Rust reserves rbx, rsp and rbp.
@@ -132,6 +142,10 @@ const Maker = struct {
             if (eql(u8, class, "reg") or eql(u8, class, "reg_byte")) return .{ .gp, &.{ 10, 11, 9, 8, 6, 7, 2, 1, 0, 12, 13, 14, 15 } };
             if (eql(u8, class, "reg_abcd")) return .{ .gp, &.{ 2, 1, 0, 3 } };
             if (eql(u8, class, "xmm_reg") or eql(u8, class, "ymm_reg")) return .{ .vector, &.{ 5, 4, 3, 2, 1, 0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } };
+            // Who asks for this class has AVX-512, whose moves reach the upper half. No convention keeps that, so it
+            // comes first where a convention keeps the rest.
+            if (eql(u8, class, "zmm_reg")) return .{ .vector, &.{ 5, 4, 3, 2, 1, 0, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } };
+            if (eql(u8, class, "kreg")) return .{ .mask, &.{ 1, 2, 3, 4, 5, 6, 7 } };
         }
         return error.UnknownRegister;
     }
@@ -141,9 +155,9 @@ const Maker = struct {
             const n = (slot orelse continue).size;
             const byte = !m.arm and p.file == .gp and if (op.explicit) x86.general(op.name).?.size == 1 else std.mem.eql(u8, op.name, "reg_byte");
             // Only the names of ymm and zmm registers say that the processor has 32 and 64 bytes.
-            if (!m.arm and p.file == .vector and ((n == 32 and op.name[0] == 'y') or (n == 64 and op.name[0] == 'z'))) continue;
+            if (!m.arm and p.file == .vector and ((n == 32 and op.name[0] != 'x') or (n == 64 and op.name[0] == 'z'))) continue;
             const whole = n == 1 or n == 2 or n == 4 or n == 8 or n == 16;
-            const ok = whole and if (p.file == .vector) n <= 16 and (m.arm or n >= 4) else if (m.arm) n <= 8 else if (byte) n == 1 else n >= 2 and n <= 8;
+            const ok = whole and if (p.file == .mask) n <= 8 else if (p.file == .vector) n <= 16 and (m.arm or n >= 4) else if (m.arm) n <= 8 else if (byte) n == 1 else n >= 2 and n <= 8;
             if (!ok) return error.RegisterOperand;
         }
     }
@@ -154,7 +168,9 @@ const Maker = struct {
             // A record of a convention names the bits that a call may change.
             m.late.gp |= row.clobbers.gp & ~(if (m.arm) @as(u32, 1 << 18) else 0);
             if (m.arm) m.late.gp |= 1 << 30;
-            m.late.vector |= if (m.arm) 0xffffffff else row.clobbers.fp;
+            // What came after a convention was written is not in it, and no callee keeps it.
+            m.late.vector |= if (m.arm) 0xffffffff else row.clobbers.fp | 0xffff0000;
+            if (!m.arm) m.late.mask |= 0xfe;
         }
         // A register that the block names may be among those that the convention names.
         var named: Set = .{};
@@ -219,6 +235,7 @@ const Maker = struct {
             return std.fmt.allocPrint(a, "{c}{d}", .{ letter, p.n });
         }
         if (p.file == .vector) return std.fmt.allocPrint(a, "xmm{d}", .{p.n});
+        if (p.file == .mask) return std.fmt.allocPrint(a, "k{d}", .{p.n});
         return x86.generalName(a, @intCast(p.n), size);
     }
 
@@ -232,9 +249,10 @@ const Maker = struct {
         }
         if (p.file == .vector) {
             const c = modifier orelse op.name[0];
-            if (c != 'x' and c != 'y') return error.RegisterOperand;
+            if (c != 'x' and c != 'y' and c != 'z') return error.RegisterOperand;
             return std.fmt.allocPrint(a, "{c}mm{d}", .{ c, p.n });
         }
+        if (p.file == .mask) return if (modifier == null) m.registerName(p, 8) else error.RegisterOperand;
         const c = modifier orelse @as(u8, if (std.mem.eql(u8, op.name, "reg_byte")) 'l' else 'r');
         if (c == 'h') {
             if (p.n > 3) return error.RegisterOperand;
@@ -263,13 +281,32 @@ const Maker = struct {
                 const c: u8 = if (slot.size == 32) 'y' else 'z';
                 return if (load) m.say("vmovups {c}mm{d}, [{s} + {d}]", .{ c, p.n, from, slot.offset }) else m.say("vmovups [{s} + {d}], {c}mm{d}", .{ from, slot.offset, c, p.n });
             }
+            // The upper half has only the names of AVX-512.
+            const v = if (p.n > 15) "v" else "";
             const op = switch (slot.size) {
                 4 => "movss",
                 8 => "movsd",
                 16 => "movups",
                 else => return error.RegisterOperand,
             };
-            return if (load) m.say("{s} xmm{d}, [{s} + {d}]", .{ op, p.n, from, slot.offset }) else m.say("{s} [{s} + {d}], xmm{d}", .{ op, from, slot.offset, p.n });
+            return if (load) m.say("{s}{s} xmm{d}, [{s} + {d}]", .{ v, op, p.n, from, slot.offset }) else m.say("{s}{s} [{s} + {d}], xmm{d}", .{ v, op, from, slot.offset, p.n });
+        }
+        if (p.file == .mask) {
+            const letter: u8 = switch (slot.size) {
+                4 => 'd',
+                8 => 'q',
+                // The processor may have no `kmovb`, and `kmovw` would reach the byte after the slot.
+                1, 2 => {
+                    const through: Place = .{ .file = .gp, .n = m.passing };
+                    if (load) try m.move(through, slot, base, true);
+                    const word = try m.registerName(through, 4);
+                    if (load) return m.say("kmovw k{d}, {s}", .{ p.n, word });
+                    try m.say("kmovw {s}, k{d}", .{ word, p.n });
+                    return m.move(through, slot, base, false);
+                },
+                else => return error.RegisterOperand,
+            };
+            return if (load) m.say("kmov{c} k{d}, [{s} + {d}]", .{ letter, p.n, from, slot.offset }) else m.say("kmov{c} [{s} + {d}], k{d}", .{ letter, from, slot.offset, p.n });
         }
         if (!load) return m.say("mov [{s} + {d}], {s}", .{ from, slot.offset, try m.registerName(p, slot.size) });
         if (slot.size < 4) return m.say("movzx {s}, {s} ptr [{s} + {d}]", .{ try m.registerName(p, 4), if (slot.size == 1) "byte" else "word", from, slot.offset });
@@ -328,10 +365,13 @@ const Maker = struct {
         if (m.arm) try m.say("sub sp, sp, #{d}", .{size}) else try m.say("sub rsp, {d}", .{size});
         for (saved.items) |row| try m.stack(row[0], row[1], width, sp, false);
         if (outputs) try m.stack(.{ .file = .gp, .n = out_base }, 0, 8, sp, false);
+        // Masks come first, since one passes through `rax`, which no convention has for a pointer.
+        for (m.b.operands, m.places) |op, place| if (op == .reg and op.reg.in != null and place.?.file == .mask) try m.move(place.?, op.reg.in.?, in_base, true);
         // The register with their address comes last.
         for ([_]bool{ false, true }) |last| for (m.b.operands, m.places) |op, place| {
             if (op != .reg or op.reg.in == null) continue;
             const p = place.?;
+            if (p.file == .mask) continue;
             if ((p.file == .gp and p.n == in_base) == last) try m.move(p, op.reg.in.?, in_base, true);
         };
 
@@ -352,7 +392,12 @@ const Maker = struct {
                 try m.o.bind(std.fmt.comptimePrint("{c}exit", .{asmr.target_mark}));
             }
             if (outputs) try m.stack(.{ .file = .gp, .n = free[0] }, 0, 8, sp, true);
-            for (m.b.operands, m.places) |op, place| if (op == .reg) if (op.reg.out) |slot| try m.move(place.?, slot, free[0], false);
+            for (m.b.operands, m.places) |op, place| if (op == .reg and place != null and place.?.file != .mask) if (op.reg.out) |slot| try m.move(place.?, slot, free[0], false);
+            // Every general register but these two is stored by now.
+            m.passing = for ([_]u5{ 0, 1, 2 }) |n| {
+                if (n != free[0] and n != free[1]) break n;
+            } else unreachable;
+            for (m.b.operands, m.places) |op, place| if (op == .reg and place != null and place.?.file == .mask) if (op.reg.out) |slot| try m.move(place.?, slot, free[0], false);
             if (m.b.exit) |at| try m.move(.{ .file = .gp, .n = free[1] }, .{ .offset = at, .size = 8 }, free[0], false);
             // Upper halves that hold something make the SSE code of the caller slow.
             for (m.b.operands) |op| if (op == .reg) {
@@ -487,6 +532,17 @@ test "codegen.inline_asm the registers and the frame of a block" {
             .template = &.{ .{ .text = "btsq $3, (" }, .{ .operand = .{ .index = 0 } }, .{ .text = ")\nsetc " }, .{ .operand = .{ .index = 1 } } },
             .operands = &.{ .{ .reg = .{ .name = "reg", .in = eight } }, .{ .reg = .{ .name = "reg_byte", .written = true, .late = true, .out = .{ .offset = 0, .size = 1 } } } },
         }, .same = "sub rsp,24; mov [rsp],rsi; mov r10,[rdi+8]; bts qword ptr [r10],3; setc r11b; mov r10,[rsp]; mov [r10],r11b; add rsp,24; ret" },
+        // Masks: a narrow one through a general register, and the registers that only AVX-512 has.
+        .{ .target = .sysv, .block = .{
+            .template = &.{ .{ .text = "vpaddd " }, .{ .operand = .{ .index = 0 } }, .{ .text = " {" }, .{ .operand = .{ .index = 1 } }, .{ .text = "}, zmm20, " }, .{ .operand = .{ .index = 0, .modifier = 'z' } }, .{ .text = "\nvmovdqa " }, .{ .operand = .{ .index = 0, .modifier = 'y' } }, .{ .text = ", ymm1" } },
+            .operands = &.{
+                .{ .reg = .{ .name = "zmm_reg", .written = true, .in = .{ .offset = 64, .size = 64 }, .out = .{ .offset = 0, .size = 64 } } },
+                .{ .reg = .{ .name = "kreg", .written = true, .in = .{ .offset = 0, .size = 2 }, .out = .{ .offset = 64, .size = 2 } } },
+                .{ .reg = .{ .name = "k3", .explicit = true, .in = eight } },
+                .{ .reg = .{ .name = "zmm20", .explicit = true, .in = .{ .offset = 16, .size = 8 } } },
+                .{ .reg = .{ .name = "k0", .explicit = true, .written = true, .late = true } },
+            },
+        }, .same = "sub rsp,24; mov [rsp],rsi; movzx eax,word ptr [rdi]; kmovw k1,eax; kmovq k3,[rdi+8]; vmovups zmm5,[rdi+64]; vmovsd xmm20,[rdi+16]; vpaddd zmm5 {k1},zmm20,zmm5; vmovdqa ymm5,ymm1; mov r11,[rsp]; vmovups [r11],zmm5; kmovw eax,k1; mov [r11+64],ax; vzeroupper; add rsp,24; ret" },
         // A label leaves with its number.
         .{ .target = .aapcs64, .block = .{ .template = &.{ .{ .text = "b " }, .{ .operand = .{ .index = 0 } } }, .operands = &.{.{ .label = 0 }}, .exit = 0 }, .same = "sub sp,sp,#16; str x30,[sp,#8]; str x0,[sp]; b 7f; mov w17,0; b 8f; 7: mov w17,1; b 8f; 8: ldr x16,[sp]; str x17,[x16]; ldr x30,[sp,#8]; add sp,sp,#16; ret" },
     }) |row| {
@@ -501,6 +557,9 @@ test "codegen.inline_asm the registers and the frame of a block" {
         .{ .sysv, .{ .reg = .{ .name = "reg", .in = .{ .offset = 0, .size = 1 } } }, error.RegisterOperand },
         .{ .sysv, .{ .reg = .{ .name = "rsp", .explicit = true, .in = eight } }, error.UnknownRegister },
         .{ .aapcs64, .{ .reg = .{ .name = "x18", .explicit = true, .in = eight } }, error.UnknownRegister },
+        .{ .sysv, .{ .reg = .{ .name = "k0", .explicit = true, .in = eight } }, error.UnknownRegister },
+        .{ .sysv, .{ .reg = .{ .name = "kreg", .in = .{ .offset = 0, .size = 16 } } }, error.RegisterOperand },
+        .{ .sysv, .{ .reg = .{ .name = "xmm_reg", .in = .{ .offset = 0, .size = 32 } } }, error.RegisterOperand },
         .{ .aapcs64, .{ .reg = .{ .name = "xmm_reg", .in = eight } }, error.UnknownRegister },
         .{ .aapcs64, .{ .reg = .{ .name = "p0", .explicit = true, .in = eight } }, error.UnknownRegister },
     }) |row| {
