@@ -362,10 +362,12 @@ test "rust.names forward nonterminals and desugar documentation before matching"
     const forward = try tt.lex(a, symbols, "again! { $(#[$m])* $v fn $n() $b $($t)* }", .rust2021);
     const output = try tt.lex(a, symbols, "$(#[$m])* $v fn $n() $b", .rust2021);
     const relay = try tt.lex(a, symbols, "again! { $(#[$m])* $v fn $n() $b }", .rust2021);
+    const item = try tt.lex(a, symbols, "$i:item", .rust2021);
+    const whole = try matching.compile(a, item, 0, @intCast(item.tokens.tags.len - 1));
     const trees = try tt.lex(a, symbols, "$($x:tt)*", .rust2021);
     const pass = try matching.compile(a, trees, 0, @intCast(trees.tokens.tags.len - 1));
     const emit = try tt.lex(a, symbols, "$($x)*", .rust2021);
-    for ([_][]const u8{ "/// xyz\npub fn f() {} u8 i8", "#[allow(dead_code)] fn g() {}" }) |source| {
+    for ([_][]const u8{ "/// xyz\npub fn f() {} u8 i8", "#[allow(dead_code)] fn g() {}", "fn h() {}" }) |source| {
         const raw = try tt.lex(a, symbols, source, .rust2021);
         const input = try tt.macroInput(a, raw, 0, @intCast(raw.tokens.tags.len - 1));
         const first = (try matcher.match(a, input.view, input.start, input.end, parse)).?;
@@ -378,6 +380,7 @@ test "rust.names forward nonterminals and desugar documentation before matching"
         try t.expectEqual(1, parsed.tree.as(.root, .none).items.len);
         const wrapped = try run(a, relay, 0, @intCast(relay.tokens.tags.len - 1), input.view, first, @fromBackingInt(1));
         const args = try tt.index(a, symbols, wrapped, @fromBackingInt(1));
+        try t.expect((try whole.match(a, args, 3, args.mate[2], parse)) != null);
         const captured = (try pass.match(a, args, 3, args.mate[2], parse)).?;
         const relayed = try run(a, emit, 0, @intCast(emit.tokens.tags.len - 1), args, captured, @fromBackingInt(2));
         try t.expectEqualSlices(Tag, result.tags, relayed.tags);
