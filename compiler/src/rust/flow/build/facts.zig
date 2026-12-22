@@ -135,7 +135,11 @@ pub const Facts = struct {
                 if (alias.kind == .opaque_ or alias.kind == .inherent) return null;
                 var concrete = v;
                 if ((try solver.normalize(&concrete)).status != .yes) return null;
-                if (concrete != v) break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
+                if (concrete != v) {
+                    // The body checker owes for naming the type. Here only a proof of `Copy` counts.
+                    solver.table.owed.shrinkRetainingCapacity(debts);
+                    break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
+                }
                 if (alias.kind != .projection or !ts.flags(v).has_param) return null;
                 break :blk try abstract(solver, v) orelse return null;
             },
@@ -146,7 +150,10 @@ pub const Facts = struct {
                 if (flags.has_alias) {
                     var normalized = v;
                     if ((try solver.normalize(&normalized)).status != .yes) return null;
-                    if (normalized != v) break :blk try f.classify(solver, normalized, depth + 1) orelse return null;
+                    if (normalized != v) {
+                        solver.table.owed.shrinkRetainingCapacity(debts);
+                        break :blk try f.classify(solver, normalized, depth + 1) orelse return null;
+                    }
                 }
                 if (flags.has_unevaluated) return null;
                 const copy = solver.q.lang(.copy) orelse return null;
@@ -189,7 +196,7 @@ pub const Facts = struct {
 
 // Only an explicit positive bound licenses a copy before monomorphization.
 // Region erasure must not turn a lifetime-specific bound into a blanket one.
-fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def) !ty.List {
+pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def) !ty.List {
     const copy = q.lang(.copy) orelse return .no_args;
     var preds: std.ArrayList(ty.Arg) = .empty;
     var d = owner;
