@@ -75,7 +75,7 @@ code=0
 { echo "run: $(rg -c '^run: .* rustc$' "$out/run" || echo 0) programs as rustc's"; rg '^run: .* FAILED' "$out/run" || true; } | tee -a "$out/score"
 rg '^steady: ' "$out/run" | tee -a "$out/score" || true
 ! rg -q '^steady: FAILED' "$out/run" || worse=1
-rg -q '^[0-9]+ instances, ' "$out/run" || { worse=1; { echo "run stopped with exit $code:"; tail -3 "$out/run"; } | tee -a "$out/score"; }
+rg -q '^run: [0-9]+/[0-9]+ programs' "$out/run" || { worse=1; { echo "run stopped with exit $code:"; tail -3 "$out/run"; } | tee -a "$out/score"; }
 if [ -f "$out/before/run" ]; then
     ran() { sed -nE 's/^run: ([^ ]+) .* rustc$/\1/p' "$1" | sort -u; }
     comm -23 <(ran "$out/before/run") <(ran "$out/run") | sed 's/^/run lost: /' > "$out/worse.run"
