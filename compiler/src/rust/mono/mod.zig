@@ -91,7 +91,8 @@ pub const Job = struct {
     external_signature: T = .err,
     key: T,
     depth: u32,
-    body: Body = undefined,
+    /// Gone when the job is done: scratch has it.
+    body: *const Body = undefined,
     foreign: ?ssa.convention.Target = null,
     failure: ?anyerror = null,
     linked: ?*const Linked = null,
@@ -974,7 +975,7 @@ pub const Queue = struct {
         const opts = self.options(job);
         if (job.forward) |to| return adapters.forward(a, self.ts, self.ids.get(job.key).?.signature, if (to) |target| self.ids.get(target).? else null, opts);
         if (job.shim != null) return calls.shim(a, self.ts, self.ids.get(job.key).?, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), opts);
-        return if (job.external) |symbol| try adapters.thunk(a, self.ts, job.external_signature, symbol, opts) else try code.lowerWith(a, self.ts, &job.body, opts);
+        return if (job.external) |symbol| try adapters.thunk(a, self.ts, job.external_signature, symbol, opts) else try code.lowerWith(a, self.ts, job.body, opts);
     }
 
     fn seedConcrete(self: *Queue, d: Def) !void {
@@ -1021,7 +1022,9 @@ pub const Queue = struct {
         if (self.edges != .none) try self.landings(g, job.depth);
         const assertions = try adapters.assertions(self, g, job.depth);
         self.jobs.items[i].assertions = assertions;
-        self.jobs.items[i].body = g;
+        const body = try self.scratch.create(Body);
+        body.* = g;
+        self.jobs.items[i].body = body;
         try self.locations.body(self, &g, self.options(self.jobs.items[i]));
     }
 

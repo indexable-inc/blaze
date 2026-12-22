@@ -354,9 +354,7 @@ pub const Dispatch = struct {
             if (!method.location) try queue.addressed(entry.*, depth + 1);
         }
         const info = try queue.layout.get(source);
-        const module = &queue.out.module;
-        try module.functions.resize(queue.a, queue.jobs.items.len);
-        try self.vtables.bind(queue.a, ts, module, &queue.ids, &queue.records, source, .{ .size = info.size, .alignment = info.alignment }, object, shape, entries);
+        try self.vtables.bind(queue.a, ts, &queue.out.module, queue.jobs.items.len, &queue.ids, &queue.records, source, .{ .size = info.size, .alignment = info.alignment }, object, shape, entries);
     }
 };
 
