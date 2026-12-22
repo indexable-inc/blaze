@@ -272,15 +272,10 @@ fn closure(a: A, units: []const Unit, index: usize) ![]const bool {
     return used;
 }
 
-/// A frame with a group of each kind.
-fn groups(a: A) !S {
-    const b = @import("bridge.zig");
-    const one: b.Span = @fromBackingInt(1);
-    const kinds = comptime std.enums.values(b.Delimiter);
-    var trees: [kinds.len]b.Tree = undefined;
-    for (&trees, kinds) |*tree, kind| tree.* = .{ .group = .{ .delimiter = kind, .stream = null, .open = one, .close = one, .entire = one } };
-    return b.encode(try a.alloc(u8, 256), &trees);
-}
+/// The macro library reads what the compiler sends and writes what it reads, and these say how. A library made from
+/// other text could answer with a tag that this compiler does not know, so its store counts as missing. Programs
+/// meet only the library, so theirs do not depend on it.
+const bridge = [_]S{ @embedFile("bridge.zig"), @embedFile("batch.zig"), @embedFile("server.zig") };
 
 /// Two checkouts that make the same keys for the same input have the same file.
 /// It is named by the key and the environment of a made-up script, so a change
@@ -292,10 +287,7 @@ fn ready(a: A) !S {
     const nodes = [_]m.Node{.{ .pkg = .{ .name = "a", .version = "1.0.0", .dir = "a", .links = "a", .targets = &targets }, .root = true, .host = false, .features = &.{"b"}, .edges = &.{} }};
     var h = std.crypto.hash.Blake3.init(.{});
     for ([_]S{ cache.version, @import("records.zig").version, &macroProgram(@splat(0)) }) |part| cache.add(&h, part);
-    // The tools of a store have to read what this checkout sends them.
-    const one: @import("bridge.zig").Span = @fromBackingInt(1);
-    const place: host.server.Location = .{ .file = "a", .local = "a", .start = 1, .end = 2, .line = 3, .column = 4, .parent = one, .source = one, .context = 5, .call = 6, .variable = 1 };
-    cache.add(&h, try @import("batch.zig").encode(a, &.{.{ .index = 0, .globals = @splat(one), .spans = &.{place}, .regions = &.{.{ .file = "a", .start = 1, .text = "a" }}, .input = try groups(a) }}, "a", "a", &.{}, &[_]m.Env{}));
+    for (bridge) |text| cache.add(&h, text);
     const absolute = if (@import("builtin").os.tag == .windows) "C:\\a" else "/a";
     for (try @import("../package/units.zig").emit(a, &nodes, .{})) |unit| {
         if (unit.target.kind != .build) continue;
