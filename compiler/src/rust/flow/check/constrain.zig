@@ -119,6 +119,7 @@ pub fn Constraints(comptime Q: type) type {
         sought: IdMap(T, void) = .empty,
         fields: IdMap(Part, T) = .empty,
         sources: IdMap(T, []const Row) = .empty,
+        meanings: IdMap(T, T) = .empty,
         lasting: IdMap(T, []const T) = .empty,
         goals: IdMap(T, void) = .empty,
         autos: IdMap(T, bool) = .empty,
@@ -798,8 +799,10 @@ pub fn Constraints(comptime Q: type) type {
         /// What a type owes for being written: its bounds, and `T: 'r` in `&'r T`.
         fn formed(s: *S, t: T, above: usize) anyerror!void {
             if (above == 128) return error.GapRegionDepth;
-            // What a parameter owes, the type checker wrote down.
-            if ((s.paid == null or !s.ts.flags(t).has_param) and try s.quiet(t)) return;
+            // A parameter can stand for a type with lifetimes, and a debt can ask about it.
+            const generic = s.paid != null and (s.ts.flags(t).has_param or s.ts.flags(t).has_alias);
+            if (!generic and try s.quiet(t)) return;
+            if (s.ts.tag(t) == .param) return;
             // The language asks nothing about a type that names a binder.
             if (s.ts.flags(t).outer == 0) switch (s.ts.get(t)) {
                 .ref => |v| try s.outlive(v.ty, try s.free(v.region), 0),
@@ -896,7 +899,27 @@ pub fn Constraints(comptime Q: type) type {
                 if (hit) |p| if (!s.agree(p, row.pred)) return .several;
                 hit = row.pred;
             }
+            // `Field: Group<Scalar = Self> + MulAssign<Self::Scalar>` is a bound by `MulAssign<Self>` too.
+            if (hit == null) for (list) |row| {
+                if (row.def != def or !s.ts.flags(row.erased).has_alias or s.ts.tag(row.pred) != kind) continue;
+                if (try s.meaning(row) != erased) continue;
+                if (hit) |p| if (!s.agree(p, row.pred)) return .several;
+                hit = row.pred;
+            };
             return if (hit) |p| .{ .one = try s.landPred(try s.instantiate(p, .fresh)) } else .nothing;
+        }
+        /// The arguments of a bound with the values of the projections in them, without lifetimes.
+        fn meaning(s: *S, row: Row) !T {
+            const slot = try s.meanings.getOrPut(s.a, row.pred);
+            if (slot.found_existing) return slot.value_ptr.*;
+            // Finding such a value can ask for this bound.
+            slot.value_ptr.* = row.erased;
+            const out = try s.erase(switch (s.ts.get(try s.landPred(try s.instantiate(row.pred, .fresh)))) {
+                inline .is_trait, .is_projection => |v| v.args,
+                else => unreachable,
+            });
+            try s.meanings.put(s.a, row.pred, out);
+            return out;
         }
         /// A projection has one value, so several bounds that give it one all name that one.
         fn joined(s: *S, list: []const Row, def: Def, args: T, erased: T) !T {
@@ -1948,6 +1971,7 @@ pub fn Constraints(comptime Q: type) type {
                     // What an argument of a projection needs is known even where its value leaves it out.
                     if (s.ts.flags(sig.sig).has_alias)
                         try s.implied(s.ts.get(try fold.open(s.ts, try fold.subst(s.ts, sig.sig, s.generic), s.late)).sig.tys, 0);
+                    try s.settle();
                     for (tys[0..params.len], params) |x, y| try s.equate(x.term(), y);
                     s.out = .returned;
                     try s.sub(ret, tys[params.len].term());
@@ -2018,6 +2042,47 @@ pub fn Constraints(comptime Q: type) type {
                     if (try s.quiet(ret)) return;
                     try s.sub(ret, try s.declared(try s.q.typeOf(owner), .unknown));
                 },
+            }
+        }
+        /// `&'b Self::Item` says what outlives `'b` with nodes of the impl that gives the item. Until the
+        /// body adds its own constraints, a node that is equal to a rigid one can be no other lifetime.
+        fn settle(s: *S) !void {
+            var rigid: std.AutoHashMapUnmanaged(Node, void) = .empty;
+            for (s.rigid.items) |r| try rigid.put(s.a, r.node, {});
+            try rigid.put(s.a, static, {});
+            var ends: std.AutoArrayHashMapUnmanaged(Node, void) = .empty;
+            for (s.known.items) |e| for ([_]Node{ e.from, e.to }) |n| if (!rigid.contains(n)) try ends.put(s.a, n, {});
+            if (ends.count() == 0) return;
+            var edges: std.AutoHashMapUnmanaged([2]Node, void) = .empty;
+            var next: std.AutoHashMapUnmanaged(Node, std.ArrayList(Node)) = .empty;
+            for (s.hard.items) |e| if (!e.guess and e.from != unknown and e.to != unknown) {
+                if ((try edges.getOrPut(s.a, .{ e.from, e.to })).found_existing or !edges.contains(.{ e.to, e.from })) continue;
+                for ([_][2]Node{ .{ e.from, e.to }, .{ e.to, e.from } }) |pair| {
+                    const slot = try next.getOrPutValue(s.a, pair[0], .empty);
+                    try slot.value_ptr.append(s.a, pair[1]);
+                }
+            };
+            var is: std.AutoHashMapUnmanaged(Node, Node) = .empty;
+            var queue: std.ArrayList(Node) = .empty;
+            for (0..s.rigid.items.len + 1) |r| {
+                const first = if (r == s.rigid.items.len) static else s.rigid.items[r].node;
+                queue.clearRetainingCapacity();
+                try queue.append(s.a, first);
+                var i: usize = 0;
+                while (i < queue.items.len) : (i += 1) {
+                    const list = next.get(queue.items[i]) orelse continue;
+                    for (list.items) |n| {
+                        if (rigid.contains(n)) continue;
+                        const slot = try is.getOrPut(s.a, n);
+                        if (slot.found_existing) continue;
+                        slot.value_ptr.* = first;
+                        try queue.append(s.a, n);
+                    }
+                }
+            }
+            for (s.known.items) |*e| {
+                e.from = is.get(e.from) orelse e.from;
+                e.to = is.get(e.to) orelse e.to;
             }
         }
         /// Each position has a lifetime that nothing is known about.

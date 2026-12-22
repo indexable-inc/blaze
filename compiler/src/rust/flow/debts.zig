@@ -29,6 +29,11 @@ pub fn Debts(comptime Q: type) type {
 
         pub fn settled(s: *S, debt: Debt) anyerror!bool {
             if (s.paid.contains(debt)) return true;
+            // No lifetime of the body is in it, so the types already said all.
+            if (debt.need == .goal) {
+                const f = s.ts.flags(debt.need.goal);
+                if (!f.has_param and !f.has_alias and !f.has_infer and !outlives.mentions(s.ts, debt.need.goal)) return true;
+            }
             // One that is met again rests on itself; the first meeting answers for it.
             if ((try s.seen.getOrPut(s.a, debt)).found_existing) return true;
             var table = types.infer.Table.init(s.a, s.ts);

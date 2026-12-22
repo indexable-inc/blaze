@@ -15,7 +15,7 @@ const Target = abi.Target;
 const A = std.mem.Allocator;
 const t = std.testing;
 
-const Kind = enum { u8, i8, u16, i16, u32, i32, u64, i64, u128, f16, f32, f64, f128, Bytes, Small, Singles, Words, Doubles, WordDouble, DoubleWord, Large, Huge };
+const Kind = enum { u8, i8, u16, i16, u32, i32, u64, i64, u128, f16, f32, f64, f128, Bytes, Small, Singles, Words, Doubles, WordDouble, DoubleWord, Large, Huge, Lone, Three, Plane, Trio, Rect, Nested, Odd, Twelve, Mixed, Wide, Floats };
 
 const Bytes = extern struct { a: u8, b: u8 };
 const Small = extern struct { a: u8, b: u32 };
@@ -25,6 +25,17 @@ const Doubles = extern struct { a: f64, b: f64 };
 const WordDouble = extern struct { a: u64, b: f64 };
 const DoubleWord = extern struct { a: f64, b: u64 };
 const Large = extern struct { a: u64, b: u64, c: u64 };
+const Lone = extern struct { a: f64 };
+const Three = extern struct { a: f32, b: f32, c: f32 };
+const Plane = extern struct { a: f32, b: f32, c: f32, d: f32 };
+const Floats = extern struct { a: [4]f32 };
+const Trio = extern struct { a: f64, b: Doubles };
+const Rect = extern struct { a: Doubles, b: Doubles };
+const Nested = extern struct { a: u32, b: extern struct { a: u32 } };
+const Odd = extern struct { a: [3]u8 };
+const Twelve = extern struct { a: [3]u32 };
+const Mixed = extern struct { a: f32, b: u32, c: Lone };
+const Wide = extern struct { a: u128 };
 const Huge = extern struct { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64 };
 
 fn Zig(comptime kind: Kind) type {
@@ -55,7 +66,11 @@ fn all(comptime kind: Kind) Signature {
 
 // Every kind fills all registers and spills. The rest mix classes so that one bank runs out first.
 const signatures = blk: {
-    const kinds = std.enums.values(Kind);
+    // On arm64 Zig 0.17.1 passes an array of floats in integer registers, and aligns a record of a u128 to 8 on
+    // the stack. Clang does as the rows below say, so those two kinds are only there.
+    const every = std.enums.values(Kind);
+    const kinds = every[0 .. every.len - 2];
+    std.debug.assert(every[kinds.len] == .Wide and every[kinds.len + 1] == .Floats);
     var out: [kinds.len + 24]Signature = undefined;
     for (kinds, out[0..kinds.len]) |kind, *s| s.* = all(kind);
     var state: u32 = 0x1221;
@@ -126,20 +141,26 @@ const Types = struct {
         if (self.table.contains(term)) return term;
         const infos = try self.a.alloc(layout.Layout, fields.len);
         for (fields, infos) |field, *info| info.* = switch (self.ts.tag(field)) {
-            .prim => layout.primitive(self.ts.get(field).prim),
-            .adt => self.table.get(field).?.info,
-            else => layout.primitive(.u64),
+            .ptr => layout.primitive(.u64),
+            else => try @import("../code/values.zig").layoutOf(self.ts, &self.table, field),
         };
         try self.table.put(self.a, term, .{ .fields = try self.a.dupe(ty.Ty, fields), .info = try layout.record(self.a, infos, .{ .c = true }), .c = true });
         return term;
     }
     fn of(self: *Types, comptime kind: Kind) !ty.Ty {
-        const T = Zig(kind);
-        if (@typeInfo(T) != .@"struct") return .prim(@field(ty.Prim, @tagName(kind)));
-        const info = @typeInfo(T).@"struct";
-        var fields: [info.field_types.len]ty.Ty = undefined;
-        inline for (info.field_types, &fields) |F, *field| field.* = .prim(@field(ty.Prim, @typeName(F)));
-        return self.record(@as(u32, 100) + @backingInt(kind), &fields);
+        return self.zig(Zig(kind), @as(u32, 100) + 100 * @as(u32, @backingInt(kind)));
+    }
+    /// `def` and the numbers after it name the record and the records in it.
+    fn zig(self: *Types, comptime T: type, def: u32) !ty.Ty {
+        switch (@typeInfo(T)) {
+            .@"struct" => |info| {
+                var fields: [info.field_types.len]ty.Ty = undefined;
+                inline for (info.field_types, &fields, 1..) |F, *field, i| field.* = try self.zig(F, def + 10 * @as(u32, i));
+                return self.record(def, &fields);
+            },
+            .array => |info| return self.ts.make(.{ .array = .{ .elem = try self.zig(info.child, def), .len = try self.ts.make(.{ .ct_int = .{ .ty = .prim(.usize), .w0 = info.len, .w1 = 0, .w2 = 0, .w3 = 0 } }) } }),
+            else => return .prim(@field(ty.Prim, @typeName(T))),
+        }
     }
 };
 
@@ -246,6 +267,7 @@ fn fill(rng: std.Random, value: anytype) void {
             const Bits = @Int(.unsigned, f.bits);
             value.* = @bitCast(rng.int(Bits) & ~(@as(Bits, 1) << (f.bits - 2)));
         },
+        .array => for (value) |*elem| fill(rng, elem),
         .@"struct" => |info| inline for (info.field_names) |field| fill(rng, &@field(value, field)),
         else => comptime unreachable,
     }
@@ -371,6 +393,24 @@ test "rust.code convention rows place arguments and results as their documents s
             .sysv = "v0+v1 v2+v3 v4+v5 v6+v7 [0:8] [8:8] [16:4]",
             .win64 = "*g0 *g1 *g2 *g3 [0:8] [8:8] [16:4]",
         }) },
+        .{ .args = &.{ .Three, .Rect, .Floats, .Lone, .Nested, .Twelve, .Mixed }, .expected = .init(.{
+            .apple_arm64 = "v0+v1+v2 v3+v4+v5+v6 [0:16] [16:8] g0 g1+g2 g3+g4",
+            .aapcs64 = "v0+v1+v2 v3+v4+v5+v6 [0:16] [16:8] g0 g1+g2 g3+g4",
+            .sysv = "v0+v1 [0:32] v2+v3 v4 g0 g1+g2 g3+v5",
+            .win64 = "*g0 *g1 *g2 g3 [0:8] *[8] *[16]",
+        }) },
+        .{ .args = &.{ .u64, .Wide, .u64, .Trio, .Odd }, .expected = .init(.{
+            .apple_arm64 = "g0 g1+g2 g3 v0+v1+v2 g4",
+            .aapcs64 = "g0 g2+g3 g4 v0+v1+v2 g5",
+            .sysv = "g0 g1+g2 g3 [0:24] g4",
+            .win64 = "g0 *g1 g2 *g3 *[0]",
+        }) },
+        .{ .args = &.{ .Words, .Words, .Words, .Words, .u64, .Wide }, .expected = .init(.{
+            .apple_arm64 = "g0+g1 g2+g3 g4+g5 g6+g7 [0:8] [16:16]",
+            .aapcs64 = "g0+g1 g2+g3 g4+g5 g6+g7 [0:8] [16:16]",
+            .sysv = "g0+g1 g2+g3 g4+g5 [0:16] [16:8] [32:16]",
+            .win64 = "*g0 *g1 *g2 *g3 [0:8] *[8]",
+        }) },
         .{ .args = &.{ .u64, .i32, .f64, .i64 }, .named = 1, .expected = .init(.{
             .apple_arm64 = "g0 [0:4] [8:8] [16:8]",
             .aapcs64 = "g0 g1 v0 g2",
@@ -400,6 +440,12 @@ test "rust.code convention rows place arguments and results as their documents s
         .{ .WordDouble, "pair64 pair64 pair_if *u64" },
         .{ .DoubleWord, "pair64 pair64 pair_fi *u64" },
         .{ .Large, "*void *void *u64 *u64" },
+        .{ .Three, "floats3 floats3 pair_ff *u64" },
+        .{ .Floats, "floats4 floats4 pair_ff *u64" },
+        .{ .Rect, "floats4 floats4 *u64 *u64" },
+        .{ .Lone, "f64 f64 f64 u64" },
+        .{ .Mixed, "pair64 pair64 pair_if *u64" },
+        .{ .Odd, "u64 u64 u64 *u64" },
     }) |row| {
         var out: std.Io.Writer.Allocating = .init(a);
         for (std.enums.values(Target), 0..) |target, i| {
@@ -417,7 +463,10 @@ fn agree(comptime target: Target, comptime system: Target, comptime s: Signature
     if (target == .sysv and host.zig_backend == .stage2_llvm) {
         // Zig 0.17.1 through LLVM gives two floats on the stack 16 bytes. Clang and Zig's own x86
         // backend give them 8, as the rows above do. Debug builds use LLVM on Windows, not on Linux.
-        var cursor: abi.Cursor = .{ .target = target, .gp = if (s.result == .Large or s.result == .Huge) 2 else 1 };
+        var cursor: abi.Cursor = .{ .target = target, .gp = if (switch (s.result) {
+            .Large, .Huge, .Trio, .Rect => true,
+            else => false,
+        }) 2 else 1 };
         inline for (s.args) |kind| {
             const passed = try cursor.next(ts, &types.table, try types.of(kind));
             if (kind == .Singles and passed == .stack) return false;

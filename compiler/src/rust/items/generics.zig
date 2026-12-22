@@ -44,15 +44,16 @@ pub fn generics(q: anytype, d: Def) E!G {
         },
         else => {},
     };
-    const elided = if (q.kind(d) == .impl) try implRegions(q, d) else 0;
+    const elided = if (q.kind(d) == .impl) try implRegions(q, d) else if (fun and q.node(d).item_fn.flags.is_async) try argumentRegions(q, d) else 0;
     count += elided;
     if (count == 0) return g;
     var uses: Uses(@TypeOf(q)) = .{ .worker = q, .owner = d };
     defer uses.spill.deinit(q.a);
     if (fun and lifetimes != 0) try uses.classify(q, d, lifetimes);
     const params = try q.a.alloc(G.Param, count);
-    // An impl has no signature binder. Each elision instead introduces
-    // a distinct early parameter, owned by the impl before its children.
+    // An impl has no signature binder, and the bounds of an async fn's `impl Trait`
+    // arguments are outside it. Each elision instead introduces
+    // a distinct early parameter, owned by the item before its children.
     @memset(params[0..elided], .{ .name = .empty, .def = d, .sort = .region, .synthetic = true });
     var len: usize = elided;
     if (has_self) {
@@ -192,6 +193,19 @@ pub fn implSelfRegions(q: anytype, d: Def) u32 {
     return uses.elided;
 }
 
+/// How many lifetimes the bounds of the `impl Trait` arguments leave out.
+fn argumentRegions(q: anytype, d: Def) E!u32 {
+    var uses: Uses(@TypeOf(q)) = .{ .worker = q, .owner = d };
+    for (q.children(d)) |child| if (q.kind(child) == .param_impl) {
+        uses.owner = child;
+        uses.text = q.source(child).tokens.text;
+        uses.t = &q.source(child).tree;
+        uses.list(q.node(child).ty_impl.bounds, .header);
+    };
+    if (uses.elided > 1 << 21) return q.fail(d, "argument lifetime count");
+    return uses.elided;
+}
+
 fn implRegions(q: anytype, d: Def) E!u32 {
     var uses: Uses(@TypeOf(q)) = .{ .worker = q, .owner = d, .text = q.source(d).tokens.text, .t = &q.source(d).tree };
     const header = q.node(d).item_impl;
@@ -279,6 +293,18 @@ fn Uses(comptime Q: type) type {
             }
         }
 
+        fn expansion(self: *Self, n: tree.Index, pos: Position) void {
+            const q = self.worker;
+            const out = q.db.crates[self.owner.crate].output(.{ .buffer = q.bufferOf(self.owner), .node = n }) orelse return;
+            const saved = .{ q.expansion, self.text, self.t };
+            defer q.expansion, self.text, self.t = saved;
+            q.expansion = .{ .owner = self.owner, .depth = q.stack.items.len, .buffer = out.buffer };
+            const src = q.source(self.owner);
+            self.text = src.tokens.text;
+            self.t = &src.tree;
+            self.walk(out.node, pos);
+        }
+
         fn walk(self: *Self, n: tree.Index, pos: Position) void {
             if (n == .none) return;
             switch (self.t.get(n)) {
@@ -315,7 +341,12 @@ fn Uses(comptime Q: type) type {
                 inline .ty_array, .ty_slice => |x| self.walk(x.elem, pos),
                 inline .ty_union, .ty_tuple => |x| self.list(x.elems, pos),
                 .ty_dyn => |x| self.list(x.bounds, pos),
-                .ty_impl => |x| self.list(x.bounds, if (pos == .input) .predicate else pos),
+                .ty_impl => |x| switch (pos) {
+                    .header => {}, // an argument of its own
+                    .input => self.list(x.bounds, .predicate),
+                    .output, .predicate => self.list(x.bounds, pos),
+                },
+                .ty_macro => self.expansion(n, pos),
                 .ty_path => |x| self.walk(x.path, pos),
                 .path => |x| {
                     // A projection in an input type cannot constrain its arguments.

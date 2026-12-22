@@ -512,7 +512,10 @@ pub const Table = struct {
         while (i < t.events.items.len) : (i += 1) {
             // A self-invalidating alias cycle cannot yield a usable fixed point.
             if (i > 64 * (1 + t.uses.items.len + t.contributions.count() + t.watches.items.len)) {
-                const u = t.uses.items[0].use;
+                const last = for (0..t.events.items.len - i) |k| {
+                    if (t.events.items[i + k] == .check) break t.events.items[i + k].check;
+                } else 0;
+                const u = t.uses.items[last].use;
                 try t.faults.append(t.a, .{ .place = u.place, .token = u.token, .code = .gap, .text = "unstable import cycle" });
                 break;
             }
