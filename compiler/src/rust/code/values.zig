@@ -26,7 +26,7 @@ pub fn classify(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !Class {
     switch (ts.tag(t)) {
         .fn_def => return .none,
         .array => {
-            _ = try arrays.shape(ts, t);
+            _ = try arrays.shape(ts, table, t);
             return .memory;
         },
         .tuple => {
@@ -152,7 +152,7 @@ pub fn store(c: *C, t: ty.Ty, at: V, offset: u64, value: Value) !void {
     switch (value) {
         .none => unreachable,
         .memory => |src| {
-            const info = if (tag == .array) try arrays.shape(c.ts, t) else (try records.lookup(c.records, t)).info;
+            const info = if (tag == .array) try arrays.shape(c.ts, c.records, t) else (try records.lookup(c.records, t)).info;
             return arrays.copyBytes(c, base, src, info.size);
         },
         .word => |v| {
@@ -194,7 +194,7 @@ pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand, fields: []con
             .constant => continue,
         };
         if (dest.derefs == 0 and src.derefs == 0 and src.id / lower.stride != dest.id / lower.stride) continue;
-        const info = if (c.ts.tag(t) == .array) try arrays.shape(c.ts, t) else (try records.lookup(c.records, t)).info;
+        const info = if (c.ts.tag(t) == .array) try arrays.shape(c.ts, c.records, t) else (try records.lookup(c.records, t)).info;
         const temp = try reserve(c, info);
         try arrays.copyBytes(c, temp, v.memory, info.size);
         v.* = .{ .memory = temp };
@@ -204,12 +204,13 @@ pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand, fields: []con
 }
 
 pub fn layoutOf(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !layout.Layout {
-    return switch (ts.tag(t)) {
+    return switch (ts.get(t)) {
+        .prim => |p| layout.primitive(p),
         .fn_def => .{},
-        .array => arrays.shape(ts, t),
+        .array => arrays.shape(ts, table, t),
         .adt => (try records.lookup(table, t)).info,
         .tuple => if (t == ty.Ty.unit) .{} else (try records.lookup(table, t)).info,
-        else => if (slices.fat(ts, table, t)) .{ .size = 16, .alignment = 8 } else if (lower.wide(t)) layout.primitive(.u128) else blk: {
+        else => if (slices.fat(ts, table, t)) .{ .size = 16, .alignment = 8 } else blk: {
             const n = try places.width(ts, t, table);
             break :blk .{ .size = n, .alignment = n };
         },
@@ -312,6 +313,24 @@ test "rust.code aggregates of every layout" {
         turn ++ "struct W{n:i32,s:[i32]} fn n(w:&W)->&i32{&w.n} fn f()->i32{let a=[37,2,3]; let w:&W=unsafe{turn((&a,2usize))}; *n(w)}",
         turn ++ "struct W{s:[i32]} struct H<'a>(&'a W); fn get(h:H)->i32{match &h.0.s {[_,x]=>*x,_=>0}} fn f()->i32{let a=[1,37]; let s:&[i32]=&a; get(H(unsafe{&*(s as *const [i32] as *const W)}))}",
         turn ++ "struct W{n:u32,s:[i32]} struct H<'a>{x:u64,y:u64,w:&'a W} fn len(w:&W)->i32{match &w.s {[_,_,x]=>*x,_=>0}} fn f()->i32{let a=[1,2,3,37]; let w:&W=unsafe{turn((&a,3usize))}; let h=H{x:1,y:2,w}; len(h.w)}",
+        "enum E{A=5,B=-3,C,D=300} fn n(e:E)->i32{match e{E::A=>1,E::B=>6,E::C=>10,E::D=>20}} fn f()->i32{n(E::A)+n(E::B)+n(E::C)+n(E::D)}",
+        "#[repr(i8)] enum E{A=-1,B=-128,C=127} fn n(e:&E)->i32{match e{E::A=>30,E::B=>5,E::C=>2}} fn f()->i32{n(&E::A)+n(&E::B)+n(&E::C)}",
+        "#[repr(u8)] enum E{A(i32)=200,B{x:i32,y:i32}=7,C} fn n(e:E)->i32{match e{E::A(x)=>x,E::B{x,y}=>x-y,E::C=>4}} fn f()->i32{n(E::A(30))+n(E::B{x:5,y:2})+n(E::C)}",
+        "const K:isize=30; enum E{A=K+1,B} enum One{A=9} fn n(e:E)->i32{match e{E::A=>1,E::B=>36}} fn o(e:One)->i32{match e{One::A=>0}} fn f()->i32{n(E::A)+n(E::B)+o(One::A)}",
+        "#[repr(i8)] enum E{A=-1,B=127} enum F{A=300,B} fn f()->i32{(E::A as i32)+(E::B as i32)+(F::B as i32)-390}",
+        "#[rustc_intrinsic] const fn discriminant_value<T>(x:&T)->isize; enum E{A=-5,B=42} fn v(e:&E)->isize{discriminant_value(e)} fn f()->i32{(v(&E::A)+v(&E::B)) as i32}",
+        "struct P{x:i32,y:u64,z:u8} fn f()->i32{let mut i=1; let mut a=[P{x:1,y:2,z:3},P{x:4,y:5,z:6}]; a[i].x=30; i=0; a[1].z=5; a[i].x+a[1].x+(a[1].z as i32)+1}",
+        "fn len(s:&str)->i32{let b:&[u8]=unsafe{&*(s as *const str as *const [u8])}; match b {[_,_,_]=>3,_=>0}} fn f()->i32{let i=1; let a=[\"ab\",\"abc\"]; let s:&[&str]=&a; len(s[i])+len(a[1])+31}",
+        "fn f()->i32{let mut a=[[1,2,3],[4,5,6]]; let i=1; a[i][2]=30; let r=&mut a; r[i][0]=7; a[1][2]+a[1][0]}",
+        "fn f()->i32{let x=30; let y=7; let i=0; let a=[&x,&y]; let r=&a; *a[i]+*r[1]}",
+        "struct P{x:i32,y:u64,z:u8} impl Duplicable for P{} fn f()->i32{let n=2; let a=[P{x:9,y:2,z:3};4]; a[0].x+a[1].x+a[n].x+a[3].x+1}",
+        "struct B{b:[u64;20],x:i32} impl Duplicable for B{} fn f()->i32{let n=2; let mut v=B{b:[3;20],x:9}; v.b[19]=1; let a=[v;4]; a[0].x+a[1].x+a[n].x+a[3].x+(a[3].b[19] as i32)}",
+        "enum E{N,S(i32,u8)} fn f()->i32{let i=1; let a=[E::N,E::S(37,2)]; match &a[i] {E::S(x,_)=>*x,E::N=>0}}",
+        "enum E{N,S(i32,u8)} impl Duplicable for E{} fn f()->i32{let i=1; let a=[E::N,E::S(37,2)]; match a[i] {E::S(x,_)=>x,E::N=>0}}",
+        "struct P{x:i32,y:u64,z:u8} fn last(s:&[P])->i32{match s {[..,p]=>p.x,_=>0}} fn f()->i32{let a=[P{x:1,y:2,z:3},P{x:37,y:5,z:6}]; last(&a)}",
+        "struct S<'a>{n:u64,k:u64,s:&'a [i32]} fn f()->i32{let v=[1,37]; let i=1; let a=[S{n:1,k:2,s:&v},S{n:3,k:4,s:&v}]; let r=&a; r[i].s[i]}",
+        "fn f()->i32{let a=[(1u8,2i32),(3,37)]; let i=1; let [x,_]=[a[i],a[0]]; x.1}",
+        "fn f()->i32{let mut a=[(1i32,2i32),(3,37)]; a=[a[1],a[0]]; a[0].1}",
         "enum One{A} fn get(o:&One)->i32{match o{One::A=>37}} fn f()->i32{get(&One::A)}",
         "fn pick(t:&mut (u8,i32))->&mut i32{&mut t.1} fn f()->i32{let mut t=(1u8,3); *pick(&mut t)=37; t.1}",
         "fn put(n:&mut i32){*n=37;} fn f()->i32{let mut t=(1u8,3); put(&mut t.1); t.1}",

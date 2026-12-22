@@ -113,12 +113,14 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
                 const n = if (wide(sw.ty)) try c.pair(sw.value) else Pair{ .lo = try c.operand(sw.value), .hi = ssa.NONE };
                 const mask = if (n.hi == ssa.NONE) (try Integer.of(ts, sw.ty)).mask() else std.math.maxInt(u64);
                 const targets = try range(graph.Target, body.targets, sw.targets);
+                const names: ?enums.Enum = if (sw.names == .variants) try enums.get(c.records, (try c.slot(try enums.subject(body, block, sw.value))).t) else null;
                 const fallback = if (sw.otherwise) |other| try c.blockId(other) else try c.failure();
                 for (targets, 0..) |target, j| {
                     const next = if (j + 1 == targets.len) fallback else try b.createBlock();
                     const hit = try c.blockId(target.block);
-                    const literal = try b.constU64(@as(u64, @truncate(target.value)) & mask);
-                    const match = if (n.hi == ssa.NONE) try b.cmp(.cmp_eq, n.lo, literal) else try limbs.compare(&b, .eq, n, .{ .lo = literal, .hi = try b.constU64(@truncate(target.value >> 64)) }, false);
+                    const value = if (names) |e| try e.value(target.value) else target.value;
+                    const literal = try b.constU64(@as(u64, @truncate(value)) & mask);
+                    const match = if (n.hi == ssa.NONE) try b.cmp(.cmp_eq, n.lo, literal) else try limbs.compare(&b, .eq, n, .{ .lo = literal, .hi = try b.constU64(@truncate(value >> 64)) }, false);
                     try b.branch(match, hit, next);
                     if (j + 1 < targets.len) b.switchToBlock(next);
                 }
@@ -351,7 +353,7 @@ pub const Context = struct {
                         break :blk_ptr layout.primitive(.usize);
                     },
                     .adt, .tuple => (try records_api.lookup(c.records, item)).info,
-                    .array => try arrays.shape(c.ts, item),
+                    .array => try arrays.shape(c.ts, c.records, item),
                     else => return error.GapLayoutQuery,
                 };
                 if (l.metadata != .none) return error.UnsizedLayoutQuery;

@@ -298,11 +298,24 @@ pub fn place(c: anytype, mark: usize, at: Expr) void {
 /// a type is needed, outside any table snapshot. It costs a comparison when
 /// the type is known or nothing moved since the last call.
 pub fn known(c: anytype, t: T) anyerror!T {
-    const v = c.table.shallow(t);
+    var v = c.table.shallow(t);
     const k = c.ts.get(v);
-    if (k != .infer or k.infer.kind != .general) return v;
-    try solve(c, false);
-    return c.table.shallow(v);
+    if (k == .infer and k.infer.kind == .general) {
+        try solve(c, false);
+        v = c.table.shallow(v);
+    }
+    // Bound-only projections stay: their item bounds are all that is known.
+    if (comptime @hasField(@TypeOf(c.q.*), "db")) if (c.ts.tag(v) == .alias and c.ts.get(v).alias.kind == .projection) {
+        var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
+        const mark = c.table.owed.items.len;
+        defer if (c.depth != 0) place(c, mark, c.stack[c.depth - 1]);
+        switch ((try s.normalize(&v)).status) {
+            .yes => return c.table.shallow(v),
+            .no, .ambiguous => {},
+            .overflow => return error.MethodPredicateOverflow,
+        }
+    };
+    return v;
 }
 
 // Nothing moves until a goal's only impl fixes the variables in its header.
@@ -339,19 +352,6 @@ fn proveGoal(c: anytype, s: anytype, pred: T) anyerror!solver.Result {
     if (goal.regions != 0 or goal.term.sort != .ty) return first;
     var rhs = try c.table.resolve(goal.term.term());
     const args = try c.table.resolve(goal.args);
-    // A parameter bound can prove the trait without fixing its associated
-    // type. Preserve that projection when there is no concrete normal form.
-    if (!args.isLocal() and c.ts.items(args).len != 0 and c.ts.tag(c.ts.items(args)[0].term()) == .param) {
-        const tr = c.q.parent(goal.def) orelse return error.MissingProjectionParent;
-        if ((try c.q.generics(tr)).count() == c.ts.items(args).len) {
-            const alias = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = goal.def, .args = args } });
-            if (rhs == alias or c.ts.tag(rhs) == .infer) {
-                const bound = try s.prove(try s.traitGoal(tr, args));
-                if (bound.status != .yes) return bound;
-                return if (try eq(&c.table, rhs, alias)) solver.yes else solver.no(pred);
-            }
-        }
-    }
     if (first.status != .no or !c.ts.flags(rhs).has_alias) return first;
     const normalized = try s.normalize(&rhs);
     if (normalized.status == .ambiguous and !rhs.isLocal() and !args.isLocal()) return first;
@@ -633,6 +633,43 @@ pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
     return arguments(c, e, x.args, sig, true, expected);
 }
 
+/// The types that dereferencing a receiver gives, found as they are needed.
+const Chain = struct {
+    items: std.ArrayList(T) = .empty,
+
+    /// Add the type below the last one, or say that nothing is below it.
+    fn grow(chain: *Chain, c: anytype, s: anytype) !bool {
+        const last = chain.items.items[chain.items.items.len - 1];
+        const next = switch (c.ts.get(last)) {
+            .ref => |r| r.ty,
+            .array => |a| try c.ts.make(.{ .slice = .{ .elem = a.elem } }),
+            .adt, .param, .dynamic, .alias => try @import("operator.zig").deref(c, s, last) orelse return false,
+            else => return false,
+        };
+        try chain.items.append(c.a, try known(c, next));
+        return true;
+    }
+
+    /// `self: Pin<&Self>` is a method of the type that the receiver points to,
+    /// and comes before a trait's method for the pointer.
+    fn below(chain: *Chain, c: anytype, s: anytype, e: Expr, name: ids.Symbol, from: usize, target: T, hidden: *bool) !?assoc.Candidate {
+        for (from + 1..64) |i| {
+            if (i == chain.items.items.len and !(chain.grow(c, s) catch |err| switch (err) {
+                // Only a method further down needs to know.
+                error.AmbiguousDerefTarget => return null,
+                else => return err,
+            })) return null;
+            const base = chain.items.items[i];
+            switch (c.ts.get(base)) {
+                .infer, .array, .slice, .alias => return null,
+                else => {},
+            }
+            if (try assoc.probe(c, s, e, name, base, target, .own, hidden)) |found| return found;
+        }
+        return null;
+    }
+};
+
 // Keep the solver and its cache off recursive expression frames.
 fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     const mark = c.table.owed.items.len;
@@ -641,19 +678,12 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     var hidden = false;
     var overloaded = false;
     const start = if (comptime @hasField(@TypeOf(c.*), "changes")) c.changes.items.len else 0;
-    var base = initial;
     var array: ?T = null;
-    for (0..64) |_| {
-        base = try known(c, base);
-        // A reference can expose a projection that was never a call result.
-        // Bound-only projections still participate through their item bounds.
-        if (c.ts.tag(base) == .alias and c.ts.get(base).alias.kind == .projection) {
-            switch ((try s.normalize(&base)).status) {
-                .yes => base = c.table.shallow(base),
-                .no, .ambiguous => {},
-                .overflow => return error.MethodPredicateOverflow,
-            }
-        }
+    var chain: Chain = .{};
+    defer chain.items.deinit(c.a);
+    try chain.items.append(c.a, try known(c, initial));
+    for (0..64) |depth| {
+        const base = chain.items.items[depth];
         const kind = c.ts.get(base);
         if (kind == .infer and kind.infer.kind == .general) return error.InferredMethodReceiver;
         const Step = enum { value, shared, mutable, const_ptr };
@@ -667,7 +697,9 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
                 else
                     continue,
             };
-            const cand = try assoc.probe(c, &s, e, x.name, if (step == .const_ptr) target else base, target, &hidden) orelse continue;
+            var found = try assoc.probe(c, &s, e, x.name, if (step == .const_ptr) target else base, target, .all, &hidden);
+            if (kind == .adt and (found == null or found.?.is_trait)) found = try chain.below(c, &s, e, x.name, depth, target, &hidden) orelse found;
+            const cand = found orelse continue;
             if (overloaded and (step == .mutable or (step == .value and kind == .ref and kind.ref.mutability == .mut))) try @import("operator.zig").makeMutable(c, x.receiver, initial, start);
             const m = try assoc.attempt(c, &s, e, target, cand, true, true) orelse return error.MethodProbeChanged;
             if (x.args_generic) |syntax| try assoc.explicit(c, e, cand.item, m.args, syntax);
@@ -686,22 +718,15 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
             c.resolution[@backingInt(e)] = .{ .item = .{ .def = cand.item, .args = m.args } };
             return m.sig;
         }
+        if (chain.items.items.len == depth + 1 and !try chain.grow(c, &s)) break;
+        const next = chain.items.items[depth + 1];
         switch (kind) {
-            .ref => |r| {
-                base = c.table.shallow(r.ty);
-                try c.adjust(x.receiver, .{ .deref = null }, base);
-            },
-            .array => |a| {
-                array = base;
-                base = try c.ts.make(.{ .slice = .{ .elem = a.elem } });
-            },
-            .adt, .param, .dynamic => {
-                base = try @import("operator.zig").deref(c, &s, base) orelse break;
-                try c.adjust(x.receiver, .{ .deref = .not }, base);
+            .ref => try c.adjust(x.receiver, .{ .deref = null }, next),
+            .array => array = base,
+            else => {
+                try c.adjust(x.receiver, .{ .deref = .not }, next);
                 overloaded = true;
             },
-            .alias => return error.UnnormalizedReceiver,
-            else => break,
         }
     } else return error.MethodDerefDepth;
     if (hidden) return error.PrivateMethod;

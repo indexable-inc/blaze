@@ -455,6 +455,12 @@ pub fn Solver(comptime Q: type) type {
             if (p.term.sort != .ty or !(flags.has_param or flags.has_alias or flags.has_placeholder)) return null;
             const bound = try bounds.search(s, try s.traitGoal(tr, trait_args), ts.items(trait_args)[0].term()) orelse return null;
             if (bound.status != .yes) return bound;
+            return try s.itself(g);
+        }
+        /// Proves a projection whose value is only its own alias.
+        pub fn itself(s: *Self, g: Term) anyerror!Result {
+            const ts = s.ts;
+            const p = ts.get(g).is_projection;
             const alias = try s.table.resolve(try ts.make(.{ .alias = .{ .kind = .projection, .def = p.def, .args = p.args } }));
             var expected = p.term.term();
             const answer = try s.normalize(&expected);
@@ -570,8 +576,11 @@ pub fn Solver(comptime Q: type) type {
             return if ((status == .yes) == (p.polarity == .positive)) yes else no(g);
         }
         fn openSelf(ts: ty.Types, t: Term) bool {
-            return switch (ts.tag(t)) {
-                .infer, .alias => true,
+            return switch (ts.get(t)) {
+                .infer => true,
+                // The goal's aliases are rewritten by now, so a projection
+                // without variables is one that nothing here defines.
+                .alias => |x| x.kind == .opaque_ or ts.flags(t).has_infer,
                 else => false,
             };
         }

@@ -11,12 +11,14 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const C = lower.Context;
 const V = ssa.ValueId;
 
-/// The layout cache accepts implicit discriminants. An enum whose only data is
+/// An enum whose only data is
 /// one scalar in one variant travels in registers; any other lives in memory.
 pub const Enum = struct {
     count: u32,
     /// Field types of each variant, erased, in declaration order.
     variants: []const []const ty.Ty = &.{},
+    /// Declared values, or empty when each variant's value is its index.
+    values: []const i128 = &.{},
     /// The variant with data, when the enum travels in registers.
     payload: ?u32 = null,
     elem_width: u8 = 0,
@@ -28,17 +30,20 @@ pub const Enum = struct {
         const a = ts.get(t).adt;
         const adt = try cache.items.adt(a.def);
         if (adt.kind != .enum_ or adt.variants.len > std.math.maxInt(u32)) return error.GapEnum;
+        var explicit = false;
         const variants = try cache.arena.alloc([]const ty.Ty, adt.variants.len);
         for (adt.variants, variants) |variant, *types| {
-            if (variant.discriminant == .explicit) return error.GapExplicitDiscriminant;
+            if (variant.discriminant == .explicit) explicit = true;
             const elems = try cache.arena.alloc(ty.Ty, variant.fields.len);
             for (variant.fields, elems) |id, *out| out.* = try @import("../types/fold.zig").erase(ts, try cache.fieldType(id, a.args));
             types.* = elems;
         }
         var result: Enum = .{ .count = @intCast(variants.len), .variants = variants, .info = try cache.get(t) };
+        if (explicit) result.values = try cache.discriminants(adt);
         switch (result.info.tag) {
             .direct => |width| if (width > 8) return error.GapEnumTag,
-            .niche => |n| if (n.width > 8) return error.GapEnumNiche,
+            // An explicit value beside fields needs a fixed representation, which has no niche.
+            .niche => |n| if (n.width > 8 or explicit) return error.GapEnumNiche,
             .single, .none => {},
         }
         for (variants, 0..) |types, i| {
@@ -83,6 +88,16 @@ pub const Enum = struct {
     fn offset(e: Enum, variant: u32, index: u32) u64 {
         return e.info.variants[variant].offsets[index];
     }
+    /// The declared value of a variant, as a sign-extended bit pattern.
+    pub fn value(e: Enum, index: u128) !u128 {
+        if (index >= e.count) return error.InvalidVariant;
+        return if (e.values.len == 0) index else @bitCast(e.values[@intCast(index)]);
+    }
+    /// Whether the tag's bytes sign-extend to the declared values.
+    fn signed(e: Enum) bool {
+        for (e.values) |v| if (v < 0) return true;
+        return false;
+    }
     /// The tag's bytes. An enum with one possible variant has none.
     fn tagHome(e: Enum, base: V) places.Home {
         return .{ .base = base, .offset = if (e.info.tag == .niche) @intCast(e.info.tag.niche.offset) else 0, .size = e.tagWidth() };
@@ -104,7 +119,7 @@ pub const Enum = struct {
     fn encoded(e: Enum, index: u32) !?u64 {
         if (index >= e.count) return error.InvalidVariant;
         return switch (e.info.tag) {
-            .direct => index,
+            .direct => |w| @truncate(try e.value(index) & layout.mask(w)),
             .none, .single => null,
             .niche => |n| if (index == n.payload) null else @truncate((n.value +% (index - n.first)) & layout.mask(n.width)),
         };
@@ -122,6 +137,21 @@ pub const Enum = struct {
 
 pub fn get(table: ?*const records.Table, t: ty.Ty) !Enum {
     return (try records.lookup(table, t)).enumeration orelse error.ExpectedEnum;
+}
+/// The place whose discriminant a switch over variants compares.
+pub fn subject(body: *const g.Body, block: g.BlockInfo, tag: g.Operand) !g.Place {
+    const p = switch (tag) {
+        .copy, .move => |p| p,
+        .constant => return error.InvalidVariantSwitch,
+    };
+    const stmts = try lower.range(g.Statement, body.statements, block.statements);
+    var i = stmts.len;
+    while (i != 0) {
+        i -= 1;
+        if (stmts[i] == .assign and std.meta.eql(stmts[i].assign.place, p))
+            return if (stmts[i].assign.value == .discriminant) stmts[i].assign.value.discriminant else error.InvalidVariantSwitch;
+    }
+    return error.InvalidVariantSwitch;
 }
 pub fn load(c: *C, e: Enum, base: V) !values.Pair {
     if (e.info.size == 0) return .{ .lo = try c.b.constU64(0), .hi = ssa.NONE };
@@ -175,14 +205,14 @@ pub fn discriminant(c: *C, p: g.Place) !V {
     const e = try get(c.records, s.t);
     const b = c.b;
     switch (e.info.tag) {
-        .none => return b.constU64(0),
-        .single => |only| return b.constU64(only),
+        .none => return b.constU64(if (e.count == 0) 0 else @truncate(try e.value(0))),
+        .single => |only| return b.constU64(@truncate(try e.value(only))),
         else => {},
     }
     const raw = if (e.memory or s.projected()) try e.tagHome(try s.address(c)).load(b) else try c.read(s.id);
     switch (e.info.tag) {
         .none, .single => unreachable,
-        .direct => return raw,
+        .direct => |w| return if (e.signed()) (lower.Integer{ .bits = @intCast(@as(u16, w) * 8), .signed = true }).extend(b, raw) else raw,
         .niche => |n| {
             const delta = try b.bitAnd(try b.sub(raw, try b.constU64(@truncate(n.value))), try b.constU64(@truncate(layout.mask(n.width))));
             const other = try b.cmp(.cmp_ule, delta, try b.constU64(n.last - n.first));
@@ -206,12 +236,16 @@ pub fn evalAggregate(frame: *eval.Frame, dest: eval.Slot, e: Enum, ag: @FieldTyp
 pub fn evalDiscriminant(frame: *eval.Frame, s: eval.Slot) !u128 {
     const e = try get(frame.table, s.t);
     switch (e.info.tag) {
-        .none => return 0,
-        .single => |only| return only,
+        .none => return if (e.count == 0) 0 else e.value(0),
+        .single => |only| return e.value(only),
         .direct => |width| {
             const v = try frame.mem.read(s.address, width, width);
-            if (v >= e.count) return error.InvalidDiscriminant;
-            return v;
+            if (e.values.len == 0) return if (v < e.count) v else error.InvalidDiscriminant;
+            for (e.values) |declared| {
+                const bits: u128 = @bitCast(declared);
+                if (bits & layout.mask(width) == v) return bits;
+            }
+            return error.InvalidDiscriminant;
         },
         .niche => |n| {
             const bits = frame.mem.read(try frame.mem.offset(s.address, @intCast(n.offset)), n.width, n.width) catch |err| {
