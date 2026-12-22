@@ -73,9 +73,9 @@ pub const Keys = struct {
             .mark = mark,
             .path = try k.path(a, d),
             .reason = try a.dupe(u8, reason),
-            .file = x.path,
+            .file = try a.dupe(u8, x.path),
             .line = x.line,
-            .detail = x.text[0..@min(x.text.len, 120)],
+            .detail = try a.dupe(u8, x.text[0..@min(x.text.len, 120)]),
         };
     }
 
