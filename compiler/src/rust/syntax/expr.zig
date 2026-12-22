@@ -66,6 +66,7 @@ fn parse(p: *P, r: bool, m: u8, stmt: bool) E!I {
         }
     }
 }
+// `.` is absent: after `return` and `break` it is a postfix, except in the blaze edition.
 pub fn starts(p: *P, r: bool) bool {
     return switch (p.tag()) {
         .l_brace => !r,
@@ -128,13 +129,14 @@ fn prefix(p: *P, r: bool) E!I {
         const name = try p.name();
         return p.add(at, .{ .expr_builtin = .{ .name = name, .args = try p.group() } });
     }
-    const path = try paths.path(p, .expr);
-    if (p.tag() == .bang) {
+    const omitted = p.tag() == .dot;
+    const path = if (omitted) try paths.omitted(p) else try paths.path(p, .expr);
+    if (p.tag() == .bang and !omitted) {
         _ = p.bump();
         const open = p.at();
         return p.add(at, .{ .expr_macro = .{ .path = path, .open = open, .args = try p.group() } });
     }
-    if (!r and p.tag() == .l_brace) return record(p, at, path);
+    if (p.tag() == .l_brace and (!r or (omitted and p.tree.as(.path, path).segments.len == 0))) return record(p, at, path);
     return p.add(at, .{ .expr_path = .{ .path = path } });
 }
 fn postfix(p: *P, at: t.Token, base: I) E!I {

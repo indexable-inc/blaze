@@ -191,6 +191,8 @@ const Walk = struct {
         defer w.at = prev;
         w.at.node = n;
         const p = t.as(.path, n);
+        // Only the body check knows the type that `.name` belongs to.
+        if (p.global == .expected) return;
         const segments = t.list(p.segments);
         if (segments.len == 0) return w.c.fault(w.at, .syntax, "empty path");
         var first: ?Res = null;
