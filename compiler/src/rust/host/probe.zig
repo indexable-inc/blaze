@@ -35,25 +35,38 @@ const Options = struct {
     name: S = "probe",
     edition: ids.Edition = .rust2015,
     library: bool = false,
-    stdin: bool = false,
+    input: ?S = null,
+    flags: std.ArrayList(S) = .empty,
 };
 
-fn parse(args: []const S, ctx: Context) !Options {
+fn allowedOutput(base: S, path: S) bool {
+    if (base.len == 0 or !std.mem.startsWith(u8, path, base)) return false;
+    if (path.len == base.len) return true;
+    if (!std.fs.path.isSep(path[base.len])) return false;
+    var parts = std.mem.splitAny(u8, path[base.len + 1 ..], "/\\");
+    while (parts.next()) |part| {
+        if (part.len == 0 or eql(part, ".") or eql(part, "..") or std.mem.findAny(u8, part, ":\x00") != null) return false;
+    }
+    return true;
+}
+
+fn parse(a: A, args: []const S, ctx: Context) !Options {
     var opts: Options = .{};
-    const Key = enum { @"crate-type", @"crate-name", edition, target, @"out-dir", emit };
+    const Key = enum { @"crate-type", @"crate-name", edition, target, @"out-dir", emit, cfg, @"cap-lints" };
     var seen: std.EnumSet(Key) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (eql(arg, "-")) {
-            if (opts.stdin) return error.MultipleProbeInputs;
-            opts.stdin = true;
+        if (eql(arg, "-") or (arg.len != 0 and arg[0] != '-')) {
+            if (opts.input != null) return error.MultipleProbeInputs;
+            if (std.mem.findScalar(u8, arg, 0) != null or arg[0] == '@') return error.UnsupportedProbeArgument;
+            opts.input = arg;
             continue;
         }
         if (!std.mem.startsWith(u8, arg, "--")) return error.UnsupportedProbeArgument;
         const end = std.mem.findScalar(u8, arg, '=') orelse arg.len;
         const key = std.meta.stringToEnum(Key, arg[2..end]) orelse return error.UnsupportedProbeArgument;
-        if (seen.contains(key)) return error.RepeatedProbeOption;
+        if (key != .cfg and seen.contains(key)) return error.RepeatedProbeOption;
         seen.insert(key);
         const value = if (end < arg.len) arg[end + 1 ..] else blk: {
             i += 1;
@@ -79,14 +92,22 @@ fn parse(args: []const S, ctx: Context) !Options {
                 if (!eql(value, ctx.target)) return error.UndeclaredProbeTarget;
             },
             .@"out-dir" => {
-                if (!eql(value, ctx.out_dir)) return error.UndeclaredProbeOutput;
+                if (!allowedOutput(ctx.out_dir, value)) return error.UndeclaredProbeOutput;
             },
             .emit => {
-                if (!eql(value, "llvm-ir") and !eql(value, "metadata")) return error.UnsupportedProbeEmission;
+                if (!eql(value, "llvm-ir") and !eql(value, "metadata") and !eql(value, "dep-info,metadata")) return error.UnsupportedProbeEmission;
+            },
+            .@"cap-lints" => {
+                if (!eql(value, "allow")) return error.UnsupportedProbeLintLevel;
+            },
+            .cfg => {
+                if (value.len == 0 or std.ascii.isDigit(value[0]) or eql(value, "_")) return error.UnsupportedProbeCfg;
+                for (value) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.UnsupportedProbeCfg;
+                try opts.flags.append(a, value);
             },
         }
     }
-    if (!opts.stdin) return error.MissingProbeInput;
+    if (opts.input == null) return error.MissingProbeInput;
     if (!opts.library) return error.UnsupportedProbeCrateType;
     return opts;
 }
@@ -108,21 +129,23 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
         if (context.host.len == 0) return error.MissingProbeHost;
         return .{ .stdout = try std.fmt.allocPrint(a, version ++ "binary: rustc\ncommit-hash: " ++ commit ++ "\ncommit-date: " ++ date ++ "\nhost: {s}\nrelease: " ++ release ++ "\n", .{context.host}) };
     }
-    const opts = try parse(args, context);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const mem = arena.allocator();
+    const opts = try parse(mem, args, context);
+    var cfg = context.cfg;
+    if (opts.flags.items.len != 0) cfg.flags = try std.mem.concat(mem, S, &.{ cfg.flags, opts.flags.items });
     var session = try Session.init(mem, context.libraries);
     const id = std.math.cast(u32, context.libraries.len) orelse return error.TooManyProbeLibraries;
     const root = try session.add(.{
         .symbols = session.symbols,
         .id = @fromBackingInt(id),
         .name = opts.name,
-        .file = "-",
+        .file = opts.input.?,
         .read = context.read,
         .edition = opts.edition,
         .libraries = context.libraries,
-        .cfg = context.cfg,
+        .cfg = cfg,
     });
     for (root.faults()) |fault| if (fault.code == .gap) return error.GapProbeNames;
     if (root.faults().len != 0) return .{ .rejected = @tagName(root.faults()[0].code) };
@@ -187,4 +210,28 @@ test "rust.host compiler probe reports pinned identity and checks stdin through 
     try t.expectError(error.UndeclaredProbeOutput, run(a, &.{ "--out-dir", "/other" }, ctx));
     try t.expectError(error.UnsupportedProbeArgument, run(a, &.{"--version=other"}, ctx));
     try t.expectError(error.InvalidProbeEdition, run(a, &.{"--edition=2050"}, ctx));
+}
+
+test "rust.host 3361 status probes select declared files and cfg branches" {
+    const t = std.testing;
+    const Fixture = struct {
+        fn read(_: A, path: S) !S {
+            if (!eql(path, "src/check.rs")) return error.UndeclaredProbePath;
+            return
+            \\#[cfg(all(fixture, target_fact))] pub fn selected(x: u8) -> u8 { x }
+            \\#[cfg(not(all(fixture, target_fact)))] pub fn disabled() -> bool { 0u8 }
+            ;
+        }
+    };
+    const ctx = Context{ .host = "host", .target = "target", .out_dir = "/out", .read = Fixture.read, .cfg = .{ .flags = &.{"target_fact"} } };
+    const cases = [_]struct { S, bool }{
+        .{ "--cfg=fixture", true },
+        .{ "--cfg=unrelated", false },
+    };
+    for (cases) |case| {
+        const args: []const S = &.{ case[0], "--edition=2021", "--crate-name=check", "--crate-type=lib", "--cap-lints=allow", "--emit=dep-info,metadata", "--out-dir", "/out/probe", "src/check.rs", "--target", "target" };
+        try t.expectEqual(case[1], (try run(t.allocator, args, ctx)) == .stdout);
+    }
+    try t.expectError(error.UndeclaredProbePath, run(t.allocator, &.{ "--crate-type=lib", "src/else.rs" }, ctx));
+    try t.expectError(error.UndeclaredProbeOutput, run(t.allocator, &.{"--out-dir=/out/../escaped"}, ctx));
 }
