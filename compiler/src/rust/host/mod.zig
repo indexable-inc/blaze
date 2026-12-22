@@ -155,7 +155,7 @@ pub fn Confined(comptime worker: S) type {
 }
 
 test "rust.host runner requires explicit grants" {
-    const runner = @import("../mono/runner.zig").Runner{ .confined = &Confined("/worker").run };
+    const runner = @import("../mono/native.zig").Runner{ .confined = &Confined("/worker").run };
     try std.testing.expectError(error.ExpectedHostImageSourceAndOutput, runner.run(std.testing.allocator, std.testing.io, &.{}));
 }
 
