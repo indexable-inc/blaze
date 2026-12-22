@@ -36,6 +36,7 @@ pub const all = blk: {
         "anstyle",
         "arrayvec",
         "async_executor",
+        "async_mix",
         "base64",
         "base64ct",
         "bit_set",
@@ -46,6 +47,7 @@ pub const all = blk: {
         "bumpalo",
         "byteorder",
         "bytes",
+        "chrono",
         "clap_lex",
         "compact_str",
         "const_oid",
@@ -54,7 +56,9 @@ pub const all = blk: {
         "crc32fast",
         "crossbeam_channel",
         "csv",
+        "curves",
         "data_encoding",
+        "derives",
         "either",
         "equivalent",
         "fallible_iterator",
@@ -127,6 +131,7 @@ pub const all = blk: {
         "smallvec",
         "smol_str",
         "std_files",
+        "std_pointers",
         "std_sockets",
         "std_threads",
         "strsim",
@@ -457,4 +462,28 @@ test "rust.ladder joined programs are modules, and what one needs the package ne
     try std.testing.expect(std.mem.endsWith(u8, text.main, "mod program_x;\nmod program_y;\nfn main() -> std::process::ExitCode {\n    match std::env::var(\"BLAZE_PROGRAM\").unwrap().as_str() {\n        \"x\" => program_x::start(),\n        \"y\" => program_y::start(),\n        name => panic!(\"no program {name}\"),\n    }\n}\n"));
     try std.testing.expect(std.mem.startsWith(u8, text.modules[0], "//! a = \"=1.0.0\"\n//! b = \"=2.0.0\"\nfn main() {}\n//! c\npub fn start"));
     try std.testing.expect(std.mem.indexOf(u8, text.modules[1], "from(run() as u8)") != null);
+}
+
+test "rust.ladder programs that share a crate share its version, or one build cannot hold them" {
+    var versions: std.array_hash_map.String(Program) = .empty;
+    defer versions.deinit(std.testing.allocator);
+    for (all) |p| {
+        var lines = dependencies(p);
+        while (lines.next()) |line| {
+            const name = line[0 .. std.mem.indexOf(u8, line, " = ") orelse return error.InvalidDependency];
+            const slot = try versions.getOrPut(std.testing.allocator, name);
+            if (!slot.found_existing) slot.value_ptr.* = p;
+            var other = dependencies(slot.value_ptr.*);
+            const first = while (other.next()) |l| {
+                if (std.mem.startsWith(u8, l, name) and std.mem.startsWith(u8, l[name.len..], " = ")) break l;
+            } else unreachable;
+            errdefer std.debug.print("{s} and {s} name two versions of {s}\n", .{ slot.value_ptr.name, p.name, name });
+            try std.testing.expectEqualStrings(exact(first), exact(line));
+        }
+    }
+}
+
+fn exact(line: S) S {
+    const at = std.mem.indexOf(u8, line, "\"=") orelse return line;
+    return line[at + 2 .. std.mem.indexOfScalarPos(u8, line, at + 2, '"') orelse line.len];
 }

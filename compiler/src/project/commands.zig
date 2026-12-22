@@ -65,6 +65,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
     const dir = if (file != null) std.fs.path.dirname(real).? else real;
     var cache = try project.registry(a, io);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
+    errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
     const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple() };
     var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
     defer if (scripts) |*s| s.close();
