@@ -1588,6 +1588,33 @@ test "rust.flow a projection that method lookup leaves as it is owes nothing" {
     });
 }
 
+test "rust.flow an object at the end of a struct behind a pointer coerces to a shorter bound" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,'b>(x:&'a mut W<dyn T+'b>)->&'a mut W<dyn T+'a>{x} trait T{} struct W<X:?S>(u8,X);", 0 },
+        .{ "fn f<'a,'b>(x:&'a mut V<W<dyn T+'b>>)->&'a mut V<W<dyn T+'a>>{x} trait T{} struct W<X:?S>(u8,X); struct V<X:?S>(u8,X);", 0 },
+        .{ "fn f<'a>(x:&'a mut W<dyn T+'a>)->&'a mut W<dyn T+'static>{x} trait T{} struct W<X:?S>(u8,X);", 1 },
+        .{ "fn f<'a,'b>(x:&'a mut W<dyn T+'b>)->&'a mut W<dyn T+'a>{x} trait T{} struct W<X:?S>(*mut X,X);", 1 },
+        .{ "fn f<'a,'b>(x:&'a mut W<dyn T+'b>)->&'a mut W<dyn T+'a>{x} trait T{} struct W<X:?S>(u8,*const X);", 1 },
+    });
+}
+
+test "rust.flow the temporaries of a let with an else end with it" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(x:&mut(u8,u8))->u8{let O::Y(a)=h(&G(&mut x.0)) else {return 1}; let y=&mut *x; y.1} enum O<T>{Y(T),N} struct G<'a>(&'a mut u8); impl D for G<'_>{fn release(&mut self){}} fn h(_:&G)->O<u8>{O::N}", 0 },
+        .{ "fn f(x:&mut(u8,u8))->u8{let O::Y(a)=h(&G(&mut x.0)) else {let y=&mut *x; return y.1}; 1} enum O<T>{Y(T),N} struct G<'a>(&'a mut u8); impl D for G<'_>{fn release(&mut self){}} fn h(_:&G)->O<u8>{O::N}", 0 },
+        .{ "fn f(x:&mut(u8,u8))->u8{let O::Y(a)=h(&G(&mut x.0)) else {return 1}; *a} enum O<T>{Y(T),N} struct G<'a>(&'a mut u8); impl D for G<'_>{fn release(&mut self){}} fn h<'a>(_:&'a G)->O<&'a u8>{O::N}", 716 },
+        .{ "fn f(x:u8)->u8{let O::Y(a)=&O::Y(G(x)) else {return 1}; a.0} enum O<T>{Y(T),N} struct G(u8); impl D for G{fn release(&mut self){}}", 0 },
+    });
+}
+
+test "rust.flow the end of a struct looks at no more of an opaque field than its bound says" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(){let w; let x=1u8; w=W{p:m(&x)};} trait T{} impl T for u8{} type P<'a>=impl T+'static; #[define_opaque(P)] fn m<'a>(x:&'a u8)->P<'a>{1u8} struct W<'a>{p:P<'a>}", 0 },
+        .{ "fn f(){let w; let x=1u8; w=W{p:m(&x)};} trait T{} impl T for u8{} type P<'a>=impl T; #[define_opaque(P)] fn m<'a>(x:&'a u8)->P<'a>{1u8} struct W<'a>{p:P<'a>}", 597 },
+        .{ "fn f(){let w; let x=1u8; w=W{p:m(&x)};} trait T{} impl T for u8{} type P<'a>=impl T+'a; #[define_opaque(P)] fn m<'a>(x:&'a u8)->P<'a>{1u8} struct W<'a>{p:P<'a>}", 597 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
