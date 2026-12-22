@@ -443,7 +443,7 @@ pub const Context = struct {
                         try places.thinWith(c.ts, item, c.records);
                         break :blk_ptr layout.primitive(.usize);
                     },
-                    .adt, .closure, .coroutine, .tuple => (try records_api.lookup(c.records, item)).info,
+                    .adt, .closure, .coroutine, .coroutine_closure, .tuple => (try records_api.lookup(c.records, item)).info,
                     .array => try arrays.shape(c.ts, c.records, item),
                     else => return error.GapLayoutQuery,
                 };

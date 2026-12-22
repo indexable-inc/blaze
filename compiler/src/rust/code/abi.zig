@@ -151,7 +151,7 @@ pub fn carrier(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty, c: bo
     }
     switch (ts.tag(at)) {
         .prim, .ref, .ptr, .fn_ptr => {},
-        .adt, .closure, .coroutine, .tuple => if (c or try values.inMemory(ts, records, at)) return t,
+        .adt, .closure, .coroutine, .coroutine_closure, .tuple => if (c or try values.inMemory(ts, records, at)) return t,
         else => return t,
     }
     if (c) {
@@ -203,7 +203,7 @@ pub fn words(ts: ty.Types, whole: ty.Ty, c: bool, records: ?*const records_api.T
     if (try empty(ts, records, t)) return 0;
     switch (ts.tag(t)) {
         .array, .tuple => return error.GapCAggregate,
-        .adt, .closure, .coroutine => {
+        .adt, .closure, .coroutine, .coroutine_closure => {
             const rec = try records_api.lookup(records, t);
             if (rec.enumeration) |e| return if (rec.number() != null or e.memory) 1 else error.GapCEnum;
             // One field that is all of it is passed as the field, whatever the attribute.
