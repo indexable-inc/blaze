@@ -253,6 +253,7 @@ const Run = struct {
             cache.add(&h, p.file);
             for ([_]u64{ p.start, p.end, p.line, p.column }) |n| cache.add(&h, std.mem.asBytes(&n));
             cache.add(&h, p.text orelse "");
+            cache.add(&h, std.mem.asBytes(&p.context));
         }
         w.key = cache.finish(&h);
     }
@@ -407,7 +408,8 @@ const Run = struct {
             }
             end = @min(end, spot.bytes.len);
             cursor.move(spot.bytes, spot.offset);
-            loc.* = .{ .file = spot.file, .local = spot.file, .start = spot.offset, .end = end, .line = cursor.line, .column = cursor.column, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(own))), .text = spot.bytes[spot.offset..end] };
+            const context: u32 = if (own <= host.server.mixed_context) @intCast(own) else if (o.context == .root) 0 else try std.math.add(u32, host.server.mixed_context, @backingInt(o.context));
+            loc.* = .{ .context = context, .file = spot.file, .local = spot.file, .start = spot.offset, .end = end, .line = cursor.line, .column = cursor.column, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(own))), .text = spot.bytes[spot.offset..end] };
         }
         return list;
     }
@@ -542,8 +544,8 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
     try Dir.cwd().writeFile(t.io, .{ .sub_path = try join(a, &.{ dir, "Cargo.toml" }), .data = "[package]\n" });
     try Dir.cwd().writeFile(t.io, .{ .sub_path = try join(a, &.{ dir, "notes" }), .data = "Noted" });
     var m: Macros = .{ .io = t.io, .home = home, .worker = try join(a, &.{ root, "worker" }), .library = try join(a, &.{ root, "macros.dylib" }), .tools = "", .records = records, .program = Fixture.program, .ids = &.{ @splat(1), null } };
-    const calls = "#[derive(m::Show)] struct A { #[show] a: u8 }\nm::same!{ #[derive(m::Show)] pub struct B; }\n m::placed!{ x } m::reads!{}\n#[derive(m::Show)] enum E {}\n#[m::beside(Extra)] #[derive(m::Show)] struct F; impl F { #[m::beside()] fn f(&self) {} }";
-    const made = [_]S{ "AShown", "B", "BShown", "Line3Column14", "Noted", "Extra", "FShown" };
+    const calls = "#[derive(m::Show)] struct A { #[show] a: u8 }\nm::same!{ #[derive(m::Show)] pub struct B; }\n m::placed!{ x } m::reads!{}\n#[derive(m::Show)] enum E {}\n#[m::beside(Extra)] #[derive(m::Show)] struct F; impl F { #[m::beside()] fn f(&self) {} }\nm::joined!{ x + yz }";
+    const made = [_]S{ "AShown", "B", "BShown", "Line3Column14", "Noted", "Extra", "FShown", "Line6Column13To19" };
     // One crash does not take the calls beside it along.
     try Fixture.check(a, &m, dir, calls ++ " m::crash!{}", &made, &.{ "crash: Host", "Show panicked: only structs" });
     // No worker: every answer is a stored one. A moved call keeps its answer unless it asked for its place.

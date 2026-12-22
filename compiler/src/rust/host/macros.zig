@@ -214,6 +214,7 @@ pub const Script = struct {
             var mixed = locations.items[1];
             mixed.source = mixed_site;
             try locations.append(a, mixed);
+            for (locations.items, 1..) |*global, context| global.context = @intCast(context);
             for (spans, first..) |*span, i| {
                 const word = starts[i] + try self.width(@intCast(i));
                 const own: b.Span = @fromBackingInt(@as(u32, @intCast(locations.items.len + 1)));
@@ -268,7 +269,7 @@ fn locate(file: S, text: S, start: usize, end: usize, own: b.Span) host.server.L
     const line = if (std.mem.findScalarLast(u8, text[0..start], '\n')) |at| at + 1 else 0;
     var column: u64 = 1;
     for (text[line..start]) |ch| column += @intFromBool(ch & 0xc0 != 0x80);
-    return .{ .file = file, .local = file, .start = start, .end = end, .line = 1 + std.mem.countScalar(u8, text[0..start], '\n'), .column = column, .parent = null, .source = own, .text = if (start == end) null else text[start..end] };
+    return .{ .context = 0, .file = file, .local = file, .start = start, .end = end, .line = 1 + std.mem.countScalar(u8, text[0..start], '\n'), .column = column, .parent = null, .source = own, .text = if (start == end) null else text[start..end] };
 }
 
 /// The expansion as text that means the same where the call stood.
