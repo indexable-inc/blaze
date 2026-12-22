@@ -205,6 +205,7 @@ comptime {
     _ = @import("rust/names/builtin/derive.zig");
     _ = @import("rust/names/builtin/extra.zig");
     _ = @import("rust/names/builtin/generics.zig");
+    _ = @import("rust/names/builtin/harness.zig");
     _ = @import("rust/names/builtin/input.zig");
     _ = @import("rust/names/builtin/scope.zig");
     _ = @import("rust/names/builtin/special.zig");
