@@ -271,7 +271,7 @@ test "rust.mono an image of the dependencies answers as they do" {
             return true;
         }
     };
-    for ([_]S{ "core", "app/src", "src/inner-1.0.0/src", "home" }) |dir| try tmp.dir.createDirPath(t.io, dir);
+    for ([_]S{ "core", "app/src", "src/inner-1.0.0/src", "home", "both" }) |dir| try tmp.dir.createDirPath(t.io, dir);
     const a = arena.allocator();
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/inner-1.0.0/Cargo.toml", .data = "[package]\nname='inner'\nversion='1.0.0'\nedition='2021'\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "core/lib.rs", .data = core });
@@ -330,5 +330,25 @@ test "rust.mono an image of the dependencies answers as they do" {
         errdefer std.debug.print("step {d}\n", .{n});
         try t.expectEqualStrings(said[0], said[1]);
         try t.expect(std.mem.find(u8, said[0], "inner") != null);
+    }
+    // One process saves what is below each of two packages, and the next one maps both.
+    for ([_]bool{ false, true }) |mapped| {
+        var held = std.heap.ArenaAllocator.init(t.allocator);
+        defer held.deinit();
+        const mem = held.allocator();
+        const dir = try std.fs.path.join(mem, &.{ root, "core" });
+        const place: Place = try .of(mem, t.io, try std.fs.path.join(mem, &.{ root, "both" }), dir, .{}, "");
+        var l: Library = try .on(mem, mem, place, Maker{ .dir = dir }, 2);
+        defer l.close();
+        for ([_]S{ "outer", "outer-2" }) |version| {
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = try std.mem.concat(mem, u8, &.{ "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nouter={path='../src/", version, "'}\n" }) });
+            var cache: graph.Cache = .{ .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ root, "src" }), .index_dir = root };
+            var p = try project.Package.open(mem, &l, &cache, null, .{ .dir = try std.fs.path.join(mem, &.{ root, "app" }), .goal = .targets, .backing = t.allocator, .pool = pool, .kept = .{ .library = &l, .published = cache.src_dir } });
+            defer p.release();
+            try t.expectEqual(mapped, l.dependencies.?.image != null);
+            const size = try l.keep(t.allocator);
+            try t.expectEqual(mapped, size == null);
+            l.leave();
+        }
     }
 }
