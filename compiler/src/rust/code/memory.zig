@@ -31,7 +31,9 @@ const Allocation = struct {
     start: usize,
     size: usize,
     alignment: u32,
-    live: bool = true,
+    /// The top before this one.
+    below: u32,
+    state: enum { live, resting, dead } = .live,
     frozen: bool = false,
     /// A static that is still being evaluated. It has an address and no value.
     pending: bool = false,
@@ -55,6 +57,8 @@ pub const Memory = struct {
     allocations: std.ArrayList(Allocation) = .empty,
     bytes: std.ArrayList(u8) = .empty,
     tags: std.ArrayList(u32) = .empty,
+    /// The last allocation whose bytes are kept, or zero.
+    top: u32 = 0,
 
     pub fn deinit(self: *Memory, a: A) void {
         self.allocations.deinit(a);
@@ -76,28 +80,52 @@ pub const Memory = struct {
             .start = self.bytes.items.len,
             .size = len,
             .alignment = alignment,
+            .below = self.top,
         });
+        self.top = @intCast(self.allocations.items.len);
         _ = self.bytes.addManyAsSliceAssumeCapacity(len);
         @memset(self.tags.addManyAsSliceAssumeCapacity(len), uninitialized);
-        return .{ .id = @intCast(self.allocations.items.len) };
+        return .{ .id = self.top };
     }
 
     fn allocation(self: *const Memory, p: Pointer) Error!Allocation {
         if (p.id == 0 or p.id > self.allocations.items.len) return error.UnknownAllocation;
         const info = self.allocations.items[p.id - 1];
-        if (!info.live) return error.DanglingPointer;
+        if (info.state != .live) return error.DanglingPointer;
         return info;
     }
 
     pub fn free(self: *Memory, p: Pointer) Error!void {
+        try self.rest(p);
+        self.release(p);
+    }
+
+    /// Ends the lifetime and keeps the place for `wake`. Only for one that no pointer was taken to:
+    /// a saved pointer would come alive again.
+    pub fn rest(self: *Memory, p: Pointer) Error!void {
         const info = try self.allocation(p);
         if (p.offset != 0) return error.NotAllocationBase;
         if (info.frozen) return error.ReadOnly;
-        self.allocations.items[p.id - 1].live = false;
-        // Reuse stack storage, never identities. A saved pointer must stay dead.
-        if (info.start + info.size == self.bytes.items.len) {
-            self.bytes.items.len = info.start;
-            self.tags.items.len = info.start;
+        self.allocations.items[p.id - 1].state = .resting;
+    }
+
+    /// Begins another lifetime, without a value.
+    pub fn wake(self: *Memory, p: Pointer) void {
+        const info = &self.allocations.items[p.id - 1];
+        std.debug.assert(info.state == .resting);
+        info.state = .live;
+        @memset(self.tags.items[info.start..][0..info.size], uninitialized);
+    }
+
+    /// Reuse stack storage, never identities. A saved pointer must stay dead.
+    pub fn release(self: *Memory, p: Pointer) void {
+        self.allocations.items[p.id - 1].state = .dead;
+        while (self.top != 0) {
+            const last = self.allocations.items[self.top - 1];
+            if (last.state != .dead) return;
+            self.bytes.items.len = last.start;
+            self.tags.items.len = last.start;
+            self.top = last.below;
         }
     }
 
@@ -325,6 +353,26 @@ test "rust.code memory packed relocations, split copies and overlapping moves" {
     try mem.free(target);
     try t.expectEqual(interior, try mem.readPointer(dest, 8));
     try t.expectError(error.DanglingPointer, mem.read(try mem.readPointer(dest, 8), 4, 4));
+}
+
+test "rust.code memory a resting place wakes empty and stack storage returns in any order" {
+    const t = std.testing;
+    var mem: Memory = .{};
+    defer mem.deinit(t.allocator);
+    const local = try mem.alloc(t.allocator, 8, 8);
+    try mem.write(local, 8, 8, 7);
+    try mem.rest(local);
+    try t.expectError(error.DanglingPointer, mem.read(local, 8, 8));
+    const above = try mem.alloc(t.allocator, 4, 4);
+    try mem.free(above);
+    try t.expectEqual(8, mem.bytes.items.len);
+    mem.wake(local);
+    try t.expectError(error.Uninitialized, mem.read(local, 8, 8));
+    const kept = try mem.alloc(t.allocator, 16, 8);
+    try mem.free(local);
+    try t.expectEqual(24, mem.bytes.items.len);
+    try mem.free(kept);
+    try t.expectEqual(0, mem.bytes.items.len);
 }
 
 test "rust.code memory failed reservations never publish an allocation" {

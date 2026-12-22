@@ -33,6 +33,7 @@ const intrinsics = @import("intrinsics.zig");
 const assembly = @import("assembly.zig");
 const calls = code.calls;
 const unrolling = @import("expand.zig");
+const record = @import("record.zig");
 const places = @import("../code/places.zig");
 const slices = @import("../code/slices.zig");
 const witness = @import("../types/witness.zig");
@@ -54,6 +55,8 @@ pub const Root = struct { name: S, scalar: tys.Prim, arity: ?usize = null };
 pub const Product = struct {
     roots: []const Root = &.{},
     test_mode: bool = false,
+    /// Makes every instance that the library shares once more, and refuses the program at a difference.
+    compare: bool = false,
     /// The C convention of the machine that runs the program. Null refuses every C function by name.
     target: ?ssa.convention.Target = ssa.convention.host,
     /// What the target declares, for a file compiled on its own.
@@ -72,7 +75,36 @@ pub const Product = struct {
     bytes: u64 = 0,
 };
 
-const Job = struct { forward: ??T = null, bounds: ?ssa.FnId = null, shim: ?ssa.FnId = null, assertions: ?*const adapters.Assertions = null, external: ?u32 = null, machine: ?*const ssa.Machine = null, external_signature: T = .err, key: T, depth: u32, body: Body = undefined, foreign: ?ssa.convention.Target = null, failure: ?anyerror = null };
+pub const Job = struct {
+    forward: ??T = null,
+    bounds: ?ssa.FnId = null,
+    shim: ?ssa.FnId = null,
+    assertions: ?*const adapters.Assertions = null,
+    external: ?u32 = null,
+    machine: ?*const ssa.Machine = null,
+    external_signature: T = .err,
+    key: T,
+    depth: u32,
+    body: Body = undefined,
+    foreign: ?ssa.convention.Target = null,
+    failure: ?anyerror = null,
+    linked: ?*const Linked = null,
+
+    /// Whether the key alone says everything about the job.
+    pub fn plain(job: *const Job) bool {
+        return job.forward == null and job.bounds == null and job.shim == null and job.external == null and job.machine == null and job.foreign == null;
+    }
+};
+/// A record of the library in this program.
+const Linked = struct {
+    code: ?*const record.Code,
+    /// By need of the record.
+    numbers: []const Number,
+    /// By site of its code.
+    sites: []const u32 = &.{},
+
+    const Number = struct { number: u32 = 0, foreign: bool = false };
+};
 const Answer = @import("../types/query.zig").Answer;
 const Item = @FieldType(@FieldType(cfg.Constant, "value"), "item");
 
@@ -126,7 +158,7 @@ const Reveal = struct {
 };
 
 /// What item queries ask of the parts above them.
-pub const above: DB.Above = .{ .checked = &bodies.stored.compute, .graph = &flows.stored.compute, .revealed = &bodies.stored.revealed, .closures = &bodies.stored.closures, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .inert = &@import("../flow/build/promote.zig").inertConstant };
+pub const above: DB.Above = .{ .checked = &bodies.stored.compute, .graph = &flows.stored.compute, .revealed = &bodies.stored.revealed, .closures = &bodies.stored.closures, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .inert = &@import("../flow/build/promote.zig").inertConstant, .dismiss = &record.Store.dismiss };
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
     return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args);
@@ -198,8 +230,19 @@ pub const Queue = struct {
     arena: ?*std.heap.ArenaAllocator = null,
     answers: IdMap(Item, Answer) = .empty,
 
+    /// The library's instances, for a program above one.
+    shared: ?*record.Variant = null,
+    /// What makes those that are missing, until this program ends.
+    lane: ?*record.Lane = null,
+    /// Makes every shared instance here as well and refuses a difference.
+    compare: bool = false,
+    /// In a lane: what the body being prepared asks for. Null while something else runs that a record names whole.
+    asks: ?*record.Asks = null,
+    /// In a lane: the instance depends on what only a program knows.
+    outside: bool = false,
+
     /// What asks a queue has its address, so it is where it stays by now.
-    fn attach(self: *Queue) void {
+    pub fn attach(self: *Queue) void {
         self.layout.normalizer = .{ .context = self, .run = Queue.normal, .frame = Queue.frame };
         self.solve_cache.reveal = .{ .context = self, .run = Queue.revealed };
         self.proof_cache.proved = &self.solve_cache;
@@ -307,6 +350,8 @@ pub const Queue = struct {
 
     pub fn evaluate(self: *Queue, key: Item) anyerror!void {
         if (self.pool.items.contains(key)) return;
+        const asks = self.mute();
+        defer self.asks = asks;
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = key.def;
         };
@@ -337,12 +382,23 @@ pub const Queue = struct {
         if (self.pool.items.contains(key)) return;
         const index = key.promoted.?;
         if (index >= body.promoted.len or key.def != body.owner) return error.InvalidPromotion;
+        const asks = self.mute();
+        defer self.asks = asks;
         const inner = body.promoted[index].*;
         const image = try self.run(inner, key.args, depth);
         try self.pool.item(key, try self.represent(inner.locals[0].ty, key.args), image);
     }
 
+    pub fn mute(self: *Queue) ?*record.Asks {
+        const asks = self.asks;
+        self.asks = null;
+        return asks;
+    }
+
     pub fn bind(self: *Queue, d: Def, depth: u32) anyerror!void {
+        if (self.asks) |asks| try asks.add(.{ .static = d });
+        const held = self.mute();
+        defer self.asks = held;
         const thread = has(self.q, d, "thread_local");
         if (thread and self.program != null) return error.ThreadLocalInConstant;
         if (has(self.q, d, "linkage")) return error.GapLinkage;
@@ -354,6 +410,7 @@ pub const Queue = struct {
         if (node.item_static.value == .none) {
             const owner = self.q.parent(d) orelse return error.GapExternalSymbol;
             if (thread or self.q.kind(owner) != .foreign_mod or has(self.q, d, "link_ordinal")) return error.GapForeignStatic;
+            errdefer self.outside = true;
             if (try self.dispatch.static(self, d)) |own| {
                 try self.bind(own, depth);
                 return self.pool.statics.put(self.pool.allocator, d, self.pool.statics.get(own) orelse return error.GapForeignStatic);
@@ -479,7 +536,10 @@ pub const Queue = struct {
         return result;
     }
 
-    pub fn demand(self: *Queue, key: T, depth: u32) !void {
+    pub fn demand(self: *Queue, key: T, depth: u32) anyerror!void {
+        if (self.asks) |asks| try asks.add(.{ .function = key });
+        const asks = self.mute();
+        defer self.asks = asks;
         if (self.ids.contains(key)) return;
         if (depth > 1024) return error.InstanceDepth;
         const target = try self.dispatch.resolve(self, key);
@@ -525,7 +585,7 @@ pub const Queue = struct {
                 return self.ids.put(self.a, key, .{ .id = id, .signature = sig });
             }
         };
-        const symbol = if (self.dispatch.symbol(f.def)) |name| blk: {
+        const symbol = if (try self.dispatch.symbol(self, f.def)) |name| blk: {
             var s = self.ts.get(sig).sig;
             s.abi = self.c.c();
             c_sig = try self.ts.make(.{ .sig = s });
@@ -555,13 +615,21 @@ pub const Queue = struct {
     }
 
     /// Something takes the function's address, so it may need `Instance.address`.
-    pub fn addressed(self: *Queue, key: T, depth: u32) !void {
+    pub fn addressed(self: *Queue, key: T, depth: u32) anyerror!void {
+        if (self.asks) |asks| try asks.add(.{ .address = key });
+        const asks = self.mute();
+        defer self.asks = asks;
         const target = try self.dispatch.resolve(self, key);
         if (target != key) {
             try self.addressed(target, depth);
             if (self.ids.get(target)) |instance| try self.ids.put(self.a, key, instance);
             return;
         }
+        return self.pointed(key, depth);
+    }
+
+    /// `addressed` for a key that names its own code.
+    fn pointed(self: *Queue, key: T, depth: u32) !void {
         const instance = self.ids.getPtr(key) orelse return;
         if (!instance.location or instance.address != null) return;
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
@@ -862,22 +930,30 @@ pub const Queue = struct {
         };
         var it = set.iterator();
         while (it.next()) |routine| {
-            if (self.routines.contains(routine)) continue;
-            const name = @tagName(routine);
-            if (try self.dispatch.routine(self, name)) |def| {
-                const key = try self.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
-                try self.demand(key, depth + 1);
-                const instance = self.ids.get(key) orelse return error.GapFloatRoutine;
-                if (self.follows(self.ts.get(instance.signature).sig.abi) != self.out.target) return error.GapFloatRoutine;
-                self.routines.put(routine, instance);
-            } else {
-                // `core` comes before the crate that defines them. Its position in `foreign` is never read.
-                self.routines.put(routine, .{
-                    .id = std.math.maxInt(ssa.FnId),
-                    .symbol = try self.out.module.internExternSym(self.a, name),
-                    .signature = try routine.type(self.ts, self.c.c()),
-                });
-            }
+            try self.softFloat(routine, depth);
+        }
+    }
+
+    fn softFloat(self: *Queue, routine: soft.Routine, depth: u32) !void {
+        if (self.asks) |asks| try asks.add(.{ .routine = routine });
+        const asks = self.mute();
+        defer self.asks = asks;
+        if (self.routines.contains(routine)) return;
+        const name = @tagName(routine);
+        errdefer self.outside = true;
+        if (try self.dispatch.routine(self, name)) |def| {
+            const key = try self.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
+            try self.demand(key, depth + 1);
+            const instance = self.ids.get(key) orelse return error.GapFloatRoutine;
+            if (self.follows(self.ts.get(instance.signature).sig.abi) != self.out.target) return error.GapFloatRoutine;
+            self.routines.put(routine, instance);
+        } else {
+            // `core` comes before the crate that defines them. Its position in `foreign` is never read.
+            self.routines.put(routine, .{
+                .id = std.math.maxInt(ssa.FnId),
+                .symbol = try self.out.module.internExternSym(self.a, name),
+                .signature = try routine.type(self.ts, self.c.c()),
+            });
         }
     }
 
@@ -937,18 +1013,33 @@ pub const Queue = struct {
                 },
                 .static => |d| try self.bind(d, depth),
                 .bytes => |lit| try self.hold(lit),
-                .term, .zero_sized, .assembly => {},
+                // Whoever wrote the name of the instance has the memory of a constant in it.
+                .term => |term| if (self.asks != null and self.ts.tag(term) == .ct_tree and !self.pool.trees.contains(term)) {
+                    self.outside = true;
+                },
+                .zero_sized, .assembly => {},
             }
             // Functions lower in parallel and cannot add data.
             if (self.program == null) {
+                if (self.asks) |asks| if (try code.constants.find(&self.pool, out)) |value| {
+                    try asks.roots.put(asks.a, value.image, {});
+                };
                 try self.pool.reach(self.ts, out);
-                while (self.pool.wanted.pop()) |item| {
-                    try self.demand(item, depth + 1);
-                    try self.addressed(item, depth + 1);
-                }
+                try self.placed(depth + 1);
             }
         }
         return out;
+    }
+
+    /// Demands the functions that newly placed memory points at. A record names that memory, so the body that
+    /// happened to place it does not ask for them.
+    fn placed(self: *Queue, depth: u32) anyerror!void {
+        const asks = self.mute();
+        defer self.asks = asks;
+        while (self.pool.wanted.pop()) |item| {
+            try self.demand(item, depth);
+            try self.addressed(item, depth);
+        }
     }
 
     fn hold(self: *Queue, lit: @FieldType(@FieldType(cfg.Constant, "value"), "bytes")) !void {
@@ -987,8 +1078,9 @@ pub const Queue = struct {
         return self.ts.get(key).fn_def.def.crate < self.q.db.crates.len;
     }
 
-    fn lower(self: *Queue, i: usize, a: A) !ssa.Function {
+    pub fn lower(self: *Queue, i: usize, a: A) !ssa.Function {
         const job = self.jobs.items[i];
+        if (job.linked) |l| return record.link(a, l.code.?, l.sites);
         if (job.machine) |m| return assembly.lower(a, self.ts, m, if (self.sourced(job.key)) null else self.ids.get(job.key).?.signature);
         if (job.bounds) |target| return adapters.bounds(a, target, self.ids.get(job.key).?.location);
         const opts = self.options(job);
@@ -1004,25 +1096,177 @@ pub const Queue = struct {
         try self.seed(d);
     }
 
-    fn prepare(self: *Queue, i: usize) !void {
+    pub fn prepare(self: *Queue, i: usize) !void {
         const job = self.jobs.items[i];
         if (job.external == null and job.machine == null and job.bounds == null and job.shim == null and job.forward == null) {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
             if (self.q.kind(f.def) != .closure and has(self.q, f.def, "naked")) {
+                if (self.asks != null) self.outside = true;
                 self.jobs.items[i].machine = try assembly.naked(self, try self.named(job.key), f.args, job.depth);
                 return;
             }
-            self.edges = if (self.panic == .abort) .none else if (try self.quiet(job.key)) .end else .kept;
-            const g = try self.specialize(try self.named(job.key), f.args, job.depth);
-            if (self.edges != .none) try self.landings(g, job.depth);
-            const assertions = try adapters.assertions(self, g, job.depth);
-            self.jobs.items[i].assertions = assertions;
-            self.jobs.items[i].body = g;
-            try self.locations.body(self, &g, self.options(self.jobs.items[i]));
-        } else if (job.shim != null) {
-            try self.locations.at(self, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), false);
+            if (try self.adopt(i)) return if (self.compare) self.confirm(i);
+            return self.instantiate(i);
         }
+        if (job.shim != null) try self.locations.at(self, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), false);
+        // Only the arguments pass through these, and their caller can be a record, which needs no layouts here.
+        if (job.shim != null or job.forward != null or job.external != null) {
+            for (self.ts.items(self.ts.get(self.ids.get(job.key).?.signature).sig.tys)) |t| try code.records_api.remember(&self.records, self.a, &self.layout, t.term());
+        }
+    }
+
+    /// Makes the instance of job `i` in this queue.
+    fn instantiate(self: *Queue, i: usize) !void {
+        const job = self.jobs.items[i];
+        // A record named it, so nothing here has resolved it.
+        _ = try @import("callable.zig").find(self, job.key);
+        const g = g: {
+            const f = self.ts.get(job.key).fn_def;
+            self.edges = if (self.panic == .abort) .none else if (try self.quiet(job.key)) .end else .kept;
+            break :g try self.specialize(try self.named(job.key), f.args, job.depth);
+        };
+        if (self.edges != .none) try self.landings(g, job.depth);
+        const assertions = try adapters.assertions(self, g, job.depth);
+        self.jobs.items[i].assertions = assertions;
+        self.jobs.items[i].body = g;
+        try self.locations.body(self, &g, self.options(self.jobs.items[i]));
+    }
+
+    /// Links the library's record of job `i`. False: this program makes the instance.
+    fn adopt(self: *Queue, i: usize) !bool {
+        const job = self.jobs.items[i];
+        const shared = self.shared orelse return false;
+        if (!job.plain() or @backingInt(job.key) & tys.own_bit != 0) return false;
+        const known = shared.find(job.key) orelse made: {
+            const lane = self.lane orelse try shared.borrow();
+            self.lane = lane;
+            break :made try lane.make(job.key);
+        };
+        if (known.result == .private) return false;
+        const numbers = try self.a.alloc(Linked.Number, known.needs.len);
+        for (known.needs, numbers) |need, *to| to.* = try self.provide(need, job.depth) orelse return false;
+        const linked = try self.a.create(Linked);
+        switch (known.result) {
+            .private => unreachable,
+            .failed => |f| {
+                self.out.fault = f.text;
+                self.out.step = f.step;
+                self.out.member = f.member;
+                self.out.constant = f.constant;
+                if (f.fault) |fault| try self.q.faults.append(self.q.a, fault);
+                return f.err;
+            },
+            .code => |*made| {
+                linked.* = .{ .numbers = numbers, .code = if (made.*) |*c| c else null };
+                if (made.*) |*c| linked.sites = try self.sites(c, numbers);
+            },
+        }
+        try self.placed(job.depth + 1);
+        self.jobs.items[i].linked = linked;
+        return true;
+    }
+
+    /// The number of `need` here. Null where this program gives it another form than the record has.
+    fn provide(self: *Queue, need: record.Need, depth: u32) !?Linked.Number {
+        switch (need) {
+            .function => |f| {
+                if (self.ids.get(f.key)) |known| return .{ .number = known.id };
+                if (depth >= 1024) return error.InstanceDepth;
+                const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
+                try self.ids.put(self.a, f.key, .{ .id = id, .signature = f.signature, .location = f.location });
+                try self.jobs.append(self.a, .{ .key = f.key, .depth = depth + 1 });
+                self.out.chain = @max(self.out.chain, depth + 1);
+                return .{ .number = id };
+            },
+            .demanded => |x| {
+                try self.demand(x.callee.key, depth + 1);
+                const instance = self.ids.get(x.callee.key) orelse return null;
+                if (x.symbol != (instance.symbol != null) or instance.location != x.callee.location or instance.signature != x.callee.signature) return null;
+                return .{ .number = instance.id, .foreign = x.symbol };
+            },
+            .address => |x| {
+                try if (x.demanded) self.addressed(x.key, depth + 1) else self.pointed(x.key, depth + 1);
+                return .{ .number = try (self.ids.get(x.key) orelse return null).pointer() };
+            },
+            .bounds => return .{ .number = self.ids.get(try adapters.boundsCheck(self, depth)).?.id },
+            .machine => |m| return .{ .number = self.ids.get(try assembly.function(self, m.code, m.signature, depth)).?.id },
+            .table => |t| {
+                try self.dispatch.vtable(self, t.source, t.interface, depth);
+                const found = self.dispatch.vtables.tables.get(.{ .source = t.source, .interface = t.interface }) orelse return error.GapVtable;
+                return .{ .number = found.offset - found.before };
+            },
+            .routine => |r| {
+                try self.softFloat(r.name, depth);
+                const instance = self.routines.get(r.name).?;
+                if (r.symbol != (instance.symbol != null)) return null;
+                return .{ .number = instance.id, .foreign = r.symbol };
+            },
+            .static => |s| {
+                try self.bind(s.def, depth);
+                if (self.pool.threads.get(s.def)) |t| return if (s.form == .thread) .{ .number = t.number } else null;
+                const image = self.pool.image(self.pool.statics.get(s.def).?);
+                if (image.external) |symbol| return if (s.form == .external) .{ .number = symbol } else null;
+                return if (s.form == .own) .{ .number = image.home.?.offset } else null;
+            },
+            .personality => try self.personality(depth),
+            .@"resume" => try self.resumes(),
+            .end => |end| {
+                try self.terminates(end, depth);
+                const instance = self.ids.get(self.unwinding.ends.get(end).?) orelse return null;
+                return if (instance.symbol != null) null else .{ .number = instance.id };
+            },
+            .site => |site| if (self.shared.?.options.code) {
+                try self.locations.at(self, site.site, site.called);
+                return .{ .number = self.pool.image(self.pool.locations.get(site.site).?).home.?.offset };
+            },
+        }
+        return .{};
+    }
+
+    fn sites(self: *Queue, c: *const record.Code, numbers: []const Linked.Number) ![]const u32 {
+        const images = try self.scratch.alloc(code.constants.ImageId, c.data.len);
+        for (c.data, images) |d, *image| {
+            const links = try self.scratch.alloc(code.constants.Image.Link, d.links.len);
+            // What a datum points at comes before it.
+            for (d.links, links) |from, *to| to.* = .{ .offset = from.offset, .target = switch (from.to) {
+                .datum => |n| images[n],
+                .function => |key| try self.pool.code(key),
+                .table => |t| table: {
+                    const key = c.needs[t.need].table;
+                    const found = self.dispatch.vtables.tables.get(.{ .source = key.source, .interface = key.interface }).?;
+                    break :table try self.pool.vtable(.{ .table = found, .before = t.before });
+                },
+                .need => |n| switch (c.needs[n]) {
+                    .static => |s| self.pool.statics.get(s.def) orelse return error.GapThreadLocal,
+                    .site => |site| self.pool.locations.get(site.site).?,
+                    else => return error.InvalidRecord,
+                },
+            } };
+            image.* = try self.pool.holding(d.bytes, d.alignment, links);
+            self.pool.images.items[@backingInt(image.*)].undef = d.undef;
+            try self.pool.place(image.*, false);
+        }
+        const out = try self.a.alloc(u32, c.sites.len);
+        for (c.sites, out) |site, *to| to.* = switch (site.to) {
+            .need => |n| numbers[n].number,
+            .datum => |n| self.pool.image(images[n]).home.?.offset,
+            .symbol => |name| try self.out.module.internExternSym(self.a, name),
+        };
+        return out;
+    }
+
+    /// Makes the adopted instance `i` here as well. Its code must be the record's.
+    fn confirm(self: *Queue, i: usize) !void {
+        const linked = self.jobs.items[i].linked.?;
+        const theirs = try record.link(self.scratch, linked.code orelse return error.RecordWithoutCode, linked.sites);
+        self.jobs.items[i].linked = null;
+        try self.instantiate(i);
+        const ours = try self.lower(i, self.scratch);
+        self.jobs.items[i].linked = linked;
+        if (record.deep(theirs, ours)) return;
+        self.out.fault = try std.fmt.allocPrint(self.a, "RecordDiffers {s}", .{self.q.text(self.q.name(self.ts.get(self.jobs.items[i].key).fn_def.def))});
+        return error.RecordDiffers;
     }
 
     /// Whether a call of this never unwinds: C's convention has no way to, and the library vouches for others.
@@ -1043,6 +1287,9 @@ pub const Queue = struct {
 
     /// Demands the function that tells the unwinder what a landing pad does. Every pad asks here first.
     pub fn personality(self: *Queue, depth: u32) !void {
+        if (self.asks) |asks| try asks.add(.personality);
+        const asks = self.mute();
+        defer self.asks = asks;
         // Windows raises structured exceptions, which need funclets in place of pads.
         if (ssa.convention.host == .win64) return error.GapUnwindRuntime;
         if (self.out.module.personality != null) return;
@@ -1059,21 +1306,44 @@ pub const Queue = struct {
                 .cleanup, .terminate => try self.personality(depth),
                 .resume_, .unreachable_ => {},
             }
-            if (block.terminator == .unwind_resume and self.unwinding.@"resume" == null) {
-                // The Itanium interface, which Mach-O and ELF systems share.
-                self.unwinding.@"resume" = try self.out.module.internExternSym(self.a, "_Unwind_Resume");
-            }
-            if (code.unwind.edge(block.terminator) != .terminate) continue;
-            const end: code.unwind.End = .of(block);
-            if (self.unwinding.ends.get(end) != null) continue;
-            const hook = switch (end) {
-                .cannot_unwind => self.q.lang(.panic_cannot_unwind),
-                .in_cleanup => self.q.lang(.panic_in_cleanup),
-            } orelse return error.GapPanicRuntime;
-            const key = try self.ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
-            try self.demand(key, depth + 1);
-            self.unwinding.ends.set(end, key);
+            if (block.terminator == .unwind_resume) try self.resumes();
+            if (code.unwind.edge(block.terminator) == .terminate) try self.terminates(.of(block), depth);
         }
+    }
+
+    fn resumes(self: *Queue) !void {
+        if (self.asks) |asks| try asks.add(.@"resume");
+        // The Itanium interface, which Mach-O and ELF systems share.
+        if (self.unwinding.@"resume" == null) self.unwinding.@"resume" = try self.out.module.internExternSym(self.a, "_Unwind_Resume");
+    }
+
+    fn terminates(self: *Queue, end: code.unwind.End, depth: u32) !void {
+        if (self.asks) |asks| try asks.add(.{ .end = end });
+        const asks = self.mute();
+        defer self.asks = asks;
+        if (self.unwinding.ends.get(end) != null) return;
+        const hook = switch (end) {
+            .cannot_unwind => self.q.lang(.panic_cannot_unwind),
+            .in_cleanup => self.q.lang(.panic_in_cleanup),
+        } orelse return error.GapPanicRuntime;
+        const key = try self.ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
+        try self.demand(key, depth + 1);
+        self.unwinding.ends.set(end, key);
+    }
+
+    /// Reads the `global_asm!` blocks of every crate. In a lane a block that fails defines nothing.
+    pub fn assemblies(self: *Queue, coverage: ?*Coverage, lane: bool) !void {
+        for (self.q.db.crates) |crate| for (crate.rows.items(.kind), 0..) |kind, i| {
+            if (kind != .global_asm) continue;
+            const d = try Def.init(crate.options.id, @intCast(i));
+            const prior = self.q.faults.items.len;
+            self.out.step = null;
+            self.out.at = d;
+            self.globals.add(self, d) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                if (coverage) |c| try c.failed(self, prior, d, err) else if (!lane) return err;
+            };
+        };
     }
 
     const Batch = struct {
@@ -1146,6 +1416,12 @@ pub const Queue = struct {
                     try coverage.failed(self, prior, d, err);
                     continue;
                 };
+                if (self.jobs.items[i].linked != null) {
+                    const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
+                    try coverage.spent.append(self.a, .{ .def = d, .instructions = prices[count] });
+                    try coverage.done.append(self.a, d);
+                    continue;
+                }
                 ready[count] = i;
                 count += 1;
             }
@@ -1197,7 +1473,7 @@ pub const Queue = struct {
     }
 };
 
-fn retain(a: A, f: *ssa.Function) !void {
+pub fn retain(a: A, f: *ssa.Function) !void {
     inline for (.{ "insts", "blocks", "block_preds", "phi_incomings", "call_args" }) |name| {
         @field(f, name) = try @field(f, name).clone(a);
     }
@@ -1277,14 +1553,10 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic() };
     queue.attach();
-    for (db.crates) |crate| for (crate.rows.items(.kind), 0..) |kind, i| {
-        if (kind != .global_asm) continue;
-        const d = try Def.init(crate.options.id, @intCast(i));
-        const prior = q.faults.items.len;
-        out.step = null;
-        out.at = d;
-        queue.globals.add(&queue, d) catch |err| if (measurement) |m| try m.coverage.failed(&queue, prior, d, err) else return err;
-    };
+    queue.compare = out.compare;
+    queue.shared = try record.Store.open(db, .{ .panic = queue.panic, .target = out.target, .code = measurement == null or out.compare });
+    defer if (queue.lane) |lane| queue.shared.?.giveBack(lane);
+    try queue.assemblies(if (measurement) |m| m.coverage else null, false);
     if (measurement) |m| if (m.from == .crate) {
         try queue.seedAll(root, m.coverage);
         return queue.measure(m.backing, m.coverage, workers);

@@ -1,0 +1,3 @@
+code: 1/1 crates, 18991 demands, 18991 instances, 307 instances/s, longest demand chain 53, 0.01 MB/s (successful inputs)
+167.005 G instructions retired on this rung
+0 failed here, 0 blocked (items 0, bodies 0, flow 0)

@@ -291,7 +291,8 @@ test "rust.code a float literal beyond its type is infinity" {
     var rows: @import("../programs.zig").Rows = .{};
     const items = "#[lang=\"neg\"] trait Neg{type Output; fn neg(self)->Self::Output;} fn is(b:bool)->i32{if b{37}else{0}} ";
     inline for (.{
-        "fn f()->i32{let m=1e+16; let x:f16=65504.0; is(x<m)}",
+        // While compiling: x86-64 compares two f16 with a routine of the library, which a row does not have.
+        "const B:bool={let m=1e+16; let x:f16=65504.0; x<m}; fn f()->i32{is(B)}",
         "fn f()->i32{let m=1e39_f32; let x:f32=3.4e38; is(x<m && m==m+x)}",
         "fn f()->i32{let m=1e400_f64; let x:f64=1.7e308; is(x<m && m==m+x)}",
     }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row, 37));

@@ -387,7 +387,8 @@ const files = @import("../project/files.zig");
 const Library = @import("../project/library.zig").Library;
 const Replay = @import("../project/scripts.zig").Replay;
 const project = @import("../project/package.zig");
-pub const Stage = enum { names, items, bodies, flow, code, score };
+/// `twice` is `code` that also makes every shared instance in its program and refuses a difference.
+pub const Stage = enum { names, items, bodies, flow, code, twice, score };
 const S = []const u8;
 
 pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
@@ -416,7 +417,7 @@ pub fn covers(stage: Stage, rung: Rung) bool {
         .items => stage == .items or stage == .score,
         .bodies => stage == .bodies or stage == .flow or stage == .score,
         .flow => stage == .flow or stage == .score,
-        .code => stage == .code or stage == .score,
+        .code => stage == .code or stage == .twice or stage == .score,
         .run, .reject => false,
     };
 }
@@ -511,7 +512,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             if (library.db) |db| @import("../rust/mod.zig").body.stored.dismiss(db);
             library.front.lane.deinit();
         }
-        const plan = &library.plan;
+        const plan = &library.plan.?;
         const graph_ns = @max(1, library.graph_ns);
         var requested: std.StringHashMapUnmanaged(void) = .empty;
         var all = corpus != null;
