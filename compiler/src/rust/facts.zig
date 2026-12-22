@@ -47,7 +47,10 @@ pub const Facts = struct {
             defer arena.deinit();
             var naming: Naming = .{ .a = arena.allocator(), .f = &f, .names = names, .states = try arena.allocator().alloc(Naming.State, count) };
             @memset(naming.states, .new);
-            for (db.definitions[below..]) |d| _ = try naming.name(d);
+            @memset(names, 0);
+            for (db.definitions[below..]) |d| if (d != Def.none) {
+                _ = try naming.name(d);
+            };
         }
         const homes = try backing.alloc(u32, count);
         defer backing.free(homes);
@@ -68,7 +71,7 @@ pub const Facts = struct {
         const named: Named = .{ .f = f };
         // What no node names, such as a constructor, belongs to what is around it. A parent comes first.
         for (list) |d| {
-            const i = f.position(d).?;
+            const i = f.position(d) orelse continue;
             const c = f.db.crates[d.crate];
             if (item(c, d)) continue;
             if (homes[i] == none) {
@@ -81,7 +84,7 @@ pub const Facts = struct {
                 digests[homes[i]] = out.end();
             }
         }
-        for (list) |d| if (!item(f.db.crates[d.crate], d)) {
+        for (list) |d| if (d != Def.none and !item(f.db.crates[d.crate], d)) {
             const i = f.position(d).?;
             digests[i * parts + @backingInt(Part.shell)] = digests[homes[i]];
             digests[i * parts + @backingInt(Part.body)] = digests[homes[i]];
@@ -117,6 +120,24 @@ pub const Facts = struct {
             for (was, digests[at..][0..parts], at..) |x, y, part| if (x != y) try out.append(a, @intCast(part));
         };
         return out.items;
+    }
+
+    /// Names definitions that an edit of bodies added, which have no name of their own and come after all others.
+    /// `names` are its own.
+    pub fn call(f: *const Facts, names: []u128, added: []const Def) void {
+        std.debug.assert(f.names.ptr == names.ptr);
+        for (added) |d| {
+            const c = f.db.crates[d.crate];
+            const row = c.row(d);
+            var before: u32 = 0;
+            for (c.children(row.parent)) |x| {
+                if (x.index >= d.index) break;
+                const other = c.row(x);
+                before += @intFromBool(other.kind == row.kind and other.name == row.name);
+            }
+            var called = under(c, row, f.name(row.parent));
+            names[f.position(d).?] = numbered(called.end(), before);
+        }
     }
 
     pub fn position(f: *const Facts, d: Def) ?usize {
@@ -202,6 +223,22 @@ fn item(c: *const Crate, d: Def) bool {
     };
 }
 
+/// What a definition in `parent` is called, but for the header of an impl.
+fn under(c: *const Crate, row: defs.Row, parent: u128) Sink {
+    var out: Sink = .{};
+    out.wide(parent);
+    out.word(@backingInt(row.kind));
+    out.bytes(c.symbols.get(row.name));
+    return out;
+}
+/// Tells those apart that are called the same.
+fn numbered(called: u128, before: u32) u128 {
+    var out: Sink = .{};
+    out.wide(called);
+    out.word(before);
+    return out.end();
+}
+
 /// Names the definitions in order. An impl has no name, so its header is it, and those that agree in everything are
 /// told apart by their order: to add one before another only makes more work.
 const Naming = struct {
@@ -227,9 +264,7 @@ const Naming = struct {
         if (row.parent == Def.none) {
             out.word(d.crate - n.f.crates);
         } else {
-            out.wide(try n.name(row.parent) orelse return null);
-            out.word(@backingInt(row.kind));
-            out.bytes(c.symbols.get(row.name));
+            out = under(c, row, try n.name(row.parent) orelse return null);
             if (row.kind == .impl) {
                 n.states[at] = .open;
                 var walk: Walk(*Naming) = .{ .a = n.a, .f = n.f, .c = c, .d = d, .part = .shell, .to = n };
@@ -239,11 +274,8 @@ const Naming = struct {
         }
         const base = out.end();
         const before = try n.repeats.getOrPutValue(n.a, base, 0);
-        var one: Sink = .{};
-        one.wide(base);
-        one.word(before.value_ptr.*);
+        n.names[at] = numbered(base, before.value_ptr.*);
         before.value_ptr.* += 1;
-        n.names[at] = one.end();
         n.states[at] = .done;
         return n.names[at];
     }
@@ -278,6 +310,7 @@ const Shared = struct {
     }
     fn read(s: *Shared, arena: *std.heap.ArenaAllocator, i: usize) A.Error!void {
         const d = s.f.db.definitions[s.f.below + i];
+        if (d == Def.none) return;
         const c = s.f.db.crates[d.crate];
         const own = s.digests[i * parts ..][0..parts];
         const children = c.children(d);

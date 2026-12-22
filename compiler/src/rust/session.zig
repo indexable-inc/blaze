@@ -29,7 +29,7 @@ fn ask(s: *Session, lanes: u32) !Database {
     s.lane.release();
     const counts = try s.a.alloc(usize, s.crates.items.len);
     for (s.crates.items, counts) |c, *count| {
-        count.* = c.rows.len;
+        count.* = c.rows.len + if (c.options.again) @import("names/splice.zig").spare else @as(usize, 0);
     }
     if (s.global == null) {
         const g = try s.a.create(Global);

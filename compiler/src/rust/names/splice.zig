@@ -2,7 +2,8 @@
 //! nothing again about its names. A body adds no name that something outside it sees, unless it declares an item.
 //!
 //! The new body's tokens and nodes go behind those of its file, so each place of the crate stays what it was. Closures
-//! and other definitions without a name keep their numbers when the new body has the same ones in the same order.
+//! and other definitions without a name have no more than their order, so the new ones take the old ones' numbers in
+//! that order. What is left over is gone, and what is more goes behind all others.
 //! All else is `error.NotSpliced`, and the crate, which can be half changed then, must not be used again.
 const std = @import("std");
 const ids = @import("../ids.zig");
@@ -21,23 +22,37 @@ const Place = defs.Place;
 const A = std.mem.Allocator;
 const Str = []const u8;
 
+/// How many definitions an edited crate can get before it is read as a new one.
+pub const spare = 128;
+
 /// The definitions that a function's own walk made, in its order.
 pub const Splice = struct {
     nested: []const Def,
-    at: usize = 0,
+    /// Which of them the new body has.
+    taken: std.DynamicBitSetUnmanaged,
+    /// All before it are taken.
+    first: usize = 0,
+    added: *std.ArrayList(Def),
 
-    /// Stands for `Crate.add`.
-    pub fn next(s: *Splice, c: *Crate, r: defs.Row, m: Attrs) !Def {
-        if (s.at == s.nested.len) return error.NotSpliced;
-        const d = s.nested[s.at];
-        s.at += 1;
-        const old = c.row(d);
-        if (old.kind != r.kind or old.parent != r.parent or old.name != r.name or !std.meta.eql(old.vis, r.vis)) return error.NotSpliced;
+    /// The definition that this one of the new body is, or null for `Crate.add` to make one.
+    pub fn next(s: *Splice, c: *Crate, r: defs.Row, m: Attrs) !?Def {
         // What an attribute says of a definition is elsewhere too.
-        if (m.places.len != 0 or c.written.get(d.index) != null) return error.NotSpliced;
-        c.rows.set(d.index, r);
-        try c.owners.put(c.work, r.place, c.ast(r.place.buffer).len(), d);
-        return d;
+        if (m.places.len != 0) return error.NotSpliced;
+        while (s.first < s.nested.len and s.taken.isSet(s.first)) s.first += 1;
+        for (s.nested[s.first..], s.first..) |d, i| {
+            if (s.taken.isSet(i)) continue;
+            const old = c.row(d);
+            if (old.kind != r.kind or old.parent != r.parent or old.name != r.name) continue;
+            if (!std.meta.eql(old.vis, r.vis) or c.written.get(d.index) != null) return error.NotSpliced;
+            s.taken.set(i);
+            c.rows.set(d.index, r);
+            try c.owners.put(c.work, r.place, c.ast(r.place.buffer).len(), d);
+            return d;
+        }
+        return switch (r.kind) {
+            .closure, .anon_const, .opaque_type, .param_impl => null,
+            .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .foreign_type, .impl, .fn_, .const_, .static, .assoc_type, .assoc_fn, .assoc_const, .field, .param_type, .param_const, .param_lifetime, .use, .extern_crate, .foreign_mod, .global_asm, .macro => error.NotSpliced,
+        };
     }
 };
 
@@ -118,8 +133,8 @@ pub fn prepare(backing: A, c: *Crate, raw: *const std.StringHashMapUnmanaged(voi
     }
 }
 
-/// The functions with another body, and all that they hold.
-pub const Out = struct { functions: []const Def, nested: []const Def };
+/// The functions with another body, all that they hold now, and which of that is new. What is `gone` has its row still.
+pub const Out = struct { functions: []const Def, nested: []const Def, added: []const Def, gone: []const Def };
 const Edit = struct { of: Body, from: u32, to: u32 };
 
 /// `src` is what the file of buffer `b` now has. `keep` lives as long as
@@ -170,12 +185,17 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, b: ids.Buffer, src: Str) !Out
     const before = .{ .faults = c.issues.items.len, .included = c.included, .open = c.total - c.resolved };
     const out = try keep.alloc(Def, edits.len);
     var nested: std.ArrayList(Def) = .empty;
+    var added: std.ArrayList(Def) = .empty;
+    var gone: std.ArrayList(Def) = .empty;
     var start = first;
     for (edits, out) |x, *d| {
-        try nested.appendSlice(keep, try replace(keep, a, c, b, x.of, start, src));
+        const old_ones = try replace(keep, a, c, b, x.of, start, src, &added);
+        for (old_ones.nested, 0..) |of, i| try (if (old_ones.taken.isSet(i)) &nested else &gone).append(keep, of);
         start += x.to + 1 - x.from;
         d.* = x.of.def;
     }
+    try nested.appendSlice(keep, added.items);
+    if (added.items.len != 0 or gone.items.len != 0) try relink(keep, a, c, added.items, gone.items);
     const kept = &c.buffers.items[@backingInt(b)].tokens;
     kept.* = try kept.keep(keep);
     // A name that is nowhere is a fault as in a new crate. What leaves the crate open says so there.
@@ -183,7 +203,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, b: ids.Buffer, src: Str) !Out
     for (faults) |f| if (f.code.state() != .wrong) return error.NotSpliced;
     if (c.raw.items.len != 0 or c.lost or !std.mem.eql(u8, &c.included, &before.included) or (faults.len == 0 and c.total - c.resolved != before.open))
         return error.NotSpliced;
-    return .{ .functions = out, .nested = nested.items };
+    return .{ .functions = out, .nested = nested.items, .added = added.items, .gone = gone.items };
 }
 fn unread(_: A, _: Str) anyerror!Str {
     return error.NotSpliced;
@@ -296,7 +316,7 @@ fn grow(keep: A, a: A, c: *Crate, old: tt.View, new: tt.View, src: Str, edits: [
 const no_mate = std.math.maxInt(u32);
 
 /// Parses the body whose tokens start at `start` and gives it to its function.
-fn replace(keep: A, a: A, c: *Crate, b: ids.Buffer, f: Body, start: u32, src: Str) ![]const Def {
+fn replace(keep: A, a: A, c: *Crate, b: ids.Buffer, f: Body, start: u32, src: Str, added: *std.ArrayList(Def)) !Splice {
     const buffer = &c.buffers.items[@backingInt(b)];
     const first = buffer.tree.len();
     const lists = buffer.tree.lists;
@@ -327,12 +347,38 @@ fn replace(keep: A, a: A, c: *Crate, b: ids.Buffer, f: Body, start: u32, src: St
             return x.index < y.index;
         }
     }.before);
-    var s: Splice = .{ .nested = nested.items };
+    var s: Splice = .{ .nested = nested.items, .taken = try .initEmpty(a, nested.items.len), .added = added };
     c.splice = &s;
     defer c.splice = null;
     try @import("late.zig").resolve(a, c, f.def);
-    if (s.at != s.nested.len) return error.NotSpliced;
-    return nested.items;
+    return s;
+}
+
+/// Says anew what lies in each definition that got or lost one.
+fn relink(keep: A, a: A, c: *Crate, added: []const Def, gone: []const Def) !void {
+    var without: std.AutoHashMapUnmanaged(Def, void) = .empty;
+    for (gone) |d| try without.put(a, d, {});
+    var more: std.AutoArrayHashMapUnmanaged(Def, std.ArrayList(Def)) = .empty;
+    for (gone) |d| if (!without.contains(c.row(d).parent)) try more.put(a, c.row(d).parent, .empty);
+    // The new ones have the highest numbers, in their order.
+    for (added) |d| {
+        const e = try more.getOrPutValue(a, c.row(d).parent, .empty);
+        try e.value_ptr.append(a, d);
+    }
+    const ranges = try keep.alloc(@TypeOf(c.ranges[0]), c.rows.len);
+    @memcpy(ranges[0..c.ranges.len], c.ranges);
+    @memset(ranges[c.ranges.len..], .{});
+    var edges: std.ArrayList(Def) = .empty;
+    try edges.appendSlice(a, c.edges);
+    for (more.keys(), more.values()) |parent, list| {
+        const start = edges.items.len;
+        const old = ranges[parent.index];
+        for (c.edges[old.start..][0..old.len]) |d| if (!without.contains(d)) try edges.append(a, d);
+        try edges.appendSlice(a, list.items);
+        ranges[parent.index] = .{ .start = start, .len = edges.items.len - start };
+    }
+    c.ranges = ranges;
+    c.edges = try keep.dupe(Def, edges.items);
 }
 
 fn within(a: A, c: *const Crate, d: Def, out: *std.ArrayList(Def)) !void {

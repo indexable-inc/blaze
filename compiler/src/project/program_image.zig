@@ -127,6 +127,8 @@ pub const Program = struct {
         try db.memo.staff(@intCast(lanes));
         root.global.mount(lower.types.global);
         var edited: std.ArrayList(session.Def) = .empty;
+        var added: std.ArrayList(session.Def) = .empty;
+        var gone: std.ArrayList(session.Def) = .empty;
         var found: usize = 0;
         if (texts.count() != 0) for (own) |c| {
             const crate = @constCast(c);
@@ -138,6 +140,13 @@ pub const Program = struct {
                 found += 1;
                 try edited.appendSlice(a, out.functions);
                 if (edited.items.len > most) return error.NotSpliced;
+                for (out.gone) |d| db.definitions[db.offsets[d.crate] + d.index] = .none;
+                for (out.added) |d| {
+                    if (d.index >= db.room(d.crate)) return error.NotSpliced;
+                    db.definitions[db.offsets[d.crate] + d.index] = d;
+                }
+                try added.appendSlice(a, out.added);
+                try gone.appendSlice(a, out.gone);
                 for (out.nested) |d| _ = try db.places.getOrPutValue(a, .{ .crate = d.crate, .place = c.row(d).place }, d);
             }
         };
@@ -157,7 +166,7 @@ pub const Program = struct {
         if (at != own.len) return error.InvalidCrateOrder;
         try front.crates.appendSlice(front.a, own);
         front.global = root.global;
-        p.own.edit = .{ .base = &root.base, .edited = edited.items };
+        p.own.edit = .{ .base = &root.base, .edited = edited.items, .added = added.items, .gone = gone.items };
     }
 
     /// Whether the next check gets more from a new image. Not while those below it are about to change.
@@ -315,8 +324,12 @@ test "rust.reuse a check of edited bodies in the image of a program says the sam
         .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| 4)}", .edited = 1 },
         .{ .lib = head ++ "One(1)" ++ tail ++ "/* moved */ with(|x| x)}", .edited = 1 },
         .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| 2)}", .edited = 0 },
-        // One more closure is a definition that the image lacks.
-        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| x))}", .edited = null },
+        // Closures and constants more than the image has, and fewer.
+        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| x))}", .edited = 1 },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| const { 1 })) ; let a=[1; 2]; with(|z| 1)}", .edited = 1 },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| const { true })) ; let a=[1; 2]; with(|z| z.no)}", .edited = 1 },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "3}", .edited = 1 },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| 2)}", .part = "pub fn inner()->i32 { let f=|x:i32| x; f(crate::with(f))}", .edited = 1 },
         .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| y))}", .part = "pub fn inner()->i32 { 7}", .edited = 2 },
         // Faults, with where they are.
         .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y|\n  true))}", .edited = 1 },

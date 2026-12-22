@@ -307,6 +307,9 @@ pub const Crate = struct {
     pub fn home(c: *const Crate, d: Def) *const Crate {
         return if (d.owner() == c.options.id) c else c.foreign.items[d.crate].?;
     }
+    pub fn count(c: *const Crate) usize {
+        return c.rows.len;
+    }
     pub fn row(c: *const Crate, d: Def) defs.Row {
         return c.home(d).rows.get(d.index);
     }
@@ -700,7 +703,7 @@ pub const Crate = struct {
         return .{ .res = .err };
     }
     pub fn add(c: *Crate, r: defs.Row, m: attrs_mod.Attrs) !Def {
-        if (c.splice) |s| return s.next(c, r, m);
+        if (c.splice) |s| if (try s.next(c, r, m)) |d| return d;
         const d = try Def.init(c.options.id, @intCast(c.rows.len));
         try c.rows.append(c.work, r);
         try c.sites.append(c.work, c.current);
@@ -713,6 +716,7 @@ pub const Crate = struct {
         if (m.lang) |s| try c.langs.append(c.a, .{ .name = s, .def = d });
         if (m.diagnostic) |s| try c.diagnostics.append(c.a, .{ .name = s, .def = d });
         try c.owners.put(c.work, r.place, c.ast(r.place.buffer).len(), d);
+        if (c.splice) |s| try s.added.append(c.work, d);
         return d;
     }
     pub fn parse(c: *Crate, v: tt.View, src: Str, from: @FieldType(defs.Source, "from"), kind: entry.Entry) !Place {

@@ -51,6 +51,7 @@ pub fn Database(comptime Names: type) type {
         crates: []const *const Names,
         symbols: *Symbols,
         types: ty.Types,
+        /// By place. `none` where a crate has room for one that an edit adds, or an edit took one away.
         definitions: []Def,
         offsets: []usize,
         /// Of this database's own definitions, like `expected` and `checks`.
@@ -80,6 +81,7 @@ pub fn Database(comptime Names: type) type {
         };
         const Told = struct { def: u64, state: State, reason: ids.Symbol };
 
+        /// `counts` are how many places each crate has.
         pub fn init(a: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32, above: ?*const Above) !DB {
             return initWithBase(a, a, symbols, global, crates, counts, lanes, null, above);
         }
@@ -114,6 +116,10 @@ pub fn Database(comptime Names: type) type {
             for (crates, counts, 0..) |cr, n, i| {
                 if (@hasField(Names, "obligations") and cr.obligations) db.obligations = true;
                 if (base == null or i >= base.?.crates.len) for (0..n) |j| {
+                    if (j >= cr.count()) {
+                        db.definitions[offsets[i] + j] = .none;
+                        continue;
+                    }
                     const d = try Def.init(@fromBackingInt(@as(u32, @intCast(i))), @intCast(j));
                     db.definitions[offsets[i] + j] = d;
                     const r = cr.row(d);
@@ -131,6 +137,12 @@ pub fn Database(comptime Names: type) type {
                 }
             }
             return db;
+        }
+
+        /// How many places the crate has.
+        pub fn room(db: *const DB, crate: u32) usize {
+            const end = if (crate + 1 < db.offsets.len) db.offsets[crate + 1] else db.definitions.len;
+            return end - db.offsets[crate];
         }
 
         pub fn worker(db: *DB, a: A, lane: u32) Worker {

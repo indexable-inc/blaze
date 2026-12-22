@@ -122,7 +122,7 @@ pub const Past = struct {
 /// What a check without a fault says to every later one with the same definitions: its graph, with who reads what, and
 /// its facts by position. A later one compares itself with this one, not with the last.
 pub const Base = struct {
-    names: []const u128,
+    names: []u128,
     digests: []u128,
     graph: Graph,
     places: []const u32,
@@ -151,7 +151,7 @@ pub const Base = struct {
             fact_at[places[f.what / 4] * 4 + f.what % 4] = @intCast(i);
         }
         const turned: Reuse.Turned = try .of(a, &g);
-        return .{ .names = facts.names, .digests = @constCast(facts.digests), .graph = g, .places = places, .offsets = turned.offsets, .readers = turned.readers, .fact_at = fact_at };
+        return .{ .names = @constCast(facts.names), .digests = @constCast(facts.digests), .graph = g, .places = places, .offsets = turned.offsets, .readers = turned.readers, .fact_at = fact_at };
     }
 
     /// Marks the questions that the graph has, by position times four plus `reads.Ask`.
@@ -160,8 +160,9 @@ pub const Base = struct {
     }
 };
 
-/// A program that differs from `base` in these bodies, and in nothing else.
-pub const Edit = struct { base: *const Base, edited: []const Def };
+/// A program that differs from `base` in these bodies, and in nothing else. They have definitions that the old ones had
+/// not, and those that are `gone` are in the database no more.
+pub const Edit = struct { base: *const Base, edited: []const Def, added: []const Def, gone: []const Def };
 /// By `reads.Ask`, the questions that were asked, and the answers that were only compared.
 pub const Counts = struct { asked: [3]usize = @splat(0), compared: usize = 0 };
 
@@ -196,10 +197,18 @@ pub const Reuse = struct {
         const base = edit.base;
         const lower = db.base.?;
         const facts: Facts = .{ .db = db, .crates = lower.crates.len, .below = lower.definitions.len, .names = base.names, .digests = base.digests };
+        facts.call(base.names, edit.added);
         return .{ .a = a, .backing = backing, .db = db, .facts = facts, .buckets = .empty, .key = undefined, .holds = .{}, .old = base.graph, .places = base.places };
     }
 
-    /// By `reads.Ask`, what has to be asked.
+    /// Null for a place without a definition, or none.
+    fn definition(r: *const Reuse, place: u32) ?Def {
+        if (place == gone) return null;
+        const d = r.db.definitions[r.facts.below + place];
+        return if (d == Def.none) null else d;
+    }
+
+    /// By `reads.Ask`, what has to be asked, but for what is new.
     pub fn left(r: *Reuse, edit: Edit, workers: []const *Database.Worker, team: Team) ![3][]const Def {
         const g = &r.old;
         var arena: std.heap.ArenaAllocator = .init(r.backing);
@@ -219,9 +228,9 @@ pub const Reuse = struct {
         const units = flat(g, .{ .kind = .unit, .index = 0 });
         for (try r.spread(a, &queue, .{ .offsets = edit.base.offsets, .readers = edit.base.readers }, workers, team)) |at| if (at >= units) {
             const what = g.units[at - units].what;
-            try out[what % 4].append(r.a, r.db.definitions[r.facts.below + r.places[what / 4]]);
+            if (r.definition(r.places[what / 4])) |d| try out[what % 4].append(r.a, d);
         };
-        for (edit.base.rest) |what| try out[what % 4].append(r.a, r.db.definitions[r.facts.below + what / 4]);
+        for (edit.base.rest) |what| if (r.definition(what / 4)) |d| try out[what % 4].append(r.a, d);
         for (&out) |*list| std.mem.sort(Def, list.items, {}, struct {
             fn before(_: void, x: Def, y: Def) bool {
                 return if (x.crate != y.crate) x.crate < y.crate else x.index < y.index;
@@ -347,7 +356,7 @@ pub const Reuse = struct {
                     if (seen.isSet(x.index)) continue;
                     seen.set(x.index);
                     const s = g.steps[x.index];
-                    if (s.digest != 0 and r.places[s.what / width] != gone) {
+                    if (s.digest != 0 and r.definition(r.places[s.what / width]) != null) {
                         try suspects.append(a, x.index);
                         continue;
                     }
