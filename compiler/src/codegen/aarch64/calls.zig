@@ -297,6 +297,25 @@ fn vector(self: Calls, i: ValueId, neon: ssa.VectorOp, vectors: []const u5, sum:
     const dst = self.locs[i];
     if (self.mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
     const args = self.func.callArgsOf(i);
+    if (neon == .cas128) {
+        if (args.len != 2) return error.UnsupportedOp;
+        if (self.mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
+        // x0 words, x1 address, x2:x3 expected, x4:x5 new, x6:x7 old. Storing the old value back on
+        // a mismatch is what makes the pair one read before Armv8.4.
+        try self.arguments(args, null);
+        return self.code.appendSlice(self.allocator, &.{
+            enc.ldp64(2, 3, 0, 0),
+            enc.ldp64(4, 5, 0, 2),
+            enc.ldaxp(6, 7, 1),
+            enc.cmpReg(6, 2),
+            enc.ccmpEq(7, 3),
+            enc.csel(9, 4, 6, .eq),
+            enc.csel(10, 5, 7, .eq),
+            enc.stlxp(8, 9, 10, 1),
+            enc.cbnzW(8, -6),
+            enc.stp64(6, 7, 0, 0),
+        });
+    }
     const reduction: Sum = if (neon == .sum) sum else if (neon == .vmask_u8x16) .bytes else .wrapping;
     const count = neon.arity();
     if (args.len != count) return error.UnsupportedOp;
@@ -342,6 +361,7 @@ fn vector(self: Calls, i: ValueId, neon: ssa.VectorOp, vectors: []const u5, sum:
             }
             return;
         },
+        .cas128 => unreachable, // returned above
         .splat, .vsplat64, .vsplat32, .viota64 => null,
         .vor128 => enc.orr16B(out_reg, n, m),
         .vadd_u8x16 => enc.neonBinary(0x4e208400, out_reg, n, m),

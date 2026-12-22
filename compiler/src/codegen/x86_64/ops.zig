@@ -15,7 +15,7 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
             // Both unsigned overflow and borrow are CF on x86.
             return b.appendSlice(a, &.{ 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0 }); // setc al; movzx eax,al
         },
-        .atomic_fence => return b.appendSlice(a, &.{ 0x0f, 0xae, 0xf0 }),
+        .atomic_fence => return if (x.aux == ssa.COMPILER_ONLY) {} else b.appendSlice(a, &.{ 0x0f, 0xae, 0xf0 }),
         else => {},
     }
     try c.read(x.lhs, .r10);
@@ -45,7 +45,7 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
         return enc.jccRel8(b, a, .ne, back(c, retry));
     }
     try c.read(x.rhs, .rax);
-    if (x.op == .atomic_rmw_sub) try b.appendSlice(a, &.{ 0x48, 0xf7, 0xd8 }); // neg rax
+    if (x.op == .atomic_rmw_sub) try enc.neg64(b, a, .rax);
     if (word and x.op != .atomic_cas) try b.append(a, 0x66);
     switch (x.op) {
         .atomic_store => return b.appendSlice(a, &.{ rex, if (byte) 0x88 else 0x89, 0x02 }),

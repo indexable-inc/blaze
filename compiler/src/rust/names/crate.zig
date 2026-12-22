@@ -208,17 +208,23 @@ pub const Crate = struct {
     pub fn attrs(c: *const Crate, d: Def) []const Place {
         return c.home(d).metadata.items[d.index].places;
     }
-    /// Whether this crate must enable a feature to use the item, and has not.
     pub fn gated(c: *const Crate, item: Def) bool {
-        if (item.owner() == c.options.id) return false;
+        return c.needs(item) != null;
+    }
+    pub fn enables(c: *const Crate, feature: Symbol) bool {
+        return std.mem.findScalar(Symbol, c.metadata.items[0].features.items, feature) != null;
+    }
+    /// The feature that this crate must enable to use the item, and has not.
+    pub fn needs(c: *const Crate, item: Def) ?Symbol {
+        if (item.owner() == c.options.id) return null;
         const h = c.home(item);
         var d = item;
         while (d != Def.none) : (d = h.row(d).parent) switch (h.metadata.items[d.index].stability) {
             .inherited => {},
-            .stable => return false,
-            .unstable => |feature| return std.mem.findScalar(ids.Symbol, c.metadata.items[0].features.items, feature) == null,
+            .stable => return null,
+            .unstable => |feature| return if (c.enables(feature)) null else feature,
         };
-        return false;
+        return null;
     }
     pub fn sources(c: *const Crate) []const defs.Source {
         return c.buffers.items;

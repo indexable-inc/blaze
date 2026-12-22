@@ -47,6 +47,8 @@ pub const Root = struct { name: S, scalar: tys.Prim, arity: ?usize = null };
 pub const Product = struct {
     roots: []const Root = &.{},
     test_mode: bool = false,
+    /// What the target declares, for a file compiled on its own.
+    cfg: []const @import("../names/cfg.zig").Value = &.{},
     entry: ssa.FnId = 0,
     module: ssa.Module = .{},
     chain: u32 = 0,
@@ -411,7 +413,12 @@ pub const Queue = struct {
         const q = self.q;
         if (q.kind(f.def) != .fn_ and q.kind(f.def) != .assoc_fn) return error.GapCallableShim;
         if (q.node(f.def) != .item_fn) return error.GapBodyOrigin;
-        if (has(q, f.def, "linkage")) return error.GapLinkage;
+        switch (adapters.linkage(q, f.def)) {
+            .external => {},
+            // A weak declaration is null where nothing defines it, which a call cannot say.
+            .weak => if (q.node(f.def).item_fn.body == .none) return error.GapLinkage,
+            .other => return error.GapLinkage,
+        }
         if (has(q, f.def, "export_name")) return error.GapExportName;
         const forward = self.dispatch.forwards.get(key);
         const foreign = forward == null and q.node(f.def).item_fn.body == .none;
@@ -602,16 +609,20 @@ pub const Queue = struct {
             }
             if (r != .cast or r.cast.kind != .unsize) continue;
             const old = body.statements[i].assign.value.cast;
-            const from = switch (old.value) {
-                .constant => |k| k.ty,
-                .copy, .move => |p| body.locals[@backingInt(p.local)].ty,
-            };
+            const from = try cfg.operandType(self.ts, body.locals, body.projections, old.value);
             // The vtable would hold T's impl: a represented type no longer names its witness.
             const seen = try self.concrete(from, args);
-            if (self.ts.tag(try places.pointee(self.ts, r.cast.ty)) == .dynamic and seen != try witness.represent(self.ts, seen)) return error.GapWitnessObject;
-            try self.dispatch.cast(self, g, r.cast, depth);
+            const plain = try witness.represent(self.ts, seen);
+            if (self.ts.tag(r.cast.ty) == .adt) {
+                if (seen != plain) return error.GapWitnessObject;
+                continue;
+            }
+            const object = try places.pointee(self.ts, r.cast.ty);
+            if (self.ts.tag(object) == .dynamic and seen != plain) return error.GapWitnessObject;
+            try self.dispatch.vtable(self, try places.pointee(self.ts, plain), object, depth);
         };
         var rewrite: intrinsics.Rewrite = .{ .a = self.scratch, .ts = self.ts, .b = &g, .blocks = blocks };
+        try @import("coerce.zig").structs(self, &rewrite, depth);
         for (blocks, 0..) |*block, i| {
             if (block.terminator != .call) continue;
             const rule = try self.dispatch.rule(self, block.terminator.call.callee) orelse continue;

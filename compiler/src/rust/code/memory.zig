@@ -224,6 +224,12 @@ pub const Memory = struct {
         return .{ .bytes = self.bytes.items[info.start..][0..info.size], .alignment = info.alignment, .undef = spans, .pointers = try pointers.toOwnedSlice(a) };
     }
 
+    pub fn fill(self: *Memory, dest: Pointer, size: u64, alignment: u32, byte: u8) Error!void {
+        const at = try self.access(dest, size, alignment, true);
+        @memset(self.bytes.items[at..][0..@intCast(size)], byte);
+        @memset(self.tags.items[at..][0..@intCast(size)], plain);
+    }
+
     /// Untyped copies include padding, uninitialized bytes and relocations.
     pub fn copy(self: *Memory, dest: Pointer, src: Pointer, size: u64, alignment: u32, nonoverlapping: bool) Error!void {
         const from = try self.access(src, size, alignment, false);

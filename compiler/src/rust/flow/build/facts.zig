@@ -8,6 +8,7 @@ const hir = @import("../../body/hir.zig");
 const ids = @import("../../ids.zig");
 const g = @import("../graph.zig");
 const linear = @import("../linear.zig");
+const patterns = @import("../../body/passes/patterns.zig");
 pub const Behavior = enum { copy, move, drop };
 pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 /// `bare`: every field of the type is a parameter itself or mentions none, so
@@ -39,11 +40,17 @@ pub const Facts = struct {
     variants: IdMap(struct { t: ty.Ty, index: u32 }, Variant) = .empty,
     drop_fields: IdMap(ty.Ty, ty.List) = .empty,
     behavior: IdMap(ty.Ty, Behavior) = .empty,
+    /// Types that nothing proves `Sized`. Their values have no temporary.
+    unsized: IdMap(ty.Ty, void) = .empty,
     statics: IdMap(ids.Def, ty.Mutability) = .empty,
     constants: IdMap(ids.Def, void) = .empty,
     /// The body's own generic arguments, which a `const` block inside it shares.
     generics: ty.List = .no_args,
     floats: IdMap(ids.Symbol, []const u8) = .empty,
+    /// What a pattern compares with, part by part, by its expression.
+    values: IdMap(hir.Expr, ty.Term) = .empty,
+    /// Compares two strings.
+    textual: ?@FieldType(typed.Resolution, "item") = null,
     closures: IdMap(ids.Def, usize) = .empty,
     unions: @import("../unions.zig").Facts = .{},
     missing_index: bool = false,
@@ -125,6 +132,72 @@ pub const Facts = struct {
         return most;
     }
 
+    fn variant(f: *Facts, solver: anytype, value: ty.Ty, index: u32) anyerror!void {
+        const a = solver.table.a;
+        const ts = solver.ts;
+        const q = solver.q;
+        const k = ts.get(value);
+        if (k != .adt) return error.GapVariantType;
+        const slot = try f.variants.getOrPut(a, .{ .t = value, .index = index });
+        if (slot.found_existing) return;
+        const info = try q.adt(k.adt.def);
+        if (info.kind == .union_ or index >= info.variants.len) return error.GapVariantPattern;
+        const tag = try f.tags.getOrPut(a, value);
+        if (!tag.found_existing) tag.value_ptr.* = .prim(info.repr.int orelse .isize);
+        const row = info.variants[index];
+        if (row.shape == .record) {
+            for (row.fields, 0..) |field, i| try f.field_index.put(a, .{ .def = row.def, .name = q.name(field) }, @intCast(i));
+        }
+        const elems = try a.alloc(ty.Arg, row.fields.len);
+        for (row.fields, elems) |field, *elem| {
+            const ft = try types.fold.erase(ts, try types.fold.subst(ts, try q.typeOf(field), k.adt.args));
+            _ = try f.classify(solver, ft, 0);
+            elem.* = .of(.ty, ft);
+        }
+        slot.value_ptr.* = .{ .def = row.def, .tag = if (info.kind == .enum_) tag.value_ptr.* else null, .elems = try ts.list(elems) };
+    }
+
+    /// The variants that the parts of a constant have.
+    fn spelled(f: *Facts, solver: anytype, v: ty.Term, depth: usize) anyerror!void {
+        if (depth >= 128) return error.GapPatternDepth;
+        const ts = solver.ts;
+        if (ts.tag(v) != .ct_tree) return;
+        const x = ts.get(v).ct_tree;
+        var items = ts.items(x.fields);
+        if (ts.tag(x.ty) == .adt) {
+            const enumeration = (try solver.q.adt(ts.get(x.ty).adt.def)).kind == .enum_;
+            try f.variant(solver, x.ty, if (enumeration) ts.get(items[0].term()).ct_int.w0 else 0);
+            if (enumeration) items = items[1..];
+        }
+        for (items) |part| try f.spelled(solver, part.term(), depth + 1);
+    }
+
+    fn tested(f: *Facts, solver: anytype, h: *const hir.Body, t: *const typed.Typed, i: usize) anyerror!void {
+        const ts = solver.ts;
+        const p = t.pat_ty[i];
+        if (ts.tag(p) == .prim) return;
+        const e = switch (h.pats[i]) {
+            .value => |e| e,
+            .path => patterns.compared(h, t, i) orelse return,
+            else => return,
+        };
+        if (patterns.textual(ts, p)) {
+            if (f.textual == null) f.textual = try @import("../../body/check/operator.zig").textual(ts, solver.q);
+            return;
+        }
+        const node = h.exprs[@backingInt(e)];
+        const v = if (node == .lit) blk: {
+            if (node.lit != .byte_str or ts.tag(p) != .ref) return;
+            const text = solver.q.text(node.lit.byte_str);
+            const bytes = try solver.table.a.alloc(ty.Arg, text.len);
+            for (text, bytes) |c, *arg| arg.* = .of(.const_, try ts.make(.{ .ct_int = .{ .ty = .prim(.u8), .w0 = c, .w1 = 0, .w2 = 0, .w3 = 0 } }));
+            const all = try ts.make(.{ .ct_tree = .{ .ty = ts.get(p).ref.ty, .fields = try ts.list(bytes) } });
+            break :blk try ts.make(.{ .ct_tree = .{ .ty = p, .fields = try ts.list(&.{.of(.const_, all)}) } });
+        } else try patterns.Constants.value(ts, h, t, solver.q, e) orelse return error.GapOpenConstantPattern;
+        try f.values.put(solver.table.a, e, v);
+        try f.spelled(solver, v, 0);
+    }
+
     // A body can mention types whose storage it never owns. Leave incomplete
     // queries absent so only a use that needs their behavior reports a gap.
     fn classify(f: *Facts, solver: anytype, v: ty.Ty, depth: usize) anyerror!?Behavior {
@@ -135,8 +208,16 @@ pub const Facts = struct {
         const mode: Behavior = switch (ts.get(v)) {
             .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
             // The bound can come through a supertrait.
-            .param => if (solver.q.lang(.copy) == null) .drop else try abstract(solver, v) orelse return null,
+            .param => blk: {
+                if (solver.q.lang(.sized)) |sized| if ((try solver.require(sized, v)).status != .yes) try f.unsized.put(solver.table.a, v, {});
+                break :blk if (solver.q.lang(.copy) == null) .drop else try abstract(solver, v) orelse return null;
+            },
             .ref => |r| if (r.mutability == .mut) .move else .copy,
+            // Only its vtable knows what it owns.
+            .dynamic => blk: {
+                try f.unsized.put(solver.table.a, v, {});
+                break :blk .drop;
+            },
             inline .pattern, .via => |p| try f.classify(solver, p.ty, depth + 1) orelse return null,
             .tuple => |tuple| blk: {
                 var result: Behavior = .copy;
@@ -179,7 +260,11 @@ pub const Facts = struct {
                 if (alias.kind == .opaque_ or alias.kind == .inherent) return null;
                 var concrete = v;
                 if ((try solver.normalize(&concrete)).status != .yes) return null;
-                if (concrete != v) break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
+                if (concrete != v) {
+                    // The body checker owes for naming the type. Here only a proof of `Copy` counts.
+                    solver.table.owed.shrinkRetainingCapacity(debts);
+                    break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
+                }
                 if (alias.kind != .projection or !ts.flags(v).has_param) return null;
                 break :blk try abstract(solver, v) orelse return null;
             },
@@ -190,7 +275,10 @@ pub const Facts = struct {
                 if (flags.has_alias) {
                     var normalized = v;
                     if ((try solver.normalize(&normalized)).status != .yes) return null;
-                    if (normalized != v) break :blk try f.classify(solver, normalized, depth + 1) orelse return null;
+                    if (normalized != v) {
+                        solver.table.owed.shrinkRetainingCapacity(debts);
+                        break :blk try f.classify(solver, normalized, depth + 1) orelse return null;
+                    }
                 }
                 if (flags.has_unevaluated) return null;
                 const copy = solver.q.lang(.copy) orelse return null;
@@ -226,7 +314,7 @@ pub const Facts = struct {
 
 // Only an explicit positive bound licenses a copy before monomorphization.
 // Region erasure must not turn a lifetime-specific bound into a blanket one.
-fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def) !ty.List {
+pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def) !ty.List {
     const copy = q.lang(.copy) orelse return .no_args;
     var preds: std.ArrayList(ty.Arg) = .empty;
     var d = owner;
@@ -369,30 +457,8 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         const info = try q.adt(ts.get(from).adt.def);
         if (info.kind == .enum_) try facts.tags.put(a, from, .prim(info.repr.int orelse .isize));
     }
-    for (t.pat_resolution, t.pat_ty) |res, value| {
-        if (res != .variant) continue;
-        const k = ts.get(value);
-        if (k != .adt) return error.GapVariantType;
-        const slot = try facts.variants.getOrPut(a, .{ .t = value, .index = res.variant });
-        if (slot.found_existing) continue;
-        const info = try q.adt(k.adt.def);
-        if (info.kind == .union_ or res.variant >= info.variants.len) return error.GapVariantPattern;
-        const tag = try facts.tags.getOrPut(a, value);
-        if (!tag.found_existing) {
-            tag.value_ptr.* = .prim(info.repr.int orelse .isize);
-        }
-        const variant = info.variants[res.variant];
-        const fields = variant.fields;
-        if (variant.shape == .record) {
-            for (fields, 0..) |field, index| try facts.field_index.put(a, .{ .def = variant.def, .name = q.name(field) }, @intCast(index));
-        }
-        const elems = try a.alloc(ty.Arg, fields.len);
-        for (fields, elems) |field, *elem| {
-            const ft = try types.fold.erase(ts, try types.fold.subst(ts, try q.typeOf(field), k.adt.args));
-            _ = try facts.classify(&solver, ft, 0);
-            elem.* = .of(.ty, ft);
-        }
-        slot.value_ptr.* = .{ .def = variant.def, .tag = if (info.kind == .enum_) tag.value_ptr.* else null, .elems = try ts.list(elems) };
+    for (t.pat_resolution, t.pat_ty, 0..) |res, value, i| {
+        if (res == .variant) try facts.variant(&solver, value, res.variant) else try facts.tested(&solver, h, t, i);
     }
     for (t.adjusts) |adj| _ = try facts.classify(&solver, adj.target, 0);
     for (h.exprs) |node| if (node == .const_block) {

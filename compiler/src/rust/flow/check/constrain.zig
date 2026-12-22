@@ -87,6 +87,8 @@ pub fn Constraints(comptime Q: type) type {
         sources: IdMap(T, []const Row) = .empty,
         goals: IdMap(T, void) = .empty,
         autos: IdMap(T, bool) = .empty,
+        /// Structs whose fields `implied` has read.
+        read_fields: IdMap(T, void) = .empty,
         budget: u32 = 1 << 16,
         /// Some promise is missing. A failure is then no proof that the body is wrong.
         vague: bool = false,
@@ -668,7 +670,7 @@ pub fn Constraints(comptime Q: type) type {
                     for (try s.q.itemBounds(v.def)) |p| try preds.append(s.a, try fold.subst(s.ts, p, args));
                 },
                 .dynamic => |v| for (s.ts.items(try s.open(v.preds, v.regions, false))) |p|
-                    try preds.append(s.a, try evidence.existential(s, t, p.term())),
+                    try preds.append(s.a, try evidence.existential(s, t, p.term(), 0)),
                 else => {},
             }
             const list = try s.rows(preds.items);
@@ -1268,7 +1270,7 @@ pub fn Constraints(comptime Q: type) type {
                     try s.relate(p.dynamic.region, k.dynamic.region, .co, 0);
                 } else try s.outlive(x, try s.free(k.dynamic.region), 0);
                 const preds = try s.open(k.dynamic.preds, k.dynamic.regions, true);
-                for (s.ts.items(preds)) |pred| try s.prove(try evidence.existential(s, x, pred.term()), depth + 1);
+                for (s.ts.items(preds)) |pred| try s.prove(try evidence.existential(s, x, pred.term(), 0), depth + 1);
                 return;
             }
             switch (p) {
@@ -1468,6 +1470,11 @@ pub fn Constraints(comptime Q: type) type {
                         else => {},
                     };
                     for (s.ts.items(v.args)) |arg| try s.implied(arg.term(), depth);
+                    // A bound that a field needs is not written, unless it is `'static`.
+                    if (s.ts.items(v.args).len < 2 or !s.ts.flags(v.args).has_infer) return;
+                    if ((try s.read_fields.getOrPut(s.a, t)).found_existing) return;
+                    for ((try s.q.adt(v.def)).variants) |variant| for (variant.fields) |f|
+                        try s.implied(try fold.subst(s.ts, try s.q.typeOf(f), v.args), depth);
                 },
                 .list => |args| for (args) |arg| try s.implied(arg.term(), depth),
                 .tuple => |v| try s.implied(v.elems, depth),
