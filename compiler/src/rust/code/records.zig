@@ -25,15 +25,20 @@ pub const Record = struct {
     info: layout.Layout,
     c: bool,
     enumeration: ?enums.Enum = null,
+    /// A union: every field starts at the first byte.
+    overlay: bool = false,
+    /// Why this type has no record. Only a use of the layout reports it.
+    fault: ?anyerror = null,
 
+    /// Its fields, if any, hold no bytes either.
     pub fn emptyRecord(rec: Record) bool {
         if (rec.enumeration) |e| return e.info.size == 0 and e.payload == null and !e.memory;
-        return rec.fields.len == 0 and rec.info.size == 0 and rec.info.metadata == .none;
+        return rec.info.size == 0 and rec.info.metadata == .none;
     }
     /// One or two scalar fields that fill registers without a memory copy.
     pub fn scalars(rec: Record, ts: ty.Types) bool {
         const info = rec.info;
-        if (rec.enumeration != null or info.metadata != .none or info.offsets.len != rec.fields.len) return false;
+        if (rec.enumeration != null or rec.overlay or info.metadata != .none or info.offsets.len != rec.fields.len) return false;
         if (!rec.compact()) {
             if (info.size != 16 or info.alignment != 8 or rec.fields.len != 2 or info.offsets[0] != 0 or info.offsets[1] != 8) return false;
             for (rec.fields) |field| if (field != ty.Ty.prim(.f64) and !wordField(ts, field)) return false;
@@ -46,8 +51,16 @@ pub const Record = struct {
         }
         return true;
     }
+    /// The fields an aggregate fills: all of a struct's, one of a union's.
+    fn written(rec: Record, ts: ty.Types, t: ty.Ty, adt: @FieldType(g.Aggregate, "adt")) !g.Range {
+        const def = ts.get(t).adt;
+        if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or (adt.active_field != null) != rec.overlay) return error.InvalidRecord;
+        const active = adt.active_field orelse return .{ .len = @intCast(rec.fields.len) };
+        if (active >= rec.fields.len) return error.InvalidRecord;
+        return .{ .start = active, .len = 1 };
+    }
     pub fn compact(rec: Record) bool {
-        return rec.enumeration == null and (rec.fields.len == 1 or rec.fields.len == 2) and (rec.info.size == 1 or rec.info.size == 2 or rec.info.size == 4 or rec.info.size == 8);
+        return rec.enumeration == null and !rec.overlay and rec.info.class != .vector and (rec.fields.len == 1 or rec.fields.len == 2) and (rec.info.size == 1 or rec.info.size == 2 or rec.info.size == 4 or rec.info.size == 8);
     }
     pub fn singles(rec: Record) bool {
         return rec.compact() and rec.fields.len == 2 and rec.fields[0] == ty.Ty.prim(.f32) and rec.fields[1] == ty.Ty.prim(.f32);
@@ -81,13 +94,60 @@ pub const Record = struct {
             const e = try enums.Enum.query(cache, t);
             return .{ .fields = &.{}, .info = e.info, .c = adt.repr.c, .enumeration = e };
         }
-        if (adt.kind != .struct_ or adt.variants.len != 1 or adt.repr.simd) return error.GapRecordKind;
+        if (adt.variants.len != 1) return error.InvalidRecord;
         const ids = adt.variants[0].fields;
         const fields = try cache.arena.alloc(ty.Ty, ids.len);
         for (ids, fields) |id, *field| field.* = try @import("../types/fold.zig").erase(ts, try cache.fieldType(id, a.args));
-        return .{ .fields = fields, .info = try cache.get(t), .c = adt.repr.c };
+        var info = try cache.get(t);
+        const overlay = adt.kind == .union_;
+        // Neither layout lists offsets, and in both every field is at zero.
+        if (overlay or adt.repr.simd) {
+            const offsets = try cache.arena.alloc(u64, fields.len);
+            @memset(offsets, 0);
+            info.offsets = offsets;
+        }
+        return .{ .fields = fields, .info = info, .c = adt.repr.c, .overlay = overlay };
     }
 };
+
+/// Record the layouts that code using a value of type `t` can ask for: its own, those of the
+/// fields inside it, and, for a pointer, those of what it points at.
+/// The pointee of a field needs only whether the pointer is thin, or types that grow would never end.
+pub fn remember(table: *Table, gpa: std.mem.Allocator, cache: anytype, t: ty.Ty) !void {
+    const ts: ty.Types = cache.types;
+    try inside(table, gpa, cache, t);
+    switch (ts.get(t)) {
+        inline .ref, .ptr => |p| try inside(table, gpa, cache, p.ty),
+        .adt, .tuple => if (table.get(t)) |rec| if (rec.fault) |err| return err,
+        else => {},
+    }
+}
+fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, t: ty.Ty) !void {
+    const ts: ty.Types = cache.types;
+    switch (ts.get(t)) {
+        inline .array, .slice => |s| return inside(table, gpa, cache, s.elem),
+        inline .ref, .ptr => |p, kind| {
+            const tag = ts.tag(p.ty);
+            if ((tag != .adt and tag != .tuple) or table.contains(t)) return;
+            // A closure's captures are a record that no item declares, so only the table knows it.
+            const known = if (table.get(p.ty)) |pointee| if (pointee.fault == null) layout.pointer(kind == .ref, pointee.info.metadata) else null else null;
+            const rec: Record = if (if (known) |info| info else cache.get(t)) |info| .{ .fields = &.{}, .info = info, .c = false } else |err| try failed(err);
+            return table.put(gpa, t, rec);
+        },
+        .adt, .tuple => {
+            if (t == ty.Ty.unit or table.contains(t)) return;
+            const rec = Record.query(cache, t) catch |err| try failed(err);
+            try table.put(gpa, t, rec);
+            for (rec.fields) |field| try inside(table, gpa, cache, field);
+            if (rec.enumeration) |e| for (e.variants) |types| for (types) |field| try inside(table, gpa, cache, field);
+        },
+        else => {},
+    }
+}
+fn failed(err: anyerror) !Record {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    return .{ .fields = &.{}, .info = .{}, .c = false, .fault = err };
+}
 
 /// A record whose fields travel as scalar words.
 pub fn pair(ts: ty.Types, table: ?*const Table, t: ty.Ty) !Record {
@@ -108,13 +168,12 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             try values.put(c, dest, try values.read(c, op));
         },
         .aggregate => |ag| {
-            if (ag.kind != .adt or ag.fields.len != rec.fields.len) return error.InvalidRecord;
-            const adt = ag.kind.adt;
-            const def = c.ts.get(dest.t).adt;
-            if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or adt.active_field != null) return error.InvalidRecord;
+            if (ag.kind != .adt) return error.InvalidRecord;
+            const part = try rec.written(c.ts, dest.t, ag.kind.adt);
+            if (ag.fields.len != part.len) return error.InvalidRecord;
             const fields = try lower.range(g.Operand, c.body.operands, ag.fields);
             if (rec.emptyRecord()) return;
-            if (!rec.scalars(c.ts)) return values.aggregate(c, dest, fields, rec.fields, rec.info.offsets);
+            if (!rec.scalars(c.ts)) return values.aggregate(c, dest, fields, rec.fields[part.start..][0..part.len], rec.info.offsets[part.start..][0..part.len]);
             var parts: [2]V = @splat(ssa.NONE);
             for (fields, rec.fields, parts[0..fields.len]) |op, t, *v| {
                 if (try c.operandType(op) != t) return error.InvalidField;
@@ -230,10 +289,8 @@ const eval = @import("eval.zig");
 pub fn evalAggregate(self: *eval.Frame, dst: eval.Slot, ag: @FieldType(g.Rvalue, "aggregate")) !void {
     const rec = try lookup(self.table, dst.t);
     if (rec.enumeration) |e| return enums.evalAggregate(self, dst, e, ag);
-    const adt = ag.kind.adt;
-    const def = self.ts.get(dst.t).adt;
-    if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or adt.active_field != null) return error.InvalidRecord;
-    try evalFields(self, dst, ag.fields, rec.fields, rec.info.offsets);
+    const part = try rec.written(self.ts, dst.t, ag.kind.adt);
+    try evalFields(self, dst, ag.fields, rec.fields[part.start..][0..part.len], rec.info.offsets[part.start..][0..part.len]);
 }
 /// An operand may read the destination, so build the value beside it.
 pub fn evalFields(self: *eval.Frame, dst: eval.Slot, ops: g.Range, fields: []const ty.Ty, offsets: []const u64) !void {
@@ -297,7 +354,9 @@ test "rust.code record field projections preserve both words" {
 }
 
 pub fn lookup(table: ?*const Table, t: ty.Ty) !Record {
-    return (table orelse return error.GapRecordLayout).get(t) orelse error.GapRecordLayout;
+    const rec = (table orelse return error.GapRecordLayout).get(t) orelse return error.GapRecordLayout;
+    if (rec.fault) |err| return err;
+    return rec;
 }
 
 /// Every C convention here passes these records by the same rules. Float

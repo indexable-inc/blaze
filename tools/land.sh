@@ -21,6 +21,9 @@ retry git fetch -q origin main
 # Squashed at the end, so a merge gives the same result and keeps resolved conflicts resolved.
 git merge -q --no-edit origin/main
 if ! git diff --quiet origin/main HEAD -- compiler; then
+    # Merged branches are often unformatted. That is not a reason to run the gate twice.
+    (cd compiler && zig fmt . > /dev/null)
+    git diff --quiet || git commit -qam "Format"
     log=$(mktemp)
     if ! (cd compiler && zig build gate --summary all) > "$log" 2>&1; then
         grep -E '^FAIL|error:|passed,' "$log" | head -40 >&2 || true
