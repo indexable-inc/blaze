@@ -173,6 +173,36 @@ pub const all = [_]Program{
     \\    match r { Ok(()) => 1, Err(x) => match x.downcast::<String>() { Ok(s) => s.len() as i32, Err(_) => 2 } }
     \\}
     },
+    .{ .name = "formats", .body =
+    \\macro_rules! nine { () => { 9 } }
+    \\macro_rules! nest { ($($t:tt)*) => { format_args!($($t)*) } }
+    \\fn show(a: std::fmt::Arguments) { println!("{:?} {}", a.as_str(), a) }
+    \\fn payload(f: fn()) -> i32 {
+    \\    let x = std::panic::catch_unwind(f).unwrap_err();
+    \\    if let Some(s) = x.downcast_ref::<&'static str>() { println!("str {s}"); 1 } else { println!("String {}", x.downcast_ref::<String>().unwrap()); 2 }
+    \\}
+    \\fn run() -> i32 {
+    \\    let x = 1; let w = 5usize;
+    \\    show(format_args!(""));
+    \\    show(format_args!("plain {{}}"));
+    \\    show(format_args!("A {} {} {} {}", 3, 0xffu8, "s{}\n", r"raw"));
+    \\    show(format_args!("B {} {} {}", -1, 'c', true));
+    \\    show(format_args!("D {:?} {:?} {:5}", 3, "s", 3));
+    \\    show(format_args!("E {0} {0:?} {0}", 7));
+    \\    show(format_args!("F {} {}", &8, (&(&"z"))));
+    \\    show(format_args!("G {} {}", nine!(), concat!("a", 1)));
+    \\    show(format_args!("H {:w$} {}", x, w));
+    \\    show(format_args!("I {} {}", format_args!("n{}{x}", x), nest!("m{:?}", x)));
+    \\    show(format_args!("J {0} {0}", format_args!("n{}", x)));
+    \\    show(format_args!("K {:?} {:9}", format_args!("n{}", x), format_args!("{:1$}", x, w)));
+    \\    show(format_args!("N {} {}", &mut 8, {8}));
+    \\    show(format_args!("O {} {}", 340282366920938463463374607431768211455u128, 1_0i8));
+    \\    show(format_args!("P {n} {n} {}", 1, n = 4));
+    \\    show(format_args!("Q {} {:1$}", x, 5));
+    \\    show(format_args!("S {} {}", &format_args!("n{}", x), format_args!("lit")));
+    \\    payload(|| panic!("plain")) | payload(|| panic!("gone {}", 3)) << 2 | payload(|| { let n = std::env::args().count(); panic!("gone {}", n) }) << 4
+    \\}
+    },
     .{ .name = "raw_compare", .body =
     \\trait Speak { fn id(&self) -> u8; }
     \\impl Speak for u8 { fn id(&self) -> u8 { *self } }
