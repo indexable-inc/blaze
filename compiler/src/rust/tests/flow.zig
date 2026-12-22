@@ -869,6 +869,19 @@ test "rust.flow a closure that indexes a captured slice reads its length from th
         .{ "fn f(p:&mut Pr<'_>)->i32 {let mut c=|i:usize|{p.a[i]=1;}; p.b=2; c(1); p.b} struct Pr<'a>{a:&'a mut [i32],b:i32}", 0 },
         .{ "fn f(s:&[i32])->i32 {let c=||{let d=|i:usize|s[i]; d(0)+d(1)}; c()}", 0 },
         .{ "fn f(s:&[i32])->i32 {let c=||match *s {[a,..,b]=>a+b,_=>0}; c()}", 0 },
+        // The slice is the last field behind the pointer.
+        .{ "fn f(s:&W,i:usize)->i32 {s.b.c[i]} struct W{a:i32,b:V} struct V{c:[i32]}", 0 },
+        .{ "fn f(s:&W)->i32 {match s.b {[a,..,b]=>a+b,_=>0}} struct W{a:i32,b:[i32]}", 0 },
+        .{ "fn f(s:&mut W) {let r=&mut s.b[0]; s.b[1]=2; *r=1;} struct W{a:i32,b:[i32]}", 506 },
+        .{ "fn f(s:&mut [i32]) {let r=&mut s[0]; s[1]=2; *r=1;}", 506 },
+        .{ "fn f(s:&mut W) {let r=&mut s.a; s.b[1]=2; *r=1;} struct W{a:i32,b:[i32]}", 0 },
+        .{ "fn f(s:&mut W)->i32 {let r=&mut s.a; let x=s.b[1]; *r=1; x} struct W{a:i32,b:[i32]}", 0 },
+        .{ "fn f(s:&mut W)->i32 {let r=&mut s.a; let x=match s.b {[x,..]=>x,_=>0}; *r=1; x} struct W{a:i32,b:[i32]}", 0 },
+        .{ "fn f(s:&mut W) {let r=&mut s.b; s.b[1]=2; r[0]=1;} struct W{a:i32,b:[i32]}", 503 },
+        .{ "fn f(s:&mut W)->i32 {let r=&mut s.b[0]; let x=match s.b {[]=>0,_=>1}; *r=1; x} struct W{a:i32,b:[i32]}", 503 },
+        .{ "fn f(s:&mut [i32])->i32 {let r=&mut s[0]; let x=match *s {[]=>0,_=>1}; *r=1; x}", 503 },
+        .{ "fn f(s:&W)->i32 {let c=|i:usize|s.b[i]+s.a; c(0)} struct W{a:i32,b:[i32]}", 0 },
+        .{ "fn f(s:&mut W)->i32 {let mut c=|i:usize|{s.b[i]=1;}; s.a=2; c(1); s.a} struct W{a:i32,b:[i32]}", 0 },
     });
 }
 
