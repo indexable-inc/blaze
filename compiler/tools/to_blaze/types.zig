@@ -22,6 +22,11 @@ pub const Int = struct {
     pub fn width(self: Int) u16 {
         return if (self.bits == 0) 64 else self.bits;
     }
+    pub fn holds(self: Int, value: i128) bool {
+        const bits = self.width() - @intFromBool(self.signed);
+        if (value < 0) return self.signed and (bits >= 127 or value >= -(@as(i128, 1) << @intCast(bits)));
+        return bits >= 127 or value < @as(i128, 1) << @intCast(bits);
+    }
     /// Whether every value of `self` is a value of `to`.
     pub fn fits(self: Int, to: Int) bool {
         if (self.signed and !to.signed) return false;
@@ -111,6 +116,15 @@ pub const Decl = struct {
     needs_name: bool = false,
     needs_from: bool = false,
     emitted: bool = false,
+    /// Made by `@Enum`: it is an enum, and which names it has is not known here.
+    computed: bool = false,
+    /// The enum of a union's tags, once something names it, and back.
+    tags: ?*Inst = null,
+    of_union: ?*Inst = null,
+
+    pub fn has(self: *const Decl, name: []const u8) bool {
+        return self.kind != .@"struct" and (self.computed or self.fields.contains(name));
+    }
 };
 
 /// A container as seen from one place: a generic one has the arguments in `scope`.
@@ -297,6 +311,13 @@ pub const Types = struct {
         var buffer: [2]Node.Index = undefined;
         if (tree.fullContainerDecl(&buffer, init) != null) _ = try self.declare(scope.file, init, name, parent);
         const ty = try self.of(scope, init);
+        if (!ty.known() and std.ascii.isUpper(name[0]) and std.mem.indexOf(u8, scope.file.text(init), "@Enum(") != null) {
+            const inst = try self.a.create(Inst);
+            const d = try self.a.create(Decl);
+            d.* = .{ .file = scope.file, .node = init, .kind = .@"enum", .name = name, .parent = parent, .tagged = true, .computed = true, .emitted = true };
+            inst.* = .{ .decl = d, .scope = scope };
+            return self.metaOf(.{ .inst = inst });
+        }
         if (ty == .meta and ty.meta.* == .inst) {
             const d = ty.meta.inst.decl;
             if (d.name.len == 0) d.name = name;
@@ -476,6 +497,7 @@ pub const Types = struct {
                     return self.eval(r.scope, proto.ast.return_type.unwrap() orelse return .unknown);
                 }
                 if (callee != .func) return .unknown;
+                if (!callee.func.file.ours) if (try self.reflected(callee.func, scope, call.ast)) |t| return t;
                 return self.returnOf(callee.func, scope, call.ast.params);
             },
             .struct_init, .struct_init_comma, .struct_init_one, .struct_init_one_comma => {
@@ -519,6 +541,57 @@ pub const Types = struct {
             .block, .block_semicolon, .block_two, .block_two_semicolon => return if (tree.tokenTag(tree.firstToken(node)) == .identifier) .unknown else .void,
             else => return .unknown,
         }
+    }
+
+    /// The enum of a union's tags, as `std.meta.Tag` gives it.
+    pub fn tagsOf(self: *Types, inst: *Inst) Error!?Ty {
+        const d = inst.decl;
+        if (d.kind != .@"union" or !d.tagged) return null;
+        if (d.arg) |arg| if (!std.mem.eql(u8, d.file.text(arg), "enum")) {
+            const t = try self.eval(inst.scope, arg);
+            if (t == .inst) return t;
+        };
+        if (d.tags == null) {
+            const tags = try self.a.create(Decl);
+            tags.* = .{ .file = d.file, .node = d.node, .kind = .@"enum", .name = try std.fmt.allocPrint(self.a, "{s}Tag", .{d.name}), .parent = d.parent, .fields = d.fields, .tagged = true, .emitted = true, .of_union = inst };
+            const made = try self.a.create(Inst);
+            made.* = .{ .decl = tags, .scope = inst.scope };
+            d.tags = made;
+        }
+        return .{ .inst = d.tags.? };
+    }
+    /// Library functions whose result comes from `@typeInfo`, which this pass does not run.
+    fn reflected(self: *Types, f: *Func, scope: *Scope, call: Ast.full.Call.Components) Error!?Ty {
+        const file = std.fs.path.basename(f.file.path);
+        const eql = std.mem.eql;
+        if (eql(u8, file, "meta.zig") and call.params.len == 1) {
+            if (eql(u8, f.name, "Tag")) {
+                const t = try self.eval(scope, call.params[0]);
+                if (t != .inst) return null;
+                if (t.inst.decl.kind == .@"enum") return try self.metaOf(try self.backing(t.inst.decl, t.inst.scope));
+                return try self.metaOf((try self.tagsOf(t.inst)) orelse return null);
+            }
+            if (eql(u8, f.name, "activeTag")) {
+                const t = (try self.of(scope, call.params[0])).place();
+                return if (t == .inst) self.tagsOf(t.inst) else null;
+            }
+            if (eql(u8, f.name, "Child") or eql(u8, f.name, "Elem")) {
+                const t = try self.eval(scope, call.params[0]);
+                const child = if (t == .optional) t.optional.* else t.element();
+                return if (child.known()) try self.metaOf(child) else null;
+            }
+        }
+        if (eql(u8, file, "multi_array_list.zig") and eql(u8, f.name, "items") and call.params.len == 1) {
+            const row = switch (try self.lookup(f.scope, "T")) {
+                .local => |l| l.ty,
+                else => return null,
+            };
+            const name = std.mem.trimStart(u8, scope.file.text(call.params[0]), ".");
+            if (row != .meta or row.meta.* != .inst) return null;
+            const t = (try self.fieldType(row.meta.inst, name)) orelse return null;
+            return .{ .ptr = .{ .child = try self.new(t), .size = .slice, .is_const = false } };
+        }
+        return null;
     }
 
     /// Whether the place an expression names may be written.
@@ -610,7 +683,7 @@ pub const Types = struct {
         if (t == .meta) switch (t.meta.*) {
             .inst => |inst| {
                 if (inst.decl.members.get(name)) |node| return self.memberType(inst, node);
-                if (inst.decl.fields.get(name) != null and inst.decl.kind != .@"struct") return .{ .inst = inst };
+                if (inst.decl.has(name)) return .{ .inst = inst };
                 return .unknown;
             },
             .err => return .{ .err = t.meta.err },

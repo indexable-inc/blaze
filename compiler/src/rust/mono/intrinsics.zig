@@ -32,6 +32,8 @@ pub const Rule = union(enum) {
     unreachable_,
     /// Calls one of two functions with the first argument spread out.
     select_eval,
+    /// A C library function with this name takes the same arguments.
+    symbol: []const u8,
 };
 
 const rules = std.StaticStringMap(Rule).initComptime(.{
@@ -83,6 +85,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "assume", .assume },
     .{ "unreachable", .unreachable_ },
     .{ "const_eval_select", .select_eval },
+    .{ "compare_bytes", Rule{ .symbol = "memcmp" } },
 });
 
 /// Null means an ordinary function, including an intrinsic whose library body is its definition.
@@ -217,7 +220,7 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .select_eval => return error.InvalidIntrinsic,
+            .unreachable_, .select_eval, .symbol => return error.InvalidIntrinsic,
             .bits => |op| op.arity(),
             .fact, .check, .inhabited => 0,
             .skip => args.len,
@@ -227,7 +230,7 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .select_eval => unreachable,
+            .unreachable_, .select_eval, .symbol => unreachable,
             .bits => |op| try bits.lower(r, block, op, args, generics[0].term(), dest),
             .binary => |op| .{ .binary = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .unchecked => |op| .{ .unchecked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },

@@ -441,8 +441,8 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         if (replay) |*r| try r.outputs(a, &plan, .library);
         current = .{ .io = io, .base = dir, .outputs = if (replay) |r| r.store.home else null };
         const graph_ns = now() - started;
-        var front: Session = .{ .a = a, .symbols = shared, .libraries = &.{}, .scratch = .init(backing) };
-        defer front.scratch.deinit();
+        var front: Session = .{ .a = a, .symbols = shared, .libraries = &.{}, .lane = .init(backing) };
+        defer front.lane.deinit();
         var requested: std.StringHashMapUnmanaged(void) = .empty;
         var all = corpus != null;
         if (vendored) for (explicit) |root| {

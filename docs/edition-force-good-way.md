@@ -212,7 +212,7 @@ Prevent authority widening through `RootReader::new`, `Io::beside`, Landlock `op
 The last of the 8 tracks sets five rules for `blaze-2026.11` and later.
 
 1. **One canonical way per concept** (`forces_single_canonical_syntax`). Reverse three earlier choices.
-   - **8A. Syntax.** Replace inferred `.Variant` with `Enum::Variant`, Elvis `?:` with `Option`/`Result` combinators or `match`, and `f"..."` interpolation with the single macro-free `bstd::fmt::format`/`println` API. Remove the old forms. Keep `|>` and postfix `.match`.
+   - **8A. Syntax.** Keep inferred `.Variant` and `.{ field: value }`: they take the type expected at that place and search no other. Replace Elvis `?:` with `Option`/`Result` combinators or `match`, and `f"..."` interpolation with the single macro-free `bstd::fmt::format`/`println` API. Remove the old forms. Keep `|>` and postfix `.match`.
    - **8B. Effects.** Once 7A wires `/` and pure-by-default functions, delete and ban `#[blaze::pure]`, `#[blaze::noalloc]`, `#[blaze::nopanic]`, `#[blaze::nonblocking]`, `#[blaze::expect(..)]` and `! {..}`.
    - **8C. Containers.** Port callers to one family (`bstd::Vec`, `bstd::Box`, `bstd::Soa`). Delete `ABox`, `CapVec` and `blaze_own::Vec<T, A>` with Track 2 and `LinearGuard` with 1B.
 2. **Check integer arithmetic** (`forces_checked_arith`). In debug and release, prove that integer `+`, `-` and `*` stay in range with `T is lo..=hi` or check at runtime and trap on overflow. Require explicit `.wrapping_*` or `.saturating_*` for those behaviors.

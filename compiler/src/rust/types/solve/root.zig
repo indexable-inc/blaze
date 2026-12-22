@@ -248,13 +248,33 @@ pub fn Solver(comptime Q: type) type {
             const kept = try a.dupe(outlives.Owed, s.table.owed.items[snap.owed..]);
             defer a.free(kept);
             for (kept) |*o| {
-                o.args = try s.table.resolve(o.args);
-                // Only a region can stay free here, and then any region will do.
-                if (s.ts.flags(o.args).has_infer) o.args = try fold.erase(s.ts, o.args);
-                if (s.ts.flags(o.args).has_infer) return error.OutlivesUndecided;
+                inline for (.{ "args", "subject" }) |name| {
+                    const v = &@field(o, name);
+                    v.* = try s.table.resolve(v.*);
+                    // Only a region can stay free here, and then any region will do.
+                    if (s.ts.flags(v.*).has_infer) v.* = try fold.erase(s.ts, v.*);
+                    if (s.ts.flags(v.*).has_infer) return error.OutlivesUndecided;
+                }
             }
             s.table.rollback(snap);
             try s.table.owed.appendSlice(a, kept);
+        }
+        /// A declared term as this table compares it.
+        pub fn asCompared(s: *Self, t: Term) !Term {
+            return if (s.table.erased) fold.eraseFree(s.ts, t) else t;
+        }
+        /// Matching ignored each `'static` in the header.
+        pub fn oweHeader(s: *Self, id: Def, header: Term, args: Term) !void {
+            if (!s.table.erased or !s.ts.flags(header).has_region) return;
+            var walk: outlives.Permanent = .{ .ts = s.ts };
+            defer walk.found.deinit(s.ts.allocator());
+            _ = try walk.visit(header);
+            // `impl P<'static> for U`: no type encloses this region, so it is owed itself.
+            if (walk.here) try walk.found.append(s.ts.allocator(), .re_static);
+            for (walk.found.items) |t| {
+                const subject = try s.table.resolve(try s.asCompared(try fold.subst(s.ts, t, args)));
+                try s.table.owed.append(s.table.a, .{ .def = id, .predicate = null, .args = args, .subject = subject });
+            }
         }
         fn owe(s: *Self, def: Def, predicate: usize, pred: Term, args: Term) !void {
             const x = try outlives.instance(s.ts, pred, args);
@@ -371,7 +391,7 @@ pub fn Solver(comptime Q: type) type {
                 if (item == null and (try s.q.trait(tr)).flags.specialization) return error.InheritedSpecializedItem;
                 if (imp.has_defaults and ts.flags(args).has_param) return ambiguous;
                 const subst = if (item != null) try concat(ts, ts.items(inst.args), items[n..]) else args;
-                var value = try fold.subst(ts, try s.q.typeOf(item orelse p.def), subst);
+                var value = try s.asCompared(try fold.subst(ts, try s.q.typeOf(item orelse p.def), subst));
                 var expected = p.term.term();
                 if (value == expected) return yes;
                 const answer = try s.normalize(&value);
@@ -426,7 +446,7 @@ pub fn Solver(comptime Q: type) type {
                     }
                     const a = s.ts.get(o.alias).alias;
                     switch (a.kind) {
-                        .free => try s.table.bind(o.target, try fold.subst(s.ts, try s.q.typeOf(a.def), a.args)),
+                        .free => try s.table.bind(o.target, try s.asCompared(try fold.subst(s.ts, try s.q.typeOf(a.def), a.args))),
                         .projection => {
                             const r = try s.prove(try s.ts.make(.{ .is_projection = .{ .regions = 0, .def = a.def, .args = a.args, .term = .of(.ty, o.target) } }));
                             // The rollback below ends this goal's variables; a caller may not see them.
@@ -570,6 +590,7 @@ pub fn Solver(comptime Q: type) type {
             if (imp.has_defaults) return null;
             if (comptime witness.known(Q)) if (receiver and witness.direct(s.q, id, imp) and !try witness.agrees(s, id, tr, args)) return null;
             const vars = try s.instance(id, args) orelse return null;
+            try s.oweHeader(id, imp.trait.?.args, vars);
             for (try s.q.predicates(id), 0..) |p, i| {
                 if (outlives.is(ts, p)) {
                     try s.owe(id, i, p, vars);
@@ -668,7 +689,9 @@ pub fn Solver(comptime Q: type) type {
         }
         fn apply(s: *Self, id: Def, args: Term, constness: ty.Constness) anyerror!Attempt {
             const vars = try s.instance(id, args) orelse return .{ .result = .{ .status = .no } };
-            return s.conditions(id, vars, constness);
+            const out = try s.conditions(id, vars, constness);
+            if (out.result.status == .yes) try s.oweHeader(id, (try s.q.impl(id)).trait.?.args, out.args);
+            return out;
         }
         /// The impl's arguments once its header matches.
         fn instance(s: *Self, id: Def, args: Term) anyerror!?Term {
@@ -696,7 +719,7 @@ pub fn Solver(comptime Q: type) type {
                 break :blk .of(sort, try s.table.fresh(sort, .general));
             };
             const vars = try s.ts.list(all);
-            if (answer == .unsure and !try eq(s.table, try fold.subst(s.ts, pattern, vars), args)) return null;
+            if (answer == .unsure and !try eq(s.table, try s.asCompared(try fold.subst(s.ts, pattern, vars)), args)) return null;
             return vars;
         }
         fn conditions(s: *Self, id: Def, vars: Term, constness: ty.Constness) anyerror!Attempt {
@@ -715,7 +738,7 @@ pub fn Solver(comptime Q: type) type {
                         owes = true;
                         continue;
                     }
-                    var goal = try fold.subst(s.ts, p, try s.table.resolve(vars));
+                    var goal = try s.asCompared(try fold.subst(s.ts, p, try s.table.resolve(vars)));
                     var k = s.ts.get(goal);
                     if (k == .is_trait and k.is_trait.constness == .maybe) {
                         k.is_trait.constness = constness;

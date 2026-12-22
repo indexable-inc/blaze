@@ -256,11 +256,12 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
         const indexes = try files.allocator().alloc(?[]Index, root.sources().len);
         @memset(indexes, null);
         for (root.rows.items(.kind), 0..) |kind, i| {
-            if (kind != .fn_ and kind != .assoc_fn and kind != .const_ and kind != .assoc_const and kind != .static) continue;
             const d = try rust.ids.Def.init(root.options.id, @intCast(i));
+            const default = kind == .anon_const and root.row(root.row(d).parent).kind == .field;
+            if (kind != .fn_ and kind != .assoc_fn and kind != .const_ and kind != .assoc_const and kind != .static and !default) continue;
             const p = root.row(d).place;
             const is_fn = kind == .fn_ or kind == .assoc_fn;
-            switch (root.ast(p.buffer).get(p.node)) {
+            if (!default) switch (root.ast(p.buffer).get(p.node)) {
                 .item_fn => |x| if (x.body == .none) continue,
                 inline .item_const, .item_static => |x| if (x.value == .none) continue,
                 else => {
@@ -268,7 +269,7 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
                     try r.bodies.note(keep, "unexpected body origin", .{});
                     continue;
                 },
-            }
+            };
             const x = if (is_fn) try example(files.allocator(), root, indexes, p) else Example{ .text = root.text(namer.name(d)), .path = root.options.file };
             if (is_fn) {
                 r.bodies.functions += 1;
