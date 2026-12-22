@@ -155,6 +155,38 @@ const Builder = struct {
             s.start(next);
         }
     }
+    /// Whether no flag can tell that `p` is gone: nothing moves out of it alone.
+    fn inside(s: *Builder, p: P) !bool {
+        var parent = s.locals.items[@backingInt(p.local)].ty;
+        for (s.projections.items[p.path.start..][0..p.path.len]) |step| switch (step) {
+            .field => |f| {
+                if (s.facts.linear.holds(parent)) return error.GapProjectedDrop;
+                if (s.facts.parts(s.ts, parent) == null) return true;
+                parent = f.ty;
+            },
+            .deref, .index, .constant_index => return true,
+            .downcast, .subslice => return error.GapProjectedDrop,
+        };
+        return false;
+    }
+    /// The new value goes in even when the old one panics: its owner ends it.
+    fn replace(s: *Builder, p: P, value: g.Operand, d: P, o: O) !void {
+        const next = try s.block();
+        const failed = try s.block();
+        const outer = s.unwind(s.active.items.len);
+        s.finish(.{ .drop = .{ .place = p, .target = next, .unwind = .{ .cleanup = failed }, .inside = true } }, o);
+        s.start(failed);
+        try s.assign(p, .{ .use = value }, o);
+        s.finish(switch (outer) {
+            .cleanup => |b| .{ .goto = b },
+            .resume_ => .unwind_resume,
+            .terminate, .unreachable_ => unreachable,
+        }, o);
+        s.blocks.items[@backingInt(failed)].cleanup = true;
+        s.start(next);
+        try s.assign(p, .{ .use = value }, o);
+        try s.assign(d, .{ .use = unit }, o);
+    }
     pub fn live(s: *Builder, l: g.Local, o: O) !void {
         try s.emit(.{ .storage_live = l }, o);
         try s.activate(l, o);
@@ -450,11 +482,7 @@ const Builder = struct {
                 if (lhs.path.len == 0) {
                     try s.destroy(lhs.local, s.active.items.len, o);
                 } else if (s.facts.behavior.get(s.result(v.lhs)) == .drop) {
-                    var parent = s.locals.items[@backingInt(lhs.local)].ty;
-                    for (s.projections.items[lhs.path.start..][0..lhs.path.len]) |step| {
-                        if (step != .field or s.ts.tag(parent) != .tuple) return error.GapProjectedDrop;
-                        parent = step.field.ty;
-                    }
+                    if (try s.inside(lhs)) return s.replace(lhs, rhs, d, o);
                     if (!s.drops(lhs.local)) return error.GapUntrackedDrop;
                     try s.destroyPlace(lhs, s.active.items.len, o);
                 }

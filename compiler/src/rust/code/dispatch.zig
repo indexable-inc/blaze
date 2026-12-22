@@ -299,6 +299,20 @@ test "rust.code reify a function item from a lowered source program" {
     try expectSource("fn leaf()->i32 {41} fn pass(p:fn()->i32)->fn()->i32{p} fn f()->i32{pass(leaf)()}", 41);
 }
 
+test "rust.code an assignment inside another value ends the old one first" {
+    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} struct R(*mut i32,i32); impl Drop for R{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1}}} struct W<T>{a:T,b:i32} struct G<T>{a:T} impl<T> Drop for G<T>{fn drop(&mut self){}} ";
+    inline for (.{
+        // Behind a reference, then the owner.
+        .{ "fn put<T>(x:&mut T,y:T){*x=y} fn g(n:*mut i32){let mut x=R(n,1); put(&mut x,R(n,2));}", 12 },
+        .{ "fn put<T>(x:&mut W<T>,y:T){x.a=y} fn g(n:*mut i32){let mut x=W{a:R(n,1),b:0}; put(&mut x,R(n,2));}", 12 },
+        // In a value with a destructor.
+        .{ "fn g(n:*mut i32){let mut x=G{a:R(n,1)}; x.a=R(n,2);}", 12 },
+        // Moved out first, so there is nothing to end.
+        .{ "fn g(n:*mut i32){let mut x=W{a:R(n,1),b:0}; let y=x.a; x.a=R(n,2);}", 12 },
+        .{ "fn take<T>(x:W<T>)->T{x.a} fn g(n:*mut i32){let y=take(W{a:R(n,3),b:0}); R(n,4);}", 43 },
+    }) |row| try expectSource(prefix ++ row[0] ++ " fn f()->i32{let mut n=0; g(&raw mut n); n}", row[1]);
+}
+
 pub fn throughTemporary(a: std.mem.Allocator, ts: ty.Types, native_caller: *g.Body, item: ty.Ty, sig: ty.Sig) !void {
     const origin = native_caller.locals[0].origin;
     const ptr = try ts.make(.{ .fn_ptr = .{ .regions = 0, .sig = sig } });

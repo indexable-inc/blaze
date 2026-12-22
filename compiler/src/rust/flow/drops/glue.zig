@@ -130,10 +130,11 @@ const Glue = struct {
                 for (fields, 0..) |arg, i| try s.field(solver, &p, i, arg.term(), depth);
             },
             .array => |array| {
-                const n = s.ts.get(array.len);
-                if (n != .ct_int) return error.GapDropArrayLength;
-                const count = n.ct_int;
-                if (count.w0 | count.w1 | count.w2 | count.w3 != 0 and !(try s.plan(solver, array.elem, depth + 1)).empty()) {
+                if (!(try s.plan(solver, array.elem, depth + 1)).empty()) blk: {
+                    const n = s.ts.get(array.len);
+                    if (n != .ct_int) return error.GapDropArrayLength;
+                    const count = n.ct_int;
+                    if (count.w0 | count.w1 | count.w2 | count.w3 == 0) break :blk;
                     if (count.w2 | count.w3 != 0) return error.GapDropArrayLength;
                     p.array = .{ .elem = array.elem, .len = array.len };
                     p.height = s.plans.get(array.elem).?.?.height + 1;

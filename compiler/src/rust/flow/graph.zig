@@ -134,7 +134,9 @@ pub const Terminator = union(enum) {
     unwind_resume,
     unwind_terminate,
     unreachable_,
-    drop: struct { place: Place, target: Block, unwind: Unwind, with: ?Teardown = null },
+    /// `inside`: an assignment replaces a part that no flag tracks, behind a
+    /// pointer or in a value that ends whole. It is live here and stays so.
+    drop: struct { place: Place, target: Block, unwind: Unwind, with: ?Teardown = null, inside: bool = false },
     /// Arguments are in `Body.operands`.
     call: struct { callee: Operand, args: Range, dest: Place, target: ?Block, unwind: Unwind },
     tail_call: struct { callee: Operand, args: Range },

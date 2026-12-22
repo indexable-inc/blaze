@@ -67,7 +67,7 @@ const Paths = struct {
             if (value == .move) try self.intern(a, b, value.move);
             return;
         }
-        if (T == g.Terminator and value == .drop) try self.intern(a, b, value.drop.place);
+        if (T == g.Terminator and value == .drop and !value.drop.inside) try self.intern(a, b, value.drop.place);
         switch (@typeInfo(T)) {
             .@"union" => switch (value) {
                 inline else => |payload| try self.collect(a, b, payload),
@@ -408,7 +408,11 @@ const Analysis = struct {
                 try self.operands(v.args);
                 self.owe(self.plan.exit(self.state));
             },
-            .drop => |v| {
+            .drop => |v| if (v.inside) {
+                self.read(v.place);
+                self.unwind(v.unwind);
+                self.edge(v.target);
+            } else {
                 // Before elaboration a drop of an uninitialized place is conditional.
                 const owed = self.plan.discard(self.state, v.place);
                 if (v.with) |with| if (owed != null) switch (with) {

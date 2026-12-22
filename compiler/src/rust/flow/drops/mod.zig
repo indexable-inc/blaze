@@ -192,6 +192,20 @@ const Paths = struct {
         return .{ .tracked = node.tracked, .inside = inside, .leaves = node.leaves, .children = node.children };
     }
 
+    /// The place lies behind a pointer or inside a value that ends whole.
+    fn beyond(s: *const Paths, p: g.Place) bool {
+        var node = s.nodes.items[@backingInt(p.local)];
+        for (s.projections.items[p.path.start..][0..p.path.len]) |projection| switch (projection) {
+            .deref, .index, .constant_index, .subslice => return true,
+            .downcast => return false,
+            .field => |f| {
+                if (f.index >= node.children.len) return true;
+                node = s.nodes.items[node.children.start + f.index];
+            },
+        };
+        return false;
+    }
+
     fn affected(s: *const Paths, p: g.Place) ![]Leaf {
         const found = try s.target(p);
         return s.leaves.items[found.leaves.start..][0..found.leaves.len];
@@ -258,7 +272,7 @@ const Pass = struct {
         for (s.b.blocks) |block| try s.used(block.terminator, block.origin);
         s.scanning = false;
         for (s.b.blocks) |block| {
-            if (block.terminator != .drop) continue;
+            if (block.terminator != .drop or block.terminator.drop.inside) continue;
             const l = block.terminator.drop.place.local;
             const i = @backingInt(l);
             const o = s.b.locals[i].origin;
@@ -289,6 +303,8 @@ const Pass = struct {
 
     fn set(s: *Pass, p: g.Place, live: bool, o: Origin) !void {
         if (try s.part(p, live, o)) return;
+        // The whole owns what a store puts inside it.
+        if (live and s.paths_table.beyond(p)) return;
         const found = try s.paths_table.target(p);
         if (live and found.count != 0) return error.GapVariantWrite;
         for (found.crossed[0..found.count]) |x| {
@@ -453,6 +469,7 @@ const Pass = struct {
         const o = source.origin;
         var extra = source;
         if (t.* == .drop) {
+            if (t.drop.inside) return;
             const leaves = try s.paths_table.affected(t.drop.place);
             const with = t.drop.with;
             var kept: usize = 0;

@@ -163,17 +163,23 @@ fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerr
         .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr, .ref, .foreign => return false,
         .dynamic => return true,
         .array => |arr| {
+            // The length matters only when an element owes something.
+            if (!try dropInner(s, arr.elem, seen, depth + 1)) return false;
             const n = switch (ts.get(arr.len)) {
                 .ct_int => |n| n,
                 else => return error.UnknownArrayLength,
             };
-            if (n.w0 | n.w1 | n.w2 | n.w3 == 0) return false;
-            return dropInner(s, arr.elem, seen, depth + 1);
+            return n.w0 | n.w1 | n.w2 | n.w3 != 0;
         },
         .slice => |slice| return dropInner(s, slice.elem, seen, depth + 1),
         inline .pattern, .via => |p| return dropInner(s, p.ty, seen, depth + 1),
         .tuple, .closure, .coroutine_closure, .coroutine, .adt => {},
-        .alias => return error.UnnormalizedDropType,
+        .alias => {
+            if (comptime !@hasDecl(@TypeOf(s.*), "normalize")) return error.UnnormalizedDropType;
+            var concrete = t;
+            if ((try s.normalize(&concrete)).status != .yes or concrete == t) return error.UnnormalizedDropType;
+            return dropInner(s, concrete, seen, depth + 1);
+        },
         else => return error.NonConcreteDropType,
     }
     const entry = try seen.getOrPut(s.table.a, t);
