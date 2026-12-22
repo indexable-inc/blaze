@@ -174,12 +174,15 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
         const structural = marker != Def.none and i == 0;
         const constant = is_const and !structural;
         try out.appendSlice(a, if (constant) "#[automatically_derived] const impl" else "#[automatically_derived] impl");
-        try generics.write(c, p, g, &out, if (key == .ConstParamTy) "__Equality+__Trait" else if (constant) "[const] __Trait" else "__Trait", if (!structural and is_packed) "__Packed" else null);
+        const bound: Str = if (key == .Default and t.tag(p.node) == .item_enum) "" else if (key == .ConstParamTy) "__Equality+__Trait" else if (constant) "[const] __Trait" else "__Trait";
+        const packed_bound: ?Str = if (!structural and is_packed) "__Packed" else null;
+        try generics.write(c, p, g, &out, bound, packed_bound);
         try out.appendSlice(a, if (structural) " __Structural for " else " __Trait for ");
         try out.appendSlice(a, "r#");
         try out.appendSlice(a, ty);
         try generics.args(c, p, g, &out);
         try generics.predicates(c, p, g, &out);
+        try generics.projected(c, d, p, g, &out, bound, packed_bound);
         if (structural) try out.appendSlice(a, "{}");
     }
     try out.appendSlice(a, " {");
