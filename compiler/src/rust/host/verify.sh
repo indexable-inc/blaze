@@ -5,7 +5,7 @@ export PATH="$(git rev-parse --show-toplevel)/tools/bin:$HOME/.local/zig:$PATH"
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 root=$(realpath "$root")
-mkdir "$root/src" "$root/out" "$root/dependency"
+mkdir "$root/macros" "$root/src" "$root/out" "$root/dependency"
 printf bundled >"$root/dependency/data"
 printf '[package]\nname="caller"\n' >"$root/src/Cargo.toml"
 printf declared >"$root/src/input"

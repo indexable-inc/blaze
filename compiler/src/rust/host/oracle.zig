@@ -4,15 +4,15 @@ const b = @import("bridge.zig");
 const Server = @import("server.zig").Server;
 extern "c" fn clock_gettime_nsec_np(id: c_int) u64;
 
-export fn exercise(single: c.Client, pair: c.Client, generate: c.Client) callconv(.c) c_int {
-    run(single, pair, generate) catch |err| {
+export fn exercise(single: c.Client, pair: c.Client, generate: c.Client, pair_generate: c.Client, data: [*]const u8, len: usize) callconv(.c) c_int {
+    run(single, pair, generate, pair_generate, data[0..len]) catch |err| {
         std.debug.print("oracle {s}\n", .{@errorName(err)});
         return 1;
     };
     return 0;
 }
 
-fn run(single: c.Client, pair: c.Client, generate: c.Client) !void {
+fn run(single: c.Client, pair: c.Client, generate: c.Client, pair_generate: c.Client, packet: []const u8) !void {
     const span: b.Span = @fromBackingInt(1);
     const n = 100000;
     for (0..6) |i| {
@@ -22,8 +22,7 @@ fn run(single: c.Client, pair: c.Client, generate: c.Client) !void {
         var s = Server{ .a = a, .spans = &.{.{ .start = 0, .end = 1, .file = "input", .local = null, .parent = null, .source = span, .line = 1, .column = 1, .text = "+" }} };
         const scratch = try a.alloc(u8, 4 << 20);
         if (i == 5) {
-            const id = try c.expand(&s, generate, scratch, @splat(span), &.{try s.input(&.{})}) orelse return error.EmptyExpansion;
-            const frame = try b.encode(scratch, try s.finish(id));
+            const frame = try @import("batch.zig").serve(a, &.{ .{ .entry = generate, .attribute = false }, .{ .entry = pair_generate, .attribute = true } }, packet);
             if (std.c.write(1, frame.ptr, frame.len) != frame.len) return error.WriteFailed;
             return;
         }

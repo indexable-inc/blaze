@@ -70,7 +70,7 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
     return out;
 }
 
-pub fn checkGenerated(a: A, frame: S) !void {
+pub fn checkGenerated(a: A, frames: []const S) !void {
     const t = std.testing;
     const Fixture = struct {
         fn read(_: A, file: S) !S {
@@ -85,7 +85,7 @@ pub fn checkGenerated(a: A, frame: S) !void {
         .{ .issue = 3349, .program = "#[emit] pub struct Owner; pub fn get()->Generated { Generated }", .site = .attr, .structs = 1 },
         .{ .issue = 4500, .program = "emit!(); pub fn get()->Generated { Generated }", .site = .item_macro_call, .structs = 1 },
     };
-    for (rows) |row| {
+    for (rows, frames) |row, frame| {
         var opts = names.Options{ .symbols = syms, .id = @fromBackingInt(0), .file = row.program, .name = "caller", .read = Fixture.read, .edition = .rust2021 };
         const before = try names.build(a, opts);
         const tree = before.ast(@fromBackingInt(0));

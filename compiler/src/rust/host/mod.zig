@@ -61,6 +61,22 @@ pub const Runner = struct {
         return .{ .ordered = items, .stderr = result.stderr, .out_dir = out };
     }
 
+    pub fn expand(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env, requests: []const batch.Request) ![]const S {
+        if (builtin.os.tag == .windows) return error.UnsupportedWindowsMacroInput;
+        const packet = try batch.encode(a, requests);
+        var dir = try std.Io.Dir.cwd().openDir(self.io, out, .{ .follow_symlinks = false, .iterate = true });
+        defer dir.close(self.io);
+        var it = dir.iterate();
+        if (try it.next(self.io) != null) return error.ExpectedFreshOutput;
+        try dir.writeFile(self.io, .{ .sub_path = "requests", .data = packet, .flags = .{ .exclusive = true } });
+        const result = try self.spawn(a, image, source, out, env, .none);
+        var r = bridge.Reader{ .rest = result.stdout };
+        const frames = try a.alloc(S, requests.len);
+        for (frames) |*frame| frame.* = try r.take(try r.number(u64));
+        if (r.rest.len != 0) return error.TrailingBridgeData;
+        return frames;
+    }
+
     fn spawn(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env, timeout: std.Io.Timeout) !std.process.RunResult {
         if (builtin.os.tag != .macos and builtin.os.tag != .linux and builtin.os.tag != .windows) return error.HostConfinementUnavailable;
         self.diagnostic = "";
@@ -143,8 +159,15 @@ test "rust.host supervised fixture" {
     _ = try cache.execute(a, &.{script}, &images);
     const result = (try cache.execute(a, &.{script}, &images))[0].?;
     try t.expectEqual(1, cache.executions);
-    const macro = try runner.spawn(a, try std.fs.path.join(a, &.{ root, "client.dylib" }), src, out, &.{}, .none);
-    try expansion.checkGenerated(a, macro.stdout);
+    const span: bridge.Span = @fromBackingInt(1);
+    const loc = server.Location{ .start = 0, .end = 1, .file = "caller.rs", .local = null, .parent = null, .source = span, .line = 1, .column = 1, .text = "!" };
+    const empty = &@as([8]u8, @splat(0));
+    const request = batch.Request{ .index = 0, .globals = @splat(span), .spans = &.{loc}, .input = empty };
+    var attr = request;
+    attr.index = 1;
+    attr.attribute = empty;
+    const frames = try runner.expand(a, try std.fs.path.join(a, &.{ root, "client.dylib" }), src, try std.fs.path.join(a, &.{ root, "macros" }), &.{}, &.{ request, attr, request });
+    try expansion.checkGenerated(a, frames);
     const applied = try result.apply(a, script);
     try t.expectEqualStrings("confined", applied.cfgs[0]);
     try t.expectEqualStrings("confined", result.ordered[0].cfg);
@@ -171,3 +194,5 @@ test {
     _ = modules;
 }
 pub const expansion = @import("expansion.zig");
+
+pub const batch = @import("batch.zig");

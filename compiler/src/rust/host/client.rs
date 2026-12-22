@@ -26,12 +26,23 @@ fn generate(_: TokenStream) -> TokenStream {
     tokens
 }
 extern "C" {
-    fn exercise(single: Client, pair: Client, generate: Client) -> i32;
+    fn exercise(
+        single: Client,
+        pair: Client,
+        generate: Client,
+        pair_generate: Client,
+        data: *const u8,
+        len: usize,
+    ) -> i32;
 }
 
 #[no_mangle]
 pub extern "C" fn blaze_entry() -> i32 {
-    // Both callbacks are static repr(C) values from the pinned bridge.
+    let packet = std::fs::read(
+        std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("requests"),
+    )
+    .unwrap();
+    // Client values are repr(C) and packet lives throughout this synchronous call.
     unsafe {
         exercise(
             Client::expand1(rebuild),
@@ -40,6 +51,9 @@ pub extern "C" fn blaze_entry() -> i32 {
                 rebuild(item)
             }),
             Client::expand1(generate),
+            Client::expand2(|_, item| generate(item)),
+            packet.as_ptr(),
+            packet.len(),
         )
     }
 }
