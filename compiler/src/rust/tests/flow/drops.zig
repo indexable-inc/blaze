@@ -204,3 +204,13 @@ test "rust.flow jumps out of n live values share their way down" {
     }
     for (0..2) |i| try std.testing.expectEqual(sizes[1][i] - sizes[0][i], sizes[2][i] - sizes[1][i]);
 }
+
+// Nothing runs these: the audit of their drops is the test.
+test "rust.flow the audit owes nothing for a reference" {
+    var rows: @import("../programs.zig").Rows = .{};
+    const traits = "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} enum R<T,E>{Ok(T),Err(E)} fn any<T>()->T{loop{}} ";
+    inline for (.{
+        "struct N<'a>(D,&'a mut D); fn eat(_:D){} fn go(n:N,d:D){eat(n.0); *n.1=d;} fn f()->i32{if false {go(any(),any());} 1}",
+    }) |row| rows.check(@import("../programs.zig").expectSourceIn(.rust2024, traits ++ row, 1));
+    try rows.end();
+}

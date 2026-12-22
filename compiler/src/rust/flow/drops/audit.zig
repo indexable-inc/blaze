@@ -140,9 +140,12 @@ fn Audit(comptime Pass: type) type {
                 const key = Key.of(s.ts, n.t, id, step) orelse return null;
                 const known = s.ids.get(key) orelse {
                     if (!create) return null;
+                    const t = try g.stepType(s.ts, n.t, step);
+                    // A reference on the way to what it points at owes nothing.
+                    if (!s.pass.droppable(t)) return null;
                     const new: u32 = @intCast(s.nodes.items.len);
                     try s.ids.put(s.a, key, new);
-                    try s.nodes.append(s.a, .{ .t = try g.stepType(s.ts, n.t, step), .parent = id, .step = step, .next = n.first });
+                    try s.nodes.append(s.a, .{ .t = t, .parent = id, .step = step, .next = n.first });
                     s.nodes.items[id].first = new;
                     id = new;
                     continue;
