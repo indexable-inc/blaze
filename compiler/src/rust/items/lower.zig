@@ -42,9 +42,9 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
             }
             return opaqueType(q, owner, &c, d);
         },
-        .static, .const_ => c.output = .re_static,
+        .static, .const_, .assoc_const => c.output = .re_static,
         .impl => c.impl_region = 0,
-        .field, .assoc_const, .param_const, .type_alias, .assoc_type => {},
+        .field, .param_const, .type_alias, .assoc_type => {},
         else => return q.fail(d, "definition has no declared type"),
     }
     const n = switch (q.node(d)) {
