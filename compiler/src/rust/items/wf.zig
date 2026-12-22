@@ -219,7 +219,12 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const body = c.q.node(c.owner).item_fn.body != .none;
             // Without a body nothing passes the values yet.
             if (body and !hasFeature(c.q, c.root(), "unsized_fn_params")) for (tys[0 .. tys.len - 1]) |t| try c.require(.sized, t.term());
-            if (body or foreign) try c.require(.sized, tys[tys.len - 1].term());
+            const output = tys[tys.len - 1].term();
+            if (body and c.ts.tag(output) == .dynamic) {
+                c.refused = true;
+                const err = c.q.report(c.at, .wrong, "E0746");
+                if (err != error.Reported) return err;
+            } else if (body or foreign) try c.require(.sized, output);
         }
 
         fn root(c: *Self) Def {

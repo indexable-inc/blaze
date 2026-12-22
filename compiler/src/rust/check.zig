@@ -462,6 +462,7 @@ fn nameCodes(code: defs.Code) []const u16 {
         .shadowed => &.{530},
         .no_module => &.{577},
         .unrelated_module => &.{742},
+        .dependent_parameter => &.{770},
         .ambiguous => &.{659},
         .private => &.{ 603, 616, 624, 364, 365 },
         .duplicate => &.{ 428, 403, 415, 416, 252, 254, 255, 260, 496 },
