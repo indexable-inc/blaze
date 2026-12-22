@@ -24,7 +24,7 @@ pub const Rule = union(enum) {
     unchecked: g.BinaryOp,
     checked: g.BinaryOp,
     /// A compile-time number about the type argument.
-    fact: enum { size, alignment, drops, variant, variant_value },
+    fact: enum { size, alignment, drops, variant, variant_value, variants },
     /// The same about the value a pointer names, which a wide pointer decides at run time.
     value_fact: @import("../code/measure.zig").Fact,
     /// Where a field of a variant of the type argument starts.
@@ -35,12 +35,19 @@ pub const Rule = union(enum) {
     transmute,
     use,
     skip,
+    /// Fills a box that has no value yet, and returns it.
+    box_write,
+    /// Clears bits of an address.
+    mask,
+    /// Calls a function and says whether a panic was caught. Here a panic ends the program, so none is.
+    catch_panic,
     /// Panics when the type cannot hold the value: no value at all, or a filled one.
     valid: enum { inhabited, zero, one },
     type_id,
     type_name,
     /// The caller promises that the integer can hold the value.
     float_to_int,
+    int_to_int,
     discriminant,
     metadata,
     raw_ptr,
@@ -101,15 +108,20 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "align_of", Rule{ .fact = .alignment } },
     .{ "size_of_val", Rule{ .value_fact = .size } },
     .{ "align_of_val", Rule{ .value_fact = .alignment } },
-    .{ "offset_of", .field_offset },
     .{ "needs_drop", Rule{ .fact = .drops } },
     .{ "blaze_variant_index", Rule{ .fact = .variant } },
     .{ "blaze_variant_discriminant", Rule{ .fact = .variant_value } },
+    .{ "variant_count", Rule{ .fact = .variants } },
+    .{ "offset_of", .field_offset },
     .{ "ub_checks", Rule{ .check = .ub } },
-    .{ "contract_checks", Rule{ .check = .contracts } },
     .{ "overflow_checks", Rule{ .check = .overflow } },
     .{ "read_via_copy", .read },
     .{ "write_via_move", .write },
+    // Only the cache could tell the two apart.
+    .{ "nontemporal_store", .write },
+    .{ "write_box_via_move", .box_write },
+    .{ "ptr_mask", .mask },
+    .{ "catch_unwind", .catch_panic },
     .{ "transmute", .transmute },
     .{ "transmute_unchecked", .transmute },
     .{ "black_box", .use },
@@ -121,12 +133,18 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "type_id", .type_id },
     .{ "type_name", .type_name },
     .{ "float_to_int_unchecked", .float_to_int },
-    // Exact IEEE results are among those that the algebraic ones allow.
+    .{ "blaze_int_cast", .int_to_int },
+    // Exact IEEE results are among those that the algebraic and the fast ones allow.
     .{ "fadd_algebraic", Rule{ .binary = .add } },
     .{ "fsub_algebraic", Rule{ .binary = .sub } },
     .{ "fmul_algebraic", Rule{ .binary = .mul } },
     .{ "fdiv_algebraic", Rule{ .binary = .div } },
     .{ "frem_algebraic", Rule{ .binary = .rem } },
+    .{ "fadd_fast", Rule{ .binary = .add } },
+    .{ "fsub_fast", Rule{ .binary = .sub } },
+    .{ "fmul_fast", Rule{ .binary = .mul } },
+    .{ "fdiv_fast", Rule{ .binary = .div } },
+    .{ "frem_fast", Rule{ .binary = .rem } },
     .{ "discriminant_value", .discriminant },
     .{ "ptr_metadata", .metadata },
     .{ "aggregate_raw_ptr", .raw_ptr },
@@ -293,6 +311,12 @@ fn number(ts: ty.Types, t: T, n: u64) !g.Rvalue {
     return .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = term } } } };
 }
 
+/// The value of an argument that is a constant.
+fn argument(ts: ty.Types, op: g.Operand) !u32 {
+    if (op != .constant or op.constant.value != .term or ts.tag(op.constant.value.term) != .ct_int) return error.InvalidIntrinsic;
+    return ts.get(op.constant.value.term).ct_int.w0;
+}
+
 fn typeName(queue: anytype, t: T) ![]const u8 {
     var text: std.Io.Writer.Allocating = .init(queue.scratch);
     types.show.writePaths(&text.writer, queue.ts, queue.q, t) catch return error.OutOfMemory;
@@ -401,9 +425,9 @@ pub const Rewrite = struct {
             inline .bits, .vector => |op| op.arity(),
             .fact, .check, .valid, .type_id, .type_name => 0,
             .skip => args.len,
-            .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume, .float_to_int => 1,
-            .binary, .unchecked, .checked, .field_offset, .write, .raw_ptr, .element, .swap, .three_way => 2,
-            .copy => 3,
+            .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume, .float_to_int, .int_to_int => 1,
+            .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap, .three_way, .field_offset, .box_write, .mask => 2,
+            .copy, .catch_panic => 3,
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
@@ -458,11 +482,35 @@ pub const Rewrite = struct {
                 // Two types that differ only in their impls would pass a downcast.
                 if (try @import("../types/witness.zig").represent(r.ts, t) != t) return error.GapWitnessObject;
                 const wide: T = .prim(.u128);
-                const n = try constant(r.ts, wide, try types.digest.of(r.a, r.ts, queue.q, t));
+                const n = try constant(r.ts, wide, try types.digest.of(r.a, queue.a, r.ts, queue.q, &queue.type_names, t));
                 break :blk try r.transmute(queue, .{ .constant = .{ .ty = wide, .value = .{ .term = n } } }, dest);
             },
             .type_name => .{ .use = try queue.string(try typeName(queue, generics[0].term()), dest) },
-            .float_to_int => .{ .cast = .{ .kind = .float_to_int, .value = args[0], .ty = dest } },
+            inline .float_to_int, .int_to_int => |_, kind| .{ .cast = .{ .kind = @field(g.CastKind, @tagName(kind)), .value = args[0], .ty = dest } },
+            .box_write => blk: {
+                const t = generics[0].term();
+                if (t == T.unit) break :blk .{ .use = args[0] };
+                const box = try r.home(block, args[0]);
+                const ptr = try r.ts.make(.{ .ptr = .{ .ty = t, .mutability = .mut } });
+                const at = try r.temporary(block, ptr, try r.transmute(queue, .{ .copy = box }, ptr));
+                try r.push(block, .{ .assign = .{ .place = try r.extend(at, &.{.deref}), .value = .{ .use = args[1] } } });
+                break :blk .{ .use = .{ .move = box } };
+            },
+            .mask => blk: {
+                const address = try r.temporary(block, .usize, .{ .cast = .{ .kind = .expose_address, .value = args[0], .ty = .usize } });
+                const kept = try r.temporary(block, .usize, .{ .binary = .{ .op = .bit_and, .lhs = .{ .copy = address }, .rhs = args[1] } });
+                break :blk .{ .cast = .{ .kind = .with_exposed_provenance, .value = .{ .copy = kept }, .ty = dest } };
+            },
+            .catch_panic => {
+                if (dest != T.bool) return error.InvalidIntrinsic;
+                const run = try r.home(block, args[0]);
+                const first: u32 = @intCast(r.operands.items.len);
+                try r.operands.append(r.a, args[1]);
+                try r.push(block, .{ .assign = .{ .place = c.dest, .value = try number(r.ts, .bool, 0) } });
+                const nothing = try r.temporary(block, T.unit, null);
+                block.terminator = .{ .call = .{ .callee = .{ .copy = run }, .args = .{ .start = first, .len = 1 }, .dest = nothing, .target = c.target, .unwind = c.unwind } };
+                return;
+            },
             .discriminant => blk: {
                 const place = try r.extend(try r.home(block, args[0]), &.{.deref});
                 const t = try r.placeType(place);
@@ -562,17 +610,16 @@ pub const Rewrite = struct {
     }
 
     fn fieldOffset(r: *Rewrite, queue: anytype, t: T, args: []const g.Operand) !u64 {
-        var at: [2]u32 = undefined;
-        for (&at, args) |*n, arg| {
-            // The compiler writes these calls, with the numbers in place.
-            if (arg != .constant or arg.constant.value != .term or r.ts.tag(arg.constant.value.term) != .ct_int) return error.GapFieldNumber;
-            n.* = r.ts.get(arg.constant.value.term).ct_int.w0;
-        }
+        // The compiler writes these calls, with the numbers in place.
+        const variant = try argument(r.ts, args[0]);
+        const field = try argument(r.ts, args[1]);
         const whole = try queue.layout.get(t);
         const kind = if (r.ts.tag(t) == .adt) (try queue.q.adt(r.ts.get(t).adt.def)).kind else .struct_;
         if (kind == .union_) return 0;
-        const offsets = if (kind == .enum_) (if (at[0] < whole.variants.len) whole.variants[at[0]].offsets else return error.InvalidIntrinsic) else whole.offsets;
-        return if (at[1] < offsets.len) offsets[at[1]] else error.InvalidIntrinsic;
+        const offsets = if (kind == .enum_) (if (variant < whole.variants.len) whole.variants[variant].offsets else return error.InvalidIntrinsic) else whole.offsets;
+        // A vector lists no places: its only field starts at zero.
+        if (offsets.len == 0 and field == 0) return 0;
+        return if (field < offsets.len) offsets[field] else error.InvalidIntrinsic;
     }
 
     fn fact(r: *Rewrite, queue: anytype, kind: @FieldType(Rule, "fact"), t: T, dest: T) !g.Rvalue {
@@ -582,6 +629,7 @@ pub const Rewrite = struct {
             var solver = types.solve.Solver(@TypeOf(queue.q)).init(queue.q, &table, &queue.solve_cache, T.no_args);
             return number(r.ts, dest, @intFromBool(try @import("../flow/drops/glue.zig").needsDrop(&solver, t)));
         }
+        if (kind == .variants) return number(r.ts, dest, if (r.ts.tag(t) == .adt) (try queue.q.adt(r.ts.get(t).adt.def)).variants.len else 0);
         if (kind == .variant or kind == .variant_value) {
             const v = try @import("../types/members.zig").variant(r.ts, queue.q, t, .blaze_variant_representing_type) orelse return error.InvalidIntrinsic;
             if (kind == .variant_value) for ((try queue.q.adt(r.ts.get(v.base).adt.def)).variants) |x| {
