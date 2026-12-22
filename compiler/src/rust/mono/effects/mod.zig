@@ -24,7 +24,7 @@ const Sink = struct {
         var it = hooks.valueIterator();
         while (it.next()) |key| {
             const target = self.ids.get(key.*) orelse return error.GapAssertInstance;
-            try self.edges.append(self.a, if (target.symbol != null) self.jobs + target.id else target.id);
+            try self.edges.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
         }
     }
     pub fn seed(self: *Sink, e: row.Effect) void {
@@ -52,7 +52,7 @@ const Sink = struct {
             .atomic, .transfer, .barrier => self.seed(.state),
         };
         const target = self.ids.get(op.constant.ty) orelse return self.unknown();
-        try self.edges.append(self.a, if (target.symbol != null) self.jobs + target.id else target.id);
+        try self.edges.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
     }
 };
 

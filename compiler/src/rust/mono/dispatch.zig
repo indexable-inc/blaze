@@ -439,7 +439,7 @@ pub fn boundsCheck(queue: anytype, depth: u32) !T {
     if (queue.ids.contains(key)) return key;
     const target = queue.ids.get(item).?;
     const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
-    try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .location = target.location });
+    try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .how = .located(target.location()) });
     const made = try queue.a.create(@import("mod.zig").Job.Made);
     made.* = .{ .bounds = target.id };
     try queue.append(.{ .key = key, .depth = depth + 1, .made = made });
@@ -474,7 +474,7 @@ pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, target: ?co
         return b.finish();
     };
     const inner = try registers(a, ts, to.signature, opts);
-    if (to.location or !std.mem.eql(ssa.IrType, outer.params, inner.params) or outer.result != inner.result) return error.GapInternalSymbolAbi;
+    if (to.location() or !std.mem.eql(ssa.IrType, outer.params, inner.params) or outer.result != inner.result) return error.GapInternalSymbolAbi;
     var args: [ssa.MAX_PARAMS]ssa.ValueId = undefined;
     for (args[0..outer.params.len], 0..) |*arg, i| arg.* = try b.param(@intCast(i));
     const value = try b.invoke(.{ .direct = to.id }, inner, args[0..outer.params.len]);

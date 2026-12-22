@@ -329,7 +329,7 @@ fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
     try queue.demand(key, depth + 1);
     try queue.addressed(key, depth + 1);
     const instance = queue.ids.get(key) orelse return error.GapAssemblySymbol;
-    return if (instance.symbol) |s| .{ .external = s } else .{ .function = try instance.pointer() };
+    return if (instance.symbol()) |s| .{ .external = s } else .{ .function = try instance.pointer() };
 }
 
 /// The item that names the function with this code.
