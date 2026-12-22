@@ -21,8 +21,8 @@ struct bounds { rlim_t cpu, file, files; uint64_t wall, all, memory; };
 static const struct bounds SCRIPT = {5, 64 << 20, 64, 5000000000ull, 900000000000ull, 256ull << 20};
 // The processor time bounds the work of a program and of each probe it starts. The clock only ends one that waits for
 // ever: on a loaded machine probes that need one second of processor time took more than five. Generators such as those
-// of cranelift need tens of seconds.
-static const struct bounds PROGRAM = {120, 64 << 20, 64, 180000000000ull, 900000000000ull, 256ull << 20};
+// of cranelift need tens of seconds, and one that builds a compiler from C++ waits for its tools for half an hour.
+static const struct bounds PROGRAM = {120, 64 << 20, 64, 180000000000ull, 3600000000000ull, 256ull << 20};
 static const struct bounds TOOL = {600, 1ull << 30, 1024, 600000000000ull, 600000000000ull, 4ull << 30};
 
 // Without a buffer the system only estimates the space needed.

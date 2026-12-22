@@ -122,8 +122,10 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
         } else {
             // Each names a program, a plugin, or a second set of flags.
             if (starts(arg, &.{ "-Wl,", "-Wa,", "-Wp,", "-fplugin", "-fpass-plugin", "-fuse-ld", "-fmodule", "-fprofile", "-fsanitize-", "-fcrash", "-ftrain", "-fembed", "-mllvm", "-mlinker" }) != null) return error.UnsupportedNativeFlag;
+            // The outputs would belong to the machine that built them.
+            if (equals(arg, &.{ "-march=native", "-mcpu=native", "-mtune=native" })) return error.UnsupportedNativeFlag;
             if (starts(arg, &.{ "-O", "-W", "-f", "-m", "-g", "-std=", "-stdlib=", "-D", "-U", "-I", "-isystem", "-include", "-l", "-L" }) == null) return error.UnsupportedNativeFlag;
-            try out.append(a, arg);
+            try out.append(a, if (starts(arg, &.{"-march=armv"})) |prefix| try processor(a, arg[prefix.len..]) else arg);
         }
     }
     why.* = target;
@@ -142,6 +144,26 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
     });
     try args.appendSlice(a, out.items);
     return args.items;
+}
+
+/// Zig wants the name of a processor where clang takes a version of the architecture, such as `8.2-a+crypto`.
+fn processor(a: A, text: S) Refused!S {
+    var parts = std.mem.splitScalar(u8, text, '+');
+    const version = parts.first();
+    if (!std.mem.endsWith(u8, version, "-a") or version[0] != '8' and version[0] != '9') return error.UnsupportedNativeFlag;
+    const number = try a.dupe(u8, version[0 .. version.len - 2]);
+    for (number) |*c| switch (c.*) {
+        '0'...'9' => {},
+        '.' => c.* = '_',
+        else => return error.UnsupportedNativeFlag,
+    };
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, try std.mem.concat(a, u8, &.{ "-mcpu=generic+v", number, "a" }));
+    while (parts.next()) |name| {
+        const feature: S = if (std.mem.eql(u8, name, "simd")) "neon" else if (std.mem.eql(u8, name, "fp16")) "fullfp16" else if (equals(name, &.{ "crc", "crypto", "aes", "sha2", "sha3", "dotprod", "sve" })) name else return error.UnsupportedNativeFlag;
+        try out.appendSlice(a, try std.mem.concat(a, u8, &.{ "+", feature }));
+    }
+    return out.items;
 }
 
 fn archiver(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
@@ -207,6 +229,7 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "cc", "-c a.c -o/o/a.o", "cc -target aarch64-macos " ++ head ++ " -c a.c -o /o/a.o" },
         .{ "cc", "-static -xobjective-c -fobjc-exceptions -c a.m", "cc -target aarch64-macos " ++ head ++ " -static -xobjective-c -fobjc-exceptions -c a.m" },
         .{ "cc", "-arch x86_64 -c a.c", "cc -target x86_64-macos " ++ head ++ " -c a.c" },
+        .{ "cc", "-march=armv8.2-a+fp16+simd -c a.S", "cc -target aarch64-macos " ++ head ++ " -mcpu=generic+v8_2a+fullfp16+neon -c a.S" },
         .{ "x86_64-linux-gnu-gcc", "-c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -c a.c" },
         .{ "aarch64-linux-musl-g++", "-c a.cc", "c++ -target aarch64-linux-musl " ++ head ++ " -c a.cc" },
         .{ "x86_64-linux-gnu-gcc", "--target=x86_64-unknown-linux-gnu -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -c a.c" },
@@ -236,7 +259,7 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "cc", "-c -", error.UnsupportedNativeFlag },
     };
     for (bad) |case| try t.expectError(case[2], argv(a, call, .{ .program = case[0], .cwd = "/s", .args = try words(a, case[1]) }, &why));
-    for ([_]S{ "-fplugin=x.so", "-Xclang", "-B/bin", "--sysroot=/", "-Wl,-x", "-mllvm", "-fuse-ld=/bin/sh", "-specs=x", "--config=x" }) |flag| {
+    for ([_]S{ "-fplugin=x.so", "-Xclang", "-B/bin", "--sysroot=/", "-Wl,-x", "-mllvm", "-fuse-ld=/bin/sh", "-specs=x", "--config=x", "-march=native", "-march=armv7-a", "-march=armv8-a+new" }) |flag| {
         try t.expectError(error.UnsupportedNativeFlag, argv(a, call, .{ .program = "cc", .cwd = "/s", .args = &.{ flag, "-c", "a.c" } }, &why));
         try t.expectEqualStrings(flag, why);
     }
