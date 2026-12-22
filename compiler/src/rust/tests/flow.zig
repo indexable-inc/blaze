@@ -1436,6 +1436,12 @@ test "rust.flow a call whose result needs a parameter to be 'static finds that i
     });
 }
 
+test "rust.flow a type that names no lifetime sends as its fields say" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(b:B)->X<U> {X::<U>::n(b)} auto trait Snd{} struct B; struct U(&'static dyn Q); trait Q:Snd{} struct X<E:Snd+'static>(*const E); impl<E:Snd+'static> X<E>{fn n(b:B)->X<U>{loop{}}}", 0 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
