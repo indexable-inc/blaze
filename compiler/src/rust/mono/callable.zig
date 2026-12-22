@@ -108,6 +108,32 @@ const Builder = struct {
     }
 };
 
+/// The vtable entry of a method that takes `self` by value: it takes a pointer and moves the value out.
+/// One argument more than the method has makes its key, so no written item has the same one.
+pub fn byValue(queue: anytype, item: T, source: T) !T {
+    const ts = queue.ts;
+    const f = ts.get(item).fn_def;
+    const args = ts.items(f.args);
+    const extended = try queue.scratch.alloc(ty.Arg, args.len + 1);
+    @memcpy(extended[0..args.len], args);
+    extended[args.len] = .of(.ty, source);
+    const key = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(extended) } });
+    if (queue.closures.items.contains(key)) return key;
+    const written = ts.items(ts.get(try queue.concrete((try queue.q.signature(f.def)).sig, f.args)).sig.tys);
+    const n: u32 = @intCast(written.len - 1);
+    if (n == 0 or written[0].term() != source) return error.InvalidVtableReceiver;
+    var b = try start(queue, key);
+    const out = try b.local(written[n].term());
+    const self = try b.local(try ts.make(.{ .ptr = .{ .ty = source, .mutability = .mut } }));
+    try b.operands.append(b.a, .{ .move = try b.project(self, .deref) });
+    for (written[1..n]) |t| try b.operands.append(b.a, .{ .move = .of(try b.local(t.term())) });
+    const diverges = written[n].term() == T.never;
+    try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = 0, .len = n }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = .unreachable_ } });
+    if (!diverges) try b.end(.return_);
+    try b.finish(queue, key, n);
+    return key;
+}
+
 /// A `#[track_caller]` function called from here reports where the library declares the method, as in rustc.
 fn start(queue: anytype, key: T) !Builder {
     return .{ .a = queue.a, .origin = adapters.definitionSite(queue.q, queue.ts.get(key).fn_def.def).origin };

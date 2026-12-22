@@ -311,7 +311,8 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     for (operands, 0..) |op, i| {
         const actual = try c.operandType(op);
         if (i < fixed) {
-            if (types[i].sort != .ty or types[i].term() != actual) return error.CallArgumentType;
+            const owned = i == 0 and method != null and method.?.owned;
+            if (types[i].sort != .ty or (if (owned) try places.pointee(c.ts, types[i].term()) else types[i].term()) != actual) return error.CallArgumentType;
         } else {
             if (i == fixed) plan.c.?.cursor.variadic();
             if (c.ts.tag(actual) == .prim) switch (c.ts.get(actual).prim) {
@@ -335,8 +336,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         if (i == fixed) cursor.?.variadic();
         const item = if (i < fixed) types[i].term() else try c.operandType(op);
         if (method != null and i == 0) {
-            const receiver = try slices.source(c, op);
-            try out.push(b, (try receiver.readPair(c)).lo);
+            try out.push(b, (try virtual.receiver(c, method.?, op)).lo);
         } else if (is_c) {
             try out.cArgument(c, &cursor.?, item, op);
         } else switch (try values.read(c, op)) {

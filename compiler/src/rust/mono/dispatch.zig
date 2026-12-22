@@ -159,7 +159,14 @@ pub const Dispatch = struct {
             const args = try queue.concrete(method.args, T.no_args);
             key.* = try ts.make(.{ .fn_def = .{ .def = method.def, .args = args } });
             const signature = try queue.represent((try queue.q.signature(method.def)).sig, args);
-            try registry.methods.put(queue.a, key.*, .{ .interface = object, .index = @intCast(i), .signature = signature, .location = has(queue.q, method.def, "track_caller") });
+            const declared = ts.get(signature).sig;
+            const owned = ts.items(declared.tys)[0].term() == object;
+            const taken = if (owned) by: {
+                const types = try queue.scratch.dupe(rust.ty.Arg, ts.items(declared.tys));
+                types[0] = .of(.ty, try ts.make(.{ .ptr = .{ .ty = object, .mutability = .mut } }));
+                break :by try ts.make(.{ .sig = .{ .tys = try ts.list(types), .flags = declared.flags, .abi = declared.abi } });
+            } else signature;
+            try registry.methods.put(queue.a, key.*, .{ .interface = object, .index = @intCast(i), .signature = taken, .owned = owned, .location = has(queue.q, method.def, "track_caller") });
         }
         try registry.interfaces.put(queue.a, object, keys);
         return keys;
@@ -186,9 +193,11 @@ pub const Dispatch = struct {
             if (args.len == 0 or args[0].term() != object) return error.InvalidObjectSelf;
             args[0] = .of(.ty, source);
             const item = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(args) } });
-            entry.* = try self.resolve(queue, item);
+            const method = self.vtables.methods.get(key).?;
+            if (method.owned and method.location) return error.GapOwnedCallerLocation;
+            entry.* = if (method.owned) try @import("callable.zig").byValue(queue, item, source) else try self.resolve(queue, item);
             try queue.demand(entry.*, depth + 1);
-            if (!self.vtables.methods.get(key).?.location) try queue.addressed(entry.*, depth + 1);
+            if (!method.location) try queue.addressed(entry.*, depth + 1);
         }
         const module = &queue.out.module;
         try module.functions.resize(queue.a, queue.jobs.items.len);
