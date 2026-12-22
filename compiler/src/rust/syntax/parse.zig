@@ -78,6 +78,11 @@ pub const Parser = struct {
                 if (entry == .expr_2021 and (p.word("_") or p.tag() == .kw_const)) return p.fail("expected 2021 expression");
                 return expr.expr(p);
             },
+            .arm_expr => {
+                const value = try expr.stmtExpr(p);
+                if (p.tag() != .comma and p.tag() != .eof and p.tag() != .r_brace and !expr.withBlock(p, value)) return p.fail("expected a comma after an arm");
+                return value;
+            },
             .ty => return @import("types.zig").ty(p),
             .whole_ty => try @import("types.zig").ty(p),
             .pat => return @import("patterns.zig").pat(p),
@@ -143,6 +148,7 @@ pub const Parser = struct {
             .lt => switch (got) {
                 .shl => .lt,
                 .lt_eq => .eq,
+                .l_arrow => .minus,
                 .shl_eq => .lt_eq,
                 else => return false,
             },
@@ -284,7 +290,7 @@ test "rust.syntax editions and unstable item and expression forms" {
     try s.init(a);
     defer s.deinit();
     const samples = [_]struct { @import("../ids.zig").Edition, []const u8 }{
-        .{ .rust2015, "fn async(dyn: T) { try!(dyn); } fn await() {}" },
+        .{ .rust2015, "fn async(dyn: T) { try!(dyn); } fn await() {} impl A for dyn (::b::C) {}" },
         .{ .rust2021, "fn gen(){ let _ = async move { f().await }; }" },
         .{ .rust2024, "unsafe auto trait T {} impl !T for Q {} trait A = T + Z; extern \"C\" { type X; }" },
         .{ .rust2024, "const trait A {} impl const A for T {} struct S { a: T = f() }" },

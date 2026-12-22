@@ -34,6 +34,8 @@ pub const Facts = struct {
     /// See `check/loans.zig`.
     args: ty.List = .no_args,
     paid: ?*@import("../check/constrain.zig").Paid = null,
+    /// Prove also what mentions no lifetime.
+    thorough: bool = false,
     needs: ?*@import("../check/constrain.zig").Needs = null,
     part: Part = .whole,
     mutable: []const bool = &.{},
@@ -161,6 +163,10 @@ pub const Facts = struct {
         return most;
     }
 
+    fn number(f: *Facts, a: std.mem.Allocator, q: anytype, def: ids.Def, name: ids.Symbol) !void {
+        const i = @import("../../body/check/mod.zig").numbered(q.text(name), std.math.maxInt(u32)) orelse return;
+        try f.field_index.put(a, .{ .def = def, .name = name }, i);
+    }
     fn variant(f: *Facts, solver: anytype, value: ty.Ty, index: u32) anyerror!void {
         const a = solver.table.a;
         const ts = solver.ts;
@@ -484,6 +490,8 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             const parent = q.parent(res.item.def) orelse return error.GapConstructorOwner;
             break :blk if (q.kind(parent) == .variant) q.parent(parent) orelse return error.GapConstructorOwner else parent;
         };
+        // The fields of a tuple struct have no names of their own, so a literal's numbers are read here.
+        if (node == .struct_) for (h.list(node.struct_.fields)) |f| try facts.number(a, q, res.item.def, f.name);
         if ((try indexed.getOrPut(a, owner)).found_existing) continue;
         const info = try q.adt(owner);
         const bare = for (info.variants) |v| {
@@ -513,7 +521,13 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         if (info.kind == .enum_) try facts.tags.put(a, from, .prim(info.repr.int orelse .isize));
     }
     for (t.pat_resolution, t.pat_ty, 0..) |res, value, i| {
-        if (res == .variant) try facts.variant(&solver, value, res.variant) else try facts.tested(&solver, h, t, i);
+        if (res == .variant) {
+            try facts.variant(&solver, value, res.variant);
+            const pat = h.pats[i];
+            if (pat == .struct_) for (h.list(pat.struct_.fields)) |f| {
+                try facts.number(a, q, facts.variants.get(.{ .t = value, .index = res.variant }).?.def, f.name);
+            };
+        } else try facts.tested(&solver, h, t, i);
     }
     for (t.adjusts) |adj| _ = try facts.classify(&solver, adj.target, 0);
     for (h.exprs) |node| if (node == .const_block or node == .asm_) {
@@ -630,6 +644,7 @@ pub fn indirect(s: anytype, callee: hir.Expr, args: hir.Range(hir.Expr), res: ty
         const fields = try operands(s, args, null);
         const tuple = try s.temp(input, o);
         try s.assign(tuple, .{ .aggregate = .{ .kind = .tuple, .fields = fields } }, o);
+        try s.taken(tuple.local);
         break :blk try s.read(input, tuple);
     };
     s.operands.items[at..][0..2].* = .{ self, packed_args };

@@ -58,6 +58,7 @@ pub const Closure = struct {
     kind: ty.ClosureKind,
     signature: struct { regions: u32, sig: ty.Sig, constness: ty.Constness = .not, bound: ty.List = .no_args },
     captures: []const Capture,
+    known: @import("../types/query.zig").Callable.Known = .all,
     /// For coroutines.
     coroutine: ?@import("../types/query.zig").Coroutine.Kind = null,
     yield_ty: ty.Ty = .unit,
@@ -72,6 +73,7 @@ pub const Closure = struct {
         for (args, cl.captures) |*arg, cap| arg.* = .of(.ty, cap.ty);
         try table.closures.put(table.a, cl.def, .{
             .kind = cl.kind,
+            .known = cl.known,
             .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .bound = cl.signature.bound, .has_self = false },
             .captures = try table.ts.list(args),
         });
@@ -137,8 +139,9 @@ pub const Typed = struct {
 
     /// `args` has the arguments that the item of a path is given, first to last. They can end early.
     /// `owner` has the type that a path names before a constructor or the member of an inherent impl.
+    /// `constructor` has the type whose constructor a pattern names.
     /// `signature` has a closure's inputs and result, with what the source leaves out inferred.
-    pub const Annotation = struct { ty: ty.Term, on: union(enum) { pat: hir.Pat, expr: hir.Expr, args: hir.Expr, owner: hir.Expr, signature: hir.Expr } };
+    pub const Annotation = struct { ty: ty.Term, on: union(enum) { pat: hir.Pat, constructor: hir.Pat, expr: hir.Expr, args: hir.Expr, owner: hir.Expr, signature: hir.Expr } };
 };
 
 /// `a` and `b` can mention inference variables: read them only while the body's interner lives.

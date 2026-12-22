@@ -665,9 +665,9 @@ const Whole = struct {
         var cache = try project.registry(a, io);
         var replay = try Replay.open(a, io, std.fs.path.dirname(cache.src_dir).?);
         defer if (replay) |*r| r.close();
-        const p = try project.Package.open(a, lib, &cache, if (replay) |*r| r else null, .{ .dir = dir, .roots = &.{std.fs.path.dirname(dir) orelse dir}, .goal = .library });
+        const p = try project.Package.open(a, lib, &cache, if (replay) |*r| r else null, .{ .dir = dir, .roots = &.{ std.fs.path.dirname(dir) orelse dir, cache.src_dir }, .goal = .main });
         w.front = p.front;
-        w.root = p.plan.built[p.root].?;
+        w.root = p.plan.built[p.roots[0]].?;
         w.db = try a.create(session.Database);
         w.db.* = try w.front.queries(1);
     }

@@ -170,26 +170,46 @@ pub const Int = struct {
     /// Bits at the top of the storage that repeat the sign, or are zero.
     spare: u8 = 0,
 
+    const Prims = std.enums.EnumArray(ty.Prim, ?Int);
+    const integers = blk: {
+        var out: Prims = .initFill(null);
+        for (std.enums.values(ty.Prim)) |p| {
+            const signed = switch (p) {
+                .bool, .u8, .u16, .char, .u32, .usize, .u64, .u128 => false,
+                .i8, .i16, .i32, .isize, .i64, .i128 => true,
+                .str, .never, .f16, .f32, .f64, .f128 => continue,
+            };
+            out.set(p, .{ .bytes = @intCast(layout.primitive(p).size), .signed = signed });
+        }
+        break :blk out;
+    };
+    const stored = blk: {
+        var out = integers;
+        for (std.enums.values(Float)) |f| out.set(f.prim(), .{ .bytes = f.bytes(), .signed = false });
+        break :blk out;
+    };
+    /// Every step of an evaluation asks this, so a primitive type is one load.
+    pub fn primitive(t: ty.Ty) ?Int {
+        return stored.get(ty.primOf(t) orelse return null);
+    }
+
+    pub fn integer(p: ty.Prim) ?Int {
+        return integers.get(p);
+    }
+
     pub fn of(ts: ty.Types, whole: ty.Ty) !Int {
+        if (ty.primOf(whole)) |p| return integers.get(p) orelse error.GapNonInteger;
         const t = ts.bare(whole);
         if (ts.tag(t) == .arbitrary_int) {
             const v = ts.get(t).arbitrary_int.value;
             const size: u8 = @intCast((try layout.widths.scalar(ts, t)).size);
             return .{ .bytes = size, .signed = v.signed, .spare = size * 8 - v.bits };
         }
-        if (ts.tag(t) != .prim) return error.GapNonInteger;
-        const p = ts.get(t).prim;
-        const signed = switch (p) {
-            .bool, .u8, .u16, .char, .u32, .usize, .u64, .u128 => false,
-            .i8, .i16, .i32, .isize, .i64, .i128 => true,
-            .str, .never, .f16, .f32, .f64, .f128 => return error.GapNonInteger,
-        };
-        return .{ .bytes = @intCast(layout.primitive(p).size), .signed = signed };
+        return integers.get(ty.primOf(t) orelse return error.GapNonInteger) orelse error.GapNonInteger;
     }
 
     pub fn storage(ts: ty.Types, t: ty.Ty) !Int {
-        if (Float.of(t)) |float| return .{ .bytes = float.bytes(), .signed = false };
-        return of(ts, t);
+        return primitive(t) orelse of(ts, t);
     }
 
     pub fn mask(self: Int) u128 {

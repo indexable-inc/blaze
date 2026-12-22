@@ -1,7 +1,9 @@
-//! zig build ladder-dev && zig-out/bin/blaze-ladder-dev --macros-native DIR --out=OUT [--only=NAME] [--top=25] [--jobs=4]
+//! zig build ladder-dev && zig-out/bin/blaze-ladder-dev --macros-native DIR --out=OUT [--only=NAME] [--top=25] [--jobs=4] [--keep] [--root=NAME-VERSION]
 //! Compiles the programs that run the macro crates of the first 300 roots of DIR/top5000.tsv with this compiler. Then
 //! it resolves the crates of each root and runs every macro call twice, confined: with that program and with the one
 //! the older compiler left in DIR/host. The answers must have the same bytes. Changes nothing in DIR.
+//! --root takes that directory of DIR/src instead of the first 300.
+//! --keep uses the programs of an earlier run in OUT, to compare again.
 //! OUT/NAME-ID: a program, or why there is none. OUT/report: a line for each macro crate, then the causes.
 const std = @import("std");
 const host = @import("../rust/host/mod.zig");
@@ -22,7 +24,7 @@ const S = []const u8;
 const A = std.mem.Allocator;
 const path = std.fs.path;
 
-const Options = struct { out: S = "", only: ?S = null, limit: usize = 300, top: usize = 25, jobs: u32 = 4 };
+const Options = struct { out: S = "", only: ?S = null, root: ?S = null, keep: bool = false, limit: usize = 300, top: usize = 25, jobs: u32 = 4 };
 
 const Row = struct {
     name: S,
@@ -51,12 +53,12 @@ const Live = struct {
     /// Crates resolve on several threads.
     lock: Io.Mutex = .init,
 
-    fn root(l: *Live, a: A, units: []const Unit, index: usize) !void {
-        var plan = try session.Session.Plan.init(a, units, index);
+    fn package(l: *Live, a: A, units: []const Unit, main: []const usize) !void {
+        var plan = try session.Session.Plan.init(a, units, main);
         plan.scoring = true;
-        try l.replay.outputs(a, &plan, .corpus);
+        _ = try l.replay.outputs(a, &plan);
         const stored = plan.macros.?;
-        var fresh = false;
+        var silent = false;
         for (stored.ids, plan.needed, 0..) |key, needed, i| {
             if (!needed) continue;
             const id = key orelse continue;
@@ -67,11 +69,12 @@ const Live = struct {
                 const old = try l.replay.store.program(a, host.images.macroProgram(id), .older);
                 entry.value_ptr.* = .{ .name = name, .dir = try std.fmt.allocPrint(l.keep, "{s}/{s}-{s}", .{ l.o.out, name, std.fmt.bytesToHex(id, .lower)[0..8] }), .oracle = try files.hasFile(l.io, old) };
                 if (l.o.only == null or std.mem.startsWith(u8, name, l.o.only.?)) try l.compile(&plan, i, entry.value_ptr);
-                fresh = true;
             }
             entry.value_ptr.roots += 1;
+            // Most crates that link a macro crate never call it.
+            if (entry.value_ptr.built and entry.value_ptr.oracle and entry.value_ptr.calls == 0) silent = true;
         }
-        if (!fresh) return;
+        if (!silent) return;
         l.macros = stored.*;
         l.macros.records = l.records;
         l.macros.program = program;
@@ -86,7 +89,7 @@ const Live = struct {
         var front = try l.lib.program(a);
         _ = files.build(&plan, &front, .{ .io = l.io, .roots = roots.items }, l.workers) catch |err| {
             if (err == error.OutOfMemory) return err;
-            try l.w.print("{s} does not resolve: {t}\n", .{ units[index].package.name, err });
+            try l.w.print("{s} does not resolve: {t}\n", .{ units[main[0]].package.name, err });
         };
     }
 
@@ -94,6 +97,11 @@ const Live = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
+        if (l.o.keep and try files.hasFile(l.io, try path.join(a, &.{ row.dir, "program" }))) {
+            row.ns = 1;
+            row.built = true;
+            return;
+        }
         // The next line tells which crate a crash belongs to.
         try l.w.print("{s}: ", .{row.name});
         try l.w.flush();
@@ -115,15 +123,15 @@ const Live = struct {
         const unit = plan.units[index];
         const list = try host.macros.defined(a, l.io, if (unit.build_script) |script| try (plan.scripts[script] orelse return error.MissingBuildScriptOutput).apply(a, unit) else unit);
         const units = try host.macros.programUnits(a, l.io, plan.units, index, list, dir);
-        const compiler: host_program.Compiler = .{ .io = l.io, .library = l.lib, .code = l.o.out, .stored = l.replay.store.home, .workers = l.workers };
+        const compiler: host_program.Compiler = .{ .io = l.io, .library = l.lib, .code = l.o.out, .stored = l.replay.store.home, .workers = l.workers, .names = true };
         return compiler.compile(a, units, units.len - 1, plan.scripts, plan.macros.?, try path.join(a, &.{ dir, "program" }));
     }
 
-    fn program(m: *const Macros, a: A, id: [32]u8) anyerror!S {
+    fn program(m: *const Macros, a: A, id: [32]u8) anyerror!?S {
         const l: *const Live = @fieldParentPtr("macros", m);
         const row = l.rows.get(id) orelse return error.UnknownMacroCrate;
-        if (row.oracle) return l.replay.store.program(a, host.images.macroProgram(id), .older);
-        return path.join(a, &.{ row.dir, "program" });
+        if (row.oracle) return try l.replay.store.program(a, host.images.macroProgram(id), .older);
+        return if (row.built) try path.join(a, &.{ row.dir, "program" }) else null;
     }
 
     fn second(context: *anyopaque, a: A, id: [32]u8) anyerror!?S {
@@ -208,10 +216,14 @@ pub fn command(gpa: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
             o.out = arg["--out=".len..];
         } else if (std.mem.startsWith(u8, arg, "--only=")) {
             o.only = arg["--only=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--root=")) {
+            o.root = arg["--root=".len..];
         } else if (std.mem.startsWith(u8, arg, "--top=")) {
             o.top = try std.fmt.parseInt(usize, arg["--top=".len..], 10);
         } else if (std.mem.startsWith(u8, arg, "--jobs=")) {
             o.jobs = try std.fmt.parseInt(u32, arg["--jobs=".len..], 10);
+        } else if (std.mem.eql(u8, arg, "--keep")) {
+            o.keep = true;
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return error.UnknownFlag;
         } else {
@@ -239,7 +251,10 @@ pub fn command(gpa: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
     const workers = if (lease) |l| l.pool else null;
     const lib = try library.Library.load(keep, std.heap.smp_allocator, io, .{}, workers);
     var packages: std.ArrayList(names.Package) = .empty;
-    if (!try names.ranked(keep, io, dir, o.limit, &packages)) return error.ExpectedOneCorpus;
+    if (o.root) |name| {
+        const src: S = try Dir.cwd().realPathFileAlloc(io, try path.join(keep, &.{ dir, "src" }), keep);
+        try packages.append(keep, .{ .root = try path.resolve(keep, &.{ src, name }), .base = src });
+    } else if (!try names.ranked(keep, io, dir, o.limit, &packages)) return error.ExpectedOneCorpus;
     var registry: graph.Cache = .{ .a = keep, .io = io, .src_dir = packages.items[0].base, .index_dir = try path.join(keep, &.{ dir, "index" }) };
     var live: Live = .{ .keep = keep, .io = io, .w = w, .o = o, .lib = &lib, .replay = &replay, .workers = workers, .records = records_dir };
     var scratch = std.heap.ArenaAllocator.init(gpa);
@@ -250,14 +265,17 @@ pub fn command(gpa: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
         const a = scratch.allocator();
         const units = graph.plan(a, &registry, pkg.root, .{ .use_lock = false }) catch |err| {
             if (err == error.OutOfMemory) return err;
+            try w.print("{s}: {t}\n", .{ path.basename(pkg.root), err });
             unplanned += 1;
             continue;
         };
-        const root = session.libraryUnit(units, pkg.root) catch {
+        const roots = session.mainUnits(a, units, pkg.root) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try w.print("{s}: {t}\n", .{ path.basename(pkg.root), err });
             unplanned += 1;
             continue;
         };
-        try live.root(a, units, root);
+        try live.package(a, units, roots);
     }
     if (unplanned != 0) try w.print("{d} of {d} roots not planned\n", .{ unplanned, packages.items.len });
     try live.report();

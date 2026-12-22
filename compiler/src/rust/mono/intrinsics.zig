@@ -109,7 +109,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "add_with_overflow", Rule{ .checked = .add } },
     .{ "sub_with_overflow", Rule{ .checked = .sub } },
     .{ "mul_with_overflow", Rule{ .checked = .mul } },
-    .{ "offset", Rule{ .binary = .offset } },
+    .{ "offset", Rule{ .unchecked = .offset } },
     .{ "size_of", Rule{ .fact = .size } },
     .{ "align_of", Rule{ .fact = .alignment } },
     .{ "size_of_val", Rule{ .value_fact = .size } },
@@ -227,6 +227,8 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "simd_ceil", Rule{ .vector = .{ .round = .ceil } } },
     .{ "simd_round", Rule{ .vector = .{ .round = .away } } },
     .{ "simd_round_ties_even", Rule{ .vector = .{ .round = .even } } },
+    .{ "simd_minimum_number_nsz", Rule{ .vector = .{ .number = .min } } },
+    .{ "simd_maximum_number_nsz", Rule{ .vector = .{ .number = .max } } },
     .{ "simd_fsqrt", Rule{ .vector = .sqrt } },
     .{ "simd_fma", Rule{ .vector = .{ .fused = .exact } } },
     .{ "simd_relaxed_fma", Rule{ .vector = .{ .fused = .relaxed } } },
@@ -360,7 +362,7 @@ fn argument(ts: ty.Types, op: g.Operand) !u32 {
     return ts.get(op.constant.value.term).ct_int.w0;
 }
 
-fn typeName(queue: anytype, t: T) ![]const u8 {
+pub fn typeName(queue: anytype, t: T) ![]const u8 {
     var text: std.Io.Writer.Allocating = .init(queue.scratch);
     types.show.writePaths(&text.writer, queue.ts, queue.q, t) catch return error.OutOfMemory;
     return text.written();
@@ -444,6 +446,26 @@ pub const Rewrite = struct {
         try r.statements.append(r.a, st);
         try r.origins.append(r.a, block.origin);
         block.statements.len += 1;
+    }
+
+    /// A destructor gets a reference, so a value that a packed struct keeps unaligned moves out first.
+    pub fn drop(r: *Rewrite, queue: anytype, block: *g.BlockInfo) !void {
+        const d = &block.terminator.drop;
+        const steps = if (r.started) r.projections.items else r.b.projections;
+        const locals = if (r.started) r.locals.items else r.b.locals;
+        var t = locals[@backingInt(d.place.local)].ty;
+        var most: ?u32 = null;
+        for (try code.range(g.Projection, steps, d.place.path)) |step| {
+            if (step == .deref) most = null;
+            if (step == .field and code.records_api.nominal(r.ts, t)) if ((try code.records_api.lookup(&queue.records, t)).pack) |n| {
+                most = @min(n, most orelse n);
+            };
+            t = try g.stepType(r.ts, t, step);
+        }
+        const packs = most orelse return;
+        if ((try code.values.layoutOf(r.ts, &queue.records, t)).alignment <= packs) return;
+        try r.start();
+        d.place = try r.temporary(block, t, .{ .use = .{ .move = d.place } });
     }
 
     pub fn call(r: *Rewrite, queue: anytype, index: usize, rule: Rule) !void {

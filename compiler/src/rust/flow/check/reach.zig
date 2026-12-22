@@ -8,6 +8,7 @@ const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
 const solve = @import("../../types/solve/root.zig");
 const hasAttribute = @import("../../items/data.zig").hasAttribute;
+const query = @import("../../types/query.zig");
 const IdMap = @import("../../map.zig").Map;
 const Def = ids.Def;
 const T = ty.Term;
@@ -15,6 +16,11 @@ const A = std.mem.Allocator;
 
 /// Bit 0: a value of the argument ends. Bit 1: a destructor can use the argument.
 const Use = enum(u2) { none, ends, used, both };
+/// The bits of a type say so of its first arguments. Any other is used.
+const counted = 31;
+/// Set where the end of a type ends an alias of its arguments, such as the `B::Owned` of `Cow<'_, B>`.
+/// The arguments say what that owns, and the bounds of an opaque type what it can look at.
+const aliased: u64 = 1 << 63;
 
 /// The impl that ends a value of the nominal type itself.
 pub fn destructor(q: anytype, def: Def) ?Def {
@@ -24,6 +30,7 @@ pub fn destructor(q: anytype, def: Def) ?Def {
 }
 
 /// The types and lifetimes in `t`, a type of `constrain.zig`, that its end looks at.
+/// Reading an alias adds nodes and edges, so this comes before the loans spread.
 pub fn local(c: anytype, t: T, list: *std.ArrayList(T)) !void {
     var w: Local(@TypeOf(c)) = .{ .c = c, .list = list };
     try w.ends(t, 0);
@@ -34,7 +41,18 @@ fn Local(comptime C: type) type {
         const S = @This();
         c: C,
         list: *std.ArrayList(T),
+        /// The types whose fields were read for their aliases.
+        read: IdMap(T, void) = .empty,
 
+        fn alias(s: *S, t: T) !void {
+            return s.used(t);
+        }
+        fn fields(s: *S, t: T, depth: usize) !void {
+            if ((try s.read.getOrPut(s.c.a, t)).found_existing) return;
+            const v = s.c.ts.get(t).adt;
+            for ((try s.c.q.adt(v.def)).variants) |variant| for (variant.fields) |f|
+                try s.ends(try s.c.land(try fold.subst(s.c.ts, try s.c.q.typeOf(f), v.args), .unknown), depth);
+        }
         fn used(s: *S, t: T) !void {
             if (!try s.c.quiet(t)) try s.list.append(s.c.a, t);
         }
@@ -59,7 +77,7 @@ fn Local(comptime C: type) type {
     };
 }
 
-/// Two bits for each of the first 32 arguments; any other is used.
+/// Two bits for each of the first arguments, and `aliased`.
 fn of(a: A, ts: ty.Types, q: anytype, cache: *solve.Cache, def: Def) !u64 {
     if (cache.reach.get(def.raw())) |bits| return bits;
     var f: Fixpoint(@TypeOf(q)) = .{ .a = a, .ts = ts, .q = q, .cache = cache };
@@ -93,9 +111,17 @@ fn Fixpoint(comptime Q: type) type {
         changed: bool = true,
 
         fn mark(s: *S, i: u32, use: Use) void {
-            if (i >= 32) return;
+            if (i < counted) s.set(@as(u64, @backingInt(use)) << @intCast(2 * i));
+        }
+        fn alias(s: *S, _: T) !void {
+            s.set(aliased);
+        }
+        fn fields(s: *S, _: T, _: usize) !void {
+            s.set(aliased);
+        }
+        fn set(s: *S, more: u64) void {
             const slot = &s.open.values()[s.owner];
-            const next = slot.* | @as(u64, @backingInt(use)) << @intCast(2 * i);
+            const next = slot.* | more;
             s.changed = s.changed or next != slot.*;
             slot.* = next;
         }
@@ -109,9 +135,30 @@ fn Fixpoint(comptime Q: type) type {
             if (!s.ts.flags(t).has_param or (try s.seen.getOrPut(s.a, t)).found_existing) return t;
             switch (s.ts.get(t)) {
                 inline .param, .re_param, .ct_param => |p| s.mark(p.index, .used),
+                // `impl Tr + 'a` lasts for all of `'a`, whatever it captures.
+                .alias => |v| {
+                    if (v.kind != .free) if (try s.lasts(t, v.def, try query.front(s.q, s.ts, v.def, v.args))) |region| {
+                        _ = try s.visit(region);
+                        return t;
+                    };
+                    _ = try fold.mapChildren(s.ts, t, s);
+                },
                 else => _ = try fold.mapChildren(s.ts, t, s),
             }
             return t;
+        }
+        /// The one lifetime that `alias` outlives by its own declaration.
+        fn lasts(s: *S, t: T, def: Def, args: T) !?T {
+            var one: ?T = null;
+            var several = false;
+            for (try s.q.itemBounds(def)) |bound| if (s.ts.tag(bound) == .outlives_ty) {
+                const p = s.ts.get(try fold.subst(s.ts, bound, args)).outlives_ty;
+                if (p.ty != t) continue;
+                if (p.region == T.re_static) return p.region;
+                several = several or one != null and one.? != p.region;
+                one = p.region;
+            };
+            return if (several) null else one;
         }
         fn bits(s: *S, def: Def) !u64 {
             if (s.cache.reach.get(def.raw())) |known| return known;
@@ -164,14 +211,16 @@ fn walk(w: anytype, ts: ty.Types, t: T, above: usize) anyerror!void {
         .adt => |v| {
             const bits = try w.bits(v.def);
             for (ts.items(v.args), 0..) |arg, i| {
-                const use: Use = if (i < 32) @fromBackingInt(@as(u2, @truncate(bits >> @intCast(2 * i)))) else .used;
+                const use: Use = if (i < counted) @fromBackingInt(@as(u2, @truncate(bits >> @intCast(2 * i)))) else .used;
                 switch (use) {
                     .none => {},
                     .ends => if (arg.sort == .ty) try w.ends(arg.term(), depth),
                     .used, .both => try w.used(arg.term()),
                 }
             }
+            if (bits & aliased != 0) try w.fields(t, depth);
         },
+        .alias => try w.alias(t),
         // Nothing says what these own.
         else => try w.used(t),
     }

@@ -72,7 +72,8 @@ pub fn unroll(queue: anytype, a: std.mem.Allocator, h: *const hir.Body, t: *cons
             const m = try all.at(u.ts, queue.q, @intCast(k));
             step.* = .{ .expr = .{ .value = try u.copy(.{ .loop = loop, .label = @fromBackingInt(@as(u32, @intCast(i))), .own = own, .to = .{ .key = m.key, .value = try queue.concrete(m.value, T.no_args) }, .field = @intCast(k), .variant = if (all.kind == .fields) all.kind.fields.variant else null, .annotations = annotations, .outlives = outlives, .given = given }), .semi = true } };
         }
-        u.exprs.items[i] = .{ .block = .{ .stmts = try u.append(hir.Stmt, "stmts", steps), .tail = .none, .is_unsafe = false, .labelled = true } };
+        const stmts = try u.append(hir.Stmt, "stmts", steps);
+        u.exprs.items[i] = .{ .block = .{ .stmts = stmts, .tail = .none, .is_unsafe = false, .labelled = true } };
         u.retire(loop);
     }
     var out: Body = .{ .h = h.*, .t = t.*, .copies = copies, .last = last };
@@ -185,7 +186,7 @@ const Unroller = struct {
         var kept: usize = 0;
         for (list.items) |row| {
             const inside = if (comptime std.mem.eql(u8, column, "outlives")) loop.holds(row.at) else if (comptime std.mem.eql(u8, column, "given")) loop.holds(row.call) else switch (row.on) {
-                .pat => |p| @backingInt(p) >= loop.first.pat and @backingInt(p) < loop.last.pat,
+                inline .pat, .constructor => |p| @backingInt(p) >= loop.first.pat and @backingInt(p) < loop.last.pat,
                 inline .expr, .args, .owner, .signature => |e| loop.holds(e),
             };
             if (inside) {
@@ -234,7 +235,8 @@ const Unroller = struct {
                 else => try u.move(&s, n),
             };
             const id = try u.node(u.expr_origins.items[i], moved, try u.assign(&s, u.expr_ty.items[i]));
-            u.resolution.items[@backingInt(id)] = if (selected) .{ .field = s.field } else try u.move(&s, u.resolution.items[i]);
+            const moved_to: @TypeOf(u.resolution.items[i]) = if (selected) .{ .field = s.field } else try u.move(&s, u.resolution.items[i]);
+            u.resolution.items[@backingInt(id)] = moved_to;
             for (u.adjust_at.items[i]..u.adjust_at.items[i + 1]) |j| {
                 const adj = u.adjusts.items[j];
                 try u.adjusts.append(u.a, .{ .kind = adj.kind, .target = try u.assign(&s, adj.target) });
@@ -245,7 +247,8 @@ const Unroller = struct {
             if (!u.selects(&s, i)) continue;
             const id = @backingInt(s.shift(@fromBackingInt(@intCast(i))));
             const inner = u.exprs.items[id].field.value;
-            u.exprs.items[id].field.value = try u.node(u.expr_origins.items[i], .{ .downcast = .{ .value = inner, .variant = v.index } }, v.base);
+            const payload = try u.node(u.expr_origins.items[i], .{ .downcast = .{ .value = inner, .variant = v.index } }, v.base);
+            u.exprs.items[id].field.value = payload;
         };
         for (s.annotations) |row| try u.annotations.append(u.a, try u.move(&s, row));
         for (s.outlives) |row| try u.outlives.append(u.a, try u.move(&s, row));
@@ -347,7 +350,7 @@ const Unroller = struct {
 
 comptime {
     // A new column must be copied too, or named here as one that is not.
-    const skipped = .{ "owner", "ty_nodes", "params", "value", "unrolled", "capabilities", "args", "closures", "opaque_defs", "faults" };
+    const skipped = .{ "owner", "ty_nodes", "params", "value", "unrolled", "edition", "foreign", "capabilities", "args", "closures", "opaque_defs", "faults" };
     @setEvalBranchQuota(20000);
     const known = blk: {
         var names: []const []const u8 = &.{};

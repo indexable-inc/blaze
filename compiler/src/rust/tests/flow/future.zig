@@ -112,14 +112,14 @@ test "rust.flow coroutine bodies obey the borrow checker across suspensions" {
     try @import("../flow.zig").sources(false, cases);
 }
 
+const kinds =
+    \\ #[lang="sync"] unsafe auto trait Sync{} unsafe auto trait Send{} unsafe impl<T:Sync+?S> Send for &T{}
+    \\ struct N(u8); impl !Send for N{} struct L(u8); impl !Sync for L{} fn send<T:Send>(x:T){}
+    \\ async fn holds(){let n=N(1); tick().await; use_(n)} async fn plain(d:V){tick().await;}
+    \\ struct Z(N); impl D for Z{fn release(&mut self){}} enum R<A,B>{O(A),E(B)} fn two<A,B>(a:A,b:B)->R<A,B>{R::O(a)}
+    \\ fn get()->impl Future<Output=R<V,Z>>+Send {async {tick().await; two(V,Z(N(1)))}}
+;
 test "rust.flow coroutine is Send when what it holds across a suspension is" {
-    const kinds =
-        \\ #[lang="sync"] unsafe auto trait Sync{} unsafe auto trait Send{} unsafe impl<T:Sync+?S> Send for &T{}
-        \\ struct N(u8); impl !Send for N{} struct L(u8); impl !Sync for L{} fn send<T:Send>(x:T){}
-        \\ async fn holds(){let n=N(1); tick().await; use_(n)} async fn plain(d:V){tick().await;}
-        \\ struct Z(N); impl D for Z{fn release(&mut self){}} enum R<A,B>{O(A),E(B)} fn two<A,B>(a:A,b:B)->R<A,B>{R::O(a)}
-        \\ fn get()->impl Future<Output=R<V,Z>>+Send {async {tick().await; two(V,Z(N(1)))}}
-    ;
     // What rustc 1.102 says of each, in edition 2024.
     const rows = .{
         .{ "fn f(d:V) {send(async move {tick().await; use_(d)})}", 0 },
@@ -168,4 +168,57 @@ test "rust.flow coroutine is Send when what it holds across a suspension is" {
     try @import("../flow.zig").sources(false, cases);
     // Another body's coroutine is known when this one is checked.
     try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{.{ {}, "fn f(d:V) {send(holds())}" ++ tasks ++ kinds, 277 }});
+}
+
+test "rust.flow coroutine is Send for the lifetimes that it captured" {
+    const impls =
+        \\ struct Iv<L,T>(*const u8,fn(L)->L,fn(T)->T); unsafe impl<L> Send for Iv<L,L>{} struct St<T>(*const u8,T); unsafe impl Send for St<&'static u8>{}
+        \\ struct Li<L,T>(*const u8,L,T); unsafe impl<L:Lk> Send for Li<L,L::T> where L::T:Send{} trait Lk{type T;} impl<'a> Lk for &'a u8{type T=&'a u8;}
+        \\ fn make<'a>(x:&'a u8)->Iv<&'a u8,&'a u8>{loop{}} struct Me<'a>(R<&'a Me<'a>,u8>,Iv<&'a u8,&'a u8>); unsafe impl<'a> Sync for Me<'a>{}
+    ;
+    // What rustc 1.102 says of each, in edition 2024.
+    try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(x:Li<&'a u8,&'a u8>) {send(async move {use_(x)})}" ++ tasks ++ kinds ++ impls, 0 },
+        .{ "fn f<'a>(x:Li<&'a u8,&'a u8>) {send(move|| {look(&x)})}" ++ tasks ++ kinds ++ impls, 0 },
+        .{ "fn f<'a>(x:(R<Iv<&'a u8,&'a u8>,u8>,u8)) {send(async move {tick().await; use_(x)})}" ++ tasks ++ kinds ++ impls, 0 },
+        .{ "fn f<'a>(x:Iv<&'a u8,&'a u8>) {send(async move {send(async move {use_(x)})})}" ++ tasks ++ kinds ++ impls, 0 },
+        .{ "fn f<'a>(x:Me<'a>) {send(async move {use_(x)})}" ++ tasks ++ kinds ++ impls, 0 },
+        .{ "fn f(x:(St<&'static u8>,u8)) {send(async move {tick().await; use_(x)})}" ++ tasks ++ kinds ++ impls, 0 },
+        .{ "fn f<'a>(x:(St<&'a u8>,u8)) {send(async move {use_(x)})}" ++ tasks ++ kinds ++ impls, 1 },
+        .{ "fn f<'a,'b>(x:Iv<&'a u8,&'b u8>) {send(async move {use_(x)})}" ++ tasks ++ kinds ++ impls, 1 },
+        .{ "fn f<'a,'b>(x:Iv<&'a u8,&'b u8>) {send(x)}" ++ tasks ++ kinds ++ impls, 1 },
+    });
+    // The second holds a local of the same type as a capture, and nothing says that their lifetimes agree.
+    try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{
+        .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=make(z); tick().await; use_(x)})}" ++ tasks ++ kinds ++ impls, 1 },
+        .{ {}, "fn f<'a>(y:Iv<&'a u8,&'a u8>,z:&'a u8) {send(async move {let x=make(z); tick().await; use_(x); use_(y)})}" ++ tasks ++ kinds ++ impls, 1 },
+    });
+}
+
+test "rust.flow coroutine is Send when a projection in what it holds stands for something that is" {
+    const items =
+        \\ trait It{type V;} trait Kn:It{type K;} impl<P:?S+It<V=R<T,E>>,T,E> Kn for P{type K=T;} fn mk<T>()->T{loop{}} struct Bx<P:?S>(*const P);
+        \\ struct Hd<P:?S+Kn>(R<P::K,u8>,*const P); unsafe impl<P:?S+Kn> Send for Hd<P> where P::K:Send{}
+        \\ impl<P:?S+It> It for Bx<P>{type V=P::V;} trait Az{} impl It for dyn Az{type V=R<u8,u8>;}
+        \\ trait Ap<A>{type V;} impl<F,A,Q> Ap<A> for F where F:FnOnce(A)->Q{type V=Q;} fn id(x:u8)->u8{x} fn st(x:&'static u8)->u8{1}
+        \\ struct Hf<A,F:Ap<A>>(R<F::V,u8>,*const (A,F)); unsafe impl<A,F:Ap<A>> Send for Hf<A,F> where F::V:Send{} fn hf<A,F:Ap<A>>(f:F)->Hf<A,F>{loop{}}
+    ;
+    // What rustc 1.102 says of each, in edition 2024.
+    try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f() {send(async {let x=mk::<Hd<dyn It<V=R<u8,u8>>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
+        .{ "fn f() {send(async {let x=mk::<Hd<Bx<dyn It<V=R<u8,u8>>>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
+        .{ "fn f() {send(async {let x=mk::<Hd<dyn It<V=R<N,u8>>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(|x:u8|x); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(|x:u8|N(x)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<&u8,_>(|x:&u8|1u8); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(id); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(|x:u8|z); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
+    });
+    // The impl is only for an object that lives for ever, or the parameter has one lifetime. Nobody outside knows those of a local.
+    try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{
+        .{ {}, "fn f() {send(async {let x=mk::<Hd<dyn Az>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
+        .{ {}, "fn f() {send(async {let x=mk::<Hd<Bx<dyn Az>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
+        .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<&'static u8,_>(st); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
+        .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<&'a u8,_>(|x:&'a u8|1u8); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
+    });
 }

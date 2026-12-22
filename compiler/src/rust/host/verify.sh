@@ -19,10 +19,18 @@ zig build-obj -j2 -O ReleaseFast -fPIC -lc "$root/entry.zig" -femit-bin="$root/o
 rustc +nightly-2026-11-15 -Ccodegen-units=1 -O --crate-type cdylib client.rs -Clink-arg="$root/oracle.o" -o "$root/client.dylib"
 )
 rustc +nightly-2026-11-15 -Ccodegen-units=1 --edition 2021 src/rust/host/program.rs -o "$root/program"
-zig build host-rustc -j2 -p "$root/tools"
-mv "$root/tools/bin/blaze-rustc" "$root/rustc"
 zig build host-macros -j2 -p "$root/tools"
 mv "$root/tools/bin/libblaze-macro-host.dylib" "$root/macros.dylib"
+mkdir "$root/csrc" "$root/shims" "$root/hostile" "$root/hostile/lib"
+zig cc -O2 src/rust/host/tool_fixture.c -o "$root/tool_fixture"
+cp "$root/tool_fixture" "$root/hostile/zig"
+zig build-exe -O ReleaseSafe -lc src/host_tool_main.zig -femit-bin="$root/shim"
+for name in rustc cc c++ clang clang++ gcc g++ ar ranlib; do cp "$root/shim" "$root/shims/$name"; done
+echo SECRET >"$root/secret"
+echo 'int f(int x) { return x + 1; }' >"$root/csrc/t.c"
+printf '#define A f\n.globl A\nA:\n' >"$root/csrc/t.S"
+echo 'int f(' >"$root/csrc/bad.c"
+echo 'char big[1500000000] = {1};' >"$root/csrc/big.c"
 sed '/^#\[proc_macro/d' src/rust/host/fixture_macros.rs >"$root/macros.rs"
 { echo '#![feature(proc_macro_span)]'; cat src/rust/host/macro_program.rs -; } >"$root/macro_program.rs" <<'RUST'
 static ENTRIES: [Entry; 8] = [
@@ -43,7 +51,8 @@ for pair in aarch64-unknown-linux-gnu:aarch64 x86_64-unknown-linux-gnu:x86 i686-
     rustc +nightly-2026-11-15 --print target-features --target "${pair%:*}" | cmp - "src/rust/host/target_features/${pair#*:}.txt"
 done
 export BLAZE_HOST_FIXTURE=$root
-export BLAZE_HOST_ZIG="$(command -v zig)"
+# Not the wrapper that `zig` is in tools/bin: a tool runs confined, and may open only this directory.
+export BLAZE_HOST_ZIG="$HOME/.local/zig/zig"
 export BLAZE_HOST_LIBC="$HOME/.local/zig/lib/libc"
 export BLAZE_HOST_SDK="$(xcrun --show-sdk-path)"
 python3 -I src/rust/host/startup.py "$root"

@@ -91,7 +91,7 @@ pub const Room = struct {
         const room: *Room = if (q.checker) |known| @ptrCast(@alignCast(known)) else new: {
             const backing = q.query_scratch orelse q.a;
             const room = try q.a.create(Room);
-            room.solved = .{};
+            room.solved = .{ .wide = try .create(q.a) };
             room.arena = .init(backing);
             room.depth = 0;
             try room.local.init(backing);
@@ -135,6 +135,7 @@ pub fn release(q: *Worker) void {
 pub fn dismiss(db: *@import("../items/mod.zig").CrateDatabase) void {
     for (db.idle.items) |w| release(w);
     db.idle = .empty;
+    if (db.above) |above| above.dismiss(db);
 }
 
 /// Computes the answer of the topic `checked`.
@@ -173,7 +174,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         final = q.cycles == cycles and err != error.Cycle;
     }
     // A failure that met a cycle depends on where the cycle was entered, so it is not remembered.
-    return .{ .body = out, .final = final };
+    return .{ .kind = .checked, .body = out, .final = final };
 }
 
 fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {

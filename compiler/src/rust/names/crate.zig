@@ -52,6 +52,8 @@ pub const Printed = struct {
 };
 
 pub const Options = struct {
+    /// Used only while the crate is built.
+    pub const unsaved = .{ "read", "queue", "expander", "lane" };
     symbols: *Symbols,
     file: Str,
     name: Str,
@@ -94,6 +96,9 @@ pub const Spot = struct {
 };
 
 pub const Crate = struct {
+    pub const unsaved = .{ "scratch", "work", "files", "reader" };
+    /// Other crates point to it.
+    pub const pointed = .{"table"};
     a: A,
     /// Both are valid only while the crate is being built.
     scratch: *@import("../scratch.zig").Scratch,
@@ -301,16 +306,21 @@ pub const Crate = struct {
     }
     /// Where a person wrote a token. An argument of a macro is at its own place, and what a macro
     /// adds is at its call, which another macro can have added in turn.
-    pub fn whence(c: *const Crate, buffer: ids.Buffer, token: u32) error{ InvalidOffset, ExpansionTraceDepth }!ids.Span {
+    pub fn whence(c: *const Crate, buffer: ids.Buffer, token: u32) error{ InvalidOffset, ExpansionTraceOrder }!ids.Span {
         var at: ids.Span = .{ .buffer = buffer, .token = token };
-        for (0..256) |_| {
+        var before: usize = std.math.maxInt(usize);
+        while (true) {
+            // A macro can call itself as deep as `recursion_limit` says. Each buffer comes from an older one, so this ends.
+            if (@backingInt(at.buffer) >= before) return error.ExpansionTraceOrder;
+            before = @backingInt(at.buffer);
             if (@backingInt(at.buffer) >= c.sources().len) return error.InvalidOffset;
             const src = &c.sources()[@backingInt(at.buffer)];
             if (src.from != .call or c.builtins.files.contains(at.buffer)) return at;
             if (src.tokens.origin) |origins| {
                 if (at.token >= origins.len) return error.InvalidOffset;
                 const o = origins[at.token];
-                if (o.context == .root and o.span.buffer != at.buffer) {
+                // An argument is older than the call. A buffer that is not is another crate's: `core`'s `macro mir` wrote the token.
+                if (o.context == .root and @backingInt(o.span.buffer) < @backingInt(at.buffer)) {
                     at = o.span;
                     continue;
                 }
@@ -318,7 +328,6 @@ pub const Crate = struct {
             const site = src.from.call;
             at = .{ .buffer = site.buffer, .token = @backingInt(c.ast(site.buffer).token(site.node)) };
         }
-        return error.ExpansionTraceDepth;
     }
 
     /// Where a person finds `place`, or its token `first`.
@@ -326,14 +335,16 @@ pub const Crate = struct {
         const token = first orelse if (place.node != .none) @backingInt(c.ast(place.buffer).token(place.node)) else return null;
         const at = c.whence(place.buffer, token) catch |err| return if (err == error.InvalidOffset) null else err;
         const src = &c.sources()[@backingInt(at.buffer)];
-        if (src.from == .call) return null;
+        const file, const bytes = if (c.builtins.files.get(at.buffer)) |x| .{ x.file, x.source } else switch (src.from) {
+            .file => |file| .{ file, c.data.items[@backingInt(at.buffer)].src },
+            .call => return null,
+        };
         const starts = src.tokens.starts orelse return null;
-        const bytes = c.data.items[@backingInt(at.buffer)].src;
         if (at.token >= starts.len or starts[at.token] >= bytes.len) return null;
         // An argument is where the person wrote it, whatever macro it went through.
         const o = c.view(place.buffer).origin(token);
         const added = place.buffer != at.buffer and (o.context != .root or o.span.buffer == place.buffer);
-        return .{ .file = src.from.file, .bytes = bytes, .offset = starts[at.token], .len = c.view(at.buffer).word(at.token).len, .expanded = added };
+        return .{ .file = file, .bytes = bytes, .offset = starts[at.token], .len = c.view(at.buffer).word(at.token).len, .expanded = added };
     }
     pub fn faults(c: *const Crate) []const defs.Fault {
         return c.issues.items;
@@ -341,7 +352,8 @@ pub const Crate = struct {
     pub fn proc(c: *const Crate, p: Place) ?Tokens {
         return (c.provided.get(p) orelse return null).tokens;
     }
-    /// Whether `#[cfg]` keeps the node. A macro called as an element is gone when what it gives is.
+    /// Whether `#[cfg]` keeps the node. A macro called as an element or as the
+    /// last expression of a block is gone when what it gives is.
     pub fn active(c: *const Crate, p: Place) bool {
         var at = p;
         while (true) {
@@ -350,7 +362,12 @@ pub const Crate = struct {
             const written = c.ast(at.buffer);
             switch (written.tag(at.node)) {
                 .expr_macro => at = c.output(at) orelse return true,
-                .expr_attrs => at.node = written.as(.expr_attrs, at.node).value,
+                inline .expr_attrs, .stmt_expr => |tag| at.node = written.as(tag, at.node).value,
+                // What a macro was given as `$e:expr` keeps its `#[cfg]`. Written parentheses hide it.
+                .expr_paren => {
+                    if (c.view(at.buffer).tokens.tags[@backingInt(written.token(at.node))] != .open_none) return true;
+                    at.node = written.as(.expr_paren, at.node).value;
+                },
                 else => return true,
             }
         }

@@ -280,6 +280,23 @@ pub const Table = struct {
         return entry.value_ptr.*;
     }
 
+    /// The binding that wins among candidates, in any order. A glob's are weak.
+    const Best = struct {
+        binding: ?Binding = null,
+        weak: bool = true,
+
+        fn take(best: *Best, t: *const Table, c: Candidate) void {
+            const b = c.binding orelse return;
+            if (!best.weak and c.glob) return;
+            if (best.binding == null or best.weak != c.glob) {
+                best.binding = b;
+                best.weak = c.glob;
+            } else if (best.binding.?.def != b.def or best.binding.?.primitive != b.primitive) {
+                best.binding.?.problem = if (best.weak) .ambiguous else .duplicate;
+            } else if (t.wider(b.vis, best.binding.?.vis)) best.binding.?.vis = b.vis;
+        }
+    };
+
     fn offer(t: *Table, key: Key, id: u32, binding: ?Binding) !void {
         const at = if (binding == null) t.slots.get(key) orelse return else try t.getSlot(key);
         const source: Contribution = .{ .slot = at, .id = id };
@@ -299,27 +316,38 @@ pub const Table = struct {
             if (std.meta.eql(prev.*, binding)) return;
             prev.* = binding;
         }
-        var best: ?Binding = if (entry.found_existing) null else t.winners.items[at];
-        var weak = if (entry.found_existing) true else slot.weak;
+        var best: Best = if (entry.found_existing) .{} else .{ .binding = t.winners.items[at], .weak = slot.weak };
         var i = slot.first;
         while (i != none) {
             const c = t.candidates.items[i];
             i = if (entry.found_existing) c.next else none;
-            const b = c.binding orelse continue;
-            if (!weak and c.glob) continue;
-            if (best == null or weak != c.glob) {
-                best = b;
-                weak = c.glob;
-            } else if (best.?.def != b.def or best.?.primitive != b.primitive) {
-                best.?.problem = if (weak) .ambiguous else .duplicate;
-            } else if (t.wider(b.vis, best.?.vis)) best.?.vis = b.vis;
+            best.take(t, c);
         }
-        slot.weak = weak;
-        if (std.meta.eql(t.winners.items[at], best)) return;
-        t.winners.items[at] = best;
+        slot.weak = best.weak;
+        if (std.meta.eql(t.winners.items[at], best.binding)) return;
+        t.winners.items[at] = best.binding;
         try t.changed(key);
     }
 
+    /// What the import `id` itself put on `key`.
+    fn offered(t: *const Table, key: Key, id: u32) ?Binding {
+        if (t.uses.items[id].use.scope != key.scope) return null;
+        const at = t.slots.get(key) orelse return null;
+        return t.candidates.items[t.contributions.get(.{ .slot = at, .id = id }) orelse return null].binding;
+    }
+
+    /// The winner that a slot has when nobody asks `id`.
+    fn without(t: *const Table, at: u32, id: u32) ?Binding {
+        const skip = t.contributions.get(.{ .slot = at, .id = id });
+        var best: Best = .{};
+        var i = t.chains.items[at].first;
+        while (i != none) : (i = t.candidates.items[i].next) {
+            if (i != skip) best.take(t, t.candidates.items[i]);
+        }
+        return best.binding;
+    }
+
+    /// An import does not see what it imports itself: `use alloc::alloc;` starts at the crate, also when it is read again.
     fn read(t: *const Table, key: Key, subscriber: ?u32) A.Error!?Binding {
         if (key.scope != Def.none and key.scope.owner() != t.root.owner()) {
             const b = t.home(key.scope).winner(key) orelse return null;
@@ -336,8 +364,10 @@ pub const Table = struct {
                 try table.watches.append(t.a, .{ .id = id, .next = slot.watch });
                 slot.watch = @intCast(t.watches.items.len - 1);
             }
+            if (table.offered(key, id) != null) return table.without(at, id);
         }
-        if (key.scope == Def.none) return .{ .def = t.externs.get(key.name) orelse return null, .vis = .public };
+        // A crate's name is a module: `use ::hex;` brings no macro `hex`.
+        if (key.scope == Def.none) return if (key.ns != .types) null else .{ .def = t.externs.get(key.name) orelse return null, .vis = .public };
         return t.winner(key);
     }
 
@@ -495,6 +525,16 @@ pub const Table = struct {
         }
         if (narrow and !exported) p.problem = .private;
         if (p.resolved == null) p.problem = failure orelse .unresolved_import;
+        if (u.glob and !u.global) {
+            // `use a::*;` where `a` has another `a`: the path could mean either.
+            const first: Key = .{ .scope = u.scope, .ns = .types, .name = path[0] };
+            if (t.offered(first, id)) |mine| {
+                const one = try t.search(.{ .scope = u.scope, .anchor = u.root, .ns = .types, .path = path[0..1], .global = false, .use = id });
+                if (one.binding) |seen| if (seen.def != mine.def) {
+                    p.problem = .ambiguous;
+                };
+            }
+        }
         if (u.glob and p.resolved != p.source) {
             if (p.source) |old| {
                 for (t.names(old)) |key| try t.offer(.{ .scope = u.scope, .name = key.name, .ns = key.ns }, id, null);
@@ -512,7 +552,10 @@ pub const Table = struct {
         while (i < t.events.items.len) : (i += 1) {
             // A self-invalidating alias cycle cannot yield a usable fixed point.
             if (i > 64 * (1 + t.uses.items.len + t.contributions.count() + t.watches.items.len)) {
-                const u = t.uses.items[0].use;
+                const last = for (0..t.events.items.len - i) |k| {
+                    if (t.events.items[i + k] == .check) break t.events.items[i + k].check;
+                } else 0;
+                const u = t.uses.items[last].use;
                 try t.faults.append(t.a, .{ .place = u.place, .token = u.token, .code = .gap, .text = "unstable import cycle" });
                 break;
             }

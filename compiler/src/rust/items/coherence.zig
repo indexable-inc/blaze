@@ -230,6 +230,8 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
             else => try goals.append(a, goal),
         }
     };
+    const given = try a.dupe(ty.Term, goals.items);
+    defer a.free(given);
     var unknowable = false;
     var overflowed = false;
     var passes: u32 = 0;
@@ -240,7 +242,7 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
         for (goals.items) |goal| switch ((try solver.prove(goal)).status) {
             .yes => {},
             .no => {
-                if (try denied(q, &solver, first, goal)) return false;
+                if (try denied(q, &solver, first, goal, given)) return false;
                 const missing = switch (ts.get(try table.resolve(goal))) {
                     .is_trait => |x| x,
                     .is_projection => |x| blk: {
@@ -261,8 +263,9 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
             // condition can still keep the impls apart.
             .overflow => overflowed = true,
             .ambiguous => {
-                if (try solver.disjoint(goal, first) or try denied(q, &solver, first, goal)) return false;
-                goals.items[left] = try table.resolve(goal);
+                if (try solver.disjoint(goal, first) or try denied(q, &solver, first, goal, given)) return false;
+                const resolved = try table.resolve(goal);
+                goals.items[left] = resolved;
                 left += 1;
             },
         };
@@ -279,20 +282,38 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
 }
 
 /// Whether a negative impl refuses `goal` for every type its variables can be. The feature makes that a
-/// promise, so another crate cannot add the impl either.
-fn denied(q: anytype, solver: anytype, d: Def, goal: ty.Term) anyerror!bool {
+/// promise, so another crate cannot add the impl either. `given` is what the two impls ask of a type that
+/// both apply to: `impl<T> !Iterator for [T]` asks for a sized T, and so does an impl for `Box<[T]>`.
+fn denied(q: anytype, solver: anytype, d: Def, goal: ty.Term, given: []const ty.Term) anyerror!bool {
     const table = solver.table;
     const asked = try table.resolve(goal);
-    var g = solver.ts.get(asked);
-    if (g != .is_trait or g.is_trait.polarity != .positive) return false;
+    const g = solver.ts.get(asked);
+    if (g != .is_trait or g.is_trait.regions != 0 or g.is_trait.polarity != .positive) return false;
     if (!@import("data.zig").hasFeature(q, rootOf(q, d), "with_negative_coherence")) return false;
-    g.is_trait.polarity = .negative;
-    const probe = table.snapshot();
-    defer table.rollback(probe);
-    const owed = table.owed.items.len;
-    if ((try solver.prove(try solver.ts.make(g))).status != .yes) return false;
-    // A proof that chose a type or needs a lifetime does not cover all of them.
-    return try table.resolve(goal) == asked and table.owed.items.len == owed;
+    var it = q.implsOf(g.is_trait.trait, query.SelfKey.of(solver.ts, solver.ts.items(g.is_trait.args)[0].term()));
+    each: while (it.next()) |id| {
+        const header = (try q.impl(id)).trait orelse return error.InherentInTraitIndex;
+        if (header.polarity != .negative) continue;
+        const probe = table.snapshot();
+        defer table.rollback(probe);
+        const owed = table.owed.items.len;
+        const vars = try specialize.fresh(q, id, table);
+        var aliases: std.ArrayList(types.relate.Deferred) = .empty;
+        defer aliases.deinit(table.a);
+        // Its lifetimes stay: `&'static T` says nothing about `&T`.
+        const head = try types.relate.generalize(table, try types.fold.subst(solver.ts, header.args, vars), &aliases, .refuse);
+        if (aliases.items.len != 0 or !try types.relate.eq(table, head, g.is_trait.args)) continue;
+        bounds: for (try q.predicates(id)) |bound| {
+            const one = try table.resolve(try types.fold.subst(solver.ts, bound, vars));
+            // The headers matched, so a constant argument has its parameter's type.
+            if (solver.ts.tag(one) == .const_has_type) continue;
+            for (given) |x| if (try table.resolve(x) == one) continue :bounds;
+            if ((try solver.prove(one)).status != .yes) continue :each;
+        }
+        // A proof that chose a type or needs a lifetime does not cover all of them.
+        if (try table.resolve(goal) == asked and table.owed.items.len == owed) return true;
+    }
+    return false;
 }
 
 /// Whether some two of the goals cannot hold together. Only the traits that the language answers

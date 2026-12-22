@@ -40,11 +40,28 @@ pub const Error = std.mem.Allocator.Error || error{
     Reported,
 };
 
-/// A checked body, which only the parts above `types` can read.
+/// What the parts above `types` make of a body, and only they can read.
 pub const Stored = struct {
+    pub const Kind = enum { checked, graph };
+    kind: Kind,
     body: *const anyopaque,
     /// False when a later question has to ask again.
     final: bool,
+
+    /// `w.above` knows the types.
+    pub fn imaged(self: *const Stored, w: anytype, at: usize) @TypeOf(w.*).Error!void {
+        w.point(at + @offsetOf(Stored, "body"), try w.above.stored(w, self.kind, self.body));
+    }
+};
+
+/// A closure as the check of its owner found it.
+pub const Closure = struct {
+    def: Def,
+    value: Callable,
+    coroutine: ?Coroutine,
+    pub fn before(_: void, l: Closure, r: Closure) bool {
+        return l.def.raw() < r.def.raw();
+    }
 };
 
 /// Parameter indices run over the whole chain: `Self`, the parent's, then own.
@@ -108,6 +125,8 @@ pub const Signature = struct {
     sig: ty.Sig,
     constness: ty.Constness,
     has_self: bool,
+    /// What a lifetime that the output leaves out stands for.
+    elided: ?ty.Region = null,
     is_async: bool = false,
     implicit: u32 = 0,
     /// Of a closure whose types come from a bound with a binder: its inputs and result
@@ -115,7 +134,15 @@ pub const Signature = struct {
     bound: ty.List = .no_args,
 };
 
-pub const Callable = struct { kind: ty.ClosureKind, signature: Signature, captures: ty.List };
+pub const Callable = struct {
+    kind: ty.ClosureKind,
+    signature: Signature,
+    captures: ty.List,
+    known: Known = .all,
+
+    /// A closure in the body being checked can wait for a type to know what it captures, and so its kind.
+    pub const Known = enum { signature, kind, all };
+};
 pub const Coroutine = struct {
     kind: Kind,
     resume_ty: ty.Term,
@@ -409,4 +436,13 @@ pub const Answer = union(enum) {
     open,
     cycle,
     fault: @import("../state.zig").Reason,
+};
+
+/// What a coroutine can hold while it is suspended, or why its graph could not be made.
+pub const Held = struct {
+    def: ids.Def,
+    types: union(enum) { known: ty.List, refused: struct { state: @import("../state.zig").State, reason: []const u8 } },
+    pub fn before(_: void, l: Held, r: Held) bool {
+        return l.def.raw() < r.def.raw();
+    }
 };

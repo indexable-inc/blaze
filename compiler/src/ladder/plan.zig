@@ -29,6 +29,83 @@ fn blame(row: ledger.Row) ?Blame {
     return .{ .rung = std.meta.stringToEnum(Rung, rest[0..colon]) orelse return null, .reason = rest[colon + 2 ..], .waits = true };
 }
 
+/// The name of the error that a cause is one of, without what it is about: `Eq: UnionDerive` is a `UnionDerive`,
+/// `unsatisfied_bound u8: Tr` an `unsatisfied_bound`. A gap names the macro first, so its name is the last one in capitals.
+fn kind(gap: bool, whole: S) S {
+    const prefix = "gap: ";
+    const named = std.mem.startsWith(u8, whole, prefix);
+    const reason = if (named) whole[prefix.len..] else whole;
+    if (gap or named) {
+        var parts = std.mem.splitBackwardsSequence(u8, reason, ": ");
+        while (parts.next()) |part| {
+            const word = part[0 .. std.mem.indexOfScalar(u8, part, ' ') orelse part.len];
+            var capitals: usize = 0;
+            for (word) |c| {
+                if (!std.ascii.isAlphanumeric(c)) break;
+                capitals += @intFromBool(std.ascii.isUpper(c));
+            } else if (capitals > 1 and std.ascii.isUpper(word[0])) return word;
+        }
+        if (std.mem.eql(u8, reason, outputs)) return outputs;
+    }
+    return reason[0 .. std.mem.indexOfAny(u8, reason, ": ") orelse reason.len];
+}
+const outputs = "build outputs";
+/// Nothing in the compiler's checks fixes these: a program has to be made or run first.
+fn missing(name: S) bool {
+    return std.mem.eql(u8, name, "MacroProgramNotCompiled") or std.mem.eql(u8, name, outputs);
+}
+
+/// Which kinds of error stop the most crates. A crate that waits for a macro program or build outputs has rows that
+/// only follow from that, so the kinds are counted in the crates that wait for neither.
+fn kinds(a: A, w: *Io.Writer, causes: []const Cause, crates: []const Crate, steps: usize) !void {
+    const Kind = struct { rung: Rung, name: S, of: Set, causes: usize = 0, crates: usize = 0, alone: usize = 0 };
+    var all: std.StringArrayHashMapUnmanaged(Kind) = .empty;
+    var inputs: Set = try .initEmpty(a, causes.len);
+    for (causes, 0..) |c, i| {
+        const name = kind(c.mark == .gap, c.reason);
+        if (missing(name)) inputs.set(i);
+        const slot = try all.getOrPut(a, try std.fmt.allocPrint(a, "{t} {s}", .{ c.rung, name }));
+        if (!slot.found_existing) slot.value_ptr.* = .{ .rung = c.rung, .name = name, .of = try .initEmpty(a, causes.len) };
+        slot.value_ptr.of.set(i);
+    }
+    var wait: usize = 0;
+    var only: usize = 0;
+    var seen: Set = try .initEmpty(a, causes.len);
+    for (crates) |c| {
+        only += @intFromBool(c.open.subsetOf(inputs));
+        var both = try c.open.clone(a);
+        both.setIntersection(inputs);
+        if (both.count() != 0) {
+            wait += 1;
+            continue;
+        }
+        seen.setUnion(c.open);
+        for (all.values()) |*k| {
+            var here = try c.open.clone(a);
+            here.setIntersection(k.of);
+            if (here.count() == 0) continue;
+            k.crates += 1;
+            k.alone += @intFromBool(c.open.subsetOf(k.of));
+        }
+    }
+    for (all.values()) |*k| {
+        var here = try k.of.clone(a);
+        here.setIntersection(seen);
+        k.causes = here.count();
+    }
+    const list = all.values();
+    std.mem.sort(Kind, list, {}, struct {
+        fn less(_: void, x: Kind, y: Kind) bool {
+            return if (x.alone != y.alone) x.alone > y.alone else x.crates > y.crates;
+        }
+    }.less);
+    try w.print("{d} crates wait for a macro program or build outputs, {d} of them only for that. What stops the other {d}:\n", .{ wait, only, crates.len - wait });
+    for (list[0..@min(steps * 3, list.len)]) |k| {
+        if (k.crates == 0) break;
+        try w.print("    {t} {s}: {d} crates, {d} of them only by this, {d} causes\n", .{ k.rung, k.name, k.crates, k.alone, k.causes });
+    }
+}
+
 /// The crate to look at: a function of the library fails there and not in the crate that waits for it.
 fn home(row: ledger.Row, dir: S) S {
     if (row.mark != .blocked or !std.fs.path.isAbsolute(row.file)) return dir;
@@ -44,8 +121,8 @@ fn functions(a: A, w: *Io.Writer, roots: *const ledger.Roots, steps: usize) !voi
         var others = false;
         for (root.rows.bad.items) |row| {
             const b = blame(row) orelse continue;
-            // Its path is the item that waits, not the one it waits for.
-            if (!b.waits or row.rung == .items or row.rung == .bodies or row.rung == .flow) {
+            // Its path is the item that waits, not the one it waits for, or empty when the cause is in the crate itself.
+            if (!b.waits or row.path.len == 0 or row.rung == .items or row.rung == .bodies or row.rung == .flow) {
                 others = true;
                 continue;
             }
@@ -70,7 +147,8 @@ fn functions(a: A, w: *Io.Writer, roots: *const ledger.Roots, steps: usize) !voi
     }
 }
 
-pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, steps: usize) !void {
+/// `lost_to` gets a line for each crate with a row that does not say why. Returns how many there are.
+pub fn print(a: A, w: *Io.Writer, lost_to: *Io.Writer, table: *const ledger.Table, steps: usize) !usize {
     // A crate that a partial score skipped was whole once. That is no news, so it stands in no count but its own.
     var scored: ledger.Roots = .empty;
     for (table.getPtrConst(.corpus).keys(), table.getPtrConst(.corpus).values()) |name, root| if (root.age == 0) try scored.put(a, name, root);
@@ -103,9 +181,9 @@ pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, steps: usize) !voi
         }
         for (root.rows.bad.items) |row| if (std.mem.eql(u8, row.reason, unexplained)) {
             lost += 1;
-            try w.print("LOST CAUSE {s}: {t} {s} uses an item that was refused, and the row does not say why", .{ name, row.rung, row.path });
-            try row.place(w);
-            try w.writeByte('\n');
+            try lost_to.print("{s}: {t}", .{ name, row.rung });
+            try row.place(lost_to);
+            try lost_to.writeByte('\n');
             break;
         };
         if (open.count() != 0) {
@@ -118,8 +196,8 @@ pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, steps: usize) !voi
         }
     }
     try w.print("{d} of {d} crates are whole up to {t}. {d} causes stop {d}, {d} have no cause. A fix can show a hidden cause: counts are upper bounds.\n", .{ whole, roots.count(), last, causes.count(), crates.items.len, silent });
-    if (lost != 0) try w.print("{d} crates have a row whose cause is lost, so their causes can be too few.\n", .{lost});
     if (skipped != 0) try w.print("{d} more crates were not scored this time and are not counted: they were whole when last scored.\n", .{skipped});
+    try kinds(a, w, causes.values(), crates.items, steps);
     try functions(a, w, roots, steps);
     var fixed: usize = 0;
     for (1..steps + 1) |step| {
@@ -160,11 +238,18 @@ pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, steps: usize) !voi
             try w.print("\n        zig-out/bin/blaze-ladder {s} --rung={t} --failures\n", .{ c.dir, c.rung });
         }
     }
+    return lost;
 }
 
 pub fn run(a: A, io: Io, file: S, steps: usize, w: *Io.Writer) !u8 {
     const table = try ledger.load(a, io, file);
-    try print(a, w, &table, steps);
+    var lines = Io.Writer.Allocating.init(a);
+    const lost = try print(a, w, &lines.writer, &table, steps);
+    if (lost != 0) {
+        const to = try std.fmt.allocPrint(a, "{s}.lost", .{file});
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = to, .data = lines.written() });
+        try w.print("{d} crates have a row that waits for a refused item and does not say why, so their causes can be too few: {s}\n", .{ lost, to });
+    }
     return 0;
 }
 
@@ -190,17 +275,47 @@ test "rust.session plan takes the causes that finish the most crates" {
     try table.getPtr(.corpus).put(a, "skipped", .{ .dir = "/x", .age = 2 });
     var out = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{out.written()});
-    try print(a, &out.writer, &table, 9);
+    var lost = Io.Writer.Allocating.init(a);
+    try t.expectEqual(1, try print(a, &out.writer, &lost.writer, &table, 9));
+    try t.expectEqualStrings("waiter: bodies  f", std.mem.trimEnd(u8, lost.written(), " \n"));
     for ([_]S{
         "NO CAUSE mute",
         "1 more crates were not scored this time",
         "1 of 8 crates are whole up to code. 6 causes stop 6, 1 have no cause.",
         "1. 1 fixes -> +3 crates, 4 whole after 1 fixes: a b waiter\n",
         "1 functions and crates are waited for:\n    1 crates, 1 of them only for this: flow: x",
-        "LOST CAUSE waiter: bodies f",
-        "1 crates have a row whose cause is lost",
         "wrong flow y (stops 3)",
         "7 whole after 6 fixes",
+        "0 crates wait for a macro program or build outputs, 0 of them only for that. What stops the other 6:\n    flow x: 3 crates, 3 of them only by this, 1 causes\n",
     }) |text| try t.expect(std.mem.indexOf(u8, out.written(), text) != null);
     try t.expect(std.mem.indexOf(u8, out.written(), " waits") == null);
+}
+
+test "rust.session plan names the kind of a cause and counts apart what waits for a program" {
+    const t = std.testing;
+    for ([_]struct { bool, S, S }{
+        .{ true, "Eq: UnionDerive", "UnionDerive" },
+        .{ false, "gap: pin_project: MacroProgramNotCompiled", "MacroProgramNotCompiled" },
+        .{ false, "gap: Serialize: UnsupportedBridgeMethod span_join", "UnsupportedBridgeMethod" },
+        .{ false, "gap: build outputs", outputs },
+        .{ false, "gap: FromMeta: MacroProgramNotCompiled", "MacroProgramNotCompiled" },
+        .{ true, "hex", "hex" },
+        .{ false, "unsatisfied_bound u8: AsRef<T>", "unsatisfied_bound" },
+        .{ false, "compile_error: Please", "compile_error" },
+        .{ true, "GapOutlives", "GapOutlives" },
+    }) |case| try t.expectEqualStrings(case[2], kind(case[0], case[1]));
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var table: ledger.Table = .initFill(.empty);
+    for ([_]struct { S, []const S }{ .{ "a", &.{"A: MacroProgramNotCompiled"} }, .{ "b", &.{ "A: MacroProgramNotCompiled", "GapX" } }, .{ "c", &.{ "GapX a", "GapX b" } }, .{ "d", &.{ "GapX a", "GapY" } } }) |case| {
+        var root: ledger.Root = .{ .dir = "/x" };
+        for (case[1], 0..) |reason, i| try root.rows.bad.append(a, .{ .key = i, .rung = .flow, .mark = .gap, .path = "f", .reason = reason });
+        try table.getPtr(.corpus).put(a, case[0], root);
+    }
+    var out = Io.Writer.Allocating.init(a);
+    var lost = Io.Writer.Allocating.init(a);
+    try t.expectEqual(0, try print(a, &out.writer, &lost.writer, &table, 9));
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expect(std.mem.indexOf(u8, out.written(), "2 crates wait for a macro program or build outputs, 1 of them only for that. What stops the other 2:\n    flow GapX: 2 crates, 1 of them only by this, 2 causes\n    flow GapY: 1 crates, 0 of them only by this, 1 causes\n") != null);
 }

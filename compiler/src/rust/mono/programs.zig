@@ -2,10 +2,31 @@
 //! with the pinned sources and with rustc and compares every output.
 pub const Program = struct { name: []const u8, body: []const u8 };
 
-/// Std is linked, but only what `main` reaches becomes code.
-pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
+/// What `all` uses beyond stable Rust.
+pub const features = "#![feature(specialization, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n";
 /// Whole programs as a person writes them, with std's own start.
 pub const whole = [_]Program{
+    .{ .name = "stringify", .body =
+    \\macro_rules! show { ($($t:tt)*) => { println!("{}", stringify!($($t)*)) } }
+    \\macro_rules! types { ($($n:ident : $t:ty),*) => { $(println!("{}", stringify!($n (a) $t $n.x));)* } }
+    \\macro_rules! each { ($m:ident) => { $m! { a : B<X>, b : U<V, W>, c : &'a [u8; 4], d : Box<dyn X+Send> } } }
+    \\macro_rules! parts { ($i:ident, $e:expr, $l:literal, $lt:lifetime, $b:block) => {
+    \\    println!("{}", stringify!($e; $e.x() $e+$e [$l; $l] $lt $lt: $b $b.y));
+    \\    println!("{}", stringify!($i(a,b) $i.c [u8;4]; { a:b } {a} #[x] !x ( x ) let (a) fn(b)));
+    \\    println!("{}", stringify!(pub(c) Self(d) r#if(e) -x ..y a..=b x::<Y>() &&z 'a: loop{}));
+    \\    println!("{}", stringify!($i,$i;$i.$i $i:$i "s".x 1.0 a!(b) a![b] a!{b} m! {} -> => |x| x? *p));
+    \\    println!("{}", stringify!({b }{ c}{} (a)(b)[c](d) x.(a) x. {a} "s"("t") 5(x) self(a) gen(a) union(a)));
+    \\    show!($i(a,b) a::b < c > {d} () {} []; #[x] a!(b));
+    \\} }
+    \\fn main() {
+    \\    each!(types);
+    \\    types!(a: B<X>, b: U<V,W>, c: &'a [u8;4]);
+    \\    parts!(q, 1+2, 5, 'x, {1});
+    \\    show!(a(b , c) .d [ x ;4 ] {e}{f} x:y);
+    \\    println!("{}", stringify!(a . b , c ; d ( e ) # [ f ] $ x $crate # ! [x] . 5));
+    \\    println!("{}", stringify!(-x ! x :: a <B > ( q ) { a } {b} { c} {} { }));
+    \\}
+    },
     .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },
     // An argument of a macro reports its own place, what a macro adds reports the outermost call,
     // and an expression of both is the macro's.
@@ -184,6 +205,29 @@ pub const whole = [_]Program{
     \\#[cfg(not(target_arch = "aarch64"))] fn main() {}
     },
     // The reference has a niche, so it is first in memory: an address of the pair must agree.
+    .{ .name = "default_const", .body =
+    \\struct V<T, P = [u8; { 1 + 1 }], const MIN: usize = { usize::MIN }, const MAX: usize = { usize::MAX - 1 }>(Vec<T>, core::marker::PhantomData<P>);
+    \\type W<T, const MIN: usize = 3, const MAX: usize = { u8::MAX as usize }> = V<T, (), MIN, MAX>;
+    \\impl<T, P, const MIN: usize, const MAX: usize> V<T, P, MIN, MAX> {
+    \\    fn new(v: Vec<T>) -> Self { V(v, core::marker::PhantomData) }
+    \\    fn say(&self) -> (usize, usize, usize, usize) { (self.0.len(), size_of::<P>(), MIN, MAX) }
+    \\}
+    \\impl<T, P, const MIN: usize, const MAX: usize> core::ops::Deref for V<T, P, MIN, MAX> { type Target = Vec<T>; fn deref(&self) -> &Vec<T> { &self.0 } }
+    \\struct S { v: V<u8>, w: W<u16> }
+    \\fn main() {
+    \\    let s = S { v: V::new(vec![1, 2]), w: V::new(vec![4]) };
+    \\    println!("{:?} {:?} {}", s.v.say(), s.w.say(), s.v.iter().count() + s.w.iter().count());
+    \\}
+    },
+    .{ .name = "record_alias", .body =
+    \\trait Okay<F: ?Sized> { type Mark; }
+    \\struct Here { n: u8 }
+    \\struct S;
+    \\impl Okay<str> for S { type Mark = Here; }
+    \\impl<'a, F: ?Sized, T: Okay<F>> Okay<&'a F> for &'a T { type Mark = T::Mark; }
+    \\type Mark<F, T> = <T as Okay<F>>::Mark;
+    \\fn main() { let m = Mark::<&str, &S> { n: 7 }; println!("{}", m.n); }
+    },
     .{ .name = "niche_pair", .body =
     \\struct A { n: u64, m: u64 }
     \\#[inline(never)]
@@ -196,6 +240,22 @@ pub const whole = [_]Program{
     \\    let v = vec![A { n: 1, m: 2 }, A { n: 3, m: 7 }];
     \\    println!("{} {}", read((5, &v[0])), check((9, &v[1]), look).map_or(0, |t| t.0));
     \\    println!("{:?}", v.iter().enumerate().find(|&(_, a)| a.m == 7).map(|t| t.0));
+    \\}
+    },
+    // An object type with a lifetime of its own, from a function item and from a closure.
+    .{ .name = "boxed_hook", .body =
+    \\struct Info<'a> { a: &'a str }
+    \\fn plain(i: &Info<'_>) { println!("plain {}", i.a); }
+    \\enum Hook { Default, Custom(Box<dyn Fn(&Info<'_>) + 'static + Sync + Send>) }
+    \\impl Hook {
+    \\    fn into_box(self) -> Box<dyn Fn(&Info<'_>) + 'static + Sync + Send> {
+    \\        match self { Hook::Default => Box::new(plain), Hook::Custom(h) => h }
+    \\    }
+    \\}
+    \\fn main() {
+    \\    Hook::Default.into_box()(&Info { a: "one" });
+    \\    Hook::Custom(Box::new(|i| println!("custom {}", i.a))).into_box()(&Info { a: "two" });
+    \\    drop(std::panic::take_hook());
     \\}
     },
     // `stringify!` shows how a doc comment is spelled as an attribute.

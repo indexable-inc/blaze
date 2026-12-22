@@ -1,4 +1,4 @@
-//! serde_json = "=1.0.145"
+//! serde_json = "=1.0.157"
 use serde_json::{Value, json};
 const TEXT: &str = r#"{"name":"Zoë","n":[1,-2,3.5,1e3,18446744073709551615],"ok":true,"none":null,"deep":{"a":{"b":["x\ny","\u00e9\ud83d\ude00"]}}}"#;
 fn main() {
