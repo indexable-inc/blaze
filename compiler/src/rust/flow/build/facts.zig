@@ -28,7 +28,8 @@ pub const Facts = struct {
         if (depth >= 64) return null;
         const ts = solver.ts;
         const mode: Behavior = switch (ts.get(v)) {
-            .prim, .fn_def, .fn_ptr, .ptr => .copy,
+            .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
+            .param => .drop,
             .ref => |r| if (r.mutability == .mut) .move else .copy,
             .tuple => |tuple| blk: {
                 var result: Behavior = .copy;
