@@ -142,7 +142,7 @@ const Walk = struct {
                 if (path.segments.len == 0) return c.fault(p, .syntax, "empty macro path");
                 const seg = c.segments(.{ .buffer = p.buffer, .node = x.path }, try c.a.alloc(Symbol, path.segments.len));
                 const call: Pending = .{ .ctx = ctx, .place = p, .segments = seg, .global = path.global == .yes };
-                if (seg.len == 1 and !call.global) if (w.textual.get(seg[0])) |d| return w.expand(call, d);
+                if (seg.len == 1 and !call.global and !isOpaque(c, p, x.path)) if (w.textual.get(seg[0])) |d| return w.expand(call, d);
                 return w.pending.append(c.a, call);
             },
             else => return c.fault(p, .gap, @tagName(node)),
@@ -332,12 +332,21 @@ fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import(".
     return error.NoRuleMatched;
 }
 
-fn macroPath(c: *Crate, scope: Def, p: Place, n: tree.Index, seg: []const Symbol, global: bool) ?defs.Partial {
+fn macroMark(c: *Crate, p: Place, n: tree.Index) ?Def {
     const t = c.ast(p.buffer);
     const tok = t.token(t.list(t.as(.path, n).segments)[0]);
     const ctx = @backingInt(c.view(p.buffer).tokens.context(@backingInt(tok)));
-    if (ctx != 0 and ctx <= c.contexts.items.len) {
-        const d = c.contexts.items[ctx - 1];
+    return if (ctx != 0 and ctx <= c.contexts.items.len) c.contexts.items[ctx - 1] else null;
+}
+
+fn isOpaque(c: *Crate, p: Place, n: tree.Index) bool {
+    const d = macroMark(c, p, n) orelse return false;
+    const at = c.row(d).place;
+    return c.home(d).ast(at.buffer).tag(at.node) == .item_macro;
+}
+
+fn macroPath(c: *Crate, scope: Def, p: Place, n: tree.Index, seg: []const Symbol, global: bool) ?defs.Partial {
+    if (macroMark(c, p, n)) |d| {
         const h = c.home(d);
         if (seg[0] == c.table.crate_kw and h != c) {
             var root = h.table.root;
@@ -362,7 +371,7 @@ pub fn expandBody(c: *Crate, owner: Def, p: Place, n: tree.Index, args: tree.Ran
     var small: [16]Symbol = undefined;
     const seg = c.segments(path, if (q.segments.len <= small.len) &small else try c.a.alloc(Symbol, q.segments.len));
     const tokens = c.proc(p) orelse blk: {
-        var target: ?Def = if (seg.len == 1 and q.global == .no) c.textual(owner, seg[0]) else null;
+        var target: ?Def = if (seg.len == 1 and q.global == .no and !isOpaque(c, p, n)) c.textual(owner, seg[0]) else null;
         if (target == null) {
             if (macroPath(c, c.scope(owner), p, n, seg, q.global == .yes)) |r| {
                 if (r.unresolved == 0) target = r.res.def;

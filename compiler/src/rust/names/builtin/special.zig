@@ -182,7 +182,12 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
             return
             \\#[rustc_builtin_macro(log_syntax)] macro_rules! emit { () => {} }
             \\#[rustc_builtin_macro(trace_macros)] macro_rules! trace_it { () => {} }
-            \\fn f() { trace_it!(true); emit!(name + 2); trace_it!(false); emit!(outside); }
+            \\mod origin {
+            \\    #[rustc_builtin_macro(log_syntax)] pub macro report($t:tt){}
+            \\    pub macro wrapped(){report!(marked)}
+            \\}
+            \\macro_rules! report { () => {} }
+            \\fn f() { origin::wrapped!(); trace_it!(true); emit!(name + 2); trace_it!(false); emit!(outside); }
             ;
         }
     };
@@ -204,7 +209,8 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
     try t.expectEqual(0, c.faults().len);
     const diag = c.builtins.diagnostics;
     try t.expect(!diag.tracing);
-    const events = diag.events.items;
+    try t.expectEqualStrings("marked", diag.events.items[0].value.syntax);
+    const events = diag.events.items[1..];
     try t.expectEqual(4, events.len);
     try t.expectEqualStrings("emit", c.text(c.row(events[0].value.expansion).name));
     try t.expectEqualStrings("name + 2", events[1].value.syntax);
