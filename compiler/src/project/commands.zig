@@ -340,7 +340,7 @@ pub fn addresses(p: *const Program, db: *session.Database, text: u32, w: *Io.Wri
     var q = db.worker(db.types.allocator(), 0);
     for (p.image.aarch64_macos.fn_byte_offsets.items[0..p.product.owners.len], p.product.owners) |offset, d| {
         try w.print("{x} ", .{text + offset});
-        if (d.crate < db.crates.len) try path(w, &q, d) else try w.writeAll("(made by the compiler)");
+        if (!d.isMade()) try path(w, &q, d) else try w.writeAll("(made by the compiler)");
         try w.writeByte('\n');
     }
 }
@@ -375,7 +375,7 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
     for (causes.values()) |c| {
         try w.print("{d} {s}\n", .{ c.n, c.reason });
         for (c.defs.keys()) |d| {
-            if (d.crate >= db.crates.len) {
+            if (d.isMade()) {
                 try w.writeAll("    in a function that the compiler makes\n");
                 continue;
             }

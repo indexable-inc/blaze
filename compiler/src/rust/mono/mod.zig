@@ -964,7 +964,7 @@ pub const Queue = struct {
 
     /// Whether the key names an item of a crate, not code made here.
     fn sourced(self: *const Queue, key: T) bool {
-        return self.ts.get(key).fn_def.def.crate < self.q.db.crates.len;
+        return !self.ts.get(key).fn_def.def.isMade();
     }
 
     pub fn lower(self: *Queue, i: usize, a: A) !ssa.Function {
@@ -1172,7 +1172,7 @@ pub const Queue = struct {
         const sig = switch (self.ts.get(callee)) {
             .fn_ptr => |p| p.sig,
             .fn_def => |f| {
-                if (f.def.crate >= self.q.db.crates.len) return false;
+                if (f.def.isMade()) return false;
                 if (self.quieted.get(f.def)) |known| return known;
                 const kind = self.q.kind(f.def);
                 const held = (kind == .fn_ or kind == .assoc_fn) and
