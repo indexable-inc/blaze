@@ -43,7 +43,11 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
     if (commit) {
         try calls.bounds(c, at, cand.item, args);
     } else if (cand.is_trait and comptime @hasField(@TypeOf(c.*), "method_goals")) {
-        if (!try s.mayApply(c.pending.items[n].pred, &c.method_goals)) return null;
+        const self = c.table.shallow(c.ts.items(args)[0].term());
+        const pred = c.pending.items[n].pred;
+        if (c.ts.tag(self) == .infer and c.ts.get(self).infer.kind != .general) {
+            if (!try numericCandidate(c, s, cand.parent, self, pred)) return null;
+        } else if (!try s.mayApply(pred, &c.method_goals)) return null;
     } else for (c.pending.items[n..]) |g| switch ((try s.prove(g.pred)).status) {
         .no => return null,
         .yes, .ambiguous => {},
@@ -51,6 +55,20 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
     };
     accept = commit;
     return if (commit) .{ .args = args, .sig = sig } else .{ .args = .no_args, .sig = .err };
+}
+
+// Probe only the finite numeric family. Arguments and fallback still
+// determine the actual width after method selection.
+fn numericCandidate(c: anytype, s: anytype, tr: Def, self: T, pred: T) !bool {
+    for (@import("std").enums.values(ty.Prim)) |prim| {
+        const snap = c.table.snapshot();
+        defer c.table.rollback(snap);
+        const t = T.prim(prim);
+        if (!try eq(&c.table, self, t)) continue;
+        if (!try possibleHead(c, s.env, tr, t)) continue;
+        if (try s.mayApply(pred, &c.method_goals)) return true;
+    }
+    return false;
 }
 
 fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
@@ -144,7 +162,7 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
     const target = receiver orelse base;
     const kind = c.ts.get(base);
     if (comptime @hasField(@TypeOf(c.q.*), "db")) {
-        if (kind != .param and kind != .alias) for (c.q.db.index.failedInherent(name)) |parent| {
+        if (kind != .param and kind != .alias and kind != .infer) for (c.q.db.index.failedInherent(name)) |parent| {
             for (c.q.children(parent)) |item| {
                 if (c.q.name(item) != name or !isValue(c.q, item)) continue;
                 if (receiver == null or c.q.kind(item) == .assoc_fn) return error.IncompleteInherentImpl;
@@ -156,7 +174,7 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
     const indexed = comptime @hasField(@TypeOf(c.*), "scope") and @hasDecl(@TypeOf(c.q.*), "traitsWithMember");
     const Source = enum { inherent, bound, scope };
     for ([_]Source{ .inherent, .bound, .scope }) |source| {
-        if (source == .inherent and (kind == .param or kind == .alias)) continue;
+        if (source == .inherent and (kind == .param or kind == .alias or kind == .infer)) continue;
         if (source == .bound and kind != .param and kind != .dynamic) continue;
         var buf: [2048]u8 = undefined;
         var chosen: ?Candidate = null;
@@ -480,6 +498,11 @@ test "rust.body method forwarding through fields" {
     const cases = [_]struct { []const u8, ?@import("../typed.zig").Code }{
         .{ single, null },
         .{ noise.items, null },
+        .{ "trait A{fn pick(self,v:Self)->Self;} impl A for u8{fn pick(self,v:u8)->u8{v}} impl A for u32{fn pick(self,v:u32)->u32{v}} fn g(v:u8)->u8{let x=1;x.pick(v)}", null },
+        .{ "trait A{fn pick(self,v:Self)->Self;} impl A for f32{fn pick(self,v:f32)->f32{v}} fn g(v:f32){let x=1.0;let _=x.pick(v);}", null },
+        .{ "trait A{fn pick(self,v:Self)->Self;} impl A for f32{fn pick(self,v:f32)->f32{v}} fn g(v:u8)->u8{let x=1;x.pick(v)}", .no_method },
+        .{ "trait A{const V:Self;} fn g<T:A>()->T{T::V}", null },
+        .{ "trait A{const V:Self;} fn g<T>()->T{T::V}", .no_method },
         .{ "struct X; trait A{fn hit(&self);} trait B{fn hit(&self);} impl A for X{fn hit(&self){}} impl B for X{fn hit(&self){}} fn g(x:X){x.hit()}", .ambiguous_method },
         .{ "trait A{fn f(self)->usize where Self:S;} struct W<I>{it:I} impl<I:A> A for W<I>{fn f(self)->usize{self.it.f()}}", null },
         .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A>(x:T)->T::X{x.f()}", null },

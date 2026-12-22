@@ -312,7 +312,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     var array: ?T = null;
     for (0..64) |_| {
         const kind = c.ts.get(base);
-        if (kind == .infer) return error.InferredMethodReceiver;
+        if (kind == .infer and kind.infer.kind == .general) return error.InferredMethodReceiver;
         const Step = enum { value, shared, mutable, const_ptr };
         for ([_]Step{ .value, .shared, .mutable, .const_ptr }) |step| {
             const target = switch (step) {
