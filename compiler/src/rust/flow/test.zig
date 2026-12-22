@@ -295,3 +295,50 @@ test "rust.flow parameter cleanup shares suffix and unwinds in reverse order" {
     try t.expectEqual(1, @backingInt(b.blocks[@backingInt(cleanup.target)].terminator.drop.place.local));
     try t.expectEqual(1, @backingInt(b.blocks[@backingInt(normal.target)].terminator.drop.place.local));
 }
+
+test "rust.flow closure environment and captured loan lifetime" {
+    const rust = @import("../mod.zig");
+    const Input = struct {
+        threadlocal var source: []const u8 = "";
+        fn read(_: A, _: []const u8) anyerror![]const u8 {
+            return source;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(rust.names.Symbols);
+    try symbols.init(a);
+    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+    try ts.global.init(a);
+    try ts.local.?.init(a);
+    const cases = [_]struct { []const u8, u16 }{
+        .{ "fn f(t:(i32,i32))->i32 {let add=|x:i32| x+t.1; add(2)}", 0 },
+        .{ "fn f(mut x:i32)->i32 {let mut inc=|| {x+=1;}; inc(); x}", 0 },
+        .{ "fn f(mut x:i32)->i32 {let get=|| x; x=2; get()}", 506 },
+        .{ "fn f(mut x:i32)->i32 {let get=move || x; x=2; get()}", 0 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("source: {s}\n", .{case[0]});
+        Input.source = case[0];
+        const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
+        try t.expectEqual(0, names.faults().len);
+        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+        var q = db.worker(a, 0);
+        try q.buildIndex();
+        const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
+        const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
+        try t.expectEqual(0, checked.faults.len);
+        var children: std.ArrayList(rust.graph.Body) = .empty;
+        const out = try flow.family(a, ts, &q, &h, &checked, .i32, .rust2024, true, &children);
+        if (case[1] != 0) {
+            try t.expect(out == .fault);
+            try t.expectEqual(case[1], @backingInt(out.fault.code));
+        } else {
+            try t.expect(out == .body);
+            try t.expectEqual(1, children.items.len);
+            try t.expectEqual(checked.closures[0].def, children.items[0].owner);
+            try t.expectEqual(.lowered, children.items[0].phase);
+        }
+    }
+}

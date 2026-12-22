@@ -15,7 +15,9 @@ const List = std.ArrayList;
 const Label = struct { exit: g.Block, head: ?g.Block, dest: P, mark: usize };
 const unit: g.Operand = .{ .constant = .{ .ty = .unit, .value = .zero_sized } };
 const Facts = @import("facts.zig").Facts;
+const closures = @import("closure.zig");
 const Builder = struct {
+    env: ?*const closures.Environment = null,
     facts: Facts,
     cleanup: List(?g.Block) = .empty,
     resume_block: ?g.Block = null,
@@ -157,6 +159,7 @@ const Builder = struct {
         return s.rawPlace(e);
     }
     fn rawPlace(s: *Builder, e: E) anyerror!P {
+        if (s.env) |env| if (try env.lookup(s, e)) |p| return p;
         const i = @backingInt(e);
         const o = s.h.expr_origins[i];
         const r = s.t.resolution[i];
@@ -215,7 +218,7 @@ const Builder = struct {
             .rest, .never, .path, .value, .range, .ref, .deref, .box, .slice, .tuple_struct, .struct_, .or_, .guard, .err => return error.GapDestructuringBinding,
         }
     }
-    fn copyable(s: *Builder, t: T, depth: u32) anyerror!bool {
+    pub fn copyable(s: *Builder, t: T, depth: u32) anyerror!bool {
         if (depth > 64) return error.GapTypeDepth;
         if (s.facts.behavior.get(t)) |mode| return mode == .copy;
         switch (s.ts.get(t)) {
@@ -226,6 +229,7 @@ const Builder = struct {
                 return true;
             },
             .array => |v| return if (try s.copyable(v.elem, depth + 1)) true else error.GapAggregateMove,
+            .closure => return closures.copyable(s, t, depth),
             .adt => return if (s.facts.missing_index) error.GapDropImplIndex else error.GapCopyAndDropQuery,
             else => return error.GapCopyAndDropQuery,
         }
@@ -382,9 +386,17 @@ const Builder = struct {
                 try s.assign(d, .{ .use = unit }, o);
             },
             .call => |v| {
-                if (s.ts.tag(s.result(v.callee)) != .fn_def) return error.GapIndirectCall;
-                const callee = try s.operand(v.callee);
-                const args = try s.fields(v.args, null);
+                const original = s.t.expr_ty[@backingInt(v.callee)];
+                const captured = s.ts.tag(original) == .closure;
+                const callee: g.Operand = if (captured) blk: {
+                    const cl = s.ts.get(original).closure;
+                    const ft = try s.ts.make(.{ .fn_def = .{ .def = cl.def, .args = cl.args } });
+                    break :blk .{ .constant = .{ .ty = ft, .value = .zero_sized } };
+                } else switch (s.ts.tag(s.result(v.callee))) {
+                    .fn_def, .fn_ptr => try s.operand(v.callee),
+                    else => return error.GapIndirectCall,
+                };
+                const args = try s.fields(v.args, if (captured) v.callee else null);
                 const next = try s.block();
                 s.finish(.{ .call = .{ .callee = callee, .args = args, .dest = d, .target = if (t == T.never) null else next, .unwind = s.unwind(s.active.items.len) } }, o);
                 s.start(next);
@@ -490,7 +502,7 @@ const Builder = struct {
                 s.finish(.return_, o);
                 s.start(try s.block());
             },
-            .closure => return error.GapClosure,
+            .closure => try closures.emit(s, t, d, o),
             .yield_ => |value| {
                 if (s.unwind(mark) == .cleanup) return error.GapSuspendedCleanup;
                 const payload = if (value.unwrap()) |x| try s.operand(x) else unit;
@@ -533,10 +545,13 @@ pub fn build(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     return withFacts(a, ts, h, t, output, edition, overflow, .{});
 }
 pub fn withFacts(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, edition: ids.Edition, overflow: bool, facts: Facts) !g.Body {
+    return inner(a, ts, h, t, output, edition, overflow, facts, null);
+}
+pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, edition: ids.Edition, overflow: bool, facts: Facts, env: ?*const closures.Environment) !g.Body {
     if (t.faults.len != 0) return error.GapFaultedBody;
     for (t.annotations) |ann| if (ts.flags(ann.ty).has_region) return error.GapRegionAnnotation;
     const o = h.expr_origins[@backingInt(h.value)];
-    var s = Builder{ .facts = facts, .a = a, .h = h, .ts = ts, .t = t, .overflow = overflow, .edition = edition, .map = try a.alloc(?g.Local, h.locals.len), .labels = try a.alloc(?Label, h.exprs.len) };
+    var s = Builder{ .env = env, .facts = facts, .a = a, .h = h, .ts = ts, .t = t, .overflow = overflow, .edition = edition, .map = try a.alloc(?g.Local, h.locals.len), .labels = try a.alloc(?Label, h.exprs.len) };
     @memset(s.map, null);
     @memset(s.labels, null);
     try s.statements.ensureTotalCapacity(a, h.exprs.len);
@@ -544,6 +559,8 @@ pub fn withFacts(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, 
     try s.locals.ensureTotalCapacity(a, 1 + h.locals.len);
     _ = try s.block();
     _ = try s.local(output, true, .empty, o);
+    const offset: usize = @intFromBool(env != null);
+    if (env) |capture| _ = try s.local(capture.ty, false, .empty, o);
     for (h.params) |p| {
         const i = @backingInt(p);
         switch (h.pats[i]) {
@@ -556,16 +573,16 @@ pub fn withFacts(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, 
             else => return error.GapParameterPattern,
         }
     }
-    for (1..h.params.len + 1) |i| {
+    for (1..h.params.len + 1 + offset) |i| {
         const l: g.Local = @fromBackingInt(@as(u32, @intCast(i)));
         if (s.drops(l)) try s.activate(l, s.locals.items[i].origin);
     }
-    for (h.params, 1..) |p, i| {
+    for (h.params, 1 + offset..) |p, i| {
         const j = @backingInt(p);
         if (h.pats[j] == .tuple) try s.bind(p, try s.read(t.pat_ty[j], .of(@fromBackingInt(@as(u32, @intCast(i))))), h.pat_origins[j]);
     }
     try s.into(h.value, .of(.ret));
     try s.end(0, o);
     s.finish(.return_, o);
-    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = &.{}, .asms = &.{}, .annotations = &.{} };
+    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = &.{}, .asms = &.{}, .annotations = &.{} };
 }

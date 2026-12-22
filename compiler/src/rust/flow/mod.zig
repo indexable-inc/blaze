@@ -15,9 +15,21 @@ pub fn run(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const typ
     return lower(a, ts, &b);
 }
 pub fn runWithItems(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, edition: ids.Edition, overflow: bool) !Result {
+    return family(a, ts, q, h, t, output, edition, overflow, null);
+}
+pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, edition: ids.Edition, overflow: bool, children: ?*std.ArrayList(g.Body)) !Result {
+    if (t.faults.len != 0) return error.GapFaultedBody;
     const facts = try @import("build/facts.zig").collect(a, ts, q, h, t, output);
     const b = try @import("build/mod.zig").withFacts(a, ts, h, t, output, edition, overflow, facts);
-    return finish(a, ts, &b, q, facts);
+    const parent = try finish(a, ts, &b, q, facts);
+    if (parent == .fault or t.closures.len == 0) return parent;
+    for (h.exprs, 0..) |node, i| if (node == .closure) {
+        const child = try @import("build/closure.zig").child(a, ts, h, t, i, edition, overflow, facts);
+        const out = try finish(a, ts, &child, null, facts);
+        if (out == .fault) return out;
+        if (children) |list| try list.append(a, out.body);
+    };
+    return parent;
 }
 pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
     return finish(a, ts, b, null, .{});

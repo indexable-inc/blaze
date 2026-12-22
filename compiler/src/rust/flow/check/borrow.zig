@@ -38,6 +38,7 @@ const Counts = struct {
 };
 const Carrier = struct {
     loan: ?Loan = null,
+    captures: ?g.Range = null,
     slot: usize = 0,
     next: ?usize = null,
     unknown_source: bool = false,
@@ -72,9 +73,33 @@ const Analysis = struct {
     current: usize = 0,
     origin: Origin,
 
+    fn group(s: *Analysis, local: g.Local, fields: g.Range) !void {
+        const c = &s.locals[@backingInt(local)];
+        if (c.unknown_source or c.loan != null) return error.MixedLoanOrigins;
+        if (c.captures) |old| {
+            if (old.start != fields.start or old.len != fields.len) return error.MixedCaptureOrigins;
+            return;
+        }
+        c.captures = fields;
+        c.slot = s.carriers.items.len;
+        try s.carriers.append(s.a, local);
+    }
+    fn adjustCarrier(s: *Analysis, totals: []Totals, c: Carrier, add: bool) void {
+        var fields = c.captures;
+        if (c.loan) |l| {
+            s.adjust(totals, l, add);
+            fields = s.locals[@backingInt(l.root)].captures;
+        }
+        if (fields) |r| for (s.b.operands[r.start..][0..r.len]) |op| switch (op) {
+            .copy, .move => |p| if (p.path.len == 0) {
+                if (s.locals[@backingInt(p.local)].loan) |l| s.adjust(totals, l, add);
+            },
+            .constant => {},
+        };
+    }
     fn propagate(s: *Analysis, local: g.Local, loan: Loan) !void {
         const c = &s.locals[@backingInt(local)];
-        if (c.unknown_source) return error.MixedLoanOrigins;
+        if (c.unknown_source or c.captures != null) return error.MixedLoanOrigins;
         if (c.loan) |old| {
             if (old.path != loan.path or old.indirect != loan.indirect or old.kind != loan.kind) return error.MixedLoanOrigins;
             return;
@@ -187,10 +212,14 @@ const Analysis = struct {
             .discriminant => |p| try s.place(p, .read),
             .size_of, .align_of, .runtime_check => {},
             .aggregate => |ag| {
+                if (ag.kind == .closure) {
+                    if (dest.path.len != 0) return error.GapProjectedClosure;
+                    try s.group(local, ag.fields);
+                }
                 for (s.b.operands[ag.fields.start..][0..ag.fields.len]) |op| {
                     switch (op) {
                         .copy, .move => |p| if (p.path.len == 0) {
-                            s.locals[@backingInt(p.local)].stored = true;
+                            if (ag.kind != .closure) s.locals[@backingInt(p.local)].stored = true;
                         },
                         .constant => {},
                     }
@@ -291,11 +320,13 @@ const Analysis = struct {
             var next = c.next;
             while (next) |i| {
                 const link = s.aliases.items[i];
-                try s.propagate(@fromBackingInt(@as(u32, @intCast(link.to))), c.loan.?);
+                const to: g.Local = @fromBackingInt(@as(u32, @intCast(link.to)));
+                if (c.captures) |r| try s.group(to, r) else try s.propagate(to, c.loan.?);
                 next = link.next;
             }
         }
         for (s.locals) |c| {
+            if (c.captures != null and (c.stored or c.unknown_source)) return error.MixedCaptureOrigins;
             if (c.loan) |loan| {
                 if (c.unknown_source) return error.MixedLoanOrigins;
                 if (c.stored) return error.AggregateLoan;
@@ -321,7 +352,7 @@ const Analysis = struct {
             const ev = events[i];
             const id = @backingInt(ev.local);
             const c = s.locals[id];
-            if (c.loan) |loan| {
+            if (c.loan != null or c.captures != null) {
                 const add = switch (ev.access) {
                     .write, .live, .dead => false,
                     .read, .move, .mutable, .reserve, .shared, .argument, .activate, .indirect_write => true,
@@ -330,12 +361,13 @@ const Analysis = struct {
                 const word = &bits[c.slot / 64];
                 if ((word.* & mask != 0) != add) {
                     word.* ^= mask;
-                    if (counts) |cs| s.adjust(cs, loan, add);
+                    if (counts) |cs| s.adjustCarrier(cs, c, add);
                 }
             }
             const cs = counts orelse continue;
             const n = s.conflicts(cs, ev.path);
             const mutable = if (ev.indirect) (if (c.loan) |l| l.kind == .mutable else return error.ExternalReborrow) else s.b.locals[id].mutable;
+            if (ev.access == .write and id == 0 and c.captures != null) return error.GapEscapingClosure;
             const code: ?@FieldType(Fault, "code") = switch (ev.access) {
                 .live, .dead => if (c.loan == null and n.total != 0) .dangling else null,
                 .write => if (id == 0 and c.loan != null) .escape else if (n.total != 0) .borrowed_assign else null,
@@ -412,8 +444,7 @@ const Analysis = struct {
             var w = word;
             while (w != 0) : (w &= w - 1) {
                 const local = s.carriers.items[64 * i + @ctz(w)];
-                const loan = s.locals[@backingInt(local)].loan.?;
-                s.adjust(counts, loan, add);
+                s.adjustCarrier(counts, s.locals[@backingInt(local)], add);
             }
         }
     }
