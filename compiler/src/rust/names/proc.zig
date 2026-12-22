@@ -490,6 +490,10 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         .{ "use names::Show; m::build!{ mod names { pub use m::Show; } } m::build!{ struct B; } #[derive(Show)] struct A;", 2, &.{ "mod names { pub use m :: Show ; }", "struct B ;", "struct A ;" }, &.{} },
         .{ "m::build!{ #[derive(m::Show)] struct B; }", 2, &.{ "# [ derive ( m :: Show ) ] struct B ;", "struct B ;" }, &.{} },
         .{ "fn f() -> u8 { m::build!(7) }", 1, &.{"7"}, &.{} },
+        // A call does not see a macro for attributes, and an attribute does not see one for calls.
+        .{ "use m::build as go; fn f() -> u8 { use m::wrap as go; go!(7) }", 1, &.{"7"}, &.{} },
+        .{ "use m::wrap as go; fn f() { use m::build as go; #[go] struct B; }", 1, &.{"=> struct B ;"}, &.{} },
+        .{ "use m::wrap as go; fn f() { macro_rules! made { () => {} } use made as go; #[go] struct B; }", 1, &.{"=> struct B ;"}, &.{} },
         // A builtin reads the text that the macro gives.
         .{ "#[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} #[rustc_builtin_macro(concat)] macro_rules! join {()=>{}} macro_rules! same {($x:expr)=>{$x}} fn f() { say!(join!(\"a\", m::build!(\"b\"))); } say!(same!(m::build!(\"c\")));", 2, &.{ "\"c\"", "\"b\"" }, &.{ "c", "ab" } },
         .{ "#[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} say!(m::broken!(1));", 1, &.{"1"}, &.{"broken panicked: no"} },
