@@ -454,7 +454,9 @@ pub const Lane = struct {
             const written = w.code(done.id, done.function) catch |err| if (err == error.OutsideRecord) break :blk private else return err;
             break :blk .{ .needs = w.needs.items, .result = .{ .code = written } };
         };
-        const own = l.variant.db == null and !reaches(l.queue.ts.global, record);
+        // An impl for a type that is refused could be one for any type. So a program can fail because of a crate that
+        // the next one lacks, and nothing in the record names it.
+        const own = l.variant.db == null and (record.result == .failed or !reaches(l.queue.ts.global, record));
         return l.variant.publish(key, if (own) &private else &record, l.keep);
     }
     const private: Record = .{ .needs = &.{}, .result = .private };
