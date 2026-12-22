@@ -19,6 +19,9 @@ enum { ROOM = 256, NEAR = 64, OWN = 16 };
 // source file. A script that may ask for tools ("+tools") does not lose time to them, up to `all`.
 struct bounds { rlim_t cpu, file, files; uint64_t wall, all, memory; };
 static const struct bounds SCRIPT = {5, 64 << 20, 64, 5000000000ull, 900000000000ull, 256ull << 20};
+// The processor time bounds the work of a program and of each probe it starts. The clock only ends one that waits for
+// ever: on a loaded machine probes that need one second of processor time took more than five.
+static const struct bounds PROGRAM = {5, 64 << 20, 64, 60000000000ull, 900000000000ull, 256ull << 20};
 static const struct bounds TOOL = {600, 1ull << 30, 1024, 600000000000ull, 600000000000ull, 4ull << 30};
 
 // Without a buffer the system only estimates the space needed.
@@ -239,10 +242,10 @@ int main(int argc, char **argv) {
     char *clean[] = {most, NULL};
     pid_t pid;
     if (posix_spawn(&pid, path, &files, &attr, argv, clean)) return 71;
-    const struct bounds *b = argc > 6 && !strcmp(argv[4], "+tool") ? &TOOL : &SCRIPT;
+    const struct bounds *b = argc > 6 && !strcmp(argv[4], "+tool") ? &TOOL : argc > 4 && !strcmp(argv[4], "+exec") ? &PROGRAM : &SCRIPT;
     char ask[4096];
     int asks = 0;
-    for (int i = 4; !asks && b == &SCRIPT && i + 2 < argc && argv[i][0] != '/' && !strchr(argv[i], '='); i += argv[i][1] == 'e' ? 1 : 2)
+    for (int i = 4; !asks && b == &PROGRAM && i + 2 < argc && argv[i][0] != '/' && !strchr(argv[i], '='); i += argv[i][1] == 'e' ? 1 : 2)
         if (!strcmp(argv[i], "+tools")) asks = snprintf(ask, sizeof(ask), "%s/ask", argv[i+2]) < (int)sizeof(ask);
     int code = supervise(pid, used + ROOM, b, asks ? ask : NULL);
     if (code && code != 72 && code != 75 && code != 77) {
