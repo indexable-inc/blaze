@@ -15,6 +15,7 @@ const List = std.ArrayList;
 const Label = struct { exit: g.Block, head: ?g.Block, dest: P, mark: usize };
 const unit: g.Operand = .{ .constant = .{ .ty = .unit, .value = .zero_sized } };
 const Facts = @import("facts.zig").Facts;
+const adjust = @import("adjust.zig");
 const closures = @import("closure.zig");
 const Builder = struct {
     env: ?*const closures.Environment = null,
@@ -155,10 +156,10 @@ const Builder = struct {
         if (s.depth >= 256) return error.GapPlaceDepth;
         s.depth += 1;
         defer s.depth -= 1;
-        if (s.adjustments(e).len != 0) return error.GapAdjustedPlace;
+        if (s.adjustments(e).len != 0) return adjust.place(s, e, s.adjustments(e));
         return s.rawPlace(e);
     }
-    fn rawPlace(s: *Builder, e: E) anyerror!P {
+    pub fn rawPlace(s: *Builder, e: E) anyerror!P {
         if (s.env) |env| if (try env.lookup(s, e)) |p| return p;
         const i = @backingInt(e);
         const o = s.h.expr_origins[i];
@@ -166,7 +167,7 @@ const Builder = struct {
         switch (s.h.exprs[i]) {
             .local => |l| return P.of(s.map[@backingInt(l)] orelse return error.UnboundLocal),
             .path => {
-                if (r != .local) return error.GapItemPlace;
+                if (r != .local) return adjust.address(s, e);
                 return P.of(s.map[@backingInt(r.local)] orelse return error.UnboundLocal);
             },
             .unary => |u| {
@@ -314,29 +315,30 @@ const Builder = struct {
         if (s.depth >= 256) return error.GapExpressionDepth;
         s.depth += 1;
         defer s.depth -= 1;
+        const adj = s.adjustments(e);
+        if (adj.len != 0 and !(adj.len == 1 and adj[0].kind == .never_to_any)) return adjust.apply(s, e, d, adj);
+        return s.rawValue(e, d);
+    }
+    pub fn rawValue(s: *Builder, e: E, d: P) anyerror!void {
         const i = @backingInt(e);
         const o = s.h.expr_origins[i];
         const t = s.t.expr_ty[i];
         const r = s.t.resolution[i];
         const mark = s.active.items.len;
-        const adj = s.adjustments(e);
-        if (adj.len == 1 and adj[0].kind == .borrow) {
-            const b = adj[0].kind.borrow;
-            const p = try s.rawPlace(e);
-            s.region += 1;
-            return s.assign(d, .{ .ref = .{ .kind = if (b.two_phase) .two_phase else if (b.mutability == .mut) .mutable else .shared, .place = p, .region = @fromBackingInt(s.region) } }, o);
-        }
-        if (adj.len != 0 and !(adj.len == 1 and adj[0].kind == .never_to_any)) return error.GapAdjustment;
         switch (s.h.exprs[i]) {
             .lit => |v| try s.assign(d, .{ .use = try s.literal(t, v) }, o),
             .path, .local, .field, .index => {
                 if (r == .item and s.facts.constants.contains(r.item.def)) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = r.item.def, .args = r.item.args } } } } }, o);
                 if (r == .const_param) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = r.const_param } } } }, o);
                 if (r == .item and s.ts.tag(t) == .fn_def) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .zero_sized } } }, o);
-                try s.assign(d, .{ .use = try s.read(t, try s.place(e)) }, o);
+                try s.assign(d, .{ .use = try s.read(t, try s.rawPlace(e)) }, o);
             },
             .const_block => |def| try s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = def, .args = .no_args } } } } }, o),
             .borrow => |b| {
+                if (adjust.static(s, b.value)) |def| {
+                    if (b.mutability == .mut and s.facts.statics.get(def).? != .mut) return error.GapImmutableStaticBorrow;
+                    return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .static = def } } } }, o);
+                }
                 const p = try s.place(b.value);
                 if (b.raw) return s.assign(d, .{ .raw_ref = .{ .mutability = b.mutability, .place = p } }, o);
                 s.region += 1;
@@ -345,7 +347,7 @@ const Builder = struct {
             .unary => |u| {
                 if (r != .builtin) return error.GapOverloadedUnary;
                 switch (u.op) {
-                    .deref => try s.assign(d, .{ .use = try s.read(t, try s.place(e)) }, o),
+                    .deref => try s.assign(d, .{ .use = try s.read(t, try s.rawPlace(e)) }, o),
                     .neg => {
                         const n = s.h.exprs[@backingInt(u.value)];
                         if (n == .lit and n.lit == .int) return s.assign(d, .{ .use = try s.integer(t, 0 -% n.lit.int.value) }, o);

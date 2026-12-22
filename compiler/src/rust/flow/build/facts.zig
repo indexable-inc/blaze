@@ -8,6 +8,7 @@ const ids = @import("../../ids.zig");
 pub const Behavior = enum { copy, move, drop };
 pub const Facts = struct {
     behavior: std.AutoHashMapUnmanaged(ty.Ty, Behavior) = .empty,
+    statics: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
     constants: std.AutoHashMapUnmanaged(ids.Def, void) = .empty,
     floats: std.AutoHashMapUnmanaged(ids.Symbol, []const u8) = .empty,
     closures: std.AutoHashMapUnmanaged(ids.Def, usize) = .empty,
@@ -79,6 +80,12 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Bod
         if (!entry.found_existing) entry.value_ptr.* = q.text(sym);
     };
     for (t.resolution) |r| if (r == .item) switch (q.kind(r.item.def)) {
+        .static => {
+            if (q.attrs(r.item.def).len != 0) return error.GapStaticAttributes;
+            const node = q.node(r.item.def);
+            if (node != .item_static) return error.GapStaticOrigin;
+            try facts.statics.put(a, r.item.def, if (node.item_static.flags.is_mut) .mut else .not);
+        },
         .const_, .assoc_const => try facts.constants.put(a, r.item.def, {}),
         else => {},
     };

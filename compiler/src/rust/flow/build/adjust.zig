@@ -1,0 +1,80 @@
+//! Keep a place through the dereference prefix. Materializing the receiver
+//! before the borrow would move it before the remaining arguments run.
+const g = @import("../graph.zig");
+const h = @import("../../body/hir.zig");
+const ty = @import("../../types/ty.zig");
+const typed = @import("../../body/typed.zig");
+
+fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
+    const i = @backingInt(e);
+    switch (s.h.exprs[i]) {
+        .local, .field, .index => return s.rawPlace(e),
+        .path => if (s.t.resolution[i] == .local or static(s, e) != null) return s.rawPlace(e),
+        .unary => |v| if (v.op == .deref) return s.rawPlace(e),
+        else => {},
+    }
+    const temp = try s.temp(s.t.expr_ty[i], s.h.expr_origins[i]);
+    try s.rawValue(e, temp);
+    return temp;
+}
+pub fn static(s: anytype, e: h.Expr) ?@import("../../ids.zig").Def {
+    const r = s.t.resolution[@backingInt(e)];
+    return if (r == .item and s.facts.statics.contains(r.item.def)) r.item.def else null;
+}
+pub fn address(s: anytype, e: h.Expr) anyerror!g.Place {
+    const i = @backingInt(e);
+    const o = s.h.expr_origins[i];
+    const def = static(s, e) orelse return error.GapItemPlace;
+    const ptr = try s.ts.make(.{ .ptr = .{ .ty = s.t.expr_ty[i], .mutability = s.facts.statics.get(def).? } });
+    const tmp = try s.temp(ptr, o);
+    try s.assign(tmp, .{ .use = .{ .constant = .{ .ty = ptr, .value = .{ .static = def } } } }, o);
+    return s.project(tmp, .deref);
+}
+pub fn place(s: anytype, e: h.Expr, steps: []const typed.Adjust) anyerror!g.Place {
+    var p = try initial(s, e);
+    for (steps) |adj| {
+        if (adj.kind != .deref) return error.GapAdjustedPlace;
+        if (adj.kind.deref != null) return error.GapOverloadedDeref;
+        p = try s.project(p, .deref);
+    }
+    return p;
+}
+pub fn apply(s: anytype, e: h.Expr, d: g.Place, steps: []const typed.Adjust) anyerror!void {
+    const i = @backingInt(e);
+    const o = s.h.expr_origins[i];
+    var t = s.t.expr_ty[i];
+    var p = try initial(s, e);
+    for (steps, 0..) |adj, j| {
+        if (adj.kind == .deref) {
+            if (adj.kind.deref != null) return error.GapOverloadedDeref;
+            p = try s.project(p, .deref);
+            t = adj.target;
+            continue;
+        }
+        const dst = if (j + 1 == steps.len) d else try s.temp(adj.target, o);
+        switch (adj.kind) {
+            .borrow => |b| {
+                s.region += 1;
+                try s.assign(dst, .{ .ref = .{ .place = p, .region = @fromBackingInt(s.region), .kind = if (b.two_phase) .two_phase else if (b.mutability == .mut) .mutable else .shared } }, o);
+            },
+            .borrow_raw => |mut| try s.assign(dst, .{ .raw_ref = .{ .mutability = mut, .place = p } }, o),
+            .never_to_any => return error.GapNeverAdjustment,
+            .deref => unreachable,
+            inline .reify_fn, .unsafe_fn, .closure_fn, .unsize, .mut_to_const_ptr, .array_to_ptr => |_, k| {
+                const cast: g.CastKind = switch (k) {
+                    .reify_fn => .reify_fn,
+                    .unsafe_fn => .unsafe_fn,
+                    .closure_fn => .closure_fn,
+                    .unsize => .unsize,
+                    .mut_to_const_ptr, .array_to_ptr => .ptr_to_ptr,
+                    else => unreachable,
+                };
+                try s.assign(dst, .{ .cast = .{ .kind = cast, .value = try s.read(t, p), .ty = adj.target } }, o);
+            },
+        }
+        if (j + 1 == steps.len) return;
+        p = dst;
+        t = adj.target;
+    }
+    try s.assign(d, .{ .use = try s.read(t, p) }, o);
+}
