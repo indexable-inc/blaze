@@ -188,7 +188,7 @@ fn sortOf(k: ty.Kind) ?ty.Sort {
     };
 }
 
-fn accepts(kind: ty.InferKind, to: ty.Kind) bool {
+pub fn accepts(kind: ty.InferKind, to: ty.Kind) bool {
     if (kind == .general or to == .err) return true;
     if (to == .arbitrary_int) return kind == .int;
     if (to != .prim) return false;
