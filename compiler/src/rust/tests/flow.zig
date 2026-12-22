@@ -1462,6 +1462,56 @@ test "rust.flow a function that returns what its parameters say is a parser for 
     });
 }
 
+test "rust.flow a call whose result needs a parameter to be 'static finds that in its inputs" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>(t:T,s:&W<T>)->W<T> {W::<T>::new(t)} struct W<T:'static>(T); impl<T> W<T>{fn new(t:T)->W<T>{W(t)}}", 0 },
+        .{ "fn f<T>(t:T) {W::<T>::new(t);} struct W<T:'static>(T); impl<T> W<T>{fn new(t:T)->W<T>{W(t)}}", 1 },
+        .{ "fn f<T>(t:T,s:&W<T>)->*const T {W::<T>::p(s)} struct W<T:'static>(T); impl<T> W<T>{fn p(s:&W<T>)->*const T{&s.0}}", 0 },
+        .{ "fn f<'a>(t:&'a i32) {W::<&'a i32>::new(t);} struct W<T:'static>(T); impl<T> W<T>{fn new(t:T)->W<T>{W(t)}}", 1 },
+        .{ "fn f<X:I,F,T>(x:X,op:F)->R<T,<X::O as Q>::E> where F:FnOnce(&mut N<X::O>)->R<T,<X::O as Q>::E> {N::decode(x,op)} trait Q{type E;} trait I{type O:Q;} enum R<A,B>{A(A),B(B)} struct N<'a,X:'a>(&'a mut X); impl<'a,X:Q+'a> N<'a,X>{fn decode<J:I<O=X>,F:FnOnce(&mut N<X>)->R<T,X::E>,T>(i:J,f:F)->R<T,X::E>{loop{}}}", 0 },
+    });
+}
+
+test "rust.flow a type that names no lifetime sends as its fields say" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(b:B)->X<U> {X::<U>::n(b)} auto trait Snd{} struct B; struct U(&'static dyn Q); trait Q:Snd{} struct X<E:Snd+'static>(*const E); impl<E:Snd+'static> X<E>{fn n(b:B)->X<U>{loop{}}}", 0 },
+    });
+}
+
+test "rust.flow a binding around others takes the whole after they have their parts" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(p:P)->(P,i32) {match p {x @ P(_,n)=>(x,n)}} struct P(V,i32); struct V;", 0 },
+        .{ "fn f(p:P)->P {match p {x @ P(_,n) if n==1=>x, P(s,n)=>P(s,n)}} struct P(V,i32); struct V;", 0 },
+        .{ "fn f(p:P)->i32 {let ref x @ P(ref y,n)=p; g(y); x.1+n} struct P(V,i32); struct V; fn g(s:&V){}", 0 },
+        .{ "fn f(mut p:P)->i32 {let ref mut x @ P(_,n)=p; x.1=2; n} struct P(V,i32); struct V;", 0 },
+        .{ "fn f(p:P) {let x @ P(y,_)=p;} struct P(V,i32); struct V;", 382 },
+        .{ "fn f(p:P) {let x @ P(ref y,_)=p;} struct P(V,i32); struct V;", 382 },
+        .{ "fn f(p:P) {let ref x @ P(y,_)=p;} struct P(V,i32); struct V;", 505 },
+        .{ "fn f(mut p:P) {let ref x @ P(ref mut y,_)=p;} struct P(V,i32); struct V;", 502 },
+        .{ "fn f(mut p:P) {let ref mut x @ P(ref mut y,_)=p;} struct P(V,i32); struct V;", 499 },
+        .{ "fn f(mut p:P) {let ref mut x @ P(ref y,_)=p;} struct P(V,i32); struct V;", 502 },
+        .{ "fn f(mut p:P) {let ref mut x @ P(y,_)=p;} struct P(V,i32); struct V;", 505 },
+    });
+}
+
+test "rust.flow a record literal and pattern can number the fields of a tuple struct" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(s:V)->P {P{1:2,0:s}} struct P(V,i32); struct V;", 0 },
+        .{ "fn f(s:V)->(P,V) {(P{1:2,0:s},s)} struct P(V,i32); struct V;", 382 },
+        .{ "fn f(p:P)->V {match p {P{1:2,0:s}=>s,P{0:s,..}=>s}} struct P(V,i32); struct V;", 0 },
+        .{ "fn f(p:P)->V {let P{0:s,1:_}=p; s} struct P(V,i32); struct V;", 0 },
+    });
+}
+
+test "rust.flow a guard in a closure relies on a pointer that the closure did not capture" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(o:&[i32],l:i32)->i32 {let g=|i:usize|match o[i] {0=>1,c if c<l=>2,_=>3}; 1}", 0 },
+        .{ "fn f(o:&mut [i32],l:i32)->i32 {let g=|i:usize|match o[i] {0=>1,c if c<l=>2,_=>3}; 1}", 0 },
+        .{ "fn f(mut o:[i32;2],l:i32)->i32 {let g=|i:usize|match o[1] {0=>1,_ if {o[1]=2; true}=>2,_=>3}; 1}", 510 },
+        .{ "fn f(o:&mut [i32;2],l:i32)->i32 {let g=|i:usize|match o[1] {0=>1,_ if {o[1]=2; true}=>2,_=>3}; 1}", 510 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },

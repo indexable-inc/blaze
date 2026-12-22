@@ -799,8 +799,10 @@ pub fn Constraints(comptime Q: type) type {
         /// What a type owes for being written: its bounds, and `T: 'r` in `&'r T`.
         fn formed(s: *S, t: T, above: usize) anyerror!void {
             if (above == 128) return error.GapRegionDepth;
-            // What a parameter owes, the type checker wrote down.
-            if ((s.paid == null or !s.ts.flags(t).has_param) and try s.quiet(t)) return;
+            // A parameter can stand for a type with lifetimes, and a debt can ask about it.
+            const generic = s.paid != null and (s.ts.flags(t).has_param or s.ts.flags(t).has_alias);
+            if (!generic and try s.quiet(t)) return;
+            if (s.ts.tag(t) == .param) return;
             // The language asks nothing about a type that names a binder.
             if (s.ts.flags(t).outer == 0) switch (s.ts.get(t)) {
                 .ref => |v| try s.outlive(v.ty, try s.free(v.region), 0),

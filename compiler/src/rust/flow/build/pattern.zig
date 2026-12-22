@@ -85,27 +85,28 @@ const Subject = struct {
                 const value = if (self.value == .move and s.t.pat_mode[i] == .move) try s.read(self.t, self.value.move) else self.value;
                 const moved = value == .move and s.t.pat_mode[i] == .move;
                 const l = s.h.pats[i].bind.local;
-                const inner = if (nested(s, p)) |sub| if (binds(s, sub)) sub else null else null;
-                if (inner) |sub| {
-                    // What takes the value, or may change it, leaves only copies of its parts.
-                    const alone = moved or switch (s.t.pat_mode[i]) {
-                        .move => false,
-                        .ref => |mut| mut == .mut,
-                    };
-                    if (!try looks(s, sub, !alone, 0) or (moved and s.facts.linear.holds(self.t))) return error.GapNestedBinding;
+                const o = s.h.pat_origins[i];
+                const sub = if (nested(s, p)) |v| if (binds(s, v)) v else null else null;
+                const now = s.binding == .all or moved == (s.binding == .take);
+                if (now and !mode.declared) try s.declare(p, o);
+                // The parts come first, so that `x @ P(y)` copies `y` and then moves the whole. Two that
+                // cannot both have the value are met in the order of the source, and `x` stays in use.
+                const clash = if (sub) |v| try clashes(s, v, if (moved) .owned else switch (s.t.pat_mode[i]) {
+                    .move => .copied,
+                    .ref => |mut| if (mut == .mut) .changed else .lent,
+                }, 0) else false;
+                if (clash and s.binding != .all) return error.GapNestedBinding;
+                if (sub != null and !clash) try self.bind(s, sub.?, mode, depth + 1);
+                if (s.binding == .look and moved) {
+                    try look(s, l, self.t, value.move, o);
+                } else if (now) {
+                    if (s.binding == .take) _ = s.looks.remove(l);
+                    try s.initialize(p, value, o);
                 }
-                const looking = s.binding == .look and moved;
-                switch (s.binding) {
-                    .all, .look => {},
-                    .take => if (moved) {
-                        _ = s.looks.remove(l);
-                    } else return,
+                if (clash) {
+                    try self.bind(s, sub.?, mode, depth + 1);
+                    if (now) try s.emit(.{ .fake_read = .{ .cause = .let, .place = try s.bound(l) } }, o);
                 }
-                if (!looking and !mode.declared) try s.declare(p, s.h.pat_origins[i]);
-                // The parts are copied before the whole can move. A guard has their copies already.
-                if (inner) |sub| if (s.binding != .take) try self.bind(s, sub, mode, depth + 1);
-                if (looking) return look(s, l, self.t, value.move, s.h.pat_origins[i]);
-                try s.initialize(p, value, s.h.pat_origins[i]);
             },
             .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).bind(s, r.pat, mode, depth + 1),
             .wild => {},
@@ -704,17 +705,19 @@ fn look(s: anytype, l: hir.Local, t: ty.Ty, from: g.Place, o: hir.Origin) !void 
     try s.looks.put(s.a, l, try s.project(r, .deref));
 }
 
-/// Every binding copies, or borrows shared where `refs` allows it.
-fn looks(s: anytype, p: hir.Pat, refs: bool, depth: usize) anyerror!bool {
+/// Whether a binding inside `p` cannot have its part while the binding around it has the whole.
+fn clashes(s: anytype, p: hir.Pat, whole: enum { copied, owned, lent, changed }, depth: usize) anyerror!bool {
     if (depth >= 128) return error.GapPatternDepth;
+    if (whole == .copied) return false;
     const at = @backingInt(p);
     if (s.h.pats[at] == .bind) switch (s.t.pat_mode[at]) {
-        .move => if (!try s.copyable(s.t.local_ty[@backingInt(s.h.pats[at].bind.local)], 0)) return false,
-        .ref => |mut| if (!refs or mut == .mut) return false,
+        // Two moves are a use after a move already.
+        .move => if (whole != .owned and !try s.copyable(s.t.local_ty[@backingInt(s.h.pats[at].bind.local)], 0)) return true,
+        .ref => |mut| if (whole != .lent or mut == .mut) return true,
     };
     var i: usize = 0;
-    while (part(s, p, i)) |child| : (i += 1) if (!try looks(s, child, refs, depth + 1)) return false;
-    return true;
+    while (part(s, p, i)) |child| : (i += 1) if (try clashes(s, child, whole, depth + 1)) return true;
+    return false;
 }
 
 fn declare(s: anytype, p: hir.Pat, depth: usize) anyerror!void {

@@ -689,11 +689,15 @@ pub fn indexFields(c: anytype, d: ids.Def, fs: []const ids.Def) ![]const ids.Def
 
 pub fn fieldIndex(c: anytype, d: ids.Def, fs: []const ids.Def, name: ids.Symbol) !?u32 {
     if (fs.len == 0 or c.q.name(fs[0]) != .empty) return c.field_index.get(.{ .owner = d, .name = name });
-    const word = c.q.text(name);
+    return numbered(c.q.text(name), fs.len);
+}
+
+/// The field of a tuple struct that a record literal or pattern calls `word`.
+pub fn numbered(word: []const u8, count: usize) ?u32 {
     if (word.len == 0 or (word.len > 1 and word[0] == '0')) return null;
     for (word) |ch| if (!std.ascii.isDigit(ch)) return null;
     const i = std.fmt.parseUnsigned(u32, word, 10) catch return null;
-    return if (i < fs.len) i else null;
+    return if (i < count) i else null;
 }
 
 pub fn fieldType(c: anytype, d: ids.Def, args: T) !T {
