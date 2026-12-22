@@ -61,7 +61,7 @@ test "rust.code closures over parts of a place run" {
         // One slice is used whole, through its methods and by index.
         .{ "#[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} trait L{fn n(&self)->i32;} impl L for [i32]{fn n(&self)->i32{2}} fn h(a:&[i32],b:&[i32])->i32{a[0]+b[1]} fn g(s:&[i32],p:i32)->i32{let k=|i:usize|if s[i]!=p{s.n()}else{h(s,s)}; k(0)*10+k(1)} fn f()->i32{g(&[3,4],4)}", 27 },
         // Each closure has constants of its own.
-        .{ "fn f()->i32{let g=|i:usize|->i32{let r:&'static i32=&[3,5][i]; *r}; let h=||->i32{let r:&'static (i32,)=&(7,); r.0}; g(1)*10+h()}", 57 },
+        .{ "#[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} fn f()->i32{let g=|i:usize|->i32{let r:&'static i32=&[3,5][i]; *r}; let h=||->i32{let r:&'static (i32,)=&(7,); r.0}; g(1)*10+h()}", 57 },
     }) |row| rows.check(@import("../programs.zig").expectProgram(callable, prefix ++ row[0], row[1]));
     try rows.end();
 }
@@ -103,27 +103,14 @@ test "rust.code a place that is borrowed to change it is reached mutably all the
         .{ "fn f()->i32{let mut p=P(V(N(1),N(2)),V(N(3),N(4))); p[0].set(5); p.0.0.0*1000+p.0.1.0*100+p.1.0.0*10+p.1.1.0}", 1235 },
         // The index is only read.
         .{ "fn f()->i32{let w=V(0,1); let mut v=V(N(1),N(2)); v[w[0]].set(5); v.0.0*10+v.1.0}", 15 },
+        // The result of `index_mut` is what the body owes, though the check began with `index`.
+        .{ "fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut v=V(&mut a,&mut b); v[0].set(5);} a.0*10+b.0}", 15 },
+        .{ "fn g(n:&mut N){n.set(5);} fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut p=P(&mut a,&mut b); g(*p);} a.0*10+b.0}", 15 },
+        .{ "fn g(n:&mut N){n.set(5);} struct R<'a>{n:&'a mut N} fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut p=P(R{n:&mut a},R{n:&mut b}); g(p.n);} a.0*10+b.0}", 15 },
         // A reborrow, a pattern and a call borrow a place as a method does.
         .{ "fn f()->i32{let mut p=P(H{n:N(1)},H{n:N(2)}); match *p{H{n:ref mut n}=>n.set(5)} let H{n:ref m}=*p; p.1.n.0*10+m.0}", 51 },
         .{ "#[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output; extern \"rust-call\" fn call_once(self,a:A)->Self::Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{extern \"rust-call\" fn call_mut(&mut self,a:A)->Self::Output;} " ++
             "impl FnOnce<(i32,)> for N{type Output=(); extern \"rust-call\" fn call_once(mut self,a:(i32,)){self.0+=a.0;}} impl FnMut<(i32,)> for N{extern \"rust-call\" fn call_mut(&mut self,a:(i32,)){self.0+=a.0;}} fn f()->i32{let mut p=P(N(1),N(2)); p(5); p.0.0*10+p.1.0}", 17 },
-        .{ "fn g(n:&mut N){n.set(5);} struct R<'a>{n:&'a mut N} fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut p=P(R{n:&mut a},R{n:&mut b}); g(p.n);} a.0*10+b.0}", 15 },
     }) |row| rows.check(@import("../programs.zig").expectSource(prefix ++ row[0], row[1]));
-    var wrong: usize = 0;
-    // Valid, 15. Nothing pays yet what a type that holds `&mut N` owes about the lifetime in its Output.
-    for ([_][]const u8{
-        "fn g(n:&mut N){n.set(5);} fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut p=P(&mut a,&mut b); g(*p);} a.0*10+b.0}",
-        "fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut v=V(&mut a,&mut b); v[0].set(5);} a.0*10+b.0}",
-    }) |row| {
-        const source = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, row });
-        defer std.testing.allocator.free(source);
-        const got = @import("../programs.zig").expectSource(source, 15);
-        if (got) |_| std.debug.print("now runs: {s}\n", .{row}) else |e| {
-            if (e == error.GapOutlives) continue;
-            std.debug.print("{t}: {s}\n", .{ e, row });
-        }
-        wrong += 1;
-    }
-    try std.testing.expectEqual(0, wrong);
     try rows.end();
 }

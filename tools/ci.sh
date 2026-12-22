@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # CI state and readable logs. Usage: tools/ci.sh [--wait] [BRANCH | RUN_ID | JOB_ID] [REGEX]
 # No regex: every job's state, each failed test once with the jobs it failed in, then what each
-# printed before its error, once. A failed job without failed tests: its last 25 lines.
+# printed before its error, once. A failed job without failed tests: its build errors, or its last 25 lines.
 # --wait: first wait until every job has ended (50 minutes at most).
 # Regex: matching log lines from every finished job. BRANCH defaults to the current one and
 # means the newest run of each workflow at its newest commit. Exit: 0 passed, 1 failed, 2 no run,
@@ -48,7 +48,7 @@ if [ -z "$regex" ]; then
     while IFS=$'\t' read -r id _ _ name; do
         [ ! -f "$dir/$id" ] || printf '%s\t%s\n' "$name" "$dir/$id"
     done <<< "$jobs" | perl -e '
-        my (%where, %said, @order);
+        my (%where, %said, @order, %jobs, @texts);
         while (<STDIN>) {
             chomp; my ($job, $path) = split /\t/; my (@held, %text, @failed);
             open my $f, "<", $path or die "$path: $!"; my @lines = <$f>; chomp @lines;
@@ -59,8 +59,16 @@ if [ -z "$regex" ]; then
                 push @held, substr($_, 0, 700); shift @held if @held > 8;
             }
             for (@failed) { push @order, $_ unless $where{$_}; push @{$where{$_}}, $job; $said{$_} //= $text{$_} }
-            print "\n== $job, no failed test\n", map { substr($_, 0, 400) . "\n" } @lines[(@lines > 25 ? -25 : -@lines) .. -1] unless @failed;
+            next if @failed;
+            # Compile and link errors with the two lines after each; else the end of the log.
+            my @at = grep { $lines[$_] =~ /(^|: )error: / && $lines[$_] !~ /compilation errors$/ } 0 .. $#lines;
+            my %near = map { $_ => 1 } map { $_ .. $_ + 2 } @at;
+            my @show = grep { $_ <= $#lines && $lines[$_] !~ /^failed command/ } sort { $a <=> $b } keys %near;
+            @show = (@lines > 25 ? $#lines - 24 : 0) .. $#lines unless @show;
+            my $text = join "", map { substr($lines[$_], 0, 400) . "\n" } @show;
+            push @texts, $text unless $jobs{$text}; push @{$jobs{$text}}, $job;
         }
+        print "\n== no failed test [@{$jobs{$_}}]\n$_" for @texts;
         print "\n" if @order;
         print "FAIL $_ [@{$where{$_}}]\n" for @order;
         for (@order) { print "\n-- $_\n", map { "$_\n" } @{$said{$_} // ["(printed nothing)"]} }'

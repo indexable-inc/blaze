@@ -3,6 +3,7 @@
 //! types that lead to one are wrapped where a value of them converts, and a
 //! goal that still rests on T's own impl after inference is a fault.
 const std = @import("std");
+const query = @import("../../types/query.zig");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
 const ids = @import("../../ids.zig");
@@ -125,8 +126,7 @@ fn prove(c: anytype, t: *Trace, pred: T) !solver.Status {
 }
 
 fn traitGoal(c: anytype, tr: Def, args: T) !T {
-    const n = (try c.q.generics(tr)).count();
-    return c.ts.make(.{ .is_trait = .{ .trait = tr, .args = try c.ts.list(c.ts.items(args)[0..n]), .regions = 0, .constness = .not, .polarity = .positive } });
+    return c.ts.make(.{ .is_trait = .{ .trait = tr, .args = try query.front(c.q, c.ts, tr, args), .regions = 0, .constness = .not, .polarity = .positive } });
 }
 
 /// Whether a trait goal can hold in this scope. Null: no witness is in scope.

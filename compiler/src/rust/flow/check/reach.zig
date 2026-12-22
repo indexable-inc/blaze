@@ -1,0 +1,178 @@
+//! What the end of a value can still look at. A destructor may use every
+//! argument of its type, except one marked `#[may_dangle]`; the fields end
+//! after it, so what they own counts too. A reference that is only dropped is
+//! not looked at. Mutually recursive types share one fixed point.
+const std = @import("std");
+const ids = @import("../../ids.zig");
+const ty = @import("../../types/ty.zig");
+const fold = @import("../../types/fold.zig");
+const solve = @import("../../types/solve/root.zig");
+const hasAttribute = @import("../../items/data.zig").hasAttribute;
+const IdMap = @import("../../map.zig").Map;
+const Def = ids.Def;
+const T = ty.Term;
+const A = std.mem.Allocator;
+
+/// Bit 0: a value of the argument ends. Bit 1: a destructor can use the argument.
+const Use = enum(u2) { none, ends, used, both };
+
+/// The impl that ends a value of the nominal type itself.
+pub fn destructor(q: anytype, def: Def) ?Def {
+    if (!q.db.indexed) return null;
+    var impls = q.implsOf(q.lang(.drop) orelse return null, .{ .def = def });
+    return impls.next();
+}
+
+/// The types and lifetimes in `t`, a type of `constrain.zig`, that its end looks at.
+pub fn local(c: anytype, t: T, list: *std.ArrayList(T)) !void {
+    var w: Local(@TypeOf(c)) = .{ .c = c, .list = list };
+    try w.ends(t, 0);
+}
+
+fn Local(comptime C: type) type {
+    return struct {
+        const S = @This();
+        c: C,
+        list: *std.ArrayList(T),
+
+        fn used(s: *S, t: T) !void {
+            if (!try s.c.quiet(t)) try s.list.append(s.c.a, t);
+        }
+        fn param(_: *S, _: u32) void {}
+        fn bits(s: *S, def: Def) !u64 {
+            return of(s.c.a, s.c.ts, s.c.q, s.c.cache, def);
+        }
+        fn ends(s: *S, t: T, depth: usize) anyerror!void {
+            if (try s.c.quiet(t)) return;
+            if (s.c.ts.get(t) == .closure) {
+                // No capture owes anything, or all of them count.
+                const v = s.c.ts.get(t).closure;
+                const captures = try fold.subst(s.c.ts, (try s.c.q.callable(v.def)).captures, v.args);
+                const before = s.list.items.len;
+                for (s.c.ts.items(captures)) |arg| try s.ends(arg.term(), depth + 1);
+                if (s.list.items.len == before) return;
+                s.list.shrinkRetainingCapacity(before);
+                return s.used(t);
+            }
+            return walk(s, s.c.ts, t, depth);
+        }
+    };
+}
+
+/// Two bits for each of the first 32 arguments; any other is used.
+fn of(a: A, ts: ty.Types, q: anytype, cache: *solve.Cache, def: Def) !u64 {
+    if (cache.reach.get(def.raw())) |bits| return bits;
+    var f: Fixpoint(@TypeOf(q)) = .{ .a = a, .ts = ts, .q = q, .cache = cache };
+    defer f.open.deinit(a);
+    defer f.seen.deinit(a);
+    try f.open.put(a, def, 0);
+    while (f.changed) {
+        f.changed = false;
+        var i: usize = 0;
+        // The walk appends the types it meets.
+        while (i < f.open.count()) : (i += 1) {
+            f.owner = i;
+            try f.declared(f.open.keys()[i]);
+        }
+    }
+    for (f.open.keys(), f.open.values()) |d, bits| cache.reach.put(d.raw(), bits);
+    return f.open.get(def).?;
+}
+
+fn Fixpoint(comptime Q: type) type {
+    return struct {
+        const S = @This();
+        a: A,
+        ts: ty.Types,
+        q: Q,
+        cache: *solve.Cache,
+        open: std.AutoArrayHashMapUnmanaged(Def, u64) = .empty,
+        /// What `used` has walked for the current type.
+        seen: IdMap(T, void) = .empty,
+        owner: usize = 0,
+        changed: bool = true,
+
+        fn mark(s: *S, i: u32, use: Use) void {
+            if (i >= 32) return;
+            const slot = &s.open.values()[s.owner];
+            const next = slot.* | @as(u64, @backingInt(use)) << @intCast(2 * i);
+            s.changed = s.changed or next != slot.*;
+            slot.* = next;
+        }
+        fn param(s: *S, i: u32) void {
+            s.mark(i, .ends);
+        }
+        fn used(s: *S, t: T) !void {
+            _ = try s.visit(t);
+        }
+        pub fn visit(s: *S, t: T) anyerror!T {
+            if (!s.ts.flags(t).has_param or (try s.seen.getOrPut(s.a, t)).found_existing) return t;
+            switch (s.ts.get(t)) {
+                inline .param, .re_param, .ct_param => |p| s.mark(p.index, .used),
+                else => _ = try fold.mapChildren(s.ts, t, s),
+            }
+            return t;
+        }
+        fn bits(s: *S, def: Def) !u64 {
+            if (s.cache.reach.get(def.raw())) |known| return known;
+            const slot = try s.open.getOrPut(s.a, def);
+            if (!slot.found_existing) {
+                slot.value_ptr.* = 0;
+                s.changed = true;
+            }
+            return slot.value_ptr.*;
+        }
+        fn ends(s: *S, t: T, depth: usize) anyerror!void {
+            if (s.ts.flags(t).has_param) try walk(s, s.ts, t, depth);
+        }
+
+        fn declared(s: *S, def: Def) !void {
+            s.seen.clearRetainingCapacity();
+            const info = try s.q.adt(def);
+            if (info.flags.manually_drop) return;
+            if (info.flags.phantom_data or info.flags.owned_box) s.mark(0, .ends);
+            if (info.flags.phantom_data) return;
+            if (destructor(s.q, def)) |id| {
+                const args = s.ts.get((try s.q.impl(id)).self).adt.args;
+                const generics = try s.q.generics(id);
+                for (s.ts.items(args), 0..) |arg, i| {
+                    const index = switch (s.ts.get(arg.term())) {
+                        inline .param, .re_param, .ct_param => |p| p.index,
+                        else => null,
+                    };
+                    if (index) |n| if (hasAttribute(s.q, generics.at(n).def, "may_dangle")) continue;
+                    s.mark(@intCast(i), .used);
+                }
+            }
+            // The language ends no field of a union.
+            if (info.kind == .union_) return;
+            for (info.variants) |v| for (v.fields) |f| try s.ends(try s.q.typeOf(f), 0);
+        }
+    };
+}
+
+/// `w` says what to do with a parameter that ends, and with whatever is used.
+fn walk(w: anytype, ts: ty.Types, t: T, above: usize) anyerror!void {
+    if (above >= 128) return error.GapDestructorDepth;
+    const depth = above + 1;
+    switch (ts.get(t)) {
+        .param => |p| w.param(p.index),
+        .prim, .arbitrary_int, .foreign, .err, .ref, .ptr, .fn_def, .fn_ptr => {},
+        inline .slice, .array => |v| try w.ends(v.elem, depth),
+        inline .pattern, .via => |v| try w.ends(v.ty, depth),
+        .tuple => |v| for (ts.items(v.elems)) |arg| try w.ends(arg.term(), depth),
+        .adt => |v| {
+            const bits = try w.bits(v.def);
+            for (ts.items(v.args), 0..) |arg, i| {
+                const use: Use = if (i < 32) @fromBackingInt(@as(u2, @truncate(bits >> @intCast(2 * i)))) else .used;
+                switch (use) {
+                    .none => {},
+                    .ends => if (arg.sort == .ty) try w.ends(arg.term(), depth),
+                    .used, .both => try w.used(arg.term()),
+                }
+            }
+        },
+        // Nothing says what these own.
+        else => try w.used(t),
+    }
+}
