@@ -4,6 +4,7 @@ const rust = @import("../rust/mod.zig");
 const now = @import("../accel/platform.zig").now;
 const ladder = @import("mod.zig");
 const names = @import("names.zig");
+const Meter = @import("meter.zig").Meter;
 const S = []const u8;
 const A = std.mem.Allocator;
 
@@ -14,6 +15,7 @@ pub const Counts = struct {
     lowered: usize = 0,
     nodes: usize = 0,
     ns: u64 = 0,
+    instructions: u64 = 0,
     success_ns: u64 = 0,
 
     pub fn total(self: Counts) usize {
@@ -25,7 +27,7 @@ pub const Counts = struct {
     }
 
     pub fn add(self: *Counts, other: Counts) void {
-        inline for (.{ "known", "typed", "lowered", "nodes", "ns", "success_ns" }) |key| @field(self, key) += @field(other, key);
+        inline for (.{ "known", "typed", "lowered", "nodes", "ns", "instructions", "success_ns" }) |key| @field(self, key) += @field(other, key);
     }
 
     pub fn print(self: Counts, w: *std.Io.Writer, wall: u64, threads: usize) !void {
@@ -36,7 +38,11 @@ pub const Counts = struct {
     pub fn lower(c: *Counts, a: A, ts: rust.ty.Types, q: *rust.session.Database.Worker, cache: *rust.flow.Cache, d: rust.ids.Def, h: *const rust.hir.Body, t: *const rust.typed.Typed) !?S {
         c.typed += 1;
         const start = now();
-        defer c.ns += now() - start;
+        const meter = Meter.start(.thread);
+        defer {
+            c.ns += now() - start;
+            c.instructions += meter.spent();
+        }
         const output = switch (q.kind(d)) {
             .fn_, .assoc_fn => blk: {
                 const sig = try q.signature(d);
