@@ -190,6 +190,11 @@ fn Builder(comptime Names: type) type {
             return b.pushPat(i, .{ .bind = .{ .local = l, .mode = .{ .is_mut = mutable }, .sub = .none } });
         }
         fn expand(b: *B, i: I) Error!I {
+            if (comptime @hasDecl(@TypeOf(b.names.*), "output")) {
+                const out = b.names.output(b.placeOf(i)) orelse return error.UnexpandedMacro;
+                b.buffer = out.buffer;
+                return out.node;
+            }
             b.buffer = b.names.expansion(b.placeOf(i)) orelse return error.UnexpandedMacro;
             const tr = b.tree();
             // Whole fragments are postorder, after the parser's reserved node.
@@ -427,7 +432,13 @@ fn Builder(comptime Names: type) type {
                     const saved = b.buffer;
                     defer b.buffer = saved;
                     const n = try b.expand(i);
-                    if (tr.tag(i) == .stmt_macro and b.tree().tag(n) == .block) return error.StatementExpansion;
+                    if (tr.tag(i) == .stmt_macro and b.tree().tag(n) == .block) {
+                        const stmts = b.tree().list(b.tree().as(.block, n).stmts);
+                        if (stmts.len != 1 or b.tree().tag(stmts[0]) != .stmt_expr) return error.StatementExpansion;
+                        const stmt = b.tree().as(.stmt_expr, stmts[0]);
+                        if (stmt.semi == .yes) return error.StatementExpansion;
+                        return b.expr(stmt.value);
+                    }
                     return b.expr(n);
                 },
                 .expr_paren => |x| return b.expr(x.value),

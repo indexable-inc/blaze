@@ -59,7 +59,7 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
     }
 }
 
-fn freshArgs(c: anytype, def: Def) !T {
+pub fn freshArgs(c: anytype, def: Def) !T {
     const g = try c.q.generics(def);
     if (g.count() == 0) return .no_args;
     var small: [16]ty.Arg = undefined;
@@ -72,7 +72,7 @@ fn freshArgs(c: anytype, def: Def) !T {
     return c.ts.list(args);
 }
 
-fn bounds(c: anytype, at: Expr, def: Def, args: T) !void {
+pub fn bounds(c: anytype, at: Expr, def: Def, args: T) !void {
     for (try c.q.predicates(def)) |pred| {
         const goal = try fold.eraseFree(c.ts, try fold.subst(c.ts, pred, args));
         try c.pending.append(c.a, .{ .at = at, .pred = goal });
@@ -225,8 +225,7 @@ fn probe(c: anytype, s: anytype, at: Expr, x: Method, base: T, target: T, hidden
                 const candidate: Candidate = .{ .item = item, .parent = parent, .is_trait = is_trait };
                 if (try attempt(c, s, at, target, candidate, false) == null) continue;
                 if (!is_trait) {
-                    if (comptime !@hasDecl(@TypeOf(c.q.*), "visible")) return error.MethodVisibility;
-                    if (!c.q.visible(item, c.b.owner)) {
+                    if (!try @import("../visibility.zig").visible(c.q, item, c.b.owner)) {
                         hidden.* = true;
                         continue;
                     }

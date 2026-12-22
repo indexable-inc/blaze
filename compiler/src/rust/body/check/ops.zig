@@ -179,6 +179,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         },
         .field => |x| {
             const v = try autoderef(c, x.value);
+            if (c.ts.tag(v) == .adt) return @import("mod.zig").project(c, e, v, x.name);
             if (c.ts.tag(v) != .tuple) return error.RecordField;
             if (comptime !@hasField(@TypeOf(c.q.*), "symbols")) return error.TupleFieldName;
             const text = c.q.symbols.get(x.name);

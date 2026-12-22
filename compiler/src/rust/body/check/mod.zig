@@ -82,6 +82,8 @@ fn rejected(a: A, f: t.Fault) !t.Typed {
 pub fn Context(comptime Q: type) type {
     return struct {
         const C = @This();
+        indexed: std.AutoHashMapUnmanaged(ids.Def, void) = .empty,
+        field_index: FieldMap = .empty,
         a: A,
         ts: ty.Types,
         q: Q,
@@ -188,6 +190,7 @@ pub fn Context(comptime Q: type) type {
                     if (v == ty.Term.err) return error.LocalBeforeBinding;
                     return v;
                 },
+                .struct_ => |x| return record(c, e, x, expected),
                 .path => |p| return calls.path(c, e, p),
                 .call => |x| return calls.call(c, e, x, expected),
                 .method => |x| return calls.method(c, e, x, expected),
@@ -268,4 +271,81 @@ pub fn Context(comptime Q: type) type {
             if (v.unwrap()) |value| _ = try c.expr(value, to) else if (!try types.relate.eq(&c.table, to, .unit)) return c.fault(e, .mismatched_types, .unit, to);
         }
     };
+}
+
+const FieldKey = struct { owner: ids.Def, name: ids.Symbol };
+const FieldMap = std.AutoHashMapUnmanaged(FieldKey, u32);
+
+fn fields(c: anytype, d: ids.Def) ![]const ids.Def {
+    const adt = try c.q.adt(d);
+    if (adt.kind == .enum_) return error.EnumProjection;
+    const fs = adt.variants[0].fields;
+    if (!(try c.indexed.getOrPut(c.a, d)).found_existing) {
+        for (fs, 0..) |f, i| {
+            const key: FieldKey = .{ .owner = d, .name = c.q.name(f) };
+            if (c.field_index.contains(key)) return error.DuplicateFieldDefinition;
+            try c.field_index.put(c.a, key, @intCast(i));
+        }
+    }
+    return fs;
+}
+
+fn fieldType(c: anytype, d: ids.Def, args: T) !T {
+    const value = try types.fold.erase(c.ts, try types.fold.subst(c.ts, try c.q.typeOf(d), args));
+    if (c.ts.flags(value).has_alias) return error.FieldAlias;
+    return value;
+}
+
+pub fn project(c: anytype, e: E, v: T, name: ids.Symbol) !T {
+    if (comptime !@hasDecl(@TypeOf(c.q.*), "name")) return error.RecordField;
+    const adt = c.ts.get(v).adt;
+    const fs = try fields(c, adt.def);
+    const i = c.field_index.get(.{ .owner = adt.def, .name = name }) orelse return error.PossibleDerefField;
+    c.resolution[@backingInt(e)] = .{ .field = i };
+    return fieldType(c, fs[i], adt.args);
+}
+
+fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anyerror!T {
+    if (comptime !@hasDecl(@TypeOf(c.q.*), "name")) return error.RecordFacts;
+    const path = x.path;
+    if (path.rest.len != 0 or path.args.len != 0) return error.RecordPath;
+    const d = switch (path.base) {
+        .res => |r| if (r == .def) r.def else return error.RecordResolution,
+        .lang => |item| switch (item) {
+            inline else => |l| c.q.lang(l) orelse return error.MissingLangItem,
+        },
+        else => return error.RecordQualification,
+    };
+    if (c.q.kind(d) != .struct_) return error.RecordKind;
+    const adt = try c.q.adt(d);
+    if (adt.flags.non_exhaustive and d.crate != c.b.owner.crate) return error.NonExhaustiveConstruction;
+    const args = try calls.freshArgs(c, d);
+    const result = try c.ts.make(.{ .adt = .{ .def = d, .args = args } });
+    if (expected) |hint| _ = try types.relate.eq(&c.table, result, hint);
+    try calls.bounds(c, e, d, args);
+    c.resolution[@backingInt(e)] = .{ .item = .{ .def = d, .args = args } };
+    const fs = try fields(c, d);
+    const seen = try fill(c.a, bool, fs.len, false);
+    for (c.b.list(x.fields)) |f| {
+        const index = c.field_index.get(.{ .owner = d, .name = f.name }) orelse return c.fault(f.value, .not_a_struct_field, result, .err);
+        if (seen[index]) return error.DuplicateFieldInitializer;
+        seen[index] = true;
+        _ = try c.expr(f.value, try fieldType(c, fs[index], args));
+    }
+    switch (x.base) {
+        .none => if (x.fields.len != fs.len) return c.fault(e, .missing_field, result, .err),
+        .rest => return error.DefaultFields,
+        .value => |base| {
+            const original = try c.expr(base, null);
+            const k = c.ts.get(original);
+            if (k != .adt or k.adt.def != d) return c.fault(base, .mismatched_types, original, result);
+            for (fs, seen) |f, explicit| {
+                if (explicit) continue;
+                const a = try fieldType(c, f, k.adt.args);
+                const b = try fieldType(c, f, args);
+                if (!try types.relate.eq(&c.table, a, b)) return c.fault(base, .mismatched_types, a, b);
+            }
+        },
+    }
+    return result;
 }

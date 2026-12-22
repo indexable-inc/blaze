@@ -188,12 +188,18 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
                 if (adt.kind == .enum_) return error.VariantField;
                 break :blk adt.variants[0].fields[r.field];
             },
-            .struct_ => return error.StructVisibility,
+            .struct_ => {
+                if (r != .item) return error.StructVisibility;
+                const adt = try q.adt(r.item.def);
+                for (adt.variants[0].fields) |field| if (!try @import("../visibility.zig").visible(q, field, b.owner))
+                    return .{ .origin = b.expr_origins[i], .code = .private };
+                continue;
+            },
             .method => if (r == .item) r.item.def else return error.MethodVisibility,
             .path => |p| if (p.rest.len != 0 and r == .item) r.item.def else continue,
             else => continue,
         };
-        if (!q.visible(def, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private };
+        if (!try @import("../visibility.zig").visible(q, def, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private };
     }
     return null;
 }
@@ -234,7 +240,7 @@ test "rust.body call safety, constness and visibility use different facts" {
             return f.sigs[d.index];
         }
 
-        fn visible(f: *@This(), _: ids.Def, _: ids.Def) bool {
+        pub fn visible(f: *@This(), _: ids.Def, _: ids.Def) bool {
             return f.public;
         }
 

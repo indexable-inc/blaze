@@ -67,3 +67,35 @@ test "rust.body source to erased columns and rustc UI codes" {
         }
     }
 }
+
+test "rust.body expanded functions use item signatures" {
+    const rust = @import("../mod.zig");
+    if (comptime !@hasDecl(rust, "names") or !@hasDecl(rust, "items")) return error.SkipZigTest;
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
+            return "macro_rules! inc { ($x:expr) => { $x + 1 } } fn add(x:u32)->u32 { inc!(x) } fn twice(x:u32)->u32 { add(add(x)) } struct Pair { x:u32, y:u32 } fn replace(p:Pair)->Pair { Pair { x:p.y, ..p } }";
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(Symbols);
+    try symbols.init(a);
+    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+    try ts.global.init(a);
+    try ts.local.?.init(a);
+    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2024 });
+    try std.testing.expectEqual(0, names.faults().len);
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+    var q = db.worker(a, 0);
+    try q.buildIndex();
+    var checked: usize = 0;
+    for (db.definitions) |d| {
+        if (q.kind(d) != .fn_) continue;
+        const b = try lower(a, &names, d, symbols);
+        const result = try check(a, ts, &q, &b, .rust2024);
+        try std.testing.expectEqual(0, result.faults.len);
+        checked += 1;
+    }
+    try std.testing.expectEqual(3, checked);
+}
