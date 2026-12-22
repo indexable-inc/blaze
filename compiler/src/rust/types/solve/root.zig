@@ -1029,12 +1029,13 @@ pub fn Solver(comptime Q: type) type {
             const had = goals.items.len;
             switch (kind) {
                 inline .is_trait, .is_projection => |*p| {
-                    // Under a binder too: `FnMut(&mut <P as Parser<?I>>::Output)`. `spread` gives up on a type that
-                    // names a lifetime of the binder, which no variable can stand for.
-                    if (s.ts.flags(p.args).has_alias) p.args = try s.spread(p.args, goals) orelse return false;
+                    // A variable can stand for no lifetime of the goal's binder. `for<'a> F: FnMut<(&'a P::Output,)>`
+                    // still gives up `P::Output`.
+                    const escaping: relate.Escaping = if (p.regions != 0) .keep else .refuse;
+                    if (s.ts.flags(p.args).has_alias) p.args = try s.spread(p.args, goals, escaping) orelse return false;
                     // `<T as Tr>::X == <(?A, ?B) as Tr>::X`, where T's bound gives no value.
                     if (@hasField(@TypeOf(p.*), "term")) if (s.ts.flags(p.term.term()).has_alias) {
-                        const value = try s.spread(try s.ts.list(&.{p.term}), goals) orelse return false;
+                        const value = try s.spread(try s.ts.list(&.{p.term}), goals, escaping) orelse return false;
                         p.term = s.ts.items(value)[0];
                     };
                 },
@@ -1046,10 +1047,14 @@ pub fn Solver(comptime Q: type) type {
         }
         /// The values of the associated types in a trait's arguments. Where one waits for a variable,
         /// puts a variable for each, and a goal for its value. Null when that cannot be said as a goal.
-        fn spread(s: *Self, args: Term, goals: *std.ArrayList(Term)) anyerror!?Term {
+        fn spread(s: *Self, args: Term, goals: *std.ArrayList(Term), escaping: relate.Escaping) anyerror!?Term {
             // A known value tells the impls apart. What is left as written has no value here.
             var known = args;
-            const reduced = s.normalize(&known) catch |err| return if (err == error.UnevaluatedConstant or err == error.EscapingAliasBinder) null else err;
+            const reduced = s.normalize(&known) catch |err| switch (err) {
+                error.EscapingAliasBinder => if (escaping == .keep) ambiguous else return null,
+                error.UnevaluatedConstant => return null,
+                else => return err,
+            };
             switch (reduced.status) {
                 .yes => return try s.table.resolve(known),
                 .no, .overflow => return null,
@@ -1058,7 +1063,7 @@ pub fn Solver(comptime Q: type) type {
             const aliases = &s.table.obligations;
             const mark = aliases.items.len;
             defer aliases.shrinkRetainingCapacity(mark);
-            const out = relate.generalize(s.table, args, aliases, .refuse) catch |err| return if (err == error.EscapingAliasBinder) null else err;
+            const out = relate.generalize(s.table, args, aliases, escaping) catch |err| return if (err == error.EscapingAliasBinder) null else err;
             for (aliases.items[mark..]) |o| {
                 const k = s.ts.get(o.alias);
                 if (k != .alias) return null;
@@ -1112,8 +1117,8 @@ pub fn Solver(comptime Q: type) type {
             const found = try s.expandOnly(try instantiate(s, written, true), goals) orelse return null;
             if (found.value) |value| {
                 // An associated type that waits, as in `fn(&mut C, C::Pixel)`, and every lifetime are for the goal itself, which stays.
-                const expected = try s.spread(try fold.erase(s.ts, found.expected), goals) orelse return null;
-                const actual = try s.spread(try fold.erase(s.ts, value), goals) orelse return null;
+                const expected = try s.spread(try fold.erase(s.ts, found.expected), goals, .refuse) orelse return null;
+                const actual = try s.spread(try fold.erase(s.ts, value), goals, .refuse) orelse return null;
                 if (!try eq(s.table, expected, actual)) return null;
             }
             goals.shrinkRetainingCapacity(had);
@@ -1141,7 +1146,7 @@ pub fn Solver(comptime Q: type) type {
             if (s.q.kind(tr) != .trait) return null;
             const all = switch (kind) {
                 inline .is_trait, .is_projection => |*p| blk: {
-                    if (ts.flags(p.args).has_alias) p.args = try s.spread(p.args, goals) orelse return null;
+                    if (ts.flags(p.args).has_alias) p.args = try s.spread(p.args, goals, .refuse) orelse return null;
                     break :blk p.args;
                 },
                 else => unreachable,

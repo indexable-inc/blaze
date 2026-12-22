@@ -149,6 +149,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var all = false;
     var explicit_rung = false;
     var build_scripts = false;
+    var systems: ?[]const u8 = null;
     var ready = false;
     var programs: @import("scripts.zig").Programs = .all;
     var compare = false;
@@ -200,6 +201,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             fetch = true;
         } else if (std.mem.eql(u8, arg, "--scripts")) {
             build_scripts = true;
+        } else if (std.mem.startsWith(u8, arg, "--systems=")) {
+            systems = arg["--systems=".len..];
         } else if (std.mem.eql(u8, arg, "--ready")) {
             ready = true;
         } else if (std.mem.eql(u8, arg, "--no-macros")) {
@@ -276,13 +279,14 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         };
         return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (all) 5000 else 300 }, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .output = output, .since = since, .seconds = seconds orelse 20 }, w);
     }
+    if (systems != null and !build_scripts) return error.SystemsRequireScripts;
     if (ready) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
         return @import("scripts.zig").finished(a, io, roots.items[0], if (all) 5000 else 300, w);
     }
     if (build_scripts) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
-        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, programs, opts.top, w);
+        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, programs, opts.top, systems, w);
     }
     if (programs != .all) return error.NoMacrosRequiresScripts;
     if (all) return error.AllRequiresScore;

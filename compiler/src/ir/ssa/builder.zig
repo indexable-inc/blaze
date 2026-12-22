@@ -16,7 +16,8 @@ const Function = ssa.Function;
 const MAX_PARAMS = ssa.MAX_PARAMS;
 const NONE = ssa.NONE;
 
-/// Single-pass Braun et al. (2013) SSA builder backed by flat `MultiArrayList(Inst)`.
+/// SSA builder backed by flat `MultiArrayList(Inst)`: Braun et al. (2013) for the blocks that a caller seals,
+/// `placement.zig` at the end for all others.
 ///
 /// Supports arbitrary forward/backward control flow, unsealed loop headers, automatic
 /// minimal phi insertion, and recursive trivial-phi elimination. Calling `finish()`
@@ -784,7 +785,7 @@ pub const SsaBuilder = struct {
     pub fn finish(self: *SsaBuilder) !Function {
         self.flushPendingStores();
 
-        for (0..self.blocks.items.len) |i| try self.sealBlock(@intCast(i));
+        try @import("placement.zig").settle(self);
         return graph.linearize(self);
     }
 };

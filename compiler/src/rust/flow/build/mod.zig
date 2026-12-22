@@ -779,10 +779,20 @@ const Builder = struct {
     pub fn rawValue(s: *Builder, e: E, d: P) anyerror!void {
         s.written = null;
         const rooted = s.rooted;
+        const o = s.h.expr_origins[@backingInt(e)];
+        const node = s.h.exprs[@backingInt(e)];
+        // What the head of a `for` made ends with the loop in every edition, also where the loop is a block's tail.
+        const loops = node == .match and node.match.source == .for_;
+        if (loops) s.root = e;
         s.rooted = s.root == e;
         defer s.rooted = rooted;
-        const o = s.h.expr_origins[@backingInt(e)];
-        switch (s.h.exprs[@backingInt(e)]) {
+        if (loops) {
+            const scope = s.open();
+            try s.make(e, d);
+            try s.release(0, o);
+            try s.end(scope.base, o);
+            try s.close(scope, o);
+        } else switch (node) {
             .if_, .loop, .block, .asm_, .repeat => {
                 const scope = s.open();
                 try s.make(e, d);

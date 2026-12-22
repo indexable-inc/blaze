@@ -27,6 +27,8 @@ pub const Library = struct {
     unsaved: ?anyerror = null,
     /// The error in an answer that kept an image from being written, because no source names it.
     strange: ?anyerror = null,
+    /// The outputs that its scripts have.
+    uses: Uses = .{},
     /// Of crates that are not in an image.
     memory: ?*std.heap.ArenaAllocator = null,
     /// Set by `index`.
@@ -50,6 +52,7 @@ pub const Library = struct {
         return .{
             .front = .{ .a = r.front.a, .symbols = r.front.symbols, .libraries = r.front.libraries, .crates = r.front.crates, .lane = r.front.lane },
             .plan = r.plan,
+            .uses = r.uses,
             .graph_ns = r.graph_ns,
             .graph_instructions = r.graph_instructions,
             .names_instructions = r.instructions,
@@ -156,7 +159,7 @@ pub const Library = struct {
         const place = library_image.placeOf(names_place, lower);
         var crates: std.ArrayList(*const @import("../rust/names/crate.zig").Crate) = .empty;
         try crates.appendSlice(a, lower.root.crates);
-        var l: Library = .{ .front = .{ .a = a, .symbols = lower.root.symbols, .libraries = &.{}, .crates = crates, .lane = .init(backing) }, .plan = null, .names = lower, .place = place };
+        var l: Library = .{ .front = .{ .a = a, .symbols = lower.root.symbols, .libraries = &.{}, .crates = crates, .lane = .init(backing) }, .plan = null, .names = lower, .place = place, .uses = lower.root.uses };
         l.image = library_image.load(place, lower, a, backing) catch |err| none: {
             l.refused = err;
             break :none null;
@@ -192,9 +195,11 @@ pub const Library = struct {
         l.* = undefined;
     }
 
-    /// A session that sees the library and nothing that another program added.
-    pub fn program(l: *const Library, a: A) !session.Session {
+    /// A session that sees the library and nothing that another program added. `backing` takes back what is freed, as
+    /// an arena does not: the tables for one crate are often larger than the crate.
+    pub fn program(l: *const Library, a: A, backing: A) !session.Session {
         var front = try session.Session.init(a, l.front.crates.items);
+        front.lane = .init(backing);
         front.base = l.db;
         return front;
     }

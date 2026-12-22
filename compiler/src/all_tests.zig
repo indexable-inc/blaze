@@ -71,6 +71,7 @@ comptime {
     _ = @import("ir/opt/tests.zig");
     _ = @import("ir/opt/tests/control_flow.zig");
     _ = @import("ir/opt/tests/memory.zig");
+    _ = @import("ir/ssa/placement.zig");
     _ = @import("ir/verify_packet.zig");
     _ = @import("know/mod.zig");
     _ = @import("l1_frontier.zig");
@@ -94,6 +95,7 @@ comptime {
     _ = @import("ladder/score.zig");
     _ = @import("ladder/slow.zig");
     _ = @import("ladder/steady.zig");
+    _ = @import("ladder/system.zig");
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
     _ = @import("project/files.zig");

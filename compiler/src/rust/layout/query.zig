@@ -180,19 +180,19 @@ pub fn Cache(comptime Q: type) type {
 
         fn variantsOf(self: *Self, def: *const Adt, args: ty.List) anyerror![]const layout.variants_api.Variant {
             const variants = try self.arena.alloc(layout.variants_api.Variant, def.variants.len);
-            for (def.variants, try self.discriminants(def, args), variants) |variant, value, *out| {
+            for (def.variants, try self.discriminants(def), variants) |variant, value, *out| {
                 out.* = .{ .fields = try self.fieldLayouts(variant.fields, args), .discriminant = value };
             }
             return variants;
         }
 
         /// The declared value of each variant.
-        pub fn discriminants(self: *Self, def: *const Adt, args: ty.List) anyerror![]const i128 {
+        pub fn discriminants(self: *Self, def: *const Adt) anyerror![]const i128 {
             const values = try self.arena.alloc(i128, def.variants.len);
             var next: i128 = 0;
             for (def.variants, values) |variant, *out| {
                 if (variant.discriminant == .explicit) {
-                    const term = try self.types.make(.{ .ct_unevaluated = .{ .def = variant.discriminant.explicit, .args = args } });
+                    const term = try self.types.make(.{ .ct_unevaluated = .{ .def = variant.discriminant.explicit, .args = .no_args } });
                     const value = try self.normal(term);
                     if (self.types.tag(value) != .ct_int) return error.GapExplicitDiscriminant;
                     next = try signedInteger(self.types.get(value).ct_int);

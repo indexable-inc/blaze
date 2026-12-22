@@ -172,6 +172,7 @@ test "rust.code aggregates of every layout" {
         "#[repr(i8)] enum E{A=-1,B=-128,C=127} fn n(e:&E)->i32{match e{E::A=>30,E::B=>5,E::C=>2}} fn f()->i32{n(&E::A)+n(&E::B)+n(&E::C)}",
         "#[repr(u8)] enum E{A(i32)=200,B{x:i32,y:i32}=7,C} fn n(e:E)->i32{match e{E::A(x)=>x,E::B{x,y}=>x-y,E::C=>4}} fn f()->i32{n(E::A(30))+n(E::B{x:5,y:2})+n(E::C)}",
         "const K:u8=6; #[repr(u8)] enum E<'a,T>{A(T)=200,B(&'a T)=K+1,C} fn n<T>(e:&E<T>)->i32{match e{E::A(_)=>30,E::B(_)=>5,E::C=>2}} fn f()->i32{n(&E::A(1u8))+n(&E::B(&1u64))+n::<u8>(&E::C)}",
+        "trait H{type O;} enum M{N,S(i32)} impl H for u8{type O=M;} enum E<X:H>{A(X::O),B} struct G<X:H>{o:X::O} fn n(e:&E<u8>)->i32{match e{E::A(M::S(x))=>*x,E::A(M::N)=>5,E::B=>1}} fn g<X:H<O=M>>(g:G<X>)->i32{match g{G{o:M::S(x)}=>x,G{o:M::N}=>2}} fn f()->i32{n(&E::A(M::S(20)))+n(&E::A(M::N))+n(&E::B)+g(G::<u8>{o:M::S(9)})+g(G::<u8>{o:M::N})}",
         "const K:isize=30; enum E{A=K+1,B} enum One{A=9} fn n(e:E)->i32{match e{E::A=>1,E::B=>36}} fn o(e:One)->i32{match e{One::A=>0}} fn f()->i32{n(E::A)+n(E::B)+o(One::A)}",
         "#[repr(i8)] enum E{A=-1,B=127} enum F{A=300,B} fn f()->i32{(E::A as i32)+(E::B as i32)+(F::B as i32)-390}",
         "#[rustc_intrinsic] const fn discriminant_value<T>(x:&T)->isize; enum E{A=-5,B=42} fn v(e:&E)->isize{discriminant_value(e)} fn f()->i32{(v(&E::A)+v(&E::B)) as i32}",

@@ -100,15 +100,19 @@ const Set = struct {
             .polarity = if (b.flags.negative) .negative else .positive,
             .constness = if (b.flags.is_const) .const_ else if (b.flags.maybe_const) .maybe else .not,
         } });
-        if (a != .none) try s.bindings(q, d, &c, tr, a, b.flags.is_async);
+        if (a != .none) try s.bindings(q, d, &c, tr, a);
     }
 
-    fn bindings(s: *Set, q: anytype, d: Def, outer: *Context, tr: paths.TraitRef, a: tree.Index, is_async: bool) Error!void {
+    fn bindings(s: *Set, q: anytype, d: Def, outer: *Context, tr: paths.TraitRef, a: tree.Index) Error!void {
         const src = q.source(d);
         const t = &src.tree;
         switch (t.get(a)) {
             .paren_args => |p| {
-                const out = if (is_async) q.lang(.async_fn_once_output) else q.lang(.fn_once_output);
+                // `AsyncFn(A) -> B`, also written `async Fn(A) -> B`.
+                const out = if (q.langOf(tr.def)) |item| switch (item) {
+                    .async_fn, .async_fn_mut, .async_fn_once => q.lang(.async_fn_once_output),
+                    else => q.lang(.fn_once_output),
+                } else q.lang(.fn_once_output);
                 const value: Term = if (p.output == .none) .unit else try lower.lower(q, d, outer, p.output);
                 try constrained.check(q, d, .bound, q.types.items(tr.args), value);
                 try s.add(q, .{ .is_projection = .{
