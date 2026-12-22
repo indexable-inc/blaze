@@ -550,6 +550,19 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
 }
 
 fn argument(c: anytype, a: Expr, param: T, hint: T) !void {
+    try passArgument(c, a, param, hint);
+    // `f(self, self.len())`: a reference lent again to a parameter is not used before the call is made.
+    if (comptime @hasField(@TypeOf(c.*), "changes")) {
+        if (c.changes.items.len == 0) return;
+        const last = &c.changes.items[c.changes.items.len - 1];
+        if (last.expr == a) switch (last.adjustment.kind) {
+            .borrow => |*b| b.two_phase = b.mutability == .mut,
+            else => {},
+        };
+    }
+}
+
+fn passArgument(c: anytype, a: Expr, param: T, hint: T) !void {
     if (comptime @hasDecl(@TypeOf(c.*), "hinted")) {
         const formal = try c.table.resolve(param);
         // A bare variable expects nothing, and would hide the goals on `formal`.

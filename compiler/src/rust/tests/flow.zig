@@ -865,6 +865,18 @@ test "rust.flow a bound of a supertrait holds under a binder and through an asso
     });
 }
 
+test "rust.flow a reference lent again to an argument is not in use until the call" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(x:&mut (i32,i32))->i32{g(x,x.0)} fn g(x:&mut (i32,i32),y:i32)->i32{y}", 0 },
+        .{ "fn f(x:&mut (i32,i32))->i32{g(x,h(x))} fn h(x:&(i32,i32))->i32{1} fn g(x:&mut (i32,i32),y:i32)->i32{y}", 0 },
+        .{ "fn f(x:&mut (i32,i32))->i32{g(x,h(x),1)} fn h(x:&(i32,i32))->&(i32,i32){x} fn g(x:&mut (i32,i32),y:&(i32,i32),z:i32)->i32{z}", 502 },
+        .{ "fn f(mut x:(i32,i32))->i32{g(&mut x,x.0)} fn g(x:&mut (i32,i32),y:i32)->i32{y}", 503 },
+        .{ "fn f(x:&mut (i32,i32)){g(x,x)} fn g(x:&mut (i32,i32),y:&mut (i32,i32)){}", 499 },
+        .{ "fn f(x:&mut (i32,i32))->i32{g(x,{x.0=1;2})} fn g(x:&mut (i32,i32),y:i32)->i32{y}", 506 },
+        .{ "fn f(x:&mut [i32;2])->i32{g(x,x[0])} fn g(x:&mut [i32],y:i32)->i32{y}", 503 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
