@@ -139,6 +139,9 @@ pub const VectorOp = enum(u8) {
     viota64,
     vpaddl_u8x16,
     vmask_u8x16,
+    /// Compares and swaps 16 bytes at `b`. `a` names four private words, the expected value and
+    /// then the new one. The first two become what memory held.
+    cas128,
     // Two vectors in, one out: `lanewise` is true from here on.
     vor128,
     vadd_u8x16,
@@ -193,12 +196,12 @@ pub const VectorOp = enum(u8) {
         return 1 + @as(u32, @intFromBool(self.binary() or self == .shrn)) + @as(u32, @intFromBool(self.vectorResult()));
     }
     pub fn resultType(self: VectorOp) IrType {
-        return if (self.vectorResult() or self == .vstore128) .void else .u64;
+        return if (self.vectorResult() or self == .vstore128 or self == .cas128) .void else .u64;
     }
     pub fn binary(self: VectorOp) bool {
         if (self.lanewise()) return true;
         return switch (self) {
-            .eq, .and_, .or_, .xor, .tbl, .pmax, .vstore128, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128 => true,
+            .eq, .and_, .or_, .xor, .tbl, .pmax, .vstore128, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .cas128 => true,
             .load, .splat, .max, .min, .shrn, .sum, .rev16, .vload128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16 => false,
             else => unreachable,
         };
@@ -206,12 +209,15 @@ pub const VectorOp = enum(u8) {
     pub fn vectorResult(self: VectorOp) bool {
         if (self.lanewise()) return true;
         return switch (self) {
-            .max, .min, .shrn, .sum, .vstore128, .vsum_u64x2, .vmask_u8x16 => false,
+            .max, .min, .shrn, .sum, .vstore128, .vsum_u64x2, .vmask_u8x16, .cas128 => false,
             .load, .splat, .eq, .and_, .or_, .xor, .tbl, .pmax, .rev16, .vload128, .vsplat64, .vsplat32, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .viota64, .vpaddl_u8x16 => true,
             else => unreachable,
         };
     }
 };
+
+/// `aux` of an `atomic_fence` that holds the compiler back and emits nothing.
+pub const COMPILER_ONLY: u32 = 1;
 
 pub const Op = enum(u8) {
     // Constants, parameters, and rodata pointers

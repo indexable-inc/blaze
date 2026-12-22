@@ -40,6 +40,8 @@ pub const Rule = union(enum) {
     abort,
     caller_location,
     distance,
+    /// An enum of one signed byte: -1, 0 or 1.
+    three_way,
     /// The type argument decides whether `min` and `max` are signed.
     atomic: atomic.Kind,
     /// Calls one of two functions with the first argument spread out.
@@ -123,8 +125,8 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "atomic_umax", Rule{ .atomic = .max } },
     .{ "atomic_umin", Rule{ .atomic = .min } },
     .{ "atomic_fence", Rule{ .atomic = .fence } },
-    // A fence of the processor also holds the compiler back.
-    .{ "atomic_singlethreadfence", Rule{ .atomic = .fence } },
+    .{ "atomic_singlethreadfence", Rule{ .atomic = .compiler_fence } },
+    .{ "three_way_compare", .three_way },
     .{ "arith_offset", Rule{ .binary = .offset } },
     .{ "simd_add", Rule{ .vector = .{ .binary = .add } } },
     .{ "simd_sub", Rule{ .vector = .{ .binary = .sub } } },
@@ -198,6 +200,13 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?@import("../code/intrinsics
                 n += 1;
             }
         };
+        // An x86-64 processor without `cmpxchg16b` has no instruction for sixteen bytes.
+        if (rule.atomic != .fence and rule.atomic != .compiler_fence and rust.code.wide(args[0].term())) {
+            const home = queue.q.db.crates[ts.get(key).fn_def.def.crate];
+            for (home.options.cfg.values) |v| {
+                if (std.mem.eql(u8, v.key, "target_has_atomic") and std.mem.eql(u8, v.value, "128")) break;
+            } else return error.GapAtomicWidth;
+        }
         if (n != @as(usize, if (rule.atomic == .compare_exchange) 2 else 1)) return error.InvalidAtomicOrder;
         return .{ .atomic = .{ .kind = rule.atomic, .order = orders[0], .failure = if (n == 2) orders[1] else null } };
     }
@@ -326,7 +335,7 @@ pub const Rewrite = struct {
             .fact, .check, .inhabited => 0,
             .skip => args.len,
             .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume => 1,
-            .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap => 2,
+            .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap, .three_way => 2,
             .copy => 3,
         };
         if (args.len != arity) return error.CallArity;
@@ -344,6 +353,15 @@ pub const Rewrite = struct {
             .value_fact => |kind| try r.valueFact(queue, block, if (kind == .size) .size else .alignment, args[0], generics[0].term(), dest),
             // Constant evaluation always looks for undefined behaviour. The run tier has every check off.
             .check => |kind| try number(r.ts, .bool, if (queue.program == null) 0 else if (kind == .ub) 1 else return error.GapConstantCheck),
+            .three_way => blk: {
+                var sides: [2]g.Operand = undefined;
+                for (&sides, [_]g.BinaryOp{ .gt, .lt }) |*side, op| {
+                    const flag = try r.temporary(block, .bool, .{ .binary = .{ .op = op, .lhs = args[0], .rhs = args[1] } });
+                    side.* = .{ .copy = try r.temporary(block, .prim(.i8), .{ .cast = .{ .kind = .int_to_int, .ty = .prim(.i8), .value = .{ .copy = flag } } }) };
+                }
+                const sign = try r.temporary(block, .prim(.i8), .{ .binary = .{ .op = .sub, .lhs = sides[0], .rhs = sides[1] } });
+                break :blk try r.transmute(queue, .{ .copy = sign }, dest);
+            },
             .use => .{ .use = args[0] },
             .transmute => try r.transmute(queue, args[0], dest),
             .read => .{ .use = .{ .copy = try r.extend(try r.home(block, args[0]), &.{.deref}) } },
@@ -539,6 +557,10 @@ test "rust.code atomics of every width and pointers, and addresses as numbers" {
         "let mut x=30usize; let p=&raw mut x; let (o,y)=atomic_cxchg::<_,{O::AcqRel},{O::Acquire}>(p,30usize,36usize); let (n,z)=atomic_cxchg::<_,{O::SeqCst},{O::Relaxed}>(p,30usize,99usize); atomic_fence::<{O::SeqCst}>(); atomic_singlethreadfence::<{O::Release}>(); if y && !z && o==30 {n as i32+1} else {0}",
         // A pointer is exchanged as one, and counted in bytes.
         "let mut a=[36i32,37]; let mut p=&raw mut a[0]; let q=&raw mut p; let mut d=0i32; let old=atomic_xadd::<*mut i32,usize,{O::AcqRel}>(q,4usize); let r=atomic_load::<*mut i32,{O::Acquire},false>(q); let v=*old+*r; atomic_store::<*mut i32,{O::Release},false>(q,&raw mut d); atomic_xchg::<*mut i32,{O::AcqRel}>(q,r); loop{ let (_,y)=atomic_cxchgweak::<*mut i32,{O::AcqRel},{O::Relaxed}>(q,r,old); if y {break} } v-*p",
+        // Sixteen bytes: a carry, both signs, and a pair that differs in one half.
+        "let mut x=(1u128<<64)-1; let p=&raw mut x; let o=atomic_xadd::<_,u128,{O::AcqRel}>(p,5u128); atomic_xsub::<_,u128,{O::AcqRel}>(p,1u128<<64); atomic_or::<_,u128,{O::Relaxed}>(p,1u128<<100); let v=atomic_load::<_,{O::Acquire},false>(p); if o==(1u128<<64)-1 && v==(1u128<<100|4) {v as i32+33} else {0}",
+        "let mut x=-1i128; let p=&raw mut x; let a=atomic_max::<_,{O::SeqCst}>(p,3i128<<70); let b=atomic_min::<_,{O::SeqCst}>(p,-5i128); let c=atomic_xchg::<_,{O::SeqCst}>(p,40i128); let d=atomic_nand::<_,i128,{O::SeqCst}>(p,0i128); if a== -1 && b==3i128<<70 && x== -1 {(c+d) as i32+2} else {0}",
+        "let mut x=5u128; let p=&raw mut x; atomic_store::<_,{O::SeqCst},false>(p,7u128<<64|5); let (o,y)=atomic_cxchg::<_,{O::AcqRel},{O::Acquire}>(p,5u128,1u128); let (n,z)=atomic_cxchgweak::<_,{O::AcqRel},{O::Acquire}>(p,7u128<<64|5,30u128); let m=atomic_umax::<_,{O::Relaxed}>(p,9u128); atomic_umin::<_,{O::Relaxed}>(p,1u128<<90); atomic_xor::<_,u128,{O::Relaxed}>(p,1u128<<64|1); atomic_and::<_,u128,{O::Relaxed}>(p,!(1u128<<64)); if y || !z || o!=n || o!=(7u128<<64|5) || m!=30 {0} else {x as i32+6}",
         "let a=[1u32,2,3,37]; let p=arith_offset(&raw const a[0],100); *arith_offset(p,-97) as i32",
         "let a=[1u16,37]; let n=&raw const a[0] as usize; let p=(n+2) as *const u16; let w=n as u128+2; let q=(&raw const a[0] as u128+2==w) as i32; *p as i32+q-1",
         "fn g()->i32{37} let f:fn()->i32=g; let n=f as usize; if n!=0 && n as u8==f as u8 {f()} else {0}",
@@ -550,4 +572,49 @@ test "rust.code atomics of every width and pointers, and addresses as numbers" {
         };
     }
     try std.testing.expectEqual(0, failed);
+    // A target that declares no sixteen byte atomics gets no instruction for them.
+    const mono = @import("mod.zig");
+    var product: mono.Product = .{};
+    const wide = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{let x=5u128; atomic_load::<_,{O::Acquire},false>(&raw const x) as i32}}";
+    try std.testing.expectError(error.GapAtomicWidth, mono.single(a, try std.mem.concat(a, u8, &.{ mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], prelude, wide }), null, &product));
+
+    // Neither a lost update nor half of one: every call sees another count.
+    product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
+    const add = "static mut N:u128=0; #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{let p=&raw mut N; let o=atomic_xadd::<_,u128,{O::AcqRel}>(p,1u128<<64|1); let v=atomic_load::<_,{O::Acquire},false>(p); if (o>>64) as u64==o as u64 && (v>>64) as u64==v as u64 {o as i32} else {-1}}}";
+    try mono.single(a, try std.mem.concat(a, u8, &.{ mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], prelude, add }), null, &product);
+    var code = try @import("../code/native_test.zig").publish(a, &product.module);
+    defer code.deinit();
+    const Shared = struct {
+        run: *const fn () callconv(.c) i32,
+        sum: std.atomic.Value(i64) = .init(0),
+        torn: std.atomic.Value(u32) = .init(0),
+        fn work(x: *@This()) void {
+            for (0..20_000) |_| {
+                const n = x.run();
+                if (n < 0) _ = x.torn.fetchAdd(1, .monotonic) else _ = x.sum.fetchAdd(n, .monotonic);
+            }
+        }
+    };
+    var shared: Shared = .{ .run = try code.getFn(*const fn () callconv(.c) i32, 0) };
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Shared.work, .{&shared});
+    for (threads) |t| t.join();
+    try std.testing.expectEqual(0, shared.torn.load(.monotonic));
+    try std.testing.expectEqual(80_000 * 79_999 / 2, shared.sum.load(.monotonic));
+}
+
+test "rust.code three way comparison gives the ordering enum" {
+    const dispatch = @import("../code/dispatch.zig");
+    try dispatch.expectSource(
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[repr(i8)] enum Order{Less=-1,Equal=0,Greater=1}
+        \\#[rustc_intrinsic] const fn three_way_compare<T>(x:T,y:T)->Order;
+        \\const fn digit(o:Order)->i32{match o {Order::Less=>1,Order::Equal=>2,Order::Greater=>3}}
+        \\const fn all<T:Duplicable>(x:T,y:T)->i32{digit(three_way_compare(x,y))*100+digit(three_way_compare(y,x))*10+digit(three_way_compare(x,x))}
+        \\const fn run()->i32{
+        \\  if all(-1i8,1i8)!=132 {return 1} if all(200u8,3u8)!=312 {return 2} if all(-5i64,-4i64)!=132 {return 3}
+        \\  if all(1u128<<100,5u128)!=312 {return 4} if all(-1i128,0i128)!=132 {return 5} if all('a','b')!=132 {return 6} if all(true,false)!=312 {return 7}
+        \\  37 }
+        \\const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}
+    , 37);
 }

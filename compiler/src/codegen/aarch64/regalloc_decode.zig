@@ -219,6 +219,8 @@ fn word(w: u32, pos: u32) ?Step {
         };
     }
     if (w & 0x1FE0FC00 == 0x1A000000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = if (w >> 30 & 1 == 1) .arith else .none, .flags_in = true, .flags_out = w >> 29 & 1 == 1 };
+    // Conditional compare of two registers.
+    if (w & 0x7FE00C10 == 0x7A400000) return .{ .kind = .op, .a = gpr(n), .b = gpr(m), .order = .compare, .flags_in = true, .flags_out = true };
     if (w & 0x3FE00800 == 0x1A800000) return .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .choose, .flags_in = true };
     if (w & 0x7FE00000 == 0x1AC00000) return switch (w >> 10 & 63) {
         2, 3, 8, 9, 10 => .{ .kind = .op, .rd = gpr(d), .a = gpr(n), .b = gpr(m), .order = .arith },
@@ -247,6 +249,11 @@ fn memory(w: u32) ?Step {
             s.rd, s.rd2 = t;
         } else s.a, s.b = t;
         return s;
+    }
+    if (w & 0xFFA08000 == 0xC8208000) {
+        // Exclusive pairs.
+        if (load) return .{ .kind = .load, .rd = gpr(w), .rd2 = gpr(w >> 10), .base = rn };
+        return .{ .kind = .store, .a = gpr(w), .b = gpr(w >> 10), .base = rn, .rd = gpr(w >> 16) };
     }
     if (w & 0x3F20FC00 == 0x0800FC00) {
         // Acquire loads and release stores, exclusive when bit 23 is clear.

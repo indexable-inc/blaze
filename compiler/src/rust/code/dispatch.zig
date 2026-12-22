@@ -276,7 +276,7 @@ pub fn expectProgram(prefix: []const u8, source: []const u8, expected: i32) !voi
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var product: mono.Product = .{};
+    var product: mono.Product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
     errdefer std.debug.print("source {s} fault {?s}\n", .{ source, product.fault });
     try mono.single(a, try std.mem.concat(a, u8, &.{ prefix, source, entry }), null, &product);
     var code = try @import("native_test.zig").publish(a, &product.module);

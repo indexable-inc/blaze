@@ -764,6 +764,7 @@ pub fn For(comptime Isa: type) type {
             }
             c.stored += 1;
             if (s.rd != NO) c.write(s.rd, c.temp(all, 0));
+            if (s.rd2 != NO) c.write(s.rd2, c.temp(all, 1));
             if (s.flags_out) c.s.regs[FLAGS] = c.temp(all, 1);
         }
 
@@ -1173,6 +1174,7 @@ pub fn For(comptime Isa: type) type {
             if (until == c.pos) switch (op) {
                 // No code: either nothing to do or folded into a later user.
                 .block, .phi, .param, .argument_area, .stack_alloc, .nop, .const_u64 => return,
+                .atomic_fence => return if (c.aux[first] != ssa.COMPILER_ONLY) c.fail(.operand_not_read, NONE, first, .junk),
                 .copy, .reinterpret, .jump, .branch => {},
                 else => {
                     if (op.isSideEffecting() or last != first + 1) return c.fail(.operand_not_read, NONE, first, .junk);
@@ -1205,7 +1207,7 @@ pub fn For(comptime Isa: type) type {
 
             const end_op = c.ops[last - 1];
             if (end_op == .jump or end_op == .branch) try c.closeBody();
-            if (extra != NONE or op == .memchr or (op.operands() != .arguments and op.isSideEffecting() and !op.isTerminator() and op.producesValue())) try c.findLoops(until);
+            if (extra != NONE or op == .memchr or c.inlineCall(first) or (op.operands() != .arguments and op.isSideEffecting() and !op.isTerminator() and op.producesValue())) try c.findLoops(until);
             const atomic = c.n_stores != 0 and op.isSideEffecting() and op.producesValue();
             var fixed: ?[3]u8 = if (op == .memchr) c.in.abi.memchr else if (op == .select or op == .gep) c.in.abi.staged else if (op == .atomic_cas and c.in.abi.x86) c.in.abi.cas else if (atomic) c.in.abi.atomic else null;
             switch (op) {

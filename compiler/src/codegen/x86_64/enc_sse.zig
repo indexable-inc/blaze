@@ -192,6 +192,17 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
     const b = c.b;
     const count = op.arity();
     if (args.len != count) return error.UnsupportedOp;
+    if (op == .cas128) {
+        // RBX may hold a value of the function, and either address may be in it.
+        try c.read(args[0], .r11);
+        try c.read(args[1], .r10);
+        try enc.movReg64(b, a, .r8, .rbx);
+        for ([_]enc.Reg{ .rax, .rdx, .rbx, .rcx }, 0..) |r, i| try enc.loadBase64(b, a, r, .r11, @intCast(8 * i));
+        try b.appendSlice(a, "\xf0\x49\x0f\xc7\x0a"); // lock cmpxchg16b [r10]
+        try enc.movReg64(b, a, .rbx, .r8);
+        try enc.storeBase64(b, a, .rax, .r11, 0);
+        return enc.storeBase64(b, a, .rdx, .r11, 8);
+    }
     try c.read(args[0], .rax);
     switch (op) {
         .vsplat64 => try b.appendSlice(a, from_rax ++ "\x66\x0f\x6c\xc0"), // punpcklqdq

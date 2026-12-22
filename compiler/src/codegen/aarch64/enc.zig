@@ -219,6 +219,19 @@ pub inline fn ldaxrh(rt: u5, rn: u5) u32 {
     return 0x485F_FC00 | (@as(u32, rn) << 5) | rt;
 }
 
+pub inline fn ldaxp(rt: u5, rt2: u5, rn: u5) u32 {
+    return 0xC87F_8000 | (@as(u32, rt2) << 10) | (@as(u32, rn) << 5) | rt;
+}
+
+pub inline fn stlxp(rs: u5, rt: u5, rt2: u5, rn: u5) u32 {
+    return 0xC820_8000 | (@as(u32, rs) << 16) | (@as(u32, rt2) << 10) | (@as(u32, rn) << 5) | rt;
+}
+
+/// Compares when the flags say equal, else leaves them unequal.
+pub inline fn ccmpEq(rn: u5, rm: u5) u32 {
+    return 0xFA40_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5);
+}
+
 pub inline fn stlxr64(rs: u5, rt: u5, rn: u5) u32 {
     return 0xC800_FC00 | (@as(u32, rs) << 16) | (@as(u32, rn) << 5) | rt;
 }
