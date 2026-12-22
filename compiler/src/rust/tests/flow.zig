@@ -1661,6 +1661,16 @@ test "rust.flow the metadata of a thin pointer relates no lifetimes" {
     });
 }
 
+test "rust.flow a projection that names a pointer's binder has its value once that is open" {
+    const m = " trait Cv{type In;} impl<T> Cv for T{type In=T;} fn k<'x>(a:<&'x i32 as Cv>::In){} fn st<'x>(a:<&'x i32 as Cv>::In,b:&'x i32)-><&'x i32 as Cv>::In{a}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f() {let p:fn(&i32)=k;}" ++ m, 0 },
+        .{ "fn f<'a>(x:&'a i32) {let p:fn(<&i32 as Cv>::In)=k; p(x)}" ++ m, 0 },
+        .{ "fn f<'a>(x:&'a i32)->&'a i32 {let p:for<'y> fn(&'y i32,&'y i32)->&'y i32=st; p(x,x)}" ++ m, 0 },
+        .{ "fn f<'a>(x:&'a i32)->&'static i32 {let p:for<'y> fn(&'y i32,&'y i32)->&'y i32=st; p(x,x)}" ++ m, 1 },
+    });
+}
+
 test "rust.flow a nested type costs one proof for each level" {
     const m = " struct L<'a>(&'a i32); struct Cn<X,Y>(X,Y); trait It{type I;} impl<'a> It for L<'a>{type I=&'a i32;} impl<X:It,Y:It<I=X::I>> It for Cn<X,Y>{type I=X::I;} fn nx<T:It>(t:T)->T::I{loop{}}";
     const deep = comptime blk: {
@@ -1878,6 +1888,15 @@ test "rust.flow an array of one element takes its value" {
         .{ "fn f(){let v:[Own;1]=[g();1]; let w:[Own;0]=[g();0];} struct Own(i32); fn g()->Own{Own(1)}", 0 },
         .{ "fn f(o:Own){let v=[o;1]; let w=o;} struct Own(i32);", 382 },
         .{ "fn f(o:Own){let v:[Own;0]=[o;0]; let w=o;} struct Own(i32);", 382 },
+    });
+}
+
+test "rust.flow what a match leaves when it takes a value that has a destructor ends in the order of its making" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f()->i32{match q(&g()){O::A(x)=>x,O::B=>return 2}.go()} struct G(i32); fn g()->G{G(1)} struct W<'a>(&'a i32); impl<'a> D for W<'a>{fn release(&mut self){}} impl<'a> W<'a>{fn go(self)->i32{1}} enum O<T>{A(T),B} fn q(x:&G)->O<W<'_>>{O::B}", 0 },
+        .{ "fn f()->i32{match q(&g()){O::A(x)=>x,O::B=>return 2}; 1} struct G(i32); fn g()->G{G(1)} impl D for G{fn release(&mut self){}} struct W<'a>(&'a i32); impl<'a> D for W<'a>{fn release(&mut self){}} enum O<T>{A(T),B} fn q(x:&G)->O<W<'_>>{O::B}", 0 },
+        .{ "fn f()->i32{match (q(&g()),g()){(O::A(x),y)=>x,_=>return 2}; 1} struct G(i32); fn g()->G{G(1)} impl D for G{fn release(&mut self){}} struct W<'a>(&'a i32); impl<'a> D for W<'a>{fn release(&mut self){}} enum O<T>{A(T),B} fn q(x:&G)->O<W<'_>>{O::B}", 0 },
+        .{ "fn f(c:bool)->i32{match c{true=>w(&g()),false=>return 2}.go()} struct G(i32); fn g()->G{G(1)} struct W<'a>(&'a i32); impl<'a> D for W<'a>{fn release(&mut self){}} impl<'a> W<'a>{fn go(self)->i32{1}} fn w(x:&G)->W<'_>{W(&x.0)}", 716 },
     });
 }
 

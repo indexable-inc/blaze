@@ -119,37 +119,14 @@ fn expanders(a: A, published: Place, own: ?Place, base: S, units: []const Unit, 
     return shared;
 }
 
-/// The three programs that confine a script, and the pinned Zig.
-const Tools = struct {
-    worker: S,
-    macros: S,
-    shim: S,
-    zig: S,
-
-    /// Beside this program, or those that `published` uses. Null when neither has them.
-    fn find(a: A, io: Io, home: S, published: ?host.images.Store) !?Tools {
-        const bin = try std.process.executableDirPathAlloc(io, a);
-        const t: Tools = .{ .worker = try path.join(a, &.{ bin, "blaze-host-worker" }), .macros = try path.join(a, &.{ bin, "libblaze-macro-host.dylib" }), .shim = try path.join(a, &.{ bin, "blaze-host-tool" }), .zig = try path.join(a, &.{ home, ".local", "zig" }) };
-        for ([_]S{ t.worker, t.macros, t.shim }) |file| {
-            if (!try files.hasFile(io, file)) break;
-        } else return t;
-        const store = published orelse return null;
-        const chain = try store.toolchain(a) orelse return null;
-        return .{ .worker = try store.tool(a, "worker"), .macros = try store.macroLibrary(a), .shim = try path.join(a, &.{ chain.shims, "rustc" }), .zig = chain.zig };
-    }
-
-    fn same(t: Tools, a: A, io: Io, store: host.images.Store) !bool {
-        const fileHash = @import("../rust/host/cache.zig").fileHash;
-        for ([_]S{ t.worker, t.macros, t.shim }, [_]S{ try store.tool(a, "worker"), try store.macroLibrary(a), try store.tool(a, "bin/rustc") }) |file, installed| {
-            const there = fileHash(io, .cwd(), installed) catch |err| if (err == error.FileNotFound) return false else return err;
-            if (!std.mem.eql(u8, &try fileHash(io, .cwd(), file), &there)) return false;
-        }
-        for (host.tool_broker.Tools.names) |name| {
-            if (!try files.hasFile(io, try store.tool(a, try path.join(a, &.{ "bin", name })))) return false;
-        }
-        return true;
-    }
-};
+/// The tools beside this program, or those that `published` uses. Null when neither has them.
+fn tools(a: A, io: Io, home: S, published: ?host.images.Store) !?host.images.Parts {
+    const parts = try host.images.Parts.beside(a, io, home);
+    for ([_]S{ parts.worker, parts.library, parts.shim, parts.parents }) |file| {
+        if (!try files.hasFile(io, file)) break;
+    } else return parts;
+    return .installed(a, published orelse return null);
+}
 
 /// What a command makes missing outputs with.
 const Making = struct {
@@ -174,12 +151,12 @@ const Making = struct {
     fn install(m: *const Making, dir: S, published: ?host.images.Store) !?host.images.Store {
         const guard = try Io.Dir.cwd().createFile(m.io, try path.join(m.a, &.{ dir, "lock" }), .{ .truncate = false, .lock = .exclusive });
         defer guard.close(m.io);
-        const tools = try Tools.find(m.a, m.io, m.home, published) orelse return null;
+        const parts = try tools(m.a, m.io, m.home, published) orelse return null;
         const native = try host_program.Compiler.digest(m.a);
         if (try host.images.Store.open(m.a, m.io, dir)) |store| {
-            if (store.native != null and std.mem.eql(u8, &store.native.?, &native) and try tools.same(m.a, m.io, store)) return store;
+            if (store.native != null and std.mem.eql(u8, &store.native.?, &native) and try parts.same(m.a, store)) return store;
         }
-        var store = (try host.images.Builder.install(m.a, m.io, dir, tools.worker, tools.macros, tools.shim, tools.zig)).store;
+        var store = (try host.images.Builder.install(m.a, m.io, dir, parts)).store;
         store.native = native;
         return store;
     }

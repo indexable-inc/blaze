@@ -60,26 +60,33 @@ pub fn module(unit: Unit, inputs: Inputs, earlier: []const Digest) !Digest {
     return finish(&h);
 }
 
-/// Sibling directories that a script's root file reaches with
+/// Directories beside the package that a script's root file reaches with
 /// `#[path = "../name/..."]`. They are inputs like the package itself.
 /// A deeper escape stays outside every grant and fails to compile.
 pub fn siblings(a: A, io: std.Io, unit: Unit) ![]const S {
     if (unit.target.kind != .build) return &.{};
     const text = try std.Io.Dir.cwd().readFileAlloc(io, unit.root, a, .limited(16 << 20));
+    const here = std.fs.path.dirname(unit.root) orelse return error.OutsideSourceRoot;
+    const parent = std.fs.path.dirname(unit.package.dir) orelse return error.OutsideSourceRoot;
     var found: std.ArrayList(S) = .empty;
     var rest: S = text;
-    const start = "#[path = \"../";
-    while (std.mem.find(u8, rest, start)) |at| {
+    const start = "#[path = \"";
+    while (std.mem.find(u8, rest, start ++ "../")) |at| {
         rest = rest[at + start.len ..];
-        const end = std.mem.findAny(u8, rest, "/\"\n") orelse break;
-        if (rest[end] != '/' or end == 0 or std.mem.eql(u8, rest[0..end], "..")) return error.OutsideSourceRoot;
-        const parent = std.fs.path.dirname(unit.package.dir) orelse return error.OutsideSourceRoot;
-        const dir = try std.fs.path.join(a, &.{ parent, rest[0..end] });
+        const end = std.mem.findAny(u8, rest, "\"\n") orelse break;
+        const file = try std.fs.path.resolve(a, &.{ here, rest[0..end] });
+        if (below(file, unit.package.dir) != null) continue;
+        const inside = below(file, parent) orelse return error.OutsideSourceRoot;
+        const dir = file[0 .. file.len - inside.len + (std.mem.findAny(u8, inside, std.fs.path.sep_str) orelse return error.OutsideSourceRoot)];
         for (found.items) |old| {
             if (std.mem.eql(u8, old, dir)) break;
         } else try found.append(a, dir);
     }
     return found.items;
+}
+
+fn below(file: S, dir: S) ?S {
+    return if (file.len > dir.len + 1 and std.mem.startsWith(u8, file, dir) and std.fs.path.isSep(file[dir.len])) file[dir.len + 1 ..] else null;
 }
 
 pub const Planner = struct {
