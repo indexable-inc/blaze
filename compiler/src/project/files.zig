@@ -16,7 +16,7 @@ pub const Reader = struct {
 
     pub fn contains(self: Reader, file: []const u8) bool {
         for (self.roots) |dir| {
-            if (file.len > dir.len and std.mem.startsWith(u8, file, dir) and path.isSep(file[dir.len])) return true;
+            if (@import("../rust/paths.zig").below(dir, file) != null) return true;
         }
         return false;
     }

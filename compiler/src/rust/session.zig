@@ -83,7 +83,7 @@ const ScriptFacts = struct {
     fn apply(facts: ScriptFacts, a: A, unit: *Unit, script: Unit, read: Read) !void {
         if (!matches(try read(a, script.root), facts.digest)) return;
         for (facts.includes) |file| {
-            const path = try std.fs.path.resolve(a, &.{ std.fs.path.dirname(script.root) orelse ".", file.path });
+            const path = try @import("paths.zig").slashed(a, try std.fs.path.resolve(a, &.{ std.fs.path.dirname(script.root) orelse ".", file.path }));
             if (!matches(try read(a, path), file.digest)) return;
         }
         if (facts.archs.len != 0) {
