@@ -1,0 +1,80 @@
+const std = @import("std");
+const hir = @import("../body/hir.zig");
+const typed = @import("../body/typed.zig");
+const ty = @import("../types/ty.zig");
+const ids = @import("../ids.zig");
+const g = @import("graph.zig");
+pub const coroutine = @import("drops/coroutine.zig");
+pub const build = @import("build/mod.zig").build;
+pub const validate = @import("validate.zig").validate;
+pub const Fault = @import("fault.zig").Fault;
+pub const Result = union(enum) { body: g.Body, fault: Fault };
+
+pub fn run(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, edition: ids.Edition, overflow: bool) !Result {
+    const b = try build(a, ts, h, t, output, edition, overflow);
+    return lower(a, ts, &b);
+}
+pub fn runWithItems(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, edition: ids.Edition, overflow: bool) !Result {
+    return family(a, ts, q, h, t, output, edition, overflow, null);
+}
+pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, edition: ids.Edition, overflow: bool, children: ?*std.ArrayList(g.Body)) !Result {
+    if (t.faults.len != 0) return error.GapFaultedBody;
+    const facts = try @import("build/facts.zig").collect(a, ts, q, h, t, output);
+    const b = try @import("build/mod.zig").withFacts(a, ts, h, t, output, edition, overflow, facts);
+    const parent = try finish(a, ts, &b, q, facts);
+    if (parent == .fault or t.closures.len == 0) return parent;
+    for (h.exprs, 0..) |node, i| if (node == .closure) {
+        const child = try @import("build/closure.zig").child(a, ts, h, t, i, edition, overflow, facts);
+        const out = try finish(a, ts, &child, null, facts);
+        if (out == .fault) return out;
+        if (children) |list| try list.append(a, out.body);
+    };
+    return parent;
+}
+pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
+    return finish(a, ts, b, null, .{});
+}
+fn finish(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !Result {
+    try validate(b);
+    if (try @import("check/init.zig").check(a, b)) |f| return .{ .fault = f };
+    for (b.statements, b.statement_origins) |st, o| {
+        if (st != .assign or st.assign.place.path.len == 0) continue;
+        const p = st.assign.place;
+        var t = b.locals[@backingInt(p.local)].ty;
+        for (b.projection(p)) |step| switch (step) {
+            .deref => switch (ts.get(t)) {
+                inline .ref, .ptr => |v| {
+                    if (v.mutability == .not) return .{ .fault = .{ .origin = o, .code = .readonly } };
+                    t = v.ty;
+                },
+                else => return error.GapDerefWrite,
+            },
+            .field => |f| t = f.ty,
+            .index => switch (ts.get(t)) {
+                inline .array, .slice => |v| t = v.elem,
+                else => return error.GapIndexWrite,
+            },
+            .constant_index, .subslice, .downcast => return error.GapProjectedWrite,
+        };
+    }
+    if (try @import("check/borrow.zig").check(a, b, ts, @TypeOf(q) != @TypeOf(null))) |f| return .{ .fault = f };
+    if (comptime @TypeOf(q) != @TypeOf(null)) {
+        if (try @import("check/regions.zig").check(a, ts, q, b)) |f| return .{ .fault = f };
+    }
+    if (comptime @TypeOf(q) == @TypeOf(null)) {
+        if (b.annotations.len != 0) return error.GapRegionSignature;
+    }
+    const body = try @import("drops/mod.zig").elaborateWithFacts(a, ts, b, facts);
+    try validate(&body);
+    if (body.phase == .checked) return .{ .body = try coroutine.transform(a, ts, &body) };
+    if (comptime @TypeOf(q) != @TypeOf(null)) {
+        const expanded = try @import("drops/glue.zig").expand(a, ts, q, &body);
+        if (expanded.blocks.ptr != body.blocks.ptr) try validate(&expanded);
+        return .{ .body = expanded };
+    }
+    return .{ .body = body };
+}
+test {
+    _ = @import("test.zig");
+    _ = @import("drops/coroutine.zig");
+}

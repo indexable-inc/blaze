@@ -1,0 +1,70 @@
+"""python3 src/rust/flow/oracle.py checks the source column of test.zig."""
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+fixtures = Path(__file__).with_name("test.zig").read_text()
+cases = re.findall(r'\.\{ \.\w+, "(fn f[^"]+)", (\d+), (\d+) \}', fixtures)
+cases.extend((source, "0", result) if source.startswith("fn f()") else (source, result, None) for source, result in re.findall(
+    r'\.\{ "(fn f[^"]+)", (\d+) \}', fixtures))
+rows = [line for line in fixtures.splitlines() if line.lstrip().startswith(".{") and '"fn f(' in line]
+assert rows and len(cases) == len(rows), "unrecognized flow oracle row"
+# Mirror the two receiver-activation graphs. Both methods operate on a scalar.
+cases.extend([
+    ("trait Set {fn set(&mut self,y:i32)->i32;} impl Set for i32 {fn set(&mut self,y:i32)->i32{*self=y;y}} fn f(mut x:i32)->i32{x.set(x)}", "0", None),
+    ("trait Set {fn set(&mut self,y:&i32)->i32;} impl Set for i32 {fn set(&mut self,y:&i32)->i32{*self=*y;*y}} fn f(mut x:i32)->i32{x.set(&x)}", "502", None),
+])
+with tempfile.TemporaryDirectory() as root:
+    for source, code, result in cases:
+        target = Path(root) / "fixture"
+        main = "" if int(code) or result is None else 'fn main(){println!("{}",f());}'
+        proc = subprocess.run(["rustc", "--edition=2024", "-Awarnings", "--crate-type",
+                               "lib" if not main else "bin", "-", "-o", target],
+                              input=source + main, capture_output=True, text=True)
+        if int(code):
+            errors = re.findall(r"error\[E(\d+)\]", proc.stderr)
+            assert proc.returncode and list(map(int, errors)) == [int(code)], proc.stderr
+        else:
+            assert proc.returncode == 0, proc.stderr
+            if result is not None:
+                assert subprocess.check_output([target], text=True).strip() == result, source
+        print(source, "E%04d" % int(code) if int(code) else result or "accepted")
+
+    # Match the parameter identities and both exits in the cleanup graph test.
+    drop_source = """
+struct Marker(u8);
+impl Drop for Marker {
+    fn drop(&mut self) { print!("{}", self.0); }
+}
+fn f(_a: Marker, _b: Marker, value: i32) -> i32 { value + 2 }
+fn main() {
+    assert_eq!(f(Marker(1), Marker(2), 1), 3);
+    print!(" ");
+    std::panic::set_hook(Box::new(|_| {}));
+    assert!(std::panic::catch_unwind(|| f(Marker(1), Marker(2), i32::MAX)).is_err());
+}
+"""
+    subprocess.run(["rustc", "--edition=2024", "-Coverflow-checks=yes", "-Cpanic=unwind",
+                    "-", "-o", target], input=drop_source, text=True, check=True)
+    order = subprocess.check_output([target], text=True)
+    assert order == "21 21", order
+    print("parameter destruction on return and unwind", order)
+
+    scope_source = """
+struct M(i32);
+impl Drop for M { fn drop(&mut self) {print!("D");} }
+fn f(x:M) -> i32 {
+    if let 1 = {x}.0 {1} else {print!("E"); 2}
+}
+fn main() {assert_eq!(f(M(2)),2);}
+"""
+    for edition, expected in [("2021", "ED"), ("2024", "DE")]:
+        subprocess.run(["rustc", "--edition=" + edition, "-", "-o", target],
+                       input=scope_source, text=True, check=True)
+        order = subprocess.check_output([target], text=True)
+        assert order == expected, order
+        print(edition, "if let destruction and else", order)
+
+print(f"{len(cases)} cases, {sum(int(c) != 0 for _, c, _ in cases)} coded errors, "
+      f"{sum(r is not None and int(c) == 0 for _, c, r in cases)} executed results")
