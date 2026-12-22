@@ -76,7 +76,7 @@ fn columns(c: anytype) anyerror!t.Typed {
     }
     @memmove(c.adjust_at[0..n], c.adjust_at[1..]);
     c.adjust_at[n] = @intCast(adjustments.len);
-    const result: t.Typed = .{
+    var result: t.Typed = .{
         .expr_ty = c.expr_ty,
         .pat_ty = c.pat_ty,
         .ty_nodes = c.ty_nodes,
@@ -90,12 +90,11 @@ fn columns(c: anytype) anyerror!t.Typed {
         .annotations = c.annotations.items,
         .closures = c.lambda.closures.items,
         .opaque_defs = c.hidden.items,
-        .outlives = try calls.owed(c),
         .faults = &.{},
     };
-    const listed = c.table.owed.items.len;
     if (try @import("../passes/mod.zig").checked(c, &result)) |f| return rejected(a, f);
-    if (c.table.owed.items.len != listed) return error.OutlivesUnplaced;
+    // The passes prove goals of their own, which may owe too.
+    result.outlives = try calls.owed(c);
     return result;
 }
 
