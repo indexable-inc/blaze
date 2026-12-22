@@ -179,3 +179,102 @@ test "rust.body operator dispatch records method, output projection and implicit
     }
     return error.NoOperatorBody;
 }
+
+pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
+    const target = c.q.lang(.deref_target) orelse return error.MissingDerefTarget;
+    const next = try c.table.fresh(.ty, .general);
+    const args = try c.ts.list(&.{.of(.ty, base)});
+    const goal = try c.ts.make(.{ .is_projection = .{ .regions = 0, .def = target, .args = args, .term = .of(.ty, next) } });
+    switch ((try s.prove(goal)).status) {
+        .yes => return c.table.shallow(next),
+        .no => return null,
+        .ambiguous => return error.AmbiguousDerefTarget,
+        .overflow => return error.MethodDerefDepth,
+    }
+}
+
+fn mutable(c: anytype, e: E, base: T) !void {
+    const tr = c.q.lang(.deref_mut) orelse return error.MissingMutableDeref;
+    const args = try c.ts.list(&.{.of(.ty, base)});
+    try @import("associated.zig").traitBound(c, e, tr, args);
+}
+
+// A candidate may require mutable access at the end of a chain. Earlier
+// probes must not require mutable deref until the winning receiver is known.
+pub fn makeMutable(c: anytype, e: E, initial: T, start: usize) !void {
+    if (comptime !@hasField(@TypeOf(c.*), "changes")) return error.MutableTraitAutoderef;
+    var base = initial;
+    for (c.changes.items[start..]) |*change| {
+        if (change.expr != e or change.adjustment.kind != .deref) return error.MethodAdjustmentOrder;
+        if (change.adjustment.kind.deref != null) {
+            try mutable(c, e, base);
+            change.adjustment.kind.deref = .mut;
+        }
+        base = change.adjustment.target;
+    }
+}
+
+const solver = @import("../../types/solve/root.zig");
+
+pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyerror!T {
+    var base = initial;
+    const mut = mutating(c, e);
+    for (0..64) |_| {
+        switch (c.ts.get(base)) {
+            .tuple => |tuple| {
+                const text = c.q.text(x.name);
+                if (text.len > 1 and text[0] == '0') return c.fault(e, .no_field, base, .err);
+                for (text) |ch| if (!std.ascii.isDigit(ch)) return c.fault(e, .no_field, base, .err);
+                const i = std.fmt.parseUnsigned(u32, text, 10) catch return c.fault(e, .no_field, base, .err);
+                const elems = c.ts.items(tuple.elems);
+                if (i >= elems.len) return c.fault(e, .no_field, base, .err);
+                c.resolution[@backingInt(e)] = .{ .field = i };
+                return elems[i].term();
+            },
+            .adt => {
+                if (try @import("mod.zig").project(c, e, base, x.name)) |value| return value;
+            },
+            .ref => |r| {
+                base = c.table.shallow(r.ty);
+                try c.adjust(x.value, .{ .deref = null }, base);
+                continue;
+            },
+            .param, .dynamic => {},
+            .infer => return error.InferredFieldReceiver,
+            else => return c.fault(e, .no_field, base, .err),
+        }
+        var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
+        const next = try deref(c, &s, base) orelse return c.fault(e, .no_field, base, .err);
+        if (mut) try mutable(c, e, base);
+        try c.adjust(x.value, .{ .deref = if (mut) .mut else .not }, next);
+        base = next;
+    }
+    return error.FieldDerefDepth;
+}
+
+pub fn coerceReference(c: anytype, e: E, from: T, to: T) anyerror!T {
+    const dest = c.ts.get(to).ref;
+    var base = from;
+    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
+    for (0..64) |_| {
+        switch (c.ts.get(base)) {
+            .ref => |r| {
+                if (dest.mutability == .mut and r.mutability != .mut) break;
+                base = c.table.shallow(r.ty);
+                try c.adjust(e, .{ .deref = null }, base);
+            },
+            .adt, .param, .dynamic => {
+                const next = try deref(c, &s, base) orelse break;
+                if (dest.mutability == .mut) try mutable(c, e, base);
+                try c.adjust(e, .{ .deref = dest.mutability }, next);
+                base = next;
+            },
+            else => break,
+        }
+        if (try eq(&c.table, base, dest.ty)) {
+            try c.adjust(e, .{ .borrow = .{ .mutability = dest.mutability, .two_phase = false } }, to);
+            return to;
+        }
+    } else return error.CoercionDepth;
+    return c.fault(e, .mismatched_types, from, to);
+}

@@ -100,7 +100,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         }
     }
     if (try eq(&c.table, a, b)) return c.table.shallow(b);
-    if (x == .ref and y == .ref and (c.ts.tag(x.ref.ty) == .adt or c.ts.tag(y.ref.ty) == .adt)) return error.TraitDerefCoercion;
+    if (x == .ref and y == .ref and (c.ts.tag(x.ref.ty) == .adt or c.ts.tag(y.ref.ty) == .adt)) return operator.coerceReference(c, e, a, b);
     if (x == .adt or y == .adt or c.ts.flags(a).has_alias or c.ts.flags(b).has_alias) return error.UserCoercion;
     return c.fault(e, .mismatched_types, a, b);
 }
@@ -195,20 +195,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             for (c.b.list(r)) |child| _ = try c.expr(child, elem);
             return array(c.ts, elem, r.len);
         },
-        .field => |x| {
-            const v = try autoderef(c, x.value);
-            if (c.ts.tag(v) == .adt) return @import("mod.zig").project(c, e, v, x.name);
-            if (c.ts.tag(v) != .tuple) return error.RecordField;
-
-            const text = c.q.text(x.name);
-            if (text.len > 1 and text[0] == '0') return c.fault(e, .no_field, v, .err);
-            for (text) |d| if (!std.ascii.isDigit(d)) return c.fault(e, .no_field, v, .err);
-            const field = std.fmt.parseInt(u32, text, 10) catch return c.fault(e, .no_field, v, .err);
-            const elems = c.ts.items(c.ts.get(v).tuple.elems);
-            if (field >= elems.len) return c.fault(e, .no_field, v, .err);
-            c.resolution[@backingInt(e)] = .{ .field = field };
-            return elems[field].term();
-        },
+        .field => |x| return operator.field(c, e, x, try c.expr(x.value, null)),
         .index => |x| {
             const v = try autoderef(c, x.value);
             const idx = try c.expr(x.index, null);

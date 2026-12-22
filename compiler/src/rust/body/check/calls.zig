@@ -261,6 +261,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
     var hidden = false;
     var overloaded = false;
+    const start = if (comptime @hasField(@TypeOf(c.*), "changes")) c.changes.items.len else 0;
     var base = initial;
     var array: ?T = null;
     for (0..64) |_| {
@@ -278,7 +279,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
                     continue,
             };
             const cand = try assoc.probe(c, &s, e, x.name, if (step == .const_ptr) target else base, target, &hidden) orelse continue;
-            if (overloaded and (step == .mutable or (step == .value and kind == .ref and kind.ref.mutability == .mut))) return error.MutableTraitAutoderef;
+            if (overloaded and (step == .mutable or (step == .value and kind == .ref and kind.ref.mutability == .mut))) try @import("operator.zig").makeMutable(c, x.receiver, initial, start);
             const m = try assoc.attempt(c, &s, e, target, cand, true, true) orelse return error.MethodProbeChanged;
             if (x.args_generic) |syntax| try assoc.explicit(c, e, cand.item, m.args, syntax);
             switch (step) {
@@ -306,20 +307,9 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
                 base = try c.ts.make(.{ .slice = .{ .elem = a.elem } });
             },
             .adt, .param, .dynamic => {
-                const target = c.q.lang(.deref_target) orelse return error.MissingDerefTarget;
-                const next = try c.table.fresh(.ty, .general);
-                const args = try c.ts.list(&.{.of(.ty, base)});
-                const pred = try c.ts.make(.{ .is_projection = .{ .regions = 0, .def = target, .args = args, .term = .of(.ty, next) } });
-                switch ((try s.prove(pred)).status) {
-                    .yes => {
-                        base = c.table.shallow(next);
-                        try c.adjust(x.receiver, .{ .deref = .not }, base);
-                        overloaded = true;
-                    },
-                    .no => break,
-                    .ambiguous => return error.AmbiguousDerefTarget,
-                    .overflow => return error.MethodDerefDepth,
-                }
+                base = try @import("operator.zig").deref(c, &s, base) orelse break;
+                try c.adjust(x.receiver, .{ .deref = .not }, base);
+                overloaded = true;
             },
             .alias => return error.UnnormalizedReceiver,
             else => break,

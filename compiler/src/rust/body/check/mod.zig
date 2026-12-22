@@ -422,13 +422,13 @@ pub fn fieldType(c: anytype, d: ids.Def, args: T) !T {
     return value;
 }
 
-pub fn project(c: anytype, e: E, v: T, name: ids.Symbol) !T {
+pub fn project(c: anytype, e: E, v: T, name: ids.Symbol) !?T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "name")) return error.RecordField;
     const adt = c.ts.get(v).adt;
     const fs = try fields(c, adt.def);
-    const i = try fieldIndex(c, adt.def, fs, name) orelse return error.PossibleDerefField;
+    const i = try fieldIndex(c, adt.def, fs, name) orelse return null;
     c.resolution[@backingInt(e)] = .{ .field = i };
-    return fieldType(c, fs[i], adt.args);
+    return try fieldType(c, fs[i], adt.args);
 }
 
 fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anyerror!T {
