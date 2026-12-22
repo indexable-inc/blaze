@@ -54,10 +54,10 @@ pub fn path(p: *P, mode: Mode) E!t.Index {
         qself = try types.ty(p);
         if (p.eat(.kw_as)) {
             // `<T as $t>::x` with `$t:ty`: a captured type that is a path is the whole trait.
-            const captured = p.eat(.open_none);
+            const grouped = p.eat(.open_none);
             global = p.eat(.colon_colon);
             try segments(p, .ty);
-            if (captured) _ = try p.expect(.close_none);
+            if (grouped) _ = try p.expect(.close_none);
             trait_len = @intCast(p.mark() - mark);
         }
         _ = try p.expect(.gt);
@@ -72,6 +72,12 @@ pub fn path(p: *P, mode: Mode) E!t.Index {
     } });
 }
 
+/// The `<` of a fragment `$p:path` or `$t:ty`, which starts arguments wherever the fragment is put.
+pub fn captured(p: *P, ahead: u32) bool {
+    const origin = p.tokens.origin orelse return false;
+    return lt(p.peek(ahead)) and origin[p.pos + ahead].arguments;
+}
+
 fn segments(p: *P, mode: Mode) E!void {
     while (true) {
         const name = try segmentName(p);
@@ -79,8 +85,7 @@ fn segments(p: *P, mode: Mode) E!void {
         if (mode != .simple) {
             const fish = p.tag() == .colon_colon and (lt(p.peek(1)) or (mode == .ty and p.peek(1) == .l_paren));
             if (fish) _ = p.bump();
-            const captured = lt(p.tag()) and if (p.tokens.origin) |o| o[p.pos].arguments else false;
-            if (fish or mode == .ty or captured) {
+            if (fish or mode == .ty or captured(p, 0)) {
                 if (lt(p.tag())) args = try angles(p) else if (p.tag() == .l_paren) args = try parens(p);
             }
         }
