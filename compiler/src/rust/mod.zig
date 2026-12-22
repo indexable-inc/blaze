@@ -47,3 +47,7 @@ pub const items = @import("items/mod.zig");
 test {
     _ = items;
 }
+pub const session = @import("session.zig");
+test {
+    _ = session;
+}

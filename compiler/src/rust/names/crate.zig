@@ -75,25 +75,81 @@ pub const Crate = struct {
     traits: Map(Def, []const Def) = .empty,
     foreign: Map(ids.Crate, *const Crate) = .empty,
     matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
-    history: Map(Symbol, List(Change)) = .empty,
+    current: Snapshot = .{},
+    frames: List(Frame) = .empty,
+    sites: List(Snapshot) = .empty,
+    history: Map(Key, List(Change)) = .empty,
     contexts: List(Def) = .empty,
 
+    pub const Snapshot = struct { end: usize = 0, parent: ?usize = null };
+    const Frame = struct { start: usize, caller: Snapshot };
     pub const Arm = struct { def: Def, at: u32 };
-    const Change = struct { pos: usize, def: ?Def };
-    pub fn mark(c: *Crate, name: Symbol, d: ?Def) !void {
-        const e = try c.history.getOrPut(c.a, name);
+    const Change = struct { revision: usize, def: ?Def };
+    fn borrow(c: *Crate, other: *const Crate) !void {
+        if (other.symbols != c.symbols or other.options.id == c.options.id) return error.InvalidDependency;
+        if (c.foreign.get(other.options.id)) |prev| {
+            if (prev != other) return error.InvalidDependency;
+            return;
+        }
+        try c.foreign.put(c.a, other.options.id, other);
+        var it = other.foreign.iterator();
+        while (it.next()) |e| try c.foreign.put(c.a, e.key_ptr.*, e.value_ptr.*);
+        try c.table.borrow(&other.table);
+    }
+
+    pub fn externalCrate(c: *Crate, name: Symbol) !?Def {
+        if (name == c.table.self_kw) return c.table.root;
+        if (c.table.externs.get(name)) |root| return root;
+        for (c.options.libraries) |lib| {
+            if (lib.row(lib.table.root).name != name) continue;
+            try c.borrow(lib);
+            return lib.table.root;
+        }
+        return null;
+    }
+
+    pub fn mark(c: *Crate, boundary: Def, name: Symbol, d: ?Def) !void {
+        const e = try c.history.getOrPut(c.a, .{ .owner = boundary, .name = name });
         if (!e.found_existing) e.value_ptr.* = .empty;
-        try e.value_ptr.append(c.a, .{ .pos = c.rows.len, .def = d });
+        c.current.end += 1;
+        try e.value_ptr.append(c.a, .{ .revision = c.current.end, .def = d });
     }
     pub fn textual(c: *const Crate, owner: Def, name: Symbol) ?Def {
-        const events = (c.history.get(name) orelse return null).items;
-        var lo: usize = 0;
-        var hi = events.len;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            if (events[mid].pos <= owner.index) lo = mid + 1 else hi = mid;
+        var pos = owner;
+        var scope_id = c.scope(owner);
+        while (scope_id != c.table.root) {
+            if (c.row(scope_id).name == .empty) {
+                if (c.previous(scope_id, pos, name)) |d| return d;
+                pos = c.row(scope_id).parent;
+            }
+            scope_id = c.scope(c.row(scope_id).parent);
         }
-        return if (lo == 0) null else events[lo - 1].def;
+        return c.previous(.none, pos, name);
+    }
+    fn previous(c: *const Crate, boundary: Def, pos: Def, name: Symbol) ?Def {
+        return c.atSite(boundary, name, c.sites.items[pos.index]);
+    }
+    pub fn reopen(c: *Crate, caller: Snapshot) !void {
+        const frame = c.frames.items.len;
+        try c.frames.append(c.a, .{ .start = c.current.end, .caller = caller });
+        c.current.parent = frame;
+    }
+    pub fn atSite(c: *const Crate, boundary: Def, name: Symbol, site: Snapshot) ?Def {
+        const events = (c.history.get(.{ .owner = boundary, .name = name }) orelse return null).items;
+        var cursor = site;
+        while (true) {
+            var lo: usize = 0;
+            var hi = events.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (events[mid].revision <= cursor.end) lo = mid + 1 else hi = mid;
+            }
+            if (lo == 0) return null;
+            const latest = events[lo - 1];
+            const frame = c.frames.items[cursor.parent orelse return latest.def];
+            if (latest.revision > frame.start) return latest.def;
+            cursor = frame.caller;
+        }
     }
     pub fn home(c: *const Crate, d: Def) *const Crate {
         return if (d.owner() == c.options.id) c else c.foreign.get(d.owner()).?;
@@ -176,16 +232,25 @@ pub const Crate = struct {
     }
     pub fn candidate(c: *const Crate, owner: Def, name: Symbol, ns: defs.Namespace) ?defs.Res {
         var d = owner;
+        // A body can still name its generics. An item declared inside it cannot.
+        while (c.row(d).kind == .module and c.row(d).name == .empty and d != c.table.root) {
+            if (c.table.blockBinding(d, ns, name)) return if (c.table.resolve(d, ns, &.{name}, false)) |r| r.res else null;
+            d = c.row(d).parent;
+        }
         while (c.row(d).kind != .module) : (d = c.row(d).parent) {
             if (c.params.get(.{ .owner = d, .name = name })) |param| {
                 if ((c.row(param).kind == .param_const) == (ns == .values)) return .{ .def = param };
             }
-            if ((c.row(d).kind == .trait or c.row(d).kind == .impl) and std.mem.eql(u8, c.text(name), "Self"))
+            if (std.mem.eql(u8, c.text(name), "Self") and switch (c.row(d).kind) {
+                .trait, .impl, .struct_, .union_, .enum_ => true,
+                else => false,
+            })
                 return if (ns == .values) .{ .self_constructor = d } else .{ .self_type = d };
         }
         if (c.table.resolve(d, ns, &.{name}, false)) |r| return r.res;
         if (ns == .types and !std.mem.eql(u8, c.text(name), "never")) {
             if (std.meta.stringToEnum(@import("../types/ty.zig").Prim, c.text(name))) |prim| return .{ .prim = prim };
+            if (c.metadata.items[0].arbitrary_ints) return defs.integerName(c.text(name));
         }
         return null;
     }
@@ -203,8 +268,7 @@ pub const Crate = struct {
         const seg = c.segments(p, if (q.segments.len <= small.len) &small else try c.a.alloc(Symbol, q.segments.len));
         if (seg.len == 0) return .{ .res = .err };
         if (q.qself != .none and q.trait_len == 0) {
-            try c.fault(p, .gap, "qualified path without trait");
-            return .{ .res = .err };
+            return .{ .res = .{ .qualified = .{ .buffer = p.buffer, .node = q.qself } }, .unresolved = q.segments.len };
         }
         const global = q.global == .yes;
         var scope_id = c.scope(owner);
@@ -216,12 +280,22 @@ pub const Crate = struct {
             const d = c.contexts.items[@backingInt(ctx) - 1];
             const h = c.home(d);
             const at = h.row(d).place;
-            if (h.ast(at.buffer).tag(at.node) == .item_macro) scope_id = h.scope(d);
+            if (h.ast(at.buffer).tag(at.node) == .item_macro) {
+                // Local declarations emitted in this expansion precede its definition site.
+                const block = c.row(scope_id);
+                const place = block.place;
+                const origin = c.ast(place.buffer).token(place.node);
+                if (!global and block.name == .empty and c.view(place.buffer).tokens.context(@backingInt(origin)) == ctx and c.table.blockBinding(scope_id, if (seg.len > 1) .types else ns, seg[0])) {
+                    if (c.table.resolve(scope_id, ns, seg, false)) |result| return result;
+                }
+                if (first) |local| return .{ .res = local };
+                scope_id = h.scope(d);
+            }
         }
         if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len and v.tokens.tags[@backingInt(tok)] == .kw_crate) {
             const root = c.home(c.contexts.items[@backingInt(ctx) - 1]).table.root;
             if (seg.len == 1) return .{ .res = .{ .def = root } };
-            if (c.table.resolve(root, ns, seg[1..], false)) |r| return r;
+            if (c.table.fromRoot(scope_id, root, ns, seg)) |r| return r;
             try c.fault(p, .unresolved_path, c.text(seg[1]));
             return .{ .res = .err };
         }
@@ -231,12 +305,17 @@ pub const Crate = struct {
             }
         }
         if (c.table.resolve(scope_id, ns, seg, global)) |r| return r;
-        try c.fault(p, c.table.problem(scope_id, ns, seg, global) orelse .unresolved_path, c.text(seg[0]));
+        const problem = c.table.problem(scope_id, ns, seg, global);
+        if (problem == null and !global and seg.len > 1 and ns != .macros) {
+            if (std.meta.stringToEnum(@import("../types/ty.zig").Prim, c.text(seg[0]))) |prim| if (prim != .never) return .{ .res = .{ .prim = prim }, .unresolved = @intCast(seg.len - 1) };
+        }
+        try c.fault(p, problem orelse .unresolved_path, c.text(seg[0]));
         return .{ .res = .err };
     }
     pub fn add(c: *Crate, r: defs.Row, m: attrs_mod.Attrs) !Def {
         const d = try Def.init(c.options.id, @intCast(c.rows.len));
         try c.rows.append(c.a, r);
+        try c.sites.append(c.a, c.current);
         try c.metadata.append(c.a, m);
         if (m.lang) |s| try c.langs.append(c.a, .{ .name = s, .def = d });
         if (m.diagnostic) |s| try c.diagnostics.append(c.a, .{ .name = s, .def = d });
@@ -247,7 +326,30 @@ pub const Crate = struct {
         var tokens = v;
         tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
         const parser = @import("../syntax/parse.zig");
-        const parsed = if (kind == .file or kind == .items or kind == .impl_items or kind == .trait_items or kind == .foreign_items) try parser.parseFull(c.a, &tokens.tokens) else try parser.parse(c.a, &tokens.tokens, kind, 0);
+        var parsed = if (kind == .file or kind == .items or kind == .impl_items or kind == .trait_items or kind == .foreign_items) try parser.parseFull(c.a, &tokens.tokens) else try parser.parse(c.a, &tokens.tokens, kind, 0);
+        // Fragment parsing leaves nested functions as outlines. Complete their
+        // bodies in the same tree so every place keeps its buffer and index.
+        if (kind == .stmts or kind == .whole_expr or kind == .whole_ty or kind == .whole_pat) {
+            for (0..parsed.tree.rows.len) |i| {
+                const n: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
+                if (parsed.tree.tag(n) != .lazy_body) continue;
+                const range = parsed.tree.as(.lazy_body, n).body;
+                var state: parser.Parser = .{ .a = c.a, .tokens = &tokens.tokens, .tree = parsed.tree, .pos = @backingInt(range.start), .current = .l_brace, .full = true };
+                defer state.scratch.deinit(c.a);
+                const body = @import("../syntax/stmts.zig").block(&state, .plain, .none) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Syntax => {
+                        try state.tree.errors.append(c.a, .{ .token = state.at(), .message = state.message });
+                        parsed.tree = state.tree;
+                        continue;
+                    },
+                };
+                if (state.pos != @backingInt(range.end)) return error.InvalidBodyRange;
+                state.tree.rows.set(i, state.tree.rows.get(@backingInt(body)));
+                state.tree.rows.len -= 1;
+                parsed.tree = state.tree;
+            }
+        }
         const p: Place = .{ .buffer = tokens.buffer, .node = parsed.node };
         try c.buffers.append(c.a, .{ .tokens = tokens.tokens, .tree = parsed.tree, .from = from });
         try c.data.append(c.a, .{ .tokens = tokens, .src = src });
@@ -257,13 +359,14 @@ pub const Crate = struct {
         return p;
     }
     fn finish(c: *Crate) !void {
+        // Blocks add definitions and imports while their bodies are walked.
+        var next: usize = 0;
+        while (next < c.rows.len) : (next += 1) {
+            try @import("late.zig").resolve(c.a, c, try Def.init(c.options.id, @intCast(next)));
+        }
         try c.table.finish();
         for (c.table.uses.items) |u| try c.record(u.use.place, c.table.imported(u.use.place).?);
         try c.issues.appendSlice(c.a, c.table.faults.items);
-        // A block can declare foreign items. Freeze the child ranges only
-        // once their signatures have joined the same queue.
-        var next: usize = 0;
-        while (next < c.rows.len) : (next += 1) try @import("late.zig").resolve(c.a, c, try Def.init(c.options.id, @intCast(next)));
         c.ranges = try c.a.alloc(Slice, c.rows.len);
         @memset(c.ranges, .{});
         c.edges = try c.a.alloc(Def, c.rows.len - 1);
@@ -282,11 +385,25 @@ pub const Crate = struct {
                     const res = c.table.resolve(d, .types, &.{key.name}, false) orelse continue;
                     if (res.res == .def and c.row(res.res.def).kind == .trait) try traits_list.append(c.a, res.res.def);
                 }
-                if (c.table.prelude) |prelude| for (c.table.names(prelude)) |key| {
-                    if (key.ns != .types) continue;
-                    const res = c.lookup(prelude, .types, key.name) orelse continue;
-                    if (c.row(res.def).kind == .trait and std.mem.indexOfScalar(Def, traits_list.items, res.def) == null) try traits_list.append(c.a, res.def);
-                };
+                if (i != 0 and c.rows.items(.name)[i] == .empty) {
+                    const inherited = c.traits.get(c.scope(parents[i])).?;
+                    if (traits_list.items.len == 0) {
+                        try c.traits.put(c.a, d, inherited);
+                        continue;
+                    }
+                    var seen: Map(Def, void) = .empty;
+                    defer seen.deinit(c.a);
+                    for (traits_list.items) |item| try seen.put(c.a, item, {});
+                    for (inherited) |item| if (!seen.contains(item)) {
+                        try traits_list.append(c.a, item);
+                    };
+                } else if (c.table.prelude) |prelude| {
+                    for (c.table.names(prelude)) |key| {
+                        if (key.ns != .types) continue;
+                        const res = c.lookup(prelude, .types, key.name) orelse continue;
+                        if (res == .def and c.row(res.def).kind == .trait and std.mem.indexOfScalar(Def, traits_list.items, res.def) == null) try traits_list.append(c.a, res.def);
+                    }
+                }
                 try c.traits.put(c.a, d, traits_list.items);
             }
         }
@@ -305,11 +422,7 @@ pub fn build(a: A, o: Options) !Crate {
     c.table.prelude = o.prelude;
     for (o.deps) |dep| {
         const other = dep.crate;
-        if (other.symbols != o.symbols or other.options.id == o.id) return error.InvalidDependency;
-        try c.foreign.put(a, other.options.id, other);
-        var it = other.foreign.iterator();
-        while (it.next()) |e| try c.foreign.put(a, e.key_ptr.*, e.value_ptr.*);
-        try c.table.borrow(&other.table);
+        try c.borrow(other);
         try c.table.external(try c.intern(dep.name), other.table.root);
     }
     for (o.outputs) |out| try c.provided.put(a, out.call, out.tokens);
@@ -324,16 +437,16 @@ pub fn build(a: A, o: Options) !Crate {
         if (!flags.no_core and !flags.no_implicit_prelude) for (o.libraries) |lib| {
             const meta = lib.metadata.items[0];
             if (flags.no_std and !meta.no_core) continue;
-            if (lib.symbols != o.symbols or lib.options.id == o.id) return error.InvalidDependency;
-            try c.foreign.put(a, lib.options.id, lib);
-            var it = lib.foreign.iterator();
-            while (it.next()) |e| try c.foreign.put(a, e.key_ptr.*, e.value_ptr.*);
-            try c.table.borrow(&lib.table);
-            if (meta.no_core or lib.table.prelude != null) try c.table.external(lib.row(lib.table.root).name, lib.table.root);
-            if (lib.table.prelude) |prelude| {
-                const parent = lib.row(prelude).parent;
+            // Only an explicit prelude import designates a provider.
+            const prelude_def = lib.table.prelude orelse continue;
+            if (prelude_def.owner() != lib.options.id) continue;
+            try c.borrow(lib);
+            try c.table.external(lib.row(lib.table.root).name, lib.table.root);
+            {
+                const parent = lib.row(prelude_def).parent;
                 const edition = try c.intern(try std.mem.concat(a, u8, &.{ "rust_", o.edition.name() }));
                 if (lib.lookup(parent, .types, edition)) |r| {
+                    if (r != .def) return error.InvalidPrelude;
                     c.table.prelude = r.def;
                     c.table.macro_prelude = lib.table.root;
                 } else try c.fault(p, .gap, "edition prelude");
@@ -348,7 +461,7 @@ pub fn build(a: A, o: Options) !Crate {
 test "rust.names crate resolves an expanded item in a signature and a parameter in a body" {
     const fixture = struct {
         fn read(_: A, _: Str) anyerror!Str {
-            return "macro_rules! make { ($x:ident) => {pub struct $x;} } make!(A); fn f(x:A){x}";
+            return "macro_rules! make { ($x:ident) => {pub struct $x;} } make!(A); fn f(x:A){let _ = <A>::member; x}";
         }
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -361,7 +474,7 @@ test "rust.names crate resolves an expanded item in a signature and a parameter 
     try std.testing.expectEqual(0, c.faults().len);
     try std.testing.expectEqual(2, c.sources().len);
     try std.testing.expectEqual(3, c.children(c.table.root).len);
-    try std.testing.expectEqual(3, c.resolved);
+    try std.testing.expectEqual(5, c.resolved);
     const s = try c.intern("A");
     try std.testing.expectEqual(defs.Kind.struct_, c.row(c.lookup(c.table.root, .types, s).?.def).kind);
     try std.testing.expectEqual(defs.Kind.constructor, c.row(c.lookup(c.table.root, .values, s).?.def).kind);
@@ -373,10 +486,11 @@ test "rust.names prelude, module attributes, opaque expressions and exported con
             if (std.mem.eql(u8, file, "src/lib.rs")) return
             \\#[cfg_attr(enabled,path="other.rs")] mod nested;
             \\#[prelude_import] use crate::nested::*;
-            \\#[cfg(disabled)] mod absent;
+            \\#[cfg(disabled)] mod absent; mod off;
             \\macro_rules! pick { ($x:expr) => { $x } }
             \\mod user { pub fn pass(x:Arg)->Arg { pick!(x) } }
             ;
+            if (std.mem.eql(u8, file, "src/off.rs")) return "#![cfg(disabled)] mod missing;";
             if (std.mem.eql(u8, file, "src/other.rs")) return
             \\macro_rules! make { ($v:vis,$name:ident) => { $v struct $name; } }
             \\make!(pub,Arg);
@@ -392,7 +506,8 @@ test "rust.names prelude, module attributes, opaque expressions and exported con
     const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024, .cfg = .{ .flags = &.{"enabled"} } });
     for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
-    try std.testing.expectEqual(4, c.sources().len);
+    try std.testing.expectEqual(5, c.sources().len);
+    try std.testing.expect(c.lookup(c.table.root, .types, try c.intern("off")) == null);
     try std.testing.expectEqual(c.total, c.resolved);
     try std.testing.expect(c.lookup(c.table.prelude.?, .values, try c.intern("Arg")) != null);
 }
@@ -427,4 +542,32 @@ test "rust.names builtin dispatch uses declared keys and ignores local shadows" 
         }
     }
     try std.testing.expect(seen);
+}
+
+test "rust.names explicit sysroot externs and hygienic macro roots preserve visibility" {
+    const fixture = struct {
+        fn read(_: A, file: Str) !Str {
+            if (std.mem.eql(u8, file, "provider")) return
+            \\#[macro_export] macro_rules! leaf { () => { 1 } }
+            \\#[macro_export] macro_rules! outer { () => { $crate::leaf!() } }
+            ;
+            return
+            \\extern crate provider as lib;
+            \\mod inner {
+            \\    fn local() {}
+            \\    macro_rules! call { ($($_:tt)*) => { fn inside() { $crate::inner::local() } inside(); } }
+            \\    fn check() { call!(1, 2); crate::lib::outer!(); }
+            \\}
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(Symbols);
+    try syms.init(a);
+    const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "provider", .file = "provider", .read = fixture.read, .edition = .rust2021 });
+    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = "client", .read = fixture.read, .edition = .rust2021, .libraries = &.{&lib} });
+    try std.testing.expectEqual(0, c.faults().len);
+    try std.testing.expectEqual(4, c.sources().len);
 }
