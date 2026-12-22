@@ -40,7 +40,8 @@ fn settle(w: *Walk) anyerror!void {
         const n = w.pending.items.len;
         for (0..n) |i| {
             const call = w.pending.items[i] orelse continue;
-            const res = c.table.resolve(call.ctx.scope, .macros, call.segments, call.global) orelse continue;
+            const x = c.ast(call.place.buffer).as(.item_macro_call, call.place.node);
+            const res = macroPath(c, call.ctx.scope, call.place, x.path, call.segments, call.global) orelse continue;
             if (res.unresolved != 0) continue;
             w.pending.items[i] = null;
             try w.expand(call, res.res.def);
@@ -219,7 +220,7 @@ const Walk = struct {
                 try w.useTree(ctx.scope, at, vis, &.{}, false, 0);
             },
             .item_extern_crate => |x| {
-                const target = if (name == c.table.self_kw) c.table.root else c.table.externs.get(name) orelse return c.fault(p, .unresolved_import, c.text(name));
+                const target = try c.externalCrate(name) orelse return c.fault(p, .unresolved_import, c.text(name));
                 const alias = if (x.rename.unwrap()) |tok| c.symbol(p, tok) else name;
                 try c.table.define(scope, .types, alias, target, vis);
                 if (scope == c.table.root and alias != c.table.underscore) try c.table.external(alias, target);
@@ -366,6 +367,20 @@ fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import(".
     return error.NoRuleMatched;
 }
 
+fn macroPath(c: *Crate, scope: Def, p: Place, n: tree.Index, seg: []const Symbol, global: bool) ?defs.Partial {
+    const t = c.ast(p.buffer);
+    const tok = t.token(t.list(t.as(.path, n).segments)[0]);
+    const ctx = c.view(p.buffer).tokens.context(@backingInt(tok));
+    if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len) {
+        const d = c.contexts.items[@backingInt(ctx) - 1];
+        const h = c.home(d);
+        if (seg[0] == c.table.crate_kw) return c.table.fromRoot(scope, h.table.root, .macros, seg);
+        const at = h.row(d).place;
+        if (h.ast(at.buffer).tag(at.node) == .item_macro) return h.table.resolve(h.scope(d), .macros, seg, global);
+    }
+    return c.table.resolve(scope, .macros, seg, global);
+}
+
 pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) !void {
     const t = c.ast(p.buffer);
     const path = Place{ .buffer = p.buffer, .node = n };
@@ -376,7 +391,7 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
     const tokens = c.proc(p) orelse blk: {
         var target: ?Def = if (seg.len == 1 and q.global == .no) local orelse c.textual(owner, seg[0]) else null;
         if (target == null) {
-            if (c.table.resolve(c.scope(owner), .macros, seg, q.global == .yes)) |r| {
+            if (macroPath(c, c.scope(owner), p, n, seg, q.global == .yes)) |r| {
                 if (r.unresolved == 0) target = r.res.def;
             }
         }

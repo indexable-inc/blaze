@@ -79,6 +79,29 @@ pub const Crate = struct {
 
     pub const Arm = struct { def: Def, at: u32 };
     const Change = struct { pos: usize, def: ?Def };
+    fn borrow(c: *Crate, other: *const Crate) !void {
+        if (other.symbols != c.symbols or other.options.id == c.options.id) return error.InvalidDependency;
+        if (c.foreign.get(other.options.id)) |prev| {
+            if (prev != other) return error.InvalidDependency;
+            return;
+        }
+        try c.foreign.put(c.a, other.options.id, other);
+        var it = other.foreign.iterator();
+        while (it.next()) |e| try c.foreign.put(c.a, e.key_ptr.*, e.value_ptr.*);
+        try c.table.borrow(&other.table);
+    }
+
+    pub fn externalCrate(c: *Crate, name: Symbol) !?Def {
+        if (name == c.table.self_kw) return c.table.root;
+        if (c.table.externs.get(name)) |root| return root;
+        for (c.options.libraries) |lib| {
+            if (lib.row(lib.table.root).name != name) continue;
+            try c.borrow(lib);
+            return lib.table.root;
+        }
+        return null;
+    }
+
     pub fn mark(c: *Crate, boundary: Def, name: Symbol, d: ?Def) !void {
         const e = try c.history.getOrPut(c.a, .{ .owner = boundary, .name = name });
         if (!e.found_existing) e.value_ptr.* = .empty;
@@ -236,7 +259,7 @@ pub const Crate = struct {
         if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len and v.tokens.tags[@backingInt(tok)] == .kw_crate) {
             const root = c.home(c.contexts.items[@backingInt(ctx) - 1]).table.root;
             if (seg.len == 1) return .{ .res = .{ .def = root } };
-            if (c.table.resolve(root, ns, seg[1..], false)) |r| return r;
+            if (c.table.fromRoot(scope_id, root, ns, seg)) |r| return r;
             try c.fault(p, .unresolved_path, c.text(seg[1]));
             return .{ .res = .err };
         }
@@ -333,11 +356,7 @@ pub fn build(a: A, o: Options) !Crate {
     c.table.prelude = o.prelude;
     for (o.deps) |dep| {
         const other = dep.crate;
-        if (other.symbols != o.symbols or other.options.id == o.id) return error.InvalidDependency;
-        try c.foreign.put(a, other.options.id, other);
-        var it = other.foreign.iterator();
-        while (it.next()) |e| try c.foreign.put(a, e.key_ptr.*, e.value_ptr.*);
-        try c.table.borrow(&other.table);
+        try c.borrow(other);
         try c.table.external(try c.intern(dep.name), other.table.root);
     }
     for (o.outputs) |out| try c.provided.put(a, out.call, out.tokens);
@@ -352,14 +371,13 @@ pub fn build(a: A, o: Options) !Crate {
         if (!flags.no_core and !flags.no_implicit_prelude) for (o.libraries) |lib| {
             const meta = lib.metadata.items[0];
             if (flags.no_std and !meta.no_core) continue;
-            if (lib.symbols != o.symbols or lib.options.id == o.id) return error.InvalidDependency;
-            try c.foreign.put(a, lib.options.id, lib);
-            var it = lib.foreign.iterator();
-            while (it.next()) |e| try c.foreign.put(a, e.key_ptr.*, e.value_ptr.*);
-            try c.table.borrow(&lib.table);
-            if (meta.no_core or lib.table.prelude != null) try c.table.external(lib.row(lib.table.root).name, lib.table.root);
-            if (lib.table.prelude) |prelude| {
-                const parent = lib.row(prelude).parent;
+            // Only an explicit prelude import designates a provider.
+            const prelude_def = lib.table.prelude orelse continue;
+            if (prelude_def.owner() != lib.options.id) continue;
+            try c.borrow(lib);
+            try c.table.external(lib.row(lib.table.root).name, lib.table.root);
+            {
+                const parent = lib.row(prelude_def).parent;
                 const edition = try c.intern(try std.mem.concat(a, u8, &.{ "rust_", o.edition.name() }));
                 if (lib.lookup(parent, .types, edition)) |r| {
                     c.table.prelude = r.def;
@@ -489,4 +507,32 @@ test "rust.names block items hoist, preserve generic and module scope and stay p
     const outer = c.table.resolve(c.table.root, .types, &.{try c.intern("outer")}, false).?.res.def;
     try std.testing.expect(c.table.resolve(outer, .types, &.{try c.intern("Local")}, false) == null);
     try std.testing.expectEqual(3, c.sources().len);
+}
+
+test "rust.names explicit sysroot externs and hygienic macro roots preserve visibility" {
+    const fixture = struct {
+        fn read(_: A, file: Str) !Str {
+            if (std.mem.eql(u8, file, "provider")) return
+            \\#[macro_export] macro_rules! leaf { () => { 1 } }
+            \\#[macro_export] macro_rules! outer { () => { $crate::leaf!() } }
+            ;
+            return
+            \\extern crate provider as lib;
+            \\mod inner {
+            \\    fn local() {}
+            \\    macro_rules! call { () => { $crate::inner::local() } }
+            \\    fn check() { call!(); crate::lib::outer!(); }
+            \\}
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(Symbols);
+    try syms.init(a);
+    const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "provider", .file = "provider", .read = fixture.read, .edition = .rust2021 });
+    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = "client", .read = fixture.read, .edition = .rust2021, .libraries = &.{&lib} });
+    try std.testing.expectEqual(0, c.faults().len);
+    try std.testing.expectEqual(4, c.sources().len);
 }

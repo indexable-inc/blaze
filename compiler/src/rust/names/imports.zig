@@ -59,6 +59,7 @@ const Pending = struct {
 };
 const Event = union(enum) { check: u32, change: Key };
 const Search = struct {
+    anchor: ?Def = null,
     scope: Def,
     path: []const Symbol,
     global: bool,
@@ -290,7 +291,7 @@ pub const Table = struct {
         var scope = q.scope;
         var lexical = !q.global;
         if (first == t.crate_kw) {
-            scope = t.root;
+            scope = q.anchor orelse t.root;
             lexical = false;
             i = 1;
         } else if (first == t.self_kw or first == t.super_kw) {
@@ -346,6 +347,12 @@ pub const Table = struct {
 
     fn query(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, global: bool) Answer {
         return t.search(.{ .scope = scope, .ns = ns, .path = path, .global = global }) catch unreachable; // No subscriptions, no allocations.
+    }
+
+    // A hygienic crate prefix changes the search root, not the caller's visibility.
+    pub fn fromRoot(t: *const Table, scope: Def, root: Def, ns: Ns, path: []const Symbol) ?defs.Partial {
+        const a = t.search(.{ .scope = scope, .anchor = root, .ns = ns, .path = path, .global = false }) catch unreachable;
+        return .{ .res = .{ .def = (a.binding orelse return null).def }, .unresolved = a.rest };
     }
 
     pub fn resolve(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, global: bool) ?defs.Partial {
