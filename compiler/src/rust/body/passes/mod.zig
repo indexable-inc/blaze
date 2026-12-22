@@ -4,10 +4,10 @@ const std = @import("std");
 const hir = @import("../hir.zig");
 const typed = @import("../typed.zig");
 const ty = @import("../../types/ty.zig");
-const query = @import("../../items/query.zig");
+const query = @import("../../types/query.zig");
 const ids = @import("../../ids.zig");
 pub const patterns = @import("patterns.zig");
-const hazard = @import("../../ext/safe/hazard.zig");
+const hazard = @import("../../syntax/hazard.zig");
 const A = std.mem.Allocator;
 const Fault = typed.Fault;
 
@@ -341,7 +341,7 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
         if (try safety(a, ts, q, b, t, around)) |inside| return inside;
     }
     if (comptime @hasField(std.meta.Child(@TypeOf(c)), "edition")) {
-        if (c.edition == .blaze) if (try @import("../../ext/safe/arms.zig").check(ts, q, b, t)) |fault| return fault;
+        if (c.edition == .blaze) if (try @import("arms.zig").check(ts, q, b, t)) |fault| return fault;
     }
     const const_body = if (sig) |s| s.constness == .const_ else owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
     // The attribute marks a body the const evaluator replaces.

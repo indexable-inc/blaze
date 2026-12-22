@@ -1,7 +1,7 @@
 test {
     _ = @import("../scratch.zig");
     _ = @import("tt.zig");
-    _ = @import("../ext/types/integers.zig");
+    _ = @import("../body/check/integers.zig");
     _ = @import("../ext/types/witness.zig");
     _ = @import("imports.zig");
     _ = @import("modules.zig");

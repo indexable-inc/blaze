@@ -5,7 +5,7 @@ const hir = @import("../hir.zig");
 const typed = @import("../typed.zig");
 const ids = @import("../../ids.zig");
 const ty = @import("../../types/ty.zig");
-const query = @import("../../items/query.zig");
+const query = @import("../../types/query.zig");
 const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const solver = @import("../../types/solve/root.zig");
@@ -506,7 +506,7 @@ fn unsized(c: anytype, t: T) !bool {
 }
 
 pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) anyerror!T {
-    const omitted = @import("../../ext/safe/expected.zig").omitted(c.b, x.callee);
+    const omitted = @import("expected.zig").omitted(c.b, x.callee);
     var callee = if (omitted) try c.hinted(x.callee, expected) else try c.expr(x.callee, null);
     const mark = c.table.owed.items.len;
     defer place(c, mark, e);
@@ -928,7 +928,7 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
 
 test "rust.body inferred receivers and operands wait for the goals that decide them" {
     const t = std.testing;
-    const check = @import("../../types/solve/source_test.zig").check;
+    const check = @import("../../tests/solve.zig").check;
     const defs =
         \\ #[lang="sized"] trait S{} #[lang="deref"] trait D{#[lang="deref_target"] type T;} trait R<T:?S>{fn r(&self)->&T;}
         \\struct L{a:u8} impl L{fn n(&self)->u8{0}} struct M;
