@@ -15,6 +15,7 @@ const native_tool = @import("native_tool.zig");
 const cache = @import("cache.zig");
 const probes = @import("probes.zig");
 const libraries = @import("libraries.zig");
+const apple_sdk = @import("apple_sdk.zig");
 const Env = @import("../package/model.zig").Env;
 const S = []const u8;
 const A = std.mem.Allocator;
@@ -63,6 +64,8 @@ pub const Broker = struct {
     said: S = "",
     /// What the script asked `rustc`, each once. Read it after `finish`.
     asked: std.ArrayList(probes.Asked) = .empty,
+    /// Says which compiles read the Apple SDK. Made for the first one.
+    finder: ?apple_sdk.Finder = null,
     /// The system libraries that it wanted and that are not here, each once. Read it after `finish`.
     missing: std.ArrayList(S) = .empty,
     /// One for a request, one for what outlives it. The runner's own allocator belongs to another thread.
@@ -181,7 +184,11 @@ pub const Broker = struct {
             why.* = link;
             return error.UnsupportedHostFile;
         };
-        const ran = try b.run(a, request.cwd, command);
+        const sdk = try b.apple(a, request.cwd, command, why);
+        const ran = if (sdk) |one|
+            try b.run(a, request.cwd, try std.mem.concat(a, S, &.{ command, &try one.flags(a) }), &.{one.dir})
+        else
+            try b.run(a, request.cwd, command, &.{});
         host.Runner.ended(ran.term) catch |err| {
             why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ request.program, try host.Limits.tool.met(a, ran.term) orelse ran.stderr });
             if (err != error.HostGuestFailed) return err;
@@ -197,6 +204,25 @@ pub const Broker = struct {
         try b.write(a, name, ".out", ran.stdout);
         try b.write(a, name, ".err", ran.stderr);
         return if (ran.term.exited == 0) "0" else "1";
+    }
+
+    /// The SDK, if `command` compiles for macOS and names a header that only the SDK has. The script's record then
+    /// holds which one it was. The script itself never reads it.
+    fn apple(b: *Broker, a: A, cwd: S, command: []const S, why: *S) !?apple_sdk.Sdk {
+        if (command.len < 4 or !std.mem.eql(u8, command[1], "-target") or std.mem.find(u8, command[2], "-macos") == null) return null;
+        const keep = b.kept.allocator();
+        if (b.finder == null) b.finder = .{ .a = keep, .io = b.io, .zig = try join(keep, &.{ b.o.tools.zig, "lib" }), .fixed = try std.mem.concat(keep, S, &.{ &.{b.o.source}, b.o.reads }), .out = b.o.out };
+        const finder = &b.finder.?;
+        const header = try finder.need(a, cwd, command[3..]) orelse return null;
+        const asked = apple_sdk.asked(finder.sdk);
+        for (b.asked.items) |old| {
+            if (std.meta.eql(old, asked)) break;
+        } else {
+            try b.asked.append(keep, asked);
+            if (b.o.probes) |records| if (finder.sdk) |sdk| try records.named(a, asked, sdk.version, sdk.build);
+        }
+        why.* = header;
+        return finder.sdk orelse error.MissingAppleSdk;
     }
 
     fn probed(b: *Broker, a: A, name: S, r: native_tool.Request, why: *S) !S {
@@ -237,13 +263,15 @@ pub const Broker = struct {
         return "1";
     }
 
-    pub fn run(b: *Broker, a: A, cwd: S, command: []const S) !std.process.RunResult {
+    /// `more`: what only this command reads.
+    pub fn run(b: *Broker, a: A, cwd: S, command: []const S, more: []const S) !std.process.RunResult {
         const zig = try join(a, &.{ b.o.tools.zig, "zig" });
         const lib = try join(a, &.{ b.o.tools.zig, "lib" });
         const store = try join(a, &.{ b.dir, "cache" });
         var args: std.ArrayList(S) = .empty;
         try args.appendSlice(a, &.{ b.o.worker, try host.Limits.tool.text(a), zig, b.o.source, b.o.out, "+tool", store, cwd, lib });
         try args.appendSlice(a, b.o.reads);
+        try args.appendSlice(a, more);
         for ([_]S{ "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR", "TMPDIR", "ZIG_LIB_DIR" }, [_]S{ store, store, store, lib }) |name, value| {
             try args.append(a, try std.mem.concat(a, u8, &.{ name, "=", value }));
         }
@@ -340,6 +368,38 @@ test "rust.host a confined script compiles C, twice with the same bytes" {
     try testing.expect(try it.next(testing.io) == null);
 }
 
+test "rust.host only the C compiler reads the Apple SDK, and nothing beside it" {
+    var f: Fixture = undefined;
+    try f.init("");
+    defer f.arena.deinit();
+    const a = f.arena.allocator();
+    const sdk = try apple_sdk.installed(a, testing.io) orelse return error.SkipZigTest;
+    _ = try f.script("flags");
+    try testing.expect(!apple_sdk.among(f.runner.asked));
+    _, const compiled = f.script("sdk") catch |err| {
+        std.debug.print("{s}\n", .{f.runner.diagnostic});
+        return err;
+    };
+    try testing.expectEqualStrings("cc=0\n", compiled.stdout);
+    try testing.expectEqualDeep(&[_]probes.Asked{apple_sdk.asked(sdk)}, f.runner.asked);
+    const settings = try join(a, &.{ sdk.dir, "SDKSettings.json" });
+
+    const beside = try join(a, &.{ std.fs.path.dirname(std.fs.path.dirname(sdk.dir).?).?, "usr/bin/clang" });
+    try Dir.cwd().access(testing.io, beside, .{});
+    f.secret = settings;
+    try testing.expectEqualStrings("read 1\n", (try f.script("read"))[1].stdout);
+    var h: Fixture = undefined;
+    try h.init("hostile");
+    defer h.arena.deinit();
+    const src = try join(a, &.{ f.root, "csrc" });
+    var b = try Broker.init(a, testing.io, .{ .worker = f.runner.worker, .tools = h.runner.program.?.tools.?, .source = src, .out = try f.out("sdk"), .reads = &.{}, .probes = null, .env = &.{ .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" } } });
+    defer b.deinit();
+    for ([_]struct { S, S, S }{ .{ "read", settings, "0" }, .{ "read", beside, "1" }, .{ "exec", beside, "1" }, .{ "write", settings, "1" } }) |case| {
+        const ran = try b.run(a, src, &.{ case[0], case[1] }, &.{sdk.dir});
+        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} {s}\n", .{ case[0], case[2] }), ran.stdout);
+    }
+}
+
 test "rust.host a supervisor that is stopped stops its script" {
     // A process has no signals there.
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
@@ -407,9 +467,9 @@ test "rust.host neither a script nor its tool reaches past its grants" {
         .{ "write", inside, "0" },
         .{ "read", inside, "0" },
     }) |case| {
-        const ran = try b.run(a, src, &.{ case[0], case[1] });
+        const ran = try b.run(a, src, &.{ case[0], case[1] }, &.{});
         errdefer std.debug.print("tool {s} {s}: {s}{s}\n", .{ case[0], case[1], ran.stdout, ran.stderr });
         try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} {s}\n", .{ case[0], case[2] }), ran.stdout);
     }
-    try testing.expectError(error.HostProcessesExceeded, host.Runner.ended((try b.run(a, src, &.{"forks"})).term));
+    try testing.expectError(error.HostProcessesExceeded, host.Runner.ended((try b.run(a, src, &.{"forks"}, &.{})).term));
 }

@@ -33,6 +33,7 @@ echo 'int f(int x) { return x + 1; }' >"$root/csrc/t.c"
 printf '#define A f\n.globl A\nA:\n' >"$root/csrc/t.S"
 echo 'int f(' >"$root/csrc/bad.c"
 printf '#include <stdio.h>\n#ifndef __linux__\n#error host\n#endif\nint g(void) { return puts("x"); }\n' >"$root/csrc/libc.c"
+echo '#include <os/log.h>' >"$root/csrc/sdk.c"
 echo 'char big[1500000000] = {1};' >"$root/csrc/big.c"
 sed '/^#\[proc_macro/d' src/rust/host/fixture_macros.rs >"$root/macros.rs"
 { echo '#![feature(proc_macro_span)]'; cat src/rust/host/macro_program.rs -; } >"$root/macro_program.rs" <<'RUST'

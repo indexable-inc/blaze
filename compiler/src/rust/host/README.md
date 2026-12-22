@@ -104,6 +104,10 @@ The C toolchain: the driver checks the command (`native_tool.zig`) and runs the 
 - it has its own limits (`Limits.tool` in `mod.zig`).
 - a flag that `native_tool.zig` does not list, a target Zig has no headers for, and a limit that is hit
   fail the script by name. A compile error is an answer, and the script sees it.
+- the Apple SDK (`apple_sdk.zig`, D192): this machine's, because it cannot be redistributed. Only a compile for macOS
+  whose files name a header or framework that Zig's library lacks and the SDK has reads it, and only its own
+  directory. The rule reads the text of the sources, so nothing is tried first. The script never reads the SDK. Its
+  version and build are in the script's `.asked` record, so another SDK runs it again. Without one: `MissingAppleSdk`.
 The digest of Zig and its library is part of the tool set and of each script's inputs.
 Trap: clang stats the files behind its stdout and stderr, so give a guest pipes. A file outside its
 grants fails every compile without a message.

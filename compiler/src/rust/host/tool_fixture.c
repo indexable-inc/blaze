@@ -62,6 +62,7 @@ int main(int argc, char **argv) {
         if (cc((char *[]){"cc", "-O2", "-g", "-c", "t.c", "-o", a, NULL})) return 1;
         return cc((char *[]){"ar", "cq", b, a, NULL});
     }
+    if (!strcmp(what, "sdk")) return cc((char *[]){"cc", "-c", "sdk.c", "-o", a, NULL});
     if (!strcmp(what, "flag")) return cc((char *[]){"cc", "-fplugin=x.so", "-c", "t.c", "-o", a, NULL});
     if (!strcmp(what, "outside")) return cc((char *[]){"cc", "-c", "t.c", "-o", "t.o", NULL});
     // Assembly with debug information goes through a temporary file.

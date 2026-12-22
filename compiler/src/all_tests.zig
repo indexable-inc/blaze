@@ -158,6 +158,7 @@ comptime {
     _ = @import("rust/flow/states.zig");
     _ = @import("rust/flow/teardown.zig");
     _ = @import("rust/flow/validate.zig");
+    _ = @import("rust/host/apple_sdk.zig");
     _ = @import("rust/host/batch.zig");
     _ = @import("rust/host/bridge.zig");
     _ = @import("rust/host/cache.zig");

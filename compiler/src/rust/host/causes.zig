@@ -44,6 +44,7 @@ pub fn gist(a: A, said: S) !S {
 pub fn named(a: A, err: S, detail: S) !S {
     var lines = std.mem.splitSequence(u8, detail, " | ");
     while (lines.next()) |line| if (try precise(a, line)) |text| return text;
+    if (std.mem.eql(u8, err, "MissingAppleSdk")) return std.mem.concat(a, u8, &.{ "needs the Apple SDK for ", detail });
     if (std.mem.eql(u8, err, "MissingSystemLibrary")) return "needs a system library";
     if (std.mem.eql(u8, err, "HostProgramDoesNotCompile") and !std.mem.startsWith(u8, detail, "compile_error: ")) {
         const end = std.mem.find(u8, detail, " at ") orelse detail.len;
@@ -108,6 +109,7 @@ test "rust.host a refusal is named by the first real cause in what the script sa
         .{ guest, "is `cmake` not installed?\nbuild script failed, must exit now", "needs cmake" },
         .{ guest, "please make sure that python3 is in PATH", "needs python" },
         .{ "MissingSystemLibrary", "The file alsa.pc needs to be installed", "needs a system library" },
+        .{ "MissingAppleSdk", "Cocoa/Cocoa.h", "needs the Apple SDK for Cocoa/Cocoa.h" },
         .{ guest, "a.m:1:9: fatal error: 'Cocoa/Cocoa.h' file not found\n    1 | #import <Cocoa/Cocoa.h>\n      |         ^~~~\n1 error generated.\nmore\nmore\nmore", "needs the header Cocoa/Cocoa.h" },
         .{ guest, "   30 | #include <IOKit/hid/IOHIDManager.h>\n | ^~~\n1 error generated.", "needs the header IOKit/hid/IOHIDManager.h" },
         .{ guest, "boring-sys failed: can't run patch: No such file or directory (os error 2)\ncd \"/o\" && \"patch\" \"-p1\" failed", "needs patch" },
