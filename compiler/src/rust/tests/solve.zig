@@ -1030,3 +1030,19 @@ test "rust.body the opaque type of an alias has its value where `define_opaque` 
     t.row("fn f(c:&u8){#[define_opaque(L)] fn h(c:&u8)->L<'_>{m(c,g)} h(c);} type L<'a>=M<'a,impl FnOnce()->u8>;", null);
     try t.end();
 }
+
+test "rust.types a bound hides the impl that gives its associated types" {
+    const P = "#[lang=\"sized\"] trait Z{} trait J{type Item;} trait K:J{} struct I<T>(T); impl<T> J for I<T>{type Item=T;} fn pair<X:J<Item=Y::Item>,Y:J>(x:X,y:Y){} fn one<X:J<Item=Y>,Y>(x:X){} fn eq<X:J>(x:X,y:X::Item){} ";
+    var t: Table = .{ .after = P };
+    t.row("fn h<T>(i:I<T>,k:I<T>) where I<T>:K {pair(k,i)}", null);
+    t.row("fn h<T>(i:I<T>,k:I<T>) {pair(k,i)}", null);
+    t.row("fn d<T>(k:I<T>) where I<T>:K {one::<I<T>,T>(k)}", true);
+    t.row("fn d<T>(k:I<T>) where I<T>:K {one(k)}", null);
+    t.row("fn e<T>(k:I<T>,t:T) where I<T>:K {eq(k,t)}", true);
+    t.row("fn e<T>(k:I<T>,t:T) where I<T>:J {eq(k,t)}", true);
+    t.row("fn h<T>(i:I<T>,k:I<u8>) where I<T>:K {pair(k,i)}", true);
+    t.row("fn h<T>(i:I<u8>,k:I<T>) where I<T>:K {pair(k,i)}", true);
+    t.row("fn h<T>(i:I<T>) where I<T>:K {let x:<I<T> as J>::Item=i.0;}", true);
+    t.row("fn h<T>(k:I<T>)-><I<T> as J>::Item where I<T>:K {k.0}", true);
+    try t.end();
+}
