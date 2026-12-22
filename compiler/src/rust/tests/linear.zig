@@ -208,7 +208,7 @@ fn run(table: []const Case, comptime generic: bool) !void {
         defer source = null;
         var out: mono.Product = .{};
         const actual = if (generic) blk: {
-            break :blk if (mono.single(a, source.?, null, &out)) null else |err| if (err == error.FlowFault) out.fault.? else @errorName(err);
+            break :blk if (rust.compile.single(a, source.?, null, &out)) null else |err| if (err == error.FlowFault) out.fault.? else @errorName(err);
         } else blk: {
             var session = try rust.session.Session.init(a, &.{});
             const c = try session.add(.{ .id = @fromBackingInt(0), .symbols = session.symbols, .edition = .rust2024, .name = "entry", .file = "entry.rs", .read = read });
@@ -239,7 +239,7 @@ test "rust.ext_effects drop_with ends each value once, in reverse order" {
         const a = arena.allocator();
         var out: mono.Product = .{};
         errdefer std.debug.print("{s}\n{s}\n fault {?s}\n", .{ case[1], case[2], out.fault });
-        try mono.single(a, try std.mem.concat(a, u8, &.{ header, contexts, case[1], "\n", entry, "{ ", case[2], " }" }), null, &out);
+        try rust.compile.single(a, try std.mem.concat(a, u8, &.{ header, contexts, case[1], "\n", entry, "{ ", case[2], " }" }), null, &out);
         var code = try @import("../code/native_test.zig").publish(a, &out.module);
         defer code.deinit();
         const main = try code.getFn(*const fn () callconv(.c) i32, out.entry);

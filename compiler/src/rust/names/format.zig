@@ -247,7 +247,7 @@ const Bindings = struct {
         };
     }
 
-    fn count(self: Bindings, c: Count) hir.Format.Count {
+    fn count(self: Bindings, c: Count) Lowered.Amount {
         return switch (c) {
             .none => .none,
             .literal => |n| .{ .literal = n },
@@ -347,7 +347,6 @@ test "rust.names format rejects malformed fields" {
 
 const tt = @import("tt.zig");
 const ids = @import("../ids.zig");
-const hir = @import("../body/hir.zig");
 
 pub const Arg = union(enum) {
     expr: struct { start: u32, end: u32 },
@@ -362,10 +361,10 @@ pub const Input = struct {
     bindings: Bindings,
 
     /// Call expression once per input in source order, even for repeated references.
-    pub fn lower(self: Input, a: A, callbacks: anytype) !hir.Format {
-        const args = try a.alloc(hir.Expr, self.args.len);
+    pub fn lower(self: Input, a: A, callbacks: anytype) !Lowered {
+        const args = try a.alloc(ids.Expr, self.args.len);
         for (args, self.args, 0..) |*dest, arg, i| dest.* = try callbacks.expression(@as(u32, @intCast(i)), arg);
-        const Piece = std.meta.Elem(@FieldType(hir.Format, "pieces"));
+        const Piece = std.meta.Elem(@FieldType(Lowered, "pieces"));
         const n = try std.math.mul(usize, 2, self.fields.len);
         const pieces = try a.alloc(Piece, try std.math.add(usize, n, 1));
         for (self.fields, 0..) |f, i| {
@@ -457,7 +456,7 @@ test "rust.builtin format expression boundaries, captures, indices and options" 
     , .rust2021);
     const input = try arguments(a, v, 0, @intCast(v.tokens.tags.len - 1), true);
     const callbacks = struct {
-        fn expression(_: @This(), i: u32, _: Arg) !hir.Expr {
+        fn expression(_: @This(), i: u32, _: Arg) !ids.Expr {
             return @fromBackingInt(i);
         }
         fn formatConstructor(_: @This(), style: Style) !ids.Symbol {
@@ -487,3 +486,12 @@ test "rust.builtin format expression boundaries, captures, indices and options" 
         try t.expectError(case[1], arguments(a, bad, 0, @intCast(bad.tokens.tags.len - 1), false));
     }
 }
+
+/// What a body keeps of it.
+pub const Lowered = struct {
+    /// Decoded text and placeholders in order.
+    pieces: []const union(enum) { text: ids.Symbol, arg: struct { index: u32, constructor: ids.Symbol, options: Options } },
+    args: []const ids.Expr,
+    pub const Amount = union(enum) { none, literal: u32, arg: u32 };
+    pub const Options = struct { fill: u21 = ' ', alignment: enum { none, left, right, center } = .none, plus: bool = false, minus: bool = false, alternate: bool = false, zero: bool = false, debug_hex: enum { none, lower, upper } = .none, width: Amount = .none, precision: Amount = .none };
+};
