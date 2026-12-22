@@ -19,6 +19,7 @@
 const std = @import("std");
 const host = @import("mod.zig");
 const cache = @import("cache.zig");
+const Known = @import("known.zig").Known;
 const macros = @import("macros.zig");
 const Unit = @import("../package/units.zig").Unit;
 const S = []const u8;
@@ -70,6 +71,8 @@ pub const Store = struct {
     native: ?Digest = null,
     /// The `native` of the last finished run, for a run that makes programs.
     earlier: ?Digest = null,
+    /// What an earlier run of the command read.
+    known: ?*Known = null,
 
     /// Null when no run of this scheme finished yet.
     pub fn open(a: A, io: std.Io, home: S) !?Store {
@@ -190,7 +193,7 @@ pub const Store = struct {
     /// Names the two files that run a macro. The shim is not one of them.
     pub fn expanding(self: Store, a: A) !S {
         var h = std.crypto.hash.Blake3.init(.{});
-        for ([_]S{ try self.tool(a, "worker"), try self.macroLibrary(a) }) |path| cache.add(&h, &try cache.fileHash(self.io, Dir.cwd(), path));
+        for ([_]S{ try self.tool(a, "worker"), try self.macroLibrary(a) }) |path| cache.add(&h, &try Known.file(self.known, self.io, Dir.cwd(), path));
         return hex(a, cache.finish(&h));
     }
 
@@ -207,6 +210,7 @@ pub const Store = struct {
             .store = try Dir.cwd().openDir(self.io, try join(a, &.{ self.home, "records" }), .{}),
             .replay = replay,
             .immutable = replay,
+            .known = self.known,
         };
     }
 
@@ -290,8 +294,8 @@ fn ready(a: A) !S {
     for ([_]S{ cache.version, @import("records.zig").version, &macroProgram(@splat(0)) }) |part| cache.add(&h, part);
     // The tools of a store have to read what this checkout sends them.
     const one: @import("bridge.zig").Span = @fromBackingInt(1);
-    const place: host.server.Location = .{ .file = "a", .local = "a", .start = 1, .end = 2, .line = 3, .column = 4, .parent = one, .source = one, .text = "a", .context = 5, .call = 6, .variable = 1 };
-    cache.add(&h, try @import("batch.zig").encode(a, &.{.{ .index = 0, .globals = @splat(one), .spans = &.{place}, .input = try groups(a) }}, "a", "a", &.{}, &[_]m.Env{}));
+    const place: host.server.Location = .{ .file = "a", .local = "a", .start = 1, .end = 2, .line = 3, .column = 4, .parent = one, .source = one, .context = 5, .call = 6, .variable = 1 };
+    cache.add(&h, try @import("batch.zig").encode(a, &.{.{ .index = 0, .globals = @splat(one), .spans = &.{place}, .regions = &.{.{ .file = "a", .start = 1, .text = "a" }}, .input = try groups(a) }}, "a", "a", &.{}, &[_]m.Env{}));
     const absolute = if (@import("builtin").os.tag == .windows) "C:\\a" else "/a";
     for (try @import("../package/units.zig").emit(a, &nodes, .{})) |unit| {
         if (unit.target.kind != .build) continue;

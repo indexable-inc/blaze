@@ -161,7 +161,7 @@ pub fn Context(comptime Q: type) type {
         /// Operand and target types of pointer casts that inference has not closed.
         casts: std.ArrayList(struct { T, T, h.Origin }) = .empty,
         /// Casts such as `f as _`, whose kind waits for a type that a later use gives.
-        late_casts: std.ArrayList(struct { value: E, source: T, target: T }) = .empty,
+        late_casts: std.ArrayList(struct { value: E, source: T, target: T, done: bool = false }) = .empty,
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
         failure: ?t.Fault = null,
         output: T = .err,
@@ -245,6 +245,8 @@ pub fn Context(comptime Q: type) type {
             // `&x as *const _` takes the operand's pointee unless a use chose another.
             for (c.casts.items) |pair| {
                 const to = c.ts.get(c.table.shallow(pair[1])).ptr.ty;
+                // In `x as &_ as *const u8` the first cast says what the second starts from.
+                if (ops.undecided(c, c.table.shallow(pair[0]))) try c.lateCasts(pair[0]);
                 const from = switch (c.ts.get(c.table.shallow(pair[0]))) {
                     inline .ref, .ptr => |p| p.ty,
                     else => continue,
@@ -258,7 +260,7 @@ pub fn Context(comptime Q: type) type {
                 if (element and !try ops.knownThin(c, to)) return c.report(pair[2], .invalid_cast, c.table.shallow(pair[0]), c.table.shallow(pair[1]));
                 _ = if (element or y == .slice and x == .array) try types.relate.eq(&c.table, x.array.elem, if (y == .slice) y.slice.elem else to) else try types.relate.eq(&c.table, from, to);
             }
-            try c.lateCasts();
+            try c.lateCasts(null);
             try c.closeAll();
             try c.writeback();
         }
@@ -275,8 +277,11 @@ pub fn Context(comptime Q: type) type {
             }
         }
         /// A function's own arguments follow from the pointer that it became.
-        fn lateCasts(c: *C) anyerror!void {
-            for (c.late_casts.items) |x| {
+        /// `of` leaves the casts to other types for later.
+        fn lateCasts(c: *C, of: ?T) anyerror!void {
+            for (c.late_casts.items) |*x| {
+                if (x.done or of != null and c.table.shallow(x.target) != c.table.shallow(of.?)) continue;
+                x.done = true;
                 // What the defaults settled can still name the target.
                 if (c.ts.tag(c.table.shallow(x.target)) == .infer) try calls.solve(c, false);
                 const from = c.table.shallow(x.source);
@@ -292,7 +297,7 @@ pub fn Context(comptime Q: type) type {
                 errdefer if (child.failure) |f| {
                     c.failure = f;
                 };
-                try child.lateCasts();
+                try child.lateCasts(of);
             }
         }
         /// Whether a cast to this type is always a coercion: `x.as_ref() as &str` says what `as_ref` gives.

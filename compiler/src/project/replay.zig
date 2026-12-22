@@ -57,7 +57,7 @@ pub const Place = struct {
         const result = try a.create(host.reruns.Reruns);
         const src = try path.join(a, &.{ path.dirname(corpus.home) orelse return error.InvalidHostStore, "src" });
         const dir = try Io.Dir.cwd().createDirPathOpen(p.store.io, try path.join(a, &.{ p.store.home, "reruns" }), .{});
-        result.* = .{ .a = a, .io = p.store.io, .dir = dir, .published = try a.dupe(S, &.{ src, base }) };
+        result.* = .{ .a = a, .io = p.store.io, .dir = dir, .published = try a.dupe(S, &.{ src, base }), .known = p.store.known };
         return result;
     }
 
@@ -106,8 +106,9 @@ pub const Replay = struct {
     store: host.images.Store,
     cache: host.Cache,
 
-    pub fn open(a: A, io: Io, home: S) !?Replay {
-        const store = try host.images.Store.open(a, io, try path.join(a, &.{ home, "host" })) orelse return null;
+    pub fn open(a: A, io: Io, home: S, known: ?*host.known.Known) !?Replay {
+        var store = try host.images.Store.open(a, io, try path.join(a, &.{ home, "host" })) orelse return null;
+        store.known = known;
         return .{ .store = store, .cache = try store.cached(a, true) };
     }
 
@@ -126,11 +127,11 @@ pub const Replay = struct {
             a: A,
             store: host.images.Store,
 
-            pub fn image(s: @This(), units: []const Unit, index: usize, known: host.Cache.Known) !?host.Image {
-                return s.store.image(s.a, units, index, known.keys[index]);
+            pub fn image(s: @This(), units: []const Unit, index: usize, before: host.Cache.Before) !?host.Image {
+                return s.store.image(s.a, units, index, before.keys[index]);
             }
 
-            pub fn answers(s: @This(), _: []const Unit, _: usize, asks: [32]u8, _: host.Cache.Known) !?[32]u8 {
+            pub fn answers(s: @This(), _: []const Unit, _: usize, asks: [32]u8, _: host.Cache.Before) !?[32]u8 {
                 return s.store.answers(s.a, asks);
             }
 

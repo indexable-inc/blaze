@@ -4,6 +4,7 @@
 const std = @import("std");
 const dense = @import("../../store/dense.zig");
 const host = @import("mod.zig");
+const Known = @import("known.zig").Known;
 const Env = @import("../package/model.zig").Env;
 const Unit = @import("../package/units.zig").Unit;
 const Runtime = @import("environment.zig").Runtime;
@@ -69,7 +70,7 @@ pub const Final = enum {
 const Refused = struct { err: Final, said: S };
 
 /// Names what a script or a macro can read below `path`. What it made itself holds no link.
-pub fn snapshot(a: A, io: std.Io, path: S, of: enum { package, made }) !Digest {
+pub fn snapshot(a: A, io: std.Io, path: S, of: enum { package, made }, known: ?*Known) !Digest {
     var dir = try Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
     var walk = try dir.walk(a);
@@ -89,7 +90,7 @@ pub fn snapshot(a: A, io: std.Io, path: S, of: enum { package, made }) !Digest {
         try entries.append(a, .{
             .path = try a.dupe(u8, item.path),
             .digest = switch (item.kind) {
-                .file => try fileHash(io, dir, item.path),
+                .file => try Known.file(known, io, dir, item.path),
                 .directory => null,
                 // A script can follow it only to what is hashed here or as another grant.
                 .sym_link => blk: {
@@ -156,21 +157,21 @@ test "rust.host a build does not change what a package is, and its files and lin
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     try tmp.dir.createDirPath(t.io, "target");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "target/kept", .data = "1" });
-    const first = try snapshot(a, t.io, base, .package);
+    const first = try snapshot(a, t.io, base, .package, null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "target/kept", .data = "2" });
-    const other = try snapshot(a, t.io, base, .package);
+    const other = try snapshot(a, t.io, base, .package, null);
     try t.expect(!std.mem.eql(u8, &first, &other)); // nothing says that it was built
     try tmp.dir.writeFile(t.io, .{ .sub_path = "target/CACHEDIR.TAG", .data = "" });
-    const marked = try snapshot(a, t.io, base, .package);
+    const marked = try snapshot(a, t.io, base, .package, null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "target/kept", .data = "3" });
-    try t.expectEqual(marked, try snapshot(a, t.io, base, .package));
+    try t.expectEqual(marked, try snapshot(a, t.io, base, .package, null));
     try tmp.dir.symLink(t.io, "a", "link", .{});
-    const linked = try snapshot(a, t.io, base, .package);
+    const linked = try snapshot(a, t.io, base, .package, null);
     try t.expect(!std.mem.eql(u8, &marked, &linked));
     try tmp.dir.deleteFile(t.io, "link");
     try tmp.dir.symLink(t.io, "b", "link", .{});
-    try t.expect(!std.mem.eql(u8, &linked, &try snapshot(a, t.io, base, .package)));
-    try t.expectError(error.UnsupportedHostFile, snapshot(a, t.io, base, .made));
+    try t.expect(!std.mem.eql(u8, &linked, &try snapshot(a, t.io, base, .package, null)));
+    try t.expectError(error.UnsupportedHostFile, snapshot(a, t.io, base, .made, null));
 }
 
 const Transcript = @import("records.zig").Transcript;
@@ -197,10 +198,11 @@ pub const Cache = struct {
     reruns: ?*@import("reruns.zig").Reruns = null,
     /// Names what expands the macros that a script calls.
     macros: S = "",
+    known: ?*Known = null,
 
     /// What a supply knows of the units before the one it is asked for. `macros` names their macro crates, and `keys`
     /// also the one asked for.
-    pub const Known = struct { keys: []const Digest, macros: []const ?Digest, outputs: []const ?host.Output };
+    pub const Before = struct { keys: []const Digest, macros: []const ?Digest, outputs: []const ?host.Output };
 
     /// For a script or a macro crate with the key `seed` that is made with what macros gave, by what runs those. It finds the
     /// answers, and `with` them is the key by which the script is stored: another library that gives the same text
@@ -222,8 +224,8 @@ pub const Cache = struct {
     pub fn hashed(self: *Cache, a: A, path: S, kind: enum { file, tree }) !Digest {
         if (self.immutable) if (self.hashes.get(path)) |digest| return digest;
         const digest = switch (kind) {
-            .file => try fileHash(self.runner.io, Dir.cwd(), path),
-            .tree => try snapshot(a, self.runner.io, path, .package),
+            .file => try Known.file(self.known, self.runner.io, Dir.cwd(), path),
+            .tree => try snapshot(a, self.runner.io, path, .package, self.known),
         };
         if (self.immutable) try self.hashes.put(self.arena, try self.arena.dupe(u8, path), digest);
         return digest;
@@ -281,7 +283,7 @@ pub const Cache = struct {
         self.runner.program = image.program;
         const id = try self.key(a, image, env, without);
         if (self.records.get(id)) |record| {
-            const generated = try snapshot(a, io, out, .made);
+            const generated = try snapshot(a, io, out, .made, self.known);
             if (!std.mem.eql(u8, &generated, &record.generated)) return error.ChangedHostOutput;
             return record.result;
         }
@@ -300,7 +302,7 @@ pub const Cache = struct {
             break :blk try self.runner.run(self.arena, image.library, image.source, out, env);
         };
         result.out_dir = try self.arena.dupe(u8, out);
-        const generated = try snapshot(a, io, out, .made);
+        const generated = try snapshot(a, io, out, .made, self.known);
         if (saved) |entry| {
             if (!std.mem.eql(u8, &generated, &entry.generated)) return error.ChangedHostOutput;
         } else if (self.store) |dir| {
@@ -501,10 +503,10 @@ pub const Cache = struct {
         if (images.len != units.len) return error.InvalidHostImageCount;
         const Given = struct {
             images: []const ?Image,
-            pub fn image(given: @This(), _: []const Unit, index: usize, _: Known) !?Image {
+            pub fn image(given: @This(), _: []const Unit, index: usize, _: Before) !?Image {
                 return given.images[index] orelse error.MissingBuildScriptImage;
             }
-            pub fn answers(_: @This(), _: []const Unit, _: usize, _: Digest, _: Known) !?Digest {
+            pub fn answers(_: @This(), _: []const Unit, _: usize, _: Digest, _: Before) !?Digest {
                 return error.MissingBuildScriptImage;
             }
             pub fn refused(_: @This(), _: usize, err: anyerror) !void {
@@ -554,9 +556,9 @@ pub const Cache = struct {
             for (unit.metadata_sources) |src| {
                 if (outputs[src.script] == null) break;
             } else {
-                const known: Known = .{ .keys = ids[0 .. index + 1], .macros = macros[0..index], .outputs = outputs };
+                const before: Before = .{ .keys = ids[0 .. index + 1], .macros = macros[0..index], .outputs = outputs };
                 if (expands) {
-                    const answers = supply.answers(units, index, scripts[index].?, known) catch |err| {
+                    const answers = supply.answers(units, index, scripts[index].?, before) catch |err| {
                         if (err == error.OutOfMemory) return error.OutOfMemory;
                         try supply.refused(index, err);
                         continue;
@@ -564,7 +566,7 @@ pub const Cache = struct {
                     ids[index] = with(ids[index], answers);
                     scripts[index] = ids[index];
                 }
-                const result = self.supplied(a, units, index, known, metadata, supply) catch |err| {
+                const result = self.supplied(a, units, index, before, metadata, supply) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     try supply.refused(index, err);
                     continue;
@@ -576,11 +578,11 @@ pub const Cache = struct {
         return .{ .outputs = outputs, .macros = macros, .scripts = scripts };
     }
 
-    fn supplied(self: *Cache, a: A, units: []const Unit, index: usize, known: Known, metadata: []const ?[]const Env, supply: anytype) !?host.Output {
+    fn supplied(self: *Cache, a: A, units: []const Unit, index: usize, before: Before, metadata: []const ?[]const Env, supply: anytype) !?host.Output {
         const unit = units[index];
-        const image = try supply.image(units, index, known) orelse return null;
-        const outputs = known.outputs;
-        if (!std.mem.eql(u8, &known.keys[index], &image.module_id)) return error.StaleHostModule;
+        const image = try supply.image(units, index, before) orelse return null;
+        const outputs = before.outputs;
+        if (!std.mem.eql(u8, &before.keys[index], &image.module_id)) return error.StaleHostModule;
         if (!std.mem.eql(u8, unit.package.dir, image.source)) return error.ManifestGrantMismatch;
         var granted = image;
         // It gets these scripts' variables, and they name files that those wrote.
@@ -624,10 +626,10 @@ test "rust.host a script follows what its macros gave, and not what ran them" {
         given: []const S,
         asked: usize = 0,
 
-        pub fn image(_: *@This(), _: []const Unit, _: usize, _: Cache.Known) !?Image {
+        pub fn image(_: *@This(), _: []const Unit, _: usize, _: Cache.Before) !?Image {
             return null;
         }
-        pub fn answers(s: *@This(), _: []const Unit, index: usize, _: Digest, _: Cache.Known) !?Digest {
+        pub fn answers(s: *@This(), _: []const Unit, index: usize, _: Digest, _: Cache.Before) !?Digest {
             s.asked += 1;
             var h = Hash.init(.{});
             add(&h, s.given[index]);

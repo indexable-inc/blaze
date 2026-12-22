@@ -2,6 +2,7 @@
 //! and the trees. Everything is immutable once the crate is resolved.
 const std = @import("std");
 const ids = @import("../ids.zig");
+const Sparse = @import("../../store/sparse.zig").Sparse;
 const tree = @import("../syntax/tree.zig");
 const tokens = @import("../syntax/tokens.zig");
 const Def = ids.Def;
@@ -232,17 +233,61 @@ pub fn constArguments(c: anytype, p: Place, seg: tree.Index, target: Def) void {
     }
 }
 
-// Files and expansions already number their nodes densely. Keep the large
-// path answers only for nodes with a resolution. Pages never move on growth.
+// Files and expansions already number their nodes densely, so a table by node serves the crate while it is made. Few
+// nodes have a definition or an answer, so what stays has room for those only.
 pub const Places = struct {
     const A = std.mem.Allocator;
     const Slot = struct { owner: Def = Def.none, result: u32 = 0 };
-    const page_size = 512;
     buffers: std.ArrayList([]Slot) = .empty,
-    pages: std.ArrayList(*[page_size]Partial) = .empty,
-    count: u32 = 0,
+    results: std.ArrayList(Partial) = .empty,
+    settled: ?Settled = null,
+
+    const Settled = struct {
+        /// The first group of each buffer, and the number of all.
+        starts: []const u32,
+        owners: Sparse(Def),
+        results: Sparse(Small),
+        /// What `Small` has no room for.
+        large: []const Partial,
+
+        inline fn at(s: *const Settled, p: Place) ?u32 {
+            const i = @backingInt(p.buffer);
+            if (i + 1 >= s.starts.len) return null;
+            const node = @backingInt(p.node);
+            return if (node / Sparse(Def).group < s.starts[i + 1] - s.starts[i]) s.starts[i] * Sparse(Def).group + node else null;
+        }
+    };
+
+    const Small = packed struct(u64) {
+        kind: enum(u8) { def, prim, self_type, self_constructor, local, static_lifetime, inferred_lifetime, tool, err, large },
+        unresolved: u24,
+        word: u32,
+
+        /// Null: it has no room.
+        fn of(buffer: ids.Buffer, r: Partial) ?Small {
+            const unresolved = std.math.cast(u24, r.unresolved) orelse return null;
+            return switch (r.res) {
+                inline .def, .self_type, .self_constructor => |d, tag| .{ .kind = @field(@FieldType(Small, "kind"), @tagName(tag)), .unresolved = unresolved, .word = @bitCast(d) },
+                .prim => |x| .{ .kind = .prim, .unresolved = unresolved, .word = @backingInt(x) },
+                .local => |x| if (x.buffer == buffer) .{ .kind = .local, .unresolved = unresolved, .word = @backingInt(x.node) } else null,
+                inline .static_lifetime, .inferred_lifetime, .tool, .err => |_, tag| .{ .kind = @field(@FieldType(Small, "kind"), @tagName(tag)), .unresolved = unresolved, .word = 0 },
+                .arbitrary_int, .qualified, .bound_lifetime, .label => null,
+            };
+        }
+
+        inline fn get(s: Small, buffer: ids.Buffer, large: []const Partial) Partial {
+            return .{ .unresolved = s.unresolved, .res = switch (s.kind) {
+                inline .def, .self_type, .self_constructor => |tag| @unionInit(Res, @tagName(tag), @bitCast(s.word)),
+                .prim => .{ .prim = @fromBackingInt(s.word) },
+                .local => .{ .local = .{ .buffer = buffer, .node = @fromBackingInt(s.word) } },
+                inline .static_lifetime, .inferred_lifetime, .tool, .err => |tag| @unionInit(Res, @tagName(tag), {}),
+                .large => return large[s.word],
+            } };
+        }
+    };
 
     pub fn addBuffer(self: *Places, a: A, n: usize) !void {
+        std.debug.assert(self.settled == null);
         const rows = try a.alloc(Slot, n);
         @memset(rows, .{});
         try self.buffers.append(a, rows);
@@ -257,6 +302,7 @@ pub const Places = struct {
     }
 
     fn ensure(self: *Places, a: A, p: Place, n: usize) !*Slot {
+        std.debug.assert(self.settled == null);
         if (self.slot(p)) |r| return r;
         // cfg_attr can materialize extra attribute paths after parsing.
         const j = @backingInt(p.node);
@@ -269,6 +315,7 @@ pub const Places = struct {
     }
 
     pub fn get(self: *const Places, p: Place) ?Def {
+        if (self.settled) |*s| return s.owners.get(s.at(p) orelse return null);
         const d = (self.slot(p) orelse return null).owner;
         return if (d == Def.none) null else d;
     }
@@ -278,32 +325,102 @@ pub const Places = struct {
     }
 
     pub fn forget(self: *Places, p: Place) void {
+        std.debug.assert(self.settled == null);
         if (self.slot(p)) |cell| cell.owner = .none;
     }
 
-    fn answer(self: *const Places, id: u32) *Partial {
-        const i = id - 1;
-        return &self.pages.items[i / page_size][i % page_size];
-    }
-
     pub fn path(self: *const Places, p: Place) ?Partial {
+        if (self.settled) |*s| return if (s.results.get(s.at(p) orelse return null)) |x| x.get(p.buffer, s.large) else null;
         const id = (self.slot(p) orelse return null).result;
-        return if (id == 0) null else self.answer(id).*;
+        return if (id == 0) null else self.results.items[id - 1];
     }
 
     pub fn record(self: *Places, a: A, p: Place, n: usize, r: Partial) !?Partial {
         const cell = try self.ensure(a, p, n);
-        const old = if (cell.result != 0) self.answer(cell.result).* else null;
-        if (cell.result == 0) {
-            if (self.count == std.math.maxInt(u32)) return error.TooManyResolutions;
-            if (self.count % page_size == 0) try self.pages.append(a, try a.create([page_size]Partial));
-            self.count += 1;
-            cell.result = self.count;
+        if (cell.result != 0) {
+            const old = self.results.items[cell.result - 1];
+            self.results.items[cell.result - 1] = r;
+            return old;
         }
-        self.answer(cell.result).* = r;
-        return old;
+        if (self.results.items.len == std.math.maxInt(u32)) return error.TooManyResolutions;
+        try self.results.append(a, r);
+        cell.result = @intCast(self.results.items.len);
+        return null;
+    }
+
+    /// Nothing changes any more. `a` holds all that is left.
+    pub fn settle(self: *Places, a: A) !void {
+        const starts = try a.alloc(u32, self.buffers.items.len + 1);
+        var groups: usize = 0;
+        var owners: usize = 0;
+        var large: usize = 0;
+        for (self.buffers.items, starts[0 .. starts.len - 1], 0..) |rows, *start, i| {
+            start.* = @intCast(groups);
+            groups += (rows.len + Sparse(Def).group - 1) / Sparse(Def).group;
+            for (rows) |r| {
+                owners += @intFromBool(r.owner != Def.none);
+                if (r.result != 0 and Small.of(@fromBackingInt(@as(u32, @intCast(i))), self.results.items[r.result - 1]) == null) large += 1;
+            }
+        }
+        const total = std.math.mul(u32, std.math.cast(u32, groups) orelse return error.TooManyNodes, Sparse(Def).group) catch return error.TooManyNodes;
+        starts[starts.len - 1] = @intCast(groups);
+        var defs: Sparse(Def).Builder = try .init(a, total, owners);
+        var results: Sparse(Small).Builder = try .init(a, total, self.results.items.len);
+        var rest: std.ArrayList(Partial) = try .initCapacity(a, large);
+        for (self.buffers.items, starts[0 .. starts.len - 1], 0..) |rows, start, i| for (rows, start * Sparse(Def).group..) |r, at| {
+            if (r.owner != Def.none) defs.put(@intCast(at), r.owner);
+            if (r.result == 0) continue;
+            const result = self.results.items[r.result - 1];
+            results.put(@intCast(at), Small.of(@fromBackingInt(@as(u32, @intCast(i))), result) orelse small: {
+                rest.appendAssumeCapacity(result);
+                break :small .{ .kind = .large, .unresolved = 0, .word = @intCast(rest.items.len - 1) };
+            });
+        };
+        self.* = .{ .settled = .{ .starts = starts, .owners = defs.finish(), .results = results.finish(), .large = rest.items } };
     }
 };
+
+test "rust.names settled places give what was recorded" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = 70;
+    const of = struct {
+        fn of(b: usize, node: usize) Place {
+            return .{ .buffer = @fromBackingInt(@as(u32, @intCast(b))), .node = @fromBackingInt(@as(u32, @intCast(node))) };
+        }
+    }.of;
+    const d: Def = .{ .crate = 3, .index = 9 };
+    const cases = [_]Partial{
+        .{ .res = .{ .def = d }, .unresolved = 2 },                     .{ .res = .{ .arbitrary_int = .{ .signed = true, .bits = 7 } } },
+        .{ .res = .{ .prim = .f128 }, .unresolved = 1 },                .{ .res = .{ .self_type = d } },
+        .{ .res = .{ .qualified = of(1, 5) } },                         .{ .res = .{ .self_constructor = d } },
+        .{ .res = .{ .local = of(0, 5) } },                             .{ .res = .{ .local = of(2, 5) } },
+        .{ .res = .static_lifetime },                                   .{ .res = .inferred_lifetime },
+        .{ .res = .{ .bound_lifetime = .{ .depth = 1, .index = 2 } } }, .{ .res = .{ .label = of(2, 1) } },
+        .{ .res = .tool },                                              .{ .res = .err, .unresolved = std.math.maxInt(u32) },
+    };
+    var places: Places = .{};
+    for ([_]usize{ n, 0, 3 }) |rows| try places.addBuffer(a, rows);
+    for (cases, 0..) |r, i| {
+        try t.expectEqual(null, try places.record(a, of(0, 5 * i), n, .{ .res = .err }));
+        try t.expectEqual(Res.err, (try places.record(a, of(0, 5 * i), n, r)).?.res);
+        try places.put(a, of(0, 3 * i), n, .{ .crate = 1, .index = @intCast(i) });
+    }
+    places.forget(of(0, 3));
+    // A buffer can get more nodes.
+    try places.put(a, of(1, 2), 40, d);
+    for (0..2) |round| {
+        for (0..4) |b| for (0..n + 40) |i| {
+            const p = of(b, i);
+            const def: ?Def = if (b == 0 and i % 3 == 0 and i / 3 < cases.len and i != 3) .{ .crate = 1, .index = @intCast(i / 3) } else if (b == 1 and i == 2) d else null;
+            try t.expectEqual(def, places.get(p));
+            try t.expectEqual(@as(?Partial, if (b == 0 and i % 5 == 0 and i / 5 < cases.len) cases[i / 5] else null), places.path(p));
+        };
+        if (round == 0) try places.settle(a);
+    }
+}
 
 // Every visited node checks this set, but most buffers have no disabled nodes.
 pub const Inactive = struct {

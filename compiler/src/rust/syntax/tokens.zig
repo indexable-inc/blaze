@@ -4,6 +4,9 @@
 const std = @import("std");
 const ids = @import("../ids.zig");
 const lexer = @import("lexer.zig");
+const Near = @import("../../store/near.zig").Near;
+const Sparse = @import("../../store/sparse.zig").Sparse;
+const A = std.mem.Allocator;
 
 // Preserve the lexer prefix for bulk conversion.
 pub const Tag = blk: {
@@ -21,14 +24,62 @@ pub const Tokens = struct {
     tags: []const Tag,
     /// Identifiers, lifetimes and literals: their exact text. Others: `.empty`.
     /// A raw identifier drops `r#` and keeps the tag `raw_ident`.
-    text: []const ids.Symbol,
-    /// Null for a source file, whose tokens all have the root context.
-    origin: ?[]const Origin = null,
+    text: Words,
+    origin: Origins = .file,
     /// For a source file, the byte offset of each token.
-    starts: ?[]const u32 = null,
+    starts: ?Near = null,
     edition: ids.Edition,
     /// Rust macro matchers must leave extension syntax for later arms.
     extensions: bool = true,
+
+    pub const Words = union(enum) {
+        /// While something makes or parses them.
+        all: []const ids.Symbol,
+        /// Without those that are `.empty`.
+        few: struct { len: u32, words: Sparse(ids.Symbol) },
+
+        pub fn len(w: Words) usize {
+            return switch (w) {
+                .all => |x| x.len,
+                .few => |x| x.len,
+            };
+        }
+
+        pub inline fn at(w: Words, i: usize) ids.Symbol {
+            return switch (w) {
+                .all => |x| x[i],
+                .few => |x| x.words.get(@intCast(i)) orelse .empty,
+            };
+        }
+
+        /// Those from `start`, as many as `out` has.
+        pub fn copy(w: Words, out: []ids.Symbol, start: usize) void {
+            for (out, start..) |*x, i| x.* = w.at(i);
+        }
+
+        /// As small as they get. `a` holds them.
+        fn keep(w: Words, a: A) A.Error!Words {
+            const all = switch (w) {
+                .all => |x| x,
+                .few => return w,
+            };
+            var made: Sparse(ids.Symbol).Builder = try .init(a, all.len, all.len - std.mem.countScalar(ids.Symbol, all, .empty));
+            for (all, 0..) |x, i| if (x != .empty) made.put(@intCast(i), x);
+            return .{ .few = .{ .len = @intCast(all.len), .words = made.finish() } };
+        }
+    };
+
+    /// The tokens of a buffer: a copy in `a`, as small as it gets.
+    pub fn keep(self: Tokens, a: A) A.Error!Tokens {
+        if (self.text == .few) return self;
+        var out = self;
+        out.tags = try a.dupe(Tag, self.tags);
+        out.text = try self.text.keep(a);
+        out.origin = try self.origin.keep(a);
+        // A long list stays as it is, and `self` does not outlive its maker.
+        if (out.origin == .loose) out.origin = .{ .loose = try a.dupe(Origin, out.origin.loose) };
+        return out;
+    }
 
     /// A macro's body forgets how its own tokens were spaced, except around delimiters.
     pub const Spacing = enum(u2) {
@@ -65,11 +116,168 @@ pub const Tokens = struct {
         arguments: bool = false,
     };
 
+    pub const Origins = union(enum) {
+        /// A source file, whose tokens all have the root context.
+        file,
+        /// While a macro makes them, and where `Kept` has no room.
+        loose: []const Origin,
+        kept: Kept,
+
+        pub fn len(o: Origins) ?usize {
+            return switch (o) {
+                .file => null,
+                .loose => |x| x.len,
+                .kept => |k| k.words.len,
+            };
+        }
+
+        /// Not for a source file.
+        pub fn at(o: Origins, i: usize) Origin {
+            return switch (o) {
+                .file => unreachable,
+                .loose => |x| x[i],
+                .kept => |k| k.at(i),
+            };
+        }
+
+        /// As small as they get. `a` keeps them.
+        fn keep(o: Origins, a: A) A.Error!Origins {
+            const from = switch (o) {
+                .loose => |x| x,
+                else => return o,
+            };
+            const stack_runs = 256;
+            var stack: [stack_runs * @sizeOf(Run)]u8 align(@alignOf(Run)) = undefined;
+            var fixed = std.heap.FixedBufferAllocator.init(&stack);
+            const words = try a.alloc(Word, from.len);
+            errdefer a.free(words);
+            var runs: std.ArrayList(Run) = try .initCapacity(fixed.allocator(), stack_runs);
+            var spilled = false;
+            defer if (spilled) runs.deinit(a);
+            var last: usize = 0;
+            for (from, words) |x, *w| {
+                const n = runs.items.len;
+                if (n == 0 or !runs.items[last].holds(x)) {
+                    // A macro's own tokens and those of its arguments take turns.
+                    last = n;
+                    while (last > n -| 8) {
+                        last -= 1;
+                        if (runs.items[last].holds(x)) break;
+                    } else {
+                        last = n;
+                        if (n == Kept.most) {
+                            a.free(words);
+                            return o;
+                        }
+                        if (n == runs.capacity) {
+                            var more: std.ArrayList(Run) = try .initCapacity(a, 2 * n);
+                            more.appendSliceAssumeCapacity(runs.items);
+                            if (spilled) runs.deinit(a);
+                            runs = more;
+                            spilled = true;
+                        }
+                        // Some later tokens come from before this one.
+                        runs.appendAssumeCapacity(.{ .context = x.context, .buffer = x.span.buffer, .first = x.span.token -| (1 << 12), .edition = x.edition });
+                    }
+                }
+                w.* = .{
+                    .run = @intCast(last),
+                    .past = @intCast(x.span.token - runs.items[last].first),
+                    .joint = x.joint,
+                    .spacing = x.spacing,
+                    .wrap = x.wrap,
+                    .dollar = x.dollar,
+                    .arguments = x.arguments,
+                };
+            }
+            return .{ .kept = .{ .words = words, .runs = try a.dupe(Run, runs.items) } };
+        }
+    };
+
+    /// Tokens that lie near each other, of one buffer and context.
+    const Run = extern struct {
+        context: ids.Context,
+        buffer: ids.Buffer,
+        first: u32,
+        edition: ids.Edition,
+        zero: [3]u8 = @splat(0),
+
+        fn holds(r: Run, x: Origin) bool {
+            return r.context == x.context and r.buffer == x.span.buffer and r.edition == x.edition and
+                x.span.token >= r.first and x.span.token - r.first <= std.math.maxInt(@FieldType(Word, "past"));
+        }
+    };
+    const Word = packed struct(u32) { run: u12, past: u13, joint: bool, spacing: Spacing, wrap: Wrap, dollar: bool, arguments: bool };
+    pub const Kept = struct {
+        const most = 1 << 12;
+        words: []const Word,
+        runs: []const Run,
+
+        fn at(k: Kept, i: usize) Origin {
+            const w = k.words[i];
+            const run = k.runs[w.run];
+            return .{
+                .context = run.context,
+                .span = .{ .buffer = run.buffer, .token = run.first + w.past },
+                .edition = run.edition,
+                .joint = w.joint,
+                .spacing = w.spacing,
+                .wrap = w.wrap,
+                .dollar = w.dollar,
+                .arguments = w.arguments,
+            };
+        }
+    };
+
     pub fn context(self: *const Tokens, token: u32) ids.Context {
-        return if (self.origin) |o| o[token].context else .root;
+        return switch (self.origin) {
+            .file => .root,
+            .loose => |o| o[token].context,
+            .kept => |k| k.runs[k.words[token].run].context,
+        };
     }
 
     pub fn editionAt(self: *const Tokens, token: u32) ids.Edition {
-        return if (self.origin) |o| o[token].edition else self.edition;
+        return switch (self.origin) {
+            .file => self.edition,
+            .loose => |o| o[token].edition,
+            .kept => |k| k.runs[k.words[token].run].edition,
+        };
     }
 };
+
+test "rust.syntax kept origins are the ones that were made" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var random = std.Random.DefaultPrng.init(3);
+    const r = random.random();
+    // The last one has more runs than fit.
+    for ([_]struct { n: u32, buffers: u32, tokens: u32, kept: bool }{
+        .{ .n = 0, .buffers = 1, .tokens = 1, .kept = true },
+        .{ .n = 900, .buffers = 2, .tokens = 1 << 14, .kept = true },
+        .{ .n = 1500, .buffers = 300, .tokens = std.math.maxInt(u32), .kept = true },
+        .{ .n = 1 << 13, .buffers = 9, .tokens = std.math.maxInt(u32), .kept = false },
+    }) |case| {
+        const list = try a.alloc(Tokens.Origin, case.n);
+        for (list) |*x| x.* = .{
+            .context = @fromBackingInt(r.uintLessThan(u32, 3)),
+            .span = .{ .buffer = @fromBackingInt(r.uintLessThan(u32, case.buffers)), .token = r.uintLessThan(u32, case.tokens) },
+            .edition = r.enumValue(ids.Edition),
+            .joint = r.boolean(),
+            .spacing = r.enumValue(Tokens.Spacing),
+            .wrap = r.enumValue(Tokens.Wrap),
+            .dollar = r.boolean(),
+            .arguments = r.boolean(),
+        };
+        const tokens: Tokens = .{ .tags = &.{}, .text = .{ .all = &.{} }, .edition = .rust2015, .origin = try (Tokens.Origins{ .loose = list }).keep(a) };
+        try t.expectEqual(case.kept, tokens.origin == .kept);
+        try t.expectEqual(list.len, tokens.origin.len());
+        for (list, 0..) |x, i| {
+            try t.expectEqual(x, tokens.origin.at(i));
+            try t.expectEqual(x.context, tokens.context(@intCast(i)));
+            try t.expectEqual(x.edition, tokens.editionAt(@intCast(i)));
+        }
+    }
+}

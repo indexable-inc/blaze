@@ -72,6 +72,9 @@ pub const Options = struct {
     outputs: []const Proc = &.{},
     /// The system libraries that its build script wanted and that are not here: the crate can be checked, not linked.
     without: []const Str = &.{},
+    /// What its build script asked to be linked, and where to look, as it wrote them.
+    links: []const Str = &.{},
+    link_dirs: []const Str = &.{},
     /// Without one, a call of a procedural macro stays a gap.
     expander: ?proc_mod.Expander = null,
     /// Shared by the crates one thread builds in turn. A crate without one makes its own in its arena.
@@ -107,18 +110,19 @@ const Map = @import("../map.zig").Map;
 const List = std.ArrayList;
 const Slice = struct { start: usize = 0, len: usize = 0 };
 const Key = struct { owner: Def, name: Symbol };
-const BufferData = struct { tokens: tt.View, src: Str };
+const Text = @import("text.zig").Text;
+const Sparse = @import("../../store/sparse.zig").Sparse;
 
 pub const Spot = struct {
     file: Str,
-    bytes: Str,
+    text: *const Text,
     offset: u32,
     /// Bytes of the token there.
     len: usize,
     expanded: bool,
 
     pub fn line(s: Spot) u32 {
-        return @intCast(1 + std.mem.countScalar(u8, s.bytes[0..s.offset], '\n'));
+        return s.text.line(s.offset);
     }
 };
 
@@ -142,10 +146,14 @@ pub const Crate = struct {
     total: usize = 0,
     resolved: usize = 0,
     buffers: List(defs.Source) = .empty,
-    data: List(BufferData) = .empty,
+    /// Of each buffer: where the other end of each delimiter is.
+    mates: List(@FieldType(tt.View, "mates")) = .empty,
+    /// Of the buffers that were read from a file, by the crate or by `include!`.
+    texts: Map(ids.Buffer, Text) = .empty,
     rows: std.MultiArrayList(defs.Row) = .empty,
-    /// Most definitions share `plain`.
+    /// Without `places` once the crate is built: those are in `written`. Most definitions share one.
     metadata: List(*attrs_mod.Attrs) = .empty,
+    written: Sparse([]const Place) = .{},
     langs: List(Item) = .empty,
     diagnostics: List(Item) = .empty,
     issues: List(defs.Fault) = .empty,
@@ -297,7 +305,8 @@ pub const Crate = struct {
         return h.edges[r.start..][0..r.len];
     }
     pub fn attrs(c: *const Crate, d: Def) []const Place {
-        return c.home(d).metadata.items[d.index].places;
+        const h = c.home(d);
+        return h.written.get(d.index) orelse h.metadata.items[d.index].places;
     }
     pub fn gated(c: *const Crate, item: Def) bool {
         return c.needs(item) != null;
@@ -321,13 +330,13 @@ pub const Crate = struct {
         return c.buffers.items;
     }
     pub fn view(c: *const Crate, b: ids.Buffer) tt.View {
-        return c.data.items[@backingInt(b)].tokens;
+        return .{ .tokens = c.buffers.items[@backingInt(b)].tokens, .symbols = c.symbols, .buffer = b, .mates = c.mates.items[@backingInt(b)] };
     }
     pub fn ast(c: *const Crate, b: ids.Buffer) *const tree.Tree {
         return &c.sources()[@backingInt(b)].tree;
     }
     pub fn symbol(c: *const Crate, p: Place, t: tree.Token) Symbol {
-        return c.view(p.buffer).tokens.text[@backingInt(t)];
+        return c.view(p.buffer).tokens.text.at(@backingInt(t));
     }
     pub fn intern(c: *const Crate, s: Str) !Symbol {
         return try c.symbols.intern(s);
@@ -352,10 +361,10 @@ pub const Crate = struct {
             before = @backingInt(at.buffer);
             if (@backingInt(at.buffer) >= c.sources().len) return error.InvalidOffset;
             const src = &c.sources()[@backingInt(at.buffer)];
-            if (src.from != .call or c.builtins.files.contains(at.buffer)) return at;
-            if (src.tokens.origin) |origins| {
-                if (at.token >= origins.len) return error.InvalidOffset;
-                const o = origins[at.token];
+            if (src.from != .call or c.texts.contains(at.buffer)) return at;
+            if (src.tokens.origin.len()) |n| {
+                if (at.token >= n) return error.InvalidOffset;
+                const o = src.tokens.origin.at(at.token);
                 // An argument is older than the call. A buffer that is not is another crate's: `core`'s `macro mir` wrote the token.
                 if (o.context == .root and @backingInt(o.span.buffer) < @backingInt(at.buffer)) {
                     at = o.span;
@@ -372,16 +381,13 @@ pub const Crate = struct {
         const token = first orelse if (place.node != .none) @backingInt(c.ast(place.buffer).token(place.node)) else return null;
         const at = c.whence(place.buffer, token) catch |err| return if (err == error.InvalidOffset) null else err;
         const src = &c.sources()[@backingInt(at.buffer)];
-        const file, const bytes = if (c.builtins.files.get(at.buffer)) |x| .{ x.file, x.source } else switch (src.from) {
-            .file => |file| .{ file, c.data.items[@backingInt(at.buffer)].src },
-            .call => return null,
-        };
+        const written = c.texts.getPtr(at.buffer) orelse return null;
         const starts = src.tokens.starts orelse return null;
-        if (at.token >= starts.len or starts[at.token] >= bytes.len) return null;
+        if (at.token >= starts.len() or starts.at(at.token) >= written.len) return null;
         // An argument is where the person wrote it, whatever macro it went through.
         const o = c.view(place.buffer).origin(token);
         const added = place.buffer != at.buffer and (o.context != .root or o.span.buffer == place.buffer);
-        return .{ .file = file, .bytes = bytes, .offset = starts[at.token], .len = c.view(at.buffer).word(at.token).len, .expanded = added };
+        return .{ .file = written.file, .text = written, .offset = starts.at(at.token), .len = c.view(at.buffer).word(at.token).len, .expanded = added };
     }
     pub fn faults(c: *const Crate) []const defs.Fault {
         return c.issues.items;
@@ -450,7 +456,7 @@ pub const Crate = struct {
         }
     }
     pub fn record(c: *Crate, p: Place, r: defs.Partial) !void {
-        const old = try c.owners.record(c.a, p, c.ast(p.buffer).rows.len, r);
+        const old = try c.owners.record(c.work, p, c.ast(p.buffer).len(), r);
         const tag = c.ast(p.buffer).tag(p.node);
         if (tag == .path or tag == .use_tree) {
             if (old == null) c.total += 1 else if (old.?.res != .err) c.resolved -= 1;
@@ -542,7 +548,7 @@ pub const Crate = struct {
         return c.intern(marked);
     }
     pub fn resolvePath(c: *Crate, owner: Def, p: Place, ns: defs.Namespace, first: ?defs.Res) !defs.Partial {
-        try c.owners.put(c.a, p, c.ast(p.buffer).rows.len, owner);
+        try c.owners.put(c.work, p, c.ast(p.buffer).len(), owner);
         const t = c.ast(p.buffer);
         const q = t.as(.path, p.node);
         var small: [16]Symbol = undefined;
@@ -603,13 +609,15 @@ pub const Crate = struct {
         const d = try Def.init(c.options.id, @intCast(c.rows.len));
         try c.rows.append(c.work, r);
         try c.sites.append(c.work, c.current);
-        const own: *attrs_mod.Attrs = if (std.meta.eql(m, plain)) @constCast(&plain) else try c.a.create(attrs_mod.Attrs);
-        if (own != &plain) own.* = m;
-        try c.metadata.append(c.work, own);
+        try c.metadata.append(c.work, if (std.meta.eql(m, plain)) @constCast(&plain) else own: {
+            const own = try c.work.create(attrs_mod.Attrs);
+            own.* = m;
+            break :own own;
+        });
         if (m.procedural != null) c.procedural = true;
         if (m.lang) |s| try c.langs.append(c.a, .{ .name = s, .def = d });
         if (m.diagnostic) |s| try c.diagnostics.append(c.a, .{ .name = s, .def = d });
-        try c.owners.put(c.a, r.place, c.ast(r.place.buffer).rows.len, d);
+        try c.owners.put(c.work, r.place, c.ast(r.place.buffer).len(), d);
         return d;
     }
     pub fn parse(c: *Crate, v: tt.View, src: Str, from: @FieldType(defs.Source, "from"), kind: entry.Entry) !Place {
@@ -649,12 +657,14 @@ pub const Crate = struct {
     pub fn source(c: *Crate, parsed: files_mod.Parsed, from: @FieldType(defs.Source, "from")) !Place {
         var tokens = parsed.view;
         tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+        tokens.tokens = try tokens.tokens.keep(c.a);
         const kept = parsed.tree;
         const src = parsed.src;
         const p: Place = .{ .buffer = tokens.buffer, .node = parsed.node };
         try c.buffers.append(c.work, .{ .tokens = tokens.tokens, .tree = kept, .from = from });
-        try c.data.append(c.work, .{ .tokens = tokens, .src = src });
-        try c.owners.addBuffer(c.a, kept.rows.capacity);
+        try c.mates.append(c.work, tokens.mates);
+        if (from == .file) try c.texts.put(c.a, tokens.buffer, try .of(c.a, from.file, src));
+        try c.owners.addBuffer(c.work, kept.capacity());
         c.bytes += src.len;
         for (kept.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
         if (from == .call) try c.outputs.put(c.work, from.call, p);
@@ -663,10 +673,17 @@ pub const Crate = struct {
     /// Leave the lane: what later stages read moves to `c.a` at its exact size.
     fn settle(c: *Crate) !void {
         try c.table.settle(c.a);
+        try c.owners.settle(c.a);
         c.rows = try exact(defs.Row, c.a, c.rows, 0);
-        c.metadata = .fromOwnedSlice(try c.a.dupe(*attrs_mod.Attrs, c.metadata.items));
+        const all = c.metadata.items;
+        var n: usize = 0;
+        for (all) |m| n += @intFromBool(m.places.len != 0);
+        var places: Sparse([]const Place).Builder = try .init(c.a, all.len, n);
+        for (all, 0..) |m, i| if (m.places.len != 0) places.put(@intCast(i), m.places);
+        c.written = places.finish();
+        c.metadata = .fromOwnedSlice(try attrs_mod.Attrs.share(c.a, c.work, all));
         c.buffers = .fromOwnedSlice(try c.a.dupe(defs.Source, c.buffers.items));
-        c.data = .fromOwnedSlice(try c.a.dupe(BufferData, c.data.items));
+        c.mates = .fromOwnedSlice(try c.a.dupe(std.meta.Child(@TypeOf(c.mates.items)), c.mates.items));
         c.outputs = try c.outputs.clone(c.a);
         c.params = try c.params.clone(c.a);
         c.sites = .empty;
@@ -904,7 +921,7 @@ test "rust.names builtin dispatch uses declared keys and ignores local shadows" 
     try std.testing.expectEqualStrings("\"sample::nested\"", c.view(@fromBackingInt(2)).word(0));
     var seen = false;
     const buf: ids.Buffer = @fromBackingInt(1);
-    for (0..c.ast(buf).rows.len) |idx| {
+    for (0..c.ast(buf).len()) |idx| {
         const result = c.path(.{ .buffer = buf, .node = @fromBackingInt(@as(u32, @intCast(idx))) }) orelse continue;
         if (result.res == .def) {
             try std.testing.expectEqual(c.langItems()[0].def, result.res.def);

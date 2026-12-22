@@ -97,7 +97,7 @@ const Parser = struct {
         while (p.tag() == .pound) {
             const open = p.i + 1;
             if (open + 1 >= p.end or p.v.tokens.tags[open] != .l_bracket) return error.InvalidAsmAttribute;
-            const close = p.v.mate[open];
+            const close = p.v.mate(open);
             p.i = open + 1;
             if (!p.word("cfg")) return error.UnsupportedAsmAttribute;
             const ctx = p.context orelse return error.UnsupportedAsmAttribute;
@@ -107,7 +107,7 @@ const Parser = struct {
             p.i = close + 1;
         }
         if (stays) return true;
-        while (p.i < p.end and p.tag() != .comma) p.i = @max(p.i, p.v.mate[p.i]) + 1;
+        while (p.i < p.end and p.tag() != .comma) p.i = @max(p.i, p.v.mate(p.i)) + 1;
         return false;
     }
 

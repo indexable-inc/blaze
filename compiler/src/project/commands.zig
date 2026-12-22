@@ -15,6 +15,7 @@ const Settled = @import("settled.zig").Settled;
 const library_names = @import("library_names.zig");
 const Team = @import("../fast/team.zig").Team;
 const ids = @import("../rust/ids.zig");
+const archives = @import("archives.zig");
 const mono = @import("../rust/mono/mod.zig");
 const confined = @import("confined.zig");
 const executable = @import("../codegen/executable.zig");
@@ -97,15 +98,20 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         };
         if (lib.?.refused) |err| try w.print("the library is read again, because its image is refused: {t}\n", .{err});
     }
-    var p = try ready.open(a, shared orelse lib, io, o, if (settling != null) witness else null);
+    var above = o;
+    if (lib) |l| {
+        above.kept = .{ .library = l, .published = cache.src_dir };
+    }
+    var p = try ready.open(a, shared orelse lib, io, above, if (settling != null) witness else null);
     errdefer p.release();
     if (p.plan.macros) |m| if (m.sawAll()) {
         settling = null;
     };
+    if (lib) |l| if (l.dependencies) |d| if (d.refused) |err| try w.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
     const db = try a.create(session.Database);
     db.* = try p.front.queries(@intCast(workers.threadCount()));
     const built = now();
-    const at: ?verdicts.At = if (lib) |l| (if (l.place) |place| .{ .home = place.home, .base = place.key } else null) else null;
+    const at: ?verdicts.At = if (lib) |l| (if (l.place) |place| .{ .home = place.home, .base = place.key, .contents = if (l.dependencies) |d| d.contents else &.{} } else null) else null;
     const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, .{ .pool = workers });
     const whole = now() - built;
     const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
@@ -314,12 +320,17 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
         return null;
     }
     const start = now();
-    var product: mono.Product = .{ .target = target.convention() };
+    var absent: ?archives.Missing = null;
+    var product: mono.Product = .{ .target = target.convention(), .archives = try archives.find(a, io, root, &absent) };
+    if (absent) |x| {
+        try w.print("not built: `{s}`: the build script of `{s}` asks for lib{s}.a, which is in none of the directories that it names\n", .{ root.options.name, x.crate, x.library });
+        return null;
+    }
     mono.fromDatabase(a, db, root, workers, &product, null) catch |err| {
         try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err), stopped);
         return null;
     };
-    if (try mono.unlinked(product.module.extern_syms.items)) |import| {
+    if (try mono.unlinked(&product.module)) |import| {
         try w.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{ root.options.name, import.name, import.library.? });
         return null;
     }
@@ -487,7 +498,7 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
         const team: Team = .{ .pool = lease.pool };
         const stored = try verdicts.Verdicts.open(t.io, root);
         defer stored.close();
-        const keys = try verdicts.keys(a, &p.plan, p.keys, at.base, team);
+        const keys = try verdicts.keys(a, &p.plan, p.keys, at, team);
         try t.expectEqual(2, keys.len);
         for (keys, case[3]) |key, known| try t.expectEqual(known, try stored.has(key));
         try t.expectEqual(case[4], (try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, team)).status());

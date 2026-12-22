@@ -133,7 +133,7 @@ pub const Registry = struct {
         return (find(have.supers, trait, null) orelse return error.GapObjectUpcast).before;
     }
 
-    pub fn bind(self: *Registry, a: A, ts: ty.Types, module: *ssa.Module, instances: *const calls.Instances, known: ?*const records.Table, concrete: ty.Ty, info: Info, interface: ty.Ty, shape: Interface, entries: []const ty.Ty) !void {
+    pub fn bind(self: *Registry, a: A, ts: ty.Types, module: *ssa.Module, functions: usize, instances: *const calls.Instances, known: ?*const records.Table, concrete: ty.Ty, info: Info, interface: ty.Ty, shape: Interface, entries: []const ty.Ty) !void {
         const slots = shape.slots;
         if (ts.tag(interface) != .dynamic or entries.len == 0 or entries.len != slots.len or entries.len > std.math.maxInt(u29)) return error.InvalidVtable;
         const key: Key = .{ .source = concrete, .interface = interface };
@@ -145,7 +145,7 @@ pub const Registry = struct {
         defer a.free(ids);
         for (entries, slots, ids) |item, slot, *id| {
             const instance = instances.get(item) orelse return error.GapInstance;
-            if (instance.symbol != null or instance.id >= module.functions.items.len or ts.tag(item) != .fn_def or ts.tag(instance.signature) != .sig) return error.InvalidVtable;
+            if (instance.symbol != null or instance.id >= functions or ts.tag(item) != .fn_def or ts.tag(instance.signature) != .sig) return error.InvalidVtable;
             const sig = ts.get(instance.signature).sig;
             const types = ts.items(sig.tys);
             for (types) |arg| if (arg.sort != .ty) return error.InvalidVtableSignature;
@@ -377,7 +377,7 @@ test "rust.code virtual methods select signed relative entries and preserve rece
             try instances.put(a, impls[i], .{ .id = id, .signature = concrete_sig });
             try bodies.put(a, impls[i], f);
         }
-        try registry.bind(a, ts, &module, &instances, &known, word, .{ .size = 8, .alignment = 8 }, interface, .{ .slots = &methods }, &impls);
+        try registry.bind(a, ts, &module, module.functions.items.len, &instances, &known, word, .{ .size = 8, .alignment = 8 }, interface, .{ .slots = &methods }, &impls);
         var caller = try native.parse(a, "2 u64 u64 u64 u64 u64 u64; 3 copy 1; 4 copy 3; 5 copy 4; goto 1; ret");
         const locals = try a.dupe(g.LocalInfo, caller.locals);
         caller.locals = locals;

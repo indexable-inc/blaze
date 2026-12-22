@@ -171,7 +171,7 @@ fn written(c: *const Crate, buf: ids.Buffer) struct { file: []const u8, depth: u
         .file => |file| return .{ .file = included orelse file, .depth = depth },
         .call => |call| {
             depth += 1;
-            if (included == null) if (c.builtins.files.get(source)) |x| {
+            if (included == null) if (c.texts.get(source)) |x| {
                 included = x.file;
             };
             source = call.buffer;
@@ -598,7 +598,7 @@ const Walk = struct {
         var sub = ctx;
         sub.depth += 1;
         sub.macro_depth += 1;
-        if (c.builtins.files.get(buffer)) |file| sub.dir = Dir.root(file.file);
+        if (c.texts.get(buffer)) |file| sub.dir = Dir.root(file.file);
         return sub;
     }
     fn expanded(w: *Walk, ctx: Context, out: Place) anyerror!void {

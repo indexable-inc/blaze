@@ -14,7 +14,8 @@ pub const Use = struct { place: defs.Place, item: Def, feature: ids.Symbol };
 /// by types, so the body check answers for those through `Crate.needs`.
 pub fn uses(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use)) !void {
     for (c.sources(), 0..) |*source, b| {
-        for (source.tree.rows.items(.tag), 0..) |tag, i| {
+        for (0..source.tree.len()) |i| {
+            const tag = source.tree.tag(@fromBackingInt(@as(u32, @intCast(i))));
             if (tag != .path and tag != .use_tree) continue;
             const place: defs.Place = .{ .buffer = @fromBackingInt(@as(u32, @intCast(b))), .node = @fromBackingInt(@as(u32, @intCast(i))) };
             const r = c.path(place) orelse continue;
@@ -98,14 +99,15 @@ pub fn allowed(c: *const Crate, at: defs.Place, token: tree.Token, feature: ids.
 /// Whether an expansion holds this token because the call's arguments do.
 fn passed(c: *const Crate, source: *const defs.Source, token: tree.Token) bool {
     const i = @backingInt(token);
-    const span = (source.tokens.origin orelse return false)[i].span;
+    if (source.tokens.origin == .file) return false;
+    const span = source.tokens.origin.at(i).span;
     const args = switch (c.ast(source.from.call.buffer).get(source.from.call.node)) {
         inline .item_macro_call, .ty_macro, .pat_macro, .stmt_macro, .expr_macro => |x| x.args,
         else => return false,
     };
     const v = c.view(source.from.call.buffer);
     for (@backingInt(args.start)..@backingInt(args.end)) |n| {
-        if (std.meta.eql(v.origin(@intCast(n)).span, span)) return v.tokens.text[n] == source.tokens.text[i];
+        if (std.meta.eql(v.origin(@intCast(n)).span, span)) return v.tokens.text.at(n) == source.tokens.text.at(i);
     }
     return false;
 }
@@ -116,7 +118,7 @@ fn allows(c: *const Crate, macro: Def, feature: ids.Symbol) bool {
     const args = h.ast(p.buffer).as(.attr, p.node).args;
     const v = h.view(p.buffer);
     for (@backingInt(args.start)..@backingInt(args.end)) |i| {
-        if (tt.ident(v.tokens.tags[i]) and v.tokens.text[i] == feature) return true;
+        if (tt.ident(v.tokens.tags[i]) and v.tokens.text.at(i) == feature) return true;
     }
     return false;
 }

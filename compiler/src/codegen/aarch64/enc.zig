@@ -473,6 +473,32 @@ pub inline fn adr(rd: u5, byte_delta: i21) u32 {
     return 0x1000_0000 | (immlo << 29) | (immhi << 5) | rd;
 }
 
+/// `word` at address `pc` with its half of the address `target`: see `ssa.Machine.Ref.Part`. Null: it is no
+/// instruction that has one, or `target` is too far or not aligned for it.
+pub fn half(word: u32, low: bool, pc: u64, target: u64) ?u32 {
+    switch (low) {
+        false => {
+            if (word & 0x9F00_0000 != 0x9000_0000) return null;
+            const delta = @as(i64, @intCast(target >> 12)) - @as(i64, @intCast(pc >> 12));
+            if (delta < -(1 << 20) or delta >= 1 << 20) return null;
+            return adrp(@truncate(word), @intCast(delta));
+        },
+        true => {
+            const rest: u32 = @truncate(target & 0xFFF);
+            const scale: u5 = if (word & 0x7FC0_0000 == 0x1100_0000)
+                0
+            else if (word & 0x3B00_0000 != 0x3900_0000)
+                return null
+            else if (word & 0x0480_0000 == 0x0480_0000)
+                4
+            else
+                @intCast(word >> 30);
+            if (rest & ((@as(u32, 1) << scale) - 1) != 0) return null;
+            return word & ~@as(u32, 0xFFF << 10) | (rest >> scale) << 10;
+        },
+    }
+}
+
 pub inline fn adrp(rd: u5, page_delta: i21) u32 {
     const u21_bits: u32 = @as(u21, @bitCast(page_delta));
     const immlo: u32 = u21_bits & 0x3;

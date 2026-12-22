@@ -81,8 +81,9 @@ const Chain = struct {
     first: u32 = none,
     watch: u32 = none,
 };
-const Contribution = packed struct(u64) { slot: u32, id: u32 };
+const Subscription = packed struct(u64) { slot: u32, id: u32 };
 const Candidate = struct {
+    id: u32,
     binding: ?Binding,
     next: u32,
     glob: bool,
@@ -138,9 +139,8 @@ pub const Table = struct {
     uses: List(Pending) = .empty,
     positions: Map(defs.Place, u32) = .empty,
     watches: List(Watch) = .empty,
-    watched: Map(Contribution, void) = .empty,
+    watched: Map(Subscription, void) = .empty,
     candidates: List(Candidate) = .empty,
-    contributions: Map(Contribution, u32) = .empty,
     events: List(Event) = .empty,
 
     pub fn init(a: A, symbols: *Symbols, root: Def) !Table {
@@ -219,14 +219,14 @@ pub const Table = struct {
     /// While items are collected: `settle` drops what it reads.
     pub fn defined(t: *const Table, scope: Def, ns: Ns, name: Symbol) ?Def {
         const slot = t.slots.get(.{ .scope = scope, .name = name, .ns = ns }) orelse return null;
-        const i = t.contributions.get(.{ .slot = slot, .id = none }) orelse return null;
+        const i = t.candidate(slot, none) orelse return null;
         return t.candidates.items[i].binding.?.def;
     }
 
     pub fn define(t: *Table, scope: Def, ns: Ns, name: Symbol, def: Def, vis: Vis) !void {
         if (name == t.underscore or name == .empty) return;
         const key: Key = .{ .scope = scope, .name = name, .ns = ns };
-        if (if (t.slots.get(key)) |slot| t.contributions.get(.{ .slot = slot, .id = none }) else null) |i| {
+        if (if (t.slots.get(key)) |slot| t.candidate(slot, none) else null) |i| {
             const old = t.candidates.items[i].binding.?;
             if (old.def != def) {
                 try t.faults.append(t.a, .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0), .code = .duplicate, .text = t.symbols.get(name) });
@@ -318,30 +318,36 @@ pub const Table = struct {
         }
     };
 
+    /// What import `id` put on a slot, or an item with `none`. Few give the same name, and `Best` reads them all anyway.
+    fn candidate(t: *const Table, at: u32, id: u32) ?u32 {
+        var i = t.chains.items[at].first;
+        while (i != none) : (i = t.candidates.items[i].next) if (t.candidates.items[i].id == id) return i;
+        return null;
+    }
+
     fn offer(t: *Table, key: Key, id: u32, binding: ?Binding) !void {
         const at = if (binding == null) t.slots.get(key) orelse return else try t.getSlot(key);
-        const source: Contribution = .{ .slot = at, .id = id };
-        if (binding == null and !t.contributions.contains(source)) return;
+        const old = t.candidate(at, id);
+        if (binding == null and old == null) return;
         const slot = &t.chains.items[at];
-        const entry = try t.contributions.getOrPut(t.a, source);
-        if (!entry.found_existing) {
+        if (old == null) {
             if (slot.first == none) {
                 const m = try t.ensureModule(key.scope);
                 try m.keys.append(t.a, key);
             }
-            entry.value_ptr.* = @intCast(t.candidates.items.len);
-            try t.candidates.append(t.a, .{ .next = slot.first, .glob = id != none and t.uses.items[id].use.glob, .binding = binding });
-            slot.first = entry.value_ptr.*;
+            const new: u32 = @intCast(t.candidates.items.len);
+            try t.candidates.append(t.a, .{ .id = id, .next = slot.first, .glob = id != none and t.uses.items[id].use.glob, .binding = binding });
+            slot.first = new;
         } else {
-            const prev = &t.candidates.items[entry.value_ptr.*].binding;
+            const prev = &t.candidates.items[old.?].binding;
             if (std.meta.eql(prev.*, binding)) return;
             prev.* = binding;
         }
-        var best: Best = if (entry.found_existing) .{} else .{ .binding = t.winners.items[at], .weak = slot.weak };
+        var best: Best = if (old != null) .{} else .{ .binding = t.winners.items[at], .weak = slot.weak };
         var i = slot.first;
         while (i != none) {
             const c = t.candidates.items[i];
-            i = if (entry.found_existing) c.next else none;
+            i = if (old != null) c.next else none;
             best.take(t, c);
         }
         slot.weak = best.weak;
@@ -354,12 +360,12 @@ pub const Table = struct {
     fn offered(t: *const Table, key: Key, id: u32) ?Binding {
         if (t.uses.items[id].use.scope != key.scope) return null;
         const at = t.slots.get(key) orelse return null;
-        return t.candidates.items[t.contributions.get(.{ .slot = at, .id = id }) orelse return null].binding;
+        return t.candidates.items[t.candidate(at, id) orelse return null].binding;
     }
 
     /// The winner that a slot has when nobody asks `id`.
     fn without(t: *const Table, at: u32, id: u32) ?Binding {
-        const skip = t.contributions.get(.{ .slot = at, .id = id });
+        const skip = t.candidate(at, id);
         var best: Best = .{};
         var i = t.chains.items[at].first;
         while (i != none) : (i = t.candidates.items[i].next) {
@@ -584,7 +590,7 @@ pub const Table = struct {
         var i: usize = 0;
         while (i < t.events.items.len) : (i += 1) {
             // A self-invalidating alias cycle cannot yield a usable fixed point.
-            if (i > 64 * (1 + t.uses.items.len + t.contributions.count() + t.watches.items.len)) {
+            if (i > 64 * (1 + t.uses.items.len + t.candidates.items.len + t.watches.items.len)) {
                 const last = for (0..t.events.items.len - i) |k| {
                     if (t.events.items[i + k] == .check) break t.events.items[i + k].check;
                 } else 0;
@@ -627,7 +633,6 @@ pub const Table = struct {
         t.watches = .empty;
         t.watched = .empty;
         t.candidates = .empty;
-        t.contributions = .empty;
         t.events = .empty;
         t.faults = .empty;
         t.a = undefined;

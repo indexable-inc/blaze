@@ -14,7 +14,16 @@ pub const Behavior = enum { copy, move, drop };
 pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 /// `bare`: every field of the type is a parameter itself or mentions none, so
 /// the type is covariant.
-const Constructor = struct { index: u32, count: usize, owner: ids.Def, overlay: bool, bare: bool };
+pub const Constructor = struct {
+    index: u32,
+    count: usize,
+    owner: ids.Def,
+    overlay: bool,
+    bare: bool,
+    /// A variant's declared value: `after` more than the constant `value`, or than nothing.
+    value: ?ids.Def,
+    after: u32,
+};
 pub const Destructors = IdMap(ty.Ty, void);
 /// An instance has no lifetimes left to check, so its loans are proved in the generic body.
 pub const Part = enum {
@@ -518,8 +527,15 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             } else true;
             if (!plain) break false;
         } else true;
+        var start: ?ids.Def = null;
+        var after: u32 = 0;
         for (info.variants, 0..) |v, n| {
-            const entry: Constructor = .{ .index = @intCast(n), .count = v.fields.len, .owner = owner, .overlay = info.kind == .union_, .bare = bare };
+            if (v.discriminant == .explicit) {
+                start = v.discriminant.explicit;
+                after = 0;
+            }
+            const entry: Constructor = .{ .index = @intCast(n), .count = v.fields.len, .owner = owner, .overlay = info.kind == .union_, .bare = bare, .value = start, .after = after };
+            after += 1;
             try facts.constructors.put(a, v.def, entry);
             if (v.constructor) |ctor| try facts.constructors.put(a, ctor, entry);
             if (v.shape == .record) for (v.fields, 0..) |field, j| {

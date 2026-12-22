@@ -9,10 +9,43 @@ const Start = @import("../imports.zig").Start;
 const Def = ids.Def;
 const Snapshot = Crate.Snapshot;
 const Key = struct { scope: Def, name: ids.Symbol };
+const Block = struct { scope: Def, buffer: ids.Buffer };
+/// `attr` is the token of the attribute that gave `macro`.
+const Given = struct { attr: u32, macro: Def };
 
 pub const Emitted = struct {
     names: IdMap(Key, std.ArrayList(Def)) = .empty,
     added: u32 = 0,
+    /// What attributes on the statements of a block gave it. The walk over a body
+    /// does not enter their output, so it brings these into scope itself.
+    blocks: IdMap(Block, std.ArrayList(Given)) = .empty,
+
+    /// The macros that attributes in `buffer` gave `scope`, in the order in which they enter it.
+    pub fn given(self: *const Emitted, c: *const Crate, scope: Def, buffer: ids.Buffer) []const Given {
+        const list = self.blocks.getPtr(.{ .scope = scope, .buffer = buffer }) orelse return &.{};
+        std.mem.sortUnstable(Given, list.items, c, struct {
+            fn less(x: *const Crate, a: Given, b: Given) bool {
+                return if (a.attr != b.attr) a.attr < b.attr else before(x, a.macro, b.macro);
+            }
+        }.less);
+        return list.items;
+    }
+    fn give(self: *Emitted, c: *Crate, scope: Def, d: Def) !void {
+        const block = c.row(scope).place.buffer;
+        var buffer = c.row(d).place.buffer;
+        var home: ?@TypeOf(c.row(d).place) = null;
+        while (buffer != block) switch (c.buffers.items[@backingInt(buffer)].from) {
+            .file => break,
+            .call => |at| {
+                if (c.ast(at.buffer).tag(at.node) == .attr) home = at;
+                buffer = at.buffer;
+            },
+        };
+        const at = home orelse return;
+        const slot = try self.blocks.getOrPut(c.a, .{ .scope = scope, .buffer = at.buffer });
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        try slot.value_ptr.append(c.a, .{ .attr = @backingInt(c.ast(at.buffer).token(at.node)), .macro = d });
+    }
 
     fn earlier(c: *const Crate, left: Snapshot, right: Snapshot) bool {
         var a = left;
@@ -42,6 +75,7 @@ pub const Emitted = struct {
             const len = list.items.len;
             const size = len & (0 -% len);
             if (size > 1) std.mem.sortUnstable(Def, list.items[len - size ..], c, before);
+            if (scope != c.table.root and c.row(scope).name == .empty) try self.give(c, scope, d);
             if (scope == c.table.root or !c.metadata.items[scope.index].macro_use) break;
             scope = c.scope(c.row(scope).parent);
         }
@@ -205,14 +239,14 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
     const tags = v.tokens.tags;
     const single = node == .item_macro and tags[i] == .l_paren;
     if (node == .item_macro and !single) {
-        end = v.mate[i];
+        end = v.mate(i);
         i += 1;
     }
     while (i < end) {
-        const close = v.mate[i];
+        const close = v.mate(i);
         if (close <= i or close >= end) return error.InvalidMatcher;
         const rhs = close + 1 + @as(u32, if (single) 0 else 1);
-        if (rhs >= end or (!single and tags[close + 1] != .fat_arrow) or v.mate[rhs] <= rhs or v.mate[rhs] >= end) return error.InvalidTemplate;
+        if (rhs >= end or (!single and tags[close + 1] != .fat_arrow) or v.mate(rhs) <= rhs or v.mate(rhs) >= end) return error.InvalidTemplate;
         const key: Crate.Arm = .{ .def = d, .at = i };
         const matcher = c.matchers.get(key) orelse blk: {
             const compiled = try @import("../match.zig").compile(c.a, scratch, v, i + 1, close);
@@ -224,7 +258,7 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
             const context: ids.Context = @fromBackingInt(@as(u32, @intCast(c.contexts.items.len)));
             const mode = transparency(c, d);
             const caller = source.tokens.context(raw_first -| 1);
-            return @import("../transcribe.zig").marked(c.a, scratch, v, rhs + 1, v.mate[rhs], input, caps, .{
+            return @import("../transcribe.zig").marked(c.a, c.work, scratch, v, rhs + 1, v.mate(rhs), input, caps, .{
                 .context = if (mode == .transparent) caller else context,
                 .crate_keyword = if (mode == .@"opaque") context else .root,
                 .dollar_crate = context,
@@ -237,7 +271,7 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
                 },
             });
         }
-        i = v.mate[rhs] + 1;
+        i = v.mate(rhs) + 1;
         if (i < end and (tags[i] == .semi or tags[i] == .comma)) i += 1;
     }
     return error.NoRuleMatched;

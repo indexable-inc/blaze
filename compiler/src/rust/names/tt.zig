@@ -1,10 +1,10 @@
-//! One delimiter index per buffer. An unmatched opener holds the previous
-//! stack head in its own slot until its closer overwrites it.
+//! One delimiter index per buffer.
 const std = @import("std");
 const lexer = @import("../syntax/lexer.zig");
 const ids = @import("../ids.zig");
 const Tokens = @import("../syntax/tokens.zig").Tokens;
 const Tag = @import("../syntax/tokens.zig").Tag;
+const Sparse = @import("../../store/sparse.zig").Sparse;
 const A = std.mem.Allocator;
 
 pub const Symbols = @import("../symbols.zig").Symbols;
@@ -13,16 +13,22 @@ pub const View = struct {
     tokens: Tokens,
     symbols: *Symbols,
     buffer: ids.Buffer,
-    mate: []const u32,
+    /// Where the other end of each delimiter is.
+    mates: Sparse(u32),
+
+    /// The other end of a delimiter; any other token itself.
+    pub inline fn mate(self: View, i: u32) u32 {
+        return self.mates.get(i) orelse i;
+    }
 
     pub fn word(self: View, i: u32) []const u8 {
-        const text = self.tokens.text[i];
+        const text = self.tokens.text.at(i);
         if (text != .empty) return self.symbols.get(text);
         return spelling(self.tokens.tags[i]);
     }
 
     pub fn origin(self: View, i: u32) Tokens.Origin {
-        if (self.tokens.origin) |o| return o[i];
+        if (self.tokens.origin != .file) return self.tokens.origin.at(i);
         return .{
             .context = .root,
             .span = .{ .buffer = self.buffer, .token = i },
@@ -42,47 +48,54 @@ pub const View = struct {
         const tags = self.tokens.tags;
         if (i + 1 >= tags.len) return false;
         const size = self.word(i).len + @as(usize, if (tags[i] == .raw_ident) 2 else 0);
-        return starts[i + 1] - starts[i] == size;
+        return starts.at(i + 1) - starts.at(i) == size;
     }
 };
 
 pub fn lex(a: A, symbols: *Symbols, src: []const u8, edition: ids.Edition) !View {
-    return lexInto(a, a, symbols, src, edition);
+    return lexInto(a, a, symbols, src, edition, .spelled);
 }
 /// For a source file: what stays lives in `keep`, the rest in `scratch`.
-pub fn lexInto(keep: A, scratch: A, symbols: *Symbols, src: []const u8, edition: ids.Edition) !View {
-    return index(keep, symbols, try @import("../syntax/source.zig").lexInto(keep, scratch, symbols, src, edition), @fromBackingInt(0));
+pub fn lexInto(keep: A, scratch: A, symbols: *Symbols, src: []const u8, edition: ids.Edition, docs: @import("../syntax/source.zig").Docs) !View {
+    return index(keep, symbols, try @import("../syntax/source.zig").lexInto(keep, scratch, symbols, src, edition, docs), @fromBackingInt(0));
 }
 pub fn ident(tag: Tag) bool {
     return @backingInt(tag) <= @backingInt(Tag.kw_gen) and @as(lexer.TokenTag, @fromBackingInt(@backingInt(tag))).isAnyKeywordOrIdent();
 }
 pub fn index(a: A, symbols: *Symbols, tokens: Tokens, buffer: ids.Buffer) !View {
     const n = tokens.tags.len;
-    if (n == 0 or tokens.tags[n - 1] != .eof or n > std.math.maxInt(u32) or tokens.text.len != n)
+    if (n == 0 or tokens.tags[n - 1] != .eof or n > std.math.maxInt(u32) or tokens.text.len() != n)
         return error.InvalidTokenBuffer;
-    if (tokens.origin) |o| if (o.len != n) return error.InvalidTokenBuffer;
-    if (tokens.starts) |s| if (s.len != n) return error.InvalidTokenBuffer;
+    if (tokens.origin.len()) |o| if (o != n) return error.InvalidTokenBuffer;
+    if (tokens.starts) |s| if (s.len() != n) return error.InvalidTokenBuffer;
 
-    const mate = try a.alloc(u32, n);
+    var count: usize = 0;
+    for (tokens.tags) |tag| count += @intFromBool(closer(tag) != null or isClose(tag));
+    var mates: Sparse(u32).Builder = try .init(a, n, count);
+    const list = &mates.values;
     const empty = std.math.maxInt(u32);
+    // The number of the innermost open delimiter among the delimiters. Its value is that of the one around it.
     var top: u32 = empty;
+    const at = try a.alloc(u32, count);
+    defer a.free(at);
     for (tokens.tags, 0..) |tag, pos| {
         const i: u32 = @intCast(pos);
         if (tag == .invalid or (tag == .eof and i + 1 != n)) return error.InvalidToken;
+        const k: u32 = @intCast(list.items.len);
         if (closer(tag) != null) {
-            mate[i] = top;
-            top = i;
+            at[k] = i;
+            mates.put(i, top);
+            top = k;
         } else if (isClose(tag)) {
-            if (top == empty or closer(tokens.tags[top]) != tag) return error.MismatchedDelimiter;
-            mate[i] = top;
-            top = mate[top];
-            mate[mate[i]] = i;
-        } else {
-            mate[i] = i;
+            if (top == empty or closer(tokens.tags[at[top]]) != tag) return error.MismatchedDelimiter;
+            mates.put(i, at[top]);
+            const around = list.items[top];
+            list.items[top] = i;
+            top = around;
         }
     }
     if (top != empty) return error.UnclosedDelimiter;
-    return .{ .tokens = tokens, .symbols = symbols, .buffer = buffer, .mate = mate };
+    return .{ .tokens = tokens, .symbols = symbols, .buffer = buffer, .mates = mates.finish() };
 }
 
 fn closer(tag: Tag) ?Tag {
@@ -173,10 +186,10 @@ test "rust.names token tree indexes both directions and keeps token provenance" 
     defer syms.deinit();
     var v = try lex(a, syms, "fn r#fn([a::b], {})", .rust2021);
     v.buffer = @fromBackingInt(42);
-    try t.expectEqualSlices(u32, &.{ 0, 1, 11, 7, 4, 5, 6, 3, 8, 10, 9, 2, 12 }, v.mate);
+    for ([_]u32{ 0, 1, 11, 7, 4, 5, 6, 3, 8, 10, 9, 2, 12 }, 0..) |mate, i| try t.expectEqual(mate, v.mate(@intCast(i)));
     try t.expectEqualStrings("fn", v.word(1));
     try t.expectEqualStrings("::", v.word(5));
-    try t.expectEqual(v.tokens.text[0], v.tokens.text[1]);
+    try t.expectEqual(v.tokens.text.at(0), v.tokens.text.at(1));
     try t.expect(v.origin(4).joint);
     try t.expectEqual(v.buffer, v.origin(4).span.buffer);
     try t.expectError(error.MismatchedDelimiter, lex(a, syms, "([)]", .rust2021));
@@ -242,7 +255,7 @@ pub fn macroInput(a: A, v: View, first: u32, last: u32, as: Doc) !Input {
         const tag = v.tokens.tags[i];
         var origin = v.origin(i);
         if (tag != .doc_outer and tag != .doc_inner) {
-            rows.appendAssumeCapacity(.{ .tag = tag, .text = v.tokens.text[i], .origin = origin });
+            rows.appendAssumeCapacity(.{ .tag = tag, .text = v.tokens.text.at(i), .origin = origin });
             continue;
         }
         const string = try docLiteral(a, v.word(i), as);
@@ -260,6 +273,6 @@ pub fn macroInput(a: A, v: View, first: u32, last: u32, as: Doc) !Input {
         }
     }
     rows.appendAssumeCapacity(.{ .tag = .eof, .text = .empty, .origin = v.origin(last) });
-    const result = try index(a, v.symbols, .{ .tags = rows.items(.tag), .text = rows.items(.text), .origin = rows.items(.origin), .edition = v.tokens.edition }, v.buffer);
+    const result = try index(a, v.symbols, .{ .tags = rows.items(.tag), .text = .{ .all = rows.items(.text) }, .origin = .{ .loose = rows.items(.origin) }, .edition = v.tokens.edition }, v.buffer);
     return .{ .view = result, .start = 0, .end = @intCast(count) };
 }
