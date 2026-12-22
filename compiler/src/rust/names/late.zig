@@ -191,7 +191,14 @@ const Walk = struct {
             const k = w.key(t.token(segments[0]), .local);
             first = w.lexical(k);
         }
-        const r = try w.c.resolvePath(w.owner, w.at, ns, first);
+        var r = try w.c.resolvePath(w.owner, w.at, ns, first);
+        // A module shadows a primitive as a prefix, never as a bare type.
+        if (ns == .types and p.global == .no and p.qself == .none and segments.len == 1 and r.res == .def and w.c.row(r.res.def).kind == .module) {
+            const word = w.c.text(w.c.symbol(w.at, t.token(segments[0])));
+            if (std.meta.stringToEnum(@import("../types/ty.zig").Prim, word)) |prim| {
+                if (prim != .never) r.res = .{ .prim = prim };
+            }
+        }
         try w.c.record(w.at, r);
         const old = w.phase;
         defer w.phase = old;
