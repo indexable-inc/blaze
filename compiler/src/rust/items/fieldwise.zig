@@ -1,4 +1,5 @@
-//! Impls that promise something of every field. E0204: a value is copied bit by bit, so each is `Copy`.
+//! Impls that promise something of every field. E0204: a value is copied bit by bit, so each is `Copy`, and one that
+//! is a constant parameter is compared field by field, so each can be one.
 //! E0367: a destructor that runs while compiling ends the fields there too, so each is `[const] Destruct`.
 const std = @import("std");
 const query = @import("../types/query.zig");
@@ -7,13 +8,13 @@ const ty = @import("../types/ty.zig");
 const Def = @import("../ids.zig").Def;
 const propagate = @import("coherence.zig").propagate;
 
-pub fn check(q: anytype, d: Def, i: *const query.Impl, comptime item: enum { copy, drop }) query.Error!void {
+pub fn check(q: anytype, d: Def, i: *const query.Impl, comptime item: enum { copy, drop, const_param_ty }) query.Error!void {
     const need: Def = switch (item) {
-        .copy => i.trait.?.def,
+        .copy, .const_param_ty => i.trait.?.def,
         .drop => if (i.trait.?.constness == .not) return else q.lang(.destruct) orelse return,
     };
-    const at = field(q, d, i, need, if (item == .copy) .not else .maybe) catch |err| return propagate(q, d, err);
-    if (at) |f| return q.fail(f, if (item == .copy) "E0204" else "E0367");
+    const at = field(q, d, i, need, if (item == .drop) .maybe else .not) catch |err| return propagate(q, d, err);
+    if (at) |f| return q.fail(f, if (item == .drop) "E0367" else "E0204");
 }
 
 fn field(q: anytype, d: Def, i: *const query.Impl, need: Def, constness: ty.Constness) anyerror!?Def {
@@ -32,8 +33,11 @@ fn field(q: anytype, d: Def, i: *const query.Impl, need: Def, constness: ty.Cons
     const env = try a.alloc(ty.Arg, facts.len);
     for (env, facts) |*arg, fact| arg.* = .of(.ty, try types.fold.eraseFree(ts, fact));
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &memo, try ts.list(env));
+    // The library's own impls need the feature too.
+    const whole = q.langOf(need) == .const_param_ty and !@import("data.zig").hasFeature(q, .{ .crate = d.crate, .index = 0 }, "unsized_const_params");
     for ((try q.adt(self.def)).variants) |variant| for (variant.fields) |f| {
         const t = try types.fold.substEraseFree(ts, try q.typeOf(f), self.args);
+        if (whole and @import("wf.zig").unsizes(ts, t)) return f;
         const goal = try ts.make(.{ .is_trait = .{ .regions = 0, .trait = need, .args = try ts.list(&.{.of(.ty, t)}), .polarity = .positive, .constness = constness } });
         switch ((try solver.prove(goal)).status) {
             .yes => {},
