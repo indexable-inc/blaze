@@ -18,7 +18,7 @@ pub const Made = struct { body: *const Stored, signature: T };
 fn made(queue: anytype, key: T, body: g.Body, flags: ty.SigFlags) !void {
     const stored = try queue.a.create(Stored);
     stored.* = try .of(queue.a, queue.a, queue.scratch, body, &.{});
-    try queue.made.put(queue.a, key, .{ .body = stored, .signature = try signature(queue, &body, T.no_args, flags) });
+    try queue.made.put(queue.a, key, .{ .body = stored, .signature = try signature(queue, &stored.head, T.no_args, flags) });
 }
 
 /// A coroutine's own functions come with its owner's graph too: `poll` or `next`, and what ends it.
@@ -79,7 +79,7 @@ fn coroutine(queue: anytype, f: anytype) !?T {
 }
 
 /// The coroutine that a function of one takes: `&mut C`, pinned or not.
-fn receiverOf(ts: ty.Types, b: *const g.Body) !@FieldType(ty.Kind, "coroutine") {
+fn receiverOf(ts: ty.Types, b: *const g.Head) !@FieldType(ty.Kind, "coroutine") {
     var t = b.locals[1].ty;
     if (ts.tag(t) == .adt) t = ts.items(ts.get(t).adt.args)[0].term();
     if (ts.tag(t) != .ref or ts.tag(ts.get(t).ref.ty) != .coroutine) return error.InvalidClosureReceiver;
@@ -263,7 +263,7 @@ const Builder = struct {
     }
 };
 
-fn signature(queue: anytype, b: *const g.Body, args: T, flags: ty.SigFlags) !T {
+fn signature(queue: anytype, b: *const g.Head, args: T, flags: ty.SigFlags) !T {
     const parts = try queue.scratch.alloc(ty.Arg, b.args + 1);
     for (parts[0..b.args], b.locals[1..][0..b.args]) |*part, info| part.* = .of(.ty, try queue.represent(info.ty, args));
     parts[b.args] = .of(.ty, try queue.represent(b.locals[0].ty, args));

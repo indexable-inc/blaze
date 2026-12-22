@@ -31,7 +31,7 @@ pub const Family = struct {
     children: []const Stored,
 
     /// `Stored` in a file. The columns lie at `at` after the front, and then the bytes of the questions.
-    const Part = struct { head: g.Body, lens: Lens, at: u32, len: u32, asks: ?Asks };
+    const Part = struct { head: g.Head, lens: Lens, at: u32, len: u32, asks: ?Asks };
     const Asks = struct { drops: []const questions.Drop, asked: Ends, once: Ends };
     /// How long each is.
     const Ends = std.enums.EnumFieldStruct(questions.Side, u32, null);
@@ -134,9 +134,7 @@ pub const Family = struct {
 /// A graph as it waits for its instances. Each needs columns of its own to put its answers into, so what they
 /// would copy is kept squeezed, in a tenth of the memory, and opened once per instance.
 pub const Stored = struct {
-    /// Without `promoted`, `statement_origins` and what `Columns` lists, which are empty here. Only `locals` has its
-    /// start, down to the last argument: that is the signature.
-    head: g.Body,
+    head: g.Head,
     promoted: []const *const Stored,
     bytes: []const u8,
     lens: [columns.len]u32,
@@ -153,18 +151,15 @@ pub const Stored = struct {
 
     /// The body in the memory of `a`, but for `bytes` in that of `passing`.
     pub fn of(a: A, passing: A, scratch: A, whole: g.Body, promoted: []const *const Stored) !Stored {
-        var out: Stored = .{ .head = whole, .promoted = promoted, .bytes = undefined, .lens = undefined };
-        out.head.promoted = &.{};
-        out.head.statement_origins = &.{};
+        // Only the checks read these, and they are done.
+        for ([_]usize{ whole.annotations.len, whole.written.len, whole.claims.len, whole.frozen.len }) |n| std.debug.assert(n == 0);
+        var out: Stored = .{ .head = try bodies.copy(a, g.Head.of(&whole)), .promoted = promoted, .bytes = undefined, .lens = undefined };
         var w: squeeze.Writer = .{ .by = {}, .a = scratch };
         inline for (columns, &out.lens) |name, *len| {
             const column = @field(whole, name);
             len.* = std.math.cast(u32, column.len) orelse return error.GapBodySize;
             try w.all(column);
-            @field(out.head, name) = &.{};
         }
-        out.head.locals = whole.locals[0..@min(whole.locals.len, whole.args + 1)];
-        out.head = try bodies.copy(a, out.head);
         out.bytes = try passing.dupe(u8, w.bytes.items);
         return out;
     }
@@ -209,7 +204,9 @@ pub const Stored = struct {
 
     /// The whole graph, but for its promoted constants.
     pub fn body(s: *const Stored, a: A) !g.Body {
-        var out = s.head;
+        var out: g.Body = undefined;
+        inline for (comptime std.meta.fieldNames(g.Head)) |name| @field(out, name) = @field(s.head, name);
+        inline for (.{ "statement_origins", "promoted", "annotations", "written", "claims", "frozen" }) |name| @field(out, name) = &.{};
         const opened = try s.open(a);
         inline for (columns) |name| @field(out, name) = @field(opened, name);
         return out;
