@@ -216,21 +216,23 @@ fn address(m: *x86.Memory, inner: []const u8) Error!void {
     var buffer: [4][]const u8 = undefined;
     const parts = try asmr.split(inner, &buffer);
     try need(parts.len <= 3);
-    if (eql(u8, parts[0], "%rip")) {
+    if (eql(u8, parts[0], "%rip") or eql(u8, parts[0], "%eip")) {
         m.rip = true;
+        m.width = if (parts[0][1] == 'e') 4 else 8;
         return need(parts.len == 1);
     }
     if (parts[0].len != 0) {
         const r = x86.register(parts[0][1..]) orelse return error.InvalidOperands;
-        try need(parts[0][0] == '%' and r.class == .gp and r.size == 8);
+        try need(parts[0][0] == '%');
+        try m.add(r);
         m.base = r.n;
     }
     if (parts.len == 1) return;
     try need(parts[1].len > 1 and parts[1][0] == '%');
     const r = x86.register(parts[1][1..]) orelse return error.InvalidOperands;
     // The stack pointer is no index.
-    try need(r.class == .vector or (r.class == .gp and r.size == 8 and r.n != 4));
-    if (r.class == .vector) m.lanes = r.size;
+    try need(r.class == .vector or r.n != 4);
+    if (r.class == .vector) m.lanes = r.size else try m.add(r);
     m.upper = r.upper;
     m.index = r.n;
     if (parts.len == 3) m.scale = switch (try asmr.evaluate(parts[2])) {

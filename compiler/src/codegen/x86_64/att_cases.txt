@@ -216,6 +216,9 @@ f30fb8c8 popcntl %eax, %ecx
 f3480fb808 popcntq (%rax), %rcx
 f30fbdc8 lzcntl %eax, %ecx
 480fbdc8 bsrq %rax, %rcx
+6467458b13 movl %fs:(%r11d), %r10d
+6567488b448808 movq %gs:8(%eax,%ecx,4), %rax
+678d07 leal (%edi), %eax
 66410f00c2 sldtw %r10w
 66410f00c2 sldt %r10w
 480f00c8 strq %rax
@@ -603,6 +606,19 @@ c4e3716b0030 vfmaddsd %xmm3, (%rax), %xmm1, %xmm0
 c4e3f568c320 vfmaddps %ymm3, %ymm2, %ymm1, %ymm0
 c4e3f17bc320 vfnmaddsd %xmm3, %xmm2, %xmm1, %xmm0
 c4e3f16dc320 vfmsubpd %xmm3, %xmm2, %xmm1, %xmm0
+65674d8b13 movq %gs:(%r11d), %r10
+65678908 movl %ecx, %gs:(%eax)
+678b442404 movl 0x4(%esp), %eax
+67418d448864 leal 0x64(%r8d,%ecx,4), %eax
+67488d4500 leaq (%ebp), %rax
+67664183450005 addw $0x5, (%r13d)
+64670f2800 movaps %fs:(%eax), %xmm0
+67c4c16c5809 vaddps (%r9d), %ymm2, %ymm1
+6762f16c48584801 vaddps 0x40(%eax), %zmm2, %zmm1
+67c4e261920c90 vgatherdps %xmm3, (%eax,%xmm2,4), %xmm1
+67488b0508000000 movq 0x8(%eip), %rax
+67488b04dd10000000 movq 0x10(,%ebx,8), %rax
+6567ff02 incl %gs:(%edx)
 0f01c2 vmlaunch
 0f01c3 vmresume
 0f01c4 vmxoff

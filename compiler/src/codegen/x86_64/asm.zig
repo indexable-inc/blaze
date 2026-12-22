@@ -36,11 +36,19 @@ pub const Memory = struct {
     /// How often one element is repeated, if the text says so.
     times: u8 = 0,
     scale: u2 = 0,
+    /// Bytes of the registers that make the address, once there is one. The upper half of four counts as zero.
+    width: u8 = 0,
     disp: i32 = 0,
     /// Relative to the next instruction.
     rip: bool = false,
     symbol: ?u32 = null,
     label: ?[]const u8 = null,
+
+    /// One more register of the address.
+    pub fn add(m: *Memory, r: Reg) Error!void {
+        try need(r.class == .gp and (r.size == 8 or r.size == 4) and (m.width == 0 or m.width == r.size));
+        m.width = r.size;
+    }
 };
 pub const Operand = union(enum) { reg: Reg, mem: Memory, imm: i128, name: []const u8 };
 
@@ -153,12 +161,14 @@ pub fn terms(m: *Memory, low: []const u8, text: []const u8) Error!void {
     }
 }
 fn term(m: *Memory, s: []const u8, named: []const u8, negative: bool) Error!void {
-    if (eql(u8, s, "rip")) {
+    if (eql(u8, s, "rip") or eql(u8, s, "eip")) {
         m.rip = true;
+        m.width = if (s[0] == 'e') 4 else 8;
         return need(!negative);
     }
     if (register(s)) |r| {
-        try need(r.class == .gp and r.size == 8 and !negative);
+        try need(!negative);
+        try m.add(r);
         if (m.base == null) m.base = r.n else if (m.index == null) m.index = r.n else return error.InvalidOperands;
         // The stack pointer is no index.
         if (m.index == 4 and m.scale == 0) std.mem.swap(?u4, &m.base, &m.index);
@@ -168,8 +178,8 @@ fn term(m: *Memory, s: []const u8, named: []const u8, negative: bool) Error!void
         const a = std.mem.trim(u8, s[0..star], " \t");
         const b = std.mem.trim(u8, s[star + 1 ..], " \t");
         const r, const by = if (register(a)) |r| .{ r, b } else if (register(b)) |r| .{ r, a } else return displace(m, s, negative);
-        try need((r.class == .vector or (r.class == .gp and r.size == 8)) and !negative);
-        if (r.class == .vector) m.lanes = r.size;
+        try need(!negative);
+        if (r.class == .vector) m.lanes = r.size else try m.add(r);
         m.upper = r.upper;
         const scale: u2 = switch (try asmr.evaluate(by)) {
             1 => 0,
@@ -263,7 +273,10 @@ pub fn emit(o: *Output, f: Form) Error!void {
         if (x.high) high = true else if (x.n > 3 and x.n < 8) rex |= 0x40;
     };
     if (high and rex != 0) return error.InvalidOperands;
-    if (rm) |x| if (x == .mem) if (x.mem.segment) |s| try o.bytes.append(o.a, s);
+    if (rm) |x| if (x == .mem) {
+        if (x.mem.segment) |s| try o.bytes.append(o.a, s);
+        if (x.mem.width == 4) try o.bytes.append(o.a, 0x67);
+    };
     const prefixes: u8 = switch (f.prefix) {
         0 => 0,
         0x66 => 1,

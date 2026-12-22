@@ -415,6 +415,20 @@ c4e3f16dc320 vfmsubpd xmm0, xmm1, xmm2, xmm3
 0500 .word 5
 0500 .short 5
 6162 .ascii "ab"
+6467458b13 mov r10d, fs:[r11d]
+65674d8b13 mov r10, gs:[r11d]
+65678908 mov gs:[eax], ecx
+678b442404 mov eax, [esp + 4]
+67418d448864 lea eax, [r8d + 4*ecx + 100]
+67488d4500 lea rax, [ebp]
+67664183450005 add word ptr [r13d], 5
+64670f2800 movaps xmm0, fs:[eax]
+67c4c16c5809 vaddps ymm1, ymm2, [r9d]
+6762f16c48584801 vaddps zmm1, zmm2, [eax + 64]
+67c4e261920c90 vgatherdps xmm1, [eax + xmm2*4], xmm3
+67488b0508000000 mov rax, [eip + 8]
+67488b04dd10000000 mov rax, [ebx*8 + 16]
+6567ff02 inc dword ptr gs:[edx]
 0f01c2 vmlaunch
 0f01c3 vmresume
 0f01c4 vmxoff
