@@ -18,18 +18,31 @@ declarations. It does not measure name resolution, parsing or whole-library spee
 
 ## Real roots
 
-For the pinned workspace, pass the aggregate last so both rungs use its plan.
+Names, items, bodies and flow use the same sysroot plan. Pass the library
+directory for the entire dependency closure. Passing members selects their
+results. Corpus roots automatically share the pinned libraries and index.
 
 ```sh
 zig build ladder -Doptimize=ReleaseFast -- --rung=items "$library"/{core,alloc,std} --failures
-zig build ladder -Doptimize=ReleaseFast -- --rung=items "$library/sysroot" "$subset" --unlocked
+zig build ladder -Doptimize=ReleaseFast -- --rung=items "$subset" --unlocked --jobs=4
+zig build ladder -Doptimize=ReleaseFast -- --score --jobs=4
 ```
+
+The score includes the pinned sysroot and the first 300 corpus roots. Reserve
+`--score --all` for the final 5,000-root measurement. Each mode replaces its
+own snapshot in `~/.blaze/ladder-{300,5000}.tsv` after comparing common roots.
+The lex and syntax columns count source files loaded by names. Their time
+is included in names. The top five reasons rank sole blockers on each rung.
 
 For a subset, use a directory with the first 300 rows of the corpus
 `top5000.tsv` and symlinks to its `src` and `index`. Item diagnostics group by
 definition and syntax kind. Missing registry sources include the package
 selected by the planner when available. Answers count completed queries.
 An incomplete index or failed checks still prevent crate completion.
+Corpus runs charge arena reservations and symbol storage against a shared
+6 GB budget. A rejected allocation can surface as `CorpusMemoryLimit`.
+Registry caches above 64 MiB are recycled between roots. Use `/usr/bin/time -l`
+on the ReleaseFast ladder executable for peak RSS including allocator overhead.
 
 ## Ownership
 

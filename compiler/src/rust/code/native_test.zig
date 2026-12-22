@@ -564,9 +564,9 @@ test "rust.code native float casts agree with the evaluator" {
     defer arena.deinit();
     const a = arena.allocator();
     for ([_]ty.Prim{ .f32, .f64 }) |float| {
-        for ([_]g.BinaryOp{ .add, .sub, .mul, .div, .eq, .ne, .lt, .le, .gt, .ge }) |op| {
+        for ([_]g.BinaryOp{ .add, .sub, .mul, .div, .rem, .eq, .ne, .lt, .le, .gt, .ge }) |op| {
             const out = switch (op) {
-                .add, .sub, .mul, .div => float,
+                .add, .sub, .mul, .div, .rem => float,
                 else => ty.Prim.bool,
             };
             const source = try std.fmt.allocPrint(a, "2 {s} {s} {s}; 0 {s} 1 2; ret", .{ @tagName(out), @tagName(float), @tagName(float), @tagName(op) });

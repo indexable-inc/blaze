@@ -71,11 +71,16 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     const insts = &m.functions.items[id].insts;
     insts.set(insts.len - 3, .{ .op = .nop, .ty = .void });
     insts.items(.op)[insts.len - 2] = .copy;
+    var fault = try builder("fault");
+    defer fault.deinit();
+    try fault.trap();
+    const fault_id = try m.addFunction(a, try fault.finish());
     var covered: std.EnumSet(ssa.Op) = .{};
     for (m.functions.items) |f| for (f.insts.items(.op)) |op| covered.insert(op);
     try std.testing.expectEqual(std.EnumSet(ssa.Op).len, covered.count());
     var c = try x.compileModule(a, &m, .native);
     defer c.deinit(a);
+    try expect(has(c.functionBytes(fault_id), &.{ 0x0f, 0x0b }));
     const code = c.functionBytes(id);
     for ([_]u8{ 0x58, 0x5c, 0x59, 0x5e, 0x51 }) |opcode| try expect(has(code, &.{ 0xf2, 0x0f, opcode }));
     try expect(std.mem.count(u8, code, "\x0f\x2e") >= 4);

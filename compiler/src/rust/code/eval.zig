@@ -40,6 +40,7 @@ pub const Frame = struct {
     vtables: *virtual.Loaded,
     drops: ?*const dispatch.Table,
     functions: *dispatch.Functions,
+    checks: ?@import("calls.zig").Checks,
     fuel: *u64,
     elements: std.ArrayList(u128) = .empty,
 
@@ -103,7 +104,7 @@ pub const Frame = struct {
         if (self.ts.tag(t) == .fn_ptr) return .{ .size = 8, .alignment = 8 };
         if (slices.fat(self.ts, t)) return .{ .size = 16, .alignment = 8 };
         if (self.ts.tag(t) == .array) return (try self.array(t)).shape;
-        if (t == ty.Ty.unit) return .{ .size = 0, .alignment = 1 };
+        if (t == ty.Ty.unit or t == ty.Ty.never) return .{ .size = 0, .alignment = 1 };
         if (self.ts.tag(t) == .ptr or self.ts.tag(t) == .ref) {
             _ = try self.pointee(t);
             return .{ .size = 8, .alignment = 8 };
@@ -368,7 +369,10 @@ pub const Frame = struct {
                 }
                 for (self.elements.items, 0..) |bits, i| try self.write(try arr.at(self.mem, dst.address, i), bits);
             },
-            .runtime_check => return error.GapRuntimeCheck,
+            .runtime_check => |kind| {
+                if (dst.t != ty.Ty.bool) return error.InvalidCheckType;
+                try self.write(dst, @intFromBool((self.checks orelse return error.GapRuntimeCheck).enabled(kind)));
+            },
         }
     }
 
@@ -391,7 +395,6 @@ pub const Frame = struct {
 
     fn invoke(self: *Frame, call: @FieldType(graph.Terminator, "call"), bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
         if (call.unwind != .unreachable_) return error.GapCallUnwind;
-        const target = call.target orelse return error.GapDivergingCall;
         const item = try self.functions.callee(self, call.callee);
         if (self.ts.tag(item) != .fn_def) return error.GapCallee;
         const operands = try range(graph.Operand, self.body.operands, call.args);
@@ -399,12 +402,13 @@ pub const Frame = struct {
         const callee = bodies.get(if (resolved) |v| v.item else item) orelse return error.GapInstance;
         if (operands.len != callee.args or operands.len >= callee.locals.len) return error.CallArity;
         const dest = try self.place(call.dest);
+        if ((call.target == null) != (dest.t == ty.Ty.never)) return error.InvalidDivergingCall;
         if (dest.t != callee.locals[0].ty) return error.CallResultType;
         if (resolved) |v| {
             if (try self.pointee(callee.locals[1].ty) != v.receiver.t) return error.InvalidVtableReceiver;
             try self.callBody(callee, operands[1..], dest, v.receiver, bodies, fuel, depth);
         } else try self.callBody(callee, operands, dest, null, bodies, fuel, depth);
-        return target;
+        return call.target orelse error.ReturnFromNever;
     }
 
     fn drop(self: *Frame, d: @FieldType(graph.Terminator, "drop"), bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
@@ -427,7 +431,7 @@ pub const Frame = struct {
         const locals = try self.a.alloc(?Pointer, callee.locals.len);
         defer self.a.free(locals);
         @memset(locals, null);
-        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .functions = self.functions, .fuel = fuel };
+        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .checks = self.checks, .functions = self.functions, .fuel = fuel };
         defer child.elements.deinit(self.a);
         for (locals, 0..) |_, i| try child.live(i);
         // Copy provenance with the argument bytes. Allocation identities stay
@@ -457,7 +461,7 @@ pub const Frame = struct {
             for (try range(graph.Statement, self.body.statements, block.statements)) |stmt| try self.execute(stmt);
             current = switch (block.terminator) {
                 .goto => |next| next,
-                .return_ => return,
+                .return_ => if (self.body.locals[0].ty == ty.Ty.never) return error.ReturnFromNever else return,
                 .switch_int => |s| blk: {
                     const v = try self.operand(s.value);
                     const int = try Int.of(self.ts, s.ty);
@@ -495,7 +499,7 @@ pub fn evalProgram(a: A, ts: ty.Types, body: *const graph.Body, args: []const u1
     return program(a, ts, body, args, bodies, fuel, .{});
 }
 
-pub const Options = struct { vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, drops: ?*const dispatch.Table = null };
+pub const Options = struct { checks: ?@import("calls.zig").Checks = null, vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, drops: ?*const dispatch.Table = null };
 pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, opts: Options) !u128 {
     var vtables: virtual.Loaded = .{ .registry = opts.vtables };
     defer vtables.deinit(a);
@@ -512,7 +516,7 @@ pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, 
     const locals = try a.alloc(?Pointer, body.locals.len);
     defer a.free(locals);
     @memset(locals, null);
-    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .functions = &functions };
+    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .checks = opts.checks, .functions = &functions };
     defer frame.elements.deinit(a);
 
     for (locals, 0..) |_, i| try frame.live(i);
