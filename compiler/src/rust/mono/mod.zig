@@ -1568,7 +1568,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         }
         try queue.finish(workers);
         // Nothing here runs before the roots.
-        if (queue.sections.starts.len != 0) return error.GapLinkSection;
+        if (queue.sections.begins()) return error.GapLinkSection;
         return;
     }
     if (out.test_mode) return @import("test_program.zig").build(&queue, root, workers);
@@ -1625,7 +1625,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     }
     if (measurement) |m| return queue.measure(m.backing, m.coverage, workers, null);
     try queue.finish(workers);
-    if (wrap or queue.sections.starts.len != 0) {
+    if (wrap or queue.sections.begins()) {
         var b = try ssa.SsaBuilder.init(a, "", &.{ .u64, .u64 }, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
