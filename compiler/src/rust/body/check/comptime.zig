@@ -87,7 +87,7 @@ pub fn blame(c: anytype) void {
     const f = if (c.failure) |*f| f else return;
     const who = c.table.loops.culprit orelse return;
     switch (f.code) {
-        .unsatisfied_bound, .no_method, .invalid_operand, .projection_mismatch => {},
+        .unsatisfied_bound, .undecided_bound, .call_inputs, .call_arity, .closure_kind, .no_method, .invalid_operand, .assigned_operand, .unary_operand, .not_indexable, .not_dereferencable, .projection_mismatch => {},
         else => return,
     }
     f.origin = who.loop;

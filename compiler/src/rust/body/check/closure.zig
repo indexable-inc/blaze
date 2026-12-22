@@ -373,7 +373,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         .alias => return error.UnnormalizedClosureExpectation,
         else => &.{},
     } else &.{};
-    if (expected.len != 0 and expected.len != x.params.len + 1) return c.fault(e, .mismatched_types, .err, hint.?);
+    if (expected.len != 0 and expected.len != x.params.len + 1) return c.fault(e, .call_arity, .err, hint.?);
     const args = try c.a.alloc(ty.Arg, x.params.len + 1);
     // Each lifetime left out of an input that the source writes is any lifetime.
     const quantified = try c.a.alloc(ty.Arg, x.params.len + 1);
@@ -471,7 +471,7 @@ pub fn close(c: anytype) anyerror!void {
     for (s.open.items) |*o| {
         var out = s.closures.items[o.index];
         try capture(c, o.at, o.scope, &changes, o.x, &out, &o.scope.given);
-        if (o.asked) |kind| if (@backingInt(out.kind) > @backingInt(kind)) return c.fault(o.at, .unsatisfied_bound, c.expr_ty[@backingInt(o.at)], .err);
+        if (o.asked) |kind| if (@backingInt(out.kind) > @backingInt(kind)) return c.fault(o.at, .closure_kind, c.expr_ty[@backingInt(o.at)], .err);
         out.known = .all;
         try suspend_(c, o.at, o.scope, &changes, o.x, &out);
         s.closures.items[o.index] = out;

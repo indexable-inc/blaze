@@ -444,9 +444,7 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
             if (w.ready.items.len == 0) break;
         } else return error.ObligationDepth;
     }
-    if (final) for (w.slots.items) |slot| {
-        if (slot.state != .done) return c.fault(slot.goal.at, .type_annotations_needed, slot.goal.pred, .err);
-    };
+    if (final) if (try @import("refusal.zig").undecided(c)) |open| return c.fault(open[0], open[1].code, open[1].left, .err);
     if (final) try w.grounded(c);
 }
 
@@ -679,6 +677,16 @@ pub fn deferProjections(c: anytype, at: Expr, term: T) !T {
     return result;
 }
 
+/// Whether the call at `e` goes through a trait such as `Fn`.
+fn overloaded(c: anytype, e: Expr) bool {
+    if (comptime !@hasField(@TypeOf(c.*), "expr_ty")) return false;
+    const x = c.b.exprs[@backingInt(e)];
+    if (x != .call) return false;
+    var t = c.table.shallow(c.expr_ty[@backingInt(x.call.callee)]);
+    while (c.ts.tag(t) == .ref) t = c.table.shallow(c.ts.get(t).ref.ty);
+    return c.ts.tag(t) != .fn_def and c.ts.tag(t) != .fn_ptr;
+}
+
 /// The last `hidden` parameters come from the scope of the call.
 fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool, hidden: u32, expected: ?T) anyerror!T {
     const s = c.ts.get(try deferProjections(c, e, sig)).sig;
@@ -689,7 +697,7 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
     if (all.len - 1 < outside) return c.fault(e, .argument_count, .err, .err);
     const inputs = all[@intFromBool(receiver) .. all.len - 1 - hidden];
     if (if (s.flags.variadic) args.len < inputs.len else args.len != inputs.len)
-        return c.fault(e, if (s.flags.variadic) .variadic_argument_count else .argument_count, .err, .err);
+        return c.fault(e, if (s.flags.variadic) .variadic_argument_count else if (overloaded(c, e)) .closure_argument_count else .argument_count, .err, .err);
     // `Pin::set(value: P::Target)`: an argument can need the type that the projection has already.
     if (c.ts.flags(sig).has_alias) for (inputs, c.ts.items(c.ts.get(sig).sig.tys)[@intFromBool(receiver)..][0..inputs.len]) |x, declared|
         if (c.ts.tag(declared.term()) == .alias and c.ts.tag(c.table.shallow(x.term())) == .infer) break try solve(c, false);
@@ -1023,7 +1031,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
         }
         if (!miss.retry()) break;
     }
-    if (miss.private) return error.PrivateMethod;
+    if (miss.private) return c.fault(e, .private_item, initial, .err);
     return c.fault(e, .no_method, initial, .err);
 }
 

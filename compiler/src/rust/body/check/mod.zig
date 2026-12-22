@@ -185,7 +185,8 @@ pub fn Context(comptime Q: type) type {
         irrefutable: bool = false,
 
         pub const Refused = @import("../../types/infer.zig").Error || error{Reported};
-        pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) Refused {
+        pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) anyerror {
+            if (code == .unsatisfied_bound) if (try @import("refusal.zig").of(c, e, left, right)) |own| return c.report(c.b.expr_origins[@backingInt(e)], own.code, own.left, own.right);
             return c.report(c.b.expr_origins[@backingInt(e)], code, left, right);
         }
         /// Resolves now: the probe that fails here rolls back the variables it made.
