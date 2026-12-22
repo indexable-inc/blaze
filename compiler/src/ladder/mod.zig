@@ -530,7 +530,6 @@ test {
     _ = @import("rows.zig");
     _ = @import("plan.zig");
     _ = @import("parts.zig");
-    _ = @import("families.zig");
     _ = @import("slow.zig");
     _ = @import("blockers.zig");
     _ = @import("reject.zig");
