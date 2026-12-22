@@ -21,13 +21,18 @@ fn lower(a: A, ts: ty.Types, b: *const g.Body, facts: ?Facts) !g.Body {
     if (b.phase != .built) return error.ExpectedBuiltBody;
     var rewrite = false;
     var drops = false;
+    var suspended = false;
     for (b.blocks) |block| switch (block.terminator) {
         .false_edge, .false_unwind => rewrite = true,
         .drop => |d| {
             if (facts == null and d.place.path.len != 0) return error.GapProjectedDrop;
             drops = true;
         },
-        .yield => return error.GapCoroutineTransform,
+        .yield => if (facts == null) {
+            return error.GapCoroutineTransform;
+        } else {
+            suspended = true;
+        },
         .assert, .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .call, .tail_call, .asm_ => {},
     };
     for (b.statements) |stmt| switch (stmt) {
@@ -39,7 +44,7 @@ fn lower(a: A, ts: ty.Types, b: *const g.Body, facts: ?Facts) !g.Body {
         .set_discriminant, .storage_dead, .storage_live, .assume, .copy_nonoverlapping => {},
     };
     var out = b.*;
-    out.phase = .lowered;
+    out.phase = if (suspended) .checked else .lowered;
     out.annotations = &.{};
     if (!drops and !rewrite) return out;
 
@@ -252,7 +257,8 @@ const Pass = struct {
             .assert => |x| try s.consume(x.cond, o),
             .asm_ => return error.GapAsmDropFlag,
             .goto, .drop, .tail_call, .return_, .unreachable_, .unwind_resume, .unwind_terminate => {},
-            .false_edge, .false_unwind, .yield => unreachable,
+            .yield => |y| try s.consume(y.value, o),
+            .false_edge, .false_unwind => unreachable,
         }
     }
 

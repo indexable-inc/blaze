@@ -4,6 +4,7 @@ const typed = @import("../body/typed.zig");
 const ty = @import("../types/ty.zig");
 const ids = @import("../ids.zig");
 const g = @import("graph.zig");
+pub const coroutine = @import("drops/coroutine.zig");
 pub const build = @import("build/mod.zig").build;
 pub const validate = @import("validate.zig").validate;
 pub const Fault = @import("fault.zig").Fault;
@@ -14,11 +15,14 @@ pub fn run(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const typ
     return lower(a, ts, &b);
 }
 pub fn runWithItems(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, edition: ids.Edition, overflow: bool) !Result {
-    const facts = try @import("build/facts.zig").collect(a, ts, q, t, output);
+    const facts = try @import("build/facts.zig").collect(a, ts, q, h, t, output);
     const b = try @import("build/mod.zig").withFacts(a, ts, h, t, output, edition, overflow, facts);
-    return lower(a, ts, &b);
+    return finish(a, ts, &b, q, facts);
 }
 pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
+    return finish(a, ts, b, null, .{});
+}
+fn finish(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !Result {
     try validate(b);
     if (try @import("check/init.zig").check(a, b)) |f| return .{ .fault = f };
     for (b.statements, b.statement_origins) |st, o| {
@@ -42,10 +46,15 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
         };
     }
     if (try @import("check/borrow.zig").check(a, b)) |f| return .{ .fault = f };
-    const body = try @import("drops/mod.zig").elaborate(a, ts, b);
+    if (comptime @TypeOf(q) != @TypeOf(null)) {
+        if (try @import("check/regions.zig").check(a, ts, q, b)) |f| return .{ .fault = f };
+    }
+    const body = try @import("drops/mod.zig").elaborateWithFacts(a, ts, b, facts);
     try validate(&body);
+    if (body.phase == .checked) return .{ .body = try coroutine.transform(a, ts, &body) };
     return .{ .body = body };
 }
 test {
     _ = @import("test.zig");
+    _ = @import("drops/coroutine.zig");
 }

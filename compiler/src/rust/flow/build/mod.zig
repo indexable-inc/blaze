@@ -491,7 +491,14 @@ const Builder = struct {
                 s.start(try s.block());
             },
             .closure => return error.GapClosure,
-            .yield_ => return error.GapCoroutine,
+            .yield_ => |value| {
+                if (s.unwind(mark) == .cleanup) return error.GapSuspendedCleanup;
+                const payload = if (value.unwrap()) |x| try s.operand(x) else unit;
+                if (s.unwind(s.active.items.len) == .cleanup) return error.GapSuspendedCleanup;
+                const next = try s.block();
+                s.finish(.{ .yield = .{ .value = payload, .resume_at = next, .resume_arg = d, .on_drop = null } }, o);
+                s.start(next);
+            },
             .cast => |v| {
                 const from = s.ts.get(s.result(v.value));
                 const to = s.ts.get(t);
