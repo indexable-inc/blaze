@@ -96,6 +96,11 @@ const Compile = struct {
         var nullable = true;
         var i = first;
         while (i < last) {
+            // rustc has always read past a doc comment here, and crates rely on it.
+            if (tags[i] == .doc_outer or tags[i] == .doc_inner) {
+                i += 1;
+                continue;
+            }
             if (tags[i] != .dollar or terminalDollar(self.pat, i, last)) {
                 try self.emit(.{ .literal = i });
                 nullable = false;
@@ -635,6 +640,9 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
         const invalid = try tt.lex(a, symbols, src, .rust2021);
         try t.expectError(error.InvalidFragmentFollower, compile(a, a, invalid, 0, @intCast(invalid.tokens.tags.len - 1)));
     }
+    const noted = try tt.lex(a, symbols, "a /// said of b\n b", .rust2021);
+    const plain = try tt.lex(a, symbols, "a b", .rust2021);
+    try t.expect(try run(a, noted, 0, @intCast(noted.tokens.tags.len - 1), plain, 0, 2, null) != null);
     const single = try tt.lex(a, symbols, "x", .rust2021);
     const expr = try tt.lex(a, symbols, "$x:expr", .rust2021);
     const matcher = try compile(a, a, expr, 0, 4);

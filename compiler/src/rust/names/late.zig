@@ -533,7 +533,14 @@ pub const Walk = struct {
             .path => try w.path(n, .types),
             .segment => |p| try w.visit(p.args),
             .angle_args => |p| for (t.list(p.args)) |arg| try w.argument(arg),
-            .bound_use => |p| try w.many(p.args),
+            .bound_use => |p| for (t.list(p.args)) |arg| {
+                if (t.tag(arg) != .path) {
+                    try w.visit(arg);
+                    continue;
+                }
+                const name = w.c.symbol(w.at, t.token(t.list(t.as(.path, arg).segments)[0]));
+                try w.path(arg, if (w.c.candidate(w.owner, name, .types) != null) .types else .values);
+            },
             .paren_args => |p| {
                 try w.many(p.inputs);
                 try w.visit(p.output);
@@ -728,6 +735,7 @@ test "rust.names macros written in a loop use its label, and given blocks end st
         .{ "macro weak() { { static WORD: () = (); { fn g() {} &WORD; } } } fn f() { weak!(); weak!(); }", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { continue 'a } } next!(); } }", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } { next!() } } }", 0 },
+        .{ "trait T {} fn f<'a, U, const N: usize>(x: &'a U) -> impl T + use<'a, U, N> {}", 0 },
         // Not a label from the call, and not through a closure.
         .{ "macro_rules! next { () => { continue 'a } } fn f() { 'a: loop { next!(); } }", 1 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } || next!(); } }", 1 },
