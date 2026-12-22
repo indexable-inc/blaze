@@ -11,28 +11,14 @@ const A = std.mem.Allocator;
 
 /// What a lane answers. `scripts.zig` writes it.
 const Refusal = struct { id: S, script: S, err: S, detail: S };
-const Done = struct { good: bool, ran: []const S, refused: []const Refusal, compiled: usize, executions: usize, spent: Spent = .{} };
+const Done = struct { good: bool, ran: []const S, checking: []const S, refused: []const Refusal, compiled: usize, executions: usize, spent: Spent = .{} };
 
-/// Nanoseconds. Processor time counts every thread, and for scripts every process that was waited for.
+/// Nanoseconds in the lanes, and of processor time: for scripts that of every process that was waited for.
 pub const Spent = struct {
-    compiling: u64 = 0,
-    compiling_cpu: u64 = 0,
-    running: u64 = 0,
-    running_cpu: u64 = 0,
+    compiling: [2]u64 = @splat(0),
+    running: [2]u64 = @splat(0),
     /// Planning, reading and comparing.
-    other: u64 = 0,
-    other_cpu: u64 = 0,
-
-    pub fn add(s: *Spent, more: Spent) void {
-        inline for (comptime std.meta.fieldNames(Spent)) |name| @field(s, name) += @field(more, name);
-    }
-
-    pub fn processor(who: i32) u64 {
-        const use = std.posix.getrusage(who);
-        var total: u64 = 0;
-        for ([_]std.posix.timeval{ use.utime, use.stime }) |t| total += @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.usec)) * std.time.ns_per_us;
-        return total;
-    }
+    other: [2]u64 = @splat(0),
 };
 
 const Item = struct {
@@ -61,8 +47,8 @@ pub const Queue = struct {
     items: std.AutoArrayHashMapUnmanaged([32]u8, Item) = .empty,
     /// By root: its tasks.
     plans: std.ArrayList([]const u32) = .empty,
-    /// The scripts that have outputs, by id.
-    ran: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// The scripts that have outputs, by id. True for those that are for checking only, as a system library is missing.
+    ran: std.StringArrayHashMapUnmanaged(bool) = .empty,
     order: []u32 = &.{},
     lock: Io.Mutex = .init,
     changed: Io.Condition = .init,
@@ -165,7 +151,7 @@ pub const Queue = struct {
             const term = try child.?.wait(q.io);
             child = null;
             const how = try std.fmt.allocPrint(a, "{any}", .{term});
-            try q.finish(i, .{ .good = false, .ran = &.{}, .refused = &.{.{ .id = "", .script = item.name, .err = "CompilerDied", .detail = how }}, .compiled = 0, .executions = 0 });
+            try q.finish(i, .{ .good = false, .ran = &.{}, .checking = &.{}, .refused = &.{.{ .id = "", .script = item.name, .err = "CompilerDied", .detail = how }}, .compiled = 0, .executions = 0 });
         }
     }
 
@@ -209,9 +195,13 @@ pub const Queue = struct {
         q.settled += 1;
         q.compiled += done.compiled;
         q.executions += done.executions;
-        q.spent.add(done.spent);
+        inline for (comptime std.meta.fieldNames(Spent)) |name| for (&@field(q.spent, name), @field(done.spent, name)) |*sum, n| {
+            sum.* += n;
+        };
         const before = q.ran.count();
-        for (done.ran) |id| if (!q.ran.contains(id)) try q.ran.put(q.a, try q.a.dupe(u8, id), {});
+        for ([_][]const S{ done.ran, done.checking }, [_]bool{ false, true }) |ids, checking| {
+            for (ids) |id| if (!q.ran.contains(id)) try q.ran.put(q.a, try q.a.dupe(u8, id), checking);
+        }
         if (!done.good) {
             // Another script can have failed in its place, such as one that its own needs share.
             const why: Refusal = if (done.refused.len != 0) done.refused[done.refused.len - 1] else .{ .id = "", .script = "", .err = "NoOutput", .detail = "" };
@@ -252,15 +242,18 @@ pub const Queue = struct {
                 if (items[i].state != .good) break;
             } else whole += 1;
         }
+        var checking: usize = 0;
+        for (q.ran.values()) |only| checking += @intFromBool(only);
         var refused: usize = 0;
         var blocked: usize = 0;
         for (items) |item| {
             refused += @intFromBool(item.state == .refused);
             blocked += @intFromBool(item.state == .blocked);
         }
-        try q.w.print("build scripts: {d} have outputs, {d} refused, {d} wait for a refused one; {d} compiled and {d} started now\n", .{ q.ran.count(), refused, blocked, q.compiled, q.executions });
-        inline for (.{ .{ "compiling", q.spent.compiling, q.spent.compiling_cpu }, .{ "running", q.spent.running, q.spent.running_cpu }, .{ "other", q.spent.other, q.spent.other_cpu } }) |row| {
-            try q.w.print("{s}: {d} s in the lanes, {d} s of processor\n", .{ row[0], row[1] / std.time.ns_per_s, row[2] / std.time.ns_per_s });
+        try q.w.print("build scripts: {d} have outputs, {d} are for checking only, {d} refused, {d} wait for a refused one; {d} compiled and {d} started now\n", .{ q.ran.count() - checking, checking, refused, blocked, q.compiled, q.executions });
+        inline for (comptime std.meta.fieldNames(Spent)) |name| {
+            const wall, const processor = @field(q.spent, name);
+            try q.w.print("{s}: {d} s in the lanes, {d} s of processor\n", .{ name, wall / std.time.ns_per_s, processor / std.time.ns_per_s });
         }
         try q.w.print("roots: {d} of {d} have all they need, {d} not planned\n", .{ whole, q.plans.items.len, q.unplanned });
         var left = top;

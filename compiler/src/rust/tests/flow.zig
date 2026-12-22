@@ -365,6 +365,7 @@ test "rust.flow a pattern compares with a constant part by part" {
     inline for (.{
         .{ "fn g(x:P)->i32{match x{P0=>1,P{x:-3,..}=>2,_=>3}} fn f()->i32{g(P0)*1000+g(P{x:-3,y:(true,0.25)})*100+g(P{x:-3,y:(false,0.5)})*10+g(P{x:3,y:(true,0.5)})}", 1223 },
         .{ "fn g(x:&E)->i32{match *x{E0=>1,E1=>2,E::F=>3,_=>4}} fn f()->i32{g(&E::G(7,-9))*10000+g(&E::G(7,9))*1000+g(&E::H{a:&4})*100+g(&E::H{a:&5})*10+g(&E::F)}", 14243 },
+        .{ "fn g(x:&E,k:bool)->i32{match *x{E0 if k=>1,E1=>2,_=>4}} fn f()->i32{g(&E::G(7,-9),true)*100+g(&E::G(7,-9),false)*10+g(&E::H{a:&4},true)}", 142 },
         .{ "fn g(x:&E,k:bool)->i32{match *x{E0=>1,E1 if k=>2,E::H{..} if k=>4,_=>3}} fn f()->i32{g(&E::G(7,-9),true)*1000+g(&E::H{a:&4},true)*100+g(&E::H{a:&5},true)*10+g(&E::H{a:&4},false)}", 1243 },
         .{ "fn g(x:&[i16])->i32{match x{S=>1,[]=>2,[1,..]=>3,_=>4}} fn f()->i32{g(&[1,2])*1000+g(&[])*100+g(&[1,2,3])*10+g(&[2,2])}", 1234 },
         .{ "fn g(x:&[u8])->i32{match x{b\"ab\"=>1,b\"\"=>2,_=>3}} fn f()->i32{g(&[97,98])*1000+g(&[])*100+g(&[97,99])*10+g(&[97])}", 1233 },
@@ -1385,6 +1386,11 @@ test "rust.flow a type written on a pattern, a closure's result or the first par
         .{ "fn f<'a,'b>(x:(&'a u8,u8))->u8{let (_,b):(&'b u8,u8)=x; b}", 1 },
         .{ "fn f<'a>(x:(&'a u8,u8))->u8{let (_,b):(&'static u8,u8)=x; b}", 1 },
         .{ "fn f<'a>(x:&'a u8){let _:&'static u8=x;}", 1 },
+        .{ "fn f<'a>(x:&'a u8){let _:&'a u8=id(x); let _:*const &'a u8=&raw const x;} fn id<T>(t:T)->T{t}", 0 },
+        .{ "fn f<'a>(x:&'a u8){let _:&'static u8=id(x);} fn id<T>(t:T)->T{t}", 1 },
+        .{ "fn f<'a>(x:&'a u8){let _:*const &'static u8=&raw const x;}", 1 },
+        .{ "fn f<'a>(x:M<'a>)->&'a u8{let M::A(y):M<'a>=x else{loop{}}; y} enum M<'a>{A(&'a u8),B}", 0 },
+        .{ "fn f<'a>(x:M<'a>)->u8{let M::A(y):M<'static>=id(x) else{loop{}}; *y} enum M<'a>{A(&'a u8),B} fn id<T>(t:T)->T{t}", 1 },
         .{ "fn f<'a>(s:Lent<'a>)->&'a u8{let Lent::<'a>{x}=s; x} struct Lent<'a>{x:&'a u8}", 0 },
         .{ "fn f<'a>(s:Lent<'static>)->&'a u8{let Lent::<'a>{x}=s; x} struct Lent<'a>{x:&'a u8}", 0 },
         .{ "fn f<'a>(s:Lent<'a>)->u8{let Lent::<'static>{x}=s; *x} struct Lent<'a>{x:&'a u8}", 1 },
@@ -1665,6 +1671,13 @@ test "rust.flow a projection that names a pointer's binder has its value once th
     });
 }
 
+test "rust.flow a bound hides the impl that would give a projection its value" {
+    const m = " struct Da; struct Vs<T>(T); trait Al<X>{type Bf;} impl<X> Al<X> for Da{type Bf=Vs<X>;} trait Ad<Y>{type O; fn ad(self,y:Y)->Self::O;} struct Mx<X,B>(X,B); impl<'b,X,B,G> Ad<&'b Mx<X,G>> for Mx<X,B> where Da:Al<X,Bf=B>{type O=Mx<X,B>; fn ad(self,y:&'b Mx<X,G>)->Mx<X,B>{loop{}}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,X>(x:Mx<X,<Da as Al<X>>::Bf>,y:&'a Mx<X,<Da as Al<X>>::Bf>)->Mx<X,<Da as Al<X>>::Bf> where Da:Al<X> {x.ad(y)}" ++ m, 0 },
+    });
+}
+
 test "rust.flow a nested type costs one proof for each level" {
     const m = " struct L<'a>(&'a i32); struct Cn<X,Y>(X,Y); trait It{type I;} impl<'a> It for L<'a>{type I=&'a i32;} impl<X:It,Y:It<I=X::I>> It for Cn<X,Y>{type I=X::I;} fn nx<T:It>(t:T)->T::I{loop{}}";
     const deep = comptime blk: {
@@ -1891,6 +1904,23 @@ test "rust.flow what a match leaves when it takes a value that has a destructor 
         .{ "fn f()->i32{match q(&g()){O::A(x)=>x,O::B=>return 2}; 1} struct G(i32); fn g()->G{G(1)} impl D for G{fn release(&mut self){}} struct W<'a>(&'a i32); impl<'a> D for W<'a>{fn release(&mut self){}} enum O<T>{A(T),B} fn q(x:&G)->O<W<'_>>{O::B}", 0 },
         .{ "fn f()->i32{match (q(&g()),g()){(O::A(x),y)=>x,_=>return 2}; 1} struct G(i32); fn g()->G{G(1)} impl D for G{fn release(&mut self){}} struct W<'a>(&'a i32); impl<'a> D for W<'a>{fn release(&mut self){}} enum O<T>{A(T),B} fn q(x:&G)->O<W<'_>>{O::B}", 0 },
         .{ "fn f(c:bool)->i32{match c{true=>w(&g()),false=>return 2}.go()} struct G(i32); fn g()->G{G(1)} struct W<'a>(&'a i32); impl<'a> D for W<'a>{fn release(&mut self){}} impl<'a> W<'a>{fn go(self)->i32{1}} fn w(x:&G)->W<'_>{W(&x.0)}", 716 },
+    });
+}
+
+test "rust.flow an operand that waits ends before the temporaries of its statement" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(){let m=1; c(b(&m),see(&g()));} struct B<'a>(*mut &'a i32); impl<'a> D for B<'a>{fn release(&mut self){}} struct G(i32); impl D for G{fn release(&mut self){}} fn g()->G{G(1)} fn b<'a>(x:&'a i32)->B<'a>{loop{}} fn see(x:&G)->&i32{&x.0} fn c<'a>(x:B<'a>,y:&'a i32)->i32{1}", 0 },
+        .{ "fn f(){let m=1; let r=c(b(&m),match o(&g()){O::A(x)=>x,O::B=>return}); r;} struct B<'a>(*mut &'a i32); impl<'a> D for B<'a>{fn release(&mut self){}} struct G(i32); impl D for G{fn release(&mut self){}} fn g()->G{G(1)} fn b<'a>(x:&'a i32)->B<'a>{loop{}} enum O<T>{A(T),B} fn o(x:&G)->O<&i32>{O::A(&x.0)} fn c<'a>(x:B<'a>,y:&'a i32)->i32{1}", 0 },
+        .{ "fn f(m:&i32)->i32{c(b(m),see(&g()))} struct B<'a>(*mut &'a i32); impl<'a> D for B<'a>{fn release(&mut self){}} struct G(i32); impl D for G{fn release(&mut self){}} fn g()->G{G(1)} fn b<'a>(x:&'a i32)->B<'a>{loop{}} fn see(x:&G)->&i32{&x.0} fn c<'a>(x:B<'a>,y:&'a i32)->i32{1}", 716 },
+    });
+}
+
+test "rust.flow a pattern goes through a field whose type a projection or a constant names, and a deref calls a variant" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(x:&Ex<L>)->u8{match x{Ex::Out(Od::Sp(a,b))=>*a,Ex::Out(Od::Co(c))=>*c,Ex::E=>1}} trait P{type O;} struct L; enum Od{Sp(u8,u8),Co(u8)} impl P for L{type O=Od;} enum Ex<X:P>{Out(X::O),E}", 0 },
+        .{ "fn f(k:&mut Q)->u8{match k{Q::Fe(O::A(x))=>{**x=[1;N];1},Q::Fe(O::B)=>2,Q::Ch(k)=>**k}} const N:usize=4; enum O<T>{A(T),B} enum Q<'a>{Ch(&'a u8),Fe(O<&'a mut [u8;N]>)}", 0 },
+        .{ "fn f(k:&mut Q)->u8{match k{Q::Fe(O::A(x))=>{let y=&**x; **x=[1;N]; y;1},_=>2}} const N:usize=4; enum O<T>{A(T),B} enum Q<'a>{Ch(&'a u8),Fe(O<&'a mut [u8;N]>)}", 506 },
+        .{ "fn f()->u8{W::G()} enum W{G} fn five()->u8{5} static F:fn()->u8=five; impl Deref for W{type Target=fn()->u8; fn deref(&self)->&fn()->u8{&F}}", 0 },
     });
 }
 

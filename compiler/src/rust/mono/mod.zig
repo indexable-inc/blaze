@@ -154,7 +154,7 @@ const Reveal = struct {
             for (s.q.opaqueOwners(owner)) |d| _ = try s.checkedBody(d);
         } else switch (s.q.kind(owner)) {
             .fn_, .assoc_fn => {
-                if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return @import("hidden.zig").find(s, owner, alias.def, try fold.eraseAll(s.ts, alias.args));
+                if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return @import("hidden.zig").find(s, owner, alias.def, try s.normalized(alias.args, T.no_args));
                 _ = try s.checkedBody(owner);
             },
             else => return error.GapOpaqueDefinition,
@@ -329,6 +329,16 @@ pub const Queue = struct {
         bodies: code.evaluator.Bodies = .empty,
         depth: u32,
 
+        fn tracked(context: *anyopaque, d: Def) anyerror!bool {
+            const p: *Program = @ptrCast(@alignCast(context));
+            return adapters.tracked(p.queue.q, d);
+        }
+        fn located(context: *anyopaque, site: code.constants.Site) anyerror!code.constants.ImageId {
+            const p: *Program = @ptrCast(@alignCast(context));
+            try p.queue.locations.at(p.queue, site, true);
+            return p.queue.pool.locations.get(site).?;
+        }
+
         fn load(context: *anyopaque, key: T) anyerror!*const Body {
             const p: *Program = @ptrCast(@alignCast(context));
             const self = p.queue;
@@ -358,7 +368,7 @@ pub const Queue = struct {
         defer self.program = previous;
         self.program = &program;
         const g = try instancing.make(self, generic, args, depth);
-        return code.evaluator.image(self.scratch, self.ts, &g, &program.bodies, code.evaluator.limit, .{ .source = .{ .context = &program, .load = Program.load }, .pool = &self.pool, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics, .drops = &self.drops }, &self.pool);
+        return code.evaluator.image(self.scratch, self.ts, &g, &program.bodies, code.evaluator.limit, .{ .source = .{ .context = &program, .load = Program.load, .tracked = Program.tracked, .located = Program.located }, .pool = &self.pool, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics, .drops = &self.drops }, &self.pool);
     }
 
     pub fn evaluate(self: *Queue, key: Item) anyerror!void {
@@ -376,7 +386,7 @@ pub const Queue = struct {
             var infer = types.infer.Table.codegen(self.a, self.ts);
             defer infer.deinit();
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &infer, &self.solve_cache, T.no_args);
-            const found = types.select.resolveInstance(&solver, key.def, key.args) catch |err| return if (err == error.NonConcreteInstance) error.GapOpenInstance else err;
+            const found = adapters.implementing(self, &solver, key.def, key.args) catch |err| return if (err == error.NonConcreteInstance) error.GapOpenInstance else err;
             // The trait's own default stays under this key.
             if (found.def != key.def) {
                 const item: Item = .{ .def = found.def, .args = try self.concrete(found.args, T.no_args) };
@@ -570,6 +580,8 @@ pub const Queue = struct {
         var steps: u32 = 0;
         while (ts.flags(result).has_alias) : (steps += 1) {
             if (steps == 128) return error.OpaqueReturnDepth;
+            // `<V as Tr<'static>>::A`: the lifetimes in `V` are erased, and an impl can ask for the same one in both.
+            result = try fold.eraseAll(ts, result);
             const before = result;
             var reveal: Reveal = .{ .queue = self };
             result = try reveal.visit(result);
