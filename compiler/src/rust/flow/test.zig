@@ -268,14 +268,7 @@ const Input = struct {
 };
 
 test "rust.flow source through lowered graphs" {
-    const rust = @import("../mod.zig");
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const symbols = try a.create(rust.names.Symbols);
-    try symbols.init(a);
-    const ts = try types(a);
-    const cases = [_]struct { []const u8, u128 }{
+    try sources(true, [_]struct { []const u8, u128 }{
         .{ "fn f()->i32{let x=7;match x{0=>1,_=>x+3}}", 10 },
         .{ "fn f()->i32{match 5 {x if x<4=>0, x if x==5=>x+1, _=>2}}", 6 },
         .{ "fn f()->i32{match 7 {0..=2=>1, 3|7=>3, _=>2}}", 3 },
@@ -286,22 +279,7 @@ test "rust.flow source through lowered graphs" {
         .{ "fn f()->i32{if let 1=1 && true {9}else{3}}", 9 },
         .{ "fn f()->i32{let 1=2 else{return 7};3}", 7 },
         .{ "fn f()->i32{if false && true {1}else{5}}", 5 },
-    };
-    for (cases) |case| {
-        errdefer std.debug.print("source: {s}\n", .{case[0]});
-        Input.source = case[0];
-        const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
-        try t.expectEqual(0, names.faults().len);
-        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
-        var q = db.worker(a, 0);
-        try q.buildIndex();
-        const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
-        const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
-        try t.expectEqual(0, checked.faults.len);
-        const out = try flow.runWithItems(a, ts, &q, &h, &checked, .i32, .rust2024, true);
-        try t.expect(out == .body);
-        try t.expectEqual(case[1], try eval(a, ts, &out.body, &.{}));
-    }
+    });
 }
 
 test "rust.flow parameter cleanup shares suffix and unwinds in reverse order" {
@@ -328,15 +306,12 @@ test "rust.flow parameter cleanup shares suffix and unwinds in reverse order" {
     try t.expectEqual(1, @backingInt(b.blocks[@backingInt(normal.target)].terminator.drop.place.local));
 }
 
-test "rust.flow closure environment and captured loan lifetime" {
-    const rust = @import("../mod.zig");
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const symbols = try a.create(rust.names.Symbols);
-    try symbols.init(a);
-    const ts = try types(a);
-    const cases = [_]struct { []const u8, u16 }{
+test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(b:bool){loop{let x=R(1); if b {take(x); continue;} look(&x); break;}} struct R(i32); fn take(_:R){} fn look(_:&R){}", 0 },
+        .{ "fn f(b:bool){loop{let x=R(1); if b {match b {true=>take(x),false=>{}} continue;} look(&x); break;}} struct R(i32); fn take(_:R){} fn look(_:&R){}", 0 },
+        .{ "impl<'a:'static> V<'a>{fn visit(x:&'a str)->R{let root:&'static str=x; R{root}}} struct V<'a>(&'a str); struct R{root:&'static str}", 0 },
+        .{ "impl<'a> V<'a>{fn visit(x:&'a str)->R{let root:&'static str=x; R{root}}} struct V<'a>(&'a str); struct R{root:&'static str}", 1 },
         .{ "fn f(x:&&i32)->i32 {let y=&1i32; **x+*y}", 0 },
         .{ "fn f(x:&mut i32)->i32 {let y=&*x; let z=&*y; *z}", 0 },
         .{ "fn f(x:&mut i32)->i32 {let y=&*x; *x=3; *y}", 506 },
@@ -396,16 +371,30 @@ test "rust.flow closure environment and captured loan lifetime" {
         .{ "fn f(mut x:i32)->i32 {let mut inc=|| {x+=1;}; inc(); x}", 0 },
         .{ "fn f(mut x:i32)->i32 {let get=|| x; x=2; get()}", 506 },
         .{ "fn f(mut x:i32)->i32 {let get=move || x; x=2; get()}", 0 },
-    };
+    });
+}
+
+fn sources(comptime execute: bool, cases: anytype) !void {
+    const rust = @import("../mod.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(rust.names.Symbols);
+    try symbols.init(a);
+    const ts = try types(a);
     for (cases) |case| {
         errdefer std.debug.print("source: {s}\n", .{case[0]});
-        Input.source = try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}}" });
+        Input.source = if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}}" });
         const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
         try t.expectEqual(0, names.faults().len);
         var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
         var q = db.worker(a, 0);
         try q.buildIndex();
-        const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
+        const item = names.children(names.table.root)[0];
+        const owner = if (q.kind(item) == .impl) for (names.children(item)) |child| {
+            if (q.kind(child) == .assoc_fn) break child;
+        } else return error.MissingMethod else item;
+        const h = try rust.body.lower(a, &names, owner, symbols);
         const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
         try t.expectEqual(0, checked.faults.len);
         var children: std.ArrayList(rust.graph.Body) = .empty;
@@ -413,11 +402,12 @@ test "rust.flow closure environment and captured loan lifetime" {
         const terms = ts.items(ts.get(sig.sig).sig.tys);
         const output = try rust.types.fold.erase(ts, terms[terms.len - 1].term());
         const out = try flow.family(a, ts, &q, &h, &checked, output, .rust2024, true, &children);
-        if (case[1] != 0) {
+        if (!execute and case[1] != 0) {
             try t.expect(out == .fault);
             try t.expectEqual(case[1], @backingInt(out.fault.code));
         } else {
             try t.expect(out == .body);
+            if (execute) try t.expectEqual(case[1], try eval(a, ts, &out.body, &.{}));
             try t.expectEqual(checked.closures.len, children.items.len);
             if (children.items.len == 0) continue;
             try t.expectEqual(checked.closures[0].def, children.items[0].owner);
