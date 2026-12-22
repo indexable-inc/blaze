@@ -79,10 +79,9 @@ pub const Stored = struct {
     }
 };
 
-/// `in_const`: with the overflow checks of a constant. Only functions have two graphs, and only a
-/// function without them can run in the program. `error.Cycle` when the graph of `d` is what asks.
+/// `in_const`: with the overflow checks of a constant. Only a function whose own code has none has two graphs. `error.Cycle` when the graph of `d` is what asks.
 pub fn graph(q: *Worker, d: Def, in_const: bool) query.Error!*const Graph {
-    const both = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn;
+    const both = (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) and !flow.overflows(q, d);
     return @ptrCast(@alignCast(if (both and in_const) try q.graphInConst(d) else try q.graph(d)));
 }
 
@@ -130,7 +129,7 @@ pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
 fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bool) anyerror!Graph {
     // Its faults are reported by whoever asks for it, and they ask first.
     const body = switch ((try bodies.checked(q, d)).*) {
-        .body => |*b| b,
+        .body => |*b| try b.open(a),
         .fault, .refused => return error.GapFaultedBody,
     };
     const checks = in_const or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);

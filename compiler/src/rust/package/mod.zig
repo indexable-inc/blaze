@@ -119,7 +119,7 @@ fn readWorkspace(a: A, c: *Cache, dir: S) !ws.Workspace {
     // A published root is independent of any workspace enclosing the corpus.
     const roots = try a.alloc(m.Package, 1);
     roots[0] = try c.readPublished(dir);
-    return .{ .roots = roots, .dir = dir, .patches = &.{} };
+    return .{ .roots = roots, .dir = dir, .patches = &.{}, .profile = try ws.profileOf(a, c.io, dir) };
 }
 
 fn readLock(a: A, io: std.Io, dir: S) !Lock {
@@ -151,7 +151,11 @@ pub fn workspaceDir(a: A, c: *Cache, dir: S) !S {
 fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     c.last_missing = null;
     const w = try readWorkspace(a, c, dir);
-    return resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .opts = opts, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
+    const nodes = try resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .opts = opts, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
+    if (w.profile.len != 0) for (nodes) |*n| {
+        n.checks = try @import("profile.zig").of(w.profile, n.pkg, n.root or ws.within(w.dir, n.pkg.dir));
+    };
+    return nodes;
 }
 
 fn selected(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
