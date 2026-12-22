@@ -15,6 +15,8 @@ const Def = ids.Def;
 
 pub const local_bit: u32 = 1 << 29;
 pub const own_bit: u32 = 1 << 28;
+/// Beside `own_bit`: the term names a crate above the dependencies, which have a database between the library and it.
+const upper_bit: u32 = 1 << 27;
 pub const Prim = @import("../names/defs.zig").Prim;
 
 /// A term. The aliases below say which kinds a field holds; `Arg` carries the sort at run time.
@@ -199,27 +201,36 @@ fn head(tag: Tag, flags: Flags) u32 {
 
 pub const Global = struct {
     /// Points into this value. Whoever maps an image sets it.
-    pub const unsaved = .{"library"};
+    pub const unsaved = .{ "library", "middle" };
     const Shared = Interner(u32, known, .shared);
 
     words: Shared,
     /// The interner of terms that only name the library: the one of `base`, or `words`.
     library: *Shared,
+    /// The one of terms that name dependencies and nothing above them, when `base` lies on the library itself.
+    middle: ?*Shared = null,
     /// Crates from this number on are above the library.
     crates: u32,
+    /// Crates from this number on are above the dependencies too.
+    upper: u32 = std.math.maxInt(u32),
 
     pub fn init(self: *Global, a: A) A.Error!void {
         try self.words.init(a);
         self.library = &self.words;
+        self.middle = null;
         self.crates = std.math.maxInt(u32);
+        self.upper = std.math.maxInt(u32);
     }
 
     /// For a program on the first `crates` crates, which are those of `base`. `base` outlives it.
     pub fn initAbove(self: *Global, a: A, base: *Global, crates: u32) A.Error!void {
-        std.debug.assert(base.library == &base.words);
+        std.debug.assert(base.middle == null);
         try self.words.init(a);
+        const direct = base.library == &base.words;
         self.library = base.library;
-        self.crates = crates;
+        self.middle = if (direct) null else &base.words;
+        self.crates = if (direct) crates else base.crates;
+        self.upper = if (direct) std.math.maxInt(u32) else crates;
     }
 
     pub fn deinit(self: *Global) void {
@@ -234,17 +245,22 @@ pub const Global = struct {
         if (id & own_bit == 0) return self.library.get(id);
         // The library was handed a term of a program above it.
         std.debug.assert(self.library != &self.words);
-        return self.words.get(id & ~own_bit);
+        if (self.middle) |m| if (id & upper_bit == 0) return m.get(id & ~own_bit);
+        std.debug.assert(self.middle != null or id & upper_bit == 0);
+        return self.words.get(id & ~(own_bit | upper_bit));
     }
 
-    fn intern(self: *Global, own: bool, w: []const u32) A.Error!u32 {
-        const id = try (if (own) &self.words else self.library).intern(w);
-        if (id >= own_bit) return error.OutOfMemory;
-        return if (own) id | own_bit else id;
+    /// `level` joins the bits of the parts.
+    fn intern(self: *Global, level: u32, w: []const u32) A.Error!u32 {
+        const to = if (level == 0) self.library else if (level & upper_bit == 0) self.middle orelse &self.words else &self.words;
+        const id = try to.intern(w);
+        if (id >= if (level == 0) own_bit else upper_bit) return error.OutOfMemory;
+        return id | level;
     }
 
-    fn owns(self: *const Global, d: Def) bool {
-        return d != Def.none and d.crate >= self.crates;
+    fn levelOf(self: *const Global, d: Def) u32 {
+        if (d == Def.none or d.crate < self.crates) return 0;
+        return if (d.crate < self.upper) own_bit else own_bit | upper_bit;
     }
 };
 const Words = Interner(u32, &.{}, .single);
@@ -304,22 +320,22 @@ pub const Types = struct {
 
     pub fn list(self: Types, args: []const Arg) A.Error!List {
         var f: Flags = .{};
-        var own = false;
+        var level: u32 = 0;
         for (args) |arg| {
             f = f.join(self.flags(arg.term()));
-            own = own or @backingInt(arg.term()) & own_bit != 0;
+            level |= @backingInt(arg.term()) & (own_bit | upper_bit);
         }
         var buf: [33]u32 = undefined;
         if (args.len < buf.len) {
             buf[0] = head(.list, f);
             @memcpy(buf[1..][0..args.len], @as([]const u32, @ptrCast(args)));
-            return self.store(f, own, buf[0 .. args.len + 1]);
+            return self.store(f, level, buf[0 .. args.len + 1]);
         }
         const long = try self.allocator().alloc(u32, args.len + 1);
         defer self.allocator().free(long);
         long[0] = head(.list, f);
         @memcpy(long[1..], @as([]const u32, @ptrCast(args)));
-        return self.store(f, own, long);
+        return self.store(f, level, long);
     }
 
     pub fn make(self: Types, kind: Kind) A.Error!Term {
@@ -331,27 +347,27 @@ pub const Types = struct {
                 const names = comptime std.meta.fieldNames(P);
                 var w: [names.len + 1]u32 = undefined;
                 var f: Flags = leaf(kind);
-                var own = false;
+                var level: u32 = 0;
                 inline for (names, 1..) |name, i| {
                     const v = @field(payload, name);
                     w[i] = @as([1]u32, @bitCast(v))[0];
                     if (@TypeOf(v) == Term or @TypeOf(v) == Arg) {
                         const part = if (@TypeOf(v) == Arg) v.term() else v;
                         f = f.join(self.flags(part));
-                        own = own or @backingInt(part) & own_bit != 0;
+                        level |= @backingInt(part) & (own_bit | upper_bit);
                     }
-                    if (@TypeOf(v) == Def) own = own or self.global.owns(v);
+                    if (@TypeOf(v) == Def) level |= self.global.levelOf(v);
                 }
                 // Every binder kind counts its regions in a field of this name.
                 if (@hasField(P, "regions")) f.outer -|= 1;
                 w[0] = head(k, f);
-                return self.store(f, own, &w);
+                return self.store(f, level, &w);
             },
         }
     }
 
-    fn store(self: Types, f: Flags, own: bool, w: []const u32) A.Error!Term {
-        if (!f.has_infer) return @fromBackingInt(try self.global.intern(own, w));
+    fn store(self: Types, f: Flags, level: u32, w: []const u32) A.Error!Term {
+        if (!f.has_infer) return @fromBackingInt(try self.global.intern(level, w));
         const id = try self.local.?.intern(w);
         if (id >= local_bit) return error.OutOfMemory;
         return @fromBackingInt(id | local_bit);

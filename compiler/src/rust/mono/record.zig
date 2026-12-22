@@ -142,7 +142,8 @@ pub const Store = struct {
 
     /// Null where the library could not answer for the program: a crate above it has language items.
     pub fn open(db: *DB, options: Options) !?*Variant {
-        const base = db.base orelse return null;
+        if (db.base == null) return null;
+        const base = db.library();
         for (db.crates[base.crates.len..]) |crate| if (crate.langItems().len != 0) return null;
         base.lock.lock();
         const self: *Store = if (base.instances.store) |p| @ptrCast(@alignCast(p)) else blk: {

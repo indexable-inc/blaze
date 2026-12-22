@@ -97,10 +97,15 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         };
         if (lib.?.refused) |err| try w.print("the library is read again, because its image is refused: {t}\n", .{err});
     }
-    var p = try ready.open(a, shared orelse lib, io, o, if (settling != null) witness else null);
+    var above = o;
+    if (lib) |l| {
+        above.kept = .{ .library = l, .published = cache.src_dir };
+    }
+    var p = try ready.open(a, shared orelse lib, io, above, if (settling != null) witness else null);
     if (p.plan.macros) |m| if (m.sawAll()) {
         settling = null;
     };
+    if (lib) |l| if (l.dependencies) |d| if (d.refused) |err| try w.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
     const db = try a.create(session.Database);
     db.* = try p.front.queries(@intCast(workers.threadCount()));
     const built = now();

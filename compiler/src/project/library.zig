@@ -7,6 +7,7 @@ const Uses = @import("replay.zig").Uses;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 const library_image = @import("library_image.zig");
 const library_names = @import("library_names.zig");
+const Dependencies = @import("dependencies.zig").Dependencies;
 const A = std.mem.Allocator;
 const S = []const u8;
 pub const plan = library_names.plan;
@@ -29,6 +30,8 @@ pub const Library = struct {
     strange: ?anyerror = null,
     /// The outputs that its scripts have.
     uses: Uses = .{},
+    /// What the program of this process has between the library and itself.
+    dependencies: ?Dependencies = null,
     /// Of crates that are not in an image.
     memory: ?*std.heap.ArenaAllocator = null,
     /// Set by `index`.
@@ -178,13 +181,22 @@ pub const Library = struct {
     pub fn keep(l: *Library, backing: A) !?usize {
         if (l.unsaved) |err| return err;
         const place = l.place orelse return null;
-        if (l.image != null and l.db.?.memo.bodies.load(.monotonic) == 0) return null;
-        return try library_image.save(place, l.names.?, &l.strange, backing, .{ .global = l.front.global.?, .db = l.db.?, .symbols = .{ .it = l.front.symbols } }, if (l.image) |x| x.memory.len else usual);
+        const more = if (l.dependencies) |*d| d.grown() else false;
+        if (l.image != null and l.db.?.memo.bodies.load(.monotonic) == 0 and !more) return null;
+        const old: []const u64 = if (l.image) |x| x.root.row else &.{};
+        const row = try backing.alloc(u64, old.len + 1);
+        defer backing.free(row);
+        @memcpy(row[0..old.len], old);
+        place.io.random(std.mem.asBytes(&row[old.len]));
+        const size = try library_image.save(place, l.names.?, &l.strange, backing, .{ .global = l.front.global.?, .db = l.db.?, .symbols = .{ .it = l.front.symbols }, .row = row }, if (l.image) |x| x.memory.len else usual);
+        if (more) try l.dependencies.?.save(l, &l.strange, backing, row);
+        return size;
     }
 
     /// One library is open at a time. A process that ends anyway saves itself the time that this takes.
     pub fn close(l: *Library) void {
         l.front.lane.deinit();
+        if (l.dependencies) |d| if (d.image) |x| x.close();
         if (l.image) |x| x.close();
         if (l.names) |x| x.close();
         if (l.memory) |memory| {

@@ -217,7 +217,7 @@ test "rust.session threads build the same crates in the plan's order" {
         var s = try Session.init(a, &.{});
         defer s.lane.deinit();
         var p = try Plan.init(a, &units, &.{4});
-        if (round != 0) try p.all(&s, pool, Source.read, Source{});
+        if (round != 0) try p.all(&s, pool, Source.read, Source{}, null);
         while (try p.next(&s, Source.read)) |_| {}
         try t.expectEqual(4, s.crates.items.len);
         const got = try Source.describe(a, &s);

@@ -18,8 +18,9 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
 
-/// Newest first, of each kind. More than one compiler and target share a home, and each image is large.
-const kept = 2;
+/// Newest first, of the names and of the library's answers. More than one compiler and target share a home, and each
+/// image is large.
+pub const usual_kept = 2;
 
 pub const Root = struct {
     symbols: *names.Symbols,
@@ -90,7 +91,7 @@ pub const Place = struct {
     io: Io,
     home: S,
     key: heap_image.Key,
-    kind: enum { names, library } = .names,
+    kind: enum { names, library, dependencies } = .names,
 
     /// `scripts` names what makes the outputs of the library's scripts; which there are is in `Root.uses`. Taken
     /// before the library is read, so what changes meanwhile has another key at the next build.
@@ -153,7 +154,7 @@ pub const Place = struct {
         var buf: Name = .{};
         const root: Root = .{ .symbols = r.front.symbols, .uses = r.uses, .crates = r.front.crates.items };
         _ = try Image.save({}, strange, &.{}, backing, p.io, dir, p.name(&buf), p.key, &root, if (builtin.is_test) 0 else 512 << 20);
-        try prune(p.io, dir, ".names");
+        try prune(p.io, dir, ".names", usual_kept);
     }
 };
 
@@ -186,8 +187,8 @@ fn temporary(name: S) bool {
     return true;
 }
 
-/// Keeps the newest images of one kind, and removes the files that killed builds left.
-pub fn prune(io: Io, dir: Io.Dir, kind: S) !void {
+/// Keeps the newest `kept` images of one kind, and removes the files that killed builds left.
+pub fn prune(io: Io, dir: Io.Dir, kind: S, comptime kept: usize) !void {
     const today = Io.Clock.real.now(io).nanoseconds;
     var times: [kept]i96 = @splat(std.math.minInt(i96));
     for (0..2) |round| {
@@ -275,7 +276,7 @@ test "rust.mono old images of the library are removed" {
         try tmp.dir.writeFile(t.io, .{ .sub_path = x[0], .data = "" });
         try tmp.dir.setTimestamps(t.io, x[0], .{ .modify_timestamp = .{ .new = .{ .nanoseconds = today - x[1] * std.time.ns_per_min } } });
     }
-    try prune(t.io, tmp.dir, ".library");
+    try prune(t.io, tmp.dir, ".library", 2);
     for (rest) |x| if (x[2]) try tmp.dir.access(t.io, x[0], .{}) else try t.expectError(error.FileNotFound, tmp.dir.access(t.io, x[0], .{}));
     // The times of the images are 0 5 3 1 6 4 2.
     for (0..7) |i| {

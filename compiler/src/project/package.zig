@@ -1,5 +1,6 @@
 //! From a directory with a Cargo.toml to its crates, for the commands and for the ladder alike.
 const std = @import("std");
+const general = @import("../fast/general.zig").general;
 const graph = @import("../rust/package/mod.zig");
 const session = @import("../rust/session.zig");
 const files = @import("files.zig");
@@ -29,6 +30,8 @@ pub const Options = struct {
     pool: ?*WorkPool = null,
     /// Crates that other programs built, for one thread. The package is valid until it is released.
     held: ?*Shared.Held = null,
+    /// Takes the packages below `published` from an image on the library, or leaves them to it. Needs a pool.
+    kept: ?struct { library: *Library, published: S } = null,
     /// Asks for `error.Unchanged` in place of a package with these inputs.
     unless: u64 = 0,
 };
@@ -101,6 +104,7 @@ pub const Ready = struct {
         var plan = ready.plan;
         var front = if (lib) |l| try l.program(a) else try session.Session.init(a, &.{});
         const reader: files.Reader = .{ .io = io, .roots = ready.sources, .witness = witness };
+        if (o.kept) |kept| kept.library.dependencies = try .put(a, general, kept.library, &plan, ready.keys, &front, kept.published, reader, o.pool.?);
         if (o.held) |held| try held.shared.build(&plan, ready.keys, &front, reader, held) else _ = try files.build(&plan, &front, reader, o.pool);
         return .{ .plan = plan, .front = front, .roots = ready.roots, .graph_ns = ready.graph_ns, .graph_instructions = ready.graph_instructions, .inputs = ready.inputs, .keys = ready.keys };
     }
