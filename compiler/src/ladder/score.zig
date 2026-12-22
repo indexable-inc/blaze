@@ -285,6 +285,8 @@ pub const Options = struct {
     jobs: u32,
     /// With a stage other than `.score` only that stage and what it needs run, into a ledger of its own.
     stage: Stage,
+    /// What the crates and the library compile for.
+    target: S = system.here,
     /// Without it the ledger lies beside the corpus, and the one it replaces stays beside it.
     output: ?S = null,
     /// The ledger that a partial score goes on from.
@@ -298,7 +300,8 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     const stage = opts.stage;
     const corpus = opts.corpus;
     const home = std.fs.path.dirname(corpus) orelse return error.MissingHome;
-    const file = opts.output orelse try std.fmt.allocPrint(a, "{s}/ladder-{s}{s}{s}.ledger", .{ home, try opts.ranks.name(a), if (stage == .score) "" else ".", if (stage == .score) "" else @tagName(stage) });
+    const own = std.mem.eql(u8, opts.target, system.here);
+    const file = opts.output orelse try std.fmt.allocPrint(a, "{s}/ladder-{s}{s}{s}{s}{s}.ledger", .{ home, try opts.ranks.name(a), if (stage == .score) "" else ".", if (stage == .score) "" else @tagName(stage), if (own) "" else ".", if (own) "" else opts.target });
     const old = try std.fmt.allocPrint(a, "{s}.before", .{file});
     const since: ?ledger.Table = if (opts.since) |from| try ledger.load(a, io, from) else null;
     var packages: std.ArrayList(names.Package) = .empty;
@@ -313,11 +316,13 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     try w.print("Until the end, {s}/journal has the crates that are done; --plan, --slow, --rows and --since read it.\n", .{dir});
     try w.flush();
     var workers: parts.Workers = try .init(a, io, corpus, dir, stage, opts.seconds, all.len, w);
+    workers.target = opts.target;
     if (since) |*s| workers.unless = try choose(a, s, all, stage);
     try parts.score(a, &workers, chosen[0].base, all, opts.jobs, opts.seconds, w, &report.table);
     const wall = now() - start;
     if (report.table.getPtr(.corpus).count() != all.len) return error.IncompleteScore;
-    try elsewhere(a, io, opts, file, chosen[0].base, w, &report.table);
+    // Asked about one system, a crate that is for others only is not whole.
+    if (own) try elsewhere(a, io, opts, file, chosen[0].base, w, &report.table);
     const libs = report.table.getPtr(.sysroot).count();
     try w.print("{t}  {d} sysroot units  {d} roots  {d:.2} s wall", .{ builtin.mode, libs, all.len, @as(f64, @floatFromInt(wall)) / std.time.ns_per_s });
     if (builtin.os.tag == .macos or builtin.os.tag == .linux) {
