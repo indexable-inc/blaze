@@ -181,8 +181,13 @@ const Judge = struct {
         if (missing.len != 0) return;
 
         var out: Io.Writer.Allocating = .init(a);
-        const made = try commands.make(a, io, try commands.userHome(), j.lib, .{ .dir = app, .tests = true }, j.pool, &out.writer);
-        const reasons = root.rows.bad.items.len;
+        const made = try commands.make(a, io, try commands.userHome(), j.lib, .{ .dir = app, .tests = true, .stored_macros = true }, j.pool, &out.writer);
+        // rustc builds all units, so it reads the outputs of all.
+        if (made.plan) |plan| for (plan.units, 0..) |u, i| if (plan.missingOutput(i)) {
+            try fault(keep, root, .blocked, .{ .reason = try std.fmt.allocPrint(a, "no output of the build script of {s}", .{u.package.name}) });
+        };
+        if (root.rows.bad.items.len != 0) return;
+
         if (made.status != 0) try whyNot(a, keep, try std.mem.replaceOwned(u8, a, out.written(), app, name), root);
         const plan = made.plan orelse return;
         const units = plan.units;
@@ -236,8 +241,8 @@ const Judge = struct {
         root.inputs = inputs.final() | 1;
         if (unbuilt == 0) return;
         const text = try std.fmt.allocPrint(keep, "{d} tests are not built", .{unbuilt});
-        if (reasons == root.rows.bad.items.len) return error.NotBuiltWithoutCause;
-        for (root.rows.bad.items[reasons..]) |*row| if (row.path.len == 0 and row.mark != .blocked) {
+        if (root.rows.bad.items.len == 0) return error.NotBuiltWithoutCause;
+        for (root.rows.bad.items) |*row| if (row.path.len == 0 and row.mark != .blocked) {
             row.detail = text;
         };
     }

@@ -32,7 +32,7 @@ pub const Refusal = struct { id: S, script: S, err: S, detail: S };
 pub const Ran = struct { unit: ?usize, checking: bool = false };
 
 /// The macro crates that a needed unit can call. One that is only checked needs no program, so an edit makes none.
-fn calledMacros(a: A, units: []const Unit, needed: []const bool) ![]const bool {
+fn calledMacros(a: A, units: []const Unit, needed: []const bool) ![]bool {
     const called = try a.alloc(bool, units.len);
     @memset(called, false);
     for (units, needed) |unit, wanted| if (wanted) for (unit.dependencies) |dep| {
@@ -132,6 +132,8 @@ pub const Command = struct {
     published: Replay,
     own: ?Place = null,
     making: *Making,
+    /// A published macro crate without a stored program is a named fault, and not made. That can take minutes a crate.
+    stored_macros: bool = false,
 
     /// Null when nothing here can confine a script.
     pub fn open(a: A, io: Io, corpus: S, home: S, workers: *pool.WorkPool, w: *Io.Writer) !?Command {
@@ -224,6 +226,9 @@ pub const Command = struct {
         const making = self.making;
         var why: []const S = &.{};
         const called = try calledMacros(a, plan.units, plan.needed);
+        if (self.stored_macros) for (called, plan.units) |*yes, unit| {
+            yes.* = yes.* and !isPublished(self.published.store, base, unit);
+        };
         if (try self.lacks(a, plan, called, found, base)) {
             const mine = for (plan.units, plan.needed) |unit, needed| {
                 if (needed and !isPublished(self.published.store, base, unit)) break true;

@@ -388,10 +388,11 @@ pub fn link(a: A, plan: Plan, top: S, app: S, panic: Panic) !struct { commands: 
     var shared: []const S = &.{};
     const programs = try a.alloc(S, plan.units.len);
     @memset(programs, "");
-    for (plan.units, argvs, libs, programs) |given, *argv, *built, *made| {
+    for (plan.units, argvs, libs, programs, 0..) |given, *argv, *built, *made, i| {
         // Build scripts ran confined before, and only their stored output is used.
         if (given.target.kind == .build) continue;
-        const u = if (given.build_script) |script| try (plan.scripts[script] orelse return error.MissingBuildScriptOutput).apply(a, given) else given;
+        if (plan.missingOutput(i)) return error.MissingBuildScriptOutput;
+        const u = if (given.build_script) |script| try plan.scripts[script].?.apply(a, given) else given;
         const program = u.target.kind == .bin or u.harness;
         const macro = u.target.kind == .proc_macro and !u.harness;
         // A macro and what it needs run in rustc. The program can need the same crate with other features.
