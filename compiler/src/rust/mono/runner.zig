@@ -38,7 +38,7 @@ fn match(expected: Result, actual: Result) !void {
 
 /// The caller supplies a built-in source and either a worker command or a
 /// linked fixture. No path from a package is allowed here.
-pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @import("../../codegen/aarch64.zig").CompiledModule) !void {
+pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @import("../../codegen/aarch64.zig").CompiledModule, entry: u32) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const tmp = arena.allocator();
@@ -65,7 +65,7 @@ pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @i
     const worker = try Runner.fixture(tmp, io, worker_argv);
     try match(oracle, worker);
     const linked = try std.fs.path.join(tmp, &.{ dir, "linked" });
-    try @import("../../codegen/macho.zig").writeExecutableFile(tmp, io, linked, image, 0, "fixture");
+    try @import("../../codegen/macho.zig").writeExecutableFile(tmp, io, linked, image, entry, "fixture");
     try match(oracle, try Runner.fixture(tmp, io, &.{linked}));
 }
 

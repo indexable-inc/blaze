@@ -17,6 +17,7 @@ const flag = "--mono-fixture-worker";
 const fixtures = [_]struct { file: S, source: S }{
     .{ .file = "entry.rs", .source = mono.fixture },
     .{ .file = "foreign.rs", .source = mono.foreign_fixture },
+    .{ .file = "start.rs", .source = mono.start_fixture },
     .{ .file = "reduced.rs", .source = mono.reduced },
 };
 
@@ -31,6 +32,11 @@ pub fn worker(a: A, file: S) !u8 {
     defer image.deinit(a);
     var code = try jit.JitArena.loadNamed(a, &image, &product.module);
     defer code.deinit();
+    if (product.entry != 0) {
+        const start = try code.getFn(*const fn (i32, [*]const ?[*:0]const u8) callconv(.c) i32, product.entry);
+        const argv = [_]?[*:0]const u8{ "fixture", null };
+        return @truncate(@as(u32, @bitCast(start(1, &argv))));
+    }
     const entry = try code.getFn(*const fn () callconv(.c) i32, 0);
     return @truncate(@as(u32, @bitCast(entry())));
 }
@@ -52,7 +58,7 @@ pub fn native(a: A, io: Io, args: []const S, w: *Io.Writer, home: S) !u8 {
     defer image.deinit(a);
     var stats: Stats = .{};
     stats.add(out, start);
-    try @import("../codegen/macho.zig").writeExecutableFile(a, io, args[2], &image, 0, "entry");
+    try @import("../codegen/macho.zig").writeExecutableFile(a, io, args[2], &image, out.entry, "entry");
     try stats.print(w);
     try w.print("{d} reused native leaves\n", .{hits});
     return 0;
@@ -99,7 +105,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             var image = try arm.compileModule(a, &product.module, .native);
             defer image.deinit(a);
             stats.add(product, start);
-            try mono.runner.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image);
+            try mono.runner.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image, product.entry);
             try w.print("run: {s} JIT and executable match rustc\n", .{sample.file});
         }
         try stats.print(w);

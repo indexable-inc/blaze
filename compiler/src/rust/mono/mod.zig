@@ -16,10 +16,12 @@ const calls = rust.code.calls;
 pub const cache = @import("cache.zig");
 pub const runner = @import("runner.zig");
 pub const foreign_fixture = @embedFile("foreign.rs");
+pub const start_fixture = @embedFile("start.rs");
 pub const fixture = @embedFile("entry.rs");
 pub const reduced = @embedFile("reduced.rs");
 
 pub const Product = struct {
+    entry: ssa.FnId = 0,
     module: ssa.Module = .{},
     chain: u32 = 0,
     fault: ?S = null,
@@ -351,6 +353,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const rust.names.Crate, entry: bool, w
     const local = try a.create(rust.ty.Types.Local);
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .root = root, .q = &q, .out = out, .c = try root.intern("C"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
+    var wrap = false;
     if (entry) {
         // The entry point can be private. Export lookup hides it.
         const path = [_]rust.ids.Symbol{try root.intern("main")};
@@ -361,11 +364,31 @@ pub fn fromDatabase(a: A, db: *DB, root: *const rust.names.Crate, entry: bool, w
         const d = res.def;
         if ((try q.generics(d)).count() != 0) return error.GenericMain;
         const sig = queue.ts.get((try q.signature(d)).sig).sig;
-        if (sig.abi != queue.c) return error.GapStartRuntime;
+
         const params = queue.ts.items(sig.tys);
-        if (params.len != 1 or params[0].term() != T.i32 or sig.flags.variadic) return error.GapMainAbi;
-        if (!has(&q, d, "no_mangle") or !has(&q, root.table.root, "no_main")) return error.GapStartRuntime;
-        try queue.seed(d);
+        if (params.len != 1 or sig.flags.variadic) return error.GapMainAbi;
+        if (has(&q, root.table.root, "no_main")) {
+            if (sig.abi != queue.c or !has(&q, d, "no_mangle") or params[0].term() != T.i32) return error.GapMainAbi;
+            try queue.seed(d);
+        } else {
+            if (sig.abi != .empty or sig.flags.is_unsafe) return error.InvalidMain;
+            const hook = q.lang(.start) orelse return error.GapStartRuntime;
+            const ty = queue.ts;
+            const result = params[0].term();
+            const generics = try q.generics(hook);
+            if (generics.count() != 1 or generics.at(0).sort != .ty) return error.InvalidStart;
+            const args = try ty.list(&.{.of(.ty, result)});
+            const item = try ty.make(.{ .fn_def = .{ .def = hook, .args = args } });
+            try queue.demand(item, 1);
+            try queue.seed(d);
+            const start_sig = ty.get(queue.ids.get(item).?.signature).sig;
+            const pointer = try ty.make(.{ .ptr = .{ .ty = T.prim(.u8), .mutability = .not } });
+            const argv = try ty.make(.{ .ptr = .{ .ty = pointer, .mutability = .not } });
+            const fp = try ty.make(.{ .fn_ptr = .{ .regions = 0, .sig = queue.ids.get(queue.jobs.items[1].key).?.signature } });
+            const expected = try ty.list(&.{ .of(.ty, fp), .of(.ty, T.prim(.isize)), .of(.ty, argv), .of(.ty, T.prim(.u8)), .of(.ty, T.prim(.isize)) });
+            if (start_sig.tys != expected or start_sig.abi != .empty or start_sig.flags.variadic) return error.InvalidStart;
+            wrap = true;
+        }
         for (root.rows.items(.kind), 0..) |kind, i| {
             if (kind != .fn_ and kind != .assoc_fn and kind != .static) continue;
             const exported = try Def.init(root.options.id, @intCast(i));
@@ -385,6 +408,16 @@ pub fn fromDatabase(a: A, db: *DB, root: *const rust.names.Crate, entry: bool, w
         if (queue.jobs.items.len == 0) return error.NoConcreteRoots;
     }
     try queue.finish(workers);
+    if (wrap) {
+        var b = try ssa.SsaBuilder.init(a, "", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const shift = try b.constU64(32);
+        const argc = try b.asr(try b.shl(try b.param(0), shift), shift);
+        // Darwin passes argc as a C int. The default Unix SIGPIPE mode is zero.
+        try b.ret(try b.call(0, .u64, &.{ try b.fnPtr(1), argc, try b.param(1), try b.constU64(0) }));
+        out.entry = try out.module.addFunction(a, try b.finish());
+    }
 }
 
 threadlocal var source: ?S = null;
@@ -418,6 +451,9 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
         try std.testing.expectEqual(1, out.module.extern_syms.items.len);
         out = .{};
     }
+    try single(arena.allocator(), start_fixture, null, &out);
+    try std.testing.expectEqual(2, out.entry);
+    out = .{};
     try single(arena.allocator(), reduced, null, &out);
     try std.testing.expectEqual(2, out.module.functions.items.len);
 }
