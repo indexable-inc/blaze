@@ -61,18 +61,6 @@ pub const Index = struct {
     defs: []const Def = &.{},
     unplaced: std.ArrayList(Def) = .empty,
 
-    // The head of an extended integer is known even before layout and
-    // type lowering support its width. Keep the failed impl queryable.
-    fn integerHead(q: anytype, d: Def) ?SelfKey {
-        const tr = &q.source(d).tree;
-        const n = q.node(d).item_impl.self;
-        if (n == .none or tr.tag(n) != .ty_path) return null;
-        const p = q.path(d, tr.as(.ty_path, n).path) orelse return null;
-        if (p.unresolved != 0 or p.res != .arbitrary_int) return null;
-        const v = p.res.arbitrary_int;
-        return .{ .arbitrary_int = .{ .signed = v.signed, .bits = v.bits } };
-    }
-
     pub fn build(self: *Index, q: anytype, defs: []const Def) query.Error!void {
         var scratch = std.heap.ArenaAllocator.init(q.types.allocator());
         defer scratch.deinit();
@@ -95,7 +83,7 @@ pub const Index = struct {
                 // A failed self type may match any receiver for this trait.
                 const k: SelfKey = if (q.typeOf(d)) |t| SelfKey.of(q.types, t) else |err| switch (err) {
                     error.OutOfMemory => return err,
-                    error.Cycle, error.Reported => integerHead(q, d) orelse .any,
+                    error.Cycle, error.Reported => .any,
                 };
                 if (tr == Def.none and k == .any) {
                     try b.reject(q, d, "unresolved inherent impl self type");

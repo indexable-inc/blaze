@@ -172,6 +172,7 @@ fn sortOf(k: ty.Kind) ?ty.Sort {
 
 fn accepts(kind: ty.InferKind, to: ty.Kind) bool {
     if (kind == .general or to == .err) return true;
+    if (to == .arbitrary_int) return kind == .int;
     if (to != .prim) return false;
     return switch (to.prim) {
         .bool, .char, .never, .str => false,
@@ -264,6 +265,10 @@ test "rust.types inference nested probes, numeric constraints and universes" {
     try t.expectEqual(Term.i32, try tab.resolve(int));
     tab.rollback(outer);
     for ([_]Term{ x, y, int, float }) |v| try t.expectEqual(v, tab.shallow(v));
+    const signed24 = try ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = 24, .signed = true } } });
+    try t.expectError(error.TypeMismatch, tab.bind(float, signed24));
+    try tab.bind(int, signed24);
+    try t.expectEqual(signed24, try tab.resolve(int));
 
     const region = try tab.fresh(.region, .general);
     const len = try tab.fresh(.const_, .general);

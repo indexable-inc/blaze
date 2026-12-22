@@ -68,6 +68,8 @@ pub const SigFlags = packed struct(u32) { is_unsafe: bool = false, variadic: boo
 /// innermost binder. Named generics are parameters, never bound variables.
 pub const Kind = union(enum(u8)) {
     prim: Prim,
+    /// Non-standard integer widths preserve both sign and width in one interner word.
+    arbitrary_int: struct { value: packed struct(u32) { bits: u7, signed: bool, _: u24 = 0 } },
     /// Struct, enum or union.
     adt: struct { def: Def, args: List },
     foreign: struct { def: Def },
