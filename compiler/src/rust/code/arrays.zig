@@ -112,14 +112,19 @@ fn transfer(c: *C, dest: V, elem: ty.Ty, n: u64, source: Source) !void {
     const b = c.b;
     const size = try places.width(c.ts, elem);
     const bytes = try b.constU64(n * size);
-    const step = try b.constU64(size);
+    return transferBytes(c, dest, elem, bytes, source, false);
+}
+
+fn transferBytes(c: *C, dest: V, elem: ty.Ty, bytes: V, source: Source, nonoverlapping: bool) !void {
+    const b = c.b;
+    const step = try b.constU64(try places.width(c.ts, elem));
     const z = try b.constU64(0);
     const head = try b.createBlock();
     const exit = try b.createBlock();
-    const reverse = if (source == .copy) try b.cmp(.cmp_ult, source.copy, dest) else ssa.NONE;
+    const reverse = if (!nonoverlapping and source == .copy) try b.cmp(.cmp_ult, source.copy, dest) else ssa.NONE;
     const var_id: u32 = @intCast(c.body.locals.len * lower.stride);
     try b.writeVar(var_id, b.current_block, z);
-    try b.jump(head);
+    if (nonoverlapping) try b.branch(try b.cmp(.cmp_eq, bytes, z), exit, head) else try b.jump(head);
     b.switchToBlock(head);
     const i = try b.readVar(var_id, head);
     const next = try b.add(i, step);
@@ -229,5 +234,113 @@ test "rust.code by-value array parameters and indirect returns share no writable
             try std.testing.expectEqual(@as(u128, x -% y), expected);
             try std.testing.expectEqual(expected, @as(u128, run(x, y)));
         }
+    }
+}
+
+const eval = @import("eval.zig");
+const Copy = @FieldType(g.Statement, "copy_nonoverlapping");
+
+fn element(ts: ty.Types, t: ty.Ty) !ty.Ty {
+    if (ts.tag(t) != .ptr) return error.ExpectedRawPointer;
+    const elem = try places.pointee(ts, t);
+    if (@import("slices.zig").fat(ts, t)) return error.GapUnsizedElement;
+    return elem;
+}
+fn stride(c: *C, elem: ty.Ty) !u64 {
+    return switch (c.ts.get(elem)) {
+        .prim => |p| layout.primitive(p).size,
+        .array => (try shape(c.ts, elem)).size,
+        .adt => (try places.records_api.lookup(c.records, elem)).info.size,
+        .ref, .ptr => if (@import("slices.zig").fat(c.ts, elem)) 16 else try places.width(c.ts, elem),
+        .fn_ptr => 8,
+        .tuple => if (elem == ty.Ty.unit) 0 else error.GapPointerStride,
+        else => error.GapPointerStride,
+    };
+}
+pub fn offsetPointer(c: *C, t: ty.Ty, lhs: g.Operand, rhs: g.Operand) !V {
+    const elem = try element(c.ts, t);
+    if (try c.operandType(lhs) != t or try c.operandType(rhs) != ty.Ty.prim(.isize)) return error.PointerTypeMismatch;
+    const size = try c.b.constU64(try stride(c, elem));
+    return c.b.add(try c.operand(lhs), try c.b.mul(size, try c.operand(rhs)));
+}
+pub fn evalOffset(frame: *eval.Frame, dst: eval.Slot, lhs: g.Operand, rhs: g.Operand) !void {
+    const elem = try element(frame.ts, dst.t);
+    const src = try frame.pointerOperand(lhs);
+    if (src.t != dst.t) return error.PointerTypeMismatch;
+    const base = try frame.mem.readPointer(src.address, 8);
+    try frame.consume(lhs, src);
+    const index = try frame.operand(rhs);
+    if (index.t != ty.Ty.prim(.isize)) return error.PointerTypeMismatch;
+    const i: i64 = @bitCast(@as(u64, @truncate(index.bits)));
+    const delta = std.math.cast(i64, @as(i128, i) * (try frame.shape(elem)).size) orelse return error.PointerOffsetOverflow;
+    try frame.mem.writePointer(dst.address, 8, try frame.mem.offset(base, delta));
+}
+
+fn copyType(ts: ty.Types, from: ty.Ty, to: ty.Ty, count: ty.Ty) !ty.Ty {
+    const elem = try element(ts, from);
+    if (try element(ts, to) != elem or ts.get(to).ptr.mutability != .mut or count != ty.Ty.prim(.usize)) return error.InvalidCopy;
+    return elem;
+}
+pub fn copyNonoverlapping(c: *C, op: Copy) !void {
+    const elem = try copyType(c.ts, try c.operandType(op.from), try c.operandType(op.to), try c.operandType(op.count));
+    const size = try stride(c, elem);
+    const b = c.b;
+    const src = try c.operand(op.from);
+    const dst = try c.operand(op.to);
+    const n = try c.operand(op.count);
+    if (size == 0) return;
+    const unit: ty.Prim = if (size % 8 == 0) .u64 else if (size % 4 == 0) .u32 else if (size % 2 == 0) .u16 else .u8;
+    try transferBytes(c, dst, .prim(unit), try b.mul(n, try b.constU64(size)), .{ .copy = src }, true);
+}
+pub fn evalCopy(frame: *eval.Frame, op: Copy) !void {
+    const src = try frame.pointerOperand(op.from);
+    const from = try frame.mem.readPointer(src.address, 8);
+    try frame.consume(op.from, src);
+    const dst = try frame.pointerOperand(op.to);
+    const to = try frame.mem.readPointer(dst.address, 8);
+    try frame.consume(op.to, dst);
+    const n = try frame.operand(op.count);
+    const elem = try copyType(frame.ts, src.t, dst.t, n.t);
+    const info = try frame.shape(elem);
+    const bytes = try std.math.mul(u64, info.size, @intCast(n.bits));
+    try frame.charge(bytes);
+    try frame.mem.copy(to, from, bytes, info.alignment, true);
+}
+
+test "rust.code scaled offsets and zero or one element nonoverlapping copies" {
+    const native = @import("native_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = 2, .w1 = 0, .w2 = 0, .w3 = 0 } });
+    for ([_]ty.Prim{ .u8, .u16, .u32, .u64 }) |prim| {
+        const elem = ty.Ty.prim(prim);
+        const ptr = try ts.make(.{ .ptr = .{ .ty = elem, .mutability = .mut } });
+        var body = try native.parse(a, "2 u64 u64 u64 bool usize isize u64 u64 u64; 3 lt 1 2; 4 cast 3; 5 cast 3; 6 copy 1; 7 copy 6; 8 copy 2; 7 add 7 5; 0 copy 1; 0 copy 6; ret");
+        const locals = try a.dupe(g.LocalInfo, body.locals);
+        body.locals = locals;
+        for (locals[0..3]) |*l| l.ty = elem;
+        locals[6].ty = try ts.make(.{ .array = .{ .elem = elem, .len = len } });
+        locals[7].ty = ptr;
+        locals[8].ty = ptr;
+        const st = try a.dupe(g.Statement, body.statements);
+        body.statements = st;
+        body.projections = &.{ .{ .constant_index = .{ .min_len = 2, .offset = 0, .from_end = false } }, .deref };
+        st[3].assign.value = .{ .repeat = .{ .value = .{ .copy = .of(@fromBackingInt(1)) }, .len = len } };
+        for (st[4..6]) |*s| {
+            const place = s.assign.value.use.copy;
+            s.assign.value = .{ .raw_ref = .{ .mutability = .mut, .place = place } };
+        }
+        st[4].assign.value.raw_ref.place.path.len = 1;
+        st[6].assign.value.binary.op = .offset;
+        st[7] = .{ .copy_nonoverlapping = .{ .from = .{ .copy = .of(@fromBackingInt(8)) }, .to = .{ .copy = .of(@fromBackingInt(7)) }, .count = .{ .copy = .of(@fromBackingInt(4)) } } };
+        st[8].assign.value.use.copy = .{ .local = @fromBackingInt(7), .path = .{ .start = 1, .len = 1 } };
+        try native.runCases(ts, &body, false);
+        st[7].copy_nonoverlapping.from = st[7].copy_nonoverlapping.to;
+        try std.testing.expectError(error.OverlappingCopy, eval.eval(a, ts, &body, &.{ 1, 2 }));
     }
 }

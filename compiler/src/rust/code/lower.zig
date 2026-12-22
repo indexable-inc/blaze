@@ -90,7 +90,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
             .storage_dead, .storage_live => {},
             .assume => return error.GapAssume,
             .set_discriminant => |d| try enums.set(&c, try c.slot(d.place), d.variant),
-            .copy_nonoverlapping => return error.GapMemoryCopy,
+            .copy_nonoverlapping => |op| try arrays.copyNonoverlapping(&c, op),
             .fake_read, .ascribe, .mention => return error.BorrowStatementAfterLowering,
         };
         switch (block.terminator) {

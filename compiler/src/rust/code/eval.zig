@@ -64,7 +64,7 @@ pub const Frame = struct {
         return .{ .elem = arr.elem, .len = len, .stride = elem.bytes, .shape = .{ .elements = len, .size = info.size, .alignment = info.alignment } };
     }
 
-    fn charge(self: *Frame, len: u64) !void {
+    pub fn charge(self: *Frame, len: u64) !void {
         if (len > self.fuel.*) return error.EvalLimit;
         self.fuel.* -= len;
     }
@@ -94,7 +94,7 @@ pub const Frame = struct {
         return elem;
     }
 
-    fn shape(self: *Frame, t: ty.Ty) !Shape {
+    pub fn shape(self: *Frame, t: ty.Ty) !Shape {
         if (self.ts.tag(t) == .adt) {
             if ((try records.lookup(self.table, t)).enumeration) |e| return .{ .size = e.info.size, .alignment = e.info.alignment };
             const info = if (try records.large(self.ts, self.table, t)) (try records.lookup(self.table, t)).info else (try records.pair(self.ts, self.table, t, false)).info;
@@ -266,6 +266,7 @@ pub const Frame = struct {
                 },
             },
             inline .binary, .unchecked, .checked => |b, kind| {
+                if (b.op == .offset and kind != .checked) return arrays.evalOffset(self, dst, b.lhs, b.rhs);
                 const x = try self.operand(b.lhs);
                 const y = try self.operand(b.rhs);
                 if (Float.of(x.t)) |float| {
@@ -383,7 +384,7 @@ pub const Frame = struct {
             },
             .assume => |op| if ((try self.operand(op)).bits != 1) return error.AssumptionViolated,
             .set_discriminant => |d| try enums.evalSet(self, try self.place(d.place), d.variant),
-            .copy_nonoverlapping => return error.GapCopyNonoverlapping,
+            .copy_nonoverlapping => |op| try arrays.evalCopy(self, op),
             .fake_read, .ascribe, .mention => return error.NotLowered,
         }
     }

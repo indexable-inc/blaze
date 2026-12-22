@@ -277,6 +277,7 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
 pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     try thinWith(c.ts, dest.t, c.records);
     const v = switch (r) {
+        inline .binary, .unchecked => |op| if (op.op == .offset) try arrays.offsetPointer(c, dest.t, op.lhs, op.rhs) else return error.GapPointerRvalue,
         .use => |op| blk: {
             if (try c.operandType(op) != dest.t) return error.PointerTypeMismatch;
             break :blk try c.operand(op);
