@@ -14,6 +14,7 @@ const Index = tree.Index;
 
 pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
     var c: Context = .{};
+    var header: u32 = 0;
     switch (q.kind(d)) {
         .struct_, .enum_, .union_ => return q.types.make(.{ .adt = .{ .def = d, .args = try q.identity(d) } }),
         .anon_const => return q.anonymous(d),
@@ -48,7 +49,7 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
             return opaqueType(q, owner, &c, d);
         },
         .static, .const_, .assoc_const => c.output = .re_static,
-        .impl => c.impl_region = 0,
+        .impl => c.impl_region = &header,
         .field, .param_const, .type_alias, .assoc_type => {},
         else => return q.fail(d, "definition has no declared type"),
     }
@@ -121,11 +122,12 @@ fn resolve(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Region {
             return q.fail(d, "E0261");
         }
     }
-    if (c.impl_region) |i| {
-        const g = try q.generics(d);
+    if (c.impl_region) |next| {
+        const i = next.*;
+        const g = try q.generics(if (q.kind(d) == .param_impl) q.parent(d) orelse return q.fail(d, "argument owner") else d);
         if (i >= g.own.len or !g.own[i].synthetic or g.own[i].sort != .region) return q.fail(d, "E0106");
-        c.impl_region = i + 1;
-        return q.types.make(.{ .re_param = .{ .index = i, .name = .empty } });
+        next.* = i + 1;
+        return q.types.make(.{ .re_param = .{ .index = g.start + i, .name = .empty } });
     }
     if (!c.input) {
         if (c.output) |r| return r;
