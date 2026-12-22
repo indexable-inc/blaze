@@ -257,7 +257,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8
     var failed: usize = 0;
     const base = try session.pinned(keep);
     {
-        const plan = try @import("../project/library.zig").plan(scratch.allocator(), io, base);
+        const plan = try @import("../project/library.zig").plan(scratch.allocator(), io, base, .{});
         const outputs = while (true) {
             const round = try live.replay(scratch.allocator(), std.math.maxInt(usize), &plan);
             if (!round.waits) break round.outputs;

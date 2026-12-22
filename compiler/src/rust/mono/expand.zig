@@ -186,7 +186,7 @@ const Unroller = struct {
         for (list.items) |row| {
             const inside = if (comptime std.mem.eql(u8, column, "outlives")) loop.holds(row.at) else if (comptime std.mem.eql(u8, column, "given")) loop.holds(row.call) else switch (row.on) {
                 .pat => |p| @backingInt(p) >= loop.first.pat and @backingInt(p) < loop.last.pat,
-                inline .expr, .args, .owner => |e| loop.holds(e),
+                inline .expr, .args, .owner, .signature => |e| loop.holds(e),
             };
             if (inside) {
                 try out.append(u.a, row);

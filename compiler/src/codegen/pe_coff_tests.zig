@@ -354,3 +354,67 @@ test "linked PE32+ deferred Win64 import call" {
     const info = try pe.verifyPe32Plus(b);
     try equal(info.iat_rva, info.text_rva + 6 + read(u32, b, read(u32, b, sections + 20) + 2));
 }
+
+test "PE images start thread locals from their directory" {
+    const ssa = @import("../ir/ssa/mod.zig");
+    const x86_64 = @import("x86_64.zig");
+    var m: ssa.Module = .{};
+    defer m.deinit(alloc);
+    const shared = try m.addGlobal(alloc, &@as([16]u8, @splat(9)), 8);
+    try m.placeThreads(alloc, &.{
+        .{ .bytes = &@as([40]u8, @splat(0)), .alignment = 64 },
+        .{ .bytes = &@as([16]u8, @splat(0)), .alignment = 8, .linked = true },
+        .{ .bytes = "\x07", .alignment = 1 },
+    });
+    const block = m.threads;
+    try testing.expectEqualSlices(u32, &.{ 64, 0, 16 }, block.offsets);
+    var b = try ssa.SsaBuilder.init(alloc, "main", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.ret(try b.add(try b.load64(try b.threadAddr(0), 0), try b.load64(try b.threadAddr(2), 0)));
+    var one: ssa.Module = .{};
+    defer one.deinit(alloc);
+    _ = try one.addFunction(alloc, try b.finish());
+    var c = try x86_64.compileModule(alloc, &one, .native_win64);
+    defer c.deinit(alloc);
+    var patches: [2]pe.Patch = undefined;
+    try equal(2, c.global_patches.items.len);
+    for (&patches, c.global_patches.items) |*to, p| to.* = .{ .offset = p.word_idx, .target = p.target.thread };
+    var input: pe.LinkInput = .{
+        .code = c.asBytes(),
+        .globals = m.globals.items,
+        .data_pointers = &.{ .{ .at = shared, .target = .{ .global = shared + 8 } }, .{ .at = block.at + 8, .target = .{ .global = shared } } },
+        .threads = block,
+        .thread_patches = &patches,
+        .extern_syms = &.{"exit"},
+    };
+    const image = try pe.emitLinkedPe(alloc, input);
+    defer alloc.free(image);
+    const info = try pe.verifyPe32Plus(image);
+    const data = read(u32, image, sections + 100);
+    const rva = read(u32, image, opt + 184);
+    try equal(info.data_rva + block.at, rva);
+    const directory = image[data + block.at ..];
+    const start = pe.DEFAULT_IMAGE_BASE + rva + 64;
+    for ([_]u64{ start, start + 104, pe.DEFAULT_IMAGE_BASE + rva + 40, 0, 7 << 52 }, 0..) |want, k| try equal(want, read(u64, directory, 8 * k));
+    try equal(pe.DEFAULT_IMAGE_BASE + info.data_rva + shared, read(u64, directory, 64 + 8));
+    try equal(7, directory[64 + 16]);
+    const text = read(u32, image, sections + 20);
+    for (patches, [_]u32{ 64, 16 }) |p, offset| {
+        const site = image[text + p.offset ..];
+        try equal(rva + 40, info.text_rva + p.offset + 15 + read(u32, site, 11));
+        try equal(offset, read(u32, site, 22));
+    }
+    for ([_]usize{ opt + 184, data + block.at, data + block.at + 16, data + block.at + 24, data + block.at + 38 }) |at| {
+        image[at] ^= 8;
+        defer image[at] ^= 8;
+        if (pe.verifyPe32Plus(image)) |_| return error.AcceptedCorruption else |_| {}
+    }
+    for ([_]struct { pe.Patch, anyerror }{
+        .{ .{ .offset = 0, .target = 3 }, error.InvalidThreadLocal },
+        .{ .{ .offset = @intCast(c.asBytes().len - 25), .target = 0 }, error.InvalidPatch },
+    }) |wrong| {
+        input.thread_patches = &.{wrong[0]};
+        try testing.expectError(wrong[1], pe.emitLinkedPe(alloc, input));
+    }
+}
