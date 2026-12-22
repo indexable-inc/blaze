@@ -69,7 +69,7 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place) !Decision {
             const slot = if (alloc) &c.builtins.attributes.allocator else &c.builtins.attributes.alloc_error;
             if (tag != (if (alloc) tree.Tag.item_static else tree.Tag.item_fn) or attr.args.start != attr.args.end) try c.fault(at, .invalid_attribute, name) else if (slot.* != null) try c.fault(at, .duplicate, name) else {
                 slot.* = place;
-                try c.fault(at, .gap, if (alloc) "global_allocator: allocator ABI shims" else "alloc_error_handler: allocation failure ABI shim");
+                if (alloc) try c.fault(at, .gap, "global_allocator: allocator ABI shims");
             }
             return .keep;
         },
@@ -197,6 +197,48 @@ fn opaqueDefs(c: *Crate, x: Pending) ![]const ids.Def {
     return defs.items;
 }
 
+fn layoutConstructor(c: *Crate) !ids.Def {
+    const layout = @import("input.zig").lang(c, c, "alloc_layout") orelse return error.MissingLayout;
+    const h = c.home(layout);
+    var found: ?ids.Def = null;
+    for (h.rows.items(.kind), 0..) |kind, i| {
+        if (kind != .assoc_fn) continue;
+        const method = try ids.Def.init(h.options.id, @intCast(i));
+        const row = h.row(method);
+        if (!eq(h.text(row.name), "from_size_align_unchecked")) continue;
+        const parent = h.row(row.parent);
+        if (parent.kind != .impl) continue;
+        const p = parent.place;
+        const impl = h.ast(p.buffer).as(.item_impl, p.node);
+        if (impl.trait != .none or @import("derive.zig").typePath(h, row.parent, p, impl.self) != layout) continue;
+        if (found != null) return error.AmbiguousLayoutConstructor;
+        found = method;
+    }
+    return found orelse error.MissingLayoutConstructor;
+}
+
+pub fn failureShim(c: *Crate, walk: anytype, d: ids.Def) !void {
+    const p = c.row(d).place;
+    const make = layoutConstructor(c) catch |err| return c.fault(p, .gap, @errorName(err));
+    const source =
+        \\const _: () = {
+        \\    #[rustc_std_internal_symbol]
+        \\    unsafe fn __rust_alloc_error_handler(size:usize,align:usize)->! {
+        \\        __handler(__layout(size,align))
+        \\    }
+        \\};
+    ;
+    const tokens = try @import("../builtin.zig").generated(c.a, c.view(p.buffer), @backingInt(c.ast(p.buffer).token(p.node)), source);
+    const handler = try c.intern("__handler");
+    const layout = try c.intern("__layout");
+    const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+    for (tokens.text, 0..) |name, i| {
+        const def = if (name == handler) d else if (name == layout) make else continue;
+        try c.direct.put(c.a, .{ .buffer = target, .token = @intCast(i) }, def);
+    }
+    try walk.derived(c.scope(d), p, tokens);
+}
+
 pub fn finish(c: *Crate) !void {
     const state = &c.builtins.attributes;
     var it = state.defaults.keyIterator();
@@ -226,6 +268,10 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
             \\#[crate::apply(Build)] enum Value {#[default] A,B}
             \\#[exists(Value)] #[mark(Later)] fn foo(){}
             \\type Later=u32;
+            \\#[lang="alloc_layout"] struct Shape;
+            \\impl Shape {unsafe fn from_size_align_unchecked(a:usize,b:usize)->Self {Shape}}
+            \\#[rustc_builtin_macro(alloc_error_handler)] pub macro handle($t:tt){}
+            \\#[handle] fn failure(x:Shape)->!{loop{}}
             ;
         }
     };
@@ -239,4 +285,5 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
     for (c.faults()) |f| std.debug.print("{s}: {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
     try std.testing.expectEqual(1, c.builtins.attributes.opaque_defs.count());
+    try std.testing.expect(c.output(c.builtins.attributes.alloc_error.?) != null);
 }

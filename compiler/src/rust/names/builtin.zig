@@ -126,7 +126,7 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
     }
 }
 
-fn generated(a: A, v: tt.View, at: u32, source: []const u8) !Tokens {
+pub fn generated(a: A, v: tt.View, at: u32, source: []const u8) !Tokens {
     const origin = v.origin(at);
     const out = try tt.lex(a, v.symbols, source, origin.edition);
     const origins = try a.alloc(Tokens.Origin, out.tokens.tags.len);

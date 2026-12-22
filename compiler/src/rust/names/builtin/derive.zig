@@ -28,6 +28,8 @@ pub fn attributes(c: *Crate, walk: anytype) !void {
         const d = try Def.init(c.options.id, @intCast(index));
         const row = c.row(d);
         if (row.kind == .constructor) continue;
+        if (std.meta.eql(c.builtins.attributes.alloc_error, @as(?Place, row.place)))
+            try @import("attributes.zig").failureShim(c, walk, d);
         if (row.kind == .assoc_fn and c.row(row.parent).kind == .impl) {
             const method = c.text(row.name);
             if (std.mem.startsWith(u8, method, "new_") and std.meta.stringToEnum(@import("../format.zig").Style, method[4..]) != null)
@@ -318,7 +320,7 @@ test "rust.builtin ten field expansion" {
 
 pub const Helpers = struct { receiver: Def = Def.none, result: Def = Def.none, record: Def = Def.none, tuple: Def = Def.none };
 
-fn typePath(h: *const Crate, owner: Def, p: Place, ty: tree.Index) ?Def {
+pub fn typePath(h: *const Crate, owner: Def, p: Place, ty: tree.Index) ?Def {
     const t = h.ast(p.buffer);
     if (ty == .none or t.tag(ty) != .ty_path) return null;
     const n = t.as(.ty_path, ty).path;
