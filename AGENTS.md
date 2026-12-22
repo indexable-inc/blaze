@@ -76,6 +76,16 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - Unfinished search never caches "no". Cache key includes every input.
 - Can lose data → simulate crashes and all orders.
 - File about two things → split.
+- Touching an area → delete its dead, duplicate and special-case code in the same change. Replacement lands = old one is gone.
+
+## Fast
+
+Target = what the hardware can do, not faster than last week. Applies to all code; method: [compiler skill](.agents/skills/compiler/SKILL.md#design-hot-code).
+- Order: better algorithm or math → less memory → layout → batching and prefetch → SIMD → more cores or GPU.
+- Hot working set fits L1. Dense columns and small ids, no per-node heap objects or pointer chasing.
+- Pipeline stages; no barrier where a dependency is per item.
+- Use the whole machine: NEON/AVX, SME, CRC and AES instructions, GPU in unified memory, OS fast paths. Choose by measurement, scalar path kept as the test oracle.
+- Every hot change reports instructions, cycles, peak memory and an unchanged answer count. No gain → do not land the complexity.
 
 ## Never
 

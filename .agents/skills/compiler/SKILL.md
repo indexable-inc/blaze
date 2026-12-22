@@ -42,3 +42,20 @@ See [shared records](../bstd/SKILL.md#shared-records) for reproducibility checks
 ```sh
 blaze run -q -p scripts --bin perfladder -- scale --stressor cfg-borrow --sizes 10,32,100
 ```
+
+## Design hot code
+
+1. Write the floor first: bytes touched / bandwidth, items × cycles. Compare with the measured
+   cost. Far off means the design is wrong, not the loop.
+2. Remove work: a cheaper question that refuses most candidates (the `Shape` filter in
+   [match.zig](../../../compiler/src/rust/types/match.zig)), canonical forms, hash-consing, bit-set
+   closure, e-graphs, union-find, automata. Prove or randomly test the shortcut against the slow form.
+3. Shrink: ids of 32 bits or fewer, flags packed, cold fields in another column, arenas freed whole.
+   Apple Silicon: 128-byte lines, 128 KiB L1D, 192 KiB L1I on performance cores.
+4. Batch 8 independent lookups; prefetch the frontier. Then vectorise. Pays only when the
+   sample shows cache misses or a long uniform loop.
+5. Threads: whole items, heaviest first, no shared written line, results merged once.
+   GPU or SME: large uniform batches only. Count the hand-off cost; most compiler work is branchy
+   and stays on the CPU.
+6. Measure both builds alternately on the same input, one thread, with `/usr/bin/time -l`:
+   instructions, cycles, peak memory, same counts. Then at full width.
