@@ -353,8 +353,9 @@ pub const LazyJitEngine = struct {
             relative(words, base, p, self.data_start + p.rodata_offset);
         }
         for (entry.global_patches) |p| {
-            if (p.offset > self.backend.globals.len - 64) return error.InvalidGlobal;
-            absolute(words, p, @intFromPtr(self.backend.globals.ptr) + p.offset);
+            const offset = try p.global();
+            if (offset > self.backend.globals.len - 64) return error.InvalidGlobal;
+            absolute(words, p, @intFromPtr(self.backend.globals.ptr) + offset);
         }
         for (entry.extern_patches) |p| {
             if (p.sym_id >= self.backend.externs.len or !std.mem.eql(u8, entry.extern_syms[p.sym_id], self.module.extern_syms.items[p.sym_id])) return error.InvalidExtern;

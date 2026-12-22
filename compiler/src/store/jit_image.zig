@@ -59,7 +59,7 @@ fn writePatches(w: *std.Io.Writer, patches: anytype, comptime field: []const u8)
     try put(w, patches.len);
     for (patches) |p| {
         try put(w, p.word_idx);
-        try put(w, @field(p, field));
+        try put(w, if (comptime @TypeOf(p) == types.GlobalPatch) try p.global() else @field(p, field));
         if (@hasField(@TypeOf(p), "rd")) try put(w, p.rd);
     }
 }
@@ -72,7 +72,7 @@ fn readPatches(comptime T: type, a: Allocator, r: *std.Io.Reader, words: usize, 
         p.word_idx = try get(r);
         const value = try get(r);
         if (p.word_idx > words or words - p.word_idx < width or value >= limit) return error.Corrupt;
-        @field(p, field) = value;
+        if (comptime T == types.GlobalPatch) p.target = .{ .global = value } else @field(p, field) = value;
         if (@hasField(T, "rd")) p.rd = std.math.cast(u5, try get(r)) orelse return error.Corrupt;
     }
     return items;
@@ -124,7 +124,7 @@ fn writeBody(w: *std.Io.Writer, value: anytype) !void {
     const syms = if (single) value.extern_syms else value.compiled.extern_syms.items;
     try put(w, syms.len);
     for (syms) |sym| try writeSlice(w, sym);
-    try writePatches(w, if (single) value.global_patches else value.compiled.global_patches.items, "offset");
+    try writePatches(w, if (single) value.global_patches else value.compiled.global_patches.items, "target");
     try writePatches(w, if (single) value.extern_patches else value.compiled.extern_patches.items, "sym_id");
 }
 
@@ -200,7 +200,7 @@ fn readBody(comptime T: type, a: Allocator, r: *std.Io.Reader, comptime mapped: 
     const names = try a.alloc([]u8, symbols);
     for (names) |*name| name.* = try readSlice(u8, a, r);
     const count = if (single) out.words.len else out.compiled.code_words;
-    const globals = try readPatches(types.GlobalPatch, a, r, count, unlimited, "offset", 4);
+    const globals = try readPatches(types.GlobalPatch, a, r, count, unlimited, "target", 4);
     const externs = try readPatches(types.ExternPatch, a, r, count, symbols, "sym_id", 4);
     if (single) {
         out.extern_syms = names;

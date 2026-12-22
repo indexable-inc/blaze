@@ -58,7 +58,7 @@ pub const Step = struct {
 pub const Mark = struct { inst: u32, pos: u32, extra: u32 = NONE };
 pub const Jump = struct { pos: u32, target: u32 };
 pub const Patch = struct { pos: u32, rd: u8 = NO, value: u32 };
-pub const Patches = struct { call: []const Patch = &.{}, fn_ptr: []const Patch = &.{}, str_ptr: []const Patch = &.{}, global_addr: []const Patch = &.{}, extern_addr: []const Patch = &.{} };
+pub const Patches = struct { call: []const Patch = &.{}, fn_ptr: []const Patch = &.{}, str_ptr: []const Patch = &.{}, global_addr: []const Patch = &.{}, extern_addr: []const Patch = &.{}, thread_addr: []const Patch = &.{} };
 
 /// The calling convention, stated again on purpose instead of shared.
 pub const Abi = struct {
@@ -75,6 +75,8 @@ pub const Abi = struct {
     pinned: u64 = 0,
     /// Always lost at a call, whatever the callee's mask says.
     linker: u64 = 0,
+    /// Lost where a thread-local's address is made, with the flags.
+    thread: u64 = 0,
     syscall_args: []const u8,
     syscall_number: u8,
     memchr: [3]u8,
@@ -252,7 +254,7 @@ pub fn For(comptime Isa: type) type {
         pos: u32 = 0,
         block: u32 = NONE,
         jump: usize = 0,
-        used: [5]usize = @splat(0),
+        used: [@typeInfo(Patches).@"struct".field_names.len]usize = @splat(0),
         ever: u64 = 0,
 
         // Frame split: tracked below `lo` and from `hi`, objects between.
@@ -1273,6 +1275,10 @@ pub fn For(comptime Isa: type) type {
             var fixed: ?[3]u8 = if (op == .memchr) c.in.abi.memchr else if (op == .select or op == .gep) c.in.abi.staged else if (op == .atomic_cas and c.in.abi.x86) c.in.abi.cas else if (atomic) c.in.abi.atomic else null;
             switch (op) {
                 .fn_ptr => try c.patched("fn_ptr", c.aux[first]),
+                .thread_addr => {
+                    c.clobber(c.in.abi.thread);
+                    try c.patched("thread_addr", c.lhs[first]);
+                },
                 inline .str_ptr, .global_addr, .extern_addr => |tag| try c.patched(@tagName(tag), c.lhs[first]),
                 else => {},
             }

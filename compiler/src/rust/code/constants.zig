@@ -63,16 +63,18 @@ pub const Value = struct { t: ty.Ty, image: ImageId };
 /// What a caller location points at. An origin does not name its crate.
 pub const Site = struct { crate: u32, origin: @FieldType(g.BlockInfo, "origin") };
 
-/// What each thread's copy of a static starts as. No module data holds the image itself.
+/// What each thread's copy of a static starts as.
 const ThreadLocal = struct {
     t: ty.Ty,
     initial: ImageId,
-    /// Runs at every access and returns the address of the calling thread's copy.
-    resolver: ?ssa.FnId = null,
+    /// Its position in `Pool.thread_images`, which is its number in the module.
+    number: u32,
 };
 
 pub const Pool = struct {
     threads: IdMap(ids.Def, ThreadLocal) = .empty,
+    /// Their homes come last, in `finish`: code needs only the number.
+    thread_images: std.ArrayList(ImageId) = .empty,
     module: *ssa.Module,
     allocator: A,
     images: std.ArrayList(Image) = .empty,
@@ -97,6 +99,7 @@ pub const Pool = struct {
         }
         pool.images.deinit(pool.allocator);
         pool.threads.deinit(pool.allocator);
+        pool.thread_images.deinit(pool.allocator);
         pool.statics.deinit(pool.allocator);
         pool.literals.deinit(pool.allocator);
         pool.items.deinit(pool.allocator);
@@ -163,6 +166,7 @@ pub const Pool = struct {
     /// Hand the module the addresses that placed images hold. Everything has its home, and every function its id, by now.
     pub fn finish(pool: *Pool, instances: *const lower.calls.Instances) !void {
         if (pool.wanted.items.len != 0) return error.UnplacedConstant;
+        try pool.placeThreads();
         std.mem.sort(ImageId, pool.linked.items, pool.images.items, struct {
             fn less(images: []const Image, x: ImageId, y: ImageId) bool {
                 return images[@backingInt(x)].home.?.offset < images[@backingInt(y)].home.?.offset;
@@ -190,6 +194,22 @@ pub const Pool = struct {
         }
         pool.linked.clearRetainingCapacity();
     }
+    fn placeThreads(pool: *Pool) !void {
+        const all = pool.thread_images.items;
+        const starts = try pool.allocator.alloc(ssa.ThreadImage, all.len);
+        defer pool.allocator.free(starts);
+        for (starts, all) |*start, id| {
+            const it = pool.image(id);
+            const linked = it.pointers.len != 0;
+            start.* = .{ .bytes = it.bytes, .alignment = if (linked) @max(it.alignment, 8) else it.alignment, .linked = linked };
+        }
+        try pool.module.placeThreads(pool.allocator, starts);
+        const block = pool.module.threads;
+        for (all, starts, 0..) |id, start, number| {
+            pool.images.items[@backingInt(id)].home = .{ .global = true, .offset = block.at + block.offsets[number] };
+            if (start.linked) try pool.linked.append(pool.allocator, id);
+        }
+    }
     /// Place what generated code addresses when it uses the constant `k`.
     pub fn reach(pool: *Pool, ts: ty.Types, k: g.Constant) !void {
         const value = try find(pool, k) orelse return;
@@ -207,18 +227,13 @@ pub const Pool = struct {
     }
     pub fn threadLocal(pool: *Pool, def: ids.Def, t: ty.Ty, id: ImageId, writable: bool) !void {
         if (pool.statics.contains(def) or pool.threads.contains(def)) return error.DuplicateStatic;
-        try pool.threads.put(pool.allocator, def, .{ .t = t, .initial = id });
+        if (!ssa.Module.validGlobalAlignment(pool.image(id).alignment)) return error.GapStaticAlignment;
+        const number = std.math.cast(u32, pool.thread_images.items.len) orelse return error.TooManyConstantImages;
+        try pool.thread_images.append(pool.allocator, id);
+        try pool.threads.put(pool.allocator, def, .{ .t = t, .initial = id, .number = number });
         pool.images.items[@backingInt(id)].writable = writable;
         // All copies start with the same addresses, so what they point at is shared, as for a static.
         for (pool.image(id).pointers) |p| if (pool.image(p.target).home == null) try pool.place(p.target, true);
-    }
-    pub fn resolve(pool: *Pool, def: ids.Def, resolver: ssa.FnId) !void {
-        const thread = pool.threads.getPtr(def) orelse return error.GapThreadLocal;
-        if (thread.resolver != null) return error.DuplicateTlsResolver;
-        if (resolver >= pool.module.functions.items.len) return error.InvalidTlsResolver;
-        const sig = pool.module.functions.items[resolver].signature();
-        if (sig.params.len != 0 or sig.result != .ptr) return error.InvalidTlsResolver;
-        thread.resolver = resolver;
     }
     pub fn literal(pool: *Pool, key: Literal, bytes: []const u8) !ImageId {
         if (pool.literals.contains(key)) return error.DuplicateLiteral;
@@ -342,8 +357,7 @@ fn threadInfo(pool: ?*const Pool, ts: ty.Types, t: ty.Ty, def: ids.Def) !ThreadL
 }
 
 pub fn threadAddress(c: *lower.Context, t: ty.Ty, def: ids.Def) !ssa.ValueId {
-    const info = try threadInfo(c.pool, c.ts, t, def);
-    return c.b.invoke(.{ .direct = info.resolver orelse return error.GapThreadStorage }, .{ .params = &.{}, .result = .ptr }, &.{});
+    return c.b.threadAddr((try threadInfo(c.pool, c.ts, t, def)).number);
 }
 
 pub const Loaded = struct {
@@ -483,14 +497,10 @@ test "rust.code immutable static and string addresses relocate with the image" {
     }
 }
 
-test "rust.code thread local addresses are stable per thread and per evaluator run" {
+test "rust.code each thread starts with its own copy of a thread local" {
     const native = @import("native_test.zig");
+    const Entry = *const fn (u64) callconv(.c) u64;
     const Lane = struct {
-        threadlocal var value: u64 = 17;
-        fn resolve() callconv(.c) *u64 {
-            return &value;
-        }
-        const Entry = *const fn (u64) callconv(.c) u64;
         fn worker(run: Entry, out: *[2]u64) void {
             out.* = .{ run(11), run(21) };
         }
@@ -505,12 +515,6 @@ test "rust.code thread local addresses are stable per thread and per evaluator r
     var module: ssa.Module = .{};
     var pool = Pool{ .allocator = a, .module = &module };
     defer pool.deinit();
-    var b = try ssa.SsaBuilder.init(a, "resolver", &.{}, .ptr);
-    defer b.deinit();
-    b.switchToBlock(try b.createBlock());
-    try b.sealBlock(0);
-    try b.ret(try b.invoke(.{ .indirect = try b.constU64(@intFromPtr(&Lane.resolve)) }, .{ .params = &.{}, .result = .ptr }, &.{}));
-    const resolver = try module.addFunction(a, try b.finish());
     const def = ids.Def.fromRaw(3);
     const word = ty.Ty.prim(.u64);
     var body = try native.parse(a, "1 u64 u64 u64 u64; 2 copy 1; 2 add 2 1; 3 copy 1; 0 copy 3; ret");
@@ -527,29 +531,25 @@ test "rust.code thread local addresses are stable per thread and per evaluator r
     stmts[2].assign.value = .{ .thread_local = def };
     stmts[3].assign.value.use.copy.path.len = 1;
     try std.testing.expectError(error.GapThreadLocal, lower.lowerWith(a, ts, &body, .{ .pool = &pool }));
+    // Neither number nor place of the one that the code uses is zero.
+    try pool.threadLocal(ids.Def.fromRaw(2), ty.Ty.prim(.u8), try pool.plain("x", 1), false);
     const initial: u64 = 17;
     try pool.threadLocal(def, word, try pool.plain(std.mem.asBytes(&initial), 8), true);
-    try std.testing.expectError(error.GapThreadStorage, lower.lowerWith(a, ts, &body, .{ .pool = &pool }));
-    try pool.resolve(def, resolver);
     const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .pool = &pool }));
-    var code = try native.publish(a, &module);
-    defer code.deinit();
-    const run = try code.getFn(Lane.Entry, id);
-    Lane.value = 17;
-    try std.testing.expectEqual(@as(u64, 22), run(5));
-    var result: [2]u64 = undefined;
-    const thread = try std.Thread.spawn(.{}, Lane.worker, .{ run, &result });
-    thread.join();
-    try std.testing.expectEqualSlices(u64, &.{ 28, 49 }, &result);
-    try std.testing.expectEqual(@as(u64, 23), run(1));
-    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer scratch.deinit();
-    for (0..2048) |i| {
-        defer _ = scratch.reset(.retain_capacity);
-        Lane.value = 17;
-        const expected = try eval.program(scratch.allocator(), ts, &body, &.{i}, &.{}, 64, .{ .pool = &pool });
-        try std.testing.expectEqual(expected, @as(u128, run(i)));
+    try pool.placeThreads();
+    // A second image starts from the image again, also in a thread that ran the first.
+    for (0..2) |_| {
+        var code = try native.publish(a, &module);
+        defer code.deinit();
+        const run = try code.getFn(Entry, id);
+        try std.testing.expectEqual(@as(u64, 22), run(5));
+        var result: [2]u64 = undefined;
+        const thread = try std.Thread.spawn(.{}, Lane.worker, .{ run, &result });
+        thread.join();
+        try std.testing.expectEqualSlices(u64, &.{ 28, 49 }, &result);
+        try std.testing.expectEqual(@as(u64, 23), run(1));
     }
+    for (0..64) |i| try std.testing.expectEqual(@as(u128, 17 + i), try eval.program(a, ts, &body, &.{i}, &.{}, 64, .{ .pool = &pool }));
 }
 
 test "rust.code mutable static aliases share writes within one image" {
