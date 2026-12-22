@@ -2,8 +2,8 @@
 //! SlotTable publishes entry points into that same slab. The fixed module handles
 //! relocations and rewrites BL sites so hot calls bypass even the slot load.
 const std = @import("std");
-const images = @import("../store/jit_image.zig");
-const ipo = @import("../store/fn_summary.zig");
+const images = @import("../codegen/jit_image.zig");
+const ipo = @import("../codegen/fn_summary.zig");
 const arm = @import("../codegen/aarch64.zig").enc;
 const types = @import("../codegen/aarch64/types.zig");
 const jit = @import("../codegen/jit.zig");

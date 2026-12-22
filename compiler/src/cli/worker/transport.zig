@@ -5,7 +5,7 @@ const builtin = @import("builtin");
 const darwin = builtin.os.tag == .macos;
 const supported = builtin.cpu.arch == .aarch64 and (darwin or builtin.os.tag == .linux);
 const now = @import("../../accel/platform.zig").now;
-const os = @import("../../store/os_fast.zig");
+const os = @import("../../fast/os_fast.zig");
 var control: c_int = undefined;
 var linux_spawn_lock: @import("../../fast/sync.zig").Lock = .{};
 const marker = "__BLAZE_JIT_WORKER_FD";

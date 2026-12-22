@@ -3,7 +3,7 @@ const t = std.testing;
 const a = t.allocator;
 const smp = std.heap.smp_allocator;
 const lex = @import("../../rust/syntax/lexer.zig");
-const wp = @import("../work_pool.zig");
+const wp = @import("../../fast/work_pool.zig");
 pub const n = 105;
 
 pub fn now() std.Io.Timestamp {

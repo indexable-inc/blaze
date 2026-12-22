@@ -79,8 +79,8 @@ extern "c" fn blaze_test_longjmp(buf: *TestJmpBuf, code: u64) noreturn;
 
 const TEST_TIMEOUT_CODE: u64 = 0xDEAD_713E_0000_0001;
 const ITIMER_REAL = 0;
-const IntervalTimer = @import("../store/os_fast.zig").IntervalTimer;
-const setitimer = @import("../store/os_fast.zig").setitimer;
+const IntervalTimer = @import("../fast/os_fast.zig").IntervalTimer;
+const setitimer = @import("../fast/os_fast.zig").setitimer;
 
 fn alarmHandler(_: std.posix.SIG) callconv(.c) void {
     const slot: *volatile ?*TestJmpBuf = &active_test_jmp;
@@ -134,7 +134,7 @@ const Arm = struct {
     }
 };
 
-const os_fast = @import("../store/os_fast.zig");
+const os_fast = @import("../fast/os_fast.zig");
 
 pub const X86 = struct {
     pub const Error = error{ InvalidInstruction, OutOfRange };

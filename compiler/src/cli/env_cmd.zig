@@ -1,6 +1,6 @@
 const std = @import("std");
 const env = @import("../store/env_index.zig");
-const common = @import("common.zig");
+const common = @import("../fast/command.zig");
 const Bytes = common.Bytes;
 pub fn hook(init: std.process.Init, args: []const Bytes, out: *std.Io.Writer, store: env.Store) !u8 {
     if (args.len == 0) return error.MissingShell;
@@ -201,7 +201,7 @@ fn runOs(store: env.Store, e: env.Entry, args: []const Bytes) !u8 {
     };
 }
 
-const sfi = @import("../accel/in_daemon_sfi.zig");
+const sfi = @import("../codegen/sfi/in_daemon_sfi.zig");
 const worker = @import("worker/client.zig");
 
 // The guest ABI receives only a bounded argv and capability environment at

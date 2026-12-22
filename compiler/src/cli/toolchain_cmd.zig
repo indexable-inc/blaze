@@ -1,7 +1,7 @@
 //! Thin driver over the store. Local imports never execute the candidate binary.
 const std = @import("std");
 const t = @import("../store/toolchain.zig");
-const common = @import("common.zig");
+const common = @import("../fast/command.zig");
 const Bytes = common.Bytes;
 const eq = common.eq;
 const diagnose = common.diagnose;
