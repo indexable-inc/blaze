@@ -360,6 +360,8 @@ test "rust.body inference learns from every goal that has one answer" {
         "fn f(b:<Vec<u8> as Tag>::B)->u32{b}",
         // A function's signature names an alias of its own open parameter.
         "fn f<I:Iterator>(i:I,a:I::Item)->Option<I::Item>{call(last,(Some(a),i))}",
+        // A cast to a pointer fixes what its operand leaves open.
+        "fn f()->*const [u8]{&[] as *const [u8]}",
         // The type holds itself behind an alias.
         "fn f(n:Node){sized(&n)}",
     };

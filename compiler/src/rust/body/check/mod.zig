@@ -145,7 +145,7 @@ pub fn Context(comptime Q: type) type {
         operators: std.ArrayList(@import("operator.zig").Use) = .empty,
         defaults: std.ArrayList(T) = .empty,
         diverging: std.ArrayList(T) = .empty,
-        /// Operand and target types of pointer casts whose pointee was `_`.
+        /// Operand and target types of pointer casts that inference has not closed.
         casts: std.ArrayList([2]T) = .empty,
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
         failure: ?t.Fault = null,
@@ -221,11 +221,15 @@ pub fn Context(comptime Q: type) type {
             // `&x as *const _` takes the operand's pointee unless a use chose another.
             for (c.casts.items) |pair| {
                 const to = c.ts.get(c.table.shallow(pair[1])).ptr.ty;
-                if (c.ts.tag(c.table.shallow(to)) != .infer) continue;
-                switch (c.ts.get(c.table.shallow(pair[0]))) {
-                    inline .ref, .ptr => |from| _ = try types.relate.eq(&c.table, to, from.ty),
-                    else => {},
-                }
+                const from = switch (c.ts.get(c.table.shallow(pair[0]))) {
+                    inline .ref, .ptr => |p| p.ty,
+                    else => continue,
+                };
+                // `&[] as *const [u8]` unsizes, so the elements are of one type. Two pointees
+                // that differ make another kind of cast, which writeback judges.
+                const x = c.ts.get(c.table.shallow(from));
+                const y = c.ts.get(c.table.shallow(to));
+                _ = if (x == .array and y == .slice) try types.relate.eq(&c.table, x.array.elem, y.slice.elem) else try types.relate.eq(&c.table, from, to);
             }
             try c.writeback();
         }
@@ -410,7 +414,7 @@ pub fn Context(comptime Q: type) type {
                     const target = try c.written(x.ty, .{ .expr = e });
                     const left = c.ts.get(c.table.shallow(source));
                     const right = c.ts.get(c.table.shallow(target));
-                    if (right == .ptr and c.ts.tag(c.table.shallow(right.ptr.ty)) == .infer) try c.casts.append(c.a, .{ source, target });
+                    if (right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer)) try c.casts.append(c.a, .{ source, target });
                     if ((right == .fn_ptr and (left == .fn_def or left == .closure or left == .fn_ptr)) or
                         (left == .adt and right == .adt and left.adt.def == right.adt.def))
                         return ops.coerce(c, x.value, source, target);
