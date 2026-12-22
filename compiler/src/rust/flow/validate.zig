@@ -193,6 +193,7 @@ fn terminator(b: *const g.Body, t: g.Terminator, cleanup: bool) !void {
         .unreachable_ => {},
         .drop => |d| {
             try place(b, d.place);
+            if (d.with) |w| if (w == .call) try place(b, w.call.context);
             try edge(b, d.target, cleanup);
             try unwind(b, d.unwind, cleanup);
         },

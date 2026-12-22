@@ -92,12 +92,19 @@ pub const Statement = union(enum) {
     assume: Operand,
     copy_nonoverlapping: struct { from: Operand, to: Operand, count: Operand },
     /// The rest exist for the borrow checker and vanish after it.
-    fake_read: struct { cause: enum { match_guard, matched_place, guard_binding, let, index }, place: Place },
+    fake_read: struct { cause: enum { match_guard, matched_place, guard_binding, let, index, destructure }, place: Place },
     ascribe: struct { place: Place, annotation: u32, variance: enum { invariant, covariant } },
     mention: Place,
 };
 
 pub const Unwind = union(enum) { resume_, unreachable_, terminate, cleanup: Block };
+
+/// The binding that ends a linear value where its scope does. Only in `built`.
+pub const Teardown = union(enum) {
+    ambiguous,
+    /// `callee(move place, context)`, borrowing `context` when `by` says how.
+    call: struct { callee: ty.Ty, context: Place, by: ?BorrowKind, ty: ty.Ty },
+};
 
 pub const Terminator = union(enum) {
     goto: Block,
@@ -107,7 +114,7 @@ pub const Terminator = union(enum) {
     unwind_resume,
     unwind_terminate,
     unreachable_,
-    drop: struct { place: Place, target: Block, unwind: Unwind },
+    drop: struct { place: Place, target: Block, unwind: Unwind, with: ?Teardown = null },
     /// Arguments are in `Body.operands`.
     call: struct { callee: Operand, args: Range, dest: Place, target: ?Block, unwind: Unwind },
     tail_call: struct { callee: Operand, args: Range },
