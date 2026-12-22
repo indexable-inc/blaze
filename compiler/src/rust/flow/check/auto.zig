@@ -220,10 +220,17 @@ pub fn Auto(comptime Q: type) type {
         }
 
         fn declares(s: S, v: @FieldType(ty.Kind, "alias"), goal: T) !bool {
-            if (v.kind != .projection and v.kind != .opaque_) return false;
-            const args = try query.front(s.q, s.ts, v.def, v.args);
-            for (try s.q.itemBounds(v.def)) |p| if (try s.says(try fold.erase(s.ts, try fold.subst(s.ts, p, args)), goal, 0)) return true;
+            for (try s.declared(v)) |p| if (try s.says(p, goal, 0)) return true;
             return false;
+        }
+        /// The bounds that an opaque type or an item declares, erased.
+        fn declared(s: S, v: @FieldType(ty.Kind, "alias")) ![]const T {
+            if (v.kind != .projection and v.kind != .opaque_) return &.{};
+            const args = try query.front(s.q, s.ts, v.def, v.args);
+            const list = try s.q.itemBounds(v.def);
+            const out = try s.a.alloc(T, list.len);
+            for (out, list) |*p, bound| p.* = try fold.erase(s.ts, try fold.subst(s.ts, bound, args));
+            return out;
         }
         /// A bound that the item declares holds for all of its arguments. One in scope can be about
         /// some lifetimes, unless the type has none.
@@ -255,20 +262,24 @@ pub fn Auto(comptime Q: type) type {
             const own = s.ts.items(v.args)[s.ts.items(front).len..];
             const header = try s.settled(front, depth) orelse return null;
             const self = s.ts.items(header)[0].term();
-            if (s.ts.tag(self) == .dynamic) {
-                const args = try solve.concat(s.ts, s.ts.items(header), own);
-                for (try s.object(self)) |p| if (s.ts.tag(p) == .is_projection) {
-                    const x = s.ts.get(p).is_projection;
-                    if (x.def == v.def and x.args == args) return x.term.term();
-                };
-            }
+            // An object, an opaque type or an item states it itself, for all of its lifetimes.
+            const stated: []const T = switch (s.ts.get(self)) {
+                .dynamic => try s.object(self),
+                .alias => |of| try s.declared(of),
+                else => &.{},
+            };
+            const args = try solve.concat(s.ts, s.ts.items(header), own);
+            for (stated) |p| if (s.ts.tag(p) == .is_projection) {
+                const x = s.ts.get(p).is_projection;
+                if (x.def == v.def and x.args == args) return x.term.term();
+            };
             const inst = switch (try s.chosen(parent, header, depth)) {
                 .impl => |x| x,
                 .refused => return null,
                 .none => {
                     // Without a lifetime a bound in scope can be about no others.
                     if (outlives.mentions(s.ts, header) and !try s.language(parent, header, depth)) return null;
-                    var out = try s.ts.make(.{ .alias = .{ .kind = v.kind, .def = v.def, .args = try solve.concat(s.ts, s.ts.items(header), own) } });
+                    var out = try s.ts.make(.{ .alias = .{ .kind = v.kind, .def = v.def, .args = args } });
                     const before = out;
                     const snap = s.table.snapshot();
                     defer s.table.rollback(snap);
