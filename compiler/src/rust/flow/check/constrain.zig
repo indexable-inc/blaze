@@ -879,7 +879,7 @@ pub fn Constraints(comptime Q: type) type {
             for (preds) |p| try set.put(s.a, p, {});
             var i: usize = 0;
             while (i < set.count()) : (i += 1) {
-                if (i == 1024) return error.GapBoundCount;
+                if (i == evidence.long and try evidence.endless(s.a, s.ts, s.q, preds)) return error.BoundOverflow;
                 const p = set.keys()[i];
                 const k = s.ts.get(p);
                 const def = switch (k) {

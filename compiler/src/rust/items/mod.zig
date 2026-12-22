@@ -561,6 +561,9 @@ pub fn Database(comptime Names: type) type {
                     .trait, .trait_alias => {
                         _ = try q.trait(d);
                         _ = try q.superPredicates(d);
+                        var seen: @import("../map.zig").Map(Def, bool) = .empty;
+                        defer seen.deinit(q.a);
+                        if (try @import("../types/solve/bounds.zig").cyclic(q.a, q.types, q, d, &seen)) return q.fail(d, "E0391");
                     },
                     .struct_, .enum_, .union_ => {
                         _ = try q.adt(d);

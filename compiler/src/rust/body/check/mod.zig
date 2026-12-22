@@ -134,6 +134,8 @@ pub fn Context(comptime Q: type) type {
         /// Traits in scope, by the list that names give the function or a block.
         scope: IdMap([*]const ids.Def, IdMap(ids.Def, void)) = .empty,
         method_goals: IdMap(T, bool) = .empty,
+        /// The traits that the bounds in `env` give a parameter or an object, supertraits included.
+        bound_traits: IdMap(struct { env: T, base: T }, []const ids.Def) = .empty,
         method_names: IdMap(struct { scope: ?[*]const ids.Def, name: ids.Symbol }, []const ids.Def) = .empty,
         expr_ty: []T,
         pat_ty: []T,

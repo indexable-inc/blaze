@@ -1058,6 +1058,26 @@ test "rust.flow types that hold each other are proved once" {
     });
 }
 
+test "rust.flow a trait can have any number of supertraits" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var head: std.ArrayList(u8) = .empty;
+    var tail: std.ArrayList(u8) = .empty;
+    for (0..1100) |i| {
+        try head.print(a, "{s}S{d}", .{ if (i == 0) "" else "+", i });
+        try tail.print(a, " trait S{d}{{}}", .{i});
+    }
+    try tail.appendSlice(a, " trait Last{fn last(&self);} fn need<T:Last>(x:&T){}");
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ try std.mem.concat(a, u8, &.{ "fn f<T:All>(x:&T) {need(x);x.last()} trait All:", head.items, "+Last{}", tail.items }), 0 },
+    });
+    // One without end is refused, not followed.
+    try sources(false, [_]struct { void, []const u8, u16 }{
+        .{ {}, "fn f<T:G<u8>>(x:T) {need(x)} trait G<T>:G<V<T>>{} struct V<T>(T); trait Q{} fn need<T:Q>(x:T){}", 391 },
+    });
+}
+
 // Every row was run through rustc.
 test "rust.flow the signature of a closure proves its own bounds" {
     const n = " fn id<T>(x:&mut T)->&mut T{x} fn d<T,F:FnOnce(&mut T)->&mut T>(f:F){} fn two<T,F:FnOnce(&mut T)->(&mut T,u8)>(f:F){} fn need<'a,T:'a>(x:&'a u8){}";
