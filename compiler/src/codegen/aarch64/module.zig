@@ -308,7 +308,13 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
                         const delta = @as(i64, m.offsets[cp.callee] / 4) - at;
                         m.words[at] = enc.relink(m.words[at], std.math.cast(i26, delta) orelse return error.BranchOutOfRange);
                     }
-                    for (result.addresses.items) |fp| try patchAddress(m.words, base + fp.word_idx, fp.rd, m.offsets[fp.target_fn]);
+                    for (result.addresses.items) |fp| switch (fp.part) {
+                        .site => try patchAddress(m.words, base + fp.word_idx, fp.rd, m.offsets[fp.target_fn]),
+                        .page, .low => {
+                            const at = base + fp.word_idx;
+                            m.words[at] = enc.half(m.words[at], fp.part == .low, @as(u64, at) * 4, m.offsets[fp.target_fn]) orelse return error.AdrOutOfRange;
+                        },
+                    };
                     for (result.rodata.items) |rp| try patchAddress(m.words, base + rp.word_idx, rp.rd, m.rodata + rp.rodata_offset);
                     inline for (.{ result.globals.items, result.externs.items }) |patches| {
                         for (patches) |*patch| patch.word_idx += base;
@@ -349,6 +355,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
     // All relocations use the padded code length.
     const rodata_base_byte: i64 = @as(i64, out.code_words) * 4;
     try out.linkData(allocator, module, @intCast(rodata_base_byte));
+    if (module.definitions.items.len != 0) try settle(&out, allocator, module);
     if (module.rodata.items.len > 0) {
         const pad_words = (module.rodata.items.len + 3) / 4;
         const old_len = out.words.items.len;
@@ -376,6 +383,32 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         @memcpy(std.mem.sliceAsBytes(out.words.items[at..]), bytes.items);
     };
     return out;
+}
+
+/// Makes the references to what the module itself defines direct.
+fn settle(out: *CompiledModule, a: Allocator, module: *const Module) CodegenError!void {
+    const settled = try common.Settled.init(a, module.definitions.items, &out.extern_syms, out.fn_byte_offsets.items);
+    defer a.free(settled.places);
+    const pointers = try a.dupe(common.DataPointer, out.data_pointers);
+    settled.pointers(pointers);
+    a.free(out.data_pointers);
+    out.data_pointers = pointers;
+    var kept: usize = 0;
+    for (out.extern_patches.items) |p| {
+        const place = settled.places[p.sym_id];
+        // An instruction of compiled C would still read an address there.
+        if (place != .import and p.part != .site) return error.UnsupportedOp;
+        switch (place) {
+            .import => |n| {
+                out.extern_patches.items[kept] = p;
+                out.extern_patches.items[kept].sym_id = n;
+                kept += 1;
+            },
+            .code => |at| try patchAddress(out.words.items, p.word_idx, p.rd, at),
+            .global => |at| try out.global_patches.append(a, .{ .word_idx = p.word_idx, .target = .{ .global = at }, .rd = p.rd }),
+        }
+    }
+    out.extern_patches.items.len = kept;
 }
 
 // Both loaders place the first word on a 4 KiB boundary.

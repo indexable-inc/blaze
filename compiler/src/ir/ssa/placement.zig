@@ -20,26 +20,35 @@ pub fn settle(b: *SsaBuilder) Allocator.Error!void {
     var arena: std.heap.ArenaAllocator = .init(b.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var index: std.AutoHashMapUnmanaged(VarId, u32) = .empty;
+    // By variable: its place in `variables`, if a block asked for it.
+    const index = try a.alloc(u32, b.vars.items.len);
+    @memset(index, NONE);
     var variables: std.ArrayList(Variable) = .empty;
     for (b.blocks.items, 0..) |*block, i| {
         if (!block.sealed) for (block.incomplete_phis.items) |x| {
-            const slot = try index.getOrPut(a, x.var_id);
-            if (!slot.found_existing) {
-                slot.value_ptr.* = @intCast(variables.items.len);
+            const slot = &index[x.var_id];
+            if (slot.* == NONE) {
+                slot.* = @intCast(variables.items.len);
                 try variables.append(a, .{ .id = x.var_id });
             }
-            try variables.items[slot.value_ptr.*].reads.append(a, .{ .block = @intCast(i), .phi = x.phi });
+            try variables.items[slot.*].reads.append(a, .{ .block = @intCast(i), .phi = x.phi });
         };
         block.sealed = true;
         block.incomplete_phis.clearAndFree(b.allocator);
     }
     if (variables.items.len == 0) return;
-    var defs = b.current_def.iterator();
-    while (defs.next()) |x| if (index.get(x.key_ptr.var_id)) |i|
+    for (variables.items) |*v| {
+        const latest = b.vars.items[v.id];
+        try v.writes.append(a, .{ .block = latest.block, .value = latest.value });
+    }
+    var older = b.older.iterator();
+    while (older.next()) |x| {
+        const i = index[x.key_ptr.var_id];
+        if (i == NONE or b.vars.items[x.key_ptr.var_id].block == x.key_ptr.block) continue;
         try variables.items[i].writes.append(a, .{ .block = x.key_ptr.block, .value = x.value_ptr.* });
+    }
     // Nobody reads a variable by name any more.
-    b.current_def.clearAndFree(b.allocator);
+    b.older.clearAndFree(b.allocator);
     var s: Solver = .{ .b = b, .a = a, .tree = try .init(a, b) };
     const n = b.blocks.items.len;
     s.marks = try a.alloc(Mark, n);
@@ -90,7 +99,7 @@ const Solver = struct {
             m.joins = epoch;
             if (m.written != epoch) try s.work.append(s.a, y);
         };
-        const ty = s.b.var_types.get(v.id) orelse .u64;
+        const ty = try s.b.typeOf(v.id);
         for (v.reads.items) |r| {
             const value = try s.start(r.block, epoch, ty);
             if (value != r.phi) try graph.forward(s.b, r.phi, value);

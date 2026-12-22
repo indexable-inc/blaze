@@ -176,6 +176,8 @@ pub const Sections = struct {
     pieces: std.AutoHashMapUnmanaged(*const Data, constants.Image.Home) = .empty,
     /// The statics that hold the functions to call before or after `main`, in their order.
     starts: []const Static = &.{},
+    /// The same of the archives, as addresses in the globals. They come after those of the program, as for a linker.
+    natives: std.ArrayList(struct { at: u32, count: u32 }) = .empty,
     placed: bool = false,
 
     /// Reserves the sections of all crates of the program and evaluates what they and `#[used]` keep. A program's own
@@ -356,10 +358,15 @@ pub const Sections = struct {
     /// argc, argv and the environment, which Apple's and GNU's loaders pass.
     pub const arguments = 3;
 
+    /// Whether anything runs before or after `main`.
+    pub fn begins(self: *const Sections) bool {
+        return self.starts.len != 0 or self.natives.items.len != 0;
+    }
+
     /// Calls what runs before `main`, with the arguments that the program's entry got. Has `exit` call what runs after it:
     /// the loader's own part of `exit` comes last too, as it was the first to register.
     pub fn enter(self: *const Sections, queue: anytype, b: *ssa.SsaBuilder, argc: ssa.ValueId, argv: ssa.ValueId) !void {
-        if (self.starts.len == 0) return;
+        if (!self.begins()) return;
         // The environment follows the arguments and their null.
         const environment = try b.add(argv, try b.shl(try b.add(argc, try b.constU64(1)), try b.constU64(3)));
         const all = [arguments]ssa.ValueId{ argc, argv, environment };
@@ -376,6 +383,9 @@ pub const Sections = struct {
             // Windows passes none.
             if (count != 0 and try Os.of(queue.q.db.crates[s.def.crate]) == .windows) return error.GapLinkSection;
             _ = try b.callIndirect(try b.fnPtr(try instance.pointer()), .void, all[0..count]);
+        };
+        for (self.natives.items) |s| for (0..s.count) |i| {
+            _ = try b.callIndirect(try b.load64(try b.globalAddr(s.at + @as(u32, @intCast(i)) * 8), 0), .void, &all);
         };
     }
 };

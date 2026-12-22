@@ -404,7 +404,7 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
     var d = owner;
     for (0..64) |_| {
         for (try q.predicates(d)) |pred| {
-            try preds.append(a, .of(.ty, try types.fold.eraseFree(ts, pred)));
+            try preds.append(a, .of(.ty, try @import("../../types/outlives.zig").eraseBound(ts, pred)));
             const k = ts.get(pred);
             if (k != .is_trait) continue;
             const bound = k.is_trait;
@@ -445,11 +445,11 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     };
     for (t.closures) |*closure| {
         for (closure.captures) |capture| _ = try facts.classify(&solver, capture.ty, 0);
-        const task = if (closure.task.len != 0) &closure.task[0] else closure;
-        if (task != closure) for (task.captures) |capture| {
-            _ = try facts.classify(&solver, capture.ty, 0);
-        };
-        if (task.coroutine != null) _ = try facts.classify(&solver, try @import("future.zig").state(a, ts, task.captures), 0);
+        if (closure.coroutine != null) _ = try facts.classify(&solver, try @import("future.zig").state(a, ts, closure.captures), 0);
+        for (closure.task) |task| {
+            for (task.captures) |capture| _ = try facts.classify(&solver, capture.ty, 0);
+            _ = try facts.classify(&solver, try @import("future.zig").state(a, ts, task.captures), 0);
+        }
     }
     facts.annotations = .{};
     try facts.annotations.?.collect(a, h, t);

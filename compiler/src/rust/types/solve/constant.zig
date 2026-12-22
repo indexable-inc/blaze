@@ -29,11 +29,12 @@ fn settle(q: anytype, d: Def, answer: Answer) Error!?ty.Term {
         .value => |t| t,
         .open => null,
         .cycle => error.Cycle,
-        .fault => |f| q.report(d, f.state, f.text),
+        .fault => |f| q.repeat(d, f),
     };
 }
 
-fn written(q: anytype, d: Def) Error!Answer {
+/// The value of a constant that has no argument of its own to wait for.
+pub fn written(q: anytype, d: Def) Error!Answer {
     if (q.stack.items.len >= 96) return q.gap(d, "constant definition depth");
     return (try cache.ask(q, d, .scalar, compute)).*;
 }

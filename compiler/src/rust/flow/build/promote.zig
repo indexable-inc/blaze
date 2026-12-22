@@ -103,6 +103,7 @@ fn examine(q: *Worker, d: ids.Def) anyerror!bool {
     var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.a);
     defer arena.deinit();
     const a = arena.allocator();
+    q.whole(d);
     const h = try bodies.lower(a, home, d, home.symbols);
     const local = try a.create(ty.Types.Local);
     try local.init(a);

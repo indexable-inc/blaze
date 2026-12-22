@@ -114,6 +114,8 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
     const def = try b.child(i);
     const saved = b.enter(def);
     defer b.scope = saved;
+    const moved = if (x.flags.is_async) try b.child(i) else null;
+    if (moved == def) return error.MissingDefinition;
     const nodes = try b.active(x.params);
     const params = try b.a.alloc(std.meta.Child(@FieldType(h.Closure, "params")), nodes.len);
     const pats = try b.a.alloc(P, nodes.len);
@@ -127,7 +129,7 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
     const ret = try b.optType(x.ret);
     const inner = try b.expr(x.body);
     const body = if (deferred.len == 0) inner else try b.push(x.body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
-    return store(b, .{ .def = def, .params = params, .ret = ret, .body = body, .by_move = x.flags.is_move, .is_const = x.flags.is_const, .kind = if (x.flags.is_async) .async_closure else .closure });
+    return store(b, .{ .def = def, .moved = moved, .params = params, .ret = ret, .body = body, .by_move = x.flags.is_move, .is_const = x.flags.is_const, .kind = if (x.flags.is_async) .async_closure else .closure });
 }
 fn store(b: anytype, data: h.Closure) Error!h.Node {
     if (b.closures.len == 0) b.closures = try b.a.alloc(h.Closure, 8);
@@ -164,7 +166,7 @@ pub fn coroutine(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
         error.MissingDefinition => return error.CoroutineBlock,
         else => return err,
     };
-    if (b.names.row(def).kind != .closure) return error.CoroutineBlock;
+    if (b.names.column(def, .kind) != .closure) return error.CoroutineBlock;
     const saved = b.enter(def);
     defer b.scope = saved;
     const body = try b.statements(i, x);
@@ -255,6 +257,9 @@ const Fixture = struct {
             .parent = if (index == 0) .none else ids.Def.fromRaw(index - 1),
             .vis = .public,
         };
+    }
+    pub fn column(self: *const @This(), d: ids.Def, comptime field: std.meta.FieldEnum(defs.Row)) @FieldType(defs.Row, @tagName(field)) {
+        return @field(self.row(d), @tagName(field));
     }
     pub fn children(self: *const @This(), d: ids.Def) []const ids.Def {
         return if (d.raw() >= self.nested.len) &.{} else all[d.raw()..][0..1];

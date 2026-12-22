@@ -105,7 +105,7 @@ fn legacyPanic(c: *Crate, h: *const Crate, v: tt.View, key: []const u8, start: u
     const id: Diagnostic = .{ .owner = h.options.id, .name = name };
     const d = c.builtins.legacy.get(id) orelse blk: {
         for (h.diagnosticItems()) |item| {
-            if (item.name != name or h.row(item.def).kind != .macro) continue;
+            if (item.name != name or h.column(item.def, .kind) != .macro) continue;
             try c.builtins.legacy.put(c.a, id, item.def);
             break :blk item.def;
         }
@@ -182,7 +182,7 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
                 args.?.texts = texts;
             };
             try c.direct.put(c.a, b.mark(), callee);
-            try b.one(.ident, c.row(callee).name, start);
+            try b.one(.ident, c.column(callee, .name), start);
             try b.one(.l_paren, .empty, start);
             if (shown) |last| {
                 try b.one(.amp, .empty, msg);
@@ -329,18 +329,25 @@ fn eager(c: *Crate, scope: ids.Def, p: Place, d: ids.Def, v: tt.View, first: u32
         }
     }
     if (depth >= @import("../../recursion.zig").ofCrate(c)) return error.EagerRecursionLimit;
-    const key = c.home(d).metadata.items[d.index].builtin orelse {
-        const out = if (proc.of(c, d, .function))
+    const name = if (c.home(d).metadata.items[d.index].builtin) |key| c.text(if (key == .empty) c.column(d, .name) else key) else "";
+    if (name.len == 0 or std.mem.eql(u8, name, "cfg_select") or (scalar and std.mem.eql(u8, name, "cfg"))) {
+        var needs: @import("../cfg.zig").Needs = .{};
+        const out = if (name.len != 0)
+            try builtin.run(c.a, name, v, begin, stop, .{ .cfg = c.options.cfg, .needs = &needs })
+        else if (proc.of(c, d, .function))
             try proc.nested(c, c.options.expander orelse return error.MissingMacroOutput, d, p, v, first, begin, stop) orelse return error.BuiltinReported
         else
             try @import("../collect.zig").declarative(c, d, v, begin, stop);
+        // The predicate can stand in text of its own, so a feature it lacks is told at the builtin's call.
+        var asked = needs.iterator();
+        while (asked.next()) |x| x.value.* = @backingInt(c.ast(p.buffer).token(p.node));
+        try c.gate(p, &needs);
         const expanded = try tt.index(c.a, c.symbols, out, v.buffer);
         // An expression takes one `;` after what a macro wrote.
         const end = out.tags.len - 1;
         const semi = end > 1 and out.tags[end - 1] == .semi;
         return part(c, scope, p, expanded, 0, @intCast(end - @intFromBool(semi)), depth + 1, scalar);
-    };
-    const name = c.text(if (key == .empty) c.row(d).name else key);
+    }
     if (std.mem.eql(u8, name, "stringify")) return builtin.stringify(c.a, v, begin, stop);
     if (std.mem.eql(u8, name, "concat")) return join(c, scope, p, v, begin, stop, depth + 1);
     if (std.mem.eql(u8, name, "env")) {
@@ -351,7 +358,9 @@ fn eager(c: *Crate, scope: ids.Def, p: Place, d: ids.Def, v: tt.View, first: u32
         const last = if (stop > begin and v.tokens.tags[stop - 1] == .comma) stop - 1 else stop;
         const path = try part(c, scope, p, v, begin, last, depth + 1, false);
         const file = try location(c, v.buffer, first, "file");
-        const source = (try readInclude(c.a, c.options.read, file, path, false)).source;
+        const included = try readInclude(c.a, c.options.read, file, path, false);
+        try c.raw.append(c.a, included.file);
+        const source = included.source;
         var h = std.crypto.hash.Blake3.init(.{});
         h.update(&c.included);
         h.update(source);

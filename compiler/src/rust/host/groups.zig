@@ -125,7 +125,7 @@ test "rust.host nested transport round trips group extents and rejects crossing 
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const span: b.Span = @fromBackingInt(1);
-    var s = Server{ .a = arena.allocator(), .spans = &.{.{ .start = 0, .end = 1, .file = "f", .local = null, .parent = null, .source = span, .line = 1, .column = 1, .text = null, .context = 0 }} };
+    var s = Server{ .a = arena.allocator(), .spans = &.{.{ .start = 0, .end = 1, .file = "f", .local = null, .parent = null, .source = span, .line = 1, .column = 1, .context = 0 }} };
     const inner = b.Tree{ .group = .{ .delimiter = .brace, .open = span, .close = span, .entire = span, .stream = @fromBackingInt(1) } };
     var outer = inner;
     outer.group.delimiter = .none;

@@ -12,6 +12,8 @@ const ty = @import("types/ty.zig");
 const Def = @import("ids.zig").Def;
 const State = @import("state.zig").State;
 const Database = @import("session.zig").Database;
+const reuse = @import("reuse.zig");
+const reads = @import("types/reads.zig");
 const Team = @import("../fast/team.zig").Team;
 const now = @import("../accel/platform.zig").now;
 const Meter = @import("../fast/meter.zig").Meter;
@@ -35,7 +37,7 @@ pub const Cause = union(enum) {
     flow: @import("flow/fault.zig").Code,
     /// The step failed without a fault of its own.
     failed: anyerror,
-    /// The body or item uses something that was refused before, or that the library refused.
+    /// The body or item uses something that was refused, and has no such fault of its own. Once for a definition.
     cut,
 };
 
@@ -91,7 +93,7 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
         break :blk try bodies.stored.checked(q, d);
     };
     const checked = switch (found.*) {
-        .body => |*b| b,
+        .body => |*b| try b.open(a),
         .fault => |f| return .{ .typed = f },
         .refused => |r| {
             try r.recall(q, prior);
@@ -127,7 +129,7 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
 pub const rules = .{ items.check.orphan, items.check.coherence, items.check.wellFormed };
 
 pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
-    const p = root.row(d).place;
+    const p = root.column(d, .place);
     return switch (kind) {
         .fn_, .assoc_fn, .const_, .assoc_const, .static => switch (root.ast(p.buffer).get(p.node)) {
             .item_fn => |x| x.body != .none,
@@ -137,7 +139,7 @@ pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
         },
         .global_asm => true,
         // The default of a field, and `const { .. }`: the body around that one only gives it its types.
-        .anon_const => root.row(d).const_context == .inline_body or root.row(root.row(d).parent).kind == .field,
+        .anon_const => root.column(d, .const_context) == .inline_body or root.column(root.column(d, .parent), .kind) == .field,
         .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .closure, .foreign_mod, .foreign_type, .macro, .extern_crate, .use => false,
     };
 }
@@ -160,6 +162,7 @@ const Lane = struct {
     flow_ns: u64 = 0,
     /// How many query faults became `faults`.
     taken: usize = 0,
+    reads: reads.Reads = undefined,
     out_of_memory: bool = false,
 
     fn guard(l: *Lane, d: Def, err: anyerror) void {
@@ -171,21 +174,19 @@ const Lane = struct {
     fn refuse(l: *Lane, d: Def, err: anyerror) A.Error!void {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         const c = l.q.db.crates[d.crate];
-        const at: Site = .{ .crate = c, .place = c.row(d).place };
-        const spoke = l.q.faults.items.len > l.taken;
+        const at: Site = .{ .crate = c, .place = c.column(d, .place) };
         try l.queries();
-        // The query that failed left its reason.
-        if (err == error.Reported or err == error.Cycle) {
-            if (!spoke) try l.faults.append(l.keep, .{ .cause = .cut, .state = .gap, .reason = "uses a refused item", .at = at });
-            return;
-        }
+        // The query that failed left its reason, here or where it was asked first. Which one is chance, so `program`
+        // drops this where the reason stands at the same place.
+        if (err == error.Reported or err == error.Cycle)
+            return l.faults.append(l.keep, .{ .cause = .cut, .state = .gap, .reason = "uses a refused item", .at = at });
         try l.faults.append(l.keep, .{ .cause = .{ .failed = err }, .state = .of(err), .reason = @errorName(err), .at = at });
     }
 
     fn queries(l: *Lane) A.Error!void {
         for (l.q.faults.items[l.taken..]) |f| {
             const c = l.q.db.crates[f.def.crate];
-            try l.faults.append(l.keep, .{ .cause = .item, .state = f.state, .codes = try numbered(l.keep, f.reason), .reason = f.reason, .at = .{ .crate = c, .place = c.row(f.def).place } });
+            try l.faults.append(l.keep, .{ .cause = .item, .state = f.state, .codes = try numbered(l.keep, l.q.text(f.reason)), .reason = l.q.text(f.reason), .at = .{ .crate = c, .place = c.column(f.def, .place) } });
         }
         l.taken = l.q.faults.items.len;
     }
@@ -229,41 +230,41 @@ const Shared = struct {
     /// By crate number.
     refused: []std.atomic.Value(bool),
 
-    /// `d` was asked for when the lane had `before` query faults.
-    fn settle(s: *Shared, l: *Lane, d: Def, before: usize, result: anyerror!void) void {
-        if (result) |_| {
-            if (l.q.faults.items.len == before) return;
-        } else |err| l.guard(d, err);
-        s.refused[d.crate].store(true, .monotonic);
-    }
-
-    fn answer(s: *Shared, lane: usize, i: usize) void {
+    /// Asks one question about a definition, and records what it read if it found nothing.
+    fn one(s: *Shared, lane: usize, i: usize, comptime ask: reads.Ask) void {
         const l = &s.lanes[lane];
-        const before = l.q.faults.items.len;
-        s.settle(l, s.defs[i], before, l.q.answer(s.defs[i]));
-    }
-    fn rule(s: *Shared, lane: usize, i: usize) void {
-        const l = &s.lanes[lane];
-        inline for (rules) |pass| {
-            const before = l.q.faults.items.len;
-            s.settle(l, s.defs[i], before, pass(&l.q, s.defs[i]));
-        }
-    }
-    fn typed(s: *Shared, lane: usize, i: usize) void {
-        const l = &s.lanes[lane];
+        const d = s.defs[i];
         const before = l.q.faults.items.len;
         const faults = l.faults.items.len;
-        s.settle(l, s.defs[i], before, l.body(s.defs[i]));
-        if (l.faults.items.len != faults) s.refused[s.defs[i].crate].store(true, .monotonic);
+        const record = l.q.reads;
+        if (record) |r| r.open();
+        switch (ask) {
+            .answer => l.q.answer(d) catch |err| l.guard(d, err),
+            .rule => inline for (rules) |pass| pass(&l.q, d) catch |err| l.guard(d, err),
+            .body => l.body(d) catch |err| l.guard(d, err),
+        }
+        const from = if (record) |r| r.close() else reads.Ref.none;
+        if (l.q.faults.items.len != before or l.faults.items.len != faults) return s.refused[d.crate].store(true, .monotonic);
+        if (record) |r| r.unit(d, ask, from);
+    }
+    fn answer(s: *Shared, lane: usize, i: usize) void {
+        s.one(lane, i, .answer);
+    }
+    fn rule(s: *Shared, lane: usize, i: usize) void {
+        s.one(lane, i, .rule);
+    }
+    fn typed(s: *Shared, lane: usize, i: usize) void {
+        s.one(lane, i, .body);
     }
 };
 
 /// Every fault of `roots`, which are in build order. The library below them is not checked.
 /// A crate with a name that does not resolve is not checked further, nor is one that uses it: what
 /// followed would only repeat it.
-pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team) !Report {
+/// With `past`, only what reads something that changed since the last check is asked again. The report is the same.
+pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past) !Report {
     var out: std.ArrayList(Fault) = .empty;
-    const states = try a.alloc(struct { root: bool = false, whole: bool = true, open: bool = true }, db.crates.len);
+    const states = try a.alloc(struct { root: bool = false, whole: bool = true, open: bool = true, lost: bool = false }, db.crates.len);
     @memset(states, .{});
     var targets: std.ArrayList(Def) = .empty;
     var all: std.ArrayList(Def) = .empty;
@@ -272,7 +273,7 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team)
     for (roots) |root| {
         const c = root.crate;
         const state = &states[@backingInt(c.options.id)];
-        state.* = .{ .root = true, .whole = root.whole };
+        state.* = .{ .root = true, .whole = root.whole, .lost = c.lost };
         if (!root.whole) try out.append(a, .{
             .cause = .script,
             .state = .gap,
@@ -284,12 +285,15 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team)
             const below = states[@backingInt(dep.crate.options.id)];
             state.whole = state.whole and below.whole;
             state.open = state.open and below.open;
+            state.lost = state.lost or below.lost;
         }
         for (c.faults()) |f| if (f.code.state() == .gap) {
             state.whole = false;
         };
         for (c.faults()) |f| {
             state.open = false;
+            // As rustc, which stops there: names are missing because their file is.
+            if (state.lost and (f.code != .syntax or !c.lost)) continue;
             try out.append(a, .{
                 .cause = .{ .names = f.code },
                 .state = f.code.state(),
@@ -321,6 +325,13 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team)
     if (all.items.len == 0) return .{ .faults = out.items, .bodies = total, .checked = known, .clean = clean };
     const refused = try a.alloc(std.atomic.Value(bool), db.crates.len);
     @memset(refused, .init(false));
+    // What is missing in a crate that is not open could be the reason for anything, and linear types ask in an order of
+    // their own.
+    const keeping = past != null and !db.obligations and for (states) |state| {
+        if (!state.open) break false;
+    } else true;
+    db.replays = keeping;
+    defer db.replays = false;
     const lanes = try a.alloc(Lane, team.size());
     var ready: usize = 0;
     defer for (lanes[0..ready]) |*l| {
@@ -334,7 +345,10 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team)
         keep.* = .init(a);
         l.* = .{ .q = db.worker(keep.allocator(), @intCast(i)), .keep = keep.allocator(), .scratch = .init(backing) };
         l.q.query_scratch = backing;
-        l.cache.wide = try .create(a);
+        if (keeping) {
+            l.reads = .{ .a = l.keep, .offsets = db.offsets, .below = if (db.base) |b| b.definitions.len else 0, .width = reuse.width };
+            l.q.reads = &l.reads;
+        }
         try l.local.init(backing);
         l.ts = .{ .global = db.types.global, .local = &l.local };
         ready += 1;
@@ -347,13 +361,49 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team)
     };
     // What the index refused can be missing anywhere.
     const indexed = db.indexed and lanes[0].q.faults.items.len == 0;
-    team.each(all.items.len, &shared, Shared.answer);
-    if (db.indexed) team.each(all.items.len, &shared, Shared.rule);
-    shared.defs = targets.items;
-    team.each(targets.items.len, &shared, Shared.typed);
+    const workers = try a.alloc(*Database.Worker, lanes.len);
+    for (workers, lanes) |*w, *l| w.* = &l.q;
+    var kept: ?reuse.Reuse = if (keeping and indexed) try .start(a, backing, db, past.?, team) else null;
+    if (kept) |*k| {
+        try k.verify(workers, team);
+        // Whoever asks again hears of what went wrong here.
+        db.told.clearRetainingCapacity();
+        for (lanes) |*l| l.q.faults.clearRetainingCapacity();
+    }
     var report: Report = .{ .bodies = total, .checked = known, .clean = clean };
+    inline for (.{ reads.Ask.answer, reads.Ask.rule, reads.Ask.body }, .{ Shared.answer, Shared.rule, Shared.typed }) |ask, func| {
+        const every: []const Def = if (ask == .body) targets.items else all.items;
+        shared.defs = if (kept) |*k| blk: {
+            var some: std.ArrayList(Def) = .empty;
+            for (every) |d| if (!k.stands(d, ask)) try some.append(a, d);
+            past.?.counts.asked[@backingInt(ask)] = some.items.len;
+            break :blk some.items;
+        } else every;
+        if (ask == .body) report.checked += every.len - shared.defs.len;
+        // Only bodies ask a lane's solver. Filling its large tables costs more than an edit's few bodies.
+        if (ask == .body) for (lanes) |*l| {
+            const wide = shared.defs.len > 64 * lanes.len;
+            if (wide) l.cache.wide = try .create(a);
+            if (keeping) l.cache.sources = try .create(a, if (wide) .wide else .small);
+        };
+        if (ask != .rule or db.indexed) team.each(shared.defs.len, &shared, func);
+    }
+    if (kept) |*k| {
+        const all_reads = try a.alloc(*const reads.Reads, lanes.len);
+        for (all_reads, lanes) |*to, *l| {
+            l.reads.finish();
+            l.q.reads = null;
+            to.* = &l.reads;
+        }
+        past.?.left = try k.save(a, all_reads, workers, team);
+        past.?.bodies = shared.defs;
+        past.?.counts.compared = k.compared;
+    }
     // A body that two lanes read gives its reason to both.
     var told: std.StringHashMapUnmanaged(void) = .empty;
+    const Spot = struct { crate: u32, buffer: u32, node: u32 };
+    var spots: std.AutoHashMapUnmanaged(Spot, void) = .empty;
+    var cuts: std.ArrayList(Fault) = .empty;
     for (lanes) |*l| {
         if (l.out_of_memory) return error.OutOfMemory;
         try l.queries();
@@ -366,7 +416,13 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team)
                 const key = try std.fmt.allocPrint(a, "{d} {d} {d} {s}", .{ at.crate.options.id, at.place.buffer, at.place.node, f.reason });
                 if ((try told.getOrPut(a, key)).found_existing) continue;
             }
-            if (f.at) |at| refused[@backingInt(at.crate.options.id)].store(true, .monotonic);
+            const site = f.at.?;
+            refused[@backingInt(site.crate.options.id)].store(true, .monotonic);
+            if (f.cause == .cut) {
+                try cuts.append(a, f);
+                continue;
+            }
+            try spots.put(a, .{ .crate = @backingInt(site.crate.options.id), .buffer = @backingInt(site.place.buffer), .node = @backingInt(site.place.node) }, {});
             var fault = f;
             const from = states[@backingInt(f.at.?.crate.options.id)];
             fault.certain = f.state == .wrong and from.root and from.whole and switch (f.cause) {
@@ -377,6 +433,10 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team)
             };
             try out.append(a, fault);
         }
+    }
+    for (cuts.items) |f| {
+        const at = f.at.?;
+        if (!(try spots.getOrPut(a, .{ .crate = @backingInt(at.crate.options.id), .buffer = @backingInt(at.place.buffer), .node = @backingInt(at.place.node) })).found_existing) try out.append(a, f);
     }
     for (roots, clean) |root, *yes| yes.* = yes.* and indexed and !refused[@backingInt(root.crate.options.id)].load(.monotonic);
     report.faults = out.items;
@@ -395,6 +455,13 @@ fn nameCodes(code: defs.Code) []const u16 {
         .syntax, .unresolved_macro, .no_rule_matched, .recursion_limit, .invalid_attribute, .compile_error, .missing_library, .gap => &.{},
         .unresolved_import => &.{ 432, 433, 463 },
         .unresolved_path => &.{ 261, 405, 408, 411, 412, 416, 423, 424, 425, 426, 433, 531, 532, 573, 574, 576 },
+        .outer_parameter => &.{401},
+        .outer_label => &.{767},
+        .outer_local => &.{434},
+        .constant_local => &.{435},
+        .shadowed => &.{530},
+        .no_module => &.{577},
+        .unrelated_module => &.{742},
         .ambiguous => &.{659},
         .private => &.{ 603, 616, 624, 364, 365 },
         .duplicate => &.{ 428, 403, 415, 416, 252, 254, 255, 260, 496 },

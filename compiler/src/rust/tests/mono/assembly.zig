@@ -90,6 +90,11 @@ test "rust.code inline assembly runs with every kind of operand" {
             "const K:i32=2; fn g<const N:i32>()->i32{let r:i32; unsafe{asm!(\"mov {0:w}, #{1}+{2}-{3}\", out(reg) r, const N, const K, const {N-N+2});} r} fn f()->i32{g::<40>()+g::<-3>()}",
             "const K:i32=2; fn g<const N:i32>()->i32{let r:i32; unsafe{asm!(\"mov {0:e}, {1}+{2}-{3}\", out(reg) r, const N, const K, const {N-N+2});} r} fn f()->i32{g::<40>()+g::<-3>()}",
         },
+        // References and the names of functions are passed as pointers.
+        .{
+            "extern \"C\" fn seven()->u64{7} fn f()->i32{let a=[1i32,20]; let mut m=10i32; let r:&mut i32=&mut m; let x:i32; let p:*const [i32;2]; let s:u64; unsafe{asm!(\"ldr {x:w}, [{a}, #4]\", \"str {x:w}, [{m}]\", a=in(reg) &a, m=in(reg) &mut *r, x=out(reg) x); asm!(\"/*{0}*/\", inout(reg) &a=>p); asm!(\"/*{0}*/\", inout(reg) &a=>_); asm!(\"blr {f}\", f=in(reg) seven, lateout(\"x0\") s, clobber_abi(\"C\"));} *r+unsafe{*(p as *const i32)}+s as i32+9}",
+            "extern \"C\" fn seven()->u64{7} fn f()->i32{let a=[1i32,20]; let mut m=10i32; let r:&mut i32=&mut m; let x:i32; let p:*const [i32;2]; let s:u64; unsafe{asm!(\"mov {x:e}, dword ptr [{a} + 4]\", \"mov dword ptr [{m}], {x:e}\", a=in(reg) &a, m=in(reg) &mut *r, x=out(reg) x); asm!(\"/*{0}*/\", inout(reg) &a=>p); asm!(\"/*{0}*/\", inout(reg) &a=>_); asm!(\"call {f}\", f=in(reg) seven, lateout(\"rax\") s, clobber_abi(\"C\"));} *r+unsafe{*(p as *const i32)}+s as i32+9}",
+        },
     }, 0..) |row, i| programs.expectSource(here(row[0], row[1]), 37) catch |err| {
         std.debug.print("row {d}: {t}\n", .{ i, err });
         failed += 1;

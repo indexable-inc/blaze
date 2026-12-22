@@ -52,6 +52,9 @@ pub const Crate = struct {
     pub fn row(c: *const Crate, d: Def) defs.Row {
         return c.entries.items[d.index].row;
     }
+    pub fn column(c: *const Crate, d: Def, comptime field: std.meta.FieldEnum(defs.Row)) @FieldType(defs.Row, @tagName(field)) {
+        return @field(c.row(d), @tagName(field));
+    }
     pub fn children(c: *const Crate, d: Def) []const Def {
         return c.entries.items[d.index].children.items;
     }
@@ -90,14 +93,14 @@ pub const Crate = struct {
     }
     pub fn lookup(c: *const Crate, scope: Def, ns: defs.Namespace, name: Symbol) ?defs.Res {
         const d = c.bindings.get(.{ .scope = scope, .name = name }) orelse return null;
-        const space: defs.Namespace = switch (c.row(d).kind) {
+        const space: defs.Namespace = switch (c.column(d, .kind)) {
             .fn_, .static, .const_, .assoc_fn, .assoc_const, .param_const => .values,
             .macro => .macros,
             else => .types,
         };
         if (space == ns) return .{ .def = d };
         if (ns == .values) for (c.children(d)) |child| {
-            if (c.row(child).kind == .constructor) return .{ .def = child };
+            if (c.column(child, .kind) == .constructor) return .{ .def = child };
         };
         return null;
     }
@@ -109,8 +112,8 @@ pub const Crate = struct {
         if (std.mem.eql(u8, text, "'static")) return .static_lifetime;
         if (std.mem.eql(u8, text, "'_")) return .inferred_lifetime;
         var d = scope;
-        while (d != Def.none) : (d = c.row(d).parent) {
-            const k = c.row(d).kind;
+        while (d != Def.none) : (d = c.column(d, .parent)) {
+            const k = c.column(d, .kind);
             if (std.mem.eql(u8, text, "Self") and (k == .impl or k == .trait or k == .trait_alias)) return .{ .self_type = d };
             if (c.bindings.get(.{ .scope = d, .name = name })) |found| return .{ .def = found };
         }
@@ -160,7 +163,7 @@ pub const Crate = struct {
     fn visit(c: *Crate, parent: Def, n: Index, input: bool, binder: bool) (A.Error || error{ TooManyDefinitions, BadLang })!void {
         @setEvalBranchQuota(60000);
         const tree = &c.source.tree;
-        const owner = if (parent == Def.none) defs.Kind.module else c.row(parent).kind;
+        const owner = if (parent == Def.none) defs.Kind.module else c.column(parent, .kind);
         const associated = owner == .trait or owner == .impl;
         const node = tree.get(n);
         const kind: ?defs.Kind = switch (node) {
@@ -194,11 +197,14 @@ pub const Crate = struct {
         }
         c.owners[@backingInt(n)] = d;
         switch (node) {
+            .expr_closure => |x| {
+                if (x.flags.is_async) _ = try c.add(d, .closure, n, .empty);
+            },
             .item_fn => |f| {
                 if (f.flags.is_async) _ = try c.add(d, .opaque_type, n, .empty);
             },
             .data_tuple, .data_unit => {
-                if (owner == .struct_ or owner == .variant) _ = try c.add(d, .constructor, n, c.row(d).name);
+                if (owner == .struct_ or owner == .variant) _ = try c.add(d, .constructor, n, c.column(d, .name));
             },
             else => {},
         }

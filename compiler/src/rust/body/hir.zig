@@ -195,6 +195,8 @@ pub const Closure = struct {
     body: Expr,
     by_move: bool,
     is_const: bool = false,
+    /// Of an async closure: the name of the future that `call_once` returns when that of `call` borrows.
+    moved: ?Def = null,
     kind: enum { closure, async_closure, async_block, gen_block, async_gen_block, coroutine },
 };
 

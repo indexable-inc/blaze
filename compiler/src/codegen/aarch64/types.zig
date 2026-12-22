@@ -92,6 +92,10 @@ pub const CompiledModule = struct {
     /// Byte offset of each function in the flat image (always 4-byte aligned).
     fn_byte_offsets: std.ArrayListUnmanaged(u32) = .empty,
     fn_frame_sizes: std.ArrayListUnmanaged(u32) = .empty,
+    /// One for each function, or none at all. The caller keeps them.
+    names: []const []const u8 = &.{},
+    /// Paths of what the image loads besides what its imports name. Only a macOS image has them. The caller keeps them.
+    libraries: []const []const u8 = &.{},
     globals: []const u8 = &.{},
     globals_alignment: u32 = 1,
     threads: ssa.Threads = .{},

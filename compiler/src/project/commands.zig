@@ -15,6 +15,7 @@ const Settled = @import("settled.zig").Settled;
 const library_names = @import("library_names.zig");
 const Team = @import("../fast/team.zig").Team;
 const ids = @import("../rust/ids.zig");
+const archives = @import("archives.zig");
 const mono = @import("../rust/mono/mod.zig");
 const confined = @import("confined.zig");
 const executable = @import("../codegen/executable.zig");
@@ -64,6 +65,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
     const dir = if (file != null) std.fs.path.dirname(real).? else real;
     var cache = try project.registry(a, io);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
+    errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
     const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple() };
     var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
     defer if (scripts) |*s| s.close();
@@ -82,8 +84,8 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         const home = try userHome();
         const corpus = try files.corpus(a);
         const below: library_names.Place = try .of(a, io, home, try session.pinned(a), options, try @import("replay.zig").identity(a, io, corpus));
-        const record: Settled = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file);
-        if (try record.holds(a, corpus, .{ .pool = workers })) return error.Unchanged;
+        var record: Settled = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file);
+        if (try record.holds(a, corpus, ready.sources, .{ .pool = workers })) return error.Unchanged;
         // Macros read it.
         for (ready.plan.units) |u| if (file == null) try witness.note(try std.fs.path.join(a, &.{ u.package.dir, "Cargo.toml" }));
         settling = .{ .record = record, .witness = witness };
@@ -151,7 +153,7 @@ pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
     try report.write(a, w, l.dir, l.name, l.report);
     const lacks = try l.package.without(a);
     try report.without(w, lacks);
-    if (l.report.status() == 0 and lacks.len == 0) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
+    if (l.report.status() == 0 and lacks.len == 0) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, try l.package.made(a)) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
     try w.flush();
     return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();
 }
@@ -319,30 +321,42 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
         return null;
     }
     const start = now();
-    var product: mono.Product = .{ .target = target.convention() };
+    var absent: ?archives.Missing = null;
+    const linked = try archives.find(a, io, root, target.convention(), &absent);
+    var product: mono.Product = .{ .target = target.convention(), .archives = linked.archives };
+    if (absent) |x| {
+        if (x.static) {
+            try w.print("not built: `{s}`: the build script of `{s}` asks for lib{s}.a, which is in none of the directories that it names\n", .{ root.options.name, x.crate, x.library });
+        } else try w.print("not built: `{s}`: the build script of `{s}` asks for the library {s}, which cannot be linked yet\n", .{ root.options.name, x.crate, x.library });
+        return null;
+    }
     mono.fromDatabase(a, db, root, workers, &product, null) catch |err| {
         try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err), stopped);
         return null;
     };
-    if (try mono.unlinked(product.module.extern_syms.items)) |import| {
+    if (try mono.unlinked(&product.module)) |import| {
         try w.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{ root.options.name, import.name, import.library.? });
         return null;
     }
     const lowered = now();
     var hits: usize = 0;
-    const image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
-    return .{ .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
-}
-
-/// Where each function of a macOS program starts and what it was made from, for a crash report, which has only addresses.
-/// `text` is where the code starts in the file.
-pub fn addresses(p: *const Program, db: *session.Database, text: u32, w: *Io.Writer) !void {
-    var q = db.worker(db.types.allocator(), 0);
-    for (p.image.aarch64_macos.fn_byte_offsets.items[0..p.product.owners.len], p.product.owners) |offset, d| {
-        try w.print("{x} ", .{text + offset});
-        if (d.crate < db.crates.len) try path(w, &q, d) else try w.writeAll("(made by the compiler)");
-        try w.writeByte('\n');
+    var image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
+    var q = db.worker(a, 0);
+    switch (image) {
+        inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, machine.fn_byte_offsets.items.len),
     }
+    if (image == .aarch64_macos) {
+        const machine = &image.aarch64_macos;
+        for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
+        machine.libraries = linked.libraries.keys();
+        if (builtin.os.tag == .macos) if (try archives.absent(a, machine.extern_syms.items, machine.libraries)) |x| {
+            if (x.name) |name| {
+                try w.print("not built: `{s}`: `{s}` is in no library that it links\n", .{ root.options.name, name });
+            } else try w.print("not built: `{s}`: this system has no {s}\n", .{ root.options.name, x.library });
+            return null;
+        };
+    }
+    return .{ .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
 }
 
 /// One line for each cause, the one that stops most functions first.
@@ -375,7 +389,7 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
     for (causes.values()) |c| {
         try w.print("{d} {s}\n", .{ c.n, c.reason });
         for (c.defs.keys()) |d| {
-            if (d.crate >= db.crates.len) {
+            if (d.isMade()) {
                 try w.writeAll("    in a function that the compiler makes\n");
                 continue;
             }
@@ -536,7 +550,7 @@ test "rust.check run builds a program and confines it" {
     try tmp.dir.createDirPath(t.io, "app/src");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "secret", .data = "s" });
-    // Without a library nothing says what a panic does, so this calls no Rust function.
+    // Without a library nothing says what a panic does, so this calls no Rust function and has no check that can fail.
     // The status is the number of the first line that went wrong. The first two must work, and the rest must not.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
         \\#![no_main]
@@ -614,7 +628,11 @@ test "rust.check build writes a program for every target from any machine" {
         \\#[cfg(target_os = "linux")] const SYSTEM: i32 = 2;
         \\#[cfg(target_arch = "x86_64")] const MACHINE: i32 = 10;
         \\#[cfg(target_arch = "aarch64")] const MACHINE: i32 = 20;
-        \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 { unsafe { abs(-SYSTEM - MACHINE) } }
+        \\const CODE: i32 = -SYSTEM - MACHINE;
+        \\#[used] #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+        \\#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array.00099"))]
+        \\static START: extern "C" fn() = { extern "C" fn start() {} start };
+        \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 { unsafe { abs(CODE) } }
     });
     const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
     for (std.enums.values(Target), [_]S{ "\xcf\xfa\xed\xfe", "\x7fELF", "\x7fELF" }, [_]u8{ 21, 22, 12 }) |target, magic, code| {
@@ -653,6 +671,9 @@ test "rust.check a program that uses std runs" {
         \\use std::{cell::RefCell, collections::HashMap, sync::mpsc, thread};
         \\struct Last(mpsc::Sender<String>);
         \\impl Drop for Last { fn drop(&mut self) { let _ = self.0.send("dropped with its thread".to_string()); } }
+        \\struct Loud(&'static str);
+        \\impl Drop for Loud { fn drop(&mut self) { println!("drop {}", self.0); } }
+        \\fn deep(n: usize, at: &[usize]) -> usize { let _l = Loud("deep"); if n == 0 { at[at.len()] } else { deep(n - 1, at) + 1 } }
         \\thread_local! { static LAST: RefCell<Option<Last>> = const { RefCell::new(None) }; }
         \\fn main() {
         \\    println!("hello {}", std::env::args().skip(1).collect::<Vec<_>>().join("+"));
@@ -665,6 +686,12 @@ test "rust.check a program that uses std runs" {
         \\    });
         \\    println!("{:?} {}", named.unwrap().join().unwrap(), receive.recv().unwrap());
         \\    println!("{:?}", std::fs::read("/no/such/file").map_err(|e| e.kind()));
+        \\    std::panic::set_hook(Box::new(|p| println!("panic at line {}", p.location().unwrap().line())));
+        \\    println!("{}", std::panic::catch_unwind(|| deep(2, &[7])).is_err());
+        \\    let e = thread::spawn(|| { let _l = Loud("thread"); panic!("told {}", std::env::args().count()) }).join().unwrap_err();
+        \\    println!("{:?}", e.downcast_ref::<String>());
+        \\    let again = std::panic::catch_unwind(|| { let _l = Loud("outer"); let e = std::panic::catch_unwind(|| panic!("in")).unwrap_err(); std::panic::resume_unwind(e) });
+        \\    println!("{:?}", again.unwrap_err().downcast_ref::<&str>());
         \\    std::process::exit(37);
         \\}
     });
@@ -681,7 +708,10 @@ test "rust.check a program that uses std runs" {
     @import("../rust/flow/drops/audit.zig").allow(.states);
     const got = try std.process.run(a, t.io, .{ .argv = &.{ file, "one", "two" } });
     try t.expectEqualStrings("", got.stderr);
-    try t.expectEqualStrings("hello one+two\n328350 1.41\nSome(6) dropped with its thread\nErr(NotFound)\n", got.stdout);
+    try t.expectEqualStrings("hello one+two\n328350 1.41\nSome(6) dropped with its thread\nErr(NotFound)\n" ++
+        "panic at line 6\ndrop deep\ndrop deep\ndrop deep\ntrue\n" ++
+        "panic at line 21\ndrop thread\nSome(\"told 3\")\n" ++
+        "panic at line 23\ndrop outer\nSome(\"in\")\n", got.stdout);
     try @import("../fast/exits.zig").expect(a, file, &.{ "one", "two" }, got.term, 37);
 }
 

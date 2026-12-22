@@ -37,6 +37,13 @@ pub const SsaBuilder = struct {
         }
     };
 
+    pub const Variable = struct {
+        /// Unknown until it is declared, written or read.
+        ty: ?IrType = null,
+        block: BlockId = NONE,
+        value: ValueId = NONE,
+    };
+
     const IncompletePhi = struct {
         var_id: VarId,
         phi: ValueId,
@@ -75,8 +82,10 @@ pub const SsaBuilder = struct {
     pending_store: PendingStore8 = .{},
 
     // Braun SSA state
-    current_def: std.HashMapUnmanaged(VarKey, ValueId, DefContext, 80) = .empty,
-    var_types: std.AutoHashMapUnmanaged(VarId, IrType) = .empty,
+    /// By variable, whose numbers are dense: most are written and read in one block, and need no entry in `older`.
+    vars: std.ArrayListUnmanaged(Variable) = .empty,
+    /// What a variable is in blocks besides its latest. The entry for the latest block itself, if any, is out of date.
+    older: std.HashMapUnmanaged(VarKey, ValueId, DefContext, 80) = .empty,
     phi_nodes: std.ArrayListUnmanaged(graph.PhiNode) = .empty,
     inputs: std.ArrayListUnmanaged(ssa.PhiIncoming) = .empty,
     uses: std.ArrayListUnmanaged(graph.PhiUse) = .empty,
@@ -108,8 +117,8 @@ pub const SsaBuilder = struct {
         self.call_args.deinit(self.allocator);
         for (self.blocks.items) |*blk| blk.deinit(self.allocator);
         self.blocks.deinit(self.allocator);
-        self.current_def.deinit(self.allocator);
-        self.var_types.deinit(self.allocator);
+        self.vars.deinit(self.allocator);
+        self.older.deinit(self.allocator);
         self.inputs.deinit(self.allocator);
         self.uses.deinit(self.allocator);
         self.phi_nodes.deinit(self.allocator);
@@ -174,27 +183,51 @@ pub const SsaBuilder = struct {
 
     /// The type of a variable that a block can read before another writes it: no write says it by then.
     pub fn declareVar(self: *SsaBuilder, var_id: VarId, ty: IrType) !void {
-        const had = try self.var_types.getOrPut(self.allocator, var_id);
-        if (had.found_existing and had.value_ptr.* != ty) return error.VariableChangesType;
-        had.value_ptr.* = ty;
+        const v = try self.variable(var_id);
+        if (v.ty) |had| if (had != ty) return error.VariableChangesType;
+        v.ty = ty;
     }
 
     /// Who read the variable already was told its type, and passed it on as that.
     pub fn writeVar(self: *SsaBuilder, var_id: VarId, blk: BlockId, val: ValueId) !void {
         const resolved = self.resolve(val);
-        try self.current_def.put(self.allocator, .{ .block = blk, .var_id = var_id }, resolved);
         // A comparison fills a whole register, and another block may write the variable from memory.
         const wrote = self.insts.items(.ty)[resolved];
         const ty = if (wrote == .i1) .u64 else wrote;
-        const had = try self.var_types.getOrPut(self.allocator, var_id);
-        if (had.found_existing and !had.value_ptr.sameRegister(ty)) return error.VariableChangesType;
-        had.value_ptr.* = ty;
+        const v = try self.variable(var_id);
+        if (v.ty) |had| if (!had.sameRegister(ty)) return error.VariableChangesType;
+        v.ty = ty;
+        try self.hold(var_id, blk, resolved);
+    }
+
+    fn variable(self: *SsaBuilder, var_id: VarId) Allocator.Error!*Variable {
+        if (var_id >= self.vars.items.len) try self.vars.appendNTimes(self.allocator, .{}, var_id + 1 - self.vars.items.len);
+        return &self.vars.items[var_id];
+    }
+
+    /// The value of a variable at the end of `blk` from now on.
+    pub fn hold(self: *SsaBuilder, var_id: VarId, blk: BlockId, value: ValueId) Allocator.Error!void {
+        const v = try self.variable(var_id);
+        if (v.block != blk and v.block != NONE) try self.older.put(self.allocator, .{ .block = v.block, .var_id = var_id }, v.value);
+        v.block = blk;
+        v.value = value;
+    }
+
+    /// Who asks passes the variable on as this, so from now on it is.
+    pub fn typeOf(self: *SsaBuilder, var_id: VarId) Allocator.Error!IrType {
+        const v = try self.variable(var_id);
+        if (v.ty == null) v.ty = .u64;
+        return v.ty.?;
     }
 
     pub fn readVar(self: *SsaBuilder, var_id: VarId, blk: BlockId) Allocator.Error!ValueId {
-        if (self.current_def.getPtr(.{ .block = blk, .var_id = var_id })) |v| {
-            if (self.redirect.items.len != 0) v.* = self.resolve(v.*);
-            return v.*;
+        if (var_id < self.vars.items.len) {
+            const latest = &self.vars.items[var_id];
+            const known = if (latest.block == blk) &latest.value else self.older.getPtr(.{ .block = blk, .var_id = var_id });
+            if (known) |v| {
+                if (self.redirect.items.len != 0) v.* = self.resolve(v.*);
+                return v.*;
+            }
         }
         return graph.readVarRecursive(self, var_id, blk);
     }

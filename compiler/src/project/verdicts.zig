@@ -4,6 +4,8 @@
 const std = @import("std");
 const session = @import("../rust/session.zig");
 const check = @import("../rust/check.zig");
+const reuse = @import("../rust/reuse.zig");
+const publication = @import("../store/publication.zig");
 const sources = @import("sources");
 const Crate = @import("../rust/names/crate.zig").Crate;
 const Team = @import("../fast/team.zig").Team;
@@ -66,7 +68,7 @@ pub const At = struct { home: []const u8, base: Key, contents: []const ?Key = &.
 /// Checks what no earlier run found right on the same library. `roots` are all built crates of `plan`, in its order.
 /// Without `at` nothing is stored.
 pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const check.Root, plan: *const session.Plan, plan_keys: []const session.Key, at: ?At, team: Team) !check.Report {
-    const place = at orelse return check.program(a, backing, db, roots, team);
+    const place = at orelse return check.program(a, backing, db, roots, team, null);
     const stored = try Verdicts.open(io, place.home);
     defer stored.close();
     const all = try keys(a, plan, plan_keys, place, team);
@@ -78,10 +80,57 @@ pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const che
         asked[n].known = try stored.has(key);
         n += 1;
     };
-    const found = try check.program(a, backing, db, asked, team);
+    var bodies: Bodies = try .open(a, io, place, db, plan, plan_keys, all, for (asked) |root| {
+        if (!root.known) break true;
+    } else false);
+    const found = try check.program(a, backing, db, asked, team, if (bodies.past) |*past| past else null);
     for (mine, asked, found.clean) |key, root, clean| if (clean and !root.known) try stored.put(key);
+    try bodies.keep(io);
     return found;
 }
+
+/// What the last check of this program left about each body, in one file for each program. Programs share a fixed number
+/// of files, so they need no cleaning, and one that finds another's starts from nothing.
+const Bodies = struct {
+    path: []const u8 = "",
+    past: ?reuse.Past = null,
+
+    const slots = 1 << 10;
+
+    fn open(a: A, io: Io, at: At, db: *const session.Database, plan: *const session.Plan, plan_keys: []const session.Key, all: []const Key, asked: bool) !Bodies {
+        if (!asked) return .{};
+        var h = Blake3.init(.{});
+        h.update("checked bodies 1");
+        for (plan.units, plan.built) |unit, built| if (built != null) {
+            h.update(std.mem.asBytes(&@as(u64, unit.root.len)));
+            h.update(unit.root);
+        };
+        for (plan_keys) |*key| h.update(key);
+        var name: Key = undefined;
+        h.final(&name);
+        // What is below the program's own crates is one with this check, and those are told apart piece by piece.
+        h = .init(.{});
+        h.update(&name);
+        h.update(&sources.verdicts);
+        h.update(&at.base);
+        const below = if (db.base) |b| b.crates.len else 0;
+        h.update(std.mem.asBytes(&@as(u64, below)));
+        for (plan.built, all) |built, *key| if (built) |c| if (@backingInt(c.options.id) < below) h.update(key);
+        var key: Key = undefined;
+        h.final(&key);
+        const path = try std.fmt.allocPrint(a, "{s}/.blaze/store/checked-bodies-1/{x:0>3}", .{ at.home, std.mem.readInt(u16, name[0..2], .little) % slots });
+        const bytes: []align(16) const u8 = Io.Dir.cwd().readFileAllocOptions(io, path, a, .limited(1 << 30), .@"16", null) catch |err| switch (err) {
+            error.FileNotFound => &.{},
+            else => return err,
+        };
+        return .{ .path = path, .past = .{ .key = key, .bytes = bytes } };
+    }
+
+    fn keep(b: *const Bodies, io: Io) !void {
+        const past = b.past orelse return;
+        try publication.write(io, Io.Dir.cwd(), b.path, &.{past.left orelse return}, .{ .kind = .private, .make_path = true });
+    }
+};
 
 /// By unit: everything that decides whether its crate is right. `plan_keys` are `plan.keys`, `at.base` names
 /// the library. The checker is named here: it is more than what the library is made with.
@@ -114,23 +163,61 @@ pub fn keys(a: A, plan: *const session.Plan, plan_keys: []const session.Key, at:
 
 /// The crate after all macros, without its comments and spaces.
 pub fn content(c: *const Crate) Key {
-    var h = Blake3.init(.{});
-    h.update(&c.included);
+    var h: Gathered = .{};
+    h.put(&c.included);
     for (c.sources()) |source| {
         const t = source.tokens;
-        h.update(std.mem.asBytes(&@as(u64, t.tags.len)));
-        h.update(std.mem.sliceAsBytes(t.tags));
+        h.put(std.mem.asBytes(&@as(u64, t.tags.len)));
+        h.put(std.mem.sliceAsBytes(t.tags));
         for (0..t.text.len()) |i| {
             const symbol = t.text.at(i);
             if (symbol == .empty) continue;
             const text = c.symbols.get(symbol);
-            h.update(std.mem.asBytes(&@as(u64, text.len)));
-            h.update(text);
+            h.put(std.mem.asBytes(&@as(u64, text.len)));
+            h.put(text);
         }
     }
-    var out: Key = undefined;
-    h.final(&out);
-    return out;
+    return h.end();
+}
+
+/// Blake3 takes many bytes at once far faster than the same ones word by word.
+const Gathered = struct {
+    h: Blake3 = .init(.{}),
+    held: [1 << 14]u8 = undefined,
+    len: usize = 0,
+
+    fn put(g: *Gathered, bytes: []const u8) void {
+        if (bytes.len > g.held.len - g.len) {
+            g.h.update(g.held[0..g.len]);
+            g.len = 0;
+            if (bytes.len > g.held.len) return g.h.update(bytes);
+        }
+        @memcpy(g.held[g.len..][0..bytes.len], bytes);
+        g.len += bytes.len;
+    }
+    fn end(g: *Gathered) Key {
+        g.h.update(g.held[0..g.len]);
+        var out: Key = undefined;
+        g.h.final(&out);
+        return out;
+    }
+};
+
+test "rust.check gathered bytes have the digest of the whole" {
+    const t = std.testing;
+    const all = try t.allocator.alloc(u8, 100_000);
+    defer t.allocator.free(all);
+    for (all, 0..) |*b, i| b.* = @truncate(i *% 31);
+    var g: Gathered = .{};
+    var at: usize = 0;
+    for ([_]usize{ 0, 1, 16_383, 1, 16_384, 0, 40_000, 7, 20_000 }) |n| {
+        g.put(all[at..][0..n]);
+        at += n;
+    }
+    g.put(all[at..]);
+    var want: Key = undefined;
+    Blake3.hash(all, &want, .{});
+    try t.expectEqual(want, g.end());
 }
 
 test "rust.check a stored verdict is found again, and a damaged one is not" {

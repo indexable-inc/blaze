@@ -168,18 +168,21 @@ pub const Class = enum(u8) {
     ours,
     /// Names that its own source uses are there only with its docs.rs features, so it is scored with those.
     other_features,
-    /// Its docs.rs features did not help, or some script has no output for them yet.
+    /// Other features did not help, or some script has no output for them yet.
     tried_features,
     /// Its own source has a `compile_error!` on every system asked, with its docs.rs features too.
     source,
     /// docs.rs builds it only for systems that this compiler has no cfgs or no machine code for, and it fails elsewhere.
     system,
+    /// A build script refuses its defaults here, such as one that wants a feature or a system library, so it is scored
+    /// with other features, under which its scripts run.
+    script_features,
 
     /// Nothing in this compiler can make such a crate whole.
     pub fn apart(c: Class) bool {
         return switch (c) {
             .source, .system => true,
-            .ours, .other_features, .tried_features => false,
+            .ours, .other_features, .tried_features, .script_features => false,
         };
     }
 };

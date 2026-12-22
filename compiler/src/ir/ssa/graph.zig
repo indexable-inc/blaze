@@ -26,21 +26,18 @@ pub fn readVarRecursive(self: *SsaBuilder, var_id: VarId, blk: BlockId) Allocato
     const block = &self.blocks.items[blk];
     if (block.sealed and block.preds.items.len == 1) {
         const v = try self.readVar(var_id, block.preds.items[0]);
-        try self.current_def.put(self.allocator, .{ .block = blk, .var_id = var_id }, v);
+        try self.hold(var_id, blk, v);
         return v;
     }
-    const ty = (try self.var_types.getOrPutValue(self.allocator, var_id, .u64)).value_ptr.*;
-
-    const phi = try self.createPhiNode(blk, ty);
-    const key = SsaBuilder.VarKey{ .block = blk, .var_id = var_id };
+    const phi = try self.createPhiNode(blk, try self.typeOf(var_id));
     // Publish before recursive reads so loop backedges see the phi.
-    try self.current_def.put(self.allocator, key, phi);
+    try self.hold(var_id, blk, phi);
     if (!block.sealed) {
         try block.incomplete_phis.append(self.allocator, .{ .var_id = var_id, .phi = phi });
         return phi;
     }
     const value = try addPhiOperands(self, var_id, phi);
-    if (value != phi) self.current_def.getPtr(key).?.* = value;
+    if (value != phi) try self.hold(var_id, blk, value);
     return value;
 }
 

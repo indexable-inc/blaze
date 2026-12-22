@@ -6,16 +6,47 @@ const std = @import("std");
 const S = []const u8;
 const A = std.mem.Allocator;
 
-/// Names that the shim is installed under besides `rustc`. Clang is what answers to all of them.
-pub const names = [_]S{ "cc", "c++", "clang", "clang++", "gcc", "g++", "ar", "ranlib" };
+const Tool = struct {
+    name: S,
+    mode: enum { cc, @"c++", ar, ranlib },
+    /// What it compiles for when no flag says so. Null: this machine, as for any compiler without a prefix.
+    target: ?S = null,
+};
+
+/// Clang is what answers to all of them. cc-rs starts the ones with a prefix for another system.
+const installed = blk: {
+    var all: []const Tool = &.{
+        .{ .name = "cc", .mode = .cc },
+        .{ .name = "c++", .mode = .@"c++" },
+        .{ .name = "clang", .mode = .cc },
+        .{ .name = "clang++", .mode = .@"c++" },
+        .{ .name = "gcc", .mode = .cc },
+        .{ .name = "g++", .mode = .@"c++" },
+        .{ .name = "ar", .mode = .ar },
+        .{ .name = "ranlib", .mode = .ranlib },
+    };
+    for ([_]S{ "x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-linux-musl", "aarch64-linux-musl" }) |target| {
+        for ([_]Tool{ .{ .name = "gcc", .mode = .cc }, .{ .name = "g++", .mode = .@"c++" }, .{ .name = "ar", .mode = .ar }, .{ .name = "ranlib", .mode = .ranlib } }) |tool| {
+            all = all ++ &[_]Tool{.{ .name = target ++ "-" ++ tool.name, .mode = tool.mode, .target = target }};
+        }
+    }
+    break :blk all[0..all.len].*;
+};
+
+/// Names that the shim is installed under besides `rustc` and `pkg-config`.
+pub const names = blk: {
+    var list: [installed.len]S = undefined;
+    for (&list, installed) |*to, tool| to.* = tool.name;
+    break :blk list;
+};
 
 /// One command as the shim wrote it down. The script can write anything here.
 /// `files` are those that a `rustc` command names.
 pub const Request = struct { program: S, cwd: S, args: []const S, files: []const @import("probes.zig").File = &.{} };
 
 pub const Call = struct {
-    /// `TARGET` of the script.
-    target: S,
+    /// `HOST` of the script.
+    host: S,
     source: S,
     out: S,
     /// Stands for /dev/null, which Zig cannot replace by its output.
@@ -27,19 +58,17 @@ pub const Refused = error{ OutOfMemory, UnknownNativeTool, UnsupportedNativeFlag
 /// What follows `zig`. `why` names the argument of a refusal.
 pub fn argv(a: A, call: Call, r: Request, why: *S) Refused![]const S {
     why.* = r.program;
-    const index = for (names, 0..) |name, i| {
-        if (std.mem.eql(u8, name, r.program)) break i;
+    const tool = for (installed) |tool| {
+        if (std.mem.eql(u8, tool.name, r.program)) break tool;
     } else return error.UnknownNativeTool;
     for (r.args) |arg| {
         why.* = arg;
         // The tool would read more arguments from a file that nobody checked.
         if (std.mem.findScalar(u8, arg, 0) != null or std.mem.startsWith(u8, arg, "@")) return error.InvalidNativeArgument;
     }
-    return switch (index) {
-        0, 2, 4 => compiler(a, "cc", call, r, why),
-        1, 3, 5 => compiler(a, "c++", call, r, why),
-        6, 7 => archiver(a, names[index], call, r, why),
-        else => unreachable,
+    return switch (tool.mode) {
+        .cc, .@"c++" => compiler(a, tool, call, r, why),
+        .ar, .ranlib => archiver(a, @tagName(tool.mode), call, r, why),
     };
 }
 
@@ -53,8 +82,9 @@ fn equals(arg: S, list: []const S) bool {
     return false;
 }
 
-fn compiler(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
-    var target = call.target;
+fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S {
+    const mode: S = @tagName(tool.mode);
+    var target = tool.target orelse call.host;
     var version: S = "";
     var out: std.ArrayList(S) = .empty;
     var i: usize = 0;
@@ -67,8 +97,9 @@ fn compiler(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
             if (i == r.args.len) return error.InvalidNativeArgument;
             why.* = r.args[i];
             if (std.mem.eql(u8, arg, "-arch")) {
-                const same: S = if (std.mem.startsWith(u8, target, "aarch64-") or std.mem.startsWith(u8, target, "arm64")) "arm64" else "x86_64";
-                if (!std.mem.eql(u8, r.args[i], same)) return error.UnsupportedNativeTarget;
+                // Apple's word for the processor alone.
+                if (std.mem.find(u8, target, "-apple-") == null or !equals(r.args[i], &.{ "arm64", "x86_64" })) return error.UnsupportedNativeTarget;
+                target = try std.mem.concat(a, u8, &.{ r.args[i], target[std.mem.findScalar(u8, target, '-').?..] });
             } else target = r.args[i];
         } else if (starts(arg, &.{"--target="})) |prefix| {
             target = arg[prefix.len..];
@@ -82,17 +113,21 @@ fn compiler(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
             const to = if (std.mem.eql(u8, name, "/dev/null")) call.nowhere else name;
             if (to.ptr != call.nowhere.ptr and !try within(a, call.out, r.cwd, to)) return error.NativeOutputOutsideOutDir;
             try out.appendSlice(a, &.{ "-o", to });
-        } else if (equals(arg, &.{ "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-x", "-MF", "-MT", "-MQ", "-D", "-U", "-L" })) {
+        } else if (equals(arg, &.{ "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-x", "-MF", "-MT", "-MQ", "-D", "-U", "-L", "--param" })) {
             i += 1;
             if (i == r.args.len) return error.InvalidNativeArgument;
             try out.appendSlice(a, &.{ arg, r.args[i] });
         } else if (equals(arg, &.{ "-c", "-E", "-S", "-w", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nostdlibinc", "-nostdlib", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM", "-v", "-?", "--version", "-dumpversion", "-dumpmachine", "-dM", "-P", "-C", "-ansi", "-pedantic", "-pedantic-errors", "-Wa,--noexecstack", "-Wa,-mbranches-within-32B-boundaries", "-static", "-xassembler-with-cpp", "-xc", "-xc++", "-xobjective-c", "-xobjective-c++", "-z relro", "-z now", "-z noexecstack" }) or (arg.len != 0 and arg[0] != '-')) {
             try out.append(a, arg);
         } else {
+            // It only shortens the paths in what the sanitizer says.
+            const shortens = starts(arg, &.{"-fsanitize-undefined-strip-path-components="}) != null;
             // Each names a program, a plugin, or a second set of flags.
-            if (starts(arg, &.{ "-Wl,", "-Wa,", "-Wp,", "-fplugin", "-fpass-plugin", "-fuse-ld", "-fmodule", "-fprofile", "-fsanitize-", "-fcrash", "-ftrain", "-fembed", "-mllvm", "-mlinker" }) != null) return error.UnsupportedNativeFlag;
+            if (!shortens and starts(arg, &.{ "-Wl,", "-Wa,", "-Wp,", "-fplugin", "-fpass-plugin", "-fuse-ld", "-fmodule", "-fprofile", "-fsanitize-", "-fcrash", "-ftrain", "-fembed", "-mllvm", "-mlinker" }) != null) return error.UnsupportedNativeFlag;
+            // The outputs would belong to the machine that built them.
+            if (equals(arg, &.{ "-march=native", "-mcpu=native", "-mtune=native" })) return error.UnsupportedNativeFlag;
             if (starts(arg, &.{ "-O", "-W", "-f", "-m", "-g", "-std=", "-stdlib=", "-D", "-U", "-I", "-isystem", "-include", "-l", "-L" }) == null) return error.UnsupportedNativeFlag;
-            try out.append(a, arg);
+            try out.append(a, if (starts(arg, &.{"-march=armv"})) |prefix| try processor(a, arg[prefix.len..]) else arg);
         }
     }
     why.* = target;
@@ -113,14 +148,34 @@ fn compiler(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
     return args.items;
 }
 
+/// Zig wants the name of a processor where clang takes a version of the architecture, such as `8.2-a+crypto`.
+fn processor(a: A, text: S) Refused!S {
+    var parts = std.mem.splitScalar(u8, text, '+');
+    const version = parts.first();
+    if (!std.mem.endsWith(u8, version, "-a") or version[0] != '8' and version[0] != '9') return error.UnsupportedNativeFlag;
+    const number = try a.dupe(u8, version[0 .. version.len - 2]);
+    for (number) |*c| switch (c.*) {
+        '0'...'9' => {},
+        '.' => c.* = '_',
+        else => return error.UnsupportedNativeFlag,
+    };
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, try std.mem.concat(a, u8, &.{ "-mcpu=generic+v", number, "a" }));
+    while (parts.next()) |name| {
+        const feature: S = if (std.mem.eql(u8, name, "simd")) "neon" else if (std.mem.eql(u8, name, "fp16")) "fullfp16" else if (equals(name, &.{ "crc", "crypto", "aes", "sha2", "sha3", "dotprod", "sve" })) name else return error.UnsupportedNativeFlag;
+        try out.appendSlice(a, try std.mem.concat(a, u8, &.{ "+", feature }));
+    }
+    return out.items;
+}
+
 fn archiver(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
     var args: std.ArrayList(S) = .empty;
     try args.append(a, mode);
     var files = r.args;
+    if (files.len != 0 and std.mem.eql(u8, files[0], "--version")) return a.dupe(S, &.{ mode, "--version" });
     if (std.mem.eql(u8, mode, "ar")) {
         if (files.len == 0) return error.InvalidNativeArgument;
         why.* = files[0];
-        if (std.mem.eql(u8, files[0], "--version")) return a.dupe(S, &.{ "ar", "--version" });
         for (std.mem.trimStart(u8, files[0], "-")) |c| if (std.mem.findScalar(u8, "rcqsuvDUS", c) == null) return error.UnsupportedNativeFlag;
         try args.append(a, files[0]);
         files = files[1..];
@@ -144,7 +199,14 @@ fn zigTarget(a: A, triple: S, version: S) Refused!S {
     var parts = std.mem.splitScalar(u8, triple, '-');
     const arch = parts.first();
     const cpu: S = if (equals(arch, &.{ "aarch64", "arm64" })) "aarch64" else if (std.mem.eql(u8, arch, "x86_64")) "x86_64" else return error.UnsupportedNativeTarget;
-    if (!std.mem.eql(u8, parts.next() orelse "", "apple")) return error.UnsupportedNativeTarget;
+    const vendor = parts.next() orelse "";
+    if (std.mem.eql(u8, vendor, "linux") or std.mem.eql(u8, vendor, "unknown")) {
+        if (vendor[0] == 'u' and !std.mem.eql(u8, parts.next() orelse "", "linux")) return error.UnsupportedNativeTarget;
+        const libc = parts.next() orelse "";
+        if (!equals(libc, &.{ "gnu", "musl" }) or parts.next() != null or version.len != 0) return error.UnsupportedNativeTarget;
+        return std.mem.concat(a, u8, &.{ cpu, "-linux-", libc });
+    }
+    if (!std.mem.eql(u8, vendor, "apple")) return error.UnsupportedNativeTarget;
     const os = parts.next() orelse "";
     const prefix = starts(os, &.{ "darwin", "macosx", "macos" }) orelse return error.UnsupportedNativeTarget;
     if (parts.next() != null) return error.UnsupportedNativeTarget;
@@ -159,7 +221,7 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
     defer arena.deinit();
     const a = arena.allocator();
     const t = std.testing;
-    const call: Call = .{ .target = "aarch64-apple-darwin", .source = "/s", .out = "/o", .nowhere = "/n" };
+    const call: Call = .{ .host = "aarch64-apple-darwin", .source = "/s", .out = "/o", .nowhere = "/n" };
     const head = "-fno-sanitize=undefined -ffile-prefix-map=/o=out -ffile-prefix-map=/s=src";
     const good = [_]struct { S, S, S }{
         .{ "cc", "-O3 -I include -include/s/x.h -DX=1 --target=arm64-apple-macosx -mmacosx-version-min=11.0 -c a.c -o /o/a.o", "cc -target aarch64-macos.11.0 " ++ head ++ " -O3 -I include -include/s/x.h -DX=1 -c a.c -o /o/a.o" },
@@ -168,6 +230,15 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "cc", "-c a.c -o /dev/null", "cc -target aarch64-macos " ++ head ++ " -c a.c -o /n" },
         .{ "cc", "-c a.c -o/o/a.o", "cc -target aarch64-macos " ++ head ++ " -c a.c -o /o/a.o" },
         .{ "cc", "-static -xobjective-c -fobjc-exceptions -c a.m", "cc -target aarch64-macos " ++ head ++ " -static -xobjective-c -fobjc-exceptions -c a.m" },
+        .{ "cc", "-arch x86_64 -c a.c", "cc -target x86_64-macos " ++ head ++ " -c a.c" },
+        .{ "cc", "-march=armv8.2-a+fp16+simd -c a.S", "cc -target aarch64-macos " ++ head ++ " -mcpu=generic+v8_2a+fullfp16+neon -c a.S" },
+        .{ "x86_64-linux-gnu-gcc", "-c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -c a.c" },
+        .{ "aarch64-linux-musl-g++", "-c a.cc", "c++ -target aarch64-linux-musl " ++ head ++ " -c a.cc" },
+        .{ "x86_64-linux-gnu-gcc", "--target=x86_64-unknown-linux-gnu -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -c a.c" },
+        .{ "x86_64-linux-gnu-ar", "cq /o/liba.a /o/a.o", "ar cq /o/liba.a /o/a.o" },
+        .{ "x86_64-linux-gnu-ranlib", "--version", "ranlib --version" },
+        .{ "x86_64-linux-gnu-gcc", "--param ssp-buffer-size=4 -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " --param ssp-buffer-size=4 -c a.c" },
+        .{ "x86_64-linux-gnu-gcc", "-fsanitize-undefined-strip-path-components=-1 -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -fsanitize-undefined-strip-path-components=-1 -c a.c" },
         .{ "cc", "--version", "cc -target aarch64-macos --version -E" },
         .{ "ar", "cqD /o/liba.a /o/a.o", "ar cqD /o/liba.a /o/a.o" },
         .{ "ranlib", "/o/liba.a", "ranlib /o/liba.a" },
@@ -186,11 +257,14 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "ar", "cq liba.a a.o", error.NativeOutputOutsideOutDir },
         .{ "ar", "x /o/liba.a", error.UnsupportedNativeFlag },
         .{ "cc", "--target=wasm32-unknown-unknown -c a.c", error.UnsupportedNativeTarget },
-        .{ "cc", "-arch x86_64 -c a.c", error.UnsupportedNativeTarget },
+        .{ "cc", "-arch i386 -c a.c", error.UnsupportedNativeTarget },
+        .{ "x86_64-linux-gnu-gcc", "-arch x86_64 -c a.c", error.UnsupportedNativeTarget },
+        .{ "clang", "--target=x86_64-pc-windows-msvc -c a.c", error.UnsupportedNativeTarget },
+        .{ "cc", "--target=x86_64-unknown-linux-gnux32 -c a.c", error.UnsupportedNativeTarget },
         .{ "cc", "-c -", error.UnsupportedNativeFlag },
     };
     for (bad) |case| try t.expectError(case[2], argv(a, call, .{ .program = case[0], .cwd = "/s", .args = try words(a, case[1]) }, &why));
-    for ([_]S{ "-fplugin=x.so", "-Xclang", "-B/bin", "--sysroot=/", "-Wl,-x", "-mllvm", "-fuse-ld=/bin/sh", "-specs=x", "--config=x" }) |flag| {
+    for ([_]S{ "-fplugin=x.so", "-Xclang", "-B/bin", "--sysroot=/", "-Wl,-x", "-mllvm", "-fuse-ld=/bin/sh", "-specs=x", "--config=x", "-march=native", "-march=armv7-a", "-march=armv8-a+new" }) |flag| {
         try t.expectError(error.UnsupportedNativeFlag, argv(a, call, .{ .program = "cc", .cwd = "/s", .args = &.{ flag, "-c", "a.c" } }, &why));
         try t.expectEqualStrings(flag, why);
     }
