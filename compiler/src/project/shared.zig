@@ -141,7 +141,10 @@ pub const Shared = struct {
         // Programs seldom have the crates that nobody here depends on.
         var own: session.Common.Numbers = .full;
         for (plan.units, plan.needed) |unit, need| if (need) for (unit.dependencies) |dep| own.unset(mine[dep.unit].?.id);
-        held.common = try s.join(held.entries.items, &own);
+        const next = try s.join(held.entries.items, &own);
+        // A lane builds a second program for a crate that needs other features. The first one has ended by then.
+        if (held.common) |c| if (s.leave(c)) |unused| unused.destroy();
+        held.common = next;
         front.common = .{ .of = held.common.?, .own = own };
     }
 
@@ -329,6 +332,10 @@ test "rust.session programs share the crates that they are built from" {
                 continue;
             }
             try result;
+            // One lane can build twice before it gives back what it holds.
+            var again = try session.Plan.init(a, list, &.{list.len - 1});
+            front = .{ .a = a, .symbols = library.symbols, .libraries = &.{}, .lane = .init(a) };
+            try s.build(&again, try again.keys(a), &front, .{ .io = t.io, .roots = &.{base} }, &held);
             var db = try front.queries(1);
             var q = db.worker(a, 0);
             // A number that this program does not use has a crate without definitions.

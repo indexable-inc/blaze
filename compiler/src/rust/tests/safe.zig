@@ -35,7 +35,7 @@ fn judge(a: std.mem.Allocator, src: []const u8, edition: Edition) !?[]const u8 {
     var q = db.worker(a, 0);
     try q.buildIndex();
     for (0..names.rows.len) |i| @import("../items/check.zig").wellFormed(&q, .{ .crate = 0, .index = @intCast(i) }) catch {};
-    if (q.faults.items.len != 0) return q.faults.items[0].reason;
+    if (q.faults.items.len != 0) return q.text(q.faults.items[0].reason);
     var cache: rust.flow.Cache = .{};
     for (0..names.rows.len) |i| {
         const d: rust.ids.Def = .{ .crate = 0, .index = @intCast(i) };

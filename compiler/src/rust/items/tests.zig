@@ -29,7 +29,7 @@ test "rust.items signatures and definitions through parser tables" {
     );
     var q = db.worker(a, 0);
     const c = db.crates[0];
-    errdefer for (q.faults.items) |f| std.debug.print("{s} {t} {s}\n", .{ q.text(q.name(f.def)), q.kind(f.def), f.reason });
+    errdefer for (q.faults.items) |f| std.debug.print("{s} {t} {s}\n", .{ q.text(q.name(f.def)), q.kind(f.def), q.text(f.reason) });
     for (db.definitions) |d| try q.answer(d);
     try q.buildIndex();
     try t.expect((try q.adt(c.named("B"))).repr.c);
@@ -68,7 +68,7 @@ test "rust.items defaults, constants, objects, bounds and opacities" {
     );
     var q = db.worker(a, 0);
     const c = db.crates[0];
-    errdefer for (q.faults.items) |f| std.debug.print("{s} {t} {s}\n", .{ q.text(q.name(f.def)), q.kind(f.def), f.reason });
+    errdefer for (q.faults.items) |f| std.debug.print("{s} {t} {s}\n", .{ q.text(q.name(f.def)), q.kind(f.def), q.text(f.reason) });
     for (db.definitions) |d| try q.answer(d);
     for ([_]u32{ 4, 3 }, [_][]const u8{ "Four", "Three" }) |expected, name| {
         const args = q.types.get(try q.typeOf(c.named(name))).adt.args;
@@ -106,7 +106,7 @@ test "rust.items errors are cached with paths and distinct pass codes" {
     const defs = db.definitions;
     try t.expectError(error.Reported, items.check.coherence(&q, defs[defs.len - 2]));
     try t.expectError(error.Reported, items.check.orphan(&q, defs[defs.len - 1]));
-    for (q.faults.items[1..], [_][]const u8{ "E0072", "E0119", "E0390" }) |f, code| try t.expectEqualStrings(code, f.reason);
+    for (q.faults.items[1..], [_][]const u8{ "E0072", "E0119", "E0390" }) |f, code| try t.expectEqualStrings(code, q.text(f.reason));
 }
 
 test "rust.items incomplete headers preserve unrelated impl buckets" {
@@ -286,14 +286,14 @@ test "rust.items associated type equalities constrain impl parameters in depende
             source,
         }));
         var q = db.worker(a, 0);
-        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
         try q.buildIndex();
         const result = items.check.wellFormed(&q, db.crates[0].first(.impl));
         if (i == 0) {
             try result;
         } else {
             try t.expectError(error.Reported, result);
-            try t.expectEqualStrings("E0207", q.faults.items[0].reason);
+            try t.expectEqualStrings("E0207", q.text(q.faults.items[0].reason));
         }
     }
 }
@@ -310,7 +310,7 @@ test "rust.items disjoint impl heads need no array length evaluation" {
         \\impl A<u32> for [u8; 1 + 2] {}
     );
     var q = db.worker(a, 0);
-    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
     try q.buildIndex();
     var count: usize = 0;
     for (db.definitions) |d| {
@@ -333,7 +333,7 @@ test "rust.items match closed constant arguments by resolved expression" {
             ") / 2}]) {} }",
         }));
         var q = db.worker(a, 0);
-        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
         try q.buildIndex();
         const result = items.check.wellFormed(&q, db.crates[0].first(.impl));
         if (i == 0) try result else try t.expectError(error.Reported, result);
@@ -351,7 +351,7 @@ test "rust.items normalize method signatures under impl projection bounds" {
         \\impl<T:A<X=u8>> B for T { fn f()->T::X { loop {} } }
     );
     var q = db.worker(a, 0);
-    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
     try q.buildIndex();
     try items.check.wellFormed(&q, db.crates[0].first(.impl));
 }
@@ -371,7 +371,7 @@ test "rust.items conditional const impl bounds permit ordinary overlap" {
     var q = db.worker(a, 0);
     try q.buildIndex();
     try t.expectError(error.Reported, items.check.coherence(&q, db.definitions[db.definitions.len - 1]));
-    try t.expectEqualStrings("E0119", q.faults.items[0].reason);
+    try t.expectEqualStrings("E0119", q.text(q.faults.items[0].reason));
 }
 
 test "rust.items compare impl headers around the associated types in them" {
@@ -407,7 +407,7 @@ test "rust.items compare impl headers around the associated types in them" {
         var db = try database(a, try std.mem.concat(a, u8, &.{ prefix, case[0] }));
         var q = db.worker(a, 0);
         errdefer std.debug.print("{s}\n", .{case[0]});
-        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
         try q.buildIndex();
         var last = db.definitions[0];
         for (db.definitions) |d| if (q.kind(d) == .impl) {
@@ -416,7 +416,7 @@ test "rust.items compare impl headers around the associated types in them" {
         const result = items.check.coherence(&q, last);
         if (case[1]) |reason| {
             try t.expectError(error.Reported, result);
-            try t.expectEqualStrings(reason, q.faults.items[0].reason);
+            try t.expectEqualStrings(reason, q.text(q.faults.items[0].reason));
         } else try result;
     }
 }
@@ -433,7 +433,7 @@ test "rust.items strict specialization inherits methods and forbids final overri
         \\impl A for u16 { fn g() {} }
     );
     var q = db.worker(a, 0);
-    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
     try q.buildIndex();
     var count: usize = 0;
     for (db.definitions) |d| {
@@ -441,7 +441,7 @@ test "rust.items strict specialization inherits methods and forbids final overri
         try items.check.wellFormed(&q, d);
         if (count == 2) {
             try t.expectError(error.Reported, items.check.coherence(&q, d));
-            try t.expectEqualStrings("E0520", q.faults.items[0].reason);
+            try t.expectEqualStrings("E0520", q.text(q.faults.items[0].reason));
         } else try items.check.coherence(&q, d);
         count += 1;
     }
@@ -461,7 +461,7 @@ test "rust.items compare abstract projections through a supertrait impl" {
         \\impl<T:A> B for W<T> { fn f(&self) -> T::X { loop {} } }
     );
     var q = db.worker(a, 0);
-    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
     try q.buildIndex();
     for (db.definitions) |d| {
         if (q.kind(d) == .impl) try items.check.wellFormed(&q, d);
@@ -481,7 +481,7 @@ test "rust.items predicate specialization requires strict implication" {
             "> C for W<U> { fn f() {} }",
         }));
         var q = db.worker(a, 0);
-        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
         try q.buildIndex();
         var child = db.crates[0].first(.impl);
         for (db.definitions) |d| {
@@ -506,13 +506,13 @@ test "rust.items compiler attributes permit empty primitive impls only" {
         \\impl i8 { fn denied() {} }
     );
     var q = db.worker(a, 0);
-    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
     var count: usize = 0;
     for (db.definitions) |d| {
         if (q.kind(d) != .impl) continue;
         if (count == 3) {
             try t.expectError(error.Reported, items.check.orphan(&q, d));
-            try t.expectEqualStrings("E0390", q.faults.items[0].reason);
+            try t.expectEqualStrings("E0390", q.text(q.faults.items[0].reason));
         } else try items.check.orphan(&q, d);
         count += 1;
     }
@@ -575,10 +575,10 @@ test "rust.items outlives bounds of impls and fields hold or are refused" {
         try q.buildIndex();
         const d = db.crates[0].first(if (case[0][0] == 'i') .impl else if (case[0][0] == 's') .struct_ else .fn_);
         const result = items.check.wellFormed(&q, d);
-        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
         if (case[1]) |code| {
             try t.expectError(error.Reported, result);
-            try t.expectEqualStrings(code, q.faults.items[0].reason);
+            try t.expectEqualStrings(code, q.text(q.faults.items[0].reason));
         } else try result;
     }
 }
