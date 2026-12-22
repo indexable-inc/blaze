@@ -32,7 +32,7 @@ const Fixture = struct {
         @memset(field_types, word);
         const info = try a.alloc(layout.Layout, fields);
         @memset(info, layout.primitive(.u64));
-        try table.put(a, record, .{ .fields = field_types, .info = try layout.record(a, info, .{ .c = true }), .c = true });
+        try table.put(a, record, .{ .fields = field_types, .info = try layout.held(a, try layout.record(a, info, .{ .c = true })), .c = true });
 
         const types = try a.alloc(ty.Arg, n + 3);
         @memset(types, .of(.ty, word));

@@ -144,11 +144,11 @@ const Types = struct {
         const term = try self.ts.make(.{ .adt = .{ .def = .fromRaw(def), .args = .no_args } });
         if (self.table.contains(term)) return term;
         const infos = try self.a.alloc(layout.Layout, fields.len);
-        for (fields, infos) |field, *info| info.* = switch (self.ts.tag(field)) {
-            .ptr => layout.primitive(.u64),
-            else => try @import("../code/values.zig").layoutOf(self.ts, &self.table, field),
-        };
-        try self.table.put(self.a, term, .{ .fields = try self.a.dupe(ty.Ty, fields), .info = try layout.record(self.a, infos, .{ .c = true }), .c = true });
+        for (fields, infos) |field, *info| {
+            const e = if (self.ts.tag(field) == .ptr) layout.known(.u64).extent() else try @import("../code/values.zig").layoutOf(self.ts, &self.table, field);
+            info.* = .{ .size = e.size, .alignment = e.alignment, .class = e.class, .metadata = e.metadata };
+        }
+        try self.table.put(self.a, term, .{ .fields = try self.a.dupe(ty.Ty, fields), .info = try layout.held(self.a, try layout.record(self.a, infos, .{ .c = true })), .c = true });
         return term;
     }
     fn of(self: *Types, comptime kind: Kind) !ty.Ty {
