@@ -23,8 +23,31 @@ fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
     return items[r.start..][0..r.len];
 }
 
+/// What a frame holds for one local.
+pub const Local = union(enum) {
+    dead,
+    /// In memory.
+    placed: Pointer,
+    /// The memory of a local between two lifetimes.
+    resting: Pointer,
+    /// A scalar that no pointer can point to is no memory at all, only one of these.
+    bits: u128,
+    /// One without a value, and what a read of it says.
+    none: error{ Uninitialized, PointerAsInteger },
+
+    fn word(local: Local) !u128 {
+        return switch (local) {
+            .bits => |bits| bits,
+            .none => |why| why,
+            .dead, .placed, .resting => error.DeadLocal,
+        };
+    }
+};
+
 pub const Slot = struct {
-    address: Pointer,
+    /// Of no allocation for a scalar that is not in memory: an access through it is refused.
+    address: Pointer = .{},
+    scalar: ?*Local = null,
     t: ty.Ty,
     len: ?u64 = null,
     vtable: ?Pointer = null,
@@ -79,6 +102,13 @@ const Locals = struct {
     whole: std.DynamicBitSetUnmanaged,
     /// Those that a pointer may point to. Each of their lifetimes needs an identity of its own.
     exposed: std.DynamicBitSetUnmanaged,
+    /// Those that never are in memory. They live as long as the frame: no pointer can see the difference.
+    scalar: std.DynamicBitSetUnmanaged,
+    /// The statements that do something, by block.
+    steps: []const []const graph.Statement,
+    kept: []const graph.Statement,
+    /// What each block calls, once it is known to be the same at every call.
+    calls: []Callee,
     /// Found where a local first lives: a type may have no layout and its local no life.
     shapes: []?Shape,
 
@@ -90,6 +120,8 @@ const Locals = struct {
         errdefer self.whole.deinit(a);
         self.exposed = try .initEmpty(a, n);
         errdefer self.exposed.deinit(a);
+        self.scalar = try .initEmpty(a, n);
+        errdefer self.scalar.deinit(a);
         self.shapes = try a.alloc(?Shape, n);
         errdefer a.free(self.shapes);
         @memset(self.shapes, null);
@@ -107,10 +139,40 @@ const Locals = struct {
             .set_discriminant, .storage_dead, .assume, .copy_nonoverlapping, .fake_read, .ascribe, .mention => {},
         };
         for (body.blocks) |block| if (block.terminator == .drop) try self.expose(body, block.terminator.drop.place);
+        for (body.locals, 0..) |local, i| if (!self.exposed.isSet(i) and Int.primitive(local.ty) != null) {
+            self.scalar.set(i);
+            self.whole.set(i);
+        };
+        const kept = try a.alloc(graph.Statement, body.statements.len);
+        errdefer a.free(kept);
+        const steps = try a.alloc([]const graph.Statement, body.blocks.len);
+        errdefer a.free(steps);
+        self.kept = kept;
+        self.steps = steps;
+        var n_kept: usize = 0;
+        for (body.blocks, steps) |block, *out| {
+            const from = n_kept;
+            for (try range(graph.Statement, body.statements, block.statements)) |stmt| {
+                switch (stmt) {
+                    .storage_live, .storage_dead => |l| if (@backingInt(l) < n and self.scalar.isSet(@backingInt(l))) continue,
+                    else => {},
+                }
+                if (n_kept == kept.len) return error.InvalidGraphRange;
+                kept[n_kept] = stmt;
+                n_kept += 1;
+            }
+            out.* = kept[from..n_kept];
+        }
+        self.calls = try a.alloc(Callee, body.blocks.len);
+        @memset(self.calls, .unknown);
         return self;
     }
     fn destroy(self: *Locals, a: A) void {
+        a.free(self.calls);
+        a.free(self.steps);
+        a.free(self.kept);
         a.free(self.shapes);
+        self.scalar.deinit(a);
         self.exposed.deinit(a);
         self.whole.deinit(a);
         a.destroy(self);
@@ -121,6 +183,13 @@ const Locals = struct {
         for (try range(graph.Projection, body.projections, p.path)) |step| if (step == .deref) return;
         self.exposed.set(i);
     }
+};
+
+const Callee = union(enum) {
+    unknown,
+    intrinsic: @import("intrinsics.zig").Binding,
+    /// The types and the number of the arguments agree with the call.
+    body: struct { body: *const graph.Body, about: *Locals, variadic: bool },
 };
 
 pub const Bodies = IdMap(ty.Ty, *const graph.Body);
@@ -134,9 +203,7 @@ pub const Frame = struct {
     a: A,
     ts: ty.Types,
     body: *const graph.Body,
-    locals: []?Pointer,
-    /// The place of a local that rests between two lifetimes, or no place.
-    resting: []Pointer,
+    locals: []Local,
     about: *Locals,
     mem: *memory.Memory,
     table: ?*const records.Table,
@@ -258,6 +325,11 @@ pub const Frame = struct {
 
     fn live(self: *Frame, i: usize) !void {
         if (i >= self.locals.len) return error.InvalidLocal;
+        const local = &self.locals[i];
+        if (self.about.scalar.isSet(i)) {
+            local.* = .{ .none = error.Uninitialized };
+            return;
+        }
         try self.dead(i);
         const s = self.about.shapes[i] orelse made: {
             const s = try self.shape(self.body.locals[i].ty);
@@ -265,21 +337,23 @@ pub const Frame = struct {
             break :made s;
         };
         try self.charge(s.size);
-        const p = self.resting[i];
-        if (p.id != 0) self.mem.wake(p);
-        self.resting[i] = .{};
-        self.locals[i] = if (p.id != 0) p else try self.mem.alloc(self.a, s.size, s.alignment);
+        const p = if (local.* == .resting) local.resting else try self.mem.alloc(self.a, s.size, s.alignment);
+        if (local.* == .resting) self.mem.wake(p);
+        local.* = .{ .placed = p };
     }
     fn dead(self: *Frame, i: usize) !void {
         if (i >= self.locals.len) return error.InvalidLocal;
-        const p = self.locals[i] orelse return;
-        if (self.about.exposed.isSet(i)) {
-            try self.mem.free(p);
-        } else {
-            try self.mem.rest(p);
-            self.resting[i] = p;
+        const local = &self.locals[i];
+        switch (local.*) {
+            .dead, .resting, .bits, .none => {},
+            .placed => |p| if (self.about.exposed.isSet(i)) {
+                try self.mem.free(p);
+                local.* = .dead;
+            } else {
+                try self.mem.rest(p);
+                local.* = .{ .resting = p };
+            },
         }
-        self.locals[i] = null;
     }
 
     fn sequence(self: *Frame, s: Slot) !Array {
@@ -292,7 +366,17 @@ pub const Frame = struct {
     pub fn place(self: *Frame, p: graph.Place) !Slot {
         const i = @backingInt(p.local);
         if (i >= self.locals.len) return error.InvalidLocal;
-        var slot: Slot = .{ .address = self.locals[i] orelse return error.DeadLocal, .t = self.body.locals[i].ty };
+        const local = &self.locals[i];
+        var slot: Slot = .{ .t = self.body.locals[i].ty };
+        switch (local.*) {
+            .dead, .resting => return error.DeadLocal,
+            .placed => |at| slot.address = at,
+            .bits, .none => {
+                if (p.path.len != 0) return error.InvalidLocal;
+                slot.scalar = local;
+                return slot;
+            },
+        }
         for (try range(graph.Projection, self.body.projections, p.path)) |proj| switch (proj) {
             .deref => {
                 slot.len = null;
@@ -326,11 +410,11 @@ pub const Frame = struct {
                 slot.address = try self.mem.offset(slot.address, off);
                 slot.t = f.ty;
             },
-            .index => |local| {
-                const id = @backingInt(local);
+            .index => |by| {
+                const id = @backingInt(by);
                 if (id >= self.locals.len) return error.InvalidLocal;
                 if (self.body.locals[id].ty != ty.Ty.prim(.usize)) return error.InvalidIndexType;
-                const n = try self.read(.{ .address = self.locals[id] orelse return error.DeadLocal, .t = .prim(.usize) });
+                const n = try self.read(try self.place(.of(by)));
                 slot = try (try self.sequence(slot)).at(self.mem, slot, @intCast(n));
             },
             .constant_index => |ci| {
@@ -359,7 +443,7 @@ pub const Frame = struct {
 
     fn read(self: *Frame, slot: Slot) !u128 {
         const int = try Int.storage(self.ts, slot.t);
-        const bits = try self.mem.read(slot.address, int.bytes, slot.by(int.bytes));
+        const bits = if (slot.scalar) |local| try local.word() else try self.mem.read(slot.address, int.bytes, slot.by(int.bytes));
         try validate(slot.t, bits);
         if (int.word(bits) != bits) return error.InvalidInteger;
         return bits;
@@ -369,7 +453,22 @@ pub const Frame = struct {
         const int = try Int.storage(self.ts, slot.t);
         const value = int.word(bits);
         try validate(slot.t, value);
-        try self.mem.write(slot.address, int.bytes, slot.by(int.bytes), value);
+        if (slot.scalar) |local| {
+            local.* = .{ .bits = value };
+        } else try self.mem.write(slot.address, int.bytes, slot.by(int.bytes), value);
+    }
+
+    /// The bytes may have no value, or be part of a pointer. rustc refuses to copy such a scalar; here the
+    /// copies that only our own bodies have look the same, so the first use of it is what fails.
+    pub fn copy(self: *Frame, dst: Slot, src: Slot, size: u64, alignment: u32) !void {
+        if (dst.scalar) |to| {
+            to.* = if (src.scalar) |from| from.* else if (self.mem.read(src.address, @intCast(size), alignment)) |bits| .{ .bits = bits } else |err| switch (err) {
+                error.Uninitialized, error.PointerAsInteger => |why| .{ .none = why },
+                else => return err,
+            };
+        } else if (src.scalar) |from| {
+            try self.mem.write(dst.address, @intCast(size), alignment, try from.word());
+        } else try self.mem.copy(dst.address, src.address, size, alignment, false);
     }
 
     fn validate(t: ty.Ty, value: u128) !void {
@@ -382,7 +481,7 @@ pub const Frame = struct {
             .copy, .move => |p| {
                 const src = try self.place(p);
                 const bits = try self.read(src);
-                if (op == .move) try self.mem.uninit(src.address, (try self.shape(src.t)).size);
+                try self.consume(op, src);
                 return .{ .bits = bits, .t = src.t };
             },
             .constant => |c| {
@@ -412,7 +511,10 @@ pub const Frame = struct {
         };
     }
     pub fn consume(self: *Frame, op: graph.Operand, s: Slot) !void {
-        if (op == .move) try self.mem.uninit(s.address, (try self.shape(s.t)).size);
+        if (op != .move) return;
+        if (s.scalar) |local| {
+            local.* = .{ .none = error.Uninitialized };
+        } else try self.mem.uninit(s.address, (try self.shape(s.t)).size);
     }
     pub fn assign(self: *Frame, dst: Slot, rv: graph.Rvalue) anyerror!void {
         switch (rv) {
@@ -422,8 +524,8 @@ pub const Frame = struct {
                     if (dst.t != src.t) return error.InvalidAssignment;
                     const s = try self.shape(dst.t);
                     try self.charge(s.size);
-                    try self.mem.copy(dst.address, src.address, s.size, dst.by(src.by(s.alignment)), false);
-                    if (op == .move and !std.meta.eql(src.address, dst.address)) try self.mem.uninit(src.address, s.size);
+                    try self.copy(dst, src, s.size, dst.by(src.by(s.alignment)));
+                    if (src.scalar != dst.scalar or !std.meta.eql(src.address, dst.address)) try self.consume(op, src);
                 },
                 .constant => |c| {
                     if (c.value == .static or c.value == .bytes) return self.loaded.assign(self, dst, c);
@@ -608,13 +710,13 @@ pub const Frame = struct {
         const from = try self.shape(src.t);
         const to = try self.shape(dst.t);
         if (from.size != to.size) return error.InvalidTransmuteSize;
-        try self.mem.copy(dst.address, src.address, to.size, 1, false);
+        try self.copy(dst, src, to.size, 1);
         try self.consume(op, src);
         return true;
     }
 
-    fn execute(self: *Frame, stmt: graph.Statement) !void {
-        switch (stmt) {
+    fn execute(self: *Frame, stmt: *const graph.Statement) !void {
+        switch (stmt.*) {
             .assign => |s| try self.assign(try self.place(s.place), s.value),
             .storage_live => |l| try self.live(@backingInt(l)),
             .storage_dead => |l| try self.dead(@backingInt(l)),
@@ -646,12 +748,25 @@ pub const Frame = struct {
         return source.load(source.context, item);
     }
 
-    fn invoke(self: *Frame, call: @FieldType(graph.Terminator, "call"), bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
+    fn invoke(self: *Frame, call: @FieldType(graph.Terminator, "call"), known: *Callee, bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
+        switch (known.*) {
+            .unknown => {},
+            .intrinsic => |op| {
+                try @import("intrinsics.zig").evaluate(self, op, try self.place(call.dest), try range(graph.Operand, self.body.operands, call.args));
+                return call.target orelse error.InvalidDivergingCall;
+            },
+            .body => |callee| {
+                const dest = try self.place(call.dest);
+                try self.callBody(callee.body, callee.about, try range(graph.Operand, self.body.operands, call.args), dest, null, callee.variadic, bodies, fuel, depth);
+                return if (dest.t == ty.Ty.never) error.UnreachableExecuted else call.target.?;
+            },
+        }
         if (call.unwind != .unreachable_) return error.GapCallUnwind;
         const item = try self.functions.callee(self, call.callee);
         if (self.ts.tag(item) != .fn_def) return error.GapCallee;
         const operands = try range(graph.Operand, self.body.operands, call.args);
         if (self.intrinsics) |table| if (table.get(item)) |op| {
+            if (call.callee == .constant) known.* = .{ .intrinsic = op };
             try @import("intrinsics.zig").evaluate(self, op, try self.place(call.dest), operands);
             return call.target orelse error.InvalidDivergingCall;
         };
@@ -663,10 +778,14 @@ pub const Frame = struct {
         const dest = try self.place(call.dest);
         if (call.target == null and dest.t != ty.Ty.never) return error.InvalidDivergingCall;
         if (dest.t != callee.locals[0].ty) return error.CallResultType;
+        const about = try self.known.localsOf(self.a, callee);
         if (resolved) |v| {
             if ((try virtual.behind(self.ts, self.table, callee.locals[1].ty, v.declared)).from != v.receiver.t) return error.InvalidVtableReceiver;
-            try self.callBody(callee, operands[1..], dest, v.receiver, false, bodies, fuel, depth);
-        } else try self.callBody(callee, operands, dest, null, variadic, bodies, fuel, depth);
+            try self.callBody(callee, about, operands[1..], dest, v.receiver, false, bodies, fuel, depth);
+        } else {
+            if (call.callee == .constant) known.* = .{ .body = .{ .body = callee, .about = about, .variadic = variadic } };
+            try self.callBody(callee, about, operands, dest, null, variadic, bodies, fuel, depth);
+        }
         return if (dest.t == ty.Ty.never) error.UnreachableExecuted else call.target.?;
     }
 
@@ -678,24 +797,20 @@ pub const Frame = struct {
             const callee = try self.bodyOf(bodies, glue.item);
             if (callee.args != 1 or callee.locals.len < 2 or callee.locals[0].ty != ty.Ty.unit) return error.InvalidDropSignature;
             try dispatch.checkReceiver(self.ts, place_to_drop.t, callee.locals[1].ty);
-            try self.callBody(callee, &.{}, null, place_to_drop, false, bodies, fuel, depth);
+            try self.callBody(callee, try self.known.localsOf(self.a, callee), &.{}, null, place_to_drop, false, bodies, fuel, depth);
         }
         return d.target;
     }
 
-    fn callBody(self: *Frame, callee: *const graph.Body, operands: []const graph.Operand, dest: ?Slot, receiver: ?Slot, variadic: bool, bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!void {
+    fn callBody(self: *Frame, callee: *const graph.Body, about: *Locals, operands: []const graph.Operand, dest: ?Slot, receiver: ?Slot, variadic: bool, bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!void {
         if (depth >= 63) return error.EvalDepthLimit;
         try self.step(1);
         if (callee.phase != .lowered) return error.NotLowered;
         if (callee.spread) return error.GapSpreadArguments;
-        const locals = try self.a.alloc(?Pointer, callee.locals.len);
+        const locals = try self.a.alloc(Local, callee.locals.len);
         defer self.a.free(locals);
-        @memset(locals, null);
-        const resting = try self.a.alloc(Pointer, callee.locals.len);
-        defer self.a.free(resting);
-        @memset(resting, .{});
-        const about = try self.known.localsOf(self.a, callee);
-        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .resting = resting, .about = about, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .known = self.known, .source = self.source };
+        @memset(locals, .dead);
+        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .about = about, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .known = self.known, .source = self.source };
         defer child.elements.deinit(self.a);
         var whole = about.whole.iterator(.{});
         while (whole.next()) |i| try child.live(i);
@@ -707,7 +822,7 @@ pub const Frame = struct {
             if (op == .constant and op.constant.ty != dst.t) return error.CallArgumentType;
             try self.assign(dst, .{ .use = op });
         }
-        if (receiver) |src| try self.mem.writePointer(locals[1].?, 8, src.address);
+        if (receiver) |src| try self.mem.writePointer((try child.place(.of(@fromBackingInt(@as(u32, 1))))).address, 8, src.address);
         const tail = operands[fixed.len..];
         const values = try self.a.alloc(Value, tail.len);
         defer self.a.free(values);
@@ -723,8 +838,11 @@ pub const Frame = struct {
         var n = locals.len;
         while (n != 0) {
             n -= 1;
-            if (locals[n]) |ptr| try self.mem.free(ptr);
-            if (resting[n].id != 0) self.mem.release(resting[n]);
+            switch (locals[n]) {
+                .placed => |p| try self.mem.free(p),
+                .resting => |p| self.mem.release(p),
+                .dead, .bits, .none => {},
+            }
         }
     }
 
@@ -733,7 +851,7 @@ pub const Frame = struct {
         while (true) {
             if (@backingInt(current) >= self.body.blocks.len) return error.InvalidBlock;
             const block = self.body.blocks[@backingInt(current)];
-            for (try range(graph.Statement, self.body.statements, block.statements)) |stmt| try self.execute(stmt);
+            for (self.about.steps[@backingInt(current)]) |*stmt| try self.execute(stmt);
             const next: graph.Block = switch (block.terminator) {
                 .goto => |target| target,
                 .return_ => return if (self.body.locals[0].ty == ty.Ty.never) error.UnreachableExecuted,
@@ -752,7 +870,7 @@ pub const Frame = struct {
                     break :blk check.target;
                 },
                 .unreachable_ => return error.UnreachableExecuted,
-                .call => |call| try self.invoke(call, bodies, fuel, depth),
+                .call => |call| try self.invoke(call, &self.about.calls[@backingInt(current)], bodies, fuel, depth),
                 .tail_call => return error.GapTailCall,
                 .drop => |d| try self.drop(d, bodies, fuel, depth),
                 .unwind_terminate => return error.ConstantAborted,
@@ -798,7 +916,7 @@ pub fn tree(a: A, ts: ty.Types, pool: *const constants.Pool, table: *const recor
     var fuel: u64 = std.math.maxInt(u64);
     var known: Known = .{};
     defer known.deinit(a);
-    var frame: Frame = .{ .a = a, .ts = ts, .body = undefined, .locals = &.{}, .resting = &.{}, .about = undefined, .fuel = &fuel, .known = &known, .mem = &mem, .table = table, .loaded = &loaded, .vtables = &vtables, .drops = null, .checks = null, .functions = &functions };
+    var frame: Frame = .{ .a = a, .ts = ts, .body = undefined, .locals = &.{}, .about = undefined, .fuel = &fuel, .known = &known, .mem = &mem, .table = table, .loaded = &loaded, .vtables = &vtables, .drops = null, .checks = null, .functions = &functions };
     return leaf(&frame, .{ .address = try loaded.load(&frame, value.image), .t = value.t });
 }
 fn number(ts: ty.Types, t: ty.Ty, bits: u128) !ty.Term {
@@ -865,14 +983,11 @@ fn start(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies
     if (body.phase != .lowered) return error.NotLowered;
     if (body.spread) return error.GapSpreadArguments;
     if (args.len != body.args or args.len >= body.locals.len) return error.InvalidArguments;
-    const locals = try a.alloc(?Pointer, body.locals.len);
+    const locals = try a.alloc(Local, body.locals.len);
     defer a.free(locals);
-    @memset(locals, null);
-    const resting = try a.alloc(Pointer, body.locals.len);
-    defer a.free(resting);
-    @memset(resting, .{});
+    @memset(locals, .dead);
     const about = try known.localsOf(a, body);
-    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .resting = resting, .about = about, .fuel = &remaining, .known = &known, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .instances = opts.instances, .varargs = opts.varargs, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions, .source = opts.source };
+    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .about = about, .fuel = &remaining, .known = &known, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .instances = opts.instances, .varargs = opts.varargs, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions, .source = opts.source };
     defer frame.elements.deinit(a);
 
     var whole = about.whole.iterator(.{});
@@ -883,10 +998,16 @@ fn start(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies
             if (value != 0) return error.InvalidZeroSizedArgument;
             continue;
         }
-        try frame.write(.{ .address = locals[i].?, .t = t }, value);
+        try frame.write(try frame.place(.of(@fromBackingInt(@as(u32, @intCast(i))))), value);
     }
     try frame.run(&remaining, bodies, 0);
     const ret = try frame.place(.of(.ret));
-    if (into) |pool| return .{ .image = try loaded.capture(&frame, pool, ret.address.id) };
+    if (into) |pool| {
+        if (ret.scalar == null) return .{ .image = try loaded.capture(&frame, pool, ret.address.id) };
+        const s = try frame.shape(ret.t);
+        const held: Slot = .{ .address = try mem.alloc(a, s.size, s.alignment), .t = ret.t };
+        try frame.copy(held, ret, s.size, s.alignment);
+        return .{ .image = try loaded.capture(&frame, pool, held.address.id) };
+    }
     return .{ .bits = if ((try frame.shape(ret.t)).size == 0) 0 else try frame.read(ret) };
 }
