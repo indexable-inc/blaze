@@ -292,7 +292,7 @@ const Rig = struct {
         var options: project.Options = .{ .dir = app, .goal = .targets, .backing = t.allocator, .pool = rig.pool, .kept = .{ .library = &l, .published = cache.src_dir } };
         const ready: project.Ready = try .of(mem, &cache, null, options);
         var witness: files.Witness = .{ .a = mem, .io = t.io };
-        var record: Settled = .of(t.io, rig.root, @splat(0), @splat(0), &ready, app, null);
+        var record: Settled = .of(t.io, rig.root, @splat(0), @splat(0), &ready, app, null, "");
         const compared: ?Settled.Compared = if (keeping) switch (try record.holds(mem, rig.root, ready.sources, .{ .pool = rig.pool })) {
             .no, .yes => null,
             .edited => |x| x,
@@ -317,7 +317,7 @@ const Rig = struct {
         if (keeping) {
             if (report.status() == 0) {
                 var front = p.front;
-                try record.keep(mem, l.uses, &witness, try p.made(mem));
+                try record.keep(mem, l.uses, &witness, try p.made(mem), null);
                 try program.keep(mem, t.allocator, &l, &front, db, &report, rig.lanes);
             }
             _ = try l.keep(t.allocator);
