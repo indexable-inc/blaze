@@ -197,12 +197,11 @@ pub const Sections = struct {
         }
         for (kept.items) |d| {
             queue.out.at = d;
-            const prior = queue.q.faults.items.len;
             queue.bind(d, 1) catch |err| {
-                try failedSince(queue, coverage, prior, d, err);
+                try failed(queue, coverage, d, err);
                 continue;
             };
-            queue.placed(1) catch |err| try failedSince(queue, coverage, prior, d, err);
+            queue.placed(1) catch |err| try failed(queue, coverage, d, err);
         }
         for (self.starts) |s| _ = self.functions(queue, s.def) catch |err| try failed(queue, coverage, s.def, err);
     }
@@ -213,11 +212,8 @@ pub const Sections = struct {
     }
 
     fn failed(queue: anytype, coverage: ?*Coverage, d: Def, err: anyerror) !void {
-        return failedSince(queue, coverage, queue.q.faults.items.len, d, err);
-    }
-    fn failedSince(queue: anytype, coverage: ?*Coverage, prior: usize, d: Def, err: anyerror) !void {
         const c = coverage orelse return err;
-        try c.failed(queue, prior, d, err);
+        try c.failed(queue, d, err);
     }
 
     fn reserve(self: *Sections, queue: anytype, group: []const Static, coverage: ?*Coverage) !void {

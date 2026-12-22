@@ -447,7 +447,7 @@ pub const Lane = struct {
                 .text = l.out.fault,
                 .member = l.out.member,
                 .constant = l.out.constant,
-                .fault = if (q.faults.items.len != 0) q.faults.items[0] else if (err != error.Reported) null else if (q.trail.items.len != 0) q.trail.items[0] else q.why,
+                .fault = q.behind(err),
             } } };
             const done = made.?;
             if (!l.variant.options.code) break :blk .{ .needs = w.needs.items, .result = .{ .code = null } };

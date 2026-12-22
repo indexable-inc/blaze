@@ -199,7 +199,6 @@ const Lane = struct {
         l.q.current = root.options.id;
         _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
         l.q.why = null;
-        const prior = l.q.faults.items.len;
         const typed = r.flow.typed;
         const paid = r.bodies.instructions + r.flow.instructions;
         defer l.spent.appendAssumeCapacity(.{ .def = target.def, .rung = .bodies, .instructions = r.bodies.instructions + r.flow.instructions - paid });
@@ -213,7 +212,7 @@ const Lane = struct {
             // Which body meets an item's fault first is chance, so all that need the item have the same row.
             // It is no `.blocked` row, because a score need not measure the items themselves.
             error.Reported, error.Cycle => blk: {
-                const why = if (l.q.faults.items.len > prior) l.q.faults.items[prior] else l.q.why;
+                const why = l.q.behind(err);
                 mark = if (why) |f| .of(f.state) else .blocked;
                 refused = if (why) |f| f.def else null;
                 break :blk try keys.waits(l.scratch.allocator(), why);

@@ -191,7 +191,8 @@ pub fn Database(comptime Names: type) type {
             trail: std.ArrayList(cache.Fault) = .empty,
             /// Where the innermost question's part of `trail` starts.
             heard: usize = 0,
-            /// The fault behind the last refusal, also one that was reported before. Null when none is known.
+            /// The fault behind the last refusal, also one that was reported before: who reports it first is chance, so
+            /// `faults` does not say what a failure comes from. Null when none is known. Read it with `behind`.
             why: ?cache.Fault = null,
 
             pub fn reader(q: *Q) A.Error!*Worker {
@@ -263,6 +264,11 @@ pub fn Database(comptime Names: type) type {
             pub fn refuse(q: *Q, list: []const cache.Fault) A.Error!void {
                 try q.tell(list);
                 q.why = if (list.len != 0) list[0] else null;
+            }
+
+            /// What the failure `err` comes from, if that is a refused question.
+            pub fn behind(q: *const Q, err: anyerror) ?cache.Fault {
+                return if (err == error.Reported or err == error.Cycle) q.why else null;
             }
 
             pub const Mark = struct { faults: usize, trail: usize };
