@@ -92,6 +92,8 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
         var precise = c.edition == .rust2021 or c.edition == .rust2024 or c.edition == .blaze;
         var indirect = false;
         var raw = false;
+        // An impl of `Deref` or `Index` borrows what it is called on, and gives no place inside it.
+        var called = false;
         if (use.nested) |inner| {
             // Constructing the inner closure consumes its final captures,
             // regardless of how often its body uses the same place.
@@ -115,13 +117,17 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             const idx = @backingInt(s.chain.items[i]);
             const value = c.table.shallow(c.expr_ty[idx]);
             const op = c.b.exprs[idx];
-            while (c.ts.tag(base) == .ref) {
-                const target = c.table.shallow(c.ts.get(base).ref.ty);
+            const steps = s.derefs.get(s.chain.items[i + 1]);
+            var left = if (steps) |d| d.n else 0;
+            while (c.ts.tag(base) == .ref or (op != .unary and left != 0 and @import("operator.zig").contents(c, base) != null)) {
+                left -|= 1;
+                const boxed = @import("operator.zig").contents(c, base);
+                const target = boxed orelse c.table.shallow(c.ts.get(base).ref.ty);
                 if (precise and !x.by_move) {
                     id = try places.intern(c.a, .{ .local = use.local, .parent = id, .field = null }, target);
                 } else {
                     precise = false;
-                    indirect = true;
+                    indirect = indirect or boxed == null;
                 }
                 base = target;
                 if (op == .unary) break;
@@ -133,10 +139,19 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
                     base = value;
                     continue;
                 }
-                if (c.ts.tag(base) != .ptr) return error.TraitDerefCapture;
+                if (c.ts.tag(base) != .ptr) {
+                    precise = false;
+                    called = true;
+                    base = value;
+                    continue;
+                }
                 raw = true;
                 break;
             }
+            if (steps) |d| if (!d.open) {
+                precise = false;
+                called = true;
+            };
             if (op == .index) precise = false;
             if (precise and op == .field) {
                 if (c.ts.tag(base) == .adt) {
@@ -185,7 +200,7 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             else => {},
         };
 
-        const moved = borrow == null and !try copied(c, base);
+        const moved = !called and borrow == null and !try copied(c, base);
         const write = borrow == .mut;
         const access: Mode = if (moved) .value else if (!write) .shared else if (indirect) .unique else .mutable;
         places.record(id, out, access, x.by_move);

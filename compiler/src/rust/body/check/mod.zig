@@ -156,6 +156,8 @@ pub fn Context(comptime Q: type) type {
         diverging: std.ArrayList(T) = .empty,
         /// Operand and target types of pointer casts that inference has not closed.
         casts: std.ArrayList([2]T) = .empty,
+        /// Casts such as `f as _`, whose kind waits for a type that a later use gives.
+        late_casts: std.ArrayList(struct { value: E, source: T, target: T }) = .empty,
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
         failure: ?t.Fault = null,
         output: T = .err,
@@ -209,7 +211,7 @@ pub fn Context(comptime Q: type) type {
                 },
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
-                    c.const_context = if (s.constness == .const_) .maybe else .not;
+                    c.const_context = if (try @import("../../types/solve/builtin.zig").constBody(c.q, c.b.owner)) .maybe else .not;
                     const args = c.ts.items(c.ts.get(try types.fold.erase(c.ts, s.sig)).sig.tys);
                     if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
                     c.output = try @import("opaque.zig").output(c, args[args.len - 1].term(), s.is_async);
@@ -242,7 +244,30 @@ pub fn Context(comptime Q: type) type {
                 const y = c.ts.get(c.table.shallow(to));
                 _ = if (x == .array and y == .slice) try types.relate.eq(&c.table, x.array.elem, y.slice.elem) else try types.relate.eq(&c.table, from, to);
             }
+            try c.lateCasts();
             try c.writeback();
+        }
+
+        /// A function's own arguments follow from the pointer that it became.
+        fn lateCasts(c: *C) anyerror!void {
+            for (c.late_casts.items) |x| {
+                const from = c.table.shallow(x.source);
+                const to = c.table.shallow(x.target);
+                if (castCoerces(c.ts.get(from), c.ts.get(to))) _ = try ops.coerce(c, x.value, from, to);
+            }
+            for (c.nested.items) |child| {
+                child.table = c.table;
+                defer c.table = child.table;
+                errdefer if (child.failure) |f| {
+                    c.failure = f;
+                };
+                try child.lateCasts();
+            }
+        }
+        /// Whether a cast between these types is a coercion, which can still teach a variable.
+        fn castCoerces(from: ty.Kind, to: ty.Kind) bool {
+            return (to == .fn_ptr and (from == .fn_def or from == .closure or from == .fn_ptr)) or
+                (from == .adt and to == .adt and from.adt.def == to.adt.def);
         }
 
         // Inline constants have separate locals and safety scopes, but their
@@ -453,9 +478,8 @@ pub fn Context(comptime Q: type) type {
                     const left = c.ts.get(c.table.shallow(source));
                     const right = c.ts.get(c.table.shallow(target));
                     if (right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer)) try c.casts.append(c.a, .{ source, target });
-                    if ((right == .fn_ptr and (left == .fn_def or left == .closure or left == .fn_ptr)) or
-                        (left == .adt and right == .adt and left.adt.def == right.adt.def))
-                        return ops.coerce(c, x.value, source, target);
+                    if (castCoerces(left, right)) return ops.coerce(c, x.value, source, target);
+                    if (left == .infer or right == .infer) try c.late_casts.append(c.a, .{ .value = x.value, .source = source, .target = target });
                     return target;
                 },
                 .block => |x| {
