@@ -61,7 +61,7 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, q: anytype, known: Facts, b: *g
     const late = precise(q, owner);
     if (pass == .elaborated and !late) return null;
 
-    var facts = known;
+    var facts = known.apart();
     var table = types.infer.Table.init(a, ts);
     table.erased = true;
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, known.cache orelse return error.MissingSolverCache, .no_args);
@@ -73,6 +73,7 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, q: anytype, known: Facts, b: *g
         .a = a,
         .ts = ts,
         .b = b,
+        .around = &known,
         .facts = &facts,
         .solver = &solver,
         .states = undefined,
@@ -151,6 +152,8 @@ fn Check(comptime Q: type) type {
         a: std.mem.Allocator,
         ts: ty.Types,
         b: *const g.Body,
+        /// What the whole body knows, which only its maker writes, and what this check learns.
+        around: *const Facts,
         facts: *Facts,
         solver: *types.solve.Solver(Q),
         states: States(Word),
@@ -200,7 +203,7 @@ fn Check(comptime Q: type) type {
             const mode = switch (c.ts.get(t)) {
                 .slice => |x| return c.byType(.drop, x.elem),
                 .prim => return false,
-                else => try c.facts.classify(c.solver, t, 0) orelse return c.facts.unknown(c.ts, t),
+                else => c.around.behavior.get(t) orelse try c.facts.classify(c.solver, t, 0) orelse return c.facts.unknown(c.ts, t),
             };
             return mode == .drop;
         }
