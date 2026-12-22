@@ -11,6 +11,8 @@ pub const Context = struct {
     object: ?ty.Region = null,
     binder: tree.List = .{},
     depth: u32 = 0,
+    /// Outside a trait object: `&mut dyn Iterator<Item = &T>` elides both alike.
+    around: ?*Context = null,
     generics: ?*const query.Generics = null,
     /// Where `_` gets its variable. A declaration has none.
     holes: ?*@import("../types/infer.zig").Table = null,

@@ -241,10 +241,42 @@ pub fn coroutine(q: anytype, d: Def) Error!query.Coroutine {
     return q.fail(d, "coroutine state requires body inference");
 }
 
+const SelfBorrow = struct {
+    ts: ty.Types,
+    self: ty.Ty,
+    region: ?ty.Region = null,
+    several: bool = false,
+    nesting: u32 = 0,
+
+    pub fn visit(w: *SelfBorrow, t: ty.Term) error{ OutOfMemory, TooDeep }!ty.Term {
+        if (t == w.self or !w.ts.flags(t).has_region) return t;
+        if (w.nesting == 256) return error.TooDeep;
+        w.nesting += 1;
+        defer w.nesting -= 1;
+        switch (w.ts.get(t)) {
+            .ref => |r| if (r.ty == w.self) {
+                w.several = w.several or (w.region != null and w.region.? != r.region);
+                w.region = r.region;
+                return t;
+            },
+            // A region bound inside is not one of the signature's.
+            .fn_ptr, .dynamic => return t,
+            else => {},
+        }
+        return fold.mapChildren(w.ts, t, w);
+    }
+};
+
 pub fn elidedOutput(q: anytype, d: Def, has_self: bool, inputs: []const ty.Arg) Error!?ty.Region {
     if (has_self) {
-        const receiver = q.types.get(inputs[0].term());
-        if (receiver == .ref and receiver.ref.ty == try lower.selfType(q, d)) return receiver.ref.region;
+        // In `self: Pin<&mut Self>` it is the reference to Self that counts.
+        var borrow: SelfBorrow = .{ .ts = q.types, .self = try lower.selfType(q, d) };
+        _ = borrow.visit(inputs[0].term()) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TooDeep => return q.fail(d, "elision nesting"),
+        };
+        if (borrow.several) return null;
+        if (borrow.region) |r| return r;
         // A by-value self parameter spells no lifetimes, even if expanding
         // Self would expose regions from the enclosing impl.
         const tr = &q.source(d).tree;

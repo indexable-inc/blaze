@@ -507,8 +507,13 @@ pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.
     const g = try c.q.generics(def);
     const all = c.ts.items(args);
     var i: usize = 0;
+    // `Iter::<'a> { .. }` leaves the types to inference.
+    const open = for (syntax.explicit) |arg| {
+        if (arg != .lifetime) break false;
+    } else true;
     for (g.own, g.start..) |param, position| {
         if (param.synthetic or (g.has_self and param.def == def)) continue;
+        if (open and param.sort != .region) continue;
         if (param.sort == .region and syntax.inferred_lifetimes) continue;
         const variable = all[position].term();
         const supplied = if (i == syntax.explicit.len) blk: {

@@ -596,7 +596,9 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
             for (fs, seen) |f, explicit| if (!explicit and try omitted.default(c.q, f) == null) return c.fault(e, .missing_field, result, .err);
         },
         .value => |base| {
-            const original = try c.expr(base, result);
+            var original = try calls.known(c, try c.hinted(base, result));
+            // `..Default::default()` says nothing about its own type.
+            if (c.ts.tag(original) == .infer and try types.relate.eq(&c.table, original, result)) original = c.table.shallow(result);
             const k = c.ts.get(original);
             if (k != .adt or k.adt.def != d) return c.fault(base, .mismatched_types, original, result);
             for (fs, seen) |f, explicit| {

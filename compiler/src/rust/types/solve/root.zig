@@ -905,3 +905,33 @@ test "rust.types.solve compare associated types on both sides of a bound" {
     try t.expect(try check(defs ++ " impl A for W{type X=u8;}") == null);
     try t.expect(try check(defs ++ " impl A for W{type X=u16;}") == .projection_mismatch);
 }
+
+test "rust.types.solve settle what only a where clause, a closure or a computed length decides" {
+    const t = std.testing;
+    const check = @import("source_test.zig").check;
+    const defs = "#[lang=\"sized\"] trait S{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] trait O<A:Tu>{#[lang=\"fn_once_output\"] type Output;} " ++
+        "trait It{type X; fn map<G:O<(Self::X,)>>(self,g:G);} struct C<I>(I); struct R<'a>(&'a u8); impl<'a> It for R<'a>{type X=&'a u8;} impl<'a,I:It<X=&'a T>,T:'a> It for C<I>{type X=T;} " ++
+        "trait P<'a>{type Z; } trait Rev<'a>{} struct Zs<'a>(&'a u8); impl<'a> Rev<'a> for Zs<'a>{} impl<'a> P<'a> for u8{type Z=Zs<'a>;} impl<'a> P<'a> for u16{type Z=Zs<'static>;} fn rev<T>(_:T) where for<'a> T:P<'a,Z:Rev<'a>>{} " ++
+        "trait Pat{} impl Pat for u8{} impl<F:O<(u8,),Output=bool>> Pat for F{} fn find<T:Pat>(_:T){} fn eat(_:u8)->bool{true} " ++
+        "trait D{fn d()->Self;} trait Never{} impl<T:Never> D for T{fn d()->T{loop{}}} impl D for [u8;4-1]{fn d()->[u8;4-1]{loop{}}} impl D for [u8;4-2]{fn d()->[u8;4-2]{loop{}}} " ++
+        "struct Two{a:u8,b:bool} impl D for Two{fn d()->Two{loop{}}} unsafe fn risky()->u8{1} ";
+    const cases = [_]struct { []const u8, ?@import("../../body/typed.zig").Code }{
+        .{ "C(R(&1)).map(|x|{let y:u8=x;})", null },
+        .{ "C(R(&1)).map(|x|{let y:bool=x;})", .mismatched_types },
+        .{ "rev(1u8)", null },
+        .{ "find(|c| eat(c))", null },
+        .{ "find(|c|{let x:u8=c; true})", null },
+        .{ "find(|c|{1u8})", .unsatisfied_bound },
+        .{ "let x:[u8;3]=D::d();", null },
+        .{ "let x:[u8;4]=D::d();", .unsatisfied_bound },
+        .{ "let x=Two{a:1,..D::d()};", null },
+        .{ "let x=Two{a:1,..true};", .mismatched_types },
+        .{ "unsafe{const{risky()};}", .not_const },
+        .{ "const{risky()};", .needs_unsafe },
+        .{ "const{|x:u8|eat(x)};", null },
+    };
+    inline for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqual(case[1], try check("fn f(){" ++ case[0] ++ "} " ++ defs));
+    }
+}

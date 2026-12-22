@@ -2,6 +2,7 @@ const std = @import("std");
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
+const fold = @import("../types/fold.zig");
 const paths = @import("paths.zig");
 const params = @import("generics.zig");
 const Context = @import("context.zig").Context;
@@ -111,7 +112,15 @@ pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Regi
         c.impl_region = i + 1;
         return q.types.make(.{ .re_param = .{ .index = i, .name = .empty } });
     }
-    if (!c.input) return c.output orelse q.fail(d, "E0106");
+    if (!c.input) {
+        if (c.output) |r| return r;
+        const around = c.around orelse return q.fail(d, "E0106");
+        // The object's binder lies between this place and the elided region's.
+        return fold.shift(q.types, try lifetime(q, d, around, .none), 1) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => q.fail(d, "elided region binder"),
+        };
+    }
     const index = c.regions;
     c.regions = std.math.add(u32, index, 1) catch return q.fail(d, "region count overflow");
     return q.types.make(.{ .re_bound = .{ .depth = 0, .index = index } });
