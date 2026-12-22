@@ -34,7 +34,9 @@ const Cell = struct {
         if (!old.measured) return false;
         if (!c.measured or (old.complete() and !c.complete())) return true;
         if (c.complete()) return false;
-        if (c.total == 0 or old.total == 0) return c.done < old.done;
+        // An earlier rung that accepts more hands on more work; failing at new work is not a loss.
+        if (c.done >= old.done) return false;
+        if (c.total == 0 or old.total == 0) return true;
         return @as(u128, c.done) * old.total < @as(u128, old.done) * c.total;
     }
 };
@@ -260,16 +262,20 @@ test "rust.session score ranks single blockers and lists regressed roots across 
     var report: Report = .{ .a = a };
     try report.record(.corpus, "a", .names, 1, 2, 0, &.{"one"});
     try report.record(.corpus, "b", .names, 2, 2, 0, &.{});
+    try report.record(.corpus, "c", .names, 1, 2, 0, &.{"one"});
     try save(t.io, file, &report.table);
     const previous = try load(a, t.io, file);
     report = .{ .a = a };
     try report.record(.corpus, "a", .names, 3, 4, 0, &.{"one"});
     try report.record(.corpus, "b", .names, 1, 2, 0, &.{ "two", "one" });
+    // More work reached, and all of the new part fails.
+    try report.record(.corpus, "c", .names, 1, 9, 0, &.{"one"});
     var out = Io.Writer.Allocating.init(a);
     try report.summarize(&out.writer, &previous);
     try t.expect(std.mem.indexOf(u8, out.written(), "1/2 names one") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "WORSE corpus b names") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "WORSE corpus a") == null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "WORSE corpus c") == null);
     try save(t.io, file, &report.table);
 }
 
