@@ -171,7 +171,7 @@ const Run = struct {
             } else return error.CrateWithoutUnit;
             try roots.append(a, own);
         }
-        const found = try check.program(a, general, &db, roots.items, .{ .pool = r.pool }, past);
+        const found = try check.program(a, general, &db, roots.items, .{ .pool = r.pool }, past, .flow);
         var lines: std.ArrayList(S) = .empty;
         for (found.faults) |f| {
             const spot = if (f.at) |x| try x.crate.find(x.place, x.token) else null;

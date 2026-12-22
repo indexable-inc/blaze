@@ -170,6 +170,7 @@ const Lane = struct {
     local: ty.Types.Local = undefined,
     ts: ty.Types = undefined,
     cache: flows.Cache = .{},
+    depth: Depth,
     faults: std.ArrayList(Fault) = .empty,
     checked: usize = 0,
     typed_ns: u64 = 0,
@@ -214,7 +215,7 @@ const Lane = struct {
             l.typed_ns += cost.body_ns;
             l.flow_ns += cost.flow_ns;
         }
-        switch (try check.body(l.scratch.allocator(), l.ts, &l.q, &l.cache, d, .flow, &cost)) {
+        switch (try check.body(l.scratch.allocator(), l.ts, &l.q, &l.cache, d, l.depth, &cost)) {
             .ok => l.checked += 1,
             .typed => |f| try l.faults.append(l.keep, .{
                 .cause = .{ .typed = f.code },
@@ -275,8 +276,8 @@ const Shared = struct {
 /// Every fault of `roots`, which are in build order. The library below them is not checked.
 /// A crate with a name that does not resolve is not checked further, nor is one that uses it: what
 /// followed would only repeat it.
-/// With `past`, only what reads something that changed since the last check is asked again. The report is the same.
-pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past) !Report {
+/// `depth` is `.graph` when code is made next. With `past`, only what reads something that changed since the last check is asked again. The report is the same.
+pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past, depth: Depth) !Report {
     var out: std.ArrayList(Fault) = .empty;
     const states = try a.alloc(struct { root: bool = false, whole: bool = true, open: bool = true, lost: bool = false }, db.crates.len);
     @memset(states, .{});
@@ -357,7 +358,7 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
         // Lanes allocate at the same time, so each has an arena of its own in the session's.
         const keep = try a.create(std.heap.ArenaAllocator);
         keep.* = .init(a);
-        l.* = .{ .q = db.worker(keep.allocator(), @intCast(i)), .keep = keep.allocator(), .scratch = .init(backing) };
+        l.* = .{ .q = db.worker(keep.allocator(), @intCast(i)), .keep = keep.allocator(), .scratch = .init(backing), .depth = depth };
         l.q.query_scratch = backing;
         if (keeping) {
             l.reads = .{ .a = l.keep, .offsets = db.offsets, .below = if (db.base) |b| b.definitions.len else 0, .width = reuse.width };
