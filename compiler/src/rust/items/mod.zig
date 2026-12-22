@@ -15,6 +15,7 @@ pub const cache = @import("cache.zig");
 pub fn Database(comptime Names: type) type {
     return struct {
         const DB = @This();
+        base: ?*const DB = null,
         crates: []const *const Names,
         symbols: *Symbols,
         types: ty.Types,
@@ -29,6 +30,13 @@ pub fn Database(comptime Names: type) type {
         indexed: bool = false,
 
         pub fn init(a: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32) !DB {
+            return initWithBase(a, symbols, global, crates, counts, lanes, null);
+        }
+
+        pub fn initWithBase(a: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32, base: ?*const DB) !DB {
+            if (base) |b| {
+                if (!b.indexed or b.base != null or b.symbols != symbols or b.crates.len > crates.len or !std.mem.eql(*const Names, b.crates, crates[0..b.crates.len])) return error.InvalidLibraryIndex;
+            }
             const offsets = try a.alloc(usize, counts.len);
             var total: usize = 0;
             for (counts, 0..) |n, i| {
@@ -39,15 +47,27 @@ pub fn Database(comptime Names: type) type {
             const expected = try a.alloc(std.atomic.Value(u32), total);
             @memset(expected, .init(@backingInt(ty.Term.err)));
             var db: DB = .{ .expected = expected, .crates = try a.dupe(*const Names, crates), .symbols = symbols, .types = .{ .global = global }, .definitions = try a.alloc(Def, total), .offsets = offsets, .memo = try .init(a, total, lanes) };
+            if (base) |b| {
+                db.base = b;
+                db.index.base = &b.index;
+                for (b.crates, 0..) |_, i| {
+                    const end = if (i + 1 < b.crates.len) b.offsets[i + 1] else b.definitions.len;
+                    if (counts[i] != end - b.offsets[i]) return error.InvalidLibraryIndex;
+                }
+                @memcpy(db.definitions[0..b.definitions.len], b.definitions);
+            }
             for (crates, counts, 0..) |cr, n, i| {
-                for (0..n) |j| {
+                if (base == null or i >= base.?.crates.len) for (0..n) |j| {
                     const d = try Def.init(@fromBackingInt(@as(u32, @intCast(i))), @intCast(j));
                     db.definitions[offsets[i] + j] = d;
                     const r = cr.row(d);
                     if (r.kind != .constructor) try db.places.put(a, .{ .crate = d.crate, .place = r.place }, d);
-                }
+                };
                 for (cr.langItems()) |entry| {
                     const lang_item = std.meta.stringToEnum(query.LangItem, symbols.get(entry.name)) orelse continue;
+                    // A foreign declaration requires this hook. Only its provider defines it.
+                    const parent = cr.row(entry.def).parent;
+                    if (parent != Def.none and cr.row(parent).kind == .foreign_mod) continue;
                     if (db.langs.get(lang_item) != null) return error.DuplicateLanguageItem;
                     db.langs.set(lang_item, entry.def);
                     try db.reverse.put(a, entry.def, lang_item);
@@ -67,8 +87,10 @@ pub fn Database(comptime Names: type) type {
             types: ty.Types,
             lane: u32,
             current: ids.Crate,
+            query_scratch: ?A = null,
             faults: std.ArrayList(cache.Fault) = .empty,
             stack: std.ArrayList(cache.Step) = .empty,
+            expansion: ?struct { owner: Def, depth: usize, buffer: ids.Buffer } = null,
             projection: ?*const @import("paths.zig").Projection = null,
 
             pub fn fail(q: *Q, d: Def, reason: []const u8) Error {
@@ -97,9 +119,16 @@ pub fn Database(comptime Names: type) type {
                 return (try cache.ask(q, d, .typeOf, ty.Ty, @import("lower.zig").typeOf)).*;
             }
             pub fn signature(q: *Q, d: Def) Error!query.Signature {
+                if (!q.db.indexed and q.kind(d) == .closure) return q.fail(d, "closure requires impl index");
                 return (try cache.ask(q, d, .signature, query.Signature, @import("signature.zig").signature)).*;
             }
+            pub fn closures(q: *Q, d: Def) Error![]const @import("signature.zig").Closure {
+                if (!q.db.indexed) return q.fail(d, "closure requires impl index");
+                const sig = @import("signature.zig");
+                return (try cache.ask(q, d, .closures, []const sig.Closure, sig.closures)).*;
+            }
             pub fn callable(q: *Q, d: Def) Error!query.Callable {
+                if (!q.db.indexed) return q.fail(d, "closure requires impl index");
                 return (try cache.ask(q, d, .callable, query.Callable, @import("signature.zig").callable)).*;
             }
             pub fn coroutine(q: *Q, d: Def) Error!query.Coroutine {
@@ -136,17 +165,30 @@ pub fn Database(comptime Names: type) type {
             pub fn src(q: *Q, d: Def, p: defs.Place) *const defs.Source {
                 return &q.db.crates[d.crate].sources()[@backingInt(p.buffer)];
             }
+            // Child queries on the same definition start at its declaration.
+            fn bufferOf(q: *Q, d: Def) ids.Buffer {
+                if (q.expansion) |e| if (e.owner == d and e.depth == q.stack.items.len) return e.buffer;
+                return q.row(d).place.buffer;
+            }
+            pub fn macroType(q: *Q, d: Def, n: tree.Index, ctx: *@import("context.zig").Context) Error!ty.Ty {
+                const out = q.db.crates[d.crate].output(.{ .buffer = q.bufferOf(d), .node = n }) orelse return q.fail(d, "unexpanded type macro");
+                const saved = q.expansion;
+                defer q.expansion = saved;
+                q.expansion = .{ .owner = d, .depth = q.stack.items.len, .buffer = out.buffer };
+                return @import("lower.zig").lower(q, d, ctx, out.node);
+            }
             pub fn source(q: *Q, d: Def) *const defs.Source {
-                return q.src(d, q.row(d).place);
+                return &q.db.crates[d.crate].sources()[@backingInt(q.bufferOf(d))];
             }
             pub fn node(q: *Q, d: Def) tree.Node {
-                return q.source(d).tree.get(q.row(d).place.node);
+                return q.src(d, q.row(d).place).tree.get(q.row(d).place.node);
             }
             pub fn path(q: *Q, d: Def, n: tree.Index) ?defs.Partial {
-                return q.db.crates[d.crate].path(.{ .buffer = q.row(d).place.buffer, .node = n });
+                return q.db.crates[d.crate].path(.{ .buffer = q.bufferOf(d), .node = n });
             }
             pub fn find(q: *Q, d: Def, n: tree.Index) ?Def {
-                return q.db.places.get(.{ .crate = d.crate, .place = .{ .buffer = q.row(d).place.buffer, .node = n } });
+                const db = if (q.db.base) |b| if (d.crate < b.crates.len) b else q.db else q.db;
+                return db.places.get(.{ .crate = d.crate, .place = .{ .buffer = q.bufferOf(d), .node = n } });
             }
             pub fn lang(q: *Q, comptime item: query.LangItem) ?Def {
                 return q.db.langs.get(item);
@@ -164,9 +206,12 @@ pub fn Database(comptime Names: type) type {
                 return q.db.crates[@backingInt(q.current)].traitsInScope(p);
             }
             pub fn buildIndex(q: *Q) Error!void {
-                if (q.db.indexed) return;
-                try q.db.index.build(q, q.db.definitions);
-                q.db.indexed = true;
+                if (!q.db.indexed) {
+                    const start = if (q.db.base) |b| b.definitions.len else 0;
+                    try q.db.index.build(q, q.db.definitions[start..]);
+                    q.db.indexed = true;
+                }
+                if (q.db.index.unplaced.items.len != 0) return error.Reported;
             }
             pub fn implsOf(q: *Q, tr: Def, k: query.SelfKey) idx.ImplIterator {
                 std.debug.assert(q.db.indexed);
@@ -192,6 +237,17 @@ pub fn Database(comptime Names: type) type {
             }
 
             pub fn anonymous(q: *Q, d: Def) Error!ty.Ty {
+                switch (q.row(d).const_context) {
+                    .array_length => return .prim(.usize),
+                    .condition => return .prim(.bool),
+                    .inline_body => return @import("lower.zig").inlineConstant(q, d),
+                    .parameter => |parameter_def| {
+                        const declared = try q.typeOf(parameter_def);
+                        const flags = q.types.flags(declared);
+                        if (!flags.has_param and !flags.has_region and !flags.has_alias) return declared;
+                    },
+                    .argument => {},
+                }
                 const owner = q.parent(d) orelse return q.fail(d, "anonymous constant owner");
                 if (q.kind(owner) == .variant) {
                     const adt_def = q.parent(owner) orelse return q.fail(d, "discriminant owner");

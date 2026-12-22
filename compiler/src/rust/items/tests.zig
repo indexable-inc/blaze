@@ -109,6 +109,30 @@ test "rust.items errors are cached with paths and distinct pass codes" {
     for (q.faults.items[1..], [_][]const u8{ "E0072", "E0119", "E0390" }) |f, code| try t.expectEqualStrings(code, f.reason);
 }
 
+test "rust.items incomplete headers preserve unrelated impl buckets" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\type A=B; type B=A;
+        \\trait Tr {} struct D;
+        \\impl A {} impl Tr for A {} impl Tr for D {} impl D {}
+    );
+    var q = db.worker(a, 0);
+    const c = db.crates[0];
+    try t.expectError(error.Reported, q.buildIndex());
+    try t.expect(db.indexed);
+    try t.expectError(error.Reported, q.buildIndex());
+    try t.expectEqual(1, db.index.unplaced.items.len);
+    try t.expectEqual(c.first(.impl), db.index.unplaced.items[0]);
+    const key = @import("query.zig").SelfKey{ .def = c.named("D") };
+    try t.expectEqual(1, q.inherentImpls(key).len);
+    var it = q.implsOf(c.named("Tr"), key);
+    _ = try q.impl(it.next().?);
+    try t.expectError(error.Cycle, q.impl(it.next().?));
+    try t.expect(it.next() == null);
+}
+
 test "rust.items concurrent query views export as one relocatable record" {
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
@@ -145,4 +169,76 @@ test "rust.items concurrent query views export as one relocatable record" {
     const d = db.crates[0].named("Alias");
     try t.expectEqual(@backingInt(try q.typeOf(d)), moved.answer(d.index, .typeOf).?[0]);
     try t.expect(moved.answer(d.index, .signature) == null);
+}
+
+test "rust.items impl elision binds independent early regions across self and trait" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\trait A<T> {}
+        \\struct S<'a, T>(&'a T);
+        \\impl<T> A<&T> for &S<'_, T> {}
+        \\impl A<fn(&u8)> for u8 {}
+    );
+    var q = db.worker(a, 0);
+    const d = db.crates[0].first(.impl);
+    const g = try q.generics(d);
+    try t.expectEqual(4, g.count());
+    const header = try q.impl(d);
+    const self = q.types.get(header.self).ref;
+    const inner = q.types.items(q.types.get(self.ty).adt.args);
+    const arg = q.types.items(header.trait.?.args)[1].term();
+    try t.expectEqual(0, q.types.get(self.region).re_param.index);
+    try t.expectEqual(1, q.types.get(inner[0].term()).re_param.index);
+    try t.expectEqual(2, q.types.get(q.types.get(arg).ref.region).re_param.index);
+    try t.expectEqual(3, q.types.get(inner[1].term()).param.index);
+    for (db.definitions) |other| {
+        if (q.kind(other) == .impl and other != d) try t.expectEqual(0, (try q.generics(other)).count());
+    }
+}
+
+test "rust.items inline constants keep their syntactic expectation after expansion" {
+    const front = @import("../names/crate.zig");
+    const Input = struct {
+        fn read(_: std.mem.Allocator, _: []const u8) ![]const u8 {
+            return
+            \\macro_rules! check { () => { 1 } }
+            \\struct Wrapper<const N:usize>([u8; N]);
+            \\fn custom<T,const B:bool>() {}
+            \\fn f() {
+            \\    const { check!(); };
+            \\    if const { true } {}
+            \\    let _ = [0; const { 2 }];
+            \\    let _ = const { 3 };
+            \\custom::<_,{true}>();
+            \\    let _ = const { 3 as u32 };
+            \\    let _ = const { Wrapper([1, 2, 3]) };
+            \\}
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(front.Symbols);
+    try symbols.init(a);
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    const cr = try front.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .file = "lib.rs", .name = "input", .read = Input.read, .edition = .rust2021 });
+    try t.expectEqual(0, cr.faults().len);
+    var db = try items.Database(front.Crate).init(a, symbols, global, &.{&cr}, &.{cr.rows.len}, 1);
+    var q = db.worker(a, 0);
+    const expected = [_]?ty.Term{ .unit, .bool, .usize, null, .bool, .prim(.u32) };
+    var count: usize = 0;
+    for (db.definitions) |d| {
+        if (q.kind(d) != .anon_const or q.kind(q.row(d).parent) != .fn_) continue;
+        if (count == expected.len) {
+            const result = q.types.get(try q.typeOf(d)).adt;
+            const n = q.types.items(result.args)[0].term();
+            try t.expectEqual(3, q.types.get(n).ct_int.w0);
+        } else if (expected[count]) |term| try t.expectEqual(term, try q.typeOf(d)) else try t.expectError(error.Reported, q.typeOf(d));
+        count += 1;
+    }
+    try t.expectEqual(expected.len + 1, count);
 }

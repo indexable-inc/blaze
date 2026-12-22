@@ -72,6 +72,9 @@ pub const Crate = struct {
     pub fn traitsInScope(c: *const Crate, _: Place) []const Def {
         return c.traits.items;
     }
+    pub fn output(_: *const Crate, _: Place) ?Place {
+        return null;
+    }
     pub fn expansion(_: *const Crate, _: Place) ?ids.Buffer {
         return null;
     }

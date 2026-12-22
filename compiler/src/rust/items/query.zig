@@ -126,6 +126,7 @@ pub const Impl = struct {
 pub const SelfKey = union(enum) {
     any,
     prim: ty.Prim,
+    arbitrary_int: struct { signed: bool, bits: u7 },
     def: Def,
     ref: ty.Mutability,
     ptr: ty.Mutability,
