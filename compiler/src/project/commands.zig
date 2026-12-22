@@ -177,6 +177,8 @@ pub const BuildOptions = struct {
     tests: bool = false,
     /// See `scripts.Command`.
     stored_macros: bool = false,
+    /// Builds each program whose crates are clean also when another has an error, for a score. The status stays.
+    each: bool = false,
 
     /// Null when the words do not fit.
     pub fn parse(args: []const S) ?BuildOptions {
@@ -260,6 +262,15 @@ pub fn runTests(io: Io, given: BuildOptions, args: []const S, w: *Io.Writer) !u8
     defer if (made.library) |l| keep(l, w);
     if (made.status != 0) return made.status;
     var status: u8 = 0;
+    if (made.plan) |plan| for (plan.units, 0..) |u, i| if (u.harness) {
+        const again = for (plan.units[0..i]) |x| {
+            if (x.harness and std.mem.eql(u8, x.package.dir, u.package.dir)) break true;
+        } else false;
+        if (!again) for (u.package.targets) |t| if (t.tests == .own) {
+            try w.print("not run: `{s}` has its own test harness\n", .{t.name});
+            status = 2;
+        };
+    };
     for (made.programs) |file| {
         try w.print("running {s}\n", .{file});
         try w.flush();
@@ -302,7 +313,8 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     };
     errdefer if (l.library) |x| keep(x, w);
     try report.write(a, w, l.dir, l.name, l.report);
-    if (l.report.status() != 0) return .{ .status = l.report.status(), .stopped = try report.places(a, l.report), .plan = l.package.plan, .library = l.library };
+    if (l.report.status() != 0 and !o.each) return .{ .status = l.report.status(), .stopped = try report.places(a, l.report), .plan = l.package.plan, .library = l.library };
+    const clean = try cleanUnits(a, &l.package.plan, l.report.clean);
     var bins: std.ArrayList(usize) = .empty;
     for (l.package.plan.units, 0..) |u, i| {
         if (u.harness != o.tests or (u.target.kind != .bin and !o.tests)) continue;
@@ -319,9 +331,10 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     }
     var made: std.ArrayList(S) = .empty;
     var times = l.times;
-    var status: u8 = 0;
+    var status = l.report.status();
     var stopped: std.ArrayList(report.Where) = .empty;
     for (bins.items) |i| {
+        if (o.each and !clean[i]) continue;
         const own = l.package.plan.units[i].target;
         const name = if (o.tests) try testsOf(a, own) else own.name;
         const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped) orelse {
@@ -345,9 +358,25 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .plan = l.package.plan, .times = times, .library = l.library };
 }
 
+/// By unit: whether it and all that it is built from are among the `clean` crates.
+fn cleanUnits(a: A, plan: *const session.Plan, clean: []const bool) ![]const bool {
+    const out = try a.alloc(bool, plan.units.len);
+    var n: usize = 0;
+    for (out, plan.units, plan.built) |*to, u, built| {
+        to.* = built == null or clean[n];
+        n += @intFromBool(built != null);
+        for (u.dependencies) |dep| to.* = to.* and out[dep.unit];
+    }
+    return out;
+}
+
 /// The name of the program that runs the tests of `t`.
 pub fn testsOf(a: A, t: @FieldType(project.Unit, "target")) !S {
-    return std.fmt.allocPrint(a, "{s}{s}-tests", .{ t.name, if (t.kind == .bin) "-bin" else "" });
+    return std.fmt.allocPrint(a, "{s}{s}-tests", .{ t.name, switch (t.kind) {
+        .bin => "-bin",
+        .@"test" => "-test",
+        .lib, .proc_macro, .build => "",
+    } });
 }
 
 /// Its store keeps the machine code of functions from one build to the next.

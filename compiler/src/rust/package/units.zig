@@ -67,7 +67,7 @@ pub fn emit(a: A, nodes: []const m.Node, opts: m.Options) ![]const Unit {
                     if (current.lib != null) return error.MultipleLibraries;
                     current.lib = try plan.add(n, t, current.script, null, false);
                 },
-                .bin, .build => {},
+                .bin, .build, .@"test" => {},
             };
             if (current.lib == null and !n.root) return error.MissingLibraryTarget;
             current.mark = .done;
@@ -80,8 +80,8 @@ pub fn emit(a: A, nodes: []const m.Node, opts: m.Options) ![]const Unit {
         targets: for (n.pkg.targets) |t| {
             switch (t.kind) {
                 .build => continue,
-                .lib, .proc_macro => if (!opts.testing) continue,
-                .bin => if (t.required.len != 0) {
+                .lib, .proc_macro => if (!opts.testing or t.tests != .harness) continue,
+                .bin, .@"test" => if (opts.testing and t.tests != .harness) continue else if (t.required.len != 0) {
                     if (active.count() == 0) {
                         for (n.features) |feature| try active.put(a, feature, {});
                     }
@@ -91,7 +91,7 @@ pub fn emit(a: A, nodes: []const m.Node, opts: m.Options) ![]const Unit {
                     }
                 },
             }
-            _ = try plan.add(n, t, s.script, if (t.kind == .bin) s.lib else null, opts.testing);
+            _ = try plan.add(n, t, s.script, if (t.kind == .bin or t.kind == .@"test") s.lib else null, opts.testing);
         }
     }
     return plan.units.items;

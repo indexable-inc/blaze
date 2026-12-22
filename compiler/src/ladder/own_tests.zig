@@ -1,6 +1,7 @@
 //! The crates' own tests, as proof that compiled code is right. Our compiler and rustc build the same units of one plan
 //! with the library's `test` crate as harness, both programs run confined, and every test that rustc's program passes
-//! has to pass in ours. Only tests in `src` count: a package's `tests/` is no target of the plan yet.
+//! has to pass in ours. A file of `tests/` is a program of its own, so an error of ours in one costs that one only.
+//! What runs is what cargo runs without options, so a target with `test = false` is left out, and so are doc tests.
 //! A crate whose dev-dependencies are not in the corpus is named and not judged. Nothing is fetched.
 const std = @import("std");
 const commands = @import("../project/commands.zig");
@@ -176,7 +177,7 @@ const Judge = struct {
         const app = try join(a, &.{ top, "app" });
         try fresh(a, io, root.dir, app);
         var cache = try project.registry(a, io);
-        const missing = try graph.missingSources(a, &cache, app, .{ .host = commands.checked.triple(), .target = commands.checked.triple(), .testing = true }) catch |err| {
+        const missing = graph.missingSources(a, &cache, app, .{ .host = commands.checked.triple(), .target = commands.checked.triple(), .testing = true }) catch |err| {
             if (err != error.MissingIndex) return err;
             return fault(keep, root, .blocked, .{ .reason = try std.fmt.allocPrint(a, "no index of {s}", .{cache.last_missing orelse return err}) });
         };
@@ -189,7 +190,7 @@ const Judge = struct {
             commands.keep(j.lib, &out.writer);
             j.lib.leave();
         }
-        const made = try commands.make(a, io, try commands.userHome(), j.lib, .{ .dir = app, .tests = true, .stored_macros = true }, j.pool, &out.writer);
+        const made = try commands.make(a, io, try commands.userHome(), j.lib, .{ .dir = app, .tests = true, .stored_macros = true, .each = true }, j.pool, &out.writer);
         // rustc builds all units, so it reads the outputs of all.
         if (made.plan) |plan| for (plan.units, 0..) |u, i| if (plan.missingOutput(i)) {
             try fault(keep, root, .blocked, .{ .reason = try std.fmt.allocPrint(a, "no output of the build script of {s}", .{u.package.name}) });
@@ -242,7 +243,11 @@ const Judge = struct {
                 try fresh(a, io, root.dir, app);
                 break :ours try outcomes(a, io, app, program, &env);
             } else |err| if (err == error.FileNotFound) null else return err;
-            try compare(keep, root, try std.fmt.allocPrint(a, "{s}{s}", .{ if (u.target.kind == .bin) "bin " else "", u.crate_name }), &expected, if (ours) |*x| x else null, &unbuilt, &aside);
+            try compare(keep, root, try std.fmt.allocPrint(a, "{s}{s}", .{ switch (u.target.kind) {
+                .bin => "bin ",
+                .@"test" => "test ",
+                .lib, .proc_macro, .build => "",
+            }, u.crate_name }), &expected, if (ours) |*x| x else null, &unbuilt, &aside);
         };
         if (aside != 0) try j.w.print("{s}: {d} tests end rustc's program by a crash or a limit, and are not compared\n", .{ name, aside });
         root.inputs = inputs.final() | 1;

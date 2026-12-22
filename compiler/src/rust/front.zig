@@ -39,7 +39,7 @@ pub fn mainUnits(a: A, units: []const graph.Unit, dir: []const u8) ![]const usiz
     for (units, 0..) |u, i| if (!u.harness and std.mem.eql(u8, u.package.dir, dir)) switch (u.target.kind) {
         .lib, .proc_macro => return a.dupe(usize, &.{i}),
         .bin => try programs.append(a, i),
-        .build => {},
+        .build, .@"test" => {},
     };
     if (programs.items.len == 0) return error.NoTargets;
     return programs.items;
