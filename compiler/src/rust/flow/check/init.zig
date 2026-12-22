@@ -7,6 +7,8 @@ const ty = @import("../../types/ty.zig");
 const Key = @import("../paths.zig").Key;
 const Origin = @import("../../body/hir.zig").Origin;
 const Fault = @import("../fault.zig").Fault;
+const Order = @import("../order.zig").Order;
+const Work = @import("../order.zig").Work;
 
 const Word = struct {
     unavailable: u64 = 0,
@@ -21,8 +23,6 @@ const Word = struct {
         return old.unavailable != self.unavailable or old.moved != self.moved or old.assigned != self.assigned;
     }
 };
-
-const Status = enum { unseen, queued, visited };
 
 // Field ids follow local ids. Only paths that can move need a bit.
 // The active sibling lists are scratch for one transfer, so restoring a
@@ -98,11 +98,10 @@ const Analysis = struct {
     state: []Word,
     /// The obligation words before a switch narrows them for one edge.
     saved: []Word,
-    status: []Status,
-    queue: []g.Block,
-    head: usize = 0,
-    tail: usize = 0,
-    count: usize = 0,
+    order: Order,
+    /// By position.
+    seen: []bool,
+    work: Work,
     origin: Origin,
     fault: ?Fault = null,
     reporting: bool = false,
@@ -122,17 +121,14 @@ const Analysis = struct {
     }
     fn flow(self: *Analysis, target: g.Block, len: usize) void {
         if (self.reporting) return;
-        const status = &self.status[@backingInt(target)];
-        var changed = status.* == .unseen;
+        const at = self.order.at[@backingInt(target)];
+        var changed = !self.seen[at];
         for (self.input(target)[0..len], self.state[0..len]) |*dest, src| {
             if (dest.join(src)) changed = true;
         }
-        if (!changed or status.* == .queued) return;
-        status.* = .queued;
-        self.queue[self.tail] = target;
-        self.tail += 1;
-        if (self.tail == self.queue.len) self.tail = 0;
-        self.count += 1;
+        if (!changed) return;
+        self.seen[at] = true;
+        self.work.put(at);
     }
 
     fn unwind(self: *Analysis, action: g.Unwind) void {
@@ -486,16 +482,18 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
     const inputs = try a.alloc(Word, std.math.mul(usize, n, width) catch return error.OutOfMemory);
     defer a.free(inputs);
     @memset(inputs, .{});
-    const status = try a.alloc(Status, n);
-    defer a.free(status);
-    @memset(status, .unseen);
+    const order: Order = try .init(a, b);
+    defer order.deinit(a);
+    const seen = try a.alloc(bool, order.blocks.len);
+    defer a.free(seen);
+    @memset(seen, false);
+    const work: Work = try .init(a, order.blocks.len, .forward);
+    defer work.deinit(a);
     const state = try a.alloc(Word, width);
     defer a.free(state);
     const saved = try a.alloc(Word, plan.width());
     defer a.free(saved);
     @memset(state, .{ .unavailable = ~@as(u64, 0) });
-    const queue = try a.alloc(g.Block, n);
-    defer a.free(queue);
     var analysis: Analysis = .{
         .plan = plan,
         .ts = ts,
@@ -504,8 +502,9 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
         .inputs = inputs,
         .state = state,
         .saved = saved,
-        .queue = queue,
-        .status = status,
+        .order = order,
+        .seen = seen,
+        .work = work,
         .origin = b.blocks[0].origin,
     };
 
@@ -515,21 +514,14 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
         if (!plan.consumes) plan.arrive(state, l);
     }
     analysis.edge(.entry);
-    while (analysis.count != 0) {
-        const id = queue[analysis.head];
-        analysis.head += 1;
-        if (analysis.head == n) analysis.head = 0;
-        analysis.count -= 1;
-        status[@backingInt(id)] = .visited;
-        try analysis.transfer(id);
-    }
+    while (analysis.work.pop()) |at| try analysis.transfer(order.blocks[at]);
     // An additional predecessor can change E0381 to E0382. Only revisit
     // rejected bodies, in stable block order, after all loops converge.
     if (analysis.fault == null) return null;
     analysis.reporting = true;
     analysis.fault = null;
-    for (status, 0..) |s, i| {
-        if (s == .unseen) continue;
+    for (order.at, 0..) |at, i| {
+        if (at == @import("../order.zig").none or !seen[at]) continue;
         try analysis.transfer(@fromBackingInt(@as(u32, @intCast(i))));
         if (analysis.fault) |fault| return fault;
     }
