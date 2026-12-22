@@ -205,6 +205,11 @@ test "rust.types.solve each part of a goal waits for what the other parts decide
         .{ "fn f(){call(once(|n|n))}", .unsatisfied_bound },
         .{ "fn f<T:Tr>(x:<T::A as Id>::This) where <T::A as Id>::This:S{cp(x)}", null },
         .{ "fn f<T:Tr>(x:T::A) where T::A:Id<This=T::A>{cp(x)}", .unsatisfied_bound },
+        // sec1 names its sizes so, and elliptic-curve says there that arrays of them are Copy.
+        .{ "trait Ms:Id<This=Self::C>{type C;} fn f<T:Tr<A:Ms>>(x:<T::A as Ms>::C){cp(x)}", null },
+        .{ "trait Ms:Id{type C;} fn f<T:Tr<A:Ms>>(x:<T::A as Ms>::C){cp(x)}", .unsatisfied_bound },
+        .{ "trait Ar{type E;} trait Ms:Id<This=Self::C>{type C:Ar;} trait Cu{type F:Id<This:Ar<E:Cy>>;} fn f<T:Cu<F:Ms>>(x:<<T::F as Ms>::C as Ar>::E){cp(x)}", null },
+        .{ "trait Ub{type B;} fn f<T:Tr+Ub>(x:T::B) where T::A:Id<This=T::B>{cp(x)}", .unsatisfied_bound },
         .{ "fn f<T:?S>(){Ga::<T>::mk()}", null },
         .{ "fn f(x:&'static L<Z>)->&'static L<3>{x}", null },
         .{ "fn f(x:&'static L<Z>)->&'static L<4>{x}", .mismatched_types },
