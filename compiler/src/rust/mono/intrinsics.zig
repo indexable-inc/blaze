@@ -232,6 +232,8 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "simd_fsqrt", Rule{ .vector = .sqrt } },
     .{ "simd_fma", Rule{ .vector = .{ .fused = .exact } } },
     .{ "simd_relaxed_fma", Rule{ .vector = .{ .fused = .relaxed } } },
+    .{ "simd_funnel_shl", Rule{ .vector = .{ .funnel = .left } } },
+    .{ "simd_funnel_shr", Rule{ .vector = .{ .funnel = .right } } },
     .{ "simd_cast", Rule{ .vector = .cast } },
     .{ "simd_as", Rule{ .vector = .cast } },
     .{ "simd_shuffle", Rule{ .vector = .shuffle } },
