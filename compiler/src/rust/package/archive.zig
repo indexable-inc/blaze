@@ -64,6 +64,12 @@ fn unpack(a: A, io: Io, tmp: S, key: S, bytes: S) !void {
             .sym_link => return error.CrateLink,
             .file => {
                 const file = dir.createFile(io, path, .{ .exclusive = true }) catch |err| switch (err) {
+                    // On case-folding volumes tar extraction leaves the last spelling’s bytes.
+                    // The private staging tree contains only files and directories we created.
+                    error.PathAlreadyExists => blk: {
+                        std.debug.print("archive path collision {s}/{s}, replacing earlier entry\n", .{ key, path });
+                        break :blk try dir.createFile(io, path, .{});
+                    },
                     error.FileNotFound => blk: {
                         try dir.createDirPath(io, std.fs.path.dirname(path) orelse return err);
                         break :blk try dir.createFile(io, path, .{ .exclusive = true });
