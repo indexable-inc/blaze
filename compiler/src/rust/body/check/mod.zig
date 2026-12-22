@@ -140,6 +140,8 @@ pub fn Context(comptime Q: type) type {
         hidden: std.ArrayList(t.Opaque) = .empty,
         lambda: @import("closure.zig").State = .{},
         depth: u32 = 0,
+        /// Some pattern met an error union, so a match has members to narrow.
+        union_patterns: bool = false,
 
         pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) error{Reported} {
             c.failure = .{ .origin = c.b.expr_origins[@backingInt(e)], .code = code, .a = left, .b = right };
@@ -388,8 +390,10 @@ pub fn Context(comptime Q: type) type {
                     const v = try c.expr(x.value, null);
                     var target: T = expected orelse .never;
                     const arms = c.b.list(x.arms);
+                    var covered: @import("../../ext/types/unions.zig").Covered = .{};
                     for (arms) |arm| {
                         try pattern(c, arm.pat, v, .move);
+                        if (c.union_patterns) try covered.arm(c, arm);
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
                         const value = try c.expr(arm.body, expected);
                         if (expected == null) target = try ops.join(c, arm.body, target, value);

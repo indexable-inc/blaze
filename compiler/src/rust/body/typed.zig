@@ -66,7 +66,8 @@ pub const Typed = struct {
     adjusts: []const Adjust,
     resolution: []const Resolution,
     pat_ty: []const ty.Ty,
-    /// Implicit dereferences before the pattern, outermost first.
+    /// Implicit dereferences before the pattern, outermost first. An error union can come
+    /// last: the pattern then applies to the member, or smaller union, `pat_ty` names.
     pat_derefs: []const []const ty.Ty,
     pat_resolution: []const Resolution,
     /// For `bind` patterns.

@@ -12,7 +12,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Edition | `edition = "blaze-2026.11"` | done | [rust.ext_types edition](types/edition.zig) |
 | Error unions | `A \| B` | syntax, names, items, body | [rust.ext_types canonical sets and injection paths](types/unions.zig) |
 | Union widening | `f()?`, coercion | body, flow | [rust.ext_types canonical sets and injection paths](types/unions.zig) |
-| Member match and remainder | `match e { A { .. } => a, rest => b }` | pending | — |
+| Member match and remainder | `match e { A { .. } => a, rest => b }` | body | [rust.ext_types canonical sets and injection paths](types/unions.zig) |
 | Pattern types | `T is 1..=3` | syntax, names, items (ranges) | [rust.items range pattern endpoints and alternatives](../items/lower.zig) |
 | Variant refinement | `T is T::A` | pending | — |
 | Arbitrary integers | `u1` through `u128`, `5u3`, in every edition | names, items, body, layout; code refuses them | [rust.ext_types integer literals and shadowing](types/integers.zig) |
