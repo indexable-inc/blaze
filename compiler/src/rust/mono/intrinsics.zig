@@ -156,28 +156,11 @@ pub const Rewrite = struct {
     }
 
     fn typeOf(r: *Rewrite, op: g.Operand) !T {
-        const p = switch (op) {
-            .constant => |k| return k.ty,
-            .copy, .move => |p| p,
-        };
-        return r.placeType(p);
+        return g.operandType(r.ts, r.locals.items, r.projections.items, op);
     }
 
     fn placeType(r: *Rewrite, p: g.Place) !T {
-        var t = r.locals.items[@backingInt(p.local)].ty;
-        for (r.projections.items[p.path.start..][0..p.path.len]) |step| t = switch (step) {
-            .deref => switch (r.ts.get(t)) {
-                inline .ref, .ptr => |x| x.ty,
-                else => return error.InvalidDeref,
-            },
-            .field => |f| f.ty,
-            .index, .constant_index => switch (r.ts.get(t)) {
-                inline .array, .slice => |x| x.elem,
-                else => return error.InvalidIndexType,
-            },
-            .subslice, .downcast => t,
-        };
-        return t;
+        return g.placeType(r.ts, r.locals.items, r.projections.items, p);
     }
 
     fn extend(r: *Rewrite, p: g.Place, steps: []const g.Projection) !g.Place {

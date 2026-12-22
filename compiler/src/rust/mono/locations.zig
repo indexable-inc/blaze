@@ -21,7 +21,7 @@ pub const Locations = struct {
     /// Tells lowering what each block of a prepared body reports.
     pub fn body(self: *Locations, queue: anytype, b: *const rust.graph.Body, opts: rust.code.calls.Options) !void {
         for (b.blocks, 0..) |block, i| {
-            if (!rust.code.calls.needsLocation(queue.ts, b, opts, @fromBackingInt(@intCast(i)))) continue;
+            if (!try rust.code.calls.needsLocation(queue.ts, b, opts, @fromBackingInt(@intCast(i)))) continue;
             try self.at(queue, .{ .crate = b.owner.crate, .origin = block.origin });
         }
     }

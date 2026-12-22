@@ -352,10 +352,11 @@ pub const Queue = struct {
     }
 
     pub fn demand(self: *Queue, key: T, depth: u32) !void {
-        if (self.dispatch.vtables.methods.contains(key)) return;
         if (self.ids.contains(key)) return;
         if (depth > 1024) return error.InstanceDepth;
         const target = try self.dispatch.resolve(self, key);
+        // `resolve` registers an interface's methods when it first meets one of them.
+        if (self.dispatch.vtables.methods.contains(key)) return;
         if (target != key) {
             try self.demand(target, depth);
             if (self.ids.get(target)) |instance| try self.ids.put(self.a, key, instance);
@@ -379,7 +380,11 @@ pub const Queue = struct {
         if (signature.is_async) return error.GapAsyncBody;
         const sig = try self.represent(signature.sig, f.args);
         const abi = self.ts.get(sig).sig.abi;
-        if (abi != .empty and abi != self.c) return error.GapAbi;
+        if (abi != .empty and abi != self.c) {
+            if (!std.mem.eql(u8, q.text(abi), "llvm-intrinsic")) return error.GapAbi;
+            self.out.fault = try std.fmt.allocPrint(self.a, "GapVendorIntrinsic {s}", .{try adapters.linkName(self.a, q, f.def)});
+            return error.GapVendorIntrinsic;
+        }
         var c_sig = sig;
         const symbol = if (self.dispatch.symbol(f.def)) |name| blk: {
             var s = self.ts.get(sig).sig;
@@ -422,6 +427,18 @@ pub const Queue = struct {
     fn refused(self: *Queue, step: Step, err: anyerror) anyerror {
         if (self.out.step == null) self.out.step = step;
         return err;
+    }
+
+    /// rustc calls a function that stands for `F: FnOnce` through a shim, which reports where the library
+    /// declares `call_once`. A function held in a local without generics reports the call.
+    fn untracked(self: *Queue, generic: *const Checked, typed: *const rust.typed.Typed) !void {
+        if (self.program != null) return;
+        for (generic.h.exprs) |e| if (e == .call) {
+            const callee = @backingInt(e.call.callee);
+            const item = typed.expr_ty[callee];
+            if (self.ts.tag(generic.t.expr_ty[callee]) == .fn_def or self.ts.tag(item) != .fn_def) continue;
+            if (try adapters.tracked(self.q, self.ts.get(try self.dispatch.resolve(self, item)).fn_def.def)) return error.GapGenericCallerLocation;
+        };
     }
 
     pub fn graph(self: *Queue, d: Def, args: T) anyerror!Body {
@@ -471,12 +488,14 @@ pub const Queue = struct {
         if (checked.h.unrolled == 0) {
             var typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
             typed.args = args;
+            if (args != T.no_args) try self.untracked(checked, &typed);
             return flow.body(&checked.h, &typed, &children);
         }
         const base = (try q.generics(d)).count();
         const instance = try unrolling.arguments(self.scratch, self.ts, args, base, checked.h.unrolled);
         var typed = try self.visit(checked.t, instance, 0, null);
         typed.args = instance;
+        if (args != T.no_args) try self.untracked(checked, &typed);
         const all = try unrolling.unroll(self, self.scratch, &checked.h, &typed, base, std.math.maxInt(u32));
         return flow.body(&all.h, &all.t, &children) catch |err| {
             if (err != error.FlowFault) return err;
@@ -541,10 +560,7 @@ pub const Queue = struct {
             if (stmt != .assign) continue;
             const r = stmt.assign.value;
             if (r == .cast and r.cast.kind == .reify_fn and self.program == null) {
-                const item = switch (r.cast.value) {
-                    .constant => |k| k.ty,
-                    .copy, .move => |p| if (p.path.len == 0) g.locals[@backingInt(p.local)].ty else return error.GapFunctionItem,
-                };
+                const item = try rust.graph.operandType(self.ts, g.locals, g.projections, r.cast.value);
                 try self.addressed(item, depth + 1);
             }
             if (r != .cast or r.cast.kind != .unsize) continue;
@@ -782,10 +798,23 @@ fn retain(a: A, f: *ssa.Function) !void {
 pub const Step = enum { items, bodies, flow, code };
 
 pub const Coverage = struct {
+    root: rust.ids.Crate,
     done: usize = 0,
+    /// Functions of `root` itself that wrap a vendor intrinsic. A library offers thousands of them, so
+    /// one fails only the crate that reaches it from outside.
+    offered: usize = 0,
     failures: std.EnumArray(Step, std.StringArrayHashMapUnmanaged(struct { count: usize, example: Def })) = .initFill(.empty),
     fn failed(c: *Coverage, q: *Queue, prior: usize, d: Def, err: anyerror) !void {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.GapVendorIntrinsic) {
+            // One cause, whatever the intrinsic.
+            q.out.fault = null;
+            if (d.owner() == c.root) {
+                c.offered += 1;
+                q.out.step = null;
+                return;
+            }
+        }
         const query = q.out.fault == null and q.q.faults.items.len > prior;
         const reason = q.out.fault orelse if (query) q.q.faults.items[prior].reason else @errorName(err);
         const step = q.out.step orelse if (query) Step.items else .code;
