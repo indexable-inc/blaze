@@ -25,6 +25,8 @@ pub fn Auto(comptime Q: type) type {
         known: *IdMap(T, bool),
         /// Goals left. Bounds the walk through types that grow.
         budget: *u32,
+        /// Look below a type without lifetimes too: an impl there can still name one that has to be checked.
+        thorough: bool = false,
 
         /// Whether `t`, an erased type, has the trait whatever its lifetimes are. The solver proved it for some.
         pub fn holds(s: S, tr: Def, t: T, depth: usize) anyerror!bool {
@@ -55,7 +57,7 @@ pub fn Auto(comptime Q: type) type {
             var vague: Vague = .{ .ts = s.ts };
             _ = try vague.visit(given);
             // Every lifetime is `'static` or one that a type binds: nothing could change.
-            if (!vague.found and !flags.has_param and !flags.has_alias) return true;
+            if (!s.thorough and !vague.found and !flags.has_param and !flags.has_alias) return true;
             const list = try fold.erase(s.ts, given);
             const goal = try fold.erase(s.ts, written);
             const t = s.ts.items(list)[0].term();
@@ -75,7 +77,11 @@ pub fn Auto(comptime Q: type) type {
                 .alias => |v| return s.alias(tr, t, v, depth),
                 else => {},
             };
-            switch (try s.chosen(tr, list, depth)) {
+            // An impl is written for what an item stands for: `impl Send for P<&'static u8>` and `P<X::T>`.
+            var plain: Plain = .{ .s = s, .depth = depth };
+            const plain_list = if (auto) try plain.visit(list) else list;
+            if (plain.lost) return false;
+            switch (try s.chosen(tr, plain_list, depth)) {
                 .impl => return true,
                 .refused => return false,
                 .none => {},
@@ -292,6 +298,26 @@ pub fn Auto(comptime Q: type) type {
             }
             return try s.ts.list(args);
         }
+        const Plain = struct {
+            s: S,
+            depth: usize,
+            /// What some projection stands for depends on lifetimes.
+            lost: bool = false,
+            pub fn visit(w: *Plain, t: T) anyerror!T {
+                const ts = w.s.ts;
+                if (w.lost or !ts.flags(t).has_alias) return t;
+                const k = ts.get(t);
+                if (k != .alias or k.alias.kind != .projection) return fold.mapChildren(ts, t, w);
+                if (w.depth < 64) if (try w.s.value(k.alias, w.depth + 1)) |x| if (x != t) {
+                    // The item can stand for one of another type.
+                    w.depth += 1;
+                    defer w.depth -= 1;
+                    return w.visit(x);
+                };
+                w.lost = outlives.mentions(ts, t);
+                return t;
+            }
+        };
         const Valued = struct {
             q: Q,
             ts: ty.Types,

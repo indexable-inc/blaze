@@ -1511,7 +1511,7 @@ pub fn Constraints(comptime Q: type) type {
         }
 
         fn auto(s: *S) @import("auto.zig").Auto(Q) {
-            return .{ .a = s.a, .ts = s.ts, .q = s.q, .table = &s.table, .cache = s.cache, .env = s.erased_env, .known = &s.autos, .budget = &s.budget };
+            return .{ .a = s.a, .ts = s.ts, .q = s.q, .table = &s.table, .cache = s.cache, .env = s.erased_env, .known = &s.autos, .budget = &s.budget, .thorough = s.thorough };
         }
         /// An auto trait that rests on which lifetimes the type has: an impl whose header says that
         /// two of them are one, say. Every proof below that needs no lifetime ends at its own type.

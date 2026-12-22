@@ -2106,6 +2106,15 @@ test "rust.flow an object owes the bounds of the items that it lists" {
     });
 }
 
+test "rust.flow an auto trait holds by an impl for a type that an item lists" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f() {is::<L>()} trait Any{} auto trait Sy{} trait K{type T:?S;} struct L(Au<L>); struct P<T:?S>(*const T); struct Au<X:K>(P<X::T>); impl K for L{type T=dyn Any;} impl Sy for P<dyn Any>{} fn is<T:Sy>(){}", 0 },
+        .{ "fn f() {is::<&mut L>()} trait Any{} auto trait Sy{} trait K{type T:?S;} struct L(Au<L>); struct P<T:?S>(*const T); struct Au<X:K>(P<X::T>); impl K for L{type T=dyn Any;} impl Sy for P<dyn Any>{} fn is<T:Sy>(){}", 0 },
+        .{ "fn f() {is::<L>()} trait Any{} auto trait Sy{} trait K{type T:?S;} struct L(Au<L>); struct P<T:?S>(*const T); struct Au<X:K>(P<X::T>); impl K for L{type T=<u8 as K>::T;} impl K for u8{type T=dyn Any;} impl Sy for P<dyn Any>{} fn is<T:Sy>(){}", 0 },
+        .{ "fn f<'a>(x:&'a u8) {is(L(x,Au(P(&raw const x))))} auto trait Sy{} trait K{type T;} struct L<'a>(&'a u8,Au<L<'a>>); struct P<T>(*const T); struct Au<X:K>(P<X::T>); impl<'a> K for L<'a>{type T=&'a u8;} impl Sy for P<&'static u8>{} fn is<T:Sy>(_:T){}", 1 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
