@@ -51,7 +51,7 @@ pub const Macros = struct {
     ids: []const ?Digest,
 
     pub fn stored(a: A, store: images.Store, records: Dir, keys: []const ?Digest) !Macros {
-        return .{ .io = store.io, .home = store.home, .worker = try store.tool(a, "worker"), .library = try store.tool(a, "macros"), .tools = store.tools, .records = records, .program = ofStore, .ids = keys };
+        return .{ .io = store.io, .home = store.home, .worker = try store.tool(a, "worker"), .library = try store.tool(a, "macros"), .tools = try store.expanding(a), .records = records, .program = ofStore, .ids = keys };
     }
 
     fn ofStore(m: *const Macros, a: A, id: Digest) anyerror!S {

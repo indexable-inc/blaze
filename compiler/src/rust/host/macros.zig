@@ -73,6 +73,9 @@ fn selfMade(c: *const names.Crate, buffer: ids.Buffer) bool {
     };
 }
 
+/// Raise it when `source` writes another program for the same crate.
+pub const version = "macro-program-v1";
+
 pub const Registered = struct { def: ids.Def, kind: Kind };
 
 /// In the order that numbers them in the program, however much of the crate resolved.

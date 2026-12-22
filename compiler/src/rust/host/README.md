@@ -96,6 +96,11 @@ Each distinct script compiles once, two at a time, first what most crates wait f
 dependencies need other outputs waits for a later wave. Scripts that cannot see their own package
 share one package identity, so the older compiler does not prove the library again (30 s) for each.
 Rerun after the compiler changes: probe answers belong to one compiler digest.
+Checkouts share the store. A run writes beside what is there and moves readers to its outputs by
+replacing one file, `ready-<scheme>`, never to fewer outputs than they had. The scheme is computed from
+the keys this source makes, so a checkout with other keys has its own file.
+Host units see `panic="unwind"` whatever the target has, so a target's cfg reruns scripts without
+compiling them.
 A library whose own script ran is compiled with the flags, variables and files that script gave. One
 whose script linked something is refused.
 The older compiler never gets a macro crate, because it would load some into its own process. Each

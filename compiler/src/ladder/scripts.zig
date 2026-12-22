@@ -137,8 +137,10 @@ const Live = struct {
             }
         };
         l.wanted.sort(Order{ .values = l.wanted.values() });
-        var crew: Crew = .{ .io = l.io, .builder = &l.builder, .ids = l.wanted.keys(), .work = l.wanted.values() };
+        var crew: Crew = .{ .io = l.io, .builder = &l.builder, .ids = l.wanted.keys(), .work = l.wanted.values(), .w = l.w };
         const start = now();
+        try l.w.print("compiling {d} programs, {d} at a time\n", .{ crew.ids.len, @min(width, crew.ids.len) });
+        try l.w.flush();
         var group: Io.Group = .init;
         for (0..@min(width, crew.ids.len)) |_| group.async(l.io, Crew.run, .{&crew});
         try group.await(l.io);
@@ -150,9 +152,21 @@ const Live = struct {
             try l.refuse(id, .{ .script = work.script, .err = error.BuildScriptDoesNotCompile, .detail = detail });
         }
         l.compiled += crew.ids.len;
-        try l.w.print("compiled {d} scripts in {d:.1} s, {d:.1} s one after another\n", .{ crew.ids.len, @as(f64, @floatFromInt(now() - start)) / 1e9, @as(f64, @floatFromInt(ns)) / 1e9 });
+        try l.w.print("compiled {d} programs in {d:.1} s, {d:.1} s one after another\n", .{ crew.ids.len, @as(f64, @floatFromInt(now() - start)) / 1e9, @as(f64, @floatFromInt(ns)) / 1e9 });
         try l.w.flush();
         l.wanted.clearRetainingCapacity();
+    }
+
+    /// Readers move to these outputs. They stay with a store that has more until this run is over.
+    fn commit(l: *Live, over: bool) !void {
+        var store = l.builder.store;
+        store.count = l.ran.count();
+        const before = try host.images.Store.open(l.keep, l.io, store.home);
+        if (before) |b| if (b.count > store.count) {
+            if (over) try l.w.print("readers keep the {d} outputs of tools {s}: this run has {d}. Run it with the roots of the larger run (--all).\n", .{ b.count, b.tools[0..8], store.count });
+            return;
+        };
+        try store.commit(l.keep);
     }
 
     fn refuse(l: *Live, id: [32]u8, refusal: Refusal) !void {
@@ -179,6 +193,8 @@ const Crew = struct {
     builder: *const host.images.Builder,
     ids: []const [32]u8,
     work: []Wanted,
+    w: *Io.Writer,
+    done: usize = 0,
     next: std.atomic.Value(usize) = .init(0),
     lock: Io.Mutex = .init,
     arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
@@ -205,6 +221,9 @@ const Crew = struct {
 
     fn keep(c: *Crew, i: usize, answer: anyerror!?S) !void {
         if (try answer) |text| c.work[i].detail = try c.arena.allocator().dupe(u8, text);
+        c.done += 1;
+        try c.w.print("  {d}/{d} {s} in {d:.1} s{s}\n", .{ c.done, c.ids.len, c.work[i].script, @as(f64, @floatFromInt(c.work[i].ns)) / 1e9, if (c.work[i].detail == null) "" else ": does not compile" });
+        try c.w.flush();
     }
 };
 
@@ -217,7 +236,15 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8
     const dir = try Io.Dir.cwd().realPathFileAlloc(io, home, keep);
     const store_dir = try path.join(keep, &.{ dir, "host" });
     try Io.Dir.cwd().createDirPath(io, store_dir);
-    const guard = try Io.Dir.cwd().createFile(io, try path.join(keep, &.{ store_dir, "lock" }), .{ .truncate = false, .lock = .exclusive });
+    const lock = try path.join(keep, &.{ store_dir, "lock" });
+    const guard = Io.Dir.cwd().createFile(io, lock, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.WouldBlock => blk: {
+            try w.writeAll("waiting for another --scripts run\n");
+            try w.flush();
+            break :blk try Io.Dir.cwd().createFile(io, lock, .{ .truncate = false, .lock = .exclusive });
+        },
+        else => return err,
+    };
     defer guard.close(io);
     const user = std.mem.span(@import("../store/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
     const bin = try std.process.executableDirPathAlloc(io, keep);
@@ -271,6 +298,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8
             left += 1;
         }
         waiting.items.len = left;
+        try live.commit(left == 0);
         if (left != 0) try live.compile();
     }
     try w.print("build scripts: {d} have outputs, {d} refused; {d} compiled and {d} started now; {d} of {d} roots not planned\n", .{ live.ran.count(), live.refusals.count(), live.compiled, cache.executions, failed, packages.items.len });

@@ -24,7 +24,7 @@ pub const Replay = struct {
 
     pub fn outputs(self: *Replay, a: A, plan: *session.Session.Plan, from: enum { library, corpus }) !void {
         var store = self.store;
-        if (from == .corpus) store.library = try store.published(a);
+        if (from == .corpus) store.library = store.published;
         const Supply = struct {
             a: A,
             store: host.images.Store,

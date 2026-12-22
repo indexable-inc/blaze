@@ -78,6 +78,8 @@ pub const Image = struct {
 };
 
 const Transcript = @import("records.zig").Transcript;
+/// Raise it when `Cache.inputs` or `Store.image` puts other parts into a key.
+pub const version = "script-v1";
 const Record = struct { result: host.Output, generated: Digest };
 pub const Cache = struct {
     arena: A,
@@ -93,8 +95,8 @@ pub const Cache = struct {
     immutable: bool = false,
     hashes: std.StringHashMapUnmanaged(Digest) = .empty,
 
-    /// What expands the macro crates of a script, as part of their identity.
-    tools: S = "",
+    /// Names what expands the macros that a script calls.
+    macros: S = "",
 
     pub fn hashed(self: *Cache, a: A, path: S, kind: enum { file, tree }) !Digest {
         if (self.immutable) if (self.hashes.get(path)) |digest| return digest;
@@ -153,7 +155,7 @@ pub const Cache = struct {
         self.runner.reads = image.reads;
         self.runner.program = image.program;
         var identity = Hash.init(.{});
-        add(&identity, "script-v1");
+        add(&identity, version);
         add(&identity, &image.module_id);
         add(&identity, &try self.inputs(a, image.library, image.source, out, env, if (image.runtime.native) |native| native.pin else null));
         const key = finish(&identity);

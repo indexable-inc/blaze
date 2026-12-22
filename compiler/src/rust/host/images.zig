@@ -1,12 +1,15 @@
 //! Compiled build scripts on disk, one directory per module id:
-//!   HOME/tools                    compiler digest and tool digest, in hex
+//!   HOME/ready-<scheme>           what a reader uses: compiler and tool digests, how many
+//!                                 scripts have outputs, library path and outputs digest
 //!   HOME/tools-<tools>/{worker,rustc,macros}
-//!   HOME/library                  pinned library path and outputs digest
 //!   HOME/library-<outputs>/<unit> stdout of each library script
 //!   HOME/<module id>/program
 //!   HOME/<module id>/out-<tools and script environment>/
 //!   HOME/records/<transcript key>
 //! A reader never compiles or runs anything. Only the holder of HOME/lock writes.
+//! Checkouts share HOME. `ready` changes only once the outputs it names exist, and
+//! a checkout that makes other keys has another scheme, so neither takes the
+//! outputs away from the other.
 const std = @import("std");
 const host = @import("mod.zig");
 const cache = @import("cache.zig");
@@ -39,30 +42,42 @@ pub const Store = struct {
     /// Set for scripts outside the library. A library script runs before the
     /// library can be checked, so its compile probes have no answer.
     library: ?Library = null,
+    /// The library that scripts outside it may probe.
+    published: ?Library = null,
+    /// How many scripts have outputs.
+    count: usize = 0,
 
-    /// Null when nothing was ever built under this home.
+    /// Null when no run of this scheme finished yet.
     pub fn open(a: A, io: std.Io, home: S) !?Store {
-        const raw = Dir.cwd().readFileAlloc(io, try join(a, &.{ home, "tools" }), a, .limited(256)) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
-        if (raw.len != 130 or raw[64] != '\n' or raw[129] != '\n') return error.CorruptHostStore;
-        var compiler: Digest = undefined;
-        _ = std.fmt.hexToBytes(&compiler, raw[0..64]) catch return error.CorruptHostStore;
-        return .{ .io = io, .home = try Dir.cwd().realPathFileAlloc(io, home, a), .compiler = compiler, .tools = raw[65..129] };
-    }
-
-    /// The library that scripts outside it may probe, once published.
-    pub fn published(self: Store, a: A) !?Library {
-        const raw = Dir.cwd().readFileAlloc(self.io, try join(a, &.{ self.home, "library" }), a, .limited(8192)) catch |err| switch (err) {
+        const raw = Dir.cwd().readFileAlloc(io, try join(a, &.{ home, try ready(a) }), a, .limited(8192)) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return err,
         };
         var lines = std.mem.splitScalar(u8, raw, '\n');
-        const root = lines.next() orelse return error.CorruptHostStore;
-        const digest = lines.next() orelse return error.CorruptHostStore;
-        if (digest.len != 64 or !std.fs.path.isAbsolute(root)) return error.CorruptHostStore;
-        return .{ .root = root, .outputs = try join(a, &.{ self.home, try std.mem.concat(a, u8, &.{ "library-", digest }) }) };
+        var part: [5]S = undefined;
+        for (&part) |*line| line.* = lines.next() orelse return error.CorruptHostStore;
+        var compiler: Digest = undefined;
+        if (part[0].len != 64 or part[1].len != 64) return error.CorruptHostStore;
+        _ = std.fmt.hexToBytes(&compiler, part[0]) catch return error.CorruptHostStore;
+        var store = Store{ .io = io, .home = try Dir.cwd().realPathFileAlloc(io, home, a), .compiler = compiler, .tools = part[1] };
+        store.count = std.fmt.parseUnsigned(usize, part[2], 10) catch return error.CorruptHostStore;
+        if (part[3].len != 0) {
+            if (part[4].len != 64 or !std.fs.path.isAbsolute(part[3])) return error.CorruptHostStore;
+            store.published = .{ .root = part[3], .outputs = try store.recorded(a, part[4]) };
+        }
+        return store;
+    }
+
+    /// The outputs of the library's scripts, by the digest of what they printed.
+    fn recorded(self: Store, a: A, digest: S) !S {
+        return join(a, &.{ self.home, try std.mem.concat(a, u8, &.{ "library-", digest }) });
+    }
+
+    /// Lets readers use this store from now on. The caller holds HOME/lock.
+    pub fn commit(self: Store, a: A) !void {
+        const library = self.published orelse Library{ .root = "", .outputs = "" };
+        const text = try std.fmt.allocPrint(a, "{s}\n{s}\n{d}\n{s}\n{s}\n", .{ try hex(a, self.compiler), self.tools, self.count, library.root, if (self.published == null) "" else library.outputs[library.outputs.len - 64 ..] });
+        try replace(self.io, try join(a, &.{ self.home, try ready(a) }), text);
     }
 
     pub fn tool(self: Store, a: A, name: S) !S {
@@ -77,13 +92,21 @@ pub const Store = struct {
         return join(a, &.{ self.home, try hex(a, id), "work" });
     }
 
+    /// Names the two files that run a macro. The compiler probe is not one of them.
+    pub fn expanding(self: Store, a: A) !S {
+        var h = std.crypto.hash.Blake3.init(.{});
+        for ([_]S{ "worker", "macros" }) |name| cache.add(&h, &try cache.fileHash(self.io, Dir.cwd(), try self.tool(a, name)));
+        return hex(a, cache.finish(&h));
+    }
+
     /// Opens a cache over the records. Closing `store` is the caller's.
     pub fn cached(self: Store, a: A, replay: bool) !cache.Cache {
         var h = std.crypto.hash.Blake3.init(.{});
-        for ([_]S{ self.tools, @embedFile("macros.zig") }) |part| cache.add(&h, part);
+        cache.add(&h, try self.expanding(a));
+        cache.add(&h, @embedFile("macros.zig"));
         return .{
             .arena = a,
-            .tools = try hex(a, cache.finish(&h)),
+            .macros = try hex(a, cache.finish(&h)),
             .runner = .{ .io = self.io, .worker = try self.tool(a, "worker") },
             .store = try Dir.cwd().openDir(self.io, try join(a, &.{ self.home, "records" }), .{}),
             .replay = replay,
@@ -144,9 +167,33 @@ fn closure(a: A, units: []const Unit, index: usize) ![]const bool {
     return used;
 }
 
+/// Two checkouts that make the same keys for the same input have the same file.
+/// It is named by the key and the environment of a made-up script, so a change
+/// to the target's cfg, to an identity or to a variable shows without a version
+/// that someone has to raise.
+fn ready(a: A) !S {
+    const m = @import("../package/model.zig");
+    const targets = [_]m.Target{ .{ .kind = .build, .name = "build", .path = "build.rs" }, .{ .kind = .lib, .name = "lib", .path = "lib.rs" } };
+    const nodes = [_]m.Node{.{ .pkg = .{ .name = "a", .version = "1.0.0", .dir = "a", .links = "a", .targets = &targets }, .root = true, .host = false, .features = &.{"b"}, .edges = &.{} }};
+    var h = std.crypto.hash.Blake3.init(.{});
+    for ([_]S{ cache.version, @import("records.zig").version, &macroProgram(@splat(0)) }) |part| cache.add(&h, part);
+    const absolute = if (@import("builtin").os.tag == .windows) "C:\\a" else "/a";
+    for (try @import("../package/units.zig").emit(a, &nodes, .{})) |unit| {
+        if (unit.target.kind != .build) continue;
+        cache.add(&h, &try host.modules.module(unit, .{ .sources = @splat(0), .compiler = @splat(0) }, &.{}));
+        const env = try @import("environment.zig").ofScript(a, unit, .{ .out_dir = absolute, .cargo = absolute, .rustc_probe = absolute, .rustdoc = absolute, .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} }, &.{});
+        for (env) |v| {
+            cache.add(&h, v.name);
+            cache.add(&h, v.value);
+        }
+    }
+    return std.mem.concat(a, u8, &.{ "ready-", (try hex(a, cache.finish(&h)))[0..16] });
+}
+
 /// The id of the program that runs the macros of one crate.
 pub fn macroProgram(id: Digest) Digest {
     var h = std.crypto.hash.Blake3.init(.{});
+    cache.add(&h, macros.version);
     cache.add(&h, macros.program);
     cache.add(&h, &id);
     return cache.finish(&h);
@@ -162,7 +209,7 @@ pub const Builder = struct {
     blaze: S,
     diagnostic: S = "",
 
-    /// Publishes the compiler and tool digests. The caller holds HOME/lock.
+    /// Puts the tools beside earlier ones. `Store.commit` makes readers use them. The caller holds HOME/lock.
     pub fn install(a: A, io: std.Io, home: S, blaze: S, worker: S, rustc: S, library: S) !Builder {
         const cwd = Dir.cwd();
         const compiler = try cwd.realPathFileAlloc(io, blaze, a);
@@ -174,8 +221,6 @@ pub const Builder = struct {
         for ([_]S{ worker, rustc, library }, [_]S{ "worker", "rustc", "macros" }) |from, name| {
             _ = try cwd.updateFile(io, from, cwd, try store.tool(a, name), .{});
         }
-        const text = try std.fmt.allocPrint(a, "{s}\n{s}\n", .{ try hex(a, store.compiler), tools });
-        try replace(io, try join(a, &.{ store.home, "tools" }), text);
         return .{ .store = store, .blaze = compiler };
     }
 
@@ -184,9 +229,8 @@ pub const Builder = struct {
     pub fn publish(self: *Builder, a: A, root: S, units: []const Unit, needed: []const bool, outputs: []const ?host.Output) !void {
         const io = self.store.io;
         const cwd = Dir.cwd();
-        const marker = try join(a, &.{ self.store.home, "library" });
         self.store.library = null;
-        try cwd.deleteTree(io, marker);
+        self.store.published = null;
         const wanted = try cache.Cache.required(a, units, needed);
         var h = std.crypto.hash.Blake3.init(.{});
         for (units, wanted, outputs, 0..) |unit, want, output, i| {
@@ -201,15 +245,14 @@ pub const Builder = struct {
             cache.add(&h, o.stdout);
         }
         const digest = try hex(a, cache.finish(&h));
-        const text = try std.fmt.allocPrint(a, "{s}\n{s}\n", .{ try cwd.realPathFileAlloc(io, root, a), digest });
-        const dir = try join(a, &.{ self.store.home, try std.mem.concat(a, u8, &.{ "library-", digest }) });
+        const dir = try self.store.recorded(a, digest);
         try cwd.createDirPath(io, dir);
         for (units, wanted, outputs, 0..) |unit, want, output, i| {
             if (!want or unit.target.kind != .build) continue;
             try replace(io, try std.fmt.allocPrint(a, "{s}/{d}", .{ dir, i }), output.?.stdout);
         }
-        try replace(io, marker, text);
-        self.store.library = try self.store.published(a);
+        self.store.published = .{ .root = try cwd.realPathFileAlloc(io, root, a), .outputs = dir };
+        self.store.library = self.store.published;
     }
 
     /// The stored image with its output directory. Null when nothing compiled it yet.
@@ -664,5 +707,15 @@ test "rust.host image packages name every library and no macro crate" {
     units[0] = tool;
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/entry.rs", .data = "env!(\"CARGO_PKG_AUTHORS\")" });
     try t.expectError(error.UnsupportedScriptVariable, builder.materialize(a, &units, 1, work, &.{ null, null }, &.{}));
+    // A run that has not finished takes nothing from a reader.
     try t.expect(try Store.open(a, t.io, base) == null);
+    var done = store;
+    done.tools = &@as([64]u8, @splat('2'));
+    done.count = 3;
+    for ([_]?Library{ null, .{ .root = base, .outputs = try done.recorded(a, &@as([64]u8, @splat('3'))) } }) |library| {
+        done.published = library;
+        try done.commit(a);
+        const read = (try Store.open(a, t.io, base)).?;
+        try t.expectEqualDeep(done, read);
+    }
 }
