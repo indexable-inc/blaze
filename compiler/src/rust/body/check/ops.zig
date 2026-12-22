@@ -41,6 +41,14 @@ fn unsizes(c: anytype, e: E, a: T, b: T) !bool {
     return accepted;
 }
 
+fn reifyClosure(c: anytype, v: T) !T {
+    const k = c.ts.get(c.table.shallow(v));
+    if (k != .closure) return v;
+    const cl = try c.lambda.get(k.closure.def);
+    if (cl.captures.len != 0 or c.lambda.mentioned.contains(k.closure.def)) return v;
+    return c.ts.make(.{ .fn_ptr = .{ .regions = cl.signature.regions, .sig = cl.signature.sig } });
+}
+
 // Without a concrete expectation, a later arm can force earlier function
 // items to reify or a mutable reference to become shared.
 pub fn join(c: anytype, e: E, a: T, b: T) !T {
@@ -50,7 +58,10 @@ pub fn join(c: anytype, e: E, a: T, b: T) !T {
     const y = c.ts.get(c.table.shallow(b));
     if (x == .ref and y == .ref and c.ts.tag(x.ref.ty) == .array and c.ts.tag(y.ref.ty) == .array and !try eq(&c.table, x.ref.ty, y.ref.ty))
         return c.fault(e, .mismatched_types, b, a);
-    return try @import("../../types/relate.zig").lub(&c.table, c.q, a, b) orelse c.fault(e, .mismatched_types, b, a);
+    const both_callable = (x == .closure or x == .fn_ptr or x == .fn_def) and (y == .closure or y == .fn_ptr or y == .fn_def);
+    const left = if (both_callable) try reifyClosure(c, a) else a;
+    const right = if (both_callable) try reifyClosure(c, b) else b;
+    return try @import("../../types/relate.zig").lub(&c.table, c.q, left, right) orelse c.fault(e, .mismatched_types, b, a);
 }
 
 pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
@@ -231,8 +242,15 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             return c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(args) } });
         },
         .array => |r| {
-            const elem = if (hint != null and hint.? == .array) hint.?.array.elem else try c.fresh(.general);
-            for (c.b.list(r)) |child| _ = try c.expr(child, elem);
+            const children = c.b.list(r);
+            if (hint != null and hint.? == .array) {
+                const elem = hint.?.array.elem;
+                for (children) |child| _ = try c.expr(child, elem);
+                return array(c.ts, elem, r.len);
+            }
+            var elem: T = if (r.len == 0) try c.fresh(.general) else .never;
+            for (children) |child| elem = try join(c, child, elem, try c.expr(child, null));
+            for (children) |child| _ = try coerce(c, child, c.expr_ty[@backingInt(child)], elem);
             return array(c.ts, elem, r.len);
         },
         .field => |x| return operator.field(c, e, x, try c.expr(x.value, null)),
