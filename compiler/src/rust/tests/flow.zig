@@ -480,6 +480,8 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ "fn f<'b,'s,'f:'b+'s>(f:&'f mut Fm<'_>,s:&'s mut Option<Pa<'b>>)->Fm<'s> {f.wrap(move |b| s.put(Pa{b}))} struct Fm<'a>{b:&'a mut (dyn P+'a)} impl<'a> Fm<'a>{fn wrap<'b,'c,F>(&'b mut self,g:F)->Fm<'c> where 'b:'c,F:FnOnce(&'b mut (dyn P+'b))->&'c mut (dyn P+'c) {Fm{b:g(self.b)}}} struct Pa<'b>{b:&'b mut (dyn P+'b)} impl P for Pa<'_>{} trait P{} enum Option<T>{N,Y(T)} impl<T> Option<T>{fn put(&mut self,_:T)->&mut T{loop{}}}", 0 },
         // The bound names the lifetime that the result shares with the input.
         .{ "fn f<'a>(x:&'a mut W)->&'a mut i32 {at(x,|w| &mut w.0)} struct W(i32); fn at<'a,T,U,F:FnOnce(&mut T)->&mut U>(x:&'a mut T,g:F)->&'a mut U{g(x)}", 0 },
+        // A bound and an impl say the same, and the impl owes.
+        .{ "fn f<'a,T>(x:It<'a,T>) where It<'a,T>:P {x.put()} struct It<'a,T>(&'a T); trait P:S{fn put(self);} impl<'a,T:'a> P for It<'a,T>{fn put(self){}}", 0 },
         // A projection outlives what a signature, its declaration or its arguments say.
         .{ "fn f<'a,T:P>(x:&'a T)->&'a T::O {x.get()} trait P{type O; fn get(&self)->&Self::O;}", 0 },
         .{ "fn f<'a,T:P>(x:&'a T::O)->&'a T::O {g(x)} trait P{type O;} fn g<U>(x:&U)->&U {x}", 0 },
@@ -512,6 +514,7 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ .refused, "fn f(x:&mut i32) {at(x,|w| {keep(w); w})} fn keep(_:&'static i32){} fn at<'a,T,U,F:FnOnce(&mut T)->&mut U>(x:&'a mut T,g:F)->&'a mut U{g(x)}", 1 },
         // A local has one lifetime for the whole body, as in the language.
         .{ .refused, "fn f<'a>(x:&'a i32,y:&i32)->&'a i32 {let mut p=y; p=x; p}", 1 },
+        .{ .refused, "fn f<'a,T>(x:It<'a,T>) where It<'static,T>:P {x.put()} struct It<'a,T>(&'a T); trait P:S{fn put(self);} impl<T> P for It<'static,T>{fn put(self){}}", 1 },
         .{ .refused, "fn f(l:i32)->i32 {at(|| {keep(&l); 1})} fn at<T,F:FnOnce()->T>(g:F)->T{g()} fn keep(_:&'static i32){}", 597 },
         .{ .refused, "fn f<'a,'b>(x:&'a (i32,i32),y:&'b i32)->&'b i32 {let c=|| &x.1; y; c()}", 1 },
         .{ .refused, "fn f(mut x:(i32,i32))->i32 {let c=|p:&(i32,i32)| p.0; let r=&x; x.0=2; c(r)}", 506 },

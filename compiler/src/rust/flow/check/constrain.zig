@@ -835,6 +835,23 @@ pub fn Constraints(comptime Q: type) type {
             return .{ .def = inst.def, .args = params };
         }
 
+        /// The solver may have found an impl for what the owner's bounds say too.
+        /// Whoever proved the bound proved what that impl asks.
+        fn vouched(s: *S, tr: Def, erased: T) !void {
+            const paid = s.paid orelse return;
+            const snap = s.table.snapshot();
+            defer s.table.rollback(snap);
+            var solver = Solver.init(s.q, &s.table, s.cache, .no_args);
+            const found = solver.selectImpl(tr, erased) catch |err| if (err == error.OutOfMemory) return err else null;
+            const inst = found orelse return;
+            const args = try s.table.resolve(inst.args);
+            if (s.ts.flags(args).has_infer) return;
+            try paid.put(s.a, .{ .def = inst.def, .need = .header, .args = args }, {});
+            for (try s.q.predicates(inst.def), 0..) |pred, i| {
+                if (outlives.is(s.ts, pred)) try paid.put(s.a, .{ .def = inst.def, .need = .{ .predicate = @intCast(i) }, .args = args }, {});
+            }
+        }
+
         /// Everything declared on `def` and its parents, for these arguments.
         fn demand(s: *S, def: Def, args: T, depth: usize) anyerror!void {
             if (args == T.no_args and s.paid == null) return;
@@ -914,7 +931,10 @@ pub fn Constraints(comptime Q: type) type {
             if (outlives.indifferent(lang)) return;
             const erased = try s.erase(args);
             switch (try s.find(s.env, .is_trait, tr, erased)) {
-                .one => |p| return s.equate(s.ts.get(p).is_trait.args, args),
+                .one => |p| {
+                    try s.equate(s.ts.get(p).is_trait.args, args);
+                    return s.vouched(tr, erased);
+                },
                 .several => return s.lose(&.{args}),
                 .nothing => {},
             }
@@ -1415,12 +1435,15 @@ pub fn Constraints(comptime Q: type) type {
 
         fn unsize(s: *S, x: T, y: T, depth: usize) anyerror!void {
             if (depth == max_depth) return s.lose(&.{ x, y });
-            // The impls of these traits say no more than the steps here.
+            // The impls of these traits say no more than the steps below.
             if (s.paid != null) inline for (.{ .unsize, .coerce_unsized, .dispatch_from_dyn }) |item|
                 if (s.q.lang(item)) |tr| try s.pay(try s.traitGoal(tr, try s.ts.list(&.{ .of(.ty, x), .of(.ty, y) })));
             if (try s.erase(x) == try s.erase(y)) return s.sub(x, y);
             const p = s.ts.get(x);
             const k = s.ts.get(y);
+            // The solver found a wrapper's coercion through impls, and each of them is owed.
+            if (s.paid != null and (p == .ref or p == .adt)) if (s.q.lang(.coerce_unsized)) |tr|
+                if (try s.select(tr, try s.ts.list(&.{ .of(.ty, x), .of(.ty, y) }), depth) != null) return;
             if (k == .dynamic) {
                 if (p == .dynamic) {
                     try s.relate(p.dynamic.region, k.dynamic.region, .co, 0);
