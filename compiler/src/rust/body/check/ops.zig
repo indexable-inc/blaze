@@ -377,7 +377,14 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 inline .ref, .ptr => |r| if (element(c.ts.get(c.table.shallow(r.ty)))) |elem| try c.ts.make(.{ .slice = .{ .elem = elem } }) else null,
                 else => null,
             } else null;
-            const v = if (expected_array) |some| try c.hinted(x.value, some) else try c.expr(x.value, if (hint != null and hint.? == .ref and omitted(c.b, x.value)) hint.?.ref.ty else null);
+            const v = if (expected_array) |some| try c.hinted(x.value, some) else if (hint != null and hint.? == .ref and omitted(c.b, x.value))
+                try c.expr(x.value, hint.?.ref.ty)
+            else
+                // Only a hint: `&mut Some(&mut v)` for a `&mut Option<&mut [u8]>`.
+                try c.hinted(x.value, if (hint == null) null else switch (hint.?) {
+                    inline .ref, .ptr => |r| if (c.ts.tag(c.table.shallow(r.ty)) == .infer) null else try c.demand(r.ty),
+                    else => null,
+                });
             if (x.raw) return pointer(c.ts, v, x.mutability);
             return reference(c.ts, v, x.mutability);
         },

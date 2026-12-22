@@ -1192,6 +1192,14 @@ test "rust.types a number that no impl takes leaves the other impl" {
     try t.end();
 }
 
+test "rust.body what a borrow is expected to hold is a hint for the value" {
+    var t: Table = .{ .after = " enum O<T>{S(T),N} fn w(x:&O<&[u8]>){} #[lang=\"sized\"] trait Z{} #[lang=\"unsize\"] trait U<T:?Z>{} #[lang=\"coerce_unsized\"] trait C<T>{} impl<'a,'b:'a,T:?Z+U<V>,V:?Z> C<&'a V> for &'b T{}" };
+    t.row("fn f(v:&[u8;2]){w(&O::S(v))}", null);
+    t.row("fn f(v:&[u8;2]){let x:*const O<&[u8]>=&O::S(v);}", null);
+    t.row("fn f(v:&[u8;2]){let x=O::S(v); w(&x)}", true);
+    try t.end();
+}
+
 test "rust.types a bound hides the impl that gives its associated types" {
     const P = "#[lang=\"sized\"] trait Z{} trait J{type Item;} trait K:J{} struct I<T>(T); impl<T> J for I<T>{type Item=T;} fn pair<X:J<Item=Y::Item>,Y:J>(x:X,y:Y){} fn one<X:J<Item=Y>,Y>(x:X){} fn eq<X:J>(x:X,y:X::Item){} ";
     var t: Table = .{ .after = P };
