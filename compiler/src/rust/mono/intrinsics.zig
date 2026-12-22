@@ -227,6 +227,8 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "simd_ceil", Rule{ .vector = .{ .round = .ceil } } },
     .{ "simd_round", Rule{ .vector = .{ .round = .away } } },
     .{ "simd_round_ties_even", Rule{ .vector = .{ .round = .even } } },
+    .{ "simd_minimum_number_nsz", Rule{ .vector = .{ .number = .min } } },
+    .{ "simd_maximum_number_nsz", Rule{ .vector = .{ .number = .max } } },
     .{ "simd_fsqrt", Rule{ .vector = .sqrt } },
     .{ "simd_fma", Rule{ .vector = .{ .fused = .exact } } },
     .{ "simd_relaxed_fma", Rule{ .vector = .{ .fused = .relaxed } } },

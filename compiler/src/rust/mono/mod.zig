@@ -419,7 +419,7 @@ pub const Queue = struct {
                 try self.bind(own, depth);
                 return self.pool.statics.put(self.pool.allocator, d, self.pool.statics.get(own) orelse return error.GapForeignStatic);
             }
-            const name = try adapters.importName(self.a, self.q, owner, d, self.out.target);
+            const name = try adapters.importName(self, owner, d);
             return self.pool.foreignStatic(d, try self.out.module.internExternSym(self.a, name));
         }
         errdefer if (self.out.constant == Def.none) {
@@ -595,7 +595,7 @@ pub const Queue = struct {
             break :blk try self.out.module.internExternSym(self.a, name);
         } else if (foreign) blk: {
             const owner = q.parent(f.def) orelse return error.GapExternalSymbol;
-            if (q.kind(owner) != .foreign_mod) return error.GapMethodDispatch;
+            if (q.kind(owner) != .foreign_mod) return adapters.unwritten(self, f.def, f.args, error.GapMethodDispatch);
             // Rust's own convention: a crate that uses this one can still define it, a C library cannot.
             if (foreign_abi == null) if (try self.globals.demand(self, try adapters.linkName(q, f.def), depth) != null) return error.GapForeignAbi;
             if (foreign_abi == null and !self.open) {
@@ -603,7 +603,7 @@ pub const Queue = struct {
                 return error.UndefinedRustSymbol;
             }
             if (has(q, f.def, "link_ordinal")) return error.GapForeignName;
-            break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self.a, q, owner, f.def, self.out.target));
+            break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self, owner, f.def));
         } else null;
         if (symbol != null and (foreign_abi != null or try self.dispatch.symbol(self, f.def) == null)) {
             const id = std.math.cast(u32, self.foreign.items.len) orelse return error.TooManyInstances;
