@@ -353,6 +353,8 @@ const Builder = struct {
         const t = s.result(e);
         if (s.adjustments(e).len == 0) {
             if (s.h.exprs[i] == .lit) return s.literal(t, s.h.exprs[i].lit);
+            // A shuffle takes its lane numbers from the operand itself.
+            if (s.h.exprs[i] == .const_block) return .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = s.h.exprs[i].const_block, .args = .no_args } } } };
             if (s.ts.tag(t) == .fn_def and s.h.exprs[i] == .path and s.t.resolution[i] == .item) return .{ .constant = .{ .ty = t, .value = .zero_sized } };
         }
         const d = try s.temp(t, s.h.expr_origins[i]);

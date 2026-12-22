@@ -582,7 +582,7 @@ pub const Queue = struct {
             if (block.terminator != .call) continue;
             const rule = try self.dispatch.rule(self, block.terminator.call.callee) orelse continue;
             if (rule == .symbol) continue;
-            if (try intrinsics.machine(self.ts, rule, block.terminator.call.callee.constant.ty) == null) try rewrite.call(self, i, rule);
+            if (try intrinsics.machine(self, rule, block.terminator.call.callee.constant.ty) == null) try rewrite.call(self, i, rule);
         }
         rewrite.finish();
         return g;
@@ -981,6 +981,7 @@ pub fn onTop(a: A, s: *Session, src: S, workers: ?*work.WorkPool, out: *Product,
 }
 
 test {
+    _ = @import("vectors.zig");
     _ = native;
     _ = @import("effects/mod.zig");
     _ = @import("../tests/comptime.zig");
