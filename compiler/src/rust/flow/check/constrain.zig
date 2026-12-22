@@ -868,6 +868,7 @@ pub fn Constraints(comptime Q: type) type {
             if (s.ts.flags(t).outer == 0) switch (s.ts.get(t)) {
                 .ref => |v| try s.outlive(v.ty, try s.free(v.region), 0),
                 .adt => |v| try s.demand(v.def, v.args, 0),
+                .dynamic => |v| for (try s.kept(t)) |r| try s.edge(try s.free(v.region), try s.free(r)),
                 else => {},
             };
             var w: Formed = .{ .s = s, .depth = above + 1 };
@@ -1959,6 +1960,21 @@ pub fn Constraints(comptime Q: type) type {
             };
             return if (outer) null else try s.instantiate(p, .static);
         }
+        /// The lifetimes that the traits of an object ask of it, which its own bound must outlive.
+        fn kept(s: *S, t: T) ![]const T {
+            var list: std.ArrayList(T) = .empty;
+            for (try s.own(t)) |row| try s.inherited(row, &list);
+            const binds = s.ts.get(t).dynamic.regions != 0;
+            var n: usize = 0;
+            for (list.items) |p| {
+                const r = s.ts.get(p).outlives_ty.region;
+                // Any other may be one that the object binds.
+                if (binds and r != T.re_static) continue;
+                list.items[n] = r;
+                n += 1;
+            }
+            return list.items[0..n];
+        }
         /// The `Self: 'r` bounds of the trait in a row: `trait P: 'static`.
         fn inherited(s: *S, row: Row, list: *std.ArrayList(T)) !void {
             if (s.ts.tag(row.pred) != .is_trait or s.ts.get(row.pred).is_trait.polarity != .positive) return;
@@ -2067,6 +2083,8 @@ pub fn Constraints(comptime Q: type) type {
                 inline .ptr, .pattern, .via => |v| try s.implied(v.ty, depth),
                 inline .slice, .array => |v| try s.implied(v.elem, depth),
                 .fn_ptr, .sig, .dynamic, .exists_trait, .exists_projection => {
+                    if (s.ts.tag(t) == .dynamic and !bound) for (try s.kept(t)) |r|
+                        try s.known.append(s.a, .{ .at = s.at, .from = try s.free(s.ts.get(t).dynamic.region), .to = try s.free(r) });
                     var w: Implied = .{ .s = s, .depth = depth };
                     _ = try fold.mapChildren(s.ts, t, &w);
                 },
