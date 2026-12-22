@@ -6,7 +6,7 @@ const Place = @import("../defs.zig").Place;
 const tree = @import("../../syntax/tree.zig");
 const tt = @import("../tt.zig");
 const Str = []const u8;
-const Kind = enum { clone, default, equal };
+const Kind = enum { clone, default, equal, hash, order, check, debug };
 
 pub fn write(c: *const Crate, p: Place, out: *std.ArrayList(u8), kind: Kind, packed_: bool, method: Str) !void {
     const w: Writer = .{
@@ -16,12 +16,13 @@ pub fn write(c: *const Crate, p: Place, out: *std.ArrayList(u8), kind: Kind, pac
         .out = out,
         .kind = kind,
         .method = method,
+        .item = p,
         .is_packed = packed_,
     };
     switch (w.t.get(p.node)) {
         .item_struct => |x| try w.body(null, try w.shape(x.data)),
         .item_enum => |x| try w.enumeration(w.t.list(x.variants)),
-        .item_union => return error.UnionDerive,
+        .item_union => if (kind == .clone) try w.put("*self") else return error.UnionDerive,
         else => return error.InvalidDeriveTarget,
     }
 }
@@ -39,6 +40,7 @@ const Writer = struct {
     out: *std.ArrayList(u8),
     kind: Kind,
     method: Str,
+    item: Place,
     is_packed: bool,
 
     fn put(w: Writer, s: Str) !void {
@@ -107,6 +109,8 @@ const Writer = struct {
     }
 
     fn body(w: Writer, name: ?tree.Token, data: Shape) !void {
+        if (w.kind == .debug) return w.debug(name, data);
+        if (w.kind == .hash or w.kind == .order or w.kind == .check) return w.visitFields(name, data);
         if (w.kind != .equal) {
             try w.constructor(name);
             try w.put(data.open);
@@ -117,6 +121,7 @@ const Writer = struct {
             const f = w.t.as(.field, n);
             const field = f.name.unwrap();
             switch (w.kind) {
+                .hash, .order, .check, .debug => unreachable,
                 .equal => {
                     if (i != 0) try w.put(" && ");
                     if (name != null) try w.binding("a", i) else try w.access(field, "self", i);
@@ -143,6 +148,60 @@ const Writer = struct {
             i += 1;
         }
         if (w.kind != .equal) try w.put(data.close) else if (i == 0) try w.put("true");
+    }
+
+    fn debug(w: Writer, name: ?tree.Token, data: Shape) !void {
+        const record = std.mem.eql(u8, data.open, "{");
+        const tok = name orelse w.t.as(.item_struct, w.item.node).name;
+        try w.put(if (record) "__Record(__fmt," else "__Tuple(__fmt,");
+        try w.out.print(w.c.a, "\"{s}\",", .{w.v.word(@backingInt(tok))});
+        if (record) {
+            try w.put("&[");
+            for (data.fields) |n| {
+                if (!w.c.active(w.place(n))) continue;
+                const field = w.t.as(.field, n).name.unwrap() orelse return error.MissingFieldName;
+                try w.out.print(w.c.a, "\"{s}\",", .{w.v.word(@backingInt(field))});
+            }
+            try w.put("],");
+        }
+        try w.put("&[");
+        var i: usize = 0;
+        for (data.fields) |n| {
+            if (!w.c.active(w.place(n))) continue;
+            try w.put("&");
+            try w.reference(name, w.t.as(.field, n).name.unwrap(), "self", i);
+            try w.put(",");
+            i += 1;
+        }
+        try w.put("])");
+    }
+
+    fn reference(w: Writer, name: ?tree.Token, field: ?tree.Token, side: Str, i: usize) !void {
+        if (name != null) return w.binding(if (std.mem.eql(u8, side, "self")) "a" else "b", i);
+        try w.put("&");
+        try w.access(field, side, i);
+    }
+
+    fn visitFields(w: Writer, name: ?tree.Token, data: Shape) !void {
+        try w.put("{");
+        var i: usize = 0;
+        for (data.fields) |n| {
+            if (!w.c.active(w.place(n))) continue;
+            const field = w.t.as(.field, n).name.unwrap();
+            if (w.kind == .order) try w.put("let __r=");
+            try w.out.print(w.c.a, "__Trait::{s}(", .{w.method});
+            try w.reference(name, field, "self", i);
+            if (w.kind == .hash) try w.put(",__state");
+            if (w.kind == .order) {
+                try w.put(",");
+                try w.reference(name, field, "other", i);
+            }
+            try w.put(");");
+            if (w.kind == .order) try w.out.print(w.c.a, "if __r!=__Trait::{s}(&(),&()){{return __r;}}", .{w.method});
+            i += 1;
+        }
+        if (w.kind == .order) try w.out.print(w.c.a, "__Trait::{s}(&(),&())", .{w.method});
+        try w.put("}");
     }
 
     fn defaultVariant(w: Writer, variants: []const tree.Index) !void {
@@ -178,16 +237,17 @@ const Writer = struct {
 
     fn enumeration(w: Writer, variants: []const tree.Index) !void {
         if (w.kind == .default) return w.defaultVariant(variants);
+        const compare = w.kind == .equal or w.kind == .order;
         var count: usize = 0;
         for (variants) |n| {
             if (!w.c.active(w.place(n))) continue;
-            if (count == 0) try w.put(if (w.kind == .equal) "match (self,other) {" else "match self {");
+            if (count == 0) try w.put(if (compare) "match (self,other) {" else "match self {");
             count += 1;
             const variant = w.t.as(.variant, n);
             const data = try w.shape(variant.data);
-            if (w.kind == .equal) try w.put("(");
+            if (compare) try w.put("(");
             try w.pattern(variant.name, data, "a");
-            if (w.kind == .equal) {
+            if (compare) {
                 try w.put(",");
                 try w.pattern(variant.name, data, "b");
                 try w.put(")");
@@ -197,6 +257,7 @@ const Writer = struct {
             try w.put(",");
         }
         if (count == 0) return w.put("match *self {}");
+        if (count > 1 and w.kind == .order) try w.out.print(w.c.a, "_=>__Trait::{s}(&__Disc(self),&__Disc(other)),", .{w.method});
         if (count > 1 and w.kind == .equal) try w.put("_ => false,");
         try w.put("}");
     }
