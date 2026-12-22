@@ -77,6 +77,24 @@ pub const all = [_]Program{
     \\    (first - 97) + (second - 97) * 2 + *at * 10 + before * 50 + HELD + errors + environ.is_null() as i32
     \\} }
     },
+    .{ .name = "foreign_carriers", .body =
+    \\use core::num::NonZero;
+    \\#[repr(transparent)] #[derive(Clone, Copy)] struct In<T>(T);
+    \\#[repr(transparent)] #[derive(Clone, Copy)] struct Out<T>((), In<In<T>>);
+    \\fn new<T>(x: T) -> Out<T> { Out((), In(In(x))) }
+    \\#[allow(clashing_extern_declarations)] unsafe extern "C" {
+    \\    fn abs(x: Out<i32>) -> Option<NonZero<i32>>; fn toupper(x: NonZero<i32>) -> Out<i32>; fn fabsf(x: Out<f32>) -> Out<f32>;
+    \\    fn ldexp(x: Out<f64>, n: Out<i32>) -> Out<f64>; fn labs(x: Out<i64>) -> Out<i64>;
+    \\}
+    \\extern "C" fn less(a: In<&i8>, b: In<&i8>) -> Out<i32> { new(*a.0 as i32 - *b.0 as i32) }
+    \\extern "C" fn small(a: Out<i8>, b: Out<u16>, c: Out<bool>, d: Out<f32>) -> NonZero<u32> { NonZero::new((a.1.0.0 as i32 + b.1.0.0 as i32 + c.1.0.0 as i32) as u32 + d.1.0.0 as u32).unwrap() }
+    \\fn run() -> i32 { unsafe {
+    \\    let (x, y) = (-3i8, 4i8);
+    \\    let mut n = abs(new(-20)).unwrap().get() + abs(new(0)).is_none() as i32 + toupper(NonZero::new(97).unwrap()).1.0.0;
+    \\    n += fabsf(new(-2.5)).1.0.0 as i32 + ldexp(new(1.5), new(3)).1.0.0 as i32 + labs(new(-7)).1.0.0 as i32;
+    \\    n + less(In(&x), In(&y)).1.0.0 + small(new(-5), new(40), new(true), new(3.5)).get() as i32
+    \\} }
+    },
     .{ .name = "constant_checks", .body = "const ON: (bool, bool) = (core::intrinsics::overflow_checks(), core::intrinsics::ub_checks()); const HEX: u8 = { let mut n = 0u8; let mut i = 0; while i < 9 { n += i; i += 1; } n }; fn run() -> i32 { ON.0 as i32 + ON.1 as i32 * 2 + HEX as i32 }" },
     .{ .name = "foreign_types", .body =
     \\unsafe extern "C" { type Opaque; }
