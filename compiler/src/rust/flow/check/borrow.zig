@@ -5,6 +5,7 @@ const std = @import("std");
 const g = @import("../graph.zig");
 const Fault = @import("../fault.zig").Fault;
 const Origin = @import("../../body/hir.zig").Origin;
+const Types = @import("../../types/ty.zig").Types;
 const Ty = @import("../../types/ty.zig").Ty;
 const A = std.mem.Allocator;
 
@@ -61,6 +62,8 @@ const Block = struct {
 const Analysis = struct {
     a: A,
     b: *const g.Body,
+    ts: ?Types,
+    regions: bool,
     locals: []Carrier,
     blocks: []Block,
     events: std.ArrayList(Event) = .empty,
@@ -163,7 +166,9 @@ const Analysis = struct {
         }
         // A live reborrow keeps the backing loan alive even after its
         // reference local goes out of storage.
-        if (loan.indirect) s.adjust(totals, s.locals[@backingInt(loan.root)].loan.?, add);
+        if (loan.indirect) {
+            if (s.locals[@backingInt(loan.root)].loan) |parent| s.adjust(totals, parent, add);
+        }
     }
 
     fn operand(s: *Analysis, op: g.Operand) !void {
@@ -337,8 +342,13 @@ const Analysis = struct {
                 if (c.stored) return error.AggregateLoan;
                 const parent = s.locals[@backingInt(loan.root)].loan;
                 if (loan.indirect) {
-                    const backing = parent orelse return error.ExternalReborrow;
-                    if (backing.indirect or backing.kind == .two_phase) return error.NestedReborrow;
+                    var next = parent;
+                    for (0..64) |_| {
+                        const backing = next orelse break;
+                        if (backing.kind == .two_phase) return error.ReservedReborrow;
+                        if (!backing.indirect) break;
+                        next = s.locals[@backingInt(backing.root)].loan;
+                    } else return error.ReborrowDepth;
                 } else if (parent != null) return error.NestedLoan;
             }
             var next = c.next;
@@ -371,11 +381,16 @@ const Analysis = struct {
             }
             const cs = counts orelse continue;
             const n = s.conflicts(cs, ev.path);
-            const mutable = if (ev.indirect) (if (c.loan) |l| l.kind == .mutable else return error.ExternalReborrow) else s.b.locals[id].mutable;
+            const mutable = if (ev.indirect) (if (c.loan) |l| l.kind == .mutable else blk: {
+                const ts = s.ts orelse return error.ExternalReborrow;
+                const t = ts.get(s.b.locals[id].ty);
+                if (t != .ref) return error.GapRawReborrow;
+                break :blk t.ref.mutability == .mut;
+            }) else s.b.locals[id].mutable;
             if (ev.access == .write and id == 0 and c.captures != null) return error.GapEscapingClosure;
             const code: ?@FieldType(Fault, "code") = switch (ev.access) {
                 .live, .dead => if (c.loan == null and n.total != 0) .dangling else null,
-                .write => if (id == 0 and c.loan != null) .escape else if (n.total != 0) .borrowed_assign else null,
+                .write => if (id == 0 and c.loan != null and (!c.loan.?.indirect or !s.regions)) .escape else if (n.total != 0) .borrowed_assign else null,
                 .move => if (n.total != 0) .borrowed_move else null,
                 .read => if (n.exclusive != 0) .borrowed_use else null,
                 .shared => if (n.exclusive != 0) .conflict else null,
@@ -455,7 +470,7 @@ const Analysis = struct {
     }
 };
 
-pub fn check(a: A, b: *const g.Body) !?Fault {
+pub fn check(a: A, b: *const g.Body, ts: ?Types, regions: bool) !?Fault {
     for (b.statements) |stmt| {
         if (stmt == .assign and stmt.assign.value == .ref) break;
     } else return null;
@@ -465,7 +480,7 @@ pub fn check(a: A, b: *const g.Body) !?Fault {
     for (locals[1..][0..b.args]) |*c| c.unknown_source = true;
     const blocks = try a.alloc(Block, b.blocks.len);
     @memset(blocks, .{});
-    var s: Analysis = .{ .a = a, .b = b, .blocks = blocks, .locals = locals, .origin = b.blocks[0].origin };
+    var s: Analysis = .{ .ts = ts, .regions = regions, .a = a, .b = b, .blocks = blocks, .locals = locals, .origin = b.blocks[0].origin };
     return s.run();
 }
 
@@ -533,7 +548,7 @@ test "rust.flow direct loans cross blocks through aliases and end on last use" {
             .asms = &.{},
             .annotations = &.{},
         };
-        const result = try check(arena.allocator(), &b);
+        const result = try check(arena.allocator(), &b, null, false);
         try std.testing.expectEqual(case.expected, if (result) |f| @as(?Code, f.code) else null);
     }
 }

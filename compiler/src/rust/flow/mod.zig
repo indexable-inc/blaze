@@ -57,7 +57,7 @@ fn finish(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, fact
             .constant_index, .subslice, .downcast => return error.GapProjectedWrite,
         };
     }
-    if (try @import("check/borrow.zig").check(a, b)) |f| return .{ .fault = f };
+    if (try @import("check/borrow.zig").check(a, b, ts, @TypeOf(q) != @TypeOf(null))) |f| return .{ .fault = f };
     if (comptime @TypeOf(q) != @TypeOf(null)) {
         if (try @import("check/regions.zig").check(a, ts, q, b)) |f| return .{ .fault = f };
     }

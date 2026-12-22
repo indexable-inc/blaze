@@ -135,7 +135,13 @@ const Flow = struct {
                     .item, .term, .zero_sized => unknown,
                 },
             },
-            .ref => |r| if (r.place.path.len == 0) .{ .local = true } else unknown,
+            .ref => |r| blk: {
+                const path = self.b.projection(r.place);
+                if (path.len == 0 or path[0] != .deref) break :blk .{ .local = true };
+                for (path[1..]) |step| if (step == .deref) break :blk unknown;
+                if (self.ts.tag(self.b.locals[@backingInt(r.place.local)].ty) != .ref) break :blk unknown;
+                break :blk self.get(r.place.local);
+            },
             .cast, .thread_local, .raw_ref, .repeat, .aggregate, .checked, .unchecked, .binary, .unary, .runtime_check, .size_of, .align_of, .discriminant => unknown,
         };
     }

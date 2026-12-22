@@ -316,6 +316,9 @@ test "rust.flow closure environment and captured loan lifetime" {
     try ts.global.init(a);
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, u16 }{
+        .{ "fn f(x:&mut i32)->i32 {let y=&*x; let z=&*y; *z}", 0 },
+        .{ "fn f(x:&mut i32)->i32 {let y=&*x; *x=3; *y}", 506 },
+        .{ "fn f(x:&mut i32)->i32 {let y=&mut *x; *y=3; *x}", 0 },
         .{ "fn f(x:&i32)->i32 {*x=3; *x}", 594 },
         .{ "fn f(x:i32)->i32 {let _n=2.5f32; x}", 0 },
         .{ "fn f(x:i32)->i32 {let _p=&x as *const i32; x}", 0 },
