@@ -9,7 +9,7 @@ const t = @import("../typed.zig");
 const calls = @import("calls.zig");
 const ops = @import("ops.zig");
 const pattern = @import("pattern.zig").pattern;
-const comptime_check = @import("../../ext/comptime/check.zig");
+const comptime_check = @import("comptime.zig");
 const A = std.mem.Allocator;
 const T = ty.Term;
 const E = h.Expr;
@@ -274,7 +274,7 @@ pub fn Context(comptime Q: type) type {
                     return err;
                 };
                 if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
-                    try @import("../../ext/types/integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
+                    try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
             for (c.changes.items) |*ch| ch.adjustment.target = try c.finish(ch.adjustment.target);
             for (c.pat_derefs) |ds| for (@constCast(ds)) |*v| {
@@ -525,7 +525,7 @@ pub fn project(c: anytype, e: E, v: T, name: ids.Symbol) !?T {
     return try fieldType(c, fs[i], adt.args);
 }
 
-const omitted = @import("../../ext/safe/expected.zig");
+const omitted = @import("expected.zig");
 
 fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "name")) return error.RecordFacts;

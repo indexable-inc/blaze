@@ -125,7 +125,7 @@ test "rust.items incomplete headers preserve unrelated impl buckets" {
     try t.expectError(error.Reported, q.buildIndex());
     try t.expectEqual(1, db.index.unplaced.items.len);
     try t.expectEqual(c.first(.impl), db.index.unplaced.items[0]);
-    const key = @import("query.zig").SelfKey{ .def = c.named("D") };
+    const key = @import("../types/query.zig").SelfKey{ .def = c.named("D") };
     try t.expectEqual(1, q.inherentImpls(key).len);
     var it = q.implsOf(c.named("Tr"), key);
     _ = try q.impl(it.next().?);
@@ -150,7 +150,7 @@ test "rust.items concurrent query views export as one relocatable record" {
     db.types.global = global;
     const Lane = struct {
         arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator),
-        result: ?*const @import("query.zig").Generics = null,
+        result: ?*const @import("../types/query.zig").Generics = null,
         fn run(self: *@This(), shared: *DB, lane: u32) void {
             var q = shared.worker(self.arena.allocator(), lane);
             for (shared.definitions) |d| q.answer(d) catch return;
