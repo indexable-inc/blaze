@@ -14,10 +14,6 @@ const path = std.fs.path;
 /// Null where blaze does not run build scripts yet.
 pub const zig: ?pins.Input = if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) pins.zig_macos else null;
 
-pub fn zigDir(a: A, home: S) !S {
-    return path.join(a, &.{ home, ".blaze", "zig", pins.zig_version });
-}
-
 /// Makes `to`, unless it is there. A command that stops half way leaves nothing at `to`.
 pub fn need(a: A, io: Io, comptime input: pins.Input, to: S, w: *Io.Writer) !void {
     if (Io.Dir.cwd().access(io, to, .{})) |_| return else |err| if (err != error.FileNotFound) return err;

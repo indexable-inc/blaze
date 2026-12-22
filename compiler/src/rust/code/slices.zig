@@ -31,7 +31,7 @@ pub fn meta(ts: ty.Types, table: ?*const records.Table, whole: ty.Ty) !@import("
         .adt, .closure, .coroutine, .coroutine_closure, .tuple => blk: {
             if (p == ty.Ty.unit) break :blk .none;
             const known = table orelse return if (ts.tag(p) == .tuple and values.registerTuple(ts, table, p)) .none else error.GapRecordLayout;
-            if (known.get(p)) |rec| if (rec.fault == null) break :blk rec.info.metadata;
+            if (known.get(p)) |rec| if (rec.refused == null) break :blk rec.info.metadata;
             // A field's pointee may be known only by the pointer.
             if (known.contains(t)) break :blk (try records.lookup(known, t)).info.metadata;
             if (ts.tag(p) == .tuple and values.registerTuple(ts, table, p)) break :blk .none;

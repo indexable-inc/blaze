@@ -57,12 +57,18 @@ pub const Above = struct {
     }
 };
 
+/// `Above` finds these behind `*anyopaque`, and they hold squeezed bytes.
+const bodies = @import("../rust/body/stored.zig");
+const graphs = @import("../rust/flow/stored.zig");
+pub const shaped: u64 = @import("../fast/shape.zig").all(&(bodies.Checked.Kept.squeezed ++ graphs.Family.squeezed ++ .{ Root, bodies.Checked, graphs.Graph, @import("../rust/mono/record.zig").Store }));
+
 /// Where the answers on `below` lie. They point into it, so its bytes are part of their key.
 pub fn placeOf(names_place: Place, below: library_names.Image) Place {
     var h = std.crypto.hash.Blake3.init(.{});
     h.update("library answers 2");
     h.update(&sources.library);
     h.update(&names_place.key);
+    h.update(dense.one(&shaped));
     h.update(dense.one(&below.identity()));
     var p = names_place;
     p.kind = .library;
@@ -72,10 +78,7 @@ pub fn placeOf(names_place: Place, below: library_names.Image) Place {
 
 /// `backing` serves short-lived memory, `a` all that the library learns from now on.
 pub fn load(p: Place, below: library_names.Image, a: A, backing: A) !?Image {
-    const dir = try p.open();
-    defer dir.close(p.io);
-    var buf: Place.Name = .{};
-    const image = try Image.open(p.io, dir, p.name(&buf), p.key, a) orelse return null;
+    const image = try p.map(Image, a) orelse return null;
     const root = image.root;
     below.root.symbols.* = root.symbols.it.*;
     root.global.mount(null);
@@ -89,8 +92,8 @@ pub fn save(p: Place, below: library_names.Image, strange: *?anyerror, backing: 
     const dir = try p.open();
     defer dir.close(p.io);
     var buf: Place.Name = .{};
-    const size = try Image.save(Above{ .bodies = true }, strange, below.memory, backing, p.io, dir, p.name(&buf), p.key, &root, expected);
-    try library_names.prune(p.io, dir, ".library", library_names.usual_kept);
+    const size = try Image.save(Above{ .bodies = true }, strange, &.{below.memory}, backing, p.io, dir, p.name(&buf), p.key, &root, expected);
+    try @import("image_room.zig").trim(backing, p.io, dir, p.name(&buf), p.owner);
     return size;
 }
 
@@ -164,7 +167,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
             const lower = l.names.?;
             const file_name = blk: {
                 var buf: Place.Name = .{};
-                break :blk try std.fs.path.join(mem, &.{ root, ".blaze/store/library", place.name(&buf) });
+                break :blk try std.fs.path.join(mem, &.{ root, @import("image_room.zig").place, place.name(&buf) });
             };
             const saved = try Io.Dir.cwd().readFileAlloc(t.io, file_name, mem, .unlimited);
             try t.expectEqual(0, try lower.changed(t.allocator, saved, &lower.root.symbols.table));
@@ -196,7 +199,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
         const at = switch (kind) {
             .names => place,
             .library => placeOf(place, lower),
-            .dependencies => unreachable,
+            .dependencies, .program => unreachable,
         };
         const lower_sum = lower.identity();
         lower.close();

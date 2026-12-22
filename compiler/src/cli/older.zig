@@ -13,7 +13,7 @@ pub const Package = enum {
     plain,
     /// Has a build script, and prints what it set.
     script,
-    /// Writes a file outside of its package.
+    /// Writes a file outside of its package, and so does its test.
     writes,
 };
 
@@ -35,7 +35,7 @@ pub const rows = [_]Row{
     .{ .command = "check", .systems = .linux, .why = "it runs build scripts on macOS only", .proof = &.{"check"}, .package = .script },
     .{ .command = "build", .systems = .linux, .why = "it runs build scripts on macOS only", .proof = &.{"build"}, .package = .script },
     .{ .command = "run", .why = "it confines the program to its own package, without a network", .proof = &.{"run"}, .package = .writes },
-    .{ .command = "test", .why = absent, .proof = &.{"test"} },
+    .{ .command = "test", .why = "it confines the tests to their own package, without a network", .proof = &.{"test"}, .package = .writes },
     .{ .command = "ci", .why = absent, .proof = &.{"ci"} },
     .{ .command = "inspect", .why = absent, .proof = &.{ "inspect", "src/main.rs" } },
     .{ .command = "why", .why = absent, .proof = &.{ "why", "src/main.rs" } },

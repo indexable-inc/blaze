@@ -256,6 +256,7 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
         .file = opts.input.?,
         .read = context.read,
         .edition = opts.edition,
+        .program = !opts.library,
         .libraries = context.libraries,
         .cfg = cfg,
     });
@@ -310,21 +311,9 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
             else => if (q.faults.items.len == faulted) try verdict.note(false, @errorName(err), d, null, null),
         };
     }
-    if (!opts.library) try entry(&q, types, root, top, &verdict);
+    @import("items/entry.zig").check(&q, top) catch |err| if (err != error.Reported) return err;
     try verdict.itemFaults(q.faults.items);
     return verdict.result(a);
-}
-
-/// What a program needs besides a library: `fn main()`. A result other than `()` is not judged here.
-fn entry(q: anytype, types: ty.Types, root: *const names.Crate, top: ids.Def, verdict: *Verdict) !void {
-    const name = try root.intern("main");
-    const found = root.table.resolve(root.table.root, .values, &.{name}, .scope) orelse return verdict.note(true, "E0601", top, null, null);
-    if (found.unresolved != 0 or found.res != .def or q.kind(found.res.def) != .fn_) return verdict.note(false, "InvalidMain", top, null, null);
-    const d = found.res.def;
-    const sig = types.get((try q.signature(d)).sig).sig;
-    const params = types.items(sig.tys);
-    if (params.len > 1) return verdict.note(true, "E0580", d, null, null);
-    if ((try q.generics(d)).count() != 0 or sig.abi != .empty or sig.flags.is_unsafe or params[0].term() != ty.Term.unit) return verdict.note(false, "UnjudgedMain", d, null, null);
 }
 
 const gates = @import("names/gates.zig");
@@ -435,7 +424,7 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
         return;
     }
     const checked = switch ((try body.stored.checked(q, d)).*) {
-        .body => |*x| try x.open(mem),
+        .body => |*x| try x.open(mem, .judge),
         .fault => |fault| {
             // Codes from 60000 are rules of the blaze edition, which no probe selects.
             const real = switch (fault.code) {
@@ -596,7 +585,7 @@ test "rust.host a compiler probe needs the feature of what it uses" {
             if (std.mem.endsWith(u8, path, "outer.rs")) return "#![unstable(feature = \"m\", issue = \"none\")] pub mod leaf {}";
             if (!eql(path, "lib.rs")) return error.FileNotFound;
             return
-            \\#![feature(no_core, lang_items, rustc_attrs, decl_macro, staged_api, m)] #![no_core] #![stable(feature = "s", since = "1")]
+            \\#![feature(no_core, lang_items, rustc_attrs, decl_macro, staged_api, prelude_import, allow_internal_unstable, m)] #![no_core] #![stable(feature = "s", since = "1")]
             \\#[lang = "sized"] #[stable(feature = "s", since = "1")] pub trait Sized {}
             \\#[lang = "copy"] #[stable(feature = "s", since = "1")] pub trait Copy {} impl Copy for u8 {}
             \\#[stable(feature = "s", since = "1")] pub mod prelude { pub mod rust_2021 { pub use crate::{Sized, Copy}; } } #[prelude_import] use prelude::rust_2021::*;

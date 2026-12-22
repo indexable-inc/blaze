@@ -189,12 +189,13 @@ const Lane = struct {
 
     fn check(lanes: *Shared, lane: usize, i: usize) void {
         const l = &lanes.lanes[lane];
-        if (l.failed == null) l.body(lanes.db, lanes.targets[i], lanes.flow, lanes.keys) catch |err| {
+        if (l.failed == null) l.body(lanes.db, lanes.targets[i], lanes.depth, lanes.keys) catch |err| {
             l.failed = err;
         };
     }
 
-    fn body(l: *Lane, db: *DB, target: Target, flow: bool, keys: *Keys) !void {
+    fn body(l: *Lane, db: *DB, target: Target, depth: rust.check.Depth, keys: *Keys) !void {
+        const flow = depth != .types;
         const keep = l.notes.allocator();
         const root = db.crates[target.def.crate];
         const r = &l.results[target.def.crate];
@@ -209,7 +210,7 @@ const Lane = struct {
         var fault: ?Fault = null;
         var mark: ledger.Mark = .wrong;
         var refused: ?rust.ids.Def = null;
-        const reason = one(&fault, l.scratch.allocator(), ts, &l.q, target.def, &l.cache, r, target.x, target.is_fn, flow) catch |err| switch (err) {
+        const reason = one(&fault, l.scratch.allocator(), ts, &l.q, target.def, &l.cache, r, target.x, target.is_fn, depth) catch |err| switch (err) {
             error.OutOfMemory => return err,
             // Which body meets an item's fault first is chance, so all that need the item have the same row.
             // It is no `.blocked` row, because a score need not measure the items themselves.
@@ -253,9 +254,10 @@ const Lane = struct {
         try r.rows.bad.append(keep, row);
     }
 };
-const Shared = struct { db: *DB, lanes: []Lane, targets: []const Target, flow: bool, keys: *Keys };
+const Shared = struct { db: *DB, lanes: []Lane, targets: []const Target, depth: rust.check.Depth, keys: *Keys };
 
-pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []const ?*names.Result, flow: bool, team: Team, keys: *Keys) !void {
+pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []const ?*names.Result, depth: rust.check.Depth, team: Team, keys: *Keys) !void {
+    const flow = depth != .types;
     var files = std.heap.ArenaAllocator.init(backing);
     defer files.deinit();
     var targets: std.ArrayList(Target) = .empty;
@@ -303,7 +305,7 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
         try l.local.init(backing);
         ready += 1;
     }
-    var shared: Shared = .{ .db = db, .lanes = lanes, .targets = targets.items, .flow = flow, .keys = keys };
+    var shared: Shared = .{ .db = db, .lanes = lanes, .targets = targets.items, .depth = depth, .keys = keys };
     team.each(targets.items.len, &shared, Lane.check);
     for (lanes) |*l| {
         if (l.failed) |err| return err;
@@ -318,7 +320,8 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
     };
 }
 
-fn one(fault: *?Fault, a: A, ts: ty.Types, q: *DB.Worker, d: rust.ids.Def, cache: *Cache, r: *names.Result, x: Example, is_fn: bool, flow: bool) !?Str {
+fn one(fault: *?Fault, a: A, ts: ty.Types, q: *DB.Worker, d: rust.ids.Def, cache: *Cache, r: *names.Result, x: Example, is_fn: bool, depth: rust.check.Depth) !?Str {
+    const flow = depth != .types;
     var cost: rust.check.Cost = .{};
     defer {
         r.bodies.ns += cost.body_ns;
@@ -338,7 +341,7 @@ fn one(fault: *?Fault, a: A, ts: ty.Types, q: *DB.Worker, d: rust.ids.Def, cache
             if (flow) r.flow.typed += 1;
         }
     }
-    switch (try rust.check.body(a, ts, q, cache, d, if (flow) .flow else .types, &cost)) {
+    switch (try rust.check.body(a, ts, q, cache, d, depth, &cost)) {
         .ok => {},
         .typed => |f| {
             fault.* = f;
@@ -359,7 +362,7 @@ fn one(fault: *?Fault, a: A, ts: ty.Types, q: *DB.Worker, d: rust.ids.Def, cache
 
 pub fn run(a: A, io: std.Io, roots: []const Str, opts: ladder.Options, w: *std.Io.Writer) !u8 {
     if (opts.all_files or opts.oracle) return error.BodiesRequirePackageRoots;
-    return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.target, .bodies, opts.failures, w);
+    return names.runStage(a, io, roots, opts, .bodies, w);
 }
 
 test "rust.body rust.session body and flow measurements share one database and separate diagnostics" {
@@ -392,7 +395,7 @@ test "rust.body rust.session body and flow measurements share one database and s
     var r: names.Result = .{};
     var keys = try Keys.init(a, db.crates, &.{});
     try keys.make(0);
-    try score(&session, &db, a, t.allocator, &.{&r}, true, .{}, &keys);
+    try score(&session, &db, a, t.allocator, &.{&r}, .flow, .{}, &keys);
     try t.expectEqual(2, r.bodies.total());
     try t.expectEqual(1, r.bodies.done());
     try t.expectEqual(1, r.bodies.faults.count());
@@ -448,7 +451,7 @@ test "rust.body rust.session a row that waits for a refused item says why" {
     try @import("items.zig").score(&high, &db, a, t.allocator, &targets, .items, @import("mod.zig").here, .{}, &.{});
     var keys = try Keys.init(a, db.crates, &.{});
     try keys.make(1);
-    try score(&high, &db, a, t.allocator, &targets, true, .{}, &keys);
+    try score(&high, &db, a, t.allocator, &targets, .flow, .{}, &keys);
     errdefer for (r.rows.bad.items) |row| std.debug.print("{t} {t} {s}: {s}\n", .{ row.rung, row.mark, row.path, row.reason });
     var waiting: usize = 0;
     for (r.rows.bad.items) |row| {
@@ -479,8 +482,8 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
             \\#![no_core]
             \\#[lang="sized"] trait Sized {}
             \\#[lang="copy"] trait Copy {} impl Copy for i32 {}
-            \\const N: usize = 2;
             \\fn pair(x: i32) -> [i32; N] { [x, x] }
+            \\const N: usize = 2;
             \\fn id<T>(x: T) -> T { x }
             \\fn capture(y: i32) -> i32 { let f = move || y; y }
             \\fn first() -> i32 { id(1); id(2) }
@@ -488,39 +491,59 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
             ;
         }
     };
-    var session = try rust.session.Session.init(a, &.{});
-    const root = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = Source.read, .edition = .rust2021 });
-    try t.expectEqual(0, root.faults().len);
-    var db = try session.queries(1);
-    var worker = db.worker(a, 0);
-    defer rust.body.stored.release(&worker);
-    try worker.buildIndex();
-    var r: names.Result = .{};
-    var keys = try Keys.init(a, db.crates, &.{});
-    try keys.make(0);
-    try score(&session, &db, a, t.allocator, &.{&r}, true, .{}, &keys);
-    errdefer for (r.rows.bad.items) |row| std.debug.print("{s}: {s}\n", .{ row.path, row.reason });
-    try t.expectEqual(6, r.bodies.done());
-    var asked: usize = 0;
-    for (0..root.rows.len) |i| {
-        const d = try rust.ids.Def.init(root.options.id, @intCast(i));
-        if (worker.kind(d) == .fn_) asked += (try worker.closures(d)).len;
-    }
-    try t.expectEqual(1, asked);
-    var out: rust.mono.Product = .{};
-    var coverage: rust.mono.Coverage = .{ .root = root.options.id };
-    try rust.mono.fromDatabase(a, &db, root, null, &out, .{ .backing = t.allocator, .coverage = &coverage });
-    try t.expect(coverage.done.items.len != 0);
-    for (db.checks, 0..) |*n, i| {
-        const d = try rust.ids.Def.init(root.options.id, @intCast(i));
-        errdefer std.debug.print("{t} {d}\n", .{ worker.kind(d), i });
-        // Only a constant that something needs is checked.
-        if (worker.kind(d) == .anon_const and n.load(.monotonic) == 0) continue;
-        const expected: u32 = switch (worker.kind(d)) {
-            .fn_, .const_, .anon_const => 1,
-            else => 0,
-        };
-        try t.expectEqual(expected, n.load(.monotonic));
+    for (std.enums.values(rust.check.Depth)) |depth| {
+        var session = try rust.session.Session.init(a, &.{});
+        const root = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = Source.read, .edition = .rust2021, .cfg = .{ .flags = &.{"overflow_checks"} } });
+        try t.expectEqual(0, root.faults().len);
+        var db = try session.queries(1);
+        db.passing = .{ .a = t.allocator, .until = .{ .readers = .{ .judged = &.{depth.opens()}, .programs = 1 } } };
+        defer rust.flow.stored.empty(&db);
+        defer rust.body.stored.empty(&db);
+        var worker = db.worker(a, 0);
+        defer rust.body.stored.release(&worker);
+        try worker.buildIndex();
+        var r: names.Result = .{};
+        var keys = try Keys.init(a, db.crates, &.{});
+        try keys.make(0);
+        try score(&session, &db, a, t.allocator, &.{&r}, depth, .{}, &keys);
+        errdefer for (r.rows.bad.items) |row| std.debug.print("{s}: {s}\n", .{ row.path, row.reason });
+        try t.expectEqual(6, r.bodies.done());
+        var asked: usize = 0;
+        for (0..root.rows.len) |i| {
+            const d = try rust.ids.Def.init(root.options.id, @intCast(i));
+            if (worker.kind(d) == .fn_) asked += (try worker.closures(d)).len;
+        }
+        try t.expectEqual(1, asked);
+        var out: rust.mono.Product = .{};
+        var coverage: rust.mono.Coverage = .{ .root = root.options.id };
+        try rust.mono.fromDatabase(a, &db, root, null, &out, .{ .backing = t.allocator, .coverage = &coverage });
+        try t.expect(coverage.done.items.len != 0);
+        for (0..root.rows.len) |i| {
+            const d = try rust.ids.Def.init(root.options.id, @intCast(i));
+            if (worker.kind(d) == .fn_) {
+                try t.expectEqual(0, (try rust.body.stored.sound(&worker, d)).bytes.len);
+                // Two instances have the graph of `id`, and nothing tells which is the last.
+                const family = (try rust.flow.stored.graph(&worker, d, false)).family;
+                const many = (try worker.generics(d)).count() != 0;
+                try t.expectEqual(many, family.body.bytes.len != 0);
+                // Nothing calls the closure, so `empty` frees it.
+                for (family.children) |child| try t.expect(child.bytes.len != 0);
+                if (!many) try t.expectError(error.GapPassedBody, family.body.body(a));
+            }
+            // Nobody told the constant of this reader, so it fails although the bytes are there.
+            if (worker.kind(d) == .const_) try t.expectError(error.GapPassedBody, (try rust.body.stored.sound(&worker, d)).open(a, .file));
+        }
+        for (db.checks, 0..) |*n, i| {
+            const d = try rust.ids.Def.init(root.options.id, @intCast(i));
+            errdefer std.debug.print("{t} {d}\n", .{ worker.kind(d), i });
+            // Only a constant that something needs is checked.
+            if (worker.kind(d) == .anon_const and n.load(.monotonic) == 0) continue;
+            const expected: u32 = switch (worker.kind(d)) {
+                .fn_, .const_, .anon_const => 1,
+                else => 0,
+            };
+            try t.expectEqual(expected, n.load(.monotonic));
+        }
     }
 }
 

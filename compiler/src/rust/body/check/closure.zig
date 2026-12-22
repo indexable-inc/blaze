@@ -398,7 +398,6 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     @memset(around, .of(.region, .re_static));
     const late: u32 = @intCast(around.len);
     var next = late;
-    var elided: Elided = .{ .ts = c.ts, .bind = true };
     // What the source writes, with the lifetimes that it names. Set once it names one.
     const raw = try c.a.alloc(ty.Arg, x.params.len + 1);
     var outside = false;
@@ -411,10 +410,8 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         quantified[i] = if (said) |w| blk: {
             const places = try c.a.alloc(ty.Arg, next);
             for (places, 0..) |*arg, k| arg.* = if (k < late) around[k] else .of(.region, try c.ts.make(.{ .re_bound = .{ .depth = 0, .index = @intCast(k - late) } }));
-            elided.n = next - late;
-            const own = try elided.visit(try fold.open(c.ts, w.bound, try c.ts.list(places)));
-            next = late + elided.n;
-            break :blk .of(.ty, try fold.eraseFree(c.ts, own));
+            // An object without a lifetime keeps none here: that is one for all calls, and the body around infers it.
+            break :blk .of(.ty, try fold.eraseFree(c.ts, try fold.open(c.ts, w.bound, try c.ts.list(places))));
         } else args[i];
         raw[i] = .of(.ty, if (said) |w| w.raw else v);
         outside = outside or (said != null and c.ts.flags(said.?.raw).has_region);
@@ -444,7 +441,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     args[x.params.len] = .of(.ty, c.output);
     quantified[x.params.len] = args[x.params.len];
     // Where a bound gives the signature, a lifetime left out is the one that the bound has there.
-    const any: u32 = if (expected.len == 0) elided.n else 0;
+    const any: u32 = if (expected.len == 0) next - late else 0;
     if (any != 0) named = try c.ts.list(quantified);
     raw[x.params.len] = .of(.ty, result_raw orelse c.output);
     // Only the body around the closure knows the lifetimes that it names.
@@ -605,54 +602,41 @@ fn attempt(c: anytype, s: anytype, pred: T, quantified: bool) anyerror!?Result {
     const cl = try c.lambda.get(c.ts.field(b.self, .closure, .def));
     if (@backingInt(cl.kind) > @backingInt(b.kind)) return solve.no(pred);
     const sig = c.ts.items(c.ts.field(cl.signature.sig, .sig, .tys));
-    const input = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(sig[0 .. sig.len - 1]) } });
+    var input = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(sig[0 .. sig.len - 1]) } });
     // Regions are erased here, so generality is a fact of the closure.
     if (quantified and cl.signature.regions == 0 and try erasedRegions(c.ts, input) != 0) return solve.no(pred);
     const args = try s.normalize(&b.input);
     if (args.status != .yes) return args;
+    // A variable of the closure's signature can stand for a type that names a projection, as the goal can.
+    const own = try s.normalize(&input);
+    if (own.status != .yes) return own;
     if (!try eq(&c.table, b.input, input)) return solve.no(pred);
     if (b.output) |*v| {
         const out = try s.normalize(v);
         if (out.status != .yes) return out;
-        if (!try eq(&c.table, v.*, sig[sig.len - 1].term())) return solve.no(pred);
+        var result = sig[sig.len - 1].term();
+        const made = try s.normalize(&result);
+        if (made.status != .yes) return made;
+        if (!try eq(&c.table, v.*, result)) return solve.no(pred);
     }
     return if (cl.known == .signature and b.kind != .fn_once) solve.ambiguous else solve.yes;
 }
 
-/// Counts the lifetimes that a type leaves out, and with `bind` gives each a place in a binder.
-/// Those in a function pointer belong to that type.
+/// Counts the lifetimes that a type leaves out. Those in an object or a function pointer belong to that type.
 const Elided = struct {
     ts: ty.Types,
-    bind: bool,
     n: u32 = 0,
-    /// Binders of objects around this place.
-    depth: u32 = 0,
     pub fn visit(w: *Elided, x: T) anyerror!T {
         switch (w.ts.get(x)) {
-            .prim, .infer, .param, .fn_ptr, .err => return x,
-            .re_erased => {
-                defer w.n += 1;
-                return if (w.bind) w.bound(w.n) else x;
-            },
-            .dynamic => |v| {
-                if (!w.bind) return x;
-                var out = v;
-                // The object's binder encloses its own lifetime too.
-                w.depth += 1;
-                defer w.depth -= 1;
-                out.region = try w.visit(v.region);
-                out.preds = try w.visit(v.preds);
-                return w.ts.make(.{ .dynamic = out });
-            },
+            .prim, .infer, .param, .fn_ptr, .dynamic, .err => {},
+            .re_erased => w.n += 1,
             else => return fold.mapChildren(w.ts, x, w),
         }
-    }
-    fn bound(w: *Elided, index: u32) !T {
-        return w.ts.make(.{ .re_bound = .{ .depth = w.depth, .index = index } });
+        return x;
     }
 };
 pub fn erasedRegions(ts: ty.Types, v: T) !u32 {
-    var w: Elided = .{ .ts = ts, .bind = false };
+    var w: Elided = .{ .ts = ts };
     _ = try w.visit(v);
     return w.n;
 }
@@ -849,7 +833,7 @@ fn ends(c: anytype, raw: T) !bool {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "implsOf")) return false;
     const v = c.ts.get(c.table.shallow(raw));
     if (v != .adt) return false;
-    var impls = c.q.implsOf(c.q.lang(.drop) orelse return false, .{ .def = v.adt.def });
+    var impls = c.q.implsOf(c.table.home, c.q.lang(.drop) orelse return false, .{ .def = v.adt.def });
     return impls.next() != null;
 }
 

@@ -214,7 +214,7 @@ fn make(a: A, io: Io, dir: S, package: older.Package) !S {
     try put(a, io, at, "src/main.rs", switch (package) {
         .plain => "fn main() { println!(\"hello from blaze\"); }\n#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n",
         .script => "fn main() { println!(\"{}\", env!(\"MADE\")); }\n",
-        .writes => try std.fmt.allocPrint(a, "fn main() {{ std::fs::write({f}, \"x\").unwrap(); }}\n", .{std.json.fmt(try std.fs.path.join(a, &.{ dir, "written" }), .{})}),
+        .writes => try std.fmt.allocPrint(a, "fn main() {{ std::fs::write({f}, \"x\").unwrap(); }}\n#[test]\nfn writes() {{ main() }}\n", .{std.json.fmt(try std.fs.path.join(a, &.{ dir, "written" }), .{})}),
     });
     return at;
 }

@@ -14,7 +14,7 @@ const Symbol = @import("../ids.zig").Symbol;
 const A = std.mem.Allocator;
 const parking = std.Io.Threaded.global_single_threaded.io();
 
-pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, suspended, revealed, adt, trait, impl, closures, scalar, inferredOutlives, resultOutlives, unsizedTail, inert, objectSafe, checked, graph, graphInConst };
+pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, suspended, revealed, adt, trait, impl, closures, scalar, inferredOutlives, resultOutlives, unsizedTail, keeps, objectSafe, checked, graph, graphInConst };
 /// What the table holds for each topic.
 pub fn Answer(comptime topic: Topic) type {
     return switch (topic) {
@@ -33,7 +33,8 @@ pub fn Answer(comptime topic: Topic) type {
         .impl => query.Impl,
         .closures => []const query.Closure,
         .scalar => query.Answer,
-        .unsizedTail, .inert, .objectSafe => bool,
+        .unsizedTail, .objectSafe => bool,
+        .keeps => query.Keeps,
         .checked, .graph, .graphInConst => query.Stored,
     };
 }
@@ -59,25 +60,37 @@ const Edge = struct {
 
 pub const Table = struct {
     a: A,
-    states: []State,
-    views: []*const anyopaque,
+    /// By part of the definitions and topic. A definition is asked about a tenth of the topics, and what is asked
+    /// about one is asked about those beside it, so a page is made at the first question.
+    pages: []std.atomic.Value(?*Page),
+    /// How many definitions there are.
+    rows: usize,
     lock: Lock = .{},
     /// By lane, under `lock`.
-    waiting: std.ArrayList(?Edge),
+    waiting: std.ArrayList(?Edge) = .empty,
     /// Checked bodies and graphs that were computed here, not mapped with an image.
     bodies: std.atomic.Value(u32) = .init(0),
 
     pub const width = std.meta.fieldNames(Topic).len;
     const Slot = struct { state: *State, view: **const anyopaque };
+    /// The answers about one topic for `page` definitions in a row. All zeros is a page without answers.
+    const Page = struct { states: [page]State, views: [page]*const anyopaque };
+    const page = 16;
 
     pub fn init(a: A, total: usize, lanes: u32) !Table {
         if (lanes > parked - first_owner) return error.OutOfMemory;
-        const n = std.math.mul(usize, total, width) catch return error.OutOfMemory;
-        const states = try a.alloc(State, n);
-        @memset(states, .init(vacant));
-        var waiting: std.ArrayList(?Edge) = .empty;
-        try waiting.appendNTimes(a, null, lanes);
-        return .{ .a = a, .states = states, .views = try a.alloc(*const anyopaque, n), .waiting = waiting };
+        const n = std.math.mul(usize, std.math.divCeil(usize, total, page) catch unreachable, width) catch return error.OutOfMemory;
+        const pages = try a.alloc(std.atomic.Value(?*Page), n);
+        @memset(pages, .init(null));
+        var t: Table = .{ .a = a, .pages = pages, .rows = total };
+        try t.staff(lanes);
+        return t;
+    }
+
+    /// For so many lanes. An image has none.
+    pub fn staff(t: *Table, lanes: u32) A.Error!void {
+        t.waiting = .empty;
+        try t.waiting.appendNTimes(t.a, null, lanes);
     }
 
     /// The number of one more lane.
@@ -93,48 +106,73 @@ pub const Table = struct {
     /// For `store/heap_image.zig`. No question runs meanwhile.
     pub fn imaged(t: *const Table, w: anytype, at: usize) @TypeOf(w.*).Error!void {
         try w.allocator(at + @offsetOf(Table, "a"));
-        const views = try w.room(t.views.len * @sizeOf(usize), @alignOf(usize));
-        const states = try w.place(State, t.states);
-        for (0..t.states.len / width) |row| inline for (comptime std.enums.values(Topic)) |topic| {
-            const i = row * width + @backingInt(topic);
-            const T = Answer(topic);
-            const state = t.states[i].load(.monotonic);
-            const to: ?usize = switch (state) {
-                vacant => null,
-                ready => blk: {
-                    const answer: *const T = @ptrCast(@alignCast(t.views[i]));
-                    // Such a body has a file of its own.
-                    if (T == query.Stored) if (!w.above.keeps(answer.kind, answer.body)) {
-                        w.view(State, states + i * @sizeOf(State)).* = .init(vacant);
-                        break :blk null;
-                    };
-                    break :blk try w.place(T, answer[0..1]);
+        const pages = try w.room(t.pages.len * @sizeOf(usize), @alignOf(usize));
+        for (t.pages, 0..) |*p, i| if (p.load(.monotonic)) |from| {
+            const copy = try w.room(@sizeOf(Page), @alignOf(Page));
+            w.point(pages + i * @sizeOf(usize), copy);
+            switch (@as(Topic, @fromBackingInt(@intCast(i % width)))) {
+                inline else => |topic| for (&from.states, from.views, 0..) |*state, view, k| if (try answered(topic, w, state.load(.monotonic), view)) |x| {
+                    w.view(Page, copy).states[k] = .init(state.load(.monotonic));
+                    w.point(copy + @offsetOf(Page, "views") + k * @sizeOf(usize), x);
                 },
-                noisy => blk: {
-                    const pair: *const Noisy(T) = @alignCast(@fieldParentPtr("value", @as(*const T, @ptrCast(@alignCast(t.views[i])))));
-                    break :blk try w.place(Noisy(T), pair[0..1]) + @offsetOf(Noisy(T), "value");
-                },
-                reported, cycle => try w.place([]const Fault, @as([*]const []const Fault, @ptrCast(@alignCast(t.views[i])))[0..1]),
-                else => unreachable,
-            };
-            if (to) |x| w.point(views + i * @sizeOf(usize), x);
+            }
         };
         w.view(Table, at).lock = .{};
         w.view(Table, at).waiting = .empty;
         w.view(Table, at).bodies = .init(0);
-        w.point(at + @offsetOf(Table, "states"), states);
-        w.point(at + @offsetOf(Table, "views"), views);
+        w.point(at + @offsetOf(Table, "pages"), pages);
     }
 
-    /// The answer at `at`, once it is there and nothing was refused for it.
-    pub fn clean(t: *const Table, comptime topic: Topic, at: usize) ?*const Answer(topic) {
-        if (t.states[at].load(.acquire) != ready) return null;
-        return @ptrCast(@alignCast(t.views[at]));
+    /// Where the image has the answer in `view`, or null if it gets none.
+    fn answered(comptime topic: Topic, w: anytype, state: u32, view: *const anyopaque) @TypeOf(w.*).Error!?usize {
+        const T = Answer(topic);
+        switch (state) {
+            vacant => return null,
+            ready => {
+                const answer: *const T = @ptrCast(@alignCast(view));
+                // Such a body has a file of its own.
+                if (T == query.Stored) if (!w.above.keeps(answer.kind, answer.body)) return null;
+                return try w.place(T, answer[0..1]);
+            },
+            noisy => {
+                const pair: *const Noisy(T) = @alignCast(@fieldParentPtr("value", @as(*const T, @ptrCast(@alignCast(view)))));
+                return try w.place(Noisy(T), pair[0..1]) + @offsetOf(Noisy(T), "value");
+            },
+            reported, cycle => return try w.place([]const Fault, @as([*]const []const Fault, @ptrCast(@alignCast(view)))[0..1]),
+            else => unreachable,
+        }
     }
 
-    fn slot(t: *Table, index: usize, topic: Topic) Slot {
-        const i = index * width + @backingInt(topic);
-        return .{ .state = &t.states[i], .view = &t.views[i] };
+    /// The answer about the definition at `row`, once it is there, with or without faults.
+    pub fn found(t: *const Table, comptime topic: Topic, row: usize) ?*const Answer(topic) {
+        const at = t.peek(row, topic) orelse return null;
+        const state = at.state.load(.acquire) & ~parked;
+        return if (state == ready or state == noisy) @ptrCast(@alignCast(at.view.*)) else null;
+    }
+
+    /// The answer about the definition at `row`, once it is there and nothing was refused for it.
+    pub fn clean(t: *const Table, comptime topic: Topic, row: usize) ?*const Answer(topic) {
+        const at = t.peek(row, topic) orelse return null;
+        return if (at.state.load(.acquire) == ready) @ptrCast(@alignCast(at.view.*)) else null;
+    }
+
+    fn pageOf(row: usize, topic: Topic) usize {
+        return row / page * width + @backingInt(topic);
+    }
+
+    /// Null where nobody asked yet.
+    fn peek(t: *const Table, row: usize, topic: Topic) ?Slot {
+        const x = t.pages[pageOf(row, topic)].load(.acquire) orelse return null;
+        return .{ .state = &x.states[row % page], .view = &x.views[row % page] };
+    }
+
+    /// `a` lives as long as the answers.
+    fn slot(t: *Table, a: A, row: usize, topic: Topic) A.Error!Slot {
+        if (t.peek(row, topic)) |known| return known;
+        const new = try a.create(Page);
+        new.states = @splat(.init(vacant));
+        if (t.pages[pageOf(row, topic)].cmpxchgStrong(null, new, .release, .monotonic) != null) a.destroy(new);
+        return t.peek(row, topic).?;
     }
 
     fn connect(t: *Table, q: anytype, edge: Edge) query.Error!bool {
@@ -204,7 +242,7 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
         return q.fail(if (q.stack.items.len != 0) q.stack.items[q.stack.items.len - 1].def else .{ .crate = @intCast(@backingInt(q.current)), .index = 0 }, "the library asks about a crate above it");
     }
     const table = &q.db.memo;
-    const slot = table.slot(q.db.position(d), topic);
+    const slot = try table.slot(q.a, q.db.position(d), topic);
     const state = slot.state;
     const step: Step = .{ .def = d, .topic = topic };
     const record = reads.from(q);
@@ -284,7 +322,7 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
 pub fn explain(q: anytype, d: Def) void {
     const base = if (q.db.base) |base| if (d.crate < base.crates.len) base else null else null;
     const table, const position = if (base) |b| .{ &b.memo, b.position(d) } else .{ &q.db.memo, q.db.position(d) };
-    const slot = table.slot(position, .typeOf);
+    const slot = table.peek(position, .typeOf) orelse return;
     if (slot.state.load(.acquire) & ~parked != noisy) return;
     const list = causes(Answer(.typeOf), @ptrCast(@alignCast(slot.view.*)));
     if (list.len != 0) q.why = list[0];
@@ -305,10 +343,9 @@ fn refusal(slot: Table.Slot) []const Fault {
 fn below(q: anytype, base: anytype, d: Def, comptime topic: Topic, comptime compute: anytype) query.Error!*const Answer(topic) {
     const T = Answer(topic);
     const home = base.homeOf(d);
-    const slot = home.memo.slot(home.position(d), topic);
     var asked: ?query.Error!*const T = null;
     while (true) {
-        switch (slot.state.load(.acquire)) {
+        if (home.memo.peek(home.position(d), topic)) |slot| switch (slot.state.load(.acquire)) {
             ready => return @ptrCast(@alignCast(slot.view.*)),
             noisy => {
                 const view: *const T = @ptrCast(@alignCast(slot.view.*));
@@ -325,7 +362,7 @@ fn below(q: anytype, base: anytype, d: Def, comptime topic: Topic, comptime comp
                 return error.Cycle;
             },
             else => {},
-        }
+        };
         const w = try q.reader();
         // An answer that is not remembered is only known to who computed it.
         if (asked) |answer| {

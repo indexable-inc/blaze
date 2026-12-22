@@ -77,8 +77,15 @@ lie in one file for each crate, in `~/.blaze/store/bodies-1`:
   other found is made again. A build that made bodies which the file lacks writes it again with both.
 - The header has the key and a sum over the tables, and each body a sum of its own, checked when it is looked up. What
   does not match counts as absent, and the next writer writes the file whole.
-- A program on a layer that others share (`db.common`) cannot open the store: its graphs of dependencies may be
-  unproved.
+- A program on a layer that others share (`db.common`) uses the files like any other. The layer holds terms and
+  lowered instances, which are copies. Bodies and graphs stay with the program, so none outlives its mapping.
+- New bodies and graphs of the dependencies lie in memory of their own (`db.passing`, `.file`). A build checks at depth
+  `.graph`, which keeps each proved graph for the code, so `settle` writes those too. When `blaze build` has
+  checked everything, `Bodies.settle` writes the files, reads each answer from its file from then on, and gives that
+  memory back as a whole before code is made. What no file can have is copied. If this fails, all stays in memory and
+  the build says so. No question may run meanwhile. The questions of a graph keep their address, which names them.
+- A plan has one unit where scripts or macros and the program compile a package the same. Two units with one key would
+  leave the crate and all that depend on it without a file.
 - Faults, refusals and bodies that name a function which the compiler made are not stored.
 - After a build wrote files, `prune` deletes those that were not mapped for longest, until at most 8 GiB are left and
   the disk has 10 GiB free. Mapping a file that is older than a day marks it used. What a killed writer left goes
@@ -103,7 +110,8 @@ rows, and the data. The optimiser that sees more than one function runs later, s
 differently, and below one with a type that must be used up. A flipped byte or a short file costs only the check. Two
 writers and a killed one, in each order of their steps, leave a whole file. After a power loss a file can have its name
 and none, some or zeros of its bytes: it is refused as `TornRecord` and written again. A mapped file can be replaced and
-removed, and who mapped it keeps the old bytes; on Windows only CI runs that test.
+removed, and who mapped it keeps the old bytes; on Windows only CI runs that test. A program that
+reads its own bodies from the files goes on with the same bytes, and nothing is left in the memory for new ones.
 
 Not tested: one crate's instances below two programs.
 

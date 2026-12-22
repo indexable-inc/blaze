@@ -11,9 +11,9 @@ const C = lower.Context;
 const V = ssa.ValueId;
 pub const length = @import("../layout/query.zig").length;
 
-pub fn shape(ts: ty.Types, table: ?*const places.records_api.Table, t: ty.Ty) anyerror!layout.Layout {
+pub fn shape(ts: ty.Types, table: ?*const places.records_api.Table, t: ty.Ty) anyerror!layout.Extent {
     const arr = ts.get(t).array;
-    return layout.array(try values.layoutOf(ts, table, arr.elem), try length(ts, arr.len));
+    return (try values.layoutOf(ts, table, arr.elem)).times(try length(ts, arr.len));
 }
 
 /// The widest load whose multiples fill `size`.

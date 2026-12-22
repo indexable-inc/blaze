@@ -52,6 +52,7 @@ pub fn clauses(c: anytype, of: Def) !T {
             }
             try list.append(c.a, .of(.ty, try fold.eraseFree(c.ts, pred)));
         }
+        if (alone(c.q, d)) break;
         const parent = c.q.parent(d) orelse break;
         switch (c.q.kind(parent)) {
             .trait => {
@@ -74,6 +75,17 @@ pub fn clauses(c: anytype, of: Def) !T {
     } else return error.PredicateParentDepth;
     try staticSupers(c, &list);
     return c.ts.list(list.items);
+}
+
+/// A constant inside a type names no parameter, so it does not get the bounds around it either. One in a where clause
+/// would need its own value to know them.
+fn alone(q: anytype, d: Def) bool {
+    if (comptime !@hasField(@TypeOf(q.*), "db")) return false;
+    if (q.kind(d) != .anon_const) return false;
+    return switch (q.column(d, .const_context)) {
+        .argument, .array_length, .parameter => !@import("../../items/data.zig").hasFeature(q, .{ .crate = d.crate, .index = 0 }, "generic_const_exprs"),
+        .repeat_count, .condition, .inline_body => false,
+    };
 }
 
 /// `T: Tr` also says `T: 'static` when `Tr` or a supertrait does.
@@ -250,21 +262,19 @@ pub const Waits = struct {
     }
 
     /// Whether an equal goal answers for this one from now on.
-    fn repeats(w: *Waits, c: anytype, i: u32, pred: T) !bool {
+    fn repeats(w: *Waits, c: anytype, i: u32) !bool {
         const goal = w.slots.items[i].goal;
-        // A value that is written as a projection has to be normalized first: the proof does it.
-        switch (c.ts.get(goal.pred)) {
-            .is_projection => |p| if (c.ts.flags(p.term.term()).has_alias) return false,
-            else => {},
-        }
-        var key = pred;
-        const value: ?T = switch (c.ts.get(pred)) {
-            .is_projection => |p| if (p.regions == 0 and p.term.sort == .ty) blk: {
+        var key = goal.pred;
+        const value: ?T = switch (c.ts.get(goal.pred)) {
+            .is_projection => |p| blk: {
+                // A value that is written as a projection has to be normalized first: the proof does it.
+                if (c.ts.flags(p.term.term()).has_alias) return false;
+                if (p.regions != 0 or p.term.sort != .ty) break :blk null;
                 var bare = p;
                 bare.term = .of(.ty, .err);
                 key = try c.ts.make(.{ .is_projection = bare });
                 break :blk p.term.term();
-            } else null,
+            },
             else => null,
         };
         const slot = try w.first.getOrPut(c.a, key);
@@ -450,10 +460,11 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
 
 fn settle(c: anytype, s: anytype, i: u32) !void {
     const slot = &c.waits.slots.items[i];
+    // What it reads of the variables stays: the proof, an expansion and the next turn read the same.
+    slot.goal.pred = try c.table.resolve(slot.goal.pred);
     const g = slot.goal;
     // One without variables is proved from a cache, and then owes at its own expression.
-    const pred = try c.table.resolve(g.pred);
-    if (c.ts.flags(pred).has_infer and try c.waits.repeats(c, i, pred)) {
+    if (g.pred.isLocal() and try c.waits.repeats(c, i)) {
         slot.state = .done;
         c.waits.live -= 1;
         return;
@@ -733,6 +744,8 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
         }
         try argument(c, a, param.term(), hint);
     }
+    // As in rustc: `let g = hint::<u16>(P::put); g(&&1u16)` passes a `&u16`, which the bound on `hint`'s parameter says.
+    if (comptime @hasField(@TypeOf(c.*), "waits")) try solve(c, false);
     if (has_closures) {
         // Later arguments can determine the types of earlier closure parameters.
         for (values, inputs, hints) |a, param, hint| if (c.b.exprs[@backingInt(a)] == .closure) {
@@ -1075,6 +1088,7 @@ fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: 
 
 /// Record the steps from the receiver to the method that was found.
 fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick) !T {
+    try assoc.destructor(c, e, p.candidate.parent);
     const base = chain[chain.len - 1];
     const kind = c.ts.get(base);
     const array: ?T = if (chain.len > 1 and c.ts.tag(chain[chain.len - 2]) == .array) chain[chain.len - 2] else null;
@@ -1191,7 +1205,7 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
                 return it.remaining;
             }
         };
-        pub fn implsOf(_: *Self, d: Def, _: query.SelfKey) Iter {
+        pub fn implsOf(_: *Self, _: ?ids.Crate, d: Def, _: query.SelfKey) Iter {
             return .{ .remaining = if (d == tr) rule else null };
         }
     };
@@ -1250,7 +1264,7 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
     const tys = try ts.list(&.{ .of(.ty, receiver), .of(.ty, .bool) });
     var q: Q = .{
         .inherent = .{ .trait = null, .self = .i32, .items = &.{Q.func}, .has_defaults = false },
-        .impl_rule = .{ .trait = .{ .def = Q.tr, .args = args, .polarity = .positive, .constness = .not }, .self = .i32, .items = &.{}, .has_defaults = false },
+        .impl_rule = .{ .trait = .{ .def = Q.tr, .args = args, .polarity = .positive, .constness = .not, .any_lifetimes = true }, .self = .i32, .items = &.{}, .has_defaults = false },
         .sig = try ts.make(.{ .sig = .{ .tys = tys, .flags = .{}, .abi = .empty } }),
         .goals = .{try ts.make(.{ .is_trait = .{ .trait = Q.tr, .args = args, .regions = 0, .polarity = .positive, .constness = .not } })},
     };
@@ -1261,7 +1275,7 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
     b.fields = &.{};
     b.expr_origins = &.{.{ .place = .{ .node = .none, .buffer = @fromBackingInt(0) }, .token = @fromBackingInt(0) }};
     var cache: solver.Cache = .{};
-    var c: Context = .{ .cache = &cache, .a = a, .ts = ts, .q = &q, .b = &b, .table = .init(a, ts), .input = receiver };
+    var c: Context = .{ .cache = &cache, .a = a, .ts = ts, .q = &q, .b = &b, .table = .init(a, ts, null), .input = receiver };
     defer c.table.deinit();
     defer c.pending.deinit(a);
     defer c.waits.deinit(a);

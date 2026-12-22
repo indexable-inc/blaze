@@ -63,10 +63,14 @@ const Shapes = []std.atomic.Value(u64);
 
 const Bucket = struct { defs: []const Def = &.{}, shapes: Shapes = &.{} };
 
+pub const Viewer = struct { crate: *const anyopaque, sees: *const fn (*const anyopaque, ids.Crate) bool };
+
 pub const ImplIterator = struct {
     now: Bucket,
     later: Bucket = .{},
     at: usize = 0,
+    /// Who asks. An impl that this crate cannot see is no candidate.
+    from: ?Viewer = null,
     /// Candidates whose known shape excludes this one are skipped.
     want: Shape = .{},
     /// A shape is of the impl's header, so to skip one is to read that.
@@ -75,6 +79,7 @@ pub const ImplIterator = struct {
     pub fn next(it: *ImplIterator) ?Def {
         while (true) {
             for (it.now.defs[it.at..], it.now.shapes[it.at..], it.at + 1..) |d, *shape, after| {
+                if (it.from) |v| if (!v.sees(v.crate, d.owner())) continue;
                 if (it.want.excludes(.{ .lanes = shape.load(.monotonic) })) {
                     if (it.reads) |r| r.step(d, impl_topic);
                     continue;
@@ -114,12 +119,17 @@ pub const Index = struct {
         var b: Builder = .{ .a = q.a, .scratch = scratch.allocator() };
         b.index.base = self.base;
         if (self.base) |base| try b.index.unplaced.appendSlice(q.a, base.unplaced.items);
-        for (defs) |d| switch (q.kind(d)) {
+        for (defs) |d| if (d != Def.none) switch (q.kind(d)) {
             .impl => {
                 const path = q.node(d).item_impl.trait;
                 var tr = Def.none;
                 if (path != .none) {
                     if (q.path(d, path)) |p| {
+                        // The names step has the fault, which can be the want of a script's output.
+                        if (p.res == .err) {
+                            try b.refuse(q.report(d, .blocked, "refused name"), d);
+                            continue;
+                        }
                         if (p.unresolved == 0 and p.res == .def and (q.kind(p.res.def) == .trait or q.kind(p.res.def) == .trait_alias)) tr = p.res.def;
                     }
                     if (tr == Def.none) {
@@ -128,12 +138,17 @@ pub const Index = struct {
                     }
                 }
                 // A failed self type may match any receiver for this trait.
+                var reported = false;
                 const k: SelfKey = if (q.typeOf(d)) |t| SelfKey.of(q.types, t) else |err| switch (err) {
                     error.OutOfMemory, error.GapTermSpace => return err,
-                    error.Cycle, error.Reported => .any,
+                    error.Reported => blk: {
+                        reported = true;
+                        break :blk .any;
+                    },
+                    error.Cycle => .any,
                 };
                 if (tr == Def.none and k == .any) {
-                    try b.reject(q, d, "unresolved inherent impl self type");
+                    if (reported) try b.refuse(error.Reported, d) else try b.reject(q, d, "unresolved inherent impl self type");
                     for (q.children(d)) |item| try b.add(.failed(q.name(item)), d);
                     continue;
                 }
@@ -215,8 +230,12 @@ const Builder = struct {
     const Link = struct { prev: u32, def: Def };
 
     fn reject(b: *Builder, q: anytype, d: Def, reason: []const u8) A.Error!void {
+        return b.refuse(q.fail(d, reason), d);
+    }
+    /// `said` is what the report of why gave.
+    fn refuse(b: *Builder, said: anyerror, d: Def) A.Error!void {
         try b.index.unplaced.append(b.a, d);
-        if (q.fail(d, reason) == error.OutOfMemory) return error.OutOfMemory;
+        if (said == error.OutOfMemory) return error.OutOfMemory;
     }
 
     fn add(b: *Builder, key: Key, d: Def) A.Error!void {

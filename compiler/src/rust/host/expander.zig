@@ -66,9 +66,10 @@ pub const Macros = struct {
     why: []const S = &.{},
     /// Set when a macro was given every file of the package that calls it.
     wide: *std.atomic.Value(bool),
-    twin: ?Twin = null,
     /// Collects the answers of the plan.
     given: ?*Given = null,
+    /// Counts the runs, for a test.
+    started: ?*usize = null,
 
     /// What macros gave to the crates of a plan, whoever gave it and in whatever order.
     pub const Given = struct {
@@ -93,15 +94,6 @@ pub const Macros = struct {
             for (g.list.items) |one| h.update(&one);
             return cache.finish(&h);
         }
-    };
-
-    /// Runs a second program of the same macro crate on every packet, to compare what two compilers made.
-    pub const Twin = struct {
-        context: *anyopaque,
-        /// Null when there is no second program.
-        program: *const fn (*anyopaque, A, Digest) anyerror!?S,
-        /// `other` is null when the second program failed, and `why` says how.
-        compared: *const fn (*anyopaque, Digest, usize, S, ?S, S) anyerror!void,
     };
 
     pub fn stored(a: A, store: images.Store, records: Dir, keys: []const ?Digest) !Macros {
@@ -374,7 +366,7 @@ const Run = struct {
         r.pending = .empty;
         var works: std.ArrayList(Work) = .empty;
         for (now) |*w| {
-            w.alone = r.identify(w, r.caller.macros.tools) catch |err| {
+            r.identified(w) catch |err| {
                 try r.failed(w.call, err, w.why);
                 continue;
             };
@@ -390,21 +382,65 @@ const Run = struct {
         }
     }
 
+    /// Sets its key. A call that asked for its positions in an earlier run gets them at once.
+    fn identified(r: *Run, w: *Work) !void {
+        w.alone = try r.identify(w, r.caller.macros.tools);
+        if (w.places.len == 0 and try Transcript.load(r.a, r.caller.macros.records, r.caller.macros.io, asks(w)) != null) try r.placed(w);
+    }
+
+    fn placed(r: *Run, w: *Work) !void {
+        try r.locate(w);
+        w.alone = try r.identify(w, r.caller.macros.tools);
+    }
+
+    /// The key of the note that a call, sent without positions, asked for them.
+    fn asks(w: *const Work) Digest {
+        var h = Hash.init(.{});
+        cache.add(&h, "positions");
+        cache.add(&h, &w.alone);
+        return cache.finish(&h);
+    }
+
     /// What one run said about a call, and which calls the macro remembered then.
-    const Ran = struct { after: ?Digest, said: union(enum) { answer: batch.Reading.One, failed: struct { err: anyerror, detail: S } } };
+    const Ran = struct {
+        after: ?Digest,
+        said: union(enum) { answer: batch.Reading.One, failed: struct { err: anyerror, detail: S } },
+
+        fn asked(x: Ran) bool {
+            return x.said == .answer and x.said.answer.answer == .positions;
+        }
+    };
 
     /// The calls of one macro crate, in order. What is not stored runs together, before it is known which calls the
     /// macro remembers. So an answer counts only if it came after the same calls that are settled by then.
-    fn group(r: *Run, works: []const Work) !void {
+    /// A call that asks for its positions gets them in its turn, and so does each that asked in the same run: one by
+    /// one, every one of them would make what ran after it worthless.
+    fn group(r: *Run, works: []Work) !void {
         const m = r.caller.macros;
         const slot = try r.caller.memories.getOrPutValue(r.c.a, works[0].home.id, .{});
         const memory = slot.value_ptr;
         const ran = try r.a.alloc(?Ran, works.len);
         @memset(ran, null);
+        // Set once answers were lost because a call before them changed something. Then each run has all that is left.
+        var lost = false;
         for (works, ran, 0..) |*w, *known, i| {
-            const key = w.key(memory.chain);
             const answer: ?batch.Reading.One = while (true) {
-                if (known.*) |x| if (std.meta.eql(x.after, memory.chain)) switch (x.said) {
+                const key = w.key(memory.chain);
+                if (known.*) |x| if (!std.meta.eql(x.after, memory.chain)) {
+                    lost = true;
+                } else if (x.asked()) {
+                    known.* = null;
+                    r.placed(w) catch |err| {
+                        try r.failed(w.call, err, "");
+                        break null;
+                    };
+                    for (works[i + 1 ..], ran[i + 1 ..]) |*other, *its| if (its.*) |y| if (y.asked()) {
+                        its.* = null;
+                        // Its own turn reports what is wrong with it.
+                        r.placed(other) catch |err| if (err == error.OutOfMemory) return err;
+                    };
+                    continue;
+                } else switch (x.said) {
                     .answer => |said| {
                         try (Transcript{ .generated = @splat(0), .stdout = said.bytes, .stderr = "" }).publish(m.records, m.io, key);
                         break said;
@@ -415,14 +451,14 @@ const Run = struct {
                     },
                 };
                 if (try r.load(w, key)) |x| break x;
-                try r.runMissing(works[i..], ran[i..], memory);
+                try r.runMissing(works[i..], ran[i..], memory, lost);
             };
             const one = answer orelse continue;
             try r.answered(w, one.bytes);
             // One that is asked again was never here for the macro.
             if (!try r.settle(w, one.answer) or !one.changed) continue;
             try memory.earlier.append(r.c.a, try kept(r.c.a, request(w)));
-            memory.chain = Memory.add(memory.chain, key);
+            memory.chain = Memory.add(memory.chain, w.key(memory.chain));
         }
     }
 
@@ -434,13 +470,15 @@ const Run = struct {
         return one;
     }
 
-    /// Runs the first call, and with it those after it that have no answer either.
-    fn runMissing(r: *Run, works: []const Work, ran: []?Ran, memory: *const Memory) !void {
+    /// Runs the first call, and with it those after it that have no answer either. `all`: also those whose answer
+    /// counts only if the calls before them change nothing.
+    fn runMissing(r: *Run, works: []const Work, ran: []?Ran, memory: *const Memory, all: bool) !void {
         var together: std.ArrayList(usize) = .empty;
         var bytes: usize = 0;
         for (works, 0..) |*w, i| {
             if (i != 0) {
                 if (w.wide != works[0].wide or together.items.len == most_calls) break;
+                if (!all) if (ran[i]) |x| if (std.meta.eql(x.after, memory.chain)) continue;
                 if (try r.load(w, w.key(memory.chain)) != null) continue;
                 if (bytes + w.input.len > most_input) break;
             }
@@ -483,6 +521,7 @@ const Run = struct {
         var chain = memory.chain;
         for (list, together, done) |*w, i, one| {
             ran[i] = .{ .after = chain, .said = .{ .answer = one } };
+            if (one.answer == .positions) try (Transcript{ .generated = @splat(0), .stdout = one.bytes, .stderr = "" }).publish(r.caller.macros.records, r.caller.macros.io, asks(w));
             if (one.changed) chain = Memory.add(chain, w.key(chain));
         }
     }
@@ -491,6 +530,7 @@ const Run = struct {
     fn start(r: *Run, works: []const Work, earlier: []const batch.Request, detail: *S) ![]const batch.Reading.One {
         const a = r.a;
         const m = r.caller.macros;
+        if (m.started) |n| n.* += 1;
         const g = try r.grant(works[0].wide);
         const requests = try a.alloc(batch.Request, earlier.len + works.len);
         @memcpy(requests[0..earlier.len], earlier);
@@ -508,17 +548,6 @@ const Run = struct {
         var runner: host.Runner = .{ .io = m.io, .worker = m.worker, .limits = .macros, .reads = reads, .program = .{ .library = m.library } };
         defer detail.* = runner.diagnostic;
         const ran = try runner.expand(a, works[0].home.program, g.source, out, try r.within(seen, works[0].wide, out), packet);
-        if (m.twin) |twin| if (try twin.program(twin.context, a, works[0].home.id)) |second| {
-            const beside = try join(a, &.{ out, "twin" });
-            try Dir.cwd().createDirPath(m.io, beside);
-            var again = runner;
-            again.diagnostic = "";
-            const other: ?S = if (again.expand(a, second, g.source, beside, try r.within(seen, works[0].wide, beside), packet)) |x| x.stdout else |err| blk: {
-                again.diagnostic = try std.fmt.allocPrint(a, "{t}: {s}", .{ err, again.diagnostic });
-                break :blk null;
-            };
-            try twin.compared(twin.context, works[0].home.id, works.len, ran.stdout, other, again.diagnostic);
-        };
         var reading: batch.Reading = .{ .bytes = .{ .rest = ran.stdout } };
         const done = try a.alloc(batch.Reading.One, requests.len);
         for (done, requests) |*one, q| one.* = try reading.next(a, q);
@@ -538,14 +567,7 @@ const Run = struct {
         const out = &r.answers[w.call];
         var more = w.*;
         switch (answer) {
-            .positions => {
-                r.locate(&more) catch |err| {
-                    try r.failed(w.call, err, "");
-                    return true;
-                };
-                try r.pending.append(r.a, more);
-                return false;
-            },
+            .positions => return error.MacroAskedAgain,
             .refused, .panicked => |why| if (!w.wide) {
                 more.wide = true;
                 more.why = why;
@@ -835,12 +857,21 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
     try Fixture.check(a, &m, dir, remembered, &.{ "ToldAB", "ToldABC" }, &.{});
     const edited = "m::keeps!{ D } m::same!{ m::tells!{ late } } m::keeps!{ B } m::tells!{} m::keeps!{ C }";
     try Fixture.check(a, &m, dir, edited, &.{ "ToldDB", "ToldDBC" }, &.{});
+    // Calls that change something and ask where they stand take one more run together, not one more each.
+    var runs: usize = 0;
+    m.started = &runs;
+    const counted = "m::counts!{}\nm::counts!{}\nm::counts!{}\nm::counts!{}\nm::counts!{}\nm::counts!{}\n";
+    const lines = [_]S{ "Counted1Line1", "Counted2Line2", "Counted3Line3", "Counted4Line4", "Counted5Line5", "Counted6Line6" };
+    try Fixture.check(a, &m, dir, counted, &lines, &.{});
+    try t.expectEqual(2, runs);
+    m.started = null;
     // No worker: every answer is a stored one. A moved call keeps its answer unless it asked for its place.
     m.worker = "/none";
     try Fixture.check(a, &m, dir, "#[derive(m::Show)] struct A { #[show] a: u8 }", &.{"AShown"}, &.{});
     try Fixture.check(a, &m, dir, "\n\n\n#[derive(m::Show)] struct A { #[show] a: u8 }", &.{"AShown"}, &.{});
     try Fixture.check(a, &m, dir, edited, &.{ "ToldDB", "ToldDBC" }, &.{});
     try Fixture.check(a, &m, dir, remembered, &.{ "ToldAB", "ToldABC" }, &.{});
+    try Fixture.check(a, &m, dir, counted, &lines, &.{});
     // It ran after others then, and they changed nothing that it could see.
     try Fixture.check(a, &m, dir, "#[derive(m::Show)] pub struct B;", &.{"BShown"}, &.{});
     try Fixture.check(a, &m, dir, "\n\n\n\n m::placed!{ x }", &.{}, &.{"placed: "});

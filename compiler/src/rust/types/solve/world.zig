@@ -80,7 +80,7 @@ pub const World = struct {
         const r = &w.rows[w.end];
         var it = std.mem.tokenizeScalar(u8, rule, ' ');
         const h = w.ts.get(try w.goal(it.next().?)).is_trait;
-        r.im = .{ .trait = .{ .def = h.trait, .args = h.args, .polarity = h.polarity, .constness = h.constness }, .self = w.ts.items(h.args)[0].term(), .items = if (h.trait == id('J')) &.{comptime id('$')} else &.{}, .has_defaults = false };
+        r.im = .{ .trait = .{ .def = h.trait, .args = h.args, .polarity = h.polarity, .constness = h.constness, .any_lifetimes = try @import("../outlives.zig").takesAny(w.ts, h.args) }, .self = w.ts.items(h.args)[0].term(), .items = if (h.trait == id('J')) &.{comptime id('$')} else &.{}, .has_defaults = false };
         for (&r.bound) |*b| b.* = try w.goal(it.next() orelse break);
         if (it.next() != null) return error.BadRule;
         r.g = gens(if (contains(rule, '1')) 2 else if (contains(rule, '0')) 1 else 0);
@@ -242,7 +242,7 @@ pub const World = struct {
             return null;
         }
     };
-    pub fn implsOf(w: *World, tr: Def, key: q.SelfKey) Iterator {
+    pub fn implsOf(w: *World, _: ?@import("../../ids.zig").Crate, tr: Def, key: q.SelfKey) Iterator {
         return .{ .w = w, .tr = tr, .key = key };
     }
 };
@@ -266,7 +266,7 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
     try w.add("+Mi");
     try w.add("+K0 ?D0");
     var cache: root.Cache = .{};
-    var table = infer.Table.init(a, ts);
+    var table = infer.Table.init(a, ts, null);
     defer table.deinit();
     var count: usize = 0;
     const Group = struct { env: []const u8 = "", yes: []const u8 = "", no: []const u8 = "" };
@@ -388,7 +388,7 @@ test "rust.types an answer found inside a cycle is the one that its goal has alo
         };
         for (case.rules) |rule| try w.add(rule);
         var cache: root.Cache = .{};
-        var table = infer.Table.init(a, ts);
+        var table = infer.Table.init(a, ts, null);
         defer table.deinit();
         const env = if (case.env.len == 0) T.no_args else try ts.list(&.{.of(.ty, try w.goal(case.env))});
         for (order) |i| {
@@ -421,7 +421,7 @@ test "rust.types adapter chain throughput and recursion limits" {
     const concrete = w.end;
     try w.add("Mi");
     var cache: root.Cache = .{};
-    var table = infer.Table.init(a, ts);
+    var table = infer.Table.init(a, ts, null);
     defer table.deinit();
     var s = root.Solver(*World).init(&w, &table, &cache, .no_args);
     const adapters = "mmmmmmmmmmmmmmmmmmmm";
@@ -474,7 +474,8 @@ test "rust.types adapter chain throughput and recursion limits" {
     try std.testing.expect((try other.normalize(&again)).status == .yes);
     try std.testing.expectEqual(nested, again);
     try std.testing.expectEqual(builds, cache.normalizations.load(.monotonic));
-    // A finished closure's proof is kept, in either size of cache. One that this table still infers is asked again.
+    // A finished closure's proof is kept, in either size of cache. One that this table still infers is asked again
+    // when the closure learns something.
     for ([_]struct { bool, bool, usize }{ .{ false, false, 1 }, .{ true, false, 1 }, .{ true, true, 2 } }) |case| {
         const wide, const open, const asked = case;
         var kept: root.Cache = .{};
@@ -484,7 +485,10 @@ test "rust.types adapter chain throughput and recursion limits" {
         defer s.cache = &cache;
         if (open) try table.setClosure(id('h'), try w.callable(id('h')));
         defer _ = table.closures.remove(id('h'));
-        for (0..2) |_| try std.testing.expectEqual(.yes, (try s.prove(try w.goal("Ch"))).status);
+        for (0..2) |_| {
+            for (0..2) |_| try std.testing.expectEqual(.yes, (try s.prove(try w.goal("Ch"))).status);
+            if (open) try table.setClosure(id('h'), try w.callable(id('h')));
+        }
         try std.testing.expectEqual(asked, kept.evaluations.load(.monotonic));
     }
     const x = try table.fresh(.ty, .general);

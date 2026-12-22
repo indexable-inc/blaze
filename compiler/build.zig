@@ -80,6 +80,8 @@ fn buildBlaze(b: *std.Build) void {
         const beside = b.addInstallArtifact(macros, .{ .dest_dir = .{ .override = .bin } });
         tools.dependOn(&beside.step);
         user_step.dependOn(&beside.step);
+        // A changed bridge needs a new library but no script again, so a score brings its own.
+        score_step.dependOn(&beside.step);
         // Loaded into each script, so it holds nothing but its own four functions.
         const parents = b.addLibrary(.{ .name = "blaze-host-parents", .linkage = .dynamic, .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true, .strip = true }) });
         parents.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/parents.c") });
@@ -174,6 +176,8 @@ fn buildBlaze(b: *std.Build) void {
             .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
         });
         binary.stack_size = stack_bytes;
+        // Compiled code calls routines that a test exports, and finds them with dlsym. ELF hides them from it otherwise.
+        binary.rdynamic = true;
         const runner = b.addRunArtifact(binary);
         if (correctness) b.step("test-link", "Link the correctness suite without running it").dependOn(&binary.step);
         runner.has_side_effects = true;
