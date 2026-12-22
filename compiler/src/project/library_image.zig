@@ -3,6 +3,7 @@
 //! One file for everything, and not a record for each body: reading the names again would cost a build as much as all
 //! the bodies that it needs, and records would leave that.
 const std = @import("std");
+const dense = @import("../store/dense.zig");
 const builtin = @import("builtin");
 const heap_image = @import("../store/heap_image.zig");
 const session = @import("../rust/session.zig");
@@ -20,11 +21,15 @@ const kept = 2;
 pub const Root = struct {
     global: *Global,
     db: *session.Database,
-    uses: @import("scripts.zig").Uses = .{},
+    uses: @import("replay.zig").Uses = .{},
     // The last one is copied first: the others point to parts of crates.
     crates: []const *const names.Crate,
 };
-pub const Image = heap_image.Image(Root);
+const sources = @import("sources");
+/// What the library's answers can hold: every error that their makers name, and those of the standard library's
+/// numbers and memory.
+const Errors = sources.library_errors || A.Error || std.fmt.ParseIntError || error{ Overflow, Underflow, DivisionByZero, NegativeDenominator, UnexpectedRemainder };
+pub const Image = heap_image.Image(Root, Errors);
 
 const Above = struct {
     pub fn instances(_: Above, w: anytype, from: *const anyopaque) !usize {
@@ -45,7 +50,7 @@ const Above = struct {
     }
 };
 
-/// Where the image of one library for one compiler lies.
+/// Where the image of one library lies.
 pub const Place = struct {
     io: Io,
     home: S,
@@ -55,19 +60,21 @@ pub const Place = struct {
     /// changes meanwhile has another key at the next build.
     pub fn of(a: A, io: Io, home: S, dir: S, o: Options, scripts: S) !Place {
         var h = std.crypto.hash.Blake3.init(.{});
-        h.update("library image 2");
-        h.update(&try @import("../store/artifact_cache.zig").compilerId(io));
+        h.update("library image 5");
+        // Not the program: another one with the same sources writes the same image.
+        h.update(&sources.library);
+        text(&h, heap_image.layout_rules);
         for ([_]S{ dir, o.host, o.target, scripts }) |s| text(&h, s);
         for (o.features) |s| text(&h, s);
         h.update(&.{ @intFromBool(o.default_features), @intFromBool(o.testing), @intFromBool(o.use_lock) });
-        h.update(std.mem.asBytes(&try tree(a, io, dir)));
+        h.update(dense.one(&try tree(a, io, dir)));
         var key: heap_image.Key = undefined;
         h.final(&key);
         return .{ .io = io, .home = home, .key = key };
     }
 
     fn text(h: *std.crypto.hash.Blake3, s: S) void {
-        h.update(std.mem.asBytes(&@as(u64, s.len)));
+        h.update(dense.one(&@as(u64, s.len)));
         h.update(s);
     }
 
@@ -94,12 +101,13 @@ pub const Place = struct {
     }
 
     /// Nobody may ask the library anything meanwhile.
-    pub fn save(p: Place, backing: A, root: Root, expected: usize) !usize {
+    /// `strange` gets the error that an answer holds and `Errors` does not have.
+    pub fn save(p: Place, strange: *?anyerror, backing: A, root: Root, expected: usize) !usize {
         // `load` refuses there too, so that nothing below is part of that compiler.
         if (builtin.os.tag == .windows) return error.GapImageMapping;
         const dir = try p.open();
         defer dir.close(p.io);
-        const size = try Image.save(Above{}, backing, p.io, dir, &p.name(), p.key, &root, expected);
+        const size = try Image.save(Above{}, strange, backing, p.io, dir, &p.name(), p.key, &root, expected);
         try prune(p.io, dir);
         return size;
     }
@@ -119,7 +127,7 @@ fn tree(a: A, io: Io, dir: S) !u128 {
         if (stat.kind == .sym_link) return error.LibraryHasLink;
         var h = std.crypto.hash.Blake3.init(.{});
         h.update(entry.path);
-        for ([_]i128{ stat.size, stat.inode, stat.mtime.nanoseconds, stat.ctime.nanoseconds }) |n| h.update(std.mem.asBytes(&n));
+        for ([_]i128{ stat.size, stat.inode, stat.mtime.nanoseconds, stat.ctime.nanoseconds }) |n| h.update(dense.one(&n));
         var out: [16]u8 = undefined;
         h.final(&out);
         sum +%= @bitCast(out);
@@ -218,7 +226,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
             const text = try std.mem.concat(mem, u8, &.{ "#![feature(no_core)] #![no_core] #![no_main] #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { ", program, " }" });
             try compile.onTop(mem, &front, text, null, &product, .rust2024, &.{.{ .name = "base", .crate = l.front.crates.items[0] }});
             var hits: usize = 0;
-            const made = try mono.native.compile(mem, t.io, root, .aarch64_macos, &product.module, &hits);
+            const made = try @import("../rust/mono/native.zig").compile(mem, t.io, root, .aarch64_macos, &product.module, &hits);
             const file = try std.fs.path.join(mem, &.{ root, "program" });
             try made.write(mem, t.io, file, product.entry, "program");
             out.code = try Io.Dir.cwd().readFileAlloc(t.io, file, mem, .unlimited);

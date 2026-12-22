@@ -8,6 +8,7 @@
 //! where its tokens stand, when it asks, and the files of the package, when it
 //! did not succeed without them. Each then belongs to the key.
 const std = @import("std");
+const dense = @import("../../store/dense.zig");
 const builtin = @import("builtin");
 const host = @import("mod.zig");
 const images = @import("images.zig");
@@ -270,7 +271,7 @@ const Run = struct {
     fn identify(r: *Run, w: *Work) !void {
         const g = try r.grant(w.wide);
         var h = Hash.init(.{});
-        for ([_]S{ "expansion-v2", r.caller.macros.tools, macros.program, &w.home.id, std.fs.path.basename(w.home.program), std.mem.asBytes(&w.index), w.input, if (w.args == null) "" else "attribute", w.args orelse "", if (w.wide) "package" else "manifest", g.source, &g.digest }) |part| cache.add(&h, part);
+        for ([_]S{ "expansion-v2", r.caller.macros.tools, macros.program, &w.home.id, std.fs.path.basename(w.home.program), dense.one(&w.index), w.input, if (w.args == null) "" else "attribute", w.args orelse "", if (w.wide) "package" else "manifest", g.source, &g.digest }) |part| cache.add(&h, part);
         for (r.env) |v| {
             cache.add(&h, v.name);
             cache.add(&h, v.value);
@@ -278,10 +279,10 @@ const Run = struct {
         cache.add(&h, if (r.caller.output) |o| &o.digest else "");
         for (w.places) |p| {
             cache.add(&h, p.file);
-            for ([_]u64{ p.start, p.end, p.line, p.column }) |n| cache.add(&h, std.mem.asBytes(&n));
+            for ([_]u64{ p.start, p.end, p.line, p.column }) |n| cache.add(&h, dense.one(&n));
             cache.add(&h, p.text orelse "");
-            cache.add(&h, std.mem.asBytes(&p.context));
-            cache.add(&h, std.mem.asBytes(&p.call));
+            cache.add(&h, dense.one(&p.context));
+            cache.add(&h, dense.one(&p.call));
         }
         // They have numbers too, which the ones that the macro makes come after.
         if (w.variables.len != 0) {
@@ -441,7 +442,7 @@ const Run = struct {
         var h = std.hash.Wyhash.init(0);
         var at = call;
         while (true) {
-            h.update(std.mem.asBytes(&@backingInt(at.node)));
+            h.update(dense.one(&@backingInt(at.node)));
             at = switch (r.c.sources()[@backingInt(at.buffer)].from) {
                 .file => |file| {
                     h.update(file);

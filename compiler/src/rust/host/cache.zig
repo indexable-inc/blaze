@@ -2,6 +2,7 @@
 //! A rerun directive cannot narrow the read grant. Hash the entire grant so
 //! an omitted rerun line cannot hide an input from the cache.
 const std = @import("std");
+const dense = @import("../../store/dense.zig");
 const host = @import("mod.zig");
 const Env = @import("../package/model.zig").Env;
 const Unit = @import("../package/units.zig").Unit;
@@ -262,7 +263,7 @@ pub const Cache = struct {
         } else if (self.store) |dir| {
             // Before the transcript, which counts only with them.
             const asked = try beside(a, id, ".asked");
-            if (self.runner.asked.len == 0) try gone(dir, io, asked) else try dir.writeFile(io, .{ .sub_path = asked, .data = std.mem.sliceAsBytes(self.runner.asked) });
+            if (self.runner.asked.len == 0) try gone(dir, io, asked) else try dir.writeFile(io, .{ .sub_path = asked, .data = dense.bytes(self.runner.asked) });
             const transcript = Transcript{ .generated = generated, .stdout = result.stdout, .stderr = result.stderr };
             try transcript.publish(dir, io, id);
         }
