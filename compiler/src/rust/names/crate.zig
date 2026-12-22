@@ -692,7 +692,10 @@ pub const Crate = struct {
             if (in_constant) .constant_local else .outer_local
         else
             .unresolved_path;
-        try c.fault(p, code, c.text(seg[0]));
+        // The first segment that names nothing.
+        var last: usize = 0;
+        if (code == .unresolved_path) while (last + 1 < seg.len and c.table.resolve(scope_id, .types, seg[0 .. last + 1], begin) != null) : (last += 1) {};
+        try c.fault(p, code, c.text(seg[last]));
         return .{ .res = .err };
     }
     pub fn add(c: *Crate, r: defs.Row, m: attrs_mod.Attrs) !Def {
