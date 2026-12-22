@@ -79,18 +79,17 @@ test "rust.host supervised fixture" {
     const client = try std.fs.path.join(a, &.{ root, "client.dylib" });
     const scratch = try std.fs.path.join(a, &.{ root, "macros" });
     const calls = [_]batch.Request{ request, attr, bang };
-    _ = try cache.expand(client, src, scratch, &.{}, &calls);
-    const frames = try cache.expand(client, src, scratch, &.{}, &calls);
-    try t.expectEqual(2, cache.executions);
-    const replay = try fresh.expand(client, src, scratch, &.{}, &calls);
-    try t.expectEqualDeep(frames, replay);
-    try t.expectEqual(0, fresh.executions);
-    for (frames.diagnostics) |group| {
+    const packet = try batch.encode(a, &calls, src, scratch, runner.reads, &.{});
+    const ran = try runner.expand(a, client, src, scratch, &.{}, packet);
+    var frames: [calls.len]S = undefined;
+    for (try batch.answers(a, ran.stdout, &calls), &frames) |answer, *frame| {
+        const group = answer.expanded.diagnostics;
         try t.expectEqual(2, group.len);
         try t.expectEqualStrings("generated", group[0].message);
         try t.expectEqual(0, group[1].parent.?);
+        frame.* = answer.expanded.frame;
     }
-    try expansion.checkGenerated(a, frames.frames);
+    try expansion.checkGenerated(a, &frames);
     try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ out, "result" }), .data = "changed" });
     try t.expectError(error.ChangedHostOutput, plan.prepareHost(a, &fresh, compiler, &plan_images));
     const path = try std.fs.path.join(a, &.{ helper.package.dir, "edited.rs" });

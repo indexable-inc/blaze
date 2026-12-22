@@ -23,19 +23,17 @@ zig build host-rustc -j2 -p "$root/tools"
 mv "$root/tools/bin/blaze-rustc" "$root/rustc"
 zig build host-macros -j2 -p "$root/tools"
 mv "$root/tools/bin/libblaze-macro-host.dylib" "$root/macros.dylib"
+sed '/^#\[proc_macro/d' src/rust/host/fixture_macros.rs >"$root/macros.rs"
 cat src/rust/host/macro_program.rs - >"$root/macro_program.rs" <<'RUST'
-static ENTRIES: [Entry; 2] = [
+static ENTRIES: [Entry; 6] = [
     Entry { client: Client::expand1(macros::same), attribute: 0 },
     Entry { client: Client::expand1(macros::opens), attribute: 0 },
+    Entry { client: Client::expand1(macros::show), attribute: 0 },
+    Entry { client: Client::expand1(macros::placed), attribute: 0 },
+    Entry { client: Client::expand1(macros::reads), attribute: 0 },
+    Entry { client: Client::expand1(macros::crash), attribute: 0 },
 ];
-mod macros {
-    use proc_macro::{Ident, Span, TokenStream, TokenTree};
-    pub fn same(input: TokenStream) -> TokenStream { input }
-    pub fn opens(_: TokenStream) -> TokenStream {
-        let open = std::fs::read_dir("..").is_ok() || std::fs::read("/etc/hosts").is_ok() || std::env::var_os("BLAZE_MACRO_HOST").is_some();
-        TokenTree::Ident(Ident::new(if open { "true" } else { "false" }, Span::call_site())).into()
-    }
-}
+mod macros;
 RUST
 rustc +nightly-2026-11-15 -Ccodegen-units=1 --edition 2024 "$root/macro_program.rs" -o "$root/macro_program"
 rustc +nightly-2026-11-15 -vV >"$root/version"
