@@ -49,13 +49,7 @@ const Place = enum {
 fn statement(p: *P, place: Place) E!I {
     const at = p.at();
     const fragment = place != .listed;
-<<<<<<< HEAD
-    if (p.tag() == .open_none and p.tokens.origin != .file and p.tokens.origin.at(p.pos).forward_only) {
-||||||| 7547f3fb3b
-    if (p.tag() == .open_none and p.tokens.origin != null and p.tokens.origin.?[p.pos].forward_only) {
-=======
-    if (p.tag() == .open_none and p.tokens.origin != null and p.tokens.origin.?[p.pos].wrap != .syntax) {
->>>>>>> rust/body-1221
+    if (p.tag() == .open_none and p.tokens.origin != .file and p.tokens.origin.at(p.pos).wrap != .syntax) {
         _ = p.bump();
         const inner = try statement(p, .captured);
         _ = try p.expect(.close_none);

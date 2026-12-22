@@ -74,8 +74,7 @@ pub fn path(p: *P, mode: Mode) E!t.Index {
 
 /// The `<` of a fragment `$p:path` or `$t:ty`, which starts arguments wherever the fragment is put.
 pub fn captured(p: *P, ahead: u32) bool {
-    const origin = p.tokens.origin orelse return false;
-    return lt(p.peek(ahead)) and origin[p.pos + ahead].arguments;
+    return lt(p.peek(ahead)) and p.tokens.origin != .file and p.tokens.origin.at(p.pos + ahead).arguments;
 }
 
 fn segments(p: *P, mode: Mode) E!void {
@@ -85,15 +84,7 @@ fn segments(p: *P, mode: Mode) E!void {
         if (mode != .simple) {
             const fish = p.tag() == .colon_colon and (lt(p.peek(1)) or (mode == .ty and p.peek(1) == .l_paren));
             if (fish) _ = p.bump();
-<<<<<<< HEAD
-            const captured = lt(p.tag()) and p.tokens.origin != .file and p.tokens.origin.at(p.pos).arguments;
-            if (fish or mode == .ty or captured) {
-||||||| 7547f3fb3b
-            const captured = lt(p.tag()) and if (p.tokens.origin) |o| o[p.pos].arguments else false;
-            if (fish or mode == .ty or captured) {
-=======
             if (fish or mode == .ty or captured(p, 0)) {
->>>>>>> rust/body-1221
                 if (lt(p.tag())) args = try angles(p) else if (p.tag() == .l_paren) args = try parens(p);
             }
         }

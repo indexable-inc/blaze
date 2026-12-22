@@ -185,7 +185,7 @@ pub const Tokens = struct {
                     .past = @intCast(x.span.token - runs.items[last].first),
                     .joint = x.joint,
                     .spacing = x.spacing,
-                    .forward_only = x.forward_only,
+                    .wrap = x.wrap,
                     .dollar = x.dollar,
                     .arguments = x.arguments,
                 };
@@ -207,7 +207,7 @@ pub const Tokens = struct {
                 x.span.token >= r.first and x.span.token - r.first <= std.math.maxInt(@FieldType(Word, "past"));
         }
     };
-    const Word = packed struct(u32) { run: u12, past: u14, joint: bool, spacing: Spacing, forward_only: bool, dollar: bool, arguments: bool };
+    const Word = packed struct(u32) { run: u12, past: u13, joint: bool, spacing: Spacing, wrap: Wrap, dollar: bool, arguments: bool };
     pub const Kept = struct {
         const most = 1 << 12;
         words: []const Word,
@@ -222,7 +222,7 @@ pub const Tokens = struct {
                 .edition = run.edition,
                 .joint = w.joint,
                 .spacing = w.spacing,
-                .forward_only = w.forward_only,
+                .wrap = w.wrap,
                 .dollar = w.dollar,
                 .arguments = w.arguments,
             };
@@ -267,7 +267,7 @@ test "rust.syntax kept origins are the ones that were made" {
             .edition = r.enumValue(ids.Edition),
             .joint = r.boolean(),
             .spacing = r.enumValue(Tokens.Spacing),
-            .forward_only = r.boolean(),
+            .wrap = r.enumValue(Tokens.Wrap),
             .dollar = r.boolean(),
             .arguments = r.boolean(),
         };
