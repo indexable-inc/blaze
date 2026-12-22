@@ -62,6 +62,7 @@ pub const Crate = struct {
     langs: List(Item) = .empty,
     diagnostics: List(Item) = .empty,
     issues: List(defs.Fault) = .empty,
+    direct: Map(ids.Span, Def) = .empty,
     results: Map(Place, defs.Partial) = .empty,
     outputs: Map(Place, Place) = .empty,
     provided: Map(Place, Tokens) = .empty,
@@ -208,6 +209,7 @@ pub const Crate = struct {
         var scope_id = c.scope(owner);
         const tok = t.token(t.list(q.segments)[0]);
         const v = c.view(p.buffer);
+        if (c.direct.get(.{ .buffer = p.buffer, .token = @backingInt(tok) })) |target| return .{ .res = .{ .def = target } };
         const ctx = v.tokens.context(@backingInt(tok));
         if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len) {
             const d = c.contexts.items[@backingInt(ctx) - 1];
@@ -392,4 +394,36 @@ test "rust.names prelude, module attributes, opaque expressions and exported con
     try std.testing.expectEqual(4, c.sources().len);
     try std.testing.expectEqual(c.total, c.resolved);
     try std.testing.expect(c.lookup(c.table.prelude.?, .values, try c.intern("Arg")) != null);
+}
+
+test "rust.names builtin dispatch uses declared keys and ignores local shadows" {
+    const fixture = struct {
+        fn read(_: A, _: Str) anyerror!Str {
+            return
+            \\#[lang="panic"] pub fn fail(s:&str)->! {loop {}}
+            \\#[rustc_builtin_macro(assert)] macro_rules! check { () => {} }
+            \\#[rustc_builtin_macro(module_path)] macro_rules! location { () => {} }
+            \\mod nested { fn f(fail:bool){check!(fail);let _=location!();} }
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(Symbols);
+    try syms.init(a);
+    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
+    for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
+    try std.testing.expectEqual(0, c.faults().len);
+    try std.testing.expectEqual(3, c.sources().len);
+    try std.testing.expectEqualStrings("\"sample::nested\"", c.view(@fromBackingInt(2)).word(0));
+    var seen = false;
+    var it = c.results.iterator();
+    while (it.next()) |e| {
+        if (@backingInt(e.key_ptr.buffer) == 1 and e.value_ptr.res == .def) {
+            try std.testing.expectEqual(c.langItems()[0].def, e.value_ptr.res.def);
+            seen = true;
+        }
+    }
+    try std.testing.expect(seen);
 }

@@ -261,12 +261,12 @@ const Walk = struct {
         const p = call.place;
         const x = c.ast(p.buffer).as(.item_macro_call, p.node);
         try c.record(.{ .buffer = p.buffer, .node = x.path }, .{ .res = .{ .def = d } });
-        const tokens = try checked(c, d, p, x.args) orelse return;
+        const tokens = try checked(c, d, p, x.args, call.ctx.scope) orelse return;
         try w.output(call.ctx, p, tokens);
     }
 };
-fn checked(c: *Crate, d: Def, p: Place, args: tree.Range) !?@import("../syntax/tokens.zig").Tokens {
-    return invoke(c, d, p, args) catch |err| {
+fn checked(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !?@import("../syntax/tokens.zig").Tokens {
+    return invoke(c, d, p, args, scope) catch |err| {
         if (err == error.OutOfMemory) return err;
         try c.fault(p, switch (err) {
             error.Ambiguous => .ambiguous,
@@ -276,7 +276,7 @@ fn checked(c: *Crate, d: Def, p: Place, args: tree.Range) !?@import("../syntax/t
         return null;
     };
 }
-fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range) !@import("../syntax/tokens.zig").Tokens {
+fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import("../syntax/tokens.zig").Tokens {
     const h = c.home(d);
     const r = c.row(d);
     const m = h.metadata.items[d.index];
@@ -284,9 +284,7 @@ fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range) !@import("../syntax/tok
     const first = @backingInt(args.start);
     const last = @backingInt(args.end);
     if (m.builtin) |key| {
-        const source = c.sources()[@backingInt(p.buffer)];
-        const file = if (source.from == .file) source.from.file else null;
-        return @import("builtin.zig").run(c.a, c.text(if (key == .empty) r.name else key), input, first, last, .{ .cfg = c.options.cfg, .env = c.options.env, .file = file, .source = c.data.items[@backingInt(p.buffer)].src, .offset = if (input.tokens.starts) |s| s[@backingInt(source.tree.token(p.node))] else null, .read = c.options.read });
+        return @import("builtin.zig").expand(c, h, scope, c.text(if (key == .empty) r.name else key), p, first, last);
     }
     const v = h.view(r.place.buffer);
     const node = h.ast(r.place.buffer).get(r.place.node);
@@ -343,7 +341,7 @@ pub fn expandBody(c: *Crate, owner: Def, p: Place, n: tree.Index, args: tree.Ran
             return c.fault(p, .gap, c.text(seg[seg.len - 1]));
         };
         try c.record(path, .{ .res = .{ .def = d } });
-        break :blk try checked(c, d, p, args) orelse return;
+        break :blk try checked(c, d, p, args, c.scope(owner)) orelse return;
     };
     const v = tt.index(c.a, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
     _ = try c.parse(v, "", .{ .call = p }, kind);

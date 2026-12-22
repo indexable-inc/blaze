@@ -26,6 +26,7 @@ pub const Options = struct {
 };
 
 const Key = enum {
+    assert,
     cfg,
     cfg_select,
     concat,
@@ -52,6 +53,7 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
     const tags = v.tokens.tags;
     const last = if (end > start and tags[end - 1] == .comma) end - 1 else end;
     switch (key) {
+        .assert => return error.MissingLanguageItem,
         .cfg => {
             const yes = try cfg.eval(v, start, last, opts.cfg);
             return literal(a, v, start, if (yes) .kw_true else .kw_false, "");
@@ -371,4 +373,82 @@ test "rust.names builtin values, selected token origins and unsupported lowering
     try t.expectError(error.UnsupportedBuiltin, run(a, "unknown", empty, 0, 0, opts));
     const arg = try tt.lex(a, symbols, "\"{}\"", .rust2024);
     try t.expectError(error.FormatArgumentsLowering, run(a, "format_args", arg, 0, 1, opts));
+}
+
+const Crate = @import("crate.zig").Crate;
+const Place = @import("defs.zig").Place;
+
+fn lang(c: *const Crate, comptime word: []const u8) ?ids.Def {
+    for (c.langItems()) |item| if (std.mem.eql(u8, c.text(item.name), word)) return item.def;
+    return null;
+}
+
+fn moduleName(c: *const Crate, scope: ids.Def) ![]const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    var d = scope;
+    while (d != ids.Def.none) : (d = c.row(d).parent) if (c.row(d).kind == .module) {
+        try parts.append(c.a, c.text(c.row(d).name));
+    };
+    std.mem.reverse([]const u8, parts.items);
+    return std.mem.join(c.a, "::", parts.items);
+}
+
+pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: Place, start: u32, end: u32) !Tokens {
+    const v = c.view(p.buffer);
+    var at = p;
+    while (c.sources()[@backingInt(at.buffer)].from == .call) at = c.sources()[@backingInt(at.buffer)].from.call;
+    const file = c.sources()[@backingInt(at.buffer)];
+    const key = std.meta.stringToEnum(Key, name) orelse return error.UnsupportedBuiltin;
+    const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+    var options: Options = .{ .cfg = c.options.cfg, .env = c.options.env, .file = file.from.file, .source = c.data.items[@backingInt(at.buffer)].src, .offset = if (file.tokens.starts) |s| s[@backingInt(file.tree.token(at.node))] else null, .read = c.options.read };
+    if (key == .module_path) options.module = try moduleName(c, scope);
+    if (key == .assert) {
+        const panic = lang(h, "panic") orelse return error.MissingLanguageItem;
+        const result = try assertion(c.a, v, start, end, c.row(panic).name);
+        try c.direct.put(c.a, .{ .buffer = target, .token = @intCast(result.tags.len - 6) }, panic);
+        return result;
+    }
+    if (key == .option_env) {
+        const some = lang(h, "Some") orelse return error.MissingLanguageItem;
+        const none = lang(h, "None") orelse return error.MissingLanguageItem;
+        options.some_path = c.text(c.row(some).name);
+        options.none_path = c.text(c.row(none).name);
+        const result = try run(c.a, name, v, start, end, options);
+        const variant = if (result.tags.len == 2) none else some;
+        const row = h.row(variant);
+        if (h.lookup(row.parent, .values, row.name)) |res| {
+            const child = res.def;
+            if (h.row(child).kind != .constructor) return error.MissingConstructor;
+            try c.direct.put(c.a, .{ .buffer = target, .token = 0 }, child);
+            return result;
+        }
+        return error.MissingConstructor;
+    }
+    return run(c.a, name, v, start, end, options);
+}
+
+// Preserve call-site hygiene in the predicate. The generated callee resolves
+// directly to the language item, even when a local shadows its spelling.
+fn assertion(a: A, v: tt.View, start: u32, end: u32, panic: ids.Symbol) !Tokens {
+    if (start >= end) return error.MissingPredicate;
+    const parsed = try @import("../syntax/parse.zig").parse(a, &v.tokens, .expr, start);
+    if (parsed.tree.errors.items.len != 0 or parsed.end > end or parsed.end <= start) return error.InvalidPredicate;
+    const stop_at = parsed.end;
+    if (stop_at != end and (stop_at + 1 != end or v.tokens.tags[stop_at] != .comma)) return error.FormattedAssertion;
+    const msg = try std.mem.concat(a, u8, &.{ "assertion failed: ", try stringify(a, v, start, stop_at) });
+    const n: usize = stop_at - start;
+    const tags = try a.alloc(Tag, n + 11);
+    const text = try a.alloc(ids.Symbol, tags.len);
+    const origin = try a.alloc(Tokens.Origin, tags.len);
+    @memset(text, .empty);
+    @memset(origin, v.origin(start));
+    @memcpy(tags[0..3], &[_]Tag{ .kw_if, .bang, .l_paren });
+    text[0] = try v.symbols.intern("if");
+    @memcpy(tags[3..][0..n], v.tokens.tags[start..stop_at]);
+    @memcpy(text[3..][0..n], v.tokens.text[start..stop_at]);
+    for (origin[3..][0..n], start..) |*o, i| o.* = v.origin(@intCast(i));
+    @memcpy(tags[3 + n ..], &[_]Tag{ .r_paren, .l_brace, .ident, .l_paren, .str_lit, .r_paren, .r_brace, .eof });
+    text[n + 5] = panic;
+    text[n + 7] = try v.symbols.intern(try quote(a, msg, false));
+    return .{ .tags = tags, .text = text, .origin = origin, .edition = v.tokens.edition };
 }
