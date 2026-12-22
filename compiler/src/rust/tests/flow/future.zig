@@ -16,7 +16,7 @@ test "rust.flow coroutines are two machines over what they captured" {
             \\#[lang="future_trait"] trait F { #[lang="future_output"] type O; }
             \\#[lang="pin"] struct Holder<T>(T);
             \\#[lang="Context"] struct Task;
-            \\enum Step { #[lang="Ready"] Done(bool), #[lang="Pending"] Wait }
+            \\enum Step { #[lang="Ready"] Done(bool), #[lang="Pending"] Wait } enum May<T> { #[lang="Some"] One(T), #[lang="None"] No }
             \\#[lang="into_future"] fn start(x:bool)->bool { x }
             \\#[lang="poll"] fn advance(x:Holder<&mut bool>,t:&mut Task)->Step {loop{}}
             \\struct Owned; impl D for Owned { fn drop(&mut self) {} }
@@ -58,7 +58,9 @@ test "rust.flow coroutines are two machines over what they captured" {
             try std.testing.expectEqual(2 * row[1].len, children.items.len);
             for (children.items, 0..) |child, i| {
                 try flow.validate(&child);
-                try std.testing.expectEqual(2 - i % 2, child.args);
+                const frame = child.frame.?;
+                try std.testing.expectEqual(i % 2 == 0, frame.entry == .resume_);
+                try std.testing.expectEqual(row[1][i / 2], frame.states);
                 try std.testing.expectEqual(row[1][i / 2], child.blocks[0].terminator.switch_int.targets.len);
             }
         }
@@ -67,6 +69,7 @@ test "rust.flow coroutines are two machines over what they captured" {
 }
 
 const tasks =
+    \\ enum May<T>{#[lang="Some"] Some(T),#[lang="None"] None}
     \\ #[lang="pin"] struct Pin<P>(P); #[lang="Context"] struct Cx<'a>(&'a u8); enum Poll<T>{#[lang="Ready"] Ready(T),#[lang="Pending"] Pending}
     \\ #[lang="future_trait"] trait Future{#[lang="future_output"] type Output; #[lang="poll"] fn poll(s:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<Self::Output>;}
     \\ trait Into{type Output; type IntoFuture:Future<Output=Self::Output>; #[lang="into_future"] fn into_future(self)->Self::IntoFuture;}

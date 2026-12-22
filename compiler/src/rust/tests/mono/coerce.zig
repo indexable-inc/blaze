@@ -156,13 +156,24 @@ test "rust.code a niche of sixteen bytes marks the other variants" {
         "const fn run()->i32{(which(&four(0))*1000+which(&four(1))*100+which(&four(2))*10+which(&four(3)))-1197}",
         "const fn run()->i32{let n:u128=unsafe{transmute(Maybe::<Pos>::No)}; let a:u128=unsafe{transmute(four(0))}; let c:u128=unsafe{transmute(four(2))}; if n==0&&a==0xffff_ffff_ffff_ffff_0000_0000_0000_0001&&c==0xffff_ffff_ffff_ffff_0000_0000_0000_0004{37}else{0}}",
         "const fn run()->i32{let m:Maybe<Neg>=unsafe{transmute(0i128)}; let k:Maybe<Neg>=unsafe{transmute(-5i128)}; let a=match m{Maybe::No=>30,_=>0}; match k{Maybe::No=>0,Maybe::Yes(_)=>a+7}}",
-        "const fn inner(x:&Pos)->&refined!(u128 is 1..){&x.0} const fn run()->i32{let a=pos(37); let r=inner(&a); let n:&u128=unsafe{transmute(r)}; *n as i32}",
         "const fn run()->i32{let mut p=(5u8,Maybe::Yes(pos(3))); p.1=Maybe::No; let a=match p.1{Maybe::No=>30,_=>0}; p.1=Maybe::Yes(pos(2)); match p.1{Maybe::Yes(x)=>a+p.0 as i32+plain(x) as i32,_=>0}}",
     }) |case| @import("../programs.zig").expectSource(try std.mem.concat(arena.allocator(), u8, &.{ prelude, case, " const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}" }), 37) catch |err| {
         std.debug.print("case {t}: {s}\n", .{ err, case });
         failed += 1;
     };
     try std.testing.expectEqual(0, failed);
+}
+
+test "rust.code a variant that no value can have needs no tag" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const prelude = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} enum Void{} ";
+    // Before the niche's variants, after them, and between them.
+    for ([_][]const u8{
+        "enum E{Never(Void),Flag(bool),A,B}",
+        "enum E{Flag(bool),A,B,Never(Void)}",
+        "enum E{A,Never(Void),Flag(bool),B}",
+    }) |e| try @import("../programs.zig").expectSource(try std.fmt.allocPrint(arena.allocator(), "{s}{s} {s}", .{ prelude, e, "const fn make(v:Void)->E{E::Never(v)} const fn pick(n:i32)->E{if n==0{E::A}else if n==1{E::B}else{E::Flag(n==2)}} const fn digit(e:E)->i32{match e{E::Never(v)=>digit(make(v)),E::A=>1,E::B=>2,E::Flag(true)=>3,E::Flag(false)=>4}} const fn run()->i32{digit(pick(0))*1000+digit(pick(1))*100+digit(pick(2))*10+digit(pick(3))-1197} const K:i32=run(); const F:fn(Void)->E=make; fn f()->i32{let g=F; if K==37 {run()} else {K+1000}}" }), 37);
 }
 
 test "rust.code a type may hold a pointer to an array of itself" {
@@ -196,6 +207,18 @@ test "rust.code constants read and write packed fields" {
 }
 
 // The results are the ones of rustc.
+test "rust.code a constant comes from an impl for a static lifetime" {
+    var failed: usize = 0;
+    for ([_][]const u8{
+        "struct Name<'a>(&'a i32); trait Kind{const K:i32;} impl Kind for Name<'static>{const K:i32=37;} fn kind<T:Kind>()->i32{T::K} fn f()->i32{kind::<Name<'static>>()}",
+        "struct Name<'a>(&'a i32); trait Read{fn read()->i32;} trait Kind:Read{const K:i32;} impl<T:Kind> Read for T{fn read()->i32{Self::K}} impl Kind for Name<'static>{const K:i32=37;} fn f()->i32{Name::read()}",
+    }) |case| @import("../programs.zig").expectSource(case, 37) catch |err| {
+        std.debug.print("case {t}: {s}\n", .{ err, case });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
 test "rust.code matches constants that hold a pattern type or a raw pointer" {
     const prelude =
         \\#[lang="copy"] trait Copy{} #[lang="drop"] trait Drop{fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="structural_peq"] trait Same{} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;

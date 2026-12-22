@@ -4,6 +4,7 @@ const ty = @import("../types/ty.zig");
 const Repr = @import("../types/query.zig").Adt.Repr;
 const A = std.mem.Allocator;
 pub const Cache = @import("query.zig").Cache;
+pub const Frame = @import("query.zig").Frame;
 pub const Metadata = enum { none, length, vtable, foreign };
 pub const Class = enum { scalar, pair, aggregate, vector };
 pub fn mask(width: u8) u128 {

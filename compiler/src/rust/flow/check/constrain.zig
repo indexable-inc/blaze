@@ -115,6 +115,8 @@ pub fn Constraints(comptime Q: type) type {
         quiets: IdMap(T, bool) = .empty,
         erasures: IdMap(T, T) = .empty,
         projections: IdMap(T, T) = .empty,
+        /// Those whose value is being looked for, without lifetimes.
+        sought: IdMap(T, void) = .empty,
         fields: IdMap(Part, T) = .empty,
         sources: IdMap(T, []const Row) = .empty,
         lasting: IdMap(T, []const T) = .empty,
@@ -321,7 +323,7 @@ pub fn Constraints(comptime Q: type) type {
             var w: Land = .{ .s = s, .erased = erased };
             return w.visit(t);
         }
-        const Erased = enum { fresh, unknown, universal };
+        const Erased = enum { fresh, unknown, universal, eternal };
         const Land = struct {
             s: *S,
             erased: Erased,
@@ -337,6 +339,7 @@ pub fn Constraints(comptime Q: type) type {
                         .fresh => s.fresh(),
                         .unknown => s.term(unknown),
                         .universal => s.term(try s.universal()),
+                        .eternal => s.term(static),
                     },
                     .re_static => return s.term(static),
                     .re_infer, .re_bound => return t,
@@ -1168,7 +1171,14 @@ pub fn Constraints(comptime Q: type) type {
             if (slot.found_existing) return slot.value_ptr.*;
             slot.value_ptr.* = t;
             try s.spend();
-            const out = try s.value(t);
+            // The impl can take the value from this projection again, through `where F: FnMut(A) -> R`
+            // and a bound that says `R` is the projection. It stands for itself, and each round gives
+            // it new lifetimes: the ones that it came with are what the body says.
+            const bare = try s.erase(t);
+            if ((try s.sought.getOrPut(s.a, bare)).found_existing) return t;
+            defer _ = s.sought.remove(bare);
+            const found = try s.value(t);
+            const out = if (found != t and try s.erase(found) == bare) t else found;
             try s.projections.put(s.a, t, out);
             const alias = s.ts.get(t).alias;
             // Types keep it as itself where a bound such as `Self: Sub` hides the impl. All that they
@@ -1437,10 +1447,28 @@ pub fn Constraints(comptime Q: type) type {
                     const args = try s.land(v.args, .fresh);
                     try s.demand(v.def, args, 0);
                     try s.follow(c.written, v.def, args);
-                    if (!try s.quiet(t)) try s.sub(try s.land(try fold.subst(s.ts, try s.q.typeOf(v.def), args), .unknown), t);
+                    if (!try s.quiet(t)) {
+                        const block = s.q.kind(v.def) == .anon_const;
+                        const narrow = block and try s.eternal(v.def);
+                        const given = try s.land(try fold.subst(s.ts, try s.q.typeOf(v.def), args), if (!block) .unknown else if (narrow) .eternal else .fresh);
+                        if (block) try s.formed(given, 0);
+                        const guess = s.guess;
+                        defer s.guess = guess;
+                        // It can also be right for others that depend on each other.
+                        s.guess = guess or narrow;
+                        try s.sub(given, t);
+                    }
                 },
             }
             return t;
+        }
+        /// Where the block has no graph, its own check says why.
+        fn eternal(s: *S, block: Def) !bool {
+            if (comptime !@hasDecl(std.meta.Child(Q), "graph")) return false;
+            return switch ((try @import("../stored.zig").graph(s.q, block, false)).*) {
+                .family => |f| f.body.eternal,
+                .fault, .refused => false,
+            };
         }
         /// The arguments of `def` have the lifetimes that the source gives them, in types that are well formed.
         fn follow(s: *S, r: g.WrittenRange, def: Def, args: T) !void {
@@ -1965,6 +1993,16 @@ pub fn Constraints(comptime Q: type) type {
                     const wanted = try s.land(tys[tys.len - 1].term(), .fresh);
                     try s.implied(wanted, 0);
                     s.out = .returned;
+                    try s.sub(ret, wanted);
+                },
+                // `const { .. }`: its result has no written type, so the value has to be right for all
+                // lifetimes, and each use picks some. Else it has to be right for `'static`.
+                .anon_const => {
+                    s.out = .returned;
+                    if (try s.quiet(ret)) return;
+                    s.vague = true;
+                    const wanted = try s.declared(try s.q.typeOf(owner), if (s.b.eternal) .eternal else .universal);
+                    try s.implied(wanted, 0);
                     try s.sub(ret, wanted);
                 },
                 else => {

@@ -44,8 +44,8 @@ pub const Enum = struct {
         switch (result.info.tag) {
             // Its tag is no register word.
             .direct => |width| result.memory = width > 8,
-            // An explicit value beside fields needs a fixed representation, which has no niche.
-            .niche => if (explicit) return error.GapEnumNiche,
+            // E0732: a declared value beside fields needs a fixed representation, which has no niche.
+            .niche => if (explicit) return error.InvalidEnum,
             .single, .none => {},
         }
         if (!result.memory) for (variants, 0..) |types, i| {
@@ -137,12 +137,14 @@ pub const Enum = struct {
         if (word == 0 and tag != 0) return .{ .base = base, .size = tag };
         return .{ .base = base, .offset = if (e.payload) |p| @intCast(e.offset(p, 0)) else 0, .size = e.elem_width };
     }
+    /// The tag's bits, or null when the variant has none: it holds the niche, or no value of it can exist
+    /// and the layout left it out. Code that builds the latter is never reached.
     fn encoded(e: Enum, index: u32) !?u128 {
         if (index >= e.count) return error.InvalidVariant;
         return switch (e.info.tag) {
             .direct => |w| try e.value(index) & layout.mask(w),
             .none, .single => null,
-            .niche => |n| if (index == n.payload) null else (n.value +% (index - n.first)) & layout.mask(n.width),
+            .niche => |n| if (index == n.payload or index < n.first or index > n.last) null else (n.value +% (index - n.first)) & layout.mask(n.width),
         };
     }
     fn fields(e: Enum, ts: ty.Types, t: ty.Ty, body: *const g.Body, ag: @FieldType(g.Rvalue, "aggregate")) ![]const g.Operand {
