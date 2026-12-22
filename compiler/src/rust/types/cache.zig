@@ -7,7 +7,7 @@ const Def = @import("../ids.zig").Def;
 const A = std.mem.Allocator;
 const parking = std.Io.Threaded.global_single_threaded.io();
 
-pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, adt, trait, impl, closures, scalar };
+pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, adt, trait, impl, closures, scalar, unsizedTail };
 pub const Step = struct { def: Def, topic: Topic };
 pub const Fault = struct { def: Def, state: @import("../state.zig").State, reason: []const u8, path: []const Step = &.{} };
 

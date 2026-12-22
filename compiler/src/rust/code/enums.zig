@@ -273,6 +273,9 @@ const Database = struct {
     pub fn adt(db: *const Database, _: Def) !*const items.Adt {
         return &db.def;
     }
+    pub fn unsizedTail(_: *const Database, _: Def) !bool {
+        return false;
+    }
     pub fn typeOf(db: *const Database, _: Def) !ty.Ty {
         return db.elem;
     }
