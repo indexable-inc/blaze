@@ -25,8 +25,13 @@ const Error = A.Error || error{
 };
 
 pub fn run(a: A, template: View, start: u32, end: u32, input: View, captures: matching.Captures, context: ids.Context) Error!Tokens {
+    return marked(a, template, start, end, input, captures, .{ .context = context, .crate_keyword = context, .dollar_crate = context });
+}
+
+const Marks = struct { context: ids.Context, crate_keyword: ids.Context, dollar_crate: ids.Context };
+pub fn marked(a: A, template: View, start: u32, end: u32, input: View, captures: matching.Captures, marks: Marks) Error!Tokens {
     if (start > end or end >= template.tokens.tags.len) return error.InvalidTemplate;
-    var state: State = .{ .a = a, .template = template, .input = input, .captures = captures, .context = context };
+    var state: State = .{ .a = a, .template = template, .input = input, .captures = captures, .marks = marks };
     try state.emit(start, end, 0, 0);
     try state.append(.eof, .empty, state.mark(end));
     return .{
@@ -42,7 +47,7 @@ const State = struct {
     template: View,
     input: View,
     captures: matching.Captures,
-    context: ids.Context,
+    marks: Marks,
     rows: std.MultiArrayList(Row) = .empty,
     indices: [128]u32 = undefined,
     lengths: [128]u32 = undefined,
@@ -60,12 +65,14 @@ const State = struct {
 
     fn mark(s: *State, i: u32) Tokens.Origin {
         var origin = s.template.origin(i);
-        origin.context = s.context;
+        origin.context = s.marks.context;
         return origin;
     }
 
     fn literal(s: *State, i: u32) Error!void {
-        try s.append(s.template.tokens.tags[i], s.template.tokens.text[i], s.mark(i));
+        var origin = s.mark(i);
+        if (s.template.tokens.tags[i] == .kw_crate) origin.context = s.marks.crate_keyword;
+        try s.append(s.template.tokens.tags[i], s.template.tokens.text[i], origin);
     }
 
     fn intern(s: *State, bytes: []const u8) Error!Symbol {
@@ -93,7 +100,12 @@ const State = struct {
             }
             i += 1;
             switch (tags[i]) {
-                .dollar, .kw_crate => try s.literal(i),
+                .dollar => try s.literal(i),
+                .kw_crate => {
+                    var origin = s.mark(i);
+                    origin.context = s.marks.dollar_crate;
+                    try s.append(.kw_crate, s.template.tokens.text[i], origin);
+                },
                 .l_brace => {
                     const close = s.template.mate[i];
                     if (close >= end) return error.InvalidTemplate;
@@ -350,10 +362,12 @@ test "rust.names forward nonterminals and desugar documentation before matching"
     const forward = try tt.lex(a, symbols, "again! { $(#[$m])* $v fn $n() $b $($t)* }", .rust2021);
     const output = try tt.lex(a, symbols, "$(#[$m])* $v fn $n() $b", .rust2021);
     const relay = try tt.lex(a, symbols, "again! { $(#[$m])* $v fn $n() $b }", .rust2021);
+    const item = try tt.lex(a, symbols, "$i:item", .rust2021);
+    const whole = try matching.compile(a, item, 0, @intCast(item.tokens.tags.len - 1));
     const trees = try tt.lex(a, symbols, "$($x:tt)*", .rust2021);
     const pass = try matching.compile(a, trees, 0, @intCast(trees.tokens.tags.len - 1));
     const emit = try tt.lex(a, symbols, "$($x)*", .rust2021);
-    for ([_][]const u8{ "/// xyz\npub fn f() {} u8 i8", "#[allow(dead_code)] fn g() {}" }) |source| {
+    for ([_][]const u8{ "/// xyz\npub fn f() {} u8 i8", "#[allow(dead_code)] fn g() {}", "fn h() {}" }) |source| {
         const raw = try tt.lex(a, symbols, source, .rust2021);
         const input = try tt.macroInput(a, raw, 0, @intCast(raw.tokens.tags.len - 1));
         const first = (try matcher.match(a, input.view, input.start, input.end, parse)).?;
@@ -366,6 +380,7 @@ test "rust.names forward nonterminals and desugar documentation before matching"
         try t.expectEqual(1, parsed.tree.as(.root, .none).items.len);
         const wrapped = try run(a, relay, 0, @intCast(relay.tokens.tags.len - 1), input.view, first, @fromBackingInt(1));
         const args = try tt.index(a, symbols, wrapped, @fromBackingInt(1));
+        try t.expect((try whole.match(a, args, 3, args.mate[2], parse)) != null);
         const captured = (try pass.match(a, args, 3, args.mate[2], parse)).?;
         const relayed = try run(a, emit, 0, @intCast(emit.tokens.tags.len - 1), args, captured, @fromBackingInt(2));
         try t.expectEqualSlices(Tag, result.tags, relayed.tags);

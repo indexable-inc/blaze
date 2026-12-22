@@ -64,7 +64,7 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
                     continue;
                 }
             }
-            const result = try s.prove(g.pred);
+            const result = try proveGoal(c, &s, g.pred);
             switch (result.status) {
                 .yes => {},
                 .no => return c.fault(g.at, if (c.ts.tag(g.pred) == .is_projection) .projection_mismatch else .unsatisfied_bound, g.pred, .err),
@@ -81,6 +81,21 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
             return;
         }
     }
+}
+
+// The result variable of one projection can be constrained by another
+// projection from the return type. Compare their values in the same environment.
+fn proveGoal(c: anytype, s: anytype, pred: T) anyerror!solver.Result {
+    const first = try s.prove(pred);
+    if (first.status != .no or c.ts.tag(pred) != .is_projection) return first;
+    var goal = c.ts.get(pred).is_projection;
+    if (goal.regions != 0 or goal.term.sort != .ty) return first;
+    var rhs = try c.table.resolve(goal.term.term());
+    if (!c.ts.flags(rhs).has_alias) return first;
+    const normalized = try s.normalize(&rhs);
+    if (normalized.status != .yes) return normalized;
+    goal.term = .of(.ty, rhs);
+    return s.prove(try c.ts.make(.{ .is_projection = goal }));
 }
 
 pub fn freshArgs(c: anytype, def: Def) !T {
@@ -127,6 +142,12 @@ pub fn deferProjections(c: anytype, at: Expr, term: T) !T {
     for (obligations.items) |o| {
         const alias = switch (c.ts.get(o.alias)) {
             .alias => |a| a,
+            .ct_unevaluated => {
+                // Substitution preserves the constant's identity. Evaluation
+                // belongs to the solver only when equality needs its value.
+                try c.table.bind(o.target, o.alias);
+                continue;
+            },
             else => return error.UnevaluatedArgument,
         };
         if (alias.kind == .opaque_) {
@@ -211,7 +232,7 @@ fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, exp
     var output: ?T = null;
     var parent: Def = Def.none;
     for (env) |entry| {
-        const bound = closure.bound(c, entry.term()) orelse continue;
+        const bound = try closure.useBound(c, entry.term()) orelse continue;
         if (bound.self != callee or c.ts.tag(bound.input) != .tuple) continue;
         if (inputs != null and inputs.? != bound.input) return error.AmbiguousCallBound;
         inputs = bound.input;

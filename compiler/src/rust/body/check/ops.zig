@@ -142,15 +142,6 @@ fn array(ts: ty.Types, elem: T, n: u32) !T {
     return ts.make(.{ .array = .{ .elem = elem, .len = len } });
 }
 
-fn autoderef(c: anytype, base: E) anyerror!T {
-    var v = try c.expr(base, null);
-    while (c.ts.get(v) == .ref) {
-        v = c.table.shallow(c.ts.get(v).ref.ty);
-        try c.adjust(base, .{ .deref = null }, v);
-    }
-    return v;
-}
-
 pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
     const hint = if (expected) |v| c.ts.get(c.table.shallow(v)) else null;
     switch (c.b.exprs[@backingInt(e)]) {
@@ -212,20 +203,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             return array(c.ts, elem, r.len);
         },
         .field => |x| return operator.field(c, e, x, try c.expr(x.value, null)),
-        .index => |x| {
-            const v = try autoderef(c, x.value);
-            const idx = try c.expr(x.index, null);
-            const elem = switch (c.ts.get(v)) {
-                .array => |arr| arr.elem,
-                .slice => |s| s.elem,
-                else => return operator.index(c, e, x, v, idx),
-            };
-            if (idx == ty.Term.usize or (c.ts.tag(idx) == .infer and c.ts.get(idx).infer.kind == .int)) {
-                _ = try coerce(c, x.index, idx, .usize);
-                return elem;
-            }
-            return operator.index(c, e, x, v, idx);
-        },
+        .index => |x| return operator.index(c, e, x, try c.expr(x.value, null), try c.expr(x.index, null)),
         .use_temp => |child| return c.expr(child, expected),
         .assign_pat => return error.DestructuringAssignment,
         .const_block => |d| return c.anonymous(d, expected),

@@ -392,11 +392,16 @@ const Projection = struct {
     forward: []const u32 = &.{},
     back: []const u32 = &.{},
 
+    fn wrapper(v: View, i: u32) bool {
+        const tag = v.tokens.tags[i];
+        return (tag == .open_none or tag == .close_none) and v.origin(i).forward_only;
+    }
+
     fn init(a: A, v: View, first: u32, last: u32) !Projection {
         const raw: Projection = .{ .tokens_ = v.tokens };
         if (v.tokens.origin == null) return raw;
         var i = first;
-        while (i < last) : (i += 1) if (literalGroup(v, i)) break;
+        while (i < last) : (i += 1) if (literalGroup(v, i) or wrapper(v, i)) break;
         if (i == last) return raw;
         const len = last - first + 1;
         const forward = try a.alloc(u32, len);
@@ -406,20 +411,30 @@ const Projection = struct {
         const origins = try a.alloc(tokens.Tokens.Origin, len);
         i = first;
         var n: u32 = 0;
-        while (i < last) : (n += 1) {
+        // The parser sees a complete item even if its visibility, attributes
+        // and body arrived as separate opaque captures. End offsets include
+        // trailing closing wrappers but never the next fragment's opener.
+        back[0] = first;
+        while (i < last) {
+            if (wrapper(v, i)) {
+                forward[i - first] = n;
+                if (v.tokens.tags[i] == .close_none and v.mate[i] >= first and forward[v.mate[i] - first] < n) back[n] = i + 1;
+                i += 1;
+                continue;
+            }
             const group = literalGroup(v, i);
             const pos = i + @as(u32, @intFromBool(group));
             const end = if (group) i + 3 else i + 1;
             if (end > last) return error.InvalidFragment;
             @memset(forward[i - first .. end - first], n);
-            back[n] = i;
             tags[n] = v.tokens.tags[pos];
             text[n] = v.tokens.text[pos];
             origins[n] = v.origin(pos);
+            n += 1;
+            back[n] = end;
             i = end;
         }
         forward[last - first] = n;
-        back[n] = last;
         tags[n] = .eof;
         text[n] = .empty;
         origins[n] = v.origin(last);
@@ -428,6 +443,8 @@ const Projection = struct {
 };
 
 fn consume(projection: *const Projection, a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, last: u32, parse: ?Parser) !?u32 {
+    if ((kind == .item or kind == .stmt) and Projection.wrapper(input, at))
+        return consumePlain(projection, a, kind, edition, input, at, last, parse);
     if (input.tokens.tags[at] == .open_none) switch (kind) {
         .literal, .vis, .path, .meta, .block, .item, .stmt => {
             const close = input.mate[at];
@@ -468,7 +485,10 @@ fn consumePlain(projection: *const Projection, a: A, kind: Fragment, edition: id
     defer parsed.tree.deinit(a);
     if (parsed.tree.errors.items.len != 0 or parsed.end <= start) return error.InvalidFragment;
     const end = if (projection.back.len == 0) parsed.end else if (parsed.end < projection.back.len) projection.back[parsed.end] else return error.InvalidFragment;
-    if (end > last) return error.InvalidFragment;
+    if (end > last) {
+        if (projection.forward.len != 0 and projection.forward[last - projection.first] == parsed.end) return last;
+        return error.InvalidFragment;
+    }
     return end;
 }
 
