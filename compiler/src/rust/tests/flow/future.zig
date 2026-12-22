@@ -202,6 +202,8 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         \\ impl<P:?S+It> It for Bx<P>{type V=P::V;} trait Az{} impl It for dyn Az{type V=R<u8,u8>;}
         \\ trait Ap<A>{type V;} impl<F,A,Q> Ap<A> for F where F:FnOnce(A)->Q{type V=Q;} fn id(x:u8)->u8{x} fn st(x:&'static u8)->u8{1}
         \\ struct Hf<A,F:Ap<A>>(R<F::V,u8>,*const (A,F)); unsafe impl<A,F:Ap<A>> Send for Hf<A,F> where F::V:Send{} fn hf<A,F:Ap<A>>(f:F)->Hf<A,F>{loop{}}
+        \\ trait Sv{type V;} struct Dy<'l>(&'l u8); trait Fr<T>{} impl<'l,E:Az+'l> Fr<E> for Dy<'l>{} impl Az for u8{} trait In<T>{} impl<T,U:Fr<T>> In<U> for T{}
+        \\ struct Hg<X:Sv>(*const X); unsafe impl<X:Sv> Send for Hg<X> where X::V:In<Dy<'static>>{}
     ;
     // What rustc 1.102 says of each, in edition 2024.
     try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
@@ -213,6 +215,8 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<&u8,_>(|x:&u8|1u8); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(id); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(|x:u8|z); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
+        .{ "fn f<'a,X:Sv<V=u8>>(z:&'a u8,y:&'a X) {send(async move {let x=mk::<Hg<X>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
+        .{ "fn f<'a,X:Sv<V=u16>>(z:&'a u8,y:&'a X) {send(async move {let x=mk::<Hg<X>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
     });
     // The impl is only for an object that lives for ever, or the parameter has one lifetime. Nobody outside knows those of a local.
     try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{

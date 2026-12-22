@@ -255,7 +255,8 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
 /// Whether the language, not a trait, gives an operand its operators.
 fn builtin(ts: ty.Types, v: T) bool {
     return switch (ts.get(v)) {
-        .prim => |p| p != .str,
+        // `!` has the impls of the library.
+        .prim => |p| p != .str and p != .never,
         .infer => |x| x.kind != .general,
         else => false,
     };
@@ -361,6 +362,11 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const right = try calls.known(c, try c.expr(x.rhs, want));
             // The library's impl for raw pointers compares them with this same operator.
             const raw = comparison(x.op) and c.ts.tag(left) == .ptr and c.ts.tag(right) == .ptr;
+            // An operand that ends the function is a `bool` too.
+            if (logical and (left == T.never or right == T.never)) {
+                for ([_]T{ left, right }) |t| if (t != T.never and !try eq(&c.table, t, .bool)) return c.fault(e, .mismatched_types, t, .bool);
+                return .bool;
+            }
             if (!raw and (!builtin(c.ts, left) or !builtin(c.ts, right))) {
                 const out = try operator.binary(c, e, x, left, right, assign);
                 if (!assign and !comparison(x.op)) try throughReference(c, e, x.op, left, right, out);
@@ -493,6 +499,29 @@ pub fn class(ts: ty.Types, v: T) Class {
     };
 }
 // `as` treats every width alike. An operator on an arbitrary width is core's impl, so `class` leaves those out.
+/// A number written in a cast has the type of the target, so `0xffff_ffff_ff as u64` keeps its bits and `0x1b as char` is a `u8`.
+pub fn castLiteral(c: anytype, value: E, from: T, target: T) !void {
+    const own = c.ts.get(c.table.shallow(from));
+    if (own != .infer or own.infer.kind == .general) return;
+    var e = value;
+    while (true) switch (c.b.exprs[@backingInt(e)]) {
+        .lit => break,
+        .unary => |x| if (x.op == .deref) return else {
+            e = x.value;
+        },
+        .block => |x| e = x.tail.unwrap() orelse return,
+        else => return,
+    };
+    const to = c.table.shallow(target);
+    const k = castClass(c.ts, to);
+    const pointer_like = switch (c.ts.get(to)) {
+        .ptr, .fn_ptr, .fn_def => true,
+        else => false,
+    };
+    const written: T = if (own.infer.kind == .float) (if (k == .float) to else return) else if (integer(k)) to else if (k == .char) .prim(.u8) else if (pointer_like) .usize else return;
+    _ = try eq(&c.table, from, written);
+}
+
 fn castClass(ts: ty.Types, v: T) Class {
     const k = ts.get(v);
     return if (k != .arbitrary_int) class(ts, v) else if (k.arbitrary_int.value.signed) .signed else .unsigned;
@@ -705,6 +734,7 @@ pub fn validate(c: anytype) !void {
                 const rhs = class(c.ts, b);
                 // The right side coerced to the pointer when it was checked: `b` is what it was before.
                 if (comparison(x.op) and c.ts.tag(a) == .ptr) continue;
+                if (x.op == .and_ or x.op == .or_) if (a == T.never or b == T.never) continue;
                 if (k == .other or rhs == .other) return error.OverloadedBinary;
                 const valid = switch (x.op) {
                     .shl, .shr => integer(k) and integer(rhs),

@@ -40,7 +40,19 @@ pub fn collect(facts: *Facts, solver: anytype, h: *const hir.Body, t: *const typ
     for (h.exprs, 0..) |node, i| {
         const e: E = @fromBackingInt(@as(u32, @intCast(i)));
         const steps = w.adjustments(e);
-        if (steps.len != 0 and steps[0].kind == .borrow) try w.based(e, steps[0].kind.borrow.mutability);
+        if (steps.len != 0) switch (steps[0].kind) {
+            .borrow => |b| try w.based(e, b.mutability),
+            // `Deref::deref(&e)`.
+            .deref => |by| if (by) |mut| try w.based(e, mut),
+            else => {},
+        };
+        if (t.resolution[i] == .item) switch (node) {
+            .unary, .index => if (facts.projected.get(t.resolution[i].item.def)) |mut| {
+                const v = if (node == .index) node.index.value else node.unary.value;
+                if (w.adjustments(v).len == 0) try w.based(v, mut);
+            },
+            else => {},
+        };
         switch (node) {
             .match => |m| for (h.list(m.arms)) |arm| {
                 if (!try w.lends(m.value, arm.pat, false)) break;
@@ -107,7 +119,7 @@ fn examine(q: *Worker, d: ids.Def) anyerror!bool {
 fn Search(comptime S: type) type {
     return struct {
         const W = @This();
-        const limit = 128;
+        const limit = @import("../../nesting.zig").limit;
         facts: *Facts,
         solver: S,
         h: *const hir.Body,

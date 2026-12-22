@@ -192,7 +192,7 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
                 .overflow => return error.IndexObligationOverflow,
             }
         }
-        const next = try deref(c, &s, current) orelse break;
+        const next = try deref(c, &s, e, current) orelse break;
         try step(c, e, x.value, current, next, mutability(if (mut) .mutable else .shared));
         current = next;
     } else return error.IndexDerefDepth;
@@ -305,7 +305,7 @@ pub fn step(c: anytype, e: E, at: E, base: T, next: T, mut: ty.Mutability) !void
     if (!built_in and base.isLocal()) if (c.q.lang(.deref)) |tr| try @import("associated.zig").traitBound(c, e, tr, try c.ts.list(&.{.of(.ty, base)}));
 }
 
-pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
+pub fn deref(c: anytype, s: anytype, at: E, base: T) anyerror!?T {
     if (contents(c, base)) |t| return t;
     // Without the trait nothing can overload `*`.
     const tr = c.q.lang(.deref) orelse return null;
@@ -338,7 +338,9 @@ pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
                     // A field's `ArrayVec<S::Stack>` has a variable for `S::Stack` until its goal is solved.
                     try calls.solve(c, false);
                     const now = try c.table.resolve(base);
-                    return if (now == base) error.AmbiguousDerefTarget else deref(c, s, now);
+                    if (now != base) return deref(c, s, at, now);
+                    // `&SmallVec<?A>` is a `&[?X]`, and `?A` says what `?X` is once it has a type.
+                    to = try calls.deferProjections(c, at, to);
                 }
                 if (!try eq(&c.table, next, to)) return error.AmbiguousDerefTarget;
                 taken = true;
@@ -479,12 +481,12 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
                 try c.adjust(x.value, .{ .deref = null }, base);
                 continue;
             },
-            .param, .dynamic => {},
+            .param, .dynamic, .alias => {},
             .infer => return error.InferredFieldReceiver,
             else => return missing(c, e, base, hidden),
         }
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
-        const next = try deref(c, &s, base) orelse return missing(c, e, base, hidden);
+        const next = try deref(c, &s, e, base) orelse return missing(c, e, base, hidden);
         try step(c, e, x.value, base, next, mutability(if (mut) .mutable else .shared));
         base = next;
     }
@@ -496,7 +498,7 @@ fn missing(c: anytype, e: E, last: T, hidden: ?T) !T {
 }
 
 /// Whether dereferencing `from` arrives at what the reference `to` points at.
-pub fn reaches(c: anytype, from: T, to: T) anyerror!bool {
+pub fn reaches(c: anytype, e: E, from: T, to: T) anyerror!bool {
     const dest = c.ts.get(to);
     if (dest != .ref or c.ts.tag(from) != .ref) return false;
     const target = c.table.shallow(dest.ref.ty);
@@ -506,7 +508,7 @@ pub fn reaches(c: anytype, from: T, to: T) anyerror!bool {
     for (0..64) |_| {
         base = switch (c.ts.get(base)) {
             .ref => |r| if (dest.ref.mutability == .mut and r.mutability != .mut) return false else c.table.shallow(r.ty),
-            .adt, .param, .dynamic, .alias => try deref(c, &s, base) orelse return false,
+            .adt, .param, .dynamic, .alias => try deref(c, &s, e, base) orelse return false,
             else => return false,
         };
         if (c.ts.tag(base) == .infer) return false;
@@ -527,7 +529,7 @@ pub fn coerceReference(c: anytype, e: E, from: T, to: T) anyerror!T {
                 try c.adjust(e, .{ .deref = null }, base);
             },
             .adt, .param, .dynamic, .alias => {
-                const next = try deref(c, &s, base) orelse break;
+                const next = try deref(c, &s, e, base) orelse break;
                 try step(c, e, e, base, next, dest.mutability);
                 base = next;
             },

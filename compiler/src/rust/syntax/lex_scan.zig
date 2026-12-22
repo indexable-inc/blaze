@@ -1,6 +1,6 @@
 //! One classifier for both streams. Parser recovery historically allows
-//! non-XID bytes and leaves string suffixes for the parser. The index
-//! validates boundaries and keeps suffixes attached for workspace scans.
+//! non-XID bytes. The index validates boundaries. A suffix belongs to its
+//! literal in both: a macro sees one token, and whoever reads the value refuses it.
 const std = @import("std");
 const Tag = @import("lexer.zig").TokenTag;
 const runs = @import("lex_runs.zig");
@@ -254,8 +254,7 @@ pub fn Scanner(comptime policy: enum { parser, index }) type {
                     while (n < hashes and at(s, i) == '#') : (n += 1) i += 1;
                     if (n != hashes) continue;
                 }
-                if (parser) return tok(tag, i);
-                return tok(if (raw and hashes > 255) .invalid else tag, suffix(f, s, i));
+                return tok(if (!parser and raw and hashes > 255) .invalid else tag, suffix(f, s, i));
             }
             return tok(if (parser) tag else .invalid, s.len);
         }
@@ -309,7 +308,10 @@ pub fn Scanner(comptime policy: enum { parser, index }) type {
         }
 
         fn single(comptime f: bool, s: []const u8, comptime byte: bool) Token {
-            if (parser) return if (byte) tok(.byte_lit, scanCharLit(s, 2)) else scanTick(f, s);
+            if (parser) {
+                const t = if (byte) tok(.byte_lit, scanCharLit(s, 2)) else scanTick(f, s);
+                return if (t.tag != .lifetime and t.end > 1 and s[t.end - 1] == '\'') tok(t.tag, suffix(f, s, t.end)) else t;
+            }
             var i: usize = if (byte) 2 else 1;
             if (!byte and (first(s, i) or std.ascii.isDigit(at(s, i)))) {
                 if (at(s, 1) == 'r' and at(s, 2) == '#' and first(s, 3)) return tok(.lifetime, idEnd(f, s, 3));

@@ -15,60 +15,16 @@ pub const program = @embedFile("macro_program.rs");
 
 pub const Kind = enum { bang, attribute, derive };
 /// `name` is the function. Only its order here numbers it in the program.
-pub const Macro = struct { name: S, kind: Kind, location: host.server.Location };
+pub const Macro = struct { name: S, kind: Kind };
 
-threadlocal var reading: std.Io = undefined;
-fn read(a: A, path: S) anyerror!S {
-    return std.Io.Dir.cwd().readFileAlloc(reading, path, a, .limited(16 << 20));
-}
-
-/// The macros a crate defines. They stand in its root module, so nothing that
-/// an unresolved import leaves out can hide one.
-pub fn defined(a: A, io: std.Io, unit: Unit) ![]const Macro {
-    reading = io;
-    var flags: std.ArrayList(S) = .empty;
-    var values: std.ArrayList(cfg.Value) = .empty;
-    for (unit.cfgs) |flag| {
-        if (std.mem.findScalar(u8, flag, '=')) |eq| {
-            try values.append(a, .{ .key = flag[0..eq], .value = std.mem.trim(u8, flag[eq + 1 ..], "\"") });
-        } else try flags.append(a, flag);
-    }
-    const symbols = try a.create(names.Symbols);
-    try symbols.init(a);
-    const c = try a.create(names.Crate);
-    c.* = try names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = unit.crate_name, .file = unit.root, .read = read, .edition = unit.edition, .cfg = .{ .flags = flags.items, .values = values.items, .features = unit.features } });
-    const list = try registered(a, c);
-    const out = try a.alloc(Macro, list.len);
-    for (out, list) |*m, found| {
-        const row = c.row(found.def);
-        const spot = try c.find(row.place, null) orelse return error.MacroWithoutPlace;
-        m.* = .{ .name = c.text(row.name), .kind = found.kind, .location = start(spot.file, spot.bytes, spot.offset) };
-    }
-    return out;
-}
-
-/// Whether the crate alone says what `buffer` holds. The older compiler and
-/// `defined` see nothing that a macro of a dependency writes.
-fn selfMade(c: *const names.Crate, buffer: ids.Buffer) bool {
-    var at = buffer;
-    while (true) switch (c.sources()[@backingInt(at)].from) {
-        .file => return true,
-        .call => |call| {
-            const t = c.ast(call.buffer);
-            if (t.tag(call.node) != .item_macro_call) return false;
-            const by = c.path(.{ .buffer = call.buffer, .node = t.as(.item_macro_call, call.node).path }) orelse return false;
-            if (by.res != .def or by.res.def.owner() != c.options.id) return false;
-            at = call.buffer;
-        },
-    };
-}
-
-/// Raise it when `source` writes another program for the same crate.
-pub const version = "macro-program-v1";
+/// In the keys of stored programs and in the name of `ready`. Raise it when a crate gets another list or another text,
+/// so that programs of both kinds lie side by side, and an older compiler keeps its own.
+pub const version = "macro-program-v2";
 
 pub const Registered = struct { def: ids.Def, kind: Kind };
 
-/// In the order that numbers them in the program, however much of the crate resolved.
+/// In the order that numbers them in the program. Other crates' macros write some of them (synstructure's
+/// `decl_derive!`, an attribute over the function), so `c` is complete only if it has no fault.
 pub fn registered(a: A, c: *const names.Crate) ![]const Registered {
     var out: std.ArrayList(Registered) = .empty;
     for (c.rows.items(.kind), 0..) |kind, i| {
@@ -78,10 +34,16 @@ pub fn registered(a: A, c: *const names.Crate) ![]const Registered {
         const found: Kind = for ([_]struct { S, Kind }{ .{ "proc_macro", .bang }, .{ "proc_macro_attribute", .attribute }, .{ "proc_macro_derive", .derive } }) |pair| {
             if (stability.attribute(c, d, pair[0]) != null) break pair[1];
         } else continue;
-        if (!selfMade(c, row.place.buffer)) return error.GeneratedMacroDefinition;
         try out.append(a, .{ .def = d, .kind = found });
     }
     return out.items;
+}
+
+pub fn listed(a: A, c: *const names.Crate) ![]const Macro {
+    const list = try registered(a, c);
+    const out = try a.alloc(Macro, list.len);
+    for (out, list) |*m, found| m.* = .{ .name = c.text(c.row(found.def).name), .kind = found.kind };
+    return out;
 }
 
 /// The root file of the program, for a crate linked as `macros`.
@@ -127,28 +89,31 @@ pub fn programUnits(a: A, io: std.Io, units: []const Unit, index: usize, list: [
     return out;
 }
 
-/// An empty place at byte `at`, for `Span::def_site()`.
-fn start(file: S, text: S, at: usize) host.server.Location {
-    const line = if (std.mem.findScalarLast(u8, text[0..at], '\n')) |end| end + 1 else 0;
-    var column: u64 = 1;
-    for (text[line..at]) |ch| column += @intFromBool(ch & 0xc0 != 0x80);
-    return .{ .context = 0, .file = file, .local = file, .start = at, .end = at, .line = 1 + std.mem.countScalar(u8, text[0..at], '\n'), .column = column, .parent = null, .source = @fromBackingInt(1), .text = null };
-}
-
-test "rust.host macro crates list the functions their flags leave" {
+test "rust.host macro crates list the functions their flags leave and other crates' macros write" {
     const t = std.testing;
+    const fixture = struct {
+        fn read(_: A, file: S) !S {
+            if (std.mem.eql(u8, file, "lib")) return "#![no_std] #[macro_export] macro_rules! made { ($n:ident) => { #[proc_macro_attribute] pub fn $n(_: u8, i: u8) -> u8 { i } } }";
+            return "#![no_std] extern crate lib;\n#[cfg(not(old))] #[proc_macro] pub fn cfg(i: u8) -> u8 { i }\n#[cfg(old)] #[proc_macro] pub fn gone(i: u8) -> u8 { i }\nlib::made!(at); fn plain() {}";
+        }
+    };
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = "extern crate proc_macro; use proc_macro::TokenStream;\n#[cfg(not(old))] #[proc_macro] pub fn cfg(i: TokenStream) -> TokenStream { i }\n#[cfg(old)] #[proc_macro] pub fn gone(i: TokenStream) -> TokenStream { i }\nmacro_rules! made { ($n:ident) => { #[proc_macro_attribute] pub fn $n(_: TokenStream, i: TokenStream) -> TokenStream { i } } }\nmade!(at); fn plain() {}" });
-    const root = try tmp.dir.realPathFileAlloc(t.io, "lib.rs", a);
-    const unit = Unit{ .package = .{ .dir = std.fs.path.dirname(root).?, .name = "m", .version = "1.0.0" }, .target = .{ .kind = .proc_macro, .name = "m", .path = "lib.rs" }, .root = root, .crate_name = "m", .edition = .rust2018, .features = &.{}, .cfgs = &.{"proc_macro"}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
-    const list = try defined(a, t.io, unit);
+    const symbols = try a.create(names.Symbols);
+    try symbols.init(a);
+    const lib = try names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "lib", .file = "lib", .read = fixture.read, .edition = .rust2021 });
+    const c = try names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "m", .file = "m", .read = fixture.read, .edition = .rust2021, .libraries = &.{&lib} });
+    const list = try listed(a, &c);
     try t.expectEqual(2, list.len);
-    try t.expectEqualStrings("cfg", list[0].name);
-    try t.expectEqual(2, list[0].location.line);
     const text = try source(a, list);
-    for ([_]S{ "[Entry; 2]", "Client::expand1(macros::r#cfg), attribute: 0", "Client::expand2(macros::r#at), attribute: 1" }) |part| try t.expect(std.mem.find(u8, text, part) != null);
+    // Not the same any more? Then raise `version`: every stored program is out of date.
+    try t.expectEqualStrings(
+        \\
+        \\static ENTRIES: [Entry; 2] = [
+        \\    Entry { client: Client::expand1(macros::r#cfg), attribute: 0 },
+        \\    Entry { client: Client::expand2(macros::r#at), attribute: 1 },
+        \\];
+        \\
+    , text[program.len..]);
 }
