@@ -29,7 +29,7 @@ pub fn check(q: anytype, d: Def) query.Error!void {
     const main = (find(q, root) catch |err| return propagate(q, d, err)) orelse return q.fail(d, "E0601");
     // A name of another crate has no place in this one.
     const at = if (main.crate == d.crate) main else d;
-    if (refusal(q, main, main.crate == d.crate) catch |err| return propagate(q, at, err)) |code| return q.fail(at, code);
+    if (refusal(q, main, d.owner()) catch |err| return propagate(q, at, err)) |code| return q.fail(at, code);
 }
 
 /// A lifetime parameter is one of the binder, as one that an argument leaves out is.
@@ -38,7 +38,9 @@ fn named(q: anytype, d: Def) bool {
     return written != .none and q.src(d, q.column(d, .place)).tree.as(.generics, written).params.len != 0;
 }
 
-fn refusal(q: anytype, d: Def, own: bool) anyerror!?[]const u8 {
+/// `home` is the program, which `d` can come from outside of. Its impls count.
+fn refusal(q: anytype, d: Def, home: ids.Crate) anyerror!?[]const u8 {
+    const own = d.owner() == home;
     const signature = try q.signature(d);
     if (signature.is_async) return "E0752";
     const count = (try q.generics(d)).count();
@@ -57,7 +59,7 @@ fn refusal(q: anytype, d: Def, own: bool) anyerror!?[]const u8 {
         try local.init(a);
         const own_ts: ty.Types = .{ .global = ts.global, .local = &local };
         const goal = try own_ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try own_ts.list(&.{.of(.ty, try types.fold.erase(own_ts, out))}), .constness = .not, .polarity = .positive } });
-        var table = types.infer.Table.init(a, own_ts, d.owner());
+        var table = types.infer.Table.init(a, own_ts, home);
         table.erased = true;
         const cache = try a.create(types.solve.Cache);
         cache.* = .{};

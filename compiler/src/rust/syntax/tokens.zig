@@ -56,7 +56,7 @@ pub const Tokens = struct {
         pub fn has(w: Words, s: ids.Symbol) bool {
             return std.mem.findScalar(ids.Symbol, switch (w) {
                 .all => |x| x,
-                .few => |x| x.words.values,
+                .few => |x| x.words.present(),
             }, s) != null;
         }
 
