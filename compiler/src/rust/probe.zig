@@ -27,6 +27,10 @@ pub const Context = struct {
     /// What the driver already knows of `libraries`.
     base: ?*@import("session.zig").Database = null,
     cfg: @import("names/cfg.zig").Set = .{},
+    elsewhere: ?Elsewhere = null,
+
+    /// Says whether the library's source has a feature of this name for any target.
+    pub const Elsewhere = struct { context: *const anyopaque, declares: *const fn (*const anyopaque, A, S) anyerror!bool };
 };
 
 /// A rejected probe is a Rust error. A gap is Rust that this front end cannot
@@ -267,7 +271,11 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
         for (used.keys()) |name| _ = unknown.swapRemove(name);
         for (0..lib.rows.len) |i| data.declaredFeatures(&q, try .init(lib.options.id, @intCast(i)), &unknown);
     };
-    for (unknown.keys()) |name| try verdict.note(false, try std.fmt.allocPrint(mem, "unknown feature {s}", .{name}), top, null, null);
+    for (unknown.keys()) |name| {
+        // A library feature that this target's library leaves out. Any other name can be a language feature.
+        const real = if (context.elsewhere) |e| try e.declares(e.context, mem, name) else false;
+        try verdict.note(real, try std.fmt.allocPrint(mem, "{s}unknown feature {s}", .{ if (real) "E0635 " else "", name }), top, null, null);
+    }
     var named: std.ArrayList(stability.Use) = .empty;
     try stability.uses(mem, root, &named);
     for (named.items) |use| try verdict.note(true, try std.fmt.allocPrint(mem, "E0658 {s}", .{session.symbols.get(use.feature)}), top, use.place, null);
@@ -319,7 +327,7 @@ fn unstable(verdict: *Verdict, root: *const names.Crate, d: ids.Def, at: defs.Pl
     try verdict.note(true, try std.fmt.allocPrint(verdict.a, "E0658 {s}", .{root.symbols.get(feature)}), d, at, @backingInt(token));
 }
 
-/// Giving a trait's unstable item a value uses that item.
+/// Giving a trait's unstable item a value uses that item. A trait without the item is an error.
 fn implements(q: anytype, root: *const names.Crate, d: ids.Def, verdict: *Verdict) !void {
     const kind = q.kind(d);
     if (kind != .assoc_fn and kind != .assoc_const and kind != .assoc_type) return;
@@ -330,7 +338,15 @@ fn implements(q: anytype, root: *const names.Crate, d: ids.Def, verdict: *Verdic
         if (q.name(item) != q.name(d) or q.kind(item) != kind) continue;
         const at = root.row(d).place;
         if (root.needs(item)) |feature| try unstable(verdict, root, d, at, root.ast(at.buffer).token(at.node), feature);
+        return;
     }
+    const code = switch (kind) {
+        .assoc_fn => "E0407",
+        .assoc_type => "E0437",
+        .assoc_const => "E0438",
+        else => unreachable,
+    };
+    try verdict.note(true, code, d, null, null);
 }
 
 /// The uses that only types reveal. `stability.uses` has those a path names.
@@ -393,9 +409,23 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
             break :blk terms[terms.len - 1].term();
         },
         .const_, .assoc_const, .static => try q.typeOf(d),
-        .global_asm, .foreign_mod, .foreign_type, .anon_const, .closure => return error.GapProbeDefinition,
-        .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .use, .extern_crate, .macro => return,
+        .foreign_type => {
+            const at = root.row(d).place;
+            const token = root.ast(at.buffer).token(at.node);
+            const feature = try root.intern("extern_types");
+            if (stability.allowed(root, at, token, feature)) return error.GapProbeDefinition;
+            return unstable(verdict, root, d, at, token, feature);
+        },
+        .global_asm, .anon_const, .closure => return error.GapProbeDefinition,
+        // Its items are judged one by one.
+        .foreign_mod, .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .use, .extern_crate, .macro => return,
     };
+    if (!@import("check.zig").hasBody(root, d, kind)) {
+        const parent = q.parent(d) orelse return error.MissingBody;
+        // Anywhere else rustc wants a body.
+        if (q.kind(parent) != .trait and q.kind(parent) != .foreign_mod) return error.MissingBody;
+        return;
+    }
     const checked = switch ((try body.stored.checked(q, d)).*) {
         .body => |*x| x,
         .fault => |fault| {

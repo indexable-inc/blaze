@@ -208,6 +208,8 @@ fn Analysis(comptime Q: type) type {
         nodes: std.ArrayList(Node) = .empty,
         used: []u32 = &.{},
         dropped: []u32 = &.{},
+        /// What the end of each dropped local looks at.
+        ended: std.AutoArrayHashMapUnmanaged(g.Local, []const T) = .empty,
         /// Drop slots start here.
         drops: u32 = 0,
         /// The slots live at the start of each block.
@@ -604,13 +606,13 @@ fn Analysis(comptime Q: type) type {
                 const to = index.get(e.to) orelse continue;
                 if (from != n) s.promise(to)[from / 64] |= @as(u64, 1) << @truncate(from);
             }
-            var ends: IdMap(Node, usize) = .empty;
+            var named_at: IdMap(Node, usize) = .empty;
             s.named = try s.a.alloc(std.ArrayList(Part), n);
             for (s.c.rigid.items, s.named, 0..) |r, *part, i| {
                 part.* = .empty;
-                if (r.args) |args| try ends.put(s.a, args, i);
+                if (r.args) |args| try named_at.put(s.a, args, i);
             }
-            if (ends.count() != 0) for (s.c.hard.items) |e| if (ends.get(e.to)) |i|
+            if (named_at.count() != 0) for (s.c.hard.items) |e| if (named_at.get(e.to)) |i|
                 try s.named[i].append(s.a, if (index.get(e.from)) |k| .{ .rigid = k } else .{ .node = e.from });
             // Whatever outlives 'static outlives everything.
             for (0..2) |_| {
@@ -796,6 +798,16 @@ fn Analysis(comptime Q: type) type {
 
         // Where each local is live.
 
+        fn ends(s: *S) !void {
+            if (s.loans.items.len == 0) return;
+            for (s.events.items) |ev| if (ev.access == .drop and ev.owned) {
+                const entry = try s.ended.getOrPut(s.a, ev.local);
+                if (entry.found_existing) continue;
+                var seen: std.ArrayList(T) = .empty;
+                try reach.local(&s.c, s.c.locals[@backingInt(ev.local)], &seen);
+                entry.value_ptr.* = seen.items;
+            };
+        }
         fn arrange(s: *S) !void {
             s.words = (s.loans.items.len + 63) / 64;
             const n = s.b.locals.len;
@@ -810,18 +822,12 @@ fn Analysis(comptime Q: type) type {
                 try s.slot(&s.used[l], @fromBackingInt(@as(u32, @intCast(l))), from);
             }
             s.drops = @intCast(s.slots.items.len);
-            const asked = try s.a.alloc(bool, n);
-            @memset(asked, false);
-            for (s.events.items) |ev| if (ev.access == .drop and ev.owned) {
-                const l = @backingInt(ev.local);
-                if (asked[l] or s.used[l] == none) continue;
-                asked[l] = true;
-                var seen: std.ArrayList(T) = .empty;
-                try reach.local(&s.c, s.c.locals[l], &seen);
+            for (s.ended.keys(), s.ended.values()) |l, seen| {
+                if (s.used[@backingInt(l)] == none) continue;
                 const from = s.nodes.items.len;
-                for (seen.items) |t| for (try s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
-                try s.slot(&s.dropped[l], ev.local, from);
-            };
+                for (seen) |t| for (try s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
+                try s.slot(&s.dropped[@backingInt(l)], l, from);
+            }
             const states = try std.math.mul(usize, s.blocks.len, 2 * s.words + s.slots.items.len / 64 + 1);
             if (states > 1 << 23 or try std.math.mul(usize, s.slots.items.len, s.words) > 1 << 23) return error.GapLoanCount;
 
@@ -1335,6 +1341,7 @@ fn Analysis(comptime Q: type) type {
                 block.end = @intCast(s.events.items.len);
                 block.edges_end = @intCast(s.edges.items.len);
             }
+            try s.ends();
             try s.prepare();
             try s.promises();
             var proof: Proof = .{};
@@ -1384,7 +1391,7 @@ pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g
         .q = q,
         .b = b,
         .shapes = .{ .a = a, .ts = ts, .b = b },
-        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = facts.args, .coroutine = if (facts.coroutine) |c| c.ty else null, .guarded = facts.guarded.count() != 0, .paid = facts.paid, .needs = facts.needs, .table = .init(a, ts) },
+        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = facts.args, .coroutine = if (facts.coroutine) |c| c.ty else null, .guarded = facts.guarded.count() != 0, .paid = facts.paid, .thorough = facts.thorough, .needs = facts.needs, .table = .init(a, ts) },
         .movable = if (facts.coroutine) |c| c.kind == .gen else false,
         .blocks = blocks,
         .at = b.blocks[0].origin,

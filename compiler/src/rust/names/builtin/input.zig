@@ -332,7 +332,10 @@ fn eager(c: *Crate, scope: ids.Def, d: ids.Def, v: tt.View, first: u32, begin: u
     const key = c.home(d).metadata.items[d.index].builtin orelse {
         const out = try @import("../collect.zig").declarative(c, d, v, begin, stop);
         const expanded = try tt.index(c.a, c.symbols, out, v.buffer);
-        return part(c, scope, expanded, 0, @intCast(out.tags.len - 1), depth + 1, scalar);
+        // An expression takes one `;` after what a macro wrote.
+        const end = out.tags.len - 1;
+        const semi = end > 1 and out.tags[end - 1] == .semi;
+        return part(c, scope, expanded, 0, @intCast(end - @intFromBool(semi)), depth + 1, scalar);
     };
     const name = c.text(if (key == .empty) c.row(d).name else key);
     if (std.mem.eql(u8, name, "stringify")) return builtin.stringify(c.a, v, begin, stop);
@@ -423,7 +426,7 @@ fn offset(c: *Crate, p: Place, start: u32, end: u32) !Offset {
                 if (s.len == 0 or std.mem.indexOfNone(u8, s, "0123456789") != null) return error.InvalidOffsetIndex;
                 try fields.append(c.a, try c.intern(s));
             }
-        } else if (tags[i] == .ident or tags[i] == .raw_ident) {
+        } else if (tokens.isIdentLike(tags[i])) {
             try fields.append(c.a, try c.intern(word));
         } else return error.InvalidOffsetField;
         need = false;
@@ -441,6 +444,8 @@ test "rust.builtin nested offset fields and pattern types" {
             \\type Positive=refined!(i32 is 1..);
             \\struct S<T>(T);
             \\fn f<T>() {let _=builtin # offset_of(S<(T,T)>,0.1);}
+            \\struct R{raw:u8}
+            \\fn g() {let _=builtin # offset_of(R,raw);}
             ;
         }
     };
@@ -454,8 +459,13 @@ test "rust.builtin nested offset fields and pattern types" {
     for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
     var it = c.builtins.offsets.valueIterator();
-    const value = it.next() orelse return error.MissingOffset;
-    try std.testing.expectEqualSlices(ids.Symbol, &.{ try c.intern("0"), try c.intern("1") }, value.fields);
+    var found: usize = 0;
+    // A weak keyword is a field's name too.
+    while (it.next()) |value| : (found += 1) switch (value.fields.len) {
+        1 => try std.testing.expectEqual(try c.intern("raw"), value.fields[0]),
+        else => try std.testing.expectEqualSlices(ids.Symbol, &.{ try c.intern("0"), try c.intern("1") }, value.fields),
+    };
+    try std.testing.expectEqual(2, found);
 }
 
 /// A token's place in a file, by `Crate.whence`.

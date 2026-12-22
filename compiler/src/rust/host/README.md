@@ -41,7 +41,7 @@ publishes checksummed transcripts with atomic replacement. A fresh cache
 checks the record and the original output tree before reusing either script
 or macro results. Never reuse a scratch directory for a different key.
 Compute each image's module_id with `host.modules.Planner.next` during
-compilation, using the compiler digest, earlier units' keys and the digest
+compilation, using earlier units' keys and the digest
 of any completed script output. The executor rechecks package contents
 and the transitive dependency keys before accepting that image. An edit
 requires recompilation even when the old binary is still present.

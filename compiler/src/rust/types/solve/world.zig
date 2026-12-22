@@ -418,6 +418,19 @@ test "rust.types adapter chain throughput and recursion limits" {
     try std.testing.expect((try other.normalize(&again)).status == .yes);
     try std.testing.expectEqual(nested, again);
     try std.testing.expectEqual(builds, cache.normalizations.load(.monotonic));
+    // A finished closure's proof is kept, in either size of cache. One that this table still infers is asked again.
+    for ([_]struct { bool, bool, usize }{ .{ false, false, 1 }, .{ true, false, 1 }, .{ true, true, 2 } }) |case| {
+        const wide, const open, const asked = case;
+        var kept: root.Cache = .{};
+        if (wide) kept.wide = try .create(table.a);
+        defer if (kept.wide) |w2| table.a.destroy(w2);
+        s.cache = &kept;
+        defer s.cache = &cache;
+        if (open) try table.closures.put(table.a, id('h'), try w.callable(id('h')));
+        defer _ = table.closures.remove(id('h'));
+        for (0..2) |_| try std.testing.expectEqual(.yes, (try s.prove(try w.goal("Ch"))).status);
+        try std.testing.expectEqual(asked, kept.evaluations.load(.monotonic));
+    }
     const x = try table.fresh(.ty, .general);
     // Even an only impl does not choose a type for its variable (E0283).
     try std.testing.expect((try s.require(id('X'), x)).status == .ambiguous);

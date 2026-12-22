@@ -1,5 +1,5 @@
 //! Compiled build scripts on disk, one directory per module id:
-//!   HOME/ready-<scheme>           what a reader uses: compiler and tool digests, how many
+//!   HOME/ready-<scheme>           what a reader uses: the digest of the tools, how many
 //!                                 scripts have outputs, and for how many roots
 //!   HOME/tools-<tools>/{worker,macros}
 //!   HOME/tools-<tools>/bin/       what a script can start: `rustc`, `cc`, `ar` and their other names
@@ -38,7 +38,7 @@ fn exists(io: std.Io, path: S) !bool {
 /// What made a program. It names the program's file and output directory, and
 /// both are in the key of the output, so two compilers never share an answer.
 pub const Compiler = union(enum) {
-    /// The installed older compiler, which `Store.compiler` names.
+    /// The Rust compiler that ours replaces.
     older,
     /// Our own back end, by the digest of everything that changes its code.
     native: Digest,
@@ -54,7 +54,6 @@ pub const Compiler = union(enum) {
 pub const Store = struct {
     io: std.Io,
     home: S,
-    compiler: Digest,
     tools: S,
     /// How many scripts have outputs.
     count: usize = 0,
@@ -70,13 +69,11 @@ pub const Store = struct {
             else => return err,
         };
         var lines = std.mem.splitScalar(u8, raw, '\n');
-        var part: [3]S = undefined;
+        var part: [2]S = undefined;
         for (&part) |*line| line.* = lines.next() orelse return error.CorruptHostStore;
-        var compiler: Digest = undefined;
-        if (part[0].len != 64 or part[1].len != 64) return error.CorruptHostStore;
-        _ = std.fmt.hexToBytes(&compiler, part[0]) catch return error.CorruptHostStore;
-        var store = Store{ .io = io, .home = try Dir.cwd().realPathFileAlloc(io, home, a), .compiler = compiler, .tools = part[1] };
-        store.count = std.fmt.parseUnsigned(usize, part[2], 10) catch return error.CorruptHostStore;
+        if (part[0].len != 64) return error.CorruptHostStore;
+        var store = Store{ .io = io, .home = try Dir.cwd().realPathFileAlloc(io, home, a), .tools = part[0] };
+        store.count = std.fmt.parseUnsigned(usize, part[1], 10) catch return error.CorruptHostStore;
         const native = lines.next() orelse "";
         if (native.len != 0) {
             var digest: Digest = undefined;
@@ -96,7 +93,7 @@ pub const Store = struct {
 
     /// What `open` reads.
     pub fn readyText(self: Store, a: A) !S {
-        return std.fmt.allocPrint(a, "{s}\n{s}\n{d}\n{s}\n{d}\n", .{ try hex(a, self.compiler), self.tools, self.count, if (self.native) |digest| try hex(a, digest) else "", self.roots });
+        return std.fmt.allocPrint(a, "{s}\n{d}\n{s}\n{d}\n", .{ self.tools, self.count, if (self.native) |digest| try hex(a, digest) else "", self.roots });
     }
 
     pub fn tool(self: Store, a: A, name: S) !S {
@@ -105,11 +102,11 @@ pub const Store = struct {
 
     /// Null for tools that were installed before scripts had a C compiler.
     fn toolchain(self: Store, a: A) !?host.tool_broker.Tools {
-        const text = Dir.cwd().readFileAlloc(self.io, try self.tool(a, "toolchain"), a, .limited(8192)) catch |err| switch (err) {
+        const raw = Dir.cwd().readFileAlloc(self.io, try self.tool(a, "toolchain"), a, .limited(8192)) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return err,
         };
-        var lines = std.mem.splitScalar(u8, text, '\n');
+        var lines = std.mem.splitScalar(u8, raw, '\n');
         var tools = host.tool_broker.Tools{ .zig = lines.first(), .shims = try self.tool(a, "bin"), .digest = undefined };
         const digest = lines.next() orelse return error.CorruptHostStore;
         if (digest.len != 64) return error.CorruptHostStore;
@@ -233,7 +230,7 @@ fn ready(a: A) !S {
     const absolute = if (@import("builtin").os.tag == .windows) "C:\\a" else "/a";
     for (try @import("../package/units.zig").emit(a, &nodes, .{})) |unit| {
         if (unit.target.kind != .build) continue;
-        cache.add(&h, &try host.modules.module(unit, .{ .sources = @splat(0), .compiler = @splat(0) }, &.{}));
+        cache.add(&h, &try host.modules.module(unit, .{ .sources = @splat(0) }, &.{}));
         const env = try @import("environment.zig").ofScript(a, unit, .{ .out_dir = absolute, .cargo = absolute, .rustc_probe = absolute, .rustdoc = absolute, .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} }, &.{});
         for (env) |v| {
             cache.add(&h, v.name);
@@ -259,9 +256,8 @@ pub const Builder = struct {
 
     /// Puts the tools beside earlier ones. `Store.commit` makes readers use them. The caller holds HOME/lock.
     /// `zig` is the directory of the pinned toolchain.
-    pub fn install(a: A, io: std.Io, home: S, blaze: S, worker: S, library: S, shim: S, zig: S) !Builder {
+    pub fn install(a: A, io: std.Io, home: S, worker: S, library: S, shim: S, zig: S) !Builder {
         const cwd = Dir.cwd();
-        const compiler = try cwd.realPathFileAlloc(io, blaze, a);
         var h = std.crypto.hash.Blake3.init(.{});
         for ([_]S{ worker, library, shim }) |path| cache.add(&h, &try cache.fileHash(io, cwd, path));
         const toolchain = try cwd.realPathFileAlloc(io, zig, a);
@@ -269,7 +265,7 @@ pub const Builder = struct {
         cache.add(&h, toolchain);
         cache.add(&h, &pinned);
         const tools = try hex(a, cache.finish(&h));
-        const store = Store{ .io = io, .home = try cwd.realPathFileAlloc(io, home, a), .compiler = try cache.fileHash(io, cwd, compiler), .tools = tools };
+        const store = Store{ .io = io, .home = try cwd.realPathFileAlloc(io, home, a), .tools = tools };
         for ([_]S{ "records", "probes" }) |name| try cwd.createDirPath(io, try join(a, &.{ store.home, name }));
         for ([_]S{ worker, library }, [_]S{ "worker", "macros" }) |from, name| {
             _ = try cwd.updateFile(io, from, cwd, try store.tool(a, name), .{});
@@ -338,11 +334,11 @@ test "rust.host an image may read its libraries, and a reader sees only finished
     script.target.kind = .build;
     script.dependencies = &.{.{ .extern_name = "helper", .unit = 0 }};
     var units = [_]Unit{ tool, script };
-    const store = Store{ .io = t.io, .home = base, .compiler = @splat(1), .tools = "0" };
+    const store = Store{ .io = t.io, .home = base, .tools = "0" };
     try withTools(a, store);
     // Sources outside the package belong to the script and to its identity.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/entry.rs", .data = "#[path = \"../shared/configure.rs\"]\nmod configure;\nfn main() {}\n" });
-    var planner = host.modules.Planner{ .a = a, .io = t.io, .compiler = @splat(0) };
+    var planner = host.modules.Planner{ .a = a, .io = t.io };
     var ids: [2]Digest = undefined;
     for (&ids, [_]S{ "pub fn a() {}", "pub fn b() {}" }) |*id, data| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = "shared/configure.rs", .data = data });
@@ -376,7 +372,7 @@ test "rust.host two compilers never share a program or an output directory" {
     const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     const id: Digest = @splat(1);
     const native: Digest = @splat(2);
-    var store = Store{ .io = t.io, .home = home, .compiler = @splat(3), .tools = try hex(a, @splat(4)), .count = 5 };
+    var store = Store{ .io = t.io, .home = home, .tools = try hex(a, @splat(4)), .count = 5 };
     try withTools(a, store);
     try t.expectEqual(null, try store.compiled(a, id));
     try tmp.dir.writeFile(t.io, .{ .sub_path = "made", .data = "native" });

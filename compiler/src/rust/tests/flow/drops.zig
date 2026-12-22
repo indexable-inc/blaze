@@ -71,6 +71,7 @@ test "rust.flow temporaries of a block tail end where the edition says" {
         .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); if let E::Two(..)=(if c {E::Two(D(l,2),D(l,3))} else {E::One(D(l,4))}) {peek(&D(l,5));} else {peek(&D(l,6));} peek(&D(l,7));}", .{ 6471, 52371, 4671, 52371 } },
         .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); let x=if let 8=peek(&D(l,2)) {if c {peek(&D(l,3))} else {4}} else {5}; peek(&D(l,6));}", .{ 261, 3261, 261, 3261 } },
         .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); if let 9=peek(&D(l,2)) {} else if let 8=peek(&D(l,3)) {if c {return;} peek(&D(l,4));}}", .{ 4312, 312, 2431, 231 } },
+        .{ "fn go(l:*mut i32,c:bool){inner(l,c);} fn inner(l:*mut i32,c:bool)->i32{let _a=D(l,1); two(D(l,2),peek(&D(l,3))+if c {return 5} else {4})} fn two(_:D,n:i32)->i32{n}", .{ 213, 213, 231, 321 } },
     }) |row| {
         inline for (.{ skip, run, skip, run }, [_]@import("../../ids.zig").Edition{ .rust2021, .rust2021, .rust2024, .rust2024 }, row[1]) |end, edition, expected| rows.check(@import("../programs.zig").expectSourceIn(edition, traits ++ row[0] ++ end, expected));
     }

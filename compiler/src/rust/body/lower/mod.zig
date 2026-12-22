@@ -534,7 +534,8 @@ fn Builder(comptime Names: type) type {
             const groups = try b.a.alloc(h.Path.Args, 1);
             groups[0] = .{ .segment = 0, .explicit = explicit[0..filled], .inferred_lifetimes = true };
             path_.args = groups;
-            b.exprs.items[@backingInt(callee)] = .{ .path = try b.pathStore(path_) };
+            const called = try b.pathStore(path_);
+            b.exprs.items[@backingInt(callee)] = .{ .path = called };
             const start = try reserve(u32, b.a, &b.words, @intCast(nodes.len - filled));
             var at: usize = start;
             for (nodes, 0..) |n, j| if (!legacy.has(j)) {

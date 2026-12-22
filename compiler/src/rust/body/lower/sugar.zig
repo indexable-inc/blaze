@@ -97,11 +97,13 @@ pub fn rangeExpr(b: anytype, x: @FieldType(t.Node, "expr_range")) Error!h.Node {
     const start = try reserve(h.FieldInit, b.a, &b.fields, len);
     if (left) {
         const v = try b.expr(x.start);
-        b.fields.items[start] = .{ .name = try b.symbols.intern("start"), .value = v };
+        const first = try b.symbols.intern("start");
+        b.fields.items[start] = .{ .name = first, .value = v };
     }
     if (right) {
         const v = try b.expr(x.end);
-        b.fields.items[start + len - 1] = .{ .name = try b.symbols.intern("end"), .value = v };
+        const last = try b.symbols.intern("end");
+        b.fields.items[start + len - 1] = .{ .name = last, .value = v };
     }
     return .{ .struct_ = .{ .path = try lang(b, which), .fields = .{ .start = start, .len = len }, .base = .none } };
 }
