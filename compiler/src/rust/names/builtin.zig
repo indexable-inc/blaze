@@ -170,7 +170,7 @@ fn quote(a: A, raw: []const u8, bytes: bool) ![]const u8 {
     return out.items;
 }
 
-fn decode(a: A, v: tt.View, i: u32) ![]const u8 {
+pub fn decode(a: A, v: tt.View, i: u32) ![]const u8 {
     const tag = v.tokens.tags[i];
     if (tag != .str_lit and tag != .raw_str_lit) return error.ExpectedLiteral;
     return lexer.unescapeStringLit(a, v.word(i), @fromBackingInt(@backingInt(tag)));
@@ -262,7 +262,7 @@ fn byteArray(a: A, v: tt.View, out: *Bytes, start: u32, end: u32) !void {
     }
 }
 
-fn concat(a: A, v: tt.View, start: u32, end: u32, bytes: bool) ![]const u8 {
+pub fn concat(a: A, v: tt.View, start: u32, end: u32, bytes: bool) ![]const u8 {
     const tags = v.tokens.tags;
     var out: Bytes = .empty;
     var i = start;
@@ -315,12 +315,13 @@ fn concat(a: A, v: tt.View, start: u32, end: u32, bytes: bool) ![]const u8 {
     return out.items;
 }
 
-fn stringify(a: A, v: tt.View, start: u32, end: u32) ![]const u8 {
+pub fn stringify(a: A, v: tt.View, start: u32, end: u32) ![]const u8 {
     var out: Bytes = .empty;
     var i = start;
     const tags = v.tokens.tags;
     while (i < end) : (i += 1) {
         const tag = tags[i];
+        if (tag == .open_none or tag == .close_none) continue;
         if (i > start) {
             const prev = tags[i - 1];
             const attached = if (v.tokens.starts) |s| s[i] - s[i - 1] == v.word(i - 1).len + @as(usize, if (prev == .raw_ident) 2 else 0) else v.origin(i - 1).joint or switch (tag) {
@@ -415,17 +416,17 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
     switch (key) {
         .compile_error => {
             const last = if (end > start and v.tokens.tags[end - 1] == .comma) end - 1 else end;
-            if (last != start + 1) return error.ExpectedCompileErrorLiteral;
-            try c.fault(p, .compile_error, try decode(c.a, v, start));
+            try c.fault(p, .compile_error, try input.message(c, scope, v, start, last));
             return error.BuiltinReported;
         },
-        .core_panic, .std_panic, .unreachable_, .@"asm", .naked_asm, .global_asm, .format_args, .format_args_nl, .const_format_args => return input.expand(c, h, p, key, start, end, target),
+        .core_panic, .std_panic, .unreachable_, .@"asm", .naked_asm, .global_asm, .format_args, .format_args_nl, .const_format_args => return input.expand(c, h, scope, p, key, start, end, target),
         else => {},
     }
+    if (key == .concat) return string(c.a, v, start, try input.join(c, scope, v, start, end, 0), false);
     if (key == .assert) {
         const panic = lang(h, "panic") orelse return error.MissingLanguageItem;
         const result = assertion(c.a, v, start, end, c.row(panic).name) catch |err| {
-            if (err == error.FormattedAssertion) return input.expand(c, h, p, key, start, end, target);
+            if (err == error.FormattedAssertion) return input.expand(c, h, scope, p, key, start, end, target);
             return err;
         };
         try c.direct.put(c.a, .{ .buffer = target, .token = @intCast(result.tags.len - 6) }, panic);
@@ -511,4 +512,61 @@ test "rust.builtin resolved aliases keep derive methods, user operands and progr
     try std.testing.expectEqualStrings("diagnostic", c.faults()[0].text);
     try std.testing.expectEqual(2, c.builtins.inputs.count());
     try std.testing.expectEqual(7, std.mem.countScalar(@import("defs.zig").Kind, c.rows.items(.kind), .impl));
+}
+
+pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place) !enum { keep, remove, ordinary } {
+    if (c.proc(at) != null) return .ordinary;
+    const t = c.ast(at.buffer);
+    const attr = t.as(.attr, at.node);
+    const q = t.as(.path, attr.path);
+    if (q.segments.len == 0) return .ordinary;
+    var small: [8]ids.Symbol = undefined;
+    const path = Place{ .buffer = at.buffer, .node = attr.path };
+    const seg = c.segments(path, if (q.segments.len <= small.len) &small else try c.a.alloc(ids.Symbol, q.segments.len));
+    const res = c.table.resolve(scope, .macros, seg, q.global == .yes) orelse return .ordinary;
+    if (res.unresolved != 0 or res.res != .def) return .ordinary;
+    const d = res.res.def;
+    const key = c.home(d).metadata.items[d.index].builtin orelse return .ordinary;
+    const name = c.text(if (key == .empty) c.row(d).name else key);
+    const kind = std.meta.stringToEnum(enum { @"test", bench, test_case, cfg_eval }, name) orelse return .ordinary;
+    try c.record(path, res);
+    if (attr.args.start != attr.args.end) try c.fault(at, .invalid_attribute, name);
+    // Collection already applies nested cfg before derives run.
+    if (kind == .cfg_eval) return .keep;
+    for (c.options.cfg.flags) |flag| if (std.mem.eql(u8, flag, "test")) {
+        if (kind != .test_case and t.tag(place.node) != .item_fn) try c.fault(at, .invalid_attribute, name);
+        try c.builtins.tests.append(c.a, .{ .place = place, .kind = switch (kind) {
+            .@"test" => .unit,
+            .bench => .bench,
+            .test_case => .case,
+            .cfg_eval => unreachable,
+        } });
+        return .keep;
+    };
+    return .remove;
+}
+
+test "rust.builtin test collection follows attribute identity and cfg" {
+    const fixture = struct {
+        fn read(_: A, _: []const u8) anyerror![]const u8 {
+            return
+            \\#[rustc_builtin_macro(test)] pub macro sample($t:item){}
+            \\#[rustc_builtin_macro(bench)] pub macro measure($t:item){}
+            \\#[sample] fn a(){}
+            \\#[measure] fn b(x:&mut u32){}
+            \\#[cfg(any())] #[sample] fn c(){}
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    for ([_]bool{ false, true }) |enabled| {
+        const c = try @import("crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024, .cfg = .{ .flags = if (enabled) &.{"test"} else &.{} } });
+        try std.testing.expectEqual(0, c.faults().len);
+        try std.testing.expectEqual(@as(usize, if (enabled) 2 else 0), c.builtins.tests.items.len);
+    }
 }

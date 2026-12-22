@@ -12,6 +12,10 @@ const Tokens = tokens.Tokens;
 const A = std.mem.Allocator;
 const Input = union(enum) { format: format.Input, assembly: assembly.Input };
 pub const State = struct {
+    tests: std.ArrayList(struct { place: Place, kind: enum { unit, bench, case } }) = .empty,
+    helpers: std.AutoHashMapUnmanaged(ids.Crate, @import("derive.zig").Helpers) = .empty,
+    checked: usize = 0,
+    discriminants: std.AutoHashMapUnmanaged(ids.Crate, ids.Def) = .empty,
     inputs: std.AutoHashMapUnmanaged(ids.Span, Input) = .empty,
     globals: std.AutoHashMapUnmanaged(Place, assembly.Input) = .empty,
 };
@@ -70,7 +74,7 @@ pub fn lang(c: *const Crate, h: *const Crate, word: []const u8) ?ids.Def {
     return null;
 }
 
-pub fn expand(c: *Crate, h: *const Crate, p: Place, key: anytype, start: u32, end: u32, target: ids.Buffer) !Tokens {
+pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype, start: u32, end: u32, target: ids.Buffer) !Tokens {
     const v = c.view(p.buffer);
     var b: Builder = .{ .c = c, .v = v, .target = target };
     switch (key) {
@@ -82,7 +86,7 @@ pub fn expand(c: *Crate, h: *const Crate, p: Place, key: anytype, start: u32, en
             }
             try b.input(start, .{ .assembly = x });
         },
-        .format_args, .format_args_nl, .const_format_args => try b.input(start, .{ .format = try format.arguments(c.a, v, start, end, key == .format_args_nl) }),
+        .format_args, .format_args_nl, .const_format_args => try b.input(start, .{ .format = try formatted(c, scope, v, start, end, key == .format_args_nl) }),
         .assert, .core_panic, .std_panic, .unreachable_ => {
             var msg = start;
             if (key == .assert) {
@@ -99,9 +103,14 @@ pub fn expand(c: *Crate, h: *const Crate, p: Place, key: anytype, start: u32, en
                 try b.one(.l_brace, .empty, start);
             }
             const plain = msg == end;
-            if (!plain and key == .unreachable_) return error.UnreachableFormatPrefix;
+
             const callee = lang(c, h, if (plain) "panic" else "panic_fmt") orelse return error.MissingLanguageItem;
-            const args = if (plain) null else try format.arguments(c.a, v, msg, end, false);
+            var args = if (plain) null else try formatted(c, scope, v, msg, end, false);
+            if (args) |f| if (key == .unreachable_) {
+                const texts = try c.a.dupe(ids.Symbol, f.texts);
+                texts[0] = try c.intern(try std.mem.concat(c.a, u8, &.{ "internal error: entered unreachable code: ", c.text(texts[0]) }));
+                args.?.texts = texts;
+            };
             try c.direct.put(c.a, b.mark(), callee);
             try b.one(.ident, c.row(callee).name, start);
             try b.one(.l_paren, .empty, start);
@@ -112,4 +121,85 @@ pub fn expand(c: *Crate, h: *const Crate, p: Place, key: anytype, start: u32, en
         else => return error.UnsupportedBuiltin,
     }
     return b.finish(end);
+}
+
+const builtin = @import("../builtin.zig");
+const Str = []const u8;
+
+fn formatted(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, newline: bool) !format.Input {
+    return format.arguments(c.a, v, start, end, newline) catch |err| {
+        if (err != error.ExpectedFormatLiteral) return err;
+        const stop = try delimiter(v, start, end);
+        const text = try message(c, scope, v, start, stop);
+        return format.decoded(c.a, v, start, stop, end, text, newline, false);
+    };
+}
+
+fn delimiter(v: tt.View, start: u32, end: u32) !u32 {
+    var i = start;
+    while (i < end) : (i += 1) switch (v.tokens.tags[i]) {
+        .comma => break,
+        .l_paren, .l_brace, .l_bracket, .open_none => {
+            if (v.mate[i] <= i or v.mate[i] >= end) return error.InvalidDelimiter;
+            i = v.mate[i];
+        },
+        else => {},
+    };
+    return i;
+}
+
+pub fn message(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32) !Str {
+    return part(c, scope, v, start, end, 0, false);
+}
+
+pub fn join(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: u32) anyerror!Str {
+    var out: std.ArrayList(u8) = .empty;
+    var i = start;
+    while (i < end) {
+        const stop = try delimiter(v, i, end);
+        try out.appendSlice(c.a, try part(c, scope, v, i, stop, depth, true));
+        i = stop + 1;
+    }
+    return out.items;
+}
+
+fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: u32, scalar: bool) anyerror!Str {
+    if (depth >= 64) return error.EagerRecursionLimit;
+    const tags = v.tokens.tags;
+    var first = start;
+    var last = end;
+    while (first < last and tags[first] == .open_none and v.mate[first] == last - 1) {
+        first += 1;
+        last -= 1;
+    }
+    if (first >= last) return error.ExpectedLiteral;
+    if (last - first == 1 or tags[first] == .minus) {
+        if (scalar) return builtin.concat(c.a, v, first, last, false);
+        return builtin.decode(c.a, v, first);
+    }
+    var i = first;
+    var root = scope;
+    const global = tags[i] == .colon_colon;
+    if (global) i += 1;
+    const context = @backingInt(v.tokens.context(i));
+    if (!global and tags[i] == .kw_crate and context != 0 and context <= c.contexts.items.len and i + 1 < last and tags[i + 1] == .colon_colon) {
+        root = c.home(c.contexts.items[context - 1]).table.root;
+        i += 2;
+    }
+    var path: std.ArrayList(ids.Symbol) = .empty;
+    while (i < last and tt.ident(tags[i])) {
+        try path.append(c.a, try c.intern(v.word(i)));
+        i += 1;
+        if (i >= last or tags[i] != .colon_colon) break;
+        i += 1;
+    }
+    if (path.items.len == 0 or last - i < 3 or tags[i] != .bang or v.mate[i + 1] != last - 1) return error.ExpectedFormatLiteral;
+    const r = c.table.resolve(root, .macros, path.items, global) orelse return error.UnresolvedEagerMacro;
+    if (r.unresolved != 0 or r.res != .def) return error.UnresolvedEagerMacro;
+    const d = r.res.def;
+    const key = c.home(d).metadata.items[d.index].builtin orelse return error.NonBuiltinEagerMacro;
+    const name = c.text(if (key == .empty) c.row(d).name else key);
+    if (std.mem.eql(u8, name, "stringify")) return builtin.stringify(c.a, v, i + 2, last - 1);
+    if (std.mem.eql(u8, name, "concat")) return join(c, scope, v, i + 2, last - 1, depth + 1);
+    return error.UnsupportedEagerMacro;
 }

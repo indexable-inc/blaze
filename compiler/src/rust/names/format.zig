@@ -411,6 +411,12 @@ pub fn arguments(a: A, v: tt.View, start: u32, end: u32, newline: bool) !Input {
         i += 1;
     }
     const text = try @import("../../front/lexer.zig").unescapeStringLit(a, v.word(lit), @fromBackingInt(@backingInt(tags[lit])));
+    return decoded(a, v, lit, i, end, text, newline, true);
+}
+
+pub fn decoded(a: A, v: tt.View, lit: u32, first: u32, end: u32, text: []const u8, newline: bool, captures: bool) !Input {
+    const tags = v.tokens.tags;
+    var i = first;
     const fmt = try parse(a, text);
     var args: std.ArrayList(Arg) = .empty;
     var named: std.ArrayList([]const u8) = .empty;
@@ -429,7 +435,7 @@ pub fn arguments(a: A, v: tt.View, start: u32, end: u32, newline: bool) !Input {
         try args.append(a, .{ .expr = .{ .start = i, .end = parsed.end } });
         i = parsed.end;
     }
-    const bindings = try bind(a, fmt, @intCast(args.items.len - named.items.len), named.items, true);
+    const bindings = try bind(a, fmt, @intCast(args.items.len - named.items.len), named.items, captures);
     for (bindings.captures) |name| try args.append(a, .{ .capture = try v.symbols.intern(name) });
     const texts = try a.alloc(ids.Symbol, fmt.pieces.len);
     for (texts, fmt.pieces, 0..) |*sym, piece, j| {
