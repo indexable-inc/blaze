@@ -44,12 +44,8 @@ const Subject = struct {
         }
     }
 
-    fn through(self: Subject, s: anytype, inner: ty.Ty) anyerror!Subject {
-        const p = switch (self.value) {
-            .copy, .move => |v| v,
-            .constant => return error.GapPatternConstantDeref,
-        };
-        const q = try s.project(p, .deref);
+    fn through(self: Subject, s: anytype, inner: ty.Ty, o: hir.Origin) anyerror!Subject {
+        const q = try s.project(try s.stand(self.value, self.t, o), .deref);
         return .{ .t = inner, .value = try view(s, inner, q) };
     }
     // `miss` is where an error union that holds another member goes.
@@ -66,7 +62,7 @@ const Subject = struct {
                 continue;
             }
             if (s.ts.tag(ref) != .ref) return error.InvalidPatternAdjustment;
-            current = try current.through(s, s.ts.get(ref).ref.ty);
+            current = try current.through(s, s.ts.get(ref).ref.ty, s.h.pat_origins[@backingInt(p)]);
         }
         return current;
     }
@@ -116,7 +112,7 @@ const Subject = struct {
                     if (now) try s.emit(.{ .fake_read = .{ .cause = .let, .place = try s.bound(l) } }, o);
                 }
             },
-            .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).bind(s, r.pat, mode, depth + 1),
+            .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)], s.h.pat_origins[@backingInt(p)])).bind(s, r.pat, mode, depth + 1),
             .wild => {},
             .tuple => |r| {
                 var fields = try Fields.init(s, self, r);
@@ -239,11 +235,7 @@ const Subject = struct {
 
     fn equal(self: Subject, s: anytype, o: hir.Origin, e: hir.Expr, yes: g.Block, no: g.Block) anyerror!void {
         if (s.facts.values.get(e)) |v| {
-            const place = switch (self.value) {
-                .copy, .move => |x| x,
-                .constant => return error.GapPatternConstantDeref,
-            };
-            try same(s, o, place, v, no, 0);
+            try same(s, o, try s.stand(self.value, self.t, o), v, no, 0);
             return s.finish(.{ .goto = yes }, o);
         }
         if (patterns.textual(s.ts, self.t)) {
@@ -288,7 +280,7 @@ const Subject = struct {
         if (node != .bind or nested(s, p) != null) for (s.t.pat_derefs[i]) |on| {
             const at = self.where() orelse return;
             if (s.ts.tag(on) == .ref) {
-                self = try self.through(s, s.ts.get(on).ref.ty);
+                self = try self.through(s, s.ts.get(on).ref.ty, s.h.pat_origins[i]);
                 continue;
             }
             if (s.ts.tag(on) != .adt) return error.InvalidPatternAdjustment;
@@ -311,7 +303,7 @@ const Subject = struct {
                 while (try fields.next(s)) |field| try field.subject.watch(s, field.pat, out, depth + 1);
             },
             .or_ => |r| for (s.h.list(r)) |alt| try self.watch(s, alt, out, depth + 1),
-            .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).watch(s, r.pat, out, depth + 1),
+            .ref => |r| if (self.where() != null) try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)], s.h.pat_origins[@backingInt(p)])).watch(s, r.pat, out, depth + 1),
             .path, .tuple_struct, .struct_, .slice => {
                 if (constant(s, p)) |e| return if (s.facts.values.get(e)) |v| watchConstant(s, at, v, out, 0) else out.add(s, at);
                 const res = s.t.pat_resolution[i];
@@ -388,7 +380,7 @@ const Subject = struct {
                 s.finish(.{ .goto = yes }, o);
             },
             .guard => return error.GapGuardPattern,
-            .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).decide(s, r.pat, yes, no, depth + 1),
+            .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)], s.h.pat_origins[@backingInt(p)])).decide(s, r.pat, yes, no, depth + 1),
             .deref, .box => return error.GapPatternDeref,
             .rest, .never, .err => return error.InvalidScalarPattern,
         }

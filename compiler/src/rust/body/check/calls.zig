@@ -84,7 +84,7 @@ fn alone(q: anytype, d: Def) !bool {
     if (q.kind(d) != .anon_const) return false;
     return switch (q.column(d, .const_context)) {
         .argument, .array_length, .parameter => !try q.enables(d, "generic_const_exprs"),
-        .repeat_count, .condition, .inline_body => false,
+        .repeat_count, .condition, .inline_body, .block => false,
     };
 }
 
@@ -194,7 +194,13 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
             o.at = @fromBackingInt(@intCast(i));
         };
     };
-    return result;
+    // Who only names a function, as in `f.clone()`, owes nothing for what a call would return.
+    var kept: usize = 0;
+    for (result) |o| if (o.need != .result or c.b.exprs[@backingInt(o.at)] != .path) {
+        result[kept] = o;
+        kept += 1;
+    };
+    return result[0..kept];
 }
 
 /// Goals that inference has not decided, indexed by the variables that can

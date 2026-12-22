@@ -125,6 +125,7 @@ pub const Dispatch = struct {
         while (n != 0) {
             n -= 1;
             const crate = q.db.crates[n];
+            if (!queue.holds(crate)) continue;
             const runtime = try panicRuntime(q, crate, queue.panic);
             for (crate.langItems()) |item| {
                 const parent = crate.column(item.def, .parent);
@@ -166,6 +167,8 @@ pub const Dispatch = struct {
             .name = try q.symbol(try linkName(q, d)),
             .kind = if (has(q, d, .rustc_std_internal_symbol)) .internal else .exported,
         }) orelse return null;
+        // The crate can belong to another program.
+        if (queue.root == null) queue.outside = true;
         if (found.def == Def.none) return error.DuplicateInternalSymbol;
         return if (q.kind(found.def) == .static) found.def else error.GapInternalSymbolAbi;
     }
