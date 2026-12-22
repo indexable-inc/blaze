@@ -23,8 +23,8 @@ fn statement(q: anytype, b: *const g.Body, s: g.Statement) bool {
         .set_discriminant, .assume, .copy_nonoverlapping => false,
         .assign => |x| place(b, x.place) and switch (x.value) {
             .use => |v| operand(q, b, v),
-            .ref => |v| place(b, v.place),
-            .raw_ref => |v| place(b, v.place),
+            .ref => |v| named(q, b, v.place),
+            .raw_ref => |v| named(q, b, v.place),
             .cast => |v| switch (v.kind) {
                 .int_to_int, .float_to_int, .int_to_float, .float_to_float, .ptr_to_ptr, .fn_ptr_to_ptr, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .witness => operand(q, b, v.value),
                 .expose_address, .with_exposed_provenance, .transmute, .dyn_star => false,
@@ -38,6 +38,13 @@ fn statement(q: anytype, b: *const g.Body, s: g.Statement) bool {
             .repeat, .thread_local, .unchecked, .discriminant, .size_of, .align_of, .runtime_check => false,
         },
     };
+}
+
+/// A place that is not read. What a reference points to is there, because nothing sure makes one from an address.
+fn named(q: anytype, b: *const g.Body, p: g.Place) bool {
+    const path = b.projection(p);
+    if (path.len == 1 and path[0] == .deref) return q.types.tag(b.locals[@backingInt(p.local)].ty) == .ref;
+    return place(b, p);
 }
 
 fn place(b: *const g.Body, p: g.Place) bool {

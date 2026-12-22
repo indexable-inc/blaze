@@ -72,6 +72,11 @@ pub fn judge(q: *DB.Worker, d: Def) Error!void {
     const err = failure.err;
     if (err == error.OutOfMemory) return error.OutOfMemory;
     if (q.behind(err)) |f| return q.repeat(d, .{ .state = f.state, .reason = f.reason });
+    if (kind == .static and err == error.ConstantCycle and q.kind(failure.at) == .static) {
+        if (failure.at == d) return q.fail(d, "E0080 a static reads itself");
+        // Each static of a cycle finds the one before it. The first of them tells.
+        return if (d.raw() < failure.at.raw()) q.fail(d, "E0391 ConstantCycle");
+    }
     // That one is judged itself.
     if (failure.at != d and failure.at != Def.none) switch (q.kind(failure.at)) {
         .const_, .static => if ((try q.generics(failure.at)).count() == 0) return,
