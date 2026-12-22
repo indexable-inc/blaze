@@ -65,6 +65,10 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
     out.statements = s.stmts.items;
     out.statement_origins = s.origins.items;
     out.blocks = s.blocks.items;
+    const contextual = for (s.nodes.items) |node| {
+        if (node.whole) break true;
+    } else false;
+    if (@import("builtin").is_test and drops and !contextual) try @import("audit.zig").run(&s, &out, b.locals.len);
     return out;
 }
 
@@ -216,10 +220,14 @@ fn Pass(comptime Q: type) type {
             return .{ .node = id };
         }
 
-        fn droppable(s: *const S, t: ty.Ty) bool {
+        pub fn droppable(s: *const S, t: ty.Ty) bool {
             if (s.facts.behavior.get(t)) |mode| return mode == .drop;
-            return switch (s.ts.tag(t)) {
-                .prim, .ref, .ptr, .fn_ptr, .fn_def => false,
+            return switch (s.ts.get(t)) {
+                .prim, .arbitrary_int, .ref, .ptr, .fn_ptr, .fn_def => false,
+                .tuple => |tuple| for (s.ts.items(tuple.elems)) |elem| {
+                    if (s.droppable(elem.term())) break true;
+                } else false,
+                .array => |array| s.droppable(array.elem),
                 // The glue of the whole type decides, and it names what it cannot.
                 else => true,
             };
@@ -725,7 +733,7 @@ fn Pass(comptime Q: type) type {
             return s.leaf(.{ .local = base.local, .path = .{ .start = at, .len = base.path.len + 1 } }, null, false, exit, earlier);
         }
 
-        fn fields(s: *S, t: ty.Ty, variant: u32) anyerror![]const ty.Arg {
+        pub fn fields(s: *S, t: ty.Ty, variant: u32) anyerror![]const ty.Arg {
             if (s.facts.variants.get(.{ .t = t, .index = variant })) |v| return s.ts.items(v.elems);
             if (s.facts.parts(s.ts, t)) |list| return s.ts.items(list);
             const slot = try s.fields_of.getOrPut(s.a, .{ .t = t, .variant = variant });
