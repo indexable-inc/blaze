@@ -67,7 +67,7 @@ cannot serve as the persistent identity. The snapshot codec and round-trip proof
 Where the expected type is known, `.Foo`, `.Foo(x)`, `.Foo { a }` and `.{ a: 1, .. }` leave it out,
 in expressions and patterns. Only that type is searched: its variants, inherent constants and
 inherent functions that return it. An unknown type is refused, never guessed. The
-[Rust front end](../../../compiler/src/rust/ext/README.md) checks this in every edition; the
+[Rust front end](../../../compiler/src/rust/extensions.md) checks this in every edition; the
 older compiler still refuses it.
 
 ## Pipes and postfix match

@@ -4,7 +4,7 @@
 const std = @import("std");
 const tokens = @import("tokens.zig");
 const A = std.mem.Allocator;
-const Hazards = @import("../ext/safe/hazard.zig").Set;
+const Hazards = @import("hazard.zig").Set;
 
 pub const Index = enum(u32) {
     /// Node 0 is the root, which nothing refers to. An absent child is 0.

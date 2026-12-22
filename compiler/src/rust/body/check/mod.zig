@@ -9,8 +9,8 @@ const t = @import("../typed.zig");
 const calls = @import("calls.zig");
 const ops = @import("ops.zig");
 const pattern = @import("pattern.zig").pattern;
-const scope = @import("../../ext/types/scope.zig");
-const comptime_check = @import("../../ext/comptime/check.zig");
+const scope = @import("scope.zig");
+const comptime_check = @import("comptime.zig");
 const A = std.mem.Allocator;
 const T = ty.Term;
 const E = h.Expr;
@@ -83,7 +83,7 @@ fn columns(c: anytype) anyerror!t.Typed {
             return @backingInt(x.call) < @backingInt(y.call);
         }
     }.less);
-    const result: t.Typed = .{
+    var result: t.Typed = .{
         .expr_ty = c.expr_ty,
         .pat_ty = c.pat_ty,
         .ty_nodes = c.ty_nodes,
@@ -98,12 +98,11 @@ fn columns(c: anytype) anyerror!t.Typed {
         .annotations = c.annotations.items,
         .closures = c.lambda.closures.items,
         .opaque_defs = c.hidden.items,
-        .outlives = try calls.owed(c),
         .faults = &.{},
     };
-    const listed = c.table.owed.items.len;
     if (try @import("../passes/mod.zig").checked(c, &result)) |f| return rejected(a, f);
-    if (c.table.owed.items.len != listed) return error.OutlivesUnplaced;
+    // The passes prove goals of their own, which may owe too.
+    result.outlives = try calls.owed(c);
     return result;
 }
 
@@ -154,7 +153,8 @@ pub fn Context(comptime Q: type) type {
         suspension: ?@import("coroutine.zig").Frame = null,
         nested: std.ArrayList(*C) = .empty,
         nesting: u8 = 0,
-        const_context: bool = false,
+        /// What a `[const]` bound asks for here: `maybe` in a const fn, whose own bounds are conditional too.
+        const_context: ty.Constness = .not,
         castable: IdMap(ids.Def, void) = .empty,
         hidden: std.ArrayList(t.Opaque) = .empty,
         lambda: @import("closure.zig").State = .{},
@@ -192,12 +192,12 @@ pub fn Context(comptime Q: type) type {
         fn run(c: *C) !void {
             switch (c.q.kind(c.b.owner)) {
                 .const_, .assoc_const, .static, .anon_const => {
-                    c.const_context = true;
+                    c.const_context = .const_;
                     c.output = try @import("opaque.zig").constants(c, try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner)));
                 },
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
-                    c.const_context = s.constness == .const_;
+                    c.const_context = if (s.constness == .const_) .maybe else .not;
                     const args = c.ts.items(c.ts.get(try types.fold.erase(c.ts, s.sig)).sig.tys);
                     if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
                     c.output = try @import("opaque.zig").output(c, args[args.len - 1].term(), s.is_async);
@@ -236,7 +236,7 @@ pub fn Context(comptime Q: type) type {
             const child = try c.a.create(C);
             child.* = try initContext(c.a, c.ts, c.q, b, c.edition, c.cache);
             child.nesting = c.nesting + 1;
-            child.const_context = true;
+            child.const_context = .const_;
             child.scopes = .{ .now = c.scopes.now, .chosen = c.scopes.chosen };
             child.output = expected orelse try c.fresh(.general);
             child.table = c.table;
@@ -286,7 +286,7 @@ pub fn Context(comptime Q: type) type {
                     return err;
                 };
                 if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
-                    try @import("../../ext/types/integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
+                    try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
             for (c.changes.items) |*ch| ch.adjustment.target = try c.finish(ch.adjustment.target);
             for (c.pat_derefs) |ds| for (@constCast(ds)) |*v| {
@@ -540,7 +540,7 @@ pub fn project(c: anytype, e: E, v: T, name: ids.Symbol) !?T {
     return try fieldType(c, fs[i], adt.args);
 }
 
-const omitted = @import("../../ext/safe/expected.zig");
+const omitted = @import("expected.zig");
 
 fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "name")) return error.RecordFacts;

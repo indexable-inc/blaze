@@ -581,7 +581,7 @@ fn Builder(comptime Names: type) type {
                 },
                 .expr_yeet => return error.YeetExpression,
                 .expr_with => |x| return b.with(i, x),
-                .expr_for => |x| if (x.kind == .@"inline") return @import("../../ext/comptime/lower.zig").loop(b, i, x) else try sugar.forLoop(b, i, x),
+                .expr_for => |x| if (x.kind == .@"inline") return @import("comptime.zig").loop(b, i, x) else try sugar.forLoop(b, i, x),
                 .expr_try => |x| try sugar.question(b, i, x.value),
                 .expr_await => |x| try sugar.awaitExpr(b, i, x.value),
                 .expr_builtin => |x| try builtin.lower(b, i, x),

@@ -16,7 +16,7 @@ const Body = rust.graph.Body;
 const adapters = @import("dispatch.zig");
 const intrinsics = @import("intrinsics.zig");
 const calls = rust.code.calls;
-const unrolling = @import("../ext/comptime/expand.zig");
+const unrolling = @import("expand.zig");
 const places = @import("../code/places.zig");
 const witness = @import("../ext/types/witness.zig");
 pub const native = @import("native.zig");
@@ -40,7 +40,7 @@ pub const Product = struct {
     entry: ssa.FnId = 0,
     module: ssa.Module = .{},
     chain: u32 = 0,
-    effects: []const @import("../ext/effects/row.zig").Row = &.{},
+    effects: []const @import("../effect.zig").Row = &.{},
     fault: ?S = null,
     /// The member of an `inline for` that causes the fault.
     member: S = "",
@@ -105,6 +105,8 @@ pub const Queue = struct {
     /// `extern "rust-call"`. Its last parameter is one tuple here, so it is Rust's own convention.
     tupled: rust.ids.Symbol,
     jobs: std.ArrayList(Job) = .empty,
+    /// Functions of other images that code calls or points to. They have no job.
+    foreign: std.ArrayList(Def) = .empty,
     ids: calls.Instances = .empty,
     locations: @import("locations.zig").Locations = .{},
     dispatch: adapters.Dispatch = .{},
@@ -399,6 +401,11 @@ pub const Queue = struct {
             if (has(q, f.def, "link_ordinal")) return error.GapForeignName;
             break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self.a, q, owner, f.def));
         } else null;
+        if (symbol != null and abi == self.c) {
+            const id = std.math.cast(u32, self.foreign.items.len) orelse return error.TooManyInstances;
+            try self.foreign.append(self.a, f.def);
+            return self.ids.put(self.a, key, .{ .id = id, .symbol = symbol, .signature = sig });
+        }
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
         try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .location = try adapters.tracked(q, f.def) });
         try self.jobs.append(self.a, .{ .external = symbol, .foreign = c_sig, .key = key, .depth = depth, .c = abi == self.c, .forward = forward });
@@ -429,18 +436,6 @@ pub const Queue = struct {
     fn refused(self: *Queue, step: Step, err: anyerror) anyerror {
         if (self.out.step == null) self.out.step = step;
         return err;
-    }
-
-    /// rustc calls a function that stands for `F: FnOnce` through a shim, which reports where the library
-    /// declares `call_once`. A function held in a local without generics reports the call.
-    fn untracked(self: *Queue, generic: *const Checked, typed: *const rust.typed.Typed) !void {
-        if (self.program != null) return;
-        for (generic.h.exprs) |e| if (e == .call) {
-            const callee = @backingInt(e.call.callee);
-            const item = typed.expr_ty[callee];
-            if (self.ts.tag(generic.t.expr_ty[callee]) == .fn_def or self.ts.tag(item) != .fn_def) continue;
-            if (try adapters.tracked(self.q, self.ts.get(try self.dispatch.resolve(self, item)).fn_def.def)) return error.GapGenericCallerLocation;
-        };
     }
 
     pub fn graph(self: *Queue, d: Def, args: T) anyerror!Body {
@@ -491,14 +486,12 @@ pub const Queue = struct {
         if (checked.h.unrolled == 0) {
             var typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
             typed.args = args;
-            if (args != T.no_args) try self.untracked(checked, &typed);
             return flow.body(&checked.h, &typed, &children);
         }
         const base = (try q.generics(d)).count();
         const instance = try unrolling.arguments(self.scratch, self.ts, args, base, checked.h.unrolled);
         var typed = try self.visit(checked.t, instance, 0, null);
         typed.args = instance;
-        if (args != T.no_args) try self.untracked(checked, &typed);
         const all = try unrolling.unroll(self, self.scratch, &checked.h, &typed, base, std.math.maxInt(u32));
         return flow.body(&all.h, &all.t, &children) catch |err| {
             if (err != error.FlowFault) return err;
@@ -582,7 +575,7 @@ pub const Queue = struct {
             if (block.terminator != .call) continue;
             const rule = try self.dispatch.rule(self, block.terminator.call.callee) orelse continue;
             if (rule == .symbol) continue;
-            if (try intrinsics.machine(self.ts, rule, block.terminator.call.callee.constant.ty) == null) try rewrite.call(self, i, rule);
+            if (try intrinsics.machine(self, rule, block.terminator.call.callee.constant.ty) == null) try rewrite.call(self, i, rule);
         }
         rewrite.finish();
         return g;
@@ -770,7 +763,7 @@ pub const Queue = struct {
     pub fn finish(self: *Queue, workers: ?*work.WorkPool) !void {
         var i: usize = 0;
         while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
-        try @import("../ext/effects/mod.zig").check(self);
+        try @import("effects/mod.zig").check(self);
         try self.pool.finish();
         const n = self.jobs.items.len;
         try self.out.module.functions.resize(self.a, n);
@@ -981,8 +974,9 @@ pub fn onTop(a: A, s: *Session, src: S, workers: ?*work.WorkPool, out: *Product,
 }
 
 test {
+    _ = @import("vectors.zig");
     _ = native;
-    _ = @import("../ext/effects/mod.zig");
-    _ = @import("../ext/comptime/test.zig");
-    _ = @import("../ext/safe/mod.zig");
+    _ = @import("effects/mod.zig");
+    _ = @import("../tests/comptime.zig");
+    _ = @import("../flow/range/mod.zig");
 }
