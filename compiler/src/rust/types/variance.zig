@@ -13,7 +13,9 @@ pub const Way = enum(u2) {
     contra,
     exact,
 
+    /// Behind an exact place both ways are fixed, also for what is not used there.
     pub fn of(outer: Way, inner: Way) Way {
+        if (outer == .exact) return .exact;
         return switch (inner) {
             .unused => .unused,
             .co => outer,

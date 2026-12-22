@@ -336,6 +336,11 @@ test "rust.items a type uses its parameters and an alias keeps them" {
         .{ "struct D<T>(*const D<T>);", recursive },
         .{ "struct D<T>(*const E<T>); struct E<T>(*const D<T>);", recursive },
         .{ "struct D<T>(D<T>);", "E0072 " ++ recursive },
+        .{ "struct D<T>(fn(D<T>));", recursive },
+        // Exact places use it.
+        .{ "struct D<T>(*mut D<T>);", "" },
+        .{ "struct D<T>(fn(*mut D<T>));", "" },
+        .{ "struct D<T>(*mut E<T>); struct E<T>(*const D<T>);", "" },
         .{ "struct D<T:A>(T::X);", "" },
         .{ "struct D<I:A<X=T>,T>(I);", "" },
         .{ "struct D<I:A<X=T>,T>(T);", "E0392" },
