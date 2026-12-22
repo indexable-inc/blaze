@@ -297,8 +297,10 @@ const Builder = struct {
                 if (base != .array and base != .slice) return error.GapNonArrayIndex;
                 if (s.result(x.index) != T.usize) return error.GapIndexType;
                 const root = try s.place(x.value);
+                const fakes = try @import("fake.zig").indexed(s, root, x.index, o);
                 const index = try s.temp(.usize, o);
                 try s.into(x.index, index);
+                try fakes.release(s, .index, o);
                 const len: g.Operand = if (base == .array) .{ .constant = .{ .ty = .usize, .value = .{ .term = base.array.len } } } else blk: {
                     var ptr = root;
                     if (ptr.path.len == 0) return error.GapUnsizedLocal;
