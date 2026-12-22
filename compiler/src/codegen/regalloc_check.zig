@@ -40,6 +40,8 @@ pub const Step = struct {
     width: u8 = 8,
     /// `a` and `b` cannot be exchanged.
     order: Order = .none,
+    /// An access of the shared address of an operation that also has a private one.
+    shared: bool = false,
     flags_in: bool = false,
     flags_out: bool = false,
     disp: i64 = 0,
@@ -274,6 +276,8 @@ pub fn For(comptime Isa: type) type {
         n_pairs: usize = 0,
         stores: [4]struct { l: u28, r: u28 } = undefined,
         n_stores: usize = 0,
+        /// The operand that a shared access goes through, if the operation has two addresses.
+        shared: u28 = 0,
         stored: usize = 0,
         halves: u2 = 0,
         own_consts: bool = false,
@@ -568,7 +572,7 @@ pub fn For(comptime Isa: type) type {
                     c.must |= c.group_deps[i];
                     if (ssa.VectorOp.decode(c.aux[i])) |v| if (v.ordered()) {
                         const args = c.in.f.callArgsOf(i);
-                        try c.pair(.arith, try c.operand(args[0]), try c.operand(args[1]));
+                        if (v == .cas128) c.shared = try c.operand(args[1]) else try c.pair(.arith, try c.operand(args[0]), try c.operand(args[1]));
                     };
                     return;
                 },
@@ -609,6 +613,10 @@ pub fn For(comptime Isa: type) type {
         /// Reserved syscall numbers lower to instructions, not to a trap.
         fn inlineCall(c: *const Self, i: u32) bool {
             return c.ops[i] == .syscall and (c.aux[i] == ssa.SMULH or ssa.Neon.decode(c.aux[i]) != null);
+        }
+
+        fn addressed(c: *Self, s: Step, where: u28) Error!void {
+            if (s.shared and c.shared != 0 and where & ~c.shared != 0) return c.fail(.operands_swapped, s.base, NONE, .junk);
         }
 
         fn ordered(c: *Self, order: Order, d0: u28, d1: u28) Error!void {
@@ -748,6 +756,7 @@ pub fn For(comptime Isa: type) type {
                 const d0 = try c.read(s.base);
                 const d1 = try c.read(s.index);
                 try c.ordered(s.order, d0, d1);
+                try c.addressed(s, d0 | d1);
                 c.write(s.rd, c.temp(d0 | d1 | old, 0));
                 if (s.rd2 != NO) c.write(s.rd2, c.temp(d0 | d1, 1));
                 return;
@@ -761,6 +770,7 @@ pub fn For(comptime Isa: type) type {
                     continue;
                 }
                 if (c.object(o, s.width)) |bit| {
+                    try c.addressed(s, bit);
                     var cell = c.temp(bit | old, @intCast(k));
                     if (s.width == 8 and c.ops[c.last - 1] == .ret) cell = .{ .tag = .mem, .deps = bit, .val = @intCast(o) };
                     c.write(rd, cell);
@@ -800,6 +810,7 @@ pub fn For(comptime Isa: type) type {
                     try c.ordered(s.order, d0, d1);
                     where = d0 | d1;
                 }
+                try c.addressed(s, where);
                 const data = try c.read(r);
                 all |= where | data;
                 for (c.stores[0..c.n_stores], 0..) |m, j| {
@@ -1202,6 +1213,7 @@ pub fn For(comptime Isa: type) type {
             c.seen = 0;
             c.n_pairs = 0;
             c.n_stores = 0;
+            c.shared = 0;
             c.stored = 0;
             c.halves = 0;
             c.returned = false;

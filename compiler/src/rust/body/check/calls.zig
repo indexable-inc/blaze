@@ -466,6 +466,8 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
     const all = c.ts.items(s.tys);
     if (all.len == 0) return error.EmptySignature;
     const out = all[all.len - 1].term();
+    const outside = @as(usize, @intFromBool(receiver)) + hidden;
+    if (all.len - 1 < outside) return c.fault(e, .argument_count, .err, .err);
     const inputs = all[@intFromBool(receiver) .. all.len - 1 - hidden];
     if (if (s.flags.variadic) args.len < inputs.len else args.len != inputs.len)
         return c.fault(e, if (s.flags.variadic) .variadic_argument_count else .argument_count, .err, .err);

@@ -38,16 +38,27 @@ pub const Spec = struct {
         return s.kind == .fence or s.kind == .compiler_fence;
     }
 
-    fn integer(s: Spec, ts: ty.Types, elem: ty.Ty, dest: ty.Ty) !lower.Integer {
+    fn integer(s: Spec, ts: ty.Types, table: ?*const places.records_api.Table, elem: ty.Ty, dest: ty.Ty) !lower.Integer {
         if (s.kind == .compare_exchange) {
             if (ts.tag(dest) != .tuple) return error.CallResultType;
             const fields = ts.items(ts.get(dest).tuple.elems);
             if (fields.len != 2 or fields[0].term() != elem or fields[1].term() != ty.Ty.bool) return error.CallResultType;
         } else if (s.kind != .store and elem != dest) return error.CallResultType;
-        if (places.pointer(ts, elem)) return .{ .bits = 64 };
         if (elem == ty.Ty.bool or elem == ty.Ty.prim(.char)) return error.GapAtomicType;
+        if (places.pointer(ts, elem)) {
+            try places.thinWith(ts, elem, table);
+            return .{ .bits = 64 };
+        }
         if (lower.wide(elem)) return .{ .bits = 128, .signed = elem == ty.Ty.prim(.i128) };
         return lower.Integer.of(ts, elem);
+    }
+
+    /// Arithmetic on a pointer takes its other operand as an address.
+    fn operand(s: Spec, ts: ty.Types, elem: ty.Ty) ty.Ty {
+        return switch (s.kind) {
+            .add, .sub, .bit_and, .bit_or, .bit_xor, .nand => if (places.pointer(ts, elem)) ty.Ty.prim(.usize) else elem,
+            .load, .store, .fence, .compiler_fence, .exchange, .min, .max, .compare_exchange => elem,
+        };
     }
 };
 
@@ -57,6 +68,17 @@ fn width(t: lower.Integer) !ssa.IrType {
         16 => .u16,
         32 => .u32,
         64 => .u64,
+        else => error.GapAtomicType,
+    };
+}
+
+/// An access yields a value of its own size. Every other word of a body is 64 bits wide.
+pub fn widen(b: *ssa.SsaBuilder, size: ssa.IrType, v: V) !V {
+    return switch (size) {
+        .u64 => v,
+        .u8 => b.bitAnd(v, try b.constU64(0xff)),
+        .u16 => b.bitAnd(v, try b.constU64(0xffff)),
+        .u32 => b.bitAnd(v, try b.constU64(0xffff_ffff)),
         else => error.GapAtomicType,
     };
 }
@@ -86,17 +108,11 @@ pub fn emit(c: *lower.Context, s: Spec, dest: places.Slot, args: []const g.Opera
     if (s.kind == .fence) return b.atomicFence();
     if (s.kind == .compiler_fence) return b.compilerFence();
     const elem = try places.pointee(c.ts, try c.operandType(args[0]));
-    const t = try s.integer(c.ts, elem, dest.t);
+    const t = try s.integer(c.ts, c.records, elem, dest.t);
     if (t.bits == 128) return emitWide(c, s, t.signed, elem, dest, args);
     const size = try width(t);
     const ptr = try c.operand(args[0]);
-    const address = places.pointer(c.ts, elem);
-    if (address) try places.thinWith(c.ts, elem, c.records);
-    for (args[1..]) |arg| {
-        const found = try c.operandType(arg);
-        // Arithmetic on a pointer takes the other side as a number.
-        if (found != elem and !(address and found == ty.Ty.prim(.usize))) return error.CallArgumentType;
-    }
+    for (args[1..]) |arg| if (try c.operandType(arg) != s.operand(c.ts, elem)) return error.CallArgumentType;
     const x = if (args.len > 1) try floats.bits(b, try c.operand(args[1]), .u64) else ssa.NONE;
     const result = switch (s.kind) {
         .load => try b.atomicLoad(size, ptr),
@@ -115,11 +131,11 @@ pub fn emit(c: *lower.Context, s: Spec, dest: places.Slot, args: []const g.Opera
         .nand, .min, .max => try retry(b, s.kind, t, ptr, x),
         .compare_exchange => {
             if (dest.derefs != 0 or dest.offset != null or dest.index != null) return error.GapNestedPair;
-            const old = try b.atomicCas(size, ptr, x, try floats.bits(b, try c.operand(args[2]), .u64));
+            const old = try widen(b, size, try b.atomicCas(size, ptr, x, try floats.bits(b, try c.operand(args[2]), .u64)));
             return dest.writePair(c, .{ .lo = old, .hi = try b.cmp(.cmp_eq, old, x) });
         },
     };
-    try dest.put(c, result);
+    try dest.put(c, try widen(b, size, result));
 }
 
 const Pair = wide.Pair;
@@ -135,11 +151,8 @@ fn emitWide(c: *lower.Context, s: Spec, signed: bool, elem: ty.Ty, dest: places.
     const x: Pair = if (args.len > 1) try c.pair(args[1]) else .{ .lo = zero, .hi = zero };
     if (s.kind == .load) return dest.writePair(c, try swap(b, words, ptr, x, x));
     if (s.kind == .compare_exchange) {
-        if (dest.projected()) return error.GapNestedPair;
         const old = try swap(b, words, ptr, x, try c.pair(args[2]));
-        try c.write(dest.id, old.lo);
-        try c.write(dest.id + 1, old.hi);
-        return c.write(dest.id + 2, try wide.compare(b, .eq, old, x, false));
+        return wide.flagged(c, dest, old, try wide.compare(b, .eq, old, x, false));
     }
     const head = try b.createBlock();
     const done = try b.createBlock();
@@ -178,9 +191,9 @@ pub fn evaluate(f: *eval.Frame, s: Spec, dest: eval.Slot, args: []const g.Operan
     if (s.barrier()) return;
     const src = try f.pointerOperand(args[0]);
     const elem = try f.pointee(src.t);
-    const t = try s.integer(f.ts, elem, dest.t);
     // Reading the bits as a number would lose what the pointer may reach.
     if (places.pointer(f.ts, elem)) return error.GapAtomicPointer;
+    const t = try s.integer(f.ts, f.table, elem, dest.t);
     const bytes = t.bits / 8;
     const address = try f.mem.readPointer(src.address, 8);
     try f.consume(args[0], src);

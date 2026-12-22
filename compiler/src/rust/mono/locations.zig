@@ -41,13 +41,13 @@ pub const Locations = struct {
             lines.value_ptr.* = try input.lineStarts(queue.a, found.source);
         }
         const where = try found.lineColumn(lines.value_ptr.*);
-        try queue.pool.locate(site, try self.record(queue, found.file, where.line, where.column));
+        try queue.pool.locate(site, try self.record(queue, home.options.printed, found.file, where.line, where.column));
     }
 
-    fn record(self: *Locations, queue: anytype, file: S, line: u32, column: u32) !ImageId {
+    fn record(self: *Locations, queue: anytype, printed: ?@import("../names/crate.zig").Printed, file: S, line: u32, column: u32) !ImageId {
         const name = self.files.get(file) orelse blk: {
             // The library may read the byte after the name, so it is there. The length leaves it out.
-            const held = try queue.pool.plain(try std.mem.concat(queue.scratch, u8, &.{ file, "\x00" }), 1);
+            const held = try queue.pool.plain(try std.mem.concat(queue.scratch, u8, &.{ if (printed) |p| try p.file(queue.scratch, file) else file, "\x00" }), 1);
             try self.files.put(queue.a, file, held);
             break :blk held;
         };
@@ -56,7 +56,7 @@ pub const Locations = struct {
         const offsets = self.offsets orelse try layout(queue);
         self.offsets = offsets;
         var bytes: [size]u8 = @splat(0);
-        std.mem.writeInt(u64, bytes[offsets[0] + 8 ..][0..8], file.len, .little);
+        std.mem.writeInt(u64, bytes[offsets[0] + 8 ..][0..8], queue.pool.image(name).bytes.len - 1, .little);
         std.mem.writeInt(u32, bytes[offsets[1]..][0..4], line, .little);
         std.mem.writeInt(u32, bytes[offsets[2]..][0..4], column, .little);
         const d = try queue.pool.holding(&bytes, 8, &.{.{ .offset = offsets[0], .target = name }});

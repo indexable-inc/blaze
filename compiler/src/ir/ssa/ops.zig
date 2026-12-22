@@ -192,8 +192,8 @@ pub const VectorOp = enum(u8) {
             .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16 => false,
             .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .vor128, .vadd_u8x16, .vadd_u16x8, .vmul_u16x8, .veq_u8x16, .veq_u16x8, .veq_u32x4 => false,
             .vqadd_u8x16, .vqadd_u16x8, .vqadd_i8x16, .vqadd_i16x8, .vadd_f32x4, .vmul_f32x4, .vmul_f64x2 => false,
-            // Its inputs are addresses, as those of `vstore128`: the check sees memory, not which address it is.
-            .cas128 => false,
+            // A private buffer and the shared address.
+            .cas128 => true,
         };
     }
     pub fn encode(self: VectorOp) u32 {
