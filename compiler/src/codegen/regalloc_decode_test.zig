@@ -1,0 +1,335 @@
+//! The decoders are written from the manuals and share nothing with the
+//! emitters, so that one mistake cannot hide in both. What ties them together
+//! is here: every encoder and every operation is found by reflection, so a new
+//! one fails by name on every host until its decoder reads it.
+const std = @import("std");
+const testing = std.testing;
+const ssa = @import("../ir/ssa/mod.zig");
+const check = @import("regalloc_check.zig");
+const x86 = @import("x86_64.zig");
+const arm = @import("aarch64.zig");
+const x86_enc = @import("x86_64/enc.zig");
+const arm_enc = arm.enc;
+const x86_decode = @import("x86_64/regalloc_decode.zig");
+const arm_decode = @import("aarch64/regalloc_decode.zig");
+const Step = check.Step;
+const FP = check.FP;
+const SP = check.SP;
+
+/// How an encoder's register arguments are used, in order.
+/// w: written. r: read. u: both. W, R, U: the same for a vector register.
+const Use = []const u8;
+
+fn mask(list: []const u8) u64 {
+    var m: u64 = 0;
+    for (list) |r| if (r < 64) {
+        m |= @as(u64, 1) << @intCast(r);
+    };
+    return m;
+}
+
+const Seen = struct { reads: u64, writes: u64, sp: bool };
+fn seen(s: Step) Seen {
+    // The bits of a partial write that survive are read.
+    const kept = if (s.kind == .insert) s.rd else check.NO;
+    return .{
+        .reads = mask(&.{ s.a, s.b, s.c, s.base, s.index, kept }),
+        .writes = mask(&.{ s.rd, s.rd2 }),
+        .sp = std.mem.findScalar(u8, &.{ s.a, s.base }, SP) != null,
+    };
+}
+
+fn agree(name: []const u8, use: Use, given: []const u8, extra: Seen, s: ?Step) bool {
+    const have = seen(s orelse {
+        std.debug.print("{s}: the allocation check cannot decode this instruction\n", .{name});
+        return false;
+    });
+    var want = extra;
+    for (use[0..@min(use.len, given.len)], given[0..@min(use.len, given.len)]) |u, r| {
+        const at = if (std.ascii.isUpper(u)) r + FP else r;
+        const lower = std.ascii.toLower(u);
+        if (lower != 'w') want.reads |= mask(&.{at});
+        if (lower != 'r') want.writes |= mask(&.{at});
+    }
+    if (std.meta.eql(want, have)) return true;
+    std.debug.print("{s}: reads {x} and writes {x}, decoded as {x} and {x}, stack {} and {}\n", .{ name, want.reads, want.writes, have.reads, have.writes, want.sp, have.sp });
+    return false;
+}
+
+fn named(name: []const u8, comptime list: anytype) bool {
+    inline for (list) |x| if (std.mem.eql(u8, name, x)) return true;
+    return false;
+}
+fn starts(name: []const u8, comptime list: anytype) bool {
+    inline for (list) |x| if (std.mem.startsWith(u8, name, x)) return true;
+    return false;
+}
+
+test "every x86-64 encoder is decoded with the registers that it was given" {
+    const a = testing.allocator;
+    const Reg = x86_enc.Reg;
+    var bad: usize = 0;
+    var tried: usize = 0;
+    @setEvalBranchQuota(1_000_000);
+    inline for (@typeInfo(x86_enc).@"struct".decl_names) |name| {
+        const F = @TypeOf(@field(x86_enc, name));
+        if (@typeInfo(F) != .@"fn") continue;
+        // Labels are bookkeeping; SFI code is not checked on x86-64.
+        if (comptime named(name, .{ "forward", "bind" }) or starts(name, .{"sfi"})) continue;
+        const params = @typeInfo(F).@"fn".param_types;
+        const registers: [4][3]Reg = .{ .{ .rbx, .rsi, .r9 }, .{ .r8, .rdi, .r12 }, .{ .r13, .r12, .rbx }, .{ .rdi, .r13, .rsi } };
+        for (registers) |regs| for ([_]i32{ 0, 5, 300 }) |number| {
+            var args: std.meta.ArgsTuple(F) = undefined;
+            var given: [3]u8 = undefined;
+            var n: usize = 0;
+            var buf: std.ArrayListUnmanaged(u8) = .empty;
+            defer buf.deinit(a);
+            args[0] = &buf;
+            args[1] = a;
+            inline for (params[2..], 2..) |T, k| switch (T.?) {
+                Reg => {
+                    args[k] = regs[n];
+                    given[n] = @backingInt(regs[n]);
+                    n += 1;
+                },
+                x86_enc.Cond => args[k] = .ne,
+                // Shift counts, narrow displacements and a vector register.
+                u8, i8 => args[k] = 7,
+                u3 => args[k] = 6,
+                else => args[k] = @intCast(number),
+            };
+            try @call(.auto, @field(x86_enc, name), args);
+            const use: Use = comptime if (named(name, .{ "loadBase8", "loadRsp8" }))
+                "ur" // The upper bits stay.
+            else if (starts(name, .{ "mov", "load", "lea", "pop" })) "wr" else if (starts(name, .{ "cmp", "test", "push", "store", "call" })) "rr" else if (starts(name, .{ "mulReg", "imulWide", "div", "idiv" })) "r" else "ur";
+            var extra = Seen{ .reads = 0, .writes = 0, .sp = std.mem.find(u8, name, "Rsp") != null };
+            if (comptime starts(name, .{ "mulReg", "imulWide" })) extra = .{ .reads = 1, .writes = 5, .sp = false };
+            if (comptime starts(name, .{ "div", "idiv" })) extra = .{ .reads = 5, .writes = 5, .sp = false };
+            if (comptime named(name, .{"cqo"})) extra = .{ .reads = 1, .writes = 4, .sp = false };
+            if (comptime std.mem.endsWith(u8, name, "Cl64")) extra.reads = 2;
+            if (comptime named(name, .{"storeRspXmm"})) extra.reads = 1 << (FP + 6);
+            const isa = x86_decode.Decoder{ .code = buf.items };
+            const s = isa.decode(0);
+            tried += 1;
+            if (!agree(name, use, given[0..n], extra, s) or s.?.next != buf.items.len) bad += 1;
+        };
+    }
+    try testing.expectEqual(0, bad);
+    try testing.expect(tried > 700);
+}
+
+/// Written only where the check does not look: by the linker, by the peephole
+/// (whose own check reads words) or by a stub without an SSA function.
+const outside = .{ "adr", "adrp", "bl", "br", "retReg", "clrex", "stpPre", "ldpPost" };
+
+fn armUse(comptime name: []const u8) Use {
+    // A prefetch from a wrong address changes no result.
+    if (named(name, .{"prfm"})) return "";
+    return if (named(name, .{ "ldp64", "ldp", "ldaxp" })) "wwr" else if (named(name, .{ "stp64", "stp" }))
+        "rrr"
+    else if (named(name, .{"strQ"})) "Rr" else if (named(name, .{"ldrQ"})) "Wr" else if (starts(name, .{"stlx"})) "wrrr" else if (starts(name, .{ "st", "cmp", "ccmp", "cbz", "cbnz", "blr" }))
+        "rrr"
+    else if (named(name, .{"movk"})) "u" else if (named(name, .{ "fmovGprToD", "ucvtfD", "scvtfD", "dup16B" })) "Wr" else if (named(name, .{ "fmovDToGpr", "fcvtzuD", "fcvtzsD", "umovW_B0", "umovX_D1" })) "wR" else if (named(name, .{"fcmpD"})) "RR" else if (name[0] == 'f' or named(name, .{ "orr16B", "eor16B", "cmeq16B", "umaxv16B" })) "WRRR" else "wrrr";
+}
+
+test "every aarch64 encoder is decoded with the registers that it was given" {
+    // A renamed encoder must not leave its exemption behind.
+    inline for (outside) |name| if (!@hasDecl(arm_enc, name)) @compileError(name);
+    var bad: usize = 0;
+    var tried: usize = 0;
+    @setEvalBranchQuota(1_000_000);
+    inline for (@typeInfo(arm_enc).@"struct".decl_names) |name| {
+        const F = @TypeOf(@field(arm_enc, name));
+        if (@typeInfo(F) != .@"fn" or @typeInfo(F).@"fn".return_type != u32) continue;
+        // Transformations of another word, and lane words: the test of operations has them.
+        if (comptime named(name, outside) or named(name, .{ "precision", "neonBinary", "umovHalf" }) or starts(name, .{"sfi"})) continue;
+        const params = @typeInfo(F).@"fn".param_types;
+        for ([_][4]u5{ .{ 1, 2, 3, 4 }, .{ 30, 17, 9, 0 } }) |regs| for ([_]bool{ false, true }) |flag| {
+            var args: std.meta.ArgsTuple(F) = undefined;
+            var given: [4]u8 = undefined;
+            var n: usize = 0;
+            inline for (params, 0..) |T, k| switch (T.?) {
+                u5 => {
+                    args[k] = regs[n];
+                    given[n] = regs[n];
+                    n += 1;
+                },
+                bool => args[k] = flag,
+                arm.Cond => args[k] = .cc,
+                arm_enc.BitRange => args[k] = arm_enc.BitRange.init(3, 9).?,
+                arm_enc.LogicalImm64 => args[k] = arm_enc.LogicalImm64.lowMask(255).?,
+                else => args[k] = 1,
+            };
+            const words = [_]u32{@call(.auto, @field(arm_enc, name), args)};
+            const s = (arm_decode.Decoder{ .words = &words }).decode(0);
+            tried += 1;
+            if (!agree(name, armUse(name), given[0..n], .{ .reads = 0, .writes = 0, .sp = false }, s)) bad += 1;
+        };
+    }
+    try testing.expectEqual(0, bad);
+    try testing.expect(tried > 400);
+}
+
+/// One function around one operation, on memory and values that nothing folds.
+fn around(a: std.mem.Allocator, op: ssa.Op, vector: ?ssa.VectorOp, ty: ssa.IrType) !?ssa.Module {
+    var m = ssa.Module{};
+    errdefer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "one", &.{ .u64, .u64, .u64, ty, ty }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    const p = [3]u32{ try b.param(0), try b.param(1), try b.param(2) };
+    const x = try b.param(3);
+    const y = try b.param(4);
+    const width: u32 = if (ty == .f32) 4 else 8;
+    const v: u32 = if (vector) |lanes| blk: {
+        const second = if (lanes == .shrn) try b.constU64(4) else if (lanes.binary()) p[1] else ssa.NONE;
+        const to = if (lanes.vectorResult()) p[2] else ssa.NONE;
+        const out = try b.vector(lanes, p[0], second, to);
+        break :blk if (lanes.resultType() == .void) p[0] else out;
+    } else switch (op) {
+        // Tested by name elsewhere in this file or part of every function here.
+        .param, .ret, .block, .const_u64, .nop, .copy, .phi, .jump, .branch, .trap => return null,
+        // Confined memory has no meaning outside SFI.
+        .sfi_load8, .sfi_store8, .sfi_load64, .sfi_store64 => return null,
+        // Linked symbols: the module below has none.
+        .str_ptr, .extern_addr, .global_addr => return null,
+        .add, .sub, .mul, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .umulh, .adds_c, .subs_b, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (ty != .u64) return null else try b.binop(op, ty, x, y),
+        .fadd, .fsub, .fmul, .fdiv => if (!ty.isFloat()) return null else try b.binop(op, ty, x, y),
+        .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => if (!ty.isFloat()) return null else try b.binop(op, .u64, x, y),
+        .fneg => if (!ty.isFloat()) return null else try b.fneg(x),
+        .fsqrt => if (!ty.isFloat()) return null else try b.fsqrt(x),
+        .float_resize => if (!ty.isFloat()) return null else try b.convertFloat(x, if (ty == .f32) .f64 else .f32, true),
+        .f64_to_u64, .f64_to_i64 => if (!ty.isFloat()) return null else try b.convertFloat(x, .u64, op == .f64_to_i64),
+        .u64_to_f64, .i64_to_f64 => if (!ty.isFloat()) return null else try b.convertFloat(p[0], ty, op == .i64_to_f64),
+        .reinterpret => if (ty != .f64) return null else try b.reinterpret(x, .u64),
+        .select => try b.select(ty, p[0], x, y),
+        .stack_alloc => blk: {
+            const slot = try b.stackAlloc(16, 16);
+            try b.store64(slot, p[0], 8);
+            break :blk try b.load64(slot, 8);
+        },
+        .argument_area => try b.load64(try b.argumentArea(.incoming, 16), 8),
+        .load8 => try b.load8(p[0], 1),
+        .load16 => try b.load16(p[0], 2),
+        .load32 => try b.load32(p[0], 4),
+        .load64 => try b.load64(p[0], 8),
+        .store8, .store16, .store32, .store64 => blk: {
+            switch (op) {
+                .store8 => try b.store8(p[0], p[1], 1),
+                .store16 => try b.store16(p[0], p[1], 2),
+                .store32 => try b.store32(p[0], p[1], 4),
+                else => try b.store64(p[0], p[1], 8),
+            }
+            break :blk p[1];
+        },
+        .gep => try b.load64(try b.gep(p[0], p[1], width), 0),
+        .call => try b.call(0, .u64, &.{ p[0], p[1], p[2], x, y }),
+        .fn_ptr => try b.fnPtr(0),
+        .call_indirect => try b.callIndirect(p[2], .u64, &p),
+        .syscall => try b.smulh(p[0], p[1]),
+        .memchr => try b.memchr(p[0], p[1], p[2]),
+        .atomic_fence => blk: {
+            try b.atomicFence();
+            break :blk p[0];
+        },
+        .atomic_load => if (ty.isFloat()) return null else try b.atomicLoad(ty, p[0]),
+        .atomic_store => blk: {
+            if (ty.isFloat()) return null;
+            try b.atomicStore(ty, p[0], x);
+            break :blk x;
+        },
+        .atomic_rmw_add => if (ty.isFloat()) return null else try b.atomicRmwAdd(ty, p[0], x),
+        .atomic_rmw_sub => if (ty.isFloat()) return null else try b.atomicRmwSub(ty, p[0], x),
+        .atomic_rmw_xchg => if (ty.isFloat()) return null else try b.atomicRmwXchg(ty, p[0], x),
+        .atomic_rmw_and => if (ty.isFloat()) return null else try b.atomicRmwAnd(ty, p[0], x),
+        .atomic_rmw_or => if (ty.isFloat()) return null else try b.atomicRmwOr(ty, p[0], x),
+        .atomic_rmw_xor => if (ty.isFloat()) return null else try b.atomicRmwXor(ty, p[0], x),
+        .atomic_cas => if (ty.isFloat()) return null else try b.atomicCas(ty, p[0], x, y),
+    };
+    const from = b.insts.items(.ty)[b.resolve(v)];
+    try b.ret(if (from == .f64) try b.reinterpret(v, .u64) else if (from == .f32) try b.reinterpret(try b.convertFloat(v, .f64, true), .u64) else v);
+    _ = try m.addFunction(a, try b.finish());
+    return m;
+}
+
+/// Exchanges the inputs of each ordered lane instruction that the check sees.
+fn Exchanger(comptime D: type) type {
+    return struct {
+        const Self = @This();
+        const Isa = struct {
+            isa: D.Decoder,
+            at: u32,
+            pub fn decode(self: @This(), pos: u32) ?Step {
+                var s = self.isa.decode(pos) orelse return null;
+                if (pos == self.at) std.mem.swap(u8, &s.a, &s.b);
+                return s;
+            }
+        };
+        witness: D.Witness = .{ .see = see },
+        a: std.mem.Allocator,
+        refused: u32 = 0,
+        missed: u32 = 0,
+
+        fn see(w: *D.Witness, in: check.Input, isa: D.Decoder) void {
+            const self: *Self = @fieldParentPtr("witness", w);
+            var pos: u32 = 0;
+            while (pos < in.end) {
+                const s = isa.decode(pos) orelse return;
+                if (s.order == .arith and s.a >= FP and s.b >= FP and s.a != s.b and s.b < 64) {
+                    var fault: check.Fault = .{};
+                    if (check.For(Isa).run(self.a, in, .{ .isa = isa, .at = pos }, &fault)) |_| self.missed += 1 else |_| self.refused += 1;
+                }
+                pos = s.next;
+            }
+        }
+    };
+}
+
+test "every operation passes the allocation check on both ISAs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bad: usize = 0;
+    var tried: usize = 0;
+    inline for (.{ arm_decode, x86_decode }, 0..) |decode, isa| {
+        for (std.enums.values(ssa.Op)) |op| for ([_]ssa.IrType{ .u8, .u16, .u32, .u64, .f32, .f64 }) |ty| {
+            var m = try around(a, op, null, ty) orelse continue;
+            tried += 1;
+            if (compile(a, &m, isa)) |_| {} else |err| {
+                bad += 1;
+                std.debug.print("{t} of {t}: {t}\n", .{ op, ty, err });
+            }
+        };
+        for (std.enums.values(ssa.VectorOp)) |op| {
+            var m = (try around(a, .syscall, op, .u64)).?;
+            var exchanger = Exchanger(decode){ .a = a };
+            decode.witness = &exchanger.witness;
+            defer decode.witness = null;
+            tried += 1;
+            compile(a, &m, isa) catch |err| {
+                // NEON-only forms have no x86-64 code to check.
+                if (err == error.UnsupportedOp and isa == 1 and @backingInt(op) < @backingInt(ssa.VectorOp.vload128)) continue;
+                bad += 1;
+                std.debug.print("{t}: {t}\n", .{ op, err });
+                continue;
+            };
+            if (op.ordered() and exchanger.refused == 0 or exchanger.missed != 0 and op.ordered()) {
+                bad += 1;
+                std.debug.print("{t}: exchanged inputs pass\n", .{op});
+            }
+        }
+    }
+    try testing.expectEqual(0, bad);
+    try testing.expect(tried > 200);
+}
+
+fn compile(a: std.mem.Allocator, m: *const ssa.Module, isa: usize) !void {
+    if (isa == 0) {
+        var out = try arm.compileModule(a, m, .native, .native());
+        out.deinit(a);
+    } else {
+        var out = try x86.compileModule(a, m, .native);
+        out.deinit(a);
+    }
+}

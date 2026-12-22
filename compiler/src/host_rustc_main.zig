@@ -4,7 +4,7 @@
 //! `BLAZE_LIBRARY` names the pinned library and `BLAZE_LIBRARY_OUTPUTS` what
 //! its own scripts printed, by unit number. Both must be read grants.
 const std = @import("std");
-const probe = @import("rust/host/probe.zig");
+const probe = @import("rust/probe.zig");
 const host = @import("rust/host/mod.zig");
 const cfg = @import("rust/package/cfg.zig");
 const Session = @import("rust/session.zig").Session;
