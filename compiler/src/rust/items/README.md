@@ -36,10 +36,17 @@ An incomplete index or failed checks still prevent crate completion.
 * Pass immutable crates and their definition counts in crate-id order to
   `Database(Names).init`. Use the session's symbol and type interners with
   thread-safe backing allocators.
+* To share a sysroot, set `session.base` to its indexed database. The
+  exact crate pointers in that database must prefix the new plan. Keep the
+  base alive. Only definition locations and impl buckets cross the boundary.
 * Create one worker per concurrent lane. Its arena and the name tables must
   outlive all users of the answers. Set `worker.current` for crate-relative
   `traitsInScope` calls. Collect faults from every lane, including the one
   that first computed a failed answer.
+* Set `worker.query_scratch` to a reclaiming allocator for body checks and
+  method comparisons. Query results still live in the worker arena.
+* Build the index before asking for inferred closure signatures. The first
+  request checks the owner and caches all sibling closures together.
 * Call `buildIndex` once before sharing the index. Run orphan, coherence and
   well-formedness checks separately. Failed arguments remain candidates.
   `buildIndex` returns `error.Reported` after publication if headers lack

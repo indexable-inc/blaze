@@ -206,7 +206,7 @@ test "rust.session sibling closures share an inferred parent signature table" {
     try t.expectEqual(2, defs.len);
     var db = try s.queries(1);
     var q = db.worker(a, 0);
-    q.body_scratch = t.allocator;
+    q.query_scratch = t.allocator;
     try t.expectError(error.Reported, q.signature(defs[0]));
     try q.buildIndex();
     for (defs, 0..) |d, i| {

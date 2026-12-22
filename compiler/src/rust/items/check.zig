@@ -109,7 +109,7 @@ fn instantiate(q: anytype, d: Def, table: *types.infer.Table) !ty.Term {
 
 fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     var local: ty.Types.Local = undefined;
-    const a = q.types.allocator();
+    const a = q.query_scratch orelse q.types.allocator();
     try local.init(a);
     defer local.deinit();
     const ts: ty.Types = .{ .global = q.types.global, .local = &local };
@@ -277,7 +277,7 @@ fn matchesBinder(table: *types.infer.Table, left: ty.List, actual: u32, right: t
 
 fn matchesMethod(q: anytype, left: ty.Term, actual: u32, right: ty.Term, required_count: u32) !bool {
     var local: ty.Types.Local = undefined;
-    const a = q.types.allocator();
+    const a = q.query_scratch orelse q.types.allocator();
     try local.init(a);
     defer local.deinit();
     var table: types.infer.Table = .init(a, .{ .global = q.types.global, .local = &local });

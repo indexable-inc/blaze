@@ -87,7 +87,7 @@ pub fn Database(comptime Names: type) type {
             types: ty.Types,
             lane: u32,
             current: ids.Crate,
-            body_scratch: ?A = null,
+            query_scratch: ?A = null,
             faults: std.ArrayList(cache.Fault) = .empty,
             stack: std.ArrayList(cache.Step) = .empty,
             expansion: ?struct { owner: Def, depth: usize, buffer: ids.Buffer } = null,

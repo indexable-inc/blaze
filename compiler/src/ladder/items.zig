@@ -17,7 +17,7 @@ pub fn score(s: *rust.session.Session, keep: A, targets: []const ?*ladder.Result
         return;
     };
     var q = db.worker(s.a, 0);
-    q.body_scratch = std.heap.smp_allocator;
+    q.query_scratch = std.heap.smp_allocator;
     q.buildIndex() catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.Cycle, error.Reported => {

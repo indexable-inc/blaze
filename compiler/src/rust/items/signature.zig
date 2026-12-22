@@ -203,7 +203,7 @@ pub fn closures(q: anytype, owner: Def) Error![]const Closure {
     const cr = q.db.crates[owner.crate];
     if (comptime !@hasField(@TypeOf(cr.*), "options")) return q.fail(owner, "body source unavailable");
     const body = @import("../body/mod.zig");
-    var arena = std.heap.ArenaAllocator.init(q.body_scratch orelse q.a);
+    var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.a);
     defer arena.deinit();
     const a = arena.allocator();
     const b = body.lower(a, cr, owner, q.db.symbols) catch |err| {
