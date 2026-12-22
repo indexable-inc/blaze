@@ -141,7 +141,12 @@ const Search = struct {
             const candidate = try root.instantiate(s, row.pred, false);
             const snap = s.table.snapshot();
             defer s.table.rollback(snap);
-            if (!try matches(s, g, candidate)) continue;
+            const regional = s.regional;
+            if (!try matches(s, g, candidate)) {
+                // It fails whatever the lifetimes are.
+                s.regional = regional;
+                continue;
+            }
             const resolved = try s.table.resolve(g);
             if (m.answer != null and m.answer.? != resolved) return root.ambiguous;
             m.answer = resolved;
