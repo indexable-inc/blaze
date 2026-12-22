@@ -62,7 +62,7 @@ fn answer(a: A, args: []const S, out: S, env: *const std.process.Environ.Map) !p
         }
         ctx.cfg = .{ .flags = flags.items, .values = values.items };
         var session = try Session.init(a, &.{});
-        var plan = try Session.sysroot(a, files, base, read);
+        var plan = try Session.sysroot(a, files, base, .{ .host = ctx.host, .target = triple }, read);
         const recorded = env.get("BLAZE_LIBRARY_OUTPUTS") orelse return error.MissingProbeLibrary;
         const scripts = try a.alloc(?host.Output, plan.units.len);
         @memset(scripts, null);

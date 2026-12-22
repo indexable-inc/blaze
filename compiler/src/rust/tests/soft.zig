@@ -175,7 +175,7 @@ test "rust.code soft floats agree with the evaluator and with Zig" {
     for (std.enums.values(soft.Routine)) |routine| routines.put(routine, .{
         .id = 0,
         .symbol = @intCast(@backingInt(routine)),
-        .signature = try routine.type(ts, @fromBackingInt(1), .f16),
+        .signature = try routine.type(ts, @fromBackingInt(1)),
     });
     inline for (native.callable) |target| {
         var bench: Bench = .{ .a = a, .ts = ts, .routines = routines, .rng = random.random() };

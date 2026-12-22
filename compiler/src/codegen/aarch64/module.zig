@@ -195,7 +195,7 @@ pub fn compileFullAbi(allocator: Allocator, module: *const Module, mode: Codegen
 }
 
 pub fn compileWithDeps(a: Allocator, m: *const Module, cache: *DepBuild) !CompiledModule {
-    return emit(false, true, a, m, .native, cache.cpu, null, cache);
+    return emit(false, true, a, m, cache.mode, cache.cpu, null, cache);
 }
 
 fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module: *const Module, mode: CodegenMode, cpu: types.CpuFeatures, pending: ?[]bool, cache: anytype) (if (fused or @TypeOf(cache) != @TypeOf(null)) anyerror else CodegenError)!CompiledModule {
@@ -374,7 +374,7 @@ test "store.store_tests. BZFN native leaf splice preserves callers and invalidat
         try caller.ret(try caller.call(id, .u64, &.{}));
         _ = try m.addFunction(a, try caller.finish());
 
-        var cache: DepBuild = .{ .arena = a, .compiler = @splat(1), .cpu = cpu, .tier = 0, .store = .{ .io = t.io, .dir = try dir.dir.openDir(t.io, ".", .{}) } };
+        var cache: DepBuild = .{ .arena = a, .compiler = @splat(1), .mode = .native, .cpu = cpu, .tier = 0, .store = .{ .io = t.io, .dir = try dir.dir.openDir(t.io, ".", .{}) } };
         defer cache.deinit();
         try cache.prepare(2);
         for (0..2) |i| try cache.consider(@splat(2), &m, i);

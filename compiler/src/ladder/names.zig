@@ -394,7 +394,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     if (vendored or !@import("builtin").is_test) {
         const dir = if (vendored) base.? else try session_mod.pinned(a);
         const library = try a.create(Library);
-        library.* = try .open(a, backing, io, dir, dir_scripts, lease.pool);
+        library.* = try .open(a, backing, io, dir, .{}, dir_scripts, lease.pool);
         base_library = library;
         defer library.front.lane.deinit();
         const plan = &library.plan;

@@ -49,6 +49,8 @@ pub const Root = struct { name: S, scalar: tys.Prim, arity: ?usize = null };
 pub const Product = struct {
     roots: []const Root = &.{},
     test_mode: bool = false,
+    /// The C convention of the machine that runs the program. Null refuses every C function by name.
+    target: ?ssa.convention.Target = ssa.convention.host,
     /// What the target declares, for a file compiled on its own.
     cfg: []const @import("../names/cfg.zig").Value = &.{},
     entry: ssa.FnId = 0,
@@ -741,7 +743,7 @@ pub const Queue = struct {
 
     /// Code calls these routines without naming them. That is no edge for effects: arithmetic has none.
     fn softFloats(self: *Queue, g: *const Body, depth: u32) !void {
-        const row = ssa.convention.of(ssa.convention.host orelse return);
+        const row = ssa.convention.of(self.out.target orelse return);
         var set: soft.Set = .empty;
         for (g.blocks) |block| for (try code.range(cfg.Statement, g.statements, block.statements)) |stmt| {
             if (stmt != .assign) continue;
@@ -764,11 +766,10 @@ pub const Queue = struct {
                 self.routines.put(routine, instance);
             } else {
                 // `core` comes before the crate that defines them. Its position in `foreign` is never read.
-                const half: tys.Prim = if (row.half == .routine and @import("builtin").os.tag.isDarwin()) .u16 else .f16;
                 self.routines.put(routine, .{
                     .id = std.math.maxInt(ssa.FnId),
                     .symbol = try self.out.module.internExternSym(self.a, name),
-                    .signature = try routine.type(self.ts, self.c, half),
+                    .signature = try routine.type(self.ts, self.c),
                 });
             }
         }
@@ -861,7 +862,7 @@ pub const Queue = struct {
             .routines = &self.routines,
             .location = if (self.ids.get(job.key)) |instance| instance.location else false,
             .export_c = job.c,
-            .target = ssa.convention.host,
+            .target = self.out.target,
         };
     }
 

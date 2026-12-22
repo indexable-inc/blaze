@@ -53,10 +53,11 @@ with tests needs its line in `src/all_tests.zig` (the test there prints the miss
 `blaze check [DIR]` runs steps 1 to 6 on a package or workspace and its dependencies. It exits 0 when
 everything was checked, 1 for program errors, and 2 when something could not be checked yet, naming
 each blocker and its place. `ladder/` holds that stage runner, and the scoring over many crates.
-`blaze build [DIR] [--bin NAME] [-o PATH]` checks the same way, then writes each program to
-`DIR/target/blaze/NAME`. When `main` reaches functions that cannot be compiled yet, it lists them by
+`blaze build [DIR] [--bin NAME] [--target TRIPLE] [-o PATH]` checks the same way, then writes each
+program to `DIR/target/blaze/NAME`. `codegen/executable.zig` lists the targets: macOS on Apple
+silicon, and Linux with glibc on arm64 and x86-64. Any of them can be built on any machine. When `main` reaches functions that cannot be compiled yet, it lists them by
 cause and exits 2. `blaze run` builds one program and runs it in the macOS sandbox: it can read and
-write its package, and has no network. Both work on Apple silicon only. The ladder's run rung calls
+write its package, and has no network. It is refused elsewhere, by name. The ladder's run rung calls
 the same function. `blaze mono` runs every step on one file without std. `test`, `repl`, `eval`,
 `mcp` and `climb` are refused by name until the new front end can serve them.
 

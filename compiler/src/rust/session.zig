@@ -164,7 +164,7 @@ pub const Session = struct {
         return c;
     }
 
-    pub fn vendored(a: A, io: std.Io, base: Str, aggregate: Str, read: Read) ![]const Unit {
+    pub fn vendored(a: A, io: std.Io, base: Str, aggregate: Str, o: graph.Options, read: Read) ![]const Unit {
         const src = try std.fs.path.join(a, &.{ base, "vendor" });
         var cache: graph.Cache = .{ .a = a, .io = io, .src_dir = src, .index_dir = src };
         var dir = try std.Io.Dir.cwd().openDir(io, src, .{ .iterate = true });
@@ -182,12 +182,12 @@ pub const Session = struct {
             list[0] = .{ .version = try @import("package/semver.zig").Version.parse(pkg.version), .text = pkg.version, .line = doc, .yanked = false };
             slot.value_ptr.* = list;
         }
-        return graph.plan(a, &cache, aggregate, .{});
+        return graph.plan(a, &cache, aggregate, o);
     }
 
-    pub fn sysroot(a: A, io: std.Io, base: Str, read: Read) !Plan {
+    pub fn sysroot(a: A, io: std.Io, base: Str, o: graph.Options, read: Read) !Plan {
         const aggregate = try std.fs.path.join(a, &.{ base, "sysroot" });
-        const units = try Session.vendored(a, io, base, aggregate, read);
+        const units = try Session.vendored(a, io, base, aggregate, o, read);
         var plan = try Plan.init(a, units, try libraryUnit(units, aggregate));
         plan.reviewed = &ScriptFacts.reviewed;
         plan.printed = .{ .dir = base, .as = try std.fmt.allocPrint(a, "/rustc/{s}/library", .{try upstreamCommit(try read(a, try std.fs.path.join(a, &.{ base, "UPSTREAM" })))}) };

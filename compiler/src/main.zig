@@ -32,7 +32,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
         return commands.check(io, if (args.len == 0) "." else args[0], stderr);
     }
     if (eq(cmd, "build")) {
-        const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: blaze build [DIR] [--bin NAME] [-o PATH]", .{});
+        const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: blaze build [DIR] [--bin NAME] [--target TRIPLE] [-o PATH]", .{});
         return commands.build(io, o, stderr);
     }
     if (eq(cmd, "run")) {
@@ -58,7 +58,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
         return 0;
     }
     if (eq(cmd, "--help") or eq(cmd, "-h") or eq(cmd, "help")) {
-        try stdout.writeAll("blaze check [DIR]\nblaze build [DIR] [--bin NAME] [-o PATH]\nblaze run [DIR] [--bin NAME] [-- ARGS]\nblaze mono [--test] FILE -o OUT\nblaze know [PATH | WORDS]\nblaze gpu run|emit ...\nblaze deploy --code FILE ...\nblaze toolchain | self | env | store ...\nblaze --version\n");
+        try stdout.writeAll("blaze check [DIR]\nblaze build [DIR] [--bin NAME] [--target TRIPLE] [-o PATH]\nblaze run [DIR] [--bin NAME] [-- ARGS]\nblaze mono [--test] FILE -o OUT\nblaze know [PATH | WORDS]\nblaze gpu run|emit ...\nblaze deploy --code FILE ...\nblaze toolchain | self | env | store ...\nblaze --version\n");
         return 0;
     }
     return diagnose("unknown command '{s}', see blaze --help", .{cmd});

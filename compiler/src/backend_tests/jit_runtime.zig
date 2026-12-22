@@ -69,7 +69,7 @@ fn verifySignedChild(compiled: *aarch64.CompiledModule, entry: ssa.FnId, comptim
     const allocator = testing.allocator;
     const io = testing.io;
     const out_path = "/tmp/" ++ name;
-    try macho.writeExecutableFile(allocator, io, out_path, compiled, entry, name);
+    try (@import("../codegen/executable.zig").Image{ .aarch64_macos = compiled.* }).write(allocator, io, out_path, entry, name);
     defer std.Io.Dir.deleteFileAbsolute(io, out_path) catch {};
 
     try fixture.checkSignature(out_path);
