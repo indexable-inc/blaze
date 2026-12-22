@@ -7,6 +7,8 @@ set -euo pipefail
 one=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); two=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 cd "$(dirname "$0")/../compiler"
 library=$(sed -n 's/.*".blaze", "library", "\([0-9a-f]*\)".*/\1/p' src/rust/front.zig)
+# rustup looks below HOME. In a new one it would load a toolchain from the network.
+export RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} RUSTUP_AUTO_INSTALL=0
 tmp=$(cd "$(mktemp -d)" && pwd -P); trap 'rm -rf "$tmp"' EXIT
 run() { # HOME LADDER: G instructions
     HOME=$1 "$2" src/rust/mono --rung=run --only=hex --jobs=2 </dev/null > "$tmp/out" 2>&1 || { cat "$tmp/out" >&2; return 1; }
