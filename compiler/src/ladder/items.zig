@@ -9,34 +9,62 @@ const rust = @import("../rust/mod.zig");
 const Options = @import("mod.zig").Options;
 const ladder = @import("names.zig");
 
-pub fn score(s: *rust.session.Session, db: *rust.session.Database, keep: A, scratch: A, targets: []const ?*ladder.Result, stage: ladder.Stage) !void {
+const Database = rust.session.Database;
+const Team = @import("team.zig").Team;
+const Lane = struct {
+    q: Database.Worker,
+    /// Query answers outlive the lane, in the session's arena.
+    answers: std.heap.ArenaAllocator,
+    answered: []usize,
+    out_of_memory: bool = false,
+};
+const Shared = struct {
+    db: *Database,
+    lanes: []Lane,
+    targets: []const ?*ladder.Result,
+
+    fn answer(self: *Shared, lane: usize, i: usize) void {
+        const l = &self.lanes[lane];
+        const d = self.db.definitions[i];
+        if (self.targets[d.crate] == null) return;
+        l.q.answer(d) catch |err| {
+            if (err == error.OutOfMemory) l.out_of_memory = true;
+            return;
+        };
+        l.answered[d.crate] += 1;
+    }
+
+    fn check(self: *Shared, lane: usize, i: usize) void {
+        const l = &self.lanes[lane];
+        const d = self.db.definitions[i];
+        if (self.targets[d.crate] == null) return;
+        inline for (.{ rust.items.check.orphan, rust.items.check.coherence, rust.items.check.wellFormed }) |pass| {
+            pass(&l.q, d) catch |err| if (err == error.OutOfMemory) {
+                l.out_of_memory = true;
+            };
+        }
+    }
+};
+
+pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targets: []const ?*ladder.Result, stage: ladder.Stage, team: Team) !void {
     const start = now();
-    var q = db.worker(s.a, 0);
-    q.query_scratch = scratch;
-    q.buildIndex() catch |err| switch (err) {
+    const lanes = try s.a.alloc(Lane, team.size());
+    for (lanes, 0..) |*l, i| {
+        l.* = .{ .q = undefined, .answers = .init(s.a), .answered = try s.a.alloc(usize, targets.len) };
+        @memset(l.answered, 0);
+        l.q = db.worker(l.answers.allocator(), @intCast(i));
+        l.q.query_scratch = backing;
+    }
+    lanes[0].q.buildIndex() catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.Cycle, error.Reported => {
             for (targets) |target| if (target) |r| try r.count(keep, "incomplete impl index");
         },
     };
     if (stage == .items or stage == .score) {
-        for (db.definitions) |d| {
-            const r = targets[d.crate] orelse continue;
-            q.answer(d) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                error.Cycle, error.Reported => continue,
-            };
-            r.answered += 1;
-        }
-        if (db.indexed) for (db.definitions) |d| {
-            if (targets[d.crate] == null) continue;
-            inline for (.{ rust.items.check.orphan, rust.items.check.coherence, rust.items.check.wellFormed }) |pass| {
-                pass(&q, d) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    error.Cycle, error.Reported => {},
-                };
-            }
-        };
+        var shared: Shared = .{ .db = db, .lanes = lanes, .targets = targets };
+        team.each(db.definitions.len, &shared, Shared.answer);
+        if (db.indexed) team.each(db.definitions.len, &shared, Shared.check);
         const elapsed = now() - start;
         var count: usize = 0;
         for (targets) |target| if (target != null) {
@@ -45,19 +73,25 @@ pub fn score(s: *rust.session.Session, db: *rust.session.Database, keep: A, scra
         for (targets) |target| if (target) |r| {
             r.query_ns = elapsed / count;
         };
-        for (q.faults.items) |f| {
-            var buffer: [512]u8 = undefined;
-            const key = std.fmt.bufPrint(&buffer, "{s} ({s}/{s})", .{ f.reason, @tagName(q.kind(f.def)), @tagName(q.node(f.def)) }) catch return error.OversizedDiagnostic;
-            if (targets[f.def.crate]) |r| try r.count(keep, key) else {
-                for (targets) |target| if (target) |r| try r.count(keep, key);
+        for (lanes) |*l| {
+            if (l.out_of_memory) return error.OutOfMemory;
+            for (targets, l.answered) |target, n| if (target) |r| {
+                r.answered += n;
+            };
+            for (l.q.faults.items) |f| {
+                var buffer: [512]u8 = undefined;
+                const key = std.fmt.bufPrint(&buffer, "{s} ({s}/{s})", .{ f.reason, @tagName(l.q.kind(f.def)), @tagName(l.q.node(f.def)) }) catch return error.OversizedDiagnostic;
+                if (targets[f.def.crate]) |r| try r.count(keep, key) else {
+                    for (targets) |target| if (target) |r| try r.count(keep, key);
+                }
             }
         }
     }
     for (targets) |target| if (target) |r| {
         r.item_faults = r.counts.count();
     };
-    if (stage == .bodies or stage == .flow or stage == .score) try @import("bodies.zig").score(s, db, keep, scratch, targets, stage != .bodies);
-    if (stage == .code or stage == .score) try @import("code.zig").score(db, keep, scratch, targets, stage == .code);
+    if (stage == .bodies or stage == .flow or stage == .score) try @import("bodies.zig").score(s, db, keep, backing, targets, stage != .bodies, team);
+    if (stage == .code or stage == .score) try @import("code.zig").score(db, keep, backing, targets, stage == .code);
 }
 
 pub fn run(comptime _: type, a: A, io: Io, roots: []const Str, opts: Options, w: *Io.Writer) !u8 {
