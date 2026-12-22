@@ -32,7 +32,6 @@ comptime {
     _ = @import("codegen/aarch64/tests/peephole.zig");
     _ = @import("codegen/aarch64/vendor.zig");
     _ = @import("codegen/assembler.zig");
-    _ = @import("codegen/debug_sidecar_tests.zig");
     _ = @import("codegen/dep_fn_cache.zig");
     _ = @import("codegen/dep_fn_cache_tests.zig");
     _ = @import("codegen/executable_memory.zig");
@@ -141,6 +140,7 @@ comptime {
     _ = @import("rust/code/wide.zig");
     _ = @import("rust/code/width_test.zig");
     _ = @import("rust/edition.zig");
+    _ = @import("rust/facts.zig");
     _ = @import("rust/flow/build/format.zig");
     _ = @import("rust/flow/build/quad.zig");
     _ = @import("rust/flow/check/init.zig");
@@ -188,6 +188,7 @@ comptime {
     _ = @import("rust/mono/linked.zig");
     _ = @import("rust/mono/native.zig");
     _ = @import("rust/mono/sections.zig");
+    _ = @import("rust/mono/symbols.zig");
     _ = @import("rust/names/attrs.zig");
     _ = @import("rust/names/builtin.zig");
     _ = @import("rust/names/builtin/asm.zig");
@@ -288,6 +289,8 @@ comptime {
     _ = @import("rust/tests/mono/vectors.zig");
     _ = @import("rust/tests/nesting.zig");
     _ = @import("rust/tests/programs.zig");
+    _ = @import("rust/tests/recursion.zig");
+    _ = @import("rust/tests/reuse.zig");
     _ = @import("rust/tests/safe.zig");
     _ = @import("rust/tests/soft.zig");
     _ = @import("rust/tests/solve.zig");
@@ -304,6 +307,7 @@ comptime {
     _ = @import("rust/types/fold.zig");
     _ = @import("rust/types/infer.zig");
     _ = @import("rust/types/match.zig");
+    _ = @import("rust/types/reads.zig");
     _ = @import("rust/types/relate.zig");
     _ = @import("rust/types/select.zig");
     _ = @import("rust/types/show.zig");
@@ -312,7 +316,6 @@ comptime {
     _ = @import("rust/types/ty.zig");
     _ = @import("store/bundle.zig");
     _ = @import("store/compact_index.zig");
-    _ = @import("store/daemon.zig");
     _ = @import("store/dense.zig");
     _ = @import("store/extents.zig");
     _ = @import("store/fn_delta.zig");
@@ -327,8 +330,4 @@ comptime {
     _ = @import("store/store_tests/lifecycle.zig");
     _ = @import("store/store_tests/system.zig");
     _ = @import("store/toolchain.zig");
-    _ = @import("tier0/demand.zig");
-    _ = @import("tier0/speculative_jit.zig");
-    _ = @import("tier0/tier0_tests/aarch64.zig");
-    _ = @import("tier0/tier0_tests/lazy.zig");
 }

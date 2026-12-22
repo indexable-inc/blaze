@@ -160,6 +160,8 @@ pub const Crate = struct {
     builtins: builtin.State = .{},
     direct: Map(ids.Span, Def) = .empty,
     outputs: Map(Place, Place) = .empty,
+    /// The attributes of an item that a macro replaced and that had derives, with every `cfg_attr` replaced by what it gave.
+    replaced: Map(Place, []const Place) = .empty,
     provided: Map(Place, *const Proc) = .empty,
     inactive: defs.Inactive = .empty,
     params: Map(Key, Def) = .empty,
@@ -436,7 +438,11 @@ pub const Crate = struct {
         return (c.builtins.attributes.opaque_owners.get(alias) orelse return &.{}).items;
     }
     pub fn traitsInScope(c: *const Crate, p: Place) []const Def {
-        return c.traits.get(c.scope(c.owners.get(p) orelse return &.{})) orelse &.{};
+        return c.traits.get(c.scopeAt(p) orelse return &.{}) orelse &.{};
+    }
+    /// The module, or block with items, whose names the item or block at `p` sees.
+    pub fn scopeAt(c: *const Crate, p: Place) ?Def {
+        return c.scope(c.owners.get(p) orelse return null);
     }
     pub fn fault(c: *Crate, p: Place, code: defs.Code, msg: Str) !void {
         try c.issues.append(c.a, .{ .place = p, .token = c.ast(p.buffer).token(p.node), .code = code, .text = msg });

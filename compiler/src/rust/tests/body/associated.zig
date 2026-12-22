@@ -19,6 +19,8 @@ test "rust.body method forwarding through fields" {
     const object = "struct W<X:?S>(*const X); impl<X:?S> D for W<X>{type T=X;} trait Shown{fn fmt(&self)->u8;} mod m{pub trait Debug{fn fmt(&self)->u16;}} trait Er:Shown+m::Debug{} impl<X:?S+Shown> Shown for W<X>{fn fmt(&self)->u8{0}} ";
     const copied = "trait I{type X;} struct It<'a>(&'a u8); impl<'a> I for It<'a>{type X=&'a u8;} struct C<J>(J); trait P{} impl P for u8{} trait Q{} impl<'a,J,T:'a> I for C<J> where J:I<X=&'a T>,T:P {type X=T;} fn need<J:I>(_:J) where J::X:P{} fn other<J:I>(_:J) where J::X:Q{} ";
     const special = "trait A{type X;fn n(&self)->Self::X;} impl<T> A for T{type X=u16; default fn n(&self)->u16{0}} impl A for u8{fn n(&self)->u16{1}} ";
+    const wide = "#[lang=\"arbitrary_int\"] trait Ai{} trait Shown{fn fmt(&self)->u8;} trait Debug{fn fmt(&self)->u16;} impl<T:Ai> Debug for T{fn fmt(&self)->u16{0}} struct M; impl Shown for M{fn fmt(&self)->u8{0}} fn shown()->impl Shown{M} ";
+    const infers = "fn id<T>(t:T)->T{t} trait Tw<X=u8>{fn w()->X;} impl Tw for u16{fn w()->u8{1}} impl Tw<u32> for u16{fn w()->u32{1}} ";
     const record = "struct M; struct R<X>{v:X} trait Mk{type O; fn g()->Self::O;} ";
     const option = "enum O<T>{N,S(T)} type A<T>=O<T>; ";
     const both = "struct M; impl M{fn s(&self)->u8{0} fn m(&mut self)->u8{0}} impl<X> [X]{fn s(&self)->u8{0}} impl<X,const N:usize> [X;N]{fn a(&self)->u8{0}} impl u8{fn v(self)->u8{0}} " ++
@@ -53,6 +55,11 @@ test "rust.body method forwarding through fields" {
         .{ record ++ "impl Mk for M{type O=R<u8>; fn g()->R<u8>{Self::O{v:1}}}", null },
         .{ record ++ "impl Mk for M{type O=R<u8>; fn g()->R<u8>{<M as Mk>::O{v:true}}}", .mismatched_types },
         .{ record ++ "impl Mk for M{type O=R<u8>; fn g()->R<u8>{loop{}}} fn g<X:Mk<O=R<u8>>>()->R<u8>{X::O{v:1}}", null },
+        .{ wide ++ "fn g()->u8{shown().fmt()}", null },
+        .{ wide ++ "fn g(x:u8)->u16{x.fmt()}", .no_method },
+        .{ infers ++ "fn g()->u8{id::<>(3)}", null },
+        .{ infers ++ "fn g(){let _=<u16 as Tw>::w();}", null },
+        .{ infers ++ "fn g()->u32{<u16 as Tw<>>::w()}", .mismatched_types },
         .{ cow ++ "fn g(m:&M){text(&from(m))}", null },
         .{ cow ++ "fn g(m:&M){loose(&from(m))}", .unsatisfied_bound },
         .{ object ++ "fn g(b:&W<dyn Er>)->u8{b.fmt()}", null },
@@ -150,6 +157,8 @@ test "rust.body method forwarding through fields" {
         .{ kind ++ "fn g<X,Y>(x:&X)-><Y as K>::Q{a(x)}", .mismatched_types },
         .{ qualified ++ "impl m::A for Q {fn f(&self)->u8{self.0.f()}}", null },
         .{ qualified ++ "fn g(x:Q)->u8{x.0.f()}", .no_method },
+        .{ qualified ++ "impl m::A for Q {fn f(&self)->u8{fn inner(x:&P)->u8{x.f()} inner(&self.0)}}", null },
+        .{ qualified ++ "impl Q {fn f(&self)->u8{fn inner(x:&P)->u8{x.f()} inner(&self.0)}}", .no_method },
         .{ "struct P; struct Q(P); trait A{fn f(&self);} impl A for Q{fn f(&self){self.0.f()}}", .no_method },
     };
     var failed = false;
@@ -183,6 +192,10 @@ test "rust.body method forwarding through fields" {
             };
         }
         try t.expect(d != Def.none);
+        // A function of this name inside the last one is the case.
+        for (names.children(d)) |scope| for (names.children(scope)) |item| {
+            if (std.mem.eql(u8, symbols.get(q.name(item)), "inner")) d = item;
+        };
         const b = try rust.body.lower(a, &names, d, symbols);
         var cache: solver.Cache = .{};
         const result = rust.body.checkCached(a, ts, &q, &b, .rust2024, &cache) catch |err| {

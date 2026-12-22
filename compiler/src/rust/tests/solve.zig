@@ -116,13 +116,13 @@ pub fn itemsIn(edition: Edition, source: []const u8) !?[]const u8 {
 }
 
 const In = struct { dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false };
-/// How often the body's goals were tried until all were decided.
-pub fn tries(source: []const u8) !usize {
+/// How often the body's goals were tried until all were decided, and how many proofs they and what they rest on took.
+pub fn tries(source: []const u8) !struct { goals: usize, proofs: usize } {
     const out = try told(run(.body, .{}, source));
-    return if (out.code == null) out.tries else error.Refused;
+    return if (out.code == null) .{ .goals = out.tries, .proofs = out.proofs } else error.Refused;
 }
 
-fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, goals: usize, tries: usize, accepted: bool, normalized: usize }) {
+fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, goals: usize, tries: usize, proofs: usize, accepted: bool, normalized: usize }) {
     said.clearRetainingCapacity();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -191,7 +191,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         .goal => goals_owed += 1,
         .result => {},
     };
-    return .{ .accepted = accepted, .code = if (out.faults.len == 0) null else out.faults[0].code, .outlives = outlives, .goals = goals_owed, .tries = answers.settled.load(.monotonic), .normalized = answers.normalizations.load(.monotonic) };
+    return .{ .accepted = accepted, .code = if (out.faults.len == 0) null else out.faults[0].code, .outlives = outlives, .goals = goals_owed, .tries = answers.settled.load(.monotonic), .proofs = answers.proofs.load(.monotonic), .normalized = answers.normalizations.load(.monotonic) };
 }
 
 test "rust.types.solve overlap depends on whether downstream impls are possible" {
@@ -1751,6 +1751,16 @@ test "rust.body branches, casts and repeats convert as their place asks" {
     try t.end();
 }
 
+test "rust.body a bound of the call says what a borrowed argument holds" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait Bo<T>{} impl<T> Bo<T> for T{} struct M<K>(K); impl<K> M<K>{fn get<Q>(&self,q:&Q) where K:Bo<Q>{}}" };
+    t.row("fn f(m:&M<(&u8,u16)>,k:&&u8){m.get(&(k,1))}", null);
+    t.row("fn f(m:&M<((&u8,u8),u16)>,k:&&u8){m.get(&((k,2),1))}", null);
+    t.row("fn f(m:&M<(&u8,u16)>,k:&u8){m.get(&(k,k))}", .mismatched_types);
+    // A place does not coerce behind its borrow.
+    t.row("fn f(m:&M<(&u8,u16)>,k:&&u8){let x=(k,1); m.get(&x)}", .mismatched_types);
+    try t.end();
+}
+
 test "rust.body a cast that only a coercion can make says what its operand is" {
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait A<T:?Z>{fn a(&self)->&T;} struct S; impl A<u8> for S{fn a(&self)->&u8{loop{}}} impl A<u16> for S{fn a(&self)->&u16{loop{}}} trait Q{} fn u<T:Q>(t:&T){} fn w<T>(t:&T){} trait M{const D:Self;} struct B<X,Y>{x:X,y:Y} impl<X,Y> B<X,Y>{const D:Self=loop{}; fn n()->Self{loop{}}} enum R<T,E>{Ok(T),Err(E)}" ++
         " #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fn<A:Tu>:FnMut<A>{} trait Fs:Z{type E; fn from_str(s:&u8)->R<Self,Self::E>;} impl Fs for u16{type E=u32; fn from_str(s:&u8)->R<u16,u32>{loop{}}} impl Fs for u64{type E=u8; fn from_str(s:&u8)->R<u64,u8>{loop{}}} fn pf<F,T,E>(f:F)->R<T,E> where F:Fn(&u8)->R<T,E>{loop{}}" };
@@ -1980,7 +1990,7 @@ test "rust.body a goal about a closure waits for the variables of its signature"
         try src.appendSlice(t.allocator, "any()");
         for (0..depth) |i| try src.print(t.allocator, ".map(move |y{d}| y{d}))", .{ i, i });
         try src.appendSlice(t.allocator, "}" ++ decl);
-        n.* = try tries(src.items);
+        n.* = (try tries(src.items)).goals;
     }
     // Each goal is tried once or twice. Their number still grows faster than the program: a call around a nest
     // asks about all of it for a new variable.
@@ -2022,6 +2032,17 @@ test "rust.body a closure called for any lifetime learns what an associated type
     t.row("fn f()->impl Parser<u8,Output=u8>{any().map(|x| x).map(|x| x).map(|x| x).map(|x| x).map(|x| x).map(|x| x).map(|x| x).map(|x| x).map(|x| x).map(|l| l.go())}", null);
     t.row("fn f()->impl Parser<u8,Output=u8>{any().then(|_| any()).then(|_| any()).then(|_| any()).then(|_| any()).then(|_| any()).then(|_| any()).then(|_| any()).then(|_| any()).then(|_| any()).map(|l| l.go())}", null);
     t.row("fn f()->impl Parser<u8,Output=u8>{any().then(|_| any().map(|x| x)).part(|b| {b.go(); any()}).then(|_| any().map(|x| x)).part(|b| {b.go(); any()}).then(|_| any().map(|x| x)).part(|b| {b.go(); any()}).map(|l| l.go())}", null);
+    // The parser's input is a variable until the end, so nothing about the nest is final before that. A goal asks for
+    // what is new to it, and not for the whole nest: that took 60 proofs a goal at this depth.
+    for ([_][]const u8{ ".map(|x| x)", ".then(|_| any())" }) |adapter| {
+        var src: std.ArrayList(u8) = .empty;
+        defer src.deinit(std.testing.allocator);
+        try src.appendSlice(std.testing.allocator, "fn f()->impl Parser<u8,Output=u8>{any()");
+        for (0..8) |_| try src.appendSlice(std.testing.allocator, adapter);
+        try src.print(std.testing.allocator, ".map(|l| l.go())}}{s}", .{t.after});
+        const n = try tries(src.items);
+        try std.testing.expect(n.proofs < 8 * n.goals);
+    }
     try t.end();
 }
 

@@ -318,7 +318,7 @@ pub const JitArena = struct {
         const raw_bytes = compiled.asBytes();
         if (raw_bytes.len == 0) return error.EmptyImage;
         // No unwinder knows of the mapping.
-        if (!x86 and compiled.unwind.pads) return error.NoUnwindTables;
+        if (compiled.unwind.pads) return error.NoUnwindTables;
         if (code_len > raw_bytes.len) return error.FnOutOfBounds;
 
         const slots = if (x86) std.math.add(usize, compiled.global_patches.items.len, compiled.extern_patches.items.len) catch return error.OutOfMemory else 0;

@@ -186,6 +186,7 @@ pub const Gap = error{
     GapIndexProjection,
     GapIndexType,
     GapIndirectCall,
+    GapInferredBounds,
     GapInherentOwnership,
     GapInitialValue,
     GapInstance,

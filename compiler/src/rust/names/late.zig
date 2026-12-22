@@ -302,7 +302,7 @@ pub const Walk = struct {
         return w.missing(k.name);
     }
     fn expansion(w: *Walk, n: Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) anyerror!void {
-        if (w.macro_depth >= (w.c.builtins.attributes.recursion_limit orelse 128)) return w.c.fault(w.at, .recursion_limit, "macro call");
+        if (w.macro_depth >= @import("../recursion.zig").ofCrate(w.c)) return w.c.fault(w.at, .recursion_limit, "macro call");
         w.macro_depth += 1;
         defer w.macro_depth -= 1;
         const walked = w.c.output(w.at) != null;
@@ -346,7 +346,7 @@ pub const Walk = struct {
     fn declares(w: *Walk, list: tree.List) anyerror!bool {
         for (w.ast().list(list)) |n| if (collect.declaration(w.ast().tag(n))) return true;
         // `expansion` reports the limit.
-        if (w.macro_depth >= (w.c.builtins.attributes.recursion_limit orelse 128)) return false;
+        if (w.macro_depth >= @import("../recursion.zig").ofCrate(w.c)) return false;
         w.macro_depth += 1;
         defer w.macro_depth -= 1;
         const prev = w.at;
@@ -383,21 +383,34 @@ pub const Walk = struct {
         try w.sequence(list);
     }
     fn sequence(w: *Walk, list: tree.List) anyerror!void {
-        const given = w.c.emitted.given(w.c, w.owner, w.at.buffer);
-        var next: usize = 0;
         for (0..list.len) |i| {
             const n = w.ast().list(list)[i];
             const tag = w.ast().tag(n);
-            if (!collect.declaration(tag)) try w.visit(n);
-            // An item begins after its attributes.
-            while (next < given.len and given[next].attr < @backingInt(w.ast().token(n))) : (next += 1) {
-                const def = given[next].macro;
-                try w.push(.{ .name = w.c.row(def).name, .context = .root, .space = .macro }, .{ .def = def });
-            }
-            if (tag != .item_macro_rules) continue;
-            // Textual macros enter scope at their declaration.
-            const def = w.c.owners.get(.{ .buffer = w.at.buffer, .node = n }) orelse continue;
-            try w.push(w.key(w.ast().as(.item_macro_rules, n).name, .macro), .{ .def = def });
+            if (!collect.declaration(tag)) try w.visit(n) else try w.declared(.{ .buffer = w.at.buffer, .node = n });
+        }
+    }
+    /// Textual macros enter scope at their declaration, and so do those that a macro on a declaration
+    /// gives. Collection has expanded these, to a limited depth.
+    fn declared(w: *Walk, at: Place) anyerror!void {
+        const c = w.c;
+        const t = c.ast(at.buffer);
+        switch (t.get(at.node)) {
+            .root => |x| for (t.list(x.items)) |n| try w.declared(.{ .buffer = at.buffer, .node = n }),
+            .item_macro_call, .stmt_macro => if (c.output(at)) |given| try w.declared(given),
+            .block => |x| for (t.list(x.stmts)) |n| try w.declared(.{ .buffer = at.buffer, .node = n }),
+            inline else => |x| if (@hasField(@TypeOf(x), "attrs")) {
+                if (c.owners.get(at)) |def| {
+                    if (@TypeOf(x) == @FieldType(tree.Node, "item_macro_rules")) {
+                        const outer = w.at;
+                        defer w.at = outer;
+                        w.at = at;
+                        try w.push(w.key(x.name, .macro), .{ .def = def });
+                    }
+                    for (c.attrs(def)) |own| if (c.output(own)) |given| try w.declared(given);
+                } else if (c.replaced.get(at)) |places| {
+                    for (places) |own| if (c.output(own)) |given| try w.declared(given);
+                } else for (t.list(x.attrs)) |n| if (c.output(.{ .buffer = at.buffer, .node = n })) |given| try w.declared(given);
+            },
         }
     }
     fn nested(w: *Walk, n: Index, kind: d.Kind) !ids.Def {

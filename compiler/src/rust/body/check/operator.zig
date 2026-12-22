@@ -154,7 +154,7 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
     var idx = try calls.known(c, written);
     var current = base;
     const mut = mutating(c, e);
-    for (0..64) |_| {
+    for (0..recursion.of(c.q)) |_| {
         current = try calls.known(c, current);
         const k = c.ts.get(current);
         if (k == .array or k == .slice) {
@@ -453,6 +453,7 @@ fn mutableItem(c: anytype, s: anytype, at: E, l: L, args: T) !?Def {
 }
 
 const solver = @import("../../types/solve/root.zig");
+const recursion = @import("../../recursion.zig");
 
 pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyerror!T {
     const mark = c.table.owed.items.len;
@@ -461,7 +462,7 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
     const mut = mutating(c, e);
     // A field that this body may not name does not stand in the way of one behind a deref.
     var hidden: ?T = null;
-    for (0..64) |_| {
+    for (0..recursion.of(c.q)) |_| {
         base = try calls.known(c, base);
         switch (c.ts.get(base)) {
             .tuple => |tuple| {
@@ -511,7 +512,7 @@ pub fn reaches(c: anytype, e: E, from: T, to: T) anyerror!bool {
     if (c.ts.tag(target) == .infer) return false;
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
     var base = from;
-    for (0..64) |_| {
+    for (0..recursion.of(c.q)) |_| {
         base = switch (c.ts.get(base)) {
             .ref => |r| if (dest.ref.mutability == .mut and r.mutability != .mut) return false else c.table.shallow(r.ty),
             .adt, .param, .dynamic, .alias => try deref(c, &s, e, base) orelse return false,
@@ -528,7 +529,7 @@ pub fn coerceReference(c: anytype, e: E, from: T, to: T) anyerror!T {
     const dest = c.ts.get(to).ref;
     var base = from;
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
-    for (0..64) |_| {
+    for (0..recursion.of(c.q)) |_| {
         switch (c.ts.get(base)) {
             .ref => |r| {
                 if (dest.mutability == .mut and r.mutability != .mut) break;

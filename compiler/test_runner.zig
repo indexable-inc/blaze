@@ -7,6 +7,8 @@
 //! Each `--filter=TEXT` that the tests were compiled with must match a named test. Zig always
 //! compiles unnamed test blocks, so a misspelled filter would otherwise pass with those alone.
 //!
+//! Without a filter every test runs but those of `hardware`.
+//!
 //! BLAZE_TEST_JOBS sets the number of workers (default: one per CPU, at most 12).
 //! BLAZE_TEST_LIMIT sets the seconds one test may take (default 120).
 const std = @import("std");
@@ -16,6 +18,9 @@ const testing = std.testing;
 
 pub const std_options: std.Options = .{ .logFn = log };
 
+/// They measure or need special instructions. `zig build test-bench` names them, a gate leaves them out.
+const hardware = [_][]const u8{ "accel.", "codegen.sfi.", "codegen.neon_kernels." };
+
 const Verdict = enum(u8) { pass = 'p', skip = 's', fail = 'f', leak = 'l', logged = 'e' };
 /// Durations from the last run, `<ms> <name>` per line. Losing it only costs scheduling quality.
 const times_path = ".zig-cache/blaze-test-times";
@@ -24,8 +29,10 @@ pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     for (args[1..]) |arg| if (std.mem.eql(u8, arg, "--worker")) return work(init);
     var unmatched = false;
+    var filtered = false;
     for (args[1..]) |arg| {
         const filter = std.mem.cutPrefix(u8, arg, "--filter=") orelse continue;
+        filtered = true;
         for (builtin.test_functions) |t| {
             if (std.mem.find(u8, t.name, ".test.") != null and std.mem.find(u8, t.name, filter) != null) break;
         } else {
@@ -33,7 +40,7 @@ pub fn main(init: std.process.Init) !u8 {
             std.debug.print("no test has \"{s}\" in its name; a name is the file's path under src with dots, .test. and the title (src/all_tests.zig must import the file)\n", .{filter});
         }
     }
-    return if (unmatched) 1 else supervise(init);
+    return if (unmatched) 1 else supervise(init, filtered);
 }
 
 var errors_logged: usize = 0;
@@ -164,7 +171,7 @@ fn setting(init: std.process.Init, name: []const u8, default: u32) !u32 {
     return value;
 }
 
-fn supervise(init: std.process.Init) !u8 {
+fn supervise(init: std.process.Init, filtered: bool) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
     const tests = builtin.test_functions;
@@ -175,8 +182,14 @@ fn supervise(init: std.process.Init) !u8 {
     const cost = try arena.alloc(u64, tests.len);
     // A test never timed before goes first: it may be the long one.
     for (tests, cost) |t, *c| c.* = known.get(t.name) orelse std.math.maxInt(u64);
-    const order = try arena.alloc(u32, tests.len);
-    for (order, 0..) |*o, i| o.* = @intCast(i);
+    var chosen: std.ArrayList(u32) = try .initCapacity(arena, tests.len);
+    for (tests, 0..) |t, i| {
+        const left_out = !filtered and for (hardware) |prefix| {
+            if (std.mem.startsWith(u8, t.name, prefix)) break true;
+        } else false;
+        if (!left_out) chosen.appendAssumeCapacity(@intCast(i));
+    }
+    const order = chosen.items;
     std.mem.sort(u32, order, cost, struct {
         fn longer(costs: []u64, a: u32, b: u32) bool {
             return costs[a] > costs[b];
@@ -208,7 +221,8 @@ fn report(results: []const Result, order: []u32, jobs: usize, wall: u64, limit: 
     var skipped: usize = 0;
     var bad: usize = 0;
     var busy: u64 = 0;
-    for (tests, results) |t, r| {
+    for (order) |i| {
+        const t, const r = .{ tests[i], results[i] };
         busy += r.ns;
         const why: []const u8 = switch (r.outcome) {
             .verdict => |v| switch (v) {
@@ -244,7 +258,7 @@ fn report(results: []const Result, order: []u32, jobs: usize, wall: u64, limit: 
         }
     }.longer);
     std.debug.print("{d} passed, {d} skipped, {d} failed of {d} in {d:.1} s ({d} workers, {d:.1} s of tests)\n", .{
-        passed, skipped, bad, tests.len, seconds(wall), jobs, seconds(busy),
+        passed, skipped, bad, order.len, seconds(wall), jobs, seconds(busy),
     });
     for (order[0..@min(5, order.len)]) |i| if (results[i].ns > std.time.ns_per_s)
         std.debug.print("  {d:5.1} s  {s}\n", .{ seconds(results[i].ns), tests[i].name });

@@ -206,6 +206,9 @@ fn Analysis(comptime Q: type) type {
         /// What the arguments of each projection hold, by its rigid node.
         named: []std.ArrayList(Part) = &.{},
         fault: ?Fault = null,
+        /// The link that `proven` came by to each node, and the nodes that it met.
+        came: []u32 = &.{},
+        walk: std.ArrayList(Node) = .empty,
 
         // Which loans hold where. A slot is a local that can be used, or one that can be ended.
 
@@ -638,20 +641,26 @@ fn Analysis(comptime Q: type) type {
         }
         /// The last link of a way from one node to another that needs no guess.
         fn proven(s: *S, from: Node, to: Node) !?u32 {
-            const by = try s.a.alloc(u32, s.c.nodes);
-            @memset(by, none);
-            var queue: std.ArrayList(Node) = .empty;
-            try queue.append(s.a, from);
+            if (s.came.len == 0) {
+                s.came = try s.a.alloc(u32, s.c.nodes);
+                @memset(s.came, none);
+            }
+            // The next walk needs it as it was, without a look at every node.
+            defer {
+                for (s.walk.items) |n| s.came[n] = none;
+                s.walk.clearRetainingCapacity();
+            }
+            try s.walk.append(s.a, from);
             var i: usize = 0;
-            while (i < queue.items.len) : (i += 1) {
-                const n = queue.items[i];
-                if (n == to and i != 0) return by[n];
+            while (i < s.walk.items.len) : (i += 1) {
+                const n = s.walk.items[i];
+                if (n == to and i != 0) return s.came[n];
                 var next = s.heads[n];
                 while (next != none) : (next = s.flows.items[next].next) {
                     const m = s.flows.items[next].to;
-                    if (m == from or by[m] != none or s.flows.items[next].guess) continue;
-                    by[m] = next;
-                    try queue.append(s.a, m);
+                    if (m == from or s.came[m] != none or s.flows.items[next].guess) continue;
+                    s.came[m] = next;
+                    try s.walk.append(s.a, m);
                 }
             }
             return null;
