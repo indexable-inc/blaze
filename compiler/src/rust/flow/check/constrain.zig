@@ -993,6 +993,8 @@ pub fn Constraints(comptime Q: type) type {
             };
             const items = s.ts.items(terms);
             const sig: Sig = .{ .inputs = items[0 .. items.len - 1], .output = items[items.len - 1].term() };
+            // The caller owes that every type in the signature is well formed.
+            for (items) |x| try s.formed(x.term(), depth);
             var lumps: Lumps = .{ .s = s };
             _ = try lumps.visit(sig.output);
             const before = s.guess;
