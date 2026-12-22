@@ -66,7 +66,7 @@ export BLAZE_HOST_SDK="$(xcrun --show-sdk-path)"
 python3 -I src/rust/host/startup.py "$root"
 zig build check -j2
 BLAZE_TEST_JOBS=2 zig build test -j2 -Dfilter=rust.host
-env -i "$root/worker" "$root/client.dylib" "$root/src" "$root/macros" "$root/dependency" >/dev/null
+env -i "$root/worker" 5,67108864,5000000000,900000000000,268435456 "$root/client.dylib" "$root/src" "$root/macros" "$root/dependency" >/dev/null
 zig run -j2 -O ReleaseFast src/rust/host/bench.zig
 cd src/rust/host
 printf 'test { _ = @import("src_compiler/rust/host/spawn.zig"); }\n' >"$root/spawn_test.zig"

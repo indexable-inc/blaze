@@ -100,6 +100,7 @@ comptime {
     _ = @import("ladder/rows.zig");
     _ = @import("ladder/score.zig");
     _ = @import("ladder/script_queue.zig");
+    _ = @import("ladder/scripts.zig");
     _ = @import("ladder/slow.zig");
     _ = @import("ladder/steady.zig");
     _ = @import("ladder/system.zig");
@@ -281,6 +282,7 @@ comptime {
     _ = @import("rust/tests/flow/pattern.zig");
     _ = @import("rust/tests/flow/tidy.zig");
     _ = @import("rust/tests/flow/unions.zig");
+    _ = @import("rust/tests/host/package.zig");
     _ = @import("rust/tests/host/source.zig");
     _ = @import("rust/tests/host/without.zig");
     _ = @import("rust/tests/items/source.zig");
