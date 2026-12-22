@@ -95,6 +95,7 @@ pub fn print(a: A, w: *Io.Writer, lost_to: *Io.Writer, table: *const ledger.Tabl
     var crates: std.ArrayList(Crate) = .empty;
     var whole: usize = 0;
     var silent: usize = 0;
+    var apart: usize = 0;
     var lost: usize = 0;
     for (roots.keys(), roots.values()) |name, *root| {
         var open: Set = try .initEmpty(a, causes.count());
@@ -113,12 +114,15 @@ pub fn print(a: A, w: *Io.Writer, lost_to: *Io.Writer, table: *const ledger.Tabl
             try crates.append(a, .{ .name = name, .open = open });
         } else if (root.clean(last)) {
             whole += 1;
+        } else if (root.unharmed(last)) {
+            apart += 1;
         } else {
             silent += 1;
             try w.print("NO CAUSE {s}: not whole, and no row says why\n", .{name});
         }
     }
     try w.print("{d} of {d} crates are whole up to {t}. {d} causes stop {d}, {d} have no cause. A fix can show a hidden cause: counts are upper bounds.\n", .{ whole, roots.count(), last, causes.count(), crates.items.len, silent });
+    if (apart != 0) try w.print("{d} more have nothing against them but a system library that is not on this machine.\n", .{apart});
     if (skipped != 0) try w.print("{d} more crates were not scored this time and are not counted: they were whole when last scored.\n", .{skipped});
     try functions(a, w, roots, steps);
     var fixed: usize = 0;
