@@ -3,6 +3,7 @@
 const std = @import("std");
 const Unit = @import("../package/units.zig").Unit;
 const Env = @import("../package/model.zig").Env;
+const Package = @import("../package/model.zig").Package;
 const S = []const u8;
 const A = std.mem.Allocator;
 const Digest = [32]u8;
@@ -64,7 +65,7 @@ pub fn module(unit: Unit, inputs: Inputs, earlier: []const Digest) !Digest {
 /// Names a run of a script, for the queue, the records and the output directory alike: by its program, by all that it is
 /// `told`, and by what each script gave whose metadata it reads. Whoever plans it before those ran names them by their
 /// own runs. Then two roots that need one script over different metadata have two runs.
-pub fn run(program: Digest, told: []const Env, before: []const Digest) Digest {
+pub fn run(program: Digest, told: []const Env, before: []const Before) Digest {
     var h = Hash.init(.{});
     add(&h, "script-run");
     add(&h, &program);
@@ -73,7 +74,25 @@ pub fn run(program: Digest, told: []const Env, before: []const Digest) Digest {
         add(&h, v.name);
         add(&h, v.value);
     }
-    for (before) |one| add(&h, &one);
+    for (before) |one| {
+        add(&h, &one.given);
+        add(&h, if (one.package) |*package| package else "");
+    }
+    return finish(&h);
+}
+
+/// A script whose metadata another one reads.
+pub const Before = struct {
+    given: Digest,
+    /// `published` of its package, whose files the other one may read.
+    package: ?Digest,
+};
+
+/// Null for a package that did not come from the registry. No script gets the files of such a one.
+pub fn published(package: Package) ?Digest {
+    const checksum = package.checksum orelse return null;
+    var h = Hash.init(.{});
+    for ([_]S{ package.name, package.version, &checksum }) |part| add(&h, part);
     return finish(&h);
 }
 

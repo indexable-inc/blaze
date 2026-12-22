@@ -1,5 +1,6 @@
 //! What rustc's program says, for a comparison with ours. Only the compiler's own programs run
-//! unconfined. A program with code of a package goes through `confined.capture`, rustc's too.
+//! unconfined. A program with code of a package goes through `confined.capture`, rustc's too, and
+//! rustc builds it through `Confined`, since the macros of a package run inside rustc.
 const std = @import("std");
 const A = std.mem.Allocator;
 const Io = std.Io;
@@ -208,9 +209,11 @@ pub fn scratchDir(a: A, io: Io) !S {
     return dir;
 }
 
+const nightly = "+nightly-2026-11-15";
+
 /// The rustc command for `build`. `env` is what the source can read, beside this process's own.
 pub fn command(a: A, panic: Panic, args: []const S, env: []const Env) ![]const S {
-    const fixed = [_]S{ "rustc", "+nightly-2026-11-15", switch (panic) {
+    const fixed = [_]S{ "rustc", nightly, switch (panic) {
         .abort => "-Cpanic=abort",
         .unwind => "-Cpanic=unwind",
     }, "-Ccodegen-units=1" };
@@ -223,15 +226,132 @@ pub fn command(a: A, panic: Panic, args: []const S, env: []const Env) ![]const S
 }
 
 pub fn build(a: A, io: Io, argv: []const S) !void {
+    const text = try refusal(a, io, argv) orelse return;
+    std.log.err("rustc {s}", .{text});
+    return error.OracleCompilationFailed;
+}
+
+/// How rustc ended and what it said, or null when it built what `argv` asks for.
+pub fn refusal(a: A, io: Io, argv: []const S) !?S {
     const done = try std.process.run(a, io, .{
         .argv = argv,
         .timeout = after(io, 120),
         .stdout_limit = .limited(1 << 20),
         .stderr_limit = .limited(1 << 20),
     });
-    if (done.term.success()) return;
-    std.log.err("rustc {f}: {s}", .{ done.term, done.stderr });
-    return error.OracleCompilationFailed;
+    if (done.term.success()) return null;
+    return try std.fmt.allocPrint(a, "{f}: {s}", .{ done.term, done.stderr });
+}
+
+/// rustc for the code of packages. It and their macros read the toolchain, the system and `reads`,
+/// write below `top` only, and have no network and none of the caller's environment.
+pub const Confined = struct {
+    top: S,
+    toolchain: S,
+    profile: S,
+
+    /// The paths are canonical.
+    pub fn init(a: A, io: Io, top: S, reads: []const S) !Confined {
+        if (@import("builtin").os.tag != .macos) return error.GapConfinedRunner;
+        const said = try std.process.run(a, io, .{ .argv = &.{ "rustc", nightly, "--print", "sysroot" }, .timeout = after(io, 30) });
+        if (!said.term.success()) return error.MissingToolchain;
+        const toolchain = std.mem.trimEnd(u8, said.stdout, "\n");
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(a, fixed);
+        for ([_][]const S{ &.{ toolchain, top }, reads }) |list| for (list) |path| {
+            for (path) |c| if (c == '"' or c == '\\' or c == '\n') return error.UnsupportedPath;
+            try text.print(a, "(allow file-read* (subpath \"{s}\"))\n", .{path});
+        };
+        try text.print(a, "(allow process-exec (subpath \"{s}\"))\n(allow file-write* (subpath \"{s}\"))\n", .{ toolchain, top });
+        return .{ .top = top, .toolchain = toolchain, .profile = text.items };
+    }
+
+    // The Command Line Tools, unlike Xcode, link without reading the settings of a person.
+    const tools = "/Library/Developer/CommandLineTools";
+    const fixed =
+        \\(version 1)
+        \\(deny default)
+        \\(allow process-fork)
+        \\(allow process-exec (literal "/usr/bin/cc") (literal "/usr/bin/xcrun") (subpath "
+    ++ tools ++
+        \\"))
+        \\(allow file-read-metadata)
+        \\(allow file-read* (literal "/") (subpath "/usr/lib") (subpath "/usr/share") (subpath "/usr/bin") (subpath "/System")
+        \\    (subpath "/dev") (subpath "/private/var/db") (subpath "/private/var/select") (subpath "
+    ++ tools ++
+        \\"))
+        \\(allow file-write* (literal "/dev/null"))
+        \\(allow sysctl-read)
+        \\(allow signal (target self))
+        \\
+    ;
+
+    /// `argv` is of `command`. rustup, which its first words ask, would read more than rustc does.
+    pub fn build(c: Confined, a: A, io: Io, argv: []const S) !void {
+        const at = for (argv, 0..) |arg, i| {
+            if (std.mem.eql(u8, arg, "rustc")) break i;
+        } else return error.NotRustc;
+        std.debug.assert(std.mem.eql(u8, argv[at + 1], nightly));
+        const program = try std.fs.path.join(a, &.{ c.toolchain, "bin", "rustc" });
+        // The linker has two architectures, and would take that of a translated parent, whose translator it cannot read.
+        const real = try std.mem.concat(a, S, &.{ &.{ "/usr/bin/arch", "-arm64", "/usr/bin/sandbox-exec", "-p", c.profile, program }, argv[at + 2 ..] });
+        var env: std.process.Environ.Map = .init(a);
+        // The words before it are `env` and what it sets.
+        if (at != 0) for (argv[1..at]) |pair| {
+            const name, const value = std.mem.cutScalar(u8, pair, '=') orelse return error.InvalidEnvironment;
+            try env.put(name, value);
+        };
+        try env.put("PATH", "/usr/bin");
+        try env.put("TMPDIR", c.top);
+        try env.put("DEVELOPER_DIR", tools);
+        const done = try std.process.run(a, io, .{
+            .argv = real,
+            .environ_map = &env,
+            .cwd = .{ .path = c.top },
+            .timeout = after(io, 120),
+            .stdout_limit = .limited(1 << 20),
+            .stderr_limit = .limited(1 << 20),
+        });
+        if (done.term.success()) return;
+        std.log.err("rustc {f}: {s}", .{ done.term, done.stderr });
+        return error.OracleCompilationFailed;
+    }
+};
+
+test "rust.ladder a macro in rustc reads its package and reaches nothing else" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = Io.Dir.cwd();
+    const top = try scratchDir(a, t.io);
+    defer cwd.deleteTree(t.io, top) catch |err| std.log.err("remove {s}: {t}", .{ top, err });
+    const package = try scratchDir(a, t.io);
+    defer cwd.deleteTree(t.io, package) catch |err| std.log.err("remove {s}: {t}", .{ package, err });
+    const other = try scratchDir(a, t.io);
+    defer cwd.deleteTree(t.io, other) catch |err| std.log.err("remove {s}: {t}", .{ other, err });
+    const macro = try std.fs.path.join(a, &.{ package, "probe.rs" });
+    try cwd.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ other, "secret" }), .data = "x" });
+    try cwd.writeFile(t.io, .{ .sub_path = macro, .data = try std.fmt.allocPrint(a,
+        \\extern crate proc_macro;
+        \\#[proc_macro] pub fn probe(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{
+        \\    assert!(std::fs::read("{s}/probe.rs").is_ok());
+        \\    assert!(std::fs::read("{s}/secret").is_err());
+        \\    assert!(std::fs::write("{s}/made", "x").is_err());
+        \\    assert!(std::fs::write("{s}/made", "x").is_err());
+        \\    assert!(std::net::TcpListener::bind("127.0.0.1:0").is_err());
+        \\    assert!(std::process::Command::new("/bin/ls").output().is_err());
+        \\    assert!(std::env::var("HOME").is_err());
+        \\    "fn main() {{}}".parse().unwrap()
+        \\}}
+    , .{ package, other, package, other }) });
+    const user = try std.fs.path.join(a, &.{ top, "user.rs" });
+    try cwd.writeFile(t.io, .{ .sub_path = user, .data = "probe::probe!();" });
+    const c = try Confined.init(a, t.io, top, &.{package});
+    const lib = try std.fs.path.join(a, &.{ top, "libprobe.dylib" });
+    try c.build(a, t.io, try command(a, .unwind, &.{ "--crate-type=proc-macro", "--edition=2021", macro, "-o", lib }, &.{.{ .name = "SEEN", .value = "1" }}));
+    try c.build(a, t.io, try command(a, .unwind, &.{ "--edition=2021", user, "--extern", try std.fmt.allocPrint(a, "probe={s}", .{lib}), "-o", try std.fs.path.join(a, &.{ top, "user" }) }, &.{}));
 }
 
 test "rust.ladder a comparison covers both streams and termination" {

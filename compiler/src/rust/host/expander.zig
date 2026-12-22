@@ -625,18 +625,22 @@ const Run = struct {
 
     fn tokens(r: *Run, w: *const Work, e: batch.Expansion) !Tokens {
         const site = w.origins[@backingInt(call_site) - 1];
-        var out = try expansion.tokens(r.c.a, r.c.symbols, e.frame, try expansion.allOrigins(r.a, w.origins, e.derived), site);
-        const from = out.origin.loose;
-        for (from, out.tags) |o, tag| {
+        // The longest answer that the frame allows is twice as long as the usual one.
+        const top = r.c.scratch.mark();
+        defer r.c.scratch.rewind(top);
+        const read = try expansion.tokens(r.c.scratch.allocator(), r.c.symbols, e.frame, try expansion.allOrigins(r.a, w.origins, e.derived), site);
+        const from = read.origin.loose;
+        for (from, read.tags) |o, tag| {
             if (o.context == unnamed and (tt.ident(tag) or tag == .lifetime)) return error.UnsupportedDefinitionSite;
         }
-        const origins = try r.c.a.dupe(Tokens.Origin, from);
+        // `Crate.source` copies them again, so they go with the crate's tables.
+        const a = r.c.work;
+        const origins = try a.dupe(Tokens.Origin, from);
         // Hygiene says nothing about punctuation and literals.
         for (origins) |*o| if (o.context == unnamed) {
             o.context = site.context;
         };
-        out.origin = .{ .loose = origins };
-        return out;
+        return .{ .tags = try a.dupe(std.meta.Child(@TypeOf(read.tags)), read.tags), .text = .{ .all = try a.dupe(ids.Symbol, read.text.all) }, .origin = .{ .loose = origins }, .edition = read.edition };
     }
 
     /// The way to the call through the calls that wrote it, so that an edit in another file leaves it as it is.

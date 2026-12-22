@@ -24,6 +24,8 @@ const ty = @import("../types/ty.zig");
 const query = @import("../types/query.zig");
 const show = @import("../types/show.zig");
 const memo = @import("../types/cache.zig");
+const squeeze = @import("../../fast/squeeze.zig");
+const portable = @import("../types/portable.zig");
 const Def = ids.Def;
 const Closure = @import("../items/signature.zig").Closure;
 const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
@@ -34,13 +36,55 @@ const A = std.mem.Allocator;
 const Str = []const u8;
 
 pub const Checked = union(enum) {
-    body: Body,
+    body: Kept,
     /// The program is wrong here, or uses something the checker has no support for.
     fault: Fault,
     refused: Refused,
 
     /// `ty_nodes` and `capabilities` are empty: only the check reads them.
     pub const Body = struct { h: hir.Body, t: typed.Typed };
+    /// A body as it waits for its readers. Flow reads it once or twice in a run, so it is kept squeezed, with
+    /// what others ask without opening it.
+    pub const Kept = struct {
+        bytes: []const u8,
+        /// The file that has `bytes`, with numbers of its own. No image has one.
+        from: ?*portable.Record = null,
+        /// Of `hir.Body`.
+        unrolled: u32,
+        /// Whether the type of a part names a projection, which only the arguments decide.
+        projects: bool,
+        opaque_defs: []const typed.Opaque,
+        /// The types that the check gave the anonymous constants inside. Whoever maps the body gives them again.
+        expects: []const Expect = &.{},
+        /// The opaque types that its expressions name. See `flow/endless.zig`.
+        hides: []const Def,
+
+        pub const Expect = struct { def: Def, ty: ty.Ty };
+        pub const unsaved = .{"from"};
+        /// The body in the memory of `a`.
+        pub fn open(k: *const Kept, a: A) portable.Record.Error!Body {
+            if (k.from) |record| return record.one(a, Body, k.bytes);
+            var r: squeeze.Reader = .{ .by = {}, .bytes = k.bytes };
+            return r.one(a, Body);
+        }
+
+        const Front = struct { unrolled: u32, projects: bool, opaque_defs: []const typed.Opaque, expects: []const Expect, hides: []const Def };
+        pub fn write(k: *const Kept, w: *portable.Writer, scratch: A, item: u32) !void {
+            const body = try k.open(scratch);
+            var front = w.bytes(scratch);
+            try front.one(Front, &.{ .unrolled = k.unrolled, .projects = k.projects, .opaque_defs = k.opaque_defs, .expects = k.expects, .hides = k.hides });
+            var rest = w.bytes(scratch);
+            try rest.one(Body, &body);
+            try w.row(item, .checked, &.{ front.bytes.items, rest.bytes.items });
+        }
+
+        /// `a` lives as long as the answer, whose bytes stay in the file.
+        pub fn read(r: *portable.Record, a: A, item: u32) portable.Record.Error!?Kept {
+            const found = r.find(item, .checked) orelse return null;
+            const front = try r.one(a, Front, found.front);
+            return .{ .bytes = found.rest, .from = r, .unrolled = front.unrolled, .projects = front.projects, .opaque_defs = front.opaque_defs, .expects = front.expects, .hides = front.hides };
+        }
+    };
     /// `typed.Fault` with its types as text, because they can name variables of the check.
     pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool };
     pub const Refused = struct {
@@ -103,7 +147,7 @@ pub const Room = struct {
             break :new room;
         };
         if (room.depth == 0) {
-            _ = room.arena.reset(.{ .retain_with_limit = 1 << 20 });
+            _ = room.arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
             // Emptying the interner writes its whole directory, so it happens rarely.
             if (room.local.next_chunk.load(.monotonic) > 64) {
                 const backing = room.local.allocator();
@@ -144,6 +188,13 @@ pub fn dismiss(db: *@import("../items/mod.zig").CrateDatabase) void {
 
 /// Computes the answer of the topic `checked`.
 pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
+    // Who keeps what a check read has to run it.
+    if (q.reads == null) if (q.db.recordOf(d)) |record| if (Checked.Kept.read(record, q.a, d.index) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.failed(d, err)) |found| {
+        for (found.expects) |x| try q.expectOf(d, x.def, x.ty);
+        const out = try q.a.create(Checked);
+        out.* = .{ .body = found };
+        return .{ .kind = .checked, .body = out, .final = true, .mapped = true };
+    };
     if (@import("builtin").is_test) _ = q.db.checks[q.db.position(d)].fetchAdd(1, .monotonic);
     const room = try Room.enter(q);
     defer room.depth -= 1;
@@ -165,7 +216,11 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         if (b.t.faults.len == 0) {
             // The room's interner is emptied, so a term of it must not get out.
             if (!lent(b.t)) {
-                out.* = .{ .body = try pack(q.a, b) };
+                var kept = try pack(q.a, room.arena.allocator(), ts, b);
+                var expects: std.ArrayList(Checked.Kept.Expect) = .empty;
+                try expected(q, room.arena.allocator(), d, &expects);
+                kept.expects = try q.a.dupe(Checked.Kept.Expect, expects.items);
+                out.* = .{ .body = kept };
             } else out.* = .{ .refused = .{ .err = error.GapUnsettledBody, .cause = null } };
         } else {
             const f = b.t.faults[0];
@@ -197,18 +252,59 @@ fn text(q: *Worker, ts: ty.Types, t: ty.Term) A.Error!Str {
     return q.a.dupe(u8, out.written());
 }
 
-fn pack(a: A, b: Checked.Body) A.Error!Checked.Body {
+fn pack(a: A, scratch: A, ts: ty.Types, b: Checked.Body) A.Error!Checked.Kept {
     var kept = b;
     kept.h.ty_nodes = &.{};
     kept.h.capabilities = &.{};
     kept.t.ty_nodes = &.{};
-    return copy(a, kept);
+    const projects = for ([_][]const ty.Ty{ kept.t.expr_ty, kept.t.pat_ty, kept.t.local_ty }) |column| {
+        if (for (column) |t| {
+            if (ts.flags(t).has_alias) break true;
+        } else false) break true;
+    } else false;
+    var w: squeeze.Writer = .{ .by = {}, .a = scratch };
+    try w.one(Checked.Body, &kept);
+    return .{ .bytes = try a.dupe(u8, w.bytes.items), .unrolled = kept.h.unrolled, .projects = projects, .opaque_defs = try a.dupe(typed.Opaque, kept.t.opaque_defs), .hides = try hidden(a, scratch, ts, &kept.t) };
 }
+
+/// The constants inside `d` that have a type from their use, in the order of the source.
+fn expected(q: *Worker, a: A, d: Def, out: *std.ArrayList(Checked.Kept.Expect)) A.Error!void {
+    // The library's have none: see `expectOf`.
+    if (q.db.base) |b| if (d.crate < b.crates.len) return;
+    const home = q.db.crates[d.crate];
+    for (home.children(d)) |x| switch (home.row(x).kind) {
+        .closure, .anon_const => {
+            const t: ty.Ty = @fromBackingInt(q.db.expected[q.db.position(x)].load(.acquire));
+            if (home.row(x).kind == .anon_const and t != ty.Term.err) try out.append(a, .{ .def = x, .ty = t });
+            try expected(q, a, x, out);
+        },
+        else => {},
+    };
+}
+/// The opaque types that the expressions of a body name, each once: what `Kept.hides` is.
+fn hidden(a: A, scratch: A, ts: ty.Types, t: *const typed.Typed) A.Error![]const Def {
+    if (t.closures.len == 0 and t.opaque_defs.len == 0) return &.{};
+    var names: Names = .{ .a = scratch, .ts = ts };
+    for (t.expr_ty) |x| _ = names.visit(x) catch return error.OutOfMemory;
+    return a.dupe(Def, names.found.keys());
+}
+const Names = struct {
+    a: A,
+    ts: ty.Types,
+    seen: std.AutoHashMapUnmanaged(ty.Term, void) = .empty,
+    found: std.array_hash_map.Auto(Def, void) = .empty,
+
+    pub fn visit(n: *Names, t: ty.Term) anyerror!ty.Term {
+        if (!n.ts.flags(t).has_alias or (try n.seen.getOrPut(n.a, t)).found_existing) return t;
+        if (n.ts.tag(t) == .alias and n.ts.get(t).alias.kind == .opaque_) try n.found.put(n.a, n.ts.get(t).alias.def, {});
+        return @import("../types/fold.zig").mapChildren(n.ts, t, n);
+    }
+};
 
 /// Whether `v` names a term of the check's own interner.
 pub fn lent(v: anytype) bool {
     const V = @TypeOf(v);
-    if (V == ty.Term) return @backingInt(v) & ty.local_bit != 0;
+    if (V == ty.Term) return v.isLocal();
     switch (@typeInfo(V)) {
         .pointer => |p| {
             if (comptime !terms(p.child)) return false;
@@ -299,7 +395,7 @@ pub fn copy(a: A, v: anytype) A.Error!@TypeOf(v) {
 }
 
 /// The checked body of `owner`, for a question that has no answer without it.
-pub fn sound(q: *Worker, owner: Def) query.Error!*const Checked.Body {
+pub fn sound(q: *Worker, owner: Def) query.Error!*const Checked.Kept {
     return switch ((try checked(q, owner)).*) {
         .body => |*b| b,
         .fault => |f| q.report(owner, f.code.state(), @tagName(f.code)),
@@ -316,7 +412,10 @@ fn taken(q: *Worker, captures: []const typed.Capture) !ty.List {
 
 /// What items ask about closures: only the checked body of their owner knows it.
 pub fn closures(q: *Worker, owner: Def) query.Error![]const Closure {
-    const body = try sound(q, owner);
+    const kept = try sound(q, owner);
+    var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.a);
+    defer arena.deinit();
+    const body = kept.open(arena.allocator()) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.failed(owner, err);
     var out: std.ArrayList(Closure) = try .initCapacity(q.a, body.t.closures.len);
     for (body.t.closures) |cl| {
         const task = if (cl.task.len != 0) cl.task[0] else cl;
@@ -368,7 +467,7 @@ pub fn hides(q: *Worker, owner: Def, def: Def) anyerror!ty.Ty {
 
 fn valueOf(q: *Worker, owner: Def, def: Def) anyerror!typed.Opaque {
     switch ((try checked(q, owner)).*) {
-        .body => |*b| for (b.t.opaque_defs) |found| if (found.def == def) return found,
+        .body => |*b| for (b.opaque_defs) |found| if (found.def == def) return found,
         .fault => |f| return q.report(owner, f.code.state(), @tagName(f.code)),
         .refused => |r| return r.answer(q, owner),
     }

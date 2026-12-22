@@ -240,6 +240,39 @@ fn Planter(comptime decode: type) type {
     };
 }
 
+test "a call that leaves an argument or takes a result in another register than the callee is refused" {
+    const a = testing.allocator;
+    // The callee takes a word and gives one.
+    for ([_]struct { args: []const ssa.IrType, result: ssa.IrType = .u64, right: bool = false }{
+        .{ .args = &.{.u64}, .right = true },
+        .{ .args = &.{.ptr}, .result = .ptr, .right = true },
+        .{ .args = &.{.u64}, .result = .void, .right = true },
+        .{ .args = &.{.f64} },
+        .{ .args = &.{.u32} },
+        .{ .args = &.{.f32} },
+        .{ .args = &.{} },
+        .{ .args = &.{ .u64, .u64 } },
+        .{ .args = &.{.u64}, .result = .f64 },
+        .{ .args = &.{.u64}, .result = .u32 },
+    }) |row| {
+        var m = ssa.Module{};
+        defer m.deinit(a);
+        for ([_]bool{ true, false }) |callee| {
+            const params: []const ssa.IrType = if (callee) &.{.u64} else row.args;
+            var b = try ssa.SsaBuilder.init(a, if (callee) "callee" else "caller", params, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            try b.sealBlock(0);
+            var args: [2]u32 = undefined;
+            for (params, 0..) |_, k| args[k] = try b.param(@intCast(k));
+            if (!callee) _ = try b.call(0, row.result, args[0..params.len]);
+            try b.ret(if (callee) args[0] else try b.constU64(0));
+            _ = try m.addFunction(a, try b.finish());
+        }
+        try if (row.right) check.signatures(&m) else testing.expectError(error.WrongAllocation, check.signatures(&m));
+    }
+}
+
 test "planted allocation faults are all refused" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

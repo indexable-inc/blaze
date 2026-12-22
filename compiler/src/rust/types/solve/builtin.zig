@@ -6,6 +6,8 @@ const query = @import("../query.zig");
 const Def = @import("../../ids.zig").Def;
 const Term = ty.Term;
 const Result = @import("root.zig").Result;
+const overflow = @import("root.zig").overflow;
+const nesting = @import("../../nesting.zig");
 const yes: Result = .{ .status = .yes };
 const maybe: Result = .{ .status = .ambiguous };
 
@@ -32,7 +34,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         // Non-const impls cannot supply a const candidate. Only compiler
         // generated impls remain after the explicit impl search.
         if (lang == .clone) switch (k) {
-            .tuple, .closure, .fn_ptr, .fn_def, .pattern => return error.ConstBuiltinClone,
+            .tuple, .closure, .coroutine_closure, .fn_ptr, .fn_def, .pattern => return error.ConstBuiltinClone,
             .infer => return maybe,
             else => return null,
         };
@@ -80,8 +82,15 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
                 .infer => |v| return if (v.kind == .general) maybe else yes,
                 else => {},
             }
-            if (try tail(s, k)) |last| return try s.require(tr, last);
-            return yes;
+            // rustc walks to the last field of the last field without a limit, so no step is a goal of its own.
+            var at = k;
+            for (0..nesting.limit) |_| {
+                const last = s.table.shallow(try tail(s, at) orelse return yes);
+                at = s.ts.get(last);
+                // A struct that holds itself has no size.
+                if (last == t or at != .adt and at != .tuple) return try s.require(tr, last);
+            }
+            return overflow(goal);
         },
         .tuple_trait => return check(k == .tuple, goal),
         .plain_data, .zeroable => return bytes(s, tr, item == .plain_data, k, goal),
@@ -90,7 +99,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             .prim => |v| return check(v != .str, goal),
             .arbitrary_int, .fn_ptr, .fn_def, .ptr => return yes,
             .ref => |r| return check(r.mutability == .not, goal),
-            .tuple, .array, .closure, .pattern => return structural(s, .{ .tr = tr }, k),
+            .tuple, .array, .closure, .coroutine_closure, .pattern => return structural(s, .{ .tr = tr }, k),
             .infer => |v| return if (v.kind == .general) maybe else yes,
             else => return null,
         },
@@ -301,7 +310,7 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         .coroutine => |c| {
             if (s.table.coroutines.contains(c.def)) {
                 // Its body is not checked to the end, so nobody knows yet what it holds. The proof comes with the graph.
-                s.askedAbout(@import("../infer.zig").unknown);
+                try s.askedAbout(.unknown);
                 try s.table.owed.append(s.table.a, .{ .def = .none, .need = .{ .goal = try s.traitGoal(req.tr, try s.ts.list(&.{.of(.ty, try s.ts.make(k))})) }, .args = .no_args });
                 return yes;
             }

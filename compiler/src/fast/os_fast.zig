@@ -462,6 +462,10 @@ pub const counters = struct {
         reserved: [3]u16 = @splat(0),
         levels: [4]extern struct { instructions: u64 = 0, cycles: u64 = 0, user: u64 = 0, system: u64 = 0, energy: u64 = 0 } = @splat(.{}),
     };
+    /// PROC_PIDTHREADID64INFO of libproc.h. A thread that could run, but has no core, is in state 1 too.
+    pub const thread_info = 15;
+    pub const ThreadInfo = extern struct { user: u64 = 0, system: u64 = 0, usage: i32 = 0, policy: i32 = 0, state: i32 = 0, flags: i32 = 0, sleep: i32 = 0, priority: [3]i32 = @splat(0), name: [64]u8 = @splat(0) };
+    pub const running = 1;
     pub extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, out: *anyopaque, size: c_int) c_int;
     pub extern "c" fn thread_selfcounts(kind: c_int, out: *[2]u64, size: usize) c_int;
     /// rusage_info_v4; v4 is the first with instructions.
@@ -496,6 +500,9 @@ pub const sharedCacheRange = if (os != .macos) @compileError("only macOS has a s
     extern "c" fn _dyld_get_shared_cache_range(size: *usize) ?*const anyopaque;
 }._dyld_get_shared_cache_range;
 pub extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*const anyopaque, newlen: usize) c_int;
+/// `which` 0 is a process, and `who` 0 is this one. Every program that it starts inherits the priority.
+pub extern "c" fn getpriority(which: c_int, who: c_uint) c_int;
+pub extern "c" fn setpriority(which: c_int, who: c_uint, priority: c_int) c_int;
 pub extern "c" fn siglongjmp(*[32]u64, c_int) noreturn;
 pub extern "c" fn posix_spawn(pid: *c_int, path: [*:0]const u8, actions: ?*anyopaque, attr: ?*anyopaque, argv: [*]const ?[*:0]const u8, envp: [*]const ?[*:0]const u8) c_int;
 pub extern "c" fn waitpid(pid: c_int, status: *c_int, options: c_int) c_int;

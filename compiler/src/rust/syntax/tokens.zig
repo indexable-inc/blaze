@@ -95,6 +95,9 @@ pub const Tokens = struct {
         forward,
         /// It ends a statement, after which no `;` has to follow. A matcher sees through it as through `forward`.
         statement,
+        /// On the first token of a captured path or name: the macro that puts it is older than edition 2021, where
+        /// a path to a trait is a type. rustc gives the type the edition of the `$x` and not of what it stands for.
+        bare,
     };
 
     pub const Origin = struct {
@@ -106,7 +109,7 @@ pub const Tokens = struct {
         joint: bool = false,
         /// What `stringify!` knows of the space before the next token, of any kind.
         spacing: Spacing = .alone,
-        /// What an `open_none` or `close_none` is for.
+        /// What an `open_none` or `close_none` is for. Other tokens are only `syntax` or `bare`.
         wrap: Wrap = .syntax,
         /// A `$crate`. A matcher does not take a written `crate` for it.
         dollar: bool = false,

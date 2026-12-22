@@ -1,7 +1,7 @@
 //! tokio-util = { version = "=0.7.16", default-features = false, features = ["codec", "io", "time"] }
-//! tokio = { version = "=1.47.1", default-features = false, features = ["rt", "io-util", "sync", "time"] }
-//! futures-util = { version = "=0.3.31", default-features = false, features = ["std", "sink"] }
-//! bytes = "=1.10.1"
+//! tokio = { version = "=1.47.1", features = ["full"] }
+//! futures-util = { version = "=0.3.31", default-features = false, features = ["std", "sink", "io"] }
+//! bytes = "=1.12.2"
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt, TryStreamExt, stream};
 use std::{io, time::Duration};

@@ -79,6 +79,7 @@ const words = blk: {
         "rustc_diagnostic_item",
         "rustc_do_not_const_check",
         "rustc_has_incoherent_inherent_impls",
+        "rustc_inherit_overflow_checks",
         "rustc_intrinsic",
         "rustc_macro_transparency",
         "rustc_non_const_trait_method",
@@ -96,6 +97,7 @@ const words = blk: {
         "rustfmt",
         "should_panic",
         "stable",
+        "target_feature",
         "test",
         "thread_local",
         "used",
@@ -103,6 +105,9 @@ const words = blk: {
         "unstable",
     };
 };
+
+/// Every word that `known` takes has a smaller number.
+pub const count = words.len;
 
 pub inline fn known(comptime spelling: []const u8) Symbol {
     return comptime blk: {
@@ -120,7 +125,7 @@ pub fn keyword(tag: Tag) Symbol {
 }
 
 pub const Symbols = struct {
-    table: @import("intern.zig").Interner(u8, &words, .shared),
+    table: @import("intern.zig").Interner(u8, 29, &words, .shared),
 
     pub fn init(self: *Symbols, a: A) A.Error!void {
         try self.table.init(a);
@@ -131,7 +136,10 @@ pub const Symbols = struct {
     }
 
     pub fn intern(self: *Symbols, spelling: []const u8) A.Error!Symbol {
-        return @fromBackingInt(try self.table.intern(spelling));
+        return @fromBackingInt(self.table.intern(spelling) catch |err| return switch (err) {
+            // After 2 GB of names.
+            error.OutOfMemory, error.NoNumbers => error.OutOfMemory,
+        });
     }
 
     pub fn get(self: *const Symbols, symbol: Symbol) []const u8 {

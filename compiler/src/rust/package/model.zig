@@ -27,11 +27,13 @@ pub const Package = struct {
     resolver: u8 = 1,
     targets: []const Target = &.{},
     dir: S = "",
+    /// SHA-256 of the registry's archive that `dir` was unpacked from. Null for a package from anywhere else.
+    checksum: ?[32]u8 = null,
     env: []const Env = &.{},
 };
 pub const Env = struct { name: S, value: S };
 pub const Request = struct { dep: usize, features: []const S };
 pub const Expansion = struct { features: []const S, requests: []const Request };
-pub const Node = struct { pkg: Package, host: bool, root: bool, features: []const S, edges: []const Edge };
+pub const Node = struct { pkg: Package, host: bool, root: bool, features: []const S, edges: []const Edge, checks: @import("profile.zig").Checks = .{} };
 pub const Edge = struct { dep: usize, node: usize };
-pub const Options = struct { use_lock: bool = true, host: S = "aarch64-apple-darwin", target: S = "aarch64-apple-darwin", testing: bool = false, features: []const S = &.{}, default_features: bool = true };
+pub const Options = struct { use_lock: bool = true, host: S = "aarch64-apple-darwin", target: S = "aarch64-apple-darwin", testing: bool = false, features: []const S = &.{}, default_features: bool = true, profile: @import("cfg.zig").Profile = .dev };

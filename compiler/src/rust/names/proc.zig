@@ -106,7 +106,7 @@ pub fn claimed(c: *const Crate, place: Place, name: Symbol) bool {
     }
     if (c.macros.helpers.count() == 0) return false;
     var d = c.owners.get(place) orelse return false;
-    while (d != Def.none) : (d = c.row(d).parent) switch (c.row(d).kind) {
+    while (d != Def.none) : (d = c.column(d, .parent)) switch (c.column(d, .kind)) {
         .struct_, .enum_, .union_ => return c.macros.helpers.contains(.{ .item = d, .name = name }),
         .field, .variant, .constructor, .param_type, .param_const, .param_lifetime => {},
         else => return false,
@@ -145,7 +145,7 @@ fn helperSite(c: *Crate, call: *Call) !void {
 /// Only the names of macro calls keep the mark: every other name means what it means at the call.
 fn outerSite(c: *Crate, call: Call, tokens: Tokens) !Tokens {
     const outer = call.outer orelse return tokens;
-    const new = try c.a.alloc(Tokens.Origin, tokens.origin.len() orelse return tokens);
+    const new = try c.work.alloc(Tokens.Origin, tokens.origin.len() orelse return tokens);
     for (new, 0..) |*x, i| {
         x.* = tokens.origin.at(i);
         if (x.context != call.site.context) continue;
@@ -242,7 +242,7 @@ fn one(c: *Crate, x: Expander, call: Call) !?Tokens {
 pub fn accept(c: *Crate, call: Call, answer: Answer) !?Tokens {
     // People know a derive by the name they write, not by its function.
     const macro = c.home(call.macro).metadata.items[call.macro.index].procedural orelse return error.MissingMacro;
-    const name = c.text(if (macro == .derive) macro.derive.name else c.row(call.macro).name);
+    const name = c.text(if (macro == .derive) macro.derive.name else c.column(call.macro, .name));
     switch (answer) {
         .tokens => |tokens| return try outerSite(c, call, tokens),
         .panicked => |why| try c.fault(call.at, .compile_error, try std.fmt.allocPrint(c.a, "{s} panicked: {s}", .{ name, why })),
@@ -256,7 +256,7 @@ pub fn accept(c: *Crate, call: Call, answer: Answer) !?Tokens {
 /// that attribute and the expanded ones before it. A `cfg` inside an expression
 /// or a type goes along as written, and is decided where it is put.
 pub fn deriveInput(c: *Crate, item: Def, at: Place) !Input {
-    const place = c.row(item).place;
+    const place = c.column(item, .place);
     const t = c.ast(place.buffer);
     var w: Writer = .{ .c = c, .t = t, .v = c.view(place.buffer), .buffer = place.buffer };
     const x: struct { attrs: tree.List, generics: tree.Index, parts: tree.List } = switch (t.get(place.node)) {
@@ -403,7 +403,7 @@ const Writer = struct {
             if (marks) |m| {
                 try w.upto(m.first);
                 var d = w.c.owners.get(p) orelse return error.UndecidedMacroInput;
-                if (w.c.row(d).kind == .constructor) d = w.c.row(d).parent;
+                if (w.c.column(d, .kind) == .constructor) d = w.c.column(d, .parent);
                 for (w.c.attrs(d)) |own| try w.attribute(own.node);
                 w.at = m.last;
             }
@@ -474,7 +474,7 @@ pub const Fake = struct {
                 try text.appendSlice(f.a, call.input.view.word(@intCast(i)));
             }
             try f.inputs.append(f.a, text.items);
-            const name = c.text(c.row(call.macro).name);
+            const name = c.text(c.column(call.macro, .name));
             const out = if (std.mem.eql(u8, name, "derive_call"))
                 "macro_rules! given { () => { 7 } }"
             else if (call.kind == .derive)

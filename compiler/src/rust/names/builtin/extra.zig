@@ -63,7 +63,7 @@ pub fn helper(c: *Crate, scope: Def, p: Place, at: Place) !bool {
             if (res.unresolved != 0 or res.res != .def) continue;
             const d = res.res.def;
             const key = c.home(d).metadata.items[d.index].builtin orelse continue;
-            if (eq(c.text(if (key == .empty) c.row(d).name else key), "CoerceShared")) return true;
+            if (eq(c.text(if (key == .empty) c.column(d, .name) else key), "CoerceShared")) return true;
         }
     }
     return false;
@@ -196,7 +196,7 @@ fn shared(c: *Crate, d: Def, p: Place, g: tree.Index) !Input {
 
 pub fn expand(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, is_const: bool) !Tokens {
     const kind = std.meta.stringToEnum(Kind, name) orelse return error.UnsupportedDerive;
-    const p = c.row(d).place;
+    const p = c.column(d, .place);
     const t = c.ast(p.buffer);
     if (t.tag(p.node) != .item_struct) return error.ExpectedStruct;
     const item = t.as(.item_struct, p.node);
@@ -231,14 +231,14 @@ pub fn expand(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Orig
         count += 1;
         try out.append(a, '>');
     }
-    try out.print(a, " for r#{s}", .{c.text(c.row(d).name)});
+    try out.print(a, " for r#{s}", .{c.text(c.column(d, .name))});
     try generic.args(c, p, item.generics, &out);
     try input.predicates(c, p, item.generics, &out);
     try out.append(a, '{');
     if (kind == .From) {
         const method = lang(c, h, "from") orelse return error.MissingConversionMethod;
-        if (c.row(method).parent != trait) return error.InvalidConversionMethod;
-        try out.print(a, "#[inline] fn {s}(__value:", .{c.text(c.row(method).name)});
+        if (c.column(method, .parent) != trait) return error.InvalidConversionMethod;
+        try out.print(a, "#[inline] fn {s}(__value:", .{c.text(c.column(method, .name))});
         const first = out.items.len;
         try input.emit(a, v, &out);
         copies[count] = .{ .start = first, .end = out.items.len };

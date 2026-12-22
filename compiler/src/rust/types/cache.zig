@@ -14,7 +14,7 @@ const Symbol = @import("../ids.zig").Symbol;
 const A = std.mem.Allocator;
 const parking = std.Io.Threaded.global_single_threaded.io();
 
-pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, suspended, revealed, adt, trait, impl, closures, scalar, inferredOutlives, unsizedTail, inert, objectSafe, checked, graph, graphInConst };
+pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, suspended, revealed, adt, trait, impl, closures, scalar, inferredOutlives, resultOutlives, unsizedTail, inert, objectSafe, checked, graph, graphInConst };
 /// What the table holds for each topic.
 pub fn Answer(comptime topic: Topic) type {
     return switch (topic) {
@@ -22,6 +22,7 @@ pub fn Answer(comptime topic: Topic) type {
         .identity => ty.List,
         .param => ty.Term,
         .predicates, .superPredicates, .itemBounds, .inferredOutlives => []const ty.Pred,
+        .resultOutlives => []const @import("outlives.zig").Bound,
         .typeOf, .revealed => ty.Ty,
         .signature => query.Signature,
         .callable => query.Callable,
@@ -100,7 +101,15 @@ pub const Table = struct {
             const state = t.states[i].load(.monotonic);
             const to: ?usize = switch (state) {
                 vacant => null,
-                ready => try w.place(T, @as([*]const T, @ptrCast(@alignCast(t.views[i])))[0..1]),
+                ready => blk: {
+                    const answer: *const T = @ptrCast(@alignCast(t.views[i]));
+                    // Such a body has a file of its own.
+                    if (T == query.Stored) if (!w.above.keeps(answer.kind, answer.body)) {
+                        w.view(State, states + i * @sizeOf(State)).* = .init(vacant);
+                        break :blk null;
+                    };
+                    break :blk try w.place(T, answer[0..1]);
+                },
                 noisy => blk: {
                     const pair: *const Noisy(T) = @alignCast(@fieldParentPtr("value", @as(*const T, @ptrCast(@alignCast(t.views[i])))));
                     break :blk try w.place(Noisy(T), pair[0..1]) + @offsetOf(Noisy(T), "value");
@@ -207,7 +216,10 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
             ready => return @ptrCast(@alignCast(slot.view.*)),
             noisy => {
                 const view: *const T = @ptrCast(@alignCast(slot.view.*));
-                if (q.db.replays) try q.tell(causes(T, view)) else if (q.stack.items.len != 0) try q.hear(causes(T, view));
+                const list = causes(T, view);
+                if (q.db.replays) try q.tell(list) else if (q.stack.items.len != 0) try q.hear(list);
+                // Whoever asks can find the error type in the answer and fail without a fault of its own.
+                if (list.len != 0) q.why = list[0];
                 return view;
             },
             reported, cycle => {
@@ -245,8 +257,8 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
                     return err;
                 };
                 // A failure that the computation dealt with explains nothing later. An answer from before says nothing either.
-                q.why = before;
-                const list = try q.said();
+                const list: []const Fault = if (q.db.hears()) try q.said() else if (q.why) |f| try q.a.dupe(Fault, &.{f}) else &.{};
+                q.why = if (list.len != 0) list[0] else before;
                 const view: *T = if (list.len == 0) try q.a.create(T) else with: {
                     const pair = try q.a.create(Noisy(T));
                     pair.causes = list;
@@ -254,7 +266,7 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
                 };
                 view.* = value;
                 slot.view.* = @ptrCast(view);
-                if (T == query.Stored and value.final) _ = table.bodies.fetchAdd(1, .monotonic);
+                if (T == query.Stored and value.final and !value.mapped) _ = table.bodies.fetchAdd(1, .monotonic);
                 whole = list.len == 0 and (T != query.Stored or value.final);
                 publish(state, if (T == query.Stored and !value.final) vacant else if (list.len == 0) ready else noisy);
                 return view;
@@ -266,6 +278,16 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
             },
         }
     }
+}
+
+/// Makes what the type of `d` met the reason of a failure, for one who finds the error type in it.
+pub fn explain(q: anytype, d: Def) void {
+    const base = if (q.db.base) |base| if (d.crate < base.crates.len) base else null else null;
+    const table, const position = if (base) |b| .{ &b.memo, b.position(d) } else .{ &q.db.memo, q.db.position(d) };
+    const slot = table.slot(position, .typeOf);
+    if (slot.state.load(.acquire) & ~parked != noisy) return;
+    const list = causes(Answer(.typeOf), @ptrCast(@alignCast(slot.view.*)));
+    if (list.len != 0) q.why = list[0];
 }
 
 fn causes(comptime T: type, view: *const T) []const Fault {
@@ -291,6 +313,7 @@ fn below(q: anytype, base: anytype, d: Def, comptime topic: Topic, comptime comp
             noisy => {
                 const view: *const T = @ptrCast(@alignCast(slot.view.*));
                 try q.tell(causes(T, view));
+                if (causes(T, view).len != 0) q.why = causes(T, view)[0];
                 return view;
             },
             reported => {

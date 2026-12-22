@@ -57,7 +57,7 @@ fn threads() !u32 {
 }
 
 /// `for_check` gives `error.Unchanged` when an earlier check found nothing and all is as it was then.
-fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, for_check: bool) !Loaded {
+fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, for_check: bool) !Loaded {
     const backing = general;
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
@@ -65,6 +65,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
     const dir = if (file != null) std.fs.path.dirname(real).? else real;
     var cache = try project.registry(a, io);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
+    errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
     const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple() };
     var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
     defer if (scripts) |*s| s.close();
@@ -83,8 +84,8 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         const home = try userHome();
         const corpus = try files.corpus(a);
         const below: library_names.Place = try .of(a, io, home, try session.pinned(a), options, try @import("replay.zig").identity(a, io, corpus));
-        const record: Settled = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file);
-        if (try record.holds(a, corpus, .{ .pool = workers })) return error.Unchanged;
+        var record: Settled = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file);
+        if (try record.holds(a, corpus, ready.sources, .{ .pool = workers })) return error.Unchanged;
         // Macros read it.
         for (ready.plan.units) |u| if (file == null) try witness.note(try std.fs.path.join(a, &.{ u.package.dir, "Cargo.toml" }));
         settling = .{ .record = record, .witness = witness };
@@ -98,20 +99,23 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         };
         if (lib.?.refused) |err| try w.print("the library is read again, because its image is refused: {t}\n", .{err});
     }
+    // The caller keeps what a shared one learns, and calls `leave` before `a` ends.
+    const all = lib orelse shared;
     var above = o;
-    if (lib) |l| {
+    if (all) |l| {
         above.kept = .{ .library = l, .published = cache.src_dir };
     }
-    var p = try ready.open(a, shared orelse lib, io, above, if (settling != null) witness else null);
+    var p = try ready.open(a, all, io, above, if (settling != null) witness else null);
     errdefer p.release();
     if (p.plan.macros) |m| if (m.sawAll()) {
         settling = null;
     };
-    if (lib) |l| if (l.dependencies) |d| if (d.refused) |err| try w.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
+    if (all) |l| if (l.dependencies) |d| if (d.refused) |err| try w.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
+    if (all) |l| if (l.dependencies) |d| for (d.bodies.refused, d.db.crates) |refused, c| if (refused) |err| try w.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{ c.options.name, err });
     const db = try a.create(session.Database);
     db.* = try p.front.queries(@intCast(workers.threadCount()));
     const built = now();
-    const at: ?verdicts.At = if (lib) |l| (if (l.place) |place| .{ .home = place.home, .base = place.key, .contents = if (l.dependencies) |d| d.contents else &.{} } else null) else null;
+    const at: ?verdicts.At = if (all) |l| (if (l.place) |place| .{ .home = place.home, .base = place.key, .contents = if (l.dependencies) |d| d.contents else &.{} } else null) else null;
     const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, .{ .pool = workers });
     const whole = now() - built;
     const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
@@ -152,7 +156,7 @@ pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
     try report.write(a, w, l.dir, l.name, l.report);
     const lacks = try l.package.without(a);
     try report.without(w, lacks);
-    if (l.report.status() == 0 and lacks.len == 0) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
+    if (l.report.status() == 0 and lacks.len == 0) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, try l.package.made(a)) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
     try w.flush();
     return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();
 }
@@ -254,7 +258,7 @@ fn store(o: BuildOptions) !S {
 }
 
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
-pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
+pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
     const l = load(a, io, lib, o.dir, target, workers, w, false) catch |err| {
         try w.print("not built: {s}: {t}\n", .{ o.dir, err });
@@ -549,7 +553,7 @@ test "rust.check run builds a program and confines it" {
     try tmp.dir.createDirPath(t.io, "app/src");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "secret", .data = "s" });
-    // Without a library nothing says what a panic does, so this calls no Rust function.
+    // Without a library nothing says what a panic does, so this calls no Rust function and has no check that can fail.
     // The status is the number of the first line that went wrong. The first two must work, and the rest must not.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
         \\#![no_main]
@@ -627,10 +631,11 @@ test "rust.check build writes a program for every target from any machine" {
         \\#[cfg(target_os = "linux")] const SYSTEM: i32 = 2;
         \\#[cfg(target_arch = "x86_64")] const MACHINE: i32 = 10;
         \\#[cfg(target_arch = "aarch64")] const MACHINE: i32 = 20;
+        \\const CODE: i32 = -SYSTEM - MACHINE;
         \\#[used] #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
         \\#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array.00099"))]
         \\static START: extern "C" fn() = { extern "C" fn start() {} start };
-        \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 { unsafe { abs(-SYSTEM - MACHINE) } }
+        \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 { unsafe { abs(CODE) } }
     });
     const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
     for (std.enums.values(Target), [_]S{ "\xcf\xfa\xed\xfe", "\x7fELF", "\x7fELF" }, [_]u8{ 21, 22, 12 }) |target, magic, code| {

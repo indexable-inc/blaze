@@ -157,6 +157,8 @@ pub const Fault = struct { origin: hir.Origin, code: Code, a: ty.Term = .err, b:
 pub const Code = enum(u16) {
     gap = 0,
     argument_count = 61,
+    /// The same for a closure, or for what else is called through a trait.
+    closure_argument_count = 57,
     variadic_argument_count = 60,
     /// C passes this type to `...` only as a wider one, and Rust does not convert it silently.
     unpromoted_variadic = 617,
@@ -167,6 +169,25 @@ pub const Code = enum(u16) {
     unsatisfied_bound = 277,
     projection_mismatch = 271,
     type_annotations_needed = 282,
+    /// Several impls could answer a bound.
+    undecided_bound = 283,
+    undecided_projection = 284,
+    /// `Trait::function()` where nothing says for which type.
+    undecided_self = 790,
+    /// What a bound such as `F: Fn(A)` passes is not what the function or closure takes.
+    call_inputs = 631,
+    call_arity = 593,
+    closure_kind = 525,
+    /// An `if` without an `else` where a value is expected.
+    missing_else = 317,
+    /// `return;` in a function that gives a value.
+    missing_return_value = 69,
+    /// The ends of a range pattern are neither numbers nor characters.
+    unordered_range = 29,
+    /// A function gives back a trait object by value.
+    object_return = 746,
+    /// A closure that can be called again gives away what it holds.
+    moved_capture = 507,
     mismatched_types = 308,
     cast_to_bool = 54,
     cast_to_char = 604,
@@ -176,9 +197,18 @@ pub const Code = enum(u16) {
     no_method = 599,
     not_callable = 618,
     ambiguous_method = 34,
+    /// `A::B::c`: which trait's `B`.
+    ambiguous_member_type = 223,
     not_dereferencable = 614,
-    not_iterable = 600,
+    unary_operand = 600,
+    not_indexable = 608,
+    /// An `inline for` over something that has no members.
+    not_iterable = 60013,
     private = 616,
+    private_item = 624,
+    /// A struct literal or pattern names a field that is private here.
+    private_member = 451,
+    private_constructor = 603,
     non_exhaustive = 4,
     refutable = 5,
     duplicate_field = 62,
@@ -192,6 +222,7 @@ pub const Code = enum(u16) {
     open_constant = 158,
     thin_to_wide = 607,
     invalid_operand = 369,
+    assigned_operand = 368,
     integer_out_of_range = 10001,
     /// `naked_asm!` outside a naked function, or `asm!` in one.
     misplaced_assembly = 10002,
@@ -200,6 +231,11 @@ pub const Code = enum(u16) {
     naked_body = 787,
     naked_attribute = 736,
     invalid_place = 70,
+    /// The left side of `+=` is no place.
+    invalid_changed_place = 67,
+    /// What a place is reached through, a type such as `Rc` or a closure that is `Fn`, gives it only to read.
+    fixed_borrow = 596,
+    fixed_assignment = 594,
     needs_unsafe = 133,
     // blaze edition rules have no rustc number.
     wildcard_enum_arm = 60001,
@@ -226,7 +262,7 @@ pub const Code = enum(u16) {
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap => .gap,
-            .argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .projection_mismatch, .type_annotations_needed, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .not_dereferencable, .not_iterable, .private, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .array_pattern_open, .expected_sequence, .thin_to_wide, .invalid_operand, .integer_out_of_range, .misplaced_assembly, .naked_parameter, .naked_body, .naked_attribute, .invalid_place, .needs_unsafe, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .not_const, .member_escapes, .no_object, .opaque_parameters, .open_constant, .other, .thread_local_in_constant => .wrong,
+            .argument_count, .closure_argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .projection_mismatch, .type_annotations_needed, .undecided_bound, .undecided_projection, .undecided_self, .call_inputs, .call_arity, .closure_kind, .missing_else, .missing_return_value, .unordered_range, .object_return, .moved_capture, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .ambiguous_member_type, .not_dereferencable, .unary_operand, .not_indexable, .not_iterable, .private, .private_item, .private_member, .private_constructor, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .array_pattern_open, .expected_sequence, .thin_to_wide, .invalid_operand, .assigned_operand, .integer_out_of_range, .misplaced_assembly, .naked_parameter, .naked_body, .naked_attribute, .invalid_place, .invalid_changed_place, .fixed_borrow, .fixed_assignment, .needs_unsafe, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .not_const, .member_escapes, .no_object, .opaque_parameters, .open_constant, .other, .thread_local_in_constant => .wrong,
         };
     }
 };

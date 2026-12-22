@@ -144,9 +144,8 @@ pub const Store = struct {
         return join(a, &.{ self.home, try hex(a, id), try by.file(a) });
     }
 
-    /// The compiler whose program for `id` is used: the older one while it has one.
+    /// Which of our compilers made the program for `id` that is used. What the older one left there is only compared.
     pub fn compiled(self: Store, a: A, id: Digest) !?Compiler {
-        if (try exists(self.io, try self.program(a, id, .older))) return .older;
         return self.ours(a, id, self.native orelse return null);
     }
 
@@ -237,15 +236,24 @@ pub const Store = struct {
         var runtime: Runtime = .{ .path = tools.shims, .out_dir = self.home, .cargo = try self.tool(a, "cargo"), .rustc_probe = try join(a, &.{ tools.shims, "rustc" }), .rustdoc = try self.tool(a, "rustdoc"), .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} };
         const metadata = try a.alloc(?[]const Env, index);
         @memset(metadata, null);
-        const before = try a.alloc(Digest, unit.metadata_sources.len);
-        for (before, unit.metadata_sources) |*digest, src| {
+        const before = try a.alloc(host.modules.Before, unit.metadata_sources.len);
+        // Metadata often names files of the package, such as headers. It comes from direct dependencies alone.
+        var published: std.ArrayList(cache.Published) = .empty;
+        for (before, unit.metadata_sources) |*one, src| {
             const output = outputs[src.script] orelse return error.MissingScriptOutput;
             metadata[src.script] = try output.metadata(a);
             // Two of the same content can lie apart, and this script may read both.
             var h = std.crypto.hash.Blake3.init(.{});
             cache.add(&h, &output.digest);
             cache.add(&h, output.out_dir);
-            digest.* = cache.finish(&h);
+            const package = units[src.script].package;
+            one.* = .{ .given = cache.finish(&h), .package = host.modules.published(package) };
+            const checksum = package.checksum orelse continue;
+            for (reads.items) |dir| {
+                if (std.mem.eql(u8, dir, package.dir)) break;
+            } else for (published.items) |old| {
+                if (std.mem.eql(u8, old.dir, package.dir)) break;
+            } else try published.append(a, .{ .dir = package.dir, .checksum = checksum });
         }
         var h = std.crypto.hash.Blake3.init(.{});
         for ([_]S{ &id, self.tools, switch (by) {
@@ -260,6 +268,7 @@ pub const Store = struct {
             .run = run,
             .library = try self.program(a, id, by),
             .reads = reads.items,
+            .published = published.items,
             .source = unit.package.dir,
             .program = .{ .tools = tools },
             // The sandbox lets the script start the shims in PATH, nothing else.
@@ -479,6 +488,48 @@ test "rust.host an image may read its libraries, and a reader sees only finished
     try t.expectEqualDeep(done, (try Store.open(a, t.io, base)).?);
 }
 
+test "rust.host a script gets the package of a direct dependency from the registry whose metadata it reads" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const store = Store{ .io = t.io, .home = base, .tools = "0" };
+    try withTools(a, store);
+    // Each reads the metadata of the one before.
+    var units: [3]Unit = undefined;
+    for (&units, [_]S{ "far", "near", "app" }, 0..) |*unit, name, i| {
+        const dir = try join(a, &.{ base, name });
+        try tmp.dir.createDirPath(t.io, name);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try join(a, &.{ name, "build.rs" }), .data = "" });
+        unit.* = .{ .package = .{ .dir = dir, .name = name, .version = "1.0.0", .checksum = @splat(@intCast(i)) }, .target = .{ .kind = .build, .name = "build", .path = "build.rs" }, .root = try join(a, &.{ dir, "build.rs" }), .crate_name = "build", .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
+    }
+    units[1].metadata_sources = &.{.{ .script = 0, .links = "far" }};
+    units[2].metadata_sources = &.{.{ .script = 1, .links = "near" }};
+    const given: host.Output = .{ .digest = @splat(1), .out_dir = "", .ordered = &.{}, .stdout = "", .stderr = "" };
+    const outputs = [_]?host.Output{ given, given, null };
+    const first = try store.imageBy(a, &units, 2, @splat(2), &outputs, .older);
+    try t.expectEqual(0, first.reads.len);
+    try t.expectEqualDeep(@as([]const cache.Published, &.{.{ .dir = units[1].package.dir, .checksum = @splat(1) }}), first.published);
+    var runs: [4]Digest = .{ first.run, undefined, undefined, undefined };
+    const near = &units[1].package;
+    const old = near.*;
+    for (runs[1..], 0..) |*run, i| {
+        near.* = old;
+        switch (i) {
+            0 => near.checksum = @splat(9),
+            1 => near.version = "1.0.1",
+            else => near.checksum = null,
+        }
+        const image = try store.imageBy(a, &units, 2, @splat(2), &outputs, .older);
+        try t.expectEqual(@as(usize, if (i == 2) 0 else 1), image.published.len);
+        run.* = image.run;
+    }
+    for (runs, 0..) |x, i| for (runs[0..i]) |y| try t.expect(!std.mem.eql(u8, &x, &y));
+}
+
 test "rust.host two compilers never share a program or an output directory" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -502,7 +553,7 @@ test "rust.host two compilers never share a program or an output directory" {
     try t.expectEqual(5, store.count);
     try t.expectEqualDeep(Compiler{ .native = native }, try store.compiled(a, id));
     try tmp.dir.writeFile(t.io, .{ .sub_path = try join(a, &.{ try hex(a, id), "program" }), .data = "older" });
-    try t.expectEqualDeep(@as(Compiler, .older), try store.compiled(a, id));
+    try t.expectEqualDeep(Compiler{ .native = native }, try store.compiled(a, id));
     // A later compiler that makes the same bytes uses the first one's program, and so does the one after it.
     var later = store;
     var last = native;

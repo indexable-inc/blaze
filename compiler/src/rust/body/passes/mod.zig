@@ -66,7 +66,7 @@ fn onceSafe(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed,
     };
     const written = @import("../written.zig");
     if (comptime !written.known(@TypeOf(q))) return false;
-    if (!@import("../../items/data.zig").hasAttribute(q, callee, "rustc_deprecated_safe_2024")) return false;
+    if (!@import("../../items/data.zig").hasAttribute(q, callee, .rustc_deprecated_safe_2024)) return false;
     return switch (written.edition(q, b.owner, b.expr_origins[@backingInt(node.call.callee)]) orelse return false) {
         .rust2015, .rust2018, .rust2021 => true,
         .rust2024, .blaze => false,
@@ -170,7 +170,7 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
     var any = false;
     for (b.exprs, 0..) |n, i| {
         hazards[i] = if (try signature(ts, q, t, n, i)) |sig|
-            (if (ts.get(sig.sig).sig.flags.is_unsafe and !try onceSafe(ts, q, b, t, n, i)) duty(ts, q, t, n, i) else .{})
+            (if (ts.field(sig.sig, .sig, .flags).is_unsafe and !try onceSafe(ts, q, b, t, n, i)) duty(ts, q, t, n, i) else .{})
         else switch (n) {
             .unary => |u| .{ .ptr = u.op == .deref and ts.tag(adjusted(t, u.value)) == .ptr },
             .field => |f| switch (ts.get(adjusted(t, f.value))) {
@@ -294,7 +294,7 @@ fn inherited(a: A, ts: ty.Types, q: anytype, d: ids.Def) !hazard.Set {
     var root = q.parent(d) orelse return .{};
     while (q.kind(root) == .closure or q.kind(root) == .module) root = q.parent(root) orelse return .{};
     const outer: hazard.Set = switch (q.kind(root)) {
-        .fn_, .assoc_fn => if (ts.get((try q.signature(root)).sig).sig.flags.is_unsafe and !namesHazard(q, root)) .all else .{},
+        .fn_, .assoc_fn => if (ts.field((try q.signature(root)).sig, .sig, .flags).is_unsafe and !namesHazard(q, root)) .all else .{},
         .const_, .assoc_const, .static => .{},
         .anon_const => try inherited(a, ts, q, root),
         else => return .{},
@@ -498,7 +498,7 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
             .closure => {},
             .path => if (comptime @hasDecl(@TypeOf(q.*), "attrs")) {
                 const r = t.resolution[i];
-                if (r == .item and q.kind(r.item.def) == .static and @import("../../items/data.zig").hasAttribute(q, r.item.def, "thread_local"))
+                if (r == .item and q.kind(r.item.def) == .static and @import("../../items/data.zig").hasAttribute(q, r.item.def, .thread_local))
                     return .{ .code = .thread_local_in_constant, .origin = b.expr_origins[i] };
             },
             .format => |x| if (x.args.len != 0) return error.ConstFormatting,
@@ -552,7 +552,7 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
                 for (adt.variants[0].fields) |field| {
                     // A union is made from one field. The others need no value, so nothing names them.
                     if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "name")) if (adt.kind == .union_ and q.name(field) != b.list(x.fields)[0].name) continue;
-                    if (!try @import("../visibility.zig").visible(q, field, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private };
+                    if (!try @import("../visibility.zig").visible(q, field, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private_member };
                 }
                 continue;
             },
@@ -560,7 +560,7 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
             .path => |p| if (p.rest.len != 0 and r == .item) r.item.def else continue,
             else => continue,
         };
-        if (!try @import("../visibility.zig").visible(q, def, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private };
+        if (!try @import("../visibility.zig").visible(q, def, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private_item };
     }
     return null;
 }
@@ -579,7 +579,7 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
     if (comptime @hasDecl(@TypeOf(q.*), "attrs")) if (try @import("naked.zig").check(q, b)) |fault| return fault;
     const sig = if (owner == .fn_ or owner == .assoc_fn) try q.signature(b.owner) else null;
     // `unsafe(ptr) fn` states a duty of its callers. Its body still marks its own operations.
-    const open = if (sig) |s| ts.get(s.sig).sig.flags.is_unsafe and !namesHazard(q, b.owner) else false;
+    const open = if (sig) |s| ts.field(s.sig, .sig, .flags).is_unsafe and !namesHazard(q, b.owner) else false;
     if (try safety(a, ts, q, b, t, if (open) .all else .{})) |fault| {
         const around = if (owner == .anon_const) try inherited(a, ts, q, b.owner) else hazard.Set{};
         if (around.empty()) return fault;
@@ -590,7 +590,7 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
     }
     const const_body = if (sig != null) try @import("../../types/solve/builtin.zig").constBody(q, b.owner) else owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
     // The attribute marks a body the const evaluator replaces.
-    const replaced = if (comptime @hasDecl(@TypeOf(q.*), "attrs")) @import("../../items/data.zig").hasAttribute(q, b.owner, "rustc_do_not_const_check") else false;
+    const replaced = if (comptime @hasDecl(@TypeOf(q.*), "attrs")) @import("../../items/data.zig").hasAttribute(q, b.owner, .rustc_do_not_const_check) else false;
     if (!replaced) if (try constness(c, t, const_body)) |fault| return fault;
     return privacy(ts, q, b, t);
 }
@@ -703,5 +703,5 @@ test "rust.body call safety, constness and visibility use different facts" {
     try t.expectEqual(typed.Code.not_const, (try run(t.allocator, ts, &q, &b, &output)).?.code);
     q.sigs[1].constness = .const_;
     q.public = false;
-    try t.expectEqual(typed.Code.private, (try run(t.allocator, ts, &q, &b, &output)).?.code);
+    try t.expectEqual(typed.Code.private_item, (try run(t.allocator, ts, &q, &b, &output)).?.code);
 }

@@ -83,7 +83,7 @@ pub const Constants = struct {
             if (x.values.contains(e)) continue;
             const t_ = t.expr_ty[@backingInt(e)];
             var inner = t_;
-            while (ts.tag(inner) == .ref) inner = ts.get(inner).ref.ty;
+            while (ts.tag(inner) == .ref) inner = ts.field(inner, .ref, .ty);
             // No list of these covers the type.
             if (ts.tag(inner) == .prim and domain(ts, inner) == null) continue;
             const v = try value(ts, b, t, q, e) orelse return error.GapOpenConstantPattern;
@@ -101,13 +101,15 @@ pub const Constants = struct {
                 else => return null,
             },
         };
-        return @import("../../types/solve/constant.zig").value(q, try ts.make(.{ .ct_unevaluated = .{ .def = item.def, .args = item.args } }), ts);
+        // No value depends on a lifetime.
+        const constant = try fold.erase(ts, try ts.make(.{ .ct_unevaluated = .{ .def = item.def, .args = item.args } }));
+        return @import("../../types/solve/constant.zig").value(q, constant, ts);
     }
 
     fn open(ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, e: hir.Expr) !bool {
         if (b.exprs[@backingInt(e)] != .path) return false;
         const r = t.resolution[@backingInt(e)];
-        if (r != .item or !ts.flags(r.item.args).has_param) return false;
+        if (r != .item or !ts.flags(try fold.erase(ts, try ts.make(.{ .ct_unevaluated = .{ .def = r.item.def, .args = r.item.args } }))).has_param) return false;
         return try value(ts, b, t, q, e) == null;
     }
 };
@@ -123,7 +125,7 @@ pub fn compared(b: *const hir.Body, t: *const typed.Typed, i: usize) ?hir.Expr {
 }
 
 pub fn textual(ts: ty.Types, t: ty.Ty) bool {
-    return ts.tag(t) == .ref and ts.get(t).ref.ty == ty.Ty.prim(.str);
+    return ts.tag(t) == .ref and ts.field(t, .ref, .ty) == ty.Ty.prim(.str);
 }
 
 /// Whether a value has a string in it, which only a call compares.
@@ -367,7 +369,7 @@ pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: any
         const useful = try a.alloc(bool, arms.len);
         defer a.free(useful);
         if (!try coverage(a, ts, b, t, q, t.expr_ty[@backingInt(node.match.value)], arms, useful, try known(b, ts, t, q, node.match.value, 0)))
-            return .{ .code = .non_exhaustive, .origin = b.expr_origins[i] };
+            return if (node.match.source == .for_) .{ .code = .refutable, .origin = b.pat_origins[@backingInt(arms[0].pat)] } else .{ .code = .non_exhaustive, .origin = b.expr_origins[i] };
     }
     return null;
 }
@@ -376,7 +378,7 @@ pub fn bounds(ts: ty.Types, b: *const hir.Body, q: anytype, value: ty.Ty) !Span 
     var t = value;
     var borrowed = false;
     while (ts.tag(t) == .ref) {
-        t = ts.get(t).ref.ty;
+        t = ts.field(t, .ref, .ty);
         borrowed = true;
     }
     if (domain(ts, t)) |s| {
@@ -508,7 +510,7 @@ fn known(b: *const hir.Body, ts: ty.Types, t: *const typed.Typed, q: anytype, e:
         if (adj.kind == .deref) return false;
         at = adj.target;
     }
-    if (ts.get(at) == .adt and (try q.adt(ts.get(at).adt.def)).kind == .union_) return false;
+    if (ts.get(at) == .adt and (try q.adt(ts.field(at, .adt, .def))).kind == .union_) return false;
     return known(b, ts, t, q, base, depth + 1);
 }
 
@@ -538,7 +540,7 @@ pub fn empty(ts: ty.Types, q: anytype, owner: Def, t: ty.Ty, depth: u32) anyerro
             for (ts.items(x.elems)) |e| if (try empty(ts, q, owner, e.term(), depth + 1)) return true;
             return false;
         },
-        .array => |x| return ts.tag(x.len) == .ct_int and ts.get(x.len).ct_int.w0 != 0 and try empty(ts, q, owner, x.elem, depth + 1),
+        .array => |x| return ts.tag(x.len) == .ct_int and ts.field(x.len, .ct_int, .w0) != 0 and try empty(ts, q, owner, x.elem, depth + 1),
         .adt => |x| {
             const adt = try q.adt(x.def);
             if (adt.kind == .union_ or (adt.flags.non_exhaustive and x.def.crate != owner.crate)) return false;

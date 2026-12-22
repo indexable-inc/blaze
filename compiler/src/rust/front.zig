@@ -202,7 +202,9 @@ pub fn Front(comptime Above: type) type {
             // macros and build scripts unwind there. Each program takes one of the two: `mono/dispatch.zig`.
             var opts = o;
             opts.default_features = true;
-            // As in the library that rustc ships. Without it a panic does not name RUST_BACKTRACE.
+            // As in the library that rustc ships. Its debug assertions are not for the programs that use it, and without
+            // the feature a panic does not name RUST_BACKTRACE.
+            opts.profile = .release;
             if (o.features.len == 0) opts.features = &.{"backtrace"};
             return graph.plan(a, &cache, aggregate, opts);
         }

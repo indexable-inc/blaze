@@ -19,9 +19,73 @@ const Attr = @FieldType(tree.Node, "attr");
 
 pub const Transparency = enum { transparent, semiopaque, @"opaque" };
 
+/// The attributes that later stages ask of an item by name, often once for each use of it. The answer is made once.
+pub const Asked = enum {
+    ignore,
+    @"inline",
+    link,
+    link_name,
+    link_ordinal,
+    linkage,
+    may_dangle,
+    naked,
+    no_main,
+    no_mangle,
+    panic_handler,
+    panic_runtime,
+    rustc_allocator,
+    rustc_allocator_zeroed,
+    rustc_allow_incoherent_impl,
+    rustc_coherence_is_core,
+    rustc_comptime,
+    rustc_const_unstable,
+    rustc_deprecated_safe_2024,
+    rustc_do_not_const_check,
+    rustc_has_incoherent_inherent_impls,
+    rustc_inherit_overflow_checks,
+    rustc_intrinsic,
+    rustc_non_const_trait_method,
+    rustc_nounwind,
+    rustc_promotable,
+    rustc_reallocator,
+    rustc_std_internal_symbol,
+    should_panic,
+    target_feature,
+    @"test",
+    thread_local,
+    track_caller,
+    unstable,
+    used,
+
+    const of = blk: {
+        @setEvalBranchQuota(100_000);
+        var out: [@import("../symbols.zig").count]?Asked = @splat(null);
+        for (std.enums.values(Asked)) |m| out[@backingInt(known(@tagName(m)))] = m;
+        break :blk out;
+    };
+};
+pub const AskedSet = std.EnumSet(Asked);
+
+/// The asked ones among attributes with one name and no path before it. `buffers` are those of the item's crate.
+pub fn asked(buffers: []const defs.Source, places: []const Place) AskedSet {
+    var out: AskedSet = .empty;
+    for (places) |p| {
+        const src = &buffers[@backingInt(p.buffer)];
+        const t = &src.tree;
+        if (t.tag(p.node) != .attr) continue;
+        const path = t.as(.path, t.as(.attr, p.node).path);
+        if (path.segments.len != 1 or path.global != .no) continue;
+        const word = @backingInt(src.tokens.text.at(@backingInt(t.token(t.list(path.segments)[0]))));
+        if (word < Asked.of.len) if (Asked.of[word]) |m| out.insert(m);
+    }
+    return out;
+}
+
 pub const Attrs = struct {
     transparency: ?Transparency = null,
     places: []const Place = &.{},
+    /// Empty until the crate is complete.
+    asked: AskedSet = .empty,
     path: ?Str = null,
     lang: ?ids.Symbol = null,
     diagnostic: ?ids.Symbol = null,

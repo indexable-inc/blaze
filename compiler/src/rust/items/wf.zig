@@ -143,7 +143,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                     const foreign = if (q.parent(d)) |owner| q.kind(owner) == .foreign_mod else false;
                     if (foreign and c.ts.tag(t) == .foreign) return;
                     if (q.kind(d) != .assoc_const or q.node(d).item_const.value != .none) try c.require(.sized, t);
-                    if (!foreign and q.node(d) == .item_static) if (!q.node(d).item_static.flags.is_mut and !hasAttribute(q, d, "thread_local")) try c.require(.sync, t);
+                    if (!foreign and q.node(d) == .item_static) if (!q.node(d).item_static.flags.is_mut and !hasAttribute(q, d, .thread_local)) try c.require(.sync, t);
                 },
                 else => unreachable,
             }
@@ -219,7 +219,12 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const body = c.q.node(c.owner).item_fn.body != .none;
             // Without a body nothing passes the values yet.
             if (body and !hasFeature(c.q, c.root(), "unsized_fn_params")) for (tys[0 .. tys.len - 1]) |t| try c.require(.sized, t.term());
-            if (body or foreign) try c.require(.sized, tys[tys.len - 1].term());
+            const output = tys[tys.len - 1].term();
+            if (body and c.ts.tag(output) == .dynamic) {
+                c.refused = true;
+                const err = c.q.report(c.at, .wrong, "E0746");
+                if (err != error.Reported) return err;
+            } else if (body or foreign) try c.require(.sized, output);
         }
 
         fn root(c: *Self) Def {
@@ -271,7 +276,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             var swap: Value = .{ .ts = c.ts, .from = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = decl, .args = args } }), .to = value };
             for (try c.q.itemBounds(decl)) |p| {
                 if (outlives.is(c.ts, p)) continue;
-                const need = try fold.eraseFree(c.ts, try fold.subst(c.ts, p, args));
+                const need = try fold.substEraseFree(c.ts, p, args);
                 try c.prove(try swap.visit(need));
             }
         }
@@ -309,7 +314,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                     if (own) |d| {
                         if (!c.q.node(d).item_type.flags.is_default) return fold.eraseFree(c.ts, try c.q.typeOf(d));
                     } else if (w.solver.inherited(header.trait, header.args, c.within, k.alias.def) catch |err| if (err == error.AmbiguousImpl) null else return err) |from| {
-                        if (!c.q.node(from.def).item_type.flags.is_default) return fold.eraseFree(c.ts, try fold.subst(c.ts, try c.q.typeOf(from.def), from.args));
+                        if (!c.q.node(from.def).item_type.flags.is_default) return fold.substEraseFree(c.ts, try c.q.typeOf(from.def), from.args);
                     }
                 }
                 return fold.mapChildren(c.ts, t, w);
@@ -381,7 +386,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
 
         fn declared(c: *Self, p: Term, args: Term) !void {
             if (outlives.is(c.ts, p) or c.ts.tag(p) == .const_has_type) return;
-            try c.prove(try fold.eraseFree(c.ts, try fold.subst(c.ts, p, args)));
+            try c.prove(try fold.substEraseFree(c.ts, p, args));
         }
         fn require(c: *Self, comptime lang: query.LangItem, t: Term) !void {
             if (c.ts.flags(t).outer != 0) return;
@@ -404,7 +409,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             if (flags.outer != 0 or flags.has_err) return;
             if (goal == c.header) return;
             // The commonest question: an array has a size whatever its length is.
-            if (c.ts.get(goal) == .is_trait and c.ts.get(goal).is_trait.trait == c.q.lang(.sized)) switch (c.ts.get(c.ts.items(c.ts.get(goal).is_trait.args)[0].term())) {
+            if (c.ts.get(goal) == .is_trait and c.ts.field(goal, .is_trait, .trait) == c.q.lang(.sized)) switch (c.ts.get(c.ts.items(c.ts.field(goal, .is_trait, .args))[0].term())) {
                 .prim => |p| if (p != .str) return,
                 .ref, .ptr, .array, .fn_ptr, .arbitrary_int => return,
                 else => {},

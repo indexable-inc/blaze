@@ -6,8 +6,9 @@ const ty = @import("../types/ty.zig");
 const code = @import("../code/lower.zig");
 const assembly = @import("assembly.zig");
 const asmr = @import("../../codegen/assembler.zig");
+const data = @import("../items/data.zig");
 const maker = @import("../../codegen/inline_asm.zig");
-const arm = @import("../../codegen/aarch64/vendor.zig");
+const vendor = @import("../../codegen/vendor.zig");
 const Rewrite = @import("intrinsics.zig").Rewrite;
 const Lanes = @import("vectors.zig").Shape;
 const T = ty.Ty;
@@ -19,12 +20,12 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
     const a = r.a;
     const link = try @import("dispatch.zig").linkName(queue.q, queue.ts.get(c.callee.constant.ty).fn_def.def);
     const target = queue.out.target orelse return error.GapAssemblyTarget;
-    const row = (if (target == .aapcs64 or target == .apple_arm64) arm.find(link) else null) orelse return refuse(queue, link, "");
+    const row = vendor.find(target, link) orelse return refuse(queue, link, "");
 
     // An argument that the instruction holds does not travel.
     var inputs: std.ArrayList(g.Operand) = .empty;
     const all = try a.dupe(g.Operand, try code.range(g.Operand, r.operands.items, c.args));
-    const shapes = try a.alloc(arm.Shape, all.len);
+    const shapes = try a.alloc(vendor.Shape, all.len);
     for (all, shapes, 0..) |op, *to, i| if (row.immediate(i, all.len)) {
         to.* = .{ .constant = try known(queue, r, op, 8) orelse return refuse(queue, link, " needs a constant argument") };
     } else {
@@ -36,7 +37,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
     const out: ?T = if (result == T.unit) null else result;
 
     var slots: std.ArrayList(maker.Slot) = .empty;
-    var results: std.ArrayList(arm.Shape) = .empty;
+    var results: std.ArrayList(vendor.Shape) = .empty;
     if (out) |t| if (shape(queue, t)) |s| {
         try results.append(a, s);
         try slots.append(a, .{ .offset = 0, .size = std.math.cast(u8, (try queue.layout.get(t)).size) orelse return error.InvalidVector });
@@ -48,37 +49,23 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, depth: u32) !void {
             try slots.append(a, try assembly.slot(queue, t, @intCast(i)));
         }
     };
-    const text = row.text(a, shapes, results.items) catch |err| switch (err) {
+    // Only the function around the call says which processor it is for.
+    const vex = if (row.older()) |feature| blk: {
+        if (data.targetFeature(queue.q, r.owner, feature)) break :blk true;
+        if (!data.targetFeature(queue.q, r.owner, "avx512vl")) return refuse(queue, link, " without a processor that has it");
+        break :blk false;
+    } else false;
+    const made = row.call(a, shapes, results.items, vex) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.InvalidVendorIntrinsic => return refuse(queue, link, " with these types"),
     };
 
-    // One operand for each register, whichever way it goes.
-    const Reg = @FieldType(maker.Operand, "reg");
-    var regs: [2][32]?Reg = @splat(@splat(null));
-    var next: [2]usize = .{ 0, 0 };
-    var given: u32 = 0;
-    for (shapes) |s| {
-        if (s == .constant) continue;
-        const general = s == .pointer or (s != .vector and !text.scalars);
-        const at = &regs[@intFromBool(general)][next[@intFromBool(general)]];
-        at.* = .{ .name = undefined, .explicit = true, .in = try assembly.slot(queue, in.?, given) };
-        next[@intFromBool(general)] += 1;
-        given += 1;
-    }
-    for (slots.items, 0..) |slot, i| {
-        const at = &regs[@intFromBool(text.general_result)][i];
-        if (at.* == null) at.* = .{ .name = undefined, .explicit = true };
-        at.*.?.out = slot;
-        at.*.?.written = true;
-    }
+    // A result may take the register of an argument, which the instruction has read by then.
     var operands: std.ArrayList(maker.Operand) = .empty;
-    for (&regs, "vx") |*file, letter| for (file, 0..) |*reg, n| if (reg.*) |*x| {
-        x.name = try std.fmt.allocPrint(a, "{c}{d}", .{ letter, n });
-        try operands.append(a, .{ .reg = x.* });
-    };
+    for (made.in, 0..) |name, i| try operands.append(a, .{ .reg = .{ .name = name, .explicit = true, .in = try assembly.slot(queue, in.?, @intCast(i)) } });
+    for (made.out, slots.items) |name, slot| try operands.append(a, .{ .reg = .{ .name = name, .explicit = true, .written = true, .late = true, .out = slot } });
     var o: asmr.Output = .{ .a = a, .underscore = assembly.underscored(queue.out.target.?) };
-    const frame = maker.make(&o, target, .{ .template = &.{.{ .text = text.text }}, .operands = operands.items }) catch |err| return assembly.refuse(queue, &o, err);
+    const frame = maker.make(&o, target, .{ .template = &.{.{ .text = made.text }}, .operands = operands.items }) catch |err| return assembly.refuse(queue, &o, err);
     const alignment = o.alignment(0, o.here()) catch |err| return assembly.refuse(queue, &o, err);
     try assembly.invoke(queue, r, block, .{ .code = o.bytes.items, .alignment = alignment, .refs = &.{}, .frame = frame }, inputs.items, in, out, depth);
 }
@@ -88,7 +75,7 @@ fn refuse(queue: anytype, link: []const u8, why: []const u8) anyerror {
     return error.GapVendorIntrinsic;
 }
 
-fn shape(queue: anytype, t: T) !arm.Shape {
+fn shape(queue: anytype, t: T) !vendor.Shape {
     const ts = queue.ts;
     switch (ts.tag(t)) {
         .ptr, .ref => return .pointer,
@@ -107,8 +94,8 @@ fn shape(queue: anytype, t: T) !arm.Shape {
     }
 }
 
-/// The value of an operand if it is a constant, or a local that only ever holds one. A vector counts if
-/// its lanes are equal. `fuel` bounds the locals on the way.
+/// The value of an operand if it is a constant, a local that only ever holds one, or a calculation with such
+/// integers. A vector counts if its lanes are equal. `fuel` bounds the locals on the way.
 fn known(queue: anytype, r: *Rewrite, op: g.Operand, fuel: u32) !?i128 {
     const p = switch (op) {
         .copy, .move => |p| p,
@@ -125,7 +112,10 @@ fn known(queue: anytype, r: *Rewrite, op: g.Operand, fuel: u32) !?i128 {
             return std.mem.readVarInt(u64, lanes[0..n], .little);
         },
     };
-    if (p.path.len != 0 or fuel == 0) return null;
+    // A calculation that checks for overflow makes a pair, and has checked before anyone reads the number in it.
+    const steps = try code.range(g.Projection, r.projections.items, p.path);
+    const first = steps.len == 1 and steps[0] == .field and steps[0].field.index == 0;
+    if ((steps.len != 0 and !first) or fuel == 0) return null;
     var found: ?g.Rvalue = null;
     for (r.blocks) |block| {
         if (block.terminator == .call and block.terminator.call.dest.local == p.local) return null;
@@ -140,7 +130,28 @@ fn known(queue: anytype, r: *Rewrite, op: g.Operand, fuel: u32) !?i128 {
             found = written.value;
         };
     }
-    return switch (found orelse return null) {
+    const value = found orelse return null;
+    if (first != (value == .checked)) return null;
+    return switch (value) {
+        inline .binary, .checked, .unchecked => |x| {
+            const lhs = try known(queue, r, x.lhs, fuel - 1) orelse return null;
+            const rhs = try known(queue, r, x.rhs, fuel - 1) orelse return null;
+            const t = try r.typeOf(x.lhs);
+            const bits = (code.Integer.of(queue.ts, t) catch return null).bits;
+            if (bits > 64) return null;
+            const amount: u7 = @intCast(@mod(rhs, bits));
+            return signed(queue, t, @bitCast(switch (x.op) {
+                .add => lhs + rhs,
+                .sub => lhs - rhs,
+                .mul => lhs *% rhs,
+                .bit_and => lhs & rhs,
+                .bit_or => lhs | rhs,
+                .bit_xor => lhs ^ rhs,
+                .shl => lhs << amount,
+                .shr => lhs >> amount,
+                else => return null,
+            }));
+        },
         .use => |from| try known(queue, r, from, fuel - 1),
         .cast => |x| if (x.kind != .int_to_int) null else try signed(queue, x.ty, @bitCast(try known(queue, r, x.value, fuel - 1) orelse return null)),
         else => null,

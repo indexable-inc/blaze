@@ -147,6 +147,18 @@ fn functions(a: A, w: *Io.Writer, roots: *const ledger.Roots, steps: usize) !voi
     }
 }
 
+/// The causes that the rows of `root` name, each once, as places in `causes`.
+fn causesOf(a: A, causes: *std.StringArrayHashMapUnmanaged(Cause), root: *const ledger.Root) ![]const usize {
+    var found: std.AutoArrayHashMapUnmanaged(usize, void) = .empty;
+    for (root.rows.bad.items) |row| {
+        const b = blame(row) orelse continue;
+        const slot = try causes.getOrPut(a, try std.fmt.allocPrint(a, "{t} {s}", .{ b.rung, b.reason }));
+        if (!slot.found_existing) slot.value_ptr.* = .{ .rung = b.rung, .mark = row.mark, .reason = b.reason, .example = row, .dir = home(row, root.dir), .system = root.system };
+        try found.put(a, slot.index, {});
+    }
+    return found.keys();
+}
+
 /// `lost_to` gets a line for each crate with a row that does not say why. Returns how many there are.
 pub fn print(a: A, w: *Io.Writer, lost_to: *Io.Writer, table: *const ledger.Table, steps: usize) !usize {
     // A crate that a partial score skipped was whole once. That is no news, so it stands in no count but its own.
@@ -156,14 +168,21 @@ pub fn print(a: A, w: *Io.Writer, lost_to: *Io.Writer, table: *const ledger.Tabl
     var skipped: usize = 0;
     for (table.getPtrConst(.corpus).values()) |*root| skipped += @intFromBool(root.age != 0);
     var causes: std.StringArrayHashMapUnmanaged(Cause) = .empty;
-    for (roots.values()) |*root| {
-        var seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
-        for (root.rows.bad.items) |row| {
-            const b = blame(row) orelse continue;
-            const slot = try causes.getOrPut(a, try std.fmt.allocPrint(a, "{t} {s}", .{ b.rung, b.reason }));
-            if (!slot.found_existing) slot.value_ptr.* = .{ .rung = b.rung, .mark = row.mark, .reason = b.reason, .example = row, .dir = home(row, root.dir), .system = root.system };
-            if (!(try seen.getOrPut(a, slot.index)).found_existing) slot.value_ptr.crates += 1;
+    // A crate has the causes of each crate that it waits for too.
+    var own: std.AutoHashMapUnmanaged(*const ledger.Root, []const usize) = .empty;
+    const open_of = try a.alloc([]const usize, roots.count());
+    for (roots.values(), open_of) |*root, *open| {
+        var all: std.AutoArrayHashMapUnmanaged(usize, void) = .empty;
+        for (try causesOf(a, &causes, root)) |i| try all.put(a, i, {});
+        var needed: ledger.Needed = .{ .table = table, .root = root };
+        while (needed.next()) |one| {
+            if (ledger.stops(root, one.root, .reject) == null) continue;
+            const slot = try own.getOrPut(a, one.root);
+            if (!slot.found_existing) slot.value_ptr.* = try causesOf(a, &causes, one.root);
+            for (slot.value_ptr.*) |i| try all.put(a, i, {});
         }
+        open.* = all.keys();
+        for (all.keys()) |i| causes.values()[i].crates += 1;
     }
     // A score that stopped at a rung says who is whole up to there.
     var last: Rung = .names;
@@ -175,12 +194,9 @@ pub fn print(a: A, w: *Io.Writer, lost_to: *Io.Writer, table: *const ledger.Tabl
     var silent: usize = 0;
     var apart: usize = 0;
     var lost: usize = 0;
-    for (roots.keys(), roots.values()) |name, *root| {
+    for (roots.keys(), roots.values(), open_of) |name, *root, stopped_by| {
         var open: Set = try .initEmpty(a, causes.count());
-        for (root.rows.bad.items) |row| {
-            const b = blame(row) orelse continue;
-            open.set(causes.getIndex(try std.fmt.allocPrint(a, "{t} {s}", .{ b.rung, b.reason })).?);
-        }
+        for (stopped_by) |i| open.set(i);
         for (root.rows.bad.items) |row| if (std.mem.eql(u8, row.reason, unexplained)) {
             lost += 1;
             try lost_to.print("{s}: {t}", .{ name, row.rung });
@@ -196,7 +212,7 @@ pub fn print(a: A, w: *Io.Writer, lost_to: *Io.Writer, table: *const ledger.Tabl
             apart += 1;
         } else {
             silent += 1;
-            try w.print("NO CAUSE {s}: not whole, and no row says why\n", .{name});
+            if (root.waits.get(last).len != 0) try w.print("NO CAUSE {s}: waits for {s}, of which no row says why\n", .{ name, root.waits.get(last) }) else try w.print("NO CAUSE {s}: not whole, and no row says why\n", .{name});
         }
     }
     try w.print("{d} of {d} crates are whole up to {t}. {d} causes stop {d}, {d} have no cause. A fix can show a hidden cause: counts are upper bounds.\n", .{ whole, roots.count(), last, causes.count(), crates.items.len, silent });

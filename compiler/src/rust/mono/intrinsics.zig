@@ -232,6 +232,8 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "simd_fsqrt", Rule{ .vector = .sqrt } },
     .{ "simd_fma", Rule{ .vector = .{ .fused = .exact } } },
     .{ "simd_relaxed_fma", Rule{ .vector = .{ .fused = .relaxed } } },
+    .{ "simd_funnel_shl", Rule{ .vector = .{ .funnel = .left } } },
+    .{ "simd_funnel_shr", Rule{ .vector = .{ .funnel = .right } } },
     .{ "simd_cast", Rule{ .vector = .cast } },
     .{ "simd_as", Rule{ .vector = .cast } },
     .{ "simd_shuffle", Rule{ .vector = .shuffle } },
@@ -276,7 +278,7 @@ const scalable = std.StaticStringMap(void).initComptime(.{ .{"sve_tuple_create2"
 pub fn find(q: anytype, d: Def) !?Rule {
     if (q.kind(d) == .fn_) if (q.parent(d)) |owner| if (q.kind(owner) == .foreign_mod and std.mem.eql(u8, q.text(q.types.get((try q.signature(d)).sig).sig.abi), "llvm-intrinsic"))
         return barriers.get(try @import("dispatch.zig").linkName(q, d)) orelse .vendor;
-    if (q.kind(d) != .fn_ or !@import("../items/data.zig").hasAttribute(q, d, "rustc_intrinsic")) return null;
+    if (q.kind(d) != .fn_ or !@import("../items/data.zig").hasAttribute(q, d, .rustc_intrinsic)) return null;
     if (rules.get(q.text(q.name(d)))) |rule| return rule;
     if (q.node(d) == .item_fn and q.node(d).item_fn.body != .none) return null;
     if (scalable.has(q.text(q.name(d)))) return error.GapScalableVector;
@@ -379,6 +381,8 @@ pub const Rewrite = struct {
     blocks: []g.BlockInfo,
     /// Of the instance, in the chain of calls that asked for it.
     depth: u32,
+    /// Whose body it is.
+    owner: ids.Def,
     started: bool = false,
     locals: std.ArrayList(g.LocalInfo) = .empty,
     statements: std.ArrayList(g.Statement) = .empty,
@@ -510,8 +514,9 @@ pub const Rewrite = struct {
             .fact => |kind| try r.fact(queue, kind, generics[0].term(), dest),
             .field_offset => try number(r.ts, dest, try r.fieldOffset(queue, generics[0].term(), args)),
             .value_fact => |kind| try r.fact(queue, if (kind == .size) .size else .alignment, generics[0].term(), dest),
-            // A constant has one value whatever the options of a crate, so there every check is on. The run tier has them off.
-            .check => try number(r.ts, .bool, if (queue.program == null) 0 else 1),
+            // A constant has one value whatever the options of a crate, so there every check is on. A program is built in the
+            // development profile, which checks overflow. Checks for undefined behavior stay off in it.
+            .check => |kind| try number(r.ts, .bool, @intFromBool(queue.program != null or kind == .overflow)),
             .three_way => blk: {
                 var sides: [2]g.Operand = undefined;
                 for (&sides, [_]g.BinaryOp{ .gt, .lt }) |*side, op| {

@@ -413,7 +413,7 @@ pub const Lane = struct {
     pub fn make(l: *Lane, key: T) anyerror!*const Record {
         const queue = &l.queue;
         const q = &l.worker;
-        _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        _ = l.scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
         if (l.arena.queryCapacity() > if (l.variant.common) |c| @min(c.room, most) else most) {
             _ = l.arena.reset(.free_all);
             try l.start();
@@ -564,10 +564,9 @@ const Writer = struct {
 
     fn address(w: *Writer, key: T) !void {
         const queue = w.queue;
-        if (queue.dispatch.vtables.methods.contains(key)) return;
         const instance = queue.ids.get(key) orelse return;
         if (instance.symbol != null) return;
-        const chosen = try declared(queue, key) or !queue.jobs.items[instance.id].plain();
+        const chosen = queue.dispatch.vtables.methods.contains(key) or try declared(queue, key) or !queue.jobs.items[instance.id].plain();
         const own = if (chosen) key else queue.jobs.items[instance.id].key;
         if ((try w.addresses.getOrPut(w.a, own)).found_existing) return;
         const at = try w.need(.{ .address = .{ .key = own, .demanded = chosen } });

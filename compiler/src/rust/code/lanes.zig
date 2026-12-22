@@ -36,6 +36,8 @@ pub const Op = union(enum) {
     sqrt,
     /// `exact` rounds once; the other may round the product too.
     fused: enum { exact, relaxed },
+    /// The high or the low half of two lanes that are shifted as one number.
+    funnel: enum { left, right },
     cast,
     shuffle,
     splat,
@@ -56,7 +58,7 @@ pub const Op = union(enum) {
             .bits => |b| b.arity(),
             .neg, .abs, .round, .sqrt, .cast, .splat, .bitmask => 1,
             .binary, .compare, .number, .extract => 2,
-            .shuffle, .insert, .select, .fused, .memory => 3,
+            .shuffle, .insert, .select, .fused, .funnel, .memory => 3,
             .fold => |f| if (f == .add_ordered or f == .mul_ordered) 2 else 1,
         };
     }

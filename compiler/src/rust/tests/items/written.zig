@@ -154,7 +154,6 @@ test "rust.items an output elides a lifetime that the inputs write, not one that
         "struct N;impl N{fn f(self:&Bx<&Self>)->&u8{loop{}}}",
         "struct N;impl N{fn f(self:P<'_,Self>)->&u8{loop{}}}",
         "async fn f(x:impl It<Item=&u8>)->&u8{loop{}}",
-        "fn f<T:It<Item=&u8>>(x:T){}",
         "impl<'a> W<'a>{fn f(x:Self)->&u8{loop{}}}",
         "fn f<'a>(x:&'a u8,y:&'static u8)->&u8{loop{}}",
         "fn f(y:A)->&u8{loop{}}",
@@ -166,6 +165,47 @@ test "rust.items an output elides a lifetime that the inputs write, not one that
         "fn f(x:&W)->&u8{loop{}}",
         "impl<'a> W<'a>{fn f(self:W<'a>)->&u8{loop{}}}",
     }) |case| try expectItems(.rust2021, defs ++ case, "E0106");
+}
+
+test "rust.items an async function and an impl may leave a lifetime out of a path in places" {
+    const defs = lang ++ "trait P<T:?Sized>{} struct R<'a>(&'a u8); struct S; #[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"future_trait\"] trait Fut{#[lang=\"future_output\"] type Output;} ";
+    // What rustc 1.102 says of each.
+    inline for (.{
+        "async fn f(x:R<'_>){}",     "async fn f(x:fn(R)){}",     "async fn f(x:&u8)->R{loop{}}", "async fn f(x:&dyn O(R)->()){}",
+        "async fn f(x:impl O(R)){}", "trait A{async fn f(x:R);}", "impl P<fn(R)> for S{}",        "impl P<dyn O(R)->()> for S{}",
+        "impl P<R<'_>> for R<'_>{}", "fn f(x:R){}",
+    }) |case| try expectItems(.rust2021, defs ++ case, null);
+}
+
+test "rust.items a lifetime left out where it must be named" {
+    const defs = lang ++ "trait P<T:?Sized>{} struct R<'a>(&'a u8); trait X{type X;} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A>{#[lang=\"fn_once_output\"] type Output;} ";
+    inline for (.{
+        .{ "trait A where u8:P<&u8>{}", "E0637" },
+        .{ "trait A{type X:P<&u8>;}", "E0637" },
+        .{ "struct S<T:P<&u8>>(T);", "E0637" },
+        .{ "struct S<T=&u8>(T);", "E0637" },
+        .{ "struct S<const N:&u8>;", "E0637" },
+        .{ "impl X for u8{type X=R<'_>;}", "E0637" },
+        .{ "fn f<T>() where &u8:P<T>{}", "E0637" },
+        .{ "fn f<T:'_>(){}", "E0637" },
+        .{ "fn f<T>() where T:P<dyn P<&u8>>{}", "E0637" },
+        .{ "fn f<T:X<X=&u8>>(){}", "E0637" },
+        .{ "struct Q<'a,'b>(&'a u8,&'b u8); fn f<'a>(x:Q<'a>){}", "E0107" },
+        .{ "fn f<'a>(x:R<'a,'a>){}", "E0107" },
+        .{ "struct Q<'a,T>(&'a T); fn f<'a>(x:Q<u8,'a>){}", "E0747" },
+        .{ "fn f<T>() where T:P<R>{}", "E0106" },
+        .{ "fn f<T>() where T:O()->&u8{}", "E0106" },
+        .{ "impl X for u8{type X=R;}", "E0106" },
+        .{ "trait A:P<&u8>{}", "E0106" },
+        .{ "struct S(R<'_>);", "E0106" },
+        .{ "async fn f(x:R){}", "E0726" },
+        .{ "async fn f(x:&R){}", "E0726" },
+        .{ "async fn f(x:&dyn L){} trait L<'a>{}", "E0726" },
+        .{ "async fn f(x:impl L){} trait L<'a>{}", "E0726" },
+        .{ "async fn f(x:A){} type A<'a>=R<'a>;", "E0726" },
+        .{ "impl P<R> for u8{}", "E0726" },
+        .{ "impl P<u8> for &R{}", "E0726" },
+    }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
 }
 
 test "rust.items an object is its trait where what it lists meets the bounds of the items" {
@@ -226,7 +266,7 @@ test "rust.items a _ in a body's type is a variable and in a declaration is refu
     }
     try expectItems(.rust2024, defs ++ "fn f(x:W<_>){}", "E0121");
     // A closure takes what its annotation leaves out from the body around it.
-    inline for (.{ "fn f(){let c=||->W<_>{W(1u8)};}", "fn f(){let c=|x:W<_>|->u8{x.0};}" }) |text| try expectItems(.rust2024, defs ++ text, null);
+    inline for (.{ "fn f(){let c=||->W<_>{W(1u8)};}", "fn f(){let c=|x:W<_>|->u8{x.0};}", "fn f(b:&u8){let c=|x:u8|->&u8{b};}", "fn f(b:&u8){let c=|x:&u8|->W<&u8>{W(b)};}" }) |text| try expectItems(.rust2024, defs ++ text, null);
 }
 
 test "rust.items a const fn belongs in an inherent impl, not in a trait or its impl" {

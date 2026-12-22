@@ -38,7 +38,7 @@ pub const Tools = struct {
     pub fn measure(a: A, io: Io, zig: S) ![32]u8 {
         var h = std.crypto.hash.Blake3.init(.{});
         cache.add(&h, &try cache.fileHash(io, Dir.cwd(), try join(a, &.{ zig, "zig" })));
-        cache.add(&h, &try cache.snapshot(a, io, try join(a, &.{ zig, "lib" }), .made, null));
+        cache.add(&h, &try cache.snapshot(a, io, try join(a, &.{ zig, "lib" }), .{ .made = &.{} }, null));
         return cache.finish(&h);
     }
 };
@@ -57,6 +57,8 @@ pub const Broker = struct {
     task: ?Io.Future(void) = null,
     failed: ?anyerror = null,
     why: S = "",
+    /// Commands of the C toolchain so far.
+    commands: usize = 0,
     /// What the last command that failed wrote. Read it after `finish`.
     said: S = "",
     /// What the script asked `rustc`, each once. Read it after `finish`.
@@ -172,6 +174,13 @@ pub const Broker = struct {
         if (std.mem.eql(u8, request.program, "pkg-config")) return b.library(a, name, request.args);
         const command = try native_tool.argv(a, .{ .host = b.host, .source = b.o.source, .out = b.o.out, .nowhere = try join(a, &.{ b.dir, "cache", "null" }) }, request, why);
         why.* = request.program;
+        // The output would be refused in the end, after all that is still to compile. The first command comes after the
+        // links of cxx-build. Each time the number doubles, one look more costs little.
+        b.commands += 1;
+        if (std.math.isPowerOfTwo(b.commands)) if (try cache.escape(a, b.io, b.o.out, try std.mem.concat(a, S, &.{ &.{b.o.source}, b.o.reads }))) |link| {
+            why.* = link;
+            return error.UnsupportedHostFile;
+        };
         const ran = try b.run(a, request.cwd, command);
         host.Runner.ended(ran.term) catch |err| {
             why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ request.program, try host.Limits.tool.met(a, ran.term) orelse ran.stderr });
@@ -362,6 +371,7 @@ test "rust.host a refused command or a limit fails the script by name" {
         .{ "limit", error.HostToolKilled, "cc" },
         .{ "junk", error.InvalidToolRequest, "x.json" },
         .{ "secret", error.ToolOutsideGrants, "Operation not permitted" },
+        .{ "escape", error.UnsupportedHostFile, "x.h leads to " },
     }) |case| {
         try testing.expectError(case[1], f.script(case[0]));
         errdefer std.debug.print("{s}: {s}\n", .{ case[0], f.runner.diagnostic });

@@ -89,6 +89,9 @@ test "rust.code coroutines of async closures borrow from the closure, or own wha
         .{ "async fn once(c:impl AsyncFnOnce(i32)->i32)->i32{c(3).await} fn f()->i32{let k=4; let c=async move|x:i32|{x+k+Tick(1).await}; run(once(c))}", 14 },
         .{ "async fn once(c:impl AsyncFnOnce(i32)->i32)->i32{c(3).await} fn f()->i32{let mut l=0; let p=&raw mut l; let a=Loud(p,1); let b=4; let c=async move|x:i32|{let r=&a; Tick(1).await; x+r.1+b}; run(c(1)); let n=run(once(c)); n*10+l}", 81 },
         .{ "fn call<R:Future<Output=i32>>(c:impl FnOnce(i32)->R)->i32{run(c(6))} fn f()->i32{let mut n=1; let c=async move|x:i32|{n=n+x; let k=||n*10; Tick(1).await+k()}; call(c)}", 77 },
+        // One is cloned or copied as what it captured is.
+        .{ "#[lang=\"clone\"] trait Clone{fn clone(&self)->Self;} struct N(i32); impl Clone for N{fn clone(&self)->N{N(self.0+1)}} fn f()->i32{let n=N(3); let c=async move|a:i32|{let r=&n; a+r.0+Tick(1).await}; let d=c.clone(); run(c(1))*100+run(d(1))}", 1112 },
+        .{ "fn f()->i32{let k=3; let c=async move||k; let d=c; run(c())*10+run(d())}", 33 },
     };
     var all: programs.Rows = .{};
     for (rows) |row| all.check(programs.expectProgramIn(.rust2024, calls, row[0], row[1]));

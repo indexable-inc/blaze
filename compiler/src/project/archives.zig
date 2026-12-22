@@ -169,8 +169,10 @@ test "project.archives a bare name is found in the libraries that a program load
         if (case[1]) |what| try t.expectEqualStrings(what, missing.?.name orelse missing.?.library) else try t.expectEqual(null, missing);
         try image.write(a, t.io, file, out.entry, "program");
         const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
-        // The loader agrees with the check.
-        try t.expectEqual(case[1] != null, got.term == .signal);
-        if (case[1] == null) try t.expectEqual(37, got.term.exited);
+        // The loader runs what the check accepts and never starts without a library. A name that no library of the
+        // program has it may still find: in one that another library loaded, which differs between versions of macOS.
+        if (case[1]) |what| {
+            if (what[0] == '/') try t.expect(got.term == .signal);
+        } else try t.expectEqual(37, got.term.exited);
     }
 }

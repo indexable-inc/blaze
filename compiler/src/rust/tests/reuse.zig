@@ -16,14 +16,16 @@ fn read(_: A, _: S) !S {
 
 const Run = struct {
     status: u8,
+    total: usize,
     /// Everything that a person would read, in order.
     report: S,
     past: reuse.Past,
     /// The bodies that were checked.
     bodies: S,
 
-    /// One lane, so that the order of the reports is no accident. `a` keeps the answer.
-    fn of(a: A, source: S, before: []align(16) const u8) !Run {
+    /// One lane, so that the order of the reports is no accident. `a` keeps the answer. Null keeps nothing for a next
+    /// check either: that one is the judge of the others.
+    fn of(a: A, source: S, before: ?[]align(16) const u8) !Run {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const mem = arena.allocator();
@@ -31,8 +33,8 @@ const Run = struct {
         var s: Session = try .init(mem, &.{});
         const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
         var db = try s.queries(1);
-        var past: reuse.Past = .{ .key = @splat(7), .bytes = before };
-        const found = try check.program(mem, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, &past);
+        var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{} };
+        const found = try check.program(mem, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, if (before == null) null else &past);
         var out: std.ArrayList(u8) = .empty;
         try out.print(a, "{d} of {d} right\n", .{ found.checked, found.bodies });
         for (found.faults) |f| {
@@ -40,17 +42,17 @@ const Run = struct {
             try out.print(a, "{t} {s} {s} {s} {any} {d}\n", .{ f.cause, f.reason, f.left, f.right, f.certain, if (at) |x| x.offset else 0 });
         }
         var bodies: std.ArrayList(u8) = .empty;
-        for (past.bodies) |d| if (c.row(d).parent != Def.none) try bodies.print(a, "{s}{s}", .{ if (bodies.items.len == 0) "" else " ", try path(mem, &db, d) });
+        for (past.bodies) |d| if (c.column(d, .parent) != Def.none) try bodies.print(a, "{s}{s}", .{ if (bodies.items.len == 0) "" else " ", try path(mem, &db, d) });
         if (past.left) |x| past.left = try a.dupe(u8, x);
         past.bodies = &.{};
-        return .{ .status = found.status(), .report = out.items, .past = past, .bodies = bodies.items };
+        return .{ .total = found.bodies, .status = found.status(), .report = out.items, .past = past, .bodies = bodies.items };
     }
     fn path(a: A, db: *Database, d: Def) A.Error!S {
         const c = db.crates[d.crate];
         const row = c.row(d);
         const own = if (row.name == .empty) @tagName(row.kind) else c.symbols.get(row.name);
         const up = row.parent;
-        return if (c.row(up).parent == Def.none) own else std.fmt.allocPrint(a, "{s}.{s}", .{ try path(a, db, up), own });
+        return if (c.column(up, .parent) == Def.none) own else std.fmt.allocPrint(a, "{s}.{s}", .{ try path(a, db, up), own });
     }
     /// What the next check starts from.
     fn left(r: *const Run, a: A, before: []align(16) const u8) ![]align(16) const u8 {
@@ -110,7 +112,7 @@ test "rust.reuse an edit checks the bodies that read what it changed" {
         errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
         try t.expectEqual(1, std.mem.count(u8, program, case[0]));
         const source = try std.mem.replaceOwned(u8, a, program, case[0], case[1]);
-        const whole: Run = try .of(a, source, &.{});
+        const whole: Run = try .of(a, source, null);
         const again: Run = try .of(a, source, before);
         try t.expectEqualStrings(whole.report, again.report);
         try t.expectEqualStrings(case[2], again.bodies);
@@ -118,6 +120,20 @@ test "rust.reuse an edit checks the bodies that read what it changed" {
         const back: Run = try .of(a, program, try again.left(a, before));
         try t.expectEqualStrings(first.report, back.report);
     }
+}
+
+// `recursion_limit` decides about every question of the crate, and no question says that it reads it.
+test "rust.reuse a crate with another recursion limit is checked from nothing" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const limited = "#![recursion_limit = \"50\"]\n" ++ program;
+    const before = try (try Run.of(a, program, &.{})).left(a, &.{});
+    const whole: Run = try .of(a, limited, &.{});
+    const again: Run = try .of(a, limited, before);
+    try t.expect(whole.bodies.len != 0);
+    try t.expectEqualStrings(whole.bodies, again.bodies);
 }
 
 // Of two impls that overlap, the later one is refused, and neither text nor either bucket says which that is.
@@ -130,10 +146,45 @@ test "rust.reuse the order of two impls is read" {
     const wide = "impl<T> A for W<T> {}\n";
     const all = "impl<T> A for T {}\n";
     const first: Run = try .of(a, start ++ wide ++ all, &.{});
-    const whole: Run = try .of(a, start ++ all ++ wide, &.{});
+    const whole: Run = try .of(a, start ++ all ++ wide, null);
     const again: Run = try .of(a, start ++ all ++ wide, try first.left(a, &.{}));
     try t.expect(std.mem.indexOf(u8, whole.report, "E0119") != null);
     try t.expectEqualStrings(whole.report, again.report);
+}
+
+// Which question meets a refused item first is chance, and a check that keeps its reads repeats the reason to all.
+// One lane checks all bodies, so each but the first takes the impl that ends a value from what the solver remembers.
+test "rust.reuse a body reads the impl that was selected for another one" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ends = "impl Drop for Full { fn drop(&mut self) {} }\n";
+    const all = program ++ "struct Full { a: i32 }\n" ++ ends ++ "fn one(x: Full) {}\nfn two(x: Full) {}\nfn three(x: Wide<Full>) {}\nfn four(x: Wide<Full>) {}\n";
+    const before = try (try Run.of(a, all, &.{})).left(a, &.{});
+    for ([_]S{ "", ends ++ ends, "impl Drop for Full { fn drop(&mut self) { let x = 1; } }\n" }) |now| {
+        const source = try std.mem.replaceOwned(u8, a, all, ends, now);
+        const whole: Run = try .of(a, source, null);
+        const again: Run = try .of(a, source, before);
+        try t.expectEqualStrings(whole.report, again.report);
+        if (now.len <= ends.len) try t.expect(std.mem.find(u8, again.bodies, "one two three four") != null);
+    }
+}
+
+test "rust.reuse a definition that uses a refused item says so once in every check" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const own = "struct Square { side: i32 }\nfn area(&self) -> i32 { self.side }\n";
+    for ([_]struct { S, usize }{ .{ prelude ++ own, 0 }, .{ prelude ++ own ++ "fn uses() -> i32 { area() }\nfn more() -> i32 { area() }\n", 2 } }) |case| {
+        const whole: Run = try .of(a, case[0], null);
+        errdefer std.debug.print("{s}", .{whole.report});
+        try t.expectEqual(case[1], std.mem.count(u8, whole.report, "cut "));
+        const first: Run = try .of(a, case[0], &.{});
+        try t.expectEqualStrings(whole.report, first.report);
+        try t.expectEqualStrings(whole.report, (try Run.of(a, case[0], try first.left(a, &.{}))).report);
+    }
 }
 
 /// Each piece in the forms that an edit can give it. An empty one removes it.
@@ -213,12 +264,15 @@ const State = struct {
     }
 };
 
-// `BLAZE_EDITS` and `BLAZE_SEED` make it longer or another one.
+// `BLAZE_SECONDS` and `BLAZE_SEED` make it longer or another one.
 test "rust.reuse after any edits the report is that of a check from nothing" {
     const t = std.testing;
+    // A time and not a count, so that a busy machine makes fewer edits and not a failure. `tools/fast.sh random` gives more.
     var env = try t.environ.createMap(t.allocator);
     defer env.deinit();
-    const edits = if (env.get("BLAZE_EDITS")) |n| try std.fmt.parseInt(usize, n, 10) else 60;
+    const given = env.get("BLAZE_SECONDS");
+    const budget = if (given) |n| try std.fmt.parseInt(u64, n, 10) else 4;
+    const start = std.Io.Clock.awake.now(t.io).nanoseconds;
     const seed = if (env.get("BLAZE_SEED")) |n| try std.fmt.parseInt(u64, n, 10) else 1;
     var prng: std.Random.DefaultPrng = .init(seed);
     const random = prng.random();
@@ -228,7 +282,8 @@ test "rust.reuse after any edits the report is that of a check from nothing" {
     var before: []align(16) const u8 = &.{};
     // By kind of edit: how many, those that had names and an old graph, their bodies, those checked again, answers compared.
     var sums: [std.enums.values(Edit).len][5]usize = @splat(@splat(0));
-    for (0..edits) |n| {
+    var n: usize = 0;
+    while (std.Io.Clock.awake.now(t.io).nanoseconds - start < budget * std.time.ns_per_s) : (n += 1) {
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -238,14 +293,14 @@ test "rust.reuse after any edits the report is that of a check from nothing" {
         const kind = state.edit(random);
         const source = try state.source(a);
         errdefer std.debug.print("edit {d} {t} of\n{s}\nto\n{s}\n", .{ n, kind, last.source(a) catch "", source });
-        const whole: Run = try .of(a, source, &.{});
+        const whole: Run = try .of(a, source, null);
         const again: Run = try .of(a, source, before);
         try t.expectEqualStrings(whole.report, again.report);
         const sum = &sums[@backingInt(kind)];
         sum[0] += 1;
         if (again.past.left) |new| {
             sum[1] += 1;
-            sum[2] += whole.past.counts.asked[2];
+            sum[2] += whole.total;
             sum[3] += again.past.counts.asked[2];
             sum[4] += again.past.counts.compared;
             _ = held.reset(.retain_capacity);
@@ -257,5 +312,5 @@ test "rust.reuse after any edits the report is that of a check from nothing" {
             state = last;
         }
     }
-    if (edits > 60) for (std.enums.values(Edit), sums) |kind, sum| std.debug.print("{t}: {d} edits, {d} with names; {d} bodies, {d} checked again, {d} answers compared\n", .{ kind, sum[0], sum[1], sum[2], sum[3], sum[4] });
+    if (given != null) for (std.enums.values(Edit), sums) |kind, sum| std.debug.print("{t}: {d} edits, {d} with names; {d} bodies, {d} checked again, {d} answers compared\n", .{ kind, sum[0], sum[1], sum[2], sum[3], sum[4] });
 }

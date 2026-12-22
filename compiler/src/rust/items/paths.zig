@@ -26,14 +26,16 @@ fn segmentArgs(q: anytype, d: Def, seg: Index) Index {
 
 /// The bounds of a type that is a trait object, or null for any other type.
 /// Before 2021 a path to a trait is one without `dyn`. The path's own token
-/// decides, so a macro keeps the edition of the crate that wrote it.
+/// decides, so a macro keeps the edition of the crate that wrote it, also for a path that it is given.
 pub fn object(q: anytype, d: Def, at: *const Index) ?[]const Index {
     const n = at.*;
     const src = q.source(d);
     const tr = &src.tree;
     if (tr.tag(n) == .ty_dyn) return tr.list(tr.as(.ty_dyn, n).bounds);
     if (tr.tag(n) != .ty_path) return null;
-    if (@backingInt(src.tokens.editionAt(@backingInt(tr.token(n)))) >= @backingInt(ids.Edition.rust2021)) return null;
+    const token = @backingInt(tr.token(n));
+    const bare = src.tokens.origin != .file and src.tokens.origin.at(token).wrap == .bare;
+    if (!bare and @backingInt(src.tokens.editionAt(token)) >= @backingInt(ids.Edition.rust2021)) return null;
     const p = tr.as(.ty_path, n).path;
     if (tr.as(.path, p).qself != .none) return null;
     const r = q.path(d, p) orelse return null;
@@ -104,6 +106,18 @@ pub fn args(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, pref
         },
         else => if (i > stop) return q.fail(d, "E0747"),
     };
+    // All lifetimes are written or none is. One in the wrong place is another fault.
+    var regions: usize = 0;
+    for (nodes) |n| regions += @intFromBool(tr.tag(n) == .lifetime);
+    const written = regions != 0;
+    if (regions != 0) {
+        for (supplied.len..g.count()) |i| {
+            if (g.at(@intCast(i)).sort != .region) continue;
+            if (regions == 0) return q.fail(d, "E0107");
+            regions -= 1;
+        }
+        if (regions != 0) return q.fail(d, "E0107");
+    }
     if (supplied.len == g.count()) return if (stop == 0) prefix else q.fail(d, "E0107");
     var local: [12]ty.Arg = undefined;
     const all = if (g.count() <= local.len) local[0..g.count()] else try q.a.alloc(ty.Arg, g.count());
@@ -114,9 +128,10 @@ pub fn args(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, pref
         const n = if (at < stop) nodes[at] else Index.none;
         const region = n != .none and tr.tag(n) == .lifetime;
         if (p.sort == .region and !region) {
+            if (written) return q.fail(d, "E0747");
             // Only a type's own name may leave them out: what a trait's item borrows from is not to be seen there.
             if (q.kind(target) == .assoc_type) return q.fail(d, "E0107");
-            all[i] = .of(.region, try lo.lifetime(q, d, c, .none));
+            all[i] = .of(.region, try lo.hidden(q, d, c));
             continue;
         }
         if (n == .none) {
@@ -313,7 +328,7 @@ const Search = struct {
             const segments = tr.list(tr.as(.path, b.path).segments);
             const a = if (segments.len == 0) .none else tr.as(.segment, segments[segments.len - 1]).args;
             const input = a != .none and tr.tag(a) == .paren_args;
-            var ctx: Context = .{ .binder = names, .regions = names.len, .input = input, .shut = input };
+            var ctx: Context = .{ .binder = names, .regions = names.len, .input = input, .shut = input, .named = true };
             try s.bound(q, d, &ctx, b.path, subject);
         }
     }
@@ -377,7 +392,7 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
             try s.visit(q, d, .{ .def = i.trait.?.def, .args = try @import("../types/witness.zig").wrap(q.types, i.trait.?.args, i.self, item) });
         } else {
             var header: u32 = @import("generics.zig").implSelfRegions(q, item);
-            var ctx: Context = .{ .impl_region = &header };
+            var ctx: Context = .{ .impl_region = &header, .shown = true };
             try s.bound(q, item, &ctx, q.node(item).item_impl.trait, subject);
         }
         return s.found orelse q.fail(d, "E0220");

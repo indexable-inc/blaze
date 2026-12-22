@@ -1,5 +1,5 @@
 //! zig build host-scripts && zig-out/bin/blaze-ladder --scripts DIR [--all] [--jobs=4] [--no-macros | --only-macros] [--top=25]
-//! --ready in place of --scripts only says whether that was done with the keys of this source.
+//! --ready in place of --scripts only says whether the store has what a score of those roots asks for.
 //! Runs, confined, the build scripts that the pinned sysroot and the first 300
 //! roots of DIR/top5000.tsv need (every root with --all). This compiler compiles
 //! a script that has no program yet, and refuses it by the causes if it cannot.
@@ -19,8 +19,9 @@ const session = @import("../rust/session.zig");
 const names = @import("names.zig");
 const ledger = @import("ledger.zig");
 const system = @import("system.zig");
-const Queue = @import("script_queue.zig").Queue;
-const Spent = @import("script_queue.zig").Spent;
+const queued = @import("script_queue.zig");
+const Queue = queued.Queue;
+const Spent = queued.Spent;
 const platform = @import("../accel/platform.zig");
 const host_program = @import("../project/host_program.zig");
 const pool = @import("../fast/work_pool.zig");
@@ -71,6 +72,29 @@ fn task(l: *Live, a: A, registry: *graph.Cache, t: Task) !Done {
     return .{ .spent = spent, .good = good, .ran = ran[0].items, .checking = ran[1].items, .refused = l.met.items, .compiled = l.compiled - before[0], .executions = l.cache.executions - before[1] };
 }
 
+/// Seconds of the clock for one compile. The longest of 5,000 crates took 255, on a Mac with other work, and ran macros
+/// that have limits of their own.
+const longest = 900;
+
+/// A thread cannot be stopped from outside, so the lane ends. The parent refuses the task by name and starts another.
+fn watch(l: *const Live) void {
+    while (true) {
+        Io.sleep(l.io, .fromSeconds(1), .awake) catch return;
+        if (overdue(l.since.load(.acquire), @intCast(platform.now()))) std.process.exit(queued.too_long);
+    }
+}
+
+fn overdue(since: u64, now: u64) bool {
+    return since != 0 and now -| since > longest * std.time.ns_per_s;
+}
+
+test "rust.session only a compile that takes too long ends its lane" {
+    const s = std.time.ns_per_s;
+    for ([_]struct { u64, u64, bool }{ .{ 0, longest * s * 2, false }, .{ s, longest * s, false }, .{ s, (longest + 2) * s, true }, .{ 2 * s, s, false } }) |case| {
+        try std.testing.expectEqual(case[2], overdue(case[0], case[1]));
+    }
+}
+
 /// One process of a run. It reads a `Setup` and then tasks, a line each, and answers each task with a line.
 pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -94,6 +118,7 @@ pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
     cache = try store.cached(keep, false);
     try live.open(keep, io, try .open(keep, store), null, &cache, &prober, by, &log.interface, setup.macros, lease.pool);
     defer cache.store.?.close(io);
+    (try std.Thread.spawn(.{}, watch, .{&live})).detach();
     try live.libraryScripts();
     var registry: ?graph.Cache = null;
     while (try in.interface.takeDelimiter('\n')) |line| {
@@ -111,14 +136,16 @@ pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
     return 0;
 }
 
-/// Whether a finished run of this source's keys covered the first `limit` roots. Exit 1 when it did not.
-pub fn finished(a: A, io: Io, home: S, limit: usize, w: *Io.Writer) !u8 {
-    const store = try host.images.Store.open(a, io, try path.join(a, &.{ home, "host" })) orelse {
+/// Whether the store has what the first `limit` roots ask for. Exit 1 when a score would not start.
+pub fn finished(a: A, io: Io, home: S, limit: usize, target: S, jobs: u32, w: *Io.Writer) !u8 {
+    var packages: std.ArrayList(names.Package) = .empty;
+    if (!try names.ranked(a, io, home, limit, &packages)) return error.ExpectedOneCorpus;
+    const found = try @import("outputs.zig").count(a, io, home, packages.items, target, jobs) orelse {
         try w.writeAll("no build script ran with the keys of this source\n");
         return 1;
     };
-    try w.print("{d} build scripts have outputs or are for checking only, for the first {d} of {d} crates\n", .{ store.count, store.roots, limit });
-    return @intFromBool(store.roots < limit);
+    try found.print(w);
+    return @intFromBool(!found.enough());
 }
 
 pub const Programs = enum { all, scripts, macros };

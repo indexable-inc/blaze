@@ -59,6 +59,9 @@ const Plan = struct {
     second: bool = false,
 };
 
+/// The status of a lane whose compile passed its limit.
+pub const too_long = 73;
+
 pub const Queue = struct {
     a: A,
     io: Io,
@@ -102,8 +105,8 @@ pub const Queue = struct {
                 return;
             };
             if (unit.target.kind != .build and !(macros and unit.target.kind == .proc_macro)) continue;
-            const given = try a.alloc([32]u8, unit.metadata_sources.len);
-            for (given, unit.metadata_sources) |*key, src| key.* = q.items.keys()[task[src.script].?];
+            const given = try a.alloc(host.modules.Before, unit.metadata_sources.len);
+            for (given, unit.metadata_sources) |*one, src| one.* = .{ .given = q.items.keys()[task[src.script].?], .package = host.modules.published(units[src.script].package) };
             const g = try q.items.getOrPut(q.a, if (unit.target.kind == .build) host.modules.run(ids[i], unit.run_env, given) else ids[i]);
             task[i] = @intCast(g.index);
             if (!g.found_existing) {
@@ -200,7 +203,8 @@ pub const Queue = struct {
             const term = try child.?.wait(q.io);
             child = null;
             const how = try std.fmt.allocPrint(a, "{any}", .{term});
-            try q.finish(i, .{ .good = false, .ran = &.{}, .checking = &.{}, .refused = &.{.{ .id = "", .script = item.name, .err = "CompilerDied", .detail = how }}, .compiled = 0, .executions = 0 });
+            const err: S = if (std.meta.eql(term, .{ .exited = too_long })) "CompileTimeExceeded" else "CompilerDied";
+            try q.finish(i, .{ .good = false, .ran = &.{}, .checking = &.{}, .refused = &.{.{ .id = "", .script = item.name, .err = err, .detail = how }}, .compiled = 0, .executions = 0 });
         }
     }
 
@@ -278,6 +282,8 @@ pub const Queue = struct {
         defer arena.deinit();
         const a = arena.allocator();
         if (try host.images.Store.open(a, q.io, store.home)) |b| if (b.count > store.count) {
+            // A finished run over as many roots knows better than a mark that counts what readers no longer take.
+            if (over and store.roots >= b.roots and std.mem.eql(u8, try b.makers(a), try store.makers(a))) return store.commit(a);
             // The library that runs macros is in no key of a program or an output, so the larger store takes a new one.
             if (std.mem.eql(u8, try b.makers(a), try store.makers(a))) {
                 if (std.mem.eql(u8, b.library orelse "", store.library orelse "")) return;

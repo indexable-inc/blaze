@@ -271,7 +271,11 @@ pub const Facts = struct {
         if (depth >= 64) return null;
         const ts = solver.ts;
         const mode: Behavior = switch (ts.get(v)) {
-            .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
+            .prim => |p| if (p == .str) blk: {
+                try f.unsized.put(solver.table.a, v, {});
+                break :blk .move;
+            } else .copy,
+            .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
             // The bound can come through a supertrait.
             .param => blk: {
                 if (solver.q.lang(.sized)) |sized| if ((try solver.require(sized, v)).status != .yes) try f.unsized.put(solver.table.a, v, {});
@@ -282,6 +286,11 @@ pub const Facts = struct {
             .dynamic => blk: {
                 try f.unsized.put(solver.table.a, v, {});
                 break :blk .drop;
+            },
+            .slice => |slice| blk: {
+                const elem = try f.classify(solver, slice.elem, depth + 1) orelse return null;
+                try f.unsized.put(solver.table.a, v, {});
+                break :blk if (elem == .drop) .drop else .move;
             },
             inline .pattern, .via => |p| try f.within(solver, v, p.ty, depth) orelse return null,
             .tuple => |tuple| blk: {
@@ -404,7 +413,7 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
     var d = owner;
     for (0..64) |_| {
         for (try q.predicates(d)) |pred| {
-            try preds.append(a, .of(.ty, try types.fold.eraseFree(ts, pred)));
+            try preds.append(a, .of(.ty, try @import("../../types/outlives.zig").eraseBound(ts, pred)));
             const k = ts.get(pred);
             if (k != .is_trait) continue;
             const bound = k.is_trait;
@@ -590,7 +599,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         .static => {
             const node = q.node(r.item.def);
             if (node != .item_static) return error.GapStaticOrigin;
-            const thread = @import("../../items/data.zig").hasAttribute(q, r.item.def, "thread_local");
+            const thread = @import("../../items/data.zig").hasAttribute(q, r.item.def, .thread_local);
             try facts.statics.put(a, r.item.def, .{ .mutability = if (node.item_static.flags.is_mut) .mut else .not, .thread = thread });
         },
         .const_, .assoc_const => try facts.constants.put(a, r.item.def, {}),

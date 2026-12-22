@@ -26,21 +26,18 @@ pub fn readVarRecursive(self: *SsaBuilder, var_id: VarId, blk: BlockId) Allocato
     const block = &self.blocks.items[blk];
     if (block.sealed and block.preds.items.len == 1) {
         const v = try self.readVar(var_id, block.preds.items[0]);
-        try self.current_def.put(self.allocator, .{ .block = blk, .var_id = var_id }, v);
+        try self.hold(var_id, blk, v);
         return v;
     }
-    const ty = self.var_types.get(var_id) orelse .u64;
-
-    const phi = try self.createPhiNode(blk, ty);
-    const key = SsaBuilder.VarKey{ .block = blk, .var_id = var_id };
+    const phi = try self.createPhiNode(blk, try self.typeOf(var_id));
     // Publish before recursive reads so loop backedges see the phi.
-    try self.current_def.put(self.allocator, key, phi);
+    try self.hold(var_id, blk, phi);
     if (!block.sealed) {
         try block.incomplete_phis.append(self.allocator, .{ .var_id = var_id, .phi = phi });
         return phi;
     }
     const value = try addPhiOperands(self, var_id, phi);
-    if (value != phi) self.current_def.getPtr(key).?.* = value;
+    if (value != phi) try self.hold(var_id, blk, value);
     return value;
 }
 
@@ -123,6 +120,21 @@ pub fn tryRemoveTrivialPhi(self: *SsaBuilder, phi: ValueId) Allocator.Error!Valu
         edge = next;
     }
     return self.resolve(same);
+}
+
+/// Makes every redirect name its last value, so that following a chain costs one step for each use.
+pub fn shorten(self: *SsaBuilder) void {
+    const to = self.redirect.items;
+    for (0..to.len) |i| {
+        if (to[i] == NONE) continue;
+        const last = self.resolve(@intCast(i));
+        var x: ValueId = @intCast(i);
+        while (x != last) {
+            const next = to[x];
+            to[x] = last;
+            x = next;
+        }
+    }
 }
 
 inline fn mapVal(map: []const ValueId, v: ValueId) ValueId {
