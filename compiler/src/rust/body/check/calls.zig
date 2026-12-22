@@ -58,16 +58,10 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
         const before = c.pending.items.len;
         var left: usize = 0;
         for (c.pending.items) |g| {
-            if (comptime @hasField(@TypeOf(c.*), "lambda")) {
-                if (try @import("closure.zig").prove(c, g.pred)) |ok| {
-                    if (!ok) return c.fault(g.at, if (c.ts.tag(g.pred) == .is_projection) .projection_mismatch else .unsatisfied_bound, g.pred, .err);
-                    continue;
-                }
-            }
-            const result = try proveGoal(c, &s, g.pred);
+            const result = try @import("closure.zig").prove(c, &s, g.pred) orelse try proveGoal(c, &s, g.pred);
             switch (result.status) {
                 .yes => {},
-                .no => return c.fault(g.at, if (c.ts.tag(g.pred) == .is_projection) .projection_mismatch else .unsatisfied_bound, g.pred, .err),
+                .no => return c.fault(g.at, if (c.ts.tag(g.pred) == .is_projection) .projection_mismatch else .unsatisfied_bound, g.pred, if (result.failed != null and result.failed.? != g.pred) result.failed.? else .err),
                 .overflow => return error.ObligationOverflow,
                 .ambiguous => {
                     c.pending.items[left] = g;
@@ -77,10 +71,34 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
         }
         c.pending.shrinkRetainingCapacity(left);
         if (left == before) {
+            if (try expand(c, &s)) continue;
             if (final) return c.fault(c.pending.items[0].at, .type_annotations_needed, c.pending.items[0].pred, .err);
             return;
         }
     }
+}
+
+// Nothing moves until a goal's only impl fixes the variables in its header.
+fn expand(c: anytype, s: anytype) !bool {
+    if (comptime !@hasField(@TypeOf(c.q.*), "db")) return false;
+    const stalled = try c.a.dupe(Goal, c.pending.items);
+    c.pending.clearRetainingCapacity();
+    var moved = false;
+    var goals: std.ArrayList(T) = .empty;
+    for (stalled) |g| {
+        goals.clearRetainingCapacity();
+        const found = try s.expand(g.pred, &goals) orelse {
+            try c.pending.append(c.a, g);
+            continue;
+        };
+        moved = true;
+        for (goals.items) |pred| try c.pending.append(c.a, .{ .at = g.at, .pred = try fold.eraseFree(c.ts, pred) });
+        const value = found.value orelse continue;
+        const actual = try deferProjections(c, g.at, try fold.eraseFree(c.ts, value));
+        const wanted = try deferProjections(c, g.at, found.expected);
+        if (!try eq(&c.table, actual, wanted)) return c.fault(g.at, .projection_mismatch, g.pred, .err);
+    }
+    return moved;
 }
 
 // The result variable of one projection can be constrained by another
@@ -183,30 +201,74 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
     const out = all[all.len - 1].term();
     if (all.len - 1 != @as(usize, args.len) + @as(usize, @intFromBool(receiver)))
         return c.fault(e, .argument_count, .err, .err);
-    // Seed argument expectations from the output, but leave an outer
-    // coercion site free to accept a non-identical result.
-    if (expected) |t| if (out.isLocal()) {
-        _ = try eq(&c.table, out, t);
-    };
     const inputs = all[@intFromBool(receiver) .. all.len - 1];
+    // The expected result only suggests argument types: the result itself
+    // can still coerce, as `Box::new(f)` does for `Box<dyn Fn()>`.
+    const hints = try c.a.alloc(T, inputs.len);
+    for (hints, inputs) |*hint, param| hint.* = param.term();
+    if (expected) |t| if (out.isLocal()) {
+        const snap = c.table.snapshot();
+        defer c.table.rollback(snap);
+        if (try eq(&c.table, out, t)) for (hints) |*hint| {
+            hint.* = try c.table.resolve(hint.*);
+        };
+    };
     const values = c.b.list(args);
     var has_closures = false;
-    for (values, inputs) |a, param| {
+    for (values, inputs, hints) |a, param, hint| {
         if (comptime @hasField(@TypeOf(c.b.*), "exprs")) {
             if (c.b.exprs[@backingInt(a)] == .closure) {
                 has_closures = true;
                 continue;
             }
         }
-        _ = try c.expr(a, c.table.shallow(param.term()));
+        try argument(c, a, param.term(), hint);
     }
     if (has_closures) {
         // Later arguments can determine the types of earlier closure parameters.
-        for (values, inputs) |a, param| if (c.b.exprs[@backingInt(a)] == .closure) {
-            _ = try c.expr(a, c.table.shallow(param.term()));
+        for (values, inputs, hints) |a, param, hint| if (c.b.exprs[@backingInt(a)] == .closure) {
+            try argument(c, a, param.term(), hint);
         };
     }
     return out;
+}
+
+fn argument(c: anytype, a: Expr, param: T, hint: T) !void {
+    if (comptime @hasDecl(@TypeOf(c.*), "hinted")) {
+        const formal = try c.table.resolve(param);
+        if (try c.table.resolve(hint) != formal) {
+            // No argument has an unsized type, so such a hint is not a target.
+            if (try unsized(c, hint)) {
+                _ = try @import("ops.zig").coerce(c, a, try c.hinted(a, c.table.shallow(hint)), formal);
+                return;
+            }
+            const value = try c.expr(a, c.table.shallow(hint));
+            if (!try eq(&c.table, formal, value)) return c.fault(a, .mismatched_types, value, formal);
+            return;
+        }
+    }
+    _ = try c.expr(a, c.table.shallow(param));
+}
+
+fn unsized(c: anytype, t: T) !bool {
+    var v = c.table.shallow(t);
+    for (0..64) |_| switch (c.ts.get(v)) {
+        .prim => |p| return p == .str,
+        .slice, .dynamic => return true,
+        .tuple => |x| {
+            const elems = c.ts.items(x.elems);
+            if (elems.len == 0) return false;
+            v = c.table.shallow(elems[elems.len - 1].term());
+        },
+        .adt => |x| {
+            const adt = try c.q.adt(x.def);
+            if (adt.kind != .struct_ or adt.variants[0].fields.len == 0) return false;
+            const fields = adt.variants[0].fields;
+            v = c.table.shallow(try fold.subst(c.ts, try c.q.typeOf(fields[fields.len - 1]), x.args));
+        },
+        else => return false,
+    };
+    return error.UnsizedTailDepth;
 }
 
 pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) anyerror!T {
@@ -232,13 +294,19 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
             return arguments(c, e, x.args, try fold.erase(c.ts, p.sig), false, expected);
         },
         .prim, .tuple, .array, .slice, .ptr => return c.fault(e, .not_callable, callee, .err),
-        .param, .adt, .alias, .dynamic => return callable(c, e, x, callee, expected),
+        .param, .adt, .alias, .dynamic => {
+            if (try callable(c, e, x, callee, expected)) |out| return out;
+            if (comptime !@hasField(@TypeOf(c.q.*), "db")) return error.CallableTrait;
+            var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
+            callee = c.table.shallow(try @import("operator.zig").deref(c, &s, callee) orelse return c.fault(e, .not_callable, callee, .err));
+            try c.adjust(x.callee, .{ .deref = .not }, callee);
+        },
         else => return error.CallableTrait,
     };
     return error.CallDerefDepth;
 }
 
-fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, expected: ?T) anyerror!T {
+fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, expected: ?T) anyerror!?T {
     const env = c.ts.items(try environment(c));
     const closure = @import("closure.zig");
     var best: ?ty.ClosureKind = null;
@@ -258,7 +326,12 @@ fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, exp
             parent = c.ts.get(entry.term()).is_trait.trait;
         }
     }
-    const kind = best orelse return error.CallableTrait;
+    if (best == null and inputs == null) if (try implemented(c, x.args.len, callee)) |found| {
+        best = found.kind;
+        inputs = found.inputs;
+        parent = found.parent;
+    };
+    const kind = best orelse return null;
     var method_id: Def = Def.none;
     for ((try c.q.trait(parent)).items) |member| {
         if (c.q.kind(member) != .assoc_fn) continue;
@@ -281,9 +354,32 @@ fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, exp
         try c.pending.append(c.a, .{ .pred = pred, .at = e });
         break :blk target;
     };
+    // An impl or a trait object can fix the inputs before any argument.
+    for (elems) |v| if (v.term().isLocal()) {
+        try solve(c, false);
+        break;
+    };
     const all = try solver.concat(c.ts, elems, &.{.of(.ty, out)});
     const sig = try c.ts.make(.{ .sig = .{ .tys = all, .flags = .{}, .abi = .empty } });
-    return arguments(c, e, x.args, sig, false, expected);
+    return try arguments(c, e, x.args, sig, false, expected);
+}
+
+const Overloaded = struct { kind: ty.ClosureKind, inputs: T, parent: Def };
+
+// Trait objects and impls, such as the ones for `Box<F>`.
+fn implemented(c: anytype, count: usize, callee: T) !?Overloaded {
+    if (comptime !@hasField(@TypeOf(c.q.*), "db")) return null;
+    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
+    const elems = try c.a.alloc(ty.Arg, count);
+    for (elems) |*v| v.* = .of(.ty, try c.table.fresh(.ty, .general));
+    const inputs = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(elems) } });
+    const args = try c.ts.list(&.{ .of(.ty, callee), .of(.ty, inputs) });
+    var seen: std.AutoHashMapUnmanaged(T, bool) = .empty;
+    inline for (.{ .@"fn", .fn_mut, .fn_once }, .{ ty.ClosureKind.fn_, .fn_mut, .fn_once }) |item, kind| {
+        if (c.q.lang(item)) |tr|
+            if (try s.mayApply(try s.traitGoal(tr, args), &seen)) return .{ .kind = kind, .inputs = inputs, .parent = tr };
+    }
+    return null;
 }
 
 const Method = @FieldType(hir.Node, "method");
@@ -447,7 +543,9 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
             return error.Reported;
         }
         const Iter = struct {
+            want: @import("../../types/match.zig").Shape = .{},
             remaining: ?Def,
+            pub fn learn(_: *Iter, _: @import("../../types/match.zig").Shape) void {}
             pub fn next(it: *@This()) ?Def {
                 defer it.remaining = null;
                 return it.remaining;

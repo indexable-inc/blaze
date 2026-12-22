@@ -4,7 +4,7 @@ const Ip = Io.net.IpAddress;
 const cwd = Io.Dir.cwd;
 const Bytes = []const u8;
 const A = std.mem.Allocator;
-const ws = @import("../sema/workspace/mod.zig");
+const os = @import("../store/os_fast.zig");
 const common = @import("../cli/common.zig");
 const eq = common.eq;
 pub fn isHttp(url: Bytes) bool {
@@ -64,7 +64,7 @@ const Peer = struct {
 };
 pub fn submit(init: std.process.Init, endpoint: Bytes, bytes: Bytes, header_len: usize, id: [32]u8, full: bool) !Stats {
     const io = init.io;
-    const path = ws.lookupEnv(init.minimal.environ, "SC_IXTP_KEY_FILE") orelse return error.MissingTransportKey;
+    const path = os.lookupEnv(init.minimal.environ, "SC_IXTP_KEY_FILE") orelse return error.MissingTransportKey;
     var raw: [33]u8 = undefined;
     defer std.crypto.secureZero(u8, &raw);
     const key = try cwd().readFile(io, path, &raw);

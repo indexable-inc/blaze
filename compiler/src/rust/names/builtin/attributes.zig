@@ -12,6 +12,7 @@ const Key = enum { derive, derive_const, @"test", bench, test_case, cfg_eval, cf
 const Pending = struct { item: Place, attr: Place, scope: ids.Def };
 pub const State = struct {
     recursion_limit: ?usize = null,
+    tools: std.StringHashMapUnmanaged(void) = .empty,
     unresolved: std.AutoHashMapUnmanaged(Place, Str) = .empty,
     foreign_attrs: std.AutoHashMapUnmanaged(Place, Place) = .empty,
     allocator: ?Place = null,

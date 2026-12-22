@@ -8,7 +8,7 @@ const cwd = Io.Dir.cwd;
 const S = []const u8;
 const A = std.mem.Allocator;
 const Env = std.process.Environ;
-const lookup = @import("../sema/workspace/mod.zig").lookupEnv;
+const lookup = os_fast.lookupEnv;
 const fmt = std.fmt.allocPrint;
 const path = std.fs.path;
 const windows = builtin.os.tag == .windows;
@@ -172,7 +172,7 @@ fn hint(a: A, io: Io, env: Env, version: S) !void {
 pub fn digest(bytes: S) [64]u8 {
     return std.fmt.bytesToHex(@import("../cas.zig").hashRaw(bytes), .lower);
 }
-// Like store/exec.zig, trust a local immutable file while its identity and
+// Trust a local immutable file while its identity and
 // change timestamp match. A copied or modified entry must pass a full hash.
 const Manifest = struct { version: S, blake3: S, target: S, installed_epoch_sec: u64, seal: S = "" };
 fn seal(hash: S, st: Io.File.Stat) [64]u8 {

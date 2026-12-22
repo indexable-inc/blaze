@@ -1,0 +1,9 @@
+pub const DARWIN_SYS_MMAP: u32 = 197;
+pub const DARWIN_SYS_MUNMAP: u32 = 73;
+pub const DARWIN_SYS_EXIT: u32 = 1;
+pub const PROT_RW: u64 = 3;
+pub const MAP_PRIVATE_ANON: u64 = 0x1002;
+pub const ALLOC_BUMP_END_OFF: u32 = 968;
+pub const DARWIN_SYS_READ = 3;
+pub const DARWIN_SYS_WRITE = 4;
+pub const DARWIN_SYS_CLOSE = 6;

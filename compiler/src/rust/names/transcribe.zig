@@ -5,7 +5,7 @@ const ids = @import("../ids.zig");
 const tt = @import("tt.zig");
 const matching = @import("match.zig");
 const token = @import("../syntax/tokens.zig");
-const lexer = @import("../../front/lexer.zig");
+const lexer = @import("../syntax/lexer.zig");
 const Tag = token.Tag;
 const Tokens = token.Tokens;
 const A = std.mem.Allocator;
@@ -28,7 +28,14 @@ pub fn run(a: A, template: View, start: u32, end: u32, input: View, captures: ma
     return marked(a, template, start, end, input, captures, .{ .context = context, .crate_keyword = context, .dollar_crate = context });
 }
 
-const Marks = struct { context: ids.Context, crate_keyword: ids.Context, dollar_crate: ids.Context };
+const Marks = struct {
+    context: ids.Context,
+    crate_keyword: ids.Context,
+    dollar_crate: ids.Context,
+    // Contexts are numbered per crate: the template's owner, then the caller.
+    // Null when both are the same crate.
+    foreign: ?struct { from: []const ids.Def, to: *std.ArrayList(ids.Def) } = null,
+};
 pub fn marked(a: A, template: View, start: u32, end: u32, input: View, captures: matching.Captures, marks: Marks) Error!Tokens {
     if (start > end or end >= template.tokens.tags.len) return error.InvalidTemplate;
     var state: State = .{ .a = a, .template = template, .input = input, .captures = captures, .marks = marks };
@@ -51,6 +58,7 @@ const State = struct {
     rows: std.MultiArrayList(Row) = .empty,
     indices: [128]u32 = undefined,
     lengths: [128]u32 = undefined,
+    last_bound: ids.Context = .root,
     // Even an expansion made entirely of ignore expressions must terminate cheaply.
     fuel: usize = 8 << 20,
 
@@ -69,9 +77,25 @@ const State = struct {
         return origin;
     }
 
+    // A template written by another macro holds that macro's `$crate`, already
+    // bound. It names the same crate however many expansions carry it.
+    fn bound(s: *State, context: ids.Context) Error!ids.Context {
+        const foreign = s.marks.foreign orelse return context;
+        const i = @backingInt(context) - 1;
+        if (i >= foreign.from.len) return error.InvalidTemplate;
+        const d = foreign.from[i];
+        if (s.last_bound != .root and foreign.to.items[@backingInt(s.last_bound) - 1] == d) return s.last_bound;
+        try foreign.to.append(s.a, d);
+        s.last_bound = @fromBackingInt(@as(u32, @intCast(foreign.to.items.len)));
+        return s.last_bound;
+    }
+
     fn literal(s: *State, i: u32) Error!void {
         var origin = s.mark(i);
-        if (s.template.tokens.tags[i] == .kw_crate) origin.context = s.marks.crate_keyword;
+        if (s.template.tokens.tags[i] == .kw_crate) {
+            const written = s.template.origin(i).context;
+            origin.context = if (written == .root) s.marks.crate_keyword else try s.bound(written);
+        }
         try s.append(s.template.tokens.tags[i], s.template.tokens.text[i], origin);
     }
 

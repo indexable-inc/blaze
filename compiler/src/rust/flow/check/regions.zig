@@ -108,12 +108,14 @@ const Source = struct {
     local: bool = false,
 };
 
-// A late-bound result with exactly one matching reference input can only
-// borrow through that argument. Early-bound regions require substitution.
-pub const Call = union(enum) { permanent, argument: g.Operand };
+// Early-bound regions require substitution. A shared late-bound result
+// keeps every matching input alive, even when the body selects just one.
+pub const Call = union(enum) { permanent, argument: g.Operand, shared: []const g.Operand };
 pub const Calls = std.AutoHashMapUnmanaged(usize, Call);
 pub fn callsFor(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !Calls {
     var calls: Calls = .empty;
+    var shared: std.ArrayList(g.Operand) = .empty;
+    defer shared.deinit(a);
     for (b.blocks, 0..) |block, i| {
         if (block.terminator != .call) continue;
         const c = block.terminator.call;
@@ -143,6 +145,7 @@ pub fn callsFor(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !Calls {
             continue;
         }
         if (ts.tag(ret.ref.region) != .re_bound) continue;
+        shared.clearRetainingCapacity();
         var source: ?g.Operand = null;
         for (terms[0..c.args.len], 0..) |term, j| {
             if (!ts.flags(term.term()).has_region) continue;
@@ -154,9 +157,18 @@ pub fn callsFor(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !Calls {
                 if (ts.tag(v.ref.region) != .re_bound and v.ref.region != T.re_static) break;
                 continue;
             }
-            if (source != null) break;
-            source = b.operands[c.args.start + j];
-        } else if (source) |op| try calls.put(a, i, .{ .argument = op });
+            if (source) |first| {
+                if (ret.ref.mutability == .mut) break;
+                if (shared.items.len == 0) try shared.append(a, first);
+                try shared.append(a, b.operands[c.args.start + j]);
+            } else source = b.operands[c.args.start + j];
+        } else if (source) |op| {
+            if (shared.items.len == 0) {
+                try calls.put(a, i, .{ .argument = op });
+            } else {
+                try calls.put(a, i, .{ .shared = try a.dupe(g.Operand, shared.items) });
+            }
+        }
     }
     return calls;
 }
@@ -275,6 +287,16 @@ const Flow = struct {
                     if (c.dest.path.len == 0) {
                         const src: Source = if (self.calls.get(@backingInt(id))) |call| switch (call) {
                             .permanent => .{},
+                            .shared => |ops| blk: {
+                                var joined: Source = .{ .unknown = self.nested };
+                                for (ops) |op| {
+                                    const v = self.source(.{ .use = op });
+                                    joined.short = joined.short or v.short;
+                                    joined.local = joined.local or v.local;
+                                    joined.unknown = joined.unknown or v.unknown;
+                                }
+                                break :blk joined;
+                            },
                             .argument => |op| if (self.nested) .{ .unknown = true } else self.source(.{ .use = op }),
                         } else .{ .unknown = true };
                         if (self.required[@backingInt(c.dest.local)] == self.target) {

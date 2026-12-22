@@ -5,7 +5,7 @@ const names = @import("names/crate.zig");
 const cfg = @import("names/cfg.zig");
 const graph = @import("package/mod.zig");
 const Unit = graph.Unit;
-const manifest = @import("../front/manifest.zig");
+const manifest = @import("package/manifest.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
 const Crate = names.Crate;
@@ -160,6 +160,11 @@ pub const Session = struct {
         pub fn prepareHost(p: *Plan, a: A, cache: *@import("host/mod.zig").Cache, compiler: [32]u8, images: []const ?@import("host/mod.zig").Image) !void {
             if (p.cursor != 0) return error.HostPlanAlreadyStarted;
             p.scripts = try cache.execute(a, compiler, p.units, p.needed, images);
+        }
+
+        pub fn missingOutput(p: *const Plan, index: usize) bool {
+            const script = p.units[index].build_script orelse return false;
+            return script >= p.scripts.len or p.scripts[script] == null;
         }
 
         pub fn next(p: *Plan, s: *Session, read: Read) !?*const Crate {

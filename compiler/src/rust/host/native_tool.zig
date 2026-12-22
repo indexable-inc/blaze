@@ -165,6 +165,28 @@ test "rust.host native tool plans C link, Linux C++ headers and host macro depen
         try std.testing.expectEqualStrings(r.depfile, args[8]);
         try std.testing.expectEqual(std.mem.startsWith(u8, c.program, "int main"), !std.mem.eql(u8, args[9], "-c"));
         for (args) |arg| try std.testing.expect(!std.mem.startsWith(u8, arg, "-fuse-ld="));
+        if (@import("builtin").os.tag == .macos) if (std.testing.environ.getPosix("BLAZE_HOST_FIXTURE")) |root| {
+            var actual = g;
+            actual.zig = std.testing.environ.getPosix("BLAZE_HOST_ZIG") orelse return error.MissingFixtureCompiler;
+            actual.sysroot = std.testing.environ.getPosix(if (c.language == .cpp) "BLAZE_HOST_LIBC" else "BLAZE_HOST_SDK") orelse return error.MissingFixtureSysroot;
+            const io = std.testing.io;
+            const dir = std.Io.Dir.cwd();
+            var request = r;
+            request.input = try std.fs.path.join(a, &.{ root, c.key });
+            request.output = try std.mem.concat(a, u8, &.{ request.input, ".bin" });
+            request.depfile = try std.mem.concat(a, u8, &.{ request.input, ".d" });
+            try dir.writeFile(io, .{ .sub_path = request.input, .data = c.program, .flags = .{ .exclusive = true } });
+            const run = try std.process.run(a, io, .{ .argv = try argv(a, actual, request) });
+            if (!run.term.success()) {
+                std.debug.print("native driver {s} {s}\n", .{ c.key, run.stderr });
+                return error.FixtureCompileFailed;
+            }
+            const output = try dir.readFileAlloc(io, request.output, a, .limited(8 << 20));
+            try std.testing.expect(std.mem.startsWith(u8, output, if (c.language == .cpp) "\x7fELF" else "\xcf\xfa\xed\xfe"));
+            const dependencies = try dir.readFileAlloc(io, request.depfile, a, .limited(4 << 20));
+            try std.testing.expect(std.mem.find(u8, dependencies, request.input) != null);
+            if (c.language == .cpp) try std.testing.expect(std.mem.find(u8, dependencies, "/vector") != null);
+        };
         try std.testing.expectError(error.NativeToolNotGranted, argv(a, null, r));
         r.flags = &.{"@options"};
         try std.testing.expectError(error.UnsupportedNativeFlag, argv(a, g, r));

@@ -26,6 +26,7 @@ pub const Enum = struct {
         if (adt.kind != .enum_ or adt.variants.len == 0 or adt.variants.len > std.math.maxInt(u32)) return error.GapEnum;
         var result: Enum = .{ .count = @intCast(adt.variants.len), .info = try cache.get(t) };
         for (adt.variants, 0..) |variant, i| {
+            if (variant.discriminant == .explicit) return error.GapExplicitDiscriminant;
             if (variant.fields.len == 0) continue;
             if (variant.fields.len != 1 or result.payload != null) return error.GapEnumPayload;
             result.payload = @intCast(i);
@@ -37,8 +38,9 @@ pub const Enum = struct {
         switch (result.info.tag) {
             .direct => |width| if (width > 8) return error.GapEnumTag,
             // The payload register doubles as the tag, so both must be the same bytes.
-            .niche => |n| if (n.encoding.offset != 0 or n.encoding.width != result.elem_width or result.offset() != 0) return error.GapEnumNiche,
-            .none => if (result.count != 1) return error.GapEnumTag,
+            .niche => |n| if (n.offset != 0 or n.width != result.elem_width or result.offset() != 0) return error.GapEnumNiche,
+            .single => if (result.count != 1) return error.GapEnumTag,
+            .none => return error.GapEnumTag,
         }
         return result;
     }
@@ -56,8 +58,8 @@ pub const Enum = struct {
     fn tagWidth(e: Enum) u8 {
         return switch (e.info.tag) {
             .direct => |w| w,
-            .niche => |n| n.encoding.width,
-            .none => 0,
+            .niche => |n| n.width,
+            .none, .single => 0,
         };
     }
     /// Where a register word lives in memory: the tag first, then the payload.
@@ -71,8 +73,8 @@ pub const Enum = struct {
         if (index >= e.count) return error.InvalidVariant;
         return switch (e.info.tag) {
             .direct => index,
-            .none => null,
-            .niche => |n| if (index == n.payload) null else n.encoding.first +% (index - @as(u32, @intFromBool(index > n.payload))),
+            .none, .single => null,
+            .niche => |n| if (index == n.payload) null else @truncate((n.value +% (index - n.first)) & layout.mask(n.width)),
         };
     }
     fn fields(e: Enum, ts: ty.Types, t: ty.Ty, body: *const g.Body, ag: @FieldType(g.Rvalue, "aggregate")) !?g.Operand {
@@ -133,17 +135,15 @@ pub fn discriminant(c: *C, p: g.Place) !V {
     const s = try c.slot(p);
     const e = try get(c.records, s.t);
     const b = c.b;
-    if (e.info.tag == .none) return b.constU64(0);
+    if (e.info.tag == .none or e.info.tag == .single) return b.constU64(0);
     const raw = if (s.projected()) try (places.Home{ .base = try s.address(c), .size = e.tagWidth() }).load(b) else try c.read(s.id);
     switch (e.info.tag) {
-        .none => unreachable,
+        .none, .single => unreachable,
         .direct => return raw,
         .niche => |n| {
-            const delta = try b.sub(raw, try b.constU64(n.encoding.first));
-            const payload = try b.constU64(n.payload);
-            const unit = try b.add(delta, try b.cmp(.cmp_ule, payload, delta));
-            const is_unit = try b.cmp(.cmp_ult, delta, try b.constU64(e.count - 1));
-            return b.select(.u64, is_unit, unit, payload);
+            const delta = try b.bitAnd(try b.sub(raw, try b.constU64(@truncate(n.value))), try b.constU64(@truncate(layout.mask(n.width))));
+            const other = try b.cmp(.cmp_ule, delta, try b.constU64(n.last - n.first));
+            return b.select(.u64, other, try b.add(delta, try b.constU64(n.first)), try b.constU64(n.payload));
         },
     }
 }
@@ -153,8 +153,8 @@ pub fn evalSet(frame: *eval.Frame, dest: eval.Slot, index: u32) !void {
     const bits = try e.encoded(index) orelse return;
     const width = switch (e.info.tag) {
         .direct => |w| w,
-        .niche => |n| n.encoding.width,
-        .none => return error.InvalidEnum,
+        .niche => |n| n.width,
+        .none, .single => return error.InvalidEnum,
     };
     try frame.mem.write(dest.address, width, width, bits);
 }
@@ -168,22 +168,20 @@ pub fn evalAggregate(frame: *eval.Frame, dest: eval.Slot, e: Enum, ag: @FieldTyp
 pub fn evalDiscriminant(frame: *eval.Frame, s: eval.Slot) !u128 {
     const e = try get(frame.table, s.t);
     switch (e.info.tag) {
-        .none => return 0,
+        .none, .single => return 0,
         .direct => |width| {
             const v = try frame.mem.read(s.address, width, width);
             if (v >= e.count) return error.InvalidDiscriminant;
             return v;
         },
         .niche => |n| {
-            const w = n.encoding.width;
-            const bits = frame.mem.read(s.address, w, w) catch |err| {
+            const bits = frame.mem.read(s.address, n.width, n.width) catch |err| {
                 // Only the payload can hold an address.
                 if (err != error.PointerAsInteger) return err;
                 return n.payload;
             };
-            const delta = @as(u64, @intCast(bits)) -% n.encoding.first;
-            if (delta >= e.count - 1) return n.payload;
-            return delta + @as(u64, @intFromBool(delta >= n.payload));
+            const delta = (bits -% n.value) & layout.mask(n.width);
+            return if (delta <= n.last - n.first) delta + n.first else n.payload;
         },
     }
 }

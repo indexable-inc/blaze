@@ -377,8 +377,7 @@ test "rust.code C small records enter through registers and stack" {
             try std.testing.expectEqual(code[sub + 3] + 16 + shadow, code[args + lea.len]);
             try std.testing.expectEqualSlices(u8, &.{ 0x49, 0x8b, 0x42, 8 * word }, code[args + lea.len + 1 ..][0..4]);
         };
-        const host = @import("builtin").cpu.arch;
-        inline for (if (host == .aarch64) [_]lower.calls.Target{ .apple_arm64, .aapcs64 } else [_]lower.calls.Target{ .sysv, .win64 }) |target| {
+        inline for (comptime native.callable) |target| {
             var module: ssa.Module = .{};
             const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .export_c = true, .target = target }));
             var code = try native.publishAbi(a, &module, target);

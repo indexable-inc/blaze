@@ -28,17 +28,18 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 |---|---|
 | `blaze know <path\|words>` | facts about an area |
 | `tools/land.sh "Title" body.md` | merge main in, gate, PR, merge |
-| `zig build ladder -- DIR --rung=R` (in `compiler/`) | score the new front end over real crates; clusters failures |
-| `export PATH=<checkout>/tools/bin:$PATH` | `zig` that runs at most two heavy builds on this Mac at a time (`HEAVY=n`); the rest wait |
+| `zig build ladder -- DIR --rung=R` (in `compiler/`) | score the front end over real crates and group failures |
+| `export PATH=<checkout>/tools/bin:$PATH` | `zig` that queues heavy builds machine-wide: two test builds (`HEAVY=n`) and one optimised build (`ladder`, `-Doptimize`) at a time |
 | `tools/round.sh OUT` | one scoring round over all merged branches: every stage, library + top 300 (`ALL=1`: 5,000), regressions, blockers with places |
-| `tools/worker.sh BRIEF.md SLOT [rounds]` | Codex worker, resumed until its brief is done or blocked |
+| `tools/zig-reach.sh [ROOT.zig..]` | Zig files no program or suite imports |
 | `tools/ci.sh [branch\|run\|job] [regex]` | CI state; clean log tail of each failed job, or lines matching regex |
 
 ## Map
 
 | path | is |
 |---|---|
-| `compiler/` | native compiler, Zig 0.17.1; new compiler work |
+| `compiler/` | native compiler, Zig 0.17.1 |
+| `compiler/src/rust/` | [front end](compiler/src/rust/README.md) for native check and ladder |
 | `crates/blaze-std` | `bstd`; parts in `crates/blaze-*` |
 | `crates/` rest | older Rust compiler + tools; still ships releases, runs repo scripts |
 | `library/` | vendored Rust std; edit → regenerate digest |
@@ -50,6 +51,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - Decide, act, say why. Best long-term design. Break our own APIs; move every caller in the same change.
 - Done = a real command uses it and the old path is deleted.
 - Bug → why did the design allow it? Fix there: type > lint/simulation > test > written rule.
+- Workers = the harness's own subagents (Agent tool, default model). Never launch another agent CLI from a shell.
 - Parallel = rounds. Workers only write: each owns its files, reads the failure lists, fixes causes, runs `zig build check` and one filtered test, commits. One coordinator merges every branch, runs `tools/round.sh OUT` (build once, score everything once), lands, hands `OUT` back. Workers never score everything, run the gate or the full suite: N workers doing that is N times the CPU for one answer.
 - Warm checkouts `/tmp/blaze-slot-1`..`8`: one worker each, own `.zig-cache`. Merge at least hourly; branches that agree alone still break each other's tests.
 - One fix per branch. Land: `tools/land.sh "Title" body.md` (merge main in, full gate, PR, admin squash). Never push `main`.
@@ -60,8 +62,8 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - Editing: `zig build check`; `zig build test -Dfilter=<topic>`. Full gate: `zig build gate` (tests, format, Linux and Windows checks in one parallel run); `land.sh` runs it, once.
 - Codegen or kernels: + `zig build test-bench`. OS, install, release: + ReleaseFast.
 - CI: every PR, macOS + Linux + Windows. Draft PR = how to test a system you lack. Diff failures against `main`.
-- Rust code: `blaze`, never `cargo`; `rustc` only as an oracle. Native `blaze check`: exit 0 = checked, exit 2 = some bodies skipped. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
-- Mac: ≤2 heavy builds; 0 on battery (use CI). Never wait idle on a build.
+- Rust code: `blaze`, never `cargo`; `rustc` only as an oracle. Native `blaze check`: exit 0 = checked, 1 = program errors, 2 = incomplete. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
+- Mac: ≤3 heavy builds, by the queue in `tools/bin/zig`; 0 on battery (use CI). Never wait idle on a build.
 
 ## Code
 
@@ -76,6 +78,16 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - Unfinished search never caches "no". Cache key includes every input.
 - Can lose data → simulate crashes and all orders.
 - File about two things → split.
+- Touching an area → delete its dead, duplicate and special-case code in the same change. Replacement lands = old one is gone.
+
+## Fast
+
+Target = what the hardware can do, not faster than last week. Applies to all code; method: [compiler skill](.agents/skills/compiler/SKILL.md#design-hot-code).
+- Order: better algorithm or math → less memory → layout → batching and prefetch → SIMD → more cores or GPU.
+- Hot working set fits L1. Dense columns and small ids, no per-node heap objects or pointer chasing.
+- Pipeline stages; no barrier where a dependency is per item.
+- Use the whole machine: NEON/AVX, SME, CRC and AES instructions, GPU in unified memory, OS fast paths. Choose by measurement, scalar path kept as the test oracle.
+- Every hot change reports instructions, cycles, peak memory and an unchanged answer count. No gain → do not land the complexity.
 
 ## Never
 

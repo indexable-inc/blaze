@@ -10,7 +10,7 @@ pub const State = input.State;
 pub const deferred = @import("builtin/derive.zig").deferred;
 pub const attributes = @import("builtin/derive.zig").attributes;
 pub const expression = input.expression;
-const lexer = @import("../../front/lexer.zig");
+const lexer = @import("../syntax/lexer.zig");
 const Tokens = @import("../syntax/tokens.zig").Tokens;
 const Tag = @import("../syntax/tokens.zig").Tag;
 const A = std.mem.Allocator;
@@ -19,16 +19,12 @@ const Bytes = std.ArrayList(u8);
 pub const Env = struct { key: []const u8, value: []const u8 };
 pub const Options = struct {
     cfg: cfg.Set = .{},
-    env: []const Env = &.{},
     file: ?[]const u8 = null,
     included: ?*input.Included = null,
     source: ?[]const u8 = null,
     offset: ?u32 = null,
     module: ?[]const u8 = null,
     read: ?@import("modules.zig").Read = null,
-    /// Absolute paths obtained from language items.
-    some_path: ?[]const u8 = null,
-    none_path: ?[]const u8 = null,
 };
 
 const Key = enum {
@@ -77,37 +73,16 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
             return string(a, v, start, try concat(a, v, start, end, bytes), bytes);
         },
         .stringify => return string(a, v, start, try stringify(a, v, start, end), false),
-        .env, .option_env => {
-            if (start >= last) return error.MissingVariable;
-            const var_name = try decode(a, v, start);
-            if (last - start != 1) {
-                if (key != .env or last - start != 3 or tags[start + 1] != .comma) return error.ExpectedLiteral;
-                _ = try decode(a, v, start + 2);
-            }
-            for (opts.env) |entry| {
-                if (!std.mem.eql(u8, entry.key, var_name)) continue;
-                if (key == .env) return string(a, v, start, entry.value, false);
-                const path = opts.some_path orelse return error.MissingLanguageItem;
-                const text = try quote(a, entry.value, false);
-                return generated(a, v, start, try std.fmt.allocPrint(a, "{s}({s})", .{ path, text }));
-            }
-            if (key == .env) return error.UndefinedEnvironmentVariable;
-            return generated(a, v, start, opts.none_path orelse return error.MissingLanguageItem);
-        },
+        .env, .option_env => return error.RequiresExpansionContext,
         .include, .include_bytes, .include_str => {
             if (last <= start or last - start != 1) return error.ExpectedLiteral;
             const path = try decode(a, v, start);
-            if (std.mem.findScalar(u8, path, 0) != null) return error.InvalidIncludePath;
-            const file = opts.file orelse return error.MissingLocation;
-            const read = opts.read orelse return error.MissingReader;
-            const abs = try @import("modules.zig").join(a, std.fs.path.dirname(file) orelse "", path);
-            const contents = try read(a, abs);
+            const included = try input.readInclude(a, opts.read orelse return error.MissingReader, opts.file orelse return error.MissingLocation, path, key == .include_bytes);
             if (key == .include) {
-                if (!std.unicode.utf8ValidateSlice(contents)) return error.InvalidUtf8;
-                if (opts.included) |dest| dest.* = .{ .file = abs, .source = contents };
-                return (try tt.lex(a, v.symbols, contents, v.tokens.editionAt(start))).tokens;
+                if (opts.included) |dest| dest.* = included;
+                return (try tt.lex(a, v.symbols, included.source, v.tokens.editionAt(start))).tokens;
             }
-            return string(a, v, start, contents, key == .include_bytes);
+            return string(a, v, start, included.source, key == .include_bytes);
         },
         .line, .column, .file, .module_path => {
             if (start != end) return error.UnexpectedArguments;
@@ -353,7 +328,6 @@ test "rust.builtin values, selected token origins and expansion context" {
     try symbols.init(a);
     defer symbols.deinit();
     const opts: Options = .{
-        .env = &.{.{ .key = "key", .value = "β" }},
         .source = "x\nβ ",
         .offset = 5,
         .module = "a::b",
@@ -369,7 +343,6 @@ test "rust.builtin values, selected token origins and expansion context" {
         .{ "concat", "\"abcd\", 0x10u8, true, 'β', -42,", "\"abcd16trueβ-42\"" },
         .{ "concat_bytes", "b\"ab\", b'c', [0x44, 255], [33; 2]", "b\"abcD\\xff!!\"" },
         .{ "stringify", "a::b(r#type, x)", "\"a::b(r#type, x)\"" },
-        .{ "env", "\"key\"", "\"β\"" },
         .{ "cfg_select", "any() => { disabled } _ => { enabled }", "enabled" },
         .{ "column", "", "3u32" },
         .{ "line", "", "2u32" },
@@ -394,7 +367,7 @@ test "rust.builtin values, selected token origins and expansion context" {
 const Crate = @import("crate.zig").Crate;
 const Place = @import("defs.zig").Place;
 
-fn lang(c: *const Crate, comptime word: []const u8) ?ids.Def {
+fn lang(c: *const Crate, word: []const u8) ?ids.Def {
     for (c.langItems()) |item| if (std.mem.eql(u8, c.text(item.name), word)) return item.def;
     return null;
 }
@@ -425,7 +398,7 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
     const loc = c.builtins.files.get(at.buffer) orelse input.Included{ .file = file.from.file, .source = c.data.items[@backingInt(at.buffer)].src };
     const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return @import("builtin/special.zig").expand(c, p, name, start, end);
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
-    var options: Options = .{ .cfg = c.options.cfg, .env = c.options.env, .file = loc.file, .source = loc.source, .offset = if (file.tokens.starts) |s| s[@backingInt(file.tree.token(at.node))] else null, .read = c.options.read };
+    var options: Options = .{ .cfg = c.options.cfg, .file = loc.file, .source = loc.source, .offset = if (file.tokens.starts) |s| s[@backingInt(file.tree.token(at.node))] else null, .read = c.options.read };
     if (key == .module_path) options.module = try moduleName(c, c.table.enclosingModule(c.scope(scope)));
     switch (key) {
         .line, .column => {
@@ -454,16 +427,24 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         return result;
     }
     if (key == .concat) return string(c.a, v, start, try input.join(c, scope, v, start, end, 0), false);
-    if (key == .option_env) {
-        const some = lang(h, "Some") orelse return error.MissingLanguageItem;
-        const none = lang(h, "None") orelse return error.MissingLanguageItem;
-        options.some_path = c.text(c.row(some).name);
-        options.none_path = c.text(c.row(none).name);
-        const result = try run(c.a, name, v, start, end, options);
-        const variant = if (result.tags.len == 2) none else some;
+    if (key == .env or key == .option_env) {
+        const resolved = try input.variable(c, scope, v, start, end, 0, key == .option_env);
+        if (key == .env) {
+            if (resolved.value) |value| return string(c.a, v, start, value, false);
+            const diagnostic = resolved.diagnostic orelse try std.fmt.allocPrint(c.a, "UndefinedEnvironmentVariable: {s}", .{resolved.key});
+            try c.fault(p, .gap, diagnostic);
+            return error.BuiltinReported;
+        }
+        const variant = lang(h, if (resolved.value == null) "None" else "Some") orelse return error.MissingLanguageItem;
+        const source = if (resolved.value) |value|
+            try std.fmt.allocPrint(c.a, "__variant({s})", .{try quote(c.a, value, false)})
+        else
+            "__variant::<&'static str>";
+        const result = try generated(c.a, v, start, source);
         const row = h.row(variant);
-        if (h.lookup(row.parent, .values, row.name)) |res| {
-            const child = res.def;
+        if (h.table.resolve(row.parent, .values, &.{row.name}, false)) |res| {
+            if (res.unresolved != 0 or res.res != .def) return error.MissingConstructor;
+            const child = res.res.def;
             if (h.row(child).kind != .constructor) return error.MissingConstructor;
             try c.direct.put(c.a, .{ .buffer = target, .token = 0 }, child);
             return result;

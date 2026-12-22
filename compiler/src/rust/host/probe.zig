@@ -16,6 +16,7 @@ const version = "rustc " ++ release ++ " (" ++ commit[0..9] ++ " " ++ date ++ ")
 
 pub const Context = struct {
     host: S,
+    sysroot: ?S = null,
     target: S,
     out_dir: S,
     read: @import("../names/modules.zig").Read,
@@ -112,7 +113,22 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
     return opts;
 }
 
+/// Every other request is answered without source or libraries.
+pub fn compiles(args: []const S) bool {
+    for (args) |arg| {
+        if (eql(arg, "--version") or eql(arg, "-V") or eql(arg, "-vV") or eql(arg, "-Vv") or std.mem.startsWith(u8, arg, "--print")) return false;
+    }
+    return true;
+}
+
 pub fn run(a: A, args: []const S, context: Context) !Result {
+    if ((args.len == 1 and eql(args[0], "--print=sysroot")) or
+        (args.len == 2 and eql(args[0], "--print") and eql(args[1], "sysroot")))
+    {
+        const root = context.sysroot orelse return error.UndeclaredProbeSysroot;
+        if (!std.fs.path.isAbsolute(root) or std.mem.findAny(u8, root, "\x00\r\n") != null) return error.InvalidProbeSysroot;
+        return .{ .stdout = try std.mem.concat(a, u8, &.{ root, "\n" }) };
+    }
     var show_version = false;
     var verbose = false;
     for (args) |arg| {
@@ -127,7 +143,7 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
         for (args) |arg| if (!eql(arg, "--version") and !eql(arg, "-V") and !eql(arg, "-v") and !eql(arg, "--verbose") and !eql(arg, "-vV") and !eql(arg, "-Vv")) return error.UnsupportedProbeArgument;
         if (!verbose) return .{ .stdout = version };
         if (context.host.len == 0) return error.MissingProbeHost;
-        return .{ .stdout = try std.fmt.allocPrint(a, version ++ "binary: rustc\ncommit-hash: " ++ commit ++ "\ncommit-date: " ++ date ++ "\nhost: {s}\nrelease: " ++ release ++ "\n", .{context.host}) };
+        return .{ .stdout = try std.fmt.allocPrint(a, version ++ "binary: rustc\ncommit-hash: " ++ commit ++ "\ncommit-date: " ++ date ++ "\nhost: {s}\nrelease: " ++ release ++ "\nLLVM version: 23.1.5\n", .{context.host}) };
     }
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -159,6 +175,9 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     try local.init(a);
     defer local.deinit();
     const types: ty.Types = .{ .global = db.types.global, .local = local };
+    const cache = try a.create(flow.Cache);
+    defer a.destroy(cache);
+    cache.* = .{};
     for (root.rows.items(.kind), 0..) |kind, i| {
         const d = try ids.Def.init(root.options.id, @intCast(i));
         try q.answer(d);
@@ -174,11 +193,11 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
             .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .use, .extern_crate, .macro => continue,
         };
         const h = try body.lower(mem, root, d, root.symbols);
-        const typed = try body.check(mem, types, &q, &h, opts.edition);
+        const typed = try body.checkCached(mem, types, &q, &h, opts.edition, cache);
         for (typed.faults) |fault| if (fault.code == .gap) return error.GapProbeBody;
         if (typed.faults.len != 0) return .{ .rejected = @tagName(typed.faults[0].code) };
         const erased = try @import("../types/mod.zig").fold.erase(types, output);
-        const checked = try flow.runWithItems(mem, types, &q, &h, &typed, erased, opts.edition, true);
+        const checked = try flow.runWithItems(mem, types, &q, cache, &h, &typed, erased, opts.edition, true);
         if (checked == .fault) return .{ .rejected = @tagName(checked.fault.code) };
     }
     if (q.faults.items.len != 0) return error.GapProbeItem;
@@ -199,6 +218,25 @@ test "rust.host compiler probe reports pinned identity and checks stdin through 
     };
     var ctx = Context{ .host = "host", .target = "target", .out_dir = "/out", .read = Input.valid };
     const a = t.allocator;
+    try t.expectError(error.UndeclaredProbeSysroot, run(a, &.{"--print=sysroot"}, ctx));
+    ctx.sysroot = if (@import("builtin").os.tag == .windows) "C:/sys" else "/sys";
+    for ([_][]const S{ &.{"--print=sysroot"}, &.{ "--print", "sysroot" } }) |query| {
+        const answer = (try run(a, query, ctx)).stdout;
+        defer a.free(answer);
+        try t.expectEqualStrings(ctx.sysroot.?, answer[0 .. answer.len - 1]);
+        try t.expectEqual('\n', answer[answer.len - 1]);
+    }
+    if (@import("builtin").os.tag == .macos) if (t.environ.getPosix("BLAZE_HOST_FIXTURE")) |root| {
+        const path = try std.fs.path.join(a, &.{ root, "version" });
+        defer a.free(path);
+        const expected = try std.Io.Dir.cwd().readFileAlloc(t.io, path, a, .limited(4096));
+        defer a.free(expected);
+        var native = ctx;
+        native.host = "aarch64-apple-darwin";
+        const actual = (try run(a, &.{ "--verbose", "--version" }, native)).stdout;
+        defer a.free(actual);
+        try t.expectEqualStrings(expected, actual);
+    };
     const verbose = (try run(a, &.{"-vV"}, ctx)).stdout;
     defer a.free(verbose);
     try t.expect(std.mem.find(u8, verbose, "host: host\n") != null);

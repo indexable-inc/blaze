@@ -6,7 +6,7 @@ const ids = @import("../ids.zig");
 const defs = @import("defs.zig");
 const cfg = @import("cfg.zig");
 const tt = @import("tt.zig");
-const lexer = @import("../../front/lexer.zig");
+const lexer = @import("../syntax/lexer.zig");
 const Crate = @import("crate.zig").Crate;
 const Place = defs.Place;
 const A = std.mem.Allocator;
@@ -189,7 +189,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         if (path.global == .no and attr.inner == .inner and segments.len == 2 and eq(name, "blaze") and eq(v.word(@backingInt(t.token(segments[1]))), "arbitrary_ints") and start == end) {
             out.arbitrary_ints = true;
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
-        } else if (isTool(name)) {
+        } else if (isTool(name) or c.builtins.attributes.tools.contains(name) or (path.global == .no and segments.len == 2 and eq(name, "blaze") and @import("../ext/effects/row.zig").mark(v.word(@backingInt(t.token(segments[1])))) != null)) {
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         } else if (c.proc(at) == null) {
             try unresolved(c, place, at, v.word(@backingInt(t.token(segments[segments.len - 1]))));
@@ -242,6 +242,21 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
                 return c.fault(at, .invalid_attribute, name);
             out.builtin = try c.symbols.intern(v.word(start + 1));
         }
+        return;
+    }
+    if (eq(name, "register_tool") and @backingInt(place.buffer) == 0 and t.tag(place.node) == .root) {
+        if (end <= start or tags[start] != .l_paren or v.mate[start] != end - 1) return c.fault(at, .invalid_attribute, name);
+        var i = start + 1;
+        while (i < end - 1) : (i += 2) {
+            if (!tt.ident(tags[i]) or (i + 1 < end - 1 and tags[i + 1] != .comma)) return c.fault(at, .invalid_attribute, name);
+            try c.builtins.attributes.tools.put(c.a, v.word(i), {});
+        }
+        return;
+    }
+    // The old spelling of macro_use on a module; it never took arguments.
+    if (eq(name, "macro_escape")) {
+        if (start != end) return c.fault(at, .invalid_attribute, name);
+        out.macro_use = true;
         return;
     }
     if (eq(name, "macro_use") or eq(name, "macro_export")) {
@@ -345,7 +360,6 @@ const Inert = enum {
     windows_subsystem,
     recursion_limit,
     type_length_limit,
-    register_tool,
     automatically_derived,
     fundamental,
     marker,
@@ -366,6 +380,8 @@ const Inert = enum {
     define_opaque,
     coroutine,
     pattern_complexity_limit,
+    move_size_limit,
+    no_link,
     debugger_visualizer,
     collapse_debuginfo,
 };
@@ -482,5 +498,32 @@ pub fn finish(c: *Crate, d: ids.Def) !void {
         slot.* = sym;
         const entries = if (lang) &c.langs else &c.diagnostics;
         try entries.append(c.a, .{ .name = sym, .def = d });
+    }
+}
+
+test "rust.builtin registered tools, macro_escape and unregistered paths" {
+    const fixture = struct {
+        fn read(_: A, source: Str) anyerror!Str {
+            return source;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    for ([_]struct { Str, []const Str }{
+        .{ "#![register_tool(prove, check)] #[prove::spec(x > 1)] fn f(){} #[check::off] struct S;", &.{} },
+        .{ "#![register_tool(prove)] #[check::off] fn f(){}", &.{"off"} },
+        .{ "#[macro_escape] mod m { macro_rules! make { () => { fn made(){} } } } make!();", &.{} },
+        .{ "mod m { #![macro_escape] macro_rules! make { () => { fn made(){} } } } make!();", &.{} },
+        .{ "#[macro_escape(make)] mod m {}", &.{"macro_escape"} },
+        .{ "#![register_tool = \"prove\"] fn f(){}", &.{"register_tool"} },
+    }) |case| {
+        const c = try @import("crate.zig").build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2021 });
+        try t.expectEqual(case[1].len, c.faults().len);
+        for (case[1], c.faults()) |want, fault| try t.expectEqualStrings(want, fault.text);
     }
 }

@@ -1,7 +1,7 @@
 //! Cargo.lock references omit the version when the name alone identifies a
 //! package. Resolve that shorthand once. The index may contain newer versions.
 const std = @import("std");
-const manifest = @import("../../front/manifest.zig");
+const manifest = @import("manifest.zig");
 const S = @import("model.zig").S;
 const A = std.mem.Allocator;
 
