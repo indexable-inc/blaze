@@ -6,6 +6,7 @@ const query = @import("../../items/query.zig");
 const infer = @import("../infer.zig");
 const fold = @import("../fold.zig");
 const relate = @import("../relate.zig");
+const match = @import("../match.zig");
 const eq = relate.eq;
 const bounds = @import("bounds.zig");
 const builtin = @import("builtin.zig");
@@ -420,6 +421,7 @@ pub fn Solver(comptime Q: type) type {
                 .param, .placeholder => s.q.db.index.blanketImpls(tr),
                 else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),
             } else s.q.implsOf(tr, query.SelfKey.of(s.ts, self));
+            it.want = .of(s.table, args);
             var best: ?Instance = null;
             var failure: ?Result = null;
             var uncertain = false;
@@ -428,6 +430,7 @@ pub fn Solver(comptime Q: type) type {
                 const header = imp.trait orelse return error.InherentInTraitIndex;
                 if (header.def != tr) continue;
                 if (constness != .not and header.constness != .const_) continue;
+                it.learn(.of(s.table, header.args));
                 const probe = s.table.snapshot();
                 defer s.table.rollback(probe);
                 const a = try s.apply(id, args, constness);
@@ -466,19 +469,26 @@ pub fn Solver(comptime Q: type) type {
             return yes;
         }
         fn apply(s: *Self, id: Def, args: Term, constness: ty.Constness) anyerror!Attempt {
-            const imp = try s.q.impl(id);
+            const pattern = (try s.q.impl(id)).trait.?.args;
             const gen = try s.q.generics(id);
-            var small: [16]Arg = undefined;
             const n = gen.count();
-            const fresh = if (n <= small.len) small[0..n] else try s.table.a.alloc(Arg, n);
-            defer if (n > small.len) s.table.a.free(fresh);
-            for (fresh, 0..) |*v, i| {
+            var small: [16]?Arg = undefined;
+            const bound = if (n <= small.len) small[0..n] else try s.table.a.alloc(?Arg, n);
+            defer if (n > small.len) s.table.a.free(bound);
+            @memset(bound, null);
+            const answer = match.header(s.table, pattern, args, bound);
+            if (answer == .no) return .{ .result = .{ .status = .no } };
+            if (answer == .unsure) @memset(bound, null);
+            var full: [16]Arg = undefined;
+            const all = if (n <= full.len) full[0..n] else try s.table.a.alloc(Arg, n);
+            defer if (n > full.len) s.table.a.free(all);
+            // A parameter that the header leaves open is settled by a condition.
+            for (all, bound, 0..) |*v, b, i| v.* = b orelse blk: {
                 const sort = gen.at(@intCast(i)).sort;
-                v.* = .of(sort, try s.table.fresh(sort, .general));
-            }
-            const vars = try s.ts.list(fresh);
-            const pattern = try fold.subst(s.ts, imp.trait.?.args, vars);
-            if (!try eq(s.table, pattern, args)) return .{ .result = .{ .status = .no } };
+                break :blk .of(sort, try s.table.fresh(sort, .general));
+            };
+            const vars = try s.ts.list(all);
+            if (answer == .unsure and !try eq(s.table, try fold.subst(s.ts, pattern, vars), args)) return .{ .result = .{ .status = .no } };
             return s.conditions(id, vars, constness);
         }
         fn conditions(s: *Self, id: Def, vars: Term, constness: ty.Constness) anyerror!Attempt {
