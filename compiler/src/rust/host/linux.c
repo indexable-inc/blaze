@@ -105,7 +105,7 @@ static void allow_path(int fd, const char *path, unsigned long long rights) {
         fail(path);
 }
 
-static void restrict_files(char **argv) {
+static void restrict_files(char **argv, int first) {
     // ABI 3 is the first to mediate O_TRUNC. No device ioctls are allowed
     // by seccomp, and all input mounts have MS_NODEV.
     const unsigned long long read_tree = LANDLOCK_ACCESS_FS_READ_FILE |
@@ -117,6 +117,7 @@ static void restrict_files(char **argv) {
     if (fd < 0) fail("landlock_create_ruleset");
     allow_path(fd, argv[1], LANDLOCK_ACCESS_FS_READ_FILE);
     allow_path(fd, argv[2], read_tree);
+    for (int i = 4; i < first; i++) allow_path(fd, argv[i], read_tree);
     allow_path(fd, argv[3], read_tree | LANDLOCK_ACCESS_FS_WRITE_FILE |
         LANDLOCK_ACCESS_FS_TRUNCATE | LANDLOCK_ACCESS_FS_REMOVE_DIR |
         LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_MAKE_DIR |
@@ -184,15 +185,18 @@ static int guest(int argc, char **argv) {
     grant(root, argv[2], 0, 0);
     grant(root, argv[3], 0, 1);
     grant(root, argv[1], 1, 0);
+    int first = 4;
+    while (first < argc && argv[first][0] == '/') grant(root, argv[first++], 0, 0);
     if (chroot(root) || chdir(argv[2])) fail(argv[2]);
     struct __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, 0};
     struct __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3] = {0};
     if (syscall(SYS_capset, &header, caps)) fail("capset");
     if (prctl(PR_SET_DUMPABLE, 0)) fail("prctl dumpable");
-    restrict_files(argv);
-    for (int i = 4; i < argc; ++i) {
+    restrict_files(argv, first);
+    for (int i = first; i < argc; ++i) {
         if (putenv(argv[i])) fail("putenv");
     }
+    if (setenv("CARGO_MANIFEST_DIR", argv[2], 1)) fail("CARGO_MANIFEST_DIR");
     if (setenv("OUT_DIR", argv[3], 1)) fail("OUT_DIR");
     restrict_calls();
     void *image = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);

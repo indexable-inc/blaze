@@ -5,10 +5,12 @@ export PATH="$(git rev-parse --show-toplevel)/tools/bin:$HOME/.local/zig:$PATH"
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 root=$(realpath "$root")
-mkdir "$root/src" "$root/out"
+mkdir "$root/src" "$root/out" "$root/dependency"
+printf bundled >"$root/dependency/data"
+printf '[package]\nname="caller"\n' >"$root/src/Cargo.toml"
 printf declared >"$root/src/input"
 zig cc -O2 src/rust/host/worker.c -o "$root/worker"
-rustc +nightly-2026-11-15 -Ccodegen-units=1 --crate-type cdylib src/rust/host/hostile.rs -o "$root/script.dylib"
+CARGO_MANIFEST_DIR="$root/dependency" rustc +nightly-2026-11-15 -Ccodegen-units=1 --crate-type cdylib src/rust/host/hostile.rs -o "$root/script.dylib"
 export BLAZE_HOST_FIXTURE=$root
 zig build check -j2
 BLAZE_TEST_JOBS=2 zig build test -j2 -Dfilter=rust.host

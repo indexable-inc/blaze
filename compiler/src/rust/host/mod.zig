@@ -48,6 +48,7 @@ pub const Runner = struct {
     io: std.Io,
     worker: S,
     diagnostic: S = "",
+    reads: []const S = &.{},
 
     /// Trusted caller supplies canonical, private roots and a fresh output directory.
     pub fn run(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env) !Output {
@@ -75,8 +76,17 @@ pub const Runner = struct {
             if (std.mem.eql(u8, path, out) or (std.mem.startsWith(u8, path, out) and std.fs.path.isSep(path[out.len]))) return error.OverlappingHostPaths;
         }
         if (std.mem.startsWith(u8, out, source) and std.fs.path.isSep(out[source.len])) return error.OverlappingHostPaths;
+        if (self.reads.len > 128) return error.TooManyDependencyGrants;
+        if (self.reads.len != 0 and builtin.os.tag == .windows) return error.UnsupportedWindowsDependencyGrant;
+        for (self.reads) |path| {
+            self.diagnostic = path;
+            if (path.len < 2 or !std.fs.path.isAbsolute(path) or std.mem.findScalar(u8, path, 0) != null) return error.InvalidDependencyGrant;
+            if (!std.mem.eql(u8, path, try std.Io.Dir.cwd().realPathFileAlloc(self.io, path, a))) return error.NonCanonicalHostPath;
+            if (std.mem.eql(u8, path, out) or (std.mem.startsWith(u8, path, out) and path[out.len] == '/') or (std.mem.startsWith(u8, out, path) and out[path.len] == '/')) return error.OverlappingHostPaths;
+            try args.append(a, path);
+        }
         for (env) |v| {
-            if (v.name.len == 0 or std.mem.findAny(u8, v.name, "=\x00") != null or std.mem.findScalar(u8, v.value, 0) != null) return error.InvalidScriptVariable;
+            if (v.name.len == 0 or v.name[0] == '/' or std.mem.findAny(u8, v.name, "=\x00") != null or std.mem.findScalar(u8, v.value, 0) != null) return error.InvalidScriptVariable;
             try args.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ v.name, v.value }));
         }
         var clean = std.process.Environ.Map.init(a);
@@ -123,7 +133,7 @@ test "rust.host supervised fixture" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var runner = Runner{ .io = t.io, .worker = try std.fs.path.join(a, &.{ root, "worker" }) };
+    var runner = Runner{ .reads = &.{try std.fs.path.join(a, &.{ root, "dependency" })}, .io = t.io, .worker = try std.fs.path.join(a, &.{ root, "worker" }) };
     const image = try std.fs.path.join(a, &.{ root, "script.dylib" });
     const src = try std.fs.path.join(a, &.{ root, "src" });
     const out = try std.fs.path.join(a, &.{ root, "out" });

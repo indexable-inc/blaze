@@ -94,6 +94,10 @@ pub const Cache = struct {
         }
         add(&h, image.source);
         add(&h, &try snapshot(a, io, image.source));
+        for (self.runner.reads) |path| {
+            add(&h, path);
+            add(&h, &try snapshot(a, io, path));
+        }
         add(&h, out);
         for (env) |v| {
             add(&h, v.name);
