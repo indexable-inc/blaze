@@ -1,0 +1,72 @@
+//! The effects a declaration allows: its `#[blaze::*]` attributes, its written row, or what its edition implies.
+const std = @import("std");
+const effect = @import("../effect.zig");
+const Def = @import("../ids.zig").Def;
+const Row = effect.Row;
+const Mark = effect.Mark;
+const Effect = effect.Effect;
+const data = @import("data.zig");
+
+pub fn attributes(q: anytype, d: Def) !std.EnumSet(Mark) {
+    var result: std.EnumSet(Mark) = .empty;
+    for (q.attrs(d)) |place| {
+        const tree = &q.src(d, place).tree;
+        if (tree.tag(place.node) != .attr) continue;
+        const attr = tree.as(.attr, place.node);
+        const segments = tree.list(tree.as(.path, attr.path).segments);
+        if (segments.len != 2) continue;
+        const words = q.src(d, place).tokens.text;
+        if (!std.mem.eql(u8, q.text(words[@backingInt(tree.token(segments[0]))]), "blaze")) continue;
+        const m = effect.mark(q.text(words[@backingInt(tree.token(segments[1]))])) orelse continue;
+
+        if (attr.args.start != attr.args.end) return error.GapEffectArguments;
+        result.insert(m);
+    }
+    return result;
+}
+
+pub fn declared(q: anytype, d: Def, foreign: bool) !Row {
+    var allowed: Row = effect.all;
+    var iter = (try attributes(q, d)).iterator();
+    while (iter.next()) |m| allowed &= effect.limit(m);
+    const node = q.node(d);
+    if (node == .item_fn) {
+        const range = node.item_fn.effects;
+        if (range.start != range.end) {
+            const v = q.db.crates[d.crate].view(q.row(d).place.buffer);
+            var row: Row = 0;
+            var i = @backingInt(range.start) + 2;
+            while (i < @backingInt(range.end) - 1) : (i += 2) {
+                const name = v.word(i);
+                const mask = inline for (std.meta.tags(Effect)) |e| {
+                    if (std.mem.eql(u8, name, effect.word(e))) break effect.bit(e);
+                } else return error.UnknownEffect;
+                if (row & mask != 0) return error.DuplicateEffect;
+                row |= mask;
+            }
+            allowed &= row;
+        } else allowed &= unwritten(q, d);
+    }
+    if (!foreign) {
+        var parent = q.parent(d);
+        while (parent) |p| : (parent = q.parent(p)) {
+            if ((try attributes(q, p)).contains(.sans_io)) allowed &= effect.limit(.sans_io);
+        }
+    }
+    return allowed;
+}
+
+/// Effects a function has when it writes no row. A panic is a surprise in the
+/// blaze edition, so only tests have it unasked.
+pub fn unwritten(q: anytype, d: Def) Row {
+    if (q.db.crates[d.crate].options.edition != .blaze or tested(q, d)) return effect.all;
+    return effect.all & ~effect.bit(.panic);
+}
+
+/// `#[test]`, or below `#[cfg(test)]`.
+fn tested(q: anytype, d: Def) bool {
+    if (data.hasAttribute(q, d, "test")) return true;
+    var at: ?Def = d;
+    while (at) |x| : (at = q.parent(x)) if (data.underTest(q, x)) return true;
+    return false;
+}

@@ -1,11 +1,12 @@
 const std = @import("std");
-const rust = @import("../../mod.zig");
+const code = @import("../../code/lower.zig");
+const g = @import("../../flow/graph.zig");
 const row = @import("../../effect.zig");
 const graph = @import("graph.zig");
 const Sink = struct {
     a: std.mem.Allocator,
-    ids: *const rust.code.calls.Instances,
-    intrinsics: *const rust.code.calls.intrinsics.Table,
+    ids: *const code.calls.Instances,
+    intrinsics: *const code.calls.intrinsics.Table,
     edges: std.ArrayList(u32) = .empty,
     jobs: u32,
     bits: row.Row = 0,
@@ -15,7 +16,7 @@ const Sink = struct {
     pub fn unknown(self: *Sink) void {
         self.bits = row.all;
     }
-    pub fn call(self: *Sink, op: rust.graph.Operand) !void {
+    pub fn call(self: *Sink, op: g.Operand) !void {
         if (op != .constant) return self.unknown();
         if (self.intrinsics.get(op.constant.ty)) |intrinsic| return switch (intrinsic) {
             .simple => |simple| switch (simple) {
@@ -50,7 +51,7 @@ pub fn check(queue: anytype) !void {
             allowed[i] = row.all;
         } else {
             names[i] = queue.q.text(queue.q.name(d));
-            allowed[i] = try row.declared(queue.q, d, job.external != null);
+            allowed[i] = try @import("../../items/effects.zig").declared(queue.q, d, job.external != null);
             if (queue.q.langOf(d)) |lang| {
                 inline for (.{ .panic, .panic_fmt, .panic_nounwind, .panic_bounds_check, .panic_misaligned_pointer_dereference, .panic_null_pointer_dereference, .panic_const_add_overflow, .panic_const_sub_overflow, .panic_const_mul_overflow, .panic_const_div_overflow, .panic_const_rem_overflow, .panic_const_neg_overflow, .panic_const_shr_overflow, .panic_const_shl_overflow, .panic_const_div_by_zero, .panic_const_rem_by_zero, .panic_cannot_unwind, .panic_in_cleanup, .panic_impl }) |item| {
                     if (lang == item) sink.seed(.panic);
@@ -84,7 +85,7 @@ pub fn check(queue: anytype) !void {
         queue.out.at = d;
         starts[i] = sink.edges.items.len;
         names[i] = queue.q.text(queue.q.name(d));
-        allowed[i] = try row.declared(queue.q, d, true);
+        allowed[i] = try @import("../../items/effects.zig").declared(queue.q, d, true);
         local[i] = allowed[i];
     }
     starts[n] = sink.edges.items.len;
@@ -102,8 +103,4 @@ pub fn check(queue: anytype) !void {
         queue.out.fault = msg.items;
         return error.EffectViolation;
     }
-}
-test {
-    _ = @import("../../tests/effects.zig");
-    _ = @import("../../tests/linear.zig");
 }

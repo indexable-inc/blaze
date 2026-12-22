@@ -60,7 +60,7 @@ fn flag(t: Table, key: S, default: bool) !bool {
 
 fn edition(t: Table) !?m.Edition {
     const value = t.get("edition") orelse return null;
-    return @import("../ext/types/edition.zig").manifest(value) orelse error.InvalidTargetEdition;
+    return @import("../edition.zig").manifest(value) orelse error.InvalidTargetEdition;
 }
 
 fn procMacro(t: Table) !bool {

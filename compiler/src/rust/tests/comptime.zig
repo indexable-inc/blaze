@@ -148,7 +148,7 @@ test "rust.ext_comptime loops over fields run natively" {
         defer arena.deinit();
         const a = arena.allocator();
         var out: mono.Product = .{};
-        mono.single(a, try source(a, case[1], case[2]), null, &out) catch |err| {
+        rust.compile.single(a, try source(a, case[1], case[2]), null, &out) catch |err| {
             failed += 1;
             std.debug.print("{s}\n  {s} {?s}\n", .{ case[2], @errorName(err), out.fault });
             if (failed == 1) if (@errorReturnTrace()) |t| std.debug.dumpErrorReturnTrace(t);
@@ -170,7 +170,7 @@ test "rust.ext_comptime refuses by name and names the field" {
         defer arena.deinit();
         const a = arena.allocator();
         var out: mono.Product = .{};
-        const got = if (mono.single(a, try source(a, case[1], case[2]), null, &out)) |_| "accepted" else |err| out.fault orelse @errorName(err);
+        const got = if (rust.compile.single(a, try source(a, case[1], case[2]), null, &out)) |_| "accepted" else |err| out.fault orelse @errorName(err);
         // A type can follow the code.
         const code = got[0 .. std.mem.indexOfScalar(u8, got, ' ') orelse got.len];
         if (std.mem.eql(u8, code, case[0]) and std.mem.eql(u8, out.member, case[3])) continue;
@@ -192,7 +192,7 @@ test "rust.ext_types a member loop cannot hide an impl that its scope replaces" 
         const a = arena.allocator();
         var out: mono.Product = .{};
         errdefer std.debug.print("{s}\n", .{case[1]});
-        const got = if (mono.singleEdition(a, try source(a, impls, case[1]), null, &out, .blaze)) |_| "accepted" else |err| out.fault orelse @errorName(err);
+        const got = if (@import("../compile.zig").singleEdition(a, try source(a, impls, case[1]), null, &out, .blaze)) |_| "accepted" else |err| out.fault orelse @errorName(err);
         try std.testing.expectEqualStrings(case[0], got[0 .. std.mem.indexOfScalar(u8, got, ' ') orelse got.len]);
     }
 }
