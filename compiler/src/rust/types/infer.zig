@@ -18,6 +18,7 @@ pub const Snapshot = struct { level: usize, vars: usize, changes: usize, univers
 pub const Table = struct {
     a: std.mem.Allocator,
     ts: ty.Types,
+    closures: std.AutoHashMapUnmanaged(@import("../ids.zig").Def, @import("../items/query.zig").Callable) = .empty,
     universe: u32 = 0,
     rows: std.MultiArrayList(Row) = .empty,
     log: std.ArrayList(Undo) = .empty,
@@ -28,9 +29,22 @@ pub const Table = struct {
     }
 
     pub fn deinit(self: *Table) void {
+        self.closures.deinit(self.a);
         self.rows.deinit(self.a);
         self.log.deinit(self.a);
         self.* = undefined;
+    }
+
+    pub fn recordClosure(self: *Table, cl: @import("../body/typed.zig").Closure) !void {
+        var short: [8]ty.Arg = undefined;
+        const args = if (cl.captures.len <= short.len) short[0..cl.captures.len] else try self.a.alloc(ty.Arg, cl.captures.len);
+        defer if (cl.captures.len > short.len) self.a.free(args);
+        for (args, cl.captures) |*arg, cap| arg.* = .of(.ty, cap.ty);
+        try self.closures.put(self.a, cl.def, .{
+            .kind = cl.kind,
+            .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = .not, .has_self = false },
+            .captures = try self.ts.list(args),
+        });
     }
 
     pub fn snapshot(self: *Table) Snapshot {

@@ -239,7 +239,7 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         },
         .tuple => |x| return try all(s, req, x.elems),
         inline .closure, .coroutine_closure => |c| {
-            const captures = (try s.q.callable(c.def)).captures;
+            const captures = (try s.closure(c.def)).captures;
             return try all(s, req, try fold.subst(s.ts, captures, c.args));
         },
         .coroutine => |c| {
@@ -271,7 +271,7 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
             break :blk try s.q.signature(f.def);
         },
         inline .closure, .coroutine_closure => |c| blk: {
-            const info = try s.q.callable(c.def);
+            const info = try s.closure(c.def);
             if (@backingInt(info.kind) > @backingInt(requested)) return check(false, goal);
             params = c.args;
             break :blk info.signature;
@@ -363,4 +363,11 @@ fn unsizeStruct(s: anytype, tr: Def, src: @FieldType(ty.Kind, "adt"), dst: @Fiel
         .constness = .not,
         .polarity = .positive,
     } }));
+}
+
+test "rust.types.solve closure captures determine structural bounds" {
+    const t = @import("std").testing;
+    const checkSource = @import("source_test.zig").check;
+    try t.expect(try checkSource("fn f(){need(|| 1u8)} #[lang=\"copy\"] trait C {} #[lang=\"sized\"] trait S {} fn need<F:C>(_:F){}") == null);
+    try t.expect(try checkSource("fn f(mut n:u8){need(|| n=2)} #[lang=\"copy\"] trait C {} #[lang=\"sized\"] trait S {} fn need<F:C>(_:F){}") == .unsatisfied_bound);
 }
