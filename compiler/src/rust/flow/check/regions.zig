@@ -73,7 +73,8 @@ pub const OwnedResults = struct {
         if (@backingInt(t) <= @backingInt(T.unit)) return;
         if ((try self.seen.getOrPut(a, t)).found_existing) return;
         const args = switch (ts.get(t)) {
-            .prim, .fn_ptr, .fn_def, .ptr => return,
+            .prim, .arbitrary_int, .fn_ptr, .fn_def, .ptr => return,
+            .pattern => |v| return self.require(a, ts, v.ty, depth + 1),
             .array => |arr| return self.require(a, ts, arr.elem, depth + 1),
             .tuple => |v| v.elems,
             .adt => |v| v.args,
@@ -116,7 +117,9 @@ pub fn callsFor(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !Calls {
     for (b.blocks, 0..) |block, i| {
         if (block.terminator != .call) continue;
         const c = block.terminator.call;
-        if (c.target == null or c.dest.path.len != 0 or ts.tag(b.locals[@backingInt(c.dest.local)].ty) != .ref or c.callee != .constant) continue;
+        if (c.target == null or c.dest.path.len != 0 or c.callee != .constant) continue;
+        const dest = ts.tag(b.locals[@backingInt(c.dest.local)].ty);
+        if (dest != .ref and dest != .param) continue;
         const callee = ts.get(c.callee.constant.ty);
         if (callee != .fn_def) continue;
         const def = callee.fn_def.def;
@@ -128,6 +131,12 @@ pub fn callsFor(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !Calls {
         const terms = ts.items(ts.get(sig.sig).sig.tys);
         if (terms.len != @as(usize, c.args.len) + 1) continue;
         const ret = ts.get(terms[c.args.len].term());
+        // The erased signature of a generic identity has no lifetime.
+        // Its instantiation can still carry the caller's loan.
+        if (ret == .param and c.args.len == 1 and terms[0].term() == terms[1].term()) {
+            try calls.put(a, i, .{ .argument = b.operands[c.args.start] });
+            continue;
+        }
         if (ret != .ref or ts.flags(ret.ref.ty).has_region) continue;
         if (ret.ref.region == T.re_static) {
             try calls.put(a, i, .permanent);
@@ -138,7 +147,14 @@ pub fn callsFor(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !Calls {
         for (terms[0..c.args.len], 0..) |term, j| {
             if (!ts.flags(term.term()).has_region) continue;
             const v = ts.get(term.term());
-            if (v != .ref or ts.flags(v.ref.ty).has_region or v.ref.region != ret.ref.region or source != null) break;
+            if (v != .ref or ts.flags(v.ref.ty).has_region) break;
+            // Independent late-bound inputs cannot shorten the chosen one.
+            // Early-bound inputs might have explicit outlives predicates.
+            if (v.ref.region != ret.ref.region) {
+                if (ts.tag(v.ref.region) != .re_bound and v.ref.region != T.re_static) break;
+                continue;
+            }
+            if (source != null) break;
             source = b.operands[c.args.start + j];
         } else if (source) |op| try calls.put(a, i, .{ .argument = op });
     }

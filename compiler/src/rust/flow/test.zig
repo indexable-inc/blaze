@@ -185,7 +185,9 @@ fn fixture(a: A, ts: ty.Types, case: Case, count: usize) !Body {
 fn types(a: A) !ty.Types {
     const global = try a.create(ty.Global);
     try global.init(a);
-    return .{ .global = global };
+    const local = try a.create(ty.Types.Local);
+    try local.init(a);
+    return .{ .global = global, .local = local };
 }
 
 test "rust.flow typed bodies agree with rustc diagnostics and results" {
@@ -258,23 +260,15 @@ test "rust.flow.speed straight line scaling" {
     }
 }
 
+const Input = struct {
+    threadlocal var source: []const u8 = "";
+    fn read(_: A, _: []const u8) anyerror![]const u8 {
+        return source;
+    }
+};
+
 test "rust.flow source through lowered graphs" {
-    const rust = @import("../mod.zig");
-    const Input = struct {
-        threadlocal var source: []const u8 = "";
-        fn read(_: A, _: []const u8) anyerror![]const u8 {
-            return source;
-        }
-    };
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const symbols = try a.create(rust.names.Symbols);
-    try symbols.init(a);
-    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
-    try ts.global.init(a);
-    try ts.local.?.init(a);
-    const cases = [_]struct { []const u8, u128 }{
+    try sources(true, [_]struct { []const u8, u128 }{
         .{ "fn f()->i32{let x=7;match x{0=>1,_=>x+3}}", 10 },
         .{ "fn f()->i32{match 5 {x if x<4=>0, x if x==5=>x+1, _=>2}}", 6 },
         .{ "fn f()->i32{match 7 {0..=2=>1, 3|7=>3, _=>2}}", 3 },
@@ -285,22 +279,7 @@ test "rust.flow source through lowered graphs" {
         .{ "fn f()->i32{if let 1=1 && true {9}else{3}}", 9 },
         .{ "fn f()->i32{let 1=2 else{return 7};3}", 7 },
         .{ "fn f()->i32{if false && true {1}else{5}}", 5 },
-    };
-    for (cases) |case| {
-        errdefer std.debug.print("source: {s}\n", .{case[0]});
-        Input.source = case[0];
-        const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
-        try t.expectEqual(0, names.faults().len);
-        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
-        var q = db.worker(a, 0);
-        try q.buildIndex();
-        const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
-        const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
-        try t.expectEqual(0, checked.faults.len);
-        const out = try flow.runWithItems(a, ts, &q, &h, &checked, .i32, .rust2024, true);
-        try t.expect(out == .body);
-        try t.expectEqual(case[1], try eval(a, ts, &out.body, &.{}));
-    }
+    });
 }
 
 test "rust.flow parameter cleanup shares suffix and unwinds in reverse order" {
@@ -327,23 +306,17 @@ test "rust.flow parameter cleanup shares suffix and unwinds in reverse order" {
     try t.expectEqual(1, @backingInt(b.blocks[@backingInt(normal.target)].terminator.drop.place.local));
 }
 
-test "rust.flow closure environment and captured loan lifetime" {
-    const rust = @import("../mod.zig");
-    const Input = struct {
-        threadlocal var source: []const u8 = "";
-        fn read(_: A, _: []const u8) anyerror![]const u8 {
-            return source;
-        }
-    };
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const symbols = try a.create(rust.names.Symbols);
-    try symbols.init(a);
-    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
-    try ts.global.init(a);
-    try ts.local.?.init(a);
-    const cases = [_]struct { []const u8, u16 }{
+test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(b:bool){loop{let x=R(1); if b {take(x); continue;} look(&x); break;}} struct R(i32); fn take(_:R){} fn look(_:&R){}", 0 },
+        .{ "fn f(b:bool){loop{let x=R(1); if b {match b {true=>take(x),false=>{}} continue;} look(&x); break;}} struct R(i32); fn take(_:R){} fn look(_:&R){}", 0 },
+        .{ "impl<'a:'static> V<'a>{fn visit(x:&'a str)->R{let root:&'static str=x; R{root}}} struct V<'a>(&'a str); struct R{root:&'static str}", 0 },
+        .{ "impl<'a> V<'a>{fn visit(x:&'a str)->R{let root:&'static str=x; R{root}}} struct V<'a>(&'a str); struct R{root:&'static str}", 1 },
+        .{ "fn f(x:&mut &mut i32)->i32 {**x=3; **x}", 0 },
+        .{ "fn f(x:&mut &i32)->i32 {**x=3; **x}", 594 },
+        .{ "fn f(x:&&mut i32)->i32 {**x=3; **x}", 594 },
+        .{ "fn f(x:&mut &mut i32)->i32 {let y=&**x; **x=3; *y}", 506 },
+        .{ "fn f(x:&&i32)->i32 {let y=&1i32; **x+*y}", 0 },
         .{ "fn f(x:&mut i32)->i32 {let y=&*x; let z=&*y; *z}", 0 },
         .{ "fn f(x:&mut i32)->i32 {let y=&*x; *x=3; *y}", 506 },
         .{ "fn f(x:&mut i32)->i32 {let y=&mut *x; *y=3; *x}", 0 },
@@ -373,16 +346,33 @@ test "rust.flow closure environment and captured loan lifetime" {
         .{ "fn f(mut x:i32,y:i32,b:bool)->i32 {let r=if b{&x}else{&y}; x=3; *r}", 506 },
         .{ "fn f(mut x:i32,y:i32,b:bool)->i32 {let r=if b{&x}else{x=3; &y}; *r}", 0 },
         .{ "fn f(mut x:i32,y:i32)->i32 {let mut r=&x; let n=*r; r=&y; x=3; *r+n}", 0 },
+        .{ "fn f(x:i32,mut y:i32)->i32 {let z=first(&x,&y); y=2; *z+y} fn first<'a>(a:&'a i32,b:&i32)->&'a i32{a}", 0 },
+        .{ "fn f(mut x:i32,y:i32)->i32 {let z=first(&x,&y); x=2; *z} fn first<'a>(a:&'a i32,b:&i32)->&'a i32{a}", 506 },
         .{ "fn f(x:&i32)->&i32 {keep(x)} fn keep(x:&i32)->&i32{x}", 0 },
         .{ "fn f(mut x:i32)->i32 {let y=keep(&x); x=3; *y} fn keep(x:&i32)->&i32{x}", 506 },
         .{ "fn f(x:i32)->&'static i32 {keep(&x)} fn keep(x:&i32)->&i32{x}", 515 },
         .{ "fn f(mut x:i32)->i32 {let p=pair(&x); x=1; p.0+x} fn pair(x:&i32)->(i32,i32){(*x,1)}", 0 },
         .{ "fn f(x:&i32)->i32 {x+2i32}", 0 },
+        .{ "fn f(x:&[i32])->i32 {match x { [a,..,b]=>*a+*b, [a]=>*a, []=>0 }}", 0 },
+        .{ "fn f<T:Q>(x:T::V)->T::V {x} trait Q{type V;}", 0 },
+        .{ "fn f(x:R)->R {x} type U=i32; struct R(U);", 0 },
+        .{ "fn f<T,const N:usize>(x:[T;N])->[T;N] {x}", 0 },
+        .{ "fn f<T>(x:R<T>)->R<T> {x} struct R<T>(T);", 0 },
+        .{ "fn f<T>(x:T)->T {x}", 0 },
+        .{ "fn f<T>(x:T)->T {pass(x)} fn pass<U>(u:U)->U{u}", 0 },
+        .{ "fn f(x:&i32)->&i32 {pass(x)} fn pass<U>(u:U)->U{u}", 0 },
+        .{ "fn f(x:i32)->&'static i32 {pass(&x)} fn pass<U>(u:U)->U{u}", 515 },
+        .{ "fn f(mut x:i32)->i32 {let y=pass(&x); x=1; *y} fn pass<U>(u:U)->U{u}", 506 },
+        .{ "fn f<T>(x:T)->(T,T) {(x,x)}", 382 },
         .{ "fn f(x:bool)->R {R{b:x,a:1}} struct R{a:i32,b:bool}", 0 },
         .{ "fn f(x:bool)->E {if x {E::A(3)} else {E::B}} enum E{A(i32),B}", 0 },
         .{ "fn f(x:bool)->impl M {x} trait M {} impl M for bool {}", 0 },
         .{ "fn f(x:bool)->(impl M,u8) {(x,0)} trait M {} impl M for bool {}", 0 },
+        .{ "fn f(R{b,..}:&R)->i32 {*b} struct R{a:bool,b:i32}", 0 },
+        .{ "fn f(x:R)->i32 {let R(_,b)=x; b} struct R(bool,i32);", 0 },
         .{ "fn f(x:&R)->i32 {match x {R{b:y,..}=>*y}} struct R{a:bool,b:i32}", 0 },
+        .{ "fn f(x:E)->i32{match x {E::A(a,b)=>a.0+b.0,E::B=>0}} enum E{A(R,R),B} struct R(i32);", 0 },
+        .{ "fn f(x:E)->E{match x {E::A(a,_)=>x,E::B=>x}} enum E{A(R,R),B} struct R(i32);", 382 },
         .{ "fn f(x:&E)->i32 {match x {E::A(y)=>*y, E::B=>0}} enum E {A(i32),B}", 0 },
         .{ "fn f(x:&i32)->i32 {*x=3; *x}", 594 },
         .{ "fn f(x:i32)->i32 {let _n=2.5f32; x}", 0 },
@@ -391,16 +381,30 @@ test "rust.flow closure environment and captured loan lifetime" {
         .{ "fn f(mut x:i32)->i32 {let mut inc=|| {x+=1;}; inc(); x}", 0 },
         .{ "fn f(mut x:i32)->i32 {let get=|| x; x=2; get()}", 506 },
         .{ "fn f(mut x:i32)->i32 {let get=move || x; x=2; get()}", 0 },
-    };
+    });
+}
+
+fn sources(comptime execute: bool, cases: anytype) !void {
+    const rust = @import("../mod.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(rust.names.Symbols);
+    try symbols.init(a);
+    const ts = try types(a);
     for (cases) |case| {
         errdefer std.debug.print("source: {s}\n", .{case[0]});
-        Input.source = try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}}" });
+        Input.source = if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}}" });
         const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
         try t.expectEqual(0, names.faults().len);
         var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
         var q = db.worker(a, 0);
         try q.buildIndex();
-        const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
+        const item = names.children(names.table.root)[0];
+        const owner = if (q.kind(item) == .impl) for (names.children(item)) |child| {
+            if (q.kind(child) == .assoc_fn) break child;
+        } else return error.MissingMethod else item;
+        const h = try rust.body.lower(a, &names, owner, symbols);
         const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
         try t.expectEqual(0, checked.faults.len);
         var children: std.ArrayList(rust.graph.Body) = .empty;
@@ -408,11 +412,12 @@ test "rust.flow closure environment and captured loan lifetime" {
         const terms = ts.items(ts.get(sig.sig).sig.tys);
         const output = try rust.types.fold.erase(ts, terms[terms.len - 1].term());
         const out = try flow.family(a, ts, &q, &h, &checked, output, .rust2024, true, &children);
-        if (case[1] != 0) {
+        if (!execute and case[1] != 0) {
             try t.expect(out == .fault);
             try t.expectEqual(case[1], @backingInt(out.fault.code));
         } else {
             try t.expect(out == .body);
+            if (execute) try t.expectEqual(case[1], try eval(a, ts, &out.body, &.{}));
             try t.expectEqual(checked.closures.len, children.items.len);
             if (children.items.len == 0) continue;
             try t.expectEqual(checked.closures[0].def, children.items[0].owner);

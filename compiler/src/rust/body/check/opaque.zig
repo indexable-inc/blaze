@@ -30,10 +30,18 @@ pub fn output(c: anytype, result: T, is_async: bool) anyerror!T {
     return error.MissingAsyncProjection;
 }
 
+pub fn constants(c: anytype, t: T) !T {
+    if (!c.ts.flags(t).has_alias) return t;
+    var walk: Reveal(@TypeOf(c)) = .{ .c = c, .reveal = false };
+    defer walk.cache.deinit(c.a);
+    return walk.visit(t);
+}
+
 fn Reveal(comptime C: type) type {
     return struct {
         const Self = @This();
         c: C,
+        reveal: bool = true,
         cache: std.AutoHashMapUnmanaged(T, T) = .empty,
         depth: u32 = 0,
 
@@ -45,7 +53,8 @@ fn Reveal(comptime C: type) type {
             w.depth += 1;
             defer w.depth -= 1;
             const k = c.ts.get(t);
-            if (k == .alias and k.alias.kind == .opaque_ and c.q.parent(k.alias.def) == c.b.owner)
+            if (k == .ct_unevaluated) return try @import("../../types/solve/constant.zig").literal(c.q, t, c.ts) orelse t;
+            if (w.reveal and k == .alias and k.alias.kind == .opaque_ and c.q.parent(k.alias.def) == c.b.owner)
                 return w.define(t, k.alias);
             const v = try fold.mapChildren(c.ts, t, w);
             try w.cache.put(c.a, t, v);
