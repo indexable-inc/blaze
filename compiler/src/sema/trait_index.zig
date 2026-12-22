@@ -410,12 +410,12 @@ fn per(start: std.Io.Timestamp, n: usize) f64 {
 test "trait_index silicon lookup and closure" {
     var idx: TraitIndex = .{};
     defer idx.deinit(t.allocator);
-    const Row = @import("resolve/mod.zig").TraitImplRow;
+    const Row = struct { trait_name: SymId, impl_node: u32, next_for_owner: ?usize };
     const rows = try t.allocator.alloc(Row, 1000);
     defer t.allocator.free(rows);
     for (rows, 0..) |*row, i| {
         const id: u32 = @intCast(i + 1);
-        row.* = .{ .scope = 0, .self_type = sym(1), .trait_name = sym(id), .is_ref_blanket = false, .file_id = 0, .impl_node = id, .next_for_owner = if (i == 999) null else i + 1 };
+        row.* = .{ .trait_name = sym(id), .impl_node = id, .next_for_owner = if (i == 999) null else i + 1 };
         try idx.add(t.allocator, .symbol, sym(id), 1, sym(2), id);
         if (i < 256) try idx.addBlanket(t.allocator, id, signature(sym(id), .any, .empty));
     }

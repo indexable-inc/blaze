@@ -1,7 +1,7 @@
 //! Translate one already borrow- and type-checked function before SSA
 //! collapses unique references and raw pointers. Source and arena outlive Model.
 const std = @import("std");
-const lang = @import("../lang/mod.zig");
+const lexer = @import("../rust/syntax/lexer.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
 fn eq(x: S, y: S) bool {
@@ -94,6 +94,41 @@ const Expr = struct {
         return .{ .int = n };
     }
 };
+const Token = struct {
+    text: S,
+    tag: lexer.TokenTag,
+
+    fn is(t: Token, text: S) bool {
+        return eq(t.text, text);
+    }
+};
+
+fn tokenize(a: A, source: S) ![]Token {
+    if (source.len > std.math.maxInt(u32)) return error.SourceTooLarge;
+    var lexed = try lexer.lex(a, source);
+    defer lexed.deinit(a);
+    if (lexed.invalid_count != 0) return error.UnsupportedSyntax;
+    const tokens = try a.alloc(Token, lexed.tokens.len - 1);
+    for (tokens, 0..) |*token, i| token.* = .{ .tag = lexed.tokens.items(.tag)[i], .text = lexed.slice(source, i) };
+    return tokens;
+}
+
+fn groupEnd(ts: []const Token, i: usize) !usize {
+    const close: lexer.TokenTag = switch (ts[i].tag) {
+        .l_paren => .r_paren,
+        .l_brace => .r_brace,
+        .l_bracket => .r_bracket,
+        else => return error.UnsupportedSyntax,
+    };
+    var depth: usize = 1;
+    for (ts[i + 1 ..], i + 1..) |t, j| {
+        if (t.tag == ts[i].tag) depth += 1;
+        if (t.tag == close) depth -= 1;
+        if (depth == 0) return j;
+    }
+    return error.UnsupportedSyntax;
+}
+
 const Binding = struct { name: S, ty: S = "", unique: bool = false, value: Ref };
 pub const Model = struct {
     text: S,
@@ -179,7 +214,7 @@ const ops = std.StaticStringMap(Op).initComptime(.{
 });
 const Parser = struct {
     a: A,
-    ts: []const lang.Token,
+    ts: []const Token,
     vars: std.ArrayList(Binding) = .empty,
     lets: std.ArrayList(Ref) = .empty,
     count: usize = 0,
@@ -197,7 +232,7 @@ const Parser = struct {
     }
     fn ident(p: *Parser) !S {
         const t = p.peek();
-        if (t.len == 0 or !lang.isIdentStart(t[0])) return error.UnsupportedSyntax;
+        if (p.ts.len == 0 or !p.ts[0].tag.isAnyKeywordOrIdent()) return error.UnsupportedSyntax;
         p.ts = p.ts[1..];
         return t;
     }
@@ -215,10 +250,9 @@ const Parser = struct {
         try p.vars.append(p.a, b);
     }
     fn ty(p: *Parser) !S {
-        if (p.eat("Vec")) {
-            try p.need("<");
+        if (p.eat("[")) {
             try p.need("u32");
-            try p.need(">");
+            try p.need("]");
             return "(List u32)";
         }
         return p.ident();
@@ -308,13 +342,8 @@ const Parser = struct {
         return p.node(.{ .op = .arg, .n = @intCast(i), .text = name });
     }
     fn assignment(p: *Parser, old: Ref) !Ref {
-        const op = ops.get(p.peek()) orelse {
-            try p.need("=");
-            return p.expr(0);
-        };
-        if (op != .add and op != .sub and op != .mul) return error.UnsupportedSyntax;
-        p.ts = p.ts[1..];
-        try p.need("=");
+        if (p.eat("=")) return p.expr(0);
+        const op: Op = if (p.eat("+=")) .add else if (p.eat("-=")) .sub else if (p.eat("*=")) .mul else return error.UnsupportedSyntax;
         const rhs = try p.expr(0);
         return p.node(.{ .op = op, .x = old, .y = rhs, .text = try std.fmt.allocPrint(p.a, "({s} {s} {s})", .{ @tagName(op), old.text, rhs.text }) });
     }
@@ -331,11 +360,6 @@ const Parser = struct {
             const item = try p.ident();
             try p.need("in");
             const name = try p.ident();
-            if (p.eat(".")) {
-                try p.need("iter_mut");
-                try p.need("(");
-                try p.need(")");
-            }
             const b = p.lookup(name) orelse return error.UnsupportedSyntax;
             if (!b.unique or !eq(b.ty, "(List u32)")) return error.UnsupportedSyntax;
             const old = b.value;
@@ -364,31 +388,32 @@ pub fn translate(a: A, source: S) !Model {
 
 /// Select only top-level definitions, ignoring nested items and token trees.
 pub fn translateTarget(a: A, source: S, target: ?S) !Model {
-    const tokens = try lang.tokenize(a, source);
+    const tokens = try tokenize(a, source);
+    defer a.free(tokens);
     var selected: ?Model = null;
     var rejected: ?anyerror = null;
-    var main: ?[]const lang.Token = null;
+    var main: ?[]const Token = null;
     var i: usize = 0;
     var start: usize = 0;
     while (i < tokens.len) : (i += 1) {
         const t = tokens[i];
         if (t.is("(") or t.is("[")) {
-            i = try lang.match(tokens, i);
+            i = try groupEnd(tokens, i);
         } else if (t.is(";")) {
             start = i + 1;
         } else if (t.is("{")) {
-            i = try lang.match(tokens, i);
+            i = try groupEnd(tokens, i);
             start = i + 1;
         } else if (t.is("fn") and i + 2 < tokens.len and tokens[i + 2].is("(")) {
             const name = tokens[i + 1].text;
             const begin = i;
-            i = try lang.match(tokens, i + 2);
+            i = try groupEnd(tokens, i + 2);
             while (i < tokens.len and !tokens[i].is("{") and !tokens[i].is(";")) : (i += 1) {
-                if (tokens[i].is("(") or tokens[i].is("[")) i = try lang.match(tokens, i);
+                if (tokens[i].is("(") or tokens[i].is("[")) i = try groupEnd(tokens, i);
             }
             if (i == tokens.len) return error.UnsupportedSyntax;
             if (tokens[i].is("{")) {
-                i = try lang.match(tokens, i);
+                i = try groupEnd(tokens, i);
                 var first = begin;
                 for (tokens[start..begin], start..) |prefix, j| {
                     if (prefix.is("unsafe") or prefix.is("extern")) first = j;
@@ -420,7 +445,7 @@ pub fn translateTarget(a: A, source: S, target: ?S) !Model {
     return model;
 }
 
-fn translateDefinition(a: A, ts: []const lang.Token) !Model {
+fn translateDefinition(a: A, ts: []const Token) !Model {
     for (ts, 0..) |t, i| {
         if (t.is("*") and i + 1 < ts.len and (ts[i + 1].is("mut") or ts[i + 1].is("const"))) return error.RawPointerRequiresDeepModel;
         if (t.is("unsafe") or t.is("extern") or t.is("syscall")) return error.UnsafeRequiresDeepModel;
@@ -482,7 +507,7 @@ fn translateDefinition(a: A, ts: []const lang.Token) !Model {
     try w.writeAll(")");
     const spec_len = buf.written().len;
     try w.writeAll("\n (body (let* (");
-    while (!eq(p.peek(), "}") and (!returns or eq(p.peek(), "let") or eq(p.peek(), "for") or (eq(p.peek(), "*") and p.ts.len > 2 and (p.ts[2].is("=") or (p.ts.len > 3 and p.ts[3].is("=")))))) try p.statement(w);
+    while (!eq(p.peek(), "}") and (!returns or eq(p.peek(), "let") or eq(p.peek(), "for") or (eq(p.peek(), "*") and p.ts.len > 2 and (p.ts[2].is("=") or p.ts[2].is("+=") or p.ts[2].is("-=") or p.ts[2].is("*="))))) try p.statement(w);
     var outputs: std.ArrayList(Ref) = .empty;
     if (returns) {
         const explicit = p.eat("return");
@@ -522,7 +547,7 @@ test "shallow BZSC1 preserves expression slots and unique roots" {
     var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
-    const m = try translate(a, "fn inc_all(v: &mut Vec<u32>) { for x in v.iter_mut() { *x += 1; } }");
+    const m = try translate(a, "fn inc_all(v: &mut [u32]) { for x in v { *x += 1; } }");
     const spec = std.fmt.bytesToHex(specValId(m), .lower);
     const model = std.fmt.bytesToHex(modelValId(m), .lower);
     const json = try m.toCertJson(a, m.fn_name, &spec, &model);

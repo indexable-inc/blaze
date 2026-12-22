@@ -1,5 +1,4 @@
 //! Compiler, JIT and hardware acceleration.
-pub const metal_prefix_parse = @import("metal_prefix_parse.zig");
 pub const sme2_512bit = @import("sme2_512bit.zig");
 pub const metal_zerocopy = @import("metal_zerocopy.zig");
 pub const zero_abi_ipra = @import("zero_abi_ipra.zig");
@@ -37,7 +36,6 @@ test "accel exports all acceleration modules" {
         val_superopt_cache,
         sme2_512bit,
         metal_zerocopy,
-        metal_prefix_parse,
         zero_abi_ipra,
         nop_patch_guards,
         pmull_lexer,

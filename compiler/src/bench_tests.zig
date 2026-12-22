@@ -6,7 +6,6 @@ comptime {
     _ = @import("accel/ssa_futamura_tests.zig");
     _ = @import("accel/hw_floor_tests.zig");
     _ = @import("accel/egraph_superopt_tests.zig");
-    _ = @import("valid_store.zig");
     _ = @import("codegen/neon_kernels.zig");
     _ = @import("accel/mod.zig");
     _ = @import("accel/sme2_metal_tests.zig");

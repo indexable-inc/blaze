@@ -46,7 +46,7 @@ const sum = tier0_aarch64.FunctionDesc{
 };
 
 test "Tier-0 AArch64: live MAP_JIT arithmetic, bitwise, shifts, comparisons, branches, loops" {
-    try @import("../../e2e_tests.zig").requireAppleSilicon();
+    try @import("../../backend_tests/fixture.zig").requireAppleSilicon();
     const Case = struct { tier0_aarch64.Op, i64, i64, i64, ?u1 };
     for ([_]Case{
         .{ .add, 19, 23, 42, null },
@@ -93,7 +93,7 @@ test "Tier-0 AArch64: live MAP_JIT arithmetic, bitwise, shifts, comparisons, bra
 }
 
 test "Tier-0 AArch64: live MAP_JIT recursion (fib) with local stack frame" {
-    try @import("../../e2e_tests.zig").requireAppleSilicon();
+    try @import("../../backend_tests/fixture.zig").requireAppleSilicon();
     var code = try Emitter.compileFunction(allocator, .{
         .param_count = 1,
         .local_count = 2,
@@ -123,7 +123,7 @@ test "Tier-0 AArch64: live MAP_JIT recursion (fib) with local stack frame" {
 }
 
 test "Tier-0 AArch64: live MAP_JIT > 2 MiB ADRP+ADD positive and negative offsets" {
-    try @import("../../e2e_tests.zig").requireAppleSilicon();
+    try @import("../../backend_tests/fixture.zig").requireAppleSilicon();
     const slab = try tier0_aarch64.mapJitSlab(3 * 1024 * 1024);
     defer @import("../../store/os_fast.zig").unmapPages(slab);
     inline for (.{
@@ -206,7 +206,7 @@ test "Tier-0 AArch64: 100,000-instruction single-pass throughput benchmark" {
 }
 
 test "SlotTableJit: live MAP_JIT 1-slot hot-swap (8 -> 64 instructions, < 50 us, zero caller rewrite)" {
-    try @import("../../e2e_tests.zig").requireAppleSilicon();
+    try @import("../../backend_tests/fixture.zig").requireAppleSilicon();
     var jit = try slot_table.SlotTableJit.init(allocator, 64, 1024 * 1024);
     defer jit.deinit();
     var caller = try Emitter.compileFunction(allocator, .{
@@ -266,7 +266,7 @@ test "SlotTableJit: live MAP_JIT 1-slot hot-swap (8 -> 64 instructions, < 50 us,
     try std.testing.expectEqualSlices(u8, original, try jit.slotBytes(10));
 }
 
-const verifyImage = @import("../../e2e_tests.zig").verifyImage;
+const verifyImage = @import("../../backend_tests/fixture.zig").verifyImage;
 
 test "MachO Delta: multi-page (>= 128 KB, 32+ pages) signed ARM64 Mach-O + APFS clonefile dirty-page-only patch + codesign --verify --strict" {
     // The system signature check and ARM64 entry point require Apple silicon.
@@ -364,7 +364,7 @@ fn exerciseDelta(comptime execute: bool) !void {
 }
 
 test "LayoutDict: O(1) polymorphic MAP_JIT generic_swap, generic_slice_copy, generic_find_eq across u8, u32, u64, 16B, 24B, 13B" {
-    try @import("../../e2e_tests.zig").requireAppleSilicon();
+    try @import("../../backend_tests/fixture.zig").requireAppleSilicon();
     try equal(16, @sizeOf(layout_dict.LayoutDict));
     var rt = try layout_dict.GenericRuntime.init(allocator);
     defer rt.deinit();

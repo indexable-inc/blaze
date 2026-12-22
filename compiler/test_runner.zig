@@ -20,8 +20,6 @@ const times_path = ".zig-cache/blaze-test-times";
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     for (args[1..]) |arg| if (std.mem.eql(u8, arg, "--worker")) return work(init);
-    if (args.len != 2) return error.ExpectedFixtureCargoHome;
-    try init.environ_map.put("CARGO_HOME", args[1]);
     return supervise(init);
 }
 

@@ -1,4 +1,3 @@
-const harness = @import("../e2e_tests.zig");
 const fixture = @import("fixture.zig");
 const std = @import("std");
 const testing = std.testing;
@@ -10,7 +9,7 @@ const SsaBuilder = ssa.SsaBuilder;
 const Module = ssa.Module;
 
 test "4. Live Signed Mach-O executable: codesign --verify --strict + memchr + SVC #0x80 write + exit 42" {
-    try harness.requireAppleSilicon();
+    try fixture.requireAppleSilicon();
     const allocator = testing.allocator;
 
     var mod: Module = .{};
@@ -59,7 +58,7 @@ test "4. Live Signed Mach-O executable: codesign --verify --strict + memchr + SV
         _ = try mod.addFunction(allocator, try b.finish());
     }
 
-    var compiled = try harness.compileNative(testing.allocator, &mod);
+    var compiled = try fixture.compileNative(testing.allocator, &mod);
     defer compiled.deinit(allocator);
 
     try verifySignedChild(&compiled, 0, "blaze_macho_live_test", "BLAZE_OK\n", 42);
@@ -72,7 +71,7 @@ fn verifySignedChild(compiled: *aarch64.CompiledModule, entry: ssa.FnId, comptim
     try macho.writeExecutableFile(allocator, io, out_path, compiled, entry, name);
     defer std.Io.Dir.deleteFileAbsolute(io, out_path) catch {};
 
-    try harness.checkSignature(out_path);
+    try fixture.checkSignature(out_path);
 
     // 2. Execute the standalone signed Mach-O binary natively on Apple Silicon!
     const run_res = try std.process.run(allocator, io, .{
@@ -128,7 +127,7 @@ test "MAP_JIT unsigned high product, carry and borrow on runtime operands" {
 }
 
 test "MAP_JIT Darwin close(-1) returns negative EBADF" {
-    try harness.requireAppleSilicon();
+    try fixture.requireAppleSilicon();
     var mod: Module = .{};
     defer mod.deinit(testing.allocator);
     var b = try fixture.builder("close_invalid", &.{});
@@ -207,7 +206,7 @@ test "MAP_JIT callTest catches nested indirect panic and resumes normal calls" {
 }
 
 test "libSystem sysconf and getpid via MAP_JIT and signed Mach-O" {
-    try harness.requireAppleSilicon();
+    try fixture.requireAppleSilicon();
     const allocator = testing.allocator;
     var mod: Module = .{};
     defer mod.deinit(allocator);
@@ -240,9 +239,9 @@ test "libSystem sysconf and getpid via MAP_JIT and signed Mach-O" {
     try child.ret(result);
     const main = try mod.addFunction(allocator, try child.finish());
 
-    var compiled = try harness.compileNative(testing.allocator, &mod);
+    var compiled = try fixture.compileNative(testing.allocator, &mod);
     defer compiled.deinit(allocator);
-    try harness.requireArmJit();
+    try fixture.requireArmJit();
     var arena = try jit.JitArena.load(allocator, &compiled);
     defer arena.deinit();
     try testing.expectEqual(@as(u64, 42), try arena.call0(probe));
@@ -263,7 +262,7 @@ test "MAP_JIT watchdog interrupts a self-loop and resumes normal calls" {
     const ok_fn = try mod.addFunction(allocator, try ok.finish());
     var compiled = try aarch64.compileModule(allocator, &mod, .native);
     defer compiled.deinit(allocator);
-    try harness.requireArmJit();
+    try fixture.requireArmJit();
     var arena = try jit.JitArena.load(allocator, &compiled);
     defer arena.deinit();
 
@@ -289,7 +288,7 @@ test "MAP_JIT memchr masks the needle and finds the first match across NEON and 
     var compiled = try aarch64.compileModule(allocator, &mod, .native);
     defer compiled.deinit(allocator);
     try testing.expectEqual(@as(usize, 2), std.mem.countScalar(u32, compiled.words.items, 0x6e24_8c00));
-    try harness.requireArmJit();
+    try fixture.requireArmJit();
     var arena = try jit.JitArena.load(allocator, &compiled);
     defer arena.deinit();
     const scan = try arena.getFn(*const fn ([*]const u8, u64, usize) callconv(.c) usize, 0);
@@ -321,4 +320,55 @@ test "MAP_JIT memchr masks the needle and finds the first match across NEON and 
     const ns = start.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds;
     const rate = @as(f64, @floatFromInt(storage.len * rounds)) / @as(f64, @floatFromInt(ns));
     std.debug.print("NEON memchr, 256 KiB miss: {d:.2} GB/s\n", .{rate});
+}
+
+test "backend live JIT crash backtrace" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    try fixture.requireArmJit();
+    const a = testing.allocator;
+    var mod: Module = .{};
+    defer mod.deinit(a);
+    var b = try fixture.builder("trigger_fault", &.{});
+    defer b.deinit();
+    try b.ret(try b.load64(try b.constTyped(.ptr, 0), 0));
+    const id = try mod.addFunction(a, try b.finish());
+    var image = try fixture.compileNative(a, &mod);
+    defer image.deinit(a);
+    var arena = try jit.JitArena.loadNamed(a, &image, &mod);
+    defer arena.deinit();
+    try captureCrash(&arena, id);
+}
+
+fn captureCrash(arena: *jit.JitArena, id: u32) !void {
+    var pipe: [2]c_int = undefined;
+    if (std.c.pipe(&pipe) != 0) return error.PipeFailed;
+    defer _ = std.c.close(pipe[0]);
+    const pid = @import("../codegen/executable_memory.zig").fork();
+    if (pid == 0) {
+        _ = std.c.close(pipe[0]);
+        if (std.c.dup2(pipe[1], 2) < 0) std.c._exit(2);
+        _ = std.c.close(pipe[1]);
+        _ = arena.call0(id) catch std.c._exit(3);
+        std.c._exit(0);
+    }
+    _ = std.c.close(pipe[1]);
+    if (pid < 0) return error.ForkFailed;
+    var buf: [8192]u8 = undefined;
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = std.c.read(pipe[0], buf[len..].ptr, buf.len - len);
+        if (n < 0 and std.posix.errno(n) == .INTR) continue;
+        if (n <= 0) break;
+        len += @intCast(n);
+    }
+    var status: c_int = 0;
+    while (std.c.waitpid(pid, &status, 0) < 0) if (std.posix.errno(-1) != .INTR) return error.WaitFailed;
+    const trace = buf[0..len];
+    errdefer std.debug.print("{s}", .{trace});
+    const sig = status & 127;
+    try testing.expect(sig == @backingInt(std.posix.SIG.SEGV) or sig == @backingInt(std.posix.SIG.BUS));
+    try testing.expect(std.mem.startsWith(u8, trace, "blaze crash: SIG"));
+    try testing.expect(std.mem.find(u8, trace, " at 0x") != null);
+    try testing.expect(std.mem.find(u8, trace, "\n  #0 0x") != null);
+    try testing.expect(std.mem.find(u8, trace, "trigger_fault +0x") != null);
 }

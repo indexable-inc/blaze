@@ -381,13 +381,13 @@ test "IXTB1 four functions and both graphs on both ISAs" {
     for ([_]u8{ 1, 2 }) |isa| {
         const bytes = if (isa == 1) try emitAarch64Bundle(a, pre, &m, &c) else try emitX86_64Bundle(a, pre, &m);
         defer a.free(bytes);
-        var arena = std.heap.ArenaAllocator.init(a);
-        defer arena.deinit();
-        const unit = try @import("../lang/contracts.zig").lower(arena.allocator(), "fn chain(x:u64) -> (r:u64) ensures(r >= x) {x}");
-        const json = try emitContractSpecJson(a, bytes, unit.specs);
+        var spec: ContractSpec = .{ .fn_name = "chain", .params = "x:u64", .ret_ty = "u64", .binder = "r", .ensures = &.{"r >= x"} };
+        const digest = try spec.digest(a);
+        spec.spec_valid = &digest;
+        const json = try emitContractSpecJson(a, bytes, &.{spec});
         defer a.free(json);
-        try std.testing.expect(std.mem.indexOf(u8, json, unit.specs[0].spec_valid) != null);
-        var stale = unit.specs[0];
+        try std.testing.expect(std.mem.indexOf(u8, json, spec.spec_valid) != null);
+        var stale = spec;
         stale.fn_name = "changed";
         try std.testing.expectError(error.InvalidContractDigest, emitContractSpecJson(a, bytes, &.{stale}));
         const s = try verifyBundle(a, bytes);
@@ -465,7 +465,28 @@ test "IXTB1 canonical order, framing and linkage" {
     try std.testing.expectError(error.MissingCallTarget, verifyBundle(a, bytes));
 }
 
-pub const ContractSpec = @import("../lang/contracts.zig").ContractSpec;
+pub const ContractSpec = struct {
+    fn_name: []const u8,
+    params: []const u8,
+    ret_ty: []const u8 = "()",
+    binder: ?[]const u8 = null,
+    requires: []const []const u8 = &.{},
+    ensures: []const []const u8 = &.{},
+    proof_lemmas: []const []const u8 = &.{},
+    kind: enum { runtime, proof, ghost } = .runtime,
+    spec_valid: []const u8 = "",
+
+    // Hash a canonical JSON record with the digest field cleared.
+    pub fn digest(self: ContractSpec, a: Allocator) ![64]u8 {
+        var copy = self;
+        copy.spec_valid = "";
+        const bytes = try std.json.Stringify.valueAlloc(a, copy, .{});
+        defer a.free(bytes);
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(bytes, &hash, .{});
+        return std.fmt.bytesToHex(hash, .lower);
+    }
+};
 
 /// Separate envelope preserves strict IXTB1 framing and binds obligations to the exact code.
 pub fn emitContractSpecJson(a: Allocator, bundle: []const u8, specs: []const ContractSpec) ![]u8 {
@@ -529,17 +550,20 @@ test "IXTB1 removes only unread private stack slots from the packet graph" {
 
 test "IXTB1 aggregate projection" {
     const a = std.testing.allocator;
-    var ws = try @import("../sema/workspace/mod.zig").Workspace.loadFromSource(a, "shallow", "struct Point { x:i64, y:i64 } pub extern \"C\" fn sum(p:Point) -> i64 { p.x + p.y }");
-    defer ws.deinit(a);
-    var res = try @import("../sema/resolve/mod.zig").resolveWorkspace(a, &ws);
-    defer res.deinit(a);
-    var ctx = try @import("../sema/typeck.zig").checkWorkspace(a, &ws, &res);
-    defer ctx.deinit(a);
-    var lowered = try @import("../sema/lower.zig").lowerWorkspace(a, &ws, &res, &ctx, .{ .print_error = true });
-    defer lowered.deinit(a);
-    const pre = try cloneModuleFunctions(a, &lowered.module);
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "sum", &.{.ptr}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const point = try b.param(0);
+    try b.ret(try b.add(try b.load64(point, 0), try b.load64(point, 8)));
+    _ = try m.addFunction(a, try b.finish());
+    const pre = try cloneModuleFunctions(a, &m);
     defer freeClonedFunctions(a, pre);
-    for (lowered.module.functions.items) |*post| _ = try @import("opt/driver.zig").optimizeFuncDev(a, post);
-    const bytes = try emitArmForNative(a, pre, &lowered.module, null);
+    for (m.functions.items) |*post| _ = try @import("opt/driver.zig").optimizeFuncDev(a, post);
+    const bytes = try emitArmForNative(a, pre, &m, null);
     defer a.free(bytes);
+    try std.testing.expectEqual(1, (try verifyBundle(a, bytes)).fn_count);
 }
