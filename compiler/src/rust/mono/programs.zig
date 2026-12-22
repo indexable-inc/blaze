@@ -26,6 +26,26 @@ pub const whole = [_]Program{
     \\    println!("= {} {}", pick(None, 5), pick(None, 50));
     \\}
     },
+    // What a matched value lends from lives as long as the statement around the match.
+    .{ .name = "match_temporaries", .body =
+    \\struct Loud(&'static str);
+    \\impl Drop for Loud { fn drop(&mut self) { println!("drop {}", self.0); } }
+    \\impl Loud {
+    \\    fn lend(&self) -> Result<&str, u32> { if self.0.len() > 2 { Ok(self.0) } else { Err(3) } }
+    \\    fn part(&self) -> Option<Loud> { Some(Loud("part")) }
+    \\}
+    \\fn note(x: usize, name: &str) -> usize { println!("note {name}"); x }
+    \\fn length(name: &'static str) -> Result<usize, u32> { let n = note(Loud(name).lend()?.len(), "asked"); println!("asked"); Ok(n) }
+    \\fn tail(name: &'static str) -> usize { let _kept = Loud("kept"); match Loud(name).part() { Some(p) if p.0.len() == 4 => p.0.len(), _ => 0 } }
+    \\fn main() {
+    \\    println!("= {:?} {:?}", length("long"), length("no"));
+    \\    let n = note(match Loud("one").lend() { Ok(s) => s, Err(_) => "none" }.len(), "first") + note(match Loud("two").part() { Some(p) => p.0.len(), None => 0 }, "second");
+    \\    println!("= {n} {}", tail("tail"));
+    \\    match Loud("alone").lend() { Ok(s) => println!("arm {s}"), Err(_) => {} }
+    \\    for i in match Loud("range").lend() { Ok(s) => 0..s.len() - 3, Err(_) => 0..1 } { println!("turn {i}"); }
+    \\    if match Loud("test").lend() { Ok(s) => s.len() == 4, Err(_) => false } { println!("then"); }
+    \\}
+    },
     // One of each kind of operand, which only this processor has.
     .{ .name = "vendor", .body =
     \\#[cfg(target_arch = "aarch64")] mod vendor {

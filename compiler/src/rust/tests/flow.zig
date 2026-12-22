@@ -1033,6 +1033,15 @@ test "rust.flow a temporary lives as long as the bindings that the source extend
     });
 }
 
+test "rust.flow what a matched value lends from lives as long as the statement around the match" {
+    const own = " struct Own(i32); impl D for Own{fn release(&mut self){}} fn g()->Own{Own(1)} enum O<T>{S(T),N} impl Own{fn lend(&self)->O<&i32>{O::S(&self.0)}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f()->i32{h(match g().lend(){O::S(x)=>x,O::N=>&2})} fn h(x:&i32)->i32{*x}" ++ own, 0 },
+        .{ "fn f()->i32{let x=*match g().lend(){O::S(x)=>x,O::N=>return 0}; x}" ++ own, 0 },
+        .{ "fn f()->i32{let x=match g().lend(){O::S(x)=>x,O::N=>&2}; *x}" ++ own, 716 },
+    });
+}
+
 test "rust.flow a value ends before the temporaries that its making left" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f(x:&mut i32){w(&mut g(x));} struct G<'a>(&'a mut i32); impl<'a> D for G<'a>{fn release(&mut self){}} struct W<'a>(&'a mut i32); impl<'a> D for W<'a>{fn release(&mut self){}} fn g(x:&mut i32)->G<'_>{G(x)} fn w<'b>(x:&'b mut G<'_>)->W<'b>{W(x.0)}", 0 },
