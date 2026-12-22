@@ -15,7 +15,10 @@ const Str = []const u8;
 const builtin_attrs = @import("builtin/attributes.zig");
 const Attr = @FieldType(tree.Node, "attr");
 
+pub const Transparency = enum { transparent, semiopaque, @"opaque" };
+
 pub const Attrs = struct {
+    transparency: ?Transparency = null,
     places: []const Place = &.{},
     path: ?Str = null,
     lang: ?ids.Symbol = null,
@@ -27,6 +30,7 @@ pub const Attrs = struct {
     no_implicit_prelude: bool = false,
     prelude_import: bool = false,
     macro_use: bool = false,
+    macro_names: std.ArrayList(ids.Symbol) = .empty,
     macro_export: bool = false,
     local_inner_macros: bool = false,
     builtin: ?ids.Symbol = null,
@@ -180,10 +184,11 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         }
         return;
     }
-    if (eq(name, "path") or eq(name, "lang") or eq(name, "rustc_diagnostic_item")) {
+    const transparency = eq(name, "rustc_macro_transparency");
+    if (transparency or eq(name, "path") or eq(name, "lang") or eq(name, "rustc_diagnostic_item")) {
         if (end <= start or tags[start] != .eq) return c.fault(at, .invalid_attribute, name);
         const r = (cfg.Range{ .start = start + 1, .end = end }).ungroup(v);
-        if (r.end - r.start != 1 and !eq(name, "path")) {
+        if (r.end - r.start != 1 and !transparency and !eq(name, "path")) {
             out.deferred = true;
             return;
         }
@@ -193,7 +198,10 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidLiteral => return c.fault(at, .invalid_attribute, name),
         };
-        if (eq(name, "path")) {
+        if (transparency) {
+            if (out.transparency != null) return c.fault(at, .duplicate, name);
+            out.transparency = std.meta.stringToEnum(Transparency, value) orelse return c.fault(at, .invalid_attribute, name);
+        } else if (eq(name, "path")) {
             if (out.path != null) return c.fault(at, .duplicate, name);
             out.path = value;
         } else {
@@ -221,7 +229,21 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         return;
     }
     if (eq(name, "macro_use") or eq(name, "macro_export")) {
-        if (eq(name, "macro_use")) out.macro_use = true else out.macro_export = true;
+        if (eq(name, "macro_use")) {
+            if (start == end) {
+                out.macro_use = true;
+                return;
+            }
+            if (c.ast(place.buffer).tag(place.node) != .item_extern_crate or tags[start] != .l_paren or v.mate[start] != end - 1)
+                return c.fault(at, .invalid_attribute, name);
+            var i = start + 1;
+            while (i < end - 1) : (i += 2) {
+                if (!tt.ident(tags[i]) or (i + 1 < end - 1 and tags[i + 1] != .comma)) return c.fault(at, .invalid_attribute, name);
+                try out.macro_names.append(c.a, try c.symbols.intern(v.word(i)));
+            }
+            return;
+        }
+        out.macro_export = true;
         if (start == end) return;
         if (out.macro_export and eq(name, "macro_export") and tags[start] == .l_paren and v.mate[start] == end - 1) {
             if (end - start == 2) return;
