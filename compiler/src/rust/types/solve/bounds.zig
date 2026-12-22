@@ -21,8 +21,16 @@ pub fn existential(s: anytype, t: Term, p: Term) anyerror!Term {
 
 fn addObject(s: anytype, set: *Set, t: Term) anyerror!void {
     const d = s.ts.get(t).dynamic;
-    if (d.regions != 0) return error.HigherRankedObject;
-    for (s.ts.items(d.preds)) |p| try set.put(s.table.a, try existential(s, t, p.term()), {});
+    // The object's binder becomes each bound's own, which would catch a lifetime of `t`.
+    if (d.regions != 0 and s.ts.flags(t).outer != 0) return error.HigherRankedObject;
+    for (s.ts.items(d.preds)) |p| {
+        var bound = s.ts.get(try existential(s, t, p.term()));
+        switch (bound) {
+            inline .is_trait, .is_projection => |*x| x.regions = d.regions,
+            else => return error.InvalidExistential,
+        }
+        try set.put(s.table.a, try s.ts.make(bound), {});
+    }
 }
 
 const Def = @import("../../ids.zig").Def;
@@ -212,7 +220,16 @@ fn matches(s: anytype, g: Term, candidate: Term) anyerror!bool {
             const x = c.is_projection;
             if (p.regions != x.regions or p.term.sort != x.term.sort or !try arguments(s, p.args, x.args)) return false;
             if (try s.table.resolve(p.term.term()) == x.term.term()) return true;
-            return relate.eq(s.table, p.term.term(), try written(s, x.term.term()));
+            const value = try written(s, x.term.term());
+            if (!s.ts.flags(p.term.term()).has_alias) return relate.eq(s.table, p.term.term(), value);
+            const snap = s.table.snapshot();
+            if (try relate.eq(s.table, p.term.term(), value)) {
+                s.table.commit(snap);
+                return true;
+            }
+            s.table.rollback(snap);
+            // `J: P<T = X>` asked as `J: P<T = <I as P>::T>`, where I's is X too.
+            return relate.eq(s.table, try written(s, p.term.term()), value);
         },
         else => return error.InvalidBoundGoal,
     }

@@ -190,21 +190,27 @@ pub const Facts = struct {
 // Only an explicit positive bound licenses a copy before monomorphization.
 // Region erasure must not turn a lifetime-specific bound into a blanket one.
 fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def) !ty.List {
+    const env = try environment(a, ts, q, owner);
     const copy = q.lang(.copy) orelse return .no_args;
+    for (ts.items(env)) |pred| {
+        const k = ts.get(pred.term());
+        if (k != .is_trait) continue;
+        const bound = k.is_trait;
+        if (bound.trait != copy or bound.polarity != .positive or bound.regions != 0) continue;
+        const args = ts.items(bound.args);
+        if (args.len != 1 or args[0].sort != .ty) return error.GapCopyPredicate;
+        const subject = args[0].term();
+        if (ts.tag(subject) == .param) try facts.behavior.put(a, subject, .copy);
+    }
+    return env;
+}
+
+/// What the body may assume, its lifetimes erased.
+pub fn environment(a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def) !ty.List {
     var preds: std.ArrayList(ty.Arg) = .empty;
     var d = owner;
     for (0..64) |_| {
-        for (try q.predicates(d)) |pred| {
-            try preds.append(a, .of(.ty, try types.fold.eraseFree(ts, pred)));
-            const k = ts.get(pred);
-            if (k != .is_trait) continue;
-            const bound = k.is_trait;
-            if (bound.trait != copy or bound.polarity != .positive or bound.regions != 0) continue;
-            const args = ts.items(bound.args);
-            if (args.len != 1 or args[0].sort != .ty) return error.GapCopyPredicate;
-            const subject = args[0].term();
-            if (ts.tag(subject) == .param) try facts.behavior.put(a, subject, .copy);
-        }
+        for (try q.predicates(d)) |pred| try preds.append(a, .of(.ty, try types.fold.eraseFree(ts, pred)));
         d = q.parent(d) orelse break;
         switch (q.kind(d)) {
             // The bound on Self in a default body is implicit.

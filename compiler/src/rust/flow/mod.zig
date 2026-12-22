@@ -34,7 +34,7 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
         const types = @import("../types/mod.zig");
         var table = types.infer.Table.init(a, ts);
         table.erased = true;
-        var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
+        var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, try @import("build/facts.zig").environment(a, ts, q, h.owner));
         var args = o.args;
         var need = o.need;
         const status = (try solver.normalize(if (need == .goal) &need.goal else &args)).status;

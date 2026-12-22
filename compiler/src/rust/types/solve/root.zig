@@ -399,7 +399,7 @@ pub fn Solver(comptime Q: type) type {
                         return error.ConstTypeUnavailable;
                     },
                     .ct_unevaluated => |v| blk: {
-                        const declared = try fold.subst(ts, try s.q.typeOf(v.def), v.args);
+                        const declared = try s.asCompared(try fold.subst(ts, try s.q.typeOf(v.def), v.args));
                         break :blk if (try eq(s.table, declared, p.ty)) yes else no(g);
                     },
                     else => error.ConstTypeUnavailable,
@@ -431,6 +431,12 @@ pub fn Solver(comptime Q: type) type {
                 }
             };
             if (try bounds.search(s, g, t)) |r| return r;
+            // Only the last field decides a size. The arguments' own values may need it:
+            // `struct S(Cell<<*mut S as P>::X>)`, where `impl<T: Sized> P for *mut T`.
+            if (kind == .is_trait and ts.flags(args).has_alias) if (s.q.langOf(kind.is_trait.trait)) |l| if (l == .sized or l == .meta_sized) switch (ts.tag(t)) {
+                .adt, .tuple => if (try builtin.evaluate(s, g)) |answer| return answer,
+                else => {},
+            };
             if (ts.flags(args).has_alias) {
                 var normalized = args;
                 const answer = try s.normalize(&normalized);
@@ -770,14 +776,13 @@ pub fn Solver(comptime Q: type) type {
         /// The item that `child` leaves out and the impl it specializes has,
         /// with that impl's arguments. It comes before the trait's default.
         pub fn inherited(s: *Self, tr: Def, args: Term, child: Def, item: Def) anyerror!?Instance {
-            if ((try s.q.impl(child)).has_defaults) return null;
             const key = query.SelfKey.of(s.ts, s.ts.items(args)[0].term());
             var it = s.q.implsOf(tr, key);
             var found: ?Instance = null;
             var parent: ?Def = null;
             while (it.next()) |id| {
                 const imp = try s.q.impl(id);
-                if (!imp.has_defaults) continue;
+                if (!imp.has_defaults or id == child) continue;
                 const member = imp.provides(s.q, item) orelse continue;
                 const snap = s.table.snapshot();
                 defer s.table.rollback(snap);
@@ -916,10 +921,15 @@ pub fn Solver(comptime Q: type) type {
             if (answer == .unsure) {
                 var header = try s.asCompared(try fold.subst(s.ts, pattern, vars));
                 // A header may compute a length: `impl<T> Tr for [T; 4 - 1]`.
-                if (s.ts.flags(header).has_alias) switch ((try s.normalize(&header)).status) {
-                    .yes, .ambiguous => {},
-                    .no, .overflow => return null,
-                };
+                if (s.ts.flags(header).has_alias) {
+                    // It may compute it from the rest: `impl<T> Tr<<N<T> as U>::X> for N<T>`.
+                    for (s.ts.items(header), s.ts.items(args)) |x, y| if (!s.ts.flags(x.term()).has_alias and !try eq(s.table, x.term(), y.term())) return null;
+                    header = try s.table.resolve(header);
+                    switch ((try s.normalize(&header)).status) {
+                        .yes, .ambiguous => {},
+                        .no, .overflow => return null,
+                    }
+                }
                 if (!try eq(s.table, header, args)) return null;
             }
             return vars;

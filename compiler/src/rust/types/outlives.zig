@@ -413,6 +413,8 @@ test "rust.body outlives obligations are proved from types or handed to flow" {
         .{ .owed = 0, .source = "fn f(x:u8){want(move||{x;})}" },
         // A struct's own bound, and one that its header or a reference implies.
         .{ .owed = 1, .sound = true, .source = "fn f<'a,T>(x:&'a T)->Bound<'a,T>{Bound(x)} struct Bound<'a,T:'a>(&'a T);" },
+        // The trait's own `'static` wins over the reference's lifetime.
+        .{ .owed = 0, .source = "fn f<'a>(x:&'a dyn Fixed)->&'a (dyn Fixed+'static){x} trait Fixed:'static{}" },
         .{ .owed = 0, .source = "fn f<T:Show>(x:T){show(x)}" },
         .{ .owed = 0, .source = "fn f<'a,T>(x:Held<'a,T>){show(x)}" },
         .{ .owed = 0, .source = "fn f<T>(x:&T){near(x)}" },
