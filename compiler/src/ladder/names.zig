@@ -292,17 +292,18 @@ const Lane = struct {
     fn attempt(l: *Lane, pkg: Package, r: *Result, opts: graph.Options) !void {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
-        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| s else null, .{ .dir = pkg.root, .roots = &.{pkg.base}, .goal = .library, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
+        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| s else null, .{ .dir = pkg.root, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .library, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
         r.inputs = p.inputs;
         r.enter(.names);
         r.graph_ns = p.graph_ns;
         r.graph_instructions = p.graph_instructions;
         for (p.front.libraries) |lib| try r.waits(keep, lib.options.name, lib, false);
+        const starved = try wanting(a, &p.plan);
         for (p.plan.built, 0..) |built, i| {
             const c = built orelse continue;
             const missing = p.plan.missingOutput(i);
             if (i != p.root) {
-                try r.waits(keep, std.fs.path.basename(p.plan.units[i].package.dir), c, missing);
+                if (!starved[i]) try r.waits(keep, std.fs.path.basename(p.plan.units[i].package.dir), c, missing);
             } else if (missing) try r.whole(keep, .names, .gap, no_outputs);
         }
         const c = p.plan.built[p.root].?;
@@ -322,6 +323,22 @@ const Lane = struct {
         try items.score(&p.front, &db, keep, l.scratch.child_allocator, targets, l.stage, l.team, l.keys);
     }
 };
+
+/// The crates that need one without its script's output. Their faults may be for want of it, and
+/// that crate has a row, so they are not named as a cause.
+fn wanting(a: A, plan: *const Session.Plan) ![]const bool {
+    const out = try a.alloc(bool, plan.units.len);
+    for (plan.units, out, 0..) |unit, *needs, i| {
+        needs.* = for (unit.dependencies) |dep| {
+            std.debug.assert(dep.unit < i);
+            if (out[dep.unit] or plan.built[dep.unit] != null and plan.missingOutput(dep.unit)) break true;
+        } else false;
+    }
+    for (out, 0..) |*needs, i| if (plan.missingOutput(i)) {
+        needs.* = false;
+    };
+    return out;
+}
 
 const Batch = struct {
     io: Io,
@@ -510,6 +527,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         @memset(results, .{});
         // By unit: the crates that are not whole among those it needs, and itself.
         const broken = try a.alloc(std.bit_set.DynamicBitSetUnmanaged, units.len);
+        const starved = try wanting(a, plan);
         for (units, 0..) |unit, index| {
             broken[index] = try .initEmpty(a, units.len);
             const c = plan.built[index] orelse continue;
@@ -530,7 +548,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             r.total = c.total;
             if (missing) try r.whole(a, .names, .gap, no_outputs);
             var needs = broken[index].iterator(.{});
-            while (needs.next()) |i| if (i != index) {
+            while (needs.next()) |i| if (i != index and !starved[i]) {
                 try r.waits(a, units[i].package.name, plan.built[i].?, plan.missingOutput(i));
             };
             r.show_sites = part == null and (stage == .items or stage == .names);
@@ -683,6 +701,18 @@ test "rust.session directory and explicit workspace select the same dependency c
         try t.expect(std.mem.indexOf(u8, waits.written(), text) != null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=u8;" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "sysroot/src/lib.rs", .data = "fn bad(_: Missing) {}" });
+    // `leaf` has a fault only for want of the output of `extra`, which is the cause named.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/Cargo.toml", .data = "[package]\nname='leaf'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nextra={path='../extra'}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.lock", .data = "version = 4\n[[package]]\nname = \"extra\"\nversion = \"1.0.0\"\n[[package]]\nname = \"leaf\"\nversion = \"1.0.0\"\ndependencies = [\"extra\"]\n[[package]]\nname = \"sysroot\"\nversion = \"1.0.0\"\ndependencies = [\"leaf\"]\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "extra/build.rs", .data = "fn main(){}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "extra/src/lib.rs", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=extra::Absent;" });
+    var starved = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{starved.written()});
+    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .names, true, &starved.writer));
+    try t.expect(std.mem.indexOf(u8, starved.written(), "blocked by names: gap: build outputs") != null);
+    try t.expect(std.mem.indexOf(u8, starved.written(), "blocked by names: unresolved_path") == null);
+    try tmp.dir.deleteFile(t.io, "extra/build.rs");
     var bad = Io.Writer.Allocating.init(a);
     try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .names, false, &bad.writer));
     try t.expect(std.mem.indexOf(u8, bad.written(), "lib.rs byte 10  ") != null);
