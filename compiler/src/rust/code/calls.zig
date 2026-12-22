@@ -24,6 +24,7 @@ pub const Instances = abi.Instances;
 pub const Target = abi.Target;
 pub const Checks = abi.Checks;
 pub const Options = abi.Options;
+pub const intrinsics = @import("intrinsics.zig");
 pub const definition = abi.definition;
 
 pub const Entry = struct {
@@ -230,7 +231,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     if (opts.intrinsics) |table| if (table.get(t)) |op| {
         if (c.ts.tag(t) != .fn_def) return error.GapCallee;
         try checkItem(call.callee);
-        try @import("intrinsics.zig").emit(c, op, dest, operands);
+        try intrinsics.emit(c, op, dest, operands);
         return c.b.jump(target orelse return error.InvalidDivergingCall);
     };
     const method = try virtual.method(c.vtables, t);

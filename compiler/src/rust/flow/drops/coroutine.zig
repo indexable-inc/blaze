@@ -276,17 +276,23 @@ pub const Pair = struct { resume_body: g.Body, drop_body: g.Body };
 /// Arguments must be dropless before the first resume; later suspensions
 /// use the checked graph's explicit on_drop targets.
 pub fn pair(a: A, ts: ty.Types, b: *const g.Body) !Pair {
-    return buildPair(a, ts, b, false);
+    return buildPair(a, ts, b, .inferred);
+}
+
+pub fn generator(a: A, ts: ty.Types, b: *const g.Body, payload: T) !Pair {
+    return buildPair(a, ts, b, .{ .generator = payload });
 }
 
 pub fn future(a: A, ts: ty.Types, b: *const g.Body) !Pair {
     if (b.args == 0 or b.args >= b.locals.len) return error.GapTaskContextType;
     const ctx = ts.get(b.locals[b.args].ty);
     if (ctx != .ref or ctx.ref.mutability != .mut) return error.GapTaskContextType;
-    return buildPair(a, ts, b, true);
+    return buildPair(a, ts, b, .task);
 }
 
-fn buildPair(a: A, ts: ty.Types, b: *const g.Body, task: bool) !Pair {
+const Protocol = union(enum) { inferred, generator: T, task };
+
+fn buildPair(a: A, ts: ty.Types, b: *const g.Body, protocol: Protocol) !Pair {
     try validate(b);
     try checkCancellation(a, b);
     for (b.locals[1..][0..b.args]) |l| {
@@ -296,20 +302,29 @@ fn buildPair(a: A, ts: ty.Types, b: *const g.Body, task: bool) !Pair {
             else => return error.GapUnstartedFrameDrop,
         }
     }
-    return .{ .resume_body = try lower(a, ts, b, .resume_, task), .drop_body = try lower(a, ts, b, .cancel, task) };
+    return .{ .resume_body = try lower(a, ts, b, .resume_, protocol), .drop_body = try lower(a, ts, b, .cancel, protocol) };
 }
 
 pub fn transform(a: A, ts: ty.Types, b: *const g.Body) !g.Body {
-    return lower(a, ts, b, .standalone, false);
+    return lower(a, ts, b, .standalone, .inferred);
 }
 
-fn lower(a: A, ts: ty.Types, b: *const g.Body, mode: enum { standalone, resume_, cancel }, task: bool) !g.Body {
+fn lower(a: A, ts: ty.Types, b: *const g.Body, mode: enum { standalone, resume_, cancel }, protocol: Protocol) !g.Body {
     if (b.phase != .checked) return error.ExpectedCheckedCoroutine;
     try validate(b);
     if (b.spread) return error.GapCoroutineSpread;
     if (b.blocks.len >= std.math.maxInt(u32) - 4 or b.locals.len >= std.math.maxInt(u32) - 2) return error.CoroutineTooLarge;
-    var input: ?T = if (task) b.locals[b.args].ty else null;
-    var output: ?T = if (task) T.unit else null;
+    const task = protocol == .task;
+    var input: ?T = switch (protocol) {
+        .inferred => null,
+        .generator => T.unit,
+        .task => b.locals[b.args].ty,
+    };
+    var output: ?T = switch (protocol) {
+        .inferred => null,
+        .generator => |payload| payload,
+        .task => T.unit,
+    };
     for (b.blocks) |block| {
         if (block.terminator != .yield) continue;
         const y = block.terminator.yield;

@@ -108,7 +108,6 @@ const Builder = struct {
         if (n == 0 or s.cleanup.items.len == 0) return .resume_;
         return if (s.cleanup.items[@backingInt(s.active.items[n - 1])]) |b| .{ .cleanup = b } else .resume_;
     }
-    // Each scope adds at most one cleanup block. Calls and assertions share the suffix.
     fn activate(s: *Builder, l: g.Local, o: O) !void {
         if (s.facts.behavior.count() != 0) {
             const prior = s.unwind(s.active.items.len);
@@ -445,6 +444,7 @@ const Builder = struct {
                     .expr => |x| try s.discard(x.value),
                     .item => {},
                     .let => |l| {
+                        if (l.init.unwrap()) |init| if (s.h.exprs[@backingInt(init)] == .use_temp) return error.GapSuperLet;
                         const at = s.h.pat_origins[@backingInt(l.pat)];
                         if (l.else_.unwrap()) |other| {
                             try pattern.letElse(s, l.pat, l.init.unwrap() orelse return error.MissingInitializer, other, at);
@@ -545,7 +545,7 @@ const Builder = struct {
             .asm_ => return error.GapAssembly,
             .format => try @import("format.zig").emit(s, i, d),
             .offset_of => return error.GapOffset,
-            .use_temp => return error.GapExtendedLifetime,
+            .use_temp => |child| try s.into(child, d),
             .pin_mut => |child| try @import("future.zig").pinMut(s, d, t, child, o),
             .task_context => try @import("future.zig").context(s, d, t, o),
             .err => return error.GapErrorExpression,

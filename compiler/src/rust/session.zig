@@ -157,6 +157,11 @@ pub const Session = struct {
             return .{ .units = units[0..need.len], .needed = need, .built = built };
         }
 
+        pub fn prepareHost(p: *Plan, a: A, cache: *@import("host/mod.zig").Cache, compiler: [32]u8, images: []const ?@import("host/mod.zig").Image) !void {
+            if (p.cursor != 0) return error.HostPlanAlreadyStarted;
+            p.scripts = try cache.execute(a, compiler, p.units, p.needed, images);
+        }
+
         pub fn next(p: *Plan, s: *Session, read: Read) !?*const Crate {
             while (p.cursor < p.units.len and !p.needed[p.cursor]) p.cursor += 1;
             if (p.cursor == p.units.len) return null;

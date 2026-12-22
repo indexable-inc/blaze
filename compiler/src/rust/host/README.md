@@ -25,7 +25,11 @@ Mac monitors resident memory by sampling. It has no hard address-space cap.
 `Runner.reads`. Keep cache storage and the outputs alive together. A cold
 miss needs a fresh output directory. Cache reuse rechecks the entire granted
 tree, environment, worker, library and output. Explicit rerun declarations
-remain available in order. This cache is local to a compiler process.
+remain available in order. Set `Cache.store` to an open private directory
+outside every guest grant to enable cross-process reuse. The compiler
+publishes checksummed transcripts with atomic replacement. A fresh cache
+checks the record and the original output tree before reusing either script
+or macro results. Never reuse a scratch directory for a different key.
 Compute each image's module_id with `host.modules.Planner.next` during
 compilation, using the compiler digest, earlier units' keys and the digest
 of any completed script output. The executor rechecks package contents
@@ -37,15 +41,18 @@ bounded request packet there for the worker and checks every returned record
 against the corresponding span table. A batch key covers the packet, both
 binaries, declared trees, paths and environment. The worker entry point
 loads the packet and calls `batch.serve` with its own client registry.
-Windows has no batch transport yet. A diagnostic in a batch currently fails
-the operation, pending a diagnostic channel.
+Windows has no batch transport yet. Each response pairs a token frame with
+a validated preorder diagnostic tree, including the spans and parent indices.
+Tracked paths are restricted to the caller and declared read roots. Tracked
+variables must match the granted environment.
 
 The pinned client ABI lives in the guest. The fixture links oracle.zig into
 the Rust library and compares the returned punctuation, identifier, literal,
 spans and diagnostic tree. Only wire bytes cross the process boundary.
 `expansion.tokens` checks frame boundaries and remaps span handles for names.
-Nested group frames, forced keywords, joint punctuation and nonnumeric
-literals still require support in this conversion.
+Nested groups carry subtree lengths instead of process-local handles.
+The conversion preserves joint operators, lifetimes and literal spellings.
+Forced keywords still return a named fault.
 
 ## Tool grants
 

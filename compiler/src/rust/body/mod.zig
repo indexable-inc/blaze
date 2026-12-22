@@ -21,6 +21,16 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn f(x:bool,a:&[u8],b:&[u8;2]){let _=loop{if x{break a}break b};}", null },
+        .{ "fn f(x:bool,a:&[u8;2],b:&[u8]){let _=loop{if x{break a}break b};}", .mismatched_types },
+        .{ "fn f(x:bool)->u8{let g=loop{if x{break a}break b};g()}fn a()->u8{1}fn b()->u8{2}", .mismatched_types },
+        .{ "fn f(x:bool)->u8{let g='k:{if x{break 'k a}b};g()}fn a()->u8{1}fn b()->u8{2}", .mismatched_types },
+        .{ "fn f(x:bool){let _=loop{if x{break}break 3u8};}", .mismatched_types },
+        .{ "fn f(){let unknown;}", .type_annotations_needed },
+        .{ "fn f(){let empty=[];}", .type_annotations_needed },
+        .{ "fn f()->fn(&u8)->u8{|x|*x}", null },
+        .{ "fn f()->for<'a> fn(&'a u8)->&'a u8{|x|x}", null },
+        .{ "fn f()->bool{||true}", .mismatched_types },
         .{ "fn f(x:bool,a:*const u8,b:*mut u8){let _=if x{b}else{a};}", null },
         .{ "fn f(x:bool,a:*const u8,b:&u8){let _=if x{b}else{a};}", null },
         .{ "fn f(x:bool,a:*mut u8,b:&u8){let _=if x{a}else{b};}", .mismatched_types },
@@ -140,6 +150,7 @@ test "rust.body source to erased columns and rustc UI codes" {
         if (case[1]) |code| {
             try t.expectEqual(1, out.faults.len);
             try t.expectEqual(code, out.faults[0].code);
+            if (code == .type_annotations_needed) try t.expect(out.faults[0].origin.place.node != b.expr_origins[@backingInt(b.value)].place.node);
         } else {
             if (out.faults.len != 0) std.debug.print("{s}\n", .{@tagName(out.faults[0].code)});
             try t.expectEqual(0, out.faults.len);

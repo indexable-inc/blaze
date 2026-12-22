@@ -65,6 +65,7 @@ pub const Server = struct {
     a: std.mem.Allocator,
     spans: []const Location,
     env: Map(?S) = .empty,
+    roots: []const S = &.{},
     paths: Map(void) = .empty,
     tracked_env: Map(void) = .empty,
     tracked_paths: Map(void) = .empty,
@@ -75,6 +76,18 @@ pub const Server = struct {
     streams: std.ArrayList(Trees) = .empty,
     shared: std.ArrayList(bool) = .empty,
     remaining: usize = 2_000_000,
+
+    fn granted(s: *const Server, path: S) bool {
+        if (path.len == 0 or std.mem.findAny(u8, path, "\x00\\") != null) return false;
+        const absolute = path[0] == '/';
+        var parts = std.mem.splitScalar(u8, path[@intFromBool(absolute)..], '/');
+        while (parts.next()) |part| {
+            if (part.len == 0 or std.mem.eql(u8, part, "..")) return false;
+        }
+        if (!absolute) return s.roots.len > 0;
+        for (s.roots) |root| if (std.mem.eql(u8, path, root) or (std.mem.startsWith(u8, path, root) and path[root.len] == '/')) return true;
+        return false;
+    }
 
     fn diagnostic(s: *Server, r: *b.Reader, parent: ?usize, depth: u8) anyerror!void {
         if (depth > 64 or s.diagnostics.items.len >= 65536) return error.MacroDiagnosticLimit;
@@ -199,8 +212,8 @@ pub const Server = struct {
             .track_path => {
                 const path = try r.text();
                 s.refused = path;
-                const entry = s.paths.getEntry(path) orelse return error.UndeclaredMacroPath;
-                try s.tracked_paths.put(s.a, entry.key_ptr.*, {});
+                if (!s.paths.contains(path) and !s.granted(path)) return error.UndeclaredMacroPath;
+                if (!s.tracked_paths.contains(path)) try s.tracked_paths.put(s.a, try s.a.dupe(u8, path), {});
             },
             .ts_drop => _ = try s.resolve(try r.handle(b.Stream), true),
             .ts_clone, .ts_is_empty, .ts_into_trees => {
@@ -320,6 +333,9 @@ test "rust.host bridge streams consume handles and validate tracked inputs" {
     try t.expectError(error.UnknownBridgeSpan, s.dispatch("\x1b" ++ two, &bytes));
     try t.expectError(error.UndeclaredMacroPath, s.dispatch("\x01" ++ count ++ "x", &bytes));
     try t.expectError(error.UndeclaredMacroEnvironment, s.dispatch("\x00" ++ count ++ "v\x01", &bytes));
+    s.roots = &.{"/root"};
+    try t.expect(s.granted("file") and s.granted("/root/child"));
+    for ([_]S{ "/root2", "/root/../private", "../private", "/root//child" }) |path| try t.expect(!s.granted(path));
     try s.env.put(s.a, "v", null);
     try s.paths.put(s.a, "x", {});
     _ = try s.dispatch("\x00" ++ count ++ "v\x01", &bytes);

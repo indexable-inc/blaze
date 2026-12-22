@@ -75,14 +75,16 @@ pub const Image = struct {
     runtime: Runtime,
 };
 
+const Transcript = @import("records.zig").Transcript;
 const Record = struct { result: host.Output, generated: Digest };
 pub const Cache = struct {
     arena: A,
     runner: host.Runner,
+    store: ?Dir = null,
     records: std.AutoHashMapUnmanaged(Digest, Record) = .empty,
     executions: usize = 0,
 
-    batches: std.AutoHashMapUnmanaged(Digest, []const S) = .empty,
+    batches: std.AutoHashMapUnmanaged(Digest, host.batch.Response) = .empty,
 
     fn inputs(self: *Cache, a: A, library: S, source: S, out: S, env: []const Env, pin: ?Digest) !Digest {
         const io = self.runner.io;
@@ -93,6 +95,9 @@ pub const Cache = struct {
         }
         add(&h, source);
         add(&h, &try snapshot(a, io, source));
+        var count: [8]u8 = undefined;
+        std.mem.writeInt(u64, &count, self.runner.reads.len, .little);
+        add(&h, &count);
         for (self.runner.reads) |path| {
             add(&h, path);
             add(&h, &try snapshot(a, io, path));
@@ -106,18 +111,33 @@ pub const Cache = struct {
         return finish(&h);
     }
 
-    pub fn expand(self: *Cache, image: S, source: S, out: S, env: []const Env, requests: []const host.batch.Request) ![]const S {
+    pub fn expand(self: *Cache, image: S, source: S, out: S, env: []const Env, requests: []const host.batch.Request) !host.batch.Response {
         var tmp = std.heap.ArenaAllocator.init(self.arena);
         defer tmp.deinit();
         const a = tmp.allocator();
-        const packet = try host.batch.encode(a, requests);
+        const packet = try host.batch.encode(a, requests, source, out, self.runner.reads, env);
         var h = Hash.init(.{});
         add(&h, &try self.inputs(a, image, source, out, env, null));
+        add(&h, "macro-batch-v1");
         add(&h, packet);
         const key = finish(&h);
         if (self.batches.get(key)) |frames| return frames;
-        self.executions += 1;
-        const result = try self.runner.expand(self.arena, image, source, out, env, packet, requests);
+        const io = self.runner.io;
+        const saved = if (self.store) |dir| try Transcript.load(self.arena, dir, io, key) else null;
+        const result = if (saved) |record| blk: {
+            const generated = try snapshot(a, io, out);
+            if (!std.mem.eql(u8, &generated, &record.generated)) return error.ChangedHostOutput;
+            break :blk try host.Runner.response(self.arena, record.stdout, requests);
+        } else blk: {
+            self.executions += 1;
+            const raw = try self.runner.expand(self.arena, image, source, out, env, packet);
+            const parsed = try host.Runner.response(self.arena, raw.stdout, requests);
+            if (self.store) |dir| {
+                const transcript = Transcript{ .generated = try snapshot(a, io, out), .stdout = raw.stdout, .stderr = raw.stderr };
+                try transcript.publish(dir, io, key);
+            }
+            break :blk parsed;
+        };
         try self.batches.put(self.arena, key, result);
         return result;
     }
@@ -129,6 +149,7 @@ pub const Cache = struct {
         const io = self.runner.io;
         const out = image.runtime.out_dir;
         var identity = Hash.init(.{});
+        add(&identity, "script-v1");
         add(&identity, &image.module_id);
         add(&identity, &try self.inputs(a, image.library, image.source, out, env, if (image.runtime.native) |native| native.pin else null));
         const key = finish(&identity);
@@ -137,14 +158,23 @@ pub const Cache = struct {
             if (!std.mem.eql(u8, &generated, &record.generated)) return error.ChangedHostOutput;
             return record.result;
         }
-        var root = try Dir.cwd().openDir(io, out, .{ .iterate = true, .follow_symlinks = false });
-        defer root.close(io);
-        var it = root.iterate();
-        if (try it.next(io) != null) return error.ExpectedFreshOutput;
-        self.executions += 1;
-        var result = try self.runner.run(self.arena, image.library, image.source, out, env);
+        const saved = if (self.store) |dir| try Transcript.load(self.arena, dir, io, key) else null;
+        var result = if (saved) |entry| try self.runner.parse(self.arena, out, entry.stdout, entry.stderr) else blk: {
+            var root = try Dir.cwd().openDir(io, out, .{ .iterate = true, .follow_symlinks = false });
+            defer root.close(io);
+            var it = root.iterate();
+            if (try it.next(io) != null) return error.ExpectedFreshOutput;
+            self.executions += 1;
+            break :blk try self.runner.run(self.arena, image.library, image.source, out, env);
+        };
         result.out_dir = try self.arena.dupe(u8, out);
         const generated = try snapshot(a, io, out);
+        if (saved) |entry| {
+            if (!std.mem.eql(u8, &generated, &entry.generated)) return error.ChangedHostOutput;
+        } else if (self.store) |dir| {
+            const transcript = Transcript{ .generated = generated, .stdout = result.stdout, .stderr = result.stderr };
+            try transcript.publish(dir, io, key);
+        }
         var h = Hash.init(.{});
         add(&h, &result.digest);
         add(&h, &key);
@@ -154,10 +184,39 @@ pub const Cache = struct {
         return result;
     }
 
+    /// Script dependencies do not enter the target crate namespace.
+    /// Only visit units required to produce the selected targets' build outputs.
+    pub fn required(a: A, units: []const Unit, targets: []const bool) ![]bool {
+        if (units.len != targets.len) return error.InvalidHostTargetCount;
+        const need = try a.alloc(bool, units.len);
+        @memset(need, false);
+        var index = units.len;
+        while (index != 0) {
+            index -= 1;
+            const unit = units[index];
+            if (!need[index] and !targets[index]) continue;
+            if (unit.build_script) |id| {
+                if (id >= index or units[id].target.kind != .build) return error.InvalidBuildOrder;
+                need[id] = true;
+            }
+            if (!need[index]) continue;
+            for (unit.dependencies) |dep| {
+                if (dep.unit >= index) return error.InvalidBuildOrder;
+                need[dep.unit] = true;
+            }
+            for (unit.metadata_sources) |src| {
+                if (src.script >= index or units[src.script].target.kind != .build) return error.InvalidBuildOrder;
+                need[src.script] = true;
+            }
+        }
+        return need;
+    }
+
     /// Images are supplied by unit number. Metadata comes only from earlier
     /// scripts, never from a sibling or an ambient environment variable.
-    pub fn execute(self: *Cache, a: A, compiler: Digest, units: []const Unit, images: []const ?Image) ![]const ?host.Output {
+    pub fn execute(self: *Cache, a: A, compiler: Digest, units: []const Unit, targets: []const bool, images: []const ?Image) ![]const ?host.Output {
         if (images.len != units.len) return error.InvalidHostImageCount;
+        const need = try required(a, units, targets);
         const outputs = try a.alloc(?host.Output, units.len);
         const metadata = try a.alloc(?[]const Env, units.len);
         @memset(outputs, null);
@@ -165,6 +224,7 @@ pub const Cache = struct {
         var planner = host.modules.Planner{ .a = a, .io = self.runner.io, .compiler = compiler };
         const ids = try a.alloc(Digest, units.len);
         for (units, images, 0..) |unit, maybe, index| {
+            if (!need[index]) continue;
             const completed = if (unit.build_script) |id| blk: {
                 if (id >= index) return error.InvalidBuildOrder;
                 break :blk (outputs[id] orelse return error.MissingBuildScriptOutput).digest;

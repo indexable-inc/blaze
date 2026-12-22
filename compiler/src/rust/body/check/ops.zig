@@ -123,7 +123,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         const target = c.ts.get(y.fn_ptr.sig).sig;
         var actual = c.ts.get(cl.signature.sig).sig;
         actual.flags.is_unsafe = target.flags.is_unsafe;
-        if (y.fn_ptr.regions != 0 or !try eq(&c.table, try c.ts.make(.{ .sig = actual }), y.fn_ptr.sig)) return c.fault(e, .mismatched_types, a, b);
+        if (y.fn_ptr.regions != cl.signature.regions or !try eq(&c.table, try c.ts.make(.{ .sig = actual }), y.fn_ptr.sig)) return c.fault(e, .mismatched_types, a, b);
         try c.adjust(e, .{ .closure_fn = .{ .is_unsafe = target.flags.is_unsafe } }, b);
         return b;
     }

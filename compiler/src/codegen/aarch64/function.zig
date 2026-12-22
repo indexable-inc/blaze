@@ -216,8 +216,7 @@ pub fn compileFunction(
                 }
             }
             switch (op) {
-                .block, .phi, .param, .argument_area, .nop => {},
-                .stack_alloc => if (auxs[i] == ssa.SYSV_SAVE) return error.UnsupportedOp,
+                .block, .phi, .param, .argument_area, .stack_alloc, .nop => {},
                 .atomic_fence => {
                     if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
                     try code.append(allocator, enc.dmbIsh());

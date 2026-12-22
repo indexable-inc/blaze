@@ -410,6 +410,14 @@ pub fn moduleName(c: *const Crate, scope: ids.Def) ![]const u8 {
 }
 
 pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: Place, start: u32, end: u32) !Tokens {
+    return expandInner(c, h, scope, name, p, start, end) catch |err| {
+        if (err != error.EagerRecursionLimit) return err;
+        try c.fault(p, .recursion_limit, name);
+        return error.BuiltinReported;
+    };
+}
+
+fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: Place, start: u32, end: u32) !Tokens {
     const v = c.view(p.buffer);
     var at = p;
     while (!c.builtins.files.contains(at.buffer) and c.sources()[@backingInt(at.buffer)].from == .call) at = c.sources()[@backingInt(at.buffer)].from.call;
@@ -480,6 +488,17 @@ test "rust.builtin resolved aliases keep derive methods, user operands and progr
             \\#[derive(Dup,Same)] enum E {A=5,B(u32)=1}
             \\#[derive(Dup,Same)] struct Names {__Packed:u8,__Return:u16}
             \\#[derive(Dup)] enum Choice {__Fmt,__Disc(u8)}
+            \\struct Outcome;
+            \\#[rustc_diagnostic_item="Formatter"] struct Sink<'a>(&'a ());
+            \\#[rustc_diagnostic_item="Debug"] trait Inspect {fn show(&self,s:&mut Sink<'_>)->Outcome;}
+            \\trait Other {}
+            \\impl<'a> Sink<'a> {
+            \\    fn wrong(&mut self,n:&str,v:&[&dyn Other])->Outcome {Outcome}
+            \\    fn positional(&mut self,n:&str,v:&[&dyn Inspect])->Outcome {Outcome}
+            \\    fn named(&mut self,n:&str,k:&[&str],v:&[&dyn Inspect])->Outcome {Outcome}
+            \\}
+            \\#[rustc_builtin_macro(Debug)] pub macro Show($t:item){}
+            \\#[derive(Show)] struct Report(u8);
             \\#[lang="panic"] fn fail(x:&str)->!{loop{}}
             \\#[lang="panic_fmt"] fn report(x:&str)->!{loop{}}
             \\#[rustc_builtin_macro(assert)] macro_rules! check {()=>{}}
@@ -501,13 +520,13 @@ test "rust.builtin resolved aliases keep derive methods, user operands and progr
     try std.testing.expectEqual(1, c.faults().len);
     try std.testing.expectEqualStrings("diagnostic", c.faults()[0].text);
     try std.testing.expectEqual(2, c.builtins.inputs.count());
-    try std.testing.expectEqual(11, std.mem.countScalar(@import("defs.zig").Kind, c.rows.items(.kind), .impl));
-    const field = try c.intern("__Return");
+    try std.testing.expectEqual(13, std.mem.countScalar(@import("defs.zig").Kind, c.rows.items(.kind), .impl));
+    const field = try c.intern("__Packed");
     var copies: usize = 0;
-    for (c.sources()) |src| {
+    for (c.sources(), 0..) |src, buffer| {
         if (src.from != .call) continue;
         for (src.tokens.text, 0..) |word, i| {
-            if (word != field) continue;
+            if (word != field or c.direct.contains(.{ .buffer = @fromBackingInt(@as(u32, @intCast(buffer))), .token = @intCast(i) })) continue;
             const span = src.tokens.origin.?[i].span;
             try std.testing.expectEqual(field, c.view(span.buffer).tokens.text[span.token]);
             copies += 1;
