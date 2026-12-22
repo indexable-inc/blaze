@@ -197,3 +197,46 @@ test "rust.items impl elision binds independent early regions across self and tr
         if (q.kind(other) == .impl and other != d) try t.expectEqual(0, (try q.generics(other)).count());
     }
 }
+
+test "rust.items inline constants keep their syntactic expectation after expansion" {
+    const front = @import("../names/crate.zig");
+    const Input = struct {
+        fn read(_: std.mem.Allocator, _: []const u8) ![]const u8 {
+            return
+            \\macro_rules! check { () => { 1 } }
+            \\struct Wrapper<const N:usize>([u8; N]);
+            \\fn f() {
+            \\    const { check!(); };
+            \\    if const { true } {}
+            \\    let _ = [0; const { 2 }];
+            \\    let _ = const { 3 };
+            \\    let _ = const { 3 as u32 };
+            \\    let _ = const { Wrapper([1, 2, 3]) };
+            \\}
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(front.Symbols);
+    try symbols.init(a);
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    const cr = try front.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .file = "lib.rs", .name = "input", .read = Input.read, .edition = .rust2021 });
+    try t.expectEqual(0, cr.faults().len);
+    var db = try items.Database(front.Crate).init(a, symbols, global, &.{&cr}, &.{cr.rows.len}, 1);
+    var q = db.worker(a, 0);
+    const expected = [_]?ty.Term{ .unit, .bool, .usize, null, .prim(.u32) };
+    var count: usize = 0;
+    for (db.definitions) |d| {
+        if (q.kind(d) != .anon_const or q.kind(q.row(d).parent) != .fn_) continue;
+        if (count == expected.len) {
+            const result = q.types.get(try q.typeOf(d)).adt;
+            const n = q.types.items(result.args)[0].term();
+            try t.expectEqual(3, q.types.get(n).ct_int.w0);
+        } else if (expected[count]) |term| try t.expectEqual(term, try q.typeOf(d)) else try t.expectError(error.Reported, q.typeOf(d));
+        count += 1;
+    }
+    try t.expectEqual(expected.len + 1, count);
+}

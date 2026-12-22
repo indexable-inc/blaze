@@ -384,3 +384,67 @@ test "rust.items constant radix separators suffix and overflow" {
     try t.expectError(error.Mismatch, number("12u64", expected));
     try t.expectError(error.Overflow, number("340282366920938463463374607431768211456", expected));
 }
+
+fn unparen(tr: *const tree.Tree, n: Index) Index {
+    var i = n;
+    while (i != .none and tr.tag(i) == .expr_paren) i = tr.as(.expr_paren, i).value;
+    return i;
+}
+
+// Only forms whose type is fixed without contextual body inference.
+pub fn inlineConstant(q: anytype, d: Def) Error!ty.Ty {
+    const tr = &q.source(d).tree;
+    const stmts = tr.list(q.node(d).block.stmts);
+    if (stmts.len == 0) return .unit;
+    const last = stmts[stmts.len - 1];
+    const tail = switch (tr.get(last)) {
+        .stmt_expr => |s| if (s.attrs.len != 0) return q.fail(d, "conditional inline constant tail") else if (s.semi == .yes) return .unit else unparen(tr, s.value),
+        .stmt_macro => |s| if (s.semi == .yes and s.attrs.len == 0) return .unit else return q.fail(d, "inline constant macro tail"),
+        .stmt_empty, .stmt_let => return .unit,
+        else => return q.fail(d, "inline constant requires body inference"),
+    };
+    if (tail == .none) return q.fail(d, "missing inline constant tail");
+    switch (tr.get(tail)) {
+        .expr_cast => |x| {
+            if (tr.tag(x.ty) == .ty_path) {
+                const p = q.path(d, tr.as(.ty_path, x.ty).path) orelse return q.fail(d, "inline cast type");
+                if (p.unresolved == 0 and p.res == .prim) return .prim(p.res.prim);
+            }
+        },
+        .expr_tuple => |x| if (x.elems.len == 0) return .unit,
+        .expr_if => |x| if (x.else_ == .none) return .unit,
+        .expr_binary => |x| switch (x.op) {
+            .eq, .ne, .lt, .le, .gt, .ge, .and_, .or_ => return .bool,
+            .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr => {},
+        },
+        .expr_call => |call| if (try arrayConstructor(q, d, tr, call)) |result| return result,
+        else => {},
+    }
+    return q.fail(d, "inline constant requires body inference");
+}
+
+// A tuple constructor taking [T; N] fixes its sole const argument from
+// the arity of the literal. The body still checks the element expressions.
+fn arrayConstructor(q: anytype, d: Def, tr: *const tree.Tree, call: @FieldType(tree.Node, "expr_call")) Error!?ty.Ty {
+    if (call.args.len != 1 or tr.tag(call.callee) != .expr_path) return null;
+    const path = tr.as(.expr_path, call.callee).path;
+    const p = q.path(d, path) orelse return null;
+    if (p.unresolved != 0 or p.res != .def or q.kind(p.res.def) != .constructor) return null;
+    for (tr.list(tr.as(.path, path).segments)) |seg| if (tr.as(.segment, seg).args != .none) return null;
+    const arg = unparen(tr, tr.list(call.args)[0]);
+    if (arg == .none or tr.tag(arg) != .expr_array) return null;
+    const elems = tr.as(.expr_array, arg).elems;
+    for (tr.list(elems)) |e| if (tr.tag(e) == .expr_attrs) return null;
+    const owner = q.parent(p.res.def) orelse return null;
+    if (q.kind(owner) != .struct_) return null;
+    const g = try q.generics(owner);
+    if (g.count() != 1 or g.at(0).sort != .const_ or try q.typeOf(g.at(0).def) != ty.Term.usize) return null;
+    const args = q.types.items(q.types.get((try q.signature(p.res.def)).sig).sig.tys);
+    if (args.len != 2) return null;
+    const array = q.types.get(args[0].term());
+    if (array != .array) return null;
+    const n = q.types.get(array.array.len);
+    if (n != .ct_param or n.ct_param.index != 0) return null;
+    const len = try q.types.make(.{ .ct_int = .{ .ty = .usize, .w0 = elems.len, .w1 = 0, .w2 = 0, .w3 = 0 } });
+    return try q.types.make(.{ .adt = .{ .def = owner, .args = try q.types.list(&.{.of(.const_, len)}) } });
+}
