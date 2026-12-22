@@ -261,9 +261,24 @@ fn judged(ts: ty.Types, q: anytype, f: Fault) !Fault {
     if (comptime @TypeOf(q) != @TypeOf(null)) if (f.of) |t| if (try @import("../items/wf.zig").unexpanded(q, ts, t)) return error.GapUnexpandedMacro;
     return f;
 }
+/// E0320 at the first local whose type has no end, or at a temporary if none has a name. One that is only moved
+/// counts too.
+fn unending(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !?Fault {
+    var last: ?ty.Ty = null;
+    var found: ?Fault = null;
+    for (b.locals) |l| {
+        if (found == null and l.ty == last or found != null and l.name == .empty or facts.behavior.get(l.ty) != .drop) continue;
+        last = l.ty;
+        if (!try @import("check/reach.zig").endless(a, ts, q, facts.cache orelse return error.MissingSolverCache, l.ty)) continue;
+        found = .{ .code = .unending, .origin = l.origin };
+        if (l.name != .empty) break;
+    }
+    return found;
+}
 fn checked(a: std.mem.Allocator, ts: ty.Types, b: *g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !?Fault {
     if (try @import("check/access.zig").check(a, ts, b)) |f| return f;
     if (comptime @TypeOf(q) != @TypeOf(null)) {
+        if (try unending(a, ts, b, q, facts)) |f| return f;
         const prove = @import("check/loans.zig").prove;
         const cache = facts.cache orelse return error.MissingSolverCache;
         var proof = try prove(a, ts, q, cache, b, &facts);

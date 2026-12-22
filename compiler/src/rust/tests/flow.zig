@@ -881,6 +881,35 @@ test "rust.flow a loan holds while a live local has it" {
     });
 }
 
+// Every row was run through rustc, with `Box` for `Bx`.
+test "rust.flow a value that owns ever larger types without end cannot be dropped" {
+    const items = " #[lang=\"phantom_data\"] struct Ph<T>; #[lang=\"manually_drop\"] struct Md<T>(T); struct Bx<T>(*mut T,Ph<T>); unsafe impl<#[may_dangle] T> D for Bx<T>{fn release(&mut self){}} struct Z; impl D for Z{fn release(&mut self){}} struct V<T>(T); struct F<T>(T,Bx<F<V<T>>>);";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ " fn f(x:F<u8>) {}" ++ items, 320 },
+        .{ " fn f<T>(x:F<T>) {}" ++ items, 320 },
+        .{ " fn f(x:&F<u8>) {}" ++ items, 0 },
+        .{ " fn f(x:*mut F<u8>) {}" ++ items, 0 },
+        .{ " fn f(x:Md<F<u8>>) {}" ++ items, 0 },
+        .{ " fn f(x:Bx<V<F<u8>>>) {}" ++ items, 320 },
+        // What holds one, with parameters and without.
+        .{ " fn f(x:Rr) {} struct Rr(Ss); struct Ss(F<u8>);" ++ items, 320 },
+        .{ " fn f(x:Rr<u8>) {} struct Rr<T>(Ss<T>); struct Ss<T>(Bx<F<T>>);" ++ items, 320 },
+        // Aa circle of two, through a lifetime, and through what has a destructor that uses its argument.
+        .{ " fn f(x:Aa<u8>) {} struct Aa<T>(Bx<Bb<T>>); struct Bb<T>(Bx<Aa<(T,)>>);" ++ items, 320 },
+        .{ " fn f(x:Aa<'static,u8>) {} struct Aa<'a,T:'a>(&'a T,Bx<Aa<'a,&'a T>>);" ++ items, 320 },
+        .{ " fn f(x:Aa<u8>) {} struct Aa<T>(T,Bx<Dr<Aa<(T,)>>>); struct Dr<T>(T); impl<T> D for Dr<T>{fn release(&mut self){}}" ++ items, 320 },
+        .{ " fn f(x:Aa<u8>) {} struct Aa<T>(T,Bx<Aa<fn(T)>>);" ++ items, 320 },
+        // The circles that end.
+        .{ " fn f(x:Aa<u8>) {} struct Aa<T>(T,Bx<Aa<T>>);" ++ items, 0 },
+        .{ " fn f(x:Aa<u8>) {} struct Aa<T>(T,Bx<Aa<V<u8>>>);" ++ items, 0 },
+        .{ " fn f(x:Aa<u8,u16>) {} struct Aa<T,U>(T,U,Bx<Aa<U,T>>);" ++ items, 0 },
+        .{ " fn f(x:Aa<u8,u16>) {} struct Aa<T,U>(T,U,Bx<Aa<U,V<u8>>>);" ++ items, 0 },
+        // Not owned.
+        .{ " fn f(x:Aa<u8>) {} struct Aa<T>(T,Z,*const Aa<V<T>>);" ++ items, 0 },
+        .{ " fn f(x:Aa<u8>) {} struct Aa<T>(T,Z,fn(Aa<V<T>>));" ++ items, 0 },
+    });
+}
+
 // Every row was run through rustc.
 test "rust.flow a refused borrow names what holds it: a destructor, a closure or the function" {
     const items = " struct G<'a>(&'a mut i32); impl<'a> D for G<'a>{fn release(&mut self){}} struct N<'a>(&'a mut i32); struct O<T>(T); impl<T> D for O<T>{fn release(&mut self){}} fn st<F:Fn()->i32+'static>(_:F){}";
