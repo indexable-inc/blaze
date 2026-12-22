@@ -219,7 +219,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
             helpers = try formatting(c, h, method);
             const fun = c.text(c.row(method).name);
             try out.print(a, "fn {s}(&self,__fmt:&mut __Fmt<'_>)->__Return{{", .{fun});
-            try construct.write(c, p, &out, .debug, is_packed, fun);
+            try construct.writeDebug(c, p, &out, is_packed, h.text(h.row(helpers.record).name), h.text(h.row(helpers.tuple).name));
             try out.append(a, '}');
         },
         .Hash => {
@@ -257,13 +257,11 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
     const ds = try c.intern("__Disc");
     const fs = try c.intern("__Fmt");
     const rs = try c.intern("__Return");
-    const record = try c.intern("__Record");
-    const tuple = try c.intern("__Tuple");
     for (v.tokens.text, origins, 0..) |s, *o, i| {
         o.* = origin;
         o.joint = v.origin(@intCast(i)).joint;
         if (s == .empty or v.tokens.tags[i] == .raw_ident) continue;
-        const def = if (s == ts) (if (v.tokens.tags[i + 1] == .colon_colon) method else trait) else if (s == es) equality else if (s == ps) copy else if (s == ms) marker else if (s == hs) state else if (s == os) ordering else if (s == qs) option else if (s == ds) disc else if (s == fs) helpers.receiver else if (s == rs) helpers.result else if (s == record) helpers.record else if (s == tuple) helpers.tuple else continue;
+        const def = if (s == ts) (if (v.tokens.tags[i + 1] == .colon_colon) method else trait) else if (s == es) equality else if (s == ps) copy else if (s == ms) marker else if (s == hs) state else if (s == os) ordering else if (s == qs) option else if (s == ds) disc else if (s == fs) helpers.receiver else if (s == rs) helpers.result else continue;
         if (def == Def.none) return error.DeriveBindingCollision;
         try c.direct.put(a, .{ .buffer = target, .token = @intCast(i) }, def);
     }

@@ -9,6 +9,14 @@ const Str = []const u8;
 const Kind = enum { clone, default, equal, hash, order, check, debug };
 
 pub fn write(c: *Crate, p: Place, out: *std.ArrayList(u8), kind: Kind, packed_: bool, method: Str) !void {
+    return writeBody(c, p, out, kind, packed_, method, "");
+}
+
+pub fn writeDebug(c: *Crate, p: Place, out: *std.ArrayList(u8), packed_: bool, record: Str, tuple: Str) !void {
+    return writeBody(c, p, out, .debug, packed_, record, tuple);
+}
+
+fn writeBody(c: *Crate, p: Place, out: *std.ArrayList(u8), kind: Kind, packed_: bool, method: Str, tuple: Str) !void {
     const w: Writer = .{
         .c = c,
         .t = c.ast(p.buffer),
@@ -16,6 +24,7 @@ pub fn write(c: *Crate, p: Place, out: *std.ArrayList(u8), kind: Kind, packed_: 
         .out = out,
         .kind = kind,
         .method = method,
+        .tuple = tuple,
         .item = p,
         .is_packed = packed_,
     };
@@ -40,6 +49,7 @@ const Writer = struct {
     out: *std.ArrayList(u8),
     kind: Kind,
     method: Str,
+    tuple: Str,
     item: Place,
     is_packed: bool,
 
@@ -160,7 +170,10 @@ const Writer = struct {
     fn debug(w: Writer, name: ?tree.Token, data: Shape) !void {
         const record = std.mem.eql(u8, data.open, "{");
         const tok = name orelse w.t.as(.item_struct, w.item.node).name;
-        try w.put(if (record) "__Record(__fmt," else "__Tuple(__fmt,");
+        // The receiver supplies the lifetime of the inherent impl.
+        try w.put("__fmt.");
+        try w.put(if (record) w.method else w.tuple);
+        try w.put("(");
         try w.out.print(w.c.a, "\"{s}\",", .{w.v.word(@backingInt(tok))});
         if (record) {
             try w.put("&[");
@@ -306,13 +319,14 @@ test "rust.builtin packed copies and enum dispatch match expansion oracle" {
         .{ "Config", .default, false, "Self{a: __Trait::call(),..}" },
         .{ "S", .default, true, "Self(__Trait::call(),__Trait::call(),)" },
         .{ "S", .hash, true, "{__Trait::call(&({self.0}),__state);__Trait::call(&({self.1}),__state);}" },
-        .{ "S", .debug, true, "__Tuple(__fmt,\"S\",&[&&({self.0}),&&({self.1}),])" },
+        .{ "S", .debug, true, "__fmt.positional(\"S\",&[&&({self.0}),&&({self.1}),])" },
+        .{ "Config", .debug, false, "__fmt.named(\"Config\",&[\"a\",\"b\",],&[&&self.a,&&self.b,])" },
         .{ "E", .equal, false, "match (self,other) {(Self::A,Self::A)=>true,(Self::B(__a_0,),Self::B(__b_0,))=>__a_0 == __b_0,_ => false,}" },
         .{ "E", .clone, false, "match self {Self::A=>Self::A,Self::B(__a_0,)=>Self::B(__Trait::call(__a_0),),}" },
     }) |case| {
         const r = c.lookup(c.table.root, .types, try c.intern(case[0])) orelse return error.MissingTarget;
         var out: std.ArrayList(u8) = .empty;
-        try write(&c, c.row(r.def).place, &out, case[1], case[2], "call");
+        if (case[1] == .debug) try writeDebug(&c, c.row(r.def).place, &out, case[2], "named", "positional") else try write(&c, c.row(r.def).place, &out, case[1], case[2], "call");
         try t.expectEqualStrings(case[3], out.items);
     }
 }
