@@ -400,7 +400,7 @@ pub fn deferProjections(c: anytype, at: Expr, term: T) !T {
         const alias = switch (c.ts.get(o.alias)) {
             .alias => |a| a,
             .ct_unevaluated => {
-                const literal = try @import("../../types/solve/constant.zig").literal(c.q, o.alias, c.ts);
+                const literal = try @import("../../types/solve/constant.zig").value(c.q, o.alias, c.ts);
                 try c.table.bind(o.target, literal orelse o.alias);
                 continue;
             },

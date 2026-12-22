@@ -13,6 +13,7 @@ const outlives = @import("../outlives.zig");
 const eq = relate.eq;
 const bounds = @import("bounds.zig");
 const builtin = @import("builtin.zig");
+pub const constItem = builtin.constItem;
 const integer = @import("integer.zig");
 const Term = ty.Term;
 const Arg = ty.Arg;
@@ -178,6 +179,14 @@ pub fn Solver(comptime Q: type) type {
             return ok;
         }
         pub fn prove(s: *Self, input: Term) anyerror!Result {
+            const result = try s.search(input);
+            if (s.depth != 0 or s.table.loops.items.items.len == 0) return result;
+            return switch (result.status) {
+                .yes, .overflow => result,
+                .no, .ambiguous => try @import("../../ext/comptime/members.zig").prove(s, input) orelse result,
+            };
+        }
+        fn search(s: *Self, input: Term) anyerror!Result {
             const g = if (input.isLocal()) try s.table.resolve(input) else input;
             const global = !g.isLocal() and !s.env.isLocal();
             const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(g);
@@ -441,7 +450,7 @@ pub fn Solver(comptime Q: type) type {
                 for (mark..obligations.items.len) |i| {
                     const o = obligations.items[i];
                     if (s.ts.tag(o.alias) == .ct_unevaluated) {
-                        const literal = try @import("constant.zig").literal(s.q, o.alias, s.ts) orelse return error.UnevaluatedConstant;
+                        const literal = try @import("constant.zig").value(s.q, o.alias, s.ts) orelse return if (s.ts.flags(o.alias).has_infer) ambiguous else error.UnevaluatedConstant;
                         try s.table.bind(o.target, literal);
                         continue;
                     }

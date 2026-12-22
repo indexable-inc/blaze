@@ -96,6 +96,7 @@ pub fn Database(comptime Names: type) type {
             stack: std.ArrayList(cache.Step) = .empty,
             expansion: ?struct { owner: Def, depth: usize, buffer: ids.Buffer } = null,
             projection: ?*const @import("paths.zig").Projection = null,
+            evaluator: ?*@import("../mono/mod.zig").Queue = null,
             holding: @import("../ext/effects/holding.zig").Holding = .{},
 
             pub fn fail(q: *Q, d: Def, reason: []const u8) Error {

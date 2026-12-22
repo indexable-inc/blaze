@@ -23,6 +23,7 @@ pub const Table = struct {
     bounds: @import("solve/bounds.zig").Cache = .{},
     owed: std.ArrayList(@import("outlives.zig").Owed) = .empty,
     closures: IdMap(@import("../ids.zig").Def, @import("../items/query.zig").Callable) = .empty,
+    loops: @import("../ext/comptime/members.zig").Loops = .{},
     /// The terms compared here lost their regions, as in a body. A declared
     /// `'static` then compares as erased, and whoever relies on it owes it.
     erased: bool = false,
@@ -43,6 +44,7 @@ pub const Table = struct {
         self.bounds.deinit(self.a);
         self.owed.deinit(self.a);
         self.closures.deinit(self.a);
+        self.loops.items.deinit(self.a);
         self.rows.deinit(self.a);
         self.log.deinit(self.a);
         self.journal.deinit(self.a);

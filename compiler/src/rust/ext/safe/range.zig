@@ -343,13 +343,13 @@ fn Walk(comptime Q: type) type {
                 .item => |x| blk: {
                     if (x.promoted != null) break :blk null;
                     const open = try w.ts.make(.{ .ct_unevaluated = .{ .def = x.def, .args = x.args } });
-                    break :blk try @import("../../types/solve/constant.zig").literal(w.q, open, w.ts) orelse open;
+                    break :blk try @import("../../types/solve/constant.zig").value(w.q, open, w.ts) orelse open;
                 },
                 .zero_sized, .static, .bytes => null,
             };
             const r = w.typeRange(k.ty);
             if (term) |v| if (w.ts.tag(v) == .ct_unevaluated) {
-                term = try @import("../../types/solve/constant.zig").literal(w.q, v, w.ts) orelse v;
+                term = try @import("../../types/solve/constant.zig").value(w.q, v, w.ts) orelse v;
             };
             if (term) |v| {
                 if (w.ts.tag(v) == .ct_int and w.integer(k.ty)) {

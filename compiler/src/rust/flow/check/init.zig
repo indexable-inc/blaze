@@ -162,6 +162,12 @@ const Analysis = struct {
         return self.paths.nodes.len != 0 and self.paths.nodes[@backingInt(id)].first != .ret;
     }
 
+    fn divided(self: *Analysis, place: g.Place) bool {
+        var id = place.local;
+        for (self.body.projection(place)) |step| id = self.paths.ids.get(Key.of(id, step) orelse return false) orelse return false;
+        return self.partial(id);
+    }
+
     fn unlink(self: *Analysis, id: g.Local) g.Local {
         const node = &self.paths.nodes[@backingInt(id)];
         if (node.prev != .ret) self.paths.nodes[@backingInt(node.prev)].next = node.next else self.paths.nodes[@backingInt(node.parent)].first = node.next;
@@ -414,7 +420,7 @@ const Analysis = struct {
                     .ambiguous => self.owe(.linear_context),
                     .call => |c| {
                         self.plan.reached[@backingInt(id)] = true;
-                        if (self.partial(v.place.local) and self.fault == null) self.fault = .{ .origin = self.origin, .code = .moved };
+                        if (self.divided(v.place) and self.fault == null) self.fault = .{ .origin = self.origin, .code = .moved };
                         self.read(c.context);
                     },
                 } else {} else self.owe(owed);

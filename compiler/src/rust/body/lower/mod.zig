@@ -78,7 +78,7 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
     const body = n.unwrap() orelse return error.MissingBody;
     const inner = try b.expr(body);
     const value = if (deferred.len == 0) inner else try b.push(body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
-    return .{ .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items };
+    return .{ .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .unrolled = b.unrolled };
 }
 
 pub fn reserve(comptime T: type, a: A, items: *List(T), count: u32) Error!u32 {
@@ -112,6 +112,7 @@ fn Builder(comptime Names: type) type {
         bindings: IdMap(Place, h.Local) = .empty,
         labels: IdMap(Place, E) = .empty,
         children: IdMap(Place, ids.Def) = .empty,
+        unrolled: u32 = 0,
         builtins: builtin.State = .{},
         closures: []h.Closure = &.{},
         paths: []h.Path = &.{},
@@ -487,6 +488,7 @@ fn Builder(comptime Names: type) type {
                 .expr_call => |x| .{ .call = .{ .callee = try b.expr(x.callee), .args = try b.sequence(E, x.args, false) } },
                 .expr_method => |x| .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.sequence(E, x.args, false) } },
                 .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = if (x.part == .whole) b.text(x.name) else return error.InvalidField } },
+                .expr_member => |x| .{ .member = .{ .value = try b.expr(x.value), .member = try b.expr(x.member) } },
                 .expr_index => |x| .{ .index = .{ .value = try b.expr(x.value), .index = try b.expr(x.index) } },
                 .expr_if => |x| .{ .if_ = .{ .cond = try b.expr(x.cond), .then = try b.expr(x.then), .else_ = try b.opt(x.else_) } },
                 .expr_let => |x| .{ .let_ = .{ .pat = try b.pat(x.pat, false), .value = try b.expr(x.value) } },
@@ -530,7 +532,7 @@ fn Builder(comptime Names: type) type {
                     break :blk .{ .struct_ = .{ .path = try b.named(x.path), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .base = if (x.base != .none) .{ .value = try b.expr(x.base) } else if (x.rest == .yes) .rest else .none } };
                 },
                 .expr_yeet => return error.YeetExpression,
-                .expr_for => |x| try sugar.forLoop(b, i, x),
+                .expr_for => |x| if (x.kind == .@"inline") return @import("../../ext/comptime/lower.zig").loop(b, i, x) else try sugar.forLoop(b, i, x),
                 .expr_try => |x| try sugar.question(b, i, x.value),
                 .expr_await => |x| try sugar.awaitExpr(b, i, x.value),
                 .expr_builtin => |x| try builtin.lower(b, i, x),

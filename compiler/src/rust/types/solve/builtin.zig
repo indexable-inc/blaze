@@ -49,6 +49,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             return check(try relate.eq(s.table, p.is_projection.term.term(), out orelse return maybe), goal);
         },
         .pointee_sized, .destruct => return yes,
+        .blaze_struct => return check(try @import("../../ext/comptime/members.zig").reflectable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
         .sized, .meta_sized => {
             const meta = item == .meta_sized;
             switch (k) {
@@ -63,6 +64,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             return yes;
         },
         .tuple_trait => return check(k == .tuple, goal),
+        .plain_data, .zeroable => return bytes(s, tr, item == .plain_data, k, goal),
         .fn_ptr_trait => return check(k == .fn_ptr, goal),
         .copy, .clone => switch (k) {
             .prim => |v| return check(v != .str, goal),
@@ -219,6 +221,30 @@ fn all(s: anytype, req: Requirement, args: Term) anyerror!Result {
         }
     }
     return result;
+}
+
+/// `plain_data`: every byte pattern is a value and no byte is padding.
+/// `zeroable`: zero bytes are a value. A struct, enum or union has to ask with
+/// an impl, since its fields may keep a promise that raw bytes would break;
+/// `ext/safe/bytes.zig` proves that impl from the layout.
+fn bytes(s: anytype, tr: Def, plain: bool, k: ty.Kind, goal: Term) anyerror!?Result {
+    return switch (k) {
+        .prim => |p| check(switch (p) {
+            .str, .never => false,
+            .bool, .char => !plain,
+            else => true,
+        }, goal),
+        .infer => |v| if (v.kind == .general) maybe else yes,
+        .array => |a| try s.require(tr, a.elem),
+        .tuple => |x| if (x.elems == Term.no_args) yes else if (plain) check(false, goal) else try structural(s, .{ .tr = tr }, k),
+        .fn_def => yes,
+        .arbitrary_int => check(!plain, goal),
+        .ptr => |p| if (plain) check(false, goal) else try s.require(s.q.lang(.sized) orelse return error.MissingSized, p.ty),
+        .adt => |a| if ((try s.q.adt(a.def)).flags.phantom_data) yes else null,
+        .alias, .param, .placeholder, .err => null,
+        // A pattern type leaves out some values, and a capture list has no fixed layout.
+        else => check(false, goal),
+    };
 }
 
 fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {

@@ -1,7 +1,8 @@
 //! What a confined build script sees as `rustc`. It answers version and
 //! status-only requests with this front end and runs under the script's own
 //! sandbox, so it can read only what the script can.
-//! `BLAZE_LIBRARY` names the pinned library, which must be a read grant.
+//! `BLAZE_LIBRARY` names the pinned library and `BLAZE_LIBRARY_OUTPUTS` what
+//! its own scripts printed, by unit number. Both must be read grants.
 const std = @import("std");
 const probe = @import("rust/host/probe.zig");
 const host = @import("rust/host/mod.zig");
@@ -61,6 +62,17 @@ fn answer(a: A, args: []const S, out: S, env: *const std.process.Environ.Map) !p
         ctx.cfg = .{ .flags = flags.items, .values = values.items };
         var session = try Session.init(a, &.{});
         var plan = try Session.sysroot(a, files, base, read);
+        const recorded = env.get("BLAZE_LIBRARY_OUTPUTS") orelse return error.MissingProbeLibrary;
+        const scripts = try a.alloc(?host.Output, plan.units.len);
+        @memset(scripts, null);
+        for (plan.units, plan.needed) |unit, needed| {
+            if (!needed) continue;
+            const index = unit.build_script orelse continue;
+            const stdout = try read(a, try std.fmt.allocPrint(a, "{s}/{d}", .{ recorded, index }));
+            // The driver refuses a library whose scripts wrote files.
+            scripts[index] = .{ .digest = @splat(0), .out_dir = recorded, .ordered = try host.directives.parse(a, stdout), .stderr = "", .stdout = stdout };
+        }
+        plan.scripts = scripts;
         while (try plan.next(&session, read)) |crate| {
             for (crate.faults()) |fault| if (fault.code == .gap) return error.IncompleteProbeLibrary;
         }
