@@ -318,12 +318,19 @@ test "rust.code statics lie in the sections they name, and start functions run b
     const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
     const main = " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { unsafe { run() } }";
     const list = "#[used] #[unsafe(link_section=\"__DATA,__list\")] static ";
+    const asm_ = "#[rustc_builtin_macro] macro_rules! global_asm{()=>{}} ";
     const bounds = " unsafe extern \"C\" { #[link_name=\"\\x01section$start$__DATA$__list\"] static FIRST: i32; #[link_name=\"\\x01section$end$__DATA$__list\"] static LAST: i32; } ";
     inline for (.{
         // Nothing names either static or the functions.
         .{ "static mut N: i32 = 1; const _: () = { #[used] #[unsafe(link_section=\"__DATA,__mod_init_func,mod_init_funcs\")] static A: extern \"C\" fn() = { extern \"C\" fn a() { unsafe { N = N * 10; } } a }; }; #[used] #[link_section=\"__DATA,__mod_init_func\"] static B: fn() = b; fn b() { unsafe { N = N + 5; } } unsafe fn run()->i32{N}", 15, null },
         .{ list ++ "A: i32 = 5; static OTHER: i32 = 100; const _: () = { " ++ list ++ "B: i32 = 32; };" ++ bounds ++ "unsafe fn run()->i32{ let p = &raw const FIRST; let q = &raw const LAST; if q as usize - p as usize == 8 { *p + *((p as usize + 4) as *const i32) } else { OTHER } }", 37, null },
         .{ bounds ++ "unsafe fn run()->i32{ (&raw const LAST as usize - &raw const FIRST as usize) as i32 }", 0, null },
+        // Text puts words beside the static, in front of it.
+        .{ asm_ ++ "static X: i32 = 30; fn two()->i32{2} global_asm!(\".pushsection __DATA,__list,regular,no_dead_strip\\n.p2align 3\\n.quad {0}\\n.quad {1}\\n.long 5\\n.popsection\", sym X, sym two); " ++ list ++ "B: i32 = 0;" ++ bounds ++ "unsafe fn run()->i32{ let p = &raw const FIRST as usize; let q = &raw const LAST as usize; if q - p != 24 { return 1 } **(p as *const &i32) + (*((p + 8) as *const fn()->i32))() + *((p + 16) as *const i32) }", 37, null },
+        .{ asm_ ++ "global_asm!(\".pushsection __DATA,__mod_init_func\\n.quad 0\\n.popsection\"); unsafe fn run()->i32{ 0 }", 0, error.GapLinkSection },
+        .{ asm_ ++ "global_asm!(\".pushsection __DATA,__list\\na: .quad 0\\n.popsection\"); unsafe fn run()->i32{ 0 }", 0, error.GapAssembly },
+        .{ asm_ ++ "global_asm!(\".pushsection __DATA,__list\\n.quad 0\"); unsafe fn run()->i32{ 0 }", 0, error.GapAssembly },
+        .{ asm_ ++ "global_asm!(\".weak _other\"); unsafe fn run()->i32{ 0 }", 0, error.GapAssembly },
         .{ "#[used] #[unsafe(link_section=\"__TEXT,__words\")] static A: (i32, i32) = (30, 7); unsafe fn run()->i32{ A.0 + A.1 }", 37, null },
         .{ "#[used] #[unsafe(link_section=\"__TEXT,__words\")] static A: &i32 = &7; unsafe fn run()->i32{ 0 }", 0, error.GapLinkSection },
         .{ "#[used] #[unsafe(link_section=\"__DATA,__mod_term_func\")] static A: fn() = a; fn a() {} unsafe fn run()->i32{ 0 }", 0, error.GapLinkSection },
