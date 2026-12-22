@@ -28,6 +28,11 @@ pub fn attributes(c: *Crate, walk: anytype) !void {
         const d = try Def.init(c.options.id, @intCast(index));
         const row = c.row(d);
         if (row.kind == .constructor) continue;
+        if (row.kind == .assoc_fn and c.row(row.parent).kind == .impl) {
+            const method = c.text(row.name);
+            if (std.mem.startsWith(u8, method, "new_") and std.meta.stringToEnum(@import("../format.zig").Style, method[4..]) != null)
+                try c.builtins.format_methods.append(c.a, d);
+        }
         for (c.attrs(d)) |at| {
             const t = c.ast(at.buffer);
             if (t.tag(at.node) != .attr or c.proc(at) != null) continue;
