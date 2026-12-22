@@ -748,6 +748,9 @@ test "rust.body coerce arms, operands and tuple parts to the type that is wanted
         // An associated type is known by its value, in a parameter and in an argument.
         .{ "fn f(x:&<u8 as I>::X)->u8{x.x}", null },
         .{ "fn f(x:&'static mut u8){two(1u16,(x,1))}", null },
+        // The bounds of an associated type say what is behind it.
+        .{ "fn f<M:G>(x:M::P<H<u8>>)->u8{x.x} trait G{type P<T>:D<Target=T>;}", null },
+        .{ "fn f<M:G>(x:&M::P)->u8{x.x} trait G{type P;}", .no_field },
     };
     var table: Table = .{ .after = defs };
     inline for (cases) |case| table.row(case[0], case[1]);

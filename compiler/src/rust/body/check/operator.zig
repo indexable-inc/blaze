@@ -467,7 +467,7 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
                 try c.adjust(x.value, .{ .deref = null }, base);
                 continue;
             },
-            .param, .dynamic => {},
+            .param, .dynamic, .alias => {},
             .infer => return error.InferredFieldReceiver,
             else => return missing(c, e, base, hidden),
         }

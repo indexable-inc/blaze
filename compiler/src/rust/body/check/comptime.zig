@@ -70,7 +70,7 @@ pub fn member(c: anytype, e: E, x: @FieldType(hir.Node, "member")) anyerror!T {
                 try c.adjust(x.value, .{ .deref = null }, base);
                 continue;
             },
-            .adt, .param, .dynamic => {},
+            .adt, .param, .dynamic, .alias => {},
             .infer => return error.InferredFieldReceiver,
             else => return c.fault(e, .mismatched_types, base, container),
         }
