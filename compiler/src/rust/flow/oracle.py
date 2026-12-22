@@ -9,6 +9,8 @@ fixtures = Path(__file__).with_name("test.zig").read_text()
 cases = re.findall(r'\.\{ \.\w+, "(fn f(?:[^"\\]|\\.)+)", (\d+), (\d+) \}', fixtures)
 cases.extend((source, "0", result) if source.startswith("fn f()") else (source, result, None) for source, result in re.findall(
     r'\.\{ "((?:fn f|impl<)(?:[^"\\]|\\.)+)", (\d+) \}', fixtures))
+cases.extend((source, code, None) for source, code in re.findall(
+    r'\.\{ \.refused, "((?:fn f)(?:[^"\\]|\\.)+)", (\d+) \}', fixtures))
 rows = [line for line in fixtures.splitlines() if line.lstrip().startswith(".{") and ('"fn f' in line or '"impl<' in line)]
 assert rows and len(cases) == len(rows), "unrecognized flow oracle row"
 # Use the real traits for the drop and receiver-activation fixtures.

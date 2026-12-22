@@ -83,7 +83,11 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, 
         if (index >= c.args.len) return error.GapFormatSignature;
         try calls.put(a, i, .{ .argument = b.operands[c.args.start + index] });
     };
-    if (try @import("check/borrow.zig").check(a, b, ts, @TypeOf(q) != @TypeOf(null), calls, facts.formats.elem, facts.pin)) |f| return .{ .fault = f };
+    const proof = if (comptime @TypeOf(q) != @TypeOf(null)) try @import("check/loans.zig").prove(a, ts, q, b) else .conflict;
+    if (proof != .accepted) {
+        if (try @import("check/borrow.zig").check(a, b, ts, @TypeOf(q) != @TypeOf(null), calls, facts.formats.elem, facts.pin)) |f| return .{ .fault = f };
+        if (proof == .stored) return error.GapCallStoresLoan;
+    }
     if (comptime @TypeOf(q) != @TypeOf(null)) {
         if (try regions.check(a, ts, q, b, calls)) |f| return .{ .fault = f };
     }

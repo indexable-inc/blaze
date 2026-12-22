@@ -225,6 +225,40 @@ test "rust.flow typed bodies agree with rustc diagnostics and results" {
     }
 }
 
+// A refused row is an error in rustc. Flow reports it or names a gap.
+test "rust.flow loans through calls, aggregates and stores" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(x:&i32)->i32 {let v=wrap(x); *v.x+*v.x} struct V<'a>{x:&'a i32} fn wrap<'a>(x:&'a i32)->V<'a>{V{x}}", 0 },
+        .{ "fn f(mut x:i32)->i32 {let v=wrap(&x); let n=*v.x; x=2; n+x} struct V<'a>{x:&'a i32} fn wrap<'a>(x:&'a i32)->V<'a>{V{x}}", 0 },
+        .{ "fn f(mut x:i32)->i32 {let v=V{x:&x}; let n=*v.x; x=2; n+x} struct V<'a>{x:&'a i32}", 0 },
+        .{ "fn f(mut x:i32,y:i32)->i32 {let mut r=&y; set(&mut r,&y); let n=*r; x=2; n+x} fn set<'a>(r:&mut &'a i32,x:&'a i32){*r=x;}", 0 },
+        .{ "fn f(mut x:(i32,i32))->i32 {let a=&mut x.0; let b=V{x:&mut x.1}; *b.x=1; *a=2; *b.x} struct V<'a>{x:&'a mut i32}", 0 },
+        .{ "fn f(x:&mut (i32,i32))->i32 {let v=both(x); *v.0=1; *v.1=2; x.0+x.1} fn both<'a>(x:&'a mut (i32,i32))->(&'a mut i32,&'a mut i32){(&mut x.0,&mut x.1)}", 0 },
+        .{ "fn f(mut v:W)->i32 {let a=*v.next(); let b=*v.next(); a+b} struct W(i32); impl W{fn next(&mut self)->&mut i32{&mut self.0}}", 0 },
+        .{ "fn f(x:i32,y:i32)->i32 {let mut it=I{x:&x,y:&y}; let a=it.next(); let b=it.next(); *a+*b} struct I<'a>{x:&'a i32,y:&'a i32} impl<'a> I<'a>{fn next(&mut self)->&'a i32{let r=self.x; self.x=self.y; r}}", 0 },
+        .{ "fn f(mut v:W)->i32 {v.put(v.get()); v.get()} struct W(i32); impl W{fn put(&mut self,x:i32){self.0=x;} fn get(&self)->i32{self.0}}", 0 },
+        .{ "fn f(w:&mut W)->i32 {w.put(w.get()); w.get()} struct W(i32); impl W{fn put(&mut self,x:i32){self.0=x;} fn get(&self)->i32{self.0}}", 0 },
+        .{ "fn f(o:O)->i32 {match o {O::A(ref x)=>*x, O::B=>0}} enum O{A(i32),B}", 0 },
+    });
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f(mut x:i32)->i32 {let v=wrap(&x); x=2; *v.x} struct V<'a>{x:&'a i32} fn wrap<'a>(x:&'a i32)->V<'a>{V{x}}", 506 },
+        .{ .refused, "fn f(mut x:i32)->i32 {let v=V{x:&x}; x=2; *v.x} struct V<'a>{x:&'a i32}", 506 },
+        .{ .refused, "fn f(mut x:i32,y:i32)->i32 {let mut r=&y; set(&mut r,&x); x=2; *r} fn set<'a>(r:&mut &'a i32,x:&'a i32){*r=x;}", 506 },
+        .{ .refused, "fn f<'a>(mut r:&'a i32,y:i32)->&'a i32 {set(&mut r,&y); r} fn set<'a>(r:&mut &'a i32,x:&'a i32){*r=x;}", 597 },
+        .{ .refused, "fn f<'a>(r:&mut &'a i32,y:i32) {set(r,&y);} fn set<'a>(r:&mut &'a i32,x:&'a i32){*r=x;}", 597 },
+        .{ .refused, "fn f(mut x:i32)->i32 {let v=wrap(wrap(&x)); x=2; *v.x.x} struct V<T>{x:T} fn wrap<T>(x:T)->V<T>{V{x}}", 506 },
+        .{ .refused, "fn f(mut x:i32)->i32 {let a=V{x:&x}; let mut b=V{x:&1}; b.x=a.x; x=2; *b.x} struct V<'a>{x:&'a i32}", 506 },
+        .{ .refused, "fn f(x:i32) {keep(&x);} fn keep(_:&'static i32){}", 597 },
+        .{ .refused, "fn f(x:i32) {keep(&x);} fn keep<T:'static>(_:T){}", 597 },
+        .{ .refused, "fn f(mut w:W)->i32 {let a=w.next(); let b=w.next(); *a+*b} struct W(i32); impl W{fn next(&mut self)->&mut i32{&mut self.0}}", 499 },
+        .{ .refused, "fn f(mut w:W)->i32 {both(&w,&mut w)} struct W(i32); fn both(a:&W,_:&mut W)->i32{a.0}", 502 },
+        .{ .refused, "fn f(mut w:W)->i32 {let v=view(&w); w.0=2; *v.r} struct W(i32); struct V<'a>{r:&'a i32} fn view(w:&W)->V<'_>{V{r:&w.0}}", 506 },
+        .{ .refused, "fn f(mut w:W)->i32 {let v=short(&w); w.0=2; *v} struct W(i32); fn short<'a,'b:'a>(w:&'b W)->&'a i32{&w.0}", 506 },
+        .{ .refused, "fn f(y:i32)->i32 {let mut n=N{x:&y,y:1}; tie(&mut n); n.y} struct N<'a>{x:&'a i32,y:i32} fn tie<'a>(n:&'a mut N<'a>){n.x=&n.y;}", 503 },
+        .{ .refused, "fn f(mut x:i32)->i32 {let v:U=turn(V(&x)); x=2; *v.0} struct V<'a>(&'a i32); struct U<'a>(&'a i32); trait Turn<T>{fn turn(self)->T;} impl<'a> Turn<U<'a>> for V<'a>{fn turn(self)->U<'a>{U(self.0)}} fn turn<A:Turn<B>,B>(_:A)->B{loop{}}", 506 },
+    });
+}
+
 fn iteration(arena: *std.heap.ArenaAllocator, ts: ty.Types, b: *const Body) !usize {
     defer _ = arena.reset(.retain_capacity);
     const out = try flow.run(arena.allocator(), ts, &b.h, &b.types, .i32, .rust2024, true);
@@ -399,7 +433,9 @@ fn sources(comptime execute: bool, cases: anytype) !void {
     const symbols = try a.create(rust.names.Symbols);
     try symbols.init(a);
     const ts = try types(a);
-    for (cases) |case| {
+    for (cases) |row| {
+        const refused = @TypeOf(row[0]) != []const u8;
+        const case = if (refused) .{ row[1], row[2] } else row;
         errdefer std.debug.print("source: {s}\n", .{case[0]});
         Input.source = if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}}" });
         const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
@@ -418,7 +454,14 @@ fn sources(comptime execute: bool, cases: anytype) !void {
         const sig = try q.signature(h.owner);
         const terms = ts.items(ts.get(sig.sig).sig.tys);
         const output = try rust.types.fold.erase(ts, terms[terms.len - 1].term());
-        const out = try flow.family(a, ts, &q, &h, &checked, output, .rust2024, true, &children);
+        const out = flow.family(a, ts, &q, &h, &checked, output, .rust2024, true, &children) catch |e| {
+            if (refused) continue;
+            return e;
+        };
+        if (refused) {
+            try t.expect(out == .fault);
+            continue;
+        }
         if (!execute and case[1] != 0) {
             try t.expect(out == .fault);
             try t.expectEqual(case[1], @backingInt(out.fault.code));
