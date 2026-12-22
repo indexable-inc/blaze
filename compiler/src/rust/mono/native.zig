@@ -206,6 +206,9 @@ test "rust.mono code rung scores shared demands once in a package" {
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var out = std.Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{out.written()});
+    // The rung emits for this host only, and refuses the others by name.
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64)
+        return t.expectError(error.GapNativeTarget, ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1" }, &out.writer));
     try t.expectEqual(0, try ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1" }, &out.writer));
     try t.expect(std.mem.indexOf(u8, out.written(), "3 instances") != null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data =

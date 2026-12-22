@@ -27,7 +27,11 @@ pub const reduced = @embedFile("reduced.rs");
 pub const iterator_fixture = @embedFile("iterator.rs");
 pub const intrinsic_fixture = @embedFile("intrinsics.rs");
 
+/// Explicit roots occupy the first function ids, in request order.
+pub const Root = struct { name: S, scalar: rust.ty.Prim, arity: ?usize = null };
+
 pub const Product = struct {
+    roots: []const Root = &.{},
     test_mode: bool = false,
     entry: ssa.FnId = 0,
     module: ssa.Module = .{},
@@ -547,6 +551,24 @@ pub fn fromDatabase(a: A, db: *DB, root: *const rust.names.Crate, workers: ?*wor
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try root.intern("C"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
     queue.layout.normalizer = .{ .context = &queue, .run = Queue.normal };
     if (measurement) |m| return queue.measure(root, m.backing, m.coverage, workers);
+    if (out.roots.len != 0) {
+        if (out.test_mode) return error.ConflictingRoots;
+        for (out.roots, 0..) |request, i| {
+            const path = [_]rust.ids.Symbol{try root.intern(request.name)};
+            const found = root.table.resolve(root.table.root, .values, &path, false) orelse return error.MissingRoot;
+            if (found.unresolved != 0 or found.res != .def or q.kind(found.res.def) != .fn_) return error.InvalidRoot;
+            const d = found.res.def;
+            if ((try q.generics(d)).count() != 0) return error.GenericRoot;
+            const sig = queue.ts.get((try q.signature(d)).sig).sig;
+            const params = queue.ts.items(sig.tys);
+            if (sig.flags.variadic or sig.flags.is_unsafe or sig.abi != .empty) return error.InvalidRootAbi;
+            if (request.arity) |n| if (params.len - 1 != n) return error.InvalidRootArity;
+            for (params) |t| if (t.term() != T.prim(request.scalar)) return error.InvalidRootType;
+            try queue.seed(d);
+            if (queue.jobs.items.len != i + 1) return error.DuplicateRoot;
+        }
+        return queue.finish(workers);
+    }
     if (out.test_mode) return native.tests(&queue, root, workers);
     var wrap = false;
     {

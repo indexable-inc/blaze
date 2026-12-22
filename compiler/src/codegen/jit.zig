@@ -485,7 +485,6 @@ pub const Lazy = struct {
         body: ?usize = null,
         callers: std.ArrayList(u32) = .empty,
     };
-    lowering: ?struct { ctx: *anyopaque, request: *const fn (*anyopaque, Allocator, FnId) anyerror!void } = null,
     copied: usize = 0,
     vtables: usize = 0,
 
@@ -515,7 +514,7 @@ pub const Lazy = struct {
         if (!supported_host) return error.UnsupportedPlatform;
         const n = m.functions.items.len;
         if (n > data_base / stride) return error.BranchOutOfRange;
-        comptime std.debug.assert(ssa.Module.runtime_globals_size >= @import("../sema/runtime_helpers/common.zig").ALLOC_BUMP_END_OFF + 64);
+        comptime std.debug.assert(ssa.Module.runtime_globals_size >= @import("runtime.zig").ALLOC_BUMP_END_OFF + 64);
         self.* = .{ .allocator = a, .module = m, .cursor = n * stride, .initial_globals_len = m.globals.items.len };
         errdefer self.deinit();
         var out: CompiledModule = .{ .code_words = @intCast(self.cursor / 4) };
@@ -605,7 +604,6 @@ pub const Lazy = struct {
         defer self.lock.unlock();
         const slot = self.slots.items[id];
         if (@atomicLoad(usize, &slot.target, .acquire) != @intFromPtr(&blaze_lazy_enter)) return;
-        if (self.lowering) |l| try l.request(l.ctx, self.allocator, id);
         try self.syncModule();
         var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer scratch.deinit();

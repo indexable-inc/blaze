@@ -286,7 +286,7 @@ fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!
             error.InvalidCharacter => "invalid integer constant",
             error.Mismatch => "E0308",
         }),
-        .char_lit, .byte_lit => @import("../../front/lexer.zig").charValue(text) orelse return q.fail(d, "invalid character literal"),
+        .char_lit, .byte_lit => @import("../syntax/lexer.zig").charValue(text) orelse return q.fail(d, "invalid character literal"),
         else => return q.fail(d, "non-scalar const literal"),
     };
     if ((tag == .kw_true or tag == .kw_false) and expected != ty.Term.bool) return q.fail(d, "E0308");

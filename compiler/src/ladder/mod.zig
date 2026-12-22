@@ -8,12 +8,12 @@
 //! --all-files walks the entire tree instead of package src directories.
 //! Clusters are ranked by the crates that only they block.
 const std = @import("std");
-const lexer = @import("../front/lexer.zig");
+const lexer = @import("../rust/syntax/lexer.zig");
 const parser = @import("../rust/syntax/parse.zig");
 const source = @import("../rust/syntax/source.zig");
 const Symbols = @import("../rust/symbols.zig").Symbols;
 const Edition = @import("../rust/ids.zig").Edition;
-const manifest = @import("../front/manifest.zig");
+const manifest = @import("../rust/package/manifest.zig");
 const pool = @import("../fast/work_pool.zig");
 const now = @import("../accel/platform.zig").now;
 const Allocator = std.mem.Allocator;

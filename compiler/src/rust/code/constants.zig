@@ -87,7 +87,6 @@ pub fn bits(ts: ty.Types, pool: ?*const Pool, k: g.Constant) !u128 {
         .term => |term| {
             if (ts.tag(term) != .ct_int) return error.GapConstantTerm;
             const n = ts.get(term).ct_int;
-            if (floats.kind(k.ty) != null) return error.GapFloatConstant;
             return @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96;
         },
         .item => |key| {

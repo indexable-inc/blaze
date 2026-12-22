@@ -2,7 +2,7 @@ const std = @import("std");
 const t = std.testing;
 const a = t.allocator;
 const smp = std.heap.smp_allocator;
-const lex = @import("../simd_lex.zig");
+const lex = @import("../../rust/syntax/lexer.zig");
 const wp = @import("../work_pool.zig");
 pub const n = 105;
 
@@ -14,12 +14,32 @@ pub fn us(start: std.Io.Timestamp) f64 {
 }
 
 pub const Corpus = struct {
+    tmp: t.TmpDir,
     paths: [][]u8,
     sizes: [n]usize = undefined,
     bytes: usize = 0,
 
     pub fn load() !Corpus {
-        var c = Corpus{ .paths = try wp.collectRsFiles(a, t.io, @import("fixtures").ripgrep_root) };
+        var tmp = t.tmpDir(.{});
+        const line = "pub const _: usize = 123456789;\n";
+        const rows: [4096][line.len]u8 = @splat(line.*);
+        const source = std.mem.asBytes(&rows);
+        var expected: usize = 0;
+        const paths = blk: {
+            errdefer tmp.cleanup();
+            for (0..n) |i| {
+                var buf: [32]u8 = undefined;
+                const name = try std.fmt.bufPrint(&buf, "{d}.rs", .{i});
+                // Exercise both sides of the automatic mmap threshold.
+                const len = @as(usize, line.len) << @intCast(i % 13);
+                try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = source[0..len] });
+                expected += len;
+            }
+            const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+            defer a.free(dir);
+            break :blk try wp.collectRsFiles(a, t.io, dir);
+        };
+        var c = Corpus{ .tmp = tmp, .paths = paths };
         errdefer c.deinit();
         try t.expectEqual(n, c.paths.len);
         for (c.paths, &c.sizes) |path, *size| {
@@ -28,7 +48,7 @@ pub const Corpus = struct {
             size.* = file.data.len;
             c.bytes += size.*;
         }
-        try t.expectEqual(1_988_094, c.bytes);
+        try t.expectEqual(expected, c.bytes);
         std.sort.insertionContext(0, n, &c);
         return c;
     }
@@ -43,6 +63,7 @@ pub const Corpus = struct {
     pub fn deinit(c: *Corpus) void {
         for (c.paths) |path| a.free(path);
         a.free(c.paths);
+        c.tmp.cleanup();
     }
 };
 
@@ -53,11 +74,10 @@ pub fn release(files: []wp.MappedFile) void {
 
 pub fn scan(src: []const u8, arena: *wp.BumpArena) !usize {
     // Preserve any pread inputs below the scratch allocations.
-    const mark = arena.used();
-    defer arena.offset = mark;
-    const stream = lex.lexIntoBuffers(src, try arena.alloc(u8, src.len + 1), try arena.alloc(u32, src.len + 1));
+    var scratch = std.heap.FixedBufferAllocator.init(arena.buf[arena.used()..]);
+    const stream = try lex.lex(scratch.allocator(), src);
     if (stream.invalid_count != 0) return error.InvalidToken;
-    return stream.len;
+    return stream.tokens.len;
 }
 
 pub const Batch = struct {

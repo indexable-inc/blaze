@@ -2,7 +2,7 @@
 //! buffer, so a synthesized attribute keeps the edition and origin of its path.
 const std = @import("std");
 const tt = @import("tt.zig");
-const lexer = @import("../../front/lexer.zig");
+const lexer = @import("../syntax/lexer.zig");
 const A = std.mem.Allocator;
 const View = tt.View;
 const Tag = @import("../syntax/tokens.zig").Tag;

@@ -1,3 +1,4 @@
+pub const match = @import("match.zig");
 pub const solve = @import("solve/root.zig");
 pub const fold = @import("fold.zig");
 pub const infer = @import("infer.zig");
