@@ -106,7 +106,6 @@ pub const Gap = error{
     GapConstantProjection,
     GapConstantShim,
     GapConstantTerm,
-    GapConstantVtable,
     GapConstructorArity,
     GapConstructorOwner,
     GapCopyAndDropQuery,

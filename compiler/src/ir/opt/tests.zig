@@ -37,6 +37,31 @@ test "pruning walks calls, function pointers and only referenced vtable ranges" 
     try std.testing.expectEqual(table + 4, m.vtable_entries.items[0].rodata_offset);
 }
 
+test "the functions of a vtable whose address is only in data survive pruning" {
+    const a = std.testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    for (0..4) |i| {
+        var b = try ssa.SsaBuilder.init(a, "node", &.{}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.constU64(i));
+        var finished = try b.finish();
+        errdefer finished.deinit(a);
+        _ = try m.addFunction(a, finished);
+    }
+    _ = try m.addVtable(a, &.{}, &.{1});
+    const table = try m.addVtable(a, &.{}, &.{ 2, 3 });
+    const at = try m.addGlobal(a, &@as([8]u8, @splat(0)), 8);
+    try m.addDataPointer(a, .{ .at = at, .target = .{ .rodata = table }, .tables = .{ .offset = table, .len = 8 } });
+    const map = try opt.pruneUnreachableFunctions(a, &m, &.{0});
+    defer a.free(map);
+    try std.testing.expectEqualSlices(ssa.FnId, &.{ 0, NONE, 1, 2 }, map);
+    try std.testing.expectEqual(2, m.vtable_entries.items.len);
+    for (m.vtable_entries.items, 1..) |slot, id| try std.testing.expectEqual(id, slot.callee);
+    try opt.validateModule(a, &m);
+}
+
 test "a function whose address is only in data survives pruning and folding" {
     const a = std.testing.allocator;
     var m: Module = .{};
