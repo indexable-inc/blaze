@@ -452,7 +452,7 @@ pub const Queue = struct {
         const section = self.q.db.crates[d.crate].metadata.items[d.index].link_section;
         if (section) |s| {
             if (thread) return error.GapLinkSection;
-            try sections.check(self.out.target, self.q.text(s));
+            try sections.check(self, self.q.text(s));
         }
         const body = (try self.graph(try .closed(self, d, T.no_args))).body;
         const t = try self.represent(body.locals[0].ty, T.no_args);
@@ -979,7 +979,7 @@ pub const Queue = struct {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
             if (self.q.db.crates[f.def.crate].metadata.items[f.def.index].link_section) |s| {
-                if (!sections.plainCode(self.out.target orelse return error.GapLinkSection, self.q.text(s))) return error.GapLinkSection;
+                if (!try sections.plainCode(self, self.q.text(s))) return error.GapLinkSection;
             }
             if (self.q.kind(f.def) != .closure and has(self.q, f.def, "naked")) {
                 if (self.asks != null) self.outside = true;

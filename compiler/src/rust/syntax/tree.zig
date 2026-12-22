@@ -331,14 +331,11 @@ pub const Tree = struct {
         payloads: Near = .empty,
 
         fn of(keep: A, rows: std.MultiArrayList(Row).Slice, payloads: []const u32) A.Error!Kept {
-            const b = rows.items(.b);
-            var seconds: Sparse(u32).Builder = try .init(keep, b.len, b.len - std.mem.countScalar(u32, b, 0));
-            for (b, 0..) |x, i| if (x != 0) seconds.put(@intCast(i), x);
             return .{
                 .tags = try keep.dupe(Tag, rows.items(.tag)),
                 .tokens = try .of(keep, @ptrCast(rows.items(.token))),
                 .a = try .of(keep, rows.items(.a)),
-                .b = seconds.finish(),
+                .b = try .of(keep, rows.items(.b), 0),
                 .payloads = try .of(keep, payloads),
             };
         }

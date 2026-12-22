@@ -602,6 +602,9 @@ test "rust.check build writes a program for every target from any machine" {
         \\#[cfg(target_os = "linux")] const SYSTEM: i32 = 2;
         \\#[cfg(target_arch = "x86_64")] const MACHINE: i32 = 10;
         \\#[cfg(target_arch = "aarch64")] const MACHINE: i32 = 20;
+        \\#[used] #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+        \\#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array.00099"))]
+        \\static START: extern "C" fn() = { extern "C" fn start() {} start };
         \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 { unsafe { abs(-SYSTEM - MACHINE) } }
     });
     const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
