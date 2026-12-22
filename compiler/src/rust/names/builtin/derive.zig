@@ -37,7 +37,7 @@ pub fn attributes(c: *Crate, walk: anytype) !void {
             const t = c.ast(at.buffer);
             if (t.tag(at.node) != .attr or c.proc(at) != null) continue;
             const attr = t.as(.attr, at.node);
-            const derived = state.derives.get(at) orelse try @import("attributes.zig").settleDerive(c, c.scope(d), at);
+            const derived = state.derives.get(at) orelse try @import("attributes.zig").settleDerive(c, c.scope(d), row.place, at);
             if (derived) |is_const| {
                 try list(c, walk, d, at, attr.args, is_const);
                 continue;
@@ -49,7 +49,6 @@ pub fn attributes(c: *Crate, walk: anytype) !void {
             try list(c, walk, d, at, attr.args, eq(name, "derive_const"));
         }
     }
-    try @import("attributes.zig").finish(c);
 }
 
 fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const: bool) !void {
@@ -95,6 +94,7 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
         const m = r.?.res.def;
         const h = c.home(m);
         const key = h.metadata.items[m.index].builtin orelse {
+            if (try walk.derive(d, at, m, v.origin(tok))) continue;
             try c.fault(at, .gap, v.word(tok));
             continue;
         };

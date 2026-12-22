@@ -456,6 +456,7 @@ pub const Gap = error{
     UnsupportedMacroDocComment,
     UnsupportedMacroHygiene,
     UnsupportedMacroIdentifierNormalization,
+    UnsupportedMacroInputCfg,
     UnsupportedMacroInputToken,
     UnsupportedMacroName,
     UnsupportedMacroOutputToken,

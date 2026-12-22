@@ -1,0 +1,386 @@
+//! Calls of procedural macros. Resolution collects every call that is ready,
+//! hands them over as one batch, and reads the answers like any other expansion.
+//! Who answers is an argument: this file never runs a macro.
+const std = @import("std");
+const ids = @import("../ids.zig");
+const tree = @import("../syntax/tree.zig");
+const tt = @import("tt.zig");
+const defs = @import("defs.zig");
+const Tokens = @import("../syntax/tokens.zig").Tokens;
+const Tag = @import("../syntax/tokens.zig").Tag;
+const Crate = @import("crate.zig").Crate;
+const known = @import("../symbols.zig").known;
+const Def = ids.Def;
+const Place = defs.Place;
+const Symbol = ids.Symbol;
+const Str = []const u8;
+const A = std.mem.Allocator;
+const Map = @import("../map.zig").Map;
+
+/// What `proc_macro`, `proc_macro_attribute` and `proc_macro_derive(name, attributes(helpers))` say.
+pub const Macro = union(enum) {
+    function,
+    attribute,
+    derive: struct { name: Symbol, helpers: []const Symbol },
+};
+pub const Kind = std.meta.Tag(Macro);
+
+/// Tokens `first..last` of `view`.
+pub const Input = struct { view: tt.View, first: u32, last: u32 };
+
+pub const Call = struct {
+    /// The function that is the macro.
+    macro: Def,
+    kind: Kind,
+    /// The call or the attribute.
+    at: Place,
+    /// Of the token that names the macro: `Span::call_site()`.
+    site: Tokens.Origin,
+    /// What `Span::mixed_site()` marks: this call alone.
+    context: ids.Context,
+    input: Input,
+    /// Between the delimiters of an attribute, or after its `=`.
+    args: ?Input = null,
+};
+
+pub const Answer = union(enum) {
+    tokens: Tokens,
+    /// The macro itself gave up. The program is wrong.
+    panicked: Str,
+    /// Blaze could not run it.
+    gap: Str,
+};
+
+pub const Expander = struct {
+    context: *anyopaque,
+    /// Answers every call. An error ends the build of the crate.
+    run: *const fn (*anyopaque, *Crate, []const Call, []Answer) anyerror!void,
+};
+
+const Candidate = struct { place: Place, at: Place, name: Str };
+const Helper = struct { item: Def, name: Symbol };
+pub const State = struct {
+    /// Attributes that the derives of an item claim for the item and its parts.
+    helpers: Map(Helper, void) = .empty,
+    /// Attributes nothing defines, until the derives of their item are known.
+    candidates: std.ArrayList(Candidate) = .empty,
+};
+
+pub fn of(c: *const Crate, d: Def, kind: Kind) bool {
+    const macro = c.home(d).metadata.items[d.index].procedural orelse return false;
+    return macro == kind;
+}
+
+pub fn claim(c: *Crate, item: Def, names: []const Symbol) !void {
+    for (names) |name| try c.macros.helpers.put(c.work, .{ .item = item, .name = name }, {});
+}
+
+/// Whether a derive on the item around `place` claims the attribute `name`.
+pub fn claimed(c: *const Crate, place: Place, name: Symbol) bool {
+    if (c.macros.helpers.count() == 0) return false;
+    var d = c.owners.get(place) orelse return false;
+    while (d != Def.none) : (d = c.row(d).parent) switch (c.row(d).kind) {
+        .struct_, .enum_, .union_ => return c.macros.helpers.contains(.{ .item = d, .name = name }),
+        .field, .variant, .constructor, .param_type, .param_const, .param_lifetime => {},
+        else => return false,
+    };
+    return false;
+}
+
+pub fn candidate(c: *Crate, place: Place, at: Place, name: Str) !void {
+    try c.macros.candidates.append(c.work, .{ .place = place, .at = at, .name = name });
+}
+
+pub fn judge(c: *Crate) !void {
+    for (c.macros.candidates.items) |x| {
+        if (!claimed(c, x.place, try c.intern(x.name))) try c.fault(x.at, .gap, x.name);
+    }
+    c.macros.candidates.clearRetainingCapacity();
+}
+
+/// One call has one mark, however many tokens of its answer carry it.
+pub fn mark(c: *Crate, macro: Def) !ids.Context {
+    if (c.contexts.items.len >= std.math.maxInt(u32)) return error.TooManyContexts;
+    try c.contexts.append(c.a, macro);
+    return @fromBackingInt(@as(u32, @intCast(c.contexts.items.len)));
+}
+
+pub fn function(c: *Crate, macro: Def, at: Place, args: tree.Range) !Call {
+    const v = c.view(at.buffer);
+    const input = try tt.macroInput(c.work, v, @backingInt(args.start), @backingInt(args.end));
+    return .{
+        .macro = macro,
+        .kind = .function,
+        .at = at,
+        .site = v.origin(@backingInt(c.ast(at.buffer).token(at.node))),
+        .context = try mark(c, macro),
+        .input = .{ .view = input.view, .first = input.start, .last = input.end },
+    };
+}
+
+/// A call whose answer is wanted now, from a body.
+pub fn single(c: *Crate, x: Expander, macro: Def, at: Place, args: tree.Range) !?Tokens {
+    const call = try function(c, macro, at, args);
+    var answer: [1]Answer = undefined;
+    try x.run(x.context, c, &.{call}, &answer);
+    return accept(c, call, answer[0]);
+}
+
+pub fn accept(c: *Crate, call: Call, answer: Answer) !?Tokens {
+    const name = c.text(c.row(call.macro).name);
+    switch (answer) {
+        .tokens => |tokens| return tokens,
+        .panicked => |why| try c.fault(call.at, .compile_error, try std.fmt.allocPrint(c.a, "{s} panicked: {s}", .{ name, why })),
+        .gap => |why| try c.fault(call.at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ name, why })),
+    }
+    return null;
+}
+
+/// What a derive at `at` receives: the item with its `cfg`s decided, without
+/// that attribute and the expanded ones before it. A `cfg` inside an expression
+/// or a type goes along as written, and is decided where it is put.
+pub fn deriveInput(c: *Crate, item: Def, at: Place) !Input {
+    const place = c.row(item).place;
+    const t = c.ast(place.buffer);
+    var w: Writer = .{ .c = c, .t = t, .v = c.view(place.buffer), .buffer = place.buffer };
+    const x: struct { attrs: tree.List, generics: tree.Index, parts: tree.List } = switch (t.get(place.node)) {
+        inline .item_struct, .item_union => |y| .{ .attrs = y.attrs, .generics = y.generics, .parts = fields(t, y.data) },
+        .item_enum => |y| .{ .attrs = y.attrs, .generics = y.generics, .parts = y.variants },
+        else => return error.InvalidDeriveTarget,
+    };
+    const head = try w.region(x.attrs) orelse return error.InvalidDeriveTarget;
+    const end = try extent(c, w.v, head.first);
+    w.at = head.first;
+    var before = true;
+    for (c.attrs(item)) |own| {
+        if (std.meta.eql(own, at)) {
+            before = false;
+            continue;
+        }
+        if (before and expanded(c, own)) continue;
+        try w.attribute(own.node);
+    }
+    if (before) return error.InvalidDeriveTarget;
+    w.at = head.last;
+    if (x.generics != .none) try w.parts(t.as(.generics, x.generics).params, false);
+    try w.parts(x.parts, true);
+    try w.upto(end);
+    return w.finish(end);
+}
+
+fn fields(t: *const tree.Tree, data: tree.Index) tree.List {
+    return switch (t.get(data)) {
+        inline .data_record, .data_tuple => |x| x.fields,
+        else => .{},
+    };
+}
+
+/// Expansion has used these up by the time a later attribute runs.
+fn expanded(c: *const Crate, at: Place) bool {
+    const t = c.ast(at.buffer);
+    if (t.tag(at.node) != .attr) return false;
+    if (c.builtins.attributes.derives.contains(at)) return true;
+    const path = t.as(.path, t.as(.attr, at.node).path);
+    if (path.global == .yes or path.segments.len != 1) return false;
+    const word = c.symbol(at, t.token(t.list(path.segments)[0]));
+    return word == known("cfg") or word == known("derive") or word == known("derive_const");
+}
+
+/// The token after the item that starts, with its attributes, at `first`.
+fn extent(c: *Crate, v: tt.View, first: u32) !u32 {
+    const keep = c.scratch.mark();
+    defer c.scratch.rewind(keep);
+    const parsed = try @import("../syntax/parse.zig").parse(c.scratch.allocator(), &v.tokens, .item, first);
+    if (parsed.node == .none or parsed.remainder != null) return error.MacroInputItem;
+    return parsed.end;
+}
+
+const Bounds = struct { first: u32, last: u32 };
+const Row = struct { tag: Tag, text: Symbol, origin: Tokens.Origin };
+const Writer = struct {
+    c: *Crate,
+    t: *const tree.Tree,
+    v: tt.View,
+    buffer: ids.Buffer,
+    rows: std.MultiArrayList(Row) = .empty,
+    /// The next token to copy.
+    at: u32 = 0,
+
+    fn copy(w: *Writer, first: u32, last: u32) !void {
+        try w.rows.ensureUnusedCapacity(w.c.work, last - first);
+        for (first..last) |i| w.rows.appendAssumeCapacity(.{ .tag = w.v.tokens.tags[i], .text = w.v.tokens.text[i], .origin = w.v.origin(@intCast(i)) });
+    }
+
+    fn upto(w: *Writer, end: u32) !void {
+        if (end < w.at) return error.MacroInputOrder;
+        try w.copy(w.at, end);
+        w.at = end;
+    }
+
+    fn spanOf(w: *const Writer, n: tree.Index) !Bounds {
+        const first = @backingInt(w.t.token(n));
+        const tags = w.v.tokens.tags;
+        if (w.t.tag(n) == .doc) return .{ .first = first, .last = first + 1 };
+        if (w.t.tag(n) != .attr or tags[first] != .pound) return error.MacroInputAttribute;
+        const open = first + 1 + @as(u32, @intFromBool(tags[first + 1] == .bang));
+        if (tags[open] != .l_bracket) return error.MacroInputAttribute;
+        return .{ .first = first, .last = w.v.mate[open] + 1 };
+    }
+
+    /// The written attributes, which stand together before what they mark.
+    fn region(w: *const Writer, list: tree.List) !?Bounds {
+        if (list.len == 0) return null;
+        const nodes = w.t.list(list);
+        return .{ .first = (try w.spanOf(nodes[0])).first, .last = (try w.spanOf(nodes[nodes.len - 1])).last };
+    }
+
+    /// `cfg_attr` made some of these, and they have no brackets of their own.
+    fn attribute(w: *Writer, n: tree.Index) !void {
+        const first = @backingInt(w.t.token(n));
+        if (w.t.tag(n) == .doc or w.v.tokens.tags[first] == .pound) {
+            const s = try w.spanOf(n);
+            return w.copy(s.first, s.last);
+        }
+        const x = w.t.as(.attr, n);
+        var origin = w.v.origin(first);
+        origin.joint = false;
+        try w.rows.append(w.c.work, .{ .tag = .pound, .text = .empty, .origin = origin });
+        try w.rows.append(w.c.work, .{ .tag = .l_bracket, .text = .empty, .origin = origin });
+        try w.copy(first, @backingInt(x.args.end) + @intFromBool(x.is_unsafe == .yes));
+        try w.rows.append(w.c.work, .{ .tag = .r_bracket, .text = .empty, .origin = origin });
+    }
+
+    /// Generic parameters, variants or fields. `closed`: a delimiter ends the list.
+    fn parts(w: *Writer, list: tree.List, closed: bool) error{ OutOfMemory, MacroInputOrder, MacroInputAttribute, UndecidedMacroInput, UnsupportedMacroInputCfg }!void {
+        for (0..list.len) |i| {
+            const n = w.t.list(list)[i];
+            const p: Place = .{ .buffer = w.buffer, .node = n };
+            const x: struct { attrs: tree.List, inside: tree.List } = switch (w.t.get(n)) {
+                inline .field, .param_type, .param_const, .param_lifetime => |y| .{ .attrs = y.attrs, .inside = .{} },
+                .variant => |y| .{ .attrs = y.attrs, .inside = fields(w.t, y.data) },
+                else => return error.UndecidedMacroInput,
+            };
+            const marks = try w.region(x.attrs);
+            if (!w.c.active(p)) {
+                const first = w.outside(marks.?.first);
+                try w.upto(first);
+                w.at = if (i + 1 < list.len) try w.start(w.t.list(list)[i + 1]) else if (closed) w.v.mate[try w.start(w.t.list(list)[0]) - 1] else return error.UnsupportedMacroInputCfg;
+                continue;
+            }
+            if (marks) |m| {
+                try w.upto(m.first);
+                var d = w.c.owners.get(p) orelse return error.UndecidedMacroInput;
+                if (w.c.row(d).kind == .constructor) d = w.c.row(d).parent;
+                for (w.c.attrs(d)) |own| try w.attribute(own.node);
+                w.at = m.last;
+            }
+            try w.parts(x.inside, true);
+        }
+    }
+
+    fn start(w: *const Writer, n: tree.Index) !u32 {
+        const list = switch (w.t.get(n)) {
+            inline .field, .variant, .param_type, .param_const, .param_lifetime => |x| x.attrs,
+            else => return error.UndecidedMacroInput,
+        };
+        const m = try w.region(list) orelse return w.outside(@backingInt(w.t.token(n)));
+        return w.outside(m.first);
+    }
+
+    /// An invisible group can start with the part, as `$vis` does.
+    fn outside(w: *const Writer, token: u32) u32 {
+        var i = token;
+        while (i > 0 and w.v.tokens.tags[i - 1] == .open_none) i -= 1;
+        return i;
+    }
+
+    fn finish(w: *Writer, end: u32) !Input {
+        const a = w.c.work;
+        const n: u32 = @intCast(w.rows.len);
+        try w.rows.append(a, .{ .tag = .eof, .text = .empty, .origin = w.v.origin(end) });
+        const s = w.rows.slice();
+        const v = try tt.index(a, w.v.symbols, .{ .tags = s.items(.tag), .text = s.items(.text), .origin = s.items(.origin), .edition = w.v.tokens.edition }, w.buffer);
+        const input = try tt.macroInput(a, v, 0, n);
+        return .{ .view = input.view, .first = input.start, .last = input.end };
+    }
+};
+
+const Fake = struct {
+    a: A,
+    batches: u32 = 0,
+    inputs: std.ArrayList(Str) = .empty,
+
+    const macros =
+        \\pub struct S;
+        \\#[proc_macro] pub fn build(i: S) -> S { i }
+        \\#[proc_macro] pub fn again(i: S) -> S { i }
+        \\#[proc_macro] pub fn broken(i: S) -> S { i }
+        \\#[proc_macro_derive(Show, attributes(show, default))] pub fn derive_show(i: S) -> S { i }
+    ;
+    fn read(_: A, source: Str) anyerror!Str {
+        return source;
+    }
+    /// Answers `build!(..)` with its input, `again!(..)` with itself, and a derive with one module.
+    fn run(context: *anyopaque, c: *Crate, calls: []const Call, answers: []Answer) anyerror!void {
+        const f: *Fake = @ptrCast(@alignCast(context));
+        f.batches += 1;
+        for (calls, answers) |call, *answer| {
+            try std.testing.expectEqual(call.macro, c.contexts.items[@backingInt(call.context) - 1]);
+            var text: std.ArrayList(u8) = .empty;
+            for (call.input.first..call.input.last) |i| {
+                if (text.items.len != 0) try text.append(f.a, ' ');
+                try text.appendSlice(f.a, call.input.view.word(@intCast(i)));
+            }
+            try f.inputs.append(f.a, text.items);
+            const name = c.text(c.row(call.macro).name);
+            const out = if (call.kind == .derive)
+                try std.fmt.allocPrint(f.a, "mod derived{d} {{ pub struct Out; }}", .{f.inputs.items.len})
+            else if (std.mem.eql(u8, name, "again"))
+                "m::again!{}"
+            else if (std.mem.eql(u8, name, "broken")) {
+                answer.* = .{ .panicked = "no" };
+                continue;
+            } else text.items;
+            answer.* = .{ .tokens = (try tt.lex(f.a, c.symbols, out, .rust2021)).tokens };
+        }
+    }
+};
+
+test "rust.names procedural macros run in batches, and see their input after cfg" {
+    const t = std.testing;
+    const front = @import("crate.zig");
+    for ([_]struct { Str, u32, []const Str, []const Str }{
+        .{ "use m::Show; #[derive(Show)] struct A;", 1, &.{"struct A ;"}, &.{} },
+        .{ "#[derive(m::Show, m::Show)] #[show(x)] struct A { #[show] a: u8, #[cfg(no)] b: u8 }", 1, &.{ "# [ show ( x ) ] struct A { # [ show ] a : u8 , }", "# [ show ( x ) ] struct A { # [ show ] a : u8 , }" }, &.{} },
+        .{ "#[cfg_attr(all(), derive(m::Show), show = \"y\")] pub enum E { #[default] A, #[cfg(no)] B { x: u8 }, C(#[cfg(no)] u8, #[cfg(all())] u8) }", 1, &.{"# [ show = \"y\" ] pub enum E { # [ default ] A , C ( # [ cfg ( all ( ) ) ] u8 ) }"}, &.{} },
+        .{ "/// Text\n#[derive(m::Show)] struct A<#[show] T: Copy>(T);", 1, &.{"# [ doc = \" Text\" ] struct A < # [ show ] T : Copy > ( T ) ;"}, &.{} },
+        // Both calls share a batch. What they declare is resolved before a derive runs.
+        .{ "use names::Show; m::build!{ mod names { pub use m::Show; } } m::build!{ struct B; } #[derive(Show)] struct A;", 2, &.{ "mod names { pub use m :: Show ; }", "struct B ;", "struct A ;" }, &.{} },
+        .{ "m::build!{ #[derive(m::Show)] struct B; }", 2, &.{ "# [ derive ( m :: Show ) ] struct B ;", "struct B ;" }, &.{} },
+        .{ "fn f() -> u8 { m::build!(7) }", 1, &.{"7"}, &.{} },
+        .{ "fn f() { #[derive(m::Show)] struct Inner; let _: derived1::Out; }", 1, &.{"struct Inner ;"}, &.{} },
+        .{ "#[derive(m::Show)] struct A { #[other] a: u8 } struct B { #[show] b: u8 }", 1, &.{"struct A { # [ other ] a : u8 }"}, &.{ "other", "show" } },
+        .{ "m::broken!{}", 1, &.{""}, &.{"broken panicked: no"} },
+        .{ "#![recursion_limit = \"3\"] m::again!{}", 4, &.{ "", "", "", "" }, &.{"item macro call"} },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(front.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        const m = try a.create(Crate);
+        m.* = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "m", .file = Fake.macros, .read = Fake.read, .edition = .rust2021 });
+        try t.expectEqual(0, m.faults().len);
+        var fake: Fake = .{ .a = a };
+        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = case[0], .read = Fake.read, .edition = .rust2021, .deps = &.{.{ .name = "m", .crate = m }}, .expander = .{ .context = &fake, .run = Fake.run } });
+        errdefer for (c.faults()) |f| std.debug.print("{t} {s}\n", .{ f.code, f.text });
+        errdefer for (fake.inputs.items) |x| std.debug.print("input {s}\n", .{x});
+        try t.expectEqual(case[3].len, c.faults().len);
+        for (case[3], c.faults()) |want, got| try t.expectEqualStrings(want, got.text);
+        try t.expectEqual(case[1], fake.batches);
+        try t.expectEqual(case[2].len, fake.inputs.items.len);
+        for (case[2], fake.inputs.items) |want, got| try t.expectEqualStrings(want, got);
+    }
+}
