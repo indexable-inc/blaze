@@ -318,3 +318,28 @@ test "rust.reuse after any edits the report is that of a check from nothing" {
     }
     if (given != null) for (std.enums.values(Edit), sums) |kind, sum| std.debug.print("{t}: {d} edits, {d} with names; {d} bodies, {d} checked again, {d} answers compared\n", .{ kind, sum[0], sum[1], sum[2], sum[3], sum[4] });
 }
+
+fn readTwo(_: A, name: S) !S {
+    return if (std.mem.eql(u8, name, "below.rs"))
+        "#![no_core] " ++ prelude ++ "#[lang=\"copy\"] pub trait Copy {} #[lang=\"drop\"] pub trait Drop { fn drop(&mut self); } pub trait Has { fn has(&self) -> i32; } pub struct Held; impl Has for Held { fn has(&self) -> i32 { 1 } } pub fn held<T: Has>(x: &T) -> i32 { x.has() } pub fn all() -> i32 { held(&Held) }"
+    else
+        "pub struct Own<T>(T); impl<T> below::Has for Own<Self> { fn has(&self) -> i32 { 1 } } pub fn above() -> i32 { below::held(&below::Held) }";
+}
+
+// The crate below was checked before anyone wrote the one above, so nothing there can change what is said of it.
+test "rust.check an impl without a header says nothing in a crate that cannot see it" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s: Session = try .init(a, &.{});
+    const below = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "below", .file = "below.rs", .read = readTwo, .edition = .rust2021 });
+    const above = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "above", .file = "above.rs", .read = readTwo, .edition = .rust2021, .deps = &.{.{ .name = "below", .crate = below }} });
+    var db = try s.queries(1);
+    const found = try check.program(a, t.allocator, &db, &.{ .{ .crate = below }, .{ .crate = above } }, .{}, null);
+    try t.expect(found.faults.len != 0);
+    for (found.faults) |f| {
+        errdefer std.debug.print("{t} {s}\n", .{ f.cause, f.reason });
+        try t.expectEqual(above, f.at.?.crate);
+    }
+}

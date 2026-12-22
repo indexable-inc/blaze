@@ -1660,8 +1660,9 @@ pub fn Solver(comptime Q: type) type {
             };
             if (ts.tag(self) != .via) it.want = .of(s.table, args);
             while (it.next()) |id| {
+                if (!s.sees(id)) continue;
                 const header = (try s.q.impl(id)).trait orelse return error.InherentInTraitIndex;
-                if (header.def != tr or !s.sees(id)) continue;
+                if (header.def != tr) continue;
                 it.learn(.of(s.table, header.args));
                 const probe = s.table.snapshot();
                 defer s.table.rollback(probe);
@@ -1727,8 +1728,9 @@ pub fn Solver(comptime Q: type) type {
             var found: ?Instance = null;
             var parent: ?Def = null;
             while (it.next()) |id| {
+                if (id == child or !s.sees(id)) continue;
                 const imp = try s.q.impl(id);
-                if (!imp.has_defaults or id == child) continue;
+                if (!imp.has_defaults) continue;
                 const member = imp.provides(s.q, item) orelse continue;
                 const snap = s.table.snapshot();
                 defer s.table.rollback(snap);
@@ -1829,9 +1831,11 @@ pub fn Solver(comptime Q: type) type {
             var held: ?infer.Snapshot = null;
             defer if (held) |h| s.table.rollback(h);
             while (it.next()) |id| {
+                // Before anything is asked of it: what is wrong with an impl of a crate above says nothing here.
+                if (!s.sees(id)) continue;
                 const imp = try s.q.impl(id);
                 const header = imp.trait orelse return error.InherentInTraitIndex;
-                if (header.def != tr or !s.sees(id)) continue;
+                if (header.def != tr) continue;
                 if (constness != .not and header.constness != .const_) continue;
                 it.learn(.of(s.table, header.args));
                 if (held) |h| s.table.rollback(h);
