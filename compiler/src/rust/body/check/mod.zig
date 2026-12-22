@@ -482,6 +482,15 @@ pub fn Context(comptime Q: type) type {
             c.expr_ty[@backingInt(e)] = value;
             return value;
         }
+        /// What the parts of an expression coerce to. No value has an unsized type, so the parts take
+        /// a type of their own and the whole coerces, as in `Box::new(f()?)` for a `Box<dyn Error>`.
+        pub fn demand(c: *C, expected: ?T) !?T {
+            return if (try calls.unsized(c, expected orelse return null)) null else expected;
+        }
+        /// A branch or a tail, which without a target still knows what is hoped for.
+        pub fn part(c: *C, e: E, expected: ?T, to: ?T) anyerror!T {
+            return if (to == null and expected != null) c.hinted(e, expected) else c.expr(e, expected);
+        }
         fn infer(c: *C, e: E, expected: ?T) anyerror!T {
             const i = @backingInt(e);
             switch (c.b.exprs[i]) {
@@ -505,8 +514,9 @@ pub fn Context(comptime Q: type) type {
                 .call => |x| return calls.call(c, e, x, expected),
                 .method => |x| return calls.method(c, e, x, expected),
                 .cast => |x| {
-                    const source = try c.expr(x.value, null);
                     const target = try c.written(x.ty, .{ .expr = e });
+                    const pointee = c.ts.tag(c.table.shallow(target)) == .fn_ptr;
+                    const source = try c.part(x.value, if (pointee) target else null, null);
                     const left = c.ts.get(c.table.shallow(source));
                     const right = c.ts.get(c.table.shallow(target));
                     if (right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer)) try c.casts.append(c.a, .{ source, target });
@@ -515,7 +525,8 @@ pub fn Context(comptime Q: type) type {
                     return target;
                 },
                 .block => |x| {
-                    const target = if (x.labelled) expected orelse try c.fresh(.general) else expected;
+                    const sized = try c.demand(expected);
+                    const target = if (x.labelled) sized orelse try c.fresh(.general) else sized;
                     if (x.labelled) try c.loops.append(c.a, .{ .label = e, .ty = target.? });
                     defer if (x.labelled) {
                         _ = c.loops.pop();
@@ -539,7 +550,7 @@ pub fn Context(comptime Q: type) type {
                     };
                     if (x.with) |with| try scope.enter(c, e, with);
                     defer if (x.with != null) scope.leave(c);
-                    if (x.tail.unwrap()) |tail| return c.expr(tail, target);
+                    if (x.tail.unwrap()) |tail| return if (x.labelled) c.expr(tail, target) else c.part(tail, expected, target);
                     if (x.labelled) {
                         if (!diverges) try c.exitValue(e, .none, target.?);
                         if (c.loops.items[c.loops.items.len - 1].used or !diverges) return target.?;
@@ -549,13 +560,13 @@ pub fn Context(comptime Q: type) type {
                 .if_ => |x| {
                     _ = try c.expr(x.cond, .bool);
                     if (x.else_.unwrap()) |other| {
-                        if (expected) |target| {
+                        if (try c.demand(expected)) |target| {
                             _ = try c.expr(x.then, target);
                             _ = try c.expr(other, target);
                             return target;
                         }
-                        const first = try c.expr(x.then, null);
-                        const second = try c.expr(other, null);
+                        const first = try c.part(x.then, expected, null);
+                        const second = try c.part(other, expected, null);
                         var both: Join = .{ .ty = first };
                         try both.add(c, other, second);
                         _ = try ops.coerce(c, x.then, first, both.ty);
@@ -573,27 +584,28 @@ pub fn Context(comptime Q: type) type {
                 .match => |x| {
                     const v = try c.expr(x.value, null);
                     var joined: Join = .{};
+                    const target = try c.demand(expected);
                     const arms = c.b.list(x.arms);
                     var covered: @import("../unions.zig").Covered = .{};
                     for (arms) |arm| {
                         try scrutinee(c, arm.pat, x.value, v);
                         if (c.union_patterns) try covered.arm(c, arm);
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
-                        const value = try c.expr(arm.body, expected);
-                        if (expected == null) try joined.add(c, arm.body, value);
+                        const value = try c.part(arm.body, expected, target);
+                        if (target == null) try joined.add(c, arm.body, value);
                     }
                     if (c.lambda.scope) |closure| {
                         const pats = try c.a.alloc(h.Pat, arms.len);
                         for (pats, arms) |*to, arm| to.* = arm.pat;
                         try closure.patterns.put(c.a, x.value, pats);
                     }
-                    if (expected == null) for (arms) |arm| {
+                    if (target == null) for (arms) |arm| {
                         _ = try ops.coerce(c, arm.body, c.expr_ty[@backingInt(arm.body)], joined.ty);
                     };
-                    return if (arms.len == 0) .never else expected orelse joined.ty;
+                    return if (arms.len == 0) .never else target orelse joined.ty;
                 },
                 .loop => |x| {
-                    try c.loops.append(c.a, .{ .label = e, .ty = expected orelse try c.fresh(.general) });
+                    try c.loops.append(c.a, .{ .label = e, .ty = try c.demand(expected) orelse try c.fresh(.general) });
                     _ = try c.expr(x.body, .unit);
                     const frame = c.loops.pop().?;
                     return if (frame.used) frame.ty else .never;
