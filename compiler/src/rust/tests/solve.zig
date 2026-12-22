@@ -710,7 +710,6 @@ test "rust.body an impl in a crate that uses this one settles nothing here" {
     const user = "fn f(x:&u8){x.same(dep::any())} use dep::Same; struct V; impl Same<V> for u8{fn same(&self,o:V){}}";
     try std.testing.expectEqual(null, try within(dep, user));
     try std.testing.expectEqual(.undecided_bound, try across(dep, user));
-    try std.testing.expectEqual(.type_annotations_needed, try across(dep, user));
     // A crate of procedural macros is not part of the program that uses it, and neither is what it uses.
     const macros = "#[lang=\"sized\"] trait Sized{} impl u8{pub fn two(&self){}} ";
     const call = "fn f(x:&u8){x.two()} use dep as _;";
