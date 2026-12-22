@@ -6,8 +6,9 @@ const typed = @import("../../body/typed.zig");
 const hir = @import("../../body/hir.zig");
 const ids = @import("../../ids.zig");
 pub const Behavior = enum { copy, move, drop };
-pub const Variant = struct { tag: ?ty.Ty, elems: ty.List };
+pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 pub const Facts = struct {
+    field_index: std.AutoHashMapUnmanaged(struct { def: ids.Def, name: ids.Symbol }, u32) = .empty,
     variants: std.AutoHashMapUnmanaged(struct { t: ty.Ty, index: u32 }, Variant) = .empty,
     behavior: std.AutoHashMapUnmanaged(ty.Ty, Behavior) = .empty,
     statics: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
@@ -85,14 +86,18 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Bod
             for (info.variants) |v| if (v.discriminant == .explicit) return error.GapExplicitDiscriminant;
             tag.value_ptr.* = .prim(info.repr.int orelse .isize);
         }
-        const fields = info.variants[res.variant].fields;
+        const variant = info.variants[res.variant];
+        const fields = variant.fields;
+        if (variant.shape == .record) {
+            for (fields, 0..) |field, index| try facts.field_index.put(a, .{ .def = variant.def, .name = q.name(field) }, @intCast(index));
+        }
         const elems = try a.alloc(ty.Arg, fields.len);
         for (fields, elems) |field, *elem| {
             const ft = try types.fold.erase(ts, try types.fold.subst(ts, try q.typeOf(field), k.adt.args));
             _ = try facts.classify(&solver, ft, 0);
             elem.* = .of(.ty, ft);
         }
-        slot.value_ptr.* = .{ .tag = if (info.kind == .enum_) tag.value_ptr.* else null, .elems = try ts.list(elems) };
+        slot.value_ptr.* = .{ .def = variant.def, .tag = if (info.kind == .enum_) tag.value_ptr.* else null, .elems = try ts.list(elems) };
     }
     for (t.adjusts) |adj| _ = try facts.classify(&solver, adj.target, 0);
     for (t.closures, 0..) |closure, index| {

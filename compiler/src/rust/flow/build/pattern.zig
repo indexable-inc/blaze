@@ -60,12 +60,12 @@ const Subject = struct {
                 }
             },
             .range, .value, .or_ => if (!tested) return error.GapUntestedLetPattern,
-            .path, .tuple_struct => {
+            .path, .tuple_struct, .struct_ => {
                 if (!tested) return error.GapUntestedLetPattern;
                 var fields = try Fields.variant(s, self, p, null);
                 while (try fields.next(s)) |field| try field.subject.bind(s, field.pat, true, depth + 1);
             },
-            .guard, .deref, .box, .slice, .struct_, .rest, .never, .err => return error.GapDestructuringBinding,
+            .guard, .deref, .box, .slice, .rest, .never, .err => return error.GapDestructuringBinding,
         }
     }
 
@@ -127,7 +127,7 @@ const Subject = struct {
                     if (miss != no) s.start(miss);
                 }
             },
-            .path, .tuple_struct => {
+            .path, .tuple_struct, .struct_ => {
                 var fields = try Fields.variant(s, self, p, no);
                 while (try fields.next(s)) |field| {
                     const pass = try s.block();
@@ -139,7 +139,7 @@ const Subject = struct {
             .guard => return error.GapGuardPattern,
             .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).decide(s, r.pat, yes, no, depth + 1, alternative),
             .deref, .box => return error.GapPatternDeref,
-            .slice, .struct_ => return error.GapAggregatePattern,
+            .slice => return error.GapAggregatePattern,
             .rest, .never, .err => return error.InvalidScalarPattern,
         }
     }
@@ -148,7 +148,8 @@ const Subject = struct {
 const Fields = struct {
     parent: Subject,
     elems: []const ty.Arg,
-    pats: []const hir.Pat,
+    pats: []const hir.Pat = &.{},
+    named: ?struct { def: @import("../../ids.zig").Def, fields: []const hir.FieldPat } = null,
     pos: usize = 0,
     index: usize = 0,
     rest: bool = false,
@@ -186,10 +187,23 @@ const Fields = struct {
         }
         const down = if (info.tag != null) try s.project(place, .{ .downcast = res.variant }) else place;
         const pat = s.h.pats[i];
-        return .{ .parent = .{ .t = parent.t, .value = .{ .copy = down } }, .elems = s.ts.items(info.elems), .pats = if (pat == .path) &.{} else s.h.list(pat.tuple_struct.elems) };
+        var fields: Fields = .{ .parent = .{ .t = parent.t, .value = .{ .copy = down } }, .elems = s.ts.items(info.elems) };
+        if (pat == .struct_) fields.named = .{ .def = info.def, .fields = s.h.list(pat.struct_.fields) };
+        if (pat == .tuple_struct) fields.pats = s.h.list(pat.tuple_struct.elems);
+        return fields;
     }
 
     fn next(it: *Fields, s: anytype) anyerror!?Field {
+        if (it.named) |record| {
+            while (it.pos < record.fields.len) {
+                const f = record.fields[it.pos];
+                it.pos += 1;
+                if (s.h.pats[@backingInt(f.pat)] == .wild) continue;
+                const index = s.facts.field_index.get(.{ .def = record.def, .name = f.name }) orelse return error.GapRecordField;
+                return try it.project(s, f.pat, index);
+            }
+            return null;
+        }
         while (it.pos < it.pats.len) {
             const p = it.pats[it.pos];
             it.pos += 1;
@@ -205,16 +219,20 @@ const Fields = struct {
             const i = it.index;
             it.index += 1;
             if (node == .wild) continue;
-            const t = it.elems[i].term();
-            const place = switch (it.parent.value) {
-                .copy, .move => |v| v,
-                .constant => return error.GapTupleConstantProjection,
-            };
-            const field = try s.project(place, .{ .field = .{ .index = @intCast(i), .ty = t } });
-            return .{ .pat = p, .subject = .{ .t = t, .value = try s.read(t, field) } };
+            return try it.project(s, p, i);
         }
         if (it.index != it.elems.len) return error.InvalidTupleArity;
         return null;
+    }
+
+    fn project(it: *Fields, s: anytype, p: hir.Pat, i: usize) anyerror!Field {
+        const t = it.elems[i].term();
+        const place = switch (it.parent.value) {
+            .copy, .move => |v| v,
+            .constant => return error.GapTupleConstantProjection,
+        };
+        const field = try s.project(place, .{ .field = .{ .index = @intCast(i), .ty = t } });
+        return .{ .pat = p, .subject = .{ .t = t, .value = try s.read(t, field) } };
     }
 };
 
