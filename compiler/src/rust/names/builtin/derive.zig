@@ -29,13 +29,16 @@ pub fn attributes(c: *Crate, walk: anytype) !void {
         const row = c.row(d);
         if (row.kind == .constructor) continue;
         const state = &c.builtins.attributes;
+        if (state.allocator) |p| if (std.meta.eql(p, row.place))
+            try @import("attributes.zig").allocatorShim(c, walk, d);
         if (state.alloc_error) |p| if (std.meta.eql(p, row.place))
             try @import("attributes.zig").failureShim(c, walk, d);
         for (c.attrs(d)) |at| {
             const t = c.ast(at.buffer);
             if (t.tag(at.node) != .attr or c.proc(at) != null) continue;
             const attr = t.as(.attr, at.node);
-            if (c.builtins.attributes.derives.get(at)) |is_const| {
+            const derived = state.derives.get(at) orelse try @import("attributes.zig").settleDerive(c, c.scope(d), at);
+            if (derived) |is_const| {
                 try list(c, walk, d, at, attr.args, is_const);
                 continue;
             }
@@ -166,6 +169,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
     const is_packed = union_clone or (packedRepr(c, d) and key != .Default and key != .Copy);
     const copy = if (is_packed) lang(c, h, "copy") orelse return error.MissingPackedCopy else Def.none;
     const marker = if (key == .PartialEq) lang(c, h, "structural_peq") orelse return error.MissingStructuralMarker else Def.none;
+    var spans: construct.SourceMap = .empty;
     var out: Bytes = .empty;
     const a = c.a;
     const ty = c.text(c.row(d).name);
@@ -173,12 +177,15 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
         const structural = marker != Def.none and i == 0;
         const constant = is_const and !structural;
         try out.appendSlice(a, if (constant) "#[automatically_derived] const impl" else "#[automatically_derived] impl");
-        try generics.write(c, p, g, &out, if (key == .ConstParamTy) "__Equality+__Trait" else if (constant) "[const] __Trait" else "__Trait", if (!structural and is_packed) "__Packed" else null);
+        const bound: Str = if (key == .Default and t.tag(p.node) == .item_enum) "" else if (key == .ConstParamTy) "__Equality+__Trait" else if (constant) "[const] __Trait" else "__Trait";
+        const packed_bound: ?Str = if (!structural and is_packed) "__Packed" else null;
+        try generics.write(c, p, g, &out, bound, packed_bound);
         try out.appendSlice(a, if (structural) " __Structural for " else " __Trait for ");
         try out.appendSlice(a, "r#");
         try out.appendSlice(a, ty);
         try generics.args(c, p, g, &out);
         try generics.predicates(c, p, g, &out);
+        try generics.projected(c, d, p, g, &out, bound, packed_bound);
         if (structural) try out.appendSlice(a, "{}");
     }
     try out.appendSlice(a, " {");
@@ -187,9 +194,6 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
     var state = Def.none;
     var ordering = Def.none;
     var option = Def.none;
-    var disc = Def.none;
-    const multi = t.tag(p.node) == .item_enum and t.as(.item_enum, p.node).variants.len > 1;
-    if (multi and (key == .Hash or key == .Ord or key == .PartialOrd)) disc = try discriminant(c, h);
     switch (key) {
         .Copy, .ConstParamTy => {},
         .Clone, .PartialEq, .Default => {
@@ -202,7 +206,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
                 .Default => "()->Self {",
                 else => unreachable,
             });
-            try construct.write(c, p, &out, if (key == .Clone) .clone else if (key == .PartialEq) .equal else .default, is_packed, fun);
+            try construct.write(c, p, &out, &spans, if (key == .Clone) .clone else if (key == .PartialEq) .equal else .default, is_packed, fun);
             try out.appendSlice(a, "}");
         },
         .Eq => {
@@ -211,7 +215,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
             } else return error.MissingEqualityCheck;
             const fun = c.text(c.row(method).name);
             try out.print(a, "fn {s}(&self){{if false{{", .{fun});
-            try construct.write(c, p, &out, .check, is_packed, fun);
+            try construct.write(c, p, &out, &spans, .check, is_packed, fun);
             try out.appendSlice(a, "}}");
         },
         .Debug => {
@@ -219,7 +223,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
             helpers = try formatting(c, h, method);
             const fun = c.text(c.row(method).name);
             try out.print(a, "fn {s}(&self,__fmt:&mut __Fmt<'_>)->__Return{{", .{fun});
-            try construct.write(c, p, &out, .debug, is_packed, fun);
+            try construct.writeDebug(c, p, &out, &spans, is_packed, h.text(h.row(helpers.record).name), h.text(h.row(helpers.tuple).name));
             try out.append(a, '}');
         },
         .Hash => {
@@ -227,8 +231,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
             state = try stateBound(h, method);
             const fun = c.text(c.row(method).name);
             try out.print(a, "fn {s}<__H:__State>(&self,__state:&mut __H){{", .{fun});
-            if (multi) try out.print(a, "__Trait::{s}(&__Disc(self),__state);", .{fun});
-            try construct.write(c, p, &out, .hash, is_packed, fun);
+            try construct.write(c, p, &out, &spans, .hash, is_packed, fun);
             try out.append(a, '}');
         },
         .Ord, .PartialOrd => {
@@ -238,7 +241,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
             if (key == .PartialOrd) option = lang(c, h, "Option") orelse return error.MissingOption;
             try out.print(a, "fn {s}(&self,other:&Self)->", .{fun});
             try out.appendSlice(a, if (key == .PartialOrd) "__Option<__Ordering>{" else "__Ordering{");
-            try construct.write(c, p, &out, .order, is_packed, fun);
+            try construct.write(c, p, &out, &spans, .order, is_packed, fun);
             try out.append(a, '}');
         },
         .CoercePointee, .From, .Reborrow, .CoerceShared => return error.UnsupportedDerive,
@@ -257,16 +260,24 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
     const ds = try c.intern("__Disc");
     const fs = try c.intern("__Fmt");
     const rs = try c.intern("__Return");
-    const record = try c.intern("__Record");
-    const tuple = try c.intern("__Tuple");
-    for (v.tokens.text, origins, 0..) |s, *o, i| {
+    const source = c.view(p.buffer);
+    var copied = spans.items;
+    for (v.tokens.text, origins, v.tokens.starts.?, 0..) |s, *o, offset, i| {
+        // User tokens can spell any of the compiler's private bindings.
+        if (copied.len != 0 and copied[0].offset == offset) {
+            o.* = source.origin(@backingInt(copied[0].token));
+            o.joint = v.origin(@intCast(i)).joint;
+            copied = copied[1..];
+            continue;
+        }
         o.* = origin;
         o.joint = v.origin(@intCast(i)).joint;
         if (s == .empty or v.tokens.tags[i] == .raw_ident) continue;
-        const def = if (s == ts) (if (v.tokens.tags[i + 1] == .colon_colon) method else trait) else if (s == es) equality else if (s == ps) copy else if (s == ms) marker else if (s == hs) state else if (s == os) ordering else if (s == qs) option else if (s == ds) disc else if (s == fs) helpers.receiver else if (s == rs) helpers.result else if (s == record) helpers.record else if (s == tuple) helpers.tuple else continue;
+        const def = if (s == ts) (if (v.tokens.tags[i + 1] == .colon_colon) method else trait) else if (s == es) equality else if (s == ps) copy else if (s == ms) marker else if (s == hs) state else if (s == os) ordering else if (s == qs) option else if (s == ds) try discriminant(c, h) else if (s == fs) helpers.receiver else if (s == rs) helpers.result else continue;
         if (def == Def.none) return error.DeriveBindingCollision;
         try c.direct.put(a, .{ .buffer = target, .token = @intCast(i) }, def);
     }
+    if (copied.len != 0) return error.InvalidDeriveSpan;
     return .{ .tags = v.tokens.tags, .text = v.tokens.text, .origin = origins, .edition = origin.edition };
 }
 
@@ -427,4 +438,40 @@ test "rust.builtin foreign block derives wait for the outer attribute output" {
     const after = try names.build(a, options);
     try t.expectEqual(0, after.faults().len);
     try t.expectEqual(1, std.mem.countScalar(@import("../defs.zig").Kind, after.rows.items(.kind), .impl));
+}
+
+test "rust.builtin 3293 supplied derives allow intervening helpers without replacing the item" {
+    const names = @import("../crate.zig");
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, source: Str) anyerror!Str {
+            return source;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const left = try tt.lex(a, syms, "pub struct Left;", .rust2024);
+    const right = try tt.lex(a, syms, "pub struct Right;", .rust2024);
+    const helper = try syms.intern("label");
+    for ([_]struct { Str, usize }{
+        .{ "#[derive(a::First)] #[label(key=\"x\")] #[derive(b::Second)] pub struct S;", 0 },
+        .{ "#[derive(a::First)] #[other] #[derive(b::Second)] pub struct S;", 1 },
+        .{ "#[derive(a::First)] #[label] #[derive(b::Second)] pub struct S; #[label] struct T;", 1 },
+    }) |case| {
+        var options: names.Options = .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2024 };
+        const before = try names.build(a, options);
+        const target = before.lookup(before.table.root, .types, try syms.intern("S")).?.def;
+        const attrs = before.attrs(target);
+        options.outputs = &.{
+            .{ .call = attrs[0], .tokens = left.tokens, .derive_helpers = &.{helper} },
+            .{ .call = attrs[2], .tokens = right.tokens, .derive_helpers = &.{} },
+        };
+        const after = try names.build(a, options);
+        try t.expectEqual(case[1], after.faults().len);
+        for ([_]Str{ "Left", "S", "Right" }) |key| try t.expect(after.lookup(after.table.root, .types, try syms.intern(key)) != null);
+    }
 }

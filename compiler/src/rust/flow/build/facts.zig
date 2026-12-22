@@ -12,6 +12,9 @@ const Constructor = struct { index: u32, count: usize, owner: ids.Def };
 pub const Facts = struct {
     projected: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
     context: ?ty.Ty = null,
+    generator: bool = false,
+    captured: []const typed.Capture = &.{},
+    mutable: []const bool = &.{},
     pin: ?ids.Def = null,
     formats: @import("format.zig").Plans = .{},
     constructors: std.AutoHashMapUnmanaged(ids.Def, Constructor) = .empty,
@@ -170,6 +173,22 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Bod
     };
     for (columns) |col| for (col) |v| {
         _ = try facts.classify(&solver, v, 0);
+    };
+    for (h.exprs, 0..) |node, i| if (node == .closure and ts.tag(t.expr_ty[i]) == .coroutine) {
+        switch (node.closure.kind) {
+            .async_block, .gen_block => {
+                if (facts.mutable.len == 0 and h.locals.len != 0) {
+                    const mutable = try a.alloc(bool, h.locals.len);
+                    @memset(mutable, false);
+                    for (h.pats) |p| if (p == .bind) {
+                        mutable[@backingInt(p.bind.local)] = p.bind.mode.is_mut;
+                    };
+                    facts.mutable = mutable;
+                }
+                try facts.behavior.put(a, t.expr_ty[i], .move);
+            },
+            else => return error.GapCoroutineKind,
+        }
     };
     for (h.exprs, 0..) |node, i| if (node == .format) {
         const plan = try facts.formats.collect(a, ts, q, t, i, node.format);

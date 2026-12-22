@@ -148,7 +148,10 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
                     return false;
                 },
                 .overflow => return error.OverlapOverflow,
-                .ambiguous => ambiguous = true,
+                .ambiguous => {
+                    if (try solver.disjoint(goal, first)) return false;
+                    ambiguous = true;
+                },
             }
         }
     }

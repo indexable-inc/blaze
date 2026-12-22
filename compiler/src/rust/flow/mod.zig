@@ -34,6 +34,10 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body
     const parent = try finish(a, ts, &b, q, facts);
     if (parent == .fault or t.closures.len == 0) return parent;
     for (h.exprs, 0..) |node, i| if (node == .closure) {
+        if (ts.tag(t.expr_ty[i]) == .coroutine) {
+            if (try @import("build/future.zig").block(a, ts, q, h, t, node.closure, edition, overflow, facts, children)) |fault| return .{ .fault = fault };
+            continue;
+        }
         const child = try @import("build/closure.zig").child(a, ts, h, t, i, edition, overflow, facts);
         const out = try finish(a, ts, &child, null, facts);
         if (out == .fault) return out;
@@ -88,7 +92,7 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, 
     }
     const body = try @import("drops/mod.zig").elaborateWithFacts(a, ts, b, facts);
     try validate(&body);
-    if (facts.context != null) return .{ .body = body };
+    if (facts.context != null or facts.generator) return .{ .body = body };
     if (body.phase == .checked) return .{ .body = try coroutine.transform(a, ts, &body) };
     if (comptime @TypeOf(q) != @TypeOf(null)) {
         const expanded = try @import("drops/glue.zig").expand(a, ts, q, &body);

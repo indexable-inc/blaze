@@ -59,8 +59,6 @@ fn columns(c: anytype) anyerror!t.Typed {
     const a = c.a;
     const b = c.b;
     const n = b.exprs.len;
-    const ts = c.ts;
-    const q = c.q;
     const adjustments = try a.alloc(t.Adjust, c.changes.items.len);
     for (1..n + 1) |i| c.adjust_at[i] += c.adjust_at[i - 1];
     var k = c.changes.items.len;
@@ -89,7 +87,7 @@ fn columns(c: anytype) anyerror!t.Typed {
         .opaque_defs = c.hidden.items,
         .faults = &.{},
     };
-    if (try @import("../passes/mod.zig").run(a, ts, q, b, &result)) |f| return rejected(a, f);
+    if (try @import("../passes/mod.zig").checked(c, &result)) |f| return rejected(a, f);
     return result;
 }
 
@@ -114,6 +112,8 @@ pub fn Context(comptime Q: type) type {
         cache: *types.solve.Cache,
         env: ?T = null,
         scope: ?std.AutoHashMapUnmanaged(ids.Def, void) = null,
+        method_goals: std.AutoHashMapUnmanaged(T, bool) = .empty,
+        method_names: std.AutoHashMapUnmanaged(ids.Symbol, []const ids.Def) = .empty,
         expr_ty: []T,
         pat_ty: []T,
         local_ty: []T,
@@ -172,7 +172,7 @@ pub fn Context(comptime Q: type) type {
                     const args = c.ts.items(c.ts.get(try types.fold.erase(c.ts, s.sig)).sig.tys);
                     if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
                     c.output = try @import("opaque.zig").output(c, args[args.len - 1].term(), s.is_async);
-                    for (c.b.params, 0..) |p, i| try pattern(c, p, args[i].term(), .move);
+                    for (c.b.params, 0..) |p, i| try pattern(c, p, try @import("opaque.zig").constants(c, args[i].term()), .move);
                 },
                 else => return error.BodyOwner,
             }
@@ -271,7 +271,7 @@ pub fn Context(comptime Q: type) type {
             c.q.expansion = .{ .owner = c.b.owner, .depth = c.q.stack.items.len, .buffer = place.buffer };
             const raw = try @import("../../items/lower.zig").lower(c.q, c.b.owner, &context, place.node);
             try c.annotations.append(c.a, .{ .ty = raw, .on = on });
-            c.ty_nodes[i] = try types.fold.erase(c.ts, raw);
+            c.ty_nodes[i] = try @import("opaque.zig").constants(c, try types.fold.erase(c.ts, raw));
             return c.ty_nodes[i];
         }
         pub fn expr(c: *C, e: E, expected: ?T) anyerror!T {
@@ -307,8 +307,14 @@ pub fn Context(comptime Q: type) type {
                 .call => |x| return calls.call(c, e, x, expected),
                 .method => |x| return calls.method(c, e, x, expected),
                 .cast => |x| {
-                    _ = try c.expr(x.value, null);
-                    return c.written(x.ty, .{ .expr = e });
+                    const source = try c.expr(x.value, null);
+                    const target = try c.written(x.ty, .{ .expr = e });
+                    const left = c.ts.get(c.table.shallow(source));
+                    const right = c.ts.get(c.table.shallow(target));
+                    if ((right == .fn_ptr and (left == .fn_def or left == .closure or left == .fn_ptr)) or
+                        (left == .adt and right == .adt and left.adt.def == right.adt.def))
+                        return ops.coerce(c, x.value, source, target);
+                    return target;
                 },
                 .block => |x| {
                     const target = if (x.labelled) expected orelse try c.fresh(.general) else expected;
@@ -343,9 +349,16 @@ pub fn Context(comptime Q: type) type {
                 .if_ => |x| {
                     _ = try c.expr(x.cond, .bool);
                     if (x.else_.unwrap()) |other| {
-                        const target = expected orelse try c.fresh(.general);
-                        _ = try c.expr(x.then, target);
-                        _ = try c.expr(other, target);
+                        if (expected) |target| {
+                            _ = try c.expr(x.then, target);
+                            _ = try c.expr(other, target);
+                            return target;
+                        }
+                        const first = try c.expr(x.then, null);
+                        const second = try c.expr(other, null);
+                        const target = try ops.join(c, other, first, second);
+                        _ = try ops.coerce(c, x.then, first, target);
+                        _ = try ops.coerce(c, other, second, target);
                         return target;
                     }
                     _ = try c.expr(x.then, .unit);
@@ -357,13 +370,18 @@ pub fn Context(comptime Q: type) type {
                 },
                 .match => |x| {
                     const v = try c.expr(x.value, null);
-                    const target = expected orelse try c.fresh(.general);
-                    for (c.b.list(x.arms)) |arm| {
+                    var target: T = expected orelse .never;
+                    const arms = c.b.list(x.arms);
+                    for (arms) |arm| {
                         try pattern(c, arm.pat, v, .move);
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
-                        _ = try c.expr(arm.body, target);
+                        const value = try c.expr(arm.body, expected);
+                        if (expected == null) target = try ops.join(c, arm.body, target, value);
                     }
-                    return if (x.arms.len == 0) .never else target;
+                    if (expected == null) for (arms) |arm| {
+                        _ = try ops.coerce(c, arm.body, c.expr_ty[@backingInt(arm.body)], target);
+                    };
+                    return if (arms.len == 0) .never else target;
                 },
                 .loop => |x| {
                     try c.loops.append(c.a, .{ .label = e, .ty = expected orelse try c.fresh(.general) });

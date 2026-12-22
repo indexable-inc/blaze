@@ -263,8 +263,8 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
     const Group = struct { env: []const u8 = "", yes: []const u8 = "", no: []const u8 = "" };
     for ([_]Group{
         .{
-            .yes = "Ii Imi Immi Immmi Immmmmmmmmmi Ji Jmi Jmmi Jmmmi Jmmmmmmmmmmi @ii @mimi @mmimmi",
-            .no = "Ib Imb Immb Immmb Immmmmmmmmmb Jb Jmb Jmmb Jmmmb Jmmmmmmmmmmb @ib @mii @immi",
+            .yes = "Ii Imi Immi Immmi Immmmmmmmmmi Ji Jmi Jmmi Jmmmi Jmmmmmmmmmmi @i%i @mim%i @ii @mimi @mmimmi",
+            .no = "Ib Imb Immb Immmb Immmmmmmmmmb Jb Jmb Jmmb Jmmmb Jmmmmmmmmmmb @i%mi @mi%i @ib @mii @immi",
         },
         .{
             .yes = "Fii Fbi Fbb Fxx Fyy Fmimi F&x&x Gii Gib Gbb Gxx Gyy Gmimi G&x&x",
@@ -329,7 +329,20 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
             }
         }
     }
-    try std.testing.expectEqual(290, count);
+    try std.testing.expectEqual(294, count);
+    const before = table.bounds.builds;
+    const env = try ts.list(&.{ .of(.ty, try w.goal("Z0")), .of(.ty, try w.goal("I0")) });
+    for ([_][]const u8{ "Z0", "Y0", "X0", "I0" }) |text| {
+        var fresh = root.Solver(*World).init(&w, &table, &cache, env);
+        try std.testing.expect((try fresh.prove(try w.goal(text))).status == .yes);
+    }
+    try std.testing.expectEqual(before + 1, table.bounds.builds);
+    const ranked = try ts.list(&.{.of(.ty, try w.goal("Z'0"))});
+    var probe = root.Solver(*World).init(&w, &table, &cache, ranked);
+    try std.testing.expect((try probe.prove(try w.goal("X'0"))).status == .yes);
+    try std.testing.expect((try probe.prove(try w.goal("Y'0"))).status == .yes);
+    try std.testing.expect((try probe.prove(try w.goal("X0"))).status == .no);
+    try std.testing.expectEqual(before + 2, table.bounds.builds);
 }
 
 // zig build test -Doptimize=ReleaseFast -Dfilter='rust.types adapter'
@@ -384,8 +397,17 @@ test "rust.types adapter chain throughput and recursion limits" {
     const actual = try s.selectImpl(id('M'), ts.get(try w.goal("Mi")).is_trait.args);
     try std.testing.expectEqual(id(concrete), actual.?.def);
     var nested = try w.parse("t%m%i");
+    const rows = table.rows.len;
     try std.testing.expect((try s.normalize(&nested)).status == .yes);
     try std.testing.expectEqual(try w.parse("tmi"), nested);
+    try std.testing.expectEqual(rows, table.rows.len);
+    try std.testing.expectEqual(0, table.obligations.items.len);
+    const builds = cache.normalizations.load(.monotonic);
+    var again = try w.parse("t%m%i");
+    var other = root.Solver(*World).init(&w, &table, &cache, .no_args);
+    try std.testing.expect((try other.normalize(&again)).status == .yes);
+    try std.testing.expectEqual(nested, again);
+    try std.testing.expectEqual(builds, cache.normalizations.load(.monotonic));
     const x = try table.fresh(.ty, .general);
     try std.testing.expect((try s.require(id('X'), x)).status == .yes);
     try std.testing.expectEqual(try w.parse("b"), try table.resolve(x));

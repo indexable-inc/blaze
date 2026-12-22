@@ -1,129 +1,178 @@
-//! Concurrent, append-only interning of word or byte strings. Equal content
-//! has equal ids for the life of the session. Reading by id takes no lock.
+//! Append-only interning of word or byte strings. Equal content has equal ids
+//! for the life of the session.
+//!
+//! An id is an address: chunk number and word offset. Reading an item touches
+//! the chunk directory, which stays in L1, and the item itself. Finding an item
+//! that exists takes no lock, whatever other threads insert.
 const std = @import("std");
 const Lock = @import("../fast/sync.zig").Lock;
 const A = std.mem.Allocator;
+const Atomic = std.atomic.Value;
+
+/// `single` belongs to one thread at a time and has no locks.
+pub const Sharing = enum { shared, single };
 
 /// `known[i]` always has id `i`, so callers can switch on constants.
-pub fn Interner(comptime T: type, comptime known: []const []const T) type {
+pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sharing: Sharing) type {
     return struct {
         const Self = @This();
-        const shard_count = 64;
-        const Row = struct { ptr: [*]const T, len: u32 };
-        const Shard = struct {
-            lock: Lock = .{},
-            arena: std.heap.ArenaAllocator,
-            /// Open addressing over ids, `empty` when free. Full hashes sit beside.
-            ids: []u32 = &.{},
-            hashes: []u32 = &.{},
-            used: u32 = 0,
-            rows: u32 = 0,
-            /// Segment k holds 64 << k rows and never moves.
-            segments: [21]std.atomic.Value(?[*]Row) = @splat(.init(null)),
-        };
+        const chunk_bits = 14;
+        const chunk_words = 1 << chunk_bits;
+        const max_chunks = 1 << 15;
+        const shard_bits = if (sharing == .shared) 6 else 0;
         const empty = std.math.maxInt(u32);
+        comptime {
+            // Chunk 0 is never allocated: its ids are the known items.
+            std.debug.assert(known.len < chunk_words);
+        }
 
-        shards: [shard_count]Shard align(std.atomic.cache_line),
+        const Entry = packed struct(u64) { id: u32 = empty, tag: u32 = 0 };
+        const Table = struct { slots: []Atomic(u64) };
+        const Shard = struct {
+            /// Replaced when it grows. A reader of an old table can only miss,
+            /// and a miss looks again under the lock.
+            table: Atomic(?*Table) = .init(null),
+            lock: Lock = .{},
+            used: u32 = 0,
+            /// Free words of the current chunk.
+            next: u32 = 0,
+            left: u32 = 0,
+        };
+        const Padded = struct { shard: Shard align(std.atomic.cache_line) = .{} };
+
+        arena: std.heap.ArenaAllocator,
+        next_chunk: Atomic(u32) = .init(1),
+        shards: [1 << shard_bits]Padded = @splat(.{}),
+        chunks: [max_chunks]Atomic(?[*]u32) = @splat(.init(null)),
 
         pub fn init(self: *Self, a: A) A.Error!void {
-            for (&self.shards) |*s| s.* = .{ .arena = .init(a) };
+            self.* = .{ .arena = .init(a) };
             errdefer self.deinit();
             for (known, 0..) |item, i| {
                 const h = hash(item);
-                const s = &self.shards[shardOf(h)];
-                if (find(s, h, item) != null) unreachable; // `known` has a duplicate
-                try insert(s, h, @intCast(i));
+                const s = self.shardOf(h);
+                if (self.find(s, h, item) != null) unreachable; // `known` has a duplicate
+                try self.insert(s, h, @intCast(i));
             }
         }
 
         pub fn deinit(self: *Self) void {
-            for (&self.shards) |*s| s.arena.deinit();
+            self.arena.deinit();
+        }
+
+        pub fn allocator(self: *const Self) A {
+            return self.arena.child_allocator;
         }
 
         pub fn get(self: *const Self, id: u32) []const T {
             if (id < known.len) return known[id];
-            const n = id - @as(u32, @intCast(known.len));
-            const row = self.shards[n % shard_count].segments[segment(n / shard_count)].load(.acquire).?[offset(n / shard_count)];
-            return row.ptr[0..row.len];
+            // Whoever handed over the id published the chunk and the item first.
+            const words = self.chunks[id >> chunk_bits].load(.monotonic).? + (id & (chunk_words - 1));
+            return @as([*]const T, @ptrCast(words + 1))[0..words[0]];
         }
 
         pub fn intern(self: *Self, item: []const T) A.Error!u32 {
             const h = hash(item);
-            const at = shardOf(h);
-            const s = &self.shards[at];
-            s.lock.lock();
-            defer s.lock.unlock();
-            if (find(s, h, item)) |id| return id;
-            const a = s.arena.allocator();
-            const k = segment(s.rows);
-            const rows = s.segments[k].load(.monotonic) orelse blk: {
-                const fresh = try a.alloc(Row, @as(usize, 64) << @intCast(k));
-                s.segments[k].store(fresh.ptr, .release);
-                break :blk fresh.ptr;
-            };
-            const copy = try a.dupe(T, item);
-            rows[offset(s.rows)] = .{ .ptr = copy.ptr, .len = @intCast(copy.len) };
-            const id = s.rows * shard_count + at + @as(u32, @intCast(known.len));
-            try insert(s, h, id);
-            s.rows += 1;
+            const s = self.shardOf(h);
+            if (self.find(s, h, item)) |id| return id;
+            if (sharing == .shared) s.lock.lock();
+            defer if (sharing == .shared) s.lock.unlock();
+            if (sharing == .shared) if (self.find(s, h, item)) |id| return id;
+            const id = try self.append(s, item);
+            try self.insert(s, h, id);
             return id;
         }
 
+        fn append(self: *Self, s: *Shard, item: []const T) A.Error!u32 {
+            const len = std.math.cast(u32, item.len) orelse return error.OutOfMemory;
+            const need = 1 + (std.math.divCeil(usize, item.len * @sizeOf(T), 4) catch unreachable);
+            const id = if (need > chunk_words)
+                // Longer than a chunk: neighbouring chunks in one piece, all its own.
+                try self.reserve(std.math.divCeil(usize, need, chunk_words) catch unreachable)
+            else blk: {
+                if (need > s.left) {
+                    s.next = try self.reserve(1);
+                    s.left = chunk_words;
+                }
+                defer s.next += @intCast(need);
+                s.left -= @intCast(need);
+                break :blk s.next;
+            };
+            const words = self.chunks[id >> chunk_bits].load(.monotonic).? + (id & (chunk_words - 1));
+            words[0] = len;
+            @memcpy(@as([*]T, @ptrCast(words + 1))[0..item.len], item);
+            return id;
+        }
+
+        /// The id of the first word of `n` new chunks.
+        fn reserve(self: *Self, n: usize) A.Error!u32 {
+            if (n >= max_chunks) return error.OutOfMemory;
+            const words = try self.arena.allocator().alloc(u32, n * chunk_words);
+            const first = self.next_chunk.fetchAdd(@intCast(n), .monotonic);
+            if (first > max_chunks - n) return error.OutOfMemory;
+            for (self.chunks[first..][0..n], 0..) |*chunk, i| chunk.store(words.ptr + i * chunk_words, .monotonic);
+            return first << chunk_bits;
+        }
+
+        const k0 = 0x9e37_79b9_7f4a_7c15;
+        const k1 = 0xe703_7ed1_a0b4_28db;
+        fn mix(x: u64, y: u64) u64 {
+            const r = std.math.mulWide(u64, x, y);
+            return @as(u64, @truncate(r)) ^ @as(u64, @truncate(r >> 64));
+        }
         fn hash(item: []const T) u64 {
-            return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(item));
+            if (T != u32) return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(item));
+            // Terms are a few words long, where a general hash is mostly set-up.
+            var h: u64 = item.len *% k1;
+            var i: usize = 0;
+            while (i + 1 < item.len) : (i += 2) h = mix(h ^ (item[i] | @as(u64, item[i + 1]) << 32) ^ k0, k1);
+            if (i < item.len) h = mix(h ^ item[i] ^ k0, k1);
+            return mix(h ^ k1, k0);
         }
-        fn shardOf(h: u64) u32 {
-            return @intCast(h >> 58);
+        fn shardOf(self: *Self, h: u64) *Shard {
+            return &self.shards[if (shard_bits == 0) 0 else h >> (64 - shard_bits)].shard;
         }
-        fn segment(row: u32) u32 {
-            return std.math.log2_int(u32, row / 64 + 1);
+        fn tagOf(h: u64) u32 {
+            return @truncate(h >> 26);
         }
-        fn offset(row: u32) u32 {
-            return row - 64 * ((@as(u32, 1) << @intCast(segment(row))) - 1);
-        }
-        /// Only for rows of this shard, under its lock.
-        fn stored(s: *const Shard, id: u32) []const T {
-            if (id < known.len) return known[id];
-            const n = (id - @as(u32, @intCast(known.len))) / shard_count;
-            const row = s.segments[segment(n)].load(.monotonic).?[offset(n)];
-            return row.ptr[0..row.len];
-        }
-        fn find(s: *const Shard, h: u64, item: []const T) ?u32 {
-            if (s.ids.len == 0) return null;
-            const mask = s.ids.len - 1;
-            var i = @as(usize, @truncate(h)) & mask;
-            while (s.ids[i] != empty) : (i = (i + 1) & mask) {
-                if (s.hashes[i] == @as(u32, @truncate(h)) and std.mem.eql(T, stored(s, s.ids[i]), item)) return s.ids[i];
+        fn find(self: *const Self, s: *const Shard, h: u64, item: []const T) ?u32 {
+            const slots = (s.table.load(.acquire) orelse return null).slots;
+            var i = @as(usize, @truncate(h)) & (slots.len - 1);
+            while (true) : (i = (i + 1) & (slots.len - 1)) {
+                const e: Entry = @bitCast(slots[i].load(.acquire));
+                if (e.id == empty) return null;
+                if (e.tag == tagOf(h) and std.mem.eql(T, self.get(e.id), item)) return e.id;
             }
-            return null;
         }
-        fn insert(s: *Shard, h: u64, id: u32) A.Error!void {
-            if ((s.used + 1) * 4 > s.ids.len * 3) {
-                const a = s.arena.allocator();
-                const size = @max(64, s.ids.len * 2);
-                const ids = try a.alloc(u32, size);
-                const hashes = try a.alloc(u32, size);
-                @memset(ids, empty);
-                for (s.ids, s.hashes) |old, low| if (old != empty) place(ids, hashes, low, old);
-                s.ids = ids;
-                s.hashes = hashes;
+        /// Under the lock of the shard.
+        fn insert(self: *Self, s: *Shard, h: u64, id: u32) A.Error!void {
+            var table = s.table.load(.monotonic);
+            if (table == null or (s.used + 1) * 4 > table.?.slots.len * 3) {
+                const a = self.arena.allocator();
+                const bigger = try a.create(Table);
+                bigger.* = .{ .slots = try a.alloc(Atomic(u64), if (table) |old| old.slots.len * 2 else 64) };
+                @memset(bigger.slots, .init(@bitCast(Entry{})));
+                if (table) |old| for (old.slots) |*slot| {
+                    const e: Entry = @bitCast(slot.load(.monotonic));
+                    if (e.id != empty) place(bigger, hash(self.get(e.id)), e.id);
+                };
+                s.table.store(bigger, .release);
+                table = bigger;
             }
-            place(s.ids, s.hashes, @truncate(h), id);
+            place(table.?, h, id);
             s.used += 1;
         }
-        fn place(ids: []u32, hashes: []u32, low: u32, id: u32) void {
-            const mask = ids.len - 1;
-            var i = @as(usize, low) & mask;
-            while (ids[i] != empty) i = (i + 1) & mask;
-            ids[i] = id;
-            hashes[i] = low;
+        fn place(table: *Table, h: u64, id: u32) void {
+            var i = @as(usize, @truncate(h)) & (table.slots.len - 1);
+            while (@as(Entry, @bitCast(table.slots[i].load(.monotonic))).id != empty) i = (i + 1) & (table.slots.len - 1);
+            table.slots[i].store(@bitCast(Entry{ .id = id, .tag = tagOf(h) }), .release);
         }
     };
 }
 
 test "rust.intern ids are stable across growth and threads" {
     const t = std.testing;
-    const Words = Interner(u32, &.{ &.{}, &.{ 7, 7 } });
+    const Words = Interner(u32, &.{ &.{}, &.{ 7, 7 } }, .shared);
     const words = try t.allocator.create(Words);
     defer t.allocator.destroy(words);
     try words.init(std.heap.smp_allocator);
@@ -144,5 +193,26 @@ test "rust.intern ids are stable across growth and threads" {
     for (0..n) |i| {
         for (out[1..]) |o| try t.expectEqual(out[0][i], o[i]);
         try t.expectEqualSlices(u32, &.{ @intCast(i), 3 }, words.get(out[0][i]));
+    }
+}
+
+test "rust.intern items of every length around a chunk survive later ones" {
+    const t = std.testing;
+    inline for (.{ Sharing.shared, Sharing.single }) |sharing| {
+        const Bytes = Interner(u8, &.{""}, sharing);
+        const bytes = try t.allocator.create(Bytes);
+        defer t.allocator.destroy(bytes);
+        try bytes.init(t.allocator);
+        defer bytes.deinit();
+        const text = try t.allocator.alloc(u8, 200_000);
+        defer t.allocator.free(text);
+        for (text, 0..) |*c, i| c.* = @truncate(i *% 31 +% i / 256);
+        const lengths = [_]usize{ 1, 2, 3, 4, 5, 65_527, 65_531, 65_532, 65_533, 65_536, 131_072, 199_999, 0, 7 };
+        var ids: [lengths.len]u32 = undefined;
+        for (lengths, &ids) |n, *id| id.* = try bytes.intern(text[0..n]);
+        for (lengths, ids) |n, id| {
+            try t.expectEqualSlices(u8, text[0..n], bytes.get(id));
+            try t.expectEqual(id, try bytes.intern(text[0..n]));
+        }
     }
 }

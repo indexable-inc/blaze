@@ -87,12 +87,27 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
 // projection from the return type. Compare their values in the same environment.
 fn proveGoal(c: anytype, s: anytype, pred: T) anyerror!solver.Result {
     const first = try s.prove(pred);
-    if (first.status != .no or c.ts.tag(pred) != .is_projection) return first;
+    if (first.status == .yes or first.status == .overflow or c.ts.tag(pred) != .is_projection) return first;
     var goal = c.ts.get(pred).is_projection;
     if (goal.regions != 0 or goal.term.sort != .ty) return first;
     var rhs = try c.table.resolve(goal.term.term());
-    if (!c.ts.flags(rhs).has_alias) return first;
+    const args = try c.table.resolve(goal.args);
+    // A parameter bound can prove the trait without fixing its associated
+    // type. Preserve that projection when there is no concrete normal form.
+    if (!args.isLocal() and c.ts.items(args).len != 0 and c.ts.tag(c.ts.items(args)[0].term()) == .param) {
+        const tr = c.q.parent(goal.def) orelse return error.MissingProjectionParent;
+        if ((try c.q.generics(tr)).count() == c.ts.items(args).len) {
+            const alias = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = goal.def, .args = args } });
+            if (rhs == alias or c.ts.tag(rhs) == .infer) {
+                const bound = try s.prove(try s.traitGoal(tr, args));
+                if (bound.status != .yes) return bound;
+                return if (try eq(&c.table, rhs, alias)) solver.yes else solver.no(pred);
+            }
+        }
+    }
+    if (first.status != .no or !c.ts.flags(rhs).has_alias) return first;
     const normalized = try s.normalize(&rhs);
+    if (normalized.status == .ambiguous and !rhs.isLocal() and !args.isLocal()) return first;
     if (normalized.status != .yes) return normalized;
     goal.term = .of(.ty, rhs);
     return s.prove(try c.ts.make(.{ .is_projection = goal }));

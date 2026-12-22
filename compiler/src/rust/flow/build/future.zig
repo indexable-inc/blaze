@@ -18,6 +18,19 @@ pub fn family(a: A, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const type
     if (result != .alias or result.alias.def != def.def or ts.tag(def.ty) != .coroutine) return error.GapFutureDefinition;
     if (ts.tag(record.return_ty) == .ref or t.annotations.len != 0) return error.GapFutureRegions;
     var facts = try @import("facts.zig").collect(a, ts, q, h, t, record.return_ty);
+    try configure(a, ts, q, &facts);
+    const b = try @import("mod.zig").withFacts(a, ts, h, t, record.return_ty, edition, overflow, facts);
+    const checked = try flow.finish(a, ts, &b, q, facts);
+    if (checked == .fault) return checked;
+    const machines = try flow.coroutine.future(a, ts, &checked.body);
+    const parent = try constructor(a, ts, &b, def.ty, record.captures);
+    if (children) |list| try list.appendSlice(a, &.{ machines.resume_body, machines.drop_body });
+    return parent;
+}
+
+const Facts = @import("facts.zig").Facts;
+
+fn configure(a: A, ts: ty.Types, q: anytype, facts: *Facts) !void {
     const context_def = q.lang(.Context) orelse return error.GapTaskContextType;
     const params = try q.generics(context_def);
     const args = try a.alloc(ty.Arg, params.count());
@@ -34,13 +47,44 @@ pub fn family(a: A, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const type
         const ft = ts.get(try q.typeOf(adt.variants[0].fields[0]));
         if (ft != .param or ft.param.index != 0) return error.GapPinField;
     }
-    const b = try @import("mod.zig").withFacts(a, ts, h, t, record.return_ty, edition, overflow, facts);
+}
+
+pub fn capture(s: anytype, o: hir.Origin) !void {
+    for (s.facts.captured) |c| {
+        const i = @backingInt(c.local);
+        if (c.mode != .by_value or c.path.len != 0 or c.ty != s.t.local_ty[i]) return error.GapBlockCapture;
+        switch (s.ts.tag(c.ty)) {
+            .prim, .fn_def, .fn_ptr, .ptr => {},
+            else => return error.GapBlockCaptureDrop,
+        }
+        s.map[i] = try s.local(c.ty, s.facts.mutable[i], s.h.locals[i].name, s.h.locals[i].origin);
+    }
+    if (s.facts.context) |ctx| s.context = try s.local(ctx, true, .empty, o);
+}
+
+pub fn block(a: A, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, cl: *const hir.Closure, edition: ids.Edition, overflow: bool, parent: Facts, children: ?*std.ArrayList(g.Body)) anyerror!?flow.Fault {
+    var facts = parent;
+    const record = t.closures[facts.closures.get(cl.def) orelse return error.GapClosureInfo];
+    if (cl.params.len != 0 or record.resume_ty != T.unit) return error.GapBlockParameters;
+    if (ts.tag(record.return_ty) == .ref or t.annotations.len != 0) return error.GapFutureRegions;
+    facts.captured = record.captures;
+    switch (cl.kind) {
+        .gen_block => facts.generator = true,
+        .async_block => try configure(a, ts, q, &facts),
+        else => return error.GapCoroutineKind,
+    }
+    var view = h.*;
+    view.owner = cl.def;
+    view.params = &.{};
+    view.value = cl.body;
+    const b = try @import("mod.zig").withFacts(a, ts, &view, t, record.return_ty, edition, overflow, facts);
+    // Destruction of the enclosing value requires a cancellation entry.
+    for (b.blocks) |bb| if (bb.terminator == .drop) return error.GapBlockDrop;
     const checked = try flow.finish(a, ts, &b, q, facts);
-    if (checked == .fault) return checked;
-    const machines = try flow.coroutine.future(a, ts, &checked.body);
-    const parent = try constructor(a, ts, &b, def.ty, record.captures);
+    if (checked == .fault) return checked.fault;
+    const machines = if (facts.generator) try flow.coroutine.pair(a, ts, &checked.body) else try flow.coroutine.future(a, ts, &checked.body);
     if (children) |list| try list.appendSlice(a, &.{ machines.resume_body, machines.drop_body });
-    return parent;
+    return null;
 }
 
 fn constructor(a: A, ts: ty.Types, b: *const g.Body, t: T, captures: []const typed.Capture) !flow.Result {
@@ -143,5 +187,55 @@ test "rust.flow async context on initial poll and after pending" {
         try std.testing.expectEqual(1, children.items[1].args);
         try std.testing.expectEqual(@as(usize, 4) - i, resume_body.blocks[0].terminator.switch_int.targets.len);
         for (children.items) |child| try flow.validate(&child);
+    }
+}
+
+test "rust.flow generator and async block own their captured inputs and machine graphs" {
+    const rust = @import("../../mod.zig");
+    const Fixture = struct {
+        fn read(_: A, _: []const u8) anyerror![]const u8 {
+            return
+            \\fn f(x:i32) { let _g=move || {yield x;yield 2i32;}; let _f=move || {x}; }
+            \\#[lang="sized"] trait S {}
+            \\#[lang="Context"] struct Task;
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(rust.names.Symbols);
+    try symbols.init(a);
+    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+    try ts.global.init(a);
+    try ts.local.?.init(a);
+    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Fixture.read, .edition = .rust2024 });
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+    var q = db.worker(a, 0);
+    try q.buildIndex();
+    const owner = names.children(names.table.root)[0];
+    var h = try rust.body.lower(a, &names, owner, symbols);
+    // Until names supplies block definitions, use the two closure owners
+    // and give the type checker the block kinds produced by sugar.coroutine.
+    const exprs = try a.dupe(hir.Node, h.exprs);
+    h.exprs = exprs;
+    var seen: usize = 0;
+    for (exprs) |*node| if (node.* == .closure) {
+        const cl = try a.create(hir.Closure);
+        cl.* = node.closure.*;
+        cl.kind = if (seen == 0) .gen_block else .async_block;
+        node.closure = cl;
+        seen += 1;
+    };
+    try std.testing.expectEqual(2, seen);
+    const t = try rust.body.check(a, ts, &q, &h, .rust2024);
+    var children: std.ArrayList(g.Body) = .empty;
+    const parent = try flow.family(a, ts, &q, &h, &t, .unit, .rust2024, true, &children);
+    try std.testing.expect(parent == .body);
+    try std.testing.expectEqual(4, children.items.len);
+    for (children.items, 0..) |child, i| {
+        try flow.validate(&child);
+        try std.testing.expectEqual(if (i % 2 == 0) @as(u32, 2) else 1, child.args);
+        try std.testing.expectEqual(if (i < 2) @as(u32, 5) else 3, child.blocks[0].terminator.switch_int.targets.len);
     }
 }

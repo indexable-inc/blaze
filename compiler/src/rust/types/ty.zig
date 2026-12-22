@@ -177,8 +177,8 @@ fn head(tag: Tag, flags: Flags) u32 {
     return @bitCast(f);
 }
 
-pub const Global = Interner(u32, known);
-const Words = Interner(u32, &.{});
+pub const Global = Interner(u32, known, .shared);
+const Words = Interner(u32, &.{}, .single);
 
 /// The view a pass holds. Copy it freely; it is two pointers.
 pub const Types = struct {
@@ -189,7 +189,7 @@ pub const Types = struct {
     pub const Local = Words;
 
     pub fn allocator(self: Types) A {
-        return self.global.shards[0].arena.child_allocator;
+        return self.global.allocator();
     }
 
     fn words(self: Types, t: Term) []const u32 {
