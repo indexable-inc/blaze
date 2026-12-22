@@ -9,14 +9,60 @@ pub const Dispatch = struct {
     vtables: @import("../code/virtual.zig").Registry = .{},
     resolved: std.AutoHashMapUnmanaged(T, T) = .empty,
 
+    intrinsics: @import("../code/intrinsics.zig").Table = .empty,
+    providers: std.AutoHashMapUnmanaged(rust.ids.Symbol, Def) = .empty,
+    indexed: bool = false,
+
+    fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
+        const q = queue.q;
+        const has = @import("../items/data.zig").hasAttribute;
+        const f = queue.ts.get(key).fn_def;
+        if (q.kind(f.def) != .fn_ or !has(q, f.def, "rustc_std_internal_symbol") or q.node(f.def).item_fn.body != .none) return key;
+        if (!self.indexed) {
+            for (q.db.crates) |crate| {
+                for (crate.rows.items(.kind), 0..) |kind, i| {
+                    if (kind != .fn_) continue;
+                    const d = try Def.init(crate.options.id, @intCast(i));
+                    if (!has(q, d, "rustc_std_internal_symbol") or q.node(d).item_fn.body == .none) continue;
+                    const slot = try self.providers.getOrPut(queue.a, q.name(d));
+                    slot.value_ptr.* = if (slot.found_existing) Def.none else d;
+                }
+            }
+            self.indexed = true;
+        }
+        const d = self.providers.get(q.name(f.def)) orelse return error.GapInternalSymbol;
+        if (d == Def.none) return error.DuplicateInternalSymbol;
+        if (f.args != T.no_args or (try q.generics(d)).count() != 0) return error.GapGenericInternalSymbol;
+        const decl = try queue.concrete((try q.signature(f.def)).sig, T.no_args);
+        const impl = try queue.concrete((try q.signature(d)).sig, T.no_args);
+        if (decl != impl) return error.GapInternalSymbolAbi;
+        const result = try queue.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
+        try self.resolved.put(queue.a, key, result);
+        return result;
+    }
+
+    pub fn intrinsic(self: *Dispatch, queue: anytype, key: T) !bool {
+        if (self.intrinsics.contains(key)) return true;
+        if (queue.closures.items.contains(key)) return false;
+        const q = queue.q;
+        const f = queue.ts.get(key).fn_def;
+        if (!@import("../items/data.zig").hasAttribute(q, f.def, "rustc_intrinsic")) return false;
+        const op = std.meta.stringToEnum(@import("../code/intrinsics.zig").Op, q.text(q.name(f.def))) orelse return error.GapIntrinsic;
+        switch (op) {
+            .rotate_left, .rotate_right => try self.intrinsics.put(queue.a, key, op),
+            .va_arg, .widen_add_pairs, .byte_sign_mask => return error.GapIntrinsicAbi,
+        }
+        return true;
+    }
+
     pub fn resolve(self: *Dispatch, queue: anytype, key: T) !T {
         const ts = queue.ts;
         if (ts.tag(key) != .fn_def or queue.closures.items.contains(key)) return key;
         const f = ts.get(key).fn_def;
-        if (queue.q.kind(f.def) != .assoc_fn) return key;
+        if (self.resolved.get(key)) |t| return t;
+        if (queue.q.kind(f.def) != .assoc_fn) return self.internal(queue, key);
         const owner = queue.q.parent(f.def) orelse return error.MissingMethodOwner;
         if (queue.q.kind(owner) != .trait) return key;
-        if (self.resolved.get(key)) |t| return t;
         const params = ts.items(f.args);
         if (params.len != 0 and ts.tag(params[0].term()) == .dynamic) {
             _ = try self.interface(queue, params[0].term());
@@ -185,7 +231,9 @@ pub const Family = struct {
     items: std.AutoHashMapUnmanaged(T, Child) = .empty,
     envs: std.AutoHashMapUnmanaged(T, T) = .empty,
 
-    pub fn add(self: *Family, a: A, ts: rust.ty.Types, typed: *const rust.typed.Typed, children: []const g.Body) !void {
+    pub fn add(self: *Family, queue: anytype, typed: *const rust.typed.Typed, children: []const g.Body) !void {
+        const ts = queue.ts;
+        const a = queue.a;
         var captures: std.AutoHashMapUnmanaged(rust.ids.Def, []const rust.typed.Capture) = .empty;
         defer captures.deinit(a);
         for (typed.closures) |info| try captures.put(a, info.def, info.captures);
@@ -201,7 +249,19 @@ pub const Family = struct {
             const env = switch (fields.len) {
                 0 => T.unit,
                 1 => fields[0].ty,
-                else => return error.GapMultiCapture,
+                else => blk: {
+                    const types = try a.alloc(T, fields.len);
+                    const layouts = try queue.scratch.alloc(rust.layout.Layout, fields.len);
+                    defer queue.scratch.free(layouts);
+                    for (fields, types, layouts) |field, *t, *layout| {
+                        if (field.mode != .by_value) return error.GapBorrowedRecordCapture;
+                        t.* = try queue.concrete(field.ty, T.no_args);
+                        layout.* = try queue.layout.get(t.*);
+                    }
+                    const record = try ts.make(.{ .adt = .{ .def = child.owner, .args = closure.closure.args } });
+                    try queue.records.put(a, record, .{ .fields = types, .info = try rust.layout.record(a, layouts, .{}), .c = false });
+                    break :blk record;
+                },
             };
             try self.envs.put(a, receiver.ref.ty, env);
             const parts = try a.alloc(rust.ty.Arg, child.args + 1);
@@ -223,6 +283,14 @@ pub const Family = struct {
         }
     }
 
+    pub fn aggregate(self: *Family, ts: rust.ty.Types, ag: @FieldType(g.Rvalue, "aggregate")) !g.Rvalue {
+        const cl = ag.kind.closure;
+        const ty = try ts.make(.{ .closure = .{ .def = cl.def, .args = cl.args } });
+        const t = self.envs.get(ty) orelse return error.GapClosureInfo;
+        if (ts.tag(t) != .adt or ts.get(t).adt.def != cl.def) return error.InvalidClosureLayout;
+        return .{ .aggregate = .{ .kind = .{ .adt = .{ .def = cl.def, .args = cl.args, .variant = 0 } }, .fields = ag.fields } };
+    }
+
     pub fn physical(self: *Family, ts: rust.ty.Types, t: T) !T {
         if (self.envs.count() == 0) return t;
         if (self.envs.get(t)) |env| return env;
@@ -240,6 +308,8 @@ pub const Family = struct {
         const r = ts.get(b.locals[1].ty);
         if (r != .ref or !self.envs.contains(r.ref.ty)) return p;
         if (ts.get(r.ref.ty).closure.def != b.owner) return p;
+        const env = ts.get(self.envs.get(r.ref.ty).?);
+        if (env == .adt and env.adt.def == b.owner) return p;
         const path = b.projection(p);
         if (path[0] != .deref or path[1] != .field or path[1].field.index != 0) return error.GapCaptureProjection;
         var result = p;

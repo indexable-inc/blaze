@@ -43,12 +43,14 @@ pub fn worker(a: A, file: S) !u8 {
     return @truncate(@as(u32, @bitCast(entry())));
 }
 
-pub fn native(a: A, io: Io, args: []const S, w: *Io.Writer, home: S) !u8 {
+pub fn native(a: A, io: Io, argv: []const S, w: *Io.Writer, home: S) !u8 {
     if (!supported) return error.GapNativeTarget;
+    const test_mode = argv.len != 0 and std.mem.eql(u8, argv[0], "--test");
+    const args = argv[@intFromBool(test_mode)..];
     if (args.len != 3 or !std.mem.eql(u8, args[1], "-o")) return error.ExpectedSourceAndOutput;
     const src = try Io.Dir.cwd().readFileAlloc(io, args[0], a, .limited(64 << 20));
     const start = now();
-    var out: mono.Product = .{};
+    var out: mono.Product = .{ .test_mode = test_mode };
     mono.single(a, src, null, &out) catch |err| {
         if (out.constant != @import("../rust/ids.zig").Def.none) try w.print("constant {d} used by ", .{out.constant.index});
         if (out.at != @import("../rust/ids.zig").Def.none) try w.print("definition {d}: ", .{out.at.index});
@@ -138,9 +140,13 @@ pub const Counts = struct {
     }
 };
 
-pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, targets: []const ?*names.Result, standalone: bool) !void {
+pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, targets: []const ?*names.Result, standalone: bool, workers: ?*work.WorkPool) !void {
     for (targets, 0..) |target, i| {
         const r = target orelse continue;
+        if (!db.indexed or db.index.unplaced.items.len != 0) {
+            try r.code.faults.put(keep, "incomplete impl index", 1);
+            if (!db.indexed) continue;
+        }
         const root = db.crates[i];
         var arena = std.heap.ArenaAllocator.init(scratch);
         defer arena.deinit();
@@ -149,7 +155,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         defer r.code.ns = now() - start;
         var out: mono.Product = .{ .bytes = root.bytes };
         var coverage: mono.Coverage = .{};
-        try mono.fromDatabase(a, db, root, null, &out, .{ .backing = scratch, .coverage = &coverage });
+        try mono.fromDatabase(a, db, root, workers, &out, .{ .backing = scratch, .coverage = &coverage });
         r.code.stats = .{ .count = coverage.done, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };
         r.code.total = coverage.done;
         for (coverage.failures.keys(), coverage.failures.values()) |reason, f| {

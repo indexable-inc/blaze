@@ -99,7 +99,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
         r.item_faults = r.counts.count();
     };
     if (stage == .bodies or stage == .flow or stage == .score) try @import("bodies.zig").score(s, db, keep, backing, targets, stage != .bodies, team);
-    if (stage == .code or stage == .score) try @import("code.zig").score(db, keep, backing, targets, stage == .code);
+    if (stage == .code or stage == .score) try @import("code.zig").score(db, keep, backing, targets, stage == .code, team.pool);
 }
 
 pub fn run(comptime _: type, a: A, io: Io, roots: []const Str, opts: Options, w: *Io.Writer) !u8 {

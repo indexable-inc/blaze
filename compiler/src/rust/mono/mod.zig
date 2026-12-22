@@ -23,6 +23,7 @@ pub const fixture = @embedFile("entry.rs");
 pub const reduced = @embedFile("reduced.rs");
 
 pub const Product = struct {
+    test_mode: bool = false,
     entry: ssa.FnId = 0,
     module: ssa.Module = .{},
     chain: u32 = 0,
@@ -101,7 +102,7 @@ const Queue = struct {
             body.* = try self.specialize(try self.graph(f.def, f.args), f.args, depth + 1);
             program.bodies.getPtr(key).?.* = body;
         }
-        return rust.code.evaluator.program(self.scratch, self.ts, &g, &.{}, &program.bodies, 1000000, .{ .pool = &self.pool, .table = &self.records });
+        return rust.code.evaluator.program(self.scratch, self.ts, &g, &.{}, &program.bodies, 1000000, .{ .pool = &self.pool, .table = &self.records, .intrinsics = &self.dispatch.intrinsics });
     }
 
     fn evaluate(self: *Queue, key: Item) anyerror!void {
@@ -191,6 +192,9 @@ const Queue = struct {
         defer q.current = prev;
         q.current = d.owner();
         const answer = try self.checked.getOrPut(self.a, d);
+        errdefer if (!answer.found_existing) {
+            _ = self.checked.remove(d);
+        };
         if (!answer.found_existing) {
             const h = try rust.body.lower(self.scratch, home, d, home.symbols);
             const t = try rust.body.checkCached(self.scratch, self.ts, q, &h, home.options.edition, &self.solve_cache);
@@ -218,7 +222,7 @@ const Queue = struct {
             self.out.fault = @tagName(result.fault.code);
             return error.FlowFault;
         }
-        if (children.items.len != 0) try self.closures.add(self.a, self.ts, &typed, children.items);
+        if (children.items.len != 0) try self.closures.add(self, &typed, children.items);
         return result.body;
     }
 
@@ -281,7 +285,7 @@ const Queue = struct {
             return switch (captures.len) {
                 0 => .{ .use = .{ .constant = .{ .ty = T.unit, .value = .zero_sized } } },
                 1 => .{ .use = try self.visit(captures[0], args, depth, parent) },
-                else => error.GapMultiCapture,
+                else => self.closures.aggregate(self.ts, v.aggregate),
             };
         }
         // This tier and its oracle both use panic=abort.
@@ -304,6 +308,7 @@ const Queue = struct {
         }
         if (V == rust.graph.Constant) {
             if (self.ts.tag(out.ty) == .fn_def) {
+                if (try self.dispatch.intrinsic(self, out.ty)) return out;
                 if (self.program) |p| {
                     if (!(try p.bodies.getOrPut(self.scratch, out.ty)).found_existing) {
                         if (p.keys.items.len >= 65536) return error.ConstantInstanceLimit;
@@ -335,10 +340,6 @@ const Queue = struct {
         return out;
     }
 
-    fn emit(self: *Queue, i: usize, a: A) !void {
-        self.out.module.functions.items[i] = try self.lower(i, a);
-    }
-
     fn lower(self: *Queue, i: usize, a: A) !ssa.Function {
         const job = self.jobs.items[i];
         if (job.bounds) |target| return adapters.bounds(a, target);
@@ -346,6 +347,7 @@ const Queue = struct {
             .assertions = job.assertions,
             .instances = &self.ids,
             .vtables = &self.dispatch.vtables,
+            .intrinsics = &self.dispatch.intrinsics,
             .records = &self.records,
             .pool = &self.pool,
             .c_abi = self.c,
@@ -354,16 +356,6 @@ const Queue = struct {
         };
         return if (job.external) |symbol| try adapters.thunk(a, self.ts, self.ids.get(job.key).?.signature, symbol, opts) else try rust.code.lowerWith(a, self.ts, &job.body, opts);
     }
-
-    const Parallel = struct {
-        queue: *Queue,
-        arenas: []std.heap.ArenaAllocator,
-        fn run(p: *const Parallel, i: usize, worker: *work.WorkerCtx) void {
-            p.queue.emit(i, p.arenas[worker.worker_id].allocator()) catch |err| {
-                p.queue.jobs.items[i].failure = err;
-            };
-        }
-    };
 
     fn seedConcrete(self: *Queue, d: Def) !void {
         const node = self.q.node(d);
@@ -384,14 +376,31 @@ const Queue = struct {
         }
     }
 
-    fn one(self: *Queue, i: usize) !void {
-        try self.prepare(i);
-        _ = try self.lower(i, self.scratch);
-    }
+    const Batch = struct {
+        queue: *Queue,
+        arenas: []std.heap.ArenaAllocator,
+        ids: []const usize = &.{},
 
-    // Retain the instance table across roots, but release each SSA body after
-    // scoring. A failed demand still has its own id and blocks the crate.
-    fn measure(self: *Queue, root: *const rust.names.Crate, backing: A, coverage: *Coverage) !void {
+        fn emitOne(p: *const Batch, i: usize, worker: *work.WorkerCtx) void {
+            p.queue.out.module.functions.items[i] = p.queue.lower(i, p.arenas[worker.worker_id].allocator()) catch |err| {
+                p.queue.jobs.items[i].failure = err;
+                return;
+            };
+        }
+
+        fn lowerOne(self: *const Batch, n: usize, worker: *work.WorkerCtx) void {
+            const i = self.ids[n];
+            const arena = &self.arenas[worker.worker_id];
+            defer _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
+            _ = self.queue.lower(i, arena.allocator()) catch |err| {
+                self.queue.jobs.items[i].failure = err;
+            };
+        }
+    };
+
+    // Freeze the instance table while the batch lowers. Scratch usage is
+    // bounded by a batch of graphs plus one SSA function per worker.
+    fn measure(self: *Queue, root: *const rust.names.Crate, backing: A, coverage: *Coverage, workers: ?*work.WorkPool) !void {
         var arena = std.heap.ArenaAllocator.init(backing);
         defer arena.deinit();
         self.scratch = arena.allocator();
@@ -402,21 +411,46 @@ const Queue = struct {
             const prior = self.q.faults.items.len;
             self.seedConcrete(d) catch |err| try coverage.failed(self, prior, d, err);
         }
+        const lanes = if (workers) |pool| pool.threadCount() else 0;
+        const arenas = try self.a.alloc(std.heap.ArenaAllocator, lanes);
+        for (arenas) |*slot| slot.* = .init(backing);
+        defer for (arenas) |*slot| slot.deinit();
+        const ready = try self.a.alloc(usize, @max(1, lanes * 4));
         var i: usize = 0;
-        while (i < self.jobs.items.len) : (i += 1) {
+        while (i < self.jobs.items.len) {
             self.checked.clearRetainingCapacity();
             _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
-            const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
-            const prior = self.q.faults.items.len;
-            self.one(i) catch |err| {
-                try coverage.failed(self, prior, d, err);
-                continue;
-            };
-            coverage.done += 1;
+            var count: usize = 0;
+            const limit = @min(i + ready.len, self.jobs.items.len);
+            while (i < limit) : (i += 1) {
+                const prior = self.q.faults.items.len;
+                self.prepare(i) catch |err| {
+                    const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
+                    try coverage.failed(self, prior, d, err);
+                    continue;
+                };
+                ready[count] = i;
+                count += 1;
+            }
+            const batch: Batch = .{ .queue = self, .arenas = arenas, .ids = ready[0..count] };
+            if (workers != null and count > 1) {
+                workers.?.parallelFor(count, &batch, Batch.lowerOne);
+            } else if (count == 1) {
+                _ = self.lower(ready[0], self.scratch) catch |err| {
+                    self.jobs.items[ready[0]].failure = err;
+                };
+            }
+            for (batch.ids) |idx| {
+                const job = self.jobs.items[idx];
+                if (job.failure) |err| {
+                    const d = self.ts.get(self.jobs.items[job.bounds orelse idx].key).fn_def.def;
+                    try coverage.failed(self, self.q.faults.items.len, d, err);
+                } else coverage.done += 1;
+            }
         }
     }
 
-    fn finish(self: *Queue, workers: ?*work.WorkPool) !void {
+    pub fn finish(self: *Queue, workers: ?*work.WorkPool) !void {
         var i: usize = 0;
         while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
         const n = self.jobs.items.len;
@@ -425,8 +459,8 @@ const Queue = struct {
             const arenas = try self.a.alloc(std.heap.ArenaAllocator, workers.?.threadCount());
             for (arenas) |*arena| arena.* = .init(std.heap.smp_allocator);
             defer for (arenas) |*arena| arena.deinit();
-            const batch: Parallel = .{ .queue = self, .arenas = arenas };
-            workers.?.parallelFor(n, &batch, Parallel.run);
+            const batch: Batch = .{ .queue = self, .arenas = arenas };
+            workers.?.parallelFor(n, &batch, Batch.emitOne);
             for (self.jobs.items, self.out.module.functions.items) |job, *func| {
                 self.out.at = self.ts.get(job.key).fn_def.def;
                 if (job.failure) |err| return err;
@@ -434,7 +468,7 @@ const Queue = struct {
             }
         } else for (self.jobs.items, 0..) |job, j| {
             self.out.at = self.ts.get(job.key).fn_def.def;
-            try self.emit(j, self.a);
+            self.out.module.functions.items[j] = try self.lower(j, self.a);
         }
         self.out.at = Def.none;
     }
@@ -486,7 +520,8 @@ pub fn fromDatabase(a: A, db: *DB, root: *const rust.names.Crate, workers: ?*wor
     const local = try a.create(rust.ty.Types.Local);
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try root.intern("C"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
-    if (measurement) |m| return queue.measure(root, m.backing, m.coverage);
+    if (measurement) |m| return queue.measure(root, m.backing, m.coverage, workers);
+    if (out.test_mode) return native.tests(&queue, root, workers);
     var wrap = false;
     {
         // The entry point can be private. Export lookup hides it.
@@ -555,7 +590,7 @@ pub fn single(a: A, src: S, workers: ?*work.WorkPool, out: *Product) !void {
     source = src;
     defer source = null;
     var s = try Session.init(a, &.{});
-    const c = try s.add(.{ .id = @fromBackingInt(0), .symbols = s.symbols, .edition = .rust2024, .name = "entry", .file = "entry.rs", .read = read });
+    const c = try s.add(.{ .id = @fromBackingInt(0), .symbols = s.symbols, .edition = .rust2024, .name = "entry", .file = "entry.rs", .read = read, .cfg = .{ .flags = if (out.test_mode) &.{"test"} else &.{} } });
     try compile(a, s.crates.items, c, workers, out);
 }
 

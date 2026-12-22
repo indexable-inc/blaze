@@ -272,6 +272,7 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
         .{ "fn leaf()->i32 { let f=|| 37; f() }", 3 },
         .{ "fn leaf()->i32 { let x=37; let f=move || x; f() }", 3 },
         .{ "fn leaf()->i32 { let x=37; let f=|| x; f() }", 3 },
+        .{ "fn leaf()->i32 { let x=34; let y=3; let f=move || x+y; f() }", 3 },
         .{ "fn f()->i32{37} fn leaf()->i32 { let p:fn()->i32=f; p() }", 3 },
         .{ "trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn leaf()->i32{ 3i32.get() }", 3 },
         .{ "#[lang=\"unsize\"] trait Widen<T:PointeeSized>:PointeeSized{} trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn call(x:&dyn Get)->i32{x.get()} fn leaf()->i32{let n=3i32; call(&n)}", 4 },
@@ -279,6 +280,8 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
         .{ "const N:usize=3; #[unsafe(no_mangle)] fn take(x:[u8;N])->i32{7} fn leaf()->i32{1}", 3 },
         .{ "const fn value()->i32{21} const fn nested()->i32{value()} const K:i32=nested(); fn leaf()->i32{ K }", 2 },
         .{ "fn length(_: &str)->i32{37} fn leaf()->i32{length(\"a\\nb\")}", 3 },
+        .{ "mod provider { #[rustc_std_internal_symbol] pub unsafe fn work(x:i32)->i32{x} } unsafe extern \"Rust\" { #[rustc_std_internal_symbol] fn work(x:i32)->i32; } fn leaf()->i32 { unsafe { work(37) } }", 3 },
+        .{ "#[rustc_intrinsic] fn rotate_left<T>(x:T,n:u32)->T; fn leaf()->i32{rotate_left(1u128,3u32) as i32}", 2 },
         .{ "const K:i32=42; fn leaf()->i32{ K }", 2 },
         .{ "static N:i32=9; fn leaf()->i32{ N }", 2 },
     };
@@ -297,4 +300,92 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
     defer arena.deinit();
     var out: Product = .{};
     try t.expectError(error.GapStartRuntime, single(arena.allocator(), "fn main() {}", null, &out));
+}
+
+test "rust.mono test roots use collected attributes and ignore unrelated functions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out: Product = .{ .test_mode = true };
+    const input =
+        \\#![no_core]
+        \\#[rustc_builtin_macro(test)] pub macro mark($t:item){}
+        \\fn unused() -> i32 { false }
+        \\fn shared() -> i32 { 4 }
+        \\#[mark] fn first() { shared(); }
+        \\#[cfg(test)] #[mark] fn second() { shared(); }
+        \\#[ignore] #[mark] fn disabled() { }
+    ;
+    errdefer std.debug.print("test root fault {?s}\n", .{out.fault});
+    try single(arena.allocator(), input, null, &out);
+    try std.testing.expectEqual(5, out.module.functions.items.len);
+    try std.testing.expectEqual(4, out.entry);
+    var calls: usize = 0;
+    for (out.module.functions.items[out.entry].insts.items(.op)) |op| if (op == .call) {
+        calls += 1;
+    };
+    try std.testing.expectEqual(2, calls);
+}
+
+test "rust.mono bounded parallel scoring retains only reached instances" {
+    const t = std.testing;
+    const inputs = struct {
+        fn readSource(_: A, _: S) !S {
+            return fixture_source[0..comptime std.mem.indexOf(u8, fixture_source, "fn leaf").?] ++
+                \\fn id<T>(x:T)->T{x}
+                \\fn a()->i32{id(1)}
+                \\fn b()->i32{id(2)}
+                \\fn c()->i32{a()}
+                \\fn d()->i32{b()}
+                \\fn e()->i32{c()}
+                \\fn f()->i32{d()}
+                \\fn g()->i32{e()}
+                \\fn h()->i32{f()}
+                \\fn i()->i32{false}
+                \\fn j()->i32{g()}
+                \\fn k()->i32{h()}
+            ;
+        }
+    };
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = try @import("../session.zig").Session.init(a, &.{});
+    const root = try session.add(.{ .symbols = session.symbols, .name = "sample", .file = "test.rs", .id = @fromBackingInt(0), .edition = .rust2024, .read = inputs.readSource });
+    var db = try session.queries(2);
+    var out: Product = .{};
+    var coverage: mono.Coverage = .{};
+    try mono.fromDatabase(a, &db, root, lease.pool, &out, .{ .backing = t.allocator, .coverage = &coverage });
+    errdefer for (coverage.failures.keys()) |reason| std.debug.print("failure {s}\n", .{reason});
+    try t.expectEqual(11, coverage.done);
+    try t.expectEqual(1, coverage.failures.count());
+    try t.expectEqual(2, out.chain);
+}
+pub fn tests(self: anytype, root: anytype, workers: ?*work.WorkPool) !void {
+    const has = @import("../items/data.zig").hasAttribute;
+    const T = @import("../mod.zig").ty.Term;
+    var entries: std.ArrayList(ssa.FnId) = .empty;
+    for (root.builtins.tests.items) |case| {
+        if (case.kind != .unit) return error.GapCustomTest;
+        const d = root.owners.get(case.place) orelse return error.MissingTestDefinition;
+        self.out.at = d;
+        if (self.q.kind(d) != .fn_ or (try self.q.generics(d)).count() != 0) return error.InvalidTest;
+        if (has(self.q, d, "should_panic")) return error.GapExpectedPanic;
+        const signature = try self.q.signature(d);
+        const sig = self.ts.get(signature.sig).sig;
+        const params = self.ts.items(sig.tys);
+        if (signature.is_async or sig.flags.is_unsafe or sig.flags.variadic or sig.abi != .empty or params.len != 1 or params[0].term() != T.unit) return error.GapTestSignature;
+        const key = try self.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
+        try self.demand(key, 1);
+        if (!has(self.q, d, "ignore")) try entries.append(self.a, self.ids.get(key).?.id);
+    }
+    if (self.jobs.items.len == 0) return error.NoTestRoots;
+    try self.finish(workers);
+    var b = try ssa.SsaBuilder.init(self.a, "", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    for (entries.items) |id| _ = try b.call(id, .void, &.{});
+    try b.ret(try b.constU64(0));
+    self.out.entry = try self.out.module.addFunction(self.a, try b.finish());
 }
