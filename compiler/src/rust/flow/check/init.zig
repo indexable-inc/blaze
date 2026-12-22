@@ -38,6 +38,7 @@ const Paths = struct {
     fn intern(self: *Paths, a: std.mem.Allocator, b: *const g.Body, p: g.Place) !void {
         var id = p.local;
         for (b.projection(p)) |step| {
+            if (step == .index or step == .deref) return;
             if (step != .field) return error.PartialMove;
             const slot = try self.ids.getOrPut(a, .{ .parent = id, .field = step.field.index });
             if (!slot.found_existing) {
@@ -235,6 +236,19 @@ const Analysis = struct {
             .copy => |p| self.read(p),
             .move => |p| {
                 self.read(p);
+                const path = self.body.projection(p);
+                var end = path.len;
+                while (end != 0) {
+                    end -= 1;
+                    const step = path[end];
+                    if (step == .index or step == .deref) {
+                        if (self.fault == null) self.fault = .{
+                            .origin = self.origin,
+                            .code = if (step == .index) .indexed_move else .borrowed_content,
+                        };
+                        return;
+                    }
+                }
                 try self.consume(p);
             },
         }
