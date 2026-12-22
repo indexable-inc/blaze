@@ -29,7 +29,7 @@ pub fn readVarRecursive(self: *SsaBuilder, var_id: VarId, blk: BlockId) Allocato
         try self.current_def.put(self.allocator, .{ .block = blk, .var_id = var_id }, v);
         return v;
     }
-    const ty = self.var_types.get(var_id) orelse .u64;
+    const ty = (try self.var_types.getOrPutValue(self.allocator, var_id, .u64)).value_ptr.*;
 
     const phi = try self.createPhiNode(blk, ty);
     const key = SsaBuilder.VarKey{ .block = blk, .var_id = var_id };

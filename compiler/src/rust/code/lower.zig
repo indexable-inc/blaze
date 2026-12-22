@@ -124,6 +124,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     const direct = if (!prologue and body.blocks.len == 1) try a.alloc(V, body.locals.len * stride) else null;
     defer if (direct) |d| a.free(d);
     if (direct) |d| @memset(d, ssa.NONE);
+    if (direct == null) for (body.locals, 0..) |local, i| if (@import("floats.zig").kind(local.ty)) |f| try b.declareVar(@intCast(i * stride), f);
     var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .checks = opts.checks, .block_base = @intFromBool(prologue), .pool = opts.pool, .vtables = opts.vtables, .records = opts.records, .instances = opts.instances, .routines = opts.routines, .target = opts.target };
     defer c.scratch.deinit(a);
     defer if (c.homes) |homes| a.free(homes);

@@ -172,11 +172,23 @@ pub const SsaBuilder = struct {
 
     // --- Braun SSA variable interface ---
 
+    /// The type of a variable that a block can read before another writes it: no write says it by then.
+    pub fn declareVar(self: *SsaBuilder, var_id: VarId, ty: IrType) !void {
+        const had = try self.var_types.getOrPut(self.allocator, var_id);
+        if (had.found_existing and had.value_ptr.* != ty) return error.VariableChangesType;
+        had.value_ptr.* = ty;
+    }
+
+    /// Who read the variable already was told its type, and passed it on as that.
     pub fn writeVar(self: *SsaBuilder, var_id: VarId, blk: BlockId, val: ValueId) !void {
         const resolved = self.resolve(val);
         try self.current_def.put(self.allocator, .{ .block = blk, .var_id = var_id }, resolved);
-        const ty = self.insts.items(.ty)[resolved];
-        try self.var_types.put(self.allocator, var_id, ty);
+        // A comparison fills a whole register, and another block may write the variable from memory.
+        const wrote = self.insts.items(.ty)[resolved];
+        const ty = if (wrote == .i1) .u64 else wrote;
+        const had = try self.var_types.getOrPut(self.allocator, var_id);
+        if (had.found_existing and !had.value_ptr.sameRegister(ty)) return error.VariableChangesType;
+        had.value_ptr.* = ty;
     }
 
     pub fn readVar(self: *SsaBuilder, var_id: VarId, blk: BlockId) Allocator.Error!ValueId {
