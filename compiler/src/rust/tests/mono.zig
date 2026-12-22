@@ -249,6 +249,15 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
                 \\struct Holds<T>{x:T}
                 \\struct Bad{n:i32,x:Holds}
                 \\fn l(b:&Bad)->i32{b.n}
+                \\struct Gone{x:Missing}
+                \\struct Outer{n:i32,x:Gone}
+                \\fn m(b:&mut Outer){b.n=1}
+                \\fn n(b:&mut Outer){b.n=2}
+                \\#[lang="panic_fmt"] const fn report()->!{loop{}}
+                \\struct Never<T>{x:T}
+                \\impl<T> Never<T>{const V:()=report();}
+                \\#[inline] fn o(){let _=Never::<u8>::V;}
+                \\#[inline(never)] fn p(){let _=Never::<u16>::V;}
             ;
         }
     };
@@ -264,16 +273,23 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
     var coverage: mono.Coverage = .{ .root = root.options.id };
     try mono.fromDatabase(a, &db, root, lease.pool, &out, .{ .backing = t.allocator, .coverage = &coverage });
     errdefer for (coverage.failures.items) |f| std.debug.print("failure {t} {s}\n", .{ f.step, f.reason });
-    try t.expectEqual(11, coverage.done.items.len);
+    try t.expectEqual(12, coverage.done.items.len);
     var refused: usize = 0;
+    var panics: usize = 0;
     for (coverage.failures.items) |f| {
         if (std.mem.eql(u8, f.reason, @errorName(error.Reported))) {
             // Its code met the refused field after the queries had run.
             refused += 1;
-            try t.expectEqualStrings("E0107", f.why.?.reason);
+            try t.expectEqualStrings(if (std.mem.indexOfScalar(u8, "mn", session.symbols.get(root.row(f.def).name)[0]) == null) "E0107" else "refused name", f.why.?.reason);
+        } else if (std.mem.startsWith(u8, f.reason, "ConstantPanics")) {
+            panics += 1;
+            try t.expect(std.mem.endsWith(u8, f.reason, "::V<u16>"));
         } else try t.expectEqualStrings(coverage.failures.items[0].reason, f.reason);
     }
-    try t.expectEqual(1, refused);
+    try t.expectEqual(3, refused);
+    // Only a program that calls an inline function has its code, and the constants of that.
+    try t.expectEqual(1, panics);
+    try t.expectEqual(1, coverage.panicking);
     try t.expect(coverage.failures.items.len > 1);
     try t.expectEqual(2, out.chain);
 }

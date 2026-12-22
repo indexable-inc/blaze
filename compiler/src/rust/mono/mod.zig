@@ -185,7 +185,10 @@ pub const Key = struct {
     /// For a constant: one that uses none of the parameters in scope has a value while they are open,
     /// and `concrete` refuses the first use of one.
     pub fn complete(queue: *Queue, d: Def, args: T) !Key {
-        if (queue.ts.items(args).len != (try queue.q.generics(d)).count()) return error.InstanceArity;
+        if (queue.ts.items(args).len != (try queue.q.generics(d)).count()) {
+            queue.out.fault = try std.fmt.allocPrint(queue.a, "InstanceArity {s}", .{try intrinsics.typeName(queue, try queue.ts.make(.{ .fn_def = .{ .def = d, .args = args } }))});
+            return error.InstanceArity;
+        }
         return .{ .def = d, .args = args };
     }
 };
@@ -326,6 +329,8 @@ pub const Queue = struct {
         queue: *Queue,
         bodies: code.evaluator.Bodies = .empty,
         depth: u32,
+        owner: Def,
+        args: T,
 
         fn tracked(context: *anyopaque, d: Def) anyerror!bool {
             const p: *Program = @ptrCast(@alignCast(context));
@@ -343,8 +348,17 @@ pub const Queue = struct {
             const target = try self.dispatch.resolve(self, key);
             const f = self.ts.get(target).fn_def;
             if (self.q.kind(f.def) != .fn_ and self.q.kind(f.def) != .assoc_fn) return error.GapConstantShim;
+            // Every panic goes through here. What the message says would take formatting, so the fault has the constant.
+            if (self.q.langOf(f.def) == .panic_fmt) {
+                const of = try self.ts.make(.{ .fn_def = .{ .def = p.owner, .args = p.args } });
+                self.out.fault = try std.fmt.allocPrint(self.a, "ConstantPanics {s}", .{try intrinsics.typeName(self, of)});
+                return error.ConstantPanics;
+            }
             // What a drop calls is asked about one by one, with its own arguments.
-            if (self.q.langOf(f.def) != .drop_glue and !try self.constCallable(target)) return error.NonConstCall;
+            if (self.q.langOf(f.def) != .drop_glue and !try self.constCallable(target)) {
+                self.out.fault = try std.fmt.allocPrint(self.a, "NonConstCall {s}", .{try intrinsics.typeName(self, target)});
+                return error.NonConstCall;
+            }
             const body = try self.scratch.create(Body);
             body.* = try instancing.make(self, try self.named(target), f.args, p.depth);
             try p.bodies.put(self.scratch, key, body);
@@ -361,7 +375,7 @@ pub const Queue = struct {
     }
 
     pub fn run(self: *Queue, generic: Body, args: T, depth: u32) anyerror!code.constants.ImageId {
-        var program: Program = .{ .queue = self, .depth = depth + 1 };
+        var program: Program = .{ .queue = self, .depth = depth + 1, .owner = generic.owner, .args = args };
         const previous = self.program;
         defer self.program = previous;
         self.program = &program;
@@ -1259,13 +1273,18 @@ pub const Queue = struct {
     // Freeze the instance table while the batch lowers. Scratch usage is
     // bounded by a batch of graphs plus one SSA function per worker.
     fn seedAll(self: *Queue, root: *const names.Crate, coverage: *Coverage) !void {
+        // What is seeded outlives the scratch of one batch.
+        const scratch = self.scratch;
+        defer self.scratch = scratch;
+        self.scratch = self.a;
         for (root.rows.items(.kind), 0..) |kind, i| {
             if (kind != .fn_ and kind != .assoc_fn) continue;
             const d = try Def.init(root.options.id, @intCast(i));
             if (has(self.q, d, "rustc_comptime")) {
-                coverage.compile_time += 1;
+                if (!coverage.inlined) coverage.compile_time += 1;
                 continue;
             }
+            if (@import("../items/data.zig").inlined(self.q, d) != coverage.inlined) continue;
             const prior = self.q.faults.items.len;
             self.out.step = null;
             self.seedConcrete(d) catch |err| try coverage.failed(self, prior, d, err);
@@ -1281,8 +1300,8 @@ pub const Queue = struct {
         return null;
     }
 
-    /// Like `finish`, but goes on after a failure and keeps no code.
-    fn measure(self: *Queue, backing: A, coverage: *Coverage, workers: ?*work.WorkPool) !void {
+    /// Like `finish`, but goes on after a failure and keeps no code. Of `root` it takes every function.
+    fn measure(self: *Queue, backing: A, coverage: *Coverage, workers: ?*work.WorkPool, root: ?*const names.Crate) !void {
         var arena = std.heap.ArenaAllocator.init(backing);
         defer arena.deinit();
         self.scratch = arena.allocator();
@@ -1294,7 +1313,14 @@ pub const Queue = struct {
         const ready = try self.a.alloc(usize, @max(1, lanes * 4));
         const prices = try self.a.alloc(u64, ready.len);
         var i: usize = 0;
-        while (i < self.jobs.items.len) {
+        if (root) |crate| try self.seedAll(crate, coverage);
+        while (true) {
+            if (i == self.jobs.items.len) {
+                if (root == null or coverage.inlined) break;
+                coverage.inlined = true;
+                try self.seedAll(root.?, coverage);
+                continue;
+            }
             _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
             var count: usize = 0;
             const limit = @min(i + ready.len, self.jobs.items.len);
@@ -1389,6 +1415,11 @@ pub const Coverage = struct {
     /// Functions of `root` itself that wrap a vendor intrinsic or take scalable vectors. A library offers thousands of them, so
     /// one fails only the crate that reaches it from outside.
     offered: usize = 0,
+    /// Set once all that is left starts at an `#[inline]` function of `root`. The code of one is made for a crate that calls it.
+    inlined: bool = false,
+    /// Instances that only `#[inline]` functions reach and that need a constant that panics. As in rustc, that
+    /// refuses the program that calls one, and not the crate.
+    panicking: usize = 0,
     /// Functions of `root` that only constant evaluation may call. No program holds code for one.
     compile_time: usize = 0,
     /// One entry per instance, so a generic function comes back.
@@ -1421,6 +1452,13 @@ pub const Coverage = struct {
                 q.out.step = null;
                 return;
             }
+        }
+        if (err == error.ConstantPanics and c.inlined) {
+            c.panicking += 1;
+            q.out.fault = null;
+            q.out.step = null;
+            q.out.constant = Def.none;
+            return;
         }
         const query = q.out.fault == null and q.q.faults.items.len > prior;
         const reason = q.out.fault orelse if (query) q.q.faults.items[prior].reason else @errorName(err);
@@ -1460,8 +1498,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     try queue.assemblies(if (measurement) |m| m.coverage else null, false);
     if (measurement) |m| if (m.from == .crate) {
         queue.open = true;
-        try queue.seedAll(root, m.coverage);
-        return queue.measure(m.backing, m.coverage, workers);
+        return queue.measure(m.backing, m.coverage, workers, root);
     };
     if (out.roots.len != 0) {
         if (out.test_mode) return error.ConflictingRoots;
@@ -1536,7 +1573,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
             try queue.seed(exported);
         }
     }
-    if (measurement) |m| return queue.measure(m.backing, m.coverage, workers);
+    if (measurement) |m| return queue.measure(m.backing, m.coverage, workers, null);
     try queue.finish(workers);
     if (wrap or queue.sections.starts.len != 0) {
         var b = try ssa.SsaBuilder.init(a, "", &.{ .u64, .u64 }, .u64);

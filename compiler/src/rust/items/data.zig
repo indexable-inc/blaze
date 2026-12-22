@@ -317,6 +317,17 @@ pub fn hasAttribute(q: anytype, d: Def, comptime name: []const u8) bool {
     return false;
 }
 
+/// Whether only a crate that calls `d` holds its code: `#[inline]`, but not `#[inline(never)]`.
+pub fn inlined(q: anytype, d: Def) bool {
+    for (q.attrs(d)) |p| {
+        var attr = Attribute.get(q, d, p) orelse continue;
+        if (!attr.is("inline")) continue;
+        if (!attr.eat(.l_paren)) return true;
+        return !std.mem.eql(u8, attr.word(q) orelse return true, "never");
+    }
+    return false;
+}
+
 /// The first attribute of `d` that `allowed` does not name. One with a path belongs to a tool.
 pub fn attributeOutside(q: anytype, d: Def, allowed: []const []const u8) ?[]const u8 {
     for (q.attrs(d)) |p| {
