@@ -1,7 +1,7 @@
 // Immutable Zig extents bundle. Publish by replacement only.
 // Seal covers count, sorted directory, padding and blocks.
 const std = @import("std");
-const os_fast = @import("os_fast.zig");
+const os_fast = @import("../fast/os_fast.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const Id = @import("../cas.zig").ContentId;

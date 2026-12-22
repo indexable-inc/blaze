@@ -13,7 +13,8 @@ import tempfile
 here = Path(__file__).resolve().parent
 store = Path(sys.argv[1] if len(sys.argv) > 1 else Path.home() / ".blaze/corpus/host")
 word = sys.argv[2] if len(sys.argv) > 2 else ""
-library, digest = (store / "library").read_text().split()
+ready = max(store.glob("ready-*"), key=lambda p: p.stat().st_mtime).read_text().split("\n")
+library, digest = ready[3:5]
 triple = "aarch64-apple-darwin"
 ours = here.parents[2] / "zig-out/bin/blaze-rustc"
 base = ["--edition=2021", "--crate-type=lib", "--emit=metadata", "--cap-lints=allow"]

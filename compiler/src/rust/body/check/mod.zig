@@ -207,14 +207,15 @@ pub fn Context(comptime Q: type) type {
             switch (c.q.kind(c.b.owner)) {
                 .const_, .assoc_const, .static, .anon_const => {
                     c.const_context = .const_;
-                    c.output = try @import("opaque.zig").declared(c, try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner)));
+                    c.output = try @import("opaque.zig").declared(c, try @import("opaque.zig").output(c, try c.q.typeOf(c.b.owner), false));
                 },
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
                     c.const_context = if (try @import("../../types/solve/builtin.zig").constBody(c.q, c.b.owner)) .maybe else .not;
                     const args = c.ts.items(c.ts.get(try types.fold.erase(c.ts, s.sig)).sig.tys);
                     if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
-                    c.output = try @import("opaque.zig").output(c, args[args.len - 1].term(), s.is_async);
+                    const declared = c.ts.items(c.ts.get(s.sig).sig.tys);
+                    c.output = try @import("opaque.zig").output(c, declared[declared.len - 1].term(), s.is_async);
                     for (c.b.params, 0..) |p, i| try pattern(c, p, try @import("opaque.zig").declared(c, args[i].term()), .move);
                 },
                 else => return error.BodyOwner,
@@ -360,6 +361,7 @@ pub fn Context(comptime Q: type) type {
                 if (ann.ty.isLocal()) return error.UnresolvedAnnotation;
             }
             for (c.hidden.items) |*x| x.ty = try c.finish(x.ty);
+            try @import("opaque.zig").closed(c);
             for (c.lambda.closures.items) |*cl| {
                 cl.resume_ty = try c.finish(cl.resume_ty);
                 cl.return_ty = try c.finish(cl.return_ty);
@@ -412,9 +414,10 @@ pub fn Context(comptime Q: type) type {
             if (typed and f.has_alias and !f.has_region and c.ts.flags(v).has_hidden) try c.annotations.append(c.a, .{ .ty = raw, .on = on });
             return v;
         }
-        /// Keeps the lifetimes that the source gives, which types erase.
+        /// Keeps the lifetimes that the source gives, which types erase. A projection can name some that its text does not show.
         pub fn annotate(c: *C, raw: T, on: @FieldType(t.Typed.Annotation, "on")) !void {
-            if (c.ts.flags(raw).has_region) try c.annotations.append(c.a, .{ .ty = raw, .on = on });
+            const flags = c.ts.flags(raw);
+            if (flags.has_region or flags.has_alias) try c.annotations.append(c.a, .{ .ty = raw, .on = on });
         }
         pub fn lifetime(c: *C, place: @import("../../names/defs.zig").Place) !T {
             var context: @import("../../items/context.zig").Context = .{ .output = .re_erased };

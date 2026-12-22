@@ -2,8 +2,8 @@
 //! SlotTable publishes entry points into that same slab. The fixed module handles
 //! relocations and rewrites BL sites so hot calls bypass even the slot load.
 const std = @import("std");
-const images = @import("../store/jit_image.zig");
-const ipo = @import("../store/fn_summary.zig");
+const images = @import("../codegen/jit_image.zig");
+const ipo = @import("../codegen/fn_summary.zig");
 const arm = @import("../codegen/aarch64.zig").enc;
 const types = @import("../codegen/aarch64/types.zig");
 const jit = @import("../codegen/jit.zig");
@@ -262,9 +262,9 @@ pub const LazyJitEngine = struct {
         var constants: std.ArrayList(types.RodataPatch) = .empty;
         var globals: std.ArrayList(types.GlobalPatch) = .empty;
         var externs: std.ArrayList(types.ExternPatch) = .empty;
-        var landings: std.ArrayList(types.Landing) = .empty;
-        const frame = try @import("../codegen/aarch64/function.zig").compileFunction(a, a, a, if (release) &optimized else original, .native, self.cpu, &.{}, &words, &calls, &pointers, &constants, &globals, &externs, &landings);
-        if (landings.items.len != 0) return error.NoUnwindTables;
+        var unwind: types.Unwind = .{};
+        const frame = try @import("../codegen/aarch64/function.zig").compileFunction(a, a, a, if (release) &optimized else original, .native, self.cpu, &.{}, &words, &calls, &pointers, &constants, &globals, &externs, &unwind);
+        if (unwind.landings.items.len != 0) return error.NoUnwindTables;
         var summary: ipo.FnSummary = .{};
         if (release) {
             summary = initial;

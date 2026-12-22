@@ -48,7 +48,7 @@ pub fn classify(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !Class {
         },
         else => {},
     }
-    if (slices.fat(ts, table, t) or lower.wide(t)) return .pair;
+    if (slices.fat(ts, table, t) or lower.wide(ts, t)) return .pair;
     _ = try places.width(ts, t, table);
     return .word;
 }
@@ -86,7 +86,7 @@ pub fn read(c: *C, op: g.Operand) !Value {
     }
     if (!composite(c.ts, t)) {
         if (class == .word) return .{ .word = try c.operand(op) };
-        if (lower.wide(t)) return .{ .pair = try c.pair(op) };
+        if (lower.wide(c.ts, t)) return .{ .pair = try c.pair(op) };
         return .{ .pair = try slices.pair(c, op) };
     }
     const s = switch (op) {
@@ -111,7 +111,7 @@ fn composite(ts: ty.Types, t: ty.Ty) bool {
 
 pub fn load(c: *C, t: ty.Ty, base: V) !Value {
     if (!composite(c.ts, t)) {
-        if (slices.fat(c.ts, c.records, t) or lower.wide(t)) return .{ .pair = .{ .lo = try c.b.load64(base, 0), .hi = try c.b.load64(base, 8) } };
+        if (slices.fat(c.ts, c.records, t) or lower.wide(c.ts, t)) return .{ .pair = .{ .lo = try c.b.load64(base, 0), .hi = try c.b.load64(base, 8) } };
         return .{ .word = try (try places.Home.init(c, t, base, 0)).load(c.b) };
     }
     if (c.ts.tag(t) == .tuple) {
@@ -204,7 +204,7 @@ pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand, fields: []con
 
 pub fn layoutOf(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !layout.Layout {
     if (empty(t)) return .{};
-    return switch (ts.get(t)) {
+    return switch (ts.get(ts.bare(t))) {
         .prim => |p| layout.primitive(p),
         .fn_def => .{},
         .array => arrays.shape(ts, table, t),

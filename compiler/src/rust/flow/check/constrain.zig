@@ -38,13 +38,14 @@ pub const Edge = struct { from: Node, to: Node, guess: bool = false, at: @FieldT
 /// lifetime at once, so nothing made before it can depend on it. A `thread`
 /// one is the address of a thread-local: it outlives nothing but this body.
 /// A projection also outlives what everything that flows into `args` outlives.
-pub const Rigid = struct { node: Node, placeholder: bool = false, thread: bool = false, args: ?Node = null };
+/// `subject`: the erased generic type that the node stands for, when its name holds no lifetime.
+pub const Rigid = struct { node: Node, placeholder: bool = false, thread: bool = false, args: ?Node = null, subject: ?T = null };
 /// The records of `typed.Outlives` whose edges exist.
 pub const Paid = IdMap(struct { def: Def, need: outlives.Need, args: T }, void);
 
 /// A lifetime that a closure body and the body around it both know: `'static`,
-/// a rigid node of their common bounds, or a hidden region of the closure's type.
-pub const End = union(enum) { static, shared: u32, hidden: u32 };
+/// a rigid node of their common bounds, a hidden region of the closure's type, or a generic type.
+pub const End = union(enum) { static, shared: u32, hidden: u32, subject: T };
 /// `from` must outlive `to` for the body of a closure to be right.
 /// `guess` as for an `Edge`.
 pub const Need = struct { from: End, to: End, guess: bool };
@@ -73,6 +74,8 @@ pub fn Constraints(comptime Q: type) type {
         args: ty.List,
         paid: ?*Paid,
         coroutine: bool,
+        /// Some type here is `Copy` for some lifetimes only: see `Facts.guarded`.
+        guarded: bool,
         /// Null: no other body can take on what a closure needs.
         needs: ?*Needs,
         /// How many rigid nodes the common bounds made.
@@ -118,6 +121,7 @@ pub fn Constraints(comptime Q: type) type {
         budget: u32 = 1 << 16,
         /// Some promise is missing. A failure is then no proof that the body is wrong.
         vague: bool = false,
+        living: bool = false,
         guess: bool = false,
         at: @FieldType(g.BlockInfo, "origin"),
         /// The caller's lifetime behind what a closure captured.
@@ -195,7 +199,7 @@ pub fn Constraints(comptime Q: type) type {
         fn hides(k: ty.Kind) bool {
             return switch (k) {
                 .closure, .coroutine, .coroutine_closure => true,
-                .alias => |v| v.kind == .opaque_,
+                // The arguments of an opaque type name every lifetime that it captures.
                 else => false,
             };
         }
@@ -446,9 +450,33 @@ pub fn Constraints(comptime Q: type) type {
                     try s.positions(x.args, .exact, list, depth);
                     try s.positions(x.term.term(), .exact, list, depth);
                 },
-                inline .alias, .fn_def, .closure, .coroutine, .coroutine_closure, .exists_trait, .ct_unevaluated => |x| try s.positions(x.args, .exact, list, depth),
+                .alias => |x| {
+                    if (s.living and x.kind != .free) if (try s.only(try s.lasts(t))) |r| {
+                        if (r != static) try list.append(s.a, .{ .node = r, .way = .exact });
+                        return;
+                    };
+                    try s.positions(x.args, .exact, list, depth);
+                },
+                inline .fn_def, .closure, .coroutine, .coroutine_closure, .exists_trait, .ct_unevaluated => |x| try s.positions(x.args, .exact, list, depth),
                 else => {},
             }
+        }
+        /// The lifetimes that must hold while a value of this type can be used. `impl Tr + 'a` is
+        /// valid for all of `'a` whatever it captures.
+        pub fn live(s: *S, t: T) ![]const Position {
+            s.living = true;
+            defer s.living = false;
+            return s.all(t);
+        }
+        fn only(s: *S, regions: []const T) !?Node {
+            var one: ?Node = null;
+            for (regions) |r| {
+                const n = try s.free(r);
+                if (n == static) return n;
+                if (one != null and one.? != n) return null;
+                one = n;
+            }
+            return one;
         }
         pub fn all(s: *S, t: T) ![]const Position {
             var list: std.ArrayList(Position) = .empty;
@@ -474,6 +502,7 @@ pub fn Constraints(comptime Q: type) type {
             if (s.subjects.get(erased)) |n| return n;
             const n = try s.universal();
             try s.subjects.put(s.a, erased, n);
+            if ((try s.all(erased)).len == 0) s.rigid.items[s.rigid.items.len - 1].subject = erased;
             const k = s.ts.get(t);
             if (k == .alias and k.alias.kind == .projection) {
                 const at = s.rigid.items.len - 1;
@@ -532,7 +561,7 @@ pub fn Constraints(comptime Q: type) type {
             if (k == .via and p != .via) return s.relate(x, k.via.ty, w, depth);
             const elem = [2]?T{ element(p), element(k) };
             if (elem[0] != null and elem[1] != null) return s.relate(elem[0].?, elem[1].?, w, depth);
-            if (k == .alias and k.alias.kind == .opaque_ and !(p == .alias and p.alias.def == k.alias.def) and query.definer(s.q, k.alias.def) == s.b.owner)
+            if (k == .alias and k.alias.kind == .opaque_ and !(p == .alias and p.alias.def == k.alias.def) and query.defines(s.q, s.b.owner, k.alias.def))
                 return s.define(x, k.alias.def, k.alias.args);
             if (std.meta.activeTag(p) != std.meta.activeTag(k)) return s.differ(x, y);
             switch (p) {
@@ -705,6 +734,8 @@ pub fn Constraints(comptime Q: type) type {
                         return s.edge(try s.subject(t), r);
                     };
                     if (own_bounds.len != 0) return s.edge(try s.free(own_bounds[0]), r);
+                    // The body around a closure may know this of the value and not of the arguments.
+                    if (v.kind == .projection and (try s.all(t)).len == 0) return s.edge(try s.subject(t), r);
                     try s.outlive(v.args, r, depth);
                 },
                 // Generics that no capture mentions do not matter.
@@ -1139,7 +1170,10 @@ pub fn Constraints(comptime Q: type) type {
             const out = try s.value(t);
             try s.projections.put(s.a, t, out);
             const alias = s.ts.get(t).alias;
-            if (alias.kind == .projection) try s.pay(try s.ts.make(.{ .is_projection = .{ .regions = 0, .def = alias.def, .args = alias.args, .term = .of(.ty, out) } }));
+            // Types keep it as itself where a bound such as `Self: Sub` hides the impl. All that they
+            // compared with it is compared here as `out`, with its lifetimes.
+            if (alias.kind == .projection) for ([_]T{ out, t }) |it|
+                try s.pay(try s.ts.make(.{ .is_projection = .{ .regions = 0, .def = alias.def, .args = alias.args, .term = .of(.ty, it) } }));
             return out;
         }
         fn value(s: *S, t: T) anyerror!T {
@@ -1229,30 +1263,9 @@ pub fn Constraints(comptime Q: type) type {
             const sig: Sig = .{ .inputs = items[0 .. items.len - 1], .output = items[items.len - 1].term() };
             // The caller owes that every type in the signature is well formed.
             for (items) |x| try s.formed(x.term(), depth);
-            var lumps: Lumps = .{ .s = s };
-            _ = try lumps.visit(sig.output);
-            const before = s.guess;
-            defer s.guess = before;
-            s.guess = true;
-            for (lumps.list.items) |n| {
-                for (sig.inputs) |x| for (try s.all(x.term())) |p| {
-                    try s.edge(p.node, n);
-                    if (p.way != .co) try s.edge(n, p.node);
-                };
-                for (try s.all(t)) |p| try s.both(p.node, n);
-            }
-            if (hides_all and lumps.list.items.len == 0) try s.lose(&.{ terms, t });
+            if (hides_all and s.ts.tag(sig.output) != .alias) try s.lose(&.{ terms, t });
             return sig;
         }
-        const Lumps = struct {
-            s: *S,
-            list: std.ArrayList(Node) = .empty,
-            pub fn visit(w: *Lumps, t: T) anyerror!T {
-                const k = w.s.ts.get(t);
-                if (k == .alias) if (try w.s.lump(k)) |n| try w.list.append(w.s.a, n);
-                return fold.mapChildren(w.s.ts, t, w);
-            }
-        };
         /// Arguments arrive as one tuple.
         fn pass(s: *S, tuple: T, sig: Sig) !void {
             const k = s.ts.get(tuple);
@@ -1377,9 +1390,25 @@ pub fn Constraints(comptime Q: type) type {
             try s.relate(try s.place(p), wanted, w, 0);
         }
 
+        /// A copy of a value of this type needs `Copy` for the lifetimes that the value has.
+        fn copied(s: *S, t: T) !void {
+            if (!s.guarded) return;
+            switch (s.ts.tag(t)) {
+                .adt, .tuple, .array, .closure, .alias, .pattern => {},
+                else => return,
+            }
+            if (try s.quiet(t)) return;
+            const tr = s.q.lang(.copy) orelse return error.GapCopyLangItem;
+            try s.prove(try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})), 0);
+        }
         fn operand(s: *S, op: g.Operand) anyerror!T {
             const c = switch (op) {
-                .copy, .move => |p| return s.place(p),
+                .copy => |p| {
+                    const t = try s.place(p);
+                    try s.copied(t);
+                    return t;
+                },
+                .move => |p| return s.place(p),
                 .constant => |c| c,
             };
             const t = try s.land(c.ty, .fresh);
@@ -1392,7 +1421,7 @@ pub fn Constraints(comptime Q: type) type {
                     },
                     else => {},
                 },
-                .term, .bytes => {},
+                .term, .bytes, .assembly => {},
                 .static => |def| try s.address(def, t),
                 .item => |v| if (v.promoted) |index| {
                     try s.sub(try s.promoted(index), t);
@@ -1614,6 +1643,7 @@ pub fn Constraints(comptime Q: type) type {
                 .static => static,
                 .shared => |i| s.rigid.items[i].node,
                 .hidden => |i| s.free(mine[i].term()),
+                .subject => |t| s.subject(t),
             };
         }
         /// A closure sees the generics of the item around it as they are.
@@ -1628,7 +1658,14 @@ pub fn Constraints(comptime Q: type) type {
             const into = try s.place(dest);
             switch (rv) {
                 .use => |op| try s.sub(try s.operand(op), into),
-                .repeat => |v| try s.sub(try s.operand(v.value), element(s.ts.get(into)) orelse return error.GapAggregateType),
+                .repeat => |v| {
+                    const t = try s.operand(v.value);
+                    const len = s.ts.get(v.len);
+                    // One element takes the value itself, and a constant is made anew for each.
+                    const once = len == .ct_int and len.ct_int.w0 <= 1 and len.ct_int.w1 | len.ct_int.w2 | len.ct_int.w3 == 0;
+                    if (v.value == .move and !once) try s.copied(t);
+                    try s.sub(t, element(s.ts.get(into)) orelse return error.GapAggregateType);
+                },
                 .ref => |v| try s.borrow(at, v.place, into),
                 .raw_ref => |v| {
                     const k = s.ts.get(into);
@@ -1960,7 +1997,7 @@ pub fn Constraints(comptime Q: type) type {
                         if (s.b.args != 0 and try s.erase(into) == try s.erase(first)) try s.equate(first, into) else try s.lose(&.{into});
                     },
                     // The assembler sees pointers only.
-                    .asm_, .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .assert, .drop, .false_edge, .false_unwind => {},
+                    .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .assert, .drop, .false_edge, .false_unwind => {},
                 }
             }
         }

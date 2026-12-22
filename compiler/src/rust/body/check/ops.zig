@@ -28,7 +28,8 @@ fn unsizes(c: anytype, e: E, from: T, to: T) !bool {
     const y = c.ts.get(b);
     const structural = x == .adt and y == .adt and x.adt.def == y.adt.def;
     if (structural and try eq(&c.table, a, b)) return false;
-    if ((y == .dynamic or structural or x == .param) and x != .infer and y != .infer and a != b) {
+    // `&1` is a `&dyn Debug` whichever integer it turns out to be.
+    if ((y == .dynamic or structural or x == .param) and !(x == .infer and x.infer.kind == .general) and y != .infer and a != b) {
         if (x == .param and y != .dynamic and y != .param and y != .slice and y != .adt) return false;
         if (x == .param and y != .dynamic and c.q.lang(.unsize) == null) return false;
         const tr = c.q.lang(.unsize) orelse return error.MissingUnsize;
@@ -269,7 +270,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             },
         },
         .unary => |x| {
-            const v = try calls.known(c, try c.expr(x.value, null));
+            const v = try calls.known(c, try c.hinted(x.value, if (x.op == .deref) null else expected));
             if (x.op == .deref) return switch (c.ts.get(v)) {
                 .ptr => |r| r.ty,
                 .ref => |r| r.ty,
@@ -349,7 +350,13 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 return array(c.ts, elem, r.len);
             }
             var elem: Join = .{ .ty = if (r.len == 0) try c.fresh(.general) else .never };
-            for (children) |child| try elem.add(c, child, try c.expr(child, null));
+            // The first element's type is the hint for the others: `[(1, x as &dyn D), (2, &y)]`.
+            var first: ?T = null;
+            for (children) |child| {
+                const t = try c.hinted(child, first);
+                if (first == null and t != T.never) first = t;
+                try elem.add(c, child, t);
+            }
             for (children) |child| _ = try coerce(c, child, c.expr_ty[@backingInt(child)], elem.ty);
             return array(c.ts, elem.ty, r.len);
         },

@@ -70,6 +70,26 @@ pub const Emitted = struct {
     }
 };
 
+/// Whose textual macros a call sees.
+pub const Reader = union(enum) {
+    /// A module's items, in order.
+    items,
+    body: *late.Walk,
+    /// The items of a block, before its body is walked.
+    block: struct { boundary: Def, around: *late.Walk },
+
+    pub fn find(r: Reader, c: *const Crate, scope: Def, name: Symbol, context: ids.Context) ?Def {
+        return switch (r) {
+            // The module's own definition predates what is visible at the call.
+            .items => if (c.row(scope).kind == .module) c.emitted.lookup(c, scope, name, c.current, c.atSite(.none, name, c.current)) else c.textual(scope, name),
+            .body => |w| w.macroNamed(name, context) orelse c.textual(scope, name),
+            .block => |x| c.emitted.lookup(c, scope, name, c.current, c.atSite(x.boundary, name, c.current)) orelse
+                x.around.macroNamed(name, context) orelse c.textual(x.boundary, name),
+        };
+    }
+};
+
+const late = @import("../late.zig");
 const tree = @import("../../syntax/tree.zig");
 const defs = @import("../defs.zig");
 const attrs = @import("../attrs.zig");
@@ -383,5 +403,34 @@ test "rust.builtin a generated macro keeps the crate its author wrote through la
         for (c.faults()) |f| std.debug.print("{s}: {s} {s}\n", .{ name, @tagName(f.code), f.text });
         try std.testing.expectEqual(0, c.faults().len);
         slot.* = c;
+    }
+}
+
+test "rust.builtin a macro in a builtin's arguments is the one its call sees" {
+    const front = @import("../crate.zig");
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, source: []const u8) anyerror![]const u8 {
+            return source;
+        }
+    };
+    const lib = "#[rustc_builtin_macro(concat)] macro_rules! join {()=>{}} #[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} ";
+    for ([_][2][]const u8{
+        .{ "mod m{macro_rules! s{()=>{\"m\"}} fn f(){macro_rules! op{()=>{say!(join!(s!(),1))}} {op!()}}}", "m1" },
+        .{ "fn f(){macro_rules! s{()=>{\"a\"}} {macro_rules! op{()=>{say!(join!(s!()))}} op!()} macro_rules! s{()=>{\"b\"}}}", "a" },
+        .{ "fn f(){macro_rules! s{()=>{\"a\"}} {macro_rules! op{()=>{say!(join!(s!()))}} op!(); let x=1; let y={op!()};}}", "aa" },
+        .{ "macro_rules! s{()=>{\"o\"}} fn f(){macro_rules! s{()=>{\"a\"}} {macro_rules! s{()=>{\"b\"}} say!(join!(s!()));} say!(join!(s!()));}", "ab" },
+        .{ "fn f(){{macro_rules! op{()=>{say!(join!(s!()))}} op!()} macro_rules! s{()=>{\"b\"}}}", "say: UnresolvedEagerMacro" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(front.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        const file = try std.mem.concat(a, u8, &.{ lib, case[0] });
+        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = file, .read = fixture.read, .edition = .rust2021 });
+        var said: std.ArrayList(u8) = .empty;
+        for (c.faults()) |fault| try said.appendSlice(a, fault.text);
+        try std.testing.expectEqualStrings(case[1], said.items);
     }
 }

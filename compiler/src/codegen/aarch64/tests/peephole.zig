@@ -7,7 +7,7 @@ const enc = aarch64.enc;
 const SP = aarch64.SP;
 const ph = @import("../peephole.zig");
 const proof = @import("../peephole_check.zig");
-const jit = @import("../../../tier0/tier0_aarch64.zig");
+const jit = @import("../../tier0_aarch64.zig");
 const builtin = @import("builtin");
 
 fn expectStream(before: []const u32, after: []const u32) !void {

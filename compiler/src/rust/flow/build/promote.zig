@@ -521,10 +521,10 @@ fn Search(comptime S: type) type {
                 if (q.kind(above) == .trait or (try q.impl(above)).trait != null) return false;
             }
             // A constant that cannot be read has its own report. Its value is not known here.
-            const faults = q.faults.items.len;
+            const mark = q.mark();
             return q.inert(d) catch |err| {
                 if (err == error.OutOfMemory) return err;
-                q.faults.shrinkRetainingCapacity(faults);
+                q.forget(mark);
                 return false;
             };
         }

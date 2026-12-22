@@ -513,11 +513,6 @@ fn Analysis(comptime Q: type) type {
                     if (v.on_drop) |to| try s.edge(to);
                 },
                 .tail_call => s.refuse(error.GapSuspendedLoan),
-                .asm_ => |v| {
-                    s.refuse(error.GapAssemblyLoan);
-                    for (s.b.targets[v.targets.start..][0..v.targets.len]) |to| try s.edge(to.block);
-                    try s.unwind(v.unwind);
-                },
             }
         }
         /// Whether `to` starts by filling the place again.
@@ -671,6 +666,7 @@ fn Analysis(comptime Q: type) type {
             if (i == s.c.rigid.items.len) return .static;
             if (s.c.rigid.items[i].node == constrain.unknown) return null;
             if (i < s.c.shared) return .{ .shared = @intCast(i) };
+            if (s.c.rigid.items[i].subject) |t| return .{ .subject = t };
             return if (i >= own.start and i < own.start + own.len) .{ .hidden = @intCast(i - own.start) } else null;
         }
 
@@ -744,7 +740,8 @@ fn Analysis(comptime Q: type) type {
             @memset(s.dropped, none);
             for (s.c.locals, 0..) |t, l| {
                 const from = s.nodes.items.len;
-                for (try s.c.all(t)) |p| try s.nodes.append(s.a, p.node);
+                // The caller chooses what it does with the result.
+                for (try if (l == 0) s.c.all(t) else s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
                 try s.slot(&s.used[l], @fromBackingInt(@as(u32, @intCast(l))), from);
             }
             s.drops = @intCast(s.slots.items.len);
@@ -757,7 +754,7 @@ fn Analysis(comptime Q: type) type {
                 var seen: std.ArrayList(T) = .empty;
                 try reach.local(&s.c, s.c.locals[l], &seen);
                 const from = s.nodes.items.len;
-                for (seen.items) |t| for (try s.c.all(t)) |p| try s.nodes.append(s.a, p.node);
+                for (seen.items) |t| for (try s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
                 try s.slot(&s.dropped[l], ev.local, from);
             };
             const states = try std.math.mul(usize, s.blocks.len, 2 * s.words + s.slots.items.len / 64 + 1);
@@ -1294,7 +1291,7 @@ fn apart(x: g.Projection, y: g.Projection) bool {
 
 /// `args` instantiate the owner; `paid` gets the outlives predicates that the
 /// constraints cover, and is null when the body owes none.
-pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g.Body, args: ty.List, coroutine: bool, paid: ?*constrain.Paid, needs: ?*constrain.Needs) !Proof {
+pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g.Body, args: ty.List, coroutine: bool, guarded: bool, paid: ?*constrain.Paid, needs: ?*constrain.Needs) !Proof {
     var ts = types;
     if (ts.local == null) {
         ts.local = try a.create(ty.Types.Local);
@@ -1308,7 +1305,7 @@ pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g
         .q = q,
         .b = b,
         .shapes = .{ .a = a, .ts = ts, .b = b },
-        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = args, .coroutine = coroutine, .paid = paid, .needs = needs, .table = .init(a, ts) },
+        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = args, .coroutine = coroutine, .guarded = guarded, .paid = paid, .needs = needs, .table = .init(a, ts) },
         .blocks = blocks,
         .at = b.blocks[0].origin,
     };

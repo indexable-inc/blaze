@@ -89,7 +89,12 @@ const Orders = struct {
         slot.finer = finer;
     }
 };
+/// Its answers hold for one view of opaque types, so what looks through them has its own.
 pub const Cache = struct {
+    /// Gives the value of an opaque type, erased. Null where its bounds are all that anyone may know.
+    reveal: ?struct { context: *anyopaque, run: *const fn (*anyopaque, Term) anyerror!Term } = null,
+    /// For the same body once it is proved: the cache that looks through opaque types.
+    proved: ?*Cache = null,
     variance: Variance = .{},
     /// See `flow/check/reach.zig`.
     reach: Variance = .{},
@@ -666,7 +671,10 @@ pub fn Solver(comptime Q: type) type {
                             var inner = a;
                             const r = try s.normalize(&inner.args);
                             if (r.status != .yes) return r;
-                            try s.table.bind(o.target, try s.ts.make(.{ .alias = inner }));
+                            const written = try s.ts.make(.{ .alias = inner });
+                            const open = s.ts.flags(written);
+                            const seen = if (open.has_infer or open.has_param or open.has_placeholder) null else s.cache.reveal;
+                            try s.table.bind(o.target, if (seen) |r2| try r2.run(r2.context, written) else written);
                         },
                         .inherent => return error.InherentProjection,
                     }
@@ -895,6 +903,8 @@ pub fn Solver(comptime Q: type) type {
                 const probe = s.table.snapshot();
                 defer s.table.rollback(probe);
                 if (try bounds.search(s, g, self) != null) return null;
+                // A bound hides the impl from the trait's items too: see `rigid`.
+                if (kind == .is_projection and try bounds.search(s, try s.traitGoal(tr, try query.front(s.q, ts, tr, all)), self) != null) return null;
             }
             if (s.q.langOf(tr) == .unsize) {
                 const target = ts.get(items[1].term());

@@ -52,6 +52,9 @@ pub const Facts = struct {
     variants: IdMap(struct { t: ty.Ty, index: u32 }, Variant) = .empty,
     drop_fields: IdMap(ty.Ty, ty.List) = .empty,
     behavior: IdMap(ty.Ty, Behavior) = .empty,
+    /// Copyable types whose proof ignored a lifetime: `impl Copy for S<'static>` copies only some
+    /// values. The lifetime checker proves each copy, so what is used once has to move.
+    guarded: IdMap(ty.Ty, void) = .empty,
     /// Types that nothing proves `Sized`. Their values have no temporary.
     unsized: IdMap(ty.Ty, void) = .empty,
     statics: IdMap(ids.Def, struct { mutability: ty.Mutability, thread: bool }) = .empty,
@@ -64,6 +67,8 @@ pub const Facts = struct {
     lasting: IdMap(hir.Expr, void) = .empty,
     /// The body's own generic arguments, which a `const` block inside it shares.
     generics: ty.List = .no_args,
+    /// The `const` operands of inline assembly.
+    assembly: IdMap(ids.Def, @FieldType(@import("../graph.zig").Asm.Operand, "const_")) = .empty,
     floats: IdMap(ids.Symbol, []const u8) = .empty,
     /// What a pattern compares with, part by part, by its expression.
     values: IdMap(hir.Expr, ty.Term) = .empty,
@@ -102,12 +107,14 @@ pub const Facts = struct {
 
     /// A parameter, a projection that nothing resolves, an opaque type, or a type
     /// made of them: what the bounds do not prove copyable moves, and may owe a drop.
-    fn abstract(solver: anytype, v: ty.Ty) !?Behavior {
+    fn abstract(f: *Facts, solver: anytype, v: ty.Ty) !?Behavior {
         const copy = solver.q.lang(.copy) orelse return null;
         const debts = solver.table.owed.items.len;
-        // As for `selectImpl` in `classify`.
         return switch ((try solver.require(copy, v)).status) {
-            .yes => if (solver.table.owed.items.len == debts) .copy else null,
+            .yes => {
+                if (solver.table.owed.items.len != debts) try f.guarded.put(solver.table.a, v, {});
+                return .copy;
+            },
             .no => .drop,
             // Only the hidden type could still be copyable, and this body may not use that.
             .ambiguous => if (try namesOpaque(solver.table.a, solver.ts, v)) .drop else null,
@@ -223,6 +230,13 @@ pub const Facts = struct {
 
     // A body can mention types whose storage it never owns. Leave incomplete
     // queries absent so only a use that needs their behavior reports a gap.
+    /// A type that copies when this part of it does.
+    fn within(f: *Facts, solver: anytype, whole: ty.Ty, t: ty.Ty, depth: usize) anyerror!?Behavior {
+        const mode = try f.classify(solver, t, depth + 1);
+        if (f.guarded.contains(t)) try f.guarded.put(solver.table.a, whole, {});
+        return mode;
+    }
+
     pub fn classify(f: *Facts, solver: anytype, v: ty.Ty, depth: usize) anyerror!?Behavior {
         if (f.behavior.get(v)) |mode| return mode;
         if (depth >= 64) return null;
@@ -232,7 +246,7 @@ pub const Facts = struct {
             // The bound can come through a supertrait.
             .param => blk: {
                 if (solver.q.lang(.sized)) |sized| if ((try solver.require(sized, v)).status != .yes) try f.unsized.put(solver.table.a, v, {});
-                break :blk if (solver.q.lang(.copy) == null) .drop else try abstract(solver, v) orelse return null;
+                break :blk if (solver.q.lang(.copy) == null) .drop else try f.abstract(solver, v) orelse return null;
             },
             .ref => |r| if (r.mutability == .mut) .move else .copy,
             // Only its vtable knows what it owns.
@@ -240,12 +254,12 @@ pub const Facts = struct {
                 try f.unsized.put(solver.table.a, v, {});
                 break :blk .drop;
             },
-            inline .pattern, .via => |p| try f.classify(solver, p.ty, depth + 1) orelse return null,
+            inline .pattern, .via => |p| try f.within(solver, v, p.ty, depth) orelse return null,
             .tuple => |tuple| blk: {
                 var result: Behavior = .copy;
                 var complete = true;
                 for (ts.items(tuple.elems)) |item| {
-                    const field = try f.classify(solver, item.term(), depth + 1) orelse {
+                    const field = try f.within(solver, v, item.term(), depth) orelse {
                         complete = false;
                         continue;
                     };
@@ -259,14 +273,14 @@ pub const Facts = struct {
                 const captures = try types.fold.erase(ts, try types.fold.subst(ts, (try solver.closure(closure.def)).captures, closure.args));
                 var result: Behavior = .copy;
                 for (ts.items(captures)) |capture| {
-                    const field = try f.classify(solver, capture.term(), depth + 1) orelse return null;
+                    const field = try f.within(solver, v, capture.term(), depth) orelse return null;
                     if (@backingInt(field) > @backingInt(result)) result = field;
                 }
                 if (result == .drop) try f.drop_fields.put(solver.table.a, v, captures);
                 break :blk result;
             },
             .array => |array| blk: {
-                const elem = try f.classify(solver, array.elem, depth + 1) orelse return null;
+                const elem = try f.within(solver, v, array.elem, depth) orelse return null;
                 if (elem != .drop) break :blk elem;
                 const len = ts.get(array.len);
                 if (len == .ct_param) break :blk .drop;
@@ -282,13 +296,13 @@ pub const Facts = struct {
                 if (alias.kind == .inherent) return null;
                 var concrete = v;
                 if ((try solver.normalize(&concrete)).status != .yes) return null;
-                if (concrete != v) break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
+                if (concrete != v) break :blk try f.within(solver, v, concrete, depth) orelse return null;
                 switch (alias.kind) {
                     .projection => if (!ts.flags(v).has_param and !try namesOpaque(solver.table.a, ts, v)) return null,
                     .opaque_ => {},
                     .inherent, .free => return null,
                 }
-                break :blk try abstract(solver, v) orelse return null;
+                break :blk try f.abstract(solver, v) orelse return null;
             },
             .adt => blk: {
                 if (f.missing_index) return null;
@@ -297,21 +311,20 @@ pub const Facts = struct {
                 if (flags.has_alias) {
                     var normalized = v;
                     if ((try solver.normalize(&normalized)).status != .yes) return null;
-                    if (normalized != v) break :blk try f.classify(solver, normalized, depth + 1) orelse return null;
+                    if (normalized != v) break :blk try f.within(solver, v, normalized, depth) orelse return null;
                 }
                 if (flags.has_unevaluated) return null;
                 const copy = solver.q.lang(.copy) orelse return null;
                 if (solver.q.lang(.drop) == null) return null;
                 if (flags.has_param or flags.has_alias) {
-                    const mode = try abstract(solver, v) orelse return null;
+                    const mode = try f.abstract(solver, v) orelse return null;
                     break :blk if (mode == .drop) try f.generic(solver, v, depth) else mode;
                 }
                 const args = try ts.list(&.{.of(.ty, v)});
-                // `impl Copy for S<'static>` copies only some of these values. What finding the type itself
-                // owes is not counted: the body's own check has that.
+                // What finding the type itself owes is not counted: the body's own check has that.
                 const debts = solver.table.owed.items.len;
                 if (try solver.selectImpl(copy, args) != null) {
-                    if (solver.table.owed.items.len != debts) return null;
+                    if (solver.table.owed.items.len != debts) try f.guarded.put(solver.table.a, v, {});
                     break :blk .copy;
                 }
                 const needs = try types.select.needsDrop(solver, v);
@@ -512,9 +525,19 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         if (res == .variant) try facts.variant(&solver, value, res.variant) else try facts.tested(&solver, h, t, i);
     }
     for (t.adjusts) |adj| _ = try facts.classify(&solver, adj.target, 0);
-    for (h.exprs) |node| if (node == .const_block) {
+    for (h.exprs) |node| if (node == .const_block or node == .asm_) {
         facts.generics = try types.fold.erase(ts, try q.identity(h.owner));
         break;
+    };
+    for (h.exprs) |node| if (node == .asm_) for (node.asm_.operands) |op| {
+        if (op != .const_) continue;
+        const d = op.const_;
+        try facts.assembly.put(a, d, switch (q.kind(d)) {
+            .param_const => .{ .term = try q.param(d) },
+            .anon_const => .{ .item = .{ .def = d, .args = facts.generics } },
+            .const_ => .{ .item = .{ .def = d, .args = .no_args } },
+            else => return error.InvalidConstant,
+        });
     };
     for (h.exprs) |node| if (node == .lit and node.lit == .float) {
         const sym = node.lit.float.text;

@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const ssa = @import("../../ir/ssa/mod.zig");
 const x86 = @import("../x86_64.zig");
 const JitArena = @import("../jit.zig").JitArena;
-const os_fast = @import("../../store/os_fast.zig");
+const os_fast = @import("../../fast/os_fast.zig");
 
 test "rust.code x86 JIT resolves external addresses and gives each image writable globals" {
     const windows = builtin.os.tag == .windows;
