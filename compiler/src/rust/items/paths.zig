@@ -1,0 +1,341 @@
+//! Instantiate paths at the use site. Trait references include the subject at slot zero.
+const std = @import("std");
+const ids = @import("../ids.zig");
+const tree = @import("../syntax/tree.zig");
+const ty = @import("../types/ty.zig");
+const fold = @import("../types/fold.zig");
+const lo = @import("lower.zig");
+const Context = @import("context.zig").Context;
+const Error = @import("query.zig").Error;
+const Def = ids.Def;
+const Index = tree.Index;
+pub const TraitRef = struct { def: Def, args: ty.List };
+
+fn subst(q: anytype, d: Def, term: ty.Term, list: ty.List) Error!ty.Term {
+    return fold.subst(q.types, term, list) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => q.fail(d, "type argument substitution"),
+    };
+}
+
+fn segmentArgs(q: anytype, d: Def, seg: Index) Index {
+    return q.source(d).tree.as(.segment, seg).args;
+}
+
+// A containing parameter's outlives requirement takes precedence over
+// the trait's own object default. Only the immediately enclosing type counts.
+fn objectRegion(q: anytype, d: Def, n: Index, param: Def, prefix: []const ty.Arg) Error!?ty.Region {
+    const tr = &q.source(d).tree;
+    var node = n;
+    while (tr.tag(node) == .ty_paren) node = tr.as(.ty_paren, node).ty;
+    if (tr.tag(node) != .ty_dyn) return null;
+    for (tr.list(tr.as(.ty_dyn, node).bounds)) |b| if (tr.tag(b) == .bound_outlives) return null;
+    const owner = q.parent(param) orelse return q.fail(d, "object parameter owner");
+    const subject = try q.param(param);
+    var answer: ?ty.Region = null;
+    for (try q.predicates(owner)) |pred| {
+        const p = q.types.get(pred);
+        if (p != .outlives_ty or p.outlives_ty.ty != subject) continue;
+        if (p.outlives_ty.regions != 0) return q.fail(d, "higher-ranked parameter lifetime");
+        const r = try subst(q, d, p.outlives_ty.region, try q.types.list(prefix));
+        if (answer != null and answer != r) return q.fail(d, "E0228");
+        answer = r;
+    }
+    return answer;
+}
+
+pub fn args(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, prefix: ty.List) Error!ty.List {
+    const tr = &q.source(d).tree;
+    const g = try q.generics(target);
+    const supplied = q.types.items(prefix);
+    if (supplied.len > g.count()) return q.fail(d, "E0107");
+    const nodes: []const Index = if (arguments == .none) &.{} else switch (tr.get(arguments)) {
+        .angle_args => |a| tr.list(a.args),
+        .paren_args => |a| {
+            if (g.count() != supplied.len + 1 or !((try q.trait(target)).flags.paren_sugar)) return q.fail(d, "E0658");
+            const inputs = try q.a.alloc(ty.Arg, a.inputs.len);
+            const initial = c.regions;
+            for (tr.list(a.inputs), inputs) |n, *arg| arg.* = .of(.ty, try lo.lower(q, d, c, n));
+            c.input = false;
+            c.output = if (c.regions - initial == 1) try q.types.make(.{ .re_bound = .{ .index = initial, .depth = 0 } }) else null;
+            const tuple = try q.types.make(.{ .tuple = .{ .elems = try q.types.list(inputs) } });
+            const all = try q.a.alloc(ty.Arg, g.count());
+            @memcpy(all[0..supplied.len], supplied);
+            all[supplied.len] = .of(.ty, tuple);
+            return q.types.list(all);
+        },
+        else => return q.fail(d, "return type notation"),
+    };
+    // Associated constraints belong to the predicate, not to the argument vector.
+    var stop = nodes.len;
+    for (nodes, 0..) |n, i| switch (tr.tag(n)) {
+        .assoc_eq, .assoc_bound => {
+            if (q.kind(target) != .trait and q.kind(target) != .trait_alias) return q.fail(d, "E0229");
+            stop = @min(i, stop);
+        },
+        else => if (i > stop) return q.fail(d, "E0747"),
+    };
+    if (supplied.len == g.count()) return if (stop == 0) prefix else q.fail(d, "E0107");
+    var local: [12]ty.Arg = undefined;
+    const all = if (g.count() <= local.len) local[0..g.count()] else try q.a.alloc(ty.Arg, g.count());
+    @memcpy(all[0..supplied.len], supplied);
+    var at: usize = 0;
+    for (supplied.len..all.len) |i| {
+        const p = g.at(@intCast(i));
+        const n = if (at < stop) nodes[at] else Index.none;
+        const region = n != .none and tr.tag(n) == .lifetime;
+        if (p.sort == .region and !region) {
+            all[i] = .of(.region, try lo.lifetime(q, d, c, .none));
+            continue;
+        }
+        if (n == .none) {
+            const default = p.default orelse return q.fail(d, "E0107");
+            all[i] = .of(p.sort, try subst(q, d, default.term(), try q.types.list(all[0..i])));
+            continue;
+        }
+        if (region and p.sort != .region) return q.fail(d, "E0747");
+        at += 1;
+        const value = switch (p.sort) {
+            .region => try lo.lifetime(q, d, c, @fromBackingInt(@backingInt(tr.token(n)))),
+            .ty => blk: {
+                if (tr.tag(n) == .arg_const) return q.fail(d, "E0747");
+                const saved = c.object;
+                defer c.object = saved;
+                c.object = try objectRegion(q, d, n, p.def, all[0..i]);
+                break :blk try lo.lower(q, d, c, n);
+            },
+            .const_ => blk: {
+                const declared = try q.typeOf(p.def);
+                const expected = if (q.types.flags(declared).has_param) try subst(q, d, declared, try q.types.list(all[0..i])) else declared;
+                break :blk try lo.constant(q, d, c, n, expected);
+            },
+        };
+        all[i] = .of(p.sort, value);
+    }
+    if (at != stop) return q.fail(d, "E0107");
+    return q.types.list(all);
+}
+
+fn makeRef(q: anytype, d: Def, c: *Context, target: Def, seg: Index, subject: ty.Ty) Error!TraitRef {
+    switch (q.kind(target)) {
+        .trait, .trait_alias => {},
+        else => return q.fail(d, "E0404"),
+    }
+    const prefix = try q.types.list(&.{.of(.ty, subject)});
+    return .{ .def = target, .args = try args(q, d, c, target, segmentArgs(q, d, seg), prefix) };
+}
+
+pub fn traitRef(q: anytype, d: Def, c: *Context, n: Index, subject: ty.Ty) Error!TraitRef {
+    const tr = &q.source(d).tree;
+    const segments = tr.list(tr.as(.path, n).segments);
+    const r = q.path(d, n) orelse return q.fail(d, "unresolved trait");
+    if (segments.len == 0 or r.unresolved != 0 or r.res != .def) return q.fail(d, "E0404");
+    return makeRef(q, d, c, r.res.def, segments[segments.len - 1], subject);
+}
+
+// Deduplicate diamonds by instantiated trait, not just by trait definition.
+const Search = struct {
+    name: ids.Symbol,
+    found: ?TraitRef = null,
+    small: [8]u64 = undefined,
+    used: usize = 0,
+    spill: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+    fn visit(s: *Search, q: anytype, d: Def, r: TraitRef) Error!void {
+        const key = @as(u64, r.def.raw()) << 32 | @backingInt(r.args);
+        for (s.small[0..s.used]) |k| if (k == key) return;
+        if (s.used < s.small.len) {
+            s.small[s.used] = key;
+            s.used += 1;
+        } else {
+            if ((try s.spill.getOrPut(q.a, key)).found_existing) return;
+            if (s.spill.count() > 256) return q.fail(d, "supertrait expansion limit");
+        }
+        for (q.children(r.def)) |item| {
+            if (q.kind(item) != .assoc_type or q.name(item) != s.name) continue;
+            if (s.found != null) return q.fail(d, "E0221");
+            s.found = .{ .def = item, .args = r.args };
+            return;
+        }
+        for (try q.superPredicates(r.def)) |pred| {
+            const p = q.types.get(pred);
+            if (p != .is_trait or p.is_trait.polarity == .negative) continue;
+            const super = p.is_trait;
+            if (super.regions != 0) return q.fail(d, "higher-ranked supertrait lookup");
+            try s.visit(q, d, .{ .def = super.trait, .args = try subst(q, d, super.args, r.args) });
+        }
+    }
+
+    // Decide whether the trait contributes before lowering any argument.
+    // Otherwise T: A<T::X> + B recurses into A while searching B for X.
+    fn bound(s: *Search, q: anytype, d: Def, c: *Context, n: Index, subject: ty.Ty) Error!void {
+        const r = q.path(d, n) orelse return q.fail(d, "unresolved projection bound");
+        if (r.res != .def or r.unresolved != 0) return q.fail(d, "E0404");
+        const target = r.res.def;
+        if (q.kind(target) != .trait and q.kind(target) != .trait_alias) return q.fail(d, "E0404");
+        var probe: Search = .{ .name = s.name };
+        try probe.visit(q, d, .{ .def = target, .args = try q.identity(target) });
+        if (probe.found == null) return;
+        try s.visit(q, d, try traitRef(q, d, c, n, subject));
+    }
+
+    fn bounds(s: *Search, q: anytype, d: Def, list: tree.List, subject: ty.Ty) Error!void {
+        const tr = &q.source(d).tree;
+        for (tr.list(list)) |node| {
+            if (tr.tag(node) != .bound_trait) continue;
+            const b = tr.as(.bound_trait, node);
+            if (b.flags.maybe or b.flags.negative) continue;
+            if (b.binder.len != 0) return q.fail(d, "higher-ranked projection lookup");
+            var ctx: Context = .{};
+            try s.bound(q, d, &ctx, b.path, subject);
+        }
+    }
+};
+
+pub fn member(q: anytype, d: Def, r: TraitRef, name: ids.Symbol) Error!TraitRef {
+    var s: Search = .{ .name = name };
+    try s.visit(q, d, r);
+    return s.found orelse q.fail(d, "E0220");
+}
+
+// Projection syntax can refer back to itself while instantiating a bound,
+// before any new definition query is made. Frames only live on the stack.
+pub const Projection = struct {
+    owner: Def,
+    subject: ty.Ty,
+    name: ids.Symbol,
+    parent: ?*const Projection,
+};
+
+// Reading predicates here would cycle for T: A<B = T::X>. Read only trait
+// headers with this subject, leaving equality constraints to the predicate query.
+fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner: ?Def) Error!TraitRef {
+    var s: Search = .{ .name = name };
+    var cursor = q.projection;
+    while (cursor) |frame| : (cursor = frame.parent) {
+        if (frame.owner == d and frame.subject == subject and frame.name == name) {
+            try q.faults.append(q.a, .{ .def = d, .reason = "recursive projection bound", .path = try q.a.dupe(@import("cache.zig").Step, q.stack.items) });
+            return error.Cycle;
+        }
+    }
+    const frame = Projection{ .owner = d, .subject = subject, .name = name, .parent = q.projection };
+    q.projection = &frame;
+    defer q.projection = frame.parent;
+    if (q.types.tag(subject) == .alias) {
+        const alias = q.types.get(subject).alias;
+        if (alias.kind == .projection or alias.kind == .opaque_) {
+            for (try q.itemBounds(alias.def)) |pred| {
+                const p = q.types.get(pred);
+                if (p != .is_trait or p.is_trait.polarity == .negative) continue;
+                if (p.is_trait.regions != 0) return q.fail(d, "higher-ranked associated bound");
+                try s.visit(q, d, .{ .def = p.is_trait.trait, .args = try subst(q, d, p.is_trait.args, alias.args) });
+            }
+        }
+    }
+    var owner: ?Def = d;
+    while (owner) |item| : (owner = q.parent(item)) {
+        const tr = &q.source(item).tree;
+        const g = try q.generics(item);
+        if (q.kind(item) == .trait and try lo.selfType(q, item) == subject) try s.visit(q, d, .{ .def = item, .args = try q.identity(item) });
+        if (q.kind(item) == .impl and self_owner == item) {
+            const trait_node = q.node(item).item_impl.trait;
+            if (trait_node != .none) {
+                var ctx: Context = .{};
+                try s.bound(q, item, &ctx, trait_node, subject);
+            }
+        }
+        for (g.own) |p| {
+            if (q.kind(p.def) != .param_type or try q.param(p.def) != subject) continue;
+            try s.bounds(q, p.def, q.node(p.def).param_type.bounds, subject);
+        }
+        const gen = switch (q.node(item)) {
+            inline .item_struct, .item_union, .item_enum, .item_impl, .item_trait, .item_trait_alias, .item_fn, .item_const, .item_type => |v| v.generics,
+            else => continue,
+        };
+        if (gen == .none) continue;
+        for (tr.list(tr.as(.generics, gen).where_)) |n| {
+            if (tr.tag(n) != .where_bound) continue;
+            const b = tr.as(.where_bound, n);
+            if (tr.tag(b.ty) != .ty_path) continue;
+            const r = q.path(item, tr.as(.ty_path, b.ty).path) orelse continue;
+            if (r.unresolved != 0) continue;
+            const t = switch (r.res) {
+                .def => |v| if (q.kind(v) == .param_type) try q.param(v) else continue,
+                .self_type => |v| try lo.selfType(q, v),
+                else => continue,
+            };
+            if (t != subject) continue;
+            if (b.binder.len != 0) return q.fail(d, "higher-ranked where projection");
+            try s.bounds(q, item, b.bounds, subject);
+        }
+    }
+    return s.found orelse q.fail(d, "E0220");
+}
+
+fn base(q: anytype, d: Def, c: *Context, target: Def, seg: Index) Error!ty.Ty {
+    const arguments = segmentArgs(q, d, seg);
+    switch (q.kind(target)) {
+        .param_type, .param_impl => {
+            if (arguments != .none) return q.fail(d, "E0109");
+            if (c.generics) |g| return (try @import("generics.zig").lookup(q, g, target)) orelse q.fail(d, "E0128");
+            return q.param(target);
+        },
+        .struct_, .enum_, .union_ => return q.types.make(.{ .adt = .{ .def = target, .args = try args(q, d, c, target, arguments, .no_args) } }),
+        .foreign_type => {
+            if (arguments != .none) return q.fail(d, "E0109");
+            return q.types.make(.{ .foreign = .{ .def = target } });
+        },
+        .type_alias => return subst(q, d, try q.typeOf(target), try args(q, d, c, target, arguments, .no_args)),
+        .trait, .trait_alias => return q.fail(d, "E0782"),
+        .assoc_type => return q.fail(d, "E0223"),
+        else => return q.fail(d, "E0573"),
+    }
+}
+
+pub fn path(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
+    const src = q.source(d);
+    const p = src.tree.as(.path, n);
+    const segments = src.tree.list(p.segments);
+    const r = q.path(d, n);
+    var pos: usize = 0;
+    var subject: ty.Ty = undefined;
+    var qualified: ?TraitRef = null;
+    var self_owner: ?Def = null;
+    if (p.qself != .none) {
+        subject = try lo.lower(q, d, c, p.qself);
+        pos = p.trait_len;
+        if (pos >= segments.len) return q.fail(d, "invalid qualified type");
+        if (pos != 0) {
+            const part = r orelse return q.fail(d, "unresolved qualified trait");
+            if (part.res != .def) return q.fail(d, "E0404");
+            var target = part.res.def;
+            if (q.kind(target) == .assoc_type) target = q.parent(target) orelse return q.fail(d, "missing associated parent");
+            qualified = try makeRef(q, d, c, target, segments[pos - 1], subject);
+        }
+    } else {
+        const part = r orelse return q.fail(d, "unresolved type");
+        if (part.unresolved >= segments.len) return q.fail(d, "E0412");
+        pos = segments.len - part.unresolved;
+        const seg = segments[pos - 1];
+        subject = switch (part.res) {
+            .prim => |v| if (segmentArgs(q, d, seg) == .none) .prim(v) else return q.fail(d, "E0109"),
+            .self_type => |v| blk: {
+                if (segmentArgs(q, d, seg) != .none) return q.fail(d, "E0109");
+                self_owner = v;
+                if (c.generics) |g| if (try @import("generics.zig").lookup(q, g, v)) |t| break :blk t;
+                break :blk try lo.selfType(q, v);
+            },
+            .def => |v| try base(q, d, c, v, seg),
+            else => return q.fail(d, "E0573"),
+        };
+    }
+    for (segments[pos..]) |seg| {
+        const sym = src.tokens.text[@backingInt(src.tree.token(seg))];
+        const m = if (qualified) |r0| try member(q, d, r0, sym) else try inferred(q, d, subject, sym, self_owner);
+        self_owner = null;
+        const list = try args(q, d, c, m.def, segmentArgs(q, d, seg), m.args);
+        subject = try q.types.make(.{ .alias = .{ .kind = .projection, .def = m.def, .args = list } });
+        qualified = null;
+    }
+    return subject;
+}

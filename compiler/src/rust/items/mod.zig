@@ -1,0 +1,248 @@
+const std = @import("std");
+const ids = @import("../ids.zig");
+const defs = @import("../names/defs.zig");
+const tree = @import("../syntax/tree.zig");
+const ty = @import("../types/ty.zig");
+const Symbols = @import("../symbols.zig").Symbols;
+const query = @import("query.zig");
+const idx = @import("index.zig");
+const Def = ids.Def;
+const A = std.mem.Allocator;
+const Error = query.Error;
+pub const check = @import("check.zig");
+pub const cache = @import("cache.zig");
+
+pub fn Database(comptime Names: type) type {
+    return struct {
+        const DB = @This();
+        crates: []const *const Names,
+        symbols: *Symbols,
+        types: ty.Types,
+        definitions: []Def,
+        offsets: []usize,
+        memo: cache.Table,
+        expected: []std.atomic.Value(u32),
+        places: std.AutoHashMapUnmanaged(struct { crate: u32, place: defs.Place }, Def) = .empty,
+        langs: std.EnumArray(query.LangItem, ?Def) = .initFill(null),
+        reverse: std.AutoHashMapUnmanaged(Def, query.LangItem) = .empty,
+        index: idx.Index = .{},
+        indexed: bool = false,
+
+        pub fn init(a: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32) !DB {
+            const offsets = try a.alloc(usize, counts.len);
+            var total: usize = 0;
+            for (counts, 0..) |n, i| {
+                offsets[i] = total;
+                if (n > 1 << 21 or i >= 1 << 11) return error.TooManyDefinitions;
+                total += n;
+            }
+            const expected = try a.alloc(std.atomic.Value(u32), total);
+            @memset(expected, .init(@backingInt(ty.Term.err)));
+            var db: DB = .{ .expected = expected, .crates = try a.dupe(*const Names, crates), .symbols = symbols, .types = .{ .global = global }, .definitions = try a.alloc(Def, total), .offsets = offsets, .memo = try .init(a, total, lanes) };
+            for (crates, counts, 0..) |cr, n, i| {
+                for (0..n) |j| {
+                    const d = try Def.init(@fromBackingInt(@as(u32, @intCast(i))), @intCast(j));
+                    db.definitions[offsets[i] + j] = d;
+                    const r = cr.row(d);
+                    if (r.kind != .constructor) try db.places.put(a, .{ .crate = d.crate, .place = r.place }, d);
+                }
+                for (cr.langItems()) |entry| {
+                    const lang_item = std.meta.stringToEnum(query.LangItem, symbols.get(entry.name)) orelse continue;
+                    if (db.langs.get(lang_item) != null) return error.DuplicateLanguageItem;
+                    db.langs.set(lang_item, entry.def);
+                    try db.reverse.put(a, entry.def, lang_item);
+                }
+            }
+            return db;
+        }
+
+        pub fn worker(db: *DB, a: A, lane: u32) Worker {
+            return .{ .db = db, .a = a, .types = db.types, .lane = lane, .current = @fromBackingInt(0) };
+        }
+
+        pub const Worker = struct {
+            const Q = @This();
+            db: *DB,
+            a: A,
+            types: ty.Types,
+            lane: u32,
+            current: ids.Crate,
+            faults: std.ArrayList(cache.Fault) = .empty,
+            stack: std.ArrayList(cache.Step) = .empty,
+            projection: ?*const @import("paths.zig").Projection = null,
+
+            pub fn fail(q: *Q, d: Def, reason: []const u8) Error {
+                q.faults.append(q.a, .{ .def = d, .reason = reason }) catch return error.OutOfMemory;
+                return error.Reported;
+            }
+            pub fn generics(q: *Q, d: Def) Error!*const query.Generics {
+                return (try cache.ask(q, d, .generics, query.Generics, @import("generics.zig").generics));
+            }
+            pub fn identity(q: *Q, d: Def) Error!ty.List {
+                return (try cache.ask(q, d, .identity, ty.List, @import("generics.zig").identity)).*;
+            }
+            pub fn param(q: *Q, d: Def) Error!ty.Term {
+                return (try cache.ask(q, d, .param, ty.Term, @import("generics.zig").param)).*;
+            }
+            pub fn predicates(q: *Q, d: Def) Error![]const ty.Pred {
+                return (try cache.ask(q, d, .predicates, []const ty.Pred, @import("bounds.zig").predicates)).*;
+            }
+            pub fn superPredicates(q: *Q, d: Def) Error![]const ty.Pred {
+                return (try cache.ask(q, d, .superPredicates, []const ty.Pred, @import("bounds.zig").superPredicates)).*;
+            }
+            pub fn itemBounds(q: *Q, d: Def) Error![]const ty.Pred {
+                return (try cache.ask(q, d, .itemBounds, []const ty.Pred, @import("bounds.zig").itemBounds)).*;
+            }
+            pub fn typeOf(q: *Q, d: Def) Error!ty.Ty {
+                return (try cache.ask(q, d, .typeOf, ty.Ty, @import("lower.zig").typeOf)).*;
+            }
+            pub fn signature(q: *Q, d: Def) Error!query.Signature {
+                return (try cache.ask(q, d, .signature, query.Signature, @import("signature.zig").signature)).*;
+            }
+            pub fn callable(q: *Q, d: Def) Error!query.Callable {
+                return (try cache.ask(q, d, .callable, query.Callable, @import("signature.zig").callable)).*;
+            }
+            pub fn coroutine(q: *Q, d: Def) Error!query.Coroutine {
+                return (try cache.ask(q, d, .coroutine, query.Coroutine, @import("signature.zig").coroutine)).*;
+            }
+            pub fn adt(q: *Q, d: Def) Error!*const query.Adt {
+                return (try cache.ask(q, d, .adt, query.Adt, @import("data.zig").adt));
+            }
+            pub fn trait(q: *Q, d: Def) Error!*const query.Trait {
+                return (try cache.ask(q, d, .trait, query.Trait, @import("data.zig").trait));
+            }
+            pub fn impl(q: *Q, d: Def) Error!*const query.Impl {
+                return (try cache.ask(q, d, .impl, query.Impl, @import("data.zig").impl));
+            }
+            pub fn row(q: *Q, d: Def) defs.Row {
+                return q.db.crates[d.crate].row(d);
+            }
+            pub fn kind(q: *Q, d: Def) defs.Kind {
+                return q.row(d).kind;
+            }
+            pub fn parent(q: *Q, d: Def) ?Def {
+                const p = q.row(d).parent;
+                return if (p == Def.none) null else p;
+            }
+            pub fn name(q: *Q, d: Def) ids.Symbol {
+                return q.row(d).name;
+            }
+            pub fn children(q: *Q, d: Def) []const Def {
+                return q.db.crates[d.crate].children(d);
+            }
+            pub fn attrs(q: *Q, d: Def) []const defs.Place {
+                return q.db.crates[d.crate].attrs(d);
+            }
+            pub fn src(q: *Q, d: Def, p: defs.Place) *const defs.Source {
+                return &q.db.crates[d.crate].sources()[@backingInt(p.buffer)];
+            }
+            pub fn source(q: *Q, d: Def) *const defs.Source {
+                return q.src(d, q.row(d).place);
+            }
+            pub fn node(q: *Q, d: Def) tree.Node {
+                return q.source(d).tree.get(q.row(d).place.node);
+            }
+            pub fn path(q: *Q, d: Def, n: tree.Index) ?defs.Partial {
+                return q.db.crates[d.crate].path(.{ .buffer = q.row(d).place.buffer, .node = n });
+            }
+            pub fn find(q: *Q, d: Def, n: tree.Index) ?Def {
+                return q.db.places.get(.{ .crate = d.crate, .place = .{ .buffer = q.row(d).place.buffer, .node = n } });
+            }
+            pub fn lang(q: *Q, comptime item: query.LangItem) ?Def {
+                return q.db.langs.get(item);
+            }
+            pub fn langOf(q: *Q, d: Def) ?query.LangItem {
+                return q.db.reverse.get(d);
+            }
+            pub fn text(q: *Q, sym: ids.Symbol) []const u8 {
+                return q.db.symbols.get(sym);
+            }
+            pub fn symbol(q: *Q, bytes: []const u8) Error!ids.Symbol {
+                return q.db.symbols.intern(bytes);
+            }
+            pub fn traitsInScope(q: *Q, p: defs.Place) []const Def {
+                return q.db.crates[@backingInt(q.current)].traitsInScope(p);
+            }
+            pub fn buildIndex(q: *Q) Error!void {
+                if (q.db.indexed) return;
+                try q.db.index.build(q, q.db.definitions);
+                q.db.indexed = true;
+            }
+            pub fn implsOf(q: *Q, tr: Def, k: query.SelfKey) idx.ImplIterator {
+                std.debug.assert(q.db.indexed);
+                return q.db.index.implsOf(tr, k);
+            }
+            pub fn inherentImpls(q: *Q, k: query.SelfKey) []const Def {
+                std.debug.assert(q.db.indexed);
+                return q.db.index.inherentImpls(k);
+            }
+            pub fn traitsWithMember(q: *Q, sym: ids.Symbol) []const Def {
+                std.debug.assert(q.db.indexed);
+                return q.db.index.traitsWithMember(sym);
+            }
+
+            // A const argument gets its expected type at its use site after substitution.
+            pub fn expectConst(q: *Q, d: Def, n: tree.Index, t: ty.Ty) Error!void {
+                const target = q.find(d, n) orelse return;
+                if (q.kind(target) != .anon_const) return;
+                const cell = &q.db.expected[q.db.offsets[target.crate] + target.index];
+                if (cell.cmpxchgStrong(@backingInt(ty.Term.err), @backingInt(t), .release, .monotonic)) |old| {
+                    if (old != @backingInt(t)) return q.fail(d, "conflicting constant argument types");
+                }
+            }
+
+            pub fn anonymous(q: *Q, d: Def) Error!ty.Ty {
+                const owner = q.parent(d) orelse return q.fail(d, "anonymous constant owner");
+                if (q.kind(owner) == .variant) {
+                    const adt_def = q.parent(owner) orelse return q.fail(d, "discriminant owner");
+                    return .prim((try q.adt(adt_def)).repr.int orelse .isize);
+                }
+                try q.answer(owner);
+                const raw = q.db.expected[q.db.offsets[d.crate] + d.index].load(.acquire);
+                if (raw == @backingInt(ty.Term.err)) return q.fail(d, "anonymous constant expected type");
+                return @fromBackingInt(raw);
+            }
+
+            pub fn answer(q: *Q, d: Def) Error!void {
+                switch (q.kind(d)) {
+                    .module, .use, .extern_crate, .foreign_mod, .global_asm, .macro => return,
+                    .param_lifetime, .param_impl, .param_type => {
+                        _ = try q.generics(q.parent(d) orelse return q.fail(d, "parameter owner"));
+                        return;
+                    },
+                    .anon_const => {
+                        _ = try q.typeOf(d);
+                        return;
+                    },
+                    else => {},
+                }
+                _ = try q.generics(d);
+                _ = try q.predicates(d);
+                switch (q.kind(d)) {
+                    .trait, .trait_alias => {
+                        _ = try q.trait(d);
+                        _ = try q.superPredicates(d);
+                    },
+                    .struct_, .enum_, .union_ => {
+                        _ = try q.adt(d);
+                        _ = try q.typeOf(d);
+                    },
+                    .fn_, .assoc_fn, .closure => _ = try q.signature(d),
+                    .constructor => {
+                        if (q.types.tag(try q.typeOf(d)) == .fn_def) _ = try q.signature(d);
+                    },
+                    .impl => _ = try q.impl(d),
+                    .assoc_type, .opaque_type => {
+                        _ = try q.typeOf(d);
+                        _ = try q.itemBounds(d);
+                    },
+                    .field, .variant, .param_const, .type_alias, .foreign_type, .static, .const_, .assoc_const => _ = try q.typeOf(d),
+                    else => unreachable,
+                }
+            }
+        };
+    };
+}
+test {
+    _ = @import("tests.zig");
+}

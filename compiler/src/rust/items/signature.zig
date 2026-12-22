@@ -1,0 +1,236 @@
+const std = @import("std");
+const ids = @import("../ids.zig");
+const tree = @import("../syntax/tree.zig");
+const ty = @import("../types/ty.zig");
+const fold = @import("../types/fold.zig");
+const query = @import("query.zig");
+const Context = @import("context.zig").Context;
+const lower = @import("lower.zig");
+const Def = ids.Def;
+const Error = query.Error;
+
+pub fn signature(q: anytype, d: Def) Error!query.Signature {
+    if (q.kind(d) == .constructor) return constructor(q, d);
+    var c = Context{ .regions = (try q.generics(d)).late_regions };
+    switch (q.node(d)) {
+        .item_fn => |f| {
+            var flags = f.flags;
+            if (@import("data.zig").hasAttribute(q, d, "rustc_comptime")) flags.is_const = true;
+            var abi = f.abi;
+            var owner = d;
+            if (q.parent(d)) |parent| {
+                if (q.kind(parent) == .foreign_mod) {
+                    owner = parent;
+                    abi = q.node(parent).item_foreign_mod.abi;
+                    flags.is_extern = true;
+                    flags.is_unsafe = !flags.is_safe;
+                }
+            }
+            return function(q, d, &c, flags, try convention(q, owner, flags.is_extern, abi), f.params, f.ret);
+        },
+        .expr_closure => |f| {
+            c.regions = f.binder.len;
+            c.binder = f.binder;
+            if (f.ret == .none) return q.fail(d, "inferred closure output");
+            return function(q, d, &c, .{ .is_const = f.flags.is_const, .is_async = f.flags.is_async, .is_gen = f.flags.is_gen }, .empty, f.params, f.ret);
+        },
+        else => return q.fail(d, "signature of non-function"),
+    }
+}
+
+pub fn pointer(q: anytype, d: Def, c: *Context, n: tree.Index) Error!ty.Ty {
+    const f = q.source(d).tree.as(.ty_fn, n);
+    var nested = Context{ .regions = f.binder.len, .binder = f.binder, .depth = c.depth + 1, .generics = c.generics };
+    const result = try function(q, d, &nested, f.flags, try convention(q, d, f.flags.is_extern, f.abi), f.params, f.ret);
+    return q.types.make(.{ .fn_ptr = .{ .regions = result.regions, .sig = result.sig } });
+}
+
+fn convention(q: anytype, d: Def, external: bool, abi: tree.OptToken) Error!ids.Symbol {
+    const tok = abi.unwrap() orelse return if (external) try q.symbol("C") else .empty;
+    const literal = q.text(q.source(d).tokens.text[@backingInt(tok)]);
+    const start = std.mem.findScalar(u8, literal, '"') orelse return q.fail(d, "ABI literal");
+    const end = std.mem.findScalarLast(u8, literal, '"') orelse return q.fail(d, "ABI literal");
+    if (end <= start + 1) return q.fail(d, "E0703");
+    const name = literal[start + 1 .. end];
+    if (std.mem.findScalar(u8, name, '\\') != null) return q.fail(d, "escaped ABI");
+    return if (std.mem.eql(u8, name, "Rust")) .empty else try q.symbol(name);
+}
+
+fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbol, list: tree.List, ret: tree.Index) Error!query.Signature {
+    if (flags.is_gen) return q.fail(d, "generator signature");
+    const tr = &q.source(d).tree;
+    const params = tr.list(list);
+    const count = params.len - @as(usize, @intFromBool(flags.variadic));
+    var buf: [16]ty.Arg = undefined;
+    const args = if (count < buf.len) buf[0 .. count + 1] else try q.a.alloc(ty.Arg, count + 1);
+    var has_self = false;
+    var receiver_region: ?ty.Region = null;
+    c.input = true;
+    for (params[0..count], 0..) |param, i| {
+        const input = switch (tr.get(param)) {
+            .param_self => |p| blk: {
+                if (i != 0) return q.fail(d, "misplaced receiver");
+                has_self = true;
+                const base = try lower.lower(q, d, c, p.ty);
+                if (p.by_ref == .yes) {
+                    const region = try lower.lifetime(q, d, c, p.lifetime);
+                    receiver_region = region;
+                    break :blk try q.types.make(.{ .ref = .{ .ty = base, .region = region, .mutability = if (p.mutability == .mut) .mut else .not } });
+                }
+                const kind = q.types.get(base);
+                if (kind == .ref and kind.ref.ty == try lower.selfType(q, d)) receiver_region = kind.ref.region;
+                break :blk base;
+            },
+            .param => |p| blk: {
+                if (p.ty == .none) return q.fail(d, "inferred closure parameter");
+                break :blk try lower.lower(q, d, c, p.ty);
+            },
+            else => return q.fail(d, "parameter syntax"),
+        };
+        args[i] = .of(.ty, input);
+    }
+    c.input = false;
+    if (ret != .none) c.output = receiver_region orelse try outputRegion(q, d, args[0..count]);
+    const result_ty = if (ret != .none) try lower.lower(q, d, c, ret) else ty.Term.unit;
+    args[count] = .of(.ty, if (flags.is_async) try asyncOutput(q, d, c) else result_ty);
+    return .{
+        .sig = try q.types.make(.{ .sig = .{ .tys = try q.types.list(args), .flags = .{ .is_unsafe = flags.is_unsafe, .variadic = flags.variadic }, .abi = abi } }),
+        .regions = c.regions,
+        .constness = if (flags.is_const) .const_ else .not,
+        .has_self = has_self,
+        .is_async = flags.is_async,
+    };
+}
+
+fn asyncOutput(q: anytype, d: Def, c: *Context) Error!ty.Ty {
+    for (q.children(d)) |child| {
+        if (q.kind(child) == .opaque_type and q.node(child) == .item_fn) return lower.opaqueType(q, d, c, child);
+    }
+    return q.fail(d, "async opaque definition");
+}
+
+fn constructor(q: anytype, d: Def) Error!query.Signature {
+    const variant = q.parent(d) orelse return q.fail(d, "constructor parent");
+    const adt = if (q.kind(variant) == .variant) q.parent(variant) orelse return q.fail(d, "variant parent") else variant;
+    const children = q.children(variant);
+    var buf: [16]ty.Arg = undefined;
+    const args: []ty.Arg = if (children.len < buf.len) &buf else try q.a.alloc(ty.Arg, children.len + 1);
+    var count: usize = 0;
+    for (children) |child| {
+        if (q.kind(child) != .field) continue;
+        args[count] = .of(.ty, try q.typeOf(child));
+        count += 1;
+    }
+    args[count] = .of(.ty, try q.types.make(.{ .adt = .{ .def = adt, .args = try q.identity(adt) } }));
+    return .{ .regions = 0, .sig = try q.types.make(.{ .sig = .{ .tys = try q.types.list(args[0 .. count + 1]), .abi = .empty, .flags = .{} } }), .has_self = false, .constness = .const_ };
+}
+
+// Only lifetimes free at the outer binder count. In particular,
+// fn(&'a T, for<'b> fn(&'b T, &'a T)) -> &T returns &'a T.
+fn outputRegion(q: anytype, d: Def, args: []const ty.Arg) Error!?ty.Region {
+    var scan = Regions{ .ts = q.types };
+    defer scan.spill.deinit(q.types.allocator());
+    for (args) |arg| {
+        _ = scan.visit(arg.term()) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TooDeep => return q.fail(d, "elision nesting"),
+        };
+        if (scan.ambiguous) return null;
+    }
+    return scan.only;
+}
+
+const Regions = struct {
+    ts: ty.Types,
+    depth: u32 = 0,
+    nesting: u32 = 0,
+    only: ?ty.Region = null,
+    ambiguous: bool = false,
+    seen: [16]u64 = undefined,
+    used: usize = 0,
+    spill: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+    pub fn visit(self: *Regions, t: ty.Term) error{ OutOfMemory, TooDeep }!ty.Term {
+        if (self.ambiguous or !self.ts.flags(t).has_region) return t;
+        // An alias may duplicate an entire subtree at each expansion.
+        const key = (@as(u64, self.depth) << 32) | @backingInt(t);
+        for (self.seen[0..self.used]) |other| if (other == key) return t;
+        if (self.used < self.seen.len) {
+            self.seen[self.used] = key;
+            self.used += 1;
+        } else if ((try self.spill.getOrPut(self.ts.allocator(), key)).found_existing) return t;
+        if (self.nesting == 256) return error.TooDeep;
+        self.nesting += 1;
+        defer self.nesting -= 1;
+        const kind = self.ts.get(t);
+        switch (kind) {
+            .re_param, .re_static => self.add(t),
+            .re_bound => |r| if (r.depth >= self.depth) {
+                self.add(try self.ts.make(.{ .re_bound = .{ .depth = r.depth - self.depth, .index = r.index } }));
+            },
+            .dynamic => |obj| {
+                _ = try self.visit(obj.region);
+                self.depth += 1;
+                defer self.depth -= 1;
+                _ = try self.visit(obj.preds);
+            },
+            else => {
+                const enters = kind == .fn_ptr;
+                self.depth += @intFromBool(enters);
+                defer self.depth -= @intFromBool(enters);
+                _ = try fold.mapChildren(self.ts, t, self);
+            },
+        }
+        return t;
+    }
+    fn add(self: *Regions, r: ty.Region) void {
+        if (self.only != null and self.only.? != r) self.ambiguous = true;
+        self.only = r;
+    }
+};
+
+pub fn callable(q: anytype, d: Def) Error!query.Callable {
+    if (@hasField(@TypeOf(q.*), "bodies")) return q.bodies.callable(d);
+    return q.fail(d, "closure captures and kind require body inference");
+}
+
+pub fn coroutine(q: anytype, d: Def) Error!query.Coroutine {
+    if (@hasField(@TypeOf(q.*), "bodies")) return q.bodies.coroutine(d);
+    return q.fail(d, "coroutine state requires body inference");
+}
+
+pub fn declared(q: anytype, d: Def) Error!ty.Ty {
+    const f = q.node(d).item_fn;
+    if (f.ret == .none) return .unit;
+    const sig = try q.signature(d);
+    const terms = q.types.items(q.types.get(sig.sig).sig.tys);
+    const inputs = terms[0 .. terms.len - 1];
+    var c = Context{ .regions = sig.regions };
+    if (sig.has_self) {
+        const receiver = q.types.get(inputs[0].term());
+        if (receiver == .ref and receiver.ref.ty == try lower.selfType(q, d)) c.output = receiver.ref.region;
+    }
+    if (c.output == null) c.output = try outputRegion(q, d, inputs);
+    return lower.lower(q, d, &c, f.ret);
+}
+
+test "rust.items elision visits shared terms under each binder" {
+    const t = std.testing;
+    const global = try t.allocator.create(ty.Global);
+    defer t.allocator.destroy(global);
+    try global.init(t.allocator);
+    defer global.deinit();
+    const ts = ty.Types{ .global = global };
+    const region = try ts.make(.{ .re_bound = .{ .depth = 0, .index = 0 } });
+    const reference = try ts.make(.{ .ref = .{ .ty = .bool, .region = region, .mutability = .not } });
+    const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(&.{ .of(.ty, reference), .of(.ty, .unit) }), .flags = .{}, .abi = .empty } });
+    const ptr = try ts.make(.{ .fn_ptr = .{ .regions = 1, .sig = sig } });
+    var scan = Regions{ .ts = ts };
+    defer scan.spill.deinit(t.allocator);
+    _ = try scan.visit(ptr);
+    try t.expect(scan.only == null);
+    _ = try scan.visit(reference);
+    try t.expectEqual(region, scan.only.?);
+    _ = try scan.visit(.re_static);
+    try t.expect(scan.ambiguous);
+}
