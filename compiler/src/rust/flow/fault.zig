@@ -1,0 +1,17 @@
+const Origin = @import("../body/hir.zig").Origin;
+pub const Fault = struct {
+    code: enum(u16) {
+        uninitialized = 381,
+        moved = 382,
+        immutable = 384,
+        double_mut = 499,
+        conflict = 502,
+        borrowed_use = 503,
+        borrowed_move = 505,
+        borrowed_assign = 506,
+        escape = 515,
+        borrow_mut = 596,
+        dangling = 597,
+    },
+    origin: Origin,
+};

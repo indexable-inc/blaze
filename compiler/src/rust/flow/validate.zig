@@ -1,0 +1,303 @@
+//! Structural checks independent of type queries. Check pooled operands
+//! and projections once, even when many places share the same path.
+const std = @import("std");
+const g = @import("graph.zig");
+const ty = @import("../types/ty.zig");
+const Origin = @import("../body/hir.zig").Origin;
+
+pub fn validate(b: *const g.Body) !void {
+    if (b.blocks.len == 0 or b.blocks[0].cleanup) return error.InvalidEntry;
+    if (b.args >= b.locals.len or (b.spread and b.args == 0)) return error.InvalidArguments;
+    if (b.statements.len != b.statement_origins.len) return error.InvalidOrigins;
+    for (b.locals) |l| try term(l.ty);
+    for (b.annotations) |a| try term(a);
+    for (b.projections) |projection| switch (projection) {
+        .index => |l| {
+            try local(b, l);
+            if (b.locals[@backingInt(l)].ty != ty.Ty.usize) return error.InvalidIndex;
+        },
+        .field => |f| try term(f.ty),
+        .constant_index => |i| {
+            if (i.from_end) {
+                if (i.offset == 0 or i.offset > i.min_len) return error.InvalidIndex;
+            } else if (i.offset >= i.min_len) return error.InvalidIndex;
+        },
+        .subslice => |s| if (!s.from_end and s.from > s.to) return error.InvalidSubslice,
+        .deref, .downcast => {},
+    };
+    for (b.operands) |op| try operand(b, op);
+    for (b.statements) |s| try statement(b, s);
+    for (b.blocks) |block| {
+        try range(block.statements, b.statements.len);
+        try terminator(b, block.terminator, block.cleanup);
+    }
+}
+
+fn term(t: ty.Term) !void {
+    if (t == ty.Ty.err or t.isLocal()) return error.UnresolvedTerm;
+}
+
+fn range(r: g.Range, len: usize) !void {
+    if (r.start > len or r.len > len - r.start) return error.InvalidRange;
+}
+
+fn local(b: *const g.Body, l: g.Local) !void {
+    if (@backingInt(l) >= b.locals.len) return error.InvalidLocal;
+}
+
+fn place(b: *const g.Body, p: g.Place) !void {
+    try local(b, p.local);
+    try range(p.path, b.projections.len);
+}
+
+fn operand(b: *const g.Body, op: g.Operand) !void {
+    switch (op) {
+        .copy, .move => |p| try place(b, p),
+        .constant => |c| {
+            try term(c.ty);
+            switch (c.value) {
+                .item => |i| {
+                    try term(i.args);
+                    if (i.promoted) |index| {
+                        if (index >= b.promoted.len) return error.InvalidPromotion;
+                        if (b.phase == .lowered and b.promoted[index].phase != .lowered)
+                            return error.UnloweredPromotion;
+                    }
+                },
+                .term => |t| try term(t),
+                .zero_sized, .static, .bytes => {},
+            }
+        },
+    }
+}
+
+fn onlyBuilt(b: *const g.Body) !void {
+    if (b.phase != .built) return error.BorrowCheckArtifact;
+}
+
+fn statement(b: *const g.Body, s: g.Statement) !void {
+    switch (s) {
+        .assign => |a| {
+            try place(b, a.place);
+            try rvalue(b, a.value);
+        },
+        .set_discriminant => |d| try place(b, d.place),
+        .storage_live, .storage_dead => |l| {
+            try local(b, l);
+            if (l == .ret) return error.ReturnStorage;
+        },
+        .assume => |op| try operand(b, op),
+        .copy_nonoverlapping => |c| {
+            try operand(b, c.from);
+            try operand(b, c.to);
+            try operand(b, c.count);
+        },
+        .fake_read => |f| {
+            try onlyBuilt(b);
+            try place(b, f.place);
+        },
+        .ascribe => |a| {
+            try onlyBuilt(b);
+            try place(b, a.place);
+            if (a.annotation >= b.annotations.len) return error.InvalidAnnotation;
+        },
+        .mention => |p| {
+            try onlyBuilt(b);
+            try place(b, p);
+        },
+    }
+}
+
+fn rvalue(b: *const g.Body, v: g.Rvalue) !void {
+    switch (v) {
+        .use => |op| try operand(b, op),
+        .repeat => |r| {
+            try operand(b, r.value);
+            try term(r.len);
+        },
+        .ref => |r| {
+            if (r.kind == .fake or r.kind == .two_phase or r.region != .erased) try onlyBuilt(b);
+            try place(b, r.place);
+        },
+        .raw_ref => |r| try place(b, r.place),
+        .cast => |c| {
+            try operand(b, c.value);
+            try term(c.ty);
+        },
+        inline .binary, .checked, .unchecked => |op, k| {
+            if (k == .checked) switch (op.op) {
+                .add, .sub, .mul, .shl, .shr => {},
+                .div, .rem, .bit_xor, .bit_and, .bit_or, .eq, .lt, .le, .ne, .ge, .gt, .cmp, .offset => return error.InvalidCheckedOp,
+            };
+            try operand(b, op.lhs);
+            try operand(b, op.rhs);
+        },
+        .unary => |u| try operand(b, u.value),
+        .discriminant => |p| try place(b, p),
+        .aggregate => |a| {
+            try range(a.fields, b.operands.len);
+            switch (a.kind) {
+                .array => |t| try term(t),
+                .tuple => {},
+                .adt => |d| {
+                    try term(d.args);
+                    if (d.active_field != null and a.fields.len != 1) return error.InvalidUnion;
+                },
+                inline .closure, .coroutine => |d| try term(d.args),
+                .raw_ptr => |p| {
+                    try term(p.pointee);
+                    if (a.fields.len != 2) return error.InvalidRawPointer;
+                },
+            }
+        },
+        .size_of, .align_of => |t| try term(t),
+        .thread_local, .runtime_check => {},
+    }
+}
+
+fn edge(b: *const g.Body, to: g.Block, cleanup: bool) !void {
+    const i = @backingInt(to);
+    if (i >= b.blocks.len) return error.InvalidBlock;
+    if (b.blocks[i].cleanup != cleanup) return error.InvalidCleanupEdge;
+}
+
+fn unwind(b: *const g.Body, u: g.Unwind, cleanup: bool) !void {
+    switch (u) {
+        .cleanup => |to| {
+            if (cleanup) return error.NestedUnwind;
+            try edge(b, to, true);
+        },
+        .resume_ => if (cleanup) return error.NestedUnwind,
+        .terminate, .unreachable_ => {},
+    }
+}
+
+fn targets(b: *const g.Body, r: g.Range, cleanup: bool) !void {
+    try range(r, b.targets.len);
+    for (b.targets[r.start..][0..r.len]) |t| try edge(b, t.block, cleanup);
+}
+
+fn terminator(b: *const g.Body, t: g.Terminator, cleanup: bool) !void {
+    switch (t) {
+        .goto => |to| try edge(b, to, cleanup),
+        .switch_int => |s| {
+            try operand(b, s.value);
+            try term(s.ty);
+            try targets(b, s.targets, cleanup);
+            if (s.otherwise) |to| {
+                try edge(b, to, cleanup);
+            } else if (s.targets.len == 0) return error.EmptySwitch;
+        },
+        .return_ => if (cleanup) return error.CleanupReturn,
+        .unwind_resume, .unwind_terminate => if (!cleanup) return error.OutsideCleanup,
+        .unreachable_ => {},
+        .drop => |d| {
+            try place(b, d.place);
+            try edge(b, d.target, cleanup);
+            try unwind(b, d.unwind, cleanup);
+        },
+        .call => |c| {
+            try operand(b, c.callee);
+            try range(c.args, b.operands.len);
+            try place(b, c.dest);
+            if (c.target) |to| try edge(b, to, cleanup);
+            try unwind(b, c.unwind, cleanup);
+        },
+        .tail_call => |c| {
+            if (cleanup) return error.CleanupReturn;
+            try operand(b, c.callee);
+            try range(c.args, b.operands.len);
+        },
+        .assert => |a| {
+            try operand(b, a.cond);
+            try edge(b, a.target, cleanup);
+            try unwind(b, a.unwind, cleanup);
+            switch (a.message) {
+                .bounds => |x| {
+                    try operand(b, x.len);
+                    try operand(b, x.index);
+                },
+                .misaligned => |x| {
+                    try operand(b, x.required);
+                    try operand(b, x.found);
+                },
+                .invalid_enum => |op| try operand(b, op),
+                .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed_after_return, .resumed_after_panic, .resumed_after_drop => {},
+            }
+        },
+        .yield => |y| {
+            if (b.phase == .lowered) return error.UnloweredYield;
+            if (cleanup) return error.CleanupYield;
+            try operand(b, y.value);
+            try place(b, y.resume_arg);
+            try edge(b, y.resume_at, false);
+            if (y.on_drop) |to| try edge(b, to, false);
+        },
+        .false_edge => |f| {
+            try onlyBuilt(b);
+            try edge(b, f.real, cleanup);
+            try edge(b, f.imaginary, cleanup);
+        },
+        .false_unwind => |f| {
+            try onlyBuilt(b);
+            try edge(b, f.real, cleanup);
+            try unwind(b, f.unwind, cleanup);
+        },
+        .asm_ => |a| {
+            if (a.index >= b.asms.len) return error.InvalidAsm;
+            try targets(b, a.targets, cleanup);
+            try unwind(b, a.unwind, cleanup);
+        },
+    }
+}
+
+test "rust.flow graph ranges, phases and cleanup boundaries" {
+    const t = std.testing;
+    const o: Origin = .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0) };
+    const cleanup: g.Block = @fromBackingInt(1);
+    const p: g.Place = .of(.ret);
+    var blocks = [_]g.BlockInfo{
+        .{ .statements = .{ .len = 1 }, .terminator = .return_, .origin = o },
+        .{ .statements = .{}, .terminator = .unwind_resume, .origin = o, .cleanup = true },
+    };
+    var statements = [_]g.Statement{.{ .mention = p }};
+    var body: g.Body = .{
+        .phase = .built,
+        .owner = .none,
+        .args = 0,
+        .locals = &.{.{ .ty = .bool, .mutable = true, .origin = o }},
+        .blocks = &blocks,
+        .statements = &statements,
+        .statement_origins = &.{o},
+        .projections = &.{},
+        .operands = &.{},
+        .targets = &.{},
+        .promoted = &.{},
+        .asms = &.{},
+        .annotations = &.{},
+    };
+    try validate(&body);
+    body.phase = .checked;
+    try t.expectError(error.BorrowCheckArtifact, validate(&body));
+    statements[0] = .{ .assume = .{ .copy = p } };
+    blocks[0].terminator = .{ .yield = .{ .value = .{ .copy = p }, .resume_arg = p, .resume_at = .entry, .on_drop = null } };
+    try validate(&body);
+    body.phase = .lowered;
+    try t.expectError(error.UnloweredYield, validate(&body));
+    blocks[0].terminator = .{ .drop = .{ .place = p, .target = .entry, .unwind = .{ .cleanup = cleanup } } };
+    try validate(&body);
+    blocks[0].terminator = .{ .goto = cleanup };
+    try t.expectError(error.InvalidCleanupEdge, validate(&body));
+    blocks[0].terminator = .{ .goto = @fromBackingInt(2) };
+    try t.expectError(error.InvalidBlock, validate(&body));
+    blocks[0].terminator = .return_;
+    blocks[0].statements = .{ .start = 1, .len = std.math.maxInt(u32) };
+    try t.expectError(error.InvalidRange, validate(&body));
+    blocks[0].statements = .{ .len = 1 };
+    statements[0] = .{ .assume = .{ .move = .of(@fromBackingInt(1)) } };
+    try t.expectError(error.InvalidLocal, validate(&body));
+    statements[0] = .{ .assume = .{ .copy = .{ .local = .ret, .path = .{ .len = 1 } } } };
+    try t.expectError(error.InvalidRange, validate(&body));
+    statements[0] = .{ .assign = .{ .place = p, .value = .{ .ref = .{ .region = .erased, .kind = .two_phase, .place = p } } } };
+    try t.expectError(error.BorrowCheckArtifact, validate(&body));
+}
