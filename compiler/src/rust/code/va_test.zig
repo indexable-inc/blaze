@@ -60,10 +60,12 @@ test "rust.code SysV variadic definition crosses both register limits" {
     }));
     var image = try x86.compileModule(a, &module, .native);
     defer image.deinit(a);
-    if (comptime host.cpu.arch != .x86_64 or host.os.tag == .windows) return;
-    var code = try @import("../../codegen/jit.zig").JitArena.load(a, &image);
-    defer code.deinit();
-    const run = try code.getFn(*const fn (u64, ...) callconv(.c) u64, id);
+    const native_sysv = host.cpu.arch == .x86_64 and host.os.tag != .windows;
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    var code: @import("../../codegen/jit.zig").JitArena = if (native_sysv) try @import("../../codegen/jit.zig").JitArena.load(a, &image) else undefined;
+    defer if (native_sysv) code.deinit();
+    const run = if (native_sysv) try code.getFn(*const fn (u64, ...) callconv(.c) u64, id) else undefined;
     var prng = std.Random.DefaultPrng.init(927);
     const rng = prng.random();
     for (0..2048) |_| {
@@ -75,7 +77,9 @@ test "rust.code SysV variadic definition crosses both register limits" {
         var expected = seed;
         var gp: usize = 0;
         var fp: usize = 0;
-        for (kinds) |kind| {
+        defer _ = scratch.reset(.retain_capacity);
+        var values: [kinds.len]lower.evaluator.Value = undefined;
+        for (kinds, &values) |kind, *v| {
             const word: u64 = if (kind == 'd') blk: {
                 defer fp += 1;
                 break :blk @bitCast(d[fp]);
@@ -83,8 +87,11 @@ test "rust.code SysV variadic definition crosses both register limits" {
                 defer gp += 1;
                 break :blk @bitCast(@as(i64, i[gp]));
             };
+            v.* = .{ .t = if (kind == 'd') .prim(.f64) else .prim(.i32), .bits = if (kind == 'd') word else @as(u32, @truncate(word)) };
             expected = expected *% seed +% word;
         }
-        try std.testing.expectEqual(expected, run(seed, i[0], d[0], i[1], d[1], i[2], d[2], i[3], d[3], i[4], d[4], i[5], d[5], d[6], d[7], d[8], i[6], d[9]));
+        const result = try lower.evaluator.program(scratch.allocator(), ts, &body, &.{seed}, &.{}, 512, .{ .intrinsics = &intrinsics, .varargs = &values });
+        try std.testing.expectEqual(@as(u128, expected), result);
+        if (native_sysv) try std.testing.expectEqual(expected, run(seed, i[0], d[0], i[1], d[1], i[2], d[2], i[3], d[3], i[4], d[4], i[5], d[5], d[6], d[7], d[8], i[6], d[9]));
     }
 }

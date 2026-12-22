@@ -593,6 +593,7 @@ test {
 
 test {
     _ = @import("rotate_test.zig");
+    _ = @import("lanes_test.zig");
     _ = @import("va_test.zig");
     _ = @import("../../codegen/elf64.zig");
 }

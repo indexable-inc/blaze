@@ -23,7 +23,7 @@ fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
 }
 
 pub const Slot = struct { address: Pointer, t: ty.Ty, len: ?u64 = null, vtable: ?Pointer = null, variant: ?u32 = null };
-const Value = struct { bits: u128, t: ty.Ty };
+pub const Value = struct { bits: u128, t: ty.Ty };
 
 const Shape = struct { size: u64, alignment: u32, elements: u64 = 0, offsets: [2]i64 = .{ 0, 0 } };
 
@@ -40,6 +40,7 @@ pub const Frame = struct {
     vtables: *virtual.Loaded,
     drops: ?*const dispatch.Table,
     functions: *dispatch.Functions,
+    varargs: ?[]const Value = null,
     intrinsics: ?*const @import("intrinsics.zig").Table = null,
     checks: ?@import("calls.zig").Checks,
     fuel: *u64,
@@ -521,7 +522,7 @@ pub fn evalProgram(a: A, ts: ty.Types, body: *const graph.Body, args: []const u1
     return program(a, ts, body, args, bodies, fuel, .{});
 }
 
-pub const Options = struct { intrinsics: ?*const @import("intrinsics.zig").Table = null, checks: ?@import("calls.zig").Checks = null, vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, drops: ?*const dispatch.Table = null };
+pub const Options = struct { varargs: ?[]const Value = null, intrinsics: ?*const @import("intrinsics.zig").Table = null, checks: ?@import("calls.zig").Checks = null, vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, drops: ?*const dispatch.Table = null };
 pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, opts: Options) !u128 {
     var vtables: virtual.Loaded = .{ .registry = opts.vtables };
     defer vtables.deinit(a);
@@ -538,7 +539,7 @@ pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, 
     const locals = try a.alloc(?Pointer, body.locals.len);
     defer a.free(locals);
     @memset(locals, null);
-    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions };
+    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .varargs = opts.varargs, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions };
     defer frame.elements.deinit(a);
 
     for (locals, 0..) |_, i| try frame.live(i);
