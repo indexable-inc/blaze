@@ -17,13 +17,19 @@ const Context = struct {
     dir: Dir,
     depth: u32 = 0,
 };
-const Pending = struct { ctx: Context, place: Place, segments: []const Symbol, global: bool };
+const Snapshot = Crate.Snapshot;
+const Pending = struct { snapshot: Snapshot, ctx: Context, place: Place, segments: []const Symbol, global: bool };
 const Shadow = struct { name: Symbol, previous: ?Def };
 
 pub fn run(c: *Crate, p: Place, items: tree.List) !void {
     var w: Walk = .{ .c = c };
     const root = c.table.root;
     try w.list(.{ .parent = root, .scope = root, .dir = Dir.root(c.options.file) }, p.buffer, items);
+    try settle(&w);
+}
+
+fn settle(w: *Walk) anyerror!void {
+    const c = w.c;
     while (true) {
         try c.table.solve();
         if (w.prelude) |at| {
@@ -39,24 +45,83 @@ pub fn run(c: *Crate, p: Place, items: tree.List) !void {
             const res = macroPath(c, call.ctx.scope, call.place, x.path, call.segments, call.global) orelse continue;
             if (res.unresolved != 0) continue;
             w.pending.items[i] = null;
+            // Reopen only the lexical history visible when this call was queued.
+            const saved = c.current.parent;
+            defer c.current.parent = saved;
+            try c.reopen(call.snapshot);
             try w.expand(call, res.res.def);
             progress = true;
         }
         if (!progress) break;
     }
-    try @import("builtin.zig").attributes(c, &w);
+    for (c.builtins.checked..c.rows.len) |i| try attrs.finish(c, try Def.init(c.options.id, @intCast(i)));
+    try @import("builtin.zig").attributes(c, w);
     for (w.pending.items) |opt| if (opt) |call| {
         const x = c.ast(call.place.buffer).as(.item_macro_call, call.place.node);
         try c.record(.{ .buffer = call.place.buffer, .node = x.path }, .{ .res = .err });
         try c.fault(call.place, .gap, c.text(call.segments[call.segments.len - 1]));
     };
 }
+const Site = struct { def: Def, name: Symbol, context: ids.Context };
+
+pub fn localSite(c: *const Crate, ctx: ids.Context) ?Site {
+    if (ctx == .root or @backingInt(ctx) > c.contexts.items.len) return null;
+    const def = c.contexts.items[@backingInt(ctx) - 1];
+    if (def.owner() != c.options.id) return null;
+    const row = c.row(def);
+    const place = row.place;
+    const t = c.ast(place.buffer);
+    if (t.tag(place.node) != .item_macro_rules) return null;
+    const tok = t.as(.item_macro_rules, place.node).name;
+    return .{ .def = def, .name = row.name, .context = c.view(place.buffer).tokens.context(@backingInt(tok)) };
+}
+
+pub fn declaration(tag: tree.Tag) bool {
+    return switch (tag) {
+        .stmt_let, .stmt_expr, .stmt_empty, .stmt_macro, .item_macro_call => false,
+        else => true,
+    };
+}
+
+pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List) !Def {
+    const buf = at.buffer;
+    for (c.ast(buf).list(list)) |n| {
+        if (declaration(c.ast(buf).tag(n))) break;
+    } else return owner;
+    // A macro can emit another function containing the same invocation.
+    // The late queue resets its walk depth at each function.
+    var depth: u32 = 0;
+    var source = buf;
+    while (c.sources()[@backingInt(source)].from == .call) : (depth += 1) {
+        if (depth >= 128) {
+            try c.fault(at, .recursion_limit, "block item expansion");
+            return owner;
+        }
+        source = c.sources()[@backingInt(source)].from.call.buffer;
+    }
+    const outer = c.scope(owner);
+    const d = try c.add(.{ .kind = .module, .name = .empty, .parent = owner, .place = at, .vis = .{ .restricted = outer } }, .{});
+    try c.table.block(d, outer);
+    const ctx: Context = .{ .parent = d, .scope = d, .dir = Dir.root(c.sources()[@backingInt(source)].from.file) };
+    var w: Walk = .{ .c = c, .boundary = d };
+    for (0..list.len) |i| {
+        const n = c.ast(buf).list(list)[i];
+        if (declaration(c.ast(buf).tag(n))) try w.item(ctx, .{ .buffer = buf, .node = n });
+    }
+    try settle(&w);
+    return d;
+}
+
 const Walk = struct {
+    boundary: Def = .none,
     c: *Crate,
     prelude: ?Place = null,
     pending: List(?Pending) = .empty,
-    textual: std.AutoHashMapUnmanaged(Symbol, Def) = .empty,
     changes: List(Shadow) = .empty,
+
+    fn lookup(w: *Walk, name: Symbol) ?Def {
+        return w.c.atSite(w.boundary, name, w.c.current);
+    }
 
     fn list(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) anyerror!void {
         for (0..l.len) |i| try w.item(ctx, .{ .buffer = b, .node = w.c.ast(b).list(l)[i] });
@@ -141,20 +206,40 @@ const Walk = struct {
                 const path = c.ast(p.buffer).as(.path, x.path);
                 if (path.segments.len == 0) return c.fault(p, .syntax, "empty macro path");
                 const seg = c.segments(.{ .buffer = p.buffer, .node = x.path }, try c.a.alloc(Symbol, path.segments.len));
-                const call: Pending = .{ .ctx = ctx, .place = p, .segments = seg, .global = path.global == .yes };
-                if (seg.len == 1 and !call.global and !isOpaque(c, p, x.path)) if (w.textual.get(seg[0])) |d| return w.expand(call, d);
+                const call: Pending = .{ .snapshot = c.current, .ctx = ctx, .place = p, .segments = seg, .global = path.global == .yes };
+                if (seg.len == 1 and !call.global and !isOpaque(c, p, x.path)) if (w.lookup(seg[0])) |d| return w.expand(call, d);
                 return w.pending.append(c.a, call);
             },
             else => return c.fault(p, .gap, @tagName(node)),
         };
-        const d = try c.add(.{ .kind = kind, .name = name, .parent = ctx.parent, .place = p, .vis = vis }, m);
         var sub = ctx;
+        var module_buf = p.buffer;
+        var module_items: tree.List = .{};
+        if (node == .item_mod) {
+            const x = node.item_mod;
+            const child = ctx.dir.child(c.a, c.text(name), m.path, x.inline_ == .inline_, c.options.read) catch |err| return c.fault(p, if (err == error.AmbiguousModuleFile) .ambiguous else .missing_file, @errorName(err));
+
+            sub.dir = child.dir;
+
+            if (child.source) |src| {
+                const v = tt.lex(c.a, c.symbols, src, c.options.edition) catch |err| return c.fault(p, .syntax, @errorName(err));
+                const file = try c.parse(v, src, .{ .file = child.file.? }, .file);
+                if (c.ast(file.buffer).tag(file.node) != .root) return c.fault(p, .syntax, "module root");
+                const root = c.ast(file.buffer).as(.root, file.node);
+                if (try attrs.read(c, file, root.attrs) == null) return c.inactive.put(c.a, p, {});
+                module_buf = file.buffer;
+                module_items = root.items;
+            } else module_items = x.items;
+        }
+
+        const d = try c.add(.{ .kind = kind, .name = name, .parent = ctx.parent, .place = p, .vis = vis }, m);
         sub.parent = d;
         sub.depth += 1;
         const scope = if (parent.kind == .enum_ or parent.kind == .trait) ctx.parent else ctx.scope;
         switch (kind) {
             .module, .trait, .enum_ => {
                 try c.table.module(d, ctx.scope);
+                if (kind != .module) c.table.associated(d);
                 try c.table.define(scope, .types, name, d, vis);
             },
             .struct_, .union_, .variant, .type_alias, .trait_alias, .foreign_type => try c.table.define(scope, .types, name, d, vis),
@@ -163,9 +248,8 @@ const Walk = struct {
             .param_lifetime, .param_const, .param_type => try c.params.put(c.a, .{ .owner = ctx.parent, .name = name }, d),
             .macro => {
                 if (node == .item_macro) try c.table.define(scope, .macros, name, d, vis) else {
-                    try w.changes.append(c.a, .{ .name = name, .previous = w.textual.get(name) });
-                    try w.textual.put(c.a, name, d);
-                    try c.mark(name, d);
+                    try w.changes.append(c.a, .{ .name = name, .previous = w.lookup(name) });
+                    try c.mark(w.boundary, name, d);
                     if (m.macro_export) try c.table.define(c.table.root, .macros, name, d, .public);
                 }
             },
@@ -180,7 +264,7 @@ const Walk = struct {
                 try w.useTree(ctx.scope, at, vis, &.{}, false, 0);
             },
             .item_extern_crate => |x| {
-                const target = if (name == c.table.self_kw) c.table.root else c.table.externs.get(name) orelse return c.fault(p, .unresolved_import, c.text(name));
+                const target = try c.externalCrate(name) orelse return c.fault(p, .unresolved_import, c.text(name));
                 const alias = if (x.rename.unwrap()) |tok| c.symbol(p, tok) else name;
                 try c.table.define(scope, .types, alias, target, vis);
                 if (scope == c.table.root and alias != c.table.underscore) try c.table.external(alias, target);
@@ -188,22 +272,13 @@ const Walk = struct {
                     if (key.ns == .macros) if (c.lookup(target, .macros, key.name)) |r| try c.table.define(scope, .macros, key.name, r.def, .{ .restricted = scope });
                 };
             },
-            .item_mod => |x| {
-                const child = ctx.dir.child(c.a, c.text(name), m.path, x.inline_ == .inline_, c.options.read) catch |err| return c.fault(p, if (err == error.AmbiguousModuleFile) .ambiguous else .missing_file, @errorName(err));
+            .item_mod => {
                 sub.scope = d;
-                sub.dir = child.dir;
                 const mark = w.changes.items.len;
-                if (child.source) |src| {
-                    const v = tt.lex(c.a, c.symbols, src, c.options.edition) catch |err| return c.fault(p, .syntax, @errorName(err));
-                    const file = try c.parse(v, src, .{ .file = child.file.? }, .file);
-                    if (c.ast(file.buffer).tag(file.node) != .root) return c.fault(p, .syntax, "module root");
-                    const root = c.ast(file.buffer).as(.root, file.node);
-                    if (try attrs.read(c, file, root.attrs) != null) try w.list(sub, file.buffer, root.items) else try c.fault(p, .gap, "disabled file module");
-                } else try w.list(sub, p.buffer, x.items);
+                try w.list(sub, module_buf, module_items);
                 if (!m.macro_use) while (w.changes.items.len > mark) {
                     const change = w.changes.pop().?;
-                    try c.mark(change.name, change.previous);
-                    if (change.previous) |prev| try w.textual.put(c.a, change.name, prev) else _ = w.textual.remove(change.name);
+                    try c.mark(w.boundary, change.name, change.previous);
                 };
             },
             inline .item_impl, .item_trait, .item_foreign_mod => |x| try w.list(sub, p.buffer, x.items),
@@ -240,7 +315,15 @@ const Walk = struct {
         }
         if (u.kind == .nested) {
             for (t.list(u.children)) |n| try w.useTree(scope, .{ .buffer = p.buffer, .node = n }, vis, path, absolute, depth + 1);
-        } else try c.table.add(.{ .scope = scope, .path = path, .global = absolute, .glob = u.kind == .glob, .alias = if (u.rename.unwrap()) |tok| c.symbol(p, tok) else null, .vis = vis, .place = p, .token = t.token(p.node) });
+        } else {
+            var request: @import("imports.zig").Use = .{ .scope = scope, .path = path, .global = absolute, .glob = u.kind == .glob, .alias = if (u.rename.unwrap()) |tok| c.symbol(p, tok) else null, .vis = vis, .place = p, .token = t.token(p.node) };
+            if (!absolute and !request.glob and path.len == 1) {
+                if (w.lookup(path[0])) |d| {
+                    request.textual = .{ .def = d, .vis = if (c.metadata.items[d.index].macro_export) .public else .{ .restricted = c.table.root } };
+                }
+            }
+            try c.table.add(request);
+        }
     }
     pub fn derived(w: *Walk, scope: Def, at: Place, tokens: @import("../syntax/tokens.zig").Tokens) !void {
         try w.output(.{ .parent = scope, .scope = scope, .dir = Dir.root(w.c.options.file) }, at, tokens);
@@ -290,9 +373,11 @@ fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import(".
     const raw_first = @backingInt(args.start);
     const raw_last = @backingInt(args.end);
     if (m.builtin) |key| {
-        return @import("builtin.zig").expand(c, h, scope, c.text(if (key == .empty) r.name else key), p, raw_first, raw_last);
+        const builtin = @import("builtin.zig");
+        const name = c.text(if (key == .empty) r.name else key);
+        return builtin.expand(c, h, c.table.enclosingModule(c.scope(scope)), name, p, raw_first, raw_last);
     }
-    const normalized = try tt.macroInput(c.a, c.view(p.buffer), raw_first, raw_last);
+    const normalized = try @import("tt.zig").macroInput(c.a, c.view(p.buffer), raw_first, raw_last);
     const input = normalized.view;
     const first = normalized.start;
     const last = normalized.end;
@@ -348,22 +433,14 @@ fn isOpaque(c: *Crate, p: Place, n: tree.Index) bool {
 fn macroPath(c: *Crate, scope: Def, p: Place, n: tree.Index, seg: []const Symbol, global: bool) ?defs.Partial {
     if (macroMark(c, p, n)) |d| {
         const h = c.home(d);
-        if (seg[0] == c.table.crate_kw and h != c) {
-            var root = h.table.root;
-            for (seg[1..], 1..) |name, i| {
-                const r = h.lookup(root, if (i + 1 == seg.len) .macros else .types, name) orelse return null;
-                if (r != .def) return null;
-                root = r.def;
-            }
-            return .{ .res = .{ .def = root } };
-        }
+        if (seg[0] == c.table.crate_kw) return c.table.fromRoot(scope, h.table.root, .macros, seg);
         const at = h.row(d).place;
         if (h.ast(at.buffer).tag(at.node) == .item_macro) return h.table.resolve(h.scope(d), .macros, seg, global);
     }
     return c.table.resolve(scope, .macros, seg, global);
 }
 
-pub fn expandBody(c: *Crate, owner: Def, p: Place, n: tree.Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) !void {
+pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) !void {
     const t = c.ast(p.buffer);
     const path = Place{ .buffer = p.buffer, .node = n };
     const q = t.as(.path, n);
@@ -371,7 +448,7 @@ pub fn expandBody(c: *Crate, owner: Def, p: Place, n: tree.Index, args: tree.Ran
     var small: [16]Symbol = undefined;
     const seg = c.segments(path, if (q.segments.len <= small.len) &small else try c.a.alloc(Symbol, q.segments.len));
     const tokens = c.proc(p) orelse blk: {
-        var target: ?Def = if (seg.len == 1 and q.global == .no and !isOpaque(c, p, n)) c.textual(owner, seg[0]) else null;
+        var target: ?Def = if (seg.len == 1 and q.global == .no and !isOpaque(c, p, n)) local orelse c.textual(owner, seg[0]) else null;
         if (target == null) {
             if (macroPath(c, c.scope(owner), p, n, seg, q.global == .yes)) |r| {
                 if (r.unresolved == 0) target = r.res.def;
@@ -382,8 +459,64 @@ pub fn expandBody(c: *Crate, owner: Def, p: Place, n: tree.Index, args: tree.Ran
             return c.fault(p, .gap, c.text(seg[seg.len - 1]));
         };
         try c.record(path, .{ .res = .{ .def = d } });
-        break :blk try checked(c, d, p, args, c.scope(owner)) orelse return;
+        break :blk try checked(c, d, p, args, owner) orelse return;
     };
     const v = tt.index(c.a, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
     _ = try c.parse(v, "", .{ .call = p }, kind);
+}
+
+test "rust.names block items hoist, preserve generic and module scope and stay private" {
+    const front = @import("crate.zig");
+    const A = std.mem.Allocator;
+    const Str = []const u8;
+    const fixture = struct {
+        fn read(_: A, _: Str) anyerror!Str {
+            return
+            \\#![blaze::arbitrary_ints]
+            \\mod outer {
+            \\    struct Inner(*const Self, u24, i3);
+            \\    pub struct A;
+            \\    pub use u8 as Byte;
+            \\    enum Choice { First }
+            \\    fn sized<const N: usize>() {}
+            \\    macro_rules! accept { ($e:expr) => { $e } }
+            \\    macro_rules! send { ($n:literal) => { accept!(sized::<$n>()) } }
+            \\    fn nested() { send!(4); }
+            \\    fn make(b: Byte) -> Choice { Choice::from(b) }
+            \\    macro_rules! declare { ($( $v:vis struct $n:ident; )+) => { $( $v struct $n; )+ } }
+            \\    pub(crate) use declare;
+            \\    self::declare!(pub struct Extra;);
+            \\    macro_rules! via { () => { declare!(struct Early;); fn delayed(){ accept!(1); } } }
+            \\    pub(crate) use via;
+            \\    self::via!();
+            \\    macro_rules! declare { () => {} }
+            \\    type Check = Early;
+            \\    fn f<T>(x: T) {
+            \\        macro_rules! capture { () => { x } }
+            \\        let captured = capture!();
+            \\        let y: T = x;
+            \\        let k: Local = build(self::A);
+            \\        struct Local(Alias);
+            \\        use self::A as Alias;
+            \\        macro_rules! make { () => { Local(A) } }
+            \\        fn build(_: Alias) -> Local { make!() }
+            \\        { const N: u8 = 1; let n = N; let z = make!(); }
+            \\        extern "C" { fn run(a: Alias); }
+            \\        unsafe { run(A); }
+            \\    }
+            \\}
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(front.Symbols);
+    try syms.init(a);
+    const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2021 });
+    for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
+    try std.testing.expectEqual(0, c.faults().len);
+    const outer = c.table.resolve(c.table.root, .types, &.{try c.intern("outer")}, false).?.res.def;
+    try std.testing.expect(c.table.resolve(outer, .types, &.{try c.intern("Local")}, false) == null);
+    try std.testing.expectEqual(10, c.sources().len);
 }
