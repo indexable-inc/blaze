@@ -304,3 +304,5 @@ extern crate proc_macro; pub fn f(x: proc_macro::Span) -> Option<String> { x.sou
 pub fn f(x: u8) -> u8 { if x == 1 { panic!("a") } if x == 2 { unreachable!() } if x == 3 { unimplemented!() } assert!(x > 4, "b"); x }
 //# const_asserts
 pub const fn f(x: usize) { assert!(x > 1); assert!(x > 2, "c"); } const _: () = assert!(core::mem::size_of::<u8>() == 1);
+//# feature_of_a_module_file
+#![allow(stable_features)] #![feature(alloc_ffi)] pub fn f() {}
