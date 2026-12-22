@@ -56,7 +56,12 @@ fn expectProgramIn(edition: @import("../ids.zig").Edition, prefix: []const u8, s
 
 test "rust.code reify a function item from a lowered source program" {
     try expectSource("fn leaf()->i32 {37} fn f()->i32{let p:fn()->i32=leaf; p()}", 37);
+    try expectSource("#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} struct Table{call:unsafe fn()->i32,at:*const ()} fn leaf()->i32{37} const T:Table=Table{call:leaf,at:leaf as fn()->i32 as *const ()}; fn f()->i32{let t=&T; let p=leaf as fn()->i32 as *const (); if t.at==p {unsafe{(t.call)()}} else {0}}", 37);
     try expectSource("fn leaf()->i32 {41} fn pass(p:fn()->i32)->fn()->i32{p} fn f()->i32{pass(leaf)()}", 41);
+}
+
+test "rust.code a place without a value stands for one of any type" {
+    try expectSource("#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} enum Way{Known(i32),Gone(!)} struct Big(i64,i64,i64); fn big(x:&!)->Big{*x} fn open(w:&Way)->i32{match w{Way::Known(n)=>*n,Way::Gone(x)=>if big(x).1==0{*x}else{let y: ! = *x;y}}} fn f()->i32{open(&Way::Known(37))}", 37);
 }
 
 test "rust.code scalar record arguments and returns preserve the field" {
