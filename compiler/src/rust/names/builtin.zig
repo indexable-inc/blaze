@@ -20,6 +20,7 @@ pub const Options = struct {
     cfg: cfg.Set = .{},
     env: []const Env = &.{},
     file: ?[]const u8 = null,
+    included: ?*input.Included = null,
     source: ?[]const u8 = null,
     offset: ?u32 = null,
     module: ?[]const u8 = null,
@@ -102,6 +103,7 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
             const contents = try read(a, abs);
             if (key == .include) {
                 if (!std.unicode.utf8ValidateSlice(contents)) return error.InvalidUtf8;
+                if (opts.included) |dest| dest.* = .{ .file = abs, .source = contents };
                 return (try tt.lex(a, v.symbols, contents, v.tokens.editionAt(start))).tokens;
             }
             return string(a, v, start, contents, key == .include_bytes);
@@ -404,11 +406,17 @@ fn moduleName(c: *const Crate, scope: ids.Def) ![]const u8 {
 pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: Place, start: u32, end: u32) !Tokens {
     const v = c.view(p.buffer);
     var at = p;
-    while (c.sources()[@backingInt(at.buffer)].from == .call) at = c.sources()[@backingInt(at.buffer)].from.call;
+    while (!c.builtins.files.contains(at.buffer) and c.sources()[@backingInt(at.buffer)].from == .call) at = c.sources()[@backingInt(at.buffer)].from.call;
     const file = c.sources()[@backingInt(at.buffer)];
+    const loc = c.builtins.files.get(at.buffer) orelse input.Included{ .file = file.from.file, .source = c.data.items[@backingInt(at.buffer)].src };
     const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return @import("builtin/special.zig").expand(c, p, name, start, end);
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
-    var options: Options = .{ .cfg = c.options.cfg, .env = c.options.env, .file = file.from.file, .source = c.data.items[@backingInt(at.buffer)].src, .offset = if (file.tokens.starts) |s| s[@backingInt(file.tree.token(at.node))] else null, .read = c.options.read };
+    var options: Options = .{ .cfg = c.options.cfg, .env = c.options.env, .file = loc.file, .source = loc.source, .offset = if (file.tokens.starts) |s| s[@backingInt(file.tree.token(at.node))] else null, .read = c.options.read };
+    if (key == .cfg_select) return select(c.a, v, start, end, options.cfg) catch |err| {
+        if (err != error.InvalidCfg) return err;
+        try c.fault(p, .gap, try std.mem.concat(c.a, u8, &.{ "cfg_select: InvalidCfg in ", loc.file }));
+        return error.BuiltinReported;
+    };
     if (key == .module_path) options.module = try moduleName(c, scope);
     switch (key) {
         .compile_error => {
@@ -421,11 +429,15 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
     }
     if (key == .include or key == .include_str or key == .include_bytes) {
         const last = if (start < end and v.tokens.tags[end - 1] == .comma) end - 1 else end;
-        if (last > start + 1) {
+        var included: input.Included = undefined;
+        if (key == .include) options.included = &included;
+        const result = if (last > start + 1) blk: {
             const path = try input.message(c, scope, v, start, last);
             const file_arg = try string(c.a, v, start, path, false);
-            return run(c.a, name, try tt.index(c.a, c.symbols, file_arg, p.buffer), 0, 1, options);
-        }
+            break :blk try run(c.a, name, try tt.index(c.a, c.symbols, file_arg, p.buffer), 0, 1, options);
+        } else try run(c.a, name, v, start, end, options);
+        if (key == .include) try c.builtins.files.put(c.a, target, included);
+        return result;
     }
     if (key == .concat) return string(c.a, v, start, try input.join(c, scope, v, start, end, 0), false);
     if (key == .assert) {

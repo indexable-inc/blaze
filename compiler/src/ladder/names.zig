@@ -149,6 +149,7 @@ const Result = struct {
             .read = Reader.read,
             .edition = edition,
             .cfg = cfg.appleSilicon,
+            .env = if (session != null) &.{.{ .key = "STD_ENV_ARCH", .value = "aarch64" }} else &.{},
             .id = @fromBackingInt(@as(u32, @intCast(if (session != null) index else 0))),
             .deps = deps.items,
             .libraries = preludes.items,
