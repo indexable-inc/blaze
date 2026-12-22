@@ -102,7 +102,7 @@ pub fn bits(ts: ty.Types, pool: ?*const Pool, k: g.Constant) !u128 {
 
 pub fn operand(c: *lower.Context, k: g.Constant) !ssa.ValueId {
     if (places.pointer(c.ts, k.ty)) {
-        try places.thin(c.ts, k.ty);
+        try places.thinWith(c.ts, k.ty, c.records);
         const d = try data(c.pool, k);
         const addr = if (d.writable) try c.b.globalAddr(d.offset) else try c.b.strPtr(d.offset, d.len);
         return c.b.reinterpret(addr, .u64);
