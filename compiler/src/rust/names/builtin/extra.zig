@@ -62,7 +62,7 @@ pub fn helper(c: *Crate, scope: Def, p: Place, at: Place) !bool {
             const res = collect.markedPath(c, scope, site, path.items, global) orelse continue;
             if (res.unresolved != 0 or res.res != .def) continue;
             const d = res.res.def;
-            const key = c.home(d).metadata.items[d.index].builtin orelse continue;
+            const key = c.home(d).metadata.items(.rest)[d.index].builtin orelse continue;
             if (eq(c.text(if (key == .empty) c.row(d).name else key), "CoerceShared")) return true;
         }
     }

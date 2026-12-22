@@ -329,7 +329,7 @@ fn eager(c: *Crate, scope: ids.Def, d: ids.Def, v: tt.View, first: u32, begin: u
         }
     }
     if (depth >= (c.builtins.attributes.recursion_limit orelse 128)) return error.EagerRecursionLimit;
-    const key = c.home(d).metadata.items[d.index].builtin orelse {
+    const key = c.home(d).metadata.items(.rest)[d.index].builtin orelse {
         const out = try @import("../collect.zig").declarative(c, d, v, begin, stop);
         const expanded = try tt.index(c.a, c.symbols, out, v.buffer);
         return part(c, scope, expanded, 0, @intCast(out.tags.len - 1), depth + 1, scalar);

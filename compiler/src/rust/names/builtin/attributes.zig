@@ -56,7 +56,7 @@ fn named(c: *Crate, scope: ids.Def, at: Place) !?Partial {
 }
 fn builtin(c: *const Crate, at: Place, res: Partial) ?Resolved {
     const d = res.res.def;
-    const key = c.home(d).metadata.items[d.index].builtin orelse return null;
+    const key = c.home(d).metadata.items(.rest)[d.index].builtin orelse return null;
     const name = c.text(if (key == .empty) c.row(d).name else key);
     const kind = std.meta.stringToEnum(Key, name) orelse return null;
     return .{ .kind = kind, .path = .{ .buffer = at.buffer, .node = c.ast(at.buffer).as(.attr, at.node).path }, .result = res };

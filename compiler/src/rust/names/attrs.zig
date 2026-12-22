@@ -19,6 +19,28 @@ const Attr = @FieldType(tree.Node, "attr");
 
 pub const Transparency = enum { transparent, semiopaque, @"opaque" };
 
+/// `#[stable]` ends what an unstable parent hands down.
+pub const Stability = union(enum) { inherited, stable, unstable: ids.Symbol };
+
+/// What the attributes of a definition say. Most say at most the first two of `Held`.
+pub const Held = struct {
+    places: []const Place,
+    stability: Stability,
+    /// Without its `places` and `stability`, so that nearly all definitions share one.
+    rest: *Attrs,
+
+    pub const plain: Attrs = .{};
+
+    pub fn of(a: A, m: Attrs) !Held {
+        var rest = m;
+        rest.places = &.{};
+        rest.stability = .inherited;
+        const held: *Attrs = if (std.meta.eql(rest, plain)) @constCast(&plain) else try a.create(Attrs);
+        if (held != &plain) held.* = rest;
+        return .{ .places = m.places, .stability = m.stability, .rest = held };
+    }
+};
+
 pub const Attrs = struct {
     transparency: ?Transparency = null,
     places: []const Place = &.{},
@@ -39,8 +61,7 @@ pub const Attrs = struct {
     macro_export: bool = false,
     /// The crate's `#![feature(..)]`.
     features: std.ArrayList(ids.Symbol) = .empty,
-    /// `#[stable]` ends what an unstable parent hands down.
-    stability: union(enum) { inherited, stable, unstable: ids.Symbol } = .inherited,
+    stability: Stability = .inherited,
     local_inner_macros: bool = false,
     builtin: ?ids.Symbol = null,
     /// The function is a procedural macro.
@@ -589,7 +610,7 @@ test "rust.names forwarded meta and literal fragments in conditional attributes"
         try t.expectEqualStrings(expected, c.text(entry.name));
     }
     var names: usize = 0;
-    for (c.rows.items(.name), c.metadata.items) |name, m| {
+    for (c.rows.items(.name), c.metadata.items(.rest)) |name, m| {
         const given: ?Str = if (eq(c.text(name), "fourth")) "made_out" else if (eq(c.text(name), "fifth")) "given" else null;
         try t.expectEqual(given == null, m.export_name == null);
         if (given) |x| try t.expectEqualStrings(x, c.text(m.export_name.?));
@@ -606,12 +627,12 @@ test "rust.names forwarded meta and literal fragments in conditional attributes"
 // Macro imports need the completed item scope. Literal attributes remain
 // available during collection, including for builtins used by item macros.
 pub fn finish(c: *Crate, d: ids.Def) !void {
-    const m = c.metadata.items[d.index];
+    const m = c.metadata.items(.rest)[d.index];
     if (!m.deferred) return;
     m.deferred = false;
     var linked = false;
     var exported = false;
-    for (m.places) |at| {
+    for (c.metadata.items(.places)[d.index]) |at| {
         const t = c.ast(at.buffer);
         if (t.tag(at.node) != .attr) continue;
         const attr = t.as(.attr, at.node);

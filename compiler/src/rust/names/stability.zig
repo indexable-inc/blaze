@@ -92,7 +92,7 @@ pub fn allowed(c: *const Crate, at: defs.Place, token: tree.Token, feature: ids.
     };
     const r = c.path(.{ .buffer = call.buffer, .node = path }) orelse return false;
     if (r.res != .def) return false;
-    return c.home(r.res.def).metadata.items[r.res.def.index].builtin != null and allows(c, r.res.def, feature);
+    return c.home(r.res.def).metadata.items(.rest)[r.res.def.index].builtin != null and allows(c, r.res.def, feature);
 }
 
 /// Whether an expansion holds this token because the call's arguments do.

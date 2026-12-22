@@ -115,7 +115,7 @@ pub const Crate = struct {
     buffers: List(Asleep(*defs.Source)) = .empty,
     rows: std.MultiArrayList(defs.Row) = .empty,
     /// Most definitions share `plain`.
-    metadata: List(*attrs_mod.Attrs) = .empty,
+    metadata: std.MultiArrayList(attrs_mod.Held) = .empty,
     langs: List(Item) = .empty,
     diagnostics: List(Item) = .empty,
     issues: List(defs.Fault) = .empty,
@@ -143,7 +143,6 @@ pub const Crate = struct {
     /// Valid only while the crate is being built.
     macros: proc_mod.State = .{},
 
-    const plain: attrs_mod.Attrs = .{};
     pub const Snapshot = struct { end: usize = 0, parent: ?usize = null };
     const Frame = struct { start: usize, caller: Snapshot };
     pub const Arm = struct { def: Def, at: u32 };
@@ -259,20 +258,20 @@ pub const Crate = struct {
         return h.edges[r.start..][0..r.len];
     }
     pub fn attrs(c: *const Crate, d: Def) []const Place {
-        return c.home(d).metadata.items[d.index].places;
+        return c.home(d).metadata.items(.places)[d.index];
     }
     pub fn gated(c: *const Crate, item: Def) bool {
         return c.needs(item) != null;
     }
     pub fn enables(c: *const Crate, feature: Symbol) bool {
-        return std.mem.findScalar(Symbol, c.metadata.items[0].features.items, feature) != null;
+        return std.mem.findScalar(Symbol, c.metadata.items(.rest)[0].features.items, feature) != null;
     }
     /// The feature that this crate must enable to use the item, and has not.
     pub fn needs(c: *const Crate, item: Def) ?Symbol {
         if (item.owner() == c.options.id) return null;
         const h = c.home(item);
         var d = item;
-        while (d != Def.none) : (d = h.row(d).parent) switch (h.metadata.items[d.index].stability) {
+        while (d != Def.none) : (d = h.row(d).parent) switch (h.metadata.items(.stability)[d.index]) {
             .inherited => {},
             .stable => return null,
             .unstable => |feature| return if (c.enables(feature)) null else feature,
@@ -525,9 +524,7 @@ pub const Crate = struct {
         const d = try Def.init(c.options.id, @intCast(c.rows.len));
         try c.rows.append(c.work, r);
         try c.sites.append(c.work, c.current);
-        const own: *attrs_mod.Attrs = if (std.meta.eql(m, plain)) @constCast(&plain) else try c.a.create(attrs_mod.Attrs);
-        if (own != &plain) own.* = m;
-        try c.metadata.append(c.work, own);
+        try c.metadata.append(c.work, try .of(c.a, m));
         if (m.lang) |s| try c.langs.append(c.a, .{ .name = s, .def = d });
         if (m.diagnostic) |s| try c.diagnostics.append(c.a, .{ .name = s, .def = d });
         try c.owners.put(c.a, r.place, c.ast(r.place.buffer).rows.len, d);
@@ -586,7 +583,7 @@ pub const Crate = struct {
     fn settle(c: *Crate) !void {
         try c.table.settle(c.a);
         c.rows = try exact(defs.Row, c.a, c.rows, 0);
-        c.metadata = .fromOwnedSlice(try c.a.dupe(*attrs_mod.Attrs, c.metadata.items));
+        c.metadata = try exact(attrs_mod.Held, c.a, c.metadata, 0);
         c.buffers = .fromOwnedSlice(try c.a.dupe(Asleep(*defs.Source), c.buffers.items));
         c.outputs = try c.outputs.clone(c.a);
         c.params = try c.params.clone(c.a);
@@ -687,7 +684,7 @@ pub fn build(a: A, o: Options) !Crate {
     _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, m orelse .{});
     if (m) |flags| {
         if (!flags.no_core and !flags.no_implicit_prelude) for (o.libraries) |lib| {
-            const meta = lib.metadata.items[0];
+            const meta = lib.metadata.items(.rest)[0];
             if (flags.no_std and !meta.no_core) continue;
             // Only an explicit prelude import designates a provider.
             const prelude_def = lib.table.prelude orelse continue;

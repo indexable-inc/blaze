@@ -483,7 +483,7 @@ const Walk = struct {
             var request: @import("imports.zig").Use = .{ .scope = scope, .root = root, .path = path, .global = absolute, .glob = u.kind == .glob, .alias = if (u.rename.unwrap()) |tok| try c.hygienic(scope, p, tok) else try w.imported(scope, p, u), .vis = vis, .place = p, .token = t.token(p.node) };
             if (!absolute and !request.glob and path.len == 1) {
                 if (w.lookup(path[0])) |d| {
-                    request.textual = .{ .def = d, .vis = if (c.metadata.items[d.index].macro_export) .public else .{ .restricted = c.table.root } };
+                    request.textual = .{ .def = d, .vis = if (c.metadata.items(.rest)[d.index].macro_export) .public else .{ .restricted = c.table.root } };
                 }
             }
             try c.table.add(request);
