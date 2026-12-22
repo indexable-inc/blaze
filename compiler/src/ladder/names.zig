@@ -182,6 +182,7 @@ const Lane = struct {
         const root = try session_mod.libraryUnit(units, pkg.root);
         r.graph_ns = @max(1, now() - start_graph);
         var plan = try Session.Plan.init(a, units, root);
+        plan.scoring = true;
         var frontend = try Session.init(a, l.libraries);
         frontend.base = l.base;
         const previous = current;
@@ -331,6 +332,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         defer current = previous;
         current = .{ .io = io, .base = dir };
         var plan = try Session.sysroot(a, io, dir, Reader.read);
+        plan.scoring = true;
         const graph_ns = now() - started;
         var front: Session = .{ .a = a, .symbols = shared, .libraries = &.{} };
         var requested: std.StringHashMapUnmanaged(void) = .empty;
@@ -491,7 +493,7 @@ test "rust.session directory and explicit workspace select the same dependency c
     const a = arena.allocator();
     for ([_]S{ "vendor", "sysroot/src", "leaf/src", "extra/src" }) |dir| try tmp.dir.createDirPath(t.io, dir);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers=['sysroot','leaf','extra']\n" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.lock", .data = "version = 4\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.lock", .data = "version = 4\n[[package]]\nname = \"extra\"\nversion = \"1.0.0\"\n[[package]]\nname = \"leaf\"\nversion = \"1.0.0\"\n[[package]]\nname = \"sysroot\"\nversion = \"1.0.0\"\ndependencies = [\"leaf\"]\n" });
     inline for (.{ "sysroot", "leaf", "extra" }, 0..) |dir, i| {
         const extra = if (i == 0) "[dependencies]\nleaf={path='../leaf'}\n" else "";
         try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/Cargo.toml", .data = "[package]\nname='" ++ dir ++ "'\nversion='1.0.0'\nedition='2021'\n" ++ extra });

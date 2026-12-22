@@ -6,6 +6,13 @@ const A = std.mem.Allocator;
 const Str = []const u8;
 pub const Read = *const fn (A, Str) anyerror!Str;
 
+/// Source paths use `/` on every system, so names, records and file!() do not depend on the host.
+/// Windows opens them as they are.
+pub fn join(a: A, dir: Str, rel: Str) !Str {
+    if (dir.len == 0 or fs.isAbsolute(rel)) return a.dupe(u8, rel);
+    return std.mem.concat(a, u8, &.{ dir, if (fs.isSep(dir[dir.len - 1])) "" else "/", rel });
+}
+
 pub const Child = struct {
     dir: Dir,
     file: ?Str = null,
@@ -31,16 +38,16 @@ pub const Dir = struct {
     pub fn child(self: Dir, a: A, name: Str, path: ?Str, inline_: bool, read: Read) !Child {
         if (path) |p| {
             if (std.mem.findScalar(u8, p, 0) != null) return error.InvalidModulePath;
-            const target = if (fs.isAbsolute(p)) p else try fs.join(a, &.{ self.explicit, p });
+            const target = try join(a, self.explicit, p);
             if (inline_) return .{ .dir = both(target) };
             return .{ .dir = root(target), .file = target, .source = try read(a, target) };
         }
 
-        const stem = try fs.join(a, &.{ self.implicit, name });
+        const stem = try join(a, self.implicit, name);
         if (inline_) return .{ .dir = both(stem) };
 
         const plain = try std.mem.concat(a, u8, &.{ stem, ".rs" });
-        const nested = try fs.join(a, &.{ stem, "mod.rs" });
+        const nested = try join(a, stem, "mod.rs");
         const one = try candidate(a, read, plain);
         const two = try candidate(a, read, nested);
         if (one) |src| {
@@ -69,17 +76,16 @@ test "rust.names modules distinguish file, inline, path and default directories"
     const a = arena.allocator();
     const read = struct {
         fn open(_: A, path: Str) !Str {
-            const s = fs.sep_str;
-            if (std.mem.eql(u8, path, "locked" ++ s ++ "mod.rs")) return error.AccessDenied;
+            if (std.mem.eql(u8, path, "locked/mod.rs")) return error.AccessDenied;
             for ([_]Str{
                 "plain.rs",
-                "plain" ++ s ++ "nested" ++ s ++ "mod.rs",
-                "plain" ++ s ++ "nested" ++ s ++ "leaf.rs",
-                "plain" ++ s ++ "block" ++ s ++ "other.rs",
-                "alt" ++ s ++ "chosen.rs",
-                "alt" ++ s ++ "leaf.rs",
+                "plain/nested/mod.rs",
+                "plain/nested/leaf.rs",
+                "plain/block/other.rs",
+                "alt/chosen.rs",
+                "alt/leaf.rs",
                 "both.rs",
-                "both" ++ s ++ "mod.rs",
+                "both/mod.rs",
                 "locked.rs",
             }) |file| {
                 if (std.mem.eql(u8, path, file)) return file;
@@ -93,7 +99,7 @@ test "rust.names modules distinguish file, inline, path and default directories"
     const nested = try plain.dir.child(a, "nested", null, false, read);
     const block = try plain.dir.child(a, "block", null, true, read);
     try t.expect(block.file == null and block.source == null);
-    const chosen = try plain.dir.child(a, "alias", "alt" ++ fs.sep_str ++ "chosen.rs", false, read);
+    const chosen = try plain.dir.child(a, "alias", "alt/chosen.rs", false, read);
     const alt = try root.child(a, "outer", "alt", true, read);
     const Case = struct { dir: Dir, path: ?Str = null, want: Str };
     for ([_]Case{
@@ -103,10 +109,8 @@ test "rust.names modules distinguish file, inline, path and default directories"
         .{ .dir = alt.dir, .want = "alt/leaf.rs" },
     }) |case| {
         const leaf = try case.dir.child(a, "leaf", case.path, false, read);
-        const want = try a.dupe(u8, case.want);
-        std.mem.replaceScalar(u8, want, '/', fs.sep);
-        try t.expectEqualStrings(want, leaf.file.?);
-        try t.expectEqualStrings(want, leaf.source.?);
+        try t.expectEqualStrings(case.want, leaf.file.?);
+        try t.expectEqualStrings(case.want, leaf.source.?);
     }
 
     try t.expectError(error.FileNotFound, root.child(a, "plain", "missing.rs", false, read));
