@@ -140,8 +140,9 @@ fn closure(a: A, units: []const Unit, index: usize) ![]const bool {
 
 /// Until the native back end compiles std programs, the installed older
 /// compiler links a script from a package written here. That package has no
-/// build script and no macro crate anywhere, so compiling it runs no code of
-/// the package. A script that needs one is refused by name.
+/// macro crate, and its only build scripts are written here too: each prints
+/// what the confined run of a library's own script gave. So compiling it runs
+/// no code of a package. A script that needs more is refused by name.
 pub const Builder = struct {
     store: Store,
     blaze: S,
@@ -207,11 +208,11 @@ pub const Builder = struct {
     }
 
     /// Writes the package that `compile` reads. Later calls need no unit graph.
-    pub fn prepare(self: *Builder, a: A, units: []const Unit, index: usize, id: Digest) !void {
+    pub fn prepare(self: *Builder, a: A, units: []const Unit, index: usize, id: Digest, outputs: []const ?host.Output) !void {
         const work = try self.store.scratch(a, id);
         try Dir.cwd().deleteTree(self.store.io, work);
         errdefer Dir.cwd().deleteTree(self.store.io, work) catch |err| std.debug.print("{s}: {t}\n", .{ work, err });
-        try self.materialize(a, units, index, work);
+        try self.materialize(a, units, index, work, outputs);
     }
 
     /// Compiles one prepared package. The answer is null, or why the script does
@@ -250,7 +251,7 @@ pub const Builder = struct {
         try Dir.cwd().deleteTree(self.store.io, out_dir);
     }
 
-    fn materialize(self: *Builder, a: A, units: []const Unit, index: usize, work: S) !void {
+    fn materialize(self: *Builder, a: A, units: []const Unit, index: usize, work: S, outputs: []const ?host.Output) !void {
         const io = self.store.io;
         const used = try closure(a, units, index);
         var identity: Identity = .{};
@@ -258,7 +259,6 @@ pub const Builder = struct {
             if (!u) continue;
             const unit = units[i];
             if (unit.target.kind == .proc_macro) return error.BuildScriptUsesMacroCrate;
-            if (unit.build_script != null) return error.BuildScriptDependencyHasScript;
             const dir = if (i == index) try join(a, &.{ work, "script" }) else try std.fmt.allocPrint(a, "{s}/unit{d}", .{ work, i });
             try copy(a, io, unit.package.dir, try join(a, &.{ dir, "package" }));
             for (try host.modules.siblings(a, io, unit)) |from| {
@@ -277,12 +277,49 @@ pub const Builder = struct {
                 if (!std.mem.startsWith(u8, rest, "NAME\"") and !std.mem.startsWith(u8, rest, "VERSION")) return error.UnsupportedScriptVariable;
             }
             if (i == index) identity = .of(text, unit);
+            if (unit.build_script) |script| {
+                self.diagnostic = unit.package.name;
+                const output = outputs[script] orelse return error.MissingBuildScriptOutput;
+                try Dir.cwd().writeFile(io, .{ .sub_path = try join(a, &.{ dir, "outputs.rs" }), .data = try repeat(a, io, output) });
+            }
             try Dir.cwd().writeFile(io, .{ .sub_path = try join(a, &.{ dir, "Cargo.toml" }), .data = try manifest(a, units, i, null) });
         }
         // The program itself is the root package, whose sources sit beside its manifest.
         try Dir.cwd().writeFile(io, .{ .sub_path = try join(a, &.{ work, "Cargo.toml" }), .data = try manifest(a, units, index, identity) });
     }
 };
+
+/// A build script that prints the flags and variables of `output` again. The
+/// written package has another OUT_DIR and links nothing, so files and linker
+/// directives are refused.
+fn repeat(a: A, io: std.Io, output: host.Output) !S {
+    var dir = try Dir.cwd().openDir(io, output.out_dir, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    if (try it.next(io) != null) return error.BuildScriptDependencyWroteFiles;
+    var out = std.Io.Writer.Allocating.init(a);
+    const w = &out.writer;
+    try w.writeAll("fn main() {\n");
+    for (output.ordered) |item| {
+        const line = switch (item) {
+            .cfg => |flag| try std.mem.concat(a, u8, &.{ "cargo:rustc-cfg=", flag }),
+            .env => |v| try std.mem.concat(a, u8, &.{ "cargo:rustc-env=", v.name, "=", v.value }),
+            .err => return error.BuildScriptDiagnostic,
+            .link_arg, .link_lib, .link_search => return error.BuildScriptDependencyLinks,
+            .metadata, .rerun_path, .rerun_env, .warning, .check_cfg => continue,
+        };
+        if (!std.unicode.utf8ValidateSlice(line)) return error.InvalidUtf8;
+        try w.writeAll("    println!(\"{}\", \"");
+        for (line) |c| switch (c) {
+            '"', '\\' => try w.print("\\{c}", .{c}),
+            0...0x1f, 0x7f => try w.print("\\x{x:0>2}", .{c}),
+            else => try w.writeByte(c),
+        };
+        try w.writeAll("\");\n");
+    }
+    try w.writeAll("}\n");
+    return out.written();
+}
 
 /// What the source of a script can observe of its package at compile time. The
 /// compiler keeps what it proved about the library per identity of the program,
@@ -335,7 +372,7 @@ fn manifest(a: A, units: []const Unit, index: usize, program: ?Identity) !S {
     for ([_]S{ unit.package.name, unit.package.version, file, unit.crate_name }) |v| {
         if (std.mem.findAny(u8, v, "\"\\\r\n") != null) return error.InvalidScriptPackage;
     }
-    try w.print("[package]\nname = \"{s}\"\nversion = \"{s}\"\nedition = \"{s}\"\nbuild = false\nautobins = false\nautoexamples = false\nautotests = false\nautobenches = false\n", .{ if (named) unit.package.name else "build-script", if (named) unit.package.version else "0.0.0", unit.edition.name() });
+    try w.print("[package]\nname = \"{s}\"\nversion = \"{s}\"\nedition = \"{s}\"\nbuild = {s}\nautobins = false\nautoexamples = false\nautotests = false\nautobenches = false\n", .{ if (named) unit.package.name else "build-script", if (named) unit.package.version else "0.0.0", unit.edition.name(), if (unit.build_script != null) "\"outputs.rs\"" else "false" });
     if (root) {
         try w.print("[workspace]\n[[bin]]\nname = \"{s}\"\npath = \"script/package/{s}\"\n", .{ unit.crate_name, file });
     } else try w.print("[lib]\nname = \"{s}\"\npath = \"package/{s}\"\n", .{ unit.crate_name, file });
@@ -414,7 +451,7 @@ test "rust.host image packages name every library and refuse macro crates" {
     const store = Store{ .io = t.io, .home = base, .compiler = @splat(1), .tools = "0" };
     var builder = Builder{ .store = store, .blaze = "" };
     const work = try join(a, &.{ base, "work" });
-    try builder.materialize(a, &units, 1, work);
+    try builder.materialize(a, &units, 1, work, &.{ null, null });
     const root = try tmp.dir.readFileAlloc(t.io, "work/Cargo.toml", a, .limited(4096));
     for ([_]S{ "path = \"script/package/entry.rs\"", "name = \"app\"\nversion = \"2.0.0\"", "[dependencies.helper]\npackage = \"a-tool\"\npath = \"unit0\"", "features = [\"default\", \"x\", ]", "default = [\"x\", ]", "build = false" }) |part| {
         try t.expect(std.mem.find(u8, root, part) != null);
@@ -432,7 +469,7 @@ test "rust.host image packages name every library and refuse macro crates" {
     }
     try t.expect(!std.mem.eql(u8, &ids[0], &ids[1]));
     try t.expectEqualStrings("shared", std.fs.path.basename((try store.image(a, &units, 1, @splat(2))).reads[0]));
-    try builder.materialize(a, &units, 1, work);
+    try builder.materialize(a, &units, 1, work, &.{ null, null });
     try tmp.dir.access(t.io, "work/script/shared/configure.rs", .{});
     try t.expect(std.mem.find(u8, try tmp.dir.readFileAlloc(t.io, "work/script/package/entry.rs", a, .limited(4096)), "mod configure;\nfn part() {}\nfn main") != null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/entry.rs", .data = "" });
@@ -448,16 +485,35 @@ test "rust.host image packages name every library and refuse macro crates" {
         .{ "mod other; fn main() {}", true, true },
     }) |case| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/entry.rs", .data = case[0] });
-        try builder.materialize(a, &units, 1, work);
+        try builder.materialize(a, &units, 1, work, &.{ null, null });
         const text = try tmp.dir.readFileAlloc(t.io, "work/Cargo.toml", a, .limited(4096));
         try t.expectEqual(case[1], std.mem.find(u8, text, "name = \"app\"") != null);
         try t.expectEqual(case[2], std.mem.find(u8, text, "\"x\" = []") != null);
     }
     units[1].dependencies = script.dependencies;
+    // A library whose own script ran gets a script that repeats what it printed.
+    units[0].build_script = 2;
+    try tmp.dir.createDirPath(t.io, "ran");
+    const empty = try join(a, &.{ base, "ran" });
+    for ([_]struct { []const host.directives.Directive, S, anyerror!S }{
+        .{ &.{ .{ .cfg = "k=\"v\"" }, .{ .warning = "w" }, .{ .env = .{ .name = "V", .value = "a\\b" } } }, empty, "fn main() {\n    println!(\"{}\", \"cargo:rustc-cfg=k=\\\"v\\\"\");\n    println!(\"{}\", \"cargo:rustc-env=V=a\\\\b\");\n}\n" },
+        .{ &.{.{ .link_lib = "z" }}, empty, error.BuildScriptDependencyLinks },
+        .{ &.{}, base, error.BuildScriptDependencyWroteFiles },
+    }) |case| {
+        const outputs = [_]?host.Output{ null, null, .{ .digest = @splat(0), .out_dir = case[1], .ordered = case[0], .stderr = "", .stdout = "" } };
+        const made_now = builder.materialize(a, &units, 1, work, &outputs);
+        if (case[2]) |text| {
+            try made_now;
+            try t.expectEqualStrings(text, try tmp.dir.readFileAlloc(t.io, "work/unit0/outputs.rs", a, .limited(4096)));
+            try t.expect(std.mem.find(u8, try tmp.dir.readFileAlloc(t.io, "work/unit0/Cargo.toml", a, .limited(4096)), "build = \"outputs.rs\"") != null);
+        } else |err| try t.expectError(err, made_now);
+    }
+    try t.expectError(error.MissingBuildScriptOutput, builder.materialize(a, &units, 1, work, &.{ null, null, null }));
+    units[0].build_script = null;
     units[0].target.kind = .proc_macro;
-    try t.expectError(error.BuildScriptUsesMacroCrate, builder.materialize(a, &units, 1, work));
+    try t.expectError(error.BuildScriptUsesMacroCrate, builder.materialize(a, &units, 1, work, &.{ null, null }));
     units[0] = tool;
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/entry.rs", .data = "env!(\"CARGO_PKG_AUTHORS\")" });
-    try t.expectError(error.UnsupportedScriptVariable, builder.materialize(a, &units, 1, work));
+    try t.expectError(error.UnsupportedScriptVariable, builder.materialize(a, &units, 1, work, &.{ null, null }));
     try t.expect(try Store.open(a, t.io, base) == null);
 }
