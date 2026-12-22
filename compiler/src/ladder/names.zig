@@ -1,5 +1,6 @@
 //! zig build ladder -- --rung=names <package|directory of packages>...
 //! Pass the directory containing top5000.tsv to plan each root offline in download order.
+//! For a ranked subset, copy the first rows of top5000.tsv and symlink src and index.
 //! --names-root=<dir> permits sibling modules confined to a shared source tree.
 //! Append the corpus after library packages to share their declared preludes.
 //! With that flag, path dependencies between the supplied packages are built
@@ -165,7 +166,7 @@ const Result = struct {
         for (c.faults()) |fault| {
             const code = @tagName(fault.code);
             switch (fault.code) {
-                .unresolved_path, .unresolved_import, .gap, .syntax, .invalid_attribute, .no_rule_matched, .unresolved_macro => {
+                .compile_error, .unresolved_path, .unresolved_import, .gap, .syntax, .invalid_attribute, .no_rule_matched, .unresolved_macro => {
                     var buffer: [256]u8 = undefined;
                     const label = try std.fmt.bufPrint(&buffer, "{s}: {s}", .{ code, fault.text[0..@min(200, fault.text.len)] });
                     for (label) |*ch| if (ch.* < 32 or ch.* == 127) {
@@ -338,7 +339,7 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
         const tsv = try path.join(a, &.{ dir, "top5000.tsv" });
         if (try hasFile(io, tsv)) {
             corpus = dir;
-            const src = try path.join(a, &.{ dir, "src" });
+            const src = try Io.Dir.cwd().realPathFileAlloc(io, try path.join(a, &.{ dir, "src" }), a);
             const rows = try Io.Dir.cwd().readFileAlloc(io, tsv, a, .limited(16 << 20));
             var lines = std.mem.tokenizeAny(u8, rows, "\r\n");
             while (lines.next()) |line| {

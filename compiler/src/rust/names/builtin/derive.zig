@@ -1,0 +1,373 @@
+const std = @import("std");
+const ids = @import("../../ids.zig");
+const tree = @import("../../syntax/tree.zig");
+const tt = @import("../tt.zig");
+const Tokens = @import("../../syntax/tokens.zig").Tokens;
+const Crate = @import("../crate.zig").Crate;
+const Place = @import("../defs.zig").Place;
+const generics = @import("generics.zig");
+const construct = @import("construct.zig");
+const lang = @import("input.zig").lang;
+const Str = []const u8;
+const Bytes = std.ArrayList(u8);
+const Def = ids.Def;
+const Key = enum { Clone, Copy, PartialEq, Default, Eq, Debug, Hash, Ord, PartialOrd, CoercePointee, ConstParamTy, From, Reborrow, CoerceShared };
+
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+pub fn deferred(name: Str) bool {
+    return eq(name, "derive") or eq(name, "derive_const");
+}
+
+pub fn attributes(c: *Crate, walk: anytype) !void {
+    // Generated impls cannot add derives to the original list.
+    const first = c.builtins.checked;
+    c.builtins.checked = c.rows.len;
+    for (first..c.rows.len) |index| {
+        const d = try Def.init(c.options.id, @intCast(index));
+        const row = c.row(d);
+        if (row.kind == .constructor) continue;
+        for (c.attrs(d)) |at| {
+            const t = c.ast(at.buffer);
+            if (t.tag(at.node) != .attr or c.proc(at) != null) continue;
+            const attr = t.as(.attr, at.node);
+            const path = t.as(.path, attr.path);
+            if (path.segments.len != 1 or path.global == .yes) continue;
+            const name = c.view(at.buffer).word(@backingInt(t.token(t.list(path.segments)[0])));
+            if (!deferred(name)) continue;
+            try list(c, walk, d, at, attr.args, eq(name, "derive_const"));
+        }
+    }
+}
+
+fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const: bool) !void {
+    const v = c.view(at.buffer);
+    const tags = v.tokens.tags;
+    var i = @backingInt(args.start);
+    const end = @backingInt(args.end);
+    if (i >= end or end - i < 2 or tags[i] != .l_paren or v.mate[i] != end - 1) return c.fault(at, .invalid_attribute, "derive");
+    i += 1;
+    const scope = c.scope(d);
+    var segments: std.ArrayList(ids.Symbol) = .empty;
+    while (i < end - 1) {
+        segments.clearRetainingCapacity();
+        const global = tags[i] == .colon_colon;
+        if (global) i += 1;
+        while (true) {
+            if (i >= end - 1 or !tt.ident(tags[i])) return c.fault(at, .invalid_attribute, "derive path");
+            try segments.append(c.a, try c.intern(v.word(i)));
+            i += 1;
+            if (i >= end - 1 or tags[i] != .colon_colon) break;
+            i += 1;
+        }
+        const tok = i - 1;
+        if (i < end - 1 and tags[i] != .comma) return c.fault(at, .invalid_attribute, "derive separator");
+        i += 1;
+        const r = c.table.resolve(scope, .macros, segments.items, global);
+        if (r == null or r.?.res != .def or r.?.unresolved != 0) {
+            try c.fault(at, .gap, v.word(tok));
+            continue;
+        }
+        const m = r.?.res.def;
+        const h = c.home(m);
+        const key = h.metadata.items[m.index].builtin orelse {
+            try c.fault(at, .gap, v.word(tok));
+            continue;
+        };
+        const name = c.text(if (key == .empty) c.row(m).name else key);
+        const result = derive(c, h, d, name, v.origin(tok), is_const) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ name, @errorName(err) }));
+            continue;
+        };
+        try walk.derived(scope, at, result);
+    }
+}
+
+fn diagnostic(h: *const Crate, name: Str) ?Def {
+    for (h.diagnosticItems()) |item| if (eq(h.text(item.name), name) and h.row(item.def).kind == .trait) return item.def;
+    return null;
+}
+fn required(h: *const Crate, d: Def) !Def {
+    const p = h.row(d).place;
+    const t = h.ast(p.buffer);
+    const tr = t.as(.item_trait, p.node);
+    for (t.list(tr.items)) |n| {
+        if (t.tag(n) != .item_fn) continue;
+        const f = t.as(.item_fn, n);
+        if (f.body == .none) return h.owners.get(.{ .buffer = p.buffer, .node = n }) orelse error.MissingDeriveMethod;
+    }
+    return error.MissingDeriveMethod;
+}
+fn packedRepr(c: *const Crate, d: Def) bool {
+    for (c.attrs(d)) |at| {
+        const t = c.ast(at.buffer);
+        if (t.tag(at.node) != .attr) continue;
+        const a = t.as(.attr, at.node);
+        const v = c.view(at.buffer);
+        if (!eq(v.word(@backingInt(t.token(a.path))), "repr")) continue;
+        var i = @backingInt(a.args.start);
+        while (i < @backingInt(a.args.end)) : (i += 1) if (eq(v.word(i), "packed")) return true;
+    }
+    return false;
+}
+
+fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, is_const: bool) !Tokens {
+    const key = std.meta.stringToEnum(Key, name) orelse return error.UnsupportedDerive;
+    const p = c.row(d).place;
+    const t = c.ast(p.buffer);
+    const g = switch (t.get(p.node)) {
+        inline .item_struct, .item_enum, .item_union => |x| x.generics,
+        else => return error.InvalidDeriveTarget,
+    };
+    if (key == .CoercePointee) {
+        if (is_const) return error.ConstPointee;
+        return generics.pointee(c, h, d, p, g, origin);
+    }
+    const trait = (if (key == .ConstParamTy) lang(c, h, "const_param_ty") else diagnostic(h, name)) orelse return error.MissingDeriveTrait;
+    const equality = if (key == .ConstParamTy) diagnostic(h, "Eq") orelse return error.MissingEquality else Def.none;
+    const union_clone = t.tag(p.node) == .item_union and key == .Clone;
+    const is_packed = union_clone or (packedRepr(c, d) and key != .Default and key != .Copy);
+    const copy = if (is_packed) lang(c, h, "copy") orelse return error.MissingPackedCopy else Def.none;
+    const marker = if (key == .PartialEq) lang(c, h, "structural_peq") orelse return error.MissingStructuralMarker else Def.none;
+    var out: Bytes = .empty;
+    const a = c.a;
+    const ty = c.text(c.row(d).name);
+    for (0..@as(usize, if (marker == Def.none) 1 else 2)) |i| {
+        const structural = marker != Def.none and i == 0;
+        const constant = is_const and !structural;
+        try out.appendSlice(a, if (constant) "#[automatically_derived] const impl" else "#[automatically_derived] impl");
+        try generics.write(c, p, g, &out, if (key == .ConstParamTy) "__Equality+__Trait" else if (constant) "[const] __Trait" else "__Trait", if (!structural and is_packed) "__Packed" else null);
+        try out.appendSlice(a, if (structural) " __Structural for " else " __Trait for ");
+        try out.appendSlice(a, "r#");
+        try out.appendSlice(a, ty);
+        try generics.args(c, p, g, &out);
+        try generics.predicates(c, p, g, &out);
+        if (structural) try out.appendSlice(a, "{}");
+    }
+    try out.appendSlice(a, " {");
+    var helpers: Helpers = .{};
+    var method = Def.none;
+    var state = Def.none;
+    var ordering = Def.none;
+    var option = Def.none;
+    var disc = Def.none;
+    const multi = t.tag(p.node) == .item_enum and t.as(.item_enum, p.node).variants.len > 1;
+    if (multi and (key == .Hash or key == .Ord or key == .PartialOrd)) disc = try discriminant(c, h);
+    switch (key) {
+        .Copy, .ConstParamTy => {},
+        .Clone, .PartialEq, .Default => {
+            method = try required(h, trait);
+            const fun = c.text(c.row(method).name);
+            try out.print(a, "fn {s}", .{fun});
+            try out.appendSlice(a, switch (key) {
+                .Clone => "(&self)->Self {",
+                .PartialEq => "(&self,other:&Self)->bool {",
+                .Default => "()->Self {",
+                else => unreachable,
+            });
+            try construct.write(c, p, &out, if (key == .Clone) .clone else if (key == .PartialEq) .equal else .default, is_packed, fun);
+            try out.appendSlice(a, "}");
+        },
+        .Eq => {
+            method = for (h.diagnosticItems()) |item| {
+                if (eq(h.text(item.name), "assert_receiver_is_total_eq") and h.row(item.def).parent == trait) break item.def;
+            } else return error.MissingEqualityCheck;
+            const fun = c.text(c.row(method).name);
+            try out.print(a, "fn {s}(&self){{if false{{", .{fun});
+            try construct.write(c, p, &out, .check, is_packed, fun);
+            try out.appendSlice(a, "}}");
+        },
+        .Debug => {
+            method = try required(h, trait);
+            helpers = try formatting(c, h, method);
+            const fun = c.text(c.row(method).name);
+            try out.print(a, "fn {s}(&self,__fmt:&mut __Fmt<'_>)->__Return{{", .{fun});
+            try construct.write(c, p, &out, .debug, is_packed, fun);
+            try out.append(a, '}');
+        },
+        .Hash => {
+            method = try required(h, trait);
+            state = try stateBound(h, method);
+            const fun = c.text(c.row(method).name);
+            try out.print(a, "fn {s}<__H:__State>(&self,__state:&mut __H){{", .{fun});
+            if (multi) try out.print(a, "__Trait::{s}(&__Disc(self),__state);", .{fun});
+            try construct.write(c, p, &out, .hash, is_packed, fun);
+            try out.append(a, '}');
+        },
+        .Ord, .PartialOrd => {
+            method = try required(h, trait);
+            const fun = c.text(c.row(method).name);
+            ordering = lang(c, h, "Ordering") orelse return error.MissingOrdering;
+            if (key == .PartialOrd) option = lang(c, h, "Option") orelse return error.MissingOption;
+            try out.print(a, "fn {s}(&self,other:&Self)->", .{fun});
+            try out.appendSlice(a, if (key == .PartialOrd) "__Option<__Ordering>{" else "__Ordering{");
+            try construct.write(c, p, &out, .order, is_packed, fun);
+            try out.append(a, '}');
+        },
+        .CoercePointee, .From, .Reborrow, .CoerceShared => return error.UnsupportedDerive,
+    }
+    try out.append(a, '}');
+    const v = try tt.lex(a, c.symbols, out.items, origin.edition);
+    const origins = try a.alloc(Tokens.Origin, v.tokens.tags.len);
+    const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+    const es = try c.intern("__Equality");
+    const ts = try c.intern("__Trait");
+    const ps = try c.intern("__Packed");
+    const ms = try c.intern("__Structural");
+    const hs = try c.intern("__State");
+    const os = try c.intern("__Ordering");
+    const qs = try c.intern("__Option");
+    const ds = try c.intern("__Disc");
+    const fs = try c.intern("__Fmt");
+    const rs = try c.intern("__Return");
+    const record = try c.intern("__Record");
+    const tuple = try c.intern("__Tuple");
+    for (v.tokens.text, origins, 0..) |s, *o, i| {
+        o.* = origin;
+        o.joint = v.origin(@intCast(i)).joint;
+        if (s == .empty or v.tokens.tags[i] == .raw_ident) continue;
+        const def = if (s == ts) (if (v.tokens.tags[i + 1] == .colon_colon) method else trait) else if (s == es) equality else if (s == ps) copy else if (s == ms) marker else if (s == hs) state else if (s == os) ordering else if (s == qs) option else if (s == ds) disc else if (s == fs) helpers.receiver else if (s == rs) helpers.result else if (s == record) helpers.record else if (s == tuple) helpers.tuple else continue;
+        if (def == Def.none) return error.DeriveBindingCollision;
+        try c.direct.put(a, .{ .buffer = target, .token = @intCast(i) }, def);
+    }
+    return .{ .tags = v.tokens.tags, .text = v.tokens.text, .origin = origins, .edition = origin.edition };
+}
+
+fn stateBound(h: *const Crate, method: Def) !Def {
+    const p = h.row(method).place;
+    const t = h.ast(p.buffer);
+    const g = t.as(.item_fn, p.node).generics;
+    if (g == .none) return error.HashState;
+    const ps = t.list(t.as(.generics, g).params);
+    if (ps.len != 1 or t.tag(ps[0]) != .param_type) return error.HashState;
+    const bounds = t.list(t.as(.param_type, ps[0]).bounds);
+    if (bounds.len != 1 or t.tag(bounds[0]) != .bound_trait) return error.HashState;
+    const path = t.as(.bound_trait, bounds[0]).path;
+    const q = t.as(.path, path);
+    var buf: [16]ids.Symbol = undefined;
+    if (q.segments.len == 0 or q.segments.len > buf.len) return error.HashState;
+    const seg = h.segments(.{ .buffer = p.buffer, .node = path }, &buf);
+    const r = h.table.resolve(h.scope(method), .types, seg, q.global == .yes) orelse return error.HashState;
+    if (r.unresolved != 0 or r.res != .def) return error.HashState;
+    return r.res.def;
+}
+
+fn discriminant(c: *Crate, h: *const Crate) !Def {
+    if (c.builtins.discriminants.get(h.options.id)) |d| return d;
+    const key = try c.intern("discriminant_value");
+    for (h.rows.items(.name), 0..) |s, i| {
+        if (s != key) continue;
+        const d = try Def.init(h.options.id, @intCast(i));
+        if (h.row(d).kind != .fn_) continue;
+        for (h.attrs(d)) |at| {
+            const t = h.ast(at.buffer);
+            if (t.tag(at.node) != .attr) continue;
+            const path = t.as(.attr, at.node).path;
+            if (!eq(h.view(at.buffer).word(@backingInt(t.token(path))), "rustc_intrinsic")) continue;
+            try c.builtins.discriminants.put(c.a, h.options.id, d);
+            return d;
+        }
+    }
+    return error.MissingDiscriminantIntrinsic;
+}
+
+test "rust.builtin ten field expansion" {
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, _: Str) anyerror!Str {
+            return
+            \\#[rustc_diagnostic_item="Clone"] trait Duplicate {fn dup(&self)->Self;}
+            \\pub struct Record(u8,u8,u8,u8,u8,u8,u8,u8,u8,u8);
+            ;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    var c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
+    const d = (c.lookup(c.table.root, .types, try c.intern("Record")) orelse return error.MissingRecord).def;
+    const origin = c.view(@fromBackingInt(0)).origin(0);
+    const now = @import("../../../accel/platform.zig").now;
+    const fast = @import("builtin").mode == .fast;
+    const n = if (fast) 4096 else 1;
+    const warm = try derive(&c, &c, d, "Clone", origin, false);
+    try t.expectEqual(10, std.mem.countScalar(ids.Symbol, warm.text, try c.intern("dup")) - 1);
+    const start = now();
+    for (0..n) |_| {
+        const tokens = try derive(&c, &c, d, "Clone", origin, false);
+        std.mem.doNotOptimizeAway(tokens);
+    }
+    if (fast) std.debug.print("ten fields: {d} ns per token expansion\n", .{(now() - start) / n});
+}
+
+pub const Helpers = struct { receiver: Def = Def.none, result: Def = Def.none, record: Def = Def.none, tuple: Def = Def.none };
+
+fn typePath(h: *const Crate, owner: Def, p: Place, ty: tree.Index) ?Def {
+    const t = h.ast(p.buffer);
+    if (ty == .none or t.tag(ty) != .ty_path) return null;
+    const n = t.as(.ty_path, ty).path;
+    const q = t.as(.path, n);
+    if (q.segments.len != 1 or q.qself != .none) return null;
+    const sym = h.symbol(p, t.token(t.list(q.segments)[0]));
+    const r = h.table.resolve(h.scope(owner), .types, &.{sym}, q.global == .yes) orelse return null;
+    return if (r.res == .def and r.unresolved == 0) r.res.def else null;
+}
+
+// Only the two slice overloads on the diagnostic formatter accept arbitrary
+// field counts. Check the library's derive helper feature and reject ambiguity.
+fn formatting(c: *Crate, h: *const Crate, method: Def) !Helpers {
+    if (h.builtins.helpers.get(h.options.id)) |x| return x;
+    if (c.builtins.helpers.get(h.options.id)) |x| return x;
+    const p = h.row(method).place;
+    const f = h.ast(p.buffer).as(.item_fn, p.node);
+    var result: Helpers = .{ .result = typePath(h, method, p, f.ret) orelse return error.MissingFormatResult };
+    for (h.diagnosticItems()) |item| if (eq(h.text(item.name), "Formatter")) {
+        result.receiver = item.def;
+        break;
+    };
+    if (result.receiver == Def.none) return error.MissingFormatter;
+    for (h.rows.items(.kind), 0..) |kind, i| {
+        if (kind != .impl) continue;
+        const owner = try Def.init(h.options.id, @intCast(i));
+        const place = h.row(owner).place;
+        const t = h.ast(place.buffer);
+        const impl = t.as(.item_impl, place.node);
+        if (impl.trait != .none or typePath(h, owner, place, impl.self) != result.receiver) continue;
+        for (t.list(impl.items)) |n| {
+            if (t.tag(n) != .item_fn) continue;
+            const fun = t.as(.item_fn, n);
+            if (fun.params.len != 3 and fun.params.len != 4) continue;
+            const params = t.list(fun.params);
+            const last = params[params.len - 1];
+            if (t.tag(last) != .param) continue;
+            const ty = t.as(.param, last).ty;
+            if (ty == .none or t.tag(ty) != .ty_ref) continue;
+            const slice = t.as(.ty_ref, ty).ty;
+            if (t.tag(slice) != .ty_slice) continue;
+            const elem = t.as(.ty_slice, slice).elem;
+            if (t.tag(elem) != .ty_ref or t.tag(t.as(.ty_ref, elem).ty) != .ty_dyn) continue;
+            const def = h.owners.get(.{ .buffer = place.buffer, .node = n }) orelse continue;
+            if (typePath(h, def, place, fun.ret) != result.result) continue;
+            const v = h.view(place.buffer);
+            for (h.attrs(def)) |at| {
+                if (t.tag(at.node) != .attr) continue;
+                const attr = t.as(.attr, at.node);
+                if (!eq(v.word(@backingInt(t.token(attr.path))), "unstable")) continue;
+                const start = @backingInt(attr.args.start);
+                const end = @backingInt(attr.args.end);
+                if (end < start or end - start < 5 or !eq(v.word(start + 1), "feature") or !eq(v.word(start + 3), "\"fmt_helpers_for_derive\"")) continue;
+                const slot = if (params.len == 3) &result.tuple else &result.record;
+                if (slot.* != Def.none) return error.AmbiguousFormatHelper;
+                slot.* = def;
+            }
+        }
+    }
+    if (result.record == Def.none or result.tuple == Def.none) return error.MissingFormatHelpers;
+    try c.builtins.helpers.put(c.a, h.options.id, result);
+    return result;
+}
