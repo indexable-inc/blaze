@@ -115,7 +115,7 @@ pub const Place = struct {
                 else => |T| @compileError("the key of the names cannot hold " ++ @typeName(T)),
             }
         }
-        h.update(dense.one(&try tree(a, io, dir)));
+        h.update(dense.one(&(try unpacked(io, dir) orelse try tree(a, io, dir))));
         var key: heap_image.Key = undefined;
         h.final(&key);
         return .{ .io = io, .home = home, .key = key };
@@ -157,6 +157,23 @@ pub const Place = struct {
         try prune(p.io, dir, ".names", usual_kept);
     }
 };
+
+/// A library that lies below a directory with the digest of its files as its name was unpacked there, and nothing edits
+/// it. Then the directory stands for its files: looking at all of them costs a third of a check. Null for any other.
+fn unpacked(io: Io, dir: S) !?u128 {
+    const digest = std.fs.path.basename(std.fs.path.dirname(dir) orelse return null);
+    if (digest.len != 64) return null;
+    for (digest) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return null;
+    const stat = try Io.Dir.cwd().statFile(io, dir, .{ .follow_symlinks = false });
+    if (stat.kind == .sym_link) return error.LibraryHasLink;
+    var h = std.crypto.hash.Blake3.init(.{});
+    h.update("unpacked");
+    // Another one that is unpacked in its place.
+    for ([_]i128{ stat.inode, stat.mtime.nanoseconds, stat.ctime.nanoseconds }) |n| h.update(dense.one(&n));
+    var out: [16]u8 = undefined;
+    h.final(&out);
+    return @bitCast(out);
+}
 
 /// Every name, size and time below `dir`. A file cannot change and keep its `ctime`.
 fn tree(a: A, io: Io, dir: S) !u128 {
@@ -253,6 +270,16 @@ test "rust.mono the key of the library's names holds every input" {
     try seen.putNoClobber(a, try key(a, one, .{}, ""), {});
     try tmp.dir.writeFile(t.io, .{ .sub_path = "one/more.rs", .data = "" });
     try seen.putNoClobber(a, try key(a, one, .{}, ""), {});
+    // An unpacked one is another when its digest is, or when it is unpacked again.
+    for ("aba") |c| {
+        const digest: [64]u8 = @splat(c);
+        const dir = try std.fs.path.join(a, &.{ &digest, "library" });
+        try tmp.dir.deleteTree(t.io, &digest);
+        try tmp.dir.createDirPath(t.io, dir);
+        const path = try tmp.dir.realPathFileAlloc(t.io, dir, a);
+        try seen.putNoClobber(a, try key(a, path, .{}, ""), {});
+        try t.expect(seen.contains(try key(a, path, .{}, "")));
+    }
 }
 
 test "rust.mono old images of the library are removed" {
