@@ -357,3 +357,21 @@ test "rust.items normalize method signatures under impl projection bounds" {
     try q.buildIndex();
     try items.check.wellFormed(&q, db.crates[0].first(.impl));
 }
+
+test "rust.items conditional const impl bounds permit ordinary overlap" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\#[lang="sized"] trait S {}
+        \\const trait A {}
+        \\impl A for u8 {}
+        \\const trait B {}
+        \\const impl<T: [const] A> B for T {}
+        \\impl B for u8 {}
+    );
+    var q = db.worker(a, 0);
+    try q.buildIndex();
+    try t.expectError(error.Reported, items.check.coherence(&q, db.definitions[db.definitions.len - 1]));
+    try t.expectEqualStrings("E0119", q.faults.items[0].reason);
+}
