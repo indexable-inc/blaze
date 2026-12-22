@@ -59,3 +59,13 @@ pub fn beside(args: TokenStream, item: TokenStream) -> TokenStream {
     if args.is_empty() { return item; }
     item.into_iter().chain(unit(&args.to_string())).collect()
 }
+
+/// `a .. b | c`: fails unless the join of `a` and `b` has the hygiene of `c`.
+#[proc_macro]
+pub fn whose(input: TokenStream) -> TokenStream {
+    let context = |s: Span| { let text = format!("{s:?}"); text[..text.find(' ').unwrap()].to_string() };
+    let spans: Vec<_> = input.into_iter().map(|t| t.span()).collect();
+    let n = spans.len();
+    assert_eq!(context(spans[0].join(spans[n - 3]).unwrap()), context(spans[n - 1]));
+    TokenStream::new()
+}

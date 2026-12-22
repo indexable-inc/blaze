@@ -4,7 +4,7 @@ const std = @import("std");
 const cache = @import("cache.zig");
 const Io = std.Io;
 const Digest = [32]u8;
-const stdout_limit = 4 << 20;
+const stdout_limit = @import("bridge.zig").most_output;
 const stderr_limit = 1 << 20;
 const Header = [72]u8;
 

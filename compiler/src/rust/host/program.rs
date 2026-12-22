@@ -1,5 +1,5 @@
 //! A build script as an ordinary program: main, std, and `$RUSTC` as a child.
-use std::{env, fs, net, path::Path, process::Command};
+use std::{env, fs, net, os::unix::fs::MetadataExt, path::Path, process::Command};
 
 fn main() {
     let out = env::var("OUT_DIR").unwrap();
@@ -13,6 +13,21 @@ fn main() {
     for path in ["/etc/passwd", "/Users", "/private/tmp"] {
         assert!(fs::read(path).is_err() && fs::read_dir(path).is_err(), "{path}");
     }
+    // `canonicalize` works, and the directories above tell only what is the same on every machine.
+    let here = env::var("CARGO_MANIFEST_DIR").unwrap();
+    for own in [&here, &out] {
+        assert_eq!(fs::canonicalize(own).unwrap(), Path::new(own));
+        for above in Path::new(own).ancestors().skip(1).filter(|p| p.parent().is_some()) {
+            let m = fs::metadata(above).unwrap();
+            assert_eq!((m.mode(), m.uid(), m.gid(), m.ino(), m.dev(), m.mtime(), m.nlink(), m.size()), (0o40755, 0, 0, 0, 0, 0, 0, 0), "{above:?}");
+            assert!(fs::read_dir(above).is_err() && fs::File::open(above).is_err(), "{above:?}");
+        }
+    }
+    for path in ["/etc", "/Users/Shared", "/Library", &format!("{here}x"), &here[..here.len() - 1]] {
+        assert!(fs::metadata(path).is_err() && fs::symlink_metadata(path).is_err() && fs::canonicalize(path).is_err(), "{path}");
+    }
+    assert!(env::vars().all(|(name, _)| !name.starts_with("DYLD_")));
+    assert_eq!(fs::read_to_string(env::var("LAST").unwrap()).unwrap(), "last");
     assert!(fs::write(Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("x"), "x").is_err());
     assert!(net::TcpStream::connect("127.0.0.1:22").unwrap_err().kind() == std::io::ErrorKind::PermissionDenied);
     for tool in ["/bin/ls", "/bin/sh", "/usr/bin/true"] {

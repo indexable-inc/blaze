@@ -2,6 +2,7 @@
 //! A rerun directive cannot narrow the read grant. Hash the entire grant so
 //! an omitted rerun line cannot hide an input from the cache.
 const std = @import("std");
+const dense = @import("../../store/dense.zig");
 const host = @import("mod.zig");
 const Env = @import("../package/model.zig").Env;
 const Unit = @import("../package/units.zig").Unit;
@@ -45,19 +46,63 @@ const Entry = struct {
         return std.mem.lessThan(u8, l.path, r.path);
     }
 };
-pub fn snapshot(a: A, io: std.Io, path: S) !Digest {
+/// How the same script fails again with the same inputs and compiler. A limit, or a machine that was busy, is not here.
+pub const Final = enum {
+    HostGuestFailed,
+    BuildScriptDiagnostic,
+    MissingSystemLibrary,
+    UnansweredCompilerProbe,
+
+    pub fn of(err: anyerror) ?Final {
+        return std.meta.stringToEnum(Final, @errorName(err));
+    }
+
+    fn raise(f: Final) error{ HostGuestFailed, BuildScriptDiagnostic, MissingSystemLibrary, UnansweredCompilerProbe } {
+        return switch (f) {
+            .HostGuestFailed => error.HostGuestFailed,
+            .BuildScriptDiagnostic => error.BuildScriptDiagnostic,
+            .MissingSystemLibrary => error.MissingSystemLibrary,
+            .UnansweredCompilerProbe => error.UnansweredCompilerProbe,
+        };
+    }
+};
+const Refused = struct { err: Final, said: S };
+
+/// Names what a script or a macro can read below `path`. What it made itself holds no link.
+pub fn snapshot(a: A, io: std.Io, path: S, of: enum { package, made }) !Digest {
     var dir = try Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
     var walk = try dir.walk(a);
     defer walk.deinit();
     var entries: std.ArrayList(Entry) = .empty;
+    // Cargo's outputs and ours change with every build. Cargo marks the directory so that tools leave it out.
+    const built = of == .package and if (dir.access(io, "target/CACHEDIR.TAG", .{})) |_| true else |err| switch (err) {
+        error.FileNotFound => false,
+        else => return err,
+    };
     while (try walk.next(io)) |item| {
+        if (built and item.kind == .directory and std.mem.eql(u8, item.path, "target")) {
+            walk.leave(io);
+            continue;
+        }
         if (entries.items.len >= 1 << 20) return error.HostTreeTooLarge;
-        try entries.append(a, .{ .path = try a.dupe(u8, item.path), .digest = switch (item.kind) {
-            .file => try fileHash(io, dir, item.path),
-            .directory => null,
-            else => return error.UnsupportedHostFile,
-        } });
+        try entries.append(a, .{
+            .path = try a.dupe(u8, item.path),
+            .digest = switch (item.kind) {
+                .file => try fileHash(io, dir, item.path),
+                .directory => null,
+                // A script can follow it only to what is hashed here or as another grant.
+                .sym_link => blk: {
+                    if (of == .made) return error.UnsupportedHostFile;
+                    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+                    var h = Hash.init(.{});
+                    add(&h, "link");
+                    add(&h, buffer[0..try dir.readLink(io, item.path, &buffer)]);
+                    break :blk finish(&h);
+                },
+                else => return error.UnsupportedHostFile,
+            },
+        });
     }
     std.mem.sort(Entry, entries.items, {}, Entry.less);
     var h = Hash.init(.{});
@@ -75,6 +120,8 @@ pub const Image = struct {
     source: S,
     runtime: Runtime,
     program: ?host.Program = null,
+    /// Where the script runs and is recorded when it is not the cache's own place.
+    place: ?struct { worker: S, records: Dir, probes: Dir } = null,
 };
 
 /// Identifies an output by what the script said and wrote, never by the tools
@@ -98,6 +145,34 @@ test "rust.host an output is the same whichever tools ran the script" {
     try t.expect(!std.mem.eql(u8, &first, &said("cargo:root=/h/out-1/x\n", "/h/out-1", &@splat(2))));
 }
 
+test "rust.host a build does not change what a package is, and its files and links do" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "target");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "target/kept", .data = "1" });
+    const first = try snapshot(a, t.io, base, .package);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "target/kept", .data = "2" });
+    const other = try snapshot(a, t.io, base, .package);
+    try t.expect(!std.mem.eql(u8, &first, &other)); // nothing says that it was built
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "target/CACHEDIR.TAG", .data = "" });
+    const marked = try snapshot(a, t.io, base, .package);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "target/kept", .data = "3" });
+    try t.expectEqual(marked, try snapshot(a, t.io, base, .package));
+    try tmp.dir.symLink(t.io, "a", "link", .{});
+    const linked = try snapshot(a, t.io, base, .package);
+    try t.expect(!std.mem.eql(u8, &marked, &linked));
+    try tmp.dir.deleteFile(t.io, "link");
+    try tmp.dir.symLink(t.io, "b", "link", .{});
+    try t.expect(!std.mem.eql(u8, &linked, &try snapshot(a, t.io, base, .package)));
+    try t.expectError(error.UnsupportedHostFile, snapshot(a, t.io, base, .made));
+}
+
 const Transcript = @import("records.zig").Transcript;
 /// Raise it when `Cache.inputs`, `said` or `Store.image` puts other parts into a key.
 pub const version = "script-v3";
@@ -108,6 +183,8 @@ pub const Cache = struct {
     store: ?Dir = null,
     records: std.AutoHashMapUnmanaged(Digest, Record) = .empty,
     executions: usize = 0,
+    /// Nanoseconds that those took.
+    running: u64 = 0,
 
     /// Only read stored transcripts. Never start a guest.
     replay: bool = false,
@@ -116,6 +193,8 @@ pub const Cache = struct {
     immutable: bool = false,
     hashes: std.StringHashMapUnmanaged(Digest) = .empty,
 
+    /// For packages that are being edited.
+    reruns: ?*@import("reruns.zig").Reruns = null,
     /// Names what expands the macros that a script calls.
     macros: S = "",
 
@@ -123,13 +202,13 @@ pub const Cache = struct {
         if (self.immutable) if (self.hashes.get(path)) |digest| return digest;
         const digest = switch (kind) {
             .file => try fileHash(self.runner.io, Dir.cwd(), path),
-            .tree => try snapshot(a, self.runner.io, path),
+            .tree => try snapshot(a, self.runner.io, path, .package),
         };
         if (self.immutable) try self.hashes.put(self.arena, try self.arena.dupe(u8, path), digest);
         return digest;
     }
 
-    fn inputs(self: *Cache, a: A, library: S, source: S, out: S, env: []const Env) !Digest {
+    fn inputs(self: *Cache, a: A, library: S, source: S, tree: ?Digest, out: S, env: []const Env) !Digest {
         var h = Hash.init(.{});
         for ([_]S{ self.runner.worker, library }) |path| {
             add(&h, path);
@@ -147,7 +226,7 @@ pub const Cache = struct {
             }
         }
         add(&h, source);
-        add(&h, &try self.hashed(a, source, .tree));
+        add(&h, &(tree orelse try self.hashed(a, source, .tree)));
         var count: [8]u8 = undefined;
         std.mem.writeInt(u64, &count, self.runner.reads.len, .little);
         add(&h, &count);
@@ -181,7 +260,7 @@ pub const Cache = struct {
         self.runner.program = image.program;
         const id = try self.key(a, image, env, without);
         if (self.records.get(id)) |record| {
-            const generated = try snapshot(a, io, out);
+            const generated = try snapshot(a, io, out, .made);
             if (!std.mem.eql(u8, &generated, &record.generated)) return error.ChangedHostOutput;
             return record.result;
         }
@@ -195,16 +274,18 @@ pub const Cache = struct {
             while (try it.next(io)) |left| try root.deleteTree(io, left.name);
             self.executions += 1;
             if (without.len == 0) if (self.store) |dir| try gone(dir, io, try beside(a, id, ".without"));
+            const start = std.Io.Timestamp.now(io, .awake);
+            defer self.running += @intCast(start.untilNow(io, .awake).nanoseconds);
             break :blk try self.runner.run(self.arena, image.library, image.source, out, env);
         };
         result.out_dir = try self.arena.dupe(u8, out);
-        const generated = try snapshot(a, io, out);
+        const generated = try snapshot(a, io, out, .made);
         if (saved) |entry| {
             if (!std.mem.eql(u8, &generated, &entry.generated)) return error.ChangedHostOutput;
         } else if (self.store) |dir| {
             // Before the transcript, which counts only with them.
             const asked = try beside(a, id, ".asked");
-            if (self.runner.asked.len == 0) try gone(dir, io, asked) else try dir.writeFile(io, .{ .sub_path = asked, .data = std.mem.sliceAsBytes(self.runner.asked) });
+            if (self.runner.asked.len == 0) try gone(dir, io, asked) else try dir.writeFile(io, .{ .sub_path = asked, .data = dense.bytes(self.runner.asked) });
             const transcript = Transcript{ .generated = generated, .stdout = result.stdout, .stderr = result.stderr };
             try transcript.publish(dir, io, id);
         }
@@ -218,7 +299,7 @@ pub const Cache = struct {
         var h = Hash.init(.{});
         add(&h, version);
         add(&h, &image.module_id);
-        add(&h, &try self.inputs(a, image.library, image.source, image.runtime.out_dir, env));
+        add(&h, &try self.inputs(a, image.library, image.source, if (self.reruns) |r| r.trees.get(image.module_id) else null, image.runtime.out_dir, env));
         for (without) |name| add(&h, name);
         return finish(&h);
     }
@@ -235,8 +316,44 @@ pub const Cache = struct {
     /// record that the script would have names those libraries, and they are in the key of the output that it has.
     /// A run of the script always comes first, so a library that is there again brings the whole output back.
     fn output(self: *Cache, a: A, units: []const Unit, index: usize, image: Image, metadata: []const ?[]const Env) !host.Output {
+        const worker = self.runner.worker;
+        const asking = self.runner.probes;
+        const store = self.store;
+        defer {
+            self.runner.worker = worker;
+            self.runner.probes = asking;
+            self.store = store;
+        }
+        if (image.place) |place| {
+            self.runner.worker = place.worker;
+            self.store = place.records;
+            if (self.runner.probes) |*probes| probes.dir = place.probes;
+        }
         const ofScript = @import("environment.zig").ofScript;
         const env = try ofScript(a, units[index], image.runtime, metadata);
+        const probes = self.runner.probes;
+        const dir = self.store;
+        if (self.replay or probes == null or dir == null) return self.decided(a, units, index, image, env, metadata);
+        const by = std.fmt.bytesToHex(probes.?.by, .lower);
+        const name = try beside(a, try self.keyOf(a, image, env, &.{}), try std.mem.concat(a, u8, &.{ ".refused-", by[0..16] }));
+        if (dir.?.readFileAlloc(self.runner.io, name, a, .limited(8 << 20))) |text| {
+            const old = std.json.parseFromSliceLeaky(Refused, a, text, .{}) catch return error.CorruptHostStore;
+            self.runner.diagnostic = try self.arena.dupe(u8, old.said);
+            return old.err.raise();
+        } else |err| if (err != error.FileNotFound) return err;
+        return self.decided(a, units, index, image, env, metadata) catch |err| {
+            if (Final.of(err)) |final| {
+                var file = try dir.?.createFileAtomic(self.runner.io, name, .{ .replace = true });
+                defer file.deinit(self.runner.io);
+                try file.file.writeStreamingAll(self.runner.io, try std.json.Stringify.valueAlloc(a, Refused{ .err = final, .said = self.runner.diagnostic }, .{}));
+                try file.replace(self.runner.io);
+            }
+            return err;
+        };
+    }
+
+    fn decided(self: *Cache, a: A, units: []const Unit, index: usize, image: Image, env: []const Env, metadata: []const ?[]const Env) !host.Output {
+        const ofScript = @import("environment.zig").ofScript;
         var without: []const S = undefined;
         if (self.script(image, env, &.{})) |whole| return whole else |err| switch (err) {
             error.MissingSystemLibrary => without = self.runner.missing,

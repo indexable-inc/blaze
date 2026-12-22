@@ -2,6 +2,7 @@
 //! at dispatch return, so a parsed stream retains one copy of its source.
 const std = @import("std");
 const scan = @import("../syntax/lex_scan.zig");
+const tt = @import("../names/tt.zig");
 const Index = scan.Scanner(.index);
 const b = @import("bridge.zig");
 const Server = @import("server.zig").Server;
@@ -91,6 +92,7 @@ const Parser = struct {
     rest: S,
     span: b.Span,
 
+    /// Stops at a doc comment.
     fn trivia(p: *Parser) !void {
         while (p.rest.len != 0) {
             const src = p.rest;
@@ -103,13 +105,34 @@ const Parser = struct {
                 continue;
             }
             if (std.mem.startsWith(u8, src, "//")) {
-                if (std.mem.startsWith(u8, src, "//!") or (std.mem.startsWith(u8, src, "///") and !std.mem.startsWith(u8, src, "////"))) return error.UnsupportedMacroDocComment;
+                if (std.mem.startsWith(u8, src, "//!") or (std.mem.startsWith(u8, src, "///") and !std.mem.startsWith(u8, src, "////"))) return;
                 p.rest = src[std.mem.findScalar(u8, src, '\n') orelse src.len ..];
             } else if (std.mem.startsWith(u8, src, "/*")) {
-                if (std.mem.startsWith(u8, src, "/*!") or (std.mem.startsWith(u8, src, "/**") and !std.mem.startsWith(u8, src, "/***") and !std.mem.startsWith(u8, src, "/**/"))) return error.UnsupportedMacroDocComment;
+                if (std.mem.startsWith(u8, src, "/*!") or (std.mem.startsWith(u8, src, "/**") and !std.mem.startsWith(u8, src, "/***") and !std.mem.startsWith(u8, src, "/**/"))) return;
                 p.rest = src[scan.blockEnd(false, src, 2) orelse return error.InvalidMacroText ..];
             } else break;
         }
+    }
+
+    /// A doc comment is an attribute to a macro.
+    fn doc(p: *Parser, list: *std.ArrayList(b.Tree)) !void {
+        const src = p.rest;
+        const line = src[1] == '/';
+        const end = if (line) std.mem.findScalar(u8, src, '\n') orelse src.len else scan.blockEnd(false, src, 2) orelse return error.InvalidMacroText;
+        p.rest = src[end..];
+        const s = p.s;
+        try s.charge(6);
+        const lit = try tt.docLiteral(s.a, src[0..if (line and src[end - 1] == '\r') end - 1 else end], .str);
+        const inside = try s.a.dupe(b.Tree, &.{
+            .{ .ident = .{ .symbol = "doc", .prefix = .normal, .span = p.span } },
+            .{ .punct = .{ .ch = '=', .joint = false, .span = p.span } },
+            .{ .literal = try literal(lit, p.span) },
+        });
+        const index = try s.resolve(try s.store(.fromOwnedSlice(inside)), true);
+        s.shared.items[index] = true;
+        try list.append(s.a, .{ .punct = .{ .ch = '#', .joint = false, .span = p.span } });
+        if (src[2] == '!') try list.append(s.a, .{ .punct = .{ .ch = '!', .joint = false, .span = p.span } });
+        try list.append(s.a, .{ .group = .{ .delimiter = .bracket, .stream = @fromBackingInt(index), .open = p.span, .close = p.span, .entire = p.span } });
     }
 
     fn sequence(p: *Parser, close: u8, depth: usize) anyerror!b.Stream {
@@ -122,6 +145,10 @@ const Parser = struct {
             if (src.len == 0) {
                 if (close != 0) return error.InvalidMacroText;
                 break;
+            }
+            if (std.mem.startsWith(u8, src, "//") or std.mem.startsWith(u8, src, "/*")) {
+                try p.doc(&list);
+                continue;
             }
             const ch = src[0];
             p.rest = src[1..];
@@ -150,7 +177,7 @@ const Parser = struct {
                 }
                 const raw = std.mem.startsWith(u8, word, "r#");
                 if (raw) word = word[2..];
-                for (word) |c| if (c >= 128) return error.UnsupportedMacroIdentifierNormalization;
+                if (!try @import("../syntax/nfc.zig").plain(word)) return error.UnsupportedMacroIdentifierNormalization;
                 if (raw) for ([_]S{ "_", "self", "Self", "super", "crate" }) |bad| if (std.mem.eql(u8, word, bad)) return error.InvalidMacroText;
                 try list.append(s.a, .{ .ident = .{ .symbol = word, .prefix = if (raw) .raw else .normal, .span = p.span } });
             } else {
@@ -162,7 +189,6 @@ const Parser = struct {
 };
 
 pub fn parse(s: *Server, w: *b.Writer, src: S, span: b.Span) !void {
-    if (src.len > 4 << 20) return error.MacroTextLimit;
     var p = Parser{ .s = s, .rest = try s.a.dupe(u8, src), .span = span };
     const handle = p.sequence(0, 0) catch |err| switch (err) {
         error.InvalidMacroText => return rejected(w),
@@ -245,6 +271,8 @@ test "rust.host parsed streams own text and preserve groups, joint punctuation a
         .{ "(r#match::item('a, [1.0e-3f64,0x1_au32]))", "(r#match :: item ('a , [1.0e-3f64 , 0x1_au32]))" },
         .{ "a/*n/*s*/t*/=>{b'c' // line\n}", "a => { b'c' }" },
         .{ "br##\"x\"## cr\"hi\"", "br##\"x\"## cr\"hi\"" },
+        .{ "/// a \"q\"\r\nx /*! b */ //// no\n/**/", "# [doc = \" a \\\"q\\\"\"] x # ! [doc = \" b \"]" },
+        .{ "\u{d9e}", "\u{d9e}" },
         .{ "[)", null },
         .{ "(", null },
         .{ "r#self", null },

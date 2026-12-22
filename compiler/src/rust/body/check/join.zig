@@ -106,6 +106,10 @@ pub fn proves(c: anytype, comptime item: @import("../../types/query.zig").LangIt
     return try proof(c, item, from, to) == .yes;
 }
 
+pub fn refutes(c: anytype, comptime item: @import("../../types/query.zig").LangItem, from: T, to: T) !bool {
+    return try proof(c, item, from, to) == .no;
+}
+
 fn proof(c: anytype, comptime item: @import("../../types/query.zig").LangItem, from: T, to: T) !@FieldType(solver.Result, "status") {
     const tr = c.q.lang(item) orelse return .no;
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));

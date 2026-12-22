@@ -24,12 +24,13 @@ const has = items_data.hasAttribute;
 
 /// How `#[linkage]` places a definition. A weak one gives way to another definition of its symbol.
 /// The program is one module that exports no names, so nothing outside can replace it.
-pub fn linkage(q: *Worker, d: Def) enum { external, weak, other } {
+pub fn linkage(q: *Worker, d: Def) enum { external, weak, extern_weak, other } {
     if (!has(q, d, "linkage")) return .external;
     var space: [512]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&space);
     const text = (attributeText(fixed.allocator(), q, d, "linkage") catch null) orelse return .other;
     if (std.mem.eql(u8, text, "weak")) return .weak;
+    if (std.mem.eql(u8, text, "extern_weak")) return .extern_weak;
     return if (std.mem.eql(u8, text, "external")) .external else .other;
 }
 
@@ -550,7 +551,7 @@ pub fn importName(queue: anytype, block: ids.Def, d: ids.Def) ![]const u8 {
         queue.out.step = .items;
         return error.GapUnexpandedMacro;
     };
-    if (std.mem.findScalar(u8, name, '!') != null) return error.GapForeignName;
+    if (std.mem.findScalar(u8, name, '!') != null or name[name.len - 1] == '?') return error.GapForeignName;
     const library = try linked.library(a, q, block, queue.out.target) orelse return name;
     return std.fmt.allocPrint(a, "{s}!{s}", .{ library, name });
 }

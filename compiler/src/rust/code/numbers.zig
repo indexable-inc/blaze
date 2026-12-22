@@ -13,9 +13,13 @@ pub const Register = struct {
     /// What a checked operation says beside its result.
     overflow: bool = false,
     live: bool = false,
-    has_bits: bool = false,
+    /// Why there are no bits. rustc refuses to copy such a number; here the copies that only our own bodies
+    /// have look the same, so the first use of it is what fails.
+    absent: ?Absent = error.Uninitialized,
     has_overflow: bool = false,
 };
+
+const Absent = error{ Uninitialized, PointerAsInteger };
 
 /// A read of a register.
 pub const Held = struct {
@@ -23,13 +27,21 @@ pub const Held = struct {
     part: enum { bits, overflow },
     move: bool,
 
-    pub fn take(h: Held, registers: []Register) error{ DeadLocal, Uninitialized }!u128 {
+    pub fn take(h: Held, registers: []Register) (error{DeadLocal} || Absent)!u128 {
         const r = &registers[h.register];
         if (!r.live) return error.DeadLocal;
-        const has = if (h.part == .bits) &r.has_bits else &r.has_overflow;
-        if (!has.*) return error.Uninitialized;
-        if (h.move) has.* = false;
-        return if (h.part == .bits) r.bits else @intFromBool(r.overflow);
+        switch (h.part) {
+            .bits => {
+                if (r.absent) |why| return why;
+                if (h.move) r.absent = error.Uninitialized;
+                return r.bits;
+            },
+            .overflow => {
+                if (!r.has_overflow) return error.Uninitialized;
+                if (h.move) r.has_overflow = false;
+                return @intFromBool(r.overflow);
+            },
+        }
     }
 };
 const Arg = union(enum) {
@@ -99,6 +111,8 @@ pub const Numbers = struct {
                 inline for (.{ &c.a, &c.b }) |arg| if (arg.* == .operand) if (self.held(body, arg.operand)) |known| {
                     arg.* = .{ .held = known };
                 };
+                // From memory to memory go bytes, which may be no number.
+                if (c.does == .use and c.to == .place and c.a == .operand) step.* = .other;
             },
             .live, .dead => unreachable,
         };
@@ -330,7 +344,17 @@ inline fn load(frame: anytype, arg: Arg) !u128 {
 
 pub fn run(frame: anytype, c: *const Compute) !void {
     const slot = if (c.to == .place) try frame.place(c.to.place) else null;
-    const x = try load(frame, c.a);
+    const x = load(frame, c.a) catch |err| {
+        if (c.does != .use or c.to != .register) return err;
+        const r = &frame.registers[c.to.register];
+        if (!r.live) return error.DeadLocal;
+        r.absent = switch (err) {
+            error.Uninitialized => error.Uninitialized,
+            error.PointerAsInteger => error.PointerAsInteger,
+            else => return err,
+        };
+        return;
+    };
     var overflow = false;
     const bits = switch (c.does) {
         .use => x,
@@ -351,7 +375,7 @@ pub fn run(frame: anytype, c: *const Compute) !void {
     const word = number(c.t).?.word(bits);
     if (!valid(c.t, word)) return if (c.t == ty.Ty.bool) error.InvalidBool else error.InvalidChar;
     r.bits = word;
-    r.has_bits = true;
+    r.absent = null;
     if (c.does == .binary and c.does.binary.kind == .checked) {
         r.overflow = overflow;
         r.has_overflow = true;

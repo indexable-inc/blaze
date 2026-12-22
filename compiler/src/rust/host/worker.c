@@ -56,7 +56,6 @@ static int guest(int argc, char **argv) {
         perror(cwd);
         return 66;
     }
-    enum { MAX_ROOTS = 128 };
     // Options come before the roots. "+exec" runs IMAGE as a program,
     // "+library" also lets it open one named library. "+tools SHIMS PRIVATE" also lets it start the programs
     // in SHIMS, which only write a request to PRIVATE/ask and wait for
@@ -87,13 +86,20 @@ static int guest(int argc, char **argv) {
     enum { FIXED = 16 };
     char ask[4096];
     if (snprintf(ask, sizeof(ask), "%s/ask", private ? private : none) >= (int)sizeof(ask)) return 64;
-    const char *params[FIXED+1+2*MAX_ROOTS] = {"IMAGE", argv[1], "SOURCE", argv[2], "OUT", argv[3], "LIBRARY", library,
+    // Every root is an argument, so no fixed number bounds them. The guest is replaced before it could free this.
+    enum { ROOT = 64, RULES = 4096 };
+    const size_t room = RULES + (size_t)argc * ROOT;
+    const char **params = calloc(FIXED+1+2*(size_t)argc, sizeof(*params));
+    char (*names)[16] = calloc(argc, sizeof(*names)), *profile = malloc(room);
+    if (!params || !names || !profile) return 65;
+    const char *fixed[FIXED] = {"IMAGE", argv[1], "SOURCE", argv[2], "OUT", argv[3], "LIBRARY", library,
         "SHIMS", shims ? shims : none, "PRIVATE", private ? private : none, "CACHE", store ? store : none, "ASK", ask};
-    char names[MAX_ROOTS][16], profile[16384] =
+    memcpy(params, fixed, sizeof(fixed));
+    strcpy(profile,
         "(version 1)(deny default)"
         "(allow file-read* (subpath (param \"SOURCE\")) (subpath (param \"OUT\")) (literal (param \"IMAGE\")))"
         "(allow file-map-executable (literal (param \"IMAGE\")))"
-        "(allow file-write* (subpath (param \"OUT\")))";
+        "(allow file-write* (subpath (param \"OUT\")))");
     // Both programs start confined: exec keeps the profile, and a fork cannot
     // reach any other executable. The loader needs its own files and nothing else.
     if (program) strcat(profile,
@@ -116,13 +122,12 @@ static int guest(int argc, char **argv) {
     const int roots = first;
     while (first < argc && argv[first][0] == '/') {
         int i = first - roots;
-        if (i >= MAX_ROOTS) return 64;
         snprintf(names[i], sizeof(names[i]), "DEP%d", i);
         params[FIXED+2*i] = names[i];
         params[FIXED+1+2*i] = argv[first++];
-        int n = snprintf(profile+pos, sizeof(profile)-pos,
+        int n = snprintf(profile+pos, room-pos,
                          "(allow file-read* (subpath (param \"%s\")))", names[i]);
-        if (n < 0 || (size_t)n >= sizeof(profile)-pos) return 64;
+        if (n < 0 || (size_t)n >= room-pos) return 64;
         pos += n;
     }
     // The guest shall not see this variable, with or without tools.
@@ -142,6 +147,11 @@ static int guest(int argc, char **argv) {
     if (program) {
         // The loader reads this environment, so it must not carry loader variables.
         for (char **v = environ; *v; v++) if (!strncmp(*v, "DYLD_", 5)) return 68;
+        if (shims) {
+            char parents[4096];
+            if (snprintf(parents, sizeof(parents), "%s/libblaze-host-parents.dylib", shims) >= (int)sizeof(parents) ||
+                setenv("DYLD_INSERT_LIBRARIES", parents, 1)) return 68;
+        }
         char *alone[] = {argv[1], NULL};
         if (tool && last == argc) return 64;
         char **args = tool ? argv + last : alone;

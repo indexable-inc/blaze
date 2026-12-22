@@ -385,12 +385,13 @@ pub fn given(c: anytype, e: Expr, raw: T) !void {
     try if (k == .adt) c.annotate(k.adt.args, .{ .args = e }) else c.annotate(raw, .{ .owner = e });
 }
 
-fn selfType(c: anytype, owner: Def) !T {
+/// What `Self` stands for: for `impl Tr for <u8 as Of>::It`, the type that this names.
+pub fn selfType(c: anytype, owner: Def) !T {
     if (c.q.kind(owner) == .trait) {
         if (comptime @hasDecl(@TypeOf(c.q.*), "param")) return c.q.param(owner);
         return error.TraitSelfFacts;
     }
-    return fold.erase(c.ts, try c.q.typeOf(owner));
+    return calls.normalized(c, try fold.erase(c.ts, try c.q.typeOf(owner)));
 }
 
 /// The same type twice: in `raw` it has the lifetimes that the source gives.
@@ -404,7 +405,7 @@ const Base = struct {
 
 fn typeBase(c: anytype, e: Expr, p: *const hir.Path) !Base {
     return switch (p.base) {
-        .ty => |node| .{ .raw = try c.lowered(node), .ty = c.ty_nodes[@backingInt(node)] },
+        .ty => |node| .{ .raw = try c.lowered(node, null), .ty = c.ty_nodes[@backingInt(node)] },
         .res => |r| switch (r) {
             .prim => |prim| .both(T.prim(prim)),
             .self_type, .self_constructor => |d| .{ .ty = try selfType(c, d), .raw = if (c.q.kind(d) == .trait) try selfType(c, d) else try c.q.typeOf(d) },
@@ -495,7 +496,7 @@ fn ownerArgs(p: *const hir.Path) ?*const hir.Path.Args {
 }
 
 /// `<T as Tr>` gives omitted arguments their defaults; `Tr::f` infers them.
-const none: hir.Path.Args = .{ .segment = 0, .on_owner = true, .explicit = &.{}, .inferred_lifetimes = true };
+const none: hir.Path.Args = .{ .segment = 0, .on_owner = true, .explicit = &.{}, .inferred_lifetimes = true, .infers = false };
 
 fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T, p: *const hir.Path) !T {
     for ((try c.q.trait(tr)).items) |d| {
@@ -517,7 +518,7 @@ pub fn record(c: anytype, e: Expr, p: *const hir.Path) !?T {
         .qualified, .ty => {},
         .res => |r| switch (r) {
             .self_type => |d| if (c.q.kind(d) == .impl) {
-                const own = c.ts.get(try c.q.typeOf(d));
+                const own = c.ts.get(try selfType(c, d));
                 if (own == .adt) for ((try c.q.adt(own.adt.def)).variants) |v| {
                     if (c.q.kind(v.def) == .variant and c.q.name(v.def) == p.rest[0]) return null;
                 };
@@ -534,6 +535,12 @@ pub fn record(c: anytype, e: Expr, p: *const hir.Path) !?T {
     return known;
 }
 
+/// The type before the last name of a path that starts at a trait, such as `<T as Tr>::Kind::A`.
+pub fn before(c: anytype, e: Expr, p: *const hir.Path) !Base {
+    const found = try chain(c, e, p, p.rest[0 .. p.rest.len - 1]);
+    return .{ .raw = found.raw, .ty = try calls.known(c, try calls.deferProjections(c, e, found.ty)) };
+}
+
 /// The type that `names` lead to from the base of `p`. For a value they are all segments but the last.
 fn chain(c: anytype, e: Expr, p: *const hir.Path, names: []const ids.Symbol) !Base {
     if (comptime !@hasField(@TypeOf(c.q.*), "projection")) return error.ProjectionFacts;
@@ -543,7 +550,7 @@ fn chain(c: anytype, e: Expr, p: *const hir.Path, names: []const ids.Symbol) !Ba
     var named: ?paths.TraitRef = null;
     var subject: Base = switch (p.base) {
         .qualified => |q| blk: {
-            const self: Base = .{ .raw = try c.lowered(q.self), .ty = c.ty_nodes[@backingInt(q.self)] };
+            const self: Base = .{ .raw = try c.lowered(q.self, null), .ty = c.ty_nodes[@backingInt(q.self)] };
             const args = try calls.freshArgs(c, q.trait);
             if (!try eq(&c.table, c.ts.items(args)[0].term(), self.ty)) return error.TraitSubject;
             try c.annotate(try explicit(c, e, q.trait, args, q.args orelse &none), .{ .args = e });
@@ -588,7 +595,7 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
     if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentImpls")) return error.AssociatedFacts;
     if (p.rest.len == 1) switch (p.base) {
         .qualified => |q| {
-            const raw = try c.lowered(q.self);
+            const raw = try c.lowered(q.self, null);
             try c.annotate(try c.ts.list(&.{.of(.ty, raw)}), .{ .args = e });
             return traitPath(c, e, q.trait, name, c.ty_nodes[@backingInt(q.self)], p);
         },
@@ -603,7 +610,12 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
         }
     }
     const written: Base = if (p.rest.len == 1) try typeBase(c, e, p) else try chain(c, e, p, p.rest[0 .. p.rest.len - 1]);
-    const base = try calls.known(c, try calls.deferProjections(c, e, written.ty));
+    var base = try calls.known(c, try calls.deferProjections(c, e, written.ty));
+    // `Matrix::<T, <N as Add<U1>>::Output, <A as Alloc<..>>::Buf<T>>::new`: the values choose among the impls.
+    if (c.ts.flags(written.ty).has_alias and c.ts.flags(base).has_infer) {
+        try calls.solve(c, false);
+        base = try c.table.resolve(base);
+    }
     switch (c.ts.get(base)) {
         .adt => |a| if (c.q.kind(a.def) == .enum_) {
             if (try constructor(c, e, a.def, a.args, name)) |t| {
@@ -641,10 +653,10 @@ pub fn explicit(c: anytype, at: anytype, def: Def, args: T, syntax: *const hir.P
     const all = c.ts.items(args);
     const raw = try c.a.dupe(ty.Arg, all);
     var i: usize = 0;
-    // `Iter::<'a> { .. }` leaves the types to inference.
+    // `Iter::<'a> { .. }` and `Iter::<>::new` leave the types to inference.
     const open = for (syntax.explicit) |arg| {
         if (arg != .lifetime) break false;
-    } else syntax.explicit.len != 0;
+    } else syntax.infers;
     for (g.own, g.start..) |param, position| {
         if (param.synthetic or (g.has_self and param.def == def)) continue;
         if (open and param.sort != .region) continue;
@@ -659,7 +671,7 @@ pub fn explicit(c: anytype, at: anytype, def: Def, args: T, syntax: *const hir.P
             switch (arg) {
                 .ty => |node| {
                     if (param.sort != .ty) return error.GenericArgumentSort;
-                    raw[position] = .of(.ty, try c.lowered(node));
+                    raw[position] = .of(.ty, try c.lowered(node, null));
                     break :blk c.ty_nodes[@backingInt(node)];
                 },
                 .infer => if (param.sort != .region) continue else return error.GenericArgumentSort,

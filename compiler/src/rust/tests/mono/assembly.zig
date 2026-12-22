@@ -31,6 +31,11 @@ test "rust.code inline assembly runs with every kind of operand" {
             "fn f()->i32{let mut x:u64=30; let y:u64; unsafe{asm!(\"add {0}, {0}, #2\", inout(reg) x); asm!(\"add {0}, {0}, {1}\", inlateout(reg) x=>y, in(reg) 5u64);} y as i32}",
             "fn f()->i32{let mut x:u64=30; let y:u64; unsafe{asm!(\"add {0}, 2\", inout(reg) x); asm!(\"add {0}, {1}\", inlateout(reg) x=>y, in(reg) 5u64);} y as i32}",
         },
+        // Arguments under a condition, the first one too.
+        .{
+            "fn f()->i32{let r:i32; unsafe{asm!(#[cfg(any())] \"bad {\", \"mov {0:w}, #{1}\", #[cfg(all())] \"add {0:w}, {0:w}, #7\", #[cfg(all())] #[cfg(any())] \"bad\", out(reg) r, #[cfg(any())] in(reg) f(1, 2), const 30);} r}",
+            "fn f()->i32{let r:i32; unsafe{asm!(#[cfg(any())] \"bad {\", \"mov {0:e}, {1}\", #[cfg(all())] \"add {0:e}, 7\", #[cfg(all())] #[cfg(any())] \"bad\", out(reg) r, #[cfg(any())] in(reg) f(1, 2), const 30);} r}",
+        },
         // Explicit registers, names, comments, two lines, and a memory operand.
         .{
             "fn f()->i32{let a=[7i32,37]; let mut r:i32=0; unsafe{asm!(\"ldr w9, [x1, #4] // load\", \"str w9, [{to}]\", to=in(reg) &raw mut r, in(\"x1\") &raw const a, out(\"x9\") _, options(nostack));} r}",
@@ -166,7 +171,8 @@ test "rust.code slices, wrapped words, enums and empty values go to C functions"
     const enums = "#[lang=\"drop\"] trait Dispose {} #[repr(u8)] enum D{A(f64),B(f64)} #[repr(u8)] enum X{A(u8,i32),B(i32,i32)} #[repr(C)] enum Y{A(f64,i32),B(i32)} #[repr(u8)] enum Z{A(u8),B(u8,u8,u8)} enum O{N,S(u8,u64,u64)}" ++
         "extern \"C\" fn d(n:i32,a:D)->D{match a{D::A(x)=>D::B(x),D::B(_)=>D::A(n as f64)}} extern \"C\" fn x(a:X,n:i32)->X{match a{X::A(p,q)=>X::B(q+n,p as i32),X::B(p,_)=>X::A(1,p)}} extern \"C\" fn y(a:Y)->Y{match a{Y::A(_,n)=>Y::B(n),Y::B(n)=>Y::A(0.0,n)}} extern \"C\" fn z(a:Z)->Z{match a{Z::A(n)=>Z::B(0,n,0),Z::B(_,n,_)=>Z::A(n)}} extern \"C\" fn o(a:O)->O{match a{O::N=>O::S(1,2,3),O::S(p,q,r)=>O::S(p,r,q)}}" ++
         "fn f()->i32{let p:extern \"C\" fn(X,i32)->X=x; (match d(9,D::B(0.5)){D::A(v)=>v as i32,D::B(_)=>0})+(match p(X::A(4,5),6){X::B(a,b)=>a+b,X::A(..)=>0})+(match y(Y::A(1.5,7)){Y::B(n)=>n,Y::A(..)=>0})+(match z(Z::A(3)){Z::B(0,n,0)=>n as i32,_=>0})+(match o(O::S(0,0,3)){O::S(0,3,0)=>3,_=>0})}";
-    try programs.expectSource(prelude ++ wrapped, 37);
+    // The C library of Windows exports no snprintf.
+    if (builtin.os.tag != .windows) try programs.expectSource(prelude ++ wrapped, 37);
     try programs.expectSource(prelude ++ enums, 37);
     // Windows refuses them: GapCEmptyArgument.
     if (builtin.os.tag != .windows) try programs.expectSource(prelude ++ empty, 37);

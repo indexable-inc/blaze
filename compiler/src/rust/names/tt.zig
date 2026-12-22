@@ -204,6 +204,28 @@ pub const Doc = enum {
     raw,
 };
 
+/// The literal in the attribute that a whole doc comment stands for.
+pub fn docLiteral(a: A, comment: []const u8, as: Doc) ![]u8 {
+    if (comment.len < 3) return error.InvalidDocComment;
+    const end = if (comment[1] == '*') comment.len -| 2 else comment.len;
+    if (end < 3) return error.InvalidDocComment;
+    const body = comment[3..end];
+    var string: std.ArrayList(u8) = .empty;
+    errdefer string.deinit(a);
+    const hashes = if (as == .raw) rawHashes(body) else 0;
+    if (as == .raw) try string.append(a, 'r');
+    try string.appendNTimes(a, '#', hashes);
+    try string.append(a, '"');
+    for (body, 0..) |b, j| {
+        if (b == '\r' and j + 1 < body.len and body[j + 1] == '\n') continue;
+        if (as == .str and (b == '\\' or b == '"')) try string.append(a, '\\');
+        try string.append(a, b);
+    }
+    try string.append(a, '"');
+    try string.appendNTimes(a, '#', hashes);
+    return string.toOwnedSlice(a);
+}
+
 /// Doc comments are attributes by the time a macro sees them.
 pub fn macroInput(a: A, v: View, first: u32, last: u32, as: Doc) !Input {
     const tags = v.tokens.tags[first..last];
@@ -223,25 +245,9 @@ pub fn macroInput(a: A, v: View, first: u32, last: u32, as: Doc) !Input {
             rows.appendAssumeCapacity(.{ .tag = tag, .text = v.tokens.text[i], .origin = origin });
             continue;
         }
-        const comment = v.word(i);
-        if (comment.len < 3) return error.InvalidDocComment;
-        const end = if (comment[1] == '*') comment.len -| 2 else comment.len;
-        if (end < 3) return error.InvalidDocComment;
-        const body = comment[3..end];
-        var string: std.ArrayList(u8) = .empty;
-        defer string.deinit(a);
-        const hashes = if (as == .raw) rawHashes(body) else 0;
-        if (as == .raw) try string.append(a, 'r');
-        try string.appendNTimes(a, '#', hashes);
-        try string.append(a, '"');
-        for (body, 0..) |b, j| {
-            if (b == '\r' and j + 1 < body.len and body[j + 1] == '\n') continue;
-            if (as == .str and (b == '\\' or b == '"')) try string.append(a, '\\');
-            try string.append(a, b);
-        }
-        try string.append(a, '"');
-        try string.appendNTimes(a, '#', hashes);
-        const literal = try v.symbols.intern(string.items);
+        const string = try docLiteral(a, v.word(i), as);
+        defer a.free(string);
+        const literal = try v.symbols.intern(string);
         const lit: Tag = if (as == .raw) .raw_str_lit else .str_lit;
         for ([_]Tag{ .pound, .bang, .l_bracket, .ident, .eq, lit, .r_bracket }) |k| {
             if (k == .bang and tag == .doc_outer) continue;

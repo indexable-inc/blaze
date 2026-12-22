@@ -1,6 +1,7 @@
 //! Post-writeback checks. A path resolved entirely by names has already
 //! passed module privacy. Type-dependent selections have not.
 const std = @import("std");
+const nesting = @import("../../nesting.zig");
 const hir = @import("../hir.zig");
 const typed = @import("../typed.zig");
 const ty = @import("../../types/ty.zig");
@@ -190,7 +191,10 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
         };
         any = any or !hazards[i].empty();
     }
-    if (!any) return null;
+    var reads: Reads(@TypeOf(q)) = .{ .ts = ts, .q = q, .b = b, .t = t };
+    for (b.pats, 0..) |p, i| reads.any = reads.any or (p == .struct_ and try reads.overlay(i));
+    if (!any and !reads.any) return null;
+    for (b.params) |p| if (try reads.refused(p, grant)) |fault| return fault;
     var stack: std.ArrayList(Visit) = .empty;
     defer stack.deinit(a);
     try stack.append(a, .{ .e = b.value, .grant = grant });
@@ -207,9 +211,81 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
             !(v.use == .raw_address and (n == .unary or n == .path)) and
             !(v.use == .write and n == .field))
             return .{ .code = .needs_unsafe, .origin = b.expr_origins[i] };
+        if (reads.any) if (try reads.within(v)) |fault| return fault;
         try v.children(a, b, &stack, true);
+        // `u.a.b = x` only writes, unless a reference in `u.a` has to be read to get there.
+        if (v.use == .write and n == .field and t.adjust_at[@backingInt(n.field.value)] == t.adjust_at[@backingInt(n.field.value) + 1])
+            stack.items[stack.items.len - 1].use = .write;
     }
     return null;
+}
+
+/// Finds the patterns that read a field of a union.
+fn Reads(comptime Q: type) type {
+    return struct {
+        ts: ty.Types,
+        q: Q,
+        b: *const hir.Body,
+        t: *const typed.Typed,
+        any: bool = false,
+
+        const Self = @This();
+
+        fn overlay(r: *const Self, i: usize) !bool {
+            const k = r.ts.get(r.t.pat_ty[i]);
+            return k == .adt and (try r.q.adt(k.adt.def)).kind == .union_;
+        }
+
+        /// The patterns that stand in `v` itself, in the scope that its parts have.
+        fn within(r: *const Self, v: Visit) !?Fault {
+            switch (r.b.exprs[@backingInt(v.e)]) {
+                .block => |x| {
+                    const grant = if (x.is_unsafe) v.grant.with(x.grant) else v.grant;
+                    for (r.b.list(x.stmts)) |s| if (s == .let) if (try r.refused(s.let.pat, grant)) |fault| return fault;
+                },
+                .match => |x| for (r.b.list(x.arms)) |arm| if (try r.refused(arm.pat, v.grant)) |fault| return fault,
+                .let_ => |x| return r.refused(x.pat, v.grant),
+                .closure => |x| for (x.params) |p| if (try r.refused(p.pat, v.grant)) |fault| return fault,
+                else => {},
+            }
+            return null;
+        }
+
+        fn refused(r: *const Self, p: hir.Pat, grant: hazard.Set) !?Fault {
+            if (!r.any or (hazard.Set{ .union_field = true }).within(grant)) return null;
+            const at = try r.read(p, false, 0) orelse return null;
+            return .{ .code = .needs_unsafe, .origin = r.b.pat_origins[@backingInt(at)] };
+        }
+
+        /// The first pattern inside a union's that looks at the field or binds it. `_` does neither.
+        fn read(r: *const Self, p: hir.Pat, inside: bool, depth: u32) anyerror!?hir.Pat {
+            if (depth > nesting.limit) return error.PatternDepth;
+            const i = @backingInt(p);
+            const list = switch (r.b.pats[i]) {
+                .wild, .rest, .never, .err => return null,
+                .or_ => |x| {
+                    for (r.b.list(x)) |s| if (try r.read(s, inside, depth + 1)) |at| return at;
+                    return null;
+                },
+                .guard => |x| return r.read(x.pat, inside, depth + 1),
+                .struct_ => |x| {
+                    if (inside) return p;
+                    const next = try r.overlay(i);
+                    for (r.b.list(x.fields)) |f| if (try r.read(f.pat, next, depth + 1)) |at| return at;
+                    return null;
+                },
+                .value, .range, .path => return if (inside) p else null,
+                .bind => |x| return if (inside) p else if (x.sub.unwrap()) |s| r.read(s, false, depth + 1) else null,
+                .ref => |x| return if (inside) p else r.read(x.pat, false, depth + 1),
+                .deref, .box => |x| return if (inside) p else r.read(x, false, depth + 1),
+                .tuple, .slice => |x| x,
+                .tuple_struct => |x| x.elems,
+            };
+            if (inside) return p;
+            for (r.b.list(list)) |s| if (try r.read(s, false, depth + 1)) |at| return at;
+            return null;
+        }
+    };
 }
 
 /// An inline const is a body of its own that stays inside its `unsafe` block.
@@ -441,7 +517,13 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
         }
     }
     if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "lang")) for (b.pats, 0..) |n, i| {
-        if ((n != .value and n != .path) or !patterns.textual(ts, t.pat_ty[i])) continue;
+        if (n != .value and n != .path) continue;
+        if (!patterns.textual(ts, t.pat_ty[i])) {
+            if (ts.tag(t.pat_ty[i]) == .prim) continue;
+            const e = patterns.compared(b, t, i) orelse continue;
+            const v = try patterns.Constants.value(ts, b, t, q, e) orelse continue;
+            if (!try patterns.spells(ts, v, 0)) continue;
+        }
         if (try constCall(c, .{ .item = try @import("../check/operator.zig").textual(ts, q) })) break;
         // The pattern may stand in a part that no constant reaches.
         if (std.mem.indexOfScalar(bool, parts, false) != null) return error.GapClosureTextPattern;
@@ -462,12 +544,15 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
                 if (adt.kind == .enum_) return error.VariantField;
                 break :blk adt.variants[0].fields[r.field];
             },
-            .struct_ => {
+            .struct_ => |x| {
                 if (r != .item) return error.StructVisibility;
                 if (q.kind(r.item.def) == .variant) continue;
                 const adt = try q.adt(r.item.def);
-                for (adt.variants[0].fields) |field| if (!try @import("../visibility.zig").visible(q, field, b.owner))
-                    return .{ .origin = b.expr_origins[i], .code = .private };
+                for (adt.variants[0].fields) |field| {
+                    // A union is made from one field. The others need no value, so nothing names them.
+                    if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "name")) if (adt.kind == .union_ and q.name(field) != b.list(x.fields)[0].name) continue;
+                    if (!try @import("../visibility.zig").visible(q, field, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private };
+                }
                 continue;
             },
             .method => if (r == .item) r.item.def else return error.MethodVisibility,
@@ -528,6 +613,10 @@ test "rust.body call safety, constness and visibility use different facts" {
 
         pub fn signature(f: *@This(), d: ids.Def) query.Error!query.Signature {
             return f.sigs[d.index];
+        }
+
+        pub fn name(_: *@This(), _: ids.Def) ids.Symbol {
+            return .empty;
         }
 
         pub fn parent(_: *@This(), _: ids.Def) ?ids.Def {

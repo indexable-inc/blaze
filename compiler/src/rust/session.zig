@@ -1,518 +1,48 @@
-//! One arena per plan. Unit numbers include build scripts and unrelated
-//! targets, so assign dense crate numbers only as dependencies become ready.
+//! `front.zig` with the questions about its crates.
 const std = @import("std");
-const names = @import("names/crate.zig");
-const files = @import("names/files.zig");
-const WorkPool = @import("../fast/work_pool.zig").WorkPool;
-const now = @import("../accel/platform.zig").now;
-const cfg = @import("names/cfg.zig");
-const graph = @import("package/mod.zig");
-const Unit = graph.Unit;
-const manifest = @import("package/manifest.zig");
+const front = @import("front.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
-const Crate = names.Crate;
-pub const Database = @import("items/mod.zig").CrateDatabase;
+const Crate = @import("names/crate.zig").Crate;
 const Global = @import("types/ty.zig").Global;
-const Read = @import("names/modules.zig").Read;
-const Lane = @import("scratch.zig").Lane;
-
-pub fn pinned(a: A) !Str {
-    const home = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
-    return std.fs.path.join(a, &.{ home, ".blaze", "library", "5767e5cf3bb939536b8df172852ff7f804eb02e929fe997db22cfc24338172e6", "library" });
-}
-
-/// The library's own record of the Rust commit it is. Panics name its files under it, as rustc's do.
-fn upstreamCommit(record: Str) !Str {
-    var lines = std.mem.splitScalar(u8, record, '\n');
-    while (lines.next()) |line| {
-        const hash = std.mem.cutPrefix(u8, std.mem.trimEnd(u8, line, "\r"), "commit ") orelse continue;
-        if (hash.len != 40) break;
-        for (hash) |c| if (!std.ascii.isHex(c)) return error.InvalidLibraryRecord;
-        return hash;
-    }
-    return error.InvalidLibraryRecord;
-}
-
-/// What a package in `dir` is judged by: its library, or its programs where it has none.
-pub fn mainUnits(a: A, units: []const graph.Unit, dir: []const u8) ![]const usize {
-    var programs: std.ArrayList(usize) = .empty;
-    for (units, 0..) |u, i| if (!u.harness and std.mem.eql(u8, u.package.dir, dir)) switch (u.target.kind) {
-        .lib, .proc_macro => return a.dupe(usize, &.{i}),
-        .bin => try programs.append(a, i),
-        .build => {},
-    };
-    if (programs.items.len == 0) return error.NoTargets;
-    return programs.items;
-}
-
-// Outputs reviewed against the exact bytes of a script and of the files it includes.
-// Scoring still reports a missing output. Compilation requires the host.
-const ScriptFacts = struct {
-    digest: [64]u8,
-    includes: []const struct { path: Str, digest: [64]u8 } = &.{},
-    /// The review covers no other architecture. Empty covers all.
-    archs: []const Str = &.{},
-    cfgs: []const Str = &.{},
-    /// Set where the script's environment has the input.
-    when: []const struct { input: Str, cfg: Str } = &.{},
-    forward: []const struct { input: Str, output: Str } = &.{},
-
-    const reviewed = [_]ScriptFacts{
-        .{
-            .digest = "f5510c905e126f1de772d73c02cacb7a5ed0a485a22fb99f395593b16a9de8b2".*,
-            .cfgs = &.{"backtrace_in_libstd"},
-            .forward = &.{.{ .input = "CARGO_CFG_TARGET_ARCH", .output = "STD_ENV_ARCH" }},
-        },
-        // compiler_builtins. `optimizations_enabled` is left out: the plan has no optimization level.
-        .{
-            .digest = "f4d089d2d5446010b91493ccf993c13bc397f407021180340d6196f3a89eb485".*,
-            .includes = &.{.{ .path = "../libm/configure.rs", .digest = "20b2cd78bef3ab90b5768bae961d8ba5e8ebfaf2c5ae930d15a5cd38ccab63aa".* }},
-            .archs = &.{ "aarch64", "x86_64" },
-            .cfgs = &.{ "intrinsics_enabled", "mem_unaligned" },
-            .when = &.{
-                .{ .input = "CARGO_CFG_TARGET_HAS_RELIABLE_F16", .cfg = "f16_enabled" },
-                .{ .input = "CARGO_CFG_TARGET_HAS_RELIABLE_F128", .cfg = "f128_enabled" },
-            },
-        },
-    };
-
-    fn matches(source: Str, digest: [64]u8) bool {
-        var hash: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(source, &hash, .{});
-        return std.mem.eql(u8, &std.fmt.bytesToHex(hash, .lower), &digest);
-    }
-    fn input(script: Unit, name: Str) ?Str {
-        for (script.run_env) |v| if (std.mem.eql(u8, v.name, name)) return v.value;
-        return null;
-    }
-
-    fn apply(facts: ScriptFacts, a: A, unit: *Unit, script: Unit, read: Read) !void {
-        if (!matches(try read(a, script.root), facts.digest)) return;
-        for (facts.includes) |file| {
-            const path = try @import("paths.zig").slashed(a, try std.fs.path.resolve(a, &.{ std.fs.path.dirname(script.root) orelse ".", file.path }));
-            if (!matches(try read(a, path), file.digest)) return;
-        }
-        if (facts.archs.len != 0) {
-            const arch = input(script, "CARGO_CFG_TARGET_ARCH") orelse return error.MissingBuildScriptInput;
-            for (facts.archs) |known| {
-                if (std.mem.eql(u8, arch, known)) break;
-            } else return;
-        }
-        const Env = std.meta.Child(@TypeOf(unit.env));
-        var env: std.ArrayList(Env) = .empty;
-        try env.appendSlice(a, unit.env);
-        for (facts.forward) |f| {
-            try env.append(a, .{ .name = f.output, .value = input(script, f.input) orelse return error.MissingBuildScriptInput });
-        }
-        unit.env = env.items;
-        var cfgs: std.ArrayList(Str) = .empty;
-        try cfgs.appendSlice(a, unit.cfgs);
-        try cfgs.appendSlice(a, facts.cfgs);
-        for (facts.when) |w| if (input(script, w.input) != null) try cfgs.append(a, w.cfg);
-        unit.cfgs = cfgs.items;
-    }
-};
-
-/// What a crate is built from, as a digest.
-pub const Key = [16]u8;
+const Unit = @import("package/mod.zig").Unit;
+pub const Database = @import("items/mod.zig").CrateDatabase;
+pub const Common = @import("mono/record.zig").Common;
 pub const most_crates = @import("items/mod.zig").most_crates;
+pub const Key = front.Key;
+pub const Plan = front.Plan;
+pub const pinned = front.pinned;
+const ScriptFacts = front.ScriptFacts;
+const WorkPool = @import("../fast/work_pool.zig").WorkPool;
+pub const mainUnits = front.mainUnits;
+pub const Session = front.Front(struct {
+    pub const Database = @import("items/mod.zig").CrateDatabase;
+    pub const Global = @import("types/ty.zig").Global;
+    /// Terms and instances for the crates that keep their numbers. `own` are the numbers of the others.
+    pub const Shared = struct { of: *Common, own: @import("types/ty.zig").Global.Numbers };
+    pub const queries = ask;
+});
 
-pub const Session = struct {
-    a: A,
-    symbols: *names.Symbols,
-    libraries: []const *const Crate,
-    crates: std.ArrayList(*const Crate) = .empty,
-    global: ?*Global = null,
-    base: ?*Database = null,
-    lane: Lane,
-
-    pub fn init(a: A, libraries: []const *const Crate) !Session {
-        const symbols = if (libraries.len != 0) libraries[0].symbols else blk: {
-            const s = try a.create(names.Symbols);
-            try s.init(a);
-            break :blk s;
-        };
-        for (libraries, 0..) |lib, i| {
-            if (@backingInt(lib.options.id) != i or lib.symbols != symbols) return error.InvalidLibraryOrder;
-        }
-        var s: Session = .{ .a = a, .symbols = symbols, .libraries = libraries, .lane = .init(a) };
-        try s.crates.appendSlice(a, libraries);
-        return s;
+fn ask(s: *Session, lanes: u32) !Database {
+    // The front of the plan is built. A crate added later fills a new lane.
+    s.lane.release();
+    const counts = try s.a.alloc(usize, s.crates.items.len);
+    for (s.crates.items, counts) |c, *count| {
+        count.* = c.rows.len;
     }
-
-    /// The crates that can hand a crate its prelude: those given to the session, and the ones among
-    /// its own dependencies.
-    pub fn preludes(s: *const Session, deps: []const names.Dependency) ![]const *const Crate {
-        var out: std.ArrayList(*const Crate) = .empty;
-        try out.appendSlice(s.a, s.libraries);
-        const given = out.items.len;
-        for (deps) |dep| {
-            const c = dep.crate;
-            next: for (c.options.libraries) |lib| {
-                for (out.items) |old| if (old == lib) continue :next;
-                try out.append(s.a, lib);
-            }
-            if (c.table.prelude) |prelude| if (prelude.owner() == c.options.id) {
-                if (std.mem.findScalar(*const Crate, out.items, c) == null) try out.append(s.a, c);
-            };
+    if (s.global == null) {
+        const g = try s.a.create(Global);
+        if (s.base) |b| try g.initAbove(s.a, b.types.global, @intCast(b.crates.len)) else try g.init(s.a);
+        if (s.common) |c| {
+            g.deps = &c.of.words;
+            g.roots = c.own;
         }
-        std.mem.sortUnstable(*const Crate, out.items[given..], {}, struct {
-            fn before(_: void, x: *const Crate, y: *const Crate) bool {
-                return @backingInt(x.options.id) < @backingInt(y.options.id);
-            }
-        }.before);
-        return out.items;
+        s.global = g;
     }
-
-    pub fn add(s: *Session, options: names.Options) !*const Crate {
-        if (options.symbols != s.symbols or @backingInt(options.id) != s.crates.items.len) return error.InvalidCrateOrder;
-        const c = try s.a.create(Crate);
-        var o = options;
-        o.lane = &s.lane;
-        c.* = try names.build(s.a, o);
-        try s.crates.append(s.a, c);
-        return c;
-    }
-
-    pub fn vendored(a: A, io: std.Io, base: Str, aggregate: Str, o: graph.Options, read: Read) ![]const Unit {
-        const src = try std.fs.path.join(a, &.{ base, "vendor" });
-        var cache: graph.Cache = .{ .a = a, .io = io, .src_dir = src, .index_dir = src };
-        var dir = try std.Io.Dir.cwd().openDir(io, src, .{ .iterate = true });
-        defer dir.close(io);
-        var it = dir.iterate();
-        const Record = @import("package/index.zig").Record;
-        while (try it.next(io)) |entry| {
-            if (entry.kind != .directory) continue;
-            const root = try std.fs.path.join(a, &.{ src, entry.name });
-            const doc = try read(a, try std.fs.path.join(a, &.{ root, "Cargo.toml" }));
-            const pkg = (try manifest.parse(a, doc)).package;
-            const slot = try cache.headers.getOrPut(a, pkg.name);
-            if (slot.found_existing) return error.MultipleVendoredVersions;
-            const list = try a.alloc(Record, 1);
-            list[0] = .{ .version = try @import("package/semver.zig").Version.parse(pkg.version), .text = pkg.version, .line = doc, .yanked = false };
-            slot.value_ptr.* = list;
-        }
-        // The library's one default feature is the panic runtime that unwinds. A program holds one runtime.
-        var opts = o;
-        opts.default_features = try @import("package/cfg.zig").panic(o.target, .target) == .unwind;
-        // As in the library that rustc ships. Without it a panic does not name RUST_BACKTRACE.
-        if (o.features.len == 0) opts.features = &.{"backtrace"};
-        return graph.plan(a, &cache, aggregate, opts);
-    }
-
-    pub fn sysroot(a: A, io: std.Io, base: Str, o: graph.Options, read: Read) !Plan {
-        const aggregate = try std.fs.path.join(a, &.{ base, "sysroot" });
-        const units = try Session.vendored(a, io, base, aggregate, o, read);
-        var plan = try Plan.init(a, units, try mainUnits(a, units, aggregate));
-        plan.reviewed = &ScriptFacts.reviewed;
-        plan.printed = .{ .dir = base, .as = try std.fmt.allocPrint(a, "/rustc/{s}/library", .{try upstreamCommit(try read(a, try std.fs.path.join(a, &.{ base, "UPSTREAM" })))}) };
-        return plan;
-    }
-
-    pub fn queries(s: *Session, lanes: u32) !Database {
-        // The front of the plan is built. A crate added later fills a new lane.
-        s.lane.release();
-        const counts = try s.a.alloc(usize, s.crates.items.len);
-        for (s.crates.items, counts) |c, *count| {
-            count.* = c.rows.len;
-        }
-        if (s.global == null) {
-            const g = try s.a.create(Global);
-            if (s.base) |b| try g.initAbove(s.a, b.types.global, @intCast(b.crates.len)) else try g.init(s.a);
-            s.global = g;
-        }
-        return Database.initWithBase(s.a, s.lane.scratch.child, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, &@import("mono/mod.zig").above);
-    }
-
-    pub const Plan = struct {
-        units: []const Unit,
-        needed: []bool,
-        built: []?*const Crate,
-        /// How long each crate took one thread, where `all` built it.
-        ns: []u64,
-        /// 0 where `all` built it: threads share the files of a crate, so nobody knows.
-        instructions: []u64,
-        cursor: usize = 0,
-        scripts: []const ?@import("host/mod.zig").Output = &.{},
-        /// Runs the procedural macros that crates call. Without it each call is a gap.
-        macros: ?*const @import("host/mod.zig").expander.Macros = null,
-        // The ladder goes on without a script's output, and reports that crate as blocked.
-        scoring: bool = false,
-        reviewed: []const ScriptFacts = &.{},
-        printed: ?names.Printed = null,
-
-        /// Builds the `roots` and all that they depend on.
-        pub fn init(a: A, units: []const Unit, roots: []const usize) !Plan {
-            if (roots.len == 0) return error.InvalidBuildOrder;
-            const end = std.mem.max(usize, roots);
-            if (end >= units.len) return error.InvalidBuildOrder;
-            const need = try a.alloc(bool, end + 1);
-            @memset(need, false);
-            for (roots) |root| need[root] = true;
-            var n = need.len;
-            while (n != 0) {
-                n -= 1;
-                if (!need[n]) continue;
-                for (units[n].dependencies) |dep| {
-                    if (dep.unit >= n) return error.InvalidBuildOrder;
-                    need[dep.unit] = true;
-                }
-            }
-            const built = try a.alloc(?*const Crate, need.len);
-            @memset(built, null);
-            const ns = try a.alloc(u64, need.len);
-            @memset(ns, 0);
-            const instructions = try a.dupe(u64, ns);
-            return .{ .units = units[0..need.len], .needed = need, .built = built, .ns = ns, .instructions = instructions };
-        }
-
-        pub fn prepareHost(p: *Plan, a: A, cache: *@import("host/mod.zig").Cache, images: []const ?@import("host/mod.zig").Image) !void {
-            if (p.cursor != 0) return error.HostPlanAlreadyStarted;
-            p.scripts = try cache.execute(a, p.units, p.needed, images);
-        }
-
-        pub fn missingOutput(p: *const Plan, index: usize) bool {
-            const script = p.units[index].build_script orelse return false;
-            return script >= p.scripts.len or p.scripts[script] == null;
-        }
-
-        pub fn next(p: *Plan, s: *Session, read: Read) !?*const Crate {
-            while (p.cursor < p.units.len and !p.needed[p.cursor]) p.cursor += 1;
-            if (p.cursor == p.units.len) return null;
-            const c = p.built[p.cursor] orelse blk: {
-                const c = try s.add(try p.options(s, p.cursor, s.crates.items.len, read));
-                p.built[p.cursor] = c;
-                break :blk c;
-            };
-            p.cursor += 1;
-            return c;
-        }
-
-        /// By unit: its sources by their path, its configuration, what its script printed and the same of all that it
-        /// depends on. Equal keys build equal crates.
-        pub fn keys(p: *const Plan, a: A) ![]const Key {
-            const out = try a.alloc(Key, p.units.len);
-            for (p.units, p.needed, out, 0..) |u, need, *key, i| {
-                if (!need) continue;
-                var h = std.crypto.hash.Blake3.init(.{});
-                const put = struct {
-                    fn text(to: *std.crypto.hash.Blake3, s: Str) void {
-                        number(to, s.len);
-                        to.update(s);
-                    }
-                    fn number(to: *std.crypto.hash.Blake3, n: u64) void {
-                        to.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, n)));
-                    }
-                };
-                for ([_]Str{ u.package.dir, u.root, u.crate_name, u.edition.name(), @tagName(u.target.kind) }) |s| put.text(&h, s);
-                for ([_][]const Str{ u.features, u.cfgs }) |list| {
-                    put.number(&h, list.len);
-                    for (list) |s| put.text(&h, s);
-                }
-                put.number(&h, u.env.len);
-                for (u.env) |v| {
-                    put.text(&h, v.name);
-                    put.text(&h, v.value);
-                }
-                put.number(&h, if (u.build_script == null) 0 else if (p.missingOutput(i)) 1 else 2);
-                if (u.build_script) |script| if (!p.missingOutput(i)) {
-                    h.update(&p.scripts[script].?.digest);
-                    put.text(&h, p.scripts[script].?.out_dir);
-                };
-                put.number(&h, u.dependencies.len);
-                for (u.dependencies) |dep| {
-                    if (dep.unit >= i) return error.InvalidBuildOrder;
-                    put.text(&h, dep.extern_name);
-                    h.update(&out[dep.unit]);
-                }
-                h.final(key);
-            }
-            return out;
-        }
-
-        /// Builds the unit with everything it keeps in `a`, for `place`. Its dependencies have places.
-        pub fn apart(p: *Plan, s: *Session, a: A, index: usize, id: usize, read: Read) !*const Crate {
-            var o = try p.options(s, index, id, read);
-            const deps = try a.dupe(names.Dependency, o.deps);
-            for (deps) |*dep| dep.name = try a.dupe(u8, dep.name);
-            const env = try a.dupe(@import("names/builtin.zig").Env, o.env);
-            for (env) |*v| v.* = .{ .key = try a.dupe(u8, v.key), .value = try a.dupe(u8, v.value) };
-            const values = try a.dupe(cfg.Value, o.cfg.values);
-            for (values) |*v| v.* = .{ .key = try a.dupe(u8, v.key), .value = try a.dupe(u8, v.value) };
-            o.deps = deps;
-            o.env = env;
-            o.libraries = try a.dupe(*const Crate, o.libraries);
-            o.file = try a.dupe(u8, o.file);
-            o.name = try a.dupe(u8, o.name);
-            o.cfg = .{ .flags = try texts(a, o.cfg.flags), .values = values, .features = try texts(a, o.cfg.features) };
-            o.lane = &s.lane;
-            const c = try a.create(Crate);
-            c.* = try names.build(a, o);
-            // It is the plan's.
-            c.options.expander = null;
-            c.options.lane = null;
-            return c;
-        }
-        fn texts(a: A, list: []const Str) ![]const Str {
-            const out = try a.dupe(Str, list);
-            for (out) |*s| s.* = try a.dupe(u8, s.*);
-            return out;
-        }
-
-        /// Gives the unit a crate that is built, under the number that it was built with. `none` fills the numbers
-        /// between.
-        pub fn place(p: *Plan, s: *Session, index: usize, id: usize, c: *const Crate, none: *const Crate) !void {
-            if (id < s.libraries.len or @backingInt(c.options.id) != id) return error.InvalidCrateOrder;
-            const len = s.crates.items.len;
-            if (id >= len) try s.crates.appendNTimes(s.a, none, id + 1 - len);
-            const slot = &s.crates.items[id];
-            if (slot.* != none and slot.* != c) return error.InvalidCrateOrder;
-            slot.* = c;
-            p.built[index] = c;
-        }
-
-        /// What `next` builds one by one, on every thread of the pool. Numbers follow the plan, not
-        /// the order in which crates finish. `source.enter()` prepares a thread for `read`.
-        pub fn all(p: *Plan, s: *Session, pool: *WorkPool, read: Read, source: anytype) !void {
-            const a = s.a;
-            const base = s.crates.items.len;
-            const n = p.units.len;
-            const Shared = struct {
-                plan: *Plan,
-                session: *Session,
-                read: Read,
-                source: @TypeOf(source),
-                queue: files.Queue,
-                base: usize,
-                /// By unit: its place among the needed ones, and the dependencies it still waits for.
-                rank: []usize,
-                waits: []std.atomic.Value(u32),
-                /// By unit: the units that depend on it.
-                users: []std.ArrayList(u32),
-                errors: []?anyerror,
-
-                fn work(x: *@This(), _: usize, _: *@import("../fast/work_pool.zig").WorkerCtx) void {
-                    x.source.enter();
-                    defer x.source.leave();
-                    var lane: Lane = .init(x.session.lane.scratch.child);
-                    defer lane.deinit();
-                    while (x.queue.next()) |job| switch (job) {
-                        .file => |f| f.run(&lane.scratch),
-                        .crate => |unit| x.build(unit, &lane) catch |err| {
-                            x.errors[unit] = err;
-                            x.queue.finish(null) catch unreachable;
-                        },
-                    };
-                }
-
-                fn build(x: *@This(), unit: u32, lane: *Lane) !void {
-                    const start = now();
-                    const id = x.base + x.rank[unit];
-                    var o = try x.plan.options(x.session, unit, id, x.read);
-                    o.lane = lane;
-                    o.queue = &x.queue;
-                    const c = try x.session.a.create(Crate);
-                    c.* = try names.build(x.session.a, o);
-                    x.plan.built[unit] = c;
-                    x.plan.ns[unit] = now() - start;
-                    x.session.crates.items[id] = c;
-                    const top = lane.scratch.mark();
-                    defer lane.scratch.rewind(top);
-                    var ready: std.ArrayList(u32) = .empty;
-                    for (x.users[unit].items) |user| if (x.waits[user].fetchSub(1, .acq_rel) == 1) try ready.append(lane.scratch.allocator(), user);
-                    try x.queue.finish(ready.items);
-                }
-            };
-            var x: Shared = .{
-                .plan = p,
-                .session = s,
-                .read = read,
-                .source = source,
-                .queue = .{ .a = a, .left = 0 },
-                .base = base,
-                .rank = try a.alloc(usize, n),
-                .waits = try a.alloc(std.atomic.Value(u32), n),
-                .users = try a.alloc(std.ArrayList(u32), n),
-                .errors = try a.alloc(?anyerror, n),
-            };
-            @memset(x.errors, null);
-            @memset(x.users, .empty);
-            if (p.cursor != 0) return error.PlanAlreadyStarted;
-            for (p.units, p.needed, 0..) |unit, need, i| {
-                if (!need) continue;
-                x.rank[i] = x.queue.left;
-                x.queue.left += 1;
-                x.waits[i] = .init(@intCast(unit.dependencies.len));
-                for (unit.dependencies) |dep| {
-                    if (dep.unit >= i) return error.InvalidBuildOrder;
-                    try x.users[dep.unit].append(a, @intCast(i));
-                }
-                if (unit.dependencies.len == 0) try x.queue.crates.append(a, @intCast(i));
-            }
-            const total = x.queue.left;
-            try s.crates.ensureUnusedCapacity(a, total);
-            s.crates.items.len += total;
-            errdefer s.crates.items.len = base;
-            pool.parallelFor(pool.threadCount(), &x, Shared.work);
-            for (x.errors) |e| if (e) |err| return err;
-        }
-
-        /// Reads only what `index` depends on, so any thread can ask once those are built.
-        fn options(p: *Plan, s: *Session, index: usize, id: usize, read: Read) !names.Options {
-            var u = p.units[index];
-            var given: ?@import("host/mod.zig").Output = null;
-            if (u.build_script) |script| {
-                if (script >= index or p.units[script].target.kind != .build) return error.InvalidBuildOrder;
-                const output = if (script < p.scripts.len) p.scripts[script] else null;
-                given = output;
-                if (output) |o| {
-                    u = try o.apply(s.a, u);
-                } else if (!p.scoring) {
-                    return error.MissingBuildScriptOutput;
-                } else for (p.reviewed) |facts| try facts.apply(s.a, &u, p.units[script], read);
-            }
-            const a = s.a;
-            var deps: std.ArrayList(names.Dependency) = .empty;
-            for (u.dependencies) |dep| {
-                try deps.append(a, .{ .name = dep.extern_name, .crate = p.built[dep.unit] orelse return error.InvalidBuildOrder });
-            }
-            // Cargo passes `--extern proc_macro` for these targets, so 2018 paths need no
-            // `extern crate`. Without that library, their uses are reported as unresolved.
-            if (u.target.kind == .proc_macro) given: {
-                for (deps.items) |dep| if (std.mem.eql(u8, dep.name, "proc_macro")) break :given;
-                for (s.libraries) |lib| if (std.mem.eql(u8, lib.options.name, "proc_macro")) {
-                    try deps.append(a, .{ .name = "proc_macro", .crate = lib });
-                    break;
-                };
-            }
-            var flags: std.ArrayList(Str) = .empty;
-            var values: std.ArrayList(cfg.Value) = .empty;
-            for (u.cfgs) |flag| {
-                if (std.mem.indexOfScalar(u8, flag, '=')) |eq| {
-                    try values.append(a, .{ .key = flag[0..eq], .value = std.mem.trim(u8, flag[eq + 1 ..], "\"") });
-                } else try flags.append(a, flag);
-            }
-            const env = try a.alloc(@import("names/builtin.zig").Env, u.env.len);
-            for (env, u.env) |*out, v| out.* = .{ .key = v.name, .value = v.value };
-            return .{
-                .id = @fromBackingInt(@as(u32, @intCast(id))),
-                .symbols = s.symbols,
-                .libraries = try s.preludes(deps.items),
-                .file = u.root,
-                .printed = p.printed,
-                .read = read,
-                .edition = u.edition,
-                .cfg = .{ .flags = flags.items, .values = values.items, .features = u.features },
-                .deps = deps.items,
-                .without = if (given) |o| o.without else &.{},
-                .env = env,
-                .expander = if (p.macros) |m| try m.expander(a, p.units, p.built, index, u.env, given) else null,
-                .name = u.crate_name,
-            };
-        }
-    };
-};
+    var db = try Database.initWithBase(s.a, s.lane.scratch.child, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, &@import("mono/mod.zig").above);
+    if (s.common) |c| db.deps.store = c.of;
+    return db;
+}
 
 test "rust.session plans host macros, skips unrelated targets and shares item queries" {
     const t = std.testing;
@@ -559,7 +89,7 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     try t.expectEqualStrings("Y", example.env[0].name);
     try t.expectEqualStrings("supplied", example.env[0].value);
     units[1].build_script = 0;
-    var partial = try Session.Plan.init(a, &units, &.{1});
+    var partial = try Plan.init(a, &units, &.{1});
     var measured = try Session.init(a, &.{});
     try t.expectError(error.MissingBuildScriptOutput, partial.next(&measured, Fixture.read));
     partial.scoring = true;
@@ -568,7 +98,7 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     units[2].target.kind = .proc_macro;
     units[2].cfgs = &.{"proc_macro"};
     units[2].dependencies = &.{.{ .extern_name = "dep", .unit = 1 }};
-    var p = try Session.Plan.init(a, &units, &.{2});
+    var p = try Plan.init(a, &units, &.{2});
     var s = try Session.init(a, &.{});
     const dep = (try p.next(&s, Fixture.read)).?;
     var prefix = try s.queries(1);
@@ -597,7 +127,7 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     const input = q.types.items(q.types.get(sig.sig).sig.tys)[0].term();
     try t.expectEqual(dep.children(dep.table.root)[0], q.types.get(input).adt.def);
     units[2].dependencies = &.{.{ .extern_name = "cycle", .unit = 2 }};
-    try t.expectError(error.InvalidBuildOrder, Session.Plan.init(a, &units, &.{2}));
+    try t.expectError(error.InvalidBuildOrder, Plan.init(a, &units, &.{2}));
 }
 
 test "rust.session sibling closures share an inferred parent signature table" {
@@ -695,7 +225,7 @@ test "rust.session threads build the same crates in the plan's order" {
         const a = arena.allocator();
         var s = try Session.init(a, &.{});
         defer s.lane.deinit();
-        var p = try Session.Plan.init(a, &units, &.{4});
+        var p = try Plan.init(a, &units, &.{4});
         if (round != 0) try p.all(&s, pool, Source.read, Source{});
         while (try p.next(&s, Source.read)) |_| {}
         try t.expectEqual(4, s.crates.items.len);
@@ -724,7 +254,7 @@ test "rust.session a procedural macro crate sees the proc_macro library, another
         var s = try Session.init(a, &.{library});
         defer s.lane.deinit();
         const units = [_]Unit{.{ .package = .{ .name = "m", .version = "1.0.0" }, .target = .{ .kind = if (macros) .proc_macro else .lib, .name = "m", .path = "m" }, .crate_name = "m", .root = "m", .edition = .rust2018, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false }};
-        var p = try Session.Plan.init(a, &units, &.{0});
+        var p = try Plan.init(a, &units, &.{0});
         const c = (try p.next(&s, Source.read)).?;
         try t.expectEqual(macros, c.faults().len == 0);
     }

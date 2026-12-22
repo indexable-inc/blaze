@@ -3,6 +3,7 @@
 //! inputs and one to the outputs, each only if there are any.
 //! The text of a naked function or of `global_asm!` is code as it stands, in the convention of its caller.
 const std = @import("std");
+const dense = @import("../../store/dense.zig");
 const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
 const ids = @import("../ids.zig");
@@ -307,7 +308,7 @@ fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
 pub fn function(queue: anytype, machine: ssa.Machine, sig: T, depth: u32) !T {
     var name: ?[]const u8 = null;
     if (machine.refs.len == 0) {
-        name = try std.mem.concat(queue.a, u8, &.{ std.mem.asBytes(&sig), std.mem.asBytes(&machine.alignment), machine.code });
+        name = try std.mem.concat(queue.a, u8, &.{ dense.one(&sig), dense.one(&machine.alignment), machine.code });
         if (queue.assembled.get(name.?)) |known| {
             if (queue.asks) |asks| try asks.add(.{ .machine = known });
             return known;

@@ -167,6 +167,14 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         .{ "struct W<const M: Mode>; impl<const M: Mode> W<M> { fn get(&self) -> i32 { read(M) } } const L: Mode = Mode::Level(16); fn run() -> i32 { W::<L>.get() * 100 + W::<{ Mode::Pair(1, 2) }>.get() }", 1603 },
         // The body gives the constant its type and needs its value, inside a closure too.
         .{ "struct S; impl S { fn m<const N: i32>(&self) -> i32 { N } } fn run() -> i32 { let c = |x: &S| x.m::<{ 1 + 2 }>(); c(&S) * 10 + S.m::<{ 2 + 2 }>() }", 34 },
+        // Erased lifetimes leave none in a goal, so one impl parameter meets a `'static` and a lifetime of the type.
+        .{ "struct Own(i32); struct V<'a>(&'a i32); trait Mv<'a> { type Owned; fn own(&self) -> Self::Owned; } impl<'a> Mv<'a> for V<'a> { type Owned = Own; fn own(&self) -> Own { Own(*self.0) } } struct Ov<V>(V); impl<V: Mv<'static>> Ov<V> { fn to(&self) -> V::Owned { self.0.own() } } fn run() -> i32 { Ov(V(&5)).to().0 }", 5 },
+        // The type that a trait's method hides, asked of a `Self` that is a projection.
+        .{ "trait N { fn n(&self) -> i32; } impl N for i32 { fn n(&self) -> i32 { *self } } trait B { fn build(self) -> impl N; } trait C { type B: B; fn b(self) -> Self::B; } struct M(i32); struct Mb(i32); impl B for Mb { fn build(self) -> impl N { self.0 } } impl C for M { type B = Mb; fn b(self) -> Mb { Mb(self.0) } } fn f<X: C>(x: X) -> i32 { x.b().build().n() } fn run() -> i32 { f(M(7)) }", 7 },
+        // A method whose clause the object does not meet has no slot, so the value's own need not exist.
+        .{ "trait K { const N: i32; } trait It { fn a(&self) -> i32; fn b(&self) -> i32 where Self: K; fn c(&self) -> i32; } struct W<T>(T); impl<T> It for W<T> { fn a(&self) -> i32 { 1 } fn b(&self) -> i32 where Self: K { Self::N } fn c(&self) -> i32 { 5 } } impl<T: K> K for W<T> { const N: i32 = T::N; } fn call(x: &dyn It) -> i32 { x.a() * 10 + x.c() } fn run() -> i32 { call(&W(3)) }", 15 },
+        // What only a const caller owes takes no slot away: a destructor that is not const.
+        .{ "#[lang=\"destruct\"] const trait Destruct {} struct D(i32); impl Drop for D { fn drop(&mut self) {} } const trait It { type I; fn a(&self) -> i32; fn b(&self) -> i32 where Self::I: [const] Destruct; } struct W(i32); impl It for W { type I = D; fn a(&self) -> i32 { 1 } fn b(&self) -> i32 { self.0 } } fn call(x: &dyn It<I = D>) -> i32 { x.a() * 10 + x.b() } fn run() -> i32 { call(&W(3)) }", 13 },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();

@@ -36,5 +36,5 @@ pub const Counts = struct {
 
 pub fn run(a: A, io: std.Io, roots: []const S, opts: ladder.Options, w: *std.Io.Writer) !u8 {
     if (opts.oracle or opts.all_files) return error.FlowRequiresPackageRoots;
-    return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, .flow, opts.failures, w);
+    return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.target, .flow, opts.failures, w);
 }

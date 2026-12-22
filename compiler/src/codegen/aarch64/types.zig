@@ -95,6 +95,7 @@ pub const CompiledModule = struct {
     globals: []const u8 = &.{},
     globals_alignment: u32 = 1,
     threads: ssa.Threads = .{},
+    sections: []const ssa.Section = &.{},
     /// Sorted by slot. `image` counts bytes from the first instruction.
     data_pointers: []const common.DataPointer = &.{},
 
@@ -109,6 +110,7 @@ pub const CompiledModule = struct {
         self.globals = try allocator.dupe(u8, module.globals.items);
         self.globals_alignment = module.globals_alignment;
         self.threads = try module.threads.dupe(allocator);
+        self.sections = try ssa.Section.dupe(module.sections.items, allocator);
     }
 
     /// `fn_byte_offsets` are final. `rodata_at` is where the literals lie in the image.
@@ -119,6 +121,7 @@ pub const CompiledModule = struct {
         for (pointers, module.data_pointers.items) |*to, from| to.* = .{ .at = from.at, .target = switch (from.target) {
             .rodata => |offset| .{ .image = @intCast(rodata_at + offset) },
             .global => |offset| .{ .global = offset },
+            .external => |place| .{ .external = place },
             .function => |id| .{ .image = if (id < self.fn_byte_offsets.items.len) self.fn_byte_offsets.items[id] else return error.InvalidFunctionReference },
         } };
     }
@@ -127,6 +130,7 @@ pub const CompiledModule = struct {
         allocator.free(self.globals);
         allocator.free(self.data_pointers);
         allocator.free(self.threads.offsets);
+        ssa.Section.free(self.sections, allocator);
         allocator.free(self.unwind.entries);
         self.words.deinit(allocator);
         self.fn_byte_offsets.deinit(allocator);

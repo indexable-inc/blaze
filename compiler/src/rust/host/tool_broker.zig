@@ -38,7 +38,7 @@ pub const Tools = struct {
     pub fn measure(a: A, io: Io, zig: S) ![32]u8 {
         var h = std.crypto.hash.Blake3.init(.{});
         cache.add(&h, &try cache.fileHash(io, Dir.cwd(), try join(a, &.{ zig, "zig" })));
-        cache.add(&h, &try cache.snapshot(a, io, try join(a, &.{ zig, "lib" })));
+        cache.add(&h, &try cache.snapshot(a, io, try join(a, &.{ zig, "lib" }), .made));
         return cache.finish(&h);
     }
 };
@@ -179,7 +179,11 @@ pub const Broker = struct {
             // The words of our own confinement and of a machine that ran out, never of the source.
             for ([_]S{ "Operation not permitted", "PermissionDenied" }) |words| if (std.mem.find(u8, ran.stderr, words) != null) return error.ToolOutsideGrants;
             for ([_]S{ "File too large", "Too many open files", "ProcessFdQuotaExceeded", "Resource temporarily unavailable", "SystemResources", "No space left", "NoSpaceLeft", "OutOfMemory" }) |words| if (std.mem.find(u8, ran.stderr, words) != null) return error.HostToolKilled;
-            b.said = try b.kept.allocator().dupe(u8, why.*[0..@min(why.len, 4096)]);
+            // cc-rs asks every compiler `-?` to know a clang-cl by its help, so this refusal is no reason of the script.
+            const asks = for (request.args) |arg| {
+                if (std.mem.eql(u8, arg, "-?")) break true;
+            } else false;
+            if (!asks) b.said = try b.kept.allocator().dupe(u8, why.*[0..@min(why.len, 4096)]);
         };
         try b.write(a, name, ".out", ran.stdout);
         try b.write(a, name, ".err", ran.stderr);

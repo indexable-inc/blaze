@@ -144,13 +144,13 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     const pointers = compiled.data_pointers;
     const unwinds = compiled.unwind.len != 0;
     const has_got = syms.len != 0 or pointers.len != 0;
-    var imports = try wire.Imports.init(allocator, syms, compiled.globals.len != 0, thread_sections, unwinds);
+    var imports = try wire.Imports.init(allocator, syms, compiled.globals.len != 0, thread_sections, unwinds, compiled.sections);
     defer imports.deinit(allocator);
     // ADRP uses 4 KiB PC pages. Match the page-aligned MAP_JIT base.
     if (!ssa.Module.validGlobalAlignment(compiled.globals_alignment)) return error.InvalidGlobalAlignment;
     if (compiled.globals.len > std.math.maxInt(u32)) return error.ImageTooLarge;
     const globals_size = wire.alignUp64(compiled.globals.len, wire.PAGE_SIZE);
-    const code_off = wire.payloadOffset(has_got, compiled.globals.len != 0, thread_sections, unwinds, 4096);
+    const code_off = wire.payloadOffset(has_got, compiled.globals.len != 0, thread_sections, unwinds, compiled.sections, 4096);
     const code_end = code_off + payload.len + if (plan) |p| p.codeSize() else 0;
     const unwind: ?wire.UnwindSections = if (unwinds) .{
         .index = wire.alignUp64(code_end, 4),
@@ -190,7 +190,11 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     const chained_pages = std.math.cast(u16, got_pages + pointer_pages) orelse return error.ImageTooLarge;
     const segment_size: u32 = 22 + 2 * @as(u32, chained_pages);
     const imports_offset = wire.alignUp32(starts_offset + segment_offset + segment_size, 4);
-    const symbols_offset = imports_offset + @as(u32, @intCast(syms.len)) * 4;
+    // An import has one distance, so an address after a symbol is an import of its own.
+    var distant: usize = 0;
+    for (pointers) |p| distant += @intFromBool(p.target == .external and p.target.external.distance != 0);
+    if (syms.len + distant > 1 << 24) return error.ImageTooLarge;
+    const symbols_offset = std.math.cast(u32, imports_offset + (syms.len + distant) * @as(usize, if (distant == 0) 4 else 8)) orelse return error.ImageTooLarge;
     const pool_size = imports.pool_size;
     const fixups_size = if (has_got) wire.alignUp64(symbols_offset + pool_size, 8) else 0;
     const signature_start = wire.alignUp64(fixups_off + fixups_size, wire.CS_ALIGN);
@@ -228,6 +232,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         .symbols = syms.len,
         .threads = thread_sections,
         .unwind = unwind,
+        .sections = compiled.sections,
         .imports = &imports,
         .fixups_size = fixups_size,
         .signature = signature,
@@ -296,17 +301,24 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         defer allocator.free(links);
         for (links[0..syms.len], 0..) |*slot, k| slot.* = .{ .at = k * 8, .value = Slot.bind(k) };
         if (plan) |p| p.writeDescriptors(img[@intCast(text_seg_size)..][0..@intCast(got_file_size)], links[syms.len..][0..descriptors], syms.len, code_off + payload.len, text_seg_size);
+        var far = syms.len;
         for (links[syms.len + descriptors ..], pointers) |*slot, p| slot.* = .{ .at = got_file_size + p.at, .value = switch (p.target) {
             .image => |offset| code_off + offset,
             .global => |offset| globals_vmaddr - wire.PAGEZERO_SIZE + offset,
+            .external => |to| blk: {
+                if (to.sym >= syms.len) return error.InvalidSymbol;
+                if (to.distance == 0) break :blk Slot.bind(to.sym);
+                defer far += 1;
+                break :blk Slot.bind(far);
+            },
         } };
         w.pos = @intCast(fixups_off);
         w.u32Le(0); // fixups_version
         w.u32Le(starts_offset);
         w.u32Le(imports_offset);
         w.u32Le(symbols_offset);
-        w.u32Le(@intCast(syms.len));
-        w.u32Le(1); // DYLD_CHAINED_IMPORT
+        w.u32Le(@intCast(syms.len + distant));
+        w.u32Le(if (distant == 0) 1 else 2); // DYLD_CHAINED_IMPORT, or with an addend
         w.u32Le(0); // uncompressed names
 
         w.u32Le(4); // only __DATA has chains
@@ -332,9 +344,14 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
 
         var pool: wire.Writer = .{ .buf = img[@intCast(fixups_off + symbols_offset)..], .pos = 1 };
         w.pos = @intCast(fixups_off + imports_offset);
-        for (syms, imports.ordinals) |sym, ordinal| {
-            const name = (try ssa.Import.parse(sym)).name;
-            w.u32Le((@as(u32, @intCast(pool.pos)) << 9) | ordinal);
+        const words = try allocator.alloc(u32, syms.len);
+        defer allocator.free(words);
+        for (syms, imports.ordinals, words) |sym, ordinal, *word| {
+            const import = try ssa.Import.parse(sym);
+            const name = import.name;
+            word.* = (@as(u32, @intCast(pool.pos)) << 9) | @as(u32, @intFromBool(import.weak)) << 8 | ordinal;
+            w.u32Le(word.*);
+            if (distant != 0) w.u32Le(0);
             if (std.mem.startsWith(u8, name, "\x01")) {
                 pool.bytes(name[1..]);
             } else {
@@ -343,6 +360,10 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
             }
             pool.u8Byte(0);
         }
+        for (pointers) |p| if (p.target == .external and p.target.external.distance != 0) {
+            w.u32Le(words[p.target.external.sym]);
+            w.u32Le(@bitCast(p.target.external.distance));
+        };
         // The UUID skips the header page, so it covers the load commands' paths through these copies.
         for (imports.paths.keys()) |path| {
             pool.bytes(path);

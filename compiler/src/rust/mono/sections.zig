@@ -5,6 +5,7 @@ const std = @import("std");
 const ids = @import("../ids.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const data = @import("../items/data.zig");
+const Place = @import("../names/defs.zig").Place;
 const constants = @import("../code/constants.zig");
 const Coverage = @import("mod.zig").Coverage;
 const S = []const u8;
@@ -16,13 +17,13 @@ const Os = enum {
     linux,
     windows,
 
-    fn of(target: ssa.convention.Target) Os {
-        return switch (target) {
-            .apple_arm64 => .macos,
-            .aapcs64 => .linux,
-            // Tests on an x86-64 Mac.
-            .sysv => if (@import("builtin").os.tag.isDarwin()) .macos else .linux,
-            .win64 => .windows,
+    /// The system that the crate's cfg names. A crate without one is a test's, and runs here.
+    fn of(crate: anytype) error{GapLinkSection}!Os {
+        for (crate.options.cfg.values) |v| if (std.mem.eql(u8, v.key, "target_os")) return std.meta.stringToEnum(Os, v.value) orelse error.GapLinkSection;
+        return switch (@import("builtin").os.tag) {
+            .windows => .windows,
+            .linux => .linux,
+            else => .macos,
         };
     }
 };
@@ -91,13 +92,13 @@ fn trim(s: S) S {
 }
 
 /// Refuses a section that a static cannot be placed in.
-pub fn check(target: ?ssa.convention.Target, text: S) !void {
-    _ = try parse(.of(target orelse return error.GapLinkSection), text);
+pub fn check(crate: anytype, text: S) !void {
+    _ = try parse(try .of(crate), text);
 }
 
 /// Whether a function in this section runs like any other: only what lies among the rest of the code does.
-pub fn plainCode(target: ssa.convention.Target, text: S) bool {
-    return switch (Os.of(target)) {
+pub fn plainCode(crate: anytype, text: S) !bool {
+    return switch (try Os.of(crate)) {
         .macos => std.mem.startsWith(u8, text, "__TEXT,__text"),
         .linux, .windows => std.mem.startsWith(u8, text, ".text"),
     };
@@ -163,6 +164,7 @@ pub const Sections = struct {
         while (n != 0) {
             n -= 1;
             const crate = queue.q.db.crates[n];
+            const from = kept.items.len;
             for (crate.rows.items(.kind), 0..) |kind, i| {
                 if (kind != .static) continue;
                 const d = try Def.init(crate.options.id, @intCast(i));
@@ -170,9 +172,13 @@ pub const Sections = struct {
                 if (section == null and !data.hasAttribute(queue.q, d, "used")) continue;
                 if (queue.q.node(d) != .item_static or queue.q.node(d).item_static.value == .none) continue;
                 try kept.append(a, d);
-                const text = queue.q.text(section orelse continue);
+            }
+            // The rows of what a body holds come after those of its module.
+            std.mem.sort(Def, kept.items[from..], crate.rows.items(.place), earlier);
+            for (kept.items[from..]) |d| {
+                const text = queue.q.text(crate.metadata.items[d.index].link_section orelse continue);
                 // `bind` names the fault.
-                const spec = parse(.of(queue.out.target orelse continue), text) catch continue;
+                const spec = parse(Os.of(crate) catch continue, text) catch continue;
                 switch (spec) {
                     .start => try starts.append(a, .{ .def = d, .spec = spec }),
                     .data => |to| {
@@ -199,6 +205,11 @@ pub const Sections = struct {
             queue.placed(1) catch |err| try failedSince(queue, coverage, prior, d, err);
         }
         for (self.starts) |s| _ = self.functions(queue, s.def) catch |err| try failed(queue, coverage, s.def, err);
+    }
+
+    fn earlier(places: []const Place, x: Def, y: Def) bool {
+        const p, const q = .{ places[x.index], places[y.index] };
+        return if (p.buffer != q.buffer) @backingInt(p.buffer) < @backingInt(q.buffer) else @backingInt(p.node) < @backingInt(q.node);
     }
 
     fn failed(queue: anytype, coverage: ?*Coverage, d: Def, err: anyerror) !void {
@@ -236,8 +247,8 @@ pub const Sections = struct {
     }
 
     /// What the foreign static called `symbol` stands for, if it bounds a section.
-    pub fn bound(queue: anytype, symbol: S) !?constants.Image.Home {
-        const os = Os.of(queue.out.target orelse return null);
+    pub fn bound(queue: anytype, crate: u32, symbol: S) !?constants.Image.Home {
+        const os = Os.of(queue.q.db.crates[crate]) catch return null;
         const b = Bound.parse(os, symbol) orelse return null;
         // A record cannot say what else is in the section.
         queue.outside = true;
@@ -277,7 +288,7 @@ pub const Sections = struct {
             const instance = queue.ids.get(queue.pool.image(p.target).function.?) orelse return error.GapInstance;
             const count = queue.ts.items(queue.ts.get(instance.signature).sig.tys).len - 1;
             // Windows passes none.
-            if (count != 0 and Os.of(queue.out.target.?) == .windows) return error.GapLinkSection;
+            if (count != 0 and try Os.of(queue.q.db.crates[s.def.crate]) == .windows) return error.GapLinkSection;
             _ = try b.callIndirect(try b.fnPtr(try instance.pointer()), .void, all[0..count]);
         };
     }

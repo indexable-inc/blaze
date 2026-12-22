@@ -57,7 +57,7 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
     const index = @backingInt(p);
     const node = c.b.pats[index];
     if (node == .path) if (node.path.value.unwrap()) |e| {
-        if (try isConstant(c, node.path.path)) return constant(c, p, input, e);
+        if (try isConstant(c, e, node.path.path)) return constant(c, p, input, e);
         c.expr_ty[@backingInt(e)] = .unit;
         c.resolution[@backingInt(e)] = .builtin;
     };
@@ -190,35 +190,44 @@ fn named(c: anytype, pat: h.Pat) !?*const h.Path {
 }
 
 /// Whether a path without fields names a constant. A variant hides an associated constant.
-fn isConstant(c: anytype, path: *const h.Path) !bool {
-    const owner: Def = switch (path.base) {
+/// `Self::Column::Id`: an associated type names the enum. A constructor or a constant right below the base is found without one.
+fn throughType(path: *const h.Path) bool {
+    return path.rest.len > 1 and path.base != .lang and path.base != .expected;
+}
+
+fn isConstant(c: anytype, e: h.Expr, path: *const h.Path) !bool {
+    const owner: Def = if (throughType(path)) blk: {
+        const t = c.ts.get((try associated.before(c, e, path)).ty);
+        break :blk if (t == .adt) t.adt.def else return true;
+    } else switch (path.base) {
         .res => |r| switch (r) {
             .def => |d| switch (c.q.kind(d)) {
                 .const_, .assoc_const, .param_const, .trait, .param_type, .param_impl => return true,
                 .enum_, .struct_, .union_ => d,
                 .type_alias => blk: {
-                    const t = c.ts.get(try c.q.typeOf(d));
-                    break :blk if (t == .adt) t.adt.def else return true;
+                    var t = try c.q.typeOf(d);
+                    if (c.ts.tag(t) == .alias) t = try calls.normalized(c, try fold.subst(c.ts, t, try calls.freshArgs(c, d)));
+                    break :blk if (c.ts.tag(t) == .adt) c.ts.get(t).adt.def else return true;
                 },
                 else => return false,
             },
             .self_type, .self_constructor => |d| blk: {
                 if (c.q.kind(d) != .impl) return true;
-                const t = c.ts.get(try c.q.typeOf(d));
+                const t = c.ts.get(try associated.selfType(c, d));
                 break :blk if (t == .adt) t.adt.def else return true;
             },
             .prim => return true,
             else => return false,
         },
         .ty => |node| blk: {
-            const t = c.ts.get(try calls.normalized(c, try c.lowered(node)));
+            const t = c.ts.get(try calls.normalized(c, try c.lowered(node, null)));
             break :blk if (t == .adt) t.adt.def else return true;
         },
         .qualified => return true,
         .lang, .expected => return false,
     };
-    if (path.rest.len != 1) return path.rest.len != 0;
-    return (try c.q.adt(owner)).kind != .enum_ or try variantIndex(c, owner, path.rest[0]) == null;
+    if (path.rest.len == 0) return false;
+    return (try c.q.adt(owner)).kind != .enum_ or try variantIndex(c, owner, path.rest[path.rest.len - 1]) == null;
 }
 
 /// No implicit dereference applies: a constant can itself be a reference.
@@ -260,14 +269,24 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
     var raw: ?T = null;
     // `E::<u8>::V::<u8>`: only one of the two can have them.
     if (path.args.len > 1) return report(c, p, .other, t, .err);
-    const d: Def = switch (path.base) {
+    const d: Def = if (throughType(path)) blk: {
+        const node = c.b.pats[@backingInt(p)];
+        // Only a feature lets fields follow a path that starts with `<`.
+        if (node != .path and path.base == .qualified) return error.QualifiedPattern;
+        const at = if (node == .path) node.path.value.unwrap() else null;
+        const found = try associated.before(c, at orelse if (c.depth != 0) c.stack[c.depth - 1] else c.b.value, path);
+        if (c.ts.tag(found.ty) != .adt) return error.PatternKind;
+        fixed = found.ty;
+        raw = found.raw;
+        break :blk c.ts.get(found.ty).adt.def;
+    } else switch (path.base) {
         .res => |r| switch (r) {
             .def => |item| if (q.kind(item) != .type_alias) item else blk: {
                 const args = try calls.freshArgs(c, item);
                 if (path.args.len != 0 and path.args[0].on_owner != (path.rest.len != 0)) return report(c, p, .other, t, .err);
                 const said = if (path.args.len != 0) try associated.explicit(c, p, item, args, &path.args[0]) else args;
                 raw = try fold.subst(c.ts, try q.typeOf(item), said);
-                const aliased = try c.table.resolve(try fold.erase(c.ts, try fold.subst(c.ts, try q.typeOf(item), args)));
+                const aliased = try calls.normalized(c, try c.table.resolve(try fold.erase(c.ts, try fold.subst(c.ts, try q.typeOf(item), args))));
                 if (c.ts.tag(aliased) != .adt) return error.PatternKind;
                 fixed = aliased;
                 break :blk c.ts.get(aliased).adt.def;
@@ -275,7 +294,7 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
             .self_type, .self_constructor => |item| blk: {
                 if (q.kind(item) != .impl) return error.AbstractSelfPattern;
                 raw = try q.typeOf(item);
-                const self = try fold.erase(c.ts, raw.?);
+                const self = try associated.selfType(c, item);
                 if (c.ts.tag(self) != .adt) return error.NonAdtSelfPattern;
                 fixed = self;
                 break :blk c.ts.get(self).adt.def;
@@ -306,8 +325,7 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
     const variant = if (q.kind(d) == .constructor) q.parent(d) orelse return error.ConstructorParent else d;
     const owner = switch (q.kind(variant)) {
         .variant => q.parent(variant) orelse return error.VariantParent,
-        .struct_, .enum_ => variant,
-        .union_ => return error.UnionPatternSafety,
+        .struct_, .union_, .enum_ => variant,
         else => return error.PatternKind,
     };
     return .{ .variant = variant, .owner = owner, .fixed = fixed, .raw = raw };
@@ -333,7 +351,7 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
     try calls.bounds(c, c.b.value, owner, args);
     if (made) forgive(c, owed, goals);
     const i: u32 = if (adt.kind == .enum_) blk: {
-        const name = if (path.rest.len == 1 and variant == owner) path.rest[0] else if (path.rest.len == 0 and variant != owner) q.name(variant) else return error.EnumPatternPath;
+        const name = if (path.rest.len != 0 and variant == owner) path.rest[path.rest.len - 1] else if (path.rest.len == 0 and variant != owner) q.name(variant) else return error.EnumPatternPath;
         break :blk try variantIndex(c, owner, name) orelse return error.PatternVariant;
     } else if (path.rest.len == 0) 0 else return error.AssociatedPattern;
     const v = adt.variants[i];
@@ -368,6 +386,7 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
         },
         .struct_ => |x| {
             if (foreign and !x.rest) return error.NonExhaustiveRecordPattern;
+            if (adt.kind == .union_ and (x.rest or x.fields.len != 1)) return report(c, p, .other, t, .err);
             _ = try @import("mod.zig").indexFields(c, v.def, v.fields);
             var seen: IdMap(u32, void) = .empty;
             defer seen.deinit(c.a);
@@ -375,10 +394,10 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
                 const j = try @import("mod.zig").fieldIndex(c, v.def, v.fields, field.name) orelse return error.UnknownPatternField;
                 if ((try seen.getOrPut(c.a, j)).found_existing) return error.DuplicatePatternField;
                 const f = v.fields[j];
-                if (adt.kind == .struct_ and !try visible(q, f, c.b.owner)) return report(c, p, .private, t, .err);
+                if (adt.kind != .enum_ and !try visible(q, f, c.b.owner)) return report(c, p, .private, t, .err);
                 try visit(c, field.pat, try part(c, f, args, made), mode, depth);
             }
-            if (!x.rest and x.fields.len != v.fields.len) return error.MissingPatternFields;
+            if (adt.kind != .union_ and !x.rest and x.fields.len != v.fields.len) return error.MissingPatternFields;
         },
         else => unreachable,
     }

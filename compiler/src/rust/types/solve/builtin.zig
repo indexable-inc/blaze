@@ -220,7 +220,6 @@ fn constDestruct(s: anytype, tr: Def, t: Term, k: ty.Kind, condition: ty.Constne
         .adt => |a| {
             const adt = try s.q.adt(a.def);
             if (adt.flags.manually_drop or adt.flags.phantom_data) return yes;
-            if (adt.flags.owned_box) return error.ConstOwnedPointeeDrop;
             const drop = s.q.lang(.drop) orelse return error.MissingDropLangItem;
             const args = try s.ts.list(&.{.of(.ty, t)});
             const custom = s.selectImpl(drop, args) catch |err| return if (err == error.AmbiguousImpl and t.isLocal()) maybe else err;
@@ -230,6 +229,11 @@ fn constDestruct(s: anytype, tr: Def, t: Term, k: ty.Kind, condition: ty.Constne
                 if (answer.status != .yes) return answer;
             }
             if (adt.kind == .union_) return yes;
+            // The compiler drops what a box owns, and no field has that type.
+            if (adt.flags.owned_box) {
+                const answer = try req.prove(s, s.ts.items(a.args)[0].term());
+                if (answer.status != .yes) return answer;
+            }
         },
         .coroutine => return error.ConstCoroutineDrop,
         else => {},

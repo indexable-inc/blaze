@@ -1,4 +1,5 @@
 const std = @import("std");
+const general = @import("../../fast/general.zig").general;
 const Allocator = std.mem.Allocator;
 const ssa = @import("../../ir/ssa/mod.zig");
 const common = @import("../common.zig");
@@ -18,6 +19,7 @@ pub const CompiledModule = struct {
     globals_alignment: u32 = 1,
     owned_globals: []u8 = &.{},
     threads: ssa.Threads = .{},
+    sections: []const ssa.Section = &.{},
     global_patches: std.ArrayListUnmanaged(common.GlobalPatch) = .empty,
     extern_patches: std.ArrayListUnmanaged(common.ExternPatch) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
@@ -26,6 +28,7 @@ pub const CompiledModule = struct {
         a.free(self.owned_globals);
         a.free(self.data_pointers);
         a.free(self.threads.offsets);
+        ssa.Section.free(self.sections, a);
         self.global_patches.deinit(a);
         self.extern_patches.deinit(a);
         for (self.extern_syms.items) |name| a.free(name);
@@ -80,7 +83,7 @@ const Batch = struct {
         return m.functions.items[i].insts.len > m.functions.items[j].insts.len;
     }
     fn run(self: *const Batch, job: usize, _: *work_pool.WorkerCtx) void {
-        self.emit(std.heap.smp_allocator, self.order[job]);
+        self.emit(general, self.order[job]);
     }
     fn emit(self: *const Batch, a: Allocator, i: usize) void {
         const result = &self.results[i];
@@ -96,6 +99,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     out.globals = out.owned_globals;
     out.globals_alignment = m.globals_alignment;
     out.threads = try m.threads.dupe(a);
+    out.sections = try ssa.Section.dupe(m.sections.items, a);
     try out.extern_syms.ensureTotalCapacity(a, m.extern_syms.items.len);
     for (m.extern_syms.items) |name| out.extern_syms.appendAssumeCapacity(try a.dupe(u8, name));
     const count = m.functions.items.len;
@@ -103,7 +107,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     try out.fn_byte_lens.ensureTotalCapacity(a, count);
     try out.fn_frame_sizes.ensureTotalCapacity(a, count);
     const parallel = count >= 8;
-    const backing = if (parallel) std.heap.smp_allocator else a;
+    const backing = if (parallel) general else a;
     const results = try a.alloc(FunctionCode, count);
     defer a.free(results);
     @memset(results, .{});
@@ -175,6 +179,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     for (pointers, m.data_pointers.items) |*to, from| to.* = .{ .at = from.at, .target = switch (from.target) {
         .rodata => |offset| .{ .image = std.math.add(u32, out.code_len, offset) catch return error.RipOutOfRange },
         .global => |offset| .{ .global = offset },
+        .external => |place| .{ .external = place },
         .function => |id| .{ .image = if (id < count) out.fn_byte_offsets.items[id] else return error.UnsupportedOp },
     } };
     // Vtable entries hold signed offsets relative to the slot itself.

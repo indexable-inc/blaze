@@ -218,6 +218,7 @@ pub const JitError = X86.Error || jit_threads.Error || error{
     UnsupportedPlatform,
     TimerFailed,
     EmptyImage,
+    NeedsLoader,
     InvalidGlobalAlignment,
     UnresolvedExternSymbol,
     LibraryOpenFailed,
@@ -268,12 +269,11 @@ pub const JitArena = struct {
     }
 
     // Split names as the PE linker does, so a run and a build bind the same export.
-    fn importSymbol(name: [:0]const u8) ?*anyopaque {
+    fn importSymbol(import: ssa.Import, export_name: [*:0]const u8) ?*anyopaque {
         const pe = @import("pe_coff.zig");
-        const import = pe.Import.parse(name) catch return null;
-        const export_name = name[name.len - import.name.len ..].ptr;
+        const place = pe.Import.of(import) catch return null;
         inline for (pe.libraries, 0..) |library, group| {
-            if (import.group == group) return os_fast.moduleSymbol(library, export_name);
+            if (place.group == group) return os_fast.moduleSymbol(library, export_name);
         }
         return null;
     }
@@ -288,7 +288,7 @@ pub const JitArena = struct {
     fn lookup(allocator: Allocator, sym: []const u8) JitError!usize {
         const is_darwin = comptime builtin.os.tag.isDarwin();
         const rtld_default: ?*anyopaque = if (is_darwin) @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)))) else null;
-        const import = if (comptime builtin.os.tag == .windows) ssa.Import{ .name = sym } else ssa.Import.parse(sym) catch return error.UnresolvedExternSymbol;
+        const import = ssa.Import.parse(sym) catch return error.UnresolvedExternSymbol;
         var name = import.name;
         if (name.len != 0 and name[0] == 1) {
             name = name[1..];
@@ -303,8 +303,9 @@ pub const JitArena = struct {
         }
         const c_name = try allocator.dupeSentinel(u8, name, 0);
         defer allocator.free(c_name);
-        const found = if (comptime builtin.os.tag == .windows) importSymbol(c_name) else os_fast.dlsym(if (import.library) |path| try openLibrary(allocator, path) else rtld_default, c_name.ptr);
+        const found = if (comptime builtin.os.tag == .windows) importSymbol(import, c_name.ptr) else os_fast.dlsym(if (import.library) |path| try openLibrary(allocator, path) else rtld_default, c_name.ptr);
         const address = found orelse {
+            if (import.weak) return 0;
             if (builtin.is_test) std.debug.print("unresolved JIT symbol {s}\n", .{name});
             return error.UnresolvedExternSymbol;
         };
@@ -334,6 +335,7 @@ pub const JitArena = struct {
         var size: usize = if (lazy) |l| l.global_size else 256;
         const tail: usize = if (lazy != null) 64 else 0;
         size = @max(size, std.math.add(usize, compiled.globals.len, tail) catch return error.OutOfMemory);
+        if (ssa.Section.needLoader(compiled.sections)) return error.NeedsLoader;
         if (!ssa.Module.validGlobalAlignment(compiled.globals_alignment)) return error.InvalidGlobalAlignment;
         const gp_list: []const @import("common.zig").GlobalPatch = compiled.global_patches.items;
         const ep_list: []const @import("common.zig").ExternPatch = compiled.extern_patches.items;
@@ -359,8 +361,14 @@ pub const JitArena = struct {
         errdefer allocator.rawFree(globals, alignment, @returnAddress());
         @memcpy(globals[0..compiled.globals.len], compiled.globals);
         @memset(globals[compiled.globals.len..], 0);
+        // Resolve before disabling write protection so lookup failures never leave JIT pages writable.
+        const addresses = try allocator.alloc(usize, names.len);
+        defer if (lazy == null) allocator.free(addresses);
+        errdefer if (lazy != null) allocator.free(addresses);
+        for (names, addresses) |sym, *address| address.* = try lookup(allocator, sym);
         for (compiled.data_pointers) |p| {
             const address = switch (p.target) {
+                .external => |to| if (to.sym < names.len) addresses[to.sym] +% @as(usize, @bitCast(@as(isize, to.distance))) else return error.FnOutOfBounds,
                 .image => |offset| @intFromPtr(mem.ptr) + offset,
                 .global => |offset| @intFromPtr(globals.ptr) + offset,
             };
@@ -369,12 +377,6 @@ pub const JitArena = struct {
 
         const blocks: ?*jit_threads.Blocks = if (threads.offsets.len != 0) try .create(threads, globals[0..compiled.globals.len]) else null;
         errdefer if (blocks) |b| b.destroy();
-
-        // Resolve before disabling write protection so lookup failures never leave JIT pages writable.
-        const addresses = try allocator.alloc(usize, names.len);
-        defer if (lazy == null) allocator.free(addresses);
-        errdefer if (lazy != null) allocator.free(addresses);
-        for (names, addresses) |sym, *address| address.* = try lookup(allocator, sym);
 
         {
             executable.beginWrite();

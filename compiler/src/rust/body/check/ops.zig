@@ -35,12 +35,26 @@ fn hasSize(c: anytype, e: E, v: T) bool {
     return false;
 }
 
+/// `Box<?E>` for a `Box<dyn Error>`, where `?E` has a size and so is not the object itself.
+fn turnsToObject(c: anytype, e: E, x: ty.Kind, y: ty.Kind) bool {
+    if (x != .adt or y != .adt or x.adt.def != y.adt.def) return false;
+    for (c.ts.items(x.adt.args), c.ts.items(y.adt.args)) |u, v| {
+        if (u.sort != .ty or v.sort != .ty) continue;
+        const from = c.table.shallow(u.term());
+        const k = c.ts.get(from);
+        if (k == .infer and k.infer.kind == .general and c.ts.tag(c.table.shallow(v.term())) == .dynamic and hasSize(c, e, from)) return true;
+    }
+    return false;
+}
+
 fn unsizes(c: anytype, e: E, from: T, to: T) !bool {
     const a = c.table.shallow(from);
     const b = c.table.shallow(to);
     const x = c.ts.get(a);
     const y = c.ts.get(b);
     const structural = x == .adt and y == .adt and x.adt.def == y.adt.def;
+    // Relating `K<T>` to `K<?P>` would choose `?P`, which a goal can already say is `T::P`.
+    if (comptime @hasField(@TypeOf(c.*), "waits")) if (structural and (c.ts.flags(try c.table.resolve(a)).has_infer or c.ts.flags(try c.table.resolve(b)).has_infer)) try calls.solve(c, false);
     if (structural and try eq(&c.table, a, b)) return false;
     // `&1` is a `&dyn Debug` whichever integer it turns out to be, and so is `&e` once `e` is known to have a size.
     if ((y == .dynamic or structural or x == .param) and !(x == .infer and x.infer.kind == .general and !(y == .dynamic and hasSize(c, e, a))) and y != .infer and a != b) {
@@ -49,6 +63,8 @@ fn unsizes(c: anytype, e: E, from: T, to: T) !bool {
         const tr = c.q.lang(.unsize) orelse return error.MissingUnsize;
         const args = try c.ts.list(&.{ .of(.ty, a), .of(.ty, b) });
         const pred = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
+        // `&Class<T>` can still deref to `&Class<T::Parent>`.
+        if (structural and try @import("join.zig").refutes(c, .unsize, a, b)) return false;
         try c.pending.append(c.a, .{ .at = e, .pred = pred });
         return true;
     }
@@ -80,6 +96,11 @@ pub fn outer(c: anytype, term: T) !T {
 
 /// Rewrites both sides' aliases, or says that one waits for a variable.
 fn settle(c: anytype, e: E, a: *T, b: *T) !bool {
+    // A variable inside can be bound to an alias, which only the resolved type shows.
+    for ([_]*T{ a, b }) |t| if (c.ts.flags(t.*).has_infer) {
+        const known = try c.table.resolve(t.*);
+        if (c.ts.flags(known).has_alias) t.* = known;
+    };
     if (!c.ts.flags(a.*).has_alias and !c.ts.flags(b.*).has_alias) return true;
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return false;
     var s = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
@@ -93,9 +114,25 @@ fn settle(c: anytype, e: E, a: *T, b: *T) !bool {
     return true;
 }
 
+fn undecided(c: anytype, t: T) bool {
+    const p = c.ts.get(t);
+    return p == .ref and c.ts.tag(c.table.shallow(p.ref.ty)) == .infer;
+}
+fn object(c: anytype, t: T) bool {
+    return switch (c.ts.get(t)) {
+        inline .ref, .ptr => |p| c.ts.tag(c.table.shallow(p.ty)) == .dynamic,
+        else => false,
+    };
+}
+
 pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
     var a = try outer(c, from);
     var b = try outer(c, to);
+    // `hasSize` reads goals by their variable, and `|x: &_|` has just made two into one.
+    if (undecided(c, a) and object(c, b)) {
+        try calls.solve(c, false);
+        a = try outer(c, a);
+    }
     if (a == ty.Term.never and a != b) {
         if (c.ts.tag(b) == .infer) try c.diverging.append(c.a, b);
         try c.adjust(e, .never_to_any, b);
@@ -125,7 +162,8 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             const r = c.ts.get(v).ref;
             mutable = mutable and r.mutability == .mut;
             if (!mutable and m == .mut) break;
-            v = c.table.shallow(r.ty);
+            // `&unsafe { v.get_unchecked(0) }`: what the index gives is a variable until its goal is solved.
+            v = try calls.known(c, r.ty);
             count += 1;
             // Only the outermost reference unsizes: `&&[u8; 2]` is no `&[u8]`.
             const unsize = count == 1 and try unsizes(c, e, v, target);
@@ -178,7 +216,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             }
         }
     }
-    if (try eq(&c.table, a, b)) return c.table.shallow(b);
+    if (!turnsToObject(c, e, x, y) and try eq(&c.table, a, b)) return c.table.shallow(b);
     if (!settled and (c.ts.flags(a).has_alias or c.ts.flags(b).has_alias)) {
         // An alias that waits for a variable is compared once it is known.
         const mark = c.pending.items.len;
@@ -239,7 +277,8 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
 /// Whether the language, not a trait, gives an operand its operators.
 fn builtin(ts: ty.Types, v: T) bool {
     return switch (ts.get(v)) {
-        .prim => |p| p != .str,
+        // `!` has the impls of the library.
+        .prim => |p| p != .str and p != .never,
         .infer => |x| x.kind != .general,
         else => false,
     };
@@ -323,6 +362,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         },
         .unary => |x| {
             const v = try calls.known(c, try c.hinted(x.value, if (x.op == .deref) null else expected));
+            if (x.op == .deref and operator.mutating(c, e)) try operator.mutateValue(c, x.value);
             if (x.op == .deref) return switch (c.ts.get(v)) {
                 .ptr => |r| r.ty,
                 .ref => |r| r.ty,
@@ -345,6 +385,11 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const right = try calls.known(c, try c.expr(x.rhs, want));
             // The library's impl for raw pointers compares them with this same operator.
             const raw = comparison(x.op) and c.ts.tag(left) == .ptr and c.ts.tag(right) == .ptr;
+            // An operand that ends the function is a `bool` too.
+            if (logical and (left == T.never or right == T.never)) {
+                for ([_]T{ left, right }) |t| if (t != T.never and !try eq(&c.table, t, .bool)) return c.fault(e, .mismatched_types, t, .bool);
+                return .bool;
+            }
             if (!raw and (!builtin(c.ts, left) or !builtin(c.ts, right))) {
                 const out = try operator.binary(c, e, x, left, right, assign);
                 if (!assign and !comparison(x.op)) try throughReference(c, e, x.op, left, right, out);
@@ -357,7 +402,8 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         },
         .assign => |x| {
             try place(c, x.lhs);
-            _ = try c.expr(x.rhs, try c.expr(x.lhs, null));
+            // `*m.lock().unwrap() = Some(Box::new(f))`: only a goal says what the guard points at.
+            _ = try c.expr(x.rhs, try calls.known(c, try c.expr(x.lhs, null)));
             return .unit;
         },
         .borrow => |x| {
@@ -711,6 +757,7 @@ pub fn validate(c: anytype) !void {
                 const rhs = class(c.ts, b);
                 // The right side coerced to the pointer when it was checked: `b` is what it was before.
                 if (comparison(x.op) and c.ts.tag(a) == .ptr) continue;
+                if (x.op == .and_ or x.op == .or_) if (a == T.never or b == T.never) continue;
                 if (k == .other or rhs == .other) return error.OverloadedBinary;
                 const valid = switch (x.op) {
                     .shl, .shr => integer(k) and integer(rhs),

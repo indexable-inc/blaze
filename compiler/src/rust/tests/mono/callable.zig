@@ -39,6 +39,9 @@ test "rust.code closures as function pointers" {
     for ([_][]const u8{
         "fn f()->i32{let p:fn(i32)->i32=|x|x+1; p(36)}",
         "fn f()->i32{let p:fn()->i32=||37; p()}",
+        // A constant that is an argument itself, not through a local.
+        "fn at(g:fn()->i32,n:i32)->i32{g()+n} fn add()->i32{30} const J:fn()->i32=||1; const K:fn()->i32=add; fn f()->i32{at(J,2)+at(K,4)}",
+        "enum O<T>{N,S(T)} impl<T> O<T>{fn or(self,d:T)->T{match self{O::S(x)=>x,O::N=>d}}} const J:fn()->i32=||37; fn f()->i32{let o:O<fn()->i32> =O::N; o.or(J)()}",
         // The same closure behind a safe and an unsafe pointer, and behind generic arguments.
         "fn f()->i32{let c=|x:i32,y:i32|x-y; let p:fn(i32,i32)->i32=c; let q:unsafe fn(i32,i32)->i32=c; p(40,20)+unsafe{q(20,3)}}",
         "fn pick<T>(b:bool)->fn(T,T)->T{if b {|x,_|x} else {|_,y|y}} fn f()->i32{pick::<i32>(true)(30,1)+(pick::<u8>(false)(1,7) as i32)}",

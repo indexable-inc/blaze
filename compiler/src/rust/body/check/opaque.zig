@@ -72,14 +72,56 @@ fn Names(comptime C: type) type {
     };
 }
 
-/// The value of an alias may only have the parameters that the alias was named with.
+/// The value of an alias may only have the parameters that the alias was named with, and has to
+/// meet its bounds by what the alias says of them.
 pub fn closed(c: anytype) !void {
     for (c.hidden.items) |x| {
         const args = x.args orelse continue;
         var w: Closed(@TypeOf(c)) = .{ .c = c, .args = c.ts.items(args) };
         _ = try w.visit(x.ty);
         if (w.other) |t| return c.fault(c.b.value, .opaque_parameters, x.ty, t);
+        if (comptime !@hasField(@TypeOf(c.q.*), "db")) continue;
+        const outlives = @import("../../types/outlives.zig");
+        const of = @import("../../types/query.zig").definer(c.q, x.def) orelse return error.MissingOpaqueParent;
+        var values: Values(@TypeOf(c)) = .{ .c = c, .own = x.def };
+        var bounds: @import("std").ArrayList(T) = .empty;
+        defer bounds.deinit(c.a);
+        for (try c.q.itemBounds(x.def)) |p| {
+            if (outlives.is(c.ts, p)) continue;
+            var k = c.ts.get(try fold.eraseFree(c.ts, try fold.subst(c.ts, p, args)));
+            switch (k) {
+                inline .is_trait, .is_projection => |*b| {
+                    const items = c.ts.items(b.args);
+                    const rest = c.ts.items(try values.visit(b.args));
+                    // Only here does the alias stand for its value: `impl PartialEq<L>` in L is about the name.
+                    const subject = if (items[0].term() == try c.ts.make(.{ .alias = .{ .kind = .opaque_, .def = x.def, .args = args } })) x.ty else rest[0].term();
+                    b.args = try @import("../../types/solve/root.zig").concat(c.ts, &.{.of(.ty, subject)}, rest[1..]);
+                    if (comptime @hasField(@TypeOf(b.*), "term")) b.term = .of(b.term.sort, try values.visit(b.term.term()));
+                },
+                else => return error.InvalidBoundGoal,
+            }
+            try bounds.append(c.a, try c.ts.make(k));
+        }
+        const env = try fold.erase(c.ts, try fold.subst(c.ts, try @import("calls.zig").clauses(c, of), args));
+        try @import("../../items/wf.zig").given(c, env, x.ty, bounds.items);
     }
+}
+
+/// Every other opaque type that the body gives a value has it.
+fn Values(comptime C: type) type {
+    return struct {
+        c: C,
+        own: @import("../../ids.zig").Def,
+
+        pub fn visit(w: *@This(), t: T) anyerror!T {
+            const ts = w.c.ts;
+            if (!ts.flags(t).has_alias) return t;
+            const k = ts.get(t);
+            if (k == .alias and k.alias.kind == .opaque_ and k.alias.def != w.own)
+                for (w.c.hidden.items) |x| if (x.def == k.alias.def and x.args != null and x.args.? == k.alias.args) return x.ty;
+            return fold.mapChildren(ts, t, w);
+        }
+    };
 }
 
 fn Closed(comptime C: type) type {

@@ -55,6 +55,17 @@ pub fn writtenIn(c: anytype, env: Term) !void {
     }
 }
 
+/// Judges the value `t` that a body gives to an alias's opaque type, and `bounds`, under the alias's
+/// clauses `env`: who names the alias knows no others.
+pub fn given(c: anytype, env: Term, t: Term, bounds: []const Term) !void {
+    var w: Checker(@TypeOf(c.q), @TypeOf(c)) = .{ .q = c.q, .a = c.a, .owner = c.b.owner, .at = c.b.owner, .ts = c.ts, .env = env, .body = c, .value = true };
+    // The body's own goals owe the lifetimes.
+    const owed = c.table.owed.items.len;
+    defer c.table.owed.shrinkRetainingCapacity(owed);
+    for (bounds) |p| try w.prove(p);
+    try w.type_(t);
+}
+
 /// An impl is in its trait's crate or in one whose type it names. While a
 /// macro there has not run, that no impl exists is not known.
 pub fn unexpanded(q: anytype, ts: ty.Types, goal: Term) !bool {
@@ -90,6 +101,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
         body: Body,
         /// The body's node that a fault names.
         node: usize = 0,
+        /// The type is the body's value, not one that it writes.
+        value: bool = false,
         ts: ty.Types = undefined,
         env: Term = .no_args,
         refused: bool = false,
@@ -347,6 +360,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 },
                 .alias => |x| {
                     for (try c.q.predicates(x.def)) |p| try c.declared(p, x.args);
+                    if (x.kind == .opaque_) if (query.definer(c.q, x.def)) |of| if (c.q.kind(of) == .type_alias)
+                        for (try c.q.predicates(of)) |p| try c.declared(p, x.args);
                     // The new goal has a binder of its own, which would catch the lifetime.
                     if (x.kind == .projection and c.ts.flags(x.args).outer == 0) {
                         const tr = c.q.parent(x.def) orelse return error.MissingProjectionParent;
@@ -354,6 +369,9 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                         try c.prove(try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = args, .polarity = .positive, .constness = .not } }));
                     }
                 },
+                // It runs under the clauses that hold where it is written.
+                inline .fn_def, .closure, .coroutine, .coroutine_closure => |x| if (Body != void) if (c.value)
+                    for (c.ts.items(try c.body.clauses(x.def))) |p| try c.declared(p.term(), x.args),
                 // A constant's own expression is checked as a body.
                 .ct_unevaluated => return t,
                 else => {},
@@ -417,7 +435,11 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             if (answer.status == .no and try unexpanded(c.q, c.ts, answer.failed orelse goal)) return error.GapUnexpandedMacro;
             if (Body != void) switch (answer.status) {
                 .yes => return,
-                .no => return c.body.report(c.body.b.ty_nodes[c.node], .unsatisfied_bound, goal, answer.failed orelse .err),
+                .no => {
+                    const failed: Term = answer.failed orelse .err;
+                    if (c.value) return c.body.fault(c.body.b.value, .unsatisfied_bound, goal, failed);
+                    return c.body.report(c.body.b.ty_nodes[c.node], .unsatisfied_bound, goal, failed);
+                },
                 .ambiguous => return error.GapWellFormedAmbiguous,
                 .overflow => return error.ObligationOverflow,
             };

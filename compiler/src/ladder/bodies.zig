@@ -358,7 +358,7 @@ fn one(fault: *?Fault, a: A, ts: ty.Types, q: *DB.Worker, d: rust.ids.Def, cache
 
 pub fn run(a: A, io: std.Io, roots: []const Str, opts: ladder.Options, w: *std.Io.Writer) !u8 {
     if (opts.all_files or opts.oracle) return error.BodiesRequirePackageRoots;
-    return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, .bodies, opts.failures, w);
+    return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.target, .bodies, opts.failures, w);
 }
 
 test "rust.body rust.session body and flow measurements share one database and separate diagnostics" {
@@ -444,7 +444,7 @@ test "rust.body rust.session a row that waits for a refused item says why" {
     var db = try high.queries(1);
     var r: names.Result = .{};
     const targets = [_]?*names.Result{ null, &r };
-    try @import("items.zig").score(&high, &db, a, t.allocator, &targets, .items, .{}, &.{});
+    try @import("items.zig").score(&high, &db, a, t.allocator, &targets, .items, @import("mod.zig").here, .{}, &.{});
     var keys = try Keys.init(a, db.crates, &.{});
     try keys.make(1);
     try score(&high, &db, a, t.allocator, &targets, true, .{}, &keys);
