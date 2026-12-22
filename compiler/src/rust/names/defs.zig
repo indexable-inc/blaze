@@ -79,6 +79,8 @@ pub const Res = union(enum) {
     prim: @import("../types/ty.zig").Prim,
     /// `Self` in a trait, or in an impl.
     self_type: Def,
+    /// The explicit type in <T>::member. All segments await type checking.
+    qualified: Place,
     /// `Self(..)` or `Self { .. }` as a value.
     self_constructor: Def,
     /// The `pat_bind`, `param_self` or closure parameter that introduced the name.

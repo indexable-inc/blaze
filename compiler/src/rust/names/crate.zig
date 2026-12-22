@@ -219,8 +219,7 @@ pub const Crate = struct {
         const seg = c.segments(p, if (q.segments.len <= small.len) &small else try c.a.alloc(Symbol, q.segments.len));
         if (seg.len == 0) return .{ .res = .err };
         if (q.qself != .none and q.trait_len == 0) {
-            try c.fault(p, .gap, "qualified path without trait");
-            return .{ .res = .err };
+            return .{ .res = .{ .qualified = .{ .buffer = p.buffer, .node = q.qself } }, .unresolved = q.segments.len };
         }
         const global = q.global == .yes;
         var scope_id = c.scope(owner);
@@ -377,7 +376,7 @@ pub fn build(a: A, o: Options) !Crate {
 test "rust.names crate resolves an expanded item in a signature and a parameter in a body" {
     const fixture = struct {
         fn read(_: A, _: Str) anyerror!Str {
-            return "macro_rules! make { ($x:ident) => {pub struct $x;} } make!(A); fn f(x:A){x}";
+            return "macro_rules! make { ($x:ident) => {pub struct $x;} } make!(A); fn f(x:A){let _ = <A>::member; x}";
         }
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -390,7 +389,7 @@ test "rust.names crate resolves an expanded item in a signature and a parameter 
     try std.testing.expectEqual(0, c.faults().len);
     try std.testing.expectEqual(2, c.sources().len);
     try std.testing.expectEqual(3, c.children(c.table.root).len);
-    try std.testing.expectEqual(3, c.resolved);
+    try std.testing.expectEqual(5, c.resolved);
     const s = try c.intern("A");
     try std.testing.expectEqual(defs.Kind.struct_, c.row(c.lookup(c.table.root, .types, s).?.def).kind);
     try std.testing.expectEqual(defs.Kind.constructor, c.row(c.lookup(c.table.root, .values, s).?.def).kind);
