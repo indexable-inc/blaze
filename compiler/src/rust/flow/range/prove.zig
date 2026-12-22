@@ -392,7 +392,8 @@ fn Walk(comptime Q: type) type {
                             inline .array, .slice => |s| s.elem,
                             else => return error.GapRangeIndex,
                         },
-                        .subslice, .downcast => {},
+                        .subslice => |v| t = try @import("../paths.zig").part(w.ts, t, v),
+                        .downcast => {},
                     };
                     return t;
                 },

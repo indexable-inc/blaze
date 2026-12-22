@@ -1109,7 +1109,7 @@ pub fn Constraints(comptime Q: type) type {
                     break :blk t;
                 },
                 .field => |f| try s.field(t, variant.*, f.index, f.ty),
-                .subslice => t,
+                .subslice => |x| try @import("../paths.zig").part(s.ts, t, x),
                 .index, .constant_index => element(s.ts.get(t)) orelse error.GapRegionIndex,
                 .deref => switch (s.ts.get(t)) {
                     inline .ref, .ptr => |v| v.ty,
