@@ -189,6 +189,9 @@ pub const Cache = struct {
         return result;
     }
 
+    /// By unit. A macro crate has an identity once the scripts it needs ran.
+    pub const Collected = struct { outputs: []const ?host.Output, macros: []const ?Digest };
+
     /// Script dependencies do not enter the target crate namespace.
     /// Only visit units required to produce the selected targets' build outputs.
     pub fn required(a: A, units: []const Unit, targets: []const bool) ![]bool {
@@ -199,6 +202,8 @@ pub const Cache = struct {
         while (index != 0) {
             index -= 1;
             const unit = units[index];
+            // The crates that call a macro crate need its identity.
+            if (targets[index] and unit.target.kind == .proc_macro) need[index] = true;
             if (!need[index] and !targets[index]) continue;
             if (unit.build_script) |id| {
                 if (id >= index or units[id].target.kind != .build) return error.InvalidBuildOrder;
@@ -233,19 +238,21 @@ pub const Cache = struct {
         for (units, images) |unit, image| {
             if (image != null and unit.target.kind != .build) return error.UnexpectedHostImage;
         }
-        return self.collect(a, compiler, units, targets, Given{ .images = images });
+        return (try self.collect(a, compiler, units, targets, Given{ .images = images })).outputs;
     }
 
     /// Like execute, for a supply that can only name a script's image once its
     /// key is known. It gets the keys up to and including the script's. `supply.refused` decides whether a failed script ends the
     /// run. When it returns, that script and everything that needs its output
     /// stay null.
-    pub fn collect(self: *Cache, a: A, compiler: Digest, units: []const Unit, targets: []const bool, supply: anytype) ![]const ?host.Output {
+    pub fn collect(self: *Cache, a: A, compiler: Digest, units: []const Unit, targets: []const bool, supply: anytype) !Collected {
         const need = try required(a, units, targets);
         const outputs = try a.alloc(?host.Output, units.len);
         const metadata = try a.alloc(?[]const Env, units.len);
         @memset(outputs, null);
         @memset(metadata, null);
+        const macros = try a.alloc(?Digest, units.len);
+        @memset(macros, null);
         var planner = host.modules.Planner{ .a = a, .io = self.runner.io, .compiler = compiler, .cache = self };
         const ids = try a.alloc(Digest, units.len);
         const ready = try a.alloc(bool, units.len);
@@ -261,6 +268,7 @@ pub const Cache = struct {
             } else {
                 ids[index] = try planner.next(unit, ids[0..index], completed);
                 ready[index] = true;
+                if (unit.target.kind == .proc_macro) macros[index] = ids[index];
             }
             if (!ready[index] or unit.target.kind != .build) continue;
             for (unit.metadata_sources) |src| {
@@ -275,7 +283,7 @@ pub const Cache = struct {
                 metadata[index] = try result.metadata(a);
             }
         }
-        return outputs;
+        return .{ .outputs = outputs, .macros = macros };
     }
 
     fn supplied(self: *Cache, a: A, units: []const Unit, index: usize, keys: []const Digest, outputs: []const ?host.Output, metadata: []const ?[]const Env, supply: anytype) !?host.Output {

@@ -1,6 +1,7 @@
 //! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts DIR [--all] [--top=25]
 //! Compiles the build scripts that the pinned sysroot and the first 300 roots
 //! of DIR/top5000.tsv need (every root with --all), and runs each one confined.
+//! Compiles the programs that run their macro crates too, which later rungs start.
 //! Every later rung reads the stored outputs from DIR/host. Work already
 //! stored is not repeated. Run the installed program, not a build step: a long
 //! run must not hold one of the Mac's build slots. A refused script keeps "gap: build outputs".
@@ -71,17 +72,11 @@ const Live = struct {
             var ready = true;
             for (units[index].dependencies) |dep| {
                 if (units[dep.unit].target.kind != .proc_macro) continue;
-                const macros = host.images.macroProgram(keys[dep.unit]);
-                if (l.known(macros)) |r| {
+                if (l.known(host.images.macroProgram(keys[dep.unit]))) |r| {
                     l.builder.diagnostic = r.detail;
                     return error.MacroCrateRefused;
                 }
-                if (try files.hasFile(l.io, try l.builder.store.program(l.a, macros))) continue;
-                ready = false;
-                const name = try std.fmt.allocPrint(l.keep, "the macros of {s}-{s}", .{ units[dep.unit].package.name, units[dep.unit].package.version });
-                if (try l.want(macros, name)) continue;
-                errdefer _ = l.wanted.swapRemove(macros);
-                try l.builder.prepareMacros(l.a, units, dep.unit, macros, outputs);
+                if (!try l.macros(units, dep.unit, keys[dep.unit], outputs)) ready = false;
             }
             if (ready and !try l.want(id, try l.script(units[index]))) {
                 errdefer _ = l.wanted.swapRemove(id);
@@ -95,6 +90,18 @@ const Live = struct {
         return result;
     }
 
+    /// True when the program that runs the macros of unit `index` exists.
+    fn macros(l: *Live, units: []const Unit, index: usize, key: [32]u8, outputs: []const ?host.Output) !bool {
+        const id = host.images.macroProgram(key);
+        if (try files.hasFile(l.io, try l.builder.store.program(l.a, id))) return true;
+        const name = try std.fmt.allocPrint(l.keep, "the macros of {s}-{s}", .{ units[index].package.name, units[index].package.version });
+        if (try l.want(id, name)) return false;
+        errdefer _ = l.wanted.swapRemove(id);
+        l.builder.diagnostic = "";
+        try l.builder.prepareMacros(l.a, units, index, id, outputs);
+        return false;
+    }
+
     fn script(l: *Live, unit: Unit) !S {
         return std.fmt.allocPrint(l.keep, "{s}-{s}", .{ unit.package.name, unit.package.version });
     }
@@ -104,8 +111,21 @@ const Live = struct {
         l.a = a;
         l.package = package;
         l.waits = false;
-        const outputs = try l.cache.collect(a, l.builder.store.compiler, plan.units, plan.needed, l);
-        return .{ .outputs = outputs, .waits = l.waits };
+        const found = try l.cache.collect(a, l.builder.store.compiler, plan.units, plan.needed, l);
+        for (found.macros, plan.needed, 0..) |key, needed, i| {
+            // A script's own macros were wanted with it.
+            if (!needed) continue;
+            const id = host.images.macroProgram(key orelse continue);
+            if (l.known(id) != null) continue;
+            const ready = l.macros(plan.units, i, key.?, found.outputs) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                const name = try std.fmt.allocPrint(l.keep, "the macros of {s}-{s}", .{ plan.units[i].package.name, plan.units[i].package.version });
+                try l.refuse(id, .{ .script = name, .err = err, .plans = 1, .last = package, .detail = l.builder.diagnostic });
+                continue;
+            };
+            if (!ready) l.waits = true;
+        }
+        return .{ .outputs = found.outputs, .waits = l.waits };
     }
 
     /// Compiles everything wanted, first what most packages wait for.

@@ -47,6 +47,8 @@ pub const Answer = union(enum) {
     tokens: Tokens,
     /// The macro itself gave up. The program is wrong.
     panicked: Str,
+    /// The macro emitted this error.
+    reported: Str,
     /// Blaze could not run it.
     gap: Str,
 };
@@ -127,10 +129,13 @@ pub fn single(c: *Crate, x: Expander, macro: Def, at: Place, args: tree.Range) !
 }
 
 pub fn accept(c: *Crate, call: Call, answer: Answer) !?Tokens {
-    const name = c.text(c.row(call.macro).name);
+    // People know a derive by the name they write, not by its function.
+    const macro = c.home(call.macro).metadata.items[call.macro.index].procedural orelse return error.MissingMacro;
+    const name = c.text(if (macro == .derive) macro.derive.name else c.row(call.macro).name);
     switch (answer) {
         .tokens => |tokens| return tokens,
         .panicked => |why| try c.fault(call.at, .compile_error, try std.fmt.allocPrint(c.a, "{s} panicked: {s}", .{ name, why })),
+        .reported => |why| try c.fault(call.at, .compile_error, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ name, why })),
         .gap => |why| try c.fault(call.at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ name, why })),
     }
     return null;
@@ -353,7 +358,7 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         .{ "use m::Show; #[derive(Show)] struct A;", 1, &.{"struct A ;"}, &.{} },
         .{ "#[derive(m::Show, m::Show)] #[show(x)] struct A { #[show] a: u8, #[cfg(no)] b: u8 }", 1, &.{ "# [ show ( x ) ] struct A { # [ show ] a : u8 , }", "# [ show ( x ) ] struct A { # [ show ] a : u8 , }" }, &.{} },
         .{ "#[cfg_attr(all(), derive(m::Show), show = \"y\")] pub enum E { #[default] A, #[cfg(no)] B { x: u8 }, C(#[cfg(no)] u8, #[cfg(all())] u8) }", 1, &.{"# [ show = \"y\" ] pub enum E { # [ default ] A , C ( # [ cfg ( all ( ) ) ] u8 ) }"}, &.{} },
-        .{ "/// Text\n#[derive(m::Show)] struct A<#[show] T: Copy>(T);", 1, &.{"# [ doc = \" Text\" ] struct A < # [ show ] T : Copy > ( T ) ;"}, &.{} },
+        .{ "/// Text\n#[derive(m::Show)] struct A<#[show] T: m::S>(T);", 1, &.{"# [ doc = \" Text\" ] struct A < # [ show ] T : m :: S > ( T ) ;"}, &.{} },
         // Both calls share a batch. What they declare is resolved before a derive runs.
         .{ "use names::Show; m::build!{ mod names { pub use m::Show; } } m::build!{ struct B; } #[derive(Show)] struct A;", 2, &.{ "mod names { pub use m :: Show ; }", "struct B ;", "struct A ;" }, &.{} },
         .{ "m::build!{ #[derive(m::Show)] struct B; }", 2, &.{ "# [ derive ( m :: Show ) ] struct B ;", "struct B ;" }, &.{} },

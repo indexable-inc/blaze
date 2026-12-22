@@ -261,7 +261,7 @@ pub const Builder = struct {
             var runner = host.Runner{ .io = io, .worker = try self.store.tool(a, "worker"), .program = .{ .library = library } };
             errdefer self.diagnostic = runner.diagnostic;
             const env = try std.mem.concat(a, @import("../package/model.zig").Env, &.{ unit.env, &.{.{ .name = "BLAZE_MACRO_HOST", .value = library }} });
-            const packet = try host.batch.encode(a, requests, unit.package.dir, out, &.{}, unit.env);
+            const packet = try host.batch.encode(a, requests, unit.package.dir, null, &.{}, unit.env);
             const ran = try runner.expand(a, try self.store.program(a, id), unit.package.dir, out, env, packet);
             const response = try host.batch.answers(a, ran.stdout, requests);
             var next: usize = 0;

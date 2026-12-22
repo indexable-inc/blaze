@@ -39,7 +39,7 @@ fn optional(out: *std.ArrayList(u8), a: A, v: ?S) !void {
     try out.append(a, @intFromBool(v == null));
     if (v) |bytes| try blob(out, a, bytes);
 }
-pub fn encode(a: A, requests: []const Request, source: S, out_dir: S, reads: []const S, env: anytype) !S {
+pub fn encode(a: A, requests: []const Request, source: S, out_dir: ?S, reads: []const S, env: anytype) !S {
     if (requests.len == 0 or requests.len > 4096) return error.InvalidMacroBatch;
     var out: std.ArrayList(u8) = .empty;
     try field(&out, a, u32, @intCast(requests.len));
@@ -47,15 +47,17 @@ pub fn encode(a: A, requests: []const Request, source: S, out_dir: S, reads: []c
     try field(&out, a, u32, @intCast(reads.len + 1));
     try blob(&out, a, source);
     for (reads) |root| try blob(&out, a, root);
-    try field(&out, a, u32, @intCast(env.len + 2));
+    try field(&out, a, u32, @intCast(env.len + 1 + @intFromBool(out_dir != null)));
     for (env) |v| {
         try blob(&out, a, v.name);
         try blob(&out, a, v.value);
     }
     try blob(&out, a, "CARGO_MANIFEST_DIR");
     try blob(&out, a, source);
-    try blob(&out, a, "OUT_DIR");
-    try blob(&out, a, out_dir);
+    if (out_dir) |dir| {
+        try blob(&out, a, "OUT_DIR");
+        try blob(&out, a, dir);
+    }
     for (requests) |request| {
         try field(&out, a, u32, request.index);
         for (request.globals) |span| {
@@ -164,14 +166,19 @@ fn refuse(out: *std.ArrayList(u8), a: A, what: S, err: anyerror) !void {
     try blob(out, a, try std.mem.concat(a, u8, &.{ @errorName(err), if (what.len == 0) "" else " ", what[0..@min(what.len, 1024)] }));
 }
 
-/// What `serve` wrote for `requests`, in their order.
-pub fn answers(a: A, bytes: S, requests: []const Request) ![]const Answer {
-    var r = b.Reader{ .rest = bytes };
-    const out = try a.alloc(Answer, requests.len);
-    for (out, requests) |*answer, request| {
+/// Reads what `serve` wrote, one answer for each request, in their order.
+pub const Reading = struct {
+    bytes: b.Reader,
+
+    /// `bytes` alone read again as the same answer.
+    pub const One = struct { answer: Answer, bytes: S };
+
+    pub fn next(self: *Reading, a: A, request: Request) !One {
+        const r = &self.bytes;
+        const start = r.rest;
         const status = try r.number(u8);
         if (status >= std.meta.fieldNames(Status).len) return error.InvalidBridgeTag;
-        answer.* = switch (@as(Status, @fromBackingInt(status))) {
+        const answer: Answer = switch (@as(Status, @fromBackingInt(status))) {
             .expanded => blk: {
                 const frame = try r.take(try r.number(u64));
                 const sent = request.sent();
@@ -189,8 +196,19 @@ pub fn answers(a: A, bytes: S, requests: []const Request) ![]const Answer {
             .refused => .{ .refused = try r.text() },
             .positions => if (request.spans.len != 0) return error.InvalidBridgeTag else .positions,
         };
+        return .{ .answer = answer, .bytes = start[0 .. start.len - r.rest.len] };
     }
-    if (r.rest.len != 0) return error.TrailingBridgeData;
+
+    pub fn end(self: *const Reading) !void {
+        if (self.bytes.rest.len != 0) return error.TrailingBridgeData;
+    }
+};
+
+pub fn answers(a: A, bytes: S, requests: []const Request) ![]const Answer {
+    var reading: Reading = .{ .bytes = .{ .rest = bytes } };
+    const out = try a.alloc(Answer, requests.len);
+    for (out, requests) |*answer, request| answer.* = (try reading.next(a, request)).answer;
+    try reading.end();
     return out;
 }
 

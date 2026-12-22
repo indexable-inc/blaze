@@ -217,6 +217,7 @@ test {
 pub const modules = @import("modules.zig");
 pub const images = @import("images.zig");
 pub const macros = @import("macros.zig");
+pub const expander = @import("expander.zig");
 test {
     _ = macros;
 }

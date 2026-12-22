@@ -47,18 +47,31 @@ pub fn defined(a: A, io: std.Io, unit: Unit) ![]const Macro {
     try symbols.init(a);
     const c = try a.create(names.Crate);
     c.* = try names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = unit.crate_name, .file = unit.root, .read = read, .edition = unit.edition, .cfg = .{ .flags = flags.items, .values = values.items, .features = unit.features } });
-    var out: std.ArrayList(Macro) = .empty;
+    const text = try read(a, unit.root);
+    const list = try registered(a, c);
+    const out = try a.alloc(Macro, list.len);
+    for (out, list) |*m, found| {
+        const row = c.row(found.def);
+        const start = c.view(row.place.buffer).tokens.starts.?[@backingInt(c.ast(row.place.buffer).token(row.place.node))];
+        m.* = .{ .name = c.text(row.name), .kind = found.kind, .location = locate(unit.root, text, start, start, def_site) };
+    }
+    return out;
+}
+
+pub const Registered = struct { def: ids.Def, kind: Kind };
+
+/// In the order that numbers them in the program, however much of the crate resolved.
+pub fn registered(a: A, c: *const names.Crate) ![]const Registered {
+    var out: std.ArrayList(Registered) = .empty;
     for (c.rows.items(.kind), 0..) |kind, i| {
-        const d = try ids.Def.init(@fromBackingInt(0), @intCast(i));
+        const d = try ids.Def.init(c.options.id, @intCast(i));
         const row = c.row(d);
         if (kind != .fn_ or row.parent != c.table.root) continue;
         const found: Kind = for ([_]struct { S, Kind }{ .{ "proc_macro", .bang }, .{ "proc_macro_attribute", .attribute }, .{ "proc_macro_derive", .derive } }) |pair| {
             if (stability.attribute(c, d, pair[0]) != null) break pair[1];
         } else continue;
         if (row.place.buffer != @as(ids.Buffer, @fromBackingInt(0))) return error.GeneratedMacroDefinition;
-        const start = c.view(row.place.buffer).tokens.starts.?[@backingInt(c.ast(row.place.buffer).token(row.place.node))];
-        const text = try read(a, unit.root);
-        try out.append(a, .{ .name = c.text(row.name), .kind = found, .location = locate(unit.root, text, start, start, def_site) });
+        try out.append(a, .{ .def = d, .kind = found });
     }
     return out.items;
 }
@@ -369,7 +382,7 @@ test "rust.host confined macro program expands the calls of a script" {
     const src = try at(a, root, "src");
     const out = try at(a, root, "macro_out");
     try std.Io.Dir.cwd().createDir(t.io, out, .default_dir);
-    const packet = try host.batch.encode(a, requests, src, out, &.{}, &.{});
+    const packet = try host.batch.encode(a, requests, src, null, &.{}, &.{});
     const ran = runner.expand(a, try at(a, root, "macro_program"), src, out, &.{.{ .name = "BLAZE_MACRO_HOST", .value = library }}, packet) catch |err| {
         std.debug.print("{s}\n", .{runner.diagnostic});
         return err;

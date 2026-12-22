@@ -1,4 +1,4 @@
-//! Outputs of build scripts that ran before, confined.
+//! Outputs of build scripts that ran before, confined, and the macros of the plan.
 const std = @import("std");
 const host = @import("../rust/host/mod.zig");
 const session = @import("../rust/session.zig");
@@ -8,7 +8,7 @@ const Io = std.Io;
 const S = []const u8;
 const A = std.mem.Allocator;
 
-/// Reads outputs of earlier runs. It never compiles or executes.
+/// Reads outputs of earlier runs. It never compiles, and starts only macros, confined.
 pub const Replay = struct {
     store: host.images.Store,
     cache: host.Cache,
@@ -39,6 +39,10 @@ pub const Replay = struct {
                 if (err != error.MissingHostTranscript) return err;
             }
         };
-        plan.scripts = try self.cache.collect(a, self.store.compiler, plan.units, plan.needed, Supply{ .a = a, .store = store });
+        const found = try self.cache.collect(a, self.store.compiler, plan.units, plan.needed, Supply{ .a = a, .store = store });
+        plan.scripts = found.outputs;
+        const macros = try a.create(host.expander.Macros);
+        macros.* = try .stored(a, self.store, self.cache.store.?, found.macros);
+        plan.macros = macros;
     }
 };
