@@ -1058,6 +1058,16 @@ test "rust.flow the body around a closure checks the lifetimes that its signatur
     });
 }
 
+test "rust.flow an object names one type for a member however many bounds name it" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,T>(s:&mut (dyn J<'a,T,Item=&'a mut T>+'a))->&'a mut T{s.next()} trait I{type Item;fn next(&mut self)->Self::Item;} trait J<'a,T:'a>:I<Item=&'a mut T>{}", 0 },
+        .{ "fn f<'a>(s:B<&'a i32,G>){r(s)} auto trait Send{} fn r<X:Send>(x:X){} struct G; trait Q{} impl Q for G{} struct B<T,X>(*const T,X); impl<T,X:Q> Send for B<T,X>{}", 0 },
+    });
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f<'a,'b,T>(s:&mut (dyn J<'a,T,Item=&'a mut T>+'a))->&'b mut T{s.next()} trait I{type Item;fn next(&mut self)->Self::Item;} trait J<'a,T:'a>:I<Item=&'a mut T>{}", 521 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
