@@ -133,6 +133,8 @@ pub const Product = struct {
     fn tree(z: *Product, q: anytype, v: ty.Term, col: u32, depth: u32) anyerror!void {
         if (depth > 256) return error.PatternDepth;
         if (z.ts.tag(v) == .ct_int) {
+            // As a literal of such a type, it covers nothing that can be listed.
+            if (!patterns.listed(z.ts, z.ts.get(v).ct_int.ty)) return z.code.append(z.a, .no);
             const n = patterns.position(z.ts, v);
             return z.testField(col, try bounds(z.ts, z.b, q, z.ts.get(v).ct_int.ty), .{ .lo = n, .end = n + 1 });
         }
@@ -143,6 +145,16 @@ pub const Product = struct {
         var fields: ?[]const @import("../../ids.zig").Def = null;
         switch (z.ts.get(t)) {
             .tuple, .array => {},
+            .ref => return z.tree(q, parts[0].term(), col, depth + 1),
+            .slice => {
+                try z.testField(col, try bounds(z.ts, z.b, q, t), .{ .lo = parts.len, .end = parts.len + 1 });
+                for (parts, 0..) |part, i| {
+                    z.front(col, i);
+                    try z.tree(q, part.term(), try z.project(col, 0, i), depth + 1);
+                    try z.code.append(z.a, .and_);
+                }
+                return;
+            },
             .adt => |x| {
                 const adt = try q.adt(x.def);
                 if (adt.kind == .enum_) {
@@ -168,6 +180,13 @@ pub const Product = struct {
         return if (name == .empty) (@as(u64, 1) << 32) + i else @backingInt(name);
     }
 
+    /// Some arm tests this position from the front of a sequence.
+    fn front(z: *Product, col: u32, index: usize) void {
+        if (index < z.cols.items[col].prefix) return;
+        z.cols.items[col].prefix = index + 1;
+        if (!z.scanning) z.revisit = true;
+    }
+
     fn sequence(z: *Product, q: anytype, col: u32, t: ty.Ty, ps: []const hir.Pat, depth: u32) anyerror!void {
         const rest = for (ps, 0..) |child, j| {
             const node = z.b.pats[@backingInt(child)];
@@ -184,10 +203,7 @@ pub const Product = struct {
             if (j == rest or try patterns.irrefutable(z.b, child, depth + 1)) continue;
             if (array or j < rest) {
                 const index = if (j < rest) j else len - (ps.len - j);
-                if (index >= z.cols.items[col].prefix) {
-                    z.cols.items[col].prefix = index + 1;
-                    if (!z.scanning) z.revisit = true;
-                }
+                z.front(col, index);
                 try z.compile(q, child, try z.project(col, 0, index), depth + 1);
             } else {
                 if (z.scanning) {

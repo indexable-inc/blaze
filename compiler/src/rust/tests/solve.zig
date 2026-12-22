@@ -215,7 +215,8 @@ test "rust.body coverage of open domains and constants" {
     const defs = " #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait Copy{} impl Copy for usize{} impl Copy for u8{} #[lang=\"structural_peq\"] trait Same{} " ++
         "const A:u8=1; const B:u8=A+1; const Z:usize=0; const M:i8=-128; const T:&str=\"t\"; const L:&[u8;2]=b\"ab\"; const Y:&u8=&3; " ++
         "struct P(u8); impl Same for P{} impl P{const Q:P=P(1); const N:u8=7;} struct R(u8); const X:R=R(1); " ++
-        "enum E{F,G} impl E{const F:u8=0; const H:E=E::G; fn m(&self)->u8{match self{Self::F=>1,Self::G=>2}} fn n(self)->u8{match self{Self::H=>1,_=>2}}} impl Same for E{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} type W=E; struct J(E); impl Same for J{} impl J{const O:J=J(E::F); const T:J=J(E::G);} struct Y1<T>(T); impl<T> Y1<T>{const O:u8=1;} trait K{const C:u8;} const V:Pair=(1,true); type Pair=(u8,bool);";
+        "enum E{F,G} impl E{const F:u8=0; const H:E=E::G; fn m(&self)->u8{match self{Self::F=>1,Self::G=>2}} fn n(self)->u8{match self{Self::H=>1,_=>2}}} impl Same for E{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} type W=E; struct J(E); impl Same for J{} impl J{const O:J=J(E::F); const T:J=J(E::G);} struct Y1<T>(T); impl<T> Y1<T>{const O:u8=1;} trait K{const C:u8;} const V:Pair=(1,true); type Pair=(u8,bool); " ++
+        "const Bt:&bool=&true; const Sl:&[bool]=&[true]; const Nan:f64=0.0/0.0; const Np:(u8,f64)=(1,Nan); const Fp:(u8,f64)=(1,2.0); #[lang=\"eq\"] trait Eq<R:?S=Self>{fn eq(&self,o:&R)->bool;} impl Eq for str{fn eq(&self,_:&str)->bool{true}}";
     inline for ([_]struct { []const u8, ?Code }{
         .{ "fn f(x:usize)->u8{match x{0=>1,1..=9=>2,_=>3}}", null },
         .{ "fn f(x:usize)->u8{match x{0=>1,1..=9=>2}}", .non_exhaustive },
@@ -255,6 +256,17 @@ test "rust.body coverage of open domains and constants" {
         .{ "fn f(x:[E;24])->u8{match x{[E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F]=>1,_=>3}}", null },
         .{ "fn f(x:&[u8])->u8{match x{[b'!',b'E',b'L',b'E',b'M',b'E',b'N',b'T',..]=>1,[b'!',b'A',b'T',b'T',b'L',b'I',b'S',b'T',..]=>2,[b'?',..]=>3,_=>4}}", null },
         .{ "fn f(x:Pair)->u8{match x{V=>1,(_,true)=>2,(_,false)=>3}}", null },
+        .{ "fn f(x:&bool)->u8{match x{Bt=>1,false=>2}}", null },
+        .{ "fn f(x:&bool)->u8{match x{Bt=>1}}", .non_exhaustive },
+        .{ "fn f(x:&[bool])->u8{match x{Sl=>1,[false]|[]|[_,_,..]=>2}}", null },
+        .{ "fn f(x:&[bool])->u8{match x{Sl=>1,[]|[_,_,..]=>2}}", .non_exhaustive },
+        .{ "fn f(x:(u8,f64))->u8{match x{Fp=>1,(1..,_)=>2,(0,_)=>3}}", null },
+        .{ "fn f(x:(u8,f64))->u8{match x{Fp=>1,(2..,_)=>2,(0,_)=>3}}", .non_exhaustive },
+        .{ "fn f(x:f64)->u8{match x{Nan=>1,_=>2}}", .other },
+        .{ "fn f(x:f64)->u8{match x{0.0..Nan=>1,_=>2}}", .other },
+        .{ "fn f(x:(u8,f64))->u8{match x{Np=>1,_=>2}}", .other },
+        .{ "const fn f(x:&str)->u8{match x{\"a\"=>1,_=>2}}", .not_const },
+        .{ "const fn f(x:&[u8])->u8{match x{b\"a\"=>1,_=>2}}", null },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         try std.testing.expectEqual(case[1], try check(case[0] ++ defs));

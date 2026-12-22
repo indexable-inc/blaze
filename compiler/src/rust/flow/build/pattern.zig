@@ -4,6 +4,8 @@ const hir = @import("../../body/hir.zig");
 const ty = @import("../../types/ty.zig");
 const g = @import("../graph.zig");
 const adjust = @import("adjust.zig");
+const Variant = @import("facts.zig").Variant;
+const patterns = @import("../../body/passes/patterns.zig");
 
 const Subject = struct {
     t: ty.Ty,
@@ -27,8 +29,8 @@ const Subject = struct {
     fn scalar(s: anytype, t: ty.Ty) !void {
         if (s.ts.tag(t) != .prim) return error.GapNonIntegerPattern;
         switch (s.ts.get(t).prim) {
-            .bool, .char, .i8, .i16, .i32, .i64, .i128, .isize, .u8, .u16, .u32, .u64, .u128, .usize => {},
-            .f16, .f32, .f64, .f128, .never, .str => return error.GapNonIntegerPattern,
+            .bool, .char, .i8, .i16, .i32, .i64, .i128, .isize, .u8, .u16, .u32, .u64, .u128, .usize, .f16, .f32, .f64, .f128 => {},
+            .never, .str => return error.GapNonIntegerPattern,
         }
     }
 
@@ -125,6 +127,8 @@ const Subject = struct {
                 }
             },
             .path, .tuple_struct, .struct_, .slice => {
+                // A constant binds nothing.
+                if (constant(s, p) != null) return;
                 try self.destructured(s, p);
                 // The body checker proves irrefutability at let and parameter sites.
                 var fields = try Fields.aggregate(s, self, p, null);
@@ -169,7 +173,9 @@ const Subject = struct {
                 _ = flat.swapRemove(n);
                 try flat.appendSlice(s.a, s.h.list(r));
             },
-            .tuple, .path, .tuple_struct, .struct_ => n += 1,
+            .tuple, .path, .tuple_struct, .struct_ => if (constant(s, flat.items[n]) == null) {
+                n += 1;
+            } else return,
             else => return,
         };
         const std = @import("std");
@@ -206,20 +212,45 @@ const Subject = struct {
         };
     }
 
+    fn equal(self: Subject, s: anytype, o: hir.Origin, e: hir.Expr, yes: g.Block, no: g.Block) anyerror!void {
+        if (s.facts.values.get(e)) |v| {
+            const place = switch (self.value) {
+                .copy, .move => |x| x,
+                .constant => return error.GapPatternConstantDeref,
+            };
+            try same(s, o, place, self.t, v, no, 0);
+            return s.finish(.{ .goto = yes }, o);
+        }
+        if (patterns.textual(s.ts, self.t)) return self.text(s, o, e, yes, no);
+        try scalar(s, self.t);
+        if (try literal(s, self.t, e)) |bits| try s.branch(self.value, self.t, bits, yes, no, o) else try self.compare(s, o, .eq, e, yes, no);
+    }
+
+    fn text(self: Subject, s: anytype, o: hir.Origin, e: hir.Expr, yes: g.Block, no: g.Block) anyerror!void {
+        const eq = s.facts.textual orelse return error.GapNonIntegerPattern;
+        const mark = s.active.items.len;
+        const rhs = try s.operand(e);
+        const flag = try s.temp(.bool, o);
+        const at = @import("std").math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+        try s.operands.appendSlice(s.a, &.{ self.value, rhs });
+        const next = try s.block();
+        s.finish(.{ .call = .{
+            .callee = .{ .constant = .{ .ty = try s.ts.make(.{ .fn_def = .{ .def = eq.def, .args = eq.args } }), .value = .zero_sized } },
+            .args = .{ .start = at, .len = 2 },
+            .dest = flag,
+            .target = next,
+            .unwind = s.unwind(s.active.items.len),
+        } }, o);
+        s.start(next);
+        try settle(s, o, flag, mark, yes, no);
+    }
+
     fn compare(self: Subject, s: anytype, o: hir.Origin, op: g.BinaryOp, e: hir.Expr, yes: g.Block, no: g.Block) anyerror!void {
         const mark = s.active.items.len;
         const rhs = if (try literal(s, self.t, e)) |bits| try s.integer(self.t, bits) else try s.operand(e);
         const flag = try s.temp(.bool, o);
         try s.assign(flag, .{ .binary = .{ .op = op, .lhs = self.value, .rhs = rhs } }, o);
-        const pass = try s.block();
-        const fail = try s.block();
-        try s.branch(.{ .copy = flag }, .bool, 1, pass, fail, o);
-        s.start(pass);
-        try s.deaths(mark, o);
-        s.finish(.{ .goto = yes }, o);
-        s.start(fail);
-        try s.end(mark, o);
-        s.finish(.{ .goto = no }, o);
+        try settle(s, o, flag, mark, yes, no);
     }
 
     fn decide(raw: Subject, s: anytype, p: hir.Pat, yes: g.Block, no: g.Block, depth: usize) anyerror!void {
@@ -232,10 +263,7 @@ const Subject = struct {
         switch (s.h.pats[i]) {
             .wild => s.finish(.{ .goto = yes }, o),
             .bind => if (nested(s, p)) |sub| try self.decide(s, sub, yes, no, depth + 1) else s.finish(.{ .goto = yes }, o),
-            .value => |e| {
-                try scalar(s, self.t);
-                if (try literal(s, self.t, e)) |bits| try s.branch(self.value, self.t, bits, yes, no, o) else try self.compare(s, o, .eq, e, yes, no);
-            },
+            .value => |e| try self.equal(s, o, e, yes, no),
             .range => |r| {
                 try scalar(s, self.t);
                 if (r.start.unwrap()) |lo| {
@@ -263,6 +291,7 @@ const Subject = struct {
                 }
             },
             .path, .tuple_struct, .struct_, .slice => {
+                if (constant(s, p)) |e| return self.equal(s, o, e, yes, no);
                 var fields = try Fields.aggregate(s, self, p, no);
                 while (try fields.next(s)) |field| {
                     const pass = try s.block();
@@ -278,6 +307,102 @@ const Subject = struct {
         }
     }
 };
+
+/// Ends the temporaries of a test on both ways out.
+fn settle(s: anytype, o: hir.Origin, flag: g.Place, mark: usize, yes: g.Block, no: g.Block) anyerror!void {
+    const pass = try s.block();
+    const fail = try s.block();
+    try s.branch(.{ .copy = flag }, .bool, 1, pass, fail, o);
+    s.start(pass);
+    try s.deaths(mark, o);
+    s.finish(.{ .goto = yes }, o);
+    s.start(fail);
+    try s.end(mark, o);
+    s.finish(.{ .goto = no }, o);
+}
+
+/// Goes on in the current block when the value at `p` has the parts of `v`.
+fn same(s: anytype, o: hir.Origin, p: g.Place, t: ty.Ty, v: ty.Term, no: g.Block, depth: usize) anyerror!void {
+    if (depth >= 128) return error.GapPatternDepth;
+    const k = s.ts.get(v);
+    if (k == .ct_int) {
+        const n = k.ct_int;
+        const next = try s.block();
+        try Subject.scalar(s, t);
+        switch (s.ts.get(t).prim) {
+            .f16, .f32, .f64, .f128 => {
+                const mark = s.active.items.len;
+                const flag = try s.temp(.bool, o);
+                try s.assign(flag, .{ .binary = .{ .op = .eq, .lhs = .{ .copy = p }, .rhs = .{ .constant = .{ .ty = t, .value = .{ .term = v } } } } }, o);
+                try settle(s, o, flag, mark, next, no);
+            },
+            else => try s.branch(.{ .copy = p }, t, @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96, next, no, o),
+        }
+        return s.start(next);
+    }
+    if (k != .ct_tree) return error.GapConstantPatternPart;
+    const parts = s.ts.items(k.ct_tree.fields);
+    switch (s.ts.get(t)) {
+        .ref => |r| try same(s, o, try s.project(p, .deref), r.ty, parts[0].term(), no, depth + 1),
+        inline .array, .slice => |x, tag| {
+            const n = @import("std").math.cast(u32, parts.len) orelse return error.GapConstantPatternPart;
+            if (tag == .slice) try measure(s, o, p, .eq, n, no);
+            for (parts, 0..) |item, i| try same(s, o, try s.project(p, .{ .constant_index = .{ .offset = @intCast(i), .min_len = n, .from_end = false } }), x.elem, item.term(), no, depth + 1);
+        },
+        .tuple => |x| for (s.ts.items(x.elems), parts, 0..) |elem, item, i|
+            try same(s, o, try s.project(p, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), elem.term(), item.term(), no, depth + 1),
+        .adt => {
+            const whole = s.facts.variants.contains(.{ .t = t, .index = 0 }) and s.facts.variants.get(.{ .t = t, .index = 0 }).?.tag == null;
+            const index: u32 = if (whole) 0 else s.ts.get(parts[0].term()).ct_int.w0;
+            const info = s.facts.variants.get(.{ .t = t, .index = index }) orelse return error.GapConstantPatternPart;
+            const down = try within(s, o, p, info, index, no);
+            for (s.ts.items(info.elems), parts[@intFromBool(!whole)..], 0..) |elem, item, i|
+                try same(s, o, try s.project(down, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), elem.term(), item.term(), no, depth + 1);
+        },
+        else => return error.GapConstantPatternPart,
+    }
+}
+
+/// Tests the length of the slice at `p`.
+fn measure(s: anytype, o: hir.Origin, p: g.Place, op: g.BinaryOp, n: u32, miss: g.Block) anyerror!void {
+    var ptr = p;
+    if (ptr.path.len == 0) return error.GapSlicePatternPlace;
+    ptr.path.len -= 1;
+    if (s.projections.items[ptr.path.start + ptr.path.len] != .deref) return error.GapUnsizedField;
+    const mark = s.active.items.len;
+    const len = try s.temp(.usize, o);
+    try s.assign(len, .{ .unary = .{ .op = .ptr_metadata, .value = .{ .copy = ptr } } }, o);
+    const flag = try s.temp(.bool, o);
+    try s.assign(flag, .{ .binary = .{ .op = op, .lhs = .{ .copy = len }, .rhs = try s.integer(.usize, n) } }, o);
+    const pass = try s.block();
+    const fail = try s.block();
+    try s.branch(.{ .copy = flag }, .bool, 1, pass, fail, o);
+    s.start(fail);
+    try s.deaths(mark, o);
+    s.finish(.{ .goto = miss }, o);
+    s.start(pass);
+    try s.end(mark, o);
+}
+
+/// The fields of one variant, after the test for it when `miss` is given.
+fn within(s: anytype, o: hir.Origin, p: g.Place, info: Variant, index: u32, miss: ?g.Block) anyerror!g.Place {
+    const t = info.tag orelse return p;
+    if (miss) |no| {
+        const mark = s.active.items.len;
+        const tag = try s.temp(t, o);
+        try s.assign(tag, .{ .discriminant = p }, o);
+        const pass = try s.block();
+        const fail = try s.block();
+        try s.branch(.{ .copy = tag }, t, index, pass, fail, o);
+        s.blocks.items[@backingInt(s.current)].terminator.switch_int.names = .variants;
+        s.start(fail);
+        try s.deaths(mark, o);
+        s.finish(.{ .goto = no }, o);
+        s.start(pass);
+        try s.end(mark, o);
+    }
+    return s.project(p, .{ .downcast = index });
+}
 
 const Fields = struct {
     parent: Subject,
@@ -307,22 +432,7 @@ const Fields = struct {
             .copy, .move => |v| v,
             .constant => return error.GapConstantProjection,
         };
-        if (miss != null and info.tag != null) {
-            const o = s.h.pat_origins[i];
-            const mark = s.active.items.len;
-            const tag = try s.temp(info.tag.?, o);
-            try s.assign(tag, .{ .discriminant = place }, o);
-            const enter = try s.block();
-            const fail = try s.block();
-            try s.branch(.{ .copy = tag }, info.tag.?, res.variant, enter, fail, o);
-            s.blocks.items[@backingInt(s.current)].terminator.switch_int.names = .variants;
-            s.start(fail);
-            try s.deaths(mark, o);
-            s.finish(.{ .goto = miss.? }, o);
-            s.start(enter);
-            try s.end(mark, o);
-        }
-        const down = if (info.tag != null) try s.project(place, .{ .downcast = res.variant }) else place;
+        const down = try within(s, s.h.pat_origins[i], place, info, res.variant, miss);
         const pat = s.h.pats[i];
         var fields: Fields = .{ .parent = .{ .t = parent.t, .value = .{ .copy = down } }, .elems = s.ts.items(info.elems) };
         if (pat == .struct_) fields.named = .{ .def = info.def, .fields = s.h.list(pat.struct_.fields) };
@@ -352,26 +462,11 @@ const Fields = struct {
         // Array arity is already checked. For slices the length test must
         // dominate every element projection, even inside a guard.
         if (miss != null and k == .slice and (!rest or min != 0)) {
-            var ptr = switch (parent.value) {
+            const place = switch (parent.value) {
                 .copy, .move => |v| v,
                 .constant => return error.GapSlicePatternConstant,
             };
-            if (ptr.path.len == 0) return error.GapSlicePatternPlace;
-            ptr.path.len -= 1;
-            if (s.projections.items[ptr.path.start + ptr.path.len] != .deref) return error.GapUnsizedField;
-            const mark = s.active.items.len;
-            const len = try s.temp(.usize, o);
-            try s.assign(len, .{ .unary = .{ .op = .ptr_metadata, .value = .{ .copy = ptr } } }, o);
-            const flag = try s.temp(.bool, o);
-            try s.assign(flag, .{ .binary = .{ .op = if (rest) .ge else .eq, .lhs = .{ .copy = len }, .rhs = try s.integer(.usize, min) } }, o);
-            const pass = try s.block();
-            const fail = try s.block();
-            try s.branch(.{ .copy = flag }, .bool, 1, pass, fail, o);
-            s.start(fail);
-            try s.deaths(mark, o);
-            s.finish(.{ .goto = miss.? }, o);
-            s.start(pass);
-            try s.end(mark, o);
+            try measure(s, o, place, if (rest) .ge else .eq, min, miss.?);
         }
         return .{ .parent = parent, .pats = pats, .seq = .{ .elem = elem, .min = min } };
     }
@@ -441,6 +536,10 @@ const Fields = struct {
 pub fn destructure(s: anytype, p: hir.Pat, v: ?g.Operand, _: hir.Origin) anyerror!void {
     const subject = Subject{ .t = s.t.pat_ty[@backingInt(p)], .value = v orelse return declare(s, p, 0) };
     try subject.bind(s, p, .{}, 0);
+}
+
+fn constant(s: anytype, p: hir.Pat) ?hir.Expr {
+    return if (s.h.pats[@backingInt(p)] == .path) patterns.compared(s.h, s.t, @backingInt(p)) else null;
 }
 
 /// The pattern after `@`, except the `..` that binds the rest of a slice.
@@ -513,11 +612,12 @@ fn overlaps(s: anytype, p: hir.Pat) bool {
     return false;
 }
 
-/// The bits of a literal; null for a named constant.
+/// The bits of a literal; null for a named constant and for a float.
 fn literal(s: anytype, t: ty.Ty, e: hir.Expr) !?u128 {
     const node = s.h.exprs[@backingInt(e)];
     if (node == .unary and node.unary.op == .neg) {
         const v = s.h.exprs[@backingInt(node.unary.value)];
+        if (v == .lit and v.lit == .float) return null;
         if (v != .lit or v.lit != .int) return error.GapPatternExpression;
         const bits: u8 = switch (s.ts.get(t).prim) {
             .i8 => 8,
@@ -529,14 +629,15 @@ fn literal(s: anytype, t: ty.Ty, e: hir.Expr) !?u128 {
         };
         return (0 -% v.lit.int.value) & (@as(u128, @import("std").math.maxInt(u128)) >> @intCast(128 - @as(u32, bits)));
     }
-    if (node == .path) return null;
+    if (node == .path or node == .const_block) return null;
     if (node != .lit) return error.GapPatternExpression;
     return switch (node.lit) {
         .int => |v| v.value,
         .byte => |v| v,
         .char => |v| v,
         .bool => |v| @intFromBool(v),
-        .float, .str, .byte_str, .c_str => error.GapNonIntegerPattern,
+        .float => null,
+        .str, .byte_str, .c_str => error.GapNonIntegerPattern,
     };
 }
 

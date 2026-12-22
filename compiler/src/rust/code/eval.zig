@@ -627,6 +627,7 @@ pub fn image(a: A, ts: ty.Types, body: *const graph.Body, bodies: *const Bodies,
     return (try start(a, ts, body, &.{}, bodies, fuel, opts, pool)).image;
 }
 /// The value that a type spells out: numbers at the leaves, and an enum starts with its variant.
+/// A reference has one part, what it points to.
 pub fn tree(a: A, ts: ty.Types, pool: *const constants.Pool, table: *const records.Table, value: constants.Value) !ty.Term {
     var mem: memory.Memory = .{};
     defer mem.deinit(a);
@@ -647,11 +648,10 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
     defer out.deinit(frame.a);
     switch (ts.get(s.t)) {
         .prim => return number(ts, s.t, try frame.read(s)),
-        .array => |arr| {
-            const n = try arrays.length(ts, arr.len);
-            const step = if (n == 0) 0 else (try frame.shape(arr.elem)).size;
-            for (0..std.math.cast(usize, n) orelse return error.GapStructuralConstant) |i|
-                try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = arr.elem, .address = try frame.mem.offset(s.address, @intCast(i * step)) })));
+        .array, .slice => {
+            const arr = try frame.sequence(s);
+            for (0..std.math.cast(usize, arr.len) orelse return error.GapStructuralConstant) |i|
+                try out.append(frame.a, .of(.const_, try leaf(frame, try arr.at(frame.mem, s.address, i))));
         },
         .tuple, .adt => if (s.t != ty.Ty.unit) {
             const rec = try records.lookup(frame.table, s.t);
@@ -667,7 +667,12 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
             }
             for (fields, offsets) |t, off| try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = t, .address = try frame.mem.offset(s.address, @intCast(off)) })));
         },
-        .ref => return error.GapStructuralReference,
+        // Equal contents are equal values, wherever they are.
+        .ref => |r| {
+            if (r.mutability == .mut or r.ty == ty.Ty.prim(.str) or ts.tag(r.ty) == .dynamic) return error.GapStructuralReference;
+            const len: ?u64 = if (ts.tag(r.ty) == .slice) @intCast(try frame.mem.read(try frame.mem.offset(s.address, 8), 8, 8)) else null;
+            try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = r.ty, .address = try frame.mem.readPointer(s.address, 8), .len = len })));
+        },
         else => return error.GapStructuralConstant,
     }
     return ts.make(.{ .ct_tree = .{ .ty = s.t, .fields = try ts.list(out.items) } });

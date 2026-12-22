@@ -46,6 +46,10 @@ fn domain(ts: ty.Types, t: ty.Ty) ?Span {
     };
 }
 
+pub fn listed(ts: ty.Types, t: ty.Ty) bool {
+    return domain(ts, t) != null;
+}
+
 fn width(p: ty.Prim) u8 {
     return switch (p) {
         .u8, .i8 => 8,
@@ -64,7 +68,7 @@ fn integers(bits: u8, signed: bool) Span {
 
 /// Values of the constants that patterns name. A constant counts as matching nothing until its value
 /// is needed to show that a match is exhaustive, so most are never evaluated here.
-const Constants = struct {
+pub const Constants = struct {
     values: IdMap(hir.Expr, ty.Term) = .empty,
     missing: std.ArrayList(hir.Expr) = .empty,
 
@@ -81,7 +85,6 @@ const Constants = struct {
             while (ts.tag(inner) == .ref) inner = ts.get(inner).ref.ty;
             // No list of these covers the type.
             if (ts.tag(inner) == .prim and domain(ts, inner) == null) continue;
-            if (inner != t_) return error.GapReferenceConstantPattern;
             const v = try value(ts, b, t, q, e) orelse return error.GapOpenConstantPattern;
             try x.values.put(a, e, v);
         }
@@ -89,7 +92,7 @@ const Constants = struct {
     }
 
     /// Null when the value depends on a parameter.
-    fn value(ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, e: hir.Expr) !?ty.Term {
+    pub fn value(ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, e: hir.Expr) !?ty.Term {
         const item: struct { def: Def, args: ty.List } = switch (b.exprs[@backingInt(e)]) {
             .const_block => |d| .{ .def = d, .args = t.args },
             else => switch (t.resolution[@backingInt(e)]) {
@@ -107,6 +110,44 @@ const Constants = struct {
         return try value(ts, b, t, q, e) == null;
     }
 };
+
+/// The constant that a pattern compares with. Null for a literal.
+pub fn compared(b: *const hir.Body, t: *const typed.Typed, i: usize) ?hir.Expr {
+    const e = switch (b.pats[i]) {
+        .path => |x| if (t.pat_resolution[i] == .variant) return null else x.value.unwrap() orelse return null,
+        .value => |x| x,
+        else => return null,
+    };
+    return if (b.exprs[@backingInt(e)] == .path or b.exprs[@backingInt(e)] == .const_block) e else null;
+}
+
+pub fn textual(ts: ty.Types, t: ty.Ty) bool {
+    return ts.tag(t) == .ref and ts.get(t).ref.ty == ty.Ty.prim(.str);
+}
+
+/// Whether a value has a NaN in it, which `==` never finds.
+fn unordered(ts: ty.Types, v: ty.Term, depth: u32) error{PatternDepth}!bool {
+    if (depth > 256) return error.PatternDepth;
+    switch (ts.get(v)) {
+        .ct_tree => |x| for (ts.items(x.fields)) |f| {
+            if (try unordered(ts, f.term(), depth + 1)) return true;
+        },
+        .ct_int => |n| {
+            const k = ts.get(n.ty);
+            const words: [4]u32 = .{ n.w0, n.w1, n.w2, n.w3 };
+            const bits = std.mem.readInt(u128, std.mem.sliceAsBytes(&words)[0..16], .little);
+            return k == .prim and switch (k.prim) {
+                .f16 => std.math.isNan(@as(f16, @bitCast(@as(u16, @truncate(bits))))),
+                .f32 => std.math.isNan(@as(f32, @bitCast(@as(u32, @truncate(bits))))),
+                .f64 => std.math.isNan(@as(f64, @bitCast(@as(u64, @truncate(bits))))),
+                .f128 => std.math.isNan(@as(f128, @bitCast(bits))),
+                else => false,
+            };
+        },
+        else => {},
+    }
+    return false;
+}
 
 /// Where a number stands in the span of its type.
 pub fn position(ts: ty.Types, v: ty.Term) i130 {
@@ -289,10 +330,15 @@ pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: any
         const ends: [2]hir.Opt(hir.Expr) = switch (node) {
             .path => |x| if (t.pat_resolution[i] == .variant) continue else .{ x.value, .none },
             .range => |x| .{ x.start, x.end },
+            // The type of a C string has no parts that a pattern can name.
+            .value => |e| if (b.exprs[@backingInt(e)] == .lit and b.exprs[@backingInt(e)].lit == .c_str) return .{ .code = .other, .origin = b.pat_origins[i] } else continue,
             else => continue,
         };
         for (ends) |end| if (end.unwrap()) |e| {
             if (try Constants.open(ts, b, t, q, e)) return .{ .code = .open_constant, .origin = b.pat_origins[i] };
+            if (b.exprs[@backingInt(e)] != .path or textual(ts, t.pat_ty[i]) or (ts.tag(t.pat_ty[i]) == .prim and domain(ts, t.pat_ty[i]) != null)) continue;
+            const v = try Constants.value(ts, b, t, q, e) orelse continue;
+            if (try unordered(ts, v, 0)) return .{ .code = .other, .origin = b.pat_origins[i] };
         };
     }
     for (b.params) |p| if (try binding(a, ts, b, t, p, q, true)) |fault| return fault;
