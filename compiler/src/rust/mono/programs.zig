@@ -56,6 +56,20 @@ pub const all = [_]Program{
     \\    (Of::<u32, 5>(1).both::<u8>() ^ Of::<u8, 2>(1).both::<u64>() << 1) as i32 & 127
     \\}
     },
+    .{ .name = "nested_const_fn", .body =
+    \\struct Of<T>(T);
+    \\impl<T> Of<T> {
+    \\    fn split<U>(&self) -> usize {
+    \\        const fn gcd(a: usize, b: usize) -> usize { if b == 0 { a } else { gcd(b, a % b) } }
+    \\        let gcd: usize = const { gcd(size_of::<T>(), size_of::<U>()) };
+    \\        gcd
+    \\    }
+    \\}
+    \\fn run() -> i32 {
+    \\    let (a, b, c) = unsafe { [1u8; 40].align_to::<u64>() };
+    \\    (Of([0u32; 3]).split::<u64>() * 3 ^ a.len() + b.len() * 8 + c.len()) as i32
+    \\}
+    },
     .{ .name = "checked", .body = "fn get(x: Option<u32>) -> i32 { match x { Some(v) => v as i32, None => 50 } } fn run() -> i32 { get(7u32.checked_add(8)) + get(u32::MAX.checked_add(1)) }" },
     .{ .name = "str_len", .body = "fn run() -> i32 { \"twelve bytes\".len() as i32 }" },
     .{ .name = "size_of", .body = "fn run() -> i32 { (size_of::<Option<Box<u8>>>() + size_of::<Result<u32, u8>>() * 2 + size_of::<Option<core::num::NonZeroI32>>() * 4 + size_of::<Option<core::time::Duration>>()) as i32 }" },
