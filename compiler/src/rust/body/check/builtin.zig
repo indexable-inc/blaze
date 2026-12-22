@@ -21,7 +21,7 @@ pub fn assembly(c: anytype, x: *const h.Asm) anyerror!T {
             }
         },
         .const_ => |d| {
-            const value = if (c.q.kind(d) == .anon_const) try c.anonymous(d, null) else try c.q.typeOf(d);
+            const value = if (c.q.kind(d) == .anon_const) c.table.shallow(try c.anonymous(d, null)) else try c.q.typeOf(d);
             if (c.ts.tag(value) == .infer and c.ts.get(value).infer.kind == .int) continue;
             if (!ops.integer(ops.class(c.ts, value))) return error.AssemblyConstantType;
         },
