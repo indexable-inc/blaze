@@ -473,10 +473,11 @@ const Builder = struct {
     /// Ends the temporaries of a `let`, from `mark` to `bindings`. The bindings outlive them, also where the end of one unwinds.
     pub fn endBelow(s: *Builder, bindings: usize, mark: usize, o: O) !void {
         const kept = s.active.items.len - bindings;
-        if (bindings != mark) {
-            std.mem.rotate(g.Local, s.active.items[mark..], bindings - mark);
-            try s.rechain(mark, o);
-        }
+        const drop = for (s.active.items[mark..bindings]) |l| {
+            if (s.drops(l)) break true;
+        } else false;
+        std.mem.rotate(g.Local, s.active.items[mark..], bindings - mark);
+        if (drop) try s.rechain(mark, o);
         try s.end(mark + kept, o);
     }
     pub fn local(s: *Builder, t: T, mut: bool, name: ids.Symbol, o: O) !g.Local {
