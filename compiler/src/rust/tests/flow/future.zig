@@ -379,4 +379,11 @@ test "rust.flow a coroutine that holds itself through another crate's has no siz
     const step = "async fn f(){run(A).await} use dep::*; struct A; impl Step for A{async fn step(self){";
     try std.testing.expect(!try accepts(dep, step ++ "run(A).await}}"));
     try std.testing.expect(try accepts(dep, step ++ "tick().await}}"));
+    // One opaque type in a bound of another, whose value is in the parameters of who asks.
+    const nested = dep ++ " pub trait It{type Item;} pub struct Ref<'a,A,B>(pub &'a A,pub B); pub struct Own<B>(B); impl<B> It for Own<B>{type Item=B;}" ++
+        " pub trait Ad{fn ad(self)->impl Future<Output=impl It<Item=u8>>;} impl<'a,A,B:It<Item=u8>> Ad for Ref<'a,A,B>{fn ad(self)->impl Future<Output=impl It<Item=u8>>{async move{tick().await; self.1}}}" ++
+        " pub async fn all<X:Ad>(x:X){let _y=x.ad().await; tick().await;}";
+    const outer = "async fn f<P,Q,R:It<Item=u8>>(q:Q,r:R){all(Ref(&q,r)).await; run(A).await} use dep::*; struct A; impl Step for A{async fn step(self){";
+    try std.testing.expect(!try accepts(nested, outer ++ "run(A).await}}"));
+    try std.testing.expect(try accepts(nested, outer ++ "tick().await}}"));
 }
