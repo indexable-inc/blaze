@@ -142,6 +142,10 @@ const Walk = struct {
         release: *const Held,
     },
 
+    /// Decides by the number of `t` alone.
+    pub inline fn skips(self: *const Walk, t: Term) bool {
+        return !t.isMoving() and self.op != .replace;
+    }
     fn relevant(self: *Walk, f: ty.Flags) bool {
         return switch (self.op) {
             .subst => f.has_param,
@@ -185,12 +189,11 @@ const Walk = struct {
     }
 
     pub fn visit(self: *Walk, t: Term) Error!Term {
-        const facts = self.ts.flags(t);
-        if (!self.relevant(facts)) return t;
+        if (self.skips(t) or !self.relevant(self.ts.flags(t))) return t;
         if (self.nesting == 256) return error.FoldOverflow;
         self.nesting += 1;
         defer self.nesting -= 1;
-        const kind: ty.Tag = @fromBackingInt(facts.tag);
+        const kind = self.ts.tag(t);
         switch (self.op) {
             .subst => |args| switch (kind) {
                 .param => return self.argument(args, self.ts.get(t).param.index, .ty),
@@ -257,10 +260,16 @@ fn Result(comptime C: type) type {
     return (std.mem.Allocator.Error || @typeInfo(R).error_union.error_set)!Term;
 }
 
+fn skips(ctx: anytype, t: Term) bool {
+    const C = @TypeOf(ctx);
+    return if (comptime @hasDecl(if (@typeInfo(C) == .pointer) std.meta.Child(C) else C, "skips")) ctx.skips(t) else false;
+}
+
 /// The visitor controls recursion. An unchanged subtree never enters the interner.
+/// A part that its `skips` accepts stays as it is, without a visit.
 pub fn mapChildren(ts: Types, t: Term, ctx: anytype) Result(@TypeOf(ctx)) {
     const w = ts.words(t);
-    const kind: ty.Tag = @fromBackingInt(@as(ty.Flags, @bitCast(w[0])).tag);
+    const kind = ty.tagOf(w[0]);
     if (kind == .list) return mapList(ts, t, @ptrCast(w[1..]), ctx);
     var left = Types.parts(kind);
     var out: [8]u32 = undefined;
@@ -268,6 +277,7 @@ pub fn mapChildren(ts: Types, t: Term, ctx: anytype) Result(@TypeOf(ctx)) {
     while (left != 0) : (left &= left - 1) {
         const at = @ctz(left);
         const old = w[at];
+        if (skips(ctx, @fromBackingInt(old & ty.id_bits))) continue;
         const new = @backingInt(try ctx.visit(@as(Term, @fromBackingInt(old & ty.id_bits))));
         if (new == old & ty.id_bits) continue;
         if (!changed) @memcpy(out[0..w.len], w);
@@ -285,7 +295,7 @@ fn mapList(ts: Types, t: Term, args: []const Arg, ctx: anytype) Result(@TypeOf(c
         if (items.len > buf.len) a.free(items);
     };
     for (args, 0..) |arg, i| {
-        const new = try ctx.visit(arg.term());
+        const new = if (skips(ctx, arg.term())) arg.term() else try ctx.visit(arg.term());
         if (out == null) {
             if (new == arg.term()) continue;
             out = if (args.len <= buf.len) buf[0..args.len] else try a.alloc(Arg, args.len);
