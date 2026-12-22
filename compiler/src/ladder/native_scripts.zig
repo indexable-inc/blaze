@@ -79,8 +79,7 @@ const Live = struct {
         try l.keys.append(l.keep, .{ .unit = index, .id = id });
         var store = l.replay.store;
         store.library = store.published;
-        if (!try files.hasFile(l.io, try store.program(l.scratch, id))) return null;
-        return try store.image(l.scratch, units, index, id);
+        return store.image(l.scratch, units, index, id);
     }
 
     pub fn refused(_: *Live, _: usize, err: anyerror) !void {
@@ -151,7 +150,7 @@ const Live = struct {
         const unit = plan.units[index];
         var store = l.replay.store;
         store.library = store.published;
-        const at = try store.image(a, plan.units, index, id);
+        const at = try store.imageBy(a, plan.units, index, id, .older);
         const metadata = try a.alloc(?[]const @import("../rust/package/model.zig").Env, index);
         for (metadata, plan.scripts[0..index]) |*m, given| m.* = if (given) |g| try g.metadata(a) else null;
         var runtime = at.runtime;
