@@ -89,6 +89,7 @@ const Row = struct { pred: T, def: Def, erased: T };
 /// `awaited`: of an async closure, what the future that it returns gives.
 const Sig = struct { inputs: []const Arg, output: T, awaited: ?T = null };
 const Part = struct { t: T, variant: u32, index: u32 };
+const Demand = struct { def: Def, args: T, thorough: u32 };
 const Position = struct { node: Node, way: Way };
 /// A region of the value behind an opaque type. It has to be one of the lifetimes that
 /// the type captures, or `'static`: the caller sees no others.
@@ -161,6 +162,8 @@ pub fn Constraints(comptime Q: type) type {
         meanings: IdMap(T, T) = .empty,
         lasting: IdMap(T, []const T) = .empty,
         goals: IdMap(T, void) = .empty,
+        /// What `demand` has proved. A call names its function twice: as an operand, and for its signature.
+        demanded: IdMap(Demand, void) = .empty,
         sealed: bool = false,
         autos: [2]IdMap(T, bool) = @splat(.empty),
         /// Structs whose fields `implied` has read.
@@ -442,11 +445,12 @@ pub fn Constraints(comptime Q: type) type {
             depth: u32 = 0,
             pub fn visit(w: *Land, t: T) anyerror!T {
                 const s = w.s;
-                if (s.landed.contains(t)) return t;
                 // A constant with a name is its value: `[u8; LEN]` and `[u8; 4]` are one type.
                 const named = s.ts.flags(t).has_unevaluated;
-                if (named and s.ts.tag(t) == .ct_unevaluated) return try @import("../../types/solve/constant.zig").value(s.q, t, s.ts) orelse t;
+                // Most terms are quiet, so they are asked first and look in one table.
                 if (!named and try s.quiet(t)) return t;
+                if (s.landed.contains(t)) return t;
+                if (named and s.ts.tag(t) == .ct_unevaluated) return try @import("../../types/solve/constant.zig").value(s.q, t, s.ts) orelse t;
                 if (w.depth == 128) return error.GapRegionDepth;
                 w.depth += 1;
                 defer w.depth -= 1;
@@ -764,8 +768,8 @@ pub fn Constraints(comptime Q: type) type {
                     for (left, right, 0..) |a, b, i| if (a.sort != .const_) try s.relate(a.term(), b.term(), w.of(ways.at(i)), depth);
                 },
                 .fn_ptr => |v| {
-                    if (@backingInt(w) & 1 != 0) try s.function(v, k.fn_ptr, x, y, depth);
-                    if (@backingInt(w) & 2 != 0) try s.function(k.fn_ptr, v, x, y, depth);
+                    if (@backingInt(w) & 1 != 0) try s.function(v, k.fn_ptr, x, y, w == .exact, depth);
+                    if (@backingInt(w) & 2 != 0) try s.function(k.fn_ptr, v, x, y, w == .exact, depth);
                 },
                 .dynamic => |v| {
                     try s.relate(v.region, k.dynamic.region, w, depth);
@@ -905,11 +909,13 @@ pub fn Constraints(comptime Q: type) type {
             return !f.has_infer and !f.has_alias and !f.has_param;
         }
         /// `from` serves wherever `to` is called.
-        fn function(s: *S, from: @FieldType(ty.Kind, "fn_ptr"), to: @FieldType(ty.Kind, "fn_ptr"), x: T, y: T, depth: usize) !void {
+        /// `exact`: `for<'a> fn(&'a u8, &'a u8)` and `for<'a, 'b> fn(&'a u8, &'b u8)` are subtypes of each other and yet
+        /// two types, so equality is asked of every part in both directions.
+        fn function(s: *S, from: @FieldType(ty.Kind, "fn_ptr"), to: @FieldType(ty.Kind, "fn_ptr"), x: T, y: T, exact: bool, depth: usize) !void {
             const wanted = try s.called(to, x);
             const given = s.ts.items(s.ts.get(try s.unbind(from.sig, from.regions, .fresh)).sig.tys);
             if (wanted.len != given.len) return s.differ(x, y);
-            for (given, wanted, 1..) |a, b, i| try s.relate(a.term(), b.term(), if (i == given.len) .co else .contra, depth);
+            for (given, wanted, 1..) |a, b, i| try s.relate(a.term(), b.term(), if (exact) .exact else if (i == given.len) .co else .contra, depth);
         }
         fn object(s: *S, from: @FieldType(ty.Kind, "dynamic"), to: @FieldType(ty.Kind, "dynamic"), x: T, y: T, depth: usize) !void {
             const wanted = try s.unbind(to.preds, to.regions, .every);
@@ -1368,6 +1374,8 @@ pub fn Constraints(comptime Q: type) type {
         /// Everything declared on `def` and its parents, for these arguments.
         fn demand(s: *S, def: Def, args: T, depth: usize) anyerror!void {
             if (args == T.no_args and s.paid == null) return;
+            // `outlives_only` leaves out goals that a later demand has to prove.
+            if (!s.outlives_only and (try s.demanded.getOrPut(s.a, .{ .def = def, .args = args, .thorough = @intFromBool(s.thorough) })).found_existing) return;
             var d = def;
             for (0..64) |_| {
                 for (try s.q.predicates(d), 0..) |pred, i| {
@@ -1415,6 +1423,11 @@ pub fn Constraints(comptime Q: type) type {
             try s.pay(pred);
             const f = s.ts.flags(pred);
             if (!s.thorough and !f.has_infer and !f.has_param and !f.has_region and try s.quiet(pred)) return;
+            // `T: Sized` is owed for each type parameter. Below, the goal would be made again with nodes, to end the same.
+            if (!s.thorough and !f.has_alias and !f.has_unevaluated and s.ts.tag(pred) == .is_trait) {
+                const p = s.ts.get(pred).is_trait;
+                if (p.regions == 0 and outlives.indifferent(s.q.langOf(p.trait))) return;
+            }
             try s.spend();
             const goal = try s.instantiate(pred, .every);
             switch (s.ts.get(goal)) {
