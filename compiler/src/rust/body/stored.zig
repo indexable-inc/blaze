@@ -101,7 +101,7 @@ pub const Checked = union(enum) {
             // A stored answer is read by many and changed only here.
             const k: *Kept = @constCast(kept);
             const before = k.owed.fetchAnd(~Readers.bit(reader), .acq_rel);
-            if (before == Readers.bit(reader)) k.free(passing.a);
+            if (before == Readers.bit(reader)) k.free(passing.until.readers.a);
         }
 
         fn free(k: *Kept, a: A) void {
@@ -275,7 +275,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         if (b.t.faults.len == 0) {
             // The room's interner is emptied, so a term of it must not get out.
             if (!lent(b.t)) {
-                var kept = try pack(q.a, if (q.db.passing) |p| p.a else q.a, room.arena.allocator(), ts, b);
+                var kept = try pack(q.a, if (q.db.passing) |p| p.of(d) else q.a, room.arena.allocator(), ts, b);
                 var expects: std.ArrayList(Checked.Kept.Expect) = .empty;
                 try expected(q, room.arena.allocator(), d, &expects);
                 if (q.db.passing) |passing| switch (passing.until) {
@@ -336,7 +336,7 @@ fn held(db: *CrateDatabase, row: usize) ?*Checked.Kept {
 /// Frees the bodies that some reader never came for. Nobody asks `db` any more.
 pub fn empty(db: *CrateDatabase) void {
     const passing = db.passing orelse return;
-    for (0..db.memo.rows) |row| if (held(db, row)) |kept| kept.free(passing.a);
+    for (0..db.memo.rows) |row| if (held(db, row)) |kept| kept.free(passing.until.readers.a);
 }
 
 fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {

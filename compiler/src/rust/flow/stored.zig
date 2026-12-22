@@ -241,7 +241,7 @@ pub const Stored = struct {
     /// `body` for the one instance that has it.
     pub fn take(s: *const Stored, a: A, passing: anytype) !g.Body {
         const out = try s.body(a);
-        if (s.passed and passing.?.last()) s.free(passing.?.a);
+        if (s.passed and passing.?.last()) s.free(passing.?.until.readers.a);
         return out;
     }
 
@@ -334,8 +334,8 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
     return switch (try flow.family(a, ts, q, solved, &body.h, &body.t, output, q.db.crates[d.crate].options.edition, checks, &children, .whole)) {
         .fault => |f| .{ .fault = f },
         .body => |b| .{ .family = try keep(q.a, if (q.db.passing) |p| switch (p.until) {
-            .file => .{ .settles = p.a },
-            .readers => if (!in_const and try once(q, d)) .{ .once = p.a } else .stays,
+            .file => .{ .settles = p.of(d) },
+            .readers => if (!in_const and try once(q, d)) .{ .once = p.of(d) } else .stays,
         } else .stays, a, .{ .global = ts.global }, q, b, children.items) },
     };
 }
@@ -370,8 +370,8 @@ pub fn empty(db: *@import("../items/mod.zig").CrateDatabase) void {
         const answer = db.memo.found(.graph, row) orelse continue;
         const known: *const Graph = @ptrCast(@alignCast(answer.body));
         if (known.* != .family) continue;
-        known.family.body.drop(passing.a);
-        for (known.family.children) |*child| child.drop(passing.a);
+        known.family.body.drop(passing.until.readers.a);
+        for (known.family.children) |*child| child.drop(passing.until.readers.a);
     }
 }
 

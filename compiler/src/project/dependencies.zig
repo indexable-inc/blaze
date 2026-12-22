@@ -182,8 +182,8 @@ pub const Dependencies = struct {
     }
 
     /// For the pauses of the check of a program on these. Null when nothing here can be written.
-    pub fn relief(d: *const Dependencies, backing: A) ?Bodies.Relief {
-        return if (d.whole) .{ .b = &d.bodies, .backing = backing, .team = d.team } else null;
+    pub fn relief(d: *const Dependencies, a: A, backing: A) !?Bodies.Relief {
+        return if (d.whole) try .init(&d.bodies, a, backing, d.team) else null;
     }
 
     fn pruned(d: *const Dependencies, backing: A) !void {

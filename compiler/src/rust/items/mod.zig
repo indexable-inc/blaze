@@ -89,21 +89,30 @@ pub fn Database(comptime Names: type) type {
         pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above", "records", "passing" };
         /// Memory for what goes before the database does. All threads use it.
         pub const Passing = struct {
-            a: A,
             until: union(enum) {
                 /// Each checked body until the last of its readers has left, and each graph that one instance has until that
                 /// instance is made: see `Reader` in `body/stored.zig` and `Stored.passed` in `flow/stored.zig`.
                 readers: Readers,
-                /// Checked bodies and graphs until a file has them: see `Bodies.settle` in `project/bodies.zig`.
-                file,
+                /// Checked bodies and graphs until a file has them: see `Bodies.settle` in `project/bodies.zig`. Each
+                /// crate has a file and memory of its own.
+                file: []std.heap.ArenaAllocator,
             },
 
             pub const Readers = struct {
+                a: A,
                 /// By crate, whether `check.body` goes through its bodies.
                 judged: []const bool,
                 /// How many programs are still to be made of these graphs. `mono.fromDatabase` counts down.
                 programs: u32,
             };
+
+            /// The memory for what belongs to `d`.
+            pub fn of(p: Passing, d: Def) A {
+                return switch (p.until) {
+                    .readers => |r| r.a,
+                    .file => |crates_| crates_[d.crate].allocator(),
+                };
+            }
 
             /// Whether nobody reads a graph after the program that is made now.
             pub fn last(p: Passing) bool {
