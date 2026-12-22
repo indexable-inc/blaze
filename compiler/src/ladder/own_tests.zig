@@ -249,6 +249,7 @@ const Judge = struct {
                 .lib, .proc_macro, .build => "",
             }, u.crate_name }), &expected, if (ours) |*x| x else null, &unbuilt, &aside);
         };
+        for (try commands.ownHarnesses(a, units, app)) |target| try j.w.print("{s}: {s} has its own test harness, and is not run\n", .{ name, target });
         if (aside != 0) try j.w.print("{s}: {d} tests end rustc's program by a crash or a limit, and are not compared\n", .{ name, aside });
         root.inputs = inputs.final() | 1;
         if (unbuilt == 0) return;

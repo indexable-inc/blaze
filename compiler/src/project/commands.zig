@@ -262,14 +262,9 @@ pub fn runTests(io: Io, given: BuildOptions, args: []const S, w: *Io.Writer) !u8
     defer if (made.library) |l| keep(l, w);
     if (made.status != 0) return made.status;
     var status: u8 = 0;
-    if (made.plan) |plan| for (plan.units, 0..) |u, i| if (u.harness) {
-        const again = for (plan.units[0..i]) |x| {
-            if (x.harness and std.mem.eql(u8, x.package.dir, u.package.dir)) break true;
-        } else false;
-        if (!again) for (u.package.targets) |t| if (t.tests == .own) {
-            try w.print("not run: `{s}` has its own test harness\n", .{t.name});
-            status = 2;
-        };
+    if (made.plan) |plan| for (try ownHarnesses(a, plan.units, o.dir)) |name| {
+        try w.print("not run: `{s}` has its own test harness\n", .{name});
+        status = 2;
     };
     for (made.programs) |file| {
         try w.print("running {s}\n", .{file});
@@ -323,7 +318,9 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     }
     if (bins.items.len == 0) {
         if (o.bin) |name| try w.print("there is no program `{s}` in {s}\n", .{ name, l.dir }) else try w.print("{s} has no {s} to build\n", .{ l.dir, if (o.tests) "tests" else "program" });
-        return .{ .status = 1, .library = l.library };
+        // As for cargo, a package without tests has passed them.
+        const none = o.tests and o.bin == null;
+        return .{ .status = if (none) l.report.status() else 1, .plan = l.package.plan, .library = l.library };
     }
     if (o.output != null and bins.items.len != 1) {
         try w.writeAll("-o names one program, but the package has several: add --bin NAME\n");
@@ -356,6 +353,18 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         try made.append(a, out);
     }
     return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .plan = l.package.plan, .times = times, .library = l.library };
+}
+
+/// The targets of `dir` whose tests their own `main` runs. We build none of them.
+pub fn ownHarnesses(a: A, units: []const @import("../rust/package/units.zig").Unit, dir: S) ![]const S {
+    var out: std.ArrayList(S) = .empty;
+    for (units) |u| next: for (u.package.targets) |t| {
+        // Only the package that is tested has targets of this kind.
+        if (t.tests != .own or (t.kind != .@"test" and !std.mem.eql(u8, u.package.dir, dir))) continue;
+        for (out.items) |name| if (std.mem.eql(u8, name, t.name)) continue :next;
+        try out.append(a, t.name);
+    };
+    return out.items;
 }
 
 /// By unit: whether it and all that it is built from are among the `clean` crates.
