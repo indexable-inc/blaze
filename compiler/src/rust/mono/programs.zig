@@ -110,6 +110,27 @@ pub const all = [_]Program{
     \\}
     },
     .{ .name = "constant_checks", .body = "const ON: (bool, bool) = (core::intrinsics::overflow_checks(), core::intrinsics::ub_checks()); const HEX: u8 = { let mut n = 0u8; let mut i = 0; while i < 9 { n += i; i += 1; } n }; fn run() -> i32 { ON.0 as i32 + ON.1 as i32 * 2 + HEX as i32 }" },
+    .{ .name = "wide_tags", .body =
+    \\#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)] #[repr(u128)] enum Far { A = 5, B = 5 | 1 << 100, C = 9 << 64, D }
+    \\#[derive(Clone, PartialEq)] #[repr(i128)] enum Deep { Low(u8) = -(1 << 90), Mid { a: u64, b: u16 } = -1, High([u8; 3]) = 1 << 70 }
+    \\const fn number(x: Far) -> u8 { match x { Far::A => 1, Far::B => 2, Far::C => 4, Far::D => 8 } }
+    \\const HELD: ([Far; 2], u8, u128) = ([Far::D, Far::B], number(Far::B) + number(Far::D), Far::D as u128);
+    \\#[inline(never)] fn sum(x: &Deep) -> u64 { match x { Deep::Low(n) => *n as u64, Deep::Mid { a, b } => a ^ *b as u64, Deep::High([_, n, _]) => *n as u64 + 100 } }
+    \\#[inline(never)] fn pick(n: usize) -> Far { [Far::A, Far::B, Far::C, Far::D][n & 3] }
+    \\fn run() -> i32 {
+    \\    let mut h = 0u64; let mut n = 0;
+    \\    while n < 4 {
+    \\        let x = pick(n); let y = x as u128;
+    \\        h = h.wrapping_mul(1_000_003) ^ y as u64 ^ ((y >> 64) as u64).rotate_left(9) ^ number(x) as u64 ^ ((x < Far::C) as u64) << 5 ^ ((x == HELD.0[n & 1]) as u64) << 6;
+    \\        n += 1;
+    \\    }
+    \\    let mut all = [Deep::Low(3), Deep::Mid { a: u64::MAX, b: 7 }, Deep::High([1, 2, 3])]; all.swap(0, 2);
+    \\    for x in &all { h = h.wrapping_mul(1_000_003) ^ sum(x) ^ (*x == Deep::Low(3)) as u64; }
+    \\    let held: Option<Far> = Some(pick(2)); let none: Option<Far> = None;
+    \\    h ^= size_of::<Deep>() as u64 ^ (held.is_some() as u64) << 8 ^ (none.is_none() as u64) << 9 ^ HELD.1 as u64 ^ (HELD.2 >> 60) as u64;
+    \\    ((h ^ h >> 32 ^ h >> 48) & 255) as i32
+    \\}
+    },
     // Loops far past one million statements, and large tables that take no loop at all.
     .{ .name = "long_constants", .body =
     \\const fn mix(x: u32) -> u32 { let mut c = x; let mut k = 0; while k < 8 { c = if c & 1 != 0 { c >> 1 ^ 0xEDB88320 } else { c >> 1 }; k += 1; } c }

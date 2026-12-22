@@ -431,7 +431,7 @@ pub const Context = struct {
             .repeat, .aggregate => return error.GapAggregate,
             .ref, .raw_ref => return error.GapAddress,
             .thread_local => return error.GapThreadLocal,
-            .discriminant => |src| try t.narrow(b, try enums.discriminant(c, src)),
+            .discriminant => |src| try t.narrow(b, (try enums.discriminant(c, src)).lo),
             inline .size_of, .align_of => |whole, kind| blk: {
                 const item = c.ts.bare(whole);
                 const l: layout.Layout = if (item == ty.Ty.unit) .{} else switch (c.ts.get(item)) {
