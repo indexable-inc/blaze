@@ -1,7 +1,6 @@
 //! The instruction behind each of LLVM's intrinsics for this processor, as text for the assembler.
 //! AVX-512 is in `vendor_texts.txt`, which `tools/vendor-texts.py` writes from what LLVM makes of each declaration.
-//! What nothing covers is unknown here, which the caller reports by name: AMX, Key Locker, XOP, the half floats of AVX-512, and
-//! `avx512.vpdpbusd.128` and its kin, whose names do not say which of two encodings the processor has.
+//! What nothing covers is unknown here, which the caller reports by name: AMX, Key Locker and XOP.
 const std = @import("std");
 const vendor = @import("../vendor.zig");
 const asmr = @import("asm.zig");
@@ -44,13 +43,25 @@ pub const Row = struct {
             var words = std.mem.tokenizeScalar(u8, row.name, ' ');
             for (0..index) |_| _ = words.next();
             const word = words.next() orelse return false;
-            return word[0] == '#' or word[0] == '@';
+            return word[0] == '#' or word[0] == '@' or word[0] == '!';
         }
         return index + row.constants >= count;
     }
 
+    /// The feature whose processors know the instruction with VEX, where others know only the form with EVEX.
+    /// The name of the intrinsic says neither.
+    pub fn older(row: Row) ?[]const u8 {
+        if (row.form != .listed) return null;
+        const text = row.name[std.mem.findScalar(u8, row.name, '|').? + 1 ..];
+        return if (text[0] == '{') text[1..std.mem.findScalar(u8, text, '}').?] else null;
+    }
+
+    fn onlyCurrent(row: Row) bool {
+        return std.mem.findScalar(u8, row.name, '!') != null;
+    }
+
     /// The registers are those of the System V convention, as LLVM had them.
-    fn listed(row: Row, a: std.mem.Allocator, args: []const Shape, out: []const Shape) !vendor.Call {
+    fn listed(row: Row, a: std.mem.Allocator, args: []const Shape, out: []const Shape, vex: bool) !vendor.Call {
         const bad = error.InvalidVendorIntrinsic;
         const bar = std.mem.findScalar(u8, row.name, '|').?;
         var words = std.mem.tokenizeScalar(u8, row.name[0..bar], ' ');
@@ -61,8 +72,10 @@ pub const Row = struct {
         var rounding: i128 = 4;
         for (args) |s| {
             const word = words.next() orelse return bad;
-            if (word[0] == '#' or word[0] == '@') {
+            if (word[0] == '#' or word[0] == '@' or word[0] == '!') {
                 if (s != .constant) return bad;
+                // LLVM has no code for another rounding.
+                if (word[0] == '!' and s.constant != 4) return bad;
                 if (word[0] == '#') constant = s.constant else rounding = s.constant;
                 continue;
             }
@@ -80,7 +93,9 @@ pub const Row = struct {
         const word = words.next();
         if (out.len != @intFromBool(word != null) or (word != null and !out[0].eql(try parse(word.?)))) return bad;
         var w: std.ArrayList(u8) = .empty;
-        for (row.name[bar + 1 ..]) |c| switch (c) {
+        const start = if (row.older()) |feature| bar + 1 + feature.len + 2 else bar + 1;
+        if (vex) try w.appendSlice(a, "{vex} ");
+        for (row.name[start..]) |c| switch (c) {
             ';' => try w.append(a, '\n'),
             '#' => try w.print(a, "{d}", .{constant}),
             // 4 is what the processor is set to do, and 8 keeps faults quiet.
@@ -103,9 +118,10 @@ pub const Row = struct {
         return .{ .text = w.items, .in = in.items, .out = results };
     }
 
-    pub fn call(row: Row, a: std.mem.Allocator, args: []const Shape, out: []const Shape) !vendor.Call {
+    /// `vex`: the form that `older` speaks of.
+    pub fn call(row: Row, a: std.mem.Allocator, args: []const Shape, out: []const Shape, vex: bool) !vendor.Call {
         const bad = error.InvalidVendorIntrinsic;
-        if (row.form == .listed) return row.listed(a, args, out);
+        if (row.form == .listed) return row.listed(a, args, out, vex);
         var in: std.ArrayList([]const u8) = .empty;
         var constants: std.ArrayList(i128) = .empty;
         var vectors: u8 = 0;
@@ -405,7 +421,7 @@ test "codegen.x86_64.vendor makes code for what the library declares" {
         const id = words.next().?;
         const row = named(id) orelse {
             // Whole families are refused, and nothing else.
-            const known = for ([_][]const u8{ "avx512fp16", "avx512.sitofp.round", "avx512.uitofp.round", "avx512.vp2intersect", "avx512.vpdp", "avx10", "aesdec128kl", "aesdec256kl", "aesdecwide", "aesenc128kl", "aesenc256kl", "aesencwide", "encodekey", "loadiwkey", "movrs", "prefetchrs", "tbm.", "vbcstne", "vcvtne", "vsha512", "vsm3", "vsm4", "ldtilecfg", "sttilecfg", "tile", "tcmm", "td", "tcvt" }) |family| {
+            const known = for ([_][]const u8{ "avx512.vp2intersect", "avx10", "aesdec128kl", "aesdec256kl", "aesdecwide", "aesenc128kl", "aesenc256kl", "aesencwide", "encodekey", "loadiwkey", "movrs", "prefetchrs", "tbm.", "vbcstne", "vcvtne", "vsha512", "vsm3", "vsm4", "ldtilecfg", "sttilecfg", "tile", "tcmm", "td", "tcvt" }) |family| {
                 if (std.mem.startsWith(u8, id, family)) break true;
             } else false;
             if (!known) {
@@ -422,27 +438,30 @@ test "codegen.x86_64.vendor makes code for what the library declares" {
             list = &out;
         } else try list.append(a, try parse(w));
         for (args.items, 0..) |*s, i| if (row.immediate(i, args.items.len)) {
-            s.* = .{ .constant = if (row.form == .listed) 8 else 1 };
+            s.* = .{ .constant = if (row.form != .listed) 1 else if (row.onlyCurrent()) 4 else 8 };
         };
-        const call = row.call(a, args.items, out.items) catch |err| {
-            std.debug.print("{t}: {s}\n", .{ err, line });
-            wrong += 1;
-            continue;
-        };
-        var operands: std.ArrayList(inline_asm.Operand) = .empty;
-        var i: usize = 0;
-        for (args.items) |s| if (s != .constant) {
-            try operands.append(a, .{ .reg = .{ .name = call.in[i], .explicit = true, .in = .{ .offset = @intCast(i * 64), .size = bytes(s) } } });
-            i += 1;
-        };
-        for (call.out, out.items, 0..) |name, s, n| try operands.append(a, .{ .reg = .{ .name = name, .explicit = true, .written = true, .late = true, .out = .{ .offset = @intCast(n * 64), .size = bytes(s) } } });
-        for ([_]@import("../../ir/ssa/convention.zig").Target{ .sysv, .win64 }) |target| {
-            var o: @import("../assembler.zig").Output = .{ .a = a };
-            _ = inline_asm.make(&o, target, .{ .template = &.{.{ .text = call.text }}, .operands = operands.items }) catch |err| {
-                std.debug.print("{t}: {s}: {s}\n", .{ err, line, call.text });
+        for ([_]bool{ false, true }) |vex| {
+            if (vex and row.older() == null) continue;
+            const call = row.call(a, args.items, out.items, vex) catch |err| {
+                std.debug.print("{t}: {s}\n", .{ err, line });
                 wrong += 1;
-                break;
+                continue;
             };
+            var operands: std.ArrayList(inline_asm.Operand) = .empty;
+            var i: usize = 0;
+            for (args.items) |s| if (s != .constant) {
+                try operands.append(a, .{ .reg = .{ .name = call.in[i], .explicit = true, .in = .{ .offset = @intCast(i * 64), .size = bytes(s) } } });
+                i += 1;
+            };
+            for (call.out, out.items, 0..) |name, s, n| try operands.append(a, .{ .reg = .{ .name = name, .explicit = true, .written = true, .late = true, .out = .{ .offset = @intCast(n * 64), .size = bytes(s) } } });
+            for ([_]@import("../../ir/ssa/convention.zig").Target{ .sysv, .win64 }) |target| {
+                var o: @import("../assembler.zig").Output = .{ .a = a };
+                _ = inline_asm.make(&o, target, .{ .template = &.{.{ .text = call.text }}, .operands = operands.items }) catch |err| {
+                    std.debug.print("{t}: {s}: {s}\n", .{ err, line, call.text });
+                    wrong += 1;
+                    break;
+                };
+            }
         }
     }
     try t.expectEqual(0, wrong);
@@ -490,7 +509,7 @@ test "codegen.x86_64.vendor puts operands where the instruction reads them" {
         .{ "bmi.pext.32", &.{}, &.{word}, "" },
         .{ "sse.cmp.ps", &.{ V(4, 4), V(4, 4), .{ .int = 1 } }, &.{V(4, 4)}, "" },
     }) |case| {
-        const got = if (named(case[0]).?.call(arena.allocator(), case[1], case[2])) |x| x.text else |_| "";
+        const got = if (named(case[0]).?.call(arena.allocator(), case[1], case[2], false)) |x| x.text else |_| "";
         try t.expectEqualStrings(case[3], got);
     }
 }

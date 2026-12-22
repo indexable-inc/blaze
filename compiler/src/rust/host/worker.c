@@ -15,15 +15,19 @@ extern int sandbox_init_with_parameters(const char *, unsigned long long, const 
 // takes that for an answer. So a run that came near the limit does not count.
 enum { ROOM = 256, NEAR = 64, OWN = 16 };
 
-// A script has seconds. The pinned C toolchain runs for it as a guest of its own ("+tool"), with room for one large
-// source file. A script that may ask for tools ("+tools") does not lose time to them, up to `all`.
-struct bounds { rlim_t cpu, file, files; uint64_t wall, all, memory; };
-static const struct bounds SCRIPT = {5, 64 << 20, 64, 5000000000ull, 900000000000ull, 256ull << 20};
-// The processor time bounds the work of a program and of each probe it starts. The clock only ends one that waits for
-// ever: on a loaded machine probes that need one second of processor time took more than five. Generators such as those
-// of cranelift need tens of seconds, and one that builds a compiler from C++ waits for its tools for half an hour.
-static const struct bounds PROGRAM = {120, 64 << 20, 64, 180000000000ull, 3600000000000ull, 256ull << 20};
-static const struct bounds TOOL = {600, 1ull << 30, 1024, 600000000000ull, 600000000000ull, 4ull << 30};
+// What the person's own programs keep.
+#define SPARE (4ull << 30)
+
+// The driver gives them as "CPU,FILE,WALL,ALL,MEMORY", because this file is in the key of every answer and a run
+// that ended well ends the same under any other limit. FILES is here, because a guest that cannot open one more
+// file goes on without it.
+struct bounds { unsigned long long cpu, file, wall, all, memory; };
+enum { FILES = 64, TOOL_FILES = 1024 };
+
+static int bounded(const char *text, struct bounds *b) {
+    int end = 0;
+    return sscanf(text, "%llu,%llu,%llu,%llu,%llu%n", &b->cpu, &b->file, &b->wall, &b->all, &b->memory, &end) == 5 && !text[end];
+}
 
 // Without a buffer the system only estimates the space needed.
 static int processes(uint32_t kind, uint32_t id) {
@@ -36,18 +40,13 @@ static int limit(int kind, rlim_t value) {
     return setrlimit(kind, &bounds);
 }
 
-// For the guest, which sets them, and for its supervisor.
-static const struct bounds *bounds(int argc, char **argv) {
-    if (argc > 6 && !strcmp(argv[4], "+tool")) return &TOOL;
-    return argc > 4 && !strcmp(argv[4], "+exec") ? &PROGRAM : &SCRIPT;
-}
+// The pinned C toolchain runs for a script as a guest of its own.
+static int is_tool(int argc, char **argv) { return argc > 6 && !strcmp(argv[4], "+tool"); }
 
-static int guest(int argc, char **argv) {
-    if (argc < 4) return 64;
-    const struct bounds *b = bounds(argc, argv);
-    const int tool = b == &TOOL;
+static int guest(int argc, char **argv, const struct bounds *b) {
+    const int tool = is_tool(argc, argv);
     if (limit(RLIMIT_CORE, 0) || limit(RLIMIT_CPU, b->cpu) ||
-        limit(RLIMIT_FSIZE, b->file) || limit(RLIMIT_NOFILE, b->files)) {
+        limit(RLIMIT_FSIZE, b->file) || limit(RLIMIT_NOFILE, tool ? TOOL_FILES : FILES)) {
         perror("setrlimit");
         return 65;
     }
@@ -175,6 +174,7 @@ static int guest(int argc, char **argv) {
 #include <signal.h>
 #include <spawn.h>
 #include <sys/event.h>
+#include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <time.h>
 
@@ -186,6 +186,15 @@ static uint64_t resident(pid_t group) {
     for (int i = 0; i < count; i++)
         if (proc_pidinfo(pids[i], PROC_PIDTASKINFO, 0, &info, sizeof(info)) == sizeof(info)) sum += info.pti_resident_size;
     return sum;
+}
+
+// Of this Mac, as the system counts it before it stops programs. All of it if the system does not say.
+static uint64_t available(void) {
+    int level;
+    uint64_t all;
+    size_t n = sizeof(level), m = sizeof(all);
+    if (sysctlbyname("kern.memorystatus_level", &level, &n, NULL, 0) || sysctlbyname("hw.memsize", &all, &m, NULL, 0)) return UINT64_MAX;
+    return all / 100 * level;
 }
 
 // The driver takes a request away once its answer is there. A half-written one has no such name yet.
@@ -202,7 +211,7 @@ static volatile sig_atomic_t stopped;
 static void stop(int signal) { (void)signal; stopped = 1; }
 
 // Never rely on timers or descriptors controlled by the guest.
-static int supervise(pid_t pid, int most, const struct bounds *b, const char *ask, int *gone) {
+static int supervise(pid_t pid, int most, int tool, const struct bounds *b, const char *ask, int *gone) {
     int queue = kqueue();
     if (queue < 0) return 71;
     struct kevent ev;
@@ -218,10 +227,13 @@ static int supervise(pid_t pid, int most, const struct bounds *b, const char *as
         int result = waitpid(pid, &status, WNOHANG);
         *gone = result == pid;
         if (result == pid && crowded) return 75;
-        // A tool that a signal ended said nothing about its input. Limits end it that way.
-        if (result == pid && b == &TOOL && !WIFEXITED(status)) return 77;
         // A program that crashed said nothing of it.
-        if (result == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGXCPU) return 73;
+        if (result == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGXCPU) return 78;
+        if (result == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ) return 79;
+        // A tool that a signal ended said nothing about its input.
+        if (result == pid && tool && !WIFEXITED(status)) return 77;
+        // The system does this when memory runs out.
+        if (result == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) return 75;
         if (result == pid && WIFSIGNALED(status)) fprintf(stderr, "\nended by signal %d (%s)\n", WTERMSIG(status), strsignal(WTERMSIG(status)));
         if (result == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 72;
         if (result < 0 || stopped || getppid() == 1) return 71;
@@ -230,7 +242,7 @@ static int supervise(pid_t pid, int most, const struct bounds *b, const char *as
         before = now;
         if (now - start - waited > b->wall || now - start > b->all) return 73;
         struct proc_taskinfo info;
-        if (b == &TOOL) {
+        if (tool) {
             if (resident(pid) > b->memory) return 74;
         } else if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, sizeof(info)) == sizeof(info)) {
             if (info.pti_resident_size > b->memory) return 74;
@@ -241,8 +253,19 @@ static int supervise(pid_t pid, int most, const struct bounds *b, const char *as
 }
 
 int main(int argc, char **argv) {
-    if (argc < 4) return 64;
-    if (argv[0][0] == '@') return guest(argc, argv);
+    struct bounds limits;
+    if (argc < 5 || !bounded(argv[1], &limits)) return 64;
+    const int confined = argv[0][0] == '@';
+    char *path = argv[0], **all = argv;
+    argv++;
+    argc--;
+    if (confined) return guest(argc, argv, &limits);
+    const int tool = is_tool(argc, argv);
+    // Every guest that runs counts here, whoever started it.
+    for (int waits = 0; available() < limits.memory + SPARE; waits++) {
+        if (waits == 600) return 75;
+        usleep(100000);
+    }
     posix_spawnattr_t attr;
     if (posix_spawnattr_init(&attr) ||
         posix_spawnattr_setpgroup(&attr, 0) ||
@@ -251,8 +274,7 @@ int main(int argc, char **argv) {
     if (posix_spawn_file_actions_init(&files) ||
         posix_spawn_file_actions_addinherit_np(&files, STDOUT_FILENO) ||
         posix_spawn_file_actions_addinherit_np(&files, STDERR_FILENO)) return 71;
-    char *path = argv[0];
-    argv[0] = "@worker";
+    all[0] = "@worker";
     int used = processes(PROC_UID_ONLY, getuid());
     if (used <= 0) return 71;
     char most[32];
@@ -261,14 +283,13 @@ int main(int argc, char **argv) {
     // The guest has a group of its own, so whoever stops ours does not reach it.
     for (int i = 0; i < 3; i++) if (signal((int[]){SIGTERM, SIGINT, SIGHUP}[i], stop) == SIG_ERR) return 71;
     pid_t pid;
-    if (posix_spawn(&pid, path, &files, &attr, argv, clean)) return 71;
-    const struct bounds *b = bounds(argc, argv);
+    if (posix_spawn(&pid, path, &files, &attr, all, clean)) return 71;
     char ask[4096];
     int asks = 0;
-    for (int i = 4; !asks && b == &PROGRAM && i + 2 < argc && argv[i][0] != '/' && !strchr(argv[i], '='); i += argv[i][1] == 'e' ? 1 : 2)
+    for (int i = 4; !asks && !tool && i + 2 < argc && argv[i][0] != '/' && !strchr(argv[i], '='); i += argv[i][1] == 'e' ? 1 : 2)
         if (!strcmp(argv[i], "+tools")) asks = snprintf(ask, sizeof(ask), "%s/ask", argv[i+2]) < (int)sizeof(ask);
     int gone = 0;
-    int code = supervise(pid, used + ROOM, b, asks ? ask : NULL, &gone);
+    int code = supervise(pid, used + ROOM, tool, &limits, asks ? ask : NULL, &gone);
     // Once waited for, its id may be another process's.
     if (code && !gone) {
         kill(pid, SIGKILL);

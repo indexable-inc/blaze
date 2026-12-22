@@ -35,7 +35,7 @@ pub fn find(s: anytype, method: Def, def: Def, args: T) anyerror!?T {
 }
 
 pub fn output(ts: ty.Types, sig: T) !T {
-    const tys = ts.items(ts.get(try fold.eraseAll(ts, sig)).sig.tys);
+    const tys = ts.items(ts.field(try fold.eraseAll(ts, sig), .sig, .tys));
     return tys[tys.len - 1].term();
 }
 

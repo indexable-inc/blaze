@@ -90,6 +90,7 @@ test "rust.flow coroutine bodies obey the borrow checker across suspensions" {
         .{ "fn f(d:V) {let e; {let n=0u8; e=async {look(&n); tick().await;};} use_(e)}", 597 },
         .{ "fn f<'a>(x:&'a u8)->impl Future<Output=&'a u8>+'a {async move {tick().await; x}}", 0 },
         .{ "fn f<'a>(x:&'a u8,y:&u8)->impl Future<Output=&'a u8> {async move {tick().await; y}}", 1 },
+        .{ "fn f<'s,'p,E:Ep<'s>>(i:&mut Ir<'s,'p,E>) {let e=async {go(i); tick().await;};} trait Ep<'a>{type E:'a;} struct Ir<'s,'p,E:Ep<'s>>(&'p mut E::E,&'s u8); fn go<'s,'p,E:Ep<'s>>(i:&mut Ir<'s,'p,E>){}", 0 },
         .{ "async fn f<'a>(x:&'a u8,y:&u8)->&'a u8 {tick().await; y}", 1 },
         .{ "async fn f<'a>(x:&'a u8,y:&u8)->&'a u8 {tick().await; let z:&'a u8=x; z}", 0 },
         .{ "async fn f(d:V)->&'static u8 {let n=1u8; tick().await; &n}", 515 },
@@ -250,6 +251,14 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         // The body that made an opaque type proved the projections in it.
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hi(z),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items, 0 },
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hn(z,N(1)),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items, 277 },
+    });
+    // An impl that asks for a bound with any lifetime.
+    const wide = " struct Ins<F>(F); impl<A,F:for<'x> Ap<&'x A,V=()>> Ap<A> for Ins<F>{type V=A;} struct Hh<T>(*const T); unsafe impl<T> Send for Hh<T> where for<'x> &'x T:Al{} trait Al{} impl Al for &'static u8{} impl<'x> Al for &'x u16{}";
+    try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(Ins(|x:&u8|{let y=z;})); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ wide, 0 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<N,_>(Ins(|x:&N|{let y=z;})); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ wide, 277 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hh<u16>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ wide, 0 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hh<u8>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ wide, 277 },
     });
     // The impl is only for an object that lives for ever, or the parameter has one lifetime. Nobody outside knows those of a local.
     try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{

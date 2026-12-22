@@ -2,14 +2,14 @@
 """Writes compiler/src/codegen/x86_64/evex_rows.txt: the encoding of every instruction with EVEX or VEX, read out of what LLVM's assembler
 makes of each of its mnemonics with each shape of operands.
 usage: tools/evex-rows.py     Needs clang. Then tools/asm-cases.py, which checks the assembler against the same rows.
-A line is NAME ENCODING MAP PREFIX W LENGTH OPCODE DIGIT SCALE ROLES OPERANDS FLAGS. ENCODING is `e` for EVEX, `v` for VEX. SCALE is what one byte of displacement counts in. ROLES has one letter for each operand: `r` and `m` are the fields of ModRM, `v` the one of the prefix, `i` is the last byte.
+A line is NAME ENCODING MAP PREFIX W LENGTH OPCODE DIGIT SCALE ROLES OPERANDS FLAGS. ENCODING is `e` for EVEX, `v` for VEX, `x` for VEX that only `{vex}` before the name asks for. SCALE is what one byte of displacement counts in. ROLES has one letter for each operand: `r` and `m` are the fields of ModRM, `v` the one of the prefix, `i` is the last byte.
 OPERANDS: x y z vectors, k a mask, d q general registers, a number the bytes in memory, `4y` elements of 4 bytes at the indices in a ymm.
 Forms that differ only in that a register stands for memory are one line, as in `x/16`. FLAGS: k mask, z zeroing, bN broadcasts elements
 of N bytes, e a rounding, s0 and s2 quiet faults with that length, or `-`."""
 import itertools, os, re, struct, subprocess, sys, tempfile
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "compiler", "src", "codegen", "x86_64", "evex_rows.txt")
 MARK = bytes.fromhex("0102fefdaabbccdd")
-FEATURES = "avx512f avx512cd avx512vl avx512dq avx512bw avx512vbmi avx512vbmi2 avx512vnni avx512ifma avx512bitalg avx512bf16 avx512fp16 avx512vpopcntdq avx512vp2intersect gfni vaes vpclmulqdq".split()
+FEATURES = "avx512f avx512cd avx512vl avx512dq avx512bw avx512vbmi avx512vbmi2 avx512vnni avx512ifma avx512bitalg avx512bf16 avx512fp16 avx512vpopcntdq avx512vp2intersect gfni vaes vpclmulqdq avxvnni avxifma avxneconvert".split()
 SIZES = {1: "byte", 2: "word", 4: "dword", 8: "qword", 16: "xmmword", 32: "ymmword", 64: "zmmword"}
 WIDTH = {"x": 16, "y": 32, "z": 64, "d": 4, "q": 8}
 
@@ -121,10 +121,15 @@ def main():
             for (n, s, mask), b in zip(some, assemble(text(n, s, mask, old=old) for n, s, mask in some)):
                 d = b and decode(s, b, old)
                 if d and (d[0][0] == "v" or not old): forms[n, s, d[0][0]], scales[n, s, d[0][0]] = d
+    # Where the name alone has only EVEX.
+    some = [(n, s) for n, s, form in forms if form == "e" and (n, s, "v") not in forms and "z" not in s]
+    for (n, s), b in zip(some, assemble("{vex} " + text(n, s, old=True) for n, s in some)):
+        d = b and decode(s, b, True)
+        if d and d[0][0] == "v": forms[n, s, "x"], scales[n, s, "x"] = ("x", *d[0][1:]), d[1]
     # What else each form takes.
     more = []
     for n, s, form in forms:
-        if form == "v": continue
+        if form != "e": continue
         # A gather always has a mask.
         if any(k[0].isdigit() and not k.isdigit() for k in s): continue
         more += [(n, s, "k", text(n, s, " {k1}")), (n, s, "z", text(n, s, " {k1} {z}"))]

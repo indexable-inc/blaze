@@ -122,6 +122,21 @@ pub fn tryRemoveTrivialPhi(self: *SsaBuilder, phi: ValueId) Allocator.Error!Valu
     return self.resolve(same);
 }
 
+/// Makes every redirect name its last value, so that following a chain costs one step for each use.
+pub fn shorten(self: *SsaBuilder) void {
+    const to = self.redirect.items;
+    for (0..to.len) |i| {
+        if (to[i] == NONE) continue;
+        const last = self.resolve(@intCast(i));
+        var x: ValueId = @intCast(i);
+        while (x != last) {
+            const next = to[x];
+            to[x] = last;
+            x = next;
+        }
+    }
+}
+
 inline fn mapVal(map: []const ValueId, v: ValueId) ValueId {
     return if (v == NONE) NONE else map[v];
 }

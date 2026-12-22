@@ -38,6 +38,8 @@ pub const Context = struct {
     /// In a bound, a default or a constant parameter's type: `&` and `'_` are refused as such there, not as missing.
     named: bool = false,
     output: ?ty.Region = null,
+    /// Set when the output leaves a lifetime out that only the body says, as a closure's always does.
+    unsaid: ?*bool = null,
     object: ?ty.Region = null,
     binder: tree.List = .{},
     depth: u32 = 0,

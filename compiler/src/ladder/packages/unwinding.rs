@@ -1,6 +1,6 @@
 //! hashbrown = "=0.17.1"
 //! smallvec = "=1.16.7"
-//! indexmap = "=2.14.2"
+//! indexmap = "=2.15.0"
 //! regex = "=1.12.2"
 //! once_cell = "=1.21.4"
 //! itertools = "=0.16.0"

@@ -2,13 +2,16 @@
 """Writes compiler/src/codegen/x86_64/vendor_texts.txt: what LLVM makes of a call of each AVX-512 function that the library declares.
 usage: tools/vendor-texts.py LIBRARY   (~/.blaze/library/<digest>/library; needs clang). Then tools/asm-cases.py, which has these texts too.
 A line is a name, its arguments, `->`, its result, `|` and the text, with `;` between instructions. An argument is `4x8` eight
-elements of four bytes, `f4` `i4` scalars, `p` a pointer, `#` a constant that the text holds, `@` one that chooses the rounding.
+elements of four bytes, `f4` `i4` scalars, `p` a pointer, `#` a constant that the text holds, `@` one that chooses the rounding, `!` one that can only be 4.
+A text after `{feature}` has a form with VEX too, for processors with that feature.
 Arguments are in the registers of the System V convention, and so is the result. A name that LLVM makes no such code for is printed."""
 import concurrent.futures, glob, os, re, subprocess, sys, tempfile
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "compiler", "src", "codegen", "x86_64", "vendor_texts.txt")
 VECTOR = {"i": ("i64", 8), "": ("float", 4), "d": ("double", 8), "h": ("half", 2), "bh": ("bfloat", 2)}
 # The fewest features that do: a processor can lack the others.
 FEATURES = ["avx512f", "avx512f,avx512vl", "avx512f,avx512dq", "avx512f,avx512bw", "avx512f,avx512vl,avx512dq", "avx512f,avx512vl,avx512bw", "avx512f,avx512cd,avx512vl,avx512dq,avx512bw,avx512vbmi,avx512vbmi2,avx512vnni,avx512ifma,avx512bitalg,avx512bf16,gfni,vaes,vpclmulqdq,sha512,sm3,sm4"]
+FEATURES += ["avx512fp16,avx512vl", FEATURES[-1] + ",avx512fp16"]
+OLDER = "avxvnni", "avxifma", "avxneconvert"
 def split(s): return [x for x in re.split(r",(?![^(]*\))", s) if x.strip()]
 def kind(t):
     """LLVM's types to try, and the shape."""
@@ -89,8 +92,16 @@ def text(d, name, args, out):
     if best is None or best[0][0] > 3: return None, "no code"
     _, four, run = best
     if len(fixed) > 2: return None, "constants"
-    if last is None: return (shapes, four), None
+    if last is None:
+        for feature in OLDER:
+            if any(re.fullmatch(r"(1x64|2x32|4x16|8x8)", s) for s in shapes): break
+            got = run(4, feature)
+            if got and re.sub(r"\{vex\} ?", "", got) == four and got != four: return (shapes, f"{{{feature}}}" + four), None
+        return (shapes, four), None
     eight = run(8)
+    # What does without a feature may not round.
+    if eight is None and run(8, FEATURES[-1]): four, eight = run(4, FEATURES[-1]), run(8, FEATURES[-1])
+    if eight is None and ".round." in name and len(fixed) == 1: return (["!" if i in fixed else s for i, s in enumerate(shapes)], four), None
     shapes = ["#" if i in fixed else s for i, s in enumerate(shapes)]
     if eight and eight.count("sae}") == 1 and "sae}" not in four and re.sub(r"[ {;].*", "", eight) == re.sub(r"[ {;].*", "", four):
         shapes[last] = "@"
@@ -118,9 +129,7 @@ found, refused = {}, []
 for path in sorted(glob.glob(sys.argv[1] + "/stdarch/crates/core_arch/src/x86*/**/*.rs", recursive=True)):
     source = re.sub(r"//[^\n]*", "", open(path).read())
     for name, args, out in re.findall(r'link_name = "llvm\.x86\.([^"]+)"\)?\]\s*(?:#\[[^\]]*\]\s*)*(?:pub )?(?:unsafe |safe )?fn \w+\s*\(([^;]*?)\)\s*(?:->\s*([^;]+))?;', source):
-        # Two instructions can do these, and their names do not say which of them the processor has.
-        if re.fullmatch(r"avx512\.vpdp\w+\.(128|256)", name): continue
-        if not (re.match(r"avx512(bf16)?\.", name) or name.endswith(".512")) or "fp16" in name: continue
+        if not (re.match(r"avx512(bf16|fp16)?\.", name) or name.endswith(".512")): continue
         args = [kind(a.split(":", 1)[-1]) for a in split(args)]
         out = kind(out) if out.strip() else (["void"], "")
         if out is None or None in args: refused.append((name, "types"))

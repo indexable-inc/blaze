@@ -1,0 +1,4 @@
+//! combine = "=4.6.10"
+use combine::{EasyParser, Parser, between, chainl1, many1, parser, parser::char::{char, digit, spaces, letter}, sep_by, token, Stream, choice, optional};
+parser! { fn expr[I]()(I) -> i32 where [I: Stream<Token = char>] { let num = many1(digit()).map(|s: String| s.parse::<i32>().unwrap()).skip(spaces()); let a = choice((num, between(token('(').skip(spaces()), token(')').skip(spaces()), expr()))); let m = chainl1(a, token('*').skip(spaces()).map(|_| |x: i32, y: i32| x * y)); chainl1(m, choice((token('+').map(|_| 1), token('-').map(|_| -1))).skip(spaces()).map(|s| move |x: i32, y: i32| x + s * y)) } }
+fn main() { for s in ["1+2*3", "(1 - 2) * 4 - 1", "1+", "x"] { match expr().easy_parse(s) { Ok(v) => println!("{v:?}"), Err(e) => println!("{}", e.map_position(|p| p.translate_position(s))) } } let mut l = sep_by::<Vec<String>, _, _, _>(many1(letter()), char(',').skip(optional(char(' ')))); println!("{:?}", l.parse("ab,c, de;")); }

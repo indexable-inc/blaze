@@ -262,11 +262,25 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     var unknowable = false;
     var overflowed = false;
     var passes: u32 = 0;
+    // One condition can ask for ever longer types while another tells the impls apart at once. So all get a short
+    // search first, and a long one only when that left no answer. One cut short refutes nothing.
+    const whole = .{ .limit = solver.limit, .goal_limit = solver.goal_limit };
+    var brief = true;
     // `F: Fun` can say what I is, and that can refute `I: Tr`, whichever impl comes first.
     while (true) : (passes += 1) {
         if (passes == 64) return error.OverlapOverflow;
         var left: usize = 0;
-        for (goals.items) |goal| switch ((try solver.prove(goal)).status) {
+        for (goals.items) |goal| switch (status: {
+            if (brief) {
+                solver.limit = @min(whole.limit, 16);
+                solver.goal_limit = @min(whole.goal_limit, 256);
+            }
+            defer {
+                solver.limit = whole.limit;
+                solver.goal_limit = whole.goal_limit;
+            }
+            break :status (try solver.prove(goal)).status;
+        }) {
             .yes => {},
             .no => {
                 if (try denied(q, &solver, first, goal, given)) return false;
@@ -288,7 +302,14 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
             },
             // Division of `UInt<?A, ?B>` by a variable asks for ever longer numbers. Another
             // condition can still keep the impls apart.
-            .overflow => overflowed = true,
+            .overflow => if (brief) {
+                solver.cut = true;
+                const resolved = try table.resolve(goal);
+                goals.items[left] = resolved;
+                left += 1;
+            } else {
+                overflowed = true;
+            },
             .ambiguous => {
                 if (try solver.disjoint(goal, first) or try denied(q, &solver, first, goal, given)) return false;
                 const resolved = try table.resolve(goal);
@@ -300,7 +321,12 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
         if (!try settle(q, &solver, first, &aliases)) return false;
         for (goals.items) |goal| {
             if (try table.resolve(goal) != goal) break;
-        } else break;
+        } else {
+            if (!brief or !solver.cut) break;
+            brief = false;
+            // What it kept can rest on a goal that was cut short.
+            cache = .{};
+        }
     }
     if (unknowable) return error.IntercrateOverlap;
     if (overflowed and !try contradictory(q, &solver, first, goals.items)) return error.OverlapOverflow;
@@ -371,8 +397,8 @@ fn exclusive(solver: anytype, x: ty.Term, y: ty.Term) !bool {
     const ts = solver.ts;
     const a = sealed(solver, x) orelse return false;
     const b = sealed(solver, y) orelse return false;
-    const left = try solver.table.resolve(ts.get(x).is_trait.args);
-    const right = try solver.table.resolve(ts.get(y).is_trait.args);
+    const left = try solver.table.resolve(ts.field(x, .is_trait, .args));
+    const right = try solver.table.resolve(ts.field(y, .is_trait, .args));
     if (a == .int_from) return b == .int_try_from and left == right;
     // A pointer to a function is no integer.
     if (a != .fn_ptr_trait or b == .fn_ptr_trait) return false;
@@ -389,7 +415,7 @@ fn reachable(q: anytype, solver: anytype, d: Def, fact: ty.Term, input: ty.Term,
     if (depth == 4 or goal != .is_trait or goal.is_trait.regions != 0 or goal.is_trait.polarity != .positive) return true;
     const p = goal.is_trait;
     if (p.trait.crate != d.crate or q.kind(p.trait) != .trait or q.langOf(p.trait) != null or (try q.trait(p.trait)).flags.auto) return true;
-    const integers = ts.items(try table.resolve(ts.get(fact).is_trait.args));
+    const integers = ts.items(try table.resolve(ts.field(fact, .is_trait, .args)));
     for (ts.items(p.args)) |arg| if (std.mem.indexOfScalar(ty.Arg, integers, arg) == null) return true;
     var it = q.implsOf(p.trait, query.SelfKey.of(ts, ts.items(p.args)[0].term()));
     each: while (it.next()) |id| {

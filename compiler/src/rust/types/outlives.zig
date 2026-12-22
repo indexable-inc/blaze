@@ -69,7 +69,7 @@ pub const Repeats = struct {
     pub fn visit(w: *Repeats, t: Term) anyerror!Term {
         switch (w.ts.tag(t)) {
             .re_static => w.sensitive = true,
-            .re_param, .param => |tag| if (tag == .param and w.args.len != 0 and !mentions(w.ts, w.args[w.ts.get(t).param.index].term())) {
+            .re_param, .param => |tag| if (tag == .param and w.args.len != 0 and !mentions(w.ts, w.args[w.ts.field(t, .param, .index)].term())) {
                 return t;
             } else if ((try w.seen.getOrPut(w.ts.allocator(), t)).found_existing) {
                 w.sensitive = true;
@@ -181,7 +181,7 @@ pub fn implied(ts: ty.Types, q: anytype, def: Def, pred: Term, comptime fields: 
             if (imp.trait) |tr| _ = try walk.visit(tr.args);
         },
         .fn_, .assoc_fn => if (comptime @hasDecl(Q, "signature")) {
-            const tys = ts.items(ts.get((try q.signature(def)).sig).sig.tys);
+            const tys = ts.items(ts.field((try q.signature(def)).sig, .sig, .tys));
             for (tys[0 .. tys.len - 1]) |t| _ = try walk.visit(t.term());
         },
         else => {},
@@ -239,7 +239,7 @@ const Bounds = std.array_hash_map.Auto(Bound, void);
 /// not say, in the terms of its signature. Lifetimes that the signature binds stay bound.
 pub fn formed(ts: ty.Types, q: anytype, def: Def, comptime fields: bool) ![]const Bound {
     const sig = try q.signature(def);
-    const tys = ts.items(ts.get(sig.sig).sig.tys);
+    const tys = ts.items(ts.field(sig.sig, .sig, .tys));
     const output = tys[tys.len - 1].term();
     if (!holds(ts, output)) return &.{};
     var walk: Formed(@TypeOf(q), fields) = .{ .ts = ts, .q = q };
@@ -464,7 +464,7 @@ pub fn component(ts: ty.Types, t: Term, part: Term, depth: u32) !bool {
             };
             return false;
         },
-        .fn_ptr => |x| return ts.flags(part).outer == 0 and try any(ts, ts.get(x.sig).sig.tys, part, depth),
+        .fn_ptr => |x| return ts.flags(part).outer == 0 and try any(ts, ts.field(x.sig, .sig, .tys), part, depth),
         else => return false,
     }
 }

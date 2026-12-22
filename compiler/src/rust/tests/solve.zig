@@ -126,6 +126,8 @@ pub fn tries(source: []const u8) !struct { goals: usize, proofs: usize } {
     return if (out.code == null) .{ .goals = out.tries, .proofs = out.proofs } else error.Refused;
 }
 
+/// The most goals that the last check of a crate's items had open at once.
+threadlocal var deepest: usize = 0;
 fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, goals: usize, tries: usize, proofs: usize, accepted: bool, normalized: usize }) {
     said.clearRetainingCapacity();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -159,6 +161,8 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         for (db.index.unplaced.items) |d| if (d.crate == @backingInt(home.options.id)) return err;
     };
     if (what == .coherence) {
+        q.deepest = 0;
+        defer deepest = q.deepest;
         for (db.definitions) |d| {
             inline for (.{ rust.items.check.orphan, rust.items.check.coherence, rust.items.check.wellFormed }) |pass| pass(&q, d) catch |err| switch (err) {
                 error.Reported => return std.heap.page_allocator.dupe(u8, q.text(q.faults.items[q.faults.items.len - 1].reason)) catch unreachable,
@@ -637,6 +641,17 @@ test "rust.body a path on an open type finds the traits in scope" {
     table.row("fn f()->bool{<_>::make()}", .unsatisfied_bound);
     table.row("fn f()->u8{<_>::own()} impl Z{fn own()->u8{1}}", .no_method);
     table.row("fn f()->u8{<_>::make()} trait N{fn make()->Self;} impl N for u8{fn make()->u8{1}}", .ambiguous_method);
+    // Only a bound names a member of a type without its trait.
+    var of: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait N{type B; fn go();} struct A<T>(T); impl N for A<u8>{type B=u8; fn go(){}} impl N for u8{type B=u8; fn go(){}}" };
+    of.row("fn f(){A::B::go();}", .ambiguous_member_type);
+    of.row("fn f(){<A<u8> as N>::B::go();}", null);
+    of.row("fn f<T:N>() where T::B:N{T::B::go();}", null);
+    try of.end();
+    // The value of either member is the other one.
+    var each: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait P{type X;} trait Q{type Y;} fn b<T:P>(){}" };
+    each.row("fn f<T:P<X=<T as Q>::Y>+Q<Y=<T as P>::X>>(){b::<T::X>();}", error.MethodPredicateOverflow);
+    each.row("fn f<T:P<X=<T as Q>::Y>+Q<Y=u8>>(x:T::X)->u8{x}", null);
+    try each.end();
     try table.end();
 }
 
@@ -735,6 +750,24 @@ test "rust.body a bound on an associated type is one on the parameter that it eq
     table.row("fn f<T:Own<Owned=U>,U,V>(v:V) where T::Owned:De{v.go()}", .no_method);
     table.row("fn f<T:Own,U>(u:U) where T::Owned:De{u.go()}", .no_method);
     try table.end();
+}
+
+test "rust.body types that hold each other around an unknown one are asked about once each" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} auto trait Send{} auto trait Sync{} struct P<T>(*const T); fn any<T>()->T{loop{}} fn need<T:Send>(t:&T){} trait Is<T>{} impl<T> Is<T> for T{}
+        \\ impl<T:Send+Sync> Send for P<T>{} impl<T:Send+Sync> Sync for P<T>{} impl<T> !Send for *const T{} impl<T> !Sync for *const T{}
+        \\ struct A<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct B<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct C<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct D<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct E<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct F<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct G<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct H<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R);
+    ;
+    const known = "fn f(){let a=any::<A<u8>>(); need(&a);}" ++ decl;
+    const later = "fn f(){let a=any(); need(&a); let b:A<u8>=a;}" ++ decl;
+    try std.testing.expectEqual(null, try check(known));
+    const asked = (try tries("fn f(){let a=any::<A<_>>(); need(&a); let b:A<u8>=a;}" ++ decl)).proofs;
+    try std.testing.expectEqual(null, try check(later));
+    // 89 when this was written. The number of paths before each answer was kept ran out of the work a goal may do.
+    if (asked > 300) std.debug.print("{d} proofs\n", .{asked});
+    try std.testing.expect(asked <= 300);
+    // What lacks the bound is still found, whichever type of the circle has it.
+    try std.testing.expectEqual(.unsatisfied_bound, try check("fn f(){let a=any::<A<_>>(); need(&a); let b:A<*const u8>=a;}" ++ decl));
 }
 
 test "rust.body bounds whose subjects are each other's associated types are not asked about in every order" {
@@ -1092,6 +1125,24 @@ test "rust.items impls are apart only when a condition fails" {
     var table: Table = .{ .in = .{ .dep = dep } };
     for (cases) |case| table.items(case[0], case[1]);
     try table.end();
+}
+
+fn nest(comptime n: usize) []const u8 {
+    return if (n == 0) "" else "L<" ++ nest(n - 1);
+}
+
+test "rust.items a condition is searched deep only when no other keeps two impls apart" {
+    const decl = "use dep::*; trait G{} trait Num{} impl Num for u8{} trait Up{} struct W<T>(T); struct L<T>(T); ";
+    const in: In = .{ .dep = "#[lang=\"sized\"] pub trait Z{}" };
+    // The first condition asks for ever longer types, and the second fails at once.
+    try std.testing.expectEqual(null, try run(.coherence, in, decl ++ "impl<T> Up for W<T> where W<L<T>>:Up{} impl<T> G for T where T:Up,T:Num{} impl<T> G for W<T>{}"));
+    try std.testing.expectEqual(16, deepest);
+    // Only the 40th step of the one condition fails.
+    const chain = decl ++ "impl<T:Up> Up for L<T>{} impl<T> G for T where T:Up{} impl G for " ++ comptime nest(40);
+    const close: [40]u8 = @splat('>');
+    try std.testing.expectEqual(null, try run(.coherence, in, chain ++ "bool" ++ close ++ "{}"));
+    try std.testing.expect(deepest >= 40);
+    try std.testing.expectEqualStrings("E0119", (try run(.coherence, in, chain ++ "u8" ++ close ++ "{} impl Up for u8{}")).?);
 }
 
 test "rust.items the sealed traits of integers and function pointers keep impls apart" {
@@ -1885,6 +1936,20 @@ test "rust.body a cast that only a coercion can make says what its operand is" {
     t.row("fn f(s:&S)->&u32{s.a() as &u32}", .unsatisfied_bound);
     t.row("fn f(){let x=&[] as &[u8];}", null);
     t.row("fn f()->*const u8{&[] as *const _}", null);
+    // The target is a hint for the elements of an array and for a closure alone, and the numbers settle before the cast.
+    t.row("fn f(){[1,2] as [u8;2];}", null);
+    t.row("fn f(){let x={[[1],[2]]} as [[u8;1];2];}", null);
+    t.row("fn f(){&[1u8,2] as &[u8];}", null);
+    t.row("fn f(){let x:&[u8]=&[1,2];}", null);
+    t.row("fn f(){&[1,2] as &[u8];}", .non_primitive_cast);
+    t.row("fn f(){let x=&[1,2] as &[_]; g(x)} fn g(x:&[u8]){}", .non_primitive_cast);
+    t.row("fn f(){let x=&[1u8,2] as &[_]; g(x)} fn g(x:&[u8]){}", null);
+    t.row("fn f(){(1u32,2u8) as (_,u8);}", null);
+    t.row("fn f(){(1u32,2) as (_,u8);}", .non_primitive_cast);
+    t.row("fn f(){R::<_,()>::Ok(1) as R<u8,()>;}", .non_primitive_cast);
+    t.row("fn f(){(|x|{let y:u8=x; x}) as fn(u8)->u8;}", null);
+    t.row("fn f()->u8{d() as u8} fn d<T>()->T{loop{}}", .type_annotations_needed);
+    t.row("fn f(){d() as S;} fn d<T>()->T{loop{}}", .type_annotations_needed);
     t.row("fn f(){let _=&[] as *const u8;}", null);
     t.row("fn f(x:&[u8;2])->*const u8{x as &_ as *const u8}", null);
     t.row("fn f(x:&[u8;2])->*const u16{x as &_ as *const u16}", .invalid_cast);
@@ -2118,6 +2183,29 @@ test "rust.body a goal about a closure waits for the variables of its signature"
     try t.expect(count[1] < 3 * count[0] and count[2] < 3 * count[1]);
 }
 
+// The type of each adapter is whole here, and only the signatures of the closures are the body's own. Each call asked
+// about the whole chain before it again.
+test "rust.body a chain of adapters asks about each one a fixed number of times" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} impl Copy for u8{}
+        \\ #[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang="fn_once_output"] type Output;} #[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A>{}
+        \\ trait Iter{type Item; fn map<B,F>(self,f:F)->Map<Self,F> where Self:Sized,F:FnMut(Self::Item)->B{loop{}} fn count(self)->u8 where Self:Sized{loop{}}}
+        \\ struct Map<P,F>(P,F); struct Few; impl Iter for Few{type Item=u8;} impl<B,P:Iter,F:FnMut(P::Item)->B> Iter for Map<P,F>{type Item=B;}
+    ;
+    const t = std.testing;
+    var count: [3]usize = undefined;
+    for ([_]usize{ 8, 16, 32 }, &count) |depth, *n| {
+        var src: std.ArrayList(u8) = .empty;
+        defer src.deinit(t.allocator);
+        try src.appendSlice(t.allocator, "fn f()->u8{Few");
+        for (0..depth) |_| try src.appendSlice(t.allocator, ".map(|x| x)");
+        try src.appendSlice(t.allocator, ".count()}" ++ decl);
+        n.* = (try tries(src.items)).proofs;
+    }
+    errdefer std.debug.print("proofs {any}\n", .{count});
+    try t.expect(count[2] - count[1] < 5 * (count[1] - count[0]) / 2);
+}
+
 test "rust.body a function's signature names its own associated types, an object has impls, and a deref waits for what a goal says" {
     const base = " #[lang=\"sized\"] trait Z{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fn<A:Tu>:FnMut<A>{} ";
     var item: Table = .{ .after = base ++ "trait V{type P;} struct I<P>(P); impl<P> V for I<P>{type P=P;} fn p<C:V>(c:&mut C,p:C::P){} fn q<C:V>(c:&mut C,p:u8){} fn w<C:V,L:Fn(&mut C,C::P)>(c:&mut C,l:L){} fn x<C:V,L:Fn(&mut I<C::P>,C::P)>(c:&mut C,l:L){}" };
@@ -2264,4 +2352,21 @@ test "rust.solve the only impl that is left gives another value" {
     t.row("fn f(a:&A)->M{se(a)}", null);
     t.row("fn f(a:&A){se(a);}", .undecided_bound);
     try t.end();
+}
+
+test "rust.types.solve a refutation that runs out takes steps in proportion to the limit" {
+    // typenum's division: every round asks for a longer remainder, and which impl goes on waits for a value that is open.
+    const source =
+        \\ fn f(){let n=any(); last(&n); let _:u8=n;}
+        \\ #[lang="sized"] trait Sized{} struct U<T>(T); struct V<T>(T); struct Less; struct Equal; struct Greater; struct Done;
+        \\ trait Cmp{type O;} impl Cmp for u8{type O=Done;} impl Cmp for u16{type O=Less;}
+        \\ trait Div<N,R>{} trait If<N,R,C>{} impl<N:Cmp,R> Div<N,R> for () where ():If<N,U<R>,<N as Cmp>::O>{}
+        \\ impl<N:Cmp,R> If<N,R,Less> for () where ():Div<N,R>{} impl<N:Cmp,R> If<N,R,Equal> for () where ():Div<N,V<R>>{}
+        \\ impl<N:Cmp,R> If<N,R,Greater> for () where ():Div<N,(R,)>{} impl<N,R> If<N,R,Done> for (){}
+        \\ fn any<T>()->T{loop{}} fn last<N:Cmp>(_:&N) where ():Div<N,()>{}
+    ;
+    const short = try tries("#![recursion_limit=\"16\"]" ++ source);
+    const long = try tries("#![recursion_limit=\"64\"]" ++ source);
+    try std.testing.expectEqual(short.goals, long.goals);
+    try std.testing.expect(long.proofs < 6 * short.proofs);
 }

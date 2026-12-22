@@ -13,7 +13,7 @@ pub fn members(ts: ty.Types, def: ids.Def, t: ty.Term) ?[]const Arg {
 
 /// The members of a type already known to be a union.
 pub fn set(ts: ty.Types, t: ty.Term) ?[]const Arg {
-    const args = ts.items(ts.get(t).adt.args);
+    const args = ts.items(ts.field(t, .adt, .args));
     if (args.len != 1 or args[0].sort != .ty) return null;
     const tuple = ts.get(args[0].term());
     if (tuple != .tuple) return null;
