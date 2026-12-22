@@ -10,7 +10,8 @@ pub fn main(init: std.process.Init) !void {
     const code = try @import("ladder/mod.zig").command(a, init.io, args[1..], &out.interface);
     try out.interface.flush();
     // A score below the top is a result, not a failure. A loss is one, and so is a program that does not run as rustc's.
-    for (args[1..]) |arg| for ([_][]const u8{ "--compare", "--rung=run" }) |strict| {
+    // --ready answers with it.
+    for (args[1..]) |arg| for ([_][]const u8{ "--compare", "--ready", "--rung=run" }) |strict| {
         if (std.mem.eql(u8, arg, strict)) std.process.exit(code);
     };
 }

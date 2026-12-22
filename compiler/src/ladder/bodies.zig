@@ -118,6 +118,7 @@ const DB = rust.session.Database;
 const Fault = rust.body.stored.Checked.Fault;
 const Team = @import("../fast/team.zig").Team;
 const Keys = @import("keys.zig").Keys;
+const Spent = @import("keys.zig").Spent;
 const ledger = @import("ledger.zig");
 pub const Example = struct {
     offset: u32 = 0,
@@ -181,6 +182,7 @@ const Lane = struct {
     local: ty.Types.Local = undefined,
     cache: Cache = .{},
     results: []names.Result,
+    spent: std.ArrayList(Spent) = .empty,
     failed: ?anyerror = null,
 
     fn check(lanes: *Shared, lane: usize, i: usize) void {
@@ -198,6 +200,9 @@ const Lane = struct {
         _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
         const prior = l.q.faults.items.len;
         const typed = r.flow.typed;
+        const paid = r.bodies.instructions + r.flow.instructions;
+        defer l.spent.appendAssumeCapacity(.{ .def = target.def, .rung = .bodies, .instructions = r.bodies.instructions + r.flow.instructions - paid });
+        try l.spent.ensureUnusedCapacity(keep, 1);
         const ts: ty.Types = .{ .global = db.types.global, .local = &l.local };
         var fault: ?Fault = null;
         var mark: ledger.Mark = .wrong;
@@ -251,6 +256,7 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
     var namer = db.worker(s.a, 0);
     for (results, db.crates) |result, root| {
         const r = result orelse continue;
+        r.enter(.bodies);
         const indexes = try files.allocator().alloc(?[]Index, root.sources().len);
         @memset(indexes, null);
         for (root.rows.items(.kind), 0..) |kind, i| {
@@ -295,6 +301,13 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
         if (l.failed) |err| return err;
         for (results, l.results) |result, *part| if (result) |r| try r.join(keep, part);
     }
+    // Cheap enough to always do, and only a score keeps it.
+    var spent: std.ArrayList(Spent) = .empty;
+    for (results, 0..) |result, i| if (result) |r| {
+        spent.clearRetainingCapacity();
+        for (lanes) |*l| for (l.spent.items) |unit| if (unit.def.crate == i) try spent.append(files.allocator(), unit);
+        try keys.dearest(keep, files.allocator(), &r.costs, spent.items);
+    };
 }
 
 fn one(fault: *?Fault, a: A, ts: ty.Types, q: *DB.Worker, d: rust.ids.Def, cache: *Cache, r: *names.Result, x: Example, is_fn: bool, flow: bool) !?Str {

@@ -68,7 +68,11 @@ fn functions(a: A, w: *Io.Writer, roots: *const ledger.Roots, steps: usize) !voi
 }
 
 pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, steps: usize) !void {
-    const roots = table.getPtrConst(.corpus);
+    // A crate that a partial score skipped was whole once. That is no news, so it stands in no count but its own.
+    var scored: ledger.Roots = .empty;
+    for (table.getPtrConst(.corpus).keys(), table.getPtrConst(.corpus).values()) |name, root| if (root.age == 0) try scored.put(a, name, root);
+    const roots = &scored;
+    const skipped = table.getPtrConst(.corpus).count() - scored.count();
     var causes: std.StringArrayHashMapUnmanaged(Cause) = .empty;
     for (roots.values()) |*root| {
         var seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
@@ -103,6 +107,7 @@ pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, steps: usize) !voi
         }
     }
     try w.print("{d} of {d} crates are whole up to {t}. {d} causes stop {d}, {d} have no cause. A fix can show a hidden cause: counts are upper bounds.\n", .{ whole, roots.count(), last, causes.count(), crates.items.len, silent });
+    if (skipped != 0) try w.print("{d} more crates were not scored this time and are not counted: they were whole when last scored.\n", .{skipped});
     try functions(a, w, roots, steps);
     var fixed: usize = 0;
     for (1..steps + 1) |step| {
@@ -169,11 +174,13 @@ test "rust.session plan takes the causes that finish the most crates" {
     var root: ledger.Root = .{ .dir = "/x" };
     try root.rows.bad.append(a, .{ .key = 3, .rung = .code, .mark = .blocked, .path = "core::g", .reason = "blocked by flow: x" });
     try table.getPtr(.corpus).put(a, "waiter", root);
+    try table.getPtr(.corpus).put(a, "skipped", .{ .dir = "/x", .age = 2 });
     var out = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{out.written()});
     try print(a, &out.writer, &table, 9);
     for ([_]S{
         "NO CAUSE mute",
+        "1 more crates were not scored this time",
         "1 of 8 crates are whole up to code. 6 causes stop 6, 1 have no cause.",
         "1. 1 fixes -> +3 crates, 4 whole after 1 fixes: a b waiter\n",
         "1 functions and crates are waited for:\n    1 crates, 1 of them only for this: flow: x",

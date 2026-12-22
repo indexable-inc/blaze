@@ -1,9 +1,13 @@
 //! Every rung over the pinned library and the most downloaded crates, saved as a ledger.
 //! Times are summed worker durations. File coverage uses the source buffers loaded by names.
+//! A partial score runs what an earlier ledger has against a crate, and a tenth of the rest in turn.
+//! What it skips keeps its old rows under an age: it counts as neither ok nor lost.
 const std = @import("std");
 const builtin = @import("builtin");
 const ledger = @import("ledger.zig");
 const Rung = @import("mod.zig").Rung;
+const names = @import("names.zig");
+const parts = @import("parts.zig");
 const now = @import("../accel/platform.zig").now;
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -30,22 +34,6 @@ pub const Report = struct {
     a: A,
     table: ledger.Table = .initFill(.empty),
 
-    /// Copies everything, since the caller's arenas end with the run.
-    pub fn record(report: *Report, group: ledger.Group, root: *const ledger.Root) !void {
-        const a = report.a;
-        const name = std.fs.path.basename(root.dir);
-        if (name.len == 0) return error.InvalidRoot;
-        for (name) |ch| if (ch < 32 or ch == 127) return error.InvalidRoot;
-        for (root.cells.values) |c| if (c.done > c.total) return error.InvalidRungCount;
-        const slot = try report.table.getPtr(group).getOrPut(a, name);
-        if (slot.found_existing) return error.DuplicateScore;
-        const dir = try a.dupe(u8, root.dir);
-        slot.key_ptr.* = std.fs.path.basename(dir);
-        slot.value_ptr.* = .{ .dir = dir, .cells = root.cells };
-        try slot.value_ptr.rows.copy(a, &root.rows);
-        try slot.value_ptr.rows.settle(std.heap.smp_allocator);
-    }
-
     fn summarize(report: *Report, w: *Io.Writer, previous: ?*const ledger.Table) !void {
         try w.writeAll("Every crate here compiles with rustc, so each `wrong` is a bug of ours. blocked: something before it failed.\n");
         try w.print("{s:<8}{s:<10}{s:<8}{s:>9}{s:>8}{s:>8}{s:>9}{s:>10}{s:>9}{s:>11}{s:>9}  clean roots before\n", .{ "rung", "units", "group", "ok", "gap", "wrong", "blocked", "total", "clean", "worker ms", "G instr" });
@@ -53,7 +41,7 @@ pub const Report = struct {
         for (rungs) |rung| for (std.enums.values(ledger.Group)) |group| {
             const roots = report.table.getPtr(group);
             const measured = for (roots.values()) |*root| {
-                if (root.cells.getPtrConst(rung).measured) break true;
+                if (root.age == 0 and root.cells.getPtrConst(rung).measured) break true;
             } else false;
             if (!measured) continue;
             var sum: ledger.Cell = .{};
@@ -61,7 +49,10 @@ pub const Report = struct {
             var ok: u64 = 0;
             var clean: usize = 0;
             var clean_before: usize = 0;
+            var scored: usize = 0;
             for (roots.keys(), roots.values()) |name, *root| {
+                if (root.age != 0) continue;
+                scored += 1;
                 const cell = root.cells.get(rung);
                 sum.total += cell.total;
                 sum.done += cell.done;
@@ -94,7 +85,7 @@ pub const Report = struct {
                 .items, .bodies, .flow, .code => sum.total -| known,
                 .lex, .syntax, .graph, .names, .run, .reject => marks.get(.blocked),
             };
-            try w.print("{t:<8}{s:<10}{t:<8}{d:>9}{d:>8}{d:>8}{d:>9}{d:>10}{d:>5}/{d:<3}{d:>11}", .{ rung, units.get(rung), group, good, marks.get(.gap), marks.get(.wrong), blocked, sum.total, clean, roots.count(), sum.ns / std.time.ns_per_ms });
+            try w.print("{t:<8}{s:<10}{t:<8}{d:>9}{d:>8}{d:>8}{d:>9}{d:>10}{d:>5}/{d:<3}{d:>11}", .{ rung, units.get(rung), group, good, marks.get(.gap), marks.get(.wrong), blocked, sum.total, clean, scored, sum.ns / std.time.ns_per_ms });
             if (sum.instructions != 0) try w.print("{d:>9.1}  ", .{@as(f64, @floatFromInt(sum.instructions)) / 1e9}) else try w.print("{s:>9}  ", .{"-"});
             if (previous != null) try w.print("{d}\n", .{clean_before}) else try w.writeAll("-\n");
         };
@@ -108,39 +99,155 @@ pub const Report = struct {
     }
 };
 
-/// Without `output` the ledger lies in ~/.blaze, and the one it replaces stays beside it.
-/// With a stage other than `.score` only that stage and what it needs run, into a ledger of its own.
-pub fn run(a: A, io: Io, limit: usize, jobs: u32, stage: @import("names.zig").Stage, output: ?S, w: *Io.Writer) !u8 {
-    const corpus = try @import("../project/files.zig").corpus(a);
+const Stage = names.Stage;
+
+/// Nothing is against it on any rung that `stage` measures.
+fn passed(root: *const ledger.Root, stage: Stage) bool {
+    if (root.rows.bad.items.len != 0) return false;
+    for (rungs) |rung| if (names.covers(stage, rung) and !root.clean(rung)) return false;
+    return true;
+}
+
+/// What a partial score runs, in the order of `all`: each crate that did not pass last time or that is new, and a
+/// tenth of those that passed, the longest unscored first, so that ten rounds see everything.
+fn choose(a: A, since: *const ledger.Table, all: []const S, stage: Stage) ![]const S {
+    const Old = struct {
+        i: usize,
+        age: u32,
+        hash: u64,
+        fn before(_: void, x: @This(), y: @This()) bool {
+            return if (x.age != y.age) x.age > y.age else x.hash < y.hash;
+        }
+    };
+    var run_it = try std.DynamicBitSetUnmanaged.initFull(a, all.len);
+    var old: std.ArrayList(Old) = .empty;
+    for (all, 0..) |name, i| {
+        const root = since.getPtrConst(.corpus).getPtr(name) orelse continue;
+        if (!passed(root, stage)) continue;
+        run_it.unset(i);
+        try old.append(a, .{ .i = i, .age = root.age, .hash = std.hash.Wyhash.hash(0, name) });
+    }
+    std.mem.sortUnstable(Old, old.items, {}, Old.before);
+    for (old.items[0 .. (old.items.len + 9) / 10]) |x| run_it.set(x.i);
+    var out: std.ArrayList(S) = .empty;
+    for (all, 0..) |name, i| if (run_it.isSet(i)) try out.append(a, name);
+    return out.items;
+}
+
+/// Adds the crates that did not run, one round older.
+fn carry(a: A, table: *ledger.Table, since: *const ledger.Table, all: []const S, w: *Io.Writer) !void {
+    var n: usize = 0;
+    const roots = table.getPtr(.corpus);
+    for (all) |name| {
+        if (roots.contains(name)) continue;
+        var root = since.getPtrConst(.corpus).get(name) orelse return error.IncompleteScore;
+        root.age += 1;
+        try roots.put(a, name, root);
+        if (n == 0) try w.writeAll("skipped:");
+        try w.print(" {s}", .{name});
+        n += 1;
+    }
+    if (n != 0) try w.print("\n{d} crates were skipped. They passed when last scored and count as nothing below.\n", .{n});
+}
+
+pub const Options = struct {
+    limit: usize,
+    jobs: u32,
+    /// With a stage other than `.score` only that stage and what it needs run, into a ledger of its own.
+    stage: Stage,
+    /// Without it the ledger lies in ~/.blaze, and the one it replaces stays beside it.
+    output: ?S = null,
+    /// The ledger that a partial score goes on from.
+    since: ?S = null,
+    /// Processor time for one crate on all rungs.
+    seconds: u32 = 20,
+};
+
+pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
+    const files = @import("../project/files.zig");
+    const stage = opts.stage;
+    const corpus = try files.corpus(a);
     const home = std.fs.path.dirname(corpus) orelse return error.MissingHome;
-    const file = output orelse try std.fmt.allocPrint(a, "{s}/ladder-{d}{s}{s}.ledger", .{ home, limit, if (stage == .score) "" else ".", if (stage == .score) "" else @tagName(stage) });
+    const file = opts.output orelse try std.fmt.allocPrint(a, "{s}/ladder-{d}{s}{s}.ledger", .{ home, opts.limit, if (stage == .score) "" else ".", if (stage == .score) "" else @tagName(stage) });
     const old = try std.fmt.allocPrint(a, "{s}.before", .{file});
+    const since: ?ledger.Table = if (opts.since) |from| try ledger.load(a, io, from) else null;
+    var packages: std.ArrayList(names.Package) = .empty;
+    if (!try names.ranked(a, io, corpus, opts.limit, &packages) or packages.items.len != opts.limit) return error.IncompleteCorpus;
+    const all = try a.alloc(S, packages.items.len);
+    for (all, packages.items) |*name, pkg| name.* = std.fs.path.basename(pkg.root);
+    const todo = if (since) |*s| try choose(a, s, all, stage) else all;
+
     var report: Report = .{ .a = a };
     const start = now();
-    try @import("names.zig").score(a, io, corpus, limit, jobs, stage, &report);
+    const workers: parts.Workers = .{ .a = a, .io = io, .dir = try std.fmt.allocPrint(a, "{s}.part", .{file}), .stage = stage, .seconds = opts.seconds };
+    defer workers.deinit();
+    try parts.score(a, workers, packages.items[0].base, todo, opts.jobs, opts.seconds, w, &report.table);
     const wall = now() - start;
-    const roots = report.table.getPtr(.corpus).count();
+    if (report.table.getPtr(.corpus).count() != todo.len) return error.IncompleteScore;
     const libs = report.table.getPtr(.sysroot).count();
-    if (roots != limit or libs == 0) return error.IncompleteScore;
-    try w.print("{t}  {d} sysroot units  {d} roots  {d:.2} s wall", .{ builtin.mode, libs, roots, @as(f64, @floatFromInt(wall)) / std.time.ns_per_s });
+    try w.print("{t}  {d} sysroot units  {d} of {d} roots  {d:.2} s wall", .{ builtin.mode, libs, todo.len, all.len, @as(f64, @floatFromInt(wall)) / std.time.ns_per_s });
     if (builtin.os.tag == .macos or builtin.os.tag == .linux) {
-        const rss = std.posix.getrusage(std.posix.rusage.SELF).maxrss;
+        const rss = std.posix.getrusage(std.posix.rusage.CHILDREN).maxrss;
         try w.print("  {d} MiB peak RSS", .{@divTrunc(rss, if (builtin.os.tag == .macos) 1048576 else 1024)});
     } else try w.writeAll("  peak RSS unavailable");
     try w.writeByte('\n');
+    if (since) |*s| try carry(a, &report.table, s, all, w);
     const cwd = Io.Dir.cwd();
-    const previous: ?ledger.Table = if (try @import("../project/files.zig").hasFile(io, file)) blk: {
-        const table = try ledger.load(a, io, file);
-        try cwd.rename(file, cwd, old, io);
-        break :blk table;
-    } else null;
+    const replaced = try files.hasFile(io, file);
+    const previous: ?ledger.Table = since orelse if (replaced) try ledger.load(a, io, file) else null;
+    if (replaced) try cwd.rename(file, cwd, old, io);
     try report.summarize(w, if (previous) |*p| p else null);
     try ledger.save(a, io, file, &report.table);
     if (previous) |*p| {
         _ = try @import("compare.zig").print(a, w, p, &report.table);
-        try w.print("saved {s}; the previous score is {s}\n", .{ file, old });
+        try w.print("saved {s}; the previous score is {s}\n", .{ file, opts.since orelse old });
     } else try w.print("saved {s}\n", .{file});
     return 0;
+}
+
+test "rust.session a partial score runs what failed and a tenth of the rest, the oldest first" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var all: std.ArrayList(S) = .empty;
+    var since: ledger.Table = .initFill(.empty);
+    for (0..23) |i| {
+        const name = try std.fmt.allocPrint(a, "c{d}", .{i});
+        try all.append(a, name);
+        // The last one is new.
+        if (i == 22) continue;
+        var root: ledger.Root = .{ .dir = name };
+        for (rungs) |rung| root.cells.getPtr(rung).* = .{ .measured = true, .done = 1, .total = 1 };
+        if (i == 3) try root.rows.bad.append(a, .{ .key = 1, .rung = .flow, .mark = .gap, .reason = "x" });
+        if (i == 4) root.cells.getPtr(.code).done = 0;
+        if (i == 5) root.cells.getPtr(.code).measured = false;
+        try since.getPtr(.corpus).put(a, name, root);
+    }
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (0..10) |round| {
+        const todo = try choose(a, &since, all.items, .score);
+        // 19 passed, so two of them; and four that did not or are new.
+        try t.expectEqual(6, todo.len);
+        var next: ledger.Table = .initFill(.empty);
+        for (todo) |name| {
+            try seen.put(a, name, {});
+            var root = since.getPtr(.corpus).get(name) orelse ledger.Root{ .dir = name };
+            root.age = 0;
+            try next.getPtr(.corpus).put(a, name, root);
+        }
+        var out = Io.Writer.Allocating.init(a);
+        try carry(a, &next, &since, all.items, &out.writer);
+        try t.expect(std.mem.indexOf(u8, out.written(), "\n17 crates were skipped.") != null);
+        try t.expectEqual(23, next.getPtr(.corpus).count());
+        var report: Report = .{ .a = a, .table = next };
+        try report.summarize(&out.writer, &since);
+        if (round == 0) try t.expect(std.mem.indexOf(u8, out.written(), "   3/6  ") != null);
+        since = next;
+    }
+    try t.expectEqual(23, seen.count());
+    // Up to flow, c4 and c5 pass too: c3, the new one that was never whole, and three of 21.
+    try t.expectEqual(2 + 3, (try choose(a, &since, all.items[0..23], .flow)).len);
 }
 
 test "rust.session score counts gaps apart from errors and ranks single blockers" {
@@ -155,8 +262,7 @@ test "rust.session score counts gaps apart from errors and ranks single blockers
         try root.rows.ok.getPtr(.bodies).append(a, 1);
         try root.rows.bad.append(a, .{ .key = 2, .rung = .bodies, .mark = .wrong, .path = "f", .reason = "one" });
         if (i == 0) try root.rows.bad.append(a, .{ .key = 3, .rung = .bodies, .mark = .gap, .path = "g", .reason = "two" });
-        try report.record(.corpus, &root);
-        try t.expectError(error.DuplicateScore, report.record(.corpus, &root));
+        try report.table.getPtr(.corpus).put(a, std.fs.path.basename(dir), root);
     }
     var out = Io.Writer.Allocating.init(a);
     try report.summarize(&out.writer, null);

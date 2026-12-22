@@ -46,6 +46,8 @@ pub const Store = struct {
     published: ?Library = null,
     /// How many scripts have outputs.
     count: usize = 0,
+    /// How many roots, in download order, that run looked at.
+    roots: usize = 0,
 
     /// Null when no run of this scheme finished yet.
     pub fn open(a: A, io: std.Io, home: S) !?Store {
@@ -61,6 +63,10 @@ pub const Store = struct {
         _ = std.fmt.hexToBytes(&compiler, part[0]) catch return error.CorruptHostStore;
         var store = Store{ .io = io, .home = try Dir.cwd().realPathFileAlloc(io, home, a), .compiler = compiler, .tools = part[1] };
         store.count = std.fmt.parseUnsigned(usize, part[2], 10) catch return error.CorruptHostStore;
+        // A store of an older source ends before this line.
+        if (lines.next()) |line| if (line.len != 0) {
+            store.roots = std.fmt.parseUnsigned(usize, line, 10) catch return error.CorruptHostStore;
+        };
         if (part[3].len != 0) {
             if (part[4].len != 64 or !std.fs.path.isAbsolute(part[3])) return error.CorruptHostStore;
             store.published = .{ .root = part[3], .outputs = try store.recorded(a, part[4]) };
@@ -76,7 +82,7 @@ pub const Store = struct {
     /// Lets readers use this store from now on. The caller holds HOME/lock.
     pub fn commit(self: Store, a: A) !void {
         const library = self.published orelse Library{ .root = "", .outputs = "" };
-        const text = try std.fmt.allocPrint(a, "{s}\n{s}\n{d}\n{s}\n{s}\n", .{ try hex(a, self.compiler), self.tools, self.count, library.root, if (self.published == null) "" else library.outputs[library.outputs.len - 64 ..] });
+        const text = try std.fmt.allocPrint(a, "{s}\n{s}\n{d}\n{s}\n{s}\n{d}\n", .{ try hex(a, self.compiler), self.tools, self.count, library.root, if (self.published == null) "" else library.outputs[library.outputs.len - 64 ..], self.roots });
         try replace(self.io, try join(a, &.{ self.home, try ready(a) }), text);
     }
 
@@ -715,7 +721,7 @@ test "rust.host image packages name every library and no macro crate" {
     try t.expect(try Store.open(a, t.io, base) == null);
     var done = store;
     done.tools = &@as([64]u8, @splat('2'));
-    done.count = 3;
+    done.count, done.roots = .{ 3, 300 };
     for ([_]?Library{ null, .{ .root = base, .outputs = try done.recorded(a, &@as([64]u8, @splat('3'))) } }) |library| {
         done.published = library;
         try done.commit(a);
