@@ -3,6 +3,7 @@
 //! inference table (a rollback forgets it with the probe that made it), the
 //! body checker gives it a place, and `flow` has to pay it.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ty = @import("ty.zig");
 const fold = @import("fold.zig");
 const Def = @import("../ids.zig").Def;
@@ -53,7 +54,7 @@ fn Holds(comptime Q: type, comptime Closures: type) type {
         loan: bool = false,
         open: bool = false,
         depth: u32 = 0,
-        seen: std.AutoHashMapUnmanaged(Term, void) = .empty,
+        seen: IdMap(Term, void) = .empty,
 
         pub fn visit(w: *@This(), t: Term) anyerror!Term {
             if (w.loan) return t;
@@ -129,7 +130,7 @@ pub fn Evidence(comptime Q: type, comptime fields: bool) type {
         /// A projection could still hide evidence.
         hidden: bool = false,
         depth: u32 = 0,
-        seen: std.AutoHashMapUnmanaged(Term, void) = .empty,
+        seen: IdMap(Term, void) = .empty,
 
         pub fn visit(w: *@This(), t: Term) anyerror!Term {
             if (w.found or (try w.seen.getOrPut(w.ts.allocator(), t)).found_existing) return t;
@@ -221,7 +222,7 @@ pub fn instance(ts: ty.Types, pred: Term, args: ty.List) !struct { subject: Term
 }
 
 test "rust.body a declared 'static matches erased types and is owed" {
-    const decl = " #[lang=\"sized\"] trait Sized{} trait Say{fn say(&self){}} trait Any{} impl Say for dyn Any+'static {} impl<T:Say> Say for Own<T>{} struct Own<T>(T); struct Ptr<T:?Sized>(*const T); impl<T:?Sized+Say> Say for Ptr<T>{} impl Say for &'static str{} trait From<T>{fn from(t:T)->Self;} impl From<&'static str> for u8{fn from(t:&'static str)->u8{1}} trait Get{type X;fn get(&self)->Self::X;} impl Get for u8{type X=&'static str; fn get(&self)->&'static str{\"a\"}} fn say<T:Say>(_:T){} fn take(_:&str){} fn need<T:Get<X=&'static str>>(_:T){} trait Tab{type Y:From<&'static str>;} impl dyn Any{fn is(&self)->bool{true}} trait Put<'a>{fn put(&self,x:&'a u8);} impl Put<'static> for bool{fn put(&self,x:&'static u8){}}";
+    const decl = " #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Cp{} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} #[lang=\"deref\"] trait De{#[lang=\"deref_target\"] type Target:?Sized; fn deref(&self)->&Self::Target;} trait Say{fn say(&self){}} trait Any{} impl Say for dyn Any+'static {} impl<T:Say> Say for Own<T>{} struct Own<T>(T); struct Ptr<T:?Sized>(*const T); impl<T:?Sized+Say> Say for Ptr<T>{} impl Say for &'static str{} trait From<T>{fn from(t:T)->Self;} impl From<&'static str> for u8{fn from(t:&'static str)->u8{1}} trait Get{type X;fn get(&self)->Self::X;} impl Get for u8{type X=&'static str; fn get(&self)->&'static str{\"a\"}} fn say<T:Say>(_:T){} fn take(_:&str){} fn need<T:Get<X=&'static str>>(_:T){} trait Tab{type Y:From<&'static str>;} impl dyn Any{fn is(&self)->bool{true}} trait Put<'a>{fn put(&self,x:&'a u8);} impl Put<'static> for bool{fn put(&self,x:&'static u8){}}";
     try expectOwed(decl, &.{
         .{ .owed = 1, .sound = true, .source = "fn f(p:Ptr<dyn Any>){say(p)}" },
         .{ .owed = 1, .sound = true, .source = "fn f(){say(\"a\")}" },
@@ -235,6 +236,7 @@ test "rust.body a declared 'static matches erased types and is owed" {
         .{ .owed = 0, .source = "fn f<T:Tab>()->T::Y{<T::Y as From<_>>::from(\"a\")}" },
         .{ .owed = 1, .source = "fn f(x:&dyn Any)->bool{x.is()}" },
         .{ .owed = 1, .source = "fn f(t:bool,x:u8){t.put(&x)}" },
+        .{ .owed = 1, .source = "fn f(x:&u8){Own(1u8).put(x)} trait P<'a>{fn put(&self,x:&'a u8);} impl P<'static> for Own<u8>{fn put(&self,x:&'static u8){}}" },
     });
 }
 
@@ -250,7 +252,7 @@ fn expectOwed(decl: []const u8, cases: []const Case) !void {
 }
 
 test "rust.body outlives obligations are proved from types or handed to flow" {
-    const decl = " #[lang=\"sized\"] trait S{} #[lang=\"fn_once\"] trait Once<A>{#[lang=\"fn_once_output\"] type Output;} fn want<T:'static>(_:T){} trait Any{} impl<T:'static> Any for T{} fn any<T:Any>(_:T){} struct Own<T>(T); trait Long:'static{} trait Longer:Long{} struct Held<'a,T:'a>(&'a T); trait Show{} impl<'a,T:'a> Show for Held<'a,T>{} fn show<T:Show>(_:T){} fn near<'a,T:'a>(_:&'a T){} fn far<'a,T:'a>(_:T,_:&'a u8){} struct Cell<T>(T); fn none<T>()->Cell<T>{loop{}} fn get<T>(_:&Cell<T>)->T{loop{}} fn put<T>(_:&Cell<T>,_:T){} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type T;} struct Ptr<T>(T); struct In{a:u8} impl In{fn n(&self)->u8{0}} impl<T:'static> D for Ptr<T>{type T=In;}";
+    const decl = " #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait Cp{} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} #[lang=\"fn_once\"] trait Once<A>{#[lang=\"fn_once_output\"] type Output;} fn want<T:'static>(_:T){} trait Any{} impl<T:'static> Any for T{} fn any<T:Any>(_:T){} struct Own<T>(T); trait Long:'static{} trait Longer:Long{} struct Held<'a,T:'a>(&'a T); trait Show{} impl<'a,T:'a> Show for Held<'a,T>{} fn show<T:Show>(_:T){} fn near<'a,T:'a>(_:&'a T){} fn far<'a,T:'a>(_:T,_:&'a u8){} struct Cell<T>(*mut T); fn none<T>()->Cell<T>{loop{}} fn get<T>(_:&Cell<T>)->T{loop{}} fn put<T>(_:&Cell<T>,_:T){} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type T; fn deref(&self)->&Self::T;} struct Ptr<T>(T); struct In{a:u8} impl In{fn n(&self)->u8{0}} impl<T:'static> D for Ptr<T>{type T=In; fn deref(&self)->&In{loop{}}}";
     try expectOwed(decl, &.{
         // `T: 'static` through a call, directly and through an impl's condition.
         .{ .owed = 1, .source = "fn f(x:&u8){want(x)}" },

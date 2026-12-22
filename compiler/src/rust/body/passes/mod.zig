@@ -68,6 +68,82 @@ const Visit = struct {
     fn optional(v: Visit, a: A, stack: *std.ArrayList(Visit), e: hir.Opt(hir.Expr)) !void {
         if (e.unwrap()) |expr| try v.push(a, stack, expr);
     }
+
+    /// `skip` passes over a block that grants everything.
+    fn children(v: Visit, a: A, b: *const hir.Body, stack: *std.ArrayList(Visit), skip: bool) !void {
+        switch (b.exprs[@backingInt(v.e)]) {
+            .lit, .path, .local, .continue_, .const_block, .offset_of, .zero_sized => {},
+            .block => |x| {
+                const inner: Visit = .{ .e = v.e, .grant = if (x.is_unsafe) v.grant.with(x.grant) else v.grant };
+                if (skip and inner.grant == hazard.Set.all) return;
+                for (b.list(x.stmts)) |s| switch (s) {
+                    .item => {},
+                    .expr => |expr| try inner.push(a, stack, expr.value),
+                    .let => |l| {
+                        try inner.optional(a, stack, l.init);
+                        try inner.optional(a, stack, l.else_);
+                    },
+                };
+                try inner.optional(a, stack, x.tail);
+            },
+            .task_context => {},
+            .pin_mut => |e| try v.push(a, stack, e),
+            .borrow => |x| try stack.append(a, .{ .e = x.value, .grant = v.grant, .use = if (x.raw) .raw_address else .read }),
+            .assign => |x| {
+                try stack.append(a, .{ .e = x.lhs, .grant = v.grant, .use = .write });
+                try v.push(a, stack, x.rhs);
+            },
+            inline .binary, .assign_op => |x| {
+                try v.push(a, stack, x.lhs);
+                try v.push(a, stack, x.rhs);
+            },
+            inline .unary, .cast, .field, .downcast, .let_, .repeat => |x| try v.push(a, stack, x.value),
+            .index => |x| {
+                try v.push(a, stack, x.value);
+                try v.push(a, stack, x.index);
+            },
+            .member => |x| {
+                try v.push(a, stack, x.value);
+                try v.push(a, stack, x.member);
+            },
+            .inline_for => |x| {
+                try v.push(a, stack, x.domain);
+                try v.push(a, stack, x.body);
+            },
+            .call => |x| {
+                try v.push(a, stack, x.callee);
+                for (b.list(x.args)) |arg| try v.push(a, stack, arg);
+            },
+            .method => |x| {
+                try v.push(a, stack, x.receiver);
+                for (b.list(x.args)) |arg| try v.push(a, stack, arg);
+            },
+            .if_ => |x| {
+                try v.push(a, stack, x.cond);
+                try v.push(a, stack, x.then);
+                try v.optional(a, stack, x.else_);
+            },
+            .match => |x| {
+                try v.push(a, stack, x.value);
+                for (b.list(x.arms)) |arm| {
+                    try v.optional(a, stack, arm.guard);
+                    try v.push(a, stack, arm.body);
+                }
+            },
+            .loop => |x| try v.push(a, stack, x.body),
+            .break_ => |x| try v.optional(a, stack, x.value),
+            .return_, .yield_ => |x| try v.optional(a, stack, x),
+            .become_, .use_temp => |x| try v.push(a, stack, x),
+            .tuple, .array => |r| for (b.list(r)) |e| try v.push(a, stack, e),
+            .struct_ => |x| {
+                if (x.base == .value) try v.push(a, stack, x.base.value);
+                for (b.list(x.fields)) |f| try v.push(a, stack, f.value);
+            },
+            .closure => |x| try v.push(a, stack, x.body),
+            .format => |x| for (x.args) |e| try v.push(a, stack, e),
+            .assign_pat, .err, .asm_ => return error.UnsafeOperand,
+        }
+    }
 };
 
 fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed, grant: hazard.Set) !?Fault {
@@ -115,80 +191,56 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
             !(v.use == .raw_address and (n == .unary or n == .path)) and
             !(v.use == .write and n == .field))
             return .{ .code = .needs_unsafe, .origin = b.expr_origins[i] };
-        switch (n) {
-            .lit, .path, .local, .continue_, .const_block, .offset_of, .zero_sized => {},
-            .block => |x| {
-                const inner: Visit = .{ .e = v.e, .grant = if (x.is_unsafe) v.grant.with(x.grant) else v.grant };
-                if (inner.grant == hazard.Set.all) continue;
-                for (b.list(x.stmts)) |s| switch (s) {
-                    .item => {},
-                    .expr => |expr| try inner.push(a, &stack, expr.value),
-                    .let => |l| {
-                        try inner.optional(a, &stack, l.init);
-                        try inner.optional(a, &stack, l.else_);
-                    },
-                };
-                try inner.optional(a, &stack, x.tail);
-            },
-            .task_context => {},
-            .pin_mut => |e| try v.push(a, &stack, e),
-            .borrow => |x| try stack.append(a, .{ .e = x.value, .grant = v.grant, .use = if (x.raw) .raw_address else .read }),
-            .assign => |x| {
-                try stack.append(a, .{ .e = x.lhs, .grant = v.grant, .use = .write });
-                try v.push(a, &stack, x.rhs);
-            },
-            inline .binary, .assign_op => |x| {
-                try v.push(a, &stack, x.lhs);
-                try v.push(a, &stack, x.rhs);
-            },
-            inline .unary, .cast, .field, .let_, .repeat => |x| try v.push(a, &stack, x.value),
-            .index => |x| {
-                try v.push(a, &stack, x.value);
-                try v.push(a, &stack, x.index);
-            },
-            .member => |x| {
-                try v.push(a, &stack, x.value);
-                try v.push(a, &stack, x.member);
-            },
-            .inline_for => |x| {
-                try v.push(a, &stack, x.domain);
-                try v.push(a, &stack, x.body);
-            },
-            .call => |x| {
-                try v.push(a, &stack, x.callee);
-                for (b.list(x.args)) |arg| try v.push(a, &stack, arg);
-            },
-            .method => |x| {
-                try v.push(a, &stack, x.receiver);
-                for (b.list(x.args)) |arg| try v.push(a, &stack, arg);
-            },
-            .if_ => |x| {
-                try v.push(a, &stack, x.cond);
-                try v.push(a, &stack, x.then);
-                try v.optional(a, &stack, x.else_);
-            },
-            .match => |x| {
-                try v.push(a, &stack, x.value);
-                for (b.list(x.arms)) |arm| {
-                    try v.optional(a, &stack, arm.guard);
-                    try v.push(a, &stack, arm.body);
-                }
-            },
-            .loop => |x| try v.push(a, &stack, x.body),
-            .break_ => |x| try v.optional(a, &stack, x.value),
-            .return_, .yield_ => |x| try v.optional(a, &stack, x),
-            .become_, .use_temp => |x| try v.push(a, &stack, x),
-            .tuple, .array => |r| for (b.list(r)) |e| try v.push(a, &stack, e),
-            .struct_ => |x| {
-                if (x.base == .value) try v.push(a, &stack, x.base.value);
-                for (b.list(x.fields)) |f| try v.push(a, &stack, f.value);
-            },
-            .closure => |x| try v.push(a, &stack, x.body),
-            .format => |x| for (x.args) |e| try v.push(a, &stack, e),
-            .assign_pat, .err, .asm_ => return error.UnsafeOperand,
-        }
+        try v.children(a, b, &stack, true);
     }
     return null;
+}
+
+/// An inline const is a body of its own that stays inside its `unsafe` block.
+fn inherited(a: A, ts: ty.Types, q: anytype, d: ids.Def) !hazard.Set {
+    if (comptime !@hasField(@TypeOf(q.*), "db")) return .{};
+    var root = q.parent(d) orelse return .{};
+    while (q.kind(root) == .closure or q.kind(root) == .module) root = q.parent(root) orelse return .{};
+    const outer: hazard.Set = switch (q.kind(root)) {
+        .fn_, .assoc_fn => if (ts.get((try q.signature(root)).sig).sig.flags.is_unsafe and !namesHazard(q, root)) .all else .{},
+        .const_, .assoc_const, .static => .{},
+        .anon_const => try inherited(a, ts, q, root),
+        else => return .{},
+    };
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const b = @import("../lower/mod.zig").lower(arena.allocator(), q.db.crates[root.crate], root, q.db.symbols) catch |err| return switch (err) {
+        // The const is in the signature of a function that has no body.
+        error.MissingBody => .{},
+        else => err,
+    };
+    var stack: std.ArrayList(Visit) = .empty;
+    try stack.append(arena.allocator(), .{ .e = b.value, .grant = outer });
+    while (stack.pop()) |v| {
+        const n = b.exprs[@backingInt(v.e)];
+        if (n == .const_block and n.const_block == d) return v.grant;
+        if (n == .asm_) continue;
+        try v.children(arena.allocator(), &b, &stack, false);
+    }
+    return .{};
+}
+
+/// Marks what runs only when a closure is called. No constant evaluates it.
+fn deferredBodies(a: A, b: *const hir.Body) ![]const bool {
+    const late = try a.alloc(bool, b.exprs.len);
+    @memset(late, false);
+    var stack: std.ArrayList(Visit) = .empty;
+    defer stack.deinit(a);
+    for (b.exprs) |n| if (n == .closure) {
+        try stack.append(a, .{ .e = n.closure.body, .grant = .{} });
+        while (stack.pop()) |v| {
+            const i = @backingInt(v.e);
+            if (late[i]) continue;
+            late[i] = true;
+            try v.children(a, b, &stack, false);
+        }
+    };
+    return late;
 }
 
 fn constCall(c: anytype, resolution: typed.Resolution) !bool {
@@ -211,7 +263,10 @@ fn constness(c: anytype, t: *const typed.Typed) !?Fault {
     const ts = c.ts;
     const q = c.q;
     const b = c.b;
-    for (b.exprs, 0..) |n, i| {
+    const late = try deferredBodies(c.a, b);
+    defer c.a.free(late);
+    for (b.exprs, late, 0..) |n, deferred, i| {
+        if (deferred) continue;
         const fault: Fault = .{ .code = .not_const, .origin = b.expr_origins[i] };
         if (try signature(ts, q, t, n, i)) |sig| switch (sig.constness) {
             .not => if (!try constCall(c, t.resolution[i])) return fault,
@@ -219,7 +274,7 @@ fn constness(c: anytype, t: *const typed.Typed) !?Fault {
             .const_ => {},
         };
         switch (n) {
-            .closure => return error.ConstClosure,
+            .closure => {},
             .format => |x| if (x.args.len != 0) return error.ConstFormatting,
             .pin_mut, .task_context, .asm_, .yield_, .become_ => return error.ConstOperation,
             .cast => |x| {
@@ -280,12 +335,18 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
     const sig = if (owner == .fn_ or owner == .assoc_fn) try q.signature(b.owner) else null;
     // `unsafe(ptr) fn` states a duty of its callers. Its body still marks its own operations.
     const open = if (sig) |s| ts.get(s.sig).sig.flags.is_unsafe and !namesHazard(q, b.owner) else false;
-    if (try safety(a, ts, q, b, t, if (open) .all else .{})) |fault| return fault;
+    if (try safety(a, ts, q, b, t, if (open) .all else .{})) |fault| {
+        const around = if (owner == .anon_const) try inherited(a, ts, q, b.owner) else hazard.Set{};
+        if (around.empty()) return fault;
+        if (try safety(a, ts, q, b, t, around)) |inside| return inside;
+    }
     if (comptime @hasField(std.meta.Child(@TypeOf(c)), "edition")) {
         if (c.edition == .blaze) if (try @import("../../ext/safe/arms.zig").check(ts, q, b, t)) |fault| return fault;
     }
     const const_body = if (sig) |s| s.constness == .const_ else owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
-    if (const_body) {
+    // The attribute marks a body the const evaluator replaces.
+    const replaced = if (comptime @hasDecl(@TypeOf(q.*), "attrs")) @import("../../items/data.zig").hasAttribute(q, b.owner, "rustc_do_not_const_check") else false;
+    if (const_body and !replaced) {
         if (try constness(c, t)) |fault| return fault;
     }
     return privacy(ts, q, b, t);
@@ -304,7 +365,7 @@ test "rust.body call safety, constness and visibility use different facts" {
         sigs: [2]query.Signature,
         public: bool = true,
 
-        fn kind(_: *@This(), _: ids.Def) @import("../../names/defs.zig").Kind {
+        pub fn kind(_: *@This(), _: ids.Def) @import("../../names/defs.zig").Kind {
             return .fn_;
         }
 

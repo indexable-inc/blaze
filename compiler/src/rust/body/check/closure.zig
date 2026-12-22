@@ -1,6 +1,7 @@
 //! Track upvar uses during inference. A closure's owned locals are marked
 //! when their patterns are checked, before any use in the closure body.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const h = @import("../hir.zig");
 const t = @import("../typed.zig");
 const ids = @import("../../ids.zig");
@@ -21,11 +22,11 @@ const Use = struct {
 
 pub const State = struct {
     closures: std.ArrayList(t.Closure) = .empty,
-    index: std.AutoHashMapUnmanaged(ids.Def, usize) = .empty,
-    coroutines: std.AutoHashMapUnmanaged(ids.Def, @FieldType(@import("coroutine.zig").Frame, "kind")) = .empty,
+    index: IdMap(ids.Def, usize) = .empty,
+    coroutines: IdMap(ids.Def, @FieldType(@import("coroutine.zig").Frame, "kind")) = .empty,
     scope: ?*Scope = null,
-    mentioned: std.AutoHashMapUnmanaged(ids.Def, void) = .empty,
-    copy_status: std.AutoHashMapUnmanaged(ids.Def, enum { active, yes, no }) = .empty,
+    mentioned: IdMap(ids.Def, void) = .empty,
+    copy_status: IdMap(ids.Def, enum { active, yes, no }) = .empty,
 
     pub fn get(s: *State, d: ids.Def) !*t.Closure {
         return &s.closures.items[s.index.get(d) orelse return error.UnknownClosure];
@@ -33,14 +34,14 @@ pub const State = struct {
 };
 
 pub const Scope = struct {
-    patterns: std.AutoHashMapUnmanaged(E, h.Pat) = .empty,
-    locals: std.AutoHashMapUnmanaged(h.Local, void) = .empty,
+    patterns: IdMap(E, h.Pat) = .empty,
+    locals: IdMap(h.Local, void) = .empty,
     uses: std.ArrayList(Use) = .empty,
 
     outer: ?*Scope,
     chain: std.ArrayList(E) = .empty,
     start: usize,
-    borrows: std.AutoHashMapUnmanaged(E, ty.Mutability) = .empty,
+    borrows: IdMap(E, ty.Mutability) = .empty,
 
     fn adjustments(s: *Scope, c: anytype) !void {
         for (c.changes.items[s.start..]) |ch| switch (ch.adjustment.kind) {
@@ -244,7 +245,7 @@ fn bound(c: anytype, pred: T) ?Bound {
     var kind: ty.ClosureKind = .fn_once;
     const args = c.ts.items(switch (c.ts.get(pred)) {
         .is_trait => |g| blk: {
-            if (g.regions != 0 or g.polarity != .positive or g.constness != .not) return null;
+            if (g.regions != 0 or g.polarity != .positive) return null;
             if (g.trait == c.q.lang(.@"fn")) kind = .fn_ else if (g.trait == c.q.lang(.fn_mut)) kind = .fn_mut else if (g.trait != c.q.lang(.fn_once)) return null;
             break :blk g.args;
         },
@@ -267,6 +268,8 @@ pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
     if (try @import("coroutine.zig").prove(c, pred)) |ok| return if (ok) solve.yes else solve.no(pred);
     const quantified = switch (c.ts.get(pred)) {
         inline .is_trait, .is_projection => |p| blk: {
+            // Whether a closure is const is not decided here.
+            if (comptime @hasField(@TypeOf(p), "constness")) if (p.constness != .not) return null;
             const args = c.ts.items(p.args);
             if (args.len != 2 or c.ts.tag(c.table.shallow(args[0].term())) != .closure) return null;
             break :blk p.regions != 0;
@@ -412,7 +415,7 @@ const Prefix = struct { local: h.Local, parent: ?usize, field: ?u32 };
 const Place = struct { key: Prefix, ty: T, direct: bool = false, mode: Mode = .shared, shared_deref: ?usize = null };
 
 const Places = struct {
-    index: std.AutoHashMapUnmanaged(Prefix, usize) = .empty,
+    index: IdMap(Prefix, usize) = .empty,
     nodes: std.ArrayList(Place) = .empty,
 
     fn intern(p: *Places, a: std.mem.Allocator, key: Prefix, v: T) !usize {

@@ -284,7 +284,15 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ "fn f(w:&mut W)->i32 {w.put(w.get()); w.get()} struct W(i32); impl W{fn put(&mut self,x:i32){self.0=x;} fn get(&self)->i32{self.0}}", 0 },
         .{ "fn f(o:O)->i32 {match o {O::A(ref x)=>*x, O::B=>0}} enum O{A(i32),B}", 0 },
         .{ "fn f<'a>(x:&'a i32)->&'a u8 {cast(x)} fn cast<A,B>(_:A)->B{loop{}}", 0 },
+        .{ "fn f<'a>(x:&'a i32)->V<'a> {V{x}} struct V<'a>{x:&'a i32}", 0 },
+        .{ "fn f<'a:'b,'b>(x:&'a i32,_y:&'b i32)->V<'b> {V{x}} struct V<'a>{x:&'a i32}", 0 },
+        .{ "fn f<'a,I:N<T=&'a i32>>(mut i:I)->O<I::T> {i.next()} trait N{type T; fn next(&mut self)->O<Self::T>;} enum O<T>{A(T),B}", 0 },
+        .{ "fn f(x:&'static i32) {put(V{x});} trait P{} impl P for &'static i32{} impl<T:P> P for V<T>{} struct V<T>{x:T} fn put<T:P>(_:T){}", 0 },
+        .{ "fn f<'a>(mut x:&'a mut i32)->&'a mut i32 {x=&mut *x; x}", 0 },
         .{ "fn f(mut x:i32)->i32 {let r:&i32=cast(&x); x=2; *r} fn cast<A,B>(_:A)->B{loop{}}", 0 },
+        .{ "fn f() {at(keep);} fn at(p:fn(&i32)){let x=1; p(&x)} fn keep(_:&i32){}", 0 },
+        .{ "fn f(x:&dyn P) {x.put();} trait P{} impl<'a> dyn P+'a{fn put(&self){}}", 0 },
+        .{ "fn f(x:&(dyn P+'static)) {x.put();} trait P{} impl dyn P{fn put(&self){}}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f(mut x:i32)->i32 {let v=wrap(&x); x=2; *v.x} struct V<'a>{x:&'a i32} fn wrap<'a>(x:&'a i32)->V<'a>{V{x}}", 506 },
@@ -295,6 +303,28 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ .refused, "fn f(mut x:i32)->i32 {let v=wrap(wrap(&x)); x=2; *v.x.x} struct V<T>{x:T} fn wrap<T>(x:T)->V<T>{V{x}}", 506 },
         .{ .refused, "fn f(mut x:i32)->i32 {let a=V{x:&x}; let mut b=V{x:&1}; b.x=a.x; x=2; *b.x} struct V<'a>{x:&'a i32}", 506 },
         .{ .refused, "fn f(x:i32) {keep(&x);} fn keep(_:&'static i32){}", 597 },
+        .{ .refused, "fn f<'a>(x:&'a i32)->V<'static> {V{x}} struct V<'a>{x:&'a i32}", 1 },
+        .{ .refused, "fn f<'a,'b>(x:&'a i32,_y:&'b i32)->V<'b> {V{x}} struct V<'a>{x:&'a i32}", 1 },
+        .{ .refused, "fn f<'a>(x:&'a i32)->V<&'static i32> {V{x}} struct V<T>{x:T}", 1 },
+        .{ .refused, "fn f<'a>(x:&'a i32) {V{x};} struct V{x:&'static i32}", 1 },
+        .{ .refused, "fn f(x:i32) {let k:fn(&'static i32)=keep; k(&x);} fn keep(_:&'static i32){}", 597 },
+        .{ .refused, "fn f(x:&dyn P) {x.put();} trait P{} impl dyn P{fn put(&self){}}", 521 },
+        .{ .refused, "fn f(x:i32) {call(keep,&x);} fn keep(_:&'static i32){} fn call<A>(g:fn(A),a:A){g(a)}", 597 },
+        .{ .refused, "fn f<'a>(x:&'a i32) {want(x);} fn want<T:'static>(_:T){}", 521 },
+        .{ .refused, "fn f<'a>(x:&'a i32) {want::<&'a i32>(x);} fn want<T:'static>(_:T){}", 1 },
+        .{ .refused, "fn f<'a>(x:&'a i32) {keep::<&'static i32>(x);} fn keep<T>(_:T){}", 521 },
+        .{ .refused, "fn f<'a>(x:&'a i32) {V::<&'static i32>{x};} struct V<T>{x:T}", 1 },
+        .{ .refused, "fn f<'a>(x:&'a i32) {V::<&'static i32>::put(x);} struct V<T>{x:T} impl<T> V<T>{fn put(_:T){}}", 521 },
+        .{ .refused, "fn f<'a>(x:&'a i32) {<&'static i32 as P>::put(x);} trait P{fn put(self);} impl P for &i32{fn put(self){}}", 521 },
+        .{ .refused, "fn f<'a>(x:&'a i32) {let c=|y:&'static i32| {y;}; c(x);}", 1 },
+        .{ .refused, "fn f<'a>(x:&'a i32)->&'static i32 {let c=|y| y; c(x)}", 1 },
+        .{ .refused, "fn f(x:i32) {let mut s=&0; let mut c=|y:&i32| {s=y;}; c(&x);}", 521 },
+        .{ .refused, "fn f<'a>(x:V<'a>) {x; x;} struct V<'a>(&'a i32); impl C for V<'static>{}", 1 },
+        .{ .refused, "fn f(x:i32) {put(&x);} trait P{} impl P for &'static i32{} fn put<T:P>(_:T){}", 597 },
+        .{ .refused, "fn f(x:i32) {put(V{x:&x});} trait P{} impl P for &'static i32{} impl<T:P> P for V<T>{} struct V<T>{x:T} fn put<T:P>(_:T){}", 597 },
+        .{ .refused, "fn f(x:i32) {U.put(&x);} struct U; trait Q{type V; fn put(&self,x:Self::V);} impl Q for U{type V=&'static i32; fn put(&self,_:&'static i32){}}", 597 },
+        .{ .refused, "fn f<'a>(out:&mut &'a mut i32,y:&'a mut i32,z:&'a mut i32) {*out=&mut *y; *y=1; *out=z;}", 506 },
+        .{ .refused, "fn f<'a>(x:&'a mut i32) {let r:&'static mut i32=&mut *x; *r=1;}", 1 },
         .{ .refused, "fn f(x:i32) {keep(&x);} fn keep<T:'static>(_:T){}", 597 },
         .{ .refused, "fn f(mut w:W)->i32 {let a=w.next(); let b=w.next(); *a+*b} struct W(i32); impl W{fn next(&mut self)->&mut i32{&mut self.0}}", 499 },
         .{ .refused, "fn f(mut w:W)->i32 {both(&w,&mut w)} struct W(i32); fn both(a:&W,_:&mut W)->i32{a.0}", 502 },
@@ -579,7 +609,7 @@ fn sources(comptime execute: bool, cases: anytype) !void {
         const refused = @TypeOf(row[0]) != []const u8;
         const case = if (refused) .{ row[1], row[2] } else row;
         errdefer std.debug.print("source: {s}\n", .{case[0]});
-        const r = try lowered(a, ts, symbols, if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}}" ++ callables }));
+        const r = try lowered(a, ts, symbols, if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;}" ++ callables }));
         const out = r.out catch |e| {
             if (refused) continue;
             return e;

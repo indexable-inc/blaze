@@ -3,11 +3,13 @@
 const Program = struct { name: []const u8, body: []const u8 };
 
 /// Programs that call a published crate. Its code is not ours, so both
-/// executables run confined, print what they find and exit with zero.
+/// executables run confined, print what they find and exit with zero. Printing
+/// avoids checked arithmetic, whose panics need the caller's location.
 pub const Packaged = struct { package: []const u8, extern_name: []const u8, body: []const u8 };
 pub const put =
     \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
-    \\fn put(n: i32) { let mut d = 1; while n / d > 9 { d *= 10; } while d != 0 { unsafe { putchar(48 + n / d % 10); } d /= 10; } unsafe { putchar(10); } }
+    \\fn digit(n: i32) { let d = n & 15; unsafe { putchar(if d < 10 { 48i32.wrapping_add(d) } else { 87i32.wrapping_add(d) }); } }
+    \\fn put(mut n: i32) { let mut i = 8; while i != 0 { i = i32::wrapping_sub(i, 1); n = n.rotate_left(4); digit(n); } unsafe { putchar(10); } }
     \\
 ;
 pub const packaged = [_]Packaged{
@@ -23,15 +25,15 @@ pub const packaged = [_]Packaged{
     \\    put(size(&Id(4), &a, &b));
     \\    put(size(&Id(9), &a, &b));
     \\    put(size(&Id(5), &a, &b));
-    \\    put(same(&7, &7) * 100 + same(&7, &8) * 10 + 1);
-    \\    put(same("key", "key") * 1000 + same("key", "kez") * 100 + same("key", "keys") * 10 + 2);
+    \\    put(same(&7, &7)); put(same(&7, &8));
+    \\    put(same("key", "key")); put(same("key", "kez")); put(same("key", "keys"));
     \\    0
     \\}
     },
 };
 
 /// Std is linked, but only what `main` reaches becomes code.
-pub const head = "#![no_main]\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }\n";
+pub const head = "#![no_main]\n#![feature(specialization)]\n#![allow(incomplete_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }\n";
 pub const all = [_]Program{
     .{ .name = "unwrap_or", .body = "fn get(x: Option<i32>) -> i32 { x.unwrap_or(3) } fn run() -> i32 { get(Some(40)) - get(None) }" },
     .{ .name = "wrapping", .body = "fn run() -> i32 { (u32::MAX.wrapping_add(8).wrapping_mul(3) ^ 5u32.wrapping_sub(6)) as i32 & 127 }" },
@@ -39,6 +41,57 @@ pub const all = [_]Program{
     .{ .name = "checked", .body = "fn get(x: Option<u32>) -> i32 { match x { Some(v) => v as i32, None => 50 } } fn run() -> i32 { get(7u32.checked_add(8)) + get(u32::MAX.checked_add(1)) }" },
     .{ .name = "str_len", .body = "fn run() -> i32 { \"twelve bytes\".len() as i32 }" },
     .{ .name = "size_of", .body = "fn run() -> i32 { (size_of::<Option<Box<u8>>>() + size_of::<Result<u32, u8>>() * 2 + size_of::<Option<core::num::NonZeroI32>>() * 4 + size_of::<Option<core::time::Duration>>()) as i32 }" },
+    .{ .name = "caller", .body =
+    \\use core::panic::Location;
+    \\#[track_caller] fn line() -> &'static Location<'static> { Location::caller() }
+    \\#[track_caller] fn through() -> &'static Location<'static> { line() }
+    \\struct Unit;
+    \\impl Unit { #[track_caller] fn at(&self) -> &'static Location<'static> { Location::caller() } }
+    \\macro_rules! here { () => { line() } }
+    \\fn hash(l: &Location<'static>) -> u32 { l.line().wrapping_mul(31) ^ l.column() }
+    \\fn call(f: fn() -> &'static Location<'static>) -> u32 { hash(f()) }
+    \\fn run() -> i32 {
+    \\    let mut h = hash(line());
+    \\    h = h.wrapping_mul(7) ^ hash(/* é */ through());
+    \\    h = h.wrapping_mul(7) ^ hash(Unit
+    \\        .at());
+    \\    h = h.wrapping_mul(7) ^ hash(here!());
+    \\    h = h.wrapping_mul(7) ^ call(line);
+    \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
+    \\}
+    },
+    .{ .name = "special", .body =
+    \\trait Rank { const N: i32 = 1; fn own(&self) -> i32 { 2 } fn general(&self) -> i32 { 4 } fn base(&self) -> i32 { 8 } }
+    \\impl<T> Rank for T { const N: i32 = 16; default fn own(&self) -> i32 { 32 } fn general(&self) -> i32 { 64 } }
+    \\impl Rank for u8 { fn own(&self) -> i32 { 1 } }
+    \\struct Both;
+    \\impl Both { fn pick(&self) -> i32 { 2 } }
+    \\trait Pick { fn pick(&self) -> i32; }
+    \\impl Pick for Both { fn pick(&self) -> i32 { 100 } }
+    \\fn run() -> i32 { let b = &Both; 3u8.own() + 3u8.general() + 3u8.base() + <u8 as Rank>::N + b.pick() + (3u16.own() >> 1) }
+    },
+    .{ .name = "copied", .body = "fn run() -> i32 { let x = [3u8, 5, 9]; x.iter().copied().position(|b| b == 9).unwrap_or(70) as i32 * 10 + x.iter().cloned().count() as i32 }" },
+    .{ .name = "caller_dyn", .body =
+    \\use core::panic::Location;
+    \\fn hash(l: &Location<'static>) -> u32 { l.line().wrapping_mul(31) ^ l.column() }
+    \\trait Declared { #[track_caller] fn at(&self) -> u32; #[track_caller] fn default(&self) -> u32 { hash(Location::caller()) } }
+    \\impl Declared for u8 { fn at(&self) -> u32 { hash(Location::caller()) } }
+    \\trait Plain { fn at(&self) -> u32; }
+    \\impl Plain for u16 {
+    \\    #[track_caller]
+    \\    fn at(&self) -> u32 { hash(Location::caller()) }
+    \\}
+    \\#[track_caller] fn item(x: u32) -> u32 { x ^ hash(Location::caller()) }
+    \\fn run() -> i32 {
+    \\    let (a, b): (&dyn Declared, &dyn Plain) = (&5u8, &5u16);
+    \\    let mut h = a.at();
+    \\    h = h.wrapping_mul(7) ^ a.default();
+    \\    h = h.wrapping_mul(7) ^ b.at();
+    \\    h = h.wrapping_mul(7) ^ 5u8.at() ^ 5u16.at().rotate_left(9);
+    \\    h = h.wrapping_mul(7) ^ { let f = item; f(9) };
+    \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
+    \\}
+    },
     .{ .name = "bits", .body =
     \\macro_rules! mix { ($h:ident: $($t:ty),*) => { $({
     \\    let mut x = 1 as $t;
@@ -53,7 +106,7 @@ pub const all = [_]Program{
     \\    }
     \\    $h = $h.wrapping_mul(31) ^ (0 as $t).leading_zeros() ^ (0 as $t).trailing_zeros() << 9;
     \\})* } }
-    \\const fn hash() -> u32 { let mut h = 7u32; mix!(h: u8, i8, u16, i16, u32, i32, u64, i64, usize); h }
+    \\const fn hash() -> u32 { let mut h = 7u32; mix!(h: u8, i8, u16, i16, u32, i32, u64, i64, usize, u128, i128); h }
     \\const EVALUATED: u32 = hash();
     \\fn run() -> i32 { let h = hash(); if h != EVALUATED { return 1; } ((h ^ h >> 8 ^ h >> 16 ^ h >> 24) & 255) as i32 }
     },

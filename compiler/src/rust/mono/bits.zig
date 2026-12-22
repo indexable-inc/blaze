@@ -140,7 +140,6 @@ fn Emit(comptime R: type) type {
 pub fn lower(r: anytype, block: *g.BlockInfo, op: Op, args: []const g.Operand, t: T, dest: T) !g.Rvalue {
     const info = try int(r.ts, t);
     const saturating = op == .saturating_add or op == .saturating_sub;
-    if (info.bits == 128 and !saturating) return error.GapWideBitOperation;
     // Counts and rotations are the same for either sign.
     const e: Emit(@TypeOf(r)) = .{ .r = r, .block = block, .t = if (saturating) t else info.unsigned, .width = info.bits };
     const x = if (e.t == t) args[0] else try e.cast(e.t, args[0]);

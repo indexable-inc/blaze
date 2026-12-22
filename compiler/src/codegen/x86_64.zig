@@ -21,7 +21,7 @@ pub const CodegenMode = enum {
         return self == .sfi_x86_64_v1_strict;
     }
 };
-pub const CodegenError = error{ WorkerPoolUnavailable, SyscallForbiddenInSfi, UnconfinedMemForbiddenInSfi, DirectCallForbiddenInSfi, BranchOutOfRange, RipOutOfRange, FrameTooLarge, TooManyCallArgs, UnsupportedOp, OutOfMemory };
+pub const CodegenError = error{ GapDataPointer, WorkerPoolUnavailable, SyscallForbiddenInSfi, UnconfinedMemForbiddenInSfi, DirectCallForbiddenInSfi, BranchOutOfRange, RipOutOfRange, FrameTooLarge, TooManyCallArgs, UnsupportedOp, WrongAllocation, OutOfMemory };
 
 const image = @import("x86_64/module.zig");
 pub const CompiledModule = image.CompiledModule;
@@ -285,7 +285,8 @@ fn register(r: Reg) Loc {
 fn reg(loc: Loc) Reg {
     return @fromBackingInt(@intCast(loc.val));
 }
-const Edge = struct { end: usize, block: ?u32 };
+const check = @import("x86_64/regalloc_decode.zig");
+const Edge = check.Emitted.Edge;
 const Lower = struct {
     a: Allocator,
     tmp: Allocator,
@@ -377,12 +378,18 @@ const Lower = struct {
         const r: Reg = if (dst.tag == .reg) reg(dst) else if (src.tag == .reg) reg(src) else .r10;
         switch (src.tag) {
             .reg => if (reg(src) != r) try enc.movReg64(c.b, c.a, r, reg(src)),
-            .spill => if (c.alignment > 16 and src.val >= @as(u32, @intCast(c.frame))) {
-                try enc.loadBase64(c.b, c.a, r, .rbp, @as(i32, @intCast(src.val)) - c.frame);
-            } else try enc.loadRsp64(c.b, c.a, r, @intCast(src.val)),
-            .stack_obj => {
-                if (c.strict) return error.UnconfinedMemForbiddenInSfi;
-                try enc.leaRspDisp(c.b, c.a, r, @intCast(src.val));
+            .spill, .stack_obj => {
+                // Realigning SP leaves the caller's frame at a fixed distance
+                // from RBP only.
+                const caller = c.alignment > 16 and src.val >= @as(u32, @intCast(c.frame));
+                const base: Reg = if (caller) .rbp else .rsp;
+                const disp = @as(i32, @intCast(src.val)) - if (caller) c.frame else 0;
+                if (src.tag == .spill) {
+                    try enc.loadBase64(c.b, c.a, r, base, disp);
+                } else {
+                    if (c.strict) return error.UnconfinedMemForbiddenInSfi;
+                    try enc.leaBase64(c.b, c.a, r, base, disp);
+                }
             },
             .remat, .none => return error.UnsupportedOp,
         }
@@ -444,11 +451,13 @@ const Lower = struct {
         try scalar.parameters(c, c.row());
         if (c.f.ret_type.isVector() or (c.strict and c.f.ret_type.isFloat())) return error.UnsupportedOp;
         const starts = try c.tmp.alloc(usize, c.f.blocks.items.len);
+        var marks: std.ArrayListUnmanaged(check.Mark) = .empty;
         for (c.f.blocks.items, 0..) |blk, id| {
             starts[id] = b.items.len;
             var fused: ?Cond = null;
             for (blk.inst_start..blk.inst_end) |i| {
                 const x = c.f.insts.get(i);
+                if (check.on and fused == null and x.op != .block) try marks.append(c.tmp, .{ .inst = @intCast(i), .pos = @intCast(b.items.len) });
                 if (x.ty.isVector() or (c.strict and (x.ty == .u16 or x.ty.isFloat()))) return error.UnsupportedOp;
                 if (!c.strict and c.use_count[i] == 1 and i + 1 < blk.inst_end and c.f.insts.items(.op)[i + 1] == .branch and c.f.insts.items(.lhs)[i + 1] == i) {
                     fused = condition(x.op);
@@ -590,6 +599,19 @@ const Lower = struct {
         const exit = b.items.len;
         if (c.fuel) try c.finish();
         for (c.edges.items) |e| try patch(b, e.end, if (e.block) |id| starts[id] else exit);
+        if (check.on) try check.verify(c.a, c.f, switch (c.mode) {
+            .native => .sysv,
+            .native_win64 => .win64,
+            .sfi_x86_64_v1_strict => .strict,
+        }, c.loc, c.refs.items, .{
+            .code = b.items,
+            .marks = marks.items,
+            .starts = starts,
+            .edges = c.edges.items,
+            .exit = exit,
+            .frame = @intCast(c.frame),
+            .alignment = c.alignment,
+        });
     }
 };
 

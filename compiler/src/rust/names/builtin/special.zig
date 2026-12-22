@@ -1,6 +1,7 @@
 //! Diagnostics are output data. Neither token logging nor tracing may perform
 //! I/O during expansion or share switches across independently built crates.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const ids = @import("../../ids.zig");
 const tt = @import("../tt.zig");
 const syntax = @import("../../syntax/parse.zig");
@@ -14,7 +15,7 @@ const A = std.mem.Allocator;
 pub const Diagnostics = struct {
     events: std.ArrayList(Event) = .empty,
     tracing: bool = false,
-    direct_constants: std.AutoHashMapUnmanaged(ids.Span, void) = .empty,
+    direct_constants: IdMap(ids.Span, void) = .empty,
 
     pub const Event = struct {
         place: Place,

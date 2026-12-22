@@ -5,6 +5,7 @@ pub const records_api = @import("records.zig");
 const slices = @import("slices.zig");
 const virtual = @import("virtual.zig");
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -18,8 +19,19 @@ const values = @import("values.zig");
 const floats = @import("floats.zig");
 const Integer = lower.Integer;
 
-pub const Instance = struct { id: ssa.FnId, signature: ty.Sig };
-pub const Instances = std.AutoHashMapUnmanaged(ty.Ty, Instance);
+pub const Instance = struct {
+    id: ssa.FnId,
+    signature: ty.Sig,
+    /// Takes the address of its caller's location as a hidden last argument. The signature omits it.
+    location: bool = false,
+    /// A shim without the hidden argument, once something takes the function's address.
+    address: ?ssa.FnId = null,
+
+    pub fn pointer(self: Instance) !ssa.FnId {
+        return self.address orelse if (self.location) error.GapLocationShim else self.id;
+    }
+};
+pub const Instances = IdMap(ty.Ty, Instance);
 pub const convention = @import("../../ir/ssa/convention.zig");
 pub const Target = convention.Target;
 pub const Checks = struct {
@@ -45,6 +57,8 @@ pub const Options = struct {
     c_abi: ?@import("../ids.zig").Symbol = null,
     intrinsics: ?*const @import("intrinsics.zig").Table = null,
     variadic_definition: bool = false,
+    /// The body itself is `Instance.location`.
+    location: bool = false,
     export_c: bool = false,
     target: ?Target = null,
 };
@@ -59,7 +73,7 @@ pub fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table
     switch (ts.tag(t)) {
         .fn_def => return error.GapCFunctionItem,
         .array, .tuple => return if (t == ty.Ty.unit) 0 else error.GapCAggregate,
-        .adt => {
+        .adt, .closure => {
             const rec = try records_api.lookup(records, t);
             if (rec.emptyRecord()) return error.GapCEmptyRecord;
             if (rec.enumeration != null) return error.GapCEnum;
@@ -69,7 +83,7 @@ pub fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table
         },
         else => {},
     }
-    if (slices.fat(ts, t)) return error.GapCAggregate;
+    if (slices.fat(ts, records, t)) return error.GapCAggregate;
     return if (class == .word) 1 else 2;
 }
 
@@ -137,7 +151,7 @@ pub const Passed = union(enum) {
 fn registers(row: *const convention.Convention, ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !Registers {
     if (floats.kind(t)) |f| return .one(f);
     if (lower.wide(t)) return .{ .len = if (row.wide == .pointer) 0 else 2 };
-    if (ts.tag(t) != .adt) return .one(.u64);
+    if (!records_api.nominal(ts, t)) return .one(.u64);
     if (try values.classify(ts, records, t) == .memory) return .{ .len = 0 };
     const rec = try records_api.lookup(records, t);
     if (rec.singles()) return switch (row.records) {
@@ -202,7 +216,7 @@ pub const Cursor = struct {
         regs.pad = lower.wide(t) and row.wide == .even_pair and cur.gp % 2 != 0;
         if (regs.len != 0 and cur.take(regs)) return .{ .registers = regs };
         if (lower.wide(t)) return .{ .stack = try cur.push(16, 16) };
-        if (ts.tag(t) == .adt) {
+        if (records_api.nominal(ts, t)) {
             const info = (try records_api.lookup(records, t)).info;
             // Only a record of floats packs. Any other one travels as whole words, even on Apple.
             const words_only = regs.len != 0 and regs.floats() == 0;
@@ -217,6 +231,7 @@ pub const Cursor = struct {
 
 pub const Plan = struct {
     count: u32 = 0,
+    location: bool = false,
     result: u2,
     /// The caller passes the address where a result in memory goes.
     indirect: bool = false,
@@ -293,11 +308,20 @@ pub const Plan = struct {
             p.count += passed.count();
             return;
         }
-        if (p.count > std.math.maxInt(u29) - @as(u32, n)) return error.ArgumentAreaTooLarge;
+        try p.push(n);
+    }
+    fn push(p: *Plan, n: u32) !void {
+        if (p.count > std.math.maxInt(u29) - n) return error.ArgumentAreaTooLarge;
         p.count += n;
         if (p.count > limit) {
             p.params[limit - 1] = .ptr;
         }
+    }
+    /// The hidden argument of `Instance.location`, after every other one.
+    pub fn addLocation(p: *Plan) !void {
+        if (p.c != null) return error.GapLocationAbi;
+        try p.push(1);
+        p.location = true;
     }
     /// Bytes of stack arguments under the C convention.
     pub fn bytes(p: *const Plan) u32 {
@@ -327,5 +351,6 @@ comptime {
 pub fn definition(ts: ty.Types, body: *const g.Body, opts: Options) !Plan {
     var plan = try Plan.init(ts, body.locals[0].ty, opts.export_c, opts);
     for (body.locals[1..][0..body.args]) |arg| try plan.add(ts, arg.ty);
+    if (opts.location) try plan.addLocation();
     return plan;
 }

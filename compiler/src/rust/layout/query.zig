@@ -1,5 +1,6 @@
 //! One immutable item database and interner per cache. Storage lives in the caller's arena.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const Def = @import("../ids.zig").Def;
 const items_api = @import("../items/query.zig");
@@ -37,9 +38,9 @@ pub fn Cache(comptime Q: type) type {
         arena: std.mem.Allocator,
         types: ty.Types,
         items: Q,
-        answers: std.AutoHashMapUnmanaged(ty.Ty, ?Layout) = .empty,
-        tails: std.AutoHashMapUnmanaged(ty.Ty, ?Metadata) = .empty,
-        substitutions: std.AutoHashMapUnmanaged(Sub, ty.Term) = .empty,
+        answers: IdMap(ty.Ty, ?Layout) = .empty,
+        tails: IdMap(ty.Ty, ?Metadata) = .empty,
+        substitutions: IdMap(Sub, ty.Term) = .empty,
         depth: u32 = 0,
         /// Evaluates the constants, aliases and witnesses left in a field's type.
         normalizer: ?Normalizer = null,
@@ -88,13 +89,11 @@ pub fn Cache(comptime Q: type) type {
                     return layout.record(self.arena, fields, .{});
                 },
                 .adt => |a| return self.adtLayout(try self.items.adt(a.def), a.args),
-                inline .closure, .coroutine_closure => |closure| {
-                    const callable = try self.items.callable(closure.def);
-                    const captures = ts.items(try self.substitute(callable.captures, closure.args));
-                    const fields = try self.arena.alloc(Layout, captures.len);
-                    for (captures, fields) |capture, *field| {
-                        if (capture.sort != .ty) return error.InvalidCaptureType;
-                        field.* = try self.get(capture.term());
+                .closure, .coroutine_closure => {
+                    const captured = try self.captures(t);
+                    const fields = try self.arena.alloc(Layout, captured.len);
+                    for (captured, fields) |capture, *field| {
+                        field.* = try self.get(capture);
                         if (field.metadata != .none) return error.UnsizedCapture;
                     }
                     return layout.record(self.arena, fields, .{});
@@ -158,18 +157,27 @@ pub fn Cache(comptime Q: type) type {
 
         fn variantsOf(self: *Self, def: *const Adt, args: ty.List) anyerror![]const layout.variants_api.Variant {
             const variants = try self.arena.alloc(layout.variants_api.Variant, def.variants.len);
+            for (def.variants, try self.discriminants(def), variants) |variant, value, *out| {
+                out.* = .{ .fields = try self.fieldLayouts(variant.fields, args), .discriminant = value };
+            }
+            return variants;
+        }
+
+        /// The declared value of each variant.
+        pub fn discriminants(self: *Self, def: *const Adt) anyerror![]const i128 {
+            const values = try self.arena.alloc(i128, def.variants.len);
             var next: i128 = 0;
-            for (def.variants, variants) |variant, *out| {
+            for (def.variants, values) |variant, *out| {
                 if (variant.discriminant == .explicit) {
                     const term = try self.types.make(.{ .ct_unevaluated = .{ .def = variant.discriminant.explicit, .args = .no_args } });
                     const value = try self.normal(term);
                     if (self.types.tag(value) != .ct_int) return error.GapExplicitDiscriminant;
                     next = try signedInteger(self.types.get(value).ct_int);
                 }
-                out.* = .{ .fields = try self.fieldLayouts(variant.fields, args), .discriminant = next };
+                out.* = next;
                 next = try std.math.add(i128, next, 1);
             }
-            return variants;
+            return values;
         }
 
         fn pattern(self: *Self, t: ty.Ty) anyerror!Layout {
@@ -237,7 +245,7 @@ pub fn Cache(comptime Q: type) type {
         }
 
         // Only follow the tail. Asking for the full pointee layout breaks recursive lists.
-        fn metadata(self: *Self, t: ty.Ty) anyerror!Metadata {
+        pub fn metadata(self: *Self, t: ty.Ty) anyerror!Metadata {
             if (self.depth >= 256) return error.GapLayoutDepth;
             const entry = try self.tails.getOrPut(self.arena, t);
             if (entry.found_existing) return entry.value_ptr.* orelse error.RecursiveLayout;
@@ -280,6 +288,21 @@ pub fn Cache(comptime Q: type) type {
 
         pub fn fieldType(self: *Self, id: Def, args: ty.List) anyerror!ty.Ty {
             return self.normal(try self.substitute(try self.items.typeOf(id), args));
+        }
+
+        /// The types a closure's fields have, in the order its body names them.
+        pub fn captures(self: *Self, t: ty.Ty) anyerror![]const ty.Ty {
+            const args, const def = switch (self.types.get(t)) {
+                inline .closure, .coroutine_closure => |c| .{ c.args, c.def },
+                else => return error.ExpectedClosure,
+            };
+            const list = self.types.items(try self.substitute((try self.items.callable(def)).captures, args));
+            const out = try self.arena.alloc(ty.Ty, list.len);
+            for (list, out) |capture, *slot| {
+                if (capture.sort != .ty) return error.InvalidCaptureType;
+                slot.* = try @import("../types/fold.zig").erase(self.types, try self.normal(capture.term()));
+            }
+            return out;
         }
 
         fn substitute(self: *Self, t: ty.Term, args: ty.List) anyerror!ty.Term {

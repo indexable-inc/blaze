@@ -84,7 +84,7 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
     if (key == .any) {
         if (comptime @hasField(@TypeOf(c.q.*), "db")) {
             if (c.ts.tag(self) == .param) {
-                if (c.table.loops.owns(self)) return true;
+                if (try c.table.loops.inside(c.ts, self)) return true;
                 var blanket = c.q.db.index.blanketImpls(tr);
                 if (blanket.next() != null) return true;
                 var buf: [2048]u8 = undefined;
@@ -94,6 +94,14 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
         }
         return true;
     }
+    return headed(c, env, tr, self);
+}
+
+/// Whether an impl or a where clause names a type with this constructor.
+/// Reads the index only, so a "no" costs no proof.
+pub fn headed(c: anytype, env: T, tr: Def, self: T) !bool {
+    const Key = @import("../../items/query.zig").SelfKey;
+    const key = Key.of(c.ts, self);
     var it = c.q.implsOf(tr, key);
     if (it.next() != null) return true;
     // A where clause on a concrete constructor can imply a supertrait.
@@ -110,35 +118,41 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
     return false;
 }
 
-fn inScope(c: anytype, name: ids.Symbol) ![]const Def {
-    if (c.method_names.get(name)) |found| return found;
+fn inScope(c: anytype, at: Expr, name: ids.Symbol) ![]const Def {
+    // Only a block with its own items answers here.
+    const block = c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place);
+    const cached = try c.method_names.getOrPut(c.a, .{ .scope = if (block.len == 0) null else block.ptr, .name = name });
+    if (cached.found_existing) return cached.value_ptr.*;
+    cached.value_ptr.* = &.{};
     const parents = c.q.traitsWithMember(name);
     if (parents.len == 0) return parents;
-    if (c.scope == null) {
-        c.scope = .empty;
-        const traits = c.q.traitsInScope(c.q.row(c.b.owner).place);
-        try c.scope.?.ensureTotalCapacity(c.a, @intCast(traits.len));
-        for (traits) |tr| c.scope.?.putAssumeCapacity(tr, {});
+    const traits = if (block.len != 0) block else c.q.traitsInScope(c.q.row(c.b.owner).place);
+    const scope = try c.scope.getOrPut(c.a, traits.ptr);
+    const set = scope.value_ptr;
+    if (!scope.found_existing) {
+        set.* = .empty;
+        try set.ensureTotalCapacity(c.a, @intCast(traits.len));
+        for (traits) |tr| set.putAssumeCapacity(tr, {});
         // An impl brings its trait into method scope even when
         // the header names it through a qualified path.
         if (c.q.parent(c.b.owner)) |owner| {
             if (c.q.kind(owner) == .impl) {
-                if ((try c.q.impl(owner)).trait) |tr| try c.scope.?.put(c.a, tr.def, {});
+                if ((try c.q.impl(owner)).trait) |tr| try set.put(c.a, tr.def, {});
             }
         }
     }
     var count: usize = 0;
-    for (parents) |parent| count += @intFromBool(c.scope.?.contains(parent));
+    for (parents) |parent| count += @intFromBool(set.contains(parent));
     const result = if (count == parents.len) parents else blk: {
         const buf = try c.a.alloc(Def, count);
         var i: usize = 0;
-        for (parents) |parent| if (c.scope.?.contains(parent)) {
+        for (parents) |parent| if (set.contains(parent)) {
             buf[i] = parent;
             i += 1;
         };
         break :blk buf;
     };
-    try c.method_names.put(c.a, name, result);
+    cached.value_ptr.* = result;
     return result;
 }
 
@@ -177,7 +191,20 @@ fn boundTraits(c: anytype, env: T, base: T, buf: []u8) ![]const Def {
     return set.keys();
 }
 
-pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiver: ?T, hidden: *bool) !?Candidate {
+/// What a search passed over.
+pub const Miss = struct {
+    private: bool = false,
+    gated: bool = false,
+    /// Accept a gated item: a search that found nothing else runs again so.
+    open: bool = false,
+
+    pub fn retry(m: *Miss) bool {
+        defer m.open = true;
+        return m.gated and !m.open;
+    }
+};
+
+pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiver: ?T, from: enum { all, own }, miss: *Miss) !?Candidate {
     const target = receiver orelse base;
     const kind = c.ts.get(base);
     if (comptime @hasField(@TypeOf(c.q.*), "db")) {
@@ -194,13 +221,15 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
     const Source = enum { inherent, bound, scope };
     for ([_]Source{ .inherent, .bound, .scope }) |source| {
         if (source == .inherent and (kind == .param or kind == .alias or kind == .infer)) continue;
+        // A bound on an associated type does not bring its trait into scope.
         if (source == .bound and kind != .param and kind != .dynamic) continue;
+        if (source == .scope and from == .own) continue;
         var buf: [2048]u8 = undefined;
         var chosen: ?Candidate = null;
         const is_trait = source != .inherent;
         const parents: []const Def = switch (source) {
             .inherent => c.q.inherentImpls(.of(c.ts, base)),
-            .scope => if (indexed) try inScope(c, name) else c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place),
+            .scope => if (indexed) try inScope(c, at, name) else c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place),
             .bound => try boundTraits(c, s.env, base, &buf),
         };
         for (parents) |parent| {
@@ -220,10 +249,15 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
                 if (try attempt(c, s, at, target, candidate, receiver != null, false) == null) continue;
                 if (!is_trait) {
                     if (!try @import("../visibility.zig").visible(c.q, item, c.b.owner)) {
-                        hidden.* = true;
+                        miss.private = true;
                         continue;
                     }
                 }
+                // Std may add a method that a crate's own trait already has.
+                if (comptime @hasDecl(@TypeOf(c.q.*), "gated")) if (!miss.open and c.q.gated(c.b.owner, item)) {
+                    miss.gated = true;
+                    continue;
+                };
                 if (chosen) |other| if (other.item != item) return c.fault(at, .ambiguous_method, target, .err);
                 chosen = candidate;
             }
@@ -237,7 +271,7 @@ pub fn path(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
     if (p.args.len > 2) return error.ExplicitPathArguments;
     const result = try value(c, e, p);
     for (p.args) |*syntax| {
-        if (syntax.on_owner and p.rest.len == 1) continue;
+        if (syntax.on_owner and p.rest.len != 0) continue;
         const resolution = c.resolution[@backingInt(e)];
         if (resolution != .item) return error.ExplicitPathArguments;
         const def = resolution.item.def;
@@ -246,7 +280,12 @@ pub fn path(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
             .constructor => try constructorOwner(c.q, def),
             else => return error.ExplicitPathArguments,
         };
-        if (syntax.on_owner and c.q.kind(def) != .constructor) return error.ExplicitPathOwner;
+        if (syntax.on_owner and c.q.kind(def) != .constructor) {
+            const parent = c.q.parent(def) orelse return error.AssociatedParent;
+            if (c.q.kind(parent) != .trait) return error.ExplicitPathOwner;
+            try explicit(c, e, parent, resolution.item.args, syntax);
+            continue;
+        }
         if (c.q.kind(def) == .constructor and p.args.len > 1) return error.DuplicateConstructorArguments;
         try explicit(c, e, owner, resolution.item.args, syntax);
     }
@@ -259,8 +298,7 @@ fn constructorOwner(q: anytype, def: Def) !Def {
 }
 
 fn value(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
-    if (p.rest.len > 1) return error.AssociatedTypeChain;
-    if (p.rest.len == 1) return lookup(c, e, p, p.rest[0]);
+    if (p.rest.len != 0) return lookup(c, e, p, p.rest[p.rest.len - 1]);
     const def = switch (p.base) {
         .res => |r| switch (r) {
             .def => |d| d,
@@ -404,40 +442,77 @@ fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T, p: *co
     for ((try c.q.trait(tr)).items) |d| {
         if (c.q.name(d) != name or !isValue(c.q, d)) continue;
         const result = try direct(c, e, d, subject);
-        if (ownerArgs(p)) |syntax| try explicit(c, e, tr, c.resolution[@backingInt(e)].item.args, syntax);
+        const args = c.resolution[@backingInt(e)].item.args;
+        // `<T as Tr>` gives omitted arguments their defaults; `Tr::f` infers them.
+        const none: hir.Path.Args = .{ .segment = 0, .on_owner = true, .explicit = &.{}, .inferred_lifetimes = true };
+        const syntax = ownerArgs(p) orelse if (p.base == .qualified) &none else return result;
+        try explicit(c, e, tr, args, syntax);
         return result;
     }
     return error.TraitValueMember;
 }
 
+/// The type named by all segments of a value path but the last.
+fn chain(c: anytype, e: Expr, p: *const hir.Path) !T {
+    if (comptime !@hasField(@TypeOf(c.q.*), "projection")) return error.ProjectionFacts;
+    const paths = @import("../../items/paths.zig");
+    const names = p.rest[0 .. p.rest.len - 1];
+    var trait: ?paths.TraitRef = null;
+    var self_owner: ?Def = null;
+    var subject: T = switch (p.base) {
+        .qualified => |q| blk: {
+            const self = try c.written(q.self, .{ .expr = e });
+            const args = try calls.freshArgs(c, q.trait);
+            if (!try eq(&c.table, c.ts.items(args)[0].term(), self)) return error.TraitSubject;
+            trait = .{ .def = q.trait, .args = args };
+            break :blk self;
+        },
+        else => try typeBase(c, e, p),
+    };
+    if (p.base == .res and p.base.res == .self_type) self_owner = p.base.res.self_type;
+    for (names, 0..) |name, i| {
+        const m = if (trait) |r| try paths.member(c.q, c.b.owner, r, name) else try paths.inferred(c.q, c.b.owner, try c.table.resolve(subject), name, self_owner);
+        trait = null;
+        self_owner = null;
+        const args = try calls.freshArgs(c, m.def);
+        const prefix = c.ts.items(try fold.erase(c.ts, m.args));
+        for (prefix, c.ts.items(args)[0..prefix.len]) |a, b| if (!try eq(&c.table, a.term(), b.term())) return error.TraitSubject;
+        if (i + 1 == names.len) if (ownerArgs(p)) |syntax| try explicit(c, e, m.def, args, syntax);
+        subject = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = m.def, .args = try c.table.resolve(args) } });
+    }
+    return subject;
+}
+
 fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentImpls")) return error.AssociatedFacts;
-    switch (p.base) {
+    if (p.rest.len == 1) switch (p.base) {
         .qualified => |q| return traitPath(c, e, q.trait, name, try c.written(q.self, .{ .expr = e }), p),
         .res => |r| if (r == .def and c.q.kind(r.def) == .trait) return traitPath(c, e, r.def, name, null, p),
         else => {},
-    }
-    if (ownerArgs(p) != null) {
+    };
+    if (p.rest.len == 1 and ownerArgs(p) != null) {
         if (p.base != .res or p.base.res != .def) return error.ExplicitPathOwner;
         switch (c.q.kind(p.base.res.def)) {
             .struct_, .union_, .enum_, .type_alias, .foreign_type => {},
             else => return error.ExplicitPathOwner,
         }
     }
-    const base = c.table.shallow(try typeBase(c, e, p));
+    const written = if (p.rest.len == 1) try typeBase(c, e, p) else try chain(c, e, p);
+    const base = try calls.known(c, try calls.deferProjections(c, e, written));
     switch (c.ts.get(base)) {
         .adt => |a| if (c.q.kind(a.def) == .enum_) {
             if (try constructor(c, e, a.def, a.args, name)) |t| return t;
         },
-        .alias => return error.UnnormalizedPathBase,
-        .infer => return error.InferredPathBase,
+        .infer => |x| if (x.kind == .general) return error.InferredPathBase,
         else => {},
     }
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
-    var hidden = false;
-    const candidate = try probe(c, &s, e, name, base, null, &hidden) orelse {
-        if (hidden) return error.PrivateAssociatedValue;
+    var miss: Miss = .{};
+    const candidate = while (true) {
+        if (try probe(c, &s, e, name, base, null, .all, &miss)) |found| break found;
+        if (miss.retry()) continue;
+        if (miss.private) return error.PrivateAssociatedValue;
         return c.fault(e, .no_method, base, .err);
     };
     const m = try attempt(c, &s, e, base, candidate, false, true) orelse return error.AssociatedProbeChanged;
@@ -452,8 +527,13 @@ pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.
     const g = try c.q.generics(def);
     const all = c.ts.items(args);
     var i: usize = 0;
+    // `Iter::<'a> { .. }` leaves the types to inference.
+    const open = for (syntax.explicit) |arg| {
+        if (arg != .lifetime) break false;
+    } else syntax.explicit.len != 0;
     for (g.own, g.start..) |param, position| {
         if (param.synthetic or (g.has_self and param.def == def)) continue;
+        if (open and param.sort != .region) continue;
         if (param.sort == .region and syntax.inferred_lifetimes) continue;
         const variable = all[position].term();
         const supplied = if (i == syntax.explicit.len) blk: {
@@ -509,6 +589,14 @@ test "rust.body method forwarding through fields" {
     const t = std.testing;
     const lang = "#[lang=\"sized\"] trait S {} #[lang=\"deref\"] trait D {#[lang=\"deref_target\"] type T;}";
     const qualified = "mod m {pub trait A {fn f(&self)->u8;}} struct P; struct Q(P); impl m::A for P{fn f(&self)->u8{0}} ";
+    const pin = "struct M; struct P<X>(X); impl<X:?S> D for P<&X>{type T=X;} impl<X:?S> D for P<&mut X>{type T=X;} ";
+    const glob = "struct M; mod m{pub trait B{fn b(&self){}} pub trait C{fn c(&self){}} impl B for super::M{} impl C for super::M{} pub mod p{pub use super::B as _; pub use super::C as _;}} ";
+    const rhs = "struct M; trait E<R:?S=Self>{fn e(&self,r:&R);} impl E for M{fn e(&self,r:&M){}} impl E<u8> for M{fn e(&self,r:&u8){}} trait R<X>{fn r(&self)->&X;} impl R<M> for M{fn r(&self)->&M{self}} impl R<u8> for M{fn r(&self)->&u8{loop{}}} ";
+    const kind = "#[lang=\"discriminant_kind\"] trait K{type Q;} fn a<X>(x:&X)-><X as K>::Q{loop{}} ";
+    const copied = "trait I{type X;} struct It<'a>(&'a u8); impl<'a> I for It<'a>{type X=&'a u8;} struct C<J>(J); trait P{} impl P for u8{} trait Q{} impl<'a,J,T:'a> I for C<J> where J:I<X=&'a T>,T:P {type X=T;} fn need<J:I>(_:J) where J::X:P{} fn other<J:I>(_:J) where J::X:Q{} ";
+    const special = "trait A{type X;fn n(&self)->Self::X;} impl<T> A for T{type X=u16; default fn n(&self)->u16{0}} impl A for u8{fn n(&self)->u16{1}} ";
+    const both = "struct M; impl M{fn s(&self)->u8{0} fn m(&mut self)->u8{0}} impl<X> [X]{fn s(&self)->u8{0}} impl<X,const N:usize> [X;N]{fn a(&self)->u8{0}} impl u8{fn v(self)->u8{0}} " ++
+        "trait T{fn s(&self)->u16{1} fn m(&self)->u16{1} fn a(&self)->u16{1} fn v(&self)->u16{1}} impl T for M{} impl T for [u8]{} impl T for [u8;3]{} impl T for u8{} ";
     var noise: std.ArrayList(u8) = .empty;
     defer noise.deinit(t.allocator);
     for (0..99) |i| try noise.print(t.allocator, "trait N{d}{{fn hit(&self);}} impl N{d} for Y{{fn hit(&self){{}}}} ", .{ i, i });
@@ -517,6 +605,20 @@ test "rust.body method forwarding through fields" {
     const cases = [_]struct { []const u8, ?@import("../typed.zig").Code }{
         .{ single, null },
         .{ noise.items, null },
+        .{ copied ++ "fn g(x:C<It<'_>>){need(x)}", null },
+        .{ copied ++ "fn g(x:C<It<'_>>){other(x)}", .unsatisfied_bound },
+        .{ special ++ "fn g(x:&u8)->u16{x.n()}", null },
+        .{ special ++ "fn g(x:&u8)->u8{x.n()}", .mismatched_types },
+        .{ special ++ "fn g(x:&u8,y:<u8 as A>::X)->u16{y}", null },
+        .{ special ++ "fn g<T>(x:T)->u16{x.n()}", null },
+        .{ special ++ "impl A for u32{type X=u8; fn n(&self)->u8{0}} fn g(x:u32)->u16{x.n()}", .mismatched_types },
+        .{ both ++ "fn g(x:&M)->u8{x.s()}", null },
+        .{ both ++ "fn g(x:&&M)->u8{x.s()}", null },
+        .{ both ++ "fn g(x:&mut M)->u8{x.m()}", null },
+        .{ both ++ "fn g(x:&[u8])->u8{x.s()}", null },
+        .{ both ++ "fn g(x:&[u8;3])->u8{x.m()}", .mismatched_types },
+        .{ both ++ "fn g(x:&[u8;3])->u8{x.a()}", null },
+        .{ both ++ "fn g(x:&u8)->u16{x.v()}", null },
         .{ "trait A{fn pick(self);} impl<T> A for T{fn pick(self){}} fn g<T>(x:T){x.pick()}", null },
         .{ "trait A{fn pick(self);} impl A for u8{fn pick(self){}} fn g<T>(x:T){x.pick()}", .no_method },
         .{ "struct P;impl P{fn read(&self)->u8{0}} trait A{type X;} fn g<T:A<X=P>>(x:&T::X)->u8{x.read()}", null },
@@ -524,7 +626,7 @@ test "rust.body method forwarding through fields" {
         .{ "struct P;impl P{fn read(&self)->u8{0}} struct W;impl D for W{type T=P;} fn g(x:W)->u8{x.read()}", null },
         .{ "struct P;impl P{fn read(&self)->u8{0}} struct W;fn g(x:W)->u8{x.read()}", .no_method },
         .{ "trait A<V>{type E;fn make(x:V)->Self::E;} fn g<V,U:A<V>>(x:V)->U::E{U::make(x)}", null },
-        .{ "trait A<V>{type E;fn make(x:V)->Self::E;} fn g<V,U:A<V>>(x:V)->u8{U::make(x)}", .projection_mismatch },
+        .{ "trait A<V>{type E;fn make(x:V)->Self::E;} fn g<V,U:A<V>>(x:V)->u8{U::make(x)}", .mismatched_types },
         .{ "trait A{fn pick(self,v:Self)->Self;} impl A for u8{fn pick(self,v:u8)->u8{v}} impl A for u32{fn pick(self,v:u32)->u32{v}} fn g(v:u8)->u8{let x=1;x.pick(v)}", null },
         .{ "trait A{fn pick(self,v:Self)->Self;} impl A for f32{fn pick(self,v:f32)->f32{v}} fn g(v:f32){let x=1.0;let _=x.pick(v);}", null },
         .{ "trait A{fn pick(self,v:Self)->Self;} impl A for f32{fn pick(self,v:f32)->f32{v}} fn g(v:u8)->u8{let x=1;x.pick(v)}", .no_method },
@@ -533,8 +635,8 @@ test "rust.body method forwarding through fields" {
         .{ "struct X; trait A{fn hit(&self);} trait B{fn hit(&self);} impl A for X{fn hit(&self){}} impl B for X{fn hit(&self){}} fn g(x:X){x.hit()}", .ambiguous_method },
         .{ "trait A{fn f(self)->usize where Self:S;} struct W<I>{it:I} impl<I:A> A for W<I>{fn f(self)->usize{self.it.f()}}", null },
         .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A>(x:T)->T::X{x.f()}", null },
-        .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A>(x:T)->u8{x.f()}", .projection_mismatch },
-        .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A,U:A>(x:T)->U::X{x.f()}", .projection_mismatch },
+        .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A>(x:T)->u8{x.f()}", .mismatched_types },
+        .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A,U:A>(x:T)->U::X{x.f()}", .mismatched_types },
         .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A<X=u8>>(x:T)->u8{x.f()}", null },
         .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A>(x:T){let _=x.f();}", null },
         .{ "mod m{pub trait B{fn b(self);} pub trait A:B{}} fn g<T:m::A>(x:T){x.b()}", null },
@@ -542,6 +644,43 @@ test "rust.body method forwarding through fields" {
         .{ "mod m{pub trait B{fn b(&self);}} fn g(x:&dyn m::B){x.b()}", null },
         .{ "trait B{fn b(self);} trait A{type X:B;fn f(self)->Self::X;} fn g<T:A>(x:T){x.f().b()}", null },
         .{ "mod m{pub trait B{fn b(&self);}} fn g(x:&dyn m::B){x.other()}", .no_method },
+        .{ "mod m{pub trait B{fn b(&self);}} trait A{type X:m::B;} fn g<T:A>(x:&T::X){x.b()}", .no_method },
+        .{ "mod m{pub trait B{fn b(&self);}} trait A{type X;} fn g<T:A>(x:&T::X){x.b()}", .no_method },
+        .{ "trait B{const N:u8;fn b(&self)->u8;} trait A{type X:B;} fn g<T:A>(x:&T::X)->u8{T::X::b(x);T::X::N}", null },
+        .{ "trait B{const N:u8;} trait A{type X:B;} fn g<T:A>()->bool{T::X::N}", .mismatched_types },
+        .{ "mod m{pub trait B{const N:u8;}} trait A{type X:m::B;} fn g<T:A>()->u8{T::X::N}", .no_method },
+        .{ "trait B{fn b(&self);} mod m{pub trait O{fn b(&self);}} trait A{type X:B+m::O;} fn g<T:A>(x:&T::X){x.b()}", null },
+        .{ pin ++ "impl M{fn r(self:P<&Self>){} fn w(self:P<&mut Self>){} fn f(self:P<&Self>){self.r()} fn h(self:P<&mut Self>){self.w()}}", null },
+        .{ pin ++ "impl M{fn w(self:P<&mut Self>){} fn f(self:P<&Self>){self.w()}}", .no_method },
+        .{ pin ++ "impl M{fn r(self:P<&Self>){}} fn f(x:M){x.r()}", .no_method },
+        .{ pin ++ "impl M{fn r(self:&P<&Self>)->u8{0}} fn f(x:P<&M>)->u8{x.r()}", null },
+        .{ pin ++ "impl M{fn r(self:P<&Self>)->u8{0}} trait V{fn r(self)->bool;} impl V for P<&M>{fn r(self)->bool{true}} fn f(x:P<&M>)->u8{x.r()}", null },
+        .{ pin ++ "mod m{pub trait Q{fn q(self:super::P<&mut Self>);}} fn f<X:m::Q>(x:P<&mut X>){x.q()}", null },
+        .{ "trait B{const N:u8;} trait A{type X;} fn g<T:A>()->u8{T::X::N}", .no_method },
+        .{ "trait B{const N:u8;} trait C{type Y:B;} trait A{type X:C;} fn g<T:A>()->u8{T::X::Y::N}", null },
+        .{ "trait A{type X;fn a()->u8;} struct W;impl W{const N:u8=0;} impl A for W{type X=W;fn a()->u8{Self::X::N}}", null },
+        .{ "trait A{type X;} struct W;impl W{const N:u8=0;} impl A for W{type X=W;} fn g()->u8{<W as A>::X::N}", null },
+        .{ "trait A{type X;} struct W;impl W{const N:u8=0;} impl A for W{type X=u8;} fn g()->u8{<W as A>::X::N}", .no_method },
+        .{ "trait A{type X;} struct W;impl W{const N:u8=0;} impl A for u8{type X=W;} fn g()->u8{<<u8 as A>::X>::N}", null },
+        .{ "trait A<V>{fn a(&self,v:V);} impl A<u8> for u32{fn a(&self,v:u8){}} impl A<bool> for u32{fn a(&self,v:bool){}} fn g(x:&u32){A::<u8>::a(x,1)}", null },
+        .{ "trait A<V>{fn a(&self,v:V);} impl A<u8> for u32{fn a(&self,v:u8){}} impl A<bool> for u32{fn a(&self,v:bool){}} fn g(x:&u32,y:u8){A::<bool>::a(x,y)}", .mismatched_types },
+        .{ "trait A{type X;const V:Self::X;} impl A for u8{type X=u8;const V:Self::X=1;} fn g()->u8{u8::V&1}", null },
+        .{ "trait A{type X;const V:Self::X;} impl A for u8{type X=bool;const V:Self::X=true;} fn g()->u8{u8::V&1}", .mismatched_types },
+        .{ "trait A{type X;fn n(&self)->Self::X;} impl<Y> A for &Y{type X=(Y,u8);fn n(&self)->(Y,u8){loop{}}} fn g(x:&u8)->u8{let (a,b)=A::n(&x);a&b}", null },
+        .{ "trait A{type X;fn n(&self)->Self::X;} impl A for u8{type X=&'static (u8,bool);fn n(&self)->Self::X{loop{}}} fn g(x:u8)->bool{let (_,b)=A::n(&x);*b}", null },
+        .{ "trait A{type X;fn n(&self)->Self::X;} impl A for u8{type X=(u8,);fn n(&self)->Self::X{loop{}}} fn g(x:u8){let (_,_)=A::n(&x);}", .mismatched_types },
+        .{ "struct M; trait A{fn a(&self);} impl A for M{fn a(&self){}} fn g(x:&M){trait B{fn b(&self);} impl B for M{fn b(&self){}} x.b();M::b(x);x.a()}", null },
+        .{ "struct M; mod m{pub trait B{fn b(&self);} impl B for super::M{fn b(&self){}}} fn g(x:&M){{use m::B;x.b();} x.b()}", .no_method },
+        .{ "struct M; mod m{pub trait B{fn b(&self);} impl B for super::M{fn b(&self){}}} fn g(x:&M){{use m::B;{x.b()}} {use m::B as _;x.b()}}", null },
+        .{ glob ++ "use m::p::*; fn g(x:&M){x.b();x.c()}", null },
+        .{ glob ++ "use m::B as _; fn g(x:&M){x.b();x.c()}", .no_method },
+        .{ "struct M; fn g(x:&M){struct G{a:u8} impl G{fn n(&self)->u8{self.a}} let g=G{a:1};g.n();}", null },
+        .{ "struct M; fn g(x:&M){mod q{pub struct G{a:u8}} let g=q::G{a:1};}", .private },
+        .{ rhs ++ "fn g(x:&M,y:&M){<M as E>::e(x,y.r())}", null },
+        .{ rhs ++ "fn g(x:&M,y:&u8){<M as E>::e(x,y)}", .mismatched_types },
+        .{ rhs ++ "fn g(x:&M,y:&u8){E::e(x,y)}", null },
+        .{ kind ++ "fn g<X>(x:&X)-><X as K>::Q{a(x)}", null },
+        .{ kind ++ "fn g<X,Y>(x:&X)-><Y as K>::Q{a(x)}", .mismatched_types },
         .{ qualified ++ "impl m::A for Q {fn f(&self)->u8{self.0.f()}}", null },
         .{ qualified ++ "fn g(x:Q)->u8{x.0.f()}", .no_method },
         .{ "struct P; struct Q(P); trait A{fn f(&self);} impl A for Q{fn f(&self){self.0.f()}}", .no_method },
@@ -591,4 +730,29 @@ test "rust.body method forwarding through fields" {
         }
     }
     try t.expect(!failed);
+}
+
+test "rust.body method search leaves a gated item for last" {
+    const std = @import("std");
+    const across = @import("../../types/solve/source_test.zig").across;
+    const dep = "#[lang=\"sized\"] pub trait Z{} #[stable(feature=\"s\",since=\"1\")] pub struct M; #[unstable(feature=\"gate\",issue=\"none\")] impl M{pub fn a(&self)->u8{0} pub fn u(&self)->u8{0} #[stable(feature=\"s\",since=\"1\")] pub fn s(&self)->u8{0}} " ++
+        "pub trait S{#[unstable(feature=\"gate\",issue=\"none\")] fn b(&self)->u8{2}} impl S for M{}";
+    const mine = " use dep::{M,S}; trait T{fn a(&self)->u16;fn b(&self)->u16;fn s(&self)->u16;} impl T for M{fn a(&self)->u16{1} fn b(&self)->u16{1} fn s(&self)->u16{1}} trait W{fn u(self)->u16;} impl W for &&M{fn u(self)->u16{1}}";
+    const cases = [_]struct { []const u8, ?@import("../typed.zig").Code }{
+        .{ "fn g(x:&M)->u16{x.a()}", null },
+        .{ "fn g(x:&M)->u16{x.b()}", null },
+        .{ "fn g(x:&M)->u16{x.u()}", null },
+        .{ "fn g(x:&M)->u16{M::a(x)}", null },
+        .{ "fn g(x:&M)->u8{x.s()}", null },
+        .{ "fn g(x:&M)->u8{x.a()}", .mismatched_types },
+        .{ "fn g(x:&M)->u8{M::u(x)}", null },
+        .{ "#![feature(other, gate)] fn g(x:&M)->u8{x.a()}", null },
+        .{ "#![feature(gate)] fn g(x:&M){x.b();}", .ambiguous_method },
+    };
+    for (cases) |case| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ case[0], mine });
+        defer std.testing.allocator.free(source);
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(case[1], try across(dep, source));
+    }
 }

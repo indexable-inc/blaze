@@ -132,7 +132,8 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     const entry_rel: u64 = compiled.fn_byte_offsets.items[entry_fn];
 
     const syms = compiled.extern_syms.items;
-    const has_got = syms.len != 0;
+    const pointers = compiled.data_pointers;
+    const has_got = syms.len != 0 or pointers.len != 0;
     var imports = try wire.Imports.init(allocator, syms, compiled.globals.len != 0);
     defer imports.deinit(allocator);
     // ADRP uses 4 KiB PC pages. Match the page-aligned MAP_JIT base.
@@ -159,7 +160,10 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     const fixups_off = globals_off + globals_size;
     const starts_offset = 28;
     const segment_offset = 20; // segment count and four offsets
-    const segment_size: u32 = 22 + 2 * @as(u32, got_pages);
+    const page = wire.PAGE_SIZE;
+    const pointer_pages: u32 = if (pointers.len == 0) 0 else @intCast(pointers[pointers.len - 1].at / page + 1);
+    const chained_pages = std.math.cast(u16, got_pages + pointer_pages) orelse return error.ImageTooLarge;
+    const segment_size: u32 = 22 + 2 * @as(u32, chained_pages);
     const imports_offset = wire.alignUp32(starts_offset + segment_offset + segment_size, 4);
     const symbols_offset = imports_offset + @as(u32, @intCast(syms.len)) * 4;
     const pool_size = imports.pool_size;
@@ -272,8 +276,21 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         w.u16Le(6); // DYLD_CHAINED_PTR_64_OFFSET
         w.u64Le(text_seg_size);
         w.u32Le(0);
-        w.u16Le(got_pages);
+        w.u16Le(chained_pages);
         for (0..got_pages) |_| w.u16Le(0); // first slot starts each page
+        const starts = w.pos;
+        for (0..pointer_pages) |_| w.u16Le(0xffff); // no chain
+        for (pointers, 0..) |p, k| {
+            const same = k + 1 < pointers.len and pointers[k + 1].at / page == p.at / page;
+            const next: u64 = if (same) (pointers[k + 1].at - p.at) / 4 else 0;
+            const target: u64 = switch (p.target) {
+                .image => |offset| code_off + offset,
+                .global => |offset| globals_vmaddr - wire.PAGEZERO_SIZE + offset,
+            };
+            if (next >= 1 << 12 or target >= 1 << 36) return error.ImageTooLarge;
+            std.mem.writeInt(u64, img[@intCast(globals_off + p.at)..][0..8], next << 51 | target, .little);
+            if (k == 0 or pointers[k - 1].at / page != p.at / page) std.mem.writeInt(u16, img[starts + p.at / page * 2 ..][0..2], @intCast(p.at % page), .little);
+        }
 
         var got: wire.Writer = .{ .buf = img, .pos = @intCast(text_seg_size) };
         var pool: wire.Writer = .{ .buf = img[@intCast(fixups_off + symbols_offset)..], .pos = 1 };

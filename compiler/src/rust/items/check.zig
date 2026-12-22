@@ -1,5 +1,6 @@
 //! Passes over frozen item answers. Overlap needs a complete impl index.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const query = @import("query.zig");
 const ty = @import("../types/ty.zig");
@@ -32,7 +33,7 @@ const Parameters = struct {
     inputs: bool = false,
     changed: ?*std.ArrayList(usize) = null,
     depth: u32 = 0,
-    seen: std.AutoHashMapUnmanaged(ty.Term, void) = .empty,
+    seen: IdMap(ty.Term, void) = .empty,
 
     pub fn visit(self: *Parameters, t: ty.Term) types.fold.Error!ty.Term {
         if (!self.ts.flags(t).has_param) return t;
@@ -149,7 +150,7 @@ fn SuperTypes(comptime Q: type) type {
     return struct {
         solver: *types.solve.Solver(Q),
         self: ty.Ty,
-        seen: std.AutoHashMapUnmanaged(ty.Term, ty.Term) = .empty,
+        seen: IdMap(ty.Term, ty.Term) = .empty,
         depth: usize = 0,
 
         pub fn visit(v: *@This(), t: ty.Term) anyerror!ty.Term {
@@ -234,7 +235,7 @@ fn MethodTypes(comptime Q: type) type {
         members: *const Members,
         trait: Def,
         args: ty.List,
-        seen: std.AutoHashMapUnmanaged(ty.Term, ty.Term) = .empty,
+        seen: IdMap(ty.Term, ty.Term) = .empty,
         depth: usize = 0,
 
         pub fn visit(v: *@This(), t: ty.Term) Error!ty.Term {
@@ -365,8 +366,11 @@ fn checkImpl(q: anytype, d: Def) Error!void {
         .assoc_fn => "E0407",
         else => "E0438",
     });
-    if (q.langOf(tr.def)) |item| if (item == .plain_data or item == .zeroable)
-        try @import("../ext/safe/bytes.zig").check(q, d, i, item == .plain_data);
+    if (q.langOf(tr.def)) |item| switch (item) {
+        .plain_data, .zeroable => try @import("../ext/safe/bytes.zig").check(q, d, i, item == .plain_data),
+        .copy => try @import("copy.zig").check(q, d, i),
+        else => {},
+    };
 }
 
 fn unsized(ts: ty.Types, t: ty.Term) bool {
@@ -389,7 +393,7 @@ fn checkData(q: anytype, d: Def) Error!void {
     if (adt.repr.transparent and (adt.repr.c or adt.repr.pack != null or adt.repr.int != null or adt.repr.alignment != null)) return q.fail(d, "E0692");
     if (adt.repr.transparent and adt.kind == .enum_ and adt.variants.len != 1) return q.fail(d, "E0731");
     const a = q.types.allocator();
-    var names: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty;
+    var names: IdMap(ids.Symbol, void) = .empty;
     defer names.deinit(a);
     for (adt.variants) |variant| {
         names.clearRetainingCapacity();

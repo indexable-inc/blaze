@@ -79,9 +79,20 @@ pub fn join(c: anytype, e: E, a: T, b: T) !T {
     return try @import("../../types/relate.zig").lub(&c.table, c.q, left, right) orelse c.fault(e, .mismatched_types, b, a);
 }
 
+// A coercion depends on both outer types. Comparing with a variable would
+// choose it, although a waiting goal can already say what it is.
+fn outer(c: anytype, term: T) !T {
+    const t = try calls.known(c, term);
+    switch (c.ts.get(t)) {
+        inline .ref, .ptr => |r| _ = try calls.known(c, r.ty),
+        else => {},
+    }
+    return t;
+}
+
 pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
-    const a = c.table.shallow(from);
-    const b = c.table.shallow(to);
+    const a = try outer(c, from);
+    const b = try outer(c, to);
     if (a == ty.Term.never and a != b) {
         if (c.ts.tag(b) == .infer) try c.diverging.append(c.a, b);
         try c.adjust(e, .never_to_any, b);
@@ -152,20 +163,33 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         }
     }
     if (try eq(&c.table, a, b)) return c.table.shallow(b);
+    var settled = false;
     if (c.ts.flags(a).has_alias or c.ts.flags(b).has_alias) {
-        const mark = c.pending.items.len;
-        const snap = c.table.snapshot();
-        var accepted = false;
-        defer if (accepted) c.table.commit(snap) else {
-            c.table.rollback(snap);
-            c.pending.shrinkRetainingCapacity(mark);
+        var left = a;
+        var right = b;
+        settled = if (comptime !@hasField(@TypeOf(c.q.*), "db")) false else blk: {
+            var s = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
+            const owed = c.table.owed.items.len;
+            defer calls.place(c, owed, e);
+            break :blk (try s.normalize(&left)).status == .yes and (try s.normalize(&right)).status == .yes;
         };
-        const normalize = calls.deferProjections;
-        const left = try normalize(c, e, a);
-        const right = try normalize(c, e, b);
-        if (try eq(&c.table, left, right)) {
-            accepted = true;
-            return c.table.shallow(right);
+        if (settled) {
+            if (left != a or right != b) return coerce(c, e, left, right);
+        } else {
+            // An alias that waits for a variable is compared once it is known.
+            const mark = c.pending.items.len;
+            const snap = c.table.snapshot();
+            var accepted = false;
+            defer if (accepted) c.table.commit(snap) else {
+                c.table.rollback(snap);
+                c.pending.shrinkRetainingCapacity(mark);
+            };
+            left = try calls.deferProjections(c, e, a);
+            right = try calls.deferProjections(c, e, b);
+            if (try eq(&c.table, left, right)) {
+                accepted = true;
+                return c.table.shallow(right);
+            }
         }
     }
     if (y == .adt and c.q.lang(.error_union) == y.adt.def) {
@@ -190,8 +214,10 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             return b;
         }
     }
-    if (x == .ref and y == .ref and (c.ts.tag(x.ref.ty) == .adt or c.ts.tag(y.ref.ty) == .adt)) return operator.coerceReference(c, e, a, b);
-    if (x == .adt or y == .adt or c.ts.flags(a).has_alias or c.ts.flags(b).has_alias) return error.UserCoercion;
+    if (x == .ref and y == .ref and (c.ts.tag(c.table.shallow(x.ref.ty)) == .adt or c.ts.tag(c.table.shallow(x.ref.ty)) == .param or c.ts.tag(c.table.shallow(y.ref.ty)) == .adt)) return operator.coerceReference(c, e, a, b);
+    const hides = (x == .alias and x.alias.kind == .opaque_) or (y == .alias and y.alias.kind == .opaque_);
+    if (x == .adt or y == .adt or hides) return error.UserCoercion;
+    if (!settled and (c.ts.flags(a).has_alias or c.ts.flags(b).has_alias)) return error.UserCoercion;
     return c.fault(e, .mismatched_types, a, b);
 }
 
@@ -347,7 +373,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const args = try calls.freshArgs(c, d);
             return reference(c.ts, try c.ts.make(.{ .adt = .{ .def = d, .args = args } }), .mut);
         },
-        .yield_, .inline_for, .zero_sized => return error.BodyExpressionDispatch,
+        .yield_, .inline_for, .downcast, .zero_sized => return error.BodyExpressionDispatch,
         .closure => return error.BodyExpressionDispatch,
         .repeat => |x| {
             const place_ = c.q.row(x.len).place;
@@ -384,6 +410,11 @@ pub fn class(ts: ty.Types, v: T) Class {
         .char => .char,
         .str, .never => .other,
     };
+}
+// `as` treats every width alike. An operator on an arbitrary width is core's impl, so `class` leaves those out.
+fn castClass(ts: ty.Types, v: T) Class {
+    const k = ts.get(v);
+    return if (k != .arbitrary_int) class(ts, v) else if (k.arbitrary_int.value.signed) .signed else .unsigned;
 }
 pub fn integer(k: Class) bool {
     return k == .signed or k == .unsigned;
@@ -481,9 +512,9 @@ fn pointerCast(c: anytype, a: T, b: T) !bool {
             if (lengthMetadata(ts, dst)) return lengthMetadata(ts, try metadataTail(c, x.ptr.ty));
             if ((ts.tag(dst) == .dynamic or ts.tag(dst) == .param) and try metadataTail(c, x.ptr.ty) == dst) return true;
         }
-        return (x == .ptr or integer(class(ts, a)) or x == .fn_ptr) and try knownThin(c, y.ptr.ty);
+        return (x == .ptr or integer(castClass(ts, a)) or x == .fn_ptr) and try knownThin(c, y.ptr.ty);
     }
-    if (!integer(class(ts, b))) return false;
+    if (!integer(castClass(ts, b))) return false;
     return x == .fn_ptr or (x == .ptr and try knownThin(c, x.ptr.ty));
 }
 
@@ -505,8 +536,8 @@ pub fn validate(c: anytype) !void {
             .cast => |x| {
                 const a = c.expr_ty[@backingInt(x.value)];
                 const b = c.expr_ty[i];
-                const from = class(c.ts, a);
-                const to = class(c.ts, b);
+                const from = castClass(c.ts, a);
+                const to = castClass(c.ts, b);
                 if (a == b) continue;
                 if (from == .other or to == .other) {
                     const left = c.ts.get(a);

@@ -14,25 +14,31 @@ pub const Loop = struct {
     unroll: *const hir.Unroll,
     origin: hir.Origin,
     /// Can mention the parameters of the loops around this one.
-    container: T,
-    /// The types of the binding and of the place it selects.
+    domain: T,
+    /// The types of the binding and of the place it selects, or of a variant's view.
     key: T,
     value: T,
+
+    pub fn container(l: Loop, ts: ty.Types) T {
+        return ts.items(ts.get(l.domain).adt.args)[0].term();
+    }
 };
 /// Lives in the inference table, which every solver of a body already has.
 pub const Loops = struct {
     /// Outer loops precede inner ones.
     items: std.ArrayList(Loop) = .empty,
     /// The furthest member at which a goal failed since the last one that held:
-    /// a method probe asks about receivers that no member could have.
+    /// a method probe asks about receivers that no member could have. The index
+    /// is the outer loop's; the rest names the innermost loop at fault.
     culprit: ?struct { loop: hir.Origin, index: u32, field: ids.Symbol, ty: T } = null,
 
     pub fn find(l: *const Loops, key: T) ?*const Loop {
         for (l.items.items) |*loop| if (loop.key == key) return loop;
         return null;
     }
-    pub fn owns(l: *const Loops, t: T) bool {
-        for (l.items.items) |loop| if (loop.key == t or loop.value == t) return true;
+    /// Whether the type depends on a member.
+    pub fn inside(l: *const Loops, ts: ty.Types, t: T) !bool {
+        for (l.items.items) |loop| if (try mentions(ts, t, .{ .key = loop.key, .value = loop.value })) return true;
         return false;
     }
 };
@@ -68,43 +74,83 @@ pub fn assign(ts: ty.Types, t: T, loop: Params, to: Params) !T {
     return fold.replaceFree(ts, try fold.replaceFree(ts, t, loop.key, .of(.ty, to.key)), loop.value, .of(.ty, to.value));
 }
 
-/// Fields of a struct or tuple, in declaration order.
-pub const Fields = struct {
-    container: T,
-    kind: union(enum) { tuple: ty.List, struct_: struct { fields: []const ids.Def, args: ty.List } },
+/// The variant of an enum that a `VariantOf` or a variant's own type names.
+pub const Chosen = struct { base: T, index: u32 };
+pub fn variant(ts: ty.Types, q: anytype, t: T, which: enum { blaze_variant_of, blaze_variant_representing_type }) !?Chosen {
+    if (ts.tag(t) != .adt) return null;
+    const x = ts.get(t).adt;
+    const lang = switch (which) {
+        inline else => |w| q.lang(@field(query.LangItem, @tagName(w))),
+    };
+    if (lang != x.def) return null;
+    const args = ts.items(x.args);
+    if (args.len != 2 or args[0].sort != .ty or args[1].sort != .const_) return error.MemberDomainArguments;
+    if (ts.tag(args[1].term()) != .ct_int) return null;
+    return .{ .base = args[0].term(), .index = ts.get(args[1].term()).ct_int.w0 };
+}
 
-    pub fn of(ts: ty.Types, q: anytype, container: T) !?Fields {
-        return switch (ts.get(container)) {
-            .tuple => |t| .{ .container = container, .kind = .{ .tuple = t.elems } },
-            .adt => |x| blk: {
+/// What a domain ranges over, in declaration order: the fields of a struct, a
+/// tuple or a variant's view, or the variants of an enum.
+pub const Members = struct {
+    container: T,
+    kind: union(enum) {
+        tuple: ty.List,
+        fields: struct { defs: []const ids.Def, args: ty.List, variant: ?Chosen },
+        variants: []const query.Adt.Variant,
+    },
+
+    pub fn of(ts: ty.Types, q: anytype, domain: T) !?Members {
+        if (ts.tag(domain) != .adt) return null;
+        const d = ts.get(domain).adt;
+        const container = ts.items(d.args)[0].term();
+        const view = try variant(ts, q, container, .blaze_variant_of);
+        const owner = if (view) |v| v.base else container;
+        switch (ts.get(owner)) {
+            .tuple => |t| return .{ .container = container, .kind = .{ .tuple = t.elems } },
+            .adt => |x| {
                 const adt = try q.adt(x.def);
-                break :blk if (adt.kind != .struct_) null else .{ .container = container, .kind = .{ .struct_ = .{ .fields = adt.variants[0].fields, .args = x.args } } };
+                if (q.lang(.blaze_variants) == d.def)
+                    return if (adt.kind == .enum_) .{ .container = container, .kind = .{ .variants = adt.variants } } else null;
+                if (adt.kind != @as(@TypeOf(adt.kind), if (view == null) .struct_ else .enum_)) return null;
+                const index = if (view) |v| v.index else 0;
+                if (index >= adt.variants.len) return error.MemberVariant;
+                return .{ .container = container, .kind = .{ .fields = .{ .defs = adt.variants[index].fields, .args = x.args, .variant = view } } };
             },
-            else => null,
-        };
+            else => return null,
+        }
     }
-    pub fn count(f: Fields, ts: ty.Types) u32 {
+    pub fn count(f: Members, ts: ty.Types) u32 {
         return @intCast(switch (f.kind) {
             .tuple => |elems| ts.items(elems).len,
-            .struct_ => |s| s.fields.len,
+            .fields => |s| s.defs.len,
+            .variants => |v| v.len,
         });
     }
-    pub fn name(f: Fields, q: anytype, i: u32) !ids.Symbol {
+    pub fn name(f: Members, q: anytype, i: u32) !ids.Symbol {
         if (comptime !@hasField(std.meta.Child(@TypeOf(q)), "db")) return error.MemberFacts;
         var digits: [10]u8 = undefined;
         return switch (f.kind) {
             .tuple => try q.db.symbols.intern(std.fmt.bufPrint(&digits, "{d}", .{i}) catch return error.MemberCount),
-            .struct_ => |s| q.name(s.fields[i]),
+            .fields => |s| q.name(s.defs[i]),
+            .variants => |v| q.name(v[i].def),
         };
     }
-    pub fn at(f: Fields, ts: ty.Types, q: anytype, i: u32) !Params {
+    pub fn at(f: Members, ts: ty.Types, q: anytype, i: u32) !Params {
+        if (f.kind == .variants) {
+            const args = try ts.list(&.{ .of(.ty, f.container), .of(.const_, try number(ts, i)) });
+            return .{
+                .key = try ts.make(.{ .adt = .{ .def = q.lang(.blaze_variant_representing_type) orelse return error.MissingVariantType, .args = args } }),
+                .value = try ts.make(.{ .adt = .{ .def = q.lang(.blaze_variant_of) orelse return error.MissingVariantView, .args = args } }),
+            };
+        }
         const def = q.lang(.field_representing_type) orelse return error.MissingFieldType;
         const zero = try number(ts, 0);
         return .{
             .key = try ts.make(.{ .adt = .{ .def = def, .args = try ts.list(&.{ .of(.ty, f.container), .of(.const_, zero), .of(.const_, try number(ts, i)) }) } }),
             .value = switch (f.kind) {
                 .tuple => |elems| ts.items(elems)[i].term(),
-                .struct_ => |s| try fold.erase(ts, try fold.subst(ts, try q.typeOf(s.fields[i]), s.args)),
+                .fields => |s| try fold.erase(ts, try fold.subst(ts, try q.typeOf(s.defs[i]), s.args)),
+                .variants => unreachable,
             },
         };
     }
@@ -120,6 +166,7 @@ pub fn reflectable(ts: ty.Types, q: anytype, t: T) !?bool {
     switch (ts.get(t)) {
         .tuple => return true,
         .adt => |x| {
+            if (q.lang(.blaze_variant_of) == x.def) return true;
             const adt = try q.adt(x.def);
             // A reference to a packed field can be unaligned.
             if (adt.kind != .struct_ or adt.repr.pack != null) return false;
@@ -136,6 +183,22 @@ pub fn reflectable(ts: ty.Types, q: anytype, t: T) !?bool {
 /// value for all of them. Null when the goal concerns no loop.
 pub fn prove(s: anytype, input: T) anyerror!?solver.Result {
     const loops = &s.table.loops;
+    const before = loops.culprit;
+    const result = try each(s, input) orelse return null;
+    if (result.status != .no or s.ts.tag(input) != .is_projection) return result;
+    const p = s.ts.get(input).is_projection;
+    if (p.regions != 0 or p.term.sort != .ty) return result;
+    // Members can disagree on an associated type. Until unrolling it is only itself.
+    const tr = s.q.parent(p.def) orelse return error.MissingProjectionParent;
+    const n = (try s.q.generics(tr)).count();
+    const bound = try each(s, try s.traitGoal(tr, try s.ts.list(s.ts.items(p.args)[0..n]))) orelse return result;
+    if (bound.status != .yes) return bound;
+    loops.culprit = before;
+    return try s.itself(try s.table.resolve(input));
+}
+
+fn each(s: anytype, input: T) anyerror!?solver.Result {
+    const loops = &s.table.loops;
     const g = try s.table.resolve(input);
     if (!s.ts.flags(g).has_param) return null;
     // A container can depend on an outer member that the goal does not name.
@@ -150,7 +213,7 @@ pub fn prove(s: anytype, input: T) anyerror!?solver.Result {
         var used = try mentions(s.ts, g, own);
         for (items[k + 1 ..], k + 1..) |inner, j| {
             if (used) break;
-            used = need >> @intCast(j) & 1 != 0 and try mentions(s.ts, inner.container, own);
+            used = need >> @intCast(j) & 1 != 0 and try mentions(s.ts, inner.domain, own);
         }
         if (!used) continue;
         need |= @as(u64, 1) << @intCast(k);
@@ -160,29 +223,61 @@ pub fn prove(s: anytype, input: T) anyerror!?solver.Result {
     // The answer belongs to this body's loops, not to the parameters.
     s.closure_reads +%= 1;
     const loop = items[at];
-    var container = try s.table.resolve(loop.container);
-    const normal = try s.normalize(&container);
+    var domain = try s.table.resolve(loop.domain);
+    const normal = try s.normalize(&domain);
     if (normal.status != .yes) return normal;
-    const fields = try Fields.of(s.ts, s.q, s.table.shallow(container)) orelse return null;
+    const all = try Members.of(s.ts, s.q, domain) orelse return null;
     const saved = try s.table.a.alloc(T, items.len - at - 1);
     defer s.table.a.free(saved);
-    for (saved, items[at + 1 ..]) |*old, inner| old.* = inner.container;
+    for (saved, items[at + 1 ..]) |*old, inner| old.* = inner.domain;
     defer for (saved, items[at + 1 ..]) |old, *inner| {
-        inner.container = old;
+        inner.domain = old;
     };
     const own: Params = .{ .key = loop.key, .value = loop.value };
     const snap = s.table.snapshot();
     var held = false;
     defer if (held) s.table.commit(snap) else s.table.rollback(snap);
-    for (0..fields.count(s.ts)) |i| {
-        const member = try fields.at(s.ts, s.q, @intCast(i));
-        for (saved, items[at + 1 ..]) |old, *inner| inner.container = try assign(s.ts, old, own, member);
+    for (0..all.count(s.ts)) |i| {
+        const member = try all.at(s.ts, s.q, @intCast(i));
+        for (saved, items[at + 1 ..]) |old, *inner| inner.domain = try assign(s.ts, old, own, member);
+        const before = loops.culprit;
+        loops.culprit = null;
         const result = try s.prove(try assign(s.ts, g, own, member));
+        const inner = loops.culprit;
+        loops.culprit = before;
         if (result.status == .yes) continue;
-        if (result.status == .no and (if (loops.culprit) |c| c.index < i else true)) loops.culprit = .{ .loop = loop.origin, .index = @intCast(i), .field = try fields.name(s.q, @intCast(i)), .ty = member.value };
+        if (result.status == .no and (if (before) |c| c.index < i else true)) {
+            loops.culprit = inner orelse .{ .loop = loop.origin, .index = 0, .field = try all.name(s.q, @intCast(i)), .ty = member.value };
+            loops.culprit.?.index = @intCast(i);
+        }
         return .{ .status = result.status, .failed = if (result.status == .no) input else null };
     }
     held = true;
     loops.culprit = null;
     return solver.yes;
+}
+
+/// `V: Variant<E>` holds for the type of each variant of `E`, and its view is a `VariantOf`.
+pub fn implements(s: anytype, t: T, base: T, view: ?T) !?bool {
+    const v = try variant(s.ts, s.q, t, .blaze_variant_representing_type) orelse return switch (s.ts.get(t)) {
+        .infer, .param, .placeholder, .alias => null,
+        else => false,
+    };
+    const eq = @import("../../types/relate.zig").eq;
+    if (!try eq(s.table, base, v.base)) return false;
+    const expected = view orelse return true;
+    const def = s.q.lang(.blaze_variant_of) orelse return error.MissingVariantView;
+    return try eq(s.table, expected, try s.ts.make(.{ .adt = .{ .def = def, .args = s.ts.get(t).adt.args } }));
+}
+
+/// Whether a value of `t` can be read as any of its variants.
+pub fn enumerable(ts: ty.Types, q: anytype, t: T) !?bool {
+    return switch (ts.get(t)) {
+        .adt => |x| {
+            const adt = try q.adt(x.def);
+            return adt.kind == .enum_ and adt.repr.pack == null;
+        },
+        .param, .placeholder, .alias, .infer => null,
+        else => false,
+    };
 }

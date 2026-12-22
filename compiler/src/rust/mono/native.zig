@@ -37,8 +37,8 @@ fn match(expected: Result, actual: Result) !void {
     if (!std.mem.eql(u8, expected.stderr, actual.stderr)) return error.StderrMismatch;
 }
 
-/// The caller supplies a built-in source and either a worker command or a
-/// linked fixture. No path from a package is allowed here.
+/// The caller supplies a built-in source. An empty worker command skips the
+/// JIT and compares only the linked executable. No path from a package is allowed here.
 pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @import("../../codegen/aarch64.zig").CompiledModule, entry: u32) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -51,8 +51,7 @@ pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @i
     try cwd.writeFile(io, .{ .sub_path = src, .data = source });
     try rustc(tmp, io, &.{ "--edition=2024", "-lSystem", src, "-o", exe });
     const oracle = try Runner.fixture(tmp, io, &.{exe});
-    const worker = try Runner.fixture(tmp, io, worker_argv);
-    try match(oracle, worker);
+    if (worker_argv.len != 0) try match(oracle, try Runner.fixture(tmp, io, worker_argv));
     const linked = try std.fs.path.join(tmp, &.{ dir, "linked" });
     try @import("../../codegen/macho.zig").writeExecutableFile(tmp, io, linked, image, entry, "fixture");
     try match(oracle, try Runner.fixture(tmp, io, &.{linked}));
@@ -309,7 +308,9 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
         out = .{};
     }
     try single(arena.allocator(), mono.mutable_fixture, null, &out);
-    try std.testing.expectEqual(2, out.entry);
+    // The initial value is data, so nothing runs before `main`.
+    try std.testing.expectEqual(0, out.entry);
+    try std.testing.expectEqual(37, std.mem.readInt(i32, out.module.globals.items[out.module.globals.items.len - 4 ..][0..4], .little));
     out = .{};
     try single(arena.allocator(), mono.closure_fixture, null, &out);
     try std.testing.expectEqual(2, out.module.functions.items.len);
@@ -354,6 +355,8 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
         .{ "fn length(_: &str)->i32{37} fn leaf()->i32{length(\"a\\nb\")}", 3 },
         .{ "mod local { #[unsafe(no_mangle)] pub extern \"C\" fn handle(x:i32)->i32{x} } unsafe extern \"C\" { #[link_name=\"handle\"] fn request(x:i32)->i32; } fn leaf()->i32 { unsafe { request(37) } }", 3 },
         .{ "mod provider { #[rustc_std_internal_symbol] pub unsafe fn work(x:i32)->i32{x} } unsafe extern \"Rust\" { #[rustc_std_internal_symbol] fn work(x:i32)->i32; } fn leaf()->i32 { unsafe { work(37) } }", 3 },
+        .{ "#[lang=\"drop\"] trait D{} #[lang=\"copy\"] trait C{} struct One(i32); mod provider { #[rustc_std_internal_symbol] pub unsafe extern \"C\" fn __rdl_work(x:i32)->i32{x} } unsafe extern \"Rust\" { #[rustc_std_internal_symbol] fn __rust_work(x:One)->i32; } fn leaf()->i32 { unsafe { __rust_work(One(37)) } }", 4 },
+        .{ "mod provider { #[panic_handler] fn stop(x:i32)->i32{x} } unsafe extern \"Rust\" { #[lang=\"panic_impl\"] fn hook(x:i32)->i32; } fn leaf()->i32 { unsafe { hook(37) } }", 3 },
         .{ "#[rustc_intrinsic] fn rotate_left<T>(x:T,n:u32)->T; fn leaf()->i32{rotate_left(1u128,3u32) as i32}", 2 },
         .{ "const K:i32=42; fn leaf()->i32{ K }", 2 },
         .{ "static N:i32=9; fn leaf()->i32{ N }", 2 },
@@ -373,6 +376,52 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
     defer arena.deinit();
     var out: Product = .{};
     try t.expectError(error.GapStartRuntime, single(arena.allocator(), "fn main() {}", null, &out));
+}
+
+test "rust.mono constants and statics keep their memory from evaluation to native code" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const t = std.testing;
+    const head =
+        \\#![feature(no_core,lang_items)]
+        \\#![no_core]
+        \\#![no_main]
+        \\#[lang="pointee_sized"] pub trait PointeeSized {}
+        \\#[lang="meta_sized"] pub trait MetaSized: PointeeSized {}
+        \\#[lang="sized"] pub trait Sized: MetaSized {}
+        \\#[lang="copy"] trait Copy {} impl Copy for i32 {} impl Copy for u8 {} impl Copy for u16 {} impl<T> Copy for &T {}
+        \\#[lang="freeze"] unsafe auto trait Freeze {} #[lang="sync"] unsafe auto trait Sync {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\#[lang="panic_bounds_check"] fn failed(_: usize, _: usize) -> ! { loop {} }
+        \\#[lang="unsafe_cell"] struct Cell<T>{v:T}
+        \\struct Point { a: u8, b: i32, c: [u16; 3] } impl Copy for Point {}
+        \\enum Mode { Off, Level(i32), Pair(u8, i32) } impl Copy for Mode {}
+        \\const fn point(b: i32) -> Point { Point { a: 3, b, c: [4, 5, 6] } }
+        \\const fn read(m: Mode) -> i32 { match m { Mode::Off => 1, Mode::Level(n) => n, Mode::Pair(a, b) => a as i32 + b } }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 { run() }
+        \\
+    ;
+    for ([_]struct { S, i32 }{
+        .{ "const P: Point = point(70000); fn run() -> i32 { P.b + P.a as i32 + P.c[2] as i32 }", 70009 },
+        .{ "const P: Point = point(8); const Q: Point = P; fn b(p: Point) -> i32 { p.b } fn run() -> i32 { b(Q) + read(M) + read(N) } const M: Mode = Mode::Level(16); const N: Mode = Mode::Pair(2, 30);", 56 },
+        .{ "const D: &[u8; 4] = &[7, 8, 9, 10]; const X: i32 = D[3] as i32; fn run() -> i32 { X * 100 + D[1] as i32 }", 1008 },
+        .{ "const P: &Point = &Q; static Q: Point = point(44); fn run() -> i32 { P.b + P.c[0] as i32 }", 48 },
+        .{ "static A: i32 = 5; static B: i32 = 6; static T: (&i32, &i32) = (&B, &A); fn run() -> i32 { *T.0 * 10 + *T.1 }", 65 },
+        .{ "static A: i32 = 5; static T: &i32 = &A; const C: &i32 = &A; fn run() -> i32 { *T * 10 + *C }", 55 },
+        .{ "static A: Cell<i32> = Cell { v: 5 }; fn run() -> i32 { let p = &A.v as *const i32 as *mut i32; unsafe { *p = 9; } A.v }", 9 },
+        .{ "static mut A: (i32, i32) = (5, 6); fn run() -> i32 { unsafe { A.1 = 9; A.0 * 10 + A.1 } }", 59 },
+        .{ "struct W<const M: Mode>; impl<const M: Mode> W<M> { fn get(&self) -> i32 { read(M) } } const L: Mode = Mode::Level(16); fn run() -> i32 { W::<L>.get() * 100 + W::<{ Mode::Pair(1, 2) }>.get() }", 1603 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: Product = .{};
+        errdefer std.debug.print("case {s} fault {?s}\n", .{ case[0], out.fault });
+        try single(a, try std.mem.concat(a, u8, &.{ head, case[0] }), null, &out);
+        var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
+        var image = try @import("../../codegen/jit.zig").JitArena.load(a, &code);
+        defer image.deinit();
+        const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
+        try t.expectEqual(case[1], run());
+    }
 }
 
 test "rust.mono test roots use collected attributes and ignore unrelated functions" {
@@ -428,7 +477,7 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
     const root = try session.add(.{ .symbols = session.symbols, .name = "sample", .file = "test.rs", .id = @fromBackingInt(0), .edition = .rust2024, .read = inputs.readSource });
     var db = try session.queries(2);
     var out: Product = .{};
-    var coverage: mono.Coverage = .{};
+    var coverage: mono.Coverage = .{ .root = root.options.id };
     try mono.fromDatabase(a, &db, root, lease.pool, &out, .{ .backing = t.allocator, .coverage = &coverage });
     errdefer for (std.meta.tags(mono.Step)) |step| for (coverage.failures.get(step).keys()) |reason| std.debug.print("failure {s} {s}\n", .{ @tagName(step), reason });
     try t.expectEqual(11, coverage.done);
@@ -460,7 +509,6 @@ pub fn tests(self: anytype, root: anytype, workers: ?*work.WorkPool) !void {
     var b = try ssa.SsaBuilder.init(self.a, "", &.{}, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
-    try self.globals.initialize(&b);
     for (entries.items) |id| _ = try b.call(id, .void, &.{});
     try b.ret(try b.constU64(0));
     self.out.entry = try self.out.module.addFunction(self.a, try b.finish());

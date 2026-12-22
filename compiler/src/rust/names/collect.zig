@@ -147,13 +147,15 @@ const Walk = struct {
     }
     fn visibility(w: *Walk, ctx: Context, p: Place, n: tree.Index) !Vis {
         const c = w.c;
-        if (n == .none) return .{ .restricted = ctx.scope };
+        // An item in a block is private to the module around the block.
+        const module = c.table.enclosingModule(ctx.scope);
+        if (n == .none) return .{ .restricted = module };
         const vis = c.ast(p.buffer).as(.visibility, n);
         switch (vis.kind) {
             .public => return .public,
             .crate => return .{ .restricted = c.table.root },
-            .self => return .{ .restricted = ctx.scope },
-            .super => if (ctx.scope != c.table.root) return .{ .restricted = c.scope(c.row(ctx.scope).parent) },
+            .self => return .{ .restricted = module },
+            .super => if (module != c.table.root) return .{ .restricted = c.table.enclosingModule(c.scope(c.row(module).parent)) },
             .in_path => {
                 const at = Place{ .buffer = p.buffer, .node = vis.path };
                 const r = try c.resolvePath(ctx.parent, at, .types, null);
@@ -162,7 +164,7 @@ const Walk = struct {
             },
         }
         try c.fault(p, .private, "invalid visibility");
-        return .{ .restricted = ctx.scope };
+        return .{ .restricted = module };
     }
     fn item(w: *Walk, ctx: Context, p: Place) anyerror!void {
         const c = w.c;
@@ -246,20 +248,21 @@ const Walk = struct {
         var module_items: tree.List = .{};
         if (node == .item_mod) {
             const x = node.item_mod;
-            const child = ctx.dir.child(c.a, c.text(name), m.path, x.inline_ == .inline_, c.options.read) catch |err| return c.fault(p, if (err == error.AmbiguousModuleFile) .ambiguous else .missing_file, @errorName(err));
-
-            sub.dir = child.dir;
-
-            if (child.source) |src| {
-                const v = tt.lexInto(c.a, c.scratch.allocator(), c.symbols, src, c.options.edition) catch |err| return c.fault(p, .syntax, @errorName(err));
-                const file = try c.parse(v, src, .{ .file = child.file.? }, .file);
+            if (x.inline_ == .inline_) {
+                const child = ctx.dir.child(c.a, c.text(name), m.path, true, c.options.read) catch |err| return c.fault(p, .missing_file, @errorName(err));
+                sub.dir = child.dir;
+                module_items = x.items;
+            } else {
+                const loaded = c.files.take(c.scratch, ctx.dir, c.text(name), m.path) catch |err| return c.fault(p, if (err == error.AmbiguousModuleFile) .ambiguous else .missing_file, @errorName(err));
+                sub.dir = loaded.child.dir;
+                const file = try c.source(loaded.parsed catch |err| return c.fault(p, .syntax, @errorName(err)), .{ .file = loaded.child.file.? });
                 if (c.ast(file.buffer).tag(file.node) != .root) return c.fault(p, .syntax, "module root");
                 const root = c.ast(file.buffer).as(.root, file.node);
                 const inner = try attrs.read(c, file, root.attrs) orelse return c.inactive.put(c.a, p, {});
                 m.macro_use = m.macro_use or inner.macro_use;
                 module_buf = file.buffer;
                 module_items = root.items;
-            } else module_items = x.items;
+            }
         }
 
         const d = try c.add(.{ .kind = kind, .name = name, .parent = ctx.parent, .place = p, .vis = vis }, m);

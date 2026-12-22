@@ -7,7 +7,8 @@ import tempfile
 
 fixtures = Path(__file__).with_name("test.zig").read_text()
 cases = re.findall(r'\.\{ \.\w+, "(fn f(?:[^"\\]|\\.)+)", (\d+), (\d+) \}', fixtures)
-cases.extend((source, "0", result) if source.startswith("fn f()") else (source, result, None) for source, result in re.findall(
+executed = re.search(r"sources\(true.*?\n    \}\);", fixtures, re.S).group()
+cases.extend((source, "0", result) if source.startswith("fn f()") and f'"{source}"' in executed else (source, result, None) for source, result in re.findall(
     r'\.\{ "((?:fn f|impl<)(?:[^"\\]|\\.)+)", (\d+) \}', fixtures))
 cases.extend((source, code, None) for source, code in re.findall(
     r'\.\{ \.refused, "((?:fn f)(?:[^"\\]|\\.)+)", (\d+) \}', fixtures))
@@ -23,6 +24,8 @@ cases.extend([
 with tempfile.TemporaryDirectory() as root:
     for source, code, result in cases:
         source = json.loads('"' + source + '"')
+        # A fixture declares its own `Copy`, named `C`.
+        source = re.sub(r"impl C for (.*)\{\}", r"impl Copy for \1{} impl Clone for \1{fn clone(&self)->Self{loop{}}}", source)
         target = Path(root) / "fixture"
         main = "" if int(code) or result is None else 'fn main(){println!("{}",f());}'
         proc = subprocess.run(["rustc", "-Ccodegen-units=1", "--edition=2024", "-Awarnings", "--crate-type",
