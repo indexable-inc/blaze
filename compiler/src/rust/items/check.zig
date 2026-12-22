@@ -414,6 +414,10 @@ pub fn wellFormed(q: anytype, d: Def) Error!void {
         .impl => try checkImpl(q, d),
         .struct_, .union_, .enum_ => try checkData(q, d),
         .fn_, .assoc_fn => {
+            if (q.kind(d) == .assoc_fn and q.node(d).item_fn.flags.is_const) {
+                const owner = q.parent(d).?;
+                if (q.kind(owner) != .impl or (try q.impl(owner)).trait != null) return q.fail(d, "E0379");
+            }
             const sig = try q.signature(d);
             const types_list = q.types.items(q.types.get(sig.sig).sig.tys);
             if (unsized(q.types, types_list[types_list.len - 1].term())) return q.fail(d, "E0277");

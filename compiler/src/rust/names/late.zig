@@ -6,6 +6,7 @@ const tree = @import("../syntax/tree.zig");
 const d = @import("defs.zig");
 const collect = @import("collect.zig");
 const Crate = @import("crate.zig").Crate;
+const known = @import("../symbols.zig").known;
 const A = std.mem.Allocator;
 const Index = tree.Index;
 const Token = tree.Token;
@@ -364,7 +365,12 @@ const Walk = struct {
                 if (row.kind == .module and row.name == .empty and w.c.owners.get(w.at) == null)
                     try w.c.owners.put(w.c.a, w.at, t.rows.len, w.owner);
             },
-            .expr_closure => w.enclosing = try w.nested(n, .closure),
+            .expr_closure => |x| {
+                const edition = w.c.view(w.at.buffer).tokens.editionAt(@backingInt(t.token(n)));
+                if (x.flags.is_const and !@import("../edition.zig").enabled(.const_closures, edition) and !w.c.enables(known("const_closures")))
+                    try w.c.fault(w.at, .feature_gate, "const_closures");
+                w.enclosing = try w.nested(n, .closure);
+            },
             .ty_impl => w.enclosing = try w.nested(n, if (w.phase == .input) .param_impl else .opaque_type),
             .block => |x| if (x.kind == .const_ and (outer == null or !std.meta.eql(w.c.row(outer.?).place, w.at))) {
                 w.enclosing = try w.nested(n, .anon_const);

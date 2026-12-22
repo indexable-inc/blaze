@@ -28,6 +28,7 @@ const words = blk: {
         "cfg_attr",
         "clippy",
         "coerce_shared",
+        "const_closures",
         "const_trait",
         "derive",
         "derive_const",

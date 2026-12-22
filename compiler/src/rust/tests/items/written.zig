@@ -78,3 +78,13 @@ test "rust.items a _ in a body's type is a variable and in a declaration is refu
     }
     try expectItems(.rust2024, defs ++ "fn f(x:W<_>){}", "E0121");
 }
+
+test "rust.items a const fn belongs in an inherent impl, not in a trait or its impl" {
+    inline for (.{
+        .{ "struct S; impl S{const fn f(){}}", null },
+        .{ "trait T{const fn f(){}}", "E0379" },
+        .{ "trait T{const fn f();}", "E0379" },
+        .{ "trait T{fn f();} impl T for u8{const fn f(){}}", "E0379" },
+        .{ "const trait T{fn f();} impl const T for u8{fn f(){}}", null },
+    }) |case| try expectItems(.rust2024, lang ++ case[0], case[1]);
+}
