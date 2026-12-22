@@ -37,6 +37,8 @@ pub const Code = enum(u16) {
     /// The destructor of what holds the place could still use it.
     destroyed = 713,
     thread_borrow = 712,
+    /// A coroutine that holds itself.
+    endless = 733,
     // Rules of the blaze edition; rustc has no number for them.
     arithmetic_may_overflow = 60002,
     divisor_may_be_zero = 60003,

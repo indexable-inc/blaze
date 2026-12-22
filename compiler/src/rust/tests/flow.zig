@@ -2469,6 +2469,26 @@ test "rust.flow a borrowed constant lives forever" {
     });
 }
 
+test "rust.flow the type of a let without a value has to be well formed" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T:'static>() {let _:&'static T;}", 0 },
+        .{ "fn f<'a,'b:'a>(x:&'a u8,y:&'b u8) {let _:&'a &'b u8;}", 0 },
+        .{ "fn f<T>() {let _:V<T>;} struct V<T>(T); impl<T> D for V<T>{fn release(&mut self){}}", 0 },
+        .{ "fn f<T:?S>() {let _:T;}", 0 },
+        .{ "fn f()->u8 {C} const C:u8={let _:&'static u8; 1};", 0 },
+    });
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f<T>() {let _:&'static T;}", 310 },
+        .{ .refused, "fn f<'a,'b>(x:&'a u8,y:&'b u8) {let _:&'a &'b u8;}", 521 },
+        .{ .refused, "fn f<T>() {let (_,_):(u8,&'static T);}", 310 },
+        .{ .refused, "fn f<T>() {let (a,_):(u8,&'static T);}", 310 },
+        .{ .refused, "fn f<T>() {let _:S<T>;} struct S<T:'static>(T);", 310 },
+        .{ .refused, "fn f<'a>(x:&'a u8) {let _:S<&'a u8>;} struct S<T:'static>(T);", 521 },
+        .{ .refused, "fn f<T>() {let c=||{let _:&'static T;};}", 310 },
+        .{ .refused, "fn f<T>() {return; let _:&'static T;}", 310 },
+    });
+}
+
 test "rust.flow what a closure writes keeps the lifetimes of the function around it" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a,'b:'a>() {||{None::<&'a &'b i32>;};} enum Option<T>{None,Some(T)} use Option::None;", 0 },

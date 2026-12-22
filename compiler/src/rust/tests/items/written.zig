@@ -167,6 +167,16 @@ test "rust.items an output elides a lifetime that the inputs write, not one that
     }) |case| try expectItems(.rust2021, defs ++ case, "E0106");
 }
 
+test "rust.items an async function and an impl may leave a lifetime out of a path in places" {
+    const defs = lang ++ "trait P<T:?Sized>{} struct R<'a>(&'a u8); struct S; #[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"future_trait\"] trait Fut{#[lang=\"future_output\"] type Output;} ";
+    // What rustc 1.102 says of each.
+    inline for (.{
+        "async fn f(x:R<'_>){}",     "async fn f(x:fn(R)){}",     "async fn f(x:&u8)->R{loop{}}", "async fn f(x:&dyn O(R)->()){}",
+        "async fn f(x:impl O(R)){}", "trait A{async fn f(x:R);}", "impl P<fn(R)> for S{}",        "impl P<dyn O(R)->()> for S{}",
+        "impl P<R<'_>> for R<'_>{}", "fn f(x:R){}",
+    }) |case| try expectItems(.rust2021, defs ++ case, null);
+}
+
 test "rust.items a lifetime left out where it must be named" {
     const defs = lang ++ "trait P<T:?Sized>{} struct R<'a>(&'a u8); trait X{type X;} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A>{#[lang=\"fn_once_output\"] type Output;} ";
     inline for (.{
@@ -188,6 +198,13 @@ test "rust.items a lifetime left out where it must be named" {
         .{ "impl X for u8{type X=R;}", "E0106" },
         .{ "trait A:P<&u8>{}", "E0106" },
         .{ "struct S(R<'_>);", "E0106" },
+        .{ "async fn f(x:R){}", "E0726" },
+        .{ "async fn f(x:&R){}", "E0726" },
+        .{ "async fn f(x:&dyn L){} trait L<'a>{}", "E0726" },
+        .{ "async fn f(x:impl L){} trait L<'a>{}", "E0726" },
+        .{ "async fn f(x:A){} type A<'a>=R<'a>;", "E0726" },
+        .{ "impl P<R> for u8{}", "E0726" },
+        .{ "impl P<u8> for &R{}", "E0726" },
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
 }
 

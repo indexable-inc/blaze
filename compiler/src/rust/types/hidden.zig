@@ -15,8 +15,9 @@ pub fn find(s: anytype, method: Def, def: Def, args: T) anyerror!?T {
         scratch: std.mem.Allocator,
         s: *Solver,
 
+        /// Without arguments `t` is in the caller's own parameters.
         pub fn normalized(c: @This(), t: T, with: T) anyerror!T {
-            var out = try c.s.asCompared(try fold.subst(c.ts, t, with));
+            var out = try c.s.asCompared(if (with == T.no_args) t else try fold.subst(c.ts, t, with));
             if ((try c.s.normalize(&out)).status != .yes) return error.AmbiguousImpl;
             return out;
         }
@@ -79,9 +80,9 @@ pub fn Walk(comptime Context: type) type {
                     const p = ts.get(bound).is_projection;
                     if (p.term.sort != .ty or !ts.flags(p.term.term()).has_alias) continue;
                     const named = try ts.make(.{ .alias = .{ .kind = .projection, .def = p.def, .args = p.args } });
-                    // The hidden type itself would answer with this same bound.
-                    const known = try (Known{ .ts = ts, .hidden = x.hidden, .value = x.value }).visit(named);
-                    try s.pair(p.term.term(), try s.context.normalized(known, s.args));
+                    // The hidden type itself would answer with this same bound. Its value is in the caller's parameters.
+                    const known = try (Known{ .ts = ts, .hidden = try fold.subst(ts, x.hidden, s.args), .value = x.value }).visit(try fold.subst(ts, named, s.args));
+                    try s.pair(p.term.term(), try s.context.normalized(known, .no_args));
                 }
             }
         }

@@ -310,6 +310,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .borrow_mut => "this cannot be borrowed as `&mut`: it is not mutable",
             .dangling => "this does not live as long as the reference to it",
             .temporary => "this temporary value ends while it is still borrowed; bind it with `let` to keep it",
+            .endless => "this future holds itself, so it has no size; box the call, as in `Box::pin(f()).await`",
             .destroyed => "the destructor of what holds this could still use it, so it cannot stay borrowed",
             .thread_borrow => "a reference to a thread-local variable outlives the function that made it",
             .arithmetic_may_overflow => "this arithmetic may overflow",
