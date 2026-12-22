@@ -912,7 +912,21 @@ pub fn Constraints(comptime Q: type) type {
                     try preds.append(s.a, try evidence.existential(s, t, p.term(), 0)),
                 else => {},
             }
-            const list = try s.rows(preds.items);
+            var list = try s.rows(preds.items);
+            // The value written in an object's type comes first and hides the one of a supertrait,
+            // which is owed only where the object is made.
+            if (s.ts.tag(t) == .dynamic) {
+                var once: std.ArrayList(Row) = .empty;
+                next: for (list) |row| {
+                    const k = s.ts.get(row.pred);
+                    if (k == .is_projection) for (once.items) |old| if (old.def == row.def) {
+                        const p = s.ts.get(old.pred).is_projection;
+                        if (p.args == k.is_projection.args and p.regions == k.is_projection.regions) continue :next;
+                    };
+                    try once.append(s.a, row);
+                }
+                list = once.items;
+            }
             try s.sources.put(s.a, t, list);
             return list;
         }
@@ -1152,8 +1166,8 @@ pub fn Constraints(comptime Q: type) type {
                     .is_trait => |v| {
                         if (s.q.langOf(v.trait)) |item| if (item == .sized or item == .meta_sized or item == .pointee_sized) continue;
                         const inner = try s.erase(try fold.subst(s.ts, v.args, args));
-                        // The solver proved it already, and it has no lifetime to depend on.
-                        if (try s.quiet(inner)) continue;
+                        // The solver proved it, and it names nothing that a lifetime could change.
+                        if (v.regions == 0 and !s.ts.flags(inner).has_param and try s.quiet(inner)) continue;
                         if (!(try s.q.trait(v.trait)).flags.auto) return false;
                         if (!try s.structural(v.trait, s.ts.items(inner)[0].term(), depth)) return false;
                     },

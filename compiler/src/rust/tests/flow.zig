@@ -973,6 +973,28 @@ test "rust.flow a default method knows that Self has the trait" {
 }
 
 // Every row was run through rustc.
+test "rust.flow the value written in the type of an object hides the one of a supertrait" {
+    const n = " trait It{type I; fn nx(&mut self)->Self::I;} trait M<'a>:It<I=&'a mut u8>{} struct E<'a>(&'a u8); impl<'a> It for E<'a>{type I=&'a mut u8; fn nx(&mut self)->Self::I{loop{}}} impl<'a> M<'a> for E<'a>{}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(s:&mut (dyn M<'a,I=&'a mut u8>+'a))->&'a mut u8 {s.nx()}" ++ n, 0 },
+        .{ "fn f<'a>(s:&mut (dyn M<'a>+'a))->&'a mut u8 {s.nx()}" ++ n, 0 },
+        .{ "fn f<'a,'b>(s:&mut (dyn M<'a,I=&'b mut u8>+'a))->&'b mut u8 {s.nx()}" ++ n, 0 },
+        .{ "fn f<'a,'b>(s:&mut (dyn M<'a,I=&'b mut u8>+'a))->&'a mut u8 {s.nx()}" ++ n, 1 },
+        .{ "fn f<'a,'b>(s:&'b mut E<'a>)->&'b mut (dyn M<'a,I=&'a mut u8>+'b) {s}" ++ n, 0 },
+        .{ "fn f<'a,'b>(s:&'b mut E<'a>)->&'b mut (dyn M<'a,I=&'b mut u8>+'b) {s}" ++ n, 1 },
+    });
+}
+
+// Every row was run through rustc.
+test "rust.flow an auto trait can rest on a bound that names no lifetime" {
+    const n = " auto trait Au{} trait Al{} struct G; impl Al for G{} impl<'a> Al for &'a u8{} struct Bx<T,A>(T,A); impl<T:Au,A:Al+Au> Au for Bx<T,A>{} fn need<'a,T:Au>(t:T,o:&'a u8)->&'a u8{o}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(b:Bx<&'a u8,G>,o:&'a u8)->&'a u8 {need(b,o)}" ++ n, 0 },
+        .{ "fn f<'a,'b>(b:Bx<&'a u8,G>,o:&'b u8)->&'a u8 {need(b,o)}" ++ n, 1 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow a signature proves what the arguments of its projections need" {
     const n = " fn need<'a,T:'a>(){} trait Id{type O;} impl<T> Id for T{type O=u8;} trait As<A>{type O;}";
     try sources(false, [_]struct { []const u8, u16 }{
@@ -1153,7 +1175,6 @@ test "rust.flow the body around a closure checks the lifetimes that its signatur
 test "rust.flow an object names one type for a member however many bounds name it" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a,T>(s:&mut (dyn J<'a,T,Item=&'a mut T>+'a))->&'a mut T{s.next()} trait I{type Item;fn next(&mut self)->Self::Item;} trait J<'a,T:'a>:I<Item=&'a mut T>{}", 0 },
-        .{ "fn f<'a>(s:B<&'a i32,G>){r(s)} auto trait Send{} fn r<X:Send>(x:X){} struct G; trait Q{} impl Q for G{} struct B<T,X>(*const T,X); impl<T,X:Q> Send for B<T,X>{}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f<'a,'b,T>(s:&mut (dyn J<'a,T,Item=&'a mut T>+'a))->&'b mut T{s.next()} trait I{type Item;fn next(&mut self)->Self::Item;} trait J<'a,T:'a>:I<Item=&'a mut T>{}", 521 },
