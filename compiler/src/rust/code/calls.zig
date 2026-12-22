@@ -466,7 +466,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     const result = types[fixed];
     if (result.sort != .ty or result.term() != dest.t) return error.CallResultType;
     var plan = try Plan.init(c.ts, dest.t, is_c, opts);
-    if (plan.result == 2 and call.dest.path.len != 0) return error.GapNestedPair;
+    if (plan.result == 2 and call.dest.path.len != 0 and !lower.wide(dest.t) and !slices.fat(c.ts, dest.t)) return error.GapNestedPair;
     for (operands, 0..) |op, i| {
         const actual = try c.operandType(op);
         if (i < fixed) {
@@ -500,7 +500,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         const item = if (i < fixed) types[i].term() else try c.operandType(op);
         if (method != null and i == 0) {
             const receiver = try slices.source(c, op);
-            try out.push(b, try c.read(receiver.id));
+            try out.push(b, (try receiver.readPair(c)).lo);
         } else if (is_c) {
             try out.cArgument(c, item, op);
         } else if (item == ty.Ty.unit) {
@@ -533,8 +533,9 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
                 continue;
             }
             const src = try slices.source(c, op);
-            try out.push(b, try c.read(src.id));
-            try out.push(b, try c.read(src.id + 1));
+            const parts = try src.readPair(c);
+            try out.push(b, parts.lo);
+            try out.push(b, parts.hi);
         } else if (lower.wide(item)) {
             const pair = try c.pair(op);
             try out.push(b, pair.lo);
@@ -554,8 +555,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     signature.variadic = sig.flags.variadic;
     const v = try b.invoke(callee, signature, out.args[0..@min(plan.count, limit)]);
     if (plan.result == 2) {
-        try c.write(dest.id, try b.load64(result_slot, 0));
-        try c.write(dest.id + 1, try b.load64(result_slot, 8));
+        try dest.writePair(c, .{ .lo = try b.load64(result_slot, 0), .hi = try b.load64(result_slot, 8) });
     } else if (plan.result == 1 and !plan.indirect) {
         const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and !places.pointer(c.ts, dest.t)) try (try Integer.of(c.ts, dest.t)).narrow(b, v) else v;
         try dest.put(c, bits);

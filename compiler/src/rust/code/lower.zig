@@ -230,9 +230,7 @@ pub const Context = struct {
         switch (op) {
             .copy, .move => |p| {
                 const src = try c.slot(p);
-                if (src.derefs != 0) return error.GapNestedPair;
-                const slot_id = src.id;
-                return .{ .lo = try c.read(slot_id), .hi = try c.read(slot_id + 1) };
+                return src.readPair(c);
             },
             .constant => |k| {
                 const n = try constants.bits(c.ts, c.pool, k);
@@ -281,10 +279,7 @@ pub const Context = struct {
             return error.GapUnitValue;
         }
         if (wide(dest.t)) {
-            if (dest.derefs != 0) return error.GapNestedPair;
-            const pair_value = try limbs.value(c, r, dest.t == ty.Ty.prim(.i128));
-            try c.write(dest.id, pair_value.lo);
-            return c.write(dest.id + 1, pair_value.hi);
+            return dest.writePair(c, try limbs.value(c, r, dest.t == ty.Ty.prim(.i128)));
         }
         if (slices.fat(c.ts, dest.t)) return slices.assign(c, dest, r);
         if (places.pointer(c.ts, dest.t)) return places.assign(c, dest, r);
