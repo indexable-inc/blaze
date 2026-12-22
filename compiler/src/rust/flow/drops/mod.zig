@@ -40,9 +40,9 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
     var out = b.*;
     out.phase = if (suspended) .checked else .lowered;
     out.annotations = &.{};
-    if (!drops and !rewrite) return out;
-
     var s = Pass(@TypeOf(q)){ .a = a, .ts = ts, .solver = if (@TypeOf(q) == @TypeOf(null)) {} else .{ .q = q }, .b = b, .facts = facts };
+    if (!drops and !rewrite) return s.audited(out);
+
     try s.blocks.resize(a, b.blocks.len);
     try s.stmts.ensureTotalCapacity(a, b.statements.len);
     try s.origins.ensureTotalCapacity(a, b.statements.len);
@@ -65,7 +65,7 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
     out.statements = s.stmts.items;
     out.statement_origins = s.origins.items;
     out.blocks = s.blocks.items;
-    return out;
+    return s.audited(out);
 }
 
 const Node = struct {
@@ -142,6 +142,18 @@ fn Pass(comptime Q: type) type {
         const S = @This();
         const Solver = types.solve.Solver(Q);
 
+        /// Tests check every body here, also one that ends nothing.
+        fn audited(s: *S, out: g.Body) !g.Body {
+            if (!@import("builtin").is_test) return out;
+            const audit = @import("audit.zig");
+            for (s.nodes.items) |node| if (node.whole) {
+                audit.skip(.drop_with);
+                return out;
+            };
+            try audit.run(s, &out, s.b.locals.len);
+            return out;
+        }
+
         // The nodes.
 
         fn collect(s: *S) !void {
@@ -216,10 +228,14 @@ fn Pass(comptime Q: type) type {
             return .{ .node = id };
         }
 
-        fn droppable(s: *const S, t: ty.Ty) bool {
+        pub fn droppable(s: *const S, t: ty.Ty) bool {
             if (s.facts.behavior.get(t)) |mode| return mode == .drop;
-            return switch (s.ts.tag(t)) {
-                .prim, .ref, .ptr, .fn_ptr, .fn_def => false,
+            return switch (s.ts.get(t)) {
+                .prim, .arbitrary_int, .ref, .ptr, .fn_ptr, .fn_def => false,
+                .tuple => |tuple| for (s.ts.items(tuple.elems)) |elem| {
+                    if (s.droppable(elem.term())) break true;
+                } else false,
+                .array => |array| s.droppable(array.elem),
                 // The glue of the whole type decides, and it names what it cannot.
                 else => true,
             };
@@ -725,7 +741,7 @@ fn Pass(comptime Q: type) type {
             return s.leaf(.{ .local = base.local, .path = .{ .start = at, .len = base.path.len + 1 } }, null, false, exit, earlier);
         }
 
-        fn fields(s: *S, t: ty.Ty, variant: u32) anyerror![]const ty.Arg {
+        pub fn fields(s: *S, t: ty.Ty, variant: u32) anyerror![]const ty.Arg {
             if (s.facts.variants.get(.{ .t = t, .index = variant })) |v| return s.ts.items(v.elems);
             if (s.facts.parts(s.ts, t)) |list| return s.ts.items(list);
             const slot = try s.fields_of.getOrPut(s.a, .{ .t = t, .variant = variant });
@@ -852,7 +868,25 @@ test "rust.flow a value moved or replaced in part drops the rest once" {
         .{ "fn go(l:*mut i32,c:bool){let mut p=D(l,1); if c {set(&mut p,D(l,2));} unsafe{*l=*l*10+6;}} fn set<T>(p:&mut T,v:T){*p=v;}", 61, 162 },
         .{ "struct P{a:D,b:D} fn go(l:*mut i32,c:bool){let p=(P{a:D(l,1),b:D(l,2)},D(l,3)); if c {drop(p.0.b);} else {drop(p.1);} unsafe{*l=*l*10+6;}}", 3612, 2613 },
         .{ "fn go(l:*mut i32,c:bool){let p=[D(l,1),D(l,2),D(l,3)]; if c {let [_,b,_]=p; unsafe{*l=*l*10+5;}} unsafe{*l=*l*10+6;}}", 6123, 52613 },
+        .{ "fn look(d:&D,c:bool)->bool{unsafe{*d.0=*d.0*10+8;} c} fn go(l:*mut i32,c:bool){let o=E::Two(D(l,1),D(l,2)); match o {E::Two(a,_) if look(&a,c)=>{unsafe{*l=*l*10+5;}}, E::Two(_,b)=>drop(b), _=>{}} unsafe{*l=*l*10+6;}}", 8261, 85162 },
         .{ "union U{a:u32,b:u8} fn go(l:*mut i32,c:bool){let u=if c {U{b:3}} else {U{a:259}}; unsafe{*l=*l*10+u.b as i32;}}", 3, 3 },
+    }) |row| {
+        inline for (.{ skip, run }, .{ row[1], row[2] }) |end, expected| try @import("../../code/dispatch.zig").expectSourceIn(.rust2024, traits ++ row[0] ++ end, expected);
+    }
+}
+
+// The digit 9 is the box's own destructor: it follows what the box still owns.
+test "rust.flow a box ends what it still owns and then itself" {
+    const traits = "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} fn drop<T>(_:T){} #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} #[lang=\"manually_drop\"] struct M<T>(T); #[lang=\"owned_box\"] struct Box<T:PointeeSized>(*mut T,*mut i32); impl<T:PointeeSized> Drop for Box<T>{fn drop(&mut self){unsafe{*self.1=*self.1*10+9;}}} struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} struct P{a:D,b:D} enum O{Some(Box<L>),None} struct L(D,O); ";
+    const run = " fn f()->i32{let mut n=0; go(&mut n,true); n}";
+    const skip = " fn f()->i32{let mut n=0; go(&mut n,false); n}";
+    inline for (.{
+        .{ "fn go(l:*mut i32,c:bool){let mut m=M(D(l,1)); let b=Box(&mut m.0 as *mut D,l); if c {drop(*b);} unsafe{*l=*l*10+6;}}", 619, 169 },
+        .{ "fn go(l:*mut i32,c:bool){let mut m=M(D(l,1)); let mut b=Box(&mut m.0 as *mut D,l); if c {drop(*b); *b=D(l,3);} unsafe{*l=*l*10+6;}}", 619, 1639 },
+        .{ "fn go(l:*mut i32,c:bool){let mut m=M(D(l,1)); let mut b=Box(&mut m.0 as *mut D,l); if c {*b=D(l,3);} unsafe{*l=*l*10+6;}}", 619, 1639 },
+        .{ "fn go(l:*mut i32,c:bool){let mut m=M(P{a:D(l,1),b:D(l,2)}); let b=Box(&mut m.0 as *mut P,l); if c {drop(b.a);} else {drop((*b).b);} unsafe{*l=*l*10+6;}}", 2619, 1629 },
+        .{ "fn go(l:*mut i32,c:bool){let mut m=M(L(D(l,1),O::None)); let mut n=M(L(D(l,2),O::Some(Box(&mut m.0 as *mut L,l)))); let b=Box(&mut n.0 as *mut L,l); if c {let L(_,o)=*b; unsafe{*l=*l*10+5;}} unsafe{*l=*l*10+6;}}", 62199, 519629 },
+        .{ "fn go(l:*mut i32,c:bool){let mut m=M(7); let b=Box(&mut m.0 as *mut i32,l); unsafe{if c {*l=*b;}} unsafe{*l=*l*10+6;}}", 69, 769 },
     }) |row| {
         inline for (.{ skip, run }, .{ row[1], row[2] }) |end, expected| try @import("../../code/dispatch.zig").expectSourceIn(.rust2024, traits ++ row[0] ++ end, expected);
     }

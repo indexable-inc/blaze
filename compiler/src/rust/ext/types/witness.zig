@@ -387,10 +387,10 @@ test "rust.ext_types witness conversions keep ownership, loans and drops" {
         .{ "fn f(x:&mut S)->u8{let y:&S via W=x; x.0=3; let z:&S=y; z.0}", 506, 0 },
         .{ "fn f()->&'static S via W{let x=S(1); &x}", 515, 0 },
         // T's `drop` runs on the same paths, whichever witness the value carries.
-        .{ "fn f(x:D){}", 0, 2 },
-        .{ "fn f(x:D via V){}", 0, 2 },
-        .{ "fn f(x:D)->D{x}", 0, 2 },
-        .{ "fn f(x:D)->D via V{x}", 0, 2 },
+        .{ "fn f(x:D){}", 0, 1 },
+        .{ "fn f(x:D via V){}", 0, 1 },
+        .{ "fn f(x:D)->D{x}", 0, 0 },
+        .{ "fn f(x:D)->D via V{x}", 0, 0 },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
