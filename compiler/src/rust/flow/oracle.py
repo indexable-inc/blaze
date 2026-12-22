@@ -26,6 +26,8 @@ with tempfile.TemporaryDirectory() as root:
         source = json.loads('"' + source + '"')
         # A fixture declares its own `Copy`, named `C`.
         source = re.sub(r"impl C for (.*)\{\}", r"impl Copy for \1{} impl Clone for \1{fn clone(&self)->Self{loop{}}}", source)
+        # Its `Drop` is `D`, with the method `release`.
+        source = re.sub(r"\bD for (.*?)\{fn release\(", r"Drop for \1{fn drop(", source)
         target = Path(root) / "fixture"
         main = "" if int(code) or result is None else 'fn main(){println!("{}",f());}'
         proc = subprocess.run(["rustc", "-Ccodegen-units=1", "--edition=2024", "-Awarnings", "--crate-type",

@@ -96,34 +96,7 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
     if (try @import("check/init.zig").check(a, ts, built, plan)) |f| return .{ .fault = f };
     const settled = try @import("teardown.zig").settle(a, built, plan.reached);
     const b = &settled;
-    for (b.statements, b.statement_origins) |st, o| {
-        if (st != .assign or st.assign.place.path.len == 0) continue;
-        const p = st.assign.place;
-        var t = b.locals[@backingInt(p.local)].ty;
-        var readonly = false;
-        for (b.projection(p)) |step| switch (step) {
-            .deref => switch (ts.get(t)) {
-                .ref => |v| {
-                    readonly = readonly or v.mutability == .not;
-                    t = v.ty;
-                },
-                // A raw pointer can be written wherever it is found.
-                .ptr => |v| {
-                    readonly = v.mutability == .not;
-                    t = v.ty;
-                },
-                .adt => t = try g.stepType(ts, t, step),
-                else => return error.GapDerefWrite,
-            },
-            .field => |f| t = f.ty,
-            .index => switch (ts.get(t)) {
-                inline .array, .slice => |v| t = v.elem,
-                else => return error.GapIndexWrite,
-            },
-            .constant_index, .subslice, .downcast => return error.GapProjectedWrite,
-        };
-        if (readonly) return .{ .fault = .{ .origin = o, .code = .readonly } };
-    }
+    if (try @import("check/access.zig").check(a, ts, b)) |f| return .{ .fault = f };
     const regions = @import("check/regions.zig");
     var calls: regions.Calls = if (comptime @TypeOf(q) != @TypeOf(null)) try regions.callsFor(a, ts, q, b) else .empty;
     if (facts.formats.sources.count() != 0) for (b.blocks, 0..) |block, i| {
@@ -147,6 +120,8 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
         if (proof.fault) |f| if (proof.lifetimes == .broken or proof.loans == .stored) return .{ .fault = f };
         if (proof.loans == .stored) return error.GapCallStoresLoan;
         if (proof.lifetimes == .broken) return error.GapRegionConstraint;
+        // The older check does not know what a path says.
+        if (b.written.len != 0) return if (proof.fault) |f| .{ .fault = f } else error.GapRegionAnnotation;
         // Exact for a returned reference and for annotations.
         const found = regions.check(a, ts, q, b, calls) catch |err| {
             return .{ .fault = proof.fault orelse return err };
