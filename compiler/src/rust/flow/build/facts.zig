@@ -27,6 +27,8 @@ pub const Facts = struct {
     pin: ?ids.Def = null,
     formats: @import("format.zig").Plans = .{},
     linear: linear.Facts = .{},
+    /// By expression: the constant for each field that `..` can fill.
+    defaults: std.AutoHashMapUnmanaged(usize, []const ?g.Operand) = .empty,
     constructors: std.AutoHashMapUnmanaged(ids.Def, Constructor) = .empty,
     field_index: std.AutoHashMapUnmanaged(struct { def: ids.Def, name: ids.Symbol }, u32) = .empty,
     variants: std.AutoHashMapUnmanaged(struct { t: ty.Ty, index: u32 }, Variant) = .empty,
@@ -65,6 +67,7 @@ pub const Facts = struct {
         if (f.behavior.get(v)) |mode| return mode;
         if (depth >= 64) return null;
         const ts = solver.ts;
+        const debts = solver.table.owed.items.len;
         const mode: Behavior = switch (ts.get(v)) {
             .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
             // The bound can come through a supertrait.
@@ -164,6 +167,8 @@ pub const Facts = struct {
             },
             else => return null,
         };
+        // `impl Copy for S<'static>` copies only some of these values.
+        if (mode == .copy and solver.table.owed.items.len != debts) return null;
         try f.behavior.put(solver.table.a, v, mode);
         return mode;
     }
@@ -199,6 +204,7 @@ fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, own
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
     var facts: Facts = .{ .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null };
     var table = types.infer.Table.init(a, ts);
+    table.erased = true;
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
     const columns = [_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty };
     scan: for (columns) |col| for (col) |v| {
@@ -243,7 +249,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         _ = try facts.classify(&solver, args[1].term(), 0);
     }
     var indexed: std.AutoHashMapUnmanaged(ids.Def, void) = .empty;
-    for (h.exprs, t.expr_ty, t.resolution) |node, value, res| {
+    for (h.exprs, t.expr_ty, t.resolution, 0..) |node, value, res, i| {
         if (res != .item) continue;
         if (node == .index or (node == .unary and node.unary.op == .deref)) {
             const slot = try facts.projected.getOrPut(a, res.item.def);
@@ -260,6 +266,15 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         const owner = if (node == .struct_) blk: {
             const k = ts.get(value);
             if (k != .adt) return error.GapRecordType;
+            if (node.struct_.base == .rest) {
+                const fields = (try q.adt(k.adt.def)).variants[0].fields;
+                const row = try a.alloc(?g.Operand, fields.len);
+                for (fields, row) |field, *op| op.* = if (try @import("../../ext/safe/expected.zig").default(q, field)) |d| .{ .constant = .{
+                    .ty = try types.fold.erase(ts, try types.fold.subst(ts, try q.typeOf(field), k.adt.args)),
+                    .value = .{ .item = .{ .def = d, .args = k.adt.args } },
+                } } else null;
+                try facts.defaults.put(a, i, row);
+            }
             break :blk k.adt.def;
         } else blk: {
             if (q.kind(res.item.def) != .constructor) continue;
@@ -269,8 +284,8 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         if ((try indexed.getOrPut(a, owner)).found_existing) continue;
         const info = try q.adt(owner);
         if (info.kind == .union_) return error.GapUnionConstruction;
-        for (info.variants, 0..) |v, i| {
-            const entry: Constructor = .{ .index = @intCast(i), .count = v.fields.len, .owner = owner };
+        for (info.variants, 0..) |v, n| {
+            const entry: Constructor = .{ .index = @intCast(n), .count = v.fields.len, .owner = owner };
             try facts.constructors.put(a, v.def, entry);
             if (v.constructor) |ctor| try facts.constructors.put(a, ctor, entry);
             if (v.shape == .record) for (v.fields, 0..) |field, j| {
@@ -409,18 +424,22 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
             break :blk try operands(s, node.call.args, null);
         },
         .struct_ => |x| blk: {
-            if (x.base != .none) return error.GapRecordUpdate;
+            if (x.base == .value) return error.GapRecordUpdate;
             const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
-            _ = try std.math.add(u32, at, x.fields.len);
-            _ = try s.operands.addManyAsSlice(s.a, x.fields.len);
+            const count: u32 = if (x.base == .rest) @intCast(ctor.count) else x.fields.len;
+            _ = try std.math.add(u32, at, count);
+            const slots = try s.operands.addManyAsSlice(s.a, count);
+            if (x.base == .rest) for (s.facts.defaults.get(i) orelse return error.MissingDefaultFields, slots) |op, *slot| {
+                if (op) |v| slot.* = v;
+            };
             // Evaluate in source order, but lay out operands in declaration order.
             for (s.h.list(x.fields)) |field| {
                 const j = s.facts.field_index.get(.{ .def = item, .name = field.name }) orelse return error.GapRecordField;
-                if (j >= x.fields.len) return error.InvalidRecordField;
+                if (j >= count) return error.InvalidRecordField;
                 const value = try s.operand(field.value);
                 s.operands.items[at + j] = value;
             }
-            break :blk .{ .start = at, .len = x.fields.len };
+            break :blk .{ .start = at, .len = count };
         },
         else => return false,
     };

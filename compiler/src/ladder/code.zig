@@ -13,7 +13,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const Io = std.Io;
 const Def = @import("../rust/ids.zig").Def;
-const programs = @import("../rust/mono/programs.zig").all;
+const programs = @import("../rust/mono/programs.zig");
 const supported = host.cpu.arch == .aarch64 and host.os.tag == .macos;
 const flag = "--mono-fixture-worker";
 
@@ -126,7 +126,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
         }
         var failed: usize = 0;
         const lib = try library.Library.load(a, io);
-        for (programs) |p| {
+        for (programs.all) |p| {
             const source = (try library.text(a, p.name)).?;
             const start = now();
             var product: mono.Product = .{};
@@ -145,6 +145,27 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
                 continue;
             };
             try w.print("run: {s} JIT and executable match rustc\n", .{p.name});
+        }
+        for (programs.packaged) |p| {
+            const start = now();
+            var product: mono.Product = .{};
+            const source = try std.mem.concat(a, u8, &.{ programs.head, programs.put, p.body, "\n" });
+            const unit = lib.compileWith(a, io, p, source, pool, &product) catch |err| {
+                failed += 1;
+                try w.print("run: {s} FAILED {s} at {f}\n", .{ p.package, product.fault orelse @errorName(err), At{ .lib = &lib, .def = product.at } });
+                continue;
+            };
+            var image = try arm.compileModule(a, &product.module, .native);
+            defer image.deinit(a);
+            stats.add(product, start);
+            const bin = try std.process.executableDirPathAlloc(io, a);
+            const guard = try Io.Dir.cwd().realPathFileAlloc(io, bin, a);
+            mono.native.compareConfined(a, io, try std.fs.path.join(a, &.{ guard, "blaze-host-worker" }), p.extern_name, unit, source, &image, product.entry) catch |err| {
+                failed += 1;
+                try w.print("run: {s} FAILED {t}\n", .{ p.package, err });
+                continue;
+            };
+            try w.print("run: {s} confined executable matches rustc\n", .{p.package});
         }
         try stats.print(w);
         return @intFromBool(failed != 0);
@@ -172,8 +193,10 @@ pub const Counts = struct {
     ns: u64 = 0,
     stats: Stats = .{},
     faults: std.StringArrayHashMapUnmanaged(usize) = .empty,
+    failed: std.EnumArray(mono.Step, usize) = .initFill(0),
     pub fn add(c: *Counts, o: Counts) void {
         c.total += o.total;
+        for (&c.failed.values, o.failed.values) |*n, more| n.* += more;
         c.stats.bytes += o.stats.bytes;
         c.stats.chain = @max(c.stats.chain, o.stats.chain);
         c.stats.count += o.stats.count;
@@ -182,6 +205,8 @@ pub const Counts = struct {
     pub fn print(c: Counts, passed: usize, total: usize, w: *Io.Writer) !void {
         try w.print("code: {d}/{d} crates, {d} demands, ", .{ passed, total, c.total });
         try c.stats.print(w);
+        const f = c.failed;
+        try w.print("{d} failed here, {d} blocked (items {d}, bodies {d}, flow {d})\n", .{ f.get(.code), f.get(.items) + f.get(.bodies) + f.get(.flow), f.get(.items), f.get(.bodies), f.get(.flow) });
     }
 };
 
@@ -189,7 +214,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
     for (targets, 0..) |target, i| {
         const r = target orelse continue;
         if (!db.indexed or db.index.unplaced.items.len != 0) {
-            try r.code.faults.put(keep, "incomplete impl index", 1);
+            try r.code.faults.put(keep, "blocked by items: incomplete impl index", 1);
             if (!db.indexed) continue;
         }
         const root = db.crates[i];
@@ -203,25 +228,29 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         try mono.fromDatabase(a, db, root, workers, &out, .{ .backing = scratch, .coverage = &coverage });
         r.code.stats = .{ .count = coverage.done, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };
         r.code.total = coverage.done;
-        for (coverage.failures.keys(), coverage.failures.values()) |reason, f| {
-            const key = try keep.dupe(u8, reason);
-            try r.code.faults.put(keep, key, f.count);
-            r.code.total += f.count;
-            if (standalone) {
-                try r.count(keep, key);
-                r.counts.getPtr(key).?.* += f.count - 1;
-                const home = db.crates[f.example.crate];
-                const row = home.row(f.example);
-                const p = row.place;
-                const src = home.sources()[@backingInt(p.buffer)];
-                const token = @backingInt(src.tree.token(p.node));
-                const file = if (src.from == .file) src.from.file else home.options.file;
-                try r.code.examples.append(keep, try std.fmt.allocPrint(keep, "{s}: {s} {s} token {d}", .{ reason, file, home.text(row.name), token }));
+        for (std.meta.tags(mono.Step)) |step| {
+            const found = coverage.failures.get(step);
+            for (found.keys(), found.values()) |reason, f| {
+                const key = if (step == .code) try keep.dupe(u8, reason) else try std.fmt.allocPrint(keep, "blocked by {s}: {s}", .{ @tagName(step), reason });
+                try r.code.faults.put(keep, key, f.count);
+                r.code.total += f.count;
+                r.code.failed.getPtr(step).* += f.count;
+                if (standalone) {
+                    try r.count(keep, key);
+                    r.counts.getPtr(key).?.* += f.count - 1;
+                    const home = db.crates[f.example.crate];
+                    const row = home.row(f.example);
+                    const p = row.place;
+                    const src = home.sources()[@backingInt(p.buffer)];
+                    const token = @backingInt(src.tree.token(p.node));
+                    const file = if (src.from == .file) src.from.file else home.options.file;
+                    try r.code.examples.append(keep, try std.fmt.allocPrint(keep, "{s}: {s} {s} token {d}", .{ key, file, home.text(row.name), token }));
+                }
             }
         }
-        if (r.name_faults != 0 or r.resolved != r.total) {
-            try r.code.faults.put(keep, "incomplete inputs", 1);
-            if (standalone) try r.count(keep, "incomplete inputs");
-        }
+        // `counts` starts with what the names rung reported, so a standalone run already lists these.
+        for (r.counts.keys()[0..r.name_faults], r.counts.values()[0..r.name_faults]) |reason, n|
+            try r.code.faults.put(keep, try std.fmt.allocPrint(keep, "blocked by names: {s}", .{reason}), n);
+        if (r.name_faults == 0 and r.resolved != r.total) return error.UnreportedPath;
     }
 }

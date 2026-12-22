@@ -80,11 +80,13 @@ pub fn single(p: *P) E!t.Index {
         .colon_colon, .l_paren, .l_brace, .bang, .dot_dot, .dot_dot_eq, .dot_dot_dot => {},
         else => return binding(p),
     };
-    const path = try paths.path(p, .expr);
+    const omitted = p.tag() == .dot;
+    const path = if (omitted) try paths.omitted(p) else try paths.path(p, .expr);
     return switch (p.tag()) {
         .l_paren => sequence(p, at, path),
         .l_brace => record(p, at, path),
         .bang => blk: {
+            if (omitted) return p.fail("a macro needs its full path");
             _ = p.bump();
             const open = p.at();
             break :blk p.add(at, .{ .pat_macro = .{ .path = path, .open = open, .args = try p.group() } });
@@ -134,6 +136,10 @@ fn range(p: *P, at: t.Token, start: t.Index) E!t.Index {
 fn endpoint(p: *P) E!t.Index {
     if (p.literal() or p.tag() == .minus or p.tag() == .kw_const) return literal(p);
     switch (p.tag()) {
+        .dot => {
+            const at = p.at();
+            return p.add(at, .{ .pat_path = .{ .path = try paths.omitted(p) } });
+        },
         .colon_colon, .lt, .shl, .kw_self, .kw_Self, .kw_super, .kw_crate => {},
         else => if (!p.ident()) return .none,
     }

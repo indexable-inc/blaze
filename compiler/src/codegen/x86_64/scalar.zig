@@ -7,28 +7,27 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const Loc = common.Loc;
 const Slot = union(enum) { loc: Loc, xmm: u8 };
 const Cursor = struct {
-    regs: []const u5,
-    win: bool,
+    row: *const ssa.convention.Convention,
     stack: u32,
     gp: usize = 0,
     fp: u8 = 0,
 
     fn next(self: *Cursor, ty: ssa.IrType) Slot {
-        if (self.win) {
+        if (self.row.positional) {
             const index = self.gp;
             self.gp += 1;
-            if (index < self.regs.len) {
+            if (index < self.row.gp.len) {
                 if (ty.isFloat()) return .{ .xmm = @intCast(index) };
-                return .{ .loc = .{ .tag = .reg, .val = self.regs[index] } };
+                return .{ .loc = .{ .tag = .reg, .val = self.row.gp[index] } };
             }
         } else if (ty.isFloat()) {
-            if (self.fp < 8) {
+            if (self.fp < self.row.fp.len) {
                 defer self.fp += 1;
                 return .{ .xmm = self.fp };
             }
-        } else if (self.gp < self.regs.len) {
+        } else if (self.gp < self.row.gp.len) {
             defer self.gp += 1;
-            return .{ .loc = .{ .tag = .reg, .val = self.regs[self.gp] } };
+            return .{ .loc = .{ .tag = .reg, .val = self.row.gp[self.gp] } };
         }
         defer self.stack += 8;
         return .{ .loc = .{ .tag = .spill, .val = self.stack } };
@@ -49,10 +48,10 @@ pub fn toXmm(c: anytype, index: u8, ty: ssa.IrType) !void {
     try c.b.appendSlice(c.a, &.{ 0x0f, 0x6e, 0xc0 | index << 3 });
 }
 
-pub fn parameters(c: anytype, regs: []const u5, shadow: u32) !void {
+pub fn parameters(c: anytype, row: *const ssa.convention.Convention) !void {
     if (c.f.param_count > ssa.MAX_PARAMS) return error.TooManyCallArgs;
     var slots: [ssa.MAX_PARAMS]Slot = undefined;
-    var cursor = Cursor{ .regs = regs, .win = shadow != 0, .stack = @as(u32, @intCast(c.frame)) + 16 + shadow };
+    var cursor = Cursor{ .row = row, .stack = @as(u32, @intCast(c.frame)) + 16 + row.shadow };
     for (c.f.param_types[0..c.f.param_count], 0..) |ty, i| {
         if (ty.isVector() or (c.strict and (ty.isFloat() or ty == .u16))) return error.UnsupportedOp;
         slots[i] = cursor.next(ty);
@@ -86,9 +85,9 @@ pub fn parameters(c: anytype, regs: []const u5, shadow: u32) !void {
     };
 }
 
-pub fn arguments(c: anytype, args: []const u32, regs: []const u5, shadow: u32, syscall: bool, variadic: bool) !void {
-    if (syscall and args.len > regs.len) return error.TooManyCallArgs;
-    var cursor = Cursor{ .regs = regs, .win = !syscall and shadow != 0, .stack = shadow };
+pub fn arguments(c: anytype, args: []const u32, row: *const ssa.convention.Convention, syscall: bool, variadic: bool) !void {
+    if (syscall and args.len > row.gp.len) return error.TooManyCallArgs;
+    var cursor = Cursor{ .row = row, .stack = row.shadow };
     var moves: [6]common.Move = undefined;
     var count: usize = 0;
     for (args, 0..) |v, j| {
@@ -106,15 +105,15 @@ pub fn arguments(c: anytype, args: []const u32, regs: []const u5, shadow: u32, s
             .xmm => |index| {
                 try c.read(v, .rax);
                 try toXmm(c, index, ty);
-                if (variadic and cursor.win) {
-                    moves[count] = .{ .dst = .{ .tag = .reg, .val = regs[index] }, .src = c.loc[v] };
+                if (variadic and row.variadic == .mirrored) {
+                    moves[count] = .{ .dst = .{ .tag = .reg, .val = row.gp[index] }, .src = c.loc[v] };
                     count += 1;
                 }
             },
         }
     }
     try c.parallel(moves[0..count]);
-    if (variadic and !cursor.win) try enc.movImm32(c.b, c.a, .rax, cursor.fp);
+    if (variadic and row.variadic == .vector_count) try enc.movImm32(c.b, c.a, .rax, cursor.fp);
 }
 
 pub fn narrow(c: anytype) !void {

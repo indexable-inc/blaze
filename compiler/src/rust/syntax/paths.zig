@@ -25,6 +25,18 @@ fn segmentName(p: *P) E!t.Token {
     };
 }
 
+/// `.name`, or the `.` of `.{ .. }`: the type is the one expected at that place.
+pub fn omitted(p: *P) E!t.Index {
+    const at = try p.expect(.dot);
+    const mark = p.mark();
+    if (p.tag() != .l_brace) {
+        const name = p.at();
+        _ = try p.name();
+        try p.push(try p.add(name, .{ .segment = .{ .args = .none } }));
+    }
+    return p.add(at, .{ .path = .{ .global = .expected, .qself = .none, .trait_len = 0, .segments = try p.finish(mark) } });
+}
+
 pub fn path(p: *P, mode: Mode) E!t.Index {
     const at = p.at();
     const mark = p.mark();

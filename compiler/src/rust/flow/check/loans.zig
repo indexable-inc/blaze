@@ -800,6 +800,7 @@ pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g
         .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = args, .coroutine = coroutine, .paid = paid, .table = .init(a, ts) },
         .blocks = blocks,
     };
+    s.c.table.erased = true;
     // Without a region nothing can fail.
     if (paid == null) for (b.locals) |l| {
         if (!try s.c.quiet(l.ty)) break;

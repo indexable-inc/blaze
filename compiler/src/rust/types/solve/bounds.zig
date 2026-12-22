@@ -69,7 +69,7 @@ const Index = struct {
         const stable = !source.isLocal();
         while (i < set.count()) : (i += 1) {
             if (i == 1024) return error.BoundOverflow;
-            const p = set.keys()[i];
+            const p = try s.asCompared(set.keys()[i]);
             const k = s.ts.get(p);
             const def = key(k) orelse continue;
             const head = try idx.heads.getOrPut(a, def);

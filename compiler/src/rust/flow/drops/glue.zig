@@ -13,6 +13,7 @@ pub fn expand(a: A, ts: ty.Types, q: anytype, cache: *types.solve.Cache, b: *con
     for (b.blocks) |block| {
         if (block.terminator != .drop) continue;
         var table = types.infer.Table.init(a, ts);
+        table.erased = true;
         var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
         return apply(a, ts, &solver, b);
     }

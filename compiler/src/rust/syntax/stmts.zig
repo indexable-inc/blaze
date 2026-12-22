@@ -7,24 +7,31 @@ const expr = @import("expr.zig");
 const types = @import("types.zig");
 const patterns = @import("patterns.zig");
 const I = t.Index;
+const Hazards = @import("../ext/safe/hazard.zig").Set;
 
 pub fn block(p: *P, kind: t.BlockKind, label: t.OptToken) E!I {
     const at = try p.expect(.l_brace);
-    return contents(p, at, kind, label, true);
+    return contents(p, at, kind, label, true, .{});
+}
+
+/// The rest of an `unsafe` block after its hazards.
+pub fn granted(p: *P, grant: Hazards) E!I {
+    const at = try p.expect(.l_brace);
+    return contents(p, at, .unsafe_, .none, true, grant);
 }
 
 pub fn stmts(p: *P) E!I {
-    return contents(p, p.at(), .plain, .none, false);
+    return contents(p, p.at(), .plain, .none, false, .{});
 }
 
-fn contents(p: *P, at: t.Token, kind: t.BlockKind, label: t.OptToken, braces: bool) E!I {
+fn contents(p: *P, at: t.Token, kind: t.BlockKind, label: t.OptToken, braces: bool, grant: Hazards) E!I {
     try p.enter();
     defer p.leave();
     const inner = try attrs(p, true);
     const m = p.mark();
     while (p.tag() != .eof and p.tag() != .r_brace) try p.push(try statement(p, false));
     if (braces) _ = try p.expect(.r_brace);
-    return p.add(at, .{ .block = .{ .kind = kind, .label = label, .attrs = inner, .stmts = try p.finish(m) } });
+    return p.add(at, .{ .block = .{ .kind = kind, .label = label, .grant = grant, .attrs = inner, .stmts = try p.finish(m) } });
 }
 
 pub fn stmt(p: *P) E!I {

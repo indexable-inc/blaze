@@ -68,6 +68,8 @@ pub const Path = struct {
         /// `<T as Trait<..>>::..`
         qualified: struct { self: TyNode, trait: Def },
         lang: LangItem,
+        /// `.Name`: the type is the one expected at that place.
+        expected,
     },
     /// Arguments per segment of the resolved part that takes any, and of `rest`.
     args: []const Args,
@@ -109,7 +111,7 @@ pub const Node = union(enum) {
     let_: struct { pat: Pat, value: Expr },
     match: struct { value: Expr, arms: Range(Arm), source: MatchSource },
     loop: struct { body: Expr, source: LoopSource },
-    block: struct { stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, labelled: bool },
+    block: struct { stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../ext/safe/hazard.zig").Set = .all, labelled: bool },
     /// `const { .. }`; a body of its own.
     const_block: Def,
     break_: struct { label: Label, value: Opt(Expr) },

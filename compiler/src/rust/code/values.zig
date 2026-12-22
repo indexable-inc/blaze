@@ -34,8 +34,8 @@ pub fn classify(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !Class {
         },
         .adt => {
             const rec = try records.lookup(table, t);
-            if (rec.enumeration) |e| return if (e.words() == 2) .pair else .word;
             if (rec.emptyRecord()) return .none;
+            if (rec.enumeration) |e| return if (e.memory) .memory else if (e.words() == 2) .pair else .word;
             if (!rec.scalars(ts)) return .memory;
             return if (rec.fields.len == 1) .word else .pair;
         },
@@ -161,14 +161,13 @@ pub fn store(c: *C, t: ty.Ty, at: V, offset: u64, value: Value) !void {
     }
 }
 
-/// Fill a memory record or tuple. Every operand is read before the first store,
+/// Fill the fields of a memory record, tuple or enum variant. Every operand is read before the first store,
 /// and an operand that may overlap the destination is copied out first.
-pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand) !void {
-    const rec = try records.lookup(c.records, dest.t);
-    if (ops.len != rec.fields.len) return error.InvalidRecord;
+pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand, fields: []const ty.Ty, offsets: []const u64) !void {
+    if (ops.len != fields.len or offsets.len != fields.len) return error.InvalidRecord;
     const held = try c.b.allocator.alloc(Value, ops.len);
     defer c.b.allocator.free(held);
-    for (ops, rec.fields, held) |op, t, *v| {
+    for (ops, fields, held) |op, t, *v| {
         if (try c.operandType(op) != t) return error.InvalidField;
         v.* = try read(c, op);
         if (v.* != .memory) continue;
@@ -183,7 +182,7 @@ pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand) !void {
         v.* = .{ .memory = temp };
     }
     const base = try dest.address(c);
-    for (held, rec.fields, rec.info.offsets) |v, t, off| try store(c, t, base, off, v);
+    for (held, fields, offsets) |v, t, off| try store(c, t, base, off, v);
 }
 
 pub fn reserve(c: *C, info: @import("../layout/mod.zig").Layout) !V {
@@ -198,6 +197,8 @@ test "rust.code aggregates of every layout" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} ";
+    const shape = "enum Shape{Dot,Rect(i32,i32,bool),Ball{r:u64}} ";
+    const area_fn = "fn area(s:&Shape)->i32{match s{Shape::Dot=>1,Shape::Rect(w,h,b)=>if *b {*w * *h} else {0},Shape::Ball{r}=>*r as i32}} ";
     var failed: usize = 0;
     const three = "struct P { a:u32, b:u32, c:i32 } ";
     const mixed = "struct M { a:u8, b:u64, c:u16, d:i32 } ";
@@ -231,6 +232,19 @@ test "rust.code aggregates of every layout" {
         "enum E{A,B(i32),C} struct H{n:u8,m:u64,e:E} fn get(h:&H)->i32{match h.e{E::A=>1,E::B(_)=>2,E::C=>37}} fn f()->i32{let mut h=H{n:1,m:2,e:E::B(3)}; h.e=E::C; get(&h)}",
         "enum E{A,B(bool)} struct H{n:u8,m:u64,e:E} fn get(h:H)->i32{match h.e{E::A=>1,E::B(b)=>if b {37} else {2}}} fn f()->i32{get(H{n:1,m:2,e:E::B(true)})}",
         "enum O{N,S(fn()->i32)} fn x()->i32{30} fn get(o:O)->i32{match o{O::N=>7,O::S(p)=>p()}} fn f()->i32{get(O::S(x))+get(O::N)}",
+        shape ++ area_fn ++ "fn f()->i32{area(&Shape::Rect(5,7,true))+area(&Shape::Dot)+area(&Shape::Ball{r:1})}",
+        shape ++ area_fn ++ "fn pass(s:Shape)->Shape{s} fn f()->i32{area(&pass(Shape::Rect(5,7,true)))+area(&pass(Shape::Ball{r:2}))}",
+        shape ++ area_fn ++ "fn grow(s:&mut Shape){match s{Shape::Dot=>{*s=Shape::Ball{r:9};},Shape::Rect(w,_,_)=>{*w=6;},Shape::Ball{r}=>{*r=4;}}} fn f()->i32{let mut a=Shape::Rect(5,5,true); grow(&mut a); let mut b=Shape::Ball{r:1}; grow(&mut b); let mut d=Shape::Dot; grow(&mut d); area(&a)+area(&b)+area(&d)-6}",
+        shape ++ "const " ++ area_fn ++ "const K:i32=area(&Shape::Rect(5,7,true))+area(&Shape::Dot)+area(&Shape::Ball{r:1}); fn f()->i32{K}",
+        "enum R{Good(i32),Bad(i32)} fn go(n:i32)->R{if n>0 {R::Good(n)} else {R::Bad(n)}} fn get(r:R)->i32{match r{R::Good(n)=>n,R::Bad(n)=>n-1}} fn f()->i32{get(go(38))+get(go(0))}",
+        "enum Maybe<T>{No,Yes(T)} struct P{a:u32,b:u64,c:i32} fn get(m:Maybe<P>)->i32{match m{Maybe::No=>7,Maybe::Yes(p)=>p.c}} fn f()->i32{get(Maybe::Yes(P{a:1,b:2,c:30}))+get(Maybe::No)}",
+        // The tag is the bool's spare values, four bytes into the value.
+        "enum W{A(u32,bool),B,C} fn get(w:W)->i32{match w{W::A(_,b)=>if b {30} else {1},W::B=>5,W::C=>2}} fn f()->i32{get(W::A(9,true))+get(W::B)+get(W::C)}",
+        "enum In{X(i32),Y(u8)} enum Out{P(In),Q,S} fn get(o:&Out)->i32{match o{Out::P(In::X(n))=>*n,Out::P(In::Y(_))=>1,Out::Q=>2,Out::S=>3}} fn f()->i32{get(&Out::P(In::X(31)))+get(&Out::P(In::Y(8)))+get(&Out::Q)+get(&Out::S)}",
+        "struct P{a:u32,b:u64,c:i32} enum E{A(*const P,u8),B} fn get(e:&E)->i32{match e{E::A(p,_)=>unsafe{(**p).c},E::B=>1}} fn f()->i32{let p=P{a:1,b:2,c:36}; get(&E::A(&p,3))+get(&E::B)}",
+        "enum Never{} enum R{Good(i32),Bad(Never)} fn get(r:R)->i32{match r{R::Good(n)=>n,R::Bad(_)=>1}} fn f()->i32{get(R::Good(37))}",
+        "enum U{A(()),B} fn get(u:U)->i32{match u{U::A(_)=>30,U::B=>7}} fn f()->i32{get(U::A(()))+get(U::B)}",
+        "enum L{A([i32;3],u8),B(i64)} fn get(l:&L,i:usize)->i32{match l{L::A(a,_)=>a[i],L::B(_)=>0}} fn f()->i32{get(&L::A([1,37,3],2),1)+get(&L::B(5),0)}",
         "enum One{A} fn get(o:&One)->i32{match o{One::A=>37}} fn f()->i32{get(&One::A)}",
         "fn pick(t:&mut (u8,i32))->&mut i32{&mut t.1} fn f()->i32{let mut t=(1u8,3); *pick(&mut t)=37; t.1}",
         "fn put(n:&mut i32){*n=37;} fn f()->i32{let mut t=(1u8,3); put(&mut t.1); t.1}",

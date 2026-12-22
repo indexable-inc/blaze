@@ -47,17 +47,21 @@ and graph validation. It excludes parsing and type checking.
 ## Limits
 
 The move analysis tracks locals and field paths. The borrow check has two
-steps. `check/loans.zig` gives each local the set of loans it could hold and
-accepts a body when no access overlaps a live loan. A call relates its
-arguments and result through the lifetimes and type parameters of the declared
-signature (`check/tokens.zig`). Otherwise `check/borrow.zig` decides with exact
-origins. If it finds no fault but a callee could store or keep a loan, the
-answer is `GapCallStoresLoan`.
+steps. `check/constrain.zig` gives every lifetime position of the body a node
+and derives all "a outlives b" edges: from each call, impl header, impl
+condition, projection, cast, aggregate, assignment and the signature itself.
+`check/loans.zig` solves them once, for loans and for lifetimes. It accepts a
+body when no access overlaps a live loan and no declared lifetime must outlive
+one that it is not promised to. The bounds that type checking owes
+(`typed.outlives`) are paid when their constraints were generated; one that was
+not is `GapOutlives`.
 
-Two lifetime errors are not found yet. A nominal result that carries a
-lifetime is not compared with the signature. A trait argument fixed by an
-impl, as in `impl P<'static> for S`, does not lengthen a loan passed to it. A
-lifetime named by the caller's own bound does.
+An edge marked `guess` is stricter than the language, so a failure through it
+is `GapRegionConstraint` and not an error. Lifetimes written inside a body,
+other than on a plain reference binding, are `GapRegionAnnotation`. A hidden
+type that borrows is `GapOpaqueMemberConstraint`. When the first step does not
+accept, `check/borrow.zig` decides with exact origins. If it finds no fault but
+a callee could store or keep a loan, the answer is `GapCallStoresLoan`.
 
 In `check/borrow.zig` loan liveness runs backwards.
 When assignments give a reference multiple origins, a forward pass records
