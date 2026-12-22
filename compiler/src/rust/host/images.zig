@@ -141,9 +141,8 @@ pub const Store = struct {
         return join(a, &.{ self.home, try hex(a, id), try by.file(a) });
     }
 
-    /// The compiler whose program for `id` is used: the older one while it has one.
+    /// Which of our compilers made the program for `id` that is used. What the older one left there is only compared.
     pub fn compiled(self: Store, a: A, id: Digest) !?Compiler {
-        if (try exists(self.io, try self.program(a, id, .older))) return .older;
         return self.ours(a, id, self.native orelse return null);
     }
 
@@ -490,7 +489,7 @@ test "rust.host two compilers never share a program or an output directory" {
     try t.expectEqual(5, store.count);
     try t.expectEqualDeep(Compiler{ .native = native }, try store.compiled(a, id));
     try tmp.dir.writeFile(t.io, .{ .sub_path = try join(a, &.{ try hex(a, id), "program" }), .data = "older" });
-    try t.expectEqualDeep(@as(Compiler, .older), try store.compiled(a, id));
+    try t.expectEqualDeep(Compiler{ .native = native }, try store.compiled(a, id));
     // A later compiler that makes the same bytes uses the first one's program, and so does the one after it.
     var later = store;
     var last = native;
