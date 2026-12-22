@@ -549,7 +549,7 @@ const Builder = struct {
             .format => return error.GapFormat,
             .offset_of => return error.GapOffset,
             .use_temp => return error.GapExtendedLifetime,
-            .pin_mut, .task_context => return error.GapPollContext,
+            .pin_mut, .task_context => return error.GapCoroutineContext,
             .err => return error.GapErrorExpression,
         }
     }
