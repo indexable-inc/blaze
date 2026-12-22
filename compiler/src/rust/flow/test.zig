@@ -7,7 +7,7 @@ const ty = @import("../types/ty.zig");
 const flow = @import("mod.zig");
 const eval = @import("../code/eval.zig").eval;
 const A = std.mem.Allocator;
-const Case = enum { add, branch, binding, uninitialized, immutable, moved, conflict, nll, destructors, repeated, speed };
+const Case = enum { add, branch, labelled, binding, uninitialized, immutable, moved, conflict, nll, destructors, repeated, speed };
 const Body = struct { h: hir.Body, types: typed.Typed };
 
 fn origin(i: usize) hir.Origin {
@@ -73,6 +73,11 @@ const Fixture = struct {
                 .then = try f.literal(1),
                 .else_ = .of(try f.literal(2)),
             } }),
+            .labelled => {
+                const value = try f.literal(7);
+                const exit = try f.expr(.prim(.never), .{ .break_ = .{ .label = @fromBackingInt(2), .value = .of(value) } });
+                return f.expr(.i32, .{ .block = .{ .stmts = .{}, .tail = .of(exit), .is_unsafe = false, .labelled = true } });
+            },
             .moved => {
                 const ref = try ts.make(.{ .ref = .{ .ty = .i32, .region = .re_erased, .mutability = .mut } });
                 const x = try f.bind(ref, false, true, null);
@@ -180,6 +185,7 @@ test "rust.flow typed bodies agree with rustc diagnostics and results" {
     const cases = [_]struct { Case, []const u8, u16, u128 }{
         .{ .add, "fn f()->i32{4+3}", 0, 7 },
         .{ .branch, "fn f()->i32{if false {1}else{2}}", 0, 2 },
+        .{ .labelled, "fn f()->i32{'done: {break 'done 7}}", 0, 7 },
         .{ .binding, "fn f()->i32{let x=4;x}", 0, 4 },
         .{ .uninitialized, "fn f()->i32{let x:i32;x}", 381, 0 },
         .{ .immutable, "fn f()->i32{let x=4;x=7;x}", 384, 0 },
@@ -259,6 +265,8 @@ test "rust.flow source through lowered graphs" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, u128 }{
         .{ "fn f()->i32{let x=7;match x{0=>1,_=>x+3}}", 10 },
+        .{ "fn f()->i32{match 5 {x if x<4=>0, x if x==5=>x+1, _=>2}}", 6 },
+        .{ "fn f()->i32{match 7 {0..=2=>1, 3|7=>3, _=>2}}", 3 },
         .{ "fn f()->i32{loop{break 9;}}", 9 },
         .{ "fn f()->i32{let mut x=1;if x==1{x=8;}x}", 8 },
         .{ "fn f()->i32{let x=12;x/3}", 4 },
