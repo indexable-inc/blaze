@@ -26,6 +26,7 @@ fn addObject(s: anytype, set: *Set, t: Term) anyerror!void {
 }
 
 const outlives = @import("../outlives.zig");
+const query = @import("../query.zig");
 const Def = @import("../../ids.zig").Def;
 const A = std.mem.Allocator;
 /// A list of bounds with all that their supertraits imply ends, unless a trait is its own supertrait.
@@ -392,6 +393,15 @@ fn lookup(s: anytype, g: Term, t: Term, env: Term) anyerror!?Result {
     if (try m.gather(s, g, t, env)) |r| return r;
     if (m.opens != 0 and (m.choice == null or s.ts.flags(g).has_infer)) return root.ambiguous;
     const selected = m.choice orelse return null;
+    // `A: Alloc<N, Buf = B> + Alloc<M>`: the one bound that says a value is not the only one that `Alloc<?X>` can be.
+    const k = s.ts.get(g);
+    if (k == .is_projection and s.ts.flags(k.is_projection.args).has_infer) {
+        const tr = s.q.parent(k.is_projection.def) orelse return error.MissingProjectionParent;
+        const probe = s.table.snapshot();
+        defer s.table.rollback(probe);
+        const holds = try lookup(s, try s.traitGoal(tr, try query.front(s.q, s.ts, tr, k.is_projection.args)), t, env);
+        if (holds != null and holds.?.status == .ambiguous) return holds;
+    }
     if (try matches(s, g, selected, m.form) != .yes) return error.InconsistentBound;
     commit = true;
     return root.yes;

@@ -273,8 +273,6 @@ test "rust.body a box ends in a const fn when its destructor and what it owns do
     try bound.end();
 }
 
-test "rust.body an empty payload needs no arm unless the value is behind a pointer" {
-    const decl = " #[lang=\"sized\"] trait Sized{} enum R<T,E>{Ok(T),Err(E)} enum V{} union U{a:R<u8,!>} mod m{pub struct P(!);} struct H{x:u8} union X{p:H} union W<'a>{n:u8,p:H,w:X2,r:&'a mut H} struct X2{w:X}";
 test "rust.body what unions and empty payloads ask of a match and of a literal" {
     const decl = " #[lang=\"sized\"] trait Sized{} enum R<T,E>{Ok(T),Err(E)} enum V{} union U{a:R<u8,!>} mod m{pub struct P(!); pub union O{pub a:u8,b:u8}} struct H{x:u8} union X{p:H} union W<'a>{n:u8,p:H,w:X2,r:&'a mut H} struct X2{w:X}";
     var table: Table = .{ .after = decl };
@@ -374,7 +372,7 @@ test "rust.body coverage of open domains and constants" {
         "const A:u8=1; const B:u8=A+1; const Z:usize=0; const M:i8=-128; const T:&str=\"t\"; const L:&[u8;2]=b\"ab\"; const Y:&u8=&3; " ++
         "struct P(u8); impl Same for P{} impl P{const Q:P=P(1); const N:u8=7;} struct R(u8); const X:R=R(1); " ++
         "enum E{F,G} impl E{const F:u8=0; const H:E=E::G; fn m(&self)->u8{match self{Self::F=>1,Self::G=>2}} fn n(self)->u8{match self{Self::H=>1,_=>2}}} impl Same for E{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} type W=E; struct J(E); impl Same for J{} impl J{const O:J=J(E::F); const T:J=J(E::G);} struct Y1<T>(T); impl<T> Y1<T>{const O:u8=1;} trait K{const C:u8;} const V:Pair=(1,true); type Pair=(u8,bool); " ++
-        "const Bt:&bool=&true; const Sl:&[bool]=&[true]; const Nan:f64=0.0/0.0; const Np:(u8,f64)=(1,Nan); const Fp:(u8,f64)=(1,2.0); #[lang=\"eq\"] trait Eq<R:?S=Self>{fn eq(&self,o:&R)->bool;} impl Eq for str{fn eq(&self,_:&str)->bool{true}}";
+        "const Bt:&bool=&true; const Wd:(u8,&str)=(1,\"a\"); const Sl:&[bool]=&[true]; const Nan:f64=0.0/0.0; const Np:(u8,f64)=(1,Nan); const Fp:(u8,f64)=(1,2.0); #[lang=\"eq\"] trait Eq<R:?S=Self>{fn eq(&self,o:&R)->bool;} impl Eq for str{fn eq(&self,_:&str)->bool{true}}";
     var table: Table = .{ .after = defs };
     inline for ([_]struct { []const u8, ?Code }{
         .{ "fn f(x:usize)->u8{match x{0=>1,1..=9=>2,_=>3}}", null },
@@ -409,6 +407,9 @@ test "rust.body coverage of open domains and constants" {
         .{ "fn f(x:J)->u8{match x{J::O=>1}}", .non_exhaustive },
         .{ "fn f(x:(J,bool))->u8{match x{(J::O,_)=>1,(J::T,true)=>2,(J(E::G),false)=>3}}", null },
         .{ "fn f(x:Pair)->u8{match x{V=>1,(0|2..,_)=>2,(1,false)=>3}}", null },
+        .{ "fn f(x:(u8,&str))->u8{match x{Wd=>1,(0|2..,_)=>2,(1,_)=>3}}", null },
+        .{ "fn f(x:(u8,&str))->u8{match x{Wd=>1,(0|2..,_)=>2}}", .non_exhaustive },
+        .{ "const fn f(x:(u8,&str))->u8{match x{Wd=>1,_=>2}}", .not_const },
         .{ "fn f<const N:u8>(x:u8)->u8{match x{N=>1,_=>3}}", .open_constant },
         .{ "fn f<T:K>(x:u8)->u8{match x{T::C=>1,_=>3}}", .open_constant },
         .{ "fn f<T>(x:u8)->u8{match x{Y1::<T>::O=>1,_=>3}}", null },
@@ -1441,7 +1442,7 @@ test "rust.types a bound hides the impl that gives its associated types" {
 }
 
 test "rust.body a negated value and an array's later elements know the type that is expected" {
-    const P = "#[lang=\"sized\"] trait Z{} #[lang=\"unsize\"] trait U<T:?Z>:?Z{} #[lang=\"neg\"] trait Neg{type Output; fn neg(self)->Self::Output;} impl Neg for i64{type Output=i64;fn neg(self)->i64{self}} trait D{} impl D for u8{} impl D for i32{} impl D for f64{} impl<T:?Z> D for &T{} trait Q{} impl Q for bool{} trait De{fn de()->Self;} fn d<T:De>()->T{T::de()} impl De for i64{fn de()->i64{1}} struct A;struct B;impl Neg for B{type Output=A;fn neg(self)->A{A}} fn e(x:&dyn D){} fn q(x:&dyn Q){} enum O<T>{N,S(T)} ";
+    const P = "#[lang=\"sized\"] trait Z{} #[lang=\"unsize\"] trait U<T:?Z>:?Z{} #[lang=\"neg\"] trait Neg{type Output; fn neg(self)->Self::Output;} impl Neg for i64{type Output=i64;fn neg(self)->i64{self}} trait D{} impl D for u8{} impl D for i32{} impl D for f64{} impl<T:?Z> D for &T{} trait Q{} impl Q for bool{} trait De{fn de()->Self;} fn d<T:De>()->T{T::de()} impl De for i64{fn de()->i64{1}} struct A;struct B;impl Neg for B{type Output=A;fn neg(self)->A{A}} fn e(x:&dyn D){} fn q(x:&dyn Q){} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait Fo<A>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait Fm<A>:Fo<A>{} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fnn<A>:Fm<A>{} fn on<T,F:Fnn(&T)>(f:F)->O<T>{loop{}} enum O<T>{N,S(T)} ";
     var t: Table = .{ .after = P };
     t.row("fn a(c:bool){let x:i64=-(if c{d()}else{d()});}", null);
     t.row("fn a(c:bool){let x:i64=-(match c{_=>d()});}", null);
@@ -1451,6 +1452,9 @@ test "rust.body a negated value and an array's later elements know the type that
     t.row("fn a(){let v=1; e(&v);}", null);
     t.row("fn a(){let v=1.0; e(&v);}", null);
     t.row("fn a(){let v=1; q(&v);}", true);
+    t.row("fn a(h:fn(&dyn D)){let r:O<u8>=on(|x:&_|h(x as &dyn D));}", null);
+    t.row("fn a(h:fn(&dyn D)){let r:O<u8>=on(|x:&_|h(x));}", null);
+    t.row("fn a(h:fn(&dyn Q)){let r:O<u8>=on(|x:&_|h(x));}", true);
     t.row("fn a(s:&str,r:&u8){let x=[(1u8,O::S(r as &dyn D)),(2,O::S(&s))];}", null);
     t.row("fn a(s:&str,r:&u8){let x=[(1u8,O::S(&s)),(2,O::S(r as &dyn D))];}", true);
     t.row("fn a(s:&str,r:&u8){let x=[r as &dyn D,&s];}", null);
@@ -1458,6 +1462,16 @@ test "rust.body a negated value and an array's later elements know the type that
     t.row("fn a(){let x=[&[1u8,2],&[1]];}", true);
     t.row("fn a(c:bool){let x=[O::N,O::S(1u8),O::N];}", null);
     t.row("fn a(c:bool){let x=[loop{},O::S(1u8),O::N];}", null);
+    try t.end();
+}
+
+test "rust.body a pattern can name its enum through a trait or an alias" {
+    var t: Table = .{ .after = "#[lang=\"sized\"] trait Z{} trait Ent{type C;} trait Mo{type E:Ent;fn g(&self,c:<Self::E as Ent>::C)->u8;} enum Col<T>{Id,Nm,V(T)} struct En; impl Ent for En{type C=Col<u8>;} type Al=<En as Ent>::C;" };
+    t.row("fn f(c:Col<u8>)->u8{match c{<En as Ent>::C::Id=>1,<En as Ent>::C::Nm=>2,Al::V(x)=>x}}", null);
+    t.row("fn f(c:&Col<u8>)->u8{match c{<En as Ent>::C::Id=>1,Al::Nm=>2,_=>3}}", null);
+    t.row("fn f(c:Col<u8>)->u8{match c{<En as Ent>::C::Id=>1,Al::V(x)=>x}}", .non_exhaustive);
+    t.row("fn f(c:Col<u16>)->u8{match c{<En as Ent>::C::Id=>1,_=>2}}", .mismatched_types);
+    t.row("fn f(){} struct Md; impl Mo for Md{type E=En;fn g(&self,c:<Self::E as Ent>::C)->u8{match c{<Self::E as Ent>::C::Id=>1,_=>3}}}", null);
     try t.end();
 }
 
@@ -1877,6 +1891,9 @@ test "rust.body a bound's argument, or an associated type's value, chooses among
     t.row("fn f<T,D:Nm>(x:T,h:fn(O<T,Dy>)) where A:Al<D>{h(O::n(x))}", true);
     t.row("fn f<T,D:Ad>(x:T) where A:Al<D::O>{O::<T,D::O>::n(x);}", null);
     t.row("fn f<T,D:Ad>(x:T) where A:Al<D::O>{O::<T,D::O>::n(1,x);}", .argument_count);
+    // The bound that says a value is one of two, and says nothing of the other.
+    t.row("fn f<T,D:Nm,E:Nm>(m:O<T,E>)->O<T,E> where A:Al<D,B<T>=u8>+Al<E>{same(m)} fn same<T,D>(m:O<T,D>)->O<T,D> where A:Al<D>{m}", null);
+    t.row("fn f<T,D:Nm,E:Nm>(m:O<T,E>)->O<T,D> where A:Al<D,B<T>=u8>+Al<E>{same(m)} fn same<T,D>(m:O<T,D>)->O<T,D> where A:Al<D>{m}", true);
     try t.end();
 }
 
@@ -1889,4 +1906,21 @@ test "rust.types a type without variables is told apart from the bounds in scope
     t.row("fn f<P:Pa>()where N9:Mul<P::K>,Prod<N9,P::K>:Size {need::<Prod<N9,P::K>>()}", null);
     t.row("fn f<P:Pa>()where N9:Mul<P::K> {need::<<N9 as Le>::O>()}", null);
     try t.end();
+}
+
+test "rust.body a function's signature names its own associated types, an object has impls, and a deref waits for what a goal says" {
+    const base = " #[lang=\"sized\"] trait Z{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fn<A:Tu>:FnMut<A>{} ";
+    var item: Table = .{ .after = base ++ "trait V{type P;} struct I<P>(P); impl<P> V for I<P>{type P=P;} fn p<C:V>(c:&mut C,p:C::P){} fn q<C:V>(c:&mut C,p:u8){} fn w<C:V,L:Fn(&mut C,C::P)>(c:&mut C,l:L){} fn x<C:V,L:Fn(&mut I<C::P>,C::P)>(c:&mut C,l:L){}" };
+    item.row("fn f<C:V>(c:&mut C){w(c,p); x(c,p)}", null);
+    item.row("fn f<C:V>(c:&mut C){w(c,q)}", true);
+    item.row("fn f<C:V>(c:&mut C){x(c,q)}", true);
+    try item.end();
+    var object: Table = .{ .after = base ++ "trait As<T>{fn r(&self)->&T;} trait Tr{} trait Cv{} struct C<T>(T); impl<T:Cv> As<C<T>> for dyn Tr{fn r(&self)->&C<T>{loop{}}} impl<T:Cv> As<C<T>> for C<T>{fn r(&self)->&C<T>{self}}" };
+    object.row("fn f<T:Cv>(s:&dyn Tr)->&C<T>{s.r().r()}", null);
+    object.row("fn f<T:Cv>(s:&dyn Tr)->&T{s.r().r()}", true);
+    try object.end();
+    var deref: Table = .{ .after = base ++ "#[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} struct M<R>(R); struct A{x:u8} struct B{y:u8} struct Two; struct Three; impl Deref for M<Two>{type Target=A; fn deref(&self)->&A{loop{}}} impl Deref for M<Three>{type Target=B; fn deref(&self)->&B{loop{}}} struct S; trait Sm<X,Y>{type R;} impl<X> Sm<X,X> for S{type R=X;} fn c<X,Y>(x:&M<X>,y:&M<Y>)->M<<S as Sm<X,Y>>::R> where S:Sm<X,Y>{loop{}}" };
+    deref.row("fn f(a:&M<Three>)->u8{let m=c(a,a); m.y}", null);
+    deref.row("fn f(a:&M<Three>)->u8{let m=c(a,a); m.x}", .no_field);
+    try deref.end();
 }

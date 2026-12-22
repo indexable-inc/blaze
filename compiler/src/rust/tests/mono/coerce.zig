@@ -287,6 +287,26 @@ test "rust.code matches constants that hold a pattern type or a raw pointer" {
     try std.testing.expectEqual(0, failed);
 }
 
+test "rust.code matches a constant that has strings among its parts" {
+    const prelude =
+        \\#[lang="copy"] trait Copy{} #[lang="drop"] trait Drop{fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T:?Sized>(_: &mut T) {} #[lang="structural_peq"] trait Same{} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\#[lang="eq"] trait Eq<R:?Sized=Self>{fn eq(&self,o:&R)->bool;} impl Eq for str{fn eq(&self,o:&str)->bool{let a:&[u8]=unsafe{transmute(self)}; let b:&[u8]=unsafe{transmute(o)}; match (a,b){([x,y],[z,w])=>*x==*z&&*y==*w,([],[])=>true,_=>false}}}
+        \\enum Source<'a>{Atom(u8,&'a str),Held(i32)} struct Mime<'a>{s:Source<'a>,n:usize} impl Same for Source<'_>{} impl Same for Mime<'_>{} 
+        \\const A:Mime<'static>=Mime{s:Source::Atom(1,"ab"),n:2}; const B:Mime<'static>=Mime{s:Source::Atom(1,"cd"),n:2}; const E:Mime<'static>=Mime{s:Source::Atom(1,""),n:2}; const L:&[&str]=&["ab","cd"];
+        \\const fn m<'a>(w:&'a str,n:usize)->Mime<'a>{Mime{s:Source::Atom(1,w),n}}
+        \\
+    ;
+    var failed: usize = 0;
+    inline for (.{
+        .{ "fn g(x:&Mime)->i32{match *x{A=>1,B=>2,E=>3,_=>4}} fn f()->i32{g(&m(\"ab\",2))*10000+g(&m(\"cd\",2))*1000+g(&m(\"\",2))*100+g(&m(\"ab\",3))*10+g(&Mime{s:Source::Held(1),n:2})}", 12344 },
+        .{ "fn g(x:&[&str])->i32{match x{L=>1,_=>2}} fn f()->i32{g(&[\"ab\",\"cd\"])*100+g(&[\"ab\",\"ce\"])*10+g(&[\"ab\"])}", 122 },
+    }) |row| @import("../programs.zig").expectSource(prelude ++ row[0], row[1]) catch |err| {
+        std.debug.print("case {t}: {s}\n", .{ err, row[0] });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
 test "rust.code the opaque type of an alias is what its defining items give it" {
     const prelude = "#![no_main] #[lang=\"pointee_sized\"] trait PointeeSized{} #[lang=\"meta_sized\"] trait MetaSized:PointeeSized{} #[lang=\"sized\"] trait Sized:MetaSized{} #[lang=\"copy\"] trait Copy{} impl<T> Copy for &T{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} " ++
         "#[rustc_builtin_macro(define_opaque)] macro define_opaque($t:tt){} #[rustc_intrinsic] const fn size_of<T>()->usize; trait Has{fn size(&self)->i32;} impl<T> Has for T{fn size(&self)->i32{size_of::<T>() as i32}} trait Get{fn get(&self)->i32;} impl Get for i32{fn get(&self)->i32{*self}} impl Get for &i32{fn get(&self)->i32{**self}} ";
