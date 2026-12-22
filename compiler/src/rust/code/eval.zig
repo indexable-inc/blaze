@@ -662,11 +662,10 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
             var fields = rec.fields;
             var offsets = rec.info.offsets;
             if (rec.enumeration) |e| {
-                const variant = try @import("enums.zig").evalDiscriminant(frame, s);
-                if (variant >= e.variants.len) return error.InvalidDiscriminant;
+                const variant = try e.variantOf(try @import("enums.zig").evalDiscriminant(frame, s));
                 try out.append(frame.a, .of(.const_, try number(ts, ty.Ty.prim(.u32), variant)));
-                fields = e.variants[@intCast(variant)];
-                offsets = if (fields.len == 0) &.{} else e.info.variants[@intCast(variant)].offsets;
+                fields = e.variants[variant];
+                offsets = if (fields.len == 0) &.{} else e.info.variants[variant].offsets;
             }
             for (fields, offsets) |t, off| try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = t, .address = try frame.mem.offset(s.address, @intCast(off)) })));
         },
