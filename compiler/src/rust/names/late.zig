@@ -415,7 +415,7 @@ pub const Walk = struct {
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
-            .expr_method, .expr_path => {
+            .expr_method, .expr_path, .pat_path => {
                 const row = w.c.row(w.owner);
                 if (row.kind == .module and row.name == .empty and w.c.owners.get(w.at) == null)
                     try w.c.owners.put(w.c.a, w.at, t.rows.len, w.owner);
