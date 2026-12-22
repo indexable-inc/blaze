@@ -289,6 +289,7 @@ pub fn thin(ts: ty.Types, pointee: T) bool {
     return switch (ts.get(pointee)) {
         .prim => |p| p != .str,
         .ref, .ptr, .array, .fn_ptr, .fn_def => true,
+        .tuple => |v| ts.items(v.elems).len == 0,
         else => false,
     };
 }
@@ -332,6 +333,30 @@ fn knownThin(c: anytype, t: T) !bool {
     };
 }
 
+// A raw pointer to a dynamically sized struct carries the metadata of
+// its final field, even through layers of transparent newtypes.
+fn metadataTail(c: anytype, start: T) !T {
+    var t = start;
+    for (0..128) |_| {
+        switch (c.ts.get(t)) {
+            .adt => |a| {
+                const info = try c.q.adt(a.def);
+                if (info.kind != .struct_) return t;
+                const fields = info.variants[0].fields;
+                if (fields.len == 0) return t;
+                t = try fold.erase(c.ts, try fold.subst(c.ts, try c.q.typeOf(fields[fields.len - 1]), a.args));
+            },
+            .tuple => |tup| {
+                const fields = c.ts.items(tup.elems);
+                if (fields.len == 0) return .unit;
+                t = fields[fields.len - 1].term();
+            },
+            else => return t,
+        }
+    }
+    return error.MetadataDepth;
+}
+
 fn pointerCast(c: anytype, a: T, b: T) !bool {
     const ts = c.ts;
     const x = ts.get(a);
@@ -343,8 +368,12 @@ fn pointerCast(c: anytype, a: T, b: T) !bool {
             const a_ref = ts.get(x.ref.ty);
             return a_ref == .array and a_ref.array.elem == y.ptr.ty;
         }
-        if (x == .ptr and lengthMetadata(ts, x.ptr.ty) and lengthMetadata(ts, y.ptr.ty)) return true;
-        if (x == .ptr and x.ptr.ty == y.ptr.ty) return true;
+        if (x == .ptr) {
+            if (x.ptr.ty == y.ptr.ty) return true;
+            const dst = try metadataTail(c, y.ptr.ty);
+            if (lengthMetadata(ts, dst)) return lengthMetadata(ts, try metadataTail(c, x.ptr.ty));
+            if ((ts.tag(dst) == .dynamic or ts.tag(dst) == .param) and try metadataTail(c, x.ptr.ty) == dst) return true;
+        }
         return (x == .ptr or integer(class(ts, a)) or x == .fn_ptr) and try knownThin(c, y.ptr.ty);
     }
     if (!integer(class(ts, b))) return false;
@@ -375,6 +404,17 @@ pub fn validate(c: anytype) !void {
                 if (from == .other or to == .other) {
                     const left = c.ts.get(a);
                     const right = c.ts.get(b);
+                    // Explicit coercions were checked before writeback, while
+                    // the target could still constrain generic arguments.
+                    if (c.adjust_at[@backingInt(x.value) + 1] != 0 and
+                        (right == .fn_ptr or (left == .adt and right == .adt and left.adt.def == right.adt.def))) continue;
+                    if (left == .fn_def and (integer(to) or right == .ptr)) {
+                        if (right == .ptr and !try knownThin(c, right.ptr.ty)) return c.fault(e, .invalid_cast, a, b);
+                        const sig = try c.q.signature(left.fn_def.def);
+                        const reified = try c.ts.make(.{ .fn_ptr = .{ .regions = sig.regions, .sig = try @import("calls.zig").signature(c, left.fn_def.def, left.fn_def.args) } });
+                        try c.adjust(x.value, .reify_fn, reified);
+                        continue;
+                    }
                     if (try pointerCast(c, a, b)) {
                         if (left == .ref and right == .ptr and left.ref.ty != right.ptr.ty)
                             try c.adjust(x.value, .array_to_ptr, b);
