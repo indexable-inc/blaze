@@ -1144,8 +1144,10 @@ pub fn Constraints(comptime Q: type) type {
                 for (try s.q.predicates(inst.def)) |p| switch (s.ts.get(p)) {
                     .is_trait => |v| {
                         if (s.q.langOf(v.trait)) |item| if (item == .sized or item == .meta_sized or item == .pointee_sized) continue;
-                        if (!(try s.q.trait(v.trait)).flags.auto) return false;
                         const inner = try s.erase(try fold.subst(s.ts, v.args, args));
+                        // The solver proved it, and it names nothing that a lifetime could change.
+                        if (v.regions == 0 and !s.ts.flags(inner).has_param and try s.quiet(inner)) continue;
+                        if (!(try s.q.trait(v.trait)).flags.auto) return false;
                         if (!try s.structural(v.trait, s.ts.items(inner)[0].term(), depth)) return false;
                     },
                     .const_has_type => {},

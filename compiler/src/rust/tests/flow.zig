@@ -973,6 +973,15 @@ test "rust.flow the value written in the type of an object hides the one of a su
 }
 
 // Every row was run through rustc.
+test "rust.flow an auto trait can rest on a bound that names no lifetime" {
+    const n = " auto trait Au{} trait Al{} struct G; impl Al for G{} impl<'a> Al for &'a u8{} struct Bx<T,A>(T,A); impl<T:Au,A:Al+Au> Au for Bx<T,A>{} fn need<'a,T:Au>(t:T,o:&'a u8)->&'a u8{o}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(b:Bx<&'a u8,G>,o:&'a u8)->&'a u8 {need(b,o)}" ++ n, 0 },
+        .{ "fn f<'a,'b>(b:Bx<&'a u8,G>,o:&'b u8)->&'a u8 {need(b,o)}" ++ n, 1 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow a signature proves what the arguments of its projections need" {
     const n = " fn need<'a,T:'a>(){} trait Id{type O;} impl<T> Id for T{type O=u8;} trait As<A>{type O;}";
     try sources(false, [_]struct { []const u8, u16 }{
