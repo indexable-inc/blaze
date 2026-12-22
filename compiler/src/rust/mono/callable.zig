@@ -473,11 +473,11 @@ fn method(queue: anytype, key: T, wanted: ty.ClosureKind, callable: T, tuple: T)
             const kind = info.kind;
             if (wanted == .fn_once) if (info.moved) |def| {
                 // The closure ends with this call, so the future holds what the closure held.
-                const made = written[2].term();
-                if (ts.tag(made) != .coroutine or ts.get(made).coroutine.def != def) return error.InvalidCallArguments;
+                const future = written[2].term();
+                if (ts.tag(future) != .coroutine or ts.get(future).coroutine.def != def) return error.InvalidCallArguments;
                 for (fields, 0..) |t, i| try b.operands.append(b.a, .{ .move = try b.project(args, .{ .field = .{ .index = @intCast(i), .ty = t.term() } }) });
                 for (try queue.layout.captures(callable), 0..) |t, i| try b.operands.append(b.a, .{ .move = try b.project(self, .{ .field = .{ .index = @intCast(i), .ty = t } }) });
-                const c = ts.get(made).coroutine;
+                const c = ts.get(future).coroutine;
                 try b.statements.append(b.a, .{ .assign = .{ .place = .of(out), .value = .{ .aggregate = .{ .kind = .{ .coroutine = .{ .def = c.def, .args = c.args } }, .fields = .{ .start = 0, .len = @intCast(b.operands.items.len) } } } } });
                 try b.end(.return_);
                 return b.finish(queue, key, 2);
