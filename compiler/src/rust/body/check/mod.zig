@@ -136,6 +136,8 @@ pub fn Context(comptime Q: type) type {
         operators: std.ArrayList(@import("operator.zig").Use) = .empty,
         defaults: std.ArrayList(T) = .empty,
         diverging: std.ArrayList(T) = .empty,
+        /// Operand and target types of pointer casts whose pointee was `_`.
+        casts: std.ArrayList([2]T) = .empty,
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
         failure: ?t.Fault = null,
         output: T = .err,
@@ -202,6 +204,15 @@ pub fn Context(comptime Q: type) type {
                 const x = c.table.shallow(v);
                 if (c.ts.get(x) == .infer) try c.table.bind(x, if (c.edition == .rust2024 or c.edition == .blaze) .never else .unit);
             }
+            // `&x as *const _` takes the operand's pointee unless a use chose another.
+            for (c.casts.items) |pair| {
+                const to = c.ts.get(c.table.shallow(pair[1])).ptr.ty;
+                if (c.ts.tag(c.table.shallow(to)) != .infer) continue;
+                switch (c.ts.get(c.table.shallow(pair[0]))) {
+                    inline .ref, .ptr => |from| _ = try types.relate.eq(&c.table, to, from.ty),
+                    else => {},
+                }
+            }
             try c.writeback();
         }
 
@@ -226,6 +237,7 @@ pub fn Context(comptime Q: type) type {
             try calls.solve(child, false);
             try c.defaults.appendSlice(c.a, child.defaults.items);
             try c.diverging.appendSlice(c.a, child.diverging.items);
+            try c.casts.appendSlice(c.a, child.casts.items);
             try c.nested.append(c.a, child);
             return child.output;
         }
@@ -359,6 +371,7 @@ pub fn Context(comptime Q: type) type {
                     const target = try c.written(x.ty, .{ .expr = e });
                     const left = c.ts.get(c.table.shallow(source));
                     const right = c.ts.get(c.table.shallow(target));
+                    if (right == .ptr and c.ts.tag(c.table.shallow(right.ptr.ty)) == .infer) try c.casts.append(c.a, .{ source, target });
                     if ((right == .fn_ptr and (left == .fn_def or left == .closure or left == .fn_ptr)) or
                         (left == .adt and right == .adt and left.adt.def == right.adt.def))
                         return ops.coerce(c, x.value, source, target);
