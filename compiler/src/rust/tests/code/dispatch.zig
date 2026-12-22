@@ -43,3 +43,23 @@ test "rust.code borrowed constants, struct updates and repeated constants run" {
         .{ "fn f()->i32{const N:W=W(4); let [a,_,c]=[N;3]; a.0+c.0}", 8 },
     }) |row| try @import("../programs.zig").expectSource(prefix ++ row[0], row[1]);
 }
+
+// The shared form of each operator gives the first half and the mutable one the second, so the result says which ran.
+test "rust.code a receiver that a method changes is reached mutably all the way down" {
+    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?Sized; fn deref(&self)->&Self::Target;} #[lang=\"deref_mut\"] trait DerefMut:Deref{fn deref_mut(&mut self)->&mut Self::Target;} " ++
+        "#[lang=\"index\"] trait Index<I>{type Output:?Sized; fn index(&self,i:I)->&Self::Output;} #[lang=\"index_mut\"] trait IndexMut<I>:Index<I>{fn index_mut(&mut self,i:I)->&mut Self::Output;} " ++
+        "struct N(i32); impl N{fn set(&mut self,n:i32){self.0=n;} fn get(&self)->i32{self.0}} struct H{n:N} " ++
+        "struct V<T>(T,T); impl<T> Index<usize> for V<T>{type Output=T; fn index(&self,_:usize)->&T{&self.0}} impl<T> IndexMut<usize> for V<T>{fn index_mut(&mut self,_:usize)->&mut T{&mut self.1}} " ++
+        "struct P<T>(T,T); impl<T> Deref for P<T>{type Target=T; fn deref(&self)->&T{&self.0}} impl<T> DerefMut for P<T>{fn deref_mut(&mut self)->&mut T{&mut self.1}} ";
+    inline for (.{
+        .{ "fn f()->i32{let mut v=V(N(1),N(2)); v[0].set(5); v.0.0*10+v.1.0}", 15 },
+        .{ "fn f()->i32{let v=V(N(1),N(2)); v[0].get()}", 1 },
+        .{ "fn f()->i32{let mut p=P(N(1),N(2)); (*p).set(5); p.0.0*10+p.1.0}", 15 },
+        .{ "fn f()->i32{let mut p=P(N(1),N(2)); p.set(5); p.0.0*10+p.1.0}", 15 },
+        .{ "fn f()->i32{let mut p=P(H{n:N(1)},H{n:N(2)}); p.n.set(5); p.0.n.0*10+p.1.n.0}", 15 },
+        .{ "fn f()->i32{let mut p=P(V(N(1),N(2)),V(N(3),N(4))); p[0].set(5); p.0.0.0*1000+p.0.1.0*100+p.1.0.0*10+p.1.1.0}", 1235 },
+        .{ "fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut v=V(&mut a,&mut b); v[0].set(5);} a.0*10+b.0}", 15 },
+        // The index is only read.
+        .{ "fn f()->i32{let w=V(0,1); let mut v=V(N(1),N(2)); v[w[0]].set(5); v.0.0*10+v.1.0}", 15 },
+    }) |row| try @import("../programs.zig").expectSource(prefix ++ row[0], row[1]);
+}
