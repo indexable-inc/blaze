@@ -627,8 +627,8 @@ pub fn isValue(q: anytype, d: Def) bool {
     return q.kind(d) == .assoc_fn or q.kind(d) == .assoc_const;
 }
 
-/// Returns the arguments with the lifetimes that the source gives.
-pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.Args) anyerror!T {
+/// Returns the arguments with the lifetimes that the source gives, at an expression or a pattern.
+pub fn explicit(c: anytype, at: anytype, def: Def, args: T, syntax: *const hir.Path.Args) anyerror!T {
     const g = try c.q.generics(def);
     const all = c.ts.items(args);
     const raw = try c.a.dupe(ty.Arg, all);
@@ -643,7 +643,7 @@ pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.
         if (param.sort == .region and syntax.inferred_lifetimes) continue;
         const variable = all[position].term();
         const supplied = if (i == syntax.explicit.len) blk: {
-            const default = param.default orelse return c.fault(e, .wrong_generic_count, .err, .err);
+            const default = param.default orelse return refuse(c, at, .wrong_generic_count, .err, .err);
             break :blk try fold.erase(c.ts, try fold.subst(c.ts, default.term(), args));
         } else blk: {
             const arg = syntax.explicit[i];
@@ -670,10 +670,16 @@ pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.
                 },
             }
         };
-        if (!try eq(&c.table, variable, supplied)) return c.fault(e, .mismatched_types, variable, supplied);
+        if (!try eq(&c.table, variable, supplied)) return refuse(c, at, .mismatched_types, variable, supplied);
     }
-    if (i != syntax.explicit.len) return c.fault(e, .wrong_generic_count, .err, .err);
+    if (i != syntax.explicit.len) return refuse(c, at, .wrong_generic_count, .err, .err);
     return c.ts.list(raw);
+}
+
+/// `at` is an expression or a pattern.
+fn refuse(c: anytype, at: anytype, code: @import("../typed.zig").Code, left: T, right: T) anyerror {
+    if (@TypeOf(at) == Expr) return c.fault(at, code, left, right);
+    return c.report(c.b.pat_origins[@backingInt(at)], code, left, right);
 }
 
 fn constant(c: anytype, def: Def, expected: T) !T {

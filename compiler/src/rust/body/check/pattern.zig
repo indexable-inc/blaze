@@ -247,13 +247,15 @@ const Target = struct { variant: Def, owner: Def, fixed: ?T };
 
 fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "parent") or !@hasDecl(@TypeOf(c.q.*), "name")) return error.ConstructorFacts;
-    if (path.args.len != 0) return error.ExplicitPatternArguments;
     const q = c.q;
     var fixed: ?T = null;
+    if (path.args.len > 1 or path.args.len != 0 and path.base != .res) return error.ExplicitPatternArguments;
     const d: Def = switch (path.base) {
         .res => |r| switch (r) {
             .def => |item| if (q.kind(item) != .type_alias) item else blk: {
-                const aliased = try fold.erase(c.ts, try fold.subst(c.ts, try q.typeOf(item), try calls.freshArgs(c, item)));
+                const given = try calls.freshArgs(c, item);
+                try written(c, p, item, given, path);
+                const aliased = try fold.erase(c.ts, try fold.subst(c.ts, try q.typeOf(item), given));
                 if (c.ts.tag(aliased) != .adt) return error.PatternKind;
                 fixed = aliased;
                 break :blk c.ts.get(aliased).adt.def;
@@ -283,7 +285,18 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
         .union_ => return error.UnionPatternSafety,
         else => return error.PatternKind,
     };
+    // `Self` has no parameters of its own.
+    if (path.args.len != 0 and path.base.res != .def) return error.ExplicitPatternArguments;
     return .{ .variant = variant, .owner = owner, .fixed = fixed };
+}
+
+/// The arguments of `None::<T>` or `Option::<T>::None`, both of which are those of the type.
+fn written(c: anytype, p: h.Pat, owner: Def, args: T, path: *const h.Path) !void {
+    if (path.args.len == 0) return;
+    const raw = try @import("associated.zig").explicit(c, p, owner, args, &path.args[0]);
+    // The flow graph has no statement for a lifetime that a pattern demands.
+    const flags = c.ts.flags(raw);
+    if (flags.has_region or flags.has_alias) return error.PatternArgumentLifetime;
 }
 
 fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, depth: u32) anyerror!void {
@@ -293,7 +306,11 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
     const variant = to.variant;
     const fixed = to.fixed;
     const adt = try q.adt(owner);
-    const args = if (fixed) |v| c.ts.get(v).adt.args else try calls.freshArgs(c, owner);
+    const args = if (fixed) |v| c.ts.get(v).adt.args else made: {
+        const fresh = try calls.freshArgs(c, owner);
+        try written(c, p, owner, fresh, path);
+        break :made fresh;
+    };
     const wanted = try c.ts.make(.{ .adt = .{ .def = owner, .args = args } });
     // Whatever made a value of a known type owes that the type is well formed. No flow graph names
     // the types that a pattern only passes through, so nobody could pay it here.
