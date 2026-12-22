@@ -26,8 +26,18 @@ const Result = struct { missing: ?S = null, fault: ?anyerror = null, packages: u
 const Batch = struct {
     lanes: []Lane,
     opts: p.Options,
-    cases: []const Case,
+    cases: []Case,
     results: []Result,
+    graphs: []?p.Graph,
+
+    fn read(self: *const Batch, i: usize, worker: *pool.WorkerCtx) void {
+        const case = &self.cases[i];
+        if (case.fault != null) return;
+        _ = self.lanes[worker.worker_id].cache.readPublished(case.dir) catch |err| {
+            case.fault = err;
+            return;
+        };
+    }
 
     fn work(self: *const Batch, i: usize, worker: *pool.WorkerCtx) void {
         const lane = &self.lanes[worker.worker_id];
@@ -38,7 +48,13 @@ const Batch = struct {
             return;
         }
         const start = now();
-        const units = p.plan(a, &lane.cache, case.dir, self.opts) catch |err| {
+        const owner = if (self.graphs[i] != null) self.results[i].lane else worker.worker_id;
+        const g = self.graphs[i] orelse p.snapshot(a, &lane.cache, case.dir, self.opts) catch |err| {
+            self.results[i] = .{ .fault = err, .ns = now() - start, .lane = worker.worker_id, .missing = lane.cache.last_missing };
+            return;
+        };
+        self.graphs[i] = g;
+        const units = g.emit(a) catch |err| {
             self.results[i] = .{ .fault = err, .ns = now() - start, .lane = worker.worker_id, .missing = lane.cache.last_missing };
             return;
         };
@@ -47,7 +63,7 @@ const Batch = struct {
             self.results[i] = .{ .fault = err, .ns = elapsed };
             return;
         };
-        self.results[i] = .{ .packages = count, .ns = elapsed, .lane = worker.worker_id };
+        self.results[i] = .{ .packages = count, .ns = elapsed, .lane = owner };
     }
 };
 
@@ -55,13 +71,12 @@ fn packageCount(a: A, units: []const p.Unit) !usize {
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (units) |unit| {
         const pkg = unit.package;
-        const id = try std.fmt.allocPrint(a, "{s}@{s}", .{ pkg.name, pkg.version });
-        try seen.put(a, id, {});
+        try seen.put(a, pkg.dir, {});
     }
     return seen.count();
 }
 
-fn list(a: A, io: Io, base: S, src: S) ![]const Case {
+fn list(a: A, io: Io, base: S, src: S) ![]Case {
     const path = try std.fs.path.join(a, &.{ base, "top5000.tsv" });
     const bytes = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 << 20));
     var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
@@ -163,22 +178,26 @@ pub fn run(a: A, io: Io, root: S, top: usize, oracle: bool, unlocked: bool, w: *
     const workers = try pool.WorkPool.initWithArena(a, io, threads, 0);
     defer workers.deinit();
     const results = try a.alloc(Result, cases.len);
-    const batch: Batch = .{ .opts = .{ .use_lock = !unlocked }, .lanes = &lanes, .cases = cases, .results = results };
+    const graphs = try a.alloc(?p.Graph, cases.len);
+    @memset(graphs, null);
+    const batch: Batch = .{ .graphs = graphs, .opts = .{ .use_lock = !unlocked }, .lanes = &lanes, .cases = cases, .results = results };
     if (unlocked) try w.writeAll("Ignoring root lockfiles\n");
     const start = now();
+    workers.parallelFor(cases.len, &batch, Batch.read);
+    const loaded = now();
     workers.parallelFor(cases.len, &batch, Batch.work);
     const warm = now();
     workers.parallelFor(cases.len, &batch, Batch.work);
     const end = now();
     var bytes: u64 = 0;
-    var ns: u64 = 0;
+
     var passed: usize = 0;
     var largest: usize = 0;
     var missing: Faults = .{};
     var faults: Faults = .{};
     for (cases, results, 0..) |case, result, i| {
         bytes += case.bytes;
-        ns += result.ns;
+
         if (result.fault) |err| {
             if (err == error.MissingIndex) {
                 const kind = try std.fmt.allocPrint(a, "MissingIndex {s}", .{result.missing orelse "?"});
@@ -199,8 +218,9 @@ pub fn run(a: A, io: Io, root: S, top: usize, oracle: bool, unlocked: bool, w: *
         if (result.packages > results[largest].packages) largest = i;
     }
     try w.print("graph aarch64-apple-darwin: {d}/{d} planned\n", .{ passed, cases.len });
-    const rate = @as(f64, @floatFromInt(bytes)) * 1000 / @as(f64, @floatFromInt(@max(ns, 1)));
-    try w.print("{d} threads, empty caches {d:.2} ms, warm {d:.2} ms, {d:.2} root manifest MB/s per core including failures\n", .{ threads, ms(warm - start), ms(end - warm), rate });
+    const rate = @as(f64, @floatFromInt(bytes)) * 1000 / @as(f64, @floatFromInt(@max(loaded - start, 1) * threads));
+    try w.print("root manifests {d:.2} ms, {d:.2} MB/s per core\n", .{ ms(loaded - start), rate });
+    try w.print("{d} threads, empty caches {d:.2} ms, warm (resolved graphs) {d:.2} ms\n", .{ threads, ms(warm - start), ms(end - warm) });
     if (passed > 0) {
         const lane = &lanes[results[largest].lane];
         const dir = cases[largest].dir;
@@ -209,7 +229,7 @@ pub fn run(a: A, io: Io, root: S, top: usize, oracle: bool, unlocked: bool, w: *
         const units = try p.plan(tmp, &lane.cache, dir, batch.opts);
         const duration = now() - begin;
         if (try packageCount(tmp, units) != results[largest].packages) return error.UnstablePlan;
-        try w.print("largest {s}: {d} packages, {d} units, warm {d:.3} ms\n", .{ std.fs.path.basename(dir), results[largest].packages, units.len, ms(duration) });
+        try w.print("largest {s}: {d} packages, {d} units, warm resolution + units {d:.3} ms, units from snapshot {d:.3} ms\n", .{ std.fs.path.basename(dir), results[largest].packages, units.len, ms(duration), ms(results[largest].ns) });
     }
     try faults.report(top, w);
     if (missing.map.count() != 0) {
