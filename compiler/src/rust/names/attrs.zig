@@ -639,8 +639,9 @@ pub fn finish(c: *Crate, d: ids.Def) !void {
             try c.fault(at, .duplicate, name);
             continue;
         }
-        const value = @import("builtin/input.zig").message(c, c.scope(d), v, r.start, r.end) catch |err| {
+        const value = @import("builtin/input.zig").message(c, c.scope(d), at, v, r.start, r.end) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (err == error.BuiltinReported) continue;
             try c.fault(at, .gap, @errorName(err));
             continue;
         };
