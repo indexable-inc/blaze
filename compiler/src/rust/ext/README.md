@@ -83,7 +83,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Theorems | `#[blaze::theorem]` | pending | — |
 | Verification clauses | `requires`, `ensures`, `decreases`, `recommends` | pending | — |
 | Contract testing | `#[blaze::contract_test]` | pending | — |
-| Compile-time iteration | `inline for f in fields_of::<T>()`; fields of a struct or tuple | syntax, types, mono | [rust.ext_comptime loops over fields run natively](comptime/test.zig) |
+| Compile-time iteration | `inline for f in fields_of::<T>()`, `inline for v in variants_of::<E>()`; fields of a struct, a tuple or a variant, and variants | syntax, types, mono | [rust.ext_comptime loops over fields run natively](comptime/test.zig) |
 | Computed fields | `x.[f]` | types, mono | [rust.ext_comptime loops over fields run natively](comptime/test.zig) |
 | Static constants | `const static {}` | pending | — |
 | Reflection | `#[blaze::reflect]` opens private fields to `fields_of` | types | [rust.ext_comptime refuses by name and names the field](comptime/test.zig) |
@@ -116,7 +116,9 @@ The body is checked once: the type of `f` and the type of `x.[f]` are two
 parameters of the body, and a goal about them holds when it holds for each
 member. Each instance then unrolls the loop on typed HIR before flow.
 
-- The domain is `Fields<T>`. Loops over variants, `Fields<T, P>` with a filter
+- The domain is `Fields<T>` or `Variants<E>`. `v.of(&x)` gives the value as a view of
+  one variant, and `x.[f]` on a view reads through a downcast. An enum with written
+  discriminants is `GapExplicitDiscriminant`. `Fields<T, P>` with a filter
   (`GapMemberFilter`) and a container that is a type parameter
   (`GapGenericMembers`) are not lowered yet.
 - A loop inside a closure is `GapMemberLoopScope`. In a loop body, a closure

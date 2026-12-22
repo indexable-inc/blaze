@@ -244,7 +244,7 @@ fn bound(c: anytype, pred: T) ?Bound {
     var kind: ty.ClosureKind = .fn_once;
     const args = c.ts.items(switch (c.ts.get(pred)) {
         .is_trait => |g| blk: {
-            if (g.regions != 0 or g.polarity != .positive or g.constness != .not) return null;
+            if (g.regions != 0 or g.polarity != .positive) return null;
             if (g.trait == c.q.lang(.@"fn")) kind = .fn_ else if (g.trait == c.q.lang(.fn_mut)) kind = .fn_mut else if (g.trait != c.q.lang(.fn_once)) return null;
             break :blk g.args;
         },
@@ -267,6 +267,8 @@ pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
     if (try @import("coroutine.zig").prove(c, pred)) |ok| return if (ok) solve.yes else solve.no(pred);
     const quantified = switch (c.ts.get(pred)) {
         inline .is_trait, .is_projection => |p| blk: {
+            // Whether a closure is const is not decided here.
+            if (comptime @hasField(@TypeOf(p), "constness")) if (p.constness != .not) return null;
             const args = c.ts.items(p.args);
             if (args.len != 2 or c.ts.tag(c.table.shallow(args[0].term())) != .closure) return null;
             break :blk p.regions != 0;

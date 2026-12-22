@@ -111,15 +111,11 @@ pub fn unary(c: anytype, e: E, x: @FieldType(h.Node, "unary"), value: T) anyerro
     return apply(c, e, op, .{ .at = x.value, .ty = value }, null);
 }
 
-pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, known: T) anyerror!T {
+pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written: T) anyerror!T {
     const mark = c.table.owed.items.len;
     defer calls.place(c, mark, e);
-    var idx = known;
     // A loop variable has its type only after the iterator is solved.
-    if (c.ts.tag(idx) == .infer and c.ts.get(idx).infer.kind == .general) {
-        try calls.solve(c, false);
-        idx = c.table.shallow(idx);
-    }
+    const idx = try calls.known(c, written);
     var current = base;
     const mut = mutating(c, e);
     for (0..64) |_| {
@@ -302,7 +298,8 @@ test "rust.body operator dispatch records method, output projection and implicit
 
 pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
     // Without the trait nothing can overload `*`.
-    if (c.q.lang(.deref) == null) return null;
+    const tr = c.q.lang(.deref) orelse return null;
+    if (c.ts.tag(base) == .adt and !try @import("associated.zig").headed(c, s.env, tr, base)) return null;
     const target = c.q.lang(.deref_target) orelse return error.MissingDerefTarget;
     const next = try c.table.fresh(.ty, .general);
     const args = try c.ts.list(&.{.of(.ty, base)});
@@ -312,7 +309,7 @@ pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
         .no => return null,
         // The fresh output keeps a projection local even for a concrete
         // non-dereferenceable type. Ask about the input alone before stalling.
-        .ambiguous => switch ((try s.require(c.q.lang(.deref) orelse return error.MissingOperatorTrait, base)).status) {
+        .ambiguous => switch ((try s.require(tr, base)).status) {
             .no => return null,
             .yes, .ambiguous => return error.AmbiguousDerefTarget,
             .overflow => return error.MethodDerefDepth,

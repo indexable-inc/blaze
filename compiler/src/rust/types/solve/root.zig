@@ -45,7 +45,28 @@ const Normal = struct {
         slot.value = value;
     }
 };
+/// How each nominal type uses its parameters, two bits each.
+const Variance = struct {
+    const Slot = struct { busy: std.atomic.Value(bool) = .init(false), key: u32 = std.math.maxInt(u32), bits: u64 = 0 };
+    slots: [512]Slot = @splat(.{}),
+    fn take(v: *Variance, def: u32) ?*Slot {
+        const slot = &v.slots[(def *% 0x9e3779b9) >> 23];
+        return if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) slot else null;
+    }
+    pub fn get(v: *Variance, def: u32) ?u64 {
+        const slot = v.take(def) orelse return null;
+        defer slot.busy.store(false, .release);
+        return if (slot.key == def) slot.bits else null;
+    }
+    pub fn put(v: *Variance, def: u32, bits: u64) void {
+        const slot = v.take(def) orelse return;
+        defer slot.busy.store(false, .release);
+        slot.key = def;
+        slot.bits = bits;
+    }
+};
 pub const Cache = struct {
+    variance: Variance = .{},
     normalizations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     forms: [1024]Normal = @splat(.{}),
     evaluations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
@@ -361,11 +382,14 @@ pub fn Solver(comptime Q: type) type {
                 var normalized = args;
                 const answer = try s.normalize(&normalized);
                 if (answer.status != .yes) return answer;
-                switch (kind) {
-                    inline .is_trait, .is_projection => |*p| p.args = normalized,
-                    else => unreachable,
+                // What is left unchanged are aliases that nothing here defines.
+                if (normalized != try s.table.resolve(args)) {
+                    switch (kind) {
+                        inline .is_trait, .is_projection => |*p| p.args = normalized,
+                        else => unreachable,
+                    }
+                    return s.prove(try ts.make(kind));
                 }
-                return s.prove(try ts.make(kind));
             }
             const tr = switch (kind) {
                 .is_trait => |p| p.trait,
@@ -375,6 +399,7 @@ pub fn Solver(comptime Q: type) type {
             const n = if (kind == .is_projection) (try s.q.generics(tr)).count() else items.len;
             if (n > items.len) return error.MissingTraitArguments;
             const trait_args = if (n == items.len) args else try ts.list(items[0..n]);
+            if (kind == .is_projection) if (try s.rigid(g, tr, trait_args)) |answer| return answer;
             const neg = kind == .is_trait and kind.is_trait.polarity == .negative;
             const constness = if (kind == .is_trait) kind.is_trait.constness else .not;
             if (s.q.langOf(tr) == .error_union_from) {
@@ -413,7 +438,7 @@ pub fn Solver(comptime Q: type) type {
                 const imp = try s.q.impl(inst.def);
                 const item = imp.provides(s.q, p.def);
                 if (item == null and (try s.q.trait(tr)).flags.specialization) return error.InheritedSpecializedItem;
-                if (imp.has_defaults and ts.flags(args).has_param) return ambiguous;
+                if (ts.flags(args).has_param and !imp.settles(s.q, inst.def, item)) return ambiguous;
                 const subst = if (item != null) try concat(ts, ts.items(inst.args), items[n..]) else args;
                 var value = try s.asCompared(try fold.subst(ts, try s.q.typeOf(item orelse p.def), subst));
                 var expected = p.term.term();
@@ -436,7 +461,29 @@ pub fn Solver(comptime Q: type) type {
             if (openSelf(ts, t)) return ambiguous;
             return refused orelse no(g);
         }
-        /// Commits the rewritten term only when every nested alias resolves.
+        /// `T: Tr` alone says nothing about `T::X`, which then equals only itself.
+        /// The bound also hides every impl that could define `T::X`.
+        fn rigid(s: *Self, g: Term, tr: Def, trait_args: Term) anyerror!?Result {
+            const ts = s.ts;
+            const p = ts.get(g).is_projection;
+            const flags = ts.flags(trait_args);
+            if (p.term.sort != .ty or !(flags.has_param or flags.has_alias or flags.has_placeholder)) return null;
+            const bound = try bounds.search(s, try s.traitGoal(tr, trait_args), ts.items(trait_args)[0].term()) orelse return null;
+            if (bound.status != .yes) return bound;
+            return try s.itself(g);
+        }
+        /// Proves a projection whose value is only its own alias.
+        pub fn itself(s: *Self, g: Term) anyerror!Result {
+            const ts = s.ts;
+            const p = ts.get(g).is_projection;
+            const alias = try s.table.resolve(try ts.make(.{ .alias = .{ .kind = .projection, .def = p.def, .args = p.args } }));
+            var expected = p.term.term();
+            const answer = try s.normalize(&expected);
+            if (answer.status != .yes) return answer;
+            return if (try eq(s.table, alias, expected)) yes else no(g);
+        }
+        /// Rewrites every alias that something here defines. An alias that is
+        /// left equals only itself; its own arguments are rewritten.
         pub fn normalize(s: *Self, t: *Term) anyerror!Result {
             const flags = s.ts.flags(t.*);
             if (!flags.has_alias) return yes;
@@ -460,12 +507,14 @@ pub fn Solver(comptime Q: type) type {
             for (0..96) |_| {
                 obligations.shrinkRetainingCapacity(mark);
                 value = try relate.generalize(s.table, value, obligations);
+                var rewritten = false;
                 // Recursive projections can relocate the shared buffer.
                 for (mark..obligations.items.len) |i| {
                     const o = obligations.items[i];
                     if (s.ts.tag(o.alias) == .ct_unevaluated) {
                         const literal = try @import("constant.zig").value(s.q, o.alias, s.ts) orelse return if (s.ts.flags(o.alias).has_infer) ambiguous else error.UnevaluatedConstant;
                         try s.table.bind(o.target, literal);
+                        rewritten = true;
                         continue;
                     }
                     const a = s.ts.get(o.alias).alias;
@@ -476,12 +525,18 @@ pub fn Solver(comptime Q: type) type {
                             // The rollback below ends this goal's variables; a caller may not see them.
                             if (r.status != .yes) return .{ .status = r.status, .failed = if (r.failed) |f| (if (f.isLocal()) t.* else f) else null };
                         },
-                        .opaque_ => return ambiguous,
+                        .opaque_ => {
+                            var inner = a;
+                            const r = try s.normalize(&inner.args);
+                            if (r.status != .yes) return r;
+                            try s.table.bind(o.target, try s.ts.make(.{ .alias = inner }));
+                        },
                         .inherent => return error.InherentProjection,
                     }
+                    if (try s.table.resolve(o.target) != try s.table.resolve(o.alias)) rewritten = true;
                 }
                 value = try s.table.resolve(value);
-                if (!s.ts.flags(value).has_alias) {
+                if (!rewritten or !s.ts.flags(value).has_alias) {
                     const independent = closed and !value.isLocal() and reads == s.closure_reads and s.table.owed.items.len == snap.owed;
                     retain_bindings = !independent;
                     if (independent and cycles == s.cycles) slot.put(k, value);
@@ -536,8 +591,11 @@ pub fn Solver(comptime Q: type) type {
             return if ((status == .yes) == (p.polarity == .positive)) yes else no(g);
         }
         fn openSelf(ts: ty.Types, t: Term) bool {
-            return switch (ts.tag(t)) {
-                .infer, .alias => true,
+            return switch (ts.get(t)) {
+                .infer => true,
+                // The goal's aliases are rewritten by now, so a projection
+                // without variables is one that nothing here defines.
+                .alias => |x| x.kind == .opaque_ or ts.flags(t).has_infer,
                 else => false,
             };
         }
@@ -611,7 +669,7 @@ pub fn Solver(comptime Q: type) type {
             }
             const id = only orelse return null;
             const imp = try s.q.impl(id);
-            if (imp.has_defaults) return null;
+            if (kind == .is_projection and !imp.settles(s.q, id, imp.provides(s.q, kind.is_projection.def))) return null;
             if (comptime witness.known(Q)) if (receiver and witness.direct(s.q, id, imp) and !try witness.agrees(s, id, tr, args)) return null;
             const vars = try s.instance(id, args) orelse return null;
             try s.oweHeader(id, imp.trait.?.args, vars);
@@ -799,6 +857,14 @@ test "rust.types.solve trait aliases require every bound and associated equality
     try t.expect(try check("fn f(){need(V)}" ++ defs ++ " impl B for V{}") == null);
     try t.expect(try check("fn f(){need(V)}" ++ defs) == .unsatisfied_bound);
     try t.expect(try check("fn f(){need(W)}" ++ defs ++ " struct W; impl B for W{} impl A for W{type X=u16;}") == .unsatisfied_bound);
+}
+test "rust.types.solve a type around an associated type without a value decides" {
+    const t = std.testing;
+    const check = @import("source_test.zig").check;
+    const defs = " #[lang=\"sized\"] trait S{} trait A{type X;} trait B{} impl B for &u8{} trait C{} impl<T> C for &T{} fn need<T:C>(_:T){} fn exact<T:B>(_:T){}";
+    try t.expect(try check("fn f<T:A>(x:&T::X){need(x)}" ++ defs) == null);
+    try t.expect(try check("fn f<T:A>(x:&T::X){exact(x)}" ++ defs) == .unsatisfied_bound);
+    try t.expect(try check("fn f<T:A<X=u8>>(x:&T::X){exact(x)}" ++ defs) == null);
 }
 test "rust.types.solve const trait calls require a const implementation or conditional bound" {
     const t = std.testing;

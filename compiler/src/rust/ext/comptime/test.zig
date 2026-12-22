@@ -15,6 +15,25 @@ const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn i
     \\fn fields_of<T: Struct>() -> Fields<T> { Fields { t: Owns, p: Owns } }
     \\fn all<T: Struct>(_x: &T) -> Fields<T> { fields_of::<T>() }
     \\#[lang="deref"] trait Deref { #[lang="deref_target"] type Target: ?Sized; fn deref(&self) -> &Self::Target; }
+    \\#[lang="discriminant_kind"] trait Tagged { #[lang="discriminant_type"] type Tag; }
+    \\#[lang="blaze_enum"] trait Enum {}
+    \\#[lang="blaze_variants"] struct Variants<T> { t: Owns<T> }
+    \\#[lang="blaze_variant_representing_type"] struct Which<T, const V: u32> { t: Owns<T> }
+    \\#[lang="blaze_variant_of"] #[repr(transparent)] struct View<T, const V: u32> { value: T }
+    \\impl<T, const V: u32> Duplicable for Which<T, V> {}
+    \\#[rustc_intrinsic] fn discriminant_value<T>(v: &T) -> <T as Tagged>::Tag;
+    \\#[rustc_intrinsic] fn blaze_variant_index<V>() -> usize;
+    \\#[rustc_intrinsic] fn blaze_variant_discriminant<V, E>() -> <E as Tagged>::Tag;
+    \\#[rustc_intrinsic] unsafe(transmute) fn transmute_unchecked<A, B>(a: A) -> B;
+    \\enum Maybe<T> { No, Yes(T) }
+    \\#[lang="blaze_variant"] trait Variant<Base: Enum>: Sized + Duplicable {
+    \\  type View: Struct;
+    \\  fn index(self) -> usize { blaze_variant_index::<Self>() }
+    \\  fn fields(self) -> Fields<Self::View> { fields_of::<Self::View>() }
+    \\  fn of(self, v: &Base) -> Maybe<&Self::View> { if unsafe(transmute) { transmute_unchecked::<<Base as Tagged>::Tag, isize>(discriminant_value(v)) == transmute_unchecked::<<Base as Tagged>::Tag, isize>(blaze_variant_discriminant::<Self, Base>()) } { Maybe::Yes(unsafe(ptr) { &*(v as *const Base as *const Self::View) }) } else { Maybe::No } }
+    \\}
+    \\fn variants_of<T: Enum>() -> Variants<T> { Variants { t: Owns } }
+    \\pub enum Shape { Dot, Line(i32), Box { w: i32, solid: bool } }
     \\trait Weigh { fn weigh(&self) -> i32; }
     \\impl Weigh for i32 { fn weigh(&self) -> i32 { *self } }
     \\impl Weigh for bool { fn weigh(&self) -> i32 { if *self { 100 } else { 0 } } }
@@ -76,6 +95,13 @@ const accepted = [_]Case{
     // Arguments of the container and of the owner.
     .{ 107, "", "let v = G { x: true, y: 7 }; let mut n = 0; inline for f in fields_of::<G<bool>>() { n += v.[f].weigh(); } n" },
     .{ 14, "fn twice<T: Weigh>(t: &T, p: &(i32, i32)) -> i32 { let mut n = 0; inline for f in all(p) { n += t.weigh() + p.[f].weigh(); } n }", "twice(&3, &(4, 4))" },
+    // Each variant, its place, and the fields of the one a value has.
+    .{ 3, "", "let mut n = 0; inline for _ in variants_of::<Shape>() { n += 1; } n" },
+    .{ 3, "", "let mut n = 0usize; inline for v in variants_of::<Shape>() { n += v.index(); } n as i32" },
+    .{ 3, "", "let mut n = 0; inline for v in variants_of::<Shape>() { inline for _ in v.fields() { n += 1; } } n" },
+    .{ 1, "", "let s = Shape::Line(4); let mut n = 0; inline for v in variants_of::<Shape>() { match v.of(&s) { Maybe::Yes(_) => n += v.index() as i32, Maybe::No => {} } } n" },
+    .{ 1405, "fn all_fields(s: &Shape) -> i32 { let mut n = 0; inline for v in variants_of::<Shape>() { if let Maybe::Yes(x) = v.of(s) { inline for f in v.fields() { n += x.[f].weigh(); } } } n }", "all_fields(&Shape::Dot) + all_fields(&Shape::Line(5)) + 13 * all_fields(&Shape::Box { w: 0, solid: true }) + all_fields(&Shape::Box { w: 0, solid: true })" },
+    .{ 7, "pub enum One<T> { Only(T, i32) }", "let s = One::Only(3, 4); let mut n = 0; inline for v in variants_of::<One<i32>>() { if let Maybe::Yes(x) = v.of(&s) { inline for f in v.fields() { n += x.[f].weigh(); } } } n" },
     // The mark opens private fields to the loop.
     .{ 1, "", "let mut n = 0; inline for _ in fields_of::<Shown>() { n += 1; } n" },
 };
@@ -98,6 +124,10 @@ const refused = [_]Refused{
     .{ "member_escapes", "", "let p = p(); let v; inline for f in fields_of::<P>() { v = &p.[f]; } 0", "" },
     .{ "unsatisfied_bound", "pub struct Two { pub p: P, pub n: i32 }", "let v = Two { p: p(), n: 1 }; inline for f in fields_of::<Two>() { inline for g in all(&v.[f]) {} } 0", "n" },
     .{ "unsatisfied_bound", "", "let t = (1, Mute(2)); let mut n = 0; inline for f in all(&t) { n += t.[f].weigh(); } n", "1" },
+    .{ "no_method", "pub enum E { A(i32), B { mute: Mute } }", "let e = E::A(1); let mut n = 0; inline for v in variants_of::<E>() { if let Maybe::Yes(x) = v.of(&e) { inline for f in v.fields() { n += x.[f].weigh(); } } } n", "mute" },
+    .{ "unsatisfied_bound", "", "inline for _ in variants_of::<P>() {} 0", "" },
+    .{ "no_field", "", "let s = Shape::Dot; inline for v in variants_of::<Shape>() { s.[v]; } 0", "" },
+    .{ "GapExplicitDiscriminant", "pub enum E { A = 4 }", "let e = E::A; let mut n = 0; inline for v in variants_of::<E>() { if let Maybe::Yes(_) = v.of(&e) { n += 1; } } n", "" },
     // Found in one copy only, by ownership.
     .{ "moved", "struct Own<T>(T); pub struct W { pub a: i32, pub b: Mute } fn eat<T>(_t: T) {}", "let w = W { a: 1, b: Mute(2) }; inline for f in fields_of::<W>() { eat(w.[f]); eat(w.[f]); } 0", "b" },
     .{ "GapMemberCapture", "", "let p = p(); inline for f in fields_of::<P>() { let g = || { p.[f]; }; } 0", "" },
