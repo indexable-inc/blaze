@@ -17,6 +17,7 @@ const builtin = @import("builtin.zig");
 const specialize = @import("specialize.zig");
 pub const constItem = builtin.constItem;
 const integer = @import("integer.zig");
+const recursion = @import("../../recursion.zig");
 const Term = ty.Term;
 const Arg = ty.Arg;
 pub const Status = enum { yes, no, ambiguous, overflow };
@@ -167,7 +168,7 @@ const Attempt = struct { result: Result, args: Term = .no_args };
 /// from itself, yet passes the question on, as in `struct S(AtomicPtr<S>)`: `S: Sized` needs `<*mut S as P>::Storage`,
 /// whose impl needs `S: Sized`.
 const Cycle = enum { fails, passes, holds };
-const Frame = struct { key: Term, cycle: Cycle };
+const Frame = struct { key: Term, cycle: Cycle, above: ?*const Frame };
 /// A goal that holds if the goal at `low` of the stack does, which is not proved to the end yet.
 const Held = struct { low: usize, regional: bool, reads: bool };
 const Trial = struct { value: Term, turns: u128, regional: bool };
@@ -229,9 +230,10 @@ pub fn Solver(comptime Q: type) type {
         table: *infer.Table,
         cache: *Cache,
         env: Term,
-        /// rustc's own depth, when a crate has no `recursion_limit`: typenum's divisions need more than 96.
-        /// A crate that asks for more does not get it yet.
-        stack: [128]Frame = undefined,
+        /// The innermost open goal.
+        stack: ?*const Frame = null,
+        /// How many goals may be open: the crate's `recursion_limit`.
+        limit: usize = recursion.default,
         depth: usize = 0,
         // Branching searches can exhaust work long before exhausting stack.
         goal_limit: usize = 8192,
@@ -257,7 +259,7 @@ pub fn Solver(comptime Q: type) type {
         /// The two impls that this solver compares.
         ordering: ?*specialize.Pair = null,
         pub fn init(q: Q, table: *infer.Table, cache: *Cache, env: Term) Self {
-            return .{ .ts = table.ts, .q = q, .table = table, .cache = cache, .env = env };
+            return .{ .ts = table.ts, .q = q, .table = table, .cache = cache, .env = env, .limit = recursion.of(q) };
         }
         pub fn closure(s: *Self, d: Def) !query.Callable {
             // The signature of a closure in the body that this table checks can still hold variables. Any
@@ -366,7 +368,8 @@ pub fn Solver(comptime Q: type) type {
                     };
                 }
             };
-            if (s.depth == s.stack.len or s.remaining == 0) return overflow(g);
+            if (comptime @hasField(@TypeOf(s.q.*), "deepest")) s.q.deepest = @max(s.q.deepest, s.depth);
+            if (s.depth >= s.limit or s.remaining == 0) return overflow(g);
             s.remaining -= 1;
             const left = s.remaining;
             const key = if (s.ts.flags(g).has_infer) blk: {
@@ -407,9 +410,9 @@ pub fn Solver(comptime Q: type) type {
             // From here up, a cycle back to a goal proves it.
             var proves = s.depth;
             var i = s.depth;
-            while (i > 0) {
+            var open = s.stack;
+            while (open) |above| : (open = above.above) {
                 i -= 1;
-                const above = s.stack[i];
                 all = all and above.cycle != .fails;
                 if (all) proves = i;
                 if (above.key == key) {
@@ -445,9 +448,13 @@ pub fn Solver(comptime Q: type) type {
             const inside = s.held.count();
             errdefer s.held.shrinkRetainingCapacity(inside);
             defer if (place == 0) s.held.clearAndFree(s.table.a);
-            s.stack[s.depth] = .{ .key = key, .cycle = cycle };
+            const frame: Frame = .{ .key = key, .cycle = cycle, .above = s.stack };
+            s.stack = &frame;
             s.depth += 1;
-            defer s.depth -= 1;
+            defer {
+                s.stack = frame.above;
+                s.depth -= 1;
+            }
             const snap = s.table.snapshot();
             errdefer s.table.rollback(snap);
             if (comptime @import("builtin").is_test) if (s.depth == 1) {
@@ -485,7 +492,8 @@ pub fn Solver(comptime Q: type) type {
             // every goal that something below came back to: `low` where the cycle proved it, `turns` where it did not.
             // If none is above this goal, then neither a yes nor a no can change with who asks: asked alone, the same
             // cycles end at the same goals. What was asked on the way is not closed by this, and has its own test here.
-            const closed = s.low >= place and s.turns & (bit(place) - 1) == 0;
+            const own_bit = if (place <= shared_bit) bit(place) else 0;
+            const closed = s.low >= place and s.turns & ~own_bit == 0;
             if (result.status != .yes) {
                 s.held.shrinkRetainingCapacity(inside);
                 // The next goal at this depth is another one.
@@ -509,7 +517,7 @@ pub fn Solver(comptime Q: type) type {
                     if (!kept.found_existing) kept.value_ptr.* = .{ .low = s.low, .regional = regional, .reads = !independent };
                 }
             }
-            s.turns &= ~bit(place);
+            s.turns &= ~own_bit;
             // Without an answer nothing is kept: a coinductive goal above may still give one.
             if (closed) switch (result.status) {
                 .yes, .no => s.cycles = before,
@@ -564,9 +572,11 @@ pub fn Solver(comptime Q: type) type {
             defer opened.ids.deinit(s.ts.allocator());
             return eq(s.table, g, try opened.visit(found));
         }
+        /// All goals from this place on share the last bit. While it is set, one of them counts as open until the
+        /// goal at `shared_bit` ends, so an answer can be found again needlessly but is never kept wrongly.
+        const shared_bit = @bitSizeOf(@FieldType(Self, "turns")) - 1;
         fn bit(place: usize) u128 {
-            comptime std.debug.assert(@typeInfo(@FieldType(Self, "stack")).array.len <= @bitSizeOf(@FieldType(Self, "turns")));
-            return @as(u128, 1) << @intCast(place);
+            return @as(u128, 1) << @intCast(@min(place, shared_bit));
         }
         /// What was found while the goal at `place` was open says nothing after it.
         fn finish(s: *Self, place: usize) void {

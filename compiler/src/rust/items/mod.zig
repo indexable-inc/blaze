@@ -168,6 +168,10 @@ pub fn Database(comptime Names: type) type {
             types: ty.Types,
             lane: u32,
             current: ids.Crate,
+            /// Set while this makes instances: the limit of the program's root. See `recursion.zig`.
+            program_limit: ?usize = null,
+            /// The most goals that were open at once, since who reads it cleared it.
+            deepest: usize = 0,
             query_scratch: ?A = null,
             faults: std.ArrayList(cache.Fault) = .empty,
             stack: std.ArrayList(cache.Step) = .empty,

@@ -4,7 +4,7 @@
 //! What a result depends on, and so what a key that outlives the database has to hold:
 //! - the definition's syntax after expansion, with every name in it resolved. This includes the
 //!   anonymous constants inside, which are checked with it, and the traits in scope at each block;
-//! - the edition of its crate;
+//! - the edition of its crate and its `recursion_limit` (`recursion.zig`);
 //! - each item answer the check read, by (definition, topic): `types/cache.zig` answers them all;
 //! - each lookup in the impl index, by its key and not by what it found: a new impl changes an
 //!   answer that was empty;

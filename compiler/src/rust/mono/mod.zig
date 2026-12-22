@@ -38,6 +38,7 @@ const Sections = sections.Sections;
 const calls = code.calls;
 const unrolling = @import("expand.zig");
 pub const record = @import("record.zig");
+const recursion = @import("../recursion.zig");
 const places = @import("../code/places.zig");
 const slices = @import("../code/slices.zig");
 const witness = @import("../types/witness.zig");
@@ -1035,6 +1036,9 @@ pub const Queue = struct {
         const source = if (self.shared[tys.layerOf(job.key)]) |*s| s else return false;
         const known = try source.find(self, job.key);
         if (known.result == .private) return false;
+        // Records are made at the default limit. Below what a goal needed, or where one hit it, the answer can be another.
+        const limit = recursion.of(self.q);
+        if (limit != recursion.default and known.deepest >= @min(limit, recursion.default)) return false;
         const numbers = try self.a.alloc(Linked.Number, known.needs.len);
         for (known.needs, numbers) |need, *to| to.* = try self.provide(need, job.depth) orelse return false;
         const linked = try self.a.create(Linked);
@@ -1459,6 +1463,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     var q = db.worker(db.types.allocator(), 0);
     defer bodies.stored.release(&q);
     q.current = root.options.id;
+    q.program_limit = recursion.ofCrate(root);
     // A query reports its own reason and returns only that it did.
     errdefer if (out.fault == null and q.faults.items.len != 0) {
         out.fault = q.faults.items[q.faults.items.len - 1].reason;
