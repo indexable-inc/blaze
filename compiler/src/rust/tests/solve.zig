@@ -1502,6 +1502,14 @@ test "rust.body what a value's own parts say comes before what a bound in scope 
     try capture.end();
 }
 
+test "rust.types an impl's value for an associated type answers before what the trait declares of it" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} struct A; struct B; struct C; trait Ad<R>{type O;} impl Ad<A> for A{type O=B;} impl Ad<A> for B{type O=C;} trait S{type P;} impl S for A{type P=u8;} impl S for B{type P=u8;} impl S for C{type P=u8;} trait M:Z{type C:Ad<Self,O=Self::U>; type U:S;} impl<T:Ad<A>> M for T where T::O:S+Ad<T>,<T::O as Ad<T>>::O:S{type C=T::O; type U=<Self::C as Ad<T>>::O;} trait K{} impl K for u8{} fn k<T:K>(){}" };
+    t.row("fn f(){k::<<<A as M>::U as S>::P>()}", null);
+    t.row("fn f(x:<A as M>::U)->C{x}", null);
+    t.row("fn f(x:<A as M>::U)->B{x}", .mismatched_types);
+    t.row("fn f<T:M>(x:<T::C as Ad<T>>::O)->T::U{x}", null);
+    t.row("fn f<T:M>(x:<T::C as Ad<T>>::O)->T::C{x}", .mismatched_types);
+    try t.end();
 // rustc says the same of each: a block ends its tail's temporaries where the edition that wrote it does.
 test "rust.flow a macro's block keeps the edition of the crate that wrote the macro" {
     const dep = "#[lang=\"sized\"] pub trait Sized{} #[lang=\"copy\"] pub trait Copy{} impl Copy for i32{} #[macro_export] macro_rules! tail{($x:expr)=>{{let n=1; pass(&$x)}}} #[macro_export] macro_rules! same{($x:expr)=>{$x}}";
