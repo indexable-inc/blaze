@@ -244,18 +244,37 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     if (expected.len != 0 and expected.len != x.params.len + 1) return c.fault(e, .mismatched_types, .err, hint.?);
     const args = try c.a.alloc(ty.Arg, x.params.len + 1);
     var elided: u32 = 0;
+    // Set once the source names a lifetime, which the closure takes from around it.
+    var outside = false;
+    var own: Own = .{ .ts = c.ts };
+    const quantified = try c.a.alloc(ty.Arg, args.len);
+    const raw = try c.a.alloc(ty.Arg, args.len);
     for (x.params, 0..) |p, i| {
         const v = if (p.ty.unwrap()) |node| blk: {
+            const before = c.annotations.items.len;
             const written = try annotation(c, node, .{ .pat = p.pat }, regions);
             elided += try erasedRegions(c.ts, written);
+            const names = c.annotations.items.len > before and c.ts.flags(c.annotations.items[before].ty).has_region;
+            outside = outside or names;
+            quantified[i] = .of(.ty, try own.visit(if (names) c.annotations.items[before].ty else written));
+            raw[i] = .of(.ty, if (names) c.annotations.items[before].ty else written);
             break :blk written;
         } else if (expected.len != 0) expected[i].term() else try c.fresh(.general);
         args[i] = .of(.ty, v);
+        if (p.ty == .none) {
+            quantified[i] = args[i];
+            raw[i] = args[i];
+        }
         try pattern(c, p.pat, v, .move);
     }
     const saved = c.output;
     defer c.output = saved;
-    c.output = if (x.ret.unwrap()) |node| try annotation(c, node, .{ .expr = e }, regions) else if (expected.len != 0) expected[x.params.len].term() else try c.fresh(.general);
+    var result_raw: ?T = null;
+    c.output = if (x.ret.unwrap()) |node| blk: {
+        result_raw = try c.lowered(node);
+        if (regions != 0 and c.ts.flags(result_raw.?).has_region) return error.HigherRankedClosureAnnotation;
+        break :blk c.ty_nodes[@backingInt(node)];
+    } else if (expected.len != 0) expected[x.params.len].term() else try c.fresh(.general);
     const saved_frame = c.suspension;
     defer c.suspension = saved_frame;
     c.suspension = try @import("coroutine.zig").begin(c, x, args);
@@ -267,8 +286,16 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     if (calls_const) c.const_context = if (x.is_const) .maybe else .not;
     _ = try c.expr(x.body, c.output);
     args[x.params.len] = .of(.ty, c.output);
+    quantified[x.params.len] = args[x.params.len];
+    raw[x.params.len] = .of(.ty, result_raw orelse c.output);
+    // Only the body around the closure knows the lifetimes that it names.
+    if (outside or result_raw != null) try c.annotate(try c.ts.list(raw), .{ .signature = e });
+    if (regions == 0 and outside) {
+        elided = own.count;
+        named = try c.ts.list(quantified);
+    }
     const sig = try c.ts.make(.{ .sig = .{ .tys = try c.ts.list(args), .flags = .{}, .abi = .empty } });
-    var out: t.Closure = .{ .def = x.def, .kind = kind, .signature = .{ .regions = if (regions != 0) regions else elided, .sig = sig, .constness = if (x.is_const) .const_ else .not, .bound = if (regions != 0) named else .no_args }, .captures = &.{} };
+    var out: t.Closure = .{ .def = x.def, .kind = kind, .signature = .{ .regions = if (regions != 0) regions else elided, .sig = sig, .constness = if (x.is_const) .const_ else .not, .bound = named }, .captures = &.{} };
     try capture(c, &scope, x, &out);
     const result = try @import("coroutine.zig").resultType(c, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
@@ -276,6 +303,30 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     try out.record(&c.table);
     return result;
 }
+
+/// Binds what an annotation leaves out, and erases what it names.
+const Own = struct {
+    ts: ty.Types,
+    count: u32 = 0,
+    depth: u32 = 0,
+    pub fn visit(w: *Own, x: T) anyerror!T {
+        switch (w.ts.get(x)) {
+            .re_erased => {
+                if (w.depth != 0) return x;
+                defer w.count += 1;
+                return w.ts.make(.{ .re_bound = .{ .depth = 0, .index = w.count } });
+            },
+            .re_bound => |b| return if (b.depth < w.depth) x else .re_erased,
+            .re_static, .re_param, .re_infer, .re_placeholder => return .re_erased,
+            .fn_ptr, .dynamic => {
+                w.depth += 1;
+                defer w.depth -= 1;
+                return fold.mapChildren(w.ts, x, w);
+            },
+            else => return fold.mapChildren(w.ts, x, w),
+        }
+    }
+};
 
 const eq = @import("../../types/relate.zig").eq;
 const Bound = struct { self: T, input: T, output: ?T, kind: ty.ClosureKind };

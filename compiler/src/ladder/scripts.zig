@@ -1,6 +1,7 @@
 //! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts DIR [--all] [--top=25]
 //! Compiles the build scripts that the pinned sysroot and the first 300 roots
 //! of DIR/top5000.tsv need (every root with --all), and runs each one confined.
+//! Compiles the programs that run their macro crates too, which later rungs start.
 //! Every later rung reads the stored outputs from DIR/host. Work already
 //! stored is not repeated. Run the installed program, not a build step: a long
 //! run must not hold one of the Mac's build slots. A refused script keeps "gap: build outputs".
@@ -71,17 +72,11 @@ const Live = struct {
             var ready = true;
             for (units[index].dependencies) |dep| {
                 if (units[dep.unit].target.kind != .proc_macro) continue;
-                const macros = host.images.macroProgram(keys[dep.unit]);
-                if (l.known(macros)) |r| {
+                if (l.known(host.images.macroProgram(keys[dep.unit]))) |r| {
                     l.builder.diagnostic = r.detail;
                     return error.MacroCrateRefused;
                 }
-                if (try files.hasFile(l.io, try l.builder.store.program(l.a, macros))) continue;
-                ready = false;
-                const name = try std.fmt.allocPrint(l.keep, "the macros of {s}-{s}", .{ units[dep.unit].package.name, units[dep.unit].package.version });
-                if (try l.want(macros, name)) continue;
-                errdefer _ = l.wanted.swapRemove(macros);
-                try l.builder.prepareMacros(l.a, units, dep.unit, macros, outputs);
+                if (!try l.macros(units, dep.unit, keys[dep.unit], outputs)) ready = false;
             }
             if (ready and !try l.want(id, try l.script(units[index]))) {
                 errdefer _ = l.wanted.swapRemove(id);
@@ -95,6 +90,18 @@ const Live = struct {
         return result;
     }
 
+    /// True when the program that runs the macros of unit `index` exists.
+    fn macros(l: *Live, units: []const Unit, index: usize, key: [32]u8, outputs: []const ?host.Output) !bool {
+        const id = host.images.macroProgram(key);
+        if (try files.hasFile(l.io, try l.builder.store.program(l.a, id))) return true;
+        const name = try std.fmt.allocPrint(l.keep, "the macros of {s}-{s}", .{ units[index].package.name, units[index].package.version });
+        if (try l.want(id, name)) return false;
+        errdefer _ = l.wanted.swapRemove(id);
+        l.builder.diagnostic = "";
+        try l.builder.prepareMacros(l.a, units, index, id, outputs);
+        return false;
+    }
+
     fn script(l: *Live, unit: Unit) !S {
         return std.fmt.allocPrint(l.keep, "{s}-{s}", .{ unit.package.name, unit.package.version });
     }
@@ -104,8 +111,21 @@ const Live = struct {
         l.a = a;
         l.package = package;
         l.waits = false;
-        const outputs = try l.cache.collect(a, l.builder.store.compiler, plan.units, plan.needed, l);
-        return .{ .outputs = outputs, .waits = l.waits };
+        const found = try l.cache.collect(a, l.builder.store.compiler, plan.units, plan.needed, l);
+        for (found.macros, plan.needed, 0..) |key, needed, i| {
+            // A script's own macros were wanted with it.
+            if (!needed) continue;
+            const id = host.images.macroProgram(key orelse continue);
+            if (l.known(id) != null) continue;
+            const ready = l.macros(plan.units, i, key.?, found.outputs) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                const name = try std.fmt.allocPrint(l.keep, "the macros of {s}-{s}", .{ plan.units[i].package.name, plan.units[i].package.version });
+                try l.refuse(id, .{ .script = name, .err = err, .plans = 1, .last = package, .detail = l.builder.diagnostic });
+                continue;
+            };
+            if (!ready) l.waits = true;
+        }
+        return .{ .outputs = found.outputs, .waits = l.waits };
     }
 
     /// Compiles everything wanted, first what most packages wait for.
@@ -117,8 +137,10 @@ const Live = struct {
             }
         };
         l.wanted.sort(Order{ .values = l.wanted.values() });
-        var crew: Crew = .{ .io = l.io, .builder = &l.builder, .ids = l.wanted.keys(), .work = l.wanted.values() };
+        var crew: Crew = .{ .io = l.io, .builder = &l.builder, .ids = l.wanted.keys(), .work = l.wanted.values(), .w = l.w };
         const start = now();
+        try l.w.print("compiling {d} programs, {d} at a time\n", .{ crew.ids.len, @min(width, crew.ids.len) });
+        try l.w.flush();
         var group: Io.Group = .init;
         for (0..@min(width, crew.ids.len)) |_| group.async(l.io, Crew.run, .{&crew});
         try group.await(l.io);
@@ -130,9 +152,21 @@ const Live = struct {
             try l.refuse(id, .{ .script = work.script, .err = error.BuildScriptDoesNotCompile, .detail = detail });
         }
         l.compiled += crew.ids.len;
-        try l.w.print("compiled {d} scripts in {d:.1} s, {d:.1} s one after another\n", .{ crew.ids.len, @as(f64, @floatFromInt(now() - start)) / 1e9, @as(f64, @floatFromInt(ns)) / 1e9 });
+        try l.w.print("compiled {d} programs in {d:.1} s, {d:.1} s one after another\n", .{ crew.ids.len, @as(f64, @floatFromInt(now() - start)) / 1e9, @as(f64, @floatFromInt(ns)) / 1e9 });
         try l.w.flush();
         l.wanted.clearRetainingCapacity();
+    }
+
+    /// Readers move to these outputs. They stay with a store that has more until this run is over.
+    fn commit(l: *Live, over: bool) !void {
+        var store = l.builder.store;
+        store.count = l.ran.count();
+        const before = try host.images.Store.open(l.keep, l.io, store.home);
+        if (before) |b| if (b.count > store.count) {
+            if (over) try l.w.print("readers keep the {d} outputs of tools {s}: this run has {d}. Run it with the roots of the larger run (--all).\n", .{ b.count, b.tools[0..8], store.count });
+            return;
+        };
+        try store.commit(l.keep);
     }
 
     fn refuse(l: *Live, id: [32]u8, refusal: Refusal) !void {
@@ -159,6 +193,8 @@ const Crew = struct {
     builder: *const host.images.Builder,
     ids: []const [32]u8,
     work: []Wanted,
+    w: *Io.Writer,
+    done: usize = 0,
     next: std.atomic.Value(usize) = .init(0),
     lock: Io.Mutex = .init,
     arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
@@ -185,6 +221,9 @@ const Crew = struct {
 
     fn keep(c: *Crew, i: usize, answer: anyerror!?S) !void {
         if (try answer) |text| c.work[i].detail = try c.arena.allocator().dupe(u8, text);
+        c.done += 1;
+        try c.w.print("  {d}/{d} {s} in {d:.1} s{s}{s}\n", .{ c.done, c.ids.len, c.work[i].script, @as(f64, @floatFromInt(c.work[i].ns)) / 1e9, if (c.work[i].detail == null) "" else ": does not compile: ", std.mem.trim(u8, c.work[i].detail orelse "", " \r\n") });
+        try c.w.flush();
     }
 };
 
@@ -197,7 +236,15 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8
     const dir = try Io.Dir.cwd().realPathFileAlloc(io, home, keep);
     const store_dir = try path.join(keep, &.{ dir, "host" });
     try Io.Dir.cwd().createDirPath(io, store_dir);
-    const guard = try Io.Dir.cwd().createFile(io, try path.join(keep, &.{ store_dir, "lock" }), .{ .truncate = false, .lock = .exclusive });
+    const lock = try path.join(keep, &.{ store_dir, "lock" });
+    const guard = Io.Dir.cwd().createFile(io, lock, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.WouldBlock => blk: {
+            try w.writeAll("waiting for another --scripts run\n");
+            try w.flush();
+            break :blk try Io.Dir.cwd().createFile(io, lock, .{ .truncate = false, .lock = .exclusive });
+        },
+        else => return err,
+    };
     defer guard.close(io);
     const user = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
     const bin = try std.process.executableDirPathAlloc(io, keep);
@@ -210,7 +257,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8
     var failed: usize = 0;
     const base = try session.pinned(keep);
     {
-        const plan = try @import("../project/library.zig").plan(scratch.allocator(), io, base);
+        const plan = try @import("../project/library.zig").plan(scratch.allocator(), io, base, .{});
         const outputs = while (true) {
             const round = try live.replay(scratch.allocator(), std.math.maxInt(usize), &plan);
             if (!round.waits) break round.outputs;
@@ -251,6 +298,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8
             left += 1;
         }
         waiting.items.len = left;
+        try live.commit(left == 0);
         if (left != 0) try live.compile();
     }
     try w.print("build scripts: {d} have outputs, {d} refused; {d} compiled and {d} started now; {d} of {d} roots not planned\n", .{ live.ran.count(), live.refusals.count(), live.compiled, cache.executions, failed, packages.items.len });

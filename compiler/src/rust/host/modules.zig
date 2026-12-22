@@ -76,6 +76,8 @@ pub fn siblings(a: A, io: std.Io, unit: Unit) ![]const S {
 
 pub const Planner = struct {
     roots: std.StringHashMapUnmanaged(Digest) = .empty,
+    /// By unit.
+    macro_units: std.AutoHashMapUnmanaged(usize, void) = .empty,
     compiler: Digest,
     io: std.Io,
     a: A,
@@ -98,13 +100,17 @@ pub const Planner = struct {
             }
             sources = finish(&h);
         }
-        // A script holds the text its macros gave, so it follows what ran them.
-        if (unit.target.kind == .proc_macro) if (self.cache) |cache| {
+        // A script is compiled with the text its macros gave, so it follows what ran them.
+        // The macro crate does not: its program is the same whoever starts it.
+        if (unit.target.kind == .build) if (self.cache) |cache| for (unit.dependencies) |dep| {
+            if (!self.macro_units.contains(dep.unit)) continue;
             var h = Hash.init(.{});
             add(&h, &sources);
-            add(&h, cache.tools);
+            add(&h, cache.macros);
             sources = finish(&h);
+            break;
         };
+        if (unit.target.kind == .proc_macro) try self.macro_units.put(self.a, earlier.len, {});
         return module(unit, .{ .compiler = self.compiler, .sources = sources, .script_result = script_result }, earlier);
     }
 };

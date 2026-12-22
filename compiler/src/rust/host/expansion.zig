@@ -21,6 +21,20 @@ fn originFor(spans: []const Tokens.Origin, span: b.Span) !Tokens.Origin {
     return origin;
 }
 
+/// The origins of every span of an answer: the sent ones, then the derived.
+pub fn allOrigins(a: A, sent: []const Tokens.Origin, derived: []const @import("server.zig").Derived) ![]const Tokens.Origin {
+    if (derived.len == 0) return sent;
+    const out = try a.alloc(Tokens.Origin, sent.len + derived.len);
+    @memcpy(out[0..sent.len], sent);
+    for (out[sent.len..], derived) |*o, d| {
+        const context = try originFor(sent, d.context);
+        o.* = .{ .span = (try originFor(sent, d.place)).span, .context = context.context, .edition = context.edition };
+    }
+    return out;
+}
+
+const dollar_crate = "$crate";
+
 fn identifier(symbol: S) !TokenTag {
     if (symbol.len == 0) return error.EmptyMacroIdentifier;
     const token = Index.nextToken(false, symbol);
@@ -76,7 +90,7 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
     const groups = @import("groups.zig");
     try groups.validate(frame, spans.len);
     var stack: groups.Stack = .{};
-    const origins = try a.alloc(Tokens.Origin, 2 * count + 1);
+    const from = try a.alloc(Tokens.Origin, 2 * count + 1);
     const tags = try a.alloc(TokenTag, 2 * count + 1);
     const text = try a.alloc(ids.Symbol, 2 * count + 1);
     var scratch: std.ArrayList(u8) = .empty;
@@ -85,7 +99,7 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
     var written: usize = 0;
     while (true) : (written += 1) {
         while (try stack.pop(consumed)) |end| {
-            origins[written] = try originFor(spans, end.close);
+            from[written] = try originFor(spans, end.close);
             tags[written] = switch (end.delimiter) {
                 .paren => .r_paren,
                 .brace => .r_brace,
@@ -102,8 +116,16 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
         consumed += 1;
         switch (tree) {
             .ident => |v| {
-                origins[written] = try originFor(spans, v.span);
+                from[written] = try originFor(spans, v.span);
+                if (std.mem.eql(u8, v.symbol, dollar_crate)) {
+                    if (from[written].context == .root) return error.UnboundMacroCrate;
+                    tags[written] = .kw_crate;
+                    text[written] = try symbols.intern("crate");
+                    continue;
+                }
                 const tag = try identifier(v.symbol);
+                // Only `$crate` names the crate of its macro.
+                if (tag == .kw_crate) from[written].context = .root;
                 tags[written] = switch (v.prefix) {
                     .normal => tag,
                     .raw => .raw_ident,
@@ -112,7 +134,7 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
                 text[written] = try symbols.intern(v.symbol);
             },
             .literal => |v| {
-                origins[written] = try originFor(spans, v.span);
+                from[written] = try originFor(spans, v.span);
                 tags[written] = try literal(a, &scratch, v);
                 text[written] = try symbols.intern(scratch.items);
             },
@@ -132,7 +154,7 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
                     try scratch.appendSlice(a, next.ident.symbol);
                     tags[written] = .lifetime;
                     text[written] = try symbols.intern(scratch.items);
-                    origins[written] = first;
+                    from[written] = first;
                     consumed += 1;
                     continue;
                 }
@@ -159,13 +181,13 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
                     first.joint = part.joint;
                     consumed += 1;
                 }
-                origins[written] = first;
+                from[written] = first;
                 tags[written] = @fromBackingInt(@backingInt(tok.tag));
                 text[written] = .empty;
             },
             .group => |g| {
                 try stack.push(g, consumed, count);
-                origins[written] = try originFor(spans, g.open);
+                from[written] = try originFor(spans, g.open);
                 tags[written] = switch (g.delimiter) {
                     .paren => .l_paren,
                     .brace => .l_brace,
@@ -177,10 +199,10 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
         }
     }
     if (r.rest.len != 0) return error.TrailingBridgeData;
-    origins[written] = call;
+    from[written] = call;
     tags[written] = .eof;
     text[written] = .empty;
-    return .{ .tags = tags[0 .. written + 1], .text = text[0 .. written + 1], .origin = origins[0 .. written + 1], .edition = call.edition };
+    return .{ .tags = tags[0 .. written + 1], .text = text[0 .. written + 1], .origin = from[0 .. written + 1], .edition = call.edition };
 }
 
 test "rust.host literal spellings and joint operator origins" {
@@ -222,6 +244,34 @@ test "rust.host literal spellings and joint operator origins" {
     try t.expectEqualSlices(TokenTag, &.{ .shr_eq, .slash, .slash, .lifetime, .eof }, out.tags);
     try t.expectEqualStrings("'a", symbols.get(out.text[3]));
     try t.expect(out.origin.?[1].joint and !out.origin.?[0].joint);
+}
+
+test "rust.host $crate keeps its macro, and a written crate has none" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    const root = Tokens.Origin{ .context = .root, .edition = .rust2021, .span = .{ .buffer = @fromBackingInt(0), .token = 0 } };
+    var made = root;
+    made.context = @fromBackingInt(7);
+    made.span.token = 1;
+    const word = try symbols.intern("crate");
+    const view = try tt.index(a, symbols, .{ .tags = &.{ .kw_crate, .kw_crate, .eof }, .text = &.{ word, word, .empty }, .origin = &.{ root, made, root }, .edition = .rust2021 }, @fromBackingInt(0));
+    var storage: [256]u8 = undefined;
+    const frame = try input(&storage, view, 0, &.{ .{ .token = @fromBackingInt(1) }, .{ .token = @fromBackingInt(2) } });
+    const out = try tokens(a, symbols, frame, &.{ root, made }, root);
+    try t.expectEqualSlices(TokenTag, view.tokens.tags, out.tags);
+    for ([_]ids.Context{ .root, made.context }, out.origin.?[0..2]) |context, origin| try t.expectEqual(context, origin.context);
+    // A bare `crate` at the macro's own span is still the caller's.
+    const plain = try b.encode(&storage, &.{.{ .ident = .{ .symbol = "crate", .prefix = .normal, .span = @fromBackingInt(2) } }});
+    try t.expectEqual(ids.Context.root, (try tokens(a, symbols, plain, &.{ root, made }, root)).origin.?[0].context);
+    const unbound = try b.encode(&storage, &.{.{ .ident = .{ .symbol = dollar_crate, .prefix = .normal, .span = @fromBackingInt(1) } }});
+    try t.expectError(error.UnboundMacroCrate, tokens(a, symbols, unbound, &.{ root, made }, root));
+    const both = try allOrigins(a, &.{ root, made }, &.{.{ .place = @fromBackingInt(1), .context = @fromBackingInt(2) }});
+    try t.expectEqual(made.context, both[2].context);
+    try t.expectEqual(root.span, both[2].span);
 }
 
 pub fn checkGenerated(a: A, frames: []const S) !void {
@@ -304,7 +354,8 @@ pub fn input(storage: []u8, view: tt.View, start: u32, spans: []const InputSpan)
         }
         const word = view.word(i);
         if (tt.ident(tag)) {
-            try w.tree(.{ .ident = .{ .symbol = word, .prefix = if (tag == .raw_ident) .raw else .normal, .span = span.token } });
+            const bound = tag == .kw_crate and view.tokens.context(i) != .root;
+            try w.tree(.{ .ident = .{ .symbol = if (bound) dollar_crate else word, .prefix = if (tag == .raw_ident) .raw else .normal, .span = span.token } });
         } else if (tag == .lifetime) {
             if (word.len < 2 or word[0] != '\'') return error.InvalidMacroLifetime;
             const raw = std.mem.startsWith(u8, word, "'r#");

@@ -8,6 +8,7 @@ comptime {
     _ = @import("backend_tests/gpu.zig");
     _ = @import("backend_tests/instructions.zig");
     _ = @import("backend_tests/jit_runtime.zig");
+    _ = @import("backend_tests/linux.zig");
     _ = @import("backend_tests/loops.zig");
     _ = @import("backend_tests/optimizer.zig");
     _ = @import("backend_tests/parallel.zig");
@@ -33,7 +34,6 @@ comptime {
     _ = @import("codegen/debug_sidecar_tests.zig");
     _ = @import("codegen/dep_fn_cache.zig");
     _ = @import("codegen/dep_fn_cache_tests.zig");
-    _ = @import("codegen/elf64.zig");
     _ = @import("codegen/executable_memory.zig");
     _ = @import("codegen/fn_summary.zig");
     _ = @import("codegen/inline_asm.zig");
@@ -85,6 +85,7 @@ comptime {
     _ = @import("ladder/render.zig");
     _ = @import("ladder/score.zig");
     _ = @import("project/commands.zig");
+    _ = @import("project/confined.zig");
     _ = @import("project/files.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
@@ -118,10 +119,12 @@ comptime {
     _ = @import("rust/flow/drops/coroutine.zig");
     _ = @import("rust/flow/drops/glue.zig");
     _ = @import("rust/flow/validate.zig");
+    _ = @import("rust/host/batch.zig");
     _ = @import("rust/host/bridge.zig");
     _ = @import("rust/host/diagnostics.zig");
     _ = @import("rust/host/directives.zig");
     _ = @import("rust/host/environment.zig");
+    _ = @import("rust/host/expander.zig");
     _ = @import("rust/host/expansion.zig");
     _ = @import("rust/host/groups.zig");
     _ = @import("rust/host/images.zig");
@@ -166,6 +169,7 @@ comptime {
     _ = @import("rust/names/late.zig");
     _ = @import("rust/names/match.zig");
     _ = @import("rust/names/modules.zig");
+    _ = @import("rust/names/proc.zig");
     _ = @import("rust/names/transcribe.zig");
     _ = @import("rust/names/tt.zig");
     _ = @import("rust/package/build_inputs.zig");
@@ -214,7 +218,6 @@ comptime {
     _ = @import("rust/tests/comptime.zig");
     _ = @import("rust/tests/convention.zig");
     _ = @import("rust/tests/effects.zig");
-    _ = @import("rust/tests/elf.zig");
     _ = @import("rust/tests/flow.zig");
     _ = @import("rust/tests/flow/adjust.zig");
     _ = @import("rust/tests/flow/drops.zig");

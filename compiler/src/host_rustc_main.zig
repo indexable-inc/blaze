@@ -55,14 +55,14 @@ fn answer(a: A, args: []const S, out: S, env: *const std.process.Environ.Map) !p
         const base = env.get("BLAZE_LIBRARY") orelse return error.MissingProbeLibrary;
         var flags: std.ArrayList(S) = .empty;
         var values: std.ArrayList(Value) = .empty;
-        for (try cfg.flags(triple)) |flag| {
+        for (try cfg.flags(triple, .target)) |flag| {
             if (std.mem.findScalar(u8, flag, '=')) |eq| {
                 try values.append(a, .{ .key = flag[0..eq], .value = std.mem.trim(u8, flag[eq + 1 ..], "\"") });
             } else try flags.append(a, flag);
         }
         ctx.cfg = .{ .flags = flags.items, .values = values.items };
         var session = try Session.init(a, &.{});
-        var plan = try Session.sysroot(a, files, base, read);
+        var plan = try Session.sysroot(a, files, base, .{ .host = ctx.host, .target = triple }, read);
         const recorded = env.get("BLAZE_LIBRARY_OUTPUTS") orelse return error.MissingProbeLibrary;
         const scripts = try a.alloc(?host.Output, plan.units.len);
         @memset(scripts, null);

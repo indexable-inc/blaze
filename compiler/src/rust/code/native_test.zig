@@ -514,7 +514,7 @@ pub fn checkC(comptime convention: Target, ts: ty.Types, target: usize, kinds: [
     } };
     try t.expectError(error.GapAbi, lower(a, ts, &caller));
     var module: ssa.Module = .{};
-    const id = try module.addFunction(a, try api.lowerWith(a, ts, &caller, .{ .c_abi = abi, .target = convention }));
+    const id = try module.addFunction(a, try api.lowerWith(a, ts, &caller, .{ .c_abi = .only(abi), .target = convention }));
     var code = try publishAbi(a, &module, convention);
     defer code.deinit();
     const run = try code.getFn(*const fn (usize, u64, u64) callconv(callerConvention(convention)) u64, id);
@@ -629,5 +629,4 @@ test {
     _ = @import("constants.zig");
     _ = @import("records.zig");
     _ = @import("../../codegen/macho.zig");
-    _ = @import("../../codegen/elf64.zig");
 }

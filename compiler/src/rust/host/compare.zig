@@ -4,7 +4,7 @@ const host = @import("mod.zig");
 const native = @import("../mono/native.zig");
 const scratchDir = native.scratchDir;
 const rustc = native.rustc;
-const Image = @import("../../codegen/aarch64/types.zig").CompiledModule;
+const Image = @import("../../codegen/executable.zig").Image;
 const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
@@ -38,7 +38,7 @@ pub fn compareConfined(a: A, io: Io, worker: S, name: S, unit: @import("../packa
     const oracle = try join(tmp, &.{ dir, "oracle" });
     const linked = try join(tmp, &.{ dir, "linked" });
     try rustc(tmp, io, panic, &.{ "--edition=2024", "-lSystem", "--extern", try std.fmt.allocPrint(tmp, "{s}={s}", .{ name, lib }), main, "-o", oracle });
-    try @import("../../codegen/macho.zig").writeExecutableFile(tmp, io, linked, image, entry, "program");
+    try image.write(tmp, io, linked, entry, "program");
     var outputs: [2]S = undefined;
     for ([_]S{ oracle, linked }, [_]S{ "oracle-out", "linked-out" }, &outputs) |exe, leaf, *text| {
         const out = try join(tmp, &.{ dir, leaf });

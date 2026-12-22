@@ -70,7 +70,7 @@ pub fn compile(a: Allocator, module: *const ssa.Module) !arm.CompiledModule {
             f.insts.set(i, .{ .op = .extern_addr, .ty = .ptr, .lhs = try input.internExternSym(tmp, &name) });
         }
     }
-    return arm.compileModule(a, &input, if (builtin.os.tag == .linux) .linux_jit else .native, .native());
+    return arm.compileModule(a, &input, if (builtin.os.tag == .linux) .linux else .native, .native());
 }
 
 fn relocate(m: *arm.CompiledModule) !void {

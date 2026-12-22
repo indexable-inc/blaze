@@ -38,13 +38,14 @@ pub const Edge = struct { from: Node, to: Node, guess: bool = false, at: @FieldT
 /// lifetime at once, so nothing made before it can depend on it. A `thread`
 /// one is the address of a thread-local: it outlives nothing but this body.
 /// A projection also outlives what everything that flows into `args` outlives.
-pub const Rigid = struct { node: Node, placeholder: bool = false, thread: bool = false, args: ?Node = null };
+/// `subject`: the erased generic type that the node stands for, when its name holds no lifetime.
+pub const Rigid = struct { node: Node, placeholder: bool = false, thread: bool = false, args: ?Node = null, subject: ?T = null };
 /// The records of `typed.Outlives` whose edges exist.
 pub const Paid = IdMap(struct { def: Def, need: outlives.Need, args: T }, void);
 
 /// A lifetime that a closure body and the body around it both know: `'static`,
-/// a rigid node of their common bounds, or a hidden region of the closure's type.
-pub const End = union(enum) { static, shared: u32, hidden: u32 };
+/// a rigid node of their common bounds, a hidden region of the closure's type, or a generic type.
+pub const End = union(enum) { static, shared: u32, hidden: u32, subject: T };
 /// `from` must outlive `to` for the body of a closure to be right.
 /// `guess` as for an `Edge`.
 pub const Need = struct { from: End, to: End, guess: bool };
@@ -120,6 +121,7 @@ pub fn Constraints(comptime Q: type) type {
         budget: u32 = 1 << 16,
         /// Some promise is missing. A failure is then no proof that the body is wrong.
         vague: bool = false,
+        living: bool = false,
         guess: bool = false,
         at: @FieldType(g.BlockInfo, "origin"),
         /// The caller's lifetime behind what a closure captured.
@@ -197,7 +199,7 @@ pub fn Constraints(comptime Q: type) type {
         fn hides(k: ty.Kind) bool {
             return switch (k) {
                 .closure, .coroutine, .coroutine_closure => true,
-                .alias => |v| v.kind == .opaque_,
+                // The arguments of an opaque type name every lifetime that it captures.
                 else => false,
             };
         }
@@ -242,6 +244,12 @@ pub fn Constraints(comptime Q: type) type {
             var w: Fill = .{ .s = s, .given = try s.hidden(k) orelse return error.GapClosureInfo };
             const made = try s.filled(&w, k.closure.def);
             return fold.open(s.ts, try fold.subst(s.ts, try s.ts.list(made.tys), k.closure.args), late);
+        }
+        /// The same, for one use of the closure in the body around it.
+        fn used(s: *S, t: T) !T {
+            const late = try s.a.alloc(Arg, (try s.q.callable(s.ts.get(t).closure.def)).signature.regions);
+            for (late) |*arg| arg.* = .of(.region, try s.fresh());
+            return s.land(try s.signed(t, try s.ts.list(late)), .fresh);
         }
         /// The types that a closure holds, with its hidden regions in place.
         fn captured(s: *S, t: T) anyerror!T {
@@ -448,9 +456,33 @@ pub fn Constraints(comptime Q: type) type {
                     try s.positions(x.args, .exact, list, depth);
                     try s.positions(x.term.term(), .exact, list, depth);
                 },
-                inline .alias, .fn_def, .closure, .coroutine, .coroutine_closure, .exists_trait, .ct_unevaluated => |x| try s.positions(x.args, .exact, list, depth),
+                .alias => |x| {
+                    if (s.living and x.kind != .free) if (try s.only(try s.lasts(t))) |r| {
+                        if (r != static) try list.append(s.a, .{ .node = r, .way = .exact });
+                        return;
+                    };
+                    try s.positions(x.args, .exact, list, depth);
+                },
+                inline .fn_def, .closure, .coroutine, .coroutine_closure, .exists_trait, .ct_unevaluated => |x| try s.positions(x.args, .exact, list, depth),
                 else => {},
             }
+        }
+        /// The lifetimes that must hold while a value of this type can be used. `impl Tr + 'a` is
+        /// valid for all of `'a` whatever it captures.
+        pub fn live(s: *S, t: T) ![]const Position {
+            s.living = true;
+            defer s.living = false;
+            return s.all(t);
+        }
+        fn only(s: *S, regions: []const T) !?Node {
+            var one: ?Node = null;
+            for (regions) |r| {
+                const n = try s.free(r);
+                if (n == static) return n;
+                if (one != null and one.? != n) return null;
+                one = n;
+            }
+            return one;
         }
         pub fn all(s: *S, t: T) ![]const Position {
             var list: std.ArrayList(Position) = .empty;
@@ -476,6 +508,7 @@ pub fn Constraints(comptime Q: type) type {
             if (s.subjects.get(erased)) |n| return n;
             const n = try s.universal();
             try s.subjects.put(s.a, erased, n);
+            if ((try s.all(erased)).len == 0) s.rigid.items[s.rigid.items.len - 1].subject = erased;
             const k = s.ts.get(t);
             if (k == .alias and k.alias.kind == .projection) {
                 const at = s.rigid.items.len - 1;
@@ -534,7 +567,7 @@ pub fn Constraints(comptime Q: type) type {
             if (k == .via and p != .via) return s.relate(x, k.via.ty, w, depth);
             const elem = [2]?T{ element(p), element(k) };
             if (elem[0] != null and elem[1] != null) return s.relate(elem[0].?, elem[1].?, w, depth);
-            if (k == .alias and k.alias.kind == .opaque_ and !(p == .alias and p.alias.def == k.alias.def) and query.definer(s.q, k.alias.def) == s.b.owner)
+            if (k == .alias and k.alias.kind == .opaque_ and !(p == .alias and p.alias.def == k.alias.def) and query.defines(s.q, s.b.owner, k.alias.def))
                 return s.define(x, k.alias.def, k.alias.args);
             if (std.meta.activeTag(p) != std.meta.activeTag(k)) return s.differ(x, y);
             switch (p) {
@@ -707,6 +740,8 @@ pub fn Constraints(comptime Q: type) type {
                         return s.edge(try s.subject(t), r);
                     };
                     if (own_bounds.len != 0) return s.edge(try s.free(own_bounds[0]), r);
+                    // The body around a closure may know this of the value and not of the arguments.
+                    if (v.kind == .projection and (try s.all(t)).len == 0) return s.edge(try s.subject(t), r);
                     try s.outlive(v.args, r, depth);
                 },
                 // Generics that no capture mentions do not matter.
@@ -1222,42 +1257,16 @@ pub fn Constraints(comptime Q: type) type {
                     try s.form(v.def, v.args, needs, opened[1..]);
                     break :blk try s.land(s.ts.get(opened[0].term()).sig.tys, .unknown);
                 },
-                .closure => |v| blk: {
-                    const regions = (try s.q.callable(v.def)).signature.regions;
-                    const late = try s.a.alloc(Arg, regions);
-                    for (late) |*arg| arg.* = .of(.region, try s.fresh());
-                    break :blk try s.land(try s.signed(t, try s.ts.list(late)), .fresh);
-                },
+                .closure => try s.used(t),
                 else => return null,
             };
             const items = s.ts.items(terms);
             const sig: Sig = .{ .inputs = items[0 .. items.len - 1], .output = items[items.len - 1].term() };
             // The caller owes that every type in the signature is well formed.
             for (items) |x| try s.formed(x.term(), depth);
-            var lumps: Lumps = .{ .s = s };
-            _ = try lumps.visit(sig.output);
-            const before = s.guess;
-            defer s.guess = before;
-            s.guess = true;
-            for (lumps.list.items) |n| {
-                for (sig.inputs) |x| for (try s.all(x.term())) |p| {
-                    try s.edge(p.node, n);
-                    if (p.way != .co) try s.edge(n, p.node);
-                };
-                for (try s.all(t)) |p| try s.both(p.node, n);
-            }
-            if (hides_all and lumps.list.items.len == 0) try s.lose(&.{ terms, t });
+            if (hides_all and s.ts.tag(sig.output) != .alias) try s.lose(&.{ terms, t });
             return sig;
         }
-        const Lumps = struct {
-            s: *S,
-            list: std.ArrayList(Node) = .empty,
-            pub fn visit(w: *Lumps, t: T) anyerror!T {
-                const k = w.s.ts.get(t);
-                if (k == .alias) if (try w.s.lump(k)) |n| try w.list.append(w.s.a, n);
-                return fold.mapChildren(w.s.ts, t, w);
-            }
-        };
         /// Arguments arrive as one tuple.
         fn pass(s: *S, tuple: T, sig: Sig) !void {
             const k = s.ts.get(tuple);
@@ -1458,8 +1467,22 @@ pub fn Constraints(comptime Q: type) type {
                         for (given, have[0..given.len]) |x, y| try s.equate(x.term(), y.term());
                     },
                     .owner => {
-                        const impl = try s.q.impl(s.q.parent(def) orelse return error.InvalidAnnotation);
-                        try s.equate(wanted, try s.land(try fold.subst(s.ts, impl.self, args), .unknown));
+                        const parent = s.q.parent(def) orelse return error.InvalidAnnotation;
+                        const self = switch (s.q.kind(def)) {
+                            .struct_, .enum_, .union_ => try s.q.typeOf(def),
+                            .constructor => try s.q.typeOf(if (s.q.kind(parent) == .variant) s.q.parent(parent) orelse return error.InvalidAnnotation else parent),
+                            else => (try s.q.impl(parent)).self,
+                        };
+                        try s.equate(wanted, try s.land(try fold.subst(s.ts, self, args), .unknown));
+                    },
+                    // `args` has those that the closure has.
+                    .signature => {
+                        // Nothing would tie a closure's signature to a lifetime that this one cannot name.
+                        if (s.guess) return error.GapRegionAnnotation;
+                        const given = s.ts.items(wanted);
+                        const have = s.ts.items(args);
+                        if (given.len != have.len) return error.InvalidAnnotation;
+                        for (given, have) |x, y| try s.equate(x.term(), y.term());
                     },
                 }
             }
@@ -1599,6 +1622,7 @@ pub fn Constraints(comptime Q: type) type {
                 },
                 .closure => |v| {
                     const mine = try s.hidden(s.ts.get(into)) orelse return error.GapClosureInfo;
+                    if (v.written.len != 0) try s.follow(v.written, v.def, try s.used(into));
                     for (ops, 0..) |op, i| try s.sub(try s.operand(op), try s.field(into, 0, @intCast(i), null));
                     const before = s.guess;
                     defer s.guess = before;
@@ -1635,6 +1659,7 @@ pub fn Constraints(comptime Q: type) type {
                 .static => static,
                 .shared => |i| s.rigid.items[i].node,
                 .hidden => |i| s.free(mine[i].term()),
+                .subject => |t| s.subject(t),
             };
         }
         /// A closure sees the generics of the item around it as they are.
@@ -1674,7 +1699,13 @@ pub fn Constraints(comptime Q: type) type {
                 .cast => |v| try s.cast(v.kind, try s.operand(v.value), into),
                 inline .binary, .checked, .unchecked => |v| {
                     const left = try s.operand(v.lhs);
-                    _ = try s.operand(v.rhs);
+                    const right = try s.operand(v.rhs);
+                    // Compared pointers have one type in common.
+                    if (s.ts.tag(left) == .ptr and s.ts.tag(right) == .ptr and !try s.quiet(left)) {
+                        const common = try s.land(try s.erase(left), .fresh);
+                        try s.sub(left, common);
+                        try s.sub(right, common);
+                    }
                     if (!try s.quiet(into)) try s.sub(left, into);
                 },
                 .unary => |v| {
