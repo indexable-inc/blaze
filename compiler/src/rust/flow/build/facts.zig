@@ -260,11 +260,9 @@ pub const Facts = struct {
                 if (alias.kind == .opaque_ or alias.kind == .inherent) return null;
                 var concrete = v;
                 if ((try solver.normalize(&concrete)).status != .yes) return null;
-                if (concrete != v) {
-                    // The body checker owes for naming the type. Here only a proof of `Copy` counts.
-                    solver.table.owed.shrinkRetainingCapacity(debts);
-                    break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
-                }
+                // The body checker owes for naming the type. Here only a proof of `Copy` counts.
+                solver.table.owed.shrinkRetainingCapacity(debts);
+                if (concrete != v) break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
                 if (alias.kind != .projection or !ts.flags(v).has_param) return null;
                 break :blk try abstract(solver, v) orelse return null;
             },
@@ -275,10 +273,8 @@ pub const Facts = struct {
                 if (flags.has_alias) {
                     var normalized = v;
                     if ((try solver.normalize(&normalized)).status != .yes) return null;
-                    if (normalized != v) {
-                        solver.table.owed.shrinkRetainingCapacity(debts);
-                        break :blk try f.classify(solver, normalized, depth + 1) orelse return null;
-                    }
+                    solver.table.owed.shrinkRetainingCapacity(debts);
+                    if (normalized != v) break :blk try f.classify(solver, normalized, depth + 1) orelse return null;
                 }
                 if (flags.has_unevaluated) return null;
                 const copy = solver.q.lang(.copy) orelse return null;
