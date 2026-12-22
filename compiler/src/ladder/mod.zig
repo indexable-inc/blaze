@@ -8,7 +8,7 @@
 //! zig build ladder -- --score [CORPUS] [--rung=flow] [--all | --ranks=A-B] [--jobs=4]
 //! Every function of the pinned sysroot and the first 300 roots (all 5,000 with --all) on every
 //! rung: ok, gap (we say we do not support it) or wrong (we report an error, or broke our own rule).
-//! --rung stops there, into ladder-300.flow.ledger: `tools/fast.sh ladder --score --rung=flow` after an edit.
+//! --rung stops there, after the rungs before it, into ladder-300.flow.ledger: `tools/fast.sh ladder --score --rung=flow` after an edit.
 //! --ranks=301-1000 scores those crates alone, so that several checkouts can share the 5,000.
 //! Saved to --ledger=FILE, or ~/.blaze/ladder-{300,5000}.ledger beside the one it replaces.
 //! A score starts only when the store has the outputs of 99% of the build scripts and macros it asks for, or with
@@ -165,7 +165,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var limit: ?u32 = null;
     var ranks: ?@import("score.zig").Ranks = null;
     var part: ?[]const u8 = null;
-    var part_stage: @import("names.zig").Stage = .score;
+    var part_stage: @import("names.zig").Stage = .code;
     var rows = false;
     var commands = false;
     var output: ?[]const u8 = null;
@@ -276,7 +276,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         if (fetch or opts.oracle or opts.names_root != null or opts.all_files) return error.ScoreUsesPinnedInputs;
         if (roots.items.len > 1) return error.ExpectedOneCorpus;
         const corpus = if (roots.items.len == 1) roots.items[0] else try @import("../project/files.zig").corpus(a);
-        const stage: @import("names.zig").Stage = if (!explicit_rung) .score else switch (opts.rung) {
+        const stage: @import("names.zig").Stage = if (!explicit_rung) .code else switch (opts.rung) {
             .names => .names,
             .items => .items,
             .bodies => .bodies,
