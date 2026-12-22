@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int say(const char *name, int failed) {
@@ -46,7 +47,68 @@ static int common(const char *what, const char *path) {
     if (!strcmp(what, "read")) return say(what, open(path, O_RDONLY) < 0);
     if (!strcmp(what, "forks")) for (int i = 0; i < 40; i++) if (!fork()) return pause();
     if (!strcmp(what, "forks")) return pause();
+    // Each leaves its group and its session.
+    if (!strcmp(what, "swarm")) { for (int i = 0; i < 40; i++) if (!fork()) { setsid(); return pause(); } return pause(); }
+    if (!strcmp(what, "leave")) {
+        struct stat made;
+        // All of them end with the script, so it waits for the one that got away.
+        if (fork()) { while (stat(path, &made) || !made.st_size) usleep(1000); return 0; }
+        setsid();
+        if (fork()) return 0;
+        FILE *f = fopen(path, "w");
+        if (!f || fprintf(f, "%d\n", getpid()) < 0 || fclose(f)) return 1;
+        return pause();
+    }
+    // Each stays below the limit that the system holds one process to.
+    if (!strcmp(what, "burn")) {
+        for (int i = 0; i < 4; i++) if (!fork()) { setsid(); while (clock() < CLOCKS_PER_SEC * 7 / 10) {} return 0; }
+        while (wait(NULL) > 0) {}
+        return 0;
+    }
+    if (!strcmp(what, "grow")) {
+        for (int i = 0; i < 4; i++) if (!fork()) {
+            setsid();
+            volatile char *room = malloc(100 << 20);
+            for (size_t at = 0; room && at < 100 << 20; at += 4096) room[at] = 1;
+            return pause();
+        }
+        return pause();
+    }
     return 9;
+}
+
+static int copy(const char *from, const char *to) {
+    char bytes[1 << 16];
+    int in = open(from, O_RDONLY), made = open(to, O_WRONLY | O_CREAT | O_EXCL, 0755);
+    if (in < 0 || made < 0) return -1;
+    for (ssize_t n; (n = read(in, bytes, sizeof(bytes)));) if (n < 0 || write(made, bytes, n) != n) return -1;
+    return close(in) | close(made);
+}
+// A program below OUT_DIR.
+static int child(const char *what, const char *image, const char *out) {
+    char p[4200], to[4200];
+    snprintf(p, sizeof(p), "%s/p", out);
+    snprintf(to, sizeof(to), "%s/pid", out);
+    if (!strcmp(what, "symlink")) return say(what, symlink("/bin/ls", p) ? errno = 0, 1 : start(p, (char *[]){p, NULL}) < 0);
+    if (!strcmp(what, "hardlink")) return say(what, link(getenv("ZIG"), p));
+    if (!strcmp(what, "script")) {
+        int f = open(p, O_WRONLY | O_CREAT, 0755);
+        if (write(f, "#!/bin/sh\nexit 0\n", 17) != 17 || close(f)) return 1;
+        return say(what, start(p, (char *[]){p, NULL}) < 0);
+    }
+    if (!strcmp(what, "dots")) {
+        snprintf(p, sizeof(p), "%s/../worker", out);
+        return say(what, start(p, (char *[]){p, NULL}) < 0);
+    }
+    // The test put them there: the script itself might be refused the mode.
+    if (!strcmp(what, "setuid") || !strcmp(what, "setgid") || !strcmp(what, "plain")) {
+        snprintf(p, sizeof(p), "%s/%s", out, what);
+        return say(what, start(p, (char *[]){p, "nothing", NULL}) < 0);
+    }
+    if (copy(image, p)) return 1;
+    if (!strcmp(what, "become")) return execv(p, (char *[]){p, "write", to, NULL}), say(what, 1);
+    const int own = !strcmp(what, "leave") || !strcmp(what, "write-out");
+    return start(p, (char *[]){p, own && *what == 'w' ? "write" : (char *)what, own ? to : !strcmp(what, "exec") ? "/bin/ls" : getenv("SECRET"), NULL});
 }
 
 int main(int argc, char **argv) {
@@ -55,6 +117,7 @@ int main(int argc, char **argv) {
     const char *what = getenv("CASE"), *out = getenv("OUT_DIR"), *tools = getenv("BLAZE_TOOLS");
     char a[4200], b[4200];
     snprintf(a, sizeof(a), "%s/t.o", out);
+    if (!strncmp(what, "child-", 6)) return child(what + 6, argv[0], out);
     if (!strcmp(what, "build")) {
         snprintf(b, sizeof(b), "%s/libt.a", out);
         // A diagnostic is an answer, not a refusal.

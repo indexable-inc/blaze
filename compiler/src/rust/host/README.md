@@ -20,9 +20,10 @@ its initializers. Commands and arbitrary executables have no grant.
 `Image.program` marks an image that is an executable with `main` instead of a
 library. macOS only. The worker applies the same profile, then replaces itself
 with exactly that image. `Program.library` is the one library it may open. `Program.tools` lets it start
-our shims, which only ask the driver: see "Programs that a script starts". The memory limit samples the
-script process, not its children. A child that leaves the process group can outlive the script, still
-confined, until its CPU limit. The driver gives every limit (`Limits`), and
+our shims, which only ask the driver, and what it compiled itself: see "Programs that a script starts". Memory,
+processes and processor time count the script with every process it started, and all of them end with it. The
+supervisor knows them by a name in their profile, which nothing can leave (`ours` in `worker.c`); a process group can
+be left. It samples, so processor time misses a process that lives under 2 ms. The driver gives every limit (`Limits`), and
 no key holds one: a run that met one is reported with its name and size and never stored. Processor time bounds the script's work; the clock (60 s) only ends one that
 sleeps for ever, so a loaded machine refuses nothing.
 
@@ -97,6 +98,14 @@ private directory and waits, and the script's clock stands still meanwhile.
 question it cannot answer fails the script with `UnansweredCompilerProbe`, because a script reads a failed
 status as "feature missing". The records name what each script asked. A new compiler answers those
 questions again, and only a script whose answers changed runs again.
+
+Below OUT_DIR: a script with the shims may start a program that it compiled there (a configure script's probes). That
+is native code of its own either way, so it gains nothing:
+- the sandbox asks about the resolved path. A symlink or `..` that leads out is refused, and so is a hard link.
+- the program keeps the profile: no network, the same files, no other program, so no `#!/bin/sh` either.
+- a setuid or setgid file is refused.
+- a run without shims has no such grant. Proc macros never have shims.
+Each of these is a case of the test "a script starts programs below its OUT_DIR". macOS only, as are the shims.
 
 The C toolchain: the driver checks the command (`native_tool.zig`) and runs the pinned Zig as a second guest:
 - it reads what the script reads and Zig's library, and writes OUT_DIR and a cache

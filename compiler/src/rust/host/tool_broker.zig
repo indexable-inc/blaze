@@ -307,14 +307,16 @@ const Fixture = struct {
     runner: host.Runner,
     count: usize = 0,
     secret: S,
+    zig: S,
 
     fn init(f: *Fixture, tool: S) !void {
         if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
         const root = testing.environ.getPosix("BLAZE_HOST_FIXTURE") orelse return error.SkipZigTest;
-        f.* = .{ .arena = .init(testing.allocator), .root = root, .runner = undefined, .secret = undefined };
+        f.* = .{ .arena = .init(testing.allocator), .root = root, .runner = undefined, .secret = undefined, .zig = undefined };
         const a = f.arena.allocator();
         f.secret = try join(a, &.{ root, "secret" });
         const zig = if (tool.len != 0) try join(a, &.{ root, tool }) else std.fs.path.dirname(testing.environ.getPosix("BLAZE_HOST_ZIG").?).?;
+        f.zig = try join(a, &.{ zig, "zig" });
         f.runner = .{ .io = testing.io, .worker = try join(a, &.{ root, "worker" }), .program = .{ .tools = .{ .zig = zig, .shims = try join(a, &.{ root, "shims" }), .digest = @splat(0) } } };
     }
 
@@ -325,10 +327,30 @@ const Fixture = struct {
         return path;
     }
 
-    fn script(f: *Fixture, case: S) !struct { S, @typeInfo(@typeInfo(@TypeOf(host.Runner.run)).@"fn".return_type.?).error_union.payload } {
+    const Ran = struct { S, @typeInfo(@typeInfo(@TypeOf(host.Runner.run)).@"fn".return_type.?).error_union.payload };
+
+    /// With programs already in OUT_DIR: a script might be refused the mode, and then their start would show nothing.
+    fn child(f: *Fixture, case: S) !Ran {
         const a = f.arena.allocator();
         const dir = try f.out(case);
-        const env = [_]Env{ .{ .name = "CASE", .value = case }, .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" }, .{ .name = "PATH", .value = f.runner.program.?.tools.?.shims }, .{ .name = "TMPDIR", .value = try @import("environment.zig").temporary(a, dir) }, .{ .name = "SECRET", .value = f.secret }, .{ .name = "ZIG", .value = try join(a, &.{ f.runner.program.?.tools.?.zig, "zig" }) } };
+        for ([_]struct { S, std.posix.mode_t }{ .{ "plain", 0o755 }, .{ "setuid", 0o4755 }, .{ "setgid", 0o2755 } }) |file| {
+            const path = try join(a, &.{ dir, file[0] });
+            try Dir.cwd().copyFile(try join(a, &.{ f.root, "tool_fixture" }), Dir.cwd(), path, testing.io, .{});
+            try testing.expectEqual(0, std.c.chmod(try a.dupeSentinel(u8, path, 0), file[1]));
+            const info = try Dir.cwd().statFile(testing.io, path, .{});
+            // The system drops the bit without an error where the group of the directory is not one of the user's.
+            try testing.expectEqual(file[1], info.permissions.toMode() & 0o7777);
+        }
+        return f.in(dir, try std.mem.concat(a, u8, &.{ "child-", case }));
+    }
+
+    fn script(f: *Fixture, case: S) !Ran {
+        return f.in(try f.out(case), case);
+    }
+
+    fn in(f: *Fixture, dir: S, case: S) !Ran {
+        const a = f.arena.allocator();
+        const env = [_]Env{ .{ .name = "CASE", .value = case }, .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" }, .{ .name = "PATH", .value = try join(a, &.{ f.root, "shims" }) }, .{ .name = "TMPDIR", .value = try @import("environment.zig").temporary(a, dir) }, .{ .name = "SECRET", .value = f.secret }, .{ .name = "ZIG", .value = f.zig } };
         const result = try f.runner.run(a, try join(a, &.{ f.root, "tool_fixture" }), try join(a, &.{ f.root, "csrc" }), dir, &env);
         try testing.expectError(error.FileNotFound, Dir.cwd().access(testing.io, try std.mem.concat(a, u8, &.{ dir, ".tools" }), .{}));
         return .{ dir, result };
@@ -438,6 +460,47 @@ test "rust.host a refused command or a limit fails the script by name" {
         try testing.expect(std.mem.find(u8, f.runner.diagnostic, case[2]) != null);
         try testing.expect(std.mem.find(u8, f.runner.diagnostic, "SECRET") == null);
     }
+}
+
+test "rust.host a script starts programs below its OUT_DIR, which have its confinement and its limits" {
+    var f: Fixture = undefined;
+    try f.init("hostile");
+    defer f.arena.deinit();
+    const a = f.arena.allocator();
+    const io = testing.io;
+    // "1" is the sandbox's refusal. `plain` shows that only the mode is what stops the two after it.
+    for ([_][2]S{
+        .{ "plain", "plain 0" },     .{ "setuid", "setuid 1" },     .{ "setgid", "setgid 1" },
+        .{ "symlink", "symlink 1" }, .{ "hardlink", "hardlink 1" }, .{ "dots", "dots 1" },
+        .{ "script", "script 1" },   .{ "write-out", "write 0" },   .{ "become", "write 0" },
+        .{ "connect", "connect 1" }, .{ "read", "read 1" },         .{ "write", "write 1" },
+        .{ "exec", "exec 1" },
+    }) |case| {
+        const result = try f.child(case[0]);
+        errdefer std.debug.print("child {s}: {s}\n", .{ case[0], result[1].stdout });
+        try testing.expectEqualStrings(case[1], std.mem.trimEnd(u8, result[1].stdout, "\n"));
+    }
+
+    const dir, _ = try f.child("leave");
+    const text = try Dir.cwd().readFileAlloc(io, try join(a, &.{ dir, "pid" }), a, .limited(32));
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, text, "\n"), 10);
+    try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
+
+    try testing.expectError(error.HostProcessesExceeded, f.child("swarm"));
+    // Four processes, each below the limit that they exceed together.
+    var small = host.Limits.program;
+    small.memory = 256 << 20;
+    f.runner.limits = small;
+    try testing.expectError(error.HostMemoryExceeded, f.child("grow"));
+    small = host.Limits.program;
+    small.cpu = 1;
+    f.runner.limits = small;
+    try testing.expectError(error.HostTimeExceeded, f.child("burn"));
+    f.runner.limits = null;
+
+    // As proc macros run.
+    f.runner.program.?.tools = null;
+    try testing.expectEqualStrings("become 1\n", (try f.child("become"))[1].stdout);
 }
 
 test "rust.host neither a script nor its tool reaches past its grants" {
