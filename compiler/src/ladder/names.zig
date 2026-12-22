@@ -104,6 +104,7 @@ pub const Result = struct {
     parsed: usize = 0,
     rows: ledger.Rows = .{},
     costs: std.ArrayList(ledger.Cost) = .empty,
+    peak: u64 = 0,
     /// Where a scoring worker says which rung it is on.
     slot: ?*parts.Slot = null,
     sites: std.AutoHashMapUnmanaged(usize, S) = .empty,
@@ -227,6 +228,8 @@ const Lane = struct {
     /// Keys of the library's crates, which every root shares.
     keys: []const ?[]const u64 = &.{},
     unlocked: bool = false,
+    /// Counts what the arenas hold, in a scoring worker.
+    budget: ?*items.Budget = null,
     team: Team = .{},
     scripts: ?Replay = null,
     stage: Stage,
@@ -323,7 +326,17 @@ const Batch = struct {
         slot.beginCrate(i);
         defer slot.end();
         result.slot = slot;
+        const budget = lane.budget.?;
+        budget.high.store(budget.used(), .monotonic);
         lane.measure(self.packages[i], result);
+        if (result.failed) |err| if (err == error.OutOfMemory) {
+            // The lane is full, and the row needs some.
+            _ = lane.scratch.reset(.free_all);
+            _ = lane.keep.reset(.free_all);
+            result.* = .{ .slot = slot };
+            result.whole(lane.keep.allocator(), slot.at(), .gap, "memory") catch |e| return part.fail(e);
+        };
+        result.peak = budget.peak();
         record(lane.keep.allocator(), part, .corpus, self.packages[i], result) catch |err| part.fail(err);
         // The journal has it all.
         result.* = .{};
@@ -395,7 +408,7 @@ pub fn ranked(a: A, io: Io, dir: S, limit: usize, packages: *std.ArrayList(Packa
 
 fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result) !void {
     if (r.failed) |err| try r.whole(a, if (r.graph_ns == 0) .graph else .names, .of(.of(err)), @errorName(err));
-    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs };
+    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak };
     root.cells.set(.graph, .{ .measured = true, .done = @intFromBool(r.graph_ns != 0), .total = 1, .ns = r.graph_ns, .instructions = r.graph_instructions });
     if (r.ns != 0) for (std.enums.values(Rung)) |rung| {
         if (!covers(part.stage, rung)) continue;
@@ -549,7 +562,14 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         };
     };
     const lanes = try a.alloc(Lane, lease.pool.threadCount());
-    for (lanes) |*lane| lane.* = .{ .stage = stage, .part = part, .scratch = .init(backing), .keep = .init(backing), .outputs = .init(backing), .registry = .init(backing) };
+    // A crate that needs more than its lane may have costs no other crate its verdict.
+    const budgets = try a.alloc(items.Budget, if (part != null) lanes.len else 0);
+    for (budgets) |*b| b.* = .init(std.heap.smp_allocator, 4_000_000_000);
+    for (lanes, 0..) |*lane, i| {
+        const b = if (part != null) &budgets[i] else null;
+        const from = if (b) |own| own.allocator() else backing;
+        lane.* = .{ .stage = stage, .part = part, .budget = b, .scratch = .init(from), .keep = .init(from), .outputs = .init(from), .registry = .init(from) };
+    }
     const dir = corpus orelse try files.corpus(a);
     for (lanes) |*lane| {
         lane.unlocked = unlocked;
@@ -639,7 +659,7 @@ test "rust.session directory and explicit workspace select the same dependency c
     var waits = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{waits.written()});
     try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .items, true, &waits.writer));
-    for ([_]S{ "unresolved_path: Absent", "blocked names blocked by names: unresolved_path: Absent  leaf  ", "leaf" ++ std.fs.path.sep_str ++ "src" ++ std.fs.path.sep_str ++ "lib.rs:1: pub type T=Absent;" }) |text|
+    for ([_]S{ "unresolved_path: Absent", "blocked items refused name", "blocked names blocked by names: unresolved_path: Absent  leaf  ", "leaf" ++ std.fs.path.sep_str ++ "src" ++ std.fs.path.sep_str ++ "lib.rs:1: pub type T=Absent;" }) |text|
         try t.expect(std.mem.indexOf(u8, waits.written(), text) != null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=u8;" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "sysroot/src/lib.rs", .data = "fn bad(_: Missing) {}" });

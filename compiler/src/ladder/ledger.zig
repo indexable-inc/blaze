@@ -19,6 +19,7 @@ pub const Mark = enum(u8) {
         return switch (state) {
             .gap => .gap,
             .wrong => .wrong,
+            .blocked => .blocked,
         };
     }
 };
@@ -168,6 +169,8 @@ pub const Root = struct {
     /// Rounds since it was scored. Above 0 a partial score skipped it, and the rest is what that round said.
     age: u32 = 0,
     costs: std.ArrayList(Cost) = .empty,
+    /// The most bytes that its lane held at once. The library that every crate shares is not in it.
+    peak: u64 = 0,
     cells: std.EnumArray(Rung, Cell) = .initFill(.{}),
     rows: Rows = .{},
 
@@ -232,6 +235,7 @@ pub fn write(a: A, w: *Io.Writer, table: *const Table) !void {
             try w.writeInt(u32, try strings.id(name), .little);
             try w.writeInt(u32, try strings.id(root.dir), .little);
             try w.writeInt(u32, root.age, .little);
+            try w.writeInt(u64, root.peak, .little);
             for (root.cells.values) |c| {
                 try w.writeByte(@intFromBool(c.measured));
                 inline for (.{ c.done, c.total, c.ns, c.instructions }) |n| try w.writeInt(u64, n, .little);
@@ -299,7 +303,7 @@ pub fn parse(a: A, bytes: S) !Table {
             const slot = try roots.getOrPut(a, try in.text(strings));
             if (slot.found_existing) return error.InvalidLedger;
             const root = slot.value_ptr;
-            root.* = .{ .dir = try in.text(strings), .age = if (aged) try in.int(u32) else 0 };
+            root.* = .{ .dir = try in.text(strings), .age = if (aged) try in.int(u32) else 0, .peak = if (aged) try in.int(u64) else 0 };
             for (root.cells.values[0..width]) |*c| c.* = .{ .measured = try in.int(u8) != 0, .done = try in.int(u64), .total = try in.int(u64), .ns = try in.int(u64), .instructions = if (counted) try in.int(u64) else 0 };
             for (root.rows.ok.values[0..width]) |*ok| {
                 const keys = try a.alloc(u64, try in.count(8));
@@ -332,8 +336,38 @@ pub fn parse(a: A, bytes: S) !Table {
     return table;
 }
 
+/// A ledger, or the journal of a score that was stopped: a ledger per finished crate, each after its length.
 pub fn load(a: A, io: Io, file: S) !Table {
-    return parse(a, try Io.Dir.cwd().readFileAlloc(io, file, a, .limited(1 << 30)));
+    const bytes = try Io.Dir.cwd().readFileAlloc(io, file, a, .limited(8 << 30));
+    if (bytes.len < 8 + magic.len or !std.mem.eql(u8, bytes[8..][0..magic.len], magic)) return parse(a, bytes);
+    var table: Table = .initFill(.empty);
+    try join(a, bytes[0..whole(bytes)], &table);
+    return table;
+}
+
+/// How long the finished ledgers of a journal are. Its writer may have died in the middle of one.
+pub fn whole(journal: S) usize {
+    var end: usize = 0;
+    while (journal.len - end >= 8) {
+        const len = std.mem.readInt(u64, journal[end..][0..8], .little);
+        if (len > journal.len - end - 8) break;
+        end += 8 + @as(usize, @intCast(len));
+    }
+    return end;
+}
+
+pub fn join(a: A, journal: S, table: *Table) !void {
+    var rest = journal;
+    while (rest.len != 0) {
+        const len: usize = @intCast(std.mem.readInt(u64, rest[0..8], .little));
+        const one = try parse(a, rest[8..][0..len]);
+        rest = rest[8 + len ..];
+        for (&table.values, &one.values) |*to, *from| for (from.keys(), from.values()) |name, root| {
+            const slot = try to.getOrPut(a, name);
+            if (slot.found_existing) return error.DuplicateScore;
+            slot.value_ptr.* = root;
+        };
+    }
 }
 
 pub fn save(a: A, io: Io, file: S, table: *const Table) !void {

@@ -81,20 +81,45 @@ pub const Plan = struct {
 pub const Plans = struct {
     entries: IdMap(usize, Plan) = .empty,
     constructors: IdMap(ids.Symbol, ids.Def) = .empty,
-    finish: ?ids.Def = null,
+    finish: std.EnumMap(Finish, ids.Def) = .{},
+
+    /// The library's functions that end a format. Only `from_str` can be called by a constant, and only a format
+    /// that ends in one of the two `from_str` has an `Arguments::as_str`.
+    const Finish = enum { new, from_str, from_str_nonconst };
+
+    fn finishing(self: *Plans, q: anytype, owner: ids.Def, which: Finish) !ids.Def {
+        if (self.finish.get(which)) |d| return d;
+        const name = try q.symbol(@tagName(which));
+        var found: ?ids.Def = null;
+        for (q.inherentImpls(.{ .def = owner })) |parent| for (q.children(parent)) |item| {
+            if (q.kind(item) != .assoc_fn or q.name(item) != name) continue;
+            if (found != null) return error.GapAmbiguousFormatBuilder;
+            found = item;
+        };
+        self.finish.put(which, found orelse return error.GapFormatBuilder);
+        return found.?;
+    }
 
     pub fn collect(self: *Plans, a: A, ts: ty.Types, q: anytype, t: *const typed.Typed, i: usize, f: *const F) !Plan {
         const owner = q.lang(.format_arguments) orelse return error.GapFormatArguments;
         const slot = q.lang(.format_argument) orelse return error.GapFormatArgument;
-        if (self.finish == null) {
-            const name = try q.symbol("new");
-            for (q.inherentImpls(.{ .def = owner })) |parent| for (q.children(parent)) |item| {
-                if (q.kind(item) != .assoc_fn or q.name(item) != name) continue;
-                if (self.finish != null) return error.GapAmbiguousFormatBuilder;
-                self.finish = item;
+        if (f.args.len == 0) {
+            if (f.pieces.len != 1) return error.GapFormatIndex;
+            const finish = try self.finishing(q, owner, if (f.written) .from_str_nonconst else .from_str);
+            const args = try ts.list(&.{.of(.region, .re_erased)});
+            const data = try shared(ts, .prim(.str));
+            try signature(ts, q, finish, args, &.{ data, t.expr_ty[i] });
+            const plan: Plan = .{
+                .template = .{ .constant = .{ .ty = data, .value = .{ .bytes = .{ .text = f.pieces[0].text, .kind = .str } } } },
+                .calls = &.{},
+                .elem = .err,
+                .array = .err,
+                .finish = try ts.make(.{ .fn_def = .{ .def = finish, .args = args } }),
             };
+            try self.entries.put(a, i, plan);
+            return plan;
         }
-        const finish = self.finish orelse return error.GapFormatBuilder;
+        const finish = try self.finishing(q, owner, .new);
         const elem = try ts.make(.{ .adt = .{ .def = slot, .args = try ts.list(&.{.of(.region, .re_erased)}) } });
         // Keep all value slots first so implicit placeholder indices stay
         // consecutive even when several pieces share a dynamic count.
@@ -188,6 +213,7 @@ pub fn emit(s: anytype, i: usize, d: g.Place) anyerror!void {
     const f = s.h.exprs[i].format;
     const plan = s.facts.formats.entries.get(i) orelse return error.GapFormatFacts;
     const o = s.h.expr_origins[i];
+    if (plan.calls.len == 0) return call(s, plan.finish, &.{plan.template}, d, o);
     const values = try s.a.alloc(g.Operand, f.args.len);
     for (values, f.args) |*value, e| {
         const p = try @import("adjust.zig").borrowed(s, e);

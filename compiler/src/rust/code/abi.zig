@@ -100,14 +100,16 @@ pub const Options = struct {
 /// The type whose registers `t` travels in. Rust promises that a transparent wrapper is passed as its
 /// field is, and `Option` of a non-null pointer or integer as the pointer or integer, so a call may
 /// name one type and the function another. Every wrapper counts, because nothing here needs the
-/// attribute. C sees only whole words, where the wrapper cannot matter.
+/// attribute. To C a `repr(C)` record is a struct, which matters unless it fills a whole word.
 pub fn carrier(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty, c: bool) !ty.Ty {
     if (!records_api.nominal(ts, t) or !try values.inMemory(ts, records, t)) return t;
     var at = t;
+    var structure = false;
     // The field of a union or an enum may hold bytes that are no value of it. Loads and stores keep every bit.
     while (records_api.nominal(ts, at)) {
         const rec = try records_api.lookup(records, at);
         const field = try wrapped(ts, records, rec) orelse break;
+        structure = structure or rec.c;
         at = ts.bare(field);
     }
     switch (ts.tag(at)) {
@@ -115,7 +117,10 @@ pub fn carrier(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty, c: bo
         .adt, .closure, .tuple => if (c or try values.inMemory(ts, records, at)) return t,
         else => return t,
     }
-    if (c and (floats.kind(at) != null or (try values.layoutOf(ts, records, at)).size != 8)) return t;
+    if (c) {
+        const size = (try values.layoutOf(ts, records, at)).size;
+        if (size > 8 or structure and (size != 8 or floats.kind(at) != null)) return t;
+    }
     return at;
 }
 
@@ -151,7 +156,8 @@ pub fn words(ts: ty.Types, whole: ty.Ty, c: bool, records: ?*const records_api.T
             const rec = try records_api.lookup(records, t);
             if (rec.emptyRecord()) return error.GapCEmptyRecord;
             if (rec.enumeration != null) return if (rec.number() != null) 1 else error.GapCEnum;
-            if (!rec.c) return error.GapCRepresentation;
+            // One field in one register is passed as the field, whatever the attribute.
+            if (!rec.c and (class != .word or rec.fields.len != 1)) return error.GapCRepresentation;
             for (rec.fields) |field| if (soft.within(ts, records, field)) return error.GapCAggregate;
             if (class == .memory) return if (rec.info.size <= 16 or !records_api.wordsOnly(ts, rec)) error.GapCAggregate else 1;
             return if (rec.fields.len == 1 or rec.compact()) 1 else 2;
@@ -308,7 +314,7 @@ pub const Cursor = struct {
             if (words_only) cur.bytes = std.mem.alignForward(u32, cur.bytes, 8);
             return .{ .stack = slot };
         }
-        const size: u8 = if (floats.kind(t)) |f| f.byteWidth() else if (places.pointer(ts, t)) 8 else @max(1, (try Integer.of(ts, t)).bits / 8);
+        const size: u8 = if (floats.kind(t)) |f| f.byteWidth() else if (places.pointer(ts, t)) 8 else (try Integer.of(ts, t)).bytes();
         return .{ .stack = try cur.push(size, size) };
     }
 };

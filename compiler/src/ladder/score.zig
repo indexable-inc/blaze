@@ -179,9 +179,11 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
 
     var report: Report = .{ .a = a };
     const start = now();
-    const workers: parts.Workers = .{ .a = a, .io = io, .dir = try std.fmt.allocPrint(a, "{s}.part", .{file}), .stage = stage, .seconds = opts.seconds };
-    defer workers.deinit();
-    try parts.score(a, workers, packages.items[0].base, todo, opts.jobs, opts.seconds, w, &report.table);
+    const dir = try std.fmt.allocPrint(a, "{s}.part", .{file});
+    try w.print("Until the end, {s}/journal has the crates that are done; --plan, --slow, --rows and --since read it.\n", .{dir});
+    try w.flush();
+    var workers: parts.Workers = try .init(a, io, dir, stage, opts.seconds, todo.len, w);
+    try parts.score(a, &workers, packages.items[0].base, todo, opts.jobs, opts.seconds, w, &report.table);
     const wall = now() - start;
     if (report.table.getPtr(.corpus).count() != todo.len) return error.IncompleteScore;
     const libs = report.table.getPtr(.sysroot).count();
@@ -202,6 +204,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
         _ = try @import("compare.zig").print(a, w, p, &report.table);
         try w.print("saved {s}; the previous score is {s}\n", .{ file, opts.since orelse old });
     } else try w.print("saved {s}\n", .{file});
+    workers.remove();
     return 0;
 }
 

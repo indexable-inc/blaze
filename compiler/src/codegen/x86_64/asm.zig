@@ -254,7 +254,7 @@ fn emit(o: *Output, f: Form) Error!void {
                     try o.refs.append(o.a, .{ .at = o.here(), .symbol = symbol, .kind = .{ .address = 0 } });
                 } else if (m.label) |label| {
                     try need(m.disp == 0);
-                    try o.fixes.append(o.a, .{ .at = o.here(), .label = label, .kind = .rel32 });
+                    try o.fixes.append(o.a, .{ .at = o.here(), .label = label, .kind = .rel32, .goes = false });
                 }
                 try o.little(m.disp, 4);
             } else {
@@ -360,8 +360,9 @@ pub fn generalName(a: std.mem.Allocator, n: u4, size: u8) Error![]const u8 {
 pub const Target = struct {
     pub const word = 2;
     pub const align_is_power = false;
-    /// The stub around a template places it on a multiple of this many bytes, and codegen each function too.
-    pub const max_alignment = 1;
+    pub const nop = "\x90";
+    /// The code after them runs only if something goes there.
+    pub const last: []const []const u8 = &.{ "jmp", "ret", "ud2", "hlt", "iretq", "sysretq" };
     pub const comments: asmr.Comments = .{ .line = &.{ "#", "//" } };
 
     pub fn directive(_: *Target, _: *Output, name: []const u8, _: []const u8) Error!void {
@@ -1023,7 +1024,7 @@ test "codegen.x86_64.asm branches, symbols and refusals" {
     inline for (.{
         .{ "frobnicate rax", error.UnknownInstruction },       .{ "add rax, ebx", error.InvalidOperands },      .{ "mov [rax], 5", error.InvalidOperands },
         .{ "add rax, 0x80000000", error.ImmediateRange },      .{ "mov ah, sil", error.InvalidOperands },       .{ "mov rax, [rbx + rsp*2]", error.InvalidOperands },
-        .{ "vmovdqu64 zmm0, zmm1", error.UnknownInstruction }, .{ ".section .text", error.UnknownInstruction }, .{ "mov rax, [\x013]", error.InvalidOperands },
+        .{ "vmovdqu64 zmm0, zmm1", error.UnknownInstruction }, .{ ".section .init", error.UnknownInstruction }, .{ "mov rax, [\x013]", error.InvalidOperands },
     }) |bad| {
         o = .{ .a = arena.allocator() };
         try t.expectError(bad[1], asmr.assemble(&o, bad[0], Target.comments, &target));

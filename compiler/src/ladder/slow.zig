@@ -22,6 +22,9 @@ pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, top: usize) !void 
         fn before(_: void, x: @This(), y: @This()) bool {
             return if (x.sum != y.sum) x.sum > y.sum else std.mem.lessThan(u8, x.name, y.name);
         }
+        fn larger(_: void, x: @This(), y: @This()) bool {
+            return if (x.root.peak != y.root.peak) x.root.peak > y.root.peak else before({}, x, y);
+        }
     };
     // `all` counts only the crates that keep the function among their dearest.
     const Body = struct {
@@ -73,6 +76,9 @@ pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, top: usize) !void 
         }
         try w.writeByte('\n');
     }
+    std.mem.sortUnstable(Crate, crates.items, {}, Crate.larger);
+    try w.writeAll("The crates with the most memory at once, without the library that all share:\n");
+    for (crates.items[0..@min(top, crates.items.len)]) |c| if (c.root.peak != 0) try w.print("{d:>8} MiB  {s}\n", .{ c.root.peak >> 20, c.name });
     const list = bodies.values();
     std.mem.sortUnstable(Body, list, {}, Body.before);
     try w.writeAll("The functions with the most in one crate (bodies: with flow; code: all instances):\n");

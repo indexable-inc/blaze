@@ -53,11 +53,16 @@ pub fn read(c: *Crate, place: Place, list: tree.List) !?Attrs {
     return readIn(c, place, list, null, null, false);
 }
 
-pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict: ?*builtin_attrs.Verdict, last: bool) !?Attrs {
-    if (list.len == 0) return Attrs{};
+/// The attributes with every `cfg_attr` replaced by what it gives. Null: a `cfg` among them fails.
+pub fn decided(c: *Crate, place: Place, list: tree.List) !?[]const Place {
+    if (list.len == 0) return &.{};
     const mark = c.scratch.mark();
     defer c.scratch.rewind(mark);
-    const temp = c.scratch.allocator();
+    const places = try decide(c, c.scratch.allocator(), place, list) orelse return null;
+    return try c.a.dupe(Place, places);
+}
+
+fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
     const t = &c.buffers.items[@backingInt(place.buffer)].tree;
     const v = c.view(place.buffer);
     var places: std.ArrayList(Place) = .empty;
@@ -110,16 +115,27 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict
         }
         try places.append(temp, at);
     }
+    return places.items;
+}
+
+pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict: ?*builtin_attrs.Verdict, last: bool) !?Attrs {
+    if (list.len == 0) return Attrs{};
+    const mark = c.scratch.mark();
+    defer c.scratch.rewind(mark);
+    const temp = c.scratch.allocator();
+    const t = &c.buffers.items[@backingInt(place.buffer)].tree;
+    const v = c.view(place.buffer);
+    const places = try decide(c, temp, place, list) orelse return null;
     // Resolve once, but delay attribute effects until all guards hold.
     var small: [8]?builtin_attrs.Resolved = undefined;
-    const resolved = if (places.items.len <= small.len) small[0..places.items.len] else try temp.alloc(?builtin_attrs.Resolved, places.items.len);
+    const resolved = if (places.len <= small.len) small[0..places.len] else try temp.alloc(?builtin_attrs.Resolved, places.len);
     if (verdict) |v_out| {
-        v_out.* = try builtin_attrs.guard(c, scope.?, place, places.items, resolved, last);
+        v_out.* = try builtin_attrs.guard(c, scope.?, place, places, resolved, last);
         if (v_out.* != .now) return null;
     }
     var helpers: IdMap(ids.Symbol, void) = .empty;
     var out: Attrs = .{};
-    for (places.items, 0..) |at, i| {
+    for (places, 0..) |at, i| {
         if (t.tag(at.node) == .doc) continue;
         if (c.provided.count() != 0) {
             if (c.provided.get(at)) |given| {
@@ -138,7 +154,7 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict
         };
         try inspect(c, t, v, place, at, &out);
     }
-    out.places = try c.a.dupe(Place, places.items);
+    out.places = try c.a.dupe(Place, places);
     return out;
 }
 

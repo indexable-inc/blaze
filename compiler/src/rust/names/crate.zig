@@ -166,6 +166,12 @@ pub const Crate = struct {
         return false;
     }
 
+    /// Whether rustc would load the crate of `d` here. One session holds the crates of many programs, and their
+    /// impls for `[T]` or `str` are all in one index: a crate without `alloc` has no `to_vec`.
+    pub fn links(c: *const Crate, d: Def) bool {
+        return d.owner() == c.options.id or (d.crate < c.foreign.items.len and c.foreign.items[d.crate] != null);
+    }
+
     pub fn externalCrate(c: *Crate, name: Symbol) !?Def {
         if (name == c.table.self_kw) return c.table.root;
         if (c.table.externs.get(name)) |root| return root;

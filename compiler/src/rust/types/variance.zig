@@ -1,8 +1,8 @@
 //! Which way the parameters of a nominal type may be stretched, from its
 //! fields. Mutually recursive types share one fixed point, starting at unused.
 const std = @import("std");
-const ids = @import("../../ids.zig");
-const ty = @import("../../types/ty.zig");
+const ids = @import("../ids.zig");
+const ty = @import("ty.zig");
 const T = ty.Term;
 
 /// Bit 0: a longer argument may stand in. Bit 1: a shorter one may.
@@ -39,7 +39,7 @@ pub const Ways = struct {
     }
 };
 
-pub fn of(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *@import("../../types/solve/root.zig").Cache, def: ids.Def) !Ways {
+pub fn of(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *@import("solve/root.zig").Cache, def: ids.Def) !Ways {
     if (cache.variance.get(def.raw())) |bits| return .{ .bits = bits };
     var f: Fixpoint(@TypeOf(q)) = .{ .a = a, .ts = ts, .q = q, .cache = cache };
     defer f.open.deinit(a);
@@ -69,7 +69,7 @@ fn Fixpoint(comptime Q: type) type {
         a: std.mem.Allocator,
         ts: ty.Types,
         q: Q,
-        cache: *@import("../../types/solve/root.zig").Cache,
+        cache: *@import("solve/root.zig").Cache,
         open: std.AutoArrayHashMapUnmanaged(ids.Def, u64) = .empty,
         owner: usize = 0,
         changed: bool = true,

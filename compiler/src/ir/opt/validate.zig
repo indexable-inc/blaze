@@ -334,8 +334,9 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         try uses.check(i, b_idx, callee);
                     } else if (module_opt) |m| {
                         if (callee >= m.functions.items.len) return error.InvalidCallTarget;
-                        if ((pair or m.functions.items[callee].ret_type.isPair()) and ty != m.functions.items[callee].ret_type) return error.TypeMismatch;
-                        if (argc - @intFromBool(pair) != m.functions.items[callee].param_count) return error.CallArgCountMismatch;
+                        const free = m.functions.items[callee].machine != null and m.functions.items[callee].param_count == 0 and m.functions.items[callee].ret_type == .void;
+                        if (!free and (pair or m.functions.items[callee].ret_type.isPair()) and ty != m.functions.items[callee].ret_type) return error.TypeMismatch;
+                        if (!free and argc - @intFromBool(pair) != m.functions.items[callee].param_count) return error.CallArgCountMismatch;
                     }
                     for (func.call_args.items[start .. start + argc]) |a| {
                         try uses.check(i, b_idx, a);

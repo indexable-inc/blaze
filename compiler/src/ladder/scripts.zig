@@ -95,7 +95,7 @@ const Live = struct {
     /// True when the program that runs the macros of unit `index` exists.
     fn macros(l: *Live, units: []const Unit, index: usize, key: [32]u8, outputs: []const ?host.Output) !bool {
         const id = host.images.macroProgram(key);
-        if (try files.hasFile(l.io, try l.builder.store.program(l.a, id))) return true;
+        if (try files.hasFile(l.io, try l.builder.store.program(l.a, id, .older))) return true;
         const name = try std.fmt.allocPrint(l.keep, "the macros of {s}-{s}", .{ units[index].package.name, units[index].package.version });
         if (try l.want(id, name)) return false;
         errdefer _ = l.wanted.swapRemove(id);

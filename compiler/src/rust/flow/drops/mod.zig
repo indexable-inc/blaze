@@ -32,7 +32,6 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
     for (b.statements) |stmt| switch (stmt) {
         .ascribe, .mention, .fake_read => rewrite = true,
         .assign => |x| if (x.value == .ref) {
-            if (x.value.ref.kind == .fake) return error.GapFakeBorrow;
             rewrite = true;
         },
         .set_discriminant, .storage_dead, .storage_live, .assume, .copy_nonoverlapping => {},
@@ -558,7 +557,8 @@ fn Pass(comptime Q: type) type {
                 }
                 switch (stmt) {
                     .ascribe, .mention, .fake_read => {},
-                    .assign, .set_discriminant, .storage_live, .storage_dead, .assume, .copy_nonoverlapping => try s.emit(lowered, o),
+                    .assign => |x| if (x.value != .ref or x.value.ref.kind != .fake) try s.emit(lowered, o),
+                    .set_discriminant, .storage_live, .storage_dead, .assume, .copy_nonoverlapping => try s.emit(lowered, o),
                 }
                 if (s.width == 0) continue;
                 try s.uses(stmt, o);

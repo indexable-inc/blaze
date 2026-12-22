@@ -186,7 +186,7 @@ const Unroller = struct {
         for (list.items) |row| {
             const inside = if (comptime std.mem.eql(u8, column, "outlives")) loop.holds(row.at) else if (comptime std.mem.eql(u8, column, "given")) loop.holds(row.call) else switch (row.on) {
                 .pat => |p| @backingInt(p) >= loop.first.pat and @backingInt(p) < loop.last.pat,
-                inline .expr, .args, .owner => |e| loop.holds(e),
+                inline .expr, .args, .owner, .signature => |e| loop.holds(e),
             };
             if (inside) {
                 try out.append(u.a, row);
@@ -287,7 +287,7 @@ const Unroller = struct {
                 const out = try u.a.create(hir.Format);
                 const args = try u.a.alloc(E, v.args.len);
                 for (v.args, args) |e, *o| o.* = s.shift(e);
-                out.* = .{ .pieces = v.pieces, .args = args };
+                out.* = .{ .pieces = v.pieces, .args = args, .written = v.written };
                 return out;
             },
             // What a path means is in `resolution`.
