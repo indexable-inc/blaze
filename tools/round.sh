@@ -7,7 +7,9 @@ set -euo pipefail
 [ $# -eq 1 ] || { sed -n '2,6p' "$0" >&2; exit 2; }
 here=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$1"; out=$(cd "$1" && pwd)
-library=$(ls -d "$HOME"/.blaze/library/*/library | head -1)
+# The library that --score reads: the one pinned in session.zig.
+library=$HOME/.blaze/library/$(sed -nE 's/.*"library", "([0-9a-f]{64})".*/\1/p' "$here/compiler/src/rust/session.zig")/library
+[ -d "$library" ] || { echo "round: no library at $library" >&2; exit 1; }
 jobs=--jobs=${JOBS:-6}
 export PATH="$here/tools/bin:$HOME/.local/zig:$PATH"
 rm -rf "$out/before"; mkdir "$out/before"
