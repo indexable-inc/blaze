@@ -23,10 +23,9 @@ const A = std.mem.Allocator;
 
 pub const Proof = struct {
     loans: Loans = .accepted,
-    /// Lifetimes of the caller: `annotated` and `returned` say where the first
-    /// failure is, and `regions.zig` can still prove some of those exactly.
-    lifetimes: enum { held, returned, annotated, broken } = .held,
-    /// The language refuses the lifetimes too.
+    /// Whether each lifetime of the caller got only what may outlive it.
+    held: bool = true,
+    /// Why not, when the language refuses it too.
     fault: ?Fault = null,
 };
 pub const Loans = union(enum) { accepted, fault: Fault, gap: anyerror };
@@ -1231,14 +1230,9 @@ fn Analysis(comptime Q: type) type {
             try s.promises();
             var proof: Proof = .{};
             try s.add(s.c.hard.items);
-            if (!try s.holdsAll()) proof.lifetimes = .broken;
-            if (s.c.ascribed.items.len != 0) {
-                try s.add(s.c.ascribed.items);
-                if (proof.lifetimes == .held and !try s.holdsAll()) proof.lifetimes = .annotated;
-            }
             proof.loans = try s.judge();
             try s.add(s.c.returned.items);
-            if (proof.lifetimes == .held and !try s.holdsAll()) proof.lifetimes = .returned;
+            proof.held = try s.holdsAll();
             proof.fault = s.fault;
             if (s.c.own_hidden.len != 0) try s.c.needs.?.put(s.a, s.b.owner, s.needs.keys());
             return proof;

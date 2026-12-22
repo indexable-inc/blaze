@@ -80,7 +80,6 @@ pub const Plan = struct {
 };
 pub const Plans = struct {
     entries: IdMap(usize, Plan) = .empty,
-    sources: IdMap(ids.Def, u32) = .empty,
     constructors: IdMap(ids.Symbol, ids.Def) = .empty,
     finish: ?ids.Def = null,
 
@@ -128,7 +127,6 @@ pub const Plans = struct {
                 try signature(ts, q, def, args, &.{ try shared(ts, value), elem });
                 const function = try ts.make(.{ .fn_def = .{ .def = def, .args = args } });
                 try calls.append(a, .{ .function = function, .index = arg.index });
-                try self.sources.put(a, def, 0);
             },
         };
         if (count_slots.count() != 0) {
@@ -137,7 +135,6 @@ pub const Plans = struct {
             try signature(ts, q, def, args, &.{ try shared(ts, .usize), elem });
             const function = try ts.make(.{ .fn_def = .{ .def = def, .args = args } });
             for (count_slots.keys()) |index| try calls.append(a, .{ .function = function, .index = index });
-            try self.sources.put(a, def, 0);
         }
         try bytes.append(a, 0);
         const n = try size(ts, bytes.items.len);
@@ -146,7 +143,6 @@ pub const Plans = struct {
         const array = try ts.make(.{ .array = .{ .elem = elem, .len = m } });
         const args = try ts.list(&.{ .of(.region, .re_erased), .of(.const_, n), .of(.const_, m) });
         try signature(ts, q, finish, args, &.{ data, try shared(ts, array), t.expr_ty[i] });
-        try self.sources.put(a, finish, 1);
         const plan: Plan = .{
             .template = .{ .constant = .{ .ty = data, .value = .{ .bytes = .{ .text = try q.symbol(bytes.items), .kind = .byte_str } } } },
             .calls = calls.items,

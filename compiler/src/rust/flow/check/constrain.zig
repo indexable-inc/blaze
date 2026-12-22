@@ -80,13 +80,10 @@ pub fn Constraints(comptime Q: type) type {
         table: infer.Table,
         nodes: Node = 0,
         rigid: std.ArrayList(Rigid) = .empty,
-        /// Always hold.
         hard: std.ArrayList(Edge) = .empty,
-        /// From annotations, then from the result. `regions.zig` can prove
-        /// these exactly where a reused local makes the sets too large.
-        ascribed: std.ArrayList(Edge) = .empty,
+        /// From the result. A loan that only these let out is one that the body returns.
         returned: std.ArrayList(Edge) = .empty,
-        out: enum { hard, ascribed, returned } = .hard,
+        out: enum { hard, returned } = .hard,
         /// What the signature and its bounds promise about rigid nodes.
         known: std.ArrayList(Edge) = .empty,
         locals: []T = &.{},
@@ -140,7 +137,6 @@ pub fn Constraints(comptime Q: type) type {
             if (from == to) return;
             try (switch (s.out) {
                 .hard => &s.hard,
-                .ascribed => &s.ascribed,
                 .returned => &s.returned,
             }).append(s.a, .{ .from = from, .to = to, .at = s.at, .guess = s.guess });
         }
@@ -1802,11 +1798,7 @@ pub fn Constraints(comptime Q: type) type {
                         },
                         .ascribe => |v| {
                             const wanted = try s.declared(s.b.annotations[v.annotation], .fresh);
-                            const owed = s.hard.items.len;
                             try s.formed(wanted, 0);
-                            // `regions.zig` does not know what a written type owes.
-                            if (s.hard.items.len == owed) s.out = .ascribed;
-                            defer s.out = .hard;
                             try s.relate(try s.place(v.place), wanted, if (v.variance == .covariant) .co else .exact, 0);
                         },
                         .storage_live, .storage_dead, .assume, .set_discriminant, .fake_read, .mention => {},

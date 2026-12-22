@@ -158,37 +158,13 @@ fn checked(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, fac
     if (comptime @TypeOf(q) != @TypeOf(null)) {
         const proof = try @import("check/loans.zig").prove(a, ts, q, facts.cache orelse return error.MissingSolverCache, b, facts.args, facts.context != null or facts.generator, facts.paid, facts.needs);
         if (proof.loans == .fault) return proof.loans.fault;
-        if (proof.lifetimes != .held) if (try lifetimes(a, ts, b, q, facts, proof)) |f| return f;
+        if (!proof.held) return proof.fault orelse error.GapRegionConstraint;
         if (proof.loans == .gap) return proof.loans.gap;
     } else {
         // Fixtures without items.
         if (b.annotations.len != 0) return error.GapRegionSignature;
         for (b.statements) |st| if (st == .assign and st.assign.value == .ref) return error.GapBorrowQuery;
     }
-    return null;
-}
-/// Decides a relation between lifetimes of the caller that did not hold for the body as a whole.
-fn lifetimes(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts, proof: @import("check/loans.zig").Proof) !?Fault {
-    if (proof.lifetimes == .broken) return proof.fault orelse error.GapRegionConstraint;
-    // The older check does not know the hidden lifetimes of a closure.
-    if (q.kind(b.owner) == .closure) return proof.fault orelse error.GapRegionConstraint;
-    // The older check does not know what a path says.
-    if (b.written.len != 0) return proof.fault orelse error.GapRegionAnnotation;
-    const regions = @import("check/regions.zig");
-    var calls = try regions.callsFor(a, ts, q, b);
-    if (facts.formats.sources.count() != 0) for (b.blocks, 0..) |block, i| {
-        if (block.terminator != .call) continue;
-        const c = block.terminator.call;
-        if (c.callee != .constant) continue;
-        const fn_ty = ts.get(c.callee.constant.ty);
-        if (fn_ty != .fn_def) continue;
-        const index = facts.formats.sources.get(fn_ty.fn_def.def) orelse continue;
-        if (index >= c.args.len) return error.GapFormatSignature;
-        try calls.put(a, i, .{ .argument = b.operands[c.args.start + index] });
-    };
-    // Exact for a returned reference and for annotations.
-    if (regions.check(a, ts, q, b, calls) catch |err| return proof.fault orelse err) |f| return f;
-    if (ts.tag(b.locals[0].ty) != .ref) return proof.fault orelse error.GapRegionConstraint;
     return null;
 }
 test {
