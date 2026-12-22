@@ -44,11 +44,32 @@ pub const Checked = union(enum) {
 
     /// `ty_nodes` and `capabilities` are empty: only the check reads them.
     pub const Body = struct { h: hir.Body, t: typed.Typed };
+    /// Everyone who opens a stored body. Whoever is new here has to say in `owing` which bodies it reads, and an open by
+    /// a reader that a body does not expect fails whether its bytes are still there or not.
+    pub const Reader = enum { judge, graph, graph_in_const, closures, suspended, instances, file };
+    pub const Readers = struct {
+        bits: Bits,
+
+        pub const Bits = @Int(.unsigned, std.mem.alignForward(usize, std.enums.values(Reader).len, 8));
+        pub const all: Bits = std.math.maxInt(Bits);
+        pub fn of(who: std.enums.EnumFieldStruct(Reader, bool, null)) Readers {
+            var bits: Bits = 0;
+            inline for (comptime std.enums.values(Reader)) |r| if (@field(who, @tagName(r))) {
+                bits |= bit(r);
+            };
+            return .{ .bits = bits };
+        }
+        fn bit(r: Reader) Bits {
+            return @as(Bits, 1) << @backingInt(r);
+        }
+    };
     /// A body as it waits for its readers. Flow reads it once or twice in a run, so it is kept squeezed, with
     /// what others ask without opening it.
     pub const Kept = struct {
-        /// Null once nobody can ask for it again: see `leave`.
-        bytes: ?[]const u8,
+        /// Empty once every reader has been here.
+        bytes: []const u8,
+        /// The readers still to come. Only `Database.passing` has bodies that not all may read.
+        owed: std.atomic.Value(Readers.Bits) = .init(Readers.all),
         /// The file that has `bytes`, with numbers of its own. No image has one.
         from: ?*portable.Record = null,
         /// Of `hir.Body`.
@@ -64,18 +85,39 @@ pub const Checked = union(enum) {
         hides: []const Def,
 
         pub const Expect = struct { def: Def, ty: ty.Ty };
-        pub const unsaved = .{"from"};
-        /// The body in the memory of `a`.
-        pub fn open(k: *const Kept, a: A) (portable.Record.Error || error{GapPassedBody})!Body {
-            const bytes = k.bytes orelse return error.GapPassedBody;
-            if (k.from) |record| return record.one(a, Body, bytes);
-            var r: squeeze.Reader = .{ .by = {}, .bytes = bytes };
+        pub const unsaved = .{ "from", "owed" };
+        /// The body in the memory of `a`, for `reader`, who calls `leave` after its last look.
+        pub fn open(k: *const Kept, a: A, reader: Reader) (portable.Record.Error || error{GapPassedBody})!Body {
+            if (k.owed.load(.acquire) & Readers.bit(reader) == 0) return error.GapPassedBody;
+            if (k.from) |record| return record.one(a, Body, k.bytes);
+            var r: squeeze.Reader = .{ .by = {}, .bytes = k.bytes };
             return r.one(a, Body);
+        }
+
+        /// `reader` does not open it again. The last one frees it.
+        pub fn leave(kept: *const Kept, db: *const CrateDatabase, reader: Reader) void {
+            const passing = db.passing orelse return;
+            if (passing.until == .file or kept.from != null) return;
+            // A stored answer is read by many and changed only here.
+            const k: *Kept = @constCast(kept);
+            const before = k.owed.fetchAnd(~Readers.bit(reader), .acq_rel);
+            if (before == Readers.bit(reader)) k.free(passing.a);
+        }
+
+        fn free(k: *Kept, a: A) void {
+            a.free(k.bytes);
+            k.bytes = &.{};
+        }
+
+        /// What a reader that looks once needs.
+        pub fn take(k: *const Kept, a: A, db: *const CrateDatabase, reader: Reader) (portable.Record.Error || error{GapPassedBody})!Body {
+            defer k.leave(db, reader);
+            return k.open(a, reader);
         }
 
         const Front = struct { unrolled: u32, projects: bool, opaque_defs: []const typed.Opaque, closures: bool, expects: []const Expect, hides: []const Def };
         pub fn write(k: *const Kept, w: *portable.Writer, scratch: A, item: u32) !void {
-            const body = try k.open(scratch);
+            const body = try k.open(scratch, .file);
             var front = w.bytes(scratch);
             try front.one(Front, &.{ .unrolled = k.unrolled, .projects = k.projects, .opaque_defs = k.opaque_defs, .closures = k.closures, .expects = k.expects, .hides = k.hides });
             var rest = w.bytes(scratch);
@@ -224,6 +266,10 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
                 var kept = try pack(q.a, if (q.db.passing) |p| p.a else q.a, room.arena.allocator(), ts, b);
                 var expects: std.ArrayList(Checked.Kept.Expect) = .empty;
                 try expected(q, room.arena.allocator(), d, &expects);
+                if (q.db.passing) |passing| switch (passing.until) {
+                    .readers => |judged| kept.owed = .init(owing(q, d, b, judged[d.crate]).bits),
+                    .file => {},
+                };
                 kept.expects = try q.a.dupe(Checked.Kept.Expect, expects.items);
                 out.* = .{ .body = kept };
             } else out.* = .{ .refused = .{ .err = error.GapUnsettledBody, .cause = null } };
@@ -241,45 +287,44 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
     return .{ .kind = .checked, .body = out, .final = final };
 }
 
-/// Frees the body of `d`, whose graph is there now, if nobody can open it again. One graph serves all
-/// instances, but for an unrolled body and in a program with linear types. A question that has no answer yet opens it.
-pub fn leave(q: *Worker, d: Def) void {
-    const passing = q.db.passing orelse return;
-    if (passing.until != .graph) return;
-    const a = passing.a;
-    if (q.db.obligations) return;
-    const kept = passed(q.db, q.db.position(d)) orelse return;
-    if (kept.unrolled != 0) return;
-    if (kept.closures) {
-        const row = q.db.position(d);
-        const known = q.db.memo.found(.closures, row) orelse return;
-        for (known.*) |cl| if (cl.coroutine != null and q.db.memo.found(.suspended, row) == null) return;
-    }
-    a.free(kept.bytes.?);
-    kept.bytes = null;
+/// Whether constants run another graph of `d` than the program does: with the overflow checks that its own code has not.
+pub fn twice(q: *Worker, d: Def) bool {
+    return (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) and !@import("written.zig").overflows(q, d);
+}
+
+/// Who will read the body `b` of `d`, in a program that keeps bodies for its readers only.
+fn owing(q: *Worker, d: Def, b: Checked.Body, judged: bool) Checked.Readers {
+    return .of(.{
+        .judge = judged,
+        .graph = true,
+        .graph_in_const = twice(q, d),
+        .closures = b.t.closures.len != 0,
+        .suspended = for (b.t.closures) |cl| {
+            if (cl.coroutine != null or cl.task.len != 0) break true;
+        } else false,
+        .instances = b.h.unrolled != 0 or q.db.obligations,
+        .file = false,
+    });
 }
 
 /// Reads the body at `row` from its file from now on, or keeps it in memory that stays. `bytes` are those of the file.
 pub fn settle(a: A, db: *CrateDatabase, row: usize, record: ?*portable.Record, bytes: ?[]const u8) A.Error!void {
-    const kept = passed(db, row) orelse return;
+    const kept = held(db, row) orelse return;
     kept.from = if (bytes != null) record.? else null;
-    kept.bytes = bytes orelse try a.dupe(u8, kept.bytes.?);
+    kept.bytes = bytes orelse try a.dupe(u8, kept.bytes);
 }
 
-/// Frees what `leave` left. Nobody asks `db` any more.
-pub fn empty(db: *CrateDatabase) void {
-    const a = (db.passing orelse return).a;
-    for (0..db.memo.rows) |row| if (passed(db, row)) |kept| {
-        a.free(kept.bytes.?);
-        kept.bytes = null;
-    };
-}
-
-/// The body at `row` if its bytes are in `passing` still.
-fn passed(db: *CrateDatabase, row: usize) ?*Checked.Kept {
+/// The body at `row` if no file has it.
+fn held(db: *CrateDatabase, row: usize) ?*Checked.Kept {
     const answer = db.memo.found(.checked, row) orelse return null;
     const known: *Checked = @ptrCast(@alignCast(@constCast(answer.body)));
-    return if (known.* == .body and known.body.from == null and known.body.bytes != null) &known.body else null;
+    return if (known.* == .body and known.body.from == null) &known.body else null;
+}
+
+/// Frees the bodies that some reader never came for. Nobody asks `db` any more.
+pub fn empty(db: *CrateDatabase) void {
+    const passing = db.passing orelse return;
+    for (0..db.memo.rows) |row| if (held(db, row)) |kept| kept.free(passing.a);
 }
 
 fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {
@@ -462,7 +507,7 @@ pub fn closures(q: *Worker, owner: Def) query.Error![]const Closure {
     if (!kept.closures) return &.{};
     var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.a);
     defer arena.deinit();
-    const body = kept.open(arena.allocator()) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.failed(owner, err);
+    const body = kept.take(arena.allocator(), q.db, .closures) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.failed(owner, err);
     var out: std.ArrayList(Closure) = try .initCapacity(q.a, body.t.closures.len);
     for (body.t.closures) |cl| {
         const task = if (cl.task.len != 0) cl.task[0] else cl;

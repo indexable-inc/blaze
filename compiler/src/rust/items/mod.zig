@@ -77,12 +77,10 @@ pub fn Database(comptime Names: type) type {
         /// Memory for what goes before the database does. All threads use it.
         pub const Passing = struct {
             a: A,
-            until: enum {
-                /// As `graph`, but the program's own bodies are still judged one by one. That reads each again, even one whose
-                /// graph a constant needed before.
-                read,
-                /// Each checked body until its graph is there, for a program that is read once: see `leave` in `body/stored.zig`.
-                graph,
+            until: union(enum) {
+                /// Each checked body until the last of its readers has left, for a program that is read once: see `Reader` in
+                /// `body/stored.zig`. By crate, whether `check.body` goes through its bodies.
+                readers: []const bool,
                 /// Checked bodies and graphs until a file has them: see `Bodies.settle` in `project/bodies.zig`.
                 file,
             },

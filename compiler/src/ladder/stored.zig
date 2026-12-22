@@ -31,7 +31,7 @@ pub const Store = struct {
     lock: Io.Mutex = .init,
     same: usize = 0,
     differs: usize = 0,
-    /// Ended before any function was made, so equal runs say nothing.
+    /// Has an error, or ended before any function was made, so the runs say nothing.
     empty: usize = 0,
     sums: [3]u64 = @splat(0),
 
@@ -103,6 +103,7 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
     var files: usize = 0;
     var bytes: usize = 0;
     var refused: ?anyerror = null;
+    var checked: u8 = undefined;
     for (&runs, 0..) |*run, i| {
         const start = Meter.start(if (team.pool == null) .thread else .process);
         run.* = .{ .digests = .{ .a = a, .of = &machineCode } };
@@ -121,7 +122,7 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
         var out: mono.Product = .{ .bytes = root.bytes, .target = try @import("code.zig").convention(target) };
         // As `blaze build` does: check everything, leave memory for the files, then make code. The others check on demand.
         const settled: Bodies.Kept = if (i == 1) blk: {
-            _ = try verdicts.judge(arena.allocator(), backing, s.io, &db, try p.crates(a), &p.plan, p.keys, null, team);
+            checked = (try verdicts.judge(arena.allocator(), backing, s.io, &db, try p.crates(a), &p.plan, p.keys, null, team)).status();
             break :blk try bodies.?.settle(backing, team);
         } else .{};
         mono.fromDatabase(arena.allocator(), &db, root, team.pool, &out, .{ .backing = backing, .coverage = &coverage }) catch |err| {
@@ -144,10 +145,12 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
     const same = runs[0].same(&runs[1]) and runs[0].same(&runs[2]);
     s.lock.lockUncancelable(s.io);
     defer s.lock.unlock(s.io);
-    const empty = same and runs[0].err != null and runs[0].done == 0;
+    // `blaze build` makes no code of a program with an error, and here the check has reported it already.
+    const faulty = !same and checked != 0 and runs[0].same(&runs[2]);
+    const empty = faulty or (same and runs[0].err != null and runs[0].done == 0);
     if (empty) s.empty += 1 else if (same) s.same += 1 else s.differs += 1;
     for (&s.sums, runs) |*sum, run| sum.* += run.instructions;
-    try s.w.print("stored: {s} {s} {d} instances", .{ name, if (empty) "NOTHING MADE" else if (same) "same" else "DIFFERS", runs[0].done });
+    try s.w.print("stored: {s} {s} {d} instances", .{ name, if (faulty) "DOES NOT CHECK" else if (empty) "NOTHING MADE" else if (same) "same" else "DIFFERS", runs[0].done });
     for (runs) |run| try s.w.print(", {d:.2} G {d} bodies {d} MiB", .{ giga(run.instructions), run.bodies, run.peak >> 20 });
     try s.w.print(", wrote {d} files {d} kB", .{ files, bytes / 1000 });
     if (refused) |err| try s.w.print(", {t}", .{err});

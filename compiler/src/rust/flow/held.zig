@@ -30,7 +30,7 @@ fn examine(q: *Worker, owner: Def) anyerror![]const Held {
     var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.a);
     defer arena.deinit();
     const a = arena.allocator();
-    const b = try kept.open(a);
+    const b = try kept.take(a, q.db, .suspended);
     const local = try a.create(ty.Types.Local);
     try local.init(a);
     const ts: ty.Types = .{ .global = q.db.types.global, .local = local };
