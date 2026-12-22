@@ -154,7 +154,7 @@ pub const Runner = struct {
         // A script such as those of system-deps names the reason on its last directive.
         self.diagnostic = if (std.mem.trim(u8, result.stderr, " \n").len != 0) result.stderr else result.stdout;
         if (std.mem.trim(u8, self.diagnostic, " \n").len == 0) self.diagnostic = switch (result.term) {
-            .exited => |code| try std.fmt.allocPrint(a, "it said nothing and ended with status {d}{s}", .{ code, if (code > 128) ", which is 128 and a signal" else "" }),
+            .exited => |code| try std.fmt.allocPrint(a, "it said nothing and ended with status {d}", .{code}),
             else => "",
         };
         try ended(result.term);
@@ -167,7 +167,7 @@ pub const Runner = struct {
             .exited => |code| switch (code) {
                 0 => {},
                 71 => return error.HostSupervisorFailed,
-                73 => return error.HostWallTimeExceeded,
+                73 => return error.HostTimeExceeded,
                 74 => return error.HostMemoryExceeded,
                 // Other work on this machine left no room for the guest's probes. A later run can succeed.
                 75 => return error.HostMachineBusy,

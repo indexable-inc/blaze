@@ -117,4 +117,5 @@ are used only where ours does not compile.
 A probe answer that is wrong selects the wrong flag without a message. After a change to `probe.zig`,
 `names/gates.zig` or `names/stability.zig`, run `zig build ladder-score && python3 -I
 src/rust/host/probes.py`: it gives each source of `probes.rs` to the probe and to rustc. `gap` is a
-refusal by name. `WRONG` is a defect.
+refusal by name. `WRONG` is a defect. After a `--scripts` run, `probes_stored.py` asks rustc everything
+that the scripts asked and compares it with the stored answers.

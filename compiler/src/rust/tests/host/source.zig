@@ -98,5 +98,5 @@ test "rust.host supervised fixture" {
     try t.expectEqualStrings("confined", applied.cfgs[0]);
     try t.expectEqualStrings("confined", result.ordered[0].cfg);
     try t.expectError(error.HostMemoryExceeded, runner.run(a, image, src, out, &.{.{ .name = "CASE", .value = "memory" }}));
-    try t.expectError(error.HostWallTimeExceeded, runner.run(a, image, src, out, &.{.{ .name = "CASE", .value = "timeout" }}));
+    try t.expectError(error.HostTimeExceeded, runner.run(a, image, src, out, &.{.{ .name = "CASE", .value = "timeout" }}));
 }
