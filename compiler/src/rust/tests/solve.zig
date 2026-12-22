@@ -70,6 +70,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     const lib = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "dep", .file = "dep.rs", .read = Input.read, .edition = .rust2024 });
     try std.testing.expectEqual(0, lib.faults().len);
     const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "sample", .file = "ui.rs", .read = Input.read, .edition = in.edition, .deps = &.{.{ .name = "dep", .crate = &lib }} });
+    errdefer for (names.faults()) |f| std.debug.print("name fault: {t} {s}\n", .{ f.code, f.text });
     try std.testing.expectEqual(0, names.faults().len);
     var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{ &lib, &names }, &.{ lib.rows.len, names.rows.len }, 1, &rust.mono.above);
     var q = db.worker(a, 0);
