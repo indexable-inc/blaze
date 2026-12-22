@@ -118,35 +118,41 @@ pub fn headed(c: anytype, env: T, tr: Def, self: T) !bool {
     return false;
 }
 
-fn inScope(c: anytype, name: ids.Symbol) ![]const Def {
-    if (c.method_names.get(name)) |found| return found;
+fn inScope(c: anytype, at: Expr, name: ids.Symbol) ![]const Def {
+    // Only a block with its own items answers here.
+    const block = c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place);
+    const cached = try c.method_names.getOrPut(c.a, .{ .scope = if (block.len == 0) null else block.ptr, .name = name });
+    if (cached.found_existing) return cached.value_ptr.*;
+    cached.value_ptr.* = &.{};
     const parents = c.q.traitsWithMember(name);
     if (parents.len == 0) return parents;
-    if (c.scope == null) {
-        c.scope = .empty;
-        const traits = c.q.traitsInScope(c.q.row(c.b.owner).place);
-        try c.scope.?.ensureTotalCapacity(c.a, @intCast(traits.len));
-        for (traits) |tr| c.scope.?.putAssumeCapacity(tr, {});
+    const traits = if (block.len != 0) block else c.q.traitsInScope(c.q.row(c.b.owner).place);
+    const scope = try c.scope.getOrPut(c.a, traits.ptr);
+    const set = scope.value_ptr;
+    if (!scope.found_existing) {
+        set.* = .empty;
+        try set.ensureTotalCapacity(c.a, @intCast(traits.len));
+        for (traits) |tr| set.putAssumeCapacity(tr, {});
         // An impl brings its trait into method scope even when
         // the header names it through a qualified path.
         if (c.q.parent(c.b.owner)) |owner| {
             if (c.q.kind(owner) == .impl) {
-                if ((try c.q.impl(owner)).trait) |tr| try c.scope.?.put(c.a, tr.def, {});
+                if ((try c.q.impl(owner)).trait) |tr| try set.put(c.a, tr.def, {});
             }
         }
     }
     var count: usize = 0;
-    for (parents) |parent| count += @intFromBool(c.scope.?.contains(parent));
+    for (parents) |parent| count += @intFromBool(set.contains(parent));
     const result = if (count == parents.len) parents else blk: {
         const buf = try c.a.alloc(Def, count);
         var i: usize = 0;
-        for (parents) |parent| if (c.scope.?.contains(parent)) {
+        for (parents) |parent| if (set.contains(parent)) {
             buf[i] = parent;
             i += 1;
         };
         break :blk buf;
     };
-    try c.method_names.put(c.a, name, result);
+    cached.value_ptr.* = result;
     return result;
 }
 
@@ -210,7 +216,7 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
         const is_trait = source != .inherent;
         const parents: []const Def = switch (source) {
             .inherent => c.q.inherentImpls(.of(c.ts, base)),
-            .scope => if (indexed) try inScope(c, name) else c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place),
+            .scope => if (indexed) try inScope(c, at, name) else c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place),
             .bound => try boundTraits(c, s.env, base, &buf),
         };
         for (parents) |parent| {
@@ -418,7 +424,11 @@ fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T, p: *co
     for ((try c.q.trait(tr)).items) |d| {
         if (c.q.name(d) != name or !isValue(c.q, d)) continue;
         const result = try direct(c, e, d, subject);
-        if (ownerArgs(p)) |syntax| try explicit(c, e, tr, c.resolution[@backingInt(e)].item.args, syntax);
+        const args = c.resolution[@backingInt(e)].item.args;
+        // `<T as Tr>` gives omitted arguments their defaults; `Tr::f` infers them.
+        const none: hir.Path.Args = .{ .segment = 0, .on_owner = true, .explicit = &.{}, .inferred_lifetimes = true };
+        const syntax = ownerArgs(p) orelse if (p.base == .qualified) &none else return result;
+        try explicit(c, e, tr, args, syntax);
         return result;
     }
     return error.TraitValueMember;
@@ -555,6 +565,8 @@ test "rust.body method forwarding through fields" {
     const lang = "#[lang=\"sized\"] trait S {} #[lang=\"deref\"] trait D {#[lang=\"deref_target\"] type T;}";
     const qualified = "mod m {pub trait A {fn f(&self)->u8;}} struct P; struct Q(P); impl m::A for P{fn f(&self)->u8{0}} ";
     const pin = "struct M; struct P<X>(X); impl<X:?S> D for P<&X>{type T=X;} impl<X:?S> D for P<&mut X>{type T=X;} ";
+    const glob = "struct M; mod m{pub trait B{fn b(&self){}} pub trait C{fn c(&self){}} impl B for super::M{} impl C for super::M{} pub mod p{pub use super::B as _; pub use super::C as _;}} ";
+    const rhs = "struct M; trait E<R:?S=Self>{fn e(&self,r:&R);} impl E for M{fn e(&self,r:&M){}} impl E<u8> for M{fn e(&self,r:&u8){}} trait R<X>{fn r(&self)->&X;} impl R<M> for M{fn r(&self)->&M{self}} impl R<u8> for M{fn r(&self)->&u8{loop{}}} ";
     const kind = "#[lang=\"discriminant_kind\"] trait K{type Q;} fn a<X>(x:&X)-><X as K>::Q{loop{}} ";
     var noise: std.ArrayList(u8) = .empty;
     defer noise.deinit(t.allocator);
@@ -614,6 +626,16 @@ test "rust.body method forwarding through fields" {
         .{ "trait A{type X;fn n(&self)->Self::X;} impl<Y> A for &Y{type X=(Y,u8);fn n(&self)->(Y,u8){loop{}}} fn g(x:&u8)->u8{let (a,b)=A::n(&x);a&b}", null },
         .{ "trait A{type X;fn n(&self)->Self::X;} impl A for u8{type X=&'static (u8,bool);fn n(&self)->Self::X{loop{}}} fn g(x:u8)->bool{let (_,b)=A::n(&x);*b}", null },
         .{ "trait A{type X;fn n(&self)->Self::X;} impl A for u8{type X=(u8,);fn n(&self)->Self::X{loop{}}} fn g(x:u8){let (_,_)=A::n(&x);}", .mismatched_types },
+        .{ "struct M; trait A{fn a(&self);} impl A for M{fn a(&self){}} fn g(x:&M){trait B{fn b(&self);} impl B for M{fn b(&self){}} x.b();M::b(x);x.a()}", null },
+        .{ "struct M; mod m{pub trait B{fn b(&self);} impl B for super::M{fn b(&self){}}} fn g(x:&M){{use m::B;x.b();} x.b()}", .no_method },
+        .{ "struct M; mod m{pub trait B{fn b(&self);} impl B for super::M{fn b(&self){}}} fn g(x:&M){{use m::B;{x.b()}} {use m::B as _;x.b()}}", null },
+        .{ glob ++ "use m::p::*; fn g(x:&M){x.b();x.c()}", null },
+        .{ glob ++ "use m::B as _; fn g(x:&M){x.b();x.c()}", .no_method },
+        .{ "struct M; fn g(x:&M){struct G{a:u8} impl G{fn n(&self)->u8{self.a}} let g=G{a:1};g.n();}", null },
+        .{ "struct M; fn g(x:&M){mod q{pub struct G{a:u8}} let g=q::G{a:1};}", .private },
+        .{ rhs ++ "fn g(x:&M,y:&M){<M as E>::e(x,y.r())}", null },
+        .{ rhs ++ "fn g(x:&M,y:&u8){<M as E>::e(x,y)}", .mismatched_types },
+        .{ rhs ++ "fn g(x:&M,y:&u8){E::e(x,y)}", null },
         .{ kind ++ "fn g<X>(x:&X)-><X as K>::Q{a(x)}", null },
         .{ kind ++ "fn g<X,Y>(x:&X)-><Y as K>::Q{a(x)}", .mismatched_types },
         .{ qualified ++ "impl m::A for Q {fn f(&self)->u8{self.0.f()}}", null },

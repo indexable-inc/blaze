@@ -1,6 +1,7 @@
 //! The caller resolves intrinsic identities before lowering. Names alone cannot
 //! distinguish compiler operations from ordinary functions with the same name.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const g = @import("../flow/graph.zig");
 const Ty = @import("../types/ty.zig").Ty;
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -15,7 +16,7 @@ pub const atomic = @import("atomic.zig");
 pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location };
 const Binding = union(enum) { simple: Op, atomic: atomic.Spec };
 pub const Table = struct {
-    entries: std.AutoHashMapUnmanaged(Ty, Binding) = .empty,
+    entries: IdMap(Ty, Binding) = .empty,
     pub const empty: Table = .{};
     pub fn put(self: *Table, a: std.mem.Allocator, t: Ty, op: Op) !void {
         try self.entries.put(a, t, .{ .simple = op });

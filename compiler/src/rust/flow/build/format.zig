@@ -1,6 +1,7 @@
 //! The template indexes constructor results, not source expressions. Repeated
 //! placeholders can require different constructors for one shared argument.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const body = @import("../../body/mod.zig");
 const hir = @import("../../body/hir.zig");
 const typed = @import("../../body/typed.zig");
@@ -78,9 +79,9 @@ pub const Plan = struct {
     finish: T,
 };
 pub const Plans = struct {
-    entries: std.AutoHashMapUnmanaged(usize, Plan) = .empty,
-    sources: std.AutoHashMapUnmanaged(ids.Def, u32) = .empty,
-    constructors: std.AutoHashMapUnmanaged(ids.Symbol, ids.Def) = .empty,
+    entries: IdMap(usize, Plan) = .empty,
+    sources: IdMap(ids.Def, u32) = .empty,
+    constructors: IdMap(ids.Symbol, ids.Def) = .empty,
     elem: ?T = null,
     finish: ?ids.Def = null,
 

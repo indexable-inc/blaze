@@ -1,4 +1,5 @@
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const h = @import("../hir.zig");
 const t = @import("../../syntax/tree.zig");
 const ids = @import("../../ids.zig");
@@ -108,9 +109,9 @@ fn Builder(comptime Names: type) type {
         fields: List(h.FieldInit) = .empty,
         pattern_fields: List(h.FieldPat) = .empty,
         words: List(u32) = .empty,
-        bindings: std.AutoHashMapUnmanaged(Place, h.Local) = .empty,
-        labels: std.AutoHashMapUnmanaged(Place, E) = .empty,
-        children: std.AutoHashMapUnmanaged(Place, ids.Def) = .empty,
+        bindings: IdMap(Place, h.Local) = .empty,
+        labels: IdMap(Place, E) = .empty,
+        children: IdMap(Place, ids.Def) = .empty,
         unrolled: u32 = 0,
         builtins: builtin.State = .{},
         closures: []h.Closure = &.{},

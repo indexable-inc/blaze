@@ -17,6 +17,7 @@ const defs = @import("defs.zig");
 const tt = @import("tt.zig");
 const imports = @import("imports.zig");
 const modules = @import("modules.zig");
+const files_mod = @import("files.zig");
 const attrs_mod = @import("attrs.zig");
 const builtin = @import("builtin.zig");
 const entry = @import("../syntax/entry.zig");
@@ -46,6 +47,8 @@ pub const Options = struct {
     deps: []const Dependency = &.{},
     prelude: ?Def = null,
     libraries: []const *const Crate = &.{},
+    /// Threads that read and parse this crate's files ahead of its walk.
+    queue: ?*files_mod.Queue = null,
     cfg: @import("cfg.zig").Set = .{},
     env: []const builtin.Env = &.{},
     outputs: []const Proc = &.{},
@@ -53,7 +56,7 @@ pub const Options = struct {
     lane: ?*Lane = null,
 };
 const Item = struct { name: Symbol, def: Def };
-const Map = std.AutoHashMapUnmanaged;
+const Map = @import("../map.zig").Map;
 const List = std.ArrayList;
 const Slice = struct { start: usize = 0, len: usize = 0 };
 const Key = struct { owner: Def, name: Symbol };
@@ -64,6 +67,7 @@ pub const Crate = struct {
     /// Both are valid only while the crate is being built.
     scratch: *@import("../scratch.zig").Scratch,
     work: A,
+    files: *files_mod.Files,
     options: Options,
     symbols: *Symbols,
     table: imports.Table,
@@ -90,7 +94,8 @@ pub const Crate = struct {
     edges: []Def = &.{},
     ranges: []Slice = &.{},
     traits: Map(Def, []const Def) = .empty,
-    foreign: Map(ids.Crate, *const Crate) = .empty,
+    /// By crate number: the crates whose definitions this one can name.
+    foreign: List(?*const Crate) = .empty,
     matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
     emitted: @import("builtin/scope.zig").Emitted = .{},
     current: Snapshot = .{},
@@ -106,13 +111,17 @@ pub const Crate = struct {
     const Change = struct { revision: usize, def: ?Def };
     fn borrow(c: *Crate, other: *const Crate) !void {
         if (other.symbols != c.symbols or other.options.id == c.options.id) return error.InvalidDependency;
-        if (c.foreign.get(other.options.id)) |prev| {
+        const id = @backingInt(other.options.id);
+        if (id < c.foreign.items.len) if (c.foreign.items[id]) |prev| {
             if (prev != other) return error.InvalidDependency;
             return;
-        }
-        try c.foreign.put(c.a, other.options.id, other);
-        var it = other.foreign.iterator();
-        while (it.next()) |e| try c.foreign.put(c.a, e.key_ptr.*, e.value_ptr.*);
+        };
+        const len = @max(id + 1, c.foreign.items.len, other.foreign.items.len);
+        try c.foreign.appendNTimes(c.a, null, len - c.foreign.items.len);
+        c.foreign.items[id] = other;
+        for (other.foreign.items, 0..) |x, i| if (x) |crate| {
+            c.foreign.items[i] = crate;
+        };
         try c.table.borrow(&other.table);
     }
 
@@ -172,9 +181,10 @@ pub const Crate = struct {
         }
     }
     pub fn home(c: *const Crate, d: Def) *const Crate {
-        return if (d.owner() == c.options.id) c else c.foreign.get(d.owner()).?;
+        return if (d.owner() == c.options.id) c else c.foreign.items[d.crate].?;
     }
-    pub fn row(c: *const Crate, d: Def) defs.Row {
+    /// Inline, so that a caller which wants one column loads one column.
+    pub inline fn row(c: *const Crate, d: Def) defs.Row {
         return c.home(d).rows.get(d.index);
     }
     pub fn children(c: *const Crate, d: Def) []const Def {
@@ -379,13 +389,20 @@ pub const Crate = struct {
                 parsed.tree = state.tree;
             }
         }
+        return c.source(.{ .view = tokens, .src = src, .tree = try parsed.tree.exact(c.a, attrs_mod.conditional(&parsed.tree, tokens)), .node = parsed.node }, from);
+    }
+    /// The next buffer of this crate.
+    pub fn source(c: *Crate, parsed: files_mod.Parsed, from: @FieldType(defs.Source, "from")) !Place {
+        var tokens = parsed.view;
+        tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+        const kept = parsed.tree;
+        const src = parsed.src;
         const p: Place = .{ .buffer = tokens.buffer, .node = parsed.node };
-        const kept = try parsed.tree.exact(c.a, attrs_mod.conditional(&parsed.tree, tokens));
         try c.buffers.append(c.work, .{ .tokens = tokens.tokens, .tree = kept, .from = from });
         try c.data.append(c.work, .{ .tokens = tokens, .src = src });
         try c.owners.addBuffer(c.a, kept.rows.capacity);
         c.bytes += src.len;
-        for (parsed.tree.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
+        for (kept.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
         if (from == .call) try c.outputs.put(c.work, from.call, p);
         return p;
     }
@@ -402,6 +419,7 @@ pub const Crate = struct {
         c.frames = .empty;
         c.history = .empty;
         c.scratch = undefined;
+        c.files = undefined;
         c.work = undefined;
     }
     fn finish(c: *Crate) !void {
@@ -472,7 +490,10 @@ pub fn build(a: A, o: Options) !Crate {
     const lane = o.lane orelse &own;
     defer _ = lane.work.reset(.free_all);
     const work = lane.work.allocator();
-    var c: Crate = .{ .a = a, .scratch = &lane.scratch, .work = work, .options = o, .symbols = o.symbols, .table = try .init(work, o.symbols, root, o.edition) };
+    // Another thread may still hold a file of this crate when the crate is done.
+    const files = try a.create(files_mod.Files);
+    files.* = .{ .a = a, .symbols = o.symbols, .edition = o.edition, .cfg = o.cfg, .read = o.read, .queue = o.queue };
+    var c: Crate = .{ .a = a, .scratch = &lane.scratch, .work = work, .files = files, .options = o, .symbols = o.symbols, .table = try .init(work, o.symbols, root, o.edition) };
     c.table.prelude = o.prelude;
     for (o.deps) |dep| {
         const other = dep.crate;
@@ -480,9 +501,10 @@ pub fn build(a: A, o: Options) !Crate {
         try c.table.external(try c.intern(dep.name), other.table.root);
     }
     for (o.outputs) |*out| try c.provided.put(a, out.call, out);
-    const src = try o.read(a, o.file);
-    const v = try tt.lexInto(a, c.scratch.allocator(), o.symbols, src, o.edition);
-    const p = try c.parse(v, src, .{ .file = o.file }, .file);
+    defer files.over.store(true, .monotonic);
+    const first = try files_mod.parse(a, c.scratch, o.symbols, try o.read(a, o.file), o.edition);
+    try files.ask(c.scratch, &first, .root(o.file));
+    const p = try c.source(first, .{ .file = o.file });
     if (c.ast(p.buffer).tag(p.node) != .root) return error.InvalidCrateRoot;
     const node = c.ast(p.buffer).as(.root, p.node);
     const m = try attrs_mod.read(&c, p, node.attrs);
