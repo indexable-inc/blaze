@@ -21,6 +21,7 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn f()->u8{let [a,b]=pair::<2>();a+b} fn pair<const N:usize>()->[u8;N]{[1;N]}", null },
         .{ "fn f(a:&[u8;2],b:&[u8;3]){let _: &[&[u8]]=&[a,b];}", null },
         .{ "fn f()->[u8;6]{macro_rules! a{($n:expr)=>{[1;$n*2]}} a!(3)}", null },
         .{ "fn f()->[u8;2]{macro_rules! a{()=>{[1;3]}} a!()}", .mismatched_types },
@@ -231,6 +232,8 @@ test "rust.body expanded functions use item signatures" {
             \\struct Tail<T:?S>(u32,T);
             \\fn tail(x:&Tail<[u8;2]>)->&Tail<[u8]> { x }
             \\fn slice<T:?S+Widen<U>,U:?S>(x:&T)->&U { x }
+            \\#[lang="CStr"] struct Terminated([u8]);
+            \\fn terminated()->&'static Terminated { c"abc" }
             \\fn qualified()->Pair{ <Pair as Build<u32>>::make(7) }
             ;
         }
@@ -276,5 +279,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(20, checked);
+    try std.testing.expectEqual(21, checked);
 }

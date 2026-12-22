@@ -204,7 +204,12 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 const n = std.math.cast(u32, c.q.text(s).len) orelse return error.ByteStringLength;
                 break :blk try reference(c.ts, try array(c.ts, .prim(.u8), n), .not);
             },
-            .c_str => error.CStringLanguageItem,
+            .c_str => blk: {
+                const d = c.q.lang(.CStr) orelse return error.CStringLanguageItem;
+                const pointee = try c.q.typeOf(d);
+                if (c.ts.tag(pointee) != .adt or c.ts.flags(pointee).has_param) return error.CStringLanguageType;
+                break :blk try reference(c.ts, pointee, .not);
+            },
         },
         .unary => |x| {
             const v = try c.expr(x.value, null);
