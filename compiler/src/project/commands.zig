@@ -325,19 +325,12 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
     }
     const lowered = now();
     var hits: usize = 0;
-    const image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
-    return .{ .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
-}
-
-/// Where each function of a macOS program starts and what it was made from, for a crash report, which has only addresses.
-/// `text` is where the code starts in the file.
-pub fn addresses(p: *const Program, db: *session.Database, text: u32, w: *Io.Writer) !void {
-    var q = db.worker(db.types.allocator(), 0);
-    for (p.image.aarch64_macos.fn_byte_offsets.items[0..p.product.owners.len], p.product.owners) |offset, d| {
-        try w.print("{x} ", .{text + offset});
-        if (d.crate < db.crates.len) try path(w, &q, d) else try w.writeAll("(made by the compiler)");
-        try w.writeByte('\n');
+    var image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
+    var q = db.worker(a, 0);
+    switch (image) {
+        inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, machine.fn_byte_offsets.items.len),
     }
+    return .{ .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
 }
 
 /// One line for each cause, the one that stops most functions first.
