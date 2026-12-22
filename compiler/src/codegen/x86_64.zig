@@ -533,7 +533,8 @@ const Lower = struct {
                         }
                         const regs = if (x.op == .syscall) Config.ARG_REGS else c.argRegs();
                         if (x.op == .call_indirect) try c.read(x.aux, .r11);
-                        try scalar.arguments(c, args, regs, c.shadow(), x.op == .syscall);
+                        const variadic = x.op == .call_indirect and c.f.insts.items(.ty)[x.aux] == .variadic_ptr;
+                        try scalar.arguments(c, args, regs, c.shadow(), x.op == .syscall, variadic);
                         if (x.op == .syscall) {
                             try enc.movImm32(b, a, .rax, x.aux);
                             try enc.syscall(b, a);

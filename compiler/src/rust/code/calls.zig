@@ -91,6 +91,7 @@ const Cursor = struct {
     gp: u8 = 0,
     fp: u8 = 0,
     bytes: u32 = 0,
+    apple_varargs: bool = false,
 
     const Wide = union(enum) {
         regs: bool,
@@ -142,6 +143,13 @@ const Cursor = struct {
         defer cur.bytes += bytes;
         return .{ .offset = cur.bytes, .size = 8 };
     }
+    fn variadic(cur: *Cursor, target: Target) void {
+        if (target == .apple_arm64) {
+            cur.gp = 8;
+            cur.fp = 8;
+            cur.apple_varargs = true;
+        }
+    }
     fn next(cur: *Cursor, target: Target, ts: ty.Types, t: ty.Ty) !?Stack {
         const f = floats.kind(t);
         const counter = if (f != null and target != .win64) &cur.fp else &cur.gp;
@@ -155,7 +163,7 @@ const Cursor = struct {
             return null;
         }
         const size: u8 = if (f) |ft| ft.byteWidth() else if (places.pointer(ts, t)) 8 else @max(1, (try Integer.of(ts, t)).bits / 8);
-        const stride = if (target == .apple_arm64) size else @as(u8, 8);
+        const stride = if (target == .apple_arm64 and !cur.apple_varargs) size else @as(u8, 8);
         if (cur.bytes > std.math.maxInt(u24) - 16) return error.ArgumentAreaTooLarge;
         const offset = std.mem.alignForward(u32, cur.bytes, stride);
         cur.bytes = offset + stride;
@@ -413,19 +421,31 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     };
     if (c.ts.tag(sig_id) != .sig) return error.InvalidSignature;
     const sig = c.ts.get(sig_id).sig;
-    if (sig.flags.variadic) return error.GapVariadic;
+    if (sig.flags.variadic and sig.abi == .empty) return error.GapVariadicAbi;
     const is_c = sig.abi != .empty;
     if (is_c and sig.abi != opts.c_abi) return error.GapAbi;
     const types = c.ts.items(sig.tys);
     const operands = try lower.range(g.Operand, c.body.operands, call.args);
-    if (types.len != operands.len + 1) return error.CallArity;
-    const result = types[operands.len];
+    if (types.len == 0) return error.InvalidSignature;
+    const fixed = types.len - 1;
+    if (fixed > operands.len or (!sig.flags.variadic and fixed != operands.len)) return error.CallArity;
+    const result = types[fixed];
     if (result.sort != .ty or result.term() != dest.t) return error.CallResultType;
     var plan = try Plan.init(c.ts, dest.t, is_c, opts);
     if (plan.result == 2 and call.dest.path.len != 0) return error.GapNestedPair;
-    for (operands, types[0..operands.len]) |op, arg| {
-        if (arg.sort != .ty or arg.term() != try c.operandType(op)) return error.CallArgumentType;
-        try plan.add(c.ts, arg.term());
+    for (operands, 0..) |op, i| {
+        const actual = try c.operandType(op);
+        if (i < fixed) {
+            if (types[i].sort != .ty or types[i].term() != actual) return error.CallArgumentType;
+        } else {
+            if (i == fixed) plan.cursor.variadic(plan.target.?);
+            if (c.ts.tag(actual) == .prim) switch (c.ts.get(actual).prim) {
+                .i8, .i16, .u8, .u16, .bool, .f32 => return error.UnpromotedVariadicArgument,
+                .i128, .u128 => return error.GapWideVararg,
+                else => {},
+            } else if (!places.pointer(c.ts, actual)) return error.GapAggregateVararg;
+        }
+        try plan.add(c.ts, actual);
     }
     const b = c.b;
     var out: Out = .{ .plan = &plan };
@@ -441,8 +461,9 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         if (plan.win_record) out.cursor.gp = 1;
         try out.push(b, if (plan.win_record) try b.reinterpret(result_slot, .u64) else result_slot);
     }
-    for (operands, types[0..operands.len]) |op, arg| {
-        const item = arg.term();
+    for (operands, 0..) |op, i| {
+        if (i == fixed) out.cursor.variadic(plan.target.?);
+        const item = if (i < fixed) types[i].term() else try c.operandType(op);
         if (is_c) {
             try out.cArgument(c, item, op);
         } else if (item == ty.Ty.unit) {
@@ -476,7 +497,8 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             try out.push(b, try c.read(slot.id + 1));
         } else try out.push(b, try c.operand(op));
     }
-    const signature = plan.signature();
+    var signature = plan.signature();
+    signature.variadic = sig.flags.variadic;
     const v = try b.invoke(callee, signature, out.args[0..@min(plan.count, limit)]);
     if (plan.result == 2) {
         try c.write(dest.id, try b.load64(result_slot, 0));

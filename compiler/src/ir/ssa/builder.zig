@@ -586,6 +586,16 @@ pub const SsaBuilder = struct {
         for (args[first..], sig.params) |arg, expected| {
             if (arg >= self.insts.len or expected == .void or self.insts.items(.ty)[self.resolve(arg)] != expected) return error.CallArgumentType;
         }
+        if (sig.variadic) {
+            const fnptr = switch (callee) {
+                .direct => |id| try self.fnPtr(id),
+                .indirect => |ptr| ptr,
+            };
+            if (fnptr >= self.insts.len) return error.InvalidCallee;
+            const t = self.insts.items(.ty)[self.resolve(fnptr)];
+            if (t != .ptr and t != .u64) return error.InvalidCallee;
+            return self.callIndirect(try self.reinterpret(fnptr, .variadic_ptr), sig.result, args);
+        }
         return switch (callee) {
             .direct => |id| self.call(id, sig.result, args),
             .indirect => |ptr| blk: {

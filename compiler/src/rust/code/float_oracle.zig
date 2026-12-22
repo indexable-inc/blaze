@@ -26,7 +26,7 @@ fn cast(index: usize, src: usize, op: g.CastKind, dst: ty.Ty) g.Statement {
     return assign(index, .{ .cast = .{ .value = copy(src), .ty = dst, .kind = op } });
 }
 
-pub fn check(comptime convention: api.calls.Target, ts: ty.Types, target: usize, kinds: []const ty.Prim, result: ty.Prim, seed: u64) !void {
+pub fn check(comptime convention: api.calls.Target, ts: ty.Types, target: usize, kinds: []const ty.Prim, result: ty.Prim, seed: u64, variadic: bool) !void {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -56,7 +56,8 @@ pub fn check(comptime convention: api.calls.Target, ts: ty.Types, target: usize,
     }
     types[kinds.len] = .of(.ty, .prim(result));
     const abi: @import("../ids.zig").Symbol = @fromBackingInt(1);
-    const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(types), .flags = .{}, .abi = abi } });
+    const declared = if (variadic) try ts.list(&.{ types[0], types[kinds.len] }) else try ts.list(types);
+    const sig = try ts.make(.{ .sig = .{ .tys = declared, .flags = .{ .variadic = variadic }, .abi = abi } });
     locals[1].ty = try ts.make(.{ .fn_ptr = .{ .regions = 0, .sig = sig } });
     const split: u32 = @intCast(statements.items.len);
     switch (result) {

@@ -86,7 +86,7 @@ pub fn parameters(c: anytype, regs: []const u5, shadow: u32) !void {
     };
 }
 
-pub fn arguments(c: anytype, args: []const u32, regs: []const u5, shadow: u32, syscall: bool) !void {
+pub fn arguments(c: anytype, args: []const u32, regs: []const u5, shadow: u32, syscall: bool, variadic: bool) !void {
     if (syscall and args.len > regs.len) return error.TooManyCallArgs;
     var cursor = Cursor{ .regs = regs, .win = !syscall and shadow != 0, .stack = shadow };
     var moves: [6]common.Move = undefined;
@@ -106,10 +106,15 @@ pub fn arguments(c: anytype, args: []const u32, regs: []const u5, shadow: u32, s
             .xmm => |index| {
                 try c.read(v, .rax);
                 try toXmm(c, index, ty);
+                if (variadic and cursor.win) {
+                    moves[count] = .{ .dst = .{ .tag = .reg, .val = regs[index] }, .src = c.loc[v] };
+                    count += 1;
+                }
             },
         }
     }
     try c.parallel(moves[0..count]);
+    if (variadic and !cursor.win) try enc.movImm32(c.b, c.a, .rax, cursor.fp);
 }
 
 pub fn narrow(c: anytype) !void {

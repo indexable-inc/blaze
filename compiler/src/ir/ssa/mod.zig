@@ -94,7 +94,7 @@ pub const Attributes = packed struct(u8) {
 
 pub const MAX_PARAMS: usize = 32;
 
-pub const Signature = struct { params: []const IrType, result: IrType };
+pub const Signature = struct { params: []const IrType, result: IrType, variadic: bool = false };
 pub const Callee = union(enum) { direct: FnId, indirect: ValueId };
 
 pub const Function = struct {

@@ -21,7 +21,8 @@ def aapcs(work, source, names):
     text = [".text", ".p2align 2"]
     for name in names:
         body = asm.split(f"\n{name}:", 1)[1].split(".Lfunc_end", 1)[0]
-        instructions = [line for line in body.splitlines() if re.match(r"^\s+[a-z]", line)]
+        instructions = [line.replace(".LBB","LBB") for line in body.splitlines()
+                        if re.match(r"^(?:\s+[a-z]|\.LBB[0-9_]+:)", line)]
         if not instructions or instructions[-1].strip() != "ret" or any(
             re.search(r"\b(?:bl|blr|svc|x18|w18)\b|\.L", line) for line in instructions
         ):
@@ -93,7 +94,7 @@ def oracle(work, abi):
         bits = "(u32)(v ^ (v >> 32))" if result == "f32" else "v"
         c.append("return v; }" if result=="u128" else f"return __builtin_bit_cast({result}, {bits}); }}")
         flags = ",".join("." + t for t in types)
-        zig.append(f"try mixed(.{abi},.{{.global=global}},callee({i}),&.{{{flags}}},.{result},{i});")
+        zig.append(f"try mixed(.{abi},.{{.global=global}},callee({i}),&.{{{flags}}},.{result},{i},false);")
     for k, (left, right) in enumerate(pairs):
         for n in range(14):
             i = len(names)
@@ -119,6 +120,20 @@ def oracle(work, abi):
             c.extend(f"data[{j}]=data[{j}]*{j+1}+v+y;" for j in range(width))
             c.append("return p; }")
             zig.append(f'try @import("rust/code/large_oracle.zig").check(.{abi},.{{.global=global}},callee({i}),{n},{width});')
+    for n in (0, 1, 2, 3, 5, 8, 13, 17, 31):
+        types = ["u64"] + random.choices(["u64", "f64"], k=n)
+        i = len(names)
+        names.append(f"probe{i}")
+        noopt = "__attribute__((optnone)) " if abi == "aapcs64" else ""
+        signature = f"{noopt}{attr}double probe{i}(U x, ...)"
+        declarations.append(signature + ";")
+        va = "__builtin_ms_va" if abi == "win64" else "__builtin_va"
+        c.append(signature + f" {{ {va}_list ap; {va}_start(ap,x); U v=31+x;")
+        for j,t in enumerate(types[1:]):
+            c.append(f"{t} a{j}=__builtin_va_arg(ap,{t}); v=v*31+__builtin_bit_cast(U,a{j});")
+        c.append(f"{va}_end(ap); return __builtin_bit_cast(double,v); }}")
+        flags = ",".join("." + t for t in types)
+        zig.append(f"try mixed(.{abi},.{{.global=global}},callee({i}),&.{{{flags}}},.f64,{i},true);")
     extra = []
     if abi == "aapcs64":
         extra = aapcs(work, c, names)
