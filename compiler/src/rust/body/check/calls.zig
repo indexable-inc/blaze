@@ -88,10 +88,17 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
     var out: std.array_hash_map.Auto(typed.Outlives, void) = .empty;
     const env = try environment(c);
     for (list) |o| {
-        const pred = (try outlives.declared(c.q, o.def))[o.predicate];
         // A region that is still free may be any region, so erasing it is exact.
         const args = try fold.erase(c.ts, try c.table.resolve(o.args));
         if (args.isLocal()) return error.OutlivesUndecided;
+        const index = o.predicate orelse {
+            const subject = try fold.erase(c.ts, try c.table.resolve(o.subject));
+            if (subject.isLocal()) return error.OutlivesUndecided;
+            if (try outlives.judge(c.ts, c.q, env, &c.table.closures, subject, .re_static) == .proved) continue;
+            try out.put(c.a, .{ .at = o.at orelse return error.OutlivesUnplaced, .def = o.def, .predicate = null, .args = args, .subject = subject, .bound = .re_static }, {});
+            continue;
+        };
+        const pred = (try outlives.declared(c.q, o.def))[index];
         const x = try outlives.instance(c.ts, pred, args);
         var subject = try fold.erase(c.ts, x.subject);
         if (c.ts.tag(subject) == .alias and c.ts.get(subject).alias.kind == .opaque_) {

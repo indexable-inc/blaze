@@ -148,6 +148,7 @@ const Queue = struct {
         if (ts.flags(result).has_alias) {
             var table = rust.types.infer.Table.init(self.a, ts);
             defer table.deinit();
+            table.erased = true;
             var solver = rust.types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
             if ((try solver.normalize(&result)).status != .yes) return error.GapInstanceNormalization;
         }
@@ -394,7 +395,7 @@ const Queue = struct {
             .pool = &self.pool,
             .c_abi = self.c,
             .export_c = job.c,
-            .target = if (@import("builtin").cpu.arch == .aarch64) (if (@import("builtin").os.tag == .macos) .apple_arm64 else .aapcs64) else if (@import("builtin").os.tag == .windows) .win64 else .sysv,
+            .target = ssa.convention.host,
         };
         var f = if (job.external) |symbol| try adapters.thunk(a, self.ts, self.ids.get(job.key).?.signature, symbol, opts) else try rust.code.lowerWith(a, self.ts, &job.body, opts);
         self.globals.relocate(&f);

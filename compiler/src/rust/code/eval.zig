@@ -175,8 +175,7 @@ pub const Frame = struct {
                 if (self.ts.tag(slot.t) == .adt) {
                     const rec = try records.lookup(self.table, slot.t);
                     if (rec.enumeration) |e| {
-                        _ = try e.field(slot.variant, f);
-                        slot.address = try self.mem.offset(slot.address, @intCast(e.offset()));
+                        slot.address = try self.mem.offset(slot.address, @intCast(try e.fieldOffset(slot.variant, f)));
                         slot.t = f.ty;
                         slot.variant = null;
                         continue;
