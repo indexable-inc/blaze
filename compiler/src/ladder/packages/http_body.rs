@@ -1,0 +1,8 @@
+//! http-body-util = "=0.1.5"
+//! http-body = "=1.1.0"
+//! bytes = "=1.12.2"
+use bytes::{Buf, Bytes}; use http_body::{Body, Frame, SizeHint}; use http_body_util::{BodyExt, Either, Empty, Full, LengthLimitError, Limited}; use std::{convert::Infallible, future::Future, pin::{Pin, pin}, task::{Context, Poll, Waker}};
+struct Parts(Vec<&'static str>); impl Body for Parts { type Data = Bytes; type Error = Infallible; fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> { Poll::Ready(if self.0.is_empty() { None } else { Some(Ok(Frame::data(Bytes::from_static(self.0.remove(0).as_bytes())))) }) } fn size_hint(&self) -> SizeHint { SizeHint::with_exact(self.0.iter().map(|x| x.len() as u64).sum()) } }
+fn run<F: Future>(f: F) -> F::Output { let mut f = pin!(f); loop { if let Poll::Ready(x) = f.as_mut().poll(&mut Context::from_waker(Waker::noop())) { return x } } }
+fn main() { let p = || Parts(vec!["one", "", "three"]); println!("{:?} {:?}", p().size_hint(), run(p().collect()).unwrap().to_bytes()); let mut a = run(p().collect()).unwrap().aggregate(); println!("{} {:?}", a.remaining(), a.copy_to_bytes(5)); let r = run(Limited::new(p(), 4).collect()); println!("{:?}", r.map(|x| x.to_bytes()).map_err(|e| (e.to_string(), e.is::<LengthLimitError>())));
+    let mut m = p().map_frame(|f| f.map_data(|d| Bytes::from(d.iter().rev().copied().collect::<Vec<_>>()))).boxed(); while let Some(f) = run(m.frame()) { println!("{:?}", f.unwrap()) } let e: Either<Full<Bytes>, Empty<Bytes>> = Either::Left(Full::from("x")); println!("{} {:?} {}", e.is_end_stream(), run(e.collect()).unwrap().to_bytes(), Empty::<Bytes>::new().is_end_stream()); }

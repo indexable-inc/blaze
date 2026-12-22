@@ -221,9 +221,9 @@ pub fn Context(comptime Q: type) type {
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
                     c.const_context = if (try @import("../../types/solve/builtin.zig").constBody(c.q, c.b.owner)) .maybe else .not;
-                    const args = c.ts.items(c.ts.get(try types.fold.erase(c.ts, s.sig)).sig.tys);
+                    const args = c.ts.items(c.ts.field(try types.fold.erase(c.ts, s.sig), .sig, .tys));
                     if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
-                    const declared = c.ts.items(c.ts.get(s.sig).sig.tys);
+                    const declared = c.ts.items(c.ts.field(s.sig, .sig, .tys));
                     c.output = try @import("opaque.zig").output(c, declared[declared.len - 1].term(), s.is_async);
                     // `items/wf.zig` sees the future, not what it gives.
                     if (s.is_async and c.ts.tag(c.output) == .dynamic) return c.fault(c.b.value, .object_return, c.output, .err);
@@ -237,7 +237,7 @@ pub fn Context(comptime Q: type) type {
             try calls.solve(c, false);
             for (c.defaults.items) |v| {
                 const x = c.table.shallow(v);
-                if (c.ts.get(x) == .infer) try c.table.bind(x, if (c.ts.get(x).infer.kind == .int) .i32 else .prim(.f64));
+                if (c.ts.get(x) == .infer) try c.table.bind(x, if (c.ts.field(x, .infer, .kind) == .int) .i32 else .prim(.f64));
             }
             for (c.diverging.items) |v| {
                 const x = c.table.shallow(v);
@@ -262,13 +262,15 @@ pub fn Context(comptime Q: type) type {
         /// A function's own arguments follow from the pointer that it became.
         fn lateCasts(c: *C) anyerror!void {
             for (c.late_casts.items) |x| {
-                // What the defaults settled can still name the target.
-                if (c.ts.tag(c.table.shallow(x.target)) == .infer) try calls.solve(c, false);
+                // What the defaults settled can still name both types.
+                if (c.ts.tag(c.table.shallow(x.target)) == .infer or c.ts.tag(c.table.shallow(x.source)) == .infer) try calls.solve(c, false);
                 const from = c.table.shallow(x.source);
                 const to = c.table.shallow(x.target);
                 const k = c.ts.get(to);
                 // Nothing coerces the operand after this, so a target named later would go unchecked.
                 if (k == .infer and k.infer.kind == .general) return c.fault(x.value, .type_annotations_needed, to, .err);
+                // The target says nothing of the operand: `v.into() as String` does not choose the impl.
+                if (c.ts.tag(from) == .infer and c.ts.get(from).infer.kind == .general) return c.fault(x.value, .type_annotations_needed, from, .err);
                 if (coerces(k)) _ = try castInto(c, x.value, from, to) else if (k == .ptr) try c.pointee(x.cast, from, to);
             }
             for (c.nested.items) |child| {
@@ -282,7 +284,7 @@ pub fn Context(comptime Q: type) type {
         }
         /// `&x as *const _` takes the operand's pointee unless a use chose another.
         fn pointee(c: *C, e: E, source: T, target: T) !void {
-            const to = c.ts.get(target).ptr.ty;
+            const to = c.ts.field(target, .ptr, .ty);
             const from = switch (c.ts.get(source)) {
                 inline .ref, .ptr => |p| p.ty,
                 else => return,
@@ -297,7 +299,7 @@ pub fn Context(comptime Q: type) type {
             _ = if (element or y == .slice and x == .array) try types.relate.eq(&c.table, x.array.elem, if (y == .slice) y.slice.elem else to) else try types.relate.eq(&c.table, from, to);
         }
         /// Whether a cast to this type is always a coercion: `x.as_ref() as &str` says what `as_ref` gives.
-        /// Such a cast is coerced once, where it is checked or in `lateCasts`; the end judges only the others.
+        /// `lateCasts` coerces it, once all else is decided; the end judges only the others.
         pub fn coerces(to: ty.Kind) bool {
             return switch (to) {
                 .ref, .fn_ptr, .adt, .array, .tuple, .param => true,
@@ -306,18 +308,15 @@ pub fn Context(comptime Q: type) type {
             };
         }
 
-        /// Whether a cast to `t` leaves what it points at to the uses: `Box::new(f) as Box<_>` can still become a `Box<dyn Read>`.
-        fn leaves(c: *C, target: T) bool {
-            const to = c.table.shallow(target);
-            const inner = switch (c.ts.get(to)) {
-                .ref => |r| r.ty,
-                .adt => |x| for (c.ts.items(x.args)) |arg| {
-                    if (arg.sort == .ty) break arg.term();
-                } else return false,
+        /// Whether the target of a cast is a hint for its operand. It is for the elements of an array and for a
+        /// closure (a number: `castLiteral`), not for a part behind a borrow or a call: `&[1, 2] as &[u8]` has settled on `i32` by then.
+        fn tells(c: *C, value: E) bool {
+            var e = value;
+            while (true) switch (c.b.exprs[@backingInt(e)]) {
+                .block => |x| e = x.tail.unwrap() orelse return false,
+                .array, .closure => return true,
                 else => return false,
             };
-            const k = c.ts.get(c.table.shallow(inner));
-            return k == .infer and k.infer.kind == .general;
         }
 
         fn castInto(c: *C, value: E, from: T, to: T) anyerror!T {
@@ -430,7 +429,7 @@ pub fn Context(comptime Q: type) type {
                 // What inference or an annotation made different is not what the bound says.
                 // A variable that is solved later, or an impl's own lifetimes, bring region variables back.
                 const named = try types.fold.eraseFree(c.ts, try valued(c, try c.table.resolve(cl.signature.bound)));
-                var plain = c.ts.get(cl.signature.sig).sig.tys;
+                var plain = c.ts.field(cl.signature.sig, .sig, .tys);
                 for (@constCast(cl.task)) |*task| {
                     task.signature.sig = try c.finish(task.signature.sig);
                     task.return_ty = try c.finish(task.return_ty);
@@ -606,24 +605,12 @@ pub fn Context(comptime Q: type) type {
                 .method => |x| return calls.method(c, e, x, expected),
                 .cast => |x| {
                     const target = try c.written(x.ty, .{ .expr = e });
-                    if (coerces(c.ts.get(try calls.known(c, target)))) {
-                        // `Arc::downgrade(a) as Weak<dyn Tr>`: the call gives its own type, which the cast converts.
-                        const own = switch (c.b.exprs[@backingInt(x.value)]) {
-                            .call, .method => !omitted.omitted(c.b, x.value),
-                            else => false,
-                        };
-                        const open = c.leaves(target);
-                        const source = try c.hinted(x.value, if (own or open) null else target);
-                        if (!open) return castInto(c, x.value, source, target);
-                        try c.late_casts.append(c.a, .{ .cast = e, .value = x.value, .source = source, .target = target });
-                        return target;
-                    }
-                    const source = try c.expr(x.value, null);
+                    const source = try c.hinted(x.value, if (c.tells(x.value)) target else null);
                     const right = c.ts.get(c.table.shallow(target));
                     try ops.castLiteral(c, x.value, source, target);
                     const left = c.ts.get(c.table.shallow(source));
                     const open = right == .ptr and (target.isLocal() or source.isLocal());
-                    if (open or left == .infer or right == .infer) try c.late_casts.append(c.a, .{ .cast = e, .value = x.value, .source = source, .target = target });
+                    if (open or left == .infer or right == .infer or coerces(right)) try c.late_casts.append(c.a, .{ .cast = e, .value = x.value, .source = source, .target = target });
                     return target;
                 },
                 .block => |x| {
@@ -831,7 +818,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     const associated = @import("associated.zig");
     var fixed: ?T = try associated.record(c, e, path);
     const rest: []const ids.Symbol = if (fixed == null) path.rest else &.{};
-    const target = if (fixed) |v| c.ts.get(v).adt.def else switch (path.base) {
+    const target = if (fixed) |v| c.ts.field(v, .adt, .def) else switch (path.base) {
         .res => |r| switch (r) {
             .def => |item| item,
             .self_type, .self_constructor => |impl| blk: {
@@ -839,7 +826,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
                 fixed = try associated.selfType(c, impl);
                 if (c.ts.tag(fixed.?) != .adt) return error.NonAdtSelfRecord;
                 try associated.given(c, e, try c.q.typeOf(impl));
-                break :blk c.ts.get(fixed.?).adt.def;
+                break :blk c.ts.field(fixed.?, .adt, .def);
             },
             else => return error.RecordResolution,
         },
@@ -848,7 +835,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
         },
         .expected => blk: {
             fixed = try omitted.adt(c, c.b.expr_origins[@backingInt(e)], rest, expected);
-            break :blk c.ts.get(fixed.?).adt.def;
+            break :blk c.ts.field(fixed.?, .adt, .def);
         },
         else => return error.RecordQualification,
     };
@@ -860,7 +847,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
         // `type A<T> = <T as Tr>::B;` names a struct once the impl of `Tr` is known.
         fixed = try c.table.resolve(try calls.known(c, try fieldType(c, d, subst)));
         if (c.ts.tag(fixed.?) != .adt) return error.RecordAlias;
-        d = c.ts.get(fixed.?).adt.def;
+        d = c.ts.field(fixed.?, .adt, .def);
     }
     switch (c.q.kind(d)) {
         .struct_, .enum_, .union_ => {},
@@ -868,7 +855,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     }
     const adt = try c.q.adt(d);
     if (adt.kind != .enum_ and adt.flags.non_exhaustive and d.crate != c.b.owner.crate) return error.NonExhaustiveConstruction;
-    const args = if (fixed) |v| c.ts.get(v).adt.args else try calls.freshArgs(c, d);
+    const args = if (fixed) |v| c.ts.field(v, .adt, .args) else try calls.freshArgs(c, d);
     if (path.args.len != 0 and fixed == null) try c.annotate(try associated.explicit(c, e, d, args, &path.args[0]), .{ .args = e });
     const result = try c.ts.make(.{ .adt = .{ .def = d, .args = args } });
     // A bare variable expects nothing. Tied to it now, `0..3` would meet its `?X: Iterator` before the fields

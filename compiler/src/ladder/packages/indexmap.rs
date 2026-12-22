@@ -1,4 +1,4 @@
-//! indexmap = "=2.14.2"
+//! indexmap = "=2.15.0"
 use indexmap::{IndexMap, IndexSet, indexmap};
 fn main() {
     let mut map = IndexMap::new();

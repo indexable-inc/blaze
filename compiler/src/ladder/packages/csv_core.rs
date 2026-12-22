@@ -1,0 +1,3 @@
+//! csv-core = "=0.1.13"
+use csv_core::{ReadFieldResult, Reader, WriteResult, Writer};
+fn main() { let mut r = Reader::new(); let mut i = &b"foo,\"b,\"\"ar\",baz\nx,,y"[..]; let mut o = [0u8; 4]; let mut n = 0; loop { let (res, a, b) = r.read_field(i, &mut o); i = &i[a..]; println!("{res:?} {a} {:?}", String::from_utf8_lossy(&o[..b])); n += 1; if matches!(res, ReadFieldResult::End) || n > 30 { break; } } println!("{}", r.line()); let mut w = Writer::new(); let mut b = [0u8; 32]; let (x, a, c) = w.field(b"a\"b", &mut b); let (y, d) = w.delimiter(&mut b[c..]); println!("{x:?} {a} {c} {y:?} {d} {}", y == WriteResult::InputEmpty); let (_, e) = w.finish(&mut b[c + d..]); println!("{:?}", String::from_utf8_lossy(&b[..c + d + e])); }

@@ -134,18 +134,18 @@ pub const Product = struct {
             },
             .tuple => |r| {
                 try z.code.append(z.a, .yes);
-                try z.children(q, col, 0, z.b.list(r), z.ts.items(z.ts.get(t).tuple.elems).len, null, depth);
+                try z.children(q, col, 0, z.b.list(r), z.ts.items(z.ts.field(t, .tuple, .elems)).len, null, depth);
             },
             .path, .tuple_struct, .struct_ => if (z.t.pat_resolution[i] != .variant) return z.scalar(q, p, col, t, depth) else {
                 const v = z.t.pat_resolution[i].variant;
                 try z.testVariant(q, col, t, v);
                 if (n == .tuple_struct) {
-                    const fields = (try q.adt(z.ts.get(t).adt.def)).variants[v].fields;
+                    const fields = (try q.adt(z.ts.field(t, .adt, .def))).variants[v].fields;
                     try z.children(q, col, v, z.b.list(n.tuple_struct.elems), fields.len, fields, depth);
                 }
                 if (n == .struct_) for (z.b.list(n.struct_.fields)) |f| {
                     const field = try z.project(col, v, @backingInt(f.name));
-                    if ((try q.adt(z.ts.get(t).adt.def)).kind == .union_) z.cols.items[field].valid = false;
+                    if ((try q.adt(z.ts.field(t, .adt, .def))).kind == .union_) z.cols.items[field].valid = false;
                     try z.compile(q, f.pat, field, depth + 1);
                     try z.code.append(z.a, .and_);
                 };
@@ -172,15 +172,15 @@ pub const Product = struct {
         if (depth > nesting.limit) return error.PatternDepth;
         if (z.ts.tag(v) == .ct_int) {
             // As a literal of such a type, it covers nothing that can be listed.
-            if (!patterns.listed(z.ts, z.ts.get(v).ct_int.ty)) return z.code.append(z.a, .no);
+            if (!patterns.listed(z.ts, z.ts.field(v, .ct_int, .ty))) return z.code.append(z.a, .no);
             const n = patterns.position(z.ts, v);
-            return z.testField(col, try bounds(z.ts, z.b, q, z.ts.get(v).ct_int.ty), .{ .lo = n, .end = n + 1 });
+            return z.testField(col, try bounds(z.ts, z.b, q, z.ts.field(v, .ct_int, .ty)), .{ .lo = n, .end = n + 1 });
         }
         if (z.ts.tag(v) != .ct_tree) return error.GapConstantPatternPart;
-        const t = z.ts.get(v).ct_tree.ty;
+        const t = z.ts.field(v, .ct_tree, .ty);
         // No list of strings covers the type.
         if (t == ty.Ty.prim(.str)) return z.code.append(z.a, .no);
-        var parts = z.ts.items(z.ts.get(v).ct_tree.fields);
+        var parts = z.ts.items(z.ts.field(v, .ct_tree, .fields));
         var variant: u32 = 0;
         var fields: ?[]const @import("../../ids.zig").Def = null;
         switch (z.ts.get(t)) {
@@ -201,7 +201,7 @@ pub const Product = struct {
             .adt => |x| {
                 const adt = try q.adt(x.def);
                 if (adt.kind == .enum_) {
-                    variant = z.ts.get(parts[0].term()).ct_int.w0;
+                    variant = z.ts.field(parts[0].term(), .ct_int, .w0);
                     parts = parts[1..];
                 }
                 fields = adt.variants[variant].fields;
@@ -239,7 +239,7 @@ pub const Product = struct {
         const fixed = rest == ps.len;
         const minimum = ps.len - @intFromBool(!fixed);
         const array = z.ts.tag(t) == .array;
-        const len = if (array) z.ts.get(z.ts.get(t).array.len).ct_int.w0 else minimum;
+        const len = if (array) z.ts.field(z.ts.field(t, .array, .len), .ct_int, .w0) else minimum;
         const all = try bounds(z.ts, z.b, q, t);
         if (array) try z.code.append(z.a, .yes) else try z.testField(col, all, .{ .lo = minimum, .end = if (fixed) minimum + 1 else all.end });
         for (ps, 0..) |child, j| {

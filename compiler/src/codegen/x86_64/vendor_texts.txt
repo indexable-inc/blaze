@@ -468,14 +468,32 @@ avx512.scattersiv4.sf p i1 4x4 4x4 # ->|kmovw k1, esi;vscatterdps dword ptr [rdi
 avx512.scattersiv4.si p i1 4x4 4x4 # ->|kmovw k1, esi;vpscatterdd dword ptr [rdi + #*xmm0] {k1}, xmm1
 avx512.scattersiv8.sf p i1 4x8 4x8 # ->|kmovw k1, esi;vscatterdps dword ptr [rdi + #*ymm0] {k1}, ymm1
 avx512.scattersiv8.si p i1 4x8 4x8 # ->|kmovw k1, esi;vpscatterdd dword ptr [rdi + #*ymm0] {k1}, ymm1
+avx512.sitofp.round.v16f16.v16i16 2x16 ! -> 2x16|vcvtw2ph ymm0, ymm0
+avx512.sitofp.round.v16f16.v16i32 4x16 @ -> 2x16|vcvtdq2ph ymm0, zmm0$
 avx512.sitofp.round.v16f32.v16i32 4x16 @ -> 4x16|vcvtdq2ps zmm0, zmm0$
+avx512.sitofp.round.v2f64.v2i64 8x2 ! -> 8x2|vcvtqq2pd xmm0, xmm0
+avx512.sitofp.round.v32f16.v32i16 2x32 @ -> 2x32|vcvtw2ph zmm0, zmm0$
+avx512.sitofp.round.v4f32.v4i64 8x4 ! -> 4x4|vcvtqq2ps xmm0, ymm0
+avx512.sitofp.round.v4f64.v4i64 8x4 ! -> 8x4|vcvtqq2pd ymm0, ymm0
+avx512.sitofp.round.v8f16.v8i16 2x8 ! -> 2x8|vcvtw2ph xmm0, xmm0
+avx512.sitofp.round.v8f16.v8i32 4x8 ! -> 2x8|vcvtdq2ph xmm0, ymm0
+avx512.sitofp.round.v8f16.v8i64 8x8 @ -> 2x8|vcvtqq2ph xmm0, zmm0$
 avx512.sitofp.round.v8f32.v8i64 8x8 @ -> 4x8|vcvtqq2ps ymm0, zmm0$
 avx512.sitofp.round.v8f64.v8i64 8x8 @ -> 8x8|vcvtqq2pd zmm0, zmm0$
 avx512.sqrt.pd.512 8x8 @ -> 8x8|vsqrtpd zmm0, zmm0$
 avx512.sqrt.ps.512 4x16 @ -> 4x16|vsqrtps zmm0, zmm0$
 avx512.sub.pd.512 8x8 8x8 @ -> 8x8|vsubpd zmm0, zmm0, zmm1$
 avx512.sub.ps.512 4x16 4x16 @ -> 4x16|vsubps zmm0, zmm0, zmm1$
+avx512.uitofp.round.v16f16.v16i16 2x16 ! -> 2x16|vcvtuw2ph ymm0, ymm0
+avx512.uitofp.round.v16f16.v16i32 4x16 @ -> 2x16|vcvtudq2ph ymm0, zmm0$
 avx512.uitofp.round.v16f32.v16i32 4x16 @ -> 4x16|vcvtudq2ps zmm0, zmm0$
+avx512.uitofp.round.v2f64.v2i64 8x2 ! -> 8x2|vcvtuqq2pd xmm0, xmm0
+avx512.uitofp.round.v32f16.v32i16 2x32 @ -> 2x32|vcvtuw2ph zmm0, zmm0$
+avx512.uitofp.round.v4f32.v4i64 8x4 ! -> 4x4|vcvtuqq2ps xmm0, ymm0
+avx512.uitofp.round.v4f64.v4i64 8x4 ! -> 8x4|vcvtuqq2pd ymm0, ymm0
+avx512.uitofp.round.v8f16.v8i16 2x8 ! -> 2x8|vcvtuw2ph xmm0, xmm0
+avx512.uitofp.round.v8f16.v8i32 4x8 ! -> 2x8|vcvtudq2ph xmm0, ymm0
+avx512.uitofp.round.v8f16.v8i64 8x8 @ -> 2x8|vcvtuqq2ph xmm0, zmm0$
 avx512.uitofp.round.v8f32.v8i64 8x8 @ -> 4x8|vcvtuqq2ps ymm0, zmm0$
 avx512.uitofp.round.v8f64.v8i64 8x8 @ -> 8x8|vcvtuqq2pd zmm0, zmm0$
 avx512.vcomi.sd 8x2 8x2 # @ -> i4|vcmpsd k0, xmm0, xmm1@, #;kmovw eax, k0
@@ -494,9 +512,17 @@ avx512.vfmadd.pd.512 8x8 8x8 8x8 @ -> 8x8|vfmadd213pd zmm0, zmm1, zmm2$
 avx512.vfmadd.ps.512 4x16 4x16 4x16 @ -> 4x16|vfmadd213ps zmm0, zmm1, zmm2$
 avx512.vfmaddsub.pd.512 8x8 8x8 8x8 @ -> 8x8|vfmaddsub213pd zmm0, zmm1, zmm2$
 avx512.vfmaddsub.ps.512 4x16 4x16 4x16 @ -> 4x16|vfmaddsub213ps zmm0, zmm1, zmm2$
+avx512.vpdpbusd.128 4x4 1x16 1x16 -> 4x4|{avxvnni}vpdpbusd xmm0, xmm1, xmm2
+avx512.vpdpbusd.256 4x8 1x32 1x32 -> 4x8|{avxvnni}vpdpbusd ymm0, ymm1, ymm2
 avx512.vpdpbusd.512 4x16 1x64 1x64 -> 4x16|vpdpbusd zmm0, zmm1, zmm2
+avx512.vpdpbusds.128 4x4 1x16 1x16 -> 4x4|{avxvnni}vpdpbusds xmm0, xmm1, xmm2
+avx512.vpdpbusds.256 4x8 1x32 1x32 -> 4x8|{avxvnni}vpdpbusds ymm0, ymm1, ymm2
 avx512.vpdpbusds.512 4x16 1x64 1x64 -> 4x16|vpdpbusds zmm0, zmm1, zmm2
+avx512.vpdpwssd.128 4x4 2x8 2x8 -> 4x4|{avxvnni}vpdpwssd xmm0, xmm1, xmm2
+avx512.vpdpwssd.256 4x8 2x16 2x16 -> 4x8|{avxvnni}vpdpwssd ymm0, ymm1, ymm2
 avx512.vpdpwssd.512 4x16 2x32 2x32 -> 4x16|vpdpwssd zmm0, zmm1, zmm2
+avx512.vpdpwssds.128 4x4 2x8 2x8 -> 4x4|{avxvnni}vpdpwssds xmm0, xmm1, xmm2
+avx512.vpdpwssds.256 4x8 2x16 2x16 -> 4x8|{avxvnni}vpdpwssds ymm0, ymm1, ymm2
 avx512.vpdpwssds.512 4x16 2x32 2x32 -> 4x16|vpdpwssds zmm0, zmm1, zmm2
 avx512.vpermi2var.d.128 4x4 4x4 4x4 -> 4x4|vpermt2d xmm0, xmm1, xmm2
 avx512.vpermi2var.d.256 4x8 4x8 4x8 -> 4x8|vpermt2d ymm0, ymm1, ymm2
@@ -518,11 +544,11 @@ avx512.vpermi2var.qi.256 1x32 1x32 1x32 -> 1x32|vpermt2b ymm0, ymm1, ymm2
 avx512.vpermi2var.qi.512 1x64 1x64 1x64 -> 1x64|vpermt2b zmm0, zmm1, zmm2
 avx512.vpermilvar.pd.512 8x8 8x8 -> 8x8|vpermilpd zmm0, zmm0, zmm1
 avx512.vpermilvar.ps.512 4x16 4x16 -> 4x16|vpermilps zmm0, zmm0, zmm1
-avx512.vpmadd52h.uq.128 8x2 8x2 8x2 -> 8x2|vpmadd52huq xmm0, xmm1, xmm2
-avx512.vpmadd52h.uq.256 8x4 8x4 8x4 -> 8x4|vpmadd52huq ymm0, ymm1, ymm2
+avx512.vpmadd52h.uq.128 8x2 8x2 8x2 -> 8x2|{avxifma}vpmadd52huq xmm0, xmm1, xmm2
+avx512.vpmadd52h.uq.256 8x4 8x4 8x4 -> 8x4|{avxifma}vpmadd52huq ymm0, ymm1, ymm2
 avx512.vpmadd52h.uq.512 8x8 8x8 8x8 -> 8x8|vpmadd52huq zmm0, zmm1, zmm2
-avx512.vpmadd52l.uq.128 8x2 8x2 8x2 -> 8x2|vpmadd52luq xmm0, xmm1, xmm2
-avx512.vpmadd52l.uq.256 8x4 8x4 8x4 -> 8x4|vpmadd52luq ymm0, ymm1, ymm2
+avx512.vpmadd52l.uq.128 8x2 8x2 8x2 -> 8x2|{avxifma}vpmadd52luq xmm0, xmm1, xmm2
+avx512.vpmadd52l.uq.256 8x4 8x4 8x4 -> 8x4|{avxifma}vpmadd52luq ymm0, ymm1, ymm2
 avx512.vpmadd52l.uq.512 8x8 8x8 8x8 -> 8x8|vpmadd52luq zmm0, zmm1, zmm2
 avx512.vpshufbitqmb.128 1x16 1x16 -> i2|vpshufbitqmb k0, xmm0, xmm1;kmovd eax, k0
 avx512.vpshufbitqmb.256 1x32 1x32 -> i4|vpshufbitqmb k0, ymm0, ymm1;kmovd eax, k0
@@ -536,6 +562,158 @@ avx512bf16.dpbf16ps.128 4x4 2x8 2x8 -> 4x4|vdpbf16ps xmm0, xmm1, xmm2
 avx512bf16.dpbf16ps.256 4x8 2x16 2x16 -> 4x8|vdpbf16ps ymm0, ymm1, ymm2
 avx512bf16.dpbf16ps.512 4x16 2x32 2x32 -> 4x16|vdpbf16ps zmm0, zmm1, zmm2
 avx512bf16.mask.cvtneps2bf16.128 4x4 2x8 i1 -> 2x8|kmovd k1, edi;vcvtneps2bf16 xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.add.ph.512 2x32 2x32 @ -> 2x32|vaddph zmm0, zmm0, zmm1$
+avx512fp16.div.ph.512 2x32 2x32 @ -> 2x32|vdivph zmm0, zmm0, zmm1$
+avx512fp16.fpclass.ph.128 2x8 # -> i1|vfpclassph k0, xmm0, #;kmovd eax, k0
+avx512fp16.fpclass.ph.256 2x16 # -> i2|vfpclassph k0, ymm0, #;kmovd eax, k0
+avx512fp16.fpclass.ph.512 2x32 # -> i4|vfpclassph k0, zmm0, #;kmovd eax, k0
+avx512fp16.mask.add.sh.round 2x8 2x8 2x8 i1 @ -> 2x8|kmovd k1, edi;vaddsh xmm2 {k1}, xmm0, xmm1$;vmovaps xmm0, xmm2
+avx512fp16.mask.cmp.ph.128 2x8 2x8 # i1 -> i1|kmovd k1, edi;vcmpph k0 {k1}, xmm0, xmm1, #;kmovd eax, k0
+avx512fp16.mask.cmp.ph.256 2x16 2x16 # i2 -> i2|kmovd k1, edi;vcmpph k0 {k1}, ymm0, ymm1, #;kmovd eax, k0
+avx512fp16.mask.cmp.ph.512 2x32 2x32 # i4 @ -> i4|kmovd k1, edi;vcmpph k0 {k1}, zmm0, zmm1@, #;kmovd eax, k0
+avx512fp16.mask.cmp.sh 2x8 2x8 # i1 @ -> i1|kmovd k1, edi;vcmpsh k0 {k1}, xmm0, xmm1@, #;kmovd eax, k0
+avx512fp16.mask.div.sh.round 2x8 2x8 2x8 i1 @ -> 2x8|kmovd k1, edi;vdivsh xmm2 {k1}, xmm0, xmm1$;vmovaps xmm0, xmm2
+avx512fp16.mask.fpclass.sh 2x8 # i1 -> i1|kmovd k1, edi;vfpclasssh k0 {k1}, xmm0, #;kmovd eax, k0
+avx512fp16.mask.getexp.ph.128 2x8 2x8 i1 -> 2x8|kmovd k1, edi;vgetexpph xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.getexp.ph.256 2x16 2x16 i2 -> 2x16|kmovd k1, edi;vgetexpph ymm1 {k1}, ymm0;vmovaps ymm0, ymm1
+avx512fp16.mask.getexp.ph.512 2x32 2x32 i4 @ -> 2x32|kmovd k1, edi;vgetexpph zmm1 {k1}, zmm0@;vmovaps zmm0, zmm1
+avx512fp16.mask.getexp.sh 2x8 2x8 2x8 i1 @ -> 2x8|kmovd k1, edi;vgetexpsh xmm2 {k1}, xmm0, xmm1@;vmovaps xmm0, xmm2
+avx512fp16.mask.getmant.ph.128 2x8 # 2x8 i1 -> 2x8|kmovd k1, edi;vgetmantph xmm1 {k1}, xmm0, #;vmovaps xmm0, xmm1
+avx512fp16.mask.getmant.ph.256 2x16 # 2x16 i2 -> 2x16|kmovd k1, edi;vgetmantph ymm1 {k1}, ymm0, #;vmovaps ymm0, ymm1
+avx512fp16.mask.getmant.ph.512 2x32 # 2x32 i4 @ -> 2x32|kmovd k1, edi;vgetmantph zmm1 {k1}, zmm0@, #;vmovaps zmm0, zmm1
+avx512fp16.mask.getmant.sh 2x8 2x8 # 2x8 i1 @ -> 2x8|kmovd k1, edi;vgetmantsh xmm2 {k1}, xmm0, xmm1@, #;vmovaps xmm0, xmm2
+avx512fp16.mask.max.sh.round 2x8 2x8 2x8 i1 @ -> 2x8|kmovd k1, edi;vmaxsh xmm2 {k1}, xmm0, xmm1@;vmovaps xmm0, xmm2
+avx512fp16.mask.min.sh.round 2x8 2x8 2x8 i1 @ -> 2x8|kmovd k1, edi;vminsh xmm2 {k1}, xmm0, xmm1@;vmovaps xmm0, xmm2
+avx512fp16.mask.mul.sh.round 2x8 2x8 2x8 i1 @ -> 2x8|kmovd k1, edi;vmulsh xmm2 {k1}, xmm0, xmm1$;vmovaps xmm0, xmm2
+avx512fp16.mask.rcp.ph.128 2x8 2x8 i1 -> 2x8|kmovd k1, edi;vrcpph xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.rcp.ph.256 2x16 2x16 i2 -> 2x16|kmovd k1, edi;vrcpph ymm1 {k1}, ymm0;vmovaps ymm0, ymm1
+avx512fp16.mask.rcp.ph.512 2x32 2x32 i4 -> 2x32|kmovd k1, edi;vrcpph zmm1 {k1}, zmm0;vmovaps zmm0, zmm1
+avx512fp16.mask.rcp.sh 2x8 2x8 2x8 i1 -> 2x8|kmovd k1, edi;vrcpsh xmm2 {k1}, xmm0, xmm1;vmovaps xmm0, xmm2
+avx512fp16.mask.reduce.ph.128 2x8 # 2x8 i1 -> 2x8|kmovd k1, edi;vreduceph xmm1 {k1}, xmm0, #;vmovaps xmm0, xmm1
+avx512fp16.mask.reduce.ph.256 2x16 # 2x16 i2 -> 2x16|kmovd k1, edi;vreduceph ymm1 {k1}, ymm0, #;vmovaps ymm0, ymm1
+avx512fp16.mask.reduce.ph.512 2x32 # 2x32 i4 @ -> 2x32|kmovd k1, edi;vreduceph zmm1 {k1}, zmm0@, #;vmovaps zmm0, zmm1
+avx512fp16.mask.reduce.sh 2x8 2x8 2x8 i1 # @ -> 2x8|kmovd k1, edi;vreducesh xmm2 {k1}, xmm0, xmm1@, #;vmovaps xmm0, xmm2
+avx512fp16.mask.rndscale.ph.128 2x8 # 2x8 i1 -> 2x8|kmovd k1, edi;vrndscaleph xmm1 {k1}, xmm0, #;vmovaps xmm0, xmm1
+avx512fp16.mask.rndscale.ph.256 2x16 # 2x16 i2 -> 2x16|kmovd k1, edi;vrndscaleph ymm1 {k1}, ymm0, #;vmovaps ymm0, ymm1
+avx512fp16.mask.rndscale.ph.512 2x32 # 2x32 i4 @ -> 2x32|kmovd k1, edi;vrndscaleph zmm1 {k1}, zmm0@, #;vmovaps zmm0, zmm1
+avx512fp16.mask.rndscale.sh 2x8 2x8 2x8 i1 # @ -> 2x8|kmovd k1, edi;vrndscalesh xmm2 {k1}, xmm0, xmm1@, #;vmovaps xmm0, xmm2
+avx512fp16.mask.rsqrt.ph.128 2x8 2x8 i1 -> 2x8|kmovd k1, edi;vrsqrtph xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.rsqrt.ph.256 2x16 2x16 i2 -> 2x16|kmovd k1, edi;vrsqrtph ymm1 {k1}, ymm0;vmovaps ymm0, ymm1
+avx512fp16.mask.rsqrt.ph.512 2x32 2x32 i4 -> 2x32|kmovd k1, edi;vrsqrtph zmm1 {k1}, zmm0;vmovaps zmm0, zmm1
+avx512fp16.mask.rsqrt.sh 2x8 2x8 2x8 i1 -> 2x8|kmovd k1, edi;vrsqrtsh xmm2 {k1}, xmm0, xmm1;vmovaps xmm0, xmm2
+avx512fp16.mask.scalef.ph.128 2x8 2x8 2x8 i1 -> 2x8|kmovd k1, edi;vscalefph xmm2 {k1}, xmm0, xmm1;vmovaps xmm0, xmm2
+avx512fp16.mask.scalef.ph.256 2x16 2x16 2x16 i2 -> 2x16|kmovd k1, edi;vscalefph ymm2 {k1}, ymm0, ymm1;vmovaps ymm0, ymm2
+avx512fp16.mask.scalef.ph.512 2x32 2x32 2x32 i4 @ -> 2x32|kmovd k1, edi;vscalefph zmm2 {k1}, zmm0, zmm1$;vmovaps zmm0, zmm2
+avx512fp16.mask.scalef.sh 2x8 2x8 2x8 i1 @ -> 2x8|kmovd k1, edi;vscalefsh xmm2 {k1}, xmm0, xmm1$;vmovaps xmm0, xmm2
+avx512fp16.mask.sqrt.sh 2x8 2x8 2x8 i1 @ -> 2x8|kmovd k1, edi;vsqrtsh xmm2 {k1}, xmm0, xmm1$;vmovaps xmm0, xmm2
+avx512fp16.mask.sub.sh.round 2x8 2x8 2x8 i1 @ -> 2x8|kmovd k1, edi;vsubsh xmm2 {k1}, xmm0, xmm1$;vmovaps xmm0, xmm2
+avx512fp16.mask.vcvtdq2ph.128 4x4 2x8 i1 -> 2x8|kmovd k1, edi;vcvtdq2ph xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvtpd2ph.128 8x2 2x8 i1 -> 2x8|kmovd k1, edi;vcvtpd2ph xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvtpd2ph.256 8x4 2x8 i1 -> 2x8|kmovd k1, edi;vcvtpd2ph xmm1 {k1}, ymm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvtpd2ph.512 8x8 2x8 i1 @ -> 2x8|kmovd k1, edi;vcvtpd2ph xmm1 {k1}, zmm0$;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvtph2dq.128 2x8 4x4 i1 -> 4x4|kmovd k1, edi;vcvtph2dq xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvtph2dq.256 2x8 4x8 i1 -> 4x8|kmovd k1, edi;vcvtph2dq ymm1 {k1}, xmm0;vmovaps ymm0, ymm1
+avx512fp16.mask.vcvtph2dq.512 2x16 4x16 i2 @ -> 4x16|kmovd k1, edi;vcvtph2dq zmm1 {k1}, ymm0$;vmovaps zmm0, zmm1
+avx512fp16.mask.vcvtph2pd.128 2x8 8x2 i1 -> 8x2|kmovd k1, edi;vcvtph2pd xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvtph2pd.256 2x8 8x4 i1 -> 8x4|kmovd k1, edi;vcvtph2pd ymm1 {k1}, xmm0;vmovaps ymm0, ymm1
+avx512fp16.mask.vcvtph2pd.512 2x8 8x8 i1 @ -> 8x8|kmovd k1, edi;vcvtph2pd zmm1 {k1}, xmm0@;vmovaps zmm0, zmm1
+avx512fp16.mask.vcvtph2psx.128 2x8 4x4 i1 -> 4x4|kmovd k1, edi;vcvtph2psx xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvtph2psx.256 2x8 4x8 i1 -> 4x8|kmovw k1, edi;vcvtph2ps ymm1 {k1}, xmm0;vmovaps ymm0, ymm1
+avx512fp16.mask.vcvtph2psx.512 2x16 4x16 i2 @ -> 4x16|kmovd k1, edi;vcvtph2psx zmm1 {k1}, ymm0@;vmovaps zmm0, zmm1
+avx512fp16.mask.vcvtph2qq.128 2x8 8x2 i1 -> 8x2|kmovd k1, edi;vcvtph2qq xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvtph2qq.256 2x8 8x4 i1 -> 8x4|kmovd k1, edi;vcvtph2qq ymm1 {k1}, xmm0;vmovaps ymm0, ymm1
+avx512fp16.mask.vcvtph2qq.512 2x8 8x8 i1 @ -> 8x8|kmovd k1, edi;vcvtph2qq zmm1 {k1}, xmm0$;vmovaps zmm0, zmm1
+avx512fp16.mask.vcvtph2udq.128 2x8 4x4 i1 -> 4x4|kmovd k1, edi;vcvtph2udq xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvtph2udq.256 2x8 4x8 i1 -> 4x8|kmovd k1, edi;vcvtph2udq ymm1 {k1}, xmm0;vmovaps ymm0, ymm1
+avx512fp16.mask.vcvtph2udq.512 2x16 4x16 i2 @ -> 4x16|kmovd k1, edi;vcvtph2udq zmm1 {k1}, ymm0$;vmovaps zmm0, zmm1
+avx512fp16.mask.vcvtph2uqq.128 2x8 8x2 i1 -> 8x2|kmovd k1, edi;vcvtph2uqq xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvtph2uqq.256 2x8 8x4 i1 -> 8x4|kmovd k1, edi;vcvtph2uqq ymm1 {k1}, xmm0;vmovaps ymm0, ymm1
+avx512fp16.mask.vcvtph2uqq.512 2x8 8x8 i1 @ -> 8x8|kmovd k1, edi;vcvtph2uqq zmm1 {k1}, xmm0$;vmovaps zmm0, zmm1
+avx512fp16.mask.vcvtph2uw.128 2x8 2x8 i1 -> 2x8|kmovd k1, edi;vcvtph2uw xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvtph2uw.256 2x16 2x16 i2 -> 2x16|kmovd k1, edi;vcvtph2uw ymm1 {k1}, ymm0;vmovaps ymm0, ymm1
+avx512fp16.mask.vcvtph2uw.512 2x32 2x32 i4 @ -> 2x32|kmovd k1, edi;vcvtph2uw zmm1 {k1}, zmm0$;vmovaps zmm0, zmm1
+avx512fp16.mask.vcvtph2w.128 2x8 2x8 i1 -> 2x8|kmovd k1, edi;vcvtph2w xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvtph2w.256 2x16 2x16 i2 -> 2x16|kmovd k1, edi;vcvtph2w ymm1 {k1}, ymm0;vmovaps ymm0, ymm1
+avx512fp16.mask.vcvtph2w.512 2x32 2x32 i4 @ -> 2x32|kmovd k1, edi;vcvtph2w zmm1 {k1}, zmm0$;vmovaps zmm0, zmm1
+avx512fp16.mask.vcvtps2phx.128 4x4 2x8 i1 -> 2x8|kmovd k1, edi;vcvtps2phx xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvtps2phx.256 4x8 2x8 i1 -> 2x8|kmovd k1, edi;vcvtps2phx xmm1 {k1}, ymm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvtps2phx.512 4x16 2x16 i2 @ -> 2x16|kmovd k1, edi;vcvtps2phx ymm1 {k1}, zmm0$;vmovaps ymm0, ymm1
+avx512fp16.mask.vcvtqq2ph.128 8x2 2x8 i1 -> 2x8|kmovd k1, edi;vcvtqq2ph xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvtqq2ph.256 8x4 2x8 i1 -> 2x8|kmovd k1, edi;vcvtqq2ph xmm1 {k1}, ymm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvtsd2sh.round 2x8 8x2 2x8 i1 @ -> 2x8|kmovd k1, edi;vcvtsd2sh xmm2 {k1}, xmm0, xmm1$;vmovaps xmm0, xmm2
+avx512fp16.mask.vcvtsh2sd.round 8x2 2x8 8x2 i1 @ -> 8x2|kmovd k1, edi;vcvtsh2sd xmm2 {k1}, xmm0, xmm1@;vmovaps xmm0, xmm2
+avx512fp16.mask.vcvtsh2ss.round 4x4 2x8 4x4 i1 @ -> 4x4|kmovd k1, edi;vcvtsh2ss xmm2 {k1}, xmm0, xmm1@;vmovaps xmm0, xmm2
+avx512fp16.mask.vcvtss2sh.round 2x8 4x4 2x8 i1 @ -> 2x8|kmovd k1, edi;vcvtss2sh xmm2 {k1}, xmm0, xmm1$;vmovaps xmm0, xmm2
+avx512fp16.mask.vcvttph2dq.128 2x8 4x4 i1 -> 4x4|kmovd k1, edi;vcvttph2dq xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvttph2dq.256 2x8 4x8 i1 -> 4x8|kmovd k1, edi;vcvttph2dq ymm1 {k1}, xmm0;vmovaps ymm0, ymm1
+avx512fp16.mask.vcvttph2dq.512 2x16 4x16 i2 @ -> 4x16|kmovd k1, edi;vcvttph2dq zmm1 {k1}, ymm0@;vmovaps zmm0, zmm1
+avx512fp16.mask.vcvttph2qq.128 2x8 8x2 i1 -> 8x2|kmovd k1, edi;vcvttph2qq xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvttph2qq.256 2x8 8x4 i1 -> 8x4|kmovd k1, edi;vcvttph2qq ymm1 {k1}, xmm0;vmovaps ymm0, ymm1
+avx512fp16.mask.vcvttph2qq.512 2x8 8x8 i1 @ -> 8x8|kmovd k1, edi;vcvttph2qq zmm1 {k1}, xmm0@;vmovaps zmm0, zmm1
+avx512fp16.mask.vcvttph2udq.128 2x8 4x4 i1 -> 4x4|kmovd k1, edi;vcvttph2udq xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvttph2udq.256 2x8 4x8 i1 -> 4x8|kmovd k1, edi;vcvttph2udq ymm1 {k1}, xmm0;vmovaps ymm0, ymm1
+avx512fp16.mask.vcvttph2udq.512 2x16 4x16 i2 @ -> 4x16|kmovd k1, edi;vcvttph2udq zmm1 {k1}, ymm0@;vmovaps zmm0, zmm1
+avx512fp16.mask.vcvttph2uqq.128 2x8 8x2 i1 -> 8x2|kmovd k1, edi;vcvttph2uqq xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvttph2uqq.256 2x8 8x4 i1 -> 8x4|kmovd k1, edi;vcvttph2uqq ymm1 {k1}, xmm0;vmovaps ymm0, ymm1
+avx512fp16.mask.vcvttph2uqq.512 2x8 8x8 i1 @ -> 8x8|kmovd k1, edi;vcvttph2uqq zmm1 {k1}, xmm0@;vmovaps zmm0, zmm1
+avx512fp16.mask.vcvttph2uw.128 2x8 2x8 i1 -> 2x8|kmovd k1, edi;vcvttph2uw xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvttph2uw.256 2x16 2x16 i2 -> 2x16|kmovd k1, edi;vcvttph2uw ymm1 {k1}, ymm0;vmovaps ymm0, ymm1
+avx512fp16.mask.vcvttph2uw.512 2x32 2x32 i4 @ -> 2x32|kmovd k1, edi;vcvttph2uw zmm1 {k1}, zmm0@;vmovaps zmm0, zmm1
+avx512fp16.mask.vcvttph2w.128 2x8 2x8 i1 -> 2x8|kmovd k1, edi;vcvttph2w xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvttph2w.256 2x16 2x16 i2 -> 2x16|kmovd k1, edi;vcvttph2w ymm1 {k1}, ymm0;vmovaps ymm0, ymm1
+avx512fp16.mask.vcvttph2w.512 2x32 2x32 i4 @ -> 2x32|kmovd k1, edi;vcvttph2w zmm1 {k1}, zmm0@;vmovaps zmm0, zmm1
+avx512fp16.mask.vcvtudq2ph.128 4x4 2x8 i1 -> 2x8|kmovd k1, edi;vcvtudq2ph xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvtuqq2ph.128 8x2 2x8 i1 -> 2x8|kmovd k1, edi;vcvtuqq2ph xmm1 {k1}, xmm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vcvtuqq2ph.256 8x4 2x8 i1 -> 2x8|kmovd k1, edi;vcvtuqq2ph xmm1 {k1}, ymm0;vmovaps xmm0, xmm1
+avx512fp16.mask.vfcmadd.cph.128 4x4 4x4 4x4 i1 -> 4x4|kmovd k1, edi;vfcmaddcph xmm2 {k1}, xmm0, xmm1;vmovaps xmm0, xmm2
+avx512fp16.mask.vfcmadd.cph.256 4x8 4x8 4x8 i1 -> 4x8|kmovd k1, edi;vfcmaddcph ymm2 {k1}, ymm0, ymm1;vmovaps ymm0, ymm2
+avx512fp16.mask.vfcmadd.cph.512 4x16 4x16 4x16 i2 @ -> 4x16|kmovd k1, edi;vfcmaddcph zmm2 {k1}, zmm0, zmm1$;vmovaps zmm0, zmm2
+avx512fp16.mask.vfcmadd.csh 4x4 4x4 4x4 i1 @ -> 4x4|kmovd k1, edi;vfcmaddcsh xmm2 {k1}, xmm0, xmm1$;vmovaps xmm0, xmm2
+avx512fp16.mask.vfcmul.cph.128 4x4 4x4 4x4 i1 -> 4x4|kmovd k1, edi;vfcmulcph xmm2 {k1}, xmm0, xmm1;vmovaps xmm0, xmm2
+avx512fp16.mask.vfcmul.cph.256 4x8 4x8 4x8 i1 -> 4x8|kmovd k1, edi;vfcmulcph ymm2 {k1}, ymm0, ymm1;vmovaps ymm0, ymm2
+avx512fp16.mask.vfcmul.cph.512 4x16 4x16 4x16 i2 @ -> 4x16|kmovd k1, edi;vfcmulcph zmm2 {k1}, zmm0, zmm1$;vmovaps zmm0, zmm2
+avx512fp16.mask.vfcmul.csh 4x4 4x4 4x4 i1 @ -> 4x4|kmovd k1, edi;vfcmulcsh xmm2 {k1}, xmm0, xmm1$;vmovaps xmm0, xmm2
+avx512fp16.mask.vfmadd.cph.128 4x4 4x4 4x4 i1 -> 4x4|kmovd k1, edi;vfmaddcph xmm2 {k1}, xmm0, xmm1;vmovaps xmm0, xmm2
+avx512fp16.mask.vfmadd.cph.256 4x8 4x8 4x8 i1 -> 4x8|kmovd k1, edi;vfmaddcph ymm2 {k1}, ymm0, ymm1;vmovaps ymm0, ymm2
+avx512fp16.mask.vfmadd.cph.512 4x16 4x16 4x16 i2 @ -> 4x16|kmovd k1, edi;vfmaddcph zmm2 {k1}, zmm0, zmm1$;vmovaps zmm0, zmm2
+avx512fp16.mask.vfmadd.csh 4x4 4x4 4x4 i1 @ -> 4x4|kmovd k1, edi;vfmaddcsh xmm2 {k1}, xmm0, xmm1$;vmovaps xmm0, xmm2
+avx512fp16.mask.vfmul.cph.128 4x4 4x4 4x4 i1 -> 4x4|kmovd k1, edi;vfmulcph xmm2 {k1}, xmm0, xmm1;vmovaps xmm0, xmm2
+avx512fp16.mask.vfmul.cph.256 4x8 4x8 4x8 i1 -> 4x8|kmovd k1, edi;vfmulcph ymm2 {k1}, ymm0, ymm1;vmovaps ymm0, ymm2
+avx512fp16.mask.vfmul.cph.512 4x16 4x16 4x16 i2 @ -> 4x16|kmovd k1, edi;vfmulcph zmm2 {k1}, zmm0, zmm1$;vmovaps zmm0, zmm2
+avx512fp16.mask.vfmul.csh 4x4 4x4 4x4 i1 @ -> 4x4|kmovd k1, edi;vfmulcsh xmm2 {k1}, xmm0, xmm1$;vmovaps xmm0, xmm2
+avx512fp16.maskz.vfcmadd.cph.128 4x4 4x4 4x4 i1 -> 4x4|kmovd k1, edi;vfcmaddcph xmm2 {k1} {z}, xmm0, xmm1;vmovaps xmm0, xmm2
+avx512fp16.maskz.vfcmadd.cph.256 4x8 4x8 4x8 i1 -> 4x8|kmovd k1, edi;vfcmaddcph ymm2 {k1} {z}, ymm0, ymm1;vmovaps ymm0, ymm2
+avx512fp16.maskz.vfcmadd.cph.512 4x16 4x16 4x16 i2 @ -> 4x16|kmovd k1, edi;vfcmaddcph zmm2 {k1} {z}, zmm0, zmm1$;vmovaps zmm0, zmm2
+avx512fp16.maskz.vfcmadd.csh 4x4 4x4 4x4 i1 @ -> 4x4|kmovd k1, edi;vfcmaddcsh xmm2 {k1} {z}, xmm0, xmm1$;vmovaps xmm0, xmm2
+avx512fp16.maskz.vfmadd.cph.128 4x4 4x4 4x4 i1 -> 4x4|kmovd k1, edi;vfmaddcph xmm2 {k1} {z}, xmm0, xmm1;vmovaps xmm0, xmm2
+avx512fp16.maskz.vfmadd.cph.256 4x8 4x8 4x8 i1 -> 4x8|kmovd k1, edi;vfmaddcph ymm2 {k1} {z}, ymm0, ymm1;vmovaps ymm0, ymm2
+avx512fp16.maskz.vfmadd.cph.512 4x16 4x16 4x16 i2 @ -> 4x16|kmovd k1, edi;vfmaddcph zmm2 {k1} {z}, zmm0, zmm1$;vmovaps zmm0, zmm2
+avx512fp16.maskz.vfmadd.csh 4x4 4x4 4x4 i1 @ -> 4x4|kmovd k1, edi;vfmaddcsh xmm2 {k1} {z}, xmm0, xmm1$;vmovaps xmm0, xmm2
+avx512fp16.max.ph.128 2x8 2x8 -> 2x8|vmaxph xmm0, xmm0, xmm1
+avx512fp16.max.ph.256 2x16 2x16 -> 2x16|vmaxph ymm0, ymm0, ymm1
+avx512fp16.max.ph.512 2x32 2x32 @ -> 2x32|vmaxph zmm0, zmm0, zmm1@
+avx512fp16.min.ph.128 2x8 2x8 -> 2x8|vminph xmm0, xmm0, xmm1
+avx512fp16.min.ph.256 2x16 2x16 -> 2x16|vminph ymm0, ymm0, ymm1
+avx512fp16.min.ph.512 2x32 2x32 @ -> 2x32|vminph zmm0, zmm0, zmm1@
+avx512fp16.mul.ph.512 2x32 2x32 @ -> 2x32|vmulph zmm0, zmm0, zmm1$
+avx512fp16.sqrt.ph.512 2x32 @ -> 2x32|vsqrtph zmm0, zmm0$
+avx512fp16.sub.ph.512 2x32 2x32 @ -> 2x32|vsubph zmm0, zmm0, zmm1$
+avx512fp16.vcomi.sh 2x8 2x8 # @ -> i4|vcmpsh k0, xmm0, xmm1@, #;kmovw eax, k0
+avx512fp16.vcvtsh2si32 2x8 @ -> i4|vcvtsh2si eax, xmm0$
+avx512fp16.vcvtsh2si64 2x8 @ -> i8|vcvtsh2si rax, xmm0$
+avx512fp16.vcvtsh2usi32 2x8 @ -> i4|vcvtsh2usi eax, xmm0$
+avx512fp16.vcvtsh2usi64 2x8 @ -> i8|vcvtsh2usi rax, xmm0$
+avx512fp16.vcvtsi2sh 2x8 i4 @ -> 2x8|vcvtsi2sh xmm0, xmm0$, edi
+avx512fp16.vcvtsi642sh 2x8 i8 @ -> 2x8|vcvtsi2sh xmm0, xmm0$, rdi
+avx512fp16.vcvttsh2si32 2x8 @ -> i4|vcvttsh2si eax, xmm0@
+avx512fp16.vcvttsh2si64 2x8 @ -> i8|vcvttsh2si rax, xmm0@
+avx512fp16.vcvttsh2usi32 2x8 @ -> i4|vcvttsh2usi eax, xmm0@
+avx512fp16.vcvttsh2usi64 2x8 @ -> i8|vcvttsh2usi rax, xmm0@
+avx512fp16.vcvtusi2sh 2x8 i4 @ -> 2x8|vcvtusi2sh xmm0, xmm0$, edi
+avx512fp16.vcvtusi642sh 2x8 i8 @ -> 2x8|vcvtusi2sh xmm0, xmm0$, rdi
+avx512fp16.vfmadd.f16 f2 f2 f2 @ -> f2|vfmadd213sh xmm1, xmm0, xmm2$;vmovaps xmm0, xmm1
+avx512fp16.vfmadd.ph.512 2x32 2x32 2x32 @ -> 2x32|vfmadd213ph zmm0, zmm1, zmm2$
+avx512fp16.vfmaddsub.ph.512 2x32 2x32 2x32 @ -> 2x32|vfmaddsub213ph zmm0, zmm1, zmm2$
 pclmulqdq.512 8x8 8x8 # -> 8x8|vpclmulqdq zmm0, zmm0, zmm1, #
 vgf2p8affineinvqb.512 1x64 1x64 # -> 1x64|vgf2p8affineinvqb zmm0, zmm0, zmm1, #
 vgf2p8affineqb.512 1x64 1x64 # -> 1x64|vgf2p8affineqb zmm0, zmm0, zmm1, #

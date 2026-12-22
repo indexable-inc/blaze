@@ -69,6 +69,8 @@ pub const Walk = struct {
     recursion: u32 = 0,
     macro_depth: u32 = 0,
     canonical: ?struct { start: usize, end: usize } = null,
+    /// Where the names of the pattern or parameter list being read begin: each is new there. Null: nothing binds.
+    pattern: ?usize = null,
 
     fn ast(w: *Walk) *const tree.Tree {
         return w.c.ast(w.at.buffer);
@@ -170,9 +172,14 @@ pub const Walk = struct {
     }
     fn binder(w: *Walk, list: tree.List) !void {
         if (list.len == 0) return;
-        for (w.ast().list(list)) |n| if (w.ast().tag(n) == .param_lifetime) {
+        for (w.ast().list(list), 0..) |n, i| if (w.ast().tag(n) == .param_lifetime) {
             const tok = w.ast().as(.param_lifetime, n).name;
             const k = w.key(tok, .lifetime);
+            if (collect.reserved(w.c.symbols.get(k.name))) try w.c.fault(w.at, .lifetime_name, w.c.symbols.get(k.name));
+            for (w.ast().list(list)[0..i]) |before| if (w.ast().tag(before) == .param_lifetime and std.meta.eql(w.key(w.ast().as(.param_lifetime, before).name, .lifetime), k)) {
+                try w.c.fault(w.at, .duplicate, w.c.symbols.get(k.name));
+                break;
+            };
             // A function's own lifetimes are on the stack too.
             if (w.heads.contains(k)) try w.c.fault(w.at, .duplicate, w.c.symbols.get(k.name)) else try w.unshadowed(tok, w.owner);
         };
@@ -202,7 +209,8 @@ pub const Walk = struct {
         w.phase = .bounds;
         try w.visit(f.generics);
         w.phase = .input;
-        try w.many(f.params);
+        // The names of a function without a body are not read.
+        try w.patterns(f.params, f.body != .none);
         w.phase = .output;
         try w.visit(f.ret);
         // The future that a call returns is a type of its own.
@@ -285,9 +293,28 @@ pub const Walk = struct {
                 if (i >= range.start and i < range.end) r = w.stack.items[i].res;
             }
         }
+        if (r == .local and std.meta.eql(r.local, w.at)) if (w.pattern) |start| if (w.heads.get(k)) |i| if (i >= start) {
+            try w.c.fault(w.at, .duplicate, w.c.symbols.get(k.name));
+            try w.set(w.stack.items[i].res);
+            return w.visit(p.sub);
+        };
         try w.push(k, r);
         try w.set(r);
         try w.visit(p.sub);
+    }
+    fn patterns(w: *Walk, list: tree.List, binds: bool) anyerror!void {
+        const outer = .{ w.pattern, w.canonical };
+        defer w.pattern, w.canonical = outer;
+        w.pattern = if (binds) w.stack.items.len else null;
+        w.canonical = null;
+        try w.many(list);
+    }
+    fn whole(w: *Walk, n: Index) anyerror!void {
+        const outer = .{ w.pattern, w.canonical };
+        defer w.pattern, w.canonical = outer;
+        w.pattern = w.stack.items.len;
+        w.canonical = null;
+        try w.visit(n);
     }
     fn alternatives(w: *Walk, list: tree.List) anyerror!void {
         const alts = w.ast().list(list);
@@ -641,7 +668,8 @@ pub const Walk = struct {
             .lifetime => try w.lifetime(t.token(n)),
             .param => |p| {
                 try w.visit(p.ty);
-                try w.visit(p.pat);
+                // The names in a signature without a body bind nothing, so they meet no constant either.
+                if (w.pattern != null) try w.visit(p.pat);
             },
             .param_self => |p| {
                 if (p.by_ref == .yes) try w.lifetime(p.lifetime.unwrap());
@@ -697,7 +725,7 @@ pub const Walk = struct {
                 w.barrier += 1;
                 defer w.barrier -= 1;
                 try w.binder(p.binder);
-                try w.many(p.params);
+                try w.patterns(p.params, tag == .expr_closure);
                 try w.visit(p.ret);
                 if (tag == .expr_closure) try w.visit(p.body);
             },
@@ -742,7 +770,7 @@ pub const Walk = struct {
                 try w.visit(p.ty);
                 try w.visit(p.init);
                 try w.visit(p.else_);
-                try w.visit(p.pat);
+                try w.whole(p.pat);
             },
             .block => |p| {
                 defer w.restore(checkpoint);
@@ -815,7 +843,7 @@ pub const Walk = struct {
             },
             .expr_let => |p| {
                 try w.visit(p.value);
-                try w.visit(p.pat);
+                try w.whole(p.pat);
             },
             .expr_match => |p| {
                 try w.visit(p.value);
@@ -823,7 +851,7 @@ pub const Walk = struct {
             },
             .arm => |p| {
                 defer w.restore(checkpoint);
-                try w.visit(p.pat);
+                try w.whole(p.pat);
                 try w.condition(p.guard);
                 try w.visit(p.body);
             },
@@ -832,7 +860,7 @@ pub const Walk = struct {
                 if (tag == .expr_for) try w.visit(p.iter);
                 try w.label(p.label, true);
                 if (tag == .expr_while) try w.condition(p.cond);
-                if (tag == .expr_for) try w.visit(p.pat);
+                if (tag == .expr_for) try w.whole(p.pat);
                 try w.visit(p.body);
             },
             .expr_break => |p| {
@@ -892,6 +920,27 @@ test "rust.names a name of the item around, and a label outside a closure, are r
         .{ "static X: u8 = 1; fn f(X: u8) {}", .shadowed },
         .{ "enum E { A(u8), B } use E::*; fn f() { let A = 1; }", .shadowed },
         .{ "fn f<const N: usize>() { let mut N = 1; }", .shadowed },
+        .{ "fn f<T, T>() {}", .duplicate },
+        .{ "fn f<'a, 'a>() {}", .duplicate },
+        .{ "struct S<T, const T: usize>;", .duplicate },
+        .{ "trait R<T> { fn f<T>(); }", .duplicate },
+        .{ "trait R<T> { type X<T>; }", .duplicate },
+        .{ "struct S<T>(T); impl<T> S<T> { fn f<const T: u8>() {} }", .duplicate },
+        .{ "macro_rules! m { ($t:ident) => { fn f<T, $t>() {} } } m!(T);", .duplicate },
+        .{ "type F = for<'a, 'a> fn(&'a u8);", .duplicate },
+        .{ "fn f(a: u8, a: u8) {}", .duplicate },
+        .{ "fn f((a, b): (u8, u8), b: u8) {}", .duplicate },
+        .{ "fn f() { |a: u8, a: u8| a; }", .duplicate },
+        .{ "fn f(v: (u8, u8)) { let (a, a) = v; }", .duplicate },
+        .{ "fn f(v: u8) { match v { x @ x => {} } }", .duplicate },
+        .{ "fn f(v: (u8, u8)) { match v { (x, x) | (x, _) => {} } }", .duplicate },
+        .{ "fn f(v: (u8, u8)) { match v { (x, _) | (x, x) => {} } }", .duplicate },
+        .{ "fn f(v: (u8, u8)) { for (x, x) in v {} }", .duplicate },
+        .{ "mod a { pub fn f() {} } mod m { use crate::a::f; use crate::a::f as g; use crate::a::*; use crate::{a::f}; }", .duplicate },
+        .{ "mod m {} use self::m;", .duplicate },
+        .{ "struct S<'static>(u8);", .lifetime_name },
+        .{ "fn f<'_>() {}", .lifetime_name },
+        .{ "type F = for<'_> fn();", .lifetime_name },
         .{ "struct S<'a, const N: &'a u8>;", .dependent_parameter },
         .{ "fn f<'a, const N: &'a u8>(x: &'a u8) {}", .dependent_parameter },
         .{ "struct S<const A: usize, const N: [u8; A]>;", .dependent_parameter },
@@ -935,6 +984,15 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         .{ "macro weak() { static WORD: () = (); } fn f() { weak!(); &WORD; }", 1 },
         .{ "macro weak($n:ident) { static $n: () = (); } fn f() { weak!(WORD); &WORD; }", 0 },
         .{ "macro weak() { { static WORD: () = (); { fn g() {} &WORD; } } } fn f() { weak!(); weak!(); }", 0 },
+        .{ "macro_rules! m { ($t:ident) => { fn f(a: u8, $t: u8) {} } } m!(a);", 0 },
+        .{ "macro m($t:ident) { fn f<T, $t>(a: T, b: $t) {} } m!(T);", 0 },
+        .{ "trait R { fn f(a: u8, a: u8); } type F = fn(a: u8, a: u8);", 0 },
+        .{ "static X: u8 = 1; struct T(u8); trait R { fn f(X: u8, T: T); } type F = fn(X: u8, T: T) -> T; extern \"C\" { fn g(X: u8, T: T); }", 0 },
+        .{ "static X: u8 = 1; fn f() { |X: u8| 1; }", 1 },
+        .{ "fn f<T>(a: u8) { fn g<T>(a: u8) {} let a = a; let a = |a: u8| a; }", 0 },
+        .{ "fn f(v: (u8, (u8, u8))) { match v { (x, (1, y) | (y, 1)) | (y, (x, _) | (_, x)) => {} (x, _) => {} } }", 0 },
+        .{ "fn f(v: u8) { match v { x if { let x = 1; true } => {} x => { let x = x; } } }", 0 },
+        .{ "mod a { pub fn f() {} pub mod f {} } use a::f; use a::f as g; use a::*;", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { continue 'a } } next!(); } }", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } { next!() } } }", 0 },
         .{ "trait T {} fn f<'a, U, const N: usize>(x: &'a U) -> impl T + use<'a, U, N> {}", 0 },

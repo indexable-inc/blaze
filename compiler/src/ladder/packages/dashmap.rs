@@ -1,0 +1,3 @@
+//! dashmap = "=6.2.1"
+use dashmap::{DashMap, DashSet, mapref::entry::Entry};
+fn main() { let m = DashMap::new(); std::thread::scope(|s| for t in 0..4u32 { let m = &m; s.spawn(move || for i in 0..100 { *m.entry(i % 10).or_insert(0) += t; }); }); let mut v: Vec<_> = m.iter().map(|r| (*r.key(), *r.value())).collect(); v.sort(); println!("{v:?} {}", m.len()); m.retain(|k, _| k % 2 == 0); m.alter(&2, |_, v| v * 2); println!("{:?} {:?} {:?}", m.get(&2).map(|r| *r), m.remove(&4), m.contains_key(&1)); if let Entry::Vacant(e) = m.entry(77) { e.insert(1); } println!("{}", m.view(&77, |k, v| k + v).unwrap()); let s: DashSet<&str> = ["a", "b", "a"].into_iter().collect(); println!("{} {}", s.len(), s.contains("b")); }

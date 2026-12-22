@@ -79,7 +79,7 @@ pub fn pressure(used: u64, disk: Volume, c: Config) Report {
 }
 const Disk = os_fast.Disk;
 
-fn volume(io: Io, dir: Io.Dir) !Volume {
+pub fn volume(io: Io, dir: Io.Dir) !Volume {
     if (builtin.os.tag == .windows) {
         var path: [Io.Dir.max_path_bytes]u8 = undefined;
         const n = try dir.realPath(io, &path);

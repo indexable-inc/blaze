@@ -13,6 +13,7 @@ const Lock = @import("../../fast/sync.zig").Lock;
 const A = std.mem.Allocator;
 const Error = query.Error;
 pub const check = @import("check.zig");
+const portable = @import("../types/portable.zig");
 pub const cache = @import("../types/cache.zig");
 const reads_mod = @import("../types/reads.zig");
 const Reads = reads_mod.Reads;
@@ -48,6 +49,8 @@ pub fn Database(comptime Names: type) type {
         /// Whoever reads an answer that was refused reports its faults, whoever asked for it first, as for the library's.
         replays: bool = false,
         lock: Lock = .{},
+        /// By crate, the file with the bodies and graphs that earlier programs made: see `project/bodies.zig`.
+        records: []const ?*portable.Record = &.{},
         crates: []const *const Names,
         symbols: *Symbols,
         types: ty.Types,
@@ -68,7 +71,7 @@ pub fn Database(comptime Names: type) type {
         obligations: bool = false,
 
         /// Whoever maps an image sets `scratch` and `above`.
-        pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above" };
+        pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above", "records" };
         /// `mono/record.zig` gives them their type.
         pub const Instances = struct {
             store: ?*anyopaque = null,
@@ -142,6 +145,10 @@ pub fn Database(comptime Names: type) type {
             var at = db;
             while (at.base) |b| : (at = b) if (d.crate >= b.crates.len) break;
             return at;
+        }
+        /// The file with the bodies of the crate of `d`, which is this database's own.
+        pub fn recordOf(db: *const DB, d: Def) ?*portable.Record {
+            return if (d.crate < db.records.len) db.records[d.crate] else null;
         }
         pub fn hears(db: *const DB) bool {
             return db.base == null or db.shared or db.replays;
@@ -560,7 +567,7 @@ pub fn Database(comptime Names: type) type {
             }
             /// Notes a search of the index, which reads the bucket also when it is empty.
             inline fn sought(q: *Q, key: idx.Key) void {
-                if (q.reads) |r| r.bucket(.{ key.owner, key.tag, key.payload });
+                if (q.reads) |r| r.bucket(.{ key.owner, key.tag, key.payload, @backingInt(key.name) });
             }
             /// The impls that take any type.
             pub fn blanketImpls(q: *Q, tr: Def) idx.ImplIterator {
@@ -596,6 +603,11 @@ pub fn Database(comptime Names: type) type {
                 q.sought(if (k == .any) .all(Def.none) else .keyed(Def.none, k));
                 return q.db.index.inherentImpls(k);
             }
+            pub fn inherentItems(q: *Q, k: query.SelfKey, sym: ids.Symbol) []const Def {
+                std.debug.assert(q.db.indexed);
+                q.sought(.own(k, sym));
+                return q.db.index.inherentItems(k, sym);
+            }
             pub fn traitsWithMember(q: *Q, sym: ids.Symbol) []const Def {
                 std.debug.assert(q.db.indexed);
                 q.sought(.member(sym));
@@ -606,6 +618,11 @@ pub fn Database(comptime Names: type) type {
             pub fn expectConst(q: *Q, d: Def, n: tree.Index, t: ty.Ty) Error!void {
                 const target = q.find(d, n) orelse return;
                 if (q.kind(target) != .anon_const) return;
+                try q.expectOf(d, target, t);
+            }
+
+            /// `expectConst` for the constant `target`, found from `d`.
+            pub fn expectOf(q: *Q, d: Def, target: Def, t: ty.Ty) Error!void {
                 // The library fills its own when it answers what the constant's type is.
                 if (q.db.base) |b| if (target.crate < b.crates.len) return;
                 const cell = &q.db.expected[q.db.position(target)];
@@ -656,11 +673,15 @@ pub fn Database(comptime Names: type) type {
                     }
                 }
                 const result = q.expected(d) orelse return q.fail(d, "anonymous constant expected type");
-                if (q.column(d, .const_context) == .inline_body and q.types.flags(result).has_region and !@import("inline_const.zig").fixed(q, result))
+                if (q.column(d, .const_context) == .inline_body and !try @import("inline_const.zig").closed(q, d, result))
                     return q.gap(d, "inline constant erased regions");
                 return result;
             }
 
+            fn spare(q: *Q, d: Def) bool {
+                const p = q.parent(d) orelse return false;
+                return q.kind(p) == .closure and std.meta.eql(q.column(d, .place), q.column(p, .place));
+            }
             pub fn answer(q: *Q, d: Def) Error!void {
                 switch (q.kind(d)) {
                     .module, .use, .extern_crate, .foreign_mod, .global_asm, .macro => return,
@@ -688,7 +709,13 @@ pub fn Database(comptime Names: type) type {
                         _ = try q.adt(d);
                         _ = try q.typeOf(d);
                     },
-                    .fn_, .assoc_fn, .closure => _ = try q.signature(d),
+                    // An async closure has a second definition in its place, for the future of `call_once`. Few need it.
+                    .closure => if (!q.spare(d)) {
+                        _ = try q.signature(d);
+                    } else if ((try q.callable(q.parent(d).?)).moved != null) {
+                        _ = try q.signature(d);
+                    },
+                    .fn_, .assoc_fn => _ = try q.signature(d),
                     .constructor => {
                         if (q.types.tag(try q.typeOf(d)) == .fn_def) _ = try q.signature(d);
                     },

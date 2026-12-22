@@ -1,0 +1,3 @@
+//! string_cache = "=0.11.0"
+use string_cache::DefaultAtom as A;
+fn main() { let a = A::from("tiny"); let b = A::from("a much longer string"); let c = A::from("a much longer string"); println!("{a} {b:?} {} {} {}", b == c, a == b, b.len()); drop(b); println!("{c} {:?} {}", a.to_ascii_uppercase(), &c == "a much longer string"); let mut v = vec![c.clone(), a.clone(), A::from("")]; v.sort(); println!("{v:?} {}", std::mem::size_of::<A>()); std::thread::scope(|s| { for i in 0..3 { s.spawn(move || { let v: Vec<A> = (0..100).map(|j| A::from(format!("some long name {}", (i + j) % 50))).collect(); assert!(v[0] == v[50]); }); } }); }

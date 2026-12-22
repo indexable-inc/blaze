@@ -75,6 +75,7 @@ const Set = struct {
         if (c.input) {
             c.shut = true;
             c.impl_region = null;
+            c.shown = false;
         }
         var tr = try paths.traitRef(q, d, &c, b.path, subject);
         if (b.flags.is_async) {
@@ -242,7 +243,7 @@ pub fn predicates(q: anytype, d: Def) Error![]const ty.Pred {
             .param_type => |x| try s.bounds(q, p.def, .{ .named = true }, try q.param(p.def), x.bounds),
             .ty_impl => |x| {
                 const elides = g.own[0].sort == .region and g.own[0].synthetic;
-                try s.bounds(q, p.def, .{ .impl_region = if (elides) &next else null }, try q.param(p.def), x.bounds);
+                try s.bounds(q, p.def, .{ .impl_region = if (elides) &next else null, .shown = lower.shows(q, d) }, try q.param(p.def), x.bounds);
             },
             .param_const => |x| {
                 var c: Context = .{ .named = true };
@@ -309,7 +310,7 @@ pub fn itemBounds(q: anytype, d: Def) Error![]const ty.Pred {
     if (q.kind(d) != .opaque_type) return q.fail(d, "expected associated or opaque type");
     const owner = @import("../types/query.zig").definer(q, d) orelse return q.fail(d, "opaque without parent");
     const raw = try q.typeOf(d);
-    const original = q.types.items(q.types.get(raw).alias.args);
+    const original = q.types.items(q.types.field(raw, .alias, .args));
     const count = if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) (try q.signature(owner)).regions else 0;
     const regions = try q.a.alloc(ty.Arg, count);
     @memset(regions, .of(.region, .re_erased));
@@ -483,6 +484,10 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
                 regions = @max(regions, proj.regions);
                 const tail = try q.types.list(args[1..]);
                 if (q.types.flags(tail).has_placeholder) return q.fail(d, "object projection references Self");
+                for (out.items) |given| switch (q.types.get(given.term())) {
+                    .exists_projection => |x| if (x.def == proj.def) return q.fail(d, "E0719"),
+                    else => {},
+                };
                 try out.append(q.a, .of(.ty, try q.types.make(.{ .exists_projection = .{ .def = proj.def, .args = tail, .term = proj.term } })));
             },
             else => return q.gap(d, "object associated outlives bound"),

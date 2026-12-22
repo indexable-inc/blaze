@@ -31,9 +31,19 @@ pub const Row = union(enum) {
         };
     }
 
-    pub fn call(row: Row, a: std.mem.Allocator, args: []const Shape, out: []const Shape) !Call {
+    /// The feature whose processors have an encoding of their own for it, where the name of the intrinsic does not say so.
+    pub fn older(row: Row) ?[]const u8 {
         return switch (row) {
-            inline else => |r| r.call(a, args, out),
+            .arm => null,
+            .x86 => |r| r.older(),
+        };
+    }
+
+    /// `vex`: in the encoding that `older` speaks of.
+    pub fn call(row: Row, a: std.mem.Allocator, args: []const Shape, out: []const Shape, vex: bool) !Call {
+        return switch (row) {
+            .arm => |r| r.call(a, args, out),
+            .x86 => |r| r.call(a, args, out, vex),
         };
     }
 };
