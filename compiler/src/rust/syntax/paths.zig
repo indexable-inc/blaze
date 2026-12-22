@@ -38,6 +38,12 @@ pub fn omitted(p: *P) E!t.Index {
 }
 
 pub fn path(p: *P, mode: Mode) E!t.Index {
+    // `#[$t]`, where a macro took `$t` as a type.
+    if (mode == .simple and p.eat(.open_none)) {
+        const inner = try path(p, mode);
+        _ = try p.expect(.close_none);
+        return inner;
+    }
     const at = p.at();
     const mark = p.mark();
     var qself: t.Index = .none;

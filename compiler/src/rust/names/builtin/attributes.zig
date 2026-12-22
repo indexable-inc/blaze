@@ -507,8 +507,8 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
             \\#[crate::later::apply(Build)] struct Early;
             \\#[rustc_builtin_macro(derive)] pub macro apply($t:tt){}
             \\mod later { pub use crate::apply; }
-            \\macro_rules! tagged { ($d:ty)=>{#[crate::apply($d)] enum Value {#[default] A{n:u32=7},B}} }
-            \\tagged!(Build);
+            \\macro_rules! tagged { ($d:ty,$h:ty)=>{#[crate::apply($d)] enum Value {#[$h] A{n:u32=7},B}} }
+            \\tagged!(Build,default);
             \\#[exists(Value)] #[mark(Later)] fn foo(){}
             \\#[exists(Imported)] pub fn kept(){}
             \\#[exists(nested::Missing)] pub fn missing(){}
