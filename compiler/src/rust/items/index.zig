@@ -28,6 +28,10 @@ const Key = struct {
         return .{ .owner = tr.raw(), .tag = 256, .payload = 0 };
     }
 
+    fn failed(sym: ids.Symbol) Key {
+        return .{ .owner = Def.none.raw(), .tag = 258, .payload = @backingInt(sym) };
+    }
+
     fn member(sym: ids.Symbol) Key {
         return .{ .owner = Def.none.raw(), .tag = 257, .payload = @backingInt(sym) };
     }
@@ -94,6 +98,7 @@ pub const Index = struct {
                     error.Cycle, error.Reported => integerHead(q, d) orelse .any,
                 };
                 if (tr == Def.none and k == .any) {
+                    for (q.children(d)) |item| try b.add(.failed(q.name(item)), d);
                     try b.reject(q, d, "unresolved inherent impl self type");
                     continue;
                 }
@@ -116,6 +121,10 @@ pub const Index = struct {
     pub fn implsOf(self: *const Index, tr: Def, k: SelfKey) ImplIterator {
         if (k == .any) return .{ .exact = self.get(.all(tr)) };
         return .{ .exact = self.get(.keyed(tr, k)), .blanket = self.get(.keyed(tr, .any)) };
+    }
+
+    pub fn failedInherent(self: *const Index, sym: ids.Symbol) []const Def {
+        return self.get(.failed(sym));
     }
 
     pub fn inherentImpls(self: *const Index, k: SelfKey) []const Def {
