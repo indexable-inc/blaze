@@ -1426,6 +1426,16 @@ test "rust.flow a function that returns what its parameters say is a parser for 
     });
 }
 
+test "rust.flow a call whose result needs a parameter to be 'static finds that in its inputs" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>(t:T,s:&W<T>)->W<T> {W::<T>::new(t)} struct W<T:'static>(T); impl<T> W<T>{fn new(t:T)->W<T>{W(t)}}", 0 },
+        .{ "fn f<T>(t:T) {W::<T>::new(t);} struct W<T:'static>(T); impl<T> W<T>{fn new(t:T)->W<T>{W(t)}}", 1 },
+        .{ "fn f<T>(t:T,s:&W<T>)->*const T {W::<T>::p(s)} struct W<T:'static>(T); impl<T> W<T>{fn p(s:&W<T>)->*const T{&s.0}}", 0 },
+        .{ "fn f<'a>(t:&'a i32) {W::<&'a i32>::new(t);} struct W<T:'static>(T); impl<T> W<T>{fn new(t:T)->W<T>{W(t)}}", 1 },
+        .{ "fn f<X:I,F,T>(x:X,op:F)->R<T,<X::O as Q>::E> where F:FnOnce(&mut N<X::O>)->R<T,<X::O as Q>::E> {N::decode(x,op)} trait Q{type E;} trait I{type O:Q;} enum R<A,B>{A(A),B(B)} struct N<'a,X:'a>(&'a mut X); impl<'a,X:Q+'a> N<'a,X>{fn decode<J:I<O=X>,F:FnOnce(&mut N<X>)->R<T,X::E>,T>(i:J,f:F)->R<T,X::E>{loop{}}}", 0 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },

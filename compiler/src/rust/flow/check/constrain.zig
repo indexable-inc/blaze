@@ -798,7 +798,10 @@ pub fn Constraints(comptime Q: type) type {
         /// What a type owes for being written: its bounds, and `T: 'r` in `&'r T`.
         fn formed(s: *S, t: T, above: usize) anyerror!void {
             if (above == 128) return error.GapRegionDepth;
-            if (try s.quiet(t)) return;
+            // A parameter can stand for a type with lifetimes, and a debt can ask about it.
+            const generic = s.paid != null and (s.ts.flags(t).has_param or s.ts.flags(t).has_alias);
+            if (!generic and try s.quiet(t)) return;
+            if (s.ts.tag(t) == .param) return;
             // The language asks nothing about a type that names a binder.
             if (s.ts.flags(t).outer == 0) switch (s.ts.get(t)) {
                 .ref => |v| try s.outlive(v.ty, try s.free(v.region), 0),
@@ -1027,6 +1030,8 @@ pub fn Constraints(comptime Q: type) type {
                 // The signature names the header's own lifetimes through `Self`.
                 if (s.paid) |paid| if (s.q.kind(d) == .impl and (try s.q.impl(d)).trait == null) {
                     try paid.put(s.a, .{ .def = d, .need = .header, .args = try s.erase(try query.front(s.q, s.ts, d, args)) }, {});
+                    // `N::decode` names the type `N<_>`, which must be well formed even if no value has it.
+                    try s.formed(try s.land(try fold.subst(s.ts, (try s.q.impl(d)).self, args), .unknown), depth);
                 };
                 d = s.q.parent(d) orelse return;
                 switch (s.q.kind(d)) {
