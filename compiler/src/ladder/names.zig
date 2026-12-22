@@ -81,7 +81,7 @@ pub const Result = struct {
     graph_instructions: u64 = 0,
     name_faults: usize = 0,
     item_faults: usize = 0,
-    source: ?*const names.Crate = null,
+    roots: []const *const names.Crate = &.{},
     bodies: @import("bodies.zig").Counts = .{},
     code: @import("code.zig").Counts = .{},
     flow: @import("flow.zig").Counts = .{},
@@ -210,7 +210,7 @@ pub const Result = struct {
 
     /// A name that is not found while some macro has no output is no fault yet: that output can hold it.
     fn report(self: *Result, keep: A, c: *const names.Crate, lack: ?Lack, unit: usize) !void {
-        self.definitions = c.rows.len;
+        self.definitions += c.rows.len;
         for (c.faults()) |fault| {
             if (fault.code == .compile_error) self.compile_error = true;
             if (lack != null and missesName(fault)) continue;
@@ -296,18 +296,18 @@ const Lane = struct {
                 };
             } else result.failed = err;
         };
-        if (lane.part != null) if (result.source) |c| {
+        if (lane.part != null) for (result.roots) |c| {
             result.sourcesOf(lane.keep.allocator(), c) catch |err| {
                 result.failed = err;
             };
         };
-        result.source = null;
+        result.roots = &.{};
     }
 
     fn attempt(l: *Lane, pkg: Package, r: *Result, opts: graph.Options) !void {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
-        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| s else null, .{ .dir = pkg.root, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .library, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
+        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| s else null, .{ .dir = pkg.root, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .main, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
         r.inputs = p.inputs;
         r.enter(.names);
         r.graph_ns = p.graph_ns;
@@ -318,23 +318,27 @@ const Lane = struct {
         for (p.plan.built, 0..) |built, i| {
             const c = built orelse continue;
             const missing = p.plan.missingOutput(i);
-            if (i != p.root) {
+            if (std.mem.findScalar(usize, p.roots, i) == null) {
                 if (!starved[i]) try r.waits(keep, std.fs.path.basename(p.plan.units[i].package.dir), c, lacks[i], missing);
-            } else if (missing) try r.whole(keep, .names, .gap, no_outputs);
+            } else if (missing and i == p.roots[0]) try r.whole(keep, .names, .gap, no_outputs);
         }
-        const c = p.plan.built[p.root].?;
-        r.ns = p.plan.ns[p.root];
-        r.instructions = p.plan.instructions[p.root];
-        r.bytes = c.bytes;
-        r.resolved = c.resolved;
-        r.total = c.total;
-        try r.report(keep, c, lacks[p.root], p.root);
+        const roots = try a.alloc(*const names.Crate, p.roots.len);
+        for (roots, p.roots) |*root, i| {
+            const c = p.plan.built[i].?;
+            root.* = c;
+            r.ns += p.plan.ns[i];
+            r.instructions += p.plan.instructions[i];
+            r.bytes += c.bytes;
+            r.resolved += c.resolved;
+            r.total += c.total;
+            try r.report(keep, c, lacks[i], i);
+        }
         r.name_faults = r.counts.count();
-        r.source = c;
+        r.roots = roots;
         if (l.stage == .names) return;
         const targets = try a.alloc(?*Result, p.front.crates.items.len);
         @memset(targets, null);
-        targets[@backingInt(c.options.id)] = r;
+        for (roots) |c| targets[@backingInt(c.options.id)] = r;
         var db = try p.front.queries(l.team.size());
         try items.score(&p.front, &db, keep, l.scratch.child_allocator, targets, l.stage, l.team, l.keys);
     }
@@ -434,7 +438,8 @@ const files = @import("../project/files.zig");
 const Library = @import("../project/library.zig").Library;
 const Replay = @import("../project/scripts.zig").Replay;
 const project = @import("../project/package.zig");
-pub const Stage = enum { names, items, bodies, flow, code, score };
+/// `twice` is `code` that also makes every shared instance in its program and refuses a difference.
+pub const Stage = enum { names, items, bodies, flow, code, twice, score };
 const S = []const u8;
 
 pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
@@ -463,7 +468,7 @@ pub fn covers(stage: Stage, rung: Rung) bool {
         .items => stage == .items or stage == .score,
         .bodies => stage == .bodies or stage == .flow or stage == .score,
         .flow => stage == .flow or stage == .score,
-        .code => stage == .code or stage == .score,
+        .code => stage == .code or stage == .twice or stage == .score,
         .run, .reject => false,
     };
 }

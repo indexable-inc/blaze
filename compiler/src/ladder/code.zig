@@ -105,7 +105,7 @@ const Stats = struct {
 pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) !u8 {
     if (opts.rung == .code) {
         if (opts.oracle or opts.all_files) return error.CodeRequiresPackageRoots;
-        return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, .code, opts.failures, w);
+        return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, if (opts.twice) .twice else .code, opts.failures, w);
     }
     if (!supported) return error.GapNativeTarget;
     if (roots.len != 1) return error.GapConfinedRunner;
@@ -215,6 +215,7 @@ pub const Counts = struct {
         c.total += o.total;
         c.offered += o.offered;
         c.compile_time += o.compile_time;
+        c.ns += o.ns;
         c.instructions += o.instructions;
         for (&c.failed.values, o.failed.values) |*n, more| n.* += more;
         c.stats.bytes += o.stats.bytes;
@@ -233,11 +234,12 @@ pub const Counts = struct {
     }
 };
 
-pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, targets: []const ?*names.Result, standalone: bool, workers: ?*work.WorkPool, keys: *Keys) !void {
+pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, targets: []const ?*names.Result, stage: names.Stage, workers: ?*work.WorkPool, keys: *Keys) !void {
     for (targets, 0..) |target, i| {
         const r = target orelse continue;
+        const first = @import("items.zig").firstOf(targets, i) != null;
         if (!db.indexed or db.index.unplaced.items.len != 0) {
-            try r.whole(keep, .code, .blocked, "incomplete impl index");
+            if (first) try r.whole(keep, .code, .blocked, "incomplete impl index");
             if (!db.indexed) continue;
         }
         r.enter(.code);
@@ -247,25 +249,27 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         const a = arena.allocator();
         const start = now();
         const meter = Meter.start(if (workers == null) .thread else .process);
+        var counts: Counts = .{};
         defer {
-            r.code.ns = now() - start;
-            r.code.instructions = meter.spent();
+            counts.ns = now() - start;
+            counts.instructions = meter.spent();
+            r.code.add(counts);
         }
         // Every session reads its crates for this one target, whatever machine scores them.
-        var out: mono.Product = .{ .bytes = root.bytes, .target = .apple_arm64 };
+        var out: mono.Product = .{ .bytes = root.bytes, .target = .apple_arm64, .compare = stage == .twice };
         var coverage: mono.Coverage = .{ .root = root.options.id };
         try mono.fromDatabase(a, db, root, workers, &out, .{ .backing = scratch, .coverage = &coverage });
-        r.code.stats = .{ .count = coverage.done.items.len, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };
-        r.code.total = coverage.done.items.len + coverage.failures.items.len;
-        r.code.offered = coverage.offered;
-        r.code.compile_time = coverage.compile_time;
+        counts.stats = .{ .count = coverage.done.items.len, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };
+        counts.total = coverage.done.items.len + coverage.failures.items.len;
+        counts.offered = coverage.offered;
+        counts.compile_time = coverage.compile_time;
         const spent = try a.alloc(Spent, coverage.spent.items.len);
         for (spent, coverage.spent.items) |*to, from| to.* = .{ .def = from.def, .rung = .code, .instructions = from.instructions };
         try keys.dearest(keep, a, &r.costs, spent);
         // Instances of one function that fail alike are one row.
         var rows: std.AutoArrayHashMapUnmanaged(struct { def: Def, reason: [*]const u8, len: usize, step: mono.Step }, ledger.Row) = .empty;
         for (coverage.failures.items) |f| {
-            r.code.failed.getPtr(f.step).* += 1;
+            counts.failed.getPtr(f.step).* += 1;
             const reason = if (f.why != null or std.mem.eql(u8, f.reason, @errorName(error.Reported))) try coverage.shared(a, try keys.waits(a, f.why)) else try coverage.text(a, f);
             const slot = try rows.getOrPut(a, .{ .def = f.def, .reason = reason.ptr, .len = reason.len, .step = f.step });
             if (slot.found_existing) {
@@ -281,14 +285,54 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
                     .detail = "in a function that the compiler makes",
                 };
             }
-            if (standalone) try r.count(keep, reason);
+            if (stage != .score) try r.count(keep, reason);
         }
         try r.rows.bad.appendSlice(keep, rows.values());
         const ok = r.rows.ok.getPtr(.code);
         try ok.ensureUnusedCapacity(keep, coverage.done.items.len);
         for (coverage.done.items) |d| if (d.crate < db.crates.len) ok.appendAssumeCapacity(try keys.of(d));
-        if (r.name_faults != 0) try r.whole(keep, .code, .blocked, "blocked by names");
+        if (first and r.name_faults != 0) try r.whole(keep, .code, .blocked, "blocked by names");
         if (r.name_faults == 0 and r.resolved != r.total) return error.UnreportedPath;
+    }
+}
+
+test "rust.mono code rung scores each program of a package without a library" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data =
+        \\[package]
+        \\name = "tools"
+        \\version = "0.1.0"
+        \\edition = "2024"
+        \\[features]
+        \\more = []
+        \\[[bin]]
+        \\name = "one"
+        \\path = "one.rs"
+        \\[[bin]]
+        \\name = "two"
+        \\path = "two.rs"
+        \\[[bin]]
+        \\name = "off"
+        \\path = "off.rs"
+        \\required-features = ["more"]
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "one.rs", .data = "fn main() {}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "off.rs", .data = "fn main() { missing() }" });
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_]struct { S, u8, []const S }{
+        .{ "fn main() { leaf(); leaf() } fn leaf() {}", 0, &.{ "code: 1/1 crates", "3 demands, 3 instances" } },
+        .{ "fn main() { leaf(); leaf() } fn leaf() -> i32 { false }", 1, &.{ "code: 0/1 crates", "3 demands", "two.rs:1: " } },
+    }) |row| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "two.rs", .data = row[0] });
+        var out = std.Io.Writer.Allocating.init(a);
+        errdefer std.debug.print("{s}", .{out.written()});
+        try t.expectEqual(row[1], try @import("mod.zig").command(a, t.io, &.{ root, "--rung=code", "--jobs=1", "--failures" }, &out.writer));
+        for (row[2]) |part| try t.expect(std.mem.indexOf(u8, out.written(), part) != null);
     }
 }
 

@@ -304,17 +304,21 @@ fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
 }
 
 /// The item that names the function with this code.
-fn function(queue: anytype, machine: ssa.Machine, sig: T, depth: u32) !T {
+pub fn function(queue: anytype, machine: ssa.Machine, sig: T, depth: u32) !T {
     var name: ?[]const u8 = null;
     if (machine.refs.len == 0) {
         name = try std.mem.concat(queue.a, u8, &.{ std.mem.asBytes(&sig), std.mem.asBytes(&machine.alignment), machine.code });
-        if (queue.assembled.get(name.?)) |known| return known;
+        if (queue.assembled.get(name.?)) |known| {
+            if (queue.asks) |asks| try asks.add(.{ .machine = known });
+            return known;
+        }
     }
     const m = try queue.a.create(ssa.Machine);
     m.* = machine;
     m.code = try queue.a.dupe(u8, machine.code);
     const key = try register(queue, m, sig, depth);
     if (name) |s| try queue.assembled.put(queue.a, s, key);
+    if (queue.asks) |asks| try asks.add(.{ .machine = key });
     return key;
 }
 

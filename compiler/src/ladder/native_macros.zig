@@ -53,10 +53,10 @@ const Live = struct {
     /// Crates resolve on several threads.
     lock: Io.Mutex = .init,
 
-    fn root(l: *Live, a: A, units: []const Unit, index: usize) !void {
-        var plan = try session.Session.Plan.init(a, units, index);
+    fn package(l: *Live, a: A, units: []const Unit, main: []const usize) !void {
+        var plan = try session.Session.Plan.init(a, units, main);
         plan.scoring = true;
-        try l.replay.outputs(a, &plan, .corpus);
+        try l.replay.outputs(a, &plan);
         const stored = plan.macros.?;
         var silent = false;
         for (stored.ids, plan.needed, 0..) |key, needed, i| {
@@ -89,7 +89,7 @@ const Live = struct {
         var front = try l.lib.program(a);
         _ = files.build(&plan, &front, .{ .io = l.io, .roots = roots.items }, l.workers) catch |err| {
             if (err == error.OutOfMemory) return err;
-            try l.w.print("{s} does not resolve: {t}\n", .{ units[index].package.name, err });
+            try l.w.print("{s} does not resolve: {t}\n", .{ units[main[0]].package.name, err });
         };
     }
 
@@ -268,11 +268,12 @@ pub fn command(gpa: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
             unplanned += 1;
             continue;
         };
-        const root = session.libraryUnit(units, pkg.root) catch {
+        const roots = session.mainUnits(a, units, pkg.root) catch |err| {
+            if (err == error.OutOfMemory) return err;
             unplanned += 1;
             continue;
         };
-        try live.root(a, units, root);
+        try live.package(a, units, roots);
     }
     if (unplanned != 0) try w.print("{d} of {d} roots not planned\n", .{ unplanned, packages.items.len });
     try live.report();

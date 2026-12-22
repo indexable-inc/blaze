@@ -234,7 +234,7 @@ test "rust.session programs share the crates that they are built from" {
         var held: Shared.Held = .{ .shared = &s };
         defer held.deinit();
         for (units, 0..) |list, i| {
-            var plan = try session.Session.Plan.init(a, list, list.len - 1);
+            var plan = try session.Session.Plan.init(a, list, &.{list.len - 1});
             var front: session.Session = .{ .a = a, .symbols = library.symbols, .libraries = &.{}, .lane = .init(a) };
             const result = s.build(&plan, try plan.keys(a), &front, .{ .io = t.io, .roots = &.{base} }, &held);
             defer held.release();

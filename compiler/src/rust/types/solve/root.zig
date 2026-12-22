@@ -200,14 +200,21 @@ pub fn Solver(comptime Q: type) type {
             return .{ .ts = table.ts, .q = q, .table = table, .cache = cache, .env = env };
         }
         pub fn closure(s: *Self, d: Def) !query.Callable {
-            // Even a global closure id can hide local inference variables.
-            s.closure_reads +%= 1;
-            return s.table.closures.get(d) orelse try s.q.callable(d);
+            // The signature of a closure in the body that this table checks can still hold variables. Any
+            // other closure's is final, and so is what depends on it.
+            if (s.table.closures.get(d)) |own| {
+                s.closure_reads +%= 1;
+                return own;
+            }
+            return s.q.callable(d);
         }
         /// What it yields and returns. What it holds while suspended is `s.q.held`'s to say.
         pub fn coroutine(s: *Self, d: Def) !query.Coroutine {
-            s.closure_reads +%= 1;
-            return s.table.coroutines.get(d) orelse try s.q.coroutine(d);
+            if (s.table.coroutines.get(d)) |own| {
+                s.closure_reads +%= 1;
+                return own;
+            }
+            return s.q.coroutine(d);
         }
         pub fn require(s: *Self, tr: Def, t: Term) anyerror!Result {
             return s.prove(try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})));
@@ -280,7 +287,7 @@ pub fn Solver(comptime Q: type) type {
             }
             // Each condition of an adapter asks for the inner iterator's item again: without this, the
             // work doubles or worse with every adapter.
-            const again: ?Term = if (global or s.trace != null) null else try s.answerKey(g);
+            const again: ?Term = if (s.trace != null) null else if (global) g else try s.answerKey(g);
             if (again) |k2| if (s.table.answer(k2)) |found| {
                 const holds = found.status != .yes or k2 == g or try eq(s.table, s.ts.get(found.goal).is_projection.term.term(), s.ts.get(g).is_projection.term.term());
                 if (holds) {
@@ -302,7 +309,7 @@ pub fn Solver(comptime Q: type) type {
                 break :blk try c.visit(g);
             } else g;
             // A placeholder belongs to a binder that ends with the trial.
-            const shared = again != null and s.table.universe == 0 and s.ts.flags(g).has_infer;
+            const shared = !global and again != null and s.table.universe == 0 and s.ts.flags(g).has_infer;
             if (shared) if (s.table.form(key)) |status| return switch (status) {
                 .yes => yes,
                 .no => no(g),
@@ -368,6 +375,8 @@ pub fn Solver(comptime Q: type) type {
                 if (indebted and result.status == .yes) try s.keepOwed(snap) else s.table.rollback(snap);
             } else s.table.commit(snap);
             if (regional and s.depth == 1) try s.oweGoal(g, !inner);
+            // What every search shares needs no copy here.
+            if (global and independent and !indebted and before == s.cycles and (result.status == .yes or result.failed == g)) return result;
             // An answer that asked nothing else is as cheap to find again.
             if (again) |k2| if (before == s.cycles and left != s.remaining) {
                 const status: @FieldType(infer.Answer, "status") = switch (result.status) {
@@ -439,8 +448,10 @@ pub fn Solver(comptime Q: type) type {
             s.table.rollback(snap);
             try s.table.owed.appendSlice(a, kept);
         }
-        /// A declared term as this table compares it.
+        /// A declared term as this table compares it. The types of an instance keep no lifetime, not even
+        /// a binder's own: `for<'a> fn(&'a u8)`.
         pub fn asCompared(s: *Self, t: Term) !Term {
+            if (s.cache.reveal != null) return fold.eraseAll(s.ts, t);
             return if (s.table.erased) fold.eraseKnown(s.ts, t) else t;
         }
         /// Matching ignored each `'static` in the header.
@@ -1329,7 +1340,7 @@ pub fn Solver(comptime Q: type) type {
             };
             const vars = try s.ts.list(all);
             if (answer != .unsure) return .{ .result = yes, .args = vars };
-            const own = if (s.table.erased) try fold.eraseStatic(s.ts, pattern) else pattern;
+            const own = if (s.cache.reveal != null) try fold.eraseAll(s.ts, pattern) else if (s.table.erased) try fold.eraseStatic(s.ts, pattern) else pattern;
             const header = try fold.subst(s.ts, own, vars);
             if (!s.ts.flags(header).has_alias) return if (try eq(s.table, header, args)) .{ .result = yes, .args = vars } else refuted;
             // In `impl<S: Tr> D<H<S>> for M<S::X>` the second argument says what S is, and `[T; 4 - 1]`
