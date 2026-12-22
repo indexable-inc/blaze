@@ -68,6 +68,19 @@ const Reader = struct {
     }
 };
 
+fn hostCfg(comptime names: type, a: A) !@FieldType(names.Options, "cfg") {
+    const Set = @FieldType(names.Options, "cfg");
+    const Value = std.meta.Elem(@FieldType(Set, "values"));
+    var flags: std.ArrayList(Str) = .empty;
+    var values: std.ArrayList(Value) = .empty;
+    for (try @import("../rust/package/cfg.zig").flags("aarch64-apple-darwin")) |flag| {
+        if (std.mem.indexOfScalar(u8, flag, '=')) |eq| {
+            try values.append(a, .{ .key = flag[0..eq], .value = std.mem.trim(u8, flag[eq + 1 ..], "\"") });
+        } else try flags.append(a, flag);
+    }
+    return .{ .flags = flags.items, .values = values.items };
+}
+
 const Result = struct {
     measured: bool = false,
     total: usize = 0,
@@ -105,6 +118,7 @@ const Result = struct {
             .name = name,
             .read = Reader.read,
             .edition = edition,
+            .cfg = try hostCfg(names, a),
         });
         r.total = crate.rows.len;
         if (m.dependencies.items.len != 0) try r.fault(keep, "missing dependency graph");
@@ -131,6 +145,16 @@ const Result = struct {
             error.OutOfMemory => return err,
             error.Cycle, error.Reported => try r.fault(keep, "incomplete impl index"),
         };
+        if (db.indexed) {
+            for (db.definitions) |d| {
+                inline for (.{ rust.items.check.orphan, rust.items.check.coherence, rust.items.check.wellFormed }) |pass| {
+                    pass(&q, d) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        error.Cycle, error.Reported => {},
+                    };
+                }
+            }
+        }
         r.ns = now() - start;
         r.bytes = crate.bytes;
         r.measured = true;
@@ -198,7 +222,7 @@ fn report(a: A, pkgs: []const Package, results: []Result, opts: Options, w: *Io.
     try w.print("items: {d}/{d} crates complete, {d}/{d} known definitions answered, {d} crates measured (Apple silicon, no features)\n", .{ complete, pkgs.len, sum.answered, sum.total, measured });
     if (measured != 0) {
         const ns: f64 = @floatFromInt(@max(1, sum.ns));
-        try w.print("queries and index: {d:.2} core-ms, {d:.2} MB/s per core\n", .{ ns / 1e6, @as(f64, @floatFromInt(sum.bytes)) * 1000 / ns });
+        try w.print("queries, index and checks: {d:.2} core-ms, {d:.2} MB/s per core\n", .{ ns / 1e6, @as(f64, @floatFromInt(sum.bytes)) * 1000 / ns });
     }
     std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
     for (clusters.values()[0..@min(opts.top, clusters.count())]) |c| try w.print("{d} crates, {d} faults: {s}\n    {s}\n", .{ c.crates, c.count, c.reason, c.first });
