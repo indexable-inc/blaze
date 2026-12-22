@@ -99,11 +99,7 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
         // A region that is still free may be any region, so erasing it is exact.
         var args = try fold.erase(c.ts, try c.table.resolve(o.args));
         // A method's arguments go on after those of its impl or trait, and only `def`'s own name the debt.
-        if (o.def != Def.none) {
-            const count = (try c.q.generics(o.def)).count();
-            const all = c.ts.items(args);
-            if (all.len > count) args = try c.ts.list(all[0..count]);
-        }
+        if (o.def != Def.none) args = try @import("../../types/query.zig").front(c.q, c.ts, o.def, args);
         if (args.isLocal()) return error.OutlivesUndecided;
         const index = switch (o.need) {
             .predicate => |i| i,

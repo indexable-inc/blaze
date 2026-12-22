@@ -61,6 +61,21 @@ pub const Generics = struct {
     }
 };
 
+/// How many arguments name `def`. An opaque type also takes the lifetimes of its function's
+/// signature that it captures, which no `Generics` lists.
+pub fn arity(q: anytype, ts: ty.Types, def: Def) !usize {
+    if (q.kind(def) == .opaque_type) return ts.items(ts.get(try q.typeOf(def)).alias.args).len;
+    return (try q.generics(def)).count();
+}
+
+/// The arguments of `def` itself. Those of a method or a hidden region can go on after them.
+pub fn front(q: anytype, ts: ty.Types, def: Def, args: ty.List) !ty.List {
+    const all = ts.items(args);
+    const count = try arity(q, ts, def);
+    if (all.len < count) return error.MissingArgument;
+    return if (all.len == count) args else ts.list(all[0..count]);
+}
+
 /// `sig` is a `ty.sig` under a binder of `regions`.
 pub const Signature = struct {
     regions: u32,

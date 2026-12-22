@@ -1133,7 +1133,7 @@ fn sources(comptime execute: bool, cases: anytype) !void {
         const refused = @TypeOf(row[0]) != []const u8;
         const case = if (refused) .{ row[1], row[2] } else row;
         errdefer std.debug.print("source: {s}\n", .{case[0]});
-        const r = try lowered(a, ts, symbols, if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;}" ++ callables }));
+        const r = try lowered(a, ts, symbols, if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"unsize\"] trait Unsize<X:?S> {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;}" ++ callables }));
         const out = r.out catch |e| {
             if (refused) continue;
             return e;

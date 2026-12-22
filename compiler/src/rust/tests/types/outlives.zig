@@ -64,5 +64,6 @@ test "rust.body outlives obligations are proved from types or handed to flow" {
         .{ .owed = 0, .source = "fn f<T>(x:&T){near(x)}" },
         .{ .owed = 1, .sound = true, .source = "fn f<T>(x:T,y:&u8){far(x,y)}" },
         .{ .owed = 1, .source = "fn f<'a>(x:&'a u8)->impl Show+'static{Mine(x)} struct Mine<'a>(&'a u8); impl<'a> Show for Mine<'a>{}" },
+        .{ .owed = 1, .source = "fn f<'a>(x:&'a u8)->Own<impl Show+'static>{Own(Mine(x))} struct Mine<'a>(&'a u8); impl<'a> Show for Mine<'a>{}" },
     });
 }

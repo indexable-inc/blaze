@@ -21,6 +21,7 @@ const infer = @import("../../types/infer.zig");
 const solve = @import("../../types/solve/root.zig");
 const evidence = @import("../../types/solve/bounds.zig");
 const outlives = @import("../../types/outlives.zig");
+const query = @import("../../types/query.zig");
 const variance = @import("variance.zig");
 const Way = variance.Way;
 const Def = ids.Def;
@@ -197,7 +198,7 @@ pub fn Constraints(comptime Q: type) type {
                 inline .closure, .coroutine, .coroutine_closure, .alias => |v| .{ v.def, s.ts.items(v.args) },
                 else => unreachable,
             };
-            const count = (try s.q.generics(def)).count();
+            const count = try query.arity(s.q, s.ts, def);
             return if (args.len == count) null else args[count..];
         }
         fn lump(s: *S, k: ty.Kind) !?Node {
@@ -638,8 +639,7 @@ pub fn Constraints(comptime Q: type) type {
                         s.guess = guess;
                         return s.edge(try s.subject(t), r);
                     };
-                    const count = (try s.q.generics(v.def)).count();
-                    const own_args = try s.ts.list(s.ts.items(v.args)[0..count]);
+                    const own_args = try query.front(s.q, s.ts, v.def, v.args);
                     for (try s.q.itemBounds(v.def)) |p| {
                         if (s.ts.tag(p) != .outlives_ty) continue;
                         const bound = s.ts.get(try fold.subst(s.ts, p, own_args)).outlives_ty;
@@ -793,8 +793,7 @@ pub fn Constraints(comptime Q: type) type {
             var preds: std.ArrayList(T) = .empty;
             switch (s.ts.get(t)) {
                 .alias => |v| {
-                    const count = (try s.q.generics(v.def)).count();
-                    const args = try s.ts.list(s.ts.items(v.args)[0..count]);
+                    const args = try query.front(s.q, s.ts, v.def, v.args);
                     for (try s.q.itemBounds(v.def)) |p| try preds.append(s.a, try fold.subst(s.ts, p, args));
                 },
                 .dynamic => |v| for (s.ts.items(try s.open(v.preds, v.regions, false))) |p|
@@ -860,20 +859,16 @@ pub fn Constraints(comptime Q: type) type {
                 for (try s.q.predicates(d), 0..) |pred, i| {
                     const goal = try fold.subst(s.ts, pred, args);
                     if (outlives.is(s.ts, pred)) if (s.paid) |paid| {
-                        const count = (try s.q.generics(d)).count();
-                        const own_args = try s.ts.list(s.ts.items(args)[0..count]);
-                        try paid.put(s.a, .{ .def = d, .need = .{ .predicate = @intCast(i) }, .args = try s.erase(own_args) }, {});
+                        try paid.put(s.a, .{ .def = d, .need = .{ .predicate = @intCast(i) }, .args = try s.erase(try query.front(s.q, s.ts, d, args)) }, {});
                     };
                     try s.prove(goal, depth);
                 }
                 if (s.q.kind(d) == .trait) {
-                    const count = (try s.q.generics(d)).count();
-                    try s.prove(try s.traitGoal(d, try s.ts.list(s.ts.items(args)[0..count])), depth);
+                    try s.prove(try s.traitGoal(d, try query.front(s.q, s.ts, d, args)), depth);
                 }
                 // The signature names the header's own lifetimes through `Self`.
                 if (s.paid) |paid| if (s.q.kind(d) == .impl and (try s.q.impl(d)).trait == null) {
-                    const count = (try s.q.generics(d)).count();
-                    try paid.put(s.a, .{ .def = d, .need = .header, .args = try s.erase(try s.ts.list(s.ts.items(args)[0..count])) }, {});
+                    try paid.put(s.a, .{ .def = d, .need = .header, .args = try s.erase(try query.front(s.q, s.ts, d, args)) }, {});
                 };
                 d = s.q.parent(d) orelse return;
                 switch (s.q.kind(d)) {
@@ -1111,8 +1106,8 @@ pub fn Constraints(comptime Q: type) type {
                 .nothing => {},
             };
             const tr = s.q.parent(alias.def) orelse return error.MissingProjectionParent;
-            const count = (try s.q.generics(tr)).count();
-            const header = try s.ts.list(items[0..count]);
+            const header = try query.front(s.q, s.ts, tr, alias.args);
+            const count = s.ts.items(header).len;
             if (s.q.langOf(tr)) |item| if (item == .fn_once) if (try s.callable(self, 0)) |sig| {
                 try s.pass(items[1].term(), sig);
                 return sig.output;
@@ -1600,8 +1595,7 @@ pub fn Constraints(comptime Q: type) type {
                     try preds.append(s.a, bound);
                 }
                 if (s.q.kind(d) == .trait) {
-                    const count = (try s.q.generics(d)).count();
-                    try preds.append(s.a, try s.traitGoal(d, try s.ts.list(s.ts.items(s.generic)[0..count])));
+                    try preds.append(s.a, try s.traitGoal(d, try query.front(s.q, s.ts, d, s.generic)));
                 }
                 // An item inside a function body does not see the function's generics.
                 if ((try s.q.generics(d)).parent == null) break;
