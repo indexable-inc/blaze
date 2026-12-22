@@ -35,7 +35,7 @@ pub const Root = struct {
     base: reuse.Base,
     written: splice.Written,
 };
-pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 3);
+pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 4);
 /// So many bodies that differ from the image cost more than a new one.
 const most = 32;
 
@@ -66,7 +66,7 @@ pub const Program = struct {
         h.update(&sources.library);
         h.update(&p.key);
         h.update(dense.one(&lower.identity()));
-        const above: u64 = if (l.dependencies) |d| (d.image orelse return null).identity() else 0;
+        const above: [2]u64 = if (l.dependencies) |d| .{ d.names.?.identity(), (d.image orelse return null).identity() } else @splat(0);
         h.update(dense.one(&above));
         h.update(dense.one(&@as(u64, lanes)));
         h.final(&place.key);
@@ -203,14 +203,10 @@ pub const Program = struct {
         try fresh.places.ensureUnusedCapacity(a, 1024);
         const list = try a.alloc(File, p.witness.files.count());
         for (list, p.witness.files.keys(), p.witness.files.values()) |*to, file, is| to.* = .{ .path = file, .is = is };
-        const dir = try place.open();
-        defer dir.close(place.io);
-        var buf: Place.Name = .{};
         const root: Root = .{ .symbols = .{ .it = front.symbols }, .global = front.global.?, .db = fresh, .files = list, .base = base, .written = try .of(a, own) };
         var strange: ?anyerror = null;
-        const below = [_][]const u8{ l.names.?.memory, if (l.dependencies) |d| d.image.?.memory else &.{} };
-        _ = try Image.save(library_image.Above{ .bodies = true }, &strange, &below, backing, place.io, dir, place.name(&buf), place.key, &root, 0);
-        try @import("image_room.zig").trim(backing, place.io, dir, place.name(&buf), place.owner);
+        const below = [_][]const u8{ l.names.?.memory, if (l.dependencies) |d| d.names.?.memory else &.{}, if (l.dependencies) |d| d.image.?.memory else &.{} };
+        _ = try place.save(Image, library_image.Above{ .bodies = true }, &strange, &below, backing, &root, 0);
     }
 };
 
