@@ -306,8 +306,7 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
     const variant = if (q.kind(d) == .constructor) q.parent(d) orelse return error.ConstructorParent else d;
     const owner = switch (q.kind(variant)) {
         .variant => q.parent(variant) orelse return error.VariantParent,
-        .struct_, .enum_ => variant,
-        .union_ => return error.UnionPatternSafety,
+        .struct_, .union_, .enum_ => variant,
         else => return error.PatternKind,
     };
     return .{ .variant = variant, .owner = owner, .fixed = fixed, .raw = raw };
@@ -371,6 +370,7 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
         },
         .struct_ => |x| {
             if (foreign and !x.rest) return error.NonExhaustiveRecordPattern;
+            if (adt.kind == .union_ and (x.rest or x.fields.len != 1)) return report(c, p, .other, t, .err);
             _ = try @import("mod.zig").indexFields(c, v.def, v.fields);
             var seen: IdMap(u32, void) = .empty;
             defer seen.deinit(c.a);
@@ -378,10 +378,10 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
                 const j = try @import("mod.zig").fieldIndex(c, v.def, v.fields, field.name) orelse return error.UnknownPatternField;
                 if ((try seen.getOrPut(c.a, j)).found_existing) return error.DuplicatePatternField;
                 const f = v.fields[j];
-                if (adt.kind == .struct_ and !try visible(q, f, c.b.owner)) return report(c, p, .private, t, .err);
+                if (adt.kind != .enum_ and !try visible(q, f, c.b.owner)) return report(c, p, .private, t, .err);
                 try visit(c, field.pat, try fieldType(c, f, args), mode, depth);
             }
-            if (!x.rest and x.fields.len != v.fields.len) return error.MissingPatternFields;
+            if (adt.kind != .union_ and !x.rest and x.fields.len != v.fields.len) return error.MissingPatternFields;
         },
         else => unreachable,
     }

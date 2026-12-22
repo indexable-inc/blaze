@@ -177,7 +177,7 @@ pub const Facts = struct {
         const slot = try f.variants.getOrPut(a, .{ .t = value, .index = index });
         if (slot.found_existing) return;
         const info = try q.adt(k.adt.def);
-        if (info.kind == .union_ or index >= info.variants.len) return error.GapVariantPattern;
+        if (index >= info.variants.len) return error.GapVariantPattern;
         const tag = try f.tags.getOrPut(a, value);
         if (!tag.found_existing) tag.value_ptr.* = .prim(info.repr.int orelse .isize);
         const row = info.variants[index];
