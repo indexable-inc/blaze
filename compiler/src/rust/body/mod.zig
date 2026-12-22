@@ -205,6 +205,11 @@ test "rust.body expanded functions use item signatures" {
             \\trait Parent {}
             \\trait Child: Parent {}
             \\fn up(p:&dyn Child)->&dyn Parent { p }
+            \\fn projected<T:Assoc<X=u8>>(a:&[u8;2])->&[T::X] { a }
+            \\#[lang="coerce_unsized"] trait Convert<T> {}
+            \\struct Holder<T:?S>(*const T);
+            \\impl Convert<Holder<[u8]>> for Holder<[u8;4]> {}
+            \\fn widen(x:Holder<[u8;4]>)->Holder<[u8]> { x }
             \\fn qualified()->Pair{ <Pair as Build<u32>>::make(7) }
             ;
         }
@@ -250,5 +255,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(16, checked);
+    try std.testing.expectEqual(18, checked);
 }
