@@ -1,6 +1,6 @@
 const std = @import("std");
-const eq = @import("cli/common.zig").eq;
-const diagnose = @import("cli/common.zig").diagnose;
+const eq = @import("fast/command.zig").eq;
+const diagnose = @import("fast/command.zig").diagnose;
 const commands = @import("project/commands.zig");
 const Bytes = []const u8;
 pub const std_options: std.Options = if (@import("builtin").os.tag == .windows) .{ .enable_segfault_handler = false } else .{};
@@ -42,7 +42,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
         const o = commands.BuildOptions.parse(args[0..end]) orelse return diagnose("usage: blaze run [DIR] [--bin NAME] [-- ARGS]", .{});
         return commands.run(io, o, args[@min(end + 1, args.len)..], stderr);
     }
-    if (eq(cmd, "mono")) return @import("ladder/code.zig").native(a, io, args, stdout, @import("store/os_fast.zig").lookupEnv(init.minimal.environ, "HOME") orelse return error.MissingHome);
+    if (eq(cmd, "mono")) return @import("ladder/code.zig").native(a, io, args, stdout, @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "HOME") orelse return error.MissingHome);
     if (eq(cmd, "know")) return @import("know/mod.zig").command(a, io, .cwd(), args, stdout);
     if (eq(cmd, "toolchain") or eq(cmd, "self")) return @import("cli/toolchain_cmd.zig").command(init, cmd, args, stdout);
     if (eq(cmd, "env")) return @import("cli/env_cmd.zig").command(init, args, stdout);

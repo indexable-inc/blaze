@@ -1,4 +1,4 @@
-const os_fast = @import("os_fast.zig");
+const os_fast = @import("../fast/os_fast.zig");
 // Compression and physical placement never enter the key.
 const std = @import("std");
 const extents = @import("extents.zig");

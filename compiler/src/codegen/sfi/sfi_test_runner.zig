@@ -5,7 +5,7 @@ const p = std.posix;
 const c = std.c;
 const sfi = @import("in_daemon_sfi.zig");
 const supported = sfi.supported;
-const now = @import("platform.zig").now;
+const now = @import("../../accel/platform.zig").now;
 
 pub const TestEntry = []const u32;
 pub const Outcome = enum { passed, failed, trapped, timeout };
@@ -19,7 +19,7 @@ pub const BatchReport = struct {
 };
 
 const Jump = [32]u64;
-const siglongjmp = @import("../store/os_fast.zig").siglongjmp;
+const siglongjmp = @import("../../fast/os_fast.zig").siglongjmp;
 extern fn blaze_batch_call(*Jump, usize, *sfi.SfiHostCtx, usize, u64, *u64) c_int;
 
 // Keep returns-twice semantics entirely outside Zig's optimizer. Save

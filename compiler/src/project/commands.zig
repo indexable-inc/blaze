@@ -22,7 +22,7 @@ const Loaded = struct { dir: S, package: project.Package, db: *session.Database,
 
 fn threads() !u32 {
     if (builtin.is_test) return 2;
-    const value = @import("../store/os_fast.zig").envVar("BLAZE_JOBS") orelse return @intCast(try std.Thread.getCpuCount());
+    const value = @import("../fast/os_fast.zig").envVar("BLAZE_JOBS") orelse return @intCast(try std.Thread.getCpuCount());
     const n = std.fmt.parseInt(u32, value, 10) catch return error.InvalidBlazeJobs;
     if (n == 0 or n > 64) return error.InvalidBlazeJobs;
     return n;
@@ -180,7 +180,7 @@ fn confined(a: A, io: Io, dir: S, file: S, args: []const S) !u8 {
 
 /// Its store keeps the machine code of functions from one build to the next.
 pub fn userHome() !S {
-    return std.mem.span(@import("../store/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
+    return std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
 }
 
 pub const Program = struct { image: arm.CompiledModule, product: mono.Product };

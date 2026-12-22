@@ -1,17 +1,17 @@
-const support = @import("support.zig");
+const support = @import("../store/store_tests/support.zig");
 const std = @import("std");
 const gpa = std.testing.allocator;
-const dep = @import("../dep_fn_cache.zig");
-const jit_image = @import("../jit_image.zig");
+const dep = @import("dep_fn_cache.zig");
+const jit_image = @import("jit_image.zig");
 const dep_config: dep.Config = .{ .dep_valid = @splat(1), .target = jit_image.target_tag, .opt_tier = 1 };
 const mono_hash: [32]u8 = @splat(0);
 
 /// Compile a chain of distinct functions, with a load from the pack's constant
 /// data at the bottom. Keep the backend's unpatched words as an independent oracle.
 fn compileChain(a: std.mem.Allocator, count: usize) ![]dep.Record {
-    const ssa = @import("../../ir/ssa/mod.zig");
-    const types = @import("../../codegen/aarch64/types.zig");
-    const backend = @import("../../codegen/aarch64/function.zig");
+    const ssa = @import("../ir/ssa/mod.zig");
+    const types = @import("aarch64/types.zig");
+    const backend = @import("aarch64/function.zig");
     var module: ssa.Module = .{};
     try module.rodata.appendSlice(a, "BZFNdata");
     const records = try a.alloc(dep.Record, count);
@@ -43,7 +43,7 @@ fn compileChain(a: std.mem.Allocator, count: usize) ![]dep.Record {
             .rodata = if (i == 0) module.rodata.items else &.{},
             .entry = .{
                 .compiled_key = dep_config.key(path, mono_hash),
-                .summary = @import("../fn_summary.zig").summarize(&module, f, words.items),
+                .summary = @import("fn_summary.zig").summarize(&module, f, words.items),
                 .frame_size = frame,
                 .words = words.items,
                 .calls = calls.items,
@@ -59,7 +59,7 @@ fn compileChain(a: std.mem.Allocator, count: usize) ![]dep.Record {
 
 test "BZFN mmap and relocate 256 compiled ARM64 bodies" {
     const t = std.testing;
-    const enc = @import("../../codegen/aarch64/enc.zig");
+    const enc = @import("aarch64/enc.zig");
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const store: dep.Store = .{ .io = t.io, .dir = tmp.dir };

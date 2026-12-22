@@ -22,9 +22,9 @@ const Clobbers = regalloc.Clobbers;
 
 // x18 belongs to the platform. Nothing may keep a value in it across a call.
 const FULL_CALLER_SAVED: u32 = ssa.convention.of(.aapcs64).clobbers.gp | 1 << 18;
-const computeArm64ClobberMask = @import("../../store/fn_summary.zig").computeArm64ClobberMask;
+const computeArm64ClobberMask = @import("../fn_summary.zig").computeArm64ClobberMask;
 
-const DepBuild = @import("../../store/dep_fn_cache.zig").Build;
+const DepBuild = @import("../dep_fn_cache.zig").Build;
 const FnCompiled = struct {
     mapped: ?[]const u32 = null,
     words: std.ArrayListUnmanaged(u32) = .empty,

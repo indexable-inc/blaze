@@ -287,3 +287,46 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         if (r.name_faults == 0 and r.resolved != r.total) return error.UnreportedPath;
     }
 }
+
+test "rust.mono code rung scores shared demands once in a package" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data =
+        \\[package]
+        \\name = "sample"
+        \\version = "0.1.0"
+        \\edition = "2024"
+        \\[lib]
+        \\path = "root.rs"
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data =
+        \\fn leaf() -> i32 { 37 }
+        \\pub fn left() -> i32 { leaf() }
+        \\pub fn right() -> i32 { leaf() }
+    });
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var out = std.Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    // The rung emits for this host only, and refuses the others by name.
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64)
+        return t.expectError(error.GapNativeTarget, @import("mod.zig").command(a, t.io, &.{ root, "--rung=code", "--jobs=1" }, &out.writer));
+    try t.expectEqual(0, try @import("mod.zig").command(a, t.io, &.{ root, "--rung=code", "--jobs=1" }, &out.writer));
+    try t.expect(std.mem.indexOf(u8, out.written(), "3 instances") != null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data =
+        \\fn broken() -> i32 { false }
+        \\fn leaf() -> i32 { 37 }
+        \\pub fn left() -> i32 { leaf() }
+        \\pub fn right() -> i32 { leaf() }
+    });
+    out = std.Io.Writer.Allocating.init(a);
+    try t.expectEqual(1, try @import("mod.zig").command(a, t.io, &.{ root, "--rung=code", "--jobs=1", "--failures" }, &out.writer));
+    try t.expect(std.mem.indexOf(u8, out.written(), "4 demands, 3 instances") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "root.rs:1: fn broken()") != null);
+    // The body rung refused it, so it is not a failure of this one.
+    try t.expect(std.mem.indexOf(u8, out.written(), "0 failed here, 1 blocked (items 0, bodies 1, flow 0)") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "blocked by bodies: ") != null);
+}

@@ -18,7 +18,7 @@ const Read = @import("names/modules.zig").Read;
 const Lane = @import("scratch.zig").Lane;
 
 pub fn pinned(a: A) !Str {
-    const home = std.mem.span(@import("../store/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
+    const home = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
     return std.fs.path.join(a, &.{ home, ".blaze", "library", "5767e5cf3bb939536b8df172852ff7f804eb02e929fe997db22cfc24338172e6", "library" });
 }
 
