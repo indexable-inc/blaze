@@ -445,11 +445,12 @@ pub fn Constraints(comptime Q: type) type {
             depth: u32 = 0,
             pub fn visit(w: *Land, t: T) anyerror!T {
                 const s = w.s;
-                if (s.landed.contains(t)) return t;
                 // A constant with a name is its value: `[u8; LEN]` and `[u8; 4]` are one type.
                 const named = s.ts.flags(t).has_unevaluated;
-                if (named and s.ts.tag(t) == .ct_unevaluated) return try @import("../../types/solve/constant.zig").value(s.q, t, s.ts) orelse t;
+                // Most terms are quiet, so they are asked first and look in one table.
                 if (!named and try s.quiet(t)) return t;
+                if (s.landed.contains(t)) return t;
+                if (named and s.ts.tag(t) == .ct_unevaluated) return try @import("../../types/solve/constant.zig").value(s.q, t, s.ts) orelse t;
                 if (w.depth == 128) return error.GapRegionDepth;
                 w.depth += 1;
                 defer w.depth -= 1;
