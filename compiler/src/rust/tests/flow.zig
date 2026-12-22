@@ -1704,6 +1704,20 @@ test "rust.flow a call of Deref or Index borrows a constant that lives forever" 
     });
 }
 
+test "rust.flow a guard sees each binding through a shared reference, and only then is the value kept from change" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(x:&mut u64,o:u8){match *x{0=>{} ref mut s if o==1=>{*s=1;} _=>{}}}", 0 },
+        .{ "fn f(x:&mut E,o:u8){match x{E::A(0)=>{} E::A(s) if *s>o as u64=>{*s=1;} _=>{}}} enum E{A(u64),B}", 0 },
+        .{ "fn f(x:&mut E){match *x{E::A(ref mut s) if {*s=2; false}=>{} _=>{}}} enum E{A(u64),B}", 594 },
+        .{ "fn f(x:&mut E){match *x{E::A(0)=>{} E::A(ref mut s) if {let q=&mut *s; false}=>{} _=>{}}} enum E{A(u64),B}", 596 },
+        .{ "fn f(x:u8){match x{mut y if {y=2; false}=>{} _=>{}}}", 594 },
+        .{ "fn f(x:u8)->u8{match x{mut y if y>2=>{y+=1; y} _=>0}} fn l(b:&str)->u8{0}", 0 },
+        .{ "fn f(x:&mut u64){match *x{0=>{} s if {*x=1; false}=>{} _=>{}}}", 506 },
+        .{ "fn f(x:&mut u64){match *x{0=>{} _ if {*x=1; false}=>{} _=>{}}}", 510 },
+        .{ "fn f(x:(u8,&str))->u8{match x{(a@1..=5,b) if l(b)>a=>a,_=>0}} fn l(b:&str)->u8{0}", 0 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },

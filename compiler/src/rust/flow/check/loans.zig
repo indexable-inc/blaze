@@ -1210,6 +1210,7 @@ fn Analysis(comptime Q: type) type {
                 .held => n.total,
                 .any => n.total + n.fake,
             } == 0) return null;
+            var tested: ?u32 = null;
             var link = s.under[@backingInt(p.local)];
             while (link != none) : (link = s.below.items[link].next) {
                 const id = s.below.items[link].to;
@@ -1221,8 +1222,12 @@ fn Analysis(comptime Q: type) type {
                     .exclusive => {},
                 }
                 const loan = &s.loans.items[id];
-                if (s.meets(loan.place, p, depth, loan.kind == .fake)) return id;
+                if (!s.meets(loan.place, p, depth, loan.kind == .fake)) continue;
+                // A loan that something holds says more.
+                if (loan.kind != .fake) return id;
+                tested = tested orelse id;
             }
+            if (tested) |id| return id;
             // Only the parts of a slice are finer than a path.
             std.debug.assert(s.parts);
             return null;

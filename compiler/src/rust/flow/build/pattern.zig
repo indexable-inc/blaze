@@ -87,7 +87,9 @@ const Subject = struct {
                 const l = s.h.pats[i].bind.local;
                 const o = s.h.pat_origins[i];
                 const sub = if (nested(s, p)) |v| if (binds(s, v)) v else null else null;
-                const now = s.binding == .all or moved == (s.binding == .take);
+                // The guard needs no copy of its own.
+                const late = value != .constant and s.t.pat_mode[i] == .move;
+                const now = s.binding == .all or late == (s.binding == .take);
                 if (now and !mode.declared) try s.declare(p, o);
                 // The parts come first, so that `x @ P(y)` copies `y` and then moves the whole. Two that
                 // cannot both have the value are met in the order of the source, and `x` stays in use.
@@ -97,11 +99,16 @@ const Subject = struct {
                 }, 0) else false;
                 if (clash and s.binding != .all) return error.GapNestedBinding;
                 if (sub != null and !clash) try self.bind(s, sub.?, mode, depth + 1);
-                if (s.binding == .look and moved) {
-                    try look(s, l, self.t, value.move, o);
+                if (s.binding == .take) if (s.looks.get(l)) |seen| {
+                    // The guard may not change what it was shown, used or not.
+                    try s.emit(.{ .fake_read = .{ .cause = .guard_binding, .place = .of(seen.local) } }, o);
+                    _ = s.looks.remove(l);
+                };
+                if (s.binding == .look and late) {
+                    try look(s, l, self.t, self.where().?, o);
                 } else if (now) {
-                    if (s.binding == .take) _ = s.looks.remove(l);
                     try s.initialize(p, value, o);
+                    if (s.binding == .look) try look(s, l, s.t.local_ty[@backingInt(l)], .of(s.map[@backingInt(l)].?), o);
                 }
                 if (clash) {
                     try self.bind(s, sub.?, mode, depth + 1);
@@ -826,10 +833,13 @@ fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *Fa
             own = try s.a.dupe(g.Local, s.active.items[mark..]);
             map = try s.a.dupe(?g.Local, s.map);
         }
-        // A failed guard leaves the value whole, so it looks at what a binding will move where it is.
+        // A failed guard leaves the value whole, so it looks at what a binding will take where it is, and at a
+        // reference to it through another, which allows no change.
         s.binding = .look;
         try subject.bind(s, p, mode, 0);
         s.binding = .all;
+        // After the bindings: one that borrows for a change changes nothing yet.
+        try fakes.take(s, go);
         const success = try s.block();
         const failure = try s.block();
         const before = s.active.items.len;
@@ -868,7 +878,6 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     for (s.h.list(m.arms)) |arm| {
         if (arm.guard == .none) continue;
         for (s.h.list(m.arms)) |every| try subject.watch(s, every.pat, &fakes, 0);
-        try fakes.take(s, o);
         break;
     }
     const join = try s.block();
