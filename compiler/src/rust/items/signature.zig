@@ -66,7 +66,6 @@ fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbo
     var buf: [16]ty.Arg = undefined;
     const args = if (count < buf.len) buf[0 .. count + 1] else try q.a.alloc(ty.Arg, count + 1);
     var has_self = false;
-    var receiver_region: ?ty.Region = null;
     c.input = true;
     for (params[0..count], 0..) |param, i| {
         const input = switch (tr.get(param)) {
@@ -76,11 +75,8 @@ fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbo
                 const base = try lower.lower(q, d, c, p.ty);
                 if (p.by_ref == .yes) {
                     const region = try lower.lifetime(q, d, c, p.lifetime);
-                    receiver_region = region;
                     break :blk try q.types.make(.{ .ref = .{ .ty = base, .region = region, .mutability = if (p.mutability == .mut) .mut else .not } });
                 }
-                const kind = q.types.get(base);
-                if (kind == .ref and kind.ref.ty == try lower.selfType(q, d)) receiver_region = kind.ref.region;
                 break :blk base;
             },
             .param => |p| blk: {
@@ -92,7 +88,7 @@ fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbo
         args[i] = .of(.ty, input);
     }
     c.input = false;
-    if (ret != .none) c.output = receiver_region orelse try outputRegion(q, d, args[0..count]);
+    if (ret != .none) c.output = try elidedOutput(q, d, has_self, args[0..count]);
     const result_ty = if (ret != .none) try lower.lower(q, d, c, ret) else ty.Term.unit;
     args[count] = .of(.ty, if (flags.is_async) try asyncOutput(q, d, c) else result_ty);
     return .{
@@ -251,6 +247,19 @@ pub fn coroutine(q: anytype, d: Def) Error!query.Coroutine {
     return q.fail(d, "coroutine state requires body inference");
 }
 
+pub fn elidedOutput(q: anytype, d: Def, has_self: bool, inputs: []const ty.Arg) Error!?ty.Region {
+    if (has_self) {
+        const receiver = q.types.get(inputs[0].term());
+        if (receiver == .ref and receiver.ref.ty == try lower.selfType(q, d)) return receiver.ref.region;
+        // A by-value self parameter spells no lifetimes, even if expanding
+        // Self would expose regions from the enclosing impl.
+        const tr = &q.source(d).tree;
+        const first = tr.list(q.node(d).item_fn.params)[0];
+        if (tr.tag(tr.as(.param_self, first).ty) == .ty_self_implicit) return outputRegion(q, d, inputs[1..]);
+    }
+    return outputRegion(q, d, inputs);
+}
+
 pub fn declared(q: anytype, d: Def) Error!ty.Ty {
     const f = q.node(d).item_fn;
     if (f.ret == .none) return .unit;
@@ -258,11 +267,7 @@ pub fn declared(q: anytype, d: Def) Error!ty.Ty {
     const terms = q.types.items(q.types.get(sig.sig).sig.tys);
     const inputs = terms[0 .. terms.len - 1];
     var c = Context{ .regions = sig.regions };
-    if (sig.has_self) {
-        const receiver = q.types.get(inputs[0].term());
-        if (receiver == .ref and receiver.ref.ty == try lower.selfType(q, d)) c.output = receiver.ref.region;
-    }
-    if (c.output == null) c.output = try outputRegion(q, d, inputs);
+    c.output = try elidedOutput(q, d, sig.has_self, inputs);
     return lower.lower(q, d, &c, f.ret);
 }
 

@@ -17,6 +17,19 @@ pub const Record = struct {
     c: bool,
     enumeration: ?enums.Enum = null,
 
+    pub fn compact(rec: Record) bool {
+        return rec.enumeration == null and rec.fields.len == 2 and (rec.info.size == 2 or rec.info.size == 4 or rec.info.size == 8);
+    }
+    pub fn combine(rec: Record, c: *C, pair_value: Pair) !V {
+        const shift = try c.b.constU64(rec.info.offsets[1] * 8);
+        return c.b.bitOr(pair_value.lo, try c.b.shl(pair_value.hi, shift));
+    }
+    pub fn split(rec: Record, c: *C, id: u32, v: V) !void {
+        for (rec.fields, rec.info.offsets, 0..) |field, off, i| {
+            const int = try lower.Integer.of(c.ts, field);
+            try c.write(id + @as(u32, @intCast(i)), try int.narrow(c.b, try c.b.lsr(v, try c.b.constU64(off * 8))));
+        }
+    }
     pub fn query(cache: anytype, t: ty.Ty) !Record {
         if (cache.types.tag(t) != .adt) return error.ExpectedRecord;
         const a = cache.types.get(t).adt;
@@ -37,6 +50,14 @@ pub fn pair(ts: ty.Types, table: ?*const Table, t: ty.Ty, c: bool) !Record {
     const record = (table orelse return error.GapRecordLayout).get(t) orelse return error.GapRecordLayout;
     if (c and !record.c) return error.GapCRepresentation;
     const info = record.info;
+    if (record.compact()) {
+        if (info.offsets.len != 2 or info.offsets[0] != 0 or info.metadata != .none) return error.GapRecordLayout;
+        for (record.fields, info.offsets) |field, offset| {
+            const size = @max(1, (try lower.Integer.of(ts, field)).bits / 8);
+            if (size > 4 or offset + size > info.size or offset % size != 0 or info.alignment < size) return error.GapRecordField;
+        }
+        return record;
+    }
     if (info.metadata != .none or info.size != 16 or info.alignment != 8 or record.fields.len != 2 or info.offsets.len != 2 or info.offsets[0] != 0 or info.offsets[1] != 8) return error.GapRecordLayout;
     for (record.fields) |field| {
         if (@import("places.zig").pointer(ts, field)) {
@@ -146,10 +167,11 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, target_address: usi
         const path: g.Range = .{ .start = @intCast(k), .len = 1 };
         stmts[3 + k].assign.value.use.copy.path = path;
         if (field != word) {
+            const conversion: g.CastKind = if ((try lookup(&table, rec)).compact()) .int_to_int else .transmute;
             const input = stmts[k].assign.value.use;
             const output = stmts[3 + k].assign.value.use;
-            stmts[k].assign.value = .{ .cast = .{ .value = input, .ty = field, .kind = .transmute } };
-            stmts[3 + k].assign.value = .{ .cast = .{ .value = output, .ty = word, .kind = .transmute } };
+            stmts[k].assign.value = .{ .cast = .{ .value = input, .ty = field, .kind = conversion } };
+            stmts[3 + k].assign.value = .{ .cast = .{ .value = output, .ty = word, .kind = conversion } };
         }
     }
     body.projections = &.{ .{ .field = .{ .index = 0, .ty = fields[0] } }, .{ .field = .{ .index = 1, .ty = fields[1] } } };
@@ -177,7 +199,9 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, target_address: usi
         errdefer std.debug.print("struct {s} {d} {x} {x}\n", .{ @tagName(abi), n, x, y });
         var total: u64 = 1;
         for (0..n) |_| total = total *% 31 +% x;
-        try std.testing.expectEqual((x +% total) -% (y *% 3 +% y), run(target_address, x, y));
+        const left = if (floats.kind(fields[0]) != null) std.math.maxInt(u64) else (try lower.Integer.of(ts, fields[0])).mask();
+        const right = if (floats.kind(fields[1]) != null) std.math.maxInt(u64) else (try lower.Integer.of(ts, fields[1])).mask();
+        try std.testing.expectEqual(((x +% total) & left) -% ((y *% 3 +% y) & right), run(target_address, x, y));
     }
 }
 
@@ -308,4 +332,47 @@ pub fn assignLarge(c: *C, dest: Slot, r: g.Rvalue) !void {
 }
 test {
     _ = @import("large_oracle.zig");
+}
+
+test "rust.code C small integer records enter through registers and stack" {
+    const native = @import("native_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const Small = extern struct { a: u8, b: u32 };
+    var table: Table = .{};
+    const small = try sample(a, ts, &table, .{ .prim(.u8), .prim(.u32) });
+    var body = try native.parse(a, "9 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64; 0 copy 1; ret");
+    const locals = try a.dupe(g.LocalInfo, body.locals);
+    body.locals = locals;
+    locals[0].ty = small;
+    locals[1].ty = small;
+    locals[9].ty = small;
+    body.projections = &.{ .{ .field = .{ .index = 0, .ty = .prim(.u8) } }, .{ .field = .{ .index = 1, .ty = .prim(.u32) } } };
+    body.operands = &.{ .{ .copy = .{ .local = @fromBackingInt(9), .path = .{ .len = 1 } } }, .{ .copy = .{ .local = @fromBackingInt(1), .path = .{ .start = 1, .len = 1 } } } };
+    const st = try a.dupe(g.Statement, body.statements);
+    body.statements = st;
+    st[0].assign.value = .{ .aggregate = .{ .kind = .{ .adt = .{ .def = ts.get(small).adt.def, .variant = 0, .args = .no_args } }, .fields = .{ .len = 2 } } };
+    const host = @import("builtin").cpu.arch;
+    inline for (if (host == .aarch64) [_]lower.calls.Target{ .apple_arm64, .aapcs64 } else [_]lower.calls.Target{ .sysv, .win64 }) |target| {
+        var module: ssa.Module = .{};
+        const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .export_c = true, .target = target }));
+        var code = try native.publishAbi(a, &module, target);
+        defer code.deinit();
+        const cc: std.lang.CallingConvention = if (target == .win64) .{ .x86_64_win = .{} } else .c;
+        const run = try code.getFn(*const fn (Small, u64, u64, u64, u64, u64, u64, u64, Small) callconv(cc) Small, id);
+        var random = std.Random.DefaultPrng.init(100);
+        const rng = random.random();
+        for (0..2048) |_| {
+            const x = Small{ .a = rng.int(u8), .b = rng.int(u32) };
+            const y = Small{ .a = rng.int(u8), .b = rng.int(u32) };
+            const actual = run(x, 0, 1, 2, 3, 4, 5, 6, y);
+            try std.testing.expectEqual(y.a, actual.a);
+            try std.testing.expectEqual(x.b, actual.b);
+        }
+    }
 }

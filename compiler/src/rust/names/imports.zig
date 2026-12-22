@@ -93,6 +93,7 @@ pub const Table = struct {
     underscore: Symbol,
     prelude: ?Def = null,
     macro_prelude: ?Def = null,
+    macro_imports: Map(Symbol, Def) = .empty,
     dependencies: Map(ids.Crate, *const Table) = .empty,
     faults: List(defs.Fault) = .empty,
     modules: Map(Def, Module) = .empty,
@@ -334,6 +335,9 @@ pub const Table = struct {
             if (result == null and lexical and i == 0 and !old and ns == .types) {
                 key.scope = .none;
                 result = try t.read(key, q.use);
+            }
+            if (result == null and lexical and i == 0 and ns == .macros and q.use == null) {
+                if (t.macro_imports.get(key.name)) |d| result = .{ .def = d, .vis = .{ .restricted = t.root } };
             }
             if (result == null and lexical and i == 0 and t.prelude != null and q.use == null) {
                 key.scope = t.prelude.?;

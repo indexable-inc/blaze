@@ -13,6 +13,16 @@ pub const Database = @import("items/mod.zig").Database(Crate);
 const Global = @import("types/ty.zig").Global;
 const Read = @import("names/modules.zig").Read;
 
+pub fn pinned(a: A) !Str {
+    const home = std.mem.span(@import("../store/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
+    return std.fs.path.join(a, &.{ home, ".blaze", "library", "5767e5cf3bb939536b8df172852ff7f804eb02e929fe997db22cfc24338172e6", "library" });
+}
+
+pub fn libraryUnit(units: []const graph.Unit, root: []const u8) !usize {
+    for (units, 0..) |u, i| if (std.mem.eql(u8, u.package.dir, root) and (u.target.kind == .lib or u.target.kind == .proc_macro) and !u.harness) return i;
+    return error.MissingLibraryTarget;
+}
+
 pub const Session = struct {
     a: A,
     symbols: *names.Symbols,
@@ -64,6 +74,27 @@ pub const Session = struct {
         return graph.plan(a, &cache, aggregate, .{});
     }
 
+    pub fn sysroot(a: A, io: std.Io, base: Str, read: Read) !Plan {
+        const aggregate = try std.fs.path.join(a, &.{ base, "sysroot" });
+        const units = try a.dupe(Unit, try Session.vendored(a, io, base, aggregate, read));
+        // The pinned sysroot forwards this target value unconditionally. Keep
+        // build outputs incomplete, even when we can supply this one input.
+        for (units) |*unit| {
+            const script = units[unit.build_script orelse continue];
+            const source = try read(a, script.root);
+            if (!std.mem.containsAtLeast(u8, source, 1,
+                \\"cargo:rustc-env=STD_ENV_ARCH={}", env::var("CARGO_CFG_TARGET_ARCH").unwrap());
+            )) continue;
+            for (script.run_env) |var_| {
+                if (!std.mem.eql(u8, var_.name, "CARGO_CFG_TARGET_ARCH")) continue;
+                const Env = std.meta.Child(@TypeOf(unit.env));
+                unit.env = try std.mem.concat(a, Env, &.{ unit.env, &.{.{ .name = "STD_ENV_ARCH", .value = var_.value }} });
+                break;
+            }
+        }
+        return Plan.init(a, units, try libraryUnit(units, aggregate));
+    }
+
     pub fn queries(s: *Session, lanes: u32) !Database {
         const counts = try s.a.alloc(usize, s.crates.items.len);
         for (s.crates.items, counts) |c, *count| {
@@ -82,6 +113,8 @@ pub const Session = struct {
         needed: []bool,
         built: []?*const Crate,
         cursor: usize = 0,
+        scripts: []const ?@import("host/mod.zig").Output = &.{},
+        expansions: []const []const names.Proc = &.{},
 
         pub fn init(a: A, units: []const Unit, root: usize) !Plan {
             if (root >= units.len) return error.InvalidBuildOrder;
@@ -105,7 +138,13 @@ pub const Session = struct {
         pub fn next(p: *Plan, s: *Session, read: Read) !?*const Crate {
             while (p.cursor < p.units.len and !p.needed[p.cursor]) p.cursor += 1;
             if (p.cursor == p.units.len) return null;
-            const u = p.units[p.cursor];
+            var u = p.units[p.cursor];
+            if (u.build_script) |index| {
+                if (index >= p.cursor or p.units[index].target.kind != .build) return error.InvalidBuildOrder;
+                if (index >= p.scripts.len) return error.MissingBuildScriptOutput;
+                const output = p.scripts[index] orelse return error.MissingBuildScriptOutput;
+                u = try output.apply(s.a, u);
+            }
             const a = s.a;
             var deps: std.ArrayList(names.Dependency) = .empty;
             for (u.dependencies) |dep| {
@@ -130,8 +169,12 @@ pub const Session = struct {
                 .cfg = .{ .flags = flags.items, .values = values.items, .features = u.features },
                 .deps = deps.items,
                 .env = env,
+                .outputs = if (p.cursor < p.expansions.len) p.expansions[p.cursor] else &.{},
                 .name = u.crate_name,
             });
+            if (c.table.prelude) |prelude| if (prelude.owner() == c.options.id) {
+                s.libraries = try std.mem.concat(a, *const Crate, &.{ s.libraries, &.{c} });
+            };
             p.built[p.cursor] = c;
             p.cursor += 1;
             return c;
@@ -175,7 +218,8 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     try q.buildIndex();
     const candidates = q.inherentImpls(.{ .arbitrary_int = .{ .signed = false, .bits = 24 } });
     try t.expectEqual(1, candidates.len);
-    try t.expectError(error.Reported, q.impl(candidates[0]));
+    const integer = q.types.get((try q.impl(candidates[0])).self).arbitrary_int.value;
+    try t.expect(!integer.signed and integer.bits == 24);
     try t.expectEqual(0, q.inherentImpls(.{ .arbitrary_int = .{ .signed = true, .bits = 24 } }).len);
     try t.expectError(error.Reported, q.answer(dep.children(dep.table.root)[1]));
     try q.answer(root.children(root.table.root)[0]);

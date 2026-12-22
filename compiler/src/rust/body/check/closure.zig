@@ -203,7 +203,20 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
 const eq = @import("../../types/relate.zig").eq;
 const Bound = struct { self: T, input: T, output: ?T, kind: ty.ClosureKind };
 
-pub fn bound(c: anytype, pred: T) ?Bound {
+// A call can instantiate a quantified environment predicate. Proving a
+// quantified obligation still requires the solver's rigid placeholders.
+pub fn useBound(c: anytype, pred: T) !?Bound {
+    if (bound(c, pred)) |b| return b;
+    const n = switch (c.ts.get(pred)) {
+        inline .is_trait, .is_projection => |p| p.regions,
+        else => return null,
+    };
+    if (n == 0) return null;
+    const inst = try @import("../../types/solve/root.zig").instantiate(c, pred, false);
+    return bound(c, try @import("../../types/fold.zig").eraseFree(c.ts, inst));
+}
+
+fn bound(c: anytype, pred: T) ?Bound {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "lang")) return null;
     var output: ?T = null;
     var kind: ty.ClosureKind = .fn_once;
@@ -241,7 +254,7 @@ pub fn prove(c: anytype, pred: T) anyerror!?bool {
 fn expectations(c: anytype, self: T) ![]const ty.Arg {
     var found: ?Bound = null;
     for (c.pending.items) |goal| {
-        const b = bound(c, goal.pred) orelse continue;
+        const b = try useBound(c, goal.pred) orelse continue;
         if (self != b.self or c.ts.tag(b.input) != .tuple) continue;
         found = b;
         if (b.output != null) break;
@@ -304,7 +317,7 @@ pub fn copied(c: anytype, raw: T) anyerror!bool {
 
 const Mode = enum(u8) { shared, unique, mutable, value };
 const Prefix = struct { local: h.Local, parent: ?usize, field: ?u32 };
-const Place = struct { key: Prefix, ty: T, direct: bool = false, mode: Mode = .shared };
+const Place = struct { key: Prefix, ty: T, direct: bool = false, mode: Mode = .shared, shared_deref: ?usize = null };
 
 const Places = struct {
     index: std.AutoHashMapUnmanaged(Prefix, usize) = .empty,
@@ -410,6 +423,20 @@ const Places = struct {
     }
 
     fn emit(p: *Places, c: anytype, outer: ?*Scope) ![]const t.Capture {
+        // Capturing beyond a shared dereference can tie the environment to
+        // the shorter lifetime of a field borrow. Keep the rightmost such
+        // dereference and merge siblings before propagating capture modes.
+        for (p.nodes.items, 0..) |*node, i| {
+            const parent = p.nodes.items[node.key.parent orelse continue];
+            const base = c.ts.get(c.table.shallow(parent.ty));
+            node.shared_deref = if (node.key.field == null and base == .ref and base.ref.mutability == .not) i else parent.shared_deref;
+            if (node.direct and node.mode == .shared) if (node.shared_deref) |target| {
+                if (target != i) {
+                    p.nodes.items[target].direct = true;
+                    node.direct = false;
+                }
+            };
+        }
         // Parents precede children. Strengthen overlapping captures bottom-up,
         // then suppress every descendant of a directly captured prefix.
         var n = p.nodes.items.len;

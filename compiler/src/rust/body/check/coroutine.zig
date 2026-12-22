@@ -33,7 +33,6 @@ pub fn function(c: anytype, opaque_def: Def, output: T) anyerror!void {
     if (inputs.len != c.b.params.len + 1) return error.BodySignatureArity;
     const captures = try c.a.alloc(typed.Capture, c.b.params.len);
     // Function arguments enter the future by value, even when unused.
-    // A destructuring parameter needs its own pre-destructuring HIR local.
     for (captures, c.b.params, inputs[0..captures.len]) |*cap, pat, input| {
         const p = c.b.pats[@backingInt(pat)];
         if (p != .bind or p.bind.mode.by_ref or p.bind.sub != .none) return error.AsyncParameterPattern;
@@ -190,13 +189,13 @@ test "rust.body async return and generator suspension have separate outputs" {
     const source = try fixture.parse(a, symbols,
         \\#[lang="sized"] trait S {}
         \\#[lang="future_trait"] trait F { #[lang="future_output"] type O; }
-        \\async fn f() -> bool { true }
+        \\async fn f((_,_):(u8,u8), _:bool) -> bool { true }
     );
     var db = try items.Database(fixture.Crate).init(a, symbols, ts.global, &.{&source}, &.{source.count()}, 1);
     var q = db.worker(a, 0);
     const owner = source.named("f");
     const sig = try q.signature(owner);
-    const result = ts.items(ts.get(sig.sig).sig.tys)[0].term();
+    const result = ts.items(ts.get(sig.sig).sig.tys)[2].term();
     const body = try @import("../lower/mod.zig").lower(a, &source, owner, symbols);
     var c: @import("mod.zig").Context(@TypeOf(&q)) = undefined;
     c.a = a;
@@ -211,6 +210,11 @@ test "rust.body async return and generator suspension have separate outputs" {
     const output = try @import("opaque.zig").output(&c, result, sig.is_async);
     try t.expectEqual(T.bool, output);
     try t.expectEqual(T.bool, (try c.lambda.get(owner)).return_ty);
+    const captures = (try c.lambda.get(owner)).captures;
+    try t.expectEqual(2, captures.len);
+    try t.expect(ts.get(captures[0].ty) == .tuple);
+    try t.expectEqual(T.bool, captures[1].ty);
+    try t.expectEqual(2, body.exprs[@backingInt(body.value)].block.stmts.len);
     const future = c.hidden.items[0].ty;
     try t.expectEqual(owner, ts.get(future).coroutine.def);
     const target = try c.fresh(.general);

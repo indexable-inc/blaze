@@ -194,6 +194,20 @@ pub const Slot = struct {
         for (1..s.derefs) |_| ptr = try c.b.load64(ptr, 0);
         return ptr;
     }
+    pub fn readPair(s: Slot, c: *C) !@import("wide.zig").Pair {
+        if (s.derefs == 0 and s.index == null and s.offset == null) return .{ .lo = try c.read(s.id), .hi = try c.read(s.id + 1) };
+        const base = try s.address(c);
+        return .{ .lo = try c.b.load64(base, 0), .hi = try c.b.load64(base, 8) };
+    }
+    pub fn writePair(s: Slot, c: *C, pair: @import("wide.zig").Pair) !void {
+        if (s.derefs == 0 and s.index == null and s.offset == null) {
+            try c.write(s.id, pair.lo);
+            return c.write(s.id + 1, pair.hi);
+        }
+        const base = try s.address(c);
+        try c.b.store64(base, pair.lo, 0);
+        return c.b.store64(base, pair.hi, 8);
+    }
     pub fn get(s: Slot, c: *C) !V {
         if (s.record_float) return floats.bits(c.b, try c.read(s.id), .f64);
         if (s.derefs == 0 and s.index == null and s.offset == null) return c.read(s.id);
@@ -251,10 +265,14 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
     const id = @backingInt(p.local) * lower.stride;
     if (homes[id].base != ssa.NONE) return;
     const t = c.body.locals[@backingInt(p.local)].ty;
-    if (c.ts.tag(t) == .adt) {
+    if (lower.wide(t) or slices.fat(c.ts, t)) {
+        const base = try c.b.stackAlloc(16, if (lower.wide(t)) 16 else 8);
+        homes[id] = .{ .base = base, .size = 8 };
+        homes[id + 1] = .{ .base = base, .size = 8, .offset = 8 };
+    } else if (c.ts.tag(t) == .adt) {
         const rec = try records_api.pair(c.ts, c.records, t, false);
-        const base = try c.b.stackAlloc(16, 8);
-        for (rec.fields, 0..) |_, i| homes[id + i] = .{ .base = base, .size = 8, .offset = @intCast(i * 8) };
+        const base = try c.b.stackAlloc(@intCast(rec.info.size), rec.info.alignment);
+        for (rec.fields, rec.info.offsets, 0..) |field, off, i| homes[id + i] = .{ .base = base, .size = if (rec.compact()) try width(c.ts, field) else 8, .offset = @intCast(off) };
     } else if (c.ts.tag(t) == .tuple) {
         const fields = c.ts.items(c.ts.get(t).tuple.elems);
         if (fields.len != 2) return error.GapTupleHome;
@@ -297,7 +315,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
                 break :blk try c.b.fnPtr(instance.id);
             }
             if (x.kind != .ptr_to_ptr and x.kind != .fn_ptr_to_ptr and x.kind != .unsafe_fn) return error.GapPointerCast;
-            if (x.kind == .ptr_to_ptr and slices.fat(c.ts, src)) break :blk try c.read((try slices.source(c, x.value)).id);
+            if (x.kind == .ptr_to_ptr and slices.fat(c.ts, src)) break :blk (try (try slices.source(c, x.value)).readPair(c)).lo;
             try thinWith(c.ts, src, c.records);
             break :blk try c.operand(x.value);
         },
@@ -329,6 +347,30 @@ test "rust.code stores through mutable borrows update the original scalar" {
         body.projections = &.{.deref};
         try native.runCases(ts, &body, false);
         statements[2].assign.value.use.copy = statements[1].assign.place;
+        try native.runCases(ts, &body, false);
+    }
+}
+
+test "rust.code addressable wide limbs alias through load and store" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    for ([_][]const u8{ "i128", "u128" }) |wide_name| {
+        const text = try std.fmt.allocPrint(a, "2 u64 u64 u64 {s} {s} u64; 3 cast 1; 4 cast 2; 5 copy 3; 5 mul 5 4; 3 shr 3 2; 0 cast 3; ret", .{ wide_name, wide_name });
+        var body = try native.parse(a, text);
+        const locals = try a.dupe(g.LocalInfo, body.locals);
+        body.locals = locals;
+        locals[5].ty = try ts.make(.{ .ptr = .{ .mutability = .mut, .ty = locals[3].ty } });
+        const st = try a.dupe(g.Statement, body.statements);
+        body.statements = st;
+        st[2].assign.value = .{ .raw_ref = .{ .mutability = .mut, .place = .of(@fromBackingInt(3)) } };
+        body.projections = &.{.deref};
+        st[3].assign.place.path.len = 1;
+        st[3].assign.value.binary.lhs.copy.path.len = 1;
         try native.runCases(ts, &body, false);
     }
 }

@@ -42,9 +42,9 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
             }
             return opaqueType(q, owner, &c, d);
         },
-        .static, .const_ => c.output = .re_static,
+        .static, .const_, .assoc_const => c.output = .re_static,
         .impl => c.impl_region = 0,
-        .field, .assoc_const, .param_const, .type_alias, .assoc_type => {},
+        .field, .param_const, .type_alias, .assoc_type => {},
         else => return q.fail(d, "definition has no declared type"),
     }
     const n = switch (q.node(d)) {
@@ -160,19 +160,87 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_macro => return q.macroType(d, n, c),
         .ty_typeof => return q.fail(d, "E0516"),
         .ty_unsafe_binder => return q.fail(d, "unsafe type binder"),
-        .ty_pattern => return q.fail(d, "pattern type"),
+        .ty_pattern => |x| {
+            const base = try lower(q, d, c, x.ty);
+            if (x.non_null.unwrap() != null) {
+                if (q.types.tag(base) != .ptr) return q.fail(d, "non-null pattern requires pointer");
+                return q.types.make(.{ .pattern = .{ .ty = base, .kind = .non_null } });
+            }
+            return pattern(q, d, c, x.pat, base);
+        },
         else => return q.fail(d, "expected type syntax"),
     }
+}
+
+fn pattern(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Ty {
+    const tr = &q.source(d).tree;
+    switch (tr.get(n)) {
+        .pat_paren => |p| return pattern(q, d, c, p.pat, base),
+        .pat_or => |p| {
+            const alts = tr.list(p.alts);
+            if (alts.len == 1) return pattern(q, d, c, alts[0], base);
+            var buf: [8]ty.Arg = undefined;
+            const args = if (alts.len <= buf.len) buf[0..alts.len] else try q.a.alloc(ty.Arg, alts.len);
+            for (alts, args) |alt, *arg| arg.* = .of(.ty, try pattern(q, d, c, alt, base));
+            return q.types.make(.{ .pattern = .{ .ty = base, .kind = .alternatives, .alternatives = try q.types.list(args) } });
+        },
+        .pat_range => |p| {
+            const k = q.types.get(base);
+            if (k != .prim) return q.fail(d, "non-primitive range pattern type");
+            switch (k.prim) {
+                .char, .i8, .i16, .i32, .i64, .i128, .isize, .u8, .u16, .u32, .u64, .u128, .usize => {},
+                .never, .str, .bool, .f16, .f32, .f64, .f128 => return q.fail(d, "range pattern base type"),
+            }
+            return q.types.make(.{ .pattern = .{
+                .ty = base,
+                .kind = if (p.kind == .closed) .closed else .half_open,
+                .start = try endpoint(q, d, c, p.start, base),
+                .end = try endpoint(q, d, c, p.end, base),
+            } });
+        },
+        else => return q.fail(d, "unsupported type pattern"),
+    }
+}
+
+fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Const {
+    if (n == .none) return .no_args;
+    const src = q.source(d);
+    const tr = &src.tree;
+    if (tr.tag(n) == .pat_lit) return constant(q, d, c, tr.as(.pat_lit, n).value, base);
+    if (tr.tag(n) != .pat_path) return q.fail(d, "range pattern endpoint");
+    const path = tr.as(.pat_path, n).path;
+    const p = q.path(d, path) orelse return q.fail(d, "unresolved range pattern endpoint");
+    if (p.unresolved == 0 and p.res == .def and q.kind(p.res.def) == .const_) {
+        if (try q.typeOf(p.res.def) != base) return q.fail(d, "E0308");
+        return constant(q, d, c, path, base);
+    }
+    if (p.unresolved != 1 or p.res != .prim or !q.db.indexed) return q.fail(d, "associated range pattern endpoint");
+    const segments = tr.list(tr.as(.path, path).segments);
+    for (segments) |seg| if (tr.as(.segment, seg).args != .none) return q.fail(d, "generic range pattern endpoint");
+    const name = src.tokens.text[@backingInt(tr.token(segments[segments.len - 1]))];
+    var found: ?Def = null;
+    for (q.inherentImpls(.{ .prim = p.res.prim })) |owner| {
+        if (try q.typeOf(owner) != ty.Term.prim(p.res.prim)) continue;
+        for (q.children(owner)) |item| {
+            if (q.kind(item) != .assoc_const or q.name(item) != name) continue;
+            if (found != null) return q.fail(d, "E0034");
+            found = item;
+        }
+    }
+    const target = found orelse return q.fail(d, "unresolved associated range pattern endpoint");
+    if ((try q.generics(target)).count() != 0) return q.fail(d, "generic associated range pattern endpoint");
+    if (try q.typeOf(target) != base) return q.fail(d, "E0308");
+    return q.types.make(.{ .ct_unevaluated = .{ .def = target, .args = .no_args } });
 }
 
 pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Error!ty.Const {
     const src = q.source(d);
     const tr = &src.tree;
-    const value = if (tr.tag(n) == .arg_const) tr.as(.arg_const, n).value else n;
-    try q.expectConst(d, value, expected);
-    if (n != value) try q.expectConst(d, n, expected);
+    const outer = if (tr.tag(n) == .arg_const) tr.as(.arg_const, n).value else n;
+    try q.expectConst(d, outer, expected);
+    if (n != outer) try q.expectConst(d, n, expected);
+    const value = unparen(tr, outer);
     switch (tr.get(value)) {
-        .expr_paren => |x| return constant(q, d, c, x.value, expected),
         .lit => return literal(q, d, value, expected, false),
         .expr_unary => |x| if (x.op == .neg and tr.tag(x.value) == .lit) return literal(q, d, x.value, expected, true),
         .ty_path, .expr_path, .path => {
@@ -200,7 +268,7 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
         },
         else => {},
     }
-    const target = q.find(d, value) orelse q.find(d, n) orelse return q.fail(d, "unindexed constant expression");
+    const target = q.find(d, outer) orelse q.find(d, n) orelse return q.fail(d, "unindexed constant expression");
     if (q.kind(target) != .anon_const) return q.fail(d, "constant expression definition");
     return q.types.make(.{ .ct_unevaluated = .{ .def = target, .args = try q.identity(d) } });
 }
@@ -417,34 +485,52 @@ pub fn inlineConstant(q: anytype, d: Def) Error!ty.Ty {
             .eq, .ne, .lt, .le, .gt, .ge, .and_, .or_ => return .bool,
             .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr => {},
         },
-        .expr_call => |call| if (try arrayConstructor(q, d, tr, call)) |result| return result,
         else => {},
     }
+    if (try @import("inline_const.zig").infer(q, d, tail)) |result| return result;
     return q.fail(d, "inline constant requires body inference");
 }
 
-// A tuple constructor taking [T; N] fixes its sole const argument from
-// the arity of the literal. The body still checks the element expressions.
-fn arrayConstructor(q: anytype, d: Def, tr: *const tree.Tree, call: @FieldType(tree.Node, "expr_call")) Error!?ty.Ty {
-    if (call.args.len != 1 or tr.tag(call.callee) != .expr_path) return null;
-    const path = tr.as(.expr_path, call.callee).path;
-    const p = q.path(d, path) orelse return null;
-    if (p.unresolved != 0 or p.res != .def or q.kind(p.res.def) != .constructor) return null;
-    for (tr.list(tr.as(.path, path).segments)) |seg| if (tr.as(.segment, seg).args != .none) return null;
-    const arg = unparen(tr, tr.list(call.args)[0]);
-    if (arg == .none or tr.tag(arg) != .expr_array) return null;
-    const elems = tr.as(.expr_array, arg).elems;
-    for (tr.list(elems)) |e| if (tr.tag(e) == .expr_attrs) return null;
-    const owner = q.parent(p.res.def) orelse return null;
-    if (q.kind(owner) != .struct_) return null;
-    const g = try q.generics(owner);
-    if (g.count() != 1 or g.at(0).sort != .const_ or try q.typeOf(g.at(0).def) != ty.Term.usize) return null;
-    const args = q.types.items(q.types.get((try q.signature(p.res.def)).sig).sig.tys);
-    if (args.len != 2) return null;
-    const array = q.types.get(args[0].term());
-    if (array != .array) return null;
-    const n = q.types.get(array.array.len);
-    if (n != .ct_param or n.ct_param.index != 0) return null;
-    const len = try q.types.make(.{ .ct_int = .{ .ty = .usize, .w0 = elems.len, .w1 = 0, .w2 = 0, .w3 = 0 } });
-    return try q.types.make(.{ .adt = .{ .def = owner, .args = try q.types.list(&.{.of(.const_, len)}) } });
+test "rust.items range pattern endpoints and alternatives" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = @import("fixture.zig");
+    const symbols = try a.create(@import("../symbols.zig").Symbols);
+    try symbols.init(a);
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    const crate = try fixture.parse(a, symbols,
+        \\const LIMIT: u32 = 40;
+        \\impl u32 { const LAST: u32 = 41; }
+        \\type A = u32 is 0..=LIMIT;
+        \\type B = u32 is 0..u32::LAST;
+        \\type C = i8 is (..-1 | 0..);
+        \\type D = char is '\u{1}'..='\u{10ffff}';
+        \\type E = u8 is 0..=256;
+        \\type F = *const u8 is !null;
+    );
+    var db = try @import("mod.zig").Database(fixture.Crate).init(a, symbols, global, &.{&crate}, &.{crate.count()}, 1);
+    var q = db.worker(a, 0);
+    try q.buildIndex();
+    const ts = q.types;
+    for ([_][]const u8{ "A", "B" }, [_][]const u8{ "LIMIT", "LAST" }, [_]ty.PatternKind{ .closed, .half_open }) |alias, bound, kind| {
+        const p = ts.get(try q.typeOf(crate.named(alias))).pattern;
+        try std.testing.expectEqual(kind, p.kind);
+        try std.testing.expectEqual(crate.named(bound), ts.get(p.end).ct_unevaluated.def);
+    }
+    const union_ty = ts.get(try q.typeOf(crate.named("C"))).pattern;
+    try std.testing.expectEqual(.alternatives, union_ty.kind);
+    const ranges = ts.items(union_ty.alternatives);
+    try std.testing.expectEqual(2, ranges.len);
+    const left = ts.get(ranges[0].term()).pattern;
+    const right = ts.get(ranges[1].term()).pattern;
+    try std.testing.expectEqual(ty.Term.no_args, left.start);
+    try std.testing.expectEqual(std.math.maxInt(u32), ts.get(left.end).ct_int.w3);
+    try std.testing.expectEqual(0, ts.get(right.start).ct_int.w0);
+    try std.testing.expectEqual(ty.Term.no_args, right.end);
+    const chars = ts.get(try q.typeOf(crate.named("D"))).pattern;
+    try std.testing.expectEqual(0x10ffff, ts.get(chars.end).ct_int.w0);
+    try std.testing.expectError(error.Reported, q.typeOf(crate.named("E")));
+    try std.testing.expectEqual(.non_null, ts.get(try q.typeOf(crate.named("F"))).pattern.kind);
 }
