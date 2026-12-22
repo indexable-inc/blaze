@@ -199,6 +199,14 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
         }
     };
     var units = [_]Unit{ Fixture.unit("unrelated"), Fixture.unit("input"), Fixture.unit("host") };
+    units[0].target.kind = .build;
+    units[1].build_script = 0;
+    var partial = try Session.Plan.init(a, &units, 1);
+    var measured = try Session.init(a, &.{});
+    try t.expectError(error.MissingBuildScriptOutput, partial.next(&measured, Fixture.read));
+    partial.scoring = true;
+    try t.expect(try partial.next(&measured, Fixture.read) != null);
+    units[1].build_script = null;
     units[2].target.kind = .proc_macro;
     units[2].cfgs = &.{"proc_macro"};
     units[2].dependencies = &.{.{ .extern_name = "dep", .unit = 1 }};
