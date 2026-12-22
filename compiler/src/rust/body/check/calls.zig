@@ -522,4 +522,18 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
     const item = try path(&c, e, &p);
     try solve(&c, true);
     try std.testing.expectEqual(Q.func, ts.get(item).fn_def.def);
+
+    var probes: std.AutoHashMapUnmanaged(T, bool) = .empty;
+    defer probes.deinit(a);
+    var s = solver.Solver(*Q).init(&q, &c.table, &cache, .no_args);
+    const before = cache.evaluations.load(.monotonic);
+    for (0..2) |_| {
+        const unknown = try c.table.fresh(.ty, .general);
+        const goal = try s.traitGoal(Q.tr, try ts.list(&.{.of(.ty, unknown)}));
+        try std.testing.expect(try s.mayApply(goal, &probes));
+        try std.testing.expectEqual(unknown, c.table.shallow(unknown));
+    }
+    try std.testing.expectEqual(before + 1, cache.evaluations.load(.monotonic));
+    const wrong = try s.traitGoal(Q.tr, try ts.list(&.{.of(.ty, .bool)}));
+    try std.testing.expect(!try s.mayApply(wrong, &probes));
 }
