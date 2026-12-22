@@ -52,7 +52,7 @@ test "rust.flow format uses the resolved constructor per piece and borrows its i
         .{ .text = try q.symbol(" ") },
         .{ .arg = .{ .index = 0, .constructor = try q.symbol("second"), .options = .{ .precision = .{ .arg = 1 } } } },
     } };
-    const text: F = .{ .args = &.{}, .pieces = &.{ .{ .text = try q.symbol("a") }, .{ .text = try q.symbol("b") } } };
+    const text: F = .{ .written = false, .args = &.{}, .pieces = &.{.{ .text = try q.symbol("ab") }} };
     binary.* = .{ .format = &f };
     try called(a, ts, &q, &h, &.{ "first", "second", "from_usize", "new" });
     var plain = try rust.body.lower(a, &names, names.children(names.table.root)[1], symbols);

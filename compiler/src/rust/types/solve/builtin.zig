@@ -417,8 +417,9 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     // A closure's signature has no regions left. Its binder says whether
     // it is general; flow checks the regions themselves.
     const closure = k == .closure or k == .coroutine_closure;
-    // Code erases a pointer's bound regions too, so a goal's region has no name to meet there.
-    const erased = closure or (k == .fn_ptr and s.table.erased);
+    // Code generation erases a pointer's bound regions too, so a goal's region has no name to meet there.
+    // It alone reveals opaque types. A check of a body still has to tell `fn(&'x u8)` from `for<'a> fn(&'a u8)`.
+    const erased = closure or (k == .fn_ptr and s.cache.reveal != null);
     const wanted = if (erased) try fold.erase(s.ts, args[1].term()) else args[1].term();
     if (closure and sig.regions == 0 and s.ts.flags(args[1].term()).has_placeholder) return error.HigherRankedClosure;
     if (!try relate.eq(s.table, wanted, input)) return check(false, goal);
