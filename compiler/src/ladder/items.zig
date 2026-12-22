@@ -132,7 +132,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
     for (targets) |target| if (target) |r| {
         r.item_faults = r.counts.count();
     };
-    if (ladder.covers(stage, .bodies)) try @import("bodies.zig").score(s, db, keep, backing, targets, ladder.covers(stage, .flow), team, &keys);
+    if (ladder.covers(stage, .bodies)) try @import("bodies.zig").score(s, db, keep, backing, targets, if (ladder.covers(stage, .code)) .graph else if (ladder.covers(stage, .flow)) .flow else .types, team, &keys);
     if (ladder.covers(stage, .code)) try @import("code.zig").score(db, keep, backing, targets, stage, triple, team.pool, &keys);
 }
 

@@ -76,7 +76,8 @@ pub const Report = struct {
 pub const Cost = struct { body_ns: u64 = 0, body_instructions: u64 = 0, flow_ns: u64 = 0, flow_instructions: u64 = 0, nodes: usize = 0, typed: bool = false };
 pub const Outcome = union(enum) { ok, typed: bodies.stored.Checked.Fault, flow: flows.Fault };
 
-pub const Depth = enum { types, flow };
+/// `graph` keeps the proof of `flow` for the code that follows, which would do all of it again.
+pub const Depth = enum { types, flow, graph };
 
 /// One function, constant or static, from its tree to moves and borrows. `a` holds only scratch and the answer.
 pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def, depth: Depth, cost: *Cost) !Outcome {
@@ -108,6 +109,19 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
     defer {
         cost.flow_ns += now() - flowed;
         cost.flow_instructions += flow_meter.spent();
+    }
+    if (depth == .graph) {
+        const before = q.faults.items.len;
+        switch ((try flows.stored.graph(q, d, false)).*) {
+            .family => {},
+            .fault => |f| return .{ .flow = f },
+            .refused => |r| {
+                try r.recall(q, before);
+                return r.err;
+            },
+        }
+        cost.nodes = t.expr_ty.len + t.pat_ty.len;
+        return .ok;
     }
     const output = switch (q.kind(d)) {
         .fn_, .assoc_fn => blk: {
