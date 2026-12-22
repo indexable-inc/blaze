@@ -249,7 +249,8 @@ pub fn placeType(ts: ty.Types, locals: []const LocalInfo, projections: []const P
 
 pub fn stepType(ts: ty.Types, t: ty.Ty, step: Projection) !ty.Ty {
     return switch (step) {
-        .deref => switch (ts.get(t)) {
+        // The pointer inside a box has a pattern type.
+        .deref => switch (ts.get(ts.bare(t))) {
             inline .ref, .ptr => |x| x.ty,
             // Only a box is dereferenced without its trait, and its contents are its first argument.
             .adt => |x| ts.items(x.args)[0].term(),
