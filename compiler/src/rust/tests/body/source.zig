@@ -51,6 +51,12 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(x:[u8;2]){let [a]=x;}", .array_pattern_length },
         .{ "fn f(x:[u8;2]){let [a,b,c,..]=x;}", .array_pattern_minimum },
         .{ "fn f(x:u8){let [a]=x;}", .expected_sequence },
+        // A pattern without a rest says how long an array of unknown length is.
+        .{ "fn f()->u8{let [a,b]=some();a+b} fn some<const N:usize>()->[u8;N]{loop{}}", null },
+        .{ "fn f(){let [a,b]=same([1u8;3]);} fn same<const N:usize>(x:[u8;N])->[u8;N]{x}", .array_pattern_length },
+        .{ "fn f(){let [a,..]:[u8;_]=some();} fn some<const N:usize>()->[u8;N]{loop{}}", .array_pattern_open },
+        .{ "fn f<const N:usize>(x:[u8;N]){let [a]=x;}", .mismatched_types },
+        .{ "fn f<const N:usize>(x:[u8;N]){let [a,..]=x;}", .array_pattern_open },
         .{ "fn f()->S{S{x:1,x:2}}struct S{x:u8}", .duplicate_field },
         .{ "fn f()->u8{let [a,b]=pair::<2>();a+b} fn pair<const N:usize>()->[u8;N]{[1;N]}", null },
         .{ "fn f(a:&[u8;2],b:&[u8;3]){let _: &[&[u8]]=&[a,b];}", null },
