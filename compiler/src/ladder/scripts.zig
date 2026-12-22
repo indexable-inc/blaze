@@ -93,7 +93,7 @@ const Live = struct {
     /// True when the program that runs the macros of unit `index` exists.
     fn macros(l: *Live, units: []const Unit, index: usize, key: [32]u8, outputs: []const ?host.Output) !bool {
         const id = host.images.macroProgram(key);
-        if (try files.hasFile(l.io, try l.builder.store.program(l.a, id))) return true;
+        if (try files.hasFile(l.io, try l.builder.store.program(l.a, id, .older))) return true;
         const name = try std.fmt.allocPrint(l.keep, "the macros of {s}-{s}", .{ units[index].package.name, units[index].package.version });
         if (try l.want(id, name)) return false;
         errdefer _ = l.wanted.swapRemove(id);
@@ -222,7 +222,7 @@ const Crew = struct {
     fn keep(c: *Crew, i: usize, answer: anyerror!?S) !void {
         if (try answer) |text| c.work[i].detail = try c.arena.allocator().dupe(u8, text);
         c.done += 1;
-        try c.w.print("  {d}/{d} {s} in {d:.1} s{s}\n", .{ c.done, c.ids.len, c.work[i].script, @as(f64, @floatFromInt(c.work[i].ns)) / 1e9, if (c.work[i].detail == null) "" else ": does not compile" });
+        try c.w.print("  {d}/{d} {s} in {d:.1} s{s}{s}\n", .{ c.done, c.ids.len, c.work[i].script, @as(f64, @floatFromInt(c.work[i].ns)) / 1e9, if (c.work[i].detail == null) "" else ": does not compile: ", std.mem.trim(u8, c.work[i].detail orelse "", " \r\n") });
         try c.w.flush();
     }
 };
@@ -257,7 +257,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8
     var failed: usize = 0;
     const base = try session.pinned(keep);
     {
-        const plan = try @import("../project/library.zig").plan(scratch.allocator(), io, base);
+        const plan = try @import("../project/library.zig").plan(scratch.allocator(), io, base, .{});
         const outputs = while (true) {
             const round = try live.replay(scratch.allocator(), std.math.maxInt(usize), &plan);
             if (!round.waits) break round.outputs;

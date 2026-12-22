@@ -113,7 +113,7 @@ pub const Session = struct {
     libraries: []const *const Crate,
     crates: std.ArrayList(*const Crate) = .empty,
     global: ?*Global = null,
-    base: ?*const Database = null,
+    base: ?*Database = null,
     lane: Lane,
 
     pub fn init(a: A, libraries: []const *const Crate) !Session {
@@ -164,7 +164,7 @@ pub const Session = struct {
         return c;
     }
 
-    pub fn vendored(a: A, io: std.Io, base: Str, aggregate: Str, read: Read) ![]const Unit {
+    pub fn vendored(a: A, io: std.Io, base: Str, aggregate: Str, o: graph.Options, read: Read) ![]const Unit {
         const src = try std.fs.path.join(a, &.{ base, "vendor" });
         var cache: graph.Cache = .{ .a = a, .io = io, .src_dir = src, .index_dir = src };
         var dir = try std.Io.Dir.cwd().openDir(io, src, .{ .iterate = true });
@@ -183,14 +183,14 @@ pub const Session = struct {
             slot.value_ptr.* = list;
         }
         // The library's one default feature is the panic runtime that unwinds. A program holds one runtime.
-        var opts: @import("package/model.zig").Options = .{};
-        opts.default_features = try @import("package/cfg.zig").panic(opts.target, .target) == .unwind;
+        var opts = o;
+        opts.default_features = try @import("package/cfg.zig").panic(o.target, .target) == .unwind;
         return graph.plan(a, &cache, aggregate, opts);
     }
 
-    pub fn sysroot(a: A, io: std.Io, base: Str, read: Read) !Plan {
+    pub fn sysroot(a: A, io: std.Io, base: Str, o: graph.Options, read: Read) !Plan {
         const aggregate = try std.fs.path.join(a, &.{ base, "sysroot" });
-        const units = try Session.vendored(a, io, base, aggregate, read);
+        const units = try Session.vendored(a, io, base, aggregate, o, read);
         var plan = try Plan.init(a, units, try libraryUnit(units, aggregate));
         plan.reviewed = &ScriptFacts.reviewed;
         plan.printed = .{ .dir = base, .as = try std.fmt.allocPrint(a, "/rustc/{s}/library", .{try upstreamCommit(try read(a, try std.fs.path.join(a, &.{ base, "UPSTREAM" })))}) };
@@ -206,10 +206,10 @@ pub const Session = struct {
         }
         if (s.global == null) {
             const g = try s.a.create(Global);
-            try g.init(s.a);
+            if (s.base) |b| try g.initAbove(s.a, b.types.global, @intCast(b.crates.len)) else try g.init(s.a);
             s.global = g;
         }
-        return Database.initWithBase(s.a, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, &@import("mono/mod.zig").above);
+        return Database.initWithBase(s.a, s.lane.scratch.child, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, &@import("mono/mod.zig").above);
     }
 
     pub const Plan = struct {

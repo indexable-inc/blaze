@@ -61,6 +61,10 @@ pub fn check(source: []const u8) !?typed.Code {
 pub fn across(dep: []const u8, source: []const u8) !?typed.Code {
     return (try told(run(.body, .{ .dep = dep }, source))).code;
 }
+/// The same where `dep` is a library as `alloc` is: a crate has it once it names it.
+pub fn beside(dep: []const u8, source: []const u8) !?typed.Code {
+    return (try told(run(.body, .{ .dep = dep, .library = true }, source))).code;
+}
 /// Checks the first item of the crate `dep`, which `source` uses.
 pub fn within(dep: []const u8, source: []const u8) !?typed.Code {
     return (try told(run(.body, .{ .dep = dep, .upstream = true }, source))).code;
@@ -100,7 +104,7 @@ pub fn itemsIn(edition: Edition, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .edition = edition }, source));
 }
 
-const In = struct { dep: []const u8 = "", edition: Edition = .rust2024, upstream: bool = false };
+const In = struct { dep: []const u8 = "", edition: Edition = .rust2024, upstream: bool = false, library: bool = false };
 fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, goals: usize, accepted: bool }) {
     said.clearRetainingCapacity();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -120,7 +124,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     Input.texts = .{ in.dep, source };
     const lib = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "dep", .file = "dep.rs", .read = Input.read, .edition = .rust2024 });
     try std.testing.expectEqual(0, lib.faults().len);
-    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "sample", .file = "ui.rs", .read = Input.read, .edition = in.edition, .deps = &.{.{ .name = "dep", .crate = &lib }} });
+    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "sample", .file = "ui.rs", .read = Input.read, .edition = in.edition, .deps = if (in.library) &.{} else &.{.{ .name = "dep", .crate = &lib }}, .libraries = if (in.library) &.{&lib} else &.{} });
     for (names.faults()) |f| say("name fault: {t} {s}; ", .{ f.code, f.text });
     if (names.faults().len != 0) return error.NameFault;
     var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{ &lib, &names }, &.{ lib.rows.len, names.rows.len }, 1, &rust.mono.above);
@@ -422,6 +426,43 @@ test "rust.body a binding has a known size" {
     };
     var table: Table = .{ .after = decl };
     inline for (cases) |case| table.row(case[0], case[1]);
+    try table.end();
+}
+
+test "rust.body an object type that a body writes names a trait that has objects" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} trait D{fn f(&self);} trait N{fn f();} struct S<T:?Sized>(*const T); fn any<T>()->T{loop{}} fn un<T:?Sized>(){}
+    ;
+    const cases = [_]struct { []const u8, ?typed.Code }{
+        .{ "fn f(){let x:&dyn D=any(); un::<dyn D>(); let c=|x:&dyn D|{};}", null },
+        .{ "fn f(){let x:&dyn N=any();}", .no_object },
+        .{ "fn f(){let x:S<(u8,&dyn N)>=any();}", .no_object },
+        .{ "fn f(){let x=any::<&dyn N>();}", .no_object },
+        .{ "fn f(){un::<dyn N>();}", .no_object },
+        .{ "fn f(){let c=|x:&dyn N|{};}", .no_object },
+        .{ "fn f(x:*const S<u8>){let y=x as *const dyn N;}", .no_object },
+    };
+    var table: Table = .{ .after = decl };
+    inline for (cases) |case| table.row(case[0], case[1]);
+    try table.end();
+}
+
+test "rust.body a parameter that `cfg` removes is no parameter" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} impl Copy for u8{} trait T{fn m(&self,#[cfg(no)] x:Missing,y:u8)->u8; fn r<'a>(#[cfg(no)] x:&'a u8,y:&u8)->&u8;}" };
+    table.row("fn f()->u8{g(#[cfg(no)] x,1)} fn g(#[cfg(no)] x:Missing,y:u8)->u8{y}", null);
+    table.row("fn f()->u8{g(2,1)} fn g(#[cfg(no)] x:u8,y:u8)->u8{y}", .argument_count);
+    table.row("fn f()->u8{g(1)} fn g(#[cfg(all())] x:u8,#[cfg(no)] y:u8)->u8{x}", null);
+    table.row("fn f(x:fn(#[cfg(no)] Missing,u8)->u8)->u8{x(1)}", null);
+    table.row("fn f()->u8{let c=|#[cfg(no)] x:Missing,y:u8|y; c(1)}", null);
+    table.row("fn f(x:u8)->u8{x.m(1)} impl T for u8{fn m(&self,y:u8,#[cfg(no)] x:Missing)->u8{y} fn r<'a>(y:&u8)->&u8{y}}", null);
+    try table.end();
+}
+
+test "rust.body what a method returns is `Send` where its trait says so" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} auto trait Send{} impl<X:?Sized> !Send for *const X{} trait P{} struct O<X>(X); trait T{fn m(&self)->O<impl P+Send>;} struct Q; impl P for Q{} struct R(*const u8); impl P for R{}" };
+    // Every verdict is rustc's.
+    table.row("impl T for u8{fn m(&self)->O<impl P>{O(Q)}}", null);
+    table.row("impl T for u8{fn m(&self)->O<impl P>{O(R(loop{}))}}", .unsatisfied_bound);
     try table.end();
 }
 
@@ -1028,5 +1069,132 @@ test "rust.body the opaque type of an alias has its value where `define_opaque` 
     t.row("#[define_opaque(L)] fn f(c:&u8)->L<'_>{m(c,g)} type L<'a>=M<'a,impl FnOnce()->u8>;", null);
     t.row("#[define_opaque(L)] fn f(c:&u8)->L<'_>{m(c,1u8)} type L<'a>=M<'a,impl FnOnce()->u8>;", true);
     t.row("fn f(c:&u8){#[define_opaque(L)] fn h(c:&u8)->L<'_>{m(c,g)} h(c);} type L<'a>=M<'a,impl FnOnce()->u8>;", null);
+    t.row("#[define_opaque(L)] fn f<A,B>(a:A,b:B)->L<B,A>{(a,b)} type L<X,Y>=impl Z;", null);
+    t.row("#[define_opaque(L)] fn f<A,B>(a:A,b:B)->L<A>{(a,b)} type L<X>=impl Z;", true);
+    t.row("#[define_opaque(L)] fn f<A>(a:A)->L<A,A>{a} type L<X,Y>=impl Z;", true);
+    t.row("#[define_opaque(L)] fn f(a:u8)->L<u8>{a} type L<X>=impl Z;", true);
+    t.row("#[define_opaque(L)] fn f()->L<3>{1u8} type L<const N:usize>=impl Z;", true);
+    t.row("#[define_opaque(L)] fn f(a:&'static u8)->L<'static>{M(a,g)} type L<'a>=impl Z;", true);
+    t.row("#[define_opaque(L)] fn f<A>(a:A)->L{||1u8} type L=impl FnOnce()->u8;", true);
+    try t.end();
+}
+
+test "rust.types a bound hides the impl that gives its associated types" {
+    const P = "#[lang=\"sized\"] trait Z{} trait J{type Item;} trait K:J{} struct I<T>(T); impl<T> J for I<T>{type Item=T;} fn pair<X:J<Item=Y::Item>,Y:J>(x:X,y:Y){} fn one<X:J<Item=Y>,Y>(x:X){} fn eq<X:J>(x:X,y:X::Item){} ";
+    var t: Table = .{ .after = P };
+    t.row("fn h<T>(i:I<T>,k:I<T>) where I<T>:K {pair(k,i)}", null);
+    t.row("fn h<T>(i:I<T>,k:I<T>) {pair(k,i)}", null);
+    t.row("fn d<T>(k:I<T>) where I<T>:K {one::<I<T>,T>(k)}", true);
+    t.row("fn d<T>(k:I<T>) where I<T>:K {one(k)}", null);
+    t.row("fn e<T>(k:I<T>,t:T) where I<T>:K {eq(k,t)}", true);
+    t.row("fn e<T>(k:I<T>,t:T) where I<T>:J {eq(k,t)}", true);
+    t.row("fn h<T>(i:I<T>,k:I<u8>) where I<T>:K {pair(k,i)}", true);
+    t.row("fn h<T>(i:I<u8>,k:I<T>) where I<T>:K {pair(k,i)}", true);
+    t.row("fn h<T>(i:I<T>) where I<T>:K {let x:<I<T> as J>::Item=i.0;}", true);
+    t.row("fn h<T>(k:I<T>)-><I<T> as J>::Item where I<T>:K {k.0}", true);
+    try t.end();
+}
+
+test "rust.body a negated value and an array's later elements know the type that is expected" {
+    const P = "#[lang=\"sized\"] trait Z{} #[lang=\"unsize\"] trait U<T:?Z>:?Z{} #[lang=\"neg\"] trait Neg{type Output; fn neg(self)->Self::Output;} impl Neg for i64{type Output=i64;fn neg(self)->i64{self}} trait D{} impl D for u8{} impl D for i32{} impl D for f64{} impl<T:?Z> D for &T{} trait Q{} impl Q for bool{} trait De{fn de()->Self;} fn d<T:De>()->T{T::de()} impl De for i64{fn de()->i64{1}} struct A;struct B;impl Neg for B{type Output=A;fn neg(self)->A{A}} fn e(x:&dyn D){} fn q(x:&dyn Q){} enum O<T>{N,S(T)} ";
+    var t: Table = .{ .after = P };
+    t.row("fn a(c:bool){let x:i64=-(if c{d()}else{d()});}", null);
+    t.row("fn a(c:bool){let x:i64=-(match c{_=>d()});}", null);
+    t.row("fn a(c:bool){let x:A=-B;}", null);
+    t.row("fn a(c:bool){let x:A=-(if c{B}else{B});}", true);
+    t.row("fn a(){let v=1; e(&v); let w:u8=v;}", null);
+    t.row("fn a(){let v=1; e(&v);}", null);
+    t.row("fn a(){let v=1.0; e(&v);}", null);
+    t.row("fn a(){let v=1; q(&v);}", true);
+    t.row("fn a(s:&str,r:&u8){let x=[(1u8,O::S(r as &dyn D)),(2,O::S(&s))];}", null);
+    t.row("fn a(s:&str,r:&u8){let x=[(1u8,O::S(&s)),(2,O::S(r as &dyn D))];}", true);
+    t.row("fn a(s:&str,r:&u8){let x=[r as &dyn D,&s];}", null);
+    t.row("fn a(s:&str,r:&[u8]){let x=[(1u8,r),(2,&[1])];}", null);
+    t.row("fn a(){let x=[&[1u8,2],&[1]];}", true);
+    t.row("fn a(c:bool){let x=[O::N,O::S(1u8),O::N];}", null);
+    t.row("fn a(c:bool){let x=[loop{},O::S(1u8),O::N];}", null);
+    try t.end();
+}
+
+test "rust.body a constant's written type has the values of what it names" {
+    var t: Table = .{ .after = "#[lang=\"sized\"] trait Z{} #[lang=\"clone\"] trait C{} #[lang=\"index\"] trait Ix<I>{type Output:?Z; fn index(&self,i:I)->&Self::Output;} struct R; impl<T,const N:usize> Ix<R> for [T;N]{type Output=[T]; fn index(&self,i:R)->&[T]{loop{}}} const N:usize=4; static K:[u8;N]=[1;N]; const L:[u8;N]=[1;N]; trait H{const A:[u8;N]; type X; const B:&'static [Self::X;N];} impl H for u8{const A:[u8;N]=[1;N]; type X=bool; const B:&'static [bool;N]=&[true;N];} fn e<T,const M:usize>(a:&[T;M],b:&[T;M]){} fn mk<T>()->T{loop{}} " };
+    t.row("fn f()->&'static [u8]{&K[R]}", null);
+    t.row("fn f()->&'static [u8]{&L[R]}", null);
+    t.row("fn f(){e(&K,&[1u8;4])}", null);
+    t.row("fn f(){e(&K,&[1u8;5])}", true);
+    t.row("fn f(){let x:&[bool]=&<u8 as H>::B[R];}", null);
+    t.row("fn f<T:H>(){let x:&[T::X]=&T::B[R];}", null);
+    t.row("fn f<T:H>(){let x:&[bool]=&T::B[R];}", true);
+    t.row("fn f<T:H>(){e(&T::A,&[1u8;4])}", null);
+    try t.end();
+}
+
+test "rust.body a method's type may hold associated types that wait, and a parameter's bound comes before the traits in scope" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait St{type X;} trait It{fn take(self)->u8; fn next(&mut self)->u8;} impl<J:It> It for &mut J{fn take(self)->u8{1} fn next(&mut self)->u8{1}} " ++
+        "trait Pa<I,O>{fn next(&mut self,i:&mut I)->O; fn take(self)->K<Self,O> where Self:Sized{loop{}}} struct K<P,O>(P,O); struct V<P,O>(P,O); struct L; " ++
+        "impl<I:St> Pa<I,I::X> for L{fn next(&mut self,i:&mut I)->I::X{loop{}}} impl<I:St,O,Q:Pa<I,O>> Pa<I,I::X> for K<Q,O>{fn next(&mut self,i:&mut I)->I::X{loop{}}} impl<I:St,O,Q:Pa<I,O>> Pa<I,()> for V<Q,O>{fn next(&mut self,i:&mut I)->(){loop{}}} " ++
+        "fn one<I:St>()->impl Pa<I,I::X>{L} fn v<I,O,P:Pa<I,O>>(p:P)->V<P,O>{loop{}} fn w<I:St,O,P:Pa<I,O>>(p:P)->impl Pa<I,O>{p} " };
+    t.row("fn f<I:St>(i:&mut I)->I::X{one().take().next(i)}", null);
+    t.row("fn f<I:St>(i:&mut I)->I::X{v(one()).take().next(i)}", null);
+    t.row("fn f<I:St>(i:&mut I)->I::X{w(v(one())).take().next(i)}", null);
+    t.row("fn f<I:St>(i:&mut I)->u8{one().take().next(i)}", true);
+    t.row("fn f<I:St>(i:&mut I)->I::X{v(one()).take().next(i)} impl<P,O> It for V<P,O>{fn take(self)->u8{1} fn next(&mut self)->u8{1}}", .ambiguous_method);
+    try t.end();
+
+    // What a parameter's own bound gives comes before every trait in scope, also behind a reference.
+    var own: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait B{fn r(&self)->u16;} impl<T:A> B for T{fn r(&self)->u16{1}} struct S; impl A for S{fn r(&self)->u8{1}}" };
+    own.row("fn f<T:A>(t:&T)->u8{t.r()} trait A{fn r(&self)->u8;}", null);
+    own.row("fn f<T:A>(t:&T)->u16{t.r()} trait A{fn r(&self)->u8;}", true);
+    own.row("fn f(t:&S)->u8{t.r()} trait A{fn r(&self)->u8;}", .ambiguous_method);
+    try own.end();
+}
+
+test "rust.body what follows an expression that never ends need not be const" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} fn g()->u8{1} fn k(x:u8,y:u8){} const fn die()->!{loop{}}" };
+    const cases = [_]struct { []const u8, ?bool }{
+        .{ "const fn f()->u8{loop{} g()}", null },
+        .{ "const fn f()->u8{if false{loop{} g()}else{1}}", null },
+        .{ "const fn f(b:bool)->u8{if b{return 1}else{return 2}; g()}", null },
+        .{ "const fn f(b:bool)->u8{if b{return 1}; g()}", true },
+        .{ "const fn f()->u8{die(); g()}", null },
+        .{ "const fn f()->u8{let x:u8=return 1; g()}", null },
+        .{ "const fn f(){k(loop{},g())}", null },
+        .{ "const fn f(){k(g(),loop{})}", true },
+        .{ "const fn f(b:bool)->u8{loop{if b{break}} g()}", true },
+        .{ "const fn f()->u8{{loop{} 5}; g()}", null },
+        .{ "const fn f(b:bool)->u8{'a:{if b{break 'a;} return 1;} g()}", true },
+        .{ "const fn f(b:bool)->u8{loop{if b{break} continue; g();} 1}", null },
+        .{ "const fn f(b:u8)->u8{match b{1=>return 1,_=>loop{}} g()}", null },
+        .{ "const fn f(b:u8)->u8{match b{1=>return 1,_=>{}} g()}", true },
+    };
+    for (cases) |case| if (case[1]) |_| t.row(case[0], .not_const) else t.row(case[0], null);
+    try t.end();
+}
+
+test "rust.body a path through a qualified trait keeps the trait's arguments, and an opaque type meets the impl for all types" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait Fe<I>{fn mk(i:I)->Self;} trait Pa<I=u8>{type E:Fe<I>; fn n(&self)->I;} trait Q{type G<T>:Fe<T>;} impl Fe<u8> for u16{fn mk(i:u8)->u16{1}} struct S; impl Pa<u8> for S{type E=u16; fn n(&self)->u8{1}}" };
+    t.row("fn f<I,F:Pa<I>>(i:I)->F::E{<F as Pa<I>>::E::mk(i)}", null);
+    t.row("fn f<I,J,F:Pa<I>+Pa<J>>(i:I)-><F as Pa<I>>::E{<F as Pa<I>>::E::mk(i)}", null);
+    t.row("fn f<I,J,F:Pa<I>+Pa<J>>(i:I)-><F as Pa<I>>::E{<F as Pa<J>>::E::mk(i)}", true);
+    t.row("fn f(i:u8)->u16{<S as Pa>::E::mk(i)}", null);
+    t.row("fn f(i:u8)->u16{<S as Pa<u8>>::E::mk(i)}", null);
+    t.row("fn f(i:u8)->u16{<S as Pa<u16>>::E::mk(i)}", true);
+    t.row("fn f<T,F:Q>(i:T)->F::G<T>{<F as Q>::G::<T>::mk(i)}", null);
+    t.row("fn f(s:S)->u8{<S as Pa<u8>>::n(&s)}", null);
+    try t.end();
+
+    // A function's opaque result meets the impl for all functions, which says what its arguments are.
+    var own: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait En<I>{} trait Ca<A>{type O; fn go(&self,a:A)->Self::O;} trait P<I>{type E:En<I>; fn p(&self,i:I)->Self::E;} struct W<I,E>(I,E); impl<I,E> Ca<I> for W<I,E>{type O=E; fn go(&self,i:I)->E{loop{}}} impl<I,E:En<I>,F:Ca<I,O=E>> P<I> for F{type E=E; fn p(&self,i:I)->E{loop{}}} fn tag<I,E:En<I>>()->impl Ca<I,O=E>{W::<I,E>(loop{},loop{})}" };
+    own.row("fn f<T,E:En<T>>(i:T)->E{tag().p(i)}", null);
+    own.row("fn f<T,U,E:En<T>>(i:T,u:U)->U{tag().p(i)}", true);
+    try own.end();
+}
+
+test "rust.body a parameter unsizes to a slice only by a bound and else derefs" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"unsize\"] trait U<T:?Z>{} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} trait Bs:D<Target=[u8]>{}" };
+    t.row("fn f<B:D<Target=[u8]>>(b:&B)->&[u8]{b}", null);
+    t.row("fn f<B:Bs>(b:&B)->&[u8]{b}", null);
+    t.row("fn f<B>(b:&B)->&[u8]{b}", .mismatched_types);
+    t.row("fn f<B:U<[u8]>>(b:&B)->&[u8]{b}", null);
     try t.end();
 }

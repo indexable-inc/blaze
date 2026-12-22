@@ -114,8 +114,11 @@ fn Rewrite(comptime S: type) type {
             return w.place(p) catch |err| {
                 const local = w.stands.get(p.local) orelse return err;
                 if (err == error.GapCapturePath) for (w.env.record.captures, 0..) |cap, i| {
-                    if (cap.local != local or cap.mode != .by_ref or cap.path.len != p.path.len + 1) continue;
-                    if (cap.path[p.path.len] == .deref and w.along(cap.path[0..p.path.len], p)) return w.env.slot(w.s, i);
+                    if (cap.local != local or cap.mode != .by_ref or cap.path.len <= p.path.len) continue;
+                    if (cap.path[p.path.len] != .deref or !w.along(cap.path[0..p.path.len], p)) continue;
+                    // Of the fields behind the pointer, only its last can be the slice.
+                    const slice = w.s.ts.tag(w.s.ts.get(cap.ty).ref.ty) == .slice;
+                    if (cap.path.len == p.path.len + 1 or slice) return w.env.slot(w.s, i);
                 };
                 return err;
             };

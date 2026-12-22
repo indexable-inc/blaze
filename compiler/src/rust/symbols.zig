@@ -52,6 +52,7 @@ const words = blk: {
         "no_implicit_prelude",
         "no_main",
         "no_mangle",
+        "naked",
         "no_std",
         "non_exhaustive",
         "panic_handler",

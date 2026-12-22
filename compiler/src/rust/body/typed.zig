@@ -80,7 +80,13 @@ pub const Closure = struct {
 
 pub const BindingMode = union(enum) { move, ref: ty.Mutability };
 
-pub const Opaque = struct { def: Def, ty: ty.Ty };
+/// The value of an opaque type, in the parameters of the body's owner.
+pub const Opaque = struct {
+    def: Def,
+    ty: ty.Ty,
+    /// Of an alias: what the owner's result names it with, erased. Each type and constant is another parameter.
+    args: ?ty.List = null,
+};
 
 /// Predicate `predicate` of `def` at `args`, needed at `at`. Coercions to
 /// `dyn` are not listed: `Adjust.unsize` already has their place and type.
@@ -146,6 +152,8 @@ pub const Code = enum(u16) {
     unpromoted_variadic = 617,
     wrong_generic_count = 107,
     not_a_struct_field = 560,
+    /// `dyn Trait` names a trait that no object can have.
+    no_object = 38,
     unsatisfied_bound = 277,
     projection_mismatch = 271,
     type_annotations_needed = 282,
@@ -175,6 +183,12 @@ pub const Code = enum(u16) {
     thin_to_wide = 607,
     invalid_operand = 369,
     integer_out_of_range = 10001,
+    /// `naked_asm!` outside a naked function, or `asm!` in one.
+    misplaced_assembly = 10002,
+    /// A parameter of a naked function is a pattern.
+    naked_parameter = 10003,
+    naked_body = 787,
+    naked_attribute = 736,
     invalid_place = 70,
     needs_unsafe = 133,
     // blaze edition rules have no rustc number.
@@ -195,12 +209,14 @@ pub const Code = enum(u16) {
     thread_local_in_constant = 625,
     /// A type that stands for the members of an `inline for` reaches code outside it.
     member_escapes = 2,
+    /// The item names the alias with something other than its own parameters, or gives it a type with others.
+    opaque_parameters = 3,
     other = 1,
 
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap => .gap,
-            .argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .projection_mismatch, .type_annotations_needed, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .not_dereferencable, .not_iterable, .private, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .array_pattern_open, .expected_sequence, .thin_to_wide, .invalid_operand, .integer_out_of_range, .invalid_place, .needs_unsafe, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .not_const, .member_escapes, .open_constant, .other, .thread_local_in_constant => .wrong,
+            .argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .projection_mismatch, .type_annotations_needed, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .not_dereferencable, .not_iterable, .private, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .array_pattern_open, .expected_sequence, .thin_to_wide, .invalid_operand, .integer_out_of_range, .misplaced_assembly, .naked_parameter, .naked_body, .naked_attribute, .invalid_place, .needs_unsafe, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .not_const, .member_escapes, .no_object, .opaque_parameters, .open_constant, .other, .thread_local_in_constant => .wrong,
         };
     }
 };

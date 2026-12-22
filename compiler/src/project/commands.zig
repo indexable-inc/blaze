@@ -11,7 +11,9 @@ const session = @import("../rust/session.zig");
 const names = @import("../rust/names/crate.zig");
 const ids = @import("../rust/ids.zig");
 const mono = @import("../rust/mono/mod.zig");
-const arm = @import("../codegen/aarch64.zig");
+const confined = @import("confined.zig");
+const executable = @import("../codegen/executable.zig");
+const Target = executable.Target;
 const pool = @import("../fast/work_pool.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -28,22 +30,26 @@ fn threads() !u32 {
     return n;
 }
 
-fn load(a: A, io: Io, given: S, workers: *pool.WorkPool, w: *Io.Writer) !Loaded {
+fn load(a: A, io: Io, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer) !Loaded {
     const backing = std.heap.smp_allocator;
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
     const file: ?S = if (std.mem.endsWith(u8, real, ".rs") and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
     const dir = if (file != null) std.fs.path.dirname(real).? else real;
     var cache = try project.registry(a, io);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
+    const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple() };
     // Tests write packages that need no library.
-    const lib: ?Library = if (builtin.is_test) null else try Library.load(a, backing, io, workers);
+    const lib: ?Library = if (builtin.is_test) null else try Library.load(a, backing, io, options, workers);
     var replay: ?Replay = if (builtin.is_test) null else try Replay.open(a, io, try files.corpus(a));
     defer if (replay) |*r| r.close();
-    var p = try project.Package.open(a, if (lib) |*l| l else null, &cache, if (replay) |*r| r else null, .{ .dir = dir, .file = file, .goal = .targets, .pool = workers });
+    var p = try project.Package.open(a, if (lib) |*l| l else null, &cache, if (replay) |*r| r else null, .{ .dir = dir, .file = file, .goal = .targets, .graph = options, .pool = workers });
     const db = try a.create(session.Database);
     db.* = try p.front.queries(@intCast(workers.threadCount()));
     return .{ .dir = dir, .name = std.fs.path.stem(real), .alone = file != null, .package = p, .db = db, .report = try checker.program(a, backing, db, try p.crates(a), .{ .pool = workers }) };
 }
+
+/// What `check` checks for. A system without native programs has the answers of Apple silicon, like the ladder.
+pub const checked: Target = Target.host orelse .aarch64_macos;
 
 /// 0 when every body was checked, 1 for an error, 2 when something was skipped.
 pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
@@ -52,7 +58,7 @@ pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
-    const l = load(a, io, dir, lease.pool, w) catch |err| {
+    const l = load(a, io, dir, checked, lease.pool, w) catch |err| {
         try w.print("not checked: {s}: {t}\n", .{ dir, err });
         return 2;
     };
@@ -64,6 +70,8 @@ pub const BuildOptions = struct {
     dir: S = ".",
     bin: ?S = null,
     output: ?S = null,
+    /// Without it, this machine.
+    target: ?Target = null,
 
     /// Null when the words do not fit.
     pub fn parse(args: []const S) ?BuildOptions {
@@ -72,6 +80,12 @@ pub const BuildOptions = struct {
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
+            if (std.mem.eql(u8, arg, "--target")) {
+                i += 1;
+                if (i == args.len or o.target != null) return null;
+                o.target = Target.parse(args[i]) orelse return null;
+                continue;
+            }
             const value: *?S = if (std.mem.eql(u8, arg, "--bin")) &o.bin else if (std.mem.eql(u8, arg, "-o")) &o.output else {
                 if (given or std.mem.startsWith(u8, arg, "-")) return null;
                 given = true;
@@ -100,6 +114,8 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
+    try confined.supported();
     const made = try make(a, io, o, w);
     if (made.status != 0) return made.status;
     if (made.programs.len != 1) {
@@ -108,16 +124,16 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
     }
     try w.flush();
     // A file alone has no package. What lies beside it, perhaps a whole home directory, is not its own.
-    const program_file = try Io.Dir.cwd().realPathFileAlloc(io, made.programs[0], a);
-    return confined(a, io, if (made.alone) program_file else made.dir, program_file, args);
+    return confined.run(a, io, if (made.alone) null else made.dir, made.programs[0], args);
 }
 
 const Made = struct { status: u8, dir: S = "", alone: bool = false, programs: []const S = &.{} };
 
 fn make(a: A, io: Io, o: BuildOptions, w: *Io.Writer) !Made {
+    const target = o.target orelse Target.host orelse return error.GapNativeTarget;
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
-    const l = load(a, io, o.dir, lease.pool, w) catch |err| {
+    const l = load(a, io, o.dir, target, lease.pool, w) catch |err| {
         try w.print("not built: {s}: {t}\n", .{ o.dir, err });
         return .{ .status = 2 };
     };
@@ -141,7 +157,7 @@ fn make(a: A, io: Io, o: BuildOptions, w: *Io.Writer) !Made {
     var status: u8 = 0;
     for (bins.items) |i| {
         const name = l.package.plan.units[i].target.name;
-        const p = try program(a, io, if (builtin.is_test) l.dir else try userHome(), l.db, l.package.plan.built[i].?, lease.pool, w) orelse {
+        const p = try program(a, io, if (builtin.is_test) l.dir else try userHome(), target, l.db, l.package.plan.built[i].?, lease.pool, w) orelse {
             status = 2;
             continue;
         };
@@ -150,35 +166,10 @@ fn make(a: A, io: Io, o: BuildOptions, w: *Io.Writer) !Made {
             try Io.Dir.cwd().createDirPath(io, dir);
             break :blk try std.fs.path.join(a, &.{ dir, name });
         };
-        try @import("../codegen/macho.zig").writeExecutableFile(a, io, out, &p.image, p.product.entry, name);
+        try p.image.write(a, io, out, p.product.entry, name);
         try made.append(a, out);
     }
     return .{ .status = status, .dir = l.dir, .alone = l.alone, .programs = made.items };
-}
-
-/// The program reads the system's libraries and its package, writes below its package, and has no network.
-const profile =
-    \\(version 1)
-    \\(deny default)
-    \\(allow process-exec (literal (param "PROGRAM")))
-    \\(allow file-read-metadata)
-    \\(allow file-read* (literal "/") (literal (param "PROGRAM")) (subpath (param "PACKAGE"))
-    \\    (subpath "/usr/lib") (subpath "/usr/share") (subpath "/System/Library") (subpath "/dev"))
-    \\(allow file-write* (subpath (param "PACKAGE")) (literal "/dev/null") (literal "/dev/tty"))
-    \\(allow sysctl-read)
-    \\(allow signal (target self))
-;
-
-fn confined(a: A, io: Io, dir: S, real: S, args: []const S) !u8 {
-    if (builtin.os.tag != .macos) return error.GapConfinedRunner;
-    const head = [_]S{ "/usr/bin/sandbox-exec", "-D", try std.fmt.allocPrint(a, "PROGRAM={s}", .{real}), "-D", try std.fmt.allocPrint(a, "PACKAGE={s}", .{dir}), "-p", profile, real };
-    var child = try std.process.spawn(io, .{ .argv = try std.mem.concat(a, S, &.{ &head, args }) });
-    defer child.kill(io);
-    return switch (try child.wait(io)) {
-        .exited => |code| code,
-        .signal => |sig| std.math.cast(u8, 128 + @as(u32, @intCast(@backingInt(sig)))) orelse error.UnknownSignal,
-        .stopped, .unknown => error.AbnormalTermination,
-    };
 }
 
 /// Its store keeps the machine code of functions from one build to the next.
@@ -186,24 +177,23 @@ pub fn userHome() !S {
     return std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
 }
 
-pub const Program = struct { image: arm.CompiledModule, product: mono.Product };
+pub const Program = struct { image: executable.Image, product: mono.Product };
 
 /// Machine code of everything that `main` reaches, or null after naming each function that has none.
 /// The commands and the ladder's run rung both end here.
-pub fn program(a: A, io: Io, home: S, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer) !?Program {
-    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.GapNativeTarget;
-    var product: mono.Product = .{};
+pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer) !?Program {
+    var product: mono.Product = .{ .target = target.convention() };
     mono.fromDatabase(a, db, root, workers, &product, null) catch |err| {
-        try missing(a, db, root, workers, w, product.fault orelse @errorName(err));
+        try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err));
         return null;
     };
     var hits: usize = 0;
-    return .{ .image = try mono.native.compile(a, io, home, &product.module, &hits), .product = product };
+    return .{ .image = try mono.native.compile(a, io, home, target, &product.module, &hits), .product = product };
 }
 
 /// One line for each cause, the one that stops most functions first.
-fn missing(a: A, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, first: S) !void {
-    var product: mono.Product = .{};
+fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, first: S) !void {
+    var product: mono.Product = .{ .target = target.convention() };
     var coverage: mono.Coverage = .{ .root = root.options.id };
     mono.fromDatabase(a, db, root, workers, &product, .{ .backing = std.heap.smp_allocator, .coverage = &coverage, .from = .entry }) catch |err| {
         return w.print("not built: `{s}`: {s}\n", .{ root.options.name, product.fault orelse @errorName(err) });
@@ -262,7 +252,8 @@ test "rust.check build options name one directory, one program and one output" {
     try t.expectEqualStrings("app", o.dir);
     try t.expectEqualStrings("x", o.bin.?);
     try t.expectEqualStrings("y", o.output.?);
-    for ([_][]const S{ &.{ "a", "b" }, &.{"--bin"}, &.{"--release"}, &.{ "-o", "x", "-o", "y" } }) |bad| try t.expect(BuildOptions.parse(bad) == null);
+    try t.expectEqual(.aarch64_linux, BuildOptions.parse(&.{ "--target", "aarch64-unknown-linux-gnu" }).?.target.?);
+    for ([_][]const S{ &.{ "a", "b" }, &.{"--bin"}, &.{"--release"}, &.{ "--target", "wasm32-wasip1" }, &.{ "-o", "x", "-o", "y" } }) |bad| try t.expect(BuildOptions.parse(bad) == null);
 }
 
 test "rust.check workspace checks all targets and dependencies, separating faults from gaps" {
@@ -324,7 +315,8 @@ test "rust.check a single file is a program" {
 }
 
 test "rust.check run builds a program and confines it" {
-    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    confined.supported() catch return error.SkipZigTest;
+    if (Target.host == null) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -333,26 +325,100 @@ test "rust.check run builds a program and confines it" {
     const a = arena.allocator();
     try tmp.dir.createDirPath(t.io, "app/src");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "secret", .data = "s" });
+    // Without a library nothing says what a panic does, so this calls no Rust function.
+    // The status is the number of the first line that went wrong. The first two must work, and the rest must not.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
+        \\#![no_main]
+        \\unsafe extern "C" {
+        \\    fn creat(p: *const u8, mode: u32) -> i32;
+        \\    fn open(p: *const u8, flags: i32) -> i32;
+        \\    fn write(fd: i32, p: *const u8, n: usize) -> isize;
+        \\    fn chmod(p: *const u8, mode: u32) -> i32;
+        \\    fn unlink(p: *const u8) -> i32;
+        \\    fn socket(a: i32, b: i32, c: i32) -> i32;
+        \\    fn bind(fd: i32, to: *const u32, len: u32) -> i32;
+        \\    fn calloc(n: usize, size: usize) -> *mut u32;
+        \\    fn fork() -> i32;
+        \\    fn getppid() -> i32;
+        \\    fn kill(pid: i32, signal: i32) -> i32;
+        \\}
+        \\#[cfg(target_os = "macos")] const FAMILY: u32 = 0x210;
+        \\#[cfg(target_os = "linux")] const FAMILY: u32 = 2;
+        \\#[repr(C)] struct Args { program: *const u8, a: *const u8, b: *const u8, c: *const u8, d: *const u8 }
+        \\#[unsafe(no_mangle)] extern "C" fn main(n: i32, args: *const Args) -> i32 {
+        \\    unsafe {
+        \\        if n != 5 { return 100; }
+        \\        let file = creat((*args).a, 420);
+        \\        if file < 0 { return 1; }
+        \\        if write(file, (*args).a, 3) != 3 { return 2; }
+        \\        if kill(getppid(), 0) == 0 { return 4; }
+        \\        if creat((*args).b, 420) >= 0 { return 5; }
+        \\        if open((*args).c, 0) >= 0 { return 6; }
+        \\        if chmod((*args).c, 0) == 0 { return 7; }
+        \\        if unlink((*args).c) == 0 { return 8; }
+        \\        let any = calloc(1, 16);
+        \\        *any = FAMILY;
+        \\        if bind(socket(2, 1, 0), any, 16) == 0 { return 9; }
+        \\        if open((*args).d, 0) >= 0 { return 10; }
+        \\        if fork() >= 0 { return 11; }
+        \\        42
+        \\    }
+        \\}
+    });
     const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
-    const outside = try std.fs.path.join(a, &.{ std.fs.path.dirname(root).?, "outside" });
+    const parent = std.fs.path.dirname(root).?;
     const inside = try std.fs.path.join(a, &.{ root, "inside" });
+    const outside = try std.fs.path.join(a, &.{ parent, "outside" });
+    const secret = try std.fs.path.join(a, &.{ parent, "secret" });
     const beside = try std.fs.path.join(a, &.{ root, "src", "beside" });
     const file = try std.fs.path.join(a, &.{ root, "src", "main.rs" });
-    for ([_]S{ inside, outside, beside }, [_]S{ root, root, file }, [_]u8{ 41, 7, 7 }) |path_, given, code| {
-        const src = try std.fmt.allocPrint(a,
-            \\#![no_main]
-            \\unsafe extern "C" {{ fn creat(p: *const u8, mode: u16) -> i32; }}
-            \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 {{
-            \\    let p: &'static [u8; {d}] = b"{s}\0";
-            \\    if unsafe {{ creat(p as *const [u8; {d}] as *const u8, 420) }} == -1 {{ 7 }} else {{ 41 }}
-            \\}}
-        , .{ path_.len + 1, path_, path_.len + 1 });
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = src });
-        var out = Io.Writer.Allocating.init(a);
-        errdefer std.debug.print("{s}", .{out.written()});
-        try t.expectEqual(code, try run(t.io, .{ .dir = given }, &.{}, &out.writer));
-    }
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(42, try run(t.io, .{ .dir = root }, &.{ inside, outside, secret, "/etc/passwd" }, &out.writer));
+    // Its first check writes the first name, which a file alone may not.
+    try t.expectEqual(1, try run(t.io, .{ .dir = file }, &.{ beside, outside, secret, "/etc/passwd" }, &out.writer));
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "outside", .{}));
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "app/src/beside", .{}));
-    try tmp.dir.access(t.io, "app/inside", .{});
+    try t.expectEqual(3, (try tmp.dir.statFile(t.io, "app/inside", .{})).size);
+    try t.expectEqual(1, (try tmp.dir.readFileAlloc(t.io, "secret", a, .limited(8))).len);
+}
+
+test "rust.check build writes a program for every target from any machine" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "app/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
+        \\#![no_main]
+        \\#![feature(lang_items)]
+        \\#[lang = "panic_cannot_unwind"] fn stuck() -> ! { loop {} }
+        \\#[lang = "eh_personality"] fn personality() {}
+        \\unsafe extern "C" { fn abs(x: i32) -> i32; }
+        \\// Without a library nothing says what a panic does, so this calls no Rust function.
+        \\#[cfg(target_os = "macos")] const SYSTEM: i32 = 1;
+        \\#[cfg(target_os = "linux")] const SYSTEM: i32 = 2;
+        \\#[cfg(target_arch = "x86_64")] const MACHINE: i32 = 10;
+        \\#[cfg(target_arch = "aarch64")] const MACHINE: i32 = 20;
+        \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 { unsafe { abs(-SYSTEM - MACHINE) } }
+    });
+    const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    for (std.enums.values(Target), [_]S{ "\xcf\xfa\xed\xfe", "\x7fELF", "\x7fELF" }, [_]u8{ 21, 22, 12 }) |target, magic, code| {
+        const file = try std.fs.path.join(a, &.{ root, @tagName(target) });
+        var out = Io.Writer.Allocating.init(a);
+        errdefer std.debug.print("{t}: {s}", .{ target, out.written() });
+        try t.expectEqual(0, try build(t.io, .{ .dir = root, .output = file, .target = target }, &out.writer));
+        const bytes = try tmp.dir.readFileAlloc(t.io, try std.fs.path.join(a, &.{ "app", @tagName(target) }), a, .unlimited);
+        try t.expectEqualStrings(magic, bytes[0..4]);
+        if (target != Target.host) {
+            try t.expectError(error.GapConfinedRunner, run(t.io, .{ .dir = root, .target = target }, &.{}, &out.writer));
+            continue;
+        }
+        const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
+        try @import("../fast/exits.zig").expect(a, file, &.{}, got.term, code);
+    }
 }

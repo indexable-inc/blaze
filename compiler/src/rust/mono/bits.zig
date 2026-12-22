@@ -9,6 +9,10 @@ pub const Op = @import("../code/lanes.zig").Bit;
 
 const Int = struct { bits: u8, signed: bool, unsigned: T };
 fn int(ts: ty.Types, t: T) !Int {
+    if (ts.tag(t) == .arbitrary_int) {
+        const v = ts.get(t).arbitrary_int.value;
+        return .{ .bits = v.bits, .signed = v.signed, .unsigned = try ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = v.bits, .signed = false } } }) };
+    }
     if (ts.tag(t) != .prim) return error.GapNonInteger;
     return switch (ts.get(t).prim) {
         .u8 => .{ .bits = 8, .signed = false, .unsigned = t },
@@ -119,10 +123,38 @@ fn Emit(comptime R: type) type {
     };
 }
 
+/// Counts the bits of an odd width in the integer that stores it.
+fn count(r: anytype, block: *g.BlockInfo, op: Op, x: g.Operand, info: Int, dest: T) !g.Rvalue {
+    const size = std.math.ceilPowerOfTwoAssert(u8, @max(8, info.bits));
+    const word: T = switch (size) {
+        8 => .prim(.u8),
+        16 => .prim(.u16),
+        32 => .prim(.u32),
+        64 => .prim(.u64),
+        128 => .prim(.u128),
+        else => unreachable,
+    };
+    const e: Emit(@TypeOf(r)) = .{ .r = r, .block = block, .t = word, .width = size };
+    const v = try e.cast(word, try e.cast(info.unsigned, x));
+    const n = switch (op) {
+        .count_ones => try e.ones(v),
+        .leading_zeros => try e.bin(.sub, try e.leading(v), try e.lit(size - info.bits)),
+        // A one above the value stops the count at the width.
+        .trailing_zeros => blk: {
+            const stopped = try e.bin(.bit_or, v, try e.lit(@as(u128, 1) << @intCast(info.bits)));
+            break :blk try e.ones(try e.bin(.bit_and, try e.not(stopped), try e.bin(.sub, stopped, try e.lit(1))));
+        },
+        .swap_bytes, .reverse_bits, .rotate_left, .rotate_right => return error.GapIntegerWidth,
+        .saturating_add, .saturating_sub => unreachable,
+    };
+    return if (word == dest) .{ .use = n } else .{ .cast = .{ .kind = .int_to_int, .value = n, .ty = dest } };
+}
+
 /// `r` supplies locals and constants. The result has type `dest`.
 pub fn lower(r: anytype, block: *g.BlockInfo, op: Op, args: []const g.Operand, t: T, dest: T) !g.Rvalue {
     const info = try int(r.ts, t);
     const saturating = op == .saturating_add or op == .saturating_sub;
+    if (!saturating and r.ts.tag(t) == .arbitrary_int) return count(r, block, op, args[0], info, dest);
     // Counts and rotations are the same for either sign.
     const e: Emit(@TypeOf(r)) = .{ .r = r, .block = block, .t = if (saturating) t else info.unsigned, .width = info.bits };
     const x = if (e.t == t) args[0] else try e.cast(e.t, args[0]);

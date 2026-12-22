@@ -22,7 +22,7 @@ const solve = @import("../../types/solve/root.zig");
 const evidence = @import("../../types/solve/bounds.zig");
 const outlives = @import("../../types/outlives.zig");
 const query = @import("../../types/query.zig");
-const variance = @import("variance.zig");
+const variance = @import("../../types/variance.zig");
 const Way = variance.Way;
 const Def = ids.Def;
 const T = ty.Term;
@@ -44,9 +44,8 @@ pub const Rigid = struct { node: Node, placeholder: bool = false, thread: bool =
 pub const Paid = IdMap(struct { def: Def, need: outlives.Need, args: T }, void);
 
 /// A lifetime that a closure body and the body around it both know: `'static`,
-/// a rigid node of their common bounds, a hidden region of the closure's type, a lifetime
-/// that the signature of the function around both binds, or a generic type.
-pub const End = union(enum) { static, shared: u32, hidden: u32, named: u32, subject: T };
+/// a rigid node of their common bounds, a hidden region of the closure's type, or a generic type.
+pub const End = union(enum) { static, shared: u32, hidden: u32, subject: T };
 /// `from` must outlive `to` for the body of a closure to be right.
 /// `guess` as for an `Edge`.
 pub const Need = struct { from: End, to: End, guess: bool };
@@ -101,9 +100,8 @@ pub fn Constraints(comptime Q: type) type {
         /// The region that each borrow statement creates.
         borrows: []?Node = &.{},
         generic: ty.List = .no_args,
+        /// The late-bound lifetimes of the item: a closure in it can name them too.
         late: ty.List = .no_args,
-        /// In a closure, what the function around it calls `late`: made when the body names one.
-        around: ?struct { start: usize, list: ty.List } = null,
         /// The bounds of the body's owner and everything they imply.
         env: []const Row = &.{},
         erased_env: T = .no_args,
@@ -570,7 +568,7 @@ pub fn Constraints(comptime Q: type) type {
             if (k == .via and p != .via) return s.relate(x, k.via.ty, w, depth);
             const elem = [2]?T{ element(p), element(k) };
             if (elem[0] != null and elem[1] != null) return s.relate(elem[0].?, elem[1].?, w, depth);
-            if (k == .alias and k.alias.kind == .opaque_ and !(p == .alias and p.alias.def == k.alias.def) and query.definer(s.q, k.alias.def) == s.b.owner)
+            if (k == .alias and k.alias.kind == .opaque_ and !(p == .alias and p.alias.def == k.alias.def) and query.defines(s.q, s.b.owner, k.alias.def))
                 return s.define(x, k.alias.def, k.alias.args);
             if (std.meta.activeTag(p) != std.meta.activeTag(k)) return s.differ(x, y);
             switch (p) {
@@ -1417,9 +1415,7 @@ pub fn Constraints(comptime Q: type) type {
         }
         /// The source gives the place this type.
         fn ascribe(s: *S, p: g.Place, t: T, w: Way) !void {
-            const before = s.guess;
-            defer s.guess = before;
-            const wanted = try s.said(t);
+            const wanted = try s.declared(t, .fresh);
             try s.formed(wanted, 0);
             try s.relate(try s.place(p), wanted, w, 0);
         }
@@ -1468,54 +1464,11 @@ pub fn Constraints(comptime Q: type) type {
             }
             return t;
         }
-        const OnlyStatic = struct {
-            s: *S,
-            pub fn visit(w: *OnlyStatic, t: T) anyerror!T {
-                const ts = w.s.ts;
-                if (t == T.re_static or !ts.flags(t).has_region) return t;
-                return if (ty.isRegion(ts.tag(t))) .re_erased else fold.mapChildren(ts, t, w);
-            }
-        };
-        /// What the source says inside the body. How a capture relates to a lifetime that a closure
-        /// names from outside is for the body around it to prove. A coroutine cannot ask, so what it
-        /// says is a guess.
-        fn said(s: *S, t: T) !T {
-            if (s.q.kind(s.b.owner) != .closure) return s.declared(t, .fresh);
-            if (s.own_hidden.len != 0) {
-                const inner = try fold.subst(s.ts, t, s.generic);
-                return s.land(if (s.ts.flags(inner).outer == 0) inner else try fold.open(s.ts, inner, try s.namedAround()), .fresh);
-            }
-            var keep: OnlyStatic = .{ .s = s };
-            const kept = try keep.visit(t);
-            if (kept != t) s.guess = true;
-            return s.land(kept, .fresh);
-        }
-        /// The lifetimes that the signature of the function around a closure binds.
-        fn namedAround(s: *S) !ty.List {
-            if (s.q.kind(s.b.owner) != .closure) return s.late;
-            if (s.around) |x| return x.list;
-            var item = s.b.owner;
-            for (0..64) |_| {
-                item = s.q.parent(item) orelse return error.InvalidAnnotation;
-                if (s.q.kind(item) != .closure) break;
-            } else return error.GapRegionParentDepth;
-            switch (s.q.kind(item)) {
-                .fn_, .assoc_fn => {},
-                else => return error.InvalidAnnotation,
-            }
-            const start = s.rigid.items.len;
-            const list = try s.a.alloc(Arg, (try s.q.signature(item)).regions);
-            for (list) |*arg| arg.* = .of(.region, try s.term(try s.universal()));
-            s.around = .{ .start = start, .list = try s.ts.list(list) };
-            return s.around.?.list;
-        }
-        /// The arguments of `def` have the lifetimes that the source gives them.
+        /// The arguments of `def` have the lifetimes that the source gives them, in types that are well formed.
         fn follow(s: *S, r: g.WrittenRange, def: Def, args: T) !void {
-            if (r.len == 0) return;
-            const before = s.guess;
-            defer s.guess = before;
             for (s.b.written[r.start..][0..r.len]) |w| {
-                const wanted = try s.said(w.ty);
+                const wanted = try s.declared(w.ty, .fresh);
+                try s.formed(wanted, 0);
                 switch (w.is) {
                     .args => {
                         const given = s.ts.items(wanted);
@@ -1534,8 +1487,6 @@ pub fn Constraints(comptime Q: type) type {
                     },
                     // `args` has those that the closure has.
                     .signature => {
-                        // Nothing would tie a closure's signature to a lifetime that this one cannot name.
-                        if (s.guess) return error.GapRegionAnnotation;
                         const given = s.ts.items(wanted);
                         const have = s.ts.items(args);
                         if (given.len != have.len) return error.InvalidAnnotation;
@@ -1716,7 +1667,6 @@ pub fn Constraints(comptime Q: type) type {
                 .static => static,
                 .shared => |i| s.rigid.items[i].node,
                 .hidden => |i| s.free(mine[i].term()),
-                .named => |i| s.free(s.ts.items(try s.namedAround())[i].term()),
                 .subject => |t| s.subject(t),
             };
         }
@@ -1757,7 +1707,13 @@ pub fn Constraints(comptime Q: type) type {
                 .cast => |v| try s.cast(v.kind, try s.operand(v.value), into),
                 inline .binary, .checked, .unchecked => |v| {
                     const left = try s.operand(v.lhs);
-                    _ = try s.operand(v.rhs);
+                    const right = try s.operand(v.rhs);
+                    // Compared pointers have one type in common.
+                    if (s.ts.tag(left) == .ptr and s.ts.tag(right) == .ptr and !try s.quiet(left)) {
+                        const common = try s.land(try s.erase(left), .fresh);
+                        try s.sub(left, common);
+                        try s.sub(right, common);
+                    }
                     if (!try s.quiet(into)) try s.sub(left, into);
                 },
                 .unary => |v| {
@@ -1782,6 +1738,19 @@ pub fn Constraints(comptime Q: type) type {
                 if (arg.sort == .region) arg.* = .of(.region, try s.term(try s.universal())) else if (instance) arg.* = .of(arg.sort, try s.land(arg.term(), .universal));
             }
             s.generic = try s.ts.list(args);
+            // Every body of a family makes the same nodes in the same order, so that a closure can owe a
+            // relation between them to the body around it.
+            switch (s.q.kind(item)) {
+                .fn_, .assoc_fn => {
+                    const late = try s.a.alloc(Arg, (try s.q.signature(item)).regions);
+                    for (late) |*arg| arg.* = .of(.region, try s.term(try s.universal()));
+                    s.late = try s.ts.list(late);
+                },
+                else => {},
+            }
+            for (args) |arg| if (arg.sort == .ty and s.ts.tag(arg.term()) == .param) {
+                _ = try s.subject(arg.term());
+            };
             var preds: std.ArrayList(T) = .empty;
             var erased: std.ArrayList(Arg) = .empty;
             var d = item;
@@ -1959,9 +1928,6 @@ pub fn Constraints(comptime Q: type) type {
             switch (s.q.kind(owner)) {
                 .fn_, .assoc_fn => {
                     const sig = try s.q.signature(owner);
-                    const late = try s.a.alloc(Arg, sig.regions);
-                    for (late) |*arg| arg.* = .of(.region, try s.term(try s.universal()));
-                    s.late = try s.ts.list(late);
                     const tys = s.ts.items(s.ts.get(try s.declared(sig.sig, .unknown)).sig.tys);
                     // The last input of a future is the context of one poll.
                     const own_params = params.len - @intFromBool(s.coroutine);
@@ -2015,8 +1981,7 @@ pub fn Constraints(comptime Q: type) type {
                     }
                     const late = try s.a.alloc(Arg, (try s.q.callable(owner)).signature.regions);
                     for (late) |*arg| arg.* = .of(.region, try s.term(try s.universal()));
-                    s.late = try s.ts.list(late);
-                    const tys = s.ts.items(try s.signed(if (k == .ref) k.ref.ty else params[0], s.late));
+                    const tys = s.ts.items(try s.signed(if (k == .ref) k.ref.ty else params[0], try s.ts.list(late)));
                     if (tys.len != params.len) return error.GapRegionSignature;
                     for (tys[0 .. tys.len - 1], params[1..]) |x, y| {
                         const first = s.nodes;

@@ -252,6 +252,10 @@ fn compare(ts: ty.Types, source: []const u8, division: bool) !void {
 }
 
 pub fn runCases(ts: ty.Types, body: *const g.Body, division: bool) !void {
+    return runSome(ts, body, division, 2048);
+}
+/// Every pair of edge values, then `count` random pairs.
+pub fn runSome(ts: ty.Types, body: *const g.Body, division: bool, count: usize) !void {
     var module: ssa.Module = .{};
     defer module.deinit(t.allocator);
     try module.functions.ensureUnusedCapacity(t.allocator, 1);
@@ -270,7 +274,7 @@ pub fn runCases(ts: ty.Types, body: *const g.Body, division: bool) !void {
     const high = @as(u64, 1) << @intCast(width - 1);
     const edges = [_]u64{ 0, 1, 2, 63, 64, 65, high, high - 1, mask };
     const boundary = edges.len * edges.len;
-    for (0..boundary + 2048) |i| {
+    for (0..boundary + count) |i| {
         defer _ = scratch.reset(.retain_capacity);
         const x = if (i < boundary) edges[i / edges.len] else rng.int(u64);
         var y = if (i < boundary) edges[i % edges.len] else rng.int(u64);
@@ -514,7 +518,7 @@ pub fn checkC(comptime convention: Target, ts: ty.Types, target: usize, kinds: [
     } };
     try t.expectError(error.GapAbi, lower(a, ts, &caller));
     var module: ssa.Module = .{};
-    const id = try module.addFunction(a, try api.lowerWith(a, ts, &caller, .{ .c_abi = abi, .target = convention }));
+    const id = try module.addFunction(a, try api.lowerWith(a, ts, &caller, .{ .c_abi = .only(abi), .target = convention }));
     var code = try publishAbi(a, &module, convention);
     defer code.deinit();
     const run = try code.getFn(*const fn (usize, u64, u64) callconv(callerConvention(convention)) u64, id);
@@ -629,5 +633,4 @@ test {
     _ = @import("constants.zig");
     _ = @import("records.zig");
     _ = @import("../../codegen/macho.zig");
-    _ = @import("../../codegen/elf64.zig");
 }

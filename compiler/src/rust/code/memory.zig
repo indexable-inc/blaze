@@ -5,6 +5,7 @@ const A = std.mem.Allocator;
 
 pub const Error = A.Error || error{
     AllocationTooLarge,
+    ConstantCycle,
     TooManyAllocations,
     InvalidAlignment,
     InvalidScalarWidth,
@@ -32,6 +33,8 @@ const Allocation = struct {
     alignment: u32,
     live: bool = true,
     frozen: bool = false,
+    /// A static that is still being evaluated. It has an address and no value.
+    pending: bool = false,
 };
 
 // Tag each byte so that copying a packed pointer in pieces preserves it.
@@ -118,6 +121,7 @@ pub const Memory = struct {
         if (p.offset > info.size or size > info.size - p.offset) return error.OutOfBounds;
         if (info.alignment < alignment or p.offset % alignment != 0) return error.Misaligned;
         if (writing and info.frozen and size != 0) return error.ReadOnly;
+        if (info.pending and size != 0) return error.ConstantCycle;
         return info.start + @as(usize, @intCast(p.offset));
     }
 
@@ -129,6 +133,12 @@ pub const Memory = struct {
     pub fn immutable(self: *Memory, a: A, bytes: []const u8, alignment: u32) Error!Pointer {
         const base = try self.initialized(a, bytes, alignment);
         try self.freeze(base);
+        return base;
+    }
+
+    pub fn pending(self: *Memory, a: A, size: u64, alignment: u32) Error!Pointer {
+        const base = try self.alloc(a, size, alignment);
+        self.allocations.items[base.id - 1].pending = true;
         return base;
     }
 

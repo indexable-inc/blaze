@@ -228,7 +228,7 @@ pub const Miss = struct {
     }
 };
 
-pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiver: ?T, from: enum { all, own }, miss: *Miss) !?Candidate {
+pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiver: ?T, from: enum { all, own, scope }, miss: *Miss) !?Candidate {
     const target = receiver orelse base;
     const kind = c.ts.get(base);
     if (comptime @hasField(@TypeOf(c.q.*), "db")) {
@@ -248,7 +248,7 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
         if (source == .inherent and (kind == .param or kind == .alias or kind == .infer)) continue;
         // A bound on an associated type does not bring its trait into scope.
         if (source == .bound and kind != .param and kind != .dynamic) continue;
-        if (source == .scope and from == .own) continue;
+        if (from != .all and (source == .scope) != (from == .scope)) continue;
         var buf: [2048]u8 = undefined;
         var chosen: ?Candidate = null;
         const is_trait = source != .inherent;
@@ -269,7 +269,10 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
                         const args = c.ts.items(kind.adt.args);
                         if (args.len != 0 and c.ts.tag(args[0].term()) == .slice) continue;
                     }
-                } else if (!is_trait) _ = try c.q.impl(parent);
+                } else if (!is_trait) {
+                    if (comptime @hasDecl(@TypeOf(c.q.*), "links")) if (!c.q.links(c.b.owner, item)) continue;
+                    _ = try c.q.impl(parent);
+                }
                 const candidate: Candidate = .{ .item = item, .parent = parent, .is_trait = is_trait, .self = if (source == .bound) base else null };
                 if (try attempt(c, s, at, target, candidate, receiver != null, false) == null) continue;
                 if (!is_trait) {
@@ -352,7 +355,9 @@ pub fn resolved(c: anytype, e: Expr, def: Def, args: T) !T {
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = def, .args = args } };
     return switch (c.q.kind(def)) {
         .fn_, .assoc_fn => c.ts.make(.{ .fn_def = .{ .def = def, .args = args } }),
-        .constructor, .static, .const_, .assoc_const => instantiate(c, def, args),
+        .constructor => instantiate(c, def, args),
+        // The written type can name a constant or a projection in any part: `[u8; N]`.
+        .static, .const_, .assoc_const => calls.deferProjections(c, e, try instantiate(c, def, args)),
         else => error.ValueItemKind,
     };
 }
@@ -484,14 +489,16 @@ fn ownerArgs(p: *const hir.Path) ?*const hir.Path.Args {
     return if (p.args.len != 0 and p.args[0].on_owner) &p.args[0] else null;
 }
 
+/// `<T as Tr>` gives omitted arguments their defaults; `Tr::f` infers them.
+const none: hir.Path.Args = .{ .segment = 0, .on_owner = true, .explicit = &.{}, .inferred_lifetimes = true };
+
 fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T, p: *const hir.Path) !T {
     for ((try c.q.trait(tr)).items) |d| {
         if (c.q.name(d) != name or !isValue(c.q, d)) continue;
         const result = try direct(c, e, d, subject);
         const args = c.resolution[@backingInt(e)].item.args;
-        // `<T as Tr>` gives omitted arguments their defaults; `Tr::f` infers them.
-        const none: hir.Path.Args = .{ .segment = 0, .on_owner = true, .explicit = &.{}, .inferred_lifetimes = true };
-        const syntax = ownerArgs(p) orelse if (p.base == .qualified) &none else return result;
+
+        const syntax = if (p.base == .qualified) p.base.qualified.args orelse &none else ownerArgs(p) orelse return result;
         try c.annotate(try explicit(c, e, tr, args, syntax), .{ .args = e });
         return result;
     }
@@ -511,6 +518,7 @@ fn chain(c: anytype, e: Expr, p: *const hir.Path) !Base {
             const self: Base = .{ .raw = try c.lowered(q.self), .ty = c.ty_nodes[@backingInt(q.self)] };
             const args = try calls.freshArgs(c, q.trait);
             if (!try eq(&c.table, c.ts.items(args)[0].term(), self.ty)) return error.TraitSubject;
+            try c.annotate(try explicit(c, e, q.trait, args, q.args orelse &none), .{ .args = e });
             trait = .{ .def = q.trait, .args = args };
             named = .{ .def = q.trait, .args = try replaced(c, args, &.{.of(.ty, self.raw)}) };
             break :blk self;

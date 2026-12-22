@@ -109,7 +109,7 @@ fn composite(ts: ty.Types, t: ty.Ty) bool {
     };
 }
 
-fn load(c: *C, t: ty.Ty, base: V) !Value {
+pub fn load(c: *C, t: ty.Ty, base: V) !Value {
     if (!composite(c.ts, t)) {
         if (slices.fat(c.ts, c.records, t) or lower.wide(c.ts, t)) return .{ .pair = .{ .lo = try c.b.load64(base, 0), .hi = try c.b.load64(base, 8) } };
         return .{ .word = try (try places.Home.init(c, t, base, 0)).load(c.b) };
@@ -205,7 +205,7 @@ pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand, fields: []con
 pub fn layoutOf(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !layout.Layout {
     if (empty(t)) return .{};
     return switch (ts.get(ts.bare(t))) {
-        .prim => |p| layout.primitive(p),
+        .prim, .arbitrary_int => layout.widths.scalar(ts, t),
         .fn_def => .{},
         .array => arrays.shape(ts, table, t),
         .adt, .closure => (try records.lookup(table, t)).info,
