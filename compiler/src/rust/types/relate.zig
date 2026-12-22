@@ -8,7 +8,7 @@ const infer = @import("infer.zig");
 const Table = infer.Table;
 const Term = ty.Term;
 const Bounds = std.ArrayList(ty.Pred);
-pub const Error = infer.Error || error{ RelationOverflow, HigherRankedSubtype, MissingAdtVariance, EscapingAliasBinder };
+pub const Error = infer.Error || fold.Error || error{ RelationOverflow, HigherRankedSubtype, MissingAdtVariance, EscapingAliasBinder };
 
 pub fn eq(table: *Table, a: Term, b: Term) Error!bool {
     if (a == b) return true;
@@ -57,6 +57,9 @@ fn relate(table: *Table, left: Term, right: Term, bounds: ?*Bounds, depth: u32) 
     if (tag != ts.tag(b)) return false;
     const x = ts.get(a);
     const y = ts.get(b);
+    // One pointer type is a subtype of another by its binder. A body leaves that to flow.
+    if (tag == .fn_ptr and table.erased and x.fn_ptr.regions != 0 and x.fn_ptr.regions == y.fn_ptr.regions)
+        return relate(table, try fold.erase(ts, x.fn_ptr.sig), try fold.erase(ts, y.fn_ptr.sig), bounds, depth + 1);
     if (bounds) |out| switch (x) {
         .ref => |p| {
             const q = y.ref;

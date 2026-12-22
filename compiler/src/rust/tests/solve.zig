@@ -346,6 +346,9 @@ test "rust.body an object with for<'a> takes what holds for every lifetime" {
         \\ fn call<R>(_:&dyn Fn(&u8)->R)->R{loop{}} fn get(x:&u8)->u8{*x} fn wide(x:&u16)->u8{0} fn long(x:&'static u8)->u8{0}
         \\ struct Own<T:?Sized>(T); #[lang="coerce_unsized"] trait CoerceUnsized<T>{} impl<T:?Sized+Unsize<U>,U:?Sized> CoerceUnsized<Own<U>> for Own<T>{} fn own<T>(x:T)->Own<T>{Own(x)}
         \\ trait Send{} impl Send for u8{} trait P<'a>{fn put(&self,x:&'a u8)->&'a u8;} struct S; impl<'a> P<'a> for S{fn put(&self,x:&'a u8)->&'a u8{x}} fn takes(_:&dyn for<'a> P<'a>){}
+        \\ fn two(_:&dyn Fn(&u8,&'static u8)->u8)->u8{0} fn half(_:&u8,_:&'static u8)->u8{0} fn both(_:&'static u8,_:&'static u8)->u8{0}
+        \\ fn by<'x>(_:&dyn Fn(&u8,&'x u8)->u8)->u8{0} fn own2<'x:'x>(_:&u8,_:&'x u8)->u8{0} fn own1<'x:'x>(_:&'x u8,_:&'x u8)->u8{0}
+        \\ struct U; impl P<'static> for U{fn put(&self,x:&'static u8)->&'static u8{x}} struct V<'v>(&'v u8); impl<'v> P<'v> for V<'v>{fn put(&self,x:&'v u8)->&'v u8{x}}
     ;
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f()->u8{call(&get)}", null },
@@ -358,6 +361,17 @@ test "rust.body an object with for<'a> takes what holds for every lifetime" {
         .{ "fn f(){takes(&S)}", null },
         .{ "fn f()->u8{call(&wide)}", .unsatisfied_bound },
         .{ "fn f()->u8{call(&long)}", .unsatisfied_bound },
+        .{ "fn f<'x>(p:fn(&'x u8)->u8)->u8{call(&p)}", .unsatisfied_bound },
+        .{ "fn f(p:fn(&u8)->u8)->u8{call(&p)}", null },
+        .{ "fn f()->u8{two(&half)}", null },
+        .{ "fn f()->u8{two(&both)}", .unsatisfied_bound },
+        .{ "fn f<'x>()->u8{by(&own2::<'x>)}", null },
+        .{ "fn f<'x>()->u8{by(&own1::<'x>)}", .unsatisfied_bound },
+        .{ "fn f(p:fn(&u8,&'static u8)->u8)->u8{two(&p)}", null },
+        .{ "fn f(p:fn(&'static u8,&u8)->u8)->u8{two(&p)}", .unsatisfied_bound },
+        .{ "fn f(g:fn(&u8,&'static u8)){h(g)} fn h<F:Fn(&u8,&u8)>(f:F){}", .unsatisfied_bound },
+        .{ "fn f(){takes(&U)}", .unsatisfied_bound },
+        .{ "fn f<'x>(v:&V<'x>){takes(v)}", .unsatisfied_bound },
         .{ "fn f()->u16{call::<u16>(&get)}", .unsatisfied_bound },
         .{ "fn f<F:Fn(&u16)->u8>(g:F)->Own<dyn Fn(&u8)->u8>{own(g)}", .unsatisfied_bound },
         .{ "fn f(){takes(&1u8)}", .unsatisfied_bound },

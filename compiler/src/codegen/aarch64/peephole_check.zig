@@ -81,7 +81,7 @@ const Path = struct {
     side: Side,
     from: u32,
     steps: u32 = 0,
-    calls: [8]u32 = undefined,
+    calls: [1]u32 = undefined,
     n_calls: u32 = 0,
     known: [16]Condition = undefined,
     n_known: u32 = 0,
@@ -533,7 +533,8 @@ const Check = struct {
         while (pos < n) : (pos += 1) {
             const x = try c.fetch(false, pos);
             if (x.kind == .jump or x.kind == .cond) leader[try c.target(false, x)] = true;
-            if (x.kind == .cond or x.kind == .jump or x.kind == .ret or x.kind == .trap) leader[pos + 1] = true;
+            // Cutting after each call keeps a path short, however many calls a block has.
+            if (x.kind == .cond or x.kind == .jump or x.kind == .ret or x.kind == .trap or c.call_at[pos] != NONE) leader[pos + 1] = true;
         }
         c.cut = leader[0..n];
         c.live = try c.a.alloc(Mask, n);

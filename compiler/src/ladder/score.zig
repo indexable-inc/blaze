@@ -48,7 +48,7 @@ pub const Report = struct {
 
     fn summarize(report: *Report, w: *Io.Writer, previous: ?*const ledger.Table) !void {
         try w.writeAll("Every crate here compiles with rustc, so each `wrong` is a bug of ours. blocked: something before it failed.\n");
-        try w.print("{s:<8}{s:<10}{s:<8}{s:>9}{s:>8}{s:>8}{s:>9}{s:>10}{s:>9}{s:>11}  clean roots before\n", .{ "rung", "units", "group", "ok", "gap", "wrong", "blocked", "total", "clean", "worker ms" });
+        try w.print("{s:<8}{s:<10}{s:<8}{s:>9}{s:>8}{s:>8}{s:>9}{s:>10}{s:>9}{s:>11}{s:>9}  clean roots before\n", .{ "rung", "units", "group", "ok", "gap", "wrong", "blocked", "total", "clean", "worker ms", "G instr" });
         var blockers: std.StringArrayHashMapUnmanaged(Blocker) = .empty;
         for (rungs) |rung| for (std.enums.values(ledger.Group)) |group| {
             const roots = report.table.getPtr(group);
@@ -62,6 +62,7 @@ pub const Report = struct {
                 sum.total += cell.total;
                 sum.done += cell.done;
                 sum.ns += cell.ns;
+                sum.instructions += cell.instructions;
                 ok += root.rows.ok.getPtrConst(rung).items.len;
                 clean += @intFromBool(root.clean(rung));
                 if (previous) |old| if (old.getPtrConst(group).getPtr(name)) |before| {
@@ -89,7 +90,8 @@ pub const Report = struct {
                 .items, .bodies, .flow, .code => sum.total -| known,
                 .lex, .syntax, .graph, .names, .run, .reject => marks.get(.blocked),
             };
-            try w.print("{t:<8}{s:<10}{t:<8}{d:>9}{d:>8}{d:>8}{d:>9}{d:>10}{d:>5}/{d:<3}{d:>11}  ", .{ rung, units.get(rung), group, good, marks.get(.gap), marks.get(.wrong), blocked, sum.total, clean, roots.count(), sum.ns / std.time.ns_per_ms });
+            try w.print("{t:<8}{s:<10}{t:<8}{d:>9}{d:>8}{d:>8}{d:>9}{d:>10}{d:>5}/{d:<3}{d:>11}", .{ rung, units.get(rung), group, good, marks.get(.gap), marks.get(.wrong), blocked, sum.total, clean, roots.count(), sum.ns / std.time.ns_per_ms });
+            if (sum.instructions != 0) try w.print("{d:>9.1}  ", .{@as(f64, @floatFromInt(sum.instructions)) / 1e9}) else try w.print("{s:>9}  ", .{"-"});
             if (previous != null) try w.print("{d}\n", .{clean_before}) else try w.writeAll("-\n");
         };
         std.mem.sortUnstable(Blocker, blockers.values(), {}, Blocker.less);
@@ -156,7 +158,7 @@ test "rust.session score counts gaps apart from errors and ranks single blockers
     errdefer std.debug.print("{s}", .{out.written()});
     try t.expect(std.mem.indexOf(u8, out.written(), "2/3 wrong bodies one") != null);
     var fields = std.mem.tokenizeScalar(u8, out.written()[std.mem.indexOf(u8, out.written(), "bodies  bodies    corpus").?..], ' ');
-    for ([_]S{ "bodies", "bodies", "corpus", "3", "1", "3", "5", "12", "0/3" }) |want| try t.expectEqualStrings(want, fields.next().?);
+    for ([_]S{ "bodies", "bodies", "corpus", "3", "1", "3", "5", "12", "0/3", "0", "-" }) |want| try t.expectEqualStrings(want, fields.next().?);
     try t.expectError(error.AllRequiresScore, @import("mod.zig").command(a, t.io, &.{"--all"}, &out.writer));
     try t.expectError(error.ScoreUsesPinnedInputs, @import("mod.zig").command(a, t.io, &.{ "--score", "--rung=items" }, &out.writer));
 }

@@ -121,3 +121,43 @@ test "rust.types.solve match an impl header around the associated types in it" {
         try t.expectEqual(case[1], try check(case[0] ++ " " ++ defs));
     }
 }
+
+test "rust.types.solve each part of a goal waits for what the other parts decide" {
+    const check = @import("../solve.zig").check;
+    const defs = " #[lang=\"sized\"] trait S{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"copy\"] trait Cy{} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} " ++
+        "#[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A:Tu>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait M<A:Tu>:O<A>{} " ++
+        "trait P{type X;type E;} struct Bi<I>(I); struct Cp<T>(T); impl<I> P for Bi<I>{type X=Cp<I>;type E=u8;} trait Of<T>{} impl<I> Of<<Bi<I> as P>::X> for Bi<I>{} fn of<A:Of<B>,B>(){} fn same<A:P,B:P<E=A::E>>(){} " ++
+        "trait N{fn last(self)->u8 where Self:S;} impl<T> !N for [T]{} struct V<T>(T); impl<T> [T]{fn last(&self)->&T{loop{}}} impl<T> V<T>{fn new()->V<T>{loop{}} fn put(&self,t:T){} fn all(&self)->&[T]{loop{}}} " ++
+        "#[lang=\"add\"] trait A<R>{type Out;fn add(self,r:R)->Self::Out;} impl A<u8> for u8{type Out=u8;fn add(self,r:u8)->u8{r}} impl A<u32> for u32{type Out=u32;fn add(self,r:u32)->u32{r}} impl<'a> A<&'a str> for V<u8>{type Out=u8;fn add(self,r:&'a str)->u8{1}} " ++
+        "trait Id{type This:?S;} trait Tr{type A:Id<This:Cy>;} fn cp<T:Cy>(t:T){} fn id<T>(t:T)->T{t} fn call<F:M(u8)->u8>(f:F){} fn once<F:O(u8)->u8>(f:F)->F{f} fn mut_<F:M(u8)->u8>(f:F)->F{f} fn both<F:O(u8)->u8+M(u8)->u8>(f:F)->F{f} enum K{L{a:V<u8>,b:u8},R(u8)} struct G<T:?S>(*const T); type Ga<T>=G<T>; impl<T:?S> G<T>{fn mk(){}} struct L<const Z:usize>(u8); const Z:usize=3; " ++
+        "#[lang=\"unsize\"] trait Un<T:?S>{} #[lang=\"coerce_unsized\"] trait Co<T>{} fn stat(x:&'static u8)->u8{1} fn take<X:O<(&'static u8,),Output=u8>>(x:X){} ";
+    const Code = @import("../../body/typed.zig").Code;
+    inline for ([_]struct { []const u8, ?Code }{
+        .{ "fn f<T>(){of::<Bi<T>,Cp<T>>()}", null },
+        .{ "fn f<T>(){of::<Bi<T>,Cp<u8>>()}", .unsatisfied_bound },
+        .{ "fn f<E,A:P<E=E>,B:P<E=E>>(){same::<A,B>()}", null },
+        .{ "fn f<E,X,A:P<E=E>,B:P<E=X>>(){same::<A,B>()}", .projection_mismatch },
+        .{ "fn f(){let v=V::new(); v.all().last(); v.put(1u8)}", null },
+        .{ "fn f(n:u32)->u32{let x=id(1); id(x)+n}", null },
+        .{ "fn f(n:u32)->u32{let x=1; let y:&u8=&x; x+n}", .mismatched_types },
+        .{ "fn f(v:V<u8>,s:&&str)->u8{v+s}", null },
+        .{ "fn f(v:V<u8>,s:&u8)->u8{v+s}", .mismatched_types },
+        .{ "fn f(k:K){call(|n|match k{K::L{b,..}=>b,K::R(b)=>b})}", null },
+        .{ "fn f(k:K){call(|n|{if let K::L{b,..}=k{b}else{n}})}", null },
+        .{ "fn f(k:K){call(|n|match k{K::L{a,b}=>b,K::R(b)=>b})}", .unsatisfied_bound },
+        .{ "fn f(k:K){call(|n|match {k}{K::L{b,..}=>b,K::R(b)=>b})}", .unsatisfied_bound },
+        .{ "fn f(){call(mut_(|n|n))}", null },
+        .{ "fn f(){call(both(|n|n))}", null },
+        .{ "fn f(){let c=|n:u8|n; call(once(c))}", null },
+        .{ "fn f(){call(once(|n|n))}", .unsatisfied_bound },
+        .{ "fn f<T:Tr>(x:<T::A as Id>::This) where <T::A as Id>::This:S{cp(x)}", null },
+        .{ "fn f<T:Tr>(x:T::A) where T::A:Id<This=T::A>{cp(x)}", .unsatisfied_bound },
+        .{ "fn f<T:?S>(){Ga::<T>::mk()}", null },
+        .{ "fn f(x:&'static L<Z>)->&'static L<3>{x}", null },
+        .{ "fn f(x:&'static L<Z>)->&'static L<4>{x}", .unsatisfied_bound },
+        .{ "fn f(){take(stat)}", null },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(case[1], try check(case[0] ++ defs));
+    }
+}
