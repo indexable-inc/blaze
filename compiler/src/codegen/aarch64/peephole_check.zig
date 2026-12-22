@@ -69,7 +69,28 @@ const Tag = enum(u32) {
     word_flags,
     word_memory,
 };
-const Term = struct { tag: Tag, a: u32 = NONE, b: u32 = NONE, c: u32 = NONE, k: u64 = 0 };
+const Term = struct {
+    tag: Tag,
+    a: u32 = NONE,
+    b: u32 = NONE,
+    c: u32 = NONE,
+    k: u64 = 0,
+
+    fn words(t: Term) [3]u64 {
+        return .{ @as(u64, @backingInt(t.tag)) << 32 | t.a, @as(u64, t.b) << 32 | t.c, t.k };
+    }
+    /// Every kind of term is hashed for each word of code, where a general byte hash took most of the check.
+    fn hash(t: Term) usize {
+        const w = t.words();
+        const r = std.math.mulWide(u64, w[0] ^ w[2] ^ 0x9e37_79b9_7f4a_7c15, w[1] ^ std.math.rotl(u64, w[2], 29) ^ 0xe703_7ed1_a0b4_28db);
+        return @intCast(@as(u64, @truncate(r)) ^ @as(u64, @truncate(r >> 64)));
+    }
+    fn eql(t: Term, u: Term) bool {
+        const x = t.words();
+        const y = u.words();
+        return x[0] == y[0] and x[1] == y[1] and x[2] == y[2];
+    }
+};
 /// Ids below this are what a register or memory held at the cut.
 const FRESH = 256;
 const MEMORY = 200;
@@ -139,7 +160,11 @@ pub fn run(gpa: Allocator, in: Input, fault: *Fault) Error!void {
         c.landing[c.call_at[l.returns - 1]] = @intCast(k);
     }
     try c.shape();
+    c.slots = try a.alloc(u32, 256);
     for (0..n) |p| if (c.cut[p]) {
+        // No path from another cut names a term of this one, so the table stays small.
+        c.terms.shrinkRetainingCapacity(FRESH);
+        @memset(c.slots, 0);
         var path = Path{ .side = .{ .r = undefined, .pos = @intCast(p) }, .from = @intCast(p) };
         for (&path.side.r, 0..) |*x, r| x.* = @intCast(r);
         try c.walk(&path);
@@ -158,7 +183,8 @@ const Check = struct {
     landing: []u32,
     notes: [2][]const ?Note,
     terms: std.ArrayListUnmanaged(Term) = .empty,
-    ids: std.AutoHashMapUnmanaged(Term, u32) = .empty,
+    /// Open addressing over `terms`. Zero is empty: that id is the symbol of a register.
+    slots: []u32 = &.{},
     path: *const Path = undefined,
 
     fn fail(c: *Check, kind: @FieldType(Fault, "kind")) Error {
@@ -169,12 +195,25 @@ const Check = struct {
     // ---- terms ----
 
     fn term(c: *Check, t: Term) Error!u32 {
-        const slot = try c.ids.getOrPut(c.a, t);
-        if (!slot.found_existing) {
-            slot.value_ptr.* = @intCast(c.terms.items.len);
-            try c.terms.append(c.a, t);
+        var at = t.hash() & (c.slots.len - 1);
+        while (c.slots[at] != 0) : (at = (at + 1) & (c.slots.len - 1)) {
+            if (t.eql(c.terms.items[c.slots[at]])) return c.slots[at];
         }
-        return slot.value_ptr.*;
+        const id: u32 = @intCast(c.terms.items.len);
+        try c.terms.append(c.a, t);
+        c.slots[at] = id;
+        if ((id - FRESH) * 2 >= c.slots.len) try c.widen();
+        return id;
+    }
+    fn widen(c: *Check) Error!void {
+        const slots = try c.a.alloc(u32, c.slots.len * 4);
+        @memset(slots, 0);
+        for (c.terms.items[FRESH..], FRESH..) |t, id| {
+            var at = t.hash() & (slots.len - 1);
+            while (slots[at] != 0) at = (at + 1) & (slots.len - 1);
+            slots[at] = @intCast(id);
+        }
+        c.slots = slots;
     }
     fn constant(c: *Check, v: u64) Error!u32 {
         return c.term(.{ .tag = .constant, .k = v });
