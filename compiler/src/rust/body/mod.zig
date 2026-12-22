@@ -165,6 +165,9 @@ test "rust.body expanded functions use item signatures" {
             \\impl Project for Wrap { type View=Pair; fn deref(&self)->&Pair {&self.0} }
             \\fn project(x:&Wrap)->u32 {x.x}
             \\fn convert(x:&Wrap)->&Pair {x}
+            \\struct Buffer([u32;4]);
+            \\impl Project for Buffer { type View=[u32;4]; fn deref(&self)->&[u32;4] {&self.0} }
+            \\fn indexed(x:&Buffer)->u32 {x[0]}
             \\trait Assoc { type X; }
             \\fn normalize<T:Assoc<X=u8>>(x:T::X)->u8 { x }
             \\struct Cell<T>(T);
@@ -201,5 +204,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(10, checked);
+    try std.testing.expectEqual(11, checked);
 }
