@@ -19,14 +19,26 @@ fn pointer(ts: ty.Types, v: T, m: ty.Mutability) !T {
 fn unsizes(c: anytype, e: E, a: T, b: T) !bool {
     const x = c.ts.get(c.table.shallow(a));
     const y = c.ts.get(c.table.shallow(b));
-    if (y == .dynamic and x != .dynamic and x != .infer) {
+    if (y == .dynamic and x != .infer and a != b) {
         const tr = c.q.lang(.unsize) orelse return error.MissingUnsize;
         const args = try c.ts.list(&.{ .of(.ty, a), .of(.ty, b) });
         const pred = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
         try c.pending.append(c.a, .{ .at = e, .pred = pred });
         return true;
     }
-    return x == .array and y == .slice and try eq(&c.table, x.array.elem, y.slice.elem);
+    if (x != .array or y != .slice) return false;
+    if (try eq(&c.table, x.array.elem, y.slice.elem)) return true;
+    if (!c.ts.flags(x.array.elem).has_alias and !c.ts.flags(y.slice.elem).has_alias) return false;
+    const normalize = @import("calls.zig").deferProjections;
+    const mark = c.pending.items.len;
+    const snap = c.table.snapshot();
+    var accepted = false;
+    defer if (accepted) c.table.commit(snap) else {
+        c.table.rollback(snap);
+        c.pending.shrinkRetainingCapacity(mark);
+    };
+    accepted = try eq(&c.table, try normalize(c, e, x.array.elem), try normalize(c, e, y.slice.elem));
+    return accepted;
 }
 
 pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
@@ -114,6 +126,15 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         if (try eq(&c.table, left, right)) {
             accepted = true;
             return c.table.shallow(right);
+        }
+    }
+    if (x == .adt and y == .adt and x.adt.def == y.adt.def) {
+        if (c.q.lang(.coerce_unsized)) |tr| {
+            const args = try c.ts.list(&.{ .of(.ty, a), .of(.ty, b) });
+            const pred = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
+            try c.pending.append(c.a, .{ .at = e, .pred = pred });
+            try c.adjust(e, .unsize, b);
+            return b;
         }
     }
     if (x == .ref and y == .ref and (c.ts.tag(x.ref.ty) == .adt or c.ts.tag(y.ref.ty) == .adt)) return operator.coerceReference(c, e, a, b);
@@ -297,7 +318,22 @@ fn enumCast(c: anytype, d: @import("../../ids.zig").Def) !bool {
     return true;
 }
 
-fn pointerCast(ts: ty.Types, a: T, b: T) bool {
+fn knownThin(c: anytype, t: T) !bool {
+    if (thin(c.ts, t)) return true;
+    if (lengthMetadata(c.ts, t) or c.ts.tag(t) == .dynamic) return false;
+    const tr = c.q.lang(.sized) orelse return error.MissingSized;
+    const solver = @import("../../types/solve/root.zig");
+    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try @import("calls.zig").environment(c));
+    return switch ((try s.require(tr, t)).status) {
+        .yes => true,
+        .no => false,
+        .ambiguous => error.UnknownPointerMetadata,
+        .overflow => error.ObligationOverflow,
+    };
+}
+
+fn pointerCast(c: anytype, a: T, b: T) !bool {
+    const ts = c.ts;
     const x = ts.get(a);
     const y = ts.get(b);
     if (y == .ptr) {
@@ -309,10 +345,10 @@ fn pointerCast(ts: ty.Types, a: T, b: T) bool {
         }
         if (x == .ptr and lengthMetadata(ts, x.ptr.ty) and lengthMetadata(ts, y.ptr.ty)) return true;
         if (x == .ptr and x.ptr.ty == y.ptr.ty) return true;
-        return thin(ts, y.ptr.ty) and (x == .ptr or integer(class(ts, a)) or x == .fn_ptr);
+        return (x == .ptr or integer(class(ts, a)) or x == .fn_ptr) and try knownThin(c, y.ptr.ty);
     }
     if (!integer(class(ts, b))) return false;
-    return x == .fn_ptr or (x == .ptr and thin(ts, x.ptr.ty));
+    return x == .fn_ptr or (x == .ptr and try knownThin(c, x.ptr.ty));
 }
 
 pub fn validate(c: anytype) !void {
@@ -339,7 +375,7 @@ pub fn validate(c: anytype) !void {
                 if (from == .other or to == .other) {
                     const left = c.ts.get(a);
                     const right = c.ts.get(b);
-                    if (pointerCast(c.ts, a, b)) {
+                    if (try pointerCast(c, a, b)) {
                         if (left == .ref and right == .ptr and left.ref.ty != right.ptr.ty)
                             try c.adjust(x.value, .array_to_ptr, b);
                         continue;

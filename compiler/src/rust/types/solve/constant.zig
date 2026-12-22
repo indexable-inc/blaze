@@ -58,7 +58,7 @@ fn expression(q: anytype, d: Def, n: tree.Index, expected: ty.Term, depth: u8) E
             const a = small(q.types, left) orelse return null;
             const b = small(q.types, right) orelse return null;
             // Target width isn't part of the item query. Fold only
-            // results identical on 32- and 64-bit targets.
+            // results identical on 16-, 32- and 64-bit targets.
             const result: u64 = switch (x.op) {
                 .add => a + b,
                 .mul => a * b,
@@ -70,7 +70,7 @@ fn expression(q: anytype, d: Def, n: tree.Index, expected: ty.Term, depth: u8) E
                 .bit_xor => a ^ b,
                 .shl, .shr, .eq, .ne, .lt, .le, .gt, .ge, .and_, .or_ => return null,
             };
-            if (result > 0xffffffff) return null;
+            if (result > 65535) return null;
             return try q.types.make(.{ .ct_int = .{ .ty = expected, .w0 = @intCast(result), .w1 = 0, .w2 = 0, .w3 = 0 } });
         },
         .lit => {},
@@ -83,7 +83,7 @@ fn expression(q: anytype, d: Def, n: tree.Index, expected: ty.Term, depth: u8) E
 
 fn small(ts: ty.Types, t: ty.Term) ?u64 {
     const v = ts.get(t).ct_int;
-    return if (v.w1 | v.w2 | v.w3 == 0) v.w0 else null;
+    return if (v.w1 | v.w2 | v.w3 == 0 and v.w0 <= 65535) v.w0 else null;
 }
 
 test "rust.types.solve scalar array lengths" {

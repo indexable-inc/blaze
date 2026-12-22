@@ -21,6 +21,9 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn f()->[u8;2*2]{[1,2,3,4]}", null },
+        .{ "fn f()->[u8;2*2]{[1,2,3]}", .mismatched_types },
+        .{ "fn f(x:[u8;4])->[u8;4]{same::<{2*2}>(x)} fn same<const N:usize>(x:[u8;N])->[u8;N]{x}", null },
         .{ "fn encode()->[u8;WIDTH]{pack([1,2,3])} const WIDTH:usize=SIZE; const SIZE:usize=3; fn pack(x:[u8;WIDTH])->[u8;SIZE]{x}", null },
         .{ "fn count(x:&Entry)->u8{match x{Entry::Func(_)=>1,_=>0}} enum Entry<'a>{Func(&'a Entry<'a>),List(&'a [Entry<'a>]),End}", null },
         .{ "fn leaf()->i32{take([1,2,3])} const N:usize=3; fn take(x:[u8;N])->i32{7}", null },
@@ -196,6 +199,17 @@ test "rust.body expanded functions use item signatures" {
             \\impl<'a> Wrapper<'a> { pub fn helper(&self)->u32{*self.0} }
             \\struct Wrapper<'a>(&'a u32);
             \\fn generated(w:&Wrapper)->u32{Wrapper::helper(w)}
+            \\fn cast<T,U>(p:*mut T)->*mut U { p as *mut U }
+            \\fn addr(p:*const Pair)->usize { p as usize }
+            \\#[lang="unsize"] trait Widen<T:?S> {}
+            \\trait Parent {}
+            \\trait Child: Parent {}
+            \\fn up(p:&dyn Child)->&dyn Parent { p }
+            \\fn projected<T:Assoc<X=u8>>(a:&[u8;2])->&[T::X] { a }
+            \\#[lang="coerce_unsized"] trait Convert<T> {}
+            \\struct Holder<T:?S>(*const T);
+            \\impl Convert<Holder<[u8]>> for Holder<[u8;4]> {}
+            \\fn widen(x:Holder<[u8;4]>)->Holder<[u8]> { x }
             \\fn qualified()->Pair{ <Pair as Build<u32>>::make(7) }
             ;
         }
@@ -241,5 +255,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(13, checked);
+    try std.testing.expectEqual(18, checked);
 }
