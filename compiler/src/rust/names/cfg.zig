@@ -38,6 +38,11 @@ pub const Set = struct {
         return .abort;
     }
 
+    /// `cfg(key = "value")`
+    pub fn holds(self: Set, key: Str, value: Str) bool {
+        return self.contains(false, key, value);
+    }
+
     fn contains(self: Set, target: bool, key: Str, value: ?Str) bool {
         if (value) |s| {
             if (!target and eq(key, "feature")) {

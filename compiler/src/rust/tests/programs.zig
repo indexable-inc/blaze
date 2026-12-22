@@ -232,14 +232,15 @@ test "rust.code a framework import reaches the library its block names" {
     inline for (.{
         .{ "#[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
         .{ "#[link(kind=\"framework\", name=\"CoreFoundation\",)]", null },
-        .{ "#[link(name=\"z\")]", error.GapLinkedLibrary },
+        .{ "#[link(name=\"elsewhere\")]", error.GapLinkedLibrary },
+        .{ "#[link(name=\"z\", modifiers=\"+verbatim\")]", error.GapLinkedLibrary },
         .{ "#[link(name=\"CoreFoundation\", kind=\"static\")]", error.GapLinkedLibrary },
         .{ "#[link(kind=\"framework\")]", error.GapLinkedLibrary },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        var out: mono.Product = .{};
+        var out: mono.Product = .{ .cfg = &.{.{ .key = "target_os", .value = "macos" }} };
         errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
         const answer = compile.single(a, head ++ case[0] ++ tail, null, &out);
         if (@as(?anyerror, case[1])) |fault| {
@@ -253,5 +254,31 @@ test "rust.code a framework import reaches the library its block names" {
         defer image.deinit();
         const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
         try t.expectEqual(65001, run());
+    }
+}
+
+test "rust.code a library that a block names is loaded by its own path" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const t = std.testing;
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    inline for (.{
+        .{ "#[link(name=\"z\")] unsafe extern \"C\" { fn zlibCompileFlags()->u64; } fn run()->i32{unsafe{(zlibCompileFlags()!=0) as i32*37}}", "/usr/lib/libz.1.dylib!zlibCompileFlags" },
+        .{ "#[link(name=\"objc\", kind=\"dylib\")] unsafe extern \"C\" { fn objc_autoreleasePoolPush()->*mut u8; fn objc_autoreleasePoolPop(p:*mut u8); } fn run()->i32{unsafe{objc_autoreleasePoolPop(objc_autoreleasePoolPush());} 37}", "/usr/lib/libobjc.A.dylib!objc_autoreleasePoolPop" },
+        .{ "#[link(name=\"m\")] unsafe extern \"C\" { fn abs(x:i32)->i32; } fn run()->i32{unsafe{abs(-37)}}", "abs" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{ .cfg = &.{.{ .key = "target_os", .value = "macos" }} };
+        errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
+        try compile.single(a, start ++ case[0] ++ " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { run() }", null, &out);
+        for (out.module.extern_syms.items) |name| {
+            if (std.mem.eql(u8, name, case[1])) break;
+        } else return error.ImportMissing;
+        var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
+        var image = try @import("../../codegen/jit.zig").JitArena.load(a, &code);
+        defer image.deinit();
+        const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
+        try t.expectEqual(37, run());
     }
 }

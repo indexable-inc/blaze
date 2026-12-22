@@ -538,17 +538,41 @@ pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32,
     return b.finish();
 }
 
-/// The import spelling of a foreign item: `library!name` when its block links a framework.
+/// The import spelling of a foreign item: `library!name` when its block links one beside the platform's own.
 pub fn importName(a: std.mem.Allocator, q: *items.CrateDatabase.Worker, block: ids.Def, d: ids.Def) ![]const u8 {
     const name = try linkName(q, d);
     if (std.mem.findScalar(u8, name, '!') != null) return error.GapForeignName;
-    const framework = try linkedFramework(a, q, block) orelse return name;
-    return std.fmt.allocPrint(a, "/System/Library/Frameworks/{0s}.framework/{0s}!{1s}", .{ framework, name });
+    const library = try linkedLibrary(a, q, block) orelse return name;
+    return std.fmt.allocPrint(a, "{s}!{s}", .{ library, name });
 }
 
-// A framework's install path follows from its name. Every other kind needs a library search.
-fn linkedFramework(a: std.mem.Allocator, q: *items.CrateDatabase.Worker, block: ids.Def) !?[]const u8 {
+/// What `-l` finds in the macOS SDK, by the name that a loaded image has. Empty: a part of libSystem.
+const apple = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "System", "" },                              .{ "c", "" },
+    .{ "dl", "" },                                  .{ "info", "" },
+    .{ "m", "" },                                   .{ "proc", "" },
+    .{ "pthread", "" },                             .{ "archive", "/usr/lib/libarchive.2.dylib" },
+    .{ "bsm", "/usr/lib/libbsm.0.dylib" },          .{ "bz2", "/usr/lib/libbz2.1.0.dylib" },
+    .{ "c++", "/usr/lib/libc++.1.dylib" },          .{ "c++abi", "/usr/lib/libc++abi.dylib" },
+    .{ "charset", "/usr/lib/libcharset.1.dylib" },  .{ "compression", "/usr/lib/libcompression.dylib" },
+    .{ "cups", "/usr/lib/libcups.2.dylib" },        .{ "curl", "/usr/lib/libcurl.4.dylib" },
+    .{ "curses", "/usr/lib/libncurses.5.4.dylib" }, .{ "edit", "/usr/lib/libedit.3.dylib" },
+    .{ "expat", "/usr/lib/libexpat.1.dylib" },      .{ "ffi", "/usr/lib/libffi.dylib" },
+    .{ "iconv", "/usr/lib/libiconv.2.dylib" },      .{ "ncurses", "/usr/lib/libncurses.5.4.dylib" },
+    .{ "objc", "/usr/lib/libobjc.A.dylib" },        .{ "pam", "/usr/lib/libpam.2.dylib" },
+    .{ "pcap", "/usr/lib/libpcap.A.dylib" },        .{ "readline", "/usr/lib/libedit.3.dylib" },
+    .{ "resolv", "/usr/lib/libresolv.9.dylib" },    .{ "sandbox", "/usr/lib/libsandbox.1.dylib" },
+    .{ "sqlite3", "/usr/lib/libsqlite3.dylib" },    .{ "util", "/usr/lib/libutil.dylib" },
+    .{ "xml2", "/usr/lib/libxml2.2.dylib" },        .{ "xslt", "/usr/lib/libxslt.1.dylib" },
+    .{ "z", "/usr/lib/libz.1.dylib" },
+});
+/// The libraries that the ELF writer itself spreads bare names over.
+const linux = std.StaticStringMap(void).initComptime(.{ .{"c"}, .{"dl"}, .{"gcc_s"}, .{"m"}, .{"pthread"}, .{"rt"}, .{"util"} });
+
+/// The library that a block names, null for the platform's own. One that a search path decides is refused.
+fn linkedLibrary(a: std.mem.Allocator, q: *items.CrateDatabase.Worker, block: ids.Def) !?[]const u8 {
     var result: ?[]const u8 = null;
+    var found = false;
     for (q.attrs(block)) |place| {
         const home = q.db.crates[block.crate];
         const tree = &q.src(block, place).tree;
@@ -560,24 +584,34 @@ fn linkedFramework(a: std.mem.Allocator, q: *items.CrateDatabase.Worker, block: 
         if (!std.mem.eql(u8, v.word(@backingInt(tree.token(segments[0]))), "link")) continue;
         var i = @backingInt(attr.args.start);
         const end = @backingInt(attr.args.end);
-        if (result != null or end - i < 2 or v.tokens.tags[i] != .l_paren or v.mate[i] + 1 != end) return error.GapLinkedLibrary;
+        if (found or end - i < 2 or v.tokens.tags[i] != .l_paren or v.mate[i] + 1 != end) return error.GapLinkedLibrary;
         i += 1;
         var name: ?[]const u8 = null;
-        var framework = false;
+        var kind: enum { dylib, framework } = .dylib;
         while (i + 1 < end) : (i += 4) {
             if (i + 3 >= end or v.tokens.tags[i + 1] != .eq) return error.GapLinkedLibrary;
             const value = try @import("../names/builtin.zig").decode(a, v, i + 2);
             const key = v.word(i);
             if (std.mem.eql(u8, key, "name")) {
                 name = value;
-            } else if (std.mem.eql(u8, key, "kind") and std.mem.eql(u8, value, "framework")) {
-                framework = true;
+            } else if (std.mem.eql(u8, key, "kind")) {
+                kind = std.meta.stringToEnum(@TypeOf(kind), value) orelse return error.GapLinkedLibrary;
             } else return error.GapLinkedLibrary;
             if (i + 4 < end and v.tokens.tags[i + 3] != .comma) return error.GapLinkedLibrary;
         }
-        const found = name orelse return error.GapLinkedLibrary;
-        if (!framework or found.len == 0 or std.mem.findAny(u8, found, "/!\x00") != null) return error.GapLinkedLibrary;
-        result = found;
+        found = true;
+        const wanted = name orelse return error.GapLinkedLibrary;
+        if (wanted.len == 0 or std.mem.findAny(u8, wanted, "/!\x00") != null) return error.GapLinkedLibrary;
+        const macos = home.options.cfg.holds("target_os", "macos");
+        result = switch (kind) {
+            .framework => if (macos) try std.fmt.allocPrint(a, "/System/Library/Frameworks/{0s}.framework/{0s}", .{wanted}) else return error.GapLinkedLibrary,
+            .dylib => blk: {
+                if (home.options.cfg.holds("target_os", "linux") and linux.has(wanted)) break :blk null;
+                const path = if (macos) apple.get(wanted) else null;
+                const at = path orelse return error.GapLinkedLibrary;
+                break :blk if (at.len == 0) null else at;
+            },
+        };
     }
     return result;
 }
