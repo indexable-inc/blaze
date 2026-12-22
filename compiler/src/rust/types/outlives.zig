@@ -27,7 +27,7 @@ pub fn declared(q: anytype, def: Def) ![]const ty.Pred {
 pub const Verdict = enum { proved, open, owed };
 
 /// `subject` and `bound` are instantiated; `closures` lists what each closure captures.
-pub fn judge(ts: ty.Types, env: Term, closures: anytype, subject: Term, bound: Term) !Verdict {
+pub fn judge(ts: ty.Types, q: anytype, env: Term, closures: anytype, subject: Term, bound: Term) !Verdict {
     if (subject == Term.re_static) return .proved;
     if (subject == bound and subject != Term.re_erased) return .proved;
     if (ts.tag(bound) == .re_infer) return .open;
@@ -36,16 +36,17 @@ pub fn judge(ts: ty.Types, env: Term, closures: anytype, subject: Term, bound: T
         .re_erased, .re_param, .re_bound, .re_placeholder => return .owed,
         else => {},
     }
-    var walk: Holds(@TypeOf(closures)) = .{ .ts = ts, .env = env, .closures = closures };
+    var walk: Holds(@TypeOf(q), @TypeOf(closures)) = .{ .ts = ts, .q = q, .env = env, .closures = closures };
     defer walk.seen.deinit(ts.allocator());
     _ = try walk.visit(subject);
     return if (walk.loan) .owed else if (walk.open) .open else .proved;
 }
 
 /// Whether a type can hold a loan. A projection cannot when its arguments do not.
-fn Holds(comptime Closures: type) type {
+fn Holds(comptime Q: type, comptime Closures: type) type {
     return struct {
         ts: ty.Types,
+        q: Q,
         env: Term,
         closures: Closures,
         loan: bool = false,
@@ -84,6 +85,12 @@ fn Holds(comptime Closures: type) type {
                 .outlives_ty => |p| if (p.regions == 0 and p.region == Term.re_static and p.ty == t) return true,
                 else => {},
             };
+            if (w.ts.tag(t) != .alias) return false;
+            const alias = w.ts.get(t).alias;
+            for (try w.q.itemBounds(alias.def)) |p| switch (w.ts.get(p)) {
+                .outlives_ty => |o| if (o.regions == 0 and o.region == Term.re_static and try fold.subst(w.ts, o.ty, alias.args) == t) return true,
+                else => {},
+            };
             return false;
         }
     };
@@ -91,10 +98,11 @@ fn Holds(comptime Closures: type) type {
 
 /// A well-formed `&'a T` or `S<'a, T>` already proves the bounds that it
 /// needs. Inputs of a function and the header of an impl are such evidence;
-/// a function's result is not.
-pub fn implied(ts: ty.Types, q: anytype, def: Def, pred: Term) !bool {
+/// a function's result is not. `fields` also reads what the fields of a
+/// nominal type need, which the language infers for its parameters.
+pub fn implied(ts: ty.Types, q: anytype, def: Def, pred: Term, comptime fields: bool) !bool {
     const Q = @TypeOf(q.*);
-    var walk: Evidence(@TypeOf(q)) = .{ .ts = ts, .q = q, .pred = pred };
+    var walk: Evidence(@TypeOf(q), fields) = .{ .ts = ts, .q = q, .pred = pred };
     defer walk.seen.deinit(ts.allocator());
     switch (q.kind(def)) {
         .impl => {
@@ -111,12 +119,14 @@ pub fn implied(ts: ty.Types, q: anytype, def: Def, pred: Term) !bool {
     return walk.found;
 }
 
-fn Evidence(comptime Q: type) type {
+pub fn Evidence(comptime Q: type, comptime fields: bool) type {
     return struct {
         ts: ty.Types,
         q: Q,
         pred: Term,
         found: bool = false,
+        /// A projection could still hide evidence.
+        hidden: bool = false,
         depth: u32 = 0,
         seen: std.AutoHashMapUnmanaged(Term, void) = .empty,
 
@@ -134,11 +144,20 @@ fn Evidence(comptime Q: type) type {
                     };
                     if (r.region == bound and try component(w.ts, r.ty, subject, 0)) w.found = true;
                 },
-                .adt => |x| for (try w.q.predicates(x.def)) |p| {
-                    if (is(w.ts, p) and try fold.subst(w.ts, p, x.args) == w.pred) w.found = true;
+                .adt => |x| {
+                    for (try w.q.predicates(x.def)) |p| {
+                        if (is(w.ts, p) and try fold.subst(w.ts, p, x.args) == w.pred) w.found = true;
+                    }
+                    if (fields and !w.found and x.args != Term.no_args) for ((try w.q.adt(x.def)).variants) |variant| {
+                        for (variant.fields) |f| _ = try w.visit(try fold.subst(w.ts, try w.q.typeOf(f), x.args));
+                    };
                 },
                 // Binders shift regions, and a projection's arguments need not be well-formed uses.
-                .fn_ptr, .dynamic, .alias => return t,
+                .alias => {
+                    w.hidden = true;
+                    return t;
+                },
+                .fn_ptr, .dynamic => return t,
                 else => {},
             }
             return fold.mapChildren(w.ts, t, w);

@@ -68,10 +68,14 @@ applicable stages work and link the exact Zig test name to its file.
 | Canonical encoding | `#![blaze::canonical_cbor]` | pending | — |
 | Policy fields | `#[blaze::policy]` | pending | — |
 | Pairing | `#[blaze::pairs_with]` | pending | — |
-| Check elimination | `#[blaze::checkfree]` | pending | — |
+| Checked arithmetic | in the blaze edition `a + b` and `a[i]` compile only when proved; a function with `/ {panic}` may keep an index or division check, never an overflow | flow; the proof removes the check | [rust.ext_safe arithmetic and indexing are proved or refused](safe/test.zig) |
+| No silent panic | in the blaze edition a function without a row does not panic; tests may | instance check | [rust.ext_safe a function does not panic unasked](safe/test.zig) |
+| Named hazards | `unsafe(ptr \| bounds) { }`, `unsafe(ffi) fn f()`; required in the blaze edition, allowed in all | syntax, items, body | [rust.ext_safe a grant allows only the hazards it names](safe/test.zig) |
+| Complete enum matches | no `_` arm over a finite enum in the blaze edition | body | [rust.ext_safe a match on a finite enum names every variant](safe/test.zig) |
+| Check elimination | `#[blaze::checkfree]`: merged into checked arithmetic | flow | [rust.ext_safe arithmetic and indexing are proved or refused](safe/test.zig) |
 | Invariants | `#[blaze::invariant(...)]` | pending | — |
 | Proven unreachable | `blaze::unreachable!()` | pending | — |
-| Overflow lint | `blaze::implicit_overflow` | pending | — |
+| Overflow lint | `blaze::implicit_overflow`: merged into checked arithmetic | flow | [rust.ext_safe arithmetic and indexing are proved or refused](safe/test.zig) |
 | Cast lint | `blaze::lossy_as` | pending | — |
 | Theorems | `#[blaze::theorem]` | pending | — |
 | Verification clauses | `requires`, `ensures`, `decreases`, `recommends` | pending | — |
