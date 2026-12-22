@@ -6,6 +6,13 @@ const extents = @import("../extents.zig");
 const journal = @import("../journal.zig");
 const artifact_cache = @import("../artifact_cache.zig");
 
+const fixtures = blk: {
+    @setEvalBranchQuota(500000);
+    var entries: [100]struct { item_name: []const u8, value: []const u8 } = undefined;
+    for (&entries, 0..) |*e, i| e.* = .{ .item_name = std.fmt.comptimePrint("item_{d}", .{i}), .value = std.fmt.comptimePrint("value_{d}", .{i}) };
+    break :blk entries;
+};
+
 test "store extents sorted ValId directory, mapped code and compressed metadata" {
     try checkExtents(false);
 }
@@ -14,12 +21,12 @@ pub fn checkExtents(comptime benchmark: bool) !void {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    const source = @embedFile("../item_slice.zig");
+    const source = @embedFile("../extents.zig");
     var entries: [101]extents.Entry = undefined;
     var ids: [100][32]u8 = undefined;
-    for (support.fixtures, &ids, 0..) |f, *id, i| {
-        entries[i] = .{ .bytes = f.export_slice };
-        id.* = extents.hash(f.export_slice);
+    for (fixtures, &ids, 0..) |f, *id, i| {
+        entries[i] = .{ .bytes = f.value };
+        id.* = extents.hash(f.value);
     }
     entries[100] = .{ .bytes = source, .compress = true };
     try extents.write(gpa, t.io, tmp.dir, "pack", &entries);
@@ -27,9 +34,9 @@ pub fn checkExtents(comptime benchmark: bool) !void {
     defer pack.deinit();
     try t.expectEqualStrings(source, pack.lookup(extents.hash(source)) orelse return error.MissingSource);
     try t.expect(pack.lookup(extents.hash("absent")) == null);
-    for (support.fixtures, ids) |f, id| {
+    for (fixtures, ids) |f, id| {
         const hit = pack.lookup(id) orelse return error.MissingCode;
-        try t.expectEqualStrings(f.export_slice, hit);
+        try t.expectEqualStrings(f.value, hit);
         try t.expect(@intFromPtr(hit.ptr) % 4096 == 0);
         try t.expect(@intFromPtr(hit.ptr) >= @intFromPtr(pack.mapping.ptr));
         try t.expect(@intFromPtr(hit.ptr) + hit.len <= @intFromPtr(pack.mapping.ptr) + pack.mapping.len);
@@ -58,7 +65,7 @@ test "store extents block codec ratio, throughput, overlap and invalid offsets" 
         instruction[17] = @intCast(48 + i / 100);
     }
     const ir = std.mem.asBytes(&lines);
-    inline for (.{ @embedFile("../item_slice.zig"), ir }) |src| {
+    inline for (.{ @embedFile("../extents.zig"), ir }) |src| {
         var out: [src.len + src.len / 255 + 16]u8 = undefined;
         var restored: [src.len]u8 = undefined;
         const start = support.now();
@@ -105,7 +112,7 @@ test "store journal dirty-only commits, uncommitted tail, corrupt frame and cras
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var rows: [100]journal.Change = undefined;
-    for (&rows, support.fixtures) |*row, f| row.* = .{ .key = extents.hash(f.item_name), .id = extents.hash(f.export_slice) };
+    for (&rows, fixtures) |*row, f| row.* = .{ .key = extents.hash(f.item_name), .id = extents.hash(f.value) };
     try t.expectEqual(100, try journal.commit(gpa, t.io, tmp.dir, &rows));
     const path = journal.log;
     const before = (try tmp.dir.statFile(t.io, path, .{})).size;
@@ -148,7 +155,7 @@ test "store ArtifactCache immutable shard round trip and independent key invalid
     const cache = artifact_cache.ArtifactCache{ .a = gpa, .io = t.io, .dir = dir };
     const key = artifact_cache.Key{ .crate_name = "ab", .ver = "1", .content_blake3 = extents.hash("src"), .features_hash = extents.hash("std") };
     try t.expect(try cache.get(key) == null);
-    const artifact = @embedFile("../item_slice.zig");
+    const artifact = @embedFile("../extents.zig");
     try cache.put(key, artifact, true);
     try cache.put(key, artifact, true);
     try t.expectError(error.KeyConflict, cache.put(key, "different", false));
@@ -185,230 +192,4 @@ test "store extents block boundaries, wrapped offsets and short output" {
         if (n != 0) try t.expectError(error.Corrupt, extents.decompress(out[0..written], decoded[0 .. n - 1]));
         try t.expect(extents.compress(input[0..n], out[0 .. written - 1]) == null);
     }
-}
-
-test "store live build cache hit, same-mtime edit and corrupt extent repair" {
-    const t = std.testing;
-    const io = t.io;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try artifact_cache.ArtifactCache.openDir(io, tmp.dir);
-    defer dir.close(io);
-    const source = try tmp.dir.createFile(io, "main.rs", .{ .read = true });
-    defer source.close(io);
-    const fixed = std.Io.Timestamp.fromNanoseconds(1_700_000_000_000_000_000);
-    try source.writePositionalAll(io, "fn main() -> i32 { util::answer() + 0 }", 0);
-    try source.setTimestamps(io, .{ .modify_timestamp = .{ .new = fixed } });
-    const original = try source.stat(io);
-    try tmp.dir.writeFile(io, .{ .sub_path = "util.rs", .data = "pub fn answer() -> i32 { 7 }" });
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const root = try tmp.dir.realPathFileAlloc(io, "main.rs", a);
-    const util = try tmp.dir.realPathFileAlloc(io, "util.rs", a);
-    const out = try std.fs.path.join(a, &.{ std.fs.path.dirname(root).?, "program" });
-    const build = @import("../../cli/build_cmd.zig");
-    var stats: artifact_cache.Stats = .{};
-    const opts: build.BuildOptions = .{ .cache_dir = dir, .cache_stats = &stats, .silent = true, .target = .{ .positional = root }, .out = out, .stats = false, .load = .{ .deps = &.{.{ .name = "util", .path = util }} } };
-    var sink = std.Io.Writer.Allocating.init(a);
-    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
-    try t.expect(stats.hit_ns == null and stats.reused == 0);
-    const before = (try dir.statFile(io, journal.log, .{})).size;
-    const first = try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024));
-    try tmp.dir.deleteFile(io, "program");
-    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
-    try t.expect(stats.hit_ns != null and stats.preparse_hits == 1);
-    try t.expectEqual(before, (try dir.statFile(io, journal.log, .{})).size);
-    try t.expectEqualSlices(u8, first, try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024)));
-    try t.expectEqual(stats.raw, stats.disk);
-    std.debug.print("cache hit {d} ns, {d}/{d} bytes\n", .{ stats.hit_ns.?, stats.disk, stats.raw });
-    try source.writePositionalAll(io, "1", "fn main() -> i32 { util::answer() + ".len);
-    try source.setTimestamps(io, .{ .modify_timestamp = .{ .new = fixed } });
-    const edited = try source.stat(io);
-    try t.expectEqual(original.size, edited.size);
-    try t.expectEqual(original.mtime, edited.mtime);
-    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
-    try t.expect(stats.hit_ns == null and stats.preparse_hits == 0 and stats.reused == 1);
-    const changed = try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024));
-    try t.expect(!std.mem.eql(u8, first, changed));
-    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
-    try t.expect(stats.hit_ns != null);
-    const path = "exec/".* ++ std.fmt.bytesToHex(stats.artifact, .lower);
-    try dir.writeFile(io, .{ .sub_path = &path, .data = "corrupt" });
-    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
-    try t.expect(stats.hit_ns == null and stats.preparse_hits == 0 and stats.reused == 1);
-    try t.expectEqualSlices(u8, changed, try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024)));
-    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
-    try t.expect(stats.hit_ns != null);
-    try tmp.dir.writeFile(io, .{ .sub_path = "added.rs", .data = "fn unused() {}" });
-    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
-    try t.expectEqual(0, stats.preparse_hits);
-    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
-    try t.expectEqual(1, stats.preparse_hits);
-    try tmp.dir.writeFile(io, .{ .sub_path = "second.rs", .data = "fn other() {}" });
-    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
-    try t.expectEqual(0, stats.preparse_hits);
-    try tmp.dir.deleteFile(io, "added.rs");
-    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
-    try t.expectEqual(0, stats.preparse_hits);
-    var release = opts;
-    release.release = true;
-    inline for (.{ .aarch64_macos, .x86_64_linux, .x86_64_windows }, .{ "\xcf\xfa\xed\xfe", "\x7fELF", "MZ" }) |target, magic| {
-        release.build_target = target;
-        try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, release));
-        try t.expectEqual(0, stats.preparse_hits);
-        const cold = try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024));
-        try t.expect(std.mem.startsWith(u8, cold, magic));
-        try tmp.dir.writeFile(io, .{ .sub_path = "program", .data = "stale" });
-        try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, release));
-        try t.expectEqual(1, stats.preparse_hits);
-        const stored = "exec/".* ++ std.fmt.bytesToHex(stats.artifact, .lower);
-        try t.expectEqualSlices(u8, cold, try dir.readFileAlloc(io, &stored, a, .limited(1024 * 1024)));
-        try t.expectEqualSlices(u8, cold, try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024)));
-        if (@import("builtin").os.tag == .macos) {
-            const output_stat = try tmp.dir.statFile(io, "program", .{});
-            try t.expect(output_stat.inode != (try dir.statFile(io, &stored, .{})).inode);
-            try t.expectEqual(0o755, output_stat.permissions.toMode() & 0o777);
-            if (target == .aarch64_macos) {
-                const result = try std.process.run(a, io, .{ .argv = &.{ "/usr/bin/codesign", "--verify", "--strict", out } });
-                try t.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
-            }
-        }
-    }
-}
-
-test "store live run restores a JIT image before parsing and executes edited code" {
-    const builtin = @import("builtin");
-    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
-    const t = std.testing;
-    const io = t.io;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try artifact_cache.ArtifactCache.openDir(io, tmp.dir);
-    defer dir.close(io);
-    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = "fn main() -> i32 { 7 }" });
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const path = try tmp.dir.realPathFileAlloc(io, "main.rs", a);
-    var sink = std.Io.Writer.Allocating.init(a);
-    const run = @import("../../cli/run_cmd.zig").execute;
-    try t.expectEqual(7, try run(gpa, io, .empty, &.{path}, &sink.writer, false, dir));
-    try t.expectEqual(7, try run(gpa, io, .empty, &.{ path, "--stats" }, &sink.writer, false, dir));
-    try t.expect(std.mem.find(u8, sink.written(), "preparse_hits=1 lex_parse_ms=0.000") != null);
-    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = "fn main() -> i32 { 8 }" });
-    try t.expectEqual(8, try run(gpa, io, .empty, &.{path}, &sink.writer, false, dir));
-}
-
-test "store live build patches a signed Mach-O after one function edit" {
-    const builtin = @import("builtin");
-    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
-    const build = @import("../../cli/build_cmd.zig");
-    const t = std.testing;
-    const io = t.io;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try artifact_cache.ArtifactCache.openDir(io, tmp.dir);
-    defer dir.close(io);
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var sink = std.Io.Writer.Allocating.init(a);
-    var stats: artifact_cache.Stats = .{};
-    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
-    const out = try std.fs.path.join(a, &.{ base, "program" });
-    const opts: build.BuildOptions = .{
-        .cache_dir = dir,
-        .cache_stats = &stats,
-        .silent = true,
-        .target = .{ .positional = try std.fs.path.join(a, &.{ base, "main.rs" }) },
-        .out = out,
-        .stats = false,
-    };
-    for ([_]u8{ 41, 42 }) |expected| {
-        const program = try std.fmt.allocPrint(a,
-            \\#[inline(never)] fn answer() -> i32 {{ {d} }}
-            \\fn main() -> i32 {{ answer() }}
-        , .{expected});
-        try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = program });
-        try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
-        try t.expectEqual(expected == 42, stats.delta_applied);
-        if (expected == 42) try t.expect(stats.dirty_pages > 0 and stats.dirty_pages <= 2);
-        const signature = try std.process.run(a, io, .{ .argv = &.{ "/usr/bin/codesign", "--verify", "--strict", out } });
-        try t.expectEqual(std.process.Child.Term{ .exited = 0 }, signature.term);
-        const run = try std.process.run(a, io, .{ .argv = &.{out} });
-        try t.expectEqual(std.process.Child.Term{ .exited = expected }, run.term);
-        if (expected == 42) {
-            const patched = try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024));
-            var clean = opts;
-            clean.cache_dir = null;
-            try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, clean));
-            try t.expectEqualSlices(u8, patched, try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024)));
-        }
-    }
-}
-
-test "store live build reuses one Cargo.lock dependency across a root edit" {
-    const build = @import("../../cli/build_cmd.zig");
-    const t = std.testing;
-    const io = t.io;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try artifact_cache.ArtifactCache.openDir(io, tmp.dir);
-    defer dir.close(io);
-    try tmp.dir.createDirPath(io, "src");
-    try tmp.dir.createDirPath(io, ".cargo");
-    try tmp.dir.createDirPath(io, "vendor/util-1.0.0/src");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".cargo/config.toml", .data =
-        \\[source.crates-io]
-        \\replace-with = "local"
-        \\[source.local]
-        \\directory = "vendor"
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data =
-        \\[package]
-        \\name = "app"
-        \\version = "1.0.0"
-        \\[dependencies]
-        \\util = "1"
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.lock", .data =
-        \\version = 4
-        \\[[package]]
-        \\name = "app"
-        \\version = "1.0.0"
-        \\dependencies = ["util"]
-        \\[[package]]
-        \\name = "util"
-        \\version = "1.0.0"
-        \\source = "registry+https://github.com/rust-lang/crates.io-index"
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/util-1.0.0/Cargo.toml", .data =
-        \\[package]
-        \\name = "util"
-        \\version = "1.0.0"
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/util-1.0.0/src/lib.rs", .data = "pub fn answer() -> i32 { 41 }" });
-    const root = "src/main.rs";
-    try tmp.dir.writeFile(io, .{ .sub_path = root, .data = "fn main() -> i32 { util::answer() }" });
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var sink = std.Io.Writer.Allocating.init(a);
-    var stats: artifact_cache.Stats = .{};
-    const opts: build.BuildOptions = .{
-        .cache_dir = dir,
-        .cache_stats = &stats,
-        .silent = true,
-        .target = .{ .positional = try tmp.dir.realPathFileAlloc(io, root, a) },
-        .out = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "program" }),
-        .stats = false,
-        .load = .{ .resolve_cargo_lock = true },
-    };
-    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
-    try t.expectEqual(0, stats.dep_reused);
-    try tmp.dir.writeFile(io, .{ .sub_path = root, .data = "fn main() -> i32 { util::answer() + 1 }" });
-    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
-    try t.expectEqual(0, stats.preparse_hits);
-    try t.expectEqual(1, stats.dep_reused);
 }

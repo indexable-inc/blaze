@@ -11,94 +11,74 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Goal | Command, run in `compiler/` |
 |---|---|
 | Does it typecheck? | `zig build check` |
-| Fetch and verify the pinned ripgrep tree and its locked crates | `zig build fixtures` |
 | Link the correctness suite without running it | `zig build test-link -Dtarget=x86_64-windows-gnu` |
 | Test one topic | `zig build test -Dfilter=<topic> --summary all` |
-| Run the paired body fixtures and snapshot checks | `zig build test -Dfilter=sema.check --summary all` |
-| Before a pull request | `zig build test && zig fmt --check .` |
+| Before a pull request | `zig build gate` |
 | After changing `codegen/` or hardware kernels | `zig build test-bench` |
-| Try it on a project | `zig build run -- check <path> --stats` |
+| Try it on a project | `zig build run -- check <dir>` |
+| Compile one file to a program | `zig build run -- mono <file.rs> -o <out>` |
+| Score the front end over real crates | `zig build ladder -- <dir> --rung=<rung>` |
+| Files no program or suite imports | `../tools/zig-reach.sh` |
+| Files only the suites import | `../tools/zig-reach.sh main.zig ladder_main.zig` |
 
 `test_runner.zig` runs tests in parallel worker processes, slowest first, and prints the count, the
 total time and the slowest five. `BLAZE_TEST_JOBS` sets the workers and `BLAZE_TEST_LIMIT` the seconds
 one test may take. Tests must not depend on order. Never assert on elapsed time in `test`: assert the
 cause (a cache hit, a count, an outcome) and measure in `test-bench`, which runs one test at a time.
 
-The first test build needs curl and network access for the ripgrep fixture.
-Zig caches the verified tree and registry in its build cache. Test workers receive
-that registry as CARGO_HOME. The runner prints each skipped test by name.
+The runner prints each skipped test by name.
 
-A filter that matches nothing still passes, because five unnamed tests always run. If the summary
-says 5 tests, yours did not run.
+A filter that matches nothing still passes, because the unnamed import tests always run. Compare the
+count with `-Dfilter=zzzz`: if it is the same, yours did not run. A test runs only if `src/all_tests.zig`
+or `src/bench_tests.zig` imports its file by name and the namespace list in `build.zig` selects it.
 
 ## How source becomes a program
 
-1. **Load.** `front/manifest` reads `Cargo.toml` and features. `sema/workspace` finds crates and files.
-2. **Parse and expand.** `front/lexer`, `front/parser`, then `front/macro` for `cfg` and `macro_rules!`.
-   Expansion feeds new modules back into loading until nothing changes.
-3. **Resolve names.** `sema/resolve` builds the item table. `sema/trait_index` answers "which impl?".
-4. **Check types.** `sema/typeck` registers signatures and runs `sema/borrowck`.
-   The CLI then runs `sema/check` on active function and method bodies, including unused ones.
-   `check` exits 0 for full coverage, 1 for errors, or 2 for incomplete coverage.
-   Build, run and test stop on errors and allow incomplete bodies through to lowering.
-5. **Lower.** `sema/lower` starts at the entry points and turns only reachable, monomorphized
-   functions into SSA.
-6. **Optimize.** `ir/opt` over the columnar SSA in `ir/ssa`.
-7. **Emit.** `codegen/aarch64` or `codegen/x86_64`, wrapped by `macho`, `elf64` or `pe_coff`.
-   `blaze run` can load code through `codegen/jit` instead, and `tier0/demand` compiles
-   functions on first call.
+`src/rust/` is the front end. [Its README](src/rust/README.md) has the rules and the stages.
 
-`store/` caches the results of these steps by content. `fast/` holds the thread pool and
-in-memory emitters.
+1. **Graph.** `rust/package` reads manifests, the lock file and features, and orders the packages.
+2. **Syntax.** `rust/syntax` turns tokens into a tree.
+3. **Names.** `rust/names` expands macros and `cfg` and resolves paths. `rust/host` can run build
+   scripts and procedural macros in a sandboxed process. `check` does not call it yet, and reports a
+   crate that needs their output as blocked.
+4. **Items.** `rust/items` gives definitions their generics, bounds, types and impls.
+5. **Bodies.** `rust/body` types every expression. `rust/types` answers "which impl?".
+6. **Flow.** `rust/flow` builds the control-flow graph and checks moves and borrows.
+7. **Code.** `rust/mono` finds the reachable instances and `rust/code` lowers them to SSA.
+8. **Optimize.** `ir/opt` over the columnar SSA in `ir/ssa`.
+9. **Emit.** `codegen/aarch64` or `codegen/x86_64`, wrapped by `macho`, `elf64` or `pe_coff`.
+   `codegen/jit` loads code into memory. `tier0/demand` compiles functions on first call. Only tests
+   use it until `run` returns.
+
+`blaze check [DIR]` runs steps 1 to 6 on a package or workspace and its dependencies. It exits 0 when
+everything was checked, 1 for program errors, and 2 when something could not be checked yet, naming
+each blocker and its place. `ladder/` holds that stage runner, and the scoring over many crates.
+`blaze mono` runs every step on one file. `build`, `run`, `test`, `repl`, `eval`, `mcp` and `climb`
+are refused by name until the new front end can serve them.
+
+`store/` caches results by content. `fast/` holds the thread pool and in-memory emitters.
 
 ## Where to change things
 
 | Symptom or task | Start in |
 |---|---|
-| Valid syntax is rejected | `src/front/parser` |
-| A macro or `cfg` expands wrongly | `src/front/macro` |
-| A crate, feature or module is not found | `src/sema/workspace`, `src/front/manifest` |
-| A name or import does not resolve | `src/sema/resolve` |
-| The wrong impl or method is chosen | `src/sema/trait_index`, `src/sema/lower/traits/` |
-| A type is inferred wrongly | `src/sema/check/` for bodies, `src/sema/typeck/` for declarations |
-| A call lowers wrongly | `src/sema/lower/call/`, then `src/sema/lower/methods/` |
-| A loop or iterator lowers wrongly | `src/sema/lower/iter/` |
-| A std function is missing or wrong | `src/library_index.zig`, `src/sema/sysroot_loader.zig`, then `src/sema/lower/stdlib/` |
+| Valid syntax is rejected | `src/rust/syntax/` |
+| A macro or `cfg` expands wrongly | `src/rust/names/` |
+| A build script or procedural macro fails | `src/rust/host/` |
+| A crate, feature or module is not found | `src/rust/package/`, `src/rust/names/modules.zig` |
+| A name or import does not resolve | `src/rust/names/imports.zig` |
+| The wrong impl or method is chosen | `src/rust/types/`, `src/rust/items/` |
+| A type is inferred wrongly | `src/rust/body/` |
+| A move or borrow is judged wrongly | `src/rust/flow/` |
+| A call, place or constant lowers wrongly | `src/rust/code/` |
 | It compiles, but the program misbehaves | `src/ir/opt`, then `src/codegen/` |
-| A cached result is stale | `src/store/artifact_cache`, `src/store/dep_fn_cache` |
-| A flag or its output is wrong | `src/cli/`, `src/report/` |
+| A cached result is stale | `src/store/artifact_cache.zig`, `src/store/dep_fn_cache.zig` |
+| A command or its output is wrong | `src/main.zig`, `src/check.zig`, `src/cli/` |
 
 Prefer making the general path handle a case over adding a special case for one std method.
 
-## Tracing a library method
-
-The build runs `src/library_index.zig` on the vendored files listed in `build.zig`.
-It expands integer impl macros and records source and dependencies by method name.
-The temporary `Member` list tracks methods that use these bodies. An entry without
-a matching declaration fails the build. The index includes all receiver widths for
-each selected name, so check the resolved owner when debugging overloads.
-
-At runtime `attachLibrary` adds candidate impls to the workspace. The parser records
-body locations and `src/sema/lower/core/body.zig` parses the body on demand.
-Run `zig build test -j6 -Dfilter='library bodies'` to exercise the installed CLI.
-
-## Measuring body coverage
-
-Run `blaze check <path> --json` and inspect `.bodies` for checked, total, errors and
-the first unsupported construct per incomplete body, grouped by frequency.
-The parser's function count includes declarations and inactive items. The coverage
-denominator counts active bodies in the resolver. A poisoned expression must record
-its first reason through `Body.unknown` before returning `TY_ERROR`.
-
-`--stats` reports `body_hits` separately from parsed file cache hits. Use `--no-cache`
-to force a walk. The check-only snapshot in `src/sema/check/snapshot.zig` stores
-the ordered results for one expanded workspace. Edits invalidate the full vector.
-Bump the snapshot version when changing checker semantics. Lowering always uses a
-fresh walk to obtain the checked literal types.
-
 ## Trying real projects safely
 
-`blaze climb <workspace> --json` groups the errors of a whole workspace by cause.
 A compiler bug on a large project can consume all memory on the machine in under a minute.
 Cap memory and time on the first run of any new project.
 

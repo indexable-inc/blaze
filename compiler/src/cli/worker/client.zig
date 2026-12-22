@@ -3,7 +3,6 @@ const wire = @import("protocol.zig");
 const box = @import("sandbox.zig");
 pub const channel = if (@import("builtin").os.tag == .windows) @import("windows.zig") else @import("transport.zig");
 const Process = channel.Process;
-const Status = @import("../../report/mod.zig").TestStatus;
 
 fn start(kind: wire.Kind, bytes: []const u8) !Process {
     const header = try wire.Header.init(kind, bytes);
@@ -28,36 +27,57 @@ pub fn sandbox(a: std.mem.Allocator, request: box.Request) !box.Result {
     return .{ .value = r.value, .stdout = out };
 }
 
-pub const Session = struct {
-    process: ?Process = null,
-
-    pub fn close(self: *Session) void {
-        if (self.process) |*p| p.deinit();
-        self.process = null;
-    }
-
-    pub fn run(self: *Session, bytes: []const u8, index: u32, panic_expected: bool, timeout: u32) !Status {
-        var reply: wire.Reply = undefined;
-        if (self.process == null) {
-            self.process = try start(.tests, bytes);
-            try self.process.?.receive(std.mem.asBytes(&reply), 30000);
-            if (try reply.status() != .ready or reply.index != 0) return error.InvalidWorkerReply;
+test "main.worker answers in order, and a crash or hang ends only its own process" {
+    const jit = @import("../../codegen/jit.zig");
+    if (comptime !jit.arm_host or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const image = @import("image.zig");
+    const ssa = @import("../../ir/ssa/mod.zig");
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const Body = enum { pass, panic, fault, hang };
+    var module: ssa.Module = .{};
+    var ids: [4]u32 = undefined;
+    for (std.enums.values(Body), &ids) |body, *id| {
+        var b = try ssa.SsaBuilder.init(a, @tagName(body), &.{}, .void);
+        const block = try b.createBlock();
+        b.switchToBlock(block);
+        switch (body) {
+            .pass => try b.ret(null),
+            .panic => {
+                const target = try b.constTyped(.ptr, @intFromPtr(&jit.blazeTestPanicUnwind));
+                _ = try b.callIndirect(target, .void, &.{try b.constU64(7)});
+                try b.ret(null);
+            },
+            .fault => {
+                try b.store64(try b.constTyped(.ptr, 8), try b.constU64(1), 0);
+                try b.ret(null);
+            },
+            .hang => try b.jump(block),
         }
-        const p = &self.process.?;
-        try p.send(std.mem.asBytes(&index));
-        p.receive(std.mem.asBytes(&reply), timeout) catch |err| {
-            self.close();
-            return switch (@as(anyerror, err)) {
-                error.Timeout => .timeout,
-                error.Disconnected => .fail,
-                else => err,
-            };
-        };
-        if (reply.index != index) return error.InvalidWorkerReply;
-        return switch (try reply.status()) {
-            .passed => if (panic_expected) .fail else .pass,
-            .panicked => if (panic_expected) .pass else .fail,
-            else => error.InvalidWorkerReply,
-        };
+        try b.sealBlock(block);
+        id.* = try module.addFunction(a, try b.finish());
     }
-};
+    const code = try image.compile(a, &module);
+    const bytes = try image.encode(a, &code, &ids, 0, 0);
+    for ([_]Body{ .fault, .hang }) |last| {
+        var p = try start(.tests, bytes);
+        defer p.deinit();
+        var r: wire.Reply = undefined;
+        try p.receive(std.mem.asBytes(&r), 5000);
+        try t.expectEqual(.ready, try r.status());
+        for ([_]Body{ .pass, .panic, .pass }) |body| {
+            const index: u32 = @backingInt(body);
+            try p.send(std.mem.asBytes(&index));
+            try p.receive(std.mem.asBytes(&r), 5000);
+            try t.expectEqual(index, r.index);
+            try t.expectEqual(@as(wire.Code, if (body == .pass) .passed else .panicked), try r.status());
+        }
+        const index: u32 = @backingInt(last);
+        try p.send(std.mem.asBytes(&index));
+        if (last == .hang) {
+            try t.expectError(error.Timeout, p.receive(std.mem.asBytes(&r), 100));
+        } else try t.expectError(error.Disconnected, p.receive(std.mem.asBytes(&r), 5000));
+    }
+}

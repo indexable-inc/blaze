@@ -101,8 +101,8 @@ smoke gate runs via `scripts/src/bin/smoke.rs` (`harness/versus/`).
 Both must pass on the commit being tagged:
 
 1. `ci.yml`: the native compiler's tests on macOS, Linux and Windows.
-2. `ecosystem.yml`: every `stable-required` project in `ci/ecosystem.json` builds and passes its
-   smoke commands. `climbing` projects are reported and block nothing.
+2. `ecosystem.yml`: the released Rust compiler builds every `stable-required` project in
+   `ci/ecosystem.json` and runs its smoke commands. `climbing` projects are reported and block nothing.
 
 Then install the archive with `site/install.sh` in an empty home on each system and run
 `blaze run` and `blaze test` on a new project. Publish only after that works. Two releases in

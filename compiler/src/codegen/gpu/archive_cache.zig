@@ -30,7 +30,7 @@ fn supportsArchives(r: Runtime, dev: Obj) bool {
 
 pub fn pipeline(a: Allocator, io: Io, r: Runtime, dev: Obj, source: Bytes, name: Bytes) !Obj {
     if (!apple) return error.UnsupportedPlatform;
-    const home = std.mem.span(@import("../../store/os_fast.zig").getenv("HOME") orelse return error.NoHome);
+    const home = @import("../../store/os_fast.zig").lookupEnv(.empty, "HOME") orelse return error.NoHome;
     if (!std.fs.path.isAbsolute(home)) return error.InvalidHome;
     const root = try std.fs.path.join(a, &.{ home, ".blaze/store/gpu" });
     defer a.free(root);
@@ -172,7 +172,7 @@ fn canonicalId(f: *const ssa.Function) [32]u8 {
 pub fn cachedEmit(a: Allocator, io: Io, f: *const ssa.Function, target: gpu.GpuTarget) ![]u8 {
     if (target == .metal_msl) return gpu.emitKernel(a, f, target);
     try gpu.verifyGpuSafe(f);
-    const home = @import("../../sema/workspace/mod.zig").lookupEnv(.empty, "HOME") orelse return error.NoHome;
+    const home = @import("../../store/os_fast.zig").lookupEnv(.empty, "HOME") orelse return error.NoHome;
     const parent = try Io.Dir.openDirAbsolute(io, home, .{});
     defer parent.close(io);
     const dir = try parent.createDirPathOpen(io, ".blaze/store/gpu/extents", .{});

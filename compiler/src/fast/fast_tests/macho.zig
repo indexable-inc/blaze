@@ -9,7 +9,7 @@ const m = @import("../parallel_macho.zig");
 const fast = builtin.mode == .fast;
 const mode = @tagName(builtin.mode);
 const print = std.debug.print;
-const harness = @import("../../e2e_tests.zig");
+const harness = @import("../../backend_tests/fixture.zig");
 
 const limit = 2 * 1024 * 1024;
 
@@ -59,7 +59,8 @@ test "parallel_macho: 2.0 MiB (512 pages) zero-copy mmap signed ARM64 Mach-O (ex
         try t.expectEqual(first.total_file_size, x.data.len);
         try t.expectEqualSlices(u8, x.data, y.data);
     }
-    try harness.verifyImage(parallel, 42);
+    try harness.checkSignature(parallel);
+    try harness.checkExit(&.{parallel}, 42);
     const one = try cold(payload, null);
     const many = try cold(payload, pool);
     print("[ARCH3 MACHO 2MiB] mode={s} hw_sha256={} threads={d} pages={d} 1-core={d:.1}us 18-core={d:.1}us speedup={d:.2}x\n", .{ mode, second.hw_sha256, pool.threadCount(), second.n_code_slots, one, many, one / many });
@@ -105,7 +106,8 @@ test "production Mach-O delta signs one changed function" {
     try t.expectEqualSlices(u8, expected, actual);
     try t.expectError(error.SlotOverflow, macho.patchDeltaExecutable(a, t.io, base, out, layout, &.{.{ .fn_id = 1, .code = compiled.asBytes() }}));
     if (native) {
-        try harness.verifyImage(out, 42);
+        try harness.checkSignature(out);
+        try harness.checkExit(&.{out}, 42);
         try harness.checkExit(&.{base}, 41);
     }
 }
