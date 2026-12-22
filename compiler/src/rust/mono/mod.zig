@@ -199,7 +199,7 @@ pub const Queue = struct {
 
     /// What asks a queue has its address, so it is where it stays by now.
     fn attach(self: *Queue) void {
-        self.layout.normalizer = .{ .context = self, .run = Queue.normal };
+        self.layout.normalizer = .{ .context = self, .run = Queue.normal, .frame = Queue.frame };
         self.solve_cache.reveal = .{ .context = self, .run = Queue.revealed };
         self.proof_cache.proved = &self.solve_cache;
         self.q.evaluator = self;
@@ -390,7 +390,16 @@ pub const Queue = struct {
 
     fn normal(context: *anyopaque, t: T) anyerror!T {
         const self: *Queue = @ptrCast(@alignCast(context));
-        return self.settled(try witness.represent(self.ts, try self.normalized(t, T.no_args)));
+        return self.unrecorded(t, T.no_args);
+    }
+
+    /// As `represent`, without a record.
+    pub fn unrecorded(self: *Queue, t: T, args: T) anyerror!T {
+        return self.settled(try witness.represent(self.ts, try self.normalized(t, args)));
+    }
+
+    fn frame(context: *anyopaque, t: T) anyerror!layouts.Frame {
+        return @import("callable.zig").frame(@as(*Queue, @ptrCast(@alignCast(context))), t);
     }
 
     /// The type a value has in code. A function item keeps the name the program gives it, wherever it
@@ -436,7 +445,7 @@ pub const Queue = struct {
 
     /// Records nothing. A layout asks this for a field's type, also for the field behind a pointer to the
     /// type that it is computing, whose own layout has no answer yet.
-    fn normalized(self: *Queue, term: T, args: T) anyerror!T {
+    pub fn normalized(self: *Queue, term: T, args: T) anyerror!T {
         const ts = self.ts;
         var result = if (args == T.no_args) term else try fold.subst(ts, term, args);
         const open = ts.flags(result);
@@ -502,7 +511,6 @@ pub const Queue = struct {
         const forward = self.dispatch.forwards.get(key);
         const foreign = forward == null and q.node(f.def).item_fn.body == .none;
         const signature = try q.signature(f.def);
-        if (signature.is_async) return error.GapAsyncBody;
         const sig = try self.represent(signature.sig, f.args);
         const abi = self.ts.get(sig).sig.abi;
         const foreign_abi = if (abi == .empty) null else self.follows(abi);
@@ -649,7 +657,7 @@ pub const Queue = struct {
         const d = key.def;
         const q = self.q;
         const checks = self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
-        const output = try self.concrete(try flows.stored.declared(self.ts, q, d), key.args);
+        const output = try self.normalized(try flows.stored.declared(self.ts, q, d), key.args);
         var children: std.ArrayList(Body) = .empty;
         const result = flows.family(self.scratch, self.ts, q, if (part == .instance) &self.solve_cache else &self.proof_cache, h, t, output, q.db.crates[d.crate].options.edition, checks, &children, part) catch |err| return self.refused(.flow, err);
         return switch (result) {
@@ -886,7 +894,7 @@ pub const Queue = struct {
                 const t = try fold.subst(self.ts, v, args);
                 // In the template of a member loop a type still names the member. `unrolled` resolves its copies.
                 const f = self.ts.flags(t);
-                return if (f.has_alias and !f.has_param) self.concrete(t, T.no_args) else t;
+                return if (f.has_alias and !f.has_param) self.normalized(t, T.no_args) else t;
             }
             // A list holds the arguments of an item, which keep their witnesses.
             return if (self.ts.tag(v) == .list) self.concrete(v, args) else self.represent(v, args);

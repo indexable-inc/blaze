@@ -125,7 +125,6 @@ comptime {
     _ = @import("rust/flow/build/format.zig");
     _ = @import("rust/flow/build/quad.zig");
     _ = @import("rust/flow/check/init.zig");
-    _ = @import("rust/flow/drops/coroutine.zig");
     _ = @import("rust/flow/validate.zig");
     _ = @import("rust/host/batch.zig");
     _ = @import("rust/host/bridge.zig");
@@ -246,6 +245,7 @@ comptime {
     _ = @import("rust/tests/mono/assembly.zig");
     _ = @import("rust/tests/mono/callable.zig");
     _ = @import("rust/tests/mono/coerce.zig");
+    _ = @import("rust/tests/mono/coroutine.zig");
     _ = @import("rust/tests/mono/dispatch.zig");
     _ = @import("rust/tests/mono/intrinsics.zig");
     _ = @import("rust/tests/mono/vectors.zig");

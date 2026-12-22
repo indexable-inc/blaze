@@ -450,7 +450,7 @@ pub const Frame = struct {
             .discriminant => |src| try self.write(dst, try enums.evalDiscriminant(self, try self.place(src))),
             .aggregate => |ag| {
                 if (ag.kind == .tuple) return records.evalTuple(self, dst, ag.fields);
-                if (ag.kind == .adt or ag.kind == .closure) return records.evalAggregate(self, dst, ag);
+                if (ag.kind == .adt or ag.kind == .closure or ag.kind == .coroutine) return records.evalAggregate(self, dst, ag);
                 if (ag.kind == .raw_ptr) return slices.evalRaw(self, dst, ag);
                 if (ag.kind != .array) return error.GapAggregate;
                 const arr = try self.array(dst.t);

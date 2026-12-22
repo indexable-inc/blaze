@@ -44,22 +44,33 @@ fn examine(q: *Worker, owner: Def) anyerror![]const Held {
 const Row = struct { live: Set, stored: Set, borrowed: Set };
 
 fn types(a: A, ts: ty.Types, b: *const g.Body, captures: anytype) !ty.List {
-    const n = b.locals.len;
-    const rows = try a.alloc(Row, b.blocks.len);
-    for (rows) |*row| row.* = .{ .live = try .initEmpty(a, n), .stored = try .initEmpty(a, n), .borrowed = try .initEmpty(a, n) };
     // Whether a local is only a name for something else, which no thread boundary sees: the
     // address of a static, or a borrow that exists for the check of a match.
-    var named: Set = try .initEmpty(a, n);
+    var named: Set = try .initEmpty(a, b.locals.len);
     for (b.statements) |st| if (st == .assign and st.assign.place.path.len == 0) switch (st.assign.value) {
         .use => |op| if (op == .constant and op.constant.value == .static) named.set(@backingInt(st.assign.place.local)),
         .ref => |r| if (r.kind == .fake) named.set(@backingInt(st.assign.place.local)),
         else => {},
     };
-    var s: Scan = .{ .b = b, .rows = rows, .row = .{ .live = try .initEmpty(a, n), .stored = try .initEmpty(a, n), .borrowed = try .initEmpty(a, n) } };
-    try s.solve(a);
-
     var set: std.array_hash_map.Auto(ty.Ty, void) = .empty;
     for (captures) |cap| try set.put(a, cap.ty, {});
+    const kept = try across(a, b);
+    for (b.locals[b.args + 1 ..], b.args + 1..) |info, l| {
+        if (kept.isSet(l) and (info.name != .empty or !named.isSet(l))) try set.put(a, info.ty, {});
+    }
+    const args = try a.alloc(ty.Arg, set.count());
+    for (args, set.keys()) |*arg, t| arg.* = .of(.ty, t);
+    return ts.list(args);
+}
+
+/// The locals whose value some suspension has to keep.
+pub fn across(a: A, b: *const g.Body) !Set {
+    const n = b.locals.len;
+    const rows = try a.alloc(Row, b.blocks.len);
+    for (rows) |*row| row.* = .{ .live = try .initEmpty(a, n), .stored = try .initEmpty(a, n), .borrowed = try .initEmpty(a, n) };
+    var s: Scan = .{ .b = b, .rows = rows, .row = .{ .live = try .initEmpty(a, n), .stored = try .initEmpty(a, n), .borrowed = try .initEmpty(a, n) } };
+    try s.solve(a);
+    var out: Set = try .initEmpty(a, n);
     for (b.blocks, 0..) |block, i| {
         const y = switch (block.terminator) {
             .yield => |y| y,
@@ -69,17 +80,17 @@ fn types(a: A, ts: ty.Types, b: *const g.Body, captures: anytype) !ty.List {
         s.forward(i);
         // What the yielded value was moved from is gone.
         s.operand(y.value);
-        const after = &rows[@backingInt(y.resume_at)].live;
-        for (b.locals[b.args + 1 ..], b.args + 1..) |info, l| {
-            if (!s.row.stored.isSet(l) or info.name == .empty and named.isSet(l)) continue;
-            const live = l != @backingInt(y.resume_arg.local) and after.isSet(l) or
-                if (y.on_drop) |to| rows[@backingInt(to)].live.isSet(l) else false;
-            if (live or s.row.borrowed.isSet(l)) try set.put(a, info.ty, {});
-        }
+        const after = &s.row.live;
+        after.unsetAll();
+        after.setUnion(rows[@backingInt(y.resume_at)].live);
+        // The resumption writes it first.
+        if (y.resume_arg.path.len == 0) after.unset(@backingInt(y.resume_arg.local));
+        if (y.on_drop) |to| after.setUnion(rows[@backingInt(to)].live);
+        after.setUnion(s.row.borrowed);
+        after.setIntersection(s.row.stored);
+        out.setUnion(after.*);
     }
-    const args = try a.alloc(ty.Arg, set.count());
-    for (args, set.keys()) |*arg, t| arg.* = .of(.ty, t);
-    return ts.list(args);
+    return out;
 }
 
 /// `live` in a row is what a block needs on entry. The others are what it is entered with.
