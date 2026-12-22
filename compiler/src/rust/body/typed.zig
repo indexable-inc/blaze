@@ -113,6 +113,9 @@ pub const Fault = struct { origin: hir.Origin, code: Code, a: ty.Term = .err, b:
 pub const Code = enum(u16) {
     gap = 0,
     argument_count = 61,
+    variadic_argument_count = 60,
+    /// C passes this type to `...` only as a wider one, and Rust does not convert it silently.
+    unpromoted_variadic = 617,
     wrong_generic_count = 107,
     not_a_struct_field = 560,
     unsatisfied_bound = 277,
