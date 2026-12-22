@@ -41,7 +41,7 @@ const Region = struct {
 };
 const Pending = struct { place: Place, region: usize, depth: u32 };
 
-const Walk = struct {
+pub const Walk = struct {
     a: A,
     c: *Crate,
     owner: ids.Def,
@@ -298,14 +298,21 @@ const Walk = struct {
             return w.visit(out.node);
         }
     }
+    /// The macro that this body declares, visible here, and that the call's path names.
+    pub fn localMacro(w: *Walk, call: Place, n: Index) ?ids.Def {
+        const prev = w.at;
+        defer w.at = prev;
+        w.at = call;
+        const segments = w.ast().list(w.ast().as(.path, n).segments);
+        if (segments.len != 1) return null;
+        const r = w.lexical(w.key(w.ast().token(segments[0]), .macro)) orelse return null;
+        return r.def;
+    }
     /// A call whose path has an answer but which has no output failed before,
     /// and that is reported.
     fn expand(w: *Walk, n: Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) anyerror!void {
         if (w.c.output(w.at) == null and w.c.path(.{ .buffer = w.at.buffer, .node = n }) == null) {
-            const p = w.ast().as(.path, n);
-            const key_ = if (p.segments.len == 1) w.key(w.ast().token(w.ast().list(p.segments)[0]), .macro) else null;
-            const local = if (key_) |k| if (w.lexical(k)) |r| r.def else null else null;
-            try collect.expandBody(w.c, w.owner, local, w.at, n, args, kind);
+            try collect.expandBody(w.c, w.owner, w.localMacro(w.at, n), w.at, n, args, kind);
         }
     }
     /// Whether these statements declare an item. When none is written, this
@@ -346,7 +353,7 @@ const Walk = struct {
     }
 
     fn statements(w: *Walk, list: tree.List) anyerror!void {
-        if (try w.declares(list)) w.owner = try collect.block(w.c, w.owner, w.at, list);
+        if (try w.declares(list)) w.owner = try collect.block(w.c, w.owner, w.at, list, w);
         try w.sequence(list);
     }
     fn sequence(w: *Walk, list: tree.List) anyerror!void {

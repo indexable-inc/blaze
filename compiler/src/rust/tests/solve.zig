@@ -81,8 +81,10 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         return null;
     }
     errdefer for (q.faults.items) |f| std.debug.print("item fault: {s}\n", .{f.reason});
-    // The first item, or the first method of an impl.
-    const first = names.children(names.table.root)[0];
+    // The first item that is not a macro, or the first method of an impl.
+    const first = for (names.children(names.table.root)) |d| {
+        if (q.kind(d) != .macro) break d;
+    } else return error.MissingItem;
     const owner = if (q.kind(first) != .impl) first else for (names.children(first)) |d| {
         if (q.kind(d) == .assoc_fn) break d;
     } else return error.MissingMethod;
@@ -395,8 +397,6 @@ test "rust.body inference learns from every goal that has one answer" {
     };
     const broken = [_][]const u8{
         "fn f(b:Bytes)->Vec<Option<u8>>{b.map(|_| Some(true)).collect()}",
-        // One of the impls says something else.
-        "fn f(v:Vec<Flow<u8,u8>>)->(Option<u8>,u8){let u=blank(); let b=odd(v,&u).stop(); (b,u)}",
         "fn f(b:Bytes){b.map(|_| None).collect::<Vec<_>>();}",
         "fn f(b:Bytes)->Vec<bool>{b.map(|x| x.into()).collect()}",
         "fn f(b:Bytes){b.map(|x| x.into()).collect::<Vec<_>>();}",
@@ -413,6 +413,8 @@ test "rust.body inference learns from every goal that has one answer" {
         errdefer std.debug.print("{s}\n", .{source});
         try std.testing.expectEqual(refused, try check(text) != null);
     };
+    // One of the impls says something else, so the receiver stays unknown.
+    try std.testing.expectError(error.InferredMethodReceiver, check("fn f(v:Vec<Flow<u8,u8>>)->(Option<u8>,u8){let u=blank(); let b=odd(v,&u).stop(); (b,u)}" ++ decl));
 }
 
 test "rust.body impls that specialize one another settle what they agree on" {
@@ -446,14 +448,15 @@ test "rust.body impls that specialize one another settle what they agree on" {
 
 test "rust.body a condition says what an associated type in an impl's header is" {
     const decl =
-        \\ #[lang="sized"] trait Sized{} trait To<U>{} trait P{type Item;} trait C<I>{type R;}
+        \\ #[lang="sized"] trait Sized{} trait To{type Into;} trait P{type Item;} trait C<I>{type R;}
         \\ trait Fold<T>{type Out;fn done(self)->Self::Out;} struct Fm<C,F,R>(C,F,R);
-        \\ impl<T,U:P,C:self::C<U::Item>,F:To<U>> Fold<T> for Fm<C,F,C::R>{type Out=C::R;fn done(self)->Self::Out{self.2}}
+        \\ struct N;struct G;struct K;impl P for N{type Item=u8;} impl To for G{type Into=N;} impl C<u8> for K{type R=u16;}
     ;
+    const fold = "impl<T,U:P,C:self::C<U::Item>,F:To<Into=U>> Fold<T> for Fm<C,F,C::R>{type Out=C::R;fn done(self)->Self::Out{self.2}} ";
     for ([_]struct { []const u8, bool }{
-        .{ "", false },
-        .{ "struct N;struct G;struct K;impl P for N{type Item=u8;} impl To<N> for G{} impl C<u8> for K{type R=u16;} fn f(x:Fm<K,G,u16>)->u16{<Fm<K,G,u16> as Fold<u8>>::done(x)}", false },
-        .{ "struct N;struct G;struct K;impl P for N{type Item=u8;} impl To<N> for G{} impl C<u8> for K{type R=u16;} fn f(x:Fm<K,G,u32>)->u16{<Fm<K,G,u32> as Fold<u8>>::done(x)}", true },
+        .{ fold, false },
+        .{ "fn f(x:Fm<K,G,u16>)->u16{<Fm<K,G,u16> as Fold<u8>>::done(x)} " ++ fold, false },
+        .{ "fn f(x:Fm<K,G,u32>)->u16{<Fm<K,G,u32> as Fold<u8>>::done(x)} " ++ fold, true },
     }) |case| {
         const text = try std.mem.concat(std.testing.allocator, u8, &.{ case[0], decl });
         defer std.testing.allocator.free(text);
@@ -539,12 +542,13 @@ test "rust.body coerce arms, operands and tuple parts to the type that is wanted
 }
 
 test "rust.body a macro in a body names an associated type of the function's parameter" {
-    const defs = " #[lang=\"sized\"] trait S{} trait Ar{type I; type J:Ar;} fn size<T>()->usize{0} macro_rules! m{($($t:tt)*)=>{$($t)*}}";
+    const defs = " #[lang=\"sized\"] trait S{} trait Ar{type I; type J:Ar;} fn size<T>()->usize{0}";
+    const macro = "macro_rules! m{($($t:tt)*)=>{$($t)*}} ";
     inline for (.{
         "fn f<A>()->usize where A:Ar{m!(size::<A::I>())}",
         "struct V<A:Ar>(A); impl<A:Ar> V<A>{fn f()->usize{m!(size::<(A::I,<A::J as Ar>::I)>())}}",
         "fn f<A:Ar>()->usize{m!(size::<<A as Ar>::J>())}",
-    }) |text| try std.testing.expectEqual(null, try check(text ++ defs));
+    }) |text| try std.testing.expectEqual(null, try check(macro ++ text ++ defs));
 }
 
 test "rust.body a deref step that is not taken owes nothing" {
