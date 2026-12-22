@@ -374,7 +374,7 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
     for (causes.values()) |c| {
         try w.print("{d} {s}\n", .{ c.n, c.reason });
         for (c.defs.keys()) |d| {
-            if (d.crate >= db.crates.len) {
+            if (d.isMade()) {
                 try w.writeAll("    in a function that the compiler makes\n");
                 continue;
             }
@@ -535,7 +535,7 @@ test "rust.check run builds a program and confines it" {
     try tmp.dir.createDirPath(t.io, "app/src");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "secret", .data = "s" });
-    // Without a library nothing says what a panic does, so this calls no Rust function.
+    // Without a library nothing says what a panic does, so this calls no Rust function and has no check that can fail.
     // The status is the number of the first line that went wrong. The first two must work, and the rest must not.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
         \\#![no_main]
@@ -613,10 +613,11 @@ test "rust.check build writes a program for every target from any machine" {
         \\#[cfg(target_os = "linux")] const SYSTEM: i32 = 2;
         \\#[cfg(target_arch = "x86_64")] const MACHINE: i32 = 10;
         \\#[cfg(target_arch = "aarch64")] const MACHINE: i32 = 20;
+        \\const CODE: i32 = -SYSTEM - MACHINE;
         \\#[used] #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
         \\#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array.00099"))]
         \\static START: extern "C" fn() = { extern "C" fn start() {} start };
-        \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 { unsafe { abs(-SYSTEM - MACHINE) } }
+        \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 { unsafe { abs(CODE) } }
     });
     const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
     for (std.enums.values(Target), [_]S{ "\xcf\xfa\xed\xfe", "\x7fELF", "\x7fELF" }, [_]u8{ 21, 22, 12 }) |target, magic, code| {

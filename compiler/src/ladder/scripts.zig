@@ -144,7 +144,7 @@ fn enqueue(queue: *Queue, a: A, cache: *host.Cache, registry: *graph.Cache, root
     try queue.add(a, cache, root, options, plan.units, plan.needed, programs != .scripts);
 }
 
-pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize, systems: ?S, lanes: u32, w: *Io.Writer) !u8 {
+pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize, target: S, systems: ?S, lanes: u32, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const keep = arena.allocator();
@@ -174,6 +174,8 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
     var by: [32]u8 = undefined;
     h.final(&by);
     const setup: Setup = .{ .home = builder.store.home, .tools = builder.store.tools, .library = builder.store.library, .earlier = builder.store.earlier, .by = try std.fmt.allocPrint(keep, "{x}", .{&by}), .macros = compiles_macros };
+    // Where the sources really lie.
+    var src: S = undefined;
     var queue = Queue{ .a = keep, .io = io, .w = w, .store = builder.store, .roots = limit };
     {
         var live: Live = undefined;
@@ -186,14 +188,16 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
         defer cache.store.?.close(io);
         defer live.of_library.deinit();
         try live.libraryScripts();
+        try live.prepare(target);
         for (live.ran.keys(), live.ran.values()) |id, r| try queue.ran.put(keep, try std.fmt.allocPrint(keep, "{x}", .{&id}), r.checking);
         for (live.met.items) |r| try w.print("refused {s}: {s}: {s}\n", .{ r.script, r.err, r.detail });
         var packages: std.ArrayList(names.Package) = .empty;
         if (!try names.ranked(keep, io, dir, limit, &packages)) return error.ExpectedOneCorpus;
-        var registry: graph.Cache = .{ .a = keep, .io = io, .src_dir = packages.items[0].base, .index_dir = try path.join(keep, &.{ dir, "index" }) };
+        src = packages.items[0].base;
+        var registry: graph.Cache = .{ .a = keep, .io = io, .src_dir = src, .index_dir = try path.join(keep, &.{ dir, "index" }) };
         for (packages.items) |pkg| {
             _ = scratch.reset(.{ .retain_with_limit = 64 << 20 });
-            try enqueue(&queue, scratch.allocator(), &cache, &registry, pkg.root, .{ .use_lock = false }, programs);
+            try enqueue(&queue, scratch.allocator(), &cache, &registry, pkg.root, .{ .use_lock = false, .target = target }, programs);
         }
         if (systems) |ledger_file| {
             const table = try ledger.load(keep, io, ledger_file);
@@ -229,7 +233,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
     try queue.run(lanes, said);
     // The score plans such a root again, and asks for these.
     const before = queue.plans.items.len;
-    try otherwise(&queue, keep, &scratch, try path.join(keep, &.{ dir, "src" }), try path.join(keep, &.{ dir, "index" }), programs);
+    try otherwise(&queue, keep, &scratch, src, try path.join(keep, &.{ dir, "index" }), programs);
     if (queue.plans.items.len != before) {
         try w.print("{d} plans with other features, for roots with a refused script\n", .{queue.plans.items.len - before});
         try queue.run(lanes, said);

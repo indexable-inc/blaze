@@ -153,7 +153,7 @@ const Plan = struct {
         if (t.kind == .bin) try env.append(a, .{ .name = "CARGO_BIN_NAME", .value = t.name });
         if (n.root) try env.append(a, .{ .name = "CARGO_PRIMARY_PACKAGE", .value = "1" });
         var flags: std.ArrayList(S) = .empty;
-        try flags.appendSlice(a, try cfg.flags(triple, if (host) .host else .target));
+        for (try cfg.flags(triple, if (host) .host else .target)) |flag| if (host or self.opts.profile.has(flag)) try flags.append(a, flag);
         if (t.kind == .proc_macro) try flags.append(a, "proc_macro");
         if (harness) try flags.append(a, "test");
         for (n.features) |feature| try flags.append(a, try std.fmt.allocPrint(a, "feature=\"{s}\"", .{feature}));
@@ -294,4 +294,10 @@ test "rust.package scripts compile for host and query target" {
             }
         } else return error.MissingScriptVariable;
     }
+    // Neither the program of a script nor what it is told depends on the profile of the code that it is for.
+    var released = opts;
+    released.profile = .release;
+    const other = try emit(arena.allocator(), &nodes, released);
+    try std.testing.expectEqualDeep(result[0], other[0]);
+    try std.testing.expect(result[1].cfgs.len > other[1].cfgs.len);
 }

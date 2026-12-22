@@ -16,6 +16,17 @@ pub fn flags(triple: S, side: Side) ![]const S {
     return error.UnsupportedPackageTarget;
 }
 
+pub const Profile = enum {
+    dev,
+    release,
+
+    pub fn has(self: Profile, flag: S) bool {
+        if (self == .dev) return true;
+        for ([_]S{ "debug_assertions", "overflow_checks", "ub_checks" }) |x| if (std.mem.eql(u8, x, flag)) return false;
+        return true;
+    }
+};
+
 /// Host programs catch panics whatever the target does, as cargo builds them. So a
 /// target's choice is an input of a build script when it runs, not when it compiles.
 fn unwinding(comptime cfg: []const S) []const S {

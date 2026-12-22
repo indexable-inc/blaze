@@ -215,6 +215,7 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         \\ struct Pv<'a>(&'a u8); impl<'a> It for Pv<'a>{type V=R<<Pw<'a> as It>::V,u8>;} struct Pl<'a>(&'a u8); impl<'a> It for Pl<'a>{type V=&'a u8;}
         \\ struct Hv<A:It>(R<A::V,u8>,*const A); unsafe impl<A:It> Send for Hv<A> where A::V:Send{} fn hv<A:It>(a:A)->Hv<A>{loop{}}
         \\ fn op<'a>(x:&'a u8)->impl It<V=u8>{Pw(x)} struct Pq<'a>(&'a u8); impl<'a> It for Pq<'a>{type V=N;} fn on<'a>(x:&'a u8)->impl It<V=N>{Pq(x)}
+        \\ struct Hi<'a>(&'a u8); impl<'a> Sv for Hi<'a>{type V=&'a u8;} struct Fl<I,G>(I,G); trait Pk{type V;} impl<I:Sv,G:FnOnce(I::V)->bool> Pk for Fl<I,G>{type V=I;} struct Hq<X:Pk>(X::V); impl<X:Pk> Az for Hq<X>{} fn hq<X:Pk>(x:X)->Hq<X>{loop{}} struct Hn<'a>(&'a u8,N); impl<'a> Sv for Hn<'a>{type V=&'a u8;}
     ;
     // What rustc 1.102 says of each, in edition 2024.
     try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
@@ -237,12 +238,18 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Pa<Pv<'a>,Pv<'a>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hv(op(z)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hv(on(z)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
+        // One projection stands for another.
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hz(Hw(|x:u8|Hy(z))); tick().await; use_(x)})} struct Hw<F>(F); impl<F:Ap<u8>> Sv for Hw<F>{type V=F::V;} struct Hz<X:Sv>(<X::V as Sv>::V) where X::V:Sv; fn hz<X:Sv>(x:X)->Hz<X> where X::V:Sv{loop{}}" ++ tasks ++ kinds ++ items, 0 },
+        // The body that made an opaque type proved the projections in it.
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hi(z),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items, 0 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hn(z,N(1)),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items, 277 },
     });
     // The impl is only for an object that lives for ever, or the parameter has one lifetime. Nobody outside knows those of a local.
     try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{
         .{ {}, "fn f() {send(async {let x=mk::<Hd<dyn Az>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
         .{ {}, "fn f() {send(async {let x=mk::<Hd<Bx<dyn Az>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
         .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<&'static u8,_>(st); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
+        .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=hq(Fl(Hi(z),move|r:&'a u8|true)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
         .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<&'a u8,_>(|x:&'a u8|1u8); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
         .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Pa<Pl<'a>,Pl<'a>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
     });
@@ -253,7 +260,7 @@ const calls =
     \\ #[lang="async_fn_mut"] #[rustc_paren_sugar] trait AsyncFnMut<A>:AsyncFnOnce<A>{#[lang="call_ref_future"] type CallRefFuture<'a>:Future<Output=Self::Output> where Self:'a; fn async_call_mut(&mut self,a:A)->Self::CallRefFuture<'_>;}
     \\ #[lang="async_fn"] #[rustc_paren_sugar] trait AsyncFn<A>:AsyncFnMut<A>{fn async_call(&self,a:A)->Self::CallRefFuture<'_>;}
     \\ struct W(i32); fn fixed(_:&'static i32){} fn calls<F:Fn()->R,R:Future>(_:F){} fn calls_mut<F:FnMut()->R,R:Future>(_:F){} fn calls_once<F:FnOnce()->R,R:Future>(_:F){}
-    \\ fn tasks(_:impl AsyncFn()){} fn gives(_:impl AsyncFn()->&'static i32){} fn reads(_:impl AsyncFn(&V)){}
+    \\ fn gets<F:FnOnce()->R,R:Future>(f:F)->R{f()} fn tasks(_:impl AsyncFn()){} fn gives(_:impl AsyncFn()->&'static i32){} fn reads(_:impl AsyncFn(&V)){}
 ;
 test "rust.flow coroutine of an async closure borrows from it what the closure owns" {
     // What rustc 1.102 says of each, in edition 2024. 1: a lifetime is too short.
@@ -291,10 +298,23 @@ test "rust.flow coroutine of an async closure borrows from it what the closure o
         .{ "fn f<'a>(v:&'a V)->impl AsyncFn()->&'a V {async move||v}", 0 },
         .{ "async fn f(v:V) {let c=async||{look(&v);}; let d=c; c().await; d().await}", 0 },
         .{ "async fn f(v:V) {let c=async move||{look(&v);}; let d=c; c().await; d().await}", 382 },
+        // `call_once`: the future holds what the closure held.
+        .{ "fn f(v:V)->impl Future<Output=()> {let c=async move||{look(&v);}; gets(c)}", 0 },
+        .{ "fn f(mut n:i32)->impl Future<Output=()> {let c=async move||{n=1;}; gets(c)}", 0 },
+        .{ "async fn f() {let g={let mut n=0; let c=async||{n=1;}; gets(c)}; g.await}", 597 },
+        .{ "async fn f(v:V) {let c=async move||{look(&v);}; let g=gets(c); use_(c); g.await}", 382 },
+        .{ "async fn f(mut n:i32) {let c=async||{n=1; tick().await;}; let g=gets(c); g.await; look(&n);}", 0 },
+        .{ "async fn f(mut n:i32) {let c=async||{n=1; tick().await;}; let g=gets(c); look(&n); g.await}", 502 },
+        .{ "fn f<'a>(r:&'a mut i32)->impl Future<Output=()> {let c=async move||{*r=1; tick().await;}; gets(c)}", 0 },
+        .{ "fn f<'a>(r:&'a mut i32)->impl Future<Output=()>+'static {let c=async move||{*r=1; tick().await;}; gets(c)}", 1 },
     };
     var cases: [rows.len]struct { []const u8, u16 } = undefined;
     inline for (rows, &cases) |row, *case| case.* = .{ row[0] ++ tasks ++ calls, row[1] };
     try @import("../flow.zig").sources(false, cases);
+    try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(v:V) {let c=async move||{look(&v); tick().await;}; send(gets(c))}" ++ tasks ++ kinds ++ calls, 0 },
+        .{ "fn f(v:N) {let c=async move||{look(&v); tick().await;}; send(gets(c))}" ++ tasks ++ kinds ++ calls, 277 },
+    });
     // A closure that lends to its future is no `Fn` or `FnMut`. rustc says E0597, E0594 and E0507 of the others.
     try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{
         .{ {}, "fn f()->impl Future<Output=i32> {let i=1; let c=async move||i; c()}" ++ tasks ++ calls, 0 },

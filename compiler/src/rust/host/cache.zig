@@ -176,7 +176,7 @@ test "rust.host a build does not change what a package is, and its files and lin
 
 const Transcript = @import("records.zig").Transcript;
 /// Raise it when `Cache.inputs`, `said` or `Store.image` puts other parts into a key.
-pub const version = "script-v3";
+pub const version = "script-v4";
 const Record = struct { result: host.Output, generated: Digest };
 pub const Cache = struct {
     arena: A,
