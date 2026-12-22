@@ -161,7 +161,7 @@ pub fn coroutine(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
 }
 
 pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) Error!h.Lit {
-    const lexer = @import("../../../front/lexer.zig");
+    const lexer = @import("../../syntax/lexer.zig");
     const tag = src.tokens.tags[@backingInt(tok)];
     const sym = src.tokens.text[@backingInt(tok)];
     const raw = symbols.get(sym);
@@ -185,7 +185,19 @@ pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) E
                     end = raw.len - s.len;
                 }
             }
-            if (tag == .float_lit or (suffix != null and @tagName(suffix.?)[0] == 'f')) return .{ .float = .{ .text = if (end == raw.len) sym else try symbols.intern(raw[0..end]), .suffix = suffix } };
+            if (tag == .float_lit or (suffix != null and @tagName(suffix.?)[0] == 'f')) {
+                // The text keeps no `_`, so equal numbers share one symbol and a number parser can read it.
+                if (end == raw.len and std.mem.findScalar(u8, raw, '_') == null) return .{ .float = .{ .text = sym, .suffix = suffix } };
+                const text = try a.alloc(u8, end);
+                defer a.free(text);
+                var n: usize = 0;
+                for (raw[0..end]) |ch| if (ch != '_') {
+                    text[n] = ch;
+                    n += 1;
+                };
+                return .{ .float = .{ .text = try symbols.intern(text[0..n]), .suffix = suffix } };
+            }
+            const width = if (suffix == null) @import("../../ext/types/integers.zig").suffix(raw, &end) else null;
             var value: u128 = 0;
             var any = false;
             for (raw[if (base == 10) @as(usize, 0) else 2..end]) |ch| {
@@ -196,7 +208,7 @@ pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) E
                 any = true;
             }
             if (!any) return error.InvalidLiteral;
-            return .{ .int = .{ .value = value, .suffix = suffix } };
+            return .{ .int = .{ .value = value, .suffix = suffix, .width = width } };
         },
         .str_lit, .raw_str_lit, .byte_str_lit, .raw_byte_str_lit, .c_str_lit, .raw_c_str_lit => {
             const bytes = try lexer.unescapeStringLit(a, raw, @fromBackingInt(@backingInt(tag)));
@@ -412,4 +424,8 @@ fn assignee(b: anytype, i: I) Error!P {
     const store_value = try b.push(i, .{ .assign = .{ .lhs = try b.expr(i), .rhs = v.value } });
     try b.pending_stmts.append(b.a, .{ .expr = .{ .value = store_value, .semi = true } });
     return v.pat_id;
+}
+
+test "rust.body float literals read the same with and without separators" {
+    try @import("../../code/dispatch.zig").expectSource("fn f()->i32{ let x=3_7.2__5_f64; let y=37.25; let z=3_7f64; if x==y { z as i32 } else { 0 } }", 37);
 }

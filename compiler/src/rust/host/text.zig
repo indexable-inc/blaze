@@ -1,7 +1,7 @@
 //! Text operations use the compiler's token classifier. Request text dies
 //! at dispatch return, so a parsed stream retains one copy of its source.
 const std = @import("std");
-const scan = @import("../../front/lex_scan.zig");
+const scan = @import("../syntax/lex_scan.zig");
 const Index = scan.Scanner(.index);
 const b = @import("bridge.zig");
 const Server = @import("server.zig").Server;
@@ -107,7 +107,7 @@ const Parser = struct {
                 p.rest = src[std.mem.findScalar(u8, src, '\n') orelse src.len ..];
             } else if (std.mem.startsWith(u8, src, "/*")) {
                 if (std.mem.startsWith(u8, src, "/*!") or (std.mem.startsWith(u8, src, "/**") and !std.mem.startsWith(u8, src, "/***") and !std.mem.startsWith(u8, src, "/**/"))) return error.UnsupportedMacroDocComment;
-                p.rest = src[scan.blockEnd(false, src, 2, null) orelse return error.InvalidMacroText ..];
+                p.rest = src[scan.blockEnd(false, src, 2) orelse return error.InvalidMacroText ..];
             } else break;
         }
     }

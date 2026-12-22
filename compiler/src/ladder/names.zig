@@ -11,7 +11,7 @@ const std = @import("std");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const path = std.fs.path;
-const manifest = @import("../front/manifest.zig");
+const manifest = @import("../rust/package/manifest.zig");
 const pool = @import("../fast/work_pool.zig");
 const now = @import("../accel/platform.zig").now;
 const graph = @import("../rust/package/mod.zig");
@@ -20,7 +20,7 @@ const names = @import("../rust/names/crate.zig");
 const Session = @import("../rust/session.zig").Session;
 const items = @import("items.zig");
 const Team = @import("team.zig").Team;
-const Reader = struct {
+pub const Reader = struct {
     io: Io,
     base: []const u8,
     /// Files that build scripts generated.
@@ -43,7 +43,7 @@ const Reader = struct {
         return real;
     }
 
-    fn read(a: A, file: []const u8) anyerror![]const u8 {
+    pub fn read(a: A, file: []const u8) anyerror![]const u8 {
         const self = current orelse return error.NoSourceRoot;
         const real = try self.canonical(a, file);
         const cwd = Io.Dir.cwd();
@@ -56,6 +56,12 @@ const Reader = struct {
 // The file callback has no context parameter. One synchronous build owns
 // the callback on a worker, and no result retains it.
 threadlocal var current: ?Reader = null;
+
+/// Sets the root for `Reader.read` on this thread and returns the previous one.
+pub fn enter(reader: ?Reader) ?Reader {
+    defer current = reader;
+    return current;
+}
 
 pub const Package = struct {
     root: []const u8,
@@ -127,9 +133,16 @@ pub const Result = struct {
     compile_error: bool = false,
     docs_retry: bool = false,
     show_sites: bool = false,
+    checking: bool = false,
+    incomplete: bool = false,
+    diagnostics: std.ArrayList(S) = .empty,
     sites: std.AutoHashMapUnmanaged(usize, S) = .empty,
 
     pub fn countAt(self: *Result, keep: A, key: S, c: *const names.Crate, place: @import("../rust/names/defs.zig").Place, token: ?u32) !void {
+        if (self.checking) {
+            const x = try @import("bodies.zig").excerptAt(c, place, token, .{ .path = c.options.file }, false);
+            try self.diagnostics.append(keep, try std.fmt.allocPrint(keep, "{s} byte {d}: {s}  {s}", .{ x.path, x.offset, key, x.text }));
+        }
         const index = self.counts.count();
         try self.count(keep, key);
         if (!self.show_sites or index == self.counts.count()) return;
@@ -150,6 +163,8 @@ pub const Result = struct {
 
     /// Adds what one lane measured of this package's bodies.
     pub fn join(self: *Result, keep: A, part: *const Result) !void {
+        self.incomplete = self.incomplete or part.incomplete;
+        for (part.diagnostics.items) |line| try self.diagnostics.append(keep, try keep.dupe(u8, line));
         try self.bodies.join(keep, &part.bodies);
         try self.flow.join(keep, &part.flow);
         for (part.counts.keys(), part.counts.values()) |key, n| {
@@ -161,6 +176,7 @@ pub const Result = struct {
         self.definitions = c.rows.len;
         for (c.faults()) |fault| {
             if (fault.code == .compile_error) self.compile_error = true;
+            if (fault.code == .gap) self.incomplete = true;
             const code = @tagName(fault.code);
             var buffer: [256]u8 = undefined;
             const label = try std.fmt.bufPrint(&buffer, "{s}: {s}", .{ code, fault.text[0..@min(200, fault.text.len)] });
@@ -194,7 +210,7 @@ const Lane = struct {
             cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
         }
         const defaults: graph.Options = .{ .use_lock = !l.unlocked };
-        try l.attempt(pkg, r, defaults);
+        _ = try l.attempt(pkg, r, defaults, null);
         if (!r.compile_error) return;
         const a = l.scratch.allocator();
         const reader: Reader = .{ .io = cache.io, .base = pkg.base };
@@ -203,19 +219,22 @@ const Lane = struct {
         const opts = try @import("graph.zig").docsOptions(a, doc, try cache.readPublished(pkg.root), defaults) orelse return;
         var retry: Result = .{ .docs_retry = true };
         r.docs_retry = true;
-        try l.attempt(pkg, &retry, opts);
+        _ = try l.attempt(pkg, &retry, opts, null);
         r.* = retry;
     }
 
-    fn attempt(l: *Lane, pkg: Package, r: *Result, opts: graph.Options) !void {
+    fn attempt(l: *Lane, pkg: Package, root_result: *Result, opts: graph.Options, check: ?*Io.Writer) !u8 {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
         const cache = &l.cache.?;
         const start_graph = now();
         const units = try graph.plan(a, cache, pkg.root, opts);
-        const root = try session_mod.libraryUnit(units, pkg.root);
-        r.graph_ns = @max(1, now() - start_graph);
+        if (units.len == 0) return error.NoTargets;
+        const root = if (check != null) units.len - 1 else try session_mod.libraryUnit(units, pkg.root);
+        root_result.graph_ns = @max(1, now() - start_graph);
         var plan = try Session.Plan.init(a, units, root);
+        // For check the plan covers all default targets, including binaries.
+        if (check != null) @memset(plan.needed, true);
         plan.scoring = true;
         if (l.scripts) |*replay| try replay.outputs(a, &plan, .corpus);
         var frontend = try Session.init(a, l.libraries);
@@ -223,16 +242,30 @@ const Lane = struct {
         const previous = current;
         defer current = previous;
         current = .{ .io = cache.io, .base = pkg.base, .outputs = if (l.scripts) |s| s.store.home else null };
-        for (l.libraries) |lib| if (lib.faults().len != 0) {
-            try r.count(keep, "gap: incomplete sysroot");
-            break;
+        if (check == null) for (l.libraries) |lib| {
+            if (lib.faults().len != 0) {
+                try root_result.count(keep, "gap: incomplete sysroot");
+                break;
+            }
         };
+        const targets = try a.alloc(?*Result, frontend.crates.items.len + plan.units.len);
+        @memset(targets, null);
         while (plan.cursor <= root) {
             const start = now();
+            if (check != null) current.?.base = units[plan.cursor].package.dir;
             const c = try plan.next(&frontend, Reader.read) orelse return error.InvalidBuildOrder;
             const i = plan.cursor - 1;
-            if (plan.missingOutput(i)) try r.count(keep, "gap: build outputs");
-            if (i != root) {
+            const r = if (check != null) blk: {
+                const result = try a.create(Result);
+                result.* = .{ .checking = true };
+                break :blk result;
+            } else root_result;
+            if (plan.missingOutput(i)) {
+                r.incomplete = true;
+                try r.count(keep, "gap: build outputs");
+                if (check != null) try r.diagnostics.append(keep, try std.fmt.allocPrint(keep, "{s}: gap: build outputs from {s}", .{ units[i].root, units[units[i].build_script.?].root }));
+            }
+            if (check == null and i != root) {
                 if (c.faults().len != 0 or c.total != c.resolved) try r.count(keep, "gap: incomplete dependency");
                 continue;
             }
@@ -243,14 +276,31 @@ const Lane = struct {
             try r.report(keep, c);
             r.name_faults = r.counts.count();
             r.source = c;
-            if (l.stage != .names) {
-                const targets = try a.alloc(?*Result, frontend.crates.items.len);
-                @memset(targets, null);
-                targets[targets.len - 1] = r;
-                var db = try frontend.queries(l.team.size());
-                try items.score(&frontend, &db, keep, l.scratch.child_allocator, targets, l.stage, l.team);
-            }
+            targets[@backingInt(c.options.id)] = r;
         }
+        if (l.stage != .names) {
+            var db = try frontend.queries(l.team.size());
+            try items.score(&frontend, &db, keep, l.scratch.child_allocator, targets[0..frontend.crates.items.len], l.stage, l.team);
+        }
+        var status: u8 = 0;
+        if (check) |w| for (targets) |target| {
+            const r = target orelse continue;
+            if (r.counts.count() == 0 and r.answered == r.definitions and r.flow.done() == r.flow.total() and r.total == r.resolved) continue;
+            if (r.diagnostics.items.len == 0) {
+                const why = if (r.counts.count() != 0) r.counts.keys()[0] else "incomplete queries";
+                try w.print("{s}: {s}\n", .{ r.source.?.options.file, why });
+                r.incomplete = true;
+            }
+            // Lane assignment is nondeterministic.
+            std.mem.sortUnstable(S, r.diagnostics.items, {}, struct {
+                fn less(_: void, x: S, y: S) bool {
+                    return std.mem.lessThan(u8, x, y);
+                }
+            }.less);
+            for (r.diagnostics.items) |line| try w.print("{s}\n", .{line});
+            status = @max(status, if (r.incomplete) @as(u8, 2) else 1);
+        };
+        return status;
     }
 };
 
@@ -295,7 +345,7 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
 const scoring = @import("score.zig");
 const session_mod = @import("../rust/session.zig");
 const scripts = @import("scripts.zig");
-pub const Stage = enum { names, items, bodies, flow, code, score };
+pub const Stage = enum { names, items, bodies, flow, code, score, check };
 const S = []const u8;
 
 pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
@@ -359,11 +409,11 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     var corpus: ?[]const u8 = null;
     {
         const dir = try Io.Dir.cwd().realPathFileAlloc(io, roots[roots.len - 1], a);
-        if (try ranked(a, io, dir, limit, &packages)) corpus = dir;
+        if (stage != .check and try ranked(a, io, dir, limit, &packages)) corpus = dir;
     }
     const explicit = roots[0 .. roots.len - @as(usize, @intFromBool(corpus != null))];
     var base: ?S = if (boundary) |dir| try Io.Dir.cwd().realPathFileAlloc(io, dir, a) else null;
-    if (base == null and explicit.len != 0) {
+    if (stage != .check and base == null and explicit.len != 0) {
         const dir = try Io.Dir.cwd().realPathFileAlloc(io, explicit[0], a);
         if (try isVendored(a, io, dir)) base = dir else if (path.dirname(dir)) |parent| {
             if (try isVendored(a, io, parent)) base = parent;
@@ -391,7 +441,8 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         if (replay) |*r| try r.outputs(a, &plan, .library);
         current = .{ .io = io, .base = dir, .outputs = if (replay) |r| r.store.home else null };
         const graph_ns = now() - started;
-        var front: Session = .{ .a = a, .symbols = shared, .libraries = &.{} };
+        var front: Session = .{ .a = a, .symbols = shared, .libraries = &.{}, .scratch = .init(backing) };
+        defer front.scratch.deinit();
         var requested: std.StringHashMapUnmanaged(void) = .empty;
         var all = corpus != null;
         if (vendored) for (explicit) |root| {
@@ -461,6 +512,33 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             try record(out, .sysroot, pkg, r);
         };
         if (vendored and corpus == null) return items.summarize(a, pkgs.items, sys, now() - started, if (stage == .names) 1 else whole.size(), stage, true, false, budget.exceeded(), top, failures, w);
+    }
+    if (stage == .check) {
+        const root = try Io.Dir.cwd().realPathFileAlloc(io, roots[0], a);
+        const dir = try @import("graph.zig").defaultHome(a);
+        var lane: Lane = .{
+            .stage = stage,
+            .scratch = .init(backing),
+            .keep = .init(backing),
+            .registry = .init(backing),
+            .team = whole,
+            .libraries = libraries,
+            .base = prefix,
+            .cache = .{
+                .a = a,
+                .io = io,
+                .src_dir = try path.join(a, &.{ dir, "src" }),
+                .index_dir = try path.join(a, &.{ dir, "index" }),
+            },
+        };
+        defer lane.scratch.deinit();
+        defer lane.keep.deinit();
+        defer lane.registry.deinit();
+        var result: Result = .{};
+        return lane.attempt(.{ .root = root, .base = root }, &result, .{}, w) catch |err| {
+            try w.print("{s}: {s}\n", .{ lane.cache.?.last_missing orelse root, @errorName(err) });
+            return 2;
+        };
     }
     if (corpus == null) for (roots) |root| {
         try collect(a, io, root, &packages);

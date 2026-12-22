@@ -14,6 +14,7 @@ pub const limit: u32 = ssa.MAX_PARAMS;
 const lower = @import("lower.zig");
 const arrays = @import("arrays.zig");
 const places = @import("places.zig");
+const values = @import("values.zig");
 const floats = @import("floats.zig");
 const Integer = lower.Integer;
 
@@ -48,43 +49,27 @@ pub const Options = struct {
 };
 
 pub fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table) !u2 {
-    if (ts.tag(t) == .adt) {
-        if ((try records_api.lookup(records, t)).emptyRecord()) return if (c) error.GapCEmptyRecord else 0;
-        if ((try records_api.lookup(records, t)).enumeration) |e| {
-            if (c) return error.GapCEnum;
-            return e.words();
-        }
-        if (try records_api.large(ts, records, t)) {
-            if (c and !(try records_api.lookup(records, t)).c) return error.GapCRepresentation;
-            return 1;
-        }
-        const rec = try records_api.pair(ts, records, t, c);
-        if (rec.fields.len == 1 or (c and rec.compact())) return 1;
-        return 2;
+    const class = try values.classify(ts, records, t);
+    if (!c) return switch (class) {
+        .none => 0,
+        .word, .memory => 1,
+        .pair => if (ts.tag(t) == .tuple and lower.wide(ts.items(ts.get(t).tuple.elems)[0].term())) error.GapTupleAbi else 2,
+    };
+    switch (ts.tag(t)) {
+        .fn_def => return error.GapCFunctionItem,
+        .array, .tuple => return if (t == ty.Ty.unit) 0 else error.GapCAggregate,
+        .adt => {
+            const rec = try records_api.lookup(records, t);
+            if (rec.emptyRecord()) return error.GapCEmptyRecord;
+            if (rec.enumeration != null) return error.GapCEnum;
+            if (!rec.c) return error.GapCRepresentation;
+            if (class == .memory) return if (rec.info.size <= 16 or !records_api.wordsOnly(ts, rec)) error.GapCAggregate else 1;
+            return if (rec.fields.len == 1 or rec.compact()) 1 else 2;
+        },
+        else => {},
     }
-    if (ts.tag(t) == .fn_def) return if (c) error.GapCFunctionItem else 0;
-    if (t == ty.Ty.unit) return 0;
-    if (slices.fat(ts, t)) return if (c) error.GapCAggregate else 2;
-    if (places.pointer(ts, t)) {
-        try places.thinWith(ts, t, records);
-        return 1;
-    }
-    if (floats.kind(t) != null) return 1;
-    if (ts.tag(t) == .array) {
-        if (c) return error.GapCAggregate;
-        _ = try arrays.shape(ts, t);
-        return 1;
-    }
-    if (lower.wide(t)) return 2;
-    if (ts.tag(t) == .tuple) {
-        if (c) return error.GapCAggregate;
-        const fields = ts.items(ts.get(t).tuple.elems);
-        if (fields.len != 2) return error.GapTupleAbi;
-        for (fields) |f| _ = try Integer.of(ts, f.term());
-        return 2;
-    }
-    _ = try Integer.of(ts, t);
-    return 1;
+    if (slices.fat(ts, t)) return error.GapCAggregate;
+    return if (class == .word) 1 else 2;
 }
 
 const Stack = struct {
@@ -242,7 +227,7 @@ pub const Plan = struct {
         const result = if (output == ty.Ty.never) @as(u2, 0) else try words(ts, output, c, opts.records);
         if (c and opts.target == null) return error.GapCTarget;
         var plan: Plan = .{ .records = opts.records, .result = result, .c = c, .target = opts.target, .output = if (result != 1) .void else if (c) floats.kind(output) orelse .u64 else .u64 };
-        if (ts.tag(output) == .array or (ts.tag(output) == .adt and result == 1 and (try records_api.lookup(opts.records, output)).info.size > 16)) {
+        if (result != 0 and try values.inMemory(ts, opts.records, output)) {
             plan.indirect = true;
             plan.output = .void;
             plan.params[0] = .u64;

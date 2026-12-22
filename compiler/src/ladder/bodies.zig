@@ -134,20 +134,19 @@ pub const Example = struct {
     }
 };
 
-fn label(ts: ty.Types, q: *DB.Worker, t: ty.Term) Str {
-    const k = ts.get(t);
-    return switch (k) {
-        .prim => |p| @tagName(p),
-        .infer => |v| @tagName(v.kind),
-        inline .adt, .fn_def, .alias, .is_projection => |v| q.text(q.name(v.def)),
-        .is_trait => |v| q.text(q.name(v.trait)),
-        else => @tagName(k),
-    };
+fn label(a: A, ts: ty.Types, q: *DB.Worker, t: ty.Term) !Str {
+    var out = std.Io.Writer.Allocating.init(a);
+    rust.types.show.write(&out.writer, ts, q, t) catch return error.OutOfMemory;
+    return out.written();
 }
 
 // Expanded bodies have no source-byte throughput. Report the outer call site
 // without counting the invocation once per generated definition.
 pub fn excerpt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fallback: Example) !Example {
+    return excerptAt(c, place, first, fallback, true);
+}
+
+pub fn excerptAt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fallback: Example, line_number: bool) !Example {
     var p = place;
     var explicit = first;
     for (0..256) |_| {
@@ -170,7 +169,7 @@ pub fn excerpt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fallb
         const line = bytes[begin..@min(bytes.len, @as(usize, begin) + 180)];
         const text = std.mem.trim(u8, line[0 .. std.mem.indexOfScalar(u8, line, '\n') orelse line.len], " \t\r");
         if (text.len == 0) return fallback;
-        return .{ .path = src.from.file, .offset = at, .line = @intCast(1 + std.mem.countScalar(u8, bytes[0..at], '\n')), .text = text };
+        return .{ .path = src.from.file, .offset = at, .line = if (line_number) @intCast(1 + std.mem.countScalar(u8, bytes[0..at], '\n')) else 0, .text = text };
     }
     return error.ExpansionTraceDepth;
 }
@@ -227,13 +226,20 @@ const Lane = struct {
             error.OutOfMemory => return err,
             else => if (l.q.faults.items.len > prior) l.q.faults.items[prior].reason else @errorName(err),
         } orelse return;
+        if (r.checking) {
+            if (fault == null and r.flow.fault == null or (fault != null and fault.?.code == .gap)) r.incomplete = true;
+            const origin = if (fault) |f| f.origin else if (r.flow.fault) |f| f.origin else null;
+            r.flow.fault = null;
+            try r.countAt(keep, reason, root, if (origin) |o| o.place else root.row(target.def).place, if (origin) |o| @backingInt(o.token) else null);
+            return;
+        }
         try r.count(keep, reason);
         if (r.flow.typed != typed) return r.flow.note(keep, reason);
         const place = root.row(target.def).place;
         var sample = if (fault) |f| try excerpt(root, f.origin.place, null, target.x) else if (target.x.line != 0) target.x else try excerpt(root, place, null, target.x);
         if (fault) |f| {
-            if (f.a != ty.Term.err) sample.left = label(ts, &l.q, f.a);
-            if (sample.left.len != 0 and f.b != ty.Term.err) sample.right = label(ts, &l.q, f.b);
+            if (f.a != ty.Term.err) sample.left = try label(l.scratch.allocator(), ts, &l.q, f.a);
+            if (sample.left.len != 0 and f.b != ty.Term.err) sample.right = try label(l.scratch.allocator(), ts, &l.q, f.b);
         }
         try r.bodies.note(keep, reason, sample);
     }
@@ -288,6 +294,9 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
             .results = try files.allocator().alloc(names.Result, results.len),
         };
         @memset(l.results, .{});
+        for (results, l.results) |target, *part| if (target) |r| {
+            part.checking = r.checking;
+        };
         l.q = db.worker(l.answers.allocator(), @intCast(i));
         l.q.query_scratch = backing;
         try l.local.init(backing);
@@ -322,7 +331,7 @@ fn one(fault: *?rust.typed.Fault, a: A, ts: ty.Types, q: *DB.Worker, root: *cons
             r.bodies.lines += x.lines;
         }
     } else r.bodies.initialized += 1;
-    if (flow) return r.flow.lower(a, ts, q, d, &h, &t);
+    if (flow) return r.flow.lower(a, ts, q, cache, d, &h, &t);
     return null;
 }
 

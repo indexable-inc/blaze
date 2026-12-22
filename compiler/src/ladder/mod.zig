@@ -4,18 +4,18 @@
 //! zig build ladder -- --score [--all] [--jobs=4]
 //! Compare the pinned sysroot and first 300 roots (all 5,000 with --all)
 //! with the last run of that size in ~/.blaze/ladder-{300,5000}.tsv.
-//! zig build host-scripts && zig-out/bin/blaze-ladder --scripts ~/.blaze/corpus [--all]
+//! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus [--all]
 //! Run that first, for build-script outputs. See scripts.zig.
 //! --failures adds path, one-based line and zero-based byte offset per failure.
 //! --all-files walks the entire tree instead of package src directories.
 //! Clusters are ranked by the crates that only they block.
 const std = @import("std");
-const lexer = @import("../front/lexer.zig");
+const lexer = @import("../rust/syntax/lexer.zig");
 const parser = @import("../rust/syntax/parse.zig");
 const source = @import("../rust/syntax/source.zig");
 const Symbols = @import("../rust/symbols.zig").Symbols;
 const Edition = @import("../rust/ids.zig").Edition;
-const manifest = @import("../front/manifest.zig");
+const manifest = @import("../rust/package/manifest.zig");
 const pool = @import("../fast/work_pool.zig");
 const now = @import("../accel/platform.zig").now;
 const Allocator = std.mem.Allocator;
@@ -110,7 +110,7 @@ const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole
 pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, names_root: ?[]const u8 = null };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
-    if (@import("code.zig").isWorker(args)) std.process.exit(try @import("code.zig").worker(a, args[1]));
+    if (@import("code.zig").isWorker(args)) std.process.exit(try @import("code.zig").worker(a, io, args[1]));
     var opts: Options = .{};
     var roots: std.ArrayList([]const u8) = .empty;
     var fetch = false;

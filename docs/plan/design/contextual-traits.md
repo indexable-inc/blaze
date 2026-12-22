@@ -1,61 +1,18 @@
 ---
 status: plan
-summary: "The native checker tracks source editions and checks explicit witnesses on concrete types. Lowering, scoped selection and capabilities remain planned."
+summary: "The package graph records target editions. Named impls, explicit witnesses and scoped selection remain planned."
 date: 2026-12-21
 phase: partial
-built: [compiler/src/front/edition.zig, compiler/src/front/macro/source.zig, compiler/src/front/parser/types.zig, compiler/src/sema/typeck/contextual.zig, compiler/src/sema/check/tests.zig]
+built: [compiler/src/rust/syntax/edition.zig, compiler/src/rust/package/units.zig]
 ---
 
 # Editions and contextual traits
 
 ## Today
 
-The native compiler reads Cargo editions, including inherited editions. A file keeps
-only the offsets where expansion changes the edition. A path's file and token identify
-its source edition. Signature caching includes that edition. The body checker uses the
-method name's token to decide whether an inherent method declared in Blaze source in
-the sysroot can take precedence over an ordinary trait method.
-
-The macro matcher uses the definition's edition for expression fragments, including
-`expr_2021`. It screens contextual syntax in Rust fragments. It still scans token
-boundaries and does not implement a full Rust grammar. Tests cover mixed template and
-capture origins, arm selection, method shadowing and all five ordinary names in Rust
-2015, 2018, 2021 and 2024.
-
-The parser accepts `impl Name: Trait for T` and `T via Name`. The checker indexes named
-impls separately. For a concrete receiver and a witness in the same scope, it interns
-the receiver and witness together, checks calls against the witness's methods and
-recognizes the selected trait in simple generic bounds. The layout comes from the
-receiver. Direct values, matching references, arrays, slices and tuples can convert.
-Tests check both directions of the `BTreeSet` mismatch and diagnostics for fixed and
-unsafe traits, unknown witnesses and wrong receivers.
-
-Build and run refuse code generation for `via`. Qualified witnesses, explicit `via`
-arguments at call sites, scoped selection and impl capabilities are unsupported.
-The checker reports unsupported scopes before attempting inference. It does not yet
-implement public escape analysis, full impl conformance, blanket re-solving, derived
-supertraits, opt-in struct conversions or the library spelling. The sections below
-describe the intended behavior.
-
-Editions: `compiler/src/front/edition.zig`. Fragments: `compiler/src/front/macro/source.zig`.
-Syntax: `compiler/src/front/parser/types.zig`. Checking: `compiler/src/sema/typeck/contextual.zig`.
-Fixtures: `compiler/src/sema/check/tests.zig`.
-
-### Checking these claims
-
-From `compiler/`, run the matcher, loader and checker regressions together.
-
-```sh
-zig build -j4 test -Dfilter=contextual -Dfilter=edition -Dfilter='macro fragment' --summary all
-```
-
-- [Macro matching](../../../compiler/src/front/macro/match.zig) selects the arm.
-  [Expansion](../../../compiler/src/front/macro/source.zig) tests the provenance of
-  template tokens and captures after a second expansion.
-- [Workspace loading](../../../compiler/src/sema/workspace/directory.zig) checks
-  explicit, inherited and omitted Cargo editions against the arm selected.
-- [Checker fixtures](../../../compiler/src/sema/check/tests.zig) check method
-  results, completed bodies, container mismatches and refusal before lowering.
+Each [compilation unit](../../../compiler/src/rust/package/units.zig) takes its
+[edition](../../../compiler/src/rust/syntax/edition.zig) from its target or package.
+The rules below describe the proposed language and its compatibility requirements.
 
 ## What an edition may change
 

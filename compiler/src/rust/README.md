@@ -1,7 +1,6 @@
 # rust/: the front end
 
-Rust source to typed bodies. Goal: every one of the top 5,000 crates compiles, fast. Replaces
-`sema/` and `front/macro/`; when a rung here covers what they do, delete theirs in the same change.
+Rust source to typed bodies. Goal: every one of the top 5,000 crates compiles, fast.
 
 Law
 - No type, trait, function, macro or crate is known by name. std is an ordinary crate read from the

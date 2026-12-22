@@ -48,7 +48,7 @@ pub const Origin = struct { place: names.Place, token: tree.Token };
 
 pub const Lit = union(enum) {
     /// The suffix, when written, fixes the type.
-    int: struct { value: u128, suffix: ?ty.Prim },
+    int: struct { value: u128, suffix: ?ty.Prim, width: ?@FieldType(names.Res, "arbitrary_int") = null, negated: bool = false },
     /// Decimal text; parsed once the width is known.
     float: struct { text: ids.Symbol, suffix: ?ty.Prim },
     bool: bool,
@@ -109,7 +109,7 @@ pub const Node = union(enum) {
     let_: struct { pat: Pat, value: Expr },
     match: struct { value: Expr, arms: Range(Arm), source: MatchSource },
     loop: struct { body: Expr, source: LoopSource },
-    block: struct { stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, labelled: bool },
+    block: struct { stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../ext/safe/hazard.zig").Set = .all, labelled: bool },
     /// `const { .. }`; a body of its own.
     const_block: Def,
     break_: struct { label: Label, value: Opt(Expr) },

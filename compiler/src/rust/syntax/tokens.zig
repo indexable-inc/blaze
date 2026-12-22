@@ -3,7 +3,7 @@
 //! (`$e:expr`, `$t:ty`) sit between `open_none` and `close_none`.
 const std = @import("std");
 const ids = @import("../ids.zig");
-const lexer = @import("../../front/lexer.zig");
+const lexer = @import("lexer.zig");
 
 // Preserve the lexer prefix for bulk conversion.
 pub const Tag = blk: {
@@ -27,6 +27,8 @@ pub const Tokens = struct {
     /// For a source file, the byte offset of each token.
     starts: ?[]const u32 = null,
     edition: ids.Edition,
+    /// Rust macro matchers must leave extension syntax for later arms.
+    extensions: bool = true,
 
     pub const Origin = struct {
         context: ids.Context,

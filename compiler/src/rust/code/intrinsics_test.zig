@@ -100,12 +100,7 @@ pub fn check(comptime target: Target, oracle: ?CCaller) !void {
     defer scratch.deinit();
     var code = try native.publishAbi(a, &module, target);
     defer code.deinit();
-    const convention: std.lang.CallingConvention = switch (target) {
-        .apple_arm64 => .{ .aarch64_aapcs_darwin = .{} },
-        .aapcs64 => .{ .aarch64_aapcs = .{} },
-        .sysv => .{ .x86_64_sysv = .{} },
-        .win64 => .{ .x86_64_win = .{} },
-    };
+    const convention = comptime native.callerConvention(target);
     // On Darwin Zig cannot issue an AAPCS variadic call. For this row all
     // integers fit in x0..7 and the only stack arguments are two doubles,
     // so a fixed prototype gives exactly the AAPCS argument locations.
@@ -114,7 +109,7 @@ pub fn check(comptime target: Target, oracle: ?CCaller) !void {
     else
         *const fn (u64, ...) callconv(convention) u64;
     const run = try code.getFn(Caller, id);
-    const nested = try code.getFn(*const fn (u64, u64, u64) callconv(if (target == .win64) .{ .x86_64_win = .{} } else .c) u64, wrap);
+    const nested = try code.getFn(*const fn (u64, u64, u64) callconv(convention) u64, wrap);
     var prng = std.Random.DefaultPrng.init(927);
     const rng = prng.random();
     for (0..2048) |_| {

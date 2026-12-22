@@ -11,6 +11,7 @@ const limit = abi.limit;
 const lower = @import("lower.zig");
 const arrays = @import("arrays.zig");
 const places = @import("places.zig");
+const values = @import("values.zig");
 const floats = @import("floats.zig");
 const Integer = lower.Integer;
 const Context = lower.Context;
@@ -40,7 +41,7 @@ pub const Entry = struct {
             if (rec.compact() and e.result == null) return c.b.ret(try floats.bits(c.b, try rec.combine(c, .{ .lo = try c.read(0), .hi = try c.read(1) }), c.b.ret_type));
         }
         if (e.indirect) |ptr| {
-            try arrays.copy(c, c.body.locals[0].ty, ptr, c.homes.?[0].base);
+            try values.store(c, result, ptr, 0, .{ .memory = c.homes.?[0].base });
             return c.b.ret(if (c.b.ret_type == .void) null else ptr);
         }
         if (e.result) |ptr| {
@@ -89,7 +90,7 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
                 defer index += 1;
                 break :blk args[index];
             };
-            try arrays.copy(c, local.ty, c.homes.?[i * lower.stride].base, src);
+            try arrays.copyBytes(c, c.homes.?[i * lower.stride].base, src, rec.info.size);
             continue;
         }
         if (plan.c and n == 2) {
@@ -120,12 +121,13 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
                 defer index += 1;
                 break :blk if (plan.offset(index)) |off| try c.b.load64(args[limit - 1], off) else args[index];
             };
-            if (c.ts.tag(local.ty) == .adt and !(try records_api.large(c.ts, c.records, local.ty)) and n == 1) {
-                try c.write(@intCast(i * lower.stride + j), v);
+            if (try values.inMemory(c.ts, c.records, local.ty)) {
+                const dest: places.Slot = .{ .id = @intCast(i * lower.stride), .t = local.ty };
+                try values.put(c, dest, .{ .memory = v });
                 continue;
             }
-            if (c.ts.tag(local.ty) == .array or (n == 1 and c.ts.tag(local.ty) == .adt)) {
-                try arrays.copy(c, local.ty, c.homes.?[i * lower.stride].base, v);
+            if (c.ts.tag(local.ty) == .adt and n == 1) {
+                try c.write(@intCast(i * lower.stride + j), v);
                 continue;
             }
             if (floats.kind(local.ty)) |ft| v = try floats.bits(c.b, v, ft) else if (n == 1 and !places.pointer(c.ts, local.ty)) v = try (try Integer.of(c.ts, local.ty)).narrow(c.b, try floats.bits(c.b, v, .u64));
@@ -143,14 +145,15 @@ const Out = struct {
     area: V = ssa.NONE,
     fn cArgument(o: *Out, c: *Context, item: ty.Ty, operand: g.Operand) !void {
         const b = c.b;
-        if (c.ts.tag(item) == .adt and (try records_api.lookup(c.records, item)).info.size > 16) {
-            const src = try records_api.address(c, operand);
+        if (try values.inMemory(c.ts, c.records, item)) {
+            const src = (try values.read(c, operand)).memory;
+            const info = (try records_api.lookup(c.records, item)).info;
             const slot = try o.cursor.memory(o.plan.target.?, c.ts, item, c.records);
             if (o.plan.target == .sysv) {
-                return arrays.copy(c, item, try b.add(o.area, try b.constU64(slot.?.offset)), src);
+                return arrays.copyBytes(c, try b.add(o.area, try b.constU64(slot.?.offset)), src, info.size);
             }
-            const temp = try records_api.local(c, item);
-            try arrays.copy(c, item, temp, src);
+            const temp = try values.reserve(c, info);
+            try arrays.copyBytes(c, temp, src, info.size);
             if (slot) |s| return s.store(b, o.area, temp);
             return o.push(b, try floats.bits(b, temp, .u64));
         }
@@ -267,8 +270,6 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     const result = types[fixed];
     if (result.sort != .ty or result.term() != dest.t) return error.CallResultType;
     var plan = try Plan.init(c.ts, dest.t, is_c, opts);
-    const projected_record = if (call.dest.path.len != 0 and c.ts.tag(dest.t) == .adt and !plan.indirect and plan.result != 0) try records_api.pair(c.ts, c.records, dest.t, is_c) else null;
-    if (plan.result == 2 and call.dest.path.len != 0 and projected_record == null and !lower.wide(dest.t) and !slices.fat(c.ts, dest.t)) return error.GapNestedPair;
     for (operands, 0..) |op, i| {
         const actual = try c.operandType(op);
         if (i < fixed) {
@@ -305,71 +306,26 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             try out.push(b, (try receiver.readPair(c)).lo);
         } else if (is_c) {
             try out.cArgument(c, item, op);
-        } else if (c.ts.tag(item) == .fn_def) {
-            try checkItem(op);
-        } else if (item == ty.Ty.unit) {
-            if (op == .constant and op.constant.value != .zero_sized) return error.GapConstant;
-        } else if (c.ts.tag(item) == .array or (c.ts.tag(item) == .adt and (try records_api.lookup(c.records, item)).info.size > 16)) {
-            const slot = switch (op) {
-                .copy, .move => |p| try c.slot(p),
-                .constant => return error.GapArrayConstant,
-            };
-            try out.push(b, try floats.bits(b, try slot.address(c), .u64));
-        } else if (c.ts.tag(item) == .adt) {
-            const rec = try records_api.lookup(c.records, item);
-            if (rec.emptyRecord()) {
-                if (op == .constant and op.constant.value != .zero_sized) return error.GapRecordConstant;
-                continue;
-            }
-            if (rec.enumeration) |e| {
-                const src = switch (op) {
-                    .copy, .move => |p| try c.slot(p),
-                    .constant => return error.GapEnumConstant,
-                };
-                if (src.derefs != 0) return error.GapNestedEnum;
-                try out.push(b, try c.read(src.id));
-                if (e.words() == 2) try out.push(b, try c.read(src.id + 1));
-                continue;
-            }
-            const record = try records_api.read(c, op);
-            try out.push(b, record.lo);
-            if (record.hi != ssa.NONE) try out.push(b, record.hi);
-        } else if (slices.fat(c.ts, item)) {
-            if (op == .constant) {
-                const pair = try lower.constants.literalSlice(c, op.constant);
-                try out.push(b, pair.lo);
-                try out.push(b, pair.hi);
-                continue;
-            }
-            const src = try slices.source(c, op);
-            const parts = try src.readPair(c);
-            try out.push(b, parts.lo);
-            try out.push(b, parts.hi);
-        } else if (lower.wide(item)) {
-            const pair = try c.pair(op);
-            try out.push(b, pair.lo);
-            try out.push(b, pair.hi);
-        } else if (c.ts.tag(item) == .tuple) {
-            const place = switch (op) {
-                .copy, .move => |p| p,
-                .constant => return error.GapConstant,
-            };
-            if (place.path.len != 0) return error.GapNestedPair;
-            const slot = try c.slot(place);
-            try out.push(b, try c.read(slot.id));
-            try out.push(b, try c.read(slot.id + 1));
-        } else try out.push(b, try c.operand(op));
+        } else switch (try values.read(c, op)) {
+            .none => {},
+            .word => |v| try out.push(b, v),
+            .memory => |v| try out.push(b, try floats.bits(b, v, .u64)),
+            .pair => |p| {
+                try out.push(b, p.lo);
+                try out.push(b, p.hi);
+            },
+        }
     }
     var signature = plan.signature();
     signature.variadic = sig.flags.variadic;
     const v = try b.invoke(callee, signature, out.args[0..@min(plan.count, limit)]);
     if (plan.result == 2) {
         const pair = @import("wide.zig").Pair{ .lo = try b.load64(result_slot, 0), .hi = try b.load64(result_slot, 8) };
-        if (projected_record) |rec| try records_api.store(c, dest, rec, pair) else try dest.writePair(c, pair);
+        try values.put(c, dest, .{ .pair = pair });
     } else if (is_c and !plan.indirect and c.ts.tag(dest.t) == .adt) {
         try (try records_api.lookup(c.records, dest.t)).split(c, dest, try floats.bits(b, v, .u64));
-    } else if (projected_record) |rec| {
-        try records_api.store(c, dest, rec, .{ .lo = v, .hi = ssa.NONE });
+    } else if (plan.result == 1 and !plan.indirect and c.ts.tag(dest.t) == .adt) {
+        try values.put(c, dest, .{ .word = v });
     } else if (plan.result == 1 and !plan.indirect) {
         const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and !places.pointer(c.ts, dest.t)) try (try Integer.of(c.ts, dest.t)).narrow(b, v) else v;
         try dest.put(c, bits);

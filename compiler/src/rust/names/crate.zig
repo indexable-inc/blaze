@@ -1,5 +1,8 @@
 test {
+    _ = @import("../scratch.zig");
     _ = @import("tt.zig");
+    _ = @import("../ext/types/integers.zig");
+    _ = @import("../ext/types/witness.zig");
     _ = @import("imports.zig");
     _ = @import("modules.zig");
     _ = @import("cfg.zig");
@@ -17,6 +20,7 @@ const modules = @import("modules.zig");
 const attrs_mod = @import("attrs.zig");
 const builtin = @import("builtin.zig");
 const entry = @import("../syntax/entry.zig");
+const Scratch = @import("../scratch.zig").Scratch;
 const Tokens = @import("../syntax/tokens.zig").Tokens;
 const A = std.mem.Allocator;
 const Def = ids.Def;
@@ -44,6 +48,8 @@ pub const Options = struct {
     cfg: @import("cfg.zig").Set = .{},
     env: []const builtin.Env = &.{},
     outputs: []const Proc = &.{},
+    /// Shared by the crates one thread builds in turn. A crate without one makes its own in its arena.
+    scratch: ?*Scratch = null,
 };
 const Item = struct { name: Symbol, def: Def };
 const Map = std.AutoHashMapUnmanaged;
@@ -54,9 +60,13 @@ const BufferData = struct { tokens: tt.View, src: Str };
 
 pub const Crate = struct {
     a: A,
+    /// Valid only while the crate is being built.
+    scratch: *Scratch,
     options: Options,
     symbols: *Symbols,
     table: imports.Table,
+    /// Some type here is `blaze::linear` or `blaze::must_handle`.
+    obligations: bool = false,
     bytes: usize = 0,
     total: usize = 0,
     resolved: usize = 0,
@@ -261,7 +271,7 @@ pub const Crate = struct {
         if (c.table.resolve(d, ns, &.{name}, false)) |r| return r.res;
         if (ns == .types and !std.mem.eql(u8, c.text(name), "never")) {
             if (std.meta.stringToEnum(@import("../types/ty.zig").Prim, c.text(name))) |prim| return .{ .prim = prim };
-            if (c.metadata.items[0].arbitrary_ints) return defs.integerName(c.text(name));
+            return defs.integerName(c.text(name));
         }
         return null;
     }
@@ -432,7 +442,9 @@ pub const Crate = struct {
 /// All buffers and query results live in the caller's crate arena.
 pub fn build(a: A, o: Options) !Crate {
     const root = try Def.init(o.id, 0);
-    var c: Crate = .{ .a = a, .options = o, .symbols = o.symbols, .table = try .init(a, o.symbols, root, o.edition) };
+    var own: Scratch = .init(a);
+    defer own.deinit();
+    var c: Crate = .{ .a = a, .scratch = o.scratch orelse &own, .options = o, .symbols = o.symbols, .table = try .init(a, o.symbols, root, o.edition) };
     c.table.prelude = o.prelude;
     for (o.deps) |dep| {
         const other = dep.crate;
@@ -473,6 +485,7 @@ pub fn build(a: A, o: Options) !Crate {
         try @import("collect.zig").run(&c, p, node.items);
     }
     try c.finish();
+    c.scratch = undefined;
     return c;
 }
 
@@ -566,7 +579,7 @@ test "rust.names builtin dispatch uses declared keys and ignores local shadows" 
 test "rust.names explicit sysroot externs and hygienic macro roots preserve visibility" {
     const fixture = struct {
         fn read(_: A, file: Str) !Str {
-            if (std.mem.eql(u8, file, "legacy")) return "#![no_std] use provider::X; mod sub {use provider::X; fn f(_:X) {}}";
+            if (std.mem.eql(u8, file, "legacy")) return "#![no_std] use provider::X; mod sub {use provider::X; fn f(_:X, _:provider::X) {}}";
             if (std.mem.eql(u8, file, "provider")) return
             \\#![no_core] pub struct X; pub mod pre { pub mod rust_2015 {} pub mod rust_2021 {} }
             \\#[prelude_import] use crate::pre::rust_2021::*;
@@ -580,6 +593,11 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
             \\    macro_rules! call { ($($_:tt)*) => { fn inside() { $crate::inner::local() } inside(); } }
             \\    fn check() { call!(1, 2); crate::lib::outer!(); }
             \\}
+            \\pub struct U<const N: isize>; const K: isize = 1;
+            \\macro_rules! one { ($n:ident $e:literal) => { type $n = U<$e>; } }
+            \\macro_rules! two { ($a:ident $b:ident $e:expr) => { type $a = U<$e>; one!($b $e); } }
+            \\macro_rules! any { ($n:ident $e:expr) => { type $n = U<$e>; } }
+            \\two!(A B -1); two!(C D 2); any!(E { 1 + 1 }); any!(F K);
             ;
         }
     };
@@ -593,5 +611,5 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
     try std.testing.expectEqual(0, c.faults().len);
     const legacy = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "legacy", .file = "legacy", .read = fixture.read, .edition = .rust2015, .libraries = &.{&lib} });
     try std.testing.expectEqual(0, legacy.faults().len);
-    try std.testing.expectEqual(4, c.sources().len);
+    try std.testing.expectEqual(10, c.sources().len);
 }

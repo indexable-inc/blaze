@@ -157,7 +157,7 @@ fn dropInner(s: anytype, t: Term, seen: *std.AutoHashMapUnmanaged(Term, bool), d
             return dropInner(s, arr.elem, seen, depth + 1);
         },
         .slice => |slice| return dropInner(s, slice.elem, seen, depth + 1),
-        .pattern => |p| return dropInner(s, p.ty, seen, depth + 1),
+        inline .pattern, .via => |p| return dropInner(s, p.ty, seen, depth + 1),
         .tuple, .closure, .coroutine_closure, .coroutine, .adt => {},
         .alias => return error.UnnormalizedDropType,
         else => return error.NonConcreteDropType,

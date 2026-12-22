@@ -163,6 +163,16 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
     out.captures = try places.emit(c, s.outer);
 }
 
+fn annotation(c: anytype, node: h.TyNode, on: @FieldType(t.Typed.Annotation, "on"), regions: u32) !T {
+    const before = c.annotations.items.len;
+    const value = try c.written(node, on);
+    // Elisions inherit the expected binder. Explicit regions need a
+    // higher-ranked relation before erasure can discard their identity.
+    if (regions != 0 and c.annotations.items.len > before and c.ts.flags(c.annotations.items[before].ty).has_region)
+        return error.HigherRankedClosureAnnotation;
+    return value;
+}
+
 pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     var scope: Scope = .{ .outer = c.lambda.scope, .start = c.changes.items.len };
     if (scope.outer) |outer| try outer.adjustments(c);
@@ -174,37 +184,36 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     var regions: u32 = 0;
     const expected: []const ty.Arg = if (hint) |v| switch (c.ts.get(c.table.shallow(v))) {
         .fn_ptr => |p| blk: {
-            // Inferred parameters inherit the binder of the expected signature.
-            // Written lifetimes require a separate higher-ranked relation.
-            if (p.regions != 0) {
-                for (x.params) |param| if (param.ty != .none) return error.HigherRankedClosureAnnotation;
-                if (x.ret != .none) return error.HigherRankedClosureAnnotation;
-                regions = p.regions;
-            }
+            regions = p.regions;
             break :blk c.ts.items(c.ts.get(p.sig).sig.tys);
         },
-        .infer => try expectations(c, c.table.shallow(v)),
+        .infer => try expectations(c, e, c.table.shallow(v), &regions),
         .dynamic => |obj| try objectSignature(c, obj),
         .alias => return error.UnnormalizedClosureExpectation,
         else => &.{},
     } else &.{};
     if (expected.len != 0 and expected.len != x.params.len + 1) return c.fault(e, .mismatched_types, .err, hint.?);
     const args = try c.a.alloc(ty.Arg, x.params.len + 1);
+    var elided: u32 = 0;
     for (x.params, 0..) |p, i| {
-        const v = if (p.ty.unwrap()) |node| try c.written(node, .{ .pat = p.pat }) else if (expected.len != 0) expected[i].term() else try c.fresh(.general);
+        const v = if (p.ty.unwrap()) |node| blk: {
+            const written = try annotation(c, node, .{ .pat = p.pat }, regions);
+            elided += try erasedRegions(c.ts, written);
+            break :blk written;
+        } else if (expected.len != 0) expected[i].term() else try c.fresh(.general);
         args[i] = .of(.ty, v);
         try pattern(c, p.pat, v, .move);
     }
     const saved = c.output;
     defer c.output = saved;
-    c.output = if (x.ret.unwrap()) |node| try c.written(node, .{ .expr = e }) else if (expected.len != 0) expected[x.params.len].term() else try c.fresh(.general);
+    c.output = if (x.ret.unwrap()) |node| try annotation(c, node, .{ .expr = e }, regions) else if (expected.len != 0) expected[x.params.len].term() else try c.fresh(.general);
     const saved_frame = c.suspension;
     defer c.suspension = saved_frame;
     c.suspension = try @import("coroutine.zig").begin(c, x, args);
     _ = try c.expr(x.body, c.output);
     args[x.params.len] = .of(.ty, c.output);
     const sig = try c.ts.make(.{ .sig = .{ .tys = try c.ts.list(args), .flags = .{}, .abi = .empty } });
-    var out: t.Closure = .{ .def = x.def, .kind = .fn_, .signature = .{ .regions = regions, .sig = sig }, .captures = &.{} };
+    var out: t.Closure = .{ .def = x.def, .kind = .fn_, .signature = .{ .regions = if (regions != 0) regions else elided, .sig = sig }, .captures = &.{} };
     try capture(c, &scope, x, &out);
     const result = try @import("coroutine.zig").resultType(c, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
@@ -250,18 +259,56 @@ fn bound(c: anytype, pred: T) ?Bound {
     return .{ .self = c.table.shallow(args[0].term()), .input = c.table.shallow(args[1].term()), .output = output, .kind = kind };
 }
 
-pub fn prove(c: anytype, pred: T) anyerror!?bool {
+const Result = @import("../../types/solve/root.zig").Result;
+const solve = @import("../../types/solve/root.zig");
+
+pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
     if (comptime !@hasField(@TypeOf(c.*), "lambda")) return null;
-    if (try @import("coroutine.zig").prove(c, pred)) |ok| return ok;
-    const b = bound(c, pred) orelse return null;
-    if (c.ts.tag(b.self) != .closure) return null;
+    if (try @import("coroutine.zig").prove(c, pred)) |ok| return if (ok) solve.yes else solve.no(pred);
+    const quantified = switch (c.ts.get(pred)) {
+        inline .is_trait, .is_projection => |p| blk: {
+            const args = c.ts.items(p.args);
+            if (args.len != 2 or c.ts.tag(c.table.shallow(args[0].term())) != .closure) return null;
+            break :blk p.regions != 0;
+        },
+        else => return null,
+    };
+    var b = try useBound(c, pred) orelse return null;
     const cl = try c.lambda.get(c.ts.get(b.self).closure.def);
-    if (@backingInt(cl.kind) > @backingInt(b.kind)) return false;
+    if (@backingInt(cl.kind) > @backingInt(b.kind)) return solve.no(pred);
     const sig = c.ts.items(c.ts.get(cl.signature.sig).sig.tys);
     const input = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(sig[0 .. sig.len - 1]) } });
-    if (!try eq(&c.table, b.input, input)) return false;
-    if (b.output) |v| return try eq(&c.table, v, sig[sig.len - 1].term());
-    return true;
+    // Regions are erased here, so generality is a fact of the closure.
+    if (quantified and cl.signature.regions == 0 and try erasedRegions(c.ts, input) != 0) return error.HigherRankedClosure;
+    const args = try s.normalize(&b.input);
+    if (args.status != .yes) return args;
+    if (!try eq(&c.table, b.input, input)) return solve.no(pred);
+    if (b.output) |*v| {
+        const out = try s.normalize(v);
+        if (out.status != .yes) return out;
+        if (!try eq(&c.table, v.*, sig[sig.len - 1].term())) return solve.no(pred);
+    }
+    return solve.yes;
+}
+
+pub fn erasedRegions(ts: ty.Types, v: T) !u32 {
+    const Count = struct {
+        ts: ty.Types,
+        n: u32 = 0,
+        pub fn visit(w: *@This(), x: T) anyerror!T {
+            if (x == T.re_erased) w.n += 1;
+            return if (ts_leaf(w.ts, x)) x else @import("../../types/fold.zig").mapChildren(w.ts, x, w);
+        }
+        fn ts_leaf(types: ty.Types, x: T) bool {
+            return switch (types.tag(x)) {
+                .prim, .infer, .param, .re_erased, .fn_ptr, .dynamic, .err => true,
+                else => false,
+            };
+        }
+    };
+    var count: Count = .{ .ts = ts };
+    _ = try count.visit(v);
+    return count.n;
 }
 
 // The existential projection omits Self. It supplies an expectation
@@ -284,19 +331,29 @@ fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic")) ![]const ty.
     return &.{};
 }
 
-fn expectations(c: anytype, self: T) ![]const ty.Arg {
+fn expectations(c: anytype, e: E, self: T, regions: *u32) ![]const ty.Arg {
     var found: ?Bound = null;
     for (c.pending.items) |goal| {
         const b = try useBound(c, goal.pred) orelse continue;
         if (self != b.self or c.ts.tag(b.input) != .tuple) continue;
         found = b;
+        regions.* = @max(regions.*, switch (c.ts.get(goal.pred)) {
+            inline .is_trait, .is_projection => |p| p.regions,
+            else => unreachable,
+        });
         if (b.output != null) break;
     }
     const b = found orelse return &.{};
-    const input = c.ts.items(c.ts.get(b.input).tuple.elems);
+    // The body needs the type behind `I::Item`, not the projection.
+    const calls = @import("calls.zig");
+    const wanted = c.pending.items.len;
+    const tuple = try calls.deferProjections(c, e, b.input);
+    const output = if (b.output) |o| try calls.deferProjections(c, e, o) else try c.fresh(.general);
+    if (c.pending.items.len != wanted) try calls.solve(c, false);
+    const input = c.ts.items(c.ts.get(tuple).tuple.elems);
     const values = try c.a.alloc(ty.Arg, input.len + 1);
-    @memcpy(values[0..input.len], input);
-    values[input.len] = .of(.ty, b.output orelse try c.fresh(.general));
+    for (values[0..input.len], input) |*v, arg| v.* = .of(.ty, try c.table.resolve(arg.term()));
+    values[input.len] = .of(.ty, output);
     return values;
 }
 
@@ -391,7 +448,11 @@ const Places = struct {
         var id = start;
         const local = p.nodes.items[id].key.local;
         for (c.pat_derefs[i]) |ref| {
-            if (precise and !by_move) {
+            if (c.ts.tag(ref) == .adt) {
+                // Which member the union holds is read from the whole value.
+                p.record(id, out, .shared, by_move);
+                precise = false;
+            } else if (precise and !by_move) {
                 id = try p.intern(c.a, .{ .local = local, .parent = id, .field = null }, c.ts.get(ref).ref.ty);
             } else {
                 precise = false;

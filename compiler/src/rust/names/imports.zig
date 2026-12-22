@@ -178,6 +178,11 @@ pub const Table = struct {
         try t.changed(.{ .scope = .none, .name = name, .ns = .types });
     }
 
+    pub fn defined(t: *const Table, scope: Def, ns: Ns, name: Symbol) ?Def {
+        const i = t.contributions.get(.{ .key = .{ .scope = scope, .name = name, .ns = ns }, .id = none }) orelse return null;
+        return t.candidates.items[i].binding.?.def;
+    }
+
     pub fn define(t: *Table, scope: Def, ns: Ns, name: Symbol, def: Def, vis: Vis) !void {
         if (name == t.underscore or name == .empty) return;
         const key: Key = .{ .scope = scope, .name = name, .ns = ns };
@@ -332,7 +337,7 @@ pub const Table = struct {
                 key.scope = m.parent;
                 result = try t.read(key, q.use);
             }
-            if (result == null and lexical and i == 0 and !old and ns == .types) {
+            if (result == null and lexical and i == 0 and ns == .types) {
                 key.scope = .none;
                 result = try t.read(key, q.use);
             }
@@ -567,4 +572,5 @@ test "rust.names imports wake late aliases, retract shadowed globs and preserve 
     try testing.expectEqual(x, consumer.resolve(dep, .types, &.{item}, false).?.res.def);
     consumer.edition = .rust2015;
     try testing.expect(consumer.resolve(dep, .types, &.{alias}, true) == null);
+    try testing.expectEqual(root, consumer.resolve(dep, .types, &.{alias}, false).?.res.def);
 }

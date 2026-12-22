@@ -27,8 +27,8 @@ records marker digits at drop sites and routes overflow to the cleanup entry.
 The normal result encodes the return value followed by both digits. The panic
 result contains just the digits.
 
-Use `runWithItems` with a per-body arena, the item worker and the erased
-signature output. The root expression can diverge. Its type alone cannot
+Use `runWithItems` with a per-body arena, the item worker, the thread's solver
+cache and the erased signature output. The root expression can diverge. Its type alone cannot
 supply the return place. `run` is for fixtures without nominal type queries.
 Use `family` with an output list to collect graphs for closure bodies.
 A diagnostic carries a Rust code and the offending origin. A gap propagates
@@ -46,7 +46,20 @@ and graph validation. It excludes parsing and type checking.
 
 ## Limits
 
-The move analysis tracks locals and field paths. Loan liveness runs backwards.
+The move analysis tracks locals and field paths. The borrow check has two
+steps. `check/loans.zig` gives each local the set of loans it could hold and
+accepts a body when no access overlaps a live loan. A call relates its
+arguments and result through the lifetimes and type parameters of the declared
+signature (`check/tokens.zig`). Otherwise `check/borrow.zig` decides with exact
+origins. If it finds no fault but a callee could store or keep a loan, the
+answer is `GapCallStoresLoan`.
+
+Two lifetime errors are not found yet. A nominal result that carries a
+lifetime is not compared with the signature. A trait argument fixed by an
+impl, as in `impl P<'static> for S`, does not lengthen a loan passed to it. A
+lifetime named by the caller's own bound does.
+
+In `check/borrow.zig` loan liveness runs backwards.
 When assignments give a reference multiple origins, a forward pass records
 the loans reaching each block exit and each overwrite. This pass handles up
 to 64 direct loans. Combinations with reborrows, reservations or captures
@@ -55,7 +68,8 @@ report gaps. Reborrows with a single origin keep their backing loans live.
 The region pass checks reference returns and annotated bindings against
 signature and predicate bounds. It follows nested references through arrays
 and slices, enforcing invariance below mutable references. Direct calls can
-return a static reference or one tied to a single late-bound input. The
+return a static reference, one tied to a single late-bound input, or a shared
+reference that keeps every input of its region alive. The
 oracle distinguishes rustc's unnumbered lifetime diagnostic from numbered
 errors. Higher-ranked closure requirements and opaque member constraints
 remain open.
@@ -70,7 +84,10 @@ The instance builder reruns flow with concrete arguments. Ownership gaps
 distinguish missing language items, unresolved projections and unknown
 generic copy bounds so the ladder can report each cause separately.
 
-Tuple drop flags guard individual leaves. Glue expands supported destructors
+Drop flags guard individual leaves of tuples, structural records and closure
+environments. A consuming call moves the environment into the child graph.
+Moving a field out of a concrete type with a destructor reports E0509.
+Glue expands supported destructors
 and fields on normal and unwind paths. Enums with consecutive implicit
 discriminants switch to the active fields. Array loops share the next index
 with their unwind path. Explicit discriminants and owned pointees remain open.
@@ -80,7 +97,7 @@ and cancellation graphs in that order. The last resume input replaces the
 task context on each poll. The item fixture supplies the opaque definition
 required by the signature query. The names pass and native instance builder
 still need to support that path. Block tests use a closure definition for
-each generator or async block until the names pass supplies those children. Dropping suspended owned values, nested
-futures and loans live across suspension report gaps.
+each generator or async block until the names pass supplies those children.
+Dropping suspended owned values, nested futures and loans live across suspension report gaps.
 Structural validation checks references, ranges, phase and cleanup invariants.
 It cannot prove the semantics of a graph.

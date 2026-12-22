@@ -221,6 +221,9 @@ test "rust.mono code rung scores shared demands once in a package" {
     try t.expectEqual(1, try ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1", "--failures" }, &out.writer));
     try t.expect(std.mem.indexOf(u8, out.written(), "4 demands, 3 instances") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "broken token") != null);
+    // The body rung refused it, so it is not a failure of this one.
+    try t.expect(std.mem.indexOf(u8, out.written(), "0 failed here, 1 blocked (items 0, bodies 1, flow 0)") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "blocked by bodies: ") != null);
 }
 
 const mono = @import("mod.zig");
@@ -250,6 +253,12 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
         try std.testing.expectEqual(1, out.module.extern_syms.items.len);
         out = .{};
     }
+    try single(arena.allocator(), mono.mutable_fixture, null, &out);
+    try std.testing.expectEqual(2, out.entry);
+    out = .{};
+    try single(arena.allocator(), mono.closure_fixture, null, &out);
+    try std.testing.expectEqual(2, out.module.functions.items.len);
+    out = .{};
     try single(arena.allocator(), virtual_fixture, null, &out);
     try std.testing.expectEqual(1, out.module.vtable_entries.items.len);
     const offset = out.module.vtable_entries.items[0].rodata_offset;
@@ -261,6 +270,9 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
     out = .{};
     try single(arena.allocator(), start_fixture, null, &out);
     try std.testing.expectEqual(2, out.entry);
+    out = .{};
+    try single(arena.allocator(), mono.iterator_fixture, null, &out);
+    try std.testing.expectEqual(3, out.module.functions.items.len);
     out = .{};
     try single(arena.allocator(), reduced, null, &out);
     try std.testing.expectEqual(2, out.module.functions.items.len);
@@ -276,6 +288,8 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
         .{ "fn leaf()->i32 { let x=37; let f=move || x; f() }", 3 },
         .{ "fn leaf()->i32 { let x=37; let f=|| x; f() }", 3 },
         .{ "fn leaf()->i32 { let x=34; let y=3; let f=move || x+y; f() }", 3 },
+        .{ "fn leaf()->i32 { let x=34; let y=3; let f=|| x+y; f() }", 3 },
+        .{ "#[lang=\"drop\"] trait D{} #[lang=\"copy\"] trait C{} struct Own(i32); fn take(x:Own)->Own { let f=move || x; f() } fn leaf()->i32 { take(Own(37)).0 }", 4 },
         .{ "fn f()->i32{37} fn leaf()->i32 { let p:fn()->i32=f; p() }", 3 },
         .{ "trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn leaf()->i32{ 3i32.get() }", 3 },
         .{ "#[lang=\"unsize\"] trait Widen<T:PointeeSized>:PointeeSized{} trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn call(x:&dyn Get)->i32{x.get()} fn leaf()->i32{let n=3i32; call(&n)}", 4 },
@@ -283,6 +297,7 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
         .{ "const N:usize=3; #[unsafe(no_mangle)] fn take(x:[u8;N])->i32{7} fn leaf()->i32{1}", 3 },
         .{ "const fn value()->i32{21} const fn nested()->i32{value()} const K:i32=nested(); fn leaf()->i32{ K }", 2 },
         .{ "fn length(_: &str)->i32{37} fn leaf()->i32{length(\"a\\nb\")}", 3 },
+        .{ "mod local { #[unsafe(no_mangle)] pub extern \"C\" fn handle(x:i32)->i32{x} } unsafe extern \"C\" { #[link_name=\"handle\"] fn request(x:i32)->i32; } fn leaf()->i32 { unsafe { request(37) } }", 3 },
         .{ "mod provider { #[rustc_std_internal_symbol] pub unsafe fn work(x:i32)->i32{x} } unsafe extern \"Rust\" { #[rustc_std_internal_symbol] fn work(x:i32)->i32; } fn leaf()->i32 { unsafe { work(37) } }", 3 },
         .{ "#[rustc_intrinsic] fn rotate_left<T>(x:T,n:u32)->T; fn leaf()->i32{rotate_left(1u128,3u32) as i32}", 2 },
         .{ "const K:i32=42; fn leaf()->i32{ K }", 2 },
@@ -360,9 +375,11 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
     var out: Product = .{};
     var coverage: mono.Coverage = .{};
     try mono.fromDatabase(a, &db, root, lease.pool, &out, .{ .backing = t.allocator, .coverage = &coverage });
-    errdefer for (coverage.failures.keys()) |reason| std.debug.print("failure {s}\n", .{reason});
+    errdefer for (std.meta.tags(mono.Step)) |step| for (coverage.failures.get(step).keys()) |reason| std.debug.print("failure {s} {s}\n", .{ @tagName(step), reason });
     try t.expectEqual(11, coverage.done);
-    try t.expectEqual(1, coverage.failures.count());
+    var causes: usize = 0;
+    for (coverage.failures.values) |found| causes += found.count();
+    try t.expectEqual(1, causes);
     try t.expectEqual(2, out.chain);
 }
 pub fn tests(self: anytype, root: anytype, workers: ?*work.WorkPool) !void {
@@ -388,6 +405,7 @@ pub fn tests(self: anytype, root: anytype, workers: ?*work.WorkPool) !void {
     var b = try ssa.SsaBuilder.init(self.a, "", &.{}, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
+    try self.globals.initialize(&b);
     for (entries.items) |id| _ = try b.call(id, .void, &.{});
     try b.ret(try b.constU64(0));
     self.out.entry = try self.out.module.addFunction(self.a, try b.finish());

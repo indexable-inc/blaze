@@ -85,17 +85,17 @@ fn columns(c: anytype) anyerror!t.Typed {
         .annotations = c.annotations.items,
         .closures = c.lambda.closures.items,
         .opaque_defs = c.hidden.items,
+        .outlives = try calls.owed(c),
         .faults = &.{},
     };
+    const listed = c.table.owed.items.len;
     if (try @import("../passes/mod.zig").checked(c, &result)) |f| return rejected(a, f);
+    if (c.table.owed.items.len != listed) return error.OutlivesUnplaced;
     return result;
 }
 
 fn rejected(a: A, f: t.Fault) !t.Typed {
-    var clean = f;
-    if (clean.a.isLocal()) clean.a = .err;
-    if (clean.b.isLocal()) clean.b = .err;
-    return .{ .expr_ty = &.{}, .pat_ty = &.{}, .local_ty = &.{}, .ty_nodes = &.{}, .resolution = &.{}, .pat_resolution = &.{}, .pat_mode = &.{}, .pat_derefs = &.{}, .adjust_at = &.{0}, .adjusts = &.{}, .annotations = &.{}, .closures = &.{}, .faults = try a.dupe(t.Fault, &.{clean}) };
+    return .{ .expr_ty = &.{}, .pat_ty = &.{}, .local_ty = &.{}, .ty_nodes = &.{}, .resolution = &.{}, .pat_resolution = &.{}, .pat_mode = &.{}, .pat_derefs = &.{}, .adjust_at = &.{0}, .adjusts = &.{}, .annotations = &.{}, .closures = &.{}, .faults = try a.dupe(t.Fault, &.{f}) };
 }
 
 pub fn Context(comptime Q: type) type {
@@ -140,9 +140,17 @@ pub fn Context(comptime Q: type) type {
         hidden: std.ArrayList(t.Opaque) = .empty,
         lambda: @import("closure.zig").State = .{},
         depth: u32 = 0,
+        /// Some pattern met an error union, so a match has members to narrow.
+        union_patterns: bool = false,
 
-        pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) error{Reported} {
-            c.failure = .{ .origin = c.b.expr_origins[@backingInt(e)], .code = code, .a = left, .b = right };
+        pub const Refused = @import("../../types/infer.zig").Error || error{Reported};
+        pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) Refused {
+            return c.report(c.b.expr_origins[@backingInt(e)], code, left, right);
+        }
+        /// Resolves now: the probe that fails here rolls back the variables it made.
+        pub fn report(c: *C, origin: anytype, code: t.Code, left: T, right: T) Refused {
+            const a = try c.table.resolve(left);
+            c.failure = .{ .origin = origin, .code = code, .a = a, .b = try c.table.resolve(right) };
             return error.Reported;
         }
         pub fn fresh(c: *C, kind: ty.InferKind) !T {
@@ -164,7 +172,7 @@ pub fn Context(comptime Q: type) type {
             switch (c.q.kind(c.b.owner)) {
                 .const_, .assoc_const, .static, .anon_const => {
                     c.const_context = true;
-                    c.output = try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner));
+                    c.output = try @import("opaque.zig").constants(c, try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner)));
                 },
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
@@ -242,6 +250,8 @@ pub fn Context(comptime Q: type) type {
                     };
                     return err;
                 };
+                if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
+                    try @import("../../ext/types/integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
             for (c.changes.items) |*ch| ch.adjustment.target = try c.finish(ch.adjustment.target);
             for (c.pat_derefs) |ds| for (@constCast(ds)) |*v| {
@@ -294,7 +304,16 @@ pub fn Context(comptime Q: type) type {
             c.stack[c.depth] = e;
             c.depth += 1;
             defer c.depth -= 1;
-            const value = try c.infer(e, expected);
+            // An unbound result is the destination of the whole join.
+            // Binding it to the first arm would prevent function reification.
+            const hint = switch (c.b.exprs[@backingInt(e)]) {
+                .if_, .match => if (expected) |v| switch (c.ts.get(c.table.shallow(v))) {
+                    .infer => |x| if (x.kind == .general) null else expected,
+                    else => expected,
+                } else null,
+                else => expected,
+            };
+            const value = try c.infer(e, hint);
             c.expr_ty[@backingInt(e)] = value;
             return value;
         }
@@ -386,8 +405,10 @@ pub fn Context(comptime Q: type) type {
                     const v = try c.expr(x.value, null);
                     var target: T = expected orelse .never;
                     const arms = c.b.list(x.arms);
+                    var covered: @import("../../ext/types/unions.zig").Covered = .{};
                     for (arms) |arm| {
                         try pattern(c, arm.pat, v, .move);
+                        if (c.union_patterns) try covered.arm(c, arm);
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
                         const value = try c.expr(arm.body, expected);
                         if (expected == null) target = try ops.join(c, arm.body, target, value);

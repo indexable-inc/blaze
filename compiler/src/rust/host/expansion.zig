@@ -10,7 +10,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 const TokenTag = @import("../syntax/tokens.zig").Tag;
-const scan = @import("../../front/lex_scan.zig");
+const scan = @import("../syntax/lex_scan.zig");
 const Index = scan.Scanner(.index);
 
 fn originFor(spans: []const Tokens.Origin, span: b.Span) !Tokens.Origin {

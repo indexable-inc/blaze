@@ -4,7 +4,7 @@
 //! proof of SFI. Admission must check the publisher, caps and TV certificate.
 const std = @import("std");
 const cas = @import("../cas.zig");
-const ValId = @import("../valid_store.zig").ValId;
+const ValId = @import("../cas.zig").ContentId;
 const Ed25519 = std.crypto.sign.Ed25519;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;

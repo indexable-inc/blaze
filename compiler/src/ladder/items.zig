@@ -62,7 +62,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
             for (targets) |target| if (target) |r| try r.count(keep, "incomplete impl index");
         },
     };
-    if (stage == .items or stage == .score) {
+    if (stage == .items or stage == .check or stage == .score) {
         var first = db.definitions.len;
         var end = first;
         for (targets, 0..) |target, i| {
@@ -89,7 +89,10 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
             for (l.q.faults.items) |f| {
                 var buffer: [512]u8 = undefined;
                 const key = std.fmt.bufPrint(&buffer, "{s} ({s}/{s})", .{ f.reason, @tagName(l.q.kind(f.def)), @tagName(l.q.node(f.def)) }) catch return error.OversizedDiagnostic;
-                if (targets[f.def.crate]) |r| try r.countAt(keep, key, db.crates[f.def.crate], l.q.row(f.def).place, null) else {
+                if (targets[f.def.crate]) |r| {
+                    if (f.reason.len < 5 or f.reason[0] != 'E' or !std.ascii.isDigit(f.reason[1])) r.incomplete = true;
+                    try r.countAt(keep, key, db.crates[f.def.crate], l.q.row(f.def).place, null);
+                } else {
                     for (targets) |target| if (target) |r| try r.count(keep, key);
                 }
             }
@@ -98,7 +101,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
     for (targets) |target| if (target) |r| {
         r.item_faults = r.counts.count();
     };
-    if (stage == .bodies or stage == .flow or stage == .score) try @import("bodies.zig").score(s, db, keep, backing, targets, stage != .bodies, team);
+    if (stage == .bodies or stage == .flow or stage == .check or stage == .score) try @import("bodies.zig").score(s, db, keep, backing, targets, stage != .bodies, team);
     if (stage == .code or stage == .score) try @import("code.zig").score(db, keep, backing, targets, stage == .code, team.pool);
 }
 
@@ -300,6 +303,10 @@ const Cluster = struct {
         if (x.faults != y.faults) return x.faults > y.faults;
         return std.mem.lessThan(u8, x.key, y.key);
     }
+    // Most roots fail the code rung for several reasons, so rank its causes by instances.
+    fn instances(_: void, x: Cluster, y: Cluster) bool {
+        return if (x.faults != y.faults) x.faults > y.faults else before({}, x, y);
+    }
 };
 
 pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Result, elapsed: u64, workers: usize, stage: ladder.Stage, planned: bool, corpus: bool, exceeded: bool, top: usize, failures: bool, w: *Io.Writer) !u8 {
@@ -338,7 +345,7 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
             if (r.counts.count() == 1) e.value_ptr.sole += 1;
         }
     }
-    std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
+    if (stage == .code) std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.instances) else std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
     if (stage == .code) try sum.code.print(passed, results.len, w) else if (stage == .bodies) try sum.bodies.print(w, elapsed, workers) else if (stage == .flow) try sum.flow.print(w, elapsed, workers) else {
         if (queries) try w.print("items: {d}/{d} crates complete, {d}/{d} known definitions answered, {d} crates measured\n", .{ passed, results.len, sum.resolved, sum.total, measured }) else try w.print("names: {d}/{d} crates fully expanded and resolved, {d}/{d} paths resolved in {d} measured crates (Apple silicon, {s})\n", .{ passed, results.len, sum.resolved, sum.total, measured, if (planned) "planned features" else "explicit packages" });
         try w.print("wall {d:.2} ms on {d} workers, {d} bytes", .{ @as(f64, @floatFromInt(elapsed)) / 1e6, workers, sum.bytes });

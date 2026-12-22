@@ -1,4 +1,4 @@
-//! zig build host-scripts && zig-out/bin/blaze-ladder --scripts DIR [--all] [--top=25]
+//! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts DIR [--all] [--top=25]
 //! Compiles the build scripts that the pinned sysroot and the first 300 roots
 //! of DIR/top5000.tsv need (every root with --all), and runs each one confined.
 //! Every later rung reads the stored outputs from DIR/host. Work already

@@ -11,6 +11,7 @@ const layout = @import("../layout/mod.zig");
 const arrays = @import("arrays.zig");
 const lower = @import("lower.zig");
 const floats = @import("floats.zig");
+const values = @import("values.zig");
 const C = lower.Context;
 const V = ssa.ValueId;
 const B = ssa.SsaBuilder;
@@ -29,24 +30,21 @@ pub fn pointee(ts: ty.Types, t: ty.Ty) !ty.Ty {
     };
 }
 
-pub fn thin(ts: ty.Types, t: ty.Ty) !void {
-    return thinWith(ts, t, null);
-}
 pub fn thinWith(ts: ty.Types, t: ty.Ty, table: ?*const records_api.Table) !void {
     if (ts.tag(t) == .fn_ptr) return;
     const elem = try pointee(ts, t);
     switch (ts.tag(elem)) {
         .prim => if (elem == ty.Ty.prim(.str)) return error.GapMetadata,
         .array, .ptr, .ref, .fn_ptr, .fn_def => {},
+        .tuple => if (elem != ty.Ty.unit and !values.registerTuple(ts, elem) and (try records_api.lookup(table, elem)).info.metadata != .none) return error.GapMetadata,
         .adt => if ((try records_api.lookup(table, elem)).info.metadata != .none) return error.GapMetadata,
-        .tuple => if (elem != ty.Ty.unit) return error.GapTupleMetadata,
         else => return error.GapMetadata,
     }
 }
 
-pub fn width(ts: ty.Types, t: ty.Ty) !u8 {
+pub fn width(ts: ty.Types, t: ty.Ty, table: ?*const records_api.Table) !u8 {
     if (pointer(ts, t)) {
-        try thin(ts, t);
+        try thinWith(ts, t, table);
         return 8;
     }
     if (floats.kind(t)) |f| return f.byteWidth();
@@ -60,8 +58,8 @@ pub const Home = struct {
     size: u8 = 0,
     float: ?ssa.IrType = null,
 
-    pub fn init(ts: ty.Types, t: ty.Ty, base: V, offset: u32) !Home {
-        return .{ .base = base, .offset = offset, .size = try width(ts, t), .float = floats.kind(t) };
+    pub fn init(c: *C, t: ty.Ty, base: V, offset: u32) !Home {
+        return .{ .base = base, .offset = offset, .size = try width(c.ts, t, c.records), .float = floats.kind(t) };
     }
     fn address(h: Home, b: *B) !V {
         if (h.offset == 0) return h.base;
@@ -92,7 +90,14 @@ pub const Slot = struct {
     id: u32,
     t: ty.Ty,
     derefs: u32 = 0,
+    // Slot construction also runs during frame planning. Keep the original
+    // path so pointer loads occur at the use, after the field offset.
+    indirect: ?struct { root: ty.Ty, path: g.Range, before: u32 } = null,
     record_float: bool = false,
+    /// One field of a value in registers. Its home may start before or after the whole value's.
+    part: bool = false,
+    /// Path of a slice pointer that itself lives in memory: its length is beside it.
+    fat: ?g.Range = null,
     variant: ?u32 = null,
     offset: ?u32 = null,
     index: ?arrays.Index = null,
@@ -102,39 +107,50 @@ pub const Slot = struct {
         const local = @backingInt(p.local);
         if (local >= c.body.locals.len) return error.InvalidLocal;
         var s = Slot{ .id = local * lower.stride, .t = c.body.locals[local].ty };
-        for (try lower.range(g.Projection, c.body.projections, p.path)) |proj| switch (proj) {
+        for (try lower.range(g.Projection, c.body.projections, p.path), 0..) |proj, i| switch (proj) {
             .deref => {
-                if (s.offset != null) return error.GapNestedDeref;
+                if (s.index != null or s.trim != null) return error.GapNestedDeref;
+                const at = p.path.start + @as(u32, @intCast(i));
                 if (slices.fat(c.ts, s.t)) {
-                    if (s.derefs != 0) return error.GapNestedSlice;
+                    if (s.projected()) {
+                        if (s.indirect == null) s.indirect = .{ .root = s.t, .path = .{ .start = at, .len = 0 }, .before = s.derefs };
+                        const start = s.indirect.?.path.start;
+                        s.fat = .{ .start = start, .len = at - start };
+                    }
                 } else try thinWith(c.ts, s.t, c.records);
+                if (s.indirect) |*chain| {
+                    chain.path.len = at + 1 - chain.path.start;
+                    s.offset = null;
+                }
                 s.t = try pointee(c.ts, s.t);
                 s.derefs += 1;
             },
             .field => |field| {
+                if (s.index != null) return error.GapIndexedField;
+                if (s.projected() or try values.inMemory(c.ts, c.records, s.t)) {
+                    const off = try fieldOffset(c, s.t, s.variant, field);
+                    if (s.indirect == null) s.indirect = .{ .root = s.t, .path = .{ .start = p.path.start + @as(u32, @intCast(i)), .len = 0 }, .before = s.derefs };
+                    s.offset = std.math.add(u32, s.offset orelse 0, off) catch return error.FieldOffsetOverflow;
+                    s.t = field.ty;
+                    s.variant = null;
+                    continue;
+                }
+                s.part = true;
                 if (c.ts.tag(s.t) == .adt) {
                     const record = try records_api.lookup(c.records, s.t);
                     if (record.enumeration) |e| {
-                        if (s.derefs != 0) return error.GapNestedEnum;
                         s.id += try e.field(s.variant, field);
                         s.t = field.ty;
                         s.variant = null;
                         continue;
                     }
-                    if (record.info.size > 16 or s.derefs != 0) {
-                        if (field.index >= record.fields.len or record.fields[field.index] != field.ty) return error.InvalidField;
-                        s.offset = @intCast(record.info.offsets[field.index]);
-                        s.t = field.ty;
-                        continue;
-                    }
-                    _ = try records_api.pair(c.ts, c.records, s.t, false);
                     if (field.index >= record.fields.len or record.fields[field.index] != field.ty) return error.InvalidField;
                     s.id += field.index;
                     s.t = field.ty;
                     s.record_float = floats.kind(s.t) != null;
                     continue;
                 }
-                if (s.derefs != 0 or c.ts.tag(s.t) != .tuple) return error.GapProjection;
+                if (c.ts.tag(s.t) != .tuple) return error.GapProjection;
                 const fields = c.ts.items(c.ts.get(s.t).tuple.elems);
                 if (fields.len != 2 or field.index >= 2) return error.GapTupleField;
                 s.t = fields[field.index].term();
@@ -143,7 +159,7 @@ pub const Slot = struct {
                     if (fields[1].term() != ty.Ty.bool) return error.GapNestedPair;
                     s.id += field.index * 2;
                 } else {
-                    _ = try width(c.ts, s.t);
+                    _ = try width(c.ts, s.t, c.records);
                     s.id += field.index;
                 }
             },
@@ -155,7 +171,7 @@ pub const Slot = struct {
                 };
             },
             .subslice => |sub| {
-                if (c.ts.tag(s.t) != .slice or s.trim != null or s.derefs != 1) return error.GapSubslice;
+                if (c.ts.tag(s.t) != .slice or s.trim != null or s.derefs == 0) return error.GapSubslice;
                 if (!sub.from_end and sub.to < sub.from) return error.InvalidSubslice;
                 s.trim = sub;
             },
@@ -167,8 +183,12 @@ pub const Slot = struct {
         };
         return s;
     }
+    /// The place is reached through memory, so its value is not in a local's registers.
+    pub fn projected(s: Slot) bool {
+        return s.derefs != 0 or s.index != null or s.offset != null;
+    }
     pub fn length(s: Slot, c: *C) !V {
-        const len = try c.read(s.id + 1);
+        const len = if (s.fat) |path| try c.b.load64(try s.walk(c, path), 8) else try c.read(s.id + 1);
         if (s.trim) |sub| {
             if (!sub.from_end) return c.b.constU64(sub.to - sub.from);
             return c.b.sub(len, try c.b.constU64(@as(u64, sub.from) + sub.to));
@@ -177,30 +197,57 @@ pub const Slot = struct {
     }
     pub fn address(s: Slot, c: *C) !V {
         var base = try s.baseAddress(c);
-        if (s.offset) |off| return c.b.add(base, try c.b.constU64(off));
+        if (s.offset) |off| if (off != 0) {
+            base = try c.b.add(base, try c.b.constU64(off));
+        };
         if (s.trim) |sub| {
             const elem = if (s.index == null) c.ts.get(s.t).slice.elem else s.t;
-            base = try c.b.add(base, try c.b.constU64(@as(u64, sub.from) * try width(c.ts, elem)));
+            base = try c.b.add(base, try c.b.constU64(@as(u64, sub.from) * try width(c.ts, elem, c.records)));
         }
         return if (s.index) |idx| idx.address(c, base, s) else base;
     }
     fn baseAddress(s: Slot, c: *C) !V {
-        if (s.derefs == 0) {
+        const chain = s.indirect orelse return s.rootAddress(c, s.derefs);
+        return s.walk(c, chain.path);
+    }
+    fn walk(s: Slot, c: *C, path: g.Range) !V {
+        const chain = s.indirect.?;
+        var ptr = try s.rootAddress(c, chain.before);
+        var t = chain.root;
+        var variant: ?u32 = null;
+        for (try lower.range(g.Projection, c.body.projections, path)) |proj| switch (proj) {
+            .field => |field| {
+                const off = try fieldOffset(c, t, variant, field);
+                variant = null;
+                if (off != 0) ptr = try c.b.add(ptr, try c.b.constU64(off));
+                t = field.ty;
+            },
+            .deref => {
+                ptr = try c.b.load64(ptr, 0);
+                t = try pointee(c.ts, t);
+            },
+            .downcast => |index| variant = index,
+            .index, .constant_index, .subslice => return error.GapNestedDeref,
+        };
+        return ptr;
+    }
+    fn rootAddress(s: Slot, c: *C, depth: u32) !V {
+        if (depth == 0) {
             const homes = c.homes orelse return error.MissingHome;
             if (homes[s.id].base == ssa.NONE) return error.MissingHome;
-            return homes[s.id].address(c.b);
+            return if (s.part) homes[s.id].address(c.b) else homes[s.id].base;
         }
         var ptr = try c.read(s.id);
-        for (1..s.derefs) |_| ptr = try c.b.load64(ptr, 0);
+        for (1..depth) |_| ptr = try c.b.load64(ptr, 0);
         return ptr;
     }
     pub fn readPair(s: Slot, c: *C) !@import("wide.zig").Pair {
-        if (s.derefs == 0 and s.index == null and s.offset == null) return .{ .lo = try c.read(s.id), .hi = try c.read(s.id + 1) };
+        if (!s.projected()) return .{ .lo = try c.read(s.id), .hi = try c.read(s.id + 1) };
         const base = try s.address(c);
         return .{ .lo = try c.b.load64(base, 0), .hi = try c.b.load64(base, 8) };
     }
     pub fn writePair(s: Slot, c: *C, pair: @import("wide.zig").Pair) !void {
-        if (s.derefs == 0 and s.index == null and s.offset == null) {
+        if (!s.projected()) {
             try c.write(s.id, pair.lo);
             return c.write(s.id + 1, pair.hi);
         }
@@ -210,15 +257,28 @@ pub const Slot = struct {
     }
     pub fn get(s: Slot, c: *C) !V {
         if (s.record_float) return floats.bits(c.b, try c.read(s.id), floats.kind(s.t).?);
-        if (s.derefs == 0 and s.index == null and s.offset == null) return c.read(s.id);
-        return (try Home.init(c.ts, s.t, try s.address(c), 0)).load(c.b);
+        if (!s.projected()) return c.read(s.id);
+        return (try Home.init(c, s.t, try s.address(c), 0)).load(c.b);
     }
     pub fn put(s: Slot, c: *C, v: V) !void {
         if (s.record_float) return c.write(s.id, try floats.bits(c.b, v, .u64));
-        if (s.derefs == 0 and s.index == null and s.offset == null) return c.write(s.id, v);
-        return (try Home.init(c.ts, s.t, try s.address(c), 0)).store(c.b, v);
+        if (!s.projected()) return c.write(s.id, v);
+        return (try Home.init(c, s.t, try s.address(c), 0)).store(c.b, v);
     }
 };
+
+fn fieldOffset(c: *C, t: ty.Ty, variant: ?u32, field: @FieldType(g.Projection, "field")) !u32 {
+    if (c.ts.tag(t) != .adt and c.ts.tag(t) != .tuple) return error.GapProjection;
+    const record = try records_api.lookup(c.records, t);
+    const off = if (record.enumeration) |e| blk: {
+        _ = try e.field(variant, field);
+        break :blk e.offset();
+    } else blk: {
+        if (field.index >= record.fields.len or record.fields[field.index] != field.ty) return error.InvalidField;
+        break :blk record.info.offsets[field.index];
+    };
+    return std.math.cast(u32, off) orelse error.FieldOffsetOverflow;
+}
 
 fn ensureHomes(c: *C, a: std.mem.Allocator) ![]Home {
     if (c.homes == null) {
@@ -231,16 +291,10 @@ fn ensureHomes(c: *C, a: std.mem.Allocator) ![]Home {
 
 pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig").Table) !void {
     for (c.body.locals, 0..) |local, i| {
-        if (try records_api.large(c.ts, c.records, local.ty)) {
-            const homes = try ensureHomes(c, a);
-            homes[i * lower.stride].base = try records_api.local(c, local.ty);
-            continue;
-        }
-        if (c.ts.tag(local.ty) != .array) continue;
-        const info = try arrays.shape(c.ts, local.ty);
-        if (info.size > std.math.maxInt(u24)) return error.FrameTooLarge;
+        if (!try values.inMemory(c.ts, c.records, local.ty)) continue;
         const homes = try ensureHomes(c, a);
-        homes[i * lower.stride].base = try c.b.stackAlloc(@intCast(info.size), info.alignment);
+        const info = if (c.ts.tag(local.ty) == .array) try arrays.shape(c.ts, local.ty) else (try records_api.lookup(c.records, local.ty)).info;
+        homes[i * lower.stride].base = try values.reserve(c, info);
     }
     for (c.body.statements) |stmt| {
         if (stmt != .assign) continue;
@@ -278,6 +332,14 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
             homes[id].base = try c.b.stackAlloc(1, info.info.alignment);
             return;
         }
+        if (info.enumeration) |e| {
+            const base = try values.reserve(c, e.info);
+            homes[id] = e.wordHome(base, 0);
+            // The reserved byte lets a value without bytes keep its register protocol.
+            if (e.info.size == 0) homes[id].size = 1;
+            if (e.words() == 2) homes[id + 1] = e.wordHome(base, 1);
+            return;
+        }
         const rec = try records_api.pair(c.ts, c.records, t, false);
         const base = try c.b.stackAlloc(@intCast(rec.info.size), rec.info.alignment);
         for (0..rec.fields.len) |i| homes[id + i] = try records_api.fieldHome(c, rec, base, i);
@@ -286,23 +348,24 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
         if (fields.len != 2) return error.GapTupleHome;
         var info: [2]layout.Layout = undefined;
         for (fields, 0..) |field, i| {
-            const size = try width(c.ts, field.term());
+            const size = try width(c.ts, field.term(), c.records);
             info[i] = if (c.ts.tag(field.term()) == .prim) layout.primitive(c.ts.get(field.term()).prim) else .{ .size = size, .alignment = size, .class = .scalar };
         }
         var buf: [256]u8 align(16) = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&buf);
         const record = try layout.record(fixed.allocator(), &info, .{});
         const ptr = try c.b.stackAlloc(@intCast(record.size), record.alignment);
-        for (fields, 0..) |field, i| homes[id + i] = try Home.init(c.ts, field.term(), ptr, @intCast(record.offsets[i]));
+        for (fields, 0..) |field, i| homes[id + i] = try Home.init(c, field.term(), ptr, @intCast(record.offsets[i]));
     } else {
-        const size = try width(c.ts, t);
-        homes[id] = try Home.init(c.ts, t, try c.b.stackAlloc(size, size), 0);
+        const size = try width(c.ts, t, c.records);
+        homes[id] = try Home.init(c, t, try c.b.stackAlloc(size, size), 0);
     }
 }
 
 pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     try thinWith(c.ts, dest.t, c.records);
     const v = switch (r) {
+        .thread_local => |def| try lower.constants.threadAddress(c, dest.t, def),
         inline .binary, .unchecked => |op| if (op.op == .offset) try arrays.offsetPointer(c, dest.t, op.lhs, op.rhs) else return error.GapPointerRvalue,
         .use => |op| blk: {
             if (try c.operandType(op) != dest.t) return error.PointerTypeMismatch;

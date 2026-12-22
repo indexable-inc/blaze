@@ -453,35 +453,46 @@ test "rust.items predicate specialization requires strict implication" {
     }
 }
 
-test "rust.items overlap respects upstream ownership after substitution" {
+test "rust.items overlap relies only on impls that no other crate may add" {
     const Session = @import("../session.zig").Session;
     const Input = struct {
+        const Case = struct { source: []const u8, fault: ?[]const u8 = null };
+        const cases = [_]Case{
+            .{ .source = "trait B {} struct W; impl<T:dep::A> B for T {} impl B for W {}" },
+            .{ .source = "trait B {} struct W<T>(T); impl<T:dep::A> B for T {} impl<U> B for W<U> {}" },
+            .{ .source = "trait B {} impl<T:dep::A+dep::F> B for T {} impl B for u8 {}" },
+            .{ .source = "trait B {} impl<T:dep::A> B for T {} impl B for u8 {}", .fault = "IntercrateOverlap" },
+            .{ .source = "trait B {} impl<T:dep::F> B for T {} impl B for u8 {}" },
+            // A downstream crate may write `P<Theirs> for W`.
+            .{ .source = "trait B<X> {} struct W; impl<X,T:dep::P<X>> B<X> for T {} impl<X> B<X> for W {}", .fault = "IntercrateOverlap" },
+            .{ .source = "trait B {} struct W; impl dep::I for W { type O=u8; } impl<T:dep::I<O=u16>> B for T {} impl B for W {}" },
+            .{ .source = "trait B {} impl<T:dep::I<O=u16>> B for T {} impl B for u8 {}", .fault = "IntercrateOverlap" },
+        };
+        threadlocal var source: []const u8 = "";
         fn read(_: std.mem.Allocator, file: []const u8) ![]const u8 {
-            if (std.mem.eql(u8, file, "a.rs")) return "#[lang=\"sized\"] pub trait S {} pub trait A {}";
-            return "trait B {} struct W; impl<T:dep::A> B for T {} impl B for W {} impl B for u8 {}";
+            if (std.mem.eql(u8, file, "a.rs")) return "#[lang=\"sized\"] #[fundamental] pub trait S {} pub trait A {} #[fundamental] pub trait F {} pub trait P<X> {} pub trait I { type O; }";
+            return source;
         }
     };
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var s = try Session.init(a, &.{});
-    const dep = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .file = "a.rs", .name = "dep", .read = Input.read, .edition = .rust2021 });
-    const root = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .file = "b.rs", .name = "input", .read = Input.read, .edition = .rust2021, .deps = &.{.{ .name = "dep", .crate = dep }} });
-    try t.expectEqual(0, root.faults().len);
-    var db = try s.queries(1);
-    var q = db.worker(a, 0);
-    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
-    try q.buildIndex();
-    var count: usize = 0;
-    for (db.definitions) |d| {
-        if (q.kind(d) != .impl) continue;
-        if (count == 2) {
-            try t.expectError(error.Reported, items.check.coherence(&q, d));
-            try t.expectEqualStrings("IntercrateOverlap", q.faults.items[0].reason);
-        } else try items.check.coherence(&q, d);
-        count += 1;
+    for (Input.cases) |case| {
+        Input.source = case.source;
+        var s = try Session.init(a, &.{});
+        const dep = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .file = "a.rs", .name = "dep", .read = Input.read, .edition = .rust2021 });
+        const root = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .file = "b.rs", .name = "input", .read = Input.read, .edition = .rust2021, .deps = &.{.{ .name = "dep", .crate = dep }} });
+        try t.expectEqual(0, root.faults().len);
+        var db = try s.queries(1);
+        var q = db.worker(a, 0);
+        errdefer std.debug.print("{s}\n", .{case.source});
+        try q.buildIndex();
+        for (db.definitions) |d| {
+            if (q.kind(d) == .impl) items.check.coherence(&q, d) catch |err| if (err != error.Reported) return err;
+        }
+        try t.expectEqual(@as(usize, if (case.fault == null) 0 else 1), q.faults.items.len);
+        if (case.fault) |fault| try t.expectEqualStrings(fault, q.faults.items[0].reason);
     }
-    try t.expectEqual(3, count);
 }
 
 test "rust.items infer inline constant types from the enclosing body" {
@@ -535,4 +546,51 @@ test "rust.items compiler attributes permit empty primitive impls only" {
         count += 1;
     }
     try t.expectEqual(4, count);
+}
+
+test "rust.items outlives bounds of impls and fields hold or are refused" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const decl = " #[lang=\"sized\"] trait S {} trait Long: 'static {} trait Tied<'a>: 'a {} trait Out { type X: 'static; } trait Get { type Y; } struct Own<T>(T); struct Lent<'a, T>(&'a T); struct Held<'a, T: 'a>(&'a T); struct Kept<T: 'static>(T);";
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "impl Long for u8 {}", null },
+        .{ "impl<T> Long for Own<T> {}", "E0310" },
+        .{ "impl<T: 'static> Long for Own<T> {}", null },
+        .{ "impl<T: Long> Long for Own<T> {}", null },
+        .{ "impl<'a> Long for Own<&'a u8> {}", "E0478" },
+        .{ "impl<'a: 'static> Long for Own<&'a u8> {}", null },
+        // A field's reference proves the bound that the header needs.
+        .{ "impl<'a, T> Tied<'a> for Lent<'a, T> {}", null },
+        .{ "impl<'a, T> Tied<'a> for Held<'a, T> {}", null },
+        .{ "impl<'a, T> Tied<'a> for Own<T> {}", "E0309" },
+        .{ "impl<'a, 'b: 'a> Tied<'a> for &'b u8 {}", null },
+        .{ "impl<'a, 'b> Tied<'a> for &'b u8 {}", "E0478" },
+        .{ "impl Out for u8 { type X = u8; }", null },
+        .{ "impl<T> Out for Own<T> { type X = T; }", "E0310" },
+        .{ "impl<'a> Out for &'a u8 { type X = &'a u8; }", "E0478" },
+        .{ "struct A<'a, 'b, T>(&'a &'b T, Held<'a, T>);", null },
+        .{ "struct A<T>(&'static T);", "E0310" },
+        .{ "struct A<T>(Kept<T>);", "E0310" },
+        .{ "struct A<T: 'static>(Kept<T>, &'static T);", null },
+        .{ "fn f<T>(x: &T) -> &Own<T> { loop {} }", null },
+        .{ "fn f<'a, T>(x: T) -> &'a T { loop {} }", null },
+        .{ "fn f<'a, T: 'a>(x: T) -> Held<'a, T> { loop {} }", null },
+        .{ "fn f<T>(x: T) -> Kept<T> { loop {} }", null },
+        .{ "fn f<'a, T: Get>(x: &'a T) -> &'a T::Y { loop {} }", null },
+        .{ "fn f(x: &u8) -> &dyn Get<Y = u8> { loop {} }", null },
+        .{ "fn f<'a>(x: u8) -> &'a fn(&u8) { loop {} }", null },
+    }) |case| {
+        errdefer std.debug.print("source: {s}\n", .{case[0]});
+        var db = try database(a, try std.mem.concat(a, u8, &.{ case[0], decl }));
+        var q = db.worker(a, 0);
+        try q.buildIndex();
+        const d = db.crates[0].first(if (case[0][0] == 'i') .impl else if (case[0][0] == 's') .struct_ else .fn_);
+        const result = items.check.wellFormed(&q, d);
+        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+        if (case[1]) |code| {
+            try t.expectError(error.Reported, result);
+            try t.expectEqualStrings(code, q.faults.items[0].reason);
+        } else try result;
+    }
 }

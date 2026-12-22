@@ -16,8 +16,7 @@ pub const Environment = struct {
     index: Index = .empty,
 
     pub fn init(a: std.mem.Allocator, ts: ty.Types, record: *const typed.Closure, t: T) !Environment {
-        if (record.kind == .fn_once) return error.GapOnceClosure;
-        var env = Environment{ .record = record, .ty = try ts.make(.{ .ref = .{ .ty = t, .mutability = if (record.kind == .fn_mut) .mut else .not, .region = .re_erased } }) };
+        var env = Environment{ .record = record, .ty = if (record.kind == .fn_once) t else try ts.make(.{ .ref = .{ .ty = t, .mutability = if (record.kind == .fn_mut) .mut else .not, .region = .re_erased } }) };
         for (record.captures, 0..) |cap, i| {
             const entry = try env.index.getOrPut(a, try key(cap));
             if (entry.found_existing) return error.DuplicateCapture;
@@ -39,7 +38,8 @@ pub const Environment = struct {
         };
         const idx = env.index.get(k) orelse return null;
         const cap = env.record.captures[idx];
-        const base = try s.project(.of(@fromBackingInt(1)), .deref);
+        const receiver = g.Place.of(@fromBackingInt(1));
+        const base = if (env.record.kind == .fn_once) receiver else try s.project(receiver, .deref);
         const field = try s.project(base, .{ .field = .{ .index = idx, .ty = cap.ty } });
         return if (cap.mode == .by_ref) try s.project(field, .deref) else field;
     }
@@ -55,7 +55,10 @@ pub fn copyable(s: anytype, t: T, depth: u32) anyerror!bool {
     var copy = true;
     for (info.captures) |cap| {
         if (cap.mode == .by_ref and cap.mode.by_ref != .shared) copy = false;
-        if (cap.mode == .by_value and !try s.copyable(cap.ty, depth + 1)) return error.GapOwnedCaptureDrop;
+        if (cap.mode == .by_value and !try s.copyable(cap.ty, depth + 1)) {
+            if (s.facts.behavior.get(cap.ty) != .move) return error.GapOwnedCaptureDrop;
+            copy = false;
+        }
     }
     return copy;
 }

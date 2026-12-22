@@ -46,7 +46,7 @@ pub const Context = enum(u32) { root = 0, _ };
 /// macro definition or the call.
 pub const Span = struct { buffer: Buffer, token: u32 };
 
-pub const Edition = @import("../front/edition.zig").Edition;
+pub const Edition = @import("syntax/edition.zig").Edition;
 
 test "rust.ids definitions keep their crate and refuse overflow" {
     const t = std.testing;

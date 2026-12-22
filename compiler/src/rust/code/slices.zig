@@ -74,7 +74,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
         },
         inline .ref, .raw_ref => |x| blk: {
             const s = try c.slot(x.place);
-            if (s.t != pointee or s.derefs != 1) return error.GapSliceBorrow;
+            if (s.t != pointee or s.derefs == 0) return error.GapSliceBorrow;
             break :blk .{ .data = try s.address(c), .len = try s.length(c) };
         },
         .aggregate => |ag| blk: {
@@ -83,7 +83,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             const args = try lower.range(g.Operand, c.body.operands, ag.fields);
             const data = try c.operandType(args[0]);
             if (c.ts.tag(data) != .ptr or try c.operandType(args[1]) != ty.Ty.prim(.usize)) return error.InvalidRawPointer;
-            try places.thin(c.ts, data);
+            try places.thinWith(c.ts, data, c.records);
             break :blk .{ .data = try c.operand(args[0]), .len = try c.operand(args[1]) };
         },
         else => return error.GapSliceRvalue,
