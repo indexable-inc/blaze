@@ -1223,9 +1223,20 @@ pub fn Constraints(comptime Q: type) type {
                 .alias, .dynamic => switch (try s.find(try s.own(self), .is_trait, tr, erased)) {
                     .one => |p| {
                         try s.equate(s.ts.get(p).is_trait.args, args);
-                        // An object is an implementor too: it owes what `trait P: 'a` asks of one.
-                        if (s.ts.tag(self) == .dynamic) for (try s.q.superPredicates(tr)) |sup|
-                            if (s.ts.tag(sup) == .outlives_ty) try s.prove(try fold.subst(s.ts, sup, args), depth + 1);
+                        // An object is an implementor too: it owes what `trait P: 'a` and `type I: 'a` ask of one.
+                        if (s.ts.tag(self) == .dynamic) {
+                            for (try s.q.superPredicates(tr)) |sup| switch (s.ts.tag(sup)) {
+                                .outlives_ty, .is_trait => try s.prove(try fold.subst(s.ts, sup, args), depth + 1),
+                                else => {},
+                            };
+                            for (s.ts.items(s.ts.get(self).dynamic.preds)) |entry| {
+                                if (s.ts.tag(entry.term()) != .exists_projection) continue;
+                                const item = s.ts.get(entry.term()).exists_projection.def;
+                                if (s.q.parent(item) != tr) continue;
+                                for (try s.q.itemBounds(item)) |bound|
+                                    if (s.ts.tag(bound) == .outlives_ty) try s.prove(try fold.subst(s.ts, bound, args), depth + 1);
+                            }
+                        }
                         return;
                     },
                     .several => return s.lose(&.{args}),

@@ -480,7 +480,7 @@ pub fn Solver(comptime Q: type) type {
             k.is_projection.term = .of(.ty, .err);
             return s.ts.make(k);
         }
-        fn ignored(s: *Self, g: Term) !void {
+        pub fn ignored(s: *Self, g: Term) !void {
             s.regional = true;
             if (s.depth == 0) try s.oweGoal(g, false);
         }

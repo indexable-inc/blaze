@@ -1167,6 +1167,17 @@ test "rust.flow a promise about a projection is one about the lifetimes that it 
 }
 
 // Every row was run through rustc.
+test "rust.flow an object owes the lifetimes that its trait asks of what it lists" {
+    const m = " trait Z<'a>{type I:'a;fn n(&'a mut self)->Self::I;} trait R<'a>:Z<'a>{fn r(&self){}} fn need<'a,T:Z<'a>+?S>(t:&T){} fn needr<'a,T:R<'a>+?S>(t:&T){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'f>(s:&mut (dyn for<'a> Z<'a,I=(&'a u8,u64)>+'f))->u64{let (k,v)=s.n(); v}" ++ m, 0 },
+        .{ "fn f<'a,'b:'a>(s:&(dyn Z<'a,I=&'b u8>+'a)){need::<'a,_>(s)}" ++ m, 0 },
+        .{ "fn f<'a,'b>(s:&dyn Z<'a,I=&'b u8>){need::<'a,_>(s)}" ++ m, 1 },
+        .{ "fn f<'a,'b:'a>(s:&(dyn R<'a,I=&'b u8>+'a)){needr::<'a,_>(s)}" ++ m, 0 },
+        .{ "fn f<'a,'b>(s:&dyn R<'a,I=&'b u8>){needr::<'a,_>(s)}" ++ m, 1 },
+    });
+}
+// Every row was run through rustc.
 test "rust.flow a bound that names a projection is a bound by its value" {
     const m = " trait M<A>{fn m(&self,a:A){}} trait G{type V;} fn need<T:for<'a> M<&'a T>>(t:&T){}";
     try sources(false, [_]struct { []const u8, u16 }{
