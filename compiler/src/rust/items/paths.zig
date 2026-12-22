@@ -234,7 +234,7 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
     var cursor = q.projection;
     while (cursor) |frame| : (cursor = frame.parent) {
         if (frame.owner == d and frame.subject == subject and frame.name == name) {
-            try q.faults.append(q.a, .{ .def = d, .state = .wrong, .reason = "recursive projection bound", .path = try q.a.dupe(@import("../types/cache.zig").Step, q.stack.items) });
+            try q.note(.{ .def = d, .state = .wrong, .reason = "recursive projection bound", .path = try q.a.dupe(@import("../types/cache.zig").Step, q.stack.items) });
             return error.Cycle;
         }
     }

@@ -113,7 +113,7 @@ pub const Session = struct {
     libraries: []const *const Crate,
     crates: std.ArrayList(*const Crate) = .empty,
     global: ?*Global = null,
-    base: ?*const Database = null,
+    base: ?*Database = null,
     lane: Lane,
 
     pub fn init(a: A, libraries: []const *const Crate) !Session {
@@ -206,10 +206,10 @@ pub const Session = struct {
         }
         if (s.global == null) {
             const g = try s.a.create(Global);
-            try g.init(s.a);
+            if (s.base) |b| try g.initAbove(s.a, b.types.global, @intCast(b.crates.len)) else try g.init(s.a);
             s.global = g;
         }
-        return Database.initWithBase(s.a, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, &@import("mono/mod.zig").above);
+        return Database.initWithBase(s.a, s.lane.scratch.child, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, &@import("mono/mod.zig").above);
     }
 
     pub const Plan = struct {
