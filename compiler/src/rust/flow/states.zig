@@ -29,6 +29,8 @@ fn Pool(comptime T: type) type {
     return struct {
         len: usize,
         items: std.ArrayList(T) = .empty,
+        /// Of each content, so that the table grows without a look at the pages.
+        hashes: std.ArrayList(u64) = .empty,
         users: std.ArrayList(usize) = .empty,
         /// How often the number of a page was given to another content.
         ages: std.ArrayList(u32) = .empty,
@@ -43,7 +45,7 @@ fn Pool(comptime T: type) type {
         const Content = struct {
             p: *const P,
             pub fn hash(c: Content, id: u32) u64 {
-                return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(c.p.get(id)));
+                return c.p.hashes.items[id];
             }
             pub fn eql(_: Content, x: u32, y: u32) bool {
                 return x == y;
@@ -51,11 +53,12 @@ fn Pool(comptime T: type) type {
         };
         const Wanted = struct {
             p: *const P,
-            pub fn hash(_: Wanted, words: []const T) u64 {
-                return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(words));
+            hash_: u64,
+            pub fn hash(c: Wanted, _: []const T) u64 {
+                return c.hash_;
             }
             pub fn eql(c: Wanted, words: []const T, id: u32) bool {
-                return std.mem.eql(u8, std.mem.sliceAsBytes(words), std.mem.sliceAsBytes(c.p.get(id)));
+                return c.p.hashes.items[id] == c.hash_ and std.mem.eql(u8, std.mem.sliceAsBytes(words), std.mem.sliceAsBytes(c.p.get(id)));
             }
         };
 
@@ -73,6 +76,7 @@ fn Pool(comptime T: type) type {
         fn deinit(p: *P, a: A) void {
             a.free(p.sums);
             p.items.deinit(a);
+            p.hashes.deinit(a);
             p.users.deinit(a);
             p.ages.deinit(a);
             p.free.deinit(a);
@@ -83,21 +87,25 @@ fn Pool(comptime T: type) type {
         }
         /// The page with this content, which lies outside the pool: pages can move. Nobody holds a new one yet.
         fn intern(p: *P, a: A, content: []const T) A.Error!struct { id: u32, new: bool } {
-            const slot = try p.known.getOrPutContextAdapted(a, content, Wanted{ .p = p }, .{ .p = p });
+            const hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(content));
+            const slot = try p.known.getOrPutContextAdapted(a, content, Wanted{ .p = p, .hash_ = hash }, .{ .p = p });
             if (slot.found_existing) return .{ .id = slot.key_ptr.*, .new = false };
             errdefer p.known.removeByPtr(slot.key_ptr);
             const id = p.free.pop() orelse id: {
                 const n = std.math.cast(u32, p.users.items.len) orelse return error.OutOfMemory;
                 if (n == none) return error.OutOfMemory;
+                try p.hashes.ensureUnusedCapacity(a, 1);
                 try p.users.ensureUnusedCapacity(a, 1);
                 try p.ages.ensureUnusedCapacity(a, 1);
                 try p.free.ensureTotalCapacity(a, p.users.capacity);
                 _ = try p.items.addManyAsSlice(a, p.len);
+                p.hashes.appendAssumeCapacity(hash);
                 p.users.appendAssumeCapacity(0);
                 p.ages.appendAssumeCapacity(0);
                 break :id n;
             };
             slot.key_ptr.* = id;
+            p.hashes.items[id] = hash;
             @memcpy(p.get(id), content);
             return .{ .id = id, .new = true };
         }

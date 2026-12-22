@@ -81,6 +81,57 @@ const Chain = struct {
     first: u32 = none,
     watch: u32 = none,
 };
+/// The keys of all modules once nothing changes, and what won each.
+const Settled = struct {
+    keys: []const Key = &.{},
+    winners: []const Winner = &.{},
+    /// Open addressing: one more than the place of a key that has a winner, or zero.
+    index: []const u32 = &.{},
+
+    /// A `Binding` in half the room.
+    const Winner = extern struct {
+        def: Def,
+        /// None for a public one.
+        restricted: Def,
+        /// One more than its number, or zero for none.
+        primitive: u16,
+        problem: u16,
+
+        fn number(x: anytype) u16 {
+            return if (x) |e| @intCast(@backingInt(e) + 1) else 0;
+        }
+    };
+
+    /// `keys` holds each key once.
+    fn of(a: A, keys: []const Key, t: *const Table) !Settled {
+        const index = try a.alloc(u32, try std.math.ceilPowerOfTwo(usize, keys.len + keys.len / 2 + 1));
+        @memset(index, 0);
+        const winners = try a.alloc(Winner, keys.len);
+        for (keys, winners, 1..) |key, *w, number| {
+            const b = t.winner(key) orelse {
+                w.* = .{ .def = .none, .restricted = .none, .primitive = 0, .problem = 0 };
+                continue;
+            };
+            std.debug.assert(b.vis == .public or b.vis.restricted != Def.none);
+            w.* = .{ .def = b.def, .restricted = if (b.vis == .public) .none else b.vis.restricted, .primitive = Winner.number(b.primitive), .problem = Winner.number(b.problem) };
+            var i = Key.Context.hash(.{}, key);
+            while (index[@intCast(i & (index.len - 1))] != 0) i +%= 1;
+            index[@intCast(i & (index.len - 1))] = @intCast(number);
+        }
+        return .{ .keys = keys, .winners = winners, .index = index };
+    }
+
+    fn get(s: Settled, key: Key) ?Binding {
+        var i = Key.Context.hash(.{}, key);
+        while (true) : (i +%= 1) {
+            const number = s.index[@intCast(i & (s.index.len - 1))];
+            if (number == 0) return null;
+            if (!Key.Context.eql(.{}, key, s.keys[number - 1])) continue;
+            const w = s.winners[number - 1];
+            return .{ .def = w.def, .vis = if (w.restricted == Def.none) .public else .{ .restricted = w.restricted }, .primitive = if (w.primitive == 0) null else @fromBackingInt(w.primitive - 1), .problem = if (w.problem == 0) null else @fromBackingInt(@intCast(w.problem - 1)) };
+        }
+    }
+};
 const Subscription = packed struct(u64) { slot: u32, id: u32 };
 const Candidate = struct {
     id: u32,
@@ -133,6 +184,8 @@ pub const Table = struct {
     faults: List(defs.Fault) = .empty,
     modules: Map(Def, Module) = .empty,
     externs: Map(Symbol, Def) = .empty,
+    /// What `winner` reads from `settle` on, in place of `slots` and `winners`.
+    settled: ?Settled = null,
     slots: std.HashMapUnmanaged(Key, u32, Key.Context, 80) = .empty,
     winners: List(?Binding) = .empty,
     chains: List(Chain) = .empty,
@@ -191,6 +244,7 @@ pub const Table = struct {
     }
 
     fn winner(t: *const Table, key: Key) ?Binding {
+        if (t.settled) |s| return s.get(key);
         return t.winners.items[t.slots.get(key) orelse return null];
     }
 
@@ -605,17 +659,17 @@ pub const Table = struct {
     /// Keep what a lookup reads, at its exact size. The solver's tables go with `t.a`.
     /// The crate has recorded every import on its place by now.
     pub fn settle(t: *Table, keep: A) !void {
-        const n = t.winners.items.len;
-        t.winners = .fromOwnedSlice(try keep.dupe(?Binding, t.winners.items));
-        t.slots = try t.slots.clone(keep);
         t.externs = try t.externs.clone(keep);
         t.dependencies = try t.dependencies.clone(keep);
         t.macro_imports = try t.macro_imports.clone(keep);
         t.sorts = try t.sorts.clone(keep);
         t.modules = try t.modules.clone(keep);
+        var n: usize = 0;
+        var it = t.modules.valueIterator();
+        while (it.next()) |m| n += m.keys.items.len;
         const keys = try keep.alloc(Key, n);
         var used: usize = 0;
-        var it = t.modules.valueIterator();
+        it = t.modules.valueIterator();
         while (it.next()) |m| {
             const own = keys[used..][0..m.keys.items.len];
             @memcpy(own, m.keys.items);
@@ -623,6 +677,9 @@ pub const Table = struct {
             m.keys = .fromOwnedSlice(own);
             m.globs = .empty;
         }
+        t.settled = try .of(keep, keys, t);
+        t.slots = .empty;
+        t.winners = .empty;
         t.uses = .empty;
         t.positions = .empty;
         t.chains = .empty;
@@ -755,4 +812,13 @@ test "rust.names imports wake late aliases, retract shadowed globs and preserve 
     try testing.expectEqual(root, consumer.resolve(dep, .types, &.{alias}, .scope).?.res.def);
     try testing.expectEqual(root, consumer.resolve(dep, .types, &.{alias}, .root_or_extern).?.res.def);
     try testing.expectEqual(root, consumer.resolve(dep, .types, &.{alias}, .@"extern").?.res.def);
+    // What is kept says the same of every key.
+    for ([_]*Table{ &consumer, &t }) |table| {
+        const slots = table.slots;
+        const winners = table.winners.items;
+        try table.settle(a);
+        var it = slots.iterator();
+        while (it.next()) |e| try testing.expectEqualDeep(winners[e.value_ptr.*], table.winner(e.key_ptr.*));
+        try testing.expectEqual(null, table.winner(.{ .scope = dep, .ns = .macros, .name = own }));
+    }
 }

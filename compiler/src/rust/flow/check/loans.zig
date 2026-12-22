@@ -247,7 +247,7 @@ fn Analysis(comptime Q: type) type {
         slots: std.ArrayList(Slot) = .empty,
         /// By local, then by local that a drop ends.
         kinds: std.ArrayList(Slot) = .empty,
-        /// The nodes there are once `layout` has run. Every table by node has this many rows.
+        /// How many nodes there are once `layout` has run: the rows of every table by node.
         sized: u32 = 0,
         nodes: std.ArrayList(Node) = .empty,
         used: []u32 = &.{},
@@ -696,7 +696,7 @@ fn Analysis(comptime Q: type) type {
         /// The last link of a way from one node to another that needs no guess.
         fn proven(s: *S, from: Node, to: Node) !?u32 {
             if (s.came.len == 0) {
-                s.came = try s.a.alloc(u32, s.c.nodes);
+                s.came = try s.a.alloc(u32, s.sized);
                 @memset(s.came, none);
             }
             // The next walk needs it as it was, without a look at every node.
@@ -723,7 +723,7 @@ fn Analysis(comptime Q: type) type {
         fn leads(s: *S, from: Node, to: Node) !bool {
             const known = try s.behind.getOrPut(s.a, from);
             if (!known.found_existing) {
-                const seen = try s.a.alloc(u64, (s.c.nodes + 63) / 64);
+                const seen = try s.a.alloc(u64, (s.sized + 63) / 64);
                 @memset(seen, 0);
                 known.value_ptr.* = seen;
                 std.debug.assert(s.work.items.len == 0);
@@ -1540,7 +1540,7 @@ fn Analysis(comptime Q: type) type {
             }
             try s.ends();
             try s.layout();
-            s.sized = s.c.nodes;
+            s.sized = s.c.seal();
             try s.prepare();
             try s.promises();
             var proof: Proof = .{};

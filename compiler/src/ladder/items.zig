@@ -84,7 +84,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
     };
     var keys = try Keys.init(s.a, db.crates, known);
     for (targets, 0..) |target, i| if (target != null) try keys.make(i);
-    if (stage == .items or stage == .score) {
+    if (ladder.covers(stage, .items)) {
         for (targets) |target| if (target) |r| r.enter(.items);
         var first = db.definitions.len;
         var end = first;
@@ -132,8 +132,8 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
     for (targets) |target| if (target) |r| {
         r.item_faults = r.counts.count();
     };
-    if (stage == .bodies or stage == .flow or stage == .score) try @import("bodies.zig").score(s, db, keep, backing, targets, stage != .bodies, team, &keys);
-    if (stage == .code or stage == .twice or stage == .score) try @import("code.zig").score(db, keep, backing, targets, stage, triple, team.pool, &keys);
+    if (ladder.covers(stage, .bodies)) try @import("bodies.zig").score(s, db, keep, backing, targets, ladder.covers(stage, .flow), team, &keys);
+    if (ladder.covers(stage, .code)) try @import("code.zig").score(db, keep, backing, targets, stage, triple, team.pool, &keys);
 }
 
 pub fn run(comptime _: type, a: A, io: Io, roots: []const Str, opts: Options, w: *Io.Writer) !u8 {

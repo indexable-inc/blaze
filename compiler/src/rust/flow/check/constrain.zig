@@ -159,6 +159,7 @@ pub fn Constraints(comptime Q: type) type {
         meanings: IdMap(T, T) = .empty,
         lasting: IdMap(T, []const T) = .empty,
         goals: IdMap(T, void) = .empty,
+        sealed: bool = false,
         autos: [2]IdMap(T, bool) = @splat(.empty),
         /// Structs whose fields `implied` has read.
         budget: u32 = 1 << 16,
@@ -170,7 +171,13 @@ pub fn Constraints(comptime Q: type) type {
 
         // Nodes and edges.
 
+        /// How many nodes there are, for tables with a row each. There can be no more after this.
+        pub fn seal(s: *S) u32 {
+            s.sealed = true;
+            return s.nodes;
+        }
         fn node(s: *S) !Node {
+            std.debug.assert(!s.sealed);
             if (s.nodes == 1 << 22) return error.GapRegionCount;
             defer s.nodes += 1;
             return s.nodes;
