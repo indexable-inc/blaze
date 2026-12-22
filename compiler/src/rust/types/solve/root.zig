@@ -110,7 +110,11 @@ pub fn instantiate(s: anytype, g: Term, rigid: bool) anyerror!Term {
 }
 const Instance = struct { def: Def, args: Term };
 const Attempt = struct { result: Result, args: Term = .no_args };
-const Frame = struct { key: Term, co: bool };
+/// What a goal that needs itself through this one may conclude: a coinductive trait holds. A projection has no value
+/// from itself, yet passes the question on, as in `struct S(AtomicPtr<S>)`: `S: Sized` needs `<*mut S as P>::Storage`,
+/// whose impl needs `S: Sized`.
+const Cycle = enum { fails, passes, holds };
+const Frame = struct { key: Term, cycle: Cycle };
 const Canonical = struct {
     ts: ty.Types,
     ids: IdMap(Term, Term) = .empty,
@@ -242,26 +246,32 @@ pub fn Solver(comptime Q: type) type {
                 defer c.ids.deinit(s.ts.allocator());
                 break :blk try c.visit(g);
             } else g;
-            const co = switch (s.ts.get(g)) {
+            const cycle: Cycle = switch (s.ts.get(g)) {
                 .is_trait => |p| blk: {
                     const f = (try s.q.trait(p.trait)).flags;
-                    break :blk p.polarity == .positive and (f.auto or f.coinductive);
+                    break :blk if (p.polarity == .positive and (f.auto or f.coinductive)) .holds else .fails;
                 },
-                else => false,
+                .is_projection => .passes,
+                else => .fails,
             };
-            var all = co;
+            var all = cycle == .holds;
+            var guarded = false;
             var i = s.depth;
             while (i > 0) {
                 i -= 1;
-                all = all and s.stack[i].co;
-                if (s.stack[i].key == key) {
+                const above = s.stack[i];
+                all = all and above.cycle != .fails;
+                if (above.key == key) {
+                    // Going round again ends at the trait goal in between.
+                    if (cycle == .passes and guarded) break;
                     s.cycles +%= 1;
                     return if (all and !g.isLocal() and !s.env.isLocal()) yes else ambiguous;
                 }
+                guarded = guarded or above.cycle == .holds;
             }
             const reads = s.closure_reads;
             const before = s.cycles;
-            s.stack[s.depth] = .{ .key = key, .co = co };
+            s.stack[s.depth] = .{ .key = key, .cycle = cycle };
             s.depth += 1;
             defer s.depth -= 1;
             const snap = s.table.snapshot();

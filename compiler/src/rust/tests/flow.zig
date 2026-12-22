@@ -246,6 +246,33 @@ test "rust.flow parameters copy through supertraits" {
     });
 }
 
+// The hidden type does not count, not even where it is copyable.
+test "rust.flow an opaque type moves unless its bounds copy it" {
+    const tail = " fn g()->impl P {3} fn c()->impl P+C {3} trait P{} impl P for i32{} fn eat<T>(_:T){} struct W<T>(T,i32); struct K(R); struct R; impl D for R{fn release(&mut self){}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f()->i32 {let x=g(); let y=x; 1}" ++ tail, 0 },
+        .{ "fn f()->i32 {let x=g(); eat(x); eat(x); 1}" ++ tail, 382 },
+        .{ "fn f()->i32 {let x=c(); eat(x); eat(x); 1}" ++ tail, 0 },
+        .{ "fn f(b:bool)->i32 {let x=W(g(),1); if b {eat(x.0);} x.1}" ++ tail, 0 },
+        .{ "fn f()->i32 {let x=W(g(),1); let y=x; x.1}" ++ tail, 382 },
+        .{ "fn f()->i32 {let x=(c(),1); eat(x); eat(x.0); x.1}" ++ tail, 0 },
+        .{ "fn f()->i32 {let mut x=g(); x=x; let y=[W(x,2)]; 1}" ++ tail, 0 },
+        .{ "fn f()->impl P {let x=g(); let y=K(R); x}" ++ tail, 0 },
+    });
+}
+
+test "rust.flow what a projection owns is what its value owns" {
+    const tail = " trait P{type V;} fn eat<T>(_:T){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        // The projection asks whether `N` is sized, and `N` ends in the projection.
+        .{ "fn f(x:N)->i32 {let y=x; 1} struct N(i32,L<*mut N>); struct L<T:P>(J<T::V>); struct J<T:?S>(T); impl<T> P for *mut T{type V=J<*mut T>;}" ++ tail, 0 },
+        // Finding the value ignores lifetimes. That says nothing about copying it.
+        .{ "fn f<T:C>(x:<W<&T> as P>::V)->i32 {eat(x); eat(x); 1} struct W<T>(T); impl<'a,T:C> P for W<&'a T>{type V=T;}" ++ tail, 0 },
+        .{ "fn f<T>(x:<W<&T> as P>::V)->i32 {eat(x); eat(x); 1} struct W<T>(T); impl<'a,T> P for W<&'a T>{type V=T;}" ++ tail, 382 },
+        .{ "impl<T:F> Q<&T> for W<T>{type V=T; fn q(self,o:&T)->Self::V {self.0}} trait Q<R>{type V; fn q(self,o:R)->Self::V;} trait F:C{} struct W<T>(T); impl<T:C> C for W<T>{}" ++ tail, 0 },
+    });
+}
+
 test "rust.flow a scrutinee is a place that only a binding moves from" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<T>(x:&O<T>)->bool {match *x {O::A(_)=>true,O::B=>false}} enum O<T>{A(T),B}", 0 },
@@ -841,7 +868,7 @@ fn sources(comptime execute: bool, cases: anytype) !void {
         const refused = @TypeOf(row[0]) != []const u8;
         const case = if (refused) .{ row[1], row[2] } else row;
         errdefer std.debug.print("source: {s}\n", .{case[0]});
-        const r = try lowered(a, ts, symbols, if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;}" ++ callables }));
+        const r = try lowered(a, ts, symbols, if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;}" ++ callables }));
         const out = r.out catch |e| {
             if (refused) continue;
             return e;
