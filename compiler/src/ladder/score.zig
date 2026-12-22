@@ -168,11 +168,12 @@ fn carry(table: *ledger.Table, since: *const ledger.Table, all: []const S, w: *I
 }
 
 pub const Options = struct {
+    corpus: S,
     limit: usize,
     jobs: u32,
     /// With a stage other than `.score` only that stage and what it needs run, into a ledger of its own.
     stage: Stage,
-    /// Without it the ledger lies in ~/.blaze, and the one it replaces stays beside it.
+    /// Without it the ledger lies beside the corpus, and the one it replaces stays beside it.
     output: ?S = null,
     /// The ledger that a partial score goes on from.
     since: ?S = null,
@@ -183,7 +184,7 @@ pub const Options = struct {
 pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     const files = @import("../project/files.zig");
     const stage = opts.stage;
-    const corpus = try files.corpus(a);
+    const corpus = opts.corpus;
     const home = std.fs.path.dirname(corpus) orelse return error.MissingHome;
     const file = opts.output orelse try std.fmt.allocPrint(a, "{s}/ladder-{d}{s}{s}.ledger", .{ home, opts.limit, if (stage == .score) "" else ".", if (stage == .score) "" else @tagName(stage) });
     const old = try std.fmt.allocPrint(a, "{s}.before", .{file});
@@ -198,7 +199,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     const dir = try std.fmt.allocPrint(a, "{s}.part", .{file});
     try w.print("Until the end, {s}/journal has the crates that are done; --plan, --slow, --rows and --since read it.\n", .{dir});
     try w.flush();
-    var workers: parts.Workers = try .init(a, io, dir, stage, opts.seconds, all.len, w);
+    var workers: parts.Workers = try .init(a, io, corpus, dir, stage, opts.seconds, all.len, w);
     if (since) |*s| workers.unless = try choose(a, s, all, stage);
     try parts.score(a, &workers, packages.items[0].base, all, opts.jobs, opts.seconds, w, &report.table);
     const wall = now() - start;

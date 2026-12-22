@@ -205,6 +205,8 @@ pub const End = struct { how: enum { finished, over, crashed }, journal: S, slot
 pub const Workers = struct {
     a: A,
     io: Io,
+    /// The corpus that the worker reads.
+    corpus: S,
     dir: S,
     stage: @import("names.zig").Stage,
     seconds: u32,
@@ -221,10 +223,10 @@ pub const Workers = struct {
     /// When the last line of progress was printed.
     said: u64,
 
-    pub fn init(a: A, io: Io, dir: S, stage: @import("names.zig").Stage, seconds: u32, total: usize, w: *Io.Writer) !Workers {
+    pub fn init(a: A, io: Io, corpus: S, dir: S, stage: @import("names.zig").Stage, seconds: u32, total: usize, w: *Io.Writer) !Workers {
         const cwd = Io.Dir.cwd();
         try cwd.createDirPath(io, dir);
-        return .{ .a = a, .io = io, .dir = dir, .stage = stage, .seconds = seconds, .total = total, .w = w, .started = now(), .said = now(), .journal = try cwd.createFile(io, try path.join(a, &.{ dir, "journal" }), .{ .read = true }) };
+        return .{ .a = a, .io = io, .corpus = corpus, .dir = dir, .stage = stage, .seconds = seconds, .total = total, .w = w, .started = now(), .said = now(), .journal = try cwd.createFile(io, try path.join(a, &.{ dir, "journal" }), .{ .read = true }) };
     }
 
     /// Prints a line each 30 s while the worker is at work. Its caller does not write meanwhile.
@@ -282,6 +284,7 @@ pub const Workers = struct {
             try std.fmt.allocPrint(p.a, "--part={s}", .{p.dir}),
             try std.fmt.allocPrint(p.a, "--stage={t}", .{p.stage}),
             try std.fmt.allocPrint(p.a, "--jobs={d}", .{jobs}),
+            p.corpus,
         } });
         var progress: Progress = .{ .p = p, .at = p.end, .n = p.crates };
         const thread = try std.Thread.spawn(.{}, Progress.run, .{&progress});
