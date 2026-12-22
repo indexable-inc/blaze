@@ -148,7 +148,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     var q = db.worker(a, 0);
     const home = if (in.upstream) &lib else &names;
     q.current = home.options.id;
-    defer for (q.faults.items) |f| say("item fault: {s}; ", .{f.reason});
+    defer for (q.faults.items) |f| say("item fault: {s}; ", .{q.text(f.reason)});
     q.buildIndex() catch |err| {
         if (err != error.Reported) return err;
         // A dependency's impl without a type reaches the body, which decides whether it matters.
@@ -157,7 +157,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     if (what == .coherence) {
         for (db.definitions) |d| {
             inline for (.{ rust.items.check.coherence, rust.items.check.wellFormed }) |pass| pass(&q, d) catch |err| switch (err) {
-                error.Reported => return std.heap.page_allocator.dupe(u8, q.faults.items[q.faults.items.len - 1].reason) catch unreachable,
+                error.Reported => return std.heap.page_allocator.dupe(u8, q.text(q.faults.items[q.faults.items.len - 1].reason)) catch unreachable,
                 else => return err,
             };
         }

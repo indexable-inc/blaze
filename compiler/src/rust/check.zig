@@ -188,7 +188,7 @@ const Lane = struct {
     fn queries(l: *Lane) A.Error!void {
         for (l.q.faults.items[l.taken..]) |f| {
             const c = l.q.db.crates[f.def.crate];
-            try l.faults.append(l.keep, .{ .cause = .item, .state = f.state, .codes = try numbered(l.keep, f.reason), .reason = f.reason, .at = .{ .crate = c, .place = c.row(f.def).place } });
+            try l.faults.append(l.keep, .{ .cause = .item, .state = f.state, .codes = try numbered(l.keep, l.q.text(f.reason)), .reason = l.q.text(f.reason), .at = .{ .crate = c, .place = c.row(f.def).place } });
         }
         l.taken = l.q.faults.items.len;
     }

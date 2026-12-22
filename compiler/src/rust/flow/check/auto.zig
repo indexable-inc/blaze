@@ -22,11 +22,15 @@ pub fn Auto(comptime Q: type) type {
         cache: *solve.Cache,
         /// The bounds in scope, erased.
         env: T,
-        known: *IdMap(T, bool),
+        /// Without and with `formed`.
+        known: *[2]IdMap(T, bool),
         /// Goals left. Bounds the walk through types that grow.
         budget: *u32,
         /// Look below a type without lifetimes too: an impl there can still name one that has to be checked.
         thorough: bool = false,
+        /// Below an opaque type. The body that made it proved its type well formed for the lifetimes
+        /// that the type has, which are erased here, so a projection in it has a value.
+        formed: bool = false,
 
         /// Whether `t`, an erased type, has the trait whatever its lifetimes are. The solver proved it for some.
         pub fn holds(s: S, tr: Def, t: T, depth: usize) anyerror!bool {
@@ -36,14 +40,14 @@ pub fn Auto(comptime Q: type) type {
         fn anyway(s: S, tr: Def, list: T, depth: usize) anyerror!bool {
             if (depth == 64) return false;
             const goal = try s.traitGoal(tr, list);
-            const slot = try s.known.getOrPut(s.a, goal);
+            const slot = try s.known[@intFromBool(s.formed)].getOrPut(s.a, goal);
             // A cycle holds when the rest does.
             if (slot.found_existing) return slot.value_ptr.*;
             slot.value_ptr.* = true;
             if (s.budget.* == 0) return error.GapRegionGoals;
             s.budget.* -= 1;
             const answer = try s.regardless(tr, goal, list, depth + 1);
-            try s.known.put(s.a, goal, answer);
+            try s.known[@intFromBool(s.formed)].put(s.a, goal, answer);
             return answer;
         }
 
@@ -81,7 +85,7 @@ pub fn Auto(comptime Q: type) type {
             var plain: Plain = .{ .s = s, .depth = depth };
             const plain_list = if (auto) try plain.visit(list) else list;
             if (plain.lost) return false;
-            switch (try s.chosen(tr, plain_list, depth)) {
+            switch (try s.chosen(tr, plain_list, depth, false)) {
                 .impl => return true,
                 .refused => return false,
                 .none => {},
@@ -98,7 +102,12 @@ pub fn Auto(comptime Q: type) type {
                 },
                 .tuple => |v| return s.each(tr, v.elems, depth),
                 inline .closure, .coroutine_closure => |v| return s.each(tr, try fold.subst(s.ts, (try s.q.callable(v.def)).captures, v.args), depth),
-                .coroutine => |v| return s.each(tr, try fold.subst(s.ts, try s.q.held(v.def), v.args), depth),
+                .coroutine => |v| {
+                    // Nobody outside knows the lifetimes of what it keeps.
+                    var inside = s;
+                    inside.formed = false;
+                    return inside.each(tr, try fold.subst(s.ts, try s.q.held(v.def), v.args), depth);
+                },
                 inline .slice, .array => |v| return s.holds(tr, v.elem, depth),
                 inline .ref, .ptr, .pattern, .via => |v| return s.holds(tr, v.ty, depth),
                 else => return false,
@@ -178,7 +187,7 @@ pub fn Auto(comptime Q: type) type {
 
         const Chosen = union(enum) { none, refused, impl: struct { def: Def, args: T } };
         /// The impl for a goal, if it is the same one whatever the lifetimes are.
-        fn chosen(s: S, tr: Def, list: T, depth: usize) !Chosen {
+        fn chosen(s: S, tr: Def, list: T, depth: usize, proven: bool) !Chosen {
             const snap = s.table.snapshot();
             defer s.table.rollback(snap);
             var solver = solve.Solver(Q).init(s.q, s.table, s.cache, s.env);
@@ -187,6 +196,7 @@ pub fn Auto(comptime Q: type) type {
             const found = inst orelse return .none;
             const args = try s.table.resolve(found.args);
             if (s.ts.flags(args).has_infer) return .refused;
+            if (proven) return .{ .impl = .{ .def = found.def, .args = args } };
             const imp = try s.q.impl(found.def);
             var seen: outlives.Repeats = .{ .ts = s.ts, .args = s.ts.items(args) };
             _ = try seen.visit(imp.trait.?.args);
@@ -246,6 +256,8 @@ pub fn Auto(comptime Q: type) type {
             for (s.ts.items(s.env)) |p| if (p.term() == goal) return false;
             if (v.kind == .projection) return s.holds(tr, try s.value(v, depth) orelse return false, depth);
             if (v.kind != .opaque_) return false;
+            var inside = s;
+            inside.formed = true;
             const owner = query.definer(s.q, v.def) orelse return false;
             const args = try query.front(s.q, s.ts, v.def, v.args);
             if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) {
@@ -255,9 +267,9 @@ pub fn Auto(comptime Q: type) type {
                 solver.ts = s.ts;
                 const found = @import("../../types/hidden.zig").find(&solver, owner, v.def, args) catch |err| return if (err == error.OutOfMemory) err else false;
                 const hidden = try s.table.resolve(found orelse return false);
-                return !s.ts.flags(hidden).has_infer and try s.holds(tr, try fold.erase(s.ts, hidden), depth);
+                return !s.ts.flags(hidden).has_infer and try inside.holds(tr, try fold.erase(s.ts, hidden), depth);
             };
-            return s.holds(tr, try fold.erase(s.ts, try fold.subst(s.ts, try s.q.revealed(v.def), args)), depth);
+            return inside.holds(tr, try fold.erase(s.ts, try fold.subst(s.ts, try s.q.revealed(v.def), args)), depth);
         }
 
         /// What a projection stands for whatever the lifetimes are, erased.
@@ -278,12 +290,12 @@ pub fn Auto(comptime Q: type) type {
                 const x = s.ts.get(p).is_projection;
                 if (x.def == v.def and x.args == args) return x.term.term();
             };
-            const inst = switch (try s.chosen(parent, header, depth)) {
+            const inst = switch (try s.chosen(parent, header, depth, s.formed)) {
                 .impl => |x| x,
                 .refused => return null,
                 .none => {
                     // Without a lifetime a bound in scope can be about no others.
-                    if (outlives.mentions(s.ts, header) and !try s.language(parent, header, depth)) return null;
+                    if (!s.formed and outlives.mentions(s.ts, header) and !try s.language(parent, header, depth)) return null;
                     var out = try s.ts.make(.{ .alias = .{ .kind = v.kind, .def = v.def, .args = args } });
                     const before = out;
                     const snap = s.table.snapshot();
@@ -310,7 +322,16 @@ pub fn Auto(comptime Q: type) type {
                 if (k != .alias or k.alias.kind != .projection) continue;
                 if (depth == 64) return null;
                 // A bound in scope can be about the projection itself.
-                arg.* = .of(.ty, try s.value(k.alias, depth + 1) orelse if (i == 0) return null else continue);
+                var x = try s.value(k.alias, depth + 1) orelse if (i == 0) return null else continue;
+                // The item can stand for one of another type.
+                for (depth + 1..64) |below| {
+                    const next = s.ts.get(x);
+                    if (next != .alias or next.alias.kind != .projection) break;
+                    const y = try s.value(next.alias, below) orelse break;
+                    if (y == x) break;
+                    x = y;
+                }
+                arg.* = .of(.ty, x);
             }
             return try s.ts.list(args);
         }

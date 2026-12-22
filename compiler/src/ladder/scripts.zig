@@ -144,7 +144,7 @@ fn enqueue(queue: *Queue, a: A, cache: *host.Cache, registry: *graph.Cache, root
     try queue.add(a, cache, root, options, plan.units, plan.needed, programs != .scripts);
 }
 
-pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize, systems: ?S, lanes: u32, w: *Io.Writer) !u8 {
+pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize, target: S, systems: ?S, lanes: u32, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const keep = arena.allocator();
@@ -188,6 +188,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
         defer cache.store.?.close(io);
         defer live.of_library.deinit();
         try live.libraryScripts();
+        try live.prepare(target);
         for (live.ran.keys(), live.ran.values()) |id, r| try queue.ran.put(keep, try std.fmt.allocPrint(keep, "{x}", .{&id}), r.checking);
         for (live.met.items) |r| try w.print("refused {s}: {s}: {s}\n", .{ r.script, r.err, r.detail });
         var packages: std.ArrayList(names.Package) = .empty;
@@ -196,7 +197,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
         var registry: graph.Cache = .{ .a = keep, .io = io, .src_dir = src, .index_dir = try path.join(keep, &.{ dir, "index" }) };
         for (packages.items) |pkg| {
             _ = scratch.reset(.{ .retain_with_limit = 64 << 20 });
-            try enqueue(&queue, scratch.allocator(), &cache, &registry, pkg.root, .{ .use_lock = false }, programs);
+            try enqueue(&queue, scratch.allocator(), &cache, &registry, pkg.root, .{ .use_lock = false, .target = target }, programs);
         }
         if (systems) |ledger_file| {
             const table = try ledger.load(keep, io, ledger_file);

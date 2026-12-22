@@ -7,6 +7,7 @@ const slices = @import("slices.zig");
 const enums = @import("enums.zig");
 const virtual = @import("virtual.zig");
 const std = @import("std");
+const interchangeable = @import("../types/relate.zig").interchangeable;
 const layout = @import("../layout/mod.zig");
 const graph = @import("../flow/graph.zig");
 pub const evaluator = @import("eval.zig");
@@ -346,7 +347,7 @@ pub const Context = struct {
         if (records_api.nominal(c.ts, dest.t)) return records_api.assign(c, dest, r);
         if (c.ts.tag(dest.t) == .array) return arrays.assign(c, dest, r);
         if (dest.t != ty.Ty.unit and c.ts.tag(dest.t) == .tuple and r == .use) {
-            if (try c.operandType(r.use) != dest.t) return error.InvalidAssignment;
+            if (!try interchangeable(c.ts, try c.operandType(r.use), dest.t)) return error.InvalidAssignment;
             return values.put(c, dest, try values.read(c, r.use));
         }
         if (dest.t != ty.Ty.unit and c.ts.tag(dest.t) == .tuple and r == .aggregate) {
@@ -359,7 +360,7 @@ pub const Context = struct {
             if (r.aggregate.fields.len != 2) return error.InvalidPair;
             const operands = try range(graph.Operand, c.body.operands, r.aggregate.fields);
             for (elements, operands) |field, op| {
-                if (field.term() != try c.operandType(op)) return error.InvalidField;
+                if (!try interchangeable(c.ts, field.term(), try c.operandType(op))) return error.InvalidField;
                 _ = try places.width(c.ts, field.term(), c.records);
             }
             // Either source can alias either destination.

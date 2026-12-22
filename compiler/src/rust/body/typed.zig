@@ -66,9 +66,10 @@ pub const Closure = struct {
     return_ty: ty.Ty = .unit,
     /// Of an async closure: the future that a call of it returns, which has the same name. It captured
     /// the arguments first and then what `taken` says.
+    /// With `moved`, a second one is what `call_once` returns, under that name: it captured the closure's own captures.
     task: []const Closure = &.{},
     taken: []const @import("../types/query.zig").Coroutine.Taken = &.{},
-    lends: bool = false,
+    moved: ?Def = null,
 
     /// Lets the solver call it.
     pub fn record(cl: Closure, table: *Table) !void {
@@ -79,7 +80,7 @@ pub const Closure = struct {
         try table.setClosure(cl.def, .{
             .kind = cl.kind,
             .known = cl.known,
-            .lends = cl.lends,
+            .moved = cl.moved,
             .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .bound = cl.signature.bound, .has_self = false },
             .captures = try table.ts.list(args),
         });
