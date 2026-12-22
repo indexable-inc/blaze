@@ -269,7 +269,7 @@ test "rust.host $crate keeps its macro, and a written crate has none" {
     try t.expectEqual(ids.Context.root, (try tokens(a, symbols, plain, &.{ root, made }, root)).origin.?[0].context);
     const unbound = try b.encode(&storage, &.{.{ .ident = .{ .symbol = dollar_crate, .prefix = .normal, .span = @fromBackingInt(1) } }});
     try t.expectError(error.UnboundMacroCrate, tokens(a, symbols, unbound, &.{ root, made }, root));
-    const both = try allOrigins(a, &.{ root, made }, &.{.{ .place = @fromBackingInt(1), .context = @fromBackingInt(2) }});
+    const both = try allOrigins(a, &.{ root, made }, &.{.{ .place = @fromBackingInt(1), .end = @fromBackingInt(1), .context = @fromBackingInt(2) }});
     try t.expectEqual(made.context, both[2].context);
     try t.expectEqual(root.span, both[2].span);
 }
