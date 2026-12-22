@@ -14,6 +14,18 @@ const List = std.ArrayList;
 const spaces = [_]Ns{ .types, .values, .macros };
 const none = std.math.maxInt(u32);
 
+/// Where a path begins. The edition that wrote its first token decides, not that of the crate.
+pub const Start = enum {
+    /// Its first name is looked up from the inside out.
+    scope,
+    /// The root of the crate: a path after `::`, or of a `use`, in edition 2015.
+    root,
+    /// The same path, that an old macro wrote into a crate of a later edition.
+    root_or_extern,
+    /// A crate: a path after `::` since edition 2018.
+    @"extern",
+};
+
 pub const Use = struct {
     textual: ?Binding = null,
     scope: Def,
@@ -22,7 +34,7 @@ pub const Use = struct {
     root: Def,
     alias: ?Symbol = null,
     glob: bool = false,
-    global: bool = false,
+    start: Start = .scope,
     vis: Vis,
     place: defs.Place,
     token: @import("../syntax/tree.zig").Token,
@@ -91,7 +103,7 @@ const Search = struct {
     anchor: ?Def = null,
     scope: Def,
     path: []const Symbol,
-    global: bool,
+    start: Start,
     ns: Ns,
     use: ?u32 = null,
     sort: ?Sort = null,
@@ -107,7 +119,6 @@ pub const Table = struct {
     a: A,
     symbols: *Symbols,
     root: Def,
-    edition: ids.Edition,
     crate_kw: Symbol,
     self_kw: Symbol,
     super_kw: Symbol,
@@ -132,12 +143,11 @@ pub const Table = struct {
     contributions: Map(Contribution, u32) = .empty,
     events: List(Event) = .empty,
 
-    pub fn init(a: A, symbols: *Symbols, root: Def, edition: ids.Edition) !Table {
+    pub fn init(a: A, symbols: *Symbols, root: Def) !Table {
         var t: Table = .{
             .a = a,
             .root = root,
             .symbols = symbols,
-            .edition = edition,
             .crate_kw = try sym(symbols, "crate"),
             .self_kw = try sym(symbols, "self"),
             .super_kw = try sym(symbols, "super"),
@@ -393,9 +403,8 @@ pub const Table = struct {
         if (q.path.len == 0) return .{};
         var i: usize = 0;
         const first = q.path[0];
-        const old = t.edition == .rust2015;
         var scope = q.scope;
-        var lexical = !q.global;
+        var lexical = q.start == .scope;
         if (first == t.crate_kw) {
             scope = q.anchor orelse t.root;
             lexical = false;
@@ -408,10 +417,11 @@ pub const Table = struct {
                 scope = t.enclosingModule((t.home(scope).modules.get(scope) orelse return .{}).parent);
                 if (scope == Def.none) return .{};
             }
-        } else if (old and (q.use != null or q.global)) {
-            scope = t.root;
-            lexical = false;
-        } else if (q.global) scope = .none;
+        } else switch (q.start) {
+            .scope => {},
+            .root, .root_or_extern => scope = t.root,
+            .@"extern" => scope = .none,
+        }
         var found: Binding = .{ .def = scope, .vis = .public };
         while (i < q.path.len) : (i += 1) {
             const ns = if (i + 1 == q.path.len) q.ns else Ns.types;
@@ -423,7 +433,7 @@ pub const Table = struct {
                 key.scope = m.parent;
                 result = t.fits(q, try t.read(key, q.use));
             }
-            if (result == null and lexical and i == 0 and ns == .types) {
+            if (result == null and i == 0 and ns == .types and (lexical or q.start == .root_or_extern)) {
                 key.scope = .none;
                 result = t.fits(q, try t.read(key, q.use));
             }
@@ -462,28 +472,28 @@ pub const Table = struct {
         return b.res();
     }
 
-    fn query(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, global: bool) Answer {
-        return t.search(.{ .scope = scope, .ns = ns, .path = path, .global = global }) catch unreachable; // No subscriptions, no allocations.
+    fn query(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, start: Start) Answer {
+        return t.search(.{ .scope = scope, .ns = ns, .path = path, .start = start }) catch unreachable; // No subscriptions, no allocations.
     }
 
     // A hygienic crate prefix changes the search root, not the caller's visibility.
     pub fn fromRoot(t: *const Table, scope: Def, root: Def, ns: Ns, path: []const Symbol) ?defs.Partial {
-        const a = t.search(.{ .scope = scope, .anchor = root, .ns = ns, .path = path, .global = false }) catch unreachable;
+        const a = t.search(.{ .scope = scope, .anchor = root, .ns = ns, .path = path, .start = .scope }) catch unreachable;
         return .{ .res = (a.binding orelse return null).res(), .unresolved = a.rest };
     }
 
-    pub fn resolve(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, global: bool) ?defs.Partial {
-        const a = t.query(scope, ns, path, global);
+    pub fn resolve(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, start: Start) ?defs.Partial {
+        const a = t.query(scope, ns, path, start);
         return .{ .res = (a.binding orelse return null).res(), .unresolved = a.rest };
     }
 
-    pub fn macro(t: *const Table, scope: Def, sort: Sort, path: []const Symbol, global: bool) ?defs.Partial {
-        const a = t.search(.{ .scope = scope, .ns = .macros, .path = path, .global = global, .sort = sort }) catch unreachable;
+    pub fn macro(t: *const Table, scope: Def, sort: Sort, path: []const Symbol, start: Start) ?defs.Partial {
+        const a = t.search(.{ .scope = scope, .ns = .macros, .path = path, .start = start, .sort = sort }) catch unreachable;
         return .{ .res = (a.binding orelse return null).res(), .unresolved = a.rest };
     }
 
-    pub fn problem(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, global: bool) ?defs.Code {
-        return t.query(scope, ns, path, global).problem;
+    pub fn problem(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, start: Start) ?defs.Code {
+        return t.query(scope, ns, path, start).problem;
     }
 
     pub fn imported(t: *const Table, place: defs.Place) ?defs.Partial {
@@ -524,7 +534,7 @@ pub const Table = struct {
         var exported = false;
         for (spaces) |ns| {
             if ((u.glob or self_leaf) and ns != .types) break;
-            const a: Answer = if (ns == .macros and u.textual != null) .{ .binding = u.textual } else try t.search(.{ .scope = u.scope, .anchor = u.root, .ns = ns, .path = path, .global = u.global, .use = id });
+            const a: Answer = if (ns == .macros and u.textual != null) .{ .binding = u.textual } else try t.search(.{ .scope = u.scope, .anchor = u.root, .ns = ns, .path = path, .start = u.start, .use = id });
             if (a.problem) |issue| failure = issue;
             var imported_binding: ?Binding = null;
             if (a.binding) |b| {
@@ -548,11 +558,11 @@ pub const Table = struct {
         }
         if (narrow and !exported) p.problem = .private;
         if (p.resolved == null) p.problem = failure orelse .unresolved_import;
-        if (u.glob and !u.global) {
+        if (u.glob and u.start == .scope) {
             // `use a::*;` where `a` has another `a`: the path could mean either.
             const first: Key = .{ .scope = u.scope, .ns = .types, .name = path[0] };
             if (t.offered(first, id)) |mine| {
-                const one = try t.search(.{ .scope = u.scope, .anchor = u.root, .ns = .types, .path = path[0..1], .global = false, .use = id });
+                const one = try t.search(.{ .scope = u.scope, .anchor = u.root, .ns = .types, .path = path[0..1], .start = .scope, .use = id });
                 if (one.binding) |seen| if (seen.def != mine.def) {
                     p.problem = .ambiguous;
                 };
@@ -660,7 +670,7 @@ test "rust.names imports wake late aliases, retract shadowed globs and preserve 
     const right = try Def.init(c, 2);
     const x = try Def.init(c, 3);
     const y = try Def.init(c, 4);
-    var t = try Table.init(a, s, root, .rust2021);
+    var t = try Table.init(a, s, root);
     const l = try sym(s, "l");
     const r = try sym(s, "r");
     const item = try sym(s, "item");
@@ -688,11 +698,11 @@ test "rust.names imports wake late aliases, retract shadowed globs and preserve 
     try t.define(left, .types, secret, x, .{ .restricted = left });
     try t.solve();
     try testing.expectEqual(x, t.lookup(root, .values, alias).?.def);
-    try testing.expectEqual(defs.Code.private, t.problem(right, .types, &.{ t.crate_kw, l, secret }, false).?);
+    try testing.expectEqual(defs.Code.private, t.problem(right, .types, &.{ t.crate_kw, l, secret }, .scope).?);
     try testing.expect(t.lookup(root, .types, secret) == null);
     try t.define(right, .values, item, y, .public);
     try t.solve();
-    try testing.expectEqual(defs.Code.ambiguous, t.problem(root, .values, &.{item}, false).?);
+    try testing.expectEqual(defs.Code.ambiguous, t.problem(root, .values, &.{item}, .scope).?);
     try testing.expect(t.lookup(root, .values, alias) == null);
     try t.define(root, .values, item, y, .public);
     try t.define(root, .types, item, x, .public);
@@ -700,15 +710,15 @@ test "rust.names imports wake late aliases, retract shadowed globs and preserve 
     try testing.expectEqual(0, t.faults.items.len);
     try testing.expectEqual(x, t.imported(single.place).?.res.def);
     try testing.expectEqual(y, t.lookup(root, .values, alias).?.def);
-    try testing.expectEqual(1, t.resolve(root, .values, &.{ alias, item }, false).?.unresolved);
+    try testing.expectEqual(1, t.resolve(root, .values, &.{ alias, item }, .scope).?.unresolved);
 
     const dep = try Def.init(@fromBackingInt(2), 0);
-    var consumer = try Table.init(a, s, dep, .rust2024);
+    var consumer = try Table.init(a, s, dep);
     try consumer.external(alias, root);
     try consumer.borrow(&t);
-    try testing.expectEqual(y, consumer.resolve(dep, .values, &.{ alias, item }, true).?.res.def);
+    try testing.expectEqual(y, consumer.resolve(dep, .values, &.{ alias, item }, .@"extern").?.res.def);
     consumer.prelude = root;
-    try testing.expectEqual(x, consumer.resolve(dep, .types, &.{item}, false).?.res.def);
+    try testing.expectEqual(x, consumer.resolve(dep, .types, &.{item}, .scope).?.res.def);
     // A private item beside a public one of the same name does not stop the export of the public one.
     const both = try sym(s, "both");
     const out = try sym(s, "out");
@@ -729,7 +739,8 @@ test "rust.names imports wake late aliases, retract shadowed globs and preserve 
     try consumer.add(.{ .scope = dep, .root = dep, .path = &.{item}, .alias = own, .vis = .public, .place = at, .token = @fromBackingInt(0) });
     try consumer.solve();
     try testing.expectEqual(y, consumer.lookup(dep, .values, own).?.def);
-    consumer.edition = .rust2015;
-    try testing.expect(consumer.resolve(dep, .types, &.{alias}, true) == null);
-    try testing.expectEqual(root, consumer.resolve(dep, .types, &.{alias}, false).?.res.def);
+    try testing.expect(consumer.resolve(dep, .types, &.{alias}, .root) == null);
+    try testing.expectEqual(root, consumer.resolve(dep, .types, &.{alias}, .scope).?.res.def);
+    try testing.expectEqual(root, consumer.resolve(dep, .types, &.{alias}, .root_or_extern).?.res.def);
+    try testing.expectEqual(root, consumer.resolve(dep, .types, &.{alias}, .@"extern").?.res.def);
 }

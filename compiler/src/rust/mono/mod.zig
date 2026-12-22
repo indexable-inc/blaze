@@ -1482,7 +1482,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         if (out.test_mode) return error.ConflictingRoots;
         for (out.roots, 0..) |request, i| {
             const path = [_]ids.Symbol{try root.intern(request.name)};
-            const found = root.table.resolve(root.table.root, .values, &path, false) orelse return error.MissingRoot;
+            const found = root.table.resolve(root.table.root, .values, &path, .scope) orelse return error.MissingRoot;
             if (found.unresolved != 0 or found.res != .def or q.kind(found.res.def) != .fn_) return error.InvalidRoot;
             const d = found.res.def;
             if ((try q.generics(d)).count() != 0) return error.GenericRoot;
@@ -1504,7 +1504,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     {
         // The entry point can be private. Export lookup hides it.
         const path = [_]ids.Symbol{try root.intern("main")};
-        const found = root.table.resolve(root.table.root, .values, &path, false) orelse return error.MissingMain;
+        const found = root.table.resolve(root.table.root, .values, &path, .scope) orelse return error.MissingMain;
         if (found.unresolved != 0) return error.InvalidMain;
         const res = found.res;
         if (res != .def or q.kind(res.def) != .fn_) return error.InvalidMain;

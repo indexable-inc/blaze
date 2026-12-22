@@ -65,7 +65,7 @@ fn named(c: *Crate, scope: ids.Def, at: Place) !?Partial {
     const seg = c.segments(path, if (q.segments.len <= small.len) &small else try c.a.alloc(ids.Symbol, q.segments.len));
     const tok = t.token(t.list(q.segments)[0]);
     const site = collect.definition(c, c.view(at.buffer).tokens.context(@backingInt(tok)));
-    const res = collect.markedPath(c, scope, site, .attribute, seg, q.global == .yes) orelse return null;
+    const res = collect.markedPath(c, scope, site, .attribute, seg, c.start(path)) orelse return null;
     return if (res.unresolved != 0 or res.res != .def) null else res;
 }
 /// Notes what `use` in `p` binds, for `awaited`.
@@ -118,7 +118,7 @@ fn rename(c: *Crate) !void {
     for (std.enums.values(Key)) |key| try another(c, c.table.root, try c.intern(@tagName(key)));
 }
 fn another(c: *Crate, scope: ids.Def, name: ids.Symbol) !void {
-    const r = c.table.macro(scope, .attribute, &.{name}, false) orelse return;
+    const r = c.table.macro(scope, .attribute, &.{name}, .scope) orelse return;
     if (r.unresolved != 0 or r.res != .def) return;
     const d = r.res.def;
     if (c.home(d).metadata.items[d.index].builtin == null) try c.builtins.attributes.renamed.put(c.a, name, {});
@@ -247,13 +247,16 @@ test "rust.builtin test collection follows attribute identity and cfg" {
 
 const Path = struct {
     segments: std.ArrayList(ids.Symbol) = .empty,
-    global: bool = false,
+    start: @import("../imports.zig").Start = .scope,
 
     fn read(self: *Path, c: *Crate, v: tt.View, i: *u32, end: u32) !void {
         self.segments.clearRetainingCapacity();
         const tags = v.tokens.tags;
-        self.global = i.* < end and tags[i.*] == .colon_colon;
-        if (self.global) i.* += 1;
+        self.start = .scope;
+        if (i.* < end and tags[i.*] == .colon_colon) {
+            self.start = c.absolute(v.tokens.editionAt(i.*));
+            i.* += 1;
+        }
         while (true) {
             if (i.* >= end or !tt.ident(tags[i.*])) return error.InvalidAttributePath;
             try self.segments.append(c.a, try c.intern(v.word(i.*)));
@@ -279,7 +282,7 @@ pub const Gate = struct {
             return builtin(c, g.attr, r) == null or !awaited(c, g.scope, g.attr);
         };
         for ([_]@import("../defs.zig").Namespace{ .types, .values, .macros }) |ns| {
-            const r = c.table.resolve(g.scope, ns, path.segments.items, path.global) orelse continue;
+            const r = c.table.resolve(g.scope, ns, path.segments.items, path.start) orelse continue;
             if (r.unresolved == 0) return true;
         }
         return false;
@@ -290,7 +293,7 @@ pub const Gate = struct {
         const seg = path.segments.items;
         // Only a known module has a closed set of members after imports settle.
         if (seg.len > 1) {
-            const parent = c.table.resolve(g.scope, .types, seg[0 .. seg.len - 1], path.global);
+            const parent = c.table.resolve(g.scope, .types, seg[0 .. seg.len - 1], path.start);
             if (parent) |r| if (r.unresolved == 0 and r.res == .def and c.row(r.res.def).kind == .module and r.res.def != g.scope) {
                 return c.inactive.put(c.a, p, {});
             };
@@ -437,7 +440,7 @@ fn opaqueDefs(c: *Crate, x: Pending) ![]const ids.Def {
     var path: Path = .{};
     while (i < end - 1) {
         try path.read(c, v, &i, end - 1);
-        const r = c.table.resolve(x.scope, .types, path.segments.items, path.global) orelse return error.MissingOpaqueTarget;
+        const r = c.table.resolve(x.scope, .types, path.segments.items, path.start) orelse return error.MissingOpaqueTarget;
         if (r.unresolved != 0 or r.res != .def) return error.QualifiedOpaqueTarget;
         try defs.append(c.a, r.res.def);
         if (i < end - 1 and v.tokens.tags[i] != .comma) return error.InvalidOpaqueArguments;

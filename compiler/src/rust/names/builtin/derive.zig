@@ -102,7 +102,7 @@ const Named = struct {
         n.i += 1;
         const collect = @import("../collect.zig");
         const site = collect.definition(c, n.v.tokens.context(inner + @as(u32, @intFromBool(global))));
-        const r = collect.markedPath(c, scope, site, .attribute, n.segments.items, global) orelse return .{ .tok = tok, .found = null };
+        const r = collect.markedPath(c, scope, site, .attribute, n.segments.items, if (global) c.absolute(n.v.tokens.editionAt(inner)) else .scope) orelse return .{ .tok = tok, .found = null };
         return .{ .tok = tok, .found = if (r.res == .def and r.unresolved == 0) r.res.def else null };
     }
 };
@@ -358,7 +358,7 @@ fn stateBound(h: *const Crate, method: Def) !Def {
     var buf: [16]ids.Symbol = undefined;
     if (q.segments.len == 0 or q.segments.len > buf.len) return error.HashState;
     const seg = h.segments(.{ .buffer = p.buffer, .node = path }, &buf);
-    const r = h.table.resolve(h.scope(method), .types, seg, q.global == .yes) orelse return error.HashState;
+    const r = h.table.resolve(h.scope(method), .types, seg, h.start(.{ .buffer = p.buffer, .node = path })) orelse return error.HashState;
     if (r.unresolved != 0 or r.res != .def) return error.HashState;
     return r.res.def;
 }
@@ -432,7 +432,7 @@ fn singlePath(h: *const Crate, owner: Def, p: Place, n: tree.Index) ?Def {
     const q = t.as(.path, n);
     if (q.segments.len != 1 or q.qself != .none) return null;
     const sym = h.symbol(p, t.token(t.list(q.segments)[0]));
-    const r = h.table.resolve(h.scope(owner), .types, &.{sym}, q.global == .yes) orelse return null;
+    const r = h.table.resolve(h.scope(owner), .types, &.{sym}, h.start(.{ .buffer = p.buffer, .node = n })) orelse return null;
     return if (r.res == .def and r.unresolved == 0) r.res.def else null;
 }
 

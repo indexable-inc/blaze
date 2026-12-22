@@ -59,7 +59,7 @@ pub fn helper(c: *Crate, scope: Def, p: Place, at: Place) !bool {
             i += 1;
             const collect = @import("../collect.zig");
             const site = collect.definition(c, v.tokens.context(first));
-            const res = collect.markedPath(c, scope, site, .attribute, path.items, global) orelse continue;
+            const res = collect.markedPath(c, scope, site, .attribute, path.items, if (global) c.absolute(v.tokens.editionAt(first - 1)) else .scope) orelse continue;
             if (res.unresolved != 0 or res.res != .def) continue;
             const d = res.res.def;
             const key = c.home(d).metadata.items[d.index].builtin orelse continue;
