@@ -4,6 +4,7 @@ const tree = @import("../../syntax/tree.zig");
 const tt = @import("../tt.zig");
 const Crate = @import("../crate.zig").Crate;
 const Place = @import("../defs.zig").Place;
+const collect = @import("../collect.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
 const Decision = enum { keep, remove, ordinary };
@@ -38,7 +39,9 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place) !Decision {
         try c.builtins.attributes.defaults.put(c.a, at, {});
         return .keep;
     }
-    const res = c.table.resolve(scope, .macros, seg, q.global == .yes) orelse return .ordinary;
+    const tok = t.token(t.list(q.segments)[0]);
+    const site = collect.definition(c, c.view(at.buffer).tokens.context(@backingInt(tok)));
+    const res = collect.markedPath(c, scope, site, seg, q.global == .yes) orelse return .ordinary;
     if (res.unresolved != 0 or res.res != .def) return .ordinary;
     const d = res.res.def;
     const key = c.home(d).metadata.items[d.index].builtin orelse return .ordinary;

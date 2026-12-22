@@ -38,7 +38,7 @@ pub fn helper(c: *Crate, scope: Def, p: Place, at: Place) !bool {
     for (t.list(fields.attrs)) |n| {
         if (t.tag(n) != .attr) continue;
         const x = t.as(.attr, n);
-        if (!hasName(t, v, x, "derive") and !hasName(t, v, x, "derive_const")) continue;
+        if (!c.builtins.attributes.derives.contains(.{ .buffer = at.buffer, .node = n }) and !hasName(t, v, x, "derive") and !hasName(t, v, x, "derive_const")) continue;
         const start = @backingInt(x.args.start);
         const end = @backingInt(x.args.end);
         const tags = v.tokens.tags;
@@ -48,6 +48,7 @@ pub fn helper(c: *Crate, scope: Def, p: Place, at: Place) !bool {
             path.clearRetainingCapacity();
             const global = tags[i] == .colon_colon;
             if (global) i += 1;
+            const first = i;
             while (i < end - 1 and tt.ident(tags[i])) {
                 try path.append(c.a, try c.intern(v.word(i)));
                 i += 1;
@@ -56,7 +57,9 @@ pub fn helper(c: *Crate, scope: Def, p: Place, at: Place) !bool {
             }
             if (path.items.len == 0 or (i < end - 1 and tags[i] != .comma)) break;
             i += 1;
-            const res = c.table.resolve(scope, .macros, path.items, global) orelse continue;
+            const collect = @import("../collect.zig");
+            const site = collect.definition(c, v.tokens.context(first));
+            const res = collect.markedPath(c, scope, site, path.items, global) orelse continue;
             if (res.unresolved != 0 or res.res != .def) continue;
             const d = res.res.def;
             const key = c.home(d).metadata.items[d.index].builtin orelse continue;

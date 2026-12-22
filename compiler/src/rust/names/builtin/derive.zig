@@ -82,7 +82,9 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
         }
         if (i < end - 1 and tags[i] != .comma) return c.fault(at, .invalid_attribute, "derive separator");
         i += 1;
-        const r = c.table.resolve(scope, .macros, segments.items, global);
+        const collect = @import("../collect.zig");
+        const site = collect.definition(c, v.tokens.context(inner + @as(u32, @intFromBool(global))));
+        const r = collect.markedPath(c, scope, site, segments.items, global);
         if (r == null or r.?.res != .def or r.?.unresolved != 0) {
             try c.fault(at, .gap, v.word(tok));
             continue;
