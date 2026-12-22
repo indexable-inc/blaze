@@ -966,8 +966,6 @@ test "rust.flow a borrowed constant lives forever" {
 }
 
 test "rust.flow a borrowed constant keeps the lifetimes that its value names" {
-    // Fails until flow/check walks promoted bodies.
-    if (!@import("../flow/build/promote.zig").followed) return error.SkipZigTest;
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a>(_:&'a i32)->&'static &'static i32 {&&N} const N:i32=1;", 0 },
         .{ "fn f<'a:'static>()->&'static fn(&'a i32)->&'a i32 {&(h as fn(&'a i32)->&'a i32)} fn h<'a>(x:&'a i32)->&'a i32{x}", 0 },

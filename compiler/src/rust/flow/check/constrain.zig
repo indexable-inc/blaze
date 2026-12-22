@@ -1294,7 +1294,18 @@ pub fn Constraints(comptime Q: type) type {
             return t;
         }
 
-        fn operand(s: *S, op: g.Operand) !T {
+        /// The reference that a constant of this body is. Its value is made in a body of its own,
+        /// whose storage never ends, so what is borrowed there needs no loan.
+        fn promoted(s: *S, index: u32) anyerror!T {
+            const outer = .{ s.b, s.locals, s.borrows, s.at };
+            defer s.b, s.locals, s.borrows, s.at = outer;
+            s.b = s.b.promoted[index];
+            try s.enter();
+            try s.walk();
+            return s.locals[0];
+        }
+
+        fn operand(s: *S, op: g.Operand) anyerror!T {
             const c = switch (op) {
                 .copy, .move => |p| return s.place(p),
                 .constant => |c| c,
@@ -1311,7 +1322,9 @@ pub fn Constraints(comptime Q: type) type {
                 },
                 .term, .bytes => {},
                 .static => |def| try s.address(def, t),
-                .item => |v| if (v.promoted == null) {
+                .item => |v| if (v.promoted) |index| {
+                    try s.sub(try s.promoted(index), t);
+                } else {
                     const args = try s.land(v.args, .fresh);
                     try s.demand(v.def, args, 0);
                     try s.follow(c.written, v.def, args);
@@ -1799,6 +1812,14 @@ pub fn Constraints(comptime Q: type) type {
             return s.land(inner, erased);
         }
 
+        /// New nodes for the locals and borrows of `b`.
+        fn enter(s: *S) !void {
+            s.locals = try s.a.alloc(T, s.b.locals.len);
+            for (s.b.locals, s.locals) |l, *t| t.* = try s.land(l.ty, .fresh);
+            s.borrows = try s.a.alloc(?Node, s.b.statements.len);
+            @memset(s.borrows, null);
+        }
+
         fn walk(s: *S) !void {
             for (s.locals) |t| try s.sized(t, 0);
             for (s.b.blocks) |block| {
@@ -1844,10 +1865,7 @@ pub fn Constraints(comptime Q: type) type {
             // A projection in a local's type needs the bounds.
             try s.bounds();
             s.shared = s.rigid.items.len;
-            s.locals = try s.a.alloc(T, s.b.locals.len);
-            for (s.b.locals, s.locals) |l, *t| t.* = try s.land(l.ty, .fresh);
-            s.borrows = try s.a.alloc(?Node, s.b.statements.len);
-            @memset(s.borrows, null);
+            try s.enter();
             try s.signature();
             s.out = .hard;
             try s.walk();
