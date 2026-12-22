@@ -89,7 +89,7 @@ pub const Walk = struct {
             while (macro) |i| {
                 if (i < limit and w.stack.items[i].res.def == site.def) {
                     limit = i;
-                    k.context = site.context;
+                    k.context = site.written;
                     break;
                 }
                 macro = w.stack.items[i].prev;
@@ -533,7 +533,14 @@ pub const Walk = struct {
             .path => try w.path(n, .types),
             .segment => |p| try w.visit(p.args),
             .angle_args => |p| for (t.list(p.args)) |arg| try w.argument(arg),
-            .bound_use => |p| try w.many(p.args),
+            .bound_use => |p| for (t.list(p.args)) |arg| {
+                if (t.tag(arg) != .path) {
+                    try w.visit(arg);
+                    continue;
+                }
+                const name = w.c.symbol(w.at, t.token(t.list(t.as(.path, arg).segments)[0]));
+                try w.path(arg, if (w.c.candidate(w.owner, name, .types) != null) .types else .values);
+            },
             .paren_args => |p| {
                 try w.many(p.inputs);
                 try w.visit(p.output);
@@ -585,7 +592,7 @@ pub const Walk = struct {
             inline .ty_macro, .pat_macro, .expr_macro, .stmt_macro, .item_macro_call => |p, tag| try w.expansion(p.path, p.args, switch (tag) {
                 .ty_macro => .whole_ty,
                 .pat_macro => .whole_pat,
-                .expr_macro => .whole_expr,
+                .expr_macro => .called_expr,
                 .stmt_macro, .item_macro_call => .stmts,
                 else => unreachable,
             }),
@@ -728,9 +735,26 @@ test "rust.names macros written in a loop use its label, and given blocks end st
         .{ "macro weak() { { static WORD: () = (); { fn g() {} &WORD; } } } fn f() { weak!(); weak!(); }", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { continue 'a } } next!(); } }", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } { next!() } } }", 0 },
+        .{ "trait T {} fn f<'a, U, const N: usize>(x: &'a U) -> impl T + use<'a, U, N> {}", 0 },
         // Not a label from the call, and not through a closure.
         .{ "macro_rules! next { () => { continue 'a } } fn f() { 'a: loop { next!(); } }", 1 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } || next!(); } }", 1 },
+        .{ "trait A { type E; fn a() -> Self::E; } macro_rules! e { ($t:ty, $r:ty) => { fn f() -> <$t as $r>::E { <$t as $r>::a() } } } struct R; e!(R, crate::A);", 0 },
+        .{ "mod m { pub trait A { fn a(); } } macro_rules! e { ($r:ty) => { fn f() { <R as $r::A>::a() } } } struct R; e!(m);", 2 },
+        .{ "macro_rules! e { () => { struct X; } } macro_rules! h { ($e:expr) => { $e; let _ = X; } } fn f() { h!(e!()); }", 0 },
+        .{ "macro_rules! e { () => { struct X; } } macro_rules! h { () => { e!() } } fn f() { h!{} let _ = 1; }", 0 },
+        .{ "macro_rules! e { () => { struct X; } } fn f() { e!() }", 1 },
+        .{ "macro_rules! e { () => {} } fn f() { e!() }", 1 },
+        .{ "macro_rules! e { () => { { 1 } == 1 } } fn f() -> bool { e!() }", 0 },
+        .{ "fn g() {} macro_rules! e { () => { g(); } } fn f() { e!() }", 0 },
+        .{ "fn g() {} macro_rules! e { () => { g(); g(); } } fn f() { e!() }", 1 },
+        // A macro that a macro wrote holds names of the outer call and of the outer macro.
+        .{ "macro_rules! mm { ($b:ident) => { macro_rules! wb { () => { b } } } } fn f() { let b = 1; mm!{b} wb!(); }", 1 },
+        .{ "macro_rules! mm { ($b:ident) => { let c = 2; macro_rules! wb { () => { $b + c } } } } fn f() -> i32 { let b = 1; mm!{b} wb!() }", 0 },
+        .{ "macro_rules! mm { ($b:ident) => { macro_rules! wb { () => { $b + c } } } } fn f() -> i32 { let b = 1; let c = 2; mm!{b} wb!() }", 1 },
+        .{ "macro_rules! mm { ($b:ident) => { macro_rules! wb { () => { $b } } } } fn f() -> i32 { mm!{b} let b = 1; wb!() }", 1 },
+        .{ "macro_rules! mm { ($b:ident) => { macro_rules! wb { () => { { let $b = 1; let b = 2; $b } } } } } fn f() -> i32 { mm!{b} wb!() }", 0 },
+        .{ "macro_rules! mm { ($b:ident) => { macro_rules! wb { () => { let $b = 1; } } } } fn f() -> i32 { mm!{b} wb!(); b }", 1 },
         .{ "macro_rules! step { ($e:expr, $n:ident) => { $e $n += 1; } } fn f() { let mut n = 0; step!({ n = 2; }, n); step!(if true {}, n); step!(match n { _ => {} }, n); }", 0 },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});

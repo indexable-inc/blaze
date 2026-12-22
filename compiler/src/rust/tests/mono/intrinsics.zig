@@ -380,8 +380,10 @@ test "rust.code barriers and hints are the instructions that rustc emits" {
         .{ Barrier.Kind.dsb, [_]u8{ 1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15 }, [_]u32{ 0xd503319f, 0xd503329f, 0xd503339f, 0xd503359f, 0xd503369f, 0xd503379f, 0xd503399f, 0xd5033a9f, 0xd5033b9f, 0xd5033d9f, 0xd5033e9f, 0xd5033f9f } },
         .{ Barrier.Kind.isb, [_]u8{15}, [_]u32{0xd5033fdf} },
         .{ Barrier.Kind.hint, [_]u8{ 0, 1, 2, 3, 4, 5 }, [_]u32{ 0xd503201f, 0xd503203f, 0xd503205f, 0xd503207f, 0xd503209f, 0xd50320bf } },
+        // `brk #0xf000`.
+        .{ Barrier.Kind.breakpoint, [_]u8{0}, [_]u32{0xd43e0000} },
     }) |row| for (row[1], row[2]) |option, word| try std.testing.expectEqual(word, (Barrier{ .kind = row[0], .option = option }).aarch64().?);
-    inline for (.{ .{ Barrier.Kind.pause, "\xf3\x90" }, .{ Barrier.Kind.lfence, "\x0f\xae\xe8" }, .{ Barrier.Kind.mfence, "\x0f\xae\xf0" }, .{ Barrier.Kind.sfence, "\x0f\xae\xf8" } }) |row|
+    inline for (.{ .{ Barrier.Kind.pause, "\xf3\x90" }, .{ Barrier.Kind.lfence, "\x0f\xae\xe8" }, .{ Barrier.Kind.mfence, "\x0f\xae\xf0" }, .{ Barrier.Kind.sfence, "\x0f\xae\xf8" }, .{ Barrier.Kind.breakpoint, "\xcc" } }) |row|
         try std.testing.expectEqualStrings(row[1], (Barrier{ .kind = row[0] }).x86_64().?);
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -391,9 +393,9 @@ test "rust.code barriers and hints are the instructions that rustc emits" {
     var declared: std.ArrayList(u8) = .empty;
     var calls: std.ArrayList(u8) = .empty;
     try declared.appendSlice(a, "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} const SY:i32=15; unsafe extern \"llvm-intrinsic\"{");
-    for (Barrier.rows) |row| if (row.code == native) {
+    for (Barrier.rows) |row| if (row.code == native) if (row.link) |link| {
         const n = Barrier.options(row.kind);
-        try declared.print(a, "#[link_name=\"{s}\"] fn {t}({s});", .{ row.link, row.kind, if (n == 0) "" else "_:i32" });
+        try declared.print(a, "#[link_name=\"{s}\"] fn {t}({s});", .{ link, row.kind, if (n == 0) "" else "_:i32" });
         if (n == 0) try calls.print(a, "{t}();", .{row.kind});
         // `wfe` and `wfi` wait for something that may not come.
         for (0..n) |option| if (row.kind != .hint or (option != 2 and option != 3)) try calls.print(a, "{t}({d});", .{ row.kind, option });

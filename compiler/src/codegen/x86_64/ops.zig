@@ -20,7 +20,7 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
             return switch (fence.kind) {
                 .compiler => {},
                 .full => b.appendSlice(a, (ssa.Barrier{ .kind = .mfence }).x86_64().?),
-                .dmb, .dsb, .isb, .hint, .pause, .lfence, .mfence, .sfence => b.appendSlice(a, fence.x86_64() orelse return error.UnsupportedOp),
+                .dmb, .dsb, .isb, .hint, .pause, .lfence, .mfence, .sfence, .breakpoint => b.appendSlice(a, fence.x86_64() orelse return error.UnsupportedOp),
             };
         },
         else => {},

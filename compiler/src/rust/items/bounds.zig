@@ -63,6 +63,7 @@ const Set = struct {
         var c = base;
         if (b.binder.len != 0) {
             if (c.binder.len != 0) return q.fail(d, "E0316");
+            if (c.regions != 0) return q.gap(d, "binder in a constraint through a higher-ranked supertrait");
             c.binder = b.binder;
             c.regions = b.binder.len;
         }
@@ -98,28 +99,30 @@ const Set = struct {
         if (a != .none) try s.bindings(q, d, &c, tr, a, b.flags.is_async);
     }
 
-    fn bindings(s: *Set, q: anytype, d: Def, c: *Context, tr: paths.TraitRef, a: tree.Index, is_async: bool) Error!void {
+    fn bindings(s: *Set, q: anytype, d: Def, outer: *Context, tr: paths.TraitRef, a: tree.Index, is_async: bool) Error!void {
         const src = q.source(d);
         const t = &src.tree;
         switch (t.get(a)) {
             .paren_args => |p| {
                 const out = if (is_async) q.lang(.async_fn_once_output) else q.lang(.fn_once_output);
                 try s.add(q, .{ .is_projection = .{
-                    .regions = c.regions,
+                    .regions = outer.regions,
                     .def = out orelse return q.fail(d, "missing callable output"),
                     .args = tr.args,
-                    .term = .of(.ty, if (p.output == .none) .unit else try lower.lower(q, d, c, p.output)),
+                    .term = .of(.ty, if (p.output == .none) .unit else try lower.lower(q, d, outer, p.output)),
                 } });
             },
             .angle_args => |angle| for (t.list(angle.args)) |child| switch (t.get(child)) {
                 inline .assoc_eq, .assoc_bound => |binding, tag| {
                     const name = src.tokens.text[@backingInt(binding.name)];
-                    const m = try paths.member(q, d, tr, name);
+                    const found = try paths.constrained(q, d, tr, name, outer.regions);
+                    const m = found.item;
+                    var inner = outer.*;
+                    inner.regions = found.binder;
+                    const c = &inner;
                     const args = try paths.args(q, d, c, m.def, binding.args, m.args);
                     if (tag == .assoc_eq) {
                         if (t.tag(binding.value) == .arg_const) return q.gap(d, "associated const equality");
-                        const object = c.object;
-                        defer c.object = object;
                         c.object = .re_static;
                         try s.add(q, .{ .is_projection = .{
                             .regions = c.regions,
@@ -218,7 +221,7 @@ pub fn predicates(q: anytype, d: Def) Error![]const ty.Pred {
     return s.preds.items;
 }
 
-fn traitBounds(q: anytype, d: Def) Error!tree.List {
+pub fn traitBounds(q: anytype, d: Def) Error!tree.List {
     return switch (q.node(d)) {
         .item_trait => |x| x.bounds,
         .item_trait_alias => |x| x.bounds,

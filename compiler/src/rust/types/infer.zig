@@ -55,6 +55,11 @@ pub const Table = struct {
         return .{ .a = a, .ts = ts };
     }
 
+    /// For code generation, where no term keeps its regions.
+    pub fn codegen(a: std.mem.Allocator, ts: ty.Types) Table {
+        return .{ .a = a, .ts = ts, .erased = true };
+    }
+
     pub fn deinit(self: *Table) void {
         self.obligations.deinit(self.a);
         self.bounds.deinit(self.a);

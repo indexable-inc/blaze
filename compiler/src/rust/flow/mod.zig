@@ -190,7 +190,7 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
     const plan = try @import("linear.zig").plan(a, ts, built, proven);
     // Where a linear obligation depends on the arguments, this runs again for each of them.
     if (try @import("check/init.zig").check(a, ts, built, plan)) |f| return .{ .fault = f };
-    const settled = try @import("teardown.zig").settle(a, built, plan.reached);
+    var settled = try @import("teardown.zig").settle(a, built, plan.reached);
     const b = &settled;
     if (proven.part != .instance) if (try checked(a, ts, b, q, proven)) |f| return .{ .fault = f };
     // What the graph drops depends on the values of opaque types, and nothing below is proved of them.
@@ -204,10 +204,16 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
     }
     return .{ .body = body };
 }
-fn checked(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !?Fault {
+fn checked(a: std.mem.Allocator, ts: ty.Types, b: *g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !?Fault {
     if (try @import("check/access.zig").check(a, ts, b)) |f| return f;
     if (comptime @TypeOf(q) != @TypeOf(null)) {
-        const proof = try @import("check/loans.zig").prove(a, ts, q, facts.cache orelse return error.MissingSolverCache, b, &facts);
+        const prove = @import("check/loans.zig").prove;
+        const cache = facts.cache orelse return error.MissingSolverCache;
+        var proof = try prove(a, ts, q, cache, b, &facts);
+        if (!proof.held and proof.fault == null and q.kind(b.owner) == .anon_const) {
+            b.eternal = true;
+            proof = try prove(a, ts, q, cache, b, &facts);
+        }
         if (proof.loans == .fault) return proof.loans.fault;
         if (!proof.held) return proof.fault orelse error.GapRegionConstraint;
         if (proof.loans == .gap) return proof.loans.gap;

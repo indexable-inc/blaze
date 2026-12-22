@@ -7,6 +7,53 @@ pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, exter
 /// Whole programs as a person writes them, with std's own start.
 pub const whole = [_]Program{
     .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },
+    // An argument of a macro reports its own place, what a macro adds reports the outermost call,
+    // and an expression of both is the macro's.
+    .{ .name = "caller_macro", .body =
+    \\use std::panic::Location;
+    \\#[track_caller] fn line() -> String { let l = Location::caller(); format!("{}:{}", l.line(), l.column()) }
+    \\#[track_caller] fn with(_: u8) -> String { line() }
+    \\struct Unit;
+    \\impl Unit { #[track_caller] fn at(&self) -> String { line() } }
+    \\impl std::ops::Add<u8> for Unit { type Output = String; #[track_caller] fn add(self, _: u8) -> String { line() } }
+    \\impl std::ops::Index<u8> for Unit { type Output = str; #[track_caller] fn index(&self, _: u8) -> &str { line().leak() } }
+    \\macro_rules! pass { ($e:expr) => { $e } }
+    \\macro_rules! tokens { ($($t:tt)*) => { $($t)* } }
+    \\macro_rules! twice { ($e:expr) => { pass!(pass!($e)) } }
+    \\macro_rules! made { () => { pass!(line()) } }
+    \\macro_rules! call { ($f:expr) => { $f() } }
+    \\macro_rules! name { ($f:ident, $x:expr) => { $f($x) } }
+    \\macro_rules! method { ($e:expr) => { $e.at() } }
+    \\macro_rules! chosen { ($e:expr, $m:ident) => { $e.$m() } }
+    \\macro_rules! add { ($a:expr, $b:expr) => { $a + $b } }
+    \\macro_rules! index { ($a:expr, $b:expr) => { $a[$b] } }
+    \\macro_rules! numbers { () => { (line!(), column!()) } }
+    \\fn main() {
+    \\    println!("{} {} {}", line(), Unit.at(), with(1));
+    \\    println!("{}", { let x = Unit; x
+    \\        .at() });
+    \\    let _ = (println!("{}", pass!(line())), println!("{}", tokens!(line())), println!("{}", twice!(with(2))));
+    \\    println!("{} {}", made!(), pass!(made!()));
+    \\    println!("{} {}", call!(line), name!(with, 3));
+    \\    println!("{} {}", method!(Unit), chosen!(Unit, at));
+    \\    println!("{} {} {}", add!(Unit, 1), Unit + 1, pass!(Unit + 1));
+    \\    println!("{} {} {}", &index!(Unit, 1), &Unit[1], &pass!(Unit[1]));
+    \\    println!("{} {}", &(Unit)  [1], & Unit
+    \\        [1]);
+    \\    println!("{} {} {:?} {:?}", line!(), pass!(column!()), numbers!(), tokens!((line!(), column!())));
+    \\    std::panic::set_hook(Box::new(|p| println!("{} {:?}", p.location().unwrap(), p.payload().downcast_ref::<&str>())));
+    \\    let n = std::env::args().count();
+    \\    let all: [fn(usize); 10] = [|_| panic!(), |_| panic!("plain"), |n| panic!("gone {n}"), |n| panic!("gone {}", n), |n| std::panic::panic_any(n),
+    \\        |n| assert!(n == 0), |n| assert!(n == 0, "said"), |n| assert!(n == 0, "said {n}"), |_| unreachable!(), |n| unreachable!("at {}", n)];
+    \\    for f in all { let _ = std::panic::catch_unwind(|| f(n)); }
+    \\    let _ = std::panic::catch_unwind(|| tokens!(panic!("through {}", n)));
+    \\    let _ = std::panic::catch_unwind(|| pass!(assert!(n == 0, "through")));
+    \\    let _ = std::panic::catch_unwind(|| { if n == 1 { todo!("later") } });
+    \\    let _ = std::panic::catch_unwind(|| assert_ne!(n, 1));
+    \\    let _ = std::panic::take_hook();
+    \\    assert_eq!(line(), "x", "{}", line());
+    \\}
+    },
     .{ .name = "panics", .body = "fn check(x: usize) { if x == 1 { panic!(\"stopped at {x}\"); } }\nfn main() { println!(\"before\"); check(std::env::args().count()); println!(\"after\"); }\n" },
     .{ .name = "tasks", .body =
     \\use std::{cell::{Cell, RefCell}, collections::VecDeque, future::{poll_fn, Future}, pin::{pin, Pin}, rc::Rc, sync::{atomic::{AtomicU32, Ordering}, Arc}, task::{Context, Poll, Wake, Waker}};
@@ -136,6 +183,35 @@ pub const whole = [_]Program{
     \\#[cfg(target_arch = "aarch64")] fn main() { unsafe { vendor::run() } }
     \\#[cfg(not(target_arch = "aarch64"))] fn main() {}
     },
+    // The reference has a niche, so it is first in memory: an address of the pair must agree.
+    .{ .name = "niche_pair", .body =
+    \\struct A { n: u64, m: u64 }
+    \\#[inline(never)]
+    \\fn look(p: &(usize, &A)) -> bool { p.1.m == 7 }
+    \\#[inline(never)]
+    \\fn check<T>(x: T, f: impl Fn(&T) -> bool) -> Option<T> { if f(&x) { Some(x) } else { None } }
+    \\#[inline(never)]
+    \\fn read(x: (usize, &A)) -> u64 { x.0 as u64 * 100 + x.1.n }
+    \\fn main() {
+    \\    let v = vec![A { n: 1, m: 2 }, A { n: 3, m: 7 }];
+    \\    println!("{} {}", read((5, &v[0])), check((9, &v[1]), look).map_or(0, |t| t.0));
+    \\    println!("{:?}", v.iter().enumerate().find(|&(_, a)| a.m == 7).map(|t| t.0));
+    \\}
+    },
+    // `stringify!` shows how a doc comment is spelled as an attribute.
+    .{ .name = "doc_spelling", .body =
+    \\macro_rules! shown { ($($t:tt)*) => { stringify!($($t)*) }; }
+    \\fn main() {
+    \\    println!("{}", shown!(
+    \\        /// a \\ b
+    \\        struct S;
+    \\    ));
+    \\    println!("{}", shown!(
+    \\        /// "quotes" and "#hashes"##
+    \\        struct S;
+    \\    ));
+    \\}
+    },
 };
 pub const all = [_]Program{
     .{ .name = "object_impls", .body =
@@ -204,6 +280,45 @@ pub const all = [_]Program{
     \\}
     },
     .{ .name = "constant_checks", .body = "const ON: (bool, bool) = (core::intrinsics::overflow_checks(), core::intrinsics::ub_checks()); const HEX: u8 = { let mut n = 0u8; let mut i = 0; while i < 9 { n += i; i += 1; } n }; fn run() -> i32 { ON.0 as i32 + ON.1 as i32 * 2 + HEX as i32 }" },
+    .{ .name = "wide_tags", .body =
+    \\#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)] #[repr(u128)] enum Far { A = 5, B = 5 | 1 << 100, C = 9 << 64, D }
+    \\#[derive(Clone, PartialEq)] #[repr(i128)] enum Deep { Low(u8) = -(1 << 90), Mid { a: u64, b: u16 } = -1, High([u8; 3]) = 1 << 70 }
+    \\const fn number(x: Far) -> u8 { match x { Far::A => 1, Far::B => 2, Far::C => 4, Far::D => 8 } }
+    \\const HELD: ([Far; 2], u8, u128) = ([Far::D, Far::B], number(Far::B) + number(Far::D), Far::D as u128);
+    \\#[inline(never)] fn sum(x: &Deep) -> u64 { match x { Deep::Low(n) => *n as u64, Deep::Mid { a, b } => a ^ *b as u64, Deep::High([_, n, _]) => *n as u64 + 100 } }
+    \\#[inline(never)] fn pick(n: usize) -> Far { [Far::A, Far::B, Far::C, Far::D][n & 3] }
+    \\fn run() -> i32 {
+    \\    let mut h = 0u64; let mut n = 0;
+    \\    while n < 4 {
+    \\        let x = pick(n); let y = x as u128;
+    \\        h = h.wrapping_mul(1_000_003) ^ y as u64 ^ ((y >> 64) as u64).rotate_left(9) ^ number(x) as u64 ^ ((x < Far::C) as u64) << 5 ^ ((x == HELD.0[n & 1]) as u64) << 6;
+    \\        n += 1;
+    \\    }
+    \\    let mut all = [Deep::Low(3), Deep::Mid { a: u64::MAX, b: 7 }, Deep::High([1, 2, 3])]; all.swap(0, 2);
+    \\    for x in &all { h = h.wrapping_mul(1_000_003) ^ sum(x) ^ (*x == Deep::Low(3)) as u64; }
+    \\    let held: Option<Far> = Some(pick(2)); let none: Option<Far> = None;
+    \\    h ^= size_of::<Deep>() as u64 ^ (held.is_some() as u64) << 8 ^ (none.is_none() as u64) << 9 ^ HELD.1 as u64 ^ (HELD.2 >> 60) as u64;
+    \\    ((h ^ h >> 32 ^ h >> 48) & 255) as i32
+    \\}
+    },
+    // Loops far past one million statements, and large tables that take no loop at all.
+    .{ .name = "long_constants", .body =
+    \\const fn mix(x: u32) -> u32 { let mut c = x; let mut k = 0; while k < 8 { c = if c & 1 != 0 { c >> 1 ^ 0xEDB88320 } else { c >> 1 }; k += 1; } c }
+    \\static WIDE: [[u32; 256]; 16] = {
+    \\    let mut t = [[0u32; 256]; 16]; let mut i = 0;
+    \\    while i < 256 { t[0][i] = mix(i as u32); i += 1; }
+    \\    let mut j = 1;
+    \\    while j < 16 { let mut i = 0; while i < 256 { let p = t[j - 1][i]; t[j][i] = (p >> 8) ^ t[0][(p & 255) as usize]; i += 1; } j += 1; }
+    \\    t
+    \\};
+    \\static SUM: u64 = { let mut n = 0u64; let mut i = 0u64; while i < 300000 { n = n.wrapping_mul(31).wrapping_add(i ^ (n >> 7)); i += 1; } n };
+    \\static ZERO: [u8; 4 << 20] = [0; 4 << 20];
+    \\static PAIRS: [(u8, u16); 100000] = [(7, 300); 100000];
+    \\fn run() -> i32 {
+    \\    let h = WIDE[15][255] as u64 ^ SUM ^ ZERO[ZERO.len() - 1] as u64 ^ (PAIRS[99999].0 as u64) << 1 ^ PAIRS[50000].1 as u64;
+    \\    ((h ^ h >> 32 ^ h >> 48) & 255) as i32
+    \\}
+    },
     .{ .name = "foreign_types", .body =
     \\unsafe extern "C" { type Opaque; }
     \\#[repr(C)] struct Head { size: i32, rest: Opaque }

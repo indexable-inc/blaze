@@ -453,7 +453,7 @@ pub const Loaded = struct {
             try state.sources.put(frame.a, p.id, id);
             return p;
         }
-        try frame.charge(it.bytes.len / 8);
+        try frame.charge(it.bytes.len);
         if (it.missing != null) {
             const p = try frame.mem.pending(frame.a, it.bytes.len, it.alignment);
             try state.images.put(frame.a, id, p);
