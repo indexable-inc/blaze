@@ -1492,7 +1492,7 @@ pub fn Solver(comptime Q: type) type {
                 const any = try s.table.a.alloc(Arg, sig.regions);
                 defer s.table.a.free(any);
                 @memset(any, .of(.region, .re_erased));
-                const raw = ts.get(try fold.open(ts, try fold.erase(ts, try fold.subst(ts, sig.sig, f.args)), try ts.list(any))).sig;
+                const raw = ts.get(try fold.open(ts, try fold.substErase(ts, sig.sig, f.args), try ts.list(any))).sig;
                 if (raw.flags.is_unsafe or raw.flags.variadic) return null;
                 const tys = ts.items(raw.tys);
                 if (tys.len == 0) return error.InvalidSignature;

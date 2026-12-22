@@ -164,7 +164,7 @@ pub const Members = struct {
             .key = try ts.make(.{ .adt = .{ .def = def, .args = try ts.list(&.{ .of(.ty, f.container), .of(.const_, zero), .of(.const_, try number(ts, i)) }) } }),
             .value = switch (f.kind) {
                 .tuple => |elems| ts.items(elems)[i].term(),
-                .fields => |s| try fold.erase(ts, try fold.subst(ts, try q.typeOf(s.defs[i]), s.args)),
+                .fields => |s| try fold.substErase(ts, try q.typeOf(s.defs[i]), s.args),
                 .variants => unreachable,
             },
         };

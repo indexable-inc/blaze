@@ -793,7 +793,7 @@ pub fn numbered(word: []const u8, count: usize) ?u32 {
 }
 
 pub fn fieldType(c: anytype, d: ids.Def, args: T) !T {
-    const value = try types.fold.erase(c.ts, try types.fold.subst(c.ts, try c.q.typeOf(d), args));
+    const value = try types.fold.substErase(c.ts, try c.q.typeOf(d), args);
     if (c.ts.flags(value).has_alias) return calls.deferProjections(c, c.b.value, value);
     return value;
 }

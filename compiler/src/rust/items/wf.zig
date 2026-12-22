@@ -271,7 +271,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             var swap: Value = .{ .ts = c.ts, .from = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = decl, .args = args } }), .to = value };
             for (try c.q.itemBounds(decl)) |p| {
                 if (outlives.is(c.ts, p)) continue;
-                const need = try fold.eraseFree(c.ts, try fold.subst(c.ts, p, args));
+                const need = try fold.substEraseFree(c.ts, p, args);
                 try c.prove(try swap.visit(need));
             }
         }
@@ -309,7 +309,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                     if (own) |d| {
                         if (!c.q.node(d).item_type.flags.is_default) return fold.eraseFree(c.ts, try c.q.typeOf(d));
                     } else if (w.solver.inherited(header.trait, header.args, c.within, k.alias.def) catch |err| if (err == error.AmbiguousImpl) null else return err) |from| {
-                        if (!c.q.node(from.def).item_type.flags.is_default) return fold.eraseFree(c.ts, try fold.subst(c.ts, try c.q.typeOf(from.def), from.args));
+                        if (!c.q.node(from.def).item_type.flags.is_default) return fold.substEraseFree(c.ts, try c.q.typeOf(from.def), from.args);
                     }
                 }
                 return fold.mapChildren(c.ts, t, w);
@@ -381,7 +381,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
 
         fn declared(c: *Self, p: Term, args: Term) !void {
             if (outlives.is(c.ts, p) or c.ts.tag(p) == .const_has_type) return;
-            try c.prove(try fold.eraseFree(c.ts, try fold.subst(c.ts, p, args)));
+            try c.prove(try fold.substEraseFree(c.ts, p, args));
         }
         fn require(c: *Self, comptime lang: query.LangItem, t: Term) !void {
             if (c.ts.flags(t).outer != 0) return;

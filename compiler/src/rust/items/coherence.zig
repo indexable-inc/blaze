@@ -373,7 +373,7 @@ fn reachable(q: anytype, solver: anytype, d: Def, fact: ty.Term, input: ty.Term,
         const vars = try specialize.fresh(q, id, table);
         var aliases: std.ArrayList(types.relate.Deferred) = .empty;
         defer aliases.deinit(table.a);
-        const head = try types.relate.generalize(table, try types.fold.eraseFree(ts, try types.fold.subst(ts, header.args, vars)), &aliases, .refuse);
+        const head = try types.relate.generalize(table, try types.fold.substEraseFree(ts, header.args, vars), &aliases, .refuse);
         if (!try types.relate.eq(table, head, p.args)) continue;
         if ((try solver.prove(fact)).status == .no) continue;
         for (try q.predicates(id)) |bound| {
