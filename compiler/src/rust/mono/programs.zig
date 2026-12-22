@@ -7,6 +7,43 @@ pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, exter
 /// Whole programs as a person writes them, with std's own start.
 pub const whole = [_]Program{
     .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },
+    // An argument of a macro reports its own place, what a macro adds reports the outermost call,
+    // and an expression of both is the macro's.
+    .{ .name = "caller_macro", .body =
+    \\use std::panic::Location;
+    \\#[track_caller] fn line() -> String { let l = Location::caller(); format!("{}:{}", l.line(), l.column()) }
+    \\#[track_caller] fn with(_: u8) -> String { line() }
+    \\struct Unit;
+    \\impl Unit { #[track_caller] fn at(&self) -> String { line() } }
+    \\impl std::ops::Add<u8> for Unit { type Output = String; #[track_caller] fn add(self, _: u8) -> String { line() } }
+    \\impl std::ops::Index<u8> for Unit { type Output = str; #[track_caller] fn index(&self, _: u8) -> &str { line().leak() } }
+    \\macro_rules! pass { ($e:expr) => { $e } }
+    \\macro_rules! tokens { ($($t:tt)*) => { $($t)* } }
+    \\macro_rules! twice { ($e:expr) => { pass!(pass!($e)) } }
+    \\macro_rules! made { () => { pass!(line()) } }
+    \\macro_rules! call { ($f:expr) => { $f() } }
+    \\macro_rules! name { ($f:ident, $x:expr) => { $f($x) } }
+    \\macro_rules! method { ($e:expr) => { $e.at() } }
+    \\macro_rules! chosen { ($e:expr, $m:ident) => { $e.$m() } }
+    \\macro_rules! add { ($a:expr, $b:expr) => { $a + $b } }
+    \\macro_rules! index { ($a:expr, $b:expr) => { $a[$b] } }
+    \\macro_rules! numbers { () => { (line!(), column!()) } }
+    \\fn main() {
+    \\    println!("{} {} {}", line(), Unit.at(), with(1));
+    \\    println!("{}", { let x = Unit; x
+    \\        .at() });
+    \\    let _ = (println!("{}", pass!(line())), println!("{}", tokens!(line())), println!("{}", twice!(with(2))));
+    \\    println!("{} {}", made!(), pass!(made!()));
+    \\    println!("{} {}", call!(line), name!(with, 3));
+    \\    println!("{} {}", method!(Unit), chosen!(Unit, at));
+    \\    println!("{} {} {}", add!(Unit, 1), Unit + 1, pass!(Unit + 1));
+    \\    println!("{} {} {}", &index!(Unit, 1), &Unit[1], &pass!(Unit[1]));
+    \\    println!("{} {}", &(Unit)  [1], & Unit
+    \\        [1]);
+    \\    println!("{} {} {:?} {:?}", line!(), pass!(column!()), numbers!(), tokens!((line!(), column!())));
+    \\    assert_eq!(line(), "x", "{}", line());
+    \\}
+    },
     .{ .name = "panics", .body = "fn check(x: usize) { if x == 1 { panic!(\"stopped at {x}\"); } }\nfn main() { println!(\"before\"); check(std::env::args().count()); println!(\"after\"); }\n" },
     .{ .name = "tasks", .body =
     \\use std::{cell::{Cell, RefCell}, collections::VecDeque, future::{poll_fn, Future}, pin::{pin, Pin}, rc::Rc, sync::{atomic::{AtomicU32, Ordering}, Arc}, task::{Context, Poll, Wake, Waker}};
