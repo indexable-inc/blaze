@@ -92,15 +92,20 @@ pub const Cache = struct {
             c.last_missing = key;
             return error.MissingRegistrySource;
         }
-        return c.readPublished(dir) catch |err| switch (err) {
+        var p = c.readPublished(dir) catch |err| switch (err) {
             error.FileNotFound => {
                 const key = try c.a.dupe(u8, dir);
                 try c.missing.put(c.a, key, {});
                 c.last_missing = key;
                 return error.MissingRegistrySource;
             },
-            else => err,
+            else => return err,
         };
+        if (p.checksum == null) if (try r.checksum()) |digest| {
+            p.checksum = digest;
+            c.sources.getPtr(dir).?.checksum = digest;
+        };
+        return p;
     }
 };
 
