@@ -12,6 +12,10 @@ const SP = check.SP;
 const ZERO = check.ZERO;
 const NO = check.NO;
 
+/// Lets a test plant faults in what the check is about to see.
+pub const Witness = struct { see: *const fn (*Witness, check.Input, Decoder) void };
+pub threadlocal var witness: ?*Witness = null;
+
 pub const Decoder = struct {
     words: []const u32,
 
@@ -63,12 +67,10 @@ const native = check.Abi{
 pub fn verify(a: std.mem.Allocator, f: *const ssa.Function, mode: types.CodegenMode, allocation: anytype, masks: ?[]const u32, e: Emitted, linux: bool) types.CodegenError!void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var fault: check.Fault = .{};
     const in = try input(arena.allocator(), f, mode, allocation, masks, e, linux);
-    check.For(Decoder).run(arena.allocator(), in, .{ .words = e.code }, &fault) catch |err| {
-        if (err == error.WrongAllocation) check.report(f, in, fault);
-        return err;
-    };
+    const isa = Decoder{ .words = e.code };
+    if (@import("builtin").is_test) if (witness) |w| w.see(w, in, isa);
+    try check.For(Decoder).prove(arena.allocator(), in, isa);
 }
 
 pub fn input(a: std.mem.Allocator, f: *const ssa.Function, mode: types.CodegenMode, allocation: anytype, masks: ?[]const u32, e: Emitted, linux: bool) !check.Input {
