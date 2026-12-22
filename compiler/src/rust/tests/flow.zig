@@ -1600,6 +1600,15 @@ test "rust.flow in a closure, a projection's own bound holds beside what the fun
     });
 }
 
+test "rust.flow the metadata of a thin pointer relates no lifetimes" {
+    const m = " trait Q{} #[lang=\"pointee_trait\"] trait Pt{#[lang=\"metadata_type\"] type Meta;} fn thin<T:Pt<Meta=()>>(x:T,y:T){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,'b>(x:*mut &'b mut (dyn Q+'a),y:*mut &'b mut (dyn Q+'a)){thin(x,y)}" ++ m, 0 },
+        .{ "fn f<'a,'b>(x:&'a &'b i32,y:&'a &'b i32){thin::<&'a &'b i32>(x,y)}" ++ m, 0 },
+        .{ "fn f<'a,'b>(x:*mut &'a i32,y:*mut &'b i32){thin(x,y)}" ++ m, 1 },
+    });
+}
+
 test "rust.flow a bound that names a constant is the one with its value" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a,T:Dz<'a,[u8;Ln]>>(x:&'a i32)->T::O {T::d(x)} const Ln:usize=4; trait Dz<'a,A>{type O; fn d(x:&'a i32)->Self::O;}", 0 },
