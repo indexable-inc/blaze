@@ -1,5 +1,6 @@
 //! Keep a place through the dereference prefix. Materializing the receiver
 //! before the borrow would move it before the remaining arguments run.
+const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const h = @import("../../body/hir.zig");
 const ty = @import("../../types/ty.zig");
@@ -8,7 +9,7 @@ const typed = @import("../../body/typed.zig");
 fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
     const i = @backingInt(e);
     switch (s.h.exprs[i]) {
-        .local, .field, .index => return s.rawPlace(e),
+        .local, .field, .downcast, .index => return s.rawPlace(e),
         .path => if (s.t.resolution[i] == .local or static(s, e) != null) return s.rawPlace(e),
         .unary => |v| if (v.op == .deref) return s.rawPlace(e),
         else => {},
@@ -136,6 +137,13 @@ pub fn apply(s: anytype, e: h.Expr, d: g.Place, steps: []const typed.Adjust) any
 pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerror!void {
     const from = s.ts.get(s.result(value));
     const to = s.ts.get(t);
+    if (from == .adt and to == .prim) {
+        const tag = try s.temp(s.facts.tags.get(s.result(value)) orelse return error.GapPointerCast, o);
+        const whole = try s.temp(s.result(value), o);
+        try s.into(value, whole);
+        try s.assign(tag, .{ .discriminant = whole }, o);
+        return s.assign(d, .{ .cast = .{ .kind = .int_to_int, .ty = t, .value = .{ .copy = tag } } }, o);
+    }
     const k: g.CastKind = if (to == .ptr) switch (from) {
         .ptr, .ref => .ptr_to_ptr,
         .fn_ptr => .fn_ptr_to_ptr,
@@ -189,7 +197,7 @@ pub fn borrow(s: anytype, b: anytype, p: g.Place, d: g.Place, o: h.Origin) !void
 
 pub const Annotations = struct {
     types: @import("std").ArrayList(ty.Ty) = .empty,
-    patterns: @import("std").AutoHashMapUnmanaged(h.Pat, u32) = .empty,
+    patterns: IdMap(h.Pat, u32) = .empty,
 
     pub fn collect(self: *Annotations, s: anytype) !void {
         for (s.t.annotations) |ann| {

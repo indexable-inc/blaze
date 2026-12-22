@@ -1,6 +1,7 @@
 //! Instance identity is the interned function item type. Queue order is SSA
 //! function order, so recursive edges need no fixups.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const rust = @import("../mod.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const work = @import("../../fast/work_pool.zig");
@@ -15,6 +16,7 @@ const Body = rust.graph.Body;
 const adapters = @import("dispatch.zig");
 const intrinsics = @import("intrinsics.zig");
 const calls = rust.code.calls;
+const unrolling = @import("../ext/comptime/expand.zig");
 const places = @import("../code/places.zig");
 const witness = @import("../ext/types/witness.zig");
 pub const native = @import("native.zig");
@@ -40,6 +42,8 @@ pub const Product = struct {
     chain: u32 = 0,
     effects: []const @import("../ext/effects/row.zig").Row = &.{},
     fault: ?S = null,
+    /// The member of an `inline for` that causes the fault.
+    member: S = "",
     /// The step that refused `fault`; null means code generation itself.
     step: ?Step = null,
     at: Def = Def.none,
@@ -51,6 +55,27 @@ const Job = struct { bounds: ?ssa.FnId = null, shim: ?ssa.FnId = null, assertion
 const Checked = struct { h: rust.hir.Body, t: rust.typed.Typed };
 const Answer = @import("../types/solve/constant.zig").Answer;
 const Item = @FieldType(@FieldType(rust.graph.Constant, "value"), "item");
+
+const Flow = struct {
+    queue: *Queue,
+    home: std.meta.Elem(@FieldType(DB, "crates")),
+    output: T,
+    overflow: bool,
+
+    fn run(f: Flow, h: *const rust.hir.Body, t: *const rust.typed.Typed, children: *std.ArrayList(Body)) !rust.flow.Result {
+        const s = f.queue;
+        return rust.flow.family(s.scratch, s.ts, s.q, &s.solve_cache, h, t, f.output, f.home.options.edition, f.overflow, children);
+    }
+    fn body(f: Flow, h: *const rust.hir.Body, t: *const rust.typed.Typed, children: *std.ArrayList(Body)) !Body {
+        const result = f.run(h, t, children) catch |err| return f.queue.refused(.flow, err);
+        if (result == .fault) {
+            f.queue.out.fault = @tagName(result.fault.code);
+            return f.queue.refused(.flow, error.FlowFault);
+        }
+        if (children.items.len != 0) try f.queue.closures.add(f.queue, t, children.items);
+        return result.body;
+    }
+};
 
 const Constants = struct {
     queue: *Queue,
@@ -85,17 +110,17 @@ pub const Queue = struct {
     closures: adapters.Family = .{},
     /// Null while the body is being checked. A constant inside it re-enters
     /// `graph` and may grow this map, so a finished body has its own address.
-    checked: std.AutoHashMapUnmanaged(Def, ?*const Checked) = .empty,
+    checked: IdMap(Def, ?*const Checked) = .empty,
     pool: rust.code.constants.Pool,
     solve_cache: rust.types.solve.Cache = .{},
     records: rust.code.records_api.Table = .empty,
     layout: rust.layout.Cache(*DB.Worker),
 
     program: ?*Program = null,
-    evaluating: std.AutoHashMapUnmanaged(Item, void) = .empty,
+    evaluating: IdMap(Item, void) = .empty,
     /// Set when only types ask this queue. Nothing in scratch then outlives the outermost constant.
     arena: ?*std.heap.ArenaAllocator = null,
-    answers: std.AutoHashMapUnmanaged(Item, Answer) = .empty,
+    answers: IdMap(Item, Answer) = .empty,
 
     /// The worker's one evaluator: code generation's queue, or one that the first constant in a type creates.
     pub fn evaluator(q: *DB.Worker) !*Queue {
@@ -313,6 +338,18 @@ pub const Queue = struct {
         return err;
     }
 
+    /// rustc calls a function that stands for `F: FnOnce` through a shim, which reports where the library
+    /// declares `call_once`. A function held in a local without generics reports the call.
+    fn untracked(self: *Queue, generic: *const Checked, typed: *const rust.typed.Typed) !void {
+        if (self.program != null) return;
+        for (generic.h.exprs) |e| if (e == .call) {
+            const callee = @backingInt(e.call.callee);
+            const item = typed.expr_ty[callee];
+            if (self.ts.tag(generic.t.expr_ty[callee]) == .fn_def or self.ts.tag(item) != .fn_def) continue;
+            if (try adapters.tracked(self.q, self.ts.get(try self.dispatch.resolve(self, item)).fn_def.def)) return error.GapGenericCallerLocation;
+        };
+    }
+
     pub fn graph(self: *Queue, d: Def, args: T) anyerror!Body {
         if (self.closures.items.count() != 0) {
             const key = try self.ts.make(.{ .fn_def = .{ .def = d, .args = args } });
@@ -337,6 +374,7 @@ pub const Queue = struct {
                     try rust.types.show.write(&text.writer, self.ts, q, f.a);
                 }
                 self.out.fault = text.written();
+                if (f.member) self.out.member = home.symbols.get(f.name);
                 return self.refused(.bodies, error.BodyFault);
             }
             const done = try self.scratch.create(Checked);
@@ -345,16 +383,6 @@ pub const Queue = struct {
             break :checked done;
         };
         // Flow needs concrete ownership facts before it can elaborate drops.
-        var typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
-        typed.args = args;
-        // rustc calls a function that stands for `F: FnOnce` through a shim, which reports where the library
-        // declares `call_once`. A function held in a local without generics reports the call.
-        if (args != T.no_args and self.program == null) for (checked.h.exprs) |e| if (e == .call) {
-            const callee = @backingInt(e.call.callee);
-            const item = typed.expr_ty[callee];
-            if (self.ts.tag(checked.t.expr_ty[callee]) == .fn_def or self.ts.tag(item) != .fn_def) continue;
-            if (try adapters.tracked(q, self.ts.get(try self.dispatch.resolve(self, item)).fn_def.def)) return error.GapGenericCallerLocation;
-        };
         const output = switch (q.kind(d)) {
             .fn_, .assoc_fn => blk: {
                 const sig = try q.signature(d);
@@ -364,14 +392,35 @@ pub const Queue = struct {
             .const_, .assoc_const, .anon_const, .static => try q.typeOf(d),
             else => return error.GapGraphOwner,
         };
+        const flow: Flow = .{ .queue = self, .home = home, .output = try self.concrete(output, args), .overflow = self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) };
         var children: std.ArrayList(Body) = .empty;
-        const result = rust.flow.family(self.scratch, self.ts, q, &self.solve_cache, &checked.h, &typed, try self.concrete(output, args), home.options.edition, self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn), &children) catch |err| return self.refused(.flow, err);
-        if (result == .fault) {
-            self.out.fault = @tagName(result.fault.code);
-            return self.refused(.flow, error.FlowFault);
+        if (checked.h.unrolled == 0) {
+            var typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
+            typed.args = args;
+            if (args != T.no_args) try self.untracked(checked, &typed);
+            return flow.body(&checked.h, &typed, &children);
         }
-        if (children.items.len != 0) try self.closures.add(self, &typed, children.items);
-        return result.body;
+        const base = (try q.generics(d)).count();
+        const instance = try unrolling.arguments(self.scratch, self.ts, args, base, checked.h.unrolled);
+        var typed = try self.visit(checked.t, instance, 0, null);
+        typed.args = instance;
+        if (args != T.no_args) try self.untracked(checked, &typed);
+        const all = try unrolling.unroll(self, self.scratch, &checked.h, &typed, base, std.math.maxInt(u32));
+        return flow.body(&all.h, &all.t, &children) catch |err| {
+            if (err != error.FlowFault) return err;
+            // A fault stays when copies are added, so its first copy is a binary search.
+            const fault = self.out.fault.?;
+            var low: u32 = 0;
+            var high = all.copies;
+            while (low < high) {
+                const most = low + (high - low) / 2;
+                const some = try unrolling.unroll(self, self.scratch, &checked.h, &typed, base, most);
+                const same = if (flow.run(&some.h, &some.t, &children)) |r| r == .fault and std.mem.eql(u8, @tagName(r.fault.code), fault) else |_| false;
+                if (same) high = most else low = most + 1;
+            }
+            self.out.member = home.symbols.get((try unrolling.unroll(self, self.scratch, &checked.h, &typed, base, low)).last);
+            return err;
+        };
     }
 
     // Instantiation never writes into the columns returned by flow.
@@ -820,7 +869,7 @@ pub fn singleEdition(a: A, src: S, workers: ?*work.WorkPool, out: *Product, edit
 pub fn onTop(a: A, s: *Session, src: S, workers: ?*work.WorkPool, out: *Product, edition: rust.ids.Edition, deps: []const rust.names.Dependency) !void {
     source = src;
     defer source = null;
-    const c = try s.add(.{ .id = @fromBackingInt(@as(u32, @intCast(s.crates.items.len))), .symbols = s.symbols, .libraries = s.libraries, .edition = edition, .deps = deps, .name = "entry", .file = "entry.rs", .read = read, .cfg = .{ .flags = if (out.test_mode) &.{"test"} else &.{} } });
+    const c = try s.add(.{ .id = @fromBackingInt(@as(u32, @intCast(s.crates.items.len))), .symbols = s.symbols, .libraries = try s.preludes(deps), .edition = edition, .deps = deps, .name = "entry", .file = "entry.rs", .read = read, .cfg = .{ .flags = if (out.test_mode) &.{"test"} else &.{} } });
     for (s.crates.items) |dep| if (s.base == null or @backingInt(dep.options.id) >= s.base.?.crates.len) try complete(dep, out);
     var db = try s.queries(1);
     return fromDatabase(a, &db, c, workers, out, null);
@@ -829,5 +878,6 @@ pub fn onTop(a: A, s: *Session, src: S, workers: ?*work.WorkPool, out: *Product,
 test {
     _ = native;
     _ = @import("../ext/effects/mod.zig");
+    _ = @import("../ext/comptime/test.zig");
     _ = @import("../ext/safe/mod.zig");
 }

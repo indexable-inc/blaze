@@ -1,5 +1,6 @@
 const enums = @import("enums.zig");
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const layout = @import("../layout/mod.zig");
@@ -19,7 +20,7 @@ fn wordField(ts: ty.Types, t: ty.Ty) bool {
     return values.registerField(ts, t, 8) and registerWidth(ts, t) == 8;
 }
 
-pub const Table = std.AutoHashMapUnmanaged(ty.Ty, Record);
+pub const Table = IdMap(ty.Ty, Record);
 pub const Record = struct {
     fields: []const ty.Ty,
     info: layout.Layout,
@@ -30,9 +31,10 @@ pub const Record = struct {
     /// Why this type has no record. Only a use of the layout reports it.
     fault: ?anyerror = null,
 
+    /// Its fields, if any, hold no bytes either.
     pub fn emptyRecord(rec: Record) bool {
         if (rec.enumeration) |e| return e.info.size == 0 and e.payload == null and !e.memory;
-        return rec.fields.len == 0 and rec.info.size == 0 and rec.info.metadata == .none;
+        return rec.info.size == 0 and rec.info.metadata == .none;
     }
     /// One or two scalar fields that fill registers without a memory copy.
     pub fn scalars(rec: Record, ts: ty.Types) bool {
@@ -134,9 +136,9 @@ fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, t: ty.Ty) !void
         inline .ref, .ptr => |p| {
             const tag = ts.tag(p.ty);
             if ((tag != .adt and tag != .tuple) or table.contains(t)) return;
-            // A closure's environment has a record and no item to ask about its tail.
-            const sized = if (table.get(p.ty)) |known| known.fault == null and known.info.metadata == .none else false;
-            const metadata = if (sized) .none else cache.metadata(p.ty);
+            // A closure's captures are a record that no item declares, so only the table knows it.
+            const known = if (table.get(p.ty)) |pointee| if (pointee.fault == null) pointee.info.metadata else null else null;
+            const metadata = if (known) |m| m else cache.metadata(p.ty);
             const rec: Record = if (metadata) |m| .{ .fields = &.{}, .info = .{ .metadata = m }, .c = false } else |err| try failed(err);
             return table.put(gpa, t, rec);
         },

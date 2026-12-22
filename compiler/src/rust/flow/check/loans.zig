@@ -7,6 +7,7 @@
 //! The sets are too large where a local is reused, so a conflict here is no
 //! fault. `borrow.zig` then decides with exact origins, or names the gap.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const ty = @import("../../types/ty.zig");
 const Shapes = @import("shapes.zig").Shapes;
@@ -59,7 +60,7 @@ fn Analysis(comptime Q: type) type {
         c: constrain.Constraints(Q),
         blocks: []Block,
         steps: std.ArrayList(Step) = .empty,
-        paths: std.AutoHashMapUnmanaged(Key, u32) = .empty,
+        paths: IdMap(Key, u32) = .empty,
         loans: std.ArrayList(Loan) = .empty,
         /// Set inclusions by source.
         heads: []u32 = &.{},
@@ -175,7 +176,7 @@ fn Analysis(comptime Q: type) type {
                 t = try s.shapes.step(t, x);
             }
             const id: u32 = @intCast(s.loans.items.len);
-            try s.loans.append(s.a, .{ .root = @backingInt(p.local), .path = to, .through = through, .kind = kind, .dest = dest.local, .region = s.c.borrows[at] });
+            try s.loans.append(s.a, .{ .root = @backingInt(p.local), .path = to, .through = through, .kind = kind, .dest = dest.local, .region = s.c.borrows[at] orelse return error.GapBorrowType });
             try s.events.append(s.a, .{ .local = p.local, .path = id, .access = .issue });
         }
 
@@ -368,7 +369,7 @@ fn Analysis(comptime Q: type) type {
             if (n > 2048) return error.GapUniversalRegionCount;
             s.promised = try s.a.alloc(u64, (n + 1) * s.span);
             @memset(s.promised, 0);
-            var index: std.AutoHashMapUnmanaged(Node, usize) = .empty;
+            var index: IdMap(Node, usize) = .empty;
             try index.put(s.a, constrain.static, n);
             for (s.c.rigid.items, 0..) |r, i| {
                 if (r.node != constrain.unknown) try index.put(s.a, r.node, i);
@@ -394,7 +395,7 @@ fn Analysis(comptime Q: type) type {
             if (s.fault != null or s.c.vague) return;
             const by = try s.a.alloc(u32, s.c.nodes);
             @memset(by, none);
-            var ends: std.AutoHashMapUnmanaged(Node, void) = .empty;
+            var ends: IdMap(Node, void) = .empty;
             if (to) |n| try ends.put(s.a, n, {}) else {
                 try ends.put(s.a, constrain.static, {});
                 for (s.c.rigid.items) |r| if (r.placeholder) return else try ends.put(s.a, r.node, {});

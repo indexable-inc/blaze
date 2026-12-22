@@ -1,5 +1,6 @@
 //! One immutable item database and interner per cache. Storage lives in the caller's arena.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const Def = @import("../ids.zig").Def;
 const items_api = @import("../items/query.zig");
@@ -37,9 +38,9 @@ pub fn Cache(comptime Q: type) type {
         arena: std.mem.Allocator,
         types: ty.Types,
         items: Q,
-        answers: std.AutoHashMapUnmanaged(ty.Ty, ?Layout) = .empty,
-        tails: std.AutoHashMapUnmanaged(ty.Ty, ?Metadata) = .empty,
-        substitutions: std.AutoHashMapUnmanaged(Sub, ty.Term) = .empty,
+        answers: IdMap(ty.Ty, ?Layout) = .empty,
+        tails: IdMap(ty.Ty, ?Metadata) = .empty,
+        substitutions: IdMap(Sub, ty.Term) = .empty,
         depth: u32 = 0,
         /// Evaluates the constants, aliases and witnesses left in a field's type.
         normalizer: ?Normalizer = null,
@@ -158,24 +159,37 @@ pub fn Cache(comptime Q: type) type {
 
         fn variantsOf(self: *Self, def: *const Adt, args: ty.List) anyerror![]const layout.variants_api.Variant {
             const variants = try self.arena.alloc(layout.variants_api.Variant, def.variants.len);
+            for (def.variants, try self.discriminants(def), variants) |variant, value, *out| {
+                out.* = .{ .fields = try self.fieldLayouts(variant.fields, args), .discriminant = value };
+            }
+            return variants;
+        }
+
+        /// The declared value of each variant.
+        pub fn discriminants(self: *Self, def: *const Adt) anyerror![]const i128 {
+            const values = try self.arena.alloc(i128, def.variants.len);
             var next: i128 = 0;
-            for (def.variants, variants) |variant, *out| {
+            for (def.variants, values) |variant, *out| {
                 if (variant.discriminant == .explicit) {
                     const term = try self.types.make(.{ .ct_unevaluated = .{ .def = variant.discriminant.explicit, .args = .no_args } });
                     const value = try self.normal(term);
                     if (self.types.tag(value) != .ct_int) return error.GapExplicitDiscriminant;
                     next = try signedInteger(self.types.get(value).ct_int);
                 }
-                out.* = .{ .fields = try self.fieldLayouts(variant.fields, args), .discriminant = next };
+                out.* = next;
                 next = try std.math.add(i128, next, 1);
             }
-            return variants;
+            return values;
         }
 
         fn pattern(self: *Self, t: ty.Ty) anyerror!Layout {
             const p = self.types.get(t).pattern;
             var out = try self.get(p.ty);
-            if (p.kind == .non_null) return layout.pointer(true, try self.metadata(self.types.get(p.ty).ptr.ty));
+            if (p.kind == .non_null) {
+                const base = self.types.get(p.ty);
+                if (base != .ptr) return error.InvalidPatternBase;
+                return layout.pointer(true, try self.metadata(base.ptr.ty));
+            }
             if (self.types.tag(p.ty) != .prim or out.size == 0) return error.InvalidPatternBase;
             const range = if (p.kind == .alternatives) try self.widest(p.alternatives, out) else try self.interval(t, out);
             out.niche = .{ .width = @intCast(out.size), .start = range.start, .end = range.end };

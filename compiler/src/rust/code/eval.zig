@@ -4,6 +4,7 @@ const slices = @import("slices.zig");
 const enums = @import("enums.zig");
 const virtual = @import("virtual.zig");
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const graph = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
 const layout = @import("../layout/mod.zig");
@@ -27,7 +28,7 @@ pub const Value = struct { bits: u128, t: ty.Ty };
 
 const Shape = struct { size: u64, alignment: u32, elements: u64 = 0, offsets: [2]i64 = .{ 0, 0 } };
 
-pub const Bodies = std.AutoHashMapUnmanaged(ty.Ty, *const graph.Body);
+pub const Bodies = IdMap(ty.Ty, *const graph.Body);
 /// Makes the body of a call when the call runs, so that a branch not taken needs none.
 pub const Source = struct {
     context: *anyopaque,
@@ -557,8 +558,10 @@ pub const Frame = struct {
                 .switch_int => |s| blk: {
                     const v = try self.operand(s.value);
                     const int = try Int.of(self.ts, s.ty);
+                    const names: ?enums.Enum = if (s.names == .variants) try enums.get(self.table, (try self.place(try enums.subject(self.body, block, s.value))).t) else null;
                     for (try range(graph.Target, self.body.targets, s.targets)) |target| {
-                        if (v.bits == (target.value & int.mask())) break :blk target.block;
+                        const value = if (names) |e| try e.value(target.value) else target.value;
+                        if (v.bits == (value & int.mask())) break :blk target.block;
                     }
                     break :blk s.otherwise orelse return error.UnreachableExecuted;
                 },

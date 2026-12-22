@@ -15,7 +15,7 @@ pub const Rule = union(enum) {
     unchecked: g.BinaryOp,
     checked: g.BinaryOp,
     /// A compile-time number about the type argument.
-    fact: enum { size, alignment, drops },
+    fact: enum { size, alignment, drops, variant, variant_value },
     /// The same about the value a pointer names.
     value_fact: enum { size, alignment },
     check: @FieldType(g.Rvalue, "runtime_check"),
@@ -74,6 +74,8 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "size_of_val", Rule{ .value_fact = .size } },
     .{ "align_of_val", Rule{ .value_fact = .alignment } },
     .{ "needs_drop", Rule{ .fact = .drops } },
+    .{ "blaze_variant_index", Rule{ .fact = .variant } },
+    .{ "blaze_variant_discriminant", Rule{ .fact = .variant_value } },
     .{ "ub_checks", Rule{ .check = .ub } },
     .{ "contract_checks", Rule{ .check = .contracts } },
     .{ "overflow_checks", Rule{ .check = .overflow } },
@@ -343,6 +345,13 @@ pub const Rewrite = struct {
             defer table.deinit();
             var solver = rust.types.solve.Solver(@TypeOf(queue.q)).init(queue.q, &table, &queue.solve_cache, T.no_args);
             return number(r.ts, dest, @intFromBool(try @import("../flow/drops/glue.zig").needsDrop(&solver, t)));
+        }
+        if (kind == .variant or kind == .variant_value) {
+            const v = try @import("../ext/comptime/members.zig").variant(r.ts, queue.q, t, .blaze_variant_representing_type) orelse return error.InvalidIntrinsic;
+            if (kind == .variant_value) for ((try queue.q.adt(r.ts.get(v.base).adt.def)).variants) |x| {
+                if (x.discriminant == .explicit) return error.GapExplicitDiscriminant;
+            };
+            return number(r.ts, dest, v.index);
         }
         const l = try queue.layout.get(try queue.closures.physical(r.ts, t));
         if (l.metadata != .none) return error.UnsizedLayoutQuery;

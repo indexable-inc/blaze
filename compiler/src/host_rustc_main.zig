@@ -31,18 +31,19 @@ pub fn main(init: std.process.Init) !void {
     // Without the output directory nothing can carry the reason, and an exit
     // status would be a wrong answer. Wait for the supervisor's time limit.
     const out = env.get("OUT_DIR") orelse while (true) try std.Io.sleep(files, .fromSeconds(60), .awake);
-    const result = answer(a, args[1..], out, env) catch |err| {
-        const line = try std.fmt.allocPrint(a, "{s}: {f}", .{ @errorName(err), std.json.fmt(args[1..], .{}) });
-        var dir = try std.Io.Dir.cwd().openDir(files, out, .{});
-        defer dir.close(files);
-        try dir.writeFile(files, .{ .sub_path = host.probe_gap, .data = line[0..@min(line.len, 4096)] });
-        std.process.exit(101);
-    };
+    const result = answer(a, args[1..], out, env) catch |err| probe.Result{ .gap = @errorName(err) };
     switch (result) {
         .stdout => |text| try std.Io.File.stdout().writeStreamingAll(files, text),
         .rejected => |code| {
             std.debug.print("error: {s}\n", .{code});
             std.process.exit(1);
+        },
+        .gap => |reason| {
+            const line = try std.fmt.allocPrint(a, "{s}: {f}", .{ reason, std.json.fmt(args[1..], .{}) });
+            var dir = try std.Io.Dir.cwd().openDir(files, out, .{});
+            defer dir.close(files);
+            try dir.writeFile(files, .{ .sub_path = host.probe_gap, .data = line[0..@min(line.len, 4096)] });
+            std.process.exit(101);
         },
     }
 }

@@ -1,5 +1,6 @@
 //! Lexical names are temporary. Only the places that introduce and use them survive.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const d = @import("defs.zig");
@@ -45,7 +46,7 @@ const Walk = struct {
     owner: ids.Def,
     enclosing: ?ids.Def = null,
     at: Place,
-    heads: std.AutoHashMapUnmanaged(Key, usize) = .empty,
+    heads: IdMap(Key, usize) = .empty,
     stack: std.ArrayList(Entry) = .empty,
     regions: std.ArrayList(Region) = .empty,
     pending: std.ArrayList(Pending) = .empty,
@@ -356,6 +357,13 @@ const Walk = struct {
         const outer = w.enclosing;
         defer w.enclosing = outer;
         switch (node) {
+            // A block with items has its own traits in scope. Elsewhere the
+            // body's owner says which ones are.
+            .expr_method, .expr_path => {
+                const row = w.c.row(w.owner);
+                if (row.kind == .module and row.name == .empty and w.c.owners.get(w.at) == null)
+                    try w.c.owners.put(w.c.a, w.at, t.rows.len, w.owner);
+            },
             .expr_closure => w.enclosing = try w.nested(n, .closure),
             .ty_impl => w.enclosing = try w.nested(n, if (w.phase == .input) .param_impl else .opaque_type),
             .block => |x| if (x.kind == .const_ and (outer == null or !std.meta.eql(w.c.row(outer.?).place, w.at))) {
@@ -561,6 +569,10 @@ const Walk = struct {
             .expr_index => |p| {
                 try w.visit(p.value);
                 try w.visit(p.index);
+            },
+            .expr_member => |p| {
+                try w.visit(p.value);
+                try w.visit(p.member);
             },
             .expr_if => |p| {
                 try w.condition(p.cond);

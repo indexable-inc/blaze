@@ -6,6 +6,7 @@
 //! a tree of the paths its body names; `rest` covers what no path names.
 //! Slots are numbered in preorder, so a subtree is a range.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const rust = @import("../../mod.zig");
 const holding = @import("holding.zig");
 const teardown = @import("teardown.zig");
@@ -26,9 +27,15 @@ pub const Facts = struct {
     failure: ?u32 = null,
     residual: ?Def = null,
     teardown: teardown.Ways = .empty,
+    /// Types with an impl of the teardown.
+    ends: IdMap(Ty, void) = .empty,
 
     pub fn marked(f: Facts, t: Ty) bool {
         return if (f.types) |h| h.marked(t) else false;
+    }
+    /// Ends as a whole, never field by field.
+    pub fn unit(f: Facts, t: Ty) bool {
+        return f.marked(t) or f.ends.contains(t);
     }
     pub fn holds(f: Facts, t: Ty) bool {
         return if (f.types) |h| h.find(t) != null else false;
@@ -51,7 +58,7 @@ pub const Facts = struct {
         };
         var out: Facts = .{ .types = h, .residual = q.lang(.from_residual) };
         if ((try @import("row.zig").attributes(q, owner)).contains(.consumes)) out.consumer = owner;
-        out.teardown = try teardown.collect(solver, behavior, h, locals);
+        out.teardown = try teardown.collect(solver, behavior, h, locals, &out.ends);
         // The impl of the teardown is what ends its receiver.
         if (q.lang(.drop_with)) |tr| if (q.parent(owner)) |p| if (q.kind(p) == .impl) if ((try q.impl(p)).trait) |t| if (t.def == tr) {
             out.consumer = owner;
@@ -67,7 +74,7 @@ pub const Facts = struct {
 };
 
 const Step = struct { variant: bool, index: u32 };
-const Children = std.AutoHashMapUnmanaged(struct { parent: u32, step: Step }, u32);
+const Children = IdMap(struct { parent: u32, step: Step }, u32);
 const Node = struct {
     type: u32,
     step: Step = .{ .variant = false, .index = 0 },

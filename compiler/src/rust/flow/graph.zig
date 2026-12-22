@@ -92,6 +92,7 @@ pub const Rvalue = union(enum) {
     /// Overflow is undefined.
     unchecked: struct { op: BinaryOp, lhs: Operand, rhs: Operand },
     unary: struct { op: enum { not, neg, ptr_metadata }, value: Operand },
+    /// The value the program declares for the active variant, not its index.
     discriminant: Place,
     /// Operands are in `Body.operands`.
     aggregate: struct { kind: Aggregate, fields: Range },
@@ -126,7 +127,9 @@ pub const Teardown = union(enum) {
 pub const Terminator = union(enum) {
     goto: Block,
     /// Targets are in `Body.targets`; `otherwise` takes every other value.
-    switch_int: struct { value: Operand, ty: ty.Ty, targets: Range, otherwise: ?Block },
+    /// `variants` targets are variant indices: flow does not evaluate declared values. `value`
+    /// is then a discriminant read in this block, and lowering compares with the declared values.
+    switch_int: struct { value: Operand, ty: ty.Ty, targets: Range, otherwise: ?Block, names: enum { values, variants } = .values },
     return_,
     unwind_resume,
     unwind_terminate,
