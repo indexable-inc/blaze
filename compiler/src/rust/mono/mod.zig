@@ -415,10 +415,7 @@ pub const Queue = struct {
             if (stmt != .assign) continue;
             const r = stmt.assign.value;
             if (r == .cast and r.cast.kind == .reify_fn and self.program == null) {
-                const item = switch (r.cast.value) {
-                    .constant => |k| k.ty,
-                    .copy, .move => |p| if (p.path.len == 0) g.locals[@backingInt(p.local)].ty else return error.GapFunctionItem,
-                };
+                const item = try rust.graph.operandType(self.ts, g.locals, g.projections, r.cast.value);
                 try self.addressed(item, depth + 1);
             }
             if (r != .cast or r.cast.kind != .unsize) continue;

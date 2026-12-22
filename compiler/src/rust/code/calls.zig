@@ -246,10 +246,10 @@ pub fn checkItem(op: g.Operand) !void {
 
 /// Whether this block passes on or reads the location of its own terminator, so `Pool.locate` must know it.
 /// A body that is `Instance.location` itself passes on the one it was given.
-pub fn needsLocation(ts: ty.Types, body: *const g.Body, opts: Options, block: g.Block) bool {
+pub fn needsLocation(ts: ty.Types, body: *const g.Body, opts: Options, block: g.Block) !bool {
     if (opts.location) return false;
     const item = switch (body.blocks[@backingInt(block)].terminator) {
-        .call => |call| if (call.callee == .constant) call.callee.constant.ty else return false,
+        .call => |call| try g.operandType(ts, body.locals, body.projections, call.callee),
         .assert => (opts.assertions orelse return false).get(block) orelse return false,
         else => return false,
     };

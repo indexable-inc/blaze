@@ -60,6 +60,28 @@ pub const all = [_]Program{
     \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
     \\}
     },
+    .{ .name = "caller_dyn", .body =
+    \\use core::panic::Location;
+    \\fn hash(l: &Location<'static>) -> u32 { l.line().wrapping_mul(31) ^ l.column() }
+    \\trait Declared { #[track_caller] fn at(&self) -> u32; #[track_caller] fn default(&self) -> u32 { hash(Location::caller()) } }
+    \\impl Declared for u8 { fn at(&self) -> u32 { hash(Location::caller()) } }
+    \\trait Plain { fn at(&self) -> u32; }
+    \\impl Plain for u16 {
+    \\    #[track_caller]
+    \\    fn at(&self) -> u32 { hash(Location::caller()) }
+    \\}
+    \\#[track_caller] fn item(x: u32) -> u32 { x ^ hash(Location::caller()) }
+    \\fn apply<F: FnOnce(u32) -> u32>(f: F) -> u32 { f(9) }
+    \\fn run() -> i32 {
+    \\    let (a, b): (&dyn Declared, &dyn Plain) = (&5u8, &5u16);
+    \\    let mut h = a.at();
+    \\    h = h.wrapping_mul(7) ^ a.default();
+    \\    h = h.wrapping_mul(7) ^ b.at();
+    \\    h = h.wrapping_mul(7) ^ 5u8.at() ^ 5u16.at().rotate_left(9);
+    \\    h = h.wrapping_mul(7) ^ apply(item);
+    \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
+    \\}
+    },
     .{ .name = "bits", .body =
     \\macro_rules! mix { ($h:ident: $($t:ty),*) => { $({
     \\    let mut x = 1 as $t;
