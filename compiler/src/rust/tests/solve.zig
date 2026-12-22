@@ -857,6 +857,19 @@ test "rust.body coerce arms, operands and tuple parts to the type that is wanted
         .{ "fn f(x:bool){p(if x {a} else {b})}", null },
         .{ "fn f(x:bool,i:&mut u8){(match x {true=>a,false=>b})(i)}", null },
         .{ "fn f(x:bool){let g=if x {a} else {c};}", .mismatched_types },
+        // Values that nothing gives a type agree on lifetimes too: each of these serves as the other, yet they are two types.
+        .{ "fn f(x:bool,p:for<'a,'b>fn(&'a u8,&'b u8),q:for<'a>fn(&'a u8,&'a u8)){let g=if x {p} else {q};}", .mismatched_types },
+        .{ "fn f(x:bool,p:for<'a,'b>fn(&'a u8,&'b u8),q:for<'a>fn(&'a u8,&'a u8)){let g=match x{true=>q,false=>p};}", .mismatched_types },
+        .{ "fn f(x:bool,p:for<'a,'b>fn(&'a u8,&'b u8)){fn j<'a>(_:&'a u8,_:&'a u8){} let g=[p,j];}", .mismatched_types },
+        .{ "fn f(x:bool,p:for<'a,'b>fn(&'a u8,&'b u8),q:for<'c,'d>fn(&'d u8,&'c u8)){let g=if x {p} else {q};}", null },
+        .{ "fn f(x:bool,p:for<'a,'b>fn(&'a u8,&'b u8),q:for<'a>fn(&'a u8,&'a u8)){let g:for<'a>fn(&'a u8,&'a u8)=if x {p} else {q};}", null },
+        .{ "fn f(){fn i(_:&u8,_:&u8){} fn j<'a>(_:&'a u8,_:&'a u8){} let g=[i,j];}", null },
+        // What lies before or beside another value has a known size, though no value ever comes.
+        .{ "fn f(){let [ref x]; let _:&str=x;}", .unsatisfied_bound },
+        .{ "fn f(){let (ref x,ref y); let _:&str=x; let _:&u8=y;}", .unsatisfied_bound },
+        .{ "fn f(){let ((ref x,ref y),ref z); let _:&u8=x; let _:&str=y; let _:&u8=z;}", .unsatisfied_bound },
+        .{ "fn f(){let (ref x,ref y); let _:&u8=x; let _:&str=y;}", null },
+        .{ "fn f(){let ref x; let _:&str=x;}", null },
         // Behind any number of references.
         .{ "fn f(x:&V){w(&x)}", null },
         .{ "fn f(x:&V){w(&&&x)}", null },

@@ -160,6 +160,8 @@ pub fn Context(comptime Q: type) type {
         diverging: std.ArrayList(T) = .empty,
         /// Casts such as `f as _`, whose kind waits for a type that a later use gives.
         late_casts: std.ArrayList(struct { cast: E, value: E, source: T, target: T }) = .empty,
+        /// The `let PAT;` that says neither type nor value.
+        bare_lets: std.ArrayList(struct { pat: h.Pat, ty: T }) = .empty,
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
         failure: ?t.Fault = null,
         output: T = .err,
@@ -472,7 +474,7 @@ pub fn Context(comptime Q: type) type {
         }
         /// A binding holds its value, so its type has a known size.
         fn sizes(c: *C) !void {
-            const sized = c.q.lang(.sized) orelse return;
+            if (c.q.lang(.sized) == null) return;
             var proven: std.AutoHashMapUnmanaged(T, void) = .empty;
             const mark = c.table.owed.items.len;
             defer calls.place(c, mark, c.b.value);
@@ -485,17 +487,43 @@ pub fn Context(comptime Q: type) type {
                     .ref, .ptr, .array, .fn_ptr, .fn_def, .closure, .arbitrary_int => continue,
                     else => {},
                 }
-                if ((try proven.getOrPut(c.a, v)).found_existing) continue;
-                const goal = try s.traitGoal(sized, try c.ts.list(&.{.of(.ty, v)}));
-                const result = try s.prove(goal);
-                switch (result.status) {
-                    .yes => {},
-                    .no => return c.report(local.origin, .unsatisfied_bound, goal, result.failed orelse .err),
-                    .ambiguous => return error.GapBindingSize,
-                    .overflow => return error.ObligationOverflow,
-                }
+                try c.holds(&s, &proven, local.origin, v);
+            }
+            // Nothing written and no value says that this type exists.
+            for (c.bare_lets.items) |l| {
+                var w: Held = .{ .c = c, .s = &s, .proven = &proven, .at = c.b.pat_origins[@backingInt(l.pat)] };
+                _ = try w.visit(try c.table.resolve(l.ty));
             }
         }
+        fn holds(c: *C, s: anytype, proven: *std.AutoHashMapUnmanaged(T, void), at: h.Origin, v: T) !void {
+            if ((try proven.getOrPut(c.a, v)).found_existing) return;
+            const goal = try s.traitGoal(c.q.lang(.sized).?, try c.ts.list(&.{.of(.ty, v)}));
+            const result = try s.prove(goal);
+            switch (result.status) {
+                .yes => {},
+                .no => return c.report(at, .unsatisfied_bound, goal, result.failed orelse .err),
+                .ambiguous => return error.GapBindingSize,
+                .overflow => return error.ObligationOverflow,
+            }
+        }
+        /// Each part that lies before or beside another has a known size.
+        const Held = struct {
+            c: *C,
+            s: *types.solve.Solver(Q),
+            proven: *std.AutoHashMapUnmanaged(T, void),
+            at: h.Origin,
+            pub fn visit(w: *Held, v: T) anyerror!T {
+                switch (w.c.ts.get(v)) {
+                    inline .array, .slice => |x| try w.c.holds(w.s, w.proven, w.at, x.elem),
+                    .tuple => |x| {
+                        const parts = w.c.ts.items(x.elems);
+                        if (parts.len != 0) for (parts[0 .. parts.len - 1]) |before| try w.c.holds(w.s, w.proven, w.at, before.term());
+                    },
+                    else => {},
+                }
+                return types.fold.mapChildren(w.c.ts, v, w);
+            }
+        };
         pub fn written(c: *C, id: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !T {
             return c.noted(id, try c.lowered(id, null), on);
         }
@@ -632,6 +660,7 @@ pub fn Context(comptime Q: type) type {
                             c.irrefutable = l.else_ == .none;
                             defer c.irrefutable = false;
                             if (l.init.unwrap()) |init| try scrutinee(c, l.pat, init, value) else try pattern(c, l.pat, value, .move);
+                            if (l.init == .none and hint == null) try c.bare_lets.append(c.a, .{ .pat = l.pat, .ty = value });
                             if (c.lambda.scope) |closure| if (l.init.unwrap()) |init| {
                                 try closure.patterns.put(c.a, init, try c.a.dupe(h.Pat, &.{l.pat}));
                             };
