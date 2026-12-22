@@ -185,6 +185,7 @@ pub const LangItem = enum {
     pointee_trait,
     drop,
     drop_glue,
+    drop_with,
     manually_drop,
     phantom_data,
     owned_box,

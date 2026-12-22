@@ -109,6 +109,7 @@ const Analysis = struct {
     origin: Origin,
     fault: ?Fault = null,
     reporting: bool = false,
+    unwinding: bool = false,
 
     fn input(self: *Analysis, block: g.Block) []Word {
         const n = self.state.len;
@@ -118,7 +119,7 @@ const Analysis = struct {
     fn edge(self: *Analysis, target: g.Block) void {
         self.flow(target, self.state.len);
     }
-    /// A canceled or unwinding path ends no obligation, so it carries none.
+    /// A canceled path ends no obligation, so it carries none.
     fn abandon(self: *Analysis, target: g.Block) void {
         self.flow(target, self.state.len - self.plan.width());
     }
@@ -139,7 +140,7 @@ const Analysis = struct {
 
     fn unwind(self: *Analysis, action: g.Unwind) void {
         switch (action) {
-            .cleanup => |target| self.abandon(target),
+            .cleanup => |target| self.edge(target),
             .resume_, .unreachable_, .terminate => {},
         }
     }
@@ -231,7 +232,7 @@ const Analysis = struct {
     }
 
     fn owe(self: *Analysis, code: ?@FieldType(Fault, "code")) void {
-        if (self.fault == null) if (code) |c| {
+        if (self.fault == null and !self.unwinding) if (code) |c| {
             self.fault = .{ .origin = self.origin, .code = c };
         };
     }
@@ -341,6 +342,8 @@ const Analysis = struct {
             }
         }
         const block = &self.body.blocks[@backingInt(id)];
+        // A panic may leave obligations open; only a teardown looks at them there.
+        self.unwinding = block.cleanup;
         const r = block.statements;
         for (self.body.statements[r.start..][0..r.len], self.body.statement_origins[r.start..][0..r.len]) |stmt, origin| {
             self.origin = origin;
@@ -393,7 +396,15 @@ const Analysis = struct {
             },
             .drop => |v| {
                 // Before elaboration a drop of an uninitialized place is conditional.
-                self.owe(self.plan.discard(self.state, v.place));
+                const owed = self.plan.discard(self.state, v.place);
+                if (v.with) |with| if (owed != null) switch (with) {
+                    .ambiguous => self.owe(.linear_context),
+                    .call => |c| {
+                        self.plan.reached[@backingInt(id)] = true;
+                        if (self.partial(v.place.local) and self.fault == null) self.fault = .{ .origin = self.origin, .code = .moved };
+                        self.read(c.context);
+                    },
+                } else {} else self.owe(owed);
                 try self.consume(v.place);
                 self.unwind(v.unwind);
                 self.edge(v.target);

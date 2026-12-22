@@ -18,6 +18,7 @@ const nominal = @import("facts.zig");
 const Facts = nominal.Facts;
 const adjust = @import("adjust.zig");
 const closures = @import("closure.zig");
+const teardown = @import("../../ext/effects/teardown.zig");
 const Builder = struct {
     env: ?*const closures.Environment = null,
     context: ?g.Local = null,
@@ -25,6 +26,7 @@ const Builder = struct {
     promotions: adjust.Promotions = .{},
     annotations: adjust.Annotations = .{},
     cleanup: List(?g.Block) = .empty,
+    teardowns: std.AutoHashMapUnmanaged(g.Local, g.Teardown) = .empty,
     resume_block: ?g.Block = null,
 
     a: A,
@@ -101,8 +103,8 @@ const Builder = struct {
         try s.statements.append(s.a, stmt);
         try s.origins.append(s.a, o);
     }
-    fn drops(s: *Builder, l: g.Local) bool {
-        return s.facts.behavior.count() != 0 and s.facts.behavior.get(s.locals.items[@backingInt(l)].ty) == .drop;
+    pub fn drops(s: *Builder, l: g.Local) bool {
+        return s.teardowns.contains(l) or s.facts.behavior.count() != 0 and s.facts.behavior.get(s.locals.items[@backingInt(l)].ty) == .drop;
     }
     pub fn unwind(s: *Builder, n: usize) g.Unwind {
         if (n == 0 or s.cleanup.items.len == 0) return .resume_;
@@ -110,6 +112,7 @@ const Builder = struct {
     }
     fn activate(s: *Builder, l: g.Local, o: O) !void {
         if (s.facts.behavior.count() != 0) {
+            if (try teardown.find(s, l)) |with| try s.teardowns.put(s.a, l, with) else _ = s.teardowns.remove(l);
             const prior = s.unwind(s.active.items.len);
             var top: ?g.Block = if (prior == .cleanup) prior.cleanup else null;
             if (s.drops(l)) {
@@ -119,7 +122,7 @@ const Builder = struct {
                     s.resume_block = b;
                 }
                 const b = try s.block();
-                s.blocks.items[@backingInt(b)] = .{ .origin = o, .statements = .{}, .terminator = .{ .drop = .{ .place = .of(l), .target = top orelse s.resume_block.?, .unwind = .terminate } }, .cleanup = true };
+                s.blocks.items[@backingInt(b)] = .{ .origin = o, .statements = .{}, .terminator = .{ .drop = .{ .place = .of(l), .target = top orelse s.resume_block.?, .unwind = .terminate, .with = s.teardowns.get(l) } }, .cleanup = true };
                 top = b;
             }
             if (s.cleanup.items.len <= @backingInt(l)) try s.cleanup.resize(s.a, @as(usize, @backingInt(l)) + 1);
@@ -132,7 +135,7 @@ const Builder = struct {
     }
     fn destroyPlace(s: *Builder, p: P, remaining: usize, o: O) !void {
         const next = try s.block();
-        s.finish(.{ .drop = .{ .place = p, .target = next, .unwind = s.unwind(remaining) } }, o);
+        s.finish(.{ .drop = .{ .place = p, .target = next, .unwind = s.unwind(remaining), .with = if (p.path.len == 0) s.teardowns.get(p.local) else null } }, o);
         s.start(next);
     }
     pub fn live(s: *Builder, l: g.Local, o: O) !void {
@@ -591,7 +594,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     try @import("future.zig").capture(&s, o);
     for (1..h.params.len + 1 + offset) |i| {
         const l: g.Local = @fromBackingInt(@as(u32, @intCast(i)));
-        if (s.drops(l)) try s.activate(l, s.locals.items[i].origin);
+        if (s.drops(l) or try teardown.find(&s, l) != null) try s.activate(l, s.locals.items[i].origin);
     }
     for (h.params, 1 + offset..) |p, i| {
         const j = @backingInt(p);

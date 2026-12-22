@@ -8,6 +8,7 @@
 const std = @import("std");
 const rust = @import("../../mod.zig");
 const holding = @import("holding.zig");
+const teardown = @import("teardown.zig");
 const g = rust.graph;
 const Def = rust.ids.Def;
 const Ty = rust.ty.Ty;
@@ -24,6 +25,7 @@ pub const Facts = struct {
     /// The variant an error exit builds in the return place.
     failure: ?u32 = null,
     residual: ?Def = null,
+    teardown: teardown.Ways = .empty,
 
     pub fn marked(f: Facts, t: Ty) bool {
         return if (f.types) |h| h.marked(t) else false;
@@ -38,7 +40,7 @@ pub const Facts = struct {
             if (h.nodes.items[id].bits().linear) return error.GapLinearCapture;
         };
     }
-    pub fn collect(solver: anytype, behavior: anytype, resolutions: anytype, owner: Def, output: Ty) !Facts {
+    pub fn collect(solver: anytype, behavior: anytype, resolutions: anytype, owner: Def, output: Ty, locals: []const Ty) !Facts {
         const q = solver.q;
         if (!q.db.obligations) return .{};
         const h = &q.holding;
@@ -49,6 +51,11 @@ pub const Facts = struct {
         };
         var out: Facts = .{ .types = h, .residual = q.lang(.from_residual) };
         if ((try @import("row.zig").attributes(q, owner)).contains(.consumes)) out.consumer = owner;
+        out.teardown = try teardown.collect(solver, behavior, h, locals);
+        // The impl of the teardown is what ends its receiver.
+        if (q.lang(.drop_with)) |tr| if (q.parent(owner)) |p| if (q.kind(p) == .impl) if ((try q.impl(p)).trait) |t| if (t.def == tr) {
+            out.consumer = owner;
+        };
         if (solver.ts.tag(output) == .adt) {
             for ((try q.adt(solver.ts.get(output).adt.def)).variants, 0..) |v, i| {
                 const lang = q.langOf(v.def) orelse continue;
@@ -94,6 +101,8 @@ pub const Plan = struct {
     /// Whether each field of the aggregate being built is owed.
     fields: []bool = &.{},
     consumes: bool = false,
+    /// Blocks whose contextual drop can meet an owed value.
+    reached: []bool = &.{},
 
     pub fn width(p: *const Plan) usize {
         return (p.slots.len + 63) / 64;
@@ -465,9 +474,16 @@ pub fn plan(a: A, ts: rust.ty.Types, b: *const g.Body, build: Build) !Plan {
         }
         for (roots) |id| if (id != none) try s.number(id);
     }
+    const reached: []bool = for (b.blocks) |block| {
+        if (block.terminator == .drop and block.terminator.drop.with != null) {
+            const list = try a.alloc(bool, b.blocks.len);
+            @memset(list, false);
+            break list;
+        }
+    } else &.{};
     var most: u32 = 0;
     for (b.statements) |st| {
         if (st == .assign and st.assign.value == .aggregate) most = @max(most, st.assign.value.aggregate.fields.len);
     }
-    return .{ .children = s.children, .fields = try a.alloc(bool, most), .types = h, .facts = facts, .ts = ts, .body = b, .roots = roots, .nodes = s.nodes.items, .slots = s.slots.items, .consumes = facts.consumer != Def.none and facts.consumer == b.owner };
+    return .{ .reached = reached, .children = s.children, .fields = try a.alloc(bool, most), .types = h, .facts = facts, .ts = ts, .body = b, .roots = roots, .nodes = s.nodes.items, .slots = s.slots.items, .consumes = facts.consumer != Def.none and facts.consumer == b.owner };
 }

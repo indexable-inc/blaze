@@ -192,6 +192,10 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         } else if (path.global == .no and segments.len == 2 and eq(name, "blaze") and @import("../ext/effects/row.zig").mark(v.word(@backingInt(t.token(segments[1])))) != null) {
             const m = @import("../ext/effects/row.zig").mark(v.word(@backingInt(t.token(segments[1])))).?;
             if (m == .linear or m == .must_handle) c.obligations = true;
+            if (m == .drop_with) {
+                if (out.lang != null) return c.fault(at, .duplicate, "lang");
+                out.lang = try c.symbols.intern("drop_with");
+            }
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         } else if (isTool(name)) {
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });

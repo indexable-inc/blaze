@@ -22,6 +22,8 @@ pub const Fault = struct {
         linear_lost = 9003,
         linear_suspend = 9004,
         unhandled = 9005,
+        /// More than one binding could end the value.
+        linear_context = 9006,
     },
     origin: Origin,
 };

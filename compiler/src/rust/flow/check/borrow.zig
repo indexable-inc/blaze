@@ -369,6 +369,7 @@ const Analysis = struct {
             },
             .drop => |v| {
                 try s.place(v.place, .move);
+                if (v.with) |w| if (w == .call) try s.place(w.call.context, if (w.call.by == .mutable) .write else .read);
                 try s.edge(v.target);
                 try s.unwind(v.unwind);
             },

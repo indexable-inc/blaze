@@ -92,6 +92,54 @@ const instances = [_]Case{
     .{ null, "fn pass<T>(x: T)->T { let y = x; y }", "end(pass(open()))" },
 };
 
+/// Teardown by the one binding in scope that provides the context.
+const contexts =
+    \\#[blaze::drop_with] trait With<C> { #[blaze::consumes] fn end(self, cx: C); }
+    \\struct Heap(i32);
+    \\#[blaze::linear] struct Buf(i32);
+    \\impl With<&mut Heap> for Buf { fn end(self, h: &mut Heap) { let Buf(n) = self; h.0 = h.0 * 10 + n; } }
+    \\fn free(b: Buf, h: &mut Heap) { b.end(h) }
+    \\#[blaze::linear] struct Slot(i32);
+    \\impl With<&Heap> for Slot { fn end(self, _h: &Heap) { let Slot(_) = self; } }
+    \\
+;
+const teardowns = [_]Case{
+    .{ null, "", "let mut h = Heap(0); let _b = Buf(1); 0" },
+    .{ null, "fn f(h: &mut Heap) { let _b = Buf(1); }", "0" },
+    .{ null, "fn f(_b: Buf, h: &mut Heap) {}", "0" },
+    .{ null, "fn f(h: &Heap) { let _s = Slot(1); }", "0" },
+    .{ null, "fn f(h: &mut Heap) { let _s = Slot(1); }", "0" },
+    .{ null, "fn f(h: &mut Heap, b: bool) -> i32 { let x = Buf(1); if b { return 1; } free(x, h); 2 }", "0" },
+    .{ null, "", "let h = Heap(0); let mut i = 0; loop { let _s = Slot(i); if i == 3 { return 0; } i += 1; }" },
+    // Nothing in scope provides it, or it cannot be borrowed so.
+    .{ "linear_drop", "", "let _b = Buf(1); 0" },
+    .{ "linear_drop", "", "let _b = Buf(1); let mut h = Heap(0); 0" },
+    .{ "linear_drop", "", "let h = Heap(0); let _b = Buf(1); 0" },
+    .{ "linear_drop", "fn f(h: &Heap) { let _b = Buf(1); }", "0" },
+    // Two could, and none is preferred.
+    .{ "linear_context", "", "let mut g = Heap(0); let mut h = Heap(0); let _b = Buf(1); 0" },
+    .{ "linear_context", "fn f(g: &Heap, h: &Heap) { let _s = Slot(1); }", "0" },
+    .{ null, "fn f(g: &mut Heap, h: &mut Heap) { let b = Buf(1); free(b, g); }", "0" },
+    // The context is used where the value ends, and only if it is still owed.
+    .{ "moved", "fn eat(_h: Heap) {}", "let mut h = Heap(0); let _b = Buf(1); eat(h); 0" },
+    .{ null, "fn eat(_h: Heap) {}", "let mut h = Heap(0); let b = Buf(1); free(b, &mut h); eat(h); 0" },
+    .{ "conflict", "fn f(h: &mut Heap) -> &i32 { let _b = Buf(1); &h.0 }", "0" },
+    .{ null, "fn f(h: &mut Heap) -> &i32 { let b = Buf(1); free(b, h); &h.0 }", "0" },
+    // Holding a value is not providing its teardown.
+    .{ "linear_drop", "struct Two { a: Buf, b: i32 }", "let mut h = Heap(0); let _t = Two { a: Buf(1), b: 2 }; 0" },
+    .{ "GapTeardownBrand", "struct Dev<'a>(&'a i32); #[blaze::linear] struct Mem<'a>(&'a i32); impl<'a> With<&Dev<'a>> for Mem<'a> { fn end(self, _d: &Dev<'a>) { let Mem(_) = self; } } fn f<'a>(d: &Dev<'a>, m: Mem<'a>) {}", "0" },
+};
+
+/// The digits are the order in which values ended.
+const orders = [_]struct { i32, []const u8, []const u8 }{
+    .{ 21, "", "let mut h = Heap(0); { let _a = Buf(1); let _b = Buf(2); } h.0" },
+    .{ 3, "", "let mut h = Heap(0); { let a = Buf(3); free(a, &mut h); } h.0" },
+    .{ 12, "", "let mut h = Heap(0); { let mut a = Buf(1); a = Buf(2); } h.0" },
+    .{ 57, "fn f(h: &mut Heap, b: bool) { let x = Buf(5); if b { free(x, h); } else {} let _y = Buf(7); }", "let mut h = Heap(0); f(&mut h, true); h.0" },
+    .{ 75, "fn f(h: &mut Heap, b: bool) { let x = Buf(5); if b { free(x, h); } else {} let _y = Buf(7); }", "let mut h = Heap(0); f(&mut h, false); h.0" },
+    .{ 1234, "", "let mut h = Heap(0); let mut i = 1; loop { let _b = Buf(i); if i == 4 { break; } i += 1; } h.0" },
+};
+
 threadlocal var source: ?[]const u8 = null;
 fn read(_: std.mem.Allocator, file: []const u8) ![]const u8 {
     return if (std.mem.eql(u8, file, "entry.rs")) source.? else error.GapAdditionalModule;
@@ -151,6 +199,26 @@ fn run(table: []const Case, comptime generic: bool) !void {
 
 test "rust.ext_effects linear values and errors end exactly once" {
     try run(&cases, false);
+}
+test "rust.ext_effects drop_with takes the only binding that provides its context" {
+    var table = teardowns;
+    for (&table) |*case| case[1] = try std.mem.concat(std.testing.allocator, u8, &.{ contexts, case[1] });
+    defer for (table) |case| std.testing.allocator.free(case[1]);
+    try run(&table, false);
+}
+test "rust.ext_effects drop_with ends each value once, in reverse order" {
+    for (orders) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s}\n{s}\n fault {?s}\n", .{ case[1], case[2], out.fault });
+        try mono.single(a, try std.mem.concat(a, u8, &.{ header, contexts, case[1], "\n", entry, "{ ", case[2], " }" }), null, &out);
+        var code = try @import("../../code/native_test.zig").publish(a, &out.module);
+        defer code.deinit();
+        const main = try code.getFn(*const fn () callconv(.c) i32, out.entry);
+        try std.testing.expectEqual(case[0], main());
+    }
 }
 test "rust.ext_effects linear obligations are judged in each instance" {
     try run(&instances, true);

@@ -11,6 +11,7 @@ pub const Behavior = enum { copy, move, drop };
 pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 const Constructor = struct { index: u32, count: usize, owner: ids.Def };
 pub const Facts = struct {
+    pub const Linear = linear.Facts;
     projected: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
     context: ?ty.Ty = null,
     generator: bool = false,
@@ -279,7 +280,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Bod
         .const_, .assoc_const => try facts.constants.put(a, r.item.def, {}),
         else => {},
     };
-    facts.linear = try .collect(&solver, &facts.behavior, t.resolution, h.owner, output);
+    facts.linear = try .collect(&solver, &facts.behavior, t.resolution, h.owner, output, t.local_ty);
     return facts;
 }
 

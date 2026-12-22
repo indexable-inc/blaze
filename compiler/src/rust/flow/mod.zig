@@ -48,10 +48,12 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body
 pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
     return finish(a, ts, b, null, .{});
 }
-pub fn finish(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !Result {
-    try validate(b);
-    const plan = try @import("../ext/effects/linear.zig").plan(a, ts, b, facts);
-    if (try @import("check/init.zig").withPlan(a, b, plan)) |f| return .{ .fault = f };
+pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !Result {
+    try validate(built);
+    const plan = try @import("../ext/effects/linear.zig").plan(a, ts, built, facts);
+    if (try @import("check/init.zig").withPlan(a, built, plan)) |f| return .{ .fault = f };
+    const settled = try @import("../ext/effects/teardown.zig").settle(a, built, plan.reached);
+    const b = &settled;
     for (b.statements, b.statement_origins) |st, o| {
         if (st != .assign or st.assign.place.path.len == 0) continue;
         const p = st.assign.place;
