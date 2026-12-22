@@ -1272,6 +1272,9 @@ test "rust.flow the value of a const block has the lifetimes that its use needs"
         .{ "fn f<'a,T>(x:&'a T)->O<&'a T> {const{O::N}}" ++ n, 0 },
         .{ "fn f()->O<I<'static>> {const{st()}}" ++ n, 0 },
         .{ "fn f<'a>(x:&'a u8)->&'static u8 {or(const{O::<&u8>::N},x)}" ++ n, 1 },
+        .{ "fn f<T>(x:&mut T)->&mut T {let g=const{ident::<T>}; g(x)} fn ident<T>(x:&mut T)->&mut T{x}" ++ n, 0 },
+        .{ "fn f<T>(x:&mut T)->&mut T {let g=const{if true{one::<T>}else{ident::<T>}}; g(x)} fn one<T>(x:&mut T)->&mut T{x} fn ident<T>(x:&mut T)->&mut T{x}" ++ n, 0 },
+        .{ "fn f<T:'static>(x:&mut T)->&'static mut T {let g=const{if true{one::<T>}else{ident::<T>}}; g(x)} fn one<T>(x:&mut T)->&mut T{x} fn ident<T>(x:&mut T)->&mut T{x}" ++ n, 1 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f<'a>(x:&'a u8)->O<I<'a>> {const{st()}}" ++ n, 1 },

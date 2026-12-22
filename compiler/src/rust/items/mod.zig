@@ -668,7 +668,7 @@ pub fn Database(comptime Names: type) type {
                     }
                 }
                 const result = q.expected(d) orelse return q.fail(d, "anonymous constant expected type");
-                if (q.column(d, .const_context) == .inline_body and q.types.flags(result).has_region and !@import("inline_const.zig").fixed(q, result))
+                if (q.column(d, .const_context) == .inline_body and !try @import("inline_const.zig").closed(q, d, result))
                     return q.gap(d, "inline constant erased regions");
                 return result;
             }
