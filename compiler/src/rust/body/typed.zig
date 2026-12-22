@@ -61,6 +61,22 @@ pub const BindingMode = union(enum) { move, ref: ty.Mutability };
 
 pub const Opaque = struct { def: Def, ty: ty.Ty };
 
+/// Predicate `predicate` of `def` at `args`, needed at `at`. Coercions to
+/// `dyn` are not listed: `Adjust.unsize` already has their place and type.
+pub const Outlives = struct {
+    /// The call, path, method, literal or coercion that needs it.
+    at: hir.Expr,
+    /// Fn, impl, trait or type. For an opaque type, `predicate` indexes its `itemBounds`.
+    def: Def,
+    predicate: u32,
+    /// All arguments of `def`, regions erased.
+    args: ty.List,
+    /// The instantiated left side: a type or a region, erased.
+    subject: ty.Term,
+    /// `re_static` when declared so. `re_erased`: read the declaration for its identity.
+    bound: ty.Region,
+};
+
 pub const Typed = struct {
     expr_ty: []const ty.Ty,
     /// Range of `adjusts` for expression i is `adjust_at[i]..adjust_at[i + 1]`.
@@ -80,6 +96,8 @@ pub const Typed = struct {
     opaque_defs: []const Opaque = &.{},
     /// Type annotations with their regions kept, for the borrow checker.
     annotations: []const Annotation,
+    /// What types could not decide. A stage that accepts the body has to prove each.
+    outlives: []const Outlives = &.{},
     /// The body is unusable for later stages when any is present.
     faults: []const Fault,
 

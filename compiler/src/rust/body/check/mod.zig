@@ -85,9 +85,12 @@ fn columns(c: anytype) anyerror!t.Typed {
         .annotations = c.annotations.items,
         .closures = c.lambda.closures.items,
         .opaque_defs = c.hidden.items,
+        .outlives = try calls.owed(c),
         .faults = &.{},
     };
+    const listed = c.table.owed.items.len;
     if (try @import("../passes/mod.zig").checked(c, &result)) |f| return rejected(a, f);
+    if (c.table.owed.items.len != listed) return error.OutlivesUnplaced;
     return result;
 }
 

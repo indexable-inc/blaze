@@ -8,6 +8,7 @@ const infer = @import("../infer.zig");
 const fold = @import("../fold.zig");
 const relate = @import("../relate.zig");
 const match = @import("../match.zig");
+const outlives = @import("../outlives.zig");
 const eq = relate.eq;
 const bounds = @import("bounds.zig");
 const builtin = @import("builtin.zig");
@@ -108,26 +109,6 @@ const Canonical = struct {
             c.used += 1;
         } else try c.ids.put(c.ts.allocator(), t, value);
         return value;
-    }
-};
-/// Whether a type can hold a loan. Erased regions no longer say.
-const Borrows = struct {
-    ts: ty.Types,
-    unknown: bool = false,
-    open: bool = false,
-    pub fn visit(b: *Borrows, t: Term) anyerror!Term {
-        switch (b.ts.tag(t)) {
-            .prim, .re_static => return t,
-            .infer, .ct_infer => {
-                b.open = true;
-                return t;
-            },
-            .re_erased, .re_param, .re_bound, .re_infer, .re_placeholder, .param, .placeholder, .alias, .dynamic, .fn_ptr, .closure, .coroutine, .coroutine_closure => {
-                b.unknown = true;
-                return t;
-            },
-            else => return fold.mapChildren(b.ts, t, b),
-        }
     }
 };
 /// The value of the selected impl's associated type, and what it must equal.
@@ -245,7 +226,9 @@ pub fn Solver(comptime Q: type) type {
                 else => return err,
             };
             const independent = reads == s.closure_reads;
-            if (independent and result.status == .yes) {
+            // The cache has no room for a debt, so a proof that owes one runs again.
+            const indebted = s.table.owed.items.len != snap.owed;
+            if (independent and !indebted and result.status == .yes) {
                 // Only the fixed point at the root can publish provisional successes.
                 if (global and (before == s.cycles or s.depth == 1)) s.cache.slot(k).store(k, .monotonic);
             }
@@ -255,9 +238,31 @@ pub fn Solver(comptime Q: type) type {
                 if (result.failed) |f| {
                     if (f.isLocal()) result.failed = g;
                 }
-                s.table.rollback(snap);
+                if (indebted and result.status == .yes) try s.keepOwed(snap) else s.table.rollback(snap);
             } else s.table.commit(snap);
             return result;
+        }
+        /// Forget a finished proof's variables, but not what it owes.
+        fn keepOwed(s: *Self, snap: infer.Snapshot) !void {
+            const a = s.table.a;
+            const kept = try a.dupe(outlives.Owed, s.table.owed.items[snap.owed..]);
+            defer a.free(kept);
+            for (kept) |*o| {
+                o.args = try s.table.resolve(o.args);
+                // Only a region can stay free here, and then any region will do.
+                if (s.ts.flags(o.args).has_infer) o.args = try fold.erase(s.ts, o.args);
+                if (s.ts.flags(o.args).has_infer) return error.OutlivesUndecided;
+            }
+            s.table.rollback(snap);
+            try s.table.owed.appendSlice(a, kept);
+        }
+        fn owe(s: *Self, def: Def, predicate: usize, pred: Term, args: Term) !void {
+            const x = try outlives.instance(s.ts, pred, args);
+            if (!x.binder) {
+                if (try outlives.judge(s.ts, s.env, {}, x.subject, x.bound) == .proved) return;
+                if (try outlives.implied(s.ts, s.q, def, pred)) return;
+            }
+            try s.table.owed.append(s.table.a, .{ .def = def, .predicate = @intCast(predicate), .args = args });
         }
         fn evaluate(s: *Self, input: Term) anyerror!Result {
             const ts = s.ts;
@@ -266,15 +271,15 @@ pub fn Solver(comptime Q: type) type {
             var kind = ts.get(g);
             const args = switch (kind) {
                 inline .is_trait, .is_projection => |p| p.args,
-                // A free region variable can take whichever value satisfies its bound.
-                .outlives_region => |p| if (p.a == p.b or p.a == Term.re_static or p.b == Term.re_erased or ts.tag(p.a) == .re_infer or ts.tag(p.b) == .re_infer) return yes else return error.RegionObligation,
-                .outlives_ty => |p| {
-                    if (p.region == Term.re_erased or ts.tag(p.region) == .re_infer) return yes;
-                    if (p.region != Term.re_static) return error.RegionObligation;
-                    var borrows: Borrows = .{ .ts = ts };
-                    _ = try borrows.visit(p.ty);
-                    if (borrows.unknown) return error.RegionObligation;
-                    return if (borrows.open) ambiguous else yes;
+                inline .outlives_region, .outlives_ty => |p, tag| {
+                    // Nobody would learn of this debt: callers record it with its declaration.
+                    const subject = if (tag == .outlives_ty) p.ty else p.a;
+                    const bound = if (tag == .outlives_ty) p.region else p.b;
+                    return switch (try outlives.judge(ts, s.env, {}, subject, bound)) {
+                        .proved => yes,
+                        .open => if (ts.tag(bound) == .re_infer or ts.tag(subject) == .re_infer) yes else ambiguous,
+                        .owed => error.RegionObligation,
+                    };
                 },
                 .const_has_type => |p| return switch (ts.get(p.value)) {
                     inline .ct_int, .ct_tree => |v| if (try eq(s.table, v.ty, p.ty)) yes else no(g),
@@ -433,7 +438,7 @@ pub fn Solver(comptime Q: type) type {
                 }
                 value = try s.table.resolve(value);
                 if (!s.ts.flags(value).has_alias) {
-                    const independent = closed and !value.isLocal() and reads == s.closure_reads;
+                    const independent = closed and !value.isLocal() and reads == s.closure_reads and s.table.owed.items.len == snap.owed;
                     retain_bindings = !independent;
                     if (independent and cycles == s.cycles) slot.put(k, value);
                     t.* = value;
@@ -565,7 +570,11 @@ pub fn Solver(comptime Q: type) type {
             if (imp.has_defaults) return null;
             if (comptime witness.known(Q)) if (receiver and witness.direct(s.q, id, imp) and !try witness.agrees(s, id, tr, args)) return null;
             const vars = try s.instance(id, args) orelse return null;
-            for (try s.q.predicates(id)) |p| {
+            for (try s.q.predicates(id), 0..) |p, i| {
+                if (outlives.is(ts, p)) {
+                    try s.owe(id, i, p, vars);
+                    continue;
+                }
                 var k = ts.get(try fold.subst(ts, p, vars));
                 if (k == .is_trait and k.is_trait.constness == .maybe) k.is_trait.constness = .not;
                 try goals.append(s.table.a, try ts.make(k));
@@ -608,6 +617,7 @@ pub fn Solver(comptime Q: type) type {
             // Shapes are of headers as written, for T and not for `T via W`.
             if (s.ts.tag(self) != .via) it.want = .of(s.table, args);
             var best: ?Instance = null;
+            var indebted = false;
             var uncertain = false;
             while (it.next()) |id| {
                 const imp = try s.q.impl(id);
@@ -644,10 +654,11 @@ pub fn Solver(comptime Q: type) type {
                     if (imp.has_defaults) continue;
                 }
                 best = .{ .def = id, .args = a.args };
+                indebted = s.table.owed.items.len != probe.owed;
             }
             if (uncertain) return ambiguous;
             var inst = best orelse return null;
-            if (args.isLocal() or inst.args.isLocal() or s.env.isLocal()) {
+            if (indebted or args.isLocal() or inst.args.isLocal() or s.env.isLocal()) {
                 const a = try s.apply(inst.def, args, constness);
                 if (a.result.status != .yes) return a.result;
                 inst.args = a.args;
@@ -696,9 +707,14 @@ pub fn Solver(comptime Q: type) type {
             const pending = if (predicates.len <= inline_goals.len) inline_goals[0..predicates.len] else try s.table.a.alloc(Term, predicates.len);
             defer if (predicates.len > inline_goals.len) s.table.a.free(pending);
             var goals: []const Term = predicates;
+            var owes = false;
             while (goals.len != 0) {
                 var stalled: usize = 0;
                 for (goals) |p| {
+                    if (outlives.is(s.ts, p)) {
+                        owes = true;
+                        continue;
+                    }
                     var goal = try fold.subst(s.ts, p, try s.table.resolve(vars));
                     var k = s.ts.get(goal);
                     if (k == .is_trait and k.is_trait.constness == .maybe) {
@@ -718,7 +734,9 @@ pub fn Solver(comptime Q: type) type {
                 if (stalled == goals.len) return .{ .result = ambiguous };
                 goals = pending[0..stalled];
             }
-            return .{ .result = yes, .args = try s.table.resolve(vars) };
+            const args = try s.table.resolve(vars);
+            if (owes) for (predicates, 0..) |p, i| if (outlives.is(s.ts, p)) try s.owe(id, i, p, args);
+            return .{ .result = yes, .args = args };
         }
     };
 }
