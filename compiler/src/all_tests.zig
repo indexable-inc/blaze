@@ -117,6 +117,7 @@ comptime {
     _ = @import("rust/code/lower.zig");
     _ = @import("rust/code/memory.zig");
     _ = @import("rust/code/native_test.zig");
+    _ = @import("rust/code/numbers.zig");
     _ = @import("rust/code/places.zig");
     _ = @import("rust/code/records.zig");
     _ = @import("rust/code/scalar_eval.zig");
