@@ -20,8 +20,9 @@ enum { ROOM = 256, NEAR = 64, OWN = 16 };
 struct bounds { rlim_t cpu, file, files; uint64_t wall, all, memory; };
 static const struct bounds SCRIPT = {5, 64 << 20, 64, 5000000000ull, 900000000000ull, 256ull << 20};
 // The processor time bounds the work of a program and of each probe it starts. The clock only ends one that waits for
-// ever: on a loaded machine probes that need one second of processor time took more than five.
-static const struct bounds PROGRAM = {5, 64 << 20, 64, 60000000000ull, 900000000000ull, 256ull << 20};
+// ever: on a loaded machine probes that need one second of processor time took more than five. Generators such as those
+// of cranelift need tens of seconds.
+static const struct bounds PROGRAM = {120, 64 << 20, 64, 180000000000ull, 900000000000ull, 256ull << 20};
 static const struct bounds TOOL = {600, 1ull << 30, 1024, 600000000000ull, 600000000000ull, 4ull << 30};
 
 // Without a buffer the system only estimates the space needed.
@@ -35,10 +36,16 @@ static int limit(int kind, rlim_t value) {
     return setrlimit(kind, &bounds);
 }
 
+// For the guest, which sets them, and for its supervisor.
+static const struct bounds *bounds(int argc, char **argv) {
+    if (argc > 6 && !strcmp(argv[4], "+tool")) return &TOOL;
+    return argc > 4 && !strcmp(argv[4], "+exec") ? &PROGRAM : &SCRIPT;
+}
+
 static int guest(int argc, char **argv) {
     if (argc < 4) return 64;
-    const int tool = argc > 6 && !strcmp(argv[4], "+tool");
-    const struct bounds *b = tool ? &TOOL : &SCRIPT;
+    const struct bounds *b = bounds(argc, argv);
+    const int tool = b == &TOOL;
     if (limit(RLIMIT_CORE, 0) || limit(RLIMIT_CPU, b->cpu) ||
         limit(RLIMIT_FSIZE, b->file) || limit(RLIMIT_NOFILE, b->files)) {
         perror("setrlimit");
@@ -182,7 +189,7 @@ static int asking(const char *ask) {
 }
 
 // Never rely on timers or descriptors controlled by the guest.
-static int supervise(pid_t pid, int most, const struct bounds *b, const char *ask) {
+static int supervise(pid_t pid, int most, const struct bounds *b, const char *ask, int *gone) {
     int queue = kqueue();
     if (queue < 0) return 71;
     struct kevent ev;
@@ -196,9 +203,13 @@ static int supervise(pid_t pid, int most, const struct bounds *b, const char *as
         if (processes(PROC_UID_ONLY, getuid()) + NEAR >= most) crowded = 1;
         if (processes(PROC_PGRP_ONLY, pid) > OWN) return 76;
         int result = waitpid(pid, &status, WNOHANG);
+        *gone = result == pid;
         if (result == pid && crowded) return 75;
         // A tool that a signal ended said nothing about its input. Limits end it that way.
         if (result == pid && b == &TOOL && !WIFEXITED(status)) return 77;
+        // A program that crashed said nothing of it.
+        if (result == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGXCPU) return 73;
+        if (result == pid && WIFSIGNALED(status)) fprintf(stderr, "\nended by signal %d (%s)\n", WTERMSIG(status), strsignal(WTERMSIG(status)));
         if (result == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 72;
         if (result < 0 || getppid() == 1) return 71;
         const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -236,13 +247,15 @@ int main(int argc, char **argv) {
     char *clean[] = {most, NULL};
     pid_t pid;
     if (posix_spawn(&pid, path, &files, &attr, argv, clean)) return 71;
-    const struct bounds *b = argc > 6 && !strcmp(argv[4], "+tool") ? &TOOL : argc > 4 && !strcmp(argv[4], "+exec") ? &PROGRAM : &SCRIPT;
+    const struct bounds *b = bounds(argc, argv);
     char ask[4096];
     int asks = 0;
     for (int i = 4; !asks && b == &PROGRAM && i + 2 < argc && argv[i][0] != '/' && !strchr(argv[i], '='); i += argv[i][1] == 'e' ? 1 : 2)
         if (!strcmp(argv[i], "+tools")) asks = snprintf(ask, sizeof(ask), "%s/ask", argv[i+2]) < (int)sizeof(ask);
-    int code = supervise(pid, used + ROOM, b, asks ? ask : NULL);
-    if (code && code != 72 && code != 75 && code != 77) {
+    int gone = 0;
+    int code = supervise(pid, used + ROOM, b, asks ? ask : NULL, &gone);
+    // Once waited for, its id may be another process's.
+    if (code && !gone) {
         kill(pid, SIGKILL);
         waitpid(pid, NULL, 0);
     }

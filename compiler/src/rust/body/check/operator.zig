@@ -87,23 +87,35 @@ pub fn binary(c: anytype, e: E, x: anytype, left: T, right: T, comptime assign: 
 /// The right side that the only impl for `left` takes, to which the operand then coerces:
 /// `string + &other` passes a `&str`.
 pub fn takes(c: anytype, op: h.Op, assign: bool, left: T) !?T {
-    if (comptime !@hasField(@TypeOf(c.q.*), "db")) return null;
     // A `with` in scope can supply another impl.
     if (c.scopes.now != null or open(c, left)) return null;
+    // Without the trait no impl says what it takes.
+    return accepted(c, traitOf(c.q, of(op, assign).trait) orelse return null, left);
+}
+
+fn accepted(c: anytype, tr: Def, left: T) !?T {
+    if (comptime !@hasField(@TypeOf(c.q.*), "db")) return null;
     // `it.next() == Some(b"")` knows the item only after the goals on it.
     if (c.ts.flags(try c.table.resolve(left)).has_infer) try calls.solve(c, false);
-    // Without the trait no impl says what it takes.
-    const tr = traitOf(c.q, of(op, assign).trait) orelse return null;
     const right = try c.table.fresh(.ty, .general);
-    const goal = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = try c.ts.list(&.{ .of(.ty, left), .of(.ty, right) }), .regions = 0, .constness = .not, .polarity = .positive } });
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
     // The operator itself proves the goal and owes what that takes.
     const mark = c.table.owed.items.len;
     defer c.table.owed.shrinkRetainingCapacity(mark);
     var goals: std.ArrayList(T) = .empty;
     defer goals.deinit(c.a);
-    if (try s.expand(goal, &goals) == null) return null;
+    if (try s.expand(try between(c, tr, left, right), &goals) == null) return null;
+    // `&[u8]: PartialOrd<&?B>` leaves `[u8]: PartialOrd<?B>`, which has one answer too.
+    var i: usize = 0;
+    while (i < goals.items.len and i < 8 and c.ts.flags(try c.table.resolve(right)).has_infer) : (i += 1) {
+        const goal = try c.table.resolve(goals.items[i]);
+        if (c.ts.tag(goal) == .is_trait and c.ts.flags(goal).has_infer) _ = try s.expand(goal, &goals);
+    }
     return if (open(c, right)) null else try c.table.resolve(right);
+}
+
+fn between(c: anytype, tr: Def, left: T, right: T) !T {
+    return c.ts.make(.{ .is_trait = .{ .trait = tr, .args = try c.ts.list(&.{ .of(.ty, left), .of(.ty, right) }), .regions = 0, .constness = .not, .polarity = .positive } });
 }
 
 pub fn mutating(c: anytype, e: E) bool {
@@ -138,7 +150,7 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
     const mark = c.table.owed.items.len;
     defer calls.place(c, mark, e);
     // A loop variable has its type only after the iterator is solved.
-    const idx = try calls.known(c, written);
+    var idx = try calls.known(c, written);
     var current = base;
     const mut = mutating(c, e);
     for (0..64) |_| {
@@ -162,9 +174,7 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
         // An index implementation on the wrapper takes precedence over
         // dereferencing it. Probe the shared operation before requiring mutation.
         if (c.q.lang(.index)) |tr| {
-            const args = try c.ts.list(&.{ .of(.ty, current), .of(.ty, idx) });
-            const goal = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
-            switch ((try s.prove(goal)).status) {
+            switch ((try s.prove(try between(c, tr, current, idx))).status) {
                 .yes => break,
                 .ambiguous => {
                     var candidates = c.q.implsOf(tr, .of(c.ts, current));
@@ -174,11 +184,15 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
                         if (pred == .is_trait and pred.is_trait.trait == tr) return error.AmbiguousIndex;
                     }
                 },
-                .no => {},
+                // `map[id]` with a `&&K` passes the `&K` that the only impl takes.
+                .no => if (c.scopes.now == null and c.ts.tag(idx) == .ref) if (try accepted(c, tr, current)) |to| if (c.ts.tag(to) == .ref) {
+                    idx = try ops.coerce(c, x.index, idx, to);
+                    break;
+                },
                 .overflow => return error.IndexObligationOverflow,
             }
         }
-        const next = try deref(c, &s, current) orelse break;
+        const next = try deref(c, &s, e, current) orelse break;
         try step(c, e, x.value, current, next, mutability(if (mut) .mutable else .shared));
         current = next;
     } else return error.IndexDerefDepth;
@@ -291,7 +305,7 @@ pub fn step(c: anytype, e: E, at: E, base: T, next: T, mut: ty.Mutability) !void
     if (!built_in and base.isLocal()) if (c.q.lang(.deref)) |tr| try @import("associated.zig").traitBound(c, e, tr, try c.ts.list(&.{.of(.ty, base)}));
 }
 
-pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
+pub fn deref(c: anytype, s: anytype, at: E, base: T) anyerror!?T {
     if (contents(c, base)) |t| return t;
     // Without the trait nothing can overload `*`.
     const tr = c.q.lang(.deref) orelse return null;
@@ -324,7 +338,9 @@ pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
                     // A field's `ArrayVec<S::Stack>` has a variable for `S::Stack` until its goal is solved.
                     try calls.solve(c, false);
                     const now = try c.table.resolve(base);
-                    return if (now == base) error.AmbiguousDerefTarget else deref(c, s, now);
+                    if (now != base) return deref(c, s, at, now);
+                    // `&SmallVec<?A>` is a `&[?X]`, and `?A` says what `?X` is once it has a type.
+                    to = try calls.deferProjections(c, at, to);
                 }
                 if (!try eq(&c.table, next, to)) return error.AmbiguousDerefTarget;
                 taken = true;
@@ -470,7 +486,7 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
             else => return missing(c, e, base, hidden),
         }
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
-        const next = try deref(c, &s, base) orelse return missing(c, e, base, hidden);
+        const next = try deref(c, &s, e, base) orelse return missing(c, e, base, hidden);
         try step(c, e, x.value, base, next, mutability(if (mut) .mutable else .shared));
         base = next;
     }
@@ -482,7 +498,7 @@ fn missing(c: anytype, e: E, last: T, hidden: ?T) !T {
 }
 
 /// Whether dereferencing `from` arrives at what the reference `to` points at.
-pub fn reaches(c: anytype, from: T, to: T) anyerror!bool {
+pub fn reaches(c: anytype, e: E, from: T, to: T) anyerror!bool {
     const dest = c.ts.get(to);
     if (dest != .ref or c.ts.tag(from) != .ref) return false;
     const target = c.table.shallow(dest.ref.ty);
@@ -492,7 +508,7 @@ pub fn reaches(c: anytype, from: T, to: T) anyerror!bool {
     for (0..64) |_| {
         base = switch (c.ts.get(base)) {
             .ref => |r| if (dest.ref.mutability == .mut and r.mutability != .mut) return false else c.table.shallow(r.ty),
-            .adt, .param, .dynamic, .alias => try deref(c, &s, base) orelse return false,
+            .adt, .param, .dynamic, .alias => try deref(c, &s, e, base) orelse return false,
             else => return false,
         };
         if (c.ts.tag(base) == .infer) return false;
@@ -513,7 +529,7 @@ pub fn coerceReference(c: anytype, e: E, from: T, to: T) anyerror!T {
                 try c.adjust(e, .{ .deref = null }, base);
             },
             .adt, .param, .dynamic, .alias => {
-                const next = try deref(c, &s, base) orelse break;
+                const next = try deref(c, &s, e, base) orelse break;
                 try step(c, e, e, base, next, dest.mutability);
                 base = next;
             },

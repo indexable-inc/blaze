@@ -108,6 +108,8 @@ pub const Result = struct {
     rows: ledger.Rows = .{},
     costs: std.ArrayList(ledger.Cost) = .empty,
     inputs: u64 = 0,
+    /// See `ledger.Root`.
+    without: S = "",
     peak: u64 = 0,
     /// Where a scoring worker says which rung it is on.
     slot: ?*parts.Slot = null,
@@ -264,7 +266,10 @@ const Lane = struct {
             _ = l.registry.reset(.free_all);
             cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
         }
-        const defaults: graph.Options = .{ .use_lock = !l.unlocked };
+        // The score of the corpus takes its newest versions, and macro programs exist for those: a
+        // run of one of its crates asks the same question, and not its own lockfile's.
+        const own = std.mem.startsWith(u8, pkg.root, cache.src_dir) and pkg.root.len > cache.src_dir.len and pkg.root[cache.src_dir.len] == '/';
+        const defaults: graph.Options = .{ .use_lock = !l.unlocked and !own };
         r.show_sites = l.part == null and (l.stage == .items or l.stage == .names);
         try l.attempt(pkg, r, defaults);
         if (!r.compile_error and r.requests.len == 0) return;
@@ -342,6 +347,9 @@ const Lane = struct {
         const keep = l.keep.allocator();
         var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| s else null, .{ .dir = pkg.root, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .main, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
         r.inputs = p.inputs;
+        var lacks_libraries = Io.Writer.Allocating.init(keep);
+        for (try p.without(a), 0..) |lack, i| try lacks_libraries.writer.print("{s}{s} ({s})", .{ if (i == 0) "" else ", ", lack.library, lack.crate });
+        r.without = lacks_libraries.written();
         r.enter(.names);
         r.graph_ns = p.graph_ns;
         r.graph_instructions = p.graph_instructions;
@@ -443,7 +451,7 @@ const Lack = struct { unit: usize, crate: S, fault: ?defs.Fault };
 fn missesName(f: defs.Fault) bool {
     return switch (f.code) {
         .unresolved_import, .unresolved_path, .unresolved_macro => true,
-        .syntax, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate, .gap => false,
+        .syntax, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate, .missing_library, .gap => false,
     };
 }
 
@@ -569,7 +577,7 @@ pub fn ranked(a: A, io: Io, dir: S, limit: usize, packages: *std.ArrayList(Packa
 
 fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result) !void {
     if (r.failed) |err| try r.whole(a, if (r.graph_ns == 0) .graph else .names, .of(.of(err)), @errorName(err));
-    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak, .inputs = r.inputs };
+    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak, .inputs = r.inputs, .without = r.without };
     root.cells.set(.graph, .{ .measured = true, .done = @intFromBool(r.graph_ns != 0), .total = 1, .ns = r.graph_ns, .instructions = r.graph_instructions });
     if (r.ns != 0) for (std.enums.values(Rung)) |rung| {
         if (!covers(part.stage, rung)) continue;

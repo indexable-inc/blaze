@@ -1,4 +1,5 @@
 const std = @import("std");
+const nesting = @import("../nesting.zig");
 const toks = @import("tokens.zig");
 const Tag = toks.Tag;
 const t = @import("tree.zig");
@@ -97,7 +98,7 @@ pub const Parser = struct {
         return n;
     }
     pub fn enter(p: *Parser) Error!void {
-        if (p.depth >= 512) return p.fail("syntax nesting limit");
+        if (p.depth >= nesting.limit) return p.fail("syntax nesting limit");
         p.depth += 1;
     }
     pub fn leave(p: *Parser) void {
@@ -290,7 +291,7 @@ test "rust.syntax editions and unstable item and expression forms" {
     try s.init(a);
     defer s.deinit();
     const samples = [_]struct { @import("../ids.zig").Edition, []const u8 }{
-        .{ .rust2015, "fn async(dyn: T) { try!(dyn); } fn await() {}" },
+        .{ .rust2015, "fn async(dyn: T) { try!(dyn); } fn await() {} impl A for dyn (::b::C) {}" },
         .{ .rust2021, "fn gen(){ let _ = async move { f().await }; }" },
         .{ .rust2024, "unsafe auto trait T {} impl !T for Q {} trait A = T + Z; extern \"C\" { type X; }" },
         .{ .rust2024, "const trait A {} impl const A for T {} struct S { a: T = f() }" },

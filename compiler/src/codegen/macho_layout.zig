@@ -209,7 +209,7 @@ pub const Imports = struct {
     /// Bytes of every symbol name and library path, with terminators.
     pool_size: u64,
 
-    pub const Error = error{ InvalidSymbol, ImageTooLarge, TooManyLibraries, OutOfMemory };
+    pub const Error = error{ InvalidSymbol, ImageTooLarge, TooManyLibraries, UnsupportedLibrary, OutOfMemory };
 
     pub fn init(a: std.mem.Allocator, symbols: []const []const u8, initialized: bool, threads: ?ThreadSections, unwinds: bool) Error!Imports {
         var self: Imports = .{ .ordinals = try a.alloc(u8, symbols.len), .paths = .empty, .load_size = 0, .pool_size = 1 };
@@ -222,6 +222,7 @@ pub const Imports = struct {
             ordinal.* = 1;
             const path = import.library orelse continue;
             if (std.mem.eql(u8, path, LIBSYSTEM_PATH)) continue;
+            if (!import.found()) return error.UnsupportedLibrary;
             const slot = try self.paths.getOrPut(a, path);
             // dyld reads ordinals above 240 as special negative values.
             if (slot.index + 2 > 240) return error.TooManyLibraries;
@@ -620,7 +621,7 @@ test "rust.code Mach-O imports name the library that holds each symbol" {
     }
     const long: [CS_PAGE_SIZE / 2]u8 = @splat('x');
     var buf: [3][]u8 = undefined;
-    for (&buf, "abc") |*s, c| s.* = try std.fmt.allocPrint(a, "{c}{s}!f", .{ c, long });
+    for (&buf, "abc") |*s, c| s.* = try std.fmt.allocPrint(a, "{c}/{s}!f", .{ c, long });
     defer for (buf) |s| a.free(s);
     try t.expectError(error.TooManyLibraries, Imports.init(a, &buf, false, null, false));
     for ([_][]const u8{ "", "!f", "lib!", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, false, null, false));

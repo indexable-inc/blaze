@@ -205,7 +205,7 @@ const Analysis = struct {
 
     fn access(self: *Analysis, place: g.Place, writing: bool) ?g.Local {
         const w = self.word(place.local);
-        if (w.unavailable & bit(place.local) != 0 and self.fault == null) self.fault = .{ .origin = self.origin, .code = if (self.moved(place.local)) .moved else .uninitialized };
+        if (w.unavailable & bit(place.local) != 0 and self.fault == null) self.fault = .{ .origin = self.origin, .code = if (self.moved(place.local)) .moved else .uninitialized, .of = self.body.locals[@backingInt(place.local)].ty };
         var path: ?g.Local = place.local;
         var t = self.body.locals[@backingInt(place.local)].ty;
         for (self.body.projection(place)) |step| {
@@ -213,13 +213,13 @@ const Analysis = struct {
             if (path) |id| {
                 const key = Key.of(self.ts, t, @backingInt(id), step);
                 // A computed index can reach any element, also one that moved.
-                if ((self.moved(id) or key == null and self.partial(id)) and self.fault == null) self.fault = .{ .origin = self.origin, .code = .moved };
+                if ((self.moved(id) or key == null and self.partial(id)) and self.fault == null) self.fault = .{ .origin = self.origin, .code = .moved, .of = t };
                 path = if (key) |k| self.paths.ids.get(k) else null;
                 t = g.stepType(self.ts, t, step) catch return null;
             }
         }
         if (path) |id| {
-            if (!writing and (self.moved(id) or self.partial(id)) and self.fault == null) self.fault = .{ .origin = self.origin, .code = .moved };
+            if (!writing and (self.moved(id) or self.partial(id)) and self.fault == null) self.fault = .{ .origin = self.origin, .code = .moved, .of = t };
         }
         return path;
     }
@@ -300,7 +300,7 @@ const Analysis = struct {
                     parent = try g.stepType(self.ts, parent, step);
                 }
                 if (refused) |code| {
-                    if (self.fault == null) self.fault = .{ .origin = self.origin, .code = code };
+                    if (self.fault == null) self.fault = .{ .origin = self.origin, .code = code, .of = parent };
                     return;
                 }
                 try self.consume(p);

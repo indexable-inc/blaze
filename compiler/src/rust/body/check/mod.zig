@@ -1,5 +1,6 @@
 //! Scratch and results share a body arena. Only the interners survive its reset.
 const std = @import("std");
+const nesting = @import("../../nesting.zig");
 const IdMap = @import("../../map.zig").Map;
 const ids = @import("../../ids.zig");
 const types = @import("../../types/mod.zig");
@@ -134,6 +135,8 @@ pub fn Context(comptime Q: type) type {
         /// Traits in scope, by the list that names give the function or a block.
         scope: IdMap([*]const ids.Def, IdMap(ids.Def, void)) = .empty,
         method_goals: IdMap(T, bool) = .empty,
+        /// The traits that the bounds in `env` give a parameter or an object, supertraits included.
+        bound_traits: IdMap(struct { env: T, base: T }, []const ids.Def) = .empty,
         method_names: IdMap(struct { scope: ?[*]const ids.Def, name: ids.Symbol }, []const ids.Def) = .empty,
         expr_ty: []T,
         pat_ty: []T,
@@ -162,7 +165,7 @@ pub fn Context(comptime Q: type) type {
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
         failure: ?t.Fault = null,
         output: T = .err,
-        stack: [256]E = undefined,
+        stack: [nesting.limit]E = undefined,
         suspension: ?@import("coroutine.zig").Frame = null,
         nested: std.ArrayList(*C) = .empty,
         nesting: u8 = 0,
@@ -251,9 +254,21 @@ pub fn Context(comptime Q: type) type {
                 _ = if (element or y == .slice and x == .array) try types.relate.eq(&c.table, x.array.elem, if (y == .slice) y.slice.elem else to) else try types.relate.eq(&c.table, from, to);
             }
             try c.lateCasts();
+            try c.closeAll();
             try c.writeback();
         }
 
+        fn closeAll(c: *C) anyerror!void {
+            try @import("closure.zig").close(c);
+            for (c.nested.items) |child| {
+                c.lend(child);
+                defer c.reclaim(child);
+                errdefer if (child.failure) |f| {
+                    c.failure = f;
+                };
+                try child.closeAll();
+            }
+        }
         /// A function's own arguments follow from the pointer that it became.
         fn lateCasts(c: *C) anyerror!void {
             for (c.late_casts.items) |x| {
@@ -494,7 +509,7 @@ pub fn Context(comptime Q: type) type {
             return c.table.shallow(value);
         }
         pub fn hinted(c: *C, e: E, expected: ?T) anyerror!T {
-            if (c.depth >= 256) return error.BodyDepth;
+            if (c.depth >= nesting.limit) return error.BodyDepth;
             c.stack[c.depth] = e;
             c.depth += 1;
             defer c.depth -= 1;
@@ -548,8 +563,9 @@ pub fn Context(comptime Q: type) type {
                         return castInto(c, x.value, try c.hinted(x.value, target), target);
                     }
                     const source = try c.expr(x.value, null);
-                    const left = c.ts.get(c.table.shallow(source));
                     const right = c.ts.get(c.table.shallow(target));
+                    try ops.castLiteral(c, x.value, source, target);
+                    const left = c.ts.get(c.table.shallow(source));
                     if (right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer)) try c.casts.append(c.a, .{ source, target, c.b.expr_origins[@backingInt(e)] });
                     if (left == .infer or right == .infer) try c.late_casts.append(c.a, .{ .value = x.value, .source = source, .target = target });
                     return target;
@@ -756,7 +772,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
         const subst = try calls.freshArgs(c, d);
         const raw = if (path.args.len != 0) try associated.explicit(c, e, d, subst, &path.args[0]) else subst;
         try associated.given(c, e, try types.fold.subst(c.ts, try c.q.typeOf(d), raw));
-        fixed = try c.table.resolve(try fieldType(c, d, subst));
+        fixed = try c.table.resolve(try calls.known(c, try fieldType(c, d, subst)));
         if (c.ts.tag(fixed.?) != .adt) return error.RecordAlias;
         d = c.ts.get(fixed.?).adt.def;
     }

@@ -11,6 +11,7 @@ const Key = struct { scope: Def, name: ids.Symbol };
 
 pub const Emitted = struct {
     names: IdMap(Key, std.ArrayList(Def)) = .empty,
+    added: u32 = 0,
 
     fn earlier(c: *const Crate, left: Snapshot, right: Snapshot) bool {
         var a = left;
@@ -28,6 +29,7 @@ pub const Emitted = struct {
     }
 
     pub fn add(self: *Emitted, c: *Crate, start: Def, name: ids.Symbol, d: Def) !void {
+        self.added += 1;
         var scope = start;
         while (true) {
             const slot = try self.names.getOrPut(c.a, .{ .scope = scope, .name = name });
@@ -150,16 +152,16 @@ pub fn bangPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, global: 
                 return c.table.fromRoot(scope, h.table.root, .macros, &.{ c.table.crate_kw, seg[0] });
         }
     }
-    return markedPath(c, scope, site, seg, global);
+    return markedPath(c, scope, site, .call, seg, global);
 }
 
-pub fn markedPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, global: bool) ?defs.Partial {
+pub fn markedPath(c: *Crate, scope: Def, site: ?Def, sort: @import("../imports.zig").Sort, seg: []const Symbol, global: bool) ?defs.Partial {
     if (site) |d| {
         const h = c.home(d);
         if (seg[0] == c.table.crate_kw) return c.table.fromRoot(scope, h.table.root, .macros, seg);
-        if (transparency(c, d) == .@"opaque") return h.table.resolve(h.scope(d), .macros, seg, global);
+        if (transparency(c, d) == .@"opaque") return h.table.macro(h.scope(d), sort, seg, global);
     }
-    return c.table.resolve(scope, .macros, seg, global);
+    return c.table.macro(scope, sort, seg, global);
 }
 
 pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import("../../syntax/tokens.zig").Tokens {
@@ -369,6 +371,10 @@ test "rust.builtin delayed macro definitions respect invocation order, module bo
         .{ provider ++ "mod child {crate::factory::provide!();} fn sibling()->u32{fresh!()}", 1 },
         .{ provider ++ "#[macro_use] mod child {crate::factory::provide!();} fn sibling()->u32{fresh!()}", 0 },
         .{ provider ++ "factory::hidden!(); fn read()->u32{fresh!()}", 1 },
+        // An import in front of the call that makes the macro, and in a module before it.
+        .{ provider ++ "mod early {use crate::late::fresh; fn read()->u32{fresh!()}} mod late {crate::factory::provide!(); pub(crate) use fresh;} fn read()->u32{late::fresh!()}", 0 },
+        .{ provider ++ "macro_rules! fresh{(old)=>{6}} mod late {crate::factory::provide!(); pub(crate) use fresh;} fn read()->u32{late::fresh!()}", 0 },
+        .{ provider ++ "mod late {macro_rules! fresh{(old)=>{6}} pub(crate) use fresh; crate::factory::provide!();} fn read()->u32{late::fresh!(old)}", 0 },
         .{ provider ++ "factory::provide!(); macro_rules! fresh{(later)=>{6}} fn read()->u32{fresh!(later)}", 0 },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -381,6 +387,26 @@ test "rust.builtin delayed macro definitions respect invocation order, module bo
         try std.testing.expectEqual(case[1], c.faults().len);
         for (c.faults()) |fault| try std.testing.expectEqualStrings("fresh", fault.text);
     }
+}
+
+test "rust.names a type may be 200 deep" {
+    const front = @import("../crate.zig");
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, source: []const u8) anyerror![]const u8 {
+            return source;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(front.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const open: [200][2]u8 = @splat("W<".*);
+    const close: [200][2]u8 = @splat(" >".*);
+    const file = try std.mem.concat(a, u8, &.{ "struct W<T>(T); type A = ", std.mem.sliceAsBytes(&open), "u8", std.mem.sliceAsBytes(&close), ";" });
+    const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = file, .read = fixture.read, .edition = .rust2021 });
+    try std.testing.expectEqual(0, c.faults().len);
 }
 
 test "rust.builtin a generated macro keeps the crate its author wrote through later crates" {
@@ -426,6 +452,8 @@ test "rust.builtin a macro in a builtin's arguments is the one its call sees" {
         .{ "fn f(){macro_rules! s{()=>{\"a\"}} {macro_rules! op{()=>{say!(join!(s!()))}} op!()} macro_rules! s{()=>{\"b\"}}}", "a" },
         .{ "fn f(){macro_rules! s{()=>{\"a\"}} {macro_rules! op{()=>{say!(join!(s!()))}} op!(); let x=1; let y={op!()};}}", "aa" },
         .{ "macro_rules! s{()=>{\"o\"}} fn f(){macro_rules! s{()=>{\"a\"}} {macro_rules! s{()=>{\"b\"}} say!(join!(s!()));} say!(join!(s!()));}", "ab" },
+        .{ "say!(join!(s!(),x::t!())); mod x{macro_rules! t{()=>{\"t\"}} pub(crate) use t;} macro_rules! s{()=>{\"b\"}}", "say: UnresolvedEagerMacro" },
+        .{ "x::d!{{s}{t}} say!(join!(s!(),x::t!())); mod x{macro_rules! d{({$($n:ident)*}{$m:ident})=>{$crate::x::d!{$($n)*}}; ($($n:ident)*)=>{$(macro_rules! $n{()=>{\"n\"}})*}} pub(crate) use d; macro_rules! t{()=>{\"t\"}} pub(crate) use t;}", "nt" },
         .{ "fn f(){{macro_rules! op{()=>{say!(join!(s!()))}} op!()} macro_rules! s{()=>{\"b\"}}}", "say: UnresolvedEagerMacro" },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

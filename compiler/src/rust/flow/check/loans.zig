@@ -81,8 +81,12 @@ const Event = struct {
 };
 
 const Step = struct { parent: u32, deref: bool = false, reference: bool = false, owner: bool = false };
-const Key = struct { parent: u32, step: u32 };
-const deref_step = std.math.maxInt(u32);
+const Key = struct { parent: u32, step: u64 };
+/// The fields of two variants never hold a value at the same time.
+fn fieldStep(variant: u32, index: u32) u64 {
+    return @as(u64, variant) << 32 | index;
+}
+const deref_step = std.math.maxInt(u64);
 const element_step = deref_step - 1;
 
 const Counts = struct {
@@ -243,7 +247,7 @@ fn Analysis(comptime Q: type) type {
         open: u32 = 0,
         kept: u32 = 0,
 
-        fn child(s: *S, step: Step, key: u32) !u32 {
+        fn child(s: *S, step: Step, key: u64) !u32 {
             const entry = try s.paths.getOrPut(s.a, .{ .parent = step.parent, .step = key });
             if (!entry.found_existing) {
                 entry.value_ptr.* = @intCast(s.steps.items.len);
@@ -272,13 +276,14 @@ fn Analysis(comptime Q: type) type {
             var t = s.shapes.local(p.local);
             // The fields of a union share their memory, so its path stands for all below it.
             var all = false;
+            var variant: u32 = 0;
             for (s.b.projection(p)) |x| {
                 if (x == .field and try s.overlay(t)) all = true;
                 if (all) {
                     if (x == .index) try s.event(.of(x.index), .read);
                 } else switch (x) {
                     .deref => at = try s.child(.{ .parent = at, .deref = true, .reference = s.ts.tag(t) != .adt }, deref_step),
-                    .field => |f| at = try s.child(.{ .parent = at, .owner = try s.owner(t) }, f.index),
+                    .field => |f| at = try s.child(.{ .parent = at, .owner = try s.owner(t) }, fieldStep(variant, f.index)),
                     .index => |l| {
                         try s.event(.of(l), .read);
                         at = try s.child(.{ .parent = at }, element_step);
@@ -289,6 +294,7 @@ fn Analysis(comptime Q: type) type {
                     },
                     .downcast => {},
                 }
+                variant = if (x == .downcast) x.downcast else 0;
                 t = try s.shapes.step(t, x);
             }
             return at;
@@ -1204,6 +1210,7 @@ fn Analysis(comptime Q: type) type {
                 .held => n.total,
                 .any => n.total + n.fake,
             } == 0) return null;
+            var tested: ?u32 = null;
             var link = s.under[@backingInt(p.local)];
             while (link != none) : (link = s.below.items[link].next) {
                 const id = s.below.items[link].to;
@@ -1215,8 +1222,12 @@ fn Analysis(comptime Q: type) type {
                     .exclusive => {},
                 }
                 const loan = &s.loans.items[id];
-                if (s.meets(loan.place, p, depth, loan.kind == .fake)) return id;
+                if (!s.meets(loan.place, p, depth, loan.kind == .fake)) continue;
+                // A loan that something holds says more.
+                if (loan.kind != .fake) return id;
+                tested = tested orelse id;
             }
+            if (tested) |id| return id;
             // Only the parts of a slice are finer than a path.
             std.debug.assert(s.parts);
             return null;
@@ -1228,15 +1239,20 @@ fn Analysis(comptime Q: type) type {
             var i: usize = 0;
             var j: usize = 0;
             while (true) {
-                while (i < x.len and x[i] == .downcast) : (i += 1) t = s.shapes.step(t, x[i]) catch return true;
-                while (j < y.len and y[j] == .downcast) j += 1;
+                var lent: u32 = 0;
+                var used: u32 = 0;
+                while (i < x.len and x[i] == .downcast) : (i += 1) {
+                    lent = x[i].downcast;
+                    t = s.shapes.step(t, x[i]) catch return true;
+                }
+                while (j < y.len and y[j] == .downcast) : (j += 1) used = y[j].downcast;
                 if (i == x.len) return !fake or j == y.len or (s.overlay(t) catch true);
                 const p = x[i];
                 // The path of a union is all of it.
                 if (p == .field and (s.overlay(t) catch return true)) return true;
                 if (j < y.len) {
                     if (p == .field and y[j] == .field) {
-                        if (p.field.index != y[j].field.index) return false;
+                        if (p.field.index != y[j].field.index or lent != used) return false;
                     } else if (p != .deref and y[j] != .deref and p != .field and y[j] != .field) {
                         if (apart(p, y[j])) return false;
                     } else if (p != .deref or y[j] != .deref) return true;
@@ -1281,7 +1297,7 @@ fn Analysis(comptime Q: type) type {
                 .live, .dead => return s.outlived(id),
                 .returned, .unwound, .use, .activate, .issue, .suspended => unreachable,
             };
-            return .{ .code = code, .origin = ev.origin };
+            return .{ .code = code, .origin = ev.origin, .of = if (ev.access == .move) g.placeType(s.ts, s.b.locals, s.b.projections, ev.place) catch null else null };
         }
         /// No local survives the body, except in a constant or a static.
         fn leave(s: *S, unwinds: bool) ?Fault {

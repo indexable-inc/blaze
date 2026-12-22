@@ -1,4 +1,5 @@
 const std = @import("std");
+const nesting = @import("../nesting.zig");
 const IdMap = @import("../map.zig").Map;
 const hir = @import("../body/hir.zig");
 const typed = @import("../body/typed.zig");
@@ -207,10 +208,10 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
     try validate(built);
     const plan = try @import("linear.zig").plan(a, ts, built, proven);
     // Where a linear obligation depends on the arguments, this runs again for each of them.
-    if (try @import("check/init.zig").check(a, ts, built, plan)) |f| return .{ .fault = f };
+    if (try @import("check/init.zig").check(a, ts, built, plan)) |f| return .{ .fault = try judged(ts, q, f) };
     var settled = try @import("teardown.zig").settle(a, built, plan.reached);
     const b = &settled;
-    if (proven.part != .instance) if (try checked(a, ts, b, q, proven)) |f| return .{ .fault = f };
+    if (proven.part != .instance) if (try checked(a, ts, b, q, proven)) |f| return .{ .fault = try judged(ts, q, f) };
     // What the graph drops depends on the values of opaque types, and nothing below is proved of them.
     var facts = proven;
     if (facts.cache) |c| facts.cache = c.proved orelse c;
@@ -221,6 +222,11 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
         return .{ .body = try expand(a, ts, q, facts, &body) };
     }
     return .{ .body = body };
+}
+/// A macro that has not run may hold the impl that makes the refused value a copy.
+fn judged(ts: ty.Types, q: anytype, f: Fault) !Fault {
+    if (comptime @TypeOf(q) != @TypeOf(null)) if (f.of) |t| if (try @import("../items/wf.zig").unexpanded(q, ts, t)) return error.GapUnexpandedMacro;
+    return f;
 }
 fn checked(a: std.mem.Allocator, ts: ty.Types, b: *g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !?Fault {
     if (try @import("check/access.zig").check(a, ts, b)) |f| return f;
@@ -272,7 +278,7 @@ const Reveal = struct {
     }
     pub fn visit(w: *Reveal, t: ty.Ty) anyerror!ty.Ty {
         if (w.cache.get(t)) |known| return known;
-        if (w.depth >= 128) return error.GapOpaqueDepth;
+        if (w.depth >= nesting.limit) return error.GapOpaqueDepth;
         w.depth += 1;
         defer w.depth -= 1;
         const k = w.ts.get(t);

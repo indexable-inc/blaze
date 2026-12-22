@@ -204,6 +204,46 @@ pub const whole = [_]Program{
     \\#[cfg(target_arch = "aarch64")] fn main() { unsafe { vendor::run() } }
     \\#[cfg(not(target_arch = "aarch64"))] fn main() {}
     },
+    // A constructor that takes private fields is not imported, so its name is free for a parameter.
+    .{ .name = "private_constructor", .body =
+    \\mod half { #[allow(non_camel_case_types)] #[derive(Clone, Copy, Debug)] pub struct h16(u16); pub fn one() -> h16 { h16(1) } }
+    \\mod other { #[allow(non_snake_case)] pub fn h16() -> u8 { 7 } }
+    \\mod user { use crate::half::*; use crate::other::*; #[derive(Debug)] pub enum S { F(h16) } pub fn a(h16: h16) -> S { S::F(h16) } pub fn b() -> u8 { h16() } }
+    \\fn main() { println!("{:?} {}", user::a(half::one()), user::b()); }
+    },
+    // A pattern's constant comes from a trait that only the function's own block imports.
+    .{ .name = "block_trait", .body =
+    \\mod props {
+    \\    pub trait P { const N: &'static [u8]; const M: &'static [u8]; }
+    \\    pub struct A;
+    \\    impl P for A { const N: &'static [u8] = "a".as_bytes(); const M: &'static [u8] = b"bc"; }
+    \\}
+    \\fn find(p: &[u8]) -> Option<u8> { use crate::props::*; Some(match p { A::N | A::M => 1, _ => return None }) }
+    \\fn main() { println!("{:?} {:?} {:?} {}", find(b"a"), find(b"bc"), find(b"b"), 0x7F as char <= 'z'); }
+    },
+    .{ .name = "default_const", .body =
+    \\struct V<T, P = [u8; { 1 + 1 }], const MIN: usize = { usize::MIN }, const MAX: usize = { usize::MAX - 1 }>(Vec<T>, core::marker::PhantomData<P>);
+    \\type W<T, const MIN: usize = 3, const MAX: usize = { u8::MAX as usize }> = V<T, (), MIN, MAX>;
+    \\impl<T, P, const MIN: usize, const MAX: usize> V<T, P, MIN, MAX> {
+    \\    fn new(v: Vec<T>) -> Self { V(v, core::marker::PhantomData) }
+    \\    fn say(&self) -> (usize, usize, usize, usize) { (self.0.len(), size_of::<P>(), MIN, MAX) }
+    \\}
+    \\impl<T, P, const MIN: usize, const MAX: usize> core::ops::Deref for V<T, P, MIN, MAX> { type Target = Vec<T>; fn deref(&self) -> &Vec<T> { &self.0 } }
+    \\struct S { v: V<u8>, w: W<u16> }
+    \\fn main() {
+    \\    let s = S { v: V::new(vec![1, 2]), w: V::new(vec![4]) };
+    \\    println!("{:?} {:?} {}", s.v.say(), s.w.say(), s.v.iter().count() + s.w.iter().count());
+    \\}
+    },
+    .{ .name = "record_alias", .body =
+    \\trait Okay<F: ?Sized> { type Mark; }
+    \\struct Here { n: u8 }
+    \\struct S;
+    \\impl Okay<str> for S { type Mark = Here; }
+    \\impl<'a, F: ?Sized, T: Okay<F>> Okay<&'a F> for &'a T { type Mark = T::Mark; }
+    \\type Mark<F, T> = <T as Okay<F>>::Mark;
+    \\fn main() { let m = Mark::<&str, &S> { n: 7 }; println!("{}", m.n); }
+    },
     // The reference has a niche, so it is first in memory: an address of the pair must agree.
     .{ .name = "niche_pair", .body =
     \\struct A { n: u64, m: u64 }
