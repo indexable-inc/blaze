@@ -247,9 +247,9 @@ pub fn leave(q: *Worker, d: Def) void {
     const kept = passed(q.db, q.db.position(d)) orelse return;
     if (kept.unrolled != 0) return;
     if (kept.closures) {
-        const row = q.db.position(d) * memo.Table.width;
-        const known = q.db.memo.found(.closures, row + @backingInt(memo.Topic.closures)) orelse return;
-        for (known.*) |cl| if (cl.coroutine != null and q.db.memo.found(.suspended, row + @backingInt(memo.Topic.suspended)) == null) return;
+        const row = q.db.position(d);
+        const known = q.db.memo.found(.closures, row) orelse return;
+        for (known.*) |cl| if (cl.coroutine != null and q.db.memo.found(.suspended, row) == null) return;
     }
     a.free(kept.bytes.?);
     kept.bytes = null;
@@ -258,7 +258,7 @@ pub fn leave(q: *Worker, d: Def) void {
 /// Frees what `leave` left. Nobody asks `db` any more.
 pub fn empty(db: *CrateDatabase) void {
     const a = db.passing orelse return;
-    for (0..db.memo.states.len / memo.Table.width) |row| if (passed(db, row)) |kept| {
+    for (0..db.memo.rows) |row| if (passed(db, row)) |kept| {
         a.free(kept.bytes.?);
         kept.bytes = null;
     };
@@ -266,7 +266,7 @@ pub fn empty(db: *CrateDatabase) void {
 
 /// The body at `row` if its bytes are in `passing` still.
 fn passed(db: *CrateDatabase, row: usize) ?*Checked.Kept {
-    const answer = db.memo.found(.checked, row * memo.Table.width + @backingInt(memo.Topic.checked)) orelse return null;
+    const answer = db.memo.found(.checked, row) orelse return null;
     const known: *Checked = @ptrCast(@alignCast(@constCast(answer.body)));
     return if (known.* == .body and known.body.from == null and known.body.bytes != null) &known.body else null;
 }

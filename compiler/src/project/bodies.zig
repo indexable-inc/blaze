@@ -276,7 +276,7 @@ const All = struct {
 fn kept(at: usize, db: *const session.Database) ?All {
     var out: All = .{};
     inline for (.{ .checked, .graph, .graphInConst }, .{ "checked", "graph", "graph_in_const" }) |topic, field| {
-        const answer = db.memo.clean(topic, at * Table.width + @backingInt(@as(Topic, topic)));
+        const answer = db.memo.clean(topic, at);
         if (answer) |x| if (topic == .checked) switch (@as(*const checked.Checked, @ptrCast(@alignCast(x.body))).*) {
             .body => |b| out.checked = b,
             .fault, .refused => {},
