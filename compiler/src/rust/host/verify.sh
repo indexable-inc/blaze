@@ -17,3 +17,8 @@ cd src/rust/host
 zig build-obj -j2 -O ReleaseFast -fPIC -lc oracle.zig -femit-bin="$root/oracle.o"
 rustc +nightly-2026-11-15 -Ccodegen-units=1 -O --crate-type cdylib client.rs -Clink-arg="$root/oracle.o" -o "$root/client.dylib"
 env -i "$root/worker" "$root/client.dylib" "$root/src" "$root/out"
+for arch in x86_64 aarch64; do
+    zig cc -target "$arch-linux-gnu" -O2 -Wall -Werror -c linux.c -o "$root/$arch.o"
+    zig test -j2 -target "$arch-linux-gnu" -lc -fno-emit-bin spawn.zig
+done
+zig cc -target x86_64-windows-gnu -Wall -Werror -c windows.c -o "$root/windows.o"

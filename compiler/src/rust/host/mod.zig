@@ -61,7 +61,7 @@ pub const Runner = struct {
     }
 
     fn spawn(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env, timeout: std.Io.Timeout) !std.process.RunResult {
-        if (builtin.os.tag != .macos) return error.HostConfinementUnavailable;
+        if (builtin.os.tag != .macos and builtin.os.tag != .linux and builtin.os.tag != .windows) return error.HostConfinementUnavailable;
         self.diagnostic = "";
         var args: std.ArrayList(S) = .empty;
         for ([_]S{ self.worker, image, source, out }) |path| {
@@ -72,9 +72,9 @@ pub const Runner = struct {
             try args.append(a, path);
         }
         for ([_]S{ source, image, self.worker }) |path| {
-            if (std.mem.eql(u8, path, out) or (std.mem.startsWith(u8, path, out) and path[out.len] == '/')) return error.OverlappingHostPaths;
+            if (std.mem.eql(u8, path, out) or (std.mem.startsWith(u8, path, out) and std.fs.path.isSep(path[out.len]))) return error.OverlappingHostPaths;
         }
-        if (std.mem.startsWith(u8, out, source) and out[source.len] == '/') return error.OverlappingHostPaths;
+        if (std.mem.startsWith(u8, out, source) and std.fs.path.isSep(out[source.len])) return error.OverlappingHostPaths;
         for (env) |v| {
             if (v.name.len == 0 or std.mem.findAny(u8, v.name, "=\x00") != null or std.mem.findScalar(u8, v.value, 0) != null) return error.InvalidScriptVariable;
             try args.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ v.name, v.value }));
@@ -82,7 +82,8 @@ pub const Runner = struct {
         var clean = std.process.Environ.Map.init(a);
         defer clean.deinit();
         self.diagnostic = self.worker;
-        const result = try std.process.run(a, self.io, .{ .argv = args.items, .timeout = timeout, .environ_map = &clean, .stdout_limit = .limited(4 << 20), .stderr_limit = .limited(1 << 20) });
+        const launch = if (builtin.os.tag == .linux) @import("spawn.zig").run else std.process.run;
+        const result = try launch(a, self.io, .{ .argv = args.items, .timeout = timeout, .environ_map = &clean, .stdout_limit = .limited(4 << 20), .stderr_limit = .limited(1 << 20) });
         self.diagnostic = result.stderr;
         switch (result.term) {
             .exited => |code| switch (code) {
@@ -111,8 +112,8 @@ pub fn Confined(comptime worker: S) type {
 }
 
 test "rust.host runner requires explicit grants" {
-    const callback: *const fn (A, std.Io, []const S, std.Io.Timeout) anyerror!std.process.RunResult = &Confined("/worker").run;
-    try std.testing.expectError(error.ExpectedHostImageSourceAndOutput, callback(std.testing.allocator, std.testing.io, &.{}, .none));
+    const runner = @import("../mono/runner.zig").Runner{ .confined = &Confined("/worker").run };
+    try std.testing.expectError(error.ExpectedHostImageSourceAndOutput, runner.run(std.testing.allocator, std.testing.io, &.{}));
 }
 
 test "rust.host supervised fixture" {
