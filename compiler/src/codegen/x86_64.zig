@@ -292,6 +292,7 @@ const Lower = struct {
     mode: CodegenMode,
     use_count: []const u32 = &.{},
     save_offset: u32 = 0,
+    sysv_save: ?usize = null,
     has_syscall: bool = false,
     refs: *std.ArrayListUnmanaged(Relocation),
     loc: []const Loc = &.{},
@@ -309,6 +310,11 @@ const Lower = struct {
     fn plan(c: *Lower) !void {
         for (c.f.insts.items(.op), 0..) |op, i| switch (op) {
             .stack_alloc => {
+                if (c.f.insts.items(.aux)[i] == ssa.SYSV_SAVE) {
+                    const x = c.f.insts.get(i);
+                    if (c.mode != .native or c.sysv_save != null or x.ty != .ptr or x.lhs != 176 or x.rhs != 16) return error.UnsupportedOp;
+                    c.sysv_save = i;
+                }
                 if (c.strict and c.f.insts.items(.rhs)[i] > 16) return error.FrameTooLarge;
                 c.alignment = @max(c.alignment, c.f.insts.items(.rhs)[i]);
             },
@@ -425,6 +431,13 @@ const Lower = struct {
             try enc.andImm64(b, a, .rsp, -@as(i32, @intCast(c.alignment)));
         }
         for (c.saves, 0..) |r, j| try enc.storeRsp64(b, a, @fromBackingInt(@intCast(r)), @intCast(c.save_offset + j * 8));
+        // Parameter moves can overwrite unnamed arguments before va_start.
+        if (c.sysv_save) |i| {
+            const slot = c.loc[i];
+            if (slot.tag != .stack_obj or slot.val % 16 != 0 or slot.val + 176 > c.frame) return error.UnsupportedOp;
+            for (Config.ARG_REGS, 0..) |r, j| try enc.storeRsp64(b, a, @fromBackingInt(@intCast(r)), @intCast(slot.val + j * 8));
+            for (0..8) |j| try enc.storeRspXmm(b, a, @intCast(j), @intCast(slot.val + 48 + j * 16));
+        }
         try scalar.parameters(c, c.argRegs(), c.shadow());
         if (c.f.ret_type.isVector() or (c.strict and c.f.ret_type.isFloat())) return error.UnsupportedOp;
         const starts = try c.tmp.alloc(usize, c.f.blocks.items.len);

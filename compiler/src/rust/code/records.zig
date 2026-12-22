@@ -17,18 +17,28 @@ pub const Record = struct {
     c: bool,
     enumeration: ?enums.Enum = null,
 
+    pub fn emptyRecord(rec: Record) bool {
+        return rec.enumeration == null and rec.fields.len == 0 and rec.info.size == 0 and rec.info.metadata == .none;
+    }
     pub fn compact(rec: Record) bool {
-        return rec.enumeration == null and rec.fields.len == 2 and (rec.info.size == 2 or rec.info.size == 4 or rec.info.size == 8);
+        return rec.enumeration == null and (rec.fields.len == 1 or rec.fields.len == 2) and (rec.info.size == 1 or rec.info.size == 2 or rec.info.size == 4 or rec.info.size == 8);
+    }
+    pub fn singles(rec: Record) bool {
+        return rec.compact() and rec.fields.len == 2 and rec.fields[0] == ty.Ty.prim(.f32) and rec.fields[1] == ty.Ty.prim(.f32);
     }
     pub fn combine(rec: Record, c: *C, pair_value: Pair) !V {
+        if (rec.fields.len == 1) return pair_value.lo;
         const shift = try c.b.constU64(rec.info.offsets[1] * 8);
-        return c.b.bitOr(pair_value.lo, try c.b.shl(pair_value.hi, shift));
+        const low = if (rec.singles()) try c.b.bitAnd(pair_value.lo, try c.b.constU64(0xffffffff)) else pair_value.lo;
+        return c.b.bitOr(low, try c.b.shl(pair_value.hi, shift));
     }
-    pub fn split(rec: Record, c: *C, id: u32, v: V) !void {
+    pub fn split(rec: Record, c: *C, dest: Slot, v: V) !void {
+        var parts: [2]V = @splat(ssa.NONE);
         for (rec.fields, rec.info.offsets, 0..) |field, off, i| {
-            const int = try lower.Integer.of(c.ts, field);
-            try c.write(id + @as(u32, @intCast(i)), try int.narrow(c.b, try c.b.lsr(v, try c.b.constU64(off * 8))));
+            const int = if (field == ty.Ty.prim(.f32)) lower.Integer{ .bits = 32 } else try lower.Integer.of(c.ts, field);
+            parts[i] = try int.narrow(c.b, try c.b.lsr(v, try c.b.constU64(off * 8)));
         }
+        try store(c, dest, rec, .{ .lo = parts[0], .hi = parts[1] });
     }
     pub fn query(cache: anytype, t: ty.Ty) !Record {
         if (cache.types.tag(t) != .adt) return error.ExpectedRecord;
@@ -51,10 +61,10 @@ pub fn pair(ts: ty.Types, table: ?*const Table, t: ty.Ty, c: bool) !Record {
     if (c and !record.c) return error.GapCRepresentation;
     const info = record.info;
     if (record.compact()) {
-        if (info.offsets.len != 2 or info.offsets[0] != 0 or info.metadata != .none) return error.GapRecordLayout;
+        if (info.offsets.len != record.fields.len or info.offsets[0] != 0 or info.metadata != .none) return error.GapRecordLayout;
         for (record.fields, info.offsets) |field, offset| {
-            const size = @max(1, (try lower.Integer.of(ts, field)).bits / 8);
-            if (size > 4 or offset + size > info.size or offset % size != 0 or info.alignment < size) return error.GapRecordField;
+            const size = if (record.singles()) @as(u8, 4) else @max(1, (try lower.Integer.of(ts, field)).bits / 8);
+            if ((size > 4 and record.fields.len != 1) or size > info.size or offset > info.size - size or offset % size != 0 or info.alignment < size) return error.GapRecordField;
         }
         return record;
     }
@@ -69,7 +79,9 @@ pub fn pair(ts: ty.Types, table: ?*const Table, t: ty.Ty, c: bool) !Record {
 
 pub fn banks(ts: ty.Types, table: ?*const Table, t: ty.Ty, target: lower.calls.Target) !ssa.IrType {
     if (ts.tag(t) != .adt or target == .win64) return .pair64;
-    const fields = (try pair(ts, table, t, true)).fields;
+    const rec = try pair(ts, table, t, true);
+    if (rec.singles()) return .pair_ff;
+    const fields = rec.fields;
     const f = ty.Ty.prim(.f64);
     if (fields[0] == f and fields[1] == f) return .pair_ff;
     if (target != .sysv) return .pair64;
@@ -82,35 +94,65 @@ pub fn read(c: *C, op: g.Operand) !Pair {
         .copy, .move => |p| p,
         .constant => return error.GapRecordConstant,
     };
-    if (p.path.len != 0) return error.GapNestedRecord;
     const s = try c.slot(p);
-    _ = try pair(c.ts, c.records, s.t, false);
-    return .{ .lo = try c.read(s.id), .hi = try c.read(s.id + 1) };
+    const rec = try pair(c.ts, c.records, s.t, false);
+    if (s.derefs == 0 and s.offset == null and s.index == null) return .{ .lo = try c.read(s.id), .hi = if (rec.fields.len == 1) ssa.NONE else try c.read(s.id + 1) };
+    const base = try s.address(c);
+    return .{ .lo = try (try fieldHome(c, rec, base, 0)).load(c.b), .hi = if (rec.fields.len == 1) ssa.NONE else try (try fieldHome(c, rec, base, 1)).load(c.b) };
+}
+
+pub fn fieldHome(c: *C, rec: Record, base: V, index: usize) !@import("places.zig").Home {
+    return .{ .base = base, .offset = @intCast(rec.info.offsets[index]), .size = if (rec.compact()) try @import("places.zig").width(c.ts, rec.fields[index]) else 8 };
+}
+
+pub fn store(c: *C, dest: Slot, rec: Record, parts: Pair) !void {
+    if (dest.derefs == 0 and dest.offset == null and dest.index == null) {
+        try c.write(dest.id, parts.lo);
+        if (rec.fields.len == 2) try c.write(dest.id + 1, parts.hi);
+        return;
+    }
+    const base = try dest.address(c);
+    try (try fieldHome(c, rec, base, 0)).store(c.b, parts.lo);
+    if (rec.fields.len == 2) try (try fieldHome(c, rec, base, 1)).store(c.b, parts.hi);
 }
 
 pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
-    if ((try lookup(c.records, dest.t)).enumeration) |e| return enums.assign(c, dest, e, r);
+    const desc = try lookup(c.records, dest.t);
+    if (desc.enumeration) |e| return enums.assign(c, dest, e, r);
+    if (desc.emptyRecord()) {
+        switch (r) {
+            .use => |op| {
+                if (try c.operandType(op) != dest.t or (op == .constant and op.constant.value != .zero_sized)) return error.InvalidRecord;
+            },
+            .aggregate => |ag| {
+                if (ag.kind != .adt or ag.fields.len != 0) return error.InvalidRecord;
+                const adt = ag.kind.adt;
+                const def = c.ts.get(dest.t).adt;
+                if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or adt.active_field != null) return error.InvalidRecord;
+            },
+            else => return error.GapRecordRvalue,
+        }
+        return;
+    }
     if ((try lookup(c.records, dest.t)).info.size > 16) return assignLarge(c, dest, r);
     const rec = try pair(c.ts, c.records, dest.t, false);
-    if (dest.derefs != 0) return error.GapNestedRecord;
     const parts: Pair = switch (r) {
         .use => |op| blk: {
             if (try c.operandType(op) != dest.t) return error.InvalidAssignment;
             break :blk try read(c, op);
         },
         .aggregate => |ag| blk: {
-            if (ag.kind != .adt or ag.fields.len != 2) return error.InvalidRecord;
+            if (ag.kind != .adt or ag.fields.len != rec.fields.len) return error.InvalidRecord;
             const adt = ag.kind.adt;
             const def = c.ts.get(dest.t).adt;
             if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or adt.active_field != null) return error.InvalidRecord;
             const fields = try lower.range(g.Operand, c.body.operands, ag.fields);
             for (fields, rec.fields) |op, t| if (try c.operandType(op) != t) return error.InvalidField;
-            break :blk .{ .lo = try c.operand(fields[0]), .hi = try c.operand(fields[1]) };
+            break :blk .{ .lo = try c.operand(fields[0]), .hi = if (fields.len == 1) ssa.NONE else try c.operand(fields[1]) };
         },
         else => return error.GapRecordRvalue,
     };
-    try c.write(dest.id, try floats.bits(c.b, parts.lo, .u64));
-    try c.write(dest.id + 1, try floats.bits(c.b, parts.hi, .u64));
+    try store(c, dest, rec, .{ .lo = try floats.bits(c.b, parts.lo, .u64), .hi = if (rec.fields.len == 2) try floats.bits(c.b, parts.hi, .u64) else ssa.NONE });
 }
 
 const Def = @import("../ids.zig").Def;
@@ -146,15 +188,18 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, target_address: usi
     var table: Table = .{};
     const fields = [_]ty.Ty{ .prim(kinds[0]), .prim(kinds[1]) };
     const rec = try sample(a, ts, &table, fields);
-    const word = ty.Ty.prim(.u64);
+    const single = kinds[0] == .f32;
+    const word = ty.Ty.prim(if (single) .u32 else .u64);
     const symbol: @import("../ids.zig").Symbol = @fromBackingInt(1);
     var body = try native.parse(a, "3 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64; 6 copy 2; 7 copy 3; 4 copy 2; goto 1; 8 copy 5; 9 copy 5; 0 sub 8 9; ret");
     const locals = try a.dupe(g.LocalInfo, body.locals);
     body.locals = locals;
+    for ([_]usize{ 0, 2, 3, 8, 9 }) |i| locals[i].ty = word;
     locals[4].ty = rec;
     locals[5].ty = rec;
     const types = try a.alloc(ty.Arg, n + 3);
     @memset(types, .of(.ty, word));
+    if (single) @memset(types[0..n], .of(.ty, .prim(.f32)));
     types[n] = .of(.ty, rec);
     types[n + 2] = .of(.ty, rec);
     const sig = try ts.make(.{ .sig = .{ .abi = symbol, .tys = try ts.list(types), .flags = .{} } });
@@ -167,7 +212,7 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, target_address: usi
         const path: g.Range = .{ .start = @intCast(k), .len = 1 };
         stmts[3 + k].assign.value.use.copy.path = path;
         if (field != word) {
-            const conversion: g.CastKind = if ((try lookup(&table, rec)).compact()) .int_to_int else .transmute;
+            const conversion: g.CastKind = if (!single and (try lookup(&table, rec)).compact()) .int_to_int else .transmute;
             const input = stmts[k].assign.value.use;
             const output = stmts[3 + k].assign.value.use;
             stmts[k].assign.value = .{ .cast = .{ .value = input, .ty = field, .kind = conversion } };
@@ -180,6 +225,7 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, target_address: usi
     @memset(operands, .{ .copy = .of(@fromBackingInt(2)) });
     operands[0] = .{ .copy = .of(@fromBackingInt(6)) };
     operands[1] = .{ .copy = .of(@fromBackingInt(7)) };
+    if (single) @memset(operands[2 .. n + 2], operands[0]);
     operands[n + 2] = .{ .copy = .of(@fromBackingInt(4)) };
     operands[n + 3] = .{ .copy = .of(@fromBackingInt(3)) };
     const blocks = try a.dupe(g.BlockInfo, body.blocks);
@@ -199,6 +245,10 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, target_address: usi
         errdefer std.debug.print("struct {s} {d} {x} {x}\n", .{ @tagName(abi), n, x, y });
         var total: u64 = 1;
         for (0..n) |_| total = total *% 31 +% x;
+        if (single) {
+            try std.testing.expectEqual(@as(u64, @as(u32, @truncate((x +% total) -% (y *% 4)))), run(target_address, x, y));
+            continue;
+        }
         const left = if (floats.kind(fields[0]) != null) std.math.maxInt(u64) else (try lower.Integer.of(ts, fields[0])).mask();
         const right = if (floats.kind(fields[1]) != null) std.math.maxInt(u64) else (try lower.Integer.of(ts, fields[1])).mask();
         try std.testing.expectEqual(((x +% total) & left) -% ((y *% 3 +% y) & right), run(target_address, x, y));
@@ -247,33 +297,39 @@ test "rust.code record field projections preserve both words" {
     const ts: ty.Types = .{ .global = global };
     var table: Table = .{};
     const rec = try sample(a, ts, &table, @splat(.prim(.u64)));
-    var body = try native.parse(a, "2 u64 u64 u64 u64; 3 copy 1; 0 sub 3 3; ret");
-    const locals = try a.dupe(g.LocalInfo, body.locals);
-    body.locals = locals;
-    locals[3].ty = rec;
-    const stmts = try a.dupe(g.Statement, body.statements);
-    body.statements = stmts;
-    stmts[0].assign.value = .{ .aggregate = .{ .kind = .{ .adt = .{ .def = ts.get(rec).adt.def, .variant = 0, .args = .no_args } }, .fields = .{ .len = 2 } } };
-    stmts[1].assign.value.binary.lhs.copy.path.len = 1;
-    stmts[1].assign.value.binary.rhs.copy.path = .{ .start = 1, .len = 1 };
-    body.operands = &.{ .{ .copy = .of(@fromBackingInt(1)) }, .{ .copy = .of(@fromBackingInt(2)) } };
-    body.projections = &.{ .{ .field = .{ .index = 0, .ty = .prim(.u64) } }, .{ .field = .{ .index = 1, .ty = .prim(.u64) } } };
-    var module: @import("../../ir/ssa/mod.zig").Module = .{};
-    const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table }));
-    var code = try native.publish(a, &module);
-    defer code.deinit();
-    const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, id);
-    var random = std.Random.DefaultPrng.init(144);
-    const rng = random.random();
-    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer scratch.deinit();
-    for (0..2048) |_| {
-        defer _ = scratch.reset(.retain_capacity);
-        const x = rng.int(u64);
-        const y = rng.int(u64);
-        const expected = try eval.program(scratch.allocator(), ts, &body, &.{ x, y }, &.{}, 100, .{ .table = &table });
-        try std.testing.expectEqual(@as(u128, x -% y), expected);
-        try std.testing.expectEqual(expected, @as(u128, run(x, y)));
+    for (1..3) |arity| {
+        if (arity == 1) {
+            const fields = &[_]ty.Ty{.prim(.u64)};
+            try table.put(a, rec, .{ .fields = fields, .c = true, .info = try layout.record(a, &.{layout.primitive(.u64)}, .{ .c = true }) });
+        } else _ = try sample(a, ts, &table, @splat(.prim(.u64)));
+        var body = try native.parse(a, "2 u64 u64 u64 u64; 3 copy 1; 0 sub 3 3; ret");
+        const locals = try a.dupe(g.LocalInfo, body.locals);
+        body.locals = locals;
+        locals[3].ty = rec;
+        const stmts = try a.dupe(g.Statement, body.statements);
+        body.statements = stmts;
+        stmts[0].assign.value = .{ .aggregate = .{ .kind = .{ .adt = .{ .def = ts.get(rec).adt.def, .variant = 0, .args = .no_args } }, .fields = .{ .len = @intCast(arity) } } };
+        stmts[1].assign.value.binary.lhs.copy.path.len = 1;
+        if (arity == 1) stmts[1].assign.value.binary.rhs.copy = .of(@fromBackingInt(2)) else stmts[1].assign.value.binary.rhs.copy.path = .{ .start = 1, .len = 1 };
+        body.operands = &.{ .{ .copy = .of(@fromBackingInt(1)) }, .{ .copy = .of(@fromBackingInt(2)) } };
+        body.projections = &.{ .{ .field = .{ .index = 0, .ty = .prim(.u64) } }, .{ .field = .{ .index = 1, .ty = .prim(.u64) } } };
+        var module: @import("../../ir/ssa/mod.zig").Module = .{};
+        const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table }));
+        var code = try native.publish(a, &module);
+        defer code.deinit();
+        const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, id);
+        var random = std.Random.DefaultPrng.init(144);
+        const rng = random.random();
+        var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer scratch.deinit();
+        for (0..2048) |_| {
+            defer _ = scratch.reset(.retain_capacity);
+            const x = rng.int(u64);
+            const y = rng.int(u64);
+            const expected = try eval.program(scratch.allocator(), ts, &body, &.{ x, y }, &.{}, 100, .{ .table = &table });
+            try std.testing.expectEqual(@as(u128, x -% y), expected);
+            try std.testing.expectEqual(expected, @as(u128, run(x, y)));
+        }
     }
 }
 
@@ -334,7 +390,7 @@ test {
     _ = @import("large_oracle.zig");
 }
 
-test "rust.code C small integer records enter through registers and stack" {
+test "rust.code C small records enter through registers and stack" {
     const native = @import("native_test.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -343,36 +399,96 @@ test "rust.code C small integer records enter through registers and stack" {
     try global.init(a);
     defer global.deinit();
     const ts: ty.Types = .{ .global = global };
-    const Small = extern struct { a: u8, b: u32 };
-    var table: Table = .{};
-    const small = try sample(a, ts, &table, .{ .prim(.u8), .prim(.u32) });
-    var body = try native.parse(a, "9 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64; 0 copy 1; ret");
-    const locals = try a.dupe(g.LocalInfo, body.locals);
-    body.locals = locals;
-    locals[0].ty = small;
-    locals[1].ty = small;
-    locals[9].ty = small;
-    body.projections = &.{ .{ .field = .{ .index = 0, .ty = .prim(.u8) } }, .{ .field = .{ .index = 1, .ty = .prim(.u32) } } };
-    body.operands = &.{ .{ .copy = .{ .local = @fromBackingInt(9), .path = .{ .len = 1 } } }, .{ .copy = .{ .local = @fromBackingInt(1), .path = .{ .start = 1, .len = 1 } } } };
-    const st = try a.dupe(g.Statement, body.statements);
-    body.statements = st;
-    st[0].assign.value = .{ .aggregate = .{ .kind = .{ .adt = .{ .def = ts.get(small).adt.def, .variant = 0, .args = .no_args } }, .fields = .{ .len = 2 } } };
-    const host = @import("builtin").cpu.arch;
-    inline for (if (host == .aarch64) [_]lower.calls.Target{ .apple_arm64, .aapcs64 } else [_]lower.calls.Target{ .sysv, .win64 }) |target| {
-        var module: ssa.Module = .{};
-        const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .export_c = true, .target = target }));
-        var code = try native.publishAbi(a, &module, target);
-        defer code.deinit();
-        const cc: std.lang.CallingConvention = if (target == .win64) .{ .x86_64_win = .{} } else .c;
-        const run = try code.getFn(*const fn (Small, u64, u64, u64, u64, u64, u64, u64, Small) callconv(cc) Small, id);
-        var random = std.Random.DefaultPrng.init(100);
-        const rng = random.random();
-        for (0..2048) |_| {
-            const x = Small{ .a = rng.int(u8), .b = rng.int(u32) };
-            const y = Small{ .a = rng.int(u8), .b = rng.int(u32) };
-            const actual = run(x, 0, 1, 2, 3, 4, 5, 6, y);
-            try std.testing.expectEqual(y.a, actual.a);
-            try std.testing.expectEqual(x.b, actual.b);
+    inline for (.{ false, true }) |fp| {
+        const Small = if (fp) extern struct { a: f32, b: f32 } else extern struct { a: u8, b: u32 };
+        const Fill = if (fp) f64 else u64;
+        const first: ty.Ty = .prim(if (fp) .f32 else .u8);
+        const second: ty.Ty = .prim(if (fp) .f32 else .u32);
+        var table: Table = .{};
+        const small = try sample(a, ts, &table, .{ first, second });
+        var body = try native.parse(a, "9 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64; 0 copy 1; ret");
+        const locals = try a.dupe(g.LocalInfo, body.locals);
+        body.locals = locals;
+        locals[0].ty = small;
+        locals[1].ty = small;
+        locals[9].ty = small;
+        if (fp) {
+            for (locals[2..9]) |*l| l.ty = .prim(.f64);
+        }
+        body.projections = &.{ .{ .field = .{ .index = 0, .ty = first } }, .{ .field = .{ .index = 1, .ty = second } } };
+        body.operands = &.{ .{ .copy = .{ .local = @fromBackingInt(9), .path = .{ .len = 1 } } }, .{ .copy = .{ .local = @fromBackingInt(1), .path = .{ .start = 1, .len = 1 } } } };
+        const st = try a.dupe(g.Statement, body.statements);
+        body.statements = st;
+        st[0].assign.value = .{ .aggregate = .{ .kind = .{ .adt = .{ .def = ts.get(small).adt.def, .variant = 0, .args = .no_args } }, .fields = .{ .len = 2 } } };
+        const host = @import("builtin").cpu.arch;
+        inline for (if (host == .aarch64) [_]lower.calls.Target{ .apple_arm64, .aapcs64 } else [_]lower.calls.Target{ .sysv, .win64 }) |target| {
+            var module: ssa.Module = .{};
+            const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .export_c = true, .target = target }));
+            var code = try native.publishAbi(a, &module, target);
+            defer code.deinit();
+            const cc: std.lang.CallingConvention = if (target == .win64) .{ .x86_64_win = .{} } else .c;
+            const run = try code.getFn(*const fn (Small, Fill, Fill, Fill, Fill, Fill, Fill, Fill, Small) callconv(cc) Small, id);
+            var random = std.Random.DefaultPrng.init(100);
+            const rng = random.random();
+            for (0..2048) |_| {
+                const x = if (fp) Small{ .a = rng.float(f32), .b = rng.float(f32) } else Small{ .a = rng.int(u8), .b = rng.int(u32) };
+                const y = if (fp) Small{ .a = rng.float(f32), .b = rng.float(f32) } else Small{ .a = rng.int(u8), .b = rng.int(u32) };
+                const actual = run(x, 0, 1, 2, 3, 4, 5, 6, y);
+                try std.testing.expectEqual(y.a, actual.a);
+                try std.testing.expectEqual(x.b, actual.b);
+            }
         }
     }
+}
+
+test "rust.code scalar record arguments and returns preserve the field" {
+    const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} ";
+    inline for (.{
+        "struct Number { value:i32 } fn pass(n:Number)->Number { n } fn f()->i32{ pass(Number { value: 37 }).value }",
+        "struct Number { value:i32 } fn put(n:&mut Number,v:Number){*n=v;} fn f()->i32{let mut x=Number{value:0}; put(&mut x,Number{value:37});x.value}",
+        "struct Number { value:i32 } fn make()->Number{Number{value:37}} fn put(n:&mut Number){*n=make();} fn f()->i32{let mut x=Number{value:0}; put(&mut x);x.value}",
+        "struct Empty {} fn pass(e:Empty)->Empty { e } fn take(e:Empty,n:i32)->i32{n} fn f()->i32{ take(pass(Empty {}),37) }",
+    }) |source| try @import("dispatch.zig").expectSource(traits ++ source, 37);
+}
+
+pub fn evalTuple(frame: *eval.Frame, dst: eval.Slot, fields: g.Range) !void {
+    if (frame.ts.tag(dst.t) != .tuple) return error.InvalidAssignment;
+    const args = try lower.range(g.Operand, frame.body.operands, fields);
+    const types = frame.ts.items(frame.ts.get(dst.t).tuple.elems);
+    if (args.len != types.len) return error.InvalidAssignment;
+    if (dst.t == ty.Ty.unit) return;
+    const info = try frame.shape(dst.t);
+    var bits: [2]u128 = undefined;
+    for (args, types, 0..) |op, t, i| {
+        const v = try frame.operand(op);
+        if (v.t != t.term()) return error.InvalidField;
+        bits[i] = v.bits;
+    }
+    for (types, info.offsets, bits) |t, off, v| try frame.write(.{ .address = try frame.mem.offset(dst.address, off), .t = t.term() }, v);
+}
+
+test "rust.code tuple assignments read aliased fields before writing" {
+    const native = @import("native_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const word = ty.Ty.prim(.u64);
+    const pair_t = try ts.make(.{ .tuple = .{ .elems = try ts.list(&.{ .of(.ty, word), .of(.ty, word) }) } });
+    var body = try native.parse(a, "2 u64 u64 u64 u64 u64; 3 copy 1; 3 copy 2; 4 copy 3; 0 sub 4 4; ret");
+    const locals = try a.dupe(g.LocalInfo, body.locals);
+    body.locals = locals;
+    locals[3].ty = pair_t;
+    locals[4].ty = pair_t;
+    const st = try a.dupe(g.Statement, body.statements);
+    body.statements = st;
+    body.projections = &.{ .{ .field = .{ .index = 0, .ty = word } }, .{ .field = .{ .index = 1, .ty = word } } };
+    body.operands = &.{ .{ .copy = .of(@fromBackingInt(1)) }, .{ .copy = .of(@fromBackingInt(2)) }, .{ .copy = .{ .local = @fromBackingInt(3), .path = .{ .start = 1, .len = 1 } } }, .{ .copy = .{ .local = @fromBackingInt(3), .path = .{ .len = 1 } } } };
+    for (st[0..2], 0..) |*s, i| s.assign.value = .{ .aggregate = .{ .kind = .tuple, .fields = .{ .start = @intCast(2 * i), .len = 2 } } };
+    st[3].assign.value.binary.lhs.copy.path.len = 1;
+    st[3].assign.value.binary.rhs.copy.path = .{ .start = 1, .len = 1 };
+    try native.runCases(ts, &body, false);
 }

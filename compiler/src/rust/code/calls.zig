@@ -35,7 +35,8 @@ pub const Entry = struct {
         const result = c.body.locals[0].ty;
         if (e.c_abi and c.ts.tag(result) == .adt) {
             const rec = try records_api.lookup(c.records, result);
-            if (rec.compact()) return c.b.ret(try rec.combine(c, .{ .lo = try c.read(0), .hi = try c.read(1) }));
+            if (rec.fields.len == 1 and rec.compact()) return c.b.ret(try c.read(0));
+            if (rec.compact() and e.result == null) return c.b.ret(try floats.bits(c.b, try rec.combine(c, .{ .lo = try c.read(0), .hi = try c.read(1) }), c.b.ret_type));
         }
         if (e.indirect) |ptr| {
             try arrays.copy(c, c.body.locals[0].ty, ptr, c.homes.?[0].base);
@@ -67,11 +68,18 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
         if (plan.c and n == 1 and c.ts.tag(local.ty) == .adt) {
             const rec = try records_api.lookup(c.records, local.ty);
             if (rec.compact()) {
-                const value = if (try cursor.compact(plan.target.?, rec)) |s| try s.load(c.b, area) else blk: {
+                const fp = rec.singles() and plan.target != .win64;
+                const stack = if (fp) try cursor.singles(plan.target.?) else try cursor.compact(plan.target.?, rec);
+                if (fp and stack == null and plan.target != .sysv) {
+                    for (0..2) |k| try c.write(@intCast(i * lower.stride + k), try floats.bits(c.b, args[index + k], .u64));
+                    index += 2;
+                    continue;
+                }
+                const value = if (stack) |s| try s.load(c.b, area) else blk: {
                     defer index += 1;
                     break :blk args[index];
                 };
-                try rec.split(c, @intCast(i * lower.stride), value);
+                try rec.split(c, .{ .id = @intCast(i * lower.stride), .t = local.ty }, try floats.bits(c.b, value, .u64));
                 continue;
             }
             const src = if (try cursor.memory(plan.target.?, c.ts, local.ty, c.records)) |slot|
@@ -111,7 +119,7 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
                 defer index += 1;
                 break :blk if (plan.offset(index)) |off| try c.b.load64(args[limit - 1], off) else args[index];
             };
-            if (c.ts.tag(local.ty) == .adt and (try records_api.lookup(c.records, local.ty)).enumeration != null) {
+            if (c.ts.tag(local.ty) == .adt and !(try records_api.large(c.ts, c.records, local.ty)) and n == 1) {
                 try c.write(@intCast(i * lower.stride + j), v);
                 continue;
             }
@@ -150,6 +158,18 @@ const Out = struct {
             if (c.ts.tag(item) == .adt) {
                 const rec = try records_api.lookup(c.records, item);
                 if (rec.compact()) {
+                    if (rec.singles() and o.plan.target != .win64) {
+                        if (try o.cursor.singles(o.plan.target.?)) |s| return s.store(b, o.area, try rec.combine(c, pair));
+                        if (o.plan.target == .sysv) {
+                            o.args[o.index] = try floats.bits(b, try rec.combine(c, pair), .f64);
+                            o.index += 1;
+                        } else {
+                            o.args[o.index] = try floats.bits(b, pair.lo, .f32);
+                            o.args[o.index + 1] = try floats.bits(b, pair.hi, .f32);
+                            o.index += 2;
+                        }
+                        return;
+                    }
                     const value = try rec.combine(c, pair);
                     if (try o.cursor.compact(o.plan.target.?, rec)) |s| return s.store(b, o.area, value);
                     return o.push(b, value);
@@ -194,6 +214,12 @@ const Out = struct {
     }
 };
 
+// A function item carries its instance in its type, including when flow
+// materializes it into a temporary before applying the coercion.
+pub fn checkItem(op: g.Operand) !void {
+    if (op == .constant and op.constant.value != .zero_sized) return error.GapFunctionItem;
+}
+
 pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) !void {
     if (call.unwind != .unreachable_) return error.GapCallUnwind;
     const target = if (call.target) |t| try c.blockId(t) else null;
@@ -201,11 +227,17 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     if ((target == null) != (dest.t == ty.Ty.never)) return error.InvalidDivergingCall;
     const t = try c.operandType(call.callee);
     const operands = try lower.range(g.Operand, c.body.operands, call.args);
+    if (opts.intrinsics) |table| if (table.get(t)) |op| {
+        if (c.ts.tag(t) != .fn_def) return error.GapCallee;
+        try checkItem(call.callee);
+        try @import("intrinsics.zig").emit(c, op, dest, operands);
+        return c.b.jump(target orelse return error.InvalidDivergingCall);
+    };
     const method = try virtual.method(c.vtables, t);
     var callee: ssa.Callee = undefined;
     const sig_id = switch (c.ts.get(t)) {
         .fn_def => blk: {
-            if (call.callee != .constant or call.callee.constant.value != .zero_sized) return error.GapFunctionItem;
+            try checkItem(call.callee);
             if (method) |m| {
                 callee = .{ .indirect = try virtual.target(c, m, operands) };
                 break :blk m.signature;
@@ -234,7 +266,8 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     const result = types[fixed];
     if (result.sort != .ty or result.term() != dest.t) return error.CallResultType;
     var plan = try Plan.init(c.ts, dest.t, is_c, opts);
-    if (plan.result == 2 and call.dest.path.len != 0 and !lower.wide(dest.t) and !slices.fat(c.ts, dest.t)) return error.GapNestedPair;
+    const projected_record = if (call.dest.path.len != 0 and c.ts.tag(dest.t) == .adt and !plan.indirect and plan.result != 0) try records_api.pair(c.ts, c.records, dest.t, is_c) else null;
+    if (plan.result == 2 and call.dest.path.len != 0 and projected_record == null and !lower.wide(dest.t) and !slices.fat(c.ts, dest.t)) return error.GapNestedPair;
     for (operands, 0..) |op, i| {
         const actual = try c.operandType(op);
         if (i < fixed) {
@@ -271,6 +304,8 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             try out.push(b, (try receiver.readPair(c)).lo);
         } else if (is_c) {
             try out.cArgument(c, item, op);
+        } else if (c.ts.tag(item) == .fn_def) {
+            try checkItem(op);
         } else if (item == ty.Ty.unit) {
             if (op == .constant and op.constant.value != .zero_sized) return error.GapConstant;
         } else if (c.ts.tag(item) == .array or (c.ts.tag(item) == .adt and (try records_api.lookup(c.records, item)).info.size > 16)) {
@@ -280,7 +315,12 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             };
             try out.push(b, try floats.bits(b, try slot.address(c), .u64));
         } else if (c.ts.tag(item) == .adt) {
-            if ((try records_api.lookup(c.records, item)).enumeration) |e| {
+            const rec = try records_api.lookup(c.records, item);
+            if (rec.emptyRecord()) {
+                if (op == .constant and op.constant.value != .zero_sized) return error.GapRecordConstant;
+                continue;
+            }
+            if (rec.enumeration) |e| {
                 const src = switch (op) {
                     .copy, .move => |p| try c.slot(p),
                     .constant => return error.GapEnumConstant,
@@ -292,7 +332,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             }
             const record = try records_api.read(c, op);
             try out.push(b, record.lo);
-            try out.push(b, record.hi);
+            if (record.hi != ssa.NONE) try out.push(b, record.hi);
         } else if (slices.fat(c.ts, item)) {
             if (op == .constant) {
                 const pair = try lower.constants.literalSlice(c, op.constant);
@@ -323,10 +363,12 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     signature.variadic = sig.flags.variadic;
     const v = try b.invoke(callee, signature, out.args[0..@min(plan.count, limit)]);
     if (plan.result == 2) {
-        try dest.writePair(c, .{ .lo = try b.load64(result_slot, 0), .hi = try b.load64(result_slot, 8) });
+        const pair = @import("wide.zig").Pair{ .lo = try b.load64(result_slot, 0), .hi = try b.load64(result_slot, 8) };
+        if (projected_record) |rec| try records_api.store(c, dest, rec, pair) else try dest.writePair(c, pair);
     } else if (is_c and !plan.indirect and c.ts.tag(dest.t) == .adt) {
-        if (call.dest.path.len != 0) return error.GapNestedRecord;
-        try (try records_api.lookup(c.records, dest.t)).split(c, dest.id, v);
+        try (try records_api.lookup(c.records, dest.t)).split(c, dest, try floats.bits(b, v, .u64));
+    } else if (projected_record) |rec| {
+        try records_api.store(c, dest, rec, .{ .lo = v, .hi = ssa.NONE });
     } else if (plan.result == 1 and !plan.indirect) {
         const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and !places.pointer(c.ts, dest.t)) try (try Integer.of(c.ts, dest.t)).narrow(b, v) else v;
         try dest.put(c, bits);

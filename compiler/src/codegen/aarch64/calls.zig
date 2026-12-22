@@ -290,7 +290,7 @@ fn vector(self: Calls, i: ValueId, neon: ssa.VectorOp, vectors: []const u5, sum:
     const dst = self.locs[i];
     if (self.mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
     const args = self.func.callArgsOf(i);
-    const reduction: Sum = if (neon == .sum) sum else .wrapping;
+    const reduction: Sum = if (neon == .sum) sum else if (neon == .vmask_u8x16) .bytes else .wrapping;
     const count = neon.arity();
     if (args.len != count) return error.UnsupportedOp;
     const out_reg: u5 = if (neon.vectorResult() and vectors.len != 0) vectors[args[count - 1]] else 0;
@@ -344,6 +344,19 @@ fn vector(self: Calls, i: ValueId, neon: ssa.VectorOp, vectors: []const u5, sum:
         .vmul_u64x2 => blk_mul: {
             try self.code.appendSlice(self.allocator, &enc.mul2D(out_reg, n, m));
             break :blk_mul null;
+        },
+        .vpaddl_u8x16 => 0x6e202800 | (@as(u32, n) << 5) | out_reg,
+        .vmask_u8x16 => blk_mask: {
+            // At each width USRA packs the high half's bits immediately
+            // above the low half's bits. The two low bytes form the mask.
+            try self.code.appendSlice(self.allocator, &.{
+                0x6f090400 | (@as(u32, n) << 5),
+                0x6f191400,
+                0x6f321400,
+                0x6f641400,
+                0x6e034400,
+            });
+            break :blk_mask null;
         },
         .vsum_u64x2 => 0x5ef1b800 | (@as(u32, n) << 5),
         .eq => enc.cmeq16B(out_reg, n, m),

@@ -23,7 +23,7 @@ fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
 }
 
 pub const Slot = struct { address: Pointer, t: ty.Ty, len: ?u64 = null, vtable: ?Pointer = null, variant: ?u32 = null };
-const Value = struct { bits: u128, t: ty.Ty };
+pub const Value = struct { bits: u128, t: ty.Ty };
 
 const Shape = struct { size: u64, alignment: u32, elements: u64 = 0, offsets: [2]i64 = .{ 0, 0 } };
 
@@ -40,6 +40,8 @@ pub const Frame = struct {
     vtables: *virtual.Loaded,
     drops: ?*const dispatch.Table,
     functions: *dispatch.Functions,
+    varargs: ?[]const Value = null,
+    intrinsics: ?*const @import("intrinsics.zig").Table = null,
     checks: ?@import("calls.zig").Checks,
     fuel: *u64,
     elements: std.ArrayList(u128) = .empty,
@@ -88,7 +90,7 @@ pub const Frame = struct {
             if ((try records.lookup(self.table, elem)).info.metadata != .none) return error.GapMetadata;
             return elem;
         }
-        if (self.ts.tag(elem) == .ptr or self.ts.tag(elem) == .ref) return elem;
+        if (self.ts.tag(elem) == .ptr or self.ts.tag(elem) == .ref or self.ts.tag(elem) == .fn_def or self.ts.tag(elem) == .fn_ptr or elem == ty.Ty.unit) return elem;
         if (self.ts.tag(elem) == .array) {
             _ = try self.array(elem);
         } else _ = try Int.storage(self.ts, elem);
@@ -97,24 +99,31 @@ pub const Frame = struct {
 
     pub fn shape(self: *Frame, t: ty.Ty) !Shape {
         if (self.ts.tag(t) == .adt) {
-            if ((try records.lookup(self.table, t)).enumeration) |e| return .{ .size = e.info.size, .alignment = e.info.alignment };
+            const rec = try records.lookup(self.table, t);
+            if (rec.emptyRecord()) return .{ .size = 0, .alignment = rec.info.alignment };
+            if (rec.enumeration) |e| return .{ .size = e.info.size, .alignment = e.info.alignment };
             const info = if (try records.large(self.ts, self.table, t)) (try records.lookup(self.table, t)).info else (try records.pair(self.ts, self.table, t, false)).info;
             return .{ .size = info.size, .alignment = info.alignment, .offsets = .{ 0, 8 } };
         }
         if (self.ts.tag(t) == .fn_ptr) return .{ .size = 8, .alignment = 8 };
         if (slices.fat(self.ts, t)) return .{ .size = 16, .alignment = 8 };
         if (self.ts.tag(t) == .array) return (try self.array(t)).shape;
-        if (t == ty.Ty.unit or t == ty.Ty.never) return .{ .size = 0, .alignment = 1 };
+        if (t == ty.Ty.unit or t == ty.Ty.never or self.ts.tag(t) == .fn_def) return .{ .size = 0, .alignment = 1 };
         if (self.ts.tag(t) == .ptr or self.ts.tag(t) == .ref) {
             _ = try self.pointee(t);
             return .{ .size = 8, .alignment = 8 };
         }
         if (self.ts.tag(t) == .tuple) {
-            const elem = try self.checkedType(t);
-            const info = layout.primitive(self.ts.get(elem).prim);
+            const fields = self.ts.items(self.ts.get(t).tuple.elems);
+            if (fields.len != 2) return error.GapTupleLayout;
+            var info: [2]layout.Layout = undefined;
+            for (fields, 0..) |f, i| {
+                _ = try Int.storage(self.ts, f.term());
+                info[i] = layout.primitive(self.ts.get(f.term()).prim);
+            }
             var scratch: [64]u8 align(8) = undefined;
             var stack = std.heap.FixedBufferAllocator.init(&scratch);
-            const pair = try layout.record(stack.allocator(), &.{ info, layout.primitive(.bool) }, .{});
+            const pair = try layout.record(stack.allocator(), &info, .{});
             return .{ .size = pair.size, .alignment = pair.alignment, .offsets = .{ @intCast(pair.offsets[0]), @intCast(pair.offsets[1]) } };
         }
         _ = try Int.storage(self.ts, t);
@@ -167,8 +176,9 @@ pub const Frame = struct {
                     slot.t = f.ty;
                     continue;
                 }
-                const first = try self.checkedType(slot.t);
-                if (f.index > 1 or f.ty != (if (f.index == 0) first else ty.Ty.bool)) return error.InvalidField;
+                if (self.ts.tag(slot.t) != .tuple) return error.InvalidField;
+                const fields = self.ts.items(self.ts.get(slot.t).tuple.elems);
+                if (f.index >= fields.len or f.ty != fields[f.index].term()) return error.InvalidField;
                 slot.address = try self.mem.offset(slot.address, (try self.shape(slot.t)).offsets[f.index]);
                 slot.t = f.ty;
             },
@@ -262,6 +272,14 @@ pub const Frame = struct {
                 },
                 .constant => |c| {
                     if (c.value == .static or c.value == .bytes) return self.loaded.assign(self, dst, c);
+                    if (self.ts.tag(dst.t) == .adt and (try records.lookup(self.table, dst.t)).emptyRecord()) {
+                        if (c.ty != dst.t or c.value != .zero_sized) return error.InvalidRecord;
+                        return;
+                    }
+                    if (self.ts.tag(dst.t) == .fn_def) {
+                        if (c.ty != dst.t or c.value != .zero_sized) return error.InvalidFunctionItem;
+                        return;
+                    }
                     if (c.value == .zero_sized and dst.t == ty.Ty.unit) return;
                     try self.write(dst, (try self.operand(op)).bits);
                 },
@@ -352,6 +370,7 @@ pub const Frame = struct {
             .thread_local => return error.GapThreadLocal,
             .discriminant => |src| try self.write(dst, try enums.evalDiscriminant(self, try self.place(src))),
             .aggregate => |ag| {
+                if (ag.kind == .tuple) return records.evalTuple(self, dst, ag.fields);
                 if (ag.kind == .adt) return records.evalAggregate(self, dst, ag);
                 if (ag.kind == .raw_ptr) return slices.evalRaw(self, dst, ag);
                 if (ag.kind != .array) return error.GapAggregate;
@@ -398,6 +417,10 @@ pub const Frame = struct {
         const item = try self.functions.callee(self, call.callee);
         if (self.ts.tag(item) != .fn_def) return error.GapCallee;
         const operands = try range(graph.Operand, self.body.operands, call.args);
+        if (self.intrinsics) |table| if (table.get(item)) |op| {
+            try @import("intrinsics.zig").evaluate(self, op, try self.place(call.dest), operands);
+            return call.target orelse error.InvalidDivergingCall;
+        };
         const resolved = if (try virtual.method(self.vtables.registry, item)) |m| try self.vtables.resolve(self, m, operands) else null;
         const callee = bodies.get(if (resolved) |v| v.item else item) orelse return error.GapInstance;
         if (operands.len != callee.args or operands.len >= callee.locals.len) return error.CallArity;
@@ -431,7 +454,7 @@ pub const Frame = struct {
         const locals = try self.a.alloc(?Pointer, callee.locals.len);
         defer self.a.free(locals);
         @memset(locals, null);
-        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .checks = self.checks, .functions = self.functions, .fuel = fuel };
+        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel };
         defer child.elements.deinit(self.a);
         for (locals, 0..) |_, i| try child.live(i);
         // Copy provenance with the argument bytes. Allocation identities stay
@@ -499,7 +522,7 @@ pub fn evalProgram(a: A, ts: ty.Types, body: *const graph.Body, args: []const u1
     return program(a, ts, body, args, bodies, fuel, .{});
 }
 
-pub const Options = struct { checks: ?@import("calls.zig").Checks = null, vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, drops: ?*const dispatch.Table = null };
+pub const Options = struct { varargs: ?[]const Value = null, intrinsics: ?*const @import("intrinsics.zig").Table = null, checks: ?@import("calls.zig").Checks = null, vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, drops: ?*const dispatch.Table = null };
 pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, opts: Options) !u128 {
     var vtables: virtual.Loaded = .{ .registry = opts.vtables };
     defer vtables.deinit(a);
@@ -516,14 +539,21 @@ pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, 
     const locals = try a.alloc(?Pointer, body.locals.len);
     defer a.free(locals);
     @memset(locals, null);
-    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .checks = opts.checks, .functions = &functions };
+    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .varargs = opts.varargs, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions };
     defer frame.elements.deinit(a);
 
     for (locals, 0..) |_, i| try frame.live(i);
-    for (args, 1..) |value, i| try frame.write(.{ .address = locals[i].?, .t = body.locals[i].ty }, value);
+    for (args, 1..) |value, i| {
+        const t = body.locals[i].ty;
+        if ((try frame.shape(t)).size == 0) {
+            if (value != 0) return error.InvalidZeroSizedArgument;
+            continue;
+        }
+        try frame.write(.{ .address = locals[i].?, .t = t }, value);
+    }
     try frame.run(&remaining, bodies, 0);
     const ret = try frame.place(.of(.ret));
-    return if (ret.t == ty.Ty.unit) 0 else frame.read(ret);
+    return if ((try frame.shape(ret.t)).size == 0) 0 else frame.read(ret);
 }
 
 test "rust.code.eval checked overflow branches through a reference and respects storage death" {
