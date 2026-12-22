@@ -32,8 +32,9 @@ pub const unknown: Node = 1;
 /// `guess`: stricter than the language, so a failure through it proves nothing.
 pub const Edge = struct { from: Node, to: Node, guess: bool = false, at: @FieldType(g.BlockInfo, "origin") };
 /// A node with an identity of its own. A placeholder stands for every
-/// lifetime at once, so nothing made before it can depend on it.
-pub const Rigid = struct { node: Node, placeholder: bool = false };
+/// lifetime at once, so nothing made before it can depend on it. A `thread`
+/// one is the address of a thread-local: it outlives nothing but this body.
+pub const Rigid = struct { node: Node, placeholder: bool = false, thread: bool = false };
 /// The records of `typed.Outlives` whose edges exist.
 pub const Paid = IdMap(struct { def: Def, need: outlives.Need, args: T }, void);
 
@@ -1377,7 +1378,14 @@ pub fn Constraints(comptime Q: type) type {
                     if (k != .ptr) return error.GapBorrowType;
                     try s.relate(try s.place(v.place), k.ptr.ty, if (v.mutability == .mut) .exact else .co, 0);
                 },
-                .thread_local => |def| try s.address(def, into),
+                .thread_local => |def| {
+                    try s.address(def, into);
+                    const k = s.ts.get(into);
+                    if (k != .ref) return;
+                    const n = try s.node();
+                    try s.rigid.append(s.a, .{ .node = n, .thread = true });
+                    try s.edge(n, try s.free(k.ref.region));
+                },
                 .cast => |v| try s.cast(v.kind, try s.operand(v.value), into),
                 inline .binary, .checked, .unchecked => |v| {
                     const left = try s.operand(v.lhs);

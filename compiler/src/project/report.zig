@@ -236,6 +236,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .readonly => "this cannot be assigned through a shared reference",
             .borrow_mut => "this cannot be borrowed as `&mut`: it is not mutable",
             .dangling => "this does not live as long as the reference to it",
+            .thread_borrow => "a reference to a thread-local variable outlives the function that made it",
             .arithmetic_may_overflow => "this arithmetic may overflow",
             .divisor_may_be_zero => "this divisor may be zero",
             .index_may_be_outside => "this index may lie outside",

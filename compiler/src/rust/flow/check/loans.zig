@@ -609,7 +609,7 @@ fn Analysis(comptime Q: type) type {
             }
         }
         /// The constraint that let `from` into `to`.
-        fn blame(s: *S, from: Node, to: Node) !void {
+        fn blame(s: *S, code: @FieldType(Fault, "code"), from: Node, to: Node) !void {
             if (s.fault != null or s.c.vague) return;
             const by = try s.a.alloc(u32, s.c.nodes);
             @memset(by, none);
@@ -619,7 +619,7 @@ fn Analysis(comptime Q: type) type {
             while (i < queue.items.len) : (i += 1) {
                 const n = queue.items[i];
                 if (n == to and i != 0) {
-                    s.fault = .{ .code = .lifetime, .origin = s.places.items[by[n]] };
+                    s.fault = .{ .code = code, .origin = s.places.items[by[n]] };
                     return;
                 }
                 var next = s.heads[n];
@@ -646,7 +646,7 @@ fn Analysis(comptime Q: type) type {
                     if (got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
                     if (s.promise(i)[j / 64] >> @truncate(j) & 1 != 0) continue;
                     const to: constrain.Rigid = if (i == rigid.len) .{ .node = constrain.static } else rigid[i];
-                    if (!rigid[j].placeholder and !to.placeholder) try s.blame(rigid[j].node, to.node);
+                    if (!rigid[j].placeholder and !to.placeholder) try s.blame(if (rigid[j].thread) .thread_borrow else .lifetime, rigid[j].node, to.node);
                     return false;
                 }
             }
