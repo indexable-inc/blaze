@@ -93,12 +93,8 @@ pub const Frame = struct {
             else => return error.GapPointerType,
         };
         if (slices.fat(self.ts, t)) return elem;
-        if (self.ts.tag(elem) == .tuple and elem != ty.Ty.unit) {
-            if (!@import("values.zig").registerTuple(self.ts, elem) and (try records.lookup(self.table, elem)).info.metadata != .none) return error.GapMetadata;
-            return elem;
-        }
-        if (self.ts.tag(elem) == .adt) {
-            if ((try records.lookup(self.table, elem)).info.metadata != .none) return error.GapMetadata;
+        if ((self.ts.tag(elem) == .tuple and elem != ty.Ty.unit) or self.ts.tag(elem) == .adt) {
+            try @import("places.zig").thinWith(self.ts, t, self.table);
             return elem;
         }
         if (self.ts.tag(elem) == .ptr or self.ts.tag(elem) == .ref or self.ts.tag(elem) == .fn_def or self.ts.tag(elem) == .fn_ptr or elem == ty.Ty.unit) return elem;
@@ -108,8 +104,9 @@ pub const Frame = struct {
         return elem;
     }
 
-    fn tuple(self: *Frame, t: ty.Ty) ?records.Record {
-        return if (self.table) |table| table.get(t) else null;
+    fn tuple(self: *Frame, t: ty.Ty) !?records.Record {
+        const table = self.table orelse return null;
+        return if (table.contains(t)) try records.lookup(table, t) else null;
     }
 
     pub fn shape(self: *Frame, t: ty.Ty) !Shape {
@@ -130,7 +127,7 @@ pub const Frame = struct {
         }
         if (self.ts.tag(t) == .tuple) {
             const fields = self.ts.items(self.ts.get(t).tuple.elems);
-            if (self.tuple(t)) |rec| return .{ .size = rec.info.size, .alignment = rec.info.alignment, .offsets = if (fields.len == 2) .{ @intCast(rec.info.offsets[0]), @intCast(rec.info.offsets[1]) } else .{ 0, 0 } };
+            if (try self.tuple(t)) |rec| return .{ .size = rec.info.size, .alignment = rec.info.alignment, .offsets = if (fields.len == 2) .{ @intCast(rec.info.offsets[0]), @intCast(rec.info.offsets[1]) } else .{ 0, 0 } };
             if (fields.len != 2) return error.GapTupleLayout;
             var info: [2]layout.Layout = undefined;
             for (fields, 0..) |f, i| {
@@ -194,7 +191,7 @@ pub const Frame = struct {
                 if (self.ts.tag(slot.t) != .tuple) return error.InvalidField;
                 const fields = self.ts.items(self.ts.get(slot.t).tuple.elems);
                 if (f.index >= fields.len or f.ty != fields[f.index].term()) return error.InvalidField;
-                const off = if (self.tuple(slot.t)) |rec| @as(i64, @intCast(rec.info.offsets[f.index])) else (try self.shape(slot.t)).offsets[f.index];
+                const off = if (try self.tuple(slot.t)) |rec| @as(i64, @intCast(rec.info.offsets[f.index])) else (try self.shape(slot.t)).offsets[f.index];
                 slot.address = try self.mem.offset(slot.address, off);
                 slot.t = f.ty;
             },
@@ -336,6 +333,7 @@ pub const Frame = struct {
                 if (dst.t != c.ty) return error.InvalidCastTarget;
                 if (c.kind == .reify_fn) return self.functions.reify(self, dst, c.value);
                 if (c.kind == .unsize or c.kind == .ptr_to_ptr) return slices.evalCast(self, dst, c);
+                if (c.kind == .transmute or c.kind == .witness) if (try self.reinterpret(dst, c.value)) return;
                 const v = try self.operand(c.value);
                 const bits = switch (c.kind) {
                     .int_to_int => blk: {
@@ -409,6 +407,23 @@ pub const Frame = struct {
                 try self.write(dst, @intFromBool((self.checks orelse return error.GapRuntimeCheck).enabled(kind)));
             },
         }
+    }
+
+    /// Bytes keep their provenance, so a pointer may pass through any layout.
+    /// False leaves two scalars to the checked path.
+    fn reinterpret(self: *Frame, dst: Slot, op: graph.Operand) !bool {
+        const p = switch (op) {
+            .copy, .move => |p| p,
+            .constant => return false,
+        };
+        const src = try self.place(p);
+        if (self.ts.tag(src.t) == .prim and self.ts.tag(dst.t) == .prim) return false;
+        const from = try self.shape(src.t);
+        const to = try self.shape(dst.t);
+        if (from.size != to.size) return error.InvalidTransmuteSize;
+        try self.mem.copy(dst.address, src.address, to.size, 1, false);
+        try self.consume(op, src);
+        return true;
     }
 
     fn execute(self: *Frame, stmt: graph.Statement) !void {
