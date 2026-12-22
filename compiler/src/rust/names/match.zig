@@ -88,6 +88,13 @@ const Op = union(enum) {
     accept,
 };
 
+// A metavariable cannot cross the end of its token tree.
+pub fn terminalDollar(v: View, i: u32, end: u32) bool {
+    if (i + 1 == end) return true;
+    const next = v.tokens.tags[i + 1];
+    return next == .r_paren or next == .r_brace or next == .r_bracket or next == .close_none;
+}
+
 const max_depth = 128;
 const Compile = struct {
     a: A,
@@ -110,14 +117,13 @@ const Compile = struct {
         var nullable = true;
         var i = first;
         while (i < last) {
-            if (tags[i] != .dollar) {
+            if (tags[i] != .dollar or terminalDollar(self.pat, i, last)) {
                 try self.emit(.{ .literal = i });
                 nullable = false;
                 i += 1;
                 continue;
             }
             i += 1;
-            if (i >= last) return error.InvalidMatcher;
             if (tt.ident(tags[i])) {
                 if (last - i < 3 or tags[i + 1] != .colon) return error.InvalidMatcher;
                 const name: Symbol = if (std.mem.eql(u8, self.pat.word(i), "_")) .empty else try self.pat.symbols.intern(self.pat.word(i));

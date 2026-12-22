@@ -338,3 +338,70 @@ fn fill(io: Io, base: S, src: S, index: S, cases: []const Case, opts: p.Options,
         }
     }
 }
+
+const toml = @import("../rust/package/toml.zig");
+const Package = @import("../rust/package/model.zig").Package;
+
+fn docsFlag(t: toml.Table, key: S) !bool {
+    const f = t.field(key) orelse return false;
+    if (!f.quoted and f.array == null) {
+        if (std.mem.eql(u8, f.value, "true")) return true;
+        if (std.mem.eql(u8, f.value, "false")) return false;
+    }
+    return error.InvalidDocsFeatureFlag;
+}
+
+/// Called only after names reaches a compile error in the default root.
+/// Replan the dependency graph so optional dependencies and forwarded
+/// requests agree with the new root configuration.
+pub fn docsOptions(a: A, manifest: S, pkg: Package, base: p.Options) !?p.Options {
+    for (try toml.parse(a, manifest)) |table| {
+        if (table.path.len != 4) continue;
+        for (table.path, [_]S{ "package", "metadata", "docs", "rs" }) |part, want| {
+            if (!std.mem.eql(u8, part, want)) break;
+        } else {
+            var opts = base;
+            opts.default_features = !try docsFlag(table, "no-default-features");
+            if (try docsFlag(table, "all-features")) {
+                var all: std.StringArrayHashMapUnmanaged(void) = .empty;
+                var suppressed: std.StringHashMapUnmanaged(void) = .empty;
+                for (pkg.features) |f| {
+                    try all.put(a, f.name, {});
+                    for (f.values) |value| if (std.mem.startsWith(u8, value, "dep:")) {
+                        try suppressed.put(a, value[4..], {});
+                    };
+                }
+                for (pkg.deps) |dep| if (dep.optional and !suppressed.contains(dep.name)) {
+                    try all.put(a, dep.name, {});
+                };
+                opts.features = all.keys();
+            } else if (table.field("features")) |f| {
+                opts.features = f.array orelse return error.InvalidDocsFeatureList;
+            }
+            if (opts.features.len == 0 and opts.default_features) return null;
+            return opts;
+        }
+    }
+    return null;
+}
+
+test "rust.builtin docs feature selection preserves lock mode and optional alias rules" {
+    const t = std.testing;
+    var arena = Arena.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pkg: Package = .{
+        .name = "sample",
+        .version = "1.0.0",
+        .features = &.{.{ .name = "extra", .values = &.{"dep:hidden"} }},
+        .deps = &.{ .{ .name = "hidden", .package = "other", .optional = true }, .{ .name = "visible", .package = "visible", .optional = true } },
+    };
+    const opts = (try docsOptions(a, "[package.metadata.docs.rs]\nfeatures=['extra']\nno-default-features=true", pkg, .{ .use_lock = false })).?;
+    try t.expect(!opts.default_features and !opts.use_lock);
+    try t.expectEqualStrings("extra", opts.features[0]);
+    const all = (try docsOptions(a, "package.metadata.docs.rs.all-features=true", pkg, .{})).?;
+    try t.expectEqual(2, all.features.len);
+    try t.expectEqualStrings("visible", all.features[1]);
+    try t.expect(try docsOptions(a, "[package.metadata.docs.rs]\ntargets=['other']", pkg, .{}) == null);
+    try t.expectError(error.InvalidDocsFeatureList, docsOptions(a, "package.metadata.docs.rs.features=true", pkg, .{}));
+}
