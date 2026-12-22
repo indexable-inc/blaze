@@ -534,6 +534,12 @@ pub fn record(c: anytype, e: Expr, p: *const hir.Path) !?T {
     return known;
 }
 
+/// The type before the last name of a path that starts at a trait, such as `<T as Tr>::Kind::A`.
+pub fn before(c: anytype, e: Expr, p: *const hir.Path) !Base {
+    const found = try chain(c, e, p, p.rest[0 .. p.rest.len - 1]);
+    return .{ .raw = found.raw, .ty = try calls.known(c, try calls.deferProjections(c, e, found.ty)) };
+}
+
 /// The type that `names` lead to from the base of `p`. For a value they are all segments but the last.
 fn chain(c: anytype, e: Expr, p: *const hir.Path, names: []const ids.Symbol) !Base {
     if (comptime !@hasField(@TypeOf(c.q.*), "projection")) return error.ProjectionFacts;
@@ -603,7 +609,12 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
         }
     }
     const written: Base = if (p.rest.len == 1) try typeBase(c, e, p) else try chain(c, e, p, p.rest[0 .. p.rest.len - 1]);
-    const base = try calls.known(c, try calls.deferProjections(c, e, written.ty));
+    var base = try calls.known(c, try calls.deferProjections(c, e, written.ty));
+    // `Matrix::<T, <N as Add<U1>>::Output, <A as Alloc<..>>::Buf<T>>::new`: the values choose among the impls.
+    if (c.ts.flags(written.ty).has_alias and c.ts.flags(base).has_infer) {
+        try calls.solve(c, false);
+        base = try c.table.resolve(base);
+    }
     switch (c.ts.get(base)) {
         .adt => |a| if (c.q.kind(a.def) == .enum_) {
             if (try constructor(c, e, a.def, a.args, name)) |t| {

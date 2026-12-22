@@ -517,7 +517,13 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
         }
     }
     if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "lang")) for (b.pats, 0..) |n, i| {
-        if ((n != .value and n != .path) or !patterns.textual(ts, t.pat_ty[i])) continue;
+        if (n != .value and n != .path) continue;
+        if (!patterns.textual(ts, t.pat_ty[i])) {
+            if (ts.tag(t.pat_ty[i]) == .prim) continue;
+            const e = patterns.compared(b, t, i) orelse continue;
+            const v = try patterns.Constants.value(ts, b, t, q, e) orelse continue;
+            if (!try patterns.spells(ts, v, 0)) continue;
+        }
         if (try constCall(c, .{ .item = try @import("../check/operator.zig").textual(ts, q) })) break;
         // The pattern may stand in a part that no constant reaches.
         if (std.mem.indexOfScalar(bool, parts, false) != null) return error.GapClosureTextPattern;
@@ -543,8 +549,8 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
                 if (q.kind(r.item.def) == .variant) continue;
                 const adt = try q.adt(r.item.def);
                 for (adt.variants[0].fields) |field| {
-                    // A union is made of one field; the others stay unnamed.
-                    if (adt.kind == .union_ and q.name(field) != b.list(x.fields)[0].name) continue;
+                    // A union is made from one field. The others need no value, so nothing names them.
+                    if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "name")) if (adt.kind == .union_ and q.name(field) != b.list(x.fields)[0].name) continue;
                     if (!try @import("../visibility.zig").visible(q, field, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private };
                 }
                 continue;

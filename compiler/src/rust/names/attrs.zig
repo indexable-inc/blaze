@@ -94,15 +94,18 @@ fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
             if (word == known("cfg") or word == known("cfg_attr")) {
                 const name = v.word(start);
                 ranges.clearRetainingCapacity();
-                const keep = cfg.appendActive(temp, v, start, @backingInt(attr.args.end), c.options.cfg, &ranges) catch |err| {
+                var needs: cfg.Needs = .{};
+                const keep = cfg.appendActive(temp, v, start, @backingInt(attr.args.end), c.options.cfg, &ranges, &needs) catch |err| {
                     switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        error.InvalidCfg, error.InvalidCfgVersion => try c.fault(at, .invalid_attribute, name),
+                        error.InvalidCfg => try c.fault(at, .invalid_attribute, name),
                         error.CfgRecursionLimit => try c.fault(at, .recursion_limit, name),
                         else => try c.fault(at, .gap, @errorName(err)),
                     }
                     return null;
                 };
+                // The attributes of the crate decide which features it has, so none of them needs one.
+                if (@backingInt(place.buffer) != 0 or place.node != .none) try c.gate(at, &needs);
                 if (!keep) return null;
                 if (word == known("cfg_attr")) {
                     for (ranges.items) |r| {
@@ -529,7 +532,8 @@ test "rust.names generated attributes preserve paths, arguments and safety" {
     const v = try tt.lex(a, symbols,
         \\cfg_attr(true, unsafe(export_name = "foo"), rustfmt::skip, inline(always))
     , .rust2024);
-    const ranges = (try cfg.expand(a, v, 0, @intCast(v.tokens.tags.len - 1), .{})).?;
+    var needs: cfg.Needs = .{};
+    const ranges = (try cfg.expand(a, v, 0, @intCast(v.tokens.tags.len - 1), .{}, &needs)).?;
     try testing.expectEqual(3, ranges.len);
     for (ranges, [_]Str{ "export_name", "skip", "inline" }, 0..) |r, name, i| {
         const node = try synthetic(a, &t, v, .inner, r);

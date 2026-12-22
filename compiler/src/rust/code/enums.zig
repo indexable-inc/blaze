@@ -40,7 +40,7 @@ pub const Enum = struct {
             types.* = elems;
         }
         var result: Enum = .{ .count = @intCast(variants.len), .variants = variants, .info = try cache.get(t) };
-        if (explicit) result.values = try cache.discriminants(adt, a.args);
+        if (explicit) result.values = try cache.discriminants(adt);
         switch (result.info.tag) {
             // Its tag is no register word.
             .direct => |width| result.memory = width > 8,

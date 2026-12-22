@@ -460,6 +460,8 @@ pub fn Context(comptime Q: type) type {
         fn sizes(c: *C) !void {
             const sized = c.q.lang(.sized) orelse return;
             var proven: std.AutoHashMapUnmanaged(T, void) = .empty;
+            const mark = c.table.owed.items.len;
+            defer calls.place(c, mark, c.b.value);
             var s = types.solve.Solver(Q).init(c.q, &c.table, c.cache, try calls.environment(c));
             for (c.b.locals, c.local_ty) |local, v| {
                 // `items/wf.zig` checks a function's, by `unsized_fn_params`. Nothing checks a closure's yet.
@@ -817,6 +819,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
         const subst = try calls.freshArgs(c, d);
         const raw = if (path.args.len != 0) try associated.explicit(c, e, d, subst, &path.args[0]) else subst;
         try associated.given(c, e, try types.fold.subst(c.ts, try c.q.typeOf(d), raw));
+        // `type A<T> = <T as Tr>::B;` names a struct once the impl of `Tr` is known.
         fixed = try c.table.resolve(try calls.known(c, try fieldType(c, d, subst)));
         if (c.ts.tag(fixed.?) != .adt) return error.RecordAlias;
         d = c.ts.get(fixed.?).adt.def;

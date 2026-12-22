@@ -208,6 +208,28 @@ test "rust.code constants read and write packed fields" {
     try std.testing.expectEqual(0, failed);
 }
 
+// rustc gives each the same answer.
+test "rust.code an integer in a constant holds neither a pointer nor nothing" {
+    const programs = @import("../programs.zig");
+    const head = programs.items ++ "#[lang=\"copy\"] trait Copy{} impl Copy for u32{} impl Copy for usize{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} #[lang=\"sync\"] unsafe auto trait Sync{} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U; union Maybe{no:(),yes:u32} static X:i32=37; ";
+    inline for (.{
+        .{ "const K:u32=unsafe{let n:u32=transmute(Maybe{yes:37}); let m=n; m};", null },
+        .{ "const K:u32=unsafe{let n:u32=transmute(Maybe{no:()}); 37};", null },
+        .{ "const K:u32=unsafe{let n:u32=transmute(Maybe{no:()}); n+1};", "Uninitialized" },
+        .{ "const K:u32=unsafe{let n:usize=transmute(&raw const X); 37};", null },
+        .{ "const K:u32=unsafe{let n:usize=transmute(&raw const X); (n+1) as u32};", "PointerAsInteger" },
+    }) |row| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        errdefer std.debug.print("{s}\n", .{row[0]});
+        if (@as(?[]const u8, row[1])) |fault| {
+            var product: @import("../../mono/mod.zig").Product = .{};
+            const made = @import("../../compile.zig").singleEdition(arena.allocator(), head ++ row[0] ++ "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{K as i32}", null, &product, .rust2024);
+            if (made) |_| return error.TestUnexpectedResult else |err| try std.testing.expectEqualStrings(fault, @errorName(err));
+        } else try programs.expectProgram(head, row[0] ++ " fn f()->i32{K as i32}", 37);
+    }
+}
+
 // The results are the ones of rustc.
 test "rust.code the fields of a packed value end where a reference may point" {
     const items = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} impl<T:PointeeSized> Copy for *mut T{} " ++
@@ -258,6 +280,26 @@ test "rust.code matches constants that hold a pattern type or a raw pointer" {
     inline for (.{
         .{ "fn g(x:&Fault)->i32{match *x{LOW=>1,HIGH=>2,_=>3}} fn f()->i32{g(&fault(5))*100+g(&fault(0x80000001))*10+g(&fault(1))}", 123 },
         .{ "fn g(x:&Raw)->i32{match *x{NULL=>1,TOP=>2,_=>3}} fn f()->i32{let n=1; g(&NULL)*1000+g(&TOP)*100+g(&Raw(&n,3))*10+g(&Raw(unsafe{transmute(0usize)},4))}", 1233 },
+    }) |row| @import("../programs.zig").expectSource(prelude ++ row[0], row[1]) catch |err| {
+        std.debug.print("case {t}: {s}\n", .{ err, row[0] });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
+test "rust.code matches a constant that has strings among its parts" {
+    const prelude =
+        \\#[lang="copy"] trait Copy{} #[lang="drop"] trait Drop{fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T:?Sized>(_: &mut T) {} #[lang="structural_peq"] trait Same{} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\#[lang="eq"] trait Eq<R:?Sized=Self>{fn eq(&self,o:&R)->bool;} impl Eq for str{fn eq(&self,o:&str)->bool{let a:&[u8]=unsafe{transmute(self)}; let b:&[u8]=unsafe{transmute(o)}; match (a,b){([x,y],[z,w])=>*x==*z&&*y==*w,([],[])=>true,_=>false}}}
+        \\enum Source<'a>{Atom(u8,&'a str),Held(i32)} struct Mime<'a>{s:Source<'a>,n:usize} impl Same for Source<'_>{} impl Same for Mime<'_>{} 
+        \\const A:Mime<'static>=Mime{s:Source::Atom(1,"ab"),n:2}; const B:Mime<'static>=Mime{s:Source::Atom(1,"cd"),n:2}; const E:Mime<'static>=Mime{s:Source::Atom(1,""),n:2}; const L:&[&str]=&["ab","cd"];
+        \\const fn m<'a>(w:&'a str,n:usize)->Mime<'a>{Mime{s:Source::Atom(1,w),n}}
+        \\
+    ;
+    var failed: usize = 0;
+    inline for (.{
+        .{ "fn g(x:&Mime)->i32{match *x{A=>1,B=>2,E=>3,_=>4}} fn f()->i32{g(&m(\"ab\",2))*10000+g(&m(\"cd\",2))*1000+g(&m(\"\",2))*100+g(&m(\"ab\",3))*10+g(&Mime{s:Source::Held(1),n:2})}", 12344 },
+        .{ "fn g(x:&[&str])->i32{match x{L=>1,_=>2}} fn f()->i32{g(&[\"ab\",\"cd\"])*100+g(&[\"ab\",\"ce\"])*10+g(&[\"ab\"])}", 122 },
     }) |row| @import("../programs.zig").expectSource(prelude ++ row[0], row[1]) catch |err| {
         std.debug.print("case {t}: {s}\n", .{ err, row[0] });
         failed += 1;

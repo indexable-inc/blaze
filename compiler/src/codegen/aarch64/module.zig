@@ -1,4 +1,5 @@
 const std = @import("std");
+const general = @import("../../fast/general.zig").general;
 const Allocator = std.mem.Allocator;
 const ssa = @import("../../ir/ssa/mod.zig");
 const work_pool = @import("../../fast/work_pool.zig");
@@ -172,7 +173,7 @@ const CompileBatch = struct {
             opt.dispatch(pool, batch.module, order, batch, compile) catch return error.OutOfMemory;
         } else {
             var core: opt.chase.CoreScratch = undefined;
-            core.init(std.heap.smp_allocator);
+            core.init(general);
             defer core.deinit();
             for (order, 0..) |i, k| {
                 if (k + 1 < order.len) opt.prefetch(&batch.module.functions.items[order[k + 1]]);
@@ -236,7 +237,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         const team = if (lease) |owned| owned.pool else null;
         const lanes = if (team) |pool| pool.threadCount() else 1;
         const workers = try scratch.alloc(std.heap.ArenaAllocator, lanes);
-        for (workers) |*arena| arena.* = .init(std.heap.smp_allocator);
+        for (workers) |*arena| arena.* = .init(general);
         defer for (workers) |*arena| arena.deinit();
         const failures = try scratch.alloc(?anyerror, lanes);
         @memset(failures, null);
