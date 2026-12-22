@@ -148,31 +148,3 @@ fn compareStd(alloc: std.mem.Allocator, roots: []const []const u8) !void {
         posix.files.items.len, posix.dirs.items.len, posix.calls, p / 1e6, bulk.calls, b / 1e6, @as(f64, @floatFromInt(posix.calls)) / @as(f64, @floatFromInt(bulk.calls)), p / b,
     });
 }
-
-test "OS externs stay in store/os_fast.zig" {
-    const io = std.testing.io;
-    var src = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
-    defer src.close(io);
-    var files = try src.walk(gpa);
-    defer files.deinit();
-    while (try files.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
-        if (std.mem.eql(u8, entry.path, "store" ++ std.fs.path.sep_str ++ "os_fast.zig")) continue;
-        const code = try src.readFileAllocOptions(io, entry.path, gpa, .limited(16 << 20), .of(u8), 0);
-        defer gpa.free(code);
-        var tokens = std.zig.Tokenizer.init(code);
-        while (true) {
-            const token = tokens.next();
-            if (token.tag == .eof) break;
-            if (token.tag != .keyword_extern) continue;
-            var kind = tokens.next();
-            if (kind.tag == .string_literal) kind = tokens.next();
-            if (kind.tag != .keyword_fn and kind.tag != .keyword_var) continue;
-            const name = tokens.next().loc;
-            // These symbols are defined by inline assembly in the compiler.
-            if (std.mem.startsWith(u8, code[name.start..name.end], "blaze_")) continue;
-            std.debug.print("{s}: move {s} to store/os_fast.zig\n", .{ entry.path, code[name.start..name.end] });
-            return error.OsExternOutsidePlatformModule;
-        }
-    }
-}

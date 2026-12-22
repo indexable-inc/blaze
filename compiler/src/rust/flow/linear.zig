@@ -174,7 +174,8 @@ pub const Plan = struct {
                 inline .array, .slice => |v| v.elem,
                 else => return null,
             },
-            .subslice, .downcast => {},
+            .subslice => |v| t = @import("paths.zig").part(ts, t, v) catch return null,
+            .downcast => {},
         };
         return t;
     }

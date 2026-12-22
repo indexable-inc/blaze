@@ -32,6 +32,11 @@ pub const Convention = struct {
     wide: enum { pair, even_pair, pointer },
     /// A 128-bit integer result: `result_gp`, or all of the first vector register.
     wide_result: enum { gp, vector },
+    /// A 128-bit float: all of one vector register, or behind an address like a large record.
+    quad: enum { vector, pointer },
+    /// Whether the baseline machine converts a 16-bit float to the wider ones and back itself.
+    /// If not, library routines do. They travel in vector registers either way.
+    half: enum { instruction, routine },
     /// Registers of a record of at most 16 bytes: vector ones if all members are one float type,
     /// a class for each 8 bytes, or one integer register for 1, 2, 4 and 8 bytes and memory otherwise.
     records: enum { homogeneous, eightbytes, integer },
@@ -69,6 +74,8 @@ const table = std.EnumArray(Target, Convention).init(.{
         .closes = true,
         .wide = .pair,
         .wide_result = .gp,
+        .quad = .vector,
+        .half = .instruction,
         .records = .homogeneous,
         .large = .pointer,
         .indirect = .{ .register = 8 },
@@ -87,6 +94,8 @@ const table = std.EnumArray(Target, Convention).init(.{
         .closes = true,
         .wide = .even_pair,
         .wide_result = .gp,
+        .quad = .vector,
+        .half = .instruction,
         .records = .homogeneous,
         .large = .pointer,
         .indirect = .{ .register = 8 },
@@ -105,6 +114,8 @@ const table = std.EnumArray(Target, Convention).init(.{
         .closes = false,
         .wide = .pair,
         .wide_result = .gp,
+        .quad = .vector,
+        .half = .routine,
         .records = .eightbytes,
         .large = .stack,
         .indirect = .argument,
@@ -123,6 +134,8 @@ const table = std.EnumArray(Target, Convention).init(.{
         .closes = false,
         .wide = .pointer,
         .wide_result = .vector,
+        .quad = .pointer,
+        .half = .routine,
         .records = .integer,
         .large = .pointer,
         .indirect = .argument,

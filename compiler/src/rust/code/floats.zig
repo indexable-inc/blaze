@@ -18,10 +18,7 @@ pub fn bits(b: *B, v: V, to: ssa.IrType) !V {
     return b.reinterpret(v, to);
 }
 
-fn binary(c: *lower.Context, op: g.BinaryOp, left: g.Operand, right: g.Operand) !V {
-    if (try c.operandType(left) != try c.operandType(right)) return error.FloatOperandMismatch;
-    const x = try c.operand(left);
-    const y = try c.operand(right);
+pub fn binary(c: *lower.Context, op: g.BinaryOp, x: V, y: V) !V {
     const b = c.b;
     return switch (op) {
         .add => b.fadd(x, y),
@@ -47,33 +44,21 @@ pub fn value(c: *lower.Context, dest: ty.Ty, r: g.Rvalue) !?V {
             if (try c.operandType(op) != dest) return error.FloatOperandMismatch;
             return try c.operand(op);
         },
-        .binary => |x| if (kind(try c.operandType(x.lhs)) != null) return try binary(c, x.op, x.lhs, x.rhs),
+        .binary => |x| {
+            const t = try c.operandType(x.lhs);
+            if (kind(t) != null) {
+                if (try c.operandType(x.rhs) != t) return error.FloatOperandMismatch;
+                return try binary(c, x.op, try c.operand(x.lhs), try c.operand(x.rhs));
+            }
+        },
         .unary => |x| if (to != null and x.op == .neg) return try c.b.fneg(try c.operand(x.value)),
         .cast => |x| {
             const src = try c.operandType(x.value);
             const from = kind(src);
             if (from == null and to == null) return null;
-            const b = c.b;
-            if (x.kind == .int_to_float and to != null and lower.wide(src)) return try fromWide(b, try c.pair(x.value), src == ty.Ty.prim(.i128), to.?);
-            const v = try c.operand(x.value);
-            if (x.kind == .float_to_float and from != null and to != null) return try b.convertFloat(v, to.?, false);
-            if (x.kind == .int_to_float and to != null) {
-                const int = try lower.Integer.of(c.ts, src);
-                return try b.convertFloat(try int.extend(b, v), to.?, int.signed);
-            }
-            if (x.kind == .float_to_int and from != null) {
-                if (dest == ty.Ty.bool or dest == ty.Ty.prim(.char)) return error.InvalidCastTarget;
-                const int = try lower.Integer.of(c.ts, dest);
-                const extended = try b.convertFloat(v, .f64, false);
-                const raw = try b.convertFloat(extended, .u64, int.signed);
-                if (int.bits == 64) return raw;
-                const high = (@as(u64, 1) << @intCast(int.bits - @as(u8, @intFromBool(int.signed)))) - 1;
-                const max = try b.constU64(high);
-                const capped = try b.select(.u64, try b.cmp(if (int.signed) .cmp_lt else .cmp_ult, max, raw), max, raw);
-                if (!int.signed) return capped;
-                const min = try b.constU64(~high);
-                return try int.narrow(b, try b.select(.u64, try b.cmp(.cmp_lt, raw, min), min, capped));
-            }
+            if (x.kind == .float_to_float and from != null and to != null) return try c.b.convertFloat(try c.operand(x.value), to.?, false);
+            if (x.kind == .int_to_float and to != null) return try fromInt(c, src, try values.read(c, x.value), to.?);
+            if (x.kind == .float_to_int and from != null) return (try toInt(c, try c.operand(x.value), dest)).word;
             return error.GapFloatCast;
         },
         else => {},
@@ -82,6 +67,33 @@ pub fn value(c: *lower.Context, dest: ty.Ty, r: g.Rvalue) !?V {
     return null;
 }
 
+pub fn fromInt(c: *lower.Context, source: ty.Ty, v: values.Value, to: ssa.IrType) !V {
+    if (lower.wideInteger(source)) return fromWide(c.b, v.pair, source == ty.Ty.prim(.i128), to);
+    const int = try lower.Integer.of(c.ts, source);
+    return c.b.convertFloat(try int.extend(c.b, v.word), to, int.signed);
+}
+
+/// Saturates, and gives 0 for a NaN.
+pub fn toInt(c: *lower.Context, v: V, dest: ty.Ty) !values.Value {
+    if (dest == ty.Ty.bool or dest == ty.Ty.prim(.char)) return error.InvalidCastTarget;
+    const b = c.b;
+    if (lower.wideInteger(dest)) return .{ .pair = try toWide(b, v, dest == ty.Ty.prim(.i128)) };
+    const int = try lower.Integer.of(c.ts, dest);
+    return .{ .word = try clamp(b, int, try b.convertFloat(try b.convertFloat(v, .f64, false), .u64, int.signed)) };
+}
+
+/// From 64 bits to the nearest value of a narrower integer.
+pub fn clamp(b: *B, int: lower.Integer, raw: V) !V {
+    if (int.bits == 64) return raw;
+    const high = (@as(u64, 1) << @intCast(int.bits - @as(u8, @intFromBool(int.signed)))) - 1;
+    const max = try b.constU64(high);
+    const capped = try b.select(.u64, try b.cmp(if (int.signed) .cmp_lt else .cmp_ult, max, raw), max, raw);
+    if (!int.signed) return capped;
+    const min = try b.constU64(~high);
+    return int.narrow(b, try b.select(.u64, try b.cmp(.cmp_lt, raw, min), min, capped));
+}
+
+const values = @import("values.zig");
 const limbs = @import("wide.zig");
 const Pair = limbs.Pair;
 
@@ -108,10 +120,8 @@ fn fromWide(b: *B, x: Pair, signed: bool, to: ssa.IrType) !V {
 
 // Decode the widened source as an integer significand and exponent.
 // The out-of-range paths never issue a trapping conversion.
-pub fn toWide(c: *lower.Context, op: g.Operand, signed: bool) !Pair {
-    if (kind(try c.operandType(op)) == null) return error.InvalidFloatType;
-    const b = c.b;
-    const raw = try bits(b, try b.convertFloat(try c.operand(op), .f64, false), .u64);
+fn toWide(b: *B, v: V, signed: bool) !Pair {
+    const raw = try bits(b, try b.convertFloat(v, .f64, false), .u64);
     const zero = try b.constU64(0);
     const empty: Pair = .{ .lo = zero, .hi = zero };
     const negative = try b.cmp(.cmp_lt, raw, zero);

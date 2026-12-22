@@ -17,7 +17,8 @@ const function = @import("function.zig");
 const compileFunction = function.compileFunction;
 const enc = @import("enc.zig");
 
-const Clobbers = @import("regalloc.zig").Clobbers;
+const regalloc = @import("regalloc.zig");
+const Clobbers = regalloc.Clobbers;
 
 // x18 belongs to the platform. Nothing may keep a value in it across a call.
 const FULL_CALLER_SAVED: u32 = ssa.convention.of(.aapcs64).clobbers.gp | 1 << 18;
@@ -48,6 +49,9 @@ const FnCompiled = struct {
         inline for (.{ r.addresses.items, r.rodata.items, r.globals.items }) |patches| {
             for (patches) |patch| mask |= @as(u32, 1) << patch.rd;
         }
+        for (r.globals.items) |p| if (p.target == .thread) {
+            mask |= regalloc.thread_lost;
+        };
         return mask & FULL_CALLER_SAVED;
     }
 };
@@ -320,12 +324,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
 
     // All relocations use the padded code length.
     const rodata_base_byte: i64 = @as(i64, out.code_words) * 4;
-    const pointers = try allocator.alloc(common.DataPointer, module.data_pointers.items.len);
-    out.data_pointers = pointers;
-    for (pointers, module.data_pointers.items) |*to, from| to.* = .{ .at = from.at, .target = switch (from.target) {
-        .rodata => |offset| .{ .image = @intCast(rodata_base_byte + offset) },
-        .global => |offset| .{ .global = offset },
-    } };
+    try out.linkData(allocator, module, @intCast(rodata_base_byte));
     if (module.rodata.items.len > 0) {
         const pad_words = (module.rodata.items.len + 3) / 4;
         const old_len = out.words.items.len;

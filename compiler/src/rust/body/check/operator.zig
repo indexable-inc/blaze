@@ -9,6 +9,7 @@ const scope = @import("scope.zig");
 const ops = @import("ops.zig");
 const T = ty.Term;
 const E = h.Expr;
+const Def = @import("../../ids.zig").Def;
 const eq = @import("../../types/relate.zig").eq;
 
 const Pair = struct { regular: L, assign: L };
@@ -71,7 +72,7 @@ pub fn of(op: h.Op, assign: bool) Operator {
     };
 }
 
-pub fn traitOf(q: anytype, item: L) ?@import("../../ids.zig").Def {
+pub fn traitOf(q: anytype, item: L) ?Def {
     return switch (item) {
         inline .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .bitand_assign, .bitor_assign, .bitxor_assign, .shl_assign, .shr_assign, .eq, .partial_ord, .index, .index_mut, .neg, .not, .deref, .deref_mut => |tag| q.lang(tag),
         else => null,
@@ -89,7 +90,8 @@ pub fn takes(c: anytype, op: h.Op, assign: bool, left: T) !?T {
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return null;
     // A `with` in scope can supply another impl.
     if (c.scopes.now != null or open(c, left)) return null;
-    const tr = traitOf(c.q, of(op, assign).trait) orelse return error.MissingOperatorTrait;
+    // Without the trait no impl says what it takes.
+    const tr = traitOf(c.q, of(op, assign).trait) orelse return null;
     const right = try c.table.fresh(.ty, .general);
     const goal = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = try c.ts.list(&.{ .of(.ty, left), .of(.ty, right) }), .regions = 0, .constness = .not, .polarity = .positive } });
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
@@ -229,7 +231,7 @@ pub fn decide(c: anytype) !void {
     }
 }
 
-pub fn method(q: anytype, tr: @import("../../ids.zig").Def, name: []const u8) !@import("../../ids.zig").Def {
+pub fn method(q: anytype, tr: Def, name: []const u8) !Def {
     for ((try q.trait(tr)).items) |id| if (q.kind(id) == .assoc_fn and std.mem.eql(u8, q.text(q.name(id)), name)) return id;
     return error.OperatorMethod;
 }
@@ -332,19 +334,92 @@ pub fn mutable(c: anytype, e: E, base: T) !void {
     try @import("associated.zig").traitBound(c, e, tr, args);
 }
 
-// A candidate may require mutable access at the end of a chain. Earlier
-// probes must not require mutable deref until the winning receiver is known.
-pub fn makeMutable(c: anytype, e: E, initial: T, start: usize) !void {
-    if (comptime !@hasField(@TypeOf(c.*), "changes")) return error.MutableTraitAutoderef;
-    var base = initial;
-    for (c.changes.items[start..]) |*change| {
-        if (change.expr != e or change.adjustment.kind != .deref) return error.MethodAdjustmentOrder;
-        if (change.adjustment.kind.deref != null) {
-            try mutable(c, e, base);
-            change.adjustment.kind.deref = .mut;
+/// The place that `e` is a part of or is reached through.
+fn beneath(c: anytype, e: E) ?E {
+    return switch (c.b.exprs[@backingInt(e)]) {
+        .field => |x| x.value,
+        .member => |x| x.value,
+        .index => |x| x.value,
+        .unary => |x| if (x.op == .deref) x.value else null,
+        else => null,
+    };
+}
+
+/// The place `top` turned out to be borrowed to change it, so each overloaded step to it must allow that.
+/// A step whose type has no mutable form stays shared, and the access check refuses the borrow.
+/// `to` is where the changes of `top` and of what is below it end.
+pub fn mutate(c: anytype, s: anytype, at: E, top: E, to: usize) !void {
+    var e = top;
+    const from = c.spans[@backingInt(top)].from;
+    // The changes of a place come after those of the places below it.
+    var k = to;
+    // The operator that borrows `e`, once it is a mutable one.
+    var borrower: ?E = null;
+    while (true) {
+        // A dereference is decided by the type before it, which the change before it holds.
+        var open_step: ?usize = null;
+        scan: while (k > from) : (k -= 1) {
+            const change = &c.changes.items[k - 1];
+            if (change.expr != e) {
+                var below = beneath(c, e);
+                while (below) |b| : (below = beneath(c, b)) if (change.expr == b) break :scan;
+                continue;
+            }
+            if (open_step) |i| try stepMutable(c, s, at, change.adjustment.target, i);
+            open_step = null;
+            switch (change.adjustment.kind) {
+                .deref => |overloaded| if (overloaded) |m| {
+                    if (m == .not) open_step = k - 1;
+                },
+                .borrow => |*b| if (borrower != null) {
+                    b.mutability = .mut;
+                    change.adjustment.target = try ops.reference(c.ts, c.ts.get(change.adjustment.target).ref.ty, .mut);
+                    borrower = null;
+                },
+                .witness => if (borrower != null) return error.GapMutableWitnessPlace,
+                else => {},
+            }
         }
-        base = change.adjustment.target;
+        if (open_step) |i| try stepMutable(c, s, at, c.expr_ty[@backingInt(e)], i);
+        // Its operand types are still open, so its borrows are not recorded yet.
+        if (borrower) |b| for (c.operators.items) |*u| if (u.at == b) {
+            if (u.lhs.own != null) return error.GapMutableWitnessPlace;
+            u.op.lhs = .mutable;
+        };
+        borrower = null;
+        const next = beneath(c, e) orelse return;
+        const tr: ?L = switch (c.b.exprs[@backingInt(e)]) {
+            .index => .index_mut,
+            .unary => .deref_mut,
+            else => null,
+        };
+        const r = c.resolution[@backingInt(e)];
+        if (tr) |l| if (r == .item) if (try mutableItem(c, s, at, l, r.item.args)) |item| {
+            c.resolution[@backingInt(e)] = .{ .item = .{ .def = item, .args = r.item.args } };
+            borrower = e;
+        };
+        e = next;
     }
+}
+
+/// The same for a place whose own conversions already allow the change.
+pub fn mutateValue(c: anytype, e: E) !void {
+    if (beneath(c, e) == null) return;
+    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
+    try mutate(c, &s, e, e, c.spans[@backingInt(e)].to);
+}
+
+fn stepMutable(c: anytype, s: anytype, at: E, base: T, i: usize) !void {
+    if (try mutableItem(c, s, at, .deref_mut, try c.ts.list(&.{.of(.ty, base)})) != null) c.changes.items[i].adjustment.kind.deref = .mut;
+}
+
+/// The method of the operator trait `l` for these operands, which then must hold, or null where it cannot.
+fn mutableItem(c: anytype, s: anytype, at: E, l: L, args: T) !?Def {
+    const tr = traitOf(c.q, l) orelse return error.MissingOperatorTrait;
+    var seen: @import("../../map.zig").Map(T, bool) = .empty;
+    if (!try s.mayApply(try s.traitGoal(tr, args), &seen)) return null;
+    try @import("associated.zig").traitBound(c, at, tr, args);
+    return try method(c.q, tr, @tagName(l));
 }
 
 const solver = @import("../../types/solve/root.zig");
@@ -354,6 +429,8 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
     defer calls.place(c, mark, e);
     var base = initial;
     const mut = mutating(c, e);
+    // A field that this body may not name does not stand in the way of one behind a deref.
+    var hidden: ?T = null;
     for (0..64) |_| {
         base = try calls.known(c, base);
         switch (c.ts.get(base)) {
@@ -368,7 +445,12 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
                 return elems[i].term();
             },
             .adt => {
-                if (try @import("mod.zig").project(c, e, base, x.name)) |value| return value;
+                if (try @import("mod.zig").project(c, e, base, x.name)) |found| switch (found) {
+                    .value => |value| return value,
+                    .private => if (hidden == null) {
+                        hidden = base;
+                    },
+                };
             },
             .ref => |r| {
                 base = c.table.shallow(r.ty);
@@ -377,14 +459,18 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
             },
             .param, .dynamic => {},
             .infer => return error.InferredFieldReceiver,
-            else => return c.fault(e, .no_field, base, .err),
+            else => return missing(c, e, base, hidden),
         }
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
-        const next = try deref(c, &s, base) orelse return c.fault(e, .no_field, base, .err);
+        const next = try deref(c, &s, base) orelse return missing(c, e, base, hidden);
         try step(c, e, x.value, base, next, mutability(if (mut) .mutable else .shared));
         base = next;
     }
     return error.FieldDerefDepth;
+}
+
+fn missing(c: anytype, e: E, last: T, hidden: ?T) !T {
+    return if (hidden) |t| c.fault(e, .private, t, .err) else c.fault(e, .no_field, last, .err);
 }
 
 /// Whether dereferencing `from` arrives at what the shared reference `to` points at.

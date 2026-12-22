@@ -134,6 +134,8 @@ pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: [
     var queue = Queue{ .ids = try allocator.alloc(ssa.FnId, functions.len), .marks = remap };
     defer allocator.free(queue.ids);
     for (roots) |root| try queue.visit(root);
+    // Nothing here follows data, so whatever it names stays.
+    for (module.data_pointers.items) |p| if (p.target == .function) try queue.visit(p.target.function);
 
     const Slot = struct {
         off: u32,
@@ -190,6 +192,37 @@ pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: [
     defer allocator.free(pinned);
     @memset(pinned, false);
     for (roots) |root| pinned[root] = true;
+    for (module.data_pointers.items) |p| if (p.target == .function) {
+        pinned[p.target.function] = true;
+    };
+    const Marks = struct {
+        slots: []const Slot,
+        next_unvisited: []usize,
+        entries: @TypeOf(entries),
+        referenced: *l1.DenseBitset,
+        pinned: []bool,
+        queue: *Queue,
+
+        /// Keeps the functions of every slot that overlaps these bytes.
+        fn span(m: @This(), off: u32, width: u32) !void {
+            const list = m.slots;
+            const end = @as(u64, off) + width;
+            if (list.len == 0 or off > list[list.len - 1].off +| 3 or end <= list[0].off) return;
+            // A four-byte slot starting up to three bytes earlier also overlaps.
+            const start = std.sort.lowerBound(Slot, list, off -| 3, Slot.compare);
+            var cursor = Slot.find(m.next_unvisited, start);
+            while (cursor < list.len and list[cursor].off < end) {
+                const slot = list[cursor];
+                m.referenced.set(slot.index);
+                try m.queue.visit(m.entries[slot.index].callee);
+                m.pinned[m.entries[slot.index].callee] = true;
+                m.next_unvisited[cursor] = Slot.find(m.next_unvisited, cursor + 1);
+                cursor = m.next_unvisited[cursor];
+            }
+        }
+    };
+    const marks: Marks = .{ .slots = slots, .next_unvisited = next_unvisited, .entries = entries, .referenced = &referenced, .pinned = pinned, .queue = &queue };
+    for (module.data_pointers.items) |p| if (p.tables.len != 0) try marks.span(p.tables.offset, p.tables.len);
     var head: usize = 0;
     while (head < queue.len) : (head += 1) {
         for (rows[queue.ids[head]].refs) |ref| switch (ref) {
@@ -198,22 +231,7 @@ pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: [
                 try queue.visit(id);
                 pinned[id] = true;
             },
-            .span => |span| {
-                const off = span.off;
-                const end = @as(u64, off) + span.width;
-                if (off > slots[slots.len - 1].off +| 3 or end <= slots[0].off) continue;
-                // A four-byte slot starting up to three bytes earlier also overlaps.
-                const start = std.sort.lowerBound(Slot, slots, off -| 3, Slot.compare);
-                var cursor = Slot.find(next_unvisited, start);
-                while (cursor < slots.len and slots[cursor].off < end) {
-                    const slot = slots[cursor];
-                    referenced.set(slot.index);
-                    try queue.visit(entries[slot.index].callee);
-                    pinned[entries[slot.index].callee] = true;
-                    next_unvisited[cursor] = Slot.find(next_unvisited, cursor + 1);
-                    cursor = next_unvisited[cursor];
-                }
-            },
+            .span => |span| try marks.span(span.off, span.width),
         };
     }
 
@@ -231,5 +249,8 @@ pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: [
         kept += 1;
     }
     module.vtable_entries.items.len = kept;
+    for (module.data_pointers.items) |*p| if (p.target == .function) {
+        p.target.function = aliases[p.target.function];
+    };
     return remap;
 }

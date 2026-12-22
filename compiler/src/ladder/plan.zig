@@ -1,0 +1,184 @@
+//! The shortest way to more crates that compile whole: which causes to fix together, best first.
+//! A crate is done when no cause is left on any rung, so a cause that is alone on one rung but not
+//! on the next unlocks nothing. Each step takes one crate's remaining causes, chosen for the most
+//! crates done per cause; the best choice of all is NP-hard. A fix can show a cause that was hidden
+//! behind it, so the counts are upper bounds.
+const std = @import("std");
+const ledger = @import("ledger.zig");
+const Rung = @import("mod.zig").Rung;
+const Io = std.Io;
+const A = std.mem.Allocator;
+const S = []const u8;
+
+const Cause = struct { rung: Rung, mark: ledger.Mark, reason: S, crates: usize = 0, example: ledger.Row, dir: S };
+const Set = std.DynamicBitSetUnmanaged;
+const Crate = struct { name: S, open: Set, done: bool = false };
+
+/// What a row says has to be fixed. A row can wait for a function of another crate, mostly of the library,
+/// and that function's own cause is not a row of this crate. A row that waits for a row here says nothing new.
+const Blame = struct { rung: Rung, reason: S, waits: bool };
+fn blame(row: ledger.Row) ?Blame {
+    if (row.mark != .blocked) return .{ .rung = row.rung, .reason = row.reason, .waits = false };
+    if (std.mem.startsWith(u8, row.reason, "gap: ")) return .{ .rung = row.rung, .reason = row.reason["gap: ".len..], .waits = false };
+    const prefix = "blocked by ";
+    if (!std.mem.startsWith(u8, row.reason, prefix)) return null;
+    const rest = row.reason[prefix.len..];
+    const colon = std.mem.indexOf(u8, rest, ": ") orelse return null;
+    return .{ .rung = std.meta.stringToEnum(Rung, rest[0..colon]) orelse return null, .reason = rest[colon + 2 ..], .waits = true };
+}
+
+/// The crate to look at: a function of the library fails there and not in the crate that waits for it.
+fn home(row: ledger.Row, dir: S) S {
+    if (row.mark != .blocked or !std.fs.path.isAbsolute(row.file)) return dir;
+    return row.file[0 .. std.mem.lastIndexOf(u8, row.file, "/src/") orelse return dir];
+}
+
+/// The functions and crates that other crates wait for, the ones that alone hold up the most crates first.
+fn functions(a: A, w: *Io.Writer, roots: *const ledger.Roots, steps: usize) !void {
+    const Wait = struct { row: ledger.Row, crates: usize = 0, alone: usize = 0 };
+    var waits: std.StringArrayHashMapUnmanaged(Wait) = .empty;
+    for (roots.values()) |*root| {
+        var seen: std.AutoArrayHashMapUnmanaged(usize, void) = .empty;
+        var others = false;
+        for (root.rows.bad.items) |row| {
+            const b = blame(row) orelse continue;
+            if (!b.waits) {
+                others = true;
+                continue;
+            }
+            const slot = try waits.getOrPut(a, row.path);
+            if (!slot.found_existing) slot.value_ptr.* = .{ .row = row };
+            try seen.put(a, slot.index, {});
+        }
+        for (seen.keys()) |i| waits.values()[i].crates += 1;
+        if (!others and seen.count() == 1) waits.values()[seen.keys()[0]].alone += 1;
+    }
+    const list = waits.values();
+    std.mem.sort(Wait, list, {}, struct {
+        fn less(_: void, x: Wait, y: Wait) bool {
+            return if (x.alone != y.alone) x.alone > y.alone else x.crates > y.crates;
+        }
+    }.less);
+    if (list.len != 0) try w.print("{d} functions and crates are waited for:\n", .{list.len});
+    for (list[0..@min(steps, list.len)]) |x| {
+        try w.print("    {d} crates, {d} of them only for this: {s}", .{ x.crates, x.alone, x.row.reason["blocked by ".len..] });
+        try x.row.place(w);
+        try w.writeByte('\n');
+    }
+}
+
+pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, steps: usize) !void {
+    const roots = table.getPtrConst(.corpus);
+    var causes: std.StringArrayHashMapUnmanaged(Cause) = .empty;
+    for (roots.values()) |*root| {
+        var seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
+        for (root.rows.bad.items) |row| {
+            const b = blame(row) orelse continue;
+            const slot = try causes.getOrPut(a, try std.fmt.allocPrint(a, "{t} {s}", .{ b.rung, b.reason }));
+            if (!slot.found_existing) slot.value_ptr.* = .{ .rung = b.rung, .mark = row.mark, .reason = b.reason, .example = row, .dir = home(row, root.dir) };
+            if (!(try seen.getOrPut(a, slot.index)).found_existing) slot.value_ptr.crates += 1;
+        }
+    }
+    // A score that stopped at a rung says who is whole up to there.
+    var last: Rung = .names;
+    for (roots.values()) |*root| for ([_]Rung{ .items, .bodies, .flow, .code }) |rung| {
+        if (root.cells.getPtrConst(rung).measured and @backingInt(rung) > @backingInt(last)) last = rung;
+    };
+    var crates: std.ArrayList(Crate) = .empty;
+    var whole: usize = 0;
+    var silent: usize = 0;
+    for (roots.keys(), roots.values()) |name, *root| {
+        var open: Set = try .initEmpty(a, causes.count());
+        for (root.rows.bad.items) |row| {
+            const b = blame(row) orelse continue;
+            open.set(causes.getIndex(try std.fmt.allocPrint(a, "{t} {s}", .{ b.rung, b.reason })).?);
+        }
+        if (open.count() != 0) {
+            try crates.append(a, .{ .name = name, .open = open });
+        } else if (root.clean(last)) {
+            whole += 1;
+        } else {
+            silent += 1;
+            try w.print("NO CAUSE {s}: not whole, and no row says why\n", .{name});
+        }
+    }
+    try w.print("{d} of {d} crates are whole up to {t}. {d} causes stop {d}, {d} have no cause. A fix can show a hidden cause: counts are upper bounds.\n", .{ whole, roots.count(), last, causes.count(), crates.items.len, silent });
+    try functions(a, w, roots, steps);
+    var fixed: usize = 0;
+    for (1..steps + 1) |step| {
+        var best: ?usize = null;
+        var best_done: usize = 0;
+        var best_cost: usize = 1;
+        for (crates.items, 0..) |*c, i| {
+            if (c.done) continue;
+            const cost = c.open.count();
+            var done: usize = 0;
+            for (crates.items) |*other| done += @intFromBool(!other.done and other.open.subsetOf(c.open));
+            // More crates per cause; for the same rate more crates.
+            const mine = done * best_cost;
+            const theirs = best_done * cost;
+            if (mine < theirs or (mine == theirs and done <= best_done)) continue;
+            best, best_done, best_cost = .{ i, done, cost };
+        }
+        const fix = try crates.items[best orelse break].open.clone(a);
+        whole += best_done;
+        fixed += best_cost;
+        try w.print("{d}. {d} fixes -> +{d} crates, {d} whole after {d} fixes:", .{ step, best_cost, best_done, whole, fixed });
+        for (crates.items) |*c| {
+            if (c.done) continue;
+            if (c.open.subsetOf(fix)) {
+                c.done = true;
+                try w.print(" {s}", .{c.name});
+            } else {
+                var it = fix.iterator(.{});
+                while (it.next()) |i| c.open.unset(i);
+            }
+        }
+        try w.writeByte('\n');
+        var it = fix.iterator(.{});
+        while (it.next()) |i| {
+            const c = &causes.values()[i];
+            try w.print("    {t} {t} {s} (stops {d})", .{ c.mark, c.rung, c.reason, c.crates });
+            try c.example.place(w);
+            try w.print("\n        zig-out/bin/blaze-ladder {s} --rung={t} --failures\n", .{ c.dir, c.rung });
+        }
+    }
+}
+
+pub fn run(a: A, io: Io, file: S, steps: usize, w: *Io.Writer) !u8 {
+    const table = try ledger.load(a, io, file);
+    try print(a, w, &table, steps);
+    return 0;
+}
+
+test "rust.session plan takes the causes that finish the most crates" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var table: ledger.Table = .initFill(.empty);
+    // x is alone in two crates. y stops the most crates, but never alone, so x comes first.
+    for ([_]struct { S, []const S }{ .{ "a", &.{"x"} }, .{ "b", &.{"x"} }, .{ "c", &.{ "y", "z" } }, .{ "d", &.{ "y", "z", "u" } }, .{ "e", &.{ "y", "v", "w" } }, .{ "whole", &.{} }, .{ "mute", &.{} } }) |case| {
+        var root: ledger.Root = .{ .dir = "/x" };
+        if (!std.mem.eql(u8, case[0], "mute")) root.cells.getPtr(.code).measured = true;
+        for (case[1], 0..) |reason, i| try root.rows.bad.append(a, .{ .key = i, .rung = .flow, .mark = .wrong, .path = "f", .reason = reason });
+        try root.rows.bad.append(a, .{ .key = 9, .rung = .names, .mark = .blocked, .reason = "waits" });
+        try table.getPtr(.corpus).put(a, case[0], root);
+    }
+    // This one waits for a function of the library, which has x.
+    var root: ledger.Root = .{ .dir = "/x" };
+    try root.rows.bad.append(a, .{ .key = 3, .rung = .code, .mark = .blocked, .path = "core::g", .reason = "blocked by flow: x" });
+    try table.getPtr(.corpus).put(a, "waiter", root);
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try print(a, &out.writer, &table, 9);
+    for ([_]S{
+        "NO CAUSE mute",
+        "1 of 8 crates are whole up to code. 6 causes stop 6, 1 have no cause.",
+        "1. 1 fixes -> +3 crates, 4 whole after 1 fixes: a b waiter\n",
+        "1 functions and crates are waited for:\n    1 crates, 1 of them only for this: flow: x",
+        "wrong flow y (stops 3)",
+        "7 whole after 6 fixes",
+    }) |text| try t.expect(std.mem.indexOf(u8, out.written(), text) != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), " waits") == null);
+}

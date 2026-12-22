@@ -17,6 +17,8 @@ const Arm = @import("../regalloc.zig").For(struct {
         return true;
     }
 
+    /// The system's code behind the address of a thread-local returns in x0 and keeps x1 to x15.
+    pub const THREAD_LOST: ?u16 = 1;
     pub const MAX_REGS = 32;
     pub const CALLER_REGS: []const u5 = &.{ 9, 10, 11, 12, 13, 14, 15 };
     pub const ARG_REGS: []const u5 = ssa.convention.of(.aapcs64).gp;
@@ -27,6 +29,10 @@ const Arm = @import("../regalloc.zig").For(struct {
         if (saved & ssa.convention.of(.aapcs64).clobbers.gp != 0 or ssa.convention.set(CALLER_REGS) & ~ssa.convention.of(.aapcs64).clobbers.gp != 0) @compileError("allocator register sets disagree with the calling convention");
     }
 });
+
+/// What a thread-local's address may change apart from its result: the link register, and the two that
+/// belong to linkers. The vectors from q16 up go too, but only a function without calls keeps values there.
+pub const thread_lost: u32 = 1 << 16 | 1 << 17 | 1 << 30;
 
 pub const allocate = Arm.allocate;
 pub const referenceAllocate = Arm.referenceAllocate;

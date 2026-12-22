@@ -5,9 +5,9 @@ const ids = @import("../ids.zig");
 const query = @import("../types/query.zig");
 const ty = @import("../types/ty.zig");
 const types = @import("../types/mod.zig");
-const rank = types.solve.rank;
 const Def = ids.Def;
 const witness = @import("../types/witness.zig");
+const specialize = @import("../types/solve/specialize.zig");
 const Error = query.Error;
 
 const hasAttribute = @import("data.zig").hasAttribute;
@@ -44,6 +44,24 @@ fn coverage(q: anytype, ts: ty.Types, d: Def, t: ty.Term, depth: u32) Error!Cove
     };
 }
 
+/// Whether `member` of the inherent impl `d` may belong to `t`, when the type that `d` names is not known.
+pub fn mayOwn(q: anytype, ts: ty.Types, d: Def, member: Def, t: ty.Term) bool {
+    const nominal: ?Def = switch (ts.get(t)) {
+        inline .adt, .foreign => |a| a.def,
+        .dynamic => query.SelfKey.of(ts, t).dynamic orelse return true,
+        else => null,
+    };
+    if (nominal) |owner| if (owner.crate == d.crate) return true;
+    if (hasAttribute(q, member, "rustc_allow_incoherent_impl")) return true;
+    return nominal == null and hasAttribute(q, rootOf(q, d), "rustc_coherence_is_core");
+}
+
+fn rootOf(q: anytype, d: Def) Def {
+    var root = d;
+    while (q.parent(root)) |p| root = p;
+    return root;
+}
+
 fn inherentOwner(q: anytype, d: Def, i: *const query.Impl) Error!void {
     const nominal: ?Def = switch (q.types.get(i.self)) {
         inline .adt, .foreign => |a| a.def,
@@ -56,8 +74,7 @@ fn inherentOwner(q: anytype, d: Def, i: *const query.Impl) Error!void {
         if (!hasAttribute(q, owner, "rustc_has_incoherent_inherent_impls")) return q.fail(d, "E0116");
         break :blk "E0116";
     } else blk: {
-        var root = d;
-        while (q.parent(root)) |p| root = p;
+        const root = rootOf(q, d);
         if (hasAttribute(q, root, "rustc_coherence_is_core")) return;
         // In compiler-internal crates permission is checked on each member.
         if (i.items.len == 0 and @import("data.zig").hasFeature(q, root, "rustc_attrs")) return;
@@ -185,7 +202,7 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     var heads: [2]ty.Term = undefined;
     for (defs, 0..) |d, n| {
         const i = try q.impl(d);
-        substitutions[n] = try rank.instantiate(q, d, &table);
+        substitutions[n] = try specialize.fresh(q, d, &table);
         const head = if (i.trait) |tr| tr.args else i.self;
         heads[n] = try types.fold.subst(ts, head, substitutions[n]);
     }
@@ -197,54 +214,153 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     for (&heads) |*head| head.* = try types.relate.generalize(&table, try types.fold.eraseFree(ts, head.*), &aliases, .refuse);
     if (!try types.relate.eq(&table, heads[0], heads[1])) return false;
     if (!try settle(q, &solver, first, &aliases)) return false;
-    var ambiguous = false;
-    var unknowable = false;
-    for (defs, substitutions) |d, args| {
-        for (try q.predicates(d)) |bound| {
-            var goal = try types.fold.subst(ts, bound, args);
-            switch (ts.tag(goal)) {
-                .outlives_region, .outlives_ty, .const_has_type => continue,
-                .is_trait => {
-                    // Overlap at runtime suffices even if only one impl can run in const contexts.
-                    var pred = ts.get(goal).is_trait;
-                    if (pred.constness == .maybe) {
-                        pred.constness = .not;
-                        goal = try ts.make(.{ .is_trait = pred });
-                    }
-                },
-                else => {},
-            }
-            switch ((try solver.prove(goal)).status) {
-                .yes => {},
-                .no => {
-                    const missing = switch (ts.get(try table.resolve(goal))) {
-                        .is_trait => |x| x,
-                        .is_projection => |x| blk: {
-                            // An impl that exists fixes its associated types.
-                            const tr = q.parent(x.def) orelse return error.IntercrateOverlap;
-                            const own = try ts.list(ts.items(x.args)[0..(try q.generics(tr)).count()]);
-                            const holds = try ts.make(.{ .is_trait = .{ .regions = x.regions, .trait = tr, .args = own, .polarity = .positive, .constness = .not } });
-                            if ((try solver.prove(holds)).status == .yes) return false;
-                            break :blk ts.get(holds).is_trait;
-                        },
-                        else => return error.IntercrateOverlap,
-                    };
-                    if (try knowable(q, ts, first, missing.trait, missing.args)) return false;
-                    // A later bound may still separate the impls.
-                    unknowable = true;
-                },
-                .overflow => return error.OverlapOverflow,
-                .ambiguous => {
-                    if (try solver.disjoint(goal, first)) return false;
-                    ambiguous = true;
-                },
-            }
+    var goals: std.ArrayList(ty.Term) = .empty;
+    defer goals.deinit(a);
+    for (defs, substitutions) |d, args| for (try q.predicates(d)) |bound| {
+        const goal = try types.fold.subst(ts, bound, args);
+        switch (ts.tag(goal)) {
+            .outlives_region, .outlives_ty, .const_has_type => {},
+            .is_trait => {
+                // Overlap at runtime suffices even if only one impl can run in const contexts.
+                var pred = ts.get(goal).is_trait;
+                if (pred.constness == .maybe) pred.constness = .not;
+                try goals.append(a, try ts.make(.{ .is_trait = pred }));
+            },
+            else => try goals.append(a, goal),
         }
+    };
+    var unknowable = false;
+    var passes: u32 = 0;
+    // `F: Fun` can say what I is, and that can refute `I: Tr`, whichever impl comes first.
+    while (true) : (passes += 1) {
+        if (passes == 64) return error.OverlapOverflow;
+        var left: usize = 0;
+        for (goals.items) |goal| switch ((try solver.prove(goal)).status) {
+            .yes => {},
+            .no => {
+                if (try denied(q, &solver, first, goal)) return false;
+                const missing = switch (ts.get(try table.resolve(goal))) {
+                    .is_trait => |x| x,
+                    .is_projection => |x| blk: {
+                        // An impl that exists fixes its associated types.
+                        const tr = q.parent(x.def) orelse return error.IntercrateOverlap;
+                        const own = try ts.list(ts.items(x.args)[0..(try q.generics(tr)).count()]);
+                        const holds = try ts.make(.{ .is_trait = .{ .regions = x.regions, .trait = tr, .args = own, .polarity = .positive, .constness = .not } });
+                        if ((try solver.prove(holds)).status == .yes) return false;
+                        break :blk ts.get(holds).is_trait;
+                    },
+                    else => return error.IntercrateOverlap,
+                };
+                if (try knowable(q, ts, first, missing.trait, missing.args)) return false;
+                // A later bound may still separate the impls.
+                unknowable = true;
+            },
+            .overflow => return error.OverlapOverflow,
+            .ambiguous => {
+                if (try solver.disjoint(goal, first) or try denied(q, &solver, first, goal)) return false;
+                goals.items[left] = try table.resolve(goal);
+                left += 1;
+            },
+        };
+        goals.shrinkRetainingCapacity(left);
+        if (!try settle(q, &solver, first, &aliases)) return false;
+        for (goals.items) |goal| {
+            if (try table.resolve(goal) != goal) break;
+        } else break;
     }
-    if (!try settle(q, &solver, first, &aliases)) return false;
     if (unknowable) return error.IntercrateOverlap;
-    if (ambiguous or aliases.items.len != 0) return error.AmbiguousOverlap;
-    return true;
+    // Two impls are apart only when a condition fails. One that stays open can hold.
+    return !try contradictory(q, &solver, first, goals.items);
+}
+
+/// Whether a negative impl refuses `goal` for every type its variables can be. The feature makes that a
+/// promise, so another crate cannot add the impl either.
+fn denied(q: anytype, solver: anytype, d: Def, goal: ty.Term) anyerror!bool {
+    const table = solver.table;
+    const asked = try table.resolve(goal);
+    var g = solver.ts.get(asked);
+    if (g != .is_trait or g.is_trait.polarity != .positive) return false;
+    if (!@import("data.zig").hasFeature(q, rootOf(q, d), "with_negative_coherence")) return false;
+    g.is_trait.polarity = .negative;
+    const probe = table.snapshot();
+    defer table.rollback(probe);
+    const owed = table.owed.items.len;
+    if ((try solver.prove(try solver.ts.make(g))).status != .yes) return false;
+    // A proof that chose a type or needs a lifetime does not cover all of them.
+    return try table.resolve(goal) == asked and table.owed.items.len == owed;
+}
+
+/// Whether some two of the goals cannot hold together. Only the traits that the language answers
+/// from the kind of a type exclude one another.
+fn contradictory(q: anytype, solver: anytype, d: Def, goals: []const ty.Term) anyerror!bool {
+    for (goals, 0..) |x, i| for (goals[i + 1 ..]) |y| {
+        if (try exclusive(solver, x, y) or try exclusive(solver, y, x)) return true;
+    };
+    for (goals, 0..) |fact, i| {
+        const lang = sealed(solver, fact) orelse continue;
+        if (lang != .int_from and lang != .int_try_from) continue;
+        for (goals, 0..) |goal, j| if (i != j and !try reachable(q, solver, d, fact, goal, 0)) return true;
+    }
+    return false;
+}
+
+fn sealed(solver: anytype, goal: ty.Term) ?query.LangItem {
+    const g = solver.ts.get(goal);
+    if (g != .is_trait or g.is_trait.polarity != .positive) return null;
+    const lang = solver.q.langOf(g.is_trait.trait) orelse return null;
+    return switch (lang) {
+        .fn_ptr_trait, .arbitrary_int, .arbitrary_signed, .int_from, .int_try_from => lang,
+        else => null,
+    };
+}
+
+fn exclusive(solver: anytype, x: ty.Term, y: ty.Term) !bool {
+    const ts = solver.ts;
+    const a = sealed(solver, x) orelse return false;
+    const b = sealed(solver, y) orelse return false;
+    const left = try solver.table.resolve(ts.get(x).is_trait.args);
+    const right = try solver.table.resolve(ts.get(y).is_trait.args);
+    if (a == .int_from) return b == .int_try_from and left == right;
+    // A pointer to a function is no integer.
+    if (a != .fn_ptr_trait or b == .fn_ptr_trait) return false;
+    for (ts.items(right)) |arg| if (arg == ts.items(left)[0]) return true;
+    return false;
+}
+
+/// Whether an impl can prove `goal` while `fact` makes integers of its types. No other crate may add
+/// an impl for those to a trait of this crate, so the impls that exist are all.
+fn reachable(q: anytype, solver: anytype, d: Def, fact: ty.Term, input: ty.Term, depth: u32) anyerror!bool {
+    const ts = solver.ts;
+    const table = solver.table;
+    const goal = ts.get(try table.resolve(input));
+    if (depth == 4 or goal != .is_trait or goal.is_trait.regions != 0 or goal.is_trait.polarity != .positive) return true;
+    const p = goal.is_trait;
+    if (p.trait.crate != d.crate or q.kind(p.trait) != .trait or q.langOf(p.trait) != null or (try q.trait(p.trait)).flags.auto) return true;
+    const integers = ts.items(try table.resolve(ts.get(fact).is_trait.args));
+    for (ts.items(p.args)) |arg| if (std.mem.indexOfScalar(ty.Arg, integers, arg) == null) return true;
+    var it = q.implsOf(p.trait, query.SelfKey.of(ts, ts.items(p.args)[0].term()));
+    each: while (it.next()) |id| {
+        const header = (try q.impl(id)).trait orelse return error.InherentInTraitIndex;
+        if (header.polarity != .positive) continue;
+        const probe = table.snapshot();
+        defer table.rollback(probe);
+        const vars = try specialize.fresh(q, id, table);
+        var aliases: std.ArrayList(types.relate.Deferred) = .empty;
+        defer aliases.deinit(table.a);
+        const head = try types.relate.generalize(table, try types.fold.eraseFree(ts, try types.fold.subst(ts, header.args, vars)), &aliases, .refuse);
+        if (!try types.relate.eq(table, head, p.args)) continue;
+        if ((try solver.prove(fact)).status == .no) continue;
+        for (try q.predicates(id)) |bound| {
+            var next = ts.get(try types.fold.subst(ts, bound, vars));
+            if (next != .is_trait) continue;
+            if (next.is_trait.constness == .maybe) next.is_trait.constness = .not;
+            const term = try ts.make(next);
+            if (try exclusive(solver, fact, term) or try exclusive(solver, term, fact)) continue :each;
+            if ((try solver.prove(term)).status == .ambiguous and !try reachable(q, solver, d, fact, term, depth + 1)) continue :each;
+        }
+        return true;
+    }
+    return false;
 }
 
 pub const Member = struct {
@@ -280,19 +396,28 @@ pub fn coherence(q: anytype, d: Def) Error!void {
             if (types.match.apart(q.types, tr.args, j.trait.?.args)) continue;
             const opposite = j.trait.?.polarity != tr.polarity;
             if (!opposite and flags.marker) continue;
+            var undecided = false;
             if (!opposite and (i.has_defaults or j.has_defaults)) {
-                if (j.has_defaults and (specializes(q, d, other) catch |err| return propagate(q, d, err))) {
-                    try overrides(q, i, other, j);
-                    continue;
-                }
-                if (i.has_defaults and (specializes(q, other, d) catch |err| return propagate(q, d, err))) {
-                    try overrides(q, j, d, i);
-                    continue;
-                }
+                if (j.has_defaults) switch (specializes(q, d, other) catch |err| return propagate(q, d, err)) {
+                    .yes => {
+                        try overrides(q, i, other, j);
+                        continue;
+                    },
+                    .no => {},
+                    .unknown => undecided = true,
+                };
+                if (i.has_defaults) switch (specializes(q, other, d) catch |err| return propagate(q, d, err)) {
+                    .yes => {
+                        try overrides(q, j, d, i);
+                        continue;
+                    },
+                    .no => {},
+                    .unknown => undecided = true,
+                };
             }
             if (!(overlaps(q, d, other) catch |err| return propagate(q, d, err))) continue;
             if (opposite) return q.fail(d, "E0751");
-            if (i.has_defaults or j.has_defaults) return q.gap(d, "impl specialization");
+            if (undecided) return q.gap(d, "impl specialization");
             return q.fail(d, "E0119");
         }
     } else {
@@ -313,9 +438,9 @@ pub fn coherence(q: anytype, d: Def) Error!void {
     }
 }
 
-fn specializes(q: anytype, child: Def, parent: Def) !bool {
-    var cache: types.solve.Cache = .{};
-    return rank.specializes(q, q.query_scratch orelse q.types.allocator(), q.types.global, &cache, child, parent, null);
+fn specializes(q: anytype, child: Def, parent: Def) !specialize.Answer {
+    var pair: specialize.Pair = .{ .child = child, .parent = parent };
+    return specialize.order(q.query_scratch orelse q.types.allocator(), q.types.global, q, &pair);
 }
 
 fn overrides(q: anytype, child: *const query.Impl, parent: Def, general: *const query.Impl) Error!void {
@@ -342,7 +467,7 @@ pub fn inheritedMembers(q: anytype, d: Def, i: *const query.Impl, out: *Members)
         if (parent == d) continue;
         const general = try q.impl(parent);
         if (!general.has_defaults) continue;
-        if (!(specializes(q, d, parent) catch |err| return propagate(q, d, err))) continue;
+        if ((specializes(q, d, parent) catch |err| return propagate(q, d, err)) != .yes) continue;
         for (general.items) |item| try out.put(q.types.allocator(), Member.key(q, item), item);
     }
 }

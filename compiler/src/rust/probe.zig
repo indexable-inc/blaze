@@ -319,7 +319,7 @@ fn implements(q: anytype, root: *const names.Crate, d: ids.Def, verdict: *Verdic
 /// The uses that only types reveal. `stability.uses` has those a path names.
 fn features(mem: A, types: ty.Types, q: anytype, root: *const names.Crate, h: *const body.hir.Body, typed: *const @import("body/typed.zig").Typed, verdict: *Verdict) !void {
     const constant = switch (q.kind(h.owner)) {
-        .fn_, .assoc_fn => (try q.signature(h.owner)).constness == .const_,
+        .fn_, .assoc_fn => try @import("types/solve/builtin.zig").constBody(q, h.owner),
         else => true,
     };
     const parts = try body.passes.constParts(mem, h, constant);

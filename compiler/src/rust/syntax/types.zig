@@ -233,6 +233,7 @@ fn receiver(p: *P, attrs: t.List) E!t.Index {
         .by_ref = if (ref) .yes else .no,
         .lifetime = lifetime,
         .mutability = mutability,
+        .name = name,
         .ty = typ,
     } });
 }

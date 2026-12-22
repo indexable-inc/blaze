@@ -197,11 +197,51 @@ pub const Import = struct {
     }
 };
 
-/// An eight-byte slot in `globals` that holds the address of module data.
+/// An eight-byte slot in `globals` that holds the address of module data or of a function.
 /// Only writable memory can hold one: the loader fills it before the entry runs.
-pub const DataPointer = struct { at: u32, target: union(enum) { rodata: u32, global: u32 } };
+pub const DataPointer = struct {
+    at: u32,
+    target: union(enum) { rodata: u32, global: u32, function: FnId },
+    /// The vtables that code can read through this address. Pruning keeps their functions.
+    tables: struct { offset: u32 = 0, len: u32 = 0 } = .{},
+};
+
+/// What each thread's copy of a thread-local starts as.
+pub const ThreadImage = struct {
+    bytes: []const u8,
+    alignment: u32,
+    /// `addDataPointer` adds addresses later, so the bytes alone do not say that it starts as zeros.
+    linked: bool = false,
+};
+
+/// Every thread has one block with its copy of each thread-local. It starts as the last bytes of
+/// `Module.globals`, from `at`, with zeros after them up to `size`.
+pub const Threads = struct {
+    /// Where in the block each one lies, by its number in `thread_addr`.
+    offsets: []const u32 = &.{},
+    at: u32 = 0,
+    size: u32 = 0,
+    alignment: u32 = 8,
+
+    pub fn dupe(t: Threads, a: Allocator) !Threads {
+        var own = t;
+        own.offsets = try a.dupe(u32, t.offsets);
+        return own;
+    }
+    /// How many bytes at `at`, the end of the globals, each block starts with. Checks what an image writer relies on.
+    pub fn template(t: Threads, globals_len: usize) error{InvalidThreadLocal}!u32 {
+        if (t.at > globals_len or globals_len - t.at > t.size) return error.InvalidThreadLocal;
+        const len: u32 = @intCast(globals_len - t.at);
+        if (len % 8 != 0 or t.size % 8 != 0 or !Module.validGlobalAlignment(t.alignment) or t.alignment < 8 or t.at % t.alignment != 0) return error.InvalidThreadLocal;
+        return len;
+    }
+    pub fn offset(t: Threads, number: u32) error{InvalidThreadLocal}!u32 {
+        return if (number < t.offsets.len) t.offsets[number] else error.InvalidThreadLocal;
+    }
+};
 
 pub const Module = struct {
+    threads: Threads = .{},
     functions: std.ArrayListUnmanaged(Function) = .empty,
     vtable_entries: std.ArrayListUnmanaged(VtableEntry) = .empty,
     rodata: std.ArrayListUnmanaged(u8) = .empty,
@@ -219,6 +259,7 @@ pub const Module = struct {
         self.functions.deinit(allocator);
         self.rodata.deinit(allocator);
         self.globals.deinit(allocator);
+        allocator.free(self.threads.offsets);
         self.data_pointers.deinit(allocator);
         self.vtable_entries.deinit(allocator);
         self.extern_sym_map.deinit(allocator);
@@ -259,20 +300,51 @@ pub const Module = struct {
         return offset;
     }
 
+    /// Lay out all thread-locals, once and after every other global: the block's bytes have to end `globals`.
+    /// The ones that start as zeros come last and take no bytes.
+    pub fn placeThreads(self: *Module, allocator: Allocator, images: []const ThreadImage) !void {
+        if (self.threads.offsets.len != 0) return error.DuplicateThreadLocals;
+        if (images.len == 0) return;
+        const offsets = try allocator.alloc(u32, images.len);
+        errdefer allocator.free(offsets);
+        var out: Threads = .{ .offsets = offsets };
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(allocator);
+        var size: u64 = 0;
+        for ([_]bool{ false, true }) |zero| {
+            for (images, offsets) |image, *offset| {
+                if (zero != (!image.linked and std.mem.allEqual(u8, image.bytes, 0))) continue;
+                if (!validGlobalAlignment(image.alignment)) return error.InvalidGlobalAlignment;
+                out.alignment = @max(out.alignment, image.alignment);
+                const start = std.mem.alignForward(u64, size, image.alignment);
+                size = start + image.bytes.len;
+                if (size > NONE - 8) return error.GlobalsTooLarge;
+                offset.* = @intCast(start);
+                if (zero) continue;
+                try bytes.appendNTimes(allocator, 0, @intCast(start - bytes.items.len));
+                try bytes.appendSlice(allocator, image.bytes);
+            }
+            // Whole words, so that a first use can copy the bytes eight at a time.
+            size = std.mem.alignForward(u64, size, 8);
+            if (!zero) try bytes.appendNTimes(allocator, 0, @intCast(size - bytes.items.len));
+        }
+        out.size = @intCast(size);
+        out.at = try self.addGlobal(allocator, bytes.items, out.alignment);
+        self.threads = out;
+    }
+
     /// Slots of one global are added in ascending order, and a later global lies
     /// higher, so the list stays sorted for the image's chains.
     pub fn addDataPointer(self: *Module, allocator: Allocator, pointer: DataPointer) !void {
         const list = self.data_pointers.items;
         if (pointer.at % 8 != 0 or @as(u64, pointer.at) + 8 > self.globals.items.len or self.globals_alignment < 8) return error.InvalidDataPointer;
         if (list.len != 0 and list[list.len - 1].at >= pointer.at) return error.InvalidDataPointer;
-        const end = switch (pointer.target) {
-            .rodata => self.rodata.items.len,
-            .global => self.globals.items.len,
-        };
-        const target = switch (pointer.target) {
-            inline else => |offset| offset,
-        };
-        if (target > end) return error.InvalidDataPointer;
+        switch (pointer.target) {
+            .rodata => |offset| if (offset > self.rodata.items.len) return error.InvalidDataPointer,
+            .global => |offset| if (offset > self.globals.items.len) return error.InvalidDataPointer,
+            // Data comes before the functions it names. `validateModule` checks them.
+            .function => |id| if (id == NONE) return error.InvalidDataPointer,
+        }
         try self.data_pointers.append(allocator, pointer);
     }
 

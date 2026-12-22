@@ -41,24 +41,11 @@ pub const Shapes = struct {
         return answer;
     }
 
-    /// No loan can be stored through a value of this type.
-    pub fn readonly(s: *Shapes, t: T) anyerror!bool {
-        if (!try s.holds(t)) return true;
-        return switch (s.ts.get(t)) {
-            .ref => |v| if (v.mutability == .mut) !try s.holds(v.ty) else s.readonly(v.ty),
-            .slice => |v| s.readonly(v.elem),
-            .array => |v| s.readonly(v.elem),
-            .tuple => |v| for (s.ts.items(v.elems)) |arg| {
-                if (!try s.readonly(arg.term())) break false;
-            } else true,
-            else => false,
-        };
-    }
-
     pub fn step(s: *Shapes, t: T, p: g.Projection) !T {
         return switch (p) {
             .field => |f| f.ty,
-            .downcast, .subslice => t,
+            .downcast => t,
+            .subslice => |x| @import("../paths.zig").part(s.ts, t, x),
             .index, .constant_index => switch (s.ts.get(t)) {
                 inline .array, .slice => |v| v.elem,
                 else => error.Undecided,

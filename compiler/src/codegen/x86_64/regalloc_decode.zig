@@ -46,6 +46,7 @@ const sysv = check.Abi{
     .volatiles = vectors_lost | regs(&.{ RAX, RCX, RDX, RSI, RDI, 8, 9, 10, 11 }),
     .preserved = regs(&.{ RBX, RBP, 12, 13, 14, 15 }),
     .pinned = regs(&.{15}),
+    .thread = regs(&.{RCX}),
     .syscall_args = &.{ RDI, RSI, RDX, 10, 8, 9 },
     .syscall_number = RAX,
     .memchr = .{ RCX, 10, 11 },
@@ -98,12 +99,16 @@ pub fn input(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, loc
     var data: List = .empty;
     var globals: List = .empty;
     var externs: List = .empty;
-    // The reference names the displacement, after `e8` or `48 8d 05`.
+    var threads: List = .empty;
+    // The reference names the displacement, after `e8` or `48 8d 05`, except a thread-local's.
     for (refs) |ref| switch (ref) {
         .call => |p| try calls.append(a, .{ .pos = p.word_idx - 1, .value = p.callee }),
         .function => |p| try functions.append(a, .{ .pos = p.word_idx - 3, .rd = RAX, .value = p.target_fn }),
         .data => |p| try data.append(a, .{ .pos = p.word_idx - 3, .rd = RAX, .value = p.rodata_offset }),
-        .global => |p| try globals.append(a, .{ .pos = p.word_idx - 3, .rd = RAX, .value = p.offset }),
+        .global => |p| switch (p.target) {
+            .global => |offset| try globals.append(a, .{ .pos = p.word_idx - 3, .rd = RAX, .value = offset }),
+            .thread => |number| try threads.append(a, .{ .pos = p.word_idx, .rd = RAX, .value = number }),
+        },
         .external => |p| try externs.append(a, .{ .pos = p.word_idx - 3, .rd = RAX, .value = p.sym_id }),
     };
     // Realigning SP leaves a gap of unknown size. Any size but zero tells an
@@ -117,7 +122,7 @@ pub fn input(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, loc
         .marks = e.marks,
         .starts = starts,
         .jumps = jumps.items,
-        .patches = .{ .call = calls.items, .fn_ptr = functions.items, .str_ptr = data.items, .global_addr = globals.items, .extern_addr = externs.items },
+        .patches = .{ .call = calls.items, .fn_ptr = functions.items, .str_ptr = data.items, .global_addr = globals.items, .extern_addr = externs.items, .thread_addr = threads.items },
         .abi = abi,
         .entry_sp = top + link,
         .incoming = top + link + 8 + abi.shadow,
@@ -466,12 +471,14 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         0x7e => return .{ .kind = .move, .rd = gpr(m.rm), .a = d },
         0x6f => return .{ .kind = .move, .rd = d, .a = n },
         0x70 => {
-            _ = r.byte();
-            return one;
+            var s = one;
+            s.upper = r.byte() == 0xee;
+            return s;
         },
         0x71, 0x73 => {
-            _ = r.byte();
-            return .{ .kind = .op, .rd = n, .a = n };
+            const count = r.byte();
+            // PSRLDQ by 8 bytes.
+            return .{ .kind = .op, .rd = n, .a = n, .upper = op == 0x73 and m.reg & 7 == 3 and count == 8 };
         },
         0xd7 => return .{ .kind = .op, .rd = gpr(m.reg), .a = n },
         0xef => return if (m.reg == m.rm) .{ .kind = .imm, .rd = d, .imm = 0 } else two,
@@ -479,6 +486,7 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
         0x60...0x62, 0x64...0x66, 0x68...0x6a, 0x6c, 0x6d, 0xd8, 0xd9, 0xe8, 0xe9, 0xf8...0xfb => {
             var s = two;
             s.order = .arith;
+            s.joins = op == 0x6c;
             return s;
         },
         else => return null,

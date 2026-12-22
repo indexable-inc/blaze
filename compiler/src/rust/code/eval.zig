@@ -227,12 +227,13 @@ pub const Frame = struct {
             },
             .subslice => |sub| {
                 const arr = try self.sequence(slot);
-                if (slot.len == null) return error.GapSubslice;
+                if (slot.len == null and self.ts.tag(slot.t) != .array) return error.GapSubslice;
                 if (sub.to > arr.len) return error.OutOfBounds;
                 const end = if (sub.from_end) arr.len - sub.to else sub.to;
                 if (sub.from > end) return error.OutOfBounds;
                 slot.address = try self.mem.offset(slot.address, @as(i64, sub.from) * @as(i64, @intCast(arr.stride)));
-                slot.len = end - sub.from;
+                if (slot.len != null) slot.len = end - sub.from;
+                slot.t = try graph.stepType(self.ts, slot.t, proj);
             },
             .downcast => |index| {
                 const e = try enums.get(self.table, slot.t);
@@ -342,7 +343,7 @@ pub const Frame = struct {
                 } else try self.write(dst, result.bits);
             },
             .unary => |u| {
-                if (u.op == .ptr_metadata) return self.write(dst, try slices.evalLen(self, u.value));
+                if (u.op == .ptr_metadata) return slices.evalMetadata(self, dst, u.value);
                 const v = try self.operand(u.value);
                 if (Float.of(v.t)) |float| {
                     if (u.op != .neg or dst.t != v.t) return error.InvalidFloatOperation;
@@ -541,13 +542,13 @@ pub const Frame = struct {
         const variadic = if (resolved == null) try self.variadicDefinition(item, callee) else false;
         if (!variadic and operands.len != callee.args) return error.CallArity;
         const dest = try self.place(call.dest);
-        if ((call.target == null) != (dest.t == ty.Ty.never)) return error.InvalidDivergingCall;
+        if (call.target == null and dest.t != ty.Ty.never) return error.InvalidDivergingCall;
         if (dest.t != callee.locals[0].ty) return error.CallResultType;
         if (resolved) |v| {
             if (try self.pointee(callee.locals[1].ty) != v.receiver.t) return error.InvalidVtableReceiver;
             try self.callBody(callee, operands[1..], dest, v.receiver, false, bodies, fuel, depth);
         } else try self.callBody(callee, operands, dest, null, variadic, bodies, fuel, depth);
-        return call.target orelse error.ReturnFromNever;
+        return if (dest.t == ty.Ty.never) error.UnreachableExecuted else call.target.?;
     }
 
     fn drop(self: *Frame, d: @FieldType(graph.Terminator, "drop"), bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
@@ -611,7 +612,7 @@ pub const Frame = struct {
             for (try range(graph.Statement, self.body.statements, block.statements)) |stmt| try self.execute(stmt);
             current = switch (block.terminator) {
                 .goto => |next| next,
-                .return_ => if (self.body.locals[0].ty == ty.Ty.never) return error.ReturnFromNever else return,
+                .return_ => return if (self.body.locals[0].ty == ty.Ty.never) error.UnreachableExecuted,
                 .switch_int => |s| blk: {
                     const v = try self.operand(s.value);
                     const int = try Int.of(self.ts, s.ty);
@@ -681,8 +682,16 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
     const ts = frame.ts;
     var out: std.ArrayList(ty.Arg) = .empty;
     defer out.deinit(frame.a);
-    switch (ts.get(s.t)) {
+    switch (ts.get(ts.bare(s.t))) {
         .prim => return number(ts, s.t, try frame.read(s)),
+        // As in rustc, an address that was made from a number is a value, and one of an object is not.
+        .ptr => {
+            switch (try slices.meta(ts, frame.table, s.t)) {
+                .none, .foreign => {},
+                .length, .vtable => return error.GapStructuralReference,
+            }
+            return number(ts, s.t, frame.mem.read(s.address, 8, s.by(8)) catch |err| return if (err == error.PointerAsInteger) error.GapStructuralReference else err);
+        },
         .array, .slice => {
             const arr = try frame.sequence(s);
             for (0..std.math.cast(usize, arr.len) orelse return error.GapStructuralConstant) |i|

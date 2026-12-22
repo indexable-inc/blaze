@@ -39,35 +39,71 @@ pub fn libraryUnit(units: []const graph.Unit, root: []const u8) !usize {
     return error.MissingLibraryTarget;
 }
 
-// Only unconditional outputs reviewed against the exact script bytes.
+// Outputs reviewed against the exact bytes of a script and of the files it includes.
 // Scoring still reports a missing output. Compilation requires the host.
 const ScriptFacts = struct {
     digest: [64]u8,
-    cfgs: []const Str,
-    forward: []const struct { input: Str, output: Str },
+    includes: []const struct { path: Str, digest: [64]u8 } = &.{},
+    /// The review covers no other architecture. Empty covers all.
+    archs: []const Str = &.{},
+    cfgs: []const Str = &.{},
+    /// Set where the script's environment has the input.
+    when: []const struct { input: Str, cfg: Str } = &.{},
+    forward: []const struct { input: Str, output: Str } = &.{},
 
-    const reviewed = ScriptFacts{
-        .digest = "f5510c905e126f1de772d73c02cacb7a5ed0a485a22fb99f395593b16a9de8b2".*,
-        .cfgs = &.{"backtrace_in_libstd"},
-        .forward = &.{.{ .input = "CARGO_CFG_TARGET_ARCH", .output = "STD_ENV_ARCH" }},
+    const reviewed = [_]ScriptFacts{
+        .{
+            .digest = "f5510c905e126f1de772d73c02cacb7a5ed0a485a22fb99f395593b16a9de8b2".*,
+            .cfgs = &.{"backtrace_in_libstd"},
+            .forward = &.{.{ .input = "CARGO_CFG_TARGET_ARCH", .output = "STD_ENV_ARCH" }},
+        },
+        // compiler_builtins. `optimizations_enabled` is left out: the plan has no optimization level.
+        .{
+            .digest = "f4d089d2d5446010b91493ccf993c13bc397f407021180340d6196f3a89eb485".*,
+            .includes = &.{.{ .path = "../libm/configure.rs", .digest = "20b2cd78bef3ab90b5768bae961d8ba5e8ebfaf2c5ae930d15a5cd38ccab63aa".* }},
+            .archs = &.{ "aarch64", "x86_64" },
+            .cfgs = &.{ "intrinsics_enabled", "mem_unaligned" },
+            .when = &.{
+                .{ .input = "CARGO_CFG_TARGET_HAS_RELIABLE_F16", .cfg = "f16_enabled" },
+                .{ .input = "CARGO_CFG_TARGET_HAS_RELIABLE_F128", .cfg = "f128_enabled" },
+            },
+        },
     };
 
-    fn apply(facts: ScriptFacts, a: A, unit: *Unit, script: Unit, source: Str) !void {
+    fn matches(source: Str, digest: [64]u8) bool {
         var hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(source, &hash, .{});
-        if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash, .lower), &facts.digest)) return;
+        return std.mem.eql(u8, &std.fmt.bytesToHex(hash, .lower), &digest);
+    }
+    fn input(script: Unit, name: Str) ?Str {
+        for (script.run_env) |v| if (std.mem.eql(u8, v.name, name)) return v.value;
+        return null;
+    }
+
+    fn apply(facts: ScriptFacts, a: A, unit: *Unit, script: Unit, read: Read) !void {
+        if (!matches(try read(a, script.root), facts.digest)) return;
+        for (facts.includes) |file| {
+            const path = try @import("paths.zig").slashed(a, try std.fs.path.resolve(a, &.{ std.fs.path.dirname(script.root) orelse ".", file.path }));
+            if (!matches(try read(a, path), file.digest)) return;
+        }
+        if (facts.archs.len != 0) {
+            const arch = input(script, "CARGO_CFG_TARGET_ARCH") orelse return error.MissingBuildScriptInput;
+            for (facts.archs) |known| {
+                if (std.mem.eql(u8, arch, known)) break;
+            } else return;
+        }
         const Env = std.meta.Child(@TypeOf(unit.env));
         var env: std.ArrayList(Env) = .empty;
         try env.appendSlice(a, unit.env);
         for (facts.forward) |f| {
-            for (script.run_env) |v| {
-                if (!std.mem.eql(u8, v.name, f.input)) continue;
-                try env.append(a, .{ .name = f.output, .value = v.value });
-                break;
-            } else return error.MissingBuildScriptInput;
+            try env.append(a, .{ .name = f.output, .value = input(script, f.input) orelse return error.MissingBuildScriptInput });
         }
         unit.env = env.items;
-        unit.cfgs = try std.mem.concat(a, Str, &.{ unit.cfgs, facts.cfgs });
+        var cfgs: std.ArrayList(Str) = .empty;
+        try cfgs.appendSlice(a, unit.cfgs);
+        try cfgs.appendSlice(a, facts.cfgs);
+        for (facts.when) |w| if (input(script, w.input) != null) try cfgs.append(a, w.cfg);
+        unit.cfgs = cfgs.items;
     }
 };
 
@@ -153,7 +189,7 @@ pub const Session = struct {
         const aggregate = try std.fs.path.join(a, &.{ base, "sysroot" });
         const units = try Session.vendored(a, io, base, aggregate, read);
         var plan = try Plan.init(a, units, try libraryUnit(units, aggregate));
-        plan.reviewed = ScriptFacts.reviewed;
+        plan.reviewed = &ScriptFacts.reviewed;
         plan.printed = .{ .dir = base, .as = try std.fmt.allocPrint(a, "/rustc/{s}/library", .{try upstreamCommit(try read(a, try std.fs.path.join(a, &.{ base, "UPSTREAM" })))}) };
         return plan;
     }
@@ -179,12 +215,14 @@ pub const Session = struct {
         built: []?*const Crate,
         /// How long each crate took one thread, where `all` built it.
         ns: []u64,
+        /// 0 where `all` built it: threads share the files of a crate, so nobody knows.
+        instructions: []u64,
         cursor: usize = 0,
         scripts: []const ?@import("host/mod.zig").Output = &.{},
         expansions: []const []const names.Proc = &.{},
         // The ladder goes on without a script's output, and reports that crate as blocked.
         scoring: bool = false,
-        reviewed: ?ScriptFacts = null,
+        reviewed: []const ScriptFacts = &.{},
         printed: ?names.Printed = null,
 
         pub fn init(a: A, units: []const Unit, root: usize) !Plan {
@@ -205,7 +243,8 @@ pub const Session = struct {
             @memset(built, null);
             const ns = try a.alloc(u64, need.len);
             @memset(ns, 0);
-            return .{ .units = units[0..need.len], .needed = need, .built = built, .ns = ns };
+            const instructions = try a.dupe(u64, ns);
+            return .{ .units = units[0..need.len], .needed = need, .built = built, .ns = ns, .instructions = instructions };
         }
 
         pub fn prepareHost(p: *Plan, a: A, cache: *@import("host/mod.zig").Cache, compiler: [32]u8, images: []const ?@import("host/mod.zig").Image) !void {
@@ -326,15 +365,21 @@ pub const Session = struct {
                     u = try o.apply(s.a, u);
                 } else if (!p.scoring) {
                     return error.MissingBuildScriptOutput;
-                } else if (p.reviewed) |facts| {
-                    const unit = p.units[script];
-                    try facts.apply(s.a, &u, unit, try read(s.a, unit.root));
-                }
+                } else for (p.reviewed) |facts| try facts.apply(s.a, &u, p.units[script], read);
             }
             const a = s.a;
             var deps: std.ArrayList(names.Dependency) = .empty;
             for (u.dependencies) |dep| {
                 try deps.append(a, .{ .name = dep.extern_name, .crate = p.built[dep.unit] orelse return error.InvalidBuildOrder });
+            }
+            // Cargo passes `--extern proc_macro` for these targets, so 2018 paths need no
+            // `extern crate`. Without that library, their uses are reported as unresolved.
+            if (u.target.kind == .proc_macro) given: {
+                for (deps.items) |dep| if (std.mem.eql(u8, dep.name, "proc_macro")) break :given;
+                for (s.libraries) |lib| if (std.mem.eql(u8, lib.options.name, "proc_macro")) {
+                    try deps.append(a, .{ .name = "proc_macro", .crate = lib });
+                    break;
+                };
             }
             var flags: std.ArrayList(Str) = .empty;
             var values: std.ArrayList(cfg.Value) = .empty;
@@ -372,6 +417,9 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
         fn read(_: A, file: Str) !Str {
             if (std.mem.eql(u8, file, "input")) return "#![blaze::arbitrary_ints] pub struct Marker; fn broken(_: Missing) {} extern \"Rust\" { #[lang=\"copy\"] fn hook(); } extern \"Rust\" { #[lang=\"copy\"] fn again(); } impl u24 {}";
             if (std.mem.eql(u8, file, "host")) return "#[cfg(proc_macro)] pub fn build(x: dep::Marker) { let _ = [0; 2]; } mod u8 {} macro_rules! ident { ($t:ty)=>{$t} } fn typed(_:ident!(u8)) {}";
+            if (std.mem.eql(u8, file, "dir/script")) return "abc";
+            if (std.mem.eql(u8, file, "dir/changed")) return "abcd";
+            if (std.mem.eql(u8, file, "shared/include")) return "included";
             return error.FileNotFound;
         }
         fn unit(name: Str) Unit {
@@ -382,16 +430,26 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     units[0].target.kind = .build;
     const facts: ScriptFacts = .{
         .digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".*,
+        .includes = &.{.{ .path = "../shared/include", .digest = "7f0f70e643bcb02dfc5f7e678cc06d692e53875ee9ead594e50bae7d3354b305".* }},
+        .archs = &.{"known"},
         .cfgs = &.{"enabled"},
+        .when = &.{ .{ .input = "X", .cfg = "has_x" }, .{ .input = "Z", .cfg = "has_z" } },
         .forward = &.{.{ .input = "X", .output = "Y" }},
     };
     var example = units[1];
-    try facts.apply(a, &example, units[0], "abcd");
+    units[0].root = "dir/changed";
+    try facts.apply(a, &example, units[0], Fixture.read);
+    units[0].root = "dir/script";
+    units[0].run_env = &.{.{ .name = "CARGO_CFG_TARGET_ARCH", .value = "other" }};
+    try facts.apply(a, &example, units[0], Fixture.read);
     try t.expectEqual(0, example.cfgs.len);
-    try t.expectError(error.MissingBuildScriptInput, facts.apply(a, &example, units[0], "abc"));
-    units[0].run_env = &.{.{ .name = "X", .value = "supplied" }};
-    try facts.apply(a, &example, units[0], "abc");
+    units[0].run_env = &.{.{ .name = "CARGO_CFG_TARGET_ARCH", .value = "known" }};
+    try t.expectError(error.MissingBuildScriptInput, facts.apply(a, &example, units[0], Fixture.read));
+    units[0].run_env = &.{ .{ .name = "CARGO_CFG_TARGET_ARCH", .value = "known" }, .{ .name = "X", .value = "supplied" } };
+    try facts.apply(a, &example, units[0], Fixture.read);
+    try t.expectEqual(2, example.cfgs.len);
     try t.expectEqualStrings("enabled", example.cfgs[0]);
+    try t.expectEqualStrings("has_x", example.cfgs[1]);
     try t.expectEqualStrings("Y", example.env[0].name);
     try t.expectEqualStrings("supplied", example.env[0].value);
     units[1].build_script = 0;
@@ -540,4 +598,27 @@ test "rust.session threads build the same crates in the plan's order" {
     // `other` depends on nothing, so no prelude reaches it. `top` gets the one of `left`.
     try t.expect(std.mem.find(u8, want.?, "other 0/1\n") != null);
     try t.expect(std.mem.find(u8, want.?, " sees core") != null);
+}
+
+test "rust.session a procedural macro crate sees the proc_macro library, another crate does not" {
+    const t = std.testing;
+    const Source = struct {
+        fn read(_: A, file: Str) !Str {
+            return if (std.mem.eql(u8, file, "library")) "#![no_core] pub struct TokenStream;" else "#![no_core] use proc_macro::TokenStream; fn f(_: TokenStream) {}";
+        }
+    };
+    for ([_]bool{ true, false }) |macros| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var first = try Session.init(a, &.{});
+        defer first.lane.deinit();
+        const library = try first.add(.{ .symbols = first.symbols, .id = @fromBackingInt(0), .name = "proc_macro", .file = "library", .read = Source.read, .edition = .rust2021 });
+        var s = try Session.init(a, &.{library});
+        defer s.lane.deinit();
+        const units = [_]Unit{.{ .package = .{ .name = "m", .version = "1.0.0" }, .target = .{ .kind = if (macros) .proc_macro else .lib, .name = "m", .path = "m" }, .crate_name = "m", .root = "m", .edition = .rust2018, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false }};
+        var p = try Session.Plan.init(a, &units, 0);
+        const c = (try p.next(&s, Source.read)).?;
+        try t.expectEqual(macros, c.faults().len == 0);
+    }
 }

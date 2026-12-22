@@ -381,7 +381,7 @@ fn globalAddressImage(a: std.mem.Allocator, offset: u32) !aarch64.CompiledModule
     try code.words.appendSlice(a, &.{ 0, 0, 0, 0, aarch64.enc.RET });
     code.code_words = @intCast(code.words.items.len);
     try code.fn_byte_offsets.append(a, 0);
-    try code.global_patches.append(a, .{ .word_idx = 0, .offset = offset, .rd = 0 });
+    try code.global_patches.append(a, .{ .word_idx = 0, .target = .{ .global = offset }, .rd = 0 });
     return code;
 }
 
@@ -403,6 +403,168 @@ test "backend Mach-O grows __bss by pages and rejects out-of-range ADRP" {
     defer a.free(image);
     const section = std.mem.find(u8, image, "__bss") orelse return error.MissingBss;
     try testing.expectEqual(32768, std.mem.readInt(u64, image[section + 40 ..][0..8], .little));
-    code.global_patches.items[0].offset = 0xffff_fff0;
+    code.global_patches.items[0].target = .{ .global = 0xffff_fff0 };
     try testing.expectError(error.AdrpOutOfRange, macho.emitExecutable(a, &code, 0, "globals"));
+}
+
+/// `probe(n)` reads four thread-locals into one word, then adds `n` to the first and one to the last word of the second.
+const Probe = struct {
+    /// What a thread's first call returns, and one after calls with 3.
+    fn expected(calls: u64) u64 {
+        return (7 + 3 * calls) + (calls << 8) + ('L' << 16) + (5 << 24);
+    }
+    fn add(mod: *Module, alignment: u32) !ssa.FnId {
+        const a = testing.allocator;
+        const large = try a.alloc(u8, 65536);
+        defer a.free(large);
+        @memset(large, 0);
+        const text = try mod.addRodata(a, "L");
+        const seven: u64 = 7;
+        try mod.placeThreads(a, &.{
+            .{ .bytes = std.mem.asBytes(&seven), .alignment = 8 },
+            .{ .bytes = large, .alignment = alignment },
+            .{ .bytes = &@as([8]u8, @splat(0)), .alignment = 8, .linked = true },
+            .{ .bytes = &.{5}, .alignment = 1 },
+        });
+        try mod.addDataPointer(a, .{ .at = mod.threads.at + mod.threads.offsets[2], .target = .{ .rodata = text } });
+        var b = try fixture.builder("probe", &.{.u64});
+        defer b.deinit();
+        const n = try b.param(0);
+        const first = try b.threadAddr(0);
+        const second = try b.threadAddr(1);
+        const last = try b.add(second, try b.constU64(large.len - 8));
+        const value = try b.load64(first, 0);
+        const count = try b.load64(last, 0);
+        const letter = try b.load8(try b.load64(try b.threadAddr(2), 0), 0);
+        const five = try b.load8(try b.threadAddr(3), 0);
+        // Misplaced memory shows above everything else.
+        var word = try b.mul(try b.bitAnd(second, try b.constU64(alignment - 1)), try b.constU64(1 << 32));
+        for ([_]ssa.ValueId{ value, count, letter, five }, 0..) |part, k|
+            word = try b.add(word, try b.mul(part, try b.constU64(@as(u64, 1) << @intCast(8 * k))));
+        try b.store64(first, try b.add(value, n), 0);
+        try b.store64(last, try b.add(count, try b.constU64(1)), 0);
+        try b.ret(word);
+        return mod.addFunction(a, try b.finish());
+    }
+    fn expectThreads(arena: *const jit.JitArena, id: ssa.FnId) !void {
+        const run = try arena.getFn(*const fn (u64) callconv(.c) u64, id);
+        try testing.expectEqual(expected(0), run(3));
+        var others: [2][2]u64 = undefined;
+        for (&others) |*out| (try std.Thread.spawn(.{}, worker, .{ run, out })).join();
+        for (others) |out| try testing.expectEqual([2]u64{ expected(0), expected(1) }, out);
+        try testing.expectEqual(expected(1), run(3));
+    }
+    fn worker(run: *const fn (u64) callconv(.c) u64, out: *[2]u64) void {
+        for (out) |*x| x.* = run(3);
+    }
+};
+
+test "JIT thread locals start from their image in each thread" {
+    for ([_]u32{ 8, 16, 4096 }) |alignment| {
+        var mod: Module = .{};
+        defer mod.deinit(testing.allocator);
+        const id = try Probe.add(&mod, alignment);
+        var arena = try @import("../rust/code/native_test.zig").publish(testing.allocator, &mod);
+        defer arena.deinit();
+        try Probe.expectThreads(&arena, id);
+    }
+}
+
+test "saved images and lazy JITs build the thread locals of their own process" {
+    try fixture.requireArmJit();
+    const images = @import("../store/jit_image.zig");
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    for ([_]u32{ 8, 4096 }) |alignment| {
+        var mod: Module = .{};
+        const id = try Probe.add(&mod, alignment);
+        defer mod.deinit(testing.allocator);
+        const compiled = try fixture.compileNative(a, &mod);
+        const image: images.Image = .{ .compiled = compiled, .main = id, .kind = .scalar, .size = 8 };
+        const bytes = try images.encode(a, image);
+        for (0..2) |_| {
+            var loaded = try images.decode(a, bytes);
+            var arena = try jit.JitArena.loadNamed(testing.allocator, &loaded.compiled, null);
+            defer arena.deinit();
+            try Probe.expectThreads(&arena, id);
+            // Running it put no address into what is saved.
+            try testing.expectEqualSlices(u8, bytes, try images.encode(a, loaded));
+        }
+        if (alignment == 8) for (0..bytes.len) |end| {
+            if (images.decode(a, bytes[0..end])) |_| return error.TruncationAccepted else |err| switch (err) {
+                error.EndOfStream, error.Corrupt => {},
+                else => return err,
+            }
+        };
+        for (0..4) |k| {
+            var wrong = image;
+            const threads = &wrong.compiled.threads;
+            switch (k) {
+                0 => threads.at += 4,
+                1 => threads.alignment = 3,
+                2 => threads.size = 8,
+                else => threads.offsets = threads.offsets[0..1],
+            }
+            try testing.expectError(error.Corrupt, images.decode(a, try images.encode(a, wrong)));
+        }
+
+        if (!jit.Lazy.supported_host) continue;
+        {
+            var lazy: jit.Lazy = undefined;
+            var prepared = try lazy.prepare(testing.allocator, &mod);
+            defer prepared.deinit(testing.allocator);
+            defer lazy.deinit();
+            var arena = try lazy.load(testing.allocator, &prepared);
+            defer arena.deinit();
+            try Probe.expectThreads(&arena, id);
+            try testing.expectEqual(1, lazy.count);
+        }
+        // The first run saves the function on its own, the second reads it.
+        var dir = testing.tmpDir(.{});
+        defer dir.cleanup();
+        for (0..2) |saved| {
+            var own: Module = .{};
+            defer own.deinit(testing.allocator);
+            const entry = try Probe.add(&own, alignment);
+            var engine: @import("../tier0/demand.zig").LazyJitEngine = undefined;
+            try engine.initCached(testing.allocator, &own, entry, .{ .dir = dir.dir, .io = testing.io });
+            defer engine.deinit();
+            try Probe.expectThreads(&engine.arena, entry);
+            try testing.expectEqual(saved, engine.cache_hits);
+        }
+    }
+}
+
+test "signed Mach-O thread locals start from their image in each thread" {
+    try fixture.requireAppleSilicon();
+    const a = testing.allocator;
+    // The loader gives 16 bytes of alignment. More goes through our own descriptors.
+    for ([_]u32{ 16, 32, 4096 }) |alignment| {
+        var mod: Module = .{};
+        defer mod.deinit(a);
+        const thread = try mod.addGlobal(a, &@as([16]u8, @splat(0)), 8);
+        const probe = try Probe.add(&mod, alignment);
+        var b = try fixture.builder("main", &.{});
+        defer b.deinit();
+        const three = try b.constU64(3);
+        const zero = try b.constU64(0);
+        const first = try b.call(probe, .u64, &.{three});
+        const handle = try b.globalAddr(thread);
+        const create = try b.externAddr(try mod.internExternSym(a, "pthread_create"));
+        _ = try b.callIndirect(create, .u32, &.{ handle, zero, try b.fnPtr(probe), three });
+        const join = try b.externAddr(try mod.internExternSym(a, "pthread_join"));
+        _ = try b.callIndirect(join, .u32, &.{ try b.load64(handle, 0), try b.globalAddr(thread + 8) });
+        const other = try b.load64(try b.globalAddr(thread + 8), 0);
+        const again = try b.call(probe, .u64, &.{three});
+        var code = try b.constU64(42);
+        for ([_]ssa.ValueId{ first, other, again }, [_]u64{ 0, 0, 1 }, 1..) |got, calls, wrong|
+            code = try b.select(.u64, try b.cmp(.cmp_eq, got, try b.constU64(Probe.expected(calls))), code, try b.constU64(wrong));
+        _ = try b.syscall(1, &.{code});
+        try b.ret(code);
+        const main = try mod.addFunction(a, try b.finish());
+        var compiled = try fixture.compileNative(a, &mod);
+        defer compiled.deinit(a);
+        try verifySignedChild(&compiled, main, "blaze_macho_threads", "", 42);
+    }
 }

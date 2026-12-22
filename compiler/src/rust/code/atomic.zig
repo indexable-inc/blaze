@@ -49,7 +49,8 @@ pub const Spec = struct {
             try places.thinWith(ts, elem, table);
             return .{ .bits = 64 };
         }
-        if (lower.wide(elem)) return .{ .bits = 128, .signed = elem == ty.Ty.prim(.i128) };
+        if (@import("soft.zig").within(ts, table, elem)) return error.GapAtomicType;
+        if (lower.wideInteger(elem)) return .{ .bits = 128, .signed = elem == ty.Ty.prim(.i128) };
         return lower.Integer.of(ts, elem);
     }
 

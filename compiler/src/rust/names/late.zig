@@ -41,7 +41,7 @@ const Region = struct {
 };
 const Pending = struct { place: Place, region: usize, depth: u32 };
 
-const Walk = struct {
+pub const Walk = struct {
     a: A,
     c: *Crate,
     owner: ids.Def,
@@ -72,13 +72,13 @@ const Walk = struct {
     }
     // A local macro can capture locals visible where it was declared.
     // Walk back through definition contexts and exclude later shadows.
-    fn lexical(w: *Walk, initial: Key) ?Res {
+    fn lexical(w: *Walk, initial: Key) ?Entry {
         var k = initial;
         var limit = w.stack.items.len;
         while (true) {
             var id = w.heads.get(k);
             while (id) |i| {
-                if (i < limit) return w.stack.items[i].res;
+                if (i < limit) return w.stack.items[i];
                 id = w.stack.items[i].prev;
             }
             const site = collect.localSite(w.c, k.context) orelse return null;
@@ -200,7 +200,7 @@ const Walk = struct {
         var first: ?Res = null;
         if (ns == .values and p.global == .no and p.qself == .none and segments.len == 1) {
             const k = w.key(t.token(segments[0]), .local);
-            first = w.lexical(k);
+            if (w.lexical(k)) |e| first = e.res;
         }
         var r = try w.c.resolvePath(w.owner, w.at, ns, first);
         // A module shadows a primitive as a prefix, never as a bare type.
@@ -273,8 +273,7 @@ const Walk = struct {
             try w.push(k, r);
             return w.set(r);
         }
-        if (w.heads.get(k)) |i| {
-            const e = w.stack.items[i];
+        if (w.lexical(k)) |e| {
             if (e.label_scope == w.barrier) return w.set(e.res);
         }
         return w.missing(k.name);
@@ -283,20 +282,62 @@ const Walk = struct {
         if (w.macro_depth >= (w.c.builtins.attributes.recursion_limit orelse 128)) return w.c.fault(w.at, .recursion_limit, "macro call");
         w.macro_depth += 1;
         defer w.macro_depth -= 1;
-        if (w.c.output(w.at) == null) {
-            const p = w.ast().as(.path, n);
-            const key_ = if (p.segments.len == 1) w.key(w.ast().token(w.ast().list(p.segments)[0]), .macro) else null;
-            const local = if (key_) |k| if (w.lexical(k)) |r| r.def else null else null;
-            try collect.expandBody(w.c, w.owner, local, w.at, n, args, kind);
-        }
+        const walked = w.c.output(w.at) != null;
+        try w.expand(n, args, kind);
         const stmt = kind == .stmts;
         if (w.c.output(w.at)) |out| {
             const prev = w.at;
             defer w.at = prev;
             w.at = out;
-            if (stmt and w.ast().tag(out.node) == .block) return w.statements(w.ast().as(.block, out.node).stmts);
+            if (stmt and w.ast().tag(out.node) == .block) {
+                const list = w.ast().as(.block, out.node).stmts;
+                // What a macro expanded earlier declares is in the block already.
+                return if (walked) w.sequence(list) else w.statements(list);
+            }
             return w.visit(out.node);
         }
+    }
+    /// The macro that this body declares, visible here, and that the call's path names.
+    pub fn localMacro(w: *Walk, call: Place, n: Index) ?ids.Def {
+        const prev = w.at;
+        defer w.at = prev;
+        w.at = call;
+        const segments = w.ast().list(w.ast().as(.path, n).segments);
+        if (segments.len != 1) return null;
+        const r = w.lexical(w.key(w.ast().token(segments[0]), .macro)) orelse return null;
+        return r.res.def;
+    }
+    /// A call whose path has an answer but which has no output failed before,
+    /// and that is reported.
+    fn expand(w: *Walk, n: Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) anyerror!void {
+        if (w.c.output(w.at) == null and w.c.path(.{ .buffer = w.at.buffer, .node = n }) == null) {
+            try collect.expandBody(w.c, w.owner, w.localMacro(w.at, n), w.at, n, args, kind);
+        }
+    }
+    /// Whether these statements declare an item. When none is written, this
+    /// expands the macros called as statements, up to the first that declares one.
+    fn declares(w: *Walk, list: tree.List) anyerror!bool {
+        for (w.ast().list(list)) |n| if (collect.declaration(w.ast().tag(n))) return true;
+        // `expansion` reports the limit.
+        if (w.macro_depth >= (w.c.builtins.attributes.recursion_limit orelse 128)) return false;
+        w.macro_depth += 1;
+        defer w.macro_depth -= 1;
+        const prev = w.at;
+        defer w.at = prev;
+        for (0..list.len) |i| {
+            w.at = prev;
+            w.at.node = w.ast().list(list)[i];
+            switch (w.ast().get(w.at.node)) {
+                inline .stmt_macro, .item_macro_call => |x| {
+                    if (!try w.enabled(w.at, x.attrs)) continue;
+                    try w.expand(x.path, x.args, .stmts);
+                },
+                else => continue,
+            }
+            w.at = w.c.output(w.at) orelse continue;
+            if (w.ast().tag(w.at.node) == .block and try w.declares(w.ast().as(.block, w.at.node).stmts)) return true;
+        }
+        return false;
     }
 
     fn argument(w: *Walk, n: Index) anyerror!void {
@@ -311,7 +352,10 @@ const Walk = struct {
     }
 
     fn statements(w: *Walk, list: tree.List) anyerror!void {
-        w.owner = try collect.block(w.c, w.owner, w.at, list);
+        if (try w.declares(list)) w.owner = try collect.block(w.c, w.owner, w.at, list, w);
+        try w.sequence(list);
+    }
+    fn sequence(w: *Walk, list: tree.List) anyerror!void {
         for (0..list.len) |i| {
             const n = w.ast().list(list)[i];
             const tag = w.ast().tag(n);
@@ -458,9 +502,8 @@ const Walk = struct {
             .param_self => |p| {
                 if (p.by_ref == .yes) try w.lifetime(p.lifetime.unwrap());
                 try w.visit(p.ty);
-                var k = w.key(t.token(n), .local);
-                k.name = try w.c.symbols.intern("self");
-                try w.push(k, .{ .local = w.at });
+                // A macro may take the word `self` from its caller and write the `&` itself.
+                try w.push(w.key(p.name, .local), .{ .local = w.at });
             },
             .path => try w.path(n, .types),
             .segment => |p| try w.visit(p.args),
@@ -638,3 +681,37 @@ const Walk = struct {
         }
     }
 };
+
+test "rust.names macros written in a loop use its label, and given blocks end statements" {
+    const front = @import("crate.zig");
+    const Str = []const u8;
+    const fixture = struct {
+        fn read(_: A, source: Str) anyerror!Str {
+            return source;
+        }
+    };
+    for ([_]struct { Str, usize }{
+        // Names a `macro` writes into its caller's block: its own to see, and not shared by two calls.
+        .{ "macro weak($n:ident) { static WORD: () = (); use inner::part; let $n = (&WORD, part); } mod inner { pub static part: () = (); } fn f() { weak!(a); weak!(b); (a, b); }", 0 },
+        .{ "macro weak() { static WORD: () = (); } fn f() { weak!(); &WORD; }", 1 },
+        .{ "macro weak($n:ident) { static $n: () = (); } fn f() { weak!(WORD); &WORD; }", 0 },
+        .{ "macro weak() { { static WORD: () = (); { fn g() {} &WORD; } } } fn f() { weak!(); weak!(); }", 0 },
+        .{ "fn f() { 'a: loop { macro_rules! next { () => { continue 'a } } next!(); } }", 0 },
+        .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } { next!() } } }", 0 },
+        // Not a label from the call, and not through a closure.
+        .{ "macro_rules! next { () => { continue 'a } } fn f() { 'a: loop { next!(); } }", 1 },
+        .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } || next!(); } }", 1 },
+        .{ "macro_rules! step { ($e:expr, $n:ident) => { $e $n += 1; } } fn f() { let mut n = 0; step!({ n = 2; }, n); step!(if true {}, n); step!(match n { _ => {} }, n); }", 0 },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(front.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2021 });
+        errdefer for (c.faults()) |f| std.debug.print("{t} {s}\n", .{ f.code, f.text });
+        try std.testing.expectEqual(case[1], c.faults().len);
+    }
+}

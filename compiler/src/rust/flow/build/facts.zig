@@ -15,6 +15,14 @@ pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 /// the type is covariant.
 const Constructor = struct { index: u32, count: usize, owner: ids.Def, overlay: bool, bare: bool };
 pub const Destructors = IdMap(ty.Ty, void);
+/// An instance has no lifetimes left to check, so its loans are proved in the generic body.
+pub const Part = enum {
+    whole,
+    /// Every check of a generic body, without a graph to run. The graph that comes out is not for use.
+    proof,
+    /// The graph of an instance whose generic body has its proof. What its types owe is still checked.
+    instance,
+};
 pub const Facts = struct {
     pub const Linear = linear.Facts;
     cache: ?*types.solve.Cache = null,
@@ -26,6 +34,8 @@ pub const Facts = struct {
     /// See `check/loans.zig`.
     args: ty.List = .no_args,
     paid: ?*@import("../check/constrain.zig").Paid = null,
+    needs: ?*@import("../check/constrain.zig").Needs = null,
+    part: Part = .whole,
     captured: []const typed.Capture = &.{},
     mutable: []const bool = &.{},
     pin: ?ids.Def = null,
@@ -44,15 +54,20 @@ pub const Facts = struct {
     behavior: IdMap(ty.Ty, Behavior) = .empty,
     /// Types that nothing proves `Sized`. Their values have no temporary.
     unsized: IdMap(ty.Ty, void) = .empty,
-    statics: IdMap(ids.Def, ty.Mutability) = .empty,
+    statics: IdMap(ids.Def, struct { mutability: ty.Mutability, thread: bool }) = .empty,
     constants: IdMap(ids.Def, void) = .empty,
-    /// Borrowed expressions, other than literals, whose value is made once and lives forever.
-    promoted: IdMap(hir.Expr, void) = .empty,
+    /// Expressions whose value is made once and lives forever.
+    promoted: @import("promote.zig").Roots = .{},
+    /// Of a constant: see `promote.inertConstant`.
+    inert: bool = false,
+    /// Borrowed expressions whose temporaries the value of a constant or static keeps.
+    lasting: IdMap(hir.Expr, void) = .empty,
     /// The body's own generic arguments, which a `const` block inside it shares.
     generics: ty.List = .no_args,
     floats: IdMap(ids.Symbol, []const u8) = .empty,
     /// What a pattern compares with, part by part, by its expression.
     values: IdMap(hir.Expr, ty.Term) = .empty,
+    offset_of: ?ids.Def = null,
     /// Compares two strings.
     textual: ?@FieldType(typed.Resolution, "item") = null,
     closures: IdMap(ids.Def, usize) = .empty,
@@ -208,7 +223,7 @@ pub const Facts = struct {
 
     // A body can mention types whose storage it never owns. Leave incomplete
     // queries absent so only a use that needs their behavior reports a gap.
-    fn classify(f: *Facts, solver: anytype, v: ty.Ty, depth: usize) anyerror!?Behavior {
+    pub fn classify(f: *Facts, solver: anytype, v: ty.Ty, depth: usize) anyerror!?Behavior {
         if (f.behavior.get(v)) |mode| return mode;
         if (depth >= 64) return null;
         const ts = solver.ts;
@@ -368,7 +383,7 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
 }
 
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
-    var facts: Facts = .{ .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null };
+    var facts: Facts = .{ .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
     var table = types.infer.Table.init(a, ts);
     table.erased = true;
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
@@ -508,93 +523,55 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     };
     for (t.resolution) |r| if (r == .item) switch (q.kind(r.item.def)) {
         .static => {
-            // A borrow of it does not live forever.
-            if (@import("../../items/data.zig").hasAttribute(q, r.item.def, "thread_local")) return error.GapThreadLocal;
             const node = q.node(r.item.def);
             if (node != .item_static) return error.GapStaticOrigin;
-            try facts.statics.put(a, r.item.def, if (node.item_static.flags.is_mut) .mut else .not);
+            const thread = @import("../../items/data.zig").hasAttribute(q, r.item.def, "thread_local");
+            try facts.statics.put(a, r.item.def, .{ .mutability = if (node.item_static.flags.is_mut) .mut else .not, .thread = thread });
         },
         .const_, .assoc_const => try facts.constants.put(a, r.item.def, {}),
         else => {},
     };
-    for (h.exprs) |node| {
-        if (node != .borrow or node.borrow.raw) continue;
-        const e = node.borrow.value;
-        const empty = h.exprs[@backingInt(e)] == .array and h.exprs[@backingInt(e)].array.len == 0;
-        if (node.borrow.mutability == .mut and !empty) continue;
-        if (h.exprs[@backingInt(e)] == .lit or !constant(&facts, ts, h, t, e)) continue;
-        if (try inert(&facts, &solver, h, t, e)) try facts.promoted.put(a, e, {});
+    try @import("promote.zig").collect(&facts, &solver, h, t);
+    switch (q.kind(h.owner)) {
+        .static, .const_, .assoc_const, .anon_const => try keep(&facts, a, h, t, h.value, 0),
+        else => {},
     }
     facts.linear = try .collect(&solver, &facts.behavior, t.resolution, h.owner, output, t.local_ty);
     return facts;
 }
 
-/// Whether a value is made of literals and constants alone, so that making it
-/// cannot fail and depends on nothing around it.
-fn constant(facts: *const Facts, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, e: hir.Expr) bool {
-    const i = @backingInt(e);
-    const item: ?ids.Def = if (t.resolution[i] == .item) t.resolution[i].item.def else null;
-    for (t.adjusts[t.adjust_at[i]..t.adjust_at[i + 1]]) |x| switch (x.kind) {
-        .reify_fn, .unsafe_fn => return h.exprs[i] == .path,
-        .deref => |via| if (via != null) return false,
-        .borrow => |b| if (b.mutability == .mut) return false,
-        .unsize => {},
-        else => return false,
-    };
-    const list = switch (h.exprs[i]) {
-        .lit => return true,
-        .path => {
-            if (facts.constructors.contains(item orelse return false)) return true;
-            if (!facts.constants.contains(item.?)) return false;
-            // The checker does not relate a promoted value to the regions of a constant's arguments.
-            for (ts.items(t.resolution[i].item.args)) |arg| {
-                if ((@import("../../body/check/closure.zig").erasedRegions(ts, arg.term()) catch 1) != 0) return false;
-            }
-            return true;
+/// Finds the borrows that a `let` would extend to its own scope. A constant's value has no scope.
+fn keep(facts: *Facts, a: std.mem.Allocator, h: *const hir.Body, t: *const typed.Typed, e: hir.Expr, depth: usize) anyerror!void {
+    if (depth >= 128) return error.GapExpressionDepth;
+    const list = switch (h.exprs[@backingInt(e)]) {
+        .borrow => |b| {
+            var base = b.value;
+            for (0..128) |_| {
+                try facts.lasting.put(a, base, {});
+                base = switch (h.exprs[@backingInt(base)]) {
+                    .field => |f| f.value,
+                    .index => |x| x.value,
+                    .unary => |u| if (u.op == .deref) u.value else break,
+                    else => break,
+                };
+            } else return error.GapExpressionDepth;
+            return keep(facts, a, h, t, b.value, depth + 1);
         },
-        .unary => |u| return item == null and u.op == .neg and h.exprs[@backingInt(u.value)] == .lit and constant(facts, ts, h, t, u.value),
-        .repeat => |r| return constant(facts, ts, h, t, r.value),
-        .borrow => |b| return !b.raw and b.mutability == .not and constant(facts, ts, h, t, b.value),
+        .cast => |c| return keep(facts, a, h, t, c.value, depth + 1),
+        .block => |b| return if (b.tail.unwrap()) |tail| keep(facts, a, h, t, tail, depth + 1),
+        .if_ => |x| {
+            try keep(facts, a, h, t, x.then, depth + 1);
+            return if (x.else_.unwrap()) |other| keep(facts, a, h, t, other, depth + 1);
+        },
         .array, .tuple => |r| h.list(r),
-        .call => |c| blk: {
-            const at = @backingInt(c.callee);
-            if (h.exprs[at] != .path or t.resolution[at] != .item or !facts.constructors.contains(t.resolution[at].item.def)) return false;
-            break :blk h.list(c.args);
-        },
+        .call => |c| if (t.resolution[@backingInt(c.callee)] == .item and facts.constructors.contains(t.resolution[@backingInt(c.callee)].item.def)) h.list(c.args) else return,
         .struct_ => |x| {
-            const ctor = facts.constructors.get(item orelse return false) orelse return false;
-            if (x.base != .none or ctor.overlay) return false;
-            for (h.list(x.fields)) |f| if (!constant(facts, ts, h, t, f.value)) return false;
-            return true;
+            for (h.list(x.fields)) |f| try keep(facts, a, h, t, f.value, depth + 1);
+            return;
         },
-        else => return false,
+        else => return,
     };
-    for (list) |x| if (!constant(facts, ts, h, t, x)) return false;
-    return true;
-}
-
-/// Whether this value owes no drop and holds nothing that a shared reference can write.
-fn inert(facts: *Facts, solver: anytype, h: *const hir.Body, t: *const typed.Typed, e: hir.Expr) anyerror!bool {
-    const i = @backingInt(e);
-    switch (h.exprs[i]) {
-        .array, .tuple => |r| {
-            for (h.list(r)) |x| if (!try inert(facts, solver, h, t, x)) return false;
-            return true;
-        },
-        else => {},
-    }
-    const v = t.expr_ty[i];
-    const mode = try facts.classify(solver, v, 0);
-    if (mode != null and mode != .drop and try frozen(solver, v)) return true;
-    // A variant without fields holds nothing, whatever the others hold.
-    return h.exprs[i] == .path and t.resolution[i] == .item and facts.constructors.contains(t.resolution[i].item.def) and solver.ts.tag(v) == .adt and !facts.destructors.contains(v);
-}
-
-/// No write can go through a shared reference to a value of this type.
-fn frozen(solver: anytype, v: ty.Ty) !bool {
-    if (solver.ts.tag(v) == .prim) return true;
-    const lang = solver.q.lang(.freeze) orelse return solver.q.lang(.unsafe_cell) == null;
-    return (try solver.require(lang, v)).status == .yes;
+    for (list) |x| try keep(facts, a, h, t, x, depth + 1);
 }
 
 pub fn arguments(s: anytype, exprs: []const hir.Expr) anyerror!g.Range {

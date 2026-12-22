@@ -29,6 +29,11 @@ pub const Op = union(enum) {
     bits: Bit,
     neg,
     abs,
+    round: Round,
+    /// No constant function can ask for it, so it has no lanes for the evaluator.
+    sqrt,
+    /// `exact` rounds once; the other may round the product too.
+    fused: enum { exact, relaxed },
     cast,
     shuffle,
     splat,
@@ -36,16 +41,20 @@ pub const Op = union(enum) {
     insert,
     select,
     bitmask,
+    memory: Memory,
     fold: Fold,
 
+    /// The masked ones take (mask, pointer, value), the others (value, pointers, mask).
+    pub const Memory = enum { masked_load, masked_store, gather, scatter };
+    pub const Round = enum { trunc, floor, ceil, away, even };
     pub const Fold = enum { add, mul, bit_and, bit_or, bit_xor, min, max, add_ordered, mul_ordered, all, any };
 
     pub fn arity(op: Op) usize {
         return switch (op) {
             .bits => |b| b.arity(),
-            .neg, .abs, .cast, .splat, .bitmask => 1,
+            .neg, .abs, .round, .sqrt, .cast, .splat, .bitmask => 1,
             .binary, .compare, .extract => 2,
-            .shuffle, .insert, .select => 3,
+            .shuffle, .insert, .select, .fused, .memory => 3,
             .fold => |f| if (f == .add_ordered or f == .mul_ordered) 2 else 1,
         };
     }
