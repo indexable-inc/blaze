@@ -126,6 +126,12 @@ pub const Table = struct {
         w.point(at + @offsetOf(Table, "views"), views);
     }
 
+    /// The answer at `at`, once it is there, with or without faults.
+    pub fn found(t: *const Table, comptime topic: Topic, at: usize) ?*const Answer(topic) {
+        const state = t.states[at].load(.acquire) & ~parked;
+        return if (state == ready or state == noisy) @ptrCast(@alignCast(t.views[at])) else null;
+    }
+
     /// The answer at `at`, once it is there and nothing was refused for it.
     pub fn clean(t: *const Table, comptime topic: Topic, at: usize) ?*const Answer(topic) {
         if (t.states[at].load(.acquire) != ready) return null;

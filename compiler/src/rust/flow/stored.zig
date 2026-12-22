@@ -162,10 +162,14 @@ pub const Stored = struct {
     }
 };
 
-/// `in_const`: with the overflow checks of a constant. Only a function whose own code has none has two graphs. `error.Cycle` when the graph of `d` is what asks.
+/// Whether constants run another graph of `d` than the program does: with the overflow checks that its own code has not.
+fn twice(q: *Worker, d: Def) bool {
+    return (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) and !flow.overflows(q, d);
+}
+
+/// `in_const`: see `twice`. `error.Cycle` when the graph of `d` is what asks.
 pub fn graph(q: *Worker, d: Def, in_const: bool) query.Error!*const Graph {
-    const both = (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) and !flow.overflows(q, d);
-    return @ptrCast(@alignCast(if (both and in_const) try q.graphInConst(d) else try q.graph(d)));
+    return @ptrCast(@alignCast(if (in_const and twice(q, d)) try q.graphInConst(d) else try q.graph(d)));
 }
 
 /// What the body of `d` has to produce, as its item declares it.
@@ -211,6 +215,7 @@ pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
         out.* = .{ .refused = .{ .err = err, .cause = q.since(mark), .why = q.behind(err) } };
         final = q.cycles == cycles and err != error.Cycle;
     }
+    if (final and !twice(q, d)) bodies.leave(q, d);
     return .{ .kind = .graph, .body = out, .final = final };
 }
 

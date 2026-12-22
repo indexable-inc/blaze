@@ -160,6 +160,7 @@ pub const Bodies = struct {
     pub const Kept = struct { files: usize = 0, bytes: usize = 0 };
     /// Writes the files of the crates about which this program found out more than they have. No question runs meanwhile.
     pub fn keep(b: *const Bodies, backing: A, team: Team) !Kept {
+        std.debug.assert(b.db.passing == null);
         const Writing = struct {
             b: *const Bodies,
             backing: A,
