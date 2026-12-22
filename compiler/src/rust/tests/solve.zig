@@ -888,6 +888,11 @@ test "rust.body find a method on an opaque type, and behind an associated type i
     var table: Table = .{ .after = defs };
     inline for (cases) |case| table.row(case[0], case[1]);
     try table.end();
+    // No opaque type is an integer, so the library's `Clone` for the integers of any width is no candidate either.
+    var guard: Table = .{ .after = " #[lang=\"sized\"] trait S{} #[lang=\"clone\"] trait Cl:S{fn clone(&self)->Self;} #[lang=\"arbitrary_int\"] trait Any{} impl<T:Any> Cl for T{fn clone(&self)->T{loop{}}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;} struct A; impl Cl for A{fn clone(&self)->A{A}} fn lock(a:&A)->impl Deref<Target=A>{G(A)} struct G(A); impl Deref for G{type Target=A; fn deref(&self)->&A{&self.0}} fn both(a:&A)->impl Deref<Target=u8>+Cl{loop{}}" };
+    guard.row("fn f(a:&A)->A{lock(a).clone()}", null);
+    guard.row("fn f(a:&A)->u8{both(a).clone()}", .mismatched_types);
+    try guard.end();
 }
 
 test "rust.body a trait gives str its operators" {
