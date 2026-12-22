@@ -206,22 +206,33 @@ fn closure(q: anytype, d: Def) Error!Closure {
     return q.fail(d, "closure absent from checked body");
 }
 
+/// The one reference to something that holds Self, as in `Pin<&mut Self>` and `&Box<Self>`.
 const SelfBorrow = struct {
     ts: ty.Types,
     self: ty.Ty,
     region: ?ty.Region = null,
     several: bool = false,
+    found: bool = false,
     nesting: u32 = 0,
 
     pub fn visit(w: *SelfBorrow, t: ty.Term) error{ OutOfMemory, TooDeep }!ty.Term {
-        if (t == w.self or !w.ts.flags(t).has_region) return t;
+        if (t == w.self) {
+            w.found = true;
+            return t;
+        }
         if (w.nesting == 256) return error.TooDeep;
         w.nesting += 1;
         defer w.nesting -= 1;
         switch (w.ts.get(t)) {
-            .ref => |r| if (r.ty == w.self) {
-                w.several = w.several or (w.region != null and w.region.? != r.region);
-                w.region = r.region;
+            .ref => |r| {
+                const outside = w.found;
+                w.found = false;
+                _ = try w.visit(r.ty);
+                if (w.found) {
+                    w.several = w.several or (w.region != null and w.region.? != r.region);
+                    w.region = r.region;
+                }
+                w.found = w.found or outside;
                 return t;
             },
             // A region bound inside is not one of the signature's.
@@ -232,7 +243,7 @@ const SelfBorrow = struct {
     }
 };
 
-/// In `self: Pin<&mut Self>` it is the reference to Self that counts, whatever else the inputs say.
+/// The reference to Self counts, whatever else the inputs say.
 fn borrowed(q: anytype, d: Def, receiver: ty.Ty, said: Said) Error!?ty.Region {
     var borrow: SelfBorrow = .{ .ts = q.types, .self = try lower.selfType(q, d) };
     _ = borrow.visit(receiver) catch |err| switch (err) {
