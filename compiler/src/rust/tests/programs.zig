@@ -15,6 +15,11 @@ pub const Rows = struct {
             rows.failed += 1;
         };
     }
+    /// One line for a row that is wrong. `note` says what else was found.
+    pub fn wrong(rows: *Rows, source: []const u8, expected: []const u8, got: []const u8, note: []const u8) void {
+        std.debug.print("row failed: {s} | expected {s}, got {s} {s}\n", .{ source, expected, got, note });
+        rows.failed += 1;
+    }
     pub fn end(rows: Rows) !void {
         if (rows.failed != 0) return error.RowsFailed;
     }
