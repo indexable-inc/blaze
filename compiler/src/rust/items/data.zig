@@ -23,7 +23,7 @@ const Group = enum {
 };
 
 // Usually a single run in the definitions, even after cfg and expansion.
-fn members(q: anytype, d: Def, group: Group) Error![]const Def {
+pub fn members(q: anytype, d: Def, group: Group) Error![]const Def {
     const children = q.children(d);
     var first: usize = children.len;
     var last: usize = 0;
@@ -281,7 +281,7 @@ pub fn impl(q: anytype, d: Def) Error!query.Impl {
         .has_defaults = x.flags.is_default,
     };
     if (x.trait != .none) {
-        var c: Context = .{};
+        var c: Context = .{ .impl_region = @import("generics.zig").implSelfRegions(q, d) };
         const tr = try paths.traitRef(q, d, &c, x.trait, out.self);
         out.trait = .{
             .def = tr.def,

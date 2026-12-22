@@ -233,6 +233,8 @@ const Inert = enum {
     coverage,
     needs_allocator,
     needs_panic_runtime,
+    panic_runtime,
+    compiler_builtins,
     default_lib_allocator,
     unstable_removed,
     cfg,

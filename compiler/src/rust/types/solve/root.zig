@@ -89,6 +89,9 @@ pub fn Solver(comptime Q: type) type {
         env: Term,
         stack: [96]Frame = undefined,
         depth: usize = 0,
+        // Branching searches can exhaust work long before exhausting stack.
+        goal_limit: usize = 8192,
+        remaining: usize = 0,
         cycles: usize = 0,
         pub fn init(q: Q, table: *infer.Table, cache: *Cache, env: Term) Self {
             return .{ .ts = table.ts, .q = q, .table = table, .cache = cache, .env = env };
@@ -107,7 +110,9 @@ pub fn Solver(comptime Q: type) type {
             const global = !g.isLocal() and !s.env.isLocal();
             const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(g);
             if (global and s.cache.slot(k).load(.monotonic) == k) return yes;
-            if (s.depth == s.stack.len) return overflow(g);
+            if (s.depth == 0) s.remaining = s.goal_limit;
+            if (s.depth == s.stack.len or s.remaining == 0) return overflow(g);
+            s.remaining -= 1;
             const key = if (g.isLocal()) blk: {
                 var c: Canonical = .{ .ts = s.ts };
                 defer c.ids.deinit(s.ts.allocator());
