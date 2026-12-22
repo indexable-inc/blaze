@@ -46,6 +46,69 @@ adr x0, #4; adr x1, #-3; .inst 0xd503201f; .word 0x12345678; .short 1, 2; .quad 
     for r in "fpcr fpsr tpidr_el0 tpidrro_el0 tpidr_el1 tpidr_el2 cntvct_el0 cntpct_el0 cntfrq_el0 cntvctss_el0 cntp_tval_el0 cntp_ctl_el0 cntp_cval_el0 cntv_tval_el0 cntv_ctl_el0 cntv_cval_el0 ctr_el0 dczid_el0 CurrentEL spsel sp_el0 midr_el1 mpidr_el1 id_aa64pfr0_el1 id_aa64pfr1_el1 id_aa64zfr0_el1 id_aa64isar0_el1 id_aa64isar1_el1 id_aa64isar2_el1 id_aa64mmfr0_el1 id_aa64mmfr1_el1 id_aa64mmfr2_el1 id_aa64dfr0_el1 sctlr_el1 cpacr_el1 ttbr0_el1 ttbr1_el1 tcr_el1 spsr_el1 elr_el1 esr_el1 far_el1 par_el1 mair_el1 vbar_el1 contextidr_el1 pmccntr_el0 pmcr_el0 pmcntenset_el0 pmuserenr_el0 rndr rndrrs dit ssbs tco pan uao".split(): out.append(f"mrs x5, {r}")
     return out
 
+def simd():
+    """Every form of `codegen/aarch64/simd_asm.zig`'s families."""
+    V = [["8b", "16b"], ["4h", "8h"], ["2s", "4s"], ["2d"]]
+    F = "bhsd"
+    out = []
+    def alike(names, n, sizes, scalars="", tail=""):
+        for i in names.split():
+            for z in sizes: out.extend(f"{i} " + ", ".join(f"v{r}.{x}" for r in range(n)) + tail for x in V[F.index(z)])
+            out.extend(f"{i} " + ", ".join(f"{z}{r}" for r in range(n)) + tail for z in scalars)
+    alike("shadd uhadd srhadd urhadd shsub uhsub sabd uabd saba uaba smaxp sminp umaxp uminp", 3, "bhs")
+    alike("sqadd uqadd sqsub uqsub sqshl uqshl sqrshl uqrshl", 3, "bhsd", "bhsd")
+    alike("sshl ushl srshl urshl add sub", 3, "bhsd", "d")
+    alike("sqdmulh sqrdmulh sqrdmlah sqrdmlsh", 3, "hs", "hs")
+    alike("pmul", 3, "b")
+    alike("fmulx frecps frsqrts facge facgt fabd", 3, "hsd", "hsd")
+    alike("fmaxnmp fminnmp fmaxp fminp famax famin fscale", 3, "hsd")
+    alike("cls clz", 2, "bhs")
+    alike("suqadd usqadd sqabs sqneg", 2, "bhsd", "bhsd")
+    alike("abs neg", 2, "bhsd", "d")
+    alike("urecpe ursqrte", 2, "s")
+    alike("frecpe frsqrte fcvtns fcvtnu fcvtps fcvtpu fcvtms fcvtmu fcvtzs fcvtzu fcvtas fcvtau scvtf ucvtf", 2, "hsd", "hsd")
+    alike("frecpx", 2, "", "hsd")
+    alike("frint32z frint32x frint64z frint64x", 2, "sd", "sd")
+    for n in (1, 7):
+        alike("shl sli", 2, "bhsd", "d", f", #{n}")
+        alike("sqshl uqshl sqshlu", 2, "bhsd", "bhsd", f", #{n}")
+        alike("sri sshr ushr srshr urshr ssra usra srsra ursra", 2, "bhsd", "d", f", #{n + 1}")
+        alike("fcvtzs fcvtzu scvtf ucvtf", 2, "hsd", "hsd", f", #{n + 1}")
+    alike("fcadd", 3, "hsd", "", ", #90"); alike("fcadd", 3, "h", "", ", #270")
+    for n in (0, 90, 180, 270): alike("fcmla", 3, "hsd", "", f", #{n}")
+    long = [("4h", "8b", "8h", "16b"), ("2s", "4h", "4s", "8h"), ("1d", "2s", "2d", "4s")]
+    for i in "saddlp uaddlp sadalp uadalp".split(): out += [f"{i} v0.{r[k]}, v1.{r[k + 1]}" for r in long for k in (0, 2)]
+    wide = [("8h", "8b", "16b", "hb"), ("4s", "4h", "8h", "sh"), ("2d", "2s", "4s", "ds")]
+    for w, n, m, z in wide:
+        for i in "sqxtn uqxtn sqxtun xtn".split():
+            out += [f"{i} v0.{n}, v1.{w}", f"{i}2 v0.{m}, v1.{w}"]
+            if i != "xtn": out.append(f"{i} {z[1]}0, {z[0]}1")
+        for i in "addhn raddhn subhn rsubhn".split(): out += [f"{i} v0.{n}, v1.{w}, v2.{w}", f"{i}2 v0.{m}, v1.{w}, v2.{w}"]
+        for i in "shrn rshrn sqshrn uqshrn sqrshrn uqrshrn sqshrun sqrshrun".split():
+            out += [f"{i} v0.{n}, v1.{w}, #8", f"{i}2 v0.{m}, v1.{w}, #1"]
+            if i not in ("shrn", "rshrn"): out.append(f"{i} {z[1]}0, {z[0]}1, #3")
+        if n != "8b":
+            for i in "sqdmull sqdmlal sqdmlsl".split(): out += [f"{i} v0.{w}, v1.{n}, v2.{n}", f"{i}2 v0.{w}, v1.{m}, v2.{m}", f"{i} {z[0]}0, {z[1]}1, {z[1]}2"]
+    out += ["fcvtxn v0.2s, v1.2d", "fcvtxn2 v0.4s, v1.2d", "fcvtxn s0, d1", "pmull v0.8h, v1.8b, v2.8b", "pmull2 v0.8h, v1.16b, v2.16b", "pmull v0.1q, v1.1d, v2.1d"]
+    for z, vs in (("b", V[0]), ("h", V[1]), ("s", ["4s"])):
+        for x in vs:
+            out += [f"{i} {F[F.index(z) + 1]}0, v1.{x}" for i in ("saddlv", "uaddlv")] + [f"{i} {z}0, v1.{x}" for i in "smaxv umaxv sminv uminv addv".split()]
+            if z != "b": out += [f"{i} {z}0, v1.{x}" for i in "fmaxnmv fminnmv fmaxv fminv".split()]
+    for i in "faddp fmaxp fmaxnmp fminp fminnmp".split(): out += [f"{i} s0, v1.2s", f"{i} d0, v1.2d"]
+    out.append("addp d0, v1.2d")
+    for q, b in ((8, "8b"), (16, "16b")):
+        out += [f"{i} v0.{q // 4}s, v1.{b}, v2.{b}" for i in ("sdot", "udot", "usdot")]
+        out += [f"{i} v0.{b}, {{" + ", ".join(f"v{(31 + k) % 32}.16b" for k in range(n)) + f"}}, v9.{b}" for i in ("tbl", "tbx") for n in range(1, 5)]
+    out += ["smmla v0.4s, v1.16b, v2.16b", "ummla v0.4s, v1.16b, v2.16b", "usmmla v0.4s, v1.16b, v2.16b", "xar v0.2d, v1.2d, v2.2d, #63", "sm3ss1 v0.4s, v1.4s, v2.4s, v3.4s", "fjcvtzs w0, d1"]
+    out += [f"sm3tt{i} v0.4s, v1.4s, v2.s[{n}]" for n, i in enumerate(("1a", "1b", "2a", "2b"))]
+    for i in ("fcvtzs", "fcvtzu"): out += [f"{i} {g}0, {f}1, #{n}" for g, n in (("w", 32), ("x", 64), ("w", 1)) for f in "hsd"]
+    for i in ("scvtf", "ucvtf"): out += [f"{i} {f}0, {g}1, #{n}" for g, n in (("w", 32), ("x", 64), ("x", 1)) for f in "hsd"]
+    for n in range(1, 5):
+        regs = lambda x: ", ".join(f"v{k}.{x}" for k in range(n))
+        out += [f"ld{n}r {{{regs(x)}}}, [x3]" for v in V + [["1d"]] for x in v]
+        out += [f"{i}{n} {{{regs(z)}}}[{k}], [x3]" for i in ("ld", "st") for z, last in zip(F, (15, 7, 3, 1)) for k in (0, last // 2 + 1, last)]
+    return out
+
 def x86():
     out = """nop; pause; ret; int3; ud2; hlt; syscall; sysenter; cpuid; rdtsc; rdtscp; rdpmc; xgetbv; xsetbv; rdmsr; wrmsr; cli; sti; cld; std; clc; stc; cmc; mfence; lfence; sfence; pushfq; popfq; cdq; cqo; cdqe; cwde; cwd; cbw; swapgs; iretq; iretd; wbinvd; invd; leave; fninit; fnclex; emms; endbr64; sahf; lahf; vzeroupper; vzeroall; monitor; mwait; stac; clac; clts; vmcall; xend; xtest; serialize
 movsb; movsw; movsd; movsq; stosb; stosw; stosd; stosq; lodsb; lodsq; scasb; cmpsb; insb; outsb; insd; outsd; rep movsb; rep stosq; repe cmpsb; repne scasb; rep insd
@@ -114,5 +177,5 @@ def make(name, target, cases, features):
         for c, b in zip(cases, got): f.write(b.hex() + " " + c + "\n")
     print(name, len(cases))
 
-make("aarch64", "aarch64-unknown-none", arm(), "+v9a,+lse128,+aes,+sha2,+sha3,+sm4,+crc,+fp16,+rand,+ssbs,+mte,+dit,+paca,+pacg,+ecv,+sb,+dpb,+sve")
+make("aarch64", "aarch64-unknown-none", arm() + simd(), "+v9a,+jsconv,+i8mm,+fcma,+frintts,+dotprod,+rdm,+faminmax,+fp8,+lse128,+aes,+sha2,+sha3,+sm4,+crc,+fp16,+rand,+ssbs,+mte,+dit,+paca,+pacg,+ecv,+sb,+dpb,+sve")
 make("x86_64", "x86_64-unknown-none", x86(), "+avx2,+fma,+fma4,+aes,+vaes,+sha,+bmi,+bmi2,+adx,+sse4.2,+popcnt")

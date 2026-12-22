@@ -170,8 +170,9 @@ const Set = struct {
         for (t.list(t.as(.generics, g).where_)) |n| switch (t.get(n)) {
             .where_bound => |b| {
                 if (super) {
-                    if (t.tag(b.ty) != .ty_path) continue;
-                    const p = try @import("paths.zig").resolved(q, d, t.as(.ty_path, b.ty).path, "unresolved where subject");
+                    const bounded = paths.unparen(t, b.ty);
+                    if (t.tag(bounded) != .ty_path) continue;
+                    const p = try paths.resolved(q, d, t.as(.ty_path, bounded).path, "unresolved where subject");
                     if (p.res != .self_type or p.unresolved != 0) continue;
                 }
                 var c: Context = .{ .regions = b.binder.len, .binder = b.binder };

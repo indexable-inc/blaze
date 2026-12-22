@@ -106,6 +106,37 @@ pub fn source(a: A, list: []const Macro) !S {
     return out.written();
 }
 
+/// The program that runs the macros of `units[index]`, as the unit after the last one it links. It exports nothing
+/// and `dir` holds only its source, which this writes. The caller plans up to that unit.
+pub fn programUnits(a: A, io: std.Io, units: []const Unit, index: usize, list: []const Macro, dir: S) ![]const Unit {
+    const crate = units[index];
+    if (crate.target.kind != .proc_macro) return error.ExpectedMacroCrate;
+    const root = try std.fs.path.join(a, &.{ dir, "main.rs" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = root, .data = try source(a, list) });
+    var flags: std.ArrayList(S) = .empty;
+    for (crate.cfgs) |flag| {
+        if (!std.mem.eql(u8, flag, "proc_macro") and !std.mem.startsWith(u8, flag, "feature=")) try flags.append(a, flag);
+    }
+    const out = try a.alloc(Unit, index + 2);
+    @memcpy(out[0 .. index + 1], units[0 .. index + 1]);
+    out[index + 1] = .{
+        .package = .{ .name = "macro-program", .version = "0.0.0", .dir = dir },
+        .target = .{ .kind = .bin, .name = "macro-program", .path = "main.rs" },
+        .crate_name = "macro_program",
+        .root = root,
+        .edition = .rust2024,
+        .features = &.{},
+        .cfgs = flags.items,
+        .env = &.{},
+        .run_env = &.{},
+        .dependencies = try a.dupe(std.meta.Elem(@FieldType(Unit, "dependencies")), &.{.{ .extern_name = "macros", .unit = index }}),
+        .build_script = null,
+        .host = true,
+        .harness = false,
+    };
+    return out;
+}
+
 const Edit = struct { start: usize, end: usize, text: S };
 /// A call of `name` in the crate that the script calls `crate`. The tokens
 /// `open..mate` hold the input.

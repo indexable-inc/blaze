@@ -477,6 +477,19 @@ test "rust.body the type behind an `impl Trait` is `Send` where its body says so
     try table.end();
 }
 
+test "rust.body a path on an open type finds the traits in scope" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait D{fn make()->Self;} struct Z; impl D for u8{fn make()->u8{0}} impl D for Z{fn make()->Z{Z}}" };
+    // Every verdict is rustc's.
+    table.row("fn f()->u8{<_>::make()}", null);
+    table.row("fn f()->u8{let g:fn()->u8=<_>::make; g()}", null);
+    table.row("fn f(){let x=<_>::make(); let _y:u8=x;}", null);
+    table.row("fn f(){<_>::make();}", .type_annotations_needed);
+    table.row("fn f()->bool{<_>::make()}", .unsatisfied_bound);
+    table.row("fn f()->u8{<_>::own()} impl Z{fn own()->u8{1}}", .no_method);
+    table.row("fn f()->u8{<_>::make()} trait N{fn make()->Self;} impl N for u8{fn make()->u8{1}}", .ambiguous_method);
+    try table.end();
+}
+
 test "rust.body inference learns from every goal that has one answer" {
     const decl =
         \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} impl Copy for u8{}
@@ -965,7 +978,7 @@ test "rust.body an async function or block gives a future of its result" {
     try table.end();
 }
 
-test "rust.zz a derived Clone of a Copy type and Eq check the fields without const" {
+test "rust.body a derived Clone of a Copy type and Eq check the fields without const" {
     var table: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"copy\"] trait Copy:Clone{} #[rustc_diagnostic_item=\"Copy\"] trait X{}" ++
         " #[lang=\"clone\"] #[rustc_diagnostic_item=\"Clone\"] const trait Clone:Sz{fn clone(&self)->Self;} trait Sz{} impl<T> Sz for T{}" ++
         " #[lang=\"eq\"] const trait PartialEq{} #[rustc_diagnostic_item=\"Eq\"] const trait Eq{#[rustc_diagnostic_item=\"assert_receiver_is_total_eq\"] fn total(&self){}}" ++
@@ -1254,5 +1267,38 @@ test "rust.body a raw pointer cast keeps the metadata of an associated type" {
     t.row("fn f(p:*mut W<S>)->*mut [u8]{p as *mut [u8]}", null);
     t.row("fn f(p:*mut X<S>)->*mut [u8]{p as *mut [u8]}", .thin_to_wide);
     t.row("fn f<T:?Z+K>(p:*mut T::M)->*mut [u8]{p as *mut [u8]}", .invalid_cast);
+    try t.end();
+}
+
+test "rust.body a deref follows a type whose field is solved late, and an enum has no field" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} struct S{d:u8} enum E{A{d:u16},B(S)} impl D for E{type Target=S; fn deref(&self)->&S{loop{}}} enum F{A{d:u16}}" };
+    t.row("fn f(e:E)->u8{e.d}", null);
+    t.row("fn f(e:F)->u16{e.d}", .no_field);
+    t.row("fn f(e:E)->u16{e.0}", .no_field);
+    try t.end();
+    var g: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} trait Se{type St;} trait Al:Se{type Item;} struct V<A:Al>{s:A::St} impl<A:Al> D for V<A>{type Target=[A::Item]; fn deref(&self)->&[A::Item]{loop{}}} impl<T> [T]{fn first(&self)->&T{loop{}}}" ++
+        " trait Ro{} struct Row<T:Ro,S:Uc<T>>{v:V<S::Rules>,t:T} trait Uc<T:Ro>:Z{type Rules:Al<Item=T>; type Stack:Al<Item=Row<T,Self>>;} struct C<T:Ro,S:Uc<T>>{stack:V<S::Stack>,t:T}" };
+    g.row("fn f<T:Ro,S:Uc<T>>(c:&C<T,S>)->&Row<T,S>{c.stack.first()}", null);
+    g.row("fn f<T:Ro,S:Uc<T>>(c:&C<T,S>)->&Row<T,S>{&c.stack[0]}", null);
+    g.row("fn f<T:Ro,S:Uc<T>>(c:&C<T,S>)->&T{c.stack.first().v.first()}", null);
+    g.row("fn f<T:Ro,S:Uc<T>>(c:&C<T,S>)->&[Row<T,S>]{&c.stack}", null);
+    g.row("fn f<T:Ro,S:Uc<T>>(c:&C<T,S>)->&[T]{&c.stack}", .mismatched_types);
+    try g.end();
+    var h: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A>{} trait Re{type O;} struct Ci<R,O=<R as Re>::O>(R,O) where R:Re<O=O>; trait Us<R:Re>{type O; fn cie(&self,o:Self::O)->Ci<R>{loop{}} fn other(&self,o:Self::O)->Ci<R,u8>{loop{}}} fn parse<S:Us<R>,R:Re,F:FnMut(&S,S::O)->Ci<R>>(s:&S,f:F){}" };
+    h.row("fn f<S:Us<R>,R:Re<O=usize>>(s:&S){parse::<S,R,_>(s,S::cie)}", null);
+    h.row("fn f<S:Us<R>,R:Re>(s:&S){parse::<S,R,_>(s,S::cie)}", null);
+    h.row("fn f<S:Us<R>,R:Re<O=usize>>(s:&S){parse::<S,R,_>(s,S::other)}", .projection_mismatch);
+    try h.end();
+}
+
+test "rust.body a question mark takes its residual from its own operand before a bound decides it" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} enum R<A,B>{Ok(A),Err(B)} enum Op<A>{So(A),No} enum Po<A>{Re(A),Pe} trait From<A>{fn from(a:A)->Self;} impl<A> From<A> for A{fn from(a:A)->A{a}} enum CF<B,C>{#[lang=\"Continue\"] Continue(C),#[lang=\"Break\"] Break(B)}" ++
+        " #[lang=\"Try\"] trait Try:FR<Self::Residual>{type Output; type Residual; #[lang=\"from_output\"] fn from_output(o:Self::Output)->Self; #[lang=\"branch\"] fn branch(self)->CF<Self::Residual,Self::Output>;} #[lang=\"FromResidual\"] trait FR<X>{#[lang=\"from_residual\"] fn from_residual(x:X)->Self;}" ++
+        " impl<A,B> Try for Po<Op<R<A,B>>>{type Output=Po<Op<A>>; type Residual=R<!,B>; fn from_output(o:Po<Op<A>>)->Self{loop{}} fn branch(self)->CF<R<!,B>,Po<Op<A>>>{loop{}}} impl<A,B,F:From<B>> FR<R<!,B>> for Po<Op<R<A,F>>>{fn from_residual(x:R<!,B>)->Self{loop{}}}" ++
+        " trait Ts{type Ok; type Error; fn tp(&mut self)->Po<Op<R<Self::Ok,Self::Error>>>;}" };
+    const head = "fn f<S:Ts>(s:&mut S,t:&mut S::Ok)->Po<Op<R<<S::Ok as Ts>::Ok,<S::Ok as Ts>::Error>>> where S::Ok:Ts,<S::Ok as Ts>::Error:From<S::Error>";
+    t.row(head ++ "{let x=t.tp()?; let y=s.tp()?; loop{}}", null);
+    t.row(head ++ "{let y=s.tp()?; loop{}}", null);
+    t.row("fn f<S:Ts>(s:&mut S)->Po<Op<R<u8,u8>>> {let y=s.tp()?; loop{}}", .unsatisfied_bound);
     try t.end();
 }

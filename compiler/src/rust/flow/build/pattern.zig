@@ -752,7 +752,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     const i = @backingInt(e);
     const m = s.h.exprs[i].match;
     const o = s.h.expr_origins[i];
-    const mark = s.active.items.len;
+    // What the matched value left lives until the enclosing statement ends, since an arm can lend from it.
     const subject = try Subject.evaluate(s, m.value);
     var fakes: Fakes = .{};
     for (s.h.list(m.arms)) |arm| {
@@ -778,16 +778,21 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
             const success = try s.block();
             const failure = try s.block();
             const before = s.active.items.len;
-            try s.branch(try s.operand(guard), .bool, 1, success, failure, go);
+            try condition(s, guard, success, failure, null, 0);
+            // What the guard's own `let` binds is left on `active` for the arm, but is gone where it failed.
+            const bound = try s.a.dupe(@TypeOf(s.active.items[0]), s.active.items[before..]);
+            s.active.shrinkRetainingCapacity(before);
             s.start(failure);
             try s.deaths(arm_mark, go);
             s.finish(.{ .goto = next }, go);
+            try s.active.appendSlice(s.a, bound);
             s.start(success);
-            try s.end(before, go);
             try fakes.release(s, .match_guard, go);
             s.binding = .take;
             try subject.bind(s, arm.pat, .{ .tested = true }, 0);
             s.binding = .all;
+            // The arm's own bindings are declared before the guard runs, so they are dropped after the guard's.
+            @import("std").mem.rotate(@TypeOf(s.active.items[0]), s.active.items[before..], bound.len);
         } else try subject.bind(s, arm.pat, .{ .tested = true }, 0);
         try s.into(arm.body, d);
         try s.end(arm_mark, o);
@@ -797,7 +802,6 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     // Exhaustiveness is a precondition of fault-free typed bodies.
     s.finish(.unreachable_, o);
     s.start(join);
-    try s.end(mark, o);
 }
 
 pub fn scrutinee(s: anytype, e: hir.Expr) anyerror!g.Operand {
