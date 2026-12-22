@@ -188,6 +188,7 @@ pub const Gap = error{
     GapGraphOwner,
     GapGuardPattern,
     GapImmutableStaticBorrow,
+    GapInEditedProgram,
     GapIndexProjection,
     GapIndexType,
     GapIndirectCall,

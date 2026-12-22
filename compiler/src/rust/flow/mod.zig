@@ -76,7 +76,7 @@ const Sends = union(enum) { yes: bool, no, ambiguous, overflow };
 fn sends(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, owner: ids.Def, t: *const typed.Typed, goal: ty.Term) !Sends {
     if (comptime @TypeOf(q) == @TypeOf(null)) return .ambiguous;
     const types = @import("../types/mod.zig");
-    var table = types.infer.Table.init(a, ts);
+    var table = types.infer.Table.init(a, ts, owner.owner());
     table.erased = true;
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
     if (t.args == ty.List.no_args) {

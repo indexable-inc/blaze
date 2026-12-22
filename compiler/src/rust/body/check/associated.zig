@@ -156,7 +156,7 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
         if (comptime @hasField(@TypeOf(c.q.*), "db")) {
             if (c.ts.tag(self) == .param) {
                 if (try c.table.loops.inside(c.ts, self)) return true;
-                var blanket = c.q.blanketImpls(tr);
+                var blanket = c.q.blanketImpls(c.table.home, tr);
                 if (blanket.next() != null) return true;
                 for (try boundTraits(c, env, self)) |bound| if (bound == tr) return true;
                 return false;
@@ -172,7 +172,7 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
 pub fn headed(c: anytype, env: T, tr: Def, self: T) !bool {
     const Key = @import("../../types/query.zig").SelfKey;
     const key = Key.of(c.ts, self);
-    var it = c.q.implsOf(tr, key);
+    var it = c.q.implsOf(c.table.home, tr, key);
     if (it.next() != null) return true;
     // A where clause on a concrete constructor can imply a supertrait.
     for (c.ts.items(env)) |entry| {

@@ -97,7 +97,7 @@ pub const Checked = union(enum) {
         /// `reader` does not open it again. The last one frees it.
         pub fn leave(kept: *const Kept, db: *const CrateDatabase, reader: Reader) void {
             const passing = db.passing orelse return;
-            if (kept.from != null) return;
+            if (passing.until == .file or kept.from != null) return;
             // A stored answer is read by many and changed only here.
             const k: *Kept = @constCast(kept);
             const before = k.owed.fetchAnd(~Readers.bit(reader), .acq_rel);
@@ -266,7 +266,10 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
                 var kept = try pack(q.a, if (q.db.passing) |p| p.a else q.a, room.arena.allocator(), ts, b);
                 var expects: std.ArrayList(Checked.Kept.Expect) = .empty;
                 try expected(q, room.arena.allocator(), d, &expects);
-                if (q.db.passing) |passing| kept.owed = .init(owing(q, d, b, passing).bits);
+                if (q.db.passing) |passing| switch (passing.until) {
+                    .readers => |judged| kept.owed = .init(owing(q, d, b, judged[d.crate]).bits),
+                    .file => {},
+                };
                 kept.expects = try q.a.dupe(Checked.Kept.Expect, expects.items);
                 out.* = .{ .body = kept };
             } else out.* = .{ .refused = .{ .err = error.GapUnsettledBody, .cause = null } };
@@ -290,9 +293,9 @@ pub fn twice(q: *Worker, d: Def) bool {
 }
 
 /// Who will read the body `b` of `d`, in a program that keeps bodies for its readers only.
-fn owing(q: *Worker, d: Def, b: Checked.Body, passing: CrateDatabase.Passing) Checked.Readers {
+fn owing(q: *Worker, d: Def, b: Checked.Body, judged: bool) Checked.Readers {
     return .of(.{
-        .judge = passing.judged[d.crate],
+        .judge = judged,
         .graph = true,
         .graph_in_const = twice(q, d),
         .closures = b.t.closures.len != 0,
@@ -304,14 +307,24 @@ fn owing(q: *Worker, d: Def, b: Checked.Body, passing: CrateDatabase.Passing) Ch
     });
 }
 
+/// Reads the body at `row` from its file from now on, or keeps it in memory that stays. `bytes` are those of the file.
+pub fn settle(a: A, db: *CrateDatabase, row: usize, record: ?*portable.Record, bytes: ?[]const u8) A.Error!void {
+    const kept = held(db, row) orelse return;
+    kept.from = if (bytes != null) record.? else null;
+    kept.bytes = bytes orelse try a.dupe(u8, kept.bytes);
+}
+
+/// The body at `row` if no file has it.
+fn held(db: *CrateDatabase, row: usize) ?*Checked.Kept {
+    const answer = db.memo.found(.checked, row) orelse return null;
+    const known: *Checked = @ptrCast(@alignCast(@constCast(answer.body)));
+    return if (known.* == .body and known.body.from == null) &known.body else null;
+}
+
 /// Frees the bodies that some reader never came for. Nobody asks `db` any more.
 pub fn empty(db: *CrateDatabase) void {
     const passing = db.passing orelse return;
-    for (0..db.memo.rows) |row| {
-        const answer = db.memo.found(.checked, row) orelse continue;
-        const known: *Checked = @ptrCast(@alignCast(@constCast(answer.body)));
-        if (known.* == .body and known.body.from == null) known.body.free(passing.a);
-    }
+    for (0..db.memo.rows) |row| if (held(db, row)) |kept| kept.free(passing.a);
 }
 
 fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {

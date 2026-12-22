@@ -81,6 +81,8 @@ pub const Options = struct {
     expander: ?proc_mod.Expander = null,
     /// Shared by the crates one thread builds in turn. A crate without one makes its own in its arena.
     lane: ?*Lane = null,
+    /// A later check can replace bodies here; see `splice.zig`.
+    again: bool = false,
 };
 const Item = struct { name: Symbol, def: Def };
 
@@ -129,7 +131,7 @@ pub const Spot = struct {
 };
 
 pub const Crate = struct {
-    pub const unsaved = .{ "scratch", "work", "files", "reader", "raw" };
+    pub const unsaved = .{ "scratch", "work", "files", "reader", "raw", "splice" };
     /// Other crates point to it.
     pub const pointed = .{"table"};
     a: A,
@@ -197,6 +199,8 @@ pub const Crate = struct {
     contexts: List(ids.Mark) = .empty,
     /// Valid only while the crate is being built.
     macros: proc_mod.State = .{},
+    /// While the body of a function is replaced in a crate that is done.
+    splice: ?*@import("splice.zig").Splice = null,
 
     const plain: attrs_mod.Attrs = .{};
     pub const Snapshot = struct { end: usize = 0, parent: ?usize = null };
@@ -311,6 +315,9 @@ pub const Crate = struct {
     }
     pub fn home(c: *const Crate, d: Def) *const Crate {
         return if (d.owner() == c.options.id) c else c.foreign.items[d.crate].?;
+    }
+    pub fn count(c: *const Crate) usize {
+        return c.rows.len;
     }
     pub fn row(c: *const Crate, d: Def) defs.Row {
         return c.home(d).rows.get(d.index);
@@ -730,6 +737,7 @@ pub const Crate = struct {
         return .{ .at = 0 };
     }
     pub fn add(c: *Crate, r: defs.Row, m: attrs_mod.Attrs) !Def {
+        if (c.splice) |s| if (try s.next(c, r, m)) |d| return d;
         const d = try Def.init(c.options.id, @intCast(c.rows.len));
         try c.rows.append(c.work, r);
         try c.sites.append(c.work, c.current);
@@ -742,6 +750,7 @@ pub const Crate = struct {
         if (m.lang) |s| try c.langs.append(c.a, .{ .name = s, .def = d });
         if (m.diagnostic) |s| try c.diagnostics.append(c.a, .{ .name = s, .def = d });
         try c.owners.put(c.work, r.place, c.ast(r.place.buffer).len(), d);
+        if (c.splice) |s| try s.added.append(c.work, d);
         return d;
     }
     pub fn parse(c: *Crate, v: tt.View, src: Str, from: @FieldType(defs.Source, "from"), kind: entry.Entry) !Place {
@@ -821,9 +830,17 @@ pub const Crate = struct {
         c.outputs = try c.outputs.clone(c.a);
         c.params = try c.params.clone(c.a);
         c.matchers = .empty;
-        c.sites = .empty;
-        c.frames = .empty;
-        c.history = .empty;
+        if (c.options.again) {
+            c.sites = .fromOwnedSlice(try c.a.dupe(Snapshot, c.sites.items));
+            c.frames = .fromOwnedSlice(try c.a.dupe(Frame, c.frames.items));
+            c.history = try c.history.clone(c.a);
+            var changes = c.history.valueIterator();
+            while (changes.next()) |x| x.* = .fromOwnedSlice(try c.a.dupe(Change, x.items));
+        } else {
+            c.sites = .empty;
+            c.frames = .empty;
+            c.history = .empty;
+        }
         c.macros = .{};
         c.scratch = undefined;
         c.files = undefined;

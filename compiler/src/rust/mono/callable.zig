@@ -17,7 +17,7 @@ pub const Made = struct { body: *const Stored, signature: T };
 /// `body` as a function of its own under `key`.
 fn made(queue: anytype, key: T, body: g.Body, flags: ty.SigFlags) !void {
     const stored = try queue.a.create(Stored);
-    stored.* = try .of(queue.a, queue.scratch, body, &.{});
+    stored.* = try .of(queue.a, queue.a, queue.scratch, body, &.{});
     try queue.made.put(queue.a, key, .{ .body = stored, .signature = try signature(queue, &body, T.no_args, flags) });
 }
 
