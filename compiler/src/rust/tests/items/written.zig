@@ -3,6 +3,7 @@ const t = std.testing;
 const Edition = @import("../../ids.zig").Edition;
 const Code = @import("../../body/typed.zig").Code;
 const source = @import("../solve.zig");
+pub const receivers = "#[lang=\"legacy_receiver\"] trait Lr{} impl<T:?Sized> Lr for &T{} impl<T:?Sized> Lr for &mut T{} #[lang=\"deref\"] trait De{#[lang=\"deref_target\"] type Target:?Sized;} impl<T:?Sized> De for &T{type Target=T;} impl<T:?Sized> De for &mut T{type Target=T;} ";
 const lang = " #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} impl Copy for u8{} ";
 
 fn expectItems(edition: Edition, text: []const u8, want: ?[]const u8) !void {
@@ -117,7 +118,7 @@ test "rust.items an associated type through a higher-ranked bound" {
 }
 
 test "rust.items an output elides a lifetime that the inputs write, not one that their types hide" {
-    const defs = lang ++ "#[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<X>{#[lang=\"fn_once_output\"] type R;} #[lang=\"future_trait\"] trait Fu{#[lang=\"future_output\"] type O;} trait Tr<'a>{type E;fn g(x:&Self::E)->&u8;} struct W<'a>(&'a u8); trait O<'a>{} type A=&'static u8; type G<'a>=fn(&'a u8); trait M<X>{} struct Bx<T>(T); struct P<'a,T>(&'a T); trait It{type Item;} ";
+    const defs = lang ++ "#[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<X>{#[lang=\"fn_once_output\"] type R;} #[lang=\"future_trait\"] trait Fu{#[lang=\"future_output\"] type O;} trait Tr<'a>{type E;fn g(x:&Self::E)->&u8;} struct W<'a>(&'a u8); trait O<'a>{} type A=&'static u8; type G<'a>=fn(&'a u8); trait M<X>{} struct Bx<T>(T); struct P<'a,T>(&'a T); trait It{type Item;} impl<T> Lr for Bx<T>{} impl<T> De for Bx<T>{type Target=T;} impl<T> Lr for P<'_,T>{} impl<T> De for P<'_,T>{type Target=T;} " ++ receivers;
     inline for (.{
         "impl Tr<'_> for u8{type E=u8;fn g(x:&Self::E)->&u8{loop{}}}",
         "impl W<'_>{fn f(x:&Self)->&u8{loop{}}}",
@@ -223,7 +224,7 @@ test "rust.items an object is its trait where what it lists meets the bounds of 
 }
 
 test "rust.items elided lifetimes inside an object and behind a wrapped self" {
-    const defs = lang ++ "trait I{type X;} struct Pin<P>(P); #[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A>{#[lang=\"fn_once_output\"] type Output;} struct S; ";
+    const defs = lang ++ "trait I{type X;} struct Pin<P>(P); #[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A>{#[lang=\"fn_once_output\"] type Output;} struct S; impl<T> Lr for Pin<T>{} impl<T:De> De for Pin<T>{type Target=T::Target;} " ++ receivers;
     inline for (.{
         .{ "fn f(x:&mut dyn I<X=&u8>){}", null },
         .{ "fn f(x:&dyn I<X=&u8>)->&u8{loop{}}", "E0106" },

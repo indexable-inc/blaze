@@ -1,0 +1,77 @@
+//! What a method's `self` can be: the type of the impl or trait, or a type that dereferences to it, step by step.
+//! Without `arbitrary_self_types` every step but the last is a pointer of the language's own list.
+const std = @import("std");
+const query = @import("../types/query.zig");
+const ty = @import("../types/ty.zig");
+const fold = @import("../types/fold.zig");
+const infer = @import("../types/infer.zig");
+const solve = @import("../types/solve/root.zig");
+const hasFeature = @import("data.zig").hasFeature;
+const Def = @import("../ids.zig").Def;
+const Term = ty.Term;
+
+/// Which types a program can step through, by the features of its crate.
+const Steps = enum { listed, any, raw };
+
+/// The code of the rule that the receiver of `d` breaks, under the clauses `env`. `root` is the root of its crate.
+pub fn refused(q: anytype, a: std.mem.Allocator, ts: ty.Types, env: Term, d: Def, root: Def) anyerror!?[]const u8 {
+    const s = try q.signature(d);
+    const owner = q.parent(d).?;
+    const own = if (q.kind(owner) == .impl) (try q.impl(owner)).self else q.types.items(try q.identity(owner))[0].term();
+    const from = q.types.items(q.types.field(s.sig, .sig, .tys))[0].term();
+    if (from == own or q.types.tag(from) == .ref and q.types.field(from, .ref, .ty) == own) return null;
+    var w: Walk(@TypeOf(q)) = .{ .q = q, .a = a, .ts = ts, .env = env, .first = (try q.generics(d)).start };
+    const to = try w.bare(own);
+    const start = try w.bare(from);
+    const steps: Steps = if (hasFeature(q, root, "arbitrary_self_types_pointers")) .raw else if (hasFeature(q, root, "arbitrary_self_types")) .any else .listed;
+    const code = try w.reaches(start, to, steps) orelse return null;
+    // A feature could make it one.
+    for ([_]Steps{ .any, .raw }) |more| if (@backingInt(more) > @backingInt(steps) and try w.reaches(start, to, more) == null) return "E0658";
+    return code;
+}
+
+fn Walk(comptime Q: type) type {
+    return struct {
+        const W = @This();
+        q: Q,
+        a: std.mem.Allocator,
+        ts: ty.Types,
+        env: Term,
+        /// The method's own parameters start here.
+        first: usize,
+
+        fn reaches(w: *W, start: Term, to: Term, steps: Steps) anyerror!?[]const u8 {
+            var at = start;
+            for (0..@import("../recursion.zig").of(w.q) + 1) |_| {
+                if (at == to) return null;
+                const k = w.ts.get(at);
+                if (k == .param and k.param.index >= w.first) return "E0801";
+                if (steps == .listed and !try w.holds(w.q.lang(.legacy_receiver) orelse return error.GapReceiverTrait, at)) return "E0307";
+                at = switch (k) {
+                    .ref => |x| x.ty,
+                    .ptr => |x| if (steps == .raw) x.ty else return "E0307",
+                    else => next: {
+                        const tr, const target = if (steps == .listed) .{ w.q.lang(.deref), w.q.lang(.deref_target) } else .{ w.q.lang(.receiver), w.q.lang(.receiver_target) };
+                        if (!try w.holds(tr orelse return "E0307", at)) return "E0307";
+                        break :next try w.bare(try w.ts.make(.{ .alias = .{ .kind = .projection, .def = target orelse return "E0307", .args = try w.ts.list(&.{.of(.ty, at)}) } }));
+                    },
+                };
+            }
+            return "E0055";
+        }
+
+        fn holds(w: *W, tr: Def, t: Term) anyerror!bool {
+            return @import("wf.zig").implemented(w.q, w.a, w.ts, w.env, tr, t);
+        }
+
+        /// `t` without lifetimes and with the values of its associated types.
+        fn bare(w: *W, t: Term) anyerror!Term {
+            var out = try fold.eraseFree(w.ts, try fold.erase(w.ts, t));
+            if (!w.ts.flags(out).has_alias) return out;
+            var table: infer.Table = .init(w.a, w.ts);
+            table.erased = true;
+            var solver = solve.Solver(Q).init(w.q, &table, try w.q.memory(), w.env);
+            return if ((try solver.normalize(&out)).status == .yes) out else error.GapReceiverAlias;
+        }
+    };
+}

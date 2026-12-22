@@ -89,6 +89,18 @@ pub fn unexpanded(q: anytype, ts: ty.Types, goal: Term) !bool {
     return walk.found;
 }
 
+/// Whether `t`, which has no lifetimes, implements the trait `tr` without parameters under the clauses `env`.
+pub fn implemented(q: anytype, a: std.mem.Allocator, ts: ty.Types, env: Term, tr: Def, t: Term) !bool {
+    var table: infer.Table = .init(a, ts);
+    table.erased = true;
+    var solver = solve.Solver(@TypeOf(q)).init(q, &table, try q.memory(), env);
+    return switch ((try solver.prove(try ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try ts.list(&.{.of(.ty, t)}), .polarity = .positive, .constness = .not } }))).status) {
+        .yes => true,
+        .no => if (try unexpanded(q, ts, t)) error.GapUnexpandedMacro else false,
+        .ambiguous, .overflow => error.GapUndecidedTrait,
+    };
+}
+
 /// `Body` is void for an item, or the check of a body, whose table knows its closures.
 fn Checker(comptime Q: type, comptime Body: type) type {
     return struct {
@@ -217,6 +229,11 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const sig = c.ts.get(try fold.eraseFree(c.ts, try fold.open(c.ts, s.sig, try c.ts.list(regions)))).sig;
             const tys = c.ts.items(sig.tys);
             for (tys) |t| try c.type_(t.term());
+            if (s.has_self) if (try @import("receiver.zig").refused(c.q, c.a, c.ts, c.env, c.owner, c.root())) |code| {
+                c.refused = true;
+                const err = c.q.report(c.at, .wrong, code);
+                if (err != error.Reported) return err;
+            };
             const foreign = if (c.q.parent(c.owner)) |p| c.q.kind(p) == .foreign_mod else false;
             const body = c.q.node(c.owner).item_fn.body != .none;
             // Without a body nothing passes the values yet.

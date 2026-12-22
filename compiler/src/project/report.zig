@@ -377,6 +377,7 @@ fn rule(code: u16) S {
         308 => "this does not have the type that is expected here",
         309, 310 => "a type parameter may not live long enough here",
         316 => "`for<..>` cannot be nested in another",
+        307 => "this type of `self` does not lead to the type of the impl",
         321 => "this auto trait cannot be implemented for this type",
         322 => "this trait cannot be implemented by hand",
         323 => "the trait has an item with this name, but it is not a constant",
@@ -419,6 +420,7 @@ test "project. a bound that does not hold is told with the one that it comes dow
     for ([_][3]S{
         .{ "E: From<u64>", "E: IntFrom<u64>", "`E: From<u64>` does not hold, because `E: IntFrom<u64>` does not" },
         .{ "E: From<u64>", "E: From<u64>", "`E: From<u64>` does not hold" },
+        801 => "`self` cannot have a type parameter of the method as its type",
         .{ "E: From<u64>", "", "`E: From<u64>` does not hold" },
         .{ "", "[u8]", "`[u8]` does not implement a trait that is required here" },
         .{ "", "", "a trait that is required here is not implemented" },

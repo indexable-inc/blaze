@@ -8,6 +8,7 @@ const lang =
     \\trait A{} impl A for u8{} trait B{type X;} impl B for u8{type X=u16;}
 ;
 
+const receivers = @import("written.zig").receivers;
 fn table(cases: []const struct { []const u8, ?[]const u8 }) !void {
     for (cases) |case| {
         const got = items(try std.mem.concat(std.heap.page_allocator, u8, &.{ lang, case[0] })) catch |err| {
@@ -344,7 +345,7 @@ test "rust.items an associated type is looked up where its parameter or impl dec
 }
 
 test "rust.items an object type names a trait that a vtable can stand for" {
-    const more = "#[lang=\"unsize\"] trait Unsize<T:?Sized>{} #[lang=\"dispatch_from_dyn\"] trait Go<T>{} #[lang=\"send\"] unsafe auto trait Send{} #[lang=\"clone\"] trait Clone:Sized{fn clone(&self)->Self;} struct P<T:?Sized>(*const T); impl<T:?Sized+Unsize<U>,U:?Sized> Go<P<U>> for P<T>{} struct N<T:?Sized>(*const T); trait G<T:?Sized>{} trait Bad{fn f();} trait E{} ";
+    const more = "#[lang=\"unsize\"] trait Unsize<T:?Sized>{} #[lang=\"dispatch_from_dyn\"] trait Go<T>{} #[lang=\"send\"] unsafe auto trait Send{} #[lang=\"clone\"] trait Clone:Sized{fn clone(&self)->Self;} struct P<T:?Sized>(*const T); impl<T:?Sized+Unsize<U>,U:?Sized> Go<P<U>> for P<T>{} struct N<T:?Sized>(*const T); trait G<T:?Sized>{} trait Bad{fn f();} trait E{} " ++ receivers ++ "impl<T:?Sized> Lr for P<T>{} impl<T:?Sized> De for P<T>{type Target=T;} impl<T:?Sized> Lr for N<T>{} impl<T:?Sized> De for N<T>{type Target=T;} ";
     const cases = [_]struct { []const u8, bool }{
         // Every verdict is rustc's.
         .{ "trait D{fn f();} fn u(_:&dyn D){}", false },
@@ -436,4 +437,34 @@ test "rust.items an object type says the value of each associated type" {
         .{ "trait C:B<X=u8>{} trait D:C{} fn f(x:&dyn D){}", null },
         .{ "trait H<T>{type Y;} trait I2<T>:H<T,Y=T>{} fn f(x:&dyn I2<u8>){}", null },
     });
+
+// Every row was run through rustc, with std's names for these.
+test "rust.items a receiver leads to the type of its impl" {
+    const more = receivers ++
+        " #[lang=\"receiver\"] trait Re{#[lang=\"receiver_target\"] type Target:?Sized;} impl<P:?Sized,T:?Sized> Re for P where P:De<Target=T>{type Target=T;} struct S; struct G<T>(T);" ++
+        " struct P<T:?Sized>(*const T); impl<T:?Sized> Lr for P<T>{} impl<T:?Sized> De for P<T>{type Target=T;} struct D<T:?Sized>(*const T); impl<T:?Sized> De for D<T>{type Target=T;} ";
+    try table(&.{
+        .{ more ++ "impl S{fn m(self:Self){} fn n(self:&Self){} fn o(self:&mut Self){} fn p(self:&&Self){}}", null },
+        .{ more ++ "impl S{fn m(self:P<Self>){}}", null },
+        .{ more ++ "impl S{fn m(self:P<&Self>){}}", null },
+        .{ more ++ "impl S{fn m(self:&P<Self>){}}", null },
+        .{ more ++ "impl S{fn m(self:S){} fn n(self:&S){}}", null },
+        .{ more ++ "impl S{fn m(self:u8){}}", "E0307" },
+        .{ more ++ "impl S{fn m(self:&u8){}}", "E0307" },
+        .{ more ++ "trait T{fn m(self:&u8);}", "E0307" },
+        .{ more ++ "trait T{fn m(self:P<Self>);}", null },
+        .{ more ++ "trait T{fn m(self:D<Self>);}", "E0658" },
+        .{ more ++ "impl S{fn m(self:D<Self>){}}", "E0658" },
+        .{ more ++ "impl S{fn m(self:*const Self){}}", "E0658" },
+        .{ more ++ "impl S{fn m<X:De<Target=Self>>(self:X){}}", "E0801" },
+        .{ more ++ "impl S{fn m<X:De<Target=Self>>(self:&X){}}", "E0801" },
+        .{ more ++ "impl<X> G<X>{fn m(self:G<X>){}}", null },
+        .{ more ++ "impl<X> G<X>{fn m(self:G<u8>){}}", "E0307" },
+        .{ more ++ "impl G<u8>{fn m(self:P<G<u8>>){}}", null },
+        .{ more ++ "type L=S; impl S{fn m(self:P<L>){}}", null },
+        .{ more ++ "trait Id{type O;} impl<X> Id for X{type O=X;} impl S{fn m(self:&<S as Id>::O){}}", null },
+        .{ more ++ "trait T{type O;fn m(self:Self::O);}", "E0307" },
+        .{ more ++ "trait T:De{fn m(self:&Self::Target);}", "E0307" },
+    });
+}
 }
