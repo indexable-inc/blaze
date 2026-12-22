@@ -925,6 +925,32 @@ test "rust.flow a reference lent again to an argument is not in use until the ca
     });
 }
 
+test "rust.flow a block that leaves by a statement has no value to give a lifetime to" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(b:&u8)->&u8{return b;}", 0 },
+        .{ "fn f(s:&u8)->u8{let i=if *s==1{s}else{return 0;}; *i}", 0 },
+        .{ "fn f(s:u8)->O<&'static u8>{O::A(match s{1=>&1,_=>{return O::B;}})} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<'a,'b>(s:&'a u8,t:&'b u8)->&'b u8{let i=if *s==1{s}else{return t;}; i}", 1 },
+    });
+}
+
+test "rust.flow a lifetime that a closure names is the one around it" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,F:X<'a>>(s:&'a u8,f:F){let g=|k:&'a u8|f.x(k); g(s)} trait X<'a>{fn x(&self,x:&'a u8);}", 0 },
+        .{ "fn f<'a,F:X<'a>>(s:&'a u8,f:F){let g=|k:&'a u8,j:&u8|{f.x(k);*j}; g(s,&1); {let q=2; g(s,&q);}} trait X<'a>{fn x(&self,x:&'a u8);}", 0 },
+        .{ "fn f(s:&'static u8)->&'static u8{let g=|k:&'static u8|k; g(s)}", 0 },
+        .{ "fn f<'a,F:X<'a>>(s:&'a u8,f:F){let g=|k:&'a u8,j:&u8|{f.x(k);*j}; {let q=2; g(&q,s);}} trait X<'a>{fn x(&self,x:&'a u8);}", 597 },
+        .{ "fn f<'a,'b>(s:&'b u8)->&'a u8{let g=|k:&'a u8|k; g(s)}", 1 },
+    });
+}
+
+test "rust.flow an opaque result captures the lifetimes that its edition and its owner say" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(s:&'a u8)->impl M+'a{s} trait M{} impl<'a> M for &'a u8{}", 0 },
+        .{ "fn f(s:&u8)->impl N<V=&u8>{s} trait N{type V;} impl<'a> N for &'a u8{type V=&'a u8;}", 0 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
@@ -1231,6 +1257,31 @@ pub fn single(a: A, text: []const u8) !Lowered {
     const symbols = try a.create(@import("../mod.zig").names.Symbols);
     try symbols.init(a);
     return lowered(a, try types(a), symbols, text);
+}
+
+test "rust.flow an opaque result captures what its edition says, and one with a bound lives as long as that" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(@import("../mod.zig").names.Symbols);
+    try symbols.init(a);
+    const ts = try types(a);
+    const Row = struct { []const u8, bool, bool };
+    var failed = false;
+    // Whether rustc accepts it in 2021 and in 2024.
+    for ([_]Row{
+        .{ "fn f<'a>(m:&'a u8)->impl N+'a {let q=Q; q.e(m)} struct Q; impl Q{fn e<'a>(&self,m:&'a u8)->impl N+'a{m}} trait N{} impl<'a> N for &'a u8{}", true, false },
+        .{ "fn f(s:&u8)->impl N<V=&u8>{s} trait N{type V;} impl<'a> N for &'a u8{type V=&'a u8;}", true, true },
+        .{ "fn f(s:&mut u8,m:&u8){let x=e(s,m); *s=1; let y=x;} fn e<'a>(_s:&mut u8,m:&'a u8)->impl N+'a{m} trait N{} impl<'a> N for &'a u8{}", true, true },
+        .{ "fn f(s:&mut u8,m:&u8){let x=e(s,m); *s=1; let y=x;} fn e<'a>(_s:&mut u8,m:&'a u8)->impl N<&'a u8>{m} trait N<T>{} impl<'a> N<&'a u8> for &'a u8{}", true, false },
+        .{ "fn f(mut s:u8){let x=e(&s,1); s=2; let y=x;} fn e<F:G>(s:&u8,f:F)->impl N<V=fn(&u8)>{0u8} trait G{} trait N{type V;} impl N for u8{type V=fn(&u8);} impl G for i32{}", true, false },
+    }) |row| for ([_]@import("../ids.zig").Edition{ .rust2021, .rust2024 }, [_]bool{ row[1], row[2] }) |edition, accepted| {
+        const r = try loweredIn(edition, .whole, a, ts, symbols, try std.mem.concat(a, u8, &.{ row[0], markers }));
+        const right = if (r.out) |out| (out == .body) == accepted else |_| false;
+        if (!right) std.debug.print("row failed: {t} accepted {}, got {any}: {s}\n", .{ edition, accepted, if (r.out) |out| std.meta.activeTag(out) else |e| e, row[0] });
+        failed = failed or !right;
+    };
+    if (failed) return error.RowsFailed;
 }
 
 test "rust.flow tail temporaries outlive the locals of their block before edition 2024" {

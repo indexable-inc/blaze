@@ -638,7 +638,8 @@ const Builder = struct {
                     if (s.drops(l)) break true;
                 } else false;
                 if (waits) try s.tails.append(s.a, tail);
-                try s.optional(v.tail, d, o);
+                // A block that never ends has no value, whatever type it stands for.
+                if (v.tail != .none or s.t.expr_ty[i] != T.never) try s.optional(v.tail, d, o);
                 if (waits) s.tails.items.len -= 1;
                 if (!legacy or s.active.items.len == tail) {
                     try s.end(begin, o);
