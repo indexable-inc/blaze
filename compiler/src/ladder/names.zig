@@ -104,6 +104,7 @@ pub const Result = struct {
     parsed: usize = 0,
     rows: ledger.Rows = .{},
     costs: std.ArrayList(ledger.Cost) = .empty,
+    inputs: u64 = 0,
     peak: u64 = 0,
     /// Where a scoring worker says which rung it is on.
     slot: ?*parts.Slot = null,
@@ -233,6 +234,8 @@ const Lane = struct {
     team: Team = .{},
     /// What other lanes built too. Null when there is one crate to score.
     held: ?Shared.Held = null,
+    /// The inputs with which the next crate need not run.
+    unless: u64 = 0,
     scripts: ?Replay = null,
     stage: Stage,
     part: ?*parts.Part = null,
@@ -252,8 +255,12 @@ const Lane = struct {
         const doc = try Io.Dir.cwd().readFileAlloc(cache.io, file, a, .limited(16 << 20));
         const opts = try @import("graph.zig").docsOptions(a, doc, try cache.readPublished(pkg.root), defaults) orelse return;
         var retry: Result = .{ .docs_retry = true, .slot = r.slot };
+        const inputs = r.inputs;
         r.docs_retry = true;
+        l.unless = 0;
         try l.attempt(pkg, &retry, opts);
+        // The first attempt decides whether there is this one.
+        retry.inputs = inputs;
         r.* = retry;
     }
 
@@ -283,7 +290,8 @@ const Lane = struct {
     fn attempt(l: *Lane, pkg: Package, r: *Result, opts: graph.Options) !void {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
-        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| s else null, .{ .dir = pkg.root, .roots = &.{pkg.base}, .goal = .library, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null });
+        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| s else null, .{ .dir = pkg.root, .roots = &.{pkg.base}, .goal = .library, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
+        r.inputs = p.inputs;
         r.enter(.names);
         r.graph_ns = p.graph_ns;
         r.graph_instructions = p.graph_instructions;
@@ -329,10 +337,14 @@ const Batch = struct {
         slot.beginCrate(i);
         defer slot.end();
         result.slot = slot;
+        lane.unless = part.unless[i];
         const budget = lane.budget.?;
         budget.high.store(budget.used(), .monotonic);
         lane.measure(self.packages[i], result);
-        if (result.failed) |err| if (err == error.OutOfMemory) {
+        if (result.failed) |err| if (err == error.Unchanged) {
+            var same: ledger.Root = .{ .dir = self.packages[i].root, .age = 1 };
+            return part.record(.corpus, &same) catch |e| part.fail(e);
+        } else if (err == error.OutOfMemory) {
             // The lane is full, and the row needs some.
             _ = lane.scratch.reset(.free_all);
             _ = lane.keep.reset(.free_all);
@@ -412,7 +424,7 @@ pub fn ranked(a: A, io: Io, dir: S, limit: usize, packages: *std.ArrayList(Packa
 
 fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result) !void {
     if (r.failed) |err| try r.whole(a, if (r.graph_ns == 0) .graph else .names, .of(.of(err)), @errorName(err));
-    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak };
+    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak, .inputs = r.inputs };
     root.cells.set(.graph, .{ .measured = true, .done = @intFromBool(r.graph_ns != 0), .total = 1, .ns = r.graph_ns, .instructions = r.graph_instructions });
     if (r.ns != 0) for (std.enums.values(Rung)) |rung| {
         if (!covers(part.stage, rung)) continue;

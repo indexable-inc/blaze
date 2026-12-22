@@ -88,10 +88,9 @@ pub const Shared = struct {
     };
 
     /// Builds what `plan` needs into `front`, and what another program built is taken as it is.
-    pub fn build(s: *Shared, plan: *session.Session.Plan, front: *session.Session, reader: Reader, held: *Held) !void {
+    pub fn build(s: *Shared, plan: *session.Session.Plan, keys: []const session.Key, front: *session.Session, reader: Reader, held: *Held) !void {
         const previous = @import("files.zig").enter(reader);
         defer _ = @import("files.zig").enter(previous);
-        const keys = try plan.keys(front.a);
         const mine = try front.a.alloc(?*Entry, plan.units.len);
         @memset(mine, null);
         for (plan.units, plan.needed, keys, 0..) |unit, need, key, i| {
@@ -237,7 +236,7 @@ test "rust.session programs share the crates that they are built from" {
         for (units, 0..) |list, i| {
             var plan = try session.Session.Plan.init(a, list, list.len - 1);
             var front: session.Session = .{ .a = a, .symbols = library.symbols, .libraries = &.{}, .lane = .init(a) };
-            const result = s.build(&plan, &front, .{ .io = t.io, .roots = &.{base} }, &held);
+            const result = s.build(&plan, try plan.keys(a), &front, .{ .io = t.io, .roots = &.{base} }, &held);
             defer held.release();
             if (i == 2) {
                 try t.expectError(error.FileNotFound, result);

@@ -28,6 +28,8 @@ pub const Options = struct {
     pool: ?*WorkPool = null,
     /// Crates that other programs built, for one thread. The package is valid until it is released.
     held: ?*Shared.Held = null,
+    /// Asks for `error.Unchanged` in place of a package with these inputs.
+    unless: u64 = 0,
 };
 
 pub const Package = struct {
@@ -37,6 +39,8 @@ pub const Package = struct {
     root: usize,
     graph_ns: u64,
     graph_instructions: u64,
+    /// Equal when its crate and all that it depends on are built from the same.
+    inputs: u64,
 
     /// `lib` is null only in tests that have no library.
     pub fn open(a: A, lib: ?*const Library, cache: *graph.Cache, replay: ?*Replay, o: Options) !Package {
@@ -69,8 +73,11 @@ pub const Package = struct {
             try roots.append(a, r.store.home);
         }
         var front = if (lib) |l| try l.program(a) else try session.Session.init(a, &.{});
-        if (o.held) |held| try held.shared.build(&plan, &front, .{ .io = cache.io, .roots = roots.items }, held) else _ = try files.build(&plan, &front, .{ .io = cache.io, .roots = roots.items }, o.pool);
-        return .{ .plan = plan, .front = front, .root = root, .graph_ns = planned, .graph_instructions = instructions };
+        const keys = try plan.keys(a);
+        const inputs = std.mem.readInt(u64, keys[root][0..8], .little);
+        if (o.unless != 0 and inputs == o.unless) return error.Unchanged;
+        if (o.held) |held| try held.shared.build(&plan, keys, &front, .{ .io = cache.io, .roots = roots.items }, held) else _ = try files.build(&plan, &front, .{ .io = cache.io, .roots = roots.items }, o.pool);
+        return .{ .plan = plan, .front = front, .root = root, .graph_ns = planned, .graph_instructions = instructions, .inputs = inputs };
     }
 
     /// Every crate of the plan, in build order.

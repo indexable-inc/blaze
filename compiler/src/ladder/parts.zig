@@ -78,6 +78,8 @@ pub const Part = struct {
     io: Io,
     stage: @import("names.zig").Stage,
     names: []const S,
+    /// By name: the inputs with which it need not run again, or 0.
+    unless: []const u64,
     sysroot: bool,
     slots: *[max_lanes]Slot,
     map: Io.File.MemoryMap,
@@ -90,7 +92,8 @@ pub const Part = struct {
     failed: ?anyerror = null,
     limit_ns: u64,
 
-    /// Parses `todo`: a line for the limit in seconds and whether to score the library, then names.
+    /// Parses `todo`: a line for the limit in seconds and whether to score the library, then names,
+    /// each with the inputs of the last score where that still counts.
     pub fn open(a: A, io: Io, dir: S, stage: @import("names.zig").Stage) !Part {
         const text = try Io.Dir.cwd().readFileAlloc(io, try path.join(a, &.{ dir, "todo" }), a, .limited(16 << 20));
         var lines = std.mem.tokenizeScalar(u8, text, '\n');
@@ -98,7 +101,12 @@ pub const Part = struct {
         const seconds = try std.fmt.parseInt(u32, head.first(), 10);
         const sysroot = std.mem.eql(u8, head.next() orelse return error.InvalidTodo, "sysroot");
         var names: std.ArrayList(S) = .empty;
-        while (lines.next()) |name| try names.append(a, name);
+        var unless: std.ArrayList(u64) = .empty;
+        while (lines.next()) |line| {
+            var parts = std.mem.splitScalar(u8, line, ' ');
+            try names.append(a, parts.first());
+            try unless.append(a, try std.fmt.parseInt(u64, parts.next() orelse return error.InvalidTodo, 16));
+        }
         const file = try Io.Dir.cwd().openFile(io, try path.join(a, &.{ dir, "slots" }), .{ .mode = .read_write });
         const journal = try Io.Dir.cwd().openFile(io, try path.join(a, &.{ dir, "journal" }), .{ .mode = .write_only });
         const map = try file.createMemoryMap(io, .{ .len = slots_size });
@@ -106,6 +114,7 @@ pub const Part = struct {
             .io = io,
             .stage = stage,
             .names = names.items,
+            .unless = unless.items,
             .sysroot = sysroot,
             .map = map,
             .slots = @ptrCast(@alignCast(map.memory.ptr)),
@@ -202,6 +211,8 @@ pub const Workers = struct {
     w: *Io.Writer,
     /// How many crates to score in all, for the lines of progress.
     total: usize,
+    /// Crates that passed, by the inputs with which they did.
+    unless: std.StringHashMapUnmanaged(u64) = .empty,
     started: u64,
     journal: Io.File,
     /// What of the journal is read.
@@ -259,7 +270,7 @@ pub const Workers = struct {
         const cwd = Io.Dir.cwd();
         var todo = Io.Writer.Allocating.init(p.a);
         try todo.writer.print("{d} {s}\n", .{ p.seconds, if (sysroot) "sysroot" else "-" });
-        for (names) |name| try todo.writer.print("{s}\n", .{name});
+        for (names) |name| try todo.writer.print("{s} {x}\n", .{ name, p.unless.get(name) orelse 0 });
         const files = [_]S{ "todo", "slots" };
         var paths: [files.len]S = undefined;
         for (files, &paths, [_]S{ todo.written(), &@as([slots_size]u8, @splat(0)) }) |name, *at, text| {
