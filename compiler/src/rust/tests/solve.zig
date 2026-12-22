@@ -1302,3 +1302,36 @@ test "rust.body a question mark takes its residual from its own operand before a
     t.row("fn f<S:Ts>(s:&mut S)->Po<Op<R<u8,u8>>> {let y=s.tp()?; loop{}}", .unsatisfied_bound);
     try t.end();
 }
+
+test "rust.body an unsized hint does not make the parts of a value unsized" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"unsize\"] trait Un<T:?Z>{} #[lang=\"coerce_unsized\"] trait CU<T>{} struct P<T:?Z>(*const T); impl<T:?Z+Un<U>,U:?Z> CU<P<U>> for P<T>{} fn p<T>(x:T)->P<T>{loop{}} trait D{} impl D for u8{} impl D for u16{} struct N;" };
+    t.row("fn f(b:bool)->P<dyn D>{p(if b{1u8}else{2})}", null);
+    t.row("fn f(b:bool)->P<dyn D>{p(match b{true=>1u8,_=>return p(2u16)})}", null);
+    t.row("fn f()->P<dyn D>{p({let x=1u8;x})}", null);
+    t.row("fn f()->P<dyn D>{p('a:{loop{break 'a 1u8}})}", null);
+    t.row("fn f()->P<dyn D>{p(loop{break 1u8})}", null);
+    t.row("fn f(b:bool)->P<[u8]>{p(if b{[1,2]}else{[3,4]})}", null);
+    t.row("fn f(b:bool)->P<dyn D>{p(if b{1u8}else{2u16})}", .mismatched_types);
+    t.row("fn f(b:bool)->P<[u8]>{p(if b{[1,2]}else{[3]})}", .mismatched_types);
+    t.row("fn f()->P<dyn D>{p({let x=N;x})}", .unsatisfied_bound);
+    try t.end();
+}
+
+test "rust.body branches, casts and repeats convert as their place asks" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} #[lang=\"deref_mut\"] trait DM:D{fn deref_mut(&mut self)->&mut Self::Target;} struct V; impl D for V{type Target=[u8]; fn deref(&self)->&[u8]{loop{}}} impl DM for V{fn deref_mut(&mut self)->&mut [u8]{loop{}}}" ++
+        " #[lang=\"unsize\"] trait Un<T:?Z>{} #[lang=\"coerce_unsized\"] trait CU<T>{} struct P<T:?Z>(*const T); impl<T:?Z+Un<U>,U:?Z> CU<P<U>> for P<T>{} fn p<T>(x:T)->P<T>{loop{}} trait It<X>{} struct Em<X>(X); impl<X> It<X> for Em<X>{} fn em<X>()->Em<X>{loop{}}" ++
+        " trait S{type S:D;type E;} const fn four()->usize{4} fn le(x:[u8;four()])->u8{0} fn be(x:[u8;four()])->u8{0} fn five(x:[u8;5])->u8{0} struct F<T:S>(fn(&T::E)->bool);" };
+    t.row("fn f<T:S>(x:&T::S)->&<T::S as D>::Target{x}", null);
+    t.row("fn f<T:S>(x:&T::S)->&u8{x}", .mismatched_types);
+    t.row("fn f<'a>(b:bool,s:&'a mut [u8],v:&'a mut V)->&'a mut [u8]{let o=if b{s}else{v}; o}", null);
+    t.row("fn f(b:bool,s:&mut [u8],v:&V){let o=if b{s}else{v};}", .mismatched_types);
+    t.row("fn f(b:bool){let g=if b{le}else{be};}", null);
+    t.row("fn f(b:bool){let g=if b{le}else{five};}", .mismatched_types);
+    t.row("fn f<T:S>()->F<T>{F((|_|true) as fn(&T::E)->bool)}", null);
+    t.row("fn f()->fn(&u8)->bool{(|x|x) as fn(&u8)->bool}", .mismatched_types);
+    t.row("fn f(b:bool,x:P<dyn It<u8>>){let o=if b{x}else{p(em())};}", null);
+    t.row("fn f(b:bool,x:P<dyn It<u8>>){let o=if b{x}else{p(em::<u16>())};}", .mismatched_types);
+    t.row("fn f(s:&[u8;4]){let a:&[&[u8];2]=&[s;2];}", null);
+    t.row("fn f(s:&[u16;4]){let a:&[&[u8];2]=&[s;2];}", .mismatched_types);
+    try t.end();
+}

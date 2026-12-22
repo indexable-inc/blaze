@@ -588,7 +588,8 @@ fn passArgument(c: anytype, a: Expr, param: T, hint: T) !void {
     _ = try c.expr(a, c.table.shallow(param));
 }
 
-fn unsized(c: anytype, t: T) !bool {
+/// Such a type is only a hint for a value: `Box::new(if b { f } else { g })` for a `Box<dyn Fn()>`.
+pub fn unsized(c: anytype, t: T) !bool {
     var v = c.table.shallow(t);
     for (0..64) |_| switch (c.ts.get(v)) {
         .prim => |p| return p == .str,
