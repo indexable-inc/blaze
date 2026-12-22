@@ -136,8 +136,9 @@ pub const Typed = struct {
     faults: []const Fault,
 
     /// `args` has the arguments that the item of a path is given, first to last. They can end early.
-    /// `owner` has the type that a path names before the member of an inherent impl.
-    pub const Annotation = struct { ty: ty.Term, on: union(enum) { pat: hir.Pat, expr: hir.Expr, args: hir.Expr, owner: hir.Expr } };
+    /// `owner` has the type that a path names before a constructor or the member of an inherent impl.
+    /// `signature` has a closure's inputs and result, with what the source leaves out inferred.
+    pub const Annotation = struct { ty: ty.Term, on: union(enum) { pat: hir.Pat, expr: hir.Expr, args: hir.Expr, owner: hir.Expr, signature: hir.Expr } };
 };
 
 /// `a` and `b` can mention inference variables: read them only while the body's interner lives.
