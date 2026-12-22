@@ -1346,6 +1346,8 @@ test "rust.flow the value of an opaque type owes its bounds and has only lifetim
         .{ "fn f<'a,'b>(x:&'a u8,y:&'b u8)->impl M {W{x,y}}" ++ opaques, 0 },
         .{ "fn f<'a,'b:'a>(x:&'a u8,y:&'b u8)->impl M+'a {let mut p=V{x}; p=V{x:y}; p}" ++ opaques, 0 },
         .{ "fn f<'a,'b>(x:&'a i32,y:&'b i32)->impl Fn()->i32 {move|| *x+*y}", 0 },
+        // Beside a projection.
+        .{ "fn f<'a,I:It>(i:I,x:&'a u8)->(I::T,impl M+'a) {(i.t(),V{x})} trait It{type T; fn t(self)->Self::T;}" ++ opaques, 0 },
         // Inside another type, and inside the bound of another opaque type.
         .{ "fn f<'a>(x:&'a u8)->Own<impl M+'a> {Own(V{x})}" ++ opaques, 0 },
         .{ "fn f<'a>(x:&'a u8)->impl It<T=impl M+'a> {J(x)} trait It{type T;} struct J<'a>(&'a u8); impl<'a> It for J<'a>{type T=V<'a>;}" ++ opaques, 0 },
