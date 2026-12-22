@@ -307,8 +307,14 @@ pub fn Context(comptime Q: type) type {
                 .call => |x| return calls.call(c, e, x, expected),
                 .method => |x| return calls.method(c, e, x, expected),
                 .cast => |x| {
-                    _ = try c.expr(x.value, null);
-                    return c.written(x.ty, .{ .expr = e });
+                    const source = try c.expr(x.value, null);
+                    const target = try c.written(x.ty, .{ .expr = e });
+                    const left = c.ts.get(c.table.shallow(source));
+                    const right = c.ts.get(c.table.shallow(target));
+                    if ((right == .fn_ptr and (left == .fn_def or left == .closure or left == .fn_ptr)) or
+                        (left == .adt and right == .adt and left.adt.def == right.adt.def))
+                        return ops.coerce(c, x.value, source, target);
+                    return target;
                 },
                 .block => |x| {
                     const target = if (x.labelled) expected orelse try c.fresh(.general) else expected;

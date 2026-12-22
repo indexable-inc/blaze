@@ -365,7 +365,9 @@ pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.
                     if (param.sort != .const_) return error.GenericArgumentSort;
                     const expected = try c.table.resolve(try instantiate(c, param.def, args));
                     if (expected.isLocal()) return error.InferredConstArgumentType;
-                    break :blk try constant(c, d, expected);
+                    const v = try constant(c, d, expected);
+                    if (c.ts.tag(v) != .ct_unevaluated) break :blk v;
+                    break :blk try @import("../../types/solve/constant.zig").literal(c.q, v, c.ts) orelse v;
                 },
             }
         };
