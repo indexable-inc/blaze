@@ -193,6 +193,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     };
     return .{ .accepted = accepted, .code = if (out.faults.len == 0) null else out.faults[0].code, .outlives = outlives, .goals = goals_owed, .tries = answers.settled.load(.monotonic) };
     return .{ .accepted = accepted, .code = if (out.faults.len == 0) null else out.faults[0].code, .outlives = outlives, .goals = goals_owed, .normalized = answers.normalizations.load(.monotonic), .normalized = answers.normalizations.load(.monotonic) };
+}
 
 test "rust.types.solve overlap depends on whether downstream impls are possible" {
     const decl = " #[lang=\"sized\"] trait S{} trait A{} trait B{} struct V<T>(T); impl<T:A>B for T{} ";
