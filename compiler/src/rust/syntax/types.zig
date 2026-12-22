@@ -195,6 +195,22 @@ pub fn parameters(p: *P, flags: *t.FnFlags, bare: bool) E!t.List {
     return p.finish(mark);
 }
 
+/// `using a: &A, mut b: &mut B` adds parameters that callers fill by type.
+pub fn usingParameters(p: *P, params: t.List) E!t.List {
+    const mark = p.mark();
+    for (0..params.len) |i| try p.push(p.tree.list(params)[i]);
+    while (true) {
+        const at = p.at();
+        const mutable = p.eat(.kw_mut);
+        const name = try p.name();
+        const pat = try p.add(name, .{ .pat_bind = .{ .name = name, .flags = .{ .is_mut = mutable }, .sub = .none } });
+        _ = try p.expect(.colon);
+        try p.push(try p.add(at, .{ .param = .{ .attrs = .{}, .pat = pat, .ty = try ty(p) } }));
+        if (!p.eat(.comma) or p.tag() == .l_brace or p.tag() == .semi) break;
+    }
+    return p.finish(mark);
+}
+
 fn isReceiver(p: *P) bool {
     var i: u32 = 0;
     if (p.tag() == .amp) {

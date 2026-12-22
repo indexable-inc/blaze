@@ -1,7 +1,7 @@
 //! Lifetimes inside trait and projection predicates and in a call's result, against rustc's verdicts.
 //! The solver ignores lifetimes and owes them to `flow`; losing one anywhere on the way accepts a `broken` row.
 const std = @import("std");
-const solve = @import("../tests/solve.zig");
+const solve = @import("../solve.zig");
 
 const decl =
     \\#[lang="sized"] trait Sized{}

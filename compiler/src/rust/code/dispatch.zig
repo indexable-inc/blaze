@@ -28,7 +28,7 @@ pub fn emit(c: *lower.Context, d: Drop, opts: calls.Options) !void {
         if (d.unwind != .unreachable_) return error.GapDropUnwind;
         const instances = opts.instances orelse return error.GapInstance;
         const instance = instances.get(glue.item) orelse return error.GapInstance;
-        if (instance.location) return error.InvalidDropSignature;
+        if (instance.location or instance.symbol != null) return error.InvalidDropSignature;
         if (c.ts.tag(instance.signature) != .sig) return error.InvalidSignature;
         const sig = c.ts.get(instance.signature).sig;
         const types = c.ts.items(sig.tys);
@@ -201,7 +201,7 @@ pub fn assertion(c: *lower.Context, block: g.Block, check: @FieldType(g.Terminat
     }
     if (instance.location) words[args.len] = try c.callerLocation();
     const n = args.len + @intFromBool(instance.location);
-    _ = try b.invoke(.{ .direct = instance.id }, .{ .params = (&[_]ssa.IrType{ .u64, .u64, .u64 })[0..n], .result = .void }, words[0..n]);
+    _ = try b.invoke(try instance.callee(b), .{ .params = (&[_]ssa.IrType{ .u64, .u64, .u64 })[0..n], .result = .void }, words[0..n]);
     try b.trap();
 }
 
@@ -260,34 +260,6 @@ test "rust.code assert shims and diverging calls have no return edge" {
     try bodies.put(a, item, &shim);
     blocks[0].terminator = .{ .goto = @fromBackingInt(2) };
     try std.testing.expectError(error.UnreachableExecuted, eval.evalProgram(a, ts, &caller, &.{ 1, 2 }, &bodies, 50));
-}
-
-/// Add the coordinator's reduced program as a call to expectSource. Supply
-/// an f() -> i32 and any additional declarations its body needs.
-pub fn expectSource(source: []const u8, expected: i32) !void {
-    const mono = @import("../mono/mod.zig");
-    return expectProgram(mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], source, expected);
-}
-
-/// `prefix` declares the lang items.
-pub fn expectProgram(prefix: []const u8, source: []const u8, expected: i32) !void {
-    const mono = @import("../mono/mod.zig");
-    const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var product: mono.Product = .{};
-    errdefer std.debug.print("source {s} fault {?s}\n", .{ source, product.fault });
-    try mono.single(a, try std.mem.concat(a, u8, &.{ prefix, source, entry }), null, &product);
-    var code = try @import("native_test.zig").publish(a, &product.module);
-    defer code.deinit();
-    const run = try code.getFn(*const fn () callconv(.c) i32, 0);
-    try std.testing.expectEqual(expected, run());
-}
-
-test "rust.code reify a function item from a lowered source program" {
-    try expectSource("fn leaf()->i32 {37} fn f()->i32{let p:fn()->i32=leaf; p()}", 37);
-    try expectSource("fn leaf()->i32 {41} fn pass(p:fn()->i32)->fn()->i32{p} fn f()->i32{pass(leaf)()}", 41);
 }
 
 pub fn throughTemporary(a: std.mem.Allocator, ts: ty.Types, native_caller: *g.Body, item: ty.Ty, sig: ty.Sig) !void {

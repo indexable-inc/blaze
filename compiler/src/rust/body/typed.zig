@@ -6,6 +6,8 @@ const hir = @import("hir.zig");
 const Def = ids.Def;
 
 /// Applied to an expression in order, after it is evaluated.
+const Table = @import("../types/infer.zig").Table;
+
 pub const Adjust = struct { kind: Kind, target: ty.Ty };
 pub const Kind = union(enum) {
     union_widen: Def,
@@ -55,6 +57,19 @@ pub const Closure = struct {
     yield_ty: ty.Ty = .unit,
     resume_ty: ty.Ty = .unit,
     return_ty: ty.Ty = .unit,
+
+    /// Lets the solver call it.
+    pub fn record(cl: Closure, table: *Table) !void {
+        var short: [8]ty.Arg = undefined;
+        const args = if (cl.captures.len <= short.len) short[0..cl.captures.len] else try table.a.alloc(ty.Arg, cl.captures.len);
+        defer if (cl.captures.len > short.len) table.a.free(args);
+        for (args, cl.captures) |*arg, cap| arg.* = .of(.ty, cap.ty);
+        try table.closures.put(table.a, cl.def, .{
+            .kind = cl.kind,
+            .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = .not, .has_self = false },
+            .captures = try table.ts.list(args),
+        });
+    }
 };
 
 pub const BindingMode = union(enum) { move, ref: ty.Mutability };
@@ -77,6 +92,8 @@ pub const Outlives = struct {
     bound: ty.Region,
 };
 
+pub const Given = struct { call: hir.Expr, value: hir.Expr };
+
 pub const Typed = struct {
     /// What an instance replaced the owner's generics with.
     args: ty.List = .no_args,
@@ -84,6 +101,8 @@ pub const Typed = struct {
     /// Range of `adjusts` for expression i is `adjust_at[i]..adjust_at[i + 1]`.
     adjust_at: []const u32,
     adjusts: []const Adjust,
+    /// Arguments that calls take from their scope; by call, then by parameter.
+    given: []const Given = &.{},
     resolution: []const Resolution,
     pat_ty: []const ty.Ty,
     /// Implicit dereferences before the pattern, outermost first. An error union can come
@@ -112,6 +131,9 @@ pub const Fault = struct { origin: hir.Origin, code: Code, a: ty.Term = .err, b:
 pub const Code = enum(u16) {
     gap = 0,
     argument_count = 61,
+    variadic_argument_count = 60,
+    /// C passes this type to `...` only as a wider one, and Rust does not convert it silently.
+    unpromoted_variadic = 617,
     wrong_generic_count = 107,
     not_a_struct_field = 560,
     unsatisfied_bound = 277,
@@ -136,6 +158,8 @@ pub const Code = enum(u16) {
     array_pattern_length = 527,
     array_pattern_minimum = 528,
     expected_sequence = 529,
+    /// A pattern names a constant whose value depends on a parameter.
+    open_constant = 158,
     thin_to_wide = 607,
     invalid_operand = 369,
     integer_out_of_range = 10001,
@@ -146,8 +170,24 @@ pub const Code = enum(u16) {
     // 60002 to 60004 are flow faults.
     write_the_type = 60005,
     no_such_member = 60006,
+    /// A `with` scope names an impl that a goal inside it does not use.
+    witness_unreached = 60007,
+    ambiguous_witness = 60008,
+    /// An opaque result type would hide the choice of a `with` scope.
+    witness_escapes = 60009,
+    not_a_witness = 60010,
+    /// No value in scope has the type of a `using` parameter, or several do.
+    missing_capability = 60011,
+    ambiguous_capability = 60012,
     not_const = 15,
     /// A type that stands for the members of an `inline for` reaches code outside it.
     member_escapes = 2,
     other = 1,
+
+    pub fn state(code: Code) @import("../state.zig").State {
+        return switch (code) {
+            .gap => .gap,
+            .argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .projection_mismatch, .type_annotations_needed, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .not_dereferencable, .not_iterable, .private, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .expected_sequence, .thin_to_wide, .invalid_operand, .integer_out_of_range, .invalid_place, .needs_unsafe, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .not_const, .member_escapes, .open_constant, .other => .wrong,
+        };
+    }
 };

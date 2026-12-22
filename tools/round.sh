@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # One scoring round for many workers: build the ladder once from this checkout, then score one thing at a time.
 # Usage: tools/round.sh OUT     JOBS=6 threads; ALL=1 scores 5,000 crates in place of the top 300
-# OUT/score: every rung on the library and the crates, what got worse. OUT/<rung>: every blocker in the library with
-# places. OUT/before/: the last round. Workers read OUT and fix causes; they never score everything themselves.
+# OUT/score: ok, gap and wrong per rung on the library and the crates. OUT/worse: every function the last round had and
+# this one lost, by cause; the round exits 1 when there is any. OUT/reject: rustc's own tests that must not compile,
+# and each error that we accept; one that we refused last round is a loss too. OUT/<rung>: every blocker in the
+# library with places. OUT/before/: the last round. Workers read OUT and fix causes; they never score everything.
 set -euo pipefail
-[ $# -eq 1 ] || { sed -n '2,6p' "$0" >&2; exit 2; }
+[ $# -eq 1 ] || { sed -n '2,8p' "$0" >&2; exit 2; }
 here=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$1"; out=$(cd "$1" && pwd)
 # The library that --score reads: the one pinned in session.zig.
@@ -12,13 +14,42 @@ library=$HOME/.blaze/library/$(sed -nE 's/.*"library", "([0-9a-f]{64})".*/\1/p' 
 [ -d "$library" ] || { echo "round: no library at $library" >&2; exit 1; }
 jobs=--jobs=${JOBS:-6}
 export PATH="$here/tools/bin:$HOME/.local/zig:$PATH"
-rm -rf "$out/before"; mkdir "$out/before"
-for f in score names items bodies flow code; do [ ! -f "$out/$f" ] || mv "$out/$f" "$out/before/"; done
+# A round that stopped before its ledger does not replace the last one that has it.
+if [ -f "$out/ledger" ] || [ ! -d "$out/before" ]; then
+    rm -rf "$out/before"; mkdir "$out/before"
+    for f in score ledger worse reject reject.ledger names items bodies flow code; do [ ! -f "$out/$f" ] || mv "$out/$f" "$out/before/"; done
+fi
 cd "$here/compiler"
-{ git log -1 --format='%h %cd %s'; zig build ladder-score 2>&1; zig-out/bin/blaze-ladder --score ${ALL:+--all} "$jobs" 2>&1; } | tee "$out/score"
+# ZIG_SLOT: every worker waits for this score, so its build does not queue behind theirs.
+{ git log -1 --format='%h %cd %s'; ZIG_SLOT=1 zig build ladder-score 2>&1; zig-out/bin/blaze-ladder --score ${ALL:+--all} --ledger="$out/ledger" "$jobs" 2>&1; } | tee "$out/score"
 ladder=zig-out/bin/blaze-ladder
+worse=0
+if [ -f "$out/before/ledger" ]; then
+    "$ladder" --compare "$out/before/ledger" "$out/ledger" > "$out/worse" 2>&1 || worse=$?
+    [ $worse -eq 0 ] || head -40 "$out/worse"
+fi
+# rustc's tests at the commit whose library is pinned. They are data: nothing in them ever runs.
+commit=$(sed -nE 's/^const commit = "([0-9a-f]{40})";/\1/p' src/rust/probe.zig)
+ui=$HOME/.blaze/ui/$commit
+if [ ! -d "$ui" ]; then
+    mkdir -p "$HOME/.blaze/ui"; new=$(mktemp -d "$HOME/.blaze/ui/new.XXXXXX")
+    git -C "$new" init -q
+    git -C "$new" sparse-checkout set --no-cone /tests/ui/
+    git -C "$new" fetch -q --depth 1 --filter=blob:none https://github.com/rust-lang/rust "$commit"
+    git -C "$new" -c core.hooksPath=/dev/null -c remote.origin.url=https://github.com/rust-lang/rust -c remote.origin.promisor=true checkout -q "$commit"
+    mv "$new" "$ui"
+fi
+"$ladder" "$ui/tests/ui" --rung=reject --ledger="$out/reject.ledger" "$jobs" > "$out/reject" 2>&1 || { tail -3 "$out/reject"; exit 1; }
+head -4 "$out/reject" | tee -a "$out/score"
+if [ -f "$out/before/reject.ledger" ]; then
+    code=0
+    "$ladder" --compare "$out/before/reject.ledger" "$out/reject.ledger" > "$out/worse.reject" 2>&1 || code=$?
+    [ $code -eq 0 ] || { head -40 "$out/worse.reject"; worse=1; }
+    cat "$out/worse.reject" >> "$out/worse"; rm "$out/worse.reject"
+fi
 for rung in names items bodies flow code; do
     code=0
     "$ladder" "$library" --rung=$rung "$jobs" --top=400 > "$out/$rung" 2>&1 || code=$?
     [ $code -le 1 ] || { echo "$rung stopped with exit $code:"; tail -3 "$out/$rung"; } | tee -a "$out/score"
 done
+exit $worse

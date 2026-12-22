@@ -139,6 +139,58 @@ pub const VectorOp = enum(u8) {
     viota64,
     vpaddl_u8x16,
     vmask_u8x16,
+    // Two vectors in, one out: `lanewise` is true from here on.
+    vor128,
+    vadd_u8x16,
+    vadd_u16x8,
+    vsub_u8x16,
+    vsub_u16x8,
+    vsub_u32x4,
+    vsub_u64x2,
+    vmul_u16x8,
+    veq_u8x16,
+    veq_u16x8,
+    veq_u32x4,
+    vgt_i8x16,
+    vgt_i16x8,
+    vgt_i32x4,
+    vqadd_u8x16,
+    vqadd_u16x8,
+    vqadd_i8x16,
+    vqadd_i16x8,
+    vqsub_u8x16,
+    vqsub_u16x8,
+    vqsub_i8x16,
+    vqsub_i16x8,
+    vadd_f32x4,
+    vsub_f32x4,
+    vsub_f64x2,
+    vmul_f32x4,
+    vmul_f64x2,
+    vdiv_f32x4,
+    vdiv_f64x2,
+    vlow_u8x16,
+    vlow_u16x8,
+    vlow_u32x4,
+    vlow_u64x2,
+    vhigh_u8x16,
+    vhigh_u16x8,
+    vhigh_u32x4,
+    vhigh_u64x2,
+    /// Both targets encode these as one instruction.
+    pub fn lanewise(self: VectorOp) bool {
+        return @backingInt(self) >= @backingInt(VectorOp.vor128);
+    }
+    /// Exchanging the two inputs changes the result.
+    pub fn ordered(self: VectorOp) bool {
+        return switch (self) {
+            .tbl, .vsub_u8x16, .vsub_u16x8, .vsub_u32x4, .vsub_u64x2, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vqsub_u8x16, .vqsub_u16x8, .vqsub_i8x16, .vqsub_i16x8 => true,
+            .vsub_f32x4, .vsub_f64x2, .vdiv_f32x4, .vdiv_f64x2, .vlow_u8x16, .vlow_u16x8, .vlow_u32x4, .vlow_u64x2, .vhigh_u8x16, .vhigh_u16x8, .vhigh_u32x4, .vhigh_u64x2 => true,
+            .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16 => false,
+            .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .vor128, .vadd_u8x16, .vadd_u16x8, .vmul_u16x8, .veq_u8x16, .veq_u16x8, .veq_u32x4 => false,
+            .vqadd_u8x16, .vqadd_u16x8, .vqadd_i8x16, .vqadd_i16x8, .vadd_f32x4, .vmul_f32x4, .vmul_f64x2 => false,
+        };
+    }
     pub fn encode(self: VectorOp) u32 {
         return base + @as(u32, @backingInt(self));
     }
@@ -154,15 +206,19 @@ pub const VectorOp = enum(u8) {
         return if (self.vectorResult() or self == .vstore128) .void else .u64;
     }
     pub fn binary(self: VectorOp) bool {
+        if (self.lanewise()) return true;
         return switch (self) {
             .eq, .and_, .or_, .xor, .tbl, .pmax, .vstore128, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128 => true,
             .load, .splat, .max, .min, .shrn, .sum, .rev16, .vload128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16 => false,
+            else => unreachable,
         };
     }
     pub fn vectorResult(self: VectorOp) bool {
+        if (self.lanewise()) return true;
         return switch (self) {
             .max, .min, .shrn, .sum, .vstore128, .vsum_u64x2, .vmask_u8x16 => false,
             .load, .splat, .eq, .and_, .or_, .xor, .tbl, .pmax, .rev16, .vload128, .vsplat64, .vsplat32, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .viota64, .vpaddl_u8x16 => true,
+            else => unreachable,
         };
     }
 };

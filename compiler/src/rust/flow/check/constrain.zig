@@ -368,6 +368,14 @@ pub fn Constraints(comptime Q: type) type {
         // Relations.
 
         pub fn sub(s: *S, from: T, to: T) !void {
+            const p = s.ts.get(from);
+            const k = s.ts.get(to);
+            // Nothing can replace an unsized value, so even behind `&mut` its
+            // bound can shrink: the language coerces it, and erased types hide that.
+            if (p == .ref and k == .ref and p.ref.mutability == k.ref.mutability and s.ts.tag(p.ref.ty) == .dynamic and s.ts.tag(k.ref.ty) == .dynamic) {
+                try s.relate(p.ref.region, k.ref.region, .co, 0);
+                return s.relate(p.ref.ty, k.ref.ty, .co, 0);
+            }
             try s.relate(from, to, .co, 0);
         }
         fn equate(s: *S, x: T, y: T) !void {
@@ -529,6 +537,28 @@ pub fn Constraints(comptime Q: type) type {
             }
         };
 
+        /// What a type owes for being written: its bounds, and `T: 'r` in `&'r T`.
+        fn formed(s: *S, t: T, above: usize) anyerror!void {
+            if (above == 128) return error.GapRegionDepth;
+            if (try s.quiet(t)) return;
+            // The language asks nothing about a type that names a binder.
+            if (s.ts.flags(t).outer == 0) switch (s.ts.get(t)) {
+                .ref => |v| try s.outlive(v.ty, try s.free(v.region), 0),
+                .adt => |v| try s.demand(v.def, v.args, 0),
+                else => {},
+            };
+            var w: Formed = .{ .s = s, .depth = above + 1 };
+            _ = try fold.mapChildren(s.ts, t, &w);
+        }
+        const Formed = struct {
+            s: *S,
+            depth: usize,
+            pub fn visit(w: *Formed, t: T) anyerror!T {
+                try w.s.formed(t, w.depth);
+                return t;
+            }
+        };
+
         // Bounds.
 
         fn spend(s: *S) !void {
@@ -604,10 +634,17 @@ pub fn Constraints(comptime Q: type) type {
             var hit: ?T = null;
             for (list) |row| {
                 if (row.def != def or row.erased != erased or s.ts.tag(row.pred) != kind) continue;
-                if (hit != null and hit.? != row.pred) return .several;
+                if (hit) |p| if (!s.agree(p, row.pred)) return .several;
                 hit = row.pred;
             }
             return if (hit) |p| .{ .one = try s.landPred(try s.instantiate(p, false)) } else .nothing;
+        }
+        /// Constness does not change what a bound says about lifetimes.
+        fn agree(s: *S, x: T, y: T) bool {
+            if (x == y) return true;
+            const p = s.ts.get(x);
+            const k = s.ts.get(y);
+            return p == .is_trait and k == .is_trait and p.is_trait.args == k.is_trait.args and p.is_trait.regions == k.is_trait.regions and p.is_trait.polarity == k.is_trait.polarity;
         }
         fn landPred(s: *S, p: T) !T {
             var k = s.ts.get(p);
@@ -1160,9 +1197,14 @@ pub fn Constraints(comptime Q: type) type {
                 .ptr_to_ptr => {
                     // Pointers may change their pointee, but no vtable may outlive its type.
                     if (try s.erase(from) == try s.erase(into)) return s.sub(from, into);
-                    var w: Objects = .{ .s = s };
-                    _ = try w.visit(from);
-                    if (w.found) try s.lose(&.{ from, into });
+                    const p = s.ts.get(from);
+                    const k = s.ts.get(into);
+                    if (p == .ptr and k == .ptr and try s.erase(p.ptr.ty) == try s.erase(k.ptr.ty)) return s.relate(p.ptr.ty, k.ptr.ty, .co, 0);
+                    var old: Objects = .{ .s = s };
+                    var new: Objects = .{ .s = s };
+                    _ = try old.visit(from);
+                    _ = try new.visit(into);
+                    if (old.found and new.found) try s.lose(&.{ from, into });
                 },
                 .transmute, .dyn_star => try s.lose(&.{ from, into }),
             }
@@ -1231,8 +1273,15 @@ pub fn Constraints(comptime Q: type) type {
                     const lump = try s.hidden(s.ts.get(into)) orelse unknown;
                     for (ops) |op| {
                         const t = try s.operand(op);
-                        for (try s.all(t)) |p| try s.edge(p.node, lump);
-                        try s.tie(t, lump);
+                        for (try s.all(t)) |p| {
+                            try s.edge(p.node, lump);
+                            if (p.way == .co) continue;
+                            // The closure can also write there.
+                            const before = s.guess;
+                            defer s.guess = before;
+                            s.guess = true;
+                            try s.edge(lump, p.node);
+                        }
                     }
                 },
                 .raw_ptr => for (ops) |op| try s.lose(&.{ try s.operand(op), into }),
@@ -1302,6 +1351,14 @@ pub fn Constraints(comptime Q: type) type {
             } else return error.GapRegionParentDepth;
             if (!instance) s.erased_env = try s.ts.list(erased.items);
             s.env = try s.rows(preds.items);
+            // `Self::Item` in a bound is found by its value, which other bounds can give.
+            var changed = false;
+            for (preds.items) |*p| if (s.ts.flags(p.*).has_alias) {
+                const valued = try s.landPred(p.*);
+                changed = changed or valued != p.*;
+                p.* = valued;
+            };
+            if (changed) s.env = try s.rows(preds.items);
             for (preds.items) |p| switch (s.ts.get(p)) {
                 .outlives_region => |v| if (v.regions == 0) try s.known.append(s.a, .{ .at = s.at, .from = try s.free(v.a), .to = try s.free(v.b) }),
                 .outlives_ty => |v| if (v.regions == 0) {
@@ -1471,9 +1528,12 @@ pub fn Constraints(comptime Q: type) type {
                             try s.equate(from.ptr.ty, to.ptr.ty);
                         },
                         .ascribe => |v| {
-                            s.out = .ascribed;
-                            defer s.out = .hard;
                             const wanted = try s.declared(s.b.annotations[v.annotation], .fresh);
+                            const owed = s.hard.items.len;
+                            try s.formed(wanted, 0);
+                            // `regions.zig` does not know what a written type owes.
+                            if (s.hard.items.len == owed) s.out = .ascribed;
+                            defer s.out = .hard;
                             try s.relate(try s.place(v.place), wanted, if (v.variance == .covariant) .co else .exact, 0);
                         },
                         .storage_live, .storage_dead, .assume, .set_discriminant, .fake_read, .mention => {},
@@ -1499,7 +1559,7 @@ pub fn Constraints(comptime Q: type) type {
         pub fn run(s: *S) !void {
             _ = try s.node();
             _ = try s.universal();
-            // The type of a local can be a projection that a bound defines.
+            // A projection in a local's type needs the bounds.
             try s.bounds();
             s.locals = try s.a.alloc(T, s.b.locals.len);
             for (s.b.locals, s.locals) |l, *t| t.* = try s.land(l.ty, .fresh);

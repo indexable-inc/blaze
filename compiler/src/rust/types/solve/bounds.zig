@@ -91,8 +91,10 @@ const Index = struct {
 // Keep both binders closed until a matching goal is probed. Parent
 // regions follow the supertrait's own regions in the combined binder.
 pub fn implied(ts: ty.Types, parent: @FieldType(ty.Kind, "is_trait"), sup: Term) !Term {
-    if (parent.regions == 0) return fold.subst(ts, sup, parent.args);
     var k = ts.get(sup);
+    // A `[const]` supertrait is as const as the bound that implies it.
+    if (k == .is_trait and k.is_trait.constness == .maybe) k.is_trait.constness = parent.constness;
+    if (parent.regions == 0) return fold.subst(ts, try ts.make(k), parent.args);
     switch (k) {
         inline .is_trait, .is_projection => |*p| {
             var buf: [256]ty.Arg = undefined;
