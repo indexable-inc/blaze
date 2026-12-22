@@ -1,14 +1,15 @@
 """python3 src/rust/flow/oracle.py checks the source column of test.zig."""
 from pathlib import Path
+import json
 import re
 import subprocess
 import tempfile
 
 fixtures = Path(__file__).with_name("test.zig").read_text()
-cases = re.findall(r'\.\{ \.\w+, "(fn f[^"]+)", (\d+), (\d+) \}', fixtures)
+cases = re.findall(r'\.\{ \.\w+, "(fn f(?:[^"\\]|\\.)+)", (\d+), (\d+) \}', fixtures)
 cases.extend((source, "0", result) if source.startswith("fn f()") else (source, result, None) for source, result in re.findall(
-    r'\.\{ "(fn f[^"]+)", (\d+) \}', fixtures))
-rows = [line for line in fixtures.splitlines() if line.lstrip().startswith(".{") and '"fn f(' in line]
+    r'\.\{ "(fn f(?:[^"\\]|\\.)+)", (\d+) \}', fixtures))
+rows = [line for line in fixtures.splitlines() if line.lstrip().startswith(".{") and '"fn f' in line]
 assert rows and len(cases) == len(rows), "unrecognized flow oracle row"
 # Mirror the two receiver-activation graphs. Both methods operate on a scalar.
 cases.extend([
@@ -17,11 +18,16 @@ cases.extend([
 ])
 with tempfile.TemporaryDirectory() as root:
     for source, code, result in cases:
+        source = json.loads('"' + source + '"')
         target = Path(root) / "fixture"
         main = "" if int(code) or result is None else 'fn main(){println!("{}",f());}'
         proc = subprocess.run(["rustc", "--edition=2024", "-Awarnings", "--crate-type",
                                "lib" if not main else "bin", "-", "-o", target],
                               input=source + main, capture_output=True, text=True)
+        if code == "1":
+            assert proc.returncode and "error: lifetime may not live long enough" in proc.stderr, proc.stderr
+            print(source, "lifetime")
+            continue
         if int(code):
             errors = re.findall(r"error\[E(\d+)\]", proc.stderr)
             assert proc.returncode and list(map(int, errors)) == [int(code)], proc.stderr
@@ -66,5 +72,6 @@ fn main() {assert_eq!(f(M(2)),2);}
         assert order == expected, order
         print(edition, "if let destruction and else", order)
 
-print(f"{len(cases)} cases, {sum(int(c) != 0 for _, c, _ in cases)} coded errors, "
+print(f"{len(cases)} cases, {sum(int(c) > 1 for _, c, _ in cases)} coded errors, "
+      f"{sum(c == '1' for _, c, _ in cases)} lifetime errors, "
       f"{sum(r is not None and int(c) == 0 for _, c, r in cases)} executed results")

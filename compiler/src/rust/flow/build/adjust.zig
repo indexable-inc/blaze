@@ -157,17 +157,30 @@ pub const Promotions = struct {
     const std = @import("std");
     const Entry = struct {
         body: g.Body = undefined,
+        operands: g.Range,
         locals: [2]g.LocalInfo,
         blocks: [1]g.BlockInfo,
         statements: [2]g.Statement,
         origins: [2]h.Origin,
     };
+    operands: std.ArrayList(g.Operand) = .empty,
     entries: std.ArrayList(Entry) = .empty,
 
     fn eligible(s: anytype, b: anytype) bool {
         if (b.raw or b.mutability == .mut) return false;
         const i = @backingInt(b.value);
-        return s.h.exprs[i] == .lit and s.t.adjust_at[i] == s.t.adjust_at[i + 1] and s.ts.tag(s.t.expr_ty[i]) == .prim;
+        if (s.t.adjust_at[i] != s.t.adjust_at[i + 1]) return false;
+        switch (s.h.exprs[i]) {
+            .lit => return true,
+            .array, .tuple => |r| {
+                for (s.h.list(r)) |e| {
+                    const j = @backingInt(e);
+                    if (s.h.exprs[j] != .lit or s.t.adjust_at[j] != s.t.adjust_at[j + 1]) return false;
+                }
+                return true;
+            },
+            else => return false,
+        }
     }
 
     pub fn emit(self: *Promotions, s: anytype, b: anytype, t: ty.Ty, d: g.Place, o: h.Origin) !bool {
@@ -175,13 +188,29 @@ pub const Promotions = struct {
         const i = @backingInt(b.value);
         const pointee = s.t.expr_ty[i];
         const at = s.h.expr_origins[i];
-        const value = try s.literal(pointee, s.h.exprs[i].lit);
+        var operands: g.Range = .{ .start = @intCast(self.operands.items.len) };
+        const value: g.Rvalue = switch (s.h.exprs[i]) {
+            .lit => |lit| .{ .use = try s.literal(pointee, lit) },
+            .array, .tuple => |r| blk: {
+                if (pointee == ty.Ty.unit) break :blk .{ .use = .{ .constant = .{ .ty = .unit, .value = .zero_sized } } };
+                if (r.len > std.math.maxInt(u32) - operands.start) return error.TooManyOperands;
+                operands.len = r.len;
+                for (s.h.list(r)) |e| {
+                    const j = @backingInt(e);
+                    try self.operands.append(s.a, try s.literal(s.t.expr_ty[j], s.h.exprs[j].lit));
+                }
+                const kind: g.Aggregate = if (s.ts.tag(pointee) == .array) .{ .array = s.ts.get(pointee).array.elem } else .tuple;
+                break :blk .{ .aggregate = .{ .kind = kind, .fields = .{ .len = r.len } } };
+            },
+            else => unreachable,
+        };
         const p = g.Place.of(@fromBackingInt(1));
         const index = std.math.cast(u32, self.entries.items.len) orelse return error.TooManyPromotions;
         try self.entries.append(s.a, .{
+            .operands = operands,
             .locals = .{ .{ .ty = t, .mutable = true, .origin = o }, .{ .ty = pointee, .mutable = false, .origin = at } },
             .blocks = .{.{ .origin = o, .statements = .{ .len = 2 }, .terminator = .return_ }},
-            .statements = .{ .{ .assign = .{ .place = p, .value = .{ .use = value } } }, .{ .assign = .{ .place = .of(.ret), .value = .{ .ref = .{ .place = p, .region = .erased, .kind = .shared } } } } },
+            .statements = .{ .{ .assign = .{ .place = p, .value = value } }, .{ .assign = .{ .place = .of(.ret), .value = .{ .ref = .{ .place = p, .region = .erased, .kind = .shared } } } } },
             .origins = .{ at, o },
         });
         try s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = s.h.owner, .args = .no_args, .promoted = index } } } } }, o);
@@ -192,7 +221,7 @@ pub const Promotions = struct {
         if (self.entries.items.len == 0) return &.{};
         const list = try s.a.alloc(*const g.Body, self.entries.items.len);
         for (self.entries.items, list) |*entry, *dest| {
-            entry.body = .{ .phase = .lowered, .owner = s.h.owner, .args = 0, .locals = &entry.locals, .blocks = &entry.blocks, .statements = &entry.statements, .statement_origins = &entry.origins, .operands = &.{}, .projections = &.{}, .targets = &.{}, .promoted = &.{}, .asms = &.{}, .annotations = &.{} };
+            entry.body = .{ .phase = .lowered, .owner = s.h.owner, .args = 0, .locals = &entry.locals, .blocks = &entry.blocks, .statements = &entry.statements, .statement_origins = &entry.origins, .operands = self.operands.items[entry.operands.start..][0..entry.operands.len], .projections = &.{}, .targets = &.{}, .promoted = &.{}, .asms = &.{}, .annotations = &.{} };
             try @import("../validate.zig").validate(&entry.body);
             dest.* = &entry.body;
         }
