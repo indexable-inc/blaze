@@ -15,6 +15,7 @@ const Body = rust.graph.Body;
 const calls = rust.code.calls;
 pub const runner = @import("runner.zig");
 pub const fixture = @embedFile("entry.rs");
+pub const reduced = @embedFile("reduced.rs");
 
 pub const Product = struct {
     module: ssa.Module = .{},
@@ -25,6 +26,7 @@ pub const Product = struct {
 };
 
 const Job = struct { key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
+const Checked = struct { h: rust.hir.Body, t: rust.typed.Typed };
 const Queue = struct {
     a: A,
     ts: rust.ty.Types,
@@ -34,15 +36,27 @@ const Queue = struct {
     c: rust.ids.Symbol,
     jobs: std.ArrayList(Job) = .empty,
     ids: calls.Instances = .empty,
-    graphs: std.AutoHashMapUnmanaged(Def, Body) = .empty,
+    checked: std.AutoHashMapUnmanaged(Def, Checked) = .empty,
     pool: rust.code.constants.Pool,
+    solve_cache: rust.types.solve.Cache = .{},
+    records: rust.code.records_api.Table = .empty,
+    layout: rust.layout.Cache(*DB.Worker),
 
     fn concrete(self: *Queue, term: T, args: T) !T {
         const ts = self.ts;
-        const result = try fold.erase(ts, if (args == T.no_args) term else try fold.subst(ts, term, args));
+        var result = if (args == T.no_args) term else try fold.subst(ts, term, args);
+        if (ts.flags(result).has_alias) {
+            var table = rust.types.infer.Table.init(self.a, ts);
+            defer table.deinit();
+            var solver = rust.types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
+            if ((try solver.normalize(&result)).status != .yes) return error.GapInstanceNormalization;
+        }
+        result = try fold.erase(ts, result);
         const f = ts.flags(result);
         if (f.has_err or f.has_infer or f.has_placeholder or f.has_param) return error.GapOpenInstance;
         if (f.has_alias) return error.GapInstanceNormalization;
+        if (ts.tag(result) == .adt and !self.records.contains(result))
+            try self.records.put(self.a, result, try rust.code.records_api.Record.query(&self.layout, result));
         return result;
     }
 
@@ -52,6 +66,8 @@ const Queue = struct {
         const f = self.ts.get(key).fn_def;
         const q = self.q;
         if (q.kind(f.def) != .fn_ and q.kind(f.def) != .assoc_fn) return error.GapCallableShim;
+        if (has(q, f.def, "linkage")) return error.GapLinkage;
+        if (has(q, f.def, "export_name")) return error.GapExportName;
         if (q.node(f.def).item_fn.body == .none) return error.GapExternalSymbol;
         const signature = try q.signature(f.def);
         if (signature.is_async) return error.GapAsyncBody;
@@ -68,19 +84,25 @@ const Queue = struct {
         try self.demand(try self.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } }), 1);
     }
 
-    fn graph(self: *Queue, d: Def) !Body {
-        if (self.graphs.get(d)) |g| return g;
+    fn graph(self: *Queue, d: Def, args: T) anyerror!Body {
         const home = self.root.home(d);
         const q = self.q;
         const prev = q.current;
         defer q.current = prev;
         q.current = d.owner();
-        const h = try rust.body.lower(self.a, home, d, home.symbols);
-        const t = try rust.body.check(self.a, self.ts, q, &h, home.options.edition);
-        if (t.faults.len != 0) {
-            self.out.fault = @tagName(t.faults[0].code);
-            return error.BodyFault;
+        const answer = try self.checked.getOrPut(self.a, d);
+        if (!answer.found_existing) {
+            const h = try rust.body.lower(self.a, home, d, home.symbols);
+            const t = try rust.body.check(self.a, self.ts, q, &h, home.options.edition);
+            if (t.faults.len != 0) {
+                self.out.fault = @tagName(t.faults[0].code);
+                return error.BodyFault;
+            }
+            answer.value_ptr.* = .{ .h = h, .t = t };
         }
+        const checked = answer.value_ptr;
+        // Flow needs concrete ownership facts before it can elaborate drops.
+        const typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
         const output = switch (q.kind(d)) {
             .fn_, .assoc_fn => blk: {
                 const sig = try q.signature(d);
@@ -90,12 +112,11 @@ const Queue = struct {
             .const_, .assoc_const, .static => try q.typeOf(d),
             else => return error.GapGraphOwner,
         };
-        const result = try rust.flow.runWithItems(self.a, self.ts, q, &h, &t, try fold.erase(self.ts, output), home.options.edition, false);
+        const result = try rust.flow.runWithItems(self.a, self.ts, q, &checked.h, &typed, try self.concrete(output, args), home.options.edition, false);
         if (result == .fault) {
             self.out.fault = @tagName(result.fault.code);
             return error.FlowFault;
         }
-        try self.graphs.put(self.a, d, result.body);
         return result.body;
     }
 
@@ -112,9 +133,9 @@ const Queue = struct {
         return g;
     }
 
-    fn visit(self: *Queue, v: anytype, args: T, depth: u32, parent: Body) anyerror!@TypeOf(v) {
+    fn visit(self: *Queue, v: anytype, args: T, depth: u32, parent: ?Body) anyerror!@TypeOf(v) {
         const V = @TypeOf(v);
-        if (V == T) return self.concrete(v, args);
+        if (V == T) return if (parent == null) fold.subst(self.ts, v, args) else self.concrete(v, args);
         // This tier and its oracle both use panic=abort.
         if (V == rust.graph.Unwind and v == .resume_) return .unreachable_;
         var out = v;
@@ -125,6 +146,11 @@ const Queue = struct {
             .@"union" => switch (v) {
                 inline else => |payload, tag| out = @unionInit(V, @tagName(tag), try self.visit(payload, args, depth, parent)),
             },
+            .pointer => {
+                const copy = try self.a.alloc(std.meta.Elem(V), v.len);
+                for (v, copy) |x, *dest| dest.* = try self.visit(x, args, depth, parent);
+                return copy;
+            },
             .optional => if (v) |x| return try self.visit(x, args, depth, parent),
             else => {},
         }
@@ -134,9 +160,9 @@ const Queue = struct {
                 .item => |key| if (!self.pool.items.contains(key)) {
                     if (depth >= 128) return error.ConstantDepth;
                     const generic = if (key.promoted) |idx| blk: {
-                        if (idx >= parent.promoted.len) return error.InvalidPromotion;
-                        break :blk parent.promoted[idx].*;
-                    } else try self.graph(key.def);
+                        if (idx >= parent.?.promoted.len) return error.InvalidPromotion;
+                        break :blk parent.?.promoted[idx].*;
+                    } else try self.graph(key.def, key.args);
                     const g = try self.specialize(generic, key.args, depth + 1);
                     const bits = try rust.code.evaluator.program(self.a, self.ts, &g, &.{}, &.{}, 1000000, .{ .pool = &self.pool });
                     try self.pool.scalar(key, out.ty, bits);
@@ -144,7 +170,7 @@ const Queue = struct {
                 .static => |d| if (!self.pool.statics.contains(d)) {
                     if (self.q.node(d).item_static.flags.is_mut) return error.GapMutableStatic;
                     if (depth >= 128) return error.ConstantDepth;
-                    const g = try self.specialize(try self.graph(d), T.no_args, depth + 1);
+                    const g = try self.specialize(try self.graph(d, T.no_args), T.no_args, depth + 1);
                     const bits = try rust.code.evaluator.program(self.a, self.ts, &g, &.{}, &.{}, 1000000, .{ .pool = &self.pool });
                     const int = try rust.code.Integer.of(self.ts, g.locals[0].ty);
                     const size: u32 = @max(1, int.bits / 8);
@@ -161,6 +187,7 @@ const Queue = struct {
         const job = self.jobs.items[i];
         self.out.module.functions.items[i] = try rust.code.lowerWith(a, self.ts, &job.body, .{
             .instances = &self.ids,
+            .records = &self.records,
             .pool = &self.pool,
             .c_abi = self.c,
             .export_c = job.c,
@@ -184,7 +211,7 @@ const Queue = struct {
             const job = self.jobs.items[i];
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
-            const g = try self.specialize(try self.graph(f.def), f.args, job.depth);
+            const g = try self.specialize(try self.graph(f.def, f.args), f.args, job.depth);
             self.jobs.items[i].body = g;
         }
         const n = self.jobs.items.len;
@@ -214,6 +241,19 @@ fn retain(a: A, f: *ssa.Function) !void {
     }
 }
 
+fn has(q: *DB.Worker, d: Def, name: S) bool {
+    for (q.attrs(d)) |p| {
+        const src = q.src(d, p);
+        const t = &src.tree;
+        if (t.tag(p.node) != .attr) continue;
+        const path = t.as(.path, t.as(.attr, p.node).path);
+        if (path.segments.len != 1 or path.global == .yes) continue;
+        const token = t.token(t.list(path.segments)[0]);
+        if (std.mem.eql(u8, q.text(src.tokens.text[@backingInt(token)]), name)) return true;
+    }
+    return false;
+}
+
 pub fn compile(a: A, crates: []const *const rust.names.Crate, root: *const rust.names.Crate, entry: bool, workers: ?*work.WorkPool, out: *Product) !void {
     for (crates) |c| {
         if (c.faults().len != 0) {
@@ -233,7 +273,7 @@ pub fn compile(a: A, crates: []const *const rust.names.Crate, root: *const rust.
     try q.buildIndex();
     const local = try a.create(rust.ty.Types.Local);
     try local.init(a);
-    var queue: Queue = .{ .a = a, .root = root, .q = &q, .out = out, .c = try root.intern("C"), .ts = .{ .global = session.global.?, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
+    var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .root = root, .q = &q, .out = out, .c = try root.intern("C"), .ts = .{ .global = session.global.?, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
     if (entry) {
         const res = root.lookup(root.table.root, .values, try root.intern("main")) orelse return error.MissingMain;
         if (res != .def or q.kind(res.def) != .fn_) return error.InvalidMain;
@@ -243,7 +283,16 @@ pub fn compile(a: A, crates: []const *const rust.names.Crate, root: *const rust.
         if (sig.abi != queue.c) return error.GapStartRuntime;
         const params = queue.ts.items(sig.tys);
         if (params.len != 1 or params[0].term() != T.i32 or sig.flags.variadic) return error.GapMainAbi;
+        if (!has(&q, d, "no_mangle") or !has(&q, root.table.root, "no_main")) return error.GapStartRuntime;
         try queue.seed(d);
+        for (root.rows.items(.kind), 0..) |kind, i| {
+            if (kind != .fn_ and kind != .assoc_fn and kind != .static) continue;
+            const exported = try Def.init(root.options.id, @intCast(i));
+            if (exported == d or !has(&q, exported, "no_mangle")) continue;
+            if (kind == .static) return error.GapStaticExport;
+            if ((try q.generics(exported)).count() != 0) return error.GapGenericExport;
+            try queue.seed(exported);
+        }
     } else {
         for (root.rows.items(.kind), 0..) |kind, i| {
             if (kind != .fn_ and kind != .assoc_fn) continue;
@@ -279,4 +328,7 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
     try single(arena.allocator(), fixture ++ "\nfn dead() -> i32 { false }", null, &out);
     try std.testing.expectEqual(2, out.module.functions.items.len);
     try std.testing.expectEqual(2, out.chain);
+    out = .{};
+    try single(arena.allocator(), reduced, null, &out);
+    try std.testing.expectEqual(2, out.module.functions.items.len);
 }

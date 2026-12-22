@@ -16,10 +16,18 @@ const Io = std.Io;
 const supported = host.cpu.arch == .aarch64 and host.os.tag == .macos;
 const flag = "--mono-fixture-worker";
 
-pub fn worker(a: A) !u8 {
+const fixtures = [_]struct { file: S, source: S }{
+    .{ .file = "entry.rs", .source = mono.fixture },
+    .{ .file = "reduced.rs", .source = mono.reduced },
+};
+
+pub fn worker(a: A, file: S) !u8 {
+    const source = for (fixtures) |sample| {
+        if (std.mem.eql(u8, sample.file, file)) break sample.source;
+    } else return error.UnknownFixture;
     if (!supported) return error.GapNativeTarget;
     var product: mono.Product = .{};
-    try mono.single(a, mono.fixture, null, &product);
+    try mono.single(a, source, null, &product);
     var image = try arm.compileModule(a, &product.module, .native);
     defer image.deinit(a);
     var code = try jit.JitArena.loadNamed(a, &image, &product.module);
@@ -32,6 +40,7 @@ pub fn native(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
     if (!supported) return error.GapNativeTarget;
     if (args.len != 3 or !std.mem.eql(u8, args[1], "-o")) return error.ExpectedSourceAndOutput;
     const src = try Io.Dir.cwd().readFileAlloc(io, args[0], a, .limited(64 << 20));
+    const start = now();
     var out: mono.Product = .{};
     mono.single(a, src, null, &out) catch |err| {
         try w.print("mono failed at definition {d}: {s}\n", .{ out.at.index, out.fault orelse @errorName(err) });
@@ -39,8 +48,10 @@ pub fn native(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
     };
     var image = try arm.compileModule(a, &out.module, .native);
     defer image.deinit(a);
+    var stats: Stats = .{};
+    stats.add(out, start);
     try @import("../codegen/macho.zig").writeExecutableFile(a, io, args[2], &image, 0, "entry");
-    try w.print("{d} instances, chain {d}\n", .{ out.module.functions.items.len, out.chain });
+    try stats.print(w);
     return 0;
 }
 
@@ -80,20 +91,22 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     var stats: Stats = .{};
     if (opts.rung == .run) {
         if (roots.len != 1) return error.GapConfinedRunner;
-        const path = try std.fs.path.join(a, &.{ roots[0], "entry.rs" });
-        const src = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(mono.fixture.len)) catch |err| switch (err) {
-            error.FileNotFound, error.StreamTooLong => return error.GapConfinedRunner,
-            else => return err,
-        };
-        if (!std.mem.eql(u8, src, mono.fixture)) return error.GapConfinedRunner;
-        const start = now();
-        var product: mono.Product = .{};
-        try mono.single(a, mono.fixture, pool, &product);
-        var image = try arm.compileModule(a, &product.module, .native);
-        defer image.deinit(a);
-        stats.add(product, start);
-        try mono.runner.compare(a, io, mono.fixture, &.{ try std.process.executablePathAlloc(io, a), flag }, &image);
-        try w.writeAll("run: no_core JIT and executable match rustc\n");
+        for (fixtures) |sample| {
+            const path = try std.fs.path.join(a, &.{ roots[0], sample.file });
+            const src = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(sample.source.len + 1)) catch |err| switch (err) {
+                error.FileNotFound, error.StreamTooLong => return error.GapConfinedRunner,
+                else => return err,
+            };
+            if (!std.mem.eql(u8, src, sample.source)) return error.GapConfinedRunner;
+            const start = now();
+            var product: mono.Product = .{};
+            try mono.single(a, sample.source, pool, &product);
+            var image = try arm.compileModule(a, &product.module, .native);
+            defer image.deinit(a);
+            stats.add(product, start);
+            try mono.runner.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image);
+            try w.print("run: {s} JIT and executable match rustc\n", .{sample.file});
+        }
         try stats.print(w);
         return 0;
     }
@@ -123,5 +136,5 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
 }
 
 pub fn isWorker(args: []const S) bool {
-    return args.len == 1 and std.mem.eql(u8, args[0], flag);
+    return args.len == 2 and std.mem.eql(u8, args[0], flag);
 }
