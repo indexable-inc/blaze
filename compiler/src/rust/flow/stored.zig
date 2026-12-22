@@ -102,8 +102,8 @@ pub const Family = struct {
         var arena = std.heap.ArenaAllocator.init(backing);
         defer arena.deinit();
         for ([2][]const Stored{ (&f.body)[0..1], f.children }) |list| for (list) |*s| {
-            _ = try s.open(arena.allocator());
-            for (s.promoted) |x| _ = try x.open(arena.allocator());
+            try s.opens(arena.allocator());
+            for (s.promoted) |x| try x.opens(arena.allocator());
         };
     }
 
@@ -228,6 +228,14 @@ pub const Stored = struct {
         const opened = try s.open(a);
         inline for (columns) |name| @field(out, name) = @field(opened, name);
         return out;
+    }
+
+    /// `s` was read from a file, so no instance frees it.
+    fn opens(s: *const Stored, a: A) portable.Record.Error!void {
+        _ = s.open(a) catch |err| switch (err) {
+            error.GapPassedBody => unreachable,
+            else => |e| return e,
+        };
     }
 
     /// `body` for the one instance that has it.
