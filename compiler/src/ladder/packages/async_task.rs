@@ -1,0 +1,4 @@
+//! async-task = "=4.8.0"
+use std::{collections::VecDeque, future::Future, pin::pin, sync::{Arc, Mutex}, task::{Context, Poll, Waker}};
+struct Y(u8); impl Future for Y { type Output = (); fn poll(mut self: std::pin::Pin<&mut Self>, c: &mut Context) -> Poll<()> { if self.0 == 0 { Poll::Ready(()) } else { self.0 -= 1; c.waker().wake_by_ref(); Poll::Pending } } }
+fn main() { let q = Arc::new(Mutex::new(VecDeque::new())); let mut t: Vec<async_task::Task<u8>> = vec![]; for i in 0..3u8 { let q2 = q.clone(); let (r, h) = async_task::spawn_local(async move { println!("a{i}"); Y(i).await; println!("b{i}"); i * 2 }, move |r| q2.lock().unwrap().push_back(r)); r.schedule(); t.push(h); } let c = t.pop().unwrap(); drop(c); loop { let Some(r) = q.lock().unwrap().pop_front() else { break }; println!("ran {}", r.run()); } let mut cx = Context::from_waker(Waker::noop()); for h in t { println!("{:?}", pin!(h).poll(&mut cx)); } }

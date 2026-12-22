@@ -1,0 +1,3 @@
+//! toml = "=1.2.3"
+use toml::{Table, Value};
+fn main() { let t: Table = "a = 1\nb = [1.5, inf, -0x1F.0]\n".parse().unwrap_or_else(|e| { println!("{e}"); Table::new() }); println!("{t:?}"); let t: Table = "title = \"x\\u00e9\"\nd = 1979-05-27T07:32:00.5-07:00\nn = [1_000, 0xff, 0b101]\nf = [1e3, nan]\n[a.b]\nc = '''\nraw\\n'''\n[[p]]\nq = { r = true }\n[[p]]\n".parse().unwrap(); println!("{t:?}\n{t}"); println!("{}", toml::to_string_pretty(&t).unwrap()); println!("{:?} {:?}", t["a"]["b"]["c"].as_str(), t["p"].as_array().map(|x| x.len())); for bad in ["a = ", "a = 1\na = 2", "[x]\n[x]", "a = \"\\q\"", "a = 99999999999999999999", "x = 1979-13-01"] { println!("{}", bad.parse::<Table>().unwrap_err()); } println!("{}", Value::try_from(vec![Some(3u8), Some(4)]).unwrap()); }
