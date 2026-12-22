@@ -1697,7 +1697,13 @@ pub fn Constraints(comptime Q: type) type {
             };
             const items = s.ts.items(terms);
             const sig: Sig = .{ .inputs = items[0 .. items.len - 1], .output = items[items.len - 1].term() };
-            if (use == .called) for (items) |x| try s.formed(x.term(), depth);
+            if (use == .called) {
+                // The body check records what a function asks of the parameters here, and not what a closure does.
+                const outer = s.thorough;
+                defer s.thorough = outer;
+                if (s.ts.tag(t) == .closure and s.ts.flags(terms).has_param) s.thorough = true;
+                for (items) |x| try s.formed(x.term(), depth);
+            }
             if (hides_all and s.ts.tag(sig.output) != .alias) try s.lose(&.{ terms, t });
             return sig;
         }

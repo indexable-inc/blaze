@@ -1475,6 +1475,9 @@ test "rust.flow the body around a closure checks the lifetimes that its signatur
         .{ "fn f<'a>(s:&'a u8){let g=||->P<&'a u8>{loop{}};} struct P<T:B>(T); trait B{} impl B for &'static u8{}", 0 },
         .{ "fn f<'a>(s:&'a u8){let g=|x:P<&'a u8>|{};} struct P<T:B>(T); trait B{} impl B for &'static u8{}", 0 },
         .{ "fn f<'a>(s:&'a u8){let g=|x:P<&'a u8>|{};} struct P<T:'static>(T);", 1 },
+        .{ "fn f<T>(){let g=||->P<T>{loop{}};} struct P<T:'static>(T);", 0 },
+        .{ "fn f<T>(){let g=||->P<T>{loop{}}; g();} struct P<T:'static>(T);", 1 },
+        .{ "fn f<T:'static>(){let g=||->P<T>{loop{}}; g();} struct P<T:'static>(T);", 0 },
     });
 }
 
