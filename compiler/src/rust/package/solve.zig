@@ -136,14 +136,25 @@ const Solver = struct {
         passes: for (start..4) |pass| {
             if (pass == 3 and msrv == null) break;
             if (pass > 0 and reuse != null) break;
+            // Once a preferred edge is known, any eligible lower priority
+            // candidate suffices to establish that backtracking is possible.
+            var later = false;
             candidates: for (records) |r| {
                 if (s.in.cutoff) |date| if (std.mem.order(u8, r.pubtime orelse return error.UnknownPublication, date) == .gt) continue;
                 if (!req.matches(r.version)) continue;
                 const locked = s.in.lock.contains(d.package, r.text);
                 if (r.yanked and !locked) continue;
                 const score: usize = if (locked) (if (s.in.lock.edge(from.name, from.version, d.package, r.text)) @as(usize, 0) else @as(usize, 1)) else if (msrv != null and r.rust_version != null and try newer(r.rust_version.?, msrv.?)) @as(usize, 3) else 2;
-                if (score != pass) continue;
+                if (score < pass or (score > pass and reuse != null)) continue;
                 for (selected.items) |prev| if (prev.v.compatible(r.version)) continue :candidates;
+                if (score > pass) {
+                    later = true;
+                    if (best != null) {
+                        decision.more = true;
+                        break :passes;
+                    }
+                    continue;
+                }
                 if (skip != 0) {
                     skip -= 1;
                     continue;
@@ -153,7 +164,12 @@ const Solver = struct {
                     break :passes;
                 }
                 best = r;
+                if (later) {
+                    decision.more = true;
+                    break :passes;
+                }
             }
+            if (best != null or !later) break;
         }
         const r = best orelse {
             if (reuse) |id| return s.domain(id, host);
