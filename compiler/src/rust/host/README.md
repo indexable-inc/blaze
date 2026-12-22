@@ -78,3 +78,10 @@ private scratch and cache directories, run the driver under separate
 confinement and collect the object and dependency file. Normalize header
 keys only after verifying access. Include the pin, target, ordered arguments,
 source and header content in artifact identity. The native tool has no live subprocess broker.
+
+## Corpus outputs
+
+`zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus` compiles and runs
+the scripts of the top 300 (`--all`: 5,000) into `<corpus>/host/`; the ladder then replays them and
+never runs one. A script it cannot run is refused by name and its crate keeps `gap: build outputs`.
+Rerun after the compiler changes: probe answers belong to one compiler digest.
