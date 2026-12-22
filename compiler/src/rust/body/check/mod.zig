@@ -679,9 +679,10 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     if (comptime !@hasDecl(@TypeOf(c.q.*), "name")) return error.RecordFacts;
     const path = x.path;
     if (path.rest.len > 1 or path.args.len > 1) return error.RecordPath;
-    var fixed: ?T = null;
     const associated = @import("associated.zig");
-    const target = switch (path.base) {
+    var fixed: ?T = try associated.record(c, e, path);
+    const rest: []const ids.Symbol = if (fixed == null) path.rest else &.{};
+    const target = if (fixed) |v| c.ts.get(v).adt.def else switch (path.base) {
         .res => |r| switch (r) {
             .def => |item| item,
             .self_type, .self_constructor => |impl| blk: {
@@ -697,7 +698,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
             inline else => |l| c.q.lang(l) orelse return error.MissingLangItem,
         },
         .expected => blk: {
-            fixed = try omitted.adt(c, c.b.expr_origins[@backingInt(e)], path.rest, expected);
+            fixed = try omitted.adt(c, c.b.expr_origins[@backingInt(e)], rest, expected);
             break :blk c.ts.get(fixed.?).adt.def;
         },
         else => return error.RecordQualification,
@@ -723,12 +724,12 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     if (expected) |hint| _ = try types.relate.eq(&c.table, result, hint);
     try calls.bounds(c, e, d, args);
     const variant = if (adt.kind == .enum_) blk: {
-        const name = if (path.rest.len == 1) path.rest[0] else if (c.q.kind(target) == .variant) c.q.name(target) else return error.RecordVariant;
+        const name = if (rest.len == 1) rest[0] else if (c.q.kind(target) == .variant) c.q.name(target) else return error.RecordVariant;
         if (!(try c.indexed.getOrPut(c.a, d)).found_existing) {
             for (adt.variants, 0..) |v, j| try c.field_index.put(c.a, .{ .owner = d, .name = c.q.name(v.def) }, @intCast(j));
         }
         break :blk adt.variants[c.field_index.get(.{ .owner = d, .name = name }) orelse return error.RecordVariant];
-    } else if (path.rest.len == 0) adt.variants[0] else return error.RecordAssociated;
+    } else if (rest.len == 0) adt.variants[0] else return error.RecordAssociated;
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = variant.def, .args = args } };
     const fs = try indexFields(c, variant.def, variant.fields);
     if (adt.kind != .struct_ and x.base != .none) return error.NonStructUpdate;
