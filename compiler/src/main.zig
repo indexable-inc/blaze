@@ -213,7 +213,7 @@ fn publishCertificate(init: std.process.Init, dir: Io.Dir, source: Bytes, model:
 fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anytype, stderr: *Io.Writer) !u8 {
     const gpa = init.gpa;
     const io = init.io;
-    if (eq(cmd, "mono")) return @import("ladder/code.zig").native(init.arena.allocator(), io, args, stdout);
+    if (eq(cmd, "mono")) return @import("ladder/code.zig").native(init.arena.allocator(), io, args, stdout, workspace.lookupEnv(init.minimal.environ, "HOME") orelse return error.MissingHome);
     if (eq(cmd, "--version") or eq(cmd, "-V") or eq(cmd, "version")) {
         try stdout.print("blaze {s}\n", .{@import("store/toolchain.zig").current_version});
         return 0;

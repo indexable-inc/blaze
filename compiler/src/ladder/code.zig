@@ -2,6 +2,7 @@
 const std = @import("std");
 const host = @import("builtin");
 const mono = @import("../rust/mono/mod.zig");
+const names = @import("names.zig");
 const arm = @import("../codegen/aarch64.zig");
 const jit = @import("../codegen/jit.zig");
 const work = @import("../fast/work_pool.zig");
@@ -15,6 +16,10 @@ const flag = "--mono-fixture-worker";
 
 const fixtures = [_]struct { file: S, source: S }{
     .{ .file = "entry.rs", .source = mono.fixture },
+    .{ .file = "foreign.rs", .source = mono.foreign_fixture },
+    .{ .file = "bounds.rs", .source = mono.bounds_fixture },
+    .{ .file = "virtual.rs", .source = mono.virtual_fixture },
+    .{ .file = "start.rs", .source = mono.start_fixture },
     .{ .file = "reduced.rs", .source = mono.reduced },
 };
 
@@ -29,11 +34,16 @@ pub fn worker(a: A, file: S) !u8 {
     defer image.deinit(a);
     var code = try jit.JitArena.loadNamed(a, &image, &product.module);
     defer code.deinit();
+    if (product.entry != 0) {
+        const start = try code.getFn(*const fn (i32, [*]const ?[*:0]const u8) callconv(.c) i32, product.entry);
+        const argv = [_]?[*:0]const u8{ "fixture", null };
+        return @truncate(@as(u32, @bitCast(start(1, &argv))));
+    }
     const entry = try code.getFn(*const fn () callconv(.c) i32, 0);
     return @truncate(@as(u32, @bitCast(entry())));
 }
 
-pub fn native(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
+pub fn native(a: A, io: Io, args: []const S, w: *Io.Writer, home: S) !u8 {
     if (!supported) return error.GapNativeTarget;
     if (args.len != 3 or !std.mem.eql(u8, args[1], "-o")) return error.ExpectedSourceAndOutput;
     const src = try Io.Dir.cwd().readFileAlloc(io, args[0], a, .limited(64 << 20));
@@ -45,12 +55,14 @@ pub fn native(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
         try w.print("{s}\n", .{out.fault orelse @errorName(err)});
         return 1;
     };
-    var image = try arm.compileModule(a, &out.module, .native);
+    var hits: usize = 0;
+    var image = try mono.native.compile(a, io, home, &out.module, &hits);
     defer image.deinit(a);
     var stats: Stats = .{};
     stats.add(out, start);
-    try @import("../codegen/macho.zig").writeExecutableFile(a, io, args[2], &image, 0, "entry");
+    try @import("../codegen/macho.zig").writeExecutableFile(a, io, args[2], &image, out.entry, "entry");
     try stats.print(w);
+    try w.print("{d} reused native leaves\n", .{hits});
     return 0;
 }
 
@@ -72,11 +84,15 @@ const Stats = struct {
 
 pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) !u8 {
     if (!supported) return error.GapNativeTarget;
+    if (opts.rung == .code) {
+        if (opts.oracle or opts.all_files) return error.CodeRequiresPackageRoots;
+        return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, .code, opts.failures, w);
+    }
     const lease = if (opts.jobs == 1) null else try work.acquirePool(io, opts.jobs);
     defer if (lease) |l| l.release();
     const pool = if (lease) |l| l.pool else null;
     var stats: Stats = .{};
-    if (opts.rung == .run) {
+    {
         if (roots.len != 1) return error.GapConfinedRunner;
         for (fixtures) |sample| {
             const path = try std.fs.path.join(a, &.{ roots[0], sample.file });
@@ -91,16 +107,70 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             var image = try arm.compileModule(a, &product.module, .native);
             defer image.deinit(a);
             stats.add(product, start);
-            try mono.runner.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image);
+            try mono.native.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image, product.entry);
             try w.print("run: {s} JIT and executable match rustc\n", .{sample.file});
         }
         try stats.print(w);
         return 0;
     }
-    // The library and the corpus are scored through the one loader in names.zig; this rung is not in it yet.
-    return error.GapCodeScore;
 }
 
 pub fn isWorker(args: []const S) bool {
     return args.len == 2 and std.mem.eql(u8, args[0], flag);
+}
+
+pub const Counts = struct {
+    total: usize = 0,
+    examples: std.ArrayList(S) = .empty,
+    ns: u64 = 0,
+    stats: Stats = .{},
+    faults: std.StringArrayHashMapUnmanaged(usize) = .empty,
+    pub fn add(c: *Counts, o: Counts) void {
+        c.total += o.total;
+        c.stats.bytes += o.stats.bytes;
+        c.stats.chain = @max(c.stats.chain, o.stats.chain);
+        c.stats.count += o.stats.count;
+        c.stats.ns += o.stats.ns;
+    }
+    pub fn print(c: Counts, passed: usize, total: usize, w: *Io.Writer) !void {
+        try w.print("code: {d}/{d} crates, {d} demands, ", .{ passed, total, c.total });
+        try c.stats.print(w);
+    }
+};
+
+pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, targets: []const ?*names.Result, standalone: bool) !void {
+    for (targets, 0..) |target, i| {
+        const r = target orelse continue;
+        const root = db.crates[i];
+        var arena = std.heap.ArenaAllocator.init(scratch);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const start = now();
+        defer r.code.ns = now() - start;
+        var out: mono.Product = .{ .bytes = root.bytes };
+        var coverage: mono.Coverage = .{};
+        try mono.fromDatabase(a, db, root, null, &out, .{ .backing = scratch, .coverage = &coverage });
+        r.code.stats = .{ .count = coverage.done, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };
+        r.code.total = coverage.done;
+        for (coverage.failures.keys(), coverage.failures.values()) |reason, f| {
+            const key = try keep.dupe(u8, reason);
+            try r.code.faults.put(keep, key, f.count);
+            r.code.total += f.count;
+            if (standalone) {
+                try r.count(keep, key);
+                r.counts.getPtr(key).?.* += f.count - 1;
+                const home = db.crates[f.example.crate];
+                const row = home.row(f.example);
+                const p = row.place;
+                const src = home.sources()[@backingInt(p.buffer)];
+                const token = @backingInt(src.tree.token(p.node));
+                const file = if (src.from == .file) src.from.file else home.options.file;
+                try r.code.examples.append(keep, try std.fmt.allocPrint(keep, "{s}: {s} {s} token {d}", .{ reason, file, home.text(row.name), token }));
+            }
+        }
+        if (r.name_faults != 0 or r.resolved != r.total) {
+            try r.code.faults.put(keep, "incomplete inputs", 1);
+            if (standalone) try r.count(keep, "incomplete inputs");
+        }
+    }
 }
