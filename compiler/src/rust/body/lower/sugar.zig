@@ -61,7 +61,7 @@ pub fn tryBlock(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
 }
 
 pub fn forLoop(b: anytype, i: I, x: @FieldType(t.Node, "expr_for")) Error!h.Node {
-    if (x.is_await == .yes) return error.ForAwait;
+    if (x.kind == .await) return error.ForAwait;
     const input = try call(b, i, .into_iter, try b.push(i, .{ .use_temp = try b.expr(x.iter) }));
     const iter = try temp(b, i, true);
     const id = try b.push(i, .err);

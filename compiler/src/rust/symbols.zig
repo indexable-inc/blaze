@@ -15,9 +15,9 @@ const words = blk: {
         keywords[i - first] = name[3..];
     }
     break :blk [_][]const u8{""} ++ keywords ++ [_][]const u8{
-        "_",       "'_",      "'static", "abstract", "become",            "box",              "builtin", "catch", "deref",
-        "do",      "final",   "is",      "macro",    "override",          "priv",             "reuse",   "safe",  "typeof",
-        "unsized", "virtual", "yield",   "yeet",     "contract_requires", "contract_ensures", "null",
+        "_",       "'_",      "'static", "abstract", "become",            "box",              "builtin", "catch",  "deref",
+        "do",      "final",   "is",      "macro",    "override",          "priv",             "reuse",   "safe",   "typeof",
+        "unsized", "virtual", "yield",   "yeet",     "contract_requires", "contract_ensures", "null",    "inline",
     };
 };
 
