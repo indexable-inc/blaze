@@ -19,6 +19,7 @@ const modules = @import("modules.zig");
 const files_mod = @import("files.zig");
 const attrs_mod = @import("attrs.zig");
 const builtin = @import("builtin.zig");
+const proc_mod = @import("proc.zig");
 const entry = @import("../syntax/entry.zig");
 const Lane = @import("../scratch.zig").Lane;
 const exact = @import("../scratch.zig").exact;
@@ -65,6 +66,8 @@ pub const Options = struct {
     cfg: @import("cfg.zig").Set = .{},
     env: []const builtin.Env = &.{},
     outputs: []const Proc = &.{},
+    /// Without one, a call of a procedural macro stays a gap.
+    expander: ?proc_mod.Expander = null,
     /// Shared by the crates one thread builds in turn. A crate without one makes its own in its arena.
     lane: ?*Lane = null,
 };
@@ -124,11 +127,15 @@ pub const Crate = struct {
     foreign: List(?*const Crate) = .empty,
     matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
     emitted: @import("builtin/scope.zig").Emitted = .{},
+    /// Where the walk that expands macros now is, for the macros that a builtin expands in its own arguments.
+    reader: @import("builtin/scope.zig").Reader = .items,
     current: Snapshot = .{},
     frames: List(Frame) = .empty,
     sites: List(Snapshot) = .empty,
     history: Map(Key, List(Change)) = .empty,
     contexts: List(Def) = .empty,
+    /// Valid only while the crate is being built.
+    macros: proc_mod.State = .{},
 
     const plain: attrs_mod.Attrs = .{};
     pub const Snapshot = struct { end: usize = 0, parent: ?usize = null };
@@ -528,6 +535,7 @@ pub const Crate = struct {
         c.sites = .empty;
         c.frames = .empty;
         c.history = .empty;
+        c.macros = .{};
         c.scratch = undefined;
         c.files = undefined;
         c.work = undefined;

@@ -207,7 +207,7 @@ const Solver = struct {
             for (exp.requests) |r| {
                 const d = n.p.deps[r.dep];
                 const host = n.host or d.kind == .build;
-                if (d.target) |expr| if (!try @import("cfg.zig").matches(expr, if (host) opts.host else opts.target)) continue;
+                if (d.target) |expr| if (!try @import("cfg.zig").matches(expr, if (host) opts.host else opts.target, if (host) .host else .target)) continue;
                 active.appendAssumeCapacity(r);
             }
             try provider.prepare(s.a, n.p.deps, active.items, s.in.patches);

@@ -1055,3 +1055,73 @@ test "rust.body the opaque type of an alias has its value where `define_opaque` 
     t.row("#[define_opaque(L)] fn f<A>(a:A)->L{||1u8} type L=impl FnOnce()->u8;", true);
     try t.end();
 }
+
+test "rust.types a bound hides the impl that gives its associated types" {
+    const P = "#[lang=\"sized\"] trait Z{} trait J{type Item;} trait K:J{} struct I<T>(T); impl<T> J for I<T>{type Item=T;} fn pair<X:J<Item=Y::Item>,Y:J>(x:X,y:Y){} fn one<X:J<Item=Y>,Y>(x:X){} fn eq<X:J>(x:X,y:X::Item){} ";
+    var t: Table = .{ .after = P };
+    t.row("fn h<T>(i:I<T>,k:I<T>) where I<T>:K {pair(k,i)}", null);
+    t.row("fn h<T>(i:I<T>,k:I<T>) {pair(k,i)}", null);
+    t.row("fn d<T>(k:I<T>) where I<T>:K {one::<I<T>,T>(k)}", true);
+    t.row("fn d<T>(k:I<T>) where I<T>:K {one(k)}", null);
+    t.row("fn e<T>(k:I<T>,t:T) where I<T>:K {eq(k,t)}", true);
+    t.row("fn e<T>(k:I<T>,t:T) where I<T>:J {eq(k,t)}", true);
+    t.row("fn h<T>(i:I<T>,k:I<u8>) where I<T>:K {pair(k,i)}", true);
+    t.row("fn h<T>(i:I<u8>,k:I<T>) where I<T>:K {pair(k,i)}", true);
+    t.row("fn h<T>(i:I<T>) where I<T>:K {let x:<I<T> as J>::Item=i.0;}", true);
+    t.row("fn h<T>(k:I<T>)-><I<T> as J>::Item where I<T>:K {k.0}", true);
+    try t.end();
+}
+
+test "rust.body a negated value and an array's later elements know the type that is expected" {
+    const P = "#[lang=\"sized\"] trait Z{} #[lang=\"unsize\"] trait U<T:?Z>:?Z{} #[lang=\"neg\"] trait Neg{type Output; fn neg(self)->Self::Output;} impl Neg for i64{type Output=i64;fn neg(self)->i64{self}} trait D{} impl D for u8{} impl D for i32{} impl D for f64{} impl<T:?Z> D for &T{} trait Q{} impl Q for bool{} trait De{fn de()->Self;} fn d<T:De>()->T{T::de()} impl De for i64{fn de()->i64{1}} struct A;struct B;impl Neg for B{type Output=A;fn neg(self)->A{A}} fn e(x:&dyn D){} fn q(x:&dyn Q){} enum O<T>{N,S(T)} ";
+    var t: Table = .{ .after = P };
+    t.row("fn a(c:bool){let x:i64=-(if c{d()}else{d()});}", null);
+    t.row("fn a(c:bool){let x:i64=-(match c{_=>d()});}", null);
+    t.row("fn a(c:bool){let x:A=-B;}", null);
+    t.row("fn a(c:bool){let x:A=-(if c{B}else{B});}", true);
+    t.row("fn a(){let v=1; e(&v); let w:u8=v;}", null);
+    t.row("fn a(){let v=1; e(&v);}", null);
+    t.row("fn a(){let v=1.0; e(&v);}", null);
+    t.row("fn a(){let v=1; q(&v);}", true);
+    t.row("fn a(s:&str,r:&u8){let x=[(1u8,O::S(r as &dyn D)),(2,O::S(&s))];}", null);
+    t.row("fn a(s:&str,r:&u8){let x=[(1u8,O::S(&s)),(2,O::S(r as &dyn D))];}", true);
+    t.row("fn a(s:&str,r:&u8){let x=[r as &dyn D,&s];}", null);
+    t.row("fn a(s:&str,r:&[u8]){let x=[(1u8,r),(2,&[1])];}", null);
+    t.row("fn a(){let x=[&[1u8,2],&[1]];}", true);
+    t.row("fn a(c:bool){let x=[O::N,O::S(1u8),O::N];}", null);
+    t.row("fn a(c:bool){let x=[loop{},O::S(1u8),O::N];}", null);
+    try t.end();
+}
+
+test "rust.body a constant's written type has the values of what it names" {
+    var t: Table = .{ .after = "#[lang=\"sized\"] trait Z{} #[lang=\"clone\"] trait C{} #[lang=\"index\"] trait Ix<I>{type Output:?Z; fn index(&self,i:I)->&Self::Output;} struct R; impl<T,const N:usize> Ix<R> for [T;N]{type Output=[T]; fn index(&self,i:R)->&[T]{loop{}}} const N:usize=4; static K:[u8;N]=[1;N]; const L:[u8;N]=[1;N]; trait H{const A:[u8;N]; type X; const B:&'static [Self::X;N];} impl H for u8{const A:[u8;N]=[1;N]; type X=bool; const B:&'static [bool;N]=&[true;N];} fn e<T,const M:usize>(a:&[T;M],b:&[T;M]){} fn mk<T>()->T{loop{}} " };
+    t.row("fn f()->&'static [u8]{&K[R]}", null);
+    t.row("fn f()->&'static [u8]{&L[R]}", null);
+    t.row("fn f(){e(&K,&[1u8;4])}", null);
+    t.row("fn f(){e(&K,&[1u8;5])}", true);
+    t.row("fn f(){let x:&[bool]=&<u8 as H>::B[R];}", null);
+    t.row("fn f<T:H>(){let x:&[T::X]=&T::B[R];}", null);
+    t.row("fn f<T:H>(){let x:&[bool]=&T::B[R];}", true);
+    t.row("fn f<T:H>(){e(&T::A,&[1u8;4])}", null);
+    try t.end();
+}
+
+test "rust.body a method's type may hold associated types that wait, and a parameter's bound comes before the traits in scope" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait St{type X;} trait It{fn take(self)->u8; fn next(&mut self)->u8;} impl<J:It> It for &mut J{fn take(self)->u8{1} fn next(&mut self)->u8{1}} " ++
+        "trait Pa<I,O>{fn next(&mut self,i:&mut I)->O; fn take(self)->K<Self,O> where Self:Sized{loop{}}} struct K<P,O>(P,O); struct V<P,O>(P,O); struct L; " ++
+        "impl<I:St> Pa<I,I::X> for L{fn next(&mut self,i:&mut I)->I::X{loop{}}} impl<I:St,O,Q:Pa<I,O>> Pa<I,I::X> for K<Q,O>{fn next(&mut self,i:&mut I)->I::X{loop{}}} impl<I:St,O,Q:Pa<I,O>> Pa<I,()> for V<Q,O>{fn next(&mut self,i:&mut I)->(){loop{}}} " ++
+        "fn one<I:St>()->impl Pa<I,I::X>{L} fn v<I,O,P:Pa<I,O>>(p:P)->V<P,O>{loop{}} fn w<I:St,O,P:Pa<I,O>>(p:P)->impl Pa<I,O>{p} " };
+    t.row("fn f<I:St>(i:&mut I)->I::X{one().take().next(i)}", null);
+    t.row("fn f<I:St>(i:&mut I)->I::X{v(one()).take().next(i)}", null);
+    t.row("fn f<I:St>(i:&mut I)->I::X{w(v(one())).take().next(i)}", null);
+    t.row("fn f<I:St>(i:&mut I)->u8{one().take().next(i)}", true);
+    t.row("fn f<I:St>(i:&mut I)->I::X{v(one()).take().next(i)} impl<P,O> It for V<P,O>{fn take(self)->u8{1} fn next(&mut self)->u8{1}}", .ambiguous_method);
+    try t.end();
+
+    // What a parameter's own bound gives comes before every trait in scope, also behind a reference.
+    var own: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait B{fn r(&self)->u16;} impl<T:A> B for T{fn r(&self)->u16{1}} struct S; impl A for S{fn r(&self)->u8{1}}" };
+    own.row("fn f<T:A>(t:&T)->u8{t.r()} trait A{fn r(&self)->u8;}", null);
+    own.row("fn f<T:A>(t:&T)->u16{t.r()} trait A{fn r(&self)->u8;}", true);
+    own.row("fn f(t:&S)->u8{t.r()} trait A{fn r(&self)->u8;}", .ambiguous_method);
+    try own.end();
+}

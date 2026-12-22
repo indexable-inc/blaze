@@ -285,7 +285,7 @@ pub const Queue = struct {
         const fault = self.out.fault;
         const step = self.out.step;
         const at = self.out.constant;
-        const prior = self.q.faults.items.len;
+        const mark = self.q.mark();
         const answer: Answer = if (self.structural(key)) |t| .{ .value = t } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.GapOpenInstance => .open,
@@ -294,9 +294,9 @@ pub const Queue = struct {
                 self.q.cycles += 1;
                 break :cycle .cycle;
             },
-            else => .{ .fault = if (self.q.faults.items.len > prior) .{ .state = self.q.faults.items[prior].state, .text = self.q.faults.items[prior].reason } else .{ .state = .of(err), .text = self.out.fault orelse @errorName(err) } },
+            else => .{ .fault = if (self.q.since(mark)) |f| .{ .state = f.state, .text = f.reason } else .{ .state = .of(err), .text = self.out.fault orelse @errorName(err) } },
         };
-        self.q.faults.shrinkRetainingCapacity(prior);
+        self.q.forget(mark);
         self.out.fault = fault;
         self.out.step = step;
         self.out.constant = at;
@@ -688,7 +688,7 @@ pub const Queue = struct {
         const instance = try unrolling.arguments(self.scratch, self.ts, args, base, checked.body.h.unrolled);
         var typed = try self.visit(checked.body.t, instance, 0, null);
         typed.args = instance;
-        const all = try unrolling.unroll(self, self.scratch, &checked.body.h, &typed, base, std.math.maxInt(u32));
+        const all = try self.unrolled(&checked.body.h, &typed, base, std.math.maxInt(u32));
         return flow.body(&all.h, &all.t, &children, .whole) catch |err| {
             if (err != error.FlowFault) return err;
             // A fault stays when copies are added, so its first copy is a binary search.
@@ -697,13 +697,22 @@ pub const Queue = struct {
             var high = all.copies;
             while (low < high) {
                 const most = low + (high - low) / 2;
-                const some = try unrolling.unroll(self, self.scratch, &checked.body.h, &typed, base, most);
+                const some = try self.unrolled(&checked.body.h, &typed, base, most);
                 const same = if (flow.run(&some.h, &some.t, &children, .whole)) |r| r == .fault and std.mem.eql(u8, @tagName(r.fault.code), fault) else |_| false;
                 if (same) high = most else low = most + 1;
             }
-            self.out.member = home.symbols.get((try unrolling.unroll(self, self.scratch, &checked.body.h, &typed, base, low)).last);
+            self.out.member = home.symbols.get((try self.unrolled(&checked.body.h, &typed, base, low)).last);
             return err;
         };
+    }
+
+    /// At most `most` copies of the members of each loop, with the types that only a member decides.
+    fn unrolled(self: *Queue, h: *const hir.Body, t: *const typed_tree.Typed, base: u32, most: u32) !unrolling.Body {
+        var all = try unrolling.unroll(self, self.scratch, h, t, base, most);
+        const args = all.t.args;
+        all.t = try self.visit(all.t, args, 0, null);
+        all.t.args = args;
+        return all;
     }
 
     // Instantiation never writes into the columns returned by flow.
@@ -856,7 +865,9 @@ pub const Queue = struct {
             // Drops are elaborated from these types, so each names what it owns.
             if (parent == null) {
                 const t = try fold.subst(self.ts, v, args);
-                return if (self.ts.flags(t).has_alias) self.concrete(t, T.no_args) else t;
+                // In the template of a member loop a type still names the member. `unrolled` resolves its copies.
+                const f = self.ts.flags(t);
+                return if (f.has_alias and !f.has_param) self.concrete(t, T.no_args) else t;
             }
             // A list holds the arguments of an item, which keep their witnesses.
             return if (self.ts.tag(v) == .list) self.concrete(v, args) else self.represent(v, args);
@@ -994,8 +1005,10 @@ pub const Queue = struct {
         return self.ts.get(sig).sig.abi == self.c;
     }
 
-    /// Demands the function that tells the unwinder what a landing pad does.
+    /// Demands the function that tells the unwinder what a landing pad does. Every pad asks here first.
     pub fn personality(self: *Queue, depth: u32) !void {
+        // Windows raises structured exceptions, which need funclets in place of pads.
+        if (ssa.convention.host == .win64) return error.GapUnwindRuntime;
         if (self.out.module.personality != null) return;
         const d = self.q.lang(.eh_personality) orelse return;
         const key = try self.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
@@ -1011,8 +1024,8 @@ pub const Queue = struct {
                 .resume_, .unreachable_ => {},
             }
             if (block.terminator == .unwind_resume and self.unwinding.@"resume" == null) {
-                // The Itanium interface, which Mach-O and ELF systems share. Windows has no such routine.
-                if (ssa.convention.host != .win64) self.unwinding.@"resume" = try self.out.module.internExternSym(self.a, "_Unwind_Resume");
+                // The Itanium interface, which Mach-O and ELF systems share.
+                self.unwinding.@"resume" = try self.out.module.internExternSym(self.a, "_Unwind_Resume");
             }
             if (code.unwind.edge(block.terminator) != .terminate) continue;
             const end: code.unwind.End = .of(block);

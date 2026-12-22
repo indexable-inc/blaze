@@ -52,7 +52,7 @@ pub fn validate(frame: S, span_count: usize) !void {
 }
 
 pub fn input(s: *Server, frame: S) !b.Stream {
-    try validate(frame, s.spans.len);
+    try validate(frame, s.sent());
     var r = b.Reader{ .rest = frame };
     const n: usize = @intCast(try r.number(u64));
     const trees = try s.a.alloc(b.Tree, n);

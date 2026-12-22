@@ -70,7 +70,7 @@ pub const appleSilicon: Set = .{
 };
 const base = [_]Value{
     .{ .key = "fmt_debug", .value = "full" },
-    .{ .key = "panic", .value = @tagName(package.panic("aarch64-apple-darwin") catch unreachable) },
+    .{ .key = "panic", .value = @tagName(package.panic("aarch64-apple-darwin", .target) catch unreachable) },
     .{ .key = "relocation_model", .value = "pic" },
     .{ .key = "target_abi", .value = "" },
     .{ .key = "target_arch", .value = "aarch64" },

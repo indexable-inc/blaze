@@ -49,15 +49,12 @@ of any completed script output. The executor rechecks package contents
 and the transitive dependency keys before accepting that image. An edit
 requires recompilation even when the old binary is still present.
 
-Pass a dedicated fresh scratch directory to `Cache.expand`. It writes a
-bounded request packet there for the worker and checks every returned record
-against the corresponding span table. A batch key covers the packet, both
-binaries, declared trees, paths and environment. The worker entry point
-loads the packet and calls `batch.serve` with its own client registry.
-Windows has no batch transport yet. Each response pairs a token frame with
-a validated preorder diagnostic tree, including the spans and parent indices.
-Tracked paths are restricted to the caller and declared read roots. Tracked
-variables must match the granted environment.
+`Runner.expand` writes a bounded request packet into a fresh scratch directory and the worker answers
+on stdout. `batch.Reading` checks every record against the spans that were sent. The worker entry
+point loads the packet and calls `batch.serve` with its own client registry. Windows has no batch
+transport yet. Each answer pairs a token frame with a validated preorder diagnostic tree. Tracked
+paths are restricted to the caller and declared read roots. Tracked variables must match the granted
+environment.
 
 The pinned client ABI lives in the guest. The fixture links oracle.zig into
 the Rust library and compares the returned punctuation, identifier, literal,
@@ -66,6 +63,19 @@ spans and diagnostic tree. Only wire bytes cross the process boundary.
 Nested groups carry subtree lengths instead of process-local handles.
 The conversion preserves joint operators, lifetimes and literal spellings.
 Forced keywords still return a named fault.
+
+## Macros of ordinary crates
+
+`names/proc.zig` collects the calls that are ready, and `expander.zig` answers them. The driver and the
+ladder share it through `Package.open`. Each round starts one confined process per macro crate, and
+each answer is stored alone in `HOME/records`. Its key holds the macro crate, the tokens, the
+environment, Cargo.toml, and what the crate's build script gave. Positions and the other files of the
+package join the key only for a call that asks for the first or fails without the second. A batch
+that crashes or hits a limit is halved, so only the guilty call is a gap. `--scripts` compiles the
+programs; a crate whose macros have none says `MacroProgramNotCompiled`. An
+attribute takes its item once every `cfg` on it holds, and its answer replaces the item. An item whose
+attribute nothing defines waits until no import or call can bring one. `Span::def_site()` and an
+attribute macro after a derive are still refused by name.
 
 ## Tool grants
 
@@ -83,11 +93,16 @@ source and header content in artifact identity. The native tool has no live subp
 
 `zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus` compiles and runs
 the scripts of the top 300 (`--all`: 5,000) into `<corpus>/host/`; the ladder then replays them and
-never runs one. A script it cannot run is refused by name and its crate keeps `gap: build outputs`.
+never runs one. It also compiles the program of each macro crate that a root needs. A script it cannot run is refused by name and its crate keeps `gap: build outputs`.
 Each distinct script compiles once, two at a time, first what most crates wait for; a script whose
 dependencies need other outputs waits for a later wave. Scripts that cannot see their own package
 share one package identity, so the older compiler does not prove the library again (30 s) for each.
 Rerun after the compiler changes: probe answers belong to one compiler digest.
+Checkouts share the store. A run writes beside what is there and moves readers to its outputs by
+replacing one file, `ready-<scheme>`, never to fewer outputs than they had. The scheme is computed from
+the keys this source makes, so a checkout with other keys has its own file.
+Host units see `panic="unwind"` whatever the target has, so a target's cfg reruns scripts without
+compiling them.
 A library whose own script ran is compiled with the flags, variables and files that script gave. One
 whose script linked something is refused.
 The older compiler never gets a macro crate, because it would load some into its own process. Each

@@ -228,7 +228,7 @@ pub const Miss = struct {
     }
 };
 
-pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiver: ?T, from: enum { all, own }, miss: *Miss) !?Candidate {
+pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiver: ?T, from: enum { all, own, scope }, miss: *Miss) !?Candidate {
     const target = receiver orelse base;
     const kind = c.ts.get(base);
     if (comptime @hasField(@TypeOf(c.q.*), "db")) {
@@ -248,7 +248,7 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
         if (source == .inherent and (kind == .param or kind == .alias or kind == .infer)) continue;
         // A bound on an associated type does not bring its trait into scope.
         if (source == .bound and kind != .param and kind != .dynamic) continue;
-        if (source == .scope and from == .own) continue;
+        if (from != .all and (source == .scope) != (from == .scope)) continue;
         var buf: [2048]u8 = undefined;
         var chosen: ?Candidate = null;
         const is_trait = source != .inherent;
@@ -352,7 +352,9 @@ pub fn resolved(c: anytype, e: Expr, def: Def, args: T) !T {
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = def, .args = args } };
     return switch (c.q.kind(def)) {
         .fn_, .assoc_fn => c.ts.make(.{ .fn_def = .{ .def = def, .args = args } }),
-        .constructor, .static, .const_, .assoc_const => instantiate(c, def, args),
+        .constructor => instantiate(c, def, args),
+        // The written type can name a constant or a projection in any part: `[u8; N]`.
+        .static, .const_, .assoc_const => calls.deferProjections(c, e, try instantiate(c, def, args)),
         else => error.ValueItemKind,
     };
 }
