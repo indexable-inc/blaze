@@ -898,6 +898,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
         }
         try s.into(arm.body, d);
         try s.end(arm_mark, o);
+        s.written = null;
         s.finish(.{ .goto = join }, o);
         s.start(next);
     }

@@ -15,7 +15,7 @@ pub fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
     if (try s.promotions.place(s, e)) |p| return p;
     const o = s.h.expr_origins[i];
     const temp = try kept(s, &s.extended, e, s.t.expr_ty[i]) orelse {
-        const own = try s.temp(s.t.expr_ty[i], o);
+        const own = try s.unsettled(s.t.expr_ty[i], o);
         try s.rawValue(e, own);
         try s.settle(own.local, o);
         return own;
@@ -315,6 +315,16 @@ fn extend(s: anytype, e: h.Expr, depth: usize) anyerror!void {
             return hold(s, b.value, 0);
         },
         .cast => |c| return extend(s, c.value, depth + 1),
+        // It borrows each argument, and holds what it made of them.
+        .format => |f| {
+            const plan = s.facts.formats.entries.get(@backingInt(e)) orelse return error.GapFormatFacts;
+            if (plan.calls.len == 0) return;
+            for (f.args) |x| {
+                try extend(s, x, depth + 1);
+                try hold(s, x, 0);
+            }
+            return s.arrays.put(s.a, e, (try s.temp(plan.array, s.h.expr_origins[@backingInt(e)])).local);
+        },
         .array, .tuple => |r| s.h.list(r),
         .call => |c| if (s.t.resolution[@backingInt(c.callee)] == .item and s.facts.constructors.contains(s.t.resolution[@backingInt(c.callee)].item.def)) s.h.list(c.args) else return,
         .struct_ => |x| {
