@@ -350,6 +350,7 @@ pub fn Context(comptime Q: type) type {
         // numeric variables must see constraints from later uses in the parent.
         pub fn anonymous(c: *C, d: ids.Def, expected: ?T) anyerror!T {
             if (c.nesting >= 64) return error.NestedConstDepth;
+            c.q.whole(d);
             const b = try c.a.create(h.Body);
             b.* = try @import("../lower/mod.zig").lower(c.a, c.q.db.crates[d.crate], d, c.q.db.symbols);
             const child = try c.a.create(C);

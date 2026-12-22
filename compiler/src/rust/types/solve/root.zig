@@ -18,6 +18,9 @@ const specialize = @import("specialize.zig");
 pub const constItem = builtin.constItem;
 const integer = @import("integer.zig");
 const recursion = @import("../../recursion.zig");
+const recording = @import("../reads.zig");
+const Reads = recording.Reads;
+const Ref = recording.Ref;
 const Term = ty.Term;
 const Arg = ty.Arg;
 pub const Status = enum { yes, no, ambiguous, overflow };
@@ -51,11 +54,14 @@ const Normal = struct {
     }
 };
 /// How each nominal type uses its parameters, two bits each.
-const Variance = struct {
+pub const Variance = struct {
     const Slot = struct { busy: std.atomic.Value(bool) = .init(false), key: u32 = std.math.maxInt(u32), bits: u64 = 0 };
     slots: [512]Slot = @splat(.{}),
+    pub fn at(def: u32) usize {
+        return (def *% 0x9e3779b9) >> 23;
+    }
     fn take(v: *Variance, def: u32) ?*Slot {
-        const slot = &v.slots[(def *% 0x9e3779b9) >> 23];
+        const slot = &v.slots[at(def)];
         return if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) slot else null;
     }
     pub fn get(v: *Variance, def: u32) ?u64 {
@@ -74,8 +80,11 @@ const Variance = struct {
 const Orders = struct {
     const Slot = struct { busy: std.atomic.Value(bool) = .init(false), finer: bool = false, key: u64 = std.math.maxInt(u64) };
     slots: [256]Slot = @splat(.{}),
+    fn at(key: u64) usize {
+        return (key *% 0x9e3779b97f4a7c15) >> 56;
+    }
     fn take(o: *Orders, key: u64) ?*Slot {
-        const slot = &o.slots[(key *% 0x9e3779b97f4a7c15) >> 56];
+        const slot = &o.slots[at(key)];
         return if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) slot else null;
     }
     fn get(o: *Orders, key: u64) ?bool {
@@ -105,6 +114,36 @@ pub const Wide = struct {
         return w;
     }
 };
+/// Beside each slot of a `Cache` what the answer in it was made from: whoever takes the answer has read that too.
+pub const Sources = struct {
+    slots: []Ref,
+    forms: []Ref,
+    variance: [512]Ref,
+    reach: [512]Ref,
+    orders: [256]Ref,
+
+    pub fn create(a: std.mem.Allocator, size: enum { small, wide }) error{OutOfMemory}!*Sources {
+        const s = try a.create(Sources);
+        s.slots = try a.alloc(Ref, if (size == .wide) 1 << Wide.slot_bits else @typeInfo(@FieldType(Cache, "slots")).array.len);
+        s.forms = try a.alloc(Ref, if (size == .wide) 1 << Wide.form_bits else @typeInfo(@FieldType(Cache, "forms")).array.len);
+        inline for (.{ s.slots, s.forms, &s.variance, &s.reach, &s.orders }) |list| @memset(list, .faulty);
+        return s;
+    }
+};
+/// One answer that is being made for a `Cache`. Without `Sources` it does nothing.
+pub const Making = struct {
+    reads: ?*Reads,
+
+    pub fn start(q: anytype, cache: *const Cache) Making {
+        const r = if (cache.sources != null) recording.from(q) else null;
+        if (r) |x| x.open();
+        return .{ .reads = r };
+    }
+    /// The question around this one depends on all that this one read.
+    pub fn end(m: Making) void {
+        if (m.reads) |r| r.touch(r.close());
+    }
+};
 /// Its answers hold for one view of opaque types, so what looks through them has its own.
 pub const Cache = struct {
     /// Gives the value of an opaque type, erased. Null where its bounds are all that anyone may know.
@@ -125,13 +164,29 @@ pub const Cache = struct {
     slots: [4096]std.atomic.Value(u64) = @splat(.init(0)),
     /// Set before the first question by an owner that keeps the cache. The small tables are for one that does not.
     wide: ?*Wide = null,
+    /// What each answer was made from, where a check keeps that and the cache outlives one of its questions.
+    sources: ?*Sources = null,
+    fn slotAt(c: *const Cache, k: u64) usize {
+        return (k *% 0x9e3779b97f4a7c15) >> if (c.wide != null) 64 - Wide.slot_bits else 52;
+    }
+    fn formAt(c: *const Cache, k: u64) usize {
+        return (k *% 0x9e3779b97f4a7c15) >> if (c.wide != null) 64 - Wide.form_bits else 54;
+    }
     fn slot(c: *Cache, k: u64) *std.atomic.Value(u64) {
-        const h = k *% 0x9e3779b97f4a7c15;
-        return if (c.wide) |w| &w.slots[h >> (64 - Wide.slot_bits)] else &c.slots[h >> 52];
+        return if (c.wide) |w| &w.slots[c.slotAt(k)] else &c.slots[c.slotAt(k)];
     }
     fn form(c: *Cache, k: u64) *Normal {
-        const h = k *% 0x9e3779b97f4a7c15;
-        return if (c.wide) |w| &w.forms[h >> (64 - Wide.form_bits)] else &c.forms[h >> 54];
+        return if (c.wide) |w| &w.forms[c.formAt(k)] else &c.forms[c.formAt(k)];
+    }
+    /// The answer in this place is what the question in the making takes.
+    pub fn met(c: *const Cache, q: anytype, comptime table: std.meta.FieldEnum(Sources), at: usize) void {
+        const s = c.sources orelse return;
+        if (recording.from(q)) |r| r.touch(@field(s, @tagName(table))[at]);
+    }
+    /// The answer in this place comes from what the innermost `Making` reads.
+    pub fn made(c: *const Cache, q: anytype, comptime table: std.meta.FieldEnum(Sources), at: usize) void {
+        const s = c.sources orelse return;
+        if (recording.from(q)) |r| @field(s, @tagName(table))[at] = r.here();
     }
 };
 pub fn concat(ts: ty.Types, a: []const Arg, b: []const Arg) !Term {
@@ -308,7 +363,12 @@ pub fn Solver(comptime Q: type) type {
             defer canonical.ids.deinit(s.ts.allocator());
             const key = if (reusable and s.ts.flags(g).has_infer) try canonical.visit(g) else g;
             const negative = (1 << 61) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(g);
-            if (global and s.cache.slot(negative).load(.monotonic) == negative) return false;
+            if (global and s.cache.slot(negative).load(.monotonic) == negative) {
+                s.cache.met(s.q, .slots, s.cache.slotAt(negative));
+                return false;
+            }
+            const making: Making = .start(s.q, s.cache);
+            defer making.end();
             if (reusable) if (local.get(key)) |hit| return hit;
             const snap = s.table.snapshot();
             defer s.table.rollback(snap);
@@ -325,7 +385,7 @@ pub fn Solver(comptime Q: type) type {
                 if (global) {
                     // prove already remembers direct rejections. A failed
                     // subgoal can only be reused here, without diagnostics.
-                    if (!ok and result.failed != g) s.cache.slot(negative).store(negative, .monotonic);
+                    if (!ok and result.failed != g) s.store(negative, negative);
                 } else if (reusable) try local.put(s.table.a, key, ok);
             }
             return ok;
@@ -349,12 +409,15 @@ pub fn Solver(comptime Q: type) type {
             const rejected = k | (1 << 63);
             if (global) {
                 const hit = s.cache.slot(k).load(.monotonic);
+                if (hit == k or hit == k | regional_bit or hit == rejected) s.cache.met(s.q, .slots, s.cache.slotAt(k));
                 if (hit == k or hit == k | regional_bit) {
                     if (hit != k) try s.ignored(g);
                     return yes;
                 }
                 if (hit == rejected) return no(g);
             }
+            const making: ?Making = if (s.depth == 0) .start(s.q, s.cache) else null;
+            defer if (making) |m| m.end();
             if (s.depth == 0) {
                 s.remaining = s.goal_limit;
                 try s.table.newSearch();
@@ -522,7 +585,7 @@ pub fn Solver(comptime Q: type) type {
                 // Nothing below is open, so what rested on this goal holds too.
                 for (s.held.keys()[inside..], s.held.values()[inside..]) |held, by| if (by.reads == 0 and !indebted) {
                     const slot = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(held);
-                    s.cache.slot(slot).store(if (by.regional or regional) slot | regional_bit else slot, .monotonic);
+                    s.store(slot, if (by.regional or regional) slot | regional_bit else slot);
                 };
                 s.held.shrinkRetainingCapacity(inside);
                 s.low = settled;
@@ -545,10 +608,10 @@ pub fn Solver(comptime Q: type) type {
             };
             if (independent and !indebted and result.status == .yes) {
                 // Only the fixed point at the root can publish provisional successes.
-                if (global and (before == s.cycles or s.depth == 1)) s.cache.slot(k).store(if (regional) k | regional_bit else k, .monotonic);
+                if (global and (before == s.cycles or s.depth == 1)) s.store(k, if (regional) k | regional_bit else k);
             }
             if (global and independent and before == s.cycles and result.status == .no and result.failed == g)
-                s.cache.slot(k).store(rejected, .monotonic);
+                s.store(k, rejected);
             if ((global and independent) or result.status != .yes) {
                 if (result.failed) |f| {
                     if (f.isLocal()) result.failed = g;
@@ -576,6 +639,10 @@ pub fn Solver(comptime Q: type) type {
                 }
             };
             return result;
+        }
+        fn store(s: *Self, k: u64, answer: u64) void {
+            s.cache.slot(k).store(answer, .monotonic);
+            s.cache.made(s.q, .slots, s.cache.slotAt(k));
         }
         /// `value` with only this search's variables numbered, in the order of `g` and then its own: a closure's
         /// signature can name the others.
@@ -960,6 +1027,7 @@ pub fn Solver(comptime Q: type) type {
             const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(t.*);
             const slot = s.cache.form(k);
             if (closed) if (slot.get(k)) |hit| if (!hit.regional or s.depth != 0 or !s.table.erased) {
+                s.cache.met(s.q, .forms, s.cache.formAt(k));
                 s.regional = s.regional or (hit.regional and hit.value != t.*);
                 t.* = hit.value;
                 return yes;
@@ -972,6 +1040,8 @@ pub fn Solver(comptime Q: type) type {
                 t.* = known.value;
                 return yes;
             };
+            const making: ?Making = if (s.depth == 0) .start(s.q, s.cache) else null;
+            defer if (making) |m| m.end();
             const outside = s.regional;
             s.regional = false;
             defer s.regional = s.regional or outside;
@@ -1043,6 +1113,7 @@ pub fn Solver(comptime Q: type) type {
                     retain_bindings = !independent;
                     if (independent) if (cycles == s.cycles) {
                         slot.put(if (s.regional) k | regional_bit else k, value);
+                        s.cache.made(s.q, .forms, s.cache.formAt(k));
                     } else if (s.turns != 0 and s.low == settled) {
                         try s.trials.put(s.table.a, original, .{ .value = value, .turns = s.turns, .regional = s.regional });
                     };
@@ -1435,7 +1506,7 @@ pub fn Solver(comptime Q: type) type {
                 const w = ts.get(self).via.witness;
                 switch (try witness.source(s.q, s.table.a, tr, w)) {
                     .refused, .fixed => return null,
-                    .witness => it = s.q.db.index.witnessImpls(s.q.parent(w) orelse .none, s.q.name(w)),
+                    .witness => it = s.q.witnessImpls(s.q.parent(w) orelse .none, s.q.name(w)),
                     .receiver => receiver = true,
                 }
             };
@@ -1539,11 +1610,19 @@ pub fn Solver(comptime Q: type) type {
             if (comptime !@hasField(@TypeOf(s.q.*), "db")) return false;
             if (!(try s.q.impl(parent)).has_defaults) return false;
             const key = @as(u64, child.raw()) << 32 | parent.raw();
-            if (s.cache.orders.get(key)) |known| return known;
+            if (s.cache.orders.get(key)) |known| {
+                s.cache.met(s.q, .orders, Orders.at(key));
+                return known;
+            }
+            const making: Making = .start(s.q, s.cache);
+            defer making.end();
             var pair: specialize.Pair = .{ .child = child, .parent = parent, .above = s.ordering };
             if (pair.asked()) return false;
             const answer = try specialize.order(s.table.a, s.ts.global, s.q, &pair);
-            if (answer != .unknown and !pair.cut) s.cache.orders.put(key, answer == .yes);
+            if (answer != .unknown and !pair.cut) {
+                s.cache.orders.put(key, answer == .yes);
+                s.cache.made(s.q, .orders, Orders.at(key));
+            }
             return answer == .yes;
         }
         /// Whether the impl applies to `args` whatever their variables turn out to be.
@@ -1576,16 +1655,16 @@ pub fn Solver(comptime Q: type) type {
             // A rigid parameter or alias can match only blanket impls: `match.header` refuses any other
             // self type. Inference variables still need the unrestricted iterator.
             var it = if (comptime @hasField(@TypeOf(s.q.*), "db")) switch (s.ts.tag(self)) {
-                .param, .placeholder, .alias => s.q.db.index.blanketImpls(tr),
+                .param, .placeholder, .alias => s.q.blanketImpls(tr),
                 .via => switch (s.ts.tag(s.ts.get(self).via.ty)) {
                     // What T gets from a bound may be a blanket impl.
-                    .param, .placeholder, .alias => s.q.db.index.blanketImpls(tr),
+                    .param, .placeholder, .alias => s.q.blanketImpls(tr),
                     else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),
                 },
                 else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),
             } else s.q.implsOf(tr, query.SelfKey.of(s.ts, self));
             if (comptime witness.known(Q)) if (named) |w| {
-                it = s.q.db.index.witnessImpls(s.q.parent(w) orelse .none, s.q.name(w));
+                it = s.q.witnessImpls(s.q.parent(w) orelse .none, s.q.name(w));
             };
             // Shapes are of headers as written, for T and not for `T via W`.
             if (s.ts.tag(self) != .via) it.want = .of(s.table, args);

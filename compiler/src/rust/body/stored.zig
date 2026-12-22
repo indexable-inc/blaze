@@ -10,8 +10,8 @@
 //!   answer that was empty;
 //! - the value of each constant that a type names, and so the bodies that evaluation read;
 //! - `obligations`, which is set for the whole database.
-//! Nothing records these reads yet. Until something does, a result is valid for its database only,
-//! where none of them can change. Terms and symbols are ids of the session's interners.
+//! `types/reads.zig` records them for the program's own crates, so that `reuse.zig` can tell which bodies
+//! an edit leaves right. Terms and symbols are ids of the session's interners.
 //!
 //! A body of the library belongs to the library's database, which every program of a run shares. The
 //! rules of Rust let it depend on nothing above: the library was checked before any program existed.
@@ -95,7 +95,7 @@ pub const Room = struct {
         const room: *Room = if (q.checker) |known| @ptrCast(@alignCast(known)) else new: {
             const backing = q.query_scratch orelse q.a;
             const room = try q.a.create(Room);
-            room.solved = .{ .wide = try .create(q.a) };
+            room.solved = .{ .wide = try .create(q.a), .sources = if (q.reads != null) try .create(q.a, .wide) else null };
             room.arena = .init(backing);
             room.depth = 0;
             try room.local.init(backing);
@@ -183,6 +183,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
 
 fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {
     const home = q.db.crates[d.crate];
+    q.whole(d);
     const h = try a.create(hir.Body);
     h.* = try lower(a, home, d, home.symbols);
     return .{ .h = h.*, .t = try checkCached(a, ts, q, h, home.options.edition, solved) };

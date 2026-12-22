@@ -139,6 +139,7 @@ comptime {
     _ = @import("rust/code/wide.zig");
     _ = @import("rust/code/width_test.zig");
     _ = @import("rust/edition.zig");
+    _ = @import("rust/facts.zig");
     _ = @import("rust/flow/build/format.zig");
     _ = @import("rust/flow/build/quad.zig");
     _ = @import("rust/flow/check/init.zig");
@@ -286,6 +287,7 @@ comptime {
     _ = @import("rust/tests/nesting.zig");
     _ = @import("rust/tests/programs.zig");
     _ = @import("rust/tests/recursion.zig");
+    _ = @import("rust/tests/reuse.zig");
     _ = @import("rust/tests/safe.zig");
     _ = @import("rust/tests/soft.zig");
     _ = @import("rust/tests/solve.zig");
@@ -302,6 +304,7 @@ comptime {
     _ = @import("rust/types/fold.zig");
     _ = @import("rust/types/infer.zig");
     _ = @import("rust/types/match.zig");
+    _ = @import("rust/types/reads.zig");
     _ = @import("rust/types/relate.zig");
     _ = @import("rust/types/select.zig");
     _ = @import("rust/types/show.zig");

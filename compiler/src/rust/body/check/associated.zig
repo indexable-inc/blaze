@@ -109,7 +109,7 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
         if (comptime @hasField(@TypeOf(c.q.*), "db")) {
             if (c.ts.tag(self) == .param) {
                 if (try c.table.loops.inside(c.ts, self)) return true;
-                var blanket = c.q.db.index.blanketImpls(tr);
+                var blanket = c.q.blanketImpls(tr);
                 if (blanket.next() != null) return true;
                 for (try boundTraits(c, env, self)) |bound| if (bound == tr) return true;
                 return false;
@@ -234,7 +234,7 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
     const target = receiver orelse base;
     const kind = c.ts.get(base);
     if (comptime @hasField(@TypeOf(c.q.*), "db")) {
-        if (kind != .param and kind != .alias and kind != .infer) for (c.q.db.index.failedInherent(name)) |parent| {
+        if (kind != .param and kind != .alias and kind != .infer) for (c.q.failedInherent(name)) |parent| {
             for (c.q.children(parent)) |item| {
                 if (c.q.name(item) != name or !isValue(c.q, item)) continue;
                 if (receiver != null and c.q.kind(item) != .assoc_fn) continue;
