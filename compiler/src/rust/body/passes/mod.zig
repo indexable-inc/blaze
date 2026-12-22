@@ -51,7 +51,7 @@ const Visit = struct {
     }
 };
 
-fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) !?Fault {
+fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed, unsafe_fn: bool) !?Fault {
     // Most functions have no operation needing a lexical scope walk.
     const hazards = try a.alloc(bool, b.exprs.len);
     defer a.free(hazards);
@@ -82,7 +82,13 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
     if (!any) return null;
     var stack: std.ArrayList(Visit) = .empty;
     defer stack.deinit(a);
-    try stack.append(a, .{ .e = b.value });
+    if (!unsafe_fn) try stack.append(a, .{ .e = b.value });
+    // Assembly label blocks start a safe context even inside unsafe blocks.
+    for (b.exprs) |n| if (n == .asm_) {
+        for (n.asm_.operands) |operand| if (operand == .label) {
+            try stack.append(a, .{ .e = operand.label });
+        };
+    };
     while (stack.pop()) |v| {
         const i = @backingInt(v.e);
         const n = b.exprs[i];
@@ -218,9 +224,7 @@ pub fn run(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.T
     const owner = q.kind(b.owner);
     const sig = if (owner == .fn_ or owner == .assoc_fn) try q.signature(b.owner) else null;
     const unsafe_fn = if (sig) |s| ts.get(s.sig).sig.flags.is_unsafe else false;
-    if (!unsafe_fn) {
-        if (try safety(a, ts, q, b, t)) |fault| return fault;
-    }
+    if (try safety(a, ts, q, b, t, unsafe_fn)) |fault| return fault;
     const const_body = if (sig) |s| s.constness == .const_ else owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
     if (const_body) {
         if (try constness(ts, q, b, t)) |fault| return fault;
@@ -311,6 +315,11 @@ test "rust.body call safety, constness and visibility use different facts" {
     try t.expectEqual(typed.Code.needs_unsafe, (try run(t.allocator, ts, &q, &b, &output)).?.code);
     nodes[2].block.is_unsafe = true;
     try t.expect(try run(t.allocator, ts, &q, &b, &output) == null);
+    const block = nodes[2];
+    const label: hir.Asm = .{ .template = &.{}, .operands = &.{.{ .label = @fromBackingInt(1) }}, .clobber_abis = &.{}, .options = .{} };
+    nodes[2] = .{ .asm_ = &label };
+    try t.expectEqual(typed.Code.needs_unsafe, (try safety(t.allocator, ts, &q, &b, &output, true)).?.code);
+    nodes[2] = block;
     q.sigs[0].constness = .const_;
     try t.expectEqual(typed.Code.not_const, (try run(t.allocator, ts, &q, &b, &output)).?.code);
     q.sigs[1].constness = .const_;
