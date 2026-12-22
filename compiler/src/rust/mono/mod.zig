@@ -214,7 +214,14 @@ const Queue = struct {
             const h = try rust.body.lower(self.scratch, home, d, home.symbols);
             const t = try rust.body.checkCached(self.scratch, self.ts, q, &h, home.options.edition, &self.solve_cache);
             if (t.faults.len != 0) {
-                self.out.fault = @tagName(t.faults[0].code);
+                const f = t.faults[0];
+                var text: std.Io.Writer.Allocating = .init(self.a);
+                try text.writer.writeAll(@tagName(f.code));
+                if (f.a != T.err) {
+                    try text.writer.writeByte(' ');
+                    try rust.types.show.write(&text.writer, self.ts, q, f.a);
+                }
+                self.out.fault = text.written();
                 return error.BodyFault;
             }
             answer.value_ptr.* = .{ .h = h, .t = t };
