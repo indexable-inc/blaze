@@ -170,6 +170,7 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             if (lang == .clone) return clone(queue, key);
             if (lang == .fn_ptr_trait) return address(queue, key);
             const kind: ty.ClosureKind = switch (lang) {
+                // An `AsyncFn` call of what is no async closure returns the future that the callee returns.
                 .@"fn", .async_fn => .fn_,
                 .fn_mut, .async_fn_mut => .fn_mut,
                 .fn_once, .async_fn_once => .fn_once,

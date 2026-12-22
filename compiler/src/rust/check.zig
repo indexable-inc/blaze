@@ -93,7 +93,7 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
         break :blk try bodies.stored.checked(q, d);
     };
     const checked = switch (found.*) {
-        .body => |*b| b,
+        .body => |*b| try b.open(a),
         .fault => |f| return .{ .typed = f },
         .refused => |r| {
             try r.recall(q, prior);

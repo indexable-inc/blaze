@@ -210,6 +210,7 @@ pub const Counts = struct {
     total: usize = 0,
     offered: usize = 0,
     compile_time: usize = 0,
+    panicking: usize = 0,
     ns: u64 = 0,
     instructions: u64 = 0,
     stats: Stats = .{},
@@ -218,6 +219,7 @@ pub const Counts = struct {
         c.total += o.total;
         c.offered += o.offered;
         c.compile_time += o.compile_time;
+        c.panicking += o.panicking;
         c.ns += o.ns;
         c.instructions += o.instructions;
         for (&c.failed.values, o.failed.values) |*n, more| n.* += more;
@@ -233,6 +235,7 @@ pub const Counts = struct {
         const f = c.failed;
         try w.print("{d} failed here, {d} blocked (items {d}, bodies {d}, flow {d})\n", .{ f.get(.code), f.get(.items) + f.get(.bodies) + f.get(.flow), f.get(.items), f.get(.bodies), f.get(.flow) });
         if (c.compile_time != 0) try w.print("{d} functions not scored: they run only at compile time\n", .{c.compile_time});
+        if (c.panicking != 0) try w.print("{d} functions not scored: a constant in them panics, and only a program that calls an inline function has them\n", .{c.panicking});
         if (c.offered != 0) try w.print("{d} functions not scored: they offer an operation of one processor to other crates\n", .{c.offered});
     }
 };
@@ -271,6 +274,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         counts.total = coverage.done.items.len + coverage.failures.items.len;
         counts.offered = coverage.offered;
         counts.compile_time = coverage.compile_time;
+        counts.panicking = coverage.panicking;
         const spent = try a.alloc(Spent, coverage.spent.items.len);
         for (spent, coverage.spent.items) |*to, from| to.* = .{ .def = from.def, .rung = .code, .instructions = from.instructions };
         try keys.dearest(keep, a, &r.costs, spent);
