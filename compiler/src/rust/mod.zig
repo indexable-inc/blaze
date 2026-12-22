@@ -41,3 +41,7 @@ pub const names = @import("names/crate.zig");
 test {
     _ = names;
 }
+pub const items = @import("items/mod.zig");
+test {
+    _ = items;
+}
