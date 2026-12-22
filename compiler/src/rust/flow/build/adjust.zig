@@ -202,9 +202,7 @@ pub const Annotations = struct {
     pub fn collect(self: *Annotations, s: anytype) !void {
         for (s.t.annotations) |ann| {
             if (!s.ts.flags(ann.ty).has_region) continue;
-            if (s.t.closures.len != 0 or ann.on != .pat) return error.GapRegionAnnotation;
-            const t = s.ts.get(ann.ty);
-            if (t != .ref or s.ts.flags(t.ref.ty).has_region) return error.GapNestedAnnotation;
+            if (ann.on != .pat) return error.GapRegionAnnotation;
             const p = ann.on.pat;
             if (s.h.pats[@backingInt(p)] != .bind or s.t.pat_mode[@backingInt(p)] != .move) return error.GapPatternAnnotation;
             try self.patterns.put(s.a, p, @intCast(self.types.items.len));
