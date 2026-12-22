@@ -2271,10 +2271,10 @@ pub fn Constraints(comptime Q: type) type {
             for (try s.own(t)) |row| {
                 if (s.ts.tag(row.pred) != .is_trait) continue;
                 for (try s.q.superPredicates(row.def)) |sup| if (s.ts.tag(sup) == .outlives_ty) {
-                    const r = s.ts.get(try fold.subst(s.ts, sup, s.ts.get(row.pred).is_trait.args)).outlives_ty.region;
+                    const x = s.ts.get(try fold.subst(s.ts, sup, s.ts.get(row.pred).is_trait.args)).outlives_ty;
                     // `for<'x> Tr<'x>` with `trait Tr<'l>: 'l` asks nothing. Nor does one that the object binds.
-                    if (s.ts.tag(r) == .re_bound or binds and r != T.re_static) continue;
-                    try list.append(s.a, r);
+                    if (x.ty != t or s.ts.tag(x.region) == .re_bound or binds and x.region != T.re_static) continue;
+                    try list.append(s.a, x.region);
                 };
             }
             return list.items;
