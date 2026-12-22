@@ -431,7 +431,8 @@ const Analysis = struct {
                 } else {} else self.owe(owed);
                 // What a place behind a reference or an index loses, the assignment after it puts back.
                 if (self.part(v.place) != null) try self.consume(v.place);
-                self.unwind(v.unwind);
+                // An end of what is owed nowhere runs nothing, so nothing unwinds.
+                if (v.with == null or owed != null) self.unwind(v.unwind);
                 self.edge(v.target);
             },
             .assert => |v| {
