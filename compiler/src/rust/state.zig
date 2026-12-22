@@ -65,6 +65,7 @@ pub const Gap = error{
     GapBorrowType,
     GapBoundCount,
     GapBoundOutlives,
+    GapBoundRegion,
     GapBoundSliceRest,
     GapCAggregate,
     GapCEmptyRecord,

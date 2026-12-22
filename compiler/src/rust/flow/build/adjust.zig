@@ -1,5 +1,6 @@
 //! Keep a place through the dereference prefix. Materializing the receiver
 //! before the borrow would move it before the remaining arguments run.
+const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const h = @import("../../body/hir.zig");
 const ty = @import("../../types/ty.zig");
@@ -196,7 +197,7 @@ pub fn borrow(s: anytype, b: anytype, p: g.Place, d: g.Place, o: h.Origin) !void
 
 pub const Annotations = struct {
     types: @import("std").ArrayList(ty.Ty) = .empty,
-    patterns: @import("std").AutoHashMapUnmanaged(h.Pat, u32) = .empty,
+    patterns: IdMap(h.Pat, u32) = .empty,
 
     pub fn collect(self: *Annotations, s: anytype) !void {
         for (s.t.annotations) |ann| {

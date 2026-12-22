@@ -22,15 +22,17 @@ const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn i
     \\#[lang="blaze_variant_of"] #[repr(transparent)] struct View<T, const V: u32> { value: T }
     \\impl<T, const V: u32> Duplicable for Which<T, V> {}
     \\#[rustc_intrinsic] fn discriminant_value<T>(v: &T) -> <T as Tagged>::Tag;
-    \\#[rustc_intrinsic] fn blaze_variant_index<V>() -> usize;
-    \\#[rustc_intrinsic] fn blaze_variant_discriminant<V, E>() -> <E as Tagged>::Tag;
+    \\#[rustc_intrinsic] const fn blaze_variant_index<V>() -> usize;
+    \\#[rustc_intrinsic] const fn blaze_variant_discriminant<V, E>() -> <E as Tagged>::Tag;
     \\#[rustc_intrinsic] unsafe(transmute) fn transmute_unchecked<A, B>(a: A) -> B;
     \\enum Maybe<T> { No, Yes(T) }
     \\#[lang="blaze_variant"] trait Variant<Base: Enum>: Sized + Duplicable {
     \\  type View: Struct;
-    \\  fn index(self) -> usize { blaze_variant_index::<Self>() }
+    \\  const INDEX: usize = blaze_variant_index::<Self>();
+    \\  const TAG: <Base as Tagged>::Tag = blaze_variant_discriminant::<Self, Base>();
+    \\  fn index(self) -> usize { Self::INDEX }
     \\  fn fields(self) -> Fields<Self::View> { fields_of::<Self::View>() }
-    \\  fn of(self, v: &Base) -> Maybe<&Self::View> { if unsafe(transmute) { transmute_unchecked::<<Base as Tagged>::Tag, isize>(discriminant_value(v)) == transmute_unchecked::<<Base as Tagged>::Tag, isize>(blaze_variant_discriminant::<Self, Base>()) } { Maybe::Yes(unsafe(ptr) { &*(v as *const Base as *const Self::View) }) } else { Maybe::No } }
+    \\  fn of(self, v: &Base) -> Maybe<&Self::View> { if unsafe(transmute) { transmute_unchecked::<<Base as Tagged>::Tag, isize>(discriminant_value(v)) == transmute_unchecked::<<Base as Tagged>::Tag, isize>(Self::TAG) } { Maybe::Yes(unsafe(ptr) { &*(v as *const Base as *const Self::View) }) } else { Maybe::No } }
     \\}
     \\fn variants_of<T: Enum>() -> Variants<T> { Variants { t: Owns } }
     \\pub enum Shape { Dot, Line(i32), Box { w: i32, solid: bool } }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const defs = @import("../names/defs.zig");
 const tree = @import("../syntax/tree.zig");
@@ -24,9 +25,9 @@ pub fn Database(comptime Names: type) type {
         offsets: []usize,
         memo: cache.Table,
         expected: []std.atomic.Value(u32),
-        places: std.AutoHashMapUnmanaged(struct { crate: u32, place: defs.Place }, Def) = .empty,
+        places: IdMap(struct { crate: u32, place: defs.Place }, Def) = .empty,
         langs: std.EnumArray(query.LangItem, ?Def) = .initFill(null),
-        reverse: std.AutoHashMapUnmanaged(Def, query.LangItem) = .empty,
+        reverse: IdMap(Def, query.LangItem) = .empty,
         index: idx.Index = .{},
         indexed: bool = false,
         /// Off in a program without linear types, which then pays nothing for them.
@@ -160,7 +161,7 @@ pub fn Database(comptime Names: type) type {
             pub fn impl(q: *Q, d: Def) Error!*const query.Impl {
                 return (try cache.ask(q, d, .impl, query.Impl, @import("data.zig").impl));
             }
-            pub fn row(q: *Q, d: Def) defs.Row {
+            pub inline fn row(q: *Q, d: Def) defs.Row {
                 return q.db.crates[d.crate].row(d);
             }
             pub fn kind(q: *Q, d: Def) defs.Kind {

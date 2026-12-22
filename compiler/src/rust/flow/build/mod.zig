@@ -1,4 +1,5 @@
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const hir = @import("../../body/hir.zig");
 const typed = @import("../../body/typed.zig");
@@ -26,7 +27,7 @@ const Builder = struct {
     promotions: adjust.Promotions = .{},
     annotations: adjust.Annotations = .{},
     cleanup: List(?g.Block) = .empty,
-    teardowns: std.AutoHashMapUnmanaged(g.Local, []teardown.Part) = .empty,
+    teardowns: IdMap(g.Local, []teardown.Part) = .empty,
     resume_block: ?g.Block = null,
 
     a: A,
@@ -293,7 +294,7 @@ const Builder = struct {
                             .f128 => f128,
                             else => unreachable,
                         };
-                        const value = try std.fmt.parseFloat(F, text);
+                        const value = if (F == f128) try @import("quad.zig").parse(text) else try std.fmt.parseFloat(F, text);
                         if (!std.math.isFinite(value)) return error.GapFloatOverflow;
                         break :blk @as(@Int(.unsigned, @bitSizeOf(F)), @bitCast(value));
                     },

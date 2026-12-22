@@ -61,6 +61,17 @@ pub const Reader = struct {
 // the callback on a worker, and no result retains it.
 threadlocal var current: ?Reader = null;
 
+/// Readies a thread of `Session.Plan.all`.
+const Entry = struct {
+    reader: Reader,
+    pub fn enter(e: Entry) void {
+        current = e.reader;
+    }
+    pub fn leave(_: Entry) void {
+        current = null;
+    }
+};
+
 /// Sets the root for `Reader.read` on this thread and returns the previous one.
 pub fn enter(reader: ?Reader) ?Reader {
     defer current = reader;
@@ -516,10 +527,13 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         const scripted = try a.alloc(bool, units.len);
         @memset(blocked, false);
         @memset(scripted, false);
+        // This thread takes part too, and leaves with no reader.
+        const reader = current.?;
+        try plan.all(&front, lease.pool, Reader.read, Entry{ .reader = reader });
+        current = reader;
         while (plan.cursor < units.len) {
-            const start = now();
             const c = try plan.next(&front, Reader.read) orelse break;
-            const elapsed = now() - start;
+            const elapsed = plan.ns[plan.cursor - 1];
             const unit = units[plan.cursor - 1];
             const index = plan.cursor - 1;
             scripted[index] = plan.missingOutput(index);

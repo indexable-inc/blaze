@@ -1,4 +1,5 @@
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const ty = @import("../../types/ty.zig");
 const ids = @import("../../ids.zig");
 const tree = @import("../../syntax/tree.zig");
@@ -132,10 +133,10 @@ pub fn position(ts: ty.Types, on: ty.Term, held: ty.Term) ?Selected {
 /// What the arms seen so far take from each union a match looks at. A binding in a later arm
 /// has the type of the rest.
 pub const Covered = struct {
-    places: std.AutoHashMapUnmanaged(Key, u32) = .empty,
-    taken: std.AutoHashMapUnmanaged(struct { place: u32, member: u32 }, void) = .empty,
-    variants: std.AutoHashMapUnmanaged(struct { place: u32, member: u32, variant: u32 }, void) = .empty,
-    counts: std.AutoHashMapUnmanaged(struct { place: u32, member: u32 }, usize) = .empty,
+    places: IdMap(Key, u32) = .empty,
+    taken: IdMap(struct { place: u32, member: u32 }, void) = .empty,
+    variants: IdMap(struct { place: u32, member: u32, variant: u32 }, void) = .empty,
+    counts: IdMap(struct { place: u32, member: u32 }, usize) = .empty,
 
     const Key = struct { base: u32, variant: u32, field: u64 };
     const At = struct {

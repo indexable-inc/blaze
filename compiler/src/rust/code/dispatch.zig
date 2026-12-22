@@ -1,4 +1,5 @@
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -12,7 +13,7 @@ const Drop = @FieldType(g.Terminator, "drop");
 // Only the owner of the monomorphic instance graph knows which drops
 // have been proved trivial. An absent entry is never that proof.
 pub const Glue = union(enum) { trivial, item: ty.Ty };
-pub const Table = std.AutoHashMapUnmanaged(ty.Ty, Glue);
+pub const Table = IdMap(ty.Ty, Glue);
 
 pub fn resolve(table: ?*const Table, t: ty.Ty) !Glue {
     const map = table orelse return error.GapDrop;
@@ -48,8 +49,8 @@ pub fn checkReceiver(ts: ty.Types, t: ty.Ty, receiver: ty.Ty) !void {
 }
 
 pub const Functions = struct {
-    by_type: std.AutoHashMapUnmanaged(ty.Ty, memory.Pointer) = .empty,
-    by_address: std.AutoHashMapUnmanaged(u32, ty.Ty) = .empty,
+    by_type: IdMap(ty.Ty, memory.Pointer) = .empty,
+    by_address: IdMap(u32, ty.Ty) = .empty,
 
     pub fn deinit(f: *Functions, a: std.mem.Allocator) void {
         f.by_type.deinit(a);
@@ -168,7 +169,7 @@ test "rust.code drop glue observes fields and mutates the original pointee" {
 
 // Each cold shim owns the source location and static payload of one
 // assertion. Only the dynamic fields have to cross the call boundary.
-pub const Assertions = std.AutoHashMapUnmanaged(g.Block, ty.Ty);
+pub const Assertions = IdMap(g.Block, ty.Ty);
 pub fn assertion(c: *lower.Context, block: g.Block, check: @FieldType(g.Terminator, "assert"), opts: calls.Options) !void {
     if (check.unwind != .unreachable_) return error.GapAssertUnwind;
     const shims = opts.assertions orelse return error.GapAssert;
