@@ -4,9 +4,9 @@
 //! A term that mentions an inference variable lives in the interner of the
 //! body that made it and has the `local` bit. Every other term is global.
 //!
-//! Programs over one library share the interner of its terms. A term that names
-//! a definition above the library lives in its program's own and has the `own`
-//! bit. The content alone decides, so a term still has one id.
+//! Programs over one library share the interner of its terms, and those of one
+//! process can share another for the crates they depend on. `Home` says where a
+//! term lives. The content alone decides, so a term still has one id.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const Interner = @import("../intern.zig").Interner;
@@ -14,7 +14,23 @@ const A = std.mem.Allocator;
 const Def = ids.Def;
 
 pub const local_bit: u32 = 1 << 29;
+/// Set above the library.
 pub const own_bit: u32 = 1 << 28;
+/// Set too where no other program shares the term.
+const root_bit: u32 = 1 << 27;
+/// Where a term lives: where the last of its parts does.
+pub const Home = enum(u2) {
+    /// Library is 0 and a join of two homes is their bits together.
+    library = 0,
+    /// It names crates that have the same number in every program that shares `Global.deps`.
+    deps = 2,
+    own = 3,
+
+    const bits = own_bit | root_bit;
+    pub fn of(t: Term) Home {
+        return @fromBackingInt(@as(u2, @intCast((@backingInt(t) & bits) >> 27)));
+    }
+};
 pub const Prim = @import("../names/defs.zig").Prim;
 
 /// A term. The aliases below say which kinds a field holds; `Arg` carries the sort at run time.
@@ -197,27 +213,36 @@ fn head(tag: Tag, flags: Flags) u32 {
     return @bitCast(f);
 }
 
+pub const Shared = Interner(u32, known, .shared);
+
 pub const Global = struct {
     /// Points into this value. Whoever maps an image sets it.
-    pub const unsaved = .{"library"};
-    const Shared = Interner(u32, known, .shared);
+    pub const unsaved = .{ "library", "deps", "roots" };
 
     words: Shared,
     /// The interner of terms that only name the library: the one of `base`, or `words`.
     library: *Shared,
+    /// Null where every crate above the library is the program's own.
+    deps: ?*Shared = null,
     /// Crates from this number on are above the library.
     crates: u32,
+    /// The program's own ones among them. The rest is the same in all programs that share `deps`.
+    roots: Numbers = .full,
+
+    pub const Numbers = std.StaticBitSet(1 << @bitSizeOf(@FieldType(Def, "crate")));
 
     pub fn init(self: *Global, a: A) A.Error!void {
         try self.words.init(a);
         self.library = &self.words;
+        self.deps = null;
+        self.roots = .full;
         self.crates = std.math.maxInt(u32);
     }
 
     /// For a program on the first `crates` crates, which are those of `base`. `base` outlives it.
     pub fn initAbove(self: *Global, a: A, base: *Global, crates: u32) A.Error!void {
         std.debug.assert(base.library == &base.words);
-        try self.words.init(a);
+        try self.init(a);
         self.library = base.library;
         self.crates = crates;
     }
@@ -234,17 +259,27 @@ pub const Global = struct {
         if (id & own_bit == 0) return self.library.get(id);
         // The library was handed a term of a program above it.
         std.debug.assert(self.library != &self.words);
-        return self.words.get(id & ~own_bit);
+        return (if (id & root_bit != 0) &self.words else self.deps.?).get(id & ~Home.bits);
     }
 
-    fn intern(self: *Global, own: bool, w: []const u32) A.Error!u32 {
-        const id = try (if (own) &self.words else self.library).intern(w);
-        if (id >= own_bit) return error.OutOfMemory;
-        return if (own) id | own_bit else id;
+    fn intern(self: *Global, at: u32, w: []const u32) A.Error!u32 {
+        const id = try (switch (at) {
+            0 => self.library,
+            own_bit => self.deps.?,
+            else => &self.words,
+        }).intern(w);
+        if (id >= root_bit) return error.OutOfMemory;
+        return id | at;
     }
 
-    fn owns(self: *const Global, d: Def) bool {
-        return d != Def.none and d.crate >= self.crates;
+    fn bitsOf(self: *const Global, d: Def) u32 {
+        if (d == Def.none or d.crate < self.crates) return 0;
+        return if (self.roots.isSet(d.crate)) Home.bits else own_bit;
+    }
+
+    /// The home of a term that names `d` alone.
+    pub fn home(self: *const Global, d: Def) Home {
+        return @fromBackingInt(@as(u2, @intCast(self.bitsOf(d) >> 27)));
     }
 };
 const Words = Interner(u32, &.{}, .single);
@@ -304,22 +339,22 @@ pub const Types = struct {
 
     pub fn list(self: Types, args: []const Arg) A.Error!List {
         var f: Flags = .{};
-        var own = false;
+        var home: u32 = 0;
         for (args) |arg| {
             f = f.join(self.flags(arg.term()));
-            own = own or @backingInt(arg.term()) & own_bit != 0;
+            home |= @backingInt(arg.term()) & Home.bits;
         }
         var buf: [33]u32 = undefined;
         if (args.len < buf.len) {
             buf[0] = head(.list, f);
             @memcpy(buf[1..][0..args.len], @as([]const u32, @ptrCast(args)));
-            return self.store(f, own, buf[0 .. args.len + 1]);
+            return self.store(f, home, buf[0 .. args.len + 1]);
         }
         const long = try self.allocator().alloc(u32, args.len + 1);
         defer self.allocator().free(long);
         long[0] = head(.list, f);
         @memcpy(long[1..], @as([]const u32, @ptrCast(args)));
-        return self.store(f, own, long);
+        return self.store(f, home, long);
     }
 
     pub fn make(self: Types, kind: Kind) A.Error!Term {
@@ -331,27 +366,27 @@ pub const Types = struct {
                 const names = comptime std.meta.fieldNames(P);
                 var w: [names.len + 1]u32 = undefined;
                 var f: Flags = leaf(kind);
-                var own = false;
+                var home: u32 = 0;
                 inline for (names, 1..) |name, i| {
                     const v = @field(payload, name);
                     w[i] = @as([1]u32, @bitCast(v))[0];
                     if (@TypeOf(v) == Term or @TypeOf(v) == Arg) {
                         const part = if (@TypeOf(v) == Arg) v.term() else v;
                         f = f.join(self.flags(part));
-                        own = own or @backingInt(part) & own_bit != 0;
+                        home |= @backingInt(part) & Home.bits;
                     }
-                    if (@TypeOf(v) == Def) own = own or self.global.owns(v);
+                    if (@TypeOf(v) == Def) home |= self.global.bitsOf(v);
                 }
                 // Every binder kind counts its regions in a field of this name.
                 if (@hasField(P, "regions")) f.outer -|= 1;
                 w[0] = head(k, f);
-                return self.store(f, own, &w);
+                return self.store(f, home, &w);
             },
         }
     }
 
-    fn store(self: Types, f: Flags, own: bool, w: []const u32) A.Error!Term {
-        if (!f.has_infer) return @fromBackingInt(try self.global.intern(own, w));
+    fn store(self: Types, f: Flags, home: u32, w: []const u32) A.Error!Term {
+        if (!f.has_infer) return @fromBackingInt(try self.global.intern(home, w));
         const id = try self.local.?.intern(w);
         if (id >= local_bit) return error.OutOfMemory;
         return @fromBackingInt(id | local_bit);

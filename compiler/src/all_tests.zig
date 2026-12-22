@@ -57,6 +57,8 @@ comptime {
     _ = @import("deploy/args.zig");
     _ = @import("deploy/scripted.zig");
     _ = @import("deploy/wire.zig");
+    _ = @import("fast/arena.zig");
+    _ = @import("fast/budget.zig");
     _ = @import("fast/chase_lev.zig");
     _ = @import("fast/general.zig");
     _ = @import("fast/meter.zig");
@@ -141,6 +143,8 @@ comptime {
     _ = @import("rust/flow/build/quad.zig");
     _ = @import("rust/flow/check/init.zig");
     _ = @import("rust/flow/order.zig");
+    _ = @import("rust/flow/states.zig");
+    _ = @import("rust/flow/teardown.zig");
     _ = @import("rust/flow/validate.zig");
     _ = @import("rust/host/batch.zig");
     _ = @import("rust/host/bridge.zig");
@@ -225,6 +229,7 @@ comptime {
     _ = @import("rust/scratch.zig");
     _ = @import("rust/session.zig");
     _ = @import("rust/symbols.zig");
+    _ = @import("rust/syntax/attrs.zig");
     _ = @import("rust/syntax/expr.zig");
     _ = @import("rust/syntax/lexer.zig");
     _ = @import("rust/syntax/nfc.zig");

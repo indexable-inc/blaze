@@ -259,6 +259,13 @@ pub const Queue = struct {
         defer arena.deinit();
         const a = arena.allocator();
         if (try host.images.Store.open(a, q.io, store.home)) |b| if (b.count > store.count) {
+            // The library that runs macros is in no key of a program or an output, so the larger store takes a new one.
+            if (std.mem.eql(u8, try b.makers(a), try store.makers(a))) {
+                if (std.mem.eql(u8, b.library orelse "", store.library orelse "")) return;
+                var moved = b;
+                moved.library = store.library;
+                return moved.commit(a);
+            }
             if (over) try q.w.print("readers keep the {d} outputs of tools {s}: this run has {d}. Run it with the roots of the larger run (--all).\n", .{ b.count, b.tools[0..8], store.count });
             return;
         };

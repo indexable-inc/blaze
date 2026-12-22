@@ -179,7 +179,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     for (pointers, m.data_pointers.items) |*to, from| to.* = .{ .at = from.at, .target = switch (from.target) {
         .rodata => |offset| .{ .image = std.math.add(u32, out.code_len, offset) catch return error.RipOutOfRange },
         .global => |offset| .{ .global = offset },
-        .external => |sym| .{ .external = sym },
+        .external => |place| .{ .external = place },
         .function => |id| .{ .image = if (id < count) out.fn_byte_offsets.items[id] else return error.UnsupportedOp },
     } };
     // Vtable entries hold signed offsets relative to the slot itself.

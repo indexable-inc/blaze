@@ -219,13 +219,14 @@ test "Linux images hold addresses in data and leave zeros out of the file" {
     }
 }
 
-test "Linux images hold addresses of imports in data" {
+test "Linux images hold addresses of imports in data, at a distance or missing" {
     const a = testing.allocator;
     var p: Program = .{};
     defer p.deinit();
-    const at = try p.m.addGlobal(a, &@as([24]u8, @splat(0)), 8);
-    for ([_][]const u8{ "abs", "strlen?", "blaze_no_such_symbol?" }, 0..) |name, i| {
-        try p.m.addDataPointer(a, .{ .at = at + @as(u32, @intCast(i)) * 8, .target = .{ .external = try p.m.internExternSym(a, name) } });
+    const at = try p.m.addGlobal(a, &@as([32]u8, @splat(0)), 8);
+    const distances = [_]i32{ 0, 0, 0, -300 };
+    for ([_][]const u8{ "abs", "strlen?", "blaze_no_such_symbol?", "abs" }, distances, 0..) |name, distance, i| {
+        try p.m.addDataPointer(a, .{ .at = at + @as(u32, @intCast(i)) * 8, .target = .{ .external = .{ .sym = try p.m.internExternSym(a, name), .distance = distance } } });
     }
     const text = try p.m.addAlignedRodata(a, "four\x00", 1);
     var b = try fixture.builder("main", &.{});
@@ -233,23 +234,25 @@ test "Linux images hold addresses of imports in data" {
     const slots = try b.globalAddr(at);
     var sum = try b.callIndirect(try b.load64(slots, 0), .u32, &.{try b.constU64(33)});
     sum = try b.add(sum, try b.callIndirect(try b.load64(slots, 8), .u64, &.{try b.strPtr(text, 5)}));
+    sum = try b.add(sum, try b.sub(try b.load64(slots, 0), try b.load64(slots, 24)));
     try b.ret(try b.add(sum, try b.load64(slots, 16)));
     const main = try p.m.addFunction(a, try b.finish());
-    try expectRun(p.arena.allocator(), &p.m, main, .{ .code = 37 });
+    try expectRun(p.arena.allocator(), &p.m, main, .{ .code = (37 + 300) % 256 });
     for (std.enums.values(elf64.Machine)) |machine| {
         const r = try Reader.init(try link(p.arena.allocator(), machine, &p.m, main));
         const data = (try r.section(".data")).?.addr + at;
         const relocations = (try r.section(".rela.dyn")).?;
         const names = (try r.section(".dynsym")).?;
         // The imports and the start code's own come first.
-        for (0..3) |i| {
+        for (distances, 0..) |distance, i| {
             const row = relocations.addr + 24 * (4 + i);
             try testing.expectEqual(data + 8 * i, try r.word(row));
             const info = try r.word(row + 8);
             try testing.expectEqual(@as(u64, if (machine == .x86_64) 1 else 257), info & 0xffffffff);
-            try testing.expectEqual(@as(u8, if (i == 0) 0x10 else 0x20), (try r.data(names.addr + 24 * (info >> 32) + 4))[0]);
+            try testing.expectEqual(@as(u64, @bitCast(@as(i64, distance))), try r.word(row + 16));
+            try testing.expectEqual(@as(u8, if (i % 3 == 0) 0x10 else 0x20), (try r.data(names.addr + 24 * (info >> 32) + 4))[0]);
         }
-        try testing.expectEqual(24 * 7, relocations.size);
+        try testing.expectEqual(24 * 8, relocations.size);
     }
 }
 

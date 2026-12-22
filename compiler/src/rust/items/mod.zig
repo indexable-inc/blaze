@@ -34,6 +34,8 @@ pub fn Database(comptime Names: type) type {
         idle: std.ArrayList(*Worker) = .empty,
         /// The records of instances that programs above share.
         instances: Instances = .{},
+        /// What this program shares with others that have some of its crates.
+        deps: Instances = .{},
         /// The library's faults that this program has reported. Under `lock`, as is `idle`.
         told: IdMap(Told, void) = .empty,
         lock: Lock = .{},
@@ -57,7 +59,7 @@ pub fn Database(comptime Names: type) type {
         obligations: bool = false,
 
         /// Whoever maps an image sets `scratch` and `above`.
-        pub const unsaved = .{ "base", "idle", "told", "lock", "above" };
+        pub const unsaved = .{ "base", "deps", "idle", "told", "lock", "above" };
         /// `mono/record.zig` gives them their type.
         pub const Instances = struct {
             store: ?*anyopaque = null,

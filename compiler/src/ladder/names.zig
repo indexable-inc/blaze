@@ -252,20 +252,21 @@ pub const Result = struct {
 };
 
 const Database = @import("../rust/session.zig").Database;
+const Arena = @import("../fast/arena.zig");
 const Lane = struct {
     library: ?*const Library = null,
-    scratch: std.heap.ArenaAllocator,
-    keep: std.heap.ArenaAllocator,
+    scratch: Arena,
+    keep: Arena,
     /// Holds `scripts` for the whole run.
-    outputs: std.heap.ArenaAllocator,
-    registry: std.heap.ArenaAllocator,
+    outputs: Arena,
+    registry: Arena,
     cache: ?graph.Cache = null,
     /// Keys of the library's crates, which every root shares.
     keys: []const ?[]const u64 = &.{},
     unlocked: bool = false,
     target: S,
     /// Counts what the arenas hold, in a scoring worker.
-    budget: ?*items.Budget = null,
+    budget: ?*Budget = null,
     team: Team = .{},
     /// What other lanes built too. Null when there is one crate to score.
     held: ?Shared.Held = null,
@@ -277,8 +278,8 @@ const Lane = struct {
 
     fn planned(l: *Lane, pkg: Package, r: *Result) !void {
         const cache = &l.cache.?;
-        if (l.registry.queryCapacity() > 64 << 20) {
-            _ = l.registry.reset(.free_all);
+        if (l.registry.capacity() > 64 << 20) {
+            l.registry.reset(0);
             cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
         }
         // The score of the corpus takes its newest versions, and macro programs exist for those: a
@@ -335,7 +336,7 @@ const Lane = struct {
     }
 
     fn measure(lane: *Lane, pkg: Package, result: *Result) void {
-        _ = lane.scratch.reset(.{ .retain_with_limit = 8 << 20 });
+        lane.scratch.reset(8 << 20);
         if (lane.held) |*h| h.release();
         // What the crate before it had is given back by now.
         if (lane.budget) |b| b.high.store(b.used(), .monotonic);
@@ -362,7 +363,8 @@ const Lane = struct {
     fn attempt(l: *Lane, pkg: Package, r: *Result, opts: graph.Options) !void {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
-        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| .{ .stored = s } else null, .{ .dir = pkg.root, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .main, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
+        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| .{ .stored = s } else null, .{ .dir = pkg.root, .backing = l.scratch.child_allocator, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .main, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
+        defer p.release();
         r.inputs = p.inputs;
         var lacks_libraries = Io.Writer.Allocating.init(keep);
         for (try p.without(a), 0..) |lack, i| try lacks_libraries.writer.print("{s}{s} ({s})", .{ if (i == 0) "" else ", ", lack.library, lack.crate });
@@ -539,8 +541,8 @@ const Batch = struct {
             return part.record(.corpus, &same) catch |e| part.fail(e);
         } else if (err == error.OutOfMemory) {
             // The lane is full, and the row needs some.
-            _ = lane.scratch.reset(.free_all);
-            _ = lane.keep.reset(.free_all);
+            lane.scratch.reset(0);
+            lane.keep.reset(0);
             result.* = .{ .slot = slot };
             result.whole(lane.keep.allocator(), slot.at(), .gap, "memory") catch |e| return part.fail(e);
         };
@@ -548,7 +550,7 @@ const Batch = struct {
         record(lane.keep.allocator(), part, .corpus, self.packages[i], result) catch |err| part.fail(err);
         // The journal has it all.
         result.* = .{};
-        _ = lane.keep.reset(.{ .retain_with_limit = 8 << 20 });
+        lane.keep.reset(8 << 20);
     }
 };
 
@@ -557,6 +559,7 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
 }
 
 const parts = @import("parts.zig");
+const Budget = @import("../fast/budget.zig").Budget;
 const Shared = @import("../project/shared.zig").Shared;
 const session_mod = @import("../rust/session.zig");
 const files = @import("../project/files.zig");
@@ -648,7 +651,7 @@ fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result
 
 fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, target: S, stage: Stage, failures: bool, w: *Io.Writer, part: ?*parts.Part) !u8 {
     if (roots.len == 0) return error.EmptyCorpus;
-    var budget = items.Budget.init(std.heap.smp_allocator, 6_000_000_000);
+    var budget = Budget.init(std.heap.smp_allocator, 6_000_000_000);
     const backing = budget.allocator();
     var arena = std.heap.ArenaAllocator.init(backing);
     defer arena.deinit();
@@ -781,7 +784,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     };
     const lanes = try a.alloc(Lane, lease.pool.threadCount());
     // A crate that needs more than its lane may have costs no other crate its verdict.
-    const budgets = try a.alloc(items.Budget, if (part != null) lanes.len else 0);
+    const budgets = try a.alloc(Budget, if (part != null) lanes.len else 0);
     for (budgets) |*b| b.* = .init(std.heap.smp_allocator, 4_000_000_000);
     for (lanes, 0..) |*lane, i| {
         const b = if (part != null) &budgets[i] else null;

@@ -9,13 +9,14 @@ const Origin = @import("../../body/hir.zig").Origin;
 const Fault = @import("../fault.zig").Fault;
 const Order = @import("../order.zig").Order;
 const Work = @import("../order.zig").Work;
+const States = @import("../states.zig").States;
 
 const Word = struct {
     unavailable: u64 = 0,
     moved: u64 = 0,
     assigned: u64 = 0,
 
-    fn join(self: *Word, src: Word) bool {
+    pub fn join(self: *Word, src: Word) bool {
         const old = self.*;
         self.unavailable |= src.unavailable;
         self.moved |= src.moved;
@@ -93,12 +94,14 @@ const Paths = struct {
 };
 
 const Plan = @import("../linear.zig").Plan;
+const teardown = @import("../teardown.zig");
 const Analysis = struct {
     plan: Plan,
     ts: ty.Types,
     body: *const g.Body,
     paths: Paths,
-    inputs: []Word,
+    /// By block.
+    states: *States(Word),
     state: []Word,
     /// The obligation words before a switch narrows them for one edge.
     saved: []Word,
@@ -110,35 +113,45 @@ const Analysis = struct {
     fault: ?Fault = null,
     reporting: bool = false,
     unwinding: bool = false,
+    ends: ?*teardown.Ends = null,
 
-    fn input(self: *Analysis, block: g.Block) []Word {
-        const n = self.state.len;
-        return self.inputs[@as(usize, @backingInt(block)) * n ..][0..n];
-    }
-
-    fn edge(self: *Analysis, target: g.Block) void {
-        self.flow(target, self.state.len);
-    }
-    /// A canceled path ends no obligation, so it carries none.
-    fn abandon(self: *Analysis, target: g.Block) void {
-        self.flow(target, self.state.len - self.plan.width());
-    }
-    fn flow(self: *Analysis, target: g.Block, len: usize) void {
+    fn edge(self: *Analysis, target: g.Block) !void {
         if (self.reporting) return;
         const at = self.order.at[@backingInt(target)];
-        var changed = !self.seen[at];
-        for (self.input(target)[0..len], self.state[0..len]) |*dest, src| {
-            if (dest.join(src)) changed = true;
-        }
-        if (!changed) return;
+        if (!try self.states.join(@backingInt(target)) and self.seen[at]) return;
         self.seen[at] = true;
         self.work.put(at);
     }
+    /// A canceled path ends no obligation, so it carries none.
+    fn abandon(self: *Analysis, target: g.Block) !void {
+        const words = self.state[self.state.len - self.saved.len ..];
+        @memcpy(self.saved, words);
+        @memset(words, .{});
+        try self.edge(target);
+        @memcpy(words, self.saved);
+    }
 
-    fn unwind(self: *Analysis, action: g.Unwind) void {
+    fn unwind(self: *Analysis, action: g.Unwind) !void {
         switch (action) {
-            .cleanup => |target| self.edge(target),
+            .cleanup => |target| {
+                try self.edge(target);
+                if (self.ends) |ends| self.judge(ends);
+            },
             .resume_, .unreachable_, .terminate => {},
+        }
+    }
+
+    /// What each contextual end would meet if the unwind started here.
+    fn judge(self: *Analysis, ends: *teardown.Ends) void {
+        const fault = self.fault;
+        defer self.fault = fault;
+        for (ends.drops, ends.key) |d, *state| {
+            const drop = self.body.blocks[@backingInt(d)].terminator.drop;
+            state.* = .free;
+            if (!self.plan.owed(self.state, .{ .move = drop.place })) continue;
+            self.fault = null;
+            if (drop.with.? == .call) self.read(drop.with.?.call.context);
+            state.* = if (self.fault == null and !self.divided(drop.place)) .owed else .lost;
         }
     }
 
@@ -353,7 +366,7 @@ const Analysis = struct {
     }
 
     fn transfer(self: *Analysis, id: g.Block) !void {
-        @memcpy(self.state, self.input(id));
+        self.states.load(@backingInt(id));
         if (self.paths.nodes.len != 0) {
             var touched = self.paths.touched.iterator(.{});
             while (touched.next()) |i| self.paths.nodes[i] = .{ .parent = self.paths.nodes[i].parent };
@@ -375,7 +388,7 @@ const Analysis = struct {
         }
         self.origin = block.origin;
         switch (block.terminator) {
-            .goto => |target| self.edge(target),
+            .goto => |target| try self.edge(target),
             .return_ => {
                 self.readLocal(.ret);
                 self.owe(self.plan.exit(self.state));
@@ -385,31 +398,31 @@ const Analysis = struct {
                 try self.operand(v.value);
                 const targets = self.body.targets[v.targets.start..][0..v.targets.len];
                 const subject = self.plan.subject(block) orelse {
-                    for (targets) |t| self.edge(t.block);
-                    if (v.otherwise) |target| self.edge(target);
+                    for (targets) |t| try self.edge(t.block);
+                    if (v.otherwise) |target| try self.edge(target);
                     return;
                 };
                 const words = self.state[self.state.len - self.saved.len ..];
                 @memcpy(self.saved, words);
                 for (targets) |t| {
                     self.plan.is(self.state, subject, t.value);
-                    self.edge(t.block);
+                    try self.edge(t.block);
                     @memcpy(words, self.saved);
                 }
                 if (v.otherwise) |target| {
                     for (targets) |t| self.plan.not(self.state, subject, t.value);
-                    self.edge(target);
+                    try self.edge(target);
                 }
             },
             .call => |v| {
                 self.owe(self.plan.give(self.state, v.callee, v.args));
                 try self.operand(v.callee);
                 try self.operands(v.args);
-                self.unwind(v.unwind);
+                try self.unwind(v.unwind);
                 if (v.target) |target| {
                     self.write(v.dest);
                     self.owe(self.plan.returned(self.state, v.callee, v.dest));
-                    self.edge(target);
+                    try self.edge(target);
                 }
             },
             .tail_call => |v| {
@@ -431,12 +444,13 @@ const Analysis = struct {
                 } else {} else self.owe(owed);
                 // What a place behind a reference or an index loses, the assignment after it puts back.
                 if (self.part(v.place) != null) try self.consume(v.place);
-                self.unwind(v.unwind);
-                self.edge(v.target);
+                // An end of what is owed nowhere runs nothing, so nothing unwinds.
+                if (v.with == null or owed != null) try self.unwind(v.unwind);
+                try self.edge(v.target);
             },
             .assert => |v| {
                 try self.operand(v.cond);
-                self.edge(v.target);
+                try self.edge(v.target);
                 switch (v.message) {
                     .bounds => |m| {
                         try self.operand(m.len);
@@ -449,28 +463,32 @@ const Analysis = struct {
                     .invalid_enum => |op| try self.operand(op),
                     .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed => {},
                 }
-                self.unwind(v.unwind);
+                try self.unwind(v.unwind);
             },
             .false_edge => |v| {
-                self.edge(v.real);
-                self.edge(v.imaginary);
+                try self.edge(v.real);
+                try self.edge(v.imaginary);
             },
             .false_unwind => |v| {
-                self.edge(v.real);
-                self.unwind(v.unwind);
+                try self.edge(v.real);
+                try self.unwind(v.unwind);
             },
             .yield => |v| {
                 try self.operand(v.value);
                 self.owe(self.plan.suspended(self.state));
-                if (v.on_drop) |target| self.abandon(target);
+                if (v.on_drop) |target| try self.abandon(target);
                 self.write(v.resume_arg);
-                self.edge(v.resume_at);
+                try self.edge(v.resume_at);
             },
         }
     }
 };
 
 pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !?Fault {
+    return examine(a, ts, b, plan, null);
+}
+/// With `ends`, the body gets a cleanup path for each state that its contextual ends can meet.
+pub fn examine(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan, ends: ?*teardown.Ends) !?Fault {
     const n = b.blocks.len;
     var paths: Paths = .{};
     defer paths.ids.deinit(a);
@@ -489,9 +507,8 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
         }
     }
     const width = (std.math.divCeil(usize, b.locals.len + paths.ids.count(), 64) catch return error.OutOfMemory) + plan.width();
-    const inputs = try a.alloc(Word, std.math.mul(usize, n, width) catch return error.OutOfMemory);
-    defer a.free(inputs);
-    @memset(inputs, .{});
+    var states: States(Word) = try .init(a, n, width);
+    defer states.deinit();
     const order: Order = try .init(a, b);
     defer order.deinit(a);
     const seen = try a.alloc(bool, order.blocks.len);
@@ -499,8 +516,7 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
     @memset(seen, false);
     const work: Work = try .init(a, order.blocks.len, .forward);
     defer work.deinit(a);
-    const state = try a.alloc(Word, width);
-    defer a.free(state);
+    const state = states.words();
     const saved = try a.alloc(Word, plan.width());
     defer a.free(saved);
     @memset(state, .{ .unavailable = ~@as(u64, 0) });
@@ -509,7 +525,7 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
         .ts = ts,
         .body = b,
         .paths = paths,
-        .inputs = inputs,
+        .states = &states,
         .state = state,
         .saved = saved,
         .order = order,
@@ -523,8 +539,22 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
         analysis.write(.of(l));
         if (!plan.consumes) plan.arrive(state, l);
     }
-    analysis.edge(.entry);
+    try analysis.edge(.entry);
     while (analysis.work.pop()) |at| try analysis.transfer(order.blocks[at]);
+    if (ends) |all| {
+        analysis.reporting = true;
+        analysis.ends = all;
+        for (order.at, 0..) |at, i| {
+            const id: g.Block = @fromBackingInt(@as(u32, @intCast(i)));
+            const block = &b.blocks[i];
+            if (at == @import("../order.zig").none or !seen[at] or block.cleanup) continue;
+            const head = teardown.unwindOf(block.terminator) orelse continue;
+            @memset(all.key, .free);
+            try analysis.transfer(id);
+            try all.enter(id, head);
+        }
+        return null;
+    }
     // An additional predecessor can change E0381 to E0382. Only revisit
     // rejected bodies, in stable block order, after all loops converge.
     if (analysis.fault == null) return null;

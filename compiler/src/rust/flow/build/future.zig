@@ -44,9 +44,9 @@ fn configure(a: A, ts: ty.Types, q: anytype, facts: *Facts, kind: query.Coroutin
     }
 }
 
-/// The body of a coroutine, over the tuple of what it captured. `value` is what it runs. The
-/// coroutine of an `async fn` captured the parameters, and its body binds them.
-pub fn body(a: A, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, record: *const typed.Closure, at: T, output: T, value: hir.Expr, overflow: bool, facts: *Facts) !g.Body {
+/// The body of a coroutine, over the tuple of what it captured. `value` is what it runs. That of a
+/// call captured `binds` arguments first, and its body binds them: as `params` for a closure.
+pub fn body(a: A, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, record: *const typed.Closure, at: T, output: T, value: hir.Expr, binds: usize, params: []const hir.Param, overflow: bool, facts: *Facts) !g.Body {
     try facts.linear.deferred(record.captures);
     try configure(a, ts, q, facts, record.coroutine orelse return error.GapCoroutineKind, at);
     var view = h.*;
@@ -54,9 +54,10 @@ pub fn body(a: A, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.
     view.params = &.{};
     view.value = value;
     var env = try closures.Environment.init(a, ts, record, try state(a, ts, record.captures));
-    env.binds = record.def == h.owner;
+    env.binds = binds;
+    env.params = params;
     var out = try @import("mod.zig").inner(a, ts, &view, t, output, overflow, facts.*, &env);
-    if (!env.binds) out.frozen = try closures.frozen(a, record, facts);
+    if (record.def != h.owner) out.frozen = try closures.frozen(a, record, facts);
     return out;
 }
 
@@ -87,6 +88,74 @@ pub fn constructor(a: A, ts: ty.Types, h: *const hir.Body, record: *const typed.
         .promoted = &.{},
         .asms = &.{},
         .annotations = &.{},
+    };
+}
+
+/// What an async closure itself does: it moves the arguments into the future, and then lends or gives
+/// what `taken` says. Nothing else is in this body, so check/constrain.zig relates the lifetimes at each call.
+pub fn call(a: A, ts: ty.Types, h: *const hir.Body, record: *const typed.Closure, at: T, o: hir.Origin, facts: *const Facts) !g.Body {
+    const task = &record.task[0];
+    const output = ts.items(ts.get(record.signature.sig).sig.tys);
+    const made = try @import("../../types/fold.zig").erase(ts, output[output.len - 1].term());
+    const env = try closures.Environment.init(a, ts, record, at);
+    const params = task.captures.len - record.taken.len;
+    const lends = record.kind != .fn_once;
+    const locals = try a.alloc(g.LocalInfo, 2 + params + if (lends) record.taken.len else 0);
+    const operands = try a.alloc(g.Operand, task.captures.len);
+    var projections: std.ArrayList(g.Projection) = .empty;
+    const statements = try a.alloc(g.Statement, 1 + locals.len - 2 - params);
+    locals[0] = .{ .ty = made, .mutable = true, .origin = o };
+    locals[1] = .{ .ty = env.ty, .mutable = false, .origin = o };
+    for (task.captures[0..params], operands[0..params], locals[2..][0..params], 2..) |cap, *op, *local, i| {
+        const from = h.locals[@backingInt(cap.local)];
+        local.* = .{ .ty = cap.ty, .mutable = false, .name = from.name, .origin = from.origin };
+        op.* = .{ .move = .of(@fromBackingInt(@as(u32, @intCast(i)))) };
+    }
+    for (task.captures[params..], record.taken, operands[params..], 0..) |cap, from, *op, i| {
+        const start: u32 = @intCast(projections.items.len);
+        if (lends) try projections.append(a, .deref);
+        try projections.append(a, .{ .field = .{ .index = from.capture, .ty = record.captures[from.capture].ty } });
+        const whole = projections.items.len;
+        // The steps inside the captured place are the last of the way to it.
+        const path = task.captures[params + i].path;
+        for (from.path, 0..) |step, k| try projections.append(a, switch (step) {
+            .deref => .deref,
+            .field => |index| .{ .field = .{ .index = index, .ty = path[path.len - (from.path.len - k)].field.ty } },
+        });
+        const place: g.Place = .{ .local = @fromBackingInt(1), .path = .{ .start = start, .len = @intCast(projections.items.len - start) } };
+        if (!lends) {
+            std.debug.assert(projections.items.len == whole);
+            op.* = if (facts.behavior.get(cap.ty) == .copy) .{ .copy = place } else .{ .move = place };
+            continue;
+        }
+        const temp: g.Local = @fromBackingInt(@as(u32, @intCast(2 + params + i)));
+        locals[@backingInt(temp)] = .{ .ty = cap.ty, .mutable = false, .origin = o };
+        statements[i] = .{ .assign = .{ .place = .of(temp), .value = .{ .ref = .{ .region = @fromBackingInt(@as(u32, @intCast(i + 1))), .place = place, .kind = switch (cap.mode.by_ref) {
+            .shared => .shared,
+            .mutable => .mutable,
+            .unique_immutable => .unique_capture,
+        } } } } };
+        op.* = .{ .move = .of(temp) };
+    }
+    const c = ts.get(made).coroutine;
+    statements[statements.len - 1] = .{ .assign = .{ .place = .of(.ret), .value = .{ .aggregate = .{ .kind = .{ .coroutine = .{ .def = c.def, .args = c.args } }, .fields = .{ .len = @intCast(operands.len) } } } } };
+    const origins = try a.alloc(hir.Origin, statements.len);
+    @memset(origins, o);
+    return .{
+        .phase = .built,
+        .owner = record.def,
+        .args = @intCast(params + 1),
+        .locals = locals,
+        .blocks = try a.dupe(g.BlockInfo, &.{.{ .origin = o, .statements = .{ .len = @intCast(statements.len) }, .terminator = .return_ }}),
+        .statements = statements,
+        .statement_origins = origins,
+        .operands = operands,
+        .projections = projections.items,
+        .targets = &.{},
+        .promoted = &.{},
+        .asms = &.{},
+        .annotations = &.{},
+        .frozen = try closures.frozen(a, record, facts),
     };
 }
 
