@@ -43,6 +43,7 @@ pub fn run(c: *Crate, p: Place, items: tree.List) !void {
         }
         if (!progress) break;
     }
+    try @import("builtin.zig").attributes(c, &w);
     for (w.pending.items) |opt| if (opt) |call| {
         const x = c.ast(call.place.buffer).as(.item_macro_call, call.place.node);
         try c.record(.{ .buffer = call.place.buffer, .node = x.path }, .{ .res = .err });
@@ -240,6 +241,9 @@ const Walk = struct {
             for (t.list(u.children)) |n| try w.useTree(scope, .{ .buffer = p.buffer, .node = n }, vis, path, absolute, depth + 1);
         } else try c.table.add(.{ .scope = scope, .path = path, .global = absolute, .glob = u.kind == .glob, .alias = if (u.rename.unwrap()) |tok| c.symbol(p, tok) else null, .vis = vis, .place = p, .token = t.token(p.node) });
     }
+    pub fn derived(w: *Walk, scope: Def, at: Place, tokens: @import("../syntax/tokens.zig").Tokens) !void {
+        try w.output(.{ .parent = scope, .scope = scope, .dir = Dir.root(w.c.options.file) }, at, tokens);
+    }
     fn output(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
         const c = w.c;
         const v = tt.index(c.a, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
@@ -268,6 +272,7 @@ const Walk = struct {
 fn checked(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !?@import("../syntax/tokens.zig").Tokens {
     return invoke(c, d, p, args, scope) catch |err| {
         if (err == error.OutOfMemory) return err;
+        if (err == error.BuiltinReported) return null;
         try c.fault(p, switch (err) {
             error.Ambiguous => .ambiguous,
             error.NoRuleMatched => .no_rule_matched,
