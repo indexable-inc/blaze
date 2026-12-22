@@ -18,6 +18,7 @@ const specialize = @import("specialize.zig");
 pub const constItem = builtin.constItem;
 const integer = @import("integer.zig");
 const recursion = @import("../../recursion.zig");
+const nesting = @import("../../nesting.zig");
 const recording = @import("../reads.zig");
 const Reads = recording.Reads;
 const Ref = recording.Ref;
@@ -317,6 +318,8 @@ pub fn Solver(comptime Q: type) type {
         env: Term,
         /// The innermost open goal.
         stack: ?*const Frame = null,
+        /// Open goals that count as one with the goal above them.
+        rewritten: usize = 0,
         /// How many goals may be open.
         limit: usize = recursion.goals(recursion.default),
         depth: usize = 0,
@@ -415,6 +418,19 @@ pub fn Solver(comptime Q: type) type {
             }
             return ok;
         }
+        /// Proves the open goal in another form. The limit counts the two as one.
+        fn rewrite(s: *Self, form: Term) anyerror!Result {
+            s.rewritten += 1;
+            defer s.rewritten -= 1;
+            return s.prove(form);
+        }
+        /// Normalizes what the open goal names. rustc does it at the goal's own depth, and goes deeper only for
+        /// an alias in the value that it finds.
+        fn normalizeNamed(s: *Self, t: *Term) anyerror!Result {
+            s.rewritten += 1;
+            defer s.rewritten -= 1;
+            return s.normalize(t);
+        }
         pub fn prove(s: *Self, input: Term) anyerror!Result {
             const result = try s.search(input);
             if (s.depth != 0 or s.table.loops.items.items.len == 0) return result;
@@ -468,8 +484,8 @@ pub fn Solver(comptime Q: type) type {
                     };
                 }
             };
-            if (comptime @hasField(@TypeOf(s.q.*), "deepest")) s.q.deepest = @max(s.q.deepest, s.depth);
-            if (s.depth >= s.limit or s.remaining == 0) return overflow(g);
+            if (comptime @hasField(@TypeOf(s.q.*), "deepest")) s.q.deepest = @max(s.q.deepest, s.depth - s.rewritten);
+            if (s.depth - s.rewritten >= s.limit or s.depth >= nesting.limit or s.remaining == 0) return overflow(g);
             s.remaining -= 1;
             const left = s.remaining;
             const key = if (s.ts.flags(g).has_infer) blk: {
@@ -875,7 +891,7 @@ pub fn Solver(comptime Q: type) type {
                         inline .is_trait, .is_projection => |*p| p.args = try witness.wrap(ts, args, t, ts.get(via).via.witness),
                         else => unreachable,
                     }
-                    const r = try s.prove(try ts.make(kind));
+                    const r = try s.rewrite(try ts.make(kind));
                     if (r.status == .no) trace.found.shrinkRetainingCapacity(mark);
                     return r;
                 }
@@ -884,9 +900,9 @@ pub fn Solver(comptime Q: type) type {
             // `type C: Add<Output = Self::U>; type U = <Self::C as Add>::Output` they lead back to U.
             if (kind == .is_projection and ts.tag(t) == .alias and !ts.flags(t).has_infer) {
                 var value = t;
-                if ((try s.normalize(&value)).status == .yes and value != t) {
+                if ((try s.normalizeNamed(&value)).status == .yes and value != t) {
                     kind.is_projection.args = try witness.replace(ts, args, t, value);
-                    return s.prove(try ts.make(kind));
+                    return s.rewrite(try ts.make(kind));
                 }
             }
             if (in_scope) if (try bounds.search(s, g, t)) |r| return r;
@@ -898,7 +914,7 @@ pub fn Solver(comptime Q: type) type {
             };
             if (ts.flags(args).has_alias) {
                 var normalized = args;
-                const answer = try s.normalize(&normalized);
+                const answer = try s.normalizeNamed(&normalized);
                 if (answer.status == .ambiguous and kind == .is_trait and kind.is_trait.polarity == .positive and try s.refutes(kind.is_trait)) return no(g);
                 if (answer.status != .yes) return answer;
                 // What is left unchanged are aliases that nothing here defines.
@@ -907,7 +923,7 @@ pub fn Solver(comptime Q: type) type {
                         inline .is_trait, .is_projection => |*p| p.args = normalized,
                         else => unreachable,
                     }
-                    const answer2 = try s.prove(try ts.make(kind));
+                    const answer2 = try s.rewrite(try ts.make(kind));
                     s.uniform = true;
                     return answer2;
                 }
@@ -946,7 +962,7 @@ pub fn Solver(comptime Q: type) type {
                         inline .is_trait, .is_projection => |*p| p.args = bare,
                         else => unreachable,
                     }
-                    return s.prove(try ts.make(kind));
+                    return s.rewrite(try ts.make(kind));
                 },
                 .witness, .receiver => {},
             };

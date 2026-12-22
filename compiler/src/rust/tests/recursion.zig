@@ -34,14 +34,19 @@ test "rust.recursion a proof goes as deep as rustc's" {
     const one = "struct W<T>(T); trait N { fn n() -> i32 { 7 } } impl N for i32 {} impl<T: N> N for W<T> {} fn f() -> i32 { <";
     // Two impls a level.
     const two = "struct W<T>(T); trait N { fn n() -> i32 { 7 } } trait M {} impl N for i32 {} impl<T: N> M for T {} impl<T: M> N for W<T> {} fn f() -> i32 { <";
+    // A bound names an alias, whose value is no goal of its own.
+    const alias = "struct W<T>(T); trait P {} impl P for i32 {} trait Q { type R; } trait N { fn n() -> i32 { 7 } } impl Q for i32 { type R = i32; } impl<T: Q> Q for W<T> where <T as Q>::R: P { type R = i32; } impl<T: Q> N for T {} fn f() -> i32 { <";
     inline for (.{
         .{ "", one, 256 },
         .{ "#![recursion_limit = \"50\"]", one, 100 },
         .{ "#![recursion_limit = \"300\"]", one, 600 },
         .{ "#![recursion_limit = \"50\"]", two, 50 },
+        .{ "#![recursion_limit = \"50\"]", alias, 99 },
     }) |row| {
         const limit, const text, const deepest = row;
         try run(limit, try std.mem.concat(a, u8, &.{ text, try nested(a, deepest), " as N>::n() }" }));
         try refused(limit, try std.mem.concat(a, u8, &.{ text, try nested(a, deepest + 1), " as N>::n() }" }));
     }
+    // The size of a last field is no goal.
+    try run("#![recursion_limit = \"20\"]", try std.mem.concat(a, u8, &.{ "struct W<T>(T); fn g<T>() -> i32 { 7 } fn f() -> i32 { g::<", try nested(a, 80), ">() }" }));
 }
