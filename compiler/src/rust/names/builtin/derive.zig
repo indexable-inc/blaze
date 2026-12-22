@@ -188,9 +188,6 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
     var state = Def.none;
     var ordering = Def.none;
     var option = Def.none;
-    var disc = Def.none;
-    const multi = t.tag(p.node) == .item_enum and t.as(.item_enum, p.node).variants.len > 1;
-    if (multi and (key == .Hash or key == .Ord or key == .PartialOrd)) disc = try discriminant(c, h);
     switch (key) {
         .Copy, .ConstParamTy => {},
         .Clone, .PartialEq, .Default => {
@@ -228,7 +225,6 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
             state = try stateBound(h, method);
             const fun = c.text(c.row(method).name);
             try out.print(a, "fn {s}<__H:__State>(&self,__state:&mut __H){{", .{fun});
-            if (multi) try out.print(a, "__Trait::{s}(&__Disc(self),__state);", .{fun});
             try construct.write(c, p, &out, .hash, is_packed, fun);
             try out.append(a, '}');
         },
@@ -262,7 +258,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
         o.* = origin;
         o.joint = v.origin(@intCast(i)).joint;
         if (s == .empty or v.tokens.tags[i] == .raw_ident) continue;
-        const def = if (s == ts) (if (v.tokens.tags[i + 1] == .colon_colon) method else trait) else if (s == es) equality else if (s == ps) copy else if (s == ms) marker else if (s == hs) state else if (s == os) ordering else if (s == qs) option else if (s == ds) disc else if (s == fs) helpers.receiver else if (s == rs) helpers.result else continue;
+        const def = if (s == ts) (if (v.tokens.tags[i + 1] == .colon_colon) method else trait) else if (s == es) equality else if (s == ps) copy else if (s == ms) marker else if (s == hs) state else if (s == os) ordering else if (s == qs) option else if (s == ds) try discriminant(c, h) else if (s == fs) helpers.receiver else if (s == rs) helpers.result else continue;
         if (def == Def.none) return error.DeriveBindingCollision;
         try c.direct.put(a, .{ .buffer = target, .token = @intCast(i) }, def);
     }

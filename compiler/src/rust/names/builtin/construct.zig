@@ -1,5 +1,4 @@
-//! Structural derive bodies. Matching both variants tests the discriminants
-//! even with explicit repr values and leaves uninhabited variants unreachable.
+//! Structural derive bodies. Only variants carrying data require field comparisons.
 const std = @import("std");
 const Crate = @import("../crate.zig").Crate;
 const Place = @import("../defs.zig").Place;
@@ -263,6 +262,31 @@ const Writer = struct {
     fn enumeration(w: Writer, variants: []const tree.Index) !void {
         if (w.kind == .default) return w.defaultVariant(variants);
         const compare = w.kind == .equal or w.kind == .order;
+        if (compare or w.kind == .hash or w.kind == .check) {
+            var active: usize = 0;
+            var payload = false;
+            for (variants) |n| {
+                if (!w.c.active(w.place(n))) continue;
+                active += 1;
+                const data = try w.shape(w.t.as(.variant, n).data);
+                for (data.fields) |field| if (w.c.active(w.place(field))) {
+                    payload = true;
+                    break;
+                };
+            }
+            if (active > 1 and w.kind == .hash) try w.out.print(w.c.a, "__Trait::{s}(&__Disc(self),__state);", .{w.method});
+            // Matching pairs of fieldless variants forces exhaustiveness
+            // checking to enumerate their Cartesian product.
+            if (active != 0 and !payload) switch (w.kind) {
+                .equal => return w.put(if (active == 1) "true" else "__Disc(self)==__Disc(other)"),
+                .order => {
+                    if (active == 1) return w.out.print(w.c.a, "__Trait::{s}(&(),&())", .{w.method});
+                    return w.out.print(w.c.a, "__Trait::{s}(&__Disc(self),&__Disc(other))", .{w.method});
+                },
+                .hash, .check => return,
+                .clone, .debug, .default => unreachable,
+            };
+        }
         var count: usize = 0;
         for (variants) |n| {
             if (!w.c.active(w.place(n))) continue;
@@ -294,6 +318,8 @@ test "rust.builtin packed copies and enum dispatch match expansion oracle" {
             return
             \\#[repr(packed)] pub struct S<T>(T,u8);
             \\pub struct Config { a:u8, b:u32=5 }
+            \\#[repr(i16)] pub enum Code { A=12,B=-1,C,#[cfg(any())] Disabled(u32) }
+            \\pub enum One { Only, #[cfg(any())] Hidden }
             \\#[repr(i16)] pub enum E { A=5,B(u32)=1 }
             ;
         }
@@ -321,6 +347,11 @@ test "rust.builtin packed copies and enum dispatch match expansion oracle" {
         .{ "S", .hash, true, "{__Trait::call(&({self.0}),__state);__Trait::call(&({self.1}),__state);}" },
         .{ "S", .debug, true, "__fmt.positional(\"S\",&[&&({self.0}),&&({self.1}),])" },
         .{ "Config", .debug, false, "__fmt.named(\"Config\",&[\"a\",\"b\",],&[&&self.a,&&self.b,])" },
+        .{ "Code", .equal, false, "__Disc(self)==__Disc(other)" },
+        .{ "Code", .order, false, "__Trait::call(&__Disc(self),&__Disc(other))" },
+        .{ "Code", .hash, false, "__Trait::call(&__Disc(self),__state);" },
+        .{ "One", .hash, false, "" },
+        .{ "One", .equal, false, "true" },
         .{ "E", .equal, false, "match (self,other) {(Self::A,Self::A)=>true,(Self::B(__a_0,),Self::B(__b_0,))=>__a_0 == __b_0,_ => false,}" },
         .{ "E", .clone, false, "match self {Self::A=>Self::A,Self::B(__a_0,)=>Self::B(__Trait::call(__a_0),),}" },
     }) |case| {
