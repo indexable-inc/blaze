@@ -5,6 +5,7 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 const path = std.fs.path;
+const Session = @import("../rust/session.zig").Session;
 const graph = @import("../rust/package/mod.zig");
 const names = @import("../rust/names/crate.zig");
 const cfg = @import("../rust/names/cfg.zig");
@@ -14,6 +15,7 @@ const Edition = @import("../rust/ids.zig").Edition;
 pub const Package = struct {
     root: S,
     corpus: ?S = null,
+    workspace: ?S = null,
 
     fn less(_: void, x: Package, y: Package) bool {
         return std.mem.lessThan(u8, x.root, y.root);
@@ -90,18 +92,21 @@ pub fn collect(a: A, io: Io, roots: []const S) ![]const Package {
             const bytes = try Io.Dir.cwd().readFileAlloc(io, cargo, a, .limited(16 << 20));
             const m = try manifest.parse(a, bytes);
             if (!m.has_workspace or m.package.name.len != 0) {
-                try packages.append(a, .{ .root = base });
+                const parent = path.dirname(base) orelse base;
+                const workspace = if (try @import("names.zig").isVendored(a, io, parent)) parent else null;
+                try packages.append(a, .{ .root = base, .workspace = workspace });
                 continue;
             }
         }
         const first = packages.items.len;
+        const vendored = try @import("names.zig").isVendored(a, io, base);
         var dir = try Io.Dir.cwd().openDir(io, base, .{ .iterate = true });
         defer dir.close(io);
         var it = dir.iterate();
         while (try it.next(io)) |entry| {
             if (entry.kind != .directory) continue;
             const child = try path.join(a, &.{ base, entry.name });
-            if (try regular(io, try path.join(a, &.{ child, "Cargo.toml" }))) try packages.append(a, .{ .root = child });
+            if (try regular(io, try path.join(a, &.{ child, "Cargo.toml" }))) try packages.append(a, .{ .root = child, .workspace = if (vendored) base else null });
         }
         std.mem.sortUnstable(Package, packages.items[first..], {}, Package.less);
     }
@@ -112,7 +117,12 @@ pub fn collect(a: A, io: Io, roots: []const S) ![]const Package {
 pub fn load(a: A, io: Io, pkg: Package, symbols: *names.Symbols, unlocked: bool) !Input {
     const previous = active;
     defer active = previous;
-    if (pkg.corpus) |base| return planned(a, io, pkg.root, base, symbols, unlocked);
+    var session: Session = .{ .a = a, .symbols = symbols, .libraries = &.{} };
+    if (pkg.workspace) |base| {
+        active = .{ .io = io, .root = base };
+        return fromUnits(&session, try Session.vendored(a, io, base, pkg.root, Reader.read), pkg.root, null);
+    }
+    if (pkg.corpus) |base| return planned(a, io, pkg.root, base, &session, unlocked);
     active = .{ .io = io, .root = pkg.root };
     const bytes = try Reader.read(a, try path.join(a, &.{ pkg.root, "Cargo.toml" }));
     const m = try manifest.parse(a, bytes);
@@ -123,8 +133,7 @@ pub fn load(a: A, io: Io, pkg: Package, symbols: *names.Symbols, unlocked: bool)
     if (ed.len != 0 and !std.mem.eql(u8, edition.name(), ed)) return error.UnknownEdition;
     const name = try a.dupe(u8, m.lib_name orelse m.package.name);
     std.mem.replaceScalar(u8, name, '-', '_');
-    const c = try a.create(names.Crate);
-    c.* = try names.build(a, .{
+    const c = try session.add(.{
         .id = @fromBackingInt(@as(u32, 0)),
         .name = name,
         .symbols = symbols,
@@ -134,72 +143,41 @@ pub fn load(a: A, io: Io, pkg: Package, symbols: *names.Symbols, unlocked: bool)
         .cfg = cfg.appleSilicon,
     });
     const scripted = if (m.package.build) |b| b.len != 0 else try regular(io, try path.join(a, &.{ pkg.root, "build.rs" }));
-    const crates = try a.alloc(*const names.Crate, 1);
-    crates[0] = c;
-    return .{ .crates = crates, .root = c, .incomplete = if (scripted) "BuildOutputs" else if (m.dependencies.items.len != 0) "DependencyGraph" else if (m.default_features.items.len != 0) "DefaultFeatures" else null };
+    return .{ .crates = session.crates.items, .root = c, .incomplete = if (scripted) "BuildOutputs" else if (m.dependencies.items.len != 0) "DependencyGraph" else if (m.default_features.items.len != 0) "DefaultFeatures" else null };
 }
 
-fn planned(a: A, io: Io, dir: S, base: S, symbols: *names.Symbols, unlocked: bool) !Input {
+fn planned(a: A, io: Io, dir: S, base: S, session: *Session, unlocked: bool) !Input {
     const boundary: Reader = .{ .io = io, .root = base };
     const src = try boundary.canonical(a, try path.join(a, &.{ base, "src" }));
     const confined: Reader = .{ .io = io, .root = src };
     const root = try confined.canonical(a, dir);
     var cache: graph.Cache = .{ .a = a, .io = io, .src_dir = src, .index_dir = try boundary.canonical(a, try path.join(a, &.{ base, "index" })) };
     const units = try graph.plan(a, &cache, root, .{ .use_lock = !unlocked });
+    return fromUnits(session, units, root, confined);
+}
+
+fn fromUnits(session: *Session, units: []const graph.Unit, root: S, confined: ?Reader) !Input {
+    const a = session.a;
     const last = for (units, 0..) |unit, i| {
-        if (std.mem.eql(u8, unit.package.dir, root) and (unit.target.kind == .lib or unit.target.kind == .proc_macro)) break i;
+        if (std.mem.eql(u8, unit.package.dir, root) and (unit.target.kind == .lib or unit.target.kind == .proc_macro) and !unit.harness) break i;
     } else return error.MissingLibraryTarget;
-    const need = try a.alloc(bool, last + 1);
-    @memset(need, false);
-    need[last] = true;
-    var end = need.len;
-    while (end != 0) {
-        end -= 1;
-        if (!need[end]) continue;
-        for (units[end].dependencies) |dep| {
-            if (dep.unit >= end) return error.InvalidBuildOrder;
-            need[dep.unit] = true;
-        }
-    }
-    const by_unit = try a.alloc(?*const names.Crate, need.len);
-    @memset(by_unit, null);
-    var crates: std.ArrayList(*const names.Crate) = .empty;
+    var plan = try Session.Plan.init(a, units, last);
     var incomplete: ?S = null;
-    for (units[0..need.len], need, 0..) |unit, required, i| {
-        if (!required) continue;
-        if (unit.target.kind == .proc_macro and i != last) {
-            incomplete = "ProcMacroDependency";
-            continue;
-        }
+    while (plan.cursor <= last) {
+        while (!plan.needed[plan.cursor]) plan.cursor += 1;
+        const unit = units[plan.cursor];
+        if (confined) |r| active = .{ .io = r.io, .root = try r.canonical(a, unit.package.dir) };
+        if (unit.target.kind == .proc_macro and plan.cursor != last) incomplete = "ProcMacroDependency";
         if (unit.build_script != null) incomplete = "BuildOutputs";
-        if (crates.items.len >= 2048) return error.TooManyCrates;
-        var deps: std.ArrayList(names.Dependency) = .empty;
-        for (unit.dependencies) |dep| {
-            const other = by_unit[dep.unit] orelse continue; // Already recorded the unavailable proc macro.
-            try deps.append(a, .{ .name = dep.extern_name, .crate = other });
+        if (session.crates.items.len >= 2048) return error.TooManyCrates;
+        const c = try plan.next(session, Reader.read) orelse return error.InvalidBuildOrder;
+        if (confined == null) {
+            if (c.table.prelude) |prelude| if (prelude.owner() == c.options.id) {
+                session.libraries = try std.mem.concat(a, *const names.Crate, &.{ session.libraries, &.{c} });
+            };
         }
-        active = .{ .io = io, .root = try confined.canonical(a, unit.package.dir) };
-        var set = cfg.appleSilicon;
-        set.features = unit.features;
-        const env = try a.alloc(@import("../rust/names/builtin.zig").Env, unit.env.len);
-        for (env, unit.env) |*out, v| out.* = .{ .key = v.name, .value = v.value };
-        const c = try a.create(names.Crate);
-        c.* = try names.build(a, .{
-            .id = @fromBackingInt(@as(u32, @intCast(crates.items.len))),
-            .symbols = symbols,
-            .name = unit.crate_name,
-            .file = unit.root,
-            .read = Reader.read,
-            .edition = unit.edition,
-            .cfg = set,
-            .deps = deps.items,
-            .env = env,
-        });
-        if (i != last and (c.faults().len != 0 or c.resolved != c.total)) incomplete = "IncompleteDependency";
-        try crates.append(a, c);
-        by_unit[i] = c;
     }
-    return .{ .root = by_unit[last] orelse return error.MissingLibraryTarget, .crates = crates.items, .incomplete = incomplete };
+    return .{ .root = plan.built[last] orelse return error.InvalidBuildOrder, .crates = session.crates.items, .incomplete = incomplete };
 }
 
 test "rust.body graph inputs preserve download order and confine source reads" {
