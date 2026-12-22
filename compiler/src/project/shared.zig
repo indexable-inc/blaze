@@ -1,0 +1,259 @@
+//! Crates that the plans of many programs use, each built once. A crate keeps its number while it is here, so a
+//! session on top has unused numbers, which hold an empty crate. What a crate is built from is its identity: sources
+//! are published ones, which never change under one path.
+const std = @import("std");
+const session = @import("../rust/session.zig");
+const names = @import("../rust/names/crate.zig");
+const Reader = @import("files.zig").Reader;
+const now = @import("../accel/platform.zig").now;
+const Meter = @import("../fast/meter.zig").Meter;
+const Crate = names.Crate;
+const Io = std.Io;
+const A = std.mem.Allocator;
+
+pub const Shared = struct {
+    io: Io,
+    /// Every thread allocates here.
+    a: A,
+    /// Bytes above which crates that no session uses are freed, the longest unused first.
+    room: usize,
+    used: std.atomic.Value(usize) = .init(0),
+    lock: Io.Mutex = .init,
+    done: Io.Condition = .init,
+    entries: std.AutoHashMapUnmanaged(session.Key, *Entry) = .empty,
+    /// By crate number.
+    slots: std.ArrayList(?*Entry) = .empty,
+    /// The numbers below belong to the library.
+    first: usize,
+    none: *const Crate,
+    clock: u64 = 0,
+    built: usize = 0,
+
+    const Entry = struct {
+        key: session.Key,
+        id: usize,
+        crate: ?*const Crate = null,
+        arena: std.heap.ArenaAllocator,
+        deps: []const *Entry,
+        /// Sessions, and crates here that depend on it.
+        users: usize,
+        last: u64 = 0,
+        bytes: usize = 0,
+        ns: u64 = 0,
+        instructions: u64 = 0,
+    };
+
+    /// `a` lives as long as the result.
+    pub fn init(a: A, io: Io, library: *const session.Session, room: usize) !Shared {
+        const none = try a.create(Crate);
+        none.* = try .empty(a, library.symbols);
+        return .{ .io = io, .a = std.heap.smp_allocator, .room = room, .first = library.crates.items.len, .none = none };
+    }
+
+    pub fn deinit(s: *Shared) void {
+        for (s.slots.items) |slot| if (slot) |e| s.free(e);
+        s.slots.deinit(s.a);
+        s.entries.deinit(s.a);
+    }
+
+    fn free(s: *Shared, e: *Entry) void {
+        _ = s.used.fetchSub(e.bytes, .monotonic);
+        e.arena.deinit();
+        s.a.free(e.deps);
+        s.a.destroy(e);
+    }
+
+    /// What one lane uses. Another lane may be building a crate that it needs.
+    pub const Held = struct {
+        shared: *Shared,
+        entries: std.ArrayList(*Entry) = .empty,
+        /// Not 0 while this lane waits for another.
+        waits: ?*u32 = null,
+
+        pub fn release(h: *Held) void {
+            const s = h.shared;
+            s.lock.lockUncancelable(s.io);
+            defer s.lock.unlock(s.io);
+            s.clock += 1;
+            for (h.entries.items) |e| {
+                e.users -= 1;
+                e.last = s.clock;
+            }
+            h.entries.clearRetainingCapacity();
+        }
+        pub fn deinit(h: *Held) void {
+            h.release();
+            h.entries.deinit(h.shared.a);
+        }
+    };
+
+    /// Builds what `plan` needs into `front`, and what another program built is taken as it is.
+    pub fn build(s: *Shared, plan: *session.Session.Plan, front: *session.Session, reader: Reader, held: *Held) !void {
+        const previous = @import("files.zig").enter(reader);
+        defer _ = @import("files.zig").enter(previous);
+        const keys = try plan.keys(front.a);
+        const mine = try front.a.alloc(?*Entry, plan.units.len);
+        @memset(mine, null);
+        for (plan.units, plan.needed, keys, 0..) |unit, need, key, i| {
+            if (!need) continue;
+            const e = try s.take(key, unit.dependencies, mine, held) orelse {
+                const claimed = held.entries.getLast();
+                s.make(claimed, plan, front, i) catch |err| {
+                    s.forget(claimed, held);
+                    return err;
+                };
+                mine[i] = claimed;
+                continue;
+            };
+            mine[i] = e;
+            try plan.place(front, i, e.id, e.crate.?, s.none);
+            plan.ns[i] = e.ns;
+            plan.instructions[i] = e.instructions;
+        }
+        plan.cursor = plan.units.len;
+    }
+
+    /// Null when the caller has to build it: its entry is then the last one held.
+    fn take(s: *Shared, key: session.Key, uses: anytype, mine: []const ?*Entry, held: *Held) !?*Entry {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        try held.entries.ensureUnusedCapacity(s.a, 1);
+        while (s.entries.get(key)) |e| {
+            if (e.crate != null) {
+                e.users += 1;
+                held.entries.appendAssumeCapacity(e);
+                return e;
+            }
+            // It may fail for the lane that builds it, and is then ours.
+            if (held.waits) |w| @atomicStore(u32, w, 1, .release);
+            defer if (held.waits) |w| @atomicStore(u32, w, 0, .release);
+            s.done.waitUncancelable(s.io, &s.lock);
+        }
+        s.trim();
+        const slot = std.mem.findScalar(?*Entry, s.slots.items, null) orelse blk: {
+            try s.slots.append(s.a, null);
+            break :blk s.slots.items.len - 1;
+        };
+        const deps = try s.a.alloc(*Entry, uses.len);
+        errdefer s.a.free(deps);
+        for (deps, uses) |*to, dep| to.* = mine[dep.unit] orelse return error.InvalidBuildOrder;
+        const e = try s.a.create(Entry);
+        errdefer s.a.destroy(e);
+        try s.entries.put(s.a, key, e);
+        e.* = .{ .key = key, .id = s.first + slot, .arena = .init(s.a), .deps = deps, .users = 1 };
+        for (deps) |dep| dep.users += 1;
+        s.slots.items[slot] = e;
+        held.entries.appendAssumeCapacity(e);
+        return null;
+    }
+
+    fn make(s: *Shared, e: *Entry, plan: *session.Session.Plan, front: *session.Session, index: usize) !void {
+        const start = now();
+        const meter = Meter.start(.thread);
+        const crate = try plan.apart(front, e.arena.allocator(), index, e.id, Reader.read);
+        try plan.place(front, index, e.id, crate, s.none);
+        e.ns = @max(1, now() - start);
+        e.instructions = meter.spent();
+        plan.ns[index] = e.ns;
+        plan.instructions[index] = e.instructions;
+        e.bytes = e.arena.queryCapacity();
+        _ = s.used.fetchAdd(e.bytes, .monotonic);
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        e.crate = crate;
+        s.built += 1;
+        s.done.broadcast(s.io);
+    }
+
+    fn forget(s: *Shared, e: *Entry, held: *Held) void {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        std.debug.assert(held.entries.pop().? == e);
+        s.drop(e);
+        s.done.broadcast(s.io);
+    }
+
+    fn drop(s: *Shared, e: *Entry) void {
+        for (e.deps) |dep| {
+            dep.users -= 1;
+            dep.last = @max(dep.last, e.last);
+        }
+        s.slots.items[e.id - s.first] = null;
+        std.debug.assert(s.entries.remove(e.key));
+        s.free(e);
+    }
+
+    /// Frees down to three quarters of the room, or what is unused. A crate goes after those that depend on it.
+    fn trim(s: *Shared) void {
+        const full = session.most_crates - s.first;
+        const crowded = s.entries.count() + 1 >= full;
+        if (!crowded and s.used.load(.monotonic) <= s.room) return;
+        while (s.used.load(.monotonic) > s.room / 4 * 3 or s.entries.count() > full / 4 * 3) {
+            var oldest: ?*Entry = null;
+            for (s.slots.items) |slot| {
+                const e = slot orelse continue;
+                if (e.users == 0 and e.crate != null and (oldest == null or e.last < oldest.?.last)) oldest = e;
+            }
+            s.drop(oldest orelse return);
+        }
+    }
+};
+
+test "rust.session programs share the crates that they are built from" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2][]const u8{
+        .{ "low.rs", "pub struct Low;" },
+        .{ "mid.rs", "pub fn mid(x: low::Low) -> low::Low { x }" },
+        .{ "top.rs", "pub fn top(x: low::Low) -> low::Low { mid::mid(x) }" },
+        .{ "other.rs", "pub fn other(x: low::Low) -> low::Low { x }" },
+    }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const Unit = @import("../rust/package/mod.zig").Unit;
+    const make = struct {
+        fn unit(m: A, dir: []const u8, name: []const u8, deps: @FieldType(Unit, "dependencies")) !Unit {
+            return .{ .package = .{ .name = name, .version = "1.0.0", .dir = dir }, .target = .{ .kind = .lib, .name = name, .path = name }, .crate_name = name, .root = try std.fmt.allocPrint(m, "{s}/{s}.rs", .{ dir, name }), .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = deps, .build_script = null, .host = false, .harness = false };
+        }
+    }.unit;
+    const low = try make(a, base, "low", &.{});
+    const on_low: @FieldType(Unit, "dependencies") = &.{.{ .extern_name = "low", .unit = 0 }};
+    const units = [_][]const Unit{
+        &.{ low, try make(a, base, "mid", on_low), try make(a, base, "top", &.{ .{ .extern_name = "low", .unit = 0 }, .{ .extern_name = "mid", .unit = 1 } }) },
+        &.{ low, try make(a, base, "other", on_low) },
+        &.{ low, try make(a, base, "absent", on_low) },
+        &.{ low, try make(a, base, "mid", on_low) },
+    };
+    var library = try session.Session.init(a, &.{});
+    // With no room, each program frees what it does not use.
+    for ([_]usize{ 1 << 30, 0 }, [_]usize{ 4, 5 }) |room, built| {
+        var s = try Shared.init(a, t.io, &library, room);
+        defer s.deinit();
+        var held: Shared.Held = .{ .shared = &s };
+        defer held.deinit();
+        for (units, 0..) |list, i| {
+            var plan = try session.Session.Plan.init(a, list, list.len - 1);
+            var front: session.Session = .{ .a = a, .symbols = library.symbols, .libraries = &.{}, .lane = .init(a) };
+            const result = s.build(&plan, &front, .{ .io = t.io, .roots = &.{base} }, &held);
+            defer held.release();
+            if (i == 2) {
+                try t.expectError(error.FileNotFound, result);
+                continue;
+            }
+            try result;
+            var db = try front.queries(1);
+            var q = db.worker(a, 0);
+            try q.buildIndex();
+            const root = plan.built[list.len - 1].?;
+            try t.expectEqual(0, root.faults().len);
+            const sig = try q.signature(root.children(root.table.root)[0]);
+            const input = q.types.items(q.types.get(sig.sig).sig.tys)[0].term();
+            try t.expectEqual(plan.built[0].?.children(plan.built[0].?.table.root)[0], q.types.get(input).adt.def);
+        }
+        try t.expectEqual(built, s.built);
+        try t.expect(s.entries.count() <= 4);
+    }
+}

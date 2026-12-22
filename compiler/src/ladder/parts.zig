@@ -18,7 +18,8 @@ pub const Slot = extern struct {
     rung: u32 = 0,
     /// 1: it used more time than the limit. 2: the worker died here.
     over: u32 = 0,
-    _: u32 = 0,
+    /// Not 0 while it waits for a crate that another lane builds.
+    waits: u32 = 0,
     /// The lane's processor time when it began.
     from: u64 = 0,
     clock: u64 = 0,
@@ -176,7 +177,7 @@ pub const Part = struct {
     fn stuck(p: *const Part) bool {
         var any = false;
         for (p.slots) |*s| {
-            if (s.doing() == Slot.idle) continue;
+            if (s.doing() == Slot.idle or @atomicLoad(u32, &s.waits, .acquire) != 0) continue;
             if (s.over == 0) return false;
             any = true;
         }

@@ -107,6 +107,10 @@ const ScriptFacts = struct {
     }
 };
 
+/// What a crate is built from, as a digest.
+pub const Key = [16]u8;
+pub const most_crates = @import("items/mod.zig").most_crates;
+
 pub const Session = struct {
     a: A,
     symbols: *names.Symbols,
@@ -271,6 +275,89 @@ pub const Session = struct {
             };
             p.cursor += 1;
             return c;
+        }
+
+        /// By unit: its sources by their path, its configuration, what its script printed and the same of all that it
+        /// depends on. Equal keys build equal crates.
+        pub fn keys(p: *const Plan, a: A) ![]const Key {
+            const out = try a.alloc(Key, p.units.len);
+            for (p.units, p.needed, out, 0..) |u, need, *key, i| {
+                if (!need) continue;
+                var h = std.crypto.hash.Blake3.init(.{});
+                const put = struct {
+                    fn text(to: *std.crypto.hash.Blake3, s: Str) void {
+                        number(to, s.len);
+                        to.update(s);
+                    }
+                    fn number(to: *std.crypto.hash.Blake3, n: u64) void {
+                        to.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, n)));
+                    }
+                };
+                for ([_]Str{ u.package.dir, u.root, u.crate_name, u.edition.name(), @tagName(u.target.kind) }) |s| put.text(&h, s);
+                for ([_][]const Str{ u.features, u.cfgs }) |list| {
+                    put.number(&h, list.len);
+                    for (list) |s| put.text(&h, s);
+                }
+                put.number(&h, u.env.len);
+                for (u.env) |v| {
+                    put.text(&h, v.name);
+                    put.text(&h, v.value);
+                }
+                put.number(&h, if (u.build_script == null) 0 else if (p.missingOutput(i)) 1 else 2);
+                if (u.build_script) |script| if (!p.missingOutput(i)) {
+                    h.update(&p.scripts[script].?.digest);
+                    put.text(&h, p.scripts[script].?.out_dir);
+                };
+                put.number(&h, u.dependencies.len);
+                for (u.dependencies) |dep| {
+                    if (dep.unit >= i) return error.InvalidBuildOrder;
+                    put.text(&h, dep.extern_name);
+                    h.update(&out[dep.unit]);
+                }
+                h.final(key);
+            }
+            return out;
+        }
+
+        /// Builds the unit with everything it keeps in `a`, for `place`. Its dependencies have places.
+        pub fn apart(p: *Plan, s: *Session, a: A, index: usize, id: usize, read: Read) !*const Crate {
+            var o = try p.options(s, index, id, read);
+            const deps = try a.dupe(names.Dependency, o.deps);
+            for (deps) |*dep| dep.name = try a.dupe(u8, dep.name);
+            const env = try a.dupe(@import("names/builtin.zig").Env, o.env);
+            for (env) |*v| v.* = .{ .key = try a.dupe(u8, v.key), .value = try a.dupe(u8, v.value) };
+            const values = try a.dupe(cfg.Value, o.cfg.values);
+            for (values) |*v| v.* = .{ .key = try a.dupe(u8, v.key), .value = try a.dupe(u8, v.value) };
+            o.deps = deps;
+            o.env = env;
+            o.libraries = try a.dupe(*const Crate, o.libraries);
+            o.file = try a.dupe(u8, o.file);
+            o.name = try a.dupe(u8, o.name);
+            o.cfg = .{ .flags = try texts(a, o.cfg.flags), .values = values, .features = try texts(a, o.cfg.features) };
+            o.lane = &s.lane;
+            const c = try a.create(Crate);
+            c.* = try names.build(a, o);
+            // It is the plan's.
+            c.options.expander = null;
+            c.options.lane = null;
+            return c;
+        }
+        fn texts(a: A, list: []const Str) ![]const Str {
+            const out = try a.dupe(Str, list);
+            for (out) |*s| s.* = try a.dupe(u8, s.*);
+            return out;
+        }
+
+        /// Gives the unit a crate that is built, under the number that it was built with. `none` fills the numbers
+        /// between.
+        pub fn place(p: *Plan, s: *Session, index: usize, id: usize, c: *const Crate, none: *const Crate) !void {
+            if (id < s.libraries.len or @backingInt(c.options.id) != id) return error.InvalidCrateOrder;
+            const len = s.crates.items.len;
+            if (id >= len) try s.crates.appendNTimes(s.a, none, id + 1 - len);
+            const slot = &s.crates.items[id];
+            if (slot.* != none and slot.* != c) return error.InvalidCrateOrder;
+            slot.* = c;
+            p.built[index] = c;
         }
 
         /// What `next` builds one by one, on every thread of the pool. Numbers follow the plan, not

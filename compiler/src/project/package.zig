@@ -9,6 +9,7 @@ const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 const check = @import("../rust/check.zig");
 const now = @import("../accel/platform.zig").now;
 const Meter = @import("../fast/meter.zig").Meter;
+const Shared = @import("shared.zig").Shared;
 const A = std.mem.Allocator;
 const S = []const u8;
 const path = std.fs.path;
@@ -25,6 +26,8 @@ pub const Options = struct {
     goal: enum { library, targets },
     graph: graph.Options = .{},
     pool: ?*WorkPool = null,
+    /// Crates that other programs built, for one thread. The package is valid until it is released.
+    held: ?*Shared.Held = null,
 };
 
 pub const Package = struct {
@@ -66,7 +69,7 @@ pub const Package = struct {
             try roots.append(a, r.store.home);
         }
         var front = if (lib) |l| try l.program(a) else try session.Session.init(a, &.{});
-        _ = try files.build(&plan, &front, .{ .io = cache.io, .roots = roots.items }, o.pool);
+        if (o.held) |held| try held.shared.build(&plan, &front, .{ .io = cache.io, .roots = roots.items }, held) else _ = try files.build(&plan, &front, .{ .io = cache.io, .roots = roots.items }, o.pool);
         return .{ .plan = plan, .front = front, .root = root, .graph_ns = planned, .graph_instructions = instructions };
     }
 

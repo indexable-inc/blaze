@@ -17,6 +17,8 @@ pub const cache = @import("../types/cache.zig");
 const Memo = @import("../types/solve/root.zig").Cache;
 
 /// The database over real crates; small tests bring a crate of their own.
+/// A definition's number leaves the crate this many.
+pub const most_crates = 1 << 11;
 pub const CrateDatabase = Database(@import("../names/crate.zig").Crate);
 
 pub fn Database(comptime Names: type) type {
@@ -66,7 +68,7 @@ pub fn Database(comptime Names: type) type {
             var total: usize = 0;
             for (counts, 0..) |n, i| {
                 offsets[i] = total;
-                if (n > 1 << 21 or i >= 1 << 11) return error.TooManyDefinitions;
+                if (n > 1 << 21 or i >= most_crates) return error.TooManyDefinitions;
                 total += n;
             }
             const own = total - if (base) |b| b.definitions.len else 0;
