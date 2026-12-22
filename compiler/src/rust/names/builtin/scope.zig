@@ -5,6 +5,7 @@ const IdMap = @import("../../map.zig").Map;
 const ids = @import("../../ids.zig");
 const tt = @import("../tt.zig");
 const Crate = @import("../crate.zig").Crate;
+const Start = @import("../imports.zig").Start;
 const Def = ids.Def;
 const Snapshot = Crate.Snapshot;
 const Key = struct { scope: Def, name: ids.Symbol };
@@ -139,31 +140,31 @@ pub fn opaqueMark(c: *Crate, site: ?Def) bool {
     return c.home(d).metadata.items[d.index].local_inner_macros or transparency(c, d) == .@"opaque";
 }
 
-pub fn macroPath(c: *Crate, scope: Def, p: Place, n: tree.Index, seg: []const Symbol, global: bool) ?defs.Partial {
-    return bangPath(c, scope, macroMark(c, p, n), seg, global);
+pub fn macroPath(c: *Crate, scope: Def, p: Place, n: tree.Index, seg: []const Symbol, start: Start) ?defs.Partial {
+    return bangPath(c, scope, macroMark(c, p, n), seg, start);
 }
 
 // local_inner_macros prefixes only template-authored, unqualified bang calls.
-pub fn bangPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, global: bool) ?defs.Partial {
-    if (!global and seg.len == 1) {
+pub fn bangPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, start: Start) ?defs.Partial {
+    if (start == .scope and seg.len == 1) {
         if (site) |d| {
             const h = c.home(d);
             if (h.metadata.items[d.index].local_inner_macros)
                 return c.table.fromRoot(scope, h.table.root, .macros, &.{ c.table.crate_kw, seg[0] });
         }
     }
-    return markedPath(c, scope, site, .call, seg, global);
+    return markedPath(c, scope, site, .call, seg, start);
 }
 
-pub fn markedPath(c: *Crate, scope: Def, site: ?Def, sort: @import("../imports.zig").Sort, seg: []const Symbol, global: bool) ?defs.Partial {
+pub fn markedPath(c: *Crate, scope: Def, site: ?Def, sort: @import("../imports.zig").Sort, seg: []const Symbol, start: Start) ?defs.Partial {
     if (site) |d| {
         const h = c.home(d);
         const own = transparency(c, d) == .@"opaque";
         // What such a macro names is private or not from where the macro is, also below its crate's root.
         if (seg[0] == c.table.crate_kw) return if (own) h.table.fromRoot(h.scope(d), h.table.root, .macros, seg) else c.table.fromRoot(scope, h.table.root, .macros, seg);
-        if (own) return h.table.macro(h.scope(d), sort, seg, global);
+        if (own) return h.table.macro(h.scope(d), sort, seg, start);
     }
-    return c.table.macro(scope, sort, seg, global);
+    return c.table.macro(scope, sort, seg, start);
 }
 
 pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import("../../syntax/tokens.zig").Tokens {
@@ -293,8 +294,8 @@ test "rust.names block items hoist, preserve generic and module scope and stay p
     const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2021 });
     for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
-    const outer = c.table.resolve(c.table.root, .types, &.{try c.intern("outer")}, false).?.res.def;
-    try std.testing.expect(c.table.resolve(outer, .types, &.{try c.intern("Local")}, false) == null);
+    const outer = c.table.resolve(c.table.root, .types, &.{try c.intern("outer")}, .scope).?.res.def;
+    try std.testing.expect(c.table.resolve(outer, .types, &.{try c.intern("Local")}, .scope) == null);
     try std.testing.expectEqual(10, c.sources().len);
 }
 
