@@ -394,3 +394,61 @@ test "rust.flow copy repeats keep the typed length without expanding operands" {
         } else return error.MissingRepeat;
     }
 }
+
+test "rust.flow receiver reservation permits argument reads until call activation" {
+    const g = @import("graph.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ts = try types(a);
+    const o = origin(0);
+    const x = g.Place.of(@fromBackingInt(1));
+    const receiver = g.Place.of(@fromBackingInt(2));
+    const other = g.Place.of(@fromBackingInt(3));
+    const callee = try ts.make(.{ .fn_def = .{ .def = .fromRaw(1), .args = .no_args } });
+    const exclusive = try ts.make(.{ .ref = .{ .ty = .i32, .mutability = .mut, .region = .re_erased } });
+    const shared = try ts.make(.{ .ref = .{ .ty = .i32, .mutability = .not, .region = .re_erased } });
+    for ([_]bool{ false, true }) |overlap| {
+        const b: g.Body = .{
+            .phase = .built,
+            .owner = .fromRaw(0),
+            .args = 1,
+            .locals = &.{
+                .{ .ty = .i32, .mutable = true, .origin = o },
+                .{ .ty = .i32, .mutable = true, .origin = o },
+                .{ .ty = exclusive, .mutable = true, .origin = o },
+                .{ .ty = if (overlap) shared else .i32, .mutable = true, .origin = o },
+            },
+            .statements = &.{
+                .{ .assign = .{ .place = receiver, .value = .{ .ref = .{ .place = x, .region = @fromBackingInt(1), .kind = .two_phase } } } },
+                .{ .assign = .{ .place = other, .value = if (overlap) .{ .ref = .{ .place = x, .region = @fromBackingInt(2), .kind = .shared } } else .{ .use = .{ .copy = x } } } },
+            },
+            .statement_origins = &.{ o, origin(1) },
+            .blocks = &.{
+                .{ .origin = origin(2), .statements = .{ .len = 2 }, .terminator = .{ .call = .{
+                    .callee = .{ .constant = .{ .ty = callee, .value = .zero_sized } },
+                    .args = .{ .len = 2 },
+                    .dest = .of(.ret),
+                    .target = @fromBackingInt(1),
+                    .unwind = .resume_,
+                } } },
+                .{ .origin = o, .statements = .{}, .terminator = .return_ },
+            },
+            .operands = &.{ .{ .move = receiver }, .{ .copy = other } },
+            .targets = &.{},
+            .projections = &.{},
+            .promoted = &.{},
+            .asms = &.{},
+            .annotations = &.{},
+        };
+        const out = try flow.lower(a, ts, &b);
+        if (overlap) {
+            try t.expect(out == .fault);
+            try t.expectEqual(.conflict, out.fault.code);
+            try t.expectEqual(origin(2).token, out.fault.origin.token);
+        } else {
+            try t.expect(out == .body);
+            try t.expectEqual(.mutable, out.body.statements[0].assign.value.ref.kind);
+        }
+    }
+}

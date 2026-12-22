@@ -4,10 +4,17 @@ import re
 import subprocess
 import tempfile
 
-cases = re.findall(r'\.\{ \.\w+, "(fn f[^"]+)", (\d+), (\d+) \}', Path(__file__).with_name("test.zig").read_text())
+fixtures = Path(__file__).with_name("test.zig").read_text()
+cases = re.findall(r'\.\{ \.\w+, "(fn f[^"]+)", (\d+), (\d+) \}', fixtures)
 cases.extend((source, "0", result) if source.startswith("fn f()") else (source, result, None) for source, result in re.findall(
-    r'\.\{ "(fn f[^"]+)", (\d+) \}', Path(__file__).with_name("test.zig").read_text()))
-assert cases
+    r'\.\{ "(fn f[^"]+)", (\d+) \}', fixtures))
+rows = [line for line in fixtures.splitlines() if line.lstrip().startswith(".{") and '"fn f(' in line]
+assert rows and len(cases) == len(rows), "unrecognized flow oracle row"
+# Mirror the two receiver-activation graphs. Both methods operate on a scalar.
+cases.extend([
+    ("trait Set {fn set(&mut self,y:i32)->i32;} impl Set for i32 {fn set(&mut self,y:i32)->i32{*self=y;y}} fn f(mut x:i32)->i32{x.set(x)}", "0", None),
+    ("trait Set {fn set(&mut self,y:&i32)->i32;} impl Set for i32 {fn set(&mut self,y:&i32)->i32{*self=*y;*y}} fn f(mut x:i32)->i32{x.set(&x)}", "502", None),
+])
 with tempfile.TemporaryDirectory() as root:
     for source, code, result in cases:
         target = Path(root) / "fixture"
@@ -43,3 +50,6 @@ fn main() {
     order = subprocess.check_output([target], text=True)
     assert order == "21 21", order
     print("parameter destruction on return and unwind", order)
+
+print(f"{len(cases)} cases, {sum(int(c) != 0 for _, c, _ in cases)} coded errors, "
+      f"{sum(r is not None and int(c) == 0 for _, c, r in cases)} executed results")
