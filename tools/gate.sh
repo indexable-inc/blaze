@@ -3,18 +3,20 @@
 # time the same tests as an x86-64 program under Rosetta, because the native suite executes no x86 code.
 set -uo pipefail
 cd "$(dirname "$0")/.."
-tools/bin/mains
+# A new checkout has no tools yet.
+(cd compiler && zig build dev) || exit
+tools/bin/dev mains
 logs=$(mktemp -d)
 rosetta=
 if [ "$(uname -sm)" = "Darwin arm64" ]; then
-    tools/fast.sh test gate > "$logs/x86-64" 2>&1 &
+    tools/bin/dev fast test gate > "$logs/x86-64" 2>&1 &
     rosetta=$!
 fi
 failed=()
 (cd compiler && zig build gate --summary all) > "$logs/gate" 2>&1 || failed+=(gate)
 [ -z "$rosetta" ] || wait "$rosetta" || failed+=(x86-64)
 for run in ${failed[@]+"${failed[@]}"}; do
-    grep -E '^FAIL|^fast:|error:|passed,|no test has' "$logs/$run" | head -40 >&2 || tail -20 "$logs/$run" >&2
+    grep -E '^FAIL|^dev|error:|passed,|no test has' "$logs/$run" | head -40 >&2 || tail -20 "$logs/$run" >&2
     echo "gate: $run failed; full log: $logs/$run" >&2
 done
 [ ${#failed[@]} = 0 ] || exit 1

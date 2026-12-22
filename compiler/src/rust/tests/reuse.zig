@@ -275,7 +275,7 @@ const State = struct {
 // `BLAZE_SECONDS` and `BLAZE_SEED` make it longer or another one.
 test "rust.reuse after any edits the report is that of a check from nothing" {
     const t = std.testing;
-    // A time and not a count, so that a busy machine makes fewer edits and not a failure. `tools/fast.sh random` gives more.
+    // A time and not a count, so that a busy machine makes fewer edits and not a failure. `dev fast random` gives more.
     var env = try t.environ.createMap(t.allocator);
     defer env.deinit();
     const given = env.get("BLAZE_SECONDS");

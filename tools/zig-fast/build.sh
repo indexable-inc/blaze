@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the Zig that tools/fast.sh uses: 0.17.1 without LLVM, with its Mach-O linker fixed so that x86_64 Mac
+# Builds the Zig that dev fast uses: 0.17.1 without LLVM, with its Mach-O linker fixed so that x86_64 Mac
 # programs from its own code generator start. Once per Mac, about 4 to 9 minutes. The patch does three things:
 #   - gives __TEXT_ZIG, __CONST_ZIG, __DATA_ZIG, __BSS_ZIG ascending addresses and file offsets (dyld refuses others)
 #   - aligns a global by its type; it got the alignment of a function, 16

@@ -12,7 +12,7 @@
 //! zig build ladder -- --score [CORPUS] [--rung=flow] [--all | --ranks=A-B] [--jobs=4]
 //! Every function of the pinned sysroot and the first 300 roots (all 5,000 with --all) on every
 //! rung: ok, gap (we say we do not support it) or wrong (we report an error, or broke our own rule).
-//! --rung stops there, after the rungs before it, into ladder-300.flow.ledger: `tools/fast.sh ladder --score --rung=flow` after an edit.
+//! --rung stops there, after the rungs before it, into ladder-300.flow.ledger: `dev fast ladder --score --rung=flow` after an edit.
 //! --ranks=301-1000 scores those crates alone, so that several checkouts can share the 5,000.
 //! --crates=FILE --ledger=FILE scores the crates that the file names, a NAME-VERSION on each line.
 //! Saved to --ledger=FILE, or ~/.blaze/ladder-{300,5000}.ledger beside the one it replaces.

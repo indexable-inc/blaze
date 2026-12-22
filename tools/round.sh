@@ -24,8 +24,9 @@ if [ -f "$out/ledger" ] || [ ! -d "$out/before" ]; then
     rm -rf "$out/before"; mkdir "$out/before"
     for f in score ledger plan slow worse reject reject.ledger names items bodies flow code run; do [ ! -f "$out/$f" ] || mv "$out/$f" "$out/before/"; done
 fi
-"$here/tools/bin/mains"
 cd "$here/compiler"
+zig build dev # A new checkout has no tools yet.
+dev mains
 ladder=zig-out/bin/blaze-ladder
 corpus=$HOME/.blaze/corpus
 # ZIG_SLOT: every worker waits for this score, so its build does not queue behind theirs.
