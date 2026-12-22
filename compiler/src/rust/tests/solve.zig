@@ -1486,4 +1486,8 @@ test "rust.body what a value's own parts say comes before what a bound in scope 
     result.row("fn f()->u8{fold((0,true),|(n,b),c|->(u8,bool){(n.n(),b)}).0}", null);
     result.row("fn f(){fold(true,|n,c|->u8{1});}", true);
     try result.end();
+    var capture: Table = .{ .after = base ++ "#[lang=\"index\"] trait Index<I>{type Output:?Z; fn index(&self,i:I)->&Self::Output;} struct V<T>(T); trait Ix<T>{type O;} impl<T> Ix<T> for usize{type O=T;} impl<T,I:Ix<T>> Index<I> for V<T>{type Output=I::O; fn index(&self,i:I)->&I::O{loop{}}} struct W{v:V<u8>} fn g<F:Fn()->u32>(f:F){}" };
+    capture.row("fn f(w:&W,i:usize){g(||w.v[i] as u32)}", null);
+    capture.row("fn f(w:&W,i:usize){g(||w.v[i])}", true);
+    try capture.end();
 }
