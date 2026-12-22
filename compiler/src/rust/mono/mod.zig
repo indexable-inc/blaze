@@ -329,6 +329,16 @@ pub const Queue = struct {
         bodies: code.evaluator.Bodies = .empty,
         depth: u32,
 
+        fn tracked(context: *anyopaque, d: Def) anyerror!bool {
+            const p: *Program = @ptrCast(@alignCast(context));
+            return adapters.tracked(p.queue.q, d);
+        }
+        fn located(context: *anyopaque, site: code.constants.Site) anyerror!code.constants.ImageId {
+            const p: *Program = @ptrCast(@alignCast(context));
+            try p.queue.locations.at(p.queue, site, true);
+            return p.queue.pool.locations.get(site).?;
+        }
+
         fn load(context: *anyopaque, key: T) anyerror!*const Body {
             const p: *Program = @ptrCast(@alignCast(context));
             const self = p.queue;
@@ -358,7 +368,7 @@ pub const Queue = struct {
         defer self.program = previous;
         self.program = &program;
         const g = try instancing.make(self, generic, args, depth);
-        return code.evaluator.image(self.scratch, self.ts, &g, &program.bodies, code.evaluator.limit, .{ .source = .{ .context = &program, .load = Program.load }, .pool = &self.pool, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics, .drops = &self.drops }, &self.pool);
+        return code.evaluator.image(self.scratch, self.ts, &g, &program.bodies, code.evaluator.limit, .{ .source = .{ .context = &program, .load = Program.load, .tracked = Program.tracked, .located = Program.located }, .pool = &self.pool, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics, .drops = &self.drops }, &self.pool);
     }
 
     pub fn evaluate(self: *Queue, key: Item) anyerror!void {
