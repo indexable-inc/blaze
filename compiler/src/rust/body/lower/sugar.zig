@@ -114,13 +114,22 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
     const def = try b.child(i);
     const saved = b.enter(def);
     defer b.scope = saved;
+    const moved = if (x.flags.is_async) try b.child(i) else null;
+    if (moved == def) return error.MissingDefinition;
     const nodes = try b.active(x.params);
     const params = try b.a.alloc(std.meta.Child(@FieldType(h.Closure, "params")), nodes.len);
-    for (nodes, params) |n, *out| {
+    const pats = try b.a.alloc(P, nodes.len);
+    for (nodes, params, pats) |n, *out, *pat| {
         const p = b.tree().as(.param, n);
-        out.* = .{ .pat = try b.pat(p.pat, true), .ty = try b.optType(p.ty) };
+        pat.* = try b.pat(p.pat, true);
+        out.ty = try b.optType(p.ty);
     }
-    return store(b, .{ .def = def, .params = params, .ret = try b.optType(x.ret), .body = try b.expr(x.body), .by_move = x.flags.is_move, .is_const = x.flags.is_const, .kind = if (x.flags.is_async) .async_closure else .closure });
+    const deferred: h.Range(h.Stmt) = if (x.flags.is_async) try asyncParameters(b, pats) else .{};
+    for (params, pats) |*out, pat| out.pat = pat;
+    const ret = try b.optType(x.ret);
+    const inner = try b.expr(x.body);
+    const body = if (deferred.len == 0) inner else try b.push(x.body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
+    return store(b, .{ .def = def, .moved = moved, .params = params, .ret = ret, .body = body, .by_move = x.flags.is_move, .is_const = x.flags.is_const, .kind = if (x.flags.is_async) .async_closure else .closure });
 }
 fn store(b: anytype, data: h.Closure) Error!h.Node {
     if (b.closures.len == 0) b.closures = try b.a.alloc(h.Closure, 8);
@@ -167,7 +176,7 @@ pub fn coroutine(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
 pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) Error!h.Lit {
     const lexer = @import("../../syntax/lexer.zig");
     const tag = src.tokens.tags[@backingInt(tok)];
-    const sym = src.tokens.text[@backingInt(tok)];
+    const sym = src.tokens.text.at(@backingInt(tok));
     const raw = symbols.get(sym);
     switch (tag) {
         .kw_true, .kw_false => return .{ .bool = tag == .kw_true },

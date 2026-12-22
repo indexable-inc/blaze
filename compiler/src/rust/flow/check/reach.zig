@@ -62,24 +62,30 @@ fn Local(comptime C: type) type {
         }
         fn ends(s: *S, t: T, depth: usize) anyerror!void {
             if (try s.c.quiet(t)) return;
-            if (s.c.ts.get(t) == .closure) {
-                // No capture owes anything, or all of them count.
-                const v = s.c.ts.get(t).closure;
-                const captures = try fold.subst(s.c.ts, (try s.c.q.callable(v.def)).captures, v.args);
-                const before = s.list.items.len;
-                for (s.c.ts.items(captures)) |arg| try s.ends(arg.term(), depth + 1);
-                if (s.list.items.len == before) return;
-                s.list.shrinkRetainingCapacity(before);
-                return s.used(t);
+            switch (s.c.ts.get(t)) {
+                inline .closure, .coroutine_closure => |v| {
+                    // No capture owes anything, or all of them count.
+                    const captures = try fold.subst(s.c.ts, (try s.c.q.callable(v.def)).captures, v.args);
+                    const before = s.list.items.len;
+                    for (s.c.ts.items(captures)) |arg| try s.ends(arg.term(), depth + 1);
+                    if (s.list.items.len == before) return;
+                    s.list.shrinkRetainingCapacity(before);
+                    return s.used(t);
+                },
+                else => return walk(s, s.c.ts, t, depth),
             }
-            return walk(s, s.c.ts, t, depth);
         }
     };
 }
 
 /// Two bits for each of the first arguments, and `aliased`.
 fn of(a: A, ts: ty.Types, q: anytype, cache: *solve.Cache, def: Def) !u64 {
-    if (cache.reach.get(def.raw())) |bits| return bits;
+    if (cache.reach.get(def.raw())) |bits| {
+        cache.met(q, .reach, solve.Variance.at(def.raw()));
+        return bits;
+    }
+    const making: solve.Making = .start(q, cache);
+    defer making.end();
     var f: Fixpoint(@TypeOf(q)) = .{ .a = a, .ts = ts, .q = q, .cache = cache };
     defer f.open.deinit(a);
     defer f.seen.deinit(a);
@@ -93,7 +99,10 @@ fn of(a: A, ts: ty.Types, q: anytype, cache: *solve.Cache, def: Def) !u64 {
             try f.declared(f.open.keys()[i]);
         }
     }
-    for (f.open.keys(), f.open.values()) |d, bits| cache.reach.put(d.raw(), bits);
+    for (f.open.keys(), f.open.values()) |d, bits| {
+        cache.reach.put(d.raw(), bits);
+        cache.made(q, .reach, solve.Variance.at(d.raw()));
+    }
     return f.open.get(def).?;
 }
 
@@ -161,7 +170,10 @@ fn Fixpoint(comptime Q: type) type {
             return if (several) null else one;
         }
         fn bits(s: *S, def: Def) !u64 {
-            if (s.cache.reach.get(def.raw())) |known| return known;
+            if (s.cache.reach.get(def.raw())) |known| {
+                s.cache.met(s.q, .reach, solve.Variance.at(def.raw()));
+                return known;
+            }
             const slot = try s.open.getOrPut(s.a, def);
             if (!slot.found_existing) {
                 slot.value_ptr.* = 0;

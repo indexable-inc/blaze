@@ -13,6 +13,10 @@ const query = @import("../types/query.zig");
 const Def = @import("../ids.zig").Def;
 const Term = ty.Term;
 
+pub fn inferred(q: anytype, d: Def) query.Error![]const ty.Pred {
+    return outlives.inferred(q, d) catch |err| return @import("coherence.zig").propagate(q, d, err);
+}
+
 /// Null when everything holds; otherwise rustc's code, or what blaze cannot decide.
 pub fn check(q: anytype, d: Def) !?Reason {
     var c: Checker(@TypeOf(q)) = .{ .q = q, .ts = q.types, .owner = d };
@@ -99,7 +103,7 @@ fn Checker(comptime Q: type) type {
                     .ref => |r| if (r.region == Term.re_static) {
                         w.code = try c.holds(r.ty, r.region);
                     },
-                    .adt => |x| for (try c.q.predicates(x.def)) |p| {
+                    .adt => |x| for ([_][]const ty.Pred{ try c.q.predicates(x.def), try c.q.inferredOutlives(x.def) }) |list| for (list) |p| {
                         if (w.code != null or !outlives.is(c.ts, p)) continue;
                         const need = try outlives.instance(c.ts, p, x.args);
                         if (need.bound != Term.re_static) continue;

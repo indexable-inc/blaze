@@ -163,7 +163,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
                 const n = if (wide(c.ts, sw.ty)) try c.pair(sw.value) else Pair{ .lo = try c.operand(sw.value), .hi = ssa.NONE };
                 const int: Integer = if (n.hi == ssa.NONE) try .of(ts, sw.ty) else .{ .bits = 64 };
                 const targets = try range(graph.Target, body.targets, sw.targets);
-                const names: ?enums.Enum = if (sw.names == .variants) try enums.get(c.records, (try c.slot(try enums.subject(body, block, sw.value))).t) else null;
+                const names: ?*const enums.Enum = if (sw.names == .variants) try enums.get(c.records, (try c.slot(try enums.subject(body, block, sw.value))).t) else null;
                 const fallback = if (sw.otherwise) |other| try c.blockId(other) else try c.failure();
                 for (targets, 0..) |target, j| {
                     const next = if (j + 1 == targets.len) fallback else try b.createBlock();
@@ -443,7 +443,7 @@ pub const Context = struct {
                         try places.thinWith(c.ts, item, c.records);
                         break :blk_ptr layout.primitive(.usize);
                     },
-                    .adt, .closure, .coroutine, .tuple => (try records_api.lookup(c.records, item)).info,
+                    .adt, .closure, .coroutine, .coroutine_closure, .tuple => (try records_api.lookup(c.records, item)).info,
                     .array => try arrays.shape(c.ts, c.records, item),
                     else => return error.GapLayoutQuery,
                 };

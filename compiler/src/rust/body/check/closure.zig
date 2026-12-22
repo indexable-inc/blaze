@@ -272,7 +272,74 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
         const access: Mode = if (moved) .value else if (!write) .shared else if (indirect) .unique else .mutable;
         try places.record(c, id, out, access, x.by_move);
     }
-    out.captures = try places.emit(c, s.outer, around);
+    out.captures = try places.emit(c, if (around == null) null else s.outer, around);
+}
+
+/// What the future of an async closure holds once `out` has its captures. Unless one call uses the
+/// closure up, the future borrows each place that the body names, also one that the closure owns.
+fn suspend_(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, out: *t.Closure) !void {
+    if (out.task.len == 0) return;
+    var borrowing = x.*;
+    borrowing.by_move = false;
+    var inside = out.*;
+    if (out.kind != .fn_once) try capture(c, e, s, changes, &borrowing, &inside, null);
+    const captures = try c.a.alloc(t.Capture, x.params.len + inside.captures.len);
+    const inputs = c.ts.items(c.ts.get(out.signature.sig).sig.tys);
+    for (captures[0..x.params.len], x.params, inputs[0..x.params.len]) |*cap, p, input| {
+        const pat = c.b.pats[@backingInt(p.pat)];
+        if (pat != .bind) return error.AsyncParameterPattern;
+        cap.* = .{ .local = pat.bind.local, .mode = .by_value, .ty = input.term(), .path = &.{} };
+    }
+    const Taken = std.meta.Child(@TypeOf(out.taken));
+    const taken = try c.a.alloc(Taken, inside.captures.len);
+    out.moved = null;
+    for (captures[x.params.len..], taken, inside.captures, 0..) |*cap, *from, own, i| {
+        cap.* = own;
+        from.* = if (out.kind == .fn_once) .{ .capture = @intCast(i) } else try lent(c, x, out, own);
+    }
+    const task = try c.a.alloc(t.Closure, if (out.moved == null) 1 else 2);
+    @memset(task, out.task[0]);
+    task[0].captures = captures;
+    if (out.moved) |def| {
+        task[1].def = def;
+        task[1].captures = try std.mem.concat(c.a, t.Capture, &.{ captures[0..x.params.len], out.captures });
+    }
+    out.task = task;
+    out.taken = taken;
+}
+/// The way to `place` from the captures of the closure that `out` describes.
+fn lent(c: anytype, closure: *const h.Closure, out: *t.Closure, place: t.Capture) !std.meta.Child(@TypeOf(out.taken)) {
+    for (out.captures, 0..) |cap, i| {
+        if (cap.local != place.local or cap.path.len > place.path.len) continue;
+        if (for (cap.path, place.path[0..cap.path.len]) |x, y| {
+            if (std.meta.activeTag(x) != std.meta.activeTag(y) or x == .field and x.field.index != y.field.index) break true;
+        } else false) continue;
+        const rest = place.path[cap.path.len..];
+        const by_ref = cap.mode == .by_ref;
+        const path = try c.a.alloc(@import("../../types/query.zig").Coroutine.Step, rest.len + @intFromBool(by_ref));
+        if (by_ref) path[0] = .deref;
+        // What is behind a shared reference outlives the closure.
+        var shared = by_ref and cap.mode.by_ref == .shared;
+        var at = c.table.shallow(cap.ty);
+        if (by_ref) at = c.table.shallow(c.ts.get(at).ref.ty);
+        for (rest, path[path.len - rest.len ..]) |step, *slot| switch (step) {
+            .deref => {
+                slot.* = .deref;
+                if (c.ts.tag(at) == .ref) {
+                    shared = shared or c.ts.get(at).ref.mutability == .not;
+                    at = c.table.shallow(c.ts.get(at).ref.ty);
+                } else at = c.table.shallow(@import("operator.zig").contents(c, at) orelse return error.CapturedPlace);
+            },
+            .field => |f| {
+                if (f.variant != 0) return error.CapturedPlace;
+                slot.* = .{ .field = f.index };
+                at = c.table.shallow(f.ty);
+            },
+        };
+        if (!shared) out.moved = closure.moved orelse return error.UnknownClosure;
+        return .{ .capture = @intCast(i), .path = path };
+    }
+    return error.CapturedPlace;
 }
 
 /// `raw` keeps the lifetimes that the source names; those it leaves out are erased in both. The closure keeps the
@@ -387,6 +454,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         try c.lambda.open.append(c.a, .{ .scope = scope, .at = e, .x = x, .index = c.lambda.closures.items.len, .asked = asked });
     };
     const result = try @import("coroutine.zig").resultType(c, x, &out);
+    if (out.known == .all) try suspend_(c, e, scope, &scope.changes, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
     try c.lambda.closures.append(c.a, out);
     try out.record(&c.table);
@@ -410,6 +478,7 @@ pub fn close(c: anytype) anyerror!void {
         try capture(c, o.at, o.scope, &changes, o.x, &out, &o.scope.given);
         if (o.asked) |kind| if (@backingInt(out.kind) > @backingInt(kind)) return c.fault(o.at, .unsatisfied_bound, c.expr_ty[@backingInt(o.at)], .err);
         out.known = .all;
+        try suspend_(c, o.at, o.scope, &changes, o.x, &out);
         s.closures.items[o.index] = out;
         try out.record(&c.table);
         for (o.calls.items) |call| {
@@ -494,6 +563,17 @@ pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
         },
         else => return null,
     };
+    // An undecided goal must leave no bindings: they would wake it again, forever.
+    const before = c.table.snapshot();
+    const r = attempt(c, s, pred, quantified) catch |err| {
+        c.table.rollback(before);
+        return err;
+    };
+    if (r != null and r.?.status == .yes) c.table.commit(before) else c.table.rollback(before);
+    return r;
+}
+
+fn attempt(c: anytype, s: anytype, pred: T, quantified: bool) anyerror!?Result {
     var b = try useBound(c, pred) orelse return null;
     if (b.is_async) return null;
     const cl = try c.lambda.get(c.ts.get(b.self).closure.def);

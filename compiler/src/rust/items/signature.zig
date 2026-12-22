@@ -71,7 +71,7 @@ pub fn pointer(q: anytype, d: Def, c: *Context, n: tree.Index) Error!ty.Ty {
 
 fn convention(q: anytype, d: Def, external: bool, abi: tree.OptToken) Error!ids.Symbol {
     const tok = abi.unwrap() orelse return if (external) try q.symbol("C") else .empty;
-    const literal = q.text(q.source(d).tokens.text[@backingInt(tok)]);
+    const literal = q.text(q.source(d).tokens.text.at(@backingInt(tok)));
     const start = std.mem.findScalar(u8, literal, '"') orelse return q.fail(d, "ABI literal");
     const end = std.mem.findScalarLast(u8, literal, '"') orelse return q.fail(d, "ABI literal");
     if (end <= start + 1) return q.fail(d, "E0703");
@@ -198,7 +198,7 @@ pub fn held(q: anytype, d: Def) Error!ty.List {
     const found = try record(q, d, try q.suspended(try maker(q, d)));
     return switch (found.types) {
         .known => |list| list,
-        .refused => |r| q.report(d, r.state, r.reason),
+        .refused => |r| q.repeat(d, r),
     };
 }
 

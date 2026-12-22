@@ -7,6 +7,10 @@ test "rust.code a weak definition gives way to another definition of its symbol"
     const strong = "mod s {#[unsafe(no_mangle)] pub extern \"C\" fn pick()->i32{41}}";
     try dispatch.expectSource(weak ++ strong ++ " fn f()->i32{if w::pick()==41 {unsafe{pick()}} else {0}}", 41);
     try dispatch.expectSource(strong ++ weak ++ " fn f()->i32{if w::pick()==41 {unsafe{pick()}} else {0}}", 41);
+    // The program's definition comes before a library's, which need not even agree about the type.
+    const own = "#![no_main] use dep::Sized; mod w {#[linkage=\"weak\"] #[unsafe(no_mangle)] pub extern \"C\" fn pick(x:i32)->i32{x}} unsafe extern \"C\" {fn pick(x:i32)->i32;} #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{pick(37)}}";
+    const library = "#[lang=\"sized\"] pub trait Sized {} #[lang=\"copy\"] pub trait Copy {} pub mod w {#[linkage=\"weak\"] #[unsafe(no_mangle)] pub extern \"C\" fn pick(_:i64)->i32{41}}";
+    try dispatch.expectAcross(library, own, .{ .rust2024, .rust2024 }, 37);
     try std.testing.expectError(error.GapLinkage, dispatch.expectSource("#[linkage=\"available_externally\"] fn g()->i32{37} fn f()->i32{g()}", 37));
 }
 

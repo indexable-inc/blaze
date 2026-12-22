@@ -102,7 +102,7 @@ pub const Crate = struct {
         return null;
     }
     fn sym(c: *const Crate, token: t.Token) Symbol {
-        return c.source.tokens.text[@backingInt(token)];
+        return c.source.tokens.text.at(@backingInt(token));
     }
     fn resolve(c: *const Crate, scope: Def, name: Symbol) ?defs.Res {
         const text = c.symbols.get(name);
@@ -152,7 +152,7 @@ pub const Crate = struct {
             if (!std.mem.eql(u8, c.symbols.get(c.sym(tree.token(attr.path))), "lang")) continue;
             const start = @backingInt(attr.args.start);
             if (start + 2 != @backingInt(attr.args.end)) return error.BadLang;
-            const value = c.symbols.get(c.source.tokens.text[start + 1]);
+            const value = c.symbols.get(c.source.tokens.text.at(start + 1));
             if (value.len < 2) return error.BadLang;
             try c.lang.append(c.a, .{ .name = try c.symbols.intern(value[1 .. value.len - 1]), .def = d });
         }
@@ -194,6 +194,9 @@ pub const Crate = struct {
         }
         c.owners[@backingInt(n)] = d;
         switch (node) {
+            .expr_closure => |x| {
+                if (x.flags.is_async) _ = try c.add(d, .closure, n, .empty);
+            },
             .item_fn => |f| {
                 if (f.flags.is_async) _ = try c.add(d, .opaque_type, n, .empty);
             },

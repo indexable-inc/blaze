@@ -15,6 +15,7 @@ const Settled = @import("settled.zig").Settled;
 const library_names = @import("library_names.zig");
 const Team = @import("../fast/team.zig").Team;
 const ids = @import("../rust/ids.zig");
+const archives = @import("archives.zig");
 const mono = @import("../rust/mono/mod.zig");
 const confined = @import("confined.zig");
 const executable = @import("../codegen/executable.zig");
@@ -97,15 +98,20 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         };
         if (lib.?.refused) |err| try w.print("the library is read again, because its image is refused: {t}\n", .{err});
     }
-    var p = try ready.open(a, shared orelse lib, io, o, if (settling != null) witness else null);
+    var above = o;
+    if (lib) |l| {
+        above.kept = .{ .library = l, .published = cache.src_dir };
+    }
+    var p = try ready.open(a, shared orelse lib, io, above, if (settling != null) witness else null);
     errdefer p.release();
     if (p.plan.macros) |m| if (m.sawAll()) {
         settling = null;
     };
+    if (lib) |l| if (l.dependencies) |d| if (d.refused) |err| try w.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
     const db = try a.create(session.Database);
     db.* = try p.front.queries(@intCast(workers.threadCount()));
     const built = now();
-    const at: ?verdicts.At = if (lib) |l| (if (l.place) |place| .{ .home = place.home, .base = place.key } else null) else null;
+    const at: ?verdicts.At = if (lib) |l| (if (l.place) |place| .{ .home = place.home, .base = place.key, .contents = if (l.dependencies) |d| d.contents else &.{} } else null) else null;
     const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, .{ .pool = workers });
     const whole = now() - built;
     const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
@@ -314,30 +320,28 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
         return null;
     }
     const start = now();
-    var product: mono.Product = .{ .target = target.convention() };
+    var absent: ?archives.Missing = null;
+    var product: mono.Product = .{ .target = target.convention(), .archives = try archives.find(a, io, root, &absent) };
+    if (absent) |x| {
+        try w.print("not built: `{s}`: the build script of `{s}` asks for lib{s}.a, which is in none of the directories that it names\n", .{ root.options.name, x.crate, x.library });
+        return null;
+    }
     mono.fromDatabase(a, db, root, workers, &product, null) catch |err| {
         try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err), stopped);
         return null;
     };
-    if (try mono.unlinked(product.module.extern_syms.items)) |import| {
+    if (try mono.unlinked(&product.module)) |import| {
         try w.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{ root.options.name, import.name, import.library.? });
         return null;
     }
     const lowered = now();
     var hits: usize = 0;
-    const image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
-    return .{ .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
-}
-
-/// Where each function of a macOS program starts and what it was made from, for a crash report, which has only addresses.
-/// `text` is where the code starts in the file.
-pub fn addresses(p: *const Program, db: *session.Database, text: u32, w: *Io.Writer) !void {
-    var q = db.worker(db.types.allocator(), 0);
-    for (p.image.aarch64_macos.fn_byte_offsets.items[0..p.product.owners.len], p.product.owners) |offset, d| {
-        try w.print("{x} ", .{text + offset});
-        if (d.crate < db.crates.len) try path(w, &q, d) else try w.writeAll("(made by the compiler)");
-        try w.writeByte('\n');
+    var image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
+    var q = db.worker(a, 0);
+    switch (image) {
+        inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, machine.fn_byte_offsets.items.len),
     }
+    return .{ .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
 }
 
 /// One line for each cause, the one that stops most functions first.
@@ -370,7 +374,7 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
     for (causes.values()) |c| {
         try w.print("{d} {s}\n", .{ c.n, c.reason });
         for (c.defs.keys()) |d| {
-            if (d.crate >= db.crates.len) {
+            if (d.isMade()) {
                 try w.writeAll("    in a function that the compiler makes\n");
                 continue;
             }
@@ -487,7 +491,7 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
         const team: Team = .{ .pool = lease.pool };
         const stored = try verdicts.Verdicts.open(t.io, root);
         defer stored.close();
-        const keys = try verdicts.keys(a, &p.plan, p.keys, at.base, team);
+        const keys = try verdicts.keys(a, &p.plan, p.keys, at, team);
         try t.expectEqual(2, keys.len);
         for (keys, case[3]) |key, known| try t.expectEqual(known, try stored.has(key));
         try t.expectEqual(case[4], (try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, team)).status());
@@ -609,6 +613,9 @@ test "rust.check build writes a program for every target from any machine" {
         \\#[cfg(target_os = "linux")] const SYSTEM: i32 = 2;
         \\#[cfg(target_arch = "x86_64")] const MACHINE: i32 = 10;
         \\#[cfg(target_arch = "aarch64")] const MACHINE: i32 = 20;
+        \\#[used] #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+        \\#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array.00099"))]
+        \\static START: extern "C" fn() = { extern "C" fn start() {} start };
         \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 { unsafe { abs(-SYSTEM - MACHINE) } }
     });
     const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
@@ -648,6 +655,9 @@ test "rust.check a program that uses std runs" {
         \\use std::{cell::RefCell, collections::HashMap, sync::mpsc, thread};
         \\struct Last(mpsc::Sender<String>);
         \\impl Drop for Last { fn drop(&mut self) { let _ = self.0.send("dropped with its thread".to_string()); } }
+        \\struct Loud(&'static str);
+        \\impl Drop for Loud { fn drop(&mut self) { println!("drop {}", self.0); } }
+        \\fn deep(n: usize, at: &[usize]) -> usize { let _l = Loud("deep"); if n == 0 { at[at.len()] } else { deep(n - 1, at) + 1 } }
         \\thread_local! { static LAST: RefCell<Option<Last>> = const { RefCell::new(None) }; }
         \\fn main() {
         \\    println!("hello {}", std::env::args().skip(1).collect::<Vec<_>>().join("+"));
@@ -660,6 +670,12 @@ test "rust.check a program that uses std runs" {
         \\    });
         \\    println!("{:?} {}", named.unwrap().join().unwrap(), receive.recv().unwrap());
         \\    println!("{:?}", std::fs::read("/no/such/file").map_err(|e| e.kind()));
+        \\    std::panic::set_hook(Box::new(|p| println!("panic at line {}", p.location().unwrap().line())));
+        \\    println!("{}", std::panic::catch_unwind(|| deep(2, &[7])).is_err());
+        \\    let e = thread::spawn(|| { let _l = Loud("thread"); panic!("told {}", std::env::args().count()) }).join().unwrap_err();
+        \\    println!("{:?}", e.downcast_ref::<String>());
+        \\    let again = std::panic::catch_unwind(|| { let _l = Loud("outer"); let e = std::panic::catch_unwind(|| panic!("in")).unwrap_err(); std::panic::resume_unwind(e) });
+        \\    println!("{:?}", again.unwrap_err().downcast_ref::<&str>());
         \\    std::process::exit(37);
         \\}
     });
@@ -673,10 +689,13 @@ test "rust.check a program that uses std runs" {
     const file = try std.fs.path.join(a, &.{ dir, "hello" });
     const made = try make(a, t.io, dir, &lib, .{ .dir = try std.fs.path.join(a, &.{ dir, "hello.rs" }), .output = file, .target = host }, lease.pool, &out.writer);
     try t.expectEqual(0, made.status);
-    @import("../rust/flow/drops/audit.zig").allowStates();
+    @import("../rust/flow/drops/audit.zig").allow(.states);
     const got = try std.process.run(a, t.io, .{ .argv = &.{ file, "one", "two" } });
     try t.expectEqualStrings("", got.stderr);
-    try t.expectEqualStrings("hello one+two\n328350 1.41\nSome(6) dropped with its thread\nErr(NotFound)\n", got.stdout);
+    try t.expectEqualStrings("hello one+two\n328350 1.41\nSome(6) dropped with its thread\nErr(NotFound)\n" ++
+        "panic at line 6\ndrop deep\ndrop deep\ndrop deep\ntrue\n" ++
+        "panic at line 21\ndrop thread\nSome(\"told 3\")\n" ++
+        "panic at line 23\ndrop outer\nSome(\"in\")\n", got.stdout);
     try @import("../fast/exits.zig").expect(a, file, &.{ "one", "two" }, got.term, 37);
 }
 

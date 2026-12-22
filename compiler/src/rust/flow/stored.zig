@@ -10,6 +10,7 @@ const ids = @import("../ids.zig");
 const ty = @import("../types/ty.zig");
 const types = @import("../types/mod.zig");
 const query = @import("../types/query.zig");
+const squeeze = @import("../../fast/squeeze.zig");
 const bodies = @import("../body/stored.zig");
 const flow = @import("mod.zig");
 const Def = ids.Def;
@@ -23,9 +24,59 @@ pub const Graph = union(enum) {
 };
 
 pub const Family = struct {
-    body: g.Body,
+    body: Stored,
     /// The closures inside, in the same parameters.
-    children: []const g.Body,
+    children: []const Stored,
+};
+
+/// A graph as it waits for its instances. Each needs columns of its own to put its answers into, so what they
+/// would copy is kept squeezed, in a tenth of the memory, and opened once per instance.
+pub const Stored = struct {
+    /// Without `promoted` and what `Columns` lists, which are empty here.
+    head: g.Body,
+    promoted: []const *const Stored,
+    bytes: []const u8,
+    lens: [columns.len]u32,
+
+    const columns = std.meta.fieldNames(Columns);
+    pub const Columns = struct { projections: []g.Projection, operands: []g.Operand, statements: []g.Statement, blocks: []g.BlockInfo };
+
+    /// The body in the memory of `a`.
+    pub fn of(a: A, scratch: A, whole: g.Body, promoted: []const *const Stored) !Stored {
+        var out: Stored = .{ .head = whole, .promoted = promoted, .bytes = undefined, .lens = undefined };
+        out.head.promoted = &.{};
+        out.head.questions = null;
+        var w: squeeze.Writer = .{ .a = scratch };
+        inline for (columns, &out.lens) |name, *len| {
+            const column = @field(whole, name);
+            len.* = std.math.cast(u32, column.len) orelse return error.GapBodySize;
+            try w.all(column);
+            @field(out.head, name) = &.{};
+        }
+        out.head = try bodies.copy(a, out.head);
+        out.bytes = try a.dupe(u8, w.bytes.items);
+        return out;
+    }
+
+    pub fn open(s: *const Stored, a: A) !Columns {
+        var out: Columns = undefined;
+        var r: squeeze.Reader = .{ .bytes = s.bytes };
+        inline for (columns, s.lens) |name, len| {
+            const V = std.meta.Child(@FieldType(Columns, name));
+            const column = try a.alloc(V, len);
+            r.all(V, column);
+            @field(out, name) = column;
+        }
+        return out;
+    }
+
+    /// The whole graph, but for its promoted constants.
+    pub fn body(s: *const Stored, a: A) !g.Body {
+        var out = s.head;
+        const opened = try s.open(a);
+        inline for (columns) |name| @field(out, name) = @field(opened, name);
+        return out;
+    }
 };
 
 /// `in_const`: with the overflow checks of a constant. Only functions have two graphs, and only a
@@ -70,7 +121,7 @@ pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
         if (made != .family) final = q.cycles == cycles;
     } else |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        out.* = .{ .refused = .{ .err = err, .cause = q.since(mark), .why = q.why } };
+        out.* = .{ .refused = .{ .err = err, .cause = q.since(mark), .why = q.behind(err) } };
         final = q.cycles == cycles and err != error.Cycle;
     }
     return .{ .kind = .graph, .body = out, .final = final };
@@ -93,37 +144,32 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
 
 /// The family in memory of its own, without what only the checks read. `ts` makes types that live as long.
 pub fn keep(a: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body, children: []const g.Body) !Family {
-    const rest = try a.alloc(g.Body, children.len);
+    const rest = try a.alloc(Stored, children.len);
     for (children, rest) |child, *slot| slot.* = try own(a, scratch, ts, q, child);
     return .{ .body = try own(a, scratch, ts, q, body), .children = rest };
 }
 
-fn own(a: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body) !g.Body {
-    var out = try alone(a, scratch, ts, q, body);
+fn own(a: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body) !Stored {
     // Every promoted constant can name every other one, so all of them hold the same list.
-    const promoted = try a.alloc(*const g.Body, body.promoted.len);
+    const promoted = try a.alloc(*const Stored, body.promoted.len);
     for (body.promoted, promoted) |inner, *slot| {
-        const kept = try a.create(g.Body);
-        kept.* = try alone(a, scratch, ts, q, inner.*);
-        kept.promoted = promoted;
+        const kept = try a.create(Stored);
+        kept.* = try alone(a, scratch, ts, q, inner.*, promoted);
         slot.* = kept;
     }
-    out.promoted = promoted;
-    return out;
+    return alone(a, scratch, ts, q, body, promoted);
 }
 
-/// The body in memory of its own, beside the promoted constants that it had.
-pub fn alone(a: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body) !g.Body {
+/// The body in memory of its own, with its questions.
+pub fn alone(a: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body, promoted: []const *const Stored) !Stored {
     var out = body;
-    out.promoted = &.{};
     out.annotations = &.{};
     out.written = &.{};
     out.claims = &.{};
     out.frozen = &.{};
-    out.questions = null;
+    out.promoted = &.{};
     if (bodies.lent(out)) return error.GapUnsettledBody;
-    out = try bodies.copy(a, out);
-    out.promoted = body.promoted;
-    out.questions = try @import("questions.zig").list(a, scratch, ts, q, &out);
-    return out;
+    var stored = try Stored.of(a, scratch, out, promoted);
+    stored.head.questions = try @import("questions.zig").list(a, scratch, ts, q, &out);
+    return stored;
 }

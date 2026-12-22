@@ -114,7 +114,7 @@ pub fn within(ts: ty.Types, table: ?*const records.Table, t: T) bool {
         .tuple => {
             for (ts.items(ts.get(t).tuple.elems)) |elem| if (within(ts, table, elem.term())) return true;
         },
-        .adt, .closure, .coroutine => {
+        .adt, .closure, .coroutine, .coroutine_closure => {
             const rec = records.lookup(table, t) catch return false;
             for (rec.fields) |field| if (within(ts, table, field)) return true;
         },

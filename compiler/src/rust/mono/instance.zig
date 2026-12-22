@@ -16,6 +16,7 @@ const assembly = @import("assembly.zig");
 const IdMap = @import("../map.zig").Map;
 const Queue = @import("mod.zig").Queue;
 const Body = cfg.Body;
+const Stored = flows.stored.Stored;
 const T = tys.Term;
 
 /// What this program knows about the stored bodies that it uses.
@@ -23,7 +24,7 @@ pub const Bodies = struct {
     /// The answers that no argument changes, by body and by whether its cleanups count.
     fixed: IdMap(Slot, []const Fixed) = .empty,
     /// The bodies without the drops that end nothing, by body and by which of `Questions.drops` those are.
-    drained: std.StringHashMapUnmanaged(*const Body) = .empty,
+    drained: std.StringHashMapUnmanaged(*const Stored) = .empty,
 
     const Slot = struct { asked: usize, cleanup: enum(u64) { dead, live } };
 };
@@ -42,16 +43,16 @@ const Drained = struct {
     }
 };
 
-pub fn make(queue: *Queue, generic: Body, args: T, depth: u32) anyerror!Body {
+pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!Body {
     const a = queue.scratch;
-    var g = generic;
+    const shared = stored.head.questions != null;
     // A body that only this instance has is asked here, and not kept.
-    var asked = generic.questions orelse try questions.list(a, a, queue.ts, queue.q, &generic);
+    var generic = if (shared) stored else try questioned(queue, stored);
+    var asked = generic.head.questions.?;
     var ended = try ends(queue, asked, args);
     for (ended) |key| if (key == null) {
-        const less = try drained(queue, &generic, asked, ended);
-        inline for (.{ "blocks", "targets", "statements", "statement_origins", "locals" }) |name| @field(g, name) = @field(less, name);
-        asked = less.questions.?;
+        generic = try drained(queue, generic, shared, asked, ended);
+        asked = generic.head.questions.?;
         ended = try ends(queue, asked, args);
         break;
     };
@@ -65,18 +66,19 @@ pub fn make(queue: *Queue, generic: Body, args: T, depth: u32) anyerror!Body {
         answers[n] = try ask(queue, t, args);
         n += 1;
     };
-    const constant = try settled(queue, &g, asked, parts, generic.questions != null);
-
-    const blocks = try a.dupe(cfg.BlockInfo, g.blocks);
-    const statements = try a.dupe(cfg.Statement, g.statements);
-    const operands = try a.dupe(cfg.Operand, g.operands);
+    var g = generic.head;
+    const opened = try generic.open(a);
+    const blocks = opened.blocks;
+    const statements = opened.statements;
+    const operands = opened.operands;
+    const projections = opened.projections;
     const locals = try a.dupe(cfg.LocalInfo, g.locals);
-    const projections = try a.dupe(cfg.Projection, g.projections);
     g.blocks = blocks;
     g.statements = statements;
     g.operands = operands;
     g.locals = locals;
     g.projections = projections;
+    const constant = try settled(queue, &g, asked, parts, shared);
     var starts: [std.enums.values(questions.Column).len][*]u32 = undefined;
     inline for (.{ locals, projections, operands, statements, blocks }, .{ .locals, .projections, .operands, .statements, .blocks }) |column, name|
         starts[@backingInt(@as(questions.Column, name))] = @ptrCast(@alignCast(column.ptr));
@@ -99,7 +101,7 @@ pub fn make(queue: *Queue, generic: Body, args: T, depth: u32) anyerror!Body {
     var routines: soft.Set = .empty;
     const row = if (queue.program == null) if (queue.out.target) |target| ssa.convention.of(target) else null else null;
     for (parts) |part| for (part.events) |e| switch (e) {
-        .constant => |at| try value(queue, &generic, at.in(cfg.Constant, &starts), args, depth),
+        .constant => |at| try value(queue, generic, at.in(cfg.Constant, &starts), args, depth),
         .thread_local => |d| try queue.bind(d, depth),
         .callee => |x| switch (blocks[x.block].terminator) {
             inline .call, .tail_call => |*c, tag| {
@@ -107,7 +109,7 @@ pub fn make(queue: *Queue, generic: Body, args: T, depth: u32) anyerror!Body {
                 // The type alone says which function runs, so the value may come from anywhere: `twice(&g)()`.
                 if (queue.ts.tag(t) == .fn_def) {
                     c.callee = .{ .constant = .{ .ty = t, .value = .zero_sized } };
-                    try value(queue, &generic, &c.callee.constant, args, depth);
+                    try value(queue, generic, &c.callee.constant, args, depth);
                 } else if (tag == .call and queue.edges != .none and c.unwind != .unreachable_ and try queue.quiet(t)) c.unwind = .unreachable_;
             },
             else => return error.InvalidQuestion,
@@ -117,7 +119,7 @@ pub fn make(queue: *Queue, generic: Body, args: T, depth: u32) anyerror!Body {
             const op = &operands[first + intrinsics.Rewrite.branch(queue)];
             if (op.* != .constant) continue;
             op.constant.ty = try queue.represent(op.constant.ty, args);
-            try value(queue, &generic, &op.constant, args, depth);
+            try value(queue, generic, &op.constant, args, depth);
         },
         .witness => |i| {
             const x = statements[i].assign.value.cast.value;
@@ -165,7 +167,15 @@ fn ends(queue: *Queue, asked: *const questions.Questions, args: T) ![]const ?T {
     return out;
 }
 
-fn drained(queue: *Queue, generic: *const Body, asked: *const questions.Questions, ended: []const ?T) !*const Body {
+fn questioned(queue: *Queue, stored: *const Stored) !*const Stored {
+    const a = queue.scratch;
+    const out = try a.create(Stored);
+    out.* = stored.*;
+    out.head.questions = try questions.list(a, a, queue.ts, queue.q, &try stored.body(a));
+    return out;
+}
+
+fn drained(queue: *Queue, generic: *const Stored, kept: bool, asked: *const questions.Questions, ended: []const ?T) !*const Stored {
     const a = queue.scratch;
     const name = try a.alloc(u8, @sizeOf(usize) + ended.len);
     std.mem.writeInt(usize, name[0..@sizeOf(usize)], @intFromPtr(asked), .native);
@@ -174,16 +184,12 @@ fn drained(queue: *Queue, generic: *const Body, asked: *const questions.Question
         yes.* = key != null;
         byte.* = @intFromBool(yes.*);
     }
-    const kept = generic.questions != null;
     if (kept) if (queue.bodies.drained.get(name)) |known| return known;
-    const less = try flows.tidy.settle(a, generic.*, Drained{ .owed = owed, .drops = asked.drops, .body = generic, .ts = queue.ts });
-    const out = try (if (kept) queue.a else a).create(Body);
-    if (!kept) {
-        out.* = less;
-        out.questions = try questions.list(a, a, queue.ts, queue.q, &less);
-        return out;
-    }
-    out.* = try flows.stored.alone(queue.a, a, queue.ts, queue.q, less);
+    const whole = try generic.body(a);
+    const less = try flows.tidy.settle(a, whole, Drained{ .owed = owed, .drops = asked.drops, .body = &whole, .ts = queue.ts });
+    const out = try (if (kept) queue.a else a).create(Stored);
+    out.* = try flows.stored.alone(if (kept) queue.a else a, a, queue.ts, queue.q, less, generic.promoted);
+    if (!kept) return out;
     try queue.bodies.drained.put(queue.a, try queue.a.dupe(u8, name), out);
     return out;
 }
@@ -226,7 +232,7 @@ fn unwind(queue: *const Queue, v: cfg.Unwind) cfg.Unwind {
 }
 
 /// Demands or evaluates what the constant names.
-fn value(queue: *Queue, generic: *const Body, k: *const cfg.Constant, args: T, depth: u32) !void {
+fn value(queue: *Queue, generic: *const Stored, k: *const cfg.Constant, args: T, depth: u32) !void {
     if (queue.ts.tag(k.ty) == .fn_def) {
         if (try queue.dispatch.intrinsic(queue, k.ty)) return;
         if (queue.program == null) try queue.demand(k.ty, depth + 1);
@@ -235,7 +241,7 @@ fn value(queue: *Queue, generic: *const Body, k: *const cfg.Constant, args: T, d
         .item => |key| if (key.promoted != null) {
             errdefer queue.out.constant = key.def;
             std.debug.assert(key.args == args);
-            try queue.promote(generic.*, key, depth);
+            try queue.promote(generic, key, depth);
         } else try queue.evaluate(key),
         .static => |d| try queue.bind(d, depth),
         .bytes => |lit| try queue.hold(lit),

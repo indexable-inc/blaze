@@ -12,6 +12,10 @@ pub const Budget = struct {
     live: Atomic(usize) = .init(0),
     high: Atomic(usize) = .init(0),
     denied: Atomic(bool) = .init(false),
+    /// What the memory is for now, and what gets no more of it. Another thread can so end work that asks for memory,
+    /// and not the work that comes after it. 0: nothing.
+    turn: Atomic(u32) = .init(0),
+    stopped: Atomic(u32) = .init(0),
 
     pub fn init(backing: Allocator, limit: usize) Budget {
         return .{ .backing = backing, .limit = limit };
@@ -38,10 +42,22 @@ pub const Budget = struct {
         return self.denied.load(.monotonic);
     }
 
+    /// Begins the work `turn`. What was refused before it is forgotten.
+    pub fn begin(self: *Budget, turn: u32) void {
+        self.high.store(self.used(), .monotonic);
+        self.denied.store(false, .monotonic);
+        self.turn.store(turn, .monotonic);
+    }
+
+    pub fn stop(self: *Budget, turn: u32) void {
+        self.stopped.store(turn, .monotonic);
+    }
+
     fn reserve(self: *Budget, bytes: usize) bool {
         if (bytes == 0) return true;
+        const stopped = self.stopped.load(.monotonic);
         var old = self.used();
-        while (bytes <= self.limit - old) {
+        while ((stopped == 0 or stopped != self.turn.load(.monotonic)) and bytes <= self.limit - old) {
             const next = old + bytes;
             old = self.live.cmpxchgWeak(old, next, .monotonic, .monotonic) orelse {
                 if (next > self.peak()) _ = self.high.fetchMax(next, .monotonic);
@@ -117,6 +133,13 @@ test "rust.session shared allocation budget charges only growth and restores fai
     first.free(left[0..2]);
     try t.expectEqual(0, budget.used());
     try t.expectEqual(16, budget.peak());
+    budget.begin(1);
+    budget.stop(1);
+    try t.expectError(error.OutOfMemory, second.alloc(u8, 1));
+    try t.expect(budget.exceeded());
+    budget.begin(2);
+    try t.expect(!budget.exceeded());
+    second.free(try second.alloc(u8, 1));
 
     var roomy = Budget.init(fixed.allocator(), std.math.maxInt(usize));
     const a = roomy.allocator();

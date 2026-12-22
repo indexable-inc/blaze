@@ -37,12 +37,9 @@ pub fn meta(p: *P) E!t.Index {
 }
 
 fn attribute(p: *P, at: t.Token, inner: bool) E!t.Index {
-    // `#[$m]` that a procedural macro returns has the whole attribute in its group, `#[$t(..)]` only the path.
-    const grouped = p.eat(.open_none);
     const unsafe_ = p.eat(.kw_unsafe);
     if (unsafe_) _ = try p.expect(.l_paren);
     const path = try paths.path(p, .simple);
-    const open = grouped and !p.eat(.close_none);
     const start = p.at();
     switch (p.tag()) {
         .l_brace, .l_bracket, .l_paren => _ = try p.group(),
@@ -54,7 +51,6 @@ fn attribute(p: *P, at: t.Token, inner: bool) E!t.Index {
     }
     const end = p.at();
     if (unsafe_) _ = try p.expect(.r_paren);
-    if (open) _ = try p.expect(.close_none);
     return p.add(at, .{ .attr = .{ .path = path, .inner = if (inner) .inner else .outer, .is_unsafe = if (unsafe_) .yes else .no, .args = .{ .start = start, .end = end } } });
 }
 
@@ -85,7 +81,7 @@ pub fn restricted(p: *P, at: t.Token) E!t.Index {
     return p.add(at, .{ .visibility = .{ .kind = kind, .path = path } });
 }
 
-test "rust.syntax an attribute in the group of a macro's fragment" {
+test "rust.syntax a type fragment as the path of an attribute" {
     const std = @import("std");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -95,14 +91,10 @@ test "rust.syntax an attribute in the group of a macro's fragment" {
     defer s.deinit();
     // Braces stand for the group, which no source can write.
     for ([_]struct { []const u8, u32 }{
-        .{ "#[{a(b)}] struct S;", 0 },
-        .{ "#[{a = 1}] struct S;", 0 },
         .{ "#[{a}] struct S;", 0 },
         .{ "#[{a}(b)] struct S;", 0 },
-        .{ "#[{unsafe(a(b))}] struct S;", 0 },
         .{ "#[unsafe({a}(b))] struct S;", 0 },
-        .{ "#[{a(b)} c] struct S;", 1 },
-        .{ "#[{a(b) c}] struct S;", 1 },
+        .{ "#[{a(b)}] struct S;", 1 },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         const input = try @import("source.zig").lex(a, s, case[0], .rust2024);

@@ -103,7 +103,11 @@ pub fn format(c: anytype, x: *const h.Format) anyerror!T {
                 if (count != .arg) continue;
                 if (count.arg >= x.args.len) return error.FormatCountIndex;
                 const at = x.args[count.arg];
-                const actual = c.expr_ty[@backingInt(at)];
+                // The library's constructor takes a `&usize`, so `width` can be any reference to one.
+                var actual = try calls.known(c, c.expr_ty[@backingInt(at)]);
+                while (c.ts.get(actual) == .ref) actual = try calls.known(c, c.ts.get(actual).ref.ty);
+                // An overloaded `Deref` coerces too.
+                if (c.ts.tag(actual) == .adt) return error.GapFormatCountDeref;
                 if (!try @import("../../types/relate.zig").eq(&c.table, actual, .usize)) return c.fault(at, .mismatched_types, actual, .usize);
             }
         },
@@ -114,7 +118,9 @@ pub fn format(c: anytype, x: *const h.Format) anyerror!T {
 }
 
 pub fn offset(c: anytype, e: h.Expr, x: @FieldType(h.Node, "offset_of")) anyerror!T {
-    var value = try c.written(x.ty, .{ .expr = e });
+    // An offset is the same for all lifetimes.
+    _ = try c.lowered(x.ty, null);
+    var value = c.ty_nodes[@backingInt(x.ty)];
     var root = c.b.owner;
     while (c.q.parent(root)) |up| root = up;
     const start = c.offsets.items.len;

@@ -320,7 +320,7 @@ pub const Pool = struct {
     pub fn reach(pool: *Pool, ts: ty.Types, k: g.Constant) !void {
         const value = try find(pool, k) orelse return;
         switch (ts.tag(k.ty)) {
-            .adt, .closure, .coroutine, .tuple, .array => try pool.place(value.image, false),
+            .adt, .closure, .coroutine, .coroutine_closure, .tuple, .array => try pool.place(value.image, false),
             else => for (pool.image(value.image).pointers) |p| if (pool.image(p.target).home == null) try pool.place(p.target, false),
         }
     }
@@ -467,7 +467,9 @@ pub fn operand(c: *lower.Context, k: g.Constant) !ssa.ValueId {
     if (places.pointer(c.ts, k.ty)) {
         try places.thinWith(c.ts, k.ty, c.records);
         if (try find(c.pool, k)) |value| return part(c, c.pool.?.image(value.image), 0);
-        return address(c.pool orelse return error.GapConstantPool, c.b, try target(c.pool, k));
+        const p = c.pool orelse return error.GapConstantPool;
+        const id = try target(c.pool, k);
+        return if (p.image(id).function) |function| dispatch.pointer(c, function) else address(p, c.b, id);
     }
     const v = try bits(c.ts, c.pool, k);
     if (floats.kind(k.ty)) |f| return c.b.reinterpret(try c.b.constU64(@truncate(v)), f);

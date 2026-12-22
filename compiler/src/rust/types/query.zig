@@ -139,6 +139,10 @@ pub const Callable = struct {
     signature: Signature,
     captures: ty.List,
     known: Known = .all,
+    /// Of an async closure whose future borrows from the closure itself, so that no two calls need give
+    /// the same type: the name of the other future, which `call_once` gives. It holds the arguments and
+    /// then all that the closure held.
+    moved: ?Def = null,
 
     /// A closure in the body being checked can wait for a type to know what it captures, and so its kind.
     pub const Known = enum { signature, kind, all };
@@ -148,8 +152,15 @@ pub const Coroutine = struct {
     resume_ty: ty.Term,
     yield_ty: ty.Term,
     output: ty.Term,
+    captures: ty.List = .no_args,
+    /// Of a call of an async closure by reference: where its last captures come from. The first are the arguments of the call.
+    taken: []const Taken = &.{},
 
     pub const Kind = enum { future, gen, async_gen, plain };
+    /// A place in the closure: a capture of it and the way from there. A closure that one call uses up
+    /// gives its captures whole, and any other lends these places.
+    pub const Taken = struct { capture: u32, path: []const Step = &.{} };
+    pub const Step = union(enum) { deref, field: u32 };
 };
 
 pub const Adt = struct {
@@ -435,13 +446,13 @@ pub const Answer = union(enum) {
     /// The body needs a parameter that has no argument yet.
     open,
     cycle,
-    fault: @import("../state.zig").Reason,
+    fault: @import("../state.zig").Kept,
 };
 
 /// What a coroutine can hold while it is suspended, or why its graph could not be made.
 pub const Held = struct {
     def: ids.Def,
-    types: union(enum) { known: ty.List, refused: struct { state: @import("../state.zig").State, reason: []const u8 } },
+    types: union(enum) { known: ty.List, refused: @import("../state.zig").Kept },
     pub fn before(_: void, l: Held, r: Held) bool {
         return l.def.raw() < r.def.raw();
     }

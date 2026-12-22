@@ -318,7 +318,7 @@ pub const JitArena = struct {
         const raw_bytes = compiled.asBytes();
         if (raw_bytes.len == 0) return error.EmptyImage;
         // No unwinder knows of the mapping.
-        if (!x86 and compiled.unwind.pads) return error.NoUnwindTables;
+        if (compiled.unwind.pads) return error.NoUnwindTables;
         if (code_len > raw_bytes.len) return error.FnOutOfBounds;
 
         const slots = if (x86) std.math.add(usize, compiled.global_patches.items.len, compiled.extern_patches.items.len) catch return error.OutOfMemory else 0;
@@ -341,6 +341,7 @@ pub const JitArena = struct {
         const ep_list: []const @import("common.zig").ExternPatch = compiled.extern_patches.items;
         const names: []const []u8 = compiled.extern_syms.items;
         for (ep_list) |ep| {
+            if (ep.part != .site) return error.UnresolvedExternSymbol;
             if ((!x86 and (@as(usize, ep.word_idx) + 4) * 4 > raw_bytes.len) or ep.sym_id >= names.len) return error.FnOutOfBounds;
         }
         for (patches) |p| switch (p.target) {
@@ -348,6 +349,7 @@ pub const JitArena = struct {
             .image, .external => {},
         };
         for (gp_list) |gp| {
+            if (gp.part != .site) return error.UnresolvedExternSymbol;
             if (!x86 and (@as(usize, gp.word_idx) + 4) * 4 > raw_bytes.len) return error.FnOutOfBounds;
             switch (gp.target) {
                 .global => |offset| size = @max(size, std.math.add(usize, offset, 64) catch return error.OutOfMemory),

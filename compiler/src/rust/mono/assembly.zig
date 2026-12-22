@@ -9,6 +9,8 @@ const ty = @import("../types/ty.zig");
 const ids = @import("../ids.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const code = @import("../code/lower.zig");
+const constants = @import("../code/constants.zig");
+const Sections = @import("sections.zig").Sections;
 const asmr = @import("../../codegen/assembler.zig");
 const maker = @import("../../codegen/inline_asm.zig");
 const Rewrite = @import("intrinsics.zig").Rewrite;
@@ -37,7 +39,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
 
     var labels = false;
     for (x.operands) |op| labels = labels or op == .label;
-    var text: Block = .{ .a = a, .o = .{ .a = a, .underscore = darwin }, .template = undefined, .operands = undefined };
+    var text: Block = .{ .a = a, .o = .{ .a = a, .underscore = underscored(target) }, .template = undefined, .operands = undefined };
     try text.read(queue, x, args, in, out);
     const abis = try a.alloc([]const u8, x.clobber_abis.len);
     for (x.clobber_abis, abis) |s, *to| to.* = queue.q.text(s);
@@ -91,10 +93,13 @@ pub fn invoke(queue: anytype, r: *Rewrite, block: *g.BlockInfo, machine: ssa.Mac
     if (out != null) call_.dest = try r.temporary(block, .unit, null);
 }
 
-pub const darwin = @import("builtin").os.tag.isDarwin();
+/// Whether the system that the code is for writes `_f` for the `f` of the source.
+pub fn underscored(target: ssa.convention.Target) bool {
+    return if (target == ssa.convention.host) @import("builtin").os.tag.isDarwin() else target == .apple_arm64;
+}
 
 /// What the text of a block names, found in the instance.
-const Block = struct {
+pub const Block = struct {
     a: std.mem.Allocator,
     o: asmr.Output,
     symbols: std.ArrayList(Symbol) = .empty,
@@ -146,17 +151,15 @@ const Block = struct {
     }
 
     fn refs(b: *Block, queue: anytype, list: []const asmr.Ref, depth: u32) ![]ssa.Machine.Ref {
-        const target = ssa.convention.host.?;
+        const target = queue.out.target.?;
         const result = try queue.a.alloc(ssa.Machine.Ref, list.len);
         for (list, result) |ref, *to| {
             const s: Symbol = if (ref.symbol < b.symbols.items.len) try symbol(queue, b.symbols.items[ref.symbol].item, depth) else outside: {
                 const name = b.o.outside.items[ref.symbol - b.o.symbols];
-                if (try queue.globals.demand(queue, name, depth)) |id| break :outside .{ .function = id };
-                const d = try queue.dispatch.routine(queue, name) orelse {
+                break :outside try provided(queue, name, depth) orelse {
                     queue.out.fault = try std.fmt.allocPrint(queue.a, "GapExternalAssemblySymbol {s}", .{name});
                     return error.GapExternalAssemblySymbol;
                 };
-                break :outside try symbol(queue, d, depth);
             };
             to.* = .{
                 .at = ref.at,
@@ -182,7 +185,7 @@ pub fn refuse(queue: anytype, o: *const asmr.Output, err: anyerror) anyerror {
 }
 
 /// The code of a naked function: its text.
-pub fn naked(queue: anytype, body: g.Body, args: ty.List, depth: u32) !*ssa.Machine {
+pub fn naked(queue: anytype, body: *const g.Body, args: ty.List, depth: u32) !*ssa.Machine {
     // The rules of the body leave one block.
     if (body.asms.len != 1) return error.InvalidAsm;
     var b = try plain(queue, queue.a, body.asms[0], args, false);
@@ -197,29 +200,47 @@ pub fn naked(queue: anytype, body: g.Body, args: ty.List, depth: u32) !*ssa.Mach
 }
 
 fn plain(queue: anytype, a: std.mem.Allocator, x: g.Asm, args: ty.List, global: bool) !Block {
-    const target = ssa.convention.host orelse return error.GapAssemblyTarget;
+    const target = queue.out.target orelse return error.GapAssemblyTarget;
     if (x.options.att_syntax) return error.GapAttSyntax;
-    var b: Block = .{ .a = a, .o = .{ .a = a, .underscore = darwin }, .template = undefined, .operands = undefined };
+    var b: Block = .{ .a = a, .o = .{ .a = a, .underscore = underscored(target) }, .template = undefined, .operands = undefined };
     if (global) b.o.global = .empty;
     try b.read(queue, x, args, null, null);
     maker.assembleText(&b.o, target, b.template, b.operands) catch |err| return refuse(queue, &b.o, err);
     return b;
 }
 
+/// The memory of what a module's text puts in a section, which `Sections` keeps as it keeps a static.
+pub fn piece(queue: anytype, b: *const Block, x: *const asmr.Output.Data, depth: u32) !constants.ImageId {
+    const links = try queue.a.alloc(constants.Image.Link, x.refs.len);
+    for (x.refs, links) |ref, *to| {
+        const d = b.symbols.items[ref.symbol].item;
+        to.* = .{ .offset = ref.at, .target = if (queue.q.kind(d) == .static) blk: {
+            try queue.bind(d, depth);
+            break :blk queue.pool.statics.get(d) orelse return error.GapAssemblySymbol;
+        } else try queue.pool.code(try queue.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } })) };
+    }
+    return queue.pool.holding(x.bytes, x.alignment, links);
+}
+
 /// The functions that `global_asm!` defines in every crate of the program. One that nothing names is left out.
 pub const Globals = struct {
     const Home = struct { block: u32, part: u32 };
-    blocks: std.ArrayList(Block) = .empty,
+    blocks: std.ArrayList(struct { def: ids.Def, block: Block }) = .empty,
     names: std.StringHashMapUnmanaged(Home) = .empty,
     made: std.AutoHashMapUnmanaged(Home, ssa.FnId) = .empty,
 
     /// Reads the text of one item. No linker sees it, so anything but functions is refused.
     pub fn add(self: *Globals, queue: anytype, d: ids.Def) !void {
-        const body = &(try queue.graph(.{ .def = d, .args = T.no_args })).body;
+        const body = &(try queue.graph(.{ .def = d, .args = T.no_args })).body.head;
         if (body.asms.len != 1) return error.InvalidAsm;
         const b = try plain(queue, queue.a, body.asms[0], T.no_args, true);
+        // A symbol that nothing defines is null then. Code here never asks for one, except for the ends of a section.
+        for (b.o.weak.items) |name| if (!Sections.bounds(queue.q.db.crates[d.crate], name)) {
+            queue.out.fault = try std.fmt.allocPrint(queue.a, "GapAssembly .weak {s}", .{name});
+            return error.GapAssembly;
+        };
         const n: u32 = @intCast(self.blocks.items.len);
-        try self.blocks.append(queue.a, b);
+        try self.blocks.append(queue.a, .{ .def = d, .block = b });
         for (b.o.parts.items, 0..) |part, i| for (part.names.items) |name| {
             const slot_ = try self.names.getOrPut(queue.a, name);
             if (slot_.found_existing or try queue.dispatch.routine(queue, name) != null) return duplicate(queue, name);
@@ -235,7 +256,7 @@ pub const Globals = struct {
     pub fn demand(self: *Globals, queue: anytype, name: []const u8, depth: u32) anyerror!?ssa.FnId {
         const home = self.names.get(name) orelse return null;
         if (self.made.get(home)) |id| return id;
-        const b = &self.blocks.items[home.block];
+        const b = &self.blocks.items[home.block].block;
         const part = b.o.parts.items[home.part];
         const sig = try queue.ts.make(.{ .sig = .{ .tys = try queue.ts.list(&.{.of(.ty, .unit)}), .flags = .{}, .abi = .empty } });
         const m = try queue.a.create(ssa.Machine);
@@ -289,6 +310,12 @@ const Symbol = union(enum) {
     external: u32,
 };
 
+/// What the program itself defines under a name that a linker would see.
+pub fn provided(queue: anytype, name: []const u8, depth: u32) !?Symbol {
+    if (try queue.globals.demand(queue, name, depth)) |id| return .{ .function = id };
+    return try symbol(queue, try queue.dispatch.routine(queue, name) orelse return null, depth);
+}
+
 fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
     if (queue.q.kind(d) == .static) {
         try queue.bind(d, depth);
@@ -323,10 +350,10 @@ pub fn function(queue: anytype, machine: ssa.Machine, sig: T, depth: u32) !T {
     return key;
 }
 
-fn register(queue: anytype, m: *const ssa.Machine, sig: T, depth: u32) !T {
+pub fn register(queue: anytype, m: *const ssa.Machine, sig: T, depth: u32) !T {
     const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
-    // Item 0 of the crate past the last is the bounds check. The number of a job is unique too.
-    const def = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), n + 1);
+    // Item 0 is the bounds check. The number of a job is unique too.
+    const def = try ids.Def.init(.made, n + 1);
     const key = try queue.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
     try queue.ids.put(queue.a, key, .{ .id = n, .signature = sig });
     try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .machine = m });

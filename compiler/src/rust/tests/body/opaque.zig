@@ -56,7 +56,7 @@ test "rust.body opaque signatures stay nominal while hidden types must prove bou
             try t.expectEqual(0, result.faults.len);
             try t.expectEqual(1, result.closures.len);
             const cl = result.closures[0];
-            try t.expectEqual(T.bool, cl.return_ty);
+            try t.expectEqual(T.bool, cl.task[0].return_ty);
             const run = ts.items(ts.get(cl.signature.sig).sig.tys);
             try t.expectEqual(cl.def, ts.get(run[1].term()).coroutine.def);
             checked += 1;

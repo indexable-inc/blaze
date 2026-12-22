@@ -57,7 +57,7 @@ pub fn member(c: anytype, e: E, x: @FieldType(hir.Node, "member")) anyerror!T {
     if (c.resolution[@backingInt(x.member)] != .local) return error.GapMemberExpression;
     var base = c.table.shallow(try c.expr(x.value, null));
     const mut = operator.mutating(c, e);
-    for (0..64) |_| {
+    for (0..@import("../../recursion.zig").of(c.q)) |_| {
         const snap = c.table.snapshot();
         if (try eq(&c.table, base, container)) {
             c.table.commit(snap);

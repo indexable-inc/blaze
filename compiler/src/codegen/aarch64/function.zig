@@ -60,10 +60,10 @@ pub fn compileFunction(
         for (try code.addManyAsSlice(allocator, m.code.len / 4), 0..) |*w, i| w.* = std.mem.readInt(u32, m.code[i * 4 ..][0..4], .little);
         for (m.refs) |r| switch (r.kind) {
             .call => |id| try call_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .callee = id }),
-            .function => |id| try fn_addr_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .target_fn = id, .rd = r.register }),
-            .rodata => |at| try rodata_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .rodata_offset = at, .rd = r.register }),
-            .global => |at| try global_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .target = .{ .global = at }, .rd = r.register }),
-            .external => |id| try extern_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .sym_id = id, .rd = r.register }),
+            .function => |id| try fn_addr_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .target_fn = id, .rd = r.register, .part = r.part }),
+            .rodata => |at| if (r.part != .site) return error.UnsupportedOp else try rodata_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .rodata_offset = at, .rd = r.register }),
+            .global => |at| try global_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .target = .{ .global = at }, .rd = r.register, .part = r.part }),
+            .external => |id| try extern_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .sym_id = id, .rd = r.register, .part = r.part }),
         };
         return m.frame;
     }

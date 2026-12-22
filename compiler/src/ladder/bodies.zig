@@ -82,15 +82,13 @@ const Index = struct {
     close: u32 = 0,
 };
 
-fn positions(a: A, src: *const defs.Source, bytes: []const u8) ![]Index {
+fn positions(a: A, src: *const defs.Source, text: *const @import("../rust/names/text.zig").Text) ![]Index {
     const starts = src.tokens.starts.?;
-    const pos = try a.alloc(Index, starts.len);
+    const pos = try a.alloc(Index, starts.len());
     var braces: std.ArrayList(u32) = .empty;
     var line: u32 = 1;
-    var last: u32 = 0;
-    for (starts, src.tokens.tags, 0..) |start, tag, i| {
-        line += @intCast(std.mem.countScalar(u8, bytes[last..start], '\n'));
-        last = start;
+    for (src.tokens.tags, 0..) |tag, i| {
+        while (line < text.lines.len and text.lines[line] <= starts.at(i)) line += 1;
         pos[i] = .{ .line = line, .calls = 0 };
         switch (tag) {
             .l_brace => try braces.append(a, @intCast(i)),
@@ -98,10 +96,13 @@ fn positions(a: A, src: *const defs.Source, bytes: []const u8) ![]Index {
             else => {},
         }
     }
-    for (src.tree.rows.items(.tag), src.tree.rows.items(.token)) |tag, token| switch (tag) {
-        .expr_call, .expr_method => pos[@backingInt(token)].calls += 1,
-        else => {},
-    };
+    for (0..src.tree.len()) |i| {
+        const n: @import("../rust/syntax/tree.zig").Index = @fromBackingInt(@as(u32, @intCast(i)));
+        switch (src.tree.tag(n)) {
+            .expr_call, .expr_method => pos[@backingInt(src.tree.token(n))].calls += 1,
+            else => {},
+        }
+    }
     var calls: u32 = 0;
     for (pos) |*p| {
         calls += p.calls;
@@ -112,6 +113,7 @@ fn positions(a: A, src: *const defs.Source, bytes: []const u8) ![]Index {
 
 const rust = @import("../rust/mod.zig");
 const names = @import("names.zig");
+const texts = @import("texts.zig");
 const Str = []const u8;
 const Cache = @import("../rust/types/solve/root.zig").Cache;
 const DB = rust.session.Database;
@@ -145,9 +147,9 @@ pub fn excerpt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fallb
 pub fn excerptAt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fallback: Example, line_number: bool) !Example {
     const at = try c.find(place, first) orelse return fallback;
     // Start at the line, unless a generated file has it all on one.
-    const start = at.offset -| 72;
-    const begin = if (std.mem.lastIndexOfScalar(u8, at.bytes[start..at.offset], '\n')) |j| start + j + 1 else start;
-    const line = at.bytes[begin..@min(at.bytes.len, @as(usize, begin) + 180)];
+    const begin = @max(at.offset -| 72, at.text.lines[at.line() - 1]);
+    const bytes = try texts.of(at.text);
+    const line = bytes[begin..@min(bytes.len, @as(usize, begin) + 180)];
     const text = std.mem.trim(u8, line[0 .. std.mem.indexOfScalar(u8, line, '\n') orelse line.len], " \t\r");
     if (text.len == 0) return fallback;
     return .{ .path = at.file, .offset = at.offset, .line = if (line_number) at.line() else 0, .text = text };
@@ -157,8 +159,8 @@ fn example(a: A, c: *const rust.names.Crate, indexes: []?[]Index, p: defs.Place)
     const i = @backingInt(p.buffer);
     const src = &c.sources()[i];
     if (src.from != .file or src.tokens.starts == null or src.tree.errors.items.len != 0) return .{};
-    const bytes = c.data.items[i].src;
-    if (indexes[i] == null) indexes[i] = try positions(a, src, bytes);
+    const text = c.texts.getPtr(p.buffer).?;
+    if (indexes[i] == null) indexes[i] = try positions(a, src, text);
     const pos = indexes[i].?;
     const tr = &src.tree;
     const first = @backingInt(tr.token(p.node));
@@ -167,7 +169,7 @@ fn example(a: A, c: *const rust.names.Crate, indexes: []?[]Index, p: defs.Place)
     const close = pos[open].close;
     if (close <= open) return .{};
     const starts = src.tokens.starts.?;
-    return .{ .path = src.from.file, .line = pos[first].line, .text = bytes[starts[first] .. starts[close] + 1], .lines = pos[close].line - pos[first].line + 1, .calls = pos[close].calls != pos[open].calls };
+    return .{ .path = src.from.file, .line = pos[first].line, .text = (try texts.of(text))[starts.at(first) .. starts.at(close) + 1], .lines = pos[close].line - pos[first].line + 1, .calls = pos[close].calls != pos[open].calls };
 }
 
 const Target = struct { def: rust.ids.Def, x: Example, is_fn: bool };
@@ -199,7 +201,6 @@ const Lane = struct {
         l.q.current = root.options.id;
         _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
         l.q.why = null;
-        const prior = l.q.faults.items.len;
         const typed = r.flow.typed;
         const paid = r.bodies.instructions + r.flow.instructions;
         defer l.spent.appendAssumeCapacity(.{ .def = target.def, .rung = .bodies, .instructions = r.bodies.instructions + r.flow.instructions - paid });
@@ -213,7 +214,7 @@ const Lane = struct {
             // Which body meets an item's fault first is chance, so all that need the item have the same row.
             // It is no `.blocked` row, because a score need not measure the items themselves.
             error.Reported, error.Cycle => blk: {
-                const why = if (l.q.faults.items.len > prior) l.q.faults.items[prior] else l.q.why;
+                const why = l.q.behind(err);
                 mark = if (why) |f| .of(f.state) else .blocked;
                 refused = if (why) |f| f.def else null;
                 break :blk try keys.waits(l.scratch.allocator(), why);
@@ -587,7 +588,7 @@ test "rust.body programs over one library share its answers and none of theirs" 
         var missing: usize = 0;
         for (q.faults.items) |f| missing += @intFromBool(f.def.crate == 0);
         try t.expectEqual(1, missing);
-        // The same term from either side has one id, and only a program's own has its bit.
+        // The same term from either side has one id, and only a program's own is in its layer.
         const mine = root.children(root.table.root);
         const pair = for (library.children(library.table.root)) |d| {
             if (std.mem.eql(u8, library.text(q.name(d)), "Pair")) break d;
@@ -598,12 +599,12 @@ test "rust.body programs over one library share its answers and none of theirs" 
         const own = for (mine) |d| {
             if (q.kind(d) == .struct_) break try q.typeOf(d);
         } else unreachable;
-        try t.expect(@backingInt(own) & rust.ty.own_bit != 0);
-        try t.expect(@backingInt(try q.types.make(.{ .ref = .{ .region = .re_erased, .ty = own, .mutability = .not } })) & rust.ty.own_bit != 0);
+        try t.expectEqual(1, rust.ty.layerOf(own));
+        try t.expectEqual(1, rust.ty.layerOf(try q.types.make(.{ .ref = .{ .region = .re_erased, .ty = own, .mutability = .not } })));
         // The library cannot ask about the program.
         const prior = w.faults.items.len;
         try t.expectError(error.Reported, w.typeOf(mine[1]));
-        try t.expectEqualStrings("the library asks about a crate above it", w.faults.items[prior].reason);
+        try t.expectEqualStrings("the library asks about a crate above it", w.text(w.faults.items[prior].reason));
     }
     try t.expectEqualSlices(*const anyopaque, answers[0], answers[1]);
     for (base.checks, 0..) |*n, i| {
