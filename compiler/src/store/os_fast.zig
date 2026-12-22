@@ -78,9 +78,9 @@ pub const OsCaps = struct {
     fn probe() error{}!OsCaps {
         var c: OsCaps = .{};
         if (os == .windows) {
-            c.create_io_ring = symbol("kernelbase.dll", "CreateIoRing") != null;
-            c.nt_query = symbol("ntdll.dll", "NtQueryDirectoryFileEx");
-            c.copy_file2 = symbol("kernelbase.dll", "CopyFile2");
+            c.create_io_ring = moduleSymbol("kernelbase.dll", "CreateIoRing") != null;
+            c.nt_query = moduleSymbol("ntdll.dll", "NtQueryDirectoryFileEx");
+            c.copy_file2 = moduleSymbol("kernelbase.dll", "CopyFile2");
         }
         if (os == .linux) linuxProbe(&c);
         return c;
@@ -247,10 +247,10 @@ pub fn cloneOrCopyFileWithStats(io: Io, src: Bytes, dst: Bytes) !bool {
     return false;
 }
 
-fn symbol(comptime dll: Bytes, name: [*:0]const u8) ?*anyopaque {
-    const api = Win;
-    const module = api.GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral(dll)) orelse return null;
-    return api.GetProcAddress(module, name);
+/// Windows only: an export of a module this process has already loaded.
+pub fn moduleSymbol(comptime dll: Bytes, name: [*:0]const u8) ?*anyopaque {
+    const module = Win.GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral(dll)) orelse return null;
+    return Win.GetProcAddress(module, name);
 }
 
 // The iterable directory is synchronous, as required by Io.Threaded.
@@ -467,7 +467,10 @@ pub const IntervalTimer = extern struct {
     it_value: std.c.timeval = .{ .sec = 0, .usec = 0 },
 };
 pub extern "c" fn setitimer(which: c_int, timer: *const IntervalTimer, old: ?*IntervalTimer) c_int;
-pub extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
+// Type checks never link, so an undefined import would only show up on a Windows machine.
+pub const dlsym = if (os == .windows) @compileError("Windows has no dlsym; use moduleSymbol") else struct {
+    extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
+}.dlsym;
 pub extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*const anyopaque, newlen: usize) c_int;
 pub extern "c" fn siglongjmp(*[32]u64, c_int) noreturn;
 pub extern "c" fn posix_spawn(pid: *c_int, path: [*:0]const u8, actions: ?*anyopaque, attr: ?*anyopaque, argv: [*]const ?[*:0]const u8, envp: [*]const ?[*:0]const u8) c_int;

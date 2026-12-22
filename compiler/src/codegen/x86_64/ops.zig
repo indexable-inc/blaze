@@ -62,6 +62,7 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
         else => unreachable,
     }
     if (byte) try b.appendSlice(a, &.{ 0x0f, 0xb6, 0xc0 });
+    if (word) try b.appendSlice(a, &.{ 0x0f, 0xb7, 0xc0 });
 }
 
 fn cmpxchg(c: anytype, rex: u8, byte: bool, word: bool) !void {

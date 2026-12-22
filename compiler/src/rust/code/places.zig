@@ -92,6 +92,9 @@ pub const Slot = struct {
     id: u32,
     t: ty.Ty,
     derefs: u32 = 0,
+    // Slot construction also runs during frame planning. Keep the original
+    // path so pointer loads occur at the use, after the field offset.
+    indirect: ?struct { root: ty.Ty, path: g.Range, before: u32 } = null,
     record_float: bool = false,
     variant: ?u32 = null,
     offset: ?u32 = null,
@@ -102,9 +105,13 @@ pub const Slot = struct {
         const local = @backingInt(p.local);
         if (local >= c.body.locals.len) return error.InvalidLocal;
         var s = Slot{ .id = local * lower.stride, .t = c.body.locals[local].ty };
-        for (try lower.range(g.Projection, c.body.projections, p.path)) |proj| switch (proj) {
+        for (try lower.range(g.Projection, c.body.projections, p.path), 0..) |proj, i| switch (proj) {
             .deref => {
-                if (s.offset != null) return error.GapNestedDeref;
+                if (s.index != null or s.trim != null) return error.GapNestedDeref;
+                if (s.indirect) |*chain| {
+                    chain.path.len = p.path.start + @as(u32, @intCast(i)) + 1 - chain.path.start;
+                    s.offset = null;
+                }
                 if (slices.fat(c.ts, s.t)) {
                     if (s.derefs != 0) return error.GapNestedSlice;
                 } else try thinWith(c.ts, s.t, c.records);
@@ -123,7 +130,9 @@ pub const Slot = struct {
                     }
                     if (record.info.size > 16 or s.derefs != 0) {
                         if (field.index >= record.fields.len or record.fields[field.index] != field.ty) return error.InvalidField;
-                        s.offset = @intCast(record.info.offsets[field.index]);
+                        if (s.indirect == null) s.indirect = .{ .root = s.t, .path = .{ .start = p.path.start + @as(u32, @intCast(i)), .len = 0 }, .before = s.derefs };
+                        const off = std.math.cast(u32, record.info.offsets[field.index]) orelse return error.FieldOffsetOverflow;
+                        s.offset = std.math.add(u32, s.offset orelse 0, off) catch return error.FieldOffsetOverflow;
                         s.t = field.ty;
                         continue;
                     }
@@ -185,13 +194,32 @@ pub const Slot = struct {
         return if (s.index) |idx| idx.address(c, base, s) else base;
     }
     fn baseAddress(s: Slot, c: *C) !V {
-        if (s.derefs == 0) {
+        const chain = s.indirect orelse return s.rootAddress(c, s.derefs);
+        var ptr = try s.rootAddress(c, chain.before);
+        var t = chain.root;
+        for (try lower.range(g.Projection, c.body.projections, chain.path)) |proj| switch (proj) {
+            .field => |field| {
+                const record = try records_api.lookup(c.records, t);
+                const off = std.math.cast(u32, record.info.offsets[field.index]) orelse return error.FieldOffsetOverflow;
+                if (off != 0) ptr = try c.b.add(ptr, try c.b.constU64(off));
+                t = field.ty;
+            },
+            .deref => {
+                ptr = try c.b.load64(ptr, 0);
+                t = try pointee(c.ts, t);
+            },
+            .index, .constant_index, .subslice, .downcast => return error.GapNestedDeref,
+        };
+        return ptr;
+    }
+    fn rootAddress(s: Slot, c: *C, depth: u32) !V {
+        if (depth == 0) {
             const homes = c.homes orelse return error.MissingHome;
             if (homes[s.id].base == ssa.NONE) return error.MissingHome;
             return homes[s.id].address(c.b);
         }
         var ptr = try c.read(s.id);
-        for (1..s.derefs) |_| ptr = try c.b.load64(ptr, 0);
+        for (1..depth) |_| ptr = try c.b.load64(ptr, 0);
         return ptr;
     }
     pub fn readPair(s: Slot, c: *C) !@import("wide.zig").Pair {
@@ -303,6 +331,7 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
 pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     try thinWith(c.ts, dest.t, c.records);
     const v = switch (r) {
+        .thread_local => |def| try lower.constants.threadAddress(c, dest.t, def),
         inline .binary, .unchecked => |op| if (op.op == .offset) try arrays.offsetPointer(c, dest.t, op.lhs, op.rhs) else return error.GapPointerRvalue,
         .use => |op| blk: {
             if (try c.operandType(op) != dest.t) return error.PointerTypeMismatch;

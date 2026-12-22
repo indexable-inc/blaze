@@ -31,7 +31,7 @@ fn identifier(symbol: S) !TokenTag {
 
 const Literal = @FieldType(b.Tree, "literal");
 const Quote = struct { tag: TokenTag, prefix: S = "", delimiter: u8 = '"', hashes: u8 = 0 };
-fn literal(a: A, buf: *std.ArrayList(u8), value: Literal) !TokenTag {
+pub fn literal(a: A, buf: *std.ArrayList(u8), value: Literal) !TokenTag {
     const spec: Quote = switch (value.kind) {
         .integer => .{ .tag = .int_lit, .delimiter = 0 },
         .float => .{ .tag = .float_lit, .delimiter = 0 },
@@ -251,5 +251,115 @@ pub fn checkGenerated(a: A, frames: []const S) !void {
         errdefer std.debug.print("issue {d} {any}\n", .{ row.issue, after.faults() });
         try t.expectEqual(0, after.faults().len);
         try t.expectEqual(row.structs, std.mem.countScalar(@import("../names/defs.zig").Kind, after.rows.items(.kind), .struct_));
+    }
+}
+
+pub const InputSpan = struct {
+    token: b.Span,
+    entire: ?b.Span = null,
+};
+
+/// Write a half-open token range. The caller supplies the entire group
+/// span separately because neither delimiter carries its hygiene.
+pub fn input(storage: []u8, view: tt.View, start: u32, spans: []const InputSpan) !S {
+    if (start >= view.tokens.tags.len or spans.len > view.tokens.tags.len - 1 - start) return error.InvalidMacroRange;
+    if (spans.len > 4_000_000) return error.MacroTokenBudgetExceeded;
+    const Level = struct { close: u32, offset: usize, first: u32 };
+    var levels: [256]Level = undefined;
+    var depth: usize = 0;
+    var w = b.Writer{ .rest = storage };
+    try w.number(u64, 0);
+    var count: u32 = 0;
+    for (spans, 0..) |span, n| {
+        const i = start + @as(u32, @intCast(n));
+        if (depth > 0 and levels[depth - 1].close == i) {
+            depth -= 1;
+            const level = levels[depth];
+            if (count > level.first) std.mem.writeInt(u32, storage[level.offset..][0..4], count - level.first, .little);
+            continue;
+        }
+        const tag = view.tokens.tags[i];
+        if (count >= 2_000_000) return error.MacroTokenBudgetExceeded;
+        count += 1;
+        if (view.mate[i] != i) {
+            const close = view.mate[i];
+            if (close < i or close - start >= spans.len) return error.InvalidMacroRange;
+            if (depth >= levels.len) return error.MacroGroupDepth;
+            levels[depth] = .{ .close = close, .offset = storage.len - w.rest.len + 3, .first = count };
+            depth += 1;
+            try w.tree(.{ .group = .{
+                .delimiter = switch (tag) {
+                    .l_paren => .paren,
+                    .l_brace => .brace,
+                    .l_bracket => .bracket,
+                    .open_none => .none,
+                    else => return error.InvalidMacroRange,
+                },
+                .stream = if (close == i + 1) null else @fromBackingInt(1),
+                .open = span.token,
+                .close = spans[close - start].token,
+                .entire = span.entire orelse return error.MissingMacroGroupSpan,
+            } });
+            continue;
+        }
+        const word = view.word(i);
+        if (tt.ident(tag)) {
+            try w.tree(.{ .ident = .{ .symbol = word, .prefix = if (tag == .raw_ident) .raw else .normal, .span = span.token } });
+        } else if (tag == .lifetime) {
+            if (word.len < 2 or word[0] != '\'') return error.InvalidMacroLifetime;
+            const raw = std.mem.startsWith(u8, word, "'r#");
+            try w.tree(.{ .punct = .{ .ch = '\'', .joint = true, .span = span.token } });
+            try w.tree(.{ .ident = .{ .symbol = word[if (raw) @as(usize, 3) else 1..], .prefix = if (raw) .raw else .normal, .span = span.token } });
+            count += 1;
+        } else if (@backingInt(tag) >= @backingInt(TokenTag.comma) and @backingInt(tag) <= @backingInt(TokenTag.caret_eq)) {
+            if (word.len == 0 or word.len > 3) return error.InvalidBridgePunctuation;
+            for (word, 0..) |ch, j| try w.tree(.{ .punct = .{ .ch = ch, .joint = j + 1 < word.len or (n + 1 < spans.len and view.origin(i).joint), .span = span.token } });
+            count += @intCast(word.len - 1);
+        } else if (@backingInt(tag) >= @backingInt(TokenTag.int_lit) and @backingInt(tag) <= @backingInt(TokenTag.raw_c_str_lit)) {
+            try w.tree(.{ .literal = try @import("text.zig").literal(word, span.token) });
+        } else return error.UnsupportedMacroInputToken;
+    }
+    if (depth != 0) return error.InvalidMacroRange;
+    if (count > 2_000_000) return error.MacroTokenBudgetExceeded;
+    std.mem.writeInt(u64, storage[0..8], count, .little);
+    return storage[0 .. storage.len - w.rest.len];
+}
+
+pub fn fixtureInput(a: A, source: S) !S {
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    const view = try tt.lex(a, symbols, source, .rust2021);
+    const one: b.Span = @fromBackingInt(1);
+    const spans = try a.alloc(InputSpan, view.tokens.tags.len - 1);
+    @memset(spans, .{ .token = one, .entire = one });
+    return input(try a.alloc(u8, 4096), view, 0, spans);
+}
+
+test "rust.host compiler token ranges round trip groups, suffixes, lifetimes and raw names" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    const source = "(r#match::item('a, [1.0e-3f64,0x1_au32]))";
+    const view = try tt.lex(a, symbols, source, .rust2021);
+    const n = view.tokens.tags.len - 1;
+    const spans = try a.alloc(InputSpan, n);
+    const origins = try a.alloc(Tokens.Origin, n);
+    for (spans, origins, 0..) |*span, *origin, i| {
+        const token: u32 = @intCast(i);
+        span.* = .{ .token = @fromBackingInt(token + 1), .entire = @fromBackingInt(token + 1) };
+        origin.* = view.origin(token);
+    }
+    var storage: [2048]u8 = undefined;
+    try t.expectError(error.InvalidMacroRange, input(&storage, view, 0, spans[0 .. n - 1]));
+    try t.expectError(error.InvalidMacroRange, input(&storage, view, 1, spans[1..]));
+    const frame = try input(&storage, view, 0, spans);
+    const out = try tokens(a, symbols, frame, origins, origins[0]);
+    try t.expectEqualSlices(TokenTag, view.tokens.tags, out.tags);
+    for (origins, out.origin.?[0..n], 0..) |want, got, i| {
+        try t.expectEqualDeep(want.span, got.span);
+        try t.expectEqualStrings(symbols.get(view.tokens.text[i]), symbols.get(out.text[i]));
     }
 }

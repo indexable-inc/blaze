@@ -238,6 +238,7 @@ pub fn coherence(q: anytype, d: Def) Error!void {
         while (candidates.next()) |other| {
             if (d.crate == other.crate and other.index >= d.index) continue;
             const j = try q.impl(other);
+            if (types.match.apart(q.types, tr.args, j.trait.?.args)) continue;
             const opposite = j.trait.?.polarity != tr.polarity;
             if (!opposite and flags.marker) continue;
             if (!opposite and (i.has_defaults or j.has_defaults)) {
@@ -262,7 +263,9 @@ pub fn coherence(q: anytype, d: Def) Error!void {
         for (i.items) |item| try names.put(a, Member.key(q, item), item);
         for (q.inherentImpls(key)) |other| {
             if (d.crate == other.crate and other.index >= d.index) continue;
-            for ((try q.impl(other)).items) |item| {
+            const j = try q.impl(other);
+            if (types.match.apart(q.types, i.self, j.self)) continue;
+            for (j.items) |item| {
                 const duplicate = names.get(Member.key(q, item)) orelse continue;
                 if (overlaps(q, d, other) catch |err| return propagate(q, d, err)) return q.fail(duplicate, "E0592");
                 break;

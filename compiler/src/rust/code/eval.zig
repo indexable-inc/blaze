@@ -368,7 +368,7 @@ pub const Frame = struct {
                 if (val.t != arr.elem) return error.InvalidArrayElement;
                 for (0..arr.len) |i| try self.write(try arr.at(self.mem, dst.address, i), val.bits);
             },
-            .thread_local => return error.GapThreadLocal,
+            .thread_local => |def| try self.loaded.threadAddressEval(self, dst, def),
             .discriminant => |src| try self.write(dst, try enums.evalDiscriminant(self, try self.place(src))),
             .aggregate => |ag| {
                 if (ag.kind == .tuple) return records.evalTuple(self, dst, ag.fields);
@@ -559,6 +559,7 @@ pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, 
     defer functions.deinit(a);
     var loaded: constants.Loaded = .{ .pool = opts.pool };
     defer loaded.pointers.deinit(a);
+    defer loaded.threads.deinit(a);
     var remaining = fuel;
     var mem: memory.Memory = .{};
     defer mem.deinit(a);

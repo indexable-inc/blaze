@@ -23,7 +23,7 @@ pub fn finish(h: *Hash) Digest {
     h.final(&digest);
     return digest;
 }
-fn fileHash(io: std.Io, dir: Dir, path: S) !Digest {
+pub fn fileHash(io: std.Io, dir: Dir, path: S) !Digest {
     const file = try dir.openFile(io, path, .{ .follow_symlinks = false });
     defer file.close(io);
     var h = Hash.init(.{});
@@ -71,8 +71,10 @@ pub fn snapshot(a: A, io: std.Io, path: S) !Digest {
 pub const Image = struct {
     module_id: Digest,
     library: S,
+    reads: []const S,
     source: S,
     runtime: Runtime,
+    program: ?host.Program = null,
 };
 
 const Transcript = @import("records.zig").Transcript;
@@ -84,23 +86,46 @@ pub const Cache = struct {
     records: std.AutoHashMapUnmanaged(Digest, Record) = .empty,
     executions: usize = 0,
 
+    /// Only read stored transcripts. Never start a guest.
+    replay: bool = false,
+    /// Granted files and trees cannot change while this cache lives, so each
+    /// is hashed once. Output directories are checked on every use.
+    immutable: bool = false,
+    hashes: std.StringHashMapUnmanaged(Digest) = .empty,
+
     batches: std.AutoHashMapUnmanaged(Digest, host.batch.Response) = .empty,
 
+    pub fn hashed(self: *Cache, a: A, path: S, kind: enum { file, tree }) !Digest {
+        if (self.immutable) if (self.hashes.get(path)) |digest| return digest;
+        const digest = switch (kind) {
+            .file => try fileHash(self.runner.io, Dir.cwd(), path),
+            .tree => try snapshot(a, self.runner.io, path),
+        };
+        if (self.immutable) try self.hashes.put(self.arena, try self.arena.dupe(u8, path), digest);
+        return digest;
+    }
+
     fn inputs(self: *Cache, a: A, library: S, source: S, out: S, env: []const Env, pin: ?Digest) !Digest {
-        const io = self.runner.io;
         var h = Hash.init(.{});
         for ([_]S{ self.runner.worker, library }) |path| {
             add(&h, path);
-            add(&h, &try fileHash(io, Dir.cwd(), path));
+            add(&h, &try self.hashed(a, path, .file));
+        }
+        if (self.runner.program) |program| {
+            add(&h, "program");
+            if (program.rustc) |path| {
+                add(&h, path);
+                add(&h, &try self.hashed(a, path, .file));
+            }
         }
         add(&h, source);
-        add(&h, &try snapshot(a, io, source));
+        add(&h, &try self.hashed(a, source, .tree));
         var count: [8]u8 = undefined;
         std.mem.writeInt(u64, &count, self.runner.reads.len, .little);
         add(&h, &count);
         for (self.runner.reads) |path| {
             add(&h, path);
-            add(&h, &try snapshot(a, io, path));
+            add(&h, &try self.hashed(a, path, .tree));
         }
         add(&h, out);
         add(&h, if (pin) |id| &id else "");
@@ -148,6 +173,15 @@ pub const Cache = struct {
         const a = tmp.allocator();
         const io = self.runner.io;
         const out = image.runtime.out_dir;
+        // Grants are per script. The next package must not inherit this one's roots.
+        const previous = self.runner.reads;
+        const program = self.runner.program;
+        defer {
+            self.runner.reads = previous;
+            self.runner.program = program;
+        }
+        self.runner.reads = image.reads;
+        self.runner.program = image.program;
         var identity = Hash.init(.{});
         add(&identity, "script-v1");
         add(&identity, &image.module_id);
@@ -160,6 +194,7 @@ pub const Cache = struct {
         }
         const saved = if (self.store) |dir| try Transcript.load(self.arena, dir, io, key) else null;
         var result = if (saved) |entry| try self.runner.parse(self.arena, out, entry.stdout, entry.stderr) else blk: {
+            if (self.replay) return error.MissingHostTranscript;
             var root = try Dir.cwd().openDir(io, out, .{ .iterate = true, .follow_symlinks = false });
             defer root.close(io);
             var it = root.iterate();
@@ -216,32 +251,68 @@ pub const Cache = struct {
     /// scripts, never from a sibling or an ambient environment variable.
     pub fn execute(self: *Cache, a: A, compiler: Digest, units: []const Unit, targets: []const bool, images: []const ?Image) ![]const ?host.Output {
         if (images.len != units.len) return error.InvalidHostImageCount;
+        const Given = struct {
+            images: []const ?Image,
+            pub fn image(given: @This(), _: []const Unit, index: usize, _: Digest) !?Image {
+                return given.images[index] orelse error.MissingBuildScriptImage;
+            }
+            pub fn refused(_: @This(), _: usize, err: anyerror) !void {
+                return err;
+            }
+        };
+        for (units, images) |unit, image| {
+            if (image != null and unit.target.kind != .build) return error.UnexpectedHostImage;
+        }
+        return self.collect(a, compiler, units, targets, Given{ .images = images });
+    }
+
+    /// Like execute, for a supply that can only name a script's image once its
+    /// key is known. `supply.refused` decides whether a failed script ends the
+    /// run. When it returns, that script and everything that needs its output
+    /// stay null.
+    pub fn collect(self: *Cache, a: A, compiler: Digest, units: []const Unit, targets: []const bool, supply: anytype) ![]const ?host.Output {
         const need = try required(a, units, targets);
         const outputs = try a.alloc(?host.Output, units.len);
         const metadata = try a.alloc(?[]const Env, units.len);
         @memset(outputs, null);
         @memset(metadata, null);
-        var planner = host.modules.Planner{ .a = a, .io = self.runner.io, .compiler = compiler };
+        var planner = host.modules.Planner{ .a = a, .io = self.runner.io, .compiler = compiler, .cache = self };
         const ids = try a.alloc(Digest, units.len);
-        for (units, images, 0..) |unit, maybe, index| {
+        const ready = try a.alloc(bool, units.len);
+        @memset(ready, false);
+        for (units, 0..) |unit, index| {
             if (!need[index]) continue;
             const completed = if (unit.build_script) |id| blk: {
                 if (id >= index) return error.InvalidBuildOrder;
-                break :blk (outputs[id] orelse return error.MissingBuildScriptOutput).digest;
+                break :blk (outputs[id] orelse continue).digest;
             } else null;
-            ids[index] = try planner.next(unit, ids[0..index], completed);
-            if (unit.target.kind != .build) {
-                if (maybe != null) return error.UnexpectedHostImage;
-                continue;
+            for (unit.dependencies) |dep| {
+                if (!ready[dep.unit]) break;
+            } else {
+                ids[index] = try planner.next(unit, ids[0..index], completed);
+                ready[index] = true;
             }
-            const image = maybe orelse return error.MissingBuildScriptImage;
-            if (!std.mem.eql(u8, &ids[index], &image.module_id)) return error.StaleHostModule;
-            if (!std.mem.eql(u8, unit.package.dir, image.source)) return error.ManifestGrantMismatch;
-            const env = try unit.scriptEnvironment(a, image.runtime, metadata[0..index]);
-            const result = try self.script(image, env);
-            outputs[index] = result;
-            metadata[index] = try result.metadata(a);
+            if (!ready[index] or unit.target.kind != .build) continue;
+            for (unit.metadata_sources) |src| {
+                if (outputs[src.script] == null) break;
+            } else {
+                const result = self.supplied(a, units, index, ids[index], metadata, supply) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    try supply.refused(index, err);
+                    continue;
+                } orelse continue;
+                outputs[index] = result;
+                metadata[index] = try result.metadata(a);
+            }
         }
         return outputs;
+    }
+
+    fn supplied(self: *Cache, a: A, units: []const Unit, index: usize, id: Digest, metadata: []const ?[]const Env, supply: anytype) !?host.Output {
+        const unit = units[index];
+        const image = try supply.image(units, index, id) orelse return null;
+        if (!std.mem.eql(u8, &id, &image.module_id)) return error.StaleHostModule;
+        if (!std.mem.eql(u8, unit.package.dir, image.source)) return error.ManifestGrantMismatch;
+        return try self.script(image, try unit.scriptEnvironment(a, image.runtime, metadata[0..index]));
     }
 };

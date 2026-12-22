@@ -190,6 +190,17 @@ pub fn publish(a: A, module: *const ssa.Module) !jit.JitArena {
     return publishAbi(a, module, host_abi);
 }
 
+// `.c` is the host's convention, so it calls code built for any other target wrongly.
+pub fn callerConvention(comptime target: Target) std.lang.CallingConvention {
+    return switch (target) {
+        .sysv => .{ .x86_64_sysv = .{} },
+        .win64 => .{ .x86_64_win = .{} },
+        .apple_arm64 => .{ .aarch64_aapcs_darwin = .{} },
+        // Zig has no AAPCS call on Darwin. The two agree while every stack argument is 8 bytes wide.
+        .aapcs64 => if (host.os.tag.isDarwin()) .c else .{ .aarch64_aapcs = .{} },
+    };
+}
+
 pub fn publishAbi(a: A, module: *const ssa.Module, comptime abi: Target) !jit.JitArena {
     if (comptime jit.arm_host) {
         var image = try @import("../../codegen/aarch64.zig").compileForTest(a, module);
@@ -486,7 +497,7 @@ pub fn checkC(comptime convention: Target, ts: ty.Types, target: usize, kinds: [
     const id = try module.addFunction(a, try api.lowerWith(a, ts, &caller, .{ .c_abi = abi, .target = convention }));
     var code = try publishAbi(a, &module, convention);
     defer code.deinit();
-    const run = try code.getFn(*const fn (usize, u64, u64) callconv(if (convention == .win64) .{ .x86_64_win = .{} } else .c) u64, id);
+    const run = try code.getFn(*const fn (usize, u64, u64) callconv(callerConvention(convention)) u64, id);
     var prng = std.Random.DefaultPrng.init(seed);
     const rng = prng.random();
     for (0..2048) |_| {
@@ -593,5 +604,9 @@ test {
 
 test {
     _ = @import("intrinsics_test.zig");
+    _ = @import("atomic_test.zig");
+    _ = @import("constants.zig");
+    _ = @import("records.zig");
+    _ = @import("../../codegen/macho.zig");
     _ = @import("../../codegen/elf64.zig");
 }

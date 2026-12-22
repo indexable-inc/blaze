@@ -134,15 +134,10 @@ pub const Example = struct {
     }
 };
 
-fn label(ts: ty.Types, q: *DB.Worker, t: ty.Term) Str {
-    const k = ts.get(t);
-    return switch (k) {
-        .prim => |p| @tagName(p),
-        .infer => |v| @tagName(v.kind),
-        inline .adt, .fn_def, .alias, .is_projection => |v| q.text(q.name(v.def)),
-        .is_trait => |v| q.text(q.name(v.trait)),
-        else => @tagName(k),
-    };
+fn label(a: A, ts: ty.Types, q: *DB.Worker, t: ty.Term) !Str {
+    var out = std.Io.Writer.Allocating.init(a);
+    rust.types.show.write(&out.writer, ts, q, t) catch return error.OutOfMemory;
+    return out.written();
 }
 
 // Expanded bodies have no source-byte throughput. Report the outer call site
@@ -243,8 +238,8 @@ const Lane = struct {
         const place = root.row(target.def).place;
         var sample = if (fault) |f| try excerpt(root, f.origin.place, null, target.x) else if (target.x.line != 0) target.x else try excerpt(root, place, null, target.x);
         if (fault) |f| {
-            if (f.a != ty.Term.err) sample.left = label(ts, &l.q, f.a);
-            if (sample.left.len != 0 and f.b != ty.Term.err) sample.right = label(ts, &l.q, f.b);
+            if (f.a != ty.Term.err) sample.left = try label(l.scratch.allocator(), ts, &l.q, f.a);
+            if (sample.left.len != 0 and f.b != ty.Term.err) sample.right = try label(l.scratch.allocator(), ts, &l.q, f.b);
         }
         try r.bodies.note(keep, reason, sample);
     }
