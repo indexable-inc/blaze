@@ -242,7 +242,7 @@ pub const World = struct {
             return null;
         }
     };
-    pub fn implsOf(w: *World, tr: Def, key: q.SelfKey) Iterator {
+    pub fn implsOf(w: *World, _: ?@import("../../ids.zig").Crate, tr: Def, key: q.SelfKey) Iterator {
         return .{ .w = w, .tr = tr, .key = key };
     }
 };

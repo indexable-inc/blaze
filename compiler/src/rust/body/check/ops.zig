@@ -597,7 +597,7 @@ fn enumCast(c: anytype, d: @import("../../ids.zig").Def) !bool {
     }
     if (c.q.lang(.drop)) |tr| {
         if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
-        var it = c.q.implsOf(tr, .{ .def = d });
+        var it = c.q.implsOf(c.table.home, tr, .{ .def = d });
         while (it.next()) |imp| {
             const rule = try c.q.impl(imp);
             const self = c.ts.get(rule.self);

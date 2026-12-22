@@ -1101,8 +1101,7 @@ pub fn Solver(comptime Q: type) type {
         /// Whether the only impl that can still apply gives another value whatever the variables are:
         /// `<G<?T> as Tr>::X` is an `A<_>`, not a `B`, before anything says that `?T: Tr`.
         fn contradicts(s: *Self, id: Def, tr: Def, trait_args: Term, p: @FieldType(ty.Kind, "is_projection")) anyerror!bool {
-            // Without a crate that is checked, as for coherence, another crate may still add an impl.
-            if (p.term.sort != .ty or s.table.home == null or s.ts.tag(s.table.shallow(p.term.term())) == .infer) return false;
+            if (p.term.sort != .ty or s.table.home == null or s.table.intercrate or s.ts.tag(s.table.shallow(p.term.term())) == .infer) return false;
             const imp = try s.q.impl(id);
             if (!imp.settles(s.q, id, imp.provides(s.q, p.def))) return false;
             const snap = s.table.snapshot();
@@ -1292,15 +1291,9 @@ pub fn Solver(comptime Q: type) type {
                 }
             }
             if (!local or s.q.db.index.unplaced.items.len != 0) return false;
-            var it = s.q.implsOf(tr, query.SelfKey.of(s.ts, args[0].term()));
+            var it = s.q.implsOf(s.table.home, tr, query.SelfKey.of(s.ts, args[0].term()));
             while (it.next()) |id| if (((try s.q.impl(id)).trait orelse return error.InherentInTraitIndex).polarity == .positive) return false;
             return true;
-        }
-        /// The session also holds crates that the checked one does not use. They cannot decide a goal
-        /// without variables, by the orphan rules, so answers to those are still shared.
-        fn sees(s: *Self, id: Def) bool {
-            const home = s.table.home orelse return true;
-            return if (comptime @hasDecl(@TypeOf(s.q.*), "sees")) s.q.sees(home, id) else true;
         }
         /// What the chosen impl has for the item `d` of `tr`. Null means the trait's default.
         fn given(s: *Self, tr: Def, trait_args: Term, inst: Instance, d: Def, args: Term) anyerror!?Instance {
@@ -1702,19 +1695,18 @@ pub fn Solver(comptime Q: type) type {
             var shared: std.ArrayList(?Term) = .empty;
             defer shared.deinit(s.table.a);
             var many = false;
-            var it = s.q.implsOf(tr, query.SelfKey.of(ts, self));
+            var it = s.q.implsOf(s.table.home, tr, query.SelfKey.of(ts, self));
             var receiver = false;
             if (comptime witness.known(Q)) if (ts.tag(self) == .via) {
                 const w = ts.field(self, .via, .witness);
                 switch (try witness.source(s.q, s.table.a, tr, w)) {
                     .refused, .fixed => return null,
-                    .witness => it = s.q.witnessImpls(s.q.parent(w) orelse .none, s.q.name(w)),
+                    .witness => it = s.q.witnessImpls(s.table.home, s.q.parent(w) orelse .none, s.q.name(w)),
                     .receiver => receiver = true,
                 }
             };
             if (ts.tag(self) != .via) it.want = .of(s.table, args);
             while (it.next()) |id| {
-                if (!s.sees(id)) continue;
                 const header = (try s.q.impl(id)).trait orelse return error.InherentInTraitIndex;
                 if (header.def != tr) continue;
                 it.learn(.of(s.table, header.args));
@@ -1778,11 +1770,11 @@ pub fn Solver(comptime Q: type) type {
         /// with that impl's arguments. It comes before the trait's default.
         pub fn inherited(s: *Self, tr: Def, args: Term, child: Def, item: Def) anyerror!?Instance {
             const key = query.SelfKey.of(s.ts, s.ts.items(args)[0].term());
-            var it = s.q.implsOf(tr, key);
+            var it = s.q.implsOf(s.table.home, tr, key);
             var found: ?Instance = null;
             var parent: ?Def = null;
             while (it.next()) |id| {
-                if (id == child or !s.sees(id)) continue;
+                if (id == child) continue;
                 const imp = try s.q.impl(id);
                 if (!imp.has_defaults) continue;
                 const member = imp.provides(s.q, item) orelse continue;
@@ -1859,16 +1851,16 @@ pub fn Solver(comptime Q: type) type {
             // A rigid parameter or alias can match only blanket impls: `match.header` refuses any other
             // self type. Inference variables still need the unrestricted iterator.
             var it = if (comptime @hasField(@TypeOf(s.q.*), "db")) switch (s.ts.tag(self)) {
-                .param, .placeholder, .alias => s.q.blanketImpls(tr),
+                .param, .placeholder, .alias => s.q.blanketImpls(s.table.home, tr),
                 .via => switch (s.ts.tag(s.ts.field(self, .via, .ty))) {
                     // What T gets from a bound may be a blanket impl.
-                    .param, .placeholder, .alias => s.q.blanketImpls(tr),
-                    else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),
+                    .param, .placeholder, .alias => s.q.blanketImpls(s.table.home, tr),
+                    else => s.q.implsOf(s.table.home, tr, query.SelfKey.of(s.ts, self)),
                 },
-                else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),
-            } else s.q.implsOf(tr, query.SelfKey.of(s.ts, self));
+                else => s.q.implsOf(s.table.home, tr, query.SelfKey.of(s.ts, self)),
+            } else s.q.implsOf(s.table.home, tr, query.SelfKey.of(s.ts, self));
             if (comptime witness.known(Q)) if (named) |w| {
-                it = s.q.witnessImpls(s.q.parent(w) orelse .none, s.q.name(w));
+                it = s.q.witnessImpls(s.table.home, s.q.parent(w) orelse .none, s.q.name(w));
             };
             // Shapes are of headers as written, for T and not for `T via W`.
             if (s.ts.tag(self) != .via) it.want = .of(s.table, args);
@@ -1885,8 +1877,6 @@ pub fn Solver(comptime Q: type) type {
             var held: ?infer.Snapshot = null;
             defer if (held) |h| s.table.rollback(h);
             while (it.next()) |id| {
-                // Before anything is asked of it: what is wrong with an impl of a crate above says nothing here.
-                if (!s.sees(id)) continue;
                 const imp = try s.q.impl(id);
                 const header = imp.trait orelse return error.InherentInTraitIndex;
                 if (header.def != tr) continue;

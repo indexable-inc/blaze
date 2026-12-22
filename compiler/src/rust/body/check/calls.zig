@@ -1191,7 +1191,7 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
                 return it.remaining;
             }
         };
-        pub fn implsOf(_: *Self, d: Def, _: query.SelfKey) Iter {
+        pub fn implsOf(_: *Self, _: ?ids.Crate, d: Def, _: query.SelfKey) Iter {
             return .{ .remaining = if (d == tr) rule else null };
         }
     };

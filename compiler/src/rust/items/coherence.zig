@@ -194,7 +194,8 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     try local.init(a);
     defer local.deinit();
     const ts: ty.Types = .{ .global = q.types.global, .local = &local };
-    var table: types.infer.Table = .init(a, ts, null);
+    var table: types.infer.Table = .init(a, ts, first.owner());
+    table.intercrate = true;
     defer table.deinit();
     var cache: types.solve.Cache = .{};
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, .no_args);
@@ -316,7 +317,7 @@ fn denied(q: anytype, solver: anytype, d: Def, goal: ty.Term, given: []const ty.
     const g = solver.ts.get(asked);
     if (g != .is_trait or g.is_trait.regions != 0 or g.is_trait.polarity != .positive) return false;
     if (!@import("data.zig").hasFeature(q, rootOf(q, d), "with_negative_coherence")) return false;
-    var it = q.implsOf(g.is_trait.trait, query.SelfKey.of(solver.ts, solver.ts.items(g.is_trait.args)[0].term()));
+    var it = q.implsOf(d.owner(), g.is_trait.trait, query.SelfKey.of(solver.ts, solver.ts.items(g.is_trait.args)[0].term()));
     each: while (it.next()) |id| {
         const header = (try q.impl(id)).trait orelse return error.InherentInTraitIndex;
         if (header.polarity != .negative) continue;
@@ -390,7 +391,7 @@ fn reachable(q: anytype, solver: anytype, d: Def, fact: ty.Term, input: ty.Term,
     if (p.trait.crate != d.crate or q.kind(p.trait) != .trait or q.langOf(p.trait) != null or (try q.trait(p.trait)).flags.auto) return true;
     const integers = ts.items(try table.resolve(ts.field(fact, .is_trait, .args)));
     for (ts.items(p.args)) |arg| if (std.mem.indexOfScalar(ty.Arg, integers, arg) == null) return true;
-    var it = q.implsOf(p.trait, query.SelfKey.of(ts, ts.items(p.args)[0].term()));
+    var it = q.implsOf(d.owner(), p.trait, query.SelfKey.of(ts, ts.items(p.args)[0].term()));
     each: while (it.next()) |id| {
         const header = (try q.impl(id)).trait orelse return error.InherentInTraitIndex;
         if (header.polarity != .positive) continue;
@@ -443,7 +444,7 @@ pub fn coherence(q: anytype, d: Def) Error!void {
     }
     if (i.trait) |tr| {
         const flags = (try q.trait(tr.def)).flags;
-        var candidates = q.implsOf(tr.def, key);
+        var candidates = q.implsOf(d.owner(), tr.def, key);
         while (candidates.next()) |other| {
             if (d == other or d.crate < other.crate) continue;
             const j = try q.impl(other);
@@ -519,7 +520,7 @@ fn overrides(q: anytype, child: *const query.Impl, parent: Def, general: *const 
 
 pub fn inheritedMembers(q: anytype, d: Def, i: *const query.Impl, out: *Members) Error!void {
     const tr = i.trait.?;
-    var candidates = q.implsOf(tr.def, query.SelfKey.of(q.types, i.self));
+    var candidates = q.implsOf(d.owner(), tr.def, query.SelfKey.of(q.types, i.self));
     while (candidates.next()) |parent| {
         if (parent == d) continue;
         const general = try q.impl(parent);

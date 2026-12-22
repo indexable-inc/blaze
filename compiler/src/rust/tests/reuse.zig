@@ -321,7 +321,7 @@ test "rust.reuse after any edits the report is that of a check from nothing" {
 
 fn readTwo(_: A, name: S) !S {
     return if (std.mem.eql(u8, name, "below.rs"))
-        "#![no_core] " ++ prelude ++ "#[lang=\"copy\"] pub trait Copy {} #[lang=\"drop\"] pub trait Drop { fn drop(&mut self); } pub trait Has { fn has(&self) -> i32; } pub struct Held; impl Has for Held { fn has(&self) -> i32 { 1 } } pub fn held<T: Has>(x: &T) -> i32 { x.has() } pub fn all() -> i32 { held(&Held) } pub struct Ref<'a>(&'a i32); impl<'a> Has for Ref<'a> { fn has(&self) -> i32 { *self.0 } } pub fn one<'a>(x: &'a i32) -> i32 { held(&Ref(x)) }"
+        "#![no_core] " ++ prelude ++ "#[lang=\"copy\"] pub trait Copy {} #[lang=\"drop\"] pub trait Drop { fn drop(&mut self); } pub trait Has { fn has(&self) -> i32; fn more(&self) -> i32 { self.has() } } pub struct Held; impl Has for Held { fn has(&self) -> i32 { 1 } } pub fn held<T: Has>(x: &T) -> i32 { x.has() } pub fn all() -> i32 { held(&Held) } pub struct Ref<'a>(&'a i32); impl<'a> Has for Ref<'a> { fn has(&self) -> i32 { *self.0 } } pub fn one<'a>(x: &'a i32) -> i32 { held(&Ref(x)) } pub trait Two {} impl<T: Has> Two for T {} pub struct Other; impl Two for Other {}"
     else
         "pub struct Own<T>(T); impl<T> below::Has for Own<Self> { fn has(&self) -> i32 { 1 } } pub fn above() -> i32 { below::held(&below::Held) }";
 }

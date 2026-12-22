@@ -85,9 +85,10 @@ pub const Table = struct {
     /// `'static` then compares as erased, and whoever relies on it owes it.
     erased: bool = false,
     /// The crate whose source is checked. An impl that it cannot see settles nothing there. Null when
-    /// instances from every crate meet, as in codegen, or a crate that is not known yet can add an impl, as for
-    /// coherence.
+    /// instances from every crate meet, as in codegen.
     home: ?ids.Crate,
+    /// For coherence: a crate that nobody knows yet can still add an impl.
+    intercrate: bool = false,
     universe: u32 = 0,
     rows: std.MultiArrayList(Row) = .empty,
     log: std.ArrayList(Undo) = .empty,

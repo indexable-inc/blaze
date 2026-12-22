@@ -19,7 +19,7 @@ pub fn find(a: A, ts: ty.Types, q: anytype, cache: *solve.Cache, owner: Def, t: 
     if (comptime @TypeOf(q) == @TypeOf(null)) return null;
     if (comptime !@hasDecl(std.meta.Child(@TypeOf(q)), "suspended")) return null;
     if (t.closures.len == 0) return null;
-    var circles: Circles(@TypeOf(q)) = .{ .a = a, .q = q };
+    var circles: Circles(@TypeOf(q)) = .{ .a = a, .q = q, .home = owner.owner() };
     if (!try circles.from(owner)) return null;
     var table = infer.Table.init(a, ts, owner.owner());
     table.erased = true;
@@ -43,6 +43,7 @@ fn Circles(comptime Q: type) type {
         const S = @This();
         a: A,
         q: Q,
+        home: @import("../ids.zig").Crate,
         /// Whether the body is one that the walk is in. The others lead to no circle.
         inside: std.AutoHashMapUnmanaged(Def, bool) = .empty,
         depth: u32 = 0,
@@ -71,7 +72,7 @@ fn Circles(comptime Q: type) type {
             }
             const parent = s.q.parent(owner) orelse return s.own(owner);
             if (s.q.kind(parent) != .trait) return s.own(owner);
-            var impls = s.q.implsOf(parent, .any);
+            var impls = s.q.implsOf(s.home, parent, .any);
             while (impls.next()) |i| if ((try s.q.impl(i)).provides(s.q, owner)) |d| if (try s.own(d)) return true;
             return s.own(owner);
         }

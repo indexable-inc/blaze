@@ -143,7 +143,7 @@ pub const Facts = struct {
         const info = try solver.q.adt(ts.get(v).adt.def);
         if (info.flags.manually_drop) return .move;
         if (info.flags.owned_box) return .drop;
-        var impls = solver.q.implsOf(solver.q.lang(.drop).?, .of(ts, v));
+        var impls = solver.q.implsOf(solver.table.home, solver.q.lang(.drop).?, .of(ts, v));
         if (impls.next() != null) {
             try f.destructors.put(solver.table.a, v, {});
             return .drop;

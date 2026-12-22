@@ -586,12 +586,15 @@ pub fn Database(comptime Names: type) type {
                 }
                 if (q.db.index.unplaced.items.len != 0) return error.Reported;
             }
-            pub fn implsOf(q: *Q, tr: Def, k: query.SelfKey) idx.ImplIterator {
+            /// The impls that the source of crate `home` can rely on; null for all. What is wrong with an impl of a
+            /// crate above says nothing about the ones below it, so nobody gets to ask it anything.
+            pub fn implsOf(q: *Q, home: ?ids.Crate, tr: Def, k: query.SelfKey) idx.ImplIterator {
                 std.debug.assert(q.db.indexed);
                 q.sought(if (k == .any) .all(tr) else .keyed(tr, k));
                 if (k != .any) q.sought(.keyed(tr, .any));
                 var it = q.db.index.implsOf(tr, k);
                 it.reads = q.reads;
+                it.from = q.viewer(home);
                 return it;
             }
             /// Whether `d` stands after `other`, both impls of `tr`. Two buckets can hold them, and no bucket says how
@@ -606,20 +609,22 @@ pub fn Database(comptime Names: type) type {
                 if (q.reads) |r| r.bucket(.{ key.owner, key.tag, key.payload, @backingInt(key.name) });
             }
             /// The impls that take any type.
-            pub fn blanketImpls(q: *Q, tr: Def) idx.ImplIterator {
+            pub fn blanketImpls(q: *Q, home: ?ids.Crate, tr: Def) idx.ImplIterator {
                 q.sought(.keyed(tr, .any));
                 var it = q.db.index.blanketImpls(tr);
                 it.reads = q.reads;
+                it.from = q.viewer(home);
                 return it;
             }
             pub fn witnesses(q: *Q, scope: Def, called: ids.Symbol) []const Def {
                 q.sought(.witness(scope, called));
                 return q.db.index.witnesses(scope, called);
             }
-            pub fn witnessImpls(q: *Q, scope: Def, called: ids.Symbol) idx.ImplIterator {
+            pub fn witnessImpls(q: *Q, home: ?ids.Crate, scope: Def, called: ids.Symbol) idx.ImplIterator {
                 q.sought(.witness(scope, called));
                 var it = q.db.index.witnessImpls(scope, called);
                 it.reads = q.reads;
+                it.from = q.viewer(home);
                 return it;
             }
             pub fn failedInherent(q: *Q, sym: ids.Symbol) []const Def {
@@ -630,9 +635,14 @@ pub fn Database(comptime Names: type) type {
             pub fn keptFromConstants(q: *Q, d: Def) bool {
                 return @import("data.zig").hasAttribute(q, d, .rustc_non_const_trait_method);
             }
-            /// Whether the source of crate `home` can rely on the impl `d`.
-            pub fn sees(q: *Q, home: ids.Crate, d: Def) bool {
-                return if (comptime @hasDecl(Names, "sees")) q.db.crates[@backingInt(home)].sees(d.owner()) else true;
+            fn viewer(q: *Q, home: ?ids.Crate) ?idx.Viewer {
+                if (comptime !@hasDecl(Names, "sees")) return null;
+                const One = struct {
+                    fn sees(crate: *const anyopaque, other: ids.Crate) bool {
+                        return @as(*const Names, @ptrCast(@alignCast(crate))).sees(other);
+                    }
+                };
+                return .{ .crate = q.db.crates[@backingInt(home orelse return null)], .sees = &One.sees };
             }
             pub fn inherentImpls(q: *Q, k: query.SelfKey) []const Def {
                 std.debug.assert(q.db.indexed);

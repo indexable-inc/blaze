@@ -849,7 +849,7 @@ fn ends(c: anytype, raw: T) !bool {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "implsOf")) return false;
     const v = c.ts.get(c.table.shallow(raw));
     if (v != .adt) return false;
-    var impls = c.q.implsOf(c.q.lang(.drop) orelse return false, .{ .def = v.adt.def });
+    var impls = c.q.implsOf(c.table.home, c.q.lang(.drop) orelse return false, .{ .def = v.adt.def });
     return impls.next() != null;
 }
 
