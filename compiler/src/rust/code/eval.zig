@@ -108,7 +108,7 @@ const Frame = struct {
     ts: ty.Types,
     body: *const graph.Body,
     locals: []?Pointer,
-    mem: memory.Memory = .{},
+    mem: *memory.Memory,
     fuel: *u64,
     elements: std.ArrayList(u128) = .empty,
 
@@ -205,12 +205,12 @@ const Frame = struct {
                 if (id >= self.locals.len) return error.InvalidLocal;
                 if (self.body.locals[id].ty != ty.Ty.prim(.usize)) return error.InvalidIndexType;
                 const n = try self.read(.{ .address = self.locals[id] orelse return error.DeadLocal, .t = .prim(.usize) });
-                slot = try (try self.array(slot.t)).at(&self.mem, slot.address, @intCast(n));
+                slot = try (try self.array(slot.t)).at(self.mem, slot.address, @intCast(n));
             },
             .constant_index => |ci| {
                 const arr = try self.array(slot.t);
                 if (ci.min_len > arr.len or ci.offset > arr.len) return error.OutOfBounds;
-                slot = try arr.at(&self.mem, slot.address, if (ci.from_end) arr.len - ci.offset else ci.offset);
+                slot = try arr.at(self.mem, slot.address, if (ci.from_end) arr.len - ci.offset else ci.offset);
             },
             .subslice => return error.GapIndexProjection,
             .downcast => return error.GapDowncast,
@@ -350,7 +350,7 @@ const Frame = struct {
                 try self.charge(arr.len);
                 const val = try self.operand(rep.value);
                 if (val.t != arr.elem) return error.InvalidArrayElement;
-                for (0..arr.len) |i| try self.write(try arr.at(&self.mem, dst.address, i), val.bits);
+                for (0..arr.len) |i| try self.write(try arr.at(self.mem, dst.address, i), val.bits);
             },
             .thread_local => return error.GapThreadLocal,
             .discriminant => return error.GapDiscriminant,
@@ -368,7 +368,7 @@ const Frame = struct {
                     if (val.t != arr.elem) return error.InvalidArrayElement;
                     bits.* = val.bits;
                 }
-                for (self.elements.items, 0..) |bits, i| try self.write(try arr.at(&self.mem, dst.address, i), bits);
+                for (self.elements.items, 0..) |bits, i| try self.write(try arr.at(self.mem, dst.address, i), bits);
             },
             .runtime_check => return error.GapRuntimeCheck,
         }
@@ -400,21 +400,31 @@ const Frame = struct {
         const callee = bodies.get(item) orelse return error.GapInstance;
         const operands = try range(graph.Operand, self.body.operands, call.args);
         if (operands.len != callee.args or operands.len >= callee.locals.len) return error.CallArity;
-        const args = try self.a.alloc(u128, operands.len);
-        defer self.a.free(args);
-        for (operands, args, callee.locals[1..][0..callee.args]) |op, *arg, param| {
-            const value = try self.operand(op);
-            if (value.t != param.ty) return error.CallArgumentType;
-            arg.* = value.bits;
+        if (depth >= 63) return error.EvalDepthLimit;
+        if (callee.phase != .lowered) return error.NotLowered;
+        if (callee.spread) return error.GapSpreadArguments;
+        const locals = try self.a.alloc(?Pointer, callee.locals.len);
+        defer self.a.free(locals);
+        @memset(locals, null);
+        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .fuel = fuel };
+        defer child.elements.deinit(self.a);
+        for (locals, 0..) |_, i| try child.live(i);
+        // Copy provenance with the argument bytes. Allocation identities stay
+        // valid across the call, and expire when the owning frame returns.
+        for (operands, 1..) |op, i| {
+            const dst = try child.place(.of(@fromBackingInt(@as(u32, @intCast(i)))));
+            if (op == .constant and op.constant.ty != dst.t) return error.CallArgumentType;
+            try self.assign(dst, .{ .use = op });
         }
         const dest = try self.place(call.dest);
         if (dest.t != callee.locals[0].ty) return error.CallResultType;
-        const result = try evaluate(self.a, self.ts, callee, args, bodies, fuel, depth + 1);
-        if (dest.t != ty.Ty.unit) try self.write(dest, result);
+        try child.run(fuel, bodies, depth + 1);
+        if (dest.t != ty.Ty.unit) try child.assign(dest, .{ .use = .{ .move = .of(.ret) } });
+        for (locals) |local| if (local) |ptr| try self.mem.free(ptr);
         return target;
     }
 
-    fn run(self: *Frame, fuel: *u64, bodies: *const Bodies, depth: u8) !u128 {
+    fn run(self: *Frame, fuel: *u64, bodies: *const Bodies, depth: u8) !void {
         var current: graph.Block = .entry;
         while (fuel.* != 0) {
             if (@backingInt(current) >= self.body.blocks.len) return error.InvalidBlock;
@@ -424,11 +434,7 @@ const Frame = struct {
             for (try range(graph.Statement, self.body.statements, block.statements)) |stmt| try self.execute(stmt);
             current = switch (block.terminator) {
                 .goto => |next| next,
-                .return_ => {
-                    const ret = try self.place(.of(.ret));
-                    if (ret.t == ty.Ty.unit) return 0;
-                    return self.read(ret);
-                },
+                .return_ => return,
                 .switch_int => |s| blk: {
                     const v = try self.operand(s.value);
                     const int = try Int.of(self.ts, s.ty);
@@ -464,23 +470,22 @@ pub fn evalWithFuel(a: A, ts: ty.Types, body: *const graph.Body, args: []const u
 
 pub fn evalProgram(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64) !u128 {
     var remaining = fuel;
-    return evaluate(a, ts, body, args, bodies, &remaining, 0);
-}
-
-fn evaluate(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: *u64, depth: u8) !u128 {
-    if (depth >= 64) return error.EvalDepthLimit;
+    var mem: memory.Memory = .{};
+    defer mem.deinit(a);
     if (body.phase != .lowered) return error.NotLowered;
     if (body.spread) return error.GapSpreadArguments;
     if (args.len != body.args or args.len >= body.locals.len) return error.InvalidArguments;
     const locals = try a.alloc(?Pointer, body.locals.len);
     defer a.free(locals);
     @memset(locals, null);
-    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = fuel };
+    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem };
     defer frame.elements.deinit(a);
-    defer frame.mem.deinit(a);
+
     for (locals, 0..) |_, i| try frame.live(i);
     for (args, 1..) |value, i| try frame.write(.{ .address = locals[i].?, .t = body.locals[i].ty }, value);
-    return frame.run(fuel, bodies, depth);
+    try frame.run(&remaining, bodies, 0);
+    const ret = try frame.place(.of(.ret));
+    return if (ret.t == ty.Ty.unit) 0 else frame.read(ret);
 }
 
 test "rust.code.eval integer boundaries, signed shifts and faults" {

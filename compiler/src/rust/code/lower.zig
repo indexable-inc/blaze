@@ -78,7 +78,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     const entry = try calls.parameters(&c, &plan);
     for (body.blocks, 0..) |block, i| {
         if (block.cleanup) return error.GapCleanup;
-        b.switchToBlock(@intCast(i));
+        if (i != 0) b.switchToBlock(@intCast(i));
         for (try range(graph.Statement, body.statements, block.statements)) |s| switch (s) {
             .assign => |x| try c.assign(x.place, x.value),
             // Stack slots live for the entire frame.

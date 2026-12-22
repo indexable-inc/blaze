@@ -9,6 +9,7 @@ const V = ssa.ValueId;
 const Builder = ssa.SsaBuilder;
 const limit: u32 = ssa.MAX_PARAMS;
 const lower = @import("lower.zig");
+const arrays = @import("arrays.zig");
 const places = @import("places.zig");
 const floats = @import("floats.zig");
 const Integer = lower.Integer;
@@ -31,6 +32,11 @@ fn words(ts: ty.Types, t: ty.Ty, c: bool) !u2 {
         return 1;
     }
     if (floats.kind(t) != null) return 1;
+    if (ts.tag(t) == .array) {
+        if (c) return error.GapCAggregate;
+        _ = try arrays.shape(ts, t);
+        return 1;
+    }
     if (lower.wide(t)) return 2;
     if (ts.tag(t) == .tuple) {
         if (c) return error.GapCAggregate;
@@ -128,6 +134,7 @@ const Cursor = struct {
 const Plan = struct {
     count: u32 = 0,
     result: u2,
+    indirect: bool = false,
     c: bool,
     target: ?Target,
     output: ssa.IrType,
@@ -138,6 +145,12 @@ const Plan = struct {
         const result = try words(ts, output, c);
         if (c and opts.target == null) return error.GapCTarget;
         var plan: Plan = .{ .result = result, .c = c, .target = opts.target, .output = if (result != 1) .void else if (c) floats.kind(output) orelse .u64 else .u64 };
+        if (ts.tag(output) == .array) {
+            plan.indirect = true;
+            plan.output = .void;
+            plan.params[0] = .u64;
+            plan.count = 1;
+        }
         if (result == 2) {
             plan.output = .pair64;
             plan.params[0] = .ptr;
@@ -183,7 +196,12 @@ pub fn definition(ts: ty.Types, body: *const g.Body, opts: Options) !Plan {
 pub const Entry = struct {
     result: ?V,
     c_abi: bool,
+    indirect: ?V,
     pub fn finish(e: Entry, c: *Context) !void {
+        if (e.indirect) |ptr| {
+            try arrays.copy(c, c.body.locals[0].ty, ptr, c.homes.?[0].base);
+            return c.b.ret(null);
+        }
         if (e.result) |ptr| {
             try c.b.store64(ptr, try c.read(0), 0);
             try c.b.store64(ptr, try c.read(1), 8);
@@ -204,7 +222,7 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
     for (first..@min(plan.count, limit)) |i| args[i] = try c.b.param(@intCast(i - first));
     const area = if (plan.cursor.bytes != 0) try c.b.argumentArea(.incoming, plan.cursor.bytes) else ssa.NONE;
     var cursor: Cursor = .{};
-    var index: u32 = first;
+    var index: u32 = first + @as(u32, @intFromBool(plan.indirect));
     for (c.body.locals[1..][0..c.body.args], 1..) |local, i| {
         const n = try words(c.ts, local.ty, plan.c);
         if (plan.c and n == 2) {
@@ -235,11 +253,15 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
                 defer index += 1;
                 break :blk if (plan.offset(index)) |off| try c.b.load64(args[limit - 1], off) else args[index];
             };
+            if (c.ts.tag(local.ty) == .array) {
+                try arrays.copy(c, local.ty, c.homes.?[i * lower.stride].base, v);
+                continue;
+            }
             if (floats.kind(local.ty)) |ft| v = try floats.bits(c.b, v, ft) else if (n == 1 and !places.pointer(c.ts, local.ty)) v = try (try Integer.of(c.ts, local.ty)).narrow(c.b, try floats.bits(c.b, v, .u64));
             try c.write(@intCast(i * lower.stride + j), v);
         }
     }
-    return .{ .c_abi = plan.c, .result = if (plan.result == 2) args[0] else null };
+    return .{ .indirect = if (plan.indirect) args[0] else null, .c_abi = plan.c, .result = if (plan.result == 2) args[0] else null };
 }
 
 const Out = struct {
@@ -331,6 +353,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     var out: Out = .{ .plan = &plan };
     if (plan.cursor.bytes != 0) out.area = try b.argumentArea(.outgoing, plan.cursor.bytes);
     if (plan.count > limit) out.args[limit - 1] = try b.stackAlloc((plan.count - (limit - 1)) * 8, 8);
+    if (plan.indirect) try out.push(b, try floats.bits(b, try dest.address(c), .u64));
     if (plan.result == 2) try out.push(b, try b.stackAlloc(16, 16));
     for (operands, types[0..operands.len]) |op, arg| {
         const item = arg.term();
@@ -338,6 +361,12 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             try out.cArgument(c, item, op);
         } else if (item == ty.Ty.unit) {
             if (op == .constant and op.constant.value != .zero_sized) return error.GapConstant;
+        } else if (c.ts.tag(item) == .array) {
+            const slot = switch (op) {
+                .copy, .move => |p| try c.slot(p),
+                .constant => return error.GapArrayConstant,
+            };
+            try out.push(b, try floats.bits(b, try slot.address(c), .u64));
         } else if (lower.wide(item)) {
             const pair = try c.pair(op);
             try out.push(b, pair.lo);
@@ -358,7 +387,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     if (plan.result == 2) {
         try c.write(dest.id, try b.load64(out.args[0], 0));
         try c.write(dest.id + 1, try b.load64(out.args[0], 8));
-    } else if (plan.result == 1) {
+    } else if (plan.result == 1 and !plan.indirect) {
         const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and !places.pointer(c.ts, dest.t)) try (try Integer.of(c.ts, dest.t)).narrow(b, v) else v;
         try dest.put(c, bits);
     }

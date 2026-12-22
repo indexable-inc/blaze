@@ -88,6 +88,12 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
     }
 }
 
+pub fn copy(c: *C, t: ty.Ty, dest: V, src: V) !void {
+    const arr = c.ts.get(t).array;
+    const n = try length(c.ts, arr.len);
+    if (n != 0) try transfer(c, dest, arr.elem, n, .{ .copy = src });
+}
+
 const Source = union(enum) { fill: V, copy: V };
 fn transfer(c: *C, dest: V, elem: ty.Ty, n: u64, source: Source) !void {
     const b = c.b;
@@ -145,5 +151,70 @@ test "rust.code array aggregate repeat indexed mutation and copy" {
         statements[2].assign.value = .{ .aggregate = .{ .kind = .{ .array = elem }, .fields = .{ .len = 2 } } };
         statements[3].assign.value.use.copy.local = @fromBackingInt(1);
         try native.runCases(ts, &body, false);
+    }
+}
+
+test "rust.code by-value array parameters and indirect returns share no writable storage" {
+    const native = @import("native_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const item = try ts.make(.{ .fn_def = .{ .def = .fromRaw(1), .args = .no_args } });
+    const word = ty.Ty.prim(.u64);
+    for ([_]u32{ 1, 2, 3, 31, 129 }) |n| {
+        const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = n, .w1 = 0, .w2 = 0, .w3 = 0 } });
+        const arr = try ts.make(.{ .array = .{ .elem = word, .len = len } });
+        const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(&.{ .of(.ty, arr), .of(.ty, word), .of(.ty, arr) }), .abi = .empty, .flags = .{} } });
+        var caller = try native.parse(a, "2 u64 u64 u64 u64 u64; 3 copy 1; goto 1; 0 sub 3 4; ret");
+        var callee = try native.parse(a, "2 u64 u64 u64; 1 copy 2; 0 copy 1; ret");
+        const locals = try a.dupe(g.LocalInfo, caller.locals);
+        caller.locals = locals;
+        locals[3].ty = arr;
+        locals[4].ty = arr;
+        const params = try a.dupe(g.LocalInfo, callee.locals);
+        callee.locals = params;
+        params[0].ty = arr;
+        params[1].ty = arr;
+        const projection = &[_]g.Projection{.{ .constant_index = .{ .min_len = 1, .offset = 1, .from_end = true } }};
+        caller.projections = projection;
+        callee.projections = projection;
+        const cs = try a.dupe(g.Statement, callee.statements);
+        callee.statements = cs;
+        cs[0].assign.place.path.len = 1;
+        const stmts = try a.dupe(g.Statement, caller.statements);
+        caller.statements = stmts;
+        stmts[0].assign.value = .{ .repeat = .{ .value = .{ .copy = .of(@fromBackingInt(1)) }, .len = len } };
+        stmts[1].assign.value.binary.lhs.copy.path.len = 1;
+        stmts[1].assign.value.binary.rhs.copy.path.len = 1;
+        const blocks = try a.dupe(g.BlockInfo, caller.blocks);
+        caller.blocks = blocks;
+        caller.operands = &.{ .{ .copy = .of(@fromBackingInt(3)) }, .{ .copy = .of(@fromBackingInt(2)) } };
+        blocks[0].terminator = .{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .len = 2 }, .dest = .of(@fromBackingInt(4)), .target = @fromBackingInt(1), .unwind = .unreachable_ } };
+        var module: ssa.Module = .{};
+        const id = try module.addFunction(a, try lower.lower(a, ts, &callee));
+        var instances: lower.calls.Instances = .{};
+        try instances.put(a, item, .{ .id = id, .signature = sig });
+        const entry = try module.addFunction(a, try lower.lowerWith(a, ts, &caller, .{ .instances = &instances }));
+        var code = try native.publish(a, &module);
+        defer code.deinit();
+        const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, entry);
+        var bodies: lower.evaluator.Bodies = .{};
+        try bodies.put(a, item, &callee);
+        var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer scratch.deinit();
+        var random = std.Random.DefaultPrng.init(n);
+        const rng = random.random();
+        for (0..2048) |_| {
+            defer _ = scratch.reset(.retain_capacity);
+            const x = rng.int(u64);
+            const y = rng.int(u64);
+            const expected = try lower.evaluator.evalProgram(scratch.allocator(), ts, &caller, &.{ x, y }, &bodies, 4096);
+            try std.testing.expectEqual(@as(u128, x -% y), expected);
+            try std.testing.expectEqual(expected, @as(u128, run(x, y)));
+        }
     }
 }
