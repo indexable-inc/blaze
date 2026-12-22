@@ -216,8 +216,10 @@ const State = struct {
 // `BLAZE_EDITS` and `BLAZE_SEED` make it longer or another one.
 test "rust.reuse after any edits the report is that of a check from nothing" {
     const t = std.testing;
-    const edits = if (t.environ.getPosix("BLAZE_EDITS")) |n| try std.fmt.parseInt(usize, n, 10) else 60;
-    const seed = if (t.environ.getPosix("BLAZE_SEED")) |n| try std.fmt.parseInt(u64, n, 10) else 1;
+    var env = try t.environ.createMap(t.allocator);
+    defer env.deinit();
+    const edits = if (env.get("BLAZE_EDITS")) |n| try std.fmt.parseInt(usize, n, 10) else 60;
+    const seed = if (env.get("BLAZE_SEED")) |n| try std.fmt.parseInt(u64, n, 10) else 1;
     var prng: std.Random.DefaultPrng = .init(seed);
     const random = prng.random();
     var state: State = .{ .order = std.simd.iota(u8, pieces.len) };
