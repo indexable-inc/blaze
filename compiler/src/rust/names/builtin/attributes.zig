@@ -24,6 +24,8 @@ pub const State = struct {
     defaults: IdMap(Place, Place) = .empty,
     opaque_items: std.ArrayList(Pending) = .empty,
     opaque_defs: IdMap(Place, []const ids.Def) = .empty,
+    /// The same, from the alias: every item that gives it a value.
+    opaque_owners: IdMap(ids.Def, std.ArrayList(ids.Def)) = .empty,
 };
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
@@ -476,7 +478,20 @@ pub fn finish(c: *Crate) !void {
             continue;
         };
         const entry = try state.opaque_defs.getOrPut(c.a, x.item);
-        if (entry.found_existing) try c.fault(x.attr, .duplicate, "define_opaque") else entry.value_ptr.* = defs;
+        if (entry.found_existing) {
+            try c.fault(x.attr, .duplicate, "define_opaque");
+            continue;
+        }
+        entry.value_ptr.* = defs;
+        const owner = c.owners.get(x.item) orelse {
+            try c.fault(x.attr, .gap, "define_opaque item");
+            continue;
+        };
+        for (defs) |alias| {
+            const owners = try state.opaque_owners.getOrPut(c.a, alias);
+            if (!owners.found_existing) owners.value_ptr.* = .empty;
+            if (std.mem.indexOfScalar(ids.Def, owners.value_ptr.items, owner) == null) try owners.value_ptr.append(c.a, owner);
+        }
     }
     state.opaque_items.clearRetainingCapacity();
 }

@@ -282,6 +282,9 @@ pub fn Database(comptime Names: type) type {
             pub fn definesOpaque(q: *Q, d: Def) []const Def {
                 return q.db.crates[d.crate].definesOpaque(q.row(d).place);
             }
+            pub fn opaqueOwners(q: *Q, alias: Def) []const Def {
+                return q.db.crates[alias.crate].opaqueOwners(alias);
+            }
             pub fn traitsInScope(q: *Q, p: defs.Place) []const Def {
                 return q.db.crates[@backingInt(q.current)].traitsInScope(p);
             }

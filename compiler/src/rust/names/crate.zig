@@ -324,6 +324,10 @@ pub const Crate = struct {
     pub fn definesOpaque(c: *const Crate, p: Place) []const Def {
         return c.builtins.attributes.opaque_defs.get(p) orelse &.{};
     }
+    /// The items that give the `impl Trait` of `alias` a value.
+    pub fn opaqueOwners(c: *const Crate, alias: Def) []const Def {
+        return (c.builtins.attributes.opaque_owners.get(alias) orelse return &.{}).items;
+    }
     pub fn traitsInScope(c: *const Crate, p: Place) []const Def {
         return c.traits.get(c.scope(c.owners.get(p) orelse return &.{})) orelse &.{};
     }
