@@ -546,7 +546,8 @@ test "rust.flow tuple bindings retain both locals and select the declared fields
     const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
     const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
     try t.expectEqual(0, checked.faults.len);
-    const result = try rust.flow.runWithItems(a, ts, &q, &h, &checked, .prim(.u8), .rust2024, true);
+    var cache: rust.flow.Cache = .{};
+    const result = try rust.flow.runWithItems(a, ts, &q, &cache, &h, &checked, .prim(.u8), .rust2024, true);
     try t.expect(result == .body);
     var fields: usize = 0;
     for (result.body.statements) |stmt| {
@@ -602,7 +603,8 @@ test "rust.flow for head and question mark branch through language items" {
         try t.expectEqual(0, checked.faults.len);
         const sig = try q.signature(owner);
         const terms = ts.items(ts.get(sig.sig).sig.tys);
-        const result = try rust.flow.runWithItems(a, ts, &q, &h, &checked, terms[terms.len - 1].term(), .rust2024, true);
+        var cache: rust.flow.Cache = .{};
+        const result = try rust.flow.runWithItems(a, ts, &q, &cache, &h, &checked, terms[terms.len - 1].term(), .rust2024, true);
         try t.expect(result == .body);
         var calls: usize = 0;
         for (result.body.blocks) |block| {

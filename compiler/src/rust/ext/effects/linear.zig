@@ -92,6 +92,8 @@ const Target = union(enum) {
 pub const Plan = struct {
     types: *const holding.Holding = undefined,
     facts: Facts = .{},
+    /// Types whose own destructor forbids moving a field out.
+    destructors: rust.flow.Destructors = .empty,
     ts: rust.ty.Types = undefined,
     body: *const g.Body = undefined,
     roots: []const u32 = &.{},
@@ -448,7 +450,7 @@ const Builder = struct {
 
 pub fn plan(a: A, ts: rust.ty.Types, b: *const g.Body, build: Build) !Plan {
     const facts = build.linear;
-    const h = facts.types orelse return .{};
+    const h = facts.types orelse return .{ .destructors = build.destructors };
     const roots = try a.alloc(u32, b.locals.len);
     var s: Builder = .{ .a = a, .b = b, .h = h, .roots = roots };
     for (b.locals, roots, 0..) |local, *root, i| {
@@ -485,5 +487,5 @@ pub fn plan(a: A, ts: rust.ty.Types, b: *const g.Body, build: Build) !Plan {
     for (b.statements) |st| {
         if (st == .assign and st.assign.value == .aggregate) most = @max(most, st.assign.value.aggregate.fields.len);
     }
-    return .{ .reached = reached, .children = s.children, .fields = try a.alloc(bool, most), .types = h, .facts = facts, .ts = ts, .body = b, .roots = roots, .nodes = s.nodes.items, .slots = s.slots.items, .consumes = facts.consumer != Def.none and facts.consumer == b.owner };
+    return .{ .destructors = build.destructors, .reached = reached, .children = s.children, .fields = try a.alloc(bool, most), .types = h, .facts = facts, .ts = ts, .body = b, .roots = roots, .nodes = s.nodes.items, .slots = s.slots.items, .consumes = facts.consumer != Def.none and facts.consumer == b.owner };
 }

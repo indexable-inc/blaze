@@ -10,14 +10,14 @@ const ids = @import("../../ids.zig");
 const A = std.mem.Allocator;
 const T = ty.Ty;
 
-pub fn family(a: A, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, declared: T, edition: ids.Edition, overflow: bool, children: ?*std.ArrayList(g.Body)) anyerror!flow.Result {
+pub fn family(a: A, ts: ty.Types, q: anytype, cache: *flow.Cache, h: *const hir.Body, t: *const typed.Typed, declared: T, edition: ids.Edition, overflow: bool, children: ?*std.ArrayList(g.Body)) anyerror!flow.Result {
     const record = t.closures[0];
     if (t.closures.len != 1 or t.opaque_defs.len != 1) return error.GapNestedFuture;
     const def = t.opaque_defs[0];
     const result = ts.get(declared);
     if (result != .alias or result.alias.def != def.def or ts.tag(def.ty) != .coroutine) return error.GapFutureDefinition;
     if (ts.tag(record.return_ty) == .ref or t.annotations.len != 0) return error.GapFutureRegions;
-    var facts = try @import("facts.zig").collect(a, ts, q, h, t, record.return_ty);
+    var facts = try @import("facts.zig").collect(a, ts, q, cache, h, t, record.return_ty);
     try facts.linear.deferred(record.captures);
     try configure(a, ts, q, &facts);
     const b = try @import("mod.zig").withFacts(a, ts, h, t, record.return_ty, edition, overflow, facts);
@@ -179,7 +179,8 @@ test "rust.flow async context on initial poll and after pending" {
         const sig = try q.signature(owner);
         const output = ts.items(ts.get(sig.sig).sig.tys)[0].term();
         var children: std.ArrayList(g.Body) = .empty;
-        const parent = try flow.family(a, ts, &q, &h, &t, output, .rust2024, true, &children);
+        var cache: flow.Cache = .{};
+        const parent = try flow.family(a, ts, &q, &cache, &h, &t, output, .rust2024, true, &children);
         try std.testing.expect(parent == .body);
         try std.testing.expectEqual(0, parent.body.args);
         try std.testing.expectEqual(2, children.items.len);
@@ -231,7 +232,8 @@ test "rust.flow generator and async block own their captured inputs and machine 
     try std.testing.expectEqual(3, seen);
     const t = try rust.body.check(a, ts, &q, &h, .rust2024);
     var children: std.ArrayList(g.Body) = .empty;
-    const parent = try flow.family(a, ts, &q, &h, &t, .unit, .rust2024, true, &children);
+    var cache: flow.Cache = .{};
+    const parent = try flow.family(a, ts, &q, &cache, &h, &t, .unit, .rust2024, true, &children);
     try std.testing.expect(parent == .body);
     try std.testing.expectEqual(6, children.items.len);
     for (children.items, 0..) |child, i| {

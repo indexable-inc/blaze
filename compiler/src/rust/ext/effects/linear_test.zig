@@ -128,6 +128,10 @@ const teardowns = [_]Case{
     // Holding a value is not providing its teardown.
     .{ "linear_drop", "struct Two { a: Buf, b: i32 }", "let mut h = Heap(0); let _t = Two { a: Buf(1), b: 2 }; 0" },
     .{ "GapTeardownBrand", "struct Dev<'a>(&'a i32); #[blaze::linear] struct Mem<'a>(&'a i32); impl<'a> With<&Dev<'a>> for Mem<'a> { fn end(self, _d: &Dev<'a>) { let Mem(_) = self; } } fn f<'a>(d: &Dev<'a>, m: Mem<'a>) {}", "0" },
+    .{ "GapTeardownBrand", "struct Pool<T>(T); #[blaze::linear] struct Own<T>(T); impl<T> With<&mut Pool<T>> for Own<T> { fn end(self, _p: &mut Pool<T>) { let Own(_) = self; } } fn f<'a, 'b>(p: &mut Pool<&'a i32>, o: Own<&'b i32>) {}", "0" },
+    .{ "linear_drop", "#[blaze::linear] struct Mem(i32); impl With<&'static Heap> for Mem { fn end(self, _d: &'static Heap) { let Mem(_) = self; } } fn f(d: &Heap) { let _m = Mem(1); }", "0" },
+    .{ "conflict", "fn f(h: &mut Heap) -> &i32 { let _b = Buf(1); let r = &h.0; r }", "0" },
+    .{ null, "fn f(h: &Heap) -> &i32 { let _s = Slot(1); &h.0 }", "0" },
 };
 
 /// The digits are the order in which values ended.
@@ -155,6 +159,8 @@ fn bodies(a: std.mem.Allocator, session: *rust.session.Session, c: *const rust.n
     const local = try a.create(rust.ty.Types.Local);
     try local.init(a);
     const ts: rust.ty.Types = .{ .global = db.types.global, .local = local };
+    const cache = try a.create(rust.flow.Cache);
+    cache.* = .{};
     var verdict: ?[]const u8 = null;
     for (c.rows.items(.kind), 0..) |kind, i| {
         if (kind != .fn_ and kind != .assoc_fn) continue;
@@ -164,7 +170,7 @@ fn bodies(a: std.mem.Allocator, session: *rust.session.Session, c: *const rust.n
         const t = try rust.body.check(a, ts, &q, &h, .rust2024);
         if (t.faults.len != 0) return @tagName(t.faults[0].code);
         const list = ts.items(ts.get((try q.signature(d)).sig).sig.tys);
-        const result = rust.flow.runWithItems(a, ts, &q, &h, &t, list[list.len - 1].term(), .rust2024, false) catch |err| return @errorName(err);
+        const result = rust.flow.runWithItems(a, ts, &q, cache, &h, &t, list[list.len - 1].term(), .rust2024, false) catch |err| return @errorName(err);
         if (result == .fault) {
             if (verdict != null) return "a second fault";
             verdict = @tagName(result.fault.code);

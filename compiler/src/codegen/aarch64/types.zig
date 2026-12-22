@@ -82,12 +82,21 @@ pub const CompiledModule = struct {
     /// Byte offset of each function in the flat image (always 4-byte aligned).
     fn_byte_offsets: std.ArrayListUnmanaged(u32) = .empty,
     fn_frame_sizes: std.ArrayListUnmanaged(u32) = .empty,
+    globals: []const u8 = &.{},
+    globals_alignment: u32 = 1,
+
     /// Patch sites for `.global_addr` (4 reserved instruction words each).
     global_patches: std.ArrayListUnmanaged(GlobalPatch) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
     extern_patches: std.ArrayListUnmanaged(ExternPatch) = .empty,
 
+    pub fn copyGlobals(self: *CompiledModule, allocator: Allocator, module: *const ssa.Module) !void {
+        self.globals = try allocator.dupe(u8, module.globals.items);
+        self.globals_alignment = module.globals_alignment;
+    }
+
     pub fn deinit(self: *CompiledModule, allocator: Allocator) void {
+        allocator.free(self.globals);
         self.words.deinit(allocator);
         self.fn_byte_offsets.deinit(allocator);
         self.fn_frame_sizes.deinit(allocator);

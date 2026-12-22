@@ -101,7 +101,7 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, address: usize, n: 
     const entry = try module.addFunction(a, try lower.lowerWith(a, ts, &caller.body, .{ .records = &table, .c_abi = c_symbol, .target = abi }));
     var code = try native.publishAbi(a, &module, abi);
     defer code.deinit();
-    const cc: std.lang.CallingConvention = if (abi == .win64) .{ .x86_64_win = .{} } else .c;
+    const cc = comptime native.callerConvention(abi);
     const run = try code.getFn(*const fn (usize, u64, u64) callconv(cc) u64, entry);
     var random = std.Random.DefaultPrng.init((@as(u64, fields) << 32) | n);
     const rng = random.random();

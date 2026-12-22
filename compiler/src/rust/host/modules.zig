@@ -57,12 +57,14 @@ pub const Planner = struct {
     compiler: Digest,
     io: std.Io,
     a: A,
+    /// The cache may already hold the tree digests of earlier packages.
+    cache: ?*@import("cache.zig").Cache = null,
 
     pub fn next(self: *Planner, unit: Unit, earlier: []const Digest, script_result: ?Digest) !Digest {
         const path = unit.package.dir;
         if (!std.fs.path.isAbsolute(path) or path.len < 2) return error.MissingHostPackageDirectory;
         const root = try self.roots.getOrPut(self.a, path);
-        if (!root.found_existing) root.value_ptr.* = try @import("cache.zig").snapshot(self.a, self.io, path);
+        if (!root.found_existing) root.value_ptr.* = if (self.cache) |cache| try cache.hashed(self.a, path, .tree) else try @import("cache.zig").snapshot(self.a, self.io, path);
         return module(unit, .{ .compiler = self.compiler, .sources = root.value_ptr.*, .script_result = script_result }, earlier);
     }
 };

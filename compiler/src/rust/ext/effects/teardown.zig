@@ -9,6 +9,7 @@ const ty = rust.ty;
 const Ty = ty.Ty;
 const Def = rust.ids.Def;
 const A = std.mem.Allocator;
+const Shapes = @import("../../flow/check/shapes.zig").Shapes;
 
 /// How one binding type provides the context of one value type.
 const Way = struct { callee: Ty, context: Ty, by: ?g.BorrowKind, deref: bool };
@@ -24,6 +25,8 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
     var out: Ways = .empty;
     const tr = q.lang(.drop_with) orelse return out;
     var method: ?Def = null;
+    // Only `local` and `place` read the body.
+    var shapes: Shapes = .{ .a = a, .ts = ts, .b = undefined };
     var it = behavior.iterator();
     while (it.next()) |entry| {
         const value = entry.key_ptr.*;
@@ -55,8 +58,11 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
             for (ways[0..n]) |*way| {
                 const args = try ts.list(&.{ .of(.ty, value), .of(.ty, way.context) });
                 const chosen = try solver.selectImpl(tr, args) orelse continue;
-                // The body's types carry no regions, so a brand shared by the
-                // value and its context could not be compared here.
+                // The body's types carry no regions, so nothing here could
+                // compare a loan of the value with one of its context.
+                const inner = if (ts.tag(way.context) == .ref) ts.get(way.context).ref.ty else way.context;
+                if (try shapes.holds(value) or try shapes.holds(inner)) return error.GapTeardownBrand;
+                for (try q.predicates(chosen.def)) |p| if (ts.tag(p) == .outlives_region) return error.GapTeardownBrand;
                 const header = (try q.impl(chosen.def)).trait.?;
                 for (ts.items(header.args), 0..) |arg, i| {
                     var t = arg.term();
