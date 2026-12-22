@@ -281,11 +281,7 @@ fn together(a: A, io: Io, lib: *Library, oracles: rustc.Oracles, programs: []con
         const main = try join(a, &.{ app, "src", "main.rs" });
         try cwd.writeFile(io, .{ .sub_path = main, .data = (try joined(a, fresh.items)).main });
         defer cwd.writeFile(io, .{ .sub_path = main, .data = text.main }) catch |err| std.debug.panic("restore {s}: {t}", .{ main, err });
-        var reads: std.ArrayList(S) = .empty;
-        for (units) |u| try reads.append(a, u.package.dir);
-        for (made.plan.?.scripts) |script| if (script) |done| try reads.append(a, done.out_dir);
-        for (reads.items) |*dir| dir.* = try cwd.realPathFileAlloc(io, dir.*, a);
-        const oracle: rustc.Confined = try .init(a, io, top, reads.items);
+        const oracle: rustc.Confined = try .of(a, io, top, made.plan.?);
         for (theirs.commands, wanted) |argv, yes| if (yes and argv.len != 0) try oracle.build(a, io, argv);
     }
     const compared = now();
@@ -372,7 +368,8 @@ pub fn seconds(ns: u64) f64 {
 fn verdict(a: A, io: Io, plan: Plan, top: S, app: S, panic: Panic) !S {
     const theirs = link(a, plan, top, app, panic) catch |err| return @errorName(err);
     try Io.Dir.cwd().createDir(io, try join(a, &.{ top, "rustc" }), .default_dir);
-    for (theirs.commands) |argv| if (argv.len != 0) if (try rustc.refusal(a, io, argv)) |text| return text;
+    const oracle: rustc.Confined = try .of(a, io, top, plan);
+    for (theirs.commands) |argv| if (argv.len != 0) if (try oracle.refusal(a, io, argv)) |text| return text;
     return "builds it";
 }
 

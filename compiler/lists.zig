@@ -8,6 +8,8 @@
 //! - A `blaze_*` stub has its code in file-scope `asm`, which Zig's own code generator for x86-64
 //!   leaves out without a word. Only the ARM stubs in `arm_stubs` may be written so; any other is a
 //!   `callconv(.naked)` function, whose name cannot exist without its code.
+//! And nothing starts rustup, whose `rustc` loads a missing toolchain from the network: `toolchain` in
+//! `src/ladder/oracle.zig` and `tools/pinned-rustc` give the pinned one by path.
 const std = @import("std");
 const Names = std.array_hash_map.String(void);
 
@@ -32,11 +34,16 @@ pub fn main(init: std.process.Init) !void {
     var misplaced = false;
     var walk = try dir.walk(a);
     while (try walk.next(io)) |file| {
-        if (file.kind != .file or !std.mem.endsWith(u8, file.basename, ".zig")) continue;
+        if (file.kind != .file) continue;
+        const script = std.mem.endsWith(u8, file.basename, ".py") or std.mem.endsWith(u8, file.basename, ".sh");
+        if (script) misplaced = rustup(file.path, try dir.readFileAlloc(io, file.path, a, .unlimited)) or misplaced;
+        if (!std.mem.endsWith(u8, file.basename, ".zig")) continue;
         const path = try a.dupe(u8, file.path);
         std.mem.replaceScalar(u8, path, '\\', '/');
         const text = try dir.readFileAlloc(io, file.path, a, .unlimited);
         misplaced = try externs(a, path, text) or misplaced;
+        // It keeps the words for the keys of its answers, and starts the program by path.
+        if (!std.mem.eql(u8, path, "ladder/oracle.zig")) misplaced = rustup(path, text) or misplaced;
         if (std.mem.startsWith(u8, path, "rust/")) try raised(a, &gaps, text);
         const bench = for (benches) |prefix| {
             if (std.mem.startsWith(u8, path, prefix)) break true;
@@ -49,6 +56,16 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     }
     if (misplaced) std.process.exit(1);
+}
+
+/// True when a command in the file starts with a name that is rustup's.
+fn rustup(path: []const u8, text: []const u8) bool {
+    for ([_][]const u8{ "&.{ \"rustc\"", "[\"rustc\"", "rustc +nightly", "&.{ \"rustdoc\"", "[\"rustdoc\"", "&.{ \"cargo\"", "[\"cargo\"", "&.{ \"rustup\"", "[\"rustup\"" }) |start| {
+        if (std.mem.find(u8, text, start) == null) continue;
+        std.debug.print("lists: src/{s} starts rustup with `{s}`: use tools/pinned-rustc, or `toolchain` of ladder/oracle.zig\n", .{ path, start });
+        return true;
+    }
+    return false;
 }
 
 /// True when the file declares an `extern` function or variable that belongs elsewhere.

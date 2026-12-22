@@ -2,6 +2,7 @@
 # Run from compiler/. No inputs from the corpus.
 set -eu
 export PATH="$(git rev-parse --show-toplevel)/tools/bin:$HOME/.local/zig:$PATH"
+rustc="$(git rev-parse --show-toplevel)/tools/pinned-rustc"
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 root=$(realpath "$root")
@@ -10,15 +11,15 @@ printf bundled >"$root/dependency/data"
 printf '[package]\nname="caller"\n' >"$root/src/Cargo.toml"
 printf declared >"$root/src/input"
 zig cc -O2 src/rust/host/worker.c -o "$root/worker"
-CARGO_MANIFEST_DIR="$root/dependency" rustc +nightly-2026-11-15 -Ccodegen-units=1 --crate-type cdylib src/rust/host/hostile.rs -o "$root/script.dylib"
+CARGO_MANIFEST_DIR="$root/dependency" "$rustc" -Ccodegen-units=1 --crate-type cdylib src/rust/host/hostile.rs -o "$root/script.dylib"
 (
 ln -s "$PWD/src" "$root/src_compiler"
 printf 'comptime { _ = @import("src_compiler/rust/host/oracle.zig"); }\n' >"$root/entry.zig"
 cd src/rust/host
 zig build-obj -j2 -O ReleaseFast -fPIC -lc "$root/entry.zig" -femit-bin="$root/oracle.o"
-rustc +nightly-2026-11-15 -Ccodegen-units=1 -O --crate-type cdylib client.rs -Clink-arg="$root/oracle.o" -o "$root/client.dylib"
+"$rustc" -Ccodegen-units=1 -O --crate-type cdylib client.rs -Clink-arg="$root/oracle.o" -o "$root/client.dylib"
 )
-rustc +nightly-2026-11-15 -Ccodegen-units=1 --edition 2021 src/rust/host/program.rs -o "$root/program"
+"$rustc" -Ccodegen-units=1 --edition 2021 src/rust/host/program.rs -o "$root/program"
 zig build host-macros -j2 -p "$root/tools"
 mv "$root/tools/bin/libblaze-macro-host.dylib" "$root/macros.dylib"
 mkdir "$root/csrc" "$root/shims" "$root/hostile" "$root/hostile/lib"
@@ -54,10 +55,10 @@ static ENTRIES: [Entry; 14] = [
 ];
 mod macros;
 RUST
-rustc +nightly-2026-11-15 -Ccodegen-units=1 --edition 2024 "$root/macro_program.rs" -o "$root/macro_program"
-rustc +nightly-2026-11-15 -vV >"$root/version"
+"$rustc" -Ccodegen-units=1 --edition 2024 "$root/macro_program.rs" -o "$root/macro_program"
+"$rustc" -vV >"$root/version"
 for pair in aarch64-unknown-linux-gnu:aarch64 x86_64-unknown-linux-gnu:x86 i686-unknown-linux-gnu:x86; do
-    rustc +nightly-2026-11-15 --print target-features --target "${pair%:*}" | cmp - "src/rust/host/target_features/${pair#*:}.txt"
+    "$rustc" --print target-features --target "${pair%:*}" | cmp - "src/rust/host/target_features/${pair#*:}.txt"
 done
 export BLAZE_HOST_FIXTURE=$root
 # Not the wrapper that `zig` is in tools/bin: a tool runs confined, and may open only this directory.

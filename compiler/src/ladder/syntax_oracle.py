@@ -11,13 +11,15 @@ import subprocess
 import sys
 import tomllib
 
+RUSTC = str(Path(__file__).resolve().parents[3] / "tools/pinned-rustc")
+
 
 def oracle(root, path):
     relative = path.relative_to(root)
     manifest = root / relative.parts[0] / "Cargo.toml"
     edition = tomllib.loads(manifest.read_text())["package"].get("edition", "2015")
     result = subprocess.run(
-        ["rustc", "-Zparse-crate-root-only", f"--edition={edition}",
+        [RUSTC, "-Zparse-crate-root-only", f"--edition={edition}",
          "--crate-name=probe", "--error-format=short", str(path)],
         env=dict(os.environ, RUSTC_BOOTSTRAP="1"), capture_output=True,
         text=True, errors="replace", timeout=30,
@@ -44,7 +46,7 @@ def main():
     paths = re.findall(r"^([^ \n].*?\.rs):\d+:\d+: ", log, re.MULTILINE)
     if not score or len(set(paths)) != int(score[2]) - int(score[1]):
         parser.error("expected a complete syntax ladder log with --failures")
-    print(subprocess.check_output(["rustc", "--version"], text=True).strip())
+    print(subprocess.check_output([RUSTC, "--version"], text=True).strip())
     print("RUSTC_BOOTSTRAP=1 rustc -Zparse-crate-root-only --edition=<edition> --crate-name=probe --error-format=short <path>")
     print("First error per rejected standalone root. No files excluded from scoring.\n")
     failures = [path for path in sorted(set(paths)) if not oracle(args.root, Path(path))]

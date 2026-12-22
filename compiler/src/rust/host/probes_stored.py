@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+RUSTC = str(Path(__file__).resolve().parents[4] / "tools/pinned-rustc")
+
 store = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.home() / ".blaze/corpus/host/probes"
 answers = {}
 for path in store.iterdir():
@@ -41,7 +43,7 @@ def ask(question):
         for arg in asked["args"]:
             head, eq, path = arg.rpartition("=")
             args.append(f"{head}{eq}{place(tmp, path)}" if path.startswith(("/out", "/source")) else arg)
-        real = subprocess.run(["rustc", "+nightly-2026-11-15", *args], input=stdin or "", capture_output=True, text=True, errors="replace", cwd=tmp / "source", timeout=60)
+        real = subprocess.run([RUSTC, *args], input=stdin or "", capture_output=True, text=True, errors="replace", cwd=tmp / "source", timeout=60)
     same = (kind == "stdout") == (real.returncode == 0) and (kind != "stdout" or not text or text == real.stdout)
     errors = [e for e in real.stderr.splitlines() if e.startswith("error")]
     return "gap" if kind == "gap" else "same" if same else "WRONG", asked["args"], text or "accepted", (errors or ["accepted"])[0]

@@ -251,10 +251,7 @@ const Judge = struct {
     fn ask(j: *const Judge, a: A, plan: @import("../rust/session.zig").Plan, argvs: []const []const S, needed: []const bool, compiled: []bool, top: S) !?std.process.RunResult {
         const io = j.io;
         try Io.Dir.cwd().createDirPath(io, try join(a, &.{ top, "rustc" }));
-        var reads: std.ArrayList(S) = .empty;
-        for (plan.units) |u| try reads.append(a, try Io.Dir.cwd().realPathFileAlloc(io, u.package.dir, a));
-        for (plan.scripts) |script| if (script) |done| try reads.append(a, try Io.Dir.cwd().realPathFileAlloc(io, done.out_dir, a));
-        const oracle: rustc.Confined = try .init(a, io, top, reads.items);
+        const oracle: rustc.Confined = try .of(a, io, top, plan);
         for (argvs, needed, compiled) |argv, yes, *done| {
             if (!yes or done.* or argv.len == 0) continue;
             if (try oracle.refusal(a, io, argv)) |text| return .{ .term = .{ .exited = 1 }, .stdout = "", .stderr = try a.dupe(u8, text) };
