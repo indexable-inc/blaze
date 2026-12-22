@@ -1,6 +1,6 @@
 //! Answers the commands that a confined script starts. `rustc` is answered by
-//! the driver itself (probes.zig), the C toolchain is run. The script can start
-//! only a shim (`src/host_tool_main.zig`), which writes a request and waits.
+//! the driver itself (probes.zig), `pkg-config` too (libraries.zig), and the C
+//! toolchain is run. The script can start only a shim (`src/host_tool_main.zig`), which writes a request and waits.
 //! The driver checks it and starts the pinned Zig as a guest of its own, which
 //! reads what the script reads and writes to OUT_DIR and a cache that is
 //! deleted after the script. Neither has a network.
@@ -14,6 +14,7 @@ const host = @import("mod.zig");
 const native_tool = @import("native_tool.zig");
 const cache = @import("cache.zig");
 const probes = @import("probes.zig");
+const libraries = @import("libraries.zig");
 const Env = @import("../package/model.zig").Env;
 const S = []const u8;
 const A = std.mem.Allocator;
@@ -25,9 +26,14 @@ const join = std.fs.path.join;
 pub const Tools = struct {
     /// Holds `zig` and `lib`.
     zig: S,
-    /// Holds one shim for `rustc` and for each of `native_tool.names`.
+    /// Holds one shim for each of `names`.
     shims: S,
     digest: [32]u8,
+    /// The system libraries that a script may link.
+    libraries: []const libraries.Library = &.{},
+
+    /// What a script can start.
+    pub const names = native_tool.names ++ [_]S{ "rustc", "pkg-config" };
 
     pub fn measure(a: A, io: Io, zig: S) ![32]u8 {
         var h = std.crypto.hash.Blake3.init(.{});
@@ -55,6 +61,8 @@ pub const Broker = struct {
     said: S = "",
     /// What the script asked `rustc`, each once. Read it after `finish`.
     asked: std.ArrayList(probes.Asked) = .empty,
+    /// The system libraries that it wanted and that are not here, each once. Read it after `finish`.
+    missing: std.ArrayList(S) = .empty,
     /// One for a request, one for what outlives it. The runner's own allocator belongs to another thread.
     kept: std.heap.ArenaAllocator,
     arena: std.heap.ArenaAllocator,
@@ -161,6 +169,7 @@ pub const Broker = struct {
         why.* = request.cwd;
         if (!try b.granted(a, request.cwd)) return error.ToolOutsideGrants;
         if (std.mem.eql(u8, request.program, "rustc")) return b.probed(a, name, request, why);
+        if (std.mem.eql(u8, request.program, "pkg-config")) return b.library(a, name, request.args);
         const command = try native_tool.argv(a, .{ .target = b.target, .source = b.o.source, .out = b.o.out, .nowhere = try join(a, &.{ b.dir, "cache", "null" }) }, request, why);
         why.* = request.program;
         const ran = try b.run(a, request.cwd, command);
@@ -195,6 +204,24 @@ pub const Broker = struct {
         } else try b.asked.append(b.kept.allocator(), asked);
         try b.write(a, name, kind, text);
         return status;
+    }
+
+    fn library(b: *Broker, a: A, name: S, args: []const S) !S {
+        const text = switch (try libraries.answer(a, b.o.tools.libraries, args)) {
+            .stdout => |text| {
+                try b.write(a, name, ".out", text);
+                return "0";
+            },
+            .missing => |what| blk: {
+                for (b.missing.items) |old| {
+                    if (std.mem.eql(u8, old, what)) break;
+                } else try b.missing.append(b.kept.allocator(), try b.kept.allocator().dupe(u8, what));
+                break :blk try std.fmt.allocPrint(a, "Package {s} was not found in the pkg-config search path.\n", .{what});
+            },
+            .unknown => |what| try std.fmt.allocPrint(a, "pkg-config: {s}\n", .{what}),
+        };
+        try b.write(a, name, ".err", text);
+        return "1";
     }
 
     pub fn run(b: *Broker, a: A, cwd: S, command: []const S) !std.process.RunResult {

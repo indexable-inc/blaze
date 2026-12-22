@@ -70,12 +70,39 @@ pub const Options = struct {
     cfg: @import("cfg.zig").Set = .{},
     env: []const builtin.Env = &.{},
     outputs: []const Proc = &.{},
+    /// The system libraries that its build script wanted and that are not here: the crate can be checked, not linked.
+    without: []const Str = &.{},
     /// Without one, a call of a procedural macro stays a gap.
     expander: ?proc_mod.Expander = null,
     /// Shared by the crates one thread builds in turn. A crate without one makes its own in its arena.
     lane: ?*Lane = null,
 };
 const Item = struct { name: Symbol, def: Def };
+
+pub const Lack = struct { crate: Str, library: Str };
+/// The system libraries that `roots` and all that they depend on would need to be linked and that are not here. Each
+/// is named once, with the crate nearest to it.
+pub fn without(a: A, roots: []const *const Crate) ![]const Lack {
+    const Walk = struct {
+        a: A,
+        seen: std.AutoHashMapUnmanaged(*const Crate, void) = .empty,
+        found: std.StringArrayHashMapUnmanaged(Str) = .empty,
+
+        fn visit(w: *@This(), c: *const Crate) !void {
+            if ((try w.seen.getOrPut(w.a, c)).found_existing) return;
+            for (c.options.deps) |dep| try w.visit(dep.crate);
+            for (c.options.without) |library| {
+                const slot = try w.found.getOrPut(w.a, library);
+                if (!slot.found_existing) slot.value_ptr.* = c.options.name;
+            }
+        }
+    };
+    var w: Walk = .{ .a = a };
+    for (roots) |c| try w.visit(c);
+    const out = try a.alloc(Lack, w.found.count());
+    for (out, w.found.keys(), w.found.values()) |*to, library, crate| to.* = .{ .crate = crate, .library = library };
+    return out;
+}
 const Map = @import("../map.zig").Map;
 const List = std.ArrayList;
 const Slice = struct { start: usize = 0, len: usize = 0 };

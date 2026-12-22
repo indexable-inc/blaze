@@ -36,7 +36,7 @@ const lanes = 4;
 /// What the parent tells a lane first, and what a lane answers to each task.
 const Setup = struct { home: S, tools: S, by: S, macros: bool };
 const Task = struct { root: S, unit: usize };
-const Done = struct { good: bool, ran: []const S, refused: []const Refusal, compiled: usize, executions: usize };
+const Done = struct { good: bool, ran: []const S, checking: []const S, refused: []const Refusal, compiled: usize, executions: usize };
 
 fn task(l: *Live, a: A, registry: *graph.Cache, t: Task) !Done {
     l.met.clearRetainingCapacity();
@@ -47,14 +47,14 @@ fn task(l: *Live, a: A, registry: *graph.Cache, t: Task) !Done {
     const targets = try a.alloc(bool, units.len);
     @memset(targets, false);
     targets[t.unit] = true;
-    const found = try l.replay(a, units, targets);
-    const ran = try a.alloc(S, l.ran.count());
-    for (ran, l.ran.keys()) |*to, id| to.* = try std.fmt.allocPrint(a, "{x}", .{&id});
+    const found = try l.replay(a, units, targets, targets);
+    var ran: [2]std.ArrayList(S) = @splat(.empty);
+    for (l.ran.keys(), l.ran.values()) |id, r| try ran[@intFromBool(r.checking)].append(a, try std.fmt.allocPrint(a, "{x}", .{&id}));
     const good = switch (units[t.unit].target.kind) {
         .build => found.outputs[t.unit] != null,
         else => found.macros[t.unit] != null and try l.at(units[t.unit]).store.macrosOf(a, found.macros[t.unit].?) != null,
     };
-    return .{ .good = good, .ran = ran, .refused = l.met.items, .compiled = l.compiled - before[0], .executions = l.cache.executions - before[1] };
+    return .{ .good = good, .ran = ran[0].items, .checking = ran[1].items, .refused = l.met.items, .compiled = l.compiled - before[0], .executions = l.cache.executions - before[1] };
 }
 
 /// One process of a run. It reads a `Setup` and then tasks, a line each, and answers each task with a line.
@@ -103,7 +103,7 @@ pub fn finished(a: A, io: Io, home: S, limit: usize, w: *Io.Writer) !u8 {
         try w.writeAll("no build script ran with the keys of this source\n");
         return 1;
     };
-    try w.print("{d} build scripts have outputs, for the first {d} of {d} crates\n", .{ store.count, store.roots, limit });
+    try w.print("{d} build scripts have outputs or are for checking only, for the first {d} of {d} crates\n", .{ store.count, store.roots, limit });
     return @intFromBool(store.roots < limit);
 }
 
@@ -152,7 +152,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
         defer cache.store.?.close(io);
         defer live.of_library.deinit();
         try live.libraryScripts();
-        for (live.ran.keys()) |id| try queue.ran.put(keep, try std.fmt.allocPrint(keep, "{x}", .{&id}), {});
+        for (live.ran.keys(), live.ran.values()) |id, r| try queue.ran.put(keep, try std.fmt.allocPrint(keep, "{x}", .{&id}), r.checking);
         for (live.met.items) |r| try w.print("refused {s}: {s}: {s}\n", .{ r.script, r.err, r.detail });
         var packages: std.ArrayList(names.Package) = .empty;
         if (!try names.ranked(keep, io, dir, limit, &packages)) return error.ExpectedOneCorpus;

@@ -20,6 +20,10 @@ const path = std.fs.path;
 /// Why a script has no output, or a macro crate no program.
 pub const Refusal = struct { id: S, script: S, err: S, detail: S };
 
+/// A script with an output: `unit` while its plan is at hand, and then whether a system library is missing for it, so
+/// that its output is for checking only.
+pub const Ran = struct { unit: ?usize, checking: bool = false };
+
 /// Changes with any output that the store in `home` can give.
 pub fn identity(a: A, io: Io, home: S) !S {
     const store = try host.images.Store.open(a, io, try path.join(a, &.{ home, "host" })) orelse return "";
@@ -53,6 +57,16 @@ fn isPublished(store: host.images.Store, base: S, unit: Unit) bool {
     const corpus = path.dirname(store.home) orelse return false;
     const file = below(corpus, unit.package.dir);
     return (file != null and below("src", file.?) != null) or below(base, unit.package.dir) != null;
+}
+
+/// The macro crates that a needed unit can call. One that is only checked needs no program, so an edit makes none.
+fn calledMacros(a: A, units: []const Unit, needed: []const bool) ![]const bool {
+    const called = try a.alloc(bool, units.len);
+    @memset(called, false);
+    for (units, needed) |unit, wanted| if (wanted) for (unit.dependencies) |dep| {
+        if (units[dep.unit].target.kind == .proc_macro) called[dep.unit] = true;
+    };
+    return called;
 }
 
 fn homes(a: A, published: Place, own: ?Place) ![]const S {
@@ -100,6 +114,9 @@ const Tools = struct {
         for ([_]S{ t.worker, t.macros, t.shim }, [_]S{ "worker", "macros", "bin/rustc" }) |file, name| {
             const there = fileHash(io, .cwd(), try store.tool(a, name)) catch |err| if (err == error.FileNotFound) return false else return err;
             if (!std.mem.eql(u8, &try fileHash(io, .cwd(), file), &there)) return false;
+        }
+        for (host.tool_broker.Tools.names) |name| {
+            if (!try files.hasFile(io, try store.tool(a, try path.join(a, &.{ "bin", name })))) return false;
         }
         return true;
     }
@@ -242,7 +259,8 @@ pub const Replay = struct {
             return;
         };
         var why: []const S = &.{};
-        if (try self.lacks(a, plan, found, base)) {
+        const called = try calledMacros(a, plan.units, plan.needed);
+        if (try self.lacks(a, plan, called, found, base)) {
             const mine = for (plan.units, plan.needed) |unit, needed| {
                 if (needed and !isPublished(self.store, base, unit)) break true;
             } else false;
@@ -263,7 +281,7 @@ pub const Replay = struct {
             live.probes = true;
             // Trees that the first look hashed.
             making.cache.hashes = self.cache.hashes;
-            found = try live.replay(a, plan.units, plan.needed);
+            found = try live.replay(a, plan.units, plan.needed, called);
             if (making.cache.executions != 0) try making.w.print("  ran {d} build script{s}\n", .{ making.cache.executions, if (making.cache.executions == 1) "" else "s" });
             why = live.why;
             if (mine) try making.commit(self.own.?.store);
@@ -273,11 +291,11 @@ pub const Replay = struct {
         plan.macros = try expanders(a, published, self.own, base, plan.units, found.macros, why);
     }
 
-    fn lacks(self: *const Replay, a: A, plan: *const session.Session.Plan, found: host.Cache.Collected, base: S) !bool {
+    fn lacks(self: *const Replay, a: A, plan: *const session.Session.Plan, called: []const bool, found: host.Cache.Collected, base: S) !bool {
         for (plan.units, plan.needed, 0..) |unit, needed, i| {
             if (!needed) continue;
             if (unit.build_script) |script| if (found.outputs[script] == null) return true;
-            if (unit.target.kind != .proc_macro) continue;
+            if (!called[i]) continue;
             const id = found.macros[i] orelse return true;
             const store = if (isPublished(self.store, base, unit)) self.store else (self.own orelse return true).store;
             if (try store.macrosOf(a, id) == null) return true;
@@ -300,7 +318,7 @@ pub const Live = struct {
     /// Why the program at hand was not made.
     diagnostic: S = "",
     refusals: std.AutoArrayHashMapUnmanaged([32]u8, Refusal) = .empty,
-    ran: std.AutoArrayHashMapUnmanaged([32]u8, void) = .empty,
+    ran: std.AutoArrayHashMapUnmanaged([32]u8, Ran) = .empty,
     /// The refusals that the task at hand met.
     met: std.ArrayList(Refusal) = .empty,
     /// Held while this process makes or runs the script at hand, whose key another task can have too.
@@ -405,7 +423,7 @@ pub const Live = struct {
         };
         result.place = try place.ofImage(l.a);
         l.out_dir = result.runtime.out_dir;
-        try l.ran.put(l.keep, id, {});
+        try l.ran.put(l.keep, id, .{ .unit = index });
         return result;
     }
 
@@ -480,8 +498,8 @@ pub const Live = struct {
         return std.fmt.allocPrint(l.keep, "{s}-{s}", .{ unit.package.name, unit.package.version });
     }
 
-    /// Runs the scripts that `targets` need and makes the programs of the macro crates among them.
-    pub fn replay(l: *Live, a: A, units: []const Unit, targets: []const bool) !host.Cache.Collected {
+    /// Runs the scripts that `targets` need and makes the programs of the macro crates in `programs`.
+    pub fn replay(l: *Live, a: A, units: []const Unit, targets: []const bool, programs: []const bool) !host.Cache.Collected {
         l.a = a;
         l.units = units;
         l.why = try a.alloc(S, units.len);
@@ -489,7 +507,10 @@ pub const Live = struct {
         defer l.release();
         const found = try l.cache.collect(a, units, targets, l);
         l.release();
-        for (found.macros, targets, 0..) |key, target, i| if (target and key != null) try l.macros(units, i, found.macros, found.outputs);
+        for (l.ran.values()) |*r| if (r.unit) |i| {
+            r.* = .{ .unit = null, .checking = if (found.outputs[i]) |o| o.without.len != 0 else false };
+        };
+        for (found.macros, programs, 0..) |key, wanted, i| if (wanted and key != null) try l.macros(units, i, found.macros, found.outputs);
         for (try host.Cache.required(a, units, targets), units, found.outputs, l.why) |need, unit, output, *why| {
             if (need and unit.target.kind == .build and output == null and why.len == 0) why.* = "a script or a macro crate that it needs was refused";
         }
@@ -532,7 +553,7 @@ pub const Live = struct {
     /// Runs the library's own scripts. Later ones compile against, and probe, the library that their package will see.
     pub fn libraryScripts(l: *Live) !void {
         const plan = try library.plan(l.keep, l.io, l.base, .{});
-        l.outputs = (try l.replay(l.keep, plan.units, plan.needed)).outputs;
+        l.outputs = (try l.replay(l.keep, plan.units, plan.needed, try calledMacros(l.keep, plan.units, plan.needed))).outputs;
         l.probes = true;
         l.library = null;
         _ = l.of_library.reset(.free_all);
@@ -557,6 +578,23 @@ test "rust.check outputs lie with published sources only when the package is pub
         unit.package.dir = try path.join(a, case[0]);
         try t.expectEqual(case[1], isPublished(store, try path.join(a, &.{ root, "library" }), unit));
     }
+}
+
+test "rust.check only a macro crate that is called needs a program" {
+    const t = std.testing;
+    var units: [3]Unit = undefined;
+    for (&units) |*u| {
+        u.target.kind = .proc_macro;
+        u.dependencies = &.{};
+    }
+    units[2].target.kind = .lib;
+    units[2].dependencies = &.{.{ .extern_name = "m", .unit = 0 }};
+    const with = try calledMacros(t.allocator, &units, &.{ true, true, true });
+    defer t.allocator.free(with);
+    try t.expectEqualSlices(bool, &.{ true, false, false }, with);
+    const alone = try calledMacros(t.allocator, &units, &.{ true, true, false });
+    defer t.allocator.free(alone);
+    try t.expectEqualSlices(bool, &.{ false, false, false }, alone);
 }
 
 test "rust.check a refused compile is remembered by this compiler, and nothing that may pass next time is" {

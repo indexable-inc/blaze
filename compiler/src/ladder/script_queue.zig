@@ -11,7 +11,7 @@ const A = std.mem.Allocator;
 
 /// What a lane answers. `scripts.zig` writes it.
 const Refusal = struct { id: S, script: S, err: S, detail: S };
-const Done = struct { good: bool, ran: []const S, refused: []const Refusal, compiled: usize, executions: usize };
+const Done = struct { good: bool, ran: []const S, checking: []const S, refused: []const Refusal, compiled: usize, executions: usize };
 
 const Item = struct {
     name: S,
@@ -39,8 +39,8 @@ pub const Queue = struct {
     items: std.AutoArrayHashMapUnmanaged([32]u8, Item) = .empty,
     /// By root: its tasks.
     plans: std.ArrayList([]const u32) = .empty,
-    /// The scripts that have outputs, by id.
-    ran: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// The scripts that have outputs, by id. True for those that are for checking only, as a system library is missing.
+    ran: std.StringArrayHashMapUnmanaged(bool) = .empty,
     order: []u32 = &.{},
     lock: Io.Mutex = .init,
     changed: Io.Condition = .init,
@@ -142,7 +142,7 @@ pub const Queue = struct {
             const term = try child.?.wait(q.io);
             child = null;
             const how = try std.fmt.allocPrint(a, "{any}", .{term});
-            try q.finish(i, .{ .good = false, .ran = &.{}, .refused = &.{.{ .id = "", .script = item.name, .err = "CompilerDied", .detail = how }}, .compiled = 0, .executions = 0 });
+            try q.finish(i, .{ .good = false, .ran = &.{}, .checking = &.{}, .refused = &.{.{ .id = "", .script = item.name, .err = "CompilerDied", .detail = how }}, .compiled = 0, .executions = 0 });
         }
     }
 
@@ -187,7 +187,9 @@ pub const Queue = struct {
         q.compiled += done.compiled;
         q.executions += done.executions;
         const before = q.ran.count();
-        for (done.ran) |id| if (!q.ran.contains(id)) try q.ran.put(q.a, try q.a.dupe(u8, id), {});
+        for ([_][]const S{ done.ran, done.checking }, [_]bool{ false, true }) |ids, checking| {
+            for (ids) |id| if (!q.ran.contains(id)) try q.ran.put(q.a, try q.a.dupe(u8, id), checking);
+        }
         if (!done.good) {
             // Another script can have failed in its place, such as one that its own needs share.
             const why: Refusal = if (done.refused.len != 0) done.refused[done.refused.len - 1] else .{ .id = "", .script = "", .err = "NoOutput", .detail = "" };
@@ -228,13 +230,15 @@ pub const Queue = struct {
                 if (items[i].state != .good) break;
             } else whole += 1;
         }
+        var checking: usize = 0;
+        for (q.ran.values()) |only| checking += @intFromBool(only);
         var refused: usize = 0;
         var blocked: usize = 0;
         for (items) |item| {
             refused += @intFromBool(item.state == .refused);
             blocked += @intFromBool(item.state == .blocked);
         }
-        try q.w.print("build scripts: {d} have outputs, {d} refused, {d} wait for a refused one; {d} compiled and {d} started now\n", .{ q.ran.count(), refused, blocked, q.compiled, q.executions });
+        try q.w.print("build scripts: {d} have outputs, {d} are for checking only, {d} refused, {d} wait for a refused one; {d} compiled and {d} started now\n", .{ q.ran.count() - checking, checking, refused, blocked, q.compiled, q.executions });
         try q.w.print("roots: {d} of {d} have all they need, {d} not planned\n", .{ whole, q.plans.items.len, q.unplanned });
         var left = top;
         for (q.order) |i| {

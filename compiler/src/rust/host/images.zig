@@ -2,7 +2,7 @@
 //!   HOME/ready-<scheme>           what a reader uses: the digest of the tools, how many
 //!                                 scripts have outputs, and for how many roots
 //!   HOME/tools-<tools>/{worker,macros}
-//!   HOME/tools-<tools>/bin/       what a script can start: `rustc`, `cc`, `ar` and their other names
+//!   HOME/tools-<tools>/bin/       what a script can start: `rustc`, `pkg-config`, `cc`, `ar` and their other names
 //!   HOME/tools-<tools>/toolchain  the pinned Zig that answers for them, and its digest
 //!   HOME/probes/                  see probes.zig
 //!   HOME/<module id>/<Compiler.file>
@@ -263,13 +263,14 @@ pub const Builder = struct {
         const pinned = try host.tool_broker.Tools.measure(a, io, toolchain);
         cache.add(&h, toolchain);
         cache.add(&h, &pinned);
+        for (host.tool_broker.Tools.names) |name| cache.add(&h, name);
         const tools = try hex(a, cache.finish(&h));
         const store = Store{ .io = io, .home = try cwd.realPathFileAlloc(io, home, a), .tools = tools };
         for ([_]S{ "records", "probes" }) |name| try cwd.createDirPath(io, try join(a, &.{ store.home, name }));
         for ([_]S{ worker, library }, [_]S{ "worker", "macros" }) |from, name| {
             _ = try cwd.updateFile(io, from, cwd, try store.tool(a, name), .{});
         }
-        for (@import("native_tool.zig").names ++ [_]S{"rustc"}) |name| {
+        for (host.tool_broker.Tools.names) |name| {
             _ = try cwd.updateFile(io, shim, cwd, try join(a, &.{ try store.tool(a, "bin"), name }), .{});
         }
         try replace(io, try store.tool(a, "toolchain"), try std.mem.concat(a, u8, &.{ toolchain, "\n", try hex(a, pinned), "\n" }));

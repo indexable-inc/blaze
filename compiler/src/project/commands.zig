@@ -116,7 +116,7 @@ pub fn keep(l: *Library, w: *Io.Writer) void {
 /// What `check` checks for. A system without native programs has the answers of Apple silicon, like the ladder.
 pub const checked: Target = Target.host orelse .aarch64_macos;
 
-/// 0 when every body was checked, 1 for an error, 2 when something was skipped.
+/// 0 when every body was checked, 1 for an error, 2 when something was skipped or a system library is not here.
 pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
@@ -129,8 +129,10 @@ pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
     };
     defer if (l.library) |x| keep(x, w);
     try report.write(a, w, l.dir, l.name, l.report);
+    const lacks = try l.package.without(a);
+    try report.without(w, lacks);
     try w.flush();
-    return l.report.status();
+    return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();
 }
 
 pub const BuildOptions = struct {
@@ -290,6 +292,11 @@ pub const Program = struct { image: executable.Image, product: mono.Product, low
 /// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
 /// The commands and the ladder's run rung both end here.
 pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where)) !?Program {
+    const lacks = try names.without(a, &.{root});
+    if (lacks.len != 0) {
+        try w.print("not built: `{s}`: `{s}` links {s}, which is not on this machine\n", .{ root.options.name, lacks[0].crate, lacks[0].library });
+        return null;
+    }
     const start = now();
     var product: mono.Product = .{ .target = target.convention() };
     mono.fromDatabase(a, db, root, workers, &product, null) catch |err| {
@@ -598,4 +605,56 @@ test "rust.check build writes a program for every target from any machine" {
         const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
         try @import("../fast/exits.zig").expect(a, file, &.{}, got.term, code);
     }
+}
+
+test "rust.session a program that needs a system library that is not here is refused by its name" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Unit = @import("../rust/package/mod.zig").Unit;
+    const Fixture = struct {
+        const prelude = "#[rustc_builtin_macro] macro_rules! include {()=>{}} #[rustc_builtin_macro] macro_rules! env {()=>{}}\n";
+        fn read(_: A, file: S) !S {
+            if (std.mem.eql(u8, file, "sys")) return prelude ++ "include!(\"/out/made.rs\"); pub const V: &str = env!(\"MADE\");";
+            if (std.mem.eql(u8, file, "app")) return "fn main() {}";
+            return error.FileNotFound;
+        }
+    };
+    const script: Unit = .{ .package = .{ .dir = "sys", .name = "x-sys", .version = "1.0.0" }, .target = .{ .kind = .build, .name = "build", .path = "build.rs" }, .crate_name = "build", .root = "build", .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
+    var sys = script;
+    sys.target = .{ .kind = .lib, .name = "x_sys", .path = "lib.rs" };
+    sys.crate_name = "x_sys";
+    sys.root = "sys";
+    sys.build_script = 0;
+    // One that reads the first one's metadata wants nothing new.
+    var above = sys;
+    above.crate_name = "above";
+    above.root = "app";
+    above.dependencies = &.{.{ .unit = 1, .extern_name = "x_sys" }};
+    var app = above;
+    app.crate_name = "app";
+    app.build_script = null;
+    app.dependencies = &.{.{ .unit = 2, .extern_name = "above" }};
+    const units = [_]Unit{ script, sys, above, app };
+    var plan = try session.Session.Plan.init(a, &units, &.{3});
+    plan.scripts = &.{.{ .digest = @splat(0), .out_dir = "/out", .ordered = &.{}, .stdout = "", .stderr = "", .without = &.{ "x >= 2", "y" } }};
+    var front = try session.Session.init(a, &.{});
+    while (try plan.next(&front, Fixture.read)) |_| {}
+    const root = plan.built[3].?;
+    try t.expectEqualDeep(@as([]const names.Lack, &.{ .{ .crate = "x_sys", .library = "x >= 2" }, .{ .crate = "x_sys", .library = "y" } }), try names.without(a, &.{root}));
+    // What the script would have made is not called a file that is missing.
+    const faults = plan.built[1].?.faults();
+    try t.expectEqual(2, faults.len);
+    for (faults) |f| {
+        try t.expectEqual(.missing_library, f.code);
+        try t.expectEqualStrings("x >= 2, y", f.text);
+    }
+    var out = Io.Writer.Allocating.init(a);
+    // It stops before the machine code, which `run` and scripts need as well.
+    try t.expectEqual(null, try program(a, t.io, "", checked, undefined, root, null, &out.writer, null));
+    try t.expectEqualStrings("not built: `app`: `x_sys` links x >= 2, which is not on this machine\n", out.written());
+    out.clearRetainingCapacity();
+    try report.without(&out.writer, try names.without(a, &.{root}));
+    try t.expectEqualStrings("checked without x >= 2 (for `x_sys`), y (for `x_sys`): not on this machine, so their versions and link lines are not known, and no program can be built\n", out.written());
 }

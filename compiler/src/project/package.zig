@@ -7,6 +7,7 @@ const Library = @import("library.zig").Library;
 const Replay = @import("scripts.zig").Replay;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 const check = @import("../rust/check.zig");
+const names = @import("../rust/names/crate.zig");
 const now = @import("../accel/platform.zig").now;
 const Meter = @import("../fast/meter.zig").Meter;
 const Shared = @import("shared.zig").Shared;
@@ -89,6 +90,13 @@ pub const Package = struct {
         if (o.unless != 0 and inputs == o.unless) return error.Unchanged;
         if (o.held) |held| try held.shared.build(&plan, keys, &front, .{ .io = cache.io, .roots = roots.items }, held) else _ = try files.build(&plan, &front, .{ .io = cache.io, .roots = roots.items }, o.pool);
         return .{ .plan = plan, .front = front, .roots = main, .graph_ns = planned, .graph_instructions = instructions, .inputs = inputs, .keys = keys };
+    }
+
+    /// The system libraries that are not here, for `roots`.
+    pub fn without(p: *const Package, a: A) ![]const names.Lack {
+        const built = try a.alloc(*const names.Crate, p.roots.len);
+        for (built, p.roots) |*to, i| to.* = p.plan.built[i].?;
+        return names.without(a, built);
     }
 
     /// Every crate of the plan, in build order. `known`, by unit, says which need no check.
