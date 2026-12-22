@@ -265,10 +265,11 @@ pub fn Context(comptime Q: type) type {
                 return c.ty_nodes[i];
             }
             var context: @import("../../items/context.zig").Context = .{ .output = .re_erased };
-            const raw = if (place.buffer == c.q.row(c.b.owner).place.buffer)
-                try @import("../../items/lower.zig").lower(c.q, c.b.owner, &context, place.node)
-            else
-                try @import("builtin.zig").expandedType(c, place);
+            try @import("builtin.zig").checkBuffer(c, place, 0);
+            const saved = c.q.expansion;
+            defer c.q.expansion = saved;
+            c.q.expansion = .{ .owner = c.b.owner, .depth = c.q.stack.items.len, .buffer = place.buffer };
+            const raw = try @import("../../items/lower.zig").lower(c.q, c.b.owner, &context, place.node);
             try c.annotations.append(c.a, .{ .ty = raw, .on = on });
             c.ty_nodes[i] = try types.fold.erase(c.ts, raw);
             return c.ty_nodes[i];

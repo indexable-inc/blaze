@@ -4,6 +4,7 @@ const m = @import("model.zig");
 const cfg = @import("cfg.zig");
 const S = m.S;
 const A = std.mem.Allocator;
+const environment = @import("../host/environment.zig");
 const Env = std.ArrayList(m.Env);
 
 pub const Dependency = struct { extern_name: S, unit: usize };
@@ -22,6 +23,12 @@ pub const Unit = struct {
     build_script: ?usize,
     host: bool,
     harness: bool,
+    metadata_sources: []const environment.Source = &.{},
+
+    pub fn scriptEnvironment(self: Unit, a: A, runtime: environment.Runtime, metadata_by_unit: []const ?[]const m.Env) ![]const m.Env {
+        if (self.target.kind != .build) return error.ExpectedBuildScript;
+        return environment.complete(a, self.run_env, runtime, self.metadata_sources, metadata_by_unit);
+    }
 };
 
 const State = struct {
@@ -128,8 +135,17 @@ const Plan = struct {
         const triple = if (host) self.opts.host else self.opts.target;
         const name = try normalized(a, t.name);
         var deps: Externs = .{};
+        var metadata: std.ArrayList(environment.Source) = .empty;
         for (n.edges) |edge| {
             const d = n.pkg.deps[edge.dep];
+            // Metadata crosses one normal edge. Build dependencies only compile the script.
+            if (build and d.kind == .normal) {
+                const child = self.state[edge.node];
+                const lib = child.lib orelse return error.MissingLibraryTarget;
+                if (self.units.items[lib].package.links) |links| {
+                    try metadata.append(a, .{ .links = links, .script = child.script orelse return error.MissingLinksScript });
+                }
+            }
             if ((d.kind == .build) != build or (d.kind == .dev and !harness)) continue;
             const index = self.state[edge.node].lib orelse return error.MissingLibraryTarget;
             const external = if (std.mem.eql(u8, d.name, d.package)) self.units.items[index].crate_name else try normalized(a, d.name);
@@ -156,8 +172,9 @@ const Plan = struct {
             .features = n.features,
             .cfgs = flags.items,
             .env = env.items,
-            .run_env = if (build) try scriptEnv(a, n, self.opts) else &.{},
+            .run_env = if (build) try environment.planned(a, n, self.opts) else &.{},
             .dependencies = deps.list.items,
+            .metadata_sources = metadata.items,
             .build_script = script,
             .host = host,
             .harness = harness,
@@ -165,36 +182,6 @@ const Plan = struct {
         return id;
     }
 };
-
-fn variable(a: A, comptime prefix: S, name: S) !S {
-    const key = try std.fmt.allocPrint(a, prefix ++ "{s}", .{name});
-    for (key[prefix.len..]) |*c| c.* = if (c.* == '-') '_' else std.ascii.toUpper(c.*);
-    return key;
-}
-
-fn scriptEnv(a: A, n: m.Node, opts: m.Options) ![]const m.Env {
-    const target = if (n.host) opts.host else opts.target;
-    var out: Env = .empty;
-    try out.appendSlice(a, n.pkg.env);
-    try out.append(a, .{ .name = "HOST", .value = opts.host });
-    try out.append(a, .{ .name = "TARGET", .value = target });
-    if (n.pkg.links) |links| try out.append(a, .{ .name = "CARGO_MANIFEST_LINKS", .value = links });
-    for (n.features) |feature| try out.append(a, .{ .name = try variable(a, "CARGO_FEATURE_", feature), .value = "1" });
-    var values: std.StringArrayHashMapUnmanaged(std.ArrayList(u8)) = .empty;
-    for (try cfg.flags(target)) |flag| {
-        const end = std.mem.findScalar(u8, flag, '=') orelse flag.len;
-        const key = flag[0..end];
-        if (std.mem.eql(u8, key, "debug_assertions") or std.mem.eql(u8, key, "test")) continue;
-        const slot = try values.getOrPut(a, key);
-        if (!slot.found_existing) slot.value_ptr.* = .empty;
-        if (end < flag.len) {
-            if (slot.value_ptr.items.len > 0) try slot.value_ptr.append(a, ',');
-            try slot.value_ptr.appendSlice(a, std.mem.trim(u8, flag[end + 1 ..], "\""));
-        }
-    }
-    for (values.keys(), values.values()) |key, value| try out.append(a, .{ .name = try variable(a, "CARGO_CFG_", key), .value = value.items });
-    return out.items;
-}
 
 pub fn debug(units: []const Unit, w: *std.Io.Writer) !void {
     for (units, 0..) |u, i| {
@@ -310,4 +297,76 @@ test "rust.package scripts compile for host and query target" {
             }
         } else return error.MissingScriptVariable;
     }
+}
+
+test "rust.host script environment carries direct links across a target edge" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const targets = [_]m.Target{
+        .{ .kind = .build, .name = "build", .path = "build.rs" },
+        .{ .kind = .lib, .name = "lib", .path = "src/lib.rs" },
+    };
+    const nodes = [_]m.Node{
+        .{
+            .pkg = .{
+                .name = "app",
+                .version = "1.0.0",
+                .dir = "app",
+                .targets = &targets,
+                .deps = &.{.{ .name = "dep", .package = "dep" }},
+            },
+            .root = true,
+            .host = false,
+            .features = &.{ "a-b", "d" },
+            .edges = &.{.{ .dep = 0, .node = 1 }},
+        },
+        .{
+            .pkg = .{ .name = "dep", .version = "1.0.0", .dir = "dep", .links = "x-y", .targets = &targets },
+            .root = false,
+            .host = false,
+            .features = &.{},
+            .edges = &.{},
+        },
+    };
+    const units = try emit(a, &nodes, .{});
+    const dir = if (@import("builtin").os.tag == .windows) "C:\\bin" else "/bin";
+    var runtime = environment.Runtime{
+        .out_dir = dir,
+        .cargo = dir,
+        .rustc_probe = dir,
+        .rustdoc = dir,
+        .jobs = 4,
+        .debug_info = false,
+        .opt_level = .s,
+        .profile = .release,
+        .rustflags = &.{ "-C", "opt-level=s" },
+    };
+    const script = units[2];
+    try std.testing.expectEqual(0, script.dependencies.len);
+    try std.testing.expectError(error.ExpectedBuildScript, units[3].scriptEnvironment(a, runtime, &.{}));
+    try std.testing.expectError(error.MissingEffectiveCfg, script.scriptEnvironment(a, runtime, &.{}));
+    runtime.effective_cfg = &.{.{ .name = "target_feature", .value = "a,b" }};
+    try std.testing.expectError(error.MissingDependencyMetadata, script.scriptEnvironment(a, runtime, &.{null}));
+    const completed = try script.scriptEnvironment(a, runtime, &.{&.{.{ .name = "lib-path", .value = "foo" }}});
+    for ([_][2]S{
+        .{ "CARGO_CFG_FEATURE", "a-b,d" },
+        .{ "CARGO_FEATURE_A_B", "1" },
+        .{ "CARGO_CFG_TARGET_FEATURE", "a,b" },
+        .{ "CARGO_ENCODED_RUSTFLAGS", "-C\x1fopt-level=s" },
+        .{ "NUM_JOBS", "4" },
+        .{ "PROFILE", "release" },
+        .{ "DEBUG", "false" },
+        .{ "OPT_LEVEL", "s" },
+        .{ "DEP_X_Y_LIB_PATH", "foo" },
+        .{ "RUSTC", dir },
+    }) |pair| {
+        for (completed) |v| {
+            if (std.mem.eql(u8, v.name, pair[0])) {
+                try std.testing.expectEqualStrings(pair[1], v.value);
+                break;
+            }
+        } else return error.MissingScriptVariable;
+    }
+    try std.testing.expectError(error.InvalidScriptValue, script.scriptEnvironment(a, runtime, &.{&.{.{ .name = "data", .value = "bad\x00" }}}));
 }

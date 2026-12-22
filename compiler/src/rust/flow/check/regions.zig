@@ -22,10 +22,10 @@ const Bounds = struct {
         try self.heads.put(a, shorter, index);
     }
 
-    fn solve(self: *Bounds, a: A, target: T) !void {
+    fn solve(self: *Bounds, a: A, target: T, forward: bool) !void {
         var queue: std.ArrayList(T) = .empty;
         try queue.append(a, target);
-        try queue.append(a, T.re_static);
+        if (forward) try queue.append(a, T.re_static);
         while (queue.pop()) |r| {
             if ((try self.proven.getOrPut(a, r)).found_existing) continue;
             var edge = self.heads.get(r);
@@ -63,6 +63,30 @@ const Bounds = struct {
     }
 };
 
+// Erasure clears has_region. A nominal value can still carry a loan in a
+// lifetime argument or a substituted field type.
+pub const OwnedResults = struct {
+    seen: std.AutoHashMapUnmanaged(T, void) = .empty,
+
+    pub fn require(self: *OwnedResults, a: A, ts: ty.Types, t: T, depth: usize) anyerror!void {
+        if (depth >= 128) return error.GapCallResultDepth;
+        if (@backingInt(t) <= @backingInt(T.unit)) return;
+        if ((try self.seen.getOrPut(a, t)).found_existing) return;
+        const args = switch (ts.get(t)) {
+            .prim, .fn_ptr, .fn_def, .ptr => return,
+            .array => |arr| return self.require(a, ts, arr.elem, depth + 1),
+            .tuple => |v| v.elems,
+            .adt => |v| v.args,
+            else => return error.CallResultRegions,
+        };
+        for (ts.items(args)) |arg| switch (arg.sort) {
+            .region => return error.CallResultRegions,
+            .ty => try self.require(a, ts, arg.term(), depth + 1),
+            .const_ => {},
+        };
+    }
+};
+
 const Status = enum { unseen, queued, done };
 const Word = struct {
     short: u64 = 0,
@@ -83,9 +107,49 @@ const Source = struct {
     local: bool = false,
 };
 
+// A late-bound result with exactly one matching reference input can only
+// borrow through that argument. Early-bound regions require substitution.
+pub const Call = union(enum) { permanent, argument: g.Operand };
+pub const Calls = std.AutoHashMapUnmanaged(usize, Call);
+pub fn callsFor(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !Calls {
+    var calls: Calls = .empty;
+    for (b.blocks, 0..) |block, i| {
+        if (block.terminator != .call) continue;
+        const c = block.terminator.call;
+        if (c.target == null or c.dest.path.len != 0 or ts.tag(b.locals[@backingInt(c.dest.local)].ty) != .ref or c.callee != .constant) continue;
+        const callee = ts.get(c.callee.constant.ty);
+        if (callee != .fn_def) continue;
+        const def = callee.fn_def.def;
+        switch (q.kind(def)) {
+            .fn_, .assoc_fn => {},
+            else => continue,
+        }
+        const sig = try q.signature(def);
+        const terms = ts.items(ts.get(sig.sig).sig.tys);
+        if (terms.len != @as(usize, c.args.len) + 1) continue;
+        const ret = ts.get(terms[c.args.len].term());
+        if (ret != .ref or ts.flags(ret.ref.ty).has_region) continue;
+        if (ret.ref.region == T.re_static) {
+            try calls.put(a, i, .permanent);
+            continue;
+        }
+        if (ts.tag(ret.ref.region) != .re_bound) continue;
+        var source: ?g.Operand = null;
+        for (terms[0..c.args.len], 0..) |term, j| {
+            if (!ts.flags(term.term()).has_region) continue;
+            const v = ts.get(term.term());
+            if (v != .ref or ts.flags(v.ref.ty).has_region or v.ref.region != ret.ref.region or source != null) break;
+            source = b.operands[c.args.start + j];
+        } else if (source) |op| try calls.put(a, i, .{ .argument = op });
+    }
+    return calls;
+}
+
 const Flow = struct {
     b: *const g.Body,
     ts: ty.Types,
+    calls: Calls,
+    nested: bool = false,
     target: T,
     required: []const T,
     state: []Word,
@@ -141,6 +205,7 @@ const Flow = struct {
             .ref => |r| blk: {
                 const path = self.b.projection(r.place);
                 if (path.len == 0 or path[0] != .deref) break :blk .{ .local = true };
+                if (self.nested and path.len != 1) break :blk unknown;
                 for (path[1..]) |step| if (step == .deref) break :blk unknown;
                 if (self.ts.tag(self.b.locals[@backingInt(r.place.local)].ty) != .ref) break :blk unknown;
                 break :blk self.get(r.place.local);
@@ -148,6 +213,12 @@ const Flow = struct {
             .cast => |c| if (c.kind == .unsize) self.source(.{ .use = c.value }) else unknown,
             .thread_local, .raw_ref, .repeat, .aggregate, .checked, .unchecked, .binary, .unary, .runtime_check, .size_of, .align_of, .discriminant => unknown,
         };
+    }
+
+    fn reset(self: *Flow) void {
+        @memset(self.status, .unseen);
+        @memset(self.inputs, .{});
+        @memset(self.state, .{});
     }
 
     fn run(self: *Flow) !?Fault {
@@ -186,8 +257,15 @@ const Flow = struct {
                 },
                 .call => |c| if (c.target) |next| {
                     if (c.dest.path.len == 0) {
-                        if (self.required[@backingInt(c.dest.local)] == self.target) return error.GapReturnCallRegions;
-                        self.set(c.dest.local, .{ .unknown = true });
+                        const src: Source = if (self.calls.get(@backingInt(id))) |call| switch (call) {
+                            .permanent => .{},
+                            .argument => |op| if (self.nested) .{ .unknown = true } else self.source(.{ .use = op }),
+                        } else .{ .unknown = true };
+                        if (self.required[@backingInt(c.dest.local)] == self.target) {
+                            if (src.unknown) return error.GapReturnCallRegions;
+                            if (src.short or src.local) return .{ .code = if (src.local) (if (c.dest.local == .ret) .escape else .dangling) else .lifetime, .origin = block.origin };
+                        }
+                        self.set(c.dest.local, src);
                     }
                     self.edge(next);
                 },
@@ -203,7 +281,70 @@ const Flow = struct {
     }
 };
 
-pub fn check(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !?Fault {
+fn element(ts: ty.Types, value: T) !T {
+    var t = value;
+    for (0..64) |_| switch (ts.get(t)) {
+        inline .array, .slice => |v| t = v.elem,
+        else => return t,
+    };
+    return error.GapRegionDepth;
+}
+
+// Each nested reference has its own outlives obligation. Once a mutable
+// reference occurs, its entire pointee must also satisfy the reverse edge.
+fn nestedReturns(a: A, ts: ty.Types, bounds: *Bounds, flow: *Flow, args: []const ty.Arg, output: T, required: []T) !?Fault {
+    @memset(required, T.re_erased);
+    flow.nested = true;
+    var reverse: Bounds = .{};
+    var invariant = false;
+    var output_layer = output;
+    const inputs = try a.alloc(T, args.len);
+    for (inputs, args) |*dst, arg| dst.* = arg.term();
+    for (0..64) |_| {
+        const outer = ts.get(output_layer).ref;
+        if (!ts.flags(outer.ty).has_region) return null;
+        output_layer = try element(ts, outer.ty);
+        const result = ts.get(output_layer);
+        if (result != .ref or result.ref.region == T.re_erased) return error.GapNestedReturnRegion;
+        if (!invariant and outer.mutability == .mut) {
+            invariant = true;
+            var it = bounds.heads.iterator();
+            while (it.next()) |entry| {
+                var edge: ?usize = entry.value_ptr.*;
+                while (edge) |id| {
+                    const v = bounds.edges.items[id];
+                    try reverse.add(a, entry.key_ptr.*, v.longer);
+                    edge = v.next;
+                }
+            }
+        }
+        flow.target = result.ref.region;
+        required[0] = flow.target;
+        bounds.proven.clearRetainingCapacity();
+        try bounds.solve(a, flow.target, true);
+        if (invariant) {
+            reverse.proven.clearRetainingCapacity();
+            if (flow.target != T.re_static) try reverse.solve(a, flow.target, false);
+        }
+        flow.reset();
+        for (inputs, 1..) |*input, i| {
+            const l: g.Local = @fromBackingInt(@as(u32, @intCast(i)));
+            if (ts.tag(input.*) == .ref) input.* = try element(ts, ts.get(input.*).ref.ty) else input.* = T.unit;
+            const from = ts.get(input.*);
+            if (from != .ref or from.ref.region == T.re_erased) {
+                flow.set(l, .{ .unknown = true });
+                continue;
+            }
+            const r = from.ref.region;
+            const back = !invariant or flow.target == T.re_static or reverse.proven.contains(r);
+            flow.set(l, .{ .short = !bounds.proven.contains(r) or !back });
+        }
+        if (try flow.run()) |fault| return fault;
+    }
+    return error.GapRegionDepth;
+}
+
+pub fn check(a: A, ts: ty.Types, q: anytype, b: *const g.Body, calls: Calls) !?Fault {
     if (ts.tag(b.locals[0].ty) != .ref and b.annotations.len == 0) return null;
     var args: []const ty.Arg = &.{};
     const output = switch (q.kind(b.owner)) {
@@ -223,7 +364,7 @@ pub fn check(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !?Fault {
     var targets: std.AutoArrayHashMapUnmanaged(T, void) = .empty;
     if (result == .ref) {
         if (result.ref.region == T.re_erased) return error.GapRegionSignature;
-        if (ts.flags(result.ref.ty).has_region) return error.GapNestedReturnRegion;
+
         required[0] = result.ref.region;
         try targets.put(a, result.ref.region, {});
     }
@@ -241,7 +382,7 @@ pub fn check(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !?Fault {
     for (args) |arg| {
         var value = ts.get(arg.term());
         while (value == .ref) {
-            const next = ts.get(value.ref.ty);
+            const next = ts.get(try element(ts, value.ref.ty));
             if (next == .ref) try bounds.add(a, next.ref.region, value.ref.region);
             value = next;
         }
@@ -251,6 +392,7 @@ pub fn check(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !?Fault {
         .b = b,
         .ts = ts,
         .required = required,
+        .calls = calls,
         .target = undefined,
         .state = try a.alloc(Word, width),
         .inputs = try a.alloc(Word, try std.math.mul(usize, width, b.blocks.len)),
@@ -260,10 +402,8 @@ pub fn check(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !?Fault {
     for (targets.keys()) |target| {
         flow.target = target;
         bounds.proven.clearRetainingCapacity();
-        try bounds.solve(a, target);
-        @memset(flow.status, .unseen);
-        @memset(flow.inputs, .{});
-        @memset(flow.state, .{});
+        try bounds.solve(a, target, true);
+        flow.reset();
         for (args, 1..) |arg, i| {
             const v = ts.get(arg.term());
             if (v != .ref) continue;
@@ -272,6 +412,7 @@ pub fn check(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !?Fault {
         }
         if (try flow.run()) |fault| return fault;
     }
+    if (result == .ref and ts.flags(result.ref.ty).has_region) return nestedReturns(a, ts, &bounds, &flow, args, output, required);
     return null;
 }
 
@@ -337,7 +478,7 @@ test "rust.flow direct universal returns through aliases and transitive constrai
         .annotations = &.{},
     };
     for (0..3) |n| {
-        const fault = try check(a, ts, Query{ .sig = sig, .bounds = bounds[0..n] }, &body);
+        const fault = try check(a, ts, Query{ .sig = sig, .bounds = bounds[0..n] }, &body, .{});
         if (n == 2) try t.expect(fault == null) else {
             try t.expect(fault.?.code == .lifetime);
             try t.expectEqual(origin, fault.?.origin);
