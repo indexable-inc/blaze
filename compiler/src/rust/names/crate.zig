@@ -10,6 +10,7 @@ test {
 }
 const std = @import("std");
 const ids = @import("../ids.zig");
+const paths = @import("../paths.zig");
 const tree = @import("../syntax/tree.zig");
 const defs = @import("defs.zig");
 const tt = @import("tt.zig");
@@ -40,11 +41,8 @@ pub const Printed = struct {
     as: Str,
 
     pub fn file(p: Printed, a: A, path: Str) !Str {
-        const below = if (std.mem.startsWith(u8, path, p.dir)) path[p.dir.len..] else return path;
-        if (below.len == 0 or !std.fs.path.isSep(below[0])) return path;
-        const out = try std.mem.concat(a, u8, &.{ p.as, below });
-        std.mem.replaceScalar(u8, out[p.as.len..], '\\', '/');
-        return out;
+        const below = paths.below(p.dir, path) orelse return path;
+        return std.mem.concat(a, u8, &.{ p.as, "/", try paths.slashed(a, below) });
     }
 };
 

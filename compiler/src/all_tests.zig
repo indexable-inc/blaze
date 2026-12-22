@@ -175,6 +175,7 @@ comptime {
     _ = @import("rust/package/toml.zig");
     _ = @import("rust/package/units.zig");
     _ = @import("rust/package/workspace.zig");
+    _ = @import("rust/paths.zig");
     _ = @import("rust/probe.zig");
     _ = @import("rust/scratch.zig");
     _ = @import("rust/session.zig");

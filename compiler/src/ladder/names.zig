@@ -336,10 +336,7 @@ fn record(out: *scoring.Report, group: ledger.Group, pkg: Package, r: *Result) !
         root.cells.set(.flow, .{ .measured = true, .done = r.flow.done(), .total = r.flow.total(), .ns = r.flow.ns, .instructions = r.flow.instructions });
         root.cells.set(.code, .{ .measured = true, .done = r.code.stats.count, .total = r.code.total, .ns = r.code.ns, .instructions = r.code.instructions });
     }
-    const base = pkg.root;
-    for (root.rows.bad.items) |*row| {
-        if (row.file.len > base.len and std.mem.startsWith(u8, row.file, base) and path.isSep(row.file[base.len])) row.file = row.file[base.len + 1 ..];
-    }
+    for (root.rows.bad.items) |*row| row.file = try @import("../rust/paths.zig").shown(out.a, pkg.root, row.file);
     try out.record(group, &root);
 }
 
