@@ -37,7 +37,6 @@ pub const Gap = error{
     GapAmbiguousDerefMethod,
     GapAmbiguousDestructor,
     GapAmbiguousFormatBuilder,
-    GapAnnotationBounds,
     GapArrayDropLadder,
     GapArrayLength,
     GapArrayType,
