@@ -245,6 +245,12 @@ pub fn Constraints(comptime Q: type) type {
             const made = try s.filled(&w, k.closure.def);
             return fold.open(s.ts, try fold.subst(s.ts, try s.ts.list(made.tys), k.closure.args), late);
         }
+        /// The same, for one use of the closure in the body around it.
+        fn used(s: *S, t: T) !T {
+            const late = try s.a.alloc(Arg, (try s.q.callable(s.ts.get(t).closure.def)).signature.regions);
+            for (late) |*arg| arg.* = .of(.region, try s.fresh());
+            return s.land(try s.signed(t, try s.ts.list(late)), .fresh);
+        }
         /// The types that a closure holds, with its hidden regions in place.
         fn captured(s: *S, t: T) anyerror!T {
             if (s.captures.get(t)) |known| return known;
@@ -561,7 +567,7 @@ pub fn Constraints(comptime Q: type) type {
             if (k == .via and p != .via) return s.relate(x, k.via.ty, w, depth);
             const elem = [2]?T{ element(p), element(k) };
             if (elem[0] != null and elem[1] != null) return s.relate(elem[0].?, elem[1].?, w, depth);
-            if (k == .alias and k.alias.kind == .opaque_ and !(p == .alias and p.alias.def == k.alias.def) and query.definer(s.q, k.alias.def) == s.b.owner)
+            if (k == .alias and k.alias.kind == .opaque_ and !(p == .alias and p.alias.def == k.alias.def) and query.defines(s.q, s.b.owner, k.alias.def))
                 return s.define(x, k.alias.def, k.alias.args);
             if (std.meta.activeTag(p) != std.meta.activeTag(k)) return s.differ(x, y);
             switch (p) {
@@ -1251,12 +1257,7 @@ pub fn Constraints(comptime Q: type) type {
                     try s.form(v.def, v.args, needs, opened[1..]);
                     break :blk try s.land(s.ts.get(opened[0].term()).sig.tys, .unknown);
                 },
-                .closure => |v| blk: {
-                    const regions = (try s.q.callable(v.def)).signature.regions;
-                    const late = try s.a.alloc(Arg, regions);
-                    for (late) |*arg| arg.* = .of(.region, try s.fresh());
-                    break :blk try s.land(try s.signed(t, try s.ts.list(late)), .fresh);
-                },
+                .closure => try s.used(t),
                 else => return null,
             };
             const items = s.ts.items(terms);
@@ -1466,8 +1467,22 @@ pub fn Constraints(comptime Q: type) type {
                         for (given, have[0..given.len]) |x, y| try s.equate(x.term(), y.term());
                     },
                     .owner => {
-                        const impl = try s.q.impl(s.q.parent(def) orelse return error.InvalidAnnotation);
-                        try s.equate(wanted, try s.land(try fold.subst(s.ts, impl.self, args), .unknown));
+                        const parent = s.q.parent(def) orelse return error.InvalidAnnotation;
+                        const self = switch (s.q.kind(def)) {
+                            .struct_, .enum_, .union_ => try s.q.typeOf(def),
+                            .constructor => try s.q.typeOf(if (s.q.kind(parent) == .variant) s.q.parent(parent) orelse return error.InvalidAnnotation else parent),
+                            else => (try s.q.impl(parent)).self,
+                        };
+                        try s.equate(wanted, try s.land(try fold.subst(s.ts, self, args), .unknown));
+                    },
+                    // `args` has those that the closure has.
+                    .signature => {
+                        // Nothing would tie a closure's signature to a lifetime that this one cannot name.
+                        if (s.guess) return error.GapRegionAnnotation;
+                        const given = s.ts.items(wanted);
+                        const have = s.ts.items(args);
+                        if (given.len != have.len) return error.InvalidAnnotation;
+                        for (given, have) |x, y| try s.equate(x.term(), y.term());
                     },
                 }
             }
@@ -1607,6 +1622,7 @@ pub fn Constraints(comptime Q: type) type {
                 },
                 .closure => |v| {
                     const mine = try s.hidden(s.ts.get(into)) orelse return error.GapClosureInfo;
+                    if (v.written.len != 0) try s.follow(v.written, v.def, try s.used(into));
                     for (ops, 0..) |op, i| try s.sub(try s.operand(op), try s.field(into, 0, @intCast(i), null));
                     const before = s.guess;
                     defer s.guess = before;
@@ -1683,7 +1699,13 @@ pub fn Constraints(comptime Q: type) type {
                 .cast => |v| try s.cast(v.kind, try s.operand(v.value), into),
                 inline .binary, .checked, .unchecked => |v| {
                     const left = try s.operand(v.lhs);
-                    _ = try s.operand(v.rhs);
+                    const right = try s.operand(v.rhs);
+                    // Compared pointers have one type in common.
+                    if (s.ts.tag(left) == .ptr and s.ts.tag(right) == .ptr and !try s.quiet(left)) {
+                        const common = try s.land(try s.erase(left), .fresh);
+                        try s.sub(left, common);
+                        try s.sub(right, common);
+                    }
                     if (!try s.quiet(into)) try s.sub(left, into);
                 },
                 .unary => |v| {

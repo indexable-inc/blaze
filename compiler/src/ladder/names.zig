@@ -396,7 +396,10 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         const library = try a.create(Library);
         library.* = try .open(a, backing, io, dir, .{}, dir_scripts, lease.pool);
         base_library = library;
-        defer library.front.lane.deinit();
+        defer {
+            if (library.db) |db| @import("../rust/mod.zig").body.stored.dismiss(db);
+            library.front.lane.deinit();
+        }
         const plan = &library.plan;
         const graph_ns = @max(1, library.graph_ns);
         var requested: std.StringHashMapUnmanaged(void) = .empty;
@@ -449,12 +452,13 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         }
         if (stage != .names) {
             if (report != null or (vendored and corpus == null)) {
-                library.db = try a.create(Database);
-                library.db.* = try library.front.queries(whole.size());
-                try items.score(&library.front, library.db, a, backing, targets[0..libraries.len], stage, whole, known);
+                const db = try a.create(Database);
+                db.* = try library.front.queries(whole.size());
+                library.db = db;
+                try items.score(&library.front, db, a, backing, targets[0..libraries.len], stage, whole, known);
             } else {
                 const q = try library.index(a, backing, whole.size());
-                if (corpus != null) try w.print("sysroot index: {d} faults, {d} unplaced impls outside root counts\n", .{ q.faults.items.len, library.db.index.unplaced.items.len });
+                if (corpus != null) try w.print("sysroot index: {d} faults, {d} unplaced impls outside root counts\n", .{ q.faults.items.len, library.db.?.index.unplaced.items.len });
             }
         }
         if (report) |out| for (pkgs.items, sys) |pkg, *r| {

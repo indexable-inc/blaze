@@ -85,7 +85,7 @@ fn unsizes(c: anytype, source: T, target: T) !bool {
     const to = c.table.shallow(target);
     const x = c.ts.get(from);
     const y = c.ts.get(to);
-    if (x == .infer or y == .infer) return false;
+    if (x == .infer and x.infer.kind == .general or y == .infer) return false;
     if (x == .array and y == .slice) return eq(&c.table, x.array.elem, y.slice.elem);
     // A sized value commits to the trait object; the bound it owes is checked later.
     if (y == .dynamic and x != .dynamic and x != .param) return x != .slice and from != T.prim(.str);

@@ -127,6 +127,8 @@ pub const Crate = struct {
     foreign: List(?*const Crate) = .empty,
     matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
     emitted: @import("builtin/scope.zig").Emitted = .{},
+    /// Where the walk that expands macros now is, for the macros that a builtin expands in its own arguments.
+    reader: @import("builtin/scope.zig").Reader = .items,
     current: Snapshot = .{},
     frames: List(Frame) = .empty,
     sites: List(Snapshot) = .empty,
@@ -321,6 +323,10 @@ pub const Crate = struct {
     /// The type aliases whose `impl Trait` the item at `p` gives a value, as `#[define_opaque]` says.
     pub fn definesOpaque(c: *const Crate, p: Place) []const Def {
         return c.builtins.attributes.opaque_defs.get(p) orelse &.{};
+    }
+    /// The items that give the `impl Trait` of `alias` a value.
+    pub fn opaqueOwners(c: *const Crate, alias: Def) []const Def {
+        return (c.builtins.attributes.opaque_owners.get(alias) orelse return &.{}).items;
     }
     pub fn traitsInScope(c: *const Crate, p: Place) []const Def {
         return c.traits.get(c.scope(c.owners.get(p) orelse return &.{})) orelse &.{};

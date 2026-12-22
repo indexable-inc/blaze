@@ -477,7 +477,11 @@ pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, c: bool, ta
 fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, c: bool, opts: code.calls.Options) !ssa.Signature {
     const types = ts.items(ts.get(signature).sig.tys);
     var plan = try abi.Plan.init(ts, types[types.len - 1].term(), c, opts);
-    for (types[0 .. types.len - 1]) |t| try plan.add(ts, t.term());
+    for (types[0 .. types.len - 1]) |t| {
+        // The other signature may hold the bytes in a register, which has the same type as this address.
+        if (try code.calls.inMemory(ts, t.term(), c, opts)) return error.GapInternalSymbolAbi;
+        try plan.add(ts, t.term());
+    }
     const result = plan.signature();
     // Words past the registers and a result in memory need a copy.
     if (plan.bytes() != 0 or result.result.isPair() or plan.count != result.params.len) return error.GapInternalSymbolAbi;
@@ -487,7 +491,7 @@ fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, c: bool, opt
 pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32, opts: code.calls.Options) !ssa.Function {
     if (ts.tag(signature) != .sig) return error.InvalidSignature;
     const sig = ts.get(signature).sig;
-    if (sig.abi == .empty or sig.abi != opts.c_abi) return error.GapAbi;
+    if (!(opts.c_abi orelse return error.GapAbi).has(sig.abi)) return error.GapAbi;
     if (sig.flags.variadic) return error.GapForeignVariadic;
     const types = ts.items(sig.tys);
     if (types.len == 0) return error.InvalidSignature;

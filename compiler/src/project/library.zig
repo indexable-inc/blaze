@@ -23,7 +23,7 @@ pub const Library = struct {
     front: session.Session,
     plan: session.Session.Plan,
     /// Set by `index`.
-    db: *session.Database = undefined,
+    db: ?*session.Database = null,
     graph_ns: u64,
     graph_instructions: u64,
     /// Of all crates together.
@@ -52,12 +52,13 @@ pub const Library = struct {
 
     /// Finds the impls of the library. A few that it cannot place do not stop the programs on top.
     pub fn index(l: *Library, a: A, backing: A, lanes: u32) !session.Database.Worker {
-        l.db = try a.create(session.Database);
-        l.db.* = try l.front.queries(lanes);
-        var q = l.db.worker(a, 0);
+        const db = try a.create(session.Database);
+        db.* = try l.front.queries(lanes);
+        l.db = db;
+        var q = db.worker(a, 0);
         q.query_scratch = backing;
         q.buildIndex() catch |err| switch (err) {
-            error.Reported, error.Cycle => if (!l.db.indexed) return error.IncompleteLibraryIndex,
+            error.Reported, error.Cycle => if (!db.indexed) return error.IncompleteLibraryIndex,
             else => return err,
         };
         @import("../rust/body/mod.zig").stored.release(&q);

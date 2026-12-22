@@ -34,7 +34,7 @@ pub fn collect(facts: *Facts, solver: anytype, h: *const hir.Body, t: *const typ
     var w: Search(@TypeOf(solver)) = .{ .facts = facts, .solver = solver, .h = h, .t = t };
     for (t.annotations) |ann| switch (ann.on) {
         .pat => {},
-        .args, .owner => |e| if (!followed and solver.ts.flags(ann.ty).has_region) try w.annotated.put(a, e, {}),
+        .args, .owner, .signature => |e| if (!followed and solver.ts.flags(ann.ty).has_region) try w.annotated.put(a, e, {}),
         .expr => |e| if (solver.ts.flags(ann.ty).has_region) try w.annotated.put(a, e, {}),
     };
     switch (solver.q.kind(h.owner)) {
@@ -521,10 +521,10 @@ fn Search(comptime S: type) type {
                 if (q.kind(above) == .trait or (try q.impl(above)).trait != null) return false;
             }
             // A constant that cannot be read has its own report. Its value is not known here.
-            const faults = q.faults.items.len;
+            const mark = q.mark();
             return q.inert(d) catch |err| {
                 if (err == error.OutOfMemory) return err;
-                q.faults.shrinkRetainingCapacity(faults);
+                q.forget(mark);
                 return false;
             };
         }
@@ -654,7 +654,10 @@ pub const Promotions = struct {
     }
     fn names(v: g.Rvalue) bool {
         return switch (v) {
-            .aggregate => |x| x.kind == .adt and x.kind.adt.written.len != 0,
+            .aggregate => |x| switch (x.kind) {
+                inline .adt, .closure => |k| k.written.len != 0,
+                .array, .tuple, .coroutine, .raw_ptr => false,
+            },
             .use => |x| written(x),
             inline .repeat, .cast => |x| written(x.value),
             else => false,
