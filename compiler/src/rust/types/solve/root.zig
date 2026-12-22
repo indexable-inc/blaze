@@ -693,11 +693,18 @@ pub fn Solver(comptime Q: type) type {
             if (ts.flags(all).has_alias) return null;
             const self = items[0].term();
             switch (ts.tag(self)) {
-                .infer, .alias, .param, .placeholder, .dynamic => return null,
+                .alias, .param, .placeholder, .dynamic => return null,
                 .adt => {},
+                // `n + x` with `x: u32` fits one impl, so a literal's `n` is that u32 and not
+                // the default. The language's own impls for `uN` take `uN` alone.
+                .infer => {
+                    if (ts.get(self).infer.kind == .general) return null;
+                    if (s.q.langOf(tr)) |lang| if (lang == .unsize or items.len < 2 or ts.flags(items[1].term()).has_infer or ts.tag(items[1].term()) == .arbitrary_int) return null;
+                },
                 // The language supplies impls that the index does not list.
-                else => if (s.q.langOf(tr)) |lang| switch (lang) {
+                else => |tag| if (s.q.langOf(tr)) |lang| switch (lang) {
                     .unsize, .index, .index_mut => {},
+                    .eq, .partial_ord => if (tag != .ref) return null,
                     else => return null,
                 },
             }
@@ -748,7 +755,9 @@ pub fn Solver(comptime Q: type) type {
             const imp = try s.q.impl(id);
             if (kind == .is_projection and !imp.settles(s.q, id, imp.provides(s.q, kind.is_projection.def))) return null;
             if (comptime witness.known(Q)) if (receiver and witness.direct(s.q, id, imp) and !try witness.agrees(s, id, tr, args)) return null;
-            const vars = try s.instance(id, args) orelse return null;
+            const head = try s.instance(id, args);
+            if (head.result.status != .yes) return null;
+            const vars = head.args;
             try s.oweHeader(id, imp.trait.?.args, vars);
             // The caller compares a projection's value.
             if (kind == .is_projection or !try s.takesAny(id)) if (s.sensitive(g)) try s.oweGoal(g, true);
@@ -852,7 +861,9 @@ pub fn Solver(comptime Q: type) type {
                     },
                     .overflow => return a.result,
                     .ambiguous => {
-                        uncertain = true;
+                        // `impl<T> !Iterator for [T]` proves nothing about `[?T]: Iterator`, however
+                        // T turns out. For an auto trait it may turn off the structural rule.
+                        if ((header.polarity == .negative) == neg or (try s.q.trait(tr)).flags.auto) uncertain = true;
                         continue;
                     },
                     .yes => {},
@@ -885,13 +896,15 @@ pub fn Solver(comptime Q: type) type {
             return yes;
         }
         fn apply(s: *Self, id: Def, args: Term, constness: ty.Constness) anyerror!Attempt {
-            const vars = try s.instance(id, args) orelse return .{ .result = .{ .status = .no } };
-            const out = try s.conditions(id, vars, constness);
+            const head = try s.instance(id, args);
+            if (head.result.status != .yes) return head;
+            const out = try s.conditions(id, head.args, constness);
             if (out.result.status == .yes) try s.oweHeader(id, (try s.q.impl(id)).trait.?.args, out.args);
             return out;
         }
         /// The impl's arguments once its header matches.
-        fn instance(s: *Self, id: Def, args: Term) anyerror!?Term {
+        fn instance(s: *Self, id: Def, args: Term) anyerror!Attempt {
+            const refuted: Attempt = .{ .result = .{ .status = .no } };
             const imp = try s.q.impl(id);
             var pattern = imp.trait.?.args;
             if (comptime witness.known(Q)) {
@@ -905,7 +918,7 @@ pub fn Solver(comptime Q: type) type {
             defer if (n > small.len) s.table.a.free(bound);
             @memset(bound, null);
             const answer = match.header(s.table, pattern, args, bound);
-            if (answer == .no) return null;
+            if (answer == .no) return refuted;
             if (answer == .unsure) @memset(bound, null);
             var full: [16]Arg = undefined;
             const all = if (n <= full.len) full[0..n] else try s.table.a.alloc(Arg, n);
@@ -917,15 +930,23 @@ pub fn Solver(comptime Q: type) type {
             };
             const vars = try s.ts.list(all);
             if (answer == .unsure) {
-                var header = try s.asCompared(try fold.subst(s.ts, pattern, vars));
-                // A header may compute a length: `impl<T> Tr for [T; 4 - 1]`.
-                if (s.ts.flags(header).has_alias) switch ((try s.normalize(&header)).status) {
-                    .yes, .ambiguous => {},
-                    .no, .overflow => return null,
-                };
-                if (!try eq(s.table, header, args)) return null;
+                const header = try s.asCompared(try fold.subst(s.ts, pattern, vars));
+                // `impl<I> Of<<Bi<I> as St>::Ck> for Bi<I>`: the other arguments say what
+                // I is, and only then has the alias a value.
+                const obligations = &s.table.obligations;
+                const mark = obligations.items.len;
+                defer obligations.shrinkRetainingCapacity(mark);
+                if (!try eq(s.table, try relate.generalize(s.table, header, obligations), args)) return refuted;
+                // Normalizing can relocate the shared buffer.
+                for (mark..obligations.items.len) |i| {
+                    const o = obligations.items[i];
+                    var value = try s.table.resolve(o.alias);
+                    const reduced = try s.normalize(&value);
+                    if (reduced.status != .yes) return .{ .result = reduced };
+                    if (!try eq(s.table, o.target, value)) return refuted;
+                }
             }
-            return vars;
+            return .{ .result = yes, .args = vars };
         }
         fn conditions(s: *Self, id: Def, vars: Term, constness: ty.Constness) anyerror!Attempt {
             const predicates = try s.q.predicates(id);
@@ -1058,5 +1079,39 @@ test "rust.types.solve settle what only a where clause, a closure or a computed 
     inline for (cases) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         try t.expectEqual(case[1], try check("fn f(){" ++ case[0] ++ "} " ++ defs));
+    }
+}
+
+test "rust.types.solve each part of a goal waits for what the other parts decide" {
+    const check = @import("../../tests/solve.zig").check;
+    const defs = " #[lang=\"sized\"] trait S{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"copy\"] trait Cy{} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} " ++
+        "#[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A:Tu>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait M<A:Tu>:O<A>{} " ++
+        "trait P{type X;type E;} struct Bi<I>(I); struct Cp<T>(T); impl<I> P for Bi<I>{type X=Cp<I>;type E=u8;} trait Of<T>{} impl<I> Of<<Bi<I> as P>::X> for Bi<I>{} fn of<A:Of<B>,B>(){} fn same<A:P,B:P<E=A::E>>(){} " ++
+        "trait N{fn last(self)->u8 where Self:S;} impl<T> !N for [T]{} struct V<T>(T); impl<T> [T]{fn last(&self)->&T{loop{}}} impl<T> V<T>{fn new()->V<T>{loop{}} fn put(&self,t:T){} fn all(&self)->&[T]{loop{}}} " ++
+        "#[lang=\"add\"] trait A<R>{type Out;fn add(self,r:R)->Self::Out;} impl A<u8> for u8{type Out=u8;fn add(self,r:u8)->u8{r}} impl A<u32> for u32{type Out=u32;fn add(self,r:u32)->u32{r}} impl<'a> A<&'a str> for V<u8>{type Out=u8;fn add(self,r:&'a str)->u8{1}} " ++
+        "fn id<T>(t:T)->T{t} fn call<F:M(u8)->u8>(f:F){} enum K{L{a:V<u8>,b:u8},R(u8)} struct G<T:?S>(*const T); type Ga<T>=G<T>; impl<T:?S> G<T>{fn mk(){}} struct L<const Z:usize>(u8); const Z:usize=3; " ++
+        "#[lang=\"unsize\"] trait Un<T:?S>{} #[lang=\"coerce_unsized\"] trait Co<T>{} fn stat(x:&'static u8)->u8{1} fn take<X:O<(&'static u8,),Output=u8>>(x:X){} ";
+    const Code = @import("../../body/typed.zig").Code;
+    inline for ([_]struct { []const u8, ?Code }{
+        .{ "fn f<T>(){of::<Bi<T>,Cp<T>>()}", null },
+        .{ "fn f<T>(){of::<Bi<T>,Cp<u8>>()}", .unsatisfied_bound },
+        .{ "fn f<E,A:P<E=E>,B:P<E=E>>(){same::<A,B>()}", null },
+        .{ "fn f<E,X,A:P<E=E>,B:P<E=X>>(){same::<A,B>()}", .projection_mismatch },
+        .{ "fn f(){let v=V::new(); v.all().last(); v.put(1u8)}", null },
+        .{ "fn f(n:u32)->u32{let x=id(1); id(x)+n}", null },
+        .{ "fn f(n:u32)->u32{let x=1; let y:&u8=&x; x+n}", .mismatched_types },
+        .{ "fn f(v:V<u8>,s:&&str)->u8{v+s}", null },
+        .{ "fn f(v:V<u8>,s:&u8)->u8{v+s}", .mismatched_types },
+        .{ "fn f(k:K){call(|n|match k{K::L{b,..}=>b,K::R(b)=>b})}", null },
+        .{ "fn f(k:K){call(|n|{if let K::L{b,..}=k{b}else{n}})}", null },
+        .{ "fn f(k:K){call(|n|match k{K::L{a,b}=>b,K::R(b)=>b})}", .unsatisfied_bound },
+        .{ "fn f(k:K){call(|n|match {k}{K::L{b,..}=>b,K::R(b)=>b})}", .unsatisfied_bound },
+        .{ "fn f<T:?S>(){Ga::<T>::mk()}", null },
+        .{ "fn f(x:&'static L<Z>)->&'static L<3>{x}", null },
+        .{ "fn f(x:&'static L<Z>)->&'static L<4>{x}", .unsatisfied_bound },
+        .{ "fn f(){take(stat)}", null },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(case[1], try check(case[0] ++ defs));
     }
 }
