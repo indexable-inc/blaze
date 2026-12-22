@@ -474,6 +474,7 @@ test "rust.body an object with for<'a> takes what holds for every lifetime" {
         \\ trait Send{} impl Send for u8{} trait P<'a>{fn put(&self,x:&'a u8)->&'a u8;} struct S; impl<'a> P<'a> for S{fn put(&self,x:&'a u8)->&'a u8{x}} fn takes(_:&dyn for<'a> P<'a>){}
         \\ fn two(_:&dyn Fn(&u8,&'static u8)->u8)->u8{0} fn half(_:&u8,_:&'static u8)->u8{0} fn both(_:&'static u8,_:&'static u8)->u8{0}
         \\ fn by<'x>(_:&dyn Fn(&u8,&'x u8)->u8)->u8{0} fn own2<'x:'x>(_:&u8,_:&'x u8)->u8{0} fn own1<'x:'x>(_:&'x u8,_:&'x u8)->u8{0}
+        \\ trait G<T>{} struct No<T>(T); impl<T> G<T> for No<T>{} fn none<T>()->No<T>{loop{}}
         \\ struct U; impl P<'static> for U{fn put(&self,x:&'static u8)->&'static u8{x}} struct V<'v>(&'v u8); impl<'v> P<'v> for V<'v>{fn put(&self,x:&'v u8)->&'v u8{x}}
     ;
     const cases = [_]struct { []const u8, ?typed.Code }{
@@ -483,6 +484,9 @@ test "rust.body an object with for<'a> takes what holds for every lifetime" {
         .{ "fn f(k:u8)->u8{call(&|x|get(x)+k)}", null },
         .{ "fn f()->Own<dyn Fn(&u8)->u8>{own(|x|*x)}", null },
         .{ "fn f<F:Fn(&u8)->u8>(g:F)->Own<dyn Fn(&u8)->u8>{own(g)}", null },
+        // Only the object, behind two structs, says what the value is of.
+        .{ "fn f()->Own<Own<dyn G<u8>>>{own(own(none()))}", null },
+        .{ "fn f()->Own<Own<dyn G<u8>>>{own(own(none::<u16>()))}", .unsatisfied_bound },
         .{ "fn f<'x>(d:&dyn for<'a> P<'a>,x:&'x u8)->&'x u8{takes(d); d.put(x)}", null },
         .{ "fn f(){takes(&S)}", null },
         .{ "fn f()->u8{call(&wide)}", .unsatisfied_bound },
