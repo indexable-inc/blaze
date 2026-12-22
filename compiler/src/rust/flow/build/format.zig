@@ -50,12 +50,14 @@ fn placeholder(a: A, bytes: *Bytes, o: F.Options) !void {
     var tag: u8 = if (custom) 0xc1 else 0xc0;
     if (o.width != .none) tag |= 2;
     if (o.precision != .none) tag |= 4;
+    if (o.width == .arg) tag |= 16;
+    if (o.precision == .arg) tag |= 32;
     try bytes.append(a, tag);
     if (custom) try little(a, bytes, flags);
     for ([_]F.Count{ o.width, o.precision }) |count| switch (count) {
         .none => {},
         .literal => |value| try little(a, bytes, std.math.cast(u16, value) orelse return error.GapFormatCount),
-        .arg => return error.GapDynamicFormatCount,
+        .arg => |index| try little(a, bytes, std.math.cast(u16, index) orelse return error.GapFormatCount),
     };
 }
 
@@ -96,12 +98,28 @@ pub const Plans = struct {
         const finish = self.finish orelse return error.GapFormatBuilder;
         const elem = try ts.make(.{ .adt = .{ .def = slot, .args = try ts.list(&.{.of(.region, .re_erased)}) } });
         self.elem = elem;
+        // Keep all value slots first so implicit placeholder indices stay
+        // consecutive even when several pieces share a dynamic count.
+        var count_slots: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty;
+        var nvalues: u32 = 0;
+        for (f.pieces) |piece| if (piece == .arg) {
+            nvalues = try std.math.add(u32, nvalues, 1);
+        };
         var bytes: Bytes = .empty;
         var calls: std.ArrayList(Call) = .empty;
         for (f.pieces) |piece| switch (piece) {
             .text => |sym| try literal(a, &bytes, q.text(sym)),
             .arg => |arg| {
-                try placeholder(a, &bytes, arg.options);
+                var options = arg.options;
+                for ([_]*F.Count{ &options.width, &options.precision }) |count| {
+                    if (count.* != .arg) continue;
+                    const index = count.arg;
+                    if (index >= f.args.len or t.expr_ty[@backingInt(f.args[index])] != T.usize) return error.GapFormatCountType;
+                    const found = try count_slots.getOrPut(a, index);
+                    if (!found.found_existing) found.value_ptr.* = try std.math.add(u32, nvalues, @intCast(found.index));
+                    count.arg = found.value_ptr.*;
+                }
+                try placeholder(a, &bytes, options);
                 if (arg.index >= f.args.len) return error.GapFormatIndex;
                 const entry = try self.constructors.getOrPut(a, arg.constructor);
                 if (!entry.found_existing) entry.value_ptr.* = try body.formatConstructor(q, arg.constructor);
@@ -114,6 +132,14 @@ pub const Plans = struct {
                 try self.sources.put(a, def, 0);
             },
         };
+        if (count_slots.count() != 0) {
+            const def = try body.formatConstructor(q, try q.symbol("from_usize"));
+            const args = try ts.list(&.{.of(.region, .re_erased)});
+            try signature(ts, q, def, args, &.{ try shared(ts, .usize), elem });
+            const function = try ts.make(.{ .fn_def = .{ .def = def, .args = args } });
+            for (count_slots.keys()) |index| try calls.append(a, .{ .function = function, .index = index });
+            try self.sources.put(a, def, 0);
+        }
         try bytes.append(a, 0);
         const n = try size(ts, bytes.items.len);
         const m = try size(ts, calls.items.len);
@@ -195,6 +221,9 @@ test "rust.flow template byte counts, flags and implicit argument indexes" {
     try placeholder(a, &bytes, .{ .width = .{ .literal = 256 } });
     try std.testing.expectEqualSlices(u8, &.{ 2, 'h', 'i', 0xc0, 0xc3, 32, 0, 0, 0x68, 0, 1 }, bytes.items);
     bytes.clearRetainingCapacity();
+    try placeholder(a, &bytes, .{ .precision = .{ .arg = 2 } });
+    try std.testing.expectEqualSlices(u8, &.{ 0xe5, 32, 0, 0, 0x70, 2, 0 }, bytes.items);
+    bytes.clearRetainingCapacity();
     try literal(a, &bytes, &@as([128]u8, @splat(33)));
     try std.testing.expectEqualSlices(u8, &.{ 0x80, 128, 0 }, bytes.items[0..3]);
 }
@@ -204,13 +233,14 @@ test "rust.flow format uses the resolved constructor per piece and borrows its i
     const Fixture = struct {
         fn read(_: A, _: []const u8) anyerror![]const u8 {
             return
-            \\fn f(x:i32){-x;}
+            \\fn f(x:i32,n:usize){x+n;}
             \\#[lang="sized"] trait S {}
             \\#[lang="copy"] trait C {}
             \\#[lang="drop"] trait D {}
             \\#[lang="format_argument"] struct Slot<'a>(&'a u8);
             \\#[lang="format_arguments"] struct Packet<'a>(&'a u8);
             \\impl<'a> Slot<'a> {
+            \\    fn from_usize(x:&usize)->Slot<'_> {loop{}}
             \\    fn first<T>(x:&T)->Slot<'_> {loop{}}
             \\    fn second<T>(x:&T)->Slot<'_> {loop{}}
             \\}
@@ -235,15 +265,15 @@ test "rust.flow format uses the resolved constructor per piece and borrows its i
     var h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
     const exprs = try a.dupe(hir.Node, h.exprs);
     h.exprs = exprs;
-    const unary = for (exprs) |*n| {
-        if (n.* == .unary) break n;
+    const binary = for (exprs) |*n| {
+        if (n.* == .binary) break n;
     } else return error.MissingInput;
-    const f: F = .{ .args = &.{unary.unary.value}, .pieces = &.{
-        .{ .arg = .{ .index = 0, .constructor = try q.symbol("first"), .options = .{} } },
+    const f: F = .{ .args = &.{ binary.binary.lhs, binary.binary.rhs }, .pieces = &.{
+        .{ .arg = .{ .index = 0, .constructor = try q.symbol("first"), .options = .{ .width = .{ .arg = 1 } } } },
         .{ .text = try q.symbol(" ") },
-        .{ .arg = .{ .index = 0, .constructor = try q.symbol("second"), .options = .{} } },
+        .{ .arg = .{ .index = 0, .constructor = try q.symbol("second"), .options = .{ .precision = .{ .arg = 1 } } } },
     } };
-    unary.* = .{ .format = &f };
+    binary.* = .{ .format = &f };
     const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
     const out = try @import("../mod.zig").runWithItems(a, ts, &q, &h, &checked, .unit, .rust2024, true);
     try std.testing.expect(out == .body);
@@ -252,10 +282,10 @@ test "rust.flow format uses the resolved constructor per piece and borrows its i
         if (block.terminator != .call) continue;
         const callee = block.terminator.call.callee.constant;
         const def = ts.get(callee.ty).fn_def.def;
-        const expected = [_][]const u8{ "first", "second", "new" };
+        const expected = [_][]const u8{ "first", "second", "from_usize", "new" };
         try std.testing.expect(calls < expected.len);
         try std.testing.expectEqualStrings(expected[calls], q.text(q.name(def)));
         calls += 1;
     }
-    try std.testing.expectEqual(3, calls);
+    try std.testing.expectEqual(4, calls);
 }
