@@ -14,6 +14,7 @@ const hir = @import("../body/hir.zig");
 const typed_tree = @import("../body/typed.zig");
 const flows = @import("../flow/mod.zig");
 const Family = flows.stored.Family;
+const Stored = flows.stored.Stored;
 const glue = @import("glue.zig");
 const ends = @import("../code/dispatch.zig");
 const layouts = @import("../layout/mod.zig");
@@ -373,7 +374,7 @@ pub const Queue = struct {
         return (try types.solve.constItem(&solver, f.def, f.args, .const_, key)).status == .yes;
     }
 
-    pub fn run(self: *Queue, generic: Body, args: T, depth: u32) anyerror!code.constants.ImageId {
+    pub fn run(self: *Queue, generic: *const Stored, args: T, depth: u32) anyerror!code.constants.ImageId {
         var program: Program = .{ .queue = self, .depth = depth + 1 };
         const previous = self.program;
         defer self.program = previous;
@@ -406,21 +407,21 @@ pub const Queue = struct {
                 return self.pool.item(key, value.t, value.image);
             }
         }
-        const generic = (try self.graph(try .complete(self, key.def, key.args))).body;
+        const generic = &(try self.graph(try .complete(self, key.def, key.args))).body;
         const image = try self.run(generic, key.args, self.evaluating.count());
-        try self.pool.item(key, try self.represent(generic.locals[0].ty, key.args), image);
+        try self.pool.item(key, try self.represent(generic.head.locals[0].ty, key.args), image);
     }
 
     /// A temporary that outlives its body is a constant of that body.
-    pub fn promote(self: *Queue, body: Body, key: Item, depth: u32) anyerror!void {
+    pub fn promote(self: *Queue, body: *const Stored, key: Item, depth: u32) anyerror!void {
         if (self.pool.items.contains(key)) return;
         const index = key.promoted.?;
-        if (index >= body.promoted.len or key.def != body.owner) return error.InvalidPromotion;
+        if (index >= body.promoted.len or key.def != body.head.owner) return error.InvalidPromotion;
         const asks = self.mute();
         defer self.asks = asks;
-        const inner = body.promoted[index].*;
+        const inner = body.promoted[index];
         const image = try self.run(inner, key.args, depth);
-        try self.pool.item(key, try self.represent(inner.locals[0].ty, key.args), image);
+        try self.pool.item(key, try self.represent(inner.head.locals[0].ty, key.args), image);
     }
 
     pub fn mute(self: *Queue) ?*record.Asks {
@@ -469,8 +470,8 @@ pub const Queue = struct {
             if (thread) return error.GapLinkSection;
             try sections.check(self.q.db.crates[d.crate], self.q.text(s));
         }
-        const body = (try self.graph(try .closed(self, d, T.no_args))).body;
-        const t = try self.represent(body.locals[0].ty, T.no_args);
+        const body = &(try self.graph(try .closed(self, d, T.no_args))).body;
+        const t = try self.represent(body.head.locals[0].ty, T.no_args);
         const writes: code.constants.Image.Writes = if (mutable) .all else if (try self.frozen(t)) .none else .own;
         if (thread) return self.pool.threadLocal(d, t, try self.run(body, T.no_args, depth + 1), writes);
         const shape = try self.layout.get(t);
@@ -496,8 +497,8 @@ pub const Queue = struct {
     }
 
     pub fn staticLayout(self: *Queue, d: Def) !Shape {
-        const body = (try self.graph(try .closed(self, d, T.no_args))).body;
-        const shape = try self.layout.get(try self.represent(body.locals[0].ty, T.no_args));
+        const body = &(try self.graph(try .closed(self, d, T.no_args))).body;
+        const shape = try self.layout.get(try self.represent(body.head.locals[0].ty, T.no_args));
         return .{ .size = shape.size, .alignment = shape.alignment };
     }
 
@@ -736,10 +737,10 @@ pub const Queue = struct {
     }
 
     /// The body that runs under the name `key`: one made for it, or its owner's, instantiated.
-    fn named(self: *Queue, key: T) anyerror!Body {
+    fn named(self: *Queue, key: T) anyerror!*const Stored {
         if (self.made.get(key)) |cl| return cl.body;
         const f = self.ts.get(key).fn_def;
-        return (try self.graph(try .closed(self, f.def, f.args))).body;
+        return &(try self.graph(try .closed(self, f.def, f.args))).body;
     }
 
     fn flowFault(self: *Queue, fault: flows.Fault) anyerror {
@@ -1005,7 +1006,7 @@ pub const Queue = struct {
             }
             if (self.q.kind(f.def) != .closure and has(self.q, f.def, "naked")) {
                 if (self.asks != null) self.outside = true;
-                const machine = try assembly.naked(self, try self.named(job.key), f.args, job.depth);
+                const machine = try assembly.naked(self, &(try self.named(job.key)).head, f.args, job.depth);
                 self.jobs.items[i].machine = machine;
                 return;
             }

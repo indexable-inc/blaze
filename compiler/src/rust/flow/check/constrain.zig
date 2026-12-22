@@ -1875,7 +1875,7 @@ pub fn Constraints(comptime Q: type) type {
         fn eternal(s: *S, block: Def) !bool {
             if (comptime !@hasDecl(std.meta.Child(Q), "graph")) return false;
             return switch ((try @import("../stored.zig").graph(s.q, block, false)).*) {
-                .family => |f| f.body.eternal,
+                .family => |f| f.body.head.eternal,
                 .fault, .refused => false,
             };
         }
