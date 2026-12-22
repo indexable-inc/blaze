@@ -340,7 +340,7 @@ fn apply(a: A, ts: ty.Types, solver: anytype, b: *const g.Body) !g.Body {
             .subslice, .downcast => return error.GapDropProjection,
         };
         // Keep the flag-guarded operation until substitution selects the glue.
-        if (ts.tag(t) == .param) continue;
+        if (ts.flags(t).has_param) continue;
         _ = try s.plan(solver, t, 0);
         path.clearRetainingCapacity();
         try path.appendSlice(a, b.projection(p));

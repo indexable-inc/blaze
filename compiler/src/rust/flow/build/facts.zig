@@ -55,9 +55,16 @@ pub const Facts = struct {
             .adt => blk: {
                 if (f.missing_index) return null;
                 const flags = ts.flags(v);
-                if (flags.has_param or flags.has_alias or flags.has_infer or flags.has_placeholder or flags.has_err or flags.has_unevaluated) return null;
+                if (flags.has_alias or flags.has_infer or flags.has_placeholder or flags.has_err or flags.has_unevaluated) return null;
                 const copy = solver.q.lang(.copy) orelse return null;
                 if (solver.q.lang(.drop) == null) return null;
+                if (flags.has_param) {
+                    break :blk switch ((try solver.require(copy, v)).status) {
+                        .yes => .copy,
+                        .no => .drop,
+                        .ambiguous, .overflow => return null,
+                    };
+                }
                 const args = try ts.list(&.{.of(.ty, v)});
                 if (try solver.selectImpl(copy, args) != null) break :blk .copy;
                 break :blk if (try types.select.needsDrop(solver, v)) .drop else .move;
@@ -71,11 +78,13 @@ pub const Facts = struct {
 
 // Only an explicit positive bound licenses a copy before monomorphization.
 // Region erasure must not turn a lifetime-specific bound into a blanket one.
-fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def) !void {
-    const copy = q.lang(.copy) orelse return;
+fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def) !ty.List {
+    const copy = q.lang(.copy) orelse return .no_args;
+    var preds: std.ArrayList(ty.Arg) = .empty;
     var d = owner;
     for (0..64) |_| {
         for (try q.predicates(d)) |pred| {
+            try preds.append(a, .of(.ty, try types.fold.eraseFree(ts, pred)));
             const k = ts.get(pred);
             if (k != .is_trait) continue;
             const bound = k.is_trait;
@@ -85,13 +94,13 @@ fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, own
             const subject = args[0].term();
             if (ts.tag(subject) == .param) try facts.behavior.put(a, subject, .copy);
         }
-        d = q.parent(d) orelse return;
+        d = q.parent(d) orelse break;
         switch (q.kind(d)) {
             .trait, .impl, .assoc_fn, .fn_ => {},
-            else => return,
+            else => break,
         }
-    }
-    return error.GapCopyPredicateDepth;
+    } else return error.GapCopyPredicateDepth;
+    return ts.list(preds.items);
 }
 
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
@@ -102,7 +111,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Bod
     const columns = [_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty };
     scan: for (columns) |col| for (col) |v| {
         if (ts.flags(v).has_param) {
-            try copyBounds(&facts, a, ts, q, h.owner);
+            solver.env = try copyBounds(&facts, a, ts, q, h.owner);
             break :scan;
         }
     };

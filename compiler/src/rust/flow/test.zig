@@ -258,14 +258,15 @@ test "rust.flow.speed straight line scaling" {
     }
 }
 
+const Input = struct {
+    threadlocal var source: []const u8 = "";
+    fn read(_: A, _: []const u8) anyerror![]const u8 {
+        return source;
+    }
+};
+
 test "rust.flow source through lowered graphs" {
     const rust = @import("../mod.zig");
-    const Input = struct {
-        threadlocal var source: []const u8 = "";
-        fn read(_: A, _: []const u8) anyerror![]const u8 {
-            return source;
-        }
-    };
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -329,12 +330,6 @@ test "rust.flow parameter cleanup shares suffix and unwinds in reverse order" {
 
 test "rust.flow closure environment and captured loan lifetime" {
     const rust = @import("../mod.zig");
-    const Input = struct {
-        threadlocal var source: []const u8 = "";
-        fn read(_: A, _: []const u8) anyerror![]const u8 {
-            return source;
-        }
-    };
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -379,6 +374,7 @@ test "rust.flow closure environment and captured loan lifetime" {
         .{ "fn f(mut x:i32)->i32 {let p=pair(&x); x=1; p.0+x} fn pair(x:&i32)->(i32,i32){(*x,1)}", 0 },
         .{ "fn f(x:&i32)->i32 {x+2i32}", 0 },
         .{ "fn f(x:&[i32])->i32 {match x { [a,..,b]=>*a+*b, [a]=>*a, []=>0 }}", 0 },
+        .{ "fn f<T>(x:R<T>)->R<T> {x} struct R<T>(T);", 0 },
         .{ "fn f<T>(x:T)->T {x}", 0 },
         .{ "fn f<T>(x:T)->(T,T) {(x,x)}", 382 },
         .{ "fn f(x:bool)->R {R{b:x,a:1}} struct R{a:i32,b:bool}", 0 },
