@@ -256,7 +256,8 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
     var namer = db.worker(s.a, 0);
     for (results, db.crates) |result, root| {
         const r = result orelse continue;
-        r.enter(.bodies);
+        // Each body goes through both, and the last names what to run alone.
+        r.enter(if (flow) .flow else .bodies);
         const indexes = try files.allocator().alloc(?[]Index, root.sources().len);
         @memset(indexes, null);
         for (root.rows.items(.kind), 0..) |kind, i| {

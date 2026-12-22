@@ -13,7 +13,7 @@
 # memory. OUT/run: programs compiled and run against rustc's; one that ran last round and fails now is a loss.
 # OUT/before/: the last round. Workers read OUT and fix causes; they never score everything.
 set -euo pipefail
-[ $# -eq 1 ] || { sed -n '2,15p' "$0" >&2; exit 2; }
+[ $# -eq 1 ] || { sed -n '2,14p' "$0" >&2; exit 2; }
 here=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$1"; out=$(cd "$1" && pwd)
 jobs=--jobs=${JOBS:-6}
