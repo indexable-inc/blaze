@@ -32,7 +32,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         // Non-const impls cannot supply a const candidate. Only compiler
         // generated impls remain after the explicit impl search.
         if (lang == .clone) switch (k) {
-            .tuple, .closure, .fn_ptr, .fn_def => return error.ConstBuiltinClone,
+            .tuple, .closure, .fn_ptr, .fn_def, .pattern => return error.ConstBuiltinClone,
             .infer => return maybe,
             else => return null,
         };
@@ -80,7 +80,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             .prim => |v| return check(v != .str, goal),
             .arbitrary_int, .fn_ptr, .fn_def, .ptr => return yes,
             .ref => |r| return check(r.mutability == .not, goal),
-            .tuple, .array, .closure => return structural(s, .{ .tr = tr }, k),
+            .tuple, .array, .closure, .pattern => return structural(s, .{ .tr = tr }, k),
             .infer => |v| return if (v.kind == .general) maybe else yes,
             else => return null,
         },
@@ -349,7 +349,7 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
         },
         else => return null,
     };
-    var term = if (k == .fn_ptr) sig.sig else try fold.subst(s.ts, sig.sig, params);
+    var term = if (k == .fn_ptr) sig.sig else try s.asCompared(try fold.subst(s.ts, sig.sig, params));
     if (sig.regions != 0) {
         var short: [8]ty.Arg = undefined;
         const vars = if (sig.regions <= short.len) short[0..sig.regions] else try s.table.a.alloc(ty.Arg, sig.regions);

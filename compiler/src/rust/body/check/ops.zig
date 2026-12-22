@@ -63,6 +63,21 @@ pub fn outer(c: anytype, term: T) !T {
     return t;
 }
 
+/// Rewrites both sides' aliases, or says that one waits for a variable.
+fn settle(c: anytype, e: E, a: *T, b: *T) !bool {
+    if (!c.ts.flags(a.*).has_alias and !c.ts.flags(b.*).has_alias) return true;
+    if (comptime !@hasField(@TypeOf(c.q.*), "db")) return false;
+    var s = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
+    const owed = c.table.owed.items.len;
+    defer calls.place(c, owed, e);
+    var left = a.*;
+    var right = b.*;
+    if ((try s.normalize(&left)).status != .yes or (try s.normalize(&right)).status != .yes) return false;
+    a.* = left;
+    b.* = right;
+    return true;
+}
+
 pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
     var a = try outer(c, from);
     var b = try outer(c, to);
@@ -71,6 +86,8 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         try c.adjust(e, .never_to_any, b);
         return b;
     }
+    // `Hp<{ LEN }>` and `Hp<32>` are one type, and not one that unsizes to the other.
+    const settled = a == b or try settle(c, e, &a, &b);
     try scope.meet(c, e, a, b);
     a = c.table.shallow(a);
     b = c.table.shallow(b);
@@ -140,33 +157,20 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         }
     }
     if (try eq(&c.table, a, b)) return c.table.shallow(b);
-    var settled = false;
-    if (c.ts.flags(a).has_alias or c.ts.flags(b).has_alias) {
-        var left = a;
-        var right = b;
-        settled = if (comptime !@hasField(@TypeOf(c.q.*), "db")) false else blk: {
-            var s = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
-            const owed = c.table.owed.items.len;
-            defer calls.place(c, owed, e);
-            break :blk (try s.normalize(&left)).status == .yes and (try s.normalize(&right)).status == .yes;
+    if (!settled and (c.ts.flags(a).has_alias or c.ts.flags(b).has_alias)) {
+        // An alias that waits for a variable is compared once it is known.
+        const mark = c.pending.items.len;
+        const snap = c.table.snapshot();
+        var accepted = false;
+        defer if (accepted) c.table.commit(snap) else {
+            c.table.rollback(snap);
+            c.pending.shrinkRetainingCapacity(mark);
         };
-        if (settled) {
-            if (left != a or right != b) return coerce(c, e, left, right);
-        } else {
-            // An alias that waits for a variable is compared once it is known.
-            const mark = c.pending.items.len;
-            const snap = c.table.snapshot();
-            var accepted = false;
-            defer if (accepted) c.table.commit(snap) else {
-                c.table.rollback(snap);
-                c.pending.shrinkRetainingCapacity(mark);
-            };
-            left = try calls.deferProjections(c, e, a);
-            right = try calls.deferProjections(c, e, b);
-            if (try eq(&c.table, left, right)) {
-                accepted = true;
-                return c.table.shallow(right);
-            }
+        const left = try calls.deferProjections(c, e, a);
+        const right = try calls.deferProjections(c, e, b);
+        if (try eq(&c.table, left, right)) {
+            accepted = true;
+            return c.table.shallow(right);
         }
     }
     if (y == .adt and c.q.lang(.error_union) == y.adt.def) {
@@ -269,7 +273,8 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const left = try calls.known(c, lhs);
             // A raw pointer compares only with its own type, to which the right side then coerces.
             const same = comparison(x.op) and (c.ts.tag(left) == .ptr or omitted(c.b, x.rhs));
-            const right = try calls.known(c, try c.expr(x.rhs, if (logical) .bool else if (same) left else null));
+            const want: ?T = if (logical) .bool else if (same) left else if (builtin(c.ts, left)) null else try operator.takes(c, x.op, assign, left);
+            const right = try calls.known(c, try c.expr(x.rhs, want));
             if (!builtin(c.ts, left) or !builtin(c.ts, right)) return operator.binary(c, e, x, left, right, assign);
             if (x.op != .shl and x.op != .shr and !try eq(&c.table, left, right)) return c.fault(e, .mismatched_types, right, left);
             if (!logical and try scope.overrides(c, e, operator.traitOf(c.q, operator.of(x.op, assign).trait), &.{ left, right }))

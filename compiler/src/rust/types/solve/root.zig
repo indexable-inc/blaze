@@ -695,11 +695,18 @@ pub fn Solver(comptime Q: type) type {
             const items = ts.items(all);
             const self = items[0].term();
             switch (ts.tag(self)) {
-                .infer, .alias, .param, .placeholder, .dynamic => return null,
+                .alias, .param, .placeholder, .dynamic => return null,
                 .adt => {},
+                // `n + x` with `x: u32` fits one impl, so a literal's `n` is that u32 and not
+                // the default. The language's own impls for `uN` take `uN` alone.
+                .infer => {
+                    if (ts.get(self).infer.kind == .general) return null;
+                    if (s.q.langOf(tr)) |lang| if (lang == .unsize or items.len < 2 or ts.flags(items[1].term()).has_infer or ts.tag(items[1].term()) == .arbitrary_int) return null;
+                },
                 // The language supplies impls that the index does not list.
-                else => if (s.q.langOf(tr)) |lang| switch (lang) {
+                else => |tag| if (s.q.langOf(tr)) |lang| switch (lang) {
                     .unsize, .index, .index_mut => {},
+                    .eq, .partial_ord => if (tag != .ref) return null,
                     else => return null,
                 },
             }
@@ -750,7 +757,9 @@ pub fn Solver(comptime Q: type) type {
             const imp = try s.q.impl(id);
             if (kind == .is_projection and !imp.settles(s.q, id, imp.provides(s.q, kind.is_projection.def))) return null;
             if (comptime witness.known(Q)) if (receiver and witness.direct(s.q, id, imp) and !try witness.agrees(s, id, tr, args)) return null;
-            const vars = try s.instance(id, args) orelse return null;
+            const head = try s.instance(id, args);
+            if (head.result.status != .yes) return null;
+            const vars = head.args;
             try s.oweHeader(id, imp.trait.?.args, vars);
             // The caller compares a projection's value.
             if (kind == .is_projection or !try s.takesAny(id)) if (s.sensitive(g)) try s.oweGoal(g, true);
@@ -843,15 +852,20 @@ pub fn Solver(comptime Q: type) type {
                 it.learn(.of(s.table, header.args));
                 const probe = s.table.snapshot();
                 defer s.table.rollback(probe);
+                const regional = s.regional;
                 const a = try s.apply(id, args, constness);
                 switch (a.result.status) {
                     .no => {
+                        // It fails whatever the lifetimes are.
+                        s.regional = regional;
                         if (a.result.failed != null) refused.* = a.result;
                         continue;
                     },
                     .overflow => return a.result,
                     .ambiguous => {
-                        uncertain = true;
+                        // `impl<T> !Iterator for [T]` proves nothing about `[?T]: Iterator`, however
+                        // T turns out. For an auto trait it may turn off the structural rule.
+                        if ((header.polarity == .negative) == neg or (try s.q.trait(tr)).flags.auto) uncertain = true;
                         continue;
                     },
                     .yes => {},
@@ -884,13 +898,15 @@ pub fn Solver(comptime Q: type) type {
             return yes;
         }
         fn apply(s: *Self, id: Def, args: Term, constness: ty.Constness) anyerror!Attempt {
-            const vars = try s.instance(id, args) orelse return .{ .result = .{ .status = .no } };
-            const out = try s.conditions(id, vars, constness);
+            const head = try s.instance(id, args);
+            if (head.result.status != .yes) return head;
+            const out = try s.conditions(id, head.args, constness);
             if (out.result.status == .yes) try s.oweHeader(id, (try s.q.impl(id)).trait.?.args, out.args);
             return out;
         }
         /// The impl's arguments once its header matches.
-        fn instance(s: *Self, id: Def, args: Term) anyerror!?Term {
+        fn instance(s: *Self, id: Def, args: Term) anyerror!Attempt {
+            const refuted: Attempt = .{ .result = .{ .status = .no } };
             const imp = try s.q.impl(id);
             var pattern = imp.trait.?.args;
             if (comptime witness.known(Q)) {
@@ -904,7 +920,7 @@ pub fn Solver(comptime Q: type) type {
             defer if (n > small.len) s.table.a.free(bound);
             @memset(bound, null);
             const answer = match.header(s.table, pattern, args, bound);
-            if (answer == .no) return null;
+            if (answer == .no) return refuted;
             if (answer == .unsure) @memset(bound, null);
             var full: [16]Arg = undefined;
             const all = if (n <= full.len) full[0..n] else try s.table.a.alloc(Arg, n);
@@ -916,15 +932,23 @@ pub fn Solver(comptime Q: type) type {
             };
             const vars = try s.ts.list(all);
             if (answer == .unsure) {
-                var header = try s.asCompared(try fold.subst(s.ts, pattern, vars));
-                // A header may compute a length: `impl<T> Tr for [T; 4 - 1]`.
-                if (s.ts.flags(header).has_alias) switch ((try s.normalize(&header)).status) {
-                    .yes, .ambiguous => {},
-                    .no, .overflow => return null,
-                };
-                if (!try eq(s.table, header, args)) return null;
+                const header = try s.asCompared(try fold.subst(s.ts, pattern, vars));
+                // `impl<I> Of<<Bi<I> as St>::Ck> for Bi<I>`: the other arguments say what
+                // I is, and only then has the alias a value.
+                const obligations = &s.table.obligations;
+                const mark = obligations.items.len;
+                defer obligations.shrinkRetainingCapacity(mark);
+                if (!try eq(s.table, try relate.generalize(s.table, header, obligations), args)) return refuted;
+                // Normalizing can relocate the shared buffer.
+                for (mark..obligations.items.len) |i| {
+                    const o = obligations.items[i];
+                    var value = try s.table.resolve(o.alias);
+                    const reduced = try s.normalize(&value);
+                    if (reduced.status != .yes) return .{ .result = reduced };
+                    if (!try eq(s.table, o.target, value)) return refuted;
+                }
             }
-            return vars;
+            return .{ .result = yes, .args = vars };
         }
         fn conditions(s: *Self, id: Def, vars: Term, constness: ty.Constness) anyerror!Attempt {
             const predicates = try s.q.predicates(id);

@@ -32,6 +32,12 @@ pub fn accepts(source: []const u8) !bool {
     return (try run(.flow, .{}, source)).accepted;
 }
 
+/// How many goals the body leaves to `flow` because their proof ignored a lifetime.
+pub fn goals(source: []const u8) !usize {
+    const out = try run(.body, .{}, source);
+    return if (out.code == null) out.goals else error.Refused;
+}
+
 /// The reason the first item is refused by its own checks, not its body's.
 pub fn items(source: []const u8) !?[]const u8 {
     return run(.coherence, .{}, source);
@@ -41,7 +47,7 @@ pub fn itemsIn(edition: Edition, source: []const u8) !?[]const u8 {
 }
 
 const In = struct { dep: []const u8 = "", edition: Edition = .rust2024 };
-fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, accepted: bool }) {
+fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, goals: usize, accepted: bool }) {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -81,7 +87,10 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         if (q.kind(d) == .assoc_fn) break d;
     } else return error.MissingMethod;
     const body = try rust.body.lower(a, &names, owner, symbols);
-    const out = try rust.body.check(a, ts, &q, &body, in.edition);
+    var answers: rust.types.solve.Cache = .{};
+    const out = try rust.body.checkCached(a, ts, &q, &body, in.edition, &answers);
+    // An answer that another body left in the cache owes what it owed there.
+    if (what == .flow) try std.testing.expectEqualDeep(out.outlives, (try rust.body.checkCached(a, ts, &q, &body, in.edition, &answers)).outlives);
     const accepted = out.faults.len == 0 and what == .flow and blk: {
         const tys = ts.items(ts.get((try q.signature(body.owner)).sig).sig.tys);
         const output = try rust.types.fold.erase(ts, tys[tys.len - 1].term());
@@ -90,8 +99,13 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         break :blk result == .body;
     };
     var outlives: usize = 0;
-    for (out.outlives) |o| outlives += @intFromBool(o.need == .predicate or o.need == .header);
-    return .{ .accepted = accepted, .code = if (out.faults.len == 0) null else out.faults[0].code, .outlives = outlives };
+    var goals_owed: usize = 0;
+    for (out.outlives) |o| switch (o.need) {
+        .predicate, .header => outlives += 1,
+        .goal => goals_owed += 1,
+        .result => {},
+    };
+    return .{ .accepted = accepted, .code = if (out.faults.len == 0) null else out.faults[0].code, .outlives = outlives, .goals = goals_owed };
 }
 
 test "rust.types.solve overlap depends on whether downstream impls are possible" {
