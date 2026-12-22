@@ -451,7 +451,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         if (end > input.globals.len or (p.at < globals.len and end > globals.len)) return error.InvalidPatch;
         if (p.at < globals.len) filled = @max(filled, end);
         if (p.target == .external) {
-            if (p.target.external >= input.extern_syms.len) return error.InvalidPatch;
+            if (p.target.external.sym >= input.extern_syms.len) return error.InvalidPatch;
             bound += 1;
         }
     }
@@ -674,9 +674,9 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     var bind: usize = imports;
     for (input.data_pointers) |p| {
         const target = switch (p.target) {
-            .external => |sym| {
+            .external => |to| {
                 const at = if (p.at < globals.len) l.address(.data) + p.at else l.address(.tdata) + p.at - globals.len;
-                record(b, l.at(.rela) + 24 * bind, .{ at, facts.address, sym + 1 });
+                record(b, l.at(.rela) + 24 * bind, .{ at, facts.address, to.sym + 1, @as(i64, to.distance) });
                 bind += 1;
                 continue;
             },

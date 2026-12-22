@@ -1874,6 +1874,16 @@ test "rust.flow an object at the end of a struct behind a pointer coerces to a s
     });
 }
 
+// The audit of drops walks the unwinding path.
+test "rust.flow a binding ends when a temporary of its let panics in its destructor" {
+    const items = " enum O<T>{Y(T),N} struct G(i32); impl D for G{fn release(&mut self){}} fn g()->G{G(1)} fn w(_:&G)->G{G(2)} fn o(_:&G)->O<G>{O::N}";
+    inline for (.{
+        "fn f(){let x=w(&w(&g()));}",
+        "fn f(){let a=g(); let (x,y)=(w(&g()),w(&a));}",
+        "fn f(){let O::Y(x)=o(&g()) else {return};}",
+    }) |body| try sources(false, [_]struct { []const u8, u16 }{.{ body ++ items, 0 }});
+}
+
 test "rust.flow the temporaries of a let with an else end with it" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f(x:&mut(u8,u8))->u8{let O::Y(a)=h(&G(&mut x.0)) else {return 1}; let y=&mut *x; y.1} enum O<T>{Y(T),N} struct G<'a>(&'a mut u8); impl D for G<'_>{fn release(&mut self){}} fn h(_:&G)->O<u8>{O::N}", 0 },

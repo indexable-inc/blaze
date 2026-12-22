@@ -71,14 +71,17 @@ fn writePatches(w: *std.Io.Writer, patches: anytype, comptime field: []const u8)
 fn writeTarget(w: *std.Io.Writer, target: anytype) !void {
     try put(w, @backingInt(std.meta.activeTag(target)));
     switch (target) {
-        inline else => |value| try put(w, value),
+        inline else => |value| if (@TypeOf(value) == ssa.ImportAddress) {
+            try put(w, value.sym);
+            try put(w, @as(u32, @bitCast(value.distance)));
+        } else try put(w, value),
     }
 }
 fn readTarget(comptime T: type, r: *std.Io.Reader) !T {
     const tag = try get(r);
     const value = try get(r);
     return switch (std.enums.fromInt(std.meta.Tag(T), tag) orelse return error.Corrupt) {
-        inline else => |t| @unionInit(T, @tagName(t), value),
+        inline else => |t| @unionInit(T, @tagName(t), if (@FieldType(T, @tagName(t)) == ssa.ImportAddress) .{ .sym = value, .distance = @bitCast(try get(r)) } else value),
     };
 }
 
@@ -147,7 +150,7 @@ fn readData(a: Allocator, r: *std.Io.Reader, m: *types.CompiledModule) !void {
             .image => |offset| .{ m.words.items.len * 4, offset },
             .global => |offset| .{ m.globals.len, offset },
             // The names come later, and are checked there.
-            .external => |sym| .{ std.math.maxInt(u32), sym },
+            .external => |to| .{ std.math.maxInt(u32), to.sym },
         };
         if (@as(u64, p.at) + 8 > m.globals.len or offset > limit) return error.Corrupt;
     }
@@ -276,7 +279,7 @@ fn readBody(comptime T: type, a: Allocator, r: *std.Io.Reader, comptime mapped: 
             .global => {},
             .thread => |number| _ = out.compiled.threads.offset(number) catch return error.Corrupt,
         };
-        for (out.compiled.data_pointers) |p| if (p.target == .external and p.target.external >= symbols) return error.Corrupt;
+        for (out.compiled.data_pointers) |p| if (p.target == .external and p.target.external.sym >= symbols) return error.Corrupt;
         out.compiled.extern_syms = .fromOwnedSlice(names);
         out.compiled.global_patches = .fromOwnedSlice(globals);
         out.compiled.extern_patches = .fromOwnedSlice(externs);
