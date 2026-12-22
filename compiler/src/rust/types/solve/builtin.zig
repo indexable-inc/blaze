@@ -108,7 +108,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         .coroutine, .future_trait, .iterator, .async_iterator => {
             if (k != .coroutine) return null;
             const c = k.coroutine;
-            const info = try s.q.coroutine(c.def);
+            const info = try s.coroutine(c.def);
             const expected: query.LangItem = switch (info.kind) {
                 .plain => .coroutine,
                 .future => .future_trait,

@@ -86,7 +86,7 @@ pub fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table
         .adt, .closure => {
             const rec = try records_api.lookup(records, t);
             if (rec.emptyRecord()) return error.GapCEmptyRecord;
-            if (rec.enumeration != null) return error.GapCEnum;
+            if (rec.enumeration != null) return if (rec.number() != null) 1 else error.GapCEnum;
             if (!rec.c) return error.GapCRepresentation;
             for (rec.fields) |field| if (soft.within(ts, records, field)) return error.GapCAggregate;
             if (class == .memory) return if (rec.info.size <= 16 or !records_api.wordsOnly(ts, rec)) error.GapCAggregate else 1;
@@ -176,7 +176,7 @@ fn registers(row: *const convention.Convention, ts: ty.Types, records: ?*const r
         .eightbytes => .one(.f64),
         .integer => .one(.u64),
     };
-    if (rec.compact()) return .one(.u64);
+    if (rec.compact() or rec.number() != null) return .one(.u64);
     if (rec.fields.len != 2) return error.GapCAggregate;
     const double = ty.Ty.prim(.f64);
     const left = rec.fields[0] == double;
@@ -234,7 +234,9 @@ pub const Cursor = struct {
         if (regs.len != 0 and cur.take(regs)) return .{ .registers = regs };
         if (lower.wide(t)) return .{ .stack = try cur.push(16, 16) };
         if (records_api.nominal(ts, t)) {
-            const info = (try records_api.lookup(records, t)).info;
+            const rec = try records_api.lookup(records, t);
+            const info = rec.info;
+            if (rec.number() != null) return .{ .stack = try cur.push(info.size, info.alignment) };
             // Only a record of floats packs. Any other one travels as whole words, even on Apple.
             const words_only = regs.len != 0 and regs.floats() == 0;
             const slot = try cur.push(info.size, if (words_only) @max(8, info.alignment) else info.alignment);

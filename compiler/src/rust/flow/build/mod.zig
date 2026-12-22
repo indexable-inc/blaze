@@ -28,6 +28,8 @@ const Builder = struct {
     /// The body makes a constant: no storage in it ends and nothing in it is dropped.
     forever: bool = false,
     annotations: adjust.Annotations = .{},
+    /// The temporaries that live as long as the bindings of a `let`, made before its value.
+    extended: IdMap(E, g.Local) = .empty,
     /// Set while a promoted constant is built.
     claims: ?*std.ArrayList(g.Claim) = null,
     cleanup: List(?g.Block) = .empty,
@@ -167,6 +169,16 @@ const Builder = struct {
     pub fn live(s: *Builder, l: g.Local, o: O) !void {
         if (s.forever) return;
         try s.emit(.{ .storage_live = l }, o);
+        try s.activate(l, o);
+    }
+    /// The value of a temporary is complete. It ends before the temporaries that its making left,
+    /// which it can borrow from. The unwind path still meets it twice, and the flags skip one.
+    pub fn settle(s: *Builder, l: g.Local, o: O) !void {
+        const list = s.active.items;
+        if (s.forever or list.len == 0 or list[list.len - 1] == l or !s.drops(l)) return;
+        const at = std.mem.findScalarLast(g.Local, list, l) orelse return;
+        std.mem.copyForwards(g.Local, list[at..], list[at + 1 ..]);
+        s.active.items.len -= 1;
         try s.activate(l, o);
     }
     pub fn deaths(s: *Builder, mark: usize, o: O) !void {
@@ -412,6 +424,7 @@ const Builder = struct {
         }
         const d = try s.temp(t, s.h.expr_origins[i]);
         try s.into(e, d);
+        try s.settle(d.local, s.h.expr_origins[i]);
         return s.read(t, d);
     }
     pub fn optional(s: *Builder, e: hir.Opt(E), d: P, o: O) anyerror!void {
@@ -432,7 +445,11 @@ const Builder = struct {
         const o = s.h.expr_origins[@backingInt(e)];
         switch (s.h.exprs[@backingInt(e)]) {
             .break_, .return_, .continue_ => try s.into(e, .of(.ret)),
-            else => try s.into(e, try s.temp(s.result(e), o)),
+            else => {
+                const value = try s.temp(s.result(e), o);
+                try s.into(e, value);
+                try s.settle(value.local, o);
+            },
         }
         try s.end(mark, o);
     }

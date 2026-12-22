@@ -182,7 +182,10 @@ pub const Session = struct {
             list[0] = .{ .version = try @import("package/semver.zig").Version.parse(pkg.version), .text = pkg.version, .line = doc, .yanked = false };
             slot.value_ptr.* = list;
         }
-        return graph.plan(a, &cache, aggregate, .{});
+        // The library's one default feature is the panic runtime that unwinds. A program holds one runtime.
+        var opts: @import("package/model.zig").Options = .{};
+        opts.default_features = try @import("package/cfg.zig").panic(opts.target) == .unwind;
+        return graph.plan(a, &cache, aggregate, opts);
     }
 
     pub fn sysroot(a: A, io: std.Io, base: Str, read: Read) !Plan {

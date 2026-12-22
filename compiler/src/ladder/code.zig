@@ -102,11 +102,11 @@ const Stats = struct {
 };
 
 pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) !u8 {
-    if (!supported) return error.GapNativeTarget;
     if (opts.rung == .code) {
         if (opts.oracle or opts.all_files) return error.CodeRequiresPackageRoots;
         return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, .code, opts.failures, w);
     }
+    if (!supported) return error.GapNativeTarget;
     const lease = if (opts.jobs == 1) null else try work.acquirePool(io, opts.jobs);
     defer if (lease) |l| l.release();
     const pool = if (lease) |l| l.pool else null;
@@ -256,7 +256,8 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
             r.code.ns = now() - start;
             r.code.instructions = meter.spent();
         }
-        var out: mono.Product = .{ .bytes = root.bytes };
+        // Every session reads its crates for this one target, whatever machine scores them.
+        var out: mono.Product = .{ .bytes = root.bytes, .target = .apple_arm64 };
         var coverage: mono.Coverage = .{ .root = root.options.id };
         try mono.fromDatabase(a, db, root, workers, &out, .{ .backing = scratch, .coverage = &coverage });
         r.code.stats = .{ .count = coverage.done.items.len, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };

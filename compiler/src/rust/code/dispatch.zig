@@ -228,7 +228,8 @@ test "rust.code assert shims and diverging calls have no return edge" {
     const inputs = try a.dupe(g.LocalInfo, shim.locals);
     shim.locals = inputs;
     inputs[0].ty = ty.Ty.never;
-    try std.testing.expectError(error.ReturnFromNever, lower.lower(a, ts, &shim));
+    // A generic body's return, in the instance for `!`: it traps.
+    _ = try lower.lower(a, ts, &shim);
     const cold = try a.dupe(g.BlockInfo, shim.blocks);
     shim.blocks = cold;
     cold[0].terminator = .unreachable_;

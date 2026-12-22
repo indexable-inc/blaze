@@ -542,13 +542,13 @@ pub const Frame = struct {
         const variadic = if (resolved == null) try self.variadicDefinition(item, callee) else false;
         if (!variadic and operands.len != callee.args) return error.CallArity;
         const dest = try self.place(call.dest);
-        if ((call.target == null) != (dest.t == ty.Ty.never)) return error.InvalidDivergingCall;
+        if (call.target == null and dest.t != ty.Ty.never) return error.InvalidDivergingCall;
         if (dest.t != callee.locals[0].ty) return error.CallResultType;
         if (resolved) |v| {
             if (try self.pointee(callee.locals[1].ty) != v.receiver.t) return error.InvalidVtableReceiver;
             try self.callBody(callee, operands[1..], dest, v.receiver, false, bodies, fuel, depth);
         } else try self.callBody(callee, operands, dest, null, variadic, bodies, fuel, depth);
-        return call.target orelse error.ReturnFromNever;
+        return if (dest.t == ty.Ty.never) error.UnreachableExecuted else call.target.?;
     }
 
     fn drop(self: *Frame, d: @FieldType(graph.Terminator, "drop"), bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
@@ -612,7 +612,7 @@ pub const Frame = struct {
             for (try range(graph.Statement, self.body.statements, block.statements)) |stmt| try self.execute(stmt);
             current = switch (block.terminator) {
                 .goto => |next| next,
-                .return_ => if (self.body.locals[0].ty == ty.Ty.never) return error.ReturnFromNever else return,
+                .return_ => return if (self.body.locals[0].ty == ty.Ty.never) error.UnreachableExecuted,
                 .switch_int => |s| blk: {
                     const v = try self.operand(s.value);
                     const int = try Int.of(self.ts, s.ty);

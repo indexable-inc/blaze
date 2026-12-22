@@ -71,6 +71,14 @@ pub const Enum = struct {
     pub fn words(e: Enum) u2 {
         return if (e.info.tag == .direct and e.payload != null) 2 else 1;
     }
+    /// All its bytes are one integer or pointer: the tag of an enum without fields, or a payload with a niche.
+    pub fn scalar(e: Enum) bool {
+        return !e.memory and e.info.size != 0 and switch (e.info.tag) {
+            .direct => e.payload == null,
+            .niche => e.payload != null,
+            .none, .single => false,
+        };
+    }
     pub fn elem(e: Enum) ty.Ty {
         return e.variants[e.payload.?][0];
     }
@@ -100,7 +108,7 @@ pub const Enum = struct {
         return error.InvalidDiscriminant;
     }
     /// Whether the tag's bytes sign-extend to the declared values.
-    fn signed(e: Enum) bool {
+    pub fn signed(e: Enum) bool {
         for (e.values) |v| if (v < 0) return true;
         return false;
     }

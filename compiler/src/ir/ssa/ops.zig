@@ -235,9 +235,6 @@ pub const VectorOp = enum(u8) {
     }
 };
 
-/// `aux` of an `atomic_fence` that holds the compiler back and emits nothing.
-pub const COMPILER_ONLY: u32 = 1;
-
 pub const Op = enum(u8) {
     // Constants, parameters, and rodata pointers
     const_u64 = 0,

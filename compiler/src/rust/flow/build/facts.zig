@@ -563,6 +563,10 @@ fn keep(facts: *Facts, a: std.mem.Allocator, h: *const hir.Body, t: *const typed
             try keep(facts, a, h, t, x.then, depth + 1);
             return if (x.else_.unwrap()) |other| keep(facts, a, h, t, other, depth + 1);
         },
+        .match => |m| {
+            for (h.list(m.arms)) |arm| try keep(facts, a, h, t, arm.body, depth + 1);
+            return;
+        },
         .array, .tuple => |r| h.list(r),
         .call => |c| if (t.resolution[@backingInt(c.callee)] == .item and facts.constructors.contains(t.resolution[@backingInt(c.callee)].item.def)) h.list(c.args) else return,
         .struct_ => |x| {

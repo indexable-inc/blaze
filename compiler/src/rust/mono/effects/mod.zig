@@ -26,7 +26,7 @@ const Sink = struct {
                 .va_arg, .widen_add_pairs, .byte_sign_mask => error.GapIntrinsicAbi,
             },
             .vector => {},
-            .atomic, .transfer => self.seed(.state),
+            .atomic, .transfer, .barrier => self.seed(.state),
         };
         const target = self.ids.get(op.constant.ty) orelse return self.unknown();
         try self.edges.append(self.a, if (target.symbol != null) self.jobs + target.id else target.id);
