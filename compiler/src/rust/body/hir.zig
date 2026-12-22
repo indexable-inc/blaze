@@ -109,6 +109,11 @@ pub const Node = union(enum) {
     continue_: Label,
     return_: Opt(Expr),
     become_: Expr,
+    /// Only generated while polling a future held in a stable local.
+    pin_mut: Expr,
+    /// Mutable reference to the task context of the current resume.
+    task_context,
+    /// No operand in the pending arm of a lowered await.
     yield_: Opt(Expr),
     closure: *const Closure,
     tuple: Range(Expr),
