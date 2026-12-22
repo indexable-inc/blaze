@@ -357,6 +357,8 @@ test "rust.flow callable parameters take one argument tuple" {
         .{ "fn f<F:FnMut()->i32>(mut g:F)->i32 {g()+g()}", 0 },
         .{ "fn f<F:FnMut()->i32>(g:F)->i32 {g()}", 596 },
         .{ " fn f(mut v:V) {v[0].m()} struct V(Sv); struct Sv{n:i32} impl Sv{fn m(&mut self){self.n=1;}} #[lang=\"index\"] trait Ix<I>{type Output; fn index(&self,i:I)->&Self::Output;} #[lang=\"index_mut\"] trait Im<I>:Ix<I>{fn index_mut(&mut self,i:I)->&mut Self::Output;} impl Ix<usize> for V{type Output=Sv; fn index(&self,_:usize)->&Sv{&self.0}}", 596 },
+        .{ " fn f<'a>(mut p:P<&'a mut i32>) {g(*p)} fn g(_:&mut i32) {} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target; fn deref(&self)->&Self::Target;} #[lang=\"deref_mut\"] trait M:D{fn deref_mut(&mut self)->&mut Self::Target;} struct P<T>(T); impl<T> D for P<T>{type Target=T; fn deref(&self)->&T{&self.0}}", 596 },
+        .{ " fn f(mut p:P<(i32,)>) {let (ref mut n,)=*p; *n=1;} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target; fn deref(&self)->&Self::Target;} #[lang=\"deref_mut\"] trait M:D{fn deref_mut(&mut self)->&mut Self::Target;} struct P<T>(T); impl<T> D for P<T>{type Target=T; fn deref(&self)->&T{&self.0}}", 596 },
         .{ "fn f<F:FnMut(i32,i32)->i32>(g:&mut F)->i32 {g(1,2)+g(3,4)}", 0 },
         .{ "fn f<F:Fn(i32)->i32>(g:&F)->i32 {g(g(1))}", 0 },
         .{ "fn f<T,U,F:FnOnce(T)->U>(x:T,g:F)->U {g(x)}", 0 },
