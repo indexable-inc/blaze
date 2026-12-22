@@ -865,6 +865,18 @@ test "rust.flow a bound of a supertrait holds under a binder and through an asso
     });
 }
 
+test "rust.flow a projection that a bound keeps from its impl still has the lifetimes of its value" {
+    const items = "trait J{type O; fn b(&mut self)->Self::O;} trait K:J{fn e(&mut self)->Self::O;} struct I<'a>(&'a i32); impl<'a> J for I<'a>{type O=&'a i32; fn b(&mut self)->&'a i32{self.0}} fn same<X:J>(x:X,y:X::O){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(mut i:I<'a>)-><I<'a> as J>::O where I<'a>:K{i.e()} " ++ items, 0 },
+        .{ "fn f<'a>(mut i:I<'a>,k:I<'a>) where I<'a>:K{let y=i.e(); same(k,y)} " ++ items, 0 },
+    });
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f<'a,'b>(mut i:I<'a>)-><I<'b> as J>::O where I<'a>:K,I<'b>:K{i.e()} " ++ items, 1 },
+        .{ .refused, "fn f<'a,'b>(mut i:I<'a>,k:I<'b>) where I<'a>:K,I<'b>:K{let y=i.e(); same::<I<'b>>(k,y)} " ++ items, 1 },
+    });
+}
+
 test "rust.flow a reference lent again to an argument is not in use until the call" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f(x:&mut (i32,i32))->i32{g(x,x.0)} fn g(x:&mut (i32,i32),y:i32)->i32{y}", 0 },
