@@ -183,12 +183,20 @@ const Builder = struct {
             .index => |x| {
                 if (r != .builtin) return error.GapOverloadedIndex;
                 const base = s.ts.get(s.result(x.value));
-                if (base != .array) return error.GapNonArrayIndex;
+                if (base != .array and base != .slice) return error.GapNonArrayIndex;
                 if (s.result(x.index) != T.usize) return error.GapIndexType;
                 const root = try s.place(x.value);
                 const index = try s.temp(.usize, o);
                 try s.into(x.index, index);
-                const len: g.Operand = .{ .constant = .{ .ty = .usize, .value = .{ .term = base.array.len } } };
+                const len: g.Operand = if (base == .array) .{ .constant = .{ .ty = .usize, .value = .{ .term = base.array.len } } } else blk: {
+                    var ptr = root;
+                    if (ptr.path.len == 0) return error.GapUnsizedLocal;
+                    ptr.path.len -= 1;
+                    if (s.projections.items[ptr.path.start + ptr.path.len] != .deref) return error.GapUnsizedField;
+                    const size = try s.temp(.usize, o);
+                    try s.assign(size, .{ .unary = .{ .op = .ptr_metadata, .value = .{ .copy = ptr } } }, o);
+                    break :blk .{ .copy = size };
+                };
                 const at: g.Operand = .{ .copy = index };
                 const valid = try s.temp(.bool, o);
                 try s.assign(valid, .{ .binary = .{ .op = .lt, .lhs = at, .rhs = len } }, o);

@@ -133,7 +133,8 @@ const Analysis = struct {
                 }
                 e.path = entry.value_ptr.*;
             },
-            .index, .downcast, .constant_index, .subslice => return error.IndexedOrVariantLoan,
+            .index => |l| try s.event(l, .read),
+            .downcast, .constant_index, .subslice => return error.IndexedOrVariantLoan,
         };
         return e;
     }
