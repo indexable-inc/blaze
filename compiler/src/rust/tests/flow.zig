@@ -1550,6 +1550,19 @@ test "rust.flow the metadata of a thin pointer relates no lifetimes" {
     });
 }
 
+test "rust.flow a nested type costs one proof for each level" {
+    const m = " struct L<'a>(&'a i32); struct Cn<X,Y>(X,Y); trait It{type I;} impl<'a> It for L<'a>{type I=&'a i32;} impl<X:It,Y:It<I=X::I>> It for Cn<X,Y>{type I=X::I;} fn nx<T:It>(t:T)->T::I{loop{}}";
+    const deep = comptime blk: {
+        var nest: []const u8 = "L(x)";
+        for (0..20) |_| nest = "Cn(" ++ nest ++ ",L(y))";
+        break :blk "nx(" ++ nest ++ ")}" ++ m;
+    };
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(x:&'a i32,y:&'a i32)->&'a i32 {" ++ deep, 0 },
+        .{ "fn f<'a,'b>(x:&'a i32,y:&'b i32)->&'a i32 {" ++ deep, 1 },
+    });
+}
+
 test "rust.flow a bound that names a constant is the one with its value" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a,T:Dz<'a,[u8;Ln]>>(x:&'a i32)->T::O {T::d(x)} const Ln:usize=4; trait Dz<'a,A>{type O; fn d(x:&'a i32)->Self::O;}", 0 },
