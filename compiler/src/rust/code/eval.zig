@@ -282,7 +282,12 @@ pub const Frame = struct {
     }
 
     pub fn pointerOperand(self: *Frame, op: graph.Operand) anyerror!Slot {
-        const s = switch (op) {
+        const s = try self.slotOperand(op);
+        _ = try self.pointee(s.t);
+        return s;
+    }
+    pub fn slotOperand(self: *Frame, op: graph.Operand) anyerror!Slot {
+        return switch (op) {
             .copy, .move => |p| try self.place(p),
             .constant => |c| held: {
                 const s = try self.shape(c.ty);
@@ -292,8 +297,6 @@ pub const Frame = struct {
                 break :held held;
             },
         };
-        _ = try self.pointee(s.t);
-        return s;
     }
     pub fn consume(self: *Frame, op: graph.Operand, s: Slot) !void {
         if (op == .move) try self.mem.uninit(s.address, (try self.shape(s.t)).size);
@@ -548,7 +551,7 @@ pub const Frame = struct {
         if (call.target == null and dest.t != ty.Ty.never) return error.InvalidDivergingCall;
         if (dest.t != callee.locals[0].ty) return error.CallResultType;
         if (resolved) |v| {
-            if (try self.pointee(callee.locals[1].ty) != v.receiver.t) return error.InvalidVtableReceiver;
+            if ((try virtual.behind(self.ts, self.table, callee.locals[1].ty, v.declared)).from != v.receiver.t) return error.InvalidVtableReceiver;
             try self.callBody(callee, operands[1..], dest, v.receiver, false, bodies, fuel, depth);
         } else try self.callBody(callee, operands, dest, null, variadic, bodies, fuel, depth);
         return if (dest.t == ty.Ty.never) error.UnreachableExecuted else call.target.?;

@@ -279,11 +279,24 @@ pub const Dispatch = struct {
                 types[0] = .of(.ty, try ts.make(.{ .ptr = .{ .ty = object, .mutability = .mut } }));
                 break :by try ts.make(.{ .sig = .{ .tys = try ts.list(types), .flags = declared.flags, .abi = declared.abi } });
             } else signature;
+            try receiver(queue, ts.items(declared.tys)[0].term());
             try registry.methods.put(queue.a, key.*, .{ .interface = object, .index = @intCast(i), .signature = taken, .owned = owned, .location = has(queue.q, method.def, "track_caller") });
         }
         const shape: Interface = try .arrange(queue.a, keys, shared, found.shapes, traits);
         try registry.interfaces.put(queue.a, object, shape);
         return shape;
+    }
+
+    /// The layouts that lead from a method's receiver to the object or the value: `Rc<Self>` has a struct on each side of its pointer.
+    fn receiver(queue: anytype, t: T) !void {
+        if (!code.records_api.nominal(queue.ts, t)) return;
+        try code.records_api.remember(&queue.records, queue.a, &queue.layout, t);
+        const pointer = @import("../code/abi.zig").unwrapped(queue.ts, &queue.records, t) catch |err| switch (err) {
+            // `self` by value.
+            error.GapWrappedPointer => return,
+            else => return err,
+        };
+        try code.records_api.remember(&queue.records, queue.a, &queue.layout, pointer);
     }
 
     /// A pointer to one object becomes a pointer to another, so what both tables look like must be known.
@@ -318,13 +331,14 @@ pub const Dispatch = struct {
             const method = self.vtables.methods.get(key).?;
             if (method.owned and method.location) return error.GapOwnedCallerLocation;
             entry.* = if (method.owned) try @import("callable.zig").byValue(queue, item, source) else try self.resolve(queue, item);
+            try receiver(queue, ts.items(ts.get(try queue.represent((try queue.q.signature(f.def)).sig, try ts.list(args))).sig.tys)[0].term());
             try queue.demand(entry.*, depth + 1);
             if (!method.location) try queue.addressed(entry.*, depth + 1);
         }
         const info = try queue.layout.get(source);
         const module = &queue.out.module;
         try module.functions.resize(queue.a, queue.jobs.items.len);
-        try self.vtables.bind(queue.a, ts, module, &queue.ids, source, .{ .size = info.size, .alignment = info.alignment }, object, shape, entries);
+        try self.vtables.bind(queue.a, ts, module, &queue.ids, &queue.records, source, .{ .size = info.size, .alignment = info.alignment }, object, shape, entries);
     }
 };
 

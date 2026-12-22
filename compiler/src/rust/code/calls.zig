@@ -420,7 +420,7 @@ pub fn inMemory(ts: ty.Types, t: ty.Ty, c: bool, opts: Options) !bool {
 }
 
 /// The operand as its `carrier` holds it.
-fn carried(c: *Context, op: g.Operand, whole: ty.Ty, as: ty.Ty) !values.Value {
+pub fn carried(c: *Context, op: g.Operand, whole: ty.Ty, as: ty.Ty) !values.Value {
     const value = try values.read(c, op);
     return if (as == whole) value else values.load(c, as, value.memory);
 }
