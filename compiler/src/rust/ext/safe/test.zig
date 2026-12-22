@@ -334,3 +334,41 @@ test "rust.ext_safe a path without its type takes the expected type" {
     try each(.blaze, &.{.{ back, null }});
     try each(.rust2024, &.{.{ back, "" }});
 }
+
+/// Compiles `src` in the blaze edition and calls its `main`.
+fn execute(a: std.mem.Allocator, src: []const u8) !i32 {
+    const mono = rust.mono;
+    const head = mono.fixture[0..std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    var out: mono.Product = .{};
+    errdefer std.debug.print("{s}\n{s}\n", .{ src, out.fault orelse "" });
+    try mono.singleEdition(a, try std.mem.concat(a, u8, &.{ head, "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {} impl Copy for i32 {}\n", src }), null, &out, .blaze);
+    var image = try @import("../../../codegen/aarch64.zig").compileModule(a, &out.module, .native);
+    defer image.deinit(a);
+    var code = try @import("../../../codegen/jit.zig").JitArena.loadNamed(a, &image, &out.module);
+    defer code.deinit();
+    return (try code.getFn(*const fn () callconv(.c) i32, out.entry))();
+}
+
+test "rust.ext_safe native code runs omitted types and default fields" {
+    const host = @import("builtin");
+    if (host.cpu.arch != .aarch64 or host.os.tag != .macos) return error.SkipZigTest;
+    const cases = [_]struct { []const u8, i32 }{
+        .{
+            \\enum Mode { Off, Level(i32), Pair { x: i32, y: i32 } }
+            \\const BASE: i32 = 64;
+            \\struct Opts { mode: Mode, base: i32 = BASE, extra: i32 = 1 }
+            \\impl Opts { fn new(n: i32) -> Opts { .{ mode: .Level(n), .. } } }
+            \\fn score(o: Opts) -> i32 { (match o.mode { .Off => 0, .Level(n) => n, .Pair { x, y } => x | y }) | o.base | o.extra }
+            \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
+            \\    score(.new(16)) ^ score(.{ mode: .Pair { x: 2, y: 4 }, base: 0, extra: 8 }) ^ score(.{ mode: .Off, extra: 32, .. })
+            \\}
+            ,
+            (16 | 64 | 1) ^ (2 | 4 | 8) ^ (64 | 32),
+        },
+    };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        try t.expectEqual(case[1], try execute(arena.allocator(), case[0]));
+    }
+}
