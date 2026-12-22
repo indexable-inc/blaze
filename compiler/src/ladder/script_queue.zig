@@ -10,7 +10,7 @@ const S = []const u8;
 const A = std.mem.Allocator;
 
 /// What a lane answers. `scripts.zig` writes it.
-const Refusal = struct { id: S, script: S, err: S, detail: S };
+const Refusal = host.images.Refusal;
 const Done = struct { good: bool, ran: []const S, checking: []const S, refused: []const Refusal, compiled: usize, executions: usize, spent: Spent = .{} };
 
 /// Nanoseconds in the lanes, and of processor time: for scripts that of every process that was waited for.

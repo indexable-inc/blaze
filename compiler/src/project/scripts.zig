@@ -25,7 +25,7 @@ const A = std.mem.Allocator;
 const path = std.fs.path;
 
 /// Why a script has no output, or a macro crate no program.
-pub const Refusal = struct { id: S, script: S, err: S, detail: S };
+pub const Refusal = host.images.Refusal;
 
 /// A script with an output: `unit` while its plan is at hand, and then whether a system library is missing for it, so
 /// that its output is for checking only.
@@ -349,7 +349,7 @@ pub const Live = struct {
             try l.refusals.put(l.keep, id, kept);
             break :blk kept;
         };
-        try l.meet(index, r);
+        try l.meet(index, id, r);
         return true;
     }
 
@@ -359,8 +359,9 @@ pub const Live = struct {
         return path.join(l.a, &.{ l.at(l.units[index]).store.home, "refused", name });
     }
 
-    fn meet(l: *Live, index: usize, r: Refusal) !void {
+    fn meet(l: *Live, index: usize, id: [32]u8, r: Refusal) !void {
         try l.met.append(l.keep, r);
+        try l.at(l.units[index]).store.refuse(l.a, id, r);
         l.why[index] = try std.mem.concat(l.a, u8, &.{ r.script, ": ", r.err, if (r.detail.len == 0) "" else ": ", r.detail });
     }
 
@@ -549,7 +550,8 @@ pub const Live = struct {
     fn refuse(l: *Live, index: usize, id: [32]u8, name: S, err: anyerror, detail: S) !void {
         const r: Refusal = .{ .id = try std.fmt.allocPrint(l.keep, "{x}", .{&id}), .script = name, .err = @errorName(err), .detail = try gist(l.keep, detail) };
         try l.refusals.put(l.keep, id, r);
-        try l.meet(index, r);
+        // For readers, who do not run anything.
+        try l.meet(index, id, r);
         // The cache remembers how a run ended.
         if (host.Final.of(err) != null) return;
         // Anything else can go another way next time, and so can what was compiled without it.
