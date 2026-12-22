@@ -17,6 +17,7 @@ const Integer = lower.Integer;
 const Pair = @import("wide.zig").Pair;
 const Context = lower.Context;
 
+const constants = @import("constants.zig");
 const abi = @import("abi.zig");
 const words = abi.words;
 const Cursor = abi.Cursor;
@@ -33,6 +34,7 @@ pub const Entry = struct {
     result: ?V,
     c_abi: bool,
     indirect: ?V,
+    location: V,
     pub fn finish(e: Entry, c: *Context) !void {
         if (c.body.locals[0].ty == ty.Ty.never) return error.ReturnFromNever;
         const result = c.body.locals[0].ty;
@@ -93,6 +95,43 @@ fn cParameter(c: *Context, dest: places.Slot, passed: abi.Passed, args: []const 
     }
 }
 
+/// Physical word `i` of a Rust call, read by the function that receives it.
+fn wordAt(b: *Builder, plan: *const Plan, args: []const V, i: u32) !V {
+    return if (plan.offset(i)) |off| b.load64(args[limit - 1], off) else args[i];
+}
+
+/// What a function pointer to an `Instance.location` function calls: the same words, and `site` as the last one.
+pub fn shim(a: std.mem.Allocator, ts: ty.Types, instance: Instance, site: constants.Site, opts: Options) !ssa.Function {
+    if (!instance.location or ts.tag(instance.signature) != .sig) return error.InvalidSignature;
+    const sig = ts.get(instance.signature).sig;
+    if (sig.abi != .empty or sig.flags.variadic) return error.GapLocationAbi;
+    const types = ts.items(sig.tys);
+    const result = types[types.len - 1].term();
+    var from = try Plan.init(ts, result, false, opts);
+    for (types[0 .. types.len - 1]) |t| try from.add(ts, t.term());
+    var to = from;
+    try to.addLocation();
+    const outer = from.signature();
+    var b = try Builder.init(a, "", outer.params, outer.result);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    var args: [limit]V = undefined;
+    const pair = from.output.isPair();
+    if (pair) args[0] = try b.stackAlloc(16, 16);
+    for (@intFromBool(pair)..@min(from.count, limit)) |i| args[i] = try b.param(@intCast(i - @intFromBool(pair)));
+    var out: Out = .{ .plan = &to };
+    if (to.count > limit) out.args[limit - 1] = try b.stackAlloc((to.count - (limit - 1)) * 8, 8);
+    for (0..from.count) |i| try out.push(&b, try wordAt(&b, &from, &args, @intCast(i)));
+    try out.push(&b, try constants.address(&b, try constants.located(opts.pool, site)));
+    const v = try b.invoke(.{ .direct = instance.id }, to.signature(), out.args[0..@min(to.count, limit)]);
+    if (result == ty.Ty.never) {
+        try b.trap();
+    } else {
+        try b.ret(if (outer.result == .void) null else if (pair) args[0] else v);
+    }
+    return b.finish();
+}
+
 pub fn parameters(c: *Context, plan: *const Plan) !Entry {
     var args: [limit]V = undefined;
     const first: u32 = @intFromBool(plan.output.isPair());
@@ -112,7 +151,7 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
         const n = try words(c.ts, local.ty, false, c.records);
         for (0..n) |j| {
             defer index += 1;
-            var v = if (plan.offset(index)) |off| try c.b.load64(args[limit - 1], off) else args[index];
+            var v = try wordAt(c.b, plan, &args, index);
             if (try values.inMemory(c.ts, c.records, local.ty)) {
                 try values.put(c, dest, .{ .memory = v });
                 continue;
@@ -123,7 +162,7 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
             try c.write(@intCast(dest.id + j), v);
         }
     }
-    return .{ .indirect = if (plan.indirect) args[0] else null, .c_abi = plan.c != null, .result = if (plan.result == 2) args[0] else null };
+    return .{ .location = if (plan.location) try wordAt(c.b, plan, &args, index) else ssa.NONE, .indirect = if (plan.indirect) args[0] else null, .c_abi = plan.c != null, .result = if (plan.result == 2) args[0] else null };
 }
 
 const Out = struct {
@@ -205,6 +244,21 @@ pub fn checkItem(op: g.Operand) !void {
     if (op == .constant and op.constant.value != .zero_sized) return error.GapFunctionItem;
 }
 
+/// Whether this block passes on or reads the location of its own terminator, so `Pool.locate` must know it.
+/// A body that is `Instance.location` itself passes on the one it was given.
+pub fn needsLocation(ts: ty.Types, body: *const g.Body, opts: Options, block: g.Block) bool {
+    if (opts.location) return false;
+    const item = switch (body.blocks[@backingInt(block)].terminator) {
+        .call => |call| if (call.callee == .constant) call.callee.constant.ty else return false,
+        .assert => (opts.assertions orelse return false).get(block) orelse return false,
+        else => return false,
+    };
+    if (ts.tag(item) != .fn_def) return false;
+    if (opts.intrinsics) |table| if (table.get(item)) |op| return op == .simple and op.simple == .caller_location;
+    if (opts.vtables) |reg| if (reg.methods.get(item)) |method| return method.location;
+    return if (opts.instances) |table| if (table.get(item)) |instance| instance.location else false else false;
+}
+
 pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) !void {
     if (call.unwind != .unreachable_) return error.GapCallUnwind;
     const target = if (call.target) |t| try c.blockId(t) else null;
@@ -220,16 +274,19 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     };
     const method = try virtual.method(c.vtables, t);
     var callee: ssa.Callee = undefined;
+    var location = false;
     const sig_id = switch (c.ts.get(t)) {
         .fn_def => blk: {
             try checkItem(call.callee);
             if (method) |m| {
                 callee = .{ .indirect = try virtual.target(c, m, operands) };
+                location = m.location;
                 break :blk m.signature;
             }
             const instances = opts.instances orelse return error.GapInstance;
             const instance = instances.get(t) orelse return error.GapInstance;
             callee = .{ .direct = instance.id };
+            location = instance.location;
             break :blk instance.signature;
         },
         .fn_ptr => |ptr| blk: {
@@ -265,6 +322,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         }
         try plan.add(c.ts, if (method != null and i == 0) ty.Ty.prim(.u64) else actual);
     }
+    if (location) try plan.addLocation();
     const b = c.b;
     var out: Out = .{ .plan = &plan };
     if (plan.bytes() != 0) out.area = try b.argumentArea(.outgoing, plan.bytes());
@@ -291,6 +349,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             },
         }
     }
+    if (location) try out.push(b, try c.callerLocation());
     var signature = plan.signature();
     signature.variadic = sig.flags.variadic;
     const v = try b.invoke(callee, signature, out.args[0..@min(plan.count, limit)]);
