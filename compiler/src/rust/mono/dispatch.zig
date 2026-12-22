@@ -80,7 +80,7 @@ pub const Dispatch = struct {
     /// Std links one runtime for each thing a panic can do, and both define the same symbols.
     /// The runtime itself says which it is, in the feature that its users must name.
     fn panicRuntime(q: *Worker, crate: anytype, panic: anytype) !enum { none, chosen, other } {
-        const root = crate.table.root;
+        const root = crate.rootModule() orelse return .none;
         if (!has(q, root, "panic_runtime")) return .none;
         const feature = items_data.feature(q, root, "unstable") orelse return error.GapPanicRuntime;
         return if (std.mem.eql(u8, feature, switch (panic) {
