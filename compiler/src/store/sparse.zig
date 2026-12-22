@@ -28,6 +28,30 @@ pub fn Sparse(comptime T: type) type {
             return &s.values[here.before + @popCount(here.has & (bit - 1))];
         }
 
+        /// The values of a list, where `none` says that a number has none.
+        pub fn of(a: A, list: []const T, none: T) A.Error!Self {
+            const Row = @Vector(group, u32);
+            const count = list.len - std.mem.countScalar(T, list, none);
+            const groups = try a.alloc(Group, if (count == 0) 0 else (list.len + group - 1) / group);
+            const values = try a.alloc(T, count);
+            var before: u32 = 0;
+            for (groups, 0..) |*to, g| {
+                const from = list[g * group .. @min(list.len, (g + 1) * group)];
+                var own: [group]T = @splat(none);
+                if (from.len != group) @memcpy(own[0..from.len], from);
+                const here: *const [group]T = if (from.len == group) from[0..group] else &own;
+                const words: *align(@alignOf(T)) const [group]u32 = @ptrCast(here);
+                const has: u32 = @bitCast(@as(Row, words.*) != @as(Row, @splat(@as(*align(@alignOf(T)) const u32, @ptrCast(&none)).*)));
+                to.* = .{ .has = has, .before = before };
+                var left = has;
+                while (left != 0) : (left &= left - 1) {
+                    values[before] = here[@ctz(left)];
+                    before += 1;
+                }
+            }
+            return .{ .groups = groups, .values = values };
+        }
+
         /// Takes numbers in rising order.
         pub const Builder = struct {
             groups: []Group,
@@ -75,7 +99,10 @@ test "store.sparse every number finds its own value or none" {
         defer arena.deinit();
         var b: Sparse(u32).Builder = try .init(arena.allocator(), n, count);
         for (want[0..n], 0..) |w, i| if (w) |x| b.put(@intCast(i), x);
-        const s = b.finish();
-        for (want, 0..) |w, i| try t.expectEqual(w, s.get(@intCast(i)));
+        var list: [300]u32 = undefined;
+        for (&list, want) |*x, w| x.* = w orelse 7;
+        for ([_]Sparse(u32){ b.finish(), try .of(arena.allocator(), list[0..n], 7) }) |s| {
+            for (want, 0..) |w, i| try t.expectEqual(w, s.get(@intCast(i)));
+        }
     };
 }
