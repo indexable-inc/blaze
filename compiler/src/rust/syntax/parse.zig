@@ -36,7 +36,8 @@ fn run(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32, full: bool
             break :blk t.Index.none;
         },
     };
-    return .{ .tree = p.tree, .node = node, .end = p.pos };
+    const split = node != .none and p.pos < tokens.tags.len and p.current != p.classify(p.pos);
+    return .{ .tree = p.tree, .node = node, .end = p.pos, .remainder = if (split) p.current else null };
 }
 
 pub const Parser = struct {
