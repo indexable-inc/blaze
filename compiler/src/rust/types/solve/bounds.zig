@@ -24,19 +24,127 @@ fn addObject(s: anytype, set: *Set, t: Term) anyerror!void {
     for (s.ts.items(d.preds)) |p| try set.put(s.table.a, try existential(s, t, p.term()), {});
 }
 
-pub fn search(s: anytype, g: Term, t: Term) anyerror!?Result {
-    if (s.env == Term.no_args and s.ts.tag(t) != .alias and s.ts.tag(t) != .dynamic) return null;
-    var set: Set = .empty;
-    defer set.deinit(s.table.a);
-    for (s.ts.items(s.env)) |p| try set.put(s.table.a, p.term(), {});
-    switch (s.ts.get(t)) {
-        .alias => |alias| {
-            for (try s.q.itemBounds(alias.def)) |p| try set.put(s.table.a, try fold.subst(s.ts, p, alias.args), {});
-        },
-        .dynamic => try addObject(s, &set, t),
-        else => {},
+const Def = @import("../../ids.zig").Def;
+const A = std.mem.Allocator;
+pub const Cache = struct {
+    entries: std.AutoHashMapUnmanaged(Term, Index) = .empty,
+    builds: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+    pub fn deinit(c: *Cache, a: A) void {
+        var it = c.entries.valueIterator();
+        while (it.next()) |idx| idx.deinit(a);
+        c.entries.deinit(a);
     }
-    return elaborate(s, &set, g);
+};
+
+fn key(k: ty.Kind) ?Def {
+    return switch (k) {
+        .is_trait => |p| p.trait,
+        .is_projection => |p| p.def,
+        else => null,
+    };
+}
+
+// Environment lists, aliases and objects have distinct interned ids.
+const Index = struct {
+    const Row = struct { pred: Term, next: ?u32 };
+    heads: std.AutoHashMapUnmanaged(Def, u32) = .empty,
+    rows: std.ArrayList(Row) = .empty,
+
+    fn deinit(idx: *Index, a: A) void {
+        idx.heads.deinit(a);
+        idx.rows.deinit(a);
+    }
+
+    fn build(idx: *Index, s: anytype, source: Term) anyerror!bool {
+        const a = s.table.a;
+        var set: Set = .empty;
+        defer set.deinit(a);
+        switch (s.ts.get(source)) {
+            .list => for (s.ts.items(source)) |p| try set.put(a, p.term(), {}),
+            .alias => |alias| for (try s.q.itemBounds(alias.def)) |p| try set.put(a, try fold.subst(s.ts, p, alias.args), {}),
+            .dynamic => try addObject(s, &set, source),
+            else => return error.InvalidBoundSource,
+        }
+        var i: usize = 0;
+        var stable = !source.isLocal();
+        while (i < set.count()) : (i += 1) {
+            if (i == 1024) return error.BoundOverflow;
+            const p = set.keys()[i];
+            const k = s.ts.get(p);
+            const def = key(k) orelse continue;
+            const head = try idx.heads.getOrPut(a, def);
+            try idx.rows.append(a, .{ .pred = p, .next = if (head.found_existing) head.value_ptr.* else null });
+            head.value_ptr.* = @intCast(idx.rows.items.len - 1);
+            if (k != .is_trait or k.is_trait.polarity != .positive) continue;
+            const supers = try s.q.superPredicates(def);
+            if (supers.len == 0) continue;
+            // Opened binder variables cannot survive the outer probe.
+            if (k.is_trait.regions != 0) stable = false;
+            const tr = s.ts.get(try root.instantiate(s, p, false)).is_trait;
+            for (supers) |sup| try set.put(a, try fold.subst(s.ts, sup, tr.args), {});
+        }
+        return stable;
+    }
+};
+
+const Search = struct {
+    choice: ?Term = null,
+    answer: ?Term = null,
+
+    fn visit(m: *Search, s: anytype, source: Term, g: Term) anyerror!?Result {
+        const cache = &s.table.bounds;
+        if (cache.entries.getPtr(source)) |idx| return m.probe(s, idx, g);
+        var idx: Index = .{};
+        var keep = false;
+        defer if (!keep) idx.deinit(s.table.a);
+        const stable = idx.build(s, source) catch |err| switch (err) {
+            error.BoundOverflow => return root.overflow(g),
+            else => return err,
+        };
+        if (stable) {
+            try cache.entries.put(s.table.a, source, idx);
+            keep = true;
+            if (@import("builtin").is_test) cache.builds += 1;
+        }
+        return m.probe(s, &idx, g);
+    }
+
+    fn probe(m: *Search, s: anytype, idx: *const Index, g: Term) anyerror!?Result {
+        var cursor = idx.heads.get(key(s.ts.get(g)) orelse return error.InvalidBoundGoal);
+        while (cursor) |i| {
+            const row = idx.rows.items[i];
+            cursor = row.next;
+            const candidate = try root.instantiate(s, row.pred, false);
+            const snap = s.table.snapshot();
+            defer s.table.rollback(snap);
+            if (!try matches(s, g, candidate)) continue;
+            const resolved = try s.table.resolve(g);
+            if (m.answer != null and m.answer.? != resolved) return root.ambiguous;
+            m.answer = resolved;
+            m.choice = candidate;
+            if (!s.ts.flags(g).has_infer) break;
+        }
+        return null;
+    }
+};
+
+pub fn search(s: anytype, g: Term, t: Term) anyerror!?Result {
+    return lookup(s, g, t, s.env);
+}
+
+fn lookup(s: anytype, g: Term, t: Term, env: Term) anyerror!?Result {
+    const extra = s.ts.tag(t) == .alias or s.ts.tag(t) == .dynamic;
+    if (env == Term.no_args and !extra) return null;
+    const start = s.table.snapshot();
+    var commit = false;
+    defer if (commit) s.table.commit(start) else s.table.rollback(start);
+    var m: Search = .{};
+    if (env != Term.no_args) if (try m.visit(s, env, g)) |r| return r;
+    if (extra and (m.choice == null or s.ts.flags(g).has_infer)) if (try m.visit(s, t, g)) |r| return r;
+    const selected = m.choice orelse return null;
+    if (!try matches(s, g, selected)) return error.InconsistentBound;
+    commit = true;
+    return root.yes;
 }
 
 fn matches(s: anytype, g: Term, candidate: Term) anyerror!bool {
@@ -56,52 +164,12 @@ fn matches(s: anytype, g: Term, candidate: Term) anyerror!bool {
     }
 }
 
-fn elaborate(s: anytype, set: *Set, g: Term) anyerror!?Result {
-    const start = s.table.snapshot();
-    var commit = false;
-    defer if (commit) s.table.commit(start) else s.table.rollback(start);
-    var choice: ?Term = null;
-    var answer: ?Term = null;
-    var i: usize = 0;
-    while (i < set.count()) : (i += 1) {
-        if (i == 1024) return root.overflow(g);
-        const p = set.keys()[i];
-        const candidate = switch (s.ts.tag(p)) {
-            .is_trait, .is_projection => try root.instantiate(s, p, false),
-            else => continue,
-        };
-        {
-            const probe = s.table.snapshot();
-            defer s.table.rollback(probe);
-            if (try matches(s, g, candidate)) {
-                const resolved = try s.table.resolve(g);
-                if (answer != null and answer.? != resolved) return root.ambiguous;
-                answer = resolved;
-                choice = candidate;
-                if (!s.ts.flags(g).has_infer) break;
-            }
-        }
-        const bound = s.ts.get(candidate);
-        if (bound != .is_trait or bound.is_trait.polarity != .positive) continue;
-        const tr = bound.is_trait;
-        for (try s.q.superPredicates(tr.trait)) |sup| {
-            try set.put(s.table.a, try fold.subst(s.ts, sup, tr.args), {});
-        }
-    }
-    const selected = choice orelse return null;
-    if (!try matches(s, g, selected)) return error.InconsistentBound;
-    commit = true;
-    return root.yes;
-}
-
 pub fn object(s: anytype, t: Term, target: Term) anyerror!Result {
     const dst = s.ts.get(target).dynamic;
     if (dst.regions != 0) return error.HigherRankedObject;
     const src = s.ts.get(t);
-    var set: Set = .empty;
-    defer set.deinit(s.table.a);
     if (src == .dynamic) {
-        try addObject(s, &set, t);
+        if (src.dynamic.regions != 0) return error.HigherRankedObject;
         if (dst.region != Term.re_erased and src.dynamic.region != Term.re_static and dst.region != src.dynamic.region) return error.ObjectOutlives;
     } else {
         const sized = s.q.lang(.sized) orelse return error.MissingSized;
@@ -113,7 +181,7 @@ pub fn object(s: anytype, t: Term, target: Term) anyerror!Result {
         const goal = try existential(s, t, p.term());
         // Upcasting requires evidence on the object itself. Blanket impls
         // cannot supply a missing vtable segment.
-        const result = if (src == .dynamic) (try elaborate(s, &set, goal)) orelse return root.no(goal) else try s.prove(goal);
+        const result = if (src == .dynamic) (try lookup(s, goal, t, .no_args)) orelse return root.no(goal) else try s.prove(goal);
         if (result.status != .yes) return result;
     }
     return root.yes;

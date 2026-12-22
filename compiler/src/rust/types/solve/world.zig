@@ -330,6 +330,13 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
         }
     }
     try std.testing.expectEqual(290, count);
+    const before = table.bounds.builds;
+    const env = try ts.list(&.{ .of(.ty, try w.goal("Z0")), .of(.ty, try w.goal("I0")) });
+    for ([_][]const u8{ "Z0", "Y0", "X0", "I0" }) |text| {
+        var fresh = root.Solver(*World).init(&w, &table, &cache, env);
+        try std.testing.expect((try fresh.prove(try w.goal(text))).status == .yes);
+    }
+    try std.testing.expectEqual(before + 1, table.bounds.builds);
 }
 
 // zig build test -Doptimize=ReleaseFast -Dfilter='rust.types adapter'
@@ -386,6 +393,12 @@ test "rust.types adapter chain throughput and recursion limits" {
     var nested = try w.parse("t%m%i");
     try std.testing.expect((try s.normalize(&nested)).status == .yes);
     try std.testing.expectEqual(try w.parse("tmi"), nested);
+    const builds = cache.normalizations.load(.monotonic);
+    var again = try w.parse("t%m%i");
+    var other = root.Solver(*World).init(&w, &table, &cache, .no_args);
+    try std.testing.expect((try other.normalize(&again)).status == .yes);
+    try std.testing.expectEqual(nested, again);
+    try std.testing.expectEqual(builds, cache.normalizations.load(.monotonic));
     const x = try table.fresh(.ty, .general);
     try std.testing.expect((try s.require(id('X'), x)).status == .yes);
     try std.testing.expectEqual(try w.parse("b"), try table.resolve(x));
