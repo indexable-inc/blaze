@@ -113,54 +113,18 @@ fn diagnostic(c: *const names.Crate, key: []const u8, found: *?ids.Def) Error!vo
     }
 }
 
-fn resolved(c: *const names.Crate, buf: ids.Buffer, node: t.Index) ?ids.Def {
-    const r = c.path(.{ .buffer = buf, .node = node }) orelse return null;
-    return if (r.unresolved == 0 and r.res == .def) r.res.def else null;
-}
-
-// Numeric traits have no diagnostic items. Their identities are the bounds
-// of the language item's inherent new_<style> constructors.
-fn numeric(c: *const names.Crate, style: format.Style, found: *?ids.Def) Error!void {
-    if (c.builtins.format_methods.items.len == 0) return;
-    const argument = for (c.langItems()) |item| {
-        if (std.mem.eql(u8, c.text(item.name), "format_argument")) break item.def;
-    } else return;
-    for (c.builtins.format_methods.items) |method| {
-        const row = c.row(method);
-        if (!std.mem.eql(u8, c.text(row.name)[4..], @tagName(style))) continue;
-        const parent = c.row(row.parent).place;
-        const tree = c.ast(parent.buffer);
-        const impl = tree.as(.item_impl, parent.node);
-        if (impl.trait != .none or tree.tag(impl.self) != .ty_path) continue;
-        const target = resolved(c, parent.buffer, tree.as(.ty_path, impl.self).path) orelse continue;
-        if (target != argument) continue;
-        const buf = row.place.buffer;
-        const tr = c.ast(buf);
-        const g = tr.as(.item_fn, row.place.node).generics;
-        if (g == .none) return error.MissingFormatTrait;
-        const params = tr.list(tr.as(.generics, g).params);
-        if (params.len != 1 or tr.tag(params[0]) != .param_type) return error.MissingFormatTrait;
-        const bounds = tr.list(tr.as(.param_type, params[0]).bounds);
-        if (bounds.len != 1 or tr.tag(bounds[0]) != .bound_trait) return error.MissingFormatTrait;
-        const trait = resolved(c, buf, tr.as(.bound_trait, bounds[0]).path) orelse return error.MissingFormatTrait;
-        if (c.row(trait).kind != .trait) return error.MissingFormatTrait;
-        if (found.*) |prev| if (prev != trait) return error.AmbiguousFormatTrait;
-        found.* = trait;
-    }
-}
-
 fn traitFor(c: *const names.Crate, style: format.Style) Error!ids.Def {
-    const key: ?[]const u8 = switch (style) {
+    const key: []const u8 = switch (style) {
         .display => "Display",
         .debug, .lower_hex_debug, .upper_hex_debug => "Debug",
         .pointer => "Pointer",
-        .binary, .octal, .lower_hex, .upper_hex, .lower_exp, .upper_exp => null,
+        .binary, .octal, .lower_hex, .upper_hex, .lower_exp, .upper_exp => return error.MissingFormatTrait,
     };
     var found: ?ids.Def = null;
-    if (key) |k| try diagnostic(c, k, &found) else try numeric(c, style, &found);
+    try diagnostic(c, key, &found);
     for (c.options.libraries) |lib| {
         if (!c.foreign.contains(lib.options.id)) continue;
-        if (key) |k| try diagnostic(lib, k, &found) else try numeric(lib, style, &found);
+        try diagnostic(lib, key, &found);
     }
     return found orelse error.MissingFormatTrait;
 }
@@ -175,11 +139,7 @@ test "rust.builtin lower consumes captures, repeated formatting, split assembly 
             \\#[rustc_builtin_macro(asm)] pub macro machine($t:tt){}
             \\#[rustc_builtin_macro(global_asm)] pub macro module_code($t:tt){}
             \\module_code!("{0} {1}",sym target,const 42);
-            \\#[lang="format_argument"] struct Slot;
-            \\trait Digits {}
-            \\impl Slot {fn new_lower_hex<T:Digits>(x:&T){}}
             \\struct Record(u32);
-            \\impl Record {fn new_lower_hex<T:Show>(x:&T){}}
             \\fn target(){}
             \\macro_rules! template { () => {"{0:e} {1} {2}"} }
             \\#[rustc_builtin_macro(file)] pub macro source($t:tt){}
@@ -241,6 +201,6 @@ test "rust.builtin lower consumes captures, repeated formatting, split assembly 
         else => {},
     };
     try testlib.expectEqual([3]usize{ 1, 1, 1 }, seen);
-    try testlib.expectEqualStrings("Digits", c.text(c.row(try traitFor(&c, .lower_hex)).name));
+    try testlib.expectError(error.MissingFormatTrait, traitFor(&c, .lower_hex));
     try testlib.expectError(error.MissingFormatTrait, traitFor(&c, .pointer));
 }

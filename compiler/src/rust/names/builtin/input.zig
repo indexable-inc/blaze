@@ -20,7 +20,6 @@ pub const State = struct {
     offsets: std.AutoHashMapUnmanaged(Place, Offset) = .empty,
     tests: std.ArrayList(struct { place: Place, kind: enum { unit, bench, case } }) = .empty,
     helpers: std.AutoHashMapUnmanaged(ids.Crate, @import("derive.zig").Helpers) = .empty,
-    format_methods: std.ArrayList(ids.Def) = .empty,
     checked: usize = 0,
     discriminants: std.AutoHashMapUnmanaged(ids.Crate, ids.Def) = .empty,
     inputs: std.AutoHashMapUnmanaged(ids.Span, Input) = .empty,

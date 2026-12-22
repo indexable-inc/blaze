@@ -31,13 +31,6 @@ pub fn attributes(c: *Crate, walk: anytype) !void {
         const state = &c.builtins.attributes;
         if (state.alloc_error) |p| if (std.meta.eql(p, row.place))
             try @import("attributes.zig").failureShim(c, walk, d);
-        if (state.allocator) |p| if (std.meta.eql(p, row.place))
-            try @import("attributes.zig").allocatorShims(c, walk, d);
-        if (row.kind == .assoc_fn and c.row(row.parent).kind == .impl) {
-            const method = c.text(row.name);
-            if (std.mem.startsWith(u8, method, "new_") and std.meta.stringToEnum(@import("../format.zig").Style, method[4..]) != null)
-                try c.builtins.format_methods.append(c.a, d);
-        }
         for (c.attrs(d)) |at| {
             const t = c.ast(at.buffer);
             if (t.tag(at.node) != .attr or c.proc(at) != null) continue;
@@ -345,7 +338,7 @@ pub fn typePath(h: *const Crate, owner: Def, p: Place, ty: tree.Index) ?Def {
 }
 
 // Only the two slice overloads on the diagnostic formatter accept arbitrary
-// field counts. Check the library's derive helper feature and reject ambiguity.
+// field counts. Reject ambiguity if the language item's interface changes.
 fn formatting(c: *Crate, h: *const Crate, method: Def) !Helpers {
     if (h.builtins.helpers.get(h.options.id)) |x| return x;
     if (c.builtins.helpers.get(h.options.id)) |x| return x;
@@ -379,18 +372,9 @@ fn formatting(c: *Crate, h: *const Crate, method: Def) !Helpers {
             if (t.tag(elem) != .ty_ref or t.tag(t.as(.ty_ref, elem).ty) != .ty_dyn) continue;
             const def = h.owners.get(.{ .buffer = place.buffer, .node = n }) orelse continue;
             if (typePath(h, def, place, fun.ret) != result.result) continue;
-            const v = h.view(place.buffer);
-            for (h.attrs(def)) |at| {
-                if (t.tag(at.node) != .attr) continue;
-                const attr = t.as(.attr, at.node);
-                if (!eq(v.word(@backingInt(t.token(attr.path))), "unstable")) continue;
-                const start = @backingInt(attr.args.start);
-                const end = @backingInt(attr.args.end);
-                if (end < start or end - start < 5 or !eq(v.word(start + 1), "feature") or !eq(v.word(start + 3), "\"fmt_helpers_for_derive\"")) continue;
-                const slot = if (params.len == 3) &result.tuple else &result.record;
-                if (slot.* != Def.none) return error.AmbiguousFormatHelper;
-                slot.* = def;
-            }
+            const slot = if (params.len == 3) &result.tuple else &result.record;
+            if (slot.* != Def.none) return error.AmbiguousFormatHelper;
+            slot.* = def;
         }
     }
     if (result.record == Def.none or result.tuple == Def.none) return error.MissingFormatHelpers;
