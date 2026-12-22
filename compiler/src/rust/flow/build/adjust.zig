@@ -8,7 +8,7 @@ const typed = @import("../../body/typed.zig");
 fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
     const i = @backingInt(e);
     switch (s.h.exprs[i]) {
-        .local, .field, .index => return s.rawPlace(e),
+        .local, .field, .downcast, .index => return s.rawPlace(e),
         .path => if (s.t.resolution[i] == .local or static(s, e) != null) return s.rawPlace(e),
         .unary => |v| if (v.op == .deref) return s.rawPlace(e),
         else => {},

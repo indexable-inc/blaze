@@ -59,12 +59,15 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
             for (ways[0..n]) |*way| {
                 const args = try ts.list(&.{ .of(.ty, value), .of(.ty, way.context) });
                 const chosen = try solver.selectImpl(tr, args) orelse continue;
+                const header = (try q.impl(chosen.def)).trait.?;
+                // An erased context matches `&'static C`, which no binding is known to hold.
+                const wanted = ts.get(ts.items(header.args)[1].term());
+                if (wanted == .ref and ts.tag(wanted.ref.region) == .re_static) continue;
                 // The body's types carry no regions, so nothing here could
                 // compare a loan of the value with one of its context.
                 const inner = if (ts.tag(way.context) == .ref) ts.get(way.context).ref.ty else way.context;
                 if (try shapes.holds(value) or try shapes.holds(inner)) return error.GapTeardownBrand;
                 for (try q.predicates(chosen.def)) |p| if (ts.tag(p) == .outlives_region) return error.GapTeardownBrand;
-                const header = (try q.impl(chosen.def)).trait.?;
                 for (ts.items(header.args), 0..) |arg, i| {
                     var t = arg.term();
                     if (i == 1 and ts.tag(t) == .ref) t = ts.get(t).ref.ty;

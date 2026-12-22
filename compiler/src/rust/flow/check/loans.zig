@@ -175,7 +175,7 @@ fn Analysis(comptime Q: type) type {
                 t = try s.shapes.step(t, x);
             }
             const id: u32 = @intCast(s.loans.items.len);
-            try s.loans.append(s.a, .{ .root = @backingInt(p.local), .path = to, .through = through, .kind = kind, .dest = dest.local, .region = s.c.borrows[at] });
+            try s.loans.append(s.a, .{ .root = @backingInt(p.local), .path = to, .through = through, .kind = kind, .dest = dest.local, .region = s.c.borrows[at] orelse return error.GapBorrowType });
             try s.events.append(s.a, .{ .local = p.local, .path = id, .access = .issue });
         }
 

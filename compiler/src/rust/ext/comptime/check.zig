@@ -20,19 +20,25 @@ pub fn loop(c: anytype, e: E, x: *const hir.Unroll) anyerror!T {
     }
     const k = c.ts.get(domain);
     if (k == .infer) return c.fault(x.domain, .type_annotations_needed, domain, .err);
-    if (k != .adt or c.q.lang(.blaze_fields) != k.adt.def) return c.fault(x.domain, .not_iterable, domain, .err);
+    const def = if (k == .adt) k.adt.def else return c.fault(x.domain, .not_iterable, domain, .err);
+    const variants = c.q.lang(.blaze_variants) == def;
+    if (!variants and c.q.lang(.blaze_fields) != def) return c.fault(x.domain, .not_iterable, domain, .err);
     const args = c.ts.items(k.adt.args);
-    if (args.len != 2 or args[0].sort != .ty or args[1].sort != .ty) return error.MemberDomainArguments;
-    if (c.table.shallow(args[1].term()) != T.unit) return error.GapMemberFilter;
-    const container = try c.table.resolve(args[0].term());
+    if (args.len != @as(usize, if (variants) 1 else 2) or args[0].sort != .ty) return error.MemberDomainArguments;
+    if (!variants) {
+        if (args[1].sort != .ty) return error.MemberDomainArguments;
+        if (c.table.shallow(args[1].term()) != T.unit) return error.GapMemberFilter;
+    }
+    domain = try c.table.resolve(domain);
+    const container = c.ts.items(c.ts.get(domain).adt.args)[0].term();
     switch (c.ts.tag(container)) {
         .infer => return c.fault(x.domain, .type_annotations_needed, domain, .err),
-        .param, .alias => if (!c.table.loops.owns(container)) return error.GapGenericMembers,
+        .param, .alias => if (!try c.table.loops.inside(c.ts, container)) return error.GapGenericMembers,
         else => {},
     }
-    if (try members.reflectable(c.ts, c.q, container) == false) return c.fault(x.domain, .private, container, .err);
+    if (!variants and try members.reflectable(c.ts, c.q, container) == false) return c.fault(x.domain, .private, container, .err);
     const own = try members.params(c.ts, (try c.q.generics(c.b.owner)).count(), x.index);
-    try c.table.loops.items.append(c.table.a, .{ .unroll = x, .origin = c.b.expr_origins[@backingInt(e)], .container = container, .key = own.key, .value = own.value });
+    try c.table.loops.items.append(c.table.a, .{ .unroll = x, .origin = c.b.expr_origins[@backingInt(e)], .domain = domain, .key = own.key, .value = own.value });
     try c.loops.append(c.a, .{ .label = e, .ty = .unit });
     try @import("../../body/check/pattern.zig").pattern(c, x.pat, own.key, .move);
     _ = try c.expr(x.body, .unit);
@@ -46,12 +52,14 @@ pub fn member(c: anytype, e: E, x: @FieldType(hir.Node, "member")) anyerror!T {
     if (c.lambda.scope != null) return error.GapMemberCapture;
     const key = c.table.shallow(try c.expr(x.member, null));
     const of = (c.table.loops.find(key) orelse return c.fault(x.member, .no_field, key, .err)).*;
+    if (c.q.lang(.blaze_fields) != c.ts.get(of.domain).adt.def) return c.fault(x.member, .no_field, key, .err);
+    const container = of.container(c.ts);
     if (c.resolution[@backingInt(x.member)] != .local) return error.GapMemberExpression;
     var base = c.table.shallow(try c.expr(x.value, null));
     const mut = operator.mutating(c, e);
     for (0..64) |_| {
         const snap = c.table.snapshot();
-        if (try eq(&c.table, base, of.container)) {
+        if (try eq(&c.table, base, container)) {
             c.table.commit(snap);
             return of.value;
         }
@@ -64,10 +72,10 @@ pub fn member(c: anytype, e: E, x: @FieldType(hir.Node, "member")) anyerror!T {
             },
             .adt, .param, .dynamic => {},
             .infer => return error.InferredFieldReceiver,
-            else => return c.fault(e, .mismatched_types, base, of.container),
+            else => return c.fault(e, .mismatched_types, base, container),
         }
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
-        const next = try operator.deref(c, &s, base) orelse return c.fault(e, .mismatched_types, base, of.container);
+        const next = try operator.deref(c, &s, base) orelse return c.fault(e, .mismatched_types, base, container);
         if (mut) try operator.mutable(c, e, base);
         try c.adjust(x.value, .{ .deref = if (mut) .mut else .not }, next);
         base = next;
