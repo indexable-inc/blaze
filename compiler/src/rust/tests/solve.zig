@@ -1358,3 +1358,11 @@ test "rust.body a cast that only a coercion can make says what its operand is" {
     t.row("fn f(){pf(Fs::from_str);}", .type_annotations_needed);
     try t.end();
 }
+
+test "rust.body a called object takes a value for its own dyn parameter" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"unsize\"] trait Un<T:?Z>{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output; fn call_once(self,a:A)->Self::Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{fn call_mut(&mut self,a:A)->Self::Output;} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fn<A:Tu>:FnMut<A>{fn call(&self,a:A)->Self::Output;} trait D{} struct J<'a>(&'a u8); impl<'a> D for J<'a>{} struct N;" };
+    t.row("fn f(c:&dyn Fn(&mut dyn D)->u8,j:&mut J<'_>)->u8{c(j)}", null);
+    t.row("fn f(c:&dyn Fn(&mut dyn D)->u8,j:&mut N)->u8{c(j)}", .unsatisfied_bound);
+    t.row("fn f(c:&dyn Fn(&mut dyn D)->u8,j:&mut J<'_>)->u16{c(j)}", .mismatched_types);
+    try t.end();
+}
