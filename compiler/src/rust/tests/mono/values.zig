@@ -3,6 +3,7 @@ const std = @import("std");
 const check = @import("../../check.zig");
 const Session = @import("../../session.zig").Session;
 const S = []const u8;
+const Rows = @import("../programs.zig").Rows;
 
 threadlocal var text: S = "";
 fn read(_: std.mem.Allocator, _: S) !S {
@@ -14,11 +15,27 @@ const prelude = @import("../programs.zig").items ++
     \\
 ;
 
+/// The codes, in the order of the reports.
+fn expectCodes(a: std.mem.Allocator, more: S, source: S, want: []const u16) !void {
+    const t = std.testing;
+    errdefer std.debug.print("{s}\n", .{source});
+    text = try std.mem.concat(a, u8, &.{ prelude, more, source });
+    var s: Session = try .init(a, &.{});
+    const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
+    var db = try s.queries(1);
+    const found = try check.program(a, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow);
+    errdefer for (found.faults) |f| std.debug.print("{t} {s}\n", .{ f.cause, f.reason });
+    var codes: std.ArrayList(u16) = .empty;
+    // `cut` repeats that a body was refused.
+    for (found.faults) |f| if (f.cause != .cut) try codes.appendSlice(a, if (f.codes.len == 0) &.{0} else f.codes);
+    try t.expectEqualSlices(u16, want, codes.items);
+}
+
 test "rust.mono every constant and static has a value, used or not" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
-    // The codes, in the order of the reports.
+    var rows: Rows = .{};
     for ([_]struct { []const u16, S }{
         .{ &.{}, "const A: u8 = 254 + 1; static B: u8 = A; const C: &u8 = &A; const D: (u8, bool) = (A, true); const E: fn() -> u8 = f; fn f() -> u8 { 1 }" },
         .{ &.{80}, "const A: u8 = 255 + 1;" },
@@ -55,18 +72,73 @@ test "rust.mono every constant and static has a value, used or not" {
         .{ &.{}, "const A: u8 = if false { 255 + 1 } else { 0 };" },
         .{ &.{80}, "const A: u8 = if true { 255 + 1 } else { 0 };" },
     }) |case| {
-        errdefer std.debug.print("{s}\n", .{case[1]});
-        const a = arena.allocator();
-        text = try std.mem.concat(a, u8, &.{ prelude, case[1] });
-        var s: Session = try .init(a, &.{});
-        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
-        var db = try s.queries(1);
-        const found = try check.program(a, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow);
-        errdefer for (found.faults) |f| std.debug.print("{t} {s}\n", .{ f.cause, f.reason });
-        var codes: std.ArrayList(u16) = .empty;
-        // `cut` repeats that a body was refused.
-        for (found.faults) |f| if (f.cause != .cut) try codes.appendSlice(a, if (f.codes.len == 0) &.{0} else f.codes);
-        try t.expectEqualSlices(u16, case[0], codes.items);
+        rows.check(expectCodes(arena.allocator(), "", case[1], case[0]));
         _ = arena.reset(.retain_capacity);
     }
+    try rows.end();
+}
+
+test "rust.mono the memory of a constant or static is a value of its type" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var rows: Rows = .{};
+    const more = "#[rustc_intrinsic] const unsafe fn transmute<A, B>(a: A) -> B; union U<T: Copy> { a: (), b: T } impl Copy for u8 {} impl Copy for usize {}" ++
+        "#[lang=\"unsize\"] trait Unsize<T: PointeeSized>: PointeeSized {} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T> {} impl<'a, T: PointeeSized + Unsize<U>, U: PointeeSized> CoerceUnsized<&'a U> for &'a T {} " ++
+        "#[lang=\"freeze\"] unsafe auto trait Freeze {} impl<T> !Freeze for Cell<T> {} #[lang=\"unsafe_cell\"] struct Cell<T>(T); #[lang=\"maybe_dangling\"] struct Md<T>(T); struct S<T>(T); unsafe impl<T> Sync for S<T> {} static mut M: u8 = 1; static I: u8 = 1; enum No {} " ++
+        "#[repr(u8)] enum E { A = 1, B(No) = 2, C(bool) = 5 } struct P(u8, bool); trait O { fn m(&self); } impl O for bool { fn m(&self) {} } const fn w(x: &'static bool) -> &'static dyn O { x } ";
+    for ([_]struct { u16, S, S }{
+        .{ 0, "bool", "1u8" },                                         .{ 80, "bool", "2u8" },
+        .{ 0, "char", "0x10ffffu32" },                                 .{ 80, "char", "0xd800u32" },
+        .{ 0, "[bool; 3]", "[0u8, 1, 0]" },                            .{ 80, "[bool; 3]", "[0u8, 1, 2]" },
+        .{ 0, "E", "[1u8, 9]" },                                       .{ 80, "E", "[2u8, 0]" },
+        .{ 0, "E", "[5u8, 1]" },                                       .{ 80, "E", "[5u8, 7]" },
+        .{ 80, "E", "[3u8, 0]" },                                      .{ 80, "&'static u8", "0usize" },
+        .{ 80, "&'static u8", "8usize" },                              .{ 80, "&'static u32", "&[1u8, 2, 3, 4]" },
+        .{ 0, "&'static ()", "8usize" },                               .{ 80, "&'static ()", "0usize" },
+        .{ 0, "*const u8", "0usize" },                                 .{ 0, "*const u32", "&1u8" },
+        .{ 80, "usize", "&1u8" },                                      .{ 80, "(usize, bool)", "(&1u8, true)" },
+        .{ 80, "fn()", "0usize" },                                     .{ 80, "fn()", "&1u8" },
+        .{ 0, "&'static bool", "&1u8" },                               .{ 80, "&'static bool", "&5u8" },
+        .{ 80, "&'static P", "&[5u8, 5]" },                            .{ 80, "&'static [u8; 2]", "&1u8" },
+        .{ 80, "&'static No", "f as fn()" },                           .{ 80, "S<&'static No>", "&1u8" },
+        .{ 0, "&'static [u8]", "(&[1u8, 2], 2usize)" },                .{ 80, "&'static [u8]", "(&[1u8, 2], 3usize)" },
+        .{ 80, "&'static [bool]", "(&[1u8, 2], 2usize)" },             .{ 80, "&'static [u8]", "(&1u8, 0usize - 1 + 1 + 0x8000_0000_0000_0000)" },
+        .{ 0, "*const [u8]", "(1usize, 0x8000_0000_0000_0000usize)" }, .{ 80, "&'static str", "(&[1u8, 2], 3usize)" },
+        .{ 80, "&'static dyn O", "(&1u8, 0usize)" },                   .{ 80, "*const dyn O", "(&1u8, &1u8)" },
+        .{ 0, "&'static dyn O", "w(&true)" },                          .{ 80, "&'static dyn O", "w(transmute(&3u8))" },
+        .{ 80, "&'static Cell<u8>", "&1u8" },                          .{ 0, "S<Cell<u8>>", "1u8" },
+        .{ 80, "&'static mut u8", "&1u8" },                            .{ 0, "&'static mut [u8; 0]", "&1u8" },
+        .{ 0, "Md<&'static u8>", "8usize" },                           .{ 80, "Md<&'static u8>", "0usize" },
+        .{ 80, "S<u8>", "U::<u8> { a: () }" },                         .{ 0, "S<U<u8>>", "U::<u8> { a: () }" },
+    }) |case| {
+        const a = arena.allocator();
+        const source = try std.fmt.allocPrint(a, "const A: {s} = unsafe {{ transmute({s}) }}; fn f() {{}}", .{ case[1], case[2] });
+        rows.check(expectCodes(a, more, source, if (case[0] == 0) &.{} else &.{case[0]}));
+        _ = arena.reset(.retain_capacity);
+    }
+    for ([_]struct { u16, S }{
+        // What a static holds is looked at once, by its own check, and one can point at itself.
+        .{ 0, "struct N(&'static N, bool); static A: N = N(&B, true); static B: N = N(&A, false);" },
+        .{ 0, "static A: S<&'static mut u8> = S(unsafe { &mut *(&raw mut M) }); static B: S<&'static u8> = S(unsafe { &*(&raw const M) });" },
+        .{ 80, "static A: S<&'static mut u8> = S(unsafe { transmute(&raw const I) });" },
+        .{ 0, "static mut A: &'static mut [u8] = &mut [1, 2];" },
+        .{ 80, "static mut A: &'static mut u8 = unsafe { transmute(&5u8) };" },
+        .{ 80, "static A: S<&'static Cell<u8>> = S(unsafe { transmute(&5u8) });" },
+        // An address of what can change is fine. Only a static reads it, and nobody writes to it before the program does.
+        .{ 0, "static A: S<*const u8> = S(&raw const M); const B: *const u8 = &raw const M; static C: u8 = unsafe { M };" },
+        .{ 80, "const A: u8 = unsafe { M };" },
+        .{ 80, "static A: () = unsafe { M = 2 };" },
+        .{ 80, "static C: S<Cell<u8>> = S(Cell(1)); const A: u8 = unsafe { *(&raw const C as *const u8) };" },
+        .{ 0, "static C: S<Cell<u8>> = S(Cell(1)); static A: u8 = unsafe { *(&raw const C as *const u8) };" },
+        .{ 80, "static C: S<Cell<u8>> = S(Cell(1)); static A: () = unsafe { *(&raw const C as *mut u8) = 2 };" },
+        // Told once, though both have it.
+        .{ 80, "const A: S<bool> = S(unsafe { transmute(3u8) }); const B: &S<bool> = &A;" },
+        .{ 0, "struct Q<T>(T); impl<T> Q<T> { const A: bool = unsafe { transmute(3u8) }; }" },
+        .{ 80, "struct Q; impl Q { const A: bool = unsafe { transmute(3u8) }; } const B: bool = Q::A;" },
+    }) |case| {
+        rows.check(expectCodes(arena.allocator(), more, case[1], if (case[0] == 0) &.{} else &.{case[0]}));
+        _ = arena.reset(.retain_capacity);
+    }
+    try rows.end();
 }
