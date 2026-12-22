@@ -200,13 +200,24 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         if (scope.outer) |outer| outer.start = c.changes.items.len;
     }
     var regions: u32 = 0;
+    // The place that a closure is written for decides how often it can be
+    // called. The body can only ask for less.
+    var kind: ty.ClosureKind = .fn_;
     const expected: []const ty.Arg = if (hint) |v| switch (c.ts.get(c.table.shallow(v))) {
         .fn_ptr => |p| blk: {
             regions = p.regions;
             break :blk c.ts.items(c.ts.get(p.sig).sig.tys);
         },
-        .infer => try expectations(c, e, c.table.shallow(v), &regions),
-        .dynamic => |obj| try objectSignature(c, obj),
+        .infer => try expectations(c, e, c.table.shallow(v), &regions, &kind),
+        .dynamic => |obj| blk: {
+            for (c.ts.items(obj.preds)) |arg| switch (c.ts.get(arg.term())) {
+                .exists_trait => |p| if (kindOf(c, p.trait)) |k| {
+                    kind = k;
+                },
+                else => {},
+            };
+            break :blk try objectSignature(c, obj);
+        },
         .alias => return error.UnnormalizedClosureExpectation,
         else => &.{},
     } else &.{};
@@ -231,7 +242,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     _ = try c.expr(x.body, c.output);
     args[x.params.len] = .of(.ty, c.output);
     const sig = try c.ts.make(.{ .sig = .{ .tys = try c.ts.list(args), .flags = .{}, .abi = .empty } });
-    var out: t.Closure = .{ .def = x.def, .kind = .fn_, .signature = .{ .regions = if (regions != 0) regions else elided, .sig = sig }, .captures = &.{} };
+    var out: t.Closure = .{ .def = x.def, .kind = kind, .signature = .{ .regions = if (regions != 0) regions else elided, .sig = sig }, .captures = &.{} };
     try capture(c, &scope, x, &out);
     const result = try @import("coroutine.zig").resultType(c, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
@@ -256,6 +267,12 @@ pub fn useBound(c: anytype, pred: T) !?Bound {
     return bound(c, try @import("../../types/fold.zig").eraseFree(c.ts, inst));
 }
 
+fn kindOf(c: anytype, tr: ids.Def) ?ty.ClosureKind {
+    if (comptime !@hasDecl(@TypeOf(c.q.*), "lang")) return null;
+    inline for (.{ .@"fn", .fn_mut, .fn_once }, .{ ty.ClosureKind.fn_, .fn_mut, .fn_once }) |item, kind| if (tr == c.q.lang(item)) return kind;
+    return null;
+}
+
 fn bound(c: anytype, pred: T) ?Bound {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "lang")) return null;
     var output: ?T = null;
@@ -263,7 +280,7 @@ fn bound(c: anytype, pred: T) ?Bound {
     const args = c.ts.items(switch (c.ts.get(pred)) {
         .is_trait => |g| blk: {
             if (g.regions != 0 or g.polarity != .positive) return null;
-            if (g.trait == c.q.lang(.@"fn")) kind = .fn_ else if (g.trait == c.q.lang(.fn_mut)) kind = .fn_mut else if (g.trait != c.q.lang(.fn_once)) return null;
+            kind = kindOf(c, g.trait) orelse return null;
             break :blk g.args;
         },
         .is_projection => |g| blk: {
@@ -351,21 +368,24 @@ fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic")) ![]const ty.
     return &.{};
 }
 
-fn expectations(c: anytype, e: E, self: T, regions: *u32) ![]const ty.Arg {
+fn expectations(c: anytype, e: E, self: T, regions: *u32, kind: *ty.ClosureKind) ![]const ty.Arg {
     var found: ?Bound = null;
+    var most: ?ty.ClosureKind = null;
     const calls = @import("calls.zig");
     try calls.solve(c, false);
     var it = c.waits.on(c.table.root(self) orelse return &.{});
     while (it.next()) |goal| {
         const b = try useBound(c, goal.pred) orelse continue;
-        if (self != b.self or c.ts.tag(b.input) != .tuple) continue;
+        if (self != b.self) continue;
+        if (most == null or @backingInt(b.kind) < @backingInt(most.?)) most = b.kind;
+        if (c.ts.tag(b.input) != .tuple or found != null and found.?.output != null) continue;
         found = b;
         regions.* = @max(regions.*, switch (c.ts.get(goal.pred)) {
             inline .is_trait, .is_projection => |p| p.regions,
             else => unreachable,
         });
-        if (b.output != null) break;
     }
+    if (most) |k| kind.* = k;
     const b = found orelse return &.{};
     // The body needs the type behind `I::Item`, not the projection.
     const wanted = c.pending.items.len;

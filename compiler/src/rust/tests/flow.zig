@@ -633,6 +633,9 @@ test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
         .{ "fn f(x:Own)->Own {let take=move || x; take()} struct Own(i32);", 0 },
         .{ "fn f()->O<&'static i32> {O::N::<&'static i32>} enum O<T>{N,Y(T)}", 0 },
         .{ "fn f(x:Own)->Own {let take=move || x; take(); take()} struct Own(i32);", 382 },
+        // The bound that a closure is written for fixes its kind, whatever its body does.
+        .{ "fn f(x:Own)->i32 {let g=only(move || get(&x)); g()+g()} fn only<F:FnOnce()->i32>(g:F)->F{g} fn get(o:&Own)->i32{o.0} struct Own(i32);", 382 },
+        .{ "fn f(x:Own)->i32 {let g=many(move || get(&x)); g()+g()} fn many<F:Fn()->i32>(g:F)->F{g} fn get(o:&Own)->i32{o.0} struct Own(i32);", 0 },
         .{ "fn f(t:(i32,i32))->i32 {let add=|x:i32| x+t.1; add(2)}", 0 },
         .{ "fn f(mut x:i32)->i32 {let mut inc=|| {x+=1;}; inc(); x}", 0 },
         .{ "fn f(mut x:i32)->i32 {let get=|| x; x=2; get()}", 506 },
