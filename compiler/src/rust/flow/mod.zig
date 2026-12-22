@@ -248,8 +248,9 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, whole: *const g.Body, q: anyty
     // What the graph drops depends on the values of opaque types, and nothing below is proved of them.
     var facts = proven;
     if (facts.cache) |c| facts.cache = c.proved orelse c;
-    const body = try @import("drops/mod.zig").elaborate(a, ts, q, b, facts);
+    var body = try @import("drops/mod.zig").elaborate(a, ts, q, b, facts);
     try validate(&body);
+    if (comptime @TypeOf(q) != @TypeOf(null)) if (proven.part != .instance) if (try @import("check/constant.zig").check(a, ts, q, proven, &body, .elaborated)) |f| return .{ .fault = f };
     if (facts.coroutine != null) return .{ .body = body };
     if (comptime @TypeOf(q) != @TypeOf(null)) {
         return .{ .body = try expand(a, ts, q, facts, &body) };
@@ -264,6 +265,7 @@ fn judged(ts: ty.Types, q: anytype, f: Fault) !Fault {
 fn checked(a: std.mem.Allocator, ts: ty.Types, b: *g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !?Fault {
     if (try @import("check/access.zig").check(a, ts, b)) |f| return f;
     if (comptime @TypeOf(q) != @TypeOf(null)) {
+        if (try @import("check/constant.zig").check(a, ts, q, facts, b, .built)) |f| return f;
         const prove = @import("check/loans.zig").prove;
         const cache = facts.cache orelse return error.MissingSolverCache;
         var proof = try prove(a, ts, q, cache, b, &facts);

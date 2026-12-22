@@ -281,6 +281,7 @@ comptime {
     _ = @import("rust/tests/effects.zig");
     _ = @import("rust/tests/flow.zig");
     _ = @import("rust/tests/flow/adjust.zig");
+    _ = @import("rust/tests/flow/constant.zig");
     _ = @import("rust/tests/flow/drops.zig");
     _ = @import("rust/tests/flow/facts.zig");
     _ = @import("rust/tests/flow/format.zig");

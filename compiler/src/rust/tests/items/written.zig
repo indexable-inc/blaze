@@ -33,6 +33,21 @@ test "rust.items a path to a trait is a trait object before edition 2021" {
     try t.expectEqual(null, try source.checkIn(.rust2018, "fn f(x:&dyn E){let y:&E=x;}" ++ defs));
 }
 
+test "rust.items a destructor that runs while compiling needs fields that end there" {
+    const defs = " #[lang=\"pointee_sized\"] trait PointeeSized{} #[lang=\"meta_sized\"] trait MetaSized:PointeeSized{} #[lang=\"sized\"] trait Sized:MetaSized{} #[lang=\"copy\"] trait Copy{} impl Copy for u8{}" ++
+        " #[lang=\"drop\"] const trait Drop{fn drop(&mut self);} #[lang=\"destruct\"] const trait Destruct:PointeeSized{} struct N; impl Drop for N{fn drop(&mut self){}} enum Option<T>{None,Some(T)}";
+    inline for (.{
+        .{ "struct A(N); const impl Drop for A{fn drop(&mut self){}}", "E0367" },
+        .{ "struct A(N); impl Drop for A{fn drop(&mut self){}}", null },
+        .{ "struct A(u8,Option<N>); const impl Drop for A{fn drop(&mut self){}}", "E0367" },
+        .{ "struct A(u8,&'static N); const impl Drop for A{fn drop(&mut self){}}", null },
+        .{ "struct A<T>(T); const impl<T> Drop for A<T>{fn drop(&mut self){}}", "E0367" },
+        .{ "struct A<T>(T); const impl<T:[const] Destruct> Drop for A<T>{fn drop(&mut self){}}", null },
+        .{ "struct A<T:Copy>(T); const impl<T:Copy> Drop for A<T>{fn drop(&mut self){}}", "E0367" },
+        .{ "struct A<T>([T;0]); const impl<T> Drop for A<T>{fn drop(&mut self){}}", "E0367" },
+    }) |case| try expectItems(.rust2024, case[0] ++ defs, case[1]);
+}
+
 test "rust.items a Copy impl needs every field to be Copy" {
     const defs = lang ++ "struct N; ";
     inline for (.{
