@@ -1642,6 +1642,15 @@ test "rust.body an associated type's value is read through another's bound" {
     try t.end();
 }
 
+test "rust.body a bound of an associated type that names its own trait again" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;}" ++
+        " trait Has{type T;} struct Prim<T>(T); trait Data{type Ph<'a>; type Arr;} trait Num:Data where Self:for<'a> Data<Ph<'a> =Self::Native,Arr=Prim<Self::Native>>{type Native:Nat;} trait Nat:Has<T=<Self::Div as Num>::Native>{type Div:Num;} struct CA<T:Data>(T::Arr);" ++
+        " fn apply<L:Data,R:Data,O:Data,K>(l:CA<L>,r:CA<R>,k:K)->CA<O> where K:for<'a> FnOnce(L::Arr,R::Ph<'a>)->O::Arr{loop{}}" };
+    t.row("fn f<T:Num>(l:CA<T>,r:CA<T>)->CA<T>{apply(l,r,|l,_r|l)}", null);
+    t.row("fn f<T:Num>(l:CA<T>,r:CA<T>)->CA<T>{apply(l,r,|_l,r|r)}", .projection_mismatch);
+    try t.end();
+}
+
 test "rust.body undecided goals share a proof, but none is its own" {
     // Each adapter's trait goal and each projection on it repeat its bounds: 3^10 goals without sharing.
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait Q{} impl Q for u8{} trait P{type I;type S;} struct L<A>(A); impl<A:Q> P for L<A>{type I=A;type S=A;} struct M<X>(X); impl<X:P<I=I,S=S>,I,S> P for M<X>{type I=I;type S=S;} struct V<T>(T); impl<T> V<T>{fn new()->V<T>{loop{}} fn m(&self)->u8{1} fn set(&self,t:T){}} fn w<X:P>(x:X)->M<X>{loop{}} fn l<A>(v:&V<A>)->L<A>{loop{}}" };
