@@ -1,0 +1,173 @@
+//! Frozen before selection. The solver cannot distinguish an empty bucket
+//! from an incomplete one, so a failed header prevents publication.
+const std = @import("std");
+const ids = @import("../ids.zig");
+const query = @import("query.zig");
+const Def = ids.Def;
+const SelfKey = query.SelfKey;
+const A = std.mem.Allocator;
+
+const Key = struct {
+    owner: u32,
+    tag: u32,
+    payload: u32,
+
+    fn keyed(tr: Def, k: SelfKey) Key {
+        const payload: u32 = switch (k) {
+            .any, .slice, .array => 0,
+            inline .prim, .ref, .ptr => |v| @backingInt(v),
+            .def => |v| v.raw(),
+            .dynamic => |v| (v orelse Def.none).raw(),
+            .tuple, .fn_ptr => |v| v,
+        };
+        return .{ .owner = tr.raw(), .tag = @backingInt(std.meta.activeTag(k)), .payload = payload };
+    }
+
+    fn all(tr: Def) Key {
+        return .{ .owner = tr.raw(), .tag = 256, .payload = 0 };
+    }
+
+    fn member(sym: ids.Symbol) Key {
+        return .{ .owner = Def.none.raw(), .tag = 257, .payload = @backingInt(sym) };
+    }
+};
+
+const Range = struct { start: u32, len: u32 };
+
+pub const ImplIterator = struct {
+    exact: []const Def,
+    blanket: []const Def = &.{},
+
+    pub fn next(it: *ImplIterator) ?Def {
+        if (it.exact.len == 0) {
+            it.exact = it.blanket;
+            it.blanket = &.{};
+        }
+        if (it.exact.len == 0) return null;
+        const result = it.exact[0];
+        it.exact = it.exact[1..];
+        return result;
+    }
+};
+
+pub const Index = struct {
+    ranges: std.AutoHashMapUnmanaged(Key, Range) = .empty,
+    defs: []const Def = &.{},
+
+    pub fn build(self: *Index, q: anytype, defs: []const Def) query.Error!void {
+        var scratch = std.heap.ArenaAllocator.init(q.types.allocator());
+        defer scratch.deinit();
+        var b: Builder = .{ .a = q.a, .scratch = scratch.allocator() };
+        for (defs) |d| switch (q.kind(d)) {
+            .impl => {
+                const im = try q.impl(d);
+                const k = SelfKey.of(q.types, im.self);
+                const tr = if (im.trait) |t| t.def else Def.none;
+                // Eligibility is checked by coherence. In particular, primitive
+                // impls may be declared outside the crate defining the lang items.
+                if (tr == Def.none and k == .any) return q.fail(d, "unresolved inherent impl self type");
+                try b.add(.keyed(tr, k), d);
+                try b.add(.all(tr), d);
+            },
+            .trait => {
+                const tr = try q.trait(d);
+                for (tr.items) |item| try b.add(.member(q.name(item)), d);
+            },
+            .module, .struct_, .union_, .enum_, .variant, .constructor, .trait_alias, .type_alias, .foreign_type, .fn_, .const_, .static, .assoc_type, .assoc_fn, .assoc_const, .field, .param_type, .param_const, .param_lifetime, .closure, .anon_const, .opaque_type, .param_impl, .use, .extern_crate, .foreign_mod, .global_asm, .macro => {},
+        };
+        self.* = try b.finish();
+    }
+
+    fn get(self: *const Index, k: Key) []const Def {
+        const range = self.ranges.get(k) orelse return &.{};
+        return self.defs[range.start..][0..range.len];
+    }
+
+    pub fn implsOf(self: *const Index, tr: Def, k: SelfKey) ImplIterator {
+        if (k == .any) return .{ .exact = self.get(.all(tr)) };
+        return .{ .exact = self.get(.keyed(tr, k)), .blanket = self.get(.keyed(tr, .any)) };
+    }
+
+    pub fn inherentImpls(self: *const Index, k: SelfKey) []const Def {
+        return self.get(if (k == .any) .all(Def.none) else .keyed(Def.none, k));
+    }
+
+    pub fn traitsWithMember(self: *const Index, sym: ids.Symbol) []const Def {
+        return self.get(.member(sym));
+    }
+};
+
+const Builder = struct {
+    a: A,
+    scratch: A,
+    index: Index = .{},
+    links: std.ArrayList(Link) = .empty,
+
+    const Link = struct { prev: u32, def: Def };
+
+    fn add(b: *Builder, key: Key, d: Def) A.Error!void {
+        const entry = try b.index.ranges.getOrPut(b.a, key);
+        const r = entry.value_ptr;
+        if (!entry.found_existing) r.* = .{ .start = 0, .len = 0 };
+        // A trait can declare the same spelling in two namespaces.
+        if (r.len != 0 and b.links.items[r.start].def == d) return;
+        if (b.links.items.len >= std.math.maxInt(u32)) return error.OutOfMemory;
+        try b.links.append(b.scratch, .{ .prev = r.start, .def = d });
+        r.start = @intCast(b.links.items.len - 1);
+        r.len += 1;
+    }
+
+    fn finish(b: *Builder) A.Error!Index {
+        const out = try b.a.alloc(Def, b.links.items.len);
+        var offset: u32 = 0;
+        var it = b.index.ranges.valueIterator();
+        while (it.next()) |r| {
+            var link = r.start;
+            r.start = offset;
+            offset += r.len;
+            var end = offset;
+            while (end != r.start) {
+                end -= 1;
+                const current = b.links.items[link];
+                out[end] = current.def;
+                link = current.prev;
+            }
+        }
+        b.index.defs = out;
+        return b.index;
+    }
+};
+
+test "rust.items cross-crate candidate buckets isolate constructors and include blanket impls once" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var b: Builder = .{ .a = arena.allocator(), .scratch = arena.allocator() };
+    const tr = Def.fromRaw(7);
+    const first = try Def.init(@fromBackingInt(1), 7);
+    const second = try Def.init(@fromBackingInt(2), 7);
+    const k: SelfKey = .{ .dynamic = first };
+    const sym: ids.Symbol = @fromBackingInt(8);
+    try b.add(.member(sym), tr);
+    try b.add(.member(sym), tr);
+    try b.add(.member(sym), first);
+    try b.add(.keyed(tr, k), first);
+    try b.add(.all(tr), first);
+    try b.add(.keyed(tr, .any), second);
+    try b.add(.all(tr), second);
+    try b.add(.keyed(Def.none, k), second);
+    const index = try b.finish();
+    try t.expectEqualSlices(Def, &.{ tr, first }, index.traitsWithMember(sym));
+    try t.expectEqualSlices(Def, &.{second}, index.inherentImpls(k));
+    for ([_]SelfKey{ k, .any }) |key| {
+        var it = index.implsOf(tr, key);
+        try t.expectEqual(first, it.next().?);
+        try t.expectEqual(second, it.next().?);
+        try t.expect(it.next() == null);
+    }
+    for ([_]SelfKey{ .{ .dynamic = null }, .{ .dynamic = second }, .{ .def = first } }) |key| {
+        var it = index.implsOf(tr, key);
+        try t.expectEqual(second, it.next().?);
+        try t.expect(it.next() == null);
+    }
+}
