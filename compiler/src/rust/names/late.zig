@@ -632,7 +632,25 @@ pub const Walk = struct {
             },
             .arg_const => |p| try w.constant(p.value, .argument),
             inline .ty_typeof, .pat_lit, .stmt_expr, .expr_unary, .expr_borrow, .expr_field, .expr_try, .expr_await, .expr_return, .expr_yield, .expr_become, .expr_yeet, .expr_struct_field, .expr_paren, .expr_attrs => |p| try w.visit(p.value),
-            inline .expr_binary, .expr_assign, .expr_assign_op => |p| {
+            .expr_binary => {
+                // The left side of a long chain is as deep as the chain is long.
+                const mark = w.c.scratch.mark();
+                defer w.c.scratch.rewind(mark);
+                const a = w.c.scratch.allocator();
+                var right: std.ArrayList(Index) = .empty;
+                var left = n;
+                while (true) switch (t.get(left)) {
+                    .expr_binary => |p| {
+                        try right.append(a, p.rhs);
+                        left = p.lhs;
+                    },
+                    .expr_paren => |p| left = p.value,
+                    else => break,
+                };
+                try w.visit(left);
+                while (right.pop()) |x| try w.visit(x);
+            },
+            inline .expr_assign, .expr_assign_op => |p| {
                 try w.visit(p.lhs);
                 try w.visit(p.rhs);
             },
@@ -727,6 +745,12 @@ test "rust.names macros written in a loop use its label, given blocks end statem
             return source;
         }
     };
+    const sum = comptime blk: {
+        var text: [700][4]u8 = undefined;
+        @memset(&text, " + 1".*);
+        const done = text;
+        break :blk @as(*const [2800]u8, @ptrCast(&done));
+    };
     const deep = "mod a { pub mod a { pub mod a { pub fn q() {} } pub fn r() {} } pub fn s() {} } ";
     for ([_]struct { Str, usize }{
         // Names a `macro` writes into its caller's block: its own to see, and not shared by two calls.
@@ -753,6 +777,14 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         .{ "macro_rules! s { (@p $crate::A) => { $crate::A }; ($($t:tt)*) => { s!(@p $crate::A) }; } struct A; fn f() { s![]; }", 0 },
         .{ "macro_rules! s { (crate) => { 1 }; ($c:tt) => { nope }; } macro_rules! v { () => { s!($crate) }; } fn f() { v!(); }", 1 },
         .{ "macro_rules! s { (crate) => { 1 }; ($c:tt) => { nope }; } macro_rules! v { () => { s!(crate) }; } fn f() { v!(); }", 0 },
+        .{ "macro_rules! s { ($crate::$x:ident) => { 1 }; ($($t:tt)*) => { nope }; } macro_rules! v { () => { s!($crate::A) }; } fn f() { v!(); }", 0 },
+        .{ "macro_rules! s { ($crate::$x:ident) => { 1 }; ($($t:tt)*) => { nope }; } fn f() { s!(crate::A); }", 1 },
+        // A path from a call keeps the caller's names, in its arguments too.
+        .{ "mod p { pub struct P<T, U>(T, U); impl<T, U> P<T, U> { pub fn parse(_: u8) -> u8 { 1 } } pub fn go<F>(_: F, x: u8) -> u8 { x } } macro_rules! T { [,] => { $crate::p::P<u8, u8> } } macro_rules! pm { ($t:ident as $y:ty) => { 1 }; ($t:ident with $q:path) => { match $crate::p::go($q, $t) { x => x } }; } use p::P; struct M; fn f(attr: u8) { let a = pm!(attr with P<M, T![,]>::parse); a; }", 0 },
+        .{ "struct P<T>(T); impl<T> P<T> { const N: usize = 1; } macro_rules! n { ($q:path, $r:path) => { [0; $q] == [0; $r] } } fn f() { n!(P<<u8 as I>::T>::N, P<[u8; (1 < 2) as usize]>::N); } trait I { type T; }", 0 },
+        .{ "#[macro_use(x)] macro_rules! a { () => {} } a!();", 0 },
+        .{ "#[macro_use(x)] mod a {}", 1 },
+        .{ "const N: usize = 0" ++ sum ++ " + nope;", 1 },
         // `?` around a name that repeats more than once writes each.
         .{ "macro_rules! q { ($($x:ident)*) => { fn f() { $($x();)? } }; } fn a() {} q!(a a);", 0 },
         // A captured statement needs no `;`, and is no item.
