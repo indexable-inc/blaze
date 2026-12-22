@@ -193,6 +193,9 @@ test "rust.body expanded functions use item signatures" {
             \\fn both()->(u8,bool){ Cell::<u8>::pack::<bool>(2,true) }
             \\trait Build<T>{fn make(t:T)->Self;}
             \\impl Build<u32> for Pair {fn make(t:u32)->Self{Pair{x:t,y:t}}}
+            \\impl<'a> Wrapper<'a> { pub fn helper(&self)->u32{*self.0} }
+            \\struct Wrapper<'a>(&'a u32);
+            \\fn generated(w:&Wrapper)->u32{Wrapper::helper(w)}
             \\fn qualified()->Pair{ <Pair as Build<u32>>::make(7) }
             ;
         }
@@ -217,10 +220,26 @@ test "rust.body expanded functions use item signatures" {
             std.debug.print("body {s}\n", .{q.text(q.name(d))});
             for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
         }
-        const b = try lower(a, &names, d, symbols);
+        var b = try lower(a, &names, d, symbols);
+        if (std.mem.eql(u8, q.text(q.name(d)), "generated")) {
+            // Derive expansion supplies an already-resolved path to the helper.
+            const h = @import("hir.zig");
+            const nodes = try a.dupe(h.Node, b.exprs);
+            const path = try a.create(h.Path);
+            const helper = for (db.definitions) |id| {
+                if (q.kind(id) == .assoc_fn and std.mem.eql(u8, q.text(q.name(id)), "helper")) break id;
+            } else return error.MissingHelper;
+            path.* = .{ .base = .{ .res = .{ .def = helper } }, .rest = &.{}, .args = &.{} };
+            for (nodes) |*node| {
+                if (node.* != .path) continue;
+                node.path = path;
+                break;
+            } else return error.MissingHelperCall;
+            b.exprs = nodes;
+        }
         const result = try check(a, ts, &q, &b, .rust2024);
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(12, checked);
+    try std.testing.expectEqual(13, checked);
 }

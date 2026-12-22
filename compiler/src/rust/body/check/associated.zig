@@ -248,7 +248,12 @@ fn direct(c: anytype, e: Expr, def: Def, subject: ?T) !T {
                     // A lang item already identifies the exact inherent member.
                     if (c.q.langOf(def) != null) break :impl;
                     if (comptime !@hasDecl(@TypeOf(c.q.*), "identity")) return error.ImplIdentity;
-                    if (c.q.parent(c.b.owner) != parent) return error.UnqualifiedImplMember;
+                    if (c.q.parent(c.b.owner) != parent) {
+                        // A derive can supply a resolved inherent helper directly.
+                        // Its impl parameters are inferred from this call, not Self.
+                        if ((try c.q.impl(parent)).trait != null) return error.UnqualifiedTraitImplMember;
+                        break :impl;
+                    }
                     const fixed = c.ts.items(try fold.erase(c.ts, try c.q.identity(parent)));
                     if (fixed.len > c.ts.items(args).len) return error.ImplArgumentCount;
                     for (fixed, c.ts.items(args)[0..fixed.len]) |a, b| if (!try eq(&c.table, a.term(), b.term())) return error.ImplArguments;
