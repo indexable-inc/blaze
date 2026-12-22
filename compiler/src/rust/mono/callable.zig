@@ -247,7 +247,7 @@ fn clone(queue: anytype, key: T) !bool {
     if (args.len != 1) return false;
     const t = args[0].term();
     const fields: []const T = switch (ts.get(t)) {
-        .fn_def, .fn_ptr => &.{},
+        .fn_def, .fn_ptr, .arbitrary_int, .pattern => &.{},
         .closure => try queue.layout.captures(t),
         .tuple => |x| blk: {
             const out = try queue.scratch.alloc(T, ts.items(x.elems).len);

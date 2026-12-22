@@ -818,6 +818,7 @@ pub fn Constraints(comptime Q: type) type {
             const list = switch (s.ts.get(t)) {
                 .tuple => |v| v.elems,
                 .array => |v| try s.ts.list(&.{.of(.ty, v.elem)}),
+                .pattern => |v| try s.ts.list(&.{.of(.ty, v.ty)}),
                 .closure => |v| blk: {
                     const captures = try s.land(try fold.subst(s.ts, (try s.q.callable(v.def)).captures, v.args), .fresh);
                     try s.tie(captures, try s.hidden(s.ts.get(t)) orelse unknown);

@@ -67,6 +67,8 @@ const sound = [_][]const u8{
     "fn f<'a,T>(x:Pu<T>)->Bu<'a,T>{Bu{b:mk7(x)}} struct Bu<'a,T>{b:&'a T} struct Pu<T>(*const T); fn mk7<'a,T>(x:Pu<T>)->&'a T{loop{}}",
 };
 const broken = [_][]const u8{
+    // The body erases both sides, so only flow can tell them apart.
+    "fn f(){let y:&dyn Fn(&u8)=&st;} fn st(x:&'static u8){}",
     "fn f(x:&u8){need(x)}",
     "fn f(x:&u8){let y=W(x); from(y)}",
     "fn f(x:&u8){stat(x)}",
