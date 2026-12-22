@@ -44,7 +44,7 @@ const Reexport = struct { snapshot: Snapshot, scope: Def, name: Symbol, use: u32
 const Shadow = struct { name: Symbol, previous: ?Def };
 
 pub fn run(c: *Crate, p: Place, items: tree.List) !void {
-    var w: Walk = .{ .c = c };
+    var w: Walk = .{ .c = c, .harness = c.options.harness };
     const root = c.table.root;
     try w.list(.{ .parent = root, .scope = root, .dir = Dir.root(c.options.file) }, p.buffer, items);
     try settle(&w);
@@ -65,7 +65,12 @@ fn settle(w: *Walk) anyerror!void {
             w.replaced = .empty;
             for (items) |x| try replaced.run(c, w, x);
         }
-        if (w.calls.items.len == 0) break;
+        if (w.calls.items.len == 0) {
+            if (!w.harness) break;
+            w.harness = false;
+            try @import("builtin/harness.zig").main(c, w);
+            continue;
+        }
         try w.batch();
     }
     for (w.guarded.items) |slot| if (slot) |g| try g.gate.reject(c, g.place);
@@ -209,6 +214,8 @@ const Walk = struct {
     boundary: Def = .none,
     around: ?*@import("late.zig").Walk = null,
     c: *Crate,
+    /// The `main` of its tests is still to come.
+    harness: bool = false,
     prelude: ?Place = null,
     guarded: List(?Guarded) = .empty,
     pending: List(?Pending) = .empty,
@@ -231,8 +238,12 @@ const Walk = struct {
     }
     fn noteImports(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) !void {
         const t = w.c.ast(b);
-        for (t.list(l)) |n| if (t.tag(n) == .item_use)
-            try @import("builtin/attributes.zig").noteImports(w.c, ctx.scope, .{ .buffer = b, .node = t.as(.item_use, n).tree });
+        const attributes = @import("builtin/attributes.zig");
+        for (t.list(l)) |n| switch (t.tag(n)) {
+            .item_use => try attributes.noteImports(w.c, ctx.scope, .{ .buffer = b, .node = t.as(.item_use, n).tree }),
+            .item_extern_crate => if (ctx.scope == w.c.table.root) try attributes.noteCrate(w.c, w.c.symbol(.{ .buffer = b, .node = n }, t.as(.item_extern_crate, n).name)),
+            else => {},
+        };
     }
     fn statements(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) anyerror!void {
         try w.noteImports(ctx, b, l);

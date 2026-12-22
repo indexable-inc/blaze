@@ -62,7 +62,6 @@ pub const Root = struct { name: S, scalar: tys.Prim, arity: ?usize = null };
 
 pub const Product = struct {
     roots: []const Root = &.{},
-    test_mode: bool = false,
     /// Makes every instance that the library shares once more, and refuses the program at a difference.
     compare: bool = false,
     /// The C convention of the machine that runs the program. Null refuses every C function by name.
@@ -97,6 +96,8 @@ pub const Job = struct {
     external_signature: T = .err,
     key: T,
     depth: u32,
+    /// The job that was prepared when this one was first asked for. Its own number for what the program starts with.
+    parent: u32 = undefined,
     /// Gone when the job is done: scratch has it.
     body: *const Body = undefined,
     foreign: ?ssa.convention.Target = null,
@@ -217,6 +218,7 @@ pub const Queue = struct {
     /// `extern "rust-call"`. Its last parameter is one tuple here, so it is Rust's own convention.
     tupled: ids.Symbol,
     jobs: std.ArrayList(Job) = .empty,
+    preparing: ?u32 = null,
     /// Functions of other images that code calls or points to. They have no job.
     foreign: std.ArrayList(Def) = .empty,
     ids: calls.Instances = .empty,
@@ -640,12 +642,38 @@ pub const Queue = struct {
         return result;
     }
 
+    /// The one way into the queue. Jobs are prepared one after another, so whoever asks first is the same in each run.
+    pub fn append(self: *Queue, job: Job) !void {
+        const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
+        var added = job;
+        added.parent = self.preparing orelse id;
+        // Fewer jobs than the limit allows cannot name one function too often.
+        const limit = recursion.of(self.q);
+        if (job.depth > limit and try self.again(job.key, added.parent) > limit) return error.InstanceDepth;
+        try self.jobs.append(self.a, added);
+        self.out.chain = @max(self.out.chain, job.depth);
+    }
+
+    /// How many instances of the function of `key` lie between job `from` and the start of the program. As in rustc, four
+    /// drops count as one, because a value has a drop for each type inside it.
+    fn again(self: *Queue, key: T, from: u32) !usize {
+        const def = self.ts.get(key).fn_def.def;
+        var count: usize = 0;
+        var at = from;
+        while (at < self.jobs.items.len) {
+            const job = self.jobs.items[at];
+            if (self.ts.get(job.key).fn_def.def == def) count += 1;
+            if (job.parent == at) break;
+            at = job.parent;
+        }
+        return if (self.q.lang(.drop_glue) == def) count / 4 else count;
+    }
+
     pub fn demand(self: *Queue, key: T, depth: u32) anyerror!void {
         if (self.asks) |asks| try asks.add(.{ .function = key });
         const asks = self.mute();
         defer self.asks = asks;
         if (self.ids.contains(key)) return;
-        if (depth > 1024) return error.InstanceDepth;
         const target = try self.dispatch.resolve(self, key);
         // `resolve` registers an interface's methods when it first meets one of them.
         if (self.dispatch.vtables.methods.contains(key)) return;
@@ -657,8 +685,7 @@ pub const Queue = struct {
         if (self.made.get(key)) |cl| {
             const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
             try self.ids.put(self.a, key, .{ .id = id, .signature = cl.signature });
-            try self.jobs.append(self.a, .{ .key = key, .depth = depth });
-            self.out.chain = @max(self.out.chain, depth);
+            try self.append(.{ .key = key, .depth = depth });
             return;
         }
         const f = self.ts.get(key).fn_def;
@@ -712,9 +739,8 @@ pub const Queue = struct {
         }
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
         try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .location = try self.dispatch.tracks(self, f.def) });
-        try self.jobs.append(self.a, .{ .external = symbol, .external_signature = c_sig, .key = key, .depth = depth, .foreign = foreign_abi, .forward = forward });
+        try self.append(.{ .external = symbol, .external_signature = c_sig, .key = key, .depth = depth, .foreign = foreign_abi, .forward = forward });
         if (forward) |to| if (to) |provider| try self.demand(provider, depth + 1);
-        self.out.chain = @max(self.out.chain, depth);
     }
 
     /// What a function or a pointer that names `abi` follows here, null where `abi` is Rust's own or has no code.
@@ -744,7 +770,7 @@ pub const Queue = struct {
         const instance = self.ids.getPtr(key) orelse return;
         if (!instance.location or instance.address != null) return;
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
-        try self.jobs.append(self.a, .{ .key = key, .depth = depth, .shim = instance.id });
+        try self.append(.{ .key = key, .depth = depth, .shim = instance.id });
         instance.address = id;
     }
 
@@ -1024,6 +1050,8 @@ pub const Queue = struct {
     }
 
     pub fn prepare(self: *Queue, i: usize) !void {
+        self.preparing = @intCast(i);
+        defer self.preparing = null;
         const job = self.jobs.items[i];
         if (job.external == null and job.machine == null and job.bounds == null and job.shim == null and job.forward == null) {
             const f = self.ts.get(job.key).fn_def;
@@ -1075,7 +1103,7 @@ pub const Queue = struct {
         if (known.result == .private) return false;
         // Records are made at the default limit. Below what a goal needed, or where one hit it, the answer can be another.
         const limit = recursion.of(self.q);
-        if (limit != recursion.default and known.deepest >= @min(limit, recursion.default)) return false;
+        if (limit != recursion.default and known.deepest >= recursion.goals(@min(limit, recursion.default))) return false;
         const numbers = try self.a.alloc(Linked.Number, known.needs.len);
         for (known.needs, numbers) |need, *to| to.* = try self.provide(need, job.depth) orelse return false;
         const linked = try self.a.create(Linked);
@@ -1110,11 +1138,9 @@ pub const Queue = struct {
         switch (need) {
             .function => |f| {
                 if (self.ids.get(f.key)) |known| return .{ .number = known.id };
-                if (depth >= 1024) return error.InstanceDepth;
                 const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
                 try self.ids.put(self.a, f.key, .{ .id = id, .signature = f.signature, .location = f.location });
-                try self.jobs.append(self.a, .{ .key = f.key, .depth = depth + 1 });
-                self.out.chain = @max(self.out.chain, depth + 1);
+                try self.append(.{ .key = f.key, .depth = depth + 1 });
                 return .{ .number = id };
             },
             .demanded => |x| {
@@ -1576,7 +1602,6 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         return queue.measure(m.backing, m.coverage, workers, root);
     };
     if (out.roots.len != 0) {
-        if (out.test_mode) return error.ConflictingRoots;
         for (out.roots, 0..) |request, i| {
             const path = [_]ids.Symbol{try root.intern(request.name)};
             const found = root.table.resolve(root.table.root, .values, &path, .scope) orelse return error.MissingRoot;
@@ -1596,22 +1621,22 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         if (queue.sections.begins()) return error.GapLinkSection;
         return;
     }
-    if (out.test_mode) return @import("test_program.zig").build(&queue, root, workers);
     var wrap = false;
     {
         // The entry point can be private. Export lookup hides it.
-        const path = [_]ids.Symbol{try root.intern("main")};
-        const found = root.table.resolve(root.table.root, .values, &path, .scope) orelse return error.MissingMain;
-        if (found.unresolved != 0) return error.InvalidMain;
-        const res = found.res;
-        if (res != .def or q.kind(res.def) != .fn_) return error.InvalidMain;
-        const d = res.def;
+        const d = if (root.harness != Def.none) root.harness else named: {
+            const path = [_]ids.Symbol{try root.intern("main")};
+            const found = root.table.resolve(root.table.root, .values, &path, .scope) orelse return error.MissingMain;
+            if (found.unresolved != 0) return error.InvalidMain;
+            if (found.res != .def or q.kind(found.res.def) != .fn_) return error.InvalidMain;
+            break :named found.res.def;
+        };
         if ((try q.generics(d)).count() != 0) return error.GenericMain;
         const sig = queue.ts.get((try q.signature(d)).sig).sig;
 
         const params = queue.ts.items(sig.tys);
         if (sig.flags.variadic) return error.GapMainAbi;
-        if (has(&q, root.table.root, .no_main)) {
+        if (root.harness == Def.none and has(&q, root.table.root, .no_main)) {
             // The C runtime passes the arguments in any case.
             const plain = switch (params.len) {
                 1 => true,

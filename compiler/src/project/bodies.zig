@@ -34,8 +34,6 @@ pub const Bodies = struct {
     /// Puts the files of the crates of `db` in their place. `keys` are those of the crates from `first` on, by
     /// their number, and `base` names the library. `a` lives as long as the database.
     pub fn open(a: A, io: Io, home: []const u8, db: *session.Database, first: usize, base: Key, own: []const ?Key, team: Team) !Bodies {
-        // There a graph of a crate below the program is not proved, and nothing in the key says so.
-        if (db.common != null) return error.StoreOnSharedLayer;
         const parent = try Io.Dir.openDirAbsolute(io, home, .{});
         defer parent.close(io);
         const n = db.crates.len;
@@ -96,13 +94,20 @@ pub const Bodies = struct {
         errdefer m.destroy(b.io);
         // `prune` takes what was not used for longest. A store that cannot be written is still read.
         const now = Io.Clock.real.now(b.io).nanoseconds;
-        if (now - (try file.stat(b.io)).mtime.nanoseconds > std.time.ns_per_day) b.dir.setTimestampsNow(b.io, &name(key), .{}) catch |err| switch (err) {
-            error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => {},
+        if (now - (try file.stat(b.io)).mtime.nanoseconds > std.time.ns_per_day) setTime(b.io, b.dir, &name(key), .now) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem, error.FileBusy, error.FileNotFound => {},
             else => return err,
         };
         const record = try portable.Record.open(a, @alignCast(m.memory), key, b.db.types, b.db.symbols, numbers);
         b.maps[i] = m;
         return record;
+    }
+
+    /// Through an open file: Zig 0.17.1 panics on Windows when a time is set by path.
+    fn setTime(io: Io, dir: Io.Dir, path: []const u8, time: Io.File.SetTimestamp) !void {
+        const file = try dir.openFile(io, path, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.setTimestamps(io, .{ .modify_timestamp = time });
     }
 
     /// The key of the file of crate `i`: everything that decides its bytes.
@@ -128,7 +133,7 @@ pub const Bodies = struct {
         while (try it.next(b.io)) |x| {
             // Another program can remove it first.
             const stat = dir.statFile(b.io, x.name, .{}) catch |err| if (err == error.FileNotFound) continue else return err;
-            if (library_names.temporary(x.name)) {
+            if (@import("image_room.zig").temporary(x.name)) {
                 // A younger one can belong to a program that still writes it.
                 if (now - stat.mtime.nanoseconds > std.time.ns_per_hour) try remove(b.io, dir, x.name);
                 continue;
@@ -535,7 +540,7 @@ test "rust.portable the store drops what was not used for longest and what kille
     @memset(zeros, 0);
     for (files) |f| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = f.name, .data = zeros[0..f.size] });
-        try tmp.dir.setTimestamps(t.io, f.name, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = now - f.age * second } } });
+        try Bodies.setTime(t.io, tmp.dir, f.name, .{ .new = .{ .nanoseconds = now - f.age * second } });
     }
     var b: Bodies = undefined;
     b.io = t.io;

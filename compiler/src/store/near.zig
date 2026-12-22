@@ -3,6 +3,9 @@ const std = @import("std");
 const A = std.mem.Allocator;
 
 /// There are many short lists, so this has 24 bytes and not two slices.
+/// Do not pack the numbers to as many bits as each group needs. That took the image of the library's names from 164 to
+/// 140 MB and its first build no more memory, but each read is a shift across two words: a warm hello world, which reads
+/// millions, went from 0.80 to 0.86 G instructions, and to 0.82 at best with the texts of tokens left as they were.
 pub const Near = struct {
     /// The numbers themselves where `far` is `wide`. Else the lowest of each group, and then `far` pairs of a place
     /// and the number there, in the order of the places.

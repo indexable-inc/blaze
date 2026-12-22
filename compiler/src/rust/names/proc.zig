@@ -145,7 +145,7 @@ fn helperSite(c: *Crate, call: *Call) !void {
 /// Only the names of macro calls keep the mark: every other name means what it means at the call.
 fn outerSite(c: *Crate, call: Call, tokens: Tokens) !Tokens {
     const outer = call.outer orelse return tokens;
-    const new = try c.a.alloc(Tokens.Origin, tokens.origin.len() orelse return tokens);
+    const new = try c.work.alloc(Tokens.Origin, tokens.origin.len() orelse return tokens);
     for (new, 0..) |*x, i| {
         x.* = tokens.origin.at(i);
         if (x.context != call.site.context) continue;
@@ -561,6 +561,8 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         .{ "mod n { pub use ::m::derive; } mod k { use super::n::derive; #[derive(B!)] #[m::wrap] pub struct A; }", 2, &.{ "B ! => # [ m :: wrap ] pub struct A ;", "=> pub struct A ;" }, &.{} },
         .{ "mod n { pub use ::m::derive; } use n::*; mod k { use super::*; #[derive(B!)] struct A; }", 1, &.{"B ! => struct A ;"}, &.{} },
         .{ "use m::*; #[derive(B!)] struct A; mod k { #[derive(::m::Show)] struct A; }", 2, &.{ "B ! => struct A ;", "struct A ;" }, &.{} },
+        .{ "mod k { #[derive(B!)] struct A; } #[macro_use] extern crate m;", 1, &.{"B ! => struct A ;"}, &.{} },
+        .{ "mod k { #[derive(::m::Show)] struct A; } extern crate m;", 1, &.{"struct A ;"}, &.{} },
         // A helper of a derive before it comes before a macro in scope, but not behind it.
         .{ "use m::wrap as show; #[derive(m::Show)] #[show(x)] struct A;", 1, &.{"# [ show ( x ) ] struct A ;"}, &.{} },
         .{ "use m::wrap as show; #[show(x)] #[derive(m::Show)] #[show(y)] struct A;", 2, &.{ "x => # [ derive ( m :: Show ) ] # [ show ( y ) ] struct A ;", "# [ show ( y ) ] struct A ;" }, &.{} },

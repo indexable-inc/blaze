@@ -94,6 +94,19 @@ pub const Facts = struct {
     missing_copy: bool = false,
     missing_drop: bool = false,
 
+    /// From here on these are passed by value, and the copies share the tables: a write through one frees or
+    /// breaks what the others read. A safe build stops at it. Who has more to learn starts from `apart`.
+    fn settle(f: *Facts) void {
+        inline for (@typeInfo(Facts).@"struct".field_names) |name| {
+            const F = @TypeOf(@field(f, name));
+            if (@typeInfo(F) == .@"struct" and @hasDecl(F, "lockPointers")) @field(f, name).lockPointers();
+        }
+    }
+    /// Tables of its own, for the same solver answers.
+    pub fn apart(f: *const Facts) Facts {
+        return .{ .cache = f.cache, .missing_index = f.missing_index, .missing_copy = f.missing_copy, .missing_drop = f.missing_drop };
+    }
+
     /// Parts that are initialized, moved and dropped one by one.
     pub fn parts(f: *const Facts, ts: ty.Types, t: ty.Ty) ?ty.List {
         return if (ts.tag(t) == .tuple) ts.get(t).tuple.elems else f.drop_fields.get(t);
@@ -274,7 +287,11 @@ pub const Facts = struct {
         if (depth >= 64) return null;
         const ts = solver.ts;
         const mode: Behavior = switch (ts.get(v)) {
-            .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
+            .prim => |p| if (p == .str) blk: {
+                try f.unsized.put(solver.table.a, v, {});
+                break :blk .move;
+            } else .copy,
+            .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
             // The bound can come through a supertrait.
             .param => blk: {
                 if (solver.q.lang(.sized)) |sized| if ((try solver.require(sized, v)).status != .yes) try f.unsized.put(solver.table.a, v, {});
@@ -285,6 +302,11 @@ pub const Facts = struct {
             .dynamic => blk: {
                 try f.unsized.put(solver.table.a, v, {});
                 break :blk .drop;
+            },
+            .slice => |slice| blk: {
+                const elem = try f.classify(solver, slice.elem, depth + 1) orelse return null;
+                try f.unsized.put(solver.table.a, v, {});
+                break :blk if (elem == .drop) .drop else .move;
             },
             inline .pattern, .via => |p| try f.within(solver, v, p.ty, depth) orelse return null,
             .tuple => |tuple| blk: {
@@ -605,6 +627,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     }
     try @import("promote.zig").collect(&facts, &solver, h, t);
     facts.linear = try .collect(&solver, &facts.behavior, t.resolution, h.owner, output, t.local_ty);
+    facts.settle();
     return facts;
 }
 

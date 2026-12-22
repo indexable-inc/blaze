@@ -27,6 +27,8 @@ pub const Package = struct {
     resolver: u8 = 1,
     targets: []const Target = &.{},
     dir: S = "",
+    /// SHA-256 of the registry's archive that `dir` was unpacked from. Null for a package from anywhere else.
+    checksum: ?[32]u8 = null,
     env: []const Env = &.{},
 };
 pub const Env = struct { name: S, value: S };

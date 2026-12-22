@@ -208,7 +208,10 @@ const Graph = struct {
         // The entry block also has the caller's edge.
         entries[0] = 1;
         var targets: usize = 0;
+        // Blocks can share statements, so there can be more than the body has.
+        var most: usize = 0;
         for (s.blocks, s.live) |*block, keep| if (keep) {
+            most += block.statements.len;
             try s.edges(&block.terminator, entries, enter);
             if (block.terminator == .switch_int) targets += block.terminator.switch_int.targets.len;
         };
@@ -228,8 +231,8 @@ const Graph = struct {
         const blocks = try s.a.alloc(g.BlockInfo, n);
         var statements: std.ArrayList(g.Statement) = .empty;
         var origins: std.ArrayList(std.meta.Elem(@TypeOf(s.b.statement_origins))) = .empty;
-        try statements.ensureTotalCapacity(s.a, s.b.statements.len);
-        try origins.ensureTotalCapacity(s.a, s.b.statements.len);
+        try statements.ensureTotalCapacityPrecise(s.a, most);
+        try origins.ensureTotalCapacityPrecise(s.a, most);
         var kept: std.ArrayList(g.Target) = try .initCapacity(s.a, targets);
         for (s.live, joined, 0..) |keep, inside, head| {
             if (!keep or inside) continue;
@@ -239,7 +242,6 @@ const Graph = struct {
                 const r = s.blocks[at].statements;
                 for (s.b.statements[r.start..][0..r.len], s.b.statement_origins[r.start..][0..r.len]) |stmt, origin| {
                     if (s.dead(stmt)) continue;
-                    // A block can only be entered once here, so no statement is written twice.
                     statements.appendAssumeCapacity(stmt);
                     origins.appendAssumeCapacity(origin);
                 }

@@ -308,6 +308,8 @@ pub const Live = struct {
     compiled: usize = 0,
     /// Nanoseconds that compiling took, and of processor time.
     compiling: [2]u64 = @splat(0),
+    /// `now` when the program at hand began to compile, for a thread that ends one that takes for ever. Else 0.
+    since: std.atomic.Value(u64) = .init(0),
     /// The pinned library's directory.
     base: S,
     workers: ?*pool.WorkPool,
@@ -442,7 +444,9 @@ pub const Live = struct {
         if (l.library == null) l.library = try l.load(.{}, l.outputs);
         const start = now();
         const used = processor(.own) orelse 0;
+        l.since.store(@intCast(start), .release);
         defer {
+            l.since.store(0, .release);
             l.compiling[0] += @intCast(now() - start);
             l.compiling[1] += (processor(.own) orelse 0) - used;
         }

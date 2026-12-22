@@ -216,7 +216,7 @@ pub const Record = struct {
     /// `squeeze` asks for numbers where nothing can fail.
     failed: std.atomic.Value(enum(u8) { no, memory, torn }) = .init(.no),
 
-    pub const Error = error{ OutOfMemory, TornRecord };
+    pub const Error = ty.Error || error{TornRecord};
     const Bytes = squeeze.ReaderBy(*Record);
     pub fn moves(comptime V: type) bool {
         return numbered(V);
@@ -302,7 +302,7 @@ pub const Record = struct {
     }
 
     /// The traits of an object with its auto traits in the order of this program's numbers.
-    fn sorted(r: *Record, a: A, list: ty.List) A.Error!ty.List {
+    fn sorted(r: *Record, a: A, list: ty.List) ty.Error!ty.List {
         const items = try a.dupe(Arg, r.ts.items(list));
         defer a.free(items);
         const from = for (items, 0..) |x, i| {

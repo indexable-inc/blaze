@@ -57,6 +57,8 @@ pub const Broker = struct {
     task: ?Io.Future(void) = null,
     failed: ?anyerror = null,
     why: S = "",
+    /// Commands of the C toolchain so far.
+    commands: usize = 0,
     /// What the last command that failed wrote. Read it after `finish`.
     said: S = "",
     /// What the script asked `rustc`, each once. Read it after `finish`.
@@ -172,9 +174,16 @@ pub const Broker = struct {
         if (std.mem.eql(u8, request.program, "pkg-config")) return b.library(a, name, request.args);
         const command = try native_tool.argv(a, .{ .host = b.host, .source = b.o.source, .out = b.o.out, .nowhere = try join(a, &.{ b.dir, "cache", "null" }) }, request, why);
         why.* = request.program;
+        // The output would be refused in the end, after all that is still to compile. The first command comes after the
+        // links of cxx-build. Each time the number doubles, one look more costs little.
+        b.commands += 1;
+        if (std.math.isPowerOfTwo(b.commands)) if (try cache.escape(a, b.io, b.o.out, try std.mem.concat(a, S, &.{ &.{b.o.source}, b.o.reads }))) |link| {
+            why.* = link;
+            return error.UnsupportedHostFile;
+        };
         const ran = try b.run(a, request.cwd, command);
         host.Runner.ended(ran.term) catch |err| {
-            why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ request.program, ran.stderr });
+            why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ request.program, try host.Limits.tool.met(a, ran.term) orelse ran.stderr });
             if (err != error.HostGuestFailed) return err;
             // The words of our own confinement and of a machine that ran out, never of the source.
             for ([_]S{ "Operation not permitted", "PermissionDenied" }) |words| if (std.mem.find(u8, ran.stderr, words) != null) return error.ToolOutsideGrants;
@@ -233,7 +242,7 @@ pub const Broker = struct {
         const lib = try join(a, &.{ b.o.tools.zig, "lib" });
         const store = try join(a, &.{ b.dir, "cache" });
         var args: std.ArrayList(S) = .empty;
-        try args.appendSlice(a, &.{ b.o.worker, zig, b.o.source, b.o.out, "+tool", store, cwd, lib });
+        try args.appendSlice(a, &.{ b.o.worker, try host.Limits.tool.text(a), zig, b.o.source, b.o.out, "+tool", store, cwd, lib });
         try args.appendSlice(a, b.o.reads);
         for ([_]S{ "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR", "TMPDIR", "ZIG_LIB_DIR" }, [_]S{ store, store, store, lib }) |name, value| {
             try args.append(a, try std.mem.concat(a, u8, &.{ name, "=", value }));
@@ -341,7 +350,7 @@ test "rust.host a supervisor that is stopped stops its script" {
     const io = testing.io;
     const dir = try f.out("wait");
     var clean = std.process.Environ.Map.init(a);
-    var worker = try std.process.spawn(io, .{ .argv = &.{ f.runner.worker, try join(a, &.{ f.root, "tool_fixture" }), try join(a, &.{ f.root, "csrc" }), dir, "+exec", "CASE=wait", try std.mem.concat(a, u8, &.{ "OUT_DIR=", dir }) }, .environ_map = &clean });
+    var worker = try std.process.spawn(io, .{ .argv = &.{ f.runner.worker, try host.Limits.program.text(a), try join(a, &.{ f.root, "tool_fixture" }), try join(a, &.{ f.root, "csrc" }), dir, "+exec", "CASE=wait", try std.mem.concat(a, u8, &.{ "OUT_DIR=", dir }) }, .environ_map = &clean });
     const pid = for (0..5000) |_| {
         const text = Dir.cwd().readFileAlloc(io, try join(a, &.{ dir, "pid" }), a, .limited(32)) catch "";
         if (std.mem.endsWith(u8, text, "\n")) break try std.fmt.parseInt(std.posix.pid_t, text[0 .. text.len - 1], 10);
@@ -362,6 +371,7 @@ test "rust.host a refused command or a limit fails the script by name" {
         .{ "limit", error.HostToolKilled, "cc" },
         .{ "junk", error.InvalidToolRequest, "x.json" },
         .{ "secret", error.ToolOutsideGrants, "Operation not permitted" },
+        .{ "escape", error.UnsupportedHostFile, "x.h leads to " },
     }) |case| {
         try testing.expectError(case[1], f.script(case[0]));
         errdefer std.debug.print("{s}: {s}\n", .{ case[0], f.runner.diagnostic });
