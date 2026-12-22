@@ -96,13 +96,24 @@ pub const Place = struct {
     /// before the library is read, so what changes meanwhile has another key at the next build.
     pub fn of(a: A, io: Io, home: S, dir: S, o: graph.Options, scripts: S) !Place {
         var h = std.crypto.hash.Blake3.init(.{});
-        h.update("library names 1");
+        h.update("library names 2");
         // Not the program: another one with the same sources writes the same image.
         h.update(&sources.names);
         text(&h, heap_image.layout_rules);
-        for ([_]S{ dir, o.host, o.target, scripts }) |s| text(&h, s);
-        for (o.features) |s| text(&h, s);
-        h.update(&.{ @intFromBool(o.default_features), @intFromBool(o.testing), @intFromBool(o.use_lock) });
+        for ([_]S{ dir, scripts }) |s| text(&h, s);
+        // Whoever adds an option need not know of this key.
+        inline for (@typeInfo(graph.Options).@"struct".field_names) |field| {
+            const value = @field(o, field);
+            switch (@TypeOf(value)) {
+                S => text(&h, value),
+                bool => h.update(&.{@intFromBool(value)}),
+                []const S => {
+                    h.update(dense.one(&@as(u64, value.len)));
+                    for (value) |s| text(&h, s);
+                },
+                else => |T| @compileError("the key of the names cannot hold " ++ @typeName(T)),
+            }
+        }
         h.update(dense.one(&try tree(a, io, dir)));
         var key: heap_image.Key = undefined;
         h.final(&key);
@@ -199,6 +210,48 @@ pub fn prune(io: Io, dir: Io.Dir, kind: S) !void {
             }
         }
     }
+}
+
+test "rust.mono the key of the library's names holds every input" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]S{ "one", "two" }) |dir| {
+        try tmp.dir.createDirPath(t.io, dir);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, "lib.rs" }), .data = "fn old() {}" });
+    }
+    const one = try tmp.dir.realPathFileAlloc(t.io, "one", a);
+    var seen: std.array_hash_map.Auto(heap_image.Key, void) = .empty;
+    const key = struct {
+        fn key(mem: A, dir: S, o: graph.Options, scripts: S) !heap_image.Key {
+            return (try Place.of(mem, std.testing.io, "/", dir, o, scripts)).key;
+        }
+    }.key;
+    try seen.put(a, try key(a, one, .{}, ""), {});
+    try t.expect(seen.contains(try key(a, one, .{}, "")));
+    try seen.putNoClobber(a, try key(a, one, .{}, "other"), {});
+    try seen.putNoClobber(a, try key(a, try tmp.dir.realPathFileAlloc(t.io, "two", a), .{}, ""), {});
+    inline for (@typeInfo(graph.Options).@"struct".field_names) |field| {
+        var o: graph.Options = .{};
+        const value = &@field(o, field);
+        value.* = switch (@TypeOf(value.*)) {
+            S => "other",
+            bool => !value.*,
+            else => &.{"other"},
+        };
+        try seen.putNoClobber(a, try key(a, one, o, ""), {});
+    }
+    // A name of the same length, in a file that gets its old time back.
+    const time = (try tmp.dir.statFile(t.io, "one/lib.rs", .{})).mtime;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "one/lib.rs", .data = "fn new() {}" });
+    try tmp.dir.setTimestamps(t.io, "one/lib.rs", .{ .modify_timestamp = .{ .new = time } });
+    try seen.putNoClobber(a, try key(a, one, .{}, ""), {});
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "one/more.rs", .data = "" });
+    try seen.putNoClobber(a, try key(a, one, .{}, ""), {});
 }
 
 test "rust.mono old images of the library are removed" {

@@ -173,9 +173,9 @@ test "rust.mono an image of the library gives later sessions the same programs" 
         if (round == 1 or i == 2) try t.expectEqual(0, again.bodies);
         try t.expectEqualSlices(u8, c.code, again.code);
     };
-    // A torn image is named, and the next one is whole.
+    // An image that is cut short or has a wrong byte is named, and the next one is whole.
     const place: Place = try .of(a, io, home, dir, .{}, "");
-    for (std.enums.values(@FieldType(Place, "kind"))) |kind| {
+    for (std.enums.values(@FieldType(Place, "kind"))) |kind| for ([_]enum { half, page, byte }{ .half, .page, .byte }) |damage| {
         const store = try place.open();
         defer store.close(io);
         const lower = (try place.load(a)).?;
@@ -187,17 +187,26 @@ test "rust.mono an image of the library gives later sessions the same programs" 
         var buf: Place.Name = .{};
         const name = at.name(&buf);
         const whole = try store.readFileAlloc(io, name, a, .unlimited);
-        try store.writeFile(io, .{ .sub_path = name, .data = whole[0 .. whole.len / 2] });
+        if (damage == .byte) whole[whole.len / 2] ^= 1;
+        try store.writeFile(io, .{ .sub_path = name, .data = whole[0..switch (damage) {
+            .half => whole.len / 2,
+            .page => whole.len - std.heap.page_size_max,
+            .byte => whole.len,
+        }] });
         const torn = try run(a, home, dir, programs[0]);
         try t.expectEqual(error.TornImage, torn.refused.?);
         try t.expectEqualSlices(u8, cold[0].code, torn.code);
         // Answers point to addresses of the one file of names that they were made on, not to any other with its key.
         try t.expect(!torn.mapped);
         try t.expect((try run(a, home, dir, programs[0])).mapped);
-    }
+    };
     // An item of the same length changes.
     try tmp.dir.writeFile(io, .{ .sub_path = "lib/lib.rs", .data = try std.mem.replaceOwned(u8, a, source, "STEP: i32 = 2", "STEP: i32 = 3") });
     const changed = try run(a, home, dir, programs[0]);
     try t.expect(!changed.mapped and changed.refused == null);
     try t.expect(!std.mem.eql(u8, cold[0].code, changed.code));
+    // Only a name changes, and a program finds the new one.
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/lib.rs", .data = try std.mem.replaceOwned(u8, a, source, "guarded", "watched") });
+    const renamed = try run(a, home, dir, "base::watched(1)");
+    try t.expect(!renamed.mapped and renamed.refused == null);
 }
