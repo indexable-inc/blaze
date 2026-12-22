@@ -83,6 +83,7 @@ comptime {
     _ = @import("ladder/plan.zig");
     _ = @import("ladder/reject.zig");
     _ = @import("ladder/render.zig");
+    _ = @import("ladder/rows.zig");
     _ = @import("ladder/score.zig");
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
