@@ -1374,6 +1374,8 @@ pub fn Constraints(comptime Q: type) type {
             const r = solver.normalize(&after) catch |err| if (err == error.OutOfMemory) return err else return t;
             if (r.status != .yes or after == before or s.ts.flags(after).has_infer) return t;
             const out = try s.land(after, .fresh);
+            // The metadata of a thin pointer is `()`, whatever the lifetimes in its pointee.
+            if ((try s.all(out)).len == 0) return out;
             // The language's own answer relates nothing but these.
             const mixed = try s.node();
             for ([_]T{ out, args }) |x| try s.tie(x, mixed);
