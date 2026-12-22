@@ -1605,6 +1605,14 @@ test "rust.flow a closure hands on what a projection with lifetimes in it owes" 
     });
 }
 
+test "rust.flow a closure's written object names a lifetime of the function" {
+    const more = " trait V<'a>{} fn need<'r,F:Fn(&mut dyn V<'r>)>(_:F){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'r>(_:&'r i32){let g=|_:&mut dyn V<'r>|{};need::<'r,_>(g)}" ++ more, 0 },
+        .{ "fn f<'r>(_:&'r i32){let g=|_:&mut dyn V<'r>|{};need::<'static,_>(g)}" ++ more, 1 },
+    });
+}
+
 test "rust.flow a nested type costs one proof for each level" {
     const m = " struct L<'a>(&'a i32); struct Cn<X,Y>(X,Y); trait It{type I;} impl<'a> It for L<'a>{type I=&'a i32;} impl<X:It,Y:It<I=X::I>> It for Cn<X,Y>{type I=X::I;} fn nx<T:It>(t:T)->T::I{loop{}}";
     const deep = comptime blk: {

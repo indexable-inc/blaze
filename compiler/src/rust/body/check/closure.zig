@@ -416,17 +416,17 @@ const Elided = struct {
                 var out = v;
                 out.region = try w.visit(v.region);
                 var object = w.ts.get(v.ty).dynamic;
-                // `&dyn P` is `&'a (dyn P + 'a)`: one lifetime, not two.
-                if (object.region == T.re_erased) object.region = out.region;
+                // `&dyn P` is `&'a (dyn P + 'a)`: one lifetime, not two. The object's binder encloses it.
+                if (object.region == T.re_erased) object.region = try fold.shift(w.ts, out.region, 1);
                 out.ty = try w.visit(try w.ts.make(.{ .dynamic = object }));
                 return w.ts.make(.{ .ref = out });
             },
             .dynamic => |v| {
                 if (!w.bind) return x;
                 var out = v;
-                out.region = try w.visit(v.region);
                 w.depth += 1;
                 defer w.depth -= 1;
+                out.region = try w.visit(v.region);
                 out.preds = try w.visit(v.preds);
                 return w.ts.make(.{ .dynamic = out });
             },
