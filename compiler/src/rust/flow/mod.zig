@@ -174,7 +174,7 @@ fn closure(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t
     if (facts.coroutine == null) return .{ .bodies = try a.dupe(g.Body, &.{done}) };
     const owned = facts.behavior.get(done.locals[1].ty) == .drop;
     const payload = if (facts.coroutine.?.kind == .gen) c.record.yield_ty else done.locals[0].ty;
-    const pair = try coroutine.machine(a, ts, &done, c.ty, try future.answer(a, ts, q, &facts, c.ty, payload), owned);
+    const pair = try coroutine.machine(a, ts, &done, c.ty, try future.answer(a, ts, q, &facts, c.ty, payload, h.expr_origins[if (c.record.def == h.owner) @backingInt(h.value) else c.expr]), owned);
     return .{ .bodies = try a.dupe(g.Body, &.{ try expand(a, ts, q, facts, &pair.resume_body), try expand(a, ts, q, facts, &pair.drop_body) }) };
 }
 /// Every drop stays a question about its type. See `stored.zig`.

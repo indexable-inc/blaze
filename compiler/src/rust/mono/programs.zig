@@ -8,6 +8,57 @@ pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, exter
 pub const whole = [_]Program{
     .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },
     .{ .name = "panics", .body = "fn check(x: usize) { if x == 1 { panic!(\"stopped at {x}\"); } }\nfn main() { println!(\"before\"); check(std::env::args().count()); println!(\"after\"); }\n" },
+    .{ .name = "tasks", .body =
+    \\use std::{cell::{Cell, RefCell}, collections::VecDeque, future::{poll_fn, Future}, pin::{pin, Pin}, rc::Rc, sync::{atomic::{AtomicU32, Ordering}, Arc}, task::{Context, Poll, Wake, Waker}};
+    \\struct Loud(&'static str);
+    \\impl Drop for Loud { fn drop(&mut self) { println!("drop {}", self.0); } }
+    \\struct Count(AtomicU32);
+    \\impl Wake for Count { fn wake(self: Arc<Self>) { self.0.fetch_add(1, Ordering::Relaxed); } }
+    \\fn block_on<F: Future>(f: F) -> F::Output {
+    \\    let count = Arc::new(Count(AtomicU32::new(0)));
+    \\    let waker = Waker::from(count.clone());
+    \\    let mut f = pin!(f);
+    \\    loop { if let Poll::Ready(v) = f.as_mut().poll(&mut Context::from_waker(&waker)) { println!("woken {}", count.0.load(Ordering::Relaxed)); return v; } }
+    \\}
+    \\async fn yields() { let mut first = true; poll_fn(move |c| if std::mem::take(&mut first) { c.waker().wake_by_ref(); Poll::Pending } else { Poll::Ready(()) }).await }
+    \\async fn fetch(name: &str, n: usize) -> Result<String, std::num::ParseIntError> {
+    \\    let _g = Loud("fetch");
+    \\    let mut parts = Vec::new();
+    \\    for i in 0..n { yields().await; parts.push(format!("{name}{i}")); }
+    \\    let k: usize = parts.join("").trim_start_matches(char::is_alphabetic).parse()?;
+    \\    Ok(format!("{}:{k}", parts.len()))
+    \\}
+    \\fn walk(n: u32) -> Pin<Box<dyn Future<Output = u32>>> { Box::pin(async move { if n == 0 { return 0; } yields().await; n + walk(n - 1).await }) }
+    \\trait Service { async fn call(&self, x: u32) -> u32; fn both(&self, x: u32) -> impl Future<Output = u32> where Self: Sync { async move { self.call(x).await + self.call(x + 1).await } } }
+    \\struct Twice(u32);
+    \\impl Service for Twice { async fn call(&self, x: u32) -> u32 { yields().await; x * self.0 } }
+    \\async fn apply<S: Service, F: Future<Output = u32>>(s: &S, f: impl Fn(u32) -> F) -> u32 { let a = s.call(3).await; f(a).await }
+    \\fn main() {
+    \\    println!("{:?} {:?}", block_on(fetch("a", 1)), block_on(fetch("b", 2)).is_err());
+    \\    println!("{}", block_on(walk(5)));
+    \\    println!("{}", block_on(async { let t = Twice(7); apply(&t, |x| async move { yields().await; x + 1 }).await }));
+    \\    // What waits ends with what it holds, innermost first.
+    \\    let mut c = Context::from_waker(Waker::noop());
+    \\    let outer = async { let _a = Loud("outer"); let x = async { let _b = Loud("inner"); yields().await; 1 }.await; println!("never {x}"); };
+    \\    let mut waits = Box::pin(outer);
+    \\    println!("{}", waits.as_mut().poll(&mut c).is_pending());
+    \\    drop(waits);
+    \\    let owned = Loud("captured");
+    \\    drop(async move { let _o = owned; });
+    \\    let log = Rc::new(RefCell::new(Vec::new()));
+    \\    let mut queue: VecDeque<Pin<Box<dyn Future<Output = ()>>>> = VecDeque::new();
+    \\    for id in 0..3u32 { let log = log.clone(); queue.push_back(Box::pin(async move { for step in 0..=id { log.borrow_mut().push((id, step)); yields().await; } })); }
+    \\    while let Some(mut t) = queue.pop_front() { if t.as_mut().poll(&mut c).is_pending() { queue.push_back(t); } }
+    \\    println!("{:?} {}", log.borrow(), Rc::strong_count(&log));
+    \\    // A panic poisons it, and it drops only what it still held.
+    \\    let seen = Cell::new(0);
+    \\    let mut bad = Box::pin(async { let _k = Loud("kept"); yields().await; seen.set(1); if seen.get() == 1 { panic!("in a task"); } });
+    \\    for _ in 0..3 { println!("{:?}", std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| bad.as_mut().poll(&mut c).is_pending())).map_err(|e| e.downcast_ref::<&str>().map(|s| s.to_string()))); }
+    \\    let mut done = Box::pin(yields());
+    \\    let _ = done.as_mut().poll(&mut c);
+    \\    for _ in 0..2 { println!("{:?}", std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| done.as_mut().poll(&mut c).is_ready())).is_ok()); }
+    \\}
+    },
     .{ .name = "guard_let", .body =
     \\struct Loud(&'static str, u32);
     \\impl Drop for Loud { fn drop(&mut self) { println!("drop {}", self.0); } }

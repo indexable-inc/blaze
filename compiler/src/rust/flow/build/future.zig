@@ -93,7 +93,7 @@ pub fn constructor(a: A, ts: ty.Types, h: *const hir.Body, record: *const typed.
 const machine = @import("../drops/coroutine.zig");
 
 /// How the coroutine `self`, which makes a `payload`, is resumed: `poll` for a task, `next` for `gen`.
-pub fn answer(a: A, ts: ty.Types, q: anytype, facts: *const Facts, self: T, payload: T) !machine.Answer {
+pub fn answer(a: A, ts: ty.Types, q: anytype, facts: *const Facts, self: T, payload: T, origin: hir.Origin) !machine.Answer {
     const task = facts.context != null;
     const yields = try if (task) variant(q, .Pending) else variant(q, .Some);
     const returns = try if (task) variant(q, .Ready) else variant(q, .None);
@@ -114,6 +114,7 @@ pub fn answer(a: A, ts: ty.Types, q: anytype, facts: *const Facts, self: T, payl
         .receiver = pinned,
         .path = try a.dupe(g.Projection, path[if (task) 0 else 1..]),
         .context = facts.context,
+        .origin = origin,
     };
 }
 
