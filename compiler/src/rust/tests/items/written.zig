@@ -46,6 +46,41 @@ test "rust.items a destructor that runs while compiling needs fields that end th
     }) |case| try expectItems(.rust2024, case[0] ++ defs, case[1]);
 }
 
+test "rust.items a destructor or a refused auto trait is for the whole type" {
+    const defs = lang ++ " #[lang=\"drop\"] trait Drop{fn drop(&mut self);} auto trait Au{} trait B{} trait P{type X;} ";
+    const body = "{fn drop(&mut self){}}";
+    inline for (.{
+        .{ "struct A<T>(T); impl<T> Drop for A<T>", null },
+        .{ "struct A<T>(T); impl Drop for A<u8>", "E0366" },
+        .{ "struct A<T,U>(T,U); impl<T> Drop for A<T,T>", "E0366" },
+        .{ "struct A<T,U>(T,U); impl<U,T> Drop for A<T,U>", null },
+        .{ "struct A<'a>(&'a u8); impl Drop for A<'static>", "E0366" },
+        .{ "struct A<'a>(&'a u8); impl Drop for A<'_>", null },
+        .{ "struct A<const N:usize>; impl Drop for A<3>", "E0366" },
+        .{ "struct A<T>(T); impl<T:B> Drop for A<T>", "E0367" },
+        .{ "struct A<T:B>(T); impl<X:B> Drop for A<X>", null },
+        .{ "trait C:B{} struct A<T:C>(T); impl<X:C+B> Drop for A<X>", null },
+        .{ "struct A<T:P>(T); impl<T:P<X=u8>> Drop for A<T>", "E0367" },
+        .{ "struct A<T:P<X=u8>>(T); impl<T:P<X=u8>> Drop for A<T>", null },
+        .{ "struct A<T:?Sized>(*const T); impl<T> Drop for A<T>", "E0367" },
+        .{ "struct A<'a,'b>(&'a u8,&'b u8); impl<'a,'b:'a> Drop for A<'a,'b>", "E0367" },
+        .{ "struct A<'a,'b:'a,'c:'b>(&'a u8,&'b u8,&'c u8); impl<'a,'b,'c:'a> Drop for A<'a,'b,'c>", null },
+        .{ "struct A<'a,T>(&'a T); impl<'b,U:'b> Drop for A<'b,U>", null },
+        .{ "struct A<'a,T>(&'a T); impl<'b,U:'static> Drop for A<'b,U>", "E0367" },
+        .{ "struct A<T>(T); impl<'r,T:'r> Drop for A<T>", null },
+        .{ "struct A(u8); impl Drop for &'static A", "E0120" },
+    }) |case| try expectItems(.rust2024, defs ++ case[0] ++ body, case[1]);
+    inline for (.{
+        .{ "struct A<T>(T); impl<T> !Au for A<T>{}", null },
+        .{ "struct A<T>(T); impl<T:B> !Au for A<T>{}", "E0367" },
+        .{ "struct A<T,U>(T,U); impl<T> !Au for A<T,T>{}", "E0366" },
+        .{ "struct A<T>(T); impl !Au for A<u8>{}", "E0366" },
+        .{ "struct A<T>(T); impl !B for A<u8>{}", null },
+        .{ "struct A(u8); impl Copy for A{} impl Drop for A{fn drop(&mut self){}}", "E0184" },
+        .{ "struct A<T>(T); impl<T:Copy> Copy for A<T>{} impl<T> Drop for A<T>{fn drop(&mut self){}}", "E0184" },
+    }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
+}
+
 test "rust.items a Copy impl needs every field to be Copy" {
     const defs = lang ++ "struct N; ";
     inline for (.{
