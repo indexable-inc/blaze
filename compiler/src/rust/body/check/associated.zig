@@ -297,15 +297,17 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
         var chosen: ?Candidate = null;
         const is_trait = source != .inherent;
         const parents: []const Def = switch (source) {
-            .inherent => c.q.inherentImpls(.of(c.ts, base)),
+            // The index has these by name.
+            .inherent => &.{Def.none},
             .scope => if (indexed) try inScope(c, at, name) else c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place),
             .bound => try boundTraits(c, s.env, base),
         };
-        for (parents) |parent| {
-            const items = if (comptime @hasDecl(@TypeOf(c.q.*), "children")) c.q.children(parent) else if (is_trait) (try c.q.trait(parent)).items else (try c.q.impl(parent)).items;
+        for (parents) |group| {
+            const items = if (!is_trait) c.q.inherentItems(.of(c.ts, base), name) else if (comptime @hasDecl(@TypeOf(c.q.*), "children")) c.q.children(group) else (try c.q.trait(group)).items;
             for (items) |item| {
-                if (c.q.name(item) != name or !isValue(c.q, item)) continue;
+                if (is_trait and c.q.name(item) != name or !isValue(c.q, item)) continue;
                 if (receiver != null and c.q.kind(item) != .assoc_fn) continue;
+                const parent = if (is_trait) group else c.q.parent(item) orelse return error.AssociatedParent;
                 if (is_trait and receiver != null) {
                     const tr = try c.q.trait(parent);
                     const edition = c.b.editionAt(c.b.expr_origins[@backingInt(at)]);
@@ -632,7 +634,7 @@ fn replaced(c: anytype, args: T, first: []const ty.Arg) !T {
 }
 
 fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T {
-    if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentImpls")) return error.AssociatedFacts;
+    if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentItems")) return error.AssociatedFacts;
     if (p.rest.len == 1) switch (p.base) {
         .qualified => |q| {
             const raw = try c.lowered(q.self, null);

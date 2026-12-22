@@ -68,8 +68,9 @@ pub fn value(c: anytype, e: hir.Expr, rest: []const ids.Symbol, expected: ?T) !T
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
     var found: ?assoc.Candidate = null;
     var hidden = false;
-    for (c.q.inherentImpls(.of(c.ts, t))) |parent| for (c.q.children(parent)) |item| {
-        if (c.q.name(item) != name or !assoc.isValue(c.q, item)) continue;
+    for (c.q.inherentItems(.of(c.ts, t), name)) |item| {
+        if (!assoc.isValue(c.q, item)) continue;
+        const parent = c.q.parent(item) orelse return error.AssociatedParent;
         const candidate: assoc.Candidate = .{ .parent = parent, .item = item, .is_trait = false };
         if (try assoc.attempt(c, &s, e, t, candidate, false, false) == null) continue;
         if (!try visible(c.q, item, c.b.owner)) {
@@ -78,7 +79,7 @@ pub fn value(c: anytype, e: hir.Expr, rest: []const ids.Symbol, expected: ?T) !T
         }
         if (found != null) return c.report(origin, .ambiguous_method, t, .err);
         found = candidate;
-    };
+    }
     const item = found orelse return c.report(origin, if (hidden) .private else .no_such_member, t, .err);
     const m = try assoc.attempt(c, &s, e, t, item, false, true) orelse return error.AssociatedProbeChanged;
     const v = try assoc.resolved(c, e, item.item, m.args);

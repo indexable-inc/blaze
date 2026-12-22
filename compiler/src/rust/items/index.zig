@@ -15,6 +15,8 @@ pub const Key = extern struct {
     owner: u32,
     tag: u32,
     payload: u32,
+    /// The name that a search asks for, or `.empty` where it takes any.
+    name: ids.Symbol = .empty,
 
     pub fn keyed(tr: Def, k: SelfKey) Key {
         const payload: u32 = switch (k) {
@@ -33,15 +35,22 @@ pub const Key = extern struct {
     }
 
     pub fn member(sym: ids.Symbol) Key {
-        return .{ .owner = Def.none.raw(), .tag = 257, .payload = @backingInt(sym) };
+        return .{ .owner = Def.none.raw(), .tag = 257, .payload = 0, .name = sym };
     }
 
     pub fn witness(parent: Def, sym: ids.Symbol) Key {
-        return .{ .owner = parent.raw(), .tag = 259, .payload = @backingInt(sym) };
+        return .{ .owner = parent.raw(), .tag = 259, .payload = 0, .name = sym };
+    }
+
+    /// What inherent impls of `k` call `sym`.
+    pub fn own(k: SelfKey, sym: ids.Symbol) Key {
+        var key = if (k == .any) all(Def.none) else keyed(Def.none, k);
+        key.name = sym;
+        return key;
     }
 
     pub fn failed(sym: ids.Symbol) Key {
-        return .{ .owner = Def.none.raw(), .tag = 258, .payload = @backingInt(sym) };
+        return .{ .owner = Def.none.raw(), .tag = 258, .payload = 0, .name = sym };
     }
 };
 
@@ -135,6 +144,11 @@ pub const Index = struct {
                 }
                 try b.add(.keyed(tr, k), d);
                 try b.add(.all(tr), d);
+                if (tr == Def.none) for (q.children(d)) |item| {
+                    if (q.name(item) == .empty) continue;
+                    try b.add(.own(k, q.name(item)), item);
+                    try b.add(.own(.any, q.name(item)), item);
+                };
             },
             .trait => {
                 for (try @import("data.zig").members(q, d, .associated)) |item| try b.add(.member(q.name(item)), d);
@@ -172,6 +186,13 @@ pub const Index = struct {
 
     pub fn inherentImpls(self: *const Index, k: SelfKey) []const Def {
         return self.get(if (k == .any) .all(Def.none) else .keyed(Def.none, k));
+    }
+
+    /// The items called `sym` in those impls, in the same order.
+    pub fn inherentItems(self: *const Index, k: SelfKey, sym: ids.Symbol) []const Def {
+        // Without a name the key is that of the impls themselves.
+        if (sym == .empty) return &.{};
+        return self.get(.own(k, sym));
     }
 
     /// Inherent impls that could belong to any type because their own failed.
@@ -258,6 +279,7 @@ test "rust.items cross-crate candidate buckets isolate constructors and include 
     try b.add(.keyed(tr, .any), second);
     try b.add(.all(tr), second);
     try b.add(.keyed(Def.none, k), second);
+    try b.add(.own(k, sym), second);
     const index = try b.finish();
     var child: Builder = .{ .a = b.a, .scratch = b.scratch, .index = .{ .base = &index } };
     try child.add(.member(sym), second);
@@ -266,6 +288,9 @@ test "rust.items cross-crate candidate buckets isolate constructors and include 
     try t.expectEqualSlices(Def, &.{second}, merged.inherentImpls(k));
     try t.expectEqualSlices(Def, &.{ tr, first }, index.traitsWithMember(sym));
     try t.expectEqualSlices(Def, &.{second}, index.inherentImpls(k));
+    try t.expectEqualSlices(Def, &.{second}, merged.inherentItems(k, sym));
+    try t.expectEqualSlices(Def, &.{}, merged.inherentItems(k, .empty));
+    try t.expectEqualSlices(Def, &.{}, merged.inherentItems(.{ .dynamic = second }, sym));
     var blanket = merged.blanketImpls(tr);
     try t.expectEqual(second, blanket.next().?);
     try t.expect(blanket.next() == null);

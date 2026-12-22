@@ -946,7 +946,7 @@ const Method = @FieldType(hir.Node, "method");
 const reference = @import("ops.zig").reference;
 
 pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
-    if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentImpls")) return error.MethodFacts;
+    if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentItems")) return error.MethodFacts;
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
     const sig = try select(c, e, x, try known(c, try c.expr(x.receiver, null)));
     return arguments(c, e, x.args, sig, true, try given.implicit(c, c.resolution[@backingInt(e)].item.def), expected);
@@ -1112,8 +1112,8 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
         impl_rule: query.Impl,
         sig: T,
         goals: [1]T,
-        pub fn inherentImpls(_: *Self, key: query.SelfKey) []const Def {
-            return if (key == .prim and key.prim == .i32) &.{ incomplete, parent_def } else &.{};
+        pub fn inherentItems(_: *Self, key: query.SelfKey, called: ids.Symbol) []const Def {
+            return if (key == .prim and key.prim == .i32) if (called == .empty) &.{func} else &.{other} else &.{};
         }
         pub fn children(_: *Self, d: Def) []const Def {
             return if (d == parent_def) &.{func} else &.{other};
@@ -1142,8 +1142,8 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
         }
         pub const itemBounds = predicates;
         pub const superPredicates = predicates;
-        pub fn parent(_: *Self, _: Def) ?Def {
-            return null;
+        pub fn parent(_: *Self, d: Def) ?Def {
+            return if (d == func) parent_def else if (d == other) incomplete else null;
         }
         pub fn lang(_: *Self, comptime _: query.LangItem) ?Def {
             return null;

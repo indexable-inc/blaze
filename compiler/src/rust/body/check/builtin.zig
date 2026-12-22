@@ -70,12 +70,10 @@ const ids = @import("../../ids.zig");
 pub fn formatConstructor(q: anytype, name: ids.Symbol) !ids.Def {
     const owner = q.lang(.format_argument) orelse return error.MissingFormatArgument;
     var found: ?ids.Def = null;
-    for (q.inherentImpls(.{ .def = owner })) |parent| {
-        for (q.children(parent)) |item| {
-            if (q.kind(item) != .assoc_fn or q.name(item) != name) continue;
-            if (found != null) return error.AmbiguousFormatConstructor;
-            found = item;
-        }
+    for (q.inherentItems(.{ .def = owner }, name)) |item| {
+        if (q.kind(item) != .assoc_fn) continue;
+        if (found != null) return error.AmbiguousFormatConstructor;
+        found = item;
     }
     return found orelse error.MissingFormatConstructor;
 }

@@ -267,13 +267,10 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
     for (segments) |seg| if (tr.as(.segment, seg).args != .none) return q.gap(d, "generic range pattern endpoint");
     const name = src.tokens.text.at(@backingInt(tr.token(segments[segments.len - 1])));
     var found: ?Def = null;
-    for (q.inherentImpls(.{ .prim = p.res.prim })) |owner| {
-        if (try q.typeOf(owner) != ty.Term.prim(p.res.prim)) continue;
-        for (q.children(owner)) |item| {
-            if (q.kind(item) != .assoc_const or q.name(item) != name) continue;
-            if (found != null) return q.fail(d, "E0034");
-            found = item;
-        }
+    for (q.inherentItems(.{ .prim = p.res.prim }, name)) |item| {
+        if (q.kind(item) != .assoc_const or try q.typeOf(q.parent(item).?) != ty.Term.prim(p.res.prim)) continue;
+        if (found != null) return q.fail(d, "E0034");
+        found = item;
     }
     const target = found orelse return q.fail(d, "unresolved associated range pattern endpoint");
     if ((try q.generics(target)).count() != 0) return q.gap(d, "generic associated range pattern endpoint");

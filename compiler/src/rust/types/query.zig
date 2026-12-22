@@ -26,6 +26,7 @@
 //!   impl(def) Error!*const Impl
 //!   implsOf(trait, SelfKey) ImplIterator       next() ?Def, every impl that may match, blanket ones included
 //!   inherentImpls(SelfKey) []const Def
+//!   inherentItems(SelfKey, Symbol) []const Def
 //!   traitsWithMember(Symbol) []const Def       to rule out a method name early
 //!   traitsInScope(names.Place) []const Def
 const std = @import("std");
