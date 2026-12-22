@@ -10,7 +10,7 @@ const g = @import("../graph.zig");
 const linear = @import("../../ext/effects/linear.zig");
 pub const Behavior = enum { copy, move, drop };
 pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
-const Constructor = struct { index: u32, count: usize, owner: ids.Def };
+const Constructor = struct { index: u32, count: usize, owner: ids.Def, overlay: bool };
 pub const Destructors = IdMap(ty.Ty, void);
 pub const Facts = struct {
     pub const Linear = linear.Facts;
@@ -293,9 +293,8 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         };
         if ((try indexed.getOrPut(a, owner)).found_existing) continue;
         const info = try q.adt(owner);
-        if (info.kind == .union_) return error.GapUnionConstruction;
         for (info.variants, 0..) |v, n| {
-            const entry: Constructor = .{ .index = @intCast(n), .count = v.fields.len, .owner = owner };
+            const entry: Constructor = .{ .index = @intCast(n), .count = v.fields.len, .owner = owner, .overlay = info.kind == .union_ };
             try facts.constructors.put(a, v.def, entry);
             if (v.constructor) |ctor| try facts.constructors.put(a, ctor, entry);
             if (v.shape == .record) for (v.fields, 0..) |field, j| {
@@ -432,6 +431,7 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
     const t = s.ts.get(s.t.expr_ty[i]);
     if (t != .adt) return false;
     if (t.adt.def != ctor.owner) return error.GapConstructorOwner;
+    var active: ?u32 = null;
     const fields: g.Range = switch (node) {
         .path => .{},
         .call => blk: {
@@ -439,6 +439,14 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
             break :blk try operands(s, node.call.args, null);
         },
         .struct_ => |x| blk: {
+            if (ctor.overlay) {
+                const list = s.h.list(x.fields);
+                if (list.len != 1 or x.base != .none) return error.InvalidUnion;
+                active = s.facts.field_index.get(.{ .def = item, .name = list[0].name }) orelse return error.GapRecordField;
+                const value = try s.operand(list[0].value);
+                try s.operands.append(s.a, value);
+                break :blk .{ .start = @intCast(s.operands.items.len - 1), .len = 1 };
+            }
             if (x.base == .value) return error.GapRecordUpdate;
             const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
             const count: u32 = if (x.base == .rest) @intCast(ctor.count) else x.fields.len;
@@ -458,8 +466,8 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
         },
         else => return false,
     };
-    if (fields.len != ctor.count) return error.GapConstructorArity;
-    const kind: g.Aggregate = .{ .adt = .{ .def = ctor.owner, .args = t.adt.args, .variant = ctor.index } };
+    if (active == null and fields.len != ctor.count) return error.GapConstructorArity;
+    const kind: g.Aggregate = .{ .adt = .{ .def = ctor.owner, .args = t.adt.args, .variant = ctor.index, .active_field = active } };
     try s.assign(dest, .{ .aggregate = .{ .kind = kind, .fields = fields } }, s.h.expr_origins[i]);
     return true;
 }
