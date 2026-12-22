@@ -18,19 +18,26 @@ pub fn shape(ts: ty.Types, t: ty.Ty) !layout.Layout {
 
 pub const Index = union(enum) {
     dynamic: g.Local,
+    from_end: u32,
     fixed: u64,
 
     pub fn of(c: *C, t: ty.Ty, p: g.Projection) !Index {
-        if (c.ts.tag(t) != .array) return error.GapIndexProjection;
-        const arr = c.ts.get(t).array;
-        const n = try length(c.ts, arr.len);
-        _ = try shape(c.ts, t);
+        if (c.ts.tag(t) == .slice) {
+            _ = try places.width(c.ts, c.ts.get(t).slice.elem);
+            if (p == .constant_index) {
+                const ci = p.constant_index;
+                if (ci.from_end and ci.offset == 0) return error.InvalidIndex;
+                return if (ci.from_end) .{ .from_end = ci.offset } else .{ .fixed = ci.offset };
+            }
+        } else if (c.ts.tag(t) != .array) return error.GapIndexProjection;
+        if (c.ts.tag(t) == .array) _ = try shape(c.ts, t);
         switch (p) {
             .index => |local| {
                 if (@backingInt(local) >= c.body.locals.len or c.body.locals[@backingInt(local)].ty != ty.Ty.prim(.usize)) return error.InvalidIndex;
                 return .{ .dynamic = local };
             },
             .constant_index => |idx| {
+                const n = try length(c.ts, c.ts.get(t).array.len);
                 if (idx.min_len > n or idx.offset > n) return error.InvalidIndex;
                 const off = if (idx.from_end) n - idx.offset else idx.offset;
                 if (off >= n) return error.InvalidIndex;
@@ -39,8 +46,10 @@ pub const Index = union(enum) {
             else => return error.InvalidIndex,
         }
     }
-    pub fn address(index: Index, c: *C, base: V, t: ty.Ty) !V {
+    pub fn address(index: Index, c: *C, base: V, slot: places.Slot) !V {
+        const t = slot.t;
         const i = switch (index) {
+            .from_end => |n| try c.b.sub(try slot.length(c), try c.b.constU64(n)),
             .fixed => |i| try c.b.constU64(i),
             .dynamic => |l| try c.read(@backingInt(l) * lower.stride),
         };

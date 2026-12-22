@@ -1,5 +1,6 @@
 //! Reserve a home only when a borrow can observe the address. Every use
 //! then goes through that same home, including uses before a backedge.
+const slices = @import("slices.zig");
 const std = @import("std");
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
@@ -19,7 +20,7 @@ pub fn pointer(ts: ty.Types, t: ty.Ty) bool {
     };
 }
 
-fn pointee(ts: ty.Types, t: ty.Ty) !ty.Ty {
+pub fn pointee(ts: ty.Types, t: ty.Ty) !ty.Ty {
     return switch (ts.get(t)) {
         inline .ref, .ptr => |p| p.ty,
         else => error.InvalidDeref,
@@ -86,6 +87,7 @@ pub const Slot = struct {
     t: ty.Ty,
     derefs: u32 = 0,
     index: ?arrays.Index = null,
+    trim: ?@FieldType(g.Projection, "subslice") = null,
 
     pub fn of(c: *C, p: g.Place) !Slot {
         const local = @backingInt(p.local);
@@ -93,7 +95,9 @@ pub const Slot = struct {
         var s = Slot{ .id = local * lower.stride, .t = c.body.locals[local].ty };
         for (try lower.range(g.Projection, c.body.projections, p.path)) |proj| switch (proj) {
             .deref => {
-                try thin(c.ts, s.t);
+                if (slices.fat(c.ts, s.t)) {
+                    if (s.derefs != 0) return error.GapNestedSlice;
+                } else try thin(c.ts, s.t);
                 s.t = try pointee(c.ts, s.t);
                 s.derefs += 1;
             },
@@ -113,16 +117,35 @@ pub const Slot = struct {
             },
             .index, .constant_index => {
                 s.index = try arrays.Index.of(c, s.t, proj);
-                s.t = c.ts.get(s.t).array.elem;
+                s.t = switch (c.ts.get(s.t)) {
+                    inline .array, .slice => |a| a.elem,
+                    else => return error.GapIndexProjection,
+                };
             },
-            .subslice => return error.GapSubslice,
+            .subslice => |sub| {
+                if (c.ts.tag(s.t) != .slice or s.trim != null or s.derefs != 1) return error.GapSubslice;
+                if (!sub.from_end and sub.to < sub.from) return error.InvalidSubslice;
+                s.trim = sub;
+            },
             .downcast => return error.GapDowncast,
         };
         return s;
     }
+    pub fn length(s: Slot, c: *C) !V {
+        const len = try c.read(s.id + 1);
+        if (s.trim) |sub| {
+            if (!sub.from_end) return c.b.constU64(sub.to - sub.from);
+            return c.b.sub(len, try c.b.constU64(@as(u64, sub.from) + sub.to));
+        }
+        return len;
+    }
     pub fn address(s: Slot, c: *C) !V {
-        const base = try s.baseAddress(c);
-        return if (s.index) |idx| idx.address(c, base, s.t) else base;
+        var base = try s.baseAddress(c);
+        if (s.trim) |sub| {
+            const elem = if (s.index == null) c.ts.get(s.t).slice.elem else s.t;
+            base = try c.b.add(base, try c.b.constU64(@as(u64, sub.from) * try width(c.ts, elem)));
+        }
+        return if (s.index) |idx| idx.address(c, base, s) else base;
     }
     fn baseAddress(s: Slot, c: *C) !V {
         if (s.derefs == 0) {
@@ -216,6 +239,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
                 break :blk try c.b.fnPtr(instance.id);
             }
             if (x.kind != .ptr_to_ptr and x.kind != .fn_ptr_to_ptr and x.kind != .unsafe_fn) return error.GapPointerCast;
+            if (x.kind == .ptr_to_ptr and slices.fat(c.ts, src)) break :blk try c.read((try slices.source(c, x.value)).id);
             try thin(c.ts, src);
             break :blk try c.operand(x.value);
         },

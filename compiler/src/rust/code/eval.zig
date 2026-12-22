@@ -1,5 +1,6 @@
 //! Interpreter for monomorphic, lowered bodies on little-endian 64-bit targets.
 //! Only scalar bit patterns cross the public boundary. Pointers stay in Memory.
+const slices = @import("slices.zig");
 const std = @import("std");
 const graph = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
@@ -96,14 +97,14 @@ fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
     return items[r.start..][0..r.len];
 }
 
-const Slot = struct { address: Pointer, t: ty.Ty };
+pub const Slot = struct { address: Pointer, t: ty.Ty, len: ?u64 = null };
 const Value = struct { bits: u128, t: ty.Ty };
 
 const Shape = struct { size: u64, alignment: u32, elements: u64 = 0, offsets: [2]i64 = .{ 0, 0 } };
 
 pub const Bodies = std.AutoHashMapUnmanaged(ty.Ty, *const graph.Body);
 
-const Frame = struct {
+pub const Frame = struct {
     a: A,
     ts: ty.Types,
     body: *const graph.Body,
@@ -124,7 +125,7 @@ const Frame = struct {
         }
     };
 
-    fn array(self: *Frame, t: ty.Ty) !Array {
+    pub fn array(self: *Frame, t: ty.Ty) !Array {
         if (self.ts.tag(t) != .array) return error.GapArrayType;
         const arr = self.ts.get(t).array;
         const elem = try Int.storage(self.ts, arr.elem);
@@ -146,11 +147,12 @@ const Frame = struct {
         return fields[0].term();
     }
 
-    fn pointee(self: *Frame, t: ty.Ty) !ty.Ty {
+    pub fn pointee(self: *Frame, t: ty.Ty) !ty.Ty {
         const elem = switch (self.ts.get(t)) {
             inline .ref, .ptr => |p| p.ty,
             else => return error.GapPointerType,
         };
+        if (slices.fat(self.ts, t)) return elem;
         if (self.ts.tag(elem) == .array) {
             _ = try self.array(elem);
         } else _ = try Int.storage(self.ts, elem);
@@ -158,6 +160,7 @@ const Frame = struct {
     }
 
     fn shape(self: *Frame, t: ty.Ty) !Shape {
+        if (slices.fat(self.ts, t)) return .{ .size = 16, .alignment = 8 };
         if (self.ts.tag(t) == .array) return (try self.array(t)).shape;
         if (t == ty.Ty.unit) return .{ .size = 0, .alignment = 1 };
         if (self.ts.tag(t) == .ptr or self.ts.tag(t) == .ref) {
@@ -185,12 +188,23 @@ const Frame = struct {
         self.locals[i] = try self.mem.alloc(self.a, s.size, s.alignment);
     }
 
+    fn sequence(self: *Frame, s: Slot) !Array {
+        if (s.len) |len| {
+            if (self.ts.tag(s.t) != .slice) return error.InvalidSlice;
+            const t = self.ts.get(s.t).slice.elem;
+            const elem = try Int.storage(self.ts, t);
+            const info = try layout.array(layout.primitive(self.ts.get(t).prim), len);
+            return .{ .elem = t, .len = len, .stride = elem.bytes, .shape = .{ .elements = len, .size = info.size, .alignment = info.alignment } };
+        }
+        return self.array(s.t);
+    }
     fn place(self: *Frame, p: graph.Place) !Slot {
         const i = @backingInt(p.local);
         if (i >= self.locals.len) return error.InvalidLocal;
         var slot: Slot = .{ .address = self.locals[i] orelse return error.DeadLocal, .t = self.body.locals[i].ty };
         for (try range(graph.Projection, self.body.projections, p.path)) |proj| switch (proj) {
             .deref => {
+                if (slices.fat(self.ts, slot.t)) slot.len = @intCast(try self.mem.read(try self.mem.offset(slot.address, 8), 8, 8));
                 slot.t = try self.pointee(slot.t);
                 slot.address = try self.mem.readPointer(slot.address, 8);
             },
@@ -205,14 +219,22 @@ const Frame = struct {
                 if (id >= self.locals.len) return error.InvalidLocal;
                 if (self.body.locals[id].ty != ty.Ty.prim(.usize)) return error.InvalidIndexType;
                 const n = try self.read(.{ .address = self.locals[id] orelse return error.DeadLocal, .t = .prim(.usize) });
-                slot = try (try self.array(slot.t)).at(self.mem, slot.address, @intCast(n));
+                slot = try (try self.sequence(slot)).at(self.mem, slot.address, @intCast(n));
             },
             .constant_index => |ci| {
-                const arr = try self.array(slot.t);
+                const arr = try self.sequence(slot);
                 if (ci.min_len > arr.len or ci.offset > arr.len) return error.OutOfBounds;
                 slot = try arr.at(self.mem, slot.address, if (ci.from_end) arr.len - ci.offset else ci.offset);
             },
-            .subslice => return error.GapIndexProjection,
+            .subslice => |sub| {
+                const arr = try self.sequence(slot);
+                if (slot.len == null) return error.GapSubslice;
+                if (sub.to > arr.len) return error.OutOfBounds;
+                const end = if (sub.from_end) arr.len - sub.to else sub.to;
+                if (sub.from > end) return error.OutOfBounds;
+                slot.address = try self.mem.offset(slot.address, @as(i64, sub.from) * arr.stride);
+                slot.len = end - sub.from;
+            },
             .downcast => return error.GapDowncast,
         };
         return slot;
@@ -237,7 +259,7 @@ const Frame = struct {
         if (t == ty.Ty.prim(.char) and (value > 0x10ffff or (value >= 0xd800 and value <= 0xdfff))) return error.InvalidChar;
     }
 
-    fn operand(self: *Frame, op: graph.Operand) !Value {
+    pub fn operand(self: *Frame, op: graph.Operand) !Value {
         switch (op) {
             .copy, .move => |p| {
                 const src = try self.place(p);
@@ -259,6 +281,17 @@ const Frame = struct {
         }
     }
 
+    pub fn pointerOperand(self: *Frame, op: graph.Operand) !Slot {
+        const s = switch (op) {
+            .copy, .move => |p| try self.place(p),
+            .constant => return error.GapPointerConstant,
+        };
+        _ = try self.pointee(s.t);
+        return s;
+    }
+    pub fn consume(self: *Frame, op: graph.Operand, s: Slot) !void {
+        if (op == .move) try self.mem.uninit(s.address, (try self.shape(s.t)).size);
+    }
     fn assign(self: *Frame, dst: Slot, rv: graph.Rvalue) !void {
         switch (rv) {
             .use => |op| switch (op) {
@@ -294,6 +327,7 @@ const Frame = struct {
                 } else try self.write(dst, result.bits);
             },
             .unary => |u| {
+                if (u.op == .ptr_metadata) return self.write(dst, try slices.evalLen(self, u.value));
                 const v = try self.operand(u.value);
                 if (Float.of(v.t)) |float| {
                     if (u.op != .neg or dst.t != v.t) return error.InvalidFloatOperation;
@@ -307,6 +341,7 @@ const Frame = struct {
             },
             .cast => |c| {
                 if (dst.t != c.ty) return error.InvalidCastTarget;
+                if (c.kind == .unsize or c.kind == .ptr_to_ptr) return slices.evalCast(self, dst, c);
                 const v = try self.operand(c.value);
                 const bits = switch (c.kind) {
                     .int_to_int => blk: {
@@ -341,6 +376,7 @@ const Frame = struct {
                 const src = try self.place(r.place);
                 if (try self.pointee(dst.t) != src.t) return error.InvalidReference;
                 try self.mem.writePointer(dst.address, 8, src.address);
+                if (src.len) |n| try self.mem.write(try self.mem.offset(dst.address, 8), 8, 8, n);
             },
             .size_of => |t| try self.write(dst, (try self.shape(t)).size),
             .align_of => |t| try self.write(dst, (try self.shape(t)).alignment),
@@ -355,6 +391,7 @@ const Frame = struct {
             .thread_local => return error.GapThreadLocal,
             .discriminant => return error.GapDiscriminant,
             .aggregate => |ag| {
+                if (ag.kind == .raw_ptr) return slices.evalRaw(self, dst, ag);
                 if (ag.kind != .array) return error.GapAggregate;
                 const arr = try self.array(dst.t);
                 if (ag.kind.array != arr.elem) return error.InvalidArrayElement;

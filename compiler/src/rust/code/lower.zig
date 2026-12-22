@@ -1,5 +1,6 @@
 //! Scalar Rust ABI. Registers carry zero extended low bits. Signed
 //! operations sign extend at the use, including casts.
+const slices = @import("slices.zig");
 const std = @import("std");
 const layout = @import("../layout/mod.zig");
 const graph = @import("../flow/graph.zig");
@@ -174,6 +175,7 @@ pub const Context = struct {
         return switch (op) {
             .copy, .move => |p| blk: {
                 const s = try c.slot(p);
+                if (slices.fat(c.ts, s.t)) return error.GapScalarSlice;
                 if (floats.kind(s.t) == null and !places.pointer(c.ts, s.t)) _ = try Integer.of(c.ts, s.t);
                 break :blk s.get(c);
             },
@@ -250,6 +252,7 @@ pub const Context = struct {
             try c.write(dest.id, pair_value.lo);
             return c.write(dest.id + 1, pair_value.hi);
         }
+        if (slices.fat(c.ts, dest.t)) return slices.assign(c, dest, r);
         if (places.pointer(c.ts, dest.t)) return places.assign(c, dest, r);
         if (try floats.value(c, dest.t, r)) |v| return dest.put(c, v);
         const t = try Integer.of(c.ts, dest.t);
@@ -265,7 +268,7 @@ pub const Context = struct {
             .unary => |x| switch (x.op) {
                 .neg => try t.narrow(b, try b.sub(try b.constU64(0), try c.operand(x.value))),
                 .not => try b.bitXor(try c.operand(x.value), try b.constU64(t.mask())),
-                .ptr_metadata => return error.GapMetadata,
+                .ptr_metadata => try slices.metadata(c, x.value),
             },
             .cast => |x| blk: {
                 if (x.kind != .int_to_int) return error.GapCast;

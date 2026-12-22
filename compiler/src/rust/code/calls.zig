@@ -1,6 +1,7 @@
 //! Rust passes scalar bits in machine words. Pair returns cross the call
 //! in two registers. Beyond the inline SSA limit the last argument points at
 //! the remaining words, so large signatures don't inflate every function.
+const slices = @import("slices.zig");
 const std = @import("std");
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
@@ -27,6 +28,7 @@ pub const Options = struct {
 
 fn words(ts: ty.Types, t: ty.Ty, c: bool) !u2 {
     if (t == ty.Ty.unit) return 0;
+    if (slices.fat(ts, t)) return if (c) error.GapCAggregate else 2;
     if (places.pointer(ts, t)) {
         try places.thin(ts, t);
         return 1;
@@ -367,6 +369,10 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
                 .constant => return error.GapArrayConstant,
             };
             try out.push(b, try floats.bits(b, try slot.address(c), .u64));
+        } else if (slices.fat(c.ts, item)) {
+            const src = try slices.source(c, op);
+            try out.push(b, try c.read(src.id));
+            try out.push(b, try c.read(src.id + 1));
         } else if (lower.wide(item)) {
             const pair = try c.pair(op);
             try out.push(b, pair.lo);
