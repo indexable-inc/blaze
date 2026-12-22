@@ -2,6 +2,7 @@
 //! overwritten. Solve backwards, then replay with per-root counters so a
 //! conflict test never scans the outstanding loans.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const Fault = @import("../fault.zig").Fault;
 const Origin = @import("../../body/hir.zig").Origin;
@@ -77,7 +78,7 @@ const Analysis = struct {
     aliases: std.ArrayList(Link) = .empty,
     carriers: std.ArrayList(g.Local) = .empty,
     work: std.ArrayList(usize) = .empty,
-    paths: std.AutoHashMapUnmanaged(Key, usize) = .empty,
+    paths: IdMap(Key, usize) = .empty,
     parents: std.ArrayList(usize) = .empty,
     mixed: bool = false,
     reaching: @import("origins.zig").State = .{},

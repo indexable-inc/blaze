@@ -1,5 +1,6 @@
 //! Evidence provided by the caller, associated items and existential types.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const ty = @import("../ty.zig");
 const fold = @import("../fold.zig");
 const relate = @import("../relate.zig");
@@ -27,7 +28,7 @@ fn addObject(s: anytype, set: *Set, t: Term) anyerror!void {
 const Def = @import("../../ids.zig").Def;
 const A = std.mem.Allocator;
 pub const Cache = struct {
-    entries: std.AutoHashMapUnmanaged(Term, Index) = .empty,
+    entries: IdMap(Term, Index) = .empty,
     builds: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     pub fn deinit(c: *Cache, a: A) void {
         var it = c.entries.valueIterator();
@@ -47,7 +48,7 @@ fn key(k: ty.Kind) ?Def {
 // Environment lists, aliases and objects have distinct interned ids.
 const Index = struct {
     const Row = struct { pred: Term, next: ?u32 };
-    heads: std.AutoHashMapUnmanaged(Def, u32) = .empty,
+    heads: IdMap(Def, u32) = .empty,
     rows: std.ArrayList(Row) = .empty,
 
     fn deinit(idx: *Index, a: A) void {

@@ -1,0 +1,31 @@
+#!/bin/bash
+# The edit loop on a Mac: 3-4 s from an edit to a running program, where LLVM takes 35-50.
+#   tools/fast.sh test rust.mono rust.flow     run the tests whose name contains a filter
+#   tools/fast.sh ladder ROOT --rung=bodies    run the ladder (any arguments of `zig build ladder --`)
+# Zig's own x86_64 generator, under Rosetta: programs run 2-3 times slower than native, so score whole rounds with
+# `zig build ladder-dev` and land with `zig build gate`. Tests of aarch64 code
+# generation are skipped here, and the ladder's run rung has no target.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+zig=$HOME/.local/zig-fast/zig
+want=$(shasum -a 256 "$root/tools/zig-fast/zig-0.17.1.patch" | cut -d' ' -f1)
+[ "$(cat "$HOME/.local/zig-fast/patch" 2>/dev/null)" = "$want" ] || {
+    echo "fast: this Mac has no matching fast Zig; build it once with tools/zig-fast/build.sh" >&2; exit 2; }
+export ZIG_LIB_DIR=${ZIG_LIB_DIR:-$HOME/.local/zig/lib}
+what=${1:-}; [ $# -gt 0 ] && shift
+case $what in test | ladder) ;; *) sed -n 2,6p "$0" >&2; exit 2 ;; esac
+cd "$root/compiler"
+# One output per checkout, tool and process, so that two runs do not replace each other's program.
+out=.zig-cache/fast; mkdir -p "$out"
+flags=(-fno-llvm -target x86_64-macos -lc --cache-dir .zig-cache)
+if [ "$what" = ladder ]; then
+    "$zig" build-exe "${flags[@]}" -Osafe -Mroot=src/ladder_main.zig -femit-bin="$out/ladder.$$"
+    trap 'rm -rf "$out/ladder.$$" "$out/ladder.$$.dSYM"' EXIT
+    "$out/ladder.$$" "$@"
+else
+    [ $# -gt 0 ] || { echo "fast: name at least one test filter, such as rust.mono" >&2; exit 2; }
+    filters=(); for f in "$@"; do filters+=(--test-filter "$f"); done
+    "$zig" test "${flags[@]}" -Odebug -Mroot=src/all_tests.zig "${filters[@]}" --test-runner test_runner.zig --test-no-exec -femit-bin="$out/test.$$"
+    trap 'rm -rf "$out/test.$$" "$out/test.$$.dSYM"' EXIT
+    "$out/test.$$"
+fi

@@ -1,6 +1,7 @@
 //! Pattern expectations flow from the scrutinee. An inherited shared
 //! borrow stays shared through any number of mutable references.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const h = @import("../hir.zig");
 const typed = @import("../typed.zig");
 const ty = @import("../../types/ty.zig");
@@ -260,7 +261,7 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
         .struct_ => |x| {
             if (foreign and !x.rest) return error.NonExhaustiveRecordPattern;
             _ = try @import("mod.zig").indexFields(c, v.def, v.fields);
-            var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            var seen: IdMap(u32, void) = .empty;
             defer seen.deinit(c.a);
             for (c.b.list(x.fields)) |field| {
                 const j = try @import("mod.zig").fieldIndex(c, v.def, v.fields, field.name) orelse return error.UnknownPatternField;
