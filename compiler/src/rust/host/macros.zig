@@ -47,15 +47,30 @@ pub fn defined(a: A, io: std.Io, unit: Unit) ![]const Macro {
     try symbols.init(a);
     const c = try a.create(names.Crate);
     c.* = try names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = unit.crate_name, .file = unit.root, .read = read, .edition = unit.edition, .cfg = .{ .flags = flags.items, .values = values.items, .features = unit.features } });
-    const text = try read(a, unit.root);
     const list = try registered(a, c);
     const out = try a.alloc(Macro, list.len);
     for (out, list) |*m, found| {
         const row = c.row(found.def);
-        const start = c.view(row.place.buffer).tokens.starts.?[@backingInt(c.ast(row.place.buffer).token(row.place.node))];
-        m.* = .{ .name = c.text(row.name), .kind = found.kind, .location = locate(unit.root, text, start, start, def_site) };
+        const spot = try c.find(row.place, null) orelse return error.MacroWithoutPlace;
+        m.* = .{ .name = c.text(row.name), .kind = found.kind, .location = locate(spot.file, spot.bytes, spot.offset, spot.offset, def_site) };
     }
     return out;
+}
+
+/// Whether the crate alone says what `buffer` holds. The older compiler and
+/// `defined` see nothing that a macro of a dependency writes.
+fn selfMade(c: *const names.Crate, buffer: ids.Buffer) bool {
+    var at = buffer;
+    while (true) switch (c.sources()[@backingInt(at)].from) {
+        .file => return true,
+        .call => |call| {
+            const t = c.ast(call.buffer);
+            if (t.tag(call.node) != .item_macro_call) return false;
+            const by = c.path(.{ .buffer = call.buffer, .node = t.as(.item_macro_call, call.node).path }) orelse return false;
+            if (by.res != .def or by.res.def.owner() != c.options.id) return false;
+            at = call.buffer;
+        },
+    };
 }
 
 pub const Registered = struct { def: ids.Def, kind: Kind };
@@ -70,7 +85,7 @@ pub fn registered(a: A, c: *const names.Crate) ![]const Registered {
         const found: Kind = for ([_]struct { S, Kind }{ .{ "proc_macro", .bang }, .{ "proc_macro_attribute", .attribute }, .{ "proc_macro_derive", .derive } }) |pair| {
             if (stability.attribute(c, d, pair[0]) != null) break pair[1];
         } else continue;
-        if (row.place.buffer != @as(ids.Buffer, @fromBackingInt(0))) return error.GeneratedMacroDefinition;
+        if (!selfMade(c, row.place.buffer)) return error.GeneratedMacroDefinition;
         try out.append(a, .{ .def = d, .kind = found });
     }
     return out.items;
@@ -348,7 +363,7 @@ test "rust.host macro crates list the functions their flags leave" {
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = "extern crate proc_macro; use proc_macro::TokenStream;\n#[cfg(not(old))] #[proc_macro] pub fn cfg(i: TokenStream) -> TokenStream { i }\n#[cfg(old)] #[proc_macro] pub fn gone(i: TokenStream) -> TokenStream { i }\n#[proc_macro_attribute] pub fn at(_: TokenStream, i: TokenStream) -> TokenStream { i } fn plain() {}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = "extern crate proc_macro; use proc_macro::TokenStream;\n#[cfg(not(old))] #[proc_macro] pub fn cfg(i: TokenStream) -> TokenStream { i }\n#[cfg(old)] #[proc_macro] pub fn gone(i: TokenStream) -> TokenStream { i }\nmacro_rules! made { ($n:ident) => { #[proc_macro_attribute] pub fn $n(_: TokenStream, i: TokenStream) -> TokenStream { i } } }\nmade!(at); fn plain() {}" });
     const root = try tmp.dir.realPathFileAlloc(t.io, "lib.rs", a);
     const unit = Unit{ .package = .{ .dir = std.fs.path.dirname(root).?, .name = "m", .version = "1.0.0" }, .target = .{ .kind = .proc_macro, .name = "m", .path = "lib.rs" }, .root = root, .crate_name = "m", .edition = .rust2018, .features = &.{}, .cfgs = &.{"proc_macro"}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
     const list = try defined(a, t.io, unit);
