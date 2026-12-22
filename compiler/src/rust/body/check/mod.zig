@@ -127,7 +127,10 @@ pub fn Context(comptime Q: type) type {
         adjust_at: []u32,
         changes: std.ArrayList(struct { expr: E, adjustment: t.Adjust }) = .empty,
         annotations: std.ArrayList(t.Typed.Annotation) = .empty,
+        /// Goals since the last `calls.solve`; undecided ones move to `waits`.
         pending: std.ArrayList(calls.Goal) = .empty,
+        waits: calls.Waits = .{},
+        operators: std.ArrayList(@import("operator.zig").Use) = .empty,
         defaults: std.ArrayList(T) = .empty,
         diverging: std.ArrayList(T) = .empty,
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
@@ -211,6 +214,7 @@ pub fn Context(comptime Q: type) type {
             child.const_context = true;
             child.output = expected orelse try c.fresh(.general);
             child.table = c.table;
+            child.waits.seen = c.table.journal.items.len;
             defer c.table = child.table;
             errdefer if (child.failure) |f| {
                 c.failure = f;
@@ -240,6 +244,7 @@ pub fn Context(comptime Q: type) type {
                 const p = c.q.row(child.b.owner).place;
                 try c.q.expectConst(child.b.owner, p.node, try child.finish(child.output));
             }
+            try @import("operator.zig").decide(c);
             // Keep the origin columns cold until a variable escapes writeback.
             inline for (.{ c.expr_ty, c.pat_ty, c.local_ty, c.ty_nodes }, 0..) |col, column| for (col, 0..) |*v, i| {
                 v.* = c.finish(v.*) catch |err| {
