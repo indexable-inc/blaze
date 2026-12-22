@@ -14,12 +14,14 @@ pub const package = @import("package/mod.zig");
 pub const body = @import("body/mod.zig");
 pub const hir = @import("body/hir.zig");
 pub const typed = @import("body/typed.zig");
+pub const flow = @import("flow/mod.zig");
 pub const graph = @import("flow/graph.zig");
 pub const layout = @import("layout/mod.zig");
 pub const code = @import("code/lower.zig");
 
 test {
     _ = ids;
+    _ = flow;
     _ = body;
     _ = layout;
     _ = @import("code/eval.zig");

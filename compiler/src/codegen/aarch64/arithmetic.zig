@@ -193,21 +193,25 @@ pub fn convert(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
             try code.append(allocator, enc.precision(enc.fsqrtD(0, 0), single));
             try code.append(allocator, enc.precision(enc.fmovDToGpr(rd, 0), single));
         },
-        .u64_to_f64 => {
-            try code.append(allocator, enc.ucvtfD(0, ra));
-            try code.append(allocator, enc.fmovDToGpr(rd, 0));
+        .reinterpret => {
+            if (single or func.insts.items(.ty)[lhss[i]] == .f32) {
+                try code.append(allocator, enc.andImm(rd, ra, comptime enc.LogicalImm64.lowMask(0xffffffff).?));
+            } else if (rd != ra) try code.append(allocator, enc.movReg(rd, ra));
         },
-        .i64_to_f64 => {
-            try code.append(allocator, enc.scvtfD(0, ra));
-            try code.append(allocator, enc.fmovDToGpr(rd, 0));
+        .float_resize => {
+            try code.append(allocator, enc.precision(enc.fmovGprToD(0, ra), !single));
+            try code.append(allocator, if (single) 0x1e624000 else 0x1e22c000);
+            try code.append(allocator, enc.precision(enc.fmovDToGpr(rd, 0), single));
         },
-        .f64_to_u64 => {
+        .u64_to_f64, .i64_to_f64 => {
+            const word = if (op == .u64_to_f64) enc.ucvtfD(0, ra) else enc.scvtfD(0, ra);
+            // Clear only the FP precision bit. The integer stays 64-bit.
+            try code.append(allocator, if (single) word & ~@as(u32, 1 << 22) else word);
+            try code.append(allocator, enc.precision(enc.fmovDToGpr(rd, 0), single));
+        },
+        .f64_to_u64, .f64_to_i64 => {
             try code.append(allocator, enc.fmovGprToD(0, ra));
-            try code.append(allocator, enc.fcvtzuD(rd, 0));
-        },
-        .f64_to_i64 => {
-            try code.append(allocator, enc.fmovGprToD(0, ra));
-            try code.append(allocator, enc.fcvtzsD(rd, 0));
+            try code.append(allocator, if (op == .f64_to_u64) enc.fcvtzuD(rd, 0) else enc.fcvtzsD(rd, 0));
         },
         else => unreachable,
     }

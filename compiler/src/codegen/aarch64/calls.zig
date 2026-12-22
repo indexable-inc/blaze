@@ -32,13 +32,45 @@ func: *const Function,
 mode: CodegenMode,
 locs: []const types.Loc,
 
+// SSA uses GPR homes for the raw bits. SIMD registers are live only
+// between this boundary and the actual call or return.
+pub const Cursor = struct {
+    gp: u5 = 0,
+    fp: u5 = 0,
+    stack: u32 = 0,
+
+    pub const Slot = union(enum) { gp: u5, fp: u5, stack: u32 };
+
+    pub fn next(self: *Cursor, ty: ssa.IrType) Slot {
+        if (ty == .arm_result) return .{ .gp = 8 };
+        if (ty.isFloat()) {
+            if (self.fp < 8) {
+                defer self.fp += 1;
+                return .{ .fp = self.fp };
+            }
+        } else if (self.gp < 8) {
+            defer self.gp += 1;
+            return .{ .gp = self.gp };
+        }
+        defer self.stack += 8;
+        return .{ .stack = self.stack };
+    }
+};
+
 fn arguments(self: Calls, args: []const ValueId, indirect: ?ValueId) CodegenError!void {
-    // x0..x7 and x17. No need to grow the block's phi move buffer.
-    var moves: [9]Move = undefined;
+    return self.argumentsWithResult(args, indirect, null);
+}
+
+fn argumentsWithResult(self: Calls, args: []const ValueId, indirect: ?ValueId, sret: ?ValueId) CodegenError!void {
+    var moves: [10]Move = undefined;
     for (args, 0..) |arg, index| {
         moves[index] = .{ .dst = .{ .tag = .reg, .val = @intCast(index) }, .src = self.locs[arg] };
     }
     var count = args.len;
+    if (sret) |v| {
+        moves[count] = .{ .dst = .{ .tag = .reg, .val = 8 }, .src = self.locs[v] };
+        count += 1;
+    }
     if (indirect) |target| {
         moves[count] = .{ .dst = .{ .tag = .reg, .val = SCR1 }, .src = self.locs[target] };
         count += 1;
@@ -55,7 +87,10 @@ pub const Target = union(enum) { direct: u32, indirect: ValueId };
 
 pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: Allocator, fuel_trap_patches: *std.ArrayListUnmanaged(u32), patch_allocator: Allocator, call_patches: *std.ArrayListUnmanaged(CallPatch)) CodegenError!void {
     if (target == .indirect and self.mode.isSfi()) return error.UnsupportedOp;
-    const args = self.func.callArgsOf(i);
+    const all = self.func.callArgsOf(i);
+    const pair = self.func.insts.items(.ty)[i].isPair();
+    if (pair and (self.mode.isSfi() or all.len == 0 or !self.func.pairSlot(all[0]))) return error.UnsupportedOp;
+    const args = all[@intFromBool(pair)..];
     if (self.mode.isSfi()) {
         // Charge x27 fuel proportional to stack frame size (1 unit per 16 bytes)
         // so recursive calls cannot exhaust the stack before fuel runs out.
@@ -64,17 +99,34 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
     }
     // Store overflow arguments before shuffling registers. These slots are
     // disjoint from all sources and this keeps x17 free for indirect calls.
-    if (args.len > 8 + 4096) return error.TooManyCallArgs;
-    const register_count = @min(args.len, 8);
-    for (args[register_count..], 0..) |a, slot| {
-        const src = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[a], SCR0);
-        try self.code.append(self.allocator, enc.str64Imm(src, SP, @intCast(slot)));
+    if (args.len > ssa.MAX_PARAMS) return error.TooManyCallArgs;
+    var gp: [8]ValueId = undefined;
+    var sret: ?ValueId = null;
+    var cursor: Cursor = .{};
+    const tys = self.func.insts.items(.ty);
+    for (args) |arg| {
+        const ty = if (self.mode.isSfi()) .u64 else tys[arg];
+        switch (cursor.next(ty)) {
+            .gp => |r| {
+                if (r == 8) {
+                    if (sret != null) return error.UnsupportedOp;
+                    sret = arg;
+                } else gp[r] = arg;
+            },
+            .fp => |r| {
+                const src = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[arg], SCR0);
+                try self.code.append(self.allocator, enc.precision(enc.fmovGprToD(r, src), ty == .f32));
+            },
+            .stack => |offset| {
+                const src = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[arg], SCR0);
+                try self.code.append(self.allocator, enc.str64Imm(src, SP, @intCast(offset / 8)));
+            },
+        }
     }
-
-    try self.arguments(args[0..register_count], switch (target) {
+    try self.argumentsWithResult(gp[0..cursor.gp], switch (target) {
         .direct => null,
         .indirect => |v| v,
-    });
+    }, sret);
     switch (target) {
         .indirect => try self.code.append(self.allocator, enc.blr(SCR1)),
         .direct => |callee| {
@@ -82,6 +134,22 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
             try self.code.append(self.allocator, enc.NOP);
             try call_patches.append(patch_allocator, .{ .word_idx = patch_idx, .callee = callee });
         },
+    }
+    if (pair) {
+        if (tys[i] == .pair_ff) {
+            try self.code.append(self.allocator, enc.fmovDToGpr(0, 0));
+            try self.code.append(self.allocator, enc.fmovDToGpr(1, 1));
+        } else if (tys[i] != .pair64) return error.UnsupportedOp;
+        const slot = self.locs[all[0]];
+        if (slot.tag != .stack_obj) return error.UnsupportedOp;
+        try emit.emitStoreMem(self.allocator, self.code, .store64, 0, SP, slot.val);
+        return emit.emitStoreMem(self.allocator, self.code, .store64, 1, SP, slot.val + 8);
+    }
+    if (self.mode == .native and tys[i].isFloat()) {
+        if (self.locs[i].tag == .none) return;
+        const dst = dstRegOr(self.locs[i], SCR0);
+        try self.code.append(self.allocator, enc.precision(enc.fmovDToGpr(dst, 0), tys[i] == .f32));
+        return self.result(i, dst);
     }
     try self.result(i, 0);
 }
@@ -111,7 +179,7 @@ pub fn atomic(self: Calls, i: ValueId, op: Atomic) CodegenError!void {
         .u32 => enc.ldaxr32(3, 0),
         .u16 => enc.ldaxrh(3, 0),
         .u8 => enc.ldaxrb(3, 0),
-        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2 => return error.UnsupportedOp,
+        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .arm_result, .variadic_ptr => return error.UnsupportedOp,
     });
     try self.code.append(self.allocator, switch (op) {
         .cas => if (ty == .u64) enc.cmpReg(3, 1) else enc.cmpWReg(3, 1),
@@ -129,7 +197,7 @@ pub fn atomic(self: Calls, i: ValueId, op: Atomic) CodegenError!void {
         .u32 => enc.stlxr32(4, 2, 0),
         .u16 => enc.stlxrh(4, 2, 0),
         .u8 => enc.stlxrb(4, 2, 0),
-        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2 => unreachable,
+        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .arm_result, .variadic_ptr => unreachable,
     });
     try self.code.append(self.allocator, enc.cbnzW(4, -@as(i19, @intCast(self.code.items.len - retry))));
     if (cas) {
