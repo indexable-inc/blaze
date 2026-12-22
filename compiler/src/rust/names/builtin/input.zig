@@ -275,6 +275,14 @@ fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: usiz
     return eager(c, scope, r.res.def, v, first, i + 2, last - 1, depth, scalar);
 }
 
+pub fn readInclude(a: A, read: @import("../modules.zig").Read, file: Str, path: Str, bytes: bool) !Included {
+    if (std.mem.findScalar(u8, path, 0) != null) return error.InvalidIncludePath;
+    const abs = try @import("../modules.zig").join(a, std.fs.path.dirname(file) orelse "", path);
+    const contents = try read(a, abs);
+    if (!bytes and !std.unicode.utf8ValidateSlice(contents)) return error.InvalidUtf8;
+    return .{ .file = abs, .source = contents };
+}
+
 pub const Variable = struct { key: Str, value: ?Str, diagnostic: ?Str };
 
 pub fn variable(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: usize, optional: bool) !Variable {
@@ -317,6 +325,12 @@ fn eager(c: *Crate, scope: ids.Def, d: ids.Def, v: tt.View, first: u32, begin: u
     if (std.mem.eql(u8, name, "env")) {
         const resolved = try variable(c, scope, v, begin, stop, depth + 1, false);
         return resolved.value orelse error.UndefinedEnvironmentVariable;
+    }
+    if (std.mem.eql(u8, name, "include_str")) {
+        const last = if (stop > begin and v.tokens.tags[stop - 1] == .comma) stop - 1 else stop;
+        const path = try part(c, scope, v, begin, last, depth + 1, false);
+        const file = try location(c, v.buffer, first, "file");
+        return (try readInclude(c.a, c.options.read, file, path, false)).source;
     }
     if (begin != stop) return error.UnsupportedEagerMacro;
     if (std.mem.eql(u8, name, "module_path")) return builtin.moduleName(c, c.table.enclosingModule(c.scope(scope)));
@@ -498,14 +512,17 @@ test "rust.builtin panic payloads obey the call edition and diagnostic identity"
 
 test "rust.builtin environment arguments expand keys and diagnostics before lookup" {
     const fixture = struct {
-        fn read(_: A, _: Str) !Str {
+        fn read(_: A, path: Str) !Str {
+            if (std.mem.eql(u8, path, "src/keys/name")) return "ab";
+            if (!std.mem.eql(u8, path, "src/lib.rs")) return error.UnexpectedFile;
             return
             \\#[rustc_builtin_macro(env)] macro_rules! value {()=>{}}
             \\#[rustc_builtin_macro(option_env)] macro_rules! maybe {()=>{}}
             \\#[rustc_builtin_macro(concat)] macro_rules! join {()=>{}}
             \\#[rustc_builtin_macro(compile_error)] macro_rules! reject {()=>{}}
             \\enum Choice<T> { #[lang="Some"] Present(T), #[lang="None"] Missing }
-            \\reject!(value!(join!("a","b"),"unused",));
+            \\#[rustc_builtin_macro(include_str)] macro_rules! text {()=>{}}
+            \\reject!(value!(text!(join!("keys/","name"),),"unused",));
             \\fn f(){
             \\    let _=value!(join!("b","c"),join!("bad"," key"));
             \\    let _=maybe!(join!("a","b"));
@@ -522,7 +539,6 @@ test "rust.builtin environment arguments expand keys and diagnostics before look
     try syms.init(a);
     defer syms.deinit();
     const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024, .env = &.{.{ .key = "ab", .value = "found" }} });
-    for (c.faults()) |f| std.debug.print("{s}: {s}\n", .{ @tagName(f.code), f.text });
     try t.expectEqual(2, c.faults().len);
     try t.expectEqualStrings("found", c.faults()[0].text);
     try t.expectEqualStrings("bad key", c.faults()[1].text);

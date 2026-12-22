@@ -77,17 +77,12 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
         .include, .include_bytes, .include_str => {
             if (last <= start or last - start != 1) return error.ExpectedLiteral;
             const path = try decode(a, v, start);
-            if (std.mem.findScalar(u8, path, 0) != null) return error.InvalidIncludePath;
-            const file = opts.file orelse return error.MissingLocation;
-            const read = opts.read orelse return error.MissingReader;
-            const abs = try @import("modules.zig").join(a, std.fs.path.dirname(file) orelse "", path);
-            const contents = try read(a, abs);
+            const included = try input.readInclude(a, opts.read orelse return error.MissingReader, opts.file orelse return error.MissingLocation, path, key == .include_bytes);
             if (key == .include) {
-                if (!std.unicode.utf8ValidateSlice(contents)) return error.InvalidUtf8;
-                if (opts.included) |dest| dest.* = .{ .file = abs, .source = contents };
-                return (try tt.lex(a, v.symbols, contents, v.tokens.editionAt(start))).tokens;
+                if (opts.included) |dest| dest.* = included;
+                return (try tt.lex(a, v.symbols, included.source, v.tokens.editionAt(start))).tokens;
             }
-            return string(a, v, start, contents, key == .include_bytes);
+            return string(a, v, start, included.source, key == .include_bytes);
         },
         .line, .column, .file, .module_path => {
             if (start != end) return error.UnexpectedArguments;
