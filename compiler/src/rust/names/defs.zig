@@ -204,3 +204,72 @@ pub fn constArguments(c: anytype, p: Place, seg: tree.Index, target: Def) void {
         if (c.row(d).kind == .anon_const) c.rows.items(.const_context)[d.index] = .{ .parameter = param_def };
     }
 }
+
+// Files and expansions already number their nodes densely. Keep the large
+// path answers only for nodes with a resolution. Pages never move on growth.
+pub const Places = struct {
+    const A = std.mem.Allocator;
+    const Slot = struct { owner: Def = Def.none, result: u32 = 0 };
+    const page_size = 512;
+    buffers: std.ArrayList([]Slot) = .empty,
+    pages: std.ArrayList(*[page_size]Partial) = .empty,
+    count: u32 = 0,
+
+    pub fn addBuffer(self: *Places, a: A, n: usize) !void {
+        const rows = try a.alloc(Slot, n);
+        @memset(rows, .{});
+        try self.buffers.append(a, rows);
+    }
+
+    fn slot(self: *const Places, p: Place) ?*Slot {
+        const i = @backingInt(p.buffer);
+        if (i >= self.buffers.items.len) return null;
+        const rows = self.buffers.items[i];
+        const j = @backingInt(p.node);
+        return if (j < rows.len) &rows[j] else null;
+    }
+
+    fn ensure(self: *Places, a: A, p: Place, n: usize) !*Slot {
+        if (self.slot(p)) |r| return r;
+        // cfg_attr can materialize extra attribute paths after parsing.
+        const j = @backingInt(p.node);
+        if (j >= n) return error.InvalidPlace;
+        const rows = &self.buffers.items[@backingInt(p.buffer)];
+        const old = rows.len;
+        rows.* = try a.realloc(rows.*, n);
+        @memset(rows.*[old..], .{});
+        return &rows.*[j];
+    }
+
+    pub fn get(self: *const Places, p: Place) ?Def {
+        const d = (self.slot(p) orelse return null).owner;
+        return if (d == Def.none) null else d;
+    }
+
+    pub fn put(self: *Places, a: A, p: Place, n: usize, d: Def) !void {
+        (try self.ensure(a, p, n)).owner = d;
+    }
+
+    fn answer(self: *const Places, id: u32) *Partial {
+        const i = id - 1;
+        return &self.pages.items[i / page_size][i % page_size];
+    }
+
+    pub fn path(self: *const Places, p: Place) ?Partial {
+        const id = (self.slot(p) orelse return null).result;
+        return if (id == 0) null else self.answer(id).*;
+    }
+
+    pub fn record(self: *Places, a: A, p: Place, n: usize, r: Partial) !?Partial {
+        const cell = try self.ensure(a, p, n);
+        const old = if (cell.result != 0) self.answer(cell.result).* else null;
+        if (cell.result == 0) {
+            if (self.count == std.math.maxInt(u32)) return error.TooManyResolutions;
+            if (self.count % page_size == 0) try self.pages.append(a, try a.create([page_size]Partial));
+            self.count += 1;
+            cell.result = self.count;
+        }
+        self.answer(cell.result).* = r;
+        return old;
+    }
+};
