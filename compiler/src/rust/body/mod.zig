@@ -167,6 +167,12 @@ test "rust.body expanded functions use item signatures" {
             \\fn convert(x:&Wrap)->&Pair {x}
             \\trait Assoc { type X; }
             \\fn normalize<T:Assoc<X=u8>>(x:T::X)->u8 { x }
+            \\struct Cell<T>(T);
+            \\impl<T> Cell<T>{fn pack<U>(t:T,u:U)->(T,U){(t,u)}}
+            \\fn both()->(u8,bool){ Cell::<u8>::pack::<bool>(2,true) }
+            \\trait Build<T>{fn make(t:T)->Self;}
+            \\impl Build<u32> for Pair {fn make(t:u32)->Self{Pair{x:t,y:t}}}
+            \\fn qualified()->Pair{ <Pair as Build<u32>>::make(7) }
             ;
         }
     };
@@ -195,5 +201,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(8, checked);
+    try std.testing.expectEqual(10, checked);
 }

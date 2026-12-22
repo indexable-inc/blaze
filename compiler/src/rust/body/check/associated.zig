@@ -119,9 +119,10 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
 }
 
 pub fn path(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
-    if (p.args.len > 1) return error.ExplicitPathArguments;
+    if (p.args.len > 2) return error.ExplicitPathArguments;
     const result = try value(c, e, p);
-    if (p.args.len == 1) {
+    for (p.args) |*syntax| {
+        if (syntax.on_owner and p.rest.len == 1) continue;
         const resolution = c.resolution[@backingInt(e)];
         if (resolution != .item) return error.ExplicitPathArguments;
         const def = resolution.item.def;
@@ -130,7 +131,9 @@ pub fn path(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
             .constructor => try constructorOwner(c.q, def),
             else => return error.ExplicitPathArguments,
         };
-        try explicit(c, e, owner, resolution.item.args, &p.args[0]);
+        if (syntax.on_owner and c.q.kind(def) != .constructor) return error.ExplicitPathOwner;
+        if (c.q.kind(def) == .constructor and p.args.len > 1) return error.DuplicateConstructorArguments;
+        try explicit(c, e, owner, resolution.item.args, syntax);
     }
     return result;
 }
@@ -205,6 +208,7 @@ fn typeBase(c: anytype, e: Expr, p: *const hir.Path) !T {
                 .param_type, .param_impl => c.q.typeOf(d),
                 .struct_, .union_, .enum_, .type_alias, .foreign_type => blk: {
                     const args = try calls.freshArgs(c, d);
+                    if (ownerArgs(p)) |syntax| try explicit(c, e, d, args, syntax);
                     try calls.bounds(c, e, d, args);
                     break :blk instantiate(c, d, args);
                 },
@@ -272,9 +276,16 @@ fn direct(c: anytype, e: Expr, def: Def, subject: ?T) !T {
     return resolved(c, e, def, args);
 }
 
-fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T) !T {
+fn ownerArgs(p: *const hir.Path) ?*const hir.Path.Args {
+    return if (p.args.len != 0 and p.args[0].on_owner) &p.args[0] else null;
+}
+
+fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T, p: *const hir.Path) !T {
     for ((try c.q.trait(tr)).items) |d| {
-        if (c.q.name(d) == name and isValue(c.q, d)) return direct(c, e, d, subject);
+        if (c.q.name(d) != name or !isValue(c.q, d)) continue;
+        const result = try direct(c, e, d, subject);
+        if (ownerArgs(p)) |syntax| try explicit(c, e, tr, c.resolution[@backingInt(e)].item.args, syntax);
+        return result;
     }
     return error.TraitValueMember;
 }
@@ -282,9 +293,16 @@ fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T) !T {
 fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentImpls")) return error.AssociatedFacts;
     switch (p.base) {
-        .qualified => |q| return traitPath(c, e, q.trait, name, try c.written(q.self, .{ .expr = e })),
-        .res => |r| if (r == .def and c.q.kind(r.def) == .trait) return traitPath(c, e, r.def, name, null),
+        .qualified => |q| return traitPath(c, e, q.trait, name, try c.written(q.self, .{ .expr = e }), p),
+        .res => |r| if (r == .def and c.q.kind(r.def) == .trait) return traitPath(c, e, r.def, name, null, p),
         else => {},
+    }
+    if (ownerArgs(p) != null) {
+        if (p.base != .res or p.base.res != .def) return error.ExplicitPathOwner;
+        switch (c.q.kind(p.base.res.def)) {
+            .struct_, .union_, .enum_, .type_alias, .foreign_type => {},
+            else => return error.ExplicitPathOwner,
+        }
     }
     const base = c.table.shallow(try typeBase(c, e, p));
     switch (c.ts.get(base)) {
@@ -315,7 +333,7 @@ pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.
     const all = c.ts.items(args);
     var i: usize = 0;
     for (g.own, g.start..) |param, position| {
-        if (param.synthetic) continue;
+        if (param.synthetic or (g.has_self and param.def == def)) continue;
         if (param.sort == .region and syntax.inferred_lifetimes) continue;
         const variable = all[position].term();
         const supplied = if (i == syntax.explicit.len) blk: {

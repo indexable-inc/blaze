@@ -222,14 +222,21 @@ fn Builder(comptime Names: type) type {
             for (segs, 0..) |seg, j| {
                 const suffix = tr.as(.segment, seg).args;
                 if (suffix == .none) continue;
-                if (j + 1 != segs.len) return error.GenericArguments;
-                args = try b.genericArgs(suffix, @intCast(j));
+                if (j + 2 < segs.len) return error.GenericArguments;
+                const owner = j + 1 != segs.len;
+                if (owner and b.generics.len < 2) b.generics = try b.a.alloc(h.Path.Args, 8);
+                const next = try b.genericArgs(suffix, @intCast(j));
+                next[0].on_owner = owner;
+                if (args.len == 0) args = next else {
+                    // Both adjacent argument groups live in the same slab.
+                    args = args.ptr[0..2];
+                }
             }
             const rest = try b.a.alloc(ids.Symbol, unresolved);
             for (segs[segs.len - rest.len ..], rest) |seg, *dest| dest.* = b.text(tr.token(seg));
             return b.pathStore(.{ .base = base, .args = args, .rest = rest });
         }
-        fn genericArgs(b: *B, suffix: I, segment: u32) Error![]const h.Path.Args {
+        fn genericArgs(b: *B, suffix: I, segment: u32) Error![]h.Path.Args {
             const tr = b.tree();
             if (tr.tag(suffix) != .angle_args) return error.GenericArguments;
             const nodes = tr.list(tr.as(.angle_args, suffix).args);
