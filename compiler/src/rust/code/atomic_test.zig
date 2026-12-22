@@ -84,7 +84,8 @@ fn reference(kind: Kind, int: lower.Integer, x: u64, y: u64, factor: u64) u64 {
 
 const Case = struct { atom: Atomic, id: ssa.FnId, body: g.Body };
 
-test "rust.code ordered atomic graphs return old bits and update addressable locals" {
+/// Every order and width of one operation returns the old bits and updates an addressable local.
+fn ordered(kind: Kind) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const global = try arena.allocator().create(ty.Global);
@@ -104,19 +105,17 @@ test "rust.code ordered atomic graphs return old bits and update addressable loc
         var module: ssa.Module = .{};
         var cases: std.ArrayList(Case) = .empty;
         var table: intrin.Table = .{};
-        for (std.enums.values(Kind)) |kind| {
-            if (kind == .fence and prim != .u8) continue;
-            for (std.enums.values(Order)) |order| {
-                if (!legal(kind, order)) continue;
-                errdefer std.debug.print("lower {s} {s} {s}\n", .{ @tagName(prim), @tagName(kind), @tagName(order) });
-                const atom: Atomic = .{ .kind = kind, .order = order, .failure = if (kind == .compare_exchange) .relaxed else null };
-                const item = try ts.make(.{ .fn_def = .{ .def = .fromRaw(@intCast(cases.items.len + 1)), .args = .no_args } });
-                try table.putAtomic(a, item, atom);
-                const body = try graph(a, ts, word, item, kind);
-                const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .intrinsics = &table }));
-                try @import("../../ir/opt/validate.zig").validateFunc(a, &module.functions.items[id], &module);
-                try cases.append(a, .{ .atom = atom, .id = id, .body = body });
-            }
+        if (kind == .fence and prim != .u8) continue;
+        for (std.enums.values(Order)) |order| {
+            if (!legal(kind, order)) continue;
+            errdefer std.debug.print("lower {s} {s} {s}\n", .{ @tagName(prim), @tagName(kind), @tagName(order) });
+            const atom: Atomic = .{ .kind = kind, .order = order, .failure = if (kind == .compare_exchange) .relaxed else null };
+            const item = try ts.make(.{ .fn_def = .{ .def = .fromRaw(@intCast(cases.items.len + 1)), .args = .no_args } });
+            try table.putAtomic(a, item, atom);
+            const body = try graph(a, ts, word, item, kind);
+            const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .intrinsics = &table }));
+            try @import("../../ir/opt/validate.zig").validateFunc(a, &module.functions.items[id], &module);
+            try cases.append(a, .{ .atom = atom, .id = id, .body = body });
         }
         var code = try native.publish(a, &module);
         defer code.deinit();
@@ -135,4 +134,48 @@ test "rust.code ordered atomic graphs return old bits and update addressable loc
             }
         }
     }
+}
+
+// One test per operation, so that the suite's workers share them.
+comptime {
+    std.debug.assert(std.enums.values(Kind).len == 13);
+}
+test "rust.code atomic load graphs" {
+    try ordered(.load);
+}
+test "rust.code atomic store graphs" {
+    try ordered(.store);
+}
+test "rust.code atomic fence graphs" {
+    try ordered(.fence);
+}
+test "rust.code atomic add graphs" {
+    try ordered(.add);
+}
+test "rust.code atomic sub graphs" {
+    try ordered(.sub);
+}
+test "rust.code atomic exchange graphs" {
+    try ordered(.exchange);
+}
+test "rust.code atomic bit_and graphs" {
+    try ordered(.bit_and);
+}
+test "rust.code atomic bit_or graphs" {
+    try ordered(.bit_or);
+}
+test "rust.code atomic bit_xor graphs" {
+    try ordered(.bit_xor);
+}
+test "rust.code atomic nand graphs" {
+    try ordered(.nand);
+}
+test "rust.code atomic min graphs" {
+    try ordered(.min);
+}
+test "rust.code atomic max graphs" {
+    try ordered(.max);
+}
+test "rust.code atomic compare_exchange graphs" {
+    try ordered(.compare_exchange);
 }
