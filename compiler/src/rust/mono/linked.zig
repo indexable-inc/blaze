@@ -100,7 +100,7 @@ pub fn library(a: std.mem.Allocator, q: *Worker, block: ids.Def, target: ?Target
 }
 
 /// Where the library is on the system that runs the program. Null: it is the platform's own.
-fn installed(a: std.mem.Allocator, name: S, framework: bool, target: Target) !?S {
+pub fn installed(a: std.mem.Allocator, name: S, framework: bool, target: Target) !?S {
     switch (target) {
         .apple_arm64 => {
             if (framework) return try std.fmt.allocPrint(a, "/System/Library/Frameworks/{0s}.framework/{0s}", .{name});

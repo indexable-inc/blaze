@@ -72,6 +72,9 @@ pub const Options = struct {
     outputs: []const Proc = &.{},
     /// The system libraries that its build script wanted and that are not here: the crate can be checked, not linked.
     without: []const Str = &.{},
+    /// What its build script asked to be linked, and where to look, as it wrote them.
+    links: []const Str = &.{},
+    link_dirs: []const Str = &.{},
     /// Without one, a call of a procedural macro stays a gap.
     expander: ?proc_mod.Expander = null,
     /// Shared by the crates one thread builds in turn. A crate without one makes its own in its arena.

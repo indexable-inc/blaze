@@ -15,6 +15,7 @@ const Settled = @import("settled.zig").Settled;
 const library_names = @import("library_names.zig");
 const Team = @import("../fast/team.zig").Team;
 const ids = @import("../rust/ids.zig");
+const archives = @import("archives.zig");
 const mono = @import("../rust/mono/mod.zig");
 const confined = @import("confined.zig");
 const executable = @import("../codegen/executable.zig");
@@ -314,7 +315,12 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
         return null;
     }
     const start = now();
-    var product: mono.Product = .{ .target = target.convention() };
+    var absent: ?archives.Missing = null;
+    var product: mono.Product = .{ .target = target.convention(), .archives = try archives.find(a, io, root, &absent) };
+    if (absent) |x| {
+        try w.print("not built: `{s}`: the build script of `{s}` asks for lib{s}.a, which is in none of the directories that it names\n", .{ root.options.name, x.crate, x.library });
+        return null;
+    }
     mono.fromDatabase(a, db, root, workers, &product, null) catch |err| {
         try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err), stopped);
         return null;

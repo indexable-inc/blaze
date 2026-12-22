@@ -495,6 +495,13 @@ pub const Plan = struct {
                 try values.append(a, .{ .key = flag[0..eq], .value = std.mem.trim(u8, flag[eq + 1 ..], "\"") });
             } else try flags.append(a, flag);
         }
+        var links: std.ArrayList(Str) = .empty;
+        var link_dirs: std.ArrayList(Str) = .empty;
+        if (given) |o| for (o.ordered) |item| switch (item) {
+            .link_lib => |text| try links.append(a, text),
+            .link_search => |text| try link_dirs.append(a, text),
+            .cfg, .env, .err, .metadata, .rerun_path, .rerun_env, .warning, .check_cfg, .link_arg => {},
+        };
         const env = try a.alloc(@import("names/builtin.zig").Env, u.env.len);
         for (env, u.env) |*out, v| out.* = .{ .key = v.name, .value = v.value };
         return .{
@@ -508,6 +515,8 @@ pub const Plan = struct {
             .cfg = .{ .flags = flags.items, .values = values.items, .features = u.features },
             .deps = deps.items,
             .without = if (given) |o| o.without else &.{},
+            .links = links.items,
+            .link_dirs = link_dirs.items,
             .env = env,
             .expander = if (p.macros) |m| try m.expander(a, p.units, p.built, index, u.env, given) else null,
             .name = u.crate_name,

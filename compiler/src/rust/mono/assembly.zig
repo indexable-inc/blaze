@@ -156,12 +156,10 @@ pub const Block = struct {
         for (list, result) |ref, *to| {
             const s: Symbol = if (ref.symbol < b.symbols.items.len) try symbol(queue, b.symbols.items[ref.symbol].item, depth) else outside: {
                 const name = b.o.outside.items[ref.symbol - b.o.symbols];
-                if (try queue.globals.demand(queue, name, depth)) |id| break :outside .{ .function = id };
-                const d = try queue.dispatch.routine(queue, name) orelse {
+                break :outside try provided(queue, name, depth) orelse {
                     queue.out.fault = try std.fmt.allocPrint(queue.a, "GapExternalAssemblySymbol {s}", .{name});
                     return error.GapExternalAssemblySymbol;
                 };
-                break :outside try symbol(queue, d, depth);
             };
             to.* = .{
                 .at = ref.at,
@@ -312,6 +310,12 @@ const Symbol = union(enum) {
     external: u32,
 };
 
+/// What the program itself defines under a name that a linker would see.
+pub fn provided(queue: anytype, name: []const u8, depth: u32) !?Symbol {
+    if (try queue.globals.demand(queue, name, depth)) |id| return .{ .function = id };
+    return try symbol(queue, try queue.dispatch.routine(queue, name) orelse return null, depth);
+}
+
 fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
     if (queue.q.kind(d) == .static) {
         try queue.bind(d, depth);
@@ -346,7 +350,7 @@ pub fn function(queue: anytype, machine: ssa.Machine, sig: T, depth: u32) !T {
     return key;
 }
 
-fn register(queue: anytype, m: *const ssa.Machine, sig: T, depth: u32) !T {
+pub fn register(queue: anytype, m: *const ssa.Machine, sig: T, depth: u32) !T {
     const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
     // Item 0 of the crate past the last is the bounds check. The number of a job is unique too.
     const def = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), n + 1);

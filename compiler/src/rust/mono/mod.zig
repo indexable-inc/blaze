@@ -41,6 +41,7 @@ pub const record = @import("record.zig");
 const places = @import("../code/places.zig");
 const slices = @import("../code/slices.zig");
 const witness = @import("../types/witness.zig");
+pub const Archive = @import("natives.zig").Archive;
 pub const unlinked = @import("linked.zig").unlinked;
 pub const foreign_fixture = @embedFile("foreign.rs");
 pub const start_fixture = @embedFile("start.rs");
@@ -65,6 +66,8 @@ pub const Product = struct {
     target: ?ssa.convention.Target = ssa.convention.host,
     /// What the target declares, for a file compiled on its own.
     cfg: []const @import("../names/cfg.zig").Value = &.{},
+    /// What build scripts made for the program to link.
+    archives: []const Archive = &.{},
     entry: ssa.FnId = 0,
     module: ssa.Module = .{},
     /// What each function of `module` was made from.
@@ -1347,8 +1350,21 @@ pub const Queue = struct {
         try self.sections.place(self, null);
         var i: usize = 0;
         while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
+        var held: []const ssa.DataPointer = &.{};
+        if (self.out.archives.len != 0) {
+            const Natives = @import("natives.zig").Natives;
+            var natives: Natives = try .init(self);
+            while (true) {
+                try natives.settle(self);
+                if (i == self.jobs.items.len) break;
+                while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
+            }
+            held = try natives.place(self);
+            while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
+        }
         try @import("effects/mod.zig").check(self);
         try self.pool.finish(&self.ids);
+        try self.out.module.mergeDataPointers(self.a, held);
         const n = self.jobs.items.len;
         try self.out.module.functions.resize(self.a, n);
         const owners = try self.a.alloc(Def, n);
