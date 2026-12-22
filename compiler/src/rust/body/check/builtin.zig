@@ -21,7 +21,7 @@ pub fn assembly(c: anytype, x: *const h.Asm) anyerror!T {
             }
         },
         .const_ => |d| {
-            const value = if (c.q.kind(d) == .anon_const) try c.anonymous(d, null) else try c.q.typeOf(d);
+            const value = if (c.q.kind(d) == .anon_const) c.table.shallow(try c.anonymous(d, null)) else try c.q.typeOf(d);
             if (c.ts.tag(value) == .infer and c.ts.get(value).infer.kind == .int) continue;
             if (!ops.integer(ops.class(c.ts, value))) return error.AssemblyConstantType;
         },
@@ -132,23 +132,36 @@ pub fn offset(c: anytype, e: h.Expr, x: @FieldType(h.Node, "offset_of")) anyerro
     return .usize;
 }
 
-// Item type queries address nodes in the owner's buffer. Macro input
-// paths live in their own buffer and must use its resolution instead.
-pub fn expandedType(c: anytype, place: @import("../../names/defs.zig").Place) anyerror!T {
-    const tree = &c.q.src(c.b.owner, place).tree;
-    if (tree.tag(place.node) != .ty_path) return error.ExpandedBodyType;
-    const p = tree.as(.ty_path, place.node).path;
-    const x = tree.as(.path, p);
-    for (tree.list(x.segments)) |segment| if (tree.as(.segment, segment).args != .none) return error.ExpandedTypeArguments;
-    const r = c.q.db.crates[c.b.owner.crate].path(.{ .buffer = place.buffer, .node = p }) orelse return error.UnresolvedExpandedType;
-    if (r.unresolved != 0) return error.ExpandedAssociatedType;
-    return switch (r.res) {
-        .prim => |prim| .prim(prim),
-        .def => |d| switch (c.q.kind(d)) {
-            .param_type => c.q.param(d),
-            .struct_, .enum_, .union_, .type_alias => if ((try c.q.generics(d)).count() == 0) c.q.typeOf(d) else error.ExpandedTypeParameters,
-            else => error.ExpandedTypeItem,
+// Item projection search reads where-clause indices from the owner's
+// declaration. They cannot index an expansion buffer, even for a nested
+// generic argument. Explicit qualifications do not search those clauses.
+pub fn checkBuffer(c: anytype, place: @import("../../names/defs.zig").Place, depth: u16) anyerror!void {
+    if (depth >= 256) return error.BodyTypeDepth;
+    const tree = @import("../../syntax/tree.zig");
+    const tr = &c.q.src(c.b.owner, place).tree;
+    const expanded = place.buffer != c.q.row(c.b.owner).place.buffer;
+    switch (tr.get(place.node)) {
+        .ty_macro => {
+            const out = c.q.db.crates[c.b.owner.crate].output(place) orelse return error.UnexpandedBodyType;
+            try checkBuffer(c, out, depth + 1);
         },
-        else => error.ExpandedTypePath,
-    };
+        inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ref, .ty_ptr, .ty_slice, .ty_array, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
+            if (tag == .path and expanded) {
+                if (x.qself != .none) {
+                    if (x.trait_len == 0 or x.segments.len != x.trait_len + 1) return error.ExpandedAssociatedType;
+                } else {
+                    const part = c.q.db.crates[c.b.owner.crate].path(place) orelse return error.UnresolvedExpandedType;
+                    if (part.unresolved != 0) return error.ExpandedAssociatedType;
+                }
+            }
+            inline for (comptime std.meta.fieldNames(@TypeOf(x))) |field| {
+                const child = @field(x, field);
+                if (@TypeOf(child) == tree.List) {
+                    for (tr.list(child)) |n| try checkBuffer(c, .{ .buffer = place.buffer, .node = n }, depth + 1);
+                }
+                if (@TypeOf(child) == tree.Index and child != .none) try checkBuffer(c, .{ .buffer = place.buffer, .node = child }, depth + 1);
+            }
+        },
+        else => {},
+    }
 }
