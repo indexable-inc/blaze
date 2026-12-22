@@ -331,12 +331,12 @@ test "rust.items match closed constant arguments by resolved expression" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_][]const u8{ "u8", "u16" }, 0..) |arg, i| {
+    for ([_][]const u8{ "2", "4" }, 0..) |arg, i| {
         var db = try database(a, try std.mem.concat(a, u8, &.{
-            "#[lang=\"sized\"] trait S {} const fn f<T>()->usize { 1 } trait A<T> { fn g(t:T); } ",
-            "impl A<[u8; {f::<u8>() / 2}]> for u32 { fn g(t:[u8; {f::<",
+            "#[lang=\"sized\"] trait S {} const fn f<T>(n:usize)->usize { n } trait A<T> { fn g(t:T); } ",
+            "impl A<[u8; {f::<u8>(2) / 2}]> for u32 { fn g(t:[u8; {f::<u8>(",
             arg,
-            ">() / 2}]) {} }",
+            ") / 2}]) {} }",
         }));
         var q = db.worker(a, 0);
         errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
@@ -405,4 +405,24 @@ test "rust.items strict specialization inherits methods and forbids final overri
         count += 1;
     }
     try t.expectEqual(3, count);
+}
+
+test "rust.items compare abstract projections through a supertrait impl" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\#[lang="sized"] trait S {}
+        \\trait A { type X; }
+        \\trait B: A { fn f(&self) -> Self::X; }
+        \\struct W<T>(T);
+        \\impl<T:A> A for W<T> { type X=T::X; }
+        \\impl<T:A> B for W<T> { fn f(&self) -> T::X { loop {} } }
+    );
+    var q = db.worker(a, 0);
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    try q.buildIndex();
+    for (db.definitions) |d| {
+        if (q.kind(d) == .impl) try items.check.wellFormed(&q, d);
+    }
 }

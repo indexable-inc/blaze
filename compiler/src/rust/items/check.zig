@@ -142,6 +142,50 @@ fn matchesBinder(table: *types.infer.Table, left: ty.List, actual: u32, right: t
     return try table.resolve(provided) == expected;
 }
 
+// Reveal the selected supertrait's final definition once. Its result may
+// itself be an abstract projection that both signatures use identically.
+fn SuperTypes(comptime Q: type) type {
+    return struct {
+        solver: *types.solve.Solver(Q),
+        self: ty.Ty,
+        seen: std.AutoHashMapUnmanaged(ty.Term, ty.Term) = .empty,
+        depth: usize = 0,
+
+        pub fn visit(v: *@This(), t: ty.Term) anyerror!ty.Term {
+            const s = v.solver;
+            const ts = s.ts;
+            if (!ts.flags(t).has_alias) return t;
+            if (v.seen.get(t)) |prior| return prior;
+            if (v.depth >= 256) return error.FoldOverflow;
+            v.depth += 1;
+            defer v.depth -= 1;
+            const result = if (ts.tag(t) == .alias) try v.reveal(t) else try types.fold.mapChildren(ts, t, v);
+            try v.seen.put(s.table.a, t, result);
+            return result;
+        }
+
+        fn reveal(v: *@This(), t: ty.Term) anyerror!ty.Term {
+            const s = v.solver;
+            const ts = s.ts;
+            const p = ts.get(t).alias;
+            if (p.kind != .projection or ts.flags(p.args).outer != 0) return t;
+            const args = ts.items(p.args);
+            if (args.len == 0 or args[0].term() != v.self) return t;
+            const tr = s.q.parent(p.def) orelse return t;
+            if (args.len != (try s.q.generics(tr)).count()) return t;
+            const inst = s.selectImpl(tr, p.args) catch |err| switch (err) {
+                error.AmbiguousImpl => return t,
+                else => return err,
+            } orelse return t;
+            if (ts.flags(inst.args).has_infer) return t;
+            const imp = try s.q.impl(inst.def);
+            const member = imp.provides(s.q, p.def) orelse return t;
+            if (s.q.node(member).item_type.flags.is_default or s.q.node(inst.def).item_impl.flags.is_default) return t;
+            return types.fold.subst(ts, try s.q.typeOf(member), inst.args);
+        }
+    };
+}
+
 fn matchesMethod(q: anytype, owner: Def, left: ty.Term, actual: u32, right: ty.Term, required_count: u32) !bool {
     var local: ty.Types.Local = undefined;
     const a = q.query_scratch orelse q.types.allocator();
@@ -170,8 +214,11 @@ fn matchesMethod(q: anytype, owner: Def, left: ty.Term, actual: u32, right: ty.T
     defer a.free(env);
     for (env, predicates) |*arg, pred| arg.* = .of(.ty, pred);
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, try table.ts.list(env));
-    var lhs = left;
-    var rhs = right;
+    var supers: SuperTypes(@TypeOf(q)) = .{ .solver = &solver, .self = (try q.impl(owner)).self };
+    defer supers.seen.deinit(a);
+    var lhs = try supers.visit(left);
+    var rhs = try supers.visit(right);
+    if (lhs == rhs) return true;
     if ((try solver.normalize(&lhs)).status != .yes or (try solver.normalize(&rhs)).status != .yes) return error.MethodNormalization;
     return lhs == rhs or (actual != 0 and try matchesBinder(&table, lhs, actual, rhs, required_count));
 }
