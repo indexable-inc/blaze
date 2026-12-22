@@ -5,6 +5,7 @@ const ids = @import("../../ids.zig");
 const defs = @import("../../names/defs.zig");
 const q = @import("../../items/query.zig");
 const ty = @import("../ty.zig");
+const match = @import("../match.zig");
 const infer = @import("../infer.zig");
 const root = @import("root.zig");
 const Def = ids.Def;
@@ -221,6 +222,8 @@ pub const World = struct {
         tr: Def,
         key: q.SelfKey,
         i: u8 = 128,
+        want: match.Shape = .{},
+        pub fn learn(_: *Iterator, _: match.Shape) void {}
         pub fn next(it: *Iterator) ?Def {
             while (it.i < it.w.end) {
                 const i = it.i;

@@ -336,32 +336,6 @@ test "serial and pipelined hash probe throughput and parity" {
     }
 }
 
-pub const APPLE_CACHE_LINE_BYTES = 128;
 pub inline fn prefetchRead(ptr: anytype) void {
     @prefetch(ptr, .{ .rw = .read, .locality = 3, .cache = .data });
-}
-
-/// Retain indices across table growth. Push nulls to drain.
-pub fn Batch8Prefetch(comptime T: type) type {
-    return struct {
-        slots: [8]?T = @splat(null),
-        head: u3 = 0,
-
-        pub inline fn push(self: *@This(), value: ?T) ?T {
-            const ready = self.slots[self.head];
-            self.slots[self.head] = value;
-            self.head +%= 1;
-            return ready;
-        }
-    };
-}
-
-test "Batch8Prefetch delays eight indices and drains partial tails" {
-    for (0..26) |len| {
-        var ring: Batch8Prefetch(usize) = .{};
-        for (0..len + 8) |i| {
-            const ready = ring.push(if (i < len) i else null);
-            try std.testing.expectEqual(if (i < 8) null else @as(?usize, i - 8), ready);
-        }
-    }
 }
