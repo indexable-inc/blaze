@@ -28,7 +28,8 @@ pub const Record = struct {
 
     /// Its fields, if any, hold no bytes either.
     pub fn emptyRecord(rec: Record) bool {
-        return rec.enumeration == null and rec.info.size == 0 and rec.info.metadata == .none;
+        if (rec.enumeration) |e| return e.info.size == 0 and e.payload == null and !e.memory;
+        return rec.info.size == 0 and rec.info.metadata == .none;
     }
     /// One or two scalar fields that fill registers without a memory copy.
     pub fn scalars(rec: Record, ts: ty.Types) bool {
@@ -90,31 +91,9 @@ pub const Record = struct {
 };
 
 /// A record whose fields travel as scalar words.
-pub fn pair(ts: ty.Types, table: ?*const Table, t: ty.Ty, c: bool) !Record {
+pub fn pair(ts: ty.Types, table: ?*const Table, t: ty.Ty) !Record {
     const record = try lookup(table, t);
-    if (c and !record.c) return error.GapCRepresentation;
-    if (!record.scalars(ts)) return if (c) error.GapCAggregate else error.ExpectedScalarRecord;
-    return record;
-}
-
-pub fn banks(ts: ty.Types, table: ?*const Table, t: ty.Ty, target: lower.calls.Target) !ssa.IrType {
-    if (ts.tag(t) != .adt or target == .win64) return .pair64;
-    const rec = try pair(ts, table, t, true);
-    if (rec.singles()) return .pair_ff;
-    const fields = rec.fields;
-    const f = ty.Ty.prim(.f64);
-    if (fields[0] == f and fields[1] == f) return .pair_ff;
-    if (target != .sysv) return .pair64;
-    if (fields[0] == f) return .pair_fi;
-    if (fields[1] == f) return .pair_if;
-    return .pair64;
-}
-pub fn read(c: *C, op: g.Operand) !Pair {
-    return switch (try values.read(c, op)) {
-        .word => |v| .{ .lo = v, .hi = ssa.NONE },
-        .pair => |p| p,
-        .none, .memory => error.ExpectedScalarRecord,
-    };
+    return if (record.scalars(ts)) record else error.ExpectedScalarRecord;
 }
 
 pub fn fieldHome(c: *C, rec: Record, base: V, index: usize) !@import("places.zig").Home {
@@ -136,7 +115,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or adt.active_field != null) return error.InvalidRecord;
             const fields = try lower.range(g.Operand, c.body.operands, ag.fields);
             if (rec.emptyRecord()) return;
-            if (!rec.scalars(c.ts)) return values.aggregate(c, dest, fields);
+            if (!rec.scalars(c.ts)) return values.aggregate(c, dest, fields, rec.fields, rec.info.offsets);
             var parts: [2]V = @splat(ssa.NONE);
             for (fields, rec.fields, parts[0..fields.len]) |op, t, *v| {
                 if (try c.operandType(op) != t) return error.InvalidField;
@@ -258,7 +237,7 @@ pub fn evalAggregate(self: *eval.Frame, dst: eval.Slot, ag: @FieldType(g.Rvalue,
     try evalFields(self, dst, ag.fields, rec.fields, rec.info.offsets);
 }
 /// An operand may read the destination, so build the value beside it.
-fn evalFields(self: *eval.Frame, dst: eval.Slot, ops: g.Range, fields: []const ty.Ty, offsets: []const u64) !void {
+pub fn evalFields(self: *eval.Frame, dst: eval.Slot, ops: g.Range, fields: []const ty.Ty, offsets: []const u64) !void {
     const operands = try lower.range(g.Operand, self.body.operands, ops);
     if (operands.len != fields.len) return error.InvalidRecord;
     const info = try self.shape(dst.t);

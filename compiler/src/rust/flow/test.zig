@@ -263,6 +263,7 @@ test "rust.flow callable parameters take one argument tuple" {
         .{ .refused, "fn f<'a,F:FnMut(&'a i32)>(mut g:F,x:i32) {g(&x)}", 597 },
         .{ .refused, "fn f<'a,T:P<'a>>(mut t:T,x:i32) {t.put(&x)} trait P<'a>{fn put(&mut self,x:&'a i32);}", 597 },
         .{ .refused, "fn f<'a,T:Q<V=&'a i32>>(mut t:T,x:i32) {t.put(&x)} trait Q{type V; fn put(&mut self,x:Self::V);}", 597 },
+        .{ .refused, "fn f(mut t:U,x:i32) {t.put(&x)} struct U; trait P<'a>{fn put(&mut self,x:&'a i32);} impl P<'static> for U{fn put(&mut self,x:&'static i32){}}", 597 },
         .{ .refused, "fn f<F:FnMut(&'static i32)>(mut g:F,x:i32) {g(&x)}", 597 },
         .{ .refused, "fn f<F:Fn(&mut i32,&i32)>(g:F,mut x:i32) {g(&mut x,&x)}", 502 },
     });

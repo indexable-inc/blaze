@@ -9,6 +9,8 @@ applicable stages work and link the exact Zig test name to its file.
 
 | Feature | Written form | State | Test |
 |---|---|---|---|
+| Omitted type | `.Foo`, `.Foo(x)`, `.Foo { a }`, `.{ a: 1, .. }` in expressions and patterns, every edition; the expected type's variants, inherent constants and inherent functions only. `return .Foo` and `break .Foo` need the blaze edition, where older ones read a field access; after a block statement `.foo` is still a method call; a constant is refused as a pattern | syntax, body, flow | [rust.ext_safe a path without its type takes the expected type](safe/test.zig) |
+| Default field values | `struct S { a: i32 = 1 }`, `S { .. }`; not for enum variants | names, body, flow | [rust.ext_safe a path without its type takes the expected type](safe/test.zig) |
 | Edition | `edition = "blaze-2026.11"` | done | [rust.ext_types edition](types/edition.zig) |
 | Error unions | `A \| B` | syntax, names, items, body | [rust.ext_types canonical sets and injection paths](types/unions.zig) |
 | Union widening | `f()?`, coercion | body, flow | [rust.ext_types canonical sets and injection paths](types/unions.zig) |
@@ -20,7 +22,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Capability parameters | `fn f() using a: A {}` | pending | — |
 | Capability bindings | `with a = value { f() }` | pending | — |
 | Named implementations | `impl W: Trait for T {}`; impls of one name in one scope form one witness, and supertraits must be written out, not derived | syntax, names, items, body | [rust.ext_types named impls are refused by name](types/witness.zig) |
-| Witness types | `T via W`; inherent methods and fields need a conversion to `T` first | syntax, names, items, body, flow; code refuses the cast by name | [rust.ext_types witnesses never meet another impl](types/witness.zig) |
+| Witness types | `T via W`; inherent methods and fields need a conversion to `T` first | syntax, names, items, body, flow, code; a trait object made from one is refused (`GapWitnessObject`) | [rust.ext_types a witness runs its own impl](types/witness.zig) |
 | Scoped selection | `with W { f(x) }` | pending | — |
 | Witness conversion | `#[blaze::converts(T)]` | pending | — |
 | Implementation capabilities | `impl W: Trait for T using log: Log {}` | pending | — |
@@ -68,10 +70,14 @@ applicable stages work and link the exact Zig test name to its file.
 | Canonical encoding | `#![blaze::canonical_cbor]` | pending | — |
 | Policy fields | `#[blaze::policy]` | pending | — |
 | Pairing | `#[blaze::pairs_with]` | pending | — |
-| Check elimination | `#[blaze::checkfree]` | pending | — |
+| Checked arithmetic | in the blaze edition `a + b` and `a[i]` compile only when proved; a function with `/ {panic}` may keep an index or division check, never an overflow | flow; the proof removes the check | [rust.ext_safe arithmetic and indexing are proved or refused](safe/test.zig) |
+| No silent panic | in the blaze edition a function without a row does not panic; tests may | instance check | [rust.ext_safe a function does not panic unasked](safe/test.zig) |
+| Named hazards | `unsafe(ptr \| bounds) { }`, `unsafe(ffi) fn f()`; required in the blaze edition, allowed in all | syntax, items, body | [rust.ext_safe a grant allows only the hazards it names](safe/test.zig) |
+| Complete enum matches | no `_` arm over a finite enum in the blaze edition | body | [rust.ext_safe a match on a finite enum names every variant](safe/test.zig) |
+| Check elimination | `#[blaze::checkfree]`: merged into checked arithmetic | flow | [rust.ext_safe arithmetic and indexing are proved or refused](safe/test.zig) |
 | Invariants | `#[blaze::invariant(...)]` | pending | — |
 | Proven unreachable | `blaze::unreachable!()` | pending | — |
-| Overflow lint | `blaze::implicit_overflow` | pending | — |
+| Overflow lint | `blaze::implicit_overflow`: merged into checked arithmetic | flow | [rust.ext_safe arithmetic and indexing are proved or refused](safe/test.zig) |
 | Cast lint | `blaze::lossy_as` | pending | — |
 | Theorems | `#[blaze::theorem]` | pending | — |
 | Verification clauses | `requires`, `ensures`, `decreases`, `recommends` | pending | — |

@@ -253,7 +253,10 @@ pub const Context = struct {
         }
         if (dest.t != ty.Ty.unit and c.ts.tag(dest.t) == .tuple and r == .aggregate) {
             if (r.aggregate.kind != .tuple) return error.InvalidPair;
-            if (!values.registerTuple(c.ts, dest.t)) return values.aggregate(c, dest, try range(graph.Operand, c.body.operands, r.aggregate.fields));
+            if (!values.registerTuple(c.ts, dest.t)) {
+                const rec = try records_api.lookup(c.records, dest.t);
+                return values.aggregate(c, dest, try range(graph.Operand, c.body.operands, r.aggregate.fields), rec.fields, rec.info.offsets);
+            }
             const elements = c.ts.items(c.ts.get(dest.t).tuple.elems);
             if (r.aggregate.fields.len != 2) return error.InvalidPair;
             const operands = try range(graph.Operand, c.body.operands, r.aggregate.fields);

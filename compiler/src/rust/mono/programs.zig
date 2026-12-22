@@ -2,6 +2,34 @@
 //! with the pinned sources and with rustc and compares every output.
 const Program = struct { name: []const u8, body: []const u8 };
 
+/// Programs that call a published crate. Its code is not ours, so both
+/// executables run confined, print what they find and exit with zero.
+pub const Packaged = struct { package: []const u8, extern_name: []const u8, body: []const u8 };
+pub const put =
+    \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
+    \\fn put(n: i32) { let mut d = 1; while n / d > 9 { d *= 10; } while d != 0 { unsafe { putchar(48 + n / d % 10); } d /= 10; } unsafe { putchar(10); } }
+    \\
+;
+pub const packaged = [_]Packaged{
+    .{ .package = "equivalent-1.0.3", .extern_name = "equivalent", .body =
+    \\use equivalent::Equivalent;
+    \\struct Id(u32);
+    \\struct Row { id: u32, size: i32 }
+    \\impl Equivalent<Row> for Id { fn equivalent(&self, row: &Row) -> bool { self.0 == row.id } }
+    \\fn size<Q: ?Sized + Equivalent<Row>>(q: &Q, a: &Row, b: &Row) -> i32 { if q.equivalent(a) { a.size } else if q.equivalent(b) { b.size } else { 0 } }
+    \\fn same<Q: ?Sized + Equivalent<K>, K: ?Sized>(q: &Q, k: &K) -> i32 { q.equivalent(k) as i32 }
+    \\fn run() -> i32 {
+    \\    let (a, b) = (Row { id: 4, size: 10 }, Row { id: 9, size: 254 });
+    \\    put(size(&Id(4), &a, &b));
+    \\    put(size(&Id(9), &a, &b));
+    \\    put(size(&Id(5), &a, &b));
+    \\    put(same(&7, &7) * 100 + same(&7, &8) * 10 + 1);
+    \\    put(same("key", "key") * 1000 + same("key", "kez") * 100 + same("key", "keys") * 10 + 2);
+    \\    0
+    \\}
+    },
+};
+
 /// Std is linked, but only what `main` reaches becomes code.
 pub const head = "#![no_main]\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }\n";
 pub const all = [_]Program{
