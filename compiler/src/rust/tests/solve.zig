@@ -1464,12 +1464,16 @@ test "rust.body a negated value and an array's later elements know the type that
 }
 
 test "rust.body a pattern can name its enum through a trait or an alias" {
-    var t: Table = .{ .after = "#[lang=\"sized\"] trait Z{} trait Ent{type C;} trait Mo{type E:Ent;fn g(&self,c:<Self::E as Ent>::C)->u8;} enum Col<T>{Id,Nm,V(T)} struct En; impl Ent for En{type C=Col<u8>;} type Al=<En as Ent>::C;" };
+    var t: Table = .{ .after = "#[lang=\"sized\"] trait Z{} trait Ent{type C;} trait Mo{type E:Ent;fn f(&self,c:<Self::E as Ent>::C)->u8;} enum Col<T>{Id,Nm,V(T)} struct En; impl Ent for En{type C=Col<u8>;} type Al=<En as Ent>::C;" };
     t.row("fn f(c:Col<u8>)->u8{match c{<En as Ent>::C::Id=>1,<En as Ent>::C::Nm=>2,Al::V(x)=>x}}", null);
     t.row("fn f(c:&Col<u8>)->u8{match c{<En as Ent>::C::Id=>1,Al::Nm=>2,_=>3}}", null);
     t.row("fn f(c:Col<u8>)->u8{match c{<En as Ent>::C::Id=>1,Al::V(x)=>x}}", .non_exhaustive);
     t.row("fn f(c:Col<u16>)->u8{match c{<En as Ent>::C::Id=>1,_=>2}}", .mismatched_types);
-    t.row("fn f(){} struct Md; impl Mo for Md{type E=En;fn g(&self,c:<Self::E as Ent>::C)->u8{match c{<Self::E as Ent>::C::Id=>1,_=>3}}}", null);
+    t.row("impl Mo for Md{type E=En;fn f(&self,c:<Self::E as Ent>::C)->u8{match c{<Self::E as Ent>::C::Id=>1,_=>3}}} struct Md;", null);
+    const to = " enum Co{V(u8),W{x:u8},A} enum Pk{V} trait To{type C; fn f(c:Self::C)->u8;}";
+    t.row("impl To for Pk{type C=Co; fn f(c:Self::C)->u8{match c{Self::C::A=>1,Self::C::V(x)=>x,Self::C::W{x}=>x}}}" ++ to, null);
+    t.row("impl To for Pk{type C=Co; fn f(c:Self::C)->u8{match c{Self::C::A=>1}}}" ++ to, true);
+    t.row("impl To for Pk{type C=Co; fn f(c:Self::C)->u8{match c{Self::C::A=>1,Self::C::V(x)=>g(x),_=>2}}} fn g(b:bool)->u8{0}" ++ to, true);
     try t.end();
 }
 

@@ -190,8 +190,16 @@ fn named(c: anytype, pat: h.Pat) !?*const h.Path {
 }
 
 /// Whether a path without fields names a constant. A variant hides an associated constant.
+/// `Self::Column::Id`: an associated type names the enum. A constructor or a constant right below the base is found without one.
+fn throughType(path: *const h.Path) bool {
+    return path.rest.len > 1 and path.base != .lang and path.base != .expected;
+}
+
 fn isConstant(c: anytype, e: h.Expr, path: *const h.Path) !bool {
-    const owner: Def = switch (path.base) {
+    const owner: Def = if (throughType(path)) blk: {
+        const t = c.ts.get((try associated.before(c, e, path)).ty);
+        break :blk if (t == .adt) t.adt.def else return true;
+    } else switch (path.base) {
         .res => |r| switch (r) {
             .def => |d| switch (c.q.kind(d)) {
                 .const_, .assoc_const, .param_const, .trait, .param_type, .param_impl => return true,
@@ -215,14 +223,10 @@ fn isConstant(c: anytype, e: h.Expr, path: *const h.Path) !bool {
             const t = c.ts.get(try calls.normalized(c, try c.lowered(node)));
             break :blk if (t == .adt) t.adt.def else return true;
         },
-        .qualified => blk: {
-            if (path.rest.len < 2) return true;
-            const t = c.ts.get((try associated.before(c, e, path)).ty);
-            break :blk if (t == .adt) t.adt.def else return true;
-        },
+        .qualified => return true,
         .lang, .expected => return false,
     };
-    if (path.base != .qualified and path.rest.len != 1) return path.rest.len != 0;
+    if (path.rest.len == 0) return false;
     return (try c.q.adt(owner)).kind != .enum_ or try variantIndex(c, owner, path.rest[path.rest.len - 1]) == null;
 }
 
@@ -265,7 +269,17 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
     var raw: ?T = null;
     // `E::<u8>::V::<u8>`: only one of the two can have them.
     if (path.args.len > 1) return report(c, p, .other, t, .err);
-    const d: Def = switch (path.base) {
+    const d: Def = if (throughType(path)) blk: {
+        const node = c.b.pats[@backingInt(p)];
+        // Only a feature lets fields follow a path that starts with `<`.
+        if (node != .path and path.base == .qualified) return error.QualifiedPattern;
+        const at = if (node == .path) node.path.value.unwrap() else null;
+        const found = try associated.before(c, at orelse if (c.depth != 0) c.stack[c.depth - 1] else c.b.value, path);
+        if (c.ts.tag(found.ty) != .adt) return error.PatternKind;
+        fixed = found.ty;
+        raw = found.raw;
+        break :blk c.ts.get(found.ty).adt.def;
+    } else switch (path.base) {
         .res => |r| switch (r) {
             .def => |item| if (q.kind(item) != .type_alias) item else blk: {
                 const args = try calls.freshArgs(c, item);
@@ -304,16 +318,7 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
             fixed = self;
             break :blk c.ts.get(self).adt.def;
         },
-        .qualified => blk: {
-            const node = c.b.pats[@backingInt(p)];
-            // Only a feature lets fields follow such a path.
-            if (node != .path) return error.QualifiedPattern;
-            const found = try associated.before(c, node.path.value.unwrap() orelse return error.QualifiedPattern, path);
-            if (c.ts.tag(found.ty) != .adt) return error.PatternKind;
-            fixed = found.ty;
-            raw = found.raw;
-            break :blk c.ts.get(found.ty).adt.def;
-        },
+        .qualified => return error.QualifiedPattern,
     };
     const aliased = path.base == .res and path.base.res == .def and q.kind(path.base.res.def) == .type_alias;
     if (path.args.len != 0 and fixed != null and !aliased) return report(c, p, .other, t, .err);
