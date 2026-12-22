@@ -684,14 +684,24 @@ const Chain = struct {
             .adt, .param, .dynamic, .alias => try @import("operator.zig").deref(c, s, last) orelse return false,
             else => return false,
         };
-        try chain.items.append(c.a, try known(c, next));
+        // Settling solves goals of other expressions, whose debts stay.
         try chain.debts.append(c.a, .{ mark, c.table.owed.items.len });
+        try chain.items.append(c.a, try settled(c, next));
         return true;
     }
 
-    /// `self: Pin<&Self>` is a method of the type that the receiver points to,
-    /// and comes before a trait's method for the pointer.
-    fn below(chain: *Chain, c: anytype, s: anytype, e: Expr, name: ids.Symbol, from: usize, target: T, hidden: *bool) !?assoc.Candidate {
+    /// `&?T` matches a trait's method for every `T` and `Option<?T>` several of
+    /// its own, so what the goals already say about the inside counts too.
+    fn settled(c: anytype, t: T) !T {
+        const v = try known(c, t);
+        if (!c.ts.flags(v).has_infer) return v;
+        try solve(c, false);
+        return c.table.resolve(v);
+    }
+
+    /// With `x: &M`, `x.f()` can be M's `f(&self)`; with `x: Pin<&M>`, its
+    /// `f(self: Pin<&Self>)`. Both come before any trait's method.
+    fn below(chain: *Chain, c: anytype, s: anytype, e: Expr, name: ids.Symbol, from: usize, target: T, miss: *assoc.Miss) !?assoc.Candidate {
         for (from + 1..64) |i| {
             if (i == chain.items.items.len and !(chain.grow(c, s) catch |err| switch (err) {
                 // Only a method further down needs to know.
@@ -700,10 +710,10 @@ const Chain = struct {
             })) return null;
             const base = chain.items.items[i];
             switch (c.ts.get(base)) {
-                .infer, .array, .slice, .alias => return null,
+                .infer, .alias => return null,
                 else => {},
             }
-            if (try assoc.probe(c, s, e, name, base, target, .own, hidden)) |found| return found;
+            if (try assoc.probe(c, s, e, name, base, target, .own, miss)) |found| return found;
         }
         return null;
     }
@@ -714,22 +724,33 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     const mark = c.table.owed.items.len;
     defer place(c, mark, e);
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
-    var hidden = false;
-    var overloaded = false;
-    const start = if (comptime @hasField(@TypeOf(c.*), "changes")) c.changes.items.len else 0;
-    var array: ?T = null;
+    var miss: assoc.Miss = .{};
     var chain: Chain = .{};
     defer chain.items.deinit(c.a);
     defer chain.debts.deinit(c.a);
-    try chain.items.append(c.a, try known(c, initial));
+    try chain.items.append(c.a, try Chain.settled(c, initial));
+    while (true) {
+        if (try pick(c, &s, e, x.name, &chain, &miss)) |found| {
+            chain.settle(c, found.depth);
+            return take(c, &s, e, x, chain.items.items[0 .. found.depth + 1], found);
+        }
+        if (!miss.retry()) break;
+    }
+    if (miss.private) return error.PrivateMethod;
+    return c.fault(e, .no_method, initial, .err);
+}
+
+const Step = enum { value, shared, mutable, const_ptr };
+const Pick = struct { depth: usize, step: Step, target: T, candidate: assoc.Candidate };
+
+fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: *assoc.Miss) !?Pick {
     for (0..64) |depth| {
         const base = chain.items.items[depth];
         const kind = c.ts.get(base);
         if (kind == .infer and kind.infer.kind == .general) return error.InferredMethodReceiver;
-        const Step = enum { value, shared, mutable, const_ptr };
         for ([_]Step{ .value, .shared, .mutable, .const_ptr }) |step| {
             const target = switch (step) {
-                .value => if (array == null) base else continue,
+                .value => if (depth == 0 or c.ts.tag(chain.items.items[depth - 1]) != .array) base else continue,
                 .shared => try reference(c.ts, base, .not),
                 .mutable => try reference(c.ts, base, .mut),
                 .const_ptr => if (kind == .ptr and kind.ptr.mutability == .mut)
@@ -737,41 +758,47 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
                 else
                     continue,
             };
-            var found = try assoc.probe(c, &s, e, x.name, if (step == .const_ptr) target else base, target, .all, &hidden);
-            if (kind == .adt and (found == null or found.?.is_trait)) found = try chain.below(c, &s, e, x.name, depth, target, &hidden) orelse found;
-            const cand = found orelse continue;
-            chain.settle(c, depth);
-            if (overloaded and (step == .mutable or (step == .value and kind == .ref and kind.ref.mutability == .mut))) try @import("operator.zig").makeMutable(c, x.receiver, initial, start);
-            const m = try assoc.attempt(c, &s, e, target, cand, true, true) orelse return error.MethodProbeChanged;
-            if (x.args_generic) |syntax| try assoc.explicit(c, e, cand.item, m.args, syntax);
-            switch (step) {
-                .value => if (kind == .ref) {
-                    try c.adjust(x.receiver, .{ .deref = null }, kind.ref.ty);
-                    try c.adjust(x.receiver, .{ .borrow = .{ .mutability = kind.ref.mutability, .two_phase = kind.ref.mutability == .mut } }, target);
-                },
-                .shared, .mutable => {
-                    const mut: ty.Mutability = if (step == .shared) .not else .mut;
-                    try c.adjust(x.receiver, .{ .borrow = .{ .mutability = mut, .two_phase = mut == .mut } }, if (array) |a| try reference(c.ts, a, mut) else target);
-                    if (array != null) try c.adjust(x.receiver, .unsize, target);
-                },
-                .const_ptr => try c.adjust(x.receiver, .mut_to_const_ptr, target),
-            }
-            c.resolution[@backingInt(e)] = .{ .item = .{ .def = cand.item, .args = m.args } };
-            return m.sig;
+            var found = try assoc.probe(c, s, e, name, if (step == .const_ptr) target else base, target, .all, miss);
+            if (found == null or found.?.is_trait) found = try chain.below(c, s, e, name, depth, target, miss) orelse found;
+            if (found) |candidate| return .{ .depth = depth, .step = step, .target = target, .candidate = candidate };
         }
-        if (chain.items.items.len == depth + 1 and !try chain.grow(c, &s)) break;
-        const next = chain.items.items[depth + 1];
-        switch (kind) {
-            .ref => try c.adjust(x.receiver, .{ .deref = null }, next),
-            .array => array = base,
-            else => {
-                try c.adjust(x.receiver, .{ .deref = .not }, next);
-                overloaded = true;
-            },
-        }
-    } else return error.MethodDerefDepth;
-    if (hidden) return error.PrivateMethod;
-    return c.fault(e, .no_method, initial, .err);
+        if (chain.items.items.len == depth + 1 and !try chain.grow(c, s)) return null;
+    }
+    return error.MethodDerefDepth;
+}
+
+/// Record the steps from the receiver to the method that was found.
+fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick) !T {
+    const start = if (comptime @hasField(@TypeOf(c.*), "changes")) c.changes.items.len else 0;
+    const base = chain[chain.len - 1];
+    const kind = c.ts.get(base);
+    const array: ?T = if (chain.len > 1 and c.ts.tag(chain[chain.len - 2]) == .array) chain[chain.len - 2] else null;
+    var overloaded = false;
+    for (chain[0 .. chain.len - 1], chain[1..]) |from, to| switch (c.ts.tag(from)) {
+        .ref => try c.adjust(x.receiver, .{ .deref = null }, to),
+        .array => {},
+        else => {
+            try c.adjust(x.receiver, .{ .deref = .not }, to);
+            overloaded = true;
+        },
+    };
+    if (overloaded and (p.step == .mutable or (p.step == .value and kind == .ref and kind.ref.mutability == .mut))) try @import("operator.zig").makeMutable(c, x.receiver, chain[0], start);
+    const m = try assoc.attempt(c, s, e, p.target, p.candidate, true, true) orelse return error.MethodProbeChanged;
+    if (x.args_generic) |syntax| try assoc.explicit(c, e, p.candidate.item, m.args, syntax);
+    switch (p.step) {
+        .value => if (kind == .ref) {
+            try c.adjust(x.receiver, .{ .deref = null }, kind.ref.ty);
+            try c.adjust(x.receiver, .{ .borrow = .{ .mutability = kind.ref.mutability, .two_phase = kind.ref.mutability == .mut } }, p.target);
+        },
+        .shared, .mutable => {
+            const mut: ty.Mutability = if (p.step == .shared) .not else .mut;
+            try c.adjust(x.receiver, .{ .borrow = .{ .mutability = mut, .two_phase = mut == .mut } }, if (array) |a| try reference(c.ts, a, mut) else p.target);
+            if (array != null) try c.adjust(x.receiver, .unsize, p.target);
+        },
+        .const_ptr => try c.adjust(x.receiver, .mut_to_const_ptr, p.target),
+    }
+    c.resolution[@backingInt(e)] = .{ .item = .{ .def = p.candidate.item, .args = m.args } };
+    return m.sig;
 }
 
 test "rust.body method dereferences, probes, borrows and discharges bounds" {

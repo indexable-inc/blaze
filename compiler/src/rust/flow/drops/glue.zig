@@ -124,6 +124,11 @@ const Glue = struct {
                 p.fields = try s.reserve(fields.len);
                 for (fields, 0..) |arg, i| try s.field(solver, &p, i, arg.term(), depth);
             },
+            .closure => |closure| {
+                const fields = s.ts.items(try types.fold.subst(s.ts, (try solver.closure(closure.def)).captures, closure.args));
+                p.fields = try s.reserve(fields.len);
+                for (fields, 0..) |arg, i| try s.field(solver, &p, i, arg.term(), depth);
+            },
             .array => |array| {
                 const n = s.ts.get(array.len);
                 if (n != .ct_int) return error.GapDropArrayLength;
@@ -403,6 +408,9 @@ const Fixture = struct {
     table: struct { a: A },
     q: Q,
 
+    pub fn closure(_: *Fixture, _: Def) !query.Callable {
+        return error.InvalidFixture;
+    }
     pub fn selectImpl(s: *Fixture, _: Def, args: ty.Ty) !?types.select.Instance {
         const id = s.ts.get(s.ts.items(args)[0].term()).adt.def;
         return .{ .def = if (id == root) parent_impl else leaf_impl, .args = .no_args };

@@ -24,11 +24,11 @@ pub fn meta(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !@import("../l
         .dynamic => .vtable,
         .foreign => .foreign,
         .array, .ptr, .ref, .fn_ptr, .fn_def => .none,
-        .adt, .tuple => blk: {
+        .adt, .closure, .tuple => blk: {
             if (p == ty.Ty.unit) break :blk .none;
             const known = table orelse return if (ts.tag(p) == .tuple and values.registerTuple(ts, table, p)) .none else error.GapRecordLayout;
             if (known.get(p)) |rec| if (rec.fault == null) break :blk rec.info.metadata;
-            // A closure's captures are known only by their own type, a field's pointee only by the pointer.
+            // A field's pointee may be known only by the pointer.
             if (known.contains(t)) break :blk (try records.lookup(known, t)).info.metadata;
             if (ts.tag(p) == .tuple and values.registerTuple(ts, table, p)) break :blk .none;
             break :blk (try records.lookup(known, p)).info.metadata;
