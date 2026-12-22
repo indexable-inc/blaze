@@ -63,7 +63,7 @@ fn settle(w: *Walk) anyerror!void {
         if (w.statement(call.ctx)) continue;
         const x = bang(c, call.place);
         try c.record(.{ .buffer = call.place.buffer, .node = x.path }, .{ .res = .err });
-        try c.fault(call.place, .gap, c.text(call.segments[call.segments.len - 1]));
+        try c.fault(call.place, .unresolved_macro, c.text(call.segments[call.segments.len - 1]));
     };
 }
 
@@ -197,9 +197,16 @@ const Walk = struct {
     }
 
     fn list(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) anyerror!void {
+        try w.noteImports(ctx, b, l);
         for (0..l.len) |i| try w.item(ctx, .{ .buffer = b, .node = w.c.ast(b).list(l)[i] });
     }
+    fn noteImports(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) !void {
+        const t = w.c.ast(b);
+        for (t.list(l)) |n| if (t.tag(n) == .item_use)
+            try @import("builtin/attributes.zig").noteImports(w.c, ctx.scope, .{ .buffer = b, .node = t.as(.item_use, n).tree });
+    }
     fn statements(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) anyerror!void {
+        try w.noteImports(ctx, b, l);
         for (0..l.len) |i| {
             const n = w.c.ast(b).list(l)[i];
             const tag = w.c.ast(b).tag(n);
@@ -630,7 +637,7 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
         }
         const d = target orelse {
             try c.record(path, .{ .res = .err });
-            return c.fault(p, .gap, c.text(seg[seg.len - 1]));
+            return c.fault(p, .unresolved_macro, c.text(seg[seg.len - 1]));
         };
         try c.record(path, .{ .res = .{ .def = d } });
         break :blk try checked(c, d, p, args, owner) orelse return;

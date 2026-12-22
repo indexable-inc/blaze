@@ -360,7 +360,10 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
         }
         if (failures and r.counts.count() != 0) {
             try w.print("{s}: {d}/{d}\n", .{ pkg.root, r.resolved, r.total });
-            for (r.counts.keys(), r.counts.values()) |key, n| try w.print("  {d} {s}\n", .{ n, key });
+            for (r.counts.keys(), r.counts.values(), 0..) |key, n, i| {
+                try w.print("  {d} {s}\n", .{ n, key });
+                if (r.sites.get(i)) |site| try w.print("      {s}\n", .{site});
+            }
         }
         sum.bytes += r.bytes;
         sum.ns += r.ns;

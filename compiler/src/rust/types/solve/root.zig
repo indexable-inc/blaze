@@ -285,7 +285,7 @@ pub fn Solver(comptime Q: type) type {
                 .yes, .overflow => result,
                 .no, .ambiguous => {
                     const other = try @import("../members.zig").prove(s, input) orelse return result;
-                    if (other.status == .yes and s.sensitive(input)) try s.oweGoal(input, true);
+                    if (other.status == .yes and s.sensitive(input)) try s.oweGoal(try s.table.resolve(input), true);
                     return other;
                 },
             };
@@ -428,7 +428,8 @@ pub fn Solver(comptime Q: type) type {
             if (s.depth == 0) try s.oweGoal(g, false);
         }
         /// `goal` holds only if its lifetimes agree, which the table's owner has to show.
-        /// `alone`: no other goal of its proof ignored one.
+        /// `alone`: no other goal of its proof ignored one. A projection's term may only be an
+        /// unbound variable here if the proof gave it its value.
         pub fn oweGoal(s: *Self, goal: Term, alone: bool) !void {
             if (s.table.erased) try s.table.owed.append(s.table.a, .{ .open = alone and !outlives.mentions(s.ts, goal), .def = .none, .need = .{ .goal = goal }, .args = .no_args });
         }
@@ -1032,10 +1033,11 @@ pub fn Solver(comptime Q: type) type {
                 .alias => if (ts.get(self).alias.kind != .opaque_ or s.q.langOf(tr) != null and s.q.langOf(tr) != .unsize) return null,
                 .adt => {},
                 // `n + x` with `x: u32` fits one impl, so a literal's `n` is that u32 and not
-                // the default. The language's own impls for `uN` take `uN` alone.
+                // the default. The language's own impls for `uN` take `uN` alone. `&0 as &dyn Tr` asks
+                // for `Tr`, which one integer type may have.
                 .infer => {
                     if (ts.get(self).infer.kind == .general) return null;
-                    if (s.q.langOf(tr)) |lang| if (lang == .unsize or items.len < 2 or ts.flags(items[1].term()).has_infer or ts.tag(items[1].term()) == .arbitrary_int) return null;
+                    if (s.q.langOf(tr)) |lang| if (lang != .unsize and (items.len < 2 or ts.flags(items[1].term()).has_infer or ts.tag(items[1].term()) == .arbitrary_int)) return null;
                 },
                 // The language supplies impls that the index does not list.
                 else => |tag| if (s.q.langOf(tr)) |lang| switch (lang) {
