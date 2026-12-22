@@ -5,6 +5,7 @@
 //! recorded `.stderr` beside each test. Each case is checked in a forked child, since these programs are made to
 //! break compilers; a child that dies or hangs costs one case, never the score.
 const std = @import("std");
+const meter = @import("../fast/meter.zig");
 const builtin = @import("builtin");
 const rust = @import("../rust/mod.zig");
 const ladder = @import("mod.zig");
@@ -32,6 +33,7 @@ const Case = struct {
     name: S,
     edition: Edition,
     cfgs: []const S,
+    program: bool = true,
     wants: []const Want,
 };
 
@@ -51,7 +53,18 @@ const Skip = enum {
     known_bug,
     /// Only rustc's unfinished solver gives this answer; stable Rust may accept the program.
     next_solver,
+    /// Listed in `decided`: we accept it on purpose.
+    decided,
 };
+
+/// Programs that rustc refuses and we accept on purpose, each with the reason.
+const decided = std.StaticStringMap(S).initComptime([_]struct { S, S }{
+    .{ "dropck/dropck-only-error.rs", sound_drop },
+    .{ "dropck/dropck-only-error-async.rs", sound_drop },
+    .{ "dropck/dropck-only-error-gat.rs", sound_drop },
+    .{ "dropck/dropck-only-error-ambiguity.rs", sound_drop },
+});
+const sound_drop = "sound: the bound that a drop needs is implied by the item or has two proofs, and only rustc's drop check cannot see it";
 
 const Fault = struct {
     state: State,
@@ -143,6 +156,8 @@ const Directives = struct {
     revisions: []const S = &.{},
     edition: Edition = .rust2015,
     cfgs: std.ArrayList(S) = .empty,
+    /// Nobody runs it, so it needs no `main`.
+    library: bool = false,
     skip: ?Skip = null,
 
     fn apply(d: *Directives, a: A, key: S, value: S) !void {
@@ -166,14 +181,16 @@ const Directives = struct {
                 if (eql(u8, flag, "--cfg") or starts(u8, flag, "--cfg=")) {
                     const v = if (flag.len > 5) flag[6..] else it.next() orelse "";
                     if (std.mem.indexOfAny(u8, v, "\"'=") != null or v.len == 0) d.skip = .flags else try d.cfgs.append(a, v);
-                } else if (eql(u8, flag, "-C") or eql(u8, flag, "--crate-type") or eql(u8, flag, "--crate-name") or eql(u8, flag, "--check-cfg")) {
+                } else if (eql(u8, flag, "--crate-type") or starts(u8, flag, "--crate-type=")) {
+                    d.library = !eql(u8, if (flag.len > "--crate-type".len) flag["--crate-type=".len..] else it.next() orelse "", "bin");
+                } else if (eql(u8, flag, "-C") or eql(u8, flag, "--crate-name") or eql(u8, flag, "--check-cfg")) {
                     _ = it.next();
                 } else if (eql(u8, flag, "--target") or starts(u8, flag, "--target=")) {
                     d.skip = .target;
                     return;
                 } else if (eql(u8, flag, "-Znext-solver") or eql(u8, flag, "-Znext-solver=globally")) {
                     d.skip = .next_solver;
-                } else for ([_]S{ "-C", "-A", "-O", "-g", "--crate-type=", "--crate-name=", "--check-cfg=", "-Znext-solver", "-Zdeduplicate-diagnostics", "-Zverbose-internals", "-Zwrite-long-types-to-disk", "-Zui-testing", "-Zunstable-options" }) |known| {
+                } else for ([_]S{ "-C", "-A", "-O", "-g", "--crate-name=", "--check-cfg=", "-Znext-solver", "-Zdeduplicate-diagnostics", "-Zverbose-internals", "-Zwrite-long-types-to-disk", "-Zui-testing", "-Zunstable-options" }) |known| {
                     if (starts(u8, flag, known)) break;
                 } else d.skip = .flags;
             }
@@ -194,6 +211,7 @@ const Directives = struct {
         if (revision) |r| try d.cfgs.append(a, r);
         var lines = std.mem.splitScalar(u8, source, '\n');
         while (lines.next()) |line| {
+            if (std.mem.startsWith(u8, line, "#![crate_type")) d.library = std.mem.indexOf(u8, line, "\"bin\"") == null;
             if (!std.mem.startsWith(u8, line, "//@")) continue;
             var text = std.mem.trim(u8, line[3..], " \t\r");
             if (text.len != 0 and text[0] == '[') {
@@ -221,6 +239,10 @@ const Corpus = struct {
         const marker = std.fs.path.sep_str ++ "ui" ++ std.fs.path.sep_str;
         const root = std.mem.indexOf(u8, file, "tests" ++ marker) orelse return error.ExpectedRustcUiTests;
         const name = file[root + "tests".len + marker.len ..];
+        if (decided.has(name)) {
+            c.skipped.getPtr(.decided).* += 1;
+            return;
+        }
         const stem = file[0 .. file.len - ".rs".len];
         const source = try cwd.readFileAlloc(io, file, a, .limited(16 << 20));
         const top = try Directives.read(a, source, null);
@@ -247,6 +269,7 @@ const Corpus = struct {
                 .file = file,
                 .name = if (revision) |r| try std.fmt.allocPrint(a, "{s}#{s}", .{ name, r }) else name,
                 .edition = d.edition,
+                .program = !d.library,
                 .cfgs = d.cfgs.items,
                 .wants = found,
             });
@@ -307,12 +330,13 @@ const Checker = struct {
             .file = case.file,
             .read = sources.Reader.read,
             .edition = case.edition,
+            .program = case.program,
             .libraries = library.front.crates.items,
             .cfg = .{ .flags = try std.mem.concat(a, S, &.{ target.flags, case.cfgs }), .values = target.values },
         }) catch |err| return c.failed(err, null);
         c.root = root;
         var db = front.queries(1) catch |err| return c.failed(err, null);
-        const report = rust.check.program(a, a, &db, &.{.{ .crate = root }}, .{}, null) catch |err| return c.failed(err, null);
+        const report = rust.check.program(a, a, &db, &.{.{ .crate = root }}, .{}, null, .flow) catch |err| return c.failed(err, null);
         for (report.faults) |f| {
             if (f.cause == .cut) continue;
             const own = if (f.at) |at| at.crate == root else false;
@@ -358,6 +382,8 @@ const Lane = struct {
     pid: c_int = 0,
     fd: c_int = -1,
     since: u64 = 0,
+    /// The instructions of the child at that time.
+    spent: u64 = 0,
     bytes: std.ArrayList(u8) = .empty,
 
     fn start(l: *Lane, library: *const Library, io: Io, base: S, cases: []const Case, step: usize) !void {
@@ -375,7 +401,7 @@ const Lane = struct {
         if (pid < 0) return error.ForkFailed;
         l.pid = pid;
         l.fd = pipe[0];
-        l.since = now();
+        l.begin();
         l.bytes.clearRetainingCapacity();
     }
 
@@ -403,6 +429,19 @@ const Lane = struct {
         }
     }
 
+    fn begin(l: *Lane) void {
+        l.since = now();
+        l.spent = meter.retired(l.pid) orelse 0;
+    }
+
+    /// Whether the child has had enough for one case. On a loaded Mac time says little, so it is far more there.
+    fn overdue(l: *const Lane) bool {
+        const waited = now() - l.since;
+        if (waited <= patience) return false;
+        const spent = meter.retired(l.pid) orelse return true;
+        return spent -| l.spent > enough or waited > 20 * patience;
+    }
+
     /// Ends the child, which has closed its pipe or used up its time.
     fn stop(l: *Lane) !c_int {
         _ = std.c.close(l.fd);
@@ -414,6 +453,8 @@ const Lane = struct {
 };
 
 const patience = 10 * std.time.ns_per_s;
+/// What a core that has nothing else to do retires in that time.
+const enough = 40_000_000_000;
 
 /// `answers[i]`: every fault of case i.
 fn checkAll(a: A, library: *const Library, io: Io, base: S, cases: []const Case, answers: [][]const Fault, jobs: usize) !void {
@@ -448,12 +489,12 @@ fn checkAll(a: A, library: *const Library, io: Io, base: S, cases: []const Case,
                     if (l.next >= cases.len) return error.InvalidAnswer;
                     answers[l.next] = try readFaults(a, l.bytes.items[at + 4 ..][0..len]);
                     l.next += lanes.len;
-                    l.since = now();
+                    l.begin();
                     at += 4 + len;
                 }
                 std.mem.copyForwards(u8, l.bytes.items, l.bytes.items[at..]);
                 l.bytes.items.len -= at;
-            } else if (now() - l.since > patience) {
+            } else if (l.overdue()) {
                 _ = std.c.kill(l.pid, .KILL);
                 ended = true;
                 why = "no answer in 10 s";

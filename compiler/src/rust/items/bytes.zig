@@ -50,7 +50,7 @@ fn prove(q: anytype, d: Def, i: *const query.Impl, plain: bool) anyerror!?Found 
     var local: ty.Types.Local = undefined;
     try local.init(a);
     const ts: ty.Types = .{ .global = q.types.global, .local = &local };
-    var table: types.infer.Table = .init(a, ts);
+    var table: types.infer.Table = .init(a, ts, d.owner());
     defer table.deinit();
     var memo: types.solve.Cache = .{};
     const facts = try q.predicates(d);

@@ -9,13 +9,15 @@ import re
 import subprocess
 import sys
 
+RUSTC = str(pathlib.Path(__file__).resolve().parents[3] / "tools/pinned-rustc")
+
 Path = pathlib.Path
 library, out = map(Path, sys.argv[1:])
 out = out.resolve()
 out.mkdir(parents=True, exist_ok=True)
-host = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
+host = Path(subprocess.check_output([RUSTC, "--print", "sysroot"], text=True).strip())
 root = host / "lib/rustlib/src/rust/library/core"
-subprocess.run(["rustdoc", "--edition", "2024", "-Zunstable-options", "--output-format",
+subprocess.run([host / "bin/rustdoc", "--edition", "2024", "-Zunstable-options", "--output-format",
                 "json", "--document-private-items", "--crate-name", "core", "src/lib.rs",
                 "-o", out], cwd=root, check=True)
 index = json.loads((out / "core.json").read_bytes())["index"]

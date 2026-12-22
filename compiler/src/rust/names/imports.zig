@@ -86,7 +86,11 @@ const Settled = struct {
     keys: []const Key = &.{},
     winners: []const Winner = &.{},
     /// Open addressing: one more than the place of a key that has a winner, or zero.
-    index: []const u32 = &.{},
+    index: []u32 = &.{},
+    /// Where each `use m::*` takes a name that `m` gets later.
+    globs: []const Glob = &.{},
+
+    const Glob = struct { from: Def, to: Def, vis: Vis };
 
     /// A `Binding` in half the room.
     const Winner = extern struct {
@@ -97,6 +101,10 @@ const Settled = struct {
         primitive: u16,
         problem: u16,
 
+        fn of(b: Binding) Winner {
+            std.debug.assert(b.vis == .public or b.vis.restricted != Def.none);
+            return .{ .def = b.def, .restricted = if (b.vis == .public) .none else b.vis.restricted, .primitive = number(b.primitive), .problem = number(b.problem) };
+        }
         fn number(x: anytype) u16 {
             return if (x) |e| @intCast(@backingInt(e) + 1) else 0;
         }
@@ -112,13 +120,34 @@ const Settled = struct {
                 w.* = .{ .def = .none, .restricted = .none, .primitive = 0, .problem = 0 };
                 continue;
             };
-            std.debug.assert(b.vis == .public or b.vis.restricted != Def.none);
-            w.* = .{ .def = b.def, .restricted = if (b.vis == .public) .none else b.vis.restricted, .primitive = Winner.number(b.primitive), .problem = Winner.number(b.problem) };
-            var i = Key.Context.hash(.{}, key);
-            while (index[@intCast(i & (index.len - 1))] != 0) i +%= 1;
-            index[@intCast(i & (index.len - 1))] = @intCast(number);
+            w.* = .of(b);
+            put(index, key, @intCast(number));
         }
-        return .{ .keys = keys, .winners = winners, .index = index };
+        var globs: List(Glob) = .empty;
+        for (t.uses.items) |u| if (u.use.glob) if (u.source) |from| try globs.append(a, .{ .from = from, .to = u.use.scope, .vis = u.use.vis });
+        return .{ .keys = keys, .winners = winners, .index = index, .globs = globs.items };
+    }
+    fn put(index: []u32, key: Key, number: u32) void {
+        var i = Key.Context.hash(.{}, key);
+        while (index[@intCast(i & (index.len - 1))] != 0) i +%= 1;
+        index[@intCast(i & (index.len - 1))] = number;
+    }
+    /// `key` is new.
+    fn add(s: *Settled, a: A, key: Key, b: Binding) !void {
+        const n = s.keys.len;
+        const keys = try a.alloc(Key, n + 1);
+        @memcpy(keys[0..n], s.keys);
+        keys[n] = key;
+        const winners = try a.alloc(Winner, n + 1);
+        @memcpy(winners[0..n], s.winners);
+        winners[n] = .of(b);
+        s.keys = keys;
+        s.winners = winners;
+        // Whoever asks for a key that is not there needs an empty place to stop at.
+        if (n + 1 < s.index.len - s.index.len / 8) return put(s.index, key, @intCast(n + 1));
+        s.index = try a.alloc(u32, s.index.len * 2);
+        @memset(s.index, 0);
+        for (keys, winners, 1..) |k, w, number| if (w.def != Def.none or w.primitive != 0 or w.problem != 0) put(s.index, k, @intCast(number));
     }
 
     fn get(s: Settled, key: Key) ?Binding {
@@ -280,10 +309,42 @@ pub const Table = struct {
     pub fn define(t: *Table, scope: Def, ns: Ns, name: Symbol, def: Def, vis: Vis) !void {
         if (name == t.underscore or name == .empty) return;
         const key: Key = .{ .scope = scope, .name = name, .ns = ns };
+        if (t.settled != null) return t.late(key, .{ .def = def, .vis = vis });
         // Also when it is the same one: `extern crate std;` twice.
         if (t.slots.get(key)) |slot| if (t.candidate(slot, none) != null)
             return t.faults.append(t.a, .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0), .code = .duplicate, .text = t.symbols.get(name) });
         try t.offer(key, none, .{ .def = def, .vis = vis });
+    }
+
+    /// Defines a name in a crate that is done, for `splice.zig`. Nothing that was read before mentions it, so no answer
+    /// that was given changes. `error.NotSpliced` where the name means something already.
+    fn late(t: *Table, first: Key, binding: Binding) error{ OutOfMemory, NotSpliced }!void {
+        var todo: List(struct { scope: Def, vis: Vis }) = .empty;
+        defer todo.deinit(t.a);
+        try todo.append(t.a, .{ .scope = first.scope, .vis = binding.vis });
+        while (todo.pop()) |x| {
+            const key: Key = .{ .scope = x.scope, .ns = first.ns, .name = first.name };
+            if (t.winner(key) != null) return error.NotSpliced;
+            const around = t.query(x.scope, first.ns, &.{first.name}, .scope);
+            if (around.problem != null) return error.NotSpliced;
+            if (around.binding) |b| if (b.def != binding.def) return error.NotSpliced;
+            const s = &t.settled.?;
+            try s.add(t.a, key, .{ .def = binding.def, .vis = x.vis });
+            const m = t.modules.getPtr(x.scope) orelse return error.NotSpliced;
+            const keys = try t.a.alloc(Key, m.keys.items.len + 1);
+            @memcpy(keys[0 .. keys.len - 1], m.keys.items);
+            keys[keys.len - 1] = key;
+            m.keys = .fromOwnedSlice(keys);
+            for (s.globs) |g| if (g.from == x.scope and t.visible(x.vis, g.to))
+                try todo.append(t.a, .{ .scope = g.to, .vis = if (t.wider(x.vis, g.vis)) g.vis else x.vis });
+        }
+    }
+    /// Whether a `*` of this crate takes `name` from a module of `other`.
+    pub fn takes(t: *const Table, other: *const Table, ns: Ns, name: Symbol) bool {
+        for (t.settled.?.globs) |g| if (g.from.owner() == other.root.owner()) {
+            if (other.winner(.{ .scope = g.from, .ns = ns, .name = name })) |b| if (b.vis == .public) return true;
+        };
+        return false;
     }
 
     pub fn add(t: *Table, use: Use) !void {

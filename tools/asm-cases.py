@@ -284,7 +284,7 @@ vaddps %zmm1, %zmm2, %zmm3 {%k1}; vaddps %zmm1, %zmm2, %zmm3 {%k1} {z}; vaddps (
 def assembled(d, target, lines, features, options):
     src = '#![no_core]#![feature(no_core,lang_items,rustc_attrs)]#![crate_type="lib"]#![allow(internal_features)]\n#[lang="pointee_sized"]trait P{}#[lang="meta_sized"]trait M:P{}#[lang="sized"]trait S:M{}\n#[rustc_builtin_macro]macro_rules! global_asm{()=>{}}\nglobal_asm!(r##"' + lines + '"##,options(' + options + '));'
     open(d + "/a.rs", "w").write(src)
-    r = subprocess.run(["rustc", d + "/a.rs", "--target", target, "--emit=obj", "-o", d + "/a.o", "-Ctarget-feature=" + features], capture_output=True, text=True)
+    r = subprocess.run([os.path.join(os.path.dirname(os.path.abspath(__file__)), "pinned-rustc"), d + "/a.rs", "--target", target, "--emit=obj", "-o", d + "/a.o", "-Ctarget-feature=" + features], capture_output=True, text=True)
     if r.returncode: sys.exit(r.stderr[:6000])
 
 def make(name, target, cases, features, options="raw", file="asm_cases.txt"):

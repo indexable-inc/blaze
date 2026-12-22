@@ -34,6 +34,8 @@ pub const Options = struct {
     held: ?*Shared.Held = null,
     /// Takes the packages below `published` from an image on the library, or leaves them to it. Needs a pool.
     kept: ?struct { library: *Library, published: S } = null,
+    /// Takes the other packages from the last check. Needs `kept`.
+    program: ?*@import("program_image.zig").Program = null,
     /// Asks for `error.Unchanged` in place of a package with these inputs.
     unless: u64 = 0,
 };
@@ -56,7 +58,7 @@ pub const Ready = struct {
     pub fn of(a: A, cache: *graph.Cache, scripts: ?Scripts, o: Options) !Ready {
         const start = now();
         const meter = Meter.start(.thread);
-        const units = if (o.file) |name| try a.dupe(Unit, &.{try alone(a, o.dir, name, o.graph.target)}) else try graph.plan(a, cache, o.dir, o.graph);
+        const units = if (o.file) |name| try a.dupe(Unit, &.{try alone(a, o.dir, name, o.graph)}) else try graph.plan(a, cache, o.dir, o.graph);
         if (units.len == 0) return error.NoTargets;
         const main = switch (o.goal) {
             .main => try session.mainUnits(a, units, o.dir),
@@ -109,7 +111,10 @@ pub const Ready = struct {
         errdefer front.lane.deinit();
         const reader: files.Reader = .{ .io = io, .roots = ready.sources, .witness = witness };
         if (o.kept) |kept| kept.library.dependencies = try .put(a, general, kept.library, &plan, ready.keys, &front, kept.published, reader, o.pool.?);
-        if (o.held) |held| try held.shared.build(&plan, ready.keys, &front, reader, held) else _ = try files.build(&plan, &front, reader, o.pool);
+        // Only what a check reads is edited after it.
+        plan.again = o.program != null;
+        const mapped = if (o.program) |p| try p.put(a, o.backing, o.kept.?.library, &plan, &front, reader, o.pool.?.threadCount()) else false;
+        if (mapped) {} else if (o.held) |held| try held.shared.build(&plan, ready.keys, &front, reader, held) else _ = try files.build(&plan, &front, reader, o.pool);
         return .{ .plan = plan, .front = front, .roots = ready.roots, .graph_ns = ready.graph_ns, .graph_instructions = ready.graph_instructions, .inputs = ready.inputs, .keys = ready.keys };
     }
 };
@@ -164,11 +169,12 @@ pub const Package = struct {
 };
 
 /// A program of the newest Rust edition that uses only the library.
-fn alone(a: A, dir: S, file: S, target: S) !Unit {
+fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
     const name = path.stem(file);
     const crate_name = try a.dupe(u8, name);
     std.mem.replaceScalar(u8, crate_name, '-', '_');
     for (crate_name, 0..) |c, i| if (c != '_' and !(if (i == 0) std.ascii.isAlphabetic(c) else std.ascii.isAlphanumeric(c))) return error.FileNameIsNoCrateName;
+    const flags = try @import("../rust/package/cfg.zig").flags(o.target, .target);
     return .{
         .package = .{ .dir = dir, .name = name, .version = "0.0.0" },
         .target = .{ .kind = .bin, .name = name, .path = file },
@@ -176,13 +182,13 @@ fn alone(a: A, dir: S, file: S, target: S) !Unit {
         .root = try path.join(a, &.{ dir, file }),
         .edition = .rust2024,
         .features = &.{},
-        .cfgs = try @import("../rust/package/cfg.zig").flags(target, .target),
+        .cfgs = if (o.testing) try std.mem.concat(a, S, &.{ flags, &.{"test"} }) else flags,
         .env = &.{},
         .run_env = &.{},
         .dependencies = &.{},
         .build_script = null,
         .host = false,
-        .harness = false,
+        .harness = o.testing,
     };
 }
 

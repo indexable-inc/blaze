@@ -111,6 +111,9 @@ pub const Server = struct {
 
     call_site: ?b.Span = null,
     a: std.mem.Allocator,
+    /// Of the lists in `streams`, which are freed as soon as nothing refers to them: a macro makes and takes apart
+    /// far more of them than it keeps.
+    lists: std.mem.Allocator,
     spans: []const Location,
     regions: []const Region = &.{},
     /// How many spans were sent when their places were not.
@@ -127,7 +130,9 @@ pub const Server = struct {
     // stream index and get fresh handles whenever exposed to the client.
     handles: std.ArrayList(?u32) = .empty,
     streams: std.ArrayList(Trees) = .empty,
-    shared: std.ArrayList(bool) = .empty,
+    /// How many handles and groups refer to each stream.
+    references: std.ArrayList(u32) = .empty,
+    unused: std.ArrayList(u32) = .empty,
     remaining: usize = 2_000_000,
 
     fn granted(s: *const Server, path: S) bool {
@@ -194,14 +199,57 @@ pub const Server = struct {
     pub fn store(s: *Server, trees: Trees) !b.Stream {
         const index = std.math.cast(u32, s.streams.items.len) orelse return error.TooManyBridgeStreams;
         try s.streams.append(s.a, trees);
-        try s.shared.append(s.a, false);
+        try s.references.append(s.a, 1);
         return s.expose(index);
+    }
+
+    /// Only for a server that does not leave its lists to an arena.
+    pub fn deinit(s: *Server) void {
+        for (s.streams.items) |*list| list.deinit(s.lists);
+    }
+
+    /// Another handle of a stream.
+    fn again(s: *Server, index: u32) !b.Stream {
+        s.references.items[index] += 1;
+        return s.expose(index);
+    }
+
+    /// Gives up one reference.
+    pub fn release(s: *Server, index: u32) !void {
+        try s.unused.append(s.a, index);
+        while (s.unused.pop()) |i| {
+            s.references.items[i] -= 1;
+            if (s.references.items[i] != 0) continue;
+            for (s.streams.items[i].items) |tree| if (tree == .group) if (tree.group.stream) |inner| try s.unused.append(s.a, @backingInt(inner));
+            s.streams.items[i].clearAndFree(s.lists);
+        }
+    }
+
+    /// Adds the trees of a stream to `list`, for one reference to it.
+    fn absorb(s: *Server, list: *Trees, index: u32) !void {
+        const from = &s.streams.items[index];
+        if (s.references.items[index] != 1) {
+            try list.appendSlice(s.lists, from.items);
+            for (from.items) |tree| if (tree == .group) if (tree.group.stream) |inner| {
+                s.references.items[@backingInt(inner)] += 1;
+            };
+            return s.release(index);
+        }
+        s.references.items[index] = 0;
+        if (list.capacity == 0) {
+            list.* = from.*;
+            from.* = .empty;
+        } else {
+            try list.appendSlice(s.lists, from.items);
+            from.clearAndFree(s.lists);
+        }
     }
 
     pub fn finish(s: *Server, id: b.Stream) ![]const b.Tree {
         const index = try s.resolve(id, true);
         return s.streams.items[index].items;
     }
+    /// With `consume` the reference of the handle is the caller's.
     pub fn resolve(s: *Server, id: b.Stream, consume: bool) !u32 {
         const n = @backingInt(id);
         if (n == 0 or n > s.handles.items.len) return error.UnknownBridgeStream;
@@ -357,11 +405,7 @@ pub const Server = struct {
                 _ = try s.origin(g.open);
                 _ = try s.origin(g.close);
                 _ = try s.origin(g.entire);
-                if (g.stream) |id| {
-                    const index = try s.resolve(id, true);
-                    s.shared.items[index] = true;
-                    g.stream = @fromBackingInt(index);
-                }
+                if (g.stream) |id| g.stream = @fromBackingInt(try s.resolve(id, true));
             },
             .punct => |p| _ = try s.origin(p.span),
             .ident => |*i| {
@@ -385,7 +429,7 @@ pub const Server = struct {
 
     pub fn input(s: *Server, items: []const b.Tree) !b.Stream {
         try s.charge(items.len);
-        var list = try Trees.initCapacity(s.a, items.len);
+        var list = try Trees.initCapacity(s.lists, items.len);
         for (items) |tree| list.appendAssumeCapacity(try s.importTree(tree));
         return s.store(list);
     }
@@ -426,30 +470,30 @@ pub const Server = struct {
                 if (!s.paths.contains(path) and !s.granted(path)) return error.UndeclaredMacroPath;
                 if (!s.tracked_paths.contains(path)) try s.tracked_paths.put(s.a, try s.a.dupe(u8, path), {});
             },
-            .ts_drop => _ = try s.resolve(try r.handle(b.Stream), true),
+            .ts_drop => try s.release(try s.resolve(try r.handle(b.Stream), true)),
             .ts_clone, .ts_is_empty, .ts_into_trees => {
                 const index = try s.resolve(try r.handle(b.Stream), op == .ts_into_trees);
                 const trees = s.streams.items[index].items;
                 if (op == .ts_is_empty) {
                     try w.flag(trees.len == 0);
                 } else if (op == .ts_clone) {
-                    s.shared.items[index] = true;
-                    try w.handle(try s.expose(index));
+                    try w.handle(try s.again(index));
                 } else {
                     try w.number(u64, trees.len);
                     for (trees) |tree| {
                         var value = tree;
                         if (value == .group) {
                             if (value.group.delimiter == .fragment) value.group.delimiter = .none;
-                            if (value.group.stream) |inner| value.group.stream = try s.expose(@backingInt(inner));
+                            if (value.group.stream) |inner| value.group.stream = try s.again(@backingInt(inner));
                         }
                         try w.tree(value);
                     }
+                    try s.release(index);
                 }
             },
             .ts_from_token_tree => {
                 try s.charge(1);
-                var list = try Trees.initCapacity(s.a, 1);
+                var list = try Trees.initCapacity(s.lists, 1);
                 list.appendAssumeCapacity(try s.made(&r));
                 try w.handle(try s.store(list));
             },
@@ -457,24 +501,19 @@ pub const Server = struct {
                 var list: Trees = .empty;
                 if (!try r.flag()) {
                     const index = try s.resolve(try r.handle(b.Stream), true);
-                    if (s.shared.items[index]) {
-                        try s.charge(s.streams.items[index].items.len);
-                        list = try s.streams.items[index].clone(s.a);
-                    } else {
-                        list = s.streams.items[index];
-                        s.streams.items[index] = .empty;
-                    }
+                    if (s.references.items[index] != 1) try s.charge(s.streams.items[index].items.len);
+                    try s.absorb(&list, index);
                 }
                 const count = try r.number(u64);
                 if (count > r.rest.len / 4) return error.TruncatedBridgeFrame;
                 for (0..@as(usize, @intCast(count))) |_| {
                     if (op == .ts_concat_trees) {
                         try s.charge(1);
-                        try list.append(s.a, try s.made(&r));
+                        try list.append(s.lists, try s.made(&r));
                     } else {
                         const index = try s.resolve(try r.handle(b.Stream), true);
                         try s.charge(s.streams.items[index].items.len);
-                        try list.appendSlice(s.a, s.streams.items[index].items);
+                        try s.absorb(&list, index);
                     }
                 }
                 try w.handle(try s.store(list));
@@ -590,7 +629,7 @@ test "rust.host bridge streams consume handles and validate tracked inputs" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const span: b.Span = @fromBackingInt(1);
-    var s = Server{ .a = arena.allocator(), .spans = &.{.{ .start = 4, .end = 5, .line = 2, .column = 3, .source = span, .parent = null, .file = "input", .local = null, .context = 0 }}, .regions = &.{.{ .file = "input", .start = 4, .text = "+" }} };
+    var s = Server{ .a = arena.allocator(), .lists = arena.allocator(), .spans = &.{.{ .start = 4, .end = 5, .line = 2, .column = 3, .source = span, .parent = null, .file = "input", .local = null, .context = 0 }}, .regions = &.{.{ .file = "input", .start = 4, .text = "+" }} };
     var bytes: [512]u8 = undefined;
     const one = "\x01\x00\x00\x00";
     const two = "\x02\x00\x00\x00";
@@ -610,7 +649,7 @@ test "rust.host bridge streams consume handles and validate tracked inputs" {
     try t.expectEqual(2, (try b.decode((try s.dispatch("\x0d\x05\x00\x00\x00", &bytes))[1..], &items)).len);
     try t.expectEqualSlices(u8, "\x00\x00" ++ count ++ "+", try s.dispatch("\x1b" ++ one, &bytes));
     try t.expectError(error.UnknownBridgeSpan, s.dispatch("\x1b" ++ two, &bytes));
-    var unplaced = Server{ .a = arena.allocator(), .spans = &.{}, .unplaced = 2 };
+    var unplaced = Server{ .a = arena.allocator(), .lists = arena.allocator(), .spans = &.{}, .unplaced = 2 };
     // The same pair is the same span, and a span resolved at itself is itself.
     for ([_]S{ two ++ one, two ++ one, "\x03\x00\x00\x00" ++ one, one ++ one }, [_]S{ "\x03", "\x03", "\x03", "\x01" }) |request, id| {
         const answer = try unplaced.dispatch(try std.mem.concat(arena.allocator(), u8, &.{ "\x1a", request }), &bytes);
@@ -620,7 +659,7 @@ test "rust.host bridge streams consume handles and validate tracked inputs" {
     for (&places, 0.., [_]u32{ 0, 0, 5, 6, 2 }) |*loc, i, context| {
         loc.* = .{ .file = "f", .local = null, .start = 10 * i, .end = 10 * i + 5, .line = 1, .column = 10 * i + 1, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(i + 1))), .context = context };
     }
-    var placed = Server{ .a = arena.allocator(), .spans = &places, .regions = &.{.{ .file = "f", .start = 0, .text = "wor\nd /* x */ords     " }} };
+    var placed = Server{ .a = arena.allocator(), .lists = arena.allocator(), .spans = &places, .regions = &.{.{ .file = "f", .start = 0, .text = "wor\nd /* x */ords     " }} };
     const three = "\x03\x00\x00\x00";
     const join = "\x18";
     // A join is the same span from either end, and has the text of neither.
@@ -641,7 +680,7 @@ test "rust.host bridge streams consume handles and validate tracked inputs" {
     var two_lines = places[0..2].*;
     two_lines[1].line = 2;
     two_lines[1].column = 7;
-    var cuts = Server{ .a = arena.allocator(), .spans = &two_lines, .regions = placed.regions };
+    var cuts = Server{ .a = arena.allocator(), .lists = arena.allocator(), .spans = &two_lines, .regions = placed.regions };
     const both = try cuts.derive(.{ .place = @fromBackingInt(1), .end = @fromBackingInt(2), .context = @fromBackingInt(1) });
     for ([_]struct { u64, u64, u64, u64, u64, u64 }{
         .{ 0, 0, 0, 0, 1, 1 },

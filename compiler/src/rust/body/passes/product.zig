@@ -36,6 +36,8 @@ pub const Product = struct {
     expansions: u32 = 0,
     /// The variants that no value of a tested enum can have, one list after the other.
     gone: std.ArrayList(u32) = .empty,
+    /// Of `matches`. Here, as a checked build fills a new one at each call.
+    stack: [258]Verdict = undefined,
 
     const Key = struct { base: u32, variant: u32, field: u64 };
     /// `span` is what the search still has to cover.
@@ -274,34 +276,36 @@ pub const Product = struct {
         }
     }
 
-    /// Whether an arm matches everything, nothing or a part of the current spans. `at` is a test
-    /// that decides which.
-    const Verdict = union(enum) { yes, no, open: struct { col: u32, span: Span } };
+    /// Whether an arm matches everything, nothing or a part of the current spans. Any other number is
+    /// the place in `code` of a test that decides which.
+    const Verdict = enum(u32) { yes = std.math.maxInt(u32), no = std.math.maxInt(u32) - 1, _ };
 
-    fn matches(z: *Product, ops: []const Op) !Verdict {
-        z.steps += ops.len;
+    /// Of the arm at `code[from..end]`.
+    fn matches(z: *Product, from: usize, end: usize) !Verdict {
+        z.steps += end - from;
         if (z.steps > 4_000_000) return error.GapPatternSearch;
-        var stack: [258]Verdict = undefined;
+        const stack = &z.stack;
         var n: usize = 0;
-        for (ops) |op| {
+        for (z.code.items[from..end], from..) |*op, at| {
             if (n >= stack.len) return error.PatternDepth;
-            switch (op) {
-                .test_ => |x| {
-                    const v = z.cols.items[x.col].span;
-                    stack[n] = if (v.end <= x.span.lo or x.span.end <= v.lo) .no else if (x.span.lo <= v.lo and v.end <= x.span.end) .yes else .{ .open = .{ .col = x.col, .span = x.span } };
+            switch (op.*) {
+                .test_ => |*x| {
+                    const v = &z.cols.items[x.col].span;
+                    stack[n] = if (v.end <= x.span.lo or x.span.end <= v.lo) .no else if (x.span.lo <= v.lo and v.end <= x.span.end) .yes else @fromBackingInt(@as(u32, @intCast(at)));
                     n += 1;
                 },
                 .yes, .no => {
-                    stack[n] = if (op == .yes) .yes else .no;
+                    stack[n] = if (op.* == .yes) .yes else .no;
                     n += 1;
                 },
                 .and_, .or_ => {
                     n -= 1;
-                    const strong: std.meta.Tag(Verdict) = if (op == .and_) .no else .yes;
+                    const strong: Verdict = if (op.* == .and_) .no else .yes;
+                    const weak: Verdict = if (op.* == .and_) .yes else .no;
                     const lhs = stack[n - 1];
                     const rhs = stack[n];
                     if (lhs == strong) continue;
-                    if (rhs == strong or lhs != .open) stack[n - 1] = rhs;
+                    if (rhs == strong or lhs == weak) stack[n - 1] = rhs;
                 },
             }
         }
@@ -318,10 +322,10 @@ pub const Product = struct {
         const kept = z.live.items.len;
         defer z.live.shrinkRetainingCapacity(kept);
         const noted = z.points.items.len;
-        var split: ?@FieldType(Verdict, "open") = null;
+        var split: ?@FieldType(Op, "test_") = null;
         for (first..kept) |k| {
             const i = z.live.items[k];
-            switch (try z.matches(z.code.items[if (i == 0) 0 else ends[i - 1]..ends[i]])) {
+            switch (try z.matches(if (i == 0) 0 else ends[i - 1], ends[i])) {
                 .no => continue,
                 .yes => {
                     const last = arms[i].guard == .none;
@@ -331,7 +335,8 @@ pub const Product = struct {
                     }
                     if (last) break;
                 },
-                .open => |x| {
+                _ => |test_| {
+                    const x = z.code.items[@backingInt(test_)].test_;
                     if (split == null) split = x;
                     if (x.col == split.?.col) {
                         const own = z.cols.items[x.col].span;

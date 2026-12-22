@@ -512,11 +512,20 @@ fn holds(comptime rule: Rule) bool {
     return true;
 }
 
-test "every scalar rewrite rule means the same on both sides" {
-    inline for (rules) |rule| {
-        errdefer std.debug.print("rule {s}\n", .{rule.text});
-        try std.testing.expect(holds(rule));
-    }
+/// Every eighth rule: all of them in one test take 86 s in a build without optimisation.
+fn Eighth(comptime part: usize) type {
+    return struct {
+        test "every scalar rewrite rule means the same on both sides" {
+            @setEvalBranchQuota(10_000);
+            inline for (rules, 0..) |rule, i| if (comptime i % 8 == part) {
+                errdefer std.debug.print("rule {s}\n", .{rule.text});
+                try std.testing.expect(holds(rule));
+            };
+        }
+    };
+}
+test {
+    inline for (0..8) |part| _ = Eighth(part);
 }
 
 test "what counts as a boolean is 0 or 1 for every pair of bytes" {

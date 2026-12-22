@@ -350,7 +350,7 @@ pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig"
     for (c.body.locals, 0..) |local, i| {
         if (!try values.inMemory(c.ts, c.records, local.ty)) continue;
         const homes = try ensureHomes(c, a);
-        const info = if (c.ts.tag(local.ty) == .array) try arrays.shape(c.ts, c.records, local.ty) else (try records_api.lookup(c.records, local.ty)).info;
+        const info = if (c.ts.tag(local.ty) == .array) try arrays.shape(c.ts, c.records, local.ty) else (try records_api.lookup(c.records, local.ty)).info.extent();
         homes[i * lower.stride].base = try values.reserve(c, info);
     }
     for (c.body.statements) |stmt| {
@@ -390,7 +390,7 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
             return;
         }
         if (info.enumeration) |e| {
-            const base = try values.reserve(c, e.info);
+            const base = try values.reserve(c, e.info.extent());
             homes[id] = e.wordHome(base, 0);
             if (e.words() == 2) homes[id + 1] = e.wordHome(base, 1);
             return;

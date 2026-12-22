@@ -15,7 +15,9 @@ pub const Dep = struct {
     kind: enum { normal, build, dev } = .normal,
 };
 pub const Feature = struct { name: S, values: []const S };
-pub const Target = struct { edition: ?Edition = null, name: S, path: S, kind: enum { lib, bin, proc_macro, build }, required: []const S = &.{} };
+pub const Target = struct { edition: ?Edition = null, name: S, path: S, kind: enum { lib, bin, proc_macro, build, @"test" }, required: []const S = &.{}, tests: Tests = .harness };
+/// Who runs the tests of a target: the library's harness, no one, or the target's own `main`.
+pub const Tests = enum { harness, none, own };
 pub const Package = struct {
     name: S,
     version: S,

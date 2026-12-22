@@ -123,16 +123,15 @@ const Parser = struct {
         const s = p.s;
         try s.charge(6);
         const lit = try tt.docLiteral(s.a, src[0..if (line and src[end - 1] == '\r') end - 1 else end], .str);
-        const inside = try s.a.dupe(b.Tree, &.{
+        const inside = try s.lists.dupe(b.Tree, &.{
             .{ .ident = .{ .symbol = "doc", .prefix = .normal, .span = p.span } },
             .{ .punct = .{ .ch = '=', .joint = false, .span = p.span } },
             .{ .literal = try literal(lit, p.span) },
         });
         const index = try s.resolve(try s.store(.fromOwnedSlice(inside)), true);
-        s.shared.items[index] = true;
-        try list.append(s.a, .{ .punct = .{ .ch = '#', .joint = false, .span = p.span } });
-        if (src[2] == '!') try list.append(s.a, .{ .punct = .{ .ch = '!', .joint = false, .span = p.span } });
-        try list.append(s.a, .{ .group = .{ .delimiter = .bracket, .stream = @fromBackingInt(index), .open = p.span, .close = p.span, .entire = p.span } });
+        try list.append(s.lists, .{ .punct = .{ .ch = '#', .joint = false, .span = p.span } });
+        if (src[2] == '!') try list.append(s.lists, .{ .punct = .{ .ch = '!', .joint = false, .span = p.span } });
+        try list.append(s.lists, .{ .group = .{ .delimiter = .bracket, .stream = @fromBackingInt(index), .open = p.span, .close = p.span, .entire = p.span } });
     }
 
     fn sequence(p: *Parser, close: u8, depth: usize) anyerror!b.Stream {
@@ -157,12 +156,13 @@ const Parser = struct {
             if (std.mem.findScalar(u8, "({[", ch)) |i| {
                 const inner = try p.sequence(")}]"[i], depth + 1);
                 const index = try s.resolve(inner, true);
-                s.shared.items[index] = true;
-                try list.append(s.a, .{ .group = .{ .delimiter = @fromBackingInt(@as(u8, @intCast(i))), .stream = if (s.streams.items[index].items.len == 0) null else @fromBackingInt(index), .open = p.span, .close = p.span, .entire = p.span } });
+                const empty = s.streams.items[index].items.len == 0;
+                if (empty) try s.release(index);
+                try list.append(s.lists, .{ .group = .{ .delimiter = @fromBackingInt(@as(u8, @intCast(i))), .stream = if (empty) null else @fromBackingInt(index), .open = p.span, .close = p.span, .entire = p.span } });
                 continue;
             }
             if (punct(src)) {
-                try list.append(s.a, .{ .punct = .{ .ch = ch, .joint = punct(p.rest), .span = p.span } });
+                try list.append(s.lists, .{ .punct = .{ .ch = ch, .joint = punct(p.rest), .span = p.span } });
                 continue;
             }
             const t = Index.nextToken(false, src);
@@ -172,16 +172,16 @@ const Parser = struct {
             if (t.tag == .lifetime or t.tag.isAnyKeywordOrIdent()) {
                 if (t.tag == .lifetime) {
                     try s.charge(1);
-                    try list.append(s.a, .{ .punct = .{ .ch = '\'', .joint = true, .span = p.span } });
+                    try list.append(s.lists, .{ .punct = .{ .ch = '\'', .joint = true, .span = p.span } });
                     word = word[1..];
                 }
                 const raw = std.mem.startsWith(u8, word, "r#");
                 if (raw) word = word[2..];
                 if (!try @import("../syntax/nfc.zig").plain(word)) return error.UnsupportedMacroIdentifierNormalization;
                 if (raw) for ([_]S{ "_", "self", "Self", "super", "crate" }) |bad| if (std.mem.eql(u8, word, bad)) return error.InvalidMacroText;
-                try list.append(s.a, .{ .ident = .{ .symbol = word, .prefix = if (raw) .raw else .normal, .span = p.span } });
+                try list.append(s.lists, .{ .ident = .{ .symbol = word, .prefix = if (raw) .raw else .normal, .span = p.span } });
             } else {
-                try list.append(s.a, .{ .literal = try literal(word, p.span) });
+                try list.append(s.lists, .{ .literal = try literal(word, p.span) });
             }
         }
         return s.store(list);
@@ -265,7 +265,7 @@ test "rust.host parsed streams own text and preserve groups, joint punctuation a
     defer arena.deinit();
     const a = arena.allocator();
     const site: b.Span = @fromBackingInt(1);
-    var s = Server{ .a = a, .spans = &.{.{ .start = 0, .end = 1, .file = "test", .local = null, .parent = null, .source = site, .line = 1, .column = 1, .context = 0 }}, .call_site = site };
+    var s = Server{ .a = a, .lists = a, .spans = &.{.{ .start = 0, .end = 1, .file = "test", .local = null, .parent = null, .source = site, .line = 1, .column = 1, .context = 0 }}, .call_site = site };
     const cases = [_]struct { S, ?S }{
         .{ "", "" },
         .{ "(r#match::item('a, [1.0e-3f64,0x1_au32]))", "(r#match :: item ('a , [1.0e-3f64 , 0x1_au32]))" },
