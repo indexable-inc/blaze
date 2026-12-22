@@ -32,19 +32,14 @@ const Trait = std.meta.FieldEnum(Keeps);
 
 pub const Pass = enum { built, elaborated };
 
-/// Whether the crate of `d` uses an unstable feature.
-fn uses(q: anytype, d: @import("../../ids.zig").Def, feature: []const u8) bool {
-    return @import("../../items/data.zig").hasFeature(q, .{ .crate = d.crate, .index = 0 }, feature);
-}
-
 /// Whether drops are judged once those that never run are gone. A function that the library promises as const to every
 /// program must not depend on that, unless it says so.
-fn precise(q: anytype, d: @import("../../ids.zig").Def) bool {
+fn precise(q: anytype, d: @import("../../ids.zig").Def) !bool {
     const data = @import("../../items/data.zig");
     const name = "const_precise_live_drops";
-    if (!uses(q, d, name)) return false;
-    if (!uses(q, d, "staged_api") or data.lists(q, d, "rustc_allow_const_fn_unstable", name)) return true;
-    return !data.has(q, d, "rustc_const_stable") and !data.has(q, d, "rustc_const_stable_indirect");
+    if (!try q.enables(d, name)) return false;
+    if (!try q.enables(d, "staged_api") or data.lists(q, d, "rustc_allow_const_fn_unstable", name)) return true;
+    return !data.hasAttribute(q, d, .rustc_const_stable) and !data.hasAttribute(q, d, .rustc_const_stable_indirect);
 }
 
 pub fn check(a: std.mem.Allocator, ts: ty.Types, q: anytype, known: Facts, b: *g.Body, pass: Pass) !?Fault {
@@ -56,7 +51,7 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, q: anytype, known: Facts, b: *g
         .fn_, .assoc_fn => if (try @import("../../types/solve/builtin.zig").constBody(q, owner)) false else return null,
         else => return null,
     };
-    const late = precise(q, owner);
+    const late = try precise(q, owner);
     if (pass == .elaborated and !late) return null;
 
     var facts = known.apart();
@@ -78,7 +73,7 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, q: anytype, known: Facts, b: *g
         .constant = constant and pass == .built,
         .drops = late == (pass == .elaborated),
         .elaborated = pass == .elaborated,
-        .destructs = uses(q, owner, "const_destruct"),
+        .destructs = try q.enables(owner, "const_destruct"),
         .open = kind == .static and q.node(owner).item_static.flags.is_mut,
         .condition = if (constant) .const_ else .maybe,
     };

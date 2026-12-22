@@ -99,6 +99,7 @@ test "rust.types two crates have one identity only when nothing but their source
             env: []const struct { key: []const u8, value: []const u8 },
             cfg: struct { features: []const []const u8 = &.{} } = .{},
             deps: []const struct { crate: *const @import("../names/crate.zig").Crate } = &.{},
+            published: bool = true,
         };
         options: Options,
         fn of(package: []const u8, version: []const u8, file: []const u8) @This() {

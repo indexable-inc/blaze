@@ -38,6 +38,8 @@ pub const Asked = enum {
     rustc_allow_incoherent_impl,
     rustc_coherence_is_core,
     rustc_comptime,
+    rustc_const_stable,
+    rustc_const_stable_indirect,
     rustc_const_unstable,
     rustc_default_body_unstable,
     rustc_deprecated_safe_2024,
