@@ -955,6 +955,43 @@ test "rust.flow a reference lent again to an argument is not in use until the ca
     });
 }
 
+test "rust.flow what an index or a guard has tested stays as it is" {
+    const items = " enum O{N,Y(i32)} struct R(i32); enum P<T>{V(T),W}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(mut x:&[&[i32]],y:&[&[i32]])->i32{x[1][{x=y;2}]}" ++ items, 510 },
+        .{ "fn f<'a>(mut x:&'a [&'a [i32]],y:&'a [&'a [i32]])->i32{x[{x=y;0}][2]}" ++ items, 0 },
+        .{ "fn f<'a>(mut x:&'a [&'a [i32];1],y:&'a [&'a [i32];1])->i32{x[0][{x=y;2}]}" ++ items, 0 },
+        .{ "fn f(mut x:&[&[i32;3]],y:&[&[i32;3]])->i32{x[1][{x=y;2}]}" ++ items, 510 },
+        .{ "fn f(mut x:&[&[[i32;1]]],y:&[&[[i32;1]]])->i32{x[1][{x=y;2}][0]}" ++ items, 510 },
+        .{ "fn f(mut x:&[&[[i32;4]]],y:&[&[[i32;4]]])->i32{x[1][1][{x=y;2}]}" ++ items, 510 },
+        .{ "fn f<'a>(mut x:&'a mut [&'a mut [i32]],y:&'a mut [&'a mut [i32]]){x[0][{x[0][0]=1;x=y;0}];}" ++ items, 510 },
+        .{ "fn f(x:&mut [&mut [usize]])->usize{x[0][{x[0][0]=1;0}]}" ++ items, 0 },
+        .{ "fn f(x:&mut [[usize;3]])->usize{x[0][{let y=&mut *x;y[0][1]}]}" ++ items, 0 },
+        .{ "fn f(mut x:O)->i32{match x{O::Y(_) if {x=O::N;false}=>1,_=>0}}" ++ items, 510 },
+        .{ "fn f(mut x:O)->i32{match x{O::Y(_) if {let y=&mut x;*y=O::N;false}=>1,_=>0}}" ++ items, 510 },
+        .{ "fn f(mut x:O)->i32{match x{O::Y(a) if a>1=>1,_=>{x=O::N;0}}}" ++ items, 0 },
+        .{ "fn f(mut x:(O,i32))->i32{match x.0{O::Y(_) if {x.1=2;false}=>1,_=>x.1}}" ++ items, 0 },
+        .{ "fn f(mut x:(i32,O))->i32{match x{(1,_) if {x.1=O::N;false}=>1,_=>0}}" ++ items, 0 },
+        .{ "fn f(mut x:(i32,O))->i32{match x{(1,_) if {x.0=3;false}=>1,_=>0}}" ++ items, 510 },
+        .{ "fn f(mut x:(i32,O))->i32{match x{(1,_) if {x=(2,O::N);false}=>1,_=>0}}" ++ items, 510 },
+        .{ "fn f(mut x:i32)->i32{match x{_ if {x=2;false}=>1,_=>0}}" ++ items, 0 },
+        .{ "fn f(mut x:i32)->i32{match x{_ if {x=2;false}=>1,3=>2,_=>0}}" ++ items, 510 },
+        .{ "fn f(mut x:i32)->i32{match x{1..=4 if {x+=1;true}=>1,_=>0}}" ++ items, 510 },
+        .{ "fn f<'a>(mut x:&'a mut (O,i32),y:&'a mut (O,i32))->i32{match x.0{O::Y(_) if {x.1=1;x=y;false}=>1,_=>0}}" ++ items, 510 },
+        .{ "fn f<'a>(mut x:&'a mut (O,i32))->i32{match x.0{O::Y(_) if {x.1=1;false}=>1,_=>x.1}}" ++ items, 0 },
+        .{ "fn f<'a>(mut x:&'a mut [i32],y:&'a mut [i32])->i32{match *x{[a,_] if {x=y;false}=>1,_=>0}}" ++ items, 510 },
+        .{ "fn f<'a>(mut x:&'a mut [i32])->i32{match *x{[_,_] if {x[0]=4;false}=>1,_=>0}}" ++ items, 0 },
+        .{ "fn f(x:O,mut n:i32)->i32{match x{O::Y(a) if {n+=a;n>3}=>n,O::N if {let a=1;a==n}=>n,_=>0}}" ++ items, 0 },
+        .{ "fn f(mut x:(O,O))->i32{match x{(O::Y(1),_)|(_,O::Y(_)) if {x.1=O::N;false}=>1,_=>0}}" ++ items, 510 },
+        .{ "fn f(x:O)->i32{match x{O::Y(_) if {let y=x;true}=>1,_=>0}}" ++ items, 0 },
+        .{ "fn f(mut x:(R,O))->i32{let r=x.0;match x.1{O::Y(_) if {x.0=R(2);false}=>1,_=>r.0}}" ++ items, 0 },
+        .{ "fn f(mut x:(i32,O))->i32{const C:(i32,bool)=(1,true); let mut y=(1,true); match y{C if {y.1=false;false}=>1,_=>0}}" ++ items, 510 },
+        .{ "fn f(mut x:O)->i32{loop{match x{O::Y(a) if a>1=>return a,O::Y(ref mut a) if *a>7=>*a=3,O::Y(a)=>x=O::Y(a+1),O::N=>return 0}}}" ++ items, 0 },
+        .{ "fn f(mut x:P<(i32,O)>)->i32{match x{P::V((_,O::N)) if {x=P::W;false}=>1,_=>0}}" ++ items, 510 },
+        .{ "fn f(mut x:P<(i32,O)>)->i32{match x{P::V((ref mut n,O::N)) if {*n==1}=>{*n=2;1},_=>0}}" ++ items, 0 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },

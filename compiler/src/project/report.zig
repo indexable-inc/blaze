@@ -232,6 +232,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .borrowed_move => "this is moved while it is borrowed",
             .borrowed_assign => "this is assigned while it is borrowed",
             .borrowed_content => "a value cannot be moved out of a borrow",
+            .tested => "a value cannot be replaced while an index into it, or the guard of a `match` on it, is evaluated",
             .indexed_move => "a value cannot be moved out of an array or a slice by its index",
             .destructor_move => "a field cannot be moved out of a type that implements `Drop`",
             .escape => "this returns a reference to something that ends with the function",
