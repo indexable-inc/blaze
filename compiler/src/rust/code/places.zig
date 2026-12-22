@@ -33,6 +33,10 @@ pub fn pointee(ts: ty.Types, t: ty.Ty) !ty.Ty {
 pub fn thinWith(ts: ty.Types, t: ty.Ty, table: ?*const records_api.Table) !void {
     if (ts.tag(t) == .fn_ptr) return;
     const elem = try pointee(ts, t);
+    if (table) |known| if (known.contains(t)) {
+        if ((try records_api.lookup(known, t)).info.size != 8) return error.GapMetadata;
+        return;
+    };
     switch (ts.tag(elem)) {
         .prim => if (elem == ty.Ty.prim(.str)) return error.GapMetadata,
         .array, .ptr, .ref, .fn_ptr, .fn_def => {},
