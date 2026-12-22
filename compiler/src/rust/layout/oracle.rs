@@ -14,6 +14,12 @@ enum H { X, Y(u32) }
 struct K(u8, [u8;8], u32);
 struct L(u8,bool,u16);
 enum M { X, Y(&'static [u8]) }
+struct N(u8,bool);
+struct O([u8;4],u32,u8);
+struct P(bool,u8,u16);
+struct Q(u8,u16,bool,u8);
+struct R(u8,u8,bool,u8);
+struct S(u8,u8,bool,u32);
 pub fn sizes() -> usize {
-    core::mem::size_of::<(A,B,C,D,E,F,G,H,I,J,K,L,M)>()
+    core::mem::size_of::<(A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S)>()
 }

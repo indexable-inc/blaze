@@ -64,29 +64,66 @@ fn validate(r: Repr) !void {
 const Order = struct {
     fields: []const Layout,
     pack: ?u32,
-    fn rank(o: Order, i: usize) u32 {
-        const f = o.fields[i];
+    largest: u64 = 0,
+    strongest: u32 = 1,
+    end: bool = false,
+
+    fn rank(o: Order, f: Layout) u64 {
         if (o.pack) |p| return @min(p, f.alignment);
-        if (f.size == 0) return f.alignment;
-        return @max(f.alignment, @as(u32, 1) << @intCast(@min(4, @ctz(f.size))));
+        const effective = @ctz(@max(f.size, @as(u64, f.alignment)));
+        if (o.largest == 0) return effective;
+        if (!o.end) return @min(effective, @ctz(o.strongest));
+        return if (f.niche.count == o.largest) @ctz(f.alignment) else effective;
     }
     fn before(o: Order, i: usize, j: usize) bool {
-        const x = o.rank(i);
-        const y = o.rank(j);
-        if (x != y) return x > y;
-        return o.fields[i].alignment > o.fields[j].alignment;
+        const x = o.fields[i];
+        const y = o.fields[j];
+        if (o.rank(x) != o.rank(y)) return o.rank(x) > o.rank(y);
+        const a = x.niche;
+        const b = y.niche;
+        if (a.count != b.count) return if (o.end) a.count < b.count else a.count > b.count;
+        if (a.count != 0) {
+            if (!o.end) return a.offset < b.offset;
+            return x.size - a.offset - a.width > y.size - b.offset - b.width;
+        }
+        return false;
     }
 };
+
 pub fn record(a: A, fields: []const Layout, r: Repr) !Layout {
     try validate(r);
-    var out: Layout = .{ .alignment = r.alignment orelse 1 };
-    const offsets = try a.alloc(u64, fields.len);
-    out.offsets = offsets;
+    var by = Order{ .fields = fields, .pack = r.pack };
+    for (fields) |f| {
+        by.strongest = @max(by.strongest, f.alignment);
+        by.largest = @max(by.largest, f.niche.count);
+    }
     const order = try a.alloc(usize, fields.len);
     defer a.free(order);
+    const front = try place(a, order, by, r);
+    if (r.c or front.metadata != .none or front.niche.offset == 0) return front;
+    const space = front.size - front.niche.offset - front.niche.width;
+    if (space == 0) return front;
+    // Prefer the end only when it leaves a larger contiguous area for
+    // another variant. Ties keep the niche near the start.
+    by.end = true;
+    const back = try place(a, order, by, r);
+    if (back.niche.offset > @max(space, front.niche.offset)) {
+        a.free(front.offsets);
+        return back;
+    }
+    a.free(back.offsets);
+    return front;
+}
+
+fn place(a: A, order: []usize, by: Order, r: Repr) !Layout {
+    const fields = by.fields;
+    var out: Layout = .{ .alignment = r.alignment orelse 1 };
+    const offsets = try a.alloc(u64, fields.len);
+    errdefer a.free(offsets);
+    out.offsets = offsets;
     for (order, 0..) |*i, k| i.* = k;
     const tail = fields.len > 0 and fields[fields.len - 1].metadata != .none;
-    if (!r.c) std.mem.sort(usize, order[0 .. order.len - @as(usize, @intFromBool(tail))], Order{ .fields = fields, .pack = r.pack }, Order.before);
+    if (!r.c) std.mem.sort(usize, order[0 .. order.len - @as(usize, @intFromBool(tail))], by, Order.before);
     var live: usize = 0;
     var first: Layout = .{};
     var second: Layout = .{};
@@ -100,7 +137,7 @@ pub fn record(a: A, fields: []const Layout, r: Repr) !Layout {
         out.size = try bounded(at + f.size);
         out.metadata = f.metadata;
         out.uninhabited = out.uninhabited or f.uninhabited;
-        if (f.niche.count > out.niche.count) {
+        if (f.niche.count > out.niche.count or (by.end and f.niche.count == by.largest)) {
             out.niche = f.niche;
             out.niche.offset += at;
         }
@@ -183,7 +220,7 @@ pub fn enumeration(a: A, variants: []const Layout, r: Repr) !Layout {
     if (width <= 4) out.niche = .{ .width = @intCast(width), .first = variants.len, .count = (@as(u64, 1) << @intCast(width * 8)) - variants.len };
     return out;
 }
-test "rust.layout oracle A through M and overflow" {
+test "rust.layout oracle A through S and overflow" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -226,6 +263,22 @@ test "rust.layout oracle A through M and overflow" {
     const m = try enumeration(a, &.{ .{}, pointer(true, .length) }, .{});
     try t.expectEqual(16, m.size);
     try t.expectEqual(Class.pair, m.class);
+    const flag = primitive(.bool);
+    const half = primitive(.u16);
+    const Example = struct { fields: []const Layout, offsets: []const u64, size: u64, alignment: u32 };
+    for ([_]Example{
+        .{ .fields = &.{ byte, flag }, .offsets = &.{ 1, 0 }, .size = 2, .alignment = 1 },
+        .{ .fields = &.{ try array(byte, 4), word, byte }, .offsets = &.{ 0, 4, 8 }, .size = 12, .alignment = 4 },
+        .{ .fields = &.{ flag, byte, half }, .offsets = &.{ 3, 2, 0 }, .size = 4, .alignment = 2 },
+        .{ .fields = &.{ byte, half, flag, byte }, .offsets = &.{ 2, 0, 4, 3 }, .size = 6, .alignment = 2 },
+        .{ .fields = &.{ byte, byte, flag, byte }, .offsets = &.{ 1, 2, 0, 3 }, .size = 4, .alignment = 1 },
+        .{ .fields = &.{ byte, byte, flag, word }, .offsets = &.{ 4, 5, 6, 0 }, .size = 8, .alignment = 4 },
+    }) |example| {
+        const result = try record(a, example.fields, .{});
+        try t.expectEqualSlices(u64, example.offsets, result.offsets);
+        try t.expectEqual(example.size, result.size);
+        try t.expectEqual(example.alignment, result.alignment);
+    }
     try t.expectError(error.LayoutTooLarge, array(wide, 1 << 60));
 }
 test {

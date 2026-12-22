@@ -69,13 +69,23 @@ pub fn Cache(comptime Q: type) type {
                     return layout.record(self.arena, fields, .{});
                 },
                 .adt => |a| return self.adtLayout(try self.items.adt(a.def), a.args),
-                .closure, .coroutine_closure => return error.GapClosureCaptures,
+                inline .closure, .coroutine_closure => |closure| {
+                    const callable = try self.items.callable(closure.def);
+                    const captures = ts.items(try self.substitute(callable.captures, closure.args));
+                    const fields = try self.arena.alloc(Layout, captures.len);
+                    for (captures, fields) |capture, *field| {
+                        if (capture.sort != .ty) return error.InvalidCaptureType;
+                        field.* = try self.get(capture.term());
+                        if (field.metadata != .none) return error.UnsizedCapture;
+                    }
+                    return layout.record(self.arena, fields, .{});
+                },
                 .coroutine => return error.GapCoroutineState,
                 .alias => return error.GapUnnormalizedAlias,
                 .pattern => return error.GapPatternNiche,
                 .param, .placeholder, .infer => return error.GapNonMonomorphicLayout,
                 .err => return error.Reported,
-                .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
+                .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
             }
         }
 
@@ -145,7 +155,7 @@ pub fn Cache(comptime Q: type) type {
                 .pattern => |p| return self.metadata(p.ty),
                 .alias, .param, .placeholder, .infer => return error.GapUnknownMetadata,
                 .err => return error.Reported,
-                .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
+                .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
             }
         }
 
@@ -160,36 +170,9 @@ pub fn Cache(comptime Q: type) type {
             defer self.depth -= 1;
             const key: Sub = .{ .term = t, .args = args };
             if (self.substitutions.get(key)) |hit| return hit;
-            const result = try self.replace(t, args);
+            const result = try @import("../types/fold.zig").subst(self.types, t, args);
             try self.substitutions.put(self.arena, key, result);
             return result;
-        }
-
-        fn replace(self: *Self, t: ty.Term, args: ty.List) anyerror!ty.Term {
-            const ts = self.types;
-            switch (ts.get(t)) {
-                inline .param, .ct_param, .re_param => |p, tag| {
-                    const values = ts.items(args);
-                    const sort: ty.Sort = if (tag == .param) .ty else if (tag == .ct_param) .const_ else .region;
-                    if (p.index >= values.len or values[p.index].sort != sort) return error.InvalidLayoutArguments;
-                    return values[p.index].term();
-                },
-                .list => |list| {
-                    const out = try self.arena.alloc(ty.Arg, list.len);
-                    for (out, list) |*dest, src| dest.* = .of(src.sort, try self.substitute(src.term(), args));
-                    return ts.list(out);
-                },
-                .prim => return t,
-                inline else => |payload, tag| {
-                    var out = payload;
-                    inline for (comptime std.meta.fieldNames(@TypeOf(payload))) |name| {
-                        const val = @field(payload, name);
-                        if (@TypeOf(val) == ty.Term) @field(out, name) = try self.substitute(val, args);
-                        if (@TypeOf(val) == ty.Arg) @field(out, name) = .of(val.sort, try self.substitute(val.term(), args));
-                    }
-                    return ts.make(@unionInit(ty.Kind, @tagName(tag), out));
-                },
-            }
         }
     };
 }
@@ -207,6 +190,10 @@ test "rust.layout generic substitution, recursive pointers and rejected cycles" 
     const Database = struct {
         definition: Adt,
         fields: [2]ty.Ty,
+        captures: ty.List = .no_args,
+        fn callable(self: *const @This(), _: Def) !items_api.Callable {
+            return .{ .kind = .fn_, .signature = .{ .regions = 0, .sig = .no_args, .constness = .not, .has_self = false }, .captures = self.captures };
+        }
         fn adt(self: *const @This(), _: Def) !*const Adt {
             return &self.definition;
         }
@@ -237,6 +224,13 @@ test "rust.layout generic substitution, recursive pointers and rejected cycles" 
         try t.expectEqual(size, (try cache.get(instance)).size);
         try t.expectEqual(size, (try cache.get(instance)).size);
     }
+    var closure_db = db;
+    closure_db.captures = try ts.list(&.{ .of(.ty, param), .of(.ty, .prim(.u64)) });
+    var closures: Table = .{ .arena = arena.allocator(), .types = ts, .items = &closure_db };
+    const captured = try ts.make(.{ .closure = .{ .def = id, .args = try ts.list(&.{.of(.ty, .prim(.u16))}) } });
+    const closure_info = try closures.get(captured);
+    try t.expectEqual(layout.Class.pair, closure_info.class);
+    try t.expectEqualSlices(u64, &.{ 8, 0 }, closure_info.offsets);
     const invalid: Database = .{ .definition = db.definition, .fields = .{ param, node } };
     var cyclic: Table = .{ .arena = arena.allocator(), .types = ts, .items = &invalid };
     const instance = try ts.make(.{ .adt = .{ .def = id, .args = try ts.list(&.{.of(.ty, .i32)}) } });
@@ -256,7 +250,7 @@ test "rust.layout generic substitution, recursive pointers and rejected cycles" 
     const arr = try ts.make(.{ .array = .{ .elem = param, .len = count } });
     const arr_db: Database = .{ .definition = db.definition, .fields = .{ param, arr } };
     var arrays: Table = .{ .arena = arena.allocator(), .types = ts, .items = &arr_db };
-    try t.expectError(error.InvalidLayoutArguments, arrays.get(instance));
+    try t.expectError(error.MissingArgument, arrays.get(instance));
     for ([_]u32{ 0, 1, 1024 }) |n| {
         const len = try ts.make(.{ .ct_int = .{
             .ty = .usize,
