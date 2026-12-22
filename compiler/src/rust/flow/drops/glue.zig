@@ -103,7 +103,8 @@ const Glue = struct {
         switch (s.ts.get(t)) {
             .prim, .arbitrary_int, .ref, .ptr, .fn_ptr, .fn_def, .foreign => {},
             // A pattern restricts the values of a type, not its ownership.
-            .pattern => |v| {
+            // So does a witness.
+            inline .pattern, .via => |v| {
                 const nested = try s.plan(solver, v.ty, depth + 1);
                 s.plans.getPtr(t).?.* = nested;
                 return nested;
