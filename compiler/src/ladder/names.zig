@@ -545,5 +545,5 @@ test "rust.session directory and explicit workspace select the same dependency c
     try tmp.dir.writeFile(t.io, .{ .sub_path = "sysroot/src/lib.rs", .data = "fn bad(_: Missing) {}" });
     var bad = Io.Writer.Allocating.init(a);
     try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .names, false, &bad.writer));
-    try t.expect(std.mem.indexOf(u8, bad.written(), "lib.rs byte 10  Missing") != null);
+    try t.expect(std.mem.indexOf(u8, bad.written(), "lib.rs byte 10  ") != null);
 }

@@ -164,7 +164,10 @@ pub fn excerpt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fallb
         const token = explicit orelse if (p.node != .none) @backingInt(src.tree.token(p.node)) else return fallback;
         if (token >= starts.len or starts[token] >= bytes.len) return fallback;
         const at = starts[token];
-        const line = bytes[at..@min(bytes.len, @as(usize, at) + 180)];
+        // Start at the line, unless a generated file has it all on one.
+        const start = at -| 72;
+        const begin = if (std.mem.lastIndexOfScalar(u8, bytes[start..at], '\n')) |j| start + j + 1 else start;
+        const line = bytes[begin..@min(bytes.len, @as(usize, begin) + 180)];
         const text = std.mem.trim(u8, line[0 .. std.mem.indexOfScalar(u8, line, '\n') orelse line.len], " \t\r");
         if (text.len == 0) return fallback;
         return .{ .path = src.from.file, .offset = at, .line = @intCast(1 + std.mem.countScalar(u8, bytes[0..at], '\n')), .text = text };
