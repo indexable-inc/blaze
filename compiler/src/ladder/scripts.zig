@@ -22,6 +22,7 @@ const library = @import("../project/library.zig");
 const pool = @import("../fast/work_pool.zig");
 const Prober = @import("../project/prober.zig").Prober;
 const now = @import("../accel/platform.zig").now;
+const Spent = @import("script_queue.zig").Spent;
 const Unit = graph.Unit;
 const Io = std.Io;
 const S = []const u8;
@@ -37,7 +38,7 @@ const lanes = 4;
 /// What the parent tells a lane first, and what a lane answers to each task.
 const Setup = struct { home: S, tools: S, library: ?S, earlier: ?[32]u8, by: S, macros: bool };
 const Task = struct { root: S, unit: usize };
-const Done = struct { good: bool, ran: []const S, refused: []const Refusal, compiled: usize, executions: usize };
+const Done = struct { good: bool, ran: []const S, refused: []const Refusal, compiled: usize, executions: usize, spent: Spent = .{} };
 
 const Live = struct {
     a: A,
@@ -58,6 +59,7 @@ const Live = struct {
     /// False leaves out macro crates that have no program yet and that no script calls.
     compiles_macros: bool,
     compiled: usize = 0,
+    spent: Spent = .{},
     /// The pinned library's directory.
     base: S,
     workers: ?*pool.WorkPool,
@@ -134,6 +136,11 @@ const Live = struct {
         const a = arena.allocator();
         if (l.library == null) try l.load(l.outputs);
         const start = now();
+        const start_cpu = Spent.processor(std.posix.rusage.SELF);
+        defer {
+            l.spent.compiling += @intCast(now() - start);
+            l.spent.compiling_cpu += Spent.processor(std.posix.rusage.SELF) - start_cpu;
+        }
         const stored = try host.expander.Macros.stored(a, store, l.cache.store.?, needed_crates);
         const dir = path.dirname(try store.program(a, id, .older)).?;
         try Io.Dir.cwd().createDirPath(l.io, dir);
@@ -200,6 +207,10 @@ const Live = struct {
         l.met.clearRetainingCapacity();
         l.ran.clearRetainingCapacity();
         const before: [2]usize = .{ l.compiled, l.cache.executions };
+        l.spent = .{};
+        const start = now();
+        const cpu: [2]u64 = .{ Spent.processor(std.posix.rusage.SELF), Spent.processor(std.posix.rusage.CHILDREN) };
+        const running = l.cache.running;
         const units = try graph.plan(a, registry, t.root, .{ .use_lock = false });
         if (t.unit >= units.len) return error.InvalidScriptTask;
         const targets = try a.alloc(bool, units.len);
@@ -212,7 +223,13 @@ const Live = struct {
             .build => found.outputs[t.unit] != null,
             else => found.macros[t.unit] != null and try l.builder.store.macrosOf(a, found.macros[t.unit].?) != null,
         };
-        return .{ .good = good, .ran = ran, .refused = l.met.items, .compiled = l.compiled - before[0], .executions = l.cache.executions - before[1] };
+        const s = &l.spent;
+        s.running = l.cache.running - running;
+        s.running_cpu = Spent.processor(std.posix.rusage.CHILDREN) - cpu[1];
+        // A script that asks for a probe has it compiled while it runs.
+        s.other = @as(u64, @intCast(now() - start)) -| (s.compiling + s.running);
+        s.other_cpu = Spent.processor(std.posix.rusage.SELF) - cpu[0] -| s.compiling_cpu;
+        return .{ .spent = s.*, .good = good, .ran = ran, .refused = l.met.items, .compiled = l.compiled - before[0], .executions = l.cache.executions - before[1] };
     }
 
     fn refuse(l: *Live, id: [32]u8, name: S, err: anyerror, detail: S) !void {

@@ -11,7 +11,29 @@ const A = std.mem.Allocator;
 
 /// What a lane answers. `scripts.zig` writes it.
 const Refusal = struct { id: S, script: S, err: S, detail: S };
-const Done = struct { good: bool, ran: []const S, refused: []const Refusal, compiled: usize, executions: usize };
+const Done = struct { good: bool, ran: []const S, refused: []const Refusal, compiled: usize, executions: usize, spent: Spent = .{} };
+
+/// Nanoseconds. Processor time counts every thread, and for scripts every process that was waited for.
+pub const Spent = struct {
+    compiling: u64 = 0,
+    compiling_cpu: u64 = 0,
+    running: u64 = 0,
+    running_cpu: u64 = 0,
+    /// Planning, reading and comparing.
+    other: u64 = 0,
+    other_cpu: u64 = 0,
+
+    pub fn add(s: *Spent, more: Spent) void {
+        inline for (comptime std.meta.fieldNames(Spent)) |name| @field(s, name) += @field(more, name);
+    }
+
+    pub fn processor(who: i32) u64 {
+        const use = std.posix.getrusage(who);
+        var total: u64 = 0;
+        for ([_]std.posix.timeval{ use.utime, use.stime }) |t| total += @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.usec)) * std.time.ns_per_us;
+        return total;
+    }
+};
 
 const Item = struct {
     name: S,
@@ -46,6 +68,7 @@ pub const Queue = struct {
     changed: Io.Condition = .init,
     compiled: usize = 0,
     executions: usize = 0,
+    spent: Spent = .{},
     failed: ?anyerror = null,
     settled: usize = 0,
     said: u64 = 0,
@@ -186,6 +209,7 @@ pub const Queue = struct {
         q.settled += 1;
         q.compiled += done.compiled;
         q.executions += done.executions;
+        q.spent.add(done.spent);
         const before = q.ran.count();
         for (done.ran) |id| if (!q.ran.contains(id)) try q.ran.put(q.a, try q.a.dupe(u8, id), {});
         if (!done.good) {
@@ -235,6 +259,9 @@ pub const Queue = struct {
             blocked += @intFromBool(item.state == .blocked);
         }
         try q.w.print("build scripts: {d} have outputs, {d} refused, {d} wait for a refused one; {d} compiled and {d} started now\n", .{ q.ran.count(), refused, blocked, q.compiled, q.executions });
+        inline for (.{ .{ "compiling", q.spent.compiling, q.spent.compiling_cpu }, .{ "running", q.spent.running, q.spent.running_cpu }, .{ "other", q.spent.other, q.spent.other_cpu } }) |row| {
+            try q.w.print("{s}: {d} s in the lanes, {d} s of processor\n", .{ row[0], row[1] / std.time.ns_per_s, row[2] / std.time.ns_per_s });
+        }
         try q.w.print("roots: {d} of {d} have all they need, {d} not planned\n", .{ whole, q.plans.items.len, q.unplanned });
         var left = top;
         for (q.order) |i| {

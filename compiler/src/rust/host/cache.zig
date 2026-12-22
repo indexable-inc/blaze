@@ -108,6 +108,8 @@ pub const Cache = struct {
     store: ?Dir = null,
     records: std.AutoHashMapUnmanaged(Digest, Record) = .empty,
     executions: usize = 0,
+    /// Nanoseconds that those took.
+    running: u64 = 0,
 
     /// Only read stored transcripts. Never start a guest.
     replay: bool = false,
@@ -195,6 +197,8 @@ pub const Cache = struct {
             while (try it.next(io)) |left| try root.deleteTree(io, left.name);
             self.executions += 1;
             if (without.len == 0) if (self.store) |dir| try gone(dir, io, try beside(a, id, ".without"));
+            const start = std.Io.Timestamp.now(io, .awake);
+            defer self.running += @intCast(start.untilNow(io, .awake).nanoseconds);
             break :blk try self.runner.run(self.arena, image.library, image.source, out, env);
         };
         result.out_dir = try self.arena.dupe(u8, out);
