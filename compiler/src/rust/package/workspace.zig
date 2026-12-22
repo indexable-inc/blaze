@@ -1,0 +1,256 @@
+//! Workspace selection and path sources. The caller owns the arena for the plan.
+const std = @import("std");
+const m = @import("model.zig");
+const manifest = @import("manifest.zig");
+const targets = @import("targets.zig");
+const toml = @import("toml.zig");
+const A = std.mem.Allocator;
+const Io = std.Io;
+const S = m.S;
+const path = std.fs.path;
+
+const Document = struct {
+    dir: S,
+    tables: []const toml.Table,
+
+    fn open(a: A, io: Io, dir: S) !Document {
+        const file = try path.join(a, &.{ dir, "Cargo.toml" });
+        const src = try Io.Dir.cwd().readFileAlloc(io, file, a, .limited(16 << 20));
+        return .{ .dir = dir, .tables = try toml.parse(a, src) };
+    }
+
+    fn get(d: Document, key: S) ?toml.Table {
+        for (d.tables) |t| if (t.is(key)) return t;
+        // TOML creates parent tables implicitly.
+        if (eq(key, "workspace")) for (d.tables) |t| {
+            if (t.path.len > 1 and eq(t.path[0], key)) return .{ .path = t.path[0..1] };
+        };
+        return null;
+    }
+
+    fn workspace(d: Document, a: A, io: Io) !?Document {
+        if (d.get("workspace") != null) return d;
+        if (d.get("package")) |p| if (p.get("workspace")) |rel| {
+            const root = try open(a, io, try path.resolveAlloc(a, &.{ d.dir, rel }));
+            if (root.get("workspace") == null) return error.MissingWorkspace;
+            return root;
+        };
+        var dir = d.dir;
+        while (path.dirname(dir)) |parent| {
+            if (parent.len >= dir.len) break;
+            dir = parent;
+            const candidate = open(a, io, dir) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            if (candidate.get("workspace")) |ws| {
+                for (ws.list("exclude") orelse &.{}) |rel| {
+                    const abs = try path.resolveAlloc(a, &.{ dir, rel });
+                    if (within(abs, d.dir)) return null;
+                }
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    fn resolver(root: Document, a: A) !u8 {
+        const table = root.get("workspace") orelse return error.MissingWorkspace;
+        if (table.get("resolver")) |s| return parseResolver(s);
+        if (root.get("package") == null) return 1;
+        return (try manifest.parseTables(a, root.tables, root.dir, root.tables, root.dir)).resolver;
+    }
+
+    fn package(d: Document, a: A, io: Io, ws: ?Document) !m.Package {
+        var p = try manifest.parseTables(a, d.tables, d.dir, if (ws) |w| w.tables else null, if (ws) |w| w.dir else d.dir);
+        p.targets = try targets.discoverTables(a, io, d.tables, p);
+        return p;
+    }
+
+    fn pathPatches(d: Document, a: A) ![]const m.Dep {
+        var result: std.ArrayList(m.Dep) = .empty;
+        for (d.tables) |t| {
+            if (t.path.len == 0 or !eq(t.path[0], "patch")) continue;
+            if (t.path.len >= 2 and !eq(t.path[1], "crates-io")) return error.UnsupportedPatchRegistry;
+            if (t.path.len < 3) {
+                if (t.fields.len != 0) return error.UnsupportedPatch;
+                continue;
+            }
+            if (t.path.len != 3) return error.UnsupportedPatch;
+            const rel = t.get("path") orelse return error.UnsupportedPatchSource;
+            try result.append(a, .{
+                .name = t.path[2],
+                .package = t.get("package") orelse t.path[2],
+                .req = t.get("version") orelse "*",
+                .path = try path.resolveAlloc(a, &.{ d.dir, rel }),
+            });
+        }
+        return result.items;
+    }
+};
+
+fn eq(x: S, y: S) bool {
+    return std.mem.eql(u8, x, y);
+}
+
+fn within(base: S, dir: S) bool {
+    return std.mem.startsWith(u8, dir, base) and (dir.len == base.len or path.isSep(dir[base.len]));
+}
+
+pub const Workspace = struct {
+    roots: []const m.Package,
+    patches: []const m.Dep,
+    dir: S,
+};
+
+fn absolute(a: A, io: Io, dir: S) !S {
+    return if (path.isAbsolute(dir)) try path.resolveAlloc(a, &.{dir}) else try Io.Dir.cwd().realPathFileAlloc(io, dir, a);
+}
+
+pub fn single(a: A, io: Io, dir: S) !m.Package {
+    const d = try Document.open(a, io, try absolute(a, io, dir));
+    // A published manifest has already expanded workspace inheritance.
+    for (d.tables) |t| if (t.get("workspace") != null or t.is("workspace")) {
+        return d.package(a, io, try d.workspace(a, io));
+    };
+    return d.package(a, io, null);
+}
+
+pub fn patches(a: A, io: Io, dir: S) ![]const m.Dep {
+    const d = try Document.open(a, io, try absolute(a, io, dir));
+    const root = (try d.workspace(a, io)) orelse d;
+    return root.pathPatches(a);
+}
+
+pub fn load(a: A, io: Io, dir: S) ![]const m.Package {
+    return (try read(a, io, dir)).roots;
+}
+
+pub fn read(a: A, io: Io, dir: S) !Workspace {
+    const d = try Document.open(a, io, try absolute(a, io, dir));
+    const ws = try d.workspace(a, io);
+    const root = ws orelse d;
+    return .{ .roots = try select(a, io, d, ws), .patches = try root.pathPatches(a), .dir = root.dir };
+}
+
+fn select(a: A, io: Io, d: Document, ws: ?Document) ![]const m.Package {
+    const table = d.get("workspace");
+    if (table) |t| {
+        for ([_]S{ "members", "default-members", "exclude" }) |key| {
+            if (t.field(key) != null and t.list(key) == null) return error.InvalidWorkspaceList;
+        }
+    }
+    const defaults = if (table) |t| t.list("default-members") else null;
+    if (table == null or (d.get("package") != null and defaults == null)) {
+        const result = try a.alloc(m.Package, 1);
+        result[0] = try d.package(a, io, ws);
+        if (ws) |root| {
+            if (!eq(root.dir, d.dir)) {
+                result[0].resolver = try root.resolver(a);
+            }
+        }
+        return result;
+    }
+    const resolver = try d.resolver(a);
+    var members: Paths = .{ .a = a, .io = io };
+    for (defaults orelse table.?.list("members") orelse &.{}) |pattern| try members.expand(d.dir, pattern);
+    var excluded: Paths = .{ .a = a, .io = io };
+    for (table.?.list("exclude") orelse &.{}) |pattern| try excluded.expand(d.dir, pattern);
+    var result: std.ArrayList(m.Package) = .empty;
+    var index: usize = 0;
+    while (index < members.list.items.len) : (index += 1) {
+        const dir = members.list.items[index];
+        if (excluded.seen.contains(dir)) continue;
+        const member = if (eq(dir, d.dir)) d else try Document.open(a, io, dir);
+        if (!eq(dir, d.dir) and member.get("workspace") != null) return error.NestedWorkspace;
+        var p = try member.package(a, io, ws);
+        p.resolver = resolver;
+        try result.append(a, p);
+        // In-tree path dependencies become members even when absent from 'members'.
+        if (defaults == null) for (p.deps) |dep| if (dep.path) |child| {
+            if (within(d.dir, child)) try members.add(child);
+        };
+    }
+    if (result.items.len == 0) return error.EmptyWorkspace;
+    return result.items;
+}
+
+fn parseResolver(s: S) !u8 {
+    if (s.len != 1 or s[0] < '1' or s[0] > '3') return error.UnsupportedResolver;
+    return s[0] - '0';
+}
+
+const Paths = struct {
+    a: A,
+    io: Io,
+    list: std.ArrayList(S) = .empty,
+    seen: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn add(self: *Paths, dir: S) !void {
+        if (!(try self.seen.getOrPut(self.a, dir)).found_existing) try self.list.append(self.a, dir);
+    }
+
+    fn expand(self: *Paths, base: S, pattern: S) !void {
+        if (std.mem.indexOfAny(u8, pattern, "[]?") != null or std.mem.indexOf(u8, pattern, "**") != null) return error.UnsupportedWorkspaceGlob;
+        const star = std.mem.indexOfScalar(u8, pattern, '*') orelse return self.add(try path.resolveAlloc(self.a, &.{ base, pattern }));
+        if (std.mem.indexOfScalar(u8, pattern[star + 1 ..], '*') != null) return error.UnsupportedWorkspaceGlob;
+        const start = if (std.mem.lastIndexOfScalar(u8, pattern[0..star], '/')) |i| i + 1 else 0;
+        const end = std.mem.indexOfScalarPos(u8, pattern, star, '/') orelse pattern.len;
+        const parent = try path.resolveAlloc(self.a, &.{ base, pattern[0..start] });
+        var dir = try Io.Dir.cwd().openDir(self.io, parent, .{ .iterate = true });
+        defer dir.close(self.io);
+        var it = dir.iterate();
+        const old = self.list.items.len;
+        while (try it.next(self.io)) |entry| {
+            if (entry.kind != .directory) continue;
+            const name = entry.name;
+            if (name.len < end - start - 1 or !std.mem.startsWith(u8, name, pattern[start..star]) or !std.mem.endsWith(u8, name, pattern[star + 1 .. end])) continue;
+            const rest = pattern[@min(end + 1, pattern.len)..];
+            try self.add(try path.resolveAlloc(self.a, &.{ parent, name, rest }));
+        }
+        std.mem.sortUnstable(S, self.list.items[old..], {}, struct {
+            fn less(_: void, x: S, y: S) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.less);
+    }
+};
+
+test "rust.package workspace selection, inheritance and patches" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = t.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data =
+        \\[workspace]
+        \\members = ["parts/*"]
+        \\exclude = ["parts/ignored"]
+        \\resolver = "2"
+        \\[workspace.package]
+        \\version = "1.2.3"
+        \\[patch.crates-io]
+        \\item = { path = "parts/item" }
+    });
+    try tmp.dir.createDirPath(io, "parts/ignored");
+    try tmp.dir.createDirPath(io, "parts/item/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "parts/item/src/lib.rs", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "parts/item/Cargo.toml", .data =
+        \\[package]
+        \\name = "item"
+        \\version.workspace = true
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const w = try read(a, io, root);
+    try t.expectEqual(1, w.roots.len);
+    try t.expectEqual(2, w.roots[0].resolver);
+    try t.expectEqualStrings("1.2.3", w.roots[0].version);
+    try t.expectEqual(1, w.patches.len);
+    try t.expectEqualStrings(w.roots[0].dir, w.patches[0].path.?);
+    const child = try read(a, io, w.roots[0].dir);
+    try t.expectEqualStrings(root, child.dir);
+    try t.expectEqual(2, child.roots[0].resolver);
+    try t.expectEqualStrings("1.2.3", (try single(a, io, w.roots[0].dir)).version);
+}

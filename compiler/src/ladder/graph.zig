@@ -1,0 +1,230 @@
+//! zig build ladder -- <top or top/src> --rung=graph [--oracle] [--unlocked]
+//! TSV order defines the population. Missing sources stay in the denominator.
+const std = @import("std");
+const p = @import("../rust/package/mod.zig");
+const pool = @import("../fast/work_pool.zig");
+const now = @import("../accel/platform.zig").now;
+const A = std.mem.Allocator;
+const Io = std.Io;
+const S = []const u8;
+const Arena = std.heap.ArenaAllocator;
+const threads = 6;
+
+const Lane = struct {
+    scratch: Arena = .init(std.heap.smp_allocator),
+    keep: Arena = .init(std.heap.smp_allocator),
+    cache: p.Cache,
+
+    fn reset(self: *Lane) A {
+        _ = self.scratch.reset(.retain_capacity);
+        return self.scratch.allocator();
+    }
+};
+
+const Case = struct { dir: S, bytes: u64, fault: ?anyerror = null };
+const Result = struct { missing: ?S = null, fault: ?anyerror = null, packages: usize = 0, ns: u64 = 0, lane: usize = 0 };
+const Batch = struct {
+    lanes: []Lane,
+    opts: p.Options,
+    cases: []const Case,
+    results: []Result,
+
+    fn work(self: *const Batch, i: usize, worker: *pool.WorkerCtx) void {
+        const lane = &self.lanes[worker.worker_id];
+        const a = lane.reset();
+        const case = self.cases[i];
+        if (case.fault) |err| {
+            self.results[i] = .{ .fault = err };
+            return;
+        }
+        const start = now();
+        const units = p.plan(a, &lane.cache, case.dir, self.opts) catch |err| {
+            self.results[i] = .{ .fault = err, .ns = now() - start, .missing = lane.cache.last_missing };
+            return;
+        };
+        const elapsed = now() - start;
+        const count = packageCount(a, units) catch |err| {
+            self.results[i] = .{ .fault = err, .ns = elapsed };
+            return;
+        };
+        self.results[i] = .{ .packages = count, .ns = elapsed, .lane = worker.worker_id };
+    }
+};
+
+fn packageCount(a: A, units: []const p.Unit) !usize {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (units) |unit| {
+        const pkg = unit.package;
+        const id = try std.fmt.allocPrint(a, "{s}@{s}", .{ pkg.name, pkg.version });
+        try seen.put(a, id, {});
+    }
+    return seen.count();
+}
+
+fn list(a: A, io: Io, base: S, src: S) ![]const Case {
+    const path = try std.fs.path.join(a, &.{ base, "top5000.tsv" });
+    const bytes = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 << 20));
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    var cases: std.ArrayList(Case) = .empty;
+    while (lines.next()) |line| {
+        var fields = std.mem.splitScalar(u8, std.mem.trimEnd(u8, line, "\r"), '\t');
+        const name = fields.next() orelse return error.BadCorpusRow;
+        _ = fields.next() orelse return error.BadCorpusRow;
+        _ = fields.next() orelse return error.BadCorpusRow;
+        const version = fields.next() orelse return error.BadCorpusRow;
+        if (fields.next() != null or name.len == 0 or version.len == 0 or std.mem.indexOfAny(u8, line, "/\\") != null) return error.BadCorpusRow;
+        const dir = try std.fs.path.join(a, &.{ src, try std.fmt.allocPrint(a, "{s}-{s}", .{ name, version }) });
+        const manifest = try std.fs.path.join(a, &.{ dir, "Cargo.toml" });
+        const stat = Io.Dir.cwd().statFile(io, manifest, .{}) catch |err| {
+            try cases.append(a, .{ .dir = dir, .bytes = 0, .fault = err });
+            continue;
+        };
+        try cases.append(a, .{ .dir = dir, .bytes = stat.size });
+    }
+    if (cases.items.len == 0) return error.EmptyCorpus;
+    return cases.items;
+}
+
+const Cluster = struct {
+    kind: S,
+    example: S,
+    count: usize = 0,
+    fn before(_: void, x: Cluster, y: Cluster) bool {
+        return if (x.count == y.count) std.mem.lessThan(u8, x.kind, y.kind) else x.count > y.count;
+    }
+};
+const Faults = struct {
+    map: std.StringArrayHashMapUnmanaged(Cluster) = .empty,
+    fn record(self: *Faults, a: A, dir: S, err: anyerror) !void {
+        const key = @errorName(err);
+        const item = try self.map.getOrPut(a, key);
+        if (!item.found_existing) item.value_ptr.* = .{ .kind = key, .example = std.fs.path.basename(dir) };
+        item.value_ptr.count += 1;
+    }
+    fn report(self: *Faults, top: usize, w: *Io.Writer) !void {
+        const clusters = self.map.values();
+        std.mem.sortUnstable(Cluster, clusters, {}, Cluster.before);
+        for (clusters[0..@min(top, clusters.len)]) |c| try w.print("{d} {s} e.g. {s}\n", .{ c.count, c.kind, c.example });
+    }
+};
+
+fn oracleSample(a: A, lane: *Lane, cases: []const Case, top: usize, w: *Io.Writer) !u8 {
+    var attempts: usize = 0;
+    var compared: usize = 0;
+    var agreed: usize = 0;
+    var total: usize = 0;
+    var matched: usize = 0;
+    var faults: Faults = .{};
+    for (cases) |case| {
+        attempts += 1;
+        if (case.fault) |err| {
+            try faults.record(a, case.dir, err);
+            continue;
+        }
+        const comparison = p.compare(lane.reset(), &lane.cache, case.dir) catch |err| {
+            try faults.record(a, case.dir, err);
+            continue;
+        };
+        if (comparison.total == 0) {
+            try faults.record(a, case.dir, error.NoRegistrySelections);
+            continue;
+        }
+        matched += comparison.matched;
+        total += comparison.total;
+        compared += 1;
+        if (comparison.matched == comparison.total) agreed += 1;
+        if (compared == 200) break;
+    }
+    try w.print("graph oracle: {d}/{d} selected registry versions in published locks, all selections matched for {d}/{d} roots ({d} attempted)\n", .{ matched, total, agreed, compared, attempts });
+    try faults.report(top, w);
+    return @intFromBool(compared < 200 or matched != total);
+}
+
+fn ms(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1e6;
+}
+
+pub fn run(a: A, io: Io, root: S, top: usize, oracle: bool, unlocked: bool, w: *Io.Writer) !u8 {
+    const canonical = try Io.Dir.cwd().realPathFileAlloc(io, root, a);
+    const base = if (std.mem.eql(u8, std.fs.path.basename(canonical), "src")) std.fs.path.dirname(canonical) orelse return error.MissingCorpus else canonical;
+    const src = try std.fs.path.join(a, &.{ base, "src" });
+    const index = try std.fs.path.join(a, &.{ base, "index" });
+    const cases = try list(a, io, base, src);
+    var lanes: [threads]Lane = undefined;
+    for (&lanes) |*lane| lane.* = .{ .cache = .{ .a = lane.keep.allocator(), .io = io, .index_dir = index, .src_dir = src } };
+    defer for (&lanes) |*lane| {
+        lane.scratch.deinit();
+        lane.keep.deinit();
+    };
+    if (oracle) return oracleSample(a, &lanes[0], cases, top, w);
+    const workers = try pool.WorkPool.initWithArena(a, io, threads, 0);
+    defer workers.deinit();
+    const results = try a.alloc(Result, cases.len);
+    const batch: Batch = .{ .opts = .{ .use_lock = !unlocked }, .lanes = &lanes, .cases = cases, .results = results };
+    if (unlocked) try w.writeAll("Ignoring root lockfiles\n");
+    const start = now();
+    workers.parallelFor(cases.len, &batch, Batch.work);
+    const warm = now();
+    workers.parallelFor(cases.len, &batch, Batch.work);
+    const end = now();
+    var bytes: u64 = 0;
+    var ns: u64 = 0;
+    var passed: usize = 0;
+    var largest: usize = 0;
+    var missing: Faults = .{};
+    var faults: Faults = .{};
+    for (cases, results, 0..) |case, result, i| {
+        bytes += case.bytes;
+        ns += result.ns;
+        if (result.fault) |err| {
+            try faults.record(a, case.dir, err);
+            if (result.missing) |path| {
+                const key = std.fs.path.basename(path);
+                const item = try missing.map.getOrPut(a, key);
+                if (!item.found_existing) item.value_ptr.* = .{ .kind = key, .example = std.fs.path.basename(case.dir) };
+                item.value_ptr.count += 1;
+            }
+            continue;
+        }
+        passed += 1;
+        if (result.packages > results[largest].packages) largest = i;
+    }
+    try w.print("graph aarch64-apple-darwin: {d}/{d} planned\n", .{ passed, cases.len });
+    const rate = @as(f64, @floatFromInt(bytes)) * 1000 / @as(f64, @floatFromInt(@max(ns, 1)));
+    try w.print("{d} threads, empty caches {d:.2} ms, warm {d:.2} ms, {d:.2} root manifest MB/s per core including failures\n", .{ threads, ms(warm - start), ms(end - warm), rate });
+    if (passed > 0) {
+        const lane = &lanes[results[largest].lane];
+        const dir = cases[largest].dir;
+        const tmp = lane.reset();
+        const begin = now();
+        const units = try p.plan(tmp, &lane.cache, dir, batch.opts);
+        const duration = now() - begin;
+        if (try packageCount(tmp, units) != results[largest].packages) return error.UnstablePlan;
+        try w.print("largest {s}: {d} packages, {d} units, warm {d:.3} ms\n", .{ std.fs.path.basename(dir), results[largest].packages, units.len, ms(duration) });
+    }
+    try faults.report(top, w);
+    if (missing.map.count() != 0) {
+        try w.print("{d} distinct first missing registry sources\n", .{missing.map.count()});
+        try missing.report(@min(5, top), w);
+    }
+    return @intFromBool(passed != cases.len);
+}
+
+test "rust.package graph ladder counts missing roots and repeats a warm plan" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "top5000.tsv", .data = "first\t1\t1\t1.2.3\nsecond\t1\t1\t1.2.3\n" });
+    try tmp.dir.createDirPath(t.io, "src/first-1.2.3/src");
+    try tmp.dir.createDirPath(t.io, "index");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/first-1.2.3/Cargo.toml", .data = "[package]\nname='first'\nversion='1.2.3'\n[workspace]\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/first-1.2.3/src/lib.rs", .data = "" });
+    var arena = Arena.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    const root = try tmp.dir.realPathFileAlloc(t.io, "src", a);
+    try t.expectEqual(1, try run(a, t.io, root, 10, false, false, &out.writer));
+    for ([_]S{ "1/2 planned", "largest first-1.2.3: 1 packages", "e.g. second-1.2.3" }) |part|
+        try t.expect(std.mem.indexOf(u8, out.written(), part) != null);
+}

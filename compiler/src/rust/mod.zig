@@ -10,6 +10,7 @@ pub const ty = @import("types/ty.zig");
 pub const types = @import("types/mod.zig");
 pub const defs = @import("names/defs.zig");
 pub const query = @import("items/query.zig");
+pub const package = @import("package/mod.zig");
 pub const hir = @import("body/hir.zig");
 pub const typed = @import("body/typed.zig");
 pub const graph = @import("flow/graph.zig");
@@ -23,6 +24,7 @@ test {
     _ = code;
     _ = @import("code/native_test.zig");
     _ = @import("code/bench.zig");
+    _ = package;
     _ = syntax;
     _ = tokens;
     _ = tree;

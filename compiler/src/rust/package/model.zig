@@ -1,0 +1,35 @@
+const std = @import("std");
+pub const S = []const u8;
+pub const Edition = @import("../ids.zig").Edition;
+pub const Dep = struct {
+    name: S,
+    package: S,
+    req: S = "*",
+    path: ?S = null,
+    features: []const S = &.{},
+    optional: bool = false,
+    default_features: bool = true,
+    target: ?S = null,
+    kind: enum { normal, build, dev } = .normal,
+};
+pub const Feature = struct { name: S, values: []const S };
+pub const Target = struct { edition: ?Edition = null, name: S, path: S, kind: enum { lib, bin, proc_macro, build }, required: []const S = &.{} };
+pub const Package = struct {
+    name: S,
+    version: S,
+    deps: []const Dep = &.{},
+    features: []const Feature = &.{},
+    links: ?S = null,
+    rust_version: ?S = null,
+    edition: Edition = .rust2015,
+    resolver: u8 = 1,
+    targets: []const Target = &.{},
+    dir: S = "",
+    env: []const Env = &.{},
+};
+pub const Env = struct { name: S, value: S };
+pub const Request = struct { dep: usize, features: []const S };
+pub const Expansion = struct { features: []const S, requests: []const Request };
+pub const Node = struct { pkg: Package, host: bool, root: bool, features: []const S, edges: []const Edge };
+pub const Edge = struct { dep: usize, node: usize };
+pub const Options = struct { use_lock: bool = true, host: S = "aarch64-apple-darwin", target: S = "aarch64-apple-darwin", testing: bool = false, features: []const S = &.{}, default_features: bool = true };
