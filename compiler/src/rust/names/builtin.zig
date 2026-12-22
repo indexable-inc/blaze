@@ -79,8 +79,8 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
             if (last <= start or last - start != 1) return error.ExpectedLiteral;
             const path = try decode(a, v, start);
             const included = try input.readInclude(a, opts.read orelse return error.MissingReader, opts.file orelse return error.MissingLocation, path, key == .include_bytes);
+            if (opts.included) |dest| dest.* = included;
             if (key == .include) {
-                if (opts.included) |dest| dest.* = included;
                 return (try tt.lex(a, v.symbols, included.source, v.tokens.editionAt(start))).tokens;
             }
             return string(a, v, start, included.source, key == .include_bytes);
@@ -455,12 +455,13 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
     if (key == .include or key == .include_str or key == .include_bytes) {
         const last = if (start < end and v.tokens.tags[end - 1] == .comma) end - 1 else end;
         var included: input.Included = undefined;
-        if (key == .include) options.included = &included;
+        options.included = &included;
         const result = if (last > start + 1) blk: {
             const path = try input.message(c, scope, p, v, start, last);
             const file_arg = try string(c.a, v, start, path, false);
             break :blk try run(c.a, name, try tt.index(c.a, c.symbols, file_arg, p.buffer), 0, 1, options);
         } else try run(c.a, name, v, start, end, options);
+        try c.raw.append(c.a, included.file);
         if (key == .include) try c.texts.put(c.a, target, try .of(c.a, included.file, included.source));
         return result;
     }
