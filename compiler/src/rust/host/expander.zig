@@ -348,14 +348,13 @@ const Run = struct {
         const packet = try batch.encode(a, requests, g.source, if (r.caller.output) |o| o.out_dir else null, reads, seen);
         var runner: host.Runner = .{ .io = m.io, .worker = m.worker, .reads = reads, .program = .{ .library = m.library } };
         defer detail.* = runner.diagnostic;
-        const env = try std.mem.concat(a, Env, &.{ seen, &.{.{ .name = "BLAZE_MACRO_HOST", .value = m.library }} });
-        const ran = try runner.expand(a, works[0].home.program, g.source, out, env, packet);
+        const ran = try runner.expand(a, works[0].home.program, g.source, out, try r.within(seen, works[0].wide, out), packet);
         if (m.twin) |twin| if (try twin.program(twin.context, a, works[0].home.id)) |second| {
             const beside = try join(a, &.{ out, "twin" });
             try Dir.cwd().createDirPath(m.io, beside);
             var again = runner;
             again.diagnostic = "";
-            const other: ?S = if (again.expand(a, second, g.source, beside, env, packet)) |x| x.stdout else |err| blk: {
+            const other: ?S = if (again.expand(a, second, g.source, beside, try r.within(seen, works[0].wide, beside), packet)) |x| x.stdout else |err| blk: {
                 again.diagnostic = try std.fmt.allocPrint(a, "{t}: {s}", .{ err, again.diagnostic });
                 break :blk null;
             };
@@ -366,6 +365,12 @@ const Run = struct {
         for (done, requests) |*one, q| one.* = try reading.next(a, q);
         try reading.end();
         return done;
+    }
+
+    /// Only a run over the whole package can ask for the real path of a file, which macro_parents.c starts it again for.
+    fn within(r: *Run, seen: []const Env, wide: bool, out: S) ![]const Env {
+        const own = [_]Env{ .{ .name = "BLAZE_MACRO_HOST", .value = r.caller.macros.library }, .{ .name = "BLAZE_MACRO_AGAIN", .value = out } };
+        return std.mem.concat(r.a, Env, &.{ seen, own[0..if (wide) 2 else 1] });
     }
 
     fn settle(r: *Run, w: *const Work, answer: batch.Answer) !void {
@@ -620,6 +625,7 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
     const made = [_]S{ "AShown", "B", "BShown", "Line3Column14", "Noted", "Closed", "Extra", "FShown", "Line6Column13To19" };
     // One crash does not take the calls beside it along.
     try Fixture.check(a, &m, dir, calls ++ " m::crash!{}", &made, &.{ "crash: Host", "Show panicked: only structs" });
+    try Fixture.check(a, &m, dir, "m::real!{} m::real!{ x }", &.{"Real"}, &.{"real panicked: no hosts: Os { code: 1, kind: PermissionDenied, message: \"Operation not permitted\" } (the sandbox refused /etc/hosts)"});
     // Whose hygiene a join over two macros has. rustc accepts this text.
     try Fixture.check(a, &m, dir,
         \\macro_rules! inner { ($a:ident $b:tt $r:ident) => { m::whose!($a w | w); m::whose!(w $a | w); m::whose!($a $b | $r); m::whose!($b $a | $r); } }

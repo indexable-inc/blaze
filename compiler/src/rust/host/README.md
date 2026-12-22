@@ -122,6 +122,8 @@ Host units see `panic="unwind"` whatever the target has, so a target's cfg rerun
 compiling them.
 The compiler never loads a macro crate. Each becomes a program (`macros.zig`, `macro_program.rs`) that
 runs confined and opens one library, our bridge server (`src/macro_host_main.zig`, step `host-macros`).
+A macro reads the manifest first and, if that fails, the package that calls it and its build output, nothing else.
+`macro_parents.c` then answers `realpath` as `parents.c` does for scripts, and a panic names the path that was refused.
 `--macros-native` compares its answers with those of the programs that the older compiler left. Those
 are used only where ours does not compile.
 

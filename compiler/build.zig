@@ -64,8 +64,9 @@ fn buildBlaze(b: *std.Build) void {
         // Its bytes are in the names of all outputs. Symbols have numbers that change with unrelated code.
         const shim = b.addExecutable(.{ .name = "blaze-host-tool", .root_module = b.createModule(.{ .root_source_file = b.path("src/host_tool_main.zig"), .target = target, .optimize = .safe, .link_libc = true, .strip = true }) });
         for ([_]*std.Build.Step.Compile{ ladder, worker, shim }) |tool| tools.dependOn(&b.addInstallArtifact(tool, .{}).step);
-        // Beside the programs, where --scripts looks for them.
         const macros = b.addLibrary(.{ .name = "blaze-macro-host", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .target = target, .optimize = .safe, .link_libc = true }) });
+        macros.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/macro_parents.c") });
+        // Beside the programs, where --scripts looks for it.
         const beside = b.addInstallArtifact(macros, .{ .dest_dir = .{ .override = .bin } });
         tools.dependOn(&beside.step);
         // Loaded into each script, so it holds nothing but its own four functions.
