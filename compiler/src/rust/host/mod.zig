@@ -90,19 +90,6 @@ pub const Runner = struct {
         return self.spawn(a, image, source, out, env, .none);
     }
 
-    pub fn response(a: A, bytes: S, requests: []const batch.Request) !batch.Response {
-        var r = bridge.Reader{ .rest = bytes };
-        const frames = try a.alloc(S, requests.len);
-        const diagnostics = try a.alloc([]const server.Diagnostic, requests.len);
-        for (frames, requests, diagnostics) |*frame, req, *diags| {
-            frame.* = try r.take(try r.number(u64));
-            diags.* = try @import("diagnostics.zig").decode(a, try r.take(try r.number(u64)), req.spans.len);
-            try @import("groups.zig").validate(frame.*, req.spans.len);
-        }
-        if (r.rest.len != 0) return error.TrailingBridgeData;
-        return .{ .frames = frames, .diagnostics = diagnostics };
-    }
-
     fn spawn(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env, timeout: std.Io.Timeout) !std.process.RunResult {
         if (builtin.os.tag != .macos and builtin.os.tag != .linux and builtin.os.tag != .windows) return error.HostConfinementUnavailable;
         self.diagnostic = "";

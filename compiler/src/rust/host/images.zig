@@ -263,15 +263,23 @@ pub const Builder = struct {
             const env = try std.mem.concat(a, @import("../package/model.zig").Env, &.{ unit.env, &.{.{ .name = "BLAZE_MACRO_HOST", .value = library }} });
             const packet = try host.batch.encode(a, requests, unit.package.dir, out, &.{}, unit.env);
             const ran = try runner.expand(a, try self.store.program(a, id), unit.package.dir, out, env, packet);
-            const response = try host.Runner.response(a, ran.stdout, requests);
+            const response = try host.batch.answers(a, ran.stdout, requests);
             var next: usize = 0;
             for (script.calls, answers) |call, *answer| {
                 if (!std.mem.eql(u8, call.crate, dep.extern_name)) continue;
-                for (response.diagnostics[next]) |d| if (d.level == .err) {
+                const expansion = switch (response[next]) {
+                    .expanded => |e| e,
+                    .panicked, .refused => |why| {
+                        runner.diagnostic = why;
+                        return error.MacroReportedError;
+                    },
+                    .positions => return error.MacroNeedsPositions,
+                };
+                for (expansion.diagnostics) |d| if (d.level == .err) {
                     runner.diagnostic = d.message;
                     return error.MacroReportedError;
                 };
-                answer.* = try macros.spelled(a, response.frames[next], requests[next].spans.len, unit.edition);
+                answer.* = try macros.spelled(a, expansion, requests[next].spans.len, unit.edition);
                 next += 1;
             }
         }

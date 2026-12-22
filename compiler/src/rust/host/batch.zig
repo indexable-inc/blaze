@@ -6,13 +6,22 @@ const client = @import("client.zig");
 const api = @import("server.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
-pub const Response = struct { frames: []const S, diagnostics: []const []const api.Diagnostic };
+pub const Expansion = struct { frame: S, derived: []const api.Derived, diagnostics: []const api.Diagnostic };
+/// `positions`: the macro asks where its input stands, and the request did not say.
+pub const Answer = union(enum(u8)) { expanded: Expansion, panicked: S, refused: S, positions };
+const Status = std.meta.Tag(Answer);
 pub const Request = struct {
     index: u32,
     globals: [3]b.Span,
     spans: []const api.Location,
+    /// How many spans there are when `spans` leaves out their places.
+    unplaced: u32 = 0,
     input: S,
     attribute: ?S = null,
+
+    pub fn sent(r: Request) usize {
+        return if (r.spans.len != 0) r.spans.len else r.unplaced;
+    }
 };
 
 fn blob(out: *std.ArrayList(u8), a: A, bytes: S) !void {
@@ -50,10 +59,11 @@ pub fn encode(a: A, requests: []const Request, source: S, out_dir: S, reads: []c
     for (requests) |request| {
         try field(&out, a, u32, request.index);
         for (request.globals) |span| {
-            if (@backingInt(span) == 0 or @backingInt(span) > request.spans.len) return error.UnknownBridgeSpan;
+            if (@backingInt(span) == 0 or @backingInt(span) > request.sent()) return error.UnknownBridgeSpan;
             try field(&out, a, u32, @backingInt(span));
         }
-        try field(&out, a, u32, std.math.cast(u32, request.spans.len) orelse return error.TooManyMacroSpans);
+        try field(&out, a, u32, std.math.cast(u32, request.sent()) orelse return error.TooManyMacroSpans);
+        try out.append(a, @intFromBool(request.spans.len != 0));
         for (request.spans) |loc| {
             try blob(&out, a, loc.file);
             try optional(&out, a, loc.local);
@@ -99,8 +109,9 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
         var globals: [3]b.Span = undefined;
         for (&globals) |*span| span.* = try r.handle(b.Span);
         const n = try r.number(u32);
-        if (n > r.rest.len / 50) return error.TruncatedBridgeFrame;
-        const spans = try mem.alloc(api.Location, n);
+        const placed = try r.flag();
+        if (placed and n > r.rest.len / 50) return error.TruncatedBridgeFrame;
+        const spans = try mem.alloc(api.Location, if (placed) n else 0);
         for (spans) |*loc| {
             loc.file = try r.text();
             loc.local = if (try r.flag()) null else try r.text();
@@ -114,20 +125,102 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
             loc.line = try r.number(u64);
             loc.column = try r.number(u64);
         }
-        var s = api.Server{ .a = mem, .spans = spans, .roots = base.roots, .env = base.env };
+        var s = api.Server{ .a = mem, .spans = spans, .unplaced = n, .roots = base.roots, .env = base.env };
         const attr = !try r.flag();
         if (attr != reg.attribute) return error.InvalidMacroArity;
         var ids: [2]b.Stream = undefined;
         const args = ids[if (attr) @as(usize, 0) else 1..];
         for (args) |*id| id.* = try groups.input(&s, try r.take(try r.number(u64)));
-        const result = try client.expand(&s, reg.entry, scratch, globals, args);
-        const diagnostics = try @import("diagnostics.zig").encode(mem, s.diagnostics.items);
-        const trees = if (result) |id| try s.finish(id) else &.{};
-        const response = try groups.encode(&s, scratch, trees);
-        if (response.len + diagnostics.len + 16 + out.items.len > 4 << 20) return error.MacroBatchTooLarge;
-        try blob(&out, a, response);
-        try blob(&out, a, diagnostics);
+        switch (try client.expand(&s, reg.entry, scratch, globals, args)) {
+            .stream => |id| if (response(&s, scratch, id)) |frame| {
+                const diagnostics = try @import("diagnostics.zig").encode(mem, s.diagnostics.items);
+                try out.append(a, @backingInt(Status.expanded));
+                try blob(&out, a, frame);
+                try field(&out, a, u32, @intCast(s.derived.items.len));
+                for (s.derived.items) |d| {
+                    try field(&out, a, u32, @backingInt(d.place));
+                    try field(&out, a, u32, @backingInt(d.context));
+                }
+                try blob(&out, a, diagnostics);
+            } else |err| try refuse(&out, a, "", err),
+            .panicked => |message| {
+                try out.append(a, @backingInt(Status.panicked));
+                try blob(&out, a, message[0..@min(message.len, 4096)]);
+            },
+            .failed => |err| if (err == error.MacroNeedsPositions) try out.append(a, @backingInt(Status.positions)) else try refuse(&out, a, s.refused, err),
+        }
+        if (out.items.len > 4 << 20) return error.MacroBatchTooLarge;
     }
     if (r.rest.len != 0) return error.TrailingBridgeData;
     return out.items;
+}
+
+fn response(s: *api.Server, scratch: []u8, id: ?b.Stream) !S {
+    return groups.encode(s, scratch, if (id) |stream| try s.finish(stream) else &.{});
+}
+fn refuse(out: *std.ArrayList(u8), a: A, what: S, err: anyerror) !void {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    try out.append(a, @backingInt(Status.refused));
+    try blob(out, a, try std.mem.concat(a, u8, &.{ @errorName(err), if (what.len == 0) "" else " ", what[0..@min(what.len, 1024)] }));
+}
+
+/// What `serve` wrote for `requests`, in their order.
+pub fn answers(a: A, bytes: S, requests: []const Request) ![]const Answer {
+    var r = b.Reader{ .rest = bytes };
+    const out = try a.alloc(Answer, requests.len);
+    for (out, requests) |*answer, request| {
+        const status = try r.number(u8);
+        if (status >= std.meta.fieldNames(Status).len) return error.InvalidBridgeTag;
+        answer.* = switch (@as(Status, @fromBackingInt(status))) {
+            .expanded => blk: {
+                const frame = try r.take(try r.number(u64));
+                const sent = request.sent();
+                const count = try r.number(u32);
+                if (count > r.rest.len / 8) return error.TruncatedBridgeFrame;
+                const derived = try a.alloc(api.Derived, count);
+                for (derived) |*d| {
+                    d.* = .{ .place = try r.handle(b.Span), .context = try r.handle(b.Span) };
+                    if (@backingInt(d.place) > sent or @backingInt(d.context) > sent) return error.UnknownBridgeSpan;
+                }
+                try groups.validate(frame, sent + count);
+                break :blk .{ .expanded = .{ .frame = frame, .derived = derived, .diagnostics = try @import("diagnostics.zig").decode(a, try r.take(try r.number(u64)), sent + count) } };
+            },
+            .panicked => .{ .panicked = try r.text() },
+            .refused => .{ .refused = try r.text() },
+            .positions => if (request.spans.len != 0) return error.InvalidBridgeTag else .positions,
+        };
+    }
+    if (r.rest.len != 0) return error.TrailingBridgeData;
+    return out;
+}
+
+test "rust.host answers of one batch stay apart, and a torn one is refused" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    const one: b.Span = @fromBackingInt(1);
+    const two: b.Span = @fromBackingInt(2);
+    var bytes: [128]u8 = undefined;
+    // Handle 3 exists only through the derived pair.
+    const frame = try b.encode(&bytes, &.{.{ .ident = .{ .symbol = "a", .prefix = .normal, .span = @fromBackingInt(3) } }});
+    try out.append(a, @backingInt(Status.panicked));
+    try blob(&out, a, "no");
+    try out.append(a, @backingInt(Status.expanded));
+    try blob(&out, a, frame);
+    try field(&out, a, u32, 1);
+    try field(&out, a, u32, 2);
+    try field(&out, a, u32, 1);
+    try blob(&out, a, try @import("diagnostics.zig").encode(a, &.{}));
+    try refuse(&out, a, "span_join", error.UnsupportedBridgeMethod);
+    try out.append(a, @backingInt(Status.positions));
+    const request = Request{ .index = 0, .globals = .{ one, two, one }, .spans = &.{}, .unplaced = 2, .input = "" };
+    const requests: [4]Request = @splat(request);
+    const got = try answers(a, out.items, &requests);
+    try t.expectEqualStrings("no", got[0].panicked);
+    try t.expectEqualDeep(api.Derived{ .place = two, .context = one }, got[1].expanded.derived[0]);
+    try t.expectEqualStrings("UnsupportedBridgeMethod span_join", got[2].refused);
+    try t.expect(got[3] == .positions);
+    for (0..out.items.len) |n| if (answers(a, out.items[0..n], &requests)) |_| return error.AcceptedTornAnswer else |_| {};
 }

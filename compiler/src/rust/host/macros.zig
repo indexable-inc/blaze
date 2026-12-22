@@ -241,13 +241,15 @@ fn locate(file: S, text: S, start: usize, end: usize, own: b.Span) host.server.L
 }
 
 /// The expansion as text that means the same where the call stood.
-pub fn spelled(a: A, frame: S, spans: usize, edition: ids.Edition) !S {
+pub fn spelled(a: A, answer: host.batch.Expansion, spans: usize, edition: ids.Edition) !S {
     const symbols = try a.create(tt.Symbols);
     try symbols.init(a);
-    const origins = try a.alloc(Tokens.Origin, spans);
-    // The token of an origin is the number of its span here.
-    for (origins, 1..) |*origin, i| origin.* = .{ .context = .root, .edition = edition, .span = .{ .buffer = @fromBackingInt(0), .token = @intCast(i) } };
-    const tokens = try host.expansion.tokens(a, symbols, frame, origins, origins[0]);
+    const sent = try a.alloc(Tokens.Origin, spans);
+    // The token of an origin is the number of the span whose hygiene it has.
+    for (sent, 1..) |*origin, i| origin.* = .{ .context = .root, .edition = edition, .span = .{ .buffer = @fromBackingInt(0), .token = @intCast(i) } };
+    const origins = try std.mem.concat(a, Tokens.Origin, &.{ sent, try a.alloc(Tokens.Origin, answer.derived.len) });
+    for (origins[spans..], answer.derived) |*origin, d| origin.* = sent[@backingInt(d.context) - 1];
+    const tokens = try host.expansion.tokens(a, symbols, answer.frame, origins, origins[0]);
     const v = try tt.index(a, symbols, tokens, @fromBackingInt(0));
     var out: std.ArrayList(u8) = .empty;
     // An expansion is one operand, whatever operators it holds.
@@ -321,7 +323,8 @@ test "rust.host script macro calls become text and other uses are refused" {
             .{ .punct = .{ .ch = '-', .joint = false, .span = def_site } },
             .{ .literal = .{ .kind = .integer, .symbol = "1", .suffix = null, .span = call_site } },
         });
-        if (case[1]) |want| try t.expectEqualStrings(want, try spelled(a, frame, 3, .rust2021)) else |err| try t.expectError(err, spelled(a, frame, 3, .rust2021));
+        const answer = host.batch.Expansion{ .frame = frame, .derived = &.{}, .diagnostics = &.{} };
+        if (case[1]) |want| try t.expectEqualStrings(want, try spelled(a, answer, 3, .rust2021)) else |err| try t.expectError(err, spelled(a, answer, 3, .rust2021));
     }
 }
 
@@ -371,8 +374,7 @@ test "rust.host confined macro program expands the calls of a script" {
         std.debug.print("{s}\n", .{runner.diagnostic});
         return err;
     };
-    const response = try host.Runner.response(a, ran.stdout, requests);
     const answers = try a.alloc(S, requests.len);
-    for (answers, response.frames, requests) |*answer, frame, r| answer.* = try spelled(a, frame, r.spans.len, .rust2021);
+    for (answers, try host.batch.answers(a, ran.stdout, requests), requests) |*text, answer, r| text.* = try spelled(a, answer.expanded, r.spans.len, .rust2021);
     try t.expectEqualStrings("fn main() { if (1 == [ r#fn , 'a' ] [ 0 ]) { (false) } }", try script.replaced(a, answers));
 }

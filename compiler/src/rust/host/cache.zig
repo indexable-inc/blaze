@@ -95,7 +95,6 @@ pub const Cache = struct {
 
     /// What expands the macro crates of a script, as part of their identity.
     tools: S = "",
-    batches: std.AutoHashMapUnmanaged(Digest, host.batch.Response) = .empty,
 
     pub fn hashed(self: *Cache, a: A, path: S, kind: enum { file, tree }) !Digest {
         if (self.immutable) if (self.hashes.get(path)) |digest| return digest;
@@ -136,37 +135,6 @@ pub const Cache = struct {
             add(&h, v.value);
         }
         return finish(&h);
-    }
-
-    pub fn expand(self: *Cache, image: S, source: S, out: S, env: []const Env, requests: []const host.batch.Request) !host.batch.Response {
-        var tmp = std.heap.ArenaAllocator.init(self.arena);
-        defer tmp.deinit();
-        const a = tmp.allocator();
-        const packet = try host.batch.encode(a, requests, source, out, self.runner.reads, env);
-        var h = Hash.init(.{});
-        add(&h, &try self.inputs(a, image, source, out, env, null));
-        add(&h, "macro-batch-v1");
-        add(&h, packet);
-        const key = finish(&h);
-        if (self.batches.get(key)) |frames| return frames;
-        const io = self.runner.io;
-        const saved = if (self.store) |dir| try Transcript.load(self.arena, dir, io, key) else null;
-        const result = if (saved) |record| blk: {
-            const generated = try snapshot(a, io, out);
-            if (!std.mem.eql(u8, &generated, &record.generated)) return error.ChangedHostOutput;
-            break :blk try host.Runner.response(self.arena, record.stdout, requests);
-        } else blk: {
-            self.executions += 1;
-            const raw = try self.runner.expand(self.arena, image, source, out, env, packet);
-            const parsed = try host.Runner.response(self.arena, raw.stdout, requests);
-            if (self.store) |dir| {
-                const transcript = Transcript{ .generated = try snapshot(a, io, out), .stdout = raw.stdout, .stderr = raw.stderr };
-                try transcript.publish(dir, io, key);
-            }
-            break :blk parsed;
-        };
-        try self.batches.put(self.arena, key, result);
-        return result;
     }
 
     fn script(self: *Cache, image: Image, env: []const Env) !host.Output {
