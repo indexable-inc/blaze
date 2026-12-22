@@ -424,6 +424,8 @@ pub const Crate = struct {
                 }
                 if (first) |local| return .{ .res = local };
                 scope_id = h.scope(d);
+                if (!global and ns == .types and seg.len == 1 and c.table.resolve(scope_id, ns, seg, false) == null)
+                    if (std.meta.stringToEnum(defs.Prim, c.text(seg[0]))) |prim| if (prim != .never) return .{ .res = .{ .prim = prim } };
             }
         }
         if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len and v.tokens.tags[@backingInt(tok)] == .kw_crate) {

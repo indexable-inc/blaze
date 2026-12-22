@@ -337,7 +337,10 @@ pub fn Database(comptime Names: type) type {
                     raw = cell.load(.acquire);
                 }
                 if (raw == @backingInt(ty.Term.err)) return q.fail(d, "anonymous constant expected type");
-                return @fromBackingInt(raw);
+                const result: ty.Ty = @fromBackingInt(raw);
+                if (q.row(d).const_context == .inline_body and q.types.flags(result).has_region and !@import("inline_const.zig").fixed(q, result))
+                    return q.gap(d, "inline constant erased regions");
+                return result;
             }
 
             pub fn answer(q: *Q, d: Def) Error!void {
