@@ -313,6 +313,6 @@ pub const Cache = struct {
         const image = try supply.image(units, index, id) orelse return null;
         if (!std.mem.eql(u8, &id, &image.module_id)) return error.StaleHostModule;
         if (!std.mem.eql(u8, unit.package.dir, image.source)) return error.ManifestGrantMismatch;
-        return try self.script(image, try unit.scriptEnvironment(a, image.runtime, metadata[0..index]));
+        return try self.script(image, try @import("environment.zig").ofScript(a, unit, image.runtime, metadata[0..index]));
     }
 };

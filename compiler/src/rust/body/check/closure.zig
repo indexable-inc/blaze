@@ -222,7 +222,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     const result = try @import("coroutine.zig").resultType(c, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
     try c.lambda.closures.append(c.a, out);
-    try c.table.recordClosure(out);
+    try out.record(&c.table);
     return result;
 }
 
