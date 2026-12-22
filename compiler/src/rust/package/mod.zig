@@ -59,7 +59,10 @@ pub const Cache = struct {
         for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_') return error.InvalidRegistryName;
         const path = try std.fs.path.join(c.a, &.{ c.index_dir, name });
         const bytes = std.Io.Dir.cwd().readFileAlloc(c.io, path, c.a, .limited(32 << 20)) catch |err| switch (err) {
-            error.FileNotFound => return error.MissingIndex,
+            error.FileNotFound => {
+                c.last_missing = try c.a.dupe(u8, name);
+                return error.MissingIndex;
+            },
             else => return err,
         };
         const rs = try index.parse(c.a, bytes);
@@ -73,6 +76,12 @@ pub const Cache = struct {
         try c.sources.put(c.a, key, p);
         return p;
     }
+    fn readPublished(c: *Cache, dir: S) !m.Package {
+        const key = try c.a.dupe(u8, dir);
+        const p = try published(c.a, try ws.single(c.a, c.io, key));
+        try c.sources.put(c.a, key, p);
+        return p;
+    }
     pub fn registry(c: *Cache, name: S, r: index.Record) !m.Package {
         var buf: [4096]u8 = undefined;
         const dir = try std.fmt.bufPrint(&buf, "{s}/{s}-{s}", .{ c.src_dir, name, r.text });
@@ -80,7 +89,8 @@ pub const Cache = struct {
             c.last_missing = key;
             return error.MissingRegistrySource;
         }
-        return c.local(dir) catch |err| switch (err) {
+        if (c.sources.get(dir)) |p| return p;
+        return c.readPublished(dir) catch |err| switch (err) {
             error.FileNotFound => {
                 const key = try c.a.dupe(u8, dir);
                 try c.missing.put(c.a, key, {});
@@ -91,6 +101,26 @@ pub const Cache = struct {
         };
     }
 };
+
+/// A registry package takes its dependencies from the registry. Crates published before
+/// Cargo rewrote manifests still carry the author's `path`, which means nothing here.
+fn published(a: A, p: m.Package) !m.Package {
+    var out = p;
+    const deps = try a.dupe(m.Dep, p.deps);
+    for (deps) |*d| d.path = null;
+    out.deps = deps;
+    return out;
+}
+
+fn readWorkspace(a: A, c: *Cache, dir: S) !ws.Workspace {
+    var w = try ws.read(a, c.io, dir);
+    if (c.src_dir.len == 0 or !std.mem.eql(u8, std.fs.path.dirname(dir) orelse "", c.src_dir)) return w;
+    const roots = try a.dupe(m.Package, w.roots);
+    for (roots) |*r| r.* = try published(a, r.*);
+    w.roots = roots;
+    w.patches = &.{};
+    return w;
+}
 
 fn readLock(a: A, io: std.Io, dir: S) !Lock {
     const file = try std.fs.path.join(a, &.{ dir, "Cargo.lock" });
@@ -104,10 +134,44 @@ pub const Options = m.Options;
 pub const resolve = solver.resolve;
 pub fn plan(a: A, c: *Cache, dir: S, opts: Options) ![]const Unit {
     c.last_missing = null;
-    const w = try ws.read(a, c.io, dir);
-    const nodes = try resolve(a, c, .{ .roots = w.roots, .patches = w.patches, .opts = opts, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
+    const w = try readWorkspace(a, c, dir);
+    // A candidate that is tried and rejected needs no source; a chosen one does.
+    const nodes = try resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .opts = opts, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
+    for (nodes) |n| if (n.pkg.dir.len == 0) return error.MissingRegistrySource;
+    c.last_missing = null;
     return @import("units.zig").emit(a, nodes, opts);
 }
+
+/// `name-version` of every registry source that `plan` would read and that is not on
+/// disk, chosen from the index alone, so one round of downloads can run in parallel.
+/// The index does not say which packages are procedural macros, so features can shift
+/// once those are read: fetch, then ask again until the answer is empty.
+pub fn missingSources(a: A, c: *Cache, dir: S, opts: Options) ![]const S {
+    const w = try readWorkspace(a, c, dir);
+    const nodes = try resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .opts = opts, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
+    var out: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (nodes) |n| if (n.pkg.dir.len == 0) try out.put(a, try std.fmt.allocPrint(a, "{s}-{s}", .{ n.pkg.name, n.pkg.version }), {});
+    return out.keys();
+}
+/// Reads the source when it is there and the index record otherwise.
+const Selection = struct {
+    c: *Cache,
+    pub fn prepare(s: Selection, a: A, deps: []const m.Dep, requests: []const m.Request, patches: []const m.Dep) !void {
+        return s.c.prepare(a, deps, requests, patches);
+    }
+    pub fn records(s: Selection, name: S) ![]const index.Record {
+        return s.c.records(name);
+    }
+    pub fn local(s: Selection, dir: S) !m.Package {
+        return s.c.local(dir);
+    }
+    pub fn registry(s: Selection, name: S, r: index.Record) !m.Package {
+        return s.c.registry(name, r) catch |err| switch (err) {
+            error.MissingRegistrySource => (Historical{ .c = s.c }).registry(name, r),
+            else => err,
+        };
+    }
+};
 
 // The oracle checks version membership only. Index records do not specify target paths.
 const Historical = struct {
@@ -211,4 +275,26 @@ test "rust.package resolver preference, links and locked yanks" {
         const nodes = try resolve(a, Historical{ .c = &c }, .{ .roots = &.{root}, .lock = if (case.locked) lock else .{} });
         try t.expectEqualStrings(case.want, nodes[1].pkg.version);
     }
+}
+
+test "rust.package a published crate ignores its author's paths" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2]S{ .{ "outer-1.0.0", "[dependencies]\nmiddle = { version = \"1\", path = \"../..\" }" }, .{ "middle-1.0.0", "[dependencies]\ninner = { version = \"1\", path = \"gone\" }" }, .{ "inner-1.0.0", "" } }) |c| {
+        const src = try std.fmt.allocPrint(a, "{s}/src", .{c[0]});
+        try tmp.dir.createDirPath(t.io, src);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/lib.rs", .{src}), .data = "" });
+        const name = c[0][0 .. c[0].len - "-1.0.0".len];
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/Cargo.toml", .{c[0]}), .data = try std.fmt.allocPrint(a, "[package]\nname = \"{s}\"\nversion = \"1.0.0\"\n{s}\n", .{ name, c[1] }) });
+    }
+    const src_dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var c: Cache = .{ .a = a, .io = t.io, .src_dir = src_dir, .index_dir = "" };
+    try c.headers.put(a, "middle", try index.parse(a, "{\"name\":\"middle\",\"vers\":\"1.0.0\",\"deps\":[{\"name\":\"inner\",\"req\":\"^1\",\"features\":[],\"optional\":false,\"default_features\":true,\"target\":null,\"kind\":\"normal\"}],\"features\":{},\"yanked\":false}"));
+    try c.headers.put(a, "inner", try index.parse(a, "{\"name\":\"inner\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{},\"yanked\":false}"));
+    const units = try plan(a, &c, try std.fs.path.join(a, &.{ src_dir, "outer-1.0.0" }), .{});
+    try t.expectEqual(3, units.len);
 }

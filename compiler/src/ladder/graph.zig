@@ -177,13 +177,19 @@ pub fn run(a: A, io: Io, root: S, top: usize, oracle: bool, unlocked: bool, w: *
         bytes += case.bytes;
         ns += result.ns;
         if (result.fault) |err| {
+            if (err == error.MissingIndex) {
+                const kind = try std.fmt.allocPrint(a, "MissingIndex {s}", .{result.missing orelse "?"});
+                const item = try faults.map.getOrPut(a, kind);
+                if (!item.found_existing) item.value_ptr.* = .{ .kind = kind, .example = std.fs.path.basename(case.dir) };
+                item.value_ptr.count += 1;
+                continue;
+            }
             try faults.record(a, case.dir, err);
-            if (result.missing) |path| {
-                const key = std.fs.path.basename(path);
+            if (err == error.MissingRegistrySource) for (p.missingSources(a, &lanes[result.lane].cache, case.dir, batch.opts) catch &.{}) |key| {
                 const item = try missing.map.getOrPut(a, key);
                 if (!item.found_existing) item.value_ptr.* = .{ .kind = key, .example = std.fs.path.basename(case.dir) };
                 item.value_ptr.count += 1;
-            }
+            };
             continue;
         }
         passed += 1;
@@ -204,8 +210,8 @@ pub fn run(a: A, io: Io, root: S, top: usize, oracle: bool, unlocked: bool, w: *
     }
     try faults.report(top, w);
     if (missing.map.count() != 0) {
-        try w.print("{d} distinct first missing registry sources\n", .{missing.map.count()});
-        try missing.report(@min(5, top), w);
+        try w.print("{d} missing registry sources\n", .{missing.map.count()});
+        try missing.report(top, w);
     }
     return @intFromBool(passed != cases.len);
 }
