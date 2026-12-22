@@ -176,10 +176,17 @@ test "rust.items impl elision binds independent early regions across self and tr
     defer arena.deinit();
     const a = arena.allocator();
     var db = try database(a,
+        \\#[lang="sized"] trait Sized {}
         \\trait A<T> {}
         \\struct S<'a, T>(&'a T);
         \\impl<T> A<&T> for &S<'_, T> {}
         \\impl A<fn(&u8)> for u8 {}
+        \\trait Ret { const B: &u8; fn get(self, x: &u8) -> &u8; }
+        \\impl<'t> Ret for &'t u8 {
+        \\    const B: &u8 = &0;
+        \\    fn get(self, x: &u8) -> &u8 { x }
+        \\}
+        \\fn opaque(x: &u8) -> impl Ret + '_ { x }
     );
     var q = db.worker(a, 0);
     const d = db.crates[0].first(.impl);
@@ -194,7 +201,24 @@ test "rust.items impl elision binds independent early regions across self and tr
     try t.expectEqual(2, q.types.get(q.types.get(arg).ref.region).re_param.index);
     try t.expectEqual(3, q.types.get(inner[1].term()).param.index);
     for (db.definitions) |other| {
-        if (q.kind(other) == .impl and other != d) try t.expectEqual(0, (try q.generics(other)).count());
+        switch (q.kind(other)) {
+            .impl => if (other != d and q.types.tag((try q.impl(other)).self) == .prim) try t.expectEqual(0, (try q.generics(other)).count()),
+            .assoc_const => try t.expectEqual(ty.Term.re_static, q.types.get(try q.typeOf(other)).ref.region),
+            .assoc_fn => {
+                const terms = q.types.items(q.types.get((try q.signature(other)).sig).sig.tys);
+                try t.expectEqual(terms[1], terms[2]);
+            },
+            .opaque_type => {
+                for (try q.itemBounds(other)) |pred| {
+                    const k = q.types.get(pred);
+                    if (k == .outlives_ty) {
+                        try t.expectEqual(.re_param, q.types.tag(k.outlives_ty.region));
+                        break;
+                    }
+                } else return error.MissingOpaqueRegion;
+            },
+            else => {},
+        }
     }
 }
 

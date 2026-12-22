@@ -340,11 +340,15 @@ const Lane = struct {
     queries: bool = false,
 
     fn planned(l: *Lane, pkg: Package, r: *Result) !void {
+        const cache = &l.cache.?;
+        if (l.registry.queryCapacity() > 64 << 20) {
+            _ = l.registry.reset(.free_all);
+            cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
+        }
         const defaults: graph.Options = .{ .use_lock = !l.unlocked };
         try l.attempt(pkg, r, defaults);
         if (!r.compile_error) return;
         const a = l.scratch.allocator();
-        const cache = &l.cache.?;
         const reader: Reader = .{ .io = cache.io, .base = pkg.base };
         const file = try reader.canonical(a, try path.join(a, &.{ pkg.root, "Cargo.toml" }));
         const doc = try Io.Dir.cwd().readFileAlloc(cache.io, file, a, .limited(16 << 20));
@@ -359,10 +363,6 @@ const Lane = struct {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
         const cache = &l.cache.?;
-        if (l.registry.queryCapacity() > 64 << 20) {
-            _ = l.registry.reset(.free_all);
-            cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
-        }
         const units = try graph.plan(a, cache, pkg.root, opts);
         const root = try libraryUnit(units, pkg.root);
         var plan = try Session.Plan.init(a, units, root);

@@ -263,7 +263,20 @@ pub fn itemBounds(q: anytype, d: Def) Error![]const ty.Pred {
     }
     const sub = try q.types.make(.{ .alias = .{ .kind = .opaque_, .def = d, .args = try q.types.list(args) } });
     switch (q.node(d)) {
-        .ty_impl => |x| try s.bounds(q, d, .{ .depth = 1 }, sub, x.bounds),
+        .ty_impl => |x| {
+            var ctx: Context = .{ .depth = 1 };
+            if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) {
+                const sig = try q.signature(owner);
+                const terms = q.types.items(q.types.get(sig.sig).sig.tys);
+                if (try @import("signature.zig").elidedOutput(q, owner, sig.has_self, terms[0 .. terms.len - 1])) |r| {
+                    ctx.output = @import("../types/fold.zig").shift(q.types, r, 1) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return q.fail(d, "opaque lifetime binder"),
+                    };
+                }
+            }
+            try s.bounds(q, d, ctx, sub, x.bounds);
+        },
         .item_fn => |f| if (f.flags.is_async) try futureBounds(&s, q, d, sub, owner) else return q.fail(d, "opaque function"),
         else => return q.fail(d, "opaque without explicit bounds"),
     }
