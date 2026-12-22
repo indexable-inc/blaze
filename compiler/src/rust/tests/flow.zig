@@ -280,6 +280,40 @@ test "rust.flow what a projection owns is what its value owns" {
     });
 }
 
+test "rust.flow a thread local static is reached through an address that the thread asks for" {
+    const items = " #[thread_local] static T:W=W(4); #[thread_local] static mut M:W=W(5); static G:W=W(6); struct W(i32); impl W{fn get(&self)->i32{self.0}}" ++
+        " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {}";
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(@import("../mod.zig").names.Symbols);
+    try symbols.init(a);
+    const ts = try types(a);
+    // How often the address is asked for. The last two let it out of the thread: rustc's E0712.
+    for ([_]struct { []const u8, usize }{
+        .{ "fn f()->i32 {T.0}", 1 },
+        .{ "fn f()->i32 {T.get()}", 1 },
+        .{ "fn f()->i32 {let r=&T; let W(ref n)=T; r.0+*n}", 2 },
+        .{ "fn f()->i32 {unsafe{M.0=7; let r=&mut M; r.0=8; M.0}}", 3 },
+        .{ "fn f()->*const W {&raw const T}", 1 },
+        .{ "fn f()->i32 {G.get()}", 0 },
+        .{ "fn f()->&'static W {&T}", 1 },
+        .{ "fn f()->&'static mut W {unsafe{&mut M}}", 1 },
+    }) |row| {
+        const text = try std.mem.concat(a, u8, &.{ row[0], items });
+        errdefer std.debug.print("source: {s}\n", .{row[0]});
+        const b = (try (try loweredIn(.rust2024, .instance, a, ts, symbols, text)).out).body;
+        var asked: usize = 0;
+        for (b.statements) |stmt| if (stmt == .assign and stmt.assign.value == .thread_local) {
+            asked += 1;
+        };
+        try t.expectEqual(row[1], asked);
+        // The check does not yet end the address with the body, so it refuses them all by name.
+        const checked = (try lowered(a, ts, symbols, text)).out;
+        if (row[1] == 0) try t.expect((try checked) == .body) else try t.expectError(error.GapThreadLocal, checked);
+    }
+}
+
 test "rust.flow a scrutinee is a place that only a binding moves from" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<T>(x:&O<T>)->bool {match *x {O::A(_)=>true,O::B=>false}} enum O<T>{A(T),B}", 0 },
@@ -792,9 +826,9 @@ const Lowered = struct { checked: typed.Typed, children: []const @import("../flo
 
 /// Runs the first function of a source, or the first method of a leading impl or trait, through flow.
 pub fn lowered(a: A, ts: ty.Types, symbols: anytype, text: []const u8) !Lowered {
-    return loweredIn(.rust2024, a, ts, symbols, text);
+    return loweredIn(.rust2024, .whole, a, ts, symbols, text);
 }
-fn loweredIn(edition: @import("../ids.zig").Edition, a: A, ts: ty.Types, symbols: anytype, text: []const u8) !Lowered {
+fn loweredIn(edition: @import("../ids.zig").Edition, part: flow.Part, a: A, ts: ty.Types, symbols: anytype, text: []const u8) !Lowered {
     const rust = @import("../mod.zig");
     Input.source = text;
     const names = try a.create(rust.names.Crate);
@@ -815,7 +849,7 @@ fn loweredIn(edition: @import("../ids.zig").Edition, a: A, ts: ty.Types, symbols
     const terms = ts.items(ts.get(sig.sig).sig.tys);
     const output = try rust.types.fold.erase(ts, terms[terms.len - 1].term());
     var cache: flow.Cache = .{};
-    const out = flow.family(a, ts, &q, &cache, &h, &checked, output, edition, true, &children, .whole);
+    const out = flow.family(a, ts, &q, &cache, &h, &checked, output, edition, true, &children, part);
     return .{ .checked = checked, .children = children.items, .out = out };
 }
 
@@ -838,7 +872,7 @@ test "rust.flow tail temporaries outlive the locals of their block before editio
     const ts = try types(a);
     // Compiled by rustc 1.102, 2021 drops Own first and 2024 drops Held first.
     for ([_]@import("../ids.zig").Edition{ .rust2021, .rust2024 }) |edition| {
-        const b = (try (try loweredIn(edition, a, ts, symbols, "fn f()->i32{let x=Own(1); both(&x,&Held(2))}" ++ items)).out).body;
+        const b = (try (try loweredIn(edition, .whole, a, ts, symbols, "fn f()->i32{let x=Own(1); both(&x,&Held(2))}" ++ items)).out).body;
         const order = try releases(ts, &b, null);
         try t.expectEqual(edition == .rust2021, order.defs[0] < order.defs[1]);
         // The second value is still owned when the first destructor panics.
