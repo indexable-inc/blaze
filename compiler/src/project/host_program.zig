@@ -18,8 +18,8 @@ pub const Compiler = struct {
     library: *const Library,
     /// Keeps the machine code of functions from one program to the next.
     code: S,
-    /// Holds the outputs of the scripts that ran before.
-    stored: S,
+    /// They hold the outputs of the scripts that ran before.
+    stored: []const S,
     workers: ?*WorkPool,
     /// Also writes `to` with `.names` after it: which function is at each address.
     names: bool = false,
@@ -40,32 +40,33 @@ pub const Compiler = struct {
 
     /// Writes the program of unit `index` to `to`: a script, or for a macro crate the program that runs its macros,
     /// with its source beside it. Null, or why there is none. `scripts` and `macros` are what its libraries need.
-    pub fn compile(c: Compiler, a: A, units: []const Unit, index: usize, scripts: []const ?host.Output, macros: *const host.expander.Macros, to: S) !?S {
+    /// `seen` gets the files that a script is made of.
+    pub fn compile(c: Compiler, a: A, units: []const Unit, index: usize, scripts: []const ?host.Output, macros: *const host.expander.Macros, seen: ?*files.Reader.Seen, to: S) !?S {
         if (units[index].target.kind == .proc_macro) {
-            const crate = try c.resolved(a, units, index, scripts, macros);
+            const crate = try c.resolved(a, units, index, scripts, macros, null);
             const list = try host.macros.listed(a, crate.plan.built[index].?);
             const all = try host.macros.programUnits(a, c.io, units, index, list, std.fs.path.dirname(to).?);
-            return c.linked(a, try c.resolved(a, all, all.len - 1, scripts, macros), all.len - 1, to);
+            return c.linked(a, try c.resolved(a, all, all.len - 1, scripts, macros, null), all.len - 1, to);
         }
-        return c.linked(a, try c.resolved(a, units, index, scripts, macros), index, to);
+        return c.linked(a, try c.resolved(a, units, index, scripts, macros, seen), index, to);
     }
 
     const Resolved = struct { plan: *session.Session.Plan, front: *session.Session };
 
-    fn resolved(c: Compiler, a: A, units: []const Unit, index: usize, scripts: []const ?host.Output, macros: *const host.expander.Macros) !Resolved {
+    fn resolved(c: Compiler, a: A, units: []const Unit, index: usize, scripts: []const ?host.Output, macros: *const host.expander.Macros, seen: ?*files.Reader.Seen) !Resolved {
         const plan = try a.create(session.Session.Plan);
         plan.* = try .init(a, units, &.{index});
         plan.scripts = scripts;
         plan.macros = macros;
         var roots: std.ArrayList(S) = .empty;
-        try roots.append(a, c.stored);
+        try roots.appendSlice(a, c.stored);
         for (plan.units, plan.needed) |unit, needed| if (needed) {
             try roots.append(a, try Dir.cwd().realPathFileAlloc(c.io, unit.package.dir, a));
             try roots.appendSlice(a, try host.modules.siblings(a, c.io, unit));
         };
         const front = try a.create(session.Session);
         front.* = try c.library.program(a);
-        _ = try files.build(plan, front, .{ .io = c.io, .roots = roots.items }, c.workers);
+        _ = try files.build(plan, front, .{ .io = c.io, .roots = roots.items, .seen = seen }, c.workers);
         return .{ .plan = plan, .front = front };
     }
 

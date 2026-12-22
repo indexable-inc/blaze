@@ -1080,6 +1080,10 @@ test "rust.body Self::X in an impl for a parameter, and impl Trait inside anothe
     table.row("fn f<I:B>(i:I){fn h<I:It>(i:I,t:I::Item)->I::Item{t}}", null);
     table.row("fn f(){g(A,1u8)}", null);
     table.row("fn f(){g(A,true)}", true);
+    // In the bound of a named parameter it is a parameter of the function too.
+    table.row("fn k<I:It<Item=impl In<u8>>>(i:I){h(i,1u8)} fn h<I:It<Item=impl In<V>>,V>(i:I,v:V){}", null);
+    table.row("fn f(){h(A,1u8)} fn h<I:It<Item=impl In<V>>,V>(i:I,v:V){}", null);
+    table.row("fn f(){h(A,true)} fn h<I:It<Item=impl In<V>>,V>(i:I,v:V){}", true);
     try table.end();
 }
 
@@ -1135,6 +1139,8 @@ test "rust.items `?Sized + PointeeSized` asks for no metadata, and an impl's tra
     t.row("impl<T> NN<T>{fn hash(&self){self.0.hash()}}", true);
     t.row("fn hash<T>(p:*const T){use m::H; p.hash()}", null);
     t.row("fn hash<T>(p:*const T){use crate::m::H; p.hash()}", null);
+    t.row("fn f(n:u8)->u8{use n::*; match n{A::N=>1,A::N..=9=>2,_=>3}} mod n{pub trait C{const N:u8;} pub struct A; impl C for A{const N:u8=1;}}", null);
+    t.row("fn f(){let _=Cur::<&u8,&S>{};} type Cur<F,T>=<T as Ok<F>>::Cur; trait Ok<F>{type Cur;} struct S; struct M; impl<'a,F> Ok<&'a F> for &'a S{type Cur=M;}", null);
     try t.end();
 }
 test "rust.body `[x; _]` takes its length from where it goes" {

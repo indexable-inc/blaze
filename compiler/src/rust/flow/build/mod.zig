@@ -417,7 +417,7 @@ const Builder = struct {
         if (s.simple(p)) try s.ascribe(p, .of(l), o);
     }
     /// The binding has the type of the value that the pattern takes.
-    fn simple(s: *const Builder, p: hir.Pat) bool {
+    pub fn simple(s: *const Builder, p: hir.Pat) bool {
         const x = s.h.pats[@backingInt(p)];
         return x == .bind and x.bind.sub == .none and s.t.pat_mode[@backingInt(p)] == .move;
     }

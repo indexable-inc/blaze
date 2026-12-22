@@ -42,6 +42,8 @@ pub const Package = struct {
     graph_instructions: u64,
     /// Equal when its crate and all that it depends on are built from the same.
     inputs: u64,
+    /// By unit of the plan.
+    keys: []const session.Key,
 
     /// `lib` is null only in tests that have no library.
     pub fn open(a: A, lib: ?*const Library, cache: *graph.Cache, replay: ?*Replay, o: Options) !Package {
@@ -78,7 +80,7 @@ pub const Package = struct {
         }
         if (replay) |r| {
             _ = try r.outputs(a, &plan);
-            try roots.append(a, r.store.home);
+            try roots.appendSlice(a, try r.roots(a));
         }
         var front = if (lib) |l| try l.program(a) else try session.Session.init(a, &.{});
         const keys = try plan.keys(a);
@@ -87,7 +89,7 @@ pub const Package = struct {
         const inputs = whole.final();
         if (o.unless != 0 and inputs == o.unless) return error.Unchanged;
         if (o.held) |held| try held.shared.build(&plan, keys, &front, .{ .io = cache.io, .roots = roots.items }, held) else _ = try files.build(&plan, &front, .{ .io = cache.io, .roots = roots.items }, o.pool);
-        return .{ .plan = plan, .front = front, .roots = main, .graph_ns = planned, .graph_instructions = instructions, .inputs = inputs };
+        return .{ .plan = plan, .front = front, .roots = main, .graph_ns = planned, .graph_instructions = instructions, .inputs = inputs, .keys = keys };
     }
 
     /// The system libraries that are not here, for `roots`.
@@ -97,11 +99,12 @@ pub const Package = struct {
         return names.without(a, built);
     }
 
-    /// Every crate of the plan, in build order.
-    pub fn crates(p: *const Package, a: A) ![]const check.Root {
+    /// Every crate of the plan, in build order. `known`, by unit, says which need no check.
+    pub fn crates(p: *const Package, a: A, known: ?[]const bool) ![]const check.Root {
         var out: std.ArrayList(check.Root) = .empty;
         for (p.plan.built, 0..) |c, i| if (c) |crate| {
-            try out.append(a, .{ .crate = crate, .whole = !p.plan.missingOutput(i) });
+            const why = if (p.plan.units[i].build_script) |script| (if (script < p.plan.why.len) p.plan.why[script] else "") else "";
+            try out.append(a, .{ .crate = crate, .whole = !p.plan.missingOutput(i), .why = why, .known = if (known) |k| k[i] else false });
         };
         return out.items;
     }
