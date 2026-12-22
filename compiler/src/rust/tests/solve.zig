@@ -1510,6 +1510,8 @@ test "rust.types an impl's value for an associated type answers before what the 
     t.row("fn f<T:M>(x:<T::C as Ad<T>>::O)->T::U{x}", null);
     t.row("fn f<T:M>(x:<T::C as Ad<T>>::O)->T::C{x}", .mismatched_types);
     try t.end();
+}
+
 // rustc says the same of each: a block ends its tail's temporaries where the edition that wrote it does.
 test "rust.flow a macro's block keeps the edition of the crate that wrote the macro" {
     const dep = "#[lang=\"sized\"] pub trait Sized{} #[lang=\"copy\"] pub trait Copy{} impl Copy for i32{} #[macro_export] macro_rules! tail{($x:expr)=>{{let n=1; pass(&$x)}}} #[macro_export] macro_rules! same{($x:expr)=>{$x}}";
