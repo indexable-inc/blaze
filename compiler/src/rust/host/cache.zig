@@ -432,10 +432,10 @@ pub const Cache = struct {
         const id = try self.key(a, image, without);
         if (self.records.get(id)) |record| {
             const generated = try self.made(a, image, out);
-            if (!std.mem.eql(u8, &generated, &record.generated)) return self.changed(out);
+            if (!std.mem.eql(u8, &generated, &record.generated)) try self.changed(out);
             return record.result;
         }
-        const saved = if (self.store) |dir| try self.still(a, dir, id, out) else null;
+        const saved = if (self.store) |dir| try self.kept(a, dir, id, image) else null;
         var result = if (saved) |entry| try self.runner.parse(self.arena, out, entry.stdout, entry.stderr) else blk: {
             if (self.replay) return error.MissingHostTranscript;
             var root = try Dir.cwd().openDir(io, out, .{ .iterate = true, .follow_symlinks = false });
@@ -459,16 +459,14 @@ pub const Cache = struct {
             break :blk try self.runner.run(self.arena, image.library, image.source, out, env);
         };
         result.out_dir = try self.arena.dupe(u8, out);
-        const generated = try self.made(a, image, out);
-        if (saved) |entry| {
-            if (!std.mem.eql(u8, &generated, &entry.generated)) return self.changed(out);
-        } else if (self.store) |dir| {
+        const generated = if (saved) |entry| entry.generated else try self.made(a, image, out);
+        if (saved == null) if (self.store) |dir| {
             // Before the transcript, which counts only with them.
             const asked = try beside(a, id, ".asked");
             if (self.runner.asked.len == 0) try gone(dir, io, asked) else try dir.writeFile(io, .{ .sub_path = asked, .data = dense.bytes(self.runner.asked) });
             const transcript = Transcript{ .generated = generated, .stdout = result.stdout, .stderr = result.stderr };
             try transcript.publish(dir, io, id);
-        }
+        };
         result.digest = said(result.stdout, out, &generated);
         try self.records.put(self.arena, id, .{ .result = result, .generated = generated });
         return result;
@@ -482,7 +480,7 @@ pub const Cache = struct {
         };
     }
 
-    fn changed(self: *Cache, out: S) !host.Output {
+    fn changed(self: *Cache, out: S) error{ OutOfMemory, ChangedHostOutput }!noreturn {
         self.runner.diagnostic = try std.mem.concat(self.arena, u8, &.{ out, " is not as the recorded run left it" });
         return error.ChangedHostOutput;
     }
@@ -613,6 +611,26 @@ pub const Cache = struct {
         self.runner.reads = image.reads;
         self.runner.program = image.program;
         return self.key(a, image, without);
+    }
+
+    /// The stored run with the files that it left. A reader refuses other files. Else the script runs again.
+    fn kept(self: *Cache, a: A, dir: Dir, id: Digest, image: Image) !?Transcript {
+        const out = image.runtime.out_dir;
+        const found = try self.still(a, dir, id, out) orelse return null;
+        const io = self.runner.io;
+        const now: ?Digest = if (Dir.cwd().access(io, out, .{})) self.made(a, image, out) catch |err| switch (err) {
+            // No recorded run left such a file.
+            error.UnsupportedHostFile => null,
+            else => return err,
+        } else |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (now) |x| if (std.mem.eql(u8, &x, &found.generated)) return found;
+        if (self.replay) try self.changed(out);
+        try gone(dir, io, &std.fmt.bytesToHex(id, .lower));
+        try Dir.cwd().createDirPath(io, out);
+        return null;
     }
 
     /// The stored run, if `rustc` would answer all that it asked as it did then. Else `out` is emptied for another.
