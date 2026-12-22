@@ -264,7 +264,7 @@ const Shared = struct {
 /// With `past`, only what reads something that changed since the last check is asked again. The report is the same.
 pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past) !Report {
     var out: std.ArrayList(Fault) = .empty;
-    const states = try a.alloc(struct { root: bool = false, whole: bool = true, open: bool = true }, db.crates.len);
+    const states = try a.alloc(struct { root: bool = false, whole: bool = true, open: bool = true, lost: bool = false }, db.crates.len);
     @memset(states, .{});
     var targets: std.ArrayList(Def) = .empty;
     var all: std.ArrayList(Def) = .empty;
@@ -273,7 +273,7 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
     for (roots) |root| {
         const c = root.crate;
         const state = &states[@backingInt(c.options.id)];
-        state.* = .{ .root = true, .whole = root.whole };
+        state.* = .{ .root = true, .whole = root.whole, .lost = c.lost };
         if (!root.whole) try out.append(a, .{
             .cause = .script,
             .state = .gap,
@@ -285,12 +285,15 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
             const below = states[@backingInt(dep.crate.options.id)];
             state.whole = state.whole and below.whole;
             state.open = state.open and below.open;
+            state.lost = state.lost or below.lost;
         }
         for (c.faults()) |f| if (f.code.state() == .gap) {
             state.whole = false;
         };
         for (c.faults()) |f| {
             state.open = false;
+            // As rustc, which stops there: names are missing because their file is.
+            if (state.lost and (f.code != .syntax or !c.lost)) continue;
             try out.append(a, .{
                 .cause = .{ .names = f.code },
                 .state = f.code.state(),

@@ -141,6 +141,8 @@ pub const Crate = struct {
     /// Some type here is `blaze::linear` or `blaze::must_handle`.
     obligations: bool = false,
     bytes: usize = 0,
+    /// One of its files has no tree, so what else it seems to lack says nothing.
+    lost: bool = false,
     /// Names the text of the files that macros read inside another macro's arguments. No buffer shows that text.
     included: [32]u8 = @splat(0),
     /// Files whose very text an `include` macro gave.
@@ -676,6 +678,7 @@ pub const Crate = struct {
         if (from == .file) try c.texts.put(c.a, tokens.buffer, try .of(c.a, from.file, src));
         try c.owners.addBuffer(c.work, kept.capacity());
         c.bytes += src.len;
+        c.lost = c.lost or parsed.lost;
         for (kept.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
         if (from == .call) {
             try c.outputs.put(c.work, from.call, p);
@@ -790,7 +793,6 @@ pub fn build(a: A, o: Options) !Crate {
     const first = try files_mod.parse(a, c.scratch, o.symbols, try o.read(a, o.file), o.edition);
     try files.ask(c.scratch, &first, .root(o.file));
     const p = try c.source(first, .{ .file = o.file });
-    if (c.ast(p.buffer).tag(p.node) != .root) return error.InvalidCrateRoot;
     const node = c.ast(p.buffer).as(.root, p.node);
     const m = try attrs_mod.read(&c, p, node.attrs);
     _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, m orelse .{});
