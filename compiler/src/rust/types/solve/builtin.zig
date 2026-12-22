@@ -46,6 +46,10 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         .pointee_trait, .discriminant_kind => {
             if (!proj) return yes;
             const out = if (item == .pointee_trait) try metadata(s, t, 0) else try discriminant(s, k);
+            if (out == null and !t.isLocal()) switch (k) {
+                .param, .alias, .placeholder => return try s.itself(goal),
+                else => {},
+            };
             return check(try relate.eq(s.table, p.is_projection.term.term(), out orelse return maybe), goal);
         },
         .pointee_sized, .destruct => return yes,
