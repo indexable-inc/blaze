@@ -1364,6 +1364,14 @@ test "rust.body a trait's clause on its own associated type is a bound of that t
     try t.end();
 }
 
+test "rust.body a variable bound to a type with a constant expression meets the constant's value" {
+    var t: Table = .{ .after = "#[lang=\"sized\"] trait Z{} #[lang=\"coerce_unsized\"] trait Cu<T>{} const CA:usize=4; struct C<const N:usize>; struct B<T:?Z,A=C<CA>>(A,*const T); struct V<T,A=C<CA>>(A,*const T); impl<T,A> V<T,A>{fn n()->Self{loop{}} fn b(self)->B<[T],A>{loop{}}} " };
+    t.row("fn f()->B<[u8]>{let v=V::<u8>::n(); v.b()}", null);
+    t.row("fn f()->B<[u8],C<4>>{let v=V::<u8>::n(); v.b()}", null);
+    t.row("fn f()->B<[u8],C<5>>{let v=V::<u8>::n(); v.b()}", .unsatisfied_bound);
+    try t.end();
+}
+
 test "rust.types a higher-ranked bound's alias keeps the binder's lifetime in its value" {
     const P = "#[lang=\"sized\"] trait Z{} trait B{type V<'a>;type P;} impl B for u8{type V<'a>=&'a u8;type P=u16;} trait No<T>{} fn need<F:for<'a> No<&'a u8>>(f:F){} fn both<F:for<'a,'b> No<&'b &'a u8>>(f:F){} fn one<F:No<&'static u8>>(f:F){} fn plain<F:for<'a> No<&'a u16>>(f:F){} ";
     var t: Table = .{ .after = P };
