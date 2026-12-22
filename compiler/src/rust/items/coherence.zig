@@ -15,19 +15,20 @@ const hasAttribute = @import("data.zig").hasAttribute;
 const Coverage = enum { local, uncovered, foreign };
 
 /// `t` is resolved. An inference variable stands for any type a downstream
-/// crate could write, like a parameter of the impl.
-fn coverage(q: anytype, ts: ty.Types, d: Def, t: ty.Term, depth: u32) Error!Coverage {
+/// crate could write, like a parameter of the impl. So does a projection without a value where
+/// the answer may stay `open`.
+fn coverage(q: anytype, ts: ty.Types, d: Def, t: ty.Term, value: enum { needed, open }, depth: u32) Error!Coverage {
     if (depth == 256) return q.gap(d, "orphan type depth");
     return switch (ts.get(t)) {
         .param => .uncovered,
         .infer => |v| if (v.kind == .general) .uncovered else .foreign,
-        .ref => |r| coverage(q, ts, d, r.ty, depth + 1),
+        .ref => |r| coverage(q, ts, d, r.ty, value, depth + 1),
         .adt => |a| {
             if (a.def.crate == d.crate) return .local;
             if ((try q.adt(a.def)).flags.fundamental) {
                 for (ts.items(a.args)) |arg| {
                     if (arg.sort != .ty) continue;
-                    const found = try coverage(q, ts, d, arg.term(), depth + 1);
+                    const found = try coverage(q, ts, d, arg.term(), value, depth + 1);
                     if (found != .foreign) return found;
                 }
             }
@@ -38,8 +39,8 @@ fn coverage(q: anytype, ts: ty.Types, d: Def, t: ty.Term, depth: u32) Error!Cove
             (if (tr.crate == d.crate) Coverage.local else Coverage.foreign)
         else
             .foreign,
-        .alias => if (ts.flags(t).has_infer) .uncovered else return q.fail(d, "orphan projection normalization"),
-        inline .pattern, .via => |p| coverage(q, ts, d, p.ty, depth + 1),
+        .alias => if (value == .open or ts.flags(t).has_infer) .uncovered else return q.fail(d, "orphan projection normalization"),
+        inline .pattern, .via => |p| coverage(q, ts, d, p.ty, value, depth + 1),
         else => .foreign,
     };
 }
@@ -94,7 +95,7 @@ pub fn orphan(q: anytype, d: Def) Error!void {
     var uncovered = false;
     for (q.types.items(tr.args)) |arg| {
         if (arg.sort != .ty) continue;
-        switch (try coverage(q, q.types, d, arg.term(), 0)) {
+        switch (try coverage(q, q.types, d, arg.term(), .needed, 0)) {
             .uncovered => uncovered = true,
             .foreign => {},
             .local => {
@@ -129,7 +130,7 @@ fn knowable(q: anytype, ts: ty.Types, d: Def, tr: Def, args: ty.List) Error!bool
     var local = tr.crate == d.crate or flags.fundamental;
     for (ts.items(args)) |arg| {
         if (arg.sort != .ty) continue;
-        switch (try coverage(q, ts, d, arg.term(), 0)) {
+        switch (try coverage(q, ts, d, arg.term(), .open, 0)) {
             .local => local = true,
             .uncovered => return false,
             .foreign => {},
@@ -373,6 +374,12 @@ pub const Member = struct {
 };
 pub const Members = IdMap(Member, Def);
 
+/// Whether `d` answers for the pair: the later one of a crate, or the one in the later crate, which sees
+/// both and knows of its own types what no crate below it can.
+fn asks(d: Def, other: Def) bool {
+    return if (d.crate == other.crate) d.index > other.index else d.crate > other.crate;
+}
+
 pub fn coherence(q: anytype, d: Def) Error!void {
     if (q.kind(d) != .impl) return;
     const i = try q.impl(d);
@@ -391,7 +398,7 @@ pub fn coherence(q: anytype, d: Def) Error!void {
         const flags = (try q.trait(tr.def)).flags;
         var candidates = q.implsOf(tr.def, key);
         while (candidates.next()) |other| {
-            if (d.crate == other.crate and other.index >= d.index) continue;
+            if (!asks(d, other)) continue;
             const j = try q.impl(other);
             if (types.match.apart(q.types, tr.args, j.trait.?.args)) continue;
             const opposite = j.trait.?.polarity != tr.polarity;
@@ -426,7 +433,7 @@ pub fn coherence(q: anytype, d: Def) Error!void {
         defer names.deinit(a);
         for (i.items) |item| try names.put(a, Member.key(q, item), item);
         for (q.inherentImpls(key)) |other| {
-            if (d.crate == other.crate and other.index >= d.index) continue;
+            if (!asks(d, other)) continue;
             const j = try q.impl(other);
             if (types.match.apart(q.types, i.self, j.self)) continue;
             for (j.items) |item| {
