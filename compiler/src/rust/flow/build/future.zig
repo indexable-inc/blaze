@@ -178,7 +178,7 @@ test "rust.flow async context on initial poll and after pending" {
     try ts.local.?.init(a);
     const fixture = @import("../../items/fixture.zig");
     const names = try fixture.parse(a, symbols, try Fixture.read(a, ""));
-    var db = try rust.items.Database(fixture.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.count()}, 1);
+    var db = try rust.items.Database(fixture.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.count()}, 1, null);
     var q = db.worker(a, 0);
     try q.buildIndex();
     for ([_]ids.Def{ names.named("f"), names.named("immediate") }, 0..) |owner, i| {
@@ -220,7 +220,7 @@ test "rust.flow generator and async block own their captured inputs and machine 
     try ts.global.init(a);
     try ts.local.?.init(a);
     const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Fixture.read, .edition = .rust2024 });
-    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
     var q = db.worker(a, 0);
     try q.buildIndex();
     const owner = names.children(names.table.root)[0];

@@ -588,7 +588,7 @@ test "rust.flow ordinary and default destructor receivers" {
     try ts.global.init(a);
     try ts.local.?.init(a);
     const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
-    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
     var q = db.worker(a, 0);
     try q.buildIndex();
     const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);

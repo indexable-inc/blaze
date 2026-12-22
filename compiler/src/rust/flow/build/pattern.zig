@@ -553,7 +553,7 @@ test "rust.flow tuple bindings retain both locals and select the declared fields
     try ts.local.?.init(a);
     const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
     try t.expectEqual(0, names.faults().len);
-    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
     var q = db.worker(a, 0);
     try q.buildIndex();
     const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
@@ -607,7 +607,7 @@ test "rust.flow for head and question mark branch through language items" {
     try ts.local.?.init(a);
     const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
     try t.expectEqual(0, names.faults().len);
-    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
     var q = db.worker(a, 0);
     try q.buildIndex();
     for (names.children(names.table.root)[0..2], [_]usize{ 2, 3 }) |owner, expected| {

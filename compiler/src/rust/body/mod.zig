@@ -154,7 +154,7 @@ test "rust.body source to erased columns and rustc UI codes" {
         Fixture.text = case[0];
         const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "ui.rs", .read = Fixture.read, .edition = .rust2024 });
         try t.expectEqual(0, names.faults().len);
-        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
         var q = db.worker(a, 0);
         try q.buildIndex();
         var scratch = std.heap.ArenaAllocator.init(t.allocator);
@@ -341,7 +341,7 @@ test "rust.body expanded functions use item signatures" {
     try ts.local.?.init(a);
     const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2024 });
     try std.testing.expectEqual(0, names.faults().len);
-    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
     var q = db.worker(a, 0);
     try q.buildIndex();
     var checked: usize = 0;

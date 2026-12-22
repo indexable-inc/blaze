@@ -11,7 +11,7 @@ fn database(a: std.mem.Allocator, source: []const u8) !DB {
     try global.init(a);
     const c = try a.create(fixture.Crate);
     c.* = try fixture.parse(a, symbols, source);
-    return DB.init(a, symbols, global, &.{c}, &.{c.count()}, 2);
+    return DB.init(a, symbols, global, &.{c}, &.{c.count()}, 2, null);
 }
 
 test "rust.items signatures and definitions through parser tables" {
@@ -259,7 +259,7 @@ test "rust.items inline constants keep their syntactic expectation after expansi
     try global.init(a);
     const cr = try front.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .file = "lib.rs", .name = "input", .read = Input.read, .edition = .rust2021 });
     try t.expectEqual(0, cr.faults().len);
-    var db = try items.Database(front.Crate).init(a, symbols, global, &.{&cr}, &.{cr.rows.len}, 1);
+    var db = try items.Database(front.Crate).init(a, symbols, global, &.{&cr}, &.{cr.rows.len}, 1, null);
     var q = db.worker(a, 0);
     const expected = [_]?ty.Term{ .unit, .unit, .bool, .unit, .usize, .bool, .usize, null, .bool, .prim(.u32) };
     var count: usize = 0;

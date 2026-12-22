@@ -162,7 +162,7 @@ fn number(ts: ty.Types, n: u32) !T {
 /// Whether code that names no field may read and write all of them.
 /// Null while the type is open.
 pub fn reflectable(ts: ty.Types, q: anytype, t: T) !?bool {
-    if (comptime !@hasDecl(std.meta.Child(@TypeOf(q)), "attrs")) return error.MemberFacts;
+    if (comptime !@hasDecl(std.meta.Child(@TypeOf(q)), "marks")) return error.MemberFacts;
     switch (ts.get(t)) {
         .tuple => return true,
         .adt => |x| {
@@ -170,7 +170,7 @@ pub fn reflectable(ts: ty.Types, q: anytype, t: T) !?bool {
             const adt = try q.adt(x.def);
             // A reference to a packed field can be unaligned.
             if (adt.kind != .struct_ or adt.repr.pack != null) return false;
-            if ((try @import("../effect.zig").attributes(q, x.def)).contains(.reflect)) return true;
+            if ((try q.marks(x.def)).contains(.reflect)) return true;
             for (adt.variants[0].fields) |f| if (q.row(f).vis != .public) return false;
             return true;
         },

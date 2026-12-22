@@ -276,7 +276,7 @@ fn typed(a: A, names: *const @import("../../names/crate.zig").Crate, body: *cons
     const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
     try ts.global.init(a);
     try ts.local.?.init(a);
-    var db = try rust.items.Database(rust.names.Crate).init(a, names.symbols, ts.global, &.{names}, &.{names.rows.len}, 1);
+    var db = try rust.items.Database(rust.names.Crate).init(a, names.symbols, ts.global, &.{names}, &.{names.rows.len}, 1, &rust.mono.above);
     var q = db.worker(a, 0);
     try q.buildIndex();
     const result = try @import("../check/mod.zig").check(a, ts, &q, body, .rust2024);

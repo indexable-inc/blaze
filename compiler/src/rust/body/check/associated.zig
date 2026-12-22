@@ -704,7 +704,7 @@ test "rust.body method forwarding through fields" {
         fixture.source = try std.mem.concat(a, u8, &.{ lang, case[0] });
         const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2024 });
         try t.expectEqual(0, names.faults().len);
-        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
         var q = db.worker(a, 0);
         try q.buildIndex();
         const roots = names.children(names.table.root);

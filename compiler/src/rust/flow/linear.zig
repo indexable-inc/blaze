@@ -59,7 +59,7 @@ pub const Facts = struct {
             else => {},
         };
         var out: Facts = .{ .types = h, .residual = q.lang(.from_residual) };
-        if ((try @import("../effect.zig").attributes(q, owner)).contains(.consumes)) out.consumer = owner;
+        if ((try q.marks(owner)).contains(.consumes)) out.consumer = owner;
         out.teardown = try teardown.collect(solver, behavior, h, locals, &out.ends);
         // The impl of the teardown is what ends its receiver.
         if (q.lang(.drop_with)) |tr| if (q.parent(owner)) |p| if (q.kind(p) == .impl) if ((try q.impl(p)).trait) |t| if (t.def == tr) {

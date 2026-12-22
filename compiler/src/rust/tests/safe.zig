@@ -31,7 +31,7 @@ fn judge(a: std.mem.Allocator, src: []const u8, edition: Edition) !?[]const u8 {
     if (tree.tree.errors.items.len != 0) return tree.tree.errors.items[0].message;
     const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "safe.rs", .read = Input.read, .edition = edition });
     if (names.faults().len != 0) return names.faults()[0].text;
-    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, global, &.{&names}, &.{names.rows.len}, 1);
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
     var q = db.worker(a, 0);
     try q.buildIndex();
     for (0..names.rows.len) |i| @import("../items/check.zig").wellFormed(&q, .{ .crate = 0, .index = @intCast(i) }) catch {};

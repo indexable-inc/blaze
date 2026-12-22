@@ -32,14 +32,15 @@ pub fn Database(comptime Names: type) type {
         reverse: IdMap(Def, query.LangItem) = .empty,
         index: idx.Index = .{},
         indexed: bool = false,
+        above: ?*const Above,
         /// Off in a program without linear types, which then pays nothing for them.
         obligations: bool = false,
 
-        pub fn init(a: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32) !DB {
-            return initWithBase(a, symbols, global, crates, counts, lanes, null);
+        pub fn init(a: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32, above: ?*const Above) !DB {
+            return initWithBase(a, symbols, global, crates, counts, lanes, null, above);
         }
 
-        pub fn initWithBase(a: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32, base: ?*const DB) !DB {
+        pub fn initWithBase(a: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32, base: ?*const DB, above: ?*const Above) !DB {
             if (base) |b| {
                 if (!b.indexed or b.base != null or b.symbols != symbols or b.crates.len > crates.len or !std.mem.eql(*const Names, b.crates, crates[0..b.crates.len])) return error.InvalidLibraryIndex;
             }
@@ -52,7 +53,7 @@ pub fn Database(comptime Names: type) type {
             }
             const expected = try a.alloc(std.atomic.Value(u32), total);
             @memset(expected, .init(@backingInt(ty.Term.err)));
-            var db: DB = .{ .expected = expected, .crates = try a.dupe(*const Names, crates), .symbols = symbols, .types = .{ .global = global }, .definitions = try a.alloc(Def, total), .offsets = offsets, .memo = try .withPrefix(a, total, lanes, if (base) |b| b.definitions.len else 0) };
+            var db: DB = .{ .above = above, .expected = expected, .crates = try a.dupe(*const Names, crates), .symbols = symbols, .types = .{ .global = global }, .definitions = try a.alloc(Def, total), .offsets = offsets, .memo = try .withPrefix(a, total, lanes, if (base) |b| b.definitions.len else 0) };
             if (base) |b| {
                 db.base = b;
                 db.index.base = &b.index;
@@ -87,6 +88,13 @@ pub fn Database(comptime Names: type) type {
             return .{ .db = db, .a = a, .types = db.types, .lane = lane, .current = @fromBackingInt(0) };
         }
 
+        /// Answers that need a checked body, given by the parts above. Null in tests of items alone.
+        pub const Above = struct {
+            closures: *const fn (*Worker, Def) Error![]const @import("signature.zig").Closure,
+            /// The value of a constant that a type names, for arguments without regions and inference variables.
+            constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
+        };
+
         pub const Worker = struct {
             const Q = @This();
             db: *DB,
@@ -99,7 +107,8 @@ pub fn Database(comptime Names: type) type {
             stack: std.ArrayList(cache.Step) = .empty,
             expansion: ?struct { owner: Def, depth: usize, buffer: ids.Buffer } = null,
             projection: ?*const @import("paths.zig").Projection = null,
-            evaluator: ?*@import("../mono/mod.zig").Queue = null,
+            /// Kept by `Above.constant` between constants.
+            evaluator: ?*anyopaque = null,
             holding: @import("holding.zig").Holding = .{},
 
             pub fn fail(q: *Q, d: Def, reason: []const u8) Error {
@@ -173,6 +182,9 @@ pub fn Database(comptime Names: type) type {
             }
             pub fn gated(q: *Q, from: Def, item: Def) bool {
                 return q.db.crates[from.crate].gated(item);
+            }
+            pub fn marks(q: *Q, d: Def) !std.EnumSet(@import("../effect.zig").Mark) {
+                return @import("effects.zig").attributes(q, d);
             }
             pub fn src(q: *Q, d: Def, p: defs.Place) *const defs.Source {
                 return &q.db.crates[d.crate].sources()[@backingInt(p.buffer)];

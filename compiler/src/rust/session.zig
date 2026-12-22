@@ -157,7 +157,7 @@ pub const Session = struct {
             try g.init(s.a);
             s.global = g;
         }
-        return Database.initWithBase(s.a, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base);
+        return Database.initWithBase(s.a, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, &@import("mono/mod.zig").above);
     }
 
     pub const Plan = struct {

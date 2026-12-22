@@ -5,20 +5,12 @@ const fold = @import("../fold.zig");
 const Def = @import("../../ids.zig").Def;
 const Error = @import("../query.zig").Error;
 const cache = @import("../cache.zig");
-const Worker = @import("../../session.zig").Database.Worker;
-const Queue = @import("../../mono/mod.zig").Queue;
-
-pub const Answer = union(enum) {
-    value: ty.Term,
-    /// The body needs a parameter that has no argument yet.
-    open,
-    cycle,
-    fault: []const u8,
-};
+const Answer = @import("../query.zig").Answer;
 
 /// Null while the value depends on a parameter or an inference variable.
 pub fn value(q: anytype, term: ty.Term, ts: ty.Types) !?ty.Term {
-    if (comptime @TypeOf(q.*) != Worker) return null;
+    if (comptime !@hasDecl(@TypeOf(q.*), "typeOf") or !@hasField(@TypeOf(q.*), "db")) return null;
+    const above = q.db.above orelse return null;
     const v = ts.get(term).ct_unevaluated;
     const parent = q.parent(v.def);
     const chosen = q.kind(v.def) == .assoc_const and parent != null and q.kind(parent.?) == .trait;
@@ -29,10 +21,10 @@ pub fn value(q: anytype, term: ty.Term, ts: ty.Types) !?ty.Term {
     const args = try fold.erase(ts, v.args);
     const f = ts.flags(args);
     if (f.has_infer or f.has_param or f.has_placeholder or f.has_err) return null;
-    return settle(q, v.def, try (try Queue.evaluator(q)).constant(v.def, args));
+    return settle(q, v.def, try above.constant(q, v.def, args));
 }
 
-fn settle(q: *Worker, d: Def, answer: Answer) Error!?ty.Term {
+fn settle(q: anytype, d: Def, answer: Answer) Error!?ty.Term {
     return switch (answer) {
         .value => |t| t,
         .open => null,
@@ -41,15 +33,14 @@ fn settle(q: *Worker, d: Def, answer: Answer) Error!?ty.Term {
     };
 }
 
-fn written(q: *Worker, d: Def) Error!Answer {
+fn written(q: anytype, d: Def) Error!Answer {
     if (q.stack.items.len >= 96) return q.fail(d, "constant definition depth");
     return (try cache.ask(q, d, .scalar, Answer, compute)).*;
 }
 
-fn compute(q: *Worker, d: Def) Error!Answer {
+fn compute(q: anytype, d: Def) Error!Answer {
     const args = fold.erase(q.types, try q.identity(d)) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.fail(d, @errorName(err));
-    const queue = Queue.evaluator(q) catch return error.OutOfMemory;
-    const answer = try queue.constant(d, args);
+    const answer = try q.db.above.?.constant(q, d, args);
     return if (answer == .cycle) error.Cycle else answer;
 }
 

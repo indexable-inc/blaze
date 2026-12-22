@@ -185,40 +185,14 @@ const Regions = struct {
 pub const Closure = struct {
     def: Def,
     value: query.Callable,
-    fn before(_: void, l: Closure, r: Closure) bool {
+    pub fn before(_: void, l: Closure, r: Closure) bool {
         return l.def.raw() < r.def.raw();
     }
 };
 
 pub fn closures(q: anytype, owner: Def) Error![]const Closure {
-    const cr = q.db.crates[owner.crate];
-    if (comptime !@hasField(@TypeOf(cr.*), "options")) return q.fail(owner, "body source unavailable");
-    const body = @import("../body/mod.zig");
-    var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.a);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const b = body.lower(a, cr, owner, q.db.symbols) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return q.fail(owner, @errorName(err));
-    };
-    const local = try a.create(ty.Types.Local);
-    try local.init(a);
-    const saved = q.current;
-    defer q.current = saved;
-    q.current = owner.owner();
-    const result = body.check(a, .{ .global = q.db.types.global, .local = local }, q, &b, cr.options.edition) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return q.fail(owner, @errorName(err));
-    };
-    if (result.faults.len != 0) return q.fail(owner, @tagName(result.faults[0].code));
-    const out = try q.a.alloc(Closure, result.closures.len);
-    for (result.closures, out) |cl, *slot| {
-        const args = try a.alloc(ty.Arg, cl.captures.len);
-        for (cl.captures, args) |cap, *arg| arg.* = .of(.ty, cap.ty);
-        slot.* = .{ .def = cl.def, .value = .{ .kind = cl.kind, .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = .not, .has_self = false }, .captures = try q.types.list(args) } };
-    }
-    std.mem.sortUnstable(Closure, out, {}, Closure.before);
-    return out;
+    const above = q.db.above orelse return q.fail(owner, "body source unavailable");
+    return above.closures(q, owner);
 }
 
 pub fn callable(q: anytype, d: Def) Error!query.Callable {

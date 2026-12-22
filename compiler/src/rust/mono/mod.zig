@@ -63,7 +63,7 @@ pub const Product = struct {
 
 const Job = struct { forward: ??T = null, bounds: ?ssa.FnId = null, shim: ?ssa.FnId = null, assertions: ?*const adapters.Assertions = null, external: ?u32 = null, foreign: T = .err, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
 const Checked = struct { h: hir.Body, t: typed_tree.Typed };
-const Answer = @import("../types/solve/constant.zig").Answer;
+const Answer = @import("../types/query.zig").Answer;
 const Item = @FieldType(@FieldType(cfg.Constant, "value"), "item");
 
 const Flow = struct {
@@ -105,6 +105,13 @@ const Constants = struct {
     }
 };
 
+/// What item queries ask of the parts above them.
+pub const above: DB.Above = .{ .closures = &@import("../body/closures.zig").closures, .constant = &constantOf };
+
+fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
+    return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args);
+}
+
 pub const Queue = struct {
     a: A,
     ts: tys.Types,
@@ -136,7 +143,7 @@ pub const Queue = struct {
 
     /// The worker's one evaluator: code generation's queue, or one that the first constant in a type creates.
     pub fn evaluator(q: *DB.Worker) !*Queue {
-        if (q.evaluator) |queue| return queue;
+        if (q.evaluator) |queue| return @ptrCast(@alignCast(queue));
         const a = q.a;
         const queue = try a.create(Queue);
         const out = try a.create(Product);

@@ -495,7 +495,7 @@ test "rust.items range pattern endpoints and alternatives" {
         \\struct G<T>(T is !null);
         \\type H = u8 is !null;
     );
-    var db = try @import("mod.zig").Database(fixture.Crate).init(a, symbols, global, &.{&crate}, &.{crate.count()}, 1);
+    var db = try @import("mod.zig").Database(fixture.Crate).init(a, symbols, global, &.{&crate}, &.{crate.count()}, 1, null);
     var q = db.worker(a, 0);
     try q.buildIndex();
     const ts = q.types;
