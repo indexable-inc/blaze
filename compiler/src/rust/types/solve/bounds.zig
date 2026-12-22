@@ -8,7 +8,7 @@ const Term = ty.Term;
 const Result = root.Result;
 const Set = std.array_hash_map.Auto(Term, void);
 
-fn existential(s: anytype, t: Term, p: Term) anyerror!Term {
+pub fn existential(s: anytype, t: Term, p: Term) anyerror!Term {
     const first = [_]ty.Arg{.of(.ty, t)};
     return switch (s.ts.get(p)) {
         .exists_trait => |x| s.traitGoal(x.trait, try root.concat(s.ts, &first, s.ts.items(x.args))),

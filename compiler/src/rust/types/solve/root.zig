@@ -109,6 +109,28 @@ const Canonical = struct {
         return value;
     }
 };
+/// Whether a type can hold a loan. Erased regions no longer say.
+const Borrows = struct {
+    ts: ty.Types,
+    unknown: bool = false,
+    open: bool = false,
+    pub fn visit(b: *Borrows, t: Term) anyerror!Term {
+        switch (b.ts.tag(t)) {
+            .prim, .re_static => return t,
+            .infer, .ct_infer => {
+                b.open = true;
+                return t;
+            },
+            .re_erased, .re_param, .re_bound, .re_infer, .re_placeholder, .param, .placeholder, .alias, .dynamic, .fn_ptr, .closure, .coroutine, .coroutine_closure => {
+                b.unknown = true;
+                return t;
+            },
+            else => return fold.mapChildren(b.ts, t, b),
+        }
+    }
+};
+/// The value of the selected impl's associated type, and what it must equal.
+pub const Expansion = struct { value: ?Term = null, expected: Term = .err };
 pub fn Solver(comptime Q: type) type {
     return struct {
         const Self = @This();
@@ -243,8 +265,16 @@ pub fn Solver(comptime Q: type) type {
             var kind = ts.get(g);
             const args = switch (kind) {
                 inline .is_trait, .is_projection => |p| p.args,
-                .outlives_region => |p| if (p.a == p.b or p.a == Term.re_static or p.b == Term.re_erased) return yes else return error.RegionObligation,
-                .outlives_ty => |p| if (p.region == Term.re_erased) return yes else return error.RegionObligation,
+                // A free region variable can take whichever value satisfies its bound.
+                .outlives_region => |p| if (p.a == p.b or p.a == Term.re_static or p.b == Term.re_erased or ts.tag(p.a) == .re_infer or ts.tag(p.b) == .re_infer) return yes else return error.RegionObligation,
+                .outlives_ty => |p| {
+                    if (p.region == Term.re_erased or ts.tag(p.region) == .re_infer) return yes;
+                    if (p.region != Term.re_static) return error.RegionObligation;
+                    var borrows: Borrows = .{ .ts = ts };
+                    _ = try borrows.visit(p.ty);
+                    if (borrows.unknown) return error.RegionObligation;
+                    return if (borrows.open) ambiguous else yes;
+                },
                 .const_has_type => |p| return switch (ts.get(p.value)) {
                     inline .ct_int, .ct_tree => |v| if (try eq(s.table, v.ty, p.ty)) yes else no(g),
                     .ct_infer => ambiguous,
@@ -267,18 +297,16 @@ pub fn Solver(comptime Q: type) type {
             const items = ts.items(args);
             if (items.len == 0) return error.MissingSelf;
             const t = items[0].term();
-            if (try bounds.search(s, g, t)) |r| return r;
-            if (kind == .is_trait) if (s.q.langOf(kind.is_trait.trait)) |lang| {
-                var subjects: [2]Term = undefined;
-                const n = @min(items.len, 2);
-                for (items[0..n], subjects[0..n]) |arg, *subject| subject.* = s.table.shallow(arg.term());
-                if (integer.decide(ts, lang, subjects[0..n])) |status| {
-                    if (status == .ambiguous) return ambiguous;
-                    return if ((status == .yes) == (kind.is_trait.polarity == .positive)) yes else no(g);
+            if (ts.tag(t) == .infer) {
+                if (kind == .is_trait and s.q.langOf(kind.is_trait.trait) != null) {
+                    if (try s.integers(kind.is_trait, items, g)) |r| return r;
+                    return (try builtin.evaluate(s, g)) orelse ambiguous;
                 }
-            };
-            if (ts.tag(t) == .infer and kind == .is_trait and s.q.langOf(kind.is_trait.trait) != null)
-                return (try builtin.evaluate(s, g)) orelse ambiguous;
+                // A bound such as `T: Sized` must not choose T for the variable.
+                if (ts.get(t).infer.kind == .general) return ambiguous;
+            }
+            if (try bounds.search(s, g, t)) |r| return r;
+            if (kind == .is_trait) if (try s.integers(kind.is_trait, items, g)) |r| return r;
             if (ts.flags(args).has_alias) {
                 var normalized = args;
                 const answer = try s.normalize(&normalized);
@@ -304,7 +332,8 @@ pub fn Solver(comptime Q: type) type {
                 return (try s.conditions(tr, trait_args, constness)).result;
             }
             var chosen: ?Instance = null;
-            const r = try s.choose(tr, trait_args, neg, constness, &chosen);
+            var refused: ?Result = null;
+            const r = try s.choose(tr, trait_args, neg, constness, &chosen, &refused);
             if (chosen) |inst| {
                 if (kind == .is_trait) return yes;
                 if (inst.args.isLocal() and !args.isLocal()) return ambiguous;
@@ -324,11 +353,16 @@ pub fn Solver(comptime Q: type) type {
                 return if (try eq(s.table, value, expected)) yes else no(g);
             }
             if (r) |answer| return answer;
-            if (neg) return no(g);
+            if (neg) return refused orelse no(g);
+            // An impl that names a type turns off an auto trait's structural
+            // rule. Elsewhere a blanket impl's condition says nothing about
+            // the types that the language covers itself.
+            if (refused) |answer| if ((try s.q.trait(tr)).flags.auto) return answer;
             if (try builtin.evaluate(s, g)) |answer| return answer;
             // Every impl and builtin rule refused the goal as it stands. What inference
             // still learns only narrows it, unless the self type itself is open.
-            return if (openSelf(ts, t)) ambiguous else no(g);
+            if (openSelf(ts, t)) return ambiguous;
+            return refused orelse no(g);
         }
         /// Commits the rewritten term only when every nested alias resolves.
         pub fn normalize(s: *Self, t: *Term) anyerror!Result {
@@ -411,12 +445,22 @@ pub fn Solver(comptime Q: type) type {
         }
         pub fn selectImpl(s: *Self, tr: Def, args: Term) anyerror!?Instance {
             var chosen: ?Instance = null;
-            if (try s.choose(tr, args, false, .not, &chosen)) |r| switch (r.status) {
+            var refused: ?Result = null;
+            if (try s.choose(tr, args, false, .not, &chosen, &refused)) |r| switch (r.status) {
                 .yes, .no => {},
                 .ambiguous => return error.AmbiguousImpl,
                 .overflow => return error.SolverOverflow,
             };
             return chosen;
+        }
+        fn integers(s: *Self, p: anytype, items: []const ty.Arg, g: Term) !?Result {
+            const lang = s.q.langOf(p.trait) orelse return null;
+            var subjects: [2]Term = undefined;
+            const n = @min(items.len, 2);
+            for (items[0..n], subjects[0..n]) |arg, *subject| subject.* = s.table.shallow(arg.term());
+            const status = integer.decide(s.ts, lang, subjects[0..n]) orelse return null;
+            if (status == .ambiguous) return ambiguous;
+            return if ((status == .yes) == (p.polarity == .positive)) yes else no(g);
         }
         fn openSelf(ts: ty.Types, t: Term) bool {
             return switch (ts.tag(t)) {
@@ -424,7 +468,81 @@ pub fn Solver(comptime Q: type) type {
                 else => false,
             };
         }
-        fn choose(s: *Self, tr: Def, args: Term, neg: bool, constness: ty.Constness, out: *?Instance) anyerror!?Result {
+        /// Commits to the only impl that can still apply to an undecided goal.
+        /// Its header fixes variables now; its conditions become goals.
+        pub fn expand(s: *Self, input: Term, goals: *std.ArrayList(Term)) anyerror!?Expansion {
+            const ts = s.ts;
+            const g = try s.table.resolve(input);
+            const kind = ts.get(g);
+            const tr = switch (kind) {
+                .is_trait => |p| if (p.regions == 0 and p.polarity == .positive and p.constness == .not) p.trait else return null,
+                .is_projection => |p| if (p.regions == 0 and p.term.sort == .ty) s.q.parent(p.def) orelse return error.MissingProjectionParent else return null,
+                else => return null,
+            };
+            if (s.q.kind(tr) != .trait) return null;
+            const all = switch (kind) {
+                inline .is_trait, .is_projection => |p| p.args,
+                else => unreachable,
+            };
+            const items = ts.items(all);
+            if (ts.flags(all).has_alias) return null;
+            const self = items[0].term();
+            switch (ts.tag(self)) {
+                .infer, .alias, .param, .placeholder, .dynamic => return null,
+                .adt => {},
+                // The language supplies impls that the index does not list.
+                else => if (s.q.langOf(tr) != null and s.q.langOf(tr) != .unsize) return null,
+            }
+            const flags = (try s.q.trait(tr)).flags;
+            if (flags.auto or flags.specialization or flags.marker) return null;
+            s.remaining = s.goal_limit;
+            {
+                const probe = s.table.snapshot();
+                defer s.table.rollback(probe);
+                if (try bounds.search(s, g, self) != null) return null;
+            }
+            if (s.q.langOf(tr) == .unsize) {
+                const target = ts.get(items[1].term());
+                if (target != .dynamic or target.dynamic.regions != 0 or target.dynamic.region != Term.re_erased) return null;
+                try goals.append(s.table.a, try s.traitGoal(s.q.lang(.sized) orelse return error.MissingSized, try ts.list(&.{items[0]})));
+                for (ts.items(target.dynamic.preds)) |p| try goals.append(s.table.a, try bounds.existential(s, self, p.term()));
+                return .{};
+            }
+            const n = (try s.q.generics(tr)).count();
+            const args = if (n == items.len) all else try ts.list(items[0..n]);
+            var only: ?Def = null;
+            var it = s.q.implsOf(tr, query.SelfKey.of(ts, self));
+            it.want = .of(s.table, args);
+            while (it.next()) |id| {
+                const header = (try s.q.impl(id)).trait orelse return error.InherentInTraitIndex;
+                if (header.def != tr) continue;
+                it.learn(.of(s.table, header.args));
+                const probe = s.table.snapshot();
+                defer s.table.rollback(probe);
+                switch ((try s.apply(id, args, .not)).result.status) {
+                    .no => continue,
+                    .overflow => return null,
+                    .yes, .ambiguous => {},
+                }
+                if (only != null or header.polarity != .positive) return null;
+                only = id;
+            }
+            const id = only orelse return null;
+            const imp = try s.q.impl(id);
+            if (imp.has_defaults) return null;
+            const vars = try s.instance(id, args) orelse return null;
+            for (try s.q.predicates(id)) |p| {
+                var k = ts.get(try fold.subst(ts, p, vars));
+                if (k == .is_trait and k.is_trait.constness == .maybe) k.is_trait.constness = .not;
+                try goals.append(s.table.a, try ts.make(k));
+            }
+            if (kind == .is_trait) return .{};
+            const p = kind.is_projection;
+            const item = imp.provides(s.q, p.def);
+            const subst = if (item != null) try concat(ts, ts.items(vars), items[n..]) else all;
+            return .{ .value = try fold.subst(ts, try s.q.typeOf(item orelse p.def), subst), .expected = p.term.term() };
+        }
+        fn choose(s: *Self, tr: Def, args: Term, neg: bool, constness: ty.Constness, out: *?Instance, refused: *?Result) anyerror!?Result {
             const self = s.ts.items(args)[0].term();
             // A rigid parameter can match only blanket impls. Inference
             // variables still need the unrestricted iterator.
@@ -434,7 +552,6 @@ pub fn Solver(comptime Q: type) type {
             } else s.q.implsOf(tr, query.SelfKey.of(s.ts, self));
             it.want = .of(s.table, args);
             var best: ?Instance = null;
-            var failure: ?Result = null;
             var uncertain = false;
             while (it.next()) |id| {
                 const imp = try s.q.impl(id);
@@ -447,7 +564,7 @@ pub fn Solver(comptime Q: type) type {
                 const a = try s.apply(id, args, constness);
                 switch (a.result.status) {
                     .no => {
-                        if (a.result.failed != null) failure = a.result;
+                        if (a.result.failed != null) refused.* = a.result;
                         continue;
                     },
                     .overflow => return a.result,
@@ -470,7 +587,7 @@ pub fn Solver(comptime Q: type) type {
                 best = .{ .def = id, .args = a.args };
             }
             if (uncertain) return ambiguous;
-            var inst = best orelse return failure;
+            var inst = best orelse return null;
             if (args.isLocal() or inst.args.isLocal() or s.env.isLocal()) {
                 const a = try s.apply(inst.def, args, constness);
                 if (a.result.status != .yes) return a.result;
@@ -480,6 +597,11 @@ pub fn Solver(comptime Q: type) type {
             return yes;
         }
         fn apply(s: *Self, id: Def, args: Term, constness: ty.Constness) anyerror!Attempt {
+            const vars = try s.instance(id, args) orelse return .{ .result = .{ .status = .no } };
+            return s.conditions(id, vars, constness);
+        }
+        /// The impl's arguments once its header matches.
+        fn instance(s: *Self, id: Def, args: Term) anyerror!?Term {
             const pattern = (try s.q.impl(id)).trait.?.args;
             const gen = try s.q.generics(id);
             const n = gen.count();
@@ -488,7 +610,7 @@ pub fn Solver(comptime Q: type) type {
             defer if (n > small.len) s.table.a.free(bound);
             @memset(bound, null);
             const answer = match.header(s.table, pattern, args, bound);
-            if (answer == .no) return .{ .result = .{ .status = .no } };
+            if (answer == .no) return null;
             if (answer == .unsure) @memset(bound, null);
             var full: [16]Arg = undefined;
             const all = if (n <= full.len) full[0..n] else try s.table.a.alloc(Arg, n);
@@ -499,8 +621,8 @@ pub fn Solver(comptime Q: type) type {
                 break :blk .of(sort, try s.table.fresh(sort, .general));
             };
             const vars = try s.ts.list(all);
-            if (answer == .unsure and !try eq(s.table, try fold.subst(s.ts, pattern, vars), args)) return .{ .result = .{ .status = .no } };
-            return s.conditions(id, vars, constness);
+            if (answer == .unsure and !try eq(s.table, try fold.subst(s.ts, pattern, vars), args)) return null;
+            return vars;
         }
         fn conditions(s: *Self, id: Def, vars: Term, constness: ty.Constness) anyerror!Attempt {
             const predicates = try s.q.predicates(id);
