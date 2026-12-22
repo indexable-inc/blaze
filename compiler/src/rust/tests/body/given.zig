@@ -1,7 +1,4 @@
 const std = @import("std");
-const ty = @import("../../types/ty.zig");
-const T = ty.Term;
-const of = @import("../../body/check/given.zig").of;
 const main = " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
 
 const prelude = " #[lang=\"copy\"] trait Copy{} impl Copy for i32{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);}" ++

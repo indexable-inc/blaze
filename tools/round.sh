@@ -28,7 +28,7 @@ if [ -f "$out/before/ledger" ]; then
     [ $worse -eq 0 ] || head -40 "$out/worse"
 fi
 # rustc's tests at the commit whose library is pinned. They are data: nothing in them ever runs.
-commit=$(sed -nE 's/^const commit = "([0-9a-f]{40})";/\1/p' src/rust/host/probe.zig)
+commit=$(sed -nE 's/^const commit = "([0-9a-f]{40})";/\1/p' src/rust/probe.zig)
 ui=$HOME/.blaze/ui/$commit
 if [ ! -d "$ui" ]; then
     mkdir -p "$HOME/.blaze/ui"; new=$(mktemp -d "$HOME/.blaze/ui/new.XXXXXX")

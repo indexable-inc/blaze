@@ -85,7 +85,7 @@ pub fn check(queue: anytype) !void {
         queue.out.at = d;
         starts[i] = sink.edges.items.len;
         names[i] = queue.q.text(queue.q.name(d));
-        allowed[i] = try row.declared(queue.q, d, true);
+        allowed[i] = try @import("../../items/effects.zig").declared(queue.q, d, true);
         local[i] = allowed[i];
     }
     starts[n] = sink.edges.items.len;

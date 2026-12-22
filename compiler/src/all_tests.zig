@@ -134,10 +134,7 @@ comptime {
     _ = @import("rust/layout/variants.zig");
     _ = @import("rust/layout/widths.zig");
     _ = @import("rust/map.zig");
-    _ = @import("rust/mono/callable.zig");
-    _ = @import("rust/mono/intrinsics.zig");
     _ = @import("rust/mono/native.zig");
-    _ = @import("rust/mono/vectors.zig");
     _ = @import("rust/names/attrs.zig");
     _ = @import("rust/names/builtin.zig");
     _ = @import("rust/names/builtin/asm.zig");
@@ -215,6 +212,9 @@ comptime {
     _ = @import("rust/tests/items/written.zig");
     _ = @import("rust/tests/linear.zig");
     _ = @import("rust/tests/mono.zig");
+    _ = @import("rust/tests/mono/callable.zig");
+    _ = @import("rust/tests/mono/intrinsics.zig");
+    _ = @import("rust/tests/mono/vectors.zig");
     _ = @import("rust/tests/programs.zig");
     _ = @import("rust/tests/safe.zig");
     _ = @import("rust/tests/solve.zig");

@@ -7,7 +7,6 @@ const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
 const ids = @import("../../ids.zig");
 const h = @import("../hir.zig");
-const query = @import("../../types/query.zig");
 const solver = @import("../../types/solve/root.zig");
 const eq = @import("../../types/relate.zig").eq;
 const scoped = @import("../../types/scoped.zig");

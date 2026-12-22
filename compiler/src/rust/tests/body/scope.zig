@@ -1,8 +1,5 @@
 const std = @import("std");
-const ty = @import("../../types/ty.zig");
-const eq = @import("../../types/relate.zig").eq;
-const witness = @import("../../types/witness.zig");
-const T = ty.Term;
+const witness = @import("../witness.zig");
 
 test "rust.ext_types a with scope replaces an impl everywhere or refuses" {
     const check = @import("../solve.zig").checkIn;

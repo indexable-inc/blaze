@@ -1,7 +1,5 @@
 const std = @import("std");
 const typed = @import("../../../body/typed.zig");
-const A = std.mem.Allocator;
-const coverage = @import("../../../body/passes/patterns.zig").coverage;
 
 test "rust.body coverage of open domains and constants" {
     const Code = typed.Code;

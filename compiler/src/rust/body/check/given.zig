@@ -4,7 +4,6 @@
 //! `F: Fn(A, &Log)`) a function shows them as ordinary parameters.
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
-const fold = @import("../../types/fold.zig");
 const h = @import("../hir.zig");
 const Def = @import("../../ids.zig").Def;
 const eq = @import("../../types/relate.zig").eq;
