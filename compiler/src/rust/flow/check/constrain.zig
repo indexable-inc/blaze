@@ -1091,6 +1091,17 @@ pub fn Constraints(comptime Q: type) type {
                 }
                 list = once.items;
             }
+            // `impl Tr` with `trait Tr: P<Out: Q>` says that its `Out` is `Q`.
+            if (s.ts.tag(t) == .alias and s.ts.get(t).alias.kind == .projection) {
+                const base = s.ts.items(s.ts.get(t).alias.args)[0];
+                if (base.sort == .ty and hasOwn(s.ts.get(base.term()))) {
+                    var both_lists: std.ArrayList(Row) = .empty;
+                    try both_lists.appendSlice(s.a, list);
+                    const self = try s.erase(t);
+                    for (try s.own(base.term())) |row| if (s.ts.items(row.erased)[0].term() == self) try both_lists.append(s.a, row);
+                    list = both_lists.items;
+                }
+            }
             try s.sources.put(s.a, t, list);
             return list;
         }

@@ -303,7 +303,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
             if (regions != 0) named = c.ts.get(c.ts.get(try fold.eraseFree(c.ts, c.table.shallow(v))).fn_ptr.sig).sig.tys;
             break :blk c.ts.items(c.ts.get(try fold.erase(c.ts, p.sig)).sig.tys);
         },
-        .infer => try expectations(c, e, c.table.shallow(v), &regions, &asked, &named),
+        .infer => try expectations(c, e, x.kind == .async_closure, c.table.shallow(v), &regions, &asked, &named),
         .dynamic => try objectSignature(c, e, c.table.shallow(v), &regions, &named),
         .alias => return error.UnnormalizedClosureExpectation,
         else => &.{},
@@ -413,7 +413,8 @@ pub fn close(c: anytype) anyerror!void {
 }
 
 const eq = @import("../../types/relate.zig").eq;
-const Bound = struct { self: T, input: T, output: ?T, kind: ty.ClosureKind };
+/// With `is_async`, `output` is what the future gives that a call returns.
+const Bound = struct { self: T, input: T, output: ?T, kind: ty.ClosureKind, is_async: bool };
 
 // A call can instantiate a quantified environment predicate. Proving a
 // quantified obligation still requires the solver's rigid placeholders.
@@ -432,21 +433,37 @@ fn bound(c: anytype, pred: T) ?Bound {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "lang")) return null;
     var output: ?T = null;
     var kind: ty.ClosureKind = .fn_once;
+    var is_async = false;
     const args = c.ts.items(switch (c.ts.get(pred)) {
         .is_trait => |g| blk: {
             if (g.regions != 0 or g.polarity != .positive) return null;
-            if (g.trait == c.q.lang(.@"fn")) kind = .fn_ else if (g.trait == c.q.lang(.fn_mut)) kind = .fn_mut else if (g.trait != c.q.lang(.fn_once)) return null;
+            switch (c.q.langOf(g.trait) orelse return null) {
+                .@"fn" => kind = .fn_,
+                .fn_mut => kind = .fn_mut,
+                .fn_once => {},
+                .async_fn => {
+                    kind = .fn_;
+                    is_async = true;
+                },
+                .async_fn_mut => {
+                    kind = .fn_mut;
+                    is_async = true;
+                },
+                .async_fn_once => is_async = true,
+                else => return null,
+            }
             break :blk g.args;
         },
         .is_projection => |g| blk: {
-            if (g.regions != 0 or g.def != c.q.lang(.fn_once_output)) return null;
+            if (g.regions != 0) return null;
+            if (g.def == c.q.lang(.async_fn_once_output)) is_async = true else if (g.def != c.q.lang(.fn_once_output)) return null;
             output = g.term.term();
             break :blk g.args;
         },
         else => return null,
     });
     if (args.len != 2) return null;
-    return .{ .self = c.table.shallow(args[0].term()), .input = c.table.shallow(args[1].term()), .output = output, .kind = kind };
+    return .{ .self = c.table.shallow(args[0].term()), .input = c.table.shallow(args[1].term()), .output = output, .kind = kind, .is_async = is_async };
 }
 
 const Result = @import("../../types/solve/root.zig").Result;
@@ -466,6 +483,7 @@ pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
         else => return null,
     };
     var b = try useBound(c, pred) orelse return null;
+    if (b.is_async) return null;
     const cl = try c.lambda.get(c.ts.get(b.self).closure.def);
     if (@backingInt(cl.kind) > @backingInt(b.kind)) return solve.no(pred);
     const sig = c.ts.items(c.ts.get(cl.signature.sig).sig.tys);
@@ -503,17 +521,17 @@ const Elided = struct {
                 var out = v;
                 out.region = try w.visit(v.region);
                 var object = w.ts.get(v.ty).dynamic;
-                // `&dyn P` is `&'a (dyn P + 'a)`: one lifetime, not two.
-                if (object.region == T.re_erased) object.region = out.region;
+                // `&dyn P` is `&'a (dyn P + 'a)`: one lifetime, not two. The object's binder encloses it.
+                if (object.region == T.re_erased) object.region = try fold.shift(w.ts, out.region, 1);
                 out.ty = try w.visit(try w.ts.make(.{ .dynamic = object }));
                 return w.ts.make(.{ .ref = out });
             },
             .dynamic => |v| {
                 if (!w.bind) return x;
                 var out = v;
-                out.region = try w.visit(v.region);
                 w.depth += 1;
                 defer w.depth -= 1;
+                out.region = try w.visit(v.region);
                 out.preds = try w.visit(v.preds);
                 return w.ts.make(.{ .dynamic = out });
             },
@@ -548,8 +566,11 @@ const Callable = struct {
     }
     fn callable(c: anytype, pred: T) bool {
         return switch (c.ts.get(pred)) {
-            .is_trait => |p| p.trait == c.q.lang(.@"fn") or p.trait == c.q.lang(.fn_mut) or p.trait == c.q.lang(.fn_once),
-            .is_projection => |p| p.def == c.q.lang(.fn_once_output),
+            .is_trait => |p| switch (c.q.langOf(p.trait) orelse return false) {
+                .@"fn", .fn_mut, .fn_once, .async_fn, .async_fn_mut, .async_fn_once => true,
+                else => false,
+            },
+            .is_projection => |p| p.def == c.q.lang(.fn_once_output) or p.def == c.q.lang(.async_fn_once_output),
             else => false,
         };
     }
@@ -622,7 +643,7 @@ fn bySelf(c: anytype, pred: T) !ty.List {
 
 /// `kind`: what the bounds ask at most. `F: FnOnce()` makes a closure that one call uses up,
 /// whatever its body does.
-fn expectations(c: anytype, e: E, self: T, regions: *u32, kind: *?ty.ClosureKind, named: *ty.List) ![]const ty.Arg {
+fn expectations(c: anytype, e: E, is_async: bool, self: T, regions: *u32, kind: *?ty.ClosureKind, named: *ty.List) ![]const ty.Arg {
     var found: ?Bound = null;
     var asked: ?ty.ClosureKind = null;
     const calls = @import("calls.zig");
@@ -633,7 +654,10 @@ fn expectations(c: anytype, e: E, self: T, regions: *u32, kind: *?ty.ClosureKind
     while (it.next()) |goal| {
         try walk.start(c, goal.pred);
         while (try walk.step(c)) |pred| {
-            const b = try useBound(c, pred) orelse continue;
+            var b = try useBound(c, pred) orelse continue;
+            // As in rustc, `AsyncFn` says nothing of a plain closure. `Fn() -> F` says what an async one returns, not what its body gives.
+            if (b.is_async and !is_async) continue;
+            if (b.is_async != is_async) b.output = null;
             if (self != b.self or c.ts.tag(b.input) != .tuple) continue;
             if (c.ts.tag(pred) == .is_trait and (asked == null or @backingInt(b.kind) < @backingInt(asked.?))) asked = b.kind;
             if (found != null and found.?.output != null) continue;
