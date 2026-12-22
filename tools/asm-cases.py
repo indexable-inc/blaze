@@ -150,6 +150,30 @@ vfmaddss xmm0, xmm1, xmm2, xmm3; vfmaddsd xmm0, xmm1, xmm2, xmm9; vfmaddss xmm0,
     out.append("sha256rnds2 xmm1, xmm2, xmm0")
     for i in "movups movupd movaps movapd movdqa movdqu".split(): out += [f"{i} xmm0, xmm9", f"{i} xmm9, [rax]", f"{i} [rsp + 16], xmm3", f"v{i} ymm0, [rax]", f"v{i} [rax], ymm9"]
     for i in "movss movsd".split(): out += [f"{i} xmm0, xmm9", f"{i} xmm9, [rax]", f"{i} [rsp + 16], xmm3", f"v{i} xmm0, [rax]", f"v{i} [rax], xmm9"]
+    two = lambda i: [f"{i} xmm0, xmm9", f"{i} xmm9, [rax]"]
+    # LLVM swaps `xmm1, xmm9` where the order means nothing, which saves a byte.
+    three = lambda i: [f"v{i} xmm8, xmm9, xmm1", f"v{i} ymm0, ymm9, ymm2", f"v{i} ymm1, ymm2, [r8]"]
+    for i in "packssdw packsswb packusdw packuswb pavgb pavgw pmaddubsw pmaddwd pmulhrsw pmulhw pmulhuw pmullw psadbw psignb psignw psignd pcmpgtw psubw minps minpd maxps maxpd gf2p8mulb".split(): out += two(i) + three(i)
+    for i in "rcpps rsqrtps".split(): out += two(i) + [f"v{i} ymm8, ymm1"]
+    out += two("phminposuw") + ["cvtpd2dq xmm0, xmm9", "cvttpd2dq xmm9, [rax]", "vcvtpd2dq xmm0, ymm9", "vcvttpd2dq xmm9, ymm0", "vcvttpd2dq xmm1, xmm2", "lddqu xmm9, [rdi]", "vlddqu ymm0, [r9]", "maskmovdqu xmm0, xmm9", "vcvtps2ph xmm0, ymm9, 4", "vcvtps2ph [rax], ymm1, 0", "vcvtps2ph xmm9, xmm1, 0"]
+    for i in "cmpps cmppd dpps mpsadbw gf2p8affineqb gf2p8affineinvqb".split(): out += [x + ", 3" for x in two(i) + three(i)]
+    for i in "pshufb pmulld aesenc aesdeclast".split(): out += three(i)
+    for i in "cmpss cmpsd insertps dppd".split(): out += [x + ", 3" for x in two(i)] + [f"v{i} xmm8, xmm1, xmm9, 1"]
+    for i in "roundps roundpd".split(): out += [x + ", 3" for x in two(i)] + [f"v{i} ymm8, ymm1, 1"]
+    for i in "pcmpestrm pcmpestri pcmpistrm pcmpistri".split(): out += [x + ", 0x1a" for x in two(i)]
+    out += ["vpclmulqdq ymm0, ymm1, ymm9, 0x11", "vpshufd ymm0, ymm9, 0xe4", "vpalignr ymm0, ymm1, ymm2, 8", "vshufps ymm0, ymm1, [rax], 1"]
+    for i in "permilps permilpd psrlvd psrlvq psravd psllvd psllvq pdpbssd pdpbssds pdpbsud pdpbsuds pdpbuud pdpbuuds pdpwsud pdpwsuds pdpwusd pdpwusds pdpwuud pdpwuuds".split(): out += three(i)
+    out += ["vpermd ymm0, ymm9, ymm2", "vpermps ymm8, ymm1, [rax]", "vtestps xmm0, xmm9", "vtestps ymm9, ymm0", "vtestpd ymm0, [rax]"]
+    # The bytes of an element and of an index.
+    for i, e, x in (("pgatherdd", 4, 4), ("pgatherdq", 8, 4), ("pgatherqd", 4, 8), ("pgatherqq", 8, 8), ("gatherdps", 4, 4), ("gatherdpd", 8, 4), ("gatherqps", 4, 8), ("gatherqpd", 8, 8)):
+        for wide in (16, 32):
+            d, n = ("y" if wide // max(e, x) * z > 16 else "x" for z in (e, x))
+            out += [f"v{i} {d}mm0, [rdi + {n}mm1*{e}], {d}mm2", f"v{i} {d}mm9, [r8 + {n}mm12*1 + 16], {d}mm10"]
+    for i in "psllw pslld psllq psrlw psrld psrlq psraw psrad".split(): out += [f"v{i} ymm0, ymm9, xmm2", f"v{i} ymm9, ymm1, 3", f"v{i} xmm0, xmm1, [rax]"]
+    out += ["vpslldq ymm0, ymm1, 4", "vpsrldq xmm0, xmm9, 4", "vpmovmskb eax, ymm9", "vpmovmskb ecx, xmm1", "vmovmskps eax, ymm1", "vmovmskpd r8d, ymm9"]
+    out += ["extrq xmm0, xmm9", "extrq xmm9, 8, 16", "insertq xmm9, xmm1", "insertq xmm0, xmm9, 8, 255", "movntss [rax], xmm9", "movntsd [r10], xmm5"]
+    out += ["crc32 eax, bl", "crc32 edi, sil", "crc32 r8d, cx", "crc32 eax, r9d", "crc32 rax, rbx", "crc32 r8, cl", "crc32 eax, dword ptr [rdi]"]
+    out += ["xsaves [rax]", "xsaves64 [rdi]", "xrstors [r8]", "xrstors64 [rax]"]
     return out
 
 def text(path):
@@ -178,4 +202,4 @@ def make(name, target, cases, features):
     print(name, len(cases))
 
 make("aarch64", "aarch64-unknown-none", arm() + simd(), "+v9a,+jsconv,+i8mm,+fcma,+frintts,+dotprod,+rdm,+faminmax,+fp8,+lse128,+aes,+sha2,+sha3,+sm4,+crc,+fp16,+rand,+ssbs,+mte,+dit,+paca,+pacg,+ecv,+sb,+dpb,+sve")
-make("x86_64", "x86_64-unknown-none", x86(), "+avx2,+fma,+fma4,+aes,+vaes,+sha,+bmi,+bmi2,+adx,+sse4.2,+popcnt")
+make("x86_64", "x86_64-unknown-none", x86(), "+avx2,+fma,+fma4,+aes,+vaes,+sha,+bmi,+bmi2,+adx,+sse4.2,+popcnt,+sse4a,+gfni,+f16c,+vpclmulqdq,+avxvnniint8,+avxvnniint16,+xsaves,+crc32")
