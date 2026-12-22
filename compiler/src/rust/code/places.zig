@@ -400,16 +400,10 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
     } else if (c.ts.tag(t) == .tuple) {
         const fields = c.ts.items(c.ts.get(t).tuple.elems);
         if (fields.len != 2) return error.GapTupleHome;
-        var info: [2]layout.Layout = undefined;
-        for (fields, 0..) |field, i| {
-            const size = try width(c.ts, field.term(), c.records);
-            info[i] = if (c.ts.tag(c.ts.bare(field.term())) == .prim) layout.primitive(c.ts.get(c.ts.bare(field.term())).prim) else .{ .size = size, .alignment = size, .class = .scalar };
-        }
-        var buf: [256]u8 align(16) = undefined;
-        var fixed = std.heap.FixedBufferAllocator.init(&buf);
-        const record = try layout.record(fixed.allocator(), &info, .{});
-        const ptr = try c.b.stackAlloc(@intCast(record.size), record.alignment);
-        for (fields, 0..) |field, i| homes[id + i] = try Home.init(c, field.term(), ptr, @intCast(record.offsets[i]));
+        // Only the record knows the order of the fields in memory: one with a niche goes first.
+        const info = (try records_api.lookup(c.records, t)).info;
+        const ptr = try c.b.stackAlloc(@intCast(info.size), info.alignment);
+        for (fields, info.offsets, homes[id..][0..2]) |field, offset, *home| home.* = try Home.init(c, field.term(), ptr, @intCast(offset));
     } else {
         const size = try width(c.ts, t, c.records);
         homes[id] = try Home.init(c, t, try c.b.stackAlloc(size, size), 0);

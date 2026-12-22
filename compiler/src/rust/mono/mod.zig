@@ -60,6 +60,8 @@ pub const Product = struct {
     cfg: []const @import("../names/cfg.zig").Value = &.{},
     entry: ssa.FnId = 0,
     module: ssa.Module = .{},
+    /// What each function of `module` was made from.
+    owners: []const Def = &.{},
     chain: u32 = 0,
     effects: []const @import("../effect.zig").Row = &.{},
     fault: ?S = null,
@@ -1167,6 +1169,9 @@ pub const Queue = struct {
         try self.pool.finish(&self.ids);
         const n = self.jobs.items.len;
         try self.out.module.functions.resize(self.a, n);
+        const owners = try self.a.alloc(Def, n);
+        for (owners, self.jobs.items) |*d, job| d.* = self.ts.get(job.key).fn_def.def;
+        self.out.owners = owners;
         if (workers != null and n >= 2) {
             const arenas = try self.a.alloc(std.heap.ArenaAllocator, workers.?.threadCount());
             for (arenas) |*arena| arena.* = .init(std.heap.smp_allocator);

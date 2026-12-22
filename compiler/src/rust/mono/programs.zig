@@ -85,6 +85,37 @@ pub const whole = [_]Program{
     \\#[cfg(target_arch = "aarch64")] fn main() { unsafe { vendor::run() } }
     \\#[cfg(not(target_arch = "aarch64"))] fn main() {}
     },
+    // The reference has a niche, so it is first in memory: an address of the pair must agree.
+    .{ .name = "niche_pair", .body =
+    \\struct A { n: u64, m: u64 }
+    \\#[inline(never)]
+    \\fn look(p: &(usize, &A)) -> bool { p.1.m == 7 }
+    \\#[inline(never)]
+    \\fn check<T>(x: T, f: impl Fn(&T) -> bool) -> Option<T> { if f(&x) { Some(x) } else { None } }
+    \\#[inline(never)]
+    \\fn read(x: (usize, &A)) -> u64 { x.0 as u64 * 100 + x.1.n }
+    \\fn main() {
+    \\    let v = vec![A { n: 1, m: 2 }, A { n: 3, m: 7 }];
+    \\    println!("{} {}", read((5, &v[0])), check((9, &v[1]), look).map_or(0, |t| t.0));
+    \\    println!("{:?}", v.iter().enumerate().find(|&(_, a)| a.m == 7).map(|t| t.0));
+    \\}
+    },
+    // An object type with a lifetime of its own, from a function item and from a closure.
+    .{ .name = "boxed_hook", .body =
+    \\struct Info<'a> { a: &'a str }
+    \\fn plain(i: &Info<'_>) { println!("plain {}", i.a); }
+    \\enum Hook { Default, Custom(Box<dyn Fn(&Info<'_>) + 'static + Sync + Send>) }
+    \\impl Hook {
+    \\    fn into_box(self) -> Box<dyn Fn(&Info<'_>) + 'static + Sync + Send> {
+    \\        match self { Hook::Default => Box::new(plain), Hook::Custom(h) => h }
+    \\    }
+    \\}
+    \\fn main() {
+    \\    Hook::Default.into_box()(&Info { a: "one" });
+    \\    Hook::Custom(Box::new(|i| println!("custom {}", i.a))).into_box()(&Info { a: "two" });
+    \\    drop(std::panic::take_hook());
+    \\}
+    },
 };
 pub const all = [_]Program{
     .{ .name = "object_impls", .body =
