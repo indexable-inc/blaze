@@ -24,7 +24,15 @@ const Emit = struct {
     fn range(e: Emit, start: u32, end: u32) !void {
         var i = start;
         while (i < end) : (i += 1) {
-            try e.token(i);
+            // A forwarded type or const expression has no source delimiter.
+            // Preserve its precedence when the synthesized header is lexed.
+            switch (e.v.tokens.tags[i]) {
+                .open_none, .close_none => |tag| {
+                    if (e.v.origin(i).forward_only or e.v.mate[i] < start or e.v.mate[i] >= end) continue;
+                    try e.out.append(e.a, if (tag == .open_none) '(' else ')');
+                },
+                else => try e.token(i),
+            }
             if (!e.v.origin(i).joint) try e.out.append(e.a, ' ');
         }
     }
@@ -36,7 +44,7 @@ const Emit = struct {
         while (i < e.v.tokens.tags.len) : (i += 1) {
             switch (e.v.tokens.tags[i]) {
                 .l_paren, .l_brace, .l_bracket => i = e.v.mate[i],
-                .open_none => return error.DeriveInvisibleDelimiter,
+                .open_none => i = e.v.mate[i],
                 .lt => angles += 1,
                 .shl => angles += 2,
                 .gt, .gt_eq, .shr, .shr_eq => |tag| {
@@ -121,7 +129,7 @@ pub fn predicates(c: *const Crate, p: Place, g: tree.Index, out: *Bytes) !void {
     const tags = e.v.tokens.tags;
     while (i < tags.len) : (i += 1) {
         switch (tags[i]) {
-            .l_paren, .l_bracket => i = e.v.mate[i],
+            .l_paren, .l_bracket, .open_none => i = e.v.mate[i],
             .lt => angles += 1,
             .shl => angles += 2,
             .gt => angles -|= 1,
@@ -143,7 +151,7 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
     const tt = @import("../tt.zig");
     const fixture = struct {
         fn read(_: std.mem.Allocator, _: Str) anyerror!Str {
-            return "pub struct S<'a, r#type: A<B<C>, X=u8> = Y, const N: usize = 1>(&'a [r#type; N]) where r#type: D<'a>;";
+            return "macro_rules! make { ($ty:ty) => {pub struct S<'a, r#type: A<B<C>, X=u8> = Y, const N: usize = 1>(&'a [r#type; N]) where r#type: D<'a, $ty>; } } make!(Option<u32>);";
         }
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -168,7 +176,7 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
     try out.appendSlice(a, " M for S");
     try args(&c, p, g, &out);
     try predicates(&c, p, g, &out);
-    const expected = try tt.lex(a, syms, "<'a,r#type:M+P+A<B<C>,X=u8>,const N:usize> M for S<'a,r#type,N> where r#type:D<'a>", .rust2021);
+    const expected = try tt.lex(a, syms, "<'a,r#type:M+P+A<B<C>,X=u8>,const N:usize> M for S<'a,r#type,N> where r#type:D<'a,(Option<u32>)>", .rust2021);
     const actual = try tt.lex(a, syms, out.items, .rust2021);
     try std.testing.expectEqualSlices(@import("../../syntax/tokens.zig").Tag, expected.tokens.tags, actual.tokens.tags);
     try std.testing.expectEqualSlices(@import("../../ids.zig").Symbol, expected.tokens.text, actual.tokens.text);
