@@ -25,7 +25,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         }
     }
     const args = try calls.freshArgs(c, cand.item);
-    if (cand.is_trait) try traitBound(c, at, cand.parent, args);
+
     var sig: T = .err;
     const required = if (dot) blk: {
         sig = try calls.signature(c, cand.item, args);
@@ -35,15 +35,74 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
     } else if (cand.is_trait) c.ts.items(args)[0].term() else try fold.erase(c.ts, try fold.subst(c.ts, (try c.q.impl(cand.parent)).self, args));
     if (c.ts.flags(required).has_alias) return error.ReceiverAlias;
     if (!try eq(&c.table, target, required)) return null;
-    try calls.bounds(c, at, cand.parent, args);
-    try calls.bounds(c, at, cand.item, args);
-    for (c.pending.items[n..]) |g| switch ((try s.prove(g.pred)).status) {
+    if (cand.is_trait) {
+        if (!commit and !try possibleHead(c, s.env, cand.parent, c.table.shallow(c.ts.items(args)[0].term()))) return null;
+        try traitBound(c, at, cand.parent, args);
+    }
+    if (commit or !cand.is_trait) try calls.bounds(c, at, cand.parent, args);
+    if (commit) {
+        try calls.bounds(c, at, cand.item, args);
+    } else if (cand.is_trait and comptime @hasField(@TypeOf(c.*), "method_goals")) {
+        if (!try s.mayApply(c.pending.items[n].pred, &c.method_goals)) return null;
+    } else for (c.pending.items[n..]) |g| switch ((try s.prove(g.pred)).status) {
         .no => return null,
         .yes, .ambiguous => {},
         .overflow => return error.MethodPredicateOverflow,
     };
     accept = commit;
     return if (commit) .{ .args = args, .sig = sig } else .{ .args = .no_args, .sig = .err };
+}
+
+fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
+    const Key = @import("../../items/query.zig").SelfKey;
+    const key = Key.of(c.ts, self);
+    if (key == .any or key == .dynamic or c.q.langOf(tr) != null or (try c.q.trait(tr)).flags.auto) return true;
+    var it = c.q.implsOf(tr, key);
+    if (it.next() != null) return true;
+    // A where clause on a concrete constructor can imply a supertrait.
+    for (c.ts.items(env)) |entry| {
+        const p = c.ts.get(entry.term());
+        if (p != .is_trait or p.is_trait.polarity != .positive) continue;
+        const args = c.ts.items(p.is_trait.args);
+        if (args.len == 0) continue;
+        const t = args[0].term();
+        if (t == self or c.ts.tag(t) == .infer or c.ts.tag(t) == .alias) return true;
+        if (t.isLocal() or self.isLocal() or c.ts.flags(t).has_param)
+            if (@import("std").meta.eql(Key.of(c.ts, t), key)) return true;
+    }
+    return false;
+}
+
+fn inScope(c: anytype, name: ids.Symbol) ![]const Def {
+    if (c.method_names.get(name)) |found| return found;
+    const parents = c.q.traitsWithMember(name);
+    if (parents.len == 0) return parents;
+    if (c.scope == null) {
+        c.scope = .empty;
+        const traits = c.q.traitsInScope(c.q.row(c.b.owner).place);
+        try c.scope.?.ensureTotalCapacity(c.a, @intCast(traits.len));
+        for (traits) |tr| c.scope.?.putAssumeCapacity(tr, {});
+        // An impl brings its trait into method scope even when
+        // the header names it through a qualified path.
+        if (c.q.parent(c.b.owner)) |owner| {
+            if (c.q.kind(owner) == .impl) {
+                if ((try c.q.impl(owner)).trait) |tr| try c.scope.?.put(c.a, tr.def, {});
+            }
+        }
+    }
+    var count: usize = 0;
+    for (parents) |parent| count += @intFromBool(c.scope.?.contains(parent));
+    const result = if (count == parents.len) parents else blk: {
+        const buf = try c.a.alloc(Def, count);
+        var i: usize = 0;
+        for (parents) |parent| if (c.scope.?.contains(parent)) {
+            buf[i] = parent;
+            i += 1;
+        };
+        break :blk buf;
+    };
+    try c.method_names.put(c.a, name, result);
+    return result;
 }
 
 // Lookup needs only trait identities. The solver checks the instantiated
@@ -104,26 +163,10 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
         const is_trait = source != .inherent;
         const parents: []const Def = switch (source) {
             .inherent => c.q.inherentImpls(.of(c.ts, base)),
-            .scope => if (indexed) c.q.traitsWithMember(name) else c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place),
+            .scope => if (indexed) try inScope(c, name) else c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place),
             .bound => try boundTraits(c, s.env, base, &buf),
         };
         for (parents) |parent| {
-            if (indexed and source == .scope) {
-                if (c.scope == null) {
-                    c.scope = .empty;
-                    const traits = c.q.traitsInScope(c.q.row(c.b.owner).place);
-                    try c.scope.?.ensureTotalCapacity(c.a, @intCast(traits.len));
-                    for (traits) |tr| c.scope.?.putAssumeCapacity(tr, {});
-                    // An impl brings its trait into method scope even when
-                    // the header names it through a qualified path.
-                    if (c.q.parent(c.b.owner)) |owner| {
-                        if (c.q.kind(owner) == .impl) {
-                            if ((try c.q.impl(owner)).trait) |tr| try c.scope.?.put(c.a, tr.def, {});
-                        }
-                    }
-                }
-                if (!c.scope.?.contains(parent)) continue;
-            }
             const items = if (comptime @hasDecl(@TypeOf(c.q.*), "children")) c.q.children(parent) else if (is_trait) (try c.q.trait(parent)).items else (try c.q.impl(parent)).items;
             for (items) |item| {
                 if (c.q.name(item) != name or !isValue(c.q, item)) continue;
@@ -429,7 +472,15 @@ test "rust.body method forwarding through fields" {
     const t = std.testing;
     const lang = "#[lang=\"sized\"] trait S {} #[lang=\"deref\"] trait D {#[lang=\"deref_target\"] type T;}";
     const qualified = "mod m {pub trait A {fn f(&self)->u8;}} struct P; struct Q(P); impl m::A for P{fn f(&self)->u8{0}} ";
+    var noise: std.ArrayList(u8) = .empty;
+    defer noise.deinit(t.allocator);
+    for (0..99) |i| try noise.print(t.allocator, "trait N{d}{{fn hit(&self);}} impl N{d} for Y{{fn hit(&self){{}}}} ", .{ i, i });
+    const single = "struct X; struct Y; trait A{fn hit(&self);} impl A for X{fn hit(&self){}} fn g(x:X){x.hit();x.hit();}";
+    try noise.appendSlice(t.allocator, single);
     const cases = [_]struct { []const u8, ?@import("../typed.zig").Code }{
+        .{ single, null },
+        .{ noise.items, null },
+        .{ "struct X; trait A{fn hit(&self);} trait B{fn hit(&self);} impl A for X{fn hit(&self){}} impl B for X{fn hit(&self){}} fn g(x:X){x.hit()}", .ambiguous_method },
         .{ "trait A{fn f(self)->usize where Self:S;} struct W<I>{it:I} impl<I:A> A for W<I>{fn f(self)->usize{self.it.f()}}", null },
         .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A>(x:T)->T::X{x.f()}", null },
         .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A>(x:T)->u8{x.f()}", .projection_mismatch },
@@ -446,7 +497,7 @@ test "rust.body method forwarding through fields" {
         .{ "struct P; struct Q(P); trait A{fn f(&self);} impl A for Q{fn f(&self){self.0.f()}}", .no_method },
     };
     var failed = false;
-    for (cases) |case| {
+    for (cases, 0..) |case, index| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -477,11 +528,13 @@ test "rust.body method forwarding through fields" {
         }
         try t.expect(d != Def.none);
         const b = try rust.body.lower(a, &names, d, symbols);
-        const result = rust.body.check(a, ts, &q, &b, .rust2024) catch |err| {
+        var cache: solver.Cache = .{};
+        const result = rust.body.checkCached(a, ts, &q, &b, .rust2024, &cache) catch |err| {
             std.debug.print("{s} {t}\n", .{ case[0], err });
             failed = true;
             continue;
         };
+        if (index < 2) try t.expectEqual(1, cache.evaluations.load(.monotonic));
         if (result.faults.len != @intFromBool(case[1] != null) or (case[1] != null and result.faults[0].code != case[1].?)) {
             std.debug.print("{s} {any}\n", .{ case[0], result.faults });
             failed = true;
