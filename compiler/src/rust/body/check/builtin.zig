@@ -114,7 +114,9 @@ pub fn format(c: anytype, x: *const h.Format) anyerror!T {
 }
 
 pub fn offset(c: anytype, e: h.Expr, x: @FieldType(h.Node, "offset_of")) anyerror!T {
-    var value = try c.written(x.ty, .{ .expr = e });
+    // An offset is the same for all lifetimes.
+    _ = try c.lowered(x.ty, null);
+    var value = c.ty_nodes[@backingInt(x.ty)];
     var root = c.b.owner;
     while (c.q.parent(root)) |up| root = up;
     const start = c.offsets.items.len;
