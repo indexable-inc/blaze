@@ -7,7 +7,7 @@ const runs = @import("lex_runs.zig");
 const at = runs.at;
 const scan = runs.scan;
 const rune = runs.rune;
-const Masks = @import("../accel/sme2_512bit.zig").Masks;
+const Masks = @import("../../accel/sme2_512bit.zig").Masks;
 
 inline fn keyword(s: []const u8) Tag {
     return switch (s.len) {

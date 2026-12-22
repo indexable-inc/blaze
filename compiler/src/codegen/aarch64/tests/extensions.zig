@@ -208,7 +208,7 @@ test "CSSC signed and unsigned immediate limits and W forms" {
 test "ARM JIT chooses Linux anonymous mapping without changing Darwin code" {
     const t = std.testing;
     const a = t.allocator;
-    const runtime = @import("../../../sema/runtime_helpers/common.zig");
+    const runtime = @import("../../runtime.zig");
     var module: Module = .{};
     defer module.deinit(a);
     var b = try ssa.SsaBuilder.init(a, "allocate", &.{}, .u64);

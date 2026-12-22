@@ -1,8 +1,8 @@
 //! Adapt the common lexer. Its trivia gaps are the only places to look for
 //! documentation: a comment in a literal or another comment is never an attr.
 const std = @import("std");
-const lexer = @import("../../front/lexer.zig");
-const scan = @import("../../front/lex_scan.zig");
+const lexer = @import("lexer.zig");
+const scan = @import("lex_scan.zig");
 const ids = @import("../ids.zig");
 const symbols = @import("../symbols.zig");
 const tokens = @import("tokens.zig");

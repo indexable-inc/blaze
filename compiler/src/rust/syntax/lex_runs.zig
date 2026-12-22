@@ -1,6 +1,6 @@
 //! Shared byte runs and Unicode identifier transitions.
 const std = @import("std");
-const pmull_lexer = @import("../accel/pmull_lexer.zig");
+const pmull_lexer = @import("../../accel/pmull_lexer.zig");
 pub const Mode = enum { separator, space, id, decimal, hex, string, raw, line, block };
 const V = @Vector(16, u8);
 inline fn v(x: u8) V {

@@ -489,7 +489,7 @@ pub const Lazy = struct {
     module: *const ssa.Module,
     slots: std.ArrayList(*Slot) = .empty,
     // Runtime helpers can be discovered after globals have escaped.
-    global_size: usize = @import("../sema/runtime_helpers/common.zig").ALLOC_BUMP_END_OFF + 64,
+    global_size: usize = @import("runtime.zig").ALLOC_BUMP_END_OFF + 64,
     mem: []u8 = &.{},
     globals: []u8 = &.{},
     externs: []usize = &.{},
