@@ -34,7 +34,7 @@ const pairs = std.enums.directEnumArrayDefault(h.Op, ?Pair, null, 0, .{
 
 const Operand = struct { at: E, ty: T };
 const Borrow = enum { value, shared, mutable };
-const Operator = struct {
+pub const Operator = struct {
     trait: L,
     method: ?[]const u8 = null,
     lhs: Borrow = .value,
@@ -91,6 +91,7 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, idx: T) 
     var current = base;
     const mut = mutating(c, e);
     for (0..64) |_| {
+        current = try calls.known(c, current);
         const k = c.ts.get(current);
         if (k == .array or k == .slice) {
             if (idx == T.usize or (c.ts.tag(idx) == .infer and c.ts.get(idx).infer.kind == .int)) {
@@ -135,14 +136,47 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, idx: T) 
     return apply(c, e, op, .{ .at = x.value, .ty = current }, .{ .at = x.index, .ty = idx });
 }
 
-fn argument(c: anytype, input: Operand, expected: T, mode: Borrow, two_phase: bool) !void {
-    const actual = if (mode == .value) input.ty else blk: {
-        const m: ty.Mutability = if (mode == .shared) .not else .mut;
-        const v = try ops.reference(c.ts, input.ty, m);
-        try c.adjust(input.at, .{ .borrow = .{ .mutability = m, .two_phase = two_phase } }, v);
-        break :blk v;
-    };
+fn mutability(mode: Borrow) ty.Mutability {
+    return if (mode == .mutable) .mut else .not;
+}
+
+fn argument(c: anytype, input: Operand, expected: T, mode: Borrow) !void {
+    const actual = if (mode == .value) input.ty else try ops.reference(c.ts, input.ty, mutability(mode));
     if (!try eq(&c.table, actual, expected)) return c.fault(input.at, .mismatched_types, actual, expected);
+}
+
+/// An operator whose operands inference had not decided when it was checked.
+pub const Use = struct {
+    at: E,
+    op: Operator,
+    lhs: Operand,
+    rhs: ?Operand,
+
+    fn borrow(u: Use, c: anytype) !void {
+        const operands = [_]struct { ?Operand, Borrow }{ .{ u.lhs, u.op.lhs }, .{ u.rhs, u.op.rhs } };
+        for (operands) |entry| {
+            const mode = entry[1];
+            if (mode == .value) continue;
+            const input = entry[0].?;
+            const m = mutability(mode);
+            try c.adjust(input.at, .{ .borrow = .{ .mutability = m, .two_phase = mode == .mutable and !u.op.project } }, try ops.reference(c.ts, input.ty, m));
+        }
+    }
+};
+
+fn open(c: anytype, t: T) bool {
+    const k = c.ts.get(c.table.shallow(t));
+    return k == .infer and k.infer.kind == .general;
+}
+
+/// The goals of a deferred operator hold by now, for primitive operands through
+/// the impls that forward to the built-in meaning. Those take that meaning.
+pub fn decide(c: anytype) !void {
+    for (c.operators.items) |u| {
+        const primitive = ops.class(c.ts, c.table.shallow(u.lhs.ty)) != .other and
+            (u.rhs == null or ops.class(c.ts, c.table.shallow(u.rhs.?.ty)) != .other);
+        if (primitive) c.resolution[@backingInt(u.at)] = .builtin else try u.borrow(c);
+    }
 }
 
 fn apply(c: anytype, e: E, op: Operator, lhs: Operand, rhs: ?Operand) anyerror!T {
@@ -162,8 +196,10 @@ fn apply(c: anytype, e: E, op: Operator, lhs: Operand, rhs: ?Operand) anyerror!T
     const sig = try calls.deferProjections(c, e, try calls.signature(c, item, args));
     const terms = c.ts.items(c.ts.get(sig).sig.tys);
     if (terms.len != c.ts.items(args).len + 1) return error.OperatorArity;
-    try argument(c, lhs, terms[0].term(), op.lhs, op.lhs == .mutable and !op.project);
-    if (rhs) |r| try argument(c, r, terms[1].term(), op.rhs, false);
+    try argument(c, lhs, terms[0].term(), op.lhs);
+    if (rhs) |r| try argument(c, r, terms[1].term(), op.rhs);
+    const use: Use = .{ .at = e, .op = op, .lhs = lhs, .rhs = rhs };
+    if (open(c, lhs.ty) or (rhs != null and open(c, rhs.?.ty))) try c.operators.append(c.a, use) else try use.borrow(c);
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = item, .args = args } };
     const out = terms[terms.len - 1].term();
     if (!op.project) return out;
@@ -269,6 +305,7 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
     var base = initial;
     const mut = mutating(c, e);
     for (0..64) |_| {
+        base = try calls.known(c, base);
         switch (c.ts.get(base)) {
             .tuple => |tuple| {
                 const text = c.q.text(x.name);
