@@ -463,6 +463,11 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     if (guess and requested != .fn_once) return @import("root.zig").ambiguous;
     const out = values[values.len - 1].term();
     const p = s.ts.get(goal);
+    // Only a pointer can say that it returns `dyn Trait`: such a function has no body.
+    if (k == .fn_ptr and p == .is_trait) {
+        const sized = try s.require(s.q.lang(.sized) orelse return error.MissingSized, out);
+        if (sized.status != .yes) return sized;
+    }
     if (async_call) {
         const future = s.q.lang(.future_trait) orelse return error.MissingFutureTrait;
         const proof = try s.require(future, out);
