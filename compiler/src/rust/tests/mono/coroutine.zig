@@ -85,10 +85,12 @@ test "rust.code coroutines of async closures borrow from the closure, or own wha
         .{ "async fn twice(c:impl AsyncFn(i32)->i32)->i32{c(1).await*100+c(2).await} async fn p(a:i32)->i32{a+Tick(1).await} fn f()->i32{run(twice(p))+run(twice(|x:i32|async move {x*2}))}", 1013 },
         .{ "async fn all<T>(c:impl AsyncFn(&T)->i32,t:T)->i32{c(&t).await+c(&t).await} fn f()->i32{let k=4; run(all(async|x:&i32|{let y=*x; Tick(1).await*k+y},5))}", 66 },
         .{ "fn f()->i32{let mut l=0; let p=&raw mut l; {let a=Loud(p,1); let c=async move||{a.1+Tick(1).await}; let mut x=c(); poll(&mut x); end(x); l=l*10+3;} l}", 31 },
+        // `call_once` of a closure that lends: the future owns what the closure held, and drops it once.
+        .{ "async fn once(c:impl AsyncFnOnce(i32)->i32)->i32{c(3).await} fn f()->i32{let k=4; let c=async move|x:i32|{x+k+Tick(1).await}; run(once(c))}", 14 },
+        .{ "async fn once(c:impl AsyncFnOnce(i32)->i32)->i32{c(3).await} fn f()->i32{let mut l=0; let p=&raw mut l; let a=Loud(p,1); let b=4; let c=async move|x:i32|{let r=&a; Tick(1).await; x+r.1+b}; run(c(1)); let n=run(once(c)); n*10+l}", 81 },
+        .{ "fn call<R:Future<Output=i32>>(c:impl FnOnce(i32)->R)->i32{run(c(6))} fn f()->i32{let mut n=1; let c=async move|x:i32|{n=n+x; let k=||n*10; Tick(1).await+k()}; call(c)}", 77 },
     };
     var all: programs.Rows = .{};
     for (rows) |row| all.check(programs.expectProgramIn(.rust2024, calls, row[0], row[1]));
-    // `call_once` would drop the closure that the future borrows from.
-    try std.testing.expectError(error.GapAsyncClosureByValue, programs.expectProgramIn(.rust2024, calls, "async fn once(c:impl AsyncFnOnce(i32)->i32)->i32{c(3).await} fn f()->i32{let k=4; let c=async move|x:i32|{x+k}; run(once(c))}", 7));
     try all.end();
 }

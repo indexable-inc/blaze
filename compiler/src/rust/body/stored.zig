@@ -317,13 +317,21 @@ fn taken(q: *Worker, captures: []const typed.Capture) !ty.List {
 /// What items ask about closures: only the checked body of their owner knows it.
 pub fn closures(q: *Worker, owner: Def) query.Error![]const Closure {
     const body = try sound(q, owner);
-    const out = try q.a.alloc(Closure, body.t.closures.len);
-    for (body.t.closures, out) |cl, *slot| {
+    var out: std.ArrayList(Closure) = try .initCapacity(q.a, body.t.closures.len);
+    for (body.t.closures) |cl| {
         const task = if (cl.task.len != 0) cl.task[0] else cl;
-        slot.* = .{ .def = cl.def, .value = .{ .kind = cl.kind, .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .bound = cl.signature.bound, .has_self = false }, .captures = try taken(q, cl.captures), .lends = cl.lends }, .coroutine = if (task.coroutine) |kind| .{ .kind = kind, .resume_ty = task.resume_ty, .yield_ty = task.yield_ty, .output = task.return_ty, .captures = try taken(q, task.captures), .taken = try copy(q.a, cl.taken) } else null };
+        try out.append(q.a, .{ .def = cl.def, .value = .{ .kind = cl.kind, .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .bound = cl.signature.bound, .has_self = false }, .captures = try taken(q, cl.captures), .moved = cl.moved }, .coroutine = if (task.coroutine) |kind| .{ .kind = kind, .resume_ty = task.resume_ty, .yield_ty = task.yield_ty, .output = task.return_ty, .captures = try taken(q, task.captures), .taken = try copy(q.a, cl.taken) } else null });
+        if (cl.moved == null) continue;
+        var other = out.items[out.items.len - 1];
+        const captures = try taken(q, cl.task[1].captures);
+        other.def = cl.task[1].def;
+        other.value = .{ .kind = .fn_once, .signature = other.value.signature, .captures = captures };
+        other.coroutine.?.captures = captures;
+        other.coroutine.?.taken = &.{};
+        try out.append(q.a, other);
     }
-    std.mem.sortUnstable(Closure, out, {}, Closure.before);
-    return out;
+    std.mem.sortUnstable(Closure, out.items, {}, Closure.before);
+    return out.items;
 }
 
 /// The type that a body gives the opaque type `def`, in the parameters that name `def`.

@@ -194,6 +194,9 @@ pub const Crate = struct {
         }
         c.owners[@backingInt(n)] = d;
         switch (node) {
+            .expr_closure => |x| {
+                if (x.flags.is_async) _ = try c.add(d, .closure, n, .empty);
+            },
             .item_fn => |f| {
                 if (f.flags.is_async) _ = try c.add(d, .opaque_type, n, .empty);
             },
