@@ -114,7 +114,7 @@ fn settle(c: anytype, e: E, a: *T, b: *T) !bool {
     return true;
 }
 
-fn undecided(c: anytype, t: T) bool {
+pub fn undecided(c: anytype, t: T) bool {
     const p = c.ts.get(t);
     return p == .ref and c.ts.tag(c.table.shallow(p.ref.ty)) == .infer;
 }
