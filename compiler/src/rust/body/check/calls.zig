@@ -716,7 +716,8 @@ fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, exp
         try solve(c, false);
         break;
     };
-    const all = try solver.concat(c.ts, elems, &.{.of(.ty, out)});
+    // The object's signature names lifetimes, as a function pointer's does. Flow judges those.
+    const all = try fold.erase(c.ts, try c.table.resolve(try solver.concat(c.ts, elems, &.{.of(.ty, out)})));
     const sig = try c.ts.make(.{ .sig = .{ .tys = all, .flags = .{}, .abi = .empty } });
     return try arguments(c, e, x.args, sig, false, 0, expected);
 }
