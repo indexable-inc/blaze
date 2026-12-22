@@ -169,6 +169,18 @@ pub fn Solver(comptime Q: type) type {
                 .const_has_type => |p| return switch (ts.get(p.value)) {
                     inline .ct_int, .ct_tree => |v| if (try eq(s.table, v.ty, p.ty)) yes else no(g),
                     .ct_infer => ambiguous,
+                    .ct_param => blk: {
+                        for (ts.items(s.env)) |entry| {
+                            const fact = ts.get(entry.term());
+                            if (fact == .const_has_type and fact.const_has_type.value == p.value)
+                                break :blk if (try eq(s.table, fact.const_has_type.ty, p.ty)) yes else no(g);
+                        }
+                        return error.ConstTypeUnavailable;
+                    },
+                    .ct_unevaluated => |v| blk: {
+                        const declared = try fold.subst(ts, try s.q.typeOf(v.def), v.args);
+                        break :blk if (try eq(s.table, declared, p.ty)) yes else no(g);
+                    },
                     else => error.ConstTypeUnavailable,
                 },
                 else => return error.UnsupportedPredicate,

@@ -383,6 +383,19 @@ test "rust.types adapter chain throughput and recursion limits" {
     try std.testing.expect((try s.prove(assumed)).status == .yes);
     s.env = .no_args;
     try std.testing.expect((try s.prove(assumed)).status == .no);
+    const param = try ts.make(.{ .ct_param = .{ .index = 0, .name = .empty } });
+    const declared = try ts.make(.{ .const_has_type = .{ .value = param, .ty = .usize } });
+    s.env = try ts.list(&.{.of(.ty, declared)});
+    try std.testing.expect((try s.prove(declared)).status == .yes);
+    const wrong = try ts.make(.{ .const_has_type = .{ .value = param, .ty = .bool } });
+    try std.testing.expect((try s.prove(wrong)).status == .no);
+    s.env = .no_args;
+    try std.testing.expectError(error.ConstTypeUnavailable, s.prove(declared));
+    const constant = id('7');
+    w.rows[constant.index].value = .usize;
+    const delayed = try ts.make(.{ .ct_unevaluated = .{ .def = constant, .args = .no_args } });
+    const check = try ts.make(.{ .const_has_type = .{ .value = delayed, .ty = .usize } });
+    try std.testing.expect((try s.prove(check)).status == .yes);
     const failed = try s.prove(try w.goal("Jmb"));
     try std.testing.expectEqual(try w.goal("Ib"), failed.failed.?);
 }
