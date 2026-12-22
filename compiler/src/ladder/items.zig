@@ -57,6 +57,7 @@ pub fn score(s: *rust.session.Session, db: *rust.session.Database, keep: A, scra
         r.item_faults = r.counts.count();
     };
     if (stage == .bodies or stage == .flow or stage == .score) try @import("bodies.zig").score(s, db, keep, scratch, targets, stage != .bodies);
+    if (stage == .code or stage == .score) try @import("code.zig").score(db, keep, scratch, targets, stage == .code);
 }
 
 pub fn run(comptime _: type, a: A, io: Io, roots: []const Str, opts: Options, w: *Io.Writer) !u8 {
@@ -269,6 +270,7 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
         if (r.failed) |err| try r.count(a, if (err == error.OutOfMemory and exceeded) "CorpusMemoryLimit" else @errorName(err));
         sum.bodies.add(r.bodies);
         sum.flow.add(r.flow);
+        sum.code.add(r.code);
         if (queries) {
             r.total = r.definitions;
             r.resolved = r.answered;
@@ -295,7 +297,7 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
         }
     }
     std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
-    if (stage == .bodies) try sum.bodies.print(w, elapsed, workers) else if (stage == .flow) try sum.flow.print(w, elapsed, workers) else {
+    if (stage == .code) try sum.code.print(passed, results.len, w) else if (stage == .bodies) try sum.bodies.print(w, elapsed, workers) else if (stage == .flow) try sum.flow.print(w, elapsed, workers) else {
         if (queries) try w.print("items: {d}/{d} crates complete, {d}/{d} known definitions answered, {d} crates measured\n", .{ passed, results.len, sum.resolved, sum.total, measured }) else try w.print("names: {d}/{d} crates fully expanded and resolved, {d}/{d} paths resolved in {d} measured crates (Apple silicon, {s})\n", .{ passed, results.len, sum.resolved, sum.total, measured, if (planned) "planned features" else "explicit packages" });
         try w.print("wall {d:.2} ms on {d} workers, {d} bytes", .{ @as(f64, @floatFromInt(elapsed)) / 1e6, workers, sum.bytes });
         if (sum.ns != 0) {

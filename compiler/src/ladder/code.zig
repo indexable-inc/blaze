@@ -2,6 +2,7 @@
 const std = @import("std");
 const host = @import("builtin");
 const mono = @import("../rust/mono/mod.zig");
+const names = @import("names.zig");
 const arm = @import("../codegen/aarch64.zig");
 const jit = @import("../codegen/jit.zig");
 const work = @import("../fast/work_pool.zig");
@@ -72,11 +73,15 @@ const Stats = struct {
 
 pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) !u8 {
     if (!supported) return error.GapNativeTarget;
+    if (opts.rung == .code) {
+        if (opts.oracle or opts.all_files) return error.CodeRequiresPackageRoots;
+        return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, .code, opts.failures, w);
+    }
     const lease = if (opts.jobs == 1) null else try work.acquirePool(io, opts.jobs);
     defer if (lease) |l| l.release();
     const pool = if (lease) |l| l.pool else null;
     var stats: Stats = .{};
-    if (opts.rung == .run) {
+    {
         if (roots.len != 1) return error.GapConfinedRunner;
         for (fixtures) |sample| {
             const path = try std.fs.path.join(a, &.{ roots[0], sample.file });
@@ -97,10 +102,53 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
         try stats.print(w);
         return 0;
     }
-    // The library and the corpus are scored through the one loader in names.zig; this rung is not in it yet.
-    return error.GapCodeScore;
 }
 
 pub fn isWorker(args: []const S) bool {
     return args.len == 2 and std.mem.eql(u8, args[0], flag);
+}
+
+pub const Counts = struct {
+    complete: bool = false,
+    ns: u64 = 0,
+    stats: Stats = .{},
+    faults: std.StringArrayHashMapUnmanaged(usize) = .empty,
+    pub fn add(c: *Counts, o: Counts) void {
+        c.stats.bytes += o.stats.bytes;
+        c.stats.chain = @max(c.stats.chain, o.stats.chain);
+        c.stats.count += o.stats.count;
+        c.stats.ns += o.stats.ns;
+    }
+    pub fn print(c: Counts, passed: usize, total: usize, w: *Io.Writer) !void {
+        try w.print("code: {d}/{d} crates, ", .{ passed, total });
+        try c.stats.print(w);
+    }
+};
+
+pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, targets: []const ?*names.Result, standalone: bool) !void {
+    for (targets, 0..) |target, i| {
+        const r = target orelse continue;
+        const root = db.crates[i];
+        var arena = std.heap.ArenaAllocator.init(scratch);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const start = now();
+        defer r.code.ns = now() - start;
+        var out: mono.Product = .{ .bytes = root.bytes };
+        mono.fromDatabase(a, db, root, false, null, &out) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            const reason = out.fault orelse @errorName(err);
+            const key = try keep.dupe(u8, reason);
+            try r.code.faults.put(keep, key, 1);
+            if (standalone) try r.count(keep, key);
+            continue;
+        };
+        if (r.name_faults != 0 or r.resolved != r.total) {
+            try r.code.faults.put(keep, "incomplete inputs", 1);
+            if (standalone) try r.count(keep, "incomplete inputs");
+            continue;
+        }
+        r.code.complete = true;
+        r.code.stats.add(out, start);
+    }
 }

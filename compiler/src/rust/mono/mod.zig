@@ -134,7 +134,7 @@ const Queue = struct {
     }
 
     fn graph(self: *Queue, d: Def, args: T) anyerror!Body {
-        const home = self.root.home(d);
+        const home = self.q.db.crates[d.crate];
         const q = self.q;
         const prev = q.current;
         defer q.current = prev;
@@ -308,12 +308,16 @@ pub fn compile(a: A, crates: []const *const rust.names.Crate, root: *const rust.
     }
     var session = try Session.init(a, crates);
     var db = try session.queries(1);
-    var q = db.worker(a, 0);
+    return fromDatabase(a, &db, root, entry, workers, out);
+}
+
+pub fn fromDatabase(a: A, db: *DB, root: *const rust.names.Crate, entry: bool, workers: ?*work.WorkPool, out: *Product) !void {
+    var q = db.worker(db.types.allocator(), 0);
     q.current = root.options.id;
-    try q.buildIndex();
+    if (!db.indexed) try q.buildIndex();
     const local = try a.create(rust.ty.Types.Local);
     try local.init(a);
-    var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .root = root, .q = &q, .out = out, .c = try root.intern("C"), .ts = .{ .global = session.global.?, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
+    var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .root = root, .q = &q, .out = out, .c = try root.intern("C"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
     if (entry) {
         // The entry point can be private. Export lookup hides it.
         const path = [_]rust.ids.Symbol{try root.intern("main")};
@@ -341,6 +345,7 @@ pub fn compile(a: A, crates: []const *const rust.names.Crate, root: *const rust.
         for (root.rows.items(.kind), 0..) |kind, i| {
             if (kind != .fn_ and kind != .assoc_fn) continue;
             const d = try Def.init(root.options.id, @intCast(i));
+            out.at = d;
             if (q.node(d).item_fn.body == .none or (try q.generics(d)).count() != 0) continue;
             try queue.seed(d);
         }
@@ -365,6 +370,7 @@ pub fn single(a: A, src: S, workers: ?*work.WorkPool, out: *Product) !void {
 
 test "rust.mono reachable function items share dense ids and ignore dead bodies" {
     _ = runner;
+    _ = @import("score_test.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var out: Product = .{};

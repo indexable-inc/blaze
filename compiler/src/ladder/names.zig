@@ -106,6 +106,7 @@ pub const Result = struct {
     item_faults: usize = 0,
     source: ?*const names.Crate = null,
     bodies: @import("bodies.zig").Counts = .{},
+    code: @import("code.zig").Counts = .{},
     flow: @import("flow.zig").Counts = .{},
     definitions: usize = 0,
     answered: usize = 0,
@@ -258,7 +259,7 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
 
 const scoring = @import("score.zig");
 const session_mod = @import("../rust/session.zig");
-pub const Stage = enum { names, items, bodies, flow, score };
+pub const Stage = enum { names, items, bodies, flow, code, score };
 const S = []const u8;
 
 pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
@@ -281,6 +282,7 @@ fn record(out: *scoring.Report, group: scoring.Group, pkg: Package, r: *Result) 
     try out.record(group, root, .items, r.answered, r.definitions, r.query_ns, reasons[r.name_faults..@max(r.name_faults, r.item_faults)]);
     try out.record(group, root, .bodies, r.bodies.done(), r.bodies.total(), r.bodies.ns, r.bodies.faults.keys());
     try out.record(group, root, .flow, r.flow.done(), r.flow.total(), r.flow.ns, r.flow.faults.keys());
+    try out.record(group, root, .code, @intFromBool(r.code.complete), 1, r.code.ns, r.code.faults.keys());
 }
 
 fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer, report: ?*scoring.Report, limit: usize) !u8 {
