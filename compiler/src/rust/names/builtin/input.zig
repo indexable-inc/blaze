@@ -63,7 +63,17 @@ const Builder = struct {
                     try b.one(.comma, .empty, f.literal);
                 },
             },
-            .assembly => |s| for (s.ranges) |r| try b.operand(r),
+            .assembly => |s| for (s.ranges) |r| {
+                if (!r.constant) {
+                    try b.operand(r);
+                    continue;
+                }
+                try b.one(.kw_const, try b.c.intern("const"), r.start);
+                try b.one(.l_brace, .empty, r.start);
+                try b.copy(r.start, r.end);
+                try b.one(.r_brace, .empty, r.start);
+                try b.one(.comma, .empty, r.start);
+            },
         }
         try b.one(.r_paren, .empty, at);
         try b.one(.r_paren, .empty, at);

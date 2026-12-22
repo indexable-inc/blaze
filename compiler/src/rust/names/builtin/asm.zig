@@ -11,7 +11,7 @@ const Asm = hir.Asm;
 const Part = std.meta.Child(@FieldType(Asm, "template"));
 const Options = @FieldType(Asm, "options");
 pub const Kind = enum { inline_, global, naked };
-pub const Range = struct { start: u32, end: u32 };
+pub const Range = struct { start: u32, end: u32, constant: bool = false };
 
 const Mode = enum { in, out, lateout, inout, inlateout, @"const", sym, label };
 const Operand = struct {
@@ -105,7 +105,7 @@ const Parser = struct {
         if (parsed.end <= p.i or parsed.end > p.end or parsed.tree.errors.items.len != 0)
             return error.InvalidAsmExpression;
         if (mode == .sym and parsed.tree.tag(parsed.node) != .expr_path) return error.ExpectedAsmPath;
-        const r: Range = .{ .start = p.i, .end = parsed.end };
+        const r: Range = .{ .start = p.i, .end = parsed.end, .constant = mode == .@"const" };
         try p.ranges.append(p.a, r);
         p.i = parsed.end;
         return r;
