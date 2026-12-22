@@ -87,7 +87,7 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
             const size = (try values.layoutOf(c.ts, c.records, arr.elem)).size;
             const v = try values.read(c, rep.value);
             if (n == 0 or size == 0) return;
-            if (v == .word and size <= 8 and c.ts.tag(arr.elem) != .adt)
+            if (v == .word and size <= 8 and !places.records_api.nominal(c.ts, arr.elem))
                 return transferBytes(c, base, @intCast(size), try b.constU64(n * size), .{ .fill = try @import("floats.zig").bits(b, v.word, .u64) }, false);
             // The first element, copied forward over the rest.
             try values.store(c, arr.elem, base, 0, v);
@@ -257,9 +257,12 @@ fn element(ts: ty.Types, table: ?*const places.records_api.Table, t: ty.Ty) !ty.
     if (@import("slices.zig").fat(ts, table, t)) return error.GapUnsizedElement;
     return elem;
 }
+fn counts(t: ty.Ty) bool {
+    return t == ty.Ty.prim(.isize) or t == ty.Ty.prim(.usize);
+}
 pub fn offsetPointer(c: *C, t: ty.Ty, lhs: g.Operand, rhs: g.Operand) !V {
     const elem = try element(c.ts, c.records, t);
-    if (try c.operandType(lhs) != t or try c.operandType(rhs) != ty.Ty.prim(.isize)) return error.PointerTypeMismatch;
+    if (try c.operandType(lhs) != t or !counts(try c.operandType(rhs))) return error.PointerTypeMismatch;
     const size = try c.b.constU64((try values.layoutOf(c.ts, c.records, elem)).size);
     return c.b.add(try c.operand(lhs), try c.b.mul(size, try c.operand(rhs)));
 }
@@ -270,9 +273,10 @@ pub fn evalOffset(frame: *eval.Frame, dst: eval.Slot, lhs: g.Operand, rhs: g.Ope
     const base = try frame.mem.readPointer(src.address, 8);
     try frame.consume(lhs, src);
     const index = try frame.operand(rhs);
-    if (index.t != ty.Ty.prim(.isize)) return error.PointerTypeMismatch;
-    const i: i64 = @bitCast(@as(u64, @truncate(index.bits)));
-    const delta = std.math.cast(i64, @as(i128, i) * (try frame.shape(elem)).size) orelse return error.PointerOffsetOverflow;
+    if (!counts(index.t)) return error.PointerTypeMismatch;
+    const word: u64 = @truncate(index.bits);
+    const n: i128 = if (index.t == ty.Ty.prim(.isize)) @as(i64, @bitCast(word)) else word;
+    const delta = std.math.cast(i64, n * (try frame.shape(elem)).size) orelse return error.PointerOffsetOverflow;
     try frame.mem.writePointer(dst.address, 8, try frame.mem.offset(base, delta));
 }
 

@@ -136,7 +136,7 @@ pub const Slot = struct {
                     continue;
                 }
                 s.part = true;
-                if (c.ts.tag(s.t) == .adt) {
+                if (records_api.nominal(c.ts, s.t)) {
                     const record = try records_api.lookup(c.records, s.t);
                     if (record.enumeration) |e| {
                         s.id += try e.field(s.variant, field);
@@ -303,7 +303,7 @@ pub const Slot = struct {
 };
 
 fn fieldOffset(c: *C, t: ty.Ty, variant: ?u32, field: @FieldType(g.Projection, "field")) !u32 {
-    if (c.ts.tag(t) != .adt and c.ts.tag(t) != .tuple) return error.GapProjection;
+    if (!records_api.nominal(c.ts, t) and c.ts.tag(t) != .tuple) return error.GapProjection;
     const record = try records_api.lookup(c.records, t);
     const off = if (record.enumeration) |e| blk: {
         break :blk try e.fieldOffset(variant, field);
@@ -352,14 +352,14 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
     const id = @backingInt(p.local) * lower.stride;
     if (homes[id].base != ssa.NONE) return;
     const t = c.body.locals[@backingInt(p.local)].ty;
-    if (c.ts.tag(t) == .fn_def or t == ty.Ty.unit) {
+    if (c.ts.tag(t) == .fn_def or values.empty(t)) {
         // Even a zero-sized borrow requires a non-null address.
         homes[id].base = try c.b.stackAlloc(1, 1);
     } else if (lower.wide(t) or slices.fat(c.ts, c.records, t)) {
         const base = try c.b.stackAlloc(16, if (lower.wide(t)) 16 else 8);
         homes[id] = .{ .base = base, .size = 8 };
         homes[id + 1] = .{ .base = base, .size = 8, .offset = 8 };
-    } else if (c.ts.tag(t) == .adt) {
+    } else if (records_api.nominal(c.ts, t)) {
         const info = try records_api.lookup(c.records, t);
         if (info.emptyRecord()) {
             homes[id].base = try c.b.stackAlloc(1, info.info.alignment);

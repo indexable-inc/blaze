@@ -1,4 +1,4 @@
-#![feature(no_core,lang_items,unboxed_closures)]
+#![feature(no_core,lang_items,unboxed_closures,rustc_attrs)]
 #![no_core]
 #![no_main]
 #[lang="pointee_sized"] pub trait PointeeSized {}
@@ -13,16 +13,16 @@ impl<T:PointeeSized> LegacyReceiver for &T {}
 impl<T:PointeeSized> LegacyReceiver for &mut T {}
 #[lang="tuple_trait"] pub trait Tuple {}
 // Reduced from core/src/ops/function.rs.
-#[lang="fn_once"]
+#[lang="fn_once"] #[rustc_paren_sugar]
 pub trait FnOnce<Args:Tuple> {
     #[lang="fn_once_output"] type Output;
     extern "rust-call" fn call_once(self, args:Args) -> Self::Output;
 }
-#[lang="fn_mut"]
+#[lang="fn_mut"] #[rustc_paren_sugar]
 pub trait FnMut<Args:Tuple>:FnOnce<Args> {
     extern "rust-call" fn call_mut(&mut self, args:Args) -> Self::Output;
 }
-#[lang="fn"]
+#[lang="fn"] #[rustc_paren_sugar]
 pub trait Fn<Args:Tuple>:FnMut<Args> {
     extern "rust-call" fn call(&self, args:Args) -> Self::Output;
 }
