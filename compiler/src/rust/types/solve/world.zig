@@ -266,7 +266,7 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
     try w.add("+Mi");
     try w.add("+K0 ?D0");
     var cache: root.Cache = .{};
-    var table = infer.Table.init(a, ts);
+    var table = infer.Table.init(a, ts, null);
     defer table.deinit();
     var count: usize = 0;
     const Group = struct { env: []const u8 = "", yes: []const u8 = "", no: []const u8 = "" };
@@ -388,7 +388,7 @@ test "rust.types an answer found inside a cycle is the one that its goal has alo
         };
         for (case.rules) |rule| try w.add(rule);
         var cache: root.Cache = .{};
-        var table = infer.Table.init(a, ts);
+        var table = infer.Table.init(a, ts, null);
         defer table.deinit();
         const env = if (case.env.len == 0) T.no_args else try ts.list(&.{.of(.ty, try w.goal(case.env))});
         for (order) |i| {
@@ -421,7 +421,7 @@ test "rust.types adapter chain throughput and recursion limits" {
     const concrete = w.end;
     try w.add("Mi");
     var cache: root.Cache = .{};
-    var table = infer.Table.init(a, ts);
+    var table = infer.Table.init(a, ts, null);
     defer table.deinit();
     var s = root.Solver(*World).init(&w, &table, &cache, .no_args);
     const adapters = "mmmmmmmmmmmmmmmmmmmm";

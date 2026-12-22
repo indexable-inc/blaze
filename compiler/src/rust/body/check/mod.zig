@@ -42,9 +42,8 @@ pub fn checkCached(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: id
 fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Edition, cache: *types.solve.Cache) !Context(@TypeOf(q)) {
     const n = b.exprs.len;
     const m = b.pats.len;
-    var table: types.infer.Table = .init(a, ts);
+    var table: types.infer.Table = .init(a, ts, b.owner.owner());
     table.erased = true;
-    table.home = b.owner.owner();
     return .{
         .a = a,
         .ts = ts,

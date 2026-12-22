@@ -36,7 +36,7 @@ pub fn Debts(comptime Q: type) type {
             }
             // One that is met again rests on itself; the first meeting answers for it.
             if ((try s.seen.getOrPut(s.a, debt)).found_existing) return true;
-            var table = types.infer.Table.init(s.a, s.ts);
+            var table = types.infer.Table.init(s.a, s.ts, s.owner.owner());
             const value = try s.normalize(&table, debt) orelse return false;
             // What the values rest on is ignored by the solver, so it is owed too.
             if (s.generic) for (table.owed.items) |x| {
@@ -51,7 +51,7 @@ pub fn Debts(comptime Q: type) type {
                 s.valued = .empty;
                 var it = s.paid.keyIterator();
                 while (it.next()) |x| {
-                    var fresh = types.infer.Table.init(s.a, s.ts);
+                    var fresh = types.infer.Table.init(s.a, s.ts, s.owner.owner());
                     if (try s.normalize(&fresh, x.*)) |v| try s.valued.?.put(s.a, v, {});
                 }
             }

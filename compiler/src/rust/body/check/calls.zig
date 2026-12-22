@@ -1261,7 +1261,7 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
     b.fields = &.{};
     b.expr_origins = &.{.{ .place = .{ .node = .none, .buffer = @fromBackingInt(0) }, .token = @fromBackingInt(0) }};
     var cache: solver.Cache = .{};
-    var c: Context = .{ .cache = &cache, .a = a, .ts = ts, .q = &q, .b = &b, .table = .init(a, ts), .input = receiver };
+    var c: Context = .{ .cache = &cache, .a = a, .ts = ts, .q = &q, .b = &b, .table = .init(a, ts, null), .input = receiver };
     defer c.table.deinit();
     defer c.pending.deinit(a);
     defer c.waits.deinit(a);

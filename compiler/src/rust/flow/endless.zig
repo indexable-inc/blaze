@@ -21,7 +21,7 @@ pub fn find(a: A, ts: ty.Types, q: anytype, cache: *solve.Cache, owner: Def, t: 
     if (t.closures.len == 0) return null;
     var circles: Circles(@TypeOf(q)) = .{ .a = a, .q = q };
     if (!try circles.from(owner)) return null;
-    var table = infer.Table.init(a, ts);
+    var table = infer.Table.init(a, ts, owner.owner());
     table.erased = true;
     var facts: @import("build/facts.zig").Facts = .{};
     const env = if (t.args == ty.List.no_args) try @import("build/facts.zig").copyBounds(&facts, a, ts, q, owner) else ty.List.no_args;

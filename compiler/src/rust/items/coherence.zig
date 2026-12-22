@@ -194,7 +194,7 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     try local.init(a);
     defer local.deinit();
     const ts: ty.Types = .{ .global = q.types.global, .local = &local };
-    var table: types.infer.Table = .init(a, ts);
+    var table: types.infer.Table = .init(a, ts, null);
     defer table.deinit();
     var cache: types.solve.Cache = .{};
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, .no_args);

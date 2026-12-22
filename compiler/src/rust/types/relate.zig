@@ -171,7 +171,7 @@ test "rust.types relations rollback, regions and alias obligations" {
     try local.init(a);
     defer local.deinit();
     const ts: ty.Types = .{ .global = global, .local = local };
-    var table = Table.init(a, ts);
+    var table = Table.init(a, ts, null);
     defer table.deinit();
 
     const v = try table.fresh(.ty, .general);

@@ -3,6 +3,7 @@ const std = @import("std");
 const IdMap = @import("../map.zig").Map;
 const ty = @import("ty.zig");
 const fold = @import("fold.zig");
+const ids = @import("../ids.zig");
 const Term = ty.Term;
 pub const Error = ty.Error || error{ TypeMismatch, OccursCheck, UniverseLeak, InferenceOverflow, MissingLocalInterner };
 pub fn mismatch(err: anyerror) bool {
@@ -84,8 +85,9 @@ pub const Table = struct {
     /// `'static` then compares as erased, and whoever relies on it owes it.
     erased: bool = false,
     /// The crate whose source is checked. An impl that it cannot see settles nothing there. Null when
-    /// instances from every crate meet, as in codegen.
-    home: ?@import("../ids.zig").Crate = null,
+    /// instances from every crate meet, as in codegen, or a crate that is not known yet can add an impl, as for
+    /// coherence.
+    home: ?ids.Crate,
     universe: u32 = 0,
     rows: std.MultiArrayList(Row) = .empty,
     log: std.ArrayList(Undo) = .empty,
@@ -94,13 +96,13 @@ pub const Table = struct {
     /// its own position, so nested bodies that share the table miss nothing.
     journal: std.ArrayList(u32) = .empty,
 
-    pub fn init(a: std.mem.Allocator, ts: ty.Types) Table {
-        return .{ .a = a, .ts = ts };
+    pub fn init(a: std.mem.Allocator, ts: ty.Types, home: ?ids.Crate) Table {
+        return .{ .a = a, .ts = ts, .home = home };
     }
 
     /// For code generation, where no term keeps its regions.
     pub fn codegen(a: std.mem.Allocator, ts: ty.Types) Table {
-        return .{ .a = a, .ts = ts, .erased = true };
+        return .{ .a = a, .ts = ts, .erased = true, .home = null };
     }
 
     pub fn deinit(self: *Table) void {
@@ -502,7 +504,7 @@ test "rust.types inference nested probes, numeric constraints and universes" {
     try local.init(t.allocator);
     defer local.deinit();
     const ts: ty.Types = .{ .global = global, .local = local };
-    var tab = Table.init(t.allocator, ts);
+    var tab = Table.init(t.allocator, ts, null);
     defer tab.deinit();
 
     const x = try tab.fresh(.ty, .general);
