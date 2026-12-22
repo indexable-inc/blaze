@@ -38,7 +38,8 @@ score() { # NAME ARGS...
     else echo "FAIL $name"; rg '^(LOST|UNLOADED)' -A3 "$out/$name.worse" | cut -c1-200 | sed -n '1,30p' || true; bad=1; fi
     tail -1 "$out/$name.worse"
 }
-score sample --score --crates="$here/tools/sample100.txt"
-score top --score --ranks=1-60
+# A crate that waits for the output of a build script is named and judged as far as it goes.
+score sample --score --crates="$here/tools/sample100.txt" --without-outputs
+score top --score --ranks=1-60 --without-outputs
 echo "details: $out"
 exit $bad
