@@ -40,7 +40,7 @@ pub fn expectProgram(prefix: []const u8, source: []const u8, expected: i32) !voi
 pub fn expectSourceIn(edition: @import("../ids.zig").Edition, source: []const u8, expected: i32) !void {
     return expectProgramIn(edition, items, source, expected);
 }
-fn expectProgramIn(edition: @import("../ids.zig").Edition, prefix: []const u8, source: []const u8, expected: i32) !void {
+pub fn expectProgramIn(edition: @import("../ids.zig").Edition, prefix: []const u8, source: []const u8, expected: i32) !void {
     const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
