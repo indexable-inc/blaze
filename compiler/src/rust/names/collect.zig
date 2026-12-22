@@ -268,6 +268,8 @@ const Walk = struct {
                 return;
             },
             .call => |call| {
+                // Whoever walks the syntax passes the item by. Its replacement is in another buffer.
+                try c.inactive.put(c.a, p, {});
                 try w.calls.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .call = call orelse return });
                 c.current.end += 1;
                 return;
