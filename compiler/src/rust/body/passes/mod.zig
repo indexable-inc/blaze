@@ -296,8 +296,8 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
     if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "lang")) for (b.pats, 0..) |n, i| {
         if ((n != .value and n != .path) or !patterns.textual(ts, t.pat_ty[i])) continue;
         if (try constCall(c, .{ .item = try @import("../check/operator.zig").textual(ts, q) })) break;
-        // The pattern may stand in a closure, which no constant calls.
-        if (std.mem.indexOfScalar(bool, late, true) != null) return error.GapClosureTextPattern;
+        // The pattern may stand in a part that no constant reaches.
+        if (std.mem.indexOfScalar(bool, parts, false) != null) return error.GapClosureTextPattern;
         return .{ .code = .not_const, .origin = b.pat_origins[i] };
     };
     return null;

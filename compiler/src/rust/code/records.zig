@@ -378,6 +378,29 @@ pub fn lookup(table: ?*const Table, t: ty.Ty) !Record {
     return rec;
 }
 
+/// Behind a pointer that becomes wide, structs differ in their last field alone. This is
+/// that field, down to the array or value on one side and the slice or object on the other.
+pub const Unsized = struct { from: ty.Ty, to: ty.Ty };
+pub fn unsized(ts: ty.Types, table: ?*const Table, from: ty.Ty, to: ty.Ty) !Unsized {
+    var at: Unsized = .{ .from = from, .to = to };
+    while (at.from != at.to and ts.tag(at.from) == .adt and ts.tag(at.to) == .adt) {
+        if (ts.get(at.from).adt.def != ts.get(at.to).adt.def) return error.InvalidUnsize;
+        at = .{ .from = try last(table, at.from), .to = try last(table, at.to) };
+    }
+    return at;
+}
+/// The slice, `str` or object that decides what a pointer to `t` carries.
+pub fn tail(ts: ty.Types, table: ?*const Table, t: ty.Ty) !ty.Ty {
+    var at = t;
+    while (ts.tag(at) == .adt or ts.tag(at) == .tuple) at = try last(table, at);
+    return at;
+}
+fn last(table: ?*const Table, t: ty.Ty) !ty.Ty {
+    const rec = try lookup(table, t);
+    if (rec.enumeration != null or rec.overlay or rec.fields.len == 0) return error.InvalidUnsize;
+    return rec.fields[rec.fields.len - 1];
+}
+
 /// Every C convention here passes these records by the same rules. Float
 /// members and narrower tails change them per target.
 pub fn wordsOnly(ts: ty.Types, rec: Record) bool {
