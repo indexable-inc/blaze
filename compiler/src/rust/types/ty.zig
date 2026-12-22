@@ -383,6 +383,21 @@ pub const Types = struct {
         return self.global.allocator();
     }
 
+    /// What `keep` was given for the same walk. `op` is from 1 to 15.
+    pub inline fn kept(self: Types, op: u4, t: Term, args: Term) ?Term {
+        const local = self.local orelse return null;
+        return @fromBackingInt(local.beside.get(walk(op, t, args)) orelse return null);
+    }
+    /// For a walk whose result follows from the words of `t` and `args` alone.
+    pub fn keep(self: Types, op: u4, t: Term, args: Term, result: Term) A.Error!void {
+        const local = self.local orelse return;
+        try local.beside.put(local.arena.allocator(), walk(op, t, args), @backingInt(result));
+    }
+    inline fn walk(op: u4, t: Term, args: Term) u64 {
+        const Walk = packed struct(u64) { t: u30, args: u30, op: u4 };
+        return @bitCast(Walk{ .t = @intCast(@backingInt(t)), .args = @intCast(@backingInt(args)), .op = op });
+    }
+
     pub inline fn words(self: Types, t: Term) []const u32 {
         const id = @backingInt(t);
         return if (t.isLocal()) self.local.?.get(id & place_bits) else self.global.get(id);

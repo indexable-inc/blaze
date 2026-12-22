@@ -185,7 +185,20 @@ const Walk = struct {
 
     fn run(self: *Walk, t: Term) Error!Term {
         defer self.spill.deinit(self.ts.allocator());
-        return self.visit(t);
+        // A body asks for the same few types again and again.
+        const op: u4, const args: Term = switch (self.op) {
+            .subst => |args| .{ 1, args },
+            .erase => |which| .{ 2 + @as(u4, @backingInt(which)), .no_args },
+            .plain => |p| .{ if (p.which == .free) 8 else 9, p.args },
+            .open, .shift, .replace, .hold, .release => return self.visit(t),
+        };
+        if (self.skips(t) or !self.relevant(self.ts.flags(t))) return t;
+        // One look at the arguments is as cheap.
+        if (Types.parts(self.ts.tag(t)) == 0 and self.ts.tag(t) != .list) return self.visit(t);
+        if (self.ts.kept(op, t, args)) |known| return known;
+        const result = try self.visit(t);
+        try self.ts.keep(op, t, args, result);
+        return result;
     }
 
     pub fn visit(self: *Walk, t: Term) Error!Term {

@@ -12,6 +12,39 @@ const Arena = @import("../fast/arena.zig");
 const A = std.mem.Allocator;
 const Atomic = std.atomic.Value;
 
+/// Results of walks over terms, by what went in. Another walk takes the place of an older one.
+pub const Beside = struct {
+    const bits = 12;
+    const places = 1 << bits;
+    const Table = struct { keys: [places]u64, results: [places]u32 };
+    /// Most interners live for one question. The table is for those that see many.
+    const worth = 1 << 8;
+    walks: u32 = 0,
+    table: ?*Table = null,
+
+    inline fn place(key: u64) usize {
+        return @intCast((key *% 0x9e37_79b9_7f4a_7c15) >> (@bitSizeOf(u64) - bits));
+    }
+    /// `key` is not 0.
+    pub inline fn get(b: *const Beside, key: u64) ?u32 {
+        const t = b.table orelse return null;
+        const i = place(key);
+        return if (t.keys[i] == key) t.results[i] else null;
+    }
+    pub fn put(b: *Beside, arena: A, key: u64, result: u32) A.Error!void {
+        const t = b.table orelse {
+            b.walks += 1;
+            if (b.walks < worth) return;
+            b.table = try arena.create(Table);
+            @memset(&b.table.?.keys, 0);
+            return;
+        };
+        const i = place(key);
+        t.keys[i] = key;
+        t.results[i] = result;
+    }
+};
+
 /// `single` belongs to one thread at a time and has no locks.
 pub const Sharing = enum { shared, single };
 
@@ -56,6 +89,8 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         const Padded = struct { shard: Shard align(std.atomic.cache_line) = .{} };
 
         arena: Arena,
+        /// What the owner of a `single` one remembers about ids. It goes when they do.
+        beside: if (sharing == .single) Beside else void = if (sharing == .single) .{} else {},
         next_chunk: Atomic(u32) = .init(1),
         shards: [1 << shard_bits]Padded = @splat(.{}),
         chunks: [max_chunks]Atomic(?[*]u32) = @splat(.init(null)),
