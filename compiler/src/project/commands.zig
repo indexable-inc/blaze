@@ -49,7 +49,7 @@ fn load(a: A, io: Io, given: S, target: Target, workers: *pool.WorkPool, w: *Io.
 }
 
 /// What `check` checks for. A system without native programs has the answers of Apple silicon, like the ladder.
-const checked: Target = Target.host orelse .aarch64_macos;
+pub const checked: Target = Target.host orelse .aarch64_macos;
 
 /// 0 when every body was checked, 1 for an error, 2 when something was skipped.
 pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
