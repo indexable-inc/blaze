@@ -89,6 +89,9 @@ const Row = struct { pred: T, def: Def, erased: T };
 /// `awaited`: of an async closure, what the future that it returns gives.
 const Sig = struct { inputs: []const Arg, output: T, awaited: ?T = null };
 const Part = struct { t: T, variant: u32, index: u32 };
+const Demand = struct { def: Def, args: T, thorough: u32 };
+/// `thorough` asks more of the same goal.
+const Goal = struct { pred: T, thorough: u32 };
 const Position = struct { node: Node, way: Way };
 /// A region of the value behind an opaque type. It has to be one of the lifetimes that
 /// the type captures, or `'static`: the caller sees no others.
@@ -160,7 +163,9 @@ pub fn Constraints(comptime Q: type) type {
         sources: IdMap(T, []const Row) = .empty,
         meanings: IdMap(T, T) = .empty,
         lasting: IdMap(T, []const T) = .empty,
-        goals: IdMap(T, void) = .empty,
+        goals: IdMap(Goal, void) = .empty,
+        /// What `demand` has proved. A call names its function twice: as an operand, and for its signature.
+        demanded: IdMap(Demand, void) = .empty,
         sealed: bool = false,
         autos: [2]IdMap(T, bool) = @splat(.empty),
         /// Structs whose fields `implied` has read.
@@ -442,11 +447,12 @@ pub fn Constraints(comptime Q: type) type {
             depth: u32 = 0,
             pub fn visit(w: *Land, t: T) anyerror!T {
                 const s = w.s;
-                if (s.landed.contains(t)) return t;
                 // A constant with a name is its value: `[u8; LEN]` and `[u8; 4]` are one type.
                 const named = s.ts.flags(t).has_unevaluated;
-                if (named and s.ts.tag(t) == .ct_unevaluated) return try @import("../../types/solve/constant.zig").value(s.q, t, s.ts) orelse t;
+                // Most terms are quiet, so they are asked first and look in one table.
                 if (!named and try s.quiet(t)) return t;
+                if (s.landed.contains(t)) return t;
+                if (named and s.ts.tag(t) == .ct_unevaluated) return try @import("../../types/solve/constant.zig").value(s.q, t, s.ts) orelse t;
                 if (w.depth == 128) return error.GapRegionDepth;
                 w.depth += 1;
                 defer w.depth -= 1;
@@ -764,8 +770,8 @@ pub fn Constraints(comptime Q: type) type {
                     for (left, right, 0..) |a, b, i| if (a.sort != .const_) try s.relate(a.term(), b.term(), w.of(ways.at(i)), depth);
                 },
                 .fn_ptr => |v| {
-                    if (@backingInt(w) & 1 != 0) try s.function(v, k.fn_ptr, x, y, depth);
-                    if (@backingInt(w) & 2 != 0) try s.function(k.fn_ptr, v, x, y, depth);
+                    if (@backingInt(w) & 1 != 0) try s.function(v, k.fn_ptr, x, y, w == .exact, depth);
+                    if (@backingInt(w) & 2 != 0) try s.function(k.fn_ptr, v, x, y, w == .exact, depth);
                 },
                 .dynamic => |v| {
                     try s.relate(v.region, k.dynamic.region, w, depth);
@@ -905,11 +911,13 @@ pub fn Constraints(comptime Q: type) type {
             return !f.has_infer and !f.has_alias and !f.has_param;
         }
         /// `from` serves wherever `to` is called.
-        fn function(s: *S, from: @FieldType(ty.Kind, "fn_ptr"), to: @FieldType(ty.Kind, "fn_ptr"), x: T, y: T, depth: usize) !void {
+        /// `exact`: `for<'a> fn(&'a u8, &'a u8)` and `for<'a, 'b> fn(&'a u8, &'b u8)` are subtypes of each other and yet
+        /// two types, so equality is asked of every part in both directions.
+        fn function(s: *S, from: @FieldType(ty.Kind, "fn_ptr"), to: @FieldType(ty.Kind, "fn_ptr"), x: T, y: T, exact: bool, depth: usize) !void {
             const wanted = try s.called(to, x);
             const given = s.ts.items(s.ts.get(try s.unbind(from.sig, from.regions, .fresh)).sig.tys);
             if (wanted.len != given.len) return s.differ(x, y);
-            for (given, wanted, 1..) |a, b, i| try s.relate(a.term(), b.term(), if (i == given.len) .co else .contra, depth);
+            for (given, wanted, 1..) |a, b, i| try s.relate(a.term(), b.term(), if (exact) .exact else if (i == given.len) .co else .contra, depth);
         }
         fn object(s: *S, from: @FieldType(ty.Kind, "dynamic"), to: @FieldType(ty.Kind, "dynamic"), x: T, y: T, depth: usize) !void {
             const wanted = try s.unbind(to.preds, to.regions, .every);
@@ -929,10 +937,11 @@ pub fn Constraints(comptime Q: type) type {
                 .alias => |v| {
                     const own_bounds: []const T = if (v.kind == .free) &.{} else try s.lasts(t);
                     for (own_bounds) |region| if (try s.free(region) == static) return;
-                    if (v.kind == .projection and s.promised.contains(try s.erase(t)))
+                    // The body around a closure may know this of the value and not of the arguments.
+                    const named = v.kind == .projection and s.own_hidden.len != 0 and (try s.all(t)).len != 0;
+                    if (named or v.kind == .projection and s.promised.contains(try s.erase(t)))
                         return s.due.append(s.a, .{ .t = t, .to = r, .at = s.at, .out = s.out, .guess = s.guess });
                     if (own_bounds.len != 0) return s.edge(try s.free(own_bounds[0]), r);
-                    // The body around a closure may know this of the value and not of the arguments.
                     if (v.kind == .projection and (try s.all(t)).len == 0) return s.edge(try s.subject(t), r);
                     try s.outlive(v.args, r, depth);
                 },
@@ -946,8 +955,8 @@ pub fn Constraints(comptime Q: type) type {
                 },
             }
         }
-        /// A projection that must outlive `to`, where a promise names the same one with some lifetimes.
-        /// Whether they are the ones here, only the equalities of the whole body say.
+        /// A projection that must outlive `to`, where a promise names the same one with some lifetimes, or the body
+        /// around this closure can know of one. Which lifetimes are here, only the equalities of the whole body say.
         const Due = struct { t: T, to: Node, at: @FieldType(Edge, "at"), out: @FieldType(S, "out"), guess: bool };
         fn decide(s: *S) !void {
             if (s.due.items.len == 0) return;
@@ -967,38 +976,61 @@ pub fn Constraints(comptime Q: type) type {
                 s.out = due.out;
                 s.guess = due.guess;
                 const mine = try s.all(due.t);
-                for (s.promised.get(try s.erase(due.t)).?.items) |t| {
+                const promised = s.promised.get(try s.erase(due.t));
+                for (if (promised) |list| list.items else &.{}) |t| {
                     const theirs = try s.all(t);
                     if (mine.len != theirs.len) continue;
                     for (mine, theirs) |x, y| {
                         if (x.node == unknown or root(same, x.node) != root(same, y.node)) break;
                     } else {
-                        const own_node = try s.subject(t);
-                        try s.edge(own_node, due.to);
-                        // Its declaration can promise more than the caller does, about any lifetime that
-                        // the body makes equal: where it may not, that is a fault of its own.
-                        for (try s.lasts(t)) |bound| {
-                            const named = try s.free(bound);
-                            if (named >= same.len) continue;
-                            const n = root(same, named);
-                            if (n == root(same, static)) try s.known.append(s.a, .{ .at = s.at, .from = own_node, .to = static });
-                            for (s.rigid.items) |other| if (other.node != unknown and other.node < same.len and other.node != own_node and root(same, other.node) == n)
-                                try s.known.append(s.a, .{ .at = s.at, .from = own_node, .to = other.node });
-                        }
+                        try s.edge(try s.surety(t, same), due.to);
                         break;
                     }
                 } else {
+                    if (promised == null and s.nameable(same, mine)) {
+                        try s.edge(try s.surety(due.t, same), due.to);
+                        continue;
+                    }
                     // What its declaration says holds for any lifetimes.
                     const own_bounds = try s.lasts(due.t);
                     if (own_bounds.len != 0) {
                         try s.edge(try s.free(own_bounds[0]), due.to);
                         continue;
                     }
-                    s.guess = true;
+                    s.guess = due.guess or promised != null;
                     try s.outlive(s.ts.get(due.t).alias.args, due.to, 0);
                 }
             }
             s.guess = false;
+        }
+        /// The subject for a projection, which outlives what its declaration says.
+        fn surety(s: *S, t: T, same: []Node) !Node {
+            const own_node = try s.subject(t);
+            // Its declaration can promise more than the caller does, about any lifetime that
+            // the body makes equal: where it may not, that is a fault of its own.
+            for (try s.lasts(t)) |bound| {
+                const named = try s.free(bound);
+                if (named >= same.len) continue;
+                const n = root(same, named);
+                if (n == root(same, static)) try s.known.append(s.a, .{ .at = s.at, .from = own_node, .to = static });
+                for (s.rigid.items) |other| if (other.node != unknown and other.node < same.len and other.node != own_node and root(same, other.node) == n)
+                    try s.known.append(s.a, .{ .at = s.at, .from = own_node, .to = other.node });
+            }
+            return own_node;
+        }
+        /// Whether each lifetime is one that the body around this closure has a name for.
+        fn nameable(s: *S, same: []Node, list: []const Position) bool {
+            const own_ = s.own_hidden;
+            next: for (list) |x| {
+                if (x.node == unknown) return false;
+                if (root(same, x.node) == root(same, static)) continue;
+                for (s.rigid.items, 0..) |r, i| {
+                    if (i >= s.shared and (i < own_.start or i >= own_.start + own_.len)) continue;
+                    if (r.subject == null and r.node != unknown and root(same, r.node) == root(same, x.node)) continue :next;
+                }
+                return false;
+            }
+            return true;
         }
         fn root(same: []Node, n: Node) Node {
             var at = n;
@@ -1368,6 +1400,8 @@ pub fn Constraints(comptime Q: type) type {
         /// Everything declared on `def` and its parents, for these arguments.
         fn demand(s: *S, def: Def, args: T, depth: usize) anyerror!void {
             if (args == T.no_args and s.paid == null) return;
+            // `outlives_only` leaves out goals that a later demand has to prove.
+            if (!s.outlives_only and (try s.demanded.getOrPut(s.a, .{ .def = def, .args = args, .thorough = @intFromBool(s.thorough) })).found_existing) return;
             var d = def;
             for (0..64) |_| {
                 for (try s.q.predicates(d), 0..) |pred, i| {
@@ -1411,7 +1445,7 @@ pub fn Constraints(comptime Q: type) type {
 
         fn prove(s: *S, pred: T, depth: usize) anyerror!void {
             if (s.outlives_only and !outlives.is(s.ts, pred)) return;
-            if ((try s.goals.getOrPut(s.a, pred)).found_existing) return;
+            if ((try s.goals.getOrPut(s.a, .{ .pred = pred, .thorough = @intFromBool(s.thorough) })).found_existing) return;
             try s.pay(pred);
             const f = s.ts.flags(pred);
             if (!s.thorough and !f.has_infer and !f.has_param and !f.has_region and try s.quiet(pred)) return;

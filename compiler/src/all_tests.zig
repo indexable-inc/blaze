@@ -111,6 +111,7 @@ comptime {
     _ = @import("project/dependencies.zig");
     _ = @import("project/files.zig");
     _ = @import("project/host_program.zig");
+    _ = @import("project/image_room.zig");
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
     _ = @import("project/replay.zig");

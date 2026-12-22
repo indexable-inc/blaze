@@ -60,6 +60,8 @@ pub const Checked = union(enum) {
         closures: bool,
         /// The types that the check gave the anonymous constants inside. Whoever maps the body gives them again.
         expects: []const Expect = &.{},
+        /// The opaque types that its expressions name. See `flow/endless.zig`.
+        hides: []const Def,
 
         pub const Expect = struct { def: Def, ty: ty.Ty };
         pub const unsaved = .{"from"};
@@ -71,11 +73,11 @@ pub const Checked = union(enum) {
             return r.one(a, Body);
         }
 
-        const Front = struct { unrolled: u32, projects: bool, opaque_defs: []const typed.Opaque, closures: bool, expects: []const Expect };
+        const Front = struct { unrolled: u32, projects: bool, opaque_defs: []const typed.Opaque, closures: bool, expects: []const Expect, hides: []const Def };
         pub fn write(k: *const Kept, w: *portable.Writer, scratch: A, item: u32) !void {
             const body = try k.open(scratch);
             var front = w.bytes(scratch);
-            try front.one(Front, &.{ .unrolled = k.unrolled, .projects = k.projects, .opaque_defs = k.opaque_defs, .closures = k.closures, .expects = k.expects });
+            try front.one(Front, &.{ .unrolled = k.unrolled, .projects = k.projects, .opaque_defs = k.opaque_defs, .closures = k.closures, .expects = k.expects, .hides = k.hides });
             var rest = w.bytes(scratch);
             try rest.one(Body, &body);
             try w.row(item, .checked, &.{ front.bytes.items, rest.bytes.items });
@@ -85,7 +87,7 @@ pub const Checked = union(enum) {
         pub fn read(r: *portable.Record, a: A, item: u32) portable.Record.Error!?Kept {
             const found = r.find(item, .checked) orelse return null;
             const front = try r.one(a, Front, found.front);
-            return .{ .bytes = found.rest, .from = r, .unrolled = front.unrolled, .projects = front.projects, .opaque_defs = front.opaque_defs, .closures = front.closures, .expects = front.expects };
+            return .{ .bytes = found.rest, .from = r, .unrolled = front.unrolled, .projects = front.projects, .opaque_defs = front.opaque_defs, .closures = front.closures, .expects = front.expects, .hides = front.hides };
         }
     };
     /// `typed.Fault` with its types as text, because they can name variables of the check.
@@ -247,9 +249,9 @@ pub fn leave(q: *Worker, d: Def) void {
     const kept = passed(q.db, q.db.position(d)) orelse return;
     if (kept.unrolled != 0) return;
     if (kept.closures) {
-        const row = q.db.position(d) * memo.Table.width;
-        const known = q.db.memo.found(.closures, row + @backingInt(memo.Topic.closures)) orelse return;
-        for (known.*) |cl| if (cl.coroutine != null and q.db.memo.found(.suspended, row + @backingInt(memo.Topic.suspended)) == null) return;
+        const row = q.db.position(d);
+        const known = q.db.memo.found(.closures, row) orelse return;
+        for (known.*) |cl| if (cl.coroutine != null and q.db.memo.found(.suspended, row) == null) return;
     }
     a.free(kept.bytes.?);
     kept.bytes = null;
@@ -258,7 +260,7 @@ pub fn leave(q: *Worker, d: Def) void {
 /// Frees what `leave` left. Nobody asks `db` any more.
 pub fn empty(db: *CrateDatabase) void {
     const a = db.passing orelse return;
-    for (0..db.memo.states.len / memo.Table.width) |row| if (passed(db, row)) |kept| {
+    for (0..db.memo.rows) |row| if (passed(db, row)) |kept| {
         a.free(kept.bytes.?);
         kept.bytes = null;
     };
@@ -266,7 +268,7 @@ pub fn empty(db: *CrateDatabase) void {
 
 /// The body at `row` if its bytes are in `passing` still.
 fn passed(db: *CrateDatabase, row: usize) ?*Checked.Kept {
-    const answer = db.memo.found(.checked, row * memo.Table.width + @backingInt(memo.Topic.checked)) orelse return null;
+    const answer = db.memo.found(.checked, row) orelse return null;
     const known: *Checked = @ptrCast(@alignCast(@constCast(answer.body)));
     return if (known.* == .body and known.body.from == null and known.body.bytes != null) &known.body else null;
 }
@@ -299,7 +301,7 @@ fn pack(a: A, passing: A, scratch: A, ts: ty.Types, b: Checked.Body) A.Error!Che
     } else false;
     var w: squeeze.Writer = .{ .by = {}, .a = scratch };
     try w.one(Checked.Body, &kept);
-    return .{ .bytes = try passing.dupe(u8, w.bytes.items), .unrolled = kept.h.unrolled, .projects = projects, .closures = kept.t.closures.len != 0, .opaque_defs = try a.dupe(typed.Opaque, kept.t.opaque_defs) };
+    return .{ .bytes = try passing.dupe(u8, w.bytes.items), .unrolled = kept.h.unrolled, .projects = projects, .closures = kept.t.closures.len != 0, .opaque_defs = try a.dupe(typed.Opaque, kept.t.opaque_defs), .hides = try hidden(a, scratch, ts, &kept.t) };
 }
 
 /// The constants inside `d` that have a type from their use, in the order of the source.
@@ -316,6 +318,25 @@ fn expected(q: *Worker, a: A, d: Def, out: *std.ArrayList(Checked.Kept.Expect)) 
         else => {},
     };
 }
+/// The opaque types that the expressions of a body name, each once: what `Kept.hides` is.
+fn hidden(a: A, scratch: A, ts: ty.Types, t: *const typed.Typed) A.Error![]const Def {
+    if (t.closures.len == 0 and t.opaque_defs.len == 0) return &.{};
+    var names: Names = .{ .a = scratch, .ts = ts };
+    for (t.expr_ty) |x| _ = names.visit(x) catch return error.OutOfMemory;
+    return a.dupe(Def, names.found.keys());
+}
+const Names = struct {
+    a: A,
+    ts: ty.Types,
+    seen: std.AutoHashMapUnmanaged(ty.Term, void) = .empty,
+    found: std.array_hash_map.Auto(Def, void) = .empty,
+
+    pub fn visit(n: *Names, t: ty.Term) anyerror!ty.Term {
+        if (!n.ts.flags(t).has_alias or (try n.seen.getOrPut(n.a, t)).found_existing) return t;
+        if (n.ts.tag(t) == .alias and n.ts.get(t).alias.kind == .opaque_) try n.found.put(n.a, n.ts.get(t).alias.def, {});
+        return @import("../types/fold.zig").mapChildren(n.ts, t, n);
+    }
+};
 
 /// Whether `v` names a term of the check's own interner.
 pub fn lent(v: anytype) bool {

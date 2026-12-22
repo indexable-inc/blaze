@@ -120,6 +120,7 @@ pub const Result = struct {
     inputs: u64 = 0,
     /// See `ledger.Root`.
     without: S = "",
+    needs: ledger.Needs = .initFill(&.{}),
     peak: u64 = 0,
     /// Where a scoring worker says which rung it is on.
     slot: ?*parts.Slot = null,
@@ -381,7 +382,24 @@ const Lane = struct {
         r.enter(.names);
         r.graph_ns = p.graph_ns;
         r.graph_instructions = p.graph_instructions;
-        for (p.front.libraries) |lib| try r.waits(keep, lib.options.name, lib, null, false);
+        if (l.library) |library| {
+            const plan = &library.plan.?;
+            const starved = try wanting(a, plan);
+            const lacks = try lacking(a, plan);
+            var names_needed: std.ArrayList(S) = .empty;
+            for (plan.units, plan.built, 0..) |unit, built, i| {
+                const c = built orelse continue;
+                // `core` alone for a crate that asks for no more.
+                const loaded = for (p.plan.built) |user| {
+                    if (user) |u| if (u.loads(c.options.id)) break true;
+                } else false;
+                if (!loaded) continue;
+                try names_needed.append(keep, try keep.dupe(u8, path.basename(unit.package.dir)));
+                if (!starved[i]) try r.waits(keep, unit.package.name, c, lacks[i], plan.missingOutput(i));
+            }
+            r.needs.set(.sysroot, names_needed.items);
+        } else for (p.front.libraries) |lib| try r.waits(keep, lib.options.name, lib, null, false);
+        r.needs.set(.corpus, try packagesOf(keep, &p.plan, pkg.root));
         const starved = try wanting(a, &p.plan);
         const lacks = try lacking(a, &p.plan);
         for (p.plan.built, 0..) |built, i| {
@@ -509,6 +527,18 @@ const Requests = struct {
     }
 };
 
+/// The packages of a plan by the names that they have in a ledger, without the one in `root`.
+fn packagesOf(keep: A, plan: *const Plan, root: S) ![]const S {
+    var found: std.StringArrayHashMapUnmanaged(void) = .empty;
+    const own = path.basename(root);
+    for (plan.units, plan.built) |unit, built| {
+        const name = path.basename(unit.package.dir);
+        if (built == null or std.mem.eql(u8, name, own) or found.contains(name)) continue;
+        try found.put(keep, try keep.dupe(u8, name), {});
+    }
+    return found.keys();
+}
+
 /// The crates that need one without its script's output. Their faults may be for want of it, and
 /// that crate has a row, so they are not named as a cause.
 fn wanting(a: A, plan: *const Plan) ![]const bool {
@@ -547,7 +577,7 @@ const Lack = struct {
 
 fn missesName(f: defs.Fault) bool {
     return switch (f.code) {
-        .unresolved_import, .unresolved_path, .unresolved_macro => true,
+        .unresolved_import, .unresolved_path, .unresolved_unstable, .unresolved_macro => true,
         .syntax, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .lifetime_name, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate, .missing_library, .gap => false,
     };
 }
@@ -694,13 +724,21 @@ pub fn ranked(a: A, io: Io, dir: S, limit: usize, packages: *std.ArrayList(Packa
 
 fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result) !void {
     if (r.failed) |err| try r.whole(a, if (r.graph_ns == 0) .graph else .names, .of(.of(err)), @errorName(err));
-    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak, .inputs = r.inputs, .without = r.without, .class = r.class };
+    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak, .inputs = r.inputs, .without = r.without, .needs = r.needs, .class = r.class };
     if (r.refuses) {
         // A gap can be why the source got there.
         root.class = for (r.rows.bad.items) |row| {
             if (row.mark == .gap and (row.rung == .graph or row.rung == .names)) break r.class;
         } else .source;
     }
+    // Such a name can also be there once a gap is closed or a script has run, and then other rows say so.
+    var toolchain = false;
+    for (r.rows.bad.items) |row| {
+        if (row.rung != .graph and row.rung != .names) continue;
+        toolchain = std.mem.startsWith(u8, row.reason, @tagName(defs.Code.unresolved_unstable) ++ ": ");
+        if (!toolchain) break;
+    }
+    if (toolchain and group == .corpus) root.class = .toolchain;
     root.cells.set(.graph, .{ .measured = true, .done = @intFromBool(r.graph_ns != 0), .total = 1, .ns = r.graph_ns, .instructions = r.graph_instructions });
     if (r.ns != 0) for (std.enums.values(Rung)) |rung| {
         if (!covers(part.stage, rung)) continue;
@@ -786,14 +824,21 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         @memset(results, .{});
         // By unit: the crates that are not whole among those it needs, and itself.
         const broken = try a.alloc(std.bit_set.DynamicBitSetUnmanaged, units.len);
+        // By unit: all that it needs, and itself.
+        const reached = try a.alloc(std.bit_set.DynamicBitSetUnmanaged, units.len);
         const starved = try wanting(a, plan);
         const lacks = try lacking(a, plan);
         for (units, 0..) |unit, index| {
             broken[index] = try .initEmpty(a, units.len);
+            reached[index] = try .initEmpty(a, units.len);
             const c = plan.built[index] orelse continue;
             const elapsed = plan.ns[index];
             const missing = plan.missingOutput(index);
-            for (unit.dependencies) |dep| broken[index].setUnion(broken[dep.unit]);
+            for (unit.dependencies) |dep| {
+                broken[index].setUnion(broken[dep.unit]);
+                reached[index].setUnion(reached[dep.unit]);
+            }
+            defer reached[index].set(index);
             broken[index].setValue(index, missing or c.faults().len != 0 or c.total != c.resolved);
             const selected = requested.remove(unit.package.dir);
             if (!all and !selected) continue;
@@ -806,9 +851,13 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             r.bytes = c.bytes;
             r.resolved = c.resolved;
             r.total = c.total;
+            const needs = try a.alloc(S, reached[index].count());
+            var each = reached[index].iterator(.{});
+            for (needs) |*name| name.* = path.basename(units[each.next().?].package.dir);
+            r.needs.set(.sysroot, needs);
             if (missing) try r.whole(a, .names, .gap, no_outputs);
-            var needs = broken[index].iterator(.{});
-            while (needs.next()) |i| if (i != index and !starved[i]) {
+            var unwhole = broken[index].iterator(.{});
+            while (unwhole.next()) |i| if (i != index and !starved[i]) {
                 try r.waits(a, units[i].package.name, plan.built[i].?, lacks[i], plan.missingOutput(i));
             };
             r.show_sites = part == null and (stage == .items or stage == .names);

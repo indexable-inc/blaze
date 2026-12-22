@@ -1,0 +1,3 @@
+//! ed25519-dalek = "=3.0.0"
+use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey, Signature};
+fn main() { let k = SigningKey::from_bytes(&std::array::from_fn(|i| i as u8)); println!("{:02x?}", k.verifying_key().to_bytes()); for m in [&b""[..], b"abc", &[1; 300]] { let s = k.sign(m); println!("{:02x?}", s.to_bytes()); println!("{:?} {}", k.verifying_key().verify(m, &s).is_ok(), k.verifying_key().verify(b"other", &s).is_err()); let mut b = s.to_bytes(); b[40] ^= 1; println!("{}", k.verifying_key().verify_strict(m, &Signature::from_bytes(&b)).is_err()); } println!("{:?}", VerifyingKey::from_bytes(&[2; 32]).is_ok()); }

@@ -1,0 +1,6 @@
+//! valuable = "=0.1.1"
+use valuable::{Fields, NamedField, NamedValues, StructDef, Structable, Valuable, Value, Visit};
+struct P { x: i32, n: &'static str } static F: &[NamedField] = &[NamedField::new("x"), NamedField::new("n")];
+impl Valuable for P { fn as_value(&self) -> Value<'_> { Value::Structable(self) } fn visit(&self, v: &mut dyn Visit) { v.visit_named_fields(&NamedValues::new(F, &[self.x.as_value(), self.n.as_value()])); } } impl Structable for P { fn definition(&self) -> StructDef<'_> { StructDef::new_static("P", Fields::Named(F)) } }
+struct V(usize); impl Visit for V { fn visit_value(&mut self, v: Value<'_>) { println!("{}{v:?}", " ".repeat(self.0)); self.0 += 1; match v { Value::Listable(x) => x.visit(self), Value::Structable(x) => x.visit(self), Value::Mappable(x) => x.visit(self), _ => {} } self.0 -= 1; } fn visit_named_fields(&mut self, n: &NamedValues<'_>) { for (f, v) in n { println!("{}.{} {v:?}", " ".repeat(self.0), f.name()); } } fn visit_entry(&mut self, k: Value<'_>, v: Value<'_>) { println!("{k:?}=>{v:?}"); } }
+fn main() { let p = P { x: -3, n: "q" }; println!("{:?}", p.as_value()); valuable::visit(&vec![p], &mut V(0)); valuable::visit(&std::collections::BTreeMap::from([(1u8, 2.5f32)]), &mut V(0)); println!("{:?} {:?}", (1u8, 'x').as_value(), Some(true).as_value().as_bool()); }

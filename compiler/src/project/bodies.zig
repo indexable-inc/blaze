@@ -133,7 +133,7 @@ pub const Bodies = struct {
         while (try it.next(b.io)) |x| {
             // Another program can remove it first.
             const stat = dir.statFile(b.io, x.name, .{}) catch |err| if (err == error.FileNotFound) continue else return err;
-            if (library_names.temporary(x.name)) {
+            if (@import("image_room.zig").temporary(x.name)) {
                 // A younger one can belong to a program that still writes it.
                 if (now - stat.mtime.nanoseconds > std.time.ns_per_hour) try remove(b.io, dir, x.name);
                 continue;
@@ -274,7 +274,7 @@ const All = struct {
 fn kept(at: usize, db: *const session.Database) ?All {
     var out: All = .{};
     inline for (.{ .checked, .graph, .graphInConst }, .{ "checked", "graph", "graph_in_const" }) |topic, field| {
-        const answer = db.memo.clean(topic, at * Table.width + @backingInt(@as(Topic, topic)));
+        const answer = db.memo.clean(topic, at);
         if (answer) |x| if (topic == .checked) switch (@as(*const checked.Checked, @ptrCast(@alignCast(x.body))).*) {
             .body => |b| out.checked = b,
             .fault, .refused => {},

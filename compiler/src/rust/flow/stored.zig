@@ -14,6 +14,7 @@ const squeeze = @import("../../fast/squeeze.zig");
 const bodies = @import("../body/stored.zig");
 const flow = @import("mod.zig");
 const portable = @import("../types/portable.zig");
+const questions = @import("questions.zig");
 const Def = ids.Def;
 const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
 const A = std.mem.Allocator;
@@ -29,8 +30,11 @@ pub const Family = struct {
     /// The closures inside, in the same parameters.
     children: []const Stored,
 
-    /// `Stored` in a file. The columns lie at `at` after the front.
-    const Part = struct { head: g.Body, lens: Lens, at: u32, len: u32 };
+    /// `Stored` in a file. The columns lie at `at` after the front, and then the bytes of the questions.
+    const Part = struct { head: g.Body, lens: Lens, at: u32, len: u32, asks: ?Asks };
+    const Asks = struct { drops: []const questions.Drop, asked: Ends, once: Ends };
+    /// How long each is.
+    const Ends = std.enums.EnumFieldStruct(questions.Side, u32, null);
     const Lens = struct { locals: u32, projections: u32, operands: u32, statements: u32, blocks: u32, targets: u32 };
     /// The promoted constants of a body are one list, which each of them holds too.
     const Whole = struct { body: Part, promoted: []const Part };
@@ -66,7 +70,18 @@ pub const Family = struct {
             try rest.all(@field(opened, name));
         }
         const end = std.math.cast(u32, rest.bytes.items.len) orelse return error.GapBodySize;
-        return .{ .head = s.head, .lens = lens, .at = @intCast(at), .len = @intCast(end - at) };
+        var out: Part = .{ .head = s.head, .lens = lens, .at = @intCast(at), .len = @intCast(end - at), .asks = null };
+        const x = s.questions orelse return out;
+        var asks: Asks = .{ .drops = x.drops, .asked = undefined, .once = undefined };
+        inline for (.{ questions.Asked, questions.Once }, .{ "asked", "once" }) |V, name| {
+            inline for (@field(x, name), comptime std.meta.fieldNames(Ends)) |bytes, side| {
+                const from = rest.bytes.items.len;
+                try rest.one(V, &try x.unpack(scratch, V, bytes));
+                @field(@field(asks, name), side) = std.math.cast(u32, rest.bytes.items.len - from) orelse return error.GapBodySize;
+            }
+        }
+        out.asks = asks;
+        return out;
     }
 
     /// `a` lives as long as the answer, whose columns stay in the file.
@@ -82,16 +97,29 @@ pub const Family = struct {
         const promoted = try a.alloc(*const Stored, w.promoted.len);
         for (w.promoted, promoted) |*x, *to| {
             const kept = try a.create(Stored);
-            kept.* = try placed(r, x, promoted, bytes);
+            kept.* = try placed(r, a, x, promoted, bytes);
             to.* = kept;
         }
-        return placed(r, &w.body, promoted, bytes);
+        return placed(r, a, &w.body, promoted, bytes);
     }
 
-    fn placed(r: *portable.Record, x: *const Part, promoted: []const *const Stored, bytes: []const u8) portable.Record.Error!Stored {
+    fn placed(r: *portable.Record, a: A, x: *const Part, promoted: []const *const Stored, bytes: []const u8) portable.Record.Error!Stored {
         if (x.at > bytes.len or x.len > bytes.len - x.at) return error.TornRecord;
         var out: Stored = .{ .head = x.head, .promoted = promoted, .bytes = bytes[x.at..][0..x.len], .lens = undefined, .from = r };
         inline for (Stored.columns, &out.lens) |name, *len| len.* = @field(x.lens, name);
+        const asks = x.asks orelse return out;
+        const kept = try a.create(questions.Questions);
+        kept.* = .{ .asked = undefined, .once = undefined, .drops = asks.drops, .from = r };
+        var rest = bytes[x.at..][x.len..];
+        inline for (.{ "asked", "once" }) |name| {
+            inline for (&@field(kept, name), comptime std.meta.fieldNames(Ends)) |*to, side| {
+                const len = @field(@field(asks, name), side);
+                if (len > rest.len) return error.TornRecord;
+                to.* = rest[0..len];
+                rest = rest[len..];
+            }
+        }
+        out.questions = kept;
         return out;
     }
 };
@@ -105,6 +133,8 @@ pub const Stored = struct {
     promoted: []const *const Stored,
     bytes: []const u8,
     lens: [columns.len]u32,
+    /// What the columns ask of the arguments. Null for a body that only one instance has.
+    questions: ?*const questions.Questions = null,
     /// The file that has `bytes`, with numbers of its own. No image has one.
     from: ?*portable.Record = null,
 
@@ -116,7 +146,6 @@ pub const Stored = struct {
     pub fn of(a: A, scratch: A, whole: g.Body, promoted: []const *const Stored) !Stored {
         var out: Stored = .{ .head = whole, .promoted = promoted, .bytes = undefined, .lens = undefined };
         out.head.promoted = &.{};
-        out.head.questions = null;
         out.head.statement_origins = &.{};
         var w: squeeze.Writer = .{ .by = {}, .a = scratch };
         inline for (columns, &out.lens) |name, *len| {
@@ -262,6 +291,8 @@ pub fn alone(a: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body, promoted:
     out.promoted = &.{};
     if (bodies.lent(out)) return error.GapUnsettledBody;
     var stored = try Stored.of(a, scratch, out, promoted);
-    stored.head.questions = try @import("questions.zig").list(a, scratch, ts, q, &out);
+    const asked = try a.create(questions.Questions);
+    asked.* = try .of(a, scratch, &try questions.list(scratch, ts, q, &out));
+    stored.questions = asked;
     return stored;
 }

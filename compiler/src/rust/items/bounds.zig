@@ -75,6 +75,7 @@ const Set = struct {
         if (c.input) {
             c.shut = true;
             c.impl_region = null;
+            c.shown = false;
         }
         var tr = try paths.traitRef(q, d, &c, b.path, subject);
         if (b.flags.is_async) {
@@ -242,7 +243,7 @@ pub fn predicates(q: anytype, d: Def) Error![]const ty.Pred {
             .param_type => |x| try s.bounds(q, p.def, .{ .named = true }, try q.param(p.def), x.bounds),
             .ty_impl => |x| {
                 const elides = g.own[0].sort == .region and g.own[0].synthetic;
-                try s.bounds(q, p.def, .{ .impl_region = if (elides) &next else null }, try q.param(p.def), x.bounds);
+                try s.bounds(q, p.def, .{ .impl_region = if (elides) &next else null, .shown = lower.shows(q, d) }, try q.param(p.def), x.bounds);
             },
             .param_const => |x| {
                 var c: Context = .{ .named = true };

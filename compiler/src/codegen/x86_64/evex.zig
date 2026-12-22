@@ -13,9 +13,11 @@ pub const Extra = struct {
     zeroing: bool = false,
     /// A rounding is 0 to 3, and quiet faults alone are 4.
     quiet: ?u3 = null,
+    /// `{vex}` or `{evex}` before the name.
+    form: enum { any, vex, evex } = .any,
 
     pub fn any(x: Extra) bool {
-        return x.mask != 0 or x.zeroing or x.quiet != null;
+        return x.mask != 0 or x.zeroing or x.quiet != null or x.form == .evex;
     }
     /// An operand that is one of these alone.
     pub fn rounding(s: []const u8) ?u3 {
@@ -48,6 +50,8 @@ fn need(ok: bool) Error!void {
 const rows = "\n" ++ @embedFile("evex_rows.txt");
 const Row = struct {
     evex: bool,
+    /// Only `{vex}` finds it: the name alone is the form with EVEX, which came first.
+    asked: bool,
     map: u8,
     prefix: u8,
     wide: bool,
@@ -67,8 +71,10 @@ const Rows = struct {
         const line = r.lines.next() orelse return null;
         var w = std.mem.splitScalar(u8, line, ' ');
         if (!eql(u8, w.first(), r.name)) return null;
+        const form = w.next().?[0];
         return .{
-            .evex = w.next().?[0] == 'e',
+            .evex = form == 'e',
+            .asked = form == 'x',
             .map = digit(w.next().?),
             .prefix = ([_]u8{ 0, 0x66, 0xf3, 0xf2 })[digit(w.next().?)],
             .wide = digit(w.next().?) == 1,
@@ -149,6 +155,11 @@ fn matches(row: Row, v: []const Operand) bool {
     return true;
 }
 
+fn allowed(row: Row, extra: Extra) bool {
+    if (row.evex) return extra.form != .vex;
+    return !extra.any() and (!row.asked or extra.form == .vex);
+}
+
 /// False if no row has this name.
 pub fn encode(o: *asmr.Output, name: []const u8, v: []const Operand, extra: Extra) Error!bool {
     var list = find(name) orelse return false;
@@ -156,7 +167,7 @@ pub fn encode(o: *asmr.Output, name: []const u8, v: []const Operand, extra: Extr
     const unsized = for (v) |x| {
         if (x == .mem and x.mem.size == 0) break true;
     } else false;
-    while (list.next()) |row| if ((row.evex or !extra.any()) and matches(row, v)) {
+    while (list.next()) |row| if (allowed(row, extra) and matches(row, v)) {
         if (found) |other| if (other.evex == row.evex) {
             // Without its size, memory fits forms that differ.
             if (unsized) return error.InvalidOperands;
