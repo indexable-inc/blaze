@@ -12,6 +12,7 @@ const Tokens = tokens.Tokens;
 const A = std.mem.Allocator;
 const Input = union(enum) { format: format.Input, assembly: assembly.Input };
 pub const State = struct {
+    offsets: std.AutoHashMapUnmanaged(Place, Offset) = .empty,
     tests: std.ArrayList(struct { place: Place, kind: enum { unit, bench, case } }) = .empty,
     helpers: std.AutoHashMapUnmanaged(ids.Crate, @import("derive.zig").Helpers) = .empty,
     checked: usize = 0,
@@ -202,4 +203,103 @@ fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: u32,
     if (std.mem.eql(u8, name, "stringify")) return builtin.stringify(c.a, v, i + 2, last - 1);
     if (std.mem.eql(u8, name, "concat")) return join(c, scope, v, i + 2, last - 1, depth + 1);
     return error.UnsupportedEagerMacro;
+}
+
+const tree = @import("../../syntax/tree.zig");
+const parser = @import("../../syntax/parse.zig");
+pub const Offset = struct { ty: Place, fields: []const ids.Symbol };
+
+fn slice(a: A, v: tt.View, start: u32, end: u32) !Tokens {
+    const tags = try a.dupe(tokens.Tag, v.tokens.tags[start .. end + 1]);
+    const words = try a.dupe(ids.Symbol, v.tokens.text[start .. end + 1]);
+    const origins = try a.alloc(Tokens.Origin, tags.len);
+    for (origins, start..) |*o, i| o.* = v.origin(@intCast(i));
+    tags[tags.len - 1] = .eof;
+    words[words.len - 1] = .empty;
+    return .{ .tags = tags, .text = words, .origin = origins, .edition = v.tokens.editionAt(start) };
+}
+
+pub fn pattern(a: A, v: tt.View, start: u32, end: u32) !Tokens {
+    if (start >= end) return error.MissingPatternType;
+    const out = try slice(a, v, start, end);
+    var parsed = try parser.parse(a, &out, .whole_ty, 0);
+    defer parsed.tree.deinit(a);
+    if (parsed.tree.errors.items.len != 0 or parsed.node == .none or parsed.tree.tag(parsed.node) != .ty_pattern) return error.InvalidPatternType;
+    return out;
+}
+
+pub fn expression(c: *Crate, p: Place, x: @FieldType(tree.Node, "expr_builtin")) !?Place {
+    const name = c.view(p.buffer).word(@backingInt(x.name));
+    if (!std.mem.eql(u8, name, "offset_of")) {
+        try c.fault(p, .gap, name);
+        return null;
+    }
+    const result = offset(c, p, @backingInt(x.args.start), @backingInt(x.args.end)) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try c.fault(p, .gap, @errorName(err));
+        return null;
+    };
+    try c.builtins.offsets.put(c.a, p, result);
+    return result.ty;
+}
+
+fn offset(c: *Crate, p: Place, start: u32, end: u32) !Offset {
+    const v = c.view(p.buffer);
+    const tags = v.tokens.tags;
+    if (start >= end) return error.MissingOffsetType;
+    var parsed = try parser.parse(c.a, &v.tokens, .ty, start);
+    defer parsed.tree.deinit(c.a);
+    const comma = parsed.end;
+    if (parsed.tree.errors.items.len != 0 or comma <= start or comma >= end or tags[comma] != .comma) return error.InvalidOffsetType;
+    var fields: std.ArrayList(ids.Symbol) = .empty;
+    var i = comma + 1;
+    var need = true;
+    while (i < end) : (i += 1) {
+        if (tags[i] == .open_none or tags[i] == .close_none) continue;
+        if (!need) {
+            if (tags[i] == .comma and i + 1 == end) break;
+            if (tags[i] != .dot) return error.InvalidOffsetSeparator;
+            need = true;
+            continue;
+        }
+        const word = v.word(i);
+        if (tags[i] == .int_lit or tags[i] == .float_lit) {
+            var parts = std.mem.splitScalar(u8, word, '.');
+            while (parts.next()) |s| {
+                if (s.len == 0 or std.mem.indexOfNone(u8, s, "0123456789") != null) return error.InvalidOffsetIndex;
+                try fields.append(c.a, try c.intern(s));
+            }
+        } else if (tags[i] == .ident or tags[i] == .raw_ident) {
+            try fields.append(c.a, try c.intern(word));
+        } else return error.InvalidOffsetField;
+        need = false;
+    }
+    if (need) return error.MissingOffsetField;
+    const ty = try tt.index(c.a, c.symbols, try slice(c.a, v, start, comma), p.buffer);
+    return .{ .ty = try c.parse(ty, "", .{ .call = p }, .whole_ty), .fields = fields.items };
+}
+
+test "rust.builtin nested offset fields and pattern types" {
+    const fixture = struct {
+        fn read(_: A, _: Str) anyerror!Str {
+            return
+            \\#[rustc_builtin_macro(pattern_type)] pub macro refined($t:tt){}
+            \\type Positive=refined!(i32 is 1..);
+            \\struct S<T>(T);
+            \\fn f<T>() {let _=builtin # offset_of(S<(T,T)>,0.1);}
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const c = try @import("../crate.zig").build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
+    for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
+    try std.testing.expectEqual(0, c.faults().len);
+    var it = c.builtins.offsets.valueIterator();
+    const value = it.next() orelse return error.MissingOffset;
+    try std.testing.expectEqualSlices(ids.Symbol, &.{ try c.intern("0"), try c.intern("1") }, value.fields);
 }

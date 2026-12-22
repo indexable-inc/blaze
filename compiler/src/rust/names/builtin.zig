@@ -8,7 +8,7 @@ const input = @import("builtin/input.zig");
 pub const State = input.State;
 pub const deferred = @import("builtin/derive.zig").deferred;
 pub const attributes = @import("builtin/derive.zig").attributes;
-const format = @import("format.zig");
+pub const expression = input.expression;
 const lexer = @import("../../front/lexer.zig");
 const Tokens = @import("../syntax/tokens.zig").Tokens;
 const Tag = @import("../syntax/tokens.zig").Tag;
@@ -55,6 +55,7 @@ const Key = enum {
     format_args_nl,
     const_format_args,
     compile_error,
+    pattern_type,
 };
 
 pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Options) !Tokens {
@@ -117,12 +118,8 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
             const pos = if (key == .line) std.mem.countScalar(u8, prefix, '\n') else try std.unicode.utf8CountCodepoints(prefix[begin..]);
             return literal(a, v, start, .int_lit, try std.fmt.allocPrint(a, "{d}u32", .{pos + 1}));
         },
-        .format_args, .format_args_nl, .const_format_args => {
-            if (start >= last) return error.ExpectedLiteral;
-            _ = try format.parse(a, try decode(a, v, start));
-            return error.FormatArgumentsLowering;
-        },
-        .compile_error => return error.CompileError,
+        .pattern_type => return input.pattern(a, v, start, end),
+        .format_args, .format_args_nl, .const_format_args, .compile_error => return error.RequiresExpansionContext,
     }
 }
 
@@ -339,7 +336,7 @@ pub fn stringify(a: A, v: tt.View, start: u32, end: u32) ![]const u8 {
     return out.items;
 }
 
-test "rust.names builtin values, selected token origins and unsupported lowering" {
+test "rust.builtin values, selected token origins and expansion context" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -383,7 +380,7 @@ test "rust.names builtin values, selected token origins and unsupported lowering
     const empty = try tt.lex(a, symbols, "", .rust2024);
     try t.expectError(error.UnsupportedBuiltin, run(a, "unknown", empty, 0, 0, opts));
     const arg = try tt.lex(a, symbols, "\"{}\"", .rust2024);
-    try t.expectError(error.FormatArgumentsLowering, run(a, "format_args", arg, 0, 1, opts));
+    try t.expectError(error.RequiresExpansionContext, run(a, "format_args", arg, 0, 1, opts));
 }
 
 const Crate = @import("crate.zig").Crate;
