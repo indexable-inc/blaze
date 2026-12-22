@@ -347,6 +347,14 @@ pub const Queue = struct {
         // Flow needs concrete ownership facts before it can elaborate drops.
         var typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
         typed.args = args;
+        // rustc calls a function that stands for `F: FnOnce` through a shim, which reports where the library
+        // declares `call_once`. A function held in a local without generics reports the call.
+        if (args != T.no_args and self.program == null) for (checked.h.exprs) |e| if (e == .call) {
+            const callee = @backingInt(e.call.callee);
+            const item = typed.expr_ty[callee];
+            if (self.ts.tag(checked.t.expr_ty[callee]) == .fn_def or self.ts.tag(item) != .fn_def) continue;
+            if (try adapters.tracked(q, self.ts.get(try self.dispatch.resolve(self, item)).fn_def.def)) return error.GapGenericCallerLocation;
+        };
         const output = switch (q.kind(d)) {
             .fn_, .assoc_fn => blk: {
                 const sig = try q.signature(d);
