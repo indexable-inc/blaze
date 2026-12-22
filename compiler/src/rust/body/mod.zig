@@ -4,6 +4,7 @@ const ty = @import("../types/ty.zig");
 const rust = @import("../mod.zig");
 const Symbols = @import("../symbols.zig").Symbols;
 const typed = @import("typed.zig");
+pub const formatConstructor = @import("check/builtin.zig").formatConstructor;
 pub const lower = @import("lower/mod.zig").lower;
 pub const checkCached = @import("check/mod.zig").checkCached;
 pub const check = @import("check/mod.zig").check;
