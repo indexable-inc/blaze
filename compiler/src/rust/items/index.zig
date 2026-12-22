@@ -114,7 +114,7 @@ pub const Index = struct {
         var b: Builder = .{ .a = q.a, .scratch = scratch.allocator() };
         b.index.base = self.base;
         if (self.base) |base| try b.index.unplaced.appendSlice(q.a, base.unplaced.items);
-        for (defs) |d| switch (q.kind(d)) {
+        for (defs) |d| if (d != Def.none) switch (q.kind(d)) {
             .impl => {
                 const path = q.node(d).item_impl.trait;
                 var tr = Def.none;

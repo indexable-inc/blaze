@@ -608,6 +608,7 @@ fn Walk(comptime To: type) type {
 const Small = struct {
     threadlocal var text: []const u8 = "";
     threadlocal var functions: []const Def = &.{};
+    threadlocal var gone: []const Def = &.{};
     fn read(_: A, _: []const u8) ![]const u8 {
         return text;
     }
@@ -622,10 +623,15 @@ const Small = struct {
             const splice = @import("names/splice.zig");
             try splice.prepare(a, @constCast(c), &.empty);
             var scratch: @import("scratch.zig").Scratch = .init(a);
-            functions = (try splice.into(a, &scratch, @constCast(c), @fromBackingInt(0), after)).functions;
+            const out = try splice.into(a, &scratch, @constCast(c), @fromBackingInt(0), after);
+            functions = out.functions;
+            gone = out.gone;
         }
         const db = try a.create(Database);
         db.* = try s.queries(1);
+        if (edited != null) for (gone) |d| {
+            db.definitions[d.index] = .none;
+        };
         var q = db.worker(a, 0);
         try q.buildIndex();
         return .read(a, std.testing.allocator, db, .{ .pool = null });
@@ -722,9 +728,9 @@ test "rust.facts a crate with an edited body put in says the same as one that is
         .{ "let S = 1;", "let S = s.a; let r: &'static u8 = &S;", true },
         .{ "{ 6 }", "{ let y = &x; y.t() + X::N + <X as T>::N }", true },
         .{ "// Said.", "// Said now.", true },
-        .{ "let f = |y: L| y;", "", false },
-        .{ "{ 6 }", "{ || 6 }", false },
-        .{ "{ 6 }", "{ missing }", false },
+        .{ "let f = |y: L| y;", "", true },
+        .{ "{ 6 }", "{ || 6 }", true },
+        .{ "{ 6 }", "{ missing }", true },
         .{ "{ 6 }", "{ use inner::S; 6 }", false },
         .{ "five() }", "five(); }", false },
         .{ "a: u8, b: u8)", "a: u8, b: u16)", false },
@@ -742,19 +748,30 @@ test "rust.facts a crate with an edited body put in says the same as one that is
             continue;
         }
         const new = try Small.facts(a, after, null);
-        const put = try Small.facts(a, base, after);
-        try t.expectEqualSlices(u128, new.names, put.names);
-        try t.expectEqualSlices(u128, new.digests, put.digests);
-        // The same from those of before.
+        var put = try Small.facts(a, base, after);
         const old = try Small.facts(a, base, null);
+        var at: IdMap(u128, usize) = .empty;
+        for (new.names, 0..) |name, i| try t.expect(try at.fetchPut(a, name, i) == null);
+        for (put.names, put.db.definitions, 0..) |name, d, i| if (d != Def.none) {
+            const j = at.fetchRemove(name) orelse return error.UnknownName;
+            try t.expectEqualSlices(u128, new.digests[j.value * parts ..][0..parts], put.digests[i * parts ..][0..parts]);
+        };
+        try t.expectEqual(0, at.count());
+        const c = .{ new.db.crates[0], put.db.crates[0] };
+        try t.expectEqual(c[0].faults().len, c[1].faults().len);
+        // Where definitions came or went, the places differ: `project/program_image.zig` tests how they are filled.
+        if (new.names.len != old.names.len) continue;
+        // Behind them is only room for more.
+        put.names = put.names[0..new.names.len];
+        put.digests = put.digests[0..new.digests.len];
+        try t.expectEqualSlices(u128, new.names, put.names);
+        // The same from those of before.
         const again: Facts = .{ .db = put.db, .crates = 0, .below = 0, .names = old.names, .digests = try a.dupe(u128, old.digests) };
         const changed = try again.again(a, t.allocator, @constCast(again.digests), Small.functions);
         try t.expectEqualSlices(u128, new.digests, again.digests);
         var count: usize = 0;
         for (old.digests, new.digests) |x, y| count += @intFromBool(x != y);
         try t.expectEqual(count, changed.len);
-        const c = .{ new.db.crates[0], put.db.crates[0] };
-        try t.expectEqual(c[0].faults().len, c[1].faults().len);
         for (new.db.definitions) |d| {
             const x = try c[0].find(c[0].row(d).place, null);
             const y = try c[1].find(c[1].row(d).place, null);
