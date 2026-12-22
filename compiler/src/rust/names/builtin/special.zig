@@ -184,6 +184,9 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
             \\#[rustc_builtin_macro(trace_macros)] macro_rules! trace_it { () => {} }
             \\#[macro_export] macro_rules! helper {()=>{11}}
             \\#[macro_export(local_inner_macros)] macro_rules! outer {($m:ident)=>{(helper!(),$m!())}}
+            \\macro_rules! pick { [$]=>{1}; [($)]=>{2}; [other]=>{3} }
+            \\macro_rules! forward { ()=>{pick![$]} }
+            \\const TOKENS:[usize;3]=[forward!(),pick![($)],pick![other]];
             \\mod nested {
             \\    macro_rules! helper {()=>{22}}
             \\    const VALUE:(u32,u32)=outer!(helper);
