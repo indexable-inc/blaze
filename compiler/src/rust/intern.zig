@@ -72,7 +72,8 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         const Entry = packed struct(u32) { id: Id = empty, tag: Tag = std.math.maxInt(Tag) };
         const Slots = [*]Atomic(u32);
         /// A shard's slots lie in pieces: `fewest` of them, and then as many again each time they get full. So growing
-        /// leaves no old table behind, which a reader without the lock would keep from being freed.
+        /// leaves no old table behind, which a reader without the lock would keep from being freed. A `single` one is small and
+        /// looked at far more often than it grows: it has one piece, and its arena keeps the old ones.
         const fewest = 64;
         const Shard = struct {
             /// How many slots there are, a power of 2. A reader that sees them move can only miss, and a miss looks
@@ -84,9 +85,10 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
             next: u32 = 0,
             left: u32 = 0,
             /// Slot `i` is at `pieces[pieceOf(i)][i]`: each points as if the ones before it were there too.
-            pieces: [id_bits + 1]Atomic(usize) = if (sharing == .shared) @splat(.init(0)) else undefined,
+            pieces: [if (sharing == .shared) id_bits + 1 else 1]Atomic(usize) = @splat(.init(0)),
 
             inline fn pieceOf(i: usize) usize {
+                if (sharing == .single) return 0;
                 return @bitSizeOf(usize) - @as(usize, @clz(i / fewest));
             }
             fn startOf(n: usize) usize {
@@ -98,7 +100,7 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
             fn piece(s: *const Shard, n: usize) []Atomic(u32) {
                 const start = startOf(n);
                 const slots: Slots = @ptrFromInt(s.pieces[n].load(.monotonic) +% start * @sizeOf(u32));
-                return slots[0..if (n == 0) fewest else start];
+                return slots[0..if (sharing == .single) s.size.load(.monotonic) else if (n == 0) fewest else start];
             }
             fn count(s: *const Shard) usize {
                 const size = s.size.load(.monotonic);
@@ -290,8 +292,15 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         fn grow(self: *Self, s: *Shard, size: u32) A.Error!void {
             const none: Atomic(u32) = .init(@bitCast(Entry{}));
             const n: usize = if (size == 0) 0 else Shard.pieceOf(size);
-            const more = try self.arena.allocator().alloc(Atomic(u32), if (size == 0) fewest else size);
+            const more = try self.arena.allocator().alloc(Atomic(u32), if (size == 0) fewest else if (sharing == .single) 2 * size else size);
             @memset(more, none);
+            if (sharing == .single) {
+                const old: []Atomic(u32) = if (size == 0) &.{} else s.piece(0);
+                s.pieces[0].store(@intFromPtr(more.ptr), .monotonic);
+                s.size.store(@intCast(more.len), .monotonic);
+                for (old) |*slot| self.again(s, slot.load(.monotonic));
+                return;
+            }
             // Freed before anything else is asked of this allocator, so an arena under it reuses the place.
             const old = try self.allocator().alloc(u32, size);
             defer self.allocator().free(old);
@@ -304,10 +313,11 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
             s.pieces[n].store(@intFromPtr(more.ptr) -% Shard.startOf(n) * @sizeOf(u32), .monotonic);
             for (0..n) |i| for (s.piece(i)) |*slot| slot.store(none.raw, .monotonic);
             s.size.store(@intCast(size + more.len), .release);
-            for (old) |word| {
-                const e: Entry = @bitCast(word);
-                if (e.id != empty) place(s, hash(self.get(e.id)), e.id);
-            }
+            for (old) |word| self.again(s, word);
+        }
+        fn again(self: *const Self, s: *Shard, word: u32) void {
+            const e: Entry = @bitCast(word);
+            if (e.id != empty) place(s, hash(self.get(e.id)), e.id);
         }
         fn place(s: *Shard, h: u64, id: u32) void {
             const mask = s.size.load(.monotonic) - 1;
