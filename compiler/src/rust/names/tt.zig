@@ -28,13 +28,19 @@ pub const View = struct {
             .span = .{ .buffer = self.buffer, .token = i },
             .edition = self.tokens.edition,
             .joint = self.joint(i),
+            .spacing = if (self.adjacent(i)) .joined else .alone,
         };
     }
 
     fn joint(self: View, i: u32) bool {
+        const tags = self.tokens.tags;
+        return i + 1 < tags.len and punctuation(tags[i + 1]) and self.adjacent(i);
+    }
+
+    fn adjacent(self: View, i: u32) bool {
         const starts = self.tokens.starts orelse return false;
         const tags = self.tokens.tags;
-        if (i + 1 >= tags.len or !punctuation(tags[i + 1])) return false;
+        if (i + 1 >= tags.len) return false;
         const size = self.word(i).len + @as(usize, if (tags[i] == .raw_ident) 2 else 0);
         return starts[i + 1] - starts[i] == size;
     }
@@ -94,7 +100,7 @@ fn isClose(tag: Tag) bool {
     return tag == .r_paren or tag == .r_brace or tag == .r_bracket;
 }
 
-fn punctuation(tag: Tag) bool {
+pub fn punctuation(tag: Tag) bool {
     return @backingInt(tag) >= @backingInt(Tag.comma) and @backingInt(tag) <= @backingInt(Tag.caret_eq);
 }
 

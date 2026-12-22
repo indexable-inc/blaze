@@ -976,7 +976,7 @@ pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.
     s.start(failure);
     const saved = try s.a.dupe(@TypeOf(s.active.items[0]), s.active.items[mark..]);
     try s.end(mark, o);
-    try s.into(other, try s.temp(.unit, o));
+    try s.into(other, try s.temp(s.result(other), o));
     try s.end(mark, o);
     try s.active.appendSlice(s.a, saved);
     s.finish(.unreachable_, o);

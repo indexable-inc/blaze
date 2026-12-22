@@ -78,6 +78,11 @@ pub const Parser = struct {
                 if (entry == .expr_2021 and (p.word("_") or p.tag() == .kw_const)) return p.fail("expected 2021 expression");
                 return expr.expr(p);
             },
+            .arm_expr => {
+                const value = try expr.stmtExpr(p);
+                if (p.tag() != .comma and p.tag() != .eof and p.tag() != .r_brace and !expr.withBlock(p, value)) return p.fail("expected a comma after an arm");
+                return value;
+            },
             .ty => return @import("types.zig").ty(p),
             .whole_ty => try @import("types.zig").ty(p),
             .pat => return @import("patterns.zig").pat(p),

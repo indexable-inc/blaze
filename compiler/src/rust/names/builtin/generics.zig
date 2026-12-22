@@ -162,7 +162,8 @@ pub fn projected(c: *const Crate, d: Def, p: Place, g: tree.Index, out: *Bytes, 
     if (g == .none or bound.len == 0) return;
     const t = c.ast(p.buffer);
     const generics = t.as(.generics, g);
-    if (generics.params.len == 0) return;
+    // Only a type parameter has projections. Without one, a field's type may also be a macro call.
+    if (!types(c, p, g)) return;
     var visit: Projections = .{
         .c = c,
         .d = d,
@@ -272,7 +273,7 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
     const tt = @import("../tt.zig");
     const fixture = struct {
         fn read(_: std.mem.Allocator, _: Str) anyerror!Str {
-            return "macro_rules! make { ($v:ident,$ty:ty) => {pub struct S<'a, r#type: A<B<C>, X=u8> = Y, const N: usize = 1>(&'a [r#type; N], Wrap<r#type::Member<u8>>, (r#type::X,), <r#type as F>::Y) where r#type: D<'a, $ty>, <$v as F>::Y: D<u8>; } } make!(X,Option<u32>);";
+            return "macro_rules! make { ($v:ident,$ty:ty) => {pub struct S<'a, r#type: A<B<C>, X=u8> = Y, const N: usize = 1>(&'a [r#type; N], Wrap<r#type::Member<u8>>, (r#type::X,), <r#type as F>::Y) where r#type: D<'a, $ty>, <$v as F>::Y: D<u8>; } } make!(X,Option<u32>); macro_rules! word { () => { u8 } } pub struct L<'a>(&'a word!());";
         }
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -298,6 +299,11 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
     try args(&c, p, g, &out);
     try predicates(&c, p, g, &out);
     try projected(&c, d.def, p, g, &out, "M", "P");
+    const lent = (c.lookup(c.table.root, .types, try c.intern("L")) orelse return error.MissingTestStruct).def;
+    var none: Bytes = .empty;
+    const at = c.row(lent).place;
+    try projected(&c, lent, at, c.ast(at.buffer).as(.item_struct, at.node).generics, &none, "M", null);
+    try std.testing.expectEqual(0, none.items.len);
     const expected = try tt.lex(a, syms, "<'a,r#type:M+P+A<B<C>,X=u8>,const N:usize> M for S<'a,r#type,N> where r#type:D<'a,(Option<u32>)>,<X as F>::Y:D<u8>,r#type::Member<u8>:M+P,r#type::X:M+P", .rust2021);
     const actual = try tt.lex(a, syms, out.items, .rust2021);
     try std.testing.expectEqualSlices(@import("../../syntax/tokens.zig").Tag, expected.tokens.tags, actual.tokens.tags);
