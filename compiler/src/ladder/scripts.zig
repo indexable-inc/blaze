@@ -54,6 +54,8 @@ const Live = struct {
     /// False leaves out macro crates that have no program yet.
     compiles_macros: bool,
     compiled: usize = 0,
+    /// How many outputs readers can use.
+    committed: usize = 0,
     /// The pinned library's directory.
     base: S,
     workers: ?*pool.WorkPool,
@@ -221,6 +223,7 @@ const Live = struct {
 
     /// Readers move to these outputs. They stay with a store that has more until this run is over.
     fn commit(l: *Live, over: bool) !void {
+        l.committed = l.ran.count();
         var store = l.builder.store;
         store.count = l.ran.count();
         // Until the run is over some roots still wait.
@@ -323,7 +326,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, compiles_macros: bool, top: us
     const user = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
     const bin = try std.process.executableDirPathAlloc(io, keep);
     var builder = try host.images.Builder.install(keep, io, store_dir, try path.join(keep, &.{ user, ".blaze", "bin", "blaze" }), try path.join(keep, &.{ bin, "blaze-host-worker" }), try path.join(keep, &.{ bin, "blaze-rustc" }), try path.join(keep, &.{ bin, "libblaze-macro-host.dylib" }));
-    builder.store.native = try host_program.Compiler.digest(keep, io);
+    builder.store.native = try host_program.Compiler.digest(keep);
     var cache = try builder.store.cached(keep, false);
     // The library and the unpacked crates never change under a finished path.
     cache.immutable = true;
@@ -373,7 +376,10 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, compiles_macros: bool, top: us
                     continue;
                 },
             });
-            if (!(try live.replay(a, i, &plan)).waits) continue;
+            const waits = (try live.replay(a, i, &plan)).waits;
+            // Other checkouts read what is done, and a long run may be stopped.
+            if (live.ran.count() >= live.committed + 25) try live.commit(false);
+            if (!waits) continue;
             waiting.items[left] = i;
             left += 1;
         }

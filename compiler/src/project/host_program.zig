@@ -22,10 +22,16 @@ pub const Compiler = struct {
     stored: S,
     workers: ?*WorkPool,
 
-    /// Everything that changes a program besides its own source.
-    pub fn digest(a: A, io: Io) ![32]u8 {
+    /// Raise it when a program that is already stored may do something wrong, so
+    /// that every script is compiled again. A script's meaning does not depend on
+    /// this compiler, so its own build is not an input: naming it here would
+    /// compile every script again after each edit.
+    const version = "native-program-v1";
+
+    /// What changes the meaning of a program besides its own source.
+    pub fn digest(a: A) ![32]u8 {
         var h = std.crypto.hash.Blake3.init(.{});
-        cache.add(&h, &try cache.fileHash(io, Dir.cwd(), try std.process.executablePathAlloc(io, a)));
+        cache.add(&h, version);
         cache.add(&h, try session.pinned(a));
         return cache.finish(&h);
     }

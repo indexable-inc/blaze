@@ -77,9 +77,30 @@ pub const Image = struct {
     program: ?host.Program = null,
 };
 
+/// Identifies an output by what the script said and wrote, never by the tools
+/// that ran it. Crates above it would otherwise get new ids, and be compiled
+/// again, with each build of the worker or the probe. The directory's name
+/// follows the tools too, so it counts only as a place.
+fn said(stdout: S, out: S, generated: *const Digest) Digest {
+    var h = Hash.init(.{});
+    var parts = std.mem.splitSequence(u8, stdout, out);
+    while (parts.next()) |part| add(&h, part);
+    add(&h, generated);
+    return finish(&h);
+}
+
+test "rust.host an output is the same whichever tools ran the script" {
+    const t = std.testing;
+    const tree: Digest = @splat(1);
+    const first = said("cargo:root=/h/out-1/x\n", "/h/out-1", &tree);
+    try t.expectEqual(first, said("cargo:root=/h/out-2/x\n", "/h/out-2", &tree));
+    try t.expect(!std.mem.eql(u8, &first, &said("cargo:root=/h/out-1/y\n", "/h/out-1", &tree)));
+    try t.expect(!std.mem.eql(u8, &first, &said("cargo:root=/h/out-1/x\n", "/h/out-1", &@splat(2))));
+}
+
 const Transcript = @import("records.zig").Transcript;
-/// Raise it when `Cache.inputs` or `Store.image` puts other parts into a key.
-pub const version = "script-v1";
+/// Raise it when `Cache.inputs`, `said` or `Store.image` puts other parts into a key.
+pub const version = "script-v2";
 const Record = struct { result: host.Output, generated: Digest };
 pub const Cache = struct {
     arena: A,
@@ -182,11 +203,7 @@ pub const Cache = struct {
             const transcript = Transcript{ .generated = generated, .stdout = result.stdout, .stderr = result.stderr };
             try transcript.publish(dir, io, key);
         }
-        var h = Hash.init(.{});
-        add(&h, &result.digest);
-        add(&h, &key);
-        add(&h, &generated);
-        result.digest = finish(&h);
+        result.digest = said(result.stdout, out, &generated);
         try self.records.put(self.arena, key, .{ .result = result, .generated = generated });
         return result;
     }
