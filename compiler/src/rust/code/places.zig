@@ -265,7 +265,10 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
     const id = @backingInt(p.local) * lower.stride;
     if (homes[id].base != ssa.NONE) return;
     const t = c.body.locals[@backingInt(p.local)].ty;
-    if (lower.wide(t) or slices.fat(c.ts, t)) {
+    if (c.ts.tag(t) == .fn_def or t == ty.Ty.unit) {
+        // Even a zero-sized borrow requires a non-null address.
+        homes[id].base = try c.b.stackAlloc(1, 1);
+    } else if (lower.wide(t) or slices.fat(c.ts, t)) {
         const base = try c.b.stackAlloc(16, if (lower.wide(t)) 16 else 8);
         homes[id] = .{ .base = base, .size = 8 };
         homes[id + 1] = .{ .base = base, .size = 8, .offset = 8 };

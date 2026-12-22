@@ -88,7 +88,7 @@ pub const Frame = struct {
             if ((try records.lookup(self.table, elem)).info.metadata != .none) return error.GapMetadata;
             return elem;
         }
-        if (self.ts.tag(elem) == .ptr or self.ts.tag(elem) == .ref) return elem;
+        if (self.ts.tag(elem) == .ptr or self.ts.tag(elem) == .ref or self.ts.tag(elem) == .fn_def or self.ts.tag(elem) == .fn_ptr or elem == ty.Ty.unit) return elem;
         if (self.ts.tag(elem) == .array) {
             _ = try self.array(elem);
         } else _ = try Int.storage(self.ts, elem);
@@ -524,7 +524,14 @@ pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, 
     defer frame.elements.deinit(a);
 
     for (locals, 0..) |_, i| try frame.live(i);
-    for (args, 1..) |value, i| try frame.write(.{ .address = locals[i].?, .t = body.locals[i].ty }, value);
+    for (args, 1..) |value, i| {
+        const t = body.locals[i].ty;
+        if (t == ty.Ty.unit or ts.tag(t) == .fn_def) {
+            if (value != 0) return error.InvalidZeroSizedArgument;
+            continue;
+        }
+        try frame.write(.{ .address = locals[i].?, .t = t }, value);
+    }
     try frame.run(&remaining, bodies, 0);
     const ret = try frame.place(.of(.ret));
     return if (ret.t == ty.Ty.unit or ts.tag(ret.t) == .fn_def) 0 else frame.read(ret);

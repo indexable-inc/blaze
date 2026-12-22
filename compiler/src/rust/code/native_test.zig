@@ -408,15 +408,7 @@ test "rust.code direct calls pass word tails and return both limbs" {
         try map.put(a, item, .{ .id = id, .signature = sig });
         var native_caller = caller;
         if (count == 33) {
-            const ptr = try ts.make(.{ .fn_ptr = .{ .regions = 0, .sig = sig } });
-            const temp: g.Place = .of(@fromBackingInt(3));
-            const blocks = try a.dupe(g.BlockInfo, caller.blocks);
-            native_caller.locals = try std.mem.concat(a, g.LocalInfo, &.{ caller.locals, &.{.{ .ty = ptr, .mutable = false, .origin = origin }} });
-            native_caller.statements = &.{.{ .assign = .{ .place = temp, .value = .{ .cast = .{ .kind = .reify_fn, .value = blocks[0].terminator.call.callee, .ty = ptr } } } }};
-            native_caller.statement_origins = &.{origin};
-            blocks[0].statements.len = 1;
-            blocks[0].terminator.call.callee = .{ .copy = temp };
-            native_caller.blocks = blocks;
+            try @import("dispatch.zig").throughTemporary(a, ts, &native_caller, item, sig);
         }
         const entry = try module.addFunction(a, try api.lowerWith(a, ts, &native_caller, .{ .instances = &map }));
         for (module.functions.items) |*f| try @import("../../ir/opt/validate.zig").validateFunc(a, f, &module);
@@ -436,7 +428,7 @@ test "rust.code direct calls pass word tails and return both limbs" {
             const result = run(x, y);
             const sum: u128 = x *% ((count + 1) / 2) +% y *% (count / 2);
             defer _ = scratch.reset(.retain_capacity);
-            const expected = try api.evaluator.evalProgram(scratch.allocator(), ts, &native_caller, &.{ x, y }, &bodies, count + 4 + @as(u32, @intFromBool(count == 33)));
+            const expected = try api.evaluator.evalProgram(scratch.allocator(), ts, &native_caller, &.{ x, y }, &bodies, count + 4 + @as(u32, @intCast(native_caller.statements.len)));
             try t.expectEqual(sum * sum, expected);
             try t.expectEqual(expected, result);
         }

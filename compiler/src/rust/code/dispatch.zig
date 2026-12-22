@@ -273,3 +273,20 @@ test "rust.code reify a function item from a lowered source program" {
     const run = try code.getFn(*const fn () callconv(.c) i32, 0);
     try std.testing.expectEqual(@as(i32, 37), run());
 }
+
+pub fn throughTemporary(a: std.mem.Allocator, ts: ty.Types, native_caller: *g.Body, item: ty.Ty, sig: ty.Sig) !void {
+    const origin = native_caller.locals[0].origin;
+    const ptr = try ts.make(.{ .fn_ptr = .{ .regions = 0, .sig = sig } });
+    const temp: g.Place = .of(@fromBackingInt(3));
+    const blocks = try a.dupe(g.BlockInfo, native_caller.blocks);
+    const local: g.Place = .of(@fromBackingInt(4));
+    native_caller.locals = try std.mem.concat(a, g.LocalInfo, &.{ native_caller.locals, &.{ .{ .ty = ptr, .mutable = false, .origin = origin }, .{ .ty = item, .mutable = false, .origin = origin } } });
+    native_caller.statements = try a.dupe(g.Statement, &.{
+        .{ .assign = .{ .place = local, .value = .{ .use = blocks[0].terminator.call.callee } } },
+        .{ .assign = .{ .place = temp, .value = .{ .cast = .{ .kind = .reify_fn, .value = .{ .move = local }, .ty = ptr } } } },
+    });
+    native_caller.statement_origins = try a.dupe(@TypeOf(origin), &.{ origin, origin });
+    blocks[0].statements.len = 2;
+    blocks[0].terminator.call.callee = .{ .copy = temp };
+    native_caller.blocks = blocks;
+}
