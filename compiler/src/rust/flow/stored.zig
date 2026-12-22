@@ -102,8 +102,8 @@ pub const Family = struct {
         var arena = std.heap.ArenaAllocator.init(backing);
         defer arena.deinit();
         for ([2][]const Stored{ (&f.body)[0..1], f.children }) |list| for (list) |*s| {
-            _ = try s.open(arena.allocator());
-            for (s.promoted) |x| _ = try x.open(arena.allocator());
+            try s.opens(arena.allocator());
+            for (s.promoted) |x| try x.opens(arena.allocator());
         };
     }
 
@@ -154,8 +154,10 @@ pub const Stored = struct {
     promoted: []const *const Stored,
     bytes: []const u8,
     lens: [columns.len]u32,
-    /// What the columns ask of the arguments. Null for a body that only one instance has.
+    /// What the columns ask of the arguments. Null for a body that only one instance has, which asks the columns.
     questions: ?*const questions.Questions = null,
+    /// `bytes` are in the memory of `Database.passing`, and the instance frees them. They are empty from then on.
+    passed: bool = false,
     /// The file that has `bytes`, with numbers of its own. No image has one.
     from: ?*portable.Record = null,
 
@@ -197,6 +199,7 @@ pub const Stored = struct {
     }
 
     pub fn open(s: *const Stored, a: A) !Columns {
+        if (s.passed and s.bytes.len == 0) return error.GapPassedBody;
         if (s.from) |record| {
             var reading: portable.Record.Reading = .{ .of = record };
             var r = reading.reader(s.bytes);
@@ -226,6 +229,34 @@ pub const Stored = struct {
         inline for (columns) |name| @field(out, name) = @field(opened, name);
         return out;
     }
+
+    /// `s` was read from a file, so no instance frees it.
+    fn opens(s: *const Stored, a: A) portable.Record.Error!void {
+        _ = s.open(a) catch |err| switch (err) {
+            error.GapPassedBody => unreachable,
+            else => |e| return e,
+        };
+    }
+
+    /// `body` for the one instance that has it.
+    pub fn take(s: *const Stored, a: A, passing: anytype) !g.Body {
+        const out = try s.body(a);
+        if (s.passed and passing.?.last()) s.free(passing.?.a);
+        return out;
+    }
+
+    /// With its constants.
+    fn drop(s: *const Stored, a: A) void {
+        if (s.passed) s.free(a);
+        for (s.promoted) |x| if (x.passed) x.free(a);
+    }
+
+    fn free(s: *const Stored, a: A) void {
+        // A stored answer is read by many and changed only here.
+        const it: *Stored = @constCast(s);
+        a.free(it.bytes);
+        it.bytes = &.{};
+    }
 };
 
 /// `in_const`: see `bodies.twice`. `error.Cycle` when the graph of `d` is what asks.
@@ -243,6 +274,14 @@ pub fn declared(ts: ty.Types, q: *Worker, d: Def) !ty.Ty {
         .const_, .assoc_const, .anon_const, .static => try q.typeOf(d),
         .global_asm => .never,
         else => error.GapGraphOwner,
+    };
+}
+
+/// What the value of the constant `d` holds, for all of its arguments.
+pub fn keeps(q: *Worker, d: Def) query.Error!query.Keeps {
+    return switch ((try graph(q, d, false)).*) {
+        .family => |f| f.body.head.keeps,
+        .fault, .refused => q.failed(d, error.GapFaultedBody),
     };
 }
 
@@ -294,30 +333,78 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
     var children: std.ArrayList(g.Body) = .empty;
     return switch (try flow.family(a, ts, q, solved, &body.h, &body.t, output, q.db.crates[d.crate].options.edition, checks, &children, .whole)) {
         .fault => |f| .{ .fault = f },
-        .body => |b| .{ .family = try keep(q.a, if (q.db.passing) |p| if (p.until == .file) p.a else q.a else q.a, a, .{ .global = ts.global }, q, b, children.items) },
+        .body => |b| .{ .family = try keep(q.a, if (q.db.passing) |p| switch (p.until) {
+            .file => .{ .settles = p.a },
+            .readers => if (!in_const and try once(q, d)) .{ .once = p.a } else .stays,
+        } else .stays, a, .{ .global = ts.global }, q, b, children.items) },
     };
 }
 
-/// The family in memory of its own, with its columns in that of `passing`, without what only the checks read. `ts` makes types that live as long.
-pub fn keep(a: A, passing: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body, children: []const g.Body) !Family {
-    const rest = try a.alloc(Stored, children.len);
-    for (children, rest) |child, *slot| slot.* = try own(a, passing, scratch, ts, q, child);
-    return .{ .body = try own(a, passing, scratch, ts, q, body), .children = rest };
+/// Whether a program that is made of the graph of `d` reads it for one instance and nothing else. Lifetimes make no
+/// instances, and each closure inside has one where the function has.
+fn once(q: *Worker, d: Def) !bool {
+    if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) return false;
+    const params = try q.generics(d);
+    for (0..params.count()) |i| if (params.at(@intCast(i)).sort != .region) return false;
+    // Any number of constants can call it.
+    return bodies.twice(q, d) or !try constant(q, d);
 }
 
-fn own(a: A, passing: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body) !Stored {
+/// Whether a constant may be able to call the function `d`, as `constItem` has it, for some arguments.
+fn constant(q: *Worker, d: Def) !bool {
+    if ((try q.signature(d)).constness == .const_) return true;
+    if (q.kind(d) != .assoc_fn) return false;
+    const owner = q.parent(d) orelse return false;
+    return switch (q.kind(owner)) {
+        .impl => if ((try q.impl(owner)).trait) |header| header.constness == .const_ else false,
+        .trait => (try q.trait(owner)).flags.const_,
+        else => false,
+    };
+}
+
+/// Frees the graphs that no instance came for. Nobody asks `db` any more.
+pub fn empty(db: *@import("../items/mod.zig").CrateDatabase) void {
+    const passing = db.passing orelse return;
+    if (passing.until == .file) return;
+    for (0..db.memo.rows) |row| {
+        const answer = db.memo.found(.graph, row) orelse continue;
+        const known: *const Graph = @ptrCast(@alignCast(answer.body));
+        if (known.* != .family) continue;
+        known.family.body.drop(passing.a);
+        for (known.family.children) |*child| child.drop(passing.a);
+    }
+}
+
+/// How long the columns are needed.
+pub const Room = union(enum) {
+    /// As long as the answer.
+    stays,
+    /// Until a file has them.
+    settles: A,
+    /// Until the one instance is made, which needs no stored questions.
+    once: A,
+};
+
+/// The family in memory of its own, without what only the checks read. `ts` makes types that live as long.
+pub fn keep(a: A, room: Room, scratch: A, ts: ty.Types, q: *Worker, body: g.Body, children: []const g.Body) !Family {
+    const rest = try a.alloc(Stored, children.len);
+    for (children, rest) |child, *slot| slot.* = try own(a, room, scratch, ts, q, child);
+    return .{ .body = try own(a, room, scratch, ts, q, body), .children = rest };
+}
+
+fn own(a: A, room: Room, scratch: A, ts: ty.Types, q: *Worker, body: g.Body) !Stored {
     // Every promoted constant can name every other one, so all of them hold the same list.
     const promoted = try a.alloc(*const Stored, body.promoted.len);
     for (body.promoted, promoted) |inner, *slot| {
         const kept = try a.create(Stored);
-        kept.* = try alone(a, passing, scratch, ts, q, inner.*, promoted);
+        kept.* = try alone(a, room, scratch, ts, q, inner.*, promoted);
         slot.* = kept;
     }
-    return alone(a, passing, scratch, ts, q, body, promoted);
+    return alone(a, room, scratch, ts, q, body, promoted);
 }
 
 /// The body in memory of its own, with its questions.
-pub fn alone(a: A, passing: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body, promoted: []const *const Stored) !Stored {
+pub fn alone(a: A, room: Room, scratch: A, ts: ty.Types, q: *Worker, body: g.Body, promoted: []const *const Stored) !Stored {
     var out = body;
     out.annotations = &.{};
     out.written = &.{};
@@ -325,6 +412,15 @@ pub fn alone(a: A, passing: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Bod
     out.frozen = &.{};
     out.promoted = &.{};
     if (bodies.lent(out)) return error.GapUnsettledBody;
+    const passing = switch (room) {
+        .stays => a,
+        .settles => |p| p,
+        .once => |p| {
+            var stored = try Stored.of(a, p, scratch, out, promoted);
+            stored.passed = true;
+            return stored;
+        },
+    };
     var stored = try Stored.of(a, passing, scratch, out, promoted);
     const asked = try a.create(questions.Questions);
     asked.* = try .of(a, passing, scratch, &try questions.list(scratch, ts, q, &out));

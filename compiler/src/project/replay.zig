@@ -26,6 +26,8 @@ pub const Uses = struct {
         by: ?[32]u8,
         /// It is there, and what it said is not.
         without_output: bool = false,
+        /// Its place in the plan.
+        unit: u32 = 0,
     } = &.{},
     /// Set when a program was there and its output was not: then any later run can bring it.
     unsettled: ?S = null,
@@ -155,15 +157,15 @@ pub const Replay = struct {
     fn used(self: *const Replay, a: A, found: host.Cache.Collected) !Uses {
         var programs: std.ArrayList(std.meta.Elem(@FieldType(Uses, "programs"))) = .empty;
         var unsettled = false;
-        for (found.scripts, found.outputs) |script, output| if (script) |id| {
+        for (found.scripts, found.outputs, 0..) |script, output, i| if (script) |id| {
             const by = try self.store.compiled(a, id);
             const without_output = by != null and output == null;
-            try programs.append(a, .{ .id = id, .by = by, .without_output = without_output });
+            try programs.append(a, .{ .id = id, .by = by, .without_output = without_output, .unit = @intCast(i) });
             unsettled = unsettled or without_output;
         };
-        for (found.macros) |crate| if (crate) |digest| {
+        for (found.macros, 0..) |crate, i| if (crate) |digest| {
             const id = host.images.macroProgram(digest);
-            try programs.append(a, .{ .id = id, .by = try self.store.compiled(a, id) });
+            try programs.append(a, .{ .id = id, .by = try self.store.compiled(a, id), .unit = @intCast(i) });
         };
         return .{ .programs = programs.items, .unsettled = if (unsettled) try self.store.readyText(a) else null };
     }

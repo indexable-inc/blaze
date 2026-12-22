@@ -16,6 +16,7 @@ const methods = @import("methods.zig");
 const unused = @import("unused.zig");
 pub const orphan = overlap.orphan;
 pub const coherence = overlap.coherence;
+pub const runnable = @import("entry.zig").check;
 const Member = overlap.Member;
 const Members = overlap.Members;
 const propagate = overlap.propagate;
@@ -242,8 +243,12 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     });
     if (q.langOf(tr.def)) |item| switch (item) {
         .plain_data, .zeroable => try @import("bytes.zig").check(q, d, i, item == .plain_data),
-        .copy => try @import("copy.zig").check(q, d, i),
-        .drop, .async_drop => try @import("destructor.zig").check(q, d, i),
+        .copy => try @import("fieldwise.zig").check(q, d, i, .copy),
+        .const_param_ty => try @import("fieldwise.zig").check(q, d, i, .const_param_ty),
+        .drop, .async_drop => {
+            try @import("destructor.zig").check(q, d, i);
+            if (item == .drop) try @import("fieldwise.zig").check(q, d, i, .drop);
+        },
         else => {},
     };
 }

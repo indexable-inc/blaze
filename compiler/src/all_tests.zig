@@ -191,6 +191,7 @@ comptime {
     _ = @import("rust/items/generics.zig");
     _ = @import("rust/items/index.zig");
     _ = @import("rust/items/lower.zig");
+    _ = @import("rust/items/processor.zig");
     _ = @import("rust/items/tests.zig");
     _ = @import("rust/layout/mod.zig");
     _ = @import("rust/layout/query.zig");
@@ -282,6 +283,7 @@ comptime {
     _ = @import("rust/tests/effects.zig");
     _ = @import("rust/tests/flow.zig");
     _ = @import("rust/tests/flow/adjust.zig");
+    _ = @import("rust/tests/flow/constant.zig");
     _ = @import("rust/tests/flow/drops.zig");
     _ = @import("rust/tests/flow/facts.zig");
     _ = @import("rust/tests/flow/format.zig");
@@ -302,6 +304,7 @@ comptime {
     _ = @import("rust/tests/mono/coerce.zig");
     _ = @import("rust/tests/mono/coroutine.zig");
     _ = @import("rust/tests/mono/dispatch.zig");
+    _ = @import("rust/tests/mono/intel.zig");
     _ = @import("rust/tests/mono/intrinsics.zig");
     _ = @import("rust/tests/mono/record.zig");
     _ = @import("rust/tests/mono/vectors.zig");

@@ -40,7 +40,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 | `export PATH=<checkout>/tools/bin:$PATH` | `zig` that queues heavy builds machine-wide: four test builds (`HEAVY=n`), three `ladder` builds, one optimised build (`-Doptimize`) at a time |
 | `tools/join.sh BRANCH...` | merge branches one at a time, all tests after each; one that breaks a test is left out and named |
 | `KEEP=60 tools/bin/zig-trim DIR` | delete the oldest Zig cache entries of a `compiler/` checkout; do this when the disk is short, `du` counts shared blocks twice |
-| `tools/join-check.sh LEDGER` | before a join of branches is pushed: check on 4 systems, all tests, 60 most used crates + a sample of 100 against the last full score |
+| `tools/join-check.sh LEDGER` | before a join of branches is pushed: check on 4 systems, all tests, 300 most used crates through borrow checking, 60 + a sample of 100 to code, against the last full score |
 | `tools/round.sh OUT` | one scoring round over all merged branches: every stage, library + top 300 (`ALL=1`: 5,000); after the first only crates that failed and a tenth of the rest (`FULL=1` before a landing: all), ok/gap/wrong per function, blockers with places; rustc's must-fail tests; exit 1 when a function was lost or a refused program is now accepted |
 | `tools/commands.sh OUT [A-B]` | `blaze check` and `build` on the crates of those ranks: where they differ from the score (`LEDGER=F`: from that one); time and instructions cold, warm, after an edit |
 | `blaze-ladder ~/.blaze/ui/*/tests/ui[/DIR or /FILE.rs] --rung=reject` | rustc's own programs that must not compile: refused with the same code and line, or ACCEPTED (unsound, each listed). Run it on the directory of the check you change: 5-25 s |
@@ -83,7 +83,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - Codegen or kernels: + `zig build test-bench`. OS, install, release: + ReleaseFast.
 - CI: every PR, macOS + Linux + Windows. Draft PR = how to test a system you lack. Diff failures against `main`.
 - Rust code: `blaze`, never `cargo`; `rustc` only as an oracle. Native `blaze check`: exit 0 = checked, 1 = program errors, 2 = incomplete. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
-- Mac: heavy builds go through the queue in `tools/bin/zig`; on battery it and the scripts wait for power (`tools/bin/mains`; use CI). Never wait idle on a build.
+- Mac: one heavy process per worker (build, tests or score), scores `--jobs=4` at most. `tools/bin/zig` queues builds; it and the scripts wait for mains power and a third of memory spare (`tools/bin/mains`; call it before a built ladder; on battery use CI). Never wait idle on a build.
 
 ## Code
 

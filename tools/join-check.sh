@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # What a join of branches must pass before it is pushed. About 15 minutes on a busy Mac; a full round comes later.
-# Usage: tools/join-check.sh LEDGER [OUT]     LEDGER: the last full score. JOBS=6 threads. RUNG=code.
-# 1. `zig build check` for four systems. 2. Both halves of the test suite. 3. The 60 most used crates and the 100 of
-# tools/sample100.txt, compared with LEDGER: every function that it had and this checkout lost is named.
-# The 60 alone once missed two crates that a join had begun to refuse; the library alone once missed a crash.
+# Usage: tools/join-check.sh LEDGER [OUT]     LEDGER: the last full score. JOBS=4 threads.
+# 1. `zig build check` for four systems. 2. Both halves of the test suite. 3. A program that an unoptimised and an
+# optimised compiler build in turn (tools/two-modes.sh). 4. Compared with LEDGER, where every function that it had and
+# this checkout lost is named: the 300 most used crates through the borrow checker, and to machine code the 60 most used
+# and the 100 of tools/sample100.txt. A smaller choice once missed a refused nom and a crash.
 set -euo pipefail
-{ [ $# -ge 1 ] && [ -f "$1" ]; } || { sed -n '2,7p' "$0" >&2; exit 2; }
+{ [ $# -ge 1 ] && [ -f "$1" ]; } || { sed -n '2,8p' "$0" >&2; exit 2; }
 here=$(cd "$(dirname "$0")/.." && pwd)
 base=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 out=${2:-/tmp/blaze-join-check}; rm -rf "$out"; mkdir -p "$out"; out=$(cd "$out" && pwd)
@@ -30,16 +31,21 @@ stage "tests" $fast $tests
 rg --no-filename '^FAIL' "$out/fast" "$out/native" | sort -u | head -20 || true
 zig build ladder-score --prefix "$out/build" > "$out/build.log" 2>&1 || { tail -20 "$out/build.log"; exit 1; }
 ladder=$out/build/bin/blaze-ladder
-score() { # NAME ARGS...
-    local name=$1; shift
-    "$ladder" "$@" --rung="${RUNG:-code}" --ledger="$out/$name.ledger" --jobs="${JOBS:-6}" </dev/null > "$out/$name" 2>&1 || true
+zig build ladder-dev --prefix "$out/dev" > "$out/dev.log" 2>&1 || { tail -20 "$out/dev.log"; exit 1; }
+mains; "$here/tools/two-modes.sh" "$out/dev/bin/blaze-ladder-dev" "$ladder" > "$out/modes" 2>&1 & modes=$!
+stage "two builds read each other's store" $modes
+score() { # NAME RUNG ARGS...
+    local name=$1 rung=$2; shift 2
+    mains
+    "$ladder" "$@" --rung="$rung" --ledger="$out/$name.ledger" --jobs="${JOBS:-4}" </dev/null > "$out/$name" 2>&1 || true
     [ -f "$out/$name.ledger" ] || { echo "FAIL $name: no ledger"; tail -5 "$out/$name"; bad=1; return; }
     if "$ladder" --compare-part "$base" "$out/$name.ledger" > "$out/$name.worse" 2>&1; then echo "ok   $name"
     else echo "FAIL $name"; rg '^(LOST|UNLOADED)' -A3 "$out/$name.worse" | cut -c1-200 | sed -n '1,30p' || true; bad=1; fi
     tail -1 "$out/$name.worse"
 }
 # A crate that waits for the output of a build script is named and judged as far as it goes.
-score sample --score --crates="$here/tools/sample100.txt" --without-outputs
-score top --score --ranks=1-60 --without-outputs
+score most flow --score --ranks=1-300 --without-outputs
+score sample code --score --crates="$here/tools/sample100.txt" --without-outputs
+score top code --score --ranks=1-60 --without-outputs
 echo "details: $out"
 exit $bad

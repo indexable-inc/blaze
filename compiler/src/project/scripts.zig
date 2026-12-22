@@ -25,14 +25,14 @@ const A = std.mem.Allocator;
 const path = std.fs.path;
 
 /// Why a script has no output, or a macro crate no program.
-pub const Refusal = struct { id: S, script: S, err: S, detail: S };
+pub const Refusal = host.images.Refusal;
 
 /// A script with an output: `unit` while its plan is at hand, and then whether a system library is missing for it, so
 /// that its output is for checking only.
 pub const Ran = struct { unit: ?usize, checking: bool = false };
 
 /// The macro crates that a needed unit can call. One that is only checked needs no program, so an edit makes none.
-fn calledMacros(a: A, units: []const Unit, needed: []const bool) ![]const bool {
+fn calledMacros(a: A, units: []const Unit, needed: []const bool) ![]bool {
     const called = try a.alloc(bool, units.len);
     @memset(called, false);
     for (units, needed) |unit, wanted| if (wanted) for (unit.dependencies) |dep| {
@@ -132,6 +132,8 @@ pub const Command = struct {
     published: Replay,
     own: ?Place = null,
     making: *Making,
+    /// A published macro crate without a stored program is a named fault, and not made. That can take minutes a crate.
+    stored_macros: bool = false,
 
     /// Null when nothing here can confine a script.
     pub fn open(a: A, io: Io, corpus: S, home: S, workers: *pool.WorkPool, w: *Io.Writer) !?Command {
@@ -225,6 +227,9 @@ pub const Command = struct {
         const making = self.making;
         var why: []const S = &.{};
         const called = try calledMacros(a, plan.units, plan.needed);
+        if (self.stored_macros) for (called, plan.units) |*yes, unit| {
+            yes.* = yes.* and !isPublished(self.published.store, base, unit);
+        };
         if (try self.lacks(a, plan, called, found, base)) {
             const mine = for (plan.units, plan.needed) |unit, needed| {
                 if (needed and !isPublished(self.published.store, base, unit)) break true;
@@ -349,7 +354,7 @@ pub const Live = struct {
             try l.refusals.put(l.keep, id, kept);
             break :blk kept;
         };
-        try l.meet(index, r);
+        try l.meet(index, id, r);
         return true;
     }
 
@@ -359,8 +364,9 @@ pub const Live = struct {
         return path.join(l.a, &.{ l.at(l.units[index]).store.home, "refused", name });
     }
 
-    fn meet(l: *Live, index: usize, r: Refusal) !void {
+    fn meet(l: *Live, index: usize, id: [32]u8, r: Refusal) !void {
         try l.met.append(l.keep, r);
+        try l.at(l.units[index]).store.refuse(l.a, id, r);
         l.why[index] = try std.mem.concat(l.a, u8, &.{ r.script, ": ", r.err, if (r.detail.len == 0) "" else ": ", r.detail });
     }
 
@@ -549,7 +555,8 @@ pub const Live = struct {
     fn refuse(l: *Live, index: usize, id: [32]u8, name: S, err: anyerror, detail: S) !void {
         const r: Refusal = .{ .id = try std.fmt.allocPrint(l.keep, "{x}", .{&id}), .script = name, .err = @errorName(err), .detail = try gist(l.keep, detail) };
         try l.refusals.put(l.keep, id, r);
-        try l.meet(index, r);
+        // For readers, who do not run anything.
+        try l.meet(index, id, r);
         // The cache remembers how a run ended.
         if (host.Final.of(err) != null) return;
         // Anything else can go another way next time, and so can what was compiled without it.

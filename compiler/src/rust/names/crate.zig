@@ -60,6 +60,8 @@ pub const Options = struct {
     id: ids.Crate,
     read: modules.Read,
     edition: ids.Edition,
+    /// It is to run, so it needs a `main`.
+    program: bool = false,
     /// What `file!()` and `Location` print for a file below a directory. Null prints the path as it was read.
     printed: ?Printed = null,
     deps: []const Dependency = &.{},
@@ -193,6 +195,10 @@ pub const Crate = struct {
     /// Where the walk that expands macros now is, for the macros that a builtin expands in its own arguments.
     reader: @import("builtin/scope.zig").Reader = .items,
     current: Snapshot = .{},
+    /// What `sites` is to a definition, for each item that has none, and for the end of each module that is no block.
+    /// Only for a crate that `options.again` keeps.
+    stops: Map(Place, Snapshot) = .empty,
+    ends: Map(Def, Snapshot) = .empty,
     frames: List(Frame) = .empty,
     sites: List(Snapshot) = .empty,
     history: Map(Key, List(Change)) = .empty,
@@ -930,9 +936,11 @@ pub fn build(a: A, o: Options) !Crate {
     try files.ask(c.scratch, &first, .root(o.file));
     const p = try c.source(first, .{ .file = o.file });
     const node = c.ast(p.buffer).as(.root, p.node);
-    const m = try attrs_mod.read(&c, p, node.attrs);
-    _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, m orelse .{});
-    if (m) |flags| {
+    // A crate that its own `#![cfg]` turns off is an empty one, with the library and a test harness as any other.
+    const on = try attrs_mod.read(&c, p, node.attrs);
+    _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, on orelse .{});
+    {
+        const flags = on orelse @as(@typeInfo(@TypeOf(on)).optional.child, .{});
         if (!flags.no_core and !flags.no_implicit_prelude) for (o.libraries) |lib| {
             const meta = lib.metadata.items[0];
             if (flags.no_std and !meta.no_core) continue;
@@ -955,7 +963,7 @@ pub fn build(a: A, o: Options) !Crate {
                 } else try c.fault(p, .gap, "edition prelude");
             }
         };
-        try @import("collect.zig").run(&c, p, node.items);
+        try @import("collect.zig").run(&c, p, if (on == null) .{} else node.items);
     }
     try c.finish();
     try c.settle();
@@ -1047,6 +1055,80 @@ test "rust.names a const closure and an unstable cfg need their feature" {
         try std.testing.expectEqual(case[2], c.faults().len);
         for (c.faults()) |f| try std.testing.expectEqual(defs.Code.feature_gate, f.code);
     }
+}
+
+test "rust.names a feature that a crate writes needs its gate" {
+    const fixture = struct {
+        threadlocal var text: Str = "";
+        fn read(_: A, _: Str) anyerror!Str {
+            return text;
+        }
+    };
+    const t = std.testing;
+    // Every verdict is rustc's.
+    for ([_]struct { Str, ?Str }{
+        .{ "#[coverage(off)] fn f(){}", "coverage_attribute" },
+        .{ "#[sanitize(address=\"off\")] fn f(){}", "sanitize" },
+        .{ "#[optimize(size)] fn f(){}", null },
+        .{ "#[rustc_dummy] fn f(){}", "rustc_attrs" },
+        .{ "#[cfg(false)] #[marker] trait A{}", null },
+        .{ "#[cfg(false)] mod a{auto trait A{}}", null },
+        .{ "auto trait A{}", "auto_traits" },
+        .{ "#[used(linker)] static A:u8=1;", "used_with_arg" },
+        .{ "#[used] static A:u8=1;", null },
+        .{ "#[doc(cfg(unix))] fn a(){}", "doc_cfg" },
+        .{ "#[cfg_attr(docsrs,doc(cfg(unix)))] fn a(){}", null },
+        .{ "#[repr(transparent)] union U{a:u8}", "transparent_unions" },
+        .{ "#[repr(transparent)] struct U{a:u8}", null },
+        .{ "extern \"C\"{type A;}", "extern_types" },
+        .{ "extern \"vectorcall\" fn f(){}", "abi_vectorcall" },
+        .{ "trait T{type A=u8;}", "associated_type_defaults" },
+        .{ "fn g(){#[track_caller] || {};}", "closure_track_caller" },
+        .{ "fn h(){} fn g(){h(#[track_caller] || {});}", "closure_track_caller" },
+        .{ "#![feature(stmt_expr_attributes)] fn g(){let _=#[track_caller] async {};}", "closure_track_caller" },
+        .{ "fn g(){#[track_caller] async move {};}", "closure_track_caller" },
+        .{ "#[track_caller] async fn g(){}", null },
+        .{ "fn g(){let _=#[allow(unused)] 1;}", "stmt_expr_attributes" },
+        .{ "fn g(){let _=(#[allow(unused)] 1);}", "stmt_expr_attributes" },
+        .{ "fn g(){let _=||#[allow(unused)] 1;}", "stmt_expr_attributes" },
+        .{ "fn g()->u8{#[allow(unused)] 1}", null },
+        .{ "fn f(x:u8)->u8{x} fn g(){f(#[allow(unused)] 1); let _=[#[allow(unused)] 1]; let _=(#[allow(unused)] 1,2);}", null },
+        .{ "macro_rules! m{($e:expr)=>{$e}} fn g(){let _=m!(#[allow(unused)] 1);}", "stmt_expr_attributes" },
+        .{ "macro_rules! m{($e:expr)=>{$e}} fn h(x:u8){} fn g(){h(m!(m!(#[allow(unused)] 1))); m!(#[allow(unused)] 1);}", null },
+        .{ "macro_rules! m{($e:expr)=>{if true {$e} else {1}}} fn g()->u8{m!(#[allow(unused)] {1})}", null },
+        .{ "macro_rules! m{($e:expr)=>{($e)}} fn g(){let _=m!(#[allow(unused)] 1);}", "stmt_expr_attributes" },
+        .{ "macro_rules! m{($e:expr)=>{$e}} fn g(){let _=m!(#[allow(unused)] 1u8).count_ones();}", null },
+        .{ "macro_rules! m{($e:expr)=>{$e}} fn g(){let _=m!(#[allow(unused)] (1,2)).0;}", "stmt_expr_attributes" },
+        .{ "fn h(x:u8){} fn g()->u8{h(match 1{#![allow(unused)] _=>1}); match 1{#![allow(unused)] _=>1}}", null },
+        .{ "fn g(){let _=match 1{#![allow(unused)] _=>1};}", "stmt_expr_attributes" },
+        .{ "macro_rules! concat{($($t:tt)*)=>{\"\"}} #[doc=concat!(a,keyword)] fn a(){}", null },
+        .{ "#[doc(alias=\"keyword\")] fn a(){}", null },
+        .{ "fn g(x:&[u8]){match x{[..3,..]=>{},_=>{}}}", null },
+        .{ "fn g(x:&[u8]){match x{[3..]=>{},_=>{}}}", "half_open_range_patterns_in_slices" },
+        .{ "fn f(x:f16){}", "f16" },
+        .{ "fn f(){let x=1f16;}", "f16" },
+        .{ "fn f(){let x=0x1f16;}", null },
+        .{ "struct f128; fn g(x:f128){}", null },
+        .{ "fn f(){let _=for<'a> |x:&'a u8|->(){};}", "closure_lifetime_binder" },
+    }) |case| for ([_]ids.Edition{ .rust2021, .blaze }) |edition| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        for ([_]bool{ false, true }) |enabled| {
+            const syms = try a.create(Symbols);
+            try syms.init(a);
+            fixture.text = if (enabled) try std.fmt.allocPrint(a, "#![feature({s})] {s}", .{ case[1] orelse continue, case[0] }) else case[0];
+            var c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = edition });
+            try @import("gates.zig").check(a, &c);
+            var got: ?Str = null;
+            for (c.faults()) |f| if (f.code == .feature_gate) {
+                got = f.text;
+            };
+            const want = if (enabled or edition == .blaze) null else case[1];
+            if (want) |w| try t.expectEqualStrings(w, got orelse return error.Accepted) else try t.expectEqual(null, got);
+        }
+    };
 }
 
 test "rust.names builtin dispatch uses declared keys and ignores local shadows" {

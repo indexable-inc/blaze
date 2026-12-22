@@ -52,6 +52,9 @@ fn fileBy(a: A, by: Digest) !S {
     return std.mem.concat(a, u8, &.{ "native-", (try hex(a, by))[0..16] });
 }
 
+/// Why `script` has no output, or a macro crate no program.
+pub const Refusal = struct { id: S, script: S, err: S, detail: S };
+
 pub const Store = struct {
     io: std.Io,
     home: S,
@@ -213,6 +216,27 @@ pub const Store = struct {
         try replace(self.io, try join(a, &.{ dir, "answers" }), try hex(a, given));
     }
 
+    /// Why `id` has nothing to read, if a run with these tools and this compiler tried.
+    pub fn refusal(self: Store, a: A, id: Digest) !?Refusal {
+        const text = Dir.cwd().readFileAlloc(self.io, try self.refusalFile(a, id), a, .limited(1 << 20)) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        return std.json.parseFromSliceLeaky(Refusal, a, text, .{}) catch error.CorruptHostStore;
+    }
+
+    /// It counts until there is something to read for `id`, so nothing has to take it back.
+    pub fn refuse(self: Store, a: A, id: Digest, why: Refusal) !void {
+        try Dir.cwd().createDirPath(self.io, try self.of(a, id));
+        try replace(self.io, try self.refusalFile(a, id), try std.json.Stringify.valueAlloc(a, why, .{}));
+    }
+
+    fn refusalFile(self: Store, a: A, id: Digest) !S {
+        var h = std.crypto.hash.Blake3.init(.{});
+        cache.add(&h, try self.makers(a));
+        return join(a, &.{ try self.of(a, id), try std.mem.concat(a, u8, &.{ "refused-", (try hex(a, cache.finish(&h)))[0..16] }) });
+    }
+
     /// The program that runs the macros of the crate with this identity.
     pub fn macrosOf(self: Store, a: A, crate: Digest) !?S {
         const id = macroProgram(crate);
@@ -229,7 +253,7 @@ pub const Store = struct {
     /// Opens a cache over the records. Closing `store` is the caller's.
     pub fn cached(self: Store, a: A, replay: bool) !cache.Cache {
         var h = std.crypto.hash.Blake3.init(.{});
-        cache.add(&h, try self.expanding(a));
+        cache.add(&h, macros.answers);
         cache.add(&h, macros.version);
         cache.add(&h, macros.program);
         return .{
@@ -669,6 +693,15 @@ test "rust.host a new macro library keeps the tools and the output directories o
     try t.expectEqualDeep(filled.native, try mine.compiled(a, id));
     try t.expectEqualDeep(filled.native, try theirs.compiled(a, id));
     try t.expectEqualStrings(try mine.program(a, id, filled.native.?), try theirs.program(a, id, filled.native.?));
+    try t.expect(!std.mem.eql(u8, try mine.expanding(a), try theirs.expanding(a)));
+    var caches: [2]cache.Cache = undefined;
+    for (&caches, [_]Store{ mine, theirs }) |*c, store| c.* = try store.cached(a, true);
+    defer for (caches) |c| c.store.?.close(t.io);
+    try t.expectEqualStrings(caches[0].macros, caches[1].macros);
+    // A refusal is of the tools and the compiler that met it.
+    try mine.refuse(a, id, .{ .id = "", .script = "a", .err = "HostGuestFailed", .detail = "no" });
+    try t.expectEqualStrings("no", (try theirs.refusal(a, id)).?.detail);
+    try t.expectEqual(null, try shimmed.refusal(a, id));
     for ([_]Store{ mine, theirs }, [_]S{ bridge.text ++ "2", "3 another bridge" }) |store, bytes| {
         try t.expectEqualStrings(bytes, try Dir.cwd().readFileAlloc(t.io, try store.macroLibrary(a), a, .unlimited));
     }

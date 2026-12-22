@@ -243,6 +243,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "simd_insert", Rule{ .vector = .insert } },
     .{ "simd_insert_dyn", Rule{ .vector = .insert } },
     .{ "simd_select", Rule{ .vector = .select } },
+    .{ "simd_select_bitmask", Rule{ .vector = .select_bits } },
     .{ "simd_masked_load", Rule{ .vector = .{ .memory = .masked_load } } },
     .{ "simd_masked_store", Rule{ .vector = .{ .memory = .masked_store } } },
     .{ "simd_gather", Rule{ .vector = .{ .memory = .gather } } },
@@ -285,15 +286,15 @@ pub fn find(q: anytype, d: Def) !?Rule {
     return error.GapIntrinsic;
 }
 
-/// The back end's own operation for this item, if a rewrite does not cover it.
-pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
+/// The back end's own operation for this item, if a rewrite does not cover it for a call in the body of `caller`.
+pub fn machine(queue: anytype, rule: Rule, key: T, caller: ?ids.Def) !?machine_ops.Binding {
     const ts = queue.ts;
     const op: machine_ops.Op = switch (rule) {
         .atomic => |kind| {
             try available(queue, kind, key);
             return .{ .atomic = try ordered(ts, kind, key) };
         },
-        .vector => |v| return if (try vectors.native(queue, v, key)) |op| .{ .vector = op } else null,
+        .vector => |v| return if (try vectors.native(queue, v, key, caller)) |op| .{ .vector = op } else null,
         .caller_location => .caller_location,
         .catch_panic => if (queue.panic == .unwind) blk: {
             try queue.personality(0);
@@ -320,10 +321,11 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
     return .{ .simple = op };
 }
 
-/// An x86-64 processor without `cmpxchg16b` has no instruction for sixteen bytes.
+/// An x86-64 processor without `cmpxchg16b` has no instruction for sixteen bytes. The library's function of
+/// that name swaps them on every such target, and its caller promises that the processor can.
 fn available(queue: anytype, kind: atomic.Kind, key: T) !void {
     const callee = queue.ts.get(key).fn_def;
-    if (kind == .fence or kind == .compiler_fence or !code.wide(queue.ts, queue.ts.items(callee.args)[0].term())) return;
+    if (kind == .fence or kind == .compiler_fence or kind == .compare_exchange or !code.wide(queue.ts, queue.ts.items(callee.args)[0].term())) return;
     for (queue.q.db.crates[callee.def.crate].options.cfg.values) |v| {
         if (std.mem.eql(u8, v.key, "target_has_atomic") and std.mem.eql(u8, v.value, "128")) return;
     }

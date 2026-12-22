@@ -602,16 +602,22 @@ fn attempt(c: anytype, s: anytype, pred: T, quantified: bool) anyerror!?Result {
     const cl = try c.lambda.get(c.ts.field(b.self, .closure, .def));
     if (@backingInt(cl.kind) > @backingInt(b.kind)) return solve.no(pred);
     const sig = c.ts.items(c.ts.field(cl.signature.sig, .sig, .tys));
-    const input = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(sig[0 .. sig.len - 1]) } });
+    var input = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(sig[0 .. sig.len - 1]) } });
     // Regions are erased here, so generality is a fact of the closure.
     if (quantified and cl.signature.regions == 0 and try erasedRegions(c.ts, input) != 0) return solve.no(pred);
     const args = try s.normalize(&b.input);
     if (args.status != .yes) return args;
+    // A variable of the closure's signature can stand for a type that names a projection, as the goal can.
+    const own = try s.normalize(&input);
+    if (own.status != .yes) return own;
     if (!try eq(&c.table, b.input, input)) return solve.no(pred);
     if (b.output) |*v| {
         const out = try s.normalize(v);
         if (out.status != .yes) return out;
-        if (!try eq(&c.table, v.*, sig[sig.len - 1].term())) return solve.no(pred);
+        var result = sig[sig.len - 1].term();
+        const made = try s.normalize(&result);
+        if (made.status != .yes) return made;
+        if (!try eq(&c.table, v.*, result)) return solve.no(pred);
     }
     return if (cl.known == .signature and b.kind != .fn_once) solve.ambiguous else solve.yes;
 }

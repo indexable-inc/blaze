@@ -1144,6 +1144,8 @@ pub fn Solver(comptime Q: type) type {
             // Only a direct call goes on with the chain: a goal in between ends cycles by itself.
             const above = s.rewriting;
             s.rewriting = null;
+            // A variable can be bound to an alias, which only the resolved term shows.
+            if (t.isLocal() and (try s.table.holds(t.*)).has_alias) t.* = try s.table.resolve(t.*);
             const flags = s.ts.flags(t.*);
             if (!flags.has_alias) return yes;
             const shared = !s.env.isLocal() and s.trace == null;

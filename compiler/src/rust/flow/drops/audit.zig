@@ -12,8 +12,9 @@ const A = std.mem.Allocator;
 const none = std.math.maxInt(u32);
 
 const Node = struct { t: ty.Ty, parent: u32, step: g.Projection, first: u32 = none, next: u32 = none, own: bool = true };
-/// What a path knows of one node. `known` is the variant that an enum is in.
-const Part = extern struct { live: u32 = 0, known: u32 = none };
+/// What a path knows of one node. `known` is the variant that an enum is in, and `not` has a bit for each of the first
+/// 32 that it is not in.
+const Part = extern struct { live: u32 = 0, known: u32 = none, not: u32 = 0 };
 /// A flag's value, or the enum whose discriminant a local holds.
 const Value = extern struct { tag: enum(u32) { unknown, flag, enumeration } = .unknown, v: u32 = 0 };
 
@@ -180,7 +181,7 @@ fn Audit(comptime Pass: type) type {
             const part = s.parts[id];
             if (s.opened(id)) {
                 if (part.live == 0) return false;
-                if (part.known == none) return true;
+                if (part.known == none) return part.not == 0 or try s.others(id);
                 if (s.ids.get(.{ .parent = id, .index = part.known, .kind = .variant })) |child| return s.owed(child);
                 for (try s.pass.fields(n.t, part.known)) |field| if (s.pass.droppable(field.term())) return true;
                 return false;
@@ -227,7 +228,9 @@ fn Audit(comptime Pass: type) type {
                             try s.use(v.rhs);
                         },
                         .aggregate => |v| try s.list(v.fields),
-                        .ref, .raw_ref, .thread_local, .discriminant, .size_of, .align_of, .runtime_check => {},
+                        .ref => |v| if (v.kind != .shared and v.kind != .fake) try s.lend(v.place),
+                        .raw_ref => |v| try s.lend(v.place),
+                        .thread_local, .discriminant, .size_of, .align_of, .runtime_check => {},
                     }
                     try s.write(x.place);
                     if (x.place.path.len != 0) return;
@@ -339,6 +342,31 @@ fn Audit(comptime Pass: type) type {
             if (s.work.items.len != 0) skip(.states);
         }
 
+        /// Whether a variant that is not ruled out has something to drop.
+        fn others(s: *S, id: u32) !bool {
+            const t = s.nodes.items[id].t;
+            if (comptime @TypeOf(s.pass.solver) == void) return true;
+            if (s.ts.tag(t) != .adt) return true;
+            for (0..(try s.pass.solver.q.adt(s.ts.get(t).adt.def)).variants.len) |i| {
+                if (excluded(s.parts[id], i)) continue;
+                for (try s.pass.fields(t, @intCast(i))) |f| if (s.pass.droppable(f.term())) return true;
+            }
+            return false;
+        }
+        fn excluded(part: Part, variant: u128) bool {
+            return variant < 32 and part.not >> @intCast(variant) & 1 != 0;
+        }
+        /// Who borrows a place to change it can put it in any variant.
+        fn lend(s: *S, p: g.Place) !void {
+            s.forget(try s.find(p, false) orelse return);
+        }
+        fn forget(s: *S, id: u32) void {
+            if (s.parts[id].live == 0) return;
+            s.parts[id] = .{ .live = 1 };
+            var child = s.nodes.items[id].first;
+            while (child != none) : (child = s.nodes.items[child].next) s.forget(child);
+        }
+
         fn branch(s: *S, x: @FieldType(g.Terminator, "switch_int")) !void {
             const value: Value = if (x.value == .copy and x.value.copy.path.len == 0) s.values[@backingInt(x.value.copy.local)] else .{};
             const targets = s.b.targets[x.targets.start..][0..x.targets.len];
@@ -352,13 +380,16 @@ fn Audit(comptime Pass: type) type {
                 if (x.otherwise) |t| try s.to(t);
                 return;
             };
-            const known = s.parts[id].known;
-            for (targets) |t| if (known == none or known == t.value) {
+            const was = s.parts[id];
+            defer s.parts[id] = was;
+            var not = was.not;
+            for (targets) |t| if ((was.known == none or was.known == t.value) and !excluded(was, t.value)) {
                 s.parts[id].known = @intCast(t.value);
                 try s.to(t.block);
-                s.parts[id].known = known;
+                if (t.value < 32) not |= @as(u32, 1) << @intCast(t.value);
             };
-            for (targets) |t| if (t.value == known) return;
+            for (targets) |t| if (t.value == was.known) return;
+            s.parts[id] = .{ .live = was.live, .known = was.known, .not = not };
             if (x.otherwise) |t| try s.to(t);
         }
     };

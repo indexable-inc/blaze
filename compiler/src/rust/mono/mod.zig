@@ -186,7 +186,7 @@ const Reveal = struct {
 };
 
 /// What item queries ask of the parts above them.
-pub const above: DB.Above = .{ .checked = &bodies.stored.compute, .graph = &flows.stored.compute, .revealed = &bodies.stored.revealed, .closures = &bodies.stored.closures, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .inert = &@import("../flow/build/promote.zig").inertConstant, .dismiss = &record.Store.dismiss };
+pub const above: DB.Above = .{ .checked = &bodies.stored.compute, .graph = &flows.stored.compute, .revealed = &bodies.stored.revealed, .closures = &bodies.stored.closures, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .keeps = &flows.stored.keeps, .dismiss = &record.Store.dismiss };
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
     // It remembers the bodies and the answers behind a value, so a value depends on all that the evaluator has read.
@@ -643,6 +643,7 @@ pub const Queue = struct {
         const ts = self.ts;
         var result = if (args == T.no_args) term else try fold.subst(ts, term, args);
         const open = ts.flags(result);
+        if (!(open.has_param or open.has_infer or open.has_placeholder or open.has_unevaluated or open.has_alias or open.has_region or open.has_err)) return result;
         if (open.has_param or open.has_infer or open.has_placeholder) {
             result = try fold.eraseAll(ts, result);
             const left = ts.flags(result);
@@ -736,7 +737,9 @@ pub const Queue = struct {
         const sig = try self.represent(signature.sig, f.args);
         const abi = self.ts.get(sig).sig.abi;
         const foreign_abi = if (abi == .empty) null else self.follows(abi);
-        if (abi != .empty and foreign_abi == null) {
+        // Of a convention that only the text knows, the text is all there is. Nothing but text can call it.
+        const custom = forward == null and !foreign and std.mem.eql(u8, q.text(abi), "custom") and (try self.dispatch.marksOf(self, f.def)).naked;
+        if (abi != .empty and foreign_abi == null and !custom) {
             if (!std.mem.eql(u8, q.text(abi), "llvm-intrinsic")) return error.GapAbi;
             self.out.fault = try std.fmt.allocPrint(self.a, "GapVendorIntrinsic {s}", .{try adapters.linkName(q, f.def)});
             return error.GapVendorIntrinsic;
@@ -908,7 +911,7 @@ pub const Queue = struct {
         const result = flows.family(self.scratch, self.ts, q, if (part == .instance) &self.solve_cache else &self.proof_cache, h, t, output, q.db.crates[d.crate].options.edition, checks, &children, part) catch |err| return self.refused(.flow, err);
         return switch (result) {
             .fault => |f| .{ .fault = f },
-            .body => |b| .{ .family = try flows.stored.keep(self.a, self.a, self.scratch, self.ts, q, b, children.items) },
+            .body => |b| .{ .family = try flows.stored.keep(self.a, .stays, self.scratch, self.ts, q, b, children.items) },
         };
     }
 
@@ -1628,6 +1631,11 @@ pub const Measurement = struct { backing: A, coverage: *Coverage, from: enum { c
 pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.WorkPool, out: *Product, measurement: ?Measurement) !void {
     var q = db.worker(db.types.allocator(), 0);
     defer bodies.stored.release(&q);
+    if (db.passing) |p| if (p.until == .readers and p.until.readers.programs == 0) return error.GapPassedBody;
+    defer if (db.passing) |*p| switch (p.until) {
+        .readers => |*r| r.programs -= 1,
+        .file => {},
+    };
     q.current = root.options.id;
     q.program_limit = recursion.ofCrate(root);
     // A query reports its own reason and returns only that it did.
@@ -1671,14 +1679,8 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     }
     var wrap = false;
     {
-        // The entry point can be private. Export lookup hides it.
-        const d = if (root.harness != Def.none) root.harness else named: {
-            const path = [_]ids.Symbol{try root.intern("main")};
-            const found = root.table.resolve(root.table.root, .values, &path, .scope) orelse return error.MissingMain;
-            if (found.unresolved != 0) return error.InvalidMain;
-            if (found.res != .def or q.kind(found.res.def) != .fn_) return error.InvalidMain;
-            break :named found.res.def;
-        };
+        // `items/entry.zig` says why, where the crate was checked.
+        const d = if (root.harness != Def.none) root.harness else try @import("../items/entry.zig").find(&q, root) orelse return error.MissingMain;
         if ((try q.generics(d)).count() != 0) return error.GenericMain;
         const sig = queue.ts.get((try q.signature(d)).sig).sig;
 
