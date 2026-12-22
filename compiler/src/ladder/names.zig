@@ -1,4 +1,5 @@
 //! zig build ladder -- --rung=names <package|directory of packages>...
+//! Pass the directory containing top5000.tsv to plan each root offline in download order.
 //! --names-root=<dir> permits sibling modules confined to a shared source tree.
 //! With that flag, path dependencies between the supplied packages are built
 //! first, sharing symbols. All other dependency edges remain explicit gaps.
@@ -11,6 +12,7 @@ const path = std.fs.path;
 const manifest = @import("../front/manifest.zig");
 const pool = @import("../fast/work_pool.zig");
 const now = @import("../accel/platform.zig").now;
+const graph = @import("../rust/package/mod.zig");
 const names = @import("../rust/names/crate.zig");
 const cfg = @import("../rust/names/cfg.zig");
 const Edition = @import("../rust/ids.zig").Edition;
@@ -150,6 +152,10 @@ const Result = struct {
         if (m.dependencies.items.len != deps.items.len) try self.count(keep, "gap: dependency graph");
         const scripted = if (m.package.build) |script| script.len != 0 else try hasFile(io, try path.join(a, &.{ pkg.root, "build.rs" }));
         if (scripted) try self.count(keep, "gap: build outputs");
+        try self.report(keep, &c);
+    }
+
+    fn report(self: *Result, keep: A, c: *const names.Crate) !void {
         for (c.faults()) |fault| {
             const code = @tagName(fault.code);
             switch (fault.code) {
@@ -223,6 +229,58 @@ const Session = struct {
 const Lane = struct {
     scratch: std.heap.ArenaAllocator,
     keep: std.heap.ArenaAllocator,
+    cache: ?graph.Cache = null,
+
+    fn planned(l: *Lane, pkg: Package, r: *Result) !void {
+        const a = l.scratch.allocator();
+        const keep = l.keep.allocator();
+        const cache = &l.cache.?;
+        const units = try graph.plan(a, cache, pkg.root, .{});
+        const root = for (units, 0..) |u, i| {
+            if (std.mem.eql(u8, u.package.dir, pkg.root) and u.target.kind == .lib) break i;
+        } else return error.MissingLibraryTarget;
+        const need = try a.alloc(bool, root + 1);
+        @memset(need, false);
+        need[root] = true;
+        var n = root + 1;
+        while (n != 0) {
+            n -= 1;
+            if (!need[n]) continue;
+            for (units[n].dependencies) |dep| {
+                if (dep.unit >= n) return error.InvalidBuildOrder;
+                need[dep.unit] = true;
+            }
+        }
+        const crates = try a.alloc(?names.Crate, need.len);
+        @memset(crates, null);
+        const symbols = try newSymbols(a);
+        const previous = current;
+        defer current = previous;
+        current = .{ .io = cache.io, .base = pkg.base };
+        for (units[0..need.len], need, 0..) |u, required, i| {
+            if (!required or u.target.kind == .proc_macro) continue;
+            var deps: std.ArrayList(names.Dependency) = .empty;
+            for (u.dependencies) |dep| {
+                if (crates[dep.unit]) |*other| {
+                    try deps.append(a, .{ .name = dep.extern_name, .crate = other });
+                } else if (i == root) try r.count(keep, "gap: proc macro dependency");
+            }
+            var set = cfg.appleSilicon;
+            set.features = u.features;
+            const env = try a.alloc(@import("../rust/names/builtin.zig").Env, u.env.len);
+            for (env, u.env) |*out, v| out.* = .{ .key = v.name, .value = v.value };
+            const start = now();
+            crates[i] = try names.build(a, .{ .id = @fromBackingInt(@as(u32, @intCast(i))), .symbols = symbols, .file = u.root, .read = Reader.read, .edition = u.edition, .cfg = set, .deps = deps.items, .env = env, .name = u.crate_name });
+            if (i != root) continue;
+            r.ns = now() - start;
+            const c = &crates[i].?;
+            r.bytes = c.bytes;
+            r.resolved = c.resolved;
+            r.total = c.total;
+            if (u.build_script != null) try r.count(keep, "gap: build outputs");
+            try r.report(keep, c);
+        }
+    }
 };
 
 const Batch = struct {
@@ -236,6 +294,12 @@ const Batch = struct {
         _ = lane.scratch.reset(.retain_capacity);
         const result = &self.results[i];
         result.* = .{};
+        if (lane.cache != null) {
+            lane.planned(self.packages[i], result) catch |err| {
+                result.failed = err;
+            };
+            return;
+        }
         result.measure(lane.scratch.allocator(), lane.keep.allocator(), self.io, self.packages[i], null, 0) catch |err| {
             result.failed = err;
         };
@@ -259,7 +323,27 @@ const Cluster = struct {
 
 pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, jobs: u32, w: *Io.Writer) !u8 {
     var packages: std.ArrayList(Package) = .empty;
-    for (roots) |root| try collect(a, io, root, &packages);
+    var corpus: ?[]const u8 = null;
+    if (roots.len == 1 and names_root == null) {
+        const dir = try Io.Dir.cwd().realPathFileAlloc(io, roots[0], a);
+        const tsv = try path.join(a, &.{ dir, "top5000.tsv" });
+        if (try hasFile(io, tsv)) {
+            corpus = dir;
+            const src = try path.join(a, &.{ dir, "src" });
+            const rows = try Io.Dir.cwd().readFileAlloc(io, tsv, a, .limited(16 << 20));
+            var lines = std.mem.tokenizeAny(u8, rows, "\r\n");
+            while (lines.next()) |line| {
+                if (std.mem.indexOfAny(u8, line, "/\\") != null) return error.BadCorpusRow;
+                const first = std.mem.indexOfScalar(u8, line, '\t') orelse return error.BadCorpusRow;
+                const last = std.mem.lastIndexOfScalar(u8, line, '\t').?;
+                const name = try std.fmt.allocPrint(a, "{s}-{s}", .{ line[0..first], line[last + 1 ..] });
+                try packages.append(a, .{ .root = try path.join(a, &.{ src, name }), .base = src });
+            }
+        }
+    }
+    if (corpus == null) for (roots) |root| {
+        try collect(a, io, root, &packages);
+    };
     if (packages.items.len == 0) return error.EmptyCorpus;
 
     if (names_root) |root| {
@@ -273,6 +357,9 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
     defer lease.release();
     const lanes = try a.alloc(Lane, if (names_root != null) 1 else lease.pool.threadCount());
     for (lanes) |*lane| lane.* = .{ .scratch = .init(std.heap.smp_allocator), .keep = .init(std.heap.smp_allocator) };
+    if (corpus) |dir| for (lanes) |*lane| {
+        lane.cache = .{ .a = lane.keep.allocator(), .io = io, .src_dir = packages.items[0].base, .index_dir = try path.join(a, &.{ dir, "index" }) };
+    };
     defer for (lanes) |*lane| {
         lane.scratch.deinit();
         lane.keep.deinit();
@@ -304,7 +391,7 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
         }
     }
     std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
-    try w.print("names: {d}/{d} crates fully expanded and resolved, {d}/{d} paths resolved in {d} measured crates (Apple silicon, no features)\n", .{ passed, results.len, sum.resolved, sum.total, measured });
+    try w.print("names: {d}/{d} crates fully expanded and resolved, {d}/{d} paths resolved in {d} measured crates (Apple silicon, {s})\n", .{ passed, results.len, sum.resolved, sum.total, measured, if (corpus != null) "planned features" else "no features" });
     try w.print("wall {d:.2} ms on {d} workers, {d} bytes", .{ @as(f64, @floatFromInt(elapsed)) / 1e6, lanes.len, sum.bytes });
     if (sum.ns != 0) {
         const rate = @as(f64, @floatFromInt(sum.bytes)) * 1000 / @as(f64, @floatFromInt(sum.ns));
