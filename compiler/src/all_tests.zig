@@ -68,6 +68,7 @@ comptime {
     _ = @import("ladder/ledger.zig");
     _ = @import("ladder/mod.zig");
     _ = @import("ladder/names.zig");
+    _ = @import("ladder/reject.zig");
     _ = @import("ladder/render.zig");
     _ = @import("ladder/score.zig");
     _ = @import("ladder/team.zig");
@@ -85,6 +86,7 @@ comptime {
     _ = @import("rust/body/lower/sugar.zig");
     _ = @import("rust/body/mod.zig");
     _ = @import("rust/body/passes/mod.zig");
+    _ = @import("rust/body/passes/patterns.zig");
     _ = @import("rust/body/passes/product.zig");
     _ = @import("rust/code/arrays.zig");
     _ = @import("rust/code/atomic_test.zig");
@@ -153,7 +155,9 @@ comptime {
     _ = @import("rust/layout/variants.zig");
     _ = @import("rust/layout/widths.zig");
     _ = @import("rust/map.zig");
+    _ = @import("rust/mono/callable.zig");
     _ = @import("rust/mono/dispatch.zig");
+    _ = @import("rust/mono/intrinsics.zig");
     _ = @import("rust/mono/native.zig");
     _ = @import("rust/mono/vectors.zig");
     _ = @import("rust/names/attrs.zig");

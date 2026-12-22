@@ -92,6 +92,10 @@ pub fn value(c: *Context, r: graph.Rvalue, signed: bool) !Pair {
         },
         .cast => |x| {
             if (x.kind == .float_to_int) return @import("floats.zig").toWide(c, x.value, signed);
+            if (x.kind == .expose_address) {
+                try @import("places.zig").thinWith(c.ts, try c.operandType(x.value), c.records);
+                return .{ .lo = try @import("floats.zig").bits(b, try c.operand(x.value), .u64), .hi = try b.constU64(0) };
+            }
             if (x.kind != .int_to_int) return error.GapCast;
             if (wide(try c.operandType(x.value))) return c.pair(x.value);
             const from = try c.integer(x.value);
