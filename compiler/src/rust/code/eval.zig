@@ -343,7 +343,7 @@ pub const Frame = struct {
                 } else try self.write(dst, result.bits);
             },
             .unary => |u| {
-                if (u.op == .ptr_metadata) return self.write(dst, try slices.evalLen(self, u.value));
+                if (u.op == .ptr_metadata) return slices.evalMetadata(self, dst, u.value);
                 const v = try self.operand(u.value);
                 if (Float.of(v.t)) |float| {
                     if (u.op != .neg or dst.t != v.t) return error.InvalidFloatOperation;

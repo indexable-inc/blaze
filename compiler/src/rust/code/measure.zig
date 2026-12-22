@@ -139,3 +139,19 @@ pub fn evaluate(f: *eval.Frame, fact: Fact, dest: eval.Slot, args: []const g.Ope
     try f.consume(args[0], src);
     try f.write(dest, if (fact == .size) m.size else m.alignment);
 }
+
+/// The same facts from a vtable's own address.
+pub fn emitTable(c: *lower.Context, fact: Fact, dest: places.Slot, args: []const g.Operand) !void {
+    if (args.len != 1) return error.CallArity;
+    if (dest.t != ty.Ty.prim(.usize) or try c.operandType(args[0]) != try slices.vtableWord(c.ts)) return error.InvalidIntrinsic;
+    try dest.put(c, try (Native{ .b = c.b, .beside = try c.operand(args[0]) }).header(fact));
+}
+
+pub fn evaluateTable(f: *eval.Frame, fact: Fact, dest: eval.Slot, args: []const g.Operand) !void {
+    if (args.len != 1) return error.CallArity;
+    const src = try f.pointerOperand(args[0]);
+    if (src.t != try slices.vtableWord(f.ts)) return error.InvalidIntrinsic;
+    const vtable = try f.mem.readPointer(src.address, src.by(8));
+    try f.consume(args[0], src);
+    try f.write(dest, try (Evaluated{ .frame = f, .vtable = vtable }).header(fact));
+}

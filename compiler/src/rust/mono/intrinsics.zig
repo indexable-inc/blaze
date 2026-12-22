@@ -7,6 +7,7 @@ const ty = @import("../types/ty.zig");
 const ids = @import("../ids.zig");
 const code = @import("../code/lower.zig");
 const layouts = @import("../layout/mod.zig");
+const slices = @import("../code/slices.zig");
 const types = @import("../types/mod.zig");
 const fold = types.fold;
 const g = @import("../flow/graph.zig");
@@ -29,6 +30,8 @@ pub const Rule = union(enum) {
     value_fact: @import("../code/measure.zig").Fact,
     /// Where a field of a variant of the type argument starts.
     field_offset,
+    /// The same, read from the vtable of an object.
+    table_fact: @import("../code/measure.zig").Fact,
     check: @FieldType(g.Rvalue, "runtime_check"),
     read,
     write,
@@ -108,6 +111,8 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "align_of", Rule{ .fact = .alignment } },
     .{ "size_of_val", Rule{ .value_fact = .size } },
     .{ "align_of_val", Rule{ .value_fact = .alignment } },
+    .{ "vtable_size", Rule{ .table_fact = .size } },
+    .{ "vtable_align", Rule{ .table_fact = .alignment } },
     .{ "needs_drop", Rule{ .fact = .drops } },
     .{ "blaze_variant_index", Rule{ .fact = .variant } },
     .{ "blaze_variant_discriminant", Rule{ .fact = .variant_value } },
@@ -256,6 +261,7 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
         .caller_location => .caller_location,
         .distance => .pointer_distance,
         .raw_equal => .raw_equal,
+        .table_fact => |fact| if (fact == .size) .vtable_size else .vtable_alignment,
         .volatile_load => .volatile_load,
         .volatile_store => .volatile_store,
         .unaligned_volatile_load => .unaligned_volatile_load,
@@ -421,7 +427,7 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => return error.InvalidIntrinsic,
             inline .bits, .vector => |op| op.arity(),
             .fact, .check, .valid, .type_id, .type_name => 0,
             .skip => args.len,
@@ -431,7 +437,7 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => unreachable,
             .vector => |op| {
                 try vectors.lower(r, queue, block, op, args, c.dest, dest);
                 return r.jump(block, c);
@@ -517,12 +523,24 @@ pub const Rewrite = struct {
                 const tagged = r.ts.tag(t) == .adt and (try queue.q.adt(r.ts.get(t).adt.def)).kind == .enum_;
                 break :blk if (tagged) .{ .discriminant = place } else try number(r.ts, dest, 0);
             },
-            .metadata => .{ .unary = .{ .op = .ptr_metadata, .value = args[0] } },
+            .metadata => blk: {
+                const plain: g.Rvalue = .{ .unary = .{ .op = .ptr_metadata, .value = args[0] } };
+                if (try r.metadata(queue, try r.typeOf(args[0])) != .vtable) break :blk plain;
+                const word = try r.temporary(block, try slices.vtableWord(r.ts), plain);
+                break :blk try r.transmute(queue, .{ .copy = word }, dest);
+            },
             .raw_ptr => blk: {
                 if (r.ts.tag(dest) != .ptr) return error.GapRawPointerKind;
                 const p = r.ts.get(dest).ptr;
                 if (try r.typeOf(args[1]) == T.unit) break :blk .{ .cast = .{ .kind = .ptr_to_ptr, .value = args[0], .ty = dest } };
-                break :blk .{ .aggregate = .{ .kind = .{ .raw_ptr = .{ .pointee = p.ty, .mutability = p.mutability } }, .fields = c.args } };
+                var fields = c.args;
+                if (try r.metadata(queue, dest) == .vtable) {
+                    const t = try slices.vtableWord(r.ts);
+                    const word = try r.temporary(block, t, try r.transmute(queue, args[1], t));
+                    fields = .{ .start = @intCast(r.operands.items.len), .len = 2 };
+                    try r.operands.appendSlice(r.a, &.{ args[0], .{ .copy = word } });
+                }
+                break :blk .{ .aggregate = .{ .kind = .{ .raw_ptr = .{ .pointee = p.ty, .mutability = p.mutability } }, .fields = fields } };
             },
             .element => blk: {
                 var at = try r.home(block, args[1]);
