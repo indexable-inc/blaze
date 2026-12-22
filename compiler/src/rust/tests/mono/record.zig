@@ -217,12 +217,14 @@ test "rust.mono a program on a shared layer proves its own borrows, and not thos
         var l: Library = undefined;
         try l.init(shared, 4);
         defer l.deinit();
-        const beside = "#![no_core] use entry::*; " ++ wrong ++ "pub fn middle()->i32 {*long(&3,&4)}";
+        const beside = "#![no_core] use entry::*; " ++ wrong ++ "fn keep<T:'static>(x:T) {} fn hold<'a>(x:&'a i32,y:&'static i32)->i32 {keep(y); *x} pub fn sound()->i32 {hold(&4,&5)} pub fn middle()->i32 {*long(&3,&4)}";
         if (common) try l.addMiddle(beside, &budget, 1 << 30) else try l.addBeside(beside);
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var product: mono.Product = .{};
+        // What a type asks of a lifetime is proved with the borrows.
+        try l.expect("fn f()->i32{sound()}", 4);
         if (common) try l.expect("fn f()->i32{middle()}", 3) else try t.expectError(error.FlowFault, l.program(a, "fn f()->i32{middle()}", &product));
         product = .{};
         try t.expectError(error.FlowFault, l.program(a, wrong ++ "fn f()->i32{*long(&3,&4)}", &product));
