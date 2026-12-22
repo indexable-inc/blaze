@@ -190,6 +190,13 @@ pub fn publish(a: A, module: *const ssa.Module) !jit.JitArena {
     return publishAbi(a, module, host_abi);
 }
 
+/// The targets whose code a test on this host can run and call. Zig has Apple's convention only on Apple systems.
+pub const callable: []const Target = switch (host.cpu.arch) {
+    .aarch64 => if (host.os.tag.isDarwin()) &.{ .apple_arm64, .aapcs64 } else &.{.aapcs64},
+    .x86_64 => &.{ .sysv, .win64 },
+    else => &.{},
+};
+
 // `.c` is the host's convention, so it calls code built for any other target wrongly.
 pub fn callerConvention(comptime target: Target) std.lang.CallingConvention {
     return switch (target) {
