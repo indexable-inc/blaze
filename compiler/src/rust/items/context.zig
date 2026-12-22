@@ -1,6 +1,6 @@
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
-const query = @import("query.zig");
+const query = @import("../types/query.zig");
 const Def = @import("../ids.zig").Def;
 
 pub const Context = struct {

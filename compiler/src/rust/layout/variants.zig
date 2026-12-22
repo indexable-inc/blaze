@@ -3,7 +3,7 @@
 //! can cross a boundary with code it compiled.
 const std = @import("std");
 const layout = @import("mod.zig");
-const Repr = @import("../items/query.zig").Adt.Repr;
+const Repr = @import("../types/query.zig").Adt.Repr;
 const A = std.mem.Allocator;
 const Layout = layout.Layout;
 const Niche = layout.Niche;

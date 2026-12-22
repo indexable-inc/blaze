@@ -2,7 +2,7 @@
 //! no impl exists, and none can be written.
 const std = @import("std");
 const ty = @import("../ty.zig");
-const LangItem = @import("../../items/query.zig").LangItem;
+const LangItem = @import("../query.zig").LangItem;
 const Status = @import("root.zig").Status;
 
 const Shape = struct {

@@ -247,7 +247,7 @@ fn expectOwed(decl: []const u8, cases: []const Case) !void {
         errdefer std.debug.print("{s}\n", .{case.source});
         var buf: [4096]u8 = undefined;
         const text = try std.fmt.bufPrint(&buf, "{s}{s}", .{ case.source, decl });
-        try std.testing.expectEqual(case.owed, try @import("solve/source_test.zig").owes(text, !case.sound));
+        try std.testing.expectEqual(case.owed, try @import("../tests/solve.zig").owes(text, !case.sound));
     }
 }
 

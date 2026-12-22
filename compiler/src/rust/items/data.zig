@@ -7,7 +7,7 @@ const Tag = @import("../syntax/tokens.zig").Tag;
 const ty = @import("../types/ty.zig");
 const Context = @import("context.zig").Context;
 const paths = @import("paths.zig");
-const query = @import("query.zig");
+const query = @import("../types/query.zig");
 const Error = query.Error;
 const Adt = query.Adt;
 

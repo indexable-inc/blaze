@@ -514,7 +514,7 @@ test "rust.flow direct universal returns through aliases and transitive constrai
         pub fn predicates(q: @This(), _: ids.Def) ![]const T {
             return q.bounds;
         }
-        pub fn signature(q: @This(), _: ids.Def) !@import("../../items/query.zig").Signature {
+        pub fn signature(q: @This(), _: ids.Def) !@import("../../types/query.zig").Signature {
             return .{ .sig = q.sig, .regions = 0, .has_self = false, .constness = .not };
         }
         pub fn typeOf(_: @This(), _: ids.Def) !T {

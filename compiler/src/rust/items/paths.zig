@@ -7,7 +7,7 @@ const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const lo = @import("lower.zig");
 const Context = @import("context.zig").Context;
-const Error = @import("query.zig").Error;
+const Error = @import("../types/query.zig").Error;
 const Def = ids.Def;
 const Index = tree.Index;
 pub const TraitRef = struct { def: Def, args: ty.List };
@@ -234,7 +234,7 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
     var cursor = q.projection;
     while (cursor) |frame| : (cursor = frame.parent) {
         if (frame.owner == d and frame.subject == subject and frame.name == name) {
-            try q.faults.append(q.a, .{ .def = d, .reason = "recursive projection bound", .path = try q.a.dupe(@import("cache.zig").Step, q.stack.items) });
+            try q.faults.append(q.a, .{ .def = d, .reason = "recursive projection bound", .path = try q.a.dupe(@import("../types/cache.zig").Step, q.stack.items) });
             return error.Cycle;
         }
     }

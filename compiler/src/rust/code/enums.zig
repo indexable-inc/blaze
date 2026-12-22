@@ -260,7 +260,7 @@ pub fn evalDiscriminant(frame: *eval.Frame, s: eval.Slot) !u128 {
 }
 
 const Def = @import("../ids.zig").Def;
-const items = @import("../items/query.zig");
+const items = @import("../types/query.zig");
 const Database = struct {
     def: items.Adt,
     elem: ty.Ty,

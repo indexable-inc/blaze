@@ -5,13 +5,13 @@ const defs = @import("../names/defs.zig");
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
 const Symbols = @import("../symbols.zig").Symbols;
-pub const query = @import("query.zig");
+pub const query = @import("../types/query.zig");
 const idx = @import("index.zig");
 const Def = ids.Def;
 const A = std.mem.Allocator;
 const Error = query.Error;
 pub const check = @import("check.zig");
-pub const cache = @import("cache.zig");
+pub const cache = @import("../types/cache.zig");
 
 pub fn Database(comptime Names: type) type {
     return struct {
@@ -97,7 +97,7 @@ pub fn Database(comptime Names: type) type {
             expansion: ?struct { owner: Def, depth: usize, buffer: ids.Buffer } = null,
             projection: ?*const @import("paths.zig").Projection = null,
             evaluator: ?*@import("../mono/mod.zig").Queue = null,
-            holding: @import("../ext/effects/holding.zig").Holding = .{},
+            holding: @import("holding.zig").Holding = .{},
 
             pub fn fail(q: *Q, d: Def, reason: []const u8) Error {
                 q.faults.append(q.a, .{ .def = d, .reason = reason }) catch return error.OutOfMemory;
