@@ -576,6 +576,23 @@ test "rust.body a macro in a body names an associated type of the function's par
     }) |text| try std.testing.expectEqual(null, try check(macro ++ text ++ defs));
 }
 
+test "rust.body a macro takes the word self from its caller" {
+    const defs = " struct V(u8); #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait C{} impl C for u8{}";
+    const macro = "macro_rules! m{(&$s:ident=>$e:expr)=>{fn f(&$s)->u8{$e}}; (mut $s:ident=>$e:expr)=>{fn f(mut $s)->u8{$s.0=1;$e}}; ($s:ident=>$e:expr)=>{fn f($s:&Self)->u8{$e}}} ";
+    inline for (.{
+        "impl V{m!{&self=>self.0}}",
+        "impl V{m!{mut self=>self.0}}",
+        "impl V{m!{self=>self.0}}",
+    }) |text| try std.testing.expectEqual(null, try check(macro ++ text ++ defs));
+}
+
+test "rust.body an inherent impl that failed is in doubt only for types its crate may extend" {
+    const dep = "#[lang=\"sized\"] pub trait S{} struct G; impl G<u8>{pub fn a(&self)->u8{0}} pub struct H;";
+    try std.testing.expectEqual(null, try across(dep, "fn f(x:&M)->u8{x.a()} struct M; impl M{fn a(&self)->u8{0}}"));
+    try std.testing.expectEqual(null, try across(dep, "fn f(x:&u8)->u8{x.a()} trait T{fn a(&self)->u8;} impl T for u8{fn a(&self)->u8{0}}"));
+    try std.testing.expectError(error.IncompleteInherentImpl, across(dep, "fn f(x:&dep::H)->u8{x.a()}"));
+}
+
 test "rust.body a deref step that is not taken owes nothing" {
     const defs = " #[lang=\"sized\"] trait S{} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;} trait Ar{type I;} struct V<A:Ar>(A); impl<A:Ar> D for V<A>{type Target=[A::I]; fn deref(&self)->&[A::I]{loop{}}} impl<A:Ar> V<A>{fn new()->V<A>{loop{}} fn grow(&mut self,_:usize){}}";
     try std.testing.expectEqual(null, try check("fn f<A:Ar>(n:usize)->V<A>{let mut v=V::new(); v.grow(n); v}" ++ defs));
