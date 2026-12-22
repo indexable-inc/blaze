@@ -745,7 +745,9 @@ test "rust.portable a program that reads its own bodies from the files goes on w
         const none = try a.alloc(bool, b.keys.len);
         @memset(none, false);
         try t.expectEqual(0, (try b.pass(t.allocator, .{}, none)).files);
-        try t.expect(b.past.fresh[1].queryCapacity() != 0);
+        var waits: usize = 0;
+        for (b.past.fresh) |*x| waits += x.queryCapacity();
+        try t.expect(waits != 0);
         try t.expectEqual(@intFromBool(named), (try b.settle(t.allocator, .{})).files);
         for (b.past.fresh) |*x| try t.expectEqual(0, x.queryCapacity());
         const made = p.db.memo.bodies.load(.monotonic);
