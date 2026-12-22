@@ -566,7 +566,7 @@ test "rust.names builtin dispatch uses declared keys and ignores local shadows" 
 test "rust.names explicit sysroot externs and hygienic macro roots preserve visibility" {
     const fixture = struct {
         fn read(_: A, file: Str) !Str {
-            if (std.mem.eql(u8, file, "legacy")) return "#![no_std] use provider::X; mod sub {use provider::X; fn f(_:X) {}}";
+            if (std.mem.eql(u8, file, "legacy")) return "#![no_std] use provider::X; mod sub {use provider::X; fn f(_:X, _:provider::X) {}}";
             if (std.mem.eql(u8, file, "provider")) return
             \\#![no_core] pub struct X; pub mod pre { pub mod rust_2015 {} pub mod rust_2021 {} }
             \\#[prelude_import] use crate::pre::rust_2021::*;
@@ -580,6 +580,11 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
             \\    macro_rules! call { ($($_:tt)*) => { fn inside() { $crate::inner::local() } inside(); } }
             \\    fn check() { call!(1, 2); crate::lib::outer!(); }
             \\}
+            \\pub struct U<const N: isize>; const K: isize = 1;
+            \\macro_rules! one { ($n:ident $e:literal) => { type $n = U<$e>; } }
+            \\macro_rules! two { ($a:ident $b:ident $e:expr) => { type $a = U<$e>; one!($b $e); } }
+            \\macro_rules! any { ($n:ident $e:expr) => { type $n = U<$e>; } }
+            \\two!(A B -1); two!(C D 2); any!(E { 1 + 1 }); any!(F K);
             ;
         }
     };
@@ -593,5 +598,5 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
     try std.testing.expectEqual(0, c.faults().len);
     const legacy = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "legacy", .file = "legacy", .read = fixture.read, .edition = .rust2015, .libraries = &.{&lib} });
     try std.testing.expectEqual(0, legacy.faults().len);
-    try std.testing.expectEqual(4, c.sources().len);
+    try std.testing.expectEqual(10, c.sources().len);
 }

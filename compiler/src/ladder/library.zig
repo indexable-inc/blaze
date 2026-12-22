@@ -34,7 +34,7 @@ pub const Library = struct {
     pub fn compile(l: *const Library, a: A, source: S, workers: ?*work.WorkPool, out: *mono.Product) !void {
         var front = try session.Session.init(a, l.front.crates.items);
         front.base = l.db;
-        try mono.onTop(a, &front, source, workers, out);
+        try mono.onTop(a, &front, source, workers, out, .rust2024);
     }
 };
 

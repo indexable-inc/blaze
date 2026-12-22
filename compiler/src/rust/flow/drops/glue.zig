@@ -102,6 +102,12 @@ const Glue = struct {
         var p: Plan = .{};
         switch (s.ts.get(t)) {
             .prim, .arbitrary_int, .ref, .ptr, .fn_ptr, .fn_def, .foreign => {},
+            // A pattern restricts the values of a type, not its ownership.
+            .pattern => |v| {
+                const nested = try s.plan(solver, v.ty, depth + 1);
+                s.plans.getPtr(t).?.* = nested;
+                return nested;
+            },
             .alias => {
                 if (comptime !@hasDecl(@TypeOf(solver.*), "normalize")) return error.GapDropAlias;
                 var concrete = t;

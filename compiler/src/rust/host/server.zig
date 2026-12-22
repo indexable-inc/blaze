@@ -62,6 +62,7 @@ pub const Server = struct {
     diagnostics: std.ArrayList(Diagnostic) = .empty,
     saved: std.ArrayList(b.Span) = .empty,
 
+    call_site: ?b.Span = null,
     a: std.mem.Allocator,
     spans: []const Location,
     env: Map(?S) = .empty,
@@ -118,7 +119,7 @@ pub const Server = struct {
         if (valid) try w.text(text);
     }
 
-    fn charge(s: *Server, n: usize) !void {
+    pub fn charge(s: *Server, n: usize) !void {
         s.remaining = std.math.sub(usize, s.remaining, n) catch return error.MacroTokenBudgetExceeded;
     }
 
@@ -128,7 +129,7 @@ pub const Server = struct {
         return @fromBackingInt(@as(u32, @intCast(s.handles.items.len)));
     }
 
-    fn store(s: *Server, trees: Trees) !b.Stream {
+    pub fn store(s: *Server, trees: Trees) !b.Stream {
         const index = std.math.cast(u32, s.streams.items.len) orelse return error.TooManyBridgeStreams;
         try s.streams.append(s.a, trees);
         try s.shared.append(s.a, false);
@@ -139,7 +140,7 @@ pub const Server = struct {
         const index = try s.resolve(id, true);
         return s.streams.items[index].items;
     }
-    fn resolve(s: *Server, id: b.Stream, consume: bool) !u32 {
+    pub fn resolve(s: *Server, id: b.Stream, consume: bool) !u32 {
         const n = @backingInt(id);
         if (n == 0 or n > s.handles.items.len) return error.UnknownBridgeStream;
         const ptr = &s.handles.items[n - 1];
@@ -295,7 +296,14 @@ pub const Server = struct {
                 if (index >= s.saved.items.len) return error.UnknownSavedSpan;
                 try w.handle(s.saved.items[@intCast(index)]);
             },
-            .literal_from_str, .ts_expand_expr, .ts_from_str, .ts_to_string, .span_debug, .span_start, .span_end, .span_join, .span_subspan, .span_resolved_at => {
+            .literal_from_str, .ts_from_str => {
+                const span = s.call_site orelse return error.MissingMacroCallSite;
+                _ = try s.location(span);
+                const text = try r.text();
+                if (op == .literal_from_str) try @import("text.zig").parseLiteral(&w, text, span) else try @import("text.zig").parse(s, &w, text, span);
+            },
+            .ts_to_string => try @import("text.zig").print(s, &w, try s.resolve(try r.handle(b.Stream), false)),
+            .ts_expand_expr, .span_debug, .span_start, .span_end, .span_join, .span_subspan, .span_resolved_at => {
                 s.refused = @tagName(op);
                 return error.UnsupportedBridgeMethod;
             },
