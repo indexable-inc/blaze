@@ -8,6 +8,7 @@ const tys = @import("../types/ty.zig");
 const types = @import("../types/mod.zig");
 const cfg = @import("../flow/graph.zig");
 const code = @import("../code/lower.zig");
+const soft = @import("../code/soft.zig");
 const hir = @import("../body/hir.zig");
 const typed_tree = @import("../body/typed.zig");
 const flows = @import("../flow/mod.zig");
@@ -130,6 +131,7 @@ pub const Queue = struct {
     locations: @import("locations.zig").Locations = .{},
     dispatch: adapters.Dispatch = .{},
     closures: adapters.Family = .{},
+    routines: soft.Routines = .{},
     /// Null while the body is being checked. A constant inside it re-enters
     /// `graph` and may grow this map, so a finished body has its own address.
     checked: IdMap(Def, ?*const Checked) = .empty,
@@ -606,7 +608,43 @@ pub const Queue = struct {
             if (try intrinsics.machine(self, rule, block.terminator.call.callee.constant.ty) == null) try rewrite.call(self, i, rule);
         }
         rewrite.finish();
+        if (self.program == null) try self.softFloats(&g, depth);
         return g;
+    }
+
+    /// Code calls these routines without naming them. That is no edge for effects: arithmetic has none.
+    fn softFloats(self: *Queue, g: *const Body, depth: u32) !void {
+        const row = ssa.convention.of(ssa.convention.host orelse return);
+        var set: soft.Set = .empty;
+        for (g.blocks) |block| for (try code.range(cfg.Statement, g.statements, block.statements)) |stmt| {
+            if (stmt != .assign) continue;
+            const operand = switch (stmt.assign.value) {
+                .binary => |x| x.lhs,
+                .cast => |x| x.value,
+                else => continue,
+            };
+            try soft.needs(self.ts, row, try cfg.operandType(self.ts, g.locals, g.projections, operand), stmt.assign.value, &set);
+        };
+        var it = set.iterator();
+        while (it.next()) |routine| {
+            if (self.routines.contains(routine)) continue;
+            const name = @tagName(routine);
+            if (try self.dispatch.routine(self, name)) |def| {
+                const key = try self.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
+                try self.demand(key, depth + 1);
+                const instance = self.ids.get(key) orelse return error.GapFloatRoutine;
+                if (self.ts.get(instance.signature).sig.abi != self.c) return error.GapFloatRoutine;
+                self.routines.put(routine, instance);
+            } else {
+                // `core` comes before the crate that defines them. Its position in `foreign` is never read.
+                const half: tys.Prim = if (row.half == .routine and @import("builtin").os.tag.isDarwin()) .u16 else .f16;
+                self.routines.put(routine, .{
+                    .id = std.math.maxInt(ssa.FnId),
+                    .symbol = try self.out.module.internExternSym(self.a, name),
+                    .signature = try routine.type(self.ts, self.c, half),
+                });
+            }
+        }
     }
 
     fn fields(self: *Queue, body: Body, dest: []cfg.Operand, r: cfg.Range, args: T, depth: u32) !void {
@@ -674,6 +712,7 @@ pub const Queue = struct {
             .records = &self.records,
             .pool = &self.pool,
             .c_abi = self.c,
+            .routines = &self.routines,
             .location = if (self.ids.get(job.key)) |instance| instance.location else false,
             .export_c = job.c,
             .target = ssa.convention.host,

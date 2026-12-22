@@ -54,7 +54,7 @@ const Bench = struct {
         const r = body.statements[0].assign.value;
         const source = body.locals[1].ty;
         var set: soft.Set = .empty;
-        try soft.needs(self.ts, ssa.convention.of(target), body.locals[0].ty, source, r, &set);
+        try soft.needs(self.ts, ssa.convention.of(target), source, r, &set);
         self.used.setUnion(set);
         var routines: soft.Routines = .{};
         var it = set.iterator();
@@ -168,7 +168,7 @@ test "rust.code soft floats agree with the evaluator and with Zig" {
     for (std.enums.values(soft.Routine)) |routine| routines.put(routine, .{
         .id = 0,
         .symbol = @intCast(@backingInt(routine)),
-        .signature = try routine.type(ts, @fromBackingInt(1)),
+        .signature = try routine.type(ts, @fromBackingInt(1), .f16),
     });
     inline for (native.callable) |target| {
         var bench: Bench = .{ .a = a, .ts = ts, .routines = routines, .rng = random.random() };

@@ -71,11 +71,13 @@ pub const Routine = enum {
             .__fixunstfti => .{ .args = &.{.f128}, .result = .u128 },
         };
     }
-    pub fn @"type"(r: Routine, ts: ty.Types, c_abi: @import("../ids.zig").Symbol) !ty.Sig {
+    /// `half` is how the symbol takes and returns an f16: Apple's on x86 use a u16, except beside an f128.
+    pub fn @"type"(r: Routine, ts: ty.Types, c_abi: @import("../ids.zig").Symbol, half: ty.Prim) !ty.Sig {
         const s = r.signature();
+        const swap = r != .__trunctfhf2;
         var tys: [3]ty.Arg = undefined;
-        for (s.args, tys[0..s.args.len]) |arg, *slot| slot.* = .of(.ty, .prim(arg));
-        tys[s.args.len] = .of(.ty, .prim(s.result));
+        for (s.args, tys[0..s.args.len]) |arg, *slot| slot.* = .of(.ty, .prim(if (arg == .f16 and swap) half else arg));
+        tys[s.args.len] = .of(.ty, .prim(if (s.result == .f16 and swap) half else s.result));
         return ts.make(.{ .sig = .{ .tys = try ts.list(tys[0 .. s.args.len + 1]), .abi = c_abi, .flags = .{} } });
     }
     pub fn compares(r: Routine) bool {
@@ -181,9 +183,9 @@ fn integer(ts: ty.Types, t: T) !Shape {
     return .{ .wide = false, .int = try .of(ts, t) };
 }
 
-/// Every routine that `assign` calls for this rvalue. A function is instantiated before it is lowered.
-pub fn needs(ts: ty.Types, row: *const Row, dest: T, source: T, r: g.Rvalue, set: *Set) !void {
-    const to = Format.of(dest);
+/// Every routine that `assign` calls for a binary operation or cast of `source`.
+/// A function is instantiated before it is lowered.
+pub fn needs(ts: ty.Types, row: *const Row, source: T, r: g.Rvalue, set: *Set) !void {
     const from = Format.of(source);
     var ends: [2][2]Format = undefined;
     var n: usize = 0;
@@ -192,14 +194,15 @@ pub fn needs(ts: ty.Types, row: *const Row, dest: T, source: T, r: g.Rvalue, set
             if (from == .quad) return set.insert(try arithmetic(x.op));
             if (from != .half) return;
             ends = .{ .{ .half, .single }, .{ .single, .half } };
-            n = if (to == .half) 2 else 1;
+            n = if ((try arithmetic(x.op)).compares()) 1 else 2;
         },
         .cast => |x| switch (x.kind) {
             .float_to_float => {
-                ends[0] = .{ from orelse return error.InvalidFloatType, to orelse return error.InvalidFloatType };
+                ends[0] = .{ from orelse return error.InvalidFloatType, Format.of(x.ty) orelse return error.InvalidFloatType };
                 n = 1;
             },
             .int_to_float => {
+                const to = Format.of(x.ty);
                 if (to == .quad) {
                     const shape = try integer(ts, source);
                     return set.insert(fromInteger(shape.wide, shape.int.signed));
@@ -210,7 +213,7 @@ pub fn needs(ts: ty.Types, row: *const Row, dest: T, source: T, r: g.Rvalue, set
             },
             .float_to_int => {
                 if (from == .quad) {
-                    const shape = try integer(ts, dest);
+                    const shape = try integer(ts, x.ty);
                     return set.insert(toInteger(shape.wide, shape.int.signed));
                 }
                 if (from != .half) return;

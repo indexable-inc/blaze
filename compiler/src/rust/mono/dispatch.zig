@@ -75,6 +75,37 @@ pub const Dispatch = struct {
         return .{ .name = try queue.q.symbol(try std.mem.concat(queue.scratch, u8, &.{ "__rdl_", name[start.len..] })), .kind = .internal };
     }
 
+    fn index(self: *Dispatch, queue: anytype) !void {
+        if (self.indexed) return;
+        const q = queue.q;
+        for (q.db.crates) |crate| {
+            for (crate.langItems()) |item| {
+                const parent = crate.row(item.def).parent;
+                if (parent != Def.none and crate.row(parent).kind == .foreign_mod) try self.hooks.put(queue.a, item.def, item.name);
+            }
+            for (crate.rows.items(.kind), 0..) |kind, i| {
+                if (kind != .fn_) continue;
+                const d = try Def.init(crate.options.id, @intCast(i));
+                if (q.node(d) != .item_fn or q.node(d).item_fn.body == .none) continue;
+                const found = try defined(q, d) orelse continue;
+                const weak = linkage(q, d) == .weak;
+                const slot = try self.providers.getOrPut(queue.a, found);
+                if (!slot.found_existing or (slot.value_ptr.weak and !weak)) {
+                    slot.value_ptr.* = .{ .def = d, .weak = weak };
+                } else if (!weak) slot.value_ptr.def = Def.none;
+            }
+        }
+        self.indexed = true;
+    }
+
+    /// The function that defines a runtime routine for code that names it by symbol alone.
+    pub fn routine(self: *Dispatch, queue: anytype, name: []const u8) !?Def {
+        try self.index(queue);
+        const found = self.providers.get(.{ .name = try queue.q.symbol(name), .kind = .exported }) orelse return null;
+        if (found.def == Def.none) return error.DuplicateInternalSymbol;
+        return found.def;
+    }
+
     fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
         const q = queue.q;
         const f = queue.ts.get(key).fn_def;
@@ -87,26 +118,7 @@ pub const Dispatch = struct {
             const owner = q.parent(f.def) orelse return key;
             if (q.kind(owner) != .foreign_mod or has(q, owner, "link") or has(q, f.def, "link_ordinal")) return key;
         }
-        if (!self.indexed) {
-            for (q.db.crates) |crate| {
-                for (crate.langItems()) |item| {
-                    const parent = crate.row(item.def).parent;
-                    if (parent != Def.none and crate.row(parent).kind == .foreign_mod) try self.hooks.put(queue.a, item.def, item.name);
-                }
-                for (crate.rows.items(.kind), 0..) |kind, i| {
-                    if (kind != .fn_) continue;
-                    const d = try Def.init(crate.options.id, @intCast(i));
-                    if (q.node(d) != .item_fn or q.node(d).item_fn.body == .none) continue;
-                    const found = try defined(q, d) orelse continue;
-                    const weak = linkage(q, d) == .weak;
-                    const slot = try self.providers.getOrPut(queue.a, found);
-                    if (!slot.found_existing or (slot.value_ptr.weak and !weak)) {
-                        slot.value_ptr.* = .{ .def = d, .weak = weak };
-                    } else if (!weak) slot.value_ptr.def = Def.none;
-                }
-            }
-            self.indexed = true;
-        }
+        try self.index(queue);
         const wanted: Symbol = replaceable orelse if (self.hooks.get(f.def)) |item| .{ .name = item, .kind = .hook } else .{
             .name = if (has(q, f.def, "link_name")) try q.symbol(try linkName(queue.scratch, q, f.def)) else q.name(f.def),
             .kind = if (has(q, f.def, "rustc_std_internal_symbol")) .internal else .exported,
