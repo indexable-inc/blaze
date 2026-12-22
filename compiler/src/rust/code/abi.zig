@@ -73,7 +73,7 @@ pub fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table
     switch (ts.tag(t)) {
         .fn_def => return error.GapCFunctionItem,
         .array, .tuple => return if (t == ty.Ty.unit) 0 else error.GapCAggregate,
-        .adt => {
+        .adt, .closure => {
             const rec = try records_api.lookup(records, t);
             if (rec.emptyRecord()) return error.GapCEmptyRecord;
             if (rec.enumeration != null) return error.GapCEnum;
@@ -151,7 +151,7 @@ pub const Passed = union(enum) {
 fn registers(row: *const convention.Convention, ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !Registers {
     if (floats.kind(t)) |f| return .one(f);
     if (lower.wide(t)) return .{ .len = if (row.wide == .pointer) 0 else 2 };
-    if (ts.tag(t) != .adt) return .one(.u64);
+    if (!records_api.nominal(ts, t)) return .one(.u64);
     if (try values.classify(ts, records, t) == .memory) return .{ .len = 0 };
     const rec = try records_api.lookup(records, t);
     if (rec.singles()) return switch (row.records) {
@@ -216,7 +216,7 @@ pub const Cursor = struct {
         regs.pad = lower.wide(t) and row.wide == .even_pair and cur.gp % 2 != 0;
         if (regs.len != 0 and cur.take(regs)) return .{ .registers = regs };
         if (lower.wide(t)) return .{ .stack = try cur.push(16, 16) };
-        if (ts.tag(t) == .adt) {
+        if (records_api.nominal(ts, t)) {
             const info = (try records_api.lookup(records, t)).info;
             // Only a record of floats packs. Any other one travels as whole words, even on Apple.
             const words_only = regs.len != 0 and regs.floats() == 0;

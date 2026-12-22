@@ -182,6 +182,48 @@ pub const Memory = struct {
         };
     }
 
+    /// An allocation's contents: its bytes, the ranges without a value, and its whole pointers.
+    pub const Contents = struct {
+        bytes: []const u8,
+        alignment: u32,
+        undef: []const Span,
+        pointers: []const Link,
+
+        pub const Span = struct { start: u32, len: u32 };
+        pub const Link = struct { offset: u32, target: u32 };
+    };
+
+    /// The bytes are borrowed until the next allocation. The two lists belong to the caller.
+    pub fn contents(self: *const Memory, a: A, id: u32) Error!Contents {
+        const info = try self.allocation(.{ .id = id });
+        if (info.size > std.math.maxInt(u32)) return error.AllocationTooLarge;
+        var undef: std.ArrayList(Contents.Span) = .empty;
+        errdefer undef.deinit(a);
+        var pointers: std.ArrayList(Contents.Link) = .empty;
+        errdefer pointers.deinit(a);
+        const tags = self.tags.items[info.start..][0..info.size];
+        var i: usize = 0;
+        while (i < tags.len) {
+            if (tags[i] == plain) {
+                i += 1;
+                continue;
+            }
+            const start = i;
+            if (tags[i] == uninitialized) {
+                while (i < tags.len and tags[i] == uninitialized) i += 1;
+                try undef.append(a, .{ .start = @intCast(start), .len = @intCast(i - start) });
+                continue;
+            }
+            if (tags.len - i < 8) return error.PartialPointer;
+            const p = try self.readPointer(.{ .id = id, .offset = i }, 1);
+            try pointers.append(a, .{ .offset = @intCast(i), .target = p.id });
+            i += 8;
+        }
+        const spans = try undef.toOwnedSlice(a);
+        errdefer a.free(spans);
+        return .{ .bytes = self.bytes.items[info.start..][0..info.size], .alignment = info.alignment, .undef = spans, .pointers = try pointers.toOwnedSlice(a) };
+    }
+
     /// Untyped copies include padding, uninitialized bytes and relocations.
     pub fn copy(self: *Memory, dest: Pointer, src: Pointer, size: u64, alignment: u32, nonoverlapping: bool) Error!void {
         const from = try self.access(src, size, alignment, false);

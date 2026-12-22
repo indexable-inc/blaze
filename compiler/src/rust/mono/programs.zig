@@ -33,7 +33,7 @@ pub const packaged = [_]Packaged{
 };
 
 /// Std is linked, but only what `main` reaches becomes code.
-pub const head = "#![no_main]\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }\n";
+pub const head = "#![no_main]\n#![feature(specialization)]\n#![allow(incomplete_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }\n";
 pub const all = [_]Program{
     .{ .name = "unwrap_or", .body = "fn get(x: Option<i32>) -> i32 { x.unwrap_or(3) } fn run() -> i32 { get(Some(40)) - get(None) }" },
     .{ .name = "wrapping", .body = "fn run() -> i32 { (u32::MAX.wrapping_add(8).wrapping_mul(3) ^ 5u32.wrapping_sub(6)) as i32 & 127 }" },
@@ -57,6 +57,38 @@ pub const all = [_]Program{
     \\        .at());
     \\    h = h.wrapping_mul(7) ^ hash(here!());
     \\    h = h.wrapping_mul(7) ^ call(line);
+    \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
+    \\}
+    },
+    .{ .name = "special", .body =
+    \\trait Rank { const N: i32 = 1; fn own(&self) -> i32 { 2 } fn general(&self) -> i32 { 4 } fn base(&self) -> i32 { 8 } }
+    \\impl<T> Rank for T { const N: i32 = 16; default fn own(&self) -> i32 { 32 } fn general(&self) -> i32 { 64 } }
+    \\impl Rank for u8 { fn own(&self) -> i32 { 1 } }
+    \\struct Both;
+    \\impl Both { fn pick(&self) -> i32 { 2 } }
+    \\trait Pick { fn pick(&self) -> i32; }
+    \\impl Pick for Both { fn pick(&self) -> i32 { 100 } }
+    \\fn run() -> i32 { let b = &Both; 3u8.own() + 3u8.general() + 3u8.base() + <u8 as Rank>::N + b.pick() + (3u16.own() >> 1) }
+    },
+    .{ .name = "copied", .body = "fn run() -> i32 { let x = [3u8, 5, 9]; x.iter().copied().position(|b| b == 9).unwrap_or(70) as i32 * 10 + x.iter().cloned().count() as i32 }" },
+    .{ .name = "caller_dyn", .body =
+    \\use core::panic::Location;
+    \\fn hash(l: &Location<'static>) -> u32 { l.line().wrapping_mul(31) ^ l.column() }
+    \\trait Declared { #[track_caller] fn at(&self) -> u32; #[track_caller] fn default(&self) -> u32 { hash(Location::caller()) } }
+    \\impl Declared for u8 { fn at(&self) -> u32 { hash(Location::caller()) } }
+    \\trait Plain { fn at(&self) -> u32; }
+    \\impl Plain for u16 {
+    \\    #[track_caller]
+    \\    fn at(&self) -> u32 { hash(Location::caller()) }
+    \\}
+    \\#[track_caller] fn item(x: u32) -> u32 { x ^ hash(Location::caller()) }
+    \\fn run() -> i32 {
+    \\    let (a, b): (&dyn Declared, &dyn Plain) = (&5u8, &5u16);
+    \\    let mut h = a.at();
+    \\    h = h.wrapping_mul(7) ^ a.default();
+    \\    h = h.wrapping_mul(7) ^ b.at();
+    \\    h = h.wrapping_mul(7) ^ 5u8.at() ^ 5u16.at().rotate_left(9);
+    \\    h = h.wrapping_mul(7) ^ { let f = item; f(9) };
     \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
     \\}
     },

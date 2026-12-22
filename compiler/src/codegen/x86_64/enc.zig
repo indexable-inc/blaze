@@ -202,8 +202,8 @@ pub fn leaRipRel32(b: Buf, a: Allocator, dst: Reg, rel: i32) !void {
     try b.appendSlice(a, &.{ 0x8d, (low(dst) << 3) | 5 });
     try imm(b, a, rel);
 }
-pub fn leaRspDisp(b: Buf, a: Allocator, dst: Reg, d: i32) !void {
-    try mem(b, a, 64, 0x8d, dst, .rsp, d);
+pub fn leaBase64(b: Buf, a: Allocator, dst: Reg, base: Reg, d: i32) !void {
+    try mem(b, a, 64, 0x8d, dst, base, d);
 }
 pub fn loadBase64(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 64, 0x8b, r, base, d);

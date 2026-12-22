@@ -5,6 +5,7 @@ const g = @import("../graph.zig");
 const h = @import("../../body/hir.zig");
 const ty = @import("../../types/ty.zig");
 const typed = @import("../../body/typed.zig");
+const fold = @import("../../types/fold.zig");
 
 fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
     const i = @backingInt(e);
@@ -137,22 +138,25 @@ pub fn apply(s: anytype, e: h.Expr, d: g.Place, steps: []const typed.Adjust) any
 pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerror!void {
     const from = s.ts.get(s.result(value));
     const to = s.ts.get(t);
-    if (from == .adt and to == .prim) {
+    if (from == .adt and (to == .prim or to == .arbitrary_int)) {
         const tag = try s.temp(s.facts.tags.get(s.result(value)) orelse return error.GapPointerCast, o);
         const whole = try s.temp(s.result(value), o);
         try s.into(value, whole);
         try s.assign(tag, .{ .discriminant = whole }, o);
         return s.assign(d, .{ .cast = .{ .kind = .int_to_int, .ty = t, .value = .{ .copy = tag } } }, o);
     }
+    // `f as fn()`: a coercion already made the pointer, so the cast changes no more than regions.
+    if (from == .fn_ptr and to == .fn_ptr and try fold.erase(s.ts, s.result(value)) == try fold.erase(s.ts, t))
+        return s.assign(d, .{ .use = try s.operand(value) }, o);
     const k: g.CastKind = if (to == .ptr) switch (from) {
         .ptr, .ref => .ptr_to_ptr,
         .fn_ptr => .fn_ptr_to_ptr,
-        .prim => .with_exposed_provenance,
+        .prim, .arbitrary_int => .with_exposed_provenance,
         else => return error.GapPointerCast,
-    } else if (to == .prim and (from == .ptr or from == .fn_ptr)) .expose_address else blk: {
-        if (from != .prim or to != .prim) return error.GapPointerCast;
-        const ff = @backingInt(from.prim) >= @backingInt(ty.Prim.f16);
-        const ft = @backingInt(to.prim) >= @backingInt(ty.Prim.f16);
+    } else if ((to == .prim or to == .arbitrary_int) and (from == .ptr or from == .fn_ptr)) .expose_address else blk: {
+        if ((from != .prim and from != .arbitrary_int) or (to != .prim and to != .arbitrary_int)) return error.GapPointerCast;
+        const ff = from == .prim and @backingInt(from.prim) >= @backingInt(ty.Prim.f16);
+        const ft = to == .prim and @backingInt(to.prim) >= @backingInt(ty.Prim.f16);
         break :blk if (ff) (if (ft) .float_to_float else .float_to_int) else if (ft) .int_to_float else .int_to_int;
     };
     try s.assign(d, .{ .cast = .{ .kind = k, .ty = t, .value = try s.operand(value) } }, o);

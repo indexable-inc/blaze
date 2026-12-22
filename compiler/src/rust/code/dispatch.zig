@@ -266,7 +266,12 @@ test "rust.code assert shims and diverging calls have no return edge" {
 /// an f() -> i32 and any additional declarations its body needs.
 pub fn expectSource(source: []const u8, expected: i32) !void {
     const mono = @import("../mono/mod.zig");
-    const prefix = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    return expectProgram(mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], source, expected);
+}
+
+/// `prefix` declares the lang items.
+pub fn expectProgram(prefix: []const u8, source: []const u8, expected: i32) !void {
+    const mono = @import("../mono/mod.zig");
     const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
