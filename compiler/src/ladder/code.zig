@@ -1,10 +1,7 @@
 //! zig build ladder -- src/rust/mono --rung=run
-//! zig build ladder -- DIR --rung=code --jobs=1 --failures
 const std = @import("std");
 const host = @import("builtin");
 const mono = @import("../rust/mono/mod.zig");
-const inputs = @import("body_inputs.zig");
-const Session = @import("../rust/session.zig").Session;
 const arm = @import("../codegen/aarch64.zig");
 const jit = @import("../codegen/jit.zig");
 const work = @import("../fast/work_pool.zig");
@@ -73,18 +70,6 @@ const Stats = struct {
     }
 };
 
-fn one(a: A, io: Io, pkg: inputs.Package, opts: ladder.Options, workers: ?*work.WorkPool, out: *mono.Product) !void {
-    const session = try Session.init(a, pkg.libraries);
-    const input = try inputs.load(a, io, pkg, session.symbols, opts.unlocked);
-    if (input.incomplete) |reason| {
-        out.fault = reason;
-        return error.IncompletePackage;
-    }
-    try mono.compile(a, input.crates, input.root, false, workers, out);
-    var image = try arm.compileModule(a, &out.module, .native);
-    defer image.deinit(a);
-}
-
 pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) !u8 {
     if (!supported) return error.GapNativeTarget;
     const lease = if (opts.jobs == 1) null else try work.acquirePool(io, opts.jobs);
@@ -112,32 +97,8 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
         try stats.print(w);
         return 0;
     }
-    const packages = if (opts.names_root) |base| blk: {
-        const session = try Session.init(a, &.{});
-        break :blk try inputs.withLibraries(a, io, roots, base, session.symbols);
-    } else try inputs.collect(a, io, roots);
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-    defer arena.deinit();
-    var passed: usize = 0;
-    var failures: std.StringArrayHashMapUnmanaged(usize) = .empty;
-    for (packages) |pkg| {
-        _ = arena.reset(.{ .retain_with_limit = 8 << 20 });
-        var out: mono.Product = .{};
-        const start = now();
-        one(arena.allocator(), io, pkg, opts, pool, &out) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            const reason = out.fault orelse @errorName(err);
-            if (failures.getPtr(reason)) |n| n.* += 1 else try failures.put(a, try a.dupe(u8, reason), 1);
-            if (opts.failures) try w.print("{s} {s}\n", .{ pkg.root, reason });
-            continue;
-        };
-        stats.add(out, start);
-        passed += 1;
-    }
-    try w.print("code: {d}/{d} crates\n", .{ passed, packages.len });
-    try stats.print(w);
-    for (failures.keys(), failures.values()) |key, count| try w.print("{d} {s}\n", .{ count, key });
-    return @intFromBool(passed != packages.len);
+    // The library and the corpus are scored through the one loader in names.zig; this rung is not in it yet.
+    return error.GapCodeScore;
 }
 
 pub fn isWorker(args: []const S) bool {
