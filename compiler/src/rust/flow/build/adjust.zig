@@ -13,7 +13,7 @@ pub fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
     if (named(s, e)) return s.rawPlace(e);
     if (try s.promotions.place(s, e)) |p| return p;
     const o = s.h.expr_origins[i];
-    const temp = (if (makes(s, e) == 0) try kept(s, e, s.t.expr_ty[i]) else try lasts(s, e, s.t.expr_ty[i])) orelse {
+    const temp = try kept(s, &s.extended, e, s.t.expr_ty[i]) orelse {
         const own = try s.temp(s.t.expr_ty[i], o);
         try s.rawValue(e, own);
         try s.settle(own.local, o);
@@ -23,10 +23,8 @@ pub fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
     return temp;
 }
 /// The temporary that a `let` started for `e`, or in a constant one that never ends.
-fn kept(s: anytype, e: h.Expr, t: ty.Ty) !?g.Place {
-    return if (s.extended.get(e)) |l| .of(l) else lasts(s, e, t);
-}
-fn lasts(s: anytype, e: h.Expr, t: ty.Ty) !?g.Place {
+fn kept(s: anytype, started: anytype, e: h.Expr, t: ty.Ty) !?g.Place {
+    if (started.get(e)) |l| return .of(l);
     if (!s.facts.lasting.contains(e)) return null;
     const o = s.h.expr_origins[@backingInt(e)];
     const l = try s.local(t, true, .empty, o);
@@ -126,7 +124,7 @@ pub fn place(s: anytype, e: h.Expr, steps: []const typed.Adjust) anyerror!g.Plac
     const n = makes(s, e);
     var t = if (n == 0) s.t.expr_ty[i] else steps[n - 1].target;
     var p = if (n == 0) try initial(s, e) else made: {
-        const long = try kept(s, e, t);
+        const long = try kept(s, &s.coerced, e, t);
         const own = long orelse try s.temp(t, s.h.expr_origins[i]);
         try applyTo(s, e, try initial(s, e), own, steps[0..n]);
         if (long == null) try s.settle(own.local, s.h.expr_origins[i]);
@@ -272,8 +270,10 @@ fn hold(s: anytype, e: h.Expr, depth: usize) anyerror!void {
         else => {},
     }
     const n = makes(s, e);
-    if ((n != 0 or (!named(s, e) and !s.facts.promoted.base.contains(e))) and !s.extended.contains(e))
-        try s.extended.put(s.a, e, (try s.temp(if (n == 0) s.t.expr_ty[i] else s.t.adjusts[s.t.adjust_at[i] + n - 1].target, s.h.expr_origins[i])).local);
+    if (!named(s, e) and !s.facts.promoted.base.contains(e) and !s.extended.contains(e))
+        try s.extended.put(s.a, e, (try s.temp(s.t.expr_ty[i], s.h.expr_origins[i])).local);
+    if (n != 0 and !s.coerced.contains(e))
+        try s.coerced.put(s.a, e, (try s.temp(s.t.adjusts[s.t.adjust_at[i] + n - 1].target, s.h.expr_origins[i])).local);
 }
 
 /// The initializer of a `super let`.

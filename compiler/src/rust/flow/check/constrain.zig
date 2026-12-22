@@ -73,6 +73,8 @@ pub fn Constraints(comptime Q: type) type {
         args: ty.List,
         paid: ?*Paid,
         coroutine: bool,
+        /// Some type here is `Copy` for some lifetimes only: see `Facts.guarded`.
+        guarded: bool,
         /// Null: no other body can take on what a closure needs.
         needs: ?*Needs,
         /// How many rigid nodes the common bounds made.
@@ -1377,9 +1379,25 @@ pub fn Constraints(comptime Q: type) type {
             try s.relate(try s.place(p), wanted, w, 0);
         }
 
+        /// A copy of a value of this type needs `Copy` for the lifetimes that the value has.
+        fn copied(s: *S, t: T) !void {
+            if (!s.guarded) return;
+            switch (s.ts.tag(t)) {
+                .adt, .tuple, .array, .closure, .alias, .pattern => {},
+                else => return,
+            }
+            if (try s.quiet(t)) return;
+            const tr = s.q.lang(.copy) orelse return error.GapCopyLangItem;
+            try s.prove(try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})), 0);
+        }
         fn operand(s: *S, op: g.Operand) anyerror!T {
             const c = switch (op) {
-                .copy, .move => |p| return s.place(p),
+                .copy => |p| {
+                    const t = try s.place(p);
+                    try s.copied(t);
+                    return t;
+                },
+                .move => |p| return s.place(p),
                 .constant => |c| c,
             };
             const t = try s.land(c.ty, .fresh);
@@ -1628,7 +1646,14 @@ pub fn Constraints(comptime Q: type) type {
             const into = try s.place(dest);
             switch (rv) {
                 .use => |op| try s.sub(try s.operand(op), into),
-                .repeat => |v| try s.sub(try s.operand(v.value), element(s.ts.get(into)) orelse return error.GapAggregateType),
+                .repeat => |v| {
+                    const t = try s.operand(v.value);
+                    const len = s.ts.get(v.len);
+                    // One element takes the value itself, and a constant is made anew for each.
+                    const once = len == .ct_int and len.ct_int.w0 <= 1 and len.ct_int.w1 | len.ct_int.w2 | len.ct_int.w3 == 0;
+                    if (v.value == .move and !once) try s.copied(t);
+                    try s.sub(t, element(s.ts.get(into)) orelse return error.GapAggregateType);
+                },
                 .ref => |v| try s.borrow(at, v.place, into),
                 .raw_ref => |v| {
                     const k = s.ts.get(into);
