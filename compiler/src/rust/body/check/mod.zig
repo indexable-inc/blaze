@@ -563,13 +563,17 @@ pub fn fieldType(c: anytype, d: ids.Def, args: T) !T {
     return value;
 }
 
-pub fn project(c: anytype, e: E, v: T, name: ids.Symbol) !?T {
+/// The field `name` of the struct or union `v`, if it has one.
+pub fn project(c: anytype, e: E, v: T, name: ids.Symbol) !?union(enum) { value: T, private } {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "name")) return error.RecordField;
     const adt = c.ts.get(v).adt;
     const fs = try fields(c, adt.def);
     const i = try fieldIndex(c, adt.def, fs, name) orelse return null;
+    if (comptime @hasDecl(@TypeOf(c.q.*), "row") or @hasDecl(@TypeOf(c.q.*), "visible")) {
+        if (!try @import("../visibility.zig").visible(c.q, fs[i], c.b.owner)) return .private;
+    }
     c.resolution[@backingInt(e)] = .{ .field = i };
-    return try fieldType(c, fs[i], adt.args);
+    return .{ .value = try fieldType(c, fs[i], adt.args) };
 }
 
 const omitted = @import("expected.zig");
