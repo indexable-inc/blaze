@@ -133,6 +133,8 @@ pub const Signature = struct {
     sig: ty.Sig,
     constness: ty.Constness,
     has_self: bool,
+    /// What a lifetime that the output leaves out stands for.
+    elided: ?ty.Region = null,
     is_async: bool = false,
     implicit: u32 = 0,
     /// Of a closure whose types come from a bound with a binder: its inputs and result

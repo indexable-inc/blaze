@@ -79,7 +79,7 @@ pub fn allowed(c: *const Crate, at: defs.Place, token: tree.Token, feature: ids.
     // A builtin names this definition itself.
     if (c.direct.contains(.{ .buffer = at.buffer, .token = @backingInt(token) })) return true;
     const context = @backingInt(c.view(at.buffer).tokens.context(@backingInt(token)));
-    if (context != 0 and context <= c.contexts.items.len) return allows(c, c.contexts.items[context - 1], feature);
+    if (context != 0 and context <= c.contexts.items.len) return allows(c, c.contexts.items[context - 1].macro, feature);
     if (passed(c, source, token)) return false;
     // An unmarked token is the caller's own, or output of a builtin. A builtin
     // attribute repeats only what the item itself holds.

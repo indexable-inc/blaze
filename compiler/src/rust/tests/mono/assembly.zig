@@ -46,6 +46,11 @@ test "rust.code inline assembly runs with every kind of operand" {
             "fn f()->i32{let r:f64; let b:u8; unsafe{asm!(\"fadd {0:d}, {1:d}, {2:d}\", out(vreg) r, in(vreg) 30.5f64, in(vreg) 4.5f64); asm!(\"mov {0:w}, #2\", out(reg) b);} r as i32+b as i32}",
             "fn f()->i32{let r:f64; let b:u8; unsafe{asm!(\"movapd {0}, {1}\", \"addsd {0}, {2}\", out(xmm_reg) r, in(xmm_reg) 30.5f64, in(xmm_reg) 4.5f64); asm!(\"mov {0}, 2\", out(reg_byte) b);} r as i32+b as i32}",
         },
+        // Whole vectors.
+        .{
+            "#[lang=\"drop\"] trait Dispose {} #[repr(simd)] struct V([f32;4]); impl Duplicable for V{} struct Q{a:f32,b:f32,c:f32,d:f32} impl Duplicable for Q{} union B{v:V,q:Q} fn f()->i32{let mut v=V([1.0,2.0,3.0,30.0]); let w:V; unsafe{asm!(\"fadd {1:v}.4s, {0:v}.4s, {0:v}.4s\", in(vreg) v, out(vreg) w); asm!(\"fadd {0:v}.4s, {0:v}.4s, {1:v}.4s\", inout(vreg) v, in(vreg) V([0.0,0.0,0.0,5.0]));} unsafe{B{v:v}.q.d as i32+B{v:w}.q.a as i32}}",
+            "#[lang=\"drop\"] trait Dispose {} #[repr(simd)] struct V([f32;4]); impl Duplicable for V{} struct Q{a:f32,b:f32,c:f32,d:f32} impl Duplicable for Q{} union B{v:V,q:Q} fn f()->i32{let mut v=V([1.0,2.0,3.0,30.0]); let w:V; unsafe{asm!(\"movaps {1}, {0}\", \"addps {1}, {0}\", in(xmm_reg) v, out(xmm_reg) w); asm!(\"addps {0}, {1}\", inout(xmm_reg) v, in(xmm_reg) V([0.0,0.0,0.0,5.0]));} unsafe{B{v:v}.q.d as i32+B{v:w}.q.a as i32}}",
+        },
         // A loop with local labels.
         .{
             "fn f()->i32{let mut n:u64=37; let mut s:u64=0; unsafe{asm!(\"2:\", \"add {s}, {s}, #1\", \"subs {n}, {n}, #1\", \"b.ne 2b\", n=inout(reg) n, s=inout(reg) s);} (s+n) as i32}",

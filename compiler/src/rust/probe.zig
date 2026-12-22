@@ -24,13 +24,15 @@ pub const Context = struct {
     out_dir: S,
     read: @import("names/modules.zig").Read,
     libraries: []const *const names.Crate = &.{},
+    /// What the driver already knows of `libraries`.
+    base: ?*@import("session.zig").Database = null,
     cfg: @import("names/cfg.zig").Set = .{},
 };
 
 /// A rejected probe is a Rust error. A gap is Rust that this front end cannot
 /// judge, and names the item and place: it must never reach the caller's
 /// feature-detection branch. Infrastructure failures are errors.
-pub const Result = union(enum) { stdout: S, rejected: S, gap: S };
+pub const Result = @import("host/mod.zig").probes.Answer;
 
 /// Collects every fault before answering, since one gap anywhere makes the
 /// real errors beside it doubtful.
@@ -130,8 +132,8 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
             named = true;
             i += 1;
             if (i == args.len) return error.MissingProbeOptionValue;
-            // Nothing is written: the caller reads only the status.
-            if (!eql(args[i], if (@import("builtin").os.tag == .windows) "NUL" else "/dev/null") and !allowedOutput(ctx.out_dir, args[i])) return error.UndeclaredProbeOutput;
+            // Nothing is written, to standard output neither: the caller reads only the status.
+            if (!eql(args[i], "-") and !eql(args[i], if (@import("builtin").os.tag == .windows) "NUL" else "/dev/null") and !allowedOutput(ctx.out_dir, args[i])) return error.UndeclaredProbeOutput;
             continue;
         }
         if (!std.mem.startsWith(u8, arg, "--")) return error.UnsupportedProbeArgument;
@@ -146,6 +148,7 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
         };
         switch (key) {
             .@"crate-type" => {
+                if (eql(value, "bin")) continue;
                 if (!eql(value, "lib") and !eql(value, "rlib")) return error.UnsupportedProbeCrateType;
                 opts.library = true;
             },
@@ -166,7 +169,7 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
                 if (!allowedOutput(ctx.out_dir, value)) return error.UndeclaredProbeOutput;
             },
             .emit => {
-                if (!eql(value, "llvm-ir") and !eql(value, "metadata") and !eql(value, "dep-info,metadata")) return error.UnsupportedProbeEmission;
+                if (!eql(value, "llvm-ir") and !eql(value, "obj") and !eql(value, "metadata") and !eql(value, "dep-info,metadata")) return error.UnsupportedProbeEmission;
             },
             .@"cap-lints" => {
                 if (!eql(value, "allow")) return error.UnsupportedProbeLintLevel;
@@ -179,7 +182,6 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
         }
     }
     if (opts.input == null) return error.MissingProbeInput;
-    if (!opts.library) return error.UnsupportedProbeCrateType;
     return opts;
 }
 
@@ -233,6 +235,7 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     var cfg = context.cfg;
     if (opts.flags.items.len != 0) cfg.flags = try std.mem.concat(mem, S, &.{ cfg.flags, opts.flags.items });
     var session = try Session.init(mem, context.libraries);
+    session.base = context.base;
     const id = std.math.cast(u32, context.libraries.len) orelse return error.TooManyProbeLibraries;
     const root = try session.add(.{
         .symbols = session.symbols,
@@ -291,8 +294,21 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
             else => if (q.faults.items.len == faulted) try verdict.note(false, @errorName(err), d, null, null),
         };
     }
+    if (!opts.library) try entry(&q, types, root, top, &verdict);
     try verdict.itemFaults(q.faults.items);
     return verdict.result(a);
+}
+
+/// What a program needs besides a library: `fn main()`. A result other than `()` is not judged here.
+fn entry(q: anytype, types: ty.Types, root: *const names.Crate, top: ids.Def, verdict: *Verdict) !void {
+    const name = try root.intern("main");
+    const found = root.table.resolve(root.table.root, .values, &.{name}, false) orelse return verdict.note(true, "E0601", top, null, null);
+    if (found.unresolved != 0 or found.res != .def or q.kind(found.res.def) != .fn_) return verdict.note(false, "InvalidMain", top, null, null);
+    const d = found.res.def;
+    const sig = types.get((try q.signature(d)).sig).sig;
+    const params = types.items(sig.tys);
+    if (params.len > 1) return verdict.note(true, "E0580", d, null, null);
+    if ((try q.generics(d)).count() != 0 or sig.abi != .empty or sig.flags.is_unsafe or params[0].term() != ty.Term.unit) return verdict.note(false, "UnjudgedMain", d, null, null);
 }
 
 const gates = @import("names/gates.zig");
@@ -450,6 +466,9 @@ test "rust.host compiler probe reports pinned identity and checks stdin through 
     try t.expectEqualStrings(version, (try run(a, &.{"--version"}, ctx)).stdout);
     const args: []const S = &.{ "--crate-name", "p", "--crate-type=lib", "--out-dir", "/out", "--emit=llvm-ir", "--target", "target", "--edition=2021", "-" };
     try t.expect((try run(a, args, ctx)) == .stdout);
+    const headless = (try run(a, &.{ "--emit=obj", "-" }, ctx)).rejected;
+    defer a.free(headless);
+    try t.expect(std.mem.startsWith(u8, headless, "E0601"));
     const plain = &[_]S{ "--crate-type=rlib", "--emit=metadata", "--target", "target", "-o" };
     try t.expect((try run(a, plain ++ &[_]S{ "/out/probe", "-" }, ctx)) == .stdout);
     try t.expectError(error.UndeclaredProbeOutput, run(a, plain ++ &[_]S{ "/other", "-" }, ctx));

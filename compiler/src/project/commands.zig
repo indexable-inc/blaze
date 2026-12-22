@@ -47,7 +47,7 @@ fn threads() !u32 {
     return n;
 }
 
-fn load(a: A, io: Io, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer) !Loaded {
+fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer) !Loaded {
     const backing = std.heap.smp_allocator;
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
@@ -57,7 +57,7 @@ fn load(a: A, io: Io, given: S, target: Target, workers: *pool.WorkPool, w: *Io.
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple() };
     // Tests write packages that need no library.
-    const lib: ?*Library = if (builtin.is_test) null else blk: {
+    const lib: ?*Library = if (builtin.is_test or shared != null) null else blk: {
         const l = try a.create(Library);
         l.* = try Library.load(a, backing, io, options, workers);
         if (l.refused) |err| try w.print("the library is read again, because its image is refused: {t}\n", .{err});
@@ -66,7 +66,7 @@ fn load(a: A, io: Io, given: S, target: Target, workers: *pool.WorkPool, w: *Io.
     errdefer if (lib) |l| keep(l, w);
     var replay: ?Replay = if (builtin.is_test) null else try Replay.open(a, io, try files.corpus(a));
     defer if (replay) |*r| r.close();
-    var p = try project.Package.open(a, lib, &cache, if (replay) |*r| r else null, .{ .dir = dir, .file = file, .goal = .targets, .graph = options, .pool = workers });
+    var p = try project.Package.open(a, shared orelse lib, &cache, if (replay) |*r| r else null, .{ .dir = dir, .file = file, .goal = .targets, .graph = options, .pool = workers });
     const db = try a.create(session.Database);
     db.* = try p.front.queries(@intCast(workers.threadCount()));
     const built = now();
@@ -100,7 +100,7 @@ pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
-    const l = load(a, io, dir, checked, lease.pool, w) catch |err| {
+    const l = load(a, io, null, dir, checked, lease.pool, w) catch |err| {
         try w.print("not checked: {s}: {t}\n", .{ dir, err });
         return 2;
     };
@@ -151,7 +151,7 @@ pub fn build(io: Io, o: BuildOptions, w: *Io.Writer) !u8 {
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
-    const made = try make(a, io, try store(o), o, lease.pool, w);
+    const made = try make(a, io, try store(o), null, o, lease.pool, w);
     defer if (made.library) |l| keep(l, w);
     for (made.programs) |file| try w.print("built {s}\n", .{file});
     try w.flush();
@@ -168,7 +168,7 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
     const made = blk: {
         const lease = try pool.acquirePool(io, try threads());
         defer lease.release();
-        break :blk try make(a, io, try store(o), o, lease.pool, w);
+        break :blk try make(a, io, try store(o), null, o, lease.pool, w);
     };
     // The program does not wait for this.
     defer if (made.library) |l| keep(l, w);
@@ -184,6 +184,8 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
 
 pub const Made = struct {
     status: u8,
+    /// Where something is wrong, was not checked or has no machine code.
+    stopped: []const report.Where = &.{},
     dir: S = "",
     alone: bool = false,
     programs: []const S = &.{},
@@ -204,16 +206,16 @@ fn store(o: BuildOptions) !S {
     return if (builtin.is_test) (if (std.mem.endsWith(u8, o.dir, ".rs")) std.fs.path.dirname(o.dir).? else o.dir) else userHome();
 }
 
-/// `home` holds the machine code of earlier builds.
-pub fn make(a: A, io: Io, home: S, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
+/// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
+pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    const l = load(a, io, o.dir, target, workers, w) catch |err| {
+    const l = load(a, io, lib, o.dir, target, workers, w) catch |err| {
         try w.print("not built: {s}: {t}\n", .{ o.dir, err });
         return .{ .status = 2 };
     };
     errdefer if (l.library) |x| keep(x, w);
     try report.write(a, w, l.dir, l.name, l.report);
-    if (l.report.status() != 0) return .{ .status = l.report.status(), .library = l.library };
+    if (l.report.status() != 0) return .{ .status = l.report.status(), .stopped = try report.places(a, l.report), .plan = l.package.plan, .library = l.library };
     var bins: std.ArrayList(usize) = .empty;
     for (l.package.plan.units, 0..) |u, i| {
         if (u.target.kind != .bin or u.harness) continue;
@@ -231,9 +233,10 @@ pub fn make(a: A, io: Io, home: S, o: BuildOptions, workers: *pool.WorkPool, w: 
     var made: std.ArrayList(S) = .empty;
     var times = l.times;
     var status: u8 = 0;
+    var stopped: std.ArrayList(report.Where) = .empty;
     for (bins.items) |i| {
         const name = l.package.plan.units[i].target.name;
-        const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w) orelse {
+        const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped) orelse {
             status = 2;
             continue;
         };
@@ -249,7 +252,7 @@ pub fn make(a: A, io: Io, home: S, o: BuildOptions, workers: *pool.WorkPool, w: 
         times.write += now() - start;
         try made.append(a, out);
     }
-    return .{ .status = status, .dir = l.dir, .alone = l.alone, .programs = made.items, .plan = l.package.plan, .times = times, .library = l.library };
+    return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .plan = l.package.plan, .times = times, .library = l.library };
 }
 
 /// Its store keeps the machine code of functions from one build to the next.
@@ -259,13 +262,13 @@ pub fn userHome() !S {
 
 pub const Program = struct { image: executable.Image, product: mono.Product, lower_ns: u64, native_ns: u64 };
 
-/// Machine code of everything that `main` reaches, or null after naming each function that has none.
+/// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
 /// The commands and the ladder's run rung both end here.
-pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer) !?Program {
+pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where)) !?Program {
     const start = now();
     var product: mono.Product = .{ .target = target.convention() };
     mono.fromDatabase(a, db, root, workers, &product, null) catch |err| {
-        try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err));
+        try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err), stopped);
         return null;
     };
     const lowered = now();
@@ -274,8 +277,19 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
     return .{ .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
 }
 
+/// Where each function of a macOS program starts and what it was made from, for a crash report, which has only addresses.
+/// `text` is where the code starts in the file.
+pub fn addresses(p: *const Program, db: *session.Database, text: u32, w: *Io.Writer) !void {
+    var q = db.worker(db.types.allocator(), 0);
+    for (p.image.aarch64_macos.fn_byte_offsets.items[0..p.product.owners.len], p.product.owners) |offset, d| {
+        try w.print("{x} ", .{text + offset});
+        if (d.crate < db.crates.len) try path(w, &q, d) else try w.writeAll("(made by the compiler)");
+        try w.writeByte('\n');
+    }
+}
+
 /// One line for each cause, the one that stops most functions first.
-fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, first: S) !void {
+fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, first: S, stopped: ?*std.ArrayList(report.Where)) !void {
     var product: mono.Product = .{ .target = target.convention() };
     var coverage: mono.Coverage = .{ .root = root.options.id };
     mono.fromDatabase(a, db, root, workers, &product, .{ .backing = std.heap.smp_allocator, .coverage = &coverage, .from = .entry }) catch |err| {
@@ -312,6 +326,7 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
             try w.writeAll("    ");
             try path(w, &q, d);
             if (try home.find(home.row(d).place, null)) |at| {
+                if (stopped) |list| try list.append(a, .{ .file = at.file, .line = at.line() });
                 const inside = std.mem.startsWith(u8, at.file, library);
                 try w.print("  {s}:{d}", .{ if (inside) at.file[library.len - "library".len ..] else at.file, at.line() });
             }

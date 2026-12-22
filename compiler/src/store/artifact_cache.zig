@@ -93,10 +93,27 @@ const Io = std.Io;
 const Bytes = []const u8;
 const builtin = @import("builtin");
 
-// Bind to the loaded image even if a concurrent installation replaced its path.
+/// Of the running program, which cannot change: its file is read and hashed once.
 pub fn compilerId(io: Io) !ValId {
+    const Known = struct {
+        const State = enum(u8) { none, writing, written };
+        var state: std.atomic.Value(State) = .init(.none);
+        var id: ValId = undefined;
+    };
+    if (Known.state.load(.acquire) == .written) return Known.id;
+    const id = try readCompilerId(io);
+    // Threads that come at the same time read the same file, and one of them keeps the answer.
+    if (Known.state.cmpxchgStrong(.none, .writing, .acquire, .monotonic) == null) {
+        Known.id = id;
+        Known.state.store(.written, .release);
+    }
+    return id;
+}
+
+// Bind to the loaded image even if a concurrent installation replaced its path.
+fn readCompilerId(io: Io) !ValId {
     if (builtin.os.tag == .macos) {
-        const base = std.c._dyld_get_image_header_containing_address(@ptrCast(&compilerId)) orelse return error.MissingCompilerImage;
+        const base = std.c._dyld_get_image_header_containing_address(@ptrCast(&readCompilerId)) orelse return error.MissingCompilerImage;
         const header: *const std.macho.mach_header_64 = @ptrCast(@alignCast(base));
         const commands: [*]const u8 = @as([*]const u8, @ptrCast(header)) + @sizeOf(std.macho.mach_header_64);
         var it = try std.macho.LoadCommandIterator.init(header, commands[0..header.sizeofcmds]);

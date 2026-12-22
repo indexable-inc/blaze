@@ -45,7 +45,7 @@ pub const Library = struct {
         var replay = if (home) |h| try Replay.open(a, io, h) else null;
         defer if (replay) |*r| r.close();
         if (replay) |*r| {
-            try r.outputs(a, &units, .library);
+            try r.outputs(a, &units);
             roots = try a.dupe(S, &.{ dir, r.store.home });
         }
         const planned = now() - start;

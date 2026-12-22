@@ -61,12 +61,16 @@ pub fn indifferent(lang: anytype) bool {
 /// An impl header that fixes a lifetime, or names one twice.
 pub const Repeats = struct {
     ts: ty.Types,
+    /// What the impl takes, when known: a type without lifetimes can be named twice.
+    args: []const ty.Arg = &.{},
     seen: std.AutoHashMapUnmanaged(Term, void) = .empty,
     sensitive: bool = false,
     pub fn visit(w: *Repeats, t: Term) anyerror!Term {
         switch (w.ts.tag(t)) {
             .re_static => w.sensitive = true,
-            .re_param, .param => if ((try w.seen.getOrPut(w.ts.allocator(), t)).found_existing) {
+            .re_param, .param => |tag| if (tag == .param and w.args.len != 0 and !mentions(w.ts, w.args[w.ts.get(t).param.index].term())) {
+                return t;
+            } else if ((try w.seen.getOrPut(w.ts.allocator(), t)).found_existing) {
                 w.sensitive = true;
             },
             else => return fold.mapChildren(w.ts, t, w),
@@ -109,7 +113,8 @@ fn Holds(comptime Q: type, comptime Closures: type) type {
         pub fn visit(w: *@This(), t: Term) anyerror!Term {
             if (w.loan) return t;
             switch (w.ts.get(t)) {
-                .prim, .re_static => {},
+                // A constant may name the parameters around it, but its value holds no loan.
+                .prim, .re_static, .ct_unevaluated => {},
                 .infer, .ct_infer, .re_infer => w.open = true,
                 .param, .alias => if (!try w.static(t)) {
                     if (w.ts.tag(t) == .param) w.loan = true else return w.children(t);
@@ -120,7 +125,11 @@ fn Holds(comptime Q: type, comptime Closures: type) type {
                         _ = try w.visit(callable.captures);
                     } else w.loan = true;
                 },
-                .re_erased, .re_param, .re_bound, .re_placeholder, .placeholder, .dynamic, .fn_ptr, .coroutine, .coroutine_closure => w.loan = true,
+                .re_erased, .re_param, .re_bound, .re_placeholder, .placeholder, .dynamic, .coroutine, .coroutine_closure => w.loan = true,
+                .fn_ptr => {
+                    w.loan = mentions(w.ts, t);
+                    return if (w.loan) t else w.children(t);
+                },
                 else => return w.children(t),
             }
             return t;
@@ -295,7 +304,7 @@ fn Formed(comptime Q: type, comptime fields: bool) type {
                 if (!holds(p.w.ts, t) or t == Term.re_static or t == p.r) return t;
                 switch (p.w.ts.tag(t)) {
                     .param, .re_param, .re_bound, .re_placeholder, .placeholder, .alias, .dynamic, .fn_ptr => try p.w.found.put(p.w.ts.allocator(), .{ .subject = t, .bound = p.r }, {}),
-                    .ct_param => {},
+                    .ct_param, .ct_unevaluated => {},
                     else => return fold.mapChildren(p.w.ts, t, p),
                 }
                 return t;

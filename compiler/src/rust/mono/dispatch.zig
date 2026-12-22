@@ -13,6 +13,7 @@ const Solver = solving.solve.Solver(*Worker);
 const intrinsics = @import("intrinsics.zig");
 const Interface = @import("../code/virtual.zig").Interface;
 const callable = @import("callable.zig");
+const linked = @import("linked.zig");
 const Symbol = struct { name: ids.Symbol, kind: enum { hook, internal, exported } };
 
 /// `def` is none when the program defines the symbol twice.
@@ -36,7 +37,12 @@ pub fn linkage(q: *Worker, d: Def) enum { external, weak, other } {
 fn defined(q: *Worker, d: Def) !?Symbol {
     if (has(q, d, "panic_handler")) return .{ .name = try q.symbol("panic_impl"), .kind = .hook };
     if (has(q, d, "rustc_std_internal_symbol")) return .{ .name = q.name(d), .kind = .internal };
-    return if (has(q, d, "no_mangle")) .{ .name = q.name(d), .kind = .exported } else null;
+    return if (exported(q, d)) |name| .{ .name = name, .kind = .exported } else null;
+}
+
+/// The symbol that `#[export_name]` gives a definition, or `#[no_mangle]` leaves it.
+pub fn exported(q: *Worker, d: Def) ?ids.Symbol {
+    return q.db.crates[d.crate].metadata.items[d.index].export_name orelse if (has(q, d, "no_mangle")) q.name(d) else null;
 }
 
 /// `#[track_caller]`, on the function or on the trait method it implements.
@@ -156,6 +162,7 @@ pub const Dispatch = struct {
             .name = if (has(q, f.def, "link_name")) try q.symbol(try linkName(q, f.def)) else q.name(f.def),
             .kind = if (has(q, f.def, "rustc_std_internal_symbol")) .internal else .exported,
         };
+        errdefer queue.outside = true;
         const provider = self.providers.get(wanted) orelse self.providers.get(try fallback(queue, wanted)) orelse return switch (wanted.kind) {
             .hook => error.GapRuntimeHook,
             .internal => if (std.mem.eql(u8, q.text(wanted.name), "__rust_no_alloc_shim_is_unstable_v2")) {
@@ -191,6 +198,10 @@ pub const Dispatch = struct {
         const d = queue.ts.get(callee.constant.ty).fn_def.def;
         // Bounds and promotion items use a crate number past the session's.
         if (d.crate >= queue.q.db.crates.len) return null;
+        return self.ruled(queue, d);
+    }
+
+    fn ruled(self: *Dispatch, queue: anytype, d: Def) !?intrinsics.Rule {
         const slot = try self.rules.getOrPut(queue.a, d);
         if (slot.found_existing) return slot.value_ptr.*;
         errdefer _ = self.rules.remove(d);
@@ -209,8 +220,8 @@ pub const Dispatch = struct {
     }
 
     /// The C library function that implements this item.
-    pub fn symbol(self: *Dispatch, d: Def) ?[]const u8 {
-        const found = (self.rules.get(d) orelse return null) orelse return null;
+    pub fn symbol(self: *Dispatch, queue: anytype, d: Def) !?[]const u8 {
+        const found = try self.ruled(queue, d) orelse return null;
         return if (found == .symbol) found.symbol else null;
     }
 
@@ -243,7 +254,7 @@ pub const Dispatch = struct {
         var infer = solving.infer.Table.codegen(queue.scratch, ts);
         defer infer.deinit();
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
-        const selected = try solving.select.resolveInstance(&solver, f.def, f.args);
+        const selected = try implementing(queue, &solver, f.def, f.args);
         const args = try queue.concrete(selected.args, T.no_args);
         const t = try ts.make(.{ .fn_def = .{ .def = selected.def, .args = args } });
         try self.resolved.put(queue.a, key, t);
@@ -320,7 +331,10 @@ pub const Dispatch = struct {
         if (ts.tag(source) == .dynamic) {
             return self.recast(queue, source, object);
         }
+        if (queue.asks) |asks| try asks.add(.{ .table = .{ .source = source, .interface = object } });
         if (self.vtables.tables.contains(.{ .interface = object, .source = source })) return;
+        const asks = queue.mute();
+        defer queue.asks = asks;
         const shape = try self.interface(queue, object);
         const keys = shape.slots;
         const entries = try queue.a.alloc(T, keys.len);
@@ -371,21 +385,11 @@ pub fn assertions(queue: anytype, b: g.Body, depth: u32) !?*Assertions {
                 .gen_panicked => queue.q.lang(.panic_const_gen_fn_none_panic),
             },
         } orelse return error.GapPanicRuntime;
-        const ts = queue.ts;
-        var key = try ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
-        try queue.demand(key, depth + (if (message == .bounds) @as(u32, 2) else 1));
-        const target = queue.ids.get(key).?;
-        if (message == .bounds) {
-            // The assertion ABI supplies length first. Rust expects index first.
-            const id = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), 0);
-            key = try ts.make(.{ .fn_def = .{ .def = id, .args = T.no_args } });
-            if (!queue.ids.contains(key)) {
-                const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
-                try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .location = target.location });
-                try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .bounds = target.id });
-                queue.out.chain = @max(queue.out.chain, depth + 1);
-            }
-        }
+        const key = if (message == .bounds) try boundsCheck(queue, depth) else key: {
+            const item = try queue.ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
+            try queue.demand(item, depth + 1);
+            break :key item;
+        };
         if (result == null) {
             result = try queue.scratch.create(Assertions);
             result.?.* = .empty;
@@ -393,6 +397,29 @@ pub fn assertions(queue: anytype, b: g.Body, depth: u32) !?*Assertions {
         try result.?.put(queue.scratch, @fromBackingInt(@intCast(idx)), key);
     }
     return result;
+}
+
+/// The item of the function that a failed bounds check calls.
+pub fn boundsKey(queue: anytype) !T {
+    return queue.ts.make(.{ .fn_def = .{ .def = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), 0), .args = T.no_args } });
+}
+
+/// The assertion ABI supplies length first. Rust expects index first.
+pub fn boundsCheck(queue: anytype, depth: u32) !T {
+    if (queue.asks) |asks| try asks.add(.bounds);
+    const asks = queue.mute();
+    defer queue.asks = asks;
+    const hook = queue.q.lang(.panic_bounds_check) orelse return error.GapPanicRuntime;
+    const item = try queue.ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
+    try queue.demand(item, depth + 2);
+    const key = try boundsKey(queue);
+    if (queue.ids.contains(key)) return key;
+    const target = queue.ids.get(item).?;
+    const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
+    try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .location = target.location });
+    try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .bounds = target.id });
+    queue.out.chain = @max(queue.out.chain, depth + 1);
+    return key;
 }
 
 pub fn bounds(a: std.mem.Allocator, target: ssa.FnId, location: bool) !ssa.Function {
@@ -494,6 +521,28 @@ fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, opts: code.c
     return .{ .params = try a.dupe(ssa.IrType, result.params), .result = result.result, .convention = result.convention };
 }
 
+/// The body that a trait's method has for `args`.
+pub fn implementing(queue: anytype, solver: anytype, method: ids.Def, args: T) !solving.select.Instance {
+    return solving.select.resolveInstance(solver, method, args) catch |err| {
+        if (err != error.NoImplementingItem) return err;
+        const ts = queue.ts;
+        const tr = queue.q.parent(method) orelse return err;
+        const goal = try ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try @import("../types/query.zig").front(queue.q, ts, tr, args), .constness = .not, .polarity = .positive } });
+        return missing(queue, goal, try ts.make(.{ .fn_def = .{ .def = method, .args = args } }), error.NoImplementingItem);
+    };
+}
+
+/// The error for `what`, which needs an impl of `goal` that nothing here has. Where a macro that did not
+/// run may have made that impl, the instance waits for it.
+pub fn missing(queue: anytype, goal: T, what: T, comptime err: anytype) anyerror {
+    const waits = @import("../items/wf.zig").unexpanded(queue.q, queue.ts, goal) catch |e| return e;
+    const name = if (waits) "GapUnexpandedMacro" else @errorName(err);
+    queue.out.fault = std.fmt.allocPrint(queue.a, "{s} {s}", .{ name, intrinsics.typeName(queue, what) catch |e| return e }) catch |e| return e;
+    if (!waits) return err;
+    queue.out.step = .items;
+    return error.GapUnexpandedMacro;
+}
+
 pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32, opts: code.calls.Options) !ssa.Function {
     if (ts.tag(signature) != .sig) return error.InvalidSignature;
     const sig = ts.get(signature).sig;
@@ -512,7 +561,7 @@ pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32,
     // Both sides follow one convention, so every register passes through unread.
     var args: [ssa.MAX_PARAMS]ssa.ValueId = undefined;
     const pair = physical.result.isPair();
-    if (pair) args[0] = try b.stackAlloc(16, 16);
+    if (pair) args[0] = try b.stackAlloc(plan.slot(), 16);
     const forwarded = args[@intFromBool(pair)..][0..physical.params.len];
     for (forwarded, 0..) |*arg, i| arg.* = try b.param(@intCast(i));
     // The callee owns its argument area, so it gets a copy and not the caller's.
@@ -533,48 +582,12 @@ pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32,
     return b.finish();
 }
 
-/// The import spelling of a foreign item: `library!name` when its block links a framework.
-pub fn importName(a: std.mem.Allocator, q: *items.CrateDatabase.Worker, block: ids.Def, d: ids.Def) ![]const u8 {
+/// The import spelling of a foreign item: `library!name` when its block links a library.
+pub fn importName(a: std.mem.Allocator, q: *Worker, block: ids.Def, d: ids.Def, target: ?linked.Target) ![]const u8 {
     const name = try linkName(q, d);
     if (std.mem.findScalar(u8, name, '!') != null) return error.GapForeignName;
-    const framework = try linkedFramework(a, q, block) orelse return name;
-    return std.fmt.allocPrint(a, "/System/Library/Frameworks/{0s}.framework/{0s}!{1s}", .{ framework, name });
-}
-
-// A framework's install path follows from its name. Every other kind needs a library search.
-fn linkedFramework(a: std.mem.Allocator, q: *items.CrateDatabase.Worker, block: ids.Def) !?[]const u8 {
-    var result: ?[]const u8 = null;
-    for (q.attrs(block)) |place| {
-        const home = q.db.crates[block.crate];
-        const tree = &q.src(block, place).tree;
-        if (tree.tag(place.node) != .attr) continue;
-        const attr = tree.as(.attr, place.node);
-        const segments = tree.list(tree.as(.path, attr.path).segments);
-        if (segments.len != 1) continue;
-        const v = home.view(place.buffer);
-        if (!std.mem.eql(u8, v.word(@backingInt(tree.token(segments[0]))), "link")) continue;
-        var i = @backingInt(attr.args.start);
-        const end = @backingInt(attr.args.end);
-        if (result != null or end - i < 2 or v.tokens.tags[i] != .l_paren or v.mate[i] + 1 != end) return error.GapLinkedLibrary;
-        i += 1;
-        var name: ?[]const u8 = null;
-        var framework = false;
-        while (i + 1 < end) : (i += 4) {
-            if (i + 3 >= end or v.tokens.tags[i + 1] != .eq) return error.GapLinkedLibrary;
-            const value = try @import("../names/builtin.zig").decode(a, v, i + 2);
-            const key = v.word(i);
-            if (std.mem.eql(u8, key, "name")) {
-                name = value;
-            } else if (std.mem.eql(u8, key, "kind") and std.mem.eql(u8, value, "framework")) {
-                framework = true;
-            } else return error.GapLinkedLibrary;
-            if (i + 4 < end and v.tokens.tags[i + 3] != .comma) return error.GapLinkedLibrary;
-        }
-        const found = name orelse return error.GapLinkedLibrary;
-        if (!framework or found.len == 0 or std.mem.findAny(u8, found, "/!\x00") != null) return error.GapLinkedLibrary;
-        result = found;
-    }
-    return result;
+    const library = try linked.library(a, q, block, target) orelse return name;
+    return std.fmt.allocPrint(a, "{s}!{s}", .{ library, name });
 }
 
 pub fn linkName(q: *Worker, d: ids.Def) ![]const u8 {

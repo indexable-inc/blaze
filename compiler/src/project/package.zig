@@ -53,7 +53,11 @@ pub const Package = struct {
             .targets => units.len - 1,
         };
         var plan = try session.Session.Plan.init(a, units, root);
-        if (o.goal == .targets) @memset(plan.needed, true);
+        if (o.goal == .targets) {
+            @memset(plan.needed, true);
+            // Cargo runs rustc in the workspace's directory, so its own files have paths from there.
+            plan.printed = .{ .dir = if (o.file == null) try graph.workspaceDir(a, cache, o.dir) else o.dir, .as = "" };
+        }
         // A crate without its script's output is built, and `missingOutput` says so.
         plan.scoring = true;
         const planned = @max(1, now() - start);
@@ -69,7 +73,7 @@ pub const Package = struct {
             }
         }
         if (replay) |r| {
-            try r.outputs(a, &plan, .corpus);
+            try r.outputs(a, &plan);
             try roots.append(a, r.store.home);
         }
         var front = if (lib) |l| try l.program(a) else try session.Session.init(a, &.{});

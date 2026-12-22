@@ -304,6 +304,9 @@ test "rust.builtin 4497 crate limits count nested expansions independently of bo
         for (0..70) |_| x = "join!(" ++ x ++ ")";
         break :blk x;
     }) ++ ";}";
+    // The place of `row!()` is that of `far!`, three hundred calls up.
+    const steps: [300]u8 = @splat(',');
+    const far = "#[rustc_builtin_macro(line)] macro_rules! row {()=>{}} macro_rules! far { () => {row!()}; ($x:tt $($xs:tt)*) => {far!($($xs)*)} } fn f()->u32 { far!(" ++ steps ++ ") }";
     const short = "macro_rules! one {()=>{7}} fn f()->u32 { (((one!()))) }";
     for ([_]struct { Str, usize }{
         .{ "#![recursion_limit=\"256\"]" ++ long, 0 },
@@ -313,6 +316,7 @@ test "rust.builtin 4497 crate limits count nested expansions independently of bo
         .{ "#![recursion_limit=\"2\"]" ++ eager, 1 },
         .{ "#![recursion_limit=\"3\"]" ++ wrapped, 0 },
         .{ "#![recursion_limit=\"2\"]" ++ wrapped, 1 },
+        .{ "#![recursion_limit=\"400\"]" ++ far, 0 },
         .{ "#![recursion_limit=\"1\"]" ++ short, 0 },
         .{ "#![recursion_limit=\"0\"]" ++ short, 1 },
     }) |case| {

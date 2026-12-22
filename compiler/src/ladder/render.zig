@@ -231,7 +231,7 @@ pub const Render = struct {
     fn crateWord(r: *Render, i: u32) Error!void {
         const f = r.flat orelse return r.w("crate");
         const ctx = @backingInt(r.view.tokens.context(i));
-        const of = if (ctx != 0 and ctx <= f.crate.contexts.items.len) f.crate.contexts.items[ctx - 1].owner() else f.crate.options.id;
+        const of = if (ctx != 0 and ctx <= f.crate.contexts.items.len) f.crate.contexts.items[ctx - 1].macro.owner() else f.crate.options.id;
         try r.w(f.home(of) orelse "::std");
     }
 

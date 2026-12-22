@@ -74,6 +74,8 @@ test "rust.items a method of an impl serves wherever the trait's is called" {
         .{ "trait T{fn m(x:&[u8]);} impl T for u8{fn m(x:&[u16]){}}", "E0053" },
         .{ "trait D{type G:?Sized;fn m(&mut self)->&mut Self::G;} struct M<'a,X:?Sized>(&'a mut X); impl<'a,X:?Sized+'a> D for M<'a,X>{type G=X;fn m(&mut self)->&mut X{loop{}}}", null },
         .{ "trait D{type O;fn m(self)->Self::O;} struct S<X>(X); struct M<'o,X>(&'o mut S<X>); impl<'o,X:'o> D for M<'o,X>{type O=&'o mut S<X>;fn m(self)->&'o mut S<X>{loop{}}}", null },
+        .{ "struct C; impl C{const M:usize=1;} struct S<X>{a:&'static [u8;C::M],p:X}", null },
+        .{ "struct S<X>{a:&'static [X;1]}", "E0310" },
         .{ "trait Y<'a>:'static{} trait N<X:'static>{} impl<X:for<'a> Y<'a>> N<X> for u8{}", null },
         .{ "trait Y<'a>{} trait N<X:'static>{} impl<X:for<'a> Y<'a>> N<X> for u8{}", "E0310" },
         .{ "trait Y<'a>:'a{} trait N<X:'static>{} impl<X:for<'a> Y<'a>> N<X> for u8{}", null },
@@ -135,6 +137,9 @@ test "rust.items a named type meets the bounds of what it names" {
         .{ "fn f<T:?Sized>()->T{loop{}}", "E0277" },
         .{ "static X:*const u8=0 as *const u8;", "E0277" },
         .{ "static mut X:*const u8=0 as *const u8;", null },
+        .{ "extern \"C\"{static X:*const u8;}", null },
+        .{ "extern \"C\"{type T; static X:T;}", null },
+        .{ "extern \"C\"{static X:[u8];}", "E0277" },
         .{ "trait P{type X;} impl<T> P for *mut T{type X=u8;} struct C<T:?Sized>(T); struct S(C<<*mut S as P>::X>); static X:S=0;", null },
         // What a trait asks of its impls.
         .{ "trait Q:A{} impl Q for u8{}", null },

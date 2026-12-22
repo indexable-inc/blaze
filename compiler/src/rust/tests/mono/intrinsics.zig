@@ -42,6 +42,8 @@ test "rust.code atomics of every width and pointers, and addresses as numbers" {
         "let mut x=-1i128; let p=&raw mut x; let a=atomic_max::<_,{O::SeqCst}>(p,3i128<<70); let b=atomic_min::<_,{O::SeqCst}>(p,-5i128); let c=atomic_xchg::<_,{O::SeqCst}>(p,40i128); let d=atomic_nand::<_,i128,{O::SeqCst}>(p,0i128); if a== -1 && b==3i128<<70 && x== -1 {(c+d) as i32+2} else {0}",
         "let mut x=5u128; let p=&raw mut x; atomic_store::<_,{O::SeqCst},false>(p,7u128<<64|5); let (o,y)=atomic_cxchg::<_,{O::AcqRel},{O::Acquire}>(p,5u128,1u128); let (n,z)=atomic_cxchgweak::<_,{O::AcqRel},{O::Acquire}>(p,7u128<<64|5,30u128); let m=atomic_umax::<_,{O::Relaxed}>(p,9u128); atomic_umin::<_,{O::Relaxed}>(p,1u128<<90); atomic_xor::<_,u128,{O::Relaxed}>(p,1u128<<64|1); atomic_and::<_,u128,{O::Relaxed}>(p,!(1u128<<64)); if y || !z || o!=n || o!=(7u128<<64|5) || m!=30 {0} else {x as i32+6}",
         "let a=[1u32,2,3,37]; let p=arith_offset(&raw const a[0],100); *arith_offset(p,-97) as i32",
+        // The address of a constant may leave its allocation and come back, and may have none.
+        "const S:*const u8=unsafe{arith_offset(1usize as *const u8,-2)}; const A:[i32;2]=[1,37]; const P:*const i32=unsafe{arith_offset(arith_offset(&A[0] as *const i32,-9),10)}; if S as usize==!0 {*P} else {0}",
         "let a=[1u16,37]; let n=&raw const a[0] as usize; let p=(n+2) as *const u16; let w=n as u128+2; let q=(&raw const a[0] as u128+2==w) as i32; *p as i32+q-1",
         "fn g()->i32{37} let f:fn()->i32=g; let n=f as usize; if n!=0 && n as u8==f as u8 {f()} else {0}",
         "let p=37usize as *const u8; let q=-1i8 as *const u8; let w=(1u128<<64|5) as *const u8; if q as usize==!0 && w as usize==5 {arith_offset(p,5) as usize as i32-5} else {0}",

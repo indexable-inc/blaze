@@ -26,6 +26,11 @@ pub const Root = struct {
 pub const Image = heap_image.Image(Root);
 
 const Above = struct {
+    pub fn instances(_: Above, w: anytype, from: *const anyopaque) !usize {
+        const Store = @import("../rust/mono/record.zig").Store;
+        return w.place(Store, @as([*]const Store, @ptrCast(@alignCast(from)))[0..1]);
+    }
+
     pub fn stored(_: Above, w: anytype, x: *const query.Stored, at: usize, nap: usize) !void {
         switch (x.kind) {
             inline else => |kind| {
@@ -89,6 +94,8 @@ pub const Place = struct {
 
     /// Nobody may ask the library anything meanwhile.
     pub fn save(p: Place, backing: A, root: Root, old: ?Image) !usize {
+        // `load` refuses there too, so that nothing below is part of that compiler.
+        if (builtin.os.tag == .windows) return error.GapImageMapping;
         const dir = try p.open();
         defer dir.close(p.io);
         const size = try Image.save(Above{}, backing, p.io, dir, &p.name(), p.key, &root, old);
@@ -237,6 +244,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
 }
 
 test "rust.mono old images of the library are removed" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

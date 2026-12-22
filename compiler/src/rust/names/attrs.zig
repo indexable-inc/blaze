@@ -27,6 +27,8 @@ pub const Attrs = struct {
     diagnostic: ?ids.Symbol = null,
     /// The first `#[link_name]`, as rustc has it.
     link_name: ?ids.Symbol = null,
+    /// The first `#[export_name]`: the symbol that a definition is found by.
+    export_name: ?ids.Symbol = null,
     deferred: bool = false,
     no_std: bool = false,
     no_core: bool = false,
@@ -248,7 +250,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     }
     const transparency = word == known("rustc_macro_transparency");
     const limit = word == known("recursion_limit") and @backingInt(place.buffer) == 0 and t.tag(place.node) == .root;
-    if (limit or transparency or word == known("path") or word == known("lang") or word == known("rustc_diagnostic_item") or word == known("link_name")) {
+    if (limit or transparency or word == known("path") or word == known("lang") or word == known("rustc_diagnostic_item") or word == known("link_name") or word == known("export_name")) {
         if (end <= start or tags[start] != .eq) return c.fault(at, .invalid_attribute, name);
         const r = (cfg.Range{ .start = start + 1, .end = end }).ungroup(v);
         if (r.end - r.start != 1 and !limit and !transparency and word != known("path")) {
@@ -272,6 +274,9 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
             out.path = value;
         } else if (word == known("link_name")) {
             if (out.link_name == null) out.link_name = try c.symbols.intern(value);
+        } else if (word == known("export_name")) {
+            if (value.len == 0) return c.fault(at, .invalid_attribute, name);
+            if (out.export_name == null) out.export_name = try c.symbols.intern(value);
         } else {
             const slot = if (word == known("lang")) &out.lang else &out.diagnostic;
             if (slot.* != null) return c.fault(at, .duplicate, name);
@@ -544,6 +549,8 @@ test "rust.names forwarded meta and literal fragments in conditional attributes"
             \\    #[link_name = join!(spelling!(made), "_up")] #[link_name = "late"] fn second();
             \\    fn third();
             \\}
+            \\#[export_name = join!(spelling!(made), "_out")] #[export_name = "late"] fn fourth() {}
+            \\#[unsafe(no_mangle)] #[unsafe(export_name = "given")] #[export_name = join!("not", "this")] fn fifth() {}
             \\macro_rules! declare {
             \\    ($pred:meta, $width:literal, $key:literal) => {
             \\        #[cfg(all($pred, target_pointer_width = $width))]
@@ -583,6 +590,9 @@ test "rust.names forwarded meta and literal fragments in conditional attributes"
     }
     var names: usize = 0;
     for (c.rows.items(.name), c.metadata.items) |name, m| {
+        const given: ?Str = if (eq(c.text(name), "fourth")) "made_out" else if (eq(c.text(name), "fifth")) "given" else null;
+        try t.expectEqual(given == null, m.export_name == null);
+        if (given) |x| try t.expectEqualStrings(x, c.text(m.export_name.?));
         const expected = if (eq(c.text(name), "first")) "plain" else if (eq(c.text(name), "second")) "made_up" else {
             try t.expectEqual(null, m.link_name);
             continue;
@@ -600,6 +610,7 @@ pub fn finish(c: *Crate, d: ids.Def) !void {
     if (!m.deferred) return;
     m.deferred = false;
     var linked = false;
+    var exported = false;
     for (m.places) |at| {
         const t = c.ast(at.buffer);
         if (t.tag(at.node) != .attr) continue;
@@ -610,16 +621,18 @@ pub fn finish(c: *Crate, d: ids.Def) !void {
         const name = v.word(@backingInt(t.token(t.list(path.segments)[0])));
         const lang = eq(name, "lang");
         const link = eq(name, "link_name");
-        if (!lang and !link and !eq(name, "rustc_diagnostic_item")) continue;
-        if (link and linked) continue;
+        const exports = eq(name, "export_name");
+        if (!lang and !link and !exports and !eq(name, "rustc_diagnostic_item")) continue;
+        if (link and linked or exports and exported) continue;
         linked = linked or link;
+        exported = exported or exports;
         const start = @backingInt(attr.args.start);
         const end = @backingInt(attr.args.end);
         if (start >= end or v.tokens.tags[start] != .eq) continue;
         const r = (cfg.Range{ .start = start + 1, .end = end }).ungroup(v);
         if (r.end - r.start == 1) continue;
-        const slot = if (link) &m.link_name else if (lang) &m.lang else &m.diagnostic;
-        if (!link and slot.* != null) {
+        const slot = if (link) &m.link_name else if (exports) &m.export_name else if (lang) &m.lang else &m.diagnostic;
+        if (!link and !exports and slot.* != null) {
             try c.fault(at, .duplicate, name);
             continue;
         }
@@ -628,9 +641,13 @@ pub fn finish(c: *Crate, d: ids.Def) !void {
             try c.fault(at, .gap, @errorName(err));
             continue;
         };
+        if (exports and value.len == 0) {
+            try c.fault(at, .invalid_attribute, name);
+            continue;
+        }
         const sym = try c.intern(value);
         slot.* = sym;
-        if (link) continue;
+        if (link or exports) continue;
         const entries = if (lang) &c.langs else &c.diagnostics;
         try entries.append(c.a, .{ .name = sym, .def = d });
     }

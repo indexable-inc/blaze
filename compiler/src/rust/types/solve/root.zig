@@ -200,14 +200,21 @@ pub fn Solver(comptime Q: type) type {
             return .{ .ts = table.ts, .q = q, .table = table, .cache = cache, .env = env };
         }
         pub fn closure(s: *Self, d: Def) !query.Callable {
-            // Even a global closure id can hide local inference variables.
-            s.closure_reads +%= 1;
-            return s.table.closures.get(d) orelse try s.q.callable(d);
+            // The signature of a closure in the body that this table checks can still hold variables. Any
+            // other closure's is final, and so is what depends on it.
+            if (s.table.closures.get(d)) |own| {
+                s.closure_reads +%= 1;
+                return own;
+            }
+            return s.q.callable(d);
         }
         /// What it yields and returns. What it holds while suspended is `s.q.held`'s to say.
         pub fn coroutine(s: *Self, d: Def) !query.Coroutine {
-            s.closure_reads +%= 1;
-            return s.table.coroutines.get(d) orelse try s.q.coroutine(d);
+            if (s.table.coroutines.get(d)) |own| {
+                s.closure_reads +%= 1;
+                return own;
+            }
+            return s.q.coroutine(d);
         }
         pub fn require(s: *Self, tr: Def, t: Term) anyerror!Result {
             return s.prove(try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})));
@@ -280,7 +287,7 @@ pub fn Solver(comptime Q: type) type {
             }
             // Each condition of an adapter asks for the inner iterator's item again: without this, the
             // work doubles or worse with every adapter.
-            const again: ?Term = if (global or s.trace != null) null else try s.answerKey(g);
+            const again: ?Term = if (s.trace != null) null else if (global) g else try s.answerKey(g);
             if (again) |k2| if (s.table.answer(k2)) |found| {
                 const holds = found.status != .yes or k2 == g or try eq(s.table, s.ts.get(found.goal).is_projection.term.term(), s.ts.get(g).is_projection.term.term());
                 if (holds) {
@@ -302,7 +309,7 @@ pub fn Solver(comptime Q: type) type {
                 break :blk try c.visit(g);
             } else g;
             // A placeholder belongs to a binder that ends with the trial.
-            const shared = again != null and s.table.universe == 0 and s.ts.flags(g).has_infer;
+            const shared = !global and again != null and s.table.universe == 0 and s.ts.flags(g).has_infer;
             if (shared) if (s.table.form(key)) |status| return switch (status) {
                 .yes => yes,
                 .no => no(g),
@@ -368,6 +375,8 @@ pub fn Solver(comptime Q: type) type {
                 if (indebted and result.status == .yes) try s.keepOwed(snap) else s.table.rollback(snap);
             } else s.table.commit(snap);
             if (regional and s.depth == 1) try s.oweGoal(g, !inner);
+            // What every search shares needs no copy here.
+            if (global and independent and !indebted and before == s.cycles and (result.status == .yes or result.failed == g)) return result;
             // An answer that asked nothing else is as cheap to find again.
             if (again) |k2| if (before == s.cycles and left != s.remaining) {
                 const status: @FieldType(infer.Answer, "status") = switch (result.status) {
@@ -532,6 +541,15 @@ pub fn Solver(comptime Q: type) type {
                     return r;
                 }
             };
+            // An alias answers with the bounds that it declares only where it has no value: in
+            // `type C: Add<Output = Self::U>; type U = <Self::C as Add>::Output` they lead back to U.
+            if (kind == .is_projection and ts.tag(t) == .alias and !ts.flags(t).has_infer) {
+                var value = t;
+                if ((try s.normalize(&value)).status == .yes and value != t) {
+                    kind.is_projection.args = try witness.replace(ts, args, t, value);
+                    return s.prove(try ts.make(kind));
+                }
+            }
             if (try bounds.search(s, g, t)) |r| return r;
             // Only the last field decides a size. The arguments' own values may need it:
             // `struct S(Cell<<*mut S as P>::X>)`, where `impl<T: Sized> P for *mut T`.
@@ -926,11 +944,31 @@ pub fn Solver(comptime Q: type) type {
             try goals.append(s.table.a, try s.ts.make(.{ .is_trait = .{ .trait = callable, .args = p.args, .regions = p.regions, .constness = .not, .polarity = .positive } }));
             return .{ .value = value, .expected = p.term.term() };
         }
+        /// `for<'a> <PhantomData<?E> as Seed<'a>>::Value == T`: what the only impl says for any one
+        /// lifetime names the variables. The goal itself stays, for all of them.
+        fn expandBound(s: *Self, written: Term, goals: *std.ArrayList(Term)) anyerror!?Expansion {
+            if (!s.ts.flags(written).has_infer) return null;
+            const owed = s.table.owed.items.len;
+            const had = goals.items.len;
+            const found = try s.expandOnly(try instantiate(s, written, true), goals) orelse return null;
+            if (found.value) |value| if (!try eq(s.table, found.expected, value)) return null;
+            goals.shrinkRetainingCapacity(had);
+            s.table.owed.shrinkRetainingCapacity(owed);
+            const now = try s.table.resolve(written);
+            // One that is still open would come back here forever.
+            if (s.ts.flags(now).has_infer) return null;
+            try goals.append(s.table.a, now);
+            return .{};
+        }
         fn expandOnly(s: *Self, written: Term, goals: *std.ArrayList(Term)) anyerror!?Expansion {
             const ts = s.ts;
             var g = written;
             var kind = ts.get(g);
             if (kind == .is_projection) if (try s.returned(kind.is_projection, goals)) |found| return found;
+            switch (kind) {
+                inline .is_trait, .is_projection => |p| if (p.regions != 0) return s.expandBound(written, goals),
+                else => {},
+            }
             const tr = switch (kind) {
                 .is_trait => |p| if (p.regions == 0 and p.polarity == .positive and p.constness == .not) p.trait else return null,
                 .is_projection => |p| if (p.regions == 0 and p.term.sort == .ty) s.q.parent(p.def) orelse return error.MissingProjectionParent else return null,
@@ -967,7 +1005,7 @@ pub fn Solver(comptime Q: type) type {
             switch (ts.tag(self)) {
                 .param, .placeholder, .dynamic => return null,
                 // Only an impl for all types fits one, and its own bounds come first, below.
-                .alias => if (ts.get(self).alias.kind != .opaque_ or s.q.langOf(tr) != null) return null,
+                .alias => if (ts.get(self).alias.kind != .opaque_ or s.q.langOf(tr) != null and s.q.langOf(tr) != .unsize) return null,
                 .adt => {},
                 // `n + x` with `x: u32` fits one impl, so a literal's `n` is that u32 and not
                 // the default. The language's own impls for `uN` take `uN` alone.
@@ -978,7 +1016,7 @@ pub fn Solver(comptime Q: type) type {
                 // The language supplies impls that the index does not list.
                 else => |tag| if (s.q.langOf(tr)) |lang| switch (lang) {
                     .unsize, .index, .index_mut => {},
-                    .eq, .partial_ord, .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr => if (tag != .ref) return null,
+                    .deref, .eq, .partial_ord, .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr => if (tag != .ref) return null,
                     .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .bitand_assign, .bitor_assign, .bitxor_assign, .shl_assign, .shr_assign => if (tag != .ref) return null,
                     else => return null,
                 },
@@ -1157,13 +1195,13 @@ pub fn Solver(comptime Q: type) type {
                     .receiver => {},
                 }
             };
-            // A rigid parameter can match only blanket impls. Inference
-            // variables still need the unrestricted iterator.
+            // A rigid parameter or alias can match only blanket impls: `match.header` refuses any other
+            // self type. Inference variables still need the unrestricted iterator.
             var it = if (comptime @hasField(@TypeOf(s.q.*), "db")) switch (s.ts.tag(self)) {
-                .param, .placeholder => s.q.db.index.blanketImpls(tr),
+                .param, .placeholder, .alias => s.q.db.index.blanketImpls(tr),
                 .via => switch (s.ts.tag(s.ts.get(self).via.ty)) {
                     // What T gets from a bound may be a blanket impl.
-                    .param, .placeholder => s.q.db.index.blanketImpls(tr),
+                    .param, .placeholder, .alias => s.q.db.index.blanketImpls(tr),
                     else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),
                 },
                 else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),

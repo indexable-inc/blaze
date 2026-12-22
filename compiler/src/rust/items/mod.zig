@@ -32,6 +32,8 @@ pub fn Database(comptime Names: type) type {
         base: ?*DB = null,
         /// Workers that no program above uses now.
         idle: std.ArrayList(*Worker) = .empty,
+        /// The records of instances that programs above share.
+        instances: Instances = .{},
         /// The library's faults that this program has reported. Under `lock`, as is `idle`.
         told: IdMap(Told, void) = .empty,
         lock: Lock = .{},
@@ -56,6 +58,15 @@ pub fn Database(comptime Names: type) type {
 
         /// Whoever maps an image sets `scratch` and `above`.
         pub const unsaved = .{ "base", "idle", "told", "lock", "above" };
+        /// `mono/record.zig` gives them their type.
+        pub const Instances = struct {
+            store: ?*anyopaque = null,
+
+            /// `w.above` knows the type.
+            pub fn imaged(self: *const Instances, w: anytype, at: usize) @TypeOf(w.*).Error!void {
+                if (self.store) |x| try w.point(at + @offsetOf(Instances, "store"), try w.above.instances(w, x));
+            }
+        };
         const Told = struct { def: u64, fault: u64 };
 
         pub fn init(a: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32, above: ?*const Above) !DB {
@@ -129,6 +140,8 @@ pub fn Database(comptime Names: type) type {
             revealed: *const fn (*Worker, Def) Error!ty.Ty,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
+            /// Releases `instances` when no program above runs any more.
+            dismiss: *const fn (*DB) void,
             /// Whether a constant's value owes no drop and no shared reference can write to it.
             inert: *const fn (*Worker, Def) Error!bool,
         };
@@ -154,6 +167,8 @@ pub fn Database(comptime Names: type) type {
             /// Cycles met so far. A failure that met one is not final.
             cycles: u32 = 0,
             holding: @import("holding.zig").Holding = .{},
+            /// Of modules, for `effects.zig`.
+            sans_io: IdMap(Def, bool) = .empty,
             memo: ?*Memo = null,
             /// The worker of the library that this one's questions about it run on.
             lent: ?*Worker = null,
@@ -296,6 +311,9 @@ pub fn Database(comptime Names: type) type {
                 return (try cache.ask(q, d, .itemBounds, @import("bounds.zig").itemBounds)).*;
             }
             pub fn typeOf(q: *Q, d: Def) Error!ty.Ty {
+                // Asking what type `x.m::<{ N }>()` gives its constant checks the body around it, which gives the type
+                // and then needs the value, so it asks again before the first question has its answer.
+                if (d.crate < q.db.crates.len and q.kind(d) == .anon_const and q.row(d).const_context == .argument) if (q.expected(d)) |t| return t;
                 return (try cache.ask(q, d, .typeOf, @import("lower.zig").typeOf)).*;
             }
             pub fn signature(q: *Q, d: Def) Error!query.Signature {
@@ -480,6 +498,13 @@ pub fn Database(comptime Names: type) type {
                 }
             }
 
+            /// The type that the use of a constant argument gave it, once something looked at that use.
+            fn expected(q: *Q, d: Def) ?ty.Ty {
+                if (q.db.base) |b| if (d.crate < b.crates.len) return null;
+                const raw = q.db.expected[q.db.position(d)].load(.acquire);
+                return if (raw == @backingInt(ty.Term.err)) null else @fromBackingInt(raw);
+            }
+
             pub fn anonymous(q: *Q, d: Def) Error!ty.Ty {
                 switch (q.row(d).const_context) {
                     .array_length => return .prim(.usize),
@@ -498,10 +523,9 @@ pub fn Database(comptime Names: type) type {
                     const adt_def = q.parent(owner) orelse return q.fail(d, "discriminant owner");
                     return .prim((try q.adt(adt_def)).repr.int orelse .isize);
                 }
-                try q.answer(owner);
-                const cell = &q.db.expected[q.db.position(d)];
-                var raw = cell.load(.acquire);
-                if (raw == @backingInt(ty.Term.err) and q.db.indexed) {
+                // A closure answers only from the body that is asked below.
+                if (q.kind(owner) != .closure) try q.answer(owner);
+                if (q.expected(d) == null and q.db.indexed) {
                     // The same checked body supplies closure signatures and
                     // the types inferred for its anonymous constants.
                     var root = owner;
@@ -511,10 +535,8 @@ pub fn Database(comptime Names: type) type {
                         .fn_, .assoc_fn, .const_, .assoc_const, .static, .global_asm => _ = try q.closures(root),
                         else => {},
                     }
-                    raw = cell.load(.acquire);
                 }
-                if (raw == @backingInt(ty.Term.err)) return q.fail(d, "anonymous constant expected type");
-                const result: ty.Ty = @fromBackingInt(raw);
+                const result = q.expected(d) orelse return q.fail(d, "anonymous constant expected type");
                 if (q.row(d).const_context == .inline_body and q.types.flags(result).has_region and !@import("inline_const.zig").fixed(q, result))
                     return q.gap(d, "inline constant erased regions");
                 return result;
