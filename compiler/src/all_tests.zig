@@ -92,6 +92,7 @@ comptime {
     _ = @import("ladder/rows.zig");
     _ = @import("ladder/score.zig");
     _ = @import("ladder/slow.zig");
+    _ = @import("ladder/system.zig");
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
     _ = @import("project/files.zig");

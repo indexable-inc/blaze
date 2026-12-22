@@ -209,6 +209,8 @@ pub const Workers = struct {
     corpus: S,
     dir: S,
     stage: @import("names.zig").Stage,
+    /// The triple that the crates are scored for.
+    target: S = @import("mod.zig").here,
     seconds: u32,
     w: *Io.Writer,
     /// How many crates to score in all, for the lines of progress.
@@ -283,6 +285,7 @@ pub const Workers = struct {
             try std.process.executablePathAlloc(p.io, p.a),
             try std.fmt.allocPrint(p.a, "--part={s}", .{p.dir}),
             try std.fmt.allocPrint(p.a, "--stage={t}", .{p.stage}),
+            try std.fmt.allocPrint(p.a, "--target={s}", .{p.target}),
             try std.fmt.allocPrint(p.a, "--jobs={d}", .{jobs}),
             p.corpus,
         } });

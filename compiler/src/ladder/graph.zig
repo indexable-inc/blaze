@@ -367,34 +367,27 @@ fn docsFlag(t: toml.Table, key: S) !bool {
 /// Replan the dependency graph so optional dependencies and forwarded
 /// requests agree with the new root configuration.
 pub fn docsOptions(a: A, manifest: S, pkg: Package, base: p.Options) !?p.Options {
-    for (try toml.parse(a, manifest)) |table| {
-        if (table.path.len != 4) continue;
-        for (table.path, [_]S{ "package", "metadata", "docs", "rs" }) |part, want| {
-            if (!std.mem.eql(u8, part, want)) break;
-        } else {
-            var opts = base;
-            opts.default_features = !try docsFlag(table, "no-default-features");
-            if (try docsFlag(table, "all-features")) {
-                var all: std.StringArrayHashMapUnmanaged(void) = .empty;
-                var suppressed: std.StringHashMapUnmanaged(void) = .empty;
-                for (pkg.features) |f| {
-                    try all.put(a, f.name, {});
-                    for (f.values) |value| if (std.mem.startsWith(u8, value, "dep:")) {
-                        try suppressed.put(a, value[4..], {});
-                    };
-                }
-                for (pkg.deps) |dep| if (dep.optional and !suppressed.contains(dep.name)) {
-                    try all.put(a, dep.name, {});
-                };
-                opts.features = all.keys();
-            } else if (table.field("features")) |f| {
-                opts.features = f.array orelse return error.InvalidDocsFeatureList;
-            }
-            if (opts.features.len == 0 and opts.default_features) return null;
-            return opts;
+    const table = try @import("system.zig").docs(a, manifest) orelse return null;
+    var opts = base;
+    opts.default_features = !try docsFlag(table, "no-default-features");
+    if (try docsFlag(table, "all-features")) {
+        var all: std.StringArrayHashMapUnmanaged(void) = .empty;
+        var suppressed: std.StringHashMapUnmanaged(void) = .empty;
+        for (pkg.features) |f| {
+            try all.put(a, f.name, {});
+            for (f.values) |value| if (std.mem.startsWith(u8, value, "dep:")) {
+                try suppressed.put(a, value[4..], {});
+            };
         }
+        for (pkg.deps) |dep| if (dep.optional and !suppressed.contains(dep.name)) {
+            try all.put(a, dep.name, {});
+        };
+        opts.features = all.keys();
+    } else if (table.field("features")) |f| {
+        opts.features = f.array orelse return error.InvalidDocsFeatureList;
     }
-    return null;
+    if (opts.features.len == 0 and opts.default_features) return null;
+    return opts;
 }
 
 test "rust.builtin docs feature selection preserves lock mode and optional alias rules" {

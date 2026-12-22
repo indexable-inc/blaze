@@ -4,6 +4,7 @@ const std = @import("std");
 const host = @import("../rust/host/mod.zig");
 const graph = @import("../rust/package/mod.zig");
 const now = @import("../accel/platform.zig").now;
+const here = (graph.Options{}).target;
 const Unit = graph.Unit;
 const Io = std.Io;
 const S = []const u8;
@@ -21,11 +22,22 @@ pub const Spent = struct {
     other: [2]u64 = @splat(0),
 };
 
+fn onSystem(id: [32]u8, target: S) [32]u8 {
+    var h = std.crypto.hash.Blake3.init(.{});
+    h.update(&id);
+    h.update(target);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
 const Item = struct {
     name: S,
     /// Where it was seen first, and as which unit there.
     root: S,
     unit: usize,
+    /// The triple that the root is built for.
+    target: S,
     /// Tasks before it whose outputs it needs.
     needs: []const u32,
     roots: usize = 0,
@@ -59,7 +71,7 @@ pub const Queue = struct {
     settled: usize = 0,
     said: u64 = 0,
 
-    pub fn add(q: *Queue, a: A, cache: *host.Cache, root: S, units: []const Unit, needed: []const bool, macros: bool) !void {
+    pub fn add(q: *Queue, a: A, cache: *host.Cache, root: S, target: S, units: []const Unit, needed: []const bool, macros: bool) !void {
         const need = try host.Cache.required(a, units, needed);
         var planner = host.modules.Planner{ .a = a, .io = q.io, .cache = cache };
         const ids = try a.alloc([32]u8, units.len);
@@ -78,14 +90,15 @@ pub const Queue = struct {
                 return;
             };
             if (unit.target.kind != .build and !(macros and unit.target.kind == .proc_macro)) continue;
-            const g = try q.items.getOrPut(q.a, ids[i]);
+            // A script runs once for each system, and its program is the same.
+            const g = try q.items.getOrPut(q.a, if (unit.target.kind == .build and !std.mem.eql(u8, target, here)) onSystem(ids[i], target) else ids[i]);
             task[i] = @intCast(g.index);
             if (!g.found_existing) {
                 only[i] = true;
                 defer only[i] = false;
                 var needs: std.ArrayList(u32) = .empty;
                 for (try host.Cache.required(a, units, only), 0..) |up, k| if (up and k != i and units[k].target.kind == .build) try needs.append(q.a, task[k].?);
-                g.value_ptr.* = .{ .name = try std.fmt.allocPrint(q.a, "{s}{s}-{s}", .{ if (unit.target.kind == .build) "" else "the macros of ", unit.package.name, unit.package.version }), .root = try q.a.dupe(u8, root), .unit = i, .needs = needs.items };
+                g.value_ptr.* = .{ .name = try std.fmt.allocPrint(q.a, "{s}{s}-{s}", .{ if (unit.target.kind == .build) "" else "the macros of ", unit.package.name, unit.package.version }), .root = try q.a.dupe(u8, root), .unit = i, .target = target, .needs = needs.items };
             }
             g.value_ptr.roots += 1;
             try mine.append(q.a, @intCast(g.index));
@@ -140,7 +153,7 @@ pub const Queue = struct {
             }
             const item = q.items.values()[i];
             const answer = blk: {
-                child.?.stdin.?.writeStreamingAll(q.io, try std.fmt.allocPrint(a, "{f}\n", .{std.json.fmt(.{ .root = item.root, .unit = item.unit }, .{})})) catch break :blk null;
+                child.?.stdin.?.writeStreamingAll(q.io, try std.fmt.allocPrint(a, "{f}\n", .{std.json.fmt(.{ .root = item.root, .unit = item.unit, .target = item.target }, .{})})) catch break :blk null;
                 break :blk from.interface.takeDelimiter('\n') catch null;
             };
             if (answer) |line| {
