@@ -427,8 +427,9 @@ pub fn Context(comptime Q: type) type {
                 cl.yield_ty = try c.finish(cl.yield_ty);
                 cl.signature.sig = try c.finish(cl.signature.sig);
                 // What inference or an annotation made different is not what the bound says.
-                const named = try valued(c, try c.table.resolve(cl.signature.bound));
-                cl.signature.bound = if (try @import("../../types/fold.zig").erase(c.ts, named) == c.ts.get(cl.signature.sig).sig.tys) named else .no_args;
+                // A variable that is solved later, or an impl's own lifetimes, bring region variables back.
+                const named = try types.fold.eraseFree(c.ts, try valued(c, try c.table.resolve(cl.signature.bound)));
+                cl.signature.bound = if (try types.fold.erase(c.ts, named) == c.ts.get(cl.signature.sig).sig.tys) named else .no_args;
                 for (@constCast(cl.captures)) |*cap| {
                     cap.ty = try c.finish(cap.ty);
                     for (@constCast(cap.path)) |*step| if (step.* == .field) {
