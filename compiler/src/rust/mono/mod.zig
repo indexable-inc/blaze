@@ -602,7 +602,14 @@ pub const Queue = struct {
         }
         for (g.blocks) |block| for (try code.range(cfg.Statement, g.statements, block.statements), block.statements.start..) |stmt, i| {
             if (stmt != .assign) continue;
-            const r = stmt.assign.value;
+            var r = stmt.assign.value;
+            if (r == .cast and r.cast.kind == .closure_fn) {
+                const key = try @import("callable.zig").pointed(self, try cfg.operandType(self.ts, g.locals, g.projections, r.cast.value), r.cast.ty);
+                r.cast.kind = .reify_fn;
+                r.cast.value = .{ .constant = .{ .ty = key, .value = .zero_sized } };
+                statements[i].assign.value = r;
+                if (self.program == null) try self.demand(key, depth + 1);
+            }
             if (r == .cast and r.cast.kind == .reify_fn and self.program == null) {
                 const item = try cfg.operandType(self.ts, g.locals, g.projections, r.cast.value);
                 try self.addressed(item, depth + 1);
