@@ -14,7 +14,7 @@ pub fn existential(s: anytype, t: Term, p: Term, regions: u32) anyerror!Term {
     const first = [_]ty.Arg{.of(.ty, try fold.shift(s.ts, t, 1))};
     return switch (s.ts.get(p)) {
         .exists_trait => |x| s.ts.make(.{ .is_trait = .{ .regions = regions, .trait = x.trait, .args = try root.concat(s.ts, &first, s.ts.items(x.args)), .constness = .not, .polarity = .positive } }),
-        .exists_auto => |x| s.traitGoal(x.trait, try s.ts.list(&first)),
+        .exists_auto => |x| s.ts.make(.{ .is_trait = .{ .regions = 0, .trait = x.trait, .args = try s.ts.list(&first), .constness = .not, .polarity = .positive } }),
         .exists_projection => |x| s.ts.make(.{ .is_projection = .{ .regions = regions, .def = x.def, .args = try root.concat(s.ts, &first, s.ts.items(x.args)), .term = x.term } }),
         else => error.InvalidExistential,
     };
@@ -26,6 +26,7 @@ fn addObject(s: anytype, set: *Set, t: Term) anyerror!void {
 }
 
 const outlives = @import("../outlives.zig");
+const query = @import("../query.zig");
 const Def = @import("../../ids.zig").Def;
 const A = std.mem.Allocator;
 /// A list of bounds with all that their supertraits imply ends, unless a trait is its own supertrait.
@@ -392,6 +393,15 @@ fn lookup(s: anytype, g: Term, t: Term, env: Term) anyerror!?Result {
     if (try m.gather(s, g, t, env)) |r| return r;
     if (m.opens != 0 and (m.choice == null or s.ts.flags(g).has_infer)) return root.ambiguous;
     const selected = m.choice orelse return null;
+    // `A: Alloc<N, Buf = B> + Alloc<M>`: the one bound that says a value is not the only one that `Alloc<?X>` can be.
+    const k = s.ts.get(g);
+    if (k == .is_projection and s.ts.flags(k.is_projection.args).has_infer) {
+        const tr = s.q.parent(k.is_projection.def) orelse return error.MissingProjectionParent;
+        const probe = s.table.snapshot();
+        defer s.table.rollback(probe);
+        const holds = try lookup(s, try s.traitGoal(tr, try query.front(s.q, s.ts, tr, k.is_projection.args)), t, env);
+        if (holds != null and holds.?.status == .ambiguous) return holds;
+    }
     if (try matches(s, g, selected, m.form) != .yes) return error.InconsistentBound;
     commit = true;
     return root.yes;

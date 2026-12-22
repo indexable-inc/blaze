@@ -28,6 +28,11 @@ pub fn run(keep: A, a: A, template: View, start: u32, end: u32, input: View, cap
     return marked(keep, a, template, start, end, input, captures, .{ .context = context, .crate_keyword = context, .dollar_crate = context });
 }
 
+/// Of a token that a macro was given as `$x`: the `$x` that put it into the answer. rustc's `METAVAR_SPANS`. The first
+/// one stays. rustc gives a tree that comes out of two of them the place of the second; here it keeps its own place.
+pub const Variables = std.AutoHashMapUnmanaged(Written, Tokens.Origin);
+pub const Written = struct { span: ids.Span, context: ids.Context };
+
 const Marks = struct {
     context: ids.Context,
     crate_keyword: ids.Context,
@@ -38,6 +43,8 @@ const Marks = struct {
         to: *std.ArrayList(ids.Mark),
         /// A transparent macro's names are the caller's.
         transparent: bool,
+        /// Null when no procedural macro can ask.
+        variables: ?*Variables = null,
         /// Contexts are numbered per crate: the marks of the template's crate, when it is another.
         foreign: ?[]const ids.Mark,
     } = null,
@@ -68,6 +75,8 @@ const State = struct {
     indices: [128]u32 = undefined,
     lengths: [128]u32 = undefined,
     last_bound: ids.Context = .root,
+    /// In `$($x)*`. rustc notes no tree that comes out of one.
+    bare: bool = false,
     /// Written context to this expansion's.
     layered: std.AutoHashMapUnmanaged(ids.Context, ids.Context) = .empty,
     // Even an expansion made entirely of ignore expressions must terminate cheaply.
@@ -183,6 +192,9 @@ const State = struct {
                         else => return error.InvalidTemplate,
                     }
                     s.lengths[depth] = n;
+                    const around = s.bare;
+                    defer s.bare = around;
+                    s.bare = sep == op and tags[op] != .question and close - i == 3 and tags[i + 1] == .dollar;
                     for (0..n) |k| {
                         if (k > 0 and sep != op) try s.literal(sep);
                         s.indices[depth] = @intCast(k);
@@ -208,6 +220,12 @@ const State = struct {
         }
     }
 
+    fn note(s: *State, own: Tokens.Origin, variable: Tokens.Origin) Error!void {
+        const known = (s.marks.layers orelse return).variables orelse return;
+        const slot = try known.getOrPut(s.keep, .{ .span = own.span, .context = own.context });
+        if (!slot.found_existing) slot.value_ptr.* = variable;
+    }
+
     fn splice(s: *State, f: anytype, i: u32, forwarded: bool) Error!void {
         // Macro arguments preserve nonterminals. In ordinary syntax only
         // precedence-sensitive fragments still require invisible parentheses.
@@ -229,6 +247,11 @@ const State = struct {
         var marker = try s.mark(i);
         marker.forward_only = grouping == .forward;
         if (grouped) try s.append(.open_none, .empty, marker);
+        // Of a tree in delimiters, those and not what is inside.
+        if (start < end and (f.kind == .ident or f.kind == .lifetime or (f.kind == .tt and !s.bare))) {
+            try s.note(s.input.origin(start), marker);
+            if (end - start > 1) try s.note(s.input.origin(end - 1), marker);
+        }
         var k = start;
         var opaque_until: u32 = 0;
         var enclosed: u32 = 0;

@@ -368,6 +368,7 @@ test "rust.body expanded functions use item signatures" {
             \\impl Parent for Pair {}
             \\fn erased(p:Pair)->Own<dyn Parent> { own(p) }
             \\fn erased_call()->Own<dyn Invoke(u32)->u32> { own(|v| v) }
+            \\fn erased_later(a:Own<dyn Parent>,p:Pair,c:bool)->(Own<dyn Parent>,u8) { let q=if c {(a,1)} else {let s=own(p) as Own<_>; (s,1)}; q }
             \\fn invoked(f:Own<dyn Invoke(u32)->u32>)->u32 { f(1) }
             \\fn carried<T>(x:&T)->&T { let y=good(wrapped(x)); y }
             \\fn wrapped<A>(x:A)->Either<A,u8> { loop {} }
@@ -423,5 +424,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(57, checked);
+    try std.testing.expectEqual(58, checked);
 }

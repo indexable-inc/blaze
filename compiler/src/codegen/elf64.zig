@@ -48,11 +48,13 @@ pub const Machine = enum {
         loader: []const u8,
         /// The relocation that fills a slot with the address of a symbol.
         glob_dat: u32,
+        /// The relocation that writes an address and its addend.
+        address: u32,
     };
     fn facts(m: Machine) Facts {
         return switch (m) {
-            .x86_64 => .{ .number = .X86_64, .page = 4096, .loader = "/lib64/ld-linux-x86-64.so.2\x00", .glob_dat = 6 },
-            .aarch64 => .{ .number = .AARCH64, .page = 65536, .loader = "/lib/ld-linux-aarch64.so.1\x00", .glob_dat = 1025 },
+            .x86_64 => .{ .number = .X86_64, .page = 4096, .loader = "/lib64/ld-linux-x86-64.so.2\x00", .glob_dat = 6, .address = 1 },
+            .aarch64 => .{ .number = .AARCH64, .page = 65536, .loader = "/lib/ld-linux-aarch64.so.1\x00", .glob_dat = 1025, .address = 257 },
         };
     }
 };
@@ -443,10 +445,15 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     const globals = input.globals[0..if (tls != null) input.threads.at else input.globals.len];
     // The kernel clears what follows the filled bytes.
     var filled = std.mem.trimEnd(u8, globals, "\x00").len;
+    var bound: usize = 0;
     for (input.data_pointers) |p| {
         const end = @as(usize, p.at) + 8;
         if (end > input.globals.len or (p.at < globals.len and end > globals.len)) return error.InvalidPatch;
         if (p.at < globals.len) filled = @max(filled, end);
+        if (p.target == .external) {
+            if (p.target.external.sym >= input.extern_syms.len) return error.InvalidPatch;
+            bound += 1;
+        }
     }
 
     // The header of .data covers what follows the named sections, and before them no header is needed.
@@ -469,7 +476,8 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     const imports = if (linked) input.extern_syms.len + 1 else 0;
     var strings: std.ArrayList(u8) = .empty;
     defer strings.deinit(a);
-    const symbols = try a.alloc(u32, imports);
+    const Symbol = struct { name: u32, weak: bool };
+    const symbols = try a.alloc(Symbol, imports);
     defer a.free(symbols);
     var tags: std.ArrayList([2]u64) = .empty;
     defer tags.deinit(a);
@@ -477,7 +485,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         try strings.append(a, 0);
         for (libraries) |library| {
             for (input.extern_syms) |s| {
-                if (!library.has(s)) continue;
+                if (!library.has((try ssa.Import.parse(s)).name)) continue;
                 try tags.append(a, .{ elf.DT_NEEDED, strings.items.len });
                 try strings.print(a, "{s}\x00", .{library.file});
                 break;
@@ -487,7 +495,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             const import = try ssa.Import.parse(if (i < input.extern_syms.len) input.extern_syms[i] else "__libc_start_main");
             if (import.library != null) return error.UnsupportedLibrary;
             if (import.name.len > limit - strings.items.len) return error.ImageTooLarge;
-            slot.* = @intCast(strings.items.len);
+            slot.* = .{ .name = @intCast(strings.items.len), .weak = import.weak };
             try strings.print(a, "{s}\x00", .{import.name});
         }
     }
@@ -500,7 +508,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         try l.add(.dynstr, strings.items.len, 1);
         try l.add(.dynsym, 24 * (imports + 1), 8);
         try l.add(.hash, 4 * (imports + 4), 4);
-        try l.add(.rela, 24 * imports, 8);
+        try l.add(.rela, 24 * (imports + bound), 8);
     }
     var start: Start = .{ .tls = tls, .libc = if (linked) base else null };
     try l.add(.start, start.code(machine).len, 16);
@@ -523,7 +531,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             .{ elf.DT_STRSZ, strings.items.len },
             .{ elf.DT_SYMENT, 24 },
             .{ elf.DT_RELA, l.address(.rela) },
-            .{ elf.DT_RELASZ, 24 * imports },
+            .{ elf.DT_RELASZ, 24 * (imports + bound) },
             .{ elf.DT_RELAENT, 24 },
             .{ elf.DT_NULL, 0 },
         });
@@ -632,7 +640,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         // One empty bucket: the image exports nothing, and the loader looks here for every symbol of every library.
         record(b, l.at(.hash), .{ @as(u32, 1), @as(u32, @intCast(imports + 1)) });
         for (symbols, 0..) |symbol, i| {
-            record(b, l.at(.dynsym) + 24 * (i + 1), .{ symbol, @as(u8, 0x10) }); // global, no type
+            record(b, l.at(.dynsym) + 24 * (i + 1), .{ symbol.name, @as(u8, if (symbol.weak) 0x20 else 0x10) }); // no type
             record(b, l.at(.rela) + 24 * i, .{ l.address(.got) + 8 * i, facts.glob_dat, @as(u32, @intCast(i + 1)) });
         }
         for (tags.items, 0..) |tag, i| record(b, l.at(.dynamic) + 16 * i, .{ tag[0], tag[1] });
@@ -663,8 +671,15 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         }
     }
     // The image always loads at its base, so the addresses are final.
+    var bind: usize = imports;
     for (input.data_pointers) |p| {
         const target = switch (p.target) {
+            .external => |to| {
+                const at = if (p.at < globals.len) l.address(.data) + p.at else l.address(.tdata) + p.at - globals.len;
+                record(b, l.at(.rela) + 24 * bind, .{ at, facts.address, to.sym + 1, @as(i64, to.distance) });
+                bind += 1;
+                continue;
+            },
             .image => |offset| if (offset <= text.len) l.address(.text) + offset else return error.InvalidPatch,
             .global => |offset| if (offset <= globals.len) l.address(.data) + offset else return error.InvalidPatch,
         };

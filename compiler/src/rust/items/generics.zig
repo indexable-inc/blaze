@@ -13,7 +13,9 @@ const Def = ids.Def;
 
 fn inherits(q: anytype, d: Def) bool {
     return switch (q.kind(d)) {
-        .assoc_fn, .assoc_type, .assoc_const, .field, .constructor, .variant, .opaque_type, .closure, .anon_const, .param_impl, .param_lifetime, .param_const, .param_type => true,
+        .assoc_fn, .assoc_type, .assoc_const, .field, .constructor, .variant, .opaque_type, .closure, .param_impl, .param_lifetime, .param_const, .param_type => true,
+        // A discriminant can name no parameter: each variant has one number for all arguments of the enum.
+        .anon_const => if (q.parent(d)) |p| q.kind(p) != .variant else true,
         .module, .struct_, .union_, .enum_, .trait, .trait_alias, .type_alias, .foreign_type, .impl, .fn_, .const_, .static, .use, .extern_crate, .foreign_mod, .global_asm, .macro => false,
     };
 }

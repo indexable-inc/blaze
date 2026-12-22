@@ -58,6 +58,18 @@ fn machine(queue: anytype, t: T, entry: @FieldType(g.Frame, "entry")) anyerror!*
     return error.GapCoroutineBody;
 }
 
+/// What `resumed` was asked for to give this name. A record can name the function before anything here has asked.
+fn coroutine(queue: anytype, f: anytype) !?T {
+    const ts = queue.ts;
+    const args = ts.items(f.args);
+    if (args.len == 0 or args[args.len - 1].sort != .ty) return null;
+    const entry = args[args.len - 1].term();
+    if (ts.tag(entry) != .fn_def) return null;
+    const params = ts.items(ts.get(entry).fn_def.args);
+    if (params.len == 0 or params[0].sort != .ty or ts.tag(params[0].term()) != .coroutine) return null;
+    return if (ts.get(params[0].term()).coroutine.def == f.def and args.len == ts.items(ts.get(params[0].term()).coroutine.args).len + 1) entry else null;
+}
+
 /// The coroutine that a function of one takes: `&mut C`, pinned or not.
 fn receiverOf(ts: ty.Types, b: *const g.Body) !@FieldType(ty.Kind, "coroutine") {
     var t = b.locals[1].ty;
@@ -87,6 +99,10 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
     if (queue.made.contains(key)) return true;
     const f = ts.get(key).fn_def;
     if (f.def.crate >= q.db.crates.len) return false;
+    if (try coroutine(queue, f)) |entry| {
+        if (try resumed(queue, entry) != key) return error.InvalidCoroutineName;
+        return true;
+    }
     switch (q.kind(f.def)) {
         .closure => {
             if (try extra(queue, f)) |pointer| {

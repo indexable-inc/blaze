@@ -94,15 +94,18 @@ fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
             if (word == known("cfg") or word == known("cfg_attr")) {
                 const name = v.word(start);
                 ranges.clearRetainingCapacity();
-                const keep = cfg.appendActive(temp, v, start, @backingInt(attr.args.end), c.options.cfg, &ranges) catch |err| {
+                var needs: cfg.Needs = .{};
+                const keep = cfg.appendActive(temp, v, start, @backingInt(attr.args.end), c.options.cfg, &ranges, &needs) catch |err| {
                     switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        error.InvalidCfg, error.InvalidCfgVersion => try c.fault(at, .invalid_attribute, name),
+                        error.InvalidCfg => try c.fault(at, .invalid_attribute, name),
                         error.CfgRecursionLimit => try c.fault(at, .recursion_limit, name),
                         else => try c.fault(at, .gap, @errorName(err)),
                     }
                     return null;
                 };
+                // The attributes of the crate decide which features it has, so none of them needs one.
+                if (@backingInt(place.buffer) != 0 or place.node != .none) try c.gate(at, &needs);
                 if (!keep) return null;
                 if (word == known("cfg_attr")) {
                     for (ranges.items) |r| {
@@ -529,7 +532,8 @@ test "rust.names generated attributes preserve paths, arguments and safety" {
     const v = try tt.lex(a, symbols,
         \\cfg_attr(true, unsafe(export_name = "foo"), rustfmt::skip, inline(always))
     , .rust2024);
-    const ranges = (try cfg.expand(a, v, 0, @intCast(v.tokens.tags.len - 1), .{})).?;
+    var needs: cfg.Needs = .{};
+    const ranges = (try cfg.expand(a, v, 0, @intCast(v.tokens.tags.len - 1), .{}, &needs)).?;
     try testing.expectEqual(3, ranges.len);
     for (ranges, [_]Str{ "export_name", "skip", "inline" }, 0..) |r, name, i| {
         const node = try synthetic(a, &t, v, .inner, r);
@@ -694,6 +698,41 @@ test "rust.builtin registered tools, macro_escape and unregistered paths" {
         const c = try @import("crate.zig").build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2021 });
         try t.expectEqual(case[1].len, c.faults().len);
         for (case[1], c.faults()) |want, fault| try t.expectEqualStrings(want, fault.text);
+    }
+}
+
+test "rust.names what only a procedural macro uses to run is not part of the program" {
+    const testing = std.testing;
+    const front = @import("crate.zig");
+    const fixture = struct {
+        fn read(_: A, source: Str) anyerror!Str {
+            return source;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(front.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const Made = struct { name: Str, text: Str = "", deps: []const usize = &.{}, sees: ?bool = null };
+    const crates = [_]Made{
+        .{ .name = "used", .text = "pub struct S;" },
+        .{ .name = "macros", .text = "#[proc_macro] pub fn build(i: S) -> S { i }", .deps = &.{0}, .sees = true },
+        .{ .name = "plain", .deps = &.{0}, .sees = true },
+        .{ .name = "only", .deps = &.{1}, .sees = false },
+        .{ .name = "above", .deps = &.{3}, .sees = false },
+        .{ .name = "first", .deps = &.{ 1, 2 }, .sees = true },
+        .{ .name = "direct", .deps = &.{ 1, 0 }, .sees = true },
+        .{ .name = "last", .deps = &.{ 2, 4 }, .sees = true },
+    };
+    var built: [crates.len]Crate = undefined;
+    for (crates, &built, 0..) |x, *c, i| {
+        errdefer std.debug.print("{s}\n", .{x.name});
+        const deps = try a.alloc(front.Dependency, x.deps.len);
+        for (deps, x.deps) |*dep, at| dep.* = .{ .name = crates[at].name, .crate = &built[at] };
+        c.* = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(@as(u32, @intCast(i))), .name = x.name, .file = x.text, .read = fixture.read, .edition = .rust2021, .deps = deps });
+        if (x.sees) |want| try testing.expectEqual(want, c.sees(built[0].options.id));
     }
 }
 

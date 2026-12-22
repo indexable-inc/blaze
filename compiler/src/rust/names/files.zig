@@ -123,7 +123,9 @@ pub const Files = struct {
                 const word = p.view.tokens.text[start];
                 if (word == known("cfg")) {
                     var active: std.ArrayList(cfg.Range) = .empty;
-                    if (!(cfg.appendActive(a, p.view, start, end, f.cfg, &active) catch continue :next)) continue :next;
+                    // Judged when the item is collected.
+                    var needs: cfg.Needs = .{};
+                    if (!(cfg.appendActive(a, p.view, start, end, f.cfg, &active, &needs) catch continue :next)) continue :next;
                 } else if (word == known("path")) {
                     const tags = p.view.tokens.tags;
                     if (end != args + 2 or tags[args] != .eq) continue :next;

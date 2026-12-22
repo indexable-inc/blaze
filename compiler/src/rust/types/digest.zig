@@ -1,6 +1,7 @@
 //! A 128-bit identity of a type, for `TypeId`. It is the same in every crate and every build that sees the type:
 //! it hashes structure and names, because the numbers of terms, symbols, crates and definitions belong to one session.
 const std = @import("std");
+const dense = @import("../../store/dense.zig");
 const ty = @import("ty.zig");
 const ids = @import("../ids.zig");
 const IdMap = @import("../map.zig").Map;
@@ -12,7 +13,7 @@ const Error = error{ OutOfMemory, TypeTooDeep, GapCrateIdentity };
 /// Each term is hashed once, from its children's digests, so shared parts cost nothing extra.
 /// `t` has its free lifetimes erased. `q` is the worker of an item query. `names` lives as long as `keep`.
 pub fn of(a: std.mem.Allocator, keep: std.mem.Allocator, ts: ty.Types, q: anytype, names: *Names, t: Term) !u128 {
-    if (names.crates.len != q.db.crates.len) names.crates = try crates(a, keep, q.db.crates);
+    try names.fill(a, keep, q.db.crates);
     var walk: Walk(@TypeOf(q)) = .{ .a = a, .keep = keep, .ts = ts, .q = q, .names = names };
     defer walk.known.deinit(a);
     return walk.term(t);
@@ -27,6 +28,17 @@ pub const Names = struct {
     repeats: IdMap(Def, u32) = .empty,
     /// Parents whose children `repeats` covers.
     counted: IdMap(Def, void) = .empty,
+
+    fn fill(names: *Names, a: std.mem.Allocator, keep: std.mem.Allocator, all: anytype) !void {
+        if (names.crates.len != all.len) names.crates = try crates(a, keep, all);
+    }
+
+    /// Whether two of the crates have one identity.
+    pub fn clash(names: *Names, a: std.mem.Allocator, keep: std.mem.Allocator, all: anytype) !bool {
+        try names.fill(a, keep, all);
+        for (names.crates) |c| if (c.shared) return true;
+        return false;
+    }
 
     const Crate = struct {
         id: u128,
@@ -98,11 +110,11 @@ fn bytes(h: *Hash, text: []const u8) void {
 }
 
 fn wide(h: *Hash, n: u128) void {
-    h.update(std.mem.asBytes(&std.mem.nativeToLittle(u128, n)));
+    h.update(dense.one(&std.mem.nativeToLittle(u128, n)));
 }
 
 fn word(h: *Hash, n: u64) void {
-    h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, n)));
+    h.update(dense.one(&std.mem.nativeToLittle(u64, n)));
 }
 
 fn Walk(comptime Q: type) type {

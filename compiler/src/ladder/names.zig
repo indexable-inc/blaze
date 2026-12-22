@@ -19,6 +19,7 @@ const graph = @import("../rust/package/mod.zig");
 const names = @import("../rust/names/crate.zig");
 
 const Session = @import("../rust/session.zig").Session;
+const Plan = @import("../rust/session.zig").Plan;
 const items = @import("items.zig");
 const ledger = @import("ledger.zig");
 const Keys = @import("keys.zig").Keys;
@@ -252,7 +253,7 @@ const Lane = struct {
     unlocked: bool = false,
     target: S,
     /// Counts what the arenas hold, in a scoring worker.
-    budget: ?*items.Budget = null,
+    budget: ?*Budget = null,
     team: Team = .{},
     /// What other lanes built too. Null when there is one crate to score.
     held: ?Shared.Held = null,
@@ -300,7 +301,7 @@ const Lane = struct {
         return @import("graph.zig").docsOptions(a, doc, published, defaults);
     }
 
-    fn requests(l: *Lane, pkg: Package, plan: *const Session.Plan, roots: []const usize, defaults: graph.Options) ![]const S {
+    fn requests(l: *Lane, pkg: Package, plan: *const Plan, roots: []const usize, defaults: graph.Options) ![]const S {
         const a = l.scratch.allocator();
         var found: std.StringArrayHashMapUnmanaged(void) = .empty;
         for (plan.built, 0..) |built, i| {
@@ -347,7 +348,8 @@ const Lane = struct {
     fn attempt(l: *Lane, pkg: Package, r: *Result, opts: graph.Options) !void {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
-        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| s else null, .{ .dir = pkg.root, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .main, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
+        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| .{ .stored = s } else null, .{ .dir = pkg.root, .backing = l.scratch.child_allocator, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .main, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
+        defer p.release();
         r.inputs = p.inputs;
         var lacks_libraries = Io.Writer.Allocating.init(keep);
         for (try p.without(a), 0..) |lack, i| try lacks_libraries.writer.print("{s}{s} ({s})", .{ if (i == 0) "" else ", ", lack.library, lack.crate });
@@ -432,7 +434,7 @@ const Requests = struct {
 
 /// The crates that need one without its script's output. Their faults may be for want of it, and
 /// that crate has a row, so they are not named as a cause.
-fn wanting(a: A, plan: *const Session.Plan) ![]const bool {
+fn wanting(a: A, plan: *const Plan) ![]const bool {
     const out = try a.alloc(bool, plan.units.len);
     for (plan.units, out, 0..) |unit, *needs, i| {
         needs.* = for (unit.dependencies) |dep| {
@@ -473,7 +475,7 @@ fn missesName(f: defs.Fault) bool {
     };
 }
 
-fn lacking(a: A, plan: *const Session.Plan) ![]const ?Lack {
+fn lacking(a: A, plan: *const Plan) ![]const ?Lack {
     const out = try a.alloc(?Lack, plan.units.len);
     for (plan.units, out, 0..) |unit, *lack, i| {
         lack.* = null;
@@ -534,11 +536,12 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
 }
 
 const parts = @import("parts.zig");
+const Budget = @import("../fast/budget.zig").Budget;
 const Shared = @import("../project/shared.zig").Shared;
 const session_mod = @import("../rust/session.zig");
 const files = @import("../project/files.zig");
 const Library = @import("../project/library.zig").Library;
-const Replay = @import("../project/scripts.zig").Replay;
+const Replay = @import("../project/replay.zig").Replay;
 const project = @import("../project/package.zig");
 /// `twice` is `code` that also makes every shared instance in its program and refuses a difference.
 pub const Stage = enum { names, items, bodies, flow, code, twice, score };
@@ -619,7 +622,7 @@ fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result
 
 fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, target: S, stage: Stage, failures: bool, w: *Io.Writer, part: ?*parts.Part) !u8 {
     if (roots.len == 0) return error.EmptyCorpus;
-    var budget = items.Budget.init(std.heap.smp_allocator, 6_000_000_000);
+    var budget = Budget.init(std.heap.smp_allocator, 6_000_000_000);
     const backing = budget.allocator();
     var arena = std.heap.ArenaAllocator.init(backing);
     defer arena.deinit();
@@ -752,7 +755,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     };
     const lanes = try a.alloc(Lane, lease.pool.threadCount());
     // A crate that needs more than its lane may have costs no other crate its verdict.
-    const budgets = try a.alloc(items.Budget, if (part != null) lanes.len else 0);
+    const budgets = try a.alloc(Budget, if (part != null) lanes.len else 0);
     for (budgets) |*b| b.* = .init(std.heap.smp_allocator, 4_000_000_000);
     for (lanes, 0..) |*lane, i| {
         const b = if (part != null) &budgets[i] else null;

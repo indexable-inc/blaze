@@ -1,4 +1,5 @@
 const std = @import("std");
+const general = @import("../../fast/general.zig").general;
 const Allocator = std.mem.Allocator;
 const ssa = @import("../../ir/ssa/mod.zig");
 const common = @import("../common.zig");
@@ -82,7 +83,7 @@ const Batch = struct {
         return m.functions.items[i].insts.len > m.functions.items[j].insts.len;
     }
     fn run(self: *const Batch, job: usize, _: *work_pool.WorkerCtx) void {
-        self.emit(std.heap.smp_allocator, self.order[job]);
+        self.emit(general, self.order[job]);
     }
     fn emit(self: *const Batch, a: Allocator, i: usize) void {
         const result = &self.results[i];
@@ -106,7 +107,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     try out.fn_byte_lens.ensureTotalCapacity(a, count);
     try out.fn_frame_sizes.ensureTotalCapacity(a, count);
     const parallel = count >= 8;
-    const backing = if (parallel) std.heap.smp_allocator else a;
+    const backing = if (parallel) general else a;
     const results = try a.alloc(FunctionCode, count);
     defer a.free(results);
     @memset(results, .{});
@@ -178,6 +179,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     for (pointers, m.data_pointers.items) |*to, from| to.* = .{ .at = from.at, .target = switch (from.target) {
         .rodata => |offset| .{ .image = std.math.add(u32, out.code_len, offset) catch return error.RipOutOfRange },
         .global => |offset| .{ .global = offset },
+        .external => |place| .{ .external = place },
         .function => |id| .{ .image = if (id < count) out.fn_byte_offsets.items[id] else return error.UnsupportedOp },
     } };
     // Vtable entries hold signed offsets relative to the slot itself.

@@ -449,8 +449,8 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     try dest.put(c, try floats.bits(c.b, v, .u64));
 }
 
-const native = @import("native_test.zig");
 test "rust.code stores through mutable borrows update the original scalar" {
+    const native = @import("native_test.zig");
     const global = try std.testing.allocator.create(ty.Global);
     defer std.testing.allocator.destroy(global);
     try global.init(std.testing.allocator);
@@ -477,6 +477,7 @@ test "rust.code stores through mutable borrows update the original scalar" {
 }
 
 test "rust.code addressable wide limbs alias through load and store" {
+    const native = @import("native_test.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

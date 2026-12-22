@@ -248,16 +248,20 @@ pub const Function = struct {
 pub const VtableEntry = struct { rodata_offset: u32, callee: FnId };
 
 /// An external symbol is spelled `library!name`, or `name` for the platform's own libraries.
-/// The library is part of the spelling so that interning, cache keys and images cannot lose it.
+/// `?` at the end marks one that may be absent: its address is then zero.
+/// Both are part of the spelling so that interning, cache keys and images cannot lose it.
 pub const Import = struct {
     library: ?[]const u8 = null,
     name: []const u8,
+    weak: bool = false,
 
     pub fn parse(symbol: []const u8) error{InvalidSymbol}!Import {
-        if (symbol.len == 0 or std.mem.findScalar(u8, symbol, 0) != null) return error.InvalidSymbol;
-        const at = std.mem.findScalar(u8, symbol, '!') orelse return .{ .name = symbol };
-        if (at == 0 or at + 1 == symbol.len) return error.InvalidSymbol;
-        return .{ .library = symbol[0..at], .name = symbol[at + 1 ..] };
+        const text = std.mem.cutSuffix(u8, symbol, "?") orelse symbol;
+        if (text.len == 0 or std.mem.findScalar(u8, text, 0) != null) return error.InvalidSymbol;
+        const weak = text.len != symbol.len;
+        const at = std.mem.findScalar(u8, text, '!') orelse return .{ .name = text, .weak = weak };
+        if (at == 0 or at + 1 == text.len) return error.InvalidSymbol;
+        return .{ .library = text[0..at], .name = text[at + 1 ..], .weak = weak };
     }
 
     /// A bare name stands for a library that nobody found. Code can call it, and no macOS image can load it.
@@ -266,11 +270,23 @@ pub const Import = struct {
     }
 };
 
-/// An eight-byte slot in `globals` that holds the address of module data or of a function.
+/// An address this many bytes after an import. No loader's record of one holds more than an `i32`.
+pub const ImportAddress = struct {
+    /// Indexes `Module.extern_syms`.
+    sym: u32,
+    distance: i32 = 0,
+};
+
+/// An eight-byte slot in `globals` that holds the address of module data, of a function or of an import.
 /// Only writable memory can hold one: the loader fills it before the entry runs.
 pub const DataPointer = struct {
     at: u32,
-    target: union(enum) { rodata: u32, global: u32, function: FnId },
+    target: union(enum) {
+        rodata: u32,
+        global: u32,
+        function: FnId,
+        external: ImportAddress,
+    },
     /// The vtables that code can read through this address. Pruning keeps their functions.
     tables: struct { offset: u32 = 0, len: u32 = 0 } = .{},
 };
@@ -481,6 +497,7 @@ pub const Module = struct {
             .global => |offset| if (offset > self.globals.items.len) return error.InvalidDataPointer,
             // Data comes before the functions it names. `validateModule` checks them.
             .function => |id| if (id == NONE) return error.InvalidDataPointer,
+            .external => |to| if (to.sym >= self.extern_syms.items.len) return error.InvalidDataPointer,
         }
         try self.data_pointers.append(allocator, pointer);
     }

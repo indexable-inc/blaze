@@ -343,9 +343,13 @@ pub fn Solver(comptime Q: type) type {
             // Each condition of an adapter asks for the inner iterator's item again: without this, the
             // work doubles or worse with every adapter.
             const again: ?Term = if (s.trace != null) null else if (global) g else try s.answerKey(g);
+            if (again) |k2| if (s.table.proof(k2)) |found| if (try s.same(k2, found.goal, g)) {
+                try s.table.oweAgain(found);
+                s.regional = s.regional or found.regional;
+                return yes;
+            };
             if (again) |k2| if (s.table.answer(k2)) |found| {
-                const holds = found.status != .yes or k2 == g or try eq(s.table, s.ts.get(found.goal).is_projection.term.term(), s.ts.get(g).is_projection.term.term());
-                if (holds) {
+                if (found.status != .yes or try s.same(k2, found.goal, g)) {
                     if (found.reads) s.closure_reads +%= 1;
                     s.regional = s.regional or found.regional;
                     return switch (found.status) {
@@ -529,7 +533,7 @@ pub fn Solver(comptime Q: type) type {
                 } else {
                     if (own and !indebted and !regional and version == s.table.version.id)
                         try s.table.rememberLocalForm(own_key, .{ .goal = try s.ownForm(g, goal), .status = status, .reads = !independent });
-                    try s.table.remember(.{ .key = k2, .goal = goal, .failed = result.failed, .status = status, .regional = regional, .reads = !independent });
+                    if (!(indebted and independent and status == .yes and !s.env.isLocal() and try s.table.rememberProof(k2, goal, regional, snap.owed))) try s.table.remember(.{ .key = k2, .goal = goal, .failed = result.failed, .status = status, .regional = regional, .reads = !independent });
                 }
             };
             return result;
@@ -557,6 +561,10 @@ pub fn Solver(comptime Q: type) type {
             if (value != .infer or value.infer.kind != .general) return g;
             k.is_projection.term = .of(.ty, .err);
             return s.ts.make(k);
+        }
+        /// Gives `g`, whose answer has the key `k`, the value that `found` has.
+        fn same(s: *Self, k: Term, found: Term, g: Term) !bool {
+            return k == g or try eq(s.table, s.ts.get(found).is_projection.term.term(), s.ts.get(g).is_projection.term.term());
         }
         pub fn ignored(s: *Self, g: Term) !void {
             s.regional = true;
@@ -842,7 +850,8 @@ pub fn Solver(comptime Q: type) type {
             const ts = s.ts;
             const p = ts.get(g).is_projection;
             const flags = ts.flags(trait_args);
-            if (p.term.sort != .ty or !(flags.has_param or flags.has_alias or flags.has_placeholder)) return null;
+            // A variable takes the bound's argument, as in a goal of the trait: over `A: Alloc<D>`, `<A as Alloc<?N>>::Buf`.
+            if (p.term.sort != .ty or !(flags.has_param or flags.has_alias or flags.has_placeholder or flags.has_infer)) return null;
             const bound = try bounds.search(s, try s.traitGoal(tr, trait_args), ts.items(trait_args)[0].term()) orelse return null;
             if (bound.status != .yes) return bound;
             return try s.itself(g);
@@ -1161,7 +1170,12 @@ pub fn Solver(comptime Q: type) type {
             const owed = s.table.owed.items.len;
             const had = goals.items.len;
             const found = try s.expandOnly(try instantiate(s, written, true), goals) orelse return null;
-            if (found.value) |value| if (!try eq(s.table, found.expected, value)) return null;
+            if (found.value) |value| {
+                // An associated type that waits, as in `fn(&mut C, C::Pixel)`, and every lifetime are for the goal itself, which stays.
+                const expected = try s.spread(try fold.erase(s.ts, found.expected), goals, .refuse) orelse return null;
+                const actual = try s.spread(try fold.erase(s.ts, value), goals, .refuse) orelse return null;
+                if (!try eq(s.table, expected, actual)) return null;
+            }
             goals.shrinkRetainingCapacity(had);
             s.table.owed.shrinkRetainingCapacity(owed);
             const now = try s.table.resolve(written);
@@ -1204,7 +1218,10 @@ pub fn Solver(comptime Q: type) type {
                 const f = ts.get(self).fn_def;
                 const sig = try s.q.signature(f.def);
                 // Flow checks the binder's regions.
-                const raw = ts.get(try fold.erase(ts, try fold.subst(ts, sig.sig, f.args))).sig;
+                const any = try s.table.a.alloc(Arg, sig.regions);
+                defer s.table.a.free(any);
+                @memset(any, .of(.region, .re_erased));
+                const raw = ts.get(try fold.open(ts, try fold.erase(ts, try fold.subst(ts, sig.sig, f.args)), try ts.list(any))).sig;
                 if (raw.flags.is_unsafe or raw.flags.variadic) return null;
                 const tys = ts.items(raw.tys);
                 if (tys.len == 0) return error.InvalidSignature;
@@ -1213,7 +1230,9 @@ pub fn Solver(comptime Q: type) type {
                 return .{ .value = try ts.make(.{ .tuple = .{ .elems = try ts.list(tys[0 .. tys.len - 1]) } }), .expected = items[1].term() };
             };
             switch (ts.tag(self)) {
-                .param, .placeholder, .dynamic => return null,
+                .param, .placeholder => return null,
+                // What the object lists comes first, below. Besides, `impl AsRef<A> for dyn Tr` is an impl like any.
+                .dynamic => if (s.q.langOf(tr) != null) return null,
                 // Only an impl for all types fits one, and its own bounds come first, below.
                 .alias => if (ts.get(self).alias.kind != .opaque_ or s.q.langOf(tr) != null and s.q.langOf(tr) != .unsize) return null,
                 .adt => {},
@@ -1227,6 +1246,8 @@ pub fn Solver(comptime Q: type) type {
                 // The language supplies impls that the index does not list.
                 else => |tag| if (s.q.langOf(tr)) |lang| switch (lang) {
                     .unsize, .index, .index_mut => {},
+                    // Of these only a coroutine has it without an impl.
+                    .iterator => if (tag == .coroutine or tag == .coroutine_closure) return null,
                     .deref, .eq, .partial_ord, .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr => if (tag != .ref and !((lang == .eq or lang == .partial_ord) and (tag == .array or tag == .slice))) return null,
                     .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .bitand_assign, .bitor_assign, .bitxor_assign, .shl_assign, .shr_assign => if (tag != .ref) return null,
                     else => return null,

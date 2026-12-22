@@ -136,6 +136,8 @@ test "rust.body method forwarding through fields" {
         .{ glob ++ "use m::B as _; fn g(x:&M){x.b();x.c()}", .no_method },
         .{ "struct M; fn g(x:&M){struct G{a:u8} impl G{fn n(&self)->u8{self.a}} let g=G{a:1};g.n();}", null },
         .{ "struct M; fn g(x:&M){mod q{pub struct G{a:u8}} let g=q::G{a:1};}", .private },
+        .{ "mod q{pub union G{pub a:u8,b:u8}} fn g(){let g=q::G{a:1};}", null },
+        .{ "mod q{pub union G{pub a:u8,b:u8}} fn g(){let g=q::G{b:1};}", .private },
         .{ held ++ "fn g(x:m::W<Row>)->u8{x.v}", null },
         .{ held ++ "fn g(x:m::W<u8>)->u8{x.v}", .private },
         .{ held ++ "fn g(x:m::W<Row>)->u8{x.w}", .no_field },

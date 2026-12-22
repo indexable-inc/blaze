@@ -151,7 +151,10 @@ fn width(text: S) usize {
 
 fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
     switch (f.cause) {
-        .script => try w.writeAll("this crate needs the output of its build script, and no confined run of it is stored"),
+        .script => {
+            try w.writeAll("this crate needs the output of its build script, ");
+            if (f.left.len == 0) try w.writeAll("and blaze-host-worker, which confines scripts, is not installed beside blaze") else try w.print("which was refused: {s}", .{f.left});
+        },
         .names => |code| if (code == .gap or code == .missing_library) try sentence(w, f) else {
             try sentence(w, f);
             try w.writeAll(", unless something that is not supported yet defines it");

@@ -160,6 +160,8 @@ test "rust.items a method of an impl serves wherever the trait's is called" {
         .{ "trait N<'a,X>:'a{} impl<'a,X> N<'a,X> for &'a mut (dyn P<V=X>+'a){}", null },
         .{ "trait N<'a,X>:'a{} impl<'a,X> N<'a,X> for *mut (dyn P<V=X>+'a){}", "E0309" },
         .{ "trait T{fn m<A,B>(a:A,b:B);} impl T for u8{fn m<A,B>(a:B,b:A){}}", "E0053" },
+        .{ "trait T{fn m<const I:u8>();} impl T for u8{fn m<const I:usize>(){}}", "E0053" },
+        .{ "type Byte=u8; trait T{fn m<const I:u8>();} impl T for u8{fn m<const J:Byte>(){}}", null },
     };
     inline for (cases) |case| try table(&.{.{ more ++ case[0], case[1] }});
 }

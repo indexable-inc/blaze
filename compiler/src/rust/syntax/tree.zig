@@ -294,8 +294,12 @@ pub const Tag = std.meta.Tag(Node);
 
 pub const Error = struct { token: Token, message: []const u8 };
 
-/// Payloads of up to two words sit in the node; longer ones in `extra`.
+/// Payloads of up to two words sit in the node; longer ones in `extra`. A `path` of nothing but segments, which nearly
+/// all are, has only their list in the node. Any other has `long_path` in `b`.
 pub const Row = struct { tag: Tag, token: Token, a: u32, b: u32 };
+
+const long_path = std.math.maxInt(u32);
+const Path = @FieldType(Node, "path");
 
 pub const Tree = struct {
     rows: std.MultiArrayList(Row) = .empty,
@@ -313,7 +317,7 @@ pub const Tree = struct {
     /// A copy at its exact size, for a tree built in scratch memory, with room for `paths` more
     /// attributes of one segment.
     pub fn exact(self: *const Tree, a: A, paths: usize) A.Error!Tree {
-        var extra: std.ArrayList(u32) = try .initCapacity(a, self.extra.items.len + paths * comptime (1 + words(@FieldType(Node, "path")) + words(@FieldType(Node, "attr"))));
+        var extra: std.ArrayList(u32) = try .initCapacity(a, self.extra.items.len + paths * comptime (1 + words(@FieldType(Node, "attr"))));
         extra.appendSliceAssumeCapacity(self.extra.items);
         return .{
             .rows = try @import("../scratch.zig").exact(Row, a, self.rows, 3 * paths),
@@ -371,6 +375,10 @@ pub const Tree = struct {
         const P = @FieldType(Node, @tagName(t));
         const n_words = comptime words(P);
         const a = self.rows.items(.a)[i];
+        if (P == Path) {
+            const b = self.rows.items(.b)[i];
+            if (b != long_path) return .{ .global = .no, .qself = .none, .trait_len = 0, .segments = .{ .start = a, .len = b } };
+        }
         if (n_words > 2) return decode(P, self.extra.items[a..][0..n_words]);
         return decode(P, ([2]u32{ a, self.rows.items(.b)[i] })[0..n_words]);
     }
@@ -381,7 +389,12 @@ pub const Tree = struct {
             inline else => |payload, t| {
                 const encoded = encode(@TypeOf(payload), payload);
                 var row: Row = .{ .tag = t, .token = at, .a = 0, .b = 0 };
-                if (encoded.len > 2) {
+                const short = t == .path and payload.global == .no and payload.qself == .none and payload.trait_len == 0;
+                if (short) {
+                    row.a = payload.segments.start;
+                    row.b = payload.segments.len;
+                } else if (encoded.len > 2) {
+                    if (t == .path) row.b = long_path;
                     row.a = @intCast(self.extra.items.len);
                     try self.extra.appendSlice(a, &encoded);
                 } else {
@@ -445,4 +458,14 @@ test "rust.syntax every node kind survives a round trip through its words" {
         try t.expectEqual(payload, tree.as(@field(Tag, name), id));
         try t.expectEqual(@field(Tag, name), std.meta.activeTag(tree.get(id)));
     }
+    const full = tree.extra.items.len;
+    for ([_]Path{
+        .{ .global = .no, .qself = .none, .trait_len = 0, .segments = .{ .start = 7, .len = 2 } },
+        .{ .global = .yes, .qself = .none, .trait_len = 0, .segments = .{ .start = 7, .len = 2 } },
+        .{ .global = .no, .qself = @fromBackingInt(1), .trait_len = 0, .segments = .{ .start = 7, .len = 1 } },
+    }) |path| {
+        const id = try tree.add(t.allocator, @fromBackingInt(0), .{ .path = path });
+        try t.expectEqual(path, tree.as(.path, id));
+    }
+    try t.expectEqual(full + 2 * words(Path), tree.extra.items.len);
 }

@@ -75,6 +75,8 @@ pub fn encode(a: A, requests: []const Request, source: S, out_dir: ?S, reads: []
             for ([_]u64{ loc.start, loc.end, loc.line, loc.column }) |v| try field(&out, a, u64, v);
             try field(&out, a, u32, loc.context);
             try field(&out, a, u64, loc.call);
+            if (loc.variable > request.sent()) return error.UnknownBridgeSpan;
+            try field(&out, a, u32, loc.variable);
         }
         try optional(&out, a, request.attribute);
         try blob(&out, a, request.input);
@@ -116,7 +118,7 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
         for (&globals) |*span| span.* = try r.handle(b.Span);
         const n = try r.number(u32);
         const placed = try r.flag();
-        if (placed and n > r.rest.len / 62) return error.TruncatedBridgeFrame;
+        if (placed and n > r.rest.len / 66) return error.TruncatedBridgeFrame;
         const spans = try mem.alloc(api.Location, if (placed) n else 0);
         for (spans) |*loc| {
             loc.file = try r.text();
@@ -132,6 +134,8 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
             loc.column = try r.number(u64);
             loc.context = try r.number(u32);
             loc.call = try r.number(u64);
+            loc.variable = try r.number(u32);
+            if (loc.variable > n) return error.UnknownBridgeSpan;
         }
         var s = api.Server{ .a = mem, .spans = spans, .unplaced = n, .roots = base.roots, .env = base.env };
         const attr = !try r.flag();

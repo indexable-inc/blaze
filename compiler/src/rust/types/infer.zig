@@ -12,6 +12,7 @@ pub fn mismatch(err: anyerror) bool {
     };
 }
 
+const Owed = @import("outlives.zig").Owed;
 const Row = struct { parent: u32, rank: u8 = 0, universe: u32, value: Term };
 const Undo = struct { id: u32, old: Row };
 pub const Snapshot = struct { level: usize, vars: usize, changes: usize, universe: u32, owed: usize, answers: usize, version: Version };
@@ -22,13 +23,15 @@ const Version = struct { id: u64 = 0, linked: bool = false };
 /// answer bound. It holds while its bindings do, so it is undone with them.
 const Status = enum { yes, no, ambiguous };
 pub const Answer = struct { key: Term, goal: Term, failed: ?Term, status: Status, regional: bool, reads: bool, bindings: usize = 0, search: u32 = 0 };
+/// `goal` without variables, and in `debts` what its proof owes.
+const Proof = struct { goal: Term, regional: bool, from: usize, len: usize, search: u32 };
 
 pub const Table = struct {
     a: std.mem.Allocator,
     ts: ty.Types,
     obligations: std.ArrayList(@import("relate.zig").Deferred) = .empty,
     bounds: @import("solve/bounds.zig").Cache = .{},
-    owed: std.ArrayList(@import("outlives.zig").Owed) = .empty,
+    owed: std.ArrayList(Owed) = .empty,
     answers: std.ArrayList(Answer) = .empty,
     /// The place in `answers`, which is another goal's once an answer was undone.
     answered: IdMap(Term, u32) = .empty,
@@ -39,6 +42,10 @@ pub const Table = struct {
     /// Such a signature holds variables from before the search, so the key keeps those as they are, and the
     /// answer stands for one `version`. `goal` is the key with what the answer bound.
     local_forms: IdMap(Term, LocalForm) = .empty,
+    /// The proofs that owe something. They say nothing of a variable, so a trial that is undone leaves
+    /// them too. An impl is tried and then applied: without these, each type around another doubles the work.
+    proofs: IdMap(Term, Proof) = .empty,
+    debts: std.ArrayList(Owed) = .empty,
     searches: u32 = 0,
     /// The first variable of the search that runs now.
     base: u32 = 0,
@@ -79,6 +86,8 @@ pub const Table = struct {
         self.answered.deinit(self.a);
         self.forms.deinit(self.a);
         self.local_forms.deinit(self.a);
+        self.proofs.deinit(self.a);
+        self.debts.deinit(self.a);
         self.closures.deinit(self.a);
         self.coroutines.deinit(self.a);
         self.loops.items.deinit(self.a);
@@ -118,6 +127,8 @@ pub const Table = struct {
         self.answered.clearRetainingCapacity();
         self.forms.clearRetainingCapacity();
         self.local_forms.clearRetainingCapacity();
+        self.proofs.clearRetainingCapacity();
+        self.debts.clearRetainingCapacity();
     }
     /// A variable from before the search changed. `linked` if its value names a newer one, whose changes then count too.
     fn moved(self: *Table, linked: bool) void {
@@ -148,6 +159,32 @@ pub const Table = struct {
         kept.search = self.searches;
         kept.version = self.version.id;
         try self.local_forms.put(self.a, key, kept);
+    }
+    pub fn proof(self: *const Table, key: Term) ?Proof {
+        const found = self.proofs.get(key) orelse return null;
+        return if (found.search == self.searches) found else null;
+    }
+    /// Owes again what `found` does.
+    pub fn oweAgain(self: *Table, found: Proof) !void {
+        try self.owed.ensureUnusedCapacity(self.a, found.len);
+        self.owed.appendSliceAssumeCapacity(self.debts.items[found.from..][0..found.len]);
+    }
+    /// Keeps a proof that owes what is in `owed` from `from` on, each once. False if a variable is left in it.
+    pub fn rememberProof(self: *Table, key: Term, goal: Term, regional: bool, from: usize) !bool {
+        if (key.isLocal() or goal.isLocal()) return false;
+        var distinct: std.array_hash_map.Auto(Owed, void) = .empty;
+        defer distinct.deinit(self.a);
+        for (self.owed.items[from..]) |o| {
+            var x = o;
+            x.args = try self.resolve(o.args);
+            x.subject = try self.resolve(o.subject);
+            if (x.args.isLocal() or x.subject.isLocal() or x.need == .goal and x.need.goal.isLocal()) return false;
+            try distinct.put(self.a, x, {});
+        }
+        const start = self.debts.items.len;
+        try self.debts.appendSlice(self.a, distinct.keys());
+        try self.proofs.put(self.a, key, .{ .goal = goal, .regional = regional, .from = start, .len = distinct.count(), .search = self.searches });
+        return true;
     }
     pub fn remember(self: *Table, found: Answer) !void {
         var kept = found;
