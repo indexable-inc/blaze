@@ -558,18 +558,39 @@ pub fn Constraints(comptime Q: type) type {
                 return s.relate(p.ref.ty, k.ref.ty, .co, 0);
             }
             if (p == .ptr and k == .ptr and s.ts.tag(p.ptr.ty) == .dynamic and s.ts.tag(k.ptr.ty) == .dynamic) return s.relate(p.ptr.ty, k.ptr.ty, .co, 0);
+            // And for an object at the end of a struct: `&RefCell<dyn Tr>`.
+            if (from != to and (p == .ref and k == .ref and p.ref.mutability == k.ref.mutability and try s.objectEnd(p.ref.ty) or
+                p == .ptr and k == .ptr and try s.objectEnd(p.ptr.ty))) return s.unsize(from, to, 0);
             // The same through a wrapper that coerces as its pointer does: `Pin<&mut dyn Tr>`.
-            if (from != to and p == .adt and k == .adt and p.adt.def == k.adt.def and s.wraps(from, 0)) if (s.q.lang(.coerce_unsized)) |tr|
+            if (from != to and p == .adt and k == .adt and p.adt.def == k.adt.def and try s.wraps(from, 0)) if (s.q.lang(.coerce_unsized)) |tr|
                 if (try s.select(tr, try s.ts.list(&.{ .of(.ty, from), .of(.ty, to) }), 0) != null) return;
             try s.relate(from, to, .co, 0);
         }
         /// Whether an argument of this type is a reference to an object, or such a type itself.
-        fn wraps(s: *S, t: T, depth: usize) bool {
+        fn wraps(s: *S, t: T, depth: usize) !bool {
             if (depth == 8) return false;
             for (s.ts.items(s.ts.get(t).adt.args)) |arg| if (arg.sort == .ty) switch (s.ts.get(arg.term())) {
                 .ref => |v| if (s.ts.tag(v.ty) == .dynamic) return true,
-                .adt => if (s.wraps(arg.term(), depth + 1)) return true,
+                .adt => if (try s.wraps(arg.term(), depth + 1) or try s.objectEnd(arg.term())) return true,
                 else => {},
+            };
+            return false;
+        }
+        /// Whether this is a struct with an object at its end.
+        fn objectEnd(s: *S, t: T) !bool {
+            var at = t;
+            for (0..max_depth) |i| switch (s.ts.get(at)) {
+                .dynamic => return i != 0,
+                .adt => |v| {
+                    // The object is always an argument, and most types have none.
+                    for (s.ts.items(v.args)) |arg| {
+                        if (arg.sort == .ty and (s.ts.tag(arg.term()) == .dynamic or s.ts.tag(arg.term()) == .adt)) break;
+                    } else return false;
+                    const info = try s.q.adt(v.def);
+                    if (info.kind != .struct_ or info.variants[0].fields.len == 0) return false;
+                    at = try s.field(at, 0, @intCast(info.variants[0].fields.len - 1), null);
+                },
+                else => return false,
             };
             return false;
         }
@@ -1670,7 +1691,8 @@ pub fn Constraints(comptime Q: type) type {
             if (s.paid != null and (p == .ref or p == .adt)) if (s.q.lang(.coerce_unsized)) |tr|
                 if (try s.select(tr, try s.ts.list(&.{ .of(.ty, x), .of(.ty, y) }), depth) != null) return;
             // Below a pointer, only the bound of an object can become shorter.
-            if (p != .ref and p != .ptr and try s.erase(x) == try s.erase(y)) return if (depth == 0 or k == .dynamic) s.sub(x, y) else s.equate(x, y);
+            const same = p != .ref and p != .ptr and try s.erase(x) == try s.erase(y);
+            if (same and !try s.objectEnd(x)) return if (depth == 0 or k == .dynamic) s.sub(x, y) else s.equate(x, y);
             if (k == .dynamic) {
                 if (p == .dynamic) {
                     try s.relate(p.dynamic.region, k.dynamic.region, .co, 0);
@@ -1692,12 +1714,13 @@ pub fn Constraints(comptime Q: type) type {
                 .array => |v| if (k == .slice) return s.equate(v.elem, k.slice.elem),
                 .adt => |v| if (k == .adt and v.def == k.adt.def) {
                     for (s.ts.items(v.args), s.ts.items(k.adt.args)) |a, b| {
-                        if (a.sort == .region or a.sort == .ty and try s.erase(a.term()) == try s.erase(b.term())) try s.equate(a.term(), b.term());
+                        if (a.sort == .region or !same and a.sort == .ty and try s.erase(a.term()) == try s.erase(b.term())) try s.equate(a.term(), b.term());
                     }
                     // Only the last field has another type.
                     const info = try s.q.adt(v.def);
                     if (info.kind != .struct_ or info.variants[0].fields.len == 0) return s.lose(&.{ x, y });
                     const last: u32 = @intCast(info.variants[0].fields.len - 1);
+                    if (same) for (0..last) |i| try s.equate(try s.field(x, 0, @intCast(i), null), try s.field(y, 0, @intCast(i), null));
                     return s.unsize(try s.field(x, 0, last, null), try s.field(y, 0, last, null), depth + 1);
                 },
                 else => {},
