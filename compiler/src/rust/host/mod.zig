@@ -153,6 +153,10 @@ pub const Runner = struct {
         };
         // A script such as those of system-deps names the reason on its last directive.
         self.diagnostic = if (std.mem.trim(u8, result.stderr, " \n").len != 0) result.stderr else result.stdout;
+        if (std.mem.trim(u8, self.diagnostic, " \n").len == 0) self.diagnostic = switch (result.term) {
+            .exited => |code| try std.fmt.allocPrint(a, "it said nothing and ended with status {d}{s}", .{ code, if (code > 128) ", which is 128 and a signal" else "" }),
+            else => "",
+        };
         try ended(result.term);
         return result;
     }
