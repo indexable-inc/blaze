@@ -4,6 +4,8 @@ const general = @import("../fast/general.zig").general;
 const builtin = @import("builtin");
 const project = @import("package.zig");
 const files = @import("files.zig");
+const inputs = @import("inputs.zig");
+const pins = @import("../store/pins.zig");
 const report = @import("report.zig");
 const Library = @import("library.zig").Library;
 const Scripts = @import("scripts.zig").Command;
@@ -67,6 +69,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
     const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple() };
+    if (!builtin.is_test) try inputs.need(a, io, pins.library, try session.pinned(a), w);
     var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
     defer if (scripts) |*s| s.close();
     if (scripts) |*s| if (target == Target.host) {
@@ -76,7 +79,17 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
     // A script that ran has loaded it.
     errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| keep(l, w);
     const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = .targets, .graph = options, .pool = workers };
-    const ready: project.Ready = try .of(a, &cache, if (scripts) |*s| .{ .made = s } else null, o);
+    const from: ?project.Scripts = if (scripts) |*s| .{ .made = s } else null;
+    const ready: project.Ready = project.Ready.of(a, &cache, from, o) catch |err| switch (err) {
+        // The index here may also be older than the lock file.
+        error.MissingIndex, error.MissingRegistrySource, error.VersionConflict => blk: {
+            if (builtin.is_test) return err;
+            try project.fetchMissing(a, io, dir, options, w);
+            cache = try project.registry(a, io);
+            break :blk try .of(a, &cache, from, o);
+        },
+        else => return err,
+    };
     var settling: ?Settling = null;
     const witness = try a.create(files.Witness);
     witness.* = .{ .a = a, .io = io };

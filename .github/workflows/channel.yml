@@ -49,12 +49,12 @@ jobs:
           printf '%s\n' "$VERSION" > "$CHANNEL"
           aws s3 cp "$CHANNEL" "s3://blaze-releases/channels/$CHANNEL" --endpoint-url "$R2_ENDPOINT" \
             --content-type text/plain --cache-control 'public,max-age=60' --only-show-errors
-          if [ "$CHANNEL" = stable ]; then
-            curl -fsS "https://blaze-releases.ix.dev/v$VERSION/SHA256SUMS" > sums
-            sh ci/stamp-install.sh "$VERSION" sums > install.sh
-            aws s3 cp install.sh s3://blaze-releases/install.sh --endpoint-url "$R2_ENDPOINT" \
-              --content-type 'text/plain; charset=utf-8' --cache-control 'public,max-age=60' --only-show-errors
-          fi
+          # The script knows stable's checksums, whichever channel moves.
+          stable=$(if [ "$CHANNEL" = stable ]; then echo "$VERSION"; else curl -fsS https://blaze-releases.ix.dev/channels/stable; fi)
+          curl -fsS "https://blaze-releases.ix.dev/v$stable/SHA256SUMS" > sums
+          sh ci/stamp-install.sh "$stable" sums > install.sh
+          aws s3 cp install.sh s3://blaze-releases/install.sh --endpoint-url "$R2_ENDPOINT" \
+            --content-type 'text/plain; charset=utf-8' --cache-control 'public,max-age=60' --only-show-errors
           gh release upload channels --clobber "$CHANNEL"
           if [ "$CHANNEL" = stable ]; then gh release edit "v$VERSION" --prerelease=false --latest; fi
           test "$(curl -fsS "https://blaze-releases.ix.dev/channels/$CHANNEL?$GITHUB_RUN_ID")" = "$VERSION"
