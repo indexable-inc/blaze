@@ -44,8 +44,12 @@ pub const Value = struct { bits: u128, t: ty.Ty };
 
 const Shape = struct { size: u64, alignment: u32, offsets: [2]i64 = .{ 0, 0 } };
 
-/// Calls and jumps back that one evaluation may make. rustc gives up on a dependency after as many.
-/// A block costs nothing by itself, since a run without either ends.
+/// Calls and jumps back that one evaluation may make. A block costs nothing by itself, since a run
+/// without either ends. rustc counts blocks that call or jump back (`rustc_mir_transform/src/ctfe_limit.rs`), and its lint
+/// `long_running_const_eval` denies a constant at the same count (`LINT_TERMINATOR_LIMIT` in
+/// `rustc_const_eval/src/const_eval/machine.rs`). There a crate may allow the lint, and a dependency's
+/// lints are capped, so rustc then goes on without end: the hard stop is our own choice, and so is the
+/// price of moving bytes.
 pub const limit: u64 = 2_000_000;
 
 /// What every frame of one evaluation asks again and again.
