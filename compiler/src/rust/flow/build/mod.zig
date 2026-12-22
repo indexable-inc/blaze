@@ -159,8 +159,7 @@ const Builder = struct {
         if (s.depth >= 256) return error.GapPlaceDepth;
         s.depth += 1;
         defer s.depth -= 1;
-        if (s.adjustments(e).len != 0) return adjust.place(s, e, s.adjustments(e));
-        return s.rawPlace(e);
+        return adjust.place(s, e, s.adjustments(e));
     }
     pub fn rawPlace(s: *Builder, e: E) anyerror!P {
         if (s.env) |env| if (try env.lookup(s, e)) |p| return p;
