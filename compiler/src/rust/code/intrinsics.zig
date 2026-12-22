@@ -35,7 +35,7 @@ pub fn start(c: *C, plan: *const @import("abi.zig").Plan) !void {
     try b.store64(c.va_list, saved, 16);
 }
 
-fn variadicSize(t: Ty) !u8 {
+pub fn variadicSize(t: Ty) !u8 {
     if (t == Ty.prim(.i32) or t == Ty.prim(.u32)) return 4;
     if (t == Ty.prim(.f64) or t == Ty.prim(.i64) or t == Ty.prim(.u64)) return 8;
     return error.GapVariadicType;
