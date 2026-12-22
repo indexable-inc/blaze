@@ -134,7 +134,8 @@ const Flow = struct {
                 .copy, .move => |p| if (p.path.len == 0) self.get(p.local) else unknown,
                 .constant => |c| switch (c.value) {
                     .bytes, .static => .{},
-                    .item, .term, .zero_sized => unknown,
+                    .item => |item| if (item.promoted != null) .{} else unknown,
+                    .term, .zero_sized => unknown,
                 },
             },
             .ref => |r| blk: {

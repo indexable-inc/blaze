@@ -20,6 +20,7 @@ const closures = @import("closure.zig");
 const Builder = struct {
     env: ?*const closures.Environment = null,
     facts: Facts,
+    promotions: adjust.Promotions = .{},
     annotations: adjust.Annotations = .{},
     cleanup: List(?g.Block) = .empty,
     resume_block: ?g.Block = null,
@@ -254,7 +255,7 @@ const Builder = struct {
             else => return error.GapCopyAndDropQuery,
         }
     }
-    fn literal(s: *Builder, t: T, v: hir.Lit) !g.Operand {
+    pub fn literal(s: *Builder, t: T, v: hir.Lit) !g.Operand {
         return s.integer(t, switch (v) {
             .bool => |x| @intFromBool(x),
             .char => |x| x,
@@ -358,6 +359,7 @@ const Builder = struct {
                     if (b.mutability == .mut and s.facts.statics.get(def).? != .mut) return error.GapImmutableStaticBorrow;
                     return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .static = def } } } }, o);
                 }
+                if (try s.promotions.emit(s, b, t, d, o)) return;
                 const p = try adjust.borrowed(s, b.value);
                 try adjust.borrow(s, b, p, d, o);
             },
@@ -594,5 +596,5 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     try s.into(h.value, .of(.ret));
     try s.end(0, o);
     s.finish(.return_, o);
-    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = &.{}, .asms = &.{}, .annotations = s.annotations.types.items };
+    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(&s), .asms = &.{}, .annotations = s.annotations.types.items };
 }
