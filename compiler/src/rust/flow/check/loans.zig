@@ -613,6 +613,10 @@ fn Analysis(comptime Q: type) type {
         /// The constraint that let `from` into `to`.
         fn blame(s: *S, code: @FieldType(Fault, "code"), from: Node, to: Node) !void {
             if (s.fault != null or s.c.vague and code != .thread_borrow) return;
+            if (try s.proven(from, to)) |link| s.fault = .{ .code = code, .origin = s.places.items[link] };
+        }
+        /// The last link of a way from one node to another that needs no guess.
+        fn proven(s: *S, from: Node, to: Node) !?u32 {
             const by = try s.a.alloc(u32, s.c.nodes);
             @memset(by, none);
             var queue: std.ArrayList(Node) = .empty;
@@ -620,10 +624,7 @@ fn Analysis(comptime Q: type) type {
             var i: usize = 0;
             while (i < queue.items.len) : (i += 1) {
                 const n = queue.items[i];
-                if (n == to and i != 0) {
-                    s.fault = .{ .code = code, .origin = s.places.items[by[n]] };
-                    return;
-                }
+                if (n == to and i != 0) return by[n];
                 var next = s.heads[n];
                 while (next != none) : (next = s.flows.items[next].next) {
                     const m = s.flows.items[next].to;
@@ -632,6 +633,7 @@ fn Analysis(comptime Q: type) type {
                     try queue.append(s.a, m);
                 }
             }
+            return null;
         }
         fn promise(s: *S, i: usize) []u64 {
             return s.promised[i * s.span ..][0..s.span];
@@ -656,7 +658,9 @@ fn Analysis(comptime Q: type) type {
             if (s.c.own_hidden.len == 0) return false;
             const x = s.outside(from) orelse return false;
             const y = s.outside(to) orelse return false;
-            try s.needs.put(s.a, .{ .from = x, .to = y }, {});
+            const rigid = s.c.rigid.items;
+            const sure = try s.proven(rigid[from].node, if (to == rigid.len) constrain.static else rigid[to].node) != null;
+            try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
             return true;
         }
         /// What the body around this closure calls rigid `i`.

@@ -9,7 +9,7 @@
 //!
 //! An opaque type or a coroutine has hidden regions. One extra region argument,
 //! its lump, stands for all of them. A closure type instead gets one argument
-//! for each region of its captures, and a lump for its signature. What the body
+//! for each region of its captures and its signature, and a last one that joins all. What the body
 //! of a closure needs between those is owed where the closure is made.
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
@@ -45,7 +45,8 @@ pub const Paid = IdMap(struct { def: Def, need: outlives.Need, args: T }, void);
 /// a rigid node of their common bounds, or a hidden region of the closure's type.
 pub const End = union(enum) { static, shared: u32, hidden: u32 };
 /// `from` must outlive `to` for the body of a closure to be right.
-pub const Need = struct { from: End, to: End };
+/// `guess` as for an `Edge`.
+pub const Need = struct { from: End, to: End, guess: bool };
 /// Of each closure in a family, whose bodies are checked before the one around them.
 pub const Needs = IdMap(Def, []const Need);
 
@@ -211,17 +212,37 @@ pub fn Constraints(comptime Q: type) type {
             if (k != .closure) return 1;
             if (s.counts.get(k.closure.def)) |n| return n;
             var w: Fill = .{ .s = s, .given = null };
-            _ = try w.visit((try s.q.callable(k.closure.def)).captures);
+            _ = try s.filled(&w, k.closure.def);
             try s.counts.put(s.a, k.closure.def, w.next + 1);
             return w.next + 1;
+        }
+        const Parts = struct { captures: T, tys: []const Arg };
+        /// What a closure holds and its signature. Each unnamed lifetime in them is
+        /// a hidden region of its own, except in the inputs of a signature with a
+        /// binder: those serve any lifetime.
+        fn filled(s: *S, w: *Fill, def: Def) !Parts {
+            const c = try s.q.callable(def);
+            const captures = try w.visit(c.captures);
+            const tys = try s.a.dupe(Arg, s.ts.items(s.ts.get(c.signature.sig).sig.tys));
+            for (tys, 1..) |*arg, i| if (i == tys.len or c.signature.regions == 0) {
+                arg.* = .of(.ty, try w.visit(arg.term()));
+            };
+            return .{ .captures = captures, .tys = tys };
+        }
+        /// The inputs of a closure and its result, for one opening of its binder.
+        fn signed(s: *S, t: T, late: T) !T {
+            const k = s.ts.get(t);
+            var w: Fill = .{ .s = s, .given = try s.hidden(k) orelse return error.GapClosureInfo };
+            const made = try s.filled(&w, k.closure.def);
+            return fold.open(s.ts, try fold.subst(s.ts, try s.ts.list(made.tys), k.closure.args), late);
         }
         /// The types that a closure holds, with its hidden regions in place.
         fn captured(s: *S, t: T) anyerror!T {
             if (s.captures.get(t)) |known| return known;
             const k = s.ts.get(t);
             var w: Fill = .{ .s = s, .given = try s.hidden(k) orelse return error.GapClosureInfo };
-            const list = try w.visit((try s.q.callable(k.closure.def)).captures);
-            const out = try s.land(try fold.subst(s.ts, list, k.closure.args), .fresh);
+            const made = try s.filled(&w, k.closure.def);
+            const out = try s.land(try fold.subst(s.ts, made.captures, k.closure.args), .fresh);
             try s.captures.put(s.a, t, out);
             return out;
         }
@@ -440,14 +461,6 @@ pub fn Constraints(comptime Q: type) type {
             defer s.guess = before;
             s.guess = true;
             for (try s.all(t)) |p| try s.both(p.node, n);
-        }
-
-        /// As `tie`, for the lifetimes made since `first`.
-        fn tieSince(s: *S, first: Node, t: T, n: Node) !void {
-            const before = s.guess;
-            defer s.guess = before;
-            s.guess = true;
-            for (try s.all(t)) |p| if (p.node >= first) try s.both(p.node, n);
         }
 
         /// A generic type of the owner as something that must outlive.
@@ -1133,20 +1146,10 @@ pub fn Constraints(comptime Q: type) type {
                     break :blk try s.land(s.ts.get(opened[0].term()).sig.tys, .unknown);
                 },
                 .closure => |v| blk: {
-                    const all_of_it = try s.lump(s.ts.get(t)) orelse unknown;
-                    const sig = (try s.q.callable(v.def)).signature;
-                    const inner = try s.open(try fold.subst(s.ts, sig.sig, v.args), sig.regions, false);
-                    const tys = s.ts.items(s.ts.get(inner).sig.tys);
-                    const out = try s.a.alloc(Arg, tys.len);
-                    // As `signature` checked the body: an unnamed lifetime is the
-                    // lump, except in an input that serves any lifetime.
-                    for (tys, out, 1..) |x, *y, i| {
-                        const first = s.nodes;
-                        const landed = try s.land(x.term(), .fresh);
-                        if (i == tys.len or sig.regions == 0) try s.tieSince(first, landed, all_of_it);
-                        y.* = .of(.ty, landed);
-                    }
-                    break :blk try s.ts.list(out);
+                    const regions = (try s.q.callable(v.def)).signature.regions;
+                    const late = try s.a.alloc(Arg, regions);
+                    for (late) |*arg| arg.* = .of(.region, try s.fresh());
+                    break :blk try s.land(try s.signed(t, try s.ts.list(late)), .fresh);
                 },
                 else => return null,
             };
@@ -1480,7 +1483,10 @@ pub fn Constraints(comptime Q: type) type {
                         for (mine) |arg| try s.both(try s.free(arg.term()), all_of_it);
                         return;
                     };
-                    for (needs.get(v.def) orelse return error.GapClosureNeeds) |need| try s.edge(try s.end(mine, need.from), try s.end(mine, need.to));
+                    for (needs.get(v.def) orelse return error.GapClosureNeeds) |need| {
+                        s.guess = before or need.guess;
+                        try s.edge(try s.end(mine, need.from), try s.end(mine, need.to));
+                    }
                 },
                 .coroutine => {
                     const all_of_it = try s.lump(s.ts.get(into)) orelse unknown;
@@ -1642,7 +1648,8 @@ pub fn Constraints(comptime Q: type) type {
                     for (try s.all(t)) |p| try s.known.append(s.a, .{ .at = s.at, .from = p.node, .to = r });
                 },
                 // Only what a value captures matters.
-                .closure, .coroutine, .coroutine_closure => {
+                .closure => for (s.ts.items(try s.captured(t))) |arg| try s.promise(arg.term(), r, above + 1),
+                .coroutine, .coroutine_closure => {
                     if (try s.hidden(s.ts.get(t))) |mine| for (mine) |arg| try s.known.append(s.a, .{ .at = s.at, .from = try s.free(arg.term()), .to = r });
                     const f = s.ts.flags(t);
                     if (f.has_param or f.has_alias) s.vague = true;
@@ -1747,24 +1754,18 @@ pub fn Constraints(comptime Q: type) type {
                         }
                         s.group = group;
                     }
-                    const sig = (try s.q.callable(owner)).signature;
-                    const late = try s.a.alloc(Arg, sig.regions);
+                    const late = try s.a.alloc(Arg, (try s.q.callable(owner)).signature.regions);
                     for (late) |*arg| arg.* = .of(.region, try s.term(try s.universal()));
                     s.late = try s.ts.list(late);
-                    const inner = try fold.open(s.ts, try fold.subst(s.ts, sig.sig, s.generic), s.late);
-                    const tys = s.ts.items(s.ts.get(inner).sig.tys);
+                    const tys = s.ts.items(try s.signed(if (k == .ref) k.ref.ty else params[0], s.late));
                     if (tys.len != params.len) return error.GapRegionSignature;
                     for (tys[0 .. tys.len - 1], params[1..]) |x, y| {
                         const first = s.nodes;
                         const wanted = try s.land(x.term(), .fresh);
-                        if (sig.regions == 0) try s.tieSince(first, wanted, group) else for (try s.all(wanted)) |p| {
-                            if (p.node >= first) try s.both(p.node, try s.universal());
-                        }
+                        for (try s.all(wanted)) |p| if (p.node >= first) try s.both(p.node, try s.universal());
                         try s.equate(wanted, y);
                     }
-                    const first = s.nodes;
                     const wanted = try s.land(tys[tys.len - 1].term(), .fresh);
-                    try s.tieSince(first, wanted, group);
                     s.out = .returned;
                     try s.sub(ret, wanted);
                 },

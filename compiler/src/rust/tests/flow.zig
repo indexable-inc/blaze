@@ -476,6 +476,8 @@ test "rust.flow loans through calls, aggregates and stores" {
         // A pattern owes nothing for a value that is there.
         .{ "fn f<'a,B>(x:&Cw<'a,B>)->bool {match *x {Cw::A(_)=>true,Cw::O=>false}} enum Cw<'a,B:'a>{A(&'a B),O}", 0 },
         .{ "fn f<'a,B>(x:Pw<'a,B>)->bool {match x {Pw(Cw::A(_),_)=>true,Pw(Cw::O,b)=>b}} struct Pw<'a,B:'a>(Cw<'a,B>,bool); enum Cw<'a,B:'a>{A(&'a B),O}", 0 },
+        // Each unnamed lifetime of a closure's signature is its own.
+        .{ "fn f<'b,'s,'f:'b+'s>(f:&'f mut Fm<'_>,s:&'s mut Option<Pa<'b>>)->Fm<'s> {f.wrap(move |b| s.put(Pa{b}))} struct Fm<'a>{b:&'a mut (dyn P+'a)} impl<'a> Fm<'a>{fn wrap<'b,'c,F>(&'b mut self,g:F)->Fm<'c> where 'b:'c,F:FnOnce(&'b mut (dyn P+'b))->&'c mut (dyn P+'c) {Fm{b:g(self.b)}}} struct Pa<'b>{b:&'b mut (dyn P+'b)} impl P for Pa<'_>{} trait P{} enum Option<T>{N,Y(T)} impl<T> Option<T>{fn put(&mut self,_:T)->&mut T{loop{}}}", 0 },
         // A projection outlives what a signature, its declaration or its arguments say.
         .{ "fn f<'a,T:P>(x:&'a T)->&'a T::O {x.get()} trait P{type O; fn get(&self)->&Self::O;}", 0 },
         .{ "fn f<'a,T:P>(x:&'a T::O)->&'a T::O {g(x)} trait P{type O;} fn g<U>(x:&U)->&U {x}", 0 },
@@ -504,6 +506,7 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ .refused, "fn f<'a>(v:&mut &'a i32,y:i32) {let mut c=|z| {*v=z;}; c(&y)}", 597 },
         .{ .refused, "fn f<'a,'b>(v:&mut &'a i32,x:&'b i32) {let mut c=|z:V<'b>| {*v=z.x;}; c(V{x})} struct V<'a>{x:&'a i32}", 1 },
         .{ .refused, "fn f<'a>(m:&'a i32,l:&'a i32)->i32 {at(move|| {keep(l); *m})} fn at<T,F:FnOnce()->T>(g:F)->T{g()} fn keep(_:&'static i32){}", 1 },
+        .{ .refused, "fn f<'b,'s,'f:'s>(f:&'f mut Fm<'_>,s:&'s mut Option<Pa<'b>>)->Fm<'s> {f.wrap(move |b| s.put(Pa{b}))} struct Fm<'a>{b:&'a mut (dyn P+'a)} impl<'a> Fm<'a>{fn wrap<'b,'c,F>(&'b mut self,g:F)->Fm<'c> where 'b:'c,F:FnOnce(&'b mut (dyn P+'b))->&'c mut (dyn P+'c) {Fm{b:g(self.b)}}} struct Pa<'b>{b:&'b mut (dyn P+'b)} impl P for Pa<'_>{} trait P{} enum Option<T>{N,Y(T)} impl<T> Option<T>{fn put(&mut self,_:T)->&mut T{loop{}}}", 1 },
         .{ .refused, "fn f(l:i32)->i32 {at(|| {keep(&l); 1})} fn at<T,F:FnOnce()->T>(g:F)->T{g()} fn keep(_:&'static i32){}", 597 },
         .{ .refused, "fn f<'a,'b>(x:&'a (i32,i32),y:&'b i32)->&'b i32 {let c=|| &x.1; y; c()}", 1 },
         .{ .refused, "fn f(mut x:(i32,i32))->i32 {let c=|p:&(i32,i32)| p.0; let r=&x; x.0=2; c(r)}", 506 },
