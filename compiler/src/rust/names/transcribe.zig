@@ -226,6 +226,7 @@ const State = struct {
         if (grouped) try s.append(.open_none, .empty, marker);
         var k = start;
         var opaque_until: u32 = 0;
+        var enclosed: u32 = 0;
         while (k < end) : (k += 1) {
             const tags = s.input.tokens.tags;
             if (k >= opaque_until and k > start and tags[k - 1] == .bang and (tags[k] == .l_paren or tags[k] == .l_brace or tags[k] == .l_bracket)) opaque_until = s.input.mate[k];
@@ -235,7 +236,14 @@ const State = struct {
                 k += 2;
                 continue;
             }
-            try s.append(s.input.tokens.tags[k], s.input.tokens.text[k], s.input.origin(k));
+            var origin = s.input.origin(k);
+            // Inside of delimiters `<` can compare.
+            if ((f.kind == .path or f.kind == .ty) and k >= enclosed) switch (tags[k]) {
+                .l_paren, .l_brace, .l_bracket => enclosed = s.input.mate[k],
+                .lt, .shl => origin.arguments = origin.arguments or (k > start and tt.ident(tags[k - 1])),
+                else => {},
+            };
+            try s.append(tags[k], s.input.tokens.text[k], origin);
         }
         if (f.tail) |prefix| {
             var origin = s.input.origin(end);

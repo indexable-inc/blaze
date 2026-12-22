@@ -397,6 +397,7 @@ pub const Fake = struct {
         \\#[proc_macro] pub fn again(i: S) -> S { i }
         \\#[proc_macro] pub fn broken(i: S) -> S { i }
         \\#[proc_macro_attribute] pub fn wrap(_: S, i: S) -> S { i }
+        \\#[proc_macro_attribute] pub fn derive(_: S, i: S) -> S { i }
         \\#[proc_macro_derive(Show, attributes(show, default))] pub fn derive_show(i: S) -> S { i }
     ;
     pub fn read(_: A, source: Str) anyerror!Str {
@@ -467,6 +468,11 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         },
         .{ "fn f() { #[derive(m::Show)] #[m::wrap] enum E { #[show] A, #[default] B } }", 2, &.{ "=> enum E { # [ show ] A , # [ default ] B }", "# [ m :: wrap ] enum E { # [ show ] A , # [ default ] B }" }, &.{} },
         .{ "#[m::wrap] struct A { #[show] a: u8 }", 1, &.{"=> struct A { # [ show ] a : u8 }"}, &.{"show"} },
+        // A name in scope comes before the compiler's own `derive`.
+        .{ "use m::derive; #[derive(B!, Copy)] struct A;", 1, &.{"B ! , Copy => struct A ;"}, &.{} },
+        .{ "#[derive(Clone, X!)] struct A; #[cfg(no)] mod n {} use m::derive; mod k { #[derive()] struct B; }", 1, &.{"Clone , X ! => struct A ;"}, &.{} },
+        .{ "#[cfg(no)] use m::derive; #[derive(m::Show)] struct A;", 1, &.{"struct A ;"}, &.{} },
+        .{ "mod n { pub use ::m::derive; } mod k { use super::n::derive; #[derive(B!)] #[m::wrap] pub struct A; }", 2, &.{ "B ! => # [ m :: wrap ] pub struct A ;", "=> pub struct A ;" }, &.{} },
         .{ "m::broken!{}", 1, &.{""}, &.{"broken panicked: no"} },
         .{ "#![recursion_limit = \"3\"] m::again!{}", 4, &.{ "", "", "", "" }, &.{"item macro call"} },
     }) |case| {
