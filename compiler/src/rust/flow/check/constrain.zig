@@ -218,13 +218,14 @@ pub fn Constraints(comptime Q: type) type {
         }
         const Parts = struct { captures: T, tys: []const Arg };
         /// What a closure holds and its signature. Each unnamed lifetime in them is
-        /// a hidden region of its own, except in the inputs of a signature with a
-        /// binder: those serve any lifetime.
+        /// a hidden region of its own, except in the inputs of a signature whose
+        /// binder nothing names: those serve any lifetime.
         fn filled(s: *S, w: *Fill, def: Def) !Parts {
             const c = try s.q.callable(def);
             const captures = try w.visit(c.captures);
-            const tys = try s.a.dupe(Arg, s.ts.items(s.ts.get(c.signature.sig).sig.tys));
-            for (tys, 1..) |*arg, i| if (i == tys.len or c.signature.regions == 0) {
+            const named = c.signature.bound != T.no_args;
+            const tys = try s.a.dupe(Arg, s.ts.items(if (named) c.signature.bound else s.ts.get(c.signature.sig).sig.tys));
+            for (tys, 1..) |*arg, i| if (named or i == tys.len or c.signature.regions == 0) {
                 arg.* = .of(.ty, try w.visit(arg.term()));
             };
             return .{ .captures = captures, .tys = tys };

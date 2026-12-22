@@ -62,7 +62,17 @@ pub const Generics = struct {
 };
 
 /// `sig` is a `ty.sig` under a binder of `regions`.
-pub const Signature = struct { regions: u32, sig: ty.Sig, constness: ty.Constness, has_self: bool, is_async: bool = false, implicit: u32 = 0 };
+pub const Signature = struct {
+    regions: u32,
+    sig: ty.Sig,
+    constness: ty.Constness,
+    has_self: bool,
+    is_async: bool = false,
+    implicit: u32 = 0,
+    /// Of a closure whose types come from a bound with a binder: its inputs and result
+    /// again, with the lifetimes that the binder names. `sig` has them erased.
+    bound: ty.List = .no_args,
+};
 
 pub const Callable = struct { kind: ty.ClosureKind, signature: Signature, captures: ty.List };
 pub const Coroutine = struct { kind: enum { future, gen, async_gen, plain }, resume_ty: ty.Term, yield_ty: ty.Term, output: ty.Term, fields: ty.List };
