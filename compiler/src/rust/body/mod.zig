@@ -199,6 +199,12 @@ test "rust.body expanded functions use item signatures" {
             \\impl<'a> Wrapper<'a> { pub fn helper(&self)->u32{*self.0} }
             \\struct Wrapper<'a>(&'a u32);
             \\fn generated(w:&Wrapper)->u32{Wrapper::helper(w)}
+            \\fn cast<T,U>(p:*mut T)->*mut U { p as *mut U }
+            \\fn addr(p:*const Pair)->usize { p as usize }
+            \\#[lang="unsize"] trait Widen<T:?S> {}
+            \\trait Parent {}
+            \\trait Child: Parent {}
+            \\fn up(p:&dyn Child)->&dyn Parent { p }
             \\fn qualified()->Pair{ <Pair as Build<u32>>::make(7) }
             ;
         }
@@ -244,5 +250,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(13, checked);
+    try std.testing.expectEqual(16, checked);
 }
