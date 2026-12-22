@@ -1,0 +1,102 @@
+//! Compiles the program of a build script with this compiler. It runs nothing: host/ starts what is made here, confined.
+const std = @import("std");
+const host = @import("../rust/host/mod.zig");
+const cache = @import("../rust/host/cache.zig");
+const session = @import("../rust/session.zig");
+const Unit = @import("../rust/package/mod.zig").Unit;
+const files = @import("files.zig");
+const commands = @import("commands.zig");
+const Library = @import("library.zig").Library;
+const WorkPool = @import("../fast/work_pool.zig").WorkPool;
+const Io = std.Io;
+const Dir = Io.Dir;
+const S = []const u8;
+const A = std.mem.Allocator;
+
+pub const Compiler = struct {
+    io: Io,
+    library: *const Library,
+    /// Keeps the machine code of functions from one program to the next.
+    code: S,
+    /// Holds the outputs of the scripts that ran before.
+    stored: S,
+    workers: ?*WorkPool,
+
+    /// Raise it when a program that is already stored may do something wrong, so
+    /// that every script is compiled again. A script's meaning does not depend on
+    /// this compiler, so its own build is not an input: naming it here would
+    /// compile every script again after each edit.
+    const version = "native-program-v1";
+
+    /// What changes the meaning of a program besides its own source.
+    pub fn digest(a: A) ![32]u8 {
+        var h = std.crypto.hash.Blake3.init(.{});
+        cache.add(&h, version);
+        cache.add(&h, try session.pinned(a));
+        return cache.finish(&h);
+    }
+
+    /// Writes the program of script `index` to `to`. Null, or why there is none. `scripts` and `macros` are what
+    /// the script's own libraries need.
+    pub fn compile(c: Compiler, a: A, units: []const Unit, index: usize, scripts: []const ?host.Output, macros: *const host.expander.Macros, to: S) !?S {
+        var plan = try session.Session.Plan.init(a, units, index);
+        plan.scripts = scripts;
+        plan.macros = macros;
+        var roots: std.ArrayList(S) = .empty;
+        try roots.append(a, c.stored);
+        for (plan.units, plan.needed) |unit, needed| if (needed) {
+            try roots.append(a, try Dir.cwd().realPathFileAlloc(c.io, unit.package.dir, a));
+            try roots.appendSlice(a, try host.modules.siblings(a, c.io, unit));
+        };
+        var front = try c.library.program(a);
+        _ = try files.build(&plan, &front, .{ .io = c.io, .roots = roots.items }, c.workers);
+        const db = try a.create(session.Database);
+        db.* = try front.queries(if (c.workers) |p| @intCast(p.threadCount()) else 1);
+        var why = Io.Writer.Allocating.init(a);
+        const made = try commands.program(a, c.io, c.code, commands.checked, db, plan.built[index].?, c.workers, &why.writer) orelse return why.written();
+        try made.image.write(a, c.io, to, made.product.entry, plan.units[index].crate_name);
+        return null;
+    }
+};
+
+pub const Cause = struct {
+    name: S,
+    /// The first function that it stops, with its file and line. Empty where the reason has none.
+    at: S = "",
+
+    pub fn format(c: Cause, w: *Io.Writer) Io.Writer.Error!void {
+        try w.writeAll(c.name);
+        if (c.at.len != 0) try w.print(" at {s}", .{c.at});
+    }
+};
+
+/// The causes in what `Compiler.compile` answers.
+pub fn causes(a: A, why: S) ![]const Cause {
+    var out: std.ArrayList(Cause) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, why, '\n');
+    const head = lines.next() orelse return error.NoReason;
+    while (lines.next()) |line| {
+        if (line[0] != ' ') {
+            const count = std.mem.findScalar(u8, line, ' ') orelse return error.NoReason;
+            try out.append(a, .{ .name = line[count + 1 ..] });
+        } else if (out.items.len == 0) return error.NoReason else {
+            const last = &out.items[out.items.len - 1];
+            if (last.at.len == 0) last.at = std.mem.trim(u8, line, " ");
+        }
+    }
+    if (out.items.len == 0) {
+        const at = std.mem.find(u8, head, "`: ") orelse return error.NoReason;
+        try out.append(a, .{ .name = head[at + 3 ..] });
+    }
+    return out.items;
+}
+
+test "project.host_program every refusal has a cause" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try t.expectEqualDeep(@as([]const Cause, &.{ .{ .name = "GapA", .at = "f  a.rs:1" }, .{ .name = "blocked by flow: B", .at = "g" } }), try causes(a, "not built: `x` cannot be built yet.\n2 GapA\n    f  a.rs:1\n    h\n1 blocked by flow: B\n    g\n"));
+    try t.expectEqualDeep(@as([]const Cause, &.{.{ .name = "GapC" }}), try causes(a, "not built: `x`: GapC\n"));
+    try t.expectError(error.NoReason, causes(a, ""));
+}

@@ -17,6 +17,8 @@ pub const cache = @import("../types/cache.zig");
 const Memo = @import("../types/solve/root.zig").Cache;
 
 /// The database over real crates; small tests bring a crate of their own.
+/// A definition's number leaves the crate this many.
+pub const most_crates = 1 << 11;
 pub const CrateDatabase = Database(@import("../names/crate.zig").Crate);
 
 pub fn Database(comptime Names: type) type {
@@ -66,7 +68,7 @@ pub fn Database(comptime Names: type) type {
             var total: usize = 0;
             for (counts, 0..) |n, i| {
                 offsets[i] = total;
-                if (n > 1 << 21 or i >= 1 << 11) return error.TooManyDefinitions;
+                if (n > 1 << 21 or i >= most_crates) return error.TooManyDefinitions;
                 total += n;
             }
             const own = total - if (base) |b| b.definitions.len else 0;
@@ -120,6 +122,7 @@ pub fn Database(comptime Names: type) type {
             checked: *const fn (*Worker, Def) Error!query.Stored,
             graph: *const fn (q: *Worker, d: Def, in_const: bool) Error!query.Stored,
             closures: *const fn (*Worker, Def) Error![]const @import("signature.zig").Closure,
+            held: *const fn (*Worker, Def) Error![]const @import("signature.zig").Held,
             revealed: *const fn (*Worker, Def) Error!ty.Ty,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
@@ -311,7 +314,11 @@ pub fn Database(comptime Names: type) type {
                 return (try cache.ask(q, d, .coroutine, query.Coroutine, @import("signature.zig").coroutine)).*;
             }
             pub fn held(q: *Q, d: Def) Error!ty.List {
-                return (try cache.ask(q, d, .held, ty.List, @import("signature.zig").held)).*;
+                return @import("signature.zig").held(q, d);
+            }
+            pub fn suspended(q: *Q, d: Def) Error![]const @import("signature.zig").Held {
+                const sig = @import("signature.zig");
+                return (try cache.ask(q, d, .suspended, []const sig.Held, sig.suspended)).*;
             }
             pub fn revealed(q: *Q, d: Def) Error!ty.Ty {
                 return (try cache.ask(q, d, .revealed, ty.Ty, @import("signature.zig").revealed)).*;

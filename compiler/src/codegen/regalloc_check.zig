@@ -127,7 +127,12 @@ pub const Input = struct {
         switch (in.f.insts.items(.op)[i]) {
             .syscall => return if (abi.link == NO) abi.volatiles else abi.volatiles & ~(@as(u64, 1) << @intCast(abi.link)),
             // The mask describes a return. Unwinding restores only what the convention preserves.
-            .call => if (!in.f.unwinds(i)) if (in.masks) |masks| if (!abi.x86 and callee < masks.len) return masks[callee] & 0x7ffff | @as(u64, 0xffff_ffff) << FP | abi.linker,
+            .call => if (!in.f.unwinds(i)) if (in.masks) |masks| if (!abi.x86 and callee < masks.len) {
+                // The result is the call's, also where the callee never returns and so writes none.
+                const ty = in.f.insts.items(.ty)[i];
+                const result: u64 = if (ty == .void or ty.isFloat()) 0 else if (ty.isPair()) 3 else 1;
+                return masks[callee] & 0x7ffff | result | @as(u64, 0xffff_ffff) << FP | abi.linker;
+            },
             else => {},
         }
         return abi.volatiles;

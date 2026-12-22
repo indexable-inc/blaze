@@ -73,6 +73,7 @@ pub fn encode(a: A, requests: []const Request, source: S, out_dir: ?S, reads: []
             try field(&out, a, u32, if (loc.parent) |id| @backingInt(id) else 0);
             try field(&out, a, u32, @backingInt(loc.source));
             for ([_]u64{ loc.start, loc.end, loc.line, loc.column }) |v| try field(&out, a, u64, v);
+            try field(&out, a, u32, loc.context);
         }
         try optional(&out, a, request.attribute);
         try blob(&out, a, request.input);
@@ -112,7 +113,7 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
         for (&globals) |*span| span.* = try r.handle(b.Span);
         const n = try r.number(u32);
         const placed = try r.flag();
-        if (placed and n > r.rest.len / 50) return error.TruncatedBridgeFrame;
+        if (placed and n > r.rest.len / 54) return error.TruncatedBridgeFrame;
         const spans = try mem.alloc(api.Location, if (placed) n else 0);
         for (spans) |*loc| {
             loc.file = try r.text();
@@ -126,6 +127,7 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
             loc.end = try r.number(u64);
             loc.line = try r.number(u64);
             loc.column = try r.number(u64);
+            loc.context = try r.number(u32);
         }
         var s = api.Server{ .a = mem, .spans = spans, .unplaced = n, .roots = base.roots, .env = base.env };
         const attr = !try r.flag();
@@ -141,6 +143,7 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
                 try field(&out, a, u32, @intCast(s.derived.items.len));
                 for (s.derived.items) |d| {
                     try field(&out, a, u32, @backingInt(d.place));
+                    try field(&out, a, u32, @backingInt(d.end));
                     try field(&out, a, u32, @backingInt(d.context));
                 }
                 try blob(&out, a, diagnostics);
@@ -183,11 +186,11 @@ pub const Reading = struct {
                 const frame = try r.take(try r.number(u64));
                 const sent = request.sent();
                 const count = try r.number(u32);
-                if (count > r.rest.len / 8) return error.TruncatedBridgeFrame;
+                if (count > r.rest.len / 12) return error.TruncatedBridgeFrame;
                 const derived = try a.alloc(api.Derived, count);
                 for (derived) |*d| {
-                    d.* = .{ .place = try r.handle(b.Span), .context = try r.handle(b.Span) };
-                    if (@backingInt(d.place) > sent or @backingInt(d.context) > sent) return error.UnknownBridgeSpan;
+                    d.* = .{ .place = try r.handle(b.Span), .end = try r.handle(b.Span), .context = try r.handle(b.Span) };
+                    if (@backingInt(d.place) > sent or @backingInt(d.end) > sent or @backingInt(d.context) > sent) return error.UnknownBridgeSpan;
                 }
                 try groups.validate(frame, sent + count);
                 break :blk .{ .expanded = .{ .frame = frame, .derived = derived, .diagnostics = try @import("diagnostics.zig").decode(a, try r.take(try r.number(u64)), sent + count) } };
@@ -221,13 +224,14 @@ test "rust.host answers of one batch stay apart, and a torn one is refused" {
     const one: b.Span = @fromBackingInt(1);
     const two: b.Span = @fromBackingInt(2);
     var bytes: [128]u8 = undefined;
-    // Handle 3 exists only through the derived pair.
+    // Handle 3 exists only through the derived span.
     const frame = try b.encode(&bytes, &.{.{ .ident = .{ .symbol = "a", .prefix = .normal, .span = @fromBackingInt(3) } }});
     try out.append(a, @backingInt(Status.panicked));
     try blob(&out, a, "no");
     try out.append(a, @backingInt(Status.expanded));
     try blob(&out, a, frame);
     try field(&out, a, u32, 1);
+    try field(&out, a, u32, 2);
     try field(&out, a, u32, 2);
     try field(&out, a, u32, 1);
     try blob(&out, a, try @import("diagnostics.zig").encode(a, &.{}));
@@ -237,7 +241,7 @@ test "rust.host answers of one batch stay apart, and a torn one is refused" {
     const requests: [4]Request = @splat(request);
     const got = try answers(a, out.items, &requests);
     try t.expectEqualStrings("no", got[0].panicked);
-    try t.expectEqualDeep(api.Derived{ .place = two, .context = one }, got[1].expanded.derived[0]);
+    try t.expectEqualDeep(api.Derived{ .place = two, .end = two, .context = one }, got[1].expanded.derived[0]);
     try t.expectEqualStrings("UnsupportedBridgeMethod span_join", got[2].refused);
     try t.expect(got[3] == .positions);
     for (0..out.items.len) |n| if (answers(a, out.items[0..n], &requests)) |_| return error.AcceptedTornAnswer else |_| {};

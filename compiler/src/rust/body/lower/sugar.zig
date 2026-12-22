@@ -355,9 +355,12 @@ pub fn awaitExpr(b: anytype, i: I, operand: I) Error!h.Node {
     const ready = try variant(b, i, .Ready, output.pat_id);
     const pending = try b.pushPat(i, .{ .path = .{ .path = try lang(b, .Pending), .value = .none } });
     const exit = try b.push(i, .{ .break_ = .{ .label = loop, .value = .of(output.value) } });
-    const suspend_ = try b.push(i, .{ .yield_ = .none });
-    const arms = try twoArms(b, ready, exit, pending, suspend_);
-    const body = try b.push(i, .{ .match = .{ .value = poll, .arms = arms, .source = .await_ } });
+    const arms = try twoArms(b, ready, exit, pending, try b.push(i, .{ .tuple = .{} }));
+    const match = try b.push(i, .{ .match = .{ .value = poll, .arms = arms, .source = .await_ } });
+    // What `poll` returned is gone before the coroutine suspends.
+    const stmt = try reserve(h.Stmt, b.a, &b.stmts, 1);
+    b.stmts.items[stmt] = .{ .expr = .{ .value = match, .semi = true } };
+    const body = try b.push(i, .{ .block = .{ .stmts = .{ .start = stmt, .len = 1 }, .tail = .of(try b.push(i, .suspend_)), .is_unsafe = false, .labelled = false } });
     b.exprs.items[@backingInt(loop)] = .{ .loop = .{ .body = body, .source = .loop } };
     const start = try reserve(h.Arm, b.a, &b.arms, 1);
     b.arms.items[start] = .{ .pat = slot.pat_id, .guard = .none, .body = loop };

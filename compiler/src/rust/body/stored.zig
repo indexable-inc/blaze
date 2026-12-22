@@ -281,13 +281,18 @@ pub fn copy(a: A, v: anytype) A.Error!@TypeOf(v) {
     }
 }
 
+/// The checked body of `owner`, for a question that has no answer without it.
+pub fn sound(q: *Worker, owner: Def) query.Error!*const Checked.Body {
+    return switch ((try checked(q, owner)).*) {
+        .body => |*b| b,
+        .fault => |f| q.report(owner, f.code.state(), @tagName(f.code)),
+        .refused => |r| q.failed(owner, r.err),
+    };
+}
+
 /// What items ask about closures: only the checked body of their owner knows it.
 pub fn closures(q: *Worker, owner: Def) query.Error![]const Closure {
-    const body = switch ((try checked(q, owner)).*) {
-        .body => |*b| b,
-        .fault => |f| return q.report(owner, f.code.state(), @tagName(f.code)),
-        .refused => |r| return q.failed(owner, r.err),
-    };
+    const body = try sound(q, owner);
     const out = try q.a.alloc(Closure, body.t.closures.len);
     for (body.t.closures, out) |cl, *slot| {
         const args = try q.a.alloc(ty.Arg, cl.captures.len);

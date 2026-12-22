@@ -305,7 +305,7 @@ fn Formed(comptime Q: type, comptime fields: bool) type {
 }
 
 /// `t: 'r` holds only when each component's does.
-fn component(ts: ty.Types, t: Term, part: Term, depth: u32) !bool {
+pub fn component(ts: ty.Types, t: Term, part: Term, depth: u32) !bool {
     if (t == part) return true;
     if (depth == 128) return error.FoldOverflow;
     switch (ts.get(t)) {
@@ -316,6 +316,18 @@ fn component(ts: ty.Types, t: Term, part: Term, depth: u32) !bool {
         },
         .tuple => |x| return any(ts, x.elems, part, depth),
         .adt => |x| return any(ts, x.args, part, depth),
+        // What its own binder binds constrains nothing, and is never the part that we look for.
+        .dynamic => |x| {
+            if (ts.flags(part).outer != 0) return false;
+            if (x.region == part) return true;
+            for (ts.items(x.preds)) |p| switch (ts.get(p.term())) {
+                .exists_trait => |v| if (try any(ts, v.args, part, depth)) return true,
+                .exists_projection => |v| if (try any(ts, v.args, part, depth) or v.term.sort != .const_ and try component(ts, v.term.term(), part, depth + 1)) return true,
+                else => {},
+            };
+            return false;
+        },
+        .fn_ptr => |x| return ts.flags(part).outer == 0 and try any(ts, ts.get(x.sig).sig.tys, part, depth),
         else => return false,
     }
 }

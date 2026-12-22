@@ -226,6 +226,7 @@ pub const Waits = struct {
     pub fn refill(w: *Waits, c: anytype) !void {
         const before = w.seen;
         const journal = c.table.journal.items;
+        const woken = w.ready.items.len;
         while (w.seen < journal.len) : (w.seen += 1) {
             const head = w.heads.fetchRemove(journal[w.seen]) orelse continue;
             var at = head.value;
@@ -234,6 +235,9 @@ pub const Waits = struct {
         if (w.seen != before) {
             for (w.restless.items) |i| try w.wake(c.a, i);
             w.restless.clearRetainingCapacity();
+            // Oldest first: with `E: From<F>` in scope, `E: From<?X>` takes F for ?X, but an earlier goal
+            // can say what ?X is, and then `impl From<T> for T` may be the one.
+            std.mem.sortUnstable(u32, w.ready.items[woken..], {}, std.sort.asc(u32));
         }
         for (c.pending.items) |goal| {
             if (comptime scope.supported(@TypeOf(c))) try c.scopes.record(c.a, goal);
@@ -304,7 +308,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
     const reads = s.closure_reads;
     const special = try @import("closure.zig").prove(c, s, g.pred);
     if (special != null and special.?.status == .yes) try s.oweGoal(g.pred, false);
-    const result = special orelse try proveGoal(c, s, g.pred);
+    const result = special orelse try s.prove(g.pred);
     switch (result.status) {
         .yes => {
             c.waits.slots.items[i].state = .done;
@@ -391,23 +395,6 @@ fn expand(c: anytype, s: anytype) !void {
         const wanted = try deferProjections(c, g.at, found.expected);
         if (!try eq(&c.table, actual, wanted)) return if (c.ts.tag(g.pred) == .is_projection) c.fault(g.at, .projection_mismatch, g.pred, .err) else c.fault(g.at, .unsatisfied_bound, g.pred, .err);
     }
-}
-
-// The result variable of one projection can be constrained by another
-// projection from the return type. Compare their values in the same environment.
-pub fn proveGoal(c: anytype, s: anytype, pred: T) anyerror!solver.Result {
-    const first = try s.prove(pred);
-    if (first.status == .yes or first.status == .overflow or c.ts.tag(pred) != .is_projection) return first;
-    var goal = c.ts.get(pred).is_projection;
-    if (goal.regions != 0 or goal.term.sort != .ty) return first;
-    var rhs = try c.table.resolve(goal.term.term());
-    const args = try c.table.resolve(goal.args);
-    if (first.status != .no or !c.ts.flags(rhs).has_alias) return first;
-    const settled = try s.normalize(&rhs);
-    if (settled.status == .ambiguous and !rhs.isLocal() and !args.isLocal()) return first;
-    if (settled.status != .yes) return settled;
-    goal.term = .of(.ty, rhs);
-    return s.prove(try c.ts.make(.{ .is_projection = goal }));
 }
 
 pub fn freshArgs(c: anytype, def: Def) !T {
@@ -601,7 +588,8 @@ fn passArgument(c: anytype, a: Expr, param: T, hint: T) !void {
     _ = try c.expr(a, c.table.shallow(param));
 }
 
-fn unsized(c: anytype, t: T) !bool {
+/// Such a type is only a hint for a value: `Box::new(if b { f } else { g })` for a `Box<dyn Fn()>`.
+pub fn unsized(c: anytype, t: T) !bool {
     var v = c.table.shallow(t);
     for (0..64) |_| switch (c.ts.get(v)) {
         .prim => |p| return p == .str,

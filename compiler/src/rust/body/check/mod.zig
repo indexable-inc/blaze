@@ -482,16 +482,20 @@ pub fn Context(comptime Q: type) type {
             c.expr_ty[@backingInt(e)] = value;
             return value;
         }
+        /// What the parts of an expression coerce to. No value has an unsized type, so the parts take
+        /// a type of their own and the whole coerces, as in `Box::new(f()?)` for a `Box<dyn Error>`.
+        pub fn demand(c: *C, expected: ?T) !?T {
+            return if (try calls.unsized(c, expected orelse return null)) null else expected;
+        }
+        /// A branch or a tail, which without a target still knows what is hoped for.
+        pub fn part(c: *C, e: E, expected: ?T, to: ?T) anyerror!T {
+            return if (to == null and expected != null) c.hinted(e, expected) else c.expr(e, expected);
+        }
         fn infer(c: *C, e: E, expected: ?T) anyerror!T {
             const i = @backingInt(e);
             switch (c.b.exprs[i]) {
-                .yield_ => |x| {
-                    if (x == .none and c.depth >= 2) {
-                        const parent = c.b.exprs[@backingInt(c.stack[c.depth - 2])];
-                        if (parent == .match and parent.match.source == .await_) return .unit;
-                    }
-                    return @import("coroutine.zig").yieldValue(c, e, x);
-                },
+                .yield_ => |x| return @import("coroutine.zig").yieldValue(c, e, x),
+                .suspend_ => return .unit,
                 .closure => |x| return @import("closure.zig").infer(c, e, x, expected),
                 .local => |l| {
                     if (c.lambda.scope) |closure| try closure.use(c, l, e);
@@ -505,8 +509,9 @@ pub fn Context(comptime Q: type) type {
                 .call => |x| return calls.call(c, e, x, expected),
                 .method => |x| return calls.method(c, e, x, expected),
                 .cast => |x| {
-                    const source = try c.expr(x.value, null);
                     const target = try c.written(x.ty, .{ .expr = e });
+                    const pointee = c.ts.tag(c.table.shallow(target)) == .fn_ptr;
+                    const source = try c.part(x.value, if (pointee) target else null, null);
                     const left = c.ts.get(c.table.shallow(source));
                     const right = c.ts.get(c.table.shallow(target));
                     if (right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer)) try c.casts.append(c.a, .{ source, target });
@@ -515,7 +520,8 @@ pub fn Context(comptime Q: type) type {
                     return target;
                 },
                 .block => |x| {
-                    const target = if (x.labelled) expected orelse try c.fresh(.general) else expected;
+                    const sized = try c.demand(expected);
+                    const target = if (x.labelled) sized orelse try c.fresh(.general) else sized;
                     if (x.labelled) try c.loops.append(c.a, .{ .label = e, .ty = target.? });
                     defer if (x.labelled) {
                         _ = c.loops.pop();
@@ -539,7 +545,7 @@ pub fn Context(comptime Q: type) type {
                     };
                     if (x.with) |with| try scope.enter(c, e, with);
                     defer if (x.with != null) scope.leave(c);
-                    if (x.tail.unwrap()) |tail| return c.expr(tail, target);
+                    if (x.tail.unwrap()) |tail| return if (x.labelled) c.expr(tail, target) else c.part(tail, expected, target);
                     if (x.labelled) {
                         if (!diverges) try c.exitValue(e, .none, target.?);
                         if (c.loops.items[c.loops.items.len - 1].used or !diverges) return target.?;
@@ -549,13 +555,13 @@ pub fn Context(comptime Q: type) type {
                 .if_ => |x| {
                     _ = try c.expr(x.cond, .bool);
                     if (x.else_.unwrap()) |other| {
-                        if (expected) |target| {
+                        if (try c.demand(expected)) |target| {
                             _ = try c.expr(x.then, target);
                             _ = try c.expr(other, target);
                             return target;
                         }
-                        const first = try c.expr(x.then, null);
-                        const second = try c.expr(other, null);
+                        const first = try c.part(x.then, expected, null);
+                        const second = try c.part(other, expected, null);
                         var both: Join = .{ .ty = first };
                         try both.add(c, other, second);
                         _ = try ops.coerce(c, x.then, first, both.ty);
@@ -573,27 +579,28 @@ pub fn Context(comptime Q: type) type {
                 .match => |x| {
                     const v = try c.expr(x.value, null);
                     var joined: Join = .{};
+                    const target = try c.demand(expected);
                     const arms = c.b.list(x.arms);
                     var covered: @import("../unions.zig").Covered = .{};
                     for (arms) |arm| {
                         try scrutinee(c, arm.pat, x.value, v);
                         if (c.union_patterns) try covered.arm(c, arm);
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
-                        const value = try c.expr(arm.body, expected);
-                        if (expected == null) try joined.add(c, arm.body, value);
+                        const value = try c.part(arm.body, expected, target);
+                        if (target == null) try joined.add(c, arm.body, value);
                     }
                     if (c.lambda.scope) |closure| {
                         const pats = try c.a.alloc(h.Pat, arms.len);
                         for (pats, arms) |*to, arm| to.* = arm.pat;
                         try closure.patterns.put(c.a, x.value, pats);
                     }
-                    if (expected == null) for (arms) |arm| {
+                    if (target == null) for (arms) |arm| {
                         _ = try ops.coerce(c, arm.body, c.expr_ty[@backingInt(arm.body)], joined.ty);
                     };
-                    return if (arms.len == 0) .never else expected orelse joined.ty;
+                    return if (arms.len == 0) .never else target orelse joined.ty;
                 },
                 .loop => |x| {
-                    try c.loops.append(c.a, .{ .label = e, .ty = expected orelse try c.fresh(.general) });
+                    try c.loops.append(c.a, .{ .label = e, .ty = try c.demand(expected) orelse try c.fresh(.general) });
                     _ = try c.expr(x.body, .unit);
                     const frame = c.loops.pop().?;
                     return if (frame.used) frame.ty else .never;
@@ -630,7 +637,8 @@ const FieldMap = IdMap(FieldKey, u32);
 
 pub fn fields(c: anytype, d: ids.Def) ![]const ids.Def {
     const adt = try c.q.adt(d);
-    if (adt.kind == .enum_) return error.EnumProjection;
+    // Only a match names a variant's field.
+    if (adt.kind == .enum_) return &.{};
     return indexFields(c, d, adt.variants[0].fields);
 }
 
@@ -680,9 +688,10 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     if (comptime !@hasDecl(@TypeOf(c.q.*), "name")) return error.RecordFacts;
     const path = x.path;
     if (path.rest.len > 1 or path.args.len > 1) return error.RecordPath;
-    var fixed: ?T = null;
     const associated = @import("associated.zig");
-    const target = switch (path.base) {
+    var fixed: ?T = try associated.record(c, e, path);
+    const rest: []const ids.Symbol = if (fixed == null) path.rest else &.{};
+    const target = if (fixed) |v| c.ts.get(v).adt.def else switch (path.base) {
         .res => |r| switch (r) {
             .def => |item| item,
             .self_type, .self_constructor => |impl| blk: {
@@ -698,7 +707,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
             inline else => |l| c.q.lang(l) orelse return error.MissingLangItem,
         },
         .expected => blk: {
-            fixed = try omitted.adt(c, c.b.expr_origins[@backingInt(e)], path.rest, expected);
+            fixed = try omitted.adt(c, c.b.expr_origins[@backingInt(e)], rest, expected);
             break :blk c.ts.get(fixed.?).adt.def;
         },
         else => return error.RecordQualification,
@@ -724,12 +733,12 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     if (expected) |hint| _ = try types.relate.eq(&c.table, result, hint);
     try calls.bounds(c, e, d, args);
     const variant = if (adt.kind == .enum_) blk: {
-        const name = if (path.rest.len == 1) path.rest[0] else if (c.q.kind(target) == .variant) c.q.name(target) else return error.RecordVariant;
+        const name = if (rest.len == 1) rest[0] else if (c.q.kind(target) == .variant) c.q.name(target) else return error.RecordVariant;
         if (!(try c.indexed.getOrPut(c.a, d)).found_existing) {
             for (adt.variants, 0..) |v, j| try c.field_index.put(c.a, .{ .owner = d, .name = c.q.name(v.def) }, @intCast(j));
         }
         break :blk adt.variants[c.field_index.get(.{ .owner = d, .name = name }) orelse return error.RecordVariant];
-    } else if (path.rest.len == 0) adt.variants[0] else return error.RecordAssociated;
+    } else if (rest.len == 0) adt.variants[0] else return error.RecordAssociated;
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = variant.def, .args = args } };
     const fs = try indexFields(c, variant.def, variant.fields);
     if (adt.kind != .struct_ and x.base != .none) return error.NonStructUpdate;

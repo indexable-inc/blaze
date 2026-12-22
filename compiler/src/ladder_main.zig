@@ -2,6 +2,22 @@
 //! the rest of the compiler, so an optimised build takes seconds.
 const std = @import("std");
 
+const parts = @import("ladder/parts.zig");
+
+/// A crash in a scoring worker names its crate first.
+pub const panic = std.debug.FullPanic(struct {
+    fn call(message: []const u8, address: ?usize) noreturn {
+        parts.died();
+        std.debug.defaultPanic(message, address);
+    }
+}.call);
+pub const debug = struct {
+    pub fn handleSegfault(address: ?usize, name: []const u8, context: ?std.debug.CpuContextPtr) noreturn {
+        parts.died();
+        std.debug.defaultHandleSegfault(address, name, context);
+    }
+};
+
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
