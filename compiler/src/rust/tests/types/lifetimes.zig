@@ -59,6 +59,8 @@ const sound = [_][]const u8{
     "fn f<'a,'b>(x:&'a u8,y:&'b u8){inv(&mut {x},&mut {y})} fn inv<A:Pair<B>,B>(_:&mut A,_:&mut B){}",
     "fn f<'a>(x:&'a u8,y:&'a u8)->&'a u8{lk(x,y)} trait Lk<'a,'b>{} impl<'a> Lk<'a,'a> for u8{} fn lk<'a,'b>(x:&'a u8,y:&'b u8)->&'a u8 where u8:Lk<'a,'b>{loop{}}",
     "fn f<'a>(x:&'a u8)->&'a u8{lk(x)} trait Lk<'a,'b>{} impl<'a> Lk<'a,'a> for u8{} fn lk<'a,'b>(x:&'a u8)->&'b u8 where u8:Lk<'a,'b>{loop{}}",
+    "fn f<T:'static>(x:&'static T) where for<'b> &'b T:Mb,<&'static T as Mb>::X:Sized{let y:<&'static T as Mb>::X=loop{};} trait Mb{type X:?Sized;}",
+    "fn f(x:&'static u8){sup(x)} trait Sp<'a>:'a{} fn sup<'s>(x:&'s u8) where dyn for<'x> Sp<'x>+'s:Sp<'static>{}",
 };
 const broken = [_][]const u8{
     "fn f(x:&u8){need(x)}",
@@ -110,6 +112,8 @@ const broken = [_][]const u8{
     "fn f(x:&u8){prs(x)} fn prs<T:Pair<&'static u8>>(_:T){}",
     "fn f<'a,'b>(x:&'a u8,y:&'b u8)->&'a u8{lk(x,y)} trait Lk<'a,'b>{} impl<'a> Lk<'a,'a> for u8{} fn lk<'a,'b>(x:&'a u8,y:&'b u8)->&'a u8 where u8:Lk<'a,'b>{loop{}}",
     "fn f<'a>(x:&'a u8)->&'static u8{lk(x)} trait Lk<'a,'b>{} impl<'a> Lk<'a,'a> for u8{} fn lk<'a,'b>(x:&'a u8)->&'b u8 where u8:Lk<'a,'b>{loop{}}",
+    "fn f<'a,T:'static>(x:&'a T) where for<'b> &'b T:Mb,<&'static T as Mb>::X:Sized{let y:<&'a T as Mb>::X=loop{};} trait Mb{type X:?Sized;}",
+    "fn f(x:&u8){sup(x)} trait Sp<'a>:'a{} fn sup<'s>(x:&'s u8) where dyn for<'x> Sp<'x>+'s:Sp<'static>{}",
 };
 
 fn verdict(row: []const u8) !bool {

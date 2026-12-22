@@ -780,6 +780,7 @@ pub fn Constraints(comptime Q: type) type {
             const items = s.ts.items(args);
             const self = items[0].term();
             const lang = s.q.langOf(tr);
+            if (lang != null and lang.? == .sized) return s.sized(self, 0);
             if (outlives.indifferent(lang)) return;
             const erased = try s.erase(args);
             switch (try s.find(s.env, .is_trait, tr, erased)) {
@@ -799,7 +800,13 @@ pub fn Constraints(comptime Q: type) type {
             };
             switch (s.ts.get(self)) {
                 .alias, .dynamic => switch (try s.find(try s.own(self), .is_trait, tr, erased)) {
-                    .one => |p| return s.equate(s.ts.get(p).is_trait.args, args),
+                    .one => |p| {
+                        try s.equate(s.ts.get(p).is_trait.args, args);
+                        // An object is an implementor too: it owes what `trait P: 'a` asks of one.
+                        if (s.ts.tag(self) == .dynamic) for (try s.q.superPredicates(tr)) |sup|
+                            if (s.ts.tag(sup) == .outlives_ty) try s.prove(try fold.subst(s.ts, sup, args), depth + 1);
+                        return;
+                    },
                     .several => return s.lose(&.{args}),
                     .nothing => {},
                 },
@@ -809,6 +816,35 @@ pub fn Constraints(comptime Q: type) type {
             if (lang) |item| if (item == .copy or item == .clone) return s.parts(tr, self, depth + 1);
             // A proof that is no impl can only fix the trait's own arguments.
             for (items[1..]) |arg| if (!try s.quiet(arg.term())) return s.lose(&.{args});
+        }
+
+        /// A projection declared `?Sized` can have a size for some lifetimes only.
+        fn sized(s: *S, t: T, depth: usize) anyerror!void {
+            if (!s.ts.flags(t).has_alias or try s.quiet(t)) return;
+            if (depth == max_depth) return s.lose(&.{t});
+            switch (s.ts.get(t)) {
+                .alias => {
+                    const tr = s.q.lang(.sized) orelse return;
+                    const args = try s.ts.list(&.{.of(.ty, t)});
+                    const erased = try s.erase(args);
+                    if (try s.find(try s.own(t), .is_trait, tr, erased) != .nothing) return;
+                    switch (try s.find(s.env, .is_trait, tr, erased)) {
+                        .one => |p| try s.equate(s.ts.get(p).is_trait.args, args),
+                        .several => try s.lose(&.{args}),
+                        .nothing => {},
+                    }
+                },
+                .tuple => |v| {
+                    const elems = s.ts.items(v.elems);
+                    if (elems.len != 0) try s.sized(elems[elems.len - 1].term(), depth + 1);
+                },
+                .adt => |v| {
+                    const info = try s.q.adt(v.def);
+                    if (info.kind != .struct_ or info.variants[0].fields.len == 0) return;
+                    try s.sized(try s.field(t, 0, @intCast(info.variants[0].fields.len - 1), null), depth + 1);
+                },
+                else => {},
+            }
         }
 
         /// The language proves these part by part.
@@ -1558,6 +1594,7 @@ pub fn Constraints(comptime Q: type) type {
         }
 
         fn walk(s: *S) !void {
+            for (s.locals) |t| try s.sized(t, 0);
             for (s.b.blocks, 0..) |block, i| {
                 const r = block.statements;
                 for (s.b.statements[r.start..][0..r.len], r.start..) |st, at| {
