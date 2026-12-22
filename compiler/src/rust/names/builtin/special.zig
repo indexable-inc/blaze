@@ -253,9 +253,9 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
     try t.expectEqualStrings("marked", diag.events.items[0].value.syntax);
     const events = diag.events.items[1..];
     try t.expectEqual(4, events.len);
-    try t.expectEqualStrings("emit", c.text(c.row(events[0].value.expansion).name));
+    try t.expectEqualStrings("emit", c.text(c.column(events[0].value.expansion, .name)));
     try t.expectEqualStrings("name + 2", events[1].value.syntax);
-    try t.expectEqualStrings("trace_it", c.text(c.row(events[2].value.expansion).name));
+    try t.expectEqualStrings("trace_it", c.text(c.column(events[2].value.expansion, .name)));
     try t.expectEqualStrings("outside", events[3].value.syntax);
 }
 

@@ -247,7 +247,7 @@ pub const Crate = struct {
         if (name == c.table.self_kw) return c.table.root;
         if (c.table.externs.get(name)) |root| return root;
         for (c.options.libraries) |lib| {
-            if (lib.row(lib.table.root).name != name) continue;
+            if (lib.column(lib.table.root, .name) != name) continue;
             try c.borrow(lib);
             return lib.table.root;
         }
@@ -264,11 +264,11 @@ pub const Crate = struct {
         var pos = owner;
         var scope_id = c.scope(owner);
         while (scope_id != c.table.root) {
-            if (c.row(scope_id).name == .empty) {
+            if (c.column(scope_id, .name) == .empty) {
                 if (c.previous(scope_id, pos, name)) |d| return d;
-                pos = c.row(scope_id).parent;
+                pos = c.column(scope_id, .parent);
             }
-            scope_id = c.scope(c.row(scope_id).parent);
+            scope_id = c.scope(c.column(scope_id, .parent));
         }
         return c.previous(.none, pos, name);
     }
@@ -301,9 +301,12 @@ pub const Crate = struct {
     pub fn home(c: *const Crate, d: Def) *const Crate {
         return if (d.owner() == c.options.id) c else c.foreign.items[d.crate].?;
     }
-    /// Inline, so that a caller which wants one column loads one column.
-    pub inline fn row(c: *const Crate, d: Def) defs.Row {
+    pub fn row(c: *const Crate, d: Def) defs.Row {
         return c.home(d).rows.get(d.index);
+    }
+    /// One field of the row, without a copy of the rest.
+    pub inline fn column(c: *const Crate, d: Def, comptime field: std.meta.FieldEnum(defs.Row)) @FieldType(defs.Row, @tagName(field)) {
+        return c.home(d).rows.items(field)[d.index];
     }
     pub fn children(c: *const Crate, d: Def) []const Def {
         const h = c.home(d);
@@ -325,7 +328,7 @@ pub const Crate = struct {
         if (item.owner() == c.options.id) return null;
         const h = c.home(item);
         var d = item;
-        while (d != Def.none) : (d = h.row(d).parent) switch (h.metadata.items[d.index].stability) {
+        while (d != Def.none) : (d = h.column(d, .parent)) switch (h.metadata.items[d.index].stability) {
             .inherited => {},
             .stable => return null,
             .unstable => |feature| return if (c.enables(feature)) null else feature,
@@ -536,7 +539,7 @@ pub const Crate = struct {
     }
     /// The expansion that wrote a block's first token.
     fn wrote(c: *const Crate, block: Def) ids.Context {
-        const at = c.row(block).place;
+        const at = c.column(block, .place);
         return c.view(at.buffer).tokens.context(@backingInt(c.ast(at.buffer).token(at.node)));
     }
     /// The name under which `scope` keeps what `token` declares or looks for. A name that an opaque
@@ -580,7 +583,7 @@ pub const Crate = struct {
             if (@import("collect.zig").transparency(c, d) == .@"opaque") {
                 // What this expansion wrote into the blocks around precedes its definition site.
                 var around = scope_id;
-                while (!global and around != c.table.root and c.row(around).name == .empty) : (around = c.scope(c.row(around).parent)) {
+                while (!global and around != c.table.root and c.column(around, .name) == .empty) : (around = c.scope(c.column(around, .parent))) {
                     const written = seg[0];
                     seg[0] = try c.hygienic(around, p, tok);
                     defer seg[0] = written;
@@ -735,7 +738,7 @@ pub const Crate = struct {
                 for (c.table.names(d)) |key| {
                     if (key.ns != .types) continue;
                     const res = c.table.resolve(d, .types, &.{key.name}, .scope) orelse continue;
-                    if (res.res == .def and c.row(res.res.def).kind == .trait) try traits_list.append(c.a, res.res.def);
+                    if (res.res == .def and c.column(res.res.def, .kind) == .trait) try traits_list.append(c.a, res.res.def);
                 }
                 if (i != 0 and c.rows.items(.name)[i] == .empty) {
                     const inherited = c.traits.get(c.scope(parents[i])).?;
@@ -753,7 +756,7 @@ pub const Crate = struct {
                     for (c.table.names(prelude)) |key| {
                         if (key.ns != .types) continue;
                         const res = c.lookup(prelude, .types, key.name) orelse continue;
-                        if (res == .def and c.row(res.def).kind == .trait and std.mem.indexOfScalar(Def, traits_list.items, res.def) == null) try traits_list.append(c.a, res.def);
+                        if (res == .def and c.column(res.def, .kind) == .trait and std.mem.indexOfScalar(Def, traits_list.items, res.def) == null) try traits_list.append(c.a, res.def);
                     }
                 }
                 try c.traits.put(c.a, d, traits_list.items);
@@ -802,13 +805,13 @@ pub fn build(a: A, o: Options) !Crate {
             const prelude_def = lib.table.prelude orelse continue;
             if (prelude_def.owner() != lib.options.id) continue;
             try c.borrow(lib);
-            const provider = lib.row(lib.table.root).name;
+            const provider = lib.column(lib.table.root, .name);
             try c.table.external(provider, lib.table.root);
             // Edition 2015 use paths begin at the injected extern in the root.
             if (o.edition == .rust2015 and flags.no_std == meta.no_core)
                 try c.table.define(root, .types, provider, lib.table.root, .{ .restricted = root });
             {
-                const parent = lib.row(prelude_def).parent;
+                const parent = lib.column(prelude_def, .parent);
                 const edition = try c.intern(try std.mem.concat(a, u8, &.{ "rust_", o.edition.name() }));
                 if (lib.lookup(parent, .types, edition)) |r| {
                     if (r != .def) return error.InvalidPrelude;
@@ -842,8 +845,8 @@ test "rust.names crate resolves an expanded item in a signature and a parameter 
     try std.testing.expectEqual(3, c.children(c.table.root).len);
     try std.testing.expectEqual(5, c.resolved);
     const s = try c.intern("A");
-    try std.testing.expectEqual(defs.Kind.struct_, c.row(c.lookup(c.table.root, .types, s).?.def).kind);
-    try std.testing.expectEqual(defs.Kind.constructor, c.row(c.lookup(c.table.root, .values, s).?.def).kind);
+    try std.testing.expectEqual(defs.Kind.struct_, c.column(c.lookup(c.table.root, .types, s).?.def, .kind));
+    try std.testing.expectEqual(defs.Kind.constructor, c.column(c.lookup(c.table.root, .values, s).?.def, .kind));
 }
 
 test "rust.names prelude, module attributes, opaque expressions and exported constructors" {

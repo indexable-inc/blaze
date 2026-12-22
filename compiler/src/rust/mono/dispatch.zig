@@ -62,7 +62,7 @@ pub fn tracked(q: *Worker, d: Def) !bool {
 
 /// Where a function reports its caller when it is called through a pointer: its own first token after the attributes.
 pub fn definitionSite(q: *Worker, d: Def) code.constants.Site {
-    const place = q.db.crates[d.crate].row(d).place;
+    const place = q.db.crates[d.crate].column(d, .place);
     return .{ .crate = d.crate, .origin = .{ .place = place, .token = q.src(d, place).tree.token(place.node) } };
 }
 
@@ -127,8 +127,8 @@ pub const Dispatch = struct {
             const crate = q.db.crates[n];
             const runtime = try panicRuntime(q, crate, queue.panic);
             for (crate.langItems()) |item| {
-                const parent = crate.row(item.def).parent;
-                if (parent != Def.none and crate.row(parent).kind == .foreign_mod) try self.hooks.put(queue.a, item.def, item.name);
+                const parent = crate.column(item.def, .parent);
+                if (parent != Def.none and crate.column(parent, .kind) == .foreign_mod) try self.hooks.put(queue.a, item.def, item.name);
             }
             for (crate.rows.items(.kind), 0..) |kind, i| {
                 if (kind != .fn_ and kind != .static) continue;

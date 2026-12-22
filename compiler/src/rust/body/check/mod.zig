@@ -381,7 +381,7 @@ pub fn Context(comptime Q: type) type {
                     c.failure = result.faults[0];
                     return error.Reported;
                 }
-                const p = c.q.row(child.b.owner).place;
+                const p = c.q.column(child.b.owner, .place);
                 try c.q.expectConst(child.b.owner, p.node, try child.finish(child.output));
             }
             try @import("operator.zig").decide(c);

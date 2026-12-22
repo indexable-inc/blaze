@@ -186,7 +186,7 @@ pub fn reflectable(ts: ty.Types, q: anytype, t: T) !?bool {
             // A reference to a packed field can be unaligned.
             if (adt.kind != .struct_ or adt.repr.pack != null) return false;
             if ((try q.marks(x.def)).contains(.reflect)) return true;
-            for (adt.variants[0].fields) |f| if (q.row(f).vis != .public) return false;
+            for (adt.variants[0].fields) |f| if (q.column(f, .vis) != .public) return false;
             return true;
         },
         .param, .placeholder, .alias, .infer => return null,

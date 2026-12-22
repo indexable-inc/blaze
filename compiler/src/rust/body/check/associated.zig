@@ -188,7 +188,7 @@ fn inScope(c: anytype, at: Expr, name: ids.Symbol) ![]const Def {
     cached.value_ptr.* = &.{};
     const parents = c.q.traitsWithMember(name);
     if (parents.len == 0) return parents;
-    const traits = if (block.len != 0) block else c.q.traitsInScope(c.q.row(c.b.owner).place);
+    const traits = if (block.len != 0) block else c.q.traitsInScope(c.q.column(c.b.owner, .place));
     const entry = try c.scope.getOrPut(c.a, traits.ptr);
     const set = entry.value_ptr;
     if (!entry.found_existing) {
@@ -752,7 +752,7 @@ fn constant(c: anytype, def: Def, expected: T) !T {
         .anon_const => {
             // Its owner can be written in another buffer than an argument that a macro expanded to.
             var context: @import("../../items/context.zig").Context = .{};
-            return @import("../../items/lower.zig").constant(c.q, def, &context, c.q.row(def).place.node, expected);
+            return @import("../../items/lower.zig").constant(c.q, def, &context, c.q.column(def, .place).node, expected);
         },
         else => return error.ExplicitConstArgument,
     }

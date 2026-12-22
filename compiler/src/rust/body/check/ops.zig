@@ -504,7 +504,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         .yield_, .suspend_, .inline_for, .downcast, .zero_sized => return error.BodyExpressionDispatch,
         .closure => return error.BodyExpressionDispatch,
         .repeat => |x| {
-            const place_ = c.q.row(x.len).place;
+            const place_ = c.q.column(x.len, .place);
             const inferred = c.q.node(x.len) == .expr_infer;
             if (!inferred) _ = try c.anonymous(x.len, .usize);
             const raw = if (inferred) try c.table.fresh(.const_, .general) else blk: {

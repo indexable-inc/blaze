@@ -40,7 +40,7 @@ const Run = struct {
             try out.print(a, "{t} {s} {s} {s} {any} {d}\n", .{ f.cause, f.reason, f.left, f.right, f.certain, if (at) |x| x.offset else 0 });
         }
         var bodies: std.ArrayList(u8) = .empty;
-        for (past.bodies) |d| if (c.row(d).parent != Def.none) try bodies.print(a, "{s}{s}", .{ if (bodies.items.len == 0) "" else " ", try path(mem, &db, d) });
+        for (past.bodies) |d| if (c.column(d, .parent) != Def.none) try bodies.print(a, "{s}{s}", .{ if (bodies.items.len == 0) "" else " ", try path(mem, &db, d) });
         if (past.left) |x| past.left = try a.dupe(u8, x);
         past.bodies = &.{};
         return .{ .status = found.status(), .report = out.items, .past = past, .bodies = bodies.items };
@@ -50,7 +50,7 @@ const Run = struct {
         const row = c.row(d);
         const own = if (row.name == .empty) @tagName(row.kind) else c.symbols.get(row.name);
         const up = row.parent;
-        return if (c.row(up).parent == Def.none) own else std.fmt.allocPrint(a, "{s}.{s}", .{ try path(a, db, up), own });
+        return if (c.column(up, .parent) == Def.none) own else std.fmt.allocPrint(a, "{s}.{s}", .{ try path(a, db, up), own });
     }
     /// What the next check starts from.
     fn left(r: *const Run, a: A, before: []align(16) const u8) ![]align(16) const u8 {

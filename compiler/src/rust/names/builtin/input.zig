@@ -105,7 +105,7 @@ fn legacyPanic(c: *Crate, h: *const Crate, v: tt.View, key: []const u8, start: u
     const id: Diagnostic = .{ .owner = h.options.id, .name = name };
     const d = c.builtins.legacy.get(id) orelse blk: {
         for (h.diagnosticItems()) |item| {
-            if (item.name != name or h.row(item.def).kind != .macro) continue;
+            if (item.name != name or h.column(item.def, .kind) != .macro) continue;
             try c.builtins.legacy.put(c.a, id, item.def);
             break :blk item.def;
         }
@@ -182,7 +182,7 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
                 args.?.texts = texts;
             };
             try c.direct.put(c.a, b.mark(), callee);
-            try b.one(.ident, c.row(callee).name, start);
+            try b.one(.ident, c.column(callee, .name), start);
             try b.one(.l_paren, .empty, start);
             if (shown) |last| {
                 try b.one(.amp, .empty, msg);
@@ -329,7 +329,7 @@ fn eager(c: *Crate, scope: ids.Def, p: Place, d: ids.Def, v: tt.View, first: u32
         }
     }
     if (depth >= @import("../../recursion.zig").ofCrate(c)) return error.EagerRecursionLimit;
-    const name = if (c.home(d).metadata.items[d.index].builtin) |key| c.text(if (key == .empty) c.row(d).name else key) else "";
+    const name = if (c.home(d).metadata.items[d.index].builtin) |key| c.text(if (key == .empty) c.column(d, .name) else key) else "";
     if (name.len == 0 or std.mem.eql(u8, name, "cfg_select") or (scalar and std.mem.eql(u8, name, "cfg"))) {
         var needs: @import("../cfg.zig").Needs = .{};
         const out = if (name.len != 0)

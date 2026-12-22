@@ -281,7 +281,7 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
         if (f.why) |why| {
             // Its code met the refused field after the queries had run.
             refused += 1;
-            try t.expectEqualStrings(if (std.mem.indexOfScalar(u8, "mn", session.symbols.get(root.row(f.def).name)[0]) == null) "E0107" else "refused name", session.symbols.get(why.reason));
+            try t.expectEqualStrings(if (std.mem.indexOfScalar(u8, "mn", session.symbols.get(root.column(f.def, .name))[0]) == null) "E0107" else "refused name", session.symbols.get(why.reason));
         } else if (std.mem.startsWith(u8, f.reason, "ConstantPanics")) {
             panics += 1;
             try t.expect(std.mem.endsWith(u8, f.reason, "::V<u16>"));
