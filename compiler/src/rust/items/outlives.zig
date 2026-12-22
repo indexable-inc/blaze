@@ -17,6 +17,10 @@ pub fn inferred(q: anytype, d: Def) query.Error![]const ty.Pred {
     return outlives.inferred(q, d) catch |err| return @import("coherence.zig").propagate(q, d, err);
 }
 
+pub fn result(q: anytype, d: Def) query.Error![]const outlives.Bound {
+    return outlives.formed(q.types, q, d, true) catch |err| return @import("coherence.zig").propagate(q, d, err);
+}
+
 /// Null when everything holds; otherwise rustc's code, or what blaze cannot decide.
 pub fn check(q: anytype, d: Def) !?Reason {
     var c: Checker(@TypeOf(q)) = .{ .q = q, .ts = q.types, .owner = d };

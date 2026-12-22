@@ -138,7 +138,7 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
                     .index, .unary => if (c.resolution[@backingInt(at)] == .item) c.resolution[@backingInt(at)].item.def else o.def,
                     else => o.def,
                 } else o.def;
-                for (try outlives.formed(c.ts, c.q, def, comptime @hasDecl(@TypeOf(c.q.*), "adt"))) |b| {
+                for (if (comptime @hasDecl(@TypeOf(c.q.*), "resultOutlives")) try c.q.resultOutlives(def) else try outlives.formed(c.ts, c.q, def, false)) |b| {
                     if (try outlives.judge(c.ts, c.q, env, &c.table.closures, try fold.subst(c.ts, b.subject, args), b.bound) == .proved) continue;
                     try out.put(c.a, .{ .at = o.at orelse return error.OutlivesUnplaced, .def = def, .need = .result, .args = args, .subject = .err, .bound = .re_erased }, {});
                     break;
@@ -623,8 +623,8 @@ fn demands(c: anytype, at: Expr, def: Def, args: T, called: bool) !void {
         }
         try c.pending.append(c.a, .{ .at = at, .pred = goal });
     }
-    if (comptime @hasDecl(@TypeOf(c.q.*), "adt")) switch (c.q.kind(def)) {
-        .fn_, .assoc_fn => if ((try outlives.formed(c.ts, c.q, def, true)).len != 0)
+    if (comptime @hasDecl(@TypeOf(c.q.*), "resultOutlives")) switch (c.q.kind(def)) {
+        .fn_, .assoc_fn => if ((try c.q.resultOutlives(def)).len != 0)
             try c.table.owed.append(c.table.a, .{ .at = at, .def = def, .need = .result, .args = args }),
         else => {},
     };

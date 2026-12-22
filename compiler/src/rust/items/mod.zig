@@ -402,6 +402,10 @@ pub fn Database(comptime Names: type) type {
             pub fn inferredOutlives(q: *Q, d: Def) Error![]const ty.Pred {
                 return (try cache.ask(q, d, .inferredOutlives, @import("outlives.zig").inferred)).*;
             }
+            /// See `formed` in `types/outlives.zig`.
+            pub fn resultOutlives(q: *Q, d: Def) Error![]const @import("../types/outlives.zig").Bound {
+                return (try cache.ask(q, d, .resultOutlives, @import("outlives.zig").result)).*;
+            }
             pub fn unsizedTail(q: *Q, d: Def) Error!bool {
                 return (try cache.ask(q, d, .unsizedTail, @import("tail.zig").unsizedTail)).*;
             }
