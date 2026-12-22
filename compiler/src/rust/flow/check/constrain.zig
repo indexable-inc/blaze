@@ -701,6 +701,8 @@ pub fn Constraints(comptime Q: type) type {
             if (entry.found_existing) return s.equate(t, entry.value_ptr.*);
             // A bound can name the type itself, so the value comes first.
             entry.value_ptr.* = t;
+            // Its user sees only the bounds, so nothing else asks whether it is well formed.
+            try s.formed(t, 0);
             const own_args = try query.front(s.q, s.ts, def, args);
             var from: std.ArrayList(Node) = .empty;
             for (s.ts.items(own_args)) |arg| if (arg.sort == .region) {
@@ -1364,7 +1366,7 @@ pub fn Constraints(comptime Q: type) type {
                 .alias, .dynamic => switch (try s.find(try s.own(self), .is_trait, tr, erased)) {
                     .one => |p| {
                         try s.equate(s.ts.get(p).is_trait.args, args);
-                        // An object is an implementor too: it owes what `trait P: 'a` and `type I: 'a` ask of one.
+                        // An object is an implementor too: it owes what `trait P: B` and `type I: B` ask of one.
                         if (s.ts.tag(self) == .dynamic) {
                             for (try s.q.superPredicates(tr)) |sup| switch (s.ts.tag(sup)) {
                                 .outlives_ty, .is_trait => try s.prove(try fold.subst(s.ts, sup, args), depth + 1),
@@ -1374,8 +1376,10 @@ pub fn Constraints(comptime Q: type) type {
                                 if (s.ts.tag(entry.term()) != .exists_projection) continue;
                                 const item = s.ts.get(entry.term()).exists_projection.def;
                                 if (s.q.parent(item) != tr) continue;
-                                for (try s.q.itemBounds(item)) |bound|
-                                    if (s.ts.tag(bound) == .outlives_ty) try s.prove(try fold.subst(s.ts, bound, args), depth + 1);
+                                for (try s.q.itemBounds(item)) |bound| switch (s.ts.tag(bound)) {
+                                    .outlives_ty, .is_trait, .is_projection => try s.prove(try fold.subst(s.ts, bound, args), depth + 1),
+                                    else => {},
+                                };
                             }
                         }
                         return;
@@ -1463,7 +1467,7 @@ pub fn Constraints(comptime Q: type) type {
                 .closure => try s.each(tr, try s.captured(self), depth),
                 .tuple => |v| try s.each(tr, v.elems, depth),
                 inline .slice, .array => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.elem)}), depth),
-                .pattern => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.ty)}), depth),
+                inline .pattern, .ref, .ptr => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.ty)}), depth),
                 else => try s.lose(&.{args}),
             }
         }

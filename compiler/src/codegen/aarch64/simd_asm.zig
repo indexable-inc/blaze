@@ -46,6 +46,11 @@ const threeFloats = [_]Row{
     .{ "fmaxp", 0x2e20f400, 14, 0 },  .{ "fminp", 0x2ea0f400, 14, 0 },   .{ "famax", 0x0ea0dc00, 14, 0 },    .{ "famin", 0x2ea0dc00, 14, 0 },
     .{ "fscale", 0x2ea0fc00, 14, 0 },
 };
+/// `op d, n, m[i]`.
+const byElement = [_]Row{
+    .{ "fmla", 0x0f001000, 14, 0 }, .{ "fmls", 0x0f005000, 14, 0 }, .{ "fmul", 0x0f009000, 14, 0 }, .{ "fmulx", 0x2f009000, 14, 0 },
+    .{ "mul", 0x0f008000, 6, 0 },   .{ "mla", 0x2f000000, 6, 0 },   .{ "mls", 0x2f004000, 6, 0 },
+};
 /// `op d, n`, alike.
 const two = [_]Row{
     .{ "cls", 0x0e204800, 7, 0 },     .{ "clz", 0x2e204800, 7, 0 },     .{ "suqadd", 0x0e203800, 15, 15 }, .{ "usqadd", 0x2e203800, 15, 15 },
@@ -140,6 +145,24 @@ pub fn encode(name: []const u8, ops: []const []const u8) Error!?u32 {
     const immediate = ops.len == 3 and arm.register(ops[2]) == null;
 
     if (ops.len == 3 and !immediate) {
+        const last = arm.register(ops[2]).?;
+        if (last.kind == .part) for (byElement) |x| if (eql(u8, name, x[0])) {
+            const r = try same(ops[0..2], 2);
+            const k = r[0].k;
+            try need(!k.scalar and k.size == last.kind.part.size and (k.size != 3 or k.q));
+            try allowed(x, k);
+            const i: u32 = last.kind.part.index;
+            // Four bits name the register of a half.
+            try need(k.size != 1 or last.n < 16);
+            const at = switch (k.size) {
+                0 => unreachable,
+                1 => (i >> 2) << 11 | (i & 3) << 20,
+                2 => (i >> 1) << 11 | (i & 1) << 21,
+                3 => i << 11,
+            };
+            const size: u32 = if (name[0] == 'f' and k.size == 1) 0 else k.size;
+            return x[1] | form(k) | size << 22 | at | @as(u32, last.n) << 16 | r[1].n << 5 | r[0].n;
+        };
         for (three) |x| if (eql(u8, name, x[0])) {
             const r = try same(ops, 3);
             try allowed(x, r[0].k);

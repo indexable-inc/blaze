@@ -18,7 +18,7 @@ pub fn exact(comptime T: type, keep: A, list: std.MultiArrayList(T), spare: usiz
 pub const Lane = struct {
     scratch: Scratch,
     /// Tables that grow until the crate is finished. Reset between crates.
-    work: std.heap.ArenaAllocator,
+    work: @import("../fast/arena.zig"),
 
     pub fn init(child: A) Lane {
         return .{ .scratch = .init(child), .work = .init(child) };

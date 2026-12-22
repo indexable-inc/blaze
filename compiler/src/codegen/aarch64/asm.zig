@@ -355,7 +355,14 @@ pub const Target = struct {
                 t.counted = true;
                 const bits: u21 = @bitCast(d);
                 try o.word(0x10000000 | @as(u32, bits & 3) << 29 | @as(u32, bits >> 2) << 5 | rd);
-            } else try label(o, 0x10000000 | rd, .adr, written);
+            } else {
+                try label(o, 0x10000000 | rd, .adr, written);
+                // The label of a module's text can start another function, which lies anywhere: then this becomes an address.
+                if (o.global != null) {
+                    t.addressed = true;
+                    for (0..3) |_| try o.word(0xd503201f);
+                }
+            }
             return true;
         }
         if (eql(u8, name, "adrp")) {
@@ -1167,9 +1174,22 @@ fn vectors(name: []const u8, ops: []const []const u8) Error!?u32 {
     const q: u32 = @as(u32, @intFromBool(d.v.q)) << 30;
     const size: u32 = @as(u32, d.v.size) << 22;
     if (eql(u8, name, "movi") or eql(u8, name, "mvni")) {
-        // The byte and doubleword forms; the shifted ones have no user yet.
-        try need(ops.len == 2 and name[1] == 'o');
+        const inverted = name[1] == 'v';
+        try need(ops.len >= 2);
         const v = try number(ops[1]);
+        if (d.v.size == 1 or d.v.size == 2) {
+            const b = std.math.cast(u8, v) orelse return error.ImmediateRange;
+            var mode: u32 = if (d.v.size == 1) 8 else 0;
+            if (ops.len == 3) {
+                const ones = std.mem.startsWith(u8, ops[2], "msl ");
+                try need(ones or std.mem.startsWith(u8, ops[2], "lsl "));
+                const by = try unsigned(std.mem.trim(u8, ops[2][4..], " \t"), 5);
+                try need(by % 8 == 0 and if (ones) d.v.size == 2 and (by == 8 or by == 16) else by < @as(u32, 8) << d.v.size);
+                mode = if (ones) 12 | by / 16 else mode | by / 4;
+            } else try need(ops.len == 2);
+            return 0x0f000400 | q | @as(u32, @intFromBool(inverted)) << 29 | @as(u32, b >> 5) << 16 | mode << 12 | @as(u32, b & 31) << 5 | d.n;
+        }
+        try need(ops.len == 2 and !inverted);
         if (d.v.size == 0) {
             const b = std.math.cast(u8, v) orelse return error.ImmediateRange;
             return 0x0f00e400 | q | @as(u32, b >> 5) << 16 | @as(u32, b & 31) << 5 | d.n;

@@ -108,9 +108,12 @@ fn whole(w: *Io.Writer, roots: *const ledger.Roots, stage: Stage) !void {
     var without: usize = 0;
     var unharmed: usize = 0;
     var away: usize = 0;
+    var classes: std.EnumArray(ledger.Class, usize) = .initFill(0);
     for (roots.values()) |*root| {
         if (root.age != 0) continue;
         scored += 1;
+        classes.getPtr(root.class).* += 1;
+        if (root.class.apart()) continue;
         away += @intFromBool(root.system.len != 0);
         if (root.without.len != 0) {
             without += 1;
@@ -125,6 +128,12 @@ fn whole(w: *Io.Writer, roots: *const ledger.Roots, stage: Stage) !void {
     try w.print(", on all of these {d}", .{all});
     if (without != 0) try w.print("; apart from those, {d} without a system library of this machine, {d} of them with nothing else against them", .{ without, unharmed });
     if (away != 0) try w.print("; {d} of the scored for another system that they are for", .{away});
+    for ([_]ledger.Class{ .source, .system, .other_features }, [_]S{ "refused by its source", "for a system we do not have", "needs other features" }) |class, text| {
+        const n = classes.get(class);
+        if (n == 0) continue;
+        try w.print("; {d} {s} ({s}):", .{ n, text, if (class.apart()) "not in the counts" else "scored with those of docs.rs" });
+        for (roots.keys(), roots.values()) |name, *root| if (root.age == 0 and root.class == class) try w.print(" {s}", .{name});
+    }
     if (scored != roots.count()) try w.print("; {d} more were whole when last scored", .{roots.count() - scored});
     try w.writeByte('\n');
 }
@@ -168,9 +177,12 @@ fn elsewhere(a: A, io: Io, opts: Options, file: S, base: S, w: *Io.Writer, table
     const asked = try a.alloc([]const S, roots.count());
     var most: usize = 0;
     for (asked, roots.values()) |*to, *root| {
-        to.* = if (root.age != 0) &.{} else try system.others(a, try Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ root.dir, "Cargo.toml" }), a, .limited(16 << 20)), root);
+        to.* = if (root.age != 0) &.{} else try system.others(a, try manifest(a, io, root), root);
         most = @max(most, to.len);
     }
+    // How many other systems the source refuses too.
+    const refusals = try a.alloc(usize, roots.count());
+    @memset(refusals, 0);
     for (0..most) |turn| {
         var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(S)) = .empty;
         for (roots.keys(), roots.values(), asked) |name, *root, list| {
@@ -192,14 +204,30 @@ fn elsewhere(a: A, io: Io, opts: Options, file: S, base: S, w: *Io.Writer, table
             };
             for (part.getPtr(.corpus).keys(), part.getPtr(.corpus).values()) |name, *new| {
                 const old = roots.getPtr(name) orelse return error.IncompleteScore;
-                if (!system.better(old, new)) continue;
-                try w.print("  {s} on {s}; here: {s}\n", .{ name, triple, if (old.rows.bad.items.len == 0) "it is empty" else old.rows.bad.items[0].reason });
+                const here = if (old.rows.bad.items.len == 0) "it is empty" else old.rows.bad.items[0].reason;
+                if (!system.better(old, new)) {
+                    if (new.class == .source) refusals[roots.getIndex(name).?] += 1;
+                    if (new.class == .tried_features and old.class == .ours) old.class = new.class;
+                    try w.print("  {s} is no better on {s}: {s}; here: {s}\n", .{ name, triple, if (new.rows.bad.items.len == 0) "it is empty" else new.rows.bad.items[0].reason, here });
+                    continue;
+                }
+                try w.print("  {s} on {s}; here: {s}\n", .{ name, triple, here });
                 old.* = new.*;
                 old.system = triple;
             }
             workers.remove();
         }
     }
+    for (roots.values(), asked, refusals) |*root, list, refused| {
+        if (root.age != 0 or root.system.len != 0) continue;
+        if (root.class == .source) {
+            if (list.len == 0 or refused != list.len) root.class = .ours;
+        } else if (try system.lacking(a, try manifest(a, io, root), root)) root.class = .system;
+    }
+}
+
+fn manifest(a: A, io: Io, root: *const ledger.Root) !S {
+    return Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ root.dir, "Cargo.toml" }), a, .limited(16 << 20));
 }
 
 /// Fills in the crates that did not run, one round older.
@@ -380,6 +408,11 @@ test "rust.session score counts a crate without its system library apart from th
     var out = Io.Writer.Allocating.init(a);
     try whole(&out.writer, &roots, .flow);
     try t.expectEqualStrings("whole crates of 3 scored: graph 1 lex 1 syntax 1 names 1 bodies 1 flow 1, on all of these 1; apart from those, 2 without a system library of this machine, 1 of them with nothing else against them\n", out.written());
+    // Even one that is empty here is not whole.
+    for (roots.values(), [_]ledger.Class{ .other_features, .source, .system }) |*root, class| root.* = .{ .dir = root.dir, .cells = root.cells, .class = class };
+    out.clearRetainingCapacity();
+    try whole(&out.writer, &roots, .names);
+    try t.expectEqualStrings("whole crates of 3 scored: graph 1 lex 1 syntax 1 names 1, on all of these 1; 1 refused by its source (not in the counts): b; 1 for a system we do not have (not in the counts): c; 1 needs other features (scored with those of docs.rs): a\n", out.written());
 }
 
 test "rust.session score counts gaps apart from errors and ranks single blockers" {

@@ -117,6 +117,8 @@ pub const Cache = struct {
     normalizations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     forms: [1024]Normal = @splat(.{}),
     evaluations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
+    /// How often a body tried one of its goals.
+    settled: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     slots: [4096]std.atomic.Value(u64) = @splat(.init(0)),
     /// Set before the first question by an owner that keeps the cache. The small tables are for one that does not.
     wide: ?*Wide = null,
@@ -168,6 +170,7 @@ const Cycle = enum { fails, passes, holds };
 const Frame = struct { key: Term, cycle: Cycle };
 /// A goal that holds if the goal at `low` of the stack does, which is not proved to the end yet.
 const Held = struct { low: usize, regional: bool, reads: bool };
+const Trial = struct { value: Term, turns: u128, regional: bool };
 const settled = std.math.maxInt(usize);
 const Canonical = struct {
     ts: ty.Types,
@@ -175,6 +178,8 @@ const Canonical = struct {
     small: [8]struct { Term, Term } = undefined,
     used: usize = 0,
     count: u32 = 0,
+    /// Variables below this keep their names.
+    base: u32 = 0,
     pub fn visit(c: *Canonical, t: Term) anyerror!Term {
         if (!c.ts.flags(t).has_infer) return t;
         for (c.small[0..c.used]) |pair| if (pair[0] == t) return pair[1];
@@ -182,7 +187,8 @@ const Canonical = struct {
         var k = c.ts.get(t);
         const value = switch (k) {
             inline .infer, .re_infer, .ct_infer => |*v| blk: {
-                v.id = c.count;
+                if (v.id < c.base) break :blk t;
+                v.id = c.base + c.count;
                 c.count += 1;
                 break :blk try c.ts.make(k);
             },
@@ -192,6 +198,24 @@ const Canonical = struct {
             c.small[c.used] = .{ t, value };
             c.used += 1;
         } else try c.ids.put(c.ts.allocator(), t, value);
+        return value;
+    }
+};
+/// New variables for the numbered ones.
+const Opened = struct {
+    table: *infer.Table,
+    ids: IdMap(Term, Term) = .empty,
+    pub fn visit(o: *Opened, t: Term) anyerror!Term {
+        const ts = o.table.ts;
+        if (!ts.flags(t).has_infer) return t;
+        if (o.ids.get(t)) |v| return v;
+        const value = switch (ts.get(t)) {
+            .infer => |v| if (v.id < o.table.base) return t else try o.table.fresh(.ty, v.kind),
+            .re_infer => |v| if (v.id < o.table.base) return t else try o.table.fresh(.region, .general),
+            .ct_infer => |v| if (v.id < o.table.base) return t else try o.table.fresh(.const_, .general),
+            else => try fold.mapChildren(ts, t, o),
+        };
+        try o.ids.put(ts.allocator(), t, value);
         return value;
     }
 };
@@ -211,10 +235,13 @@ pub fn Solver(comptime Q: type) type {
         goal_limit: usize = 8192,
         remaining: usize = 0,
         cycles: usize = 0,
-        /// The outermost open goal that a cycle came back to without proving anything.
-        blind: usize = settled,
         /// The lowest goal of the stack that the proofs since the last goal began rest on.
         low: usize = settled,
+        /// The goals of the stack that the cycles which proved nothing came back to, a bit for each.
+        turns: u128 = 0,
+        /// What an alias is while the goals at `turns` are open. Bounds on many aliases ask for each alias's value
+        /// inside every other's, so without these the work is the number of orders to ask them in.
+        trials: std.array_hash_map.Auto(Term, Trial) = .empty,
         /// Without these, types that hold each other are proved again on every path between them.
         held: std.array_hash_map.Auto(Term, Held) = .empty,
         closure_reads: usize = 0,
@@ -316,6 +343,7 @@ pub fn Solver(comptime Q: type) type {
                 s.remaining = s.goal_limit;
                 s.table.newSearch();
                 s.low = settled;
+                s.turns = 0;
             }
             // Each condition of an adapter asks for the inner iterator's item again: without this, the
             // work doubles or worse with every adapter.
@@ -345,12 +373,25 @@ pub fn Solver(comptime Q: type) type {
                 break :blk try c.visit(g);
             } else g;
             // A placeholder belongs to a binder that ends with the trial.
-            const shared = !global and again != null and s.table.universe == 0 and s.ts.flags(g).has_infer;
+            const shared = !global and again != null and !s.ts.flags(g).has_placeholder;
+            // An adapter with a closure asks for the parser inside it once per condition. A trial that is undone
+            // forgets `answers`, and without these the work doubles with every adapter.
+            const own = shared and s.table.loops.items.items.len == 0;
+            const own_key = if (own) try s.ownForm(g, g) else g;
             if (shared) if (s.table.form(key)) |status| return switch (status) {
                 .yes => yes,
                 .no => no(g),
                 .ambiguous => ambiguous,
             };
+            if (own) if (s.table.localForm(own_key)) |found| if (found.goal == own_key or try s.replay(g, found.goal)) {
+                if (found.reads) s.closure_reads +%= 1;
+                return switch (found.status) {
+                    .yes => yes,
+                    .no => no(g),
+                    .ambiguous => ambiguous,
+                };
+            };
+            const version = s.table.version.id;
             const cycle: Cycle = switch (s.ts.get(g)) {
                 .is_trait => |p| blk: {
                     const f = (try s.q.trait(p.trait)).flags;
@@ -377,7 +418,7 @@ pub fn Solver(comptime Q: type) type {
                         s.low = @min(s.low, i);
                         return yes;
                     }
-                    s.blind = @min(s.blind, i);
+                    s.turns |= bit(i);
                     return ambiguous;
                 }
                 guarded = guarded or above.cycle == .holds;
@@ -395,9 +436,10 @@ pub fn Solver(comptime Q: type) type {
             const below = s.low;
             s.low = settled;
             defer s.low = @min(s.low, below);
-            const unknown = s.blind;
-            s.blind = settled;
-            defer s.blind = @min(s.blind, unknown);
+            const others = s.turns;
+            s.turns = 0;
+            defer s.turns |= others;
+            defer if (s.trials.count() != 0) s.finish(place);
             const inside = s.held.count();
             errdefer s.held.shrinkRetainingCapacity(inside);
             defer if (place == 0) s.held.clearAndFree(s.table.a);
@@ -413,9 +455,11 @@ pub fn Solver(comptime Q: type) type {
             s.regional = false;
             s.uniform = false;
             defer s.regional = s.regional or outside;
-            const last = s.trace == null and s.concrete(g);
+            const closed_goal = s.trace == null and s.concrete(g);
+            const stated = closed_goal and try bounds.stated(s, g);
+            const last = closed_goal and !stated;
             const impls = if (last) s.table.snapshot() else undefined;
-            var result = s.evaluate(g, !last) catch |err| switch (err) {
+            var result = (if (stated) s.inScope(g) else s.evaluate(g, !last)) catch |err| switch (err) {
                 error.InferenceOverflow, error.FoldOverflow, error.BinderOverflow => overflow(g),
                 else => {
                     if (last) s.table.rollback(impls);
@@ -435,16 +479,11 @@ pub fn Solver(comptime Q: type) type {
             const independent = reads == s.closure_reads;
             // The cache has no room for a debt, so a proof that owes one runs again.
             const indebted = s.table.owed.items.len != snap.owed;
-            // A cycle that ends at this goal or below it leaves nothing open, so a no is final. A yes is that only
-            // where no goal below went without an answer: it can have one where it is asked for next.
-            if (s.low >= place and switch (result.status) {
-                .yes => s.blind == settled,
-                .no => s.blind >= place,
-                .ambiguous, .overflow => false,
-            }) {
-                s.blind = settled;
-                s.cycles = before;
-            }
+            // An answer may be kept only if it needs no goal that is still open above this one. `low` and `turns` name
+            // every goal that something below came back to: `low` where the cycle proved it, `turns` where it did not.
+            // If none is above this goal, then neither a yes nor a no can change with who asks: asked alone, the same
+            // cycles end at the same goals. What was asked on the way is not closed by this, and has its own test here.
+            const closed = s.low >= place and s.turns & (bit(place) - 1) == 0;
             if (result.status != .yes) {
                 s.held.shrinkRetainingCapacity(inside);
                 // The next goal at this depth is another one.
@@ -468,6 +507,12 @@ pub fn Solver(comptime Q: type) type {
                     if (!kept.found_existing) kept.value_ptr.* = .{ .low = s.low, .regional = regional, .reads = !independent };
                 }
             }
+            s.turns &= ~bit(place);
+            // Without an answer nothing is kept: a coinductive goal above may still give one.
+            if (closed) switch (result.status) {
+                .yes, .no => s.cycles = before,
+                .ambiguous, .overflow => {},
+            };
             if (independent and !indebted and result.status == .yes) {
                 // Only the fixed point at the root can publish provisional successes.
                 if (global and (before == s.cycles or s.depth == 1)) s.cache.slot(k).store(if (regional) k | regional_bit else k, .monotonic);
@@ -494,9 +539,41 @@ pub fn Solver(comptime Q: type) type {
                 const goal = if (status == .yes) try s.table.resolve(g) else g;
                 if (shared and independent and !indebted and !regional and goal == g) {
                     try s.table.rememberForm(key, status);
-                } else if (!(indebted and independent and status == .yes and !s.env.isLocal() and try s.table.rememberProof(k2, goal, regional, snap.owed))) try s.table.remember(.{ .key = k2, .goal = goal, .failed = result.failed, .status = status, .regional = regional, .reads = !independent });
+                } else {
+                    if (own and !indebted and !regional and version == s.table.version.id)
+                        try s.table.rememberLocalForm(own_key, .{ .goal = try s.ownForm(g, goal), .status = status, .reads = !independent });
+                    if (!(indebted and independent and status == .yes and !s.env.isLocal() and try s.table.rememberProof(k2, goal, regional, snap.owed))) try s.table.remember(.{ .key = k2, .goal = goal, .failed = result.failed, .status = status, .regional = regional, .reads = !independent });
+                }
             };
             return result;
+        }
+        /// `value` with only this search's variables numbered, in the order of `g` and then its own: a closure's
+        /// signature can name the others.
+        fn ownForm(s: *Self, g: Term, value: Term) !Term {
+            if (!s.ts.flags(g).has_infer) return value;
+            var c: Canonical = .{ .ts = s.ts, .base = s.table.base };
+            defer c.ids.deinit(s.ts.allocator());
+            const key = try c.visit(g);
+            return if (value == g) key else c.visit(value);
+        }
+        /// Gives the variables of `g` what an answer in `ownForm` bound them to.
+        fn replay(s: *Self, g: Term, found: Term) !bool {
+            var opened: Opened = .{ .table = s.table };
+            defer opened.ids.deinit(s.ts.allocator());
+            return eq(s.table, g, try opened.visit(found));
+        }
+        fn bit(place: usize) u128 {
+            comptime std.debug.assert(@typeInfo(@FieldType(Self, "stack")).array.len <= @bitSizeOf(@FieldType(Self, "turns")));
+            return @as(u128, 1) << @intCast(place);
+        }
+        /// What was found while the goal at `place` was open says nothing after it.
+        fn finish(s: *Self, place: usize) void {
+            if (place == 0) return s.trials.clearAndFree(s.table.a);
+            var i = s.trials.count();
+            while (i > 0) {
+                i -= 1;
+                if (s.trials.values()[i].turns & bit(place) != 0) s.trials.swapRemoveAt(i);
+            }
         }
         /// Who asks for an associated type's value brings a new variable for it each time.
         fn answerKey(s: *Self, g: Term) !Term {
@@ -605,6 +682,10 @@ pub fn Solver(comptime Q: type) type {
                 .alias => |a| a.kind == .projection,
                 else => true,
             };
+        }
+        /// Only the bounds in scope answer.
+        fn inScope(s: *Self, g: Term) anyerror!Result {
+            return try bounds.search(s, g, s.table.shallow(try bounds.subject(s, g))) orelse no(g);
         }
         /// `in_scope`: ask the bounds in scope too.
         fn evaluate(s: *Self, input: Term, in_scope: bool) anyerror!Result {
@@ -826,9 +907,23 @@ pub fn Solver(comptime Q: type) type {
                 t.* = hit.value;
                 return yes;
             };
+            const original = t.*;
+            if (closed) if (s.trials.get(original)) |known| {
+                s.cycles +%= 1;
+                s.turns |= known.turns;
+                s.regional = s.regional or (known.regional and known.value != original);
+                t.* = known.value;
+                return yes;
+            };
             const outside = s.regional;
             s.regional = false;
             defer s.regional = s.regional or outside;
+            const below = s.low;
+            s.low = settled;
+            defer s.low = @min(s.low, below);
+            const others = s.turns;
+            s.turns = 0;
+            defer s.turns |= others;
             const reads = s.closure_reads;
             const cycles = s.cycles;
             if (@import("builtin").is_test) _ = s.cache.normalizations.fetchAdd(1, .monotonic);
@@ -858,6 +953,15 @@ pub fn Solver(comptime Q: type) type {
                     switch (a.kind) {
                         .free => try s.table.bind(o.target, try s.asCompared(try fold.subst(s.ts, try s.q.typeOf(a.def), a.args))),
                         .projection => {
+                            // Alone, it has one answer for all that name it: a goal which found it must not see it open again.
+                            if (closed and o.alias != original and !s.ts.flags(o.alias).has_infer) {
+                                var alone = o.alias;
+                                const r = try s.normalize(&alone);
+                                if (r.status != .yes) return r;
+                                try s.table.bind(o.target, alone);
+                                if (alone != o.alias) rewritten = true;
+                                continue;
+                            }
                             const r = try s.prove(try s.ts.make(.{ .is_projection = .{ .regions = 0, .def = a.def, .args = a.args, .term = .of(.ty, o.target) } }));
                             // The rollback below ends this goal's variables; a caller may not see them.
                             if (r.status != .yes) return .{ .status = r.status, .failed = if (r.failed) |f| (if (f.isLocal()) t.* else try held.release(s.ts, f)) else null };
@@ -880,7 +984,11 @@ pub fn Solver(comptime Q: type) type {
                     value = try held.release(s.ts, value);
                     const independent = closed and !value.isLocal() and reads == s.closure_reads and s.table.owed.items.len == snap.owed;
                     retain_bindings = !independent;
-                    if (independent and cycles == s.cycles) slot.put(if (s.regional) k | regional_bit else k, value);
+                    if (independent) if (cycles == s.cycles) {
+                        slot.put(if (s.regional) k | regional_bit else k, value);
+                    } else if (s.turns != 0 and s.low == settled) {
+                        try s.trials.put(s.table.a, original, .{ .value = value, .turns = s.turns, .regional = s.regional });
+                    };
                     if (value == t.*) s.regional = false;
                     t.* = value;
                     return yes;
