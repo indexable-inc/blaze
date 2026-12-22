@@ -37,6 +37,8 @@ pub const Rule = union(enum) {
     abort,
     caller_location,
     distance,
+    volatile_load,
+    volatile_store,
     /// Calls one of two functions with the first argument spread out.
     select_eval,
     /// A C library function with this name takes the same arguments.
@@ -101,6 +103,8 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "caller_location", .caller_location },
     .{ "ptr_offset_from", .distance },
     .{ "ptr_offset_from_unsigned", .distance },
+    .{ "volatile_load", .volatile_load },
+    .{ "volatile_store", .volatile_store },
     .{ "compare_bytes", Rule{ .symbol = "memcmp" } },
 });
 
@@ -116,6 +120,8 @@ pub fn find(q: anytype, d: Def) !?Rule {
 pub fn machine(ts: rust.ty.Types, rule: Rule, key: T) !?@import("../code/intrinsics.zig").Op {
     if (rule == .caller_location) return .caller_location;
     if (rule == .distance) return .pointer_distance;
+    if (rule == .volatile_load) return .volatile_load;
+    if (rule == .volatile_store) return .volatile_store;
     if (rule != .bits or !try bits.wideRotation(ts, rule.bits, ts.items(ts.get(key).fn_def.args)[0].term())) return null;
     return if (rule.bits == .rotate_left) .rotate_left else .rotate_right;
 }
@@ -225,7 +231,7 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store => return error.InvalidIntrinsic,
             .bits => |op| op.arity(),
             .fact, .check, .inhabited => 0,
             .skip => args.len,
@@ -235,7 +241,7 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store => unreachable,
             .bits => |op| try bits.lower(r, block, op, args, generics[0].term(), dest),
             .binary => |op| .{ .binary = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .unchecked => |op| .{ .unchecked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
