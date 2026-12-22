@@ -20,8 +20,6 @@ pub const fetch = @import("fetch.zig").batch;
 test {
     _ = fetch;
     _ = @import("oracle.zig");
-    _ = @import("archive.zig");
-    _ = @import("population.zig");
     _ = @import("corpus.zig");
     _ = ws;
     _ = index;

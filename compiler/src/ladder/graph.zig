@@ -1,4 +1,5 @@
 //! zig build ladder -- <top or top/src> --rung=graph [--oracle] [--unlocked]
+//! zig build ladder -- [dir] --fetch resumes the pinned population (default ~/.blaze/corpus).
 //! TSV order defines the population. Missing sources stay in the denominator.
 const std = @import("std");
 const p = @import("../rust/package/mod.zig");
@@ -190,14 +191,12 @@ pub fn run(a: A, io: Io, root: S, top: usize, oracle: bool, unlocked: bool, w: *
     workers.parallelFor(cases.len, &batch, Batch.work);
     const end = now();
     var bytes: u64 = 0;
-
     var passed: usize = 0;
     var largest: usize = 0;
     var missing: Faults = .{};
     var faults: Faults = .{};
     for (cases, results, 0..) |case, result, i| {
         bytes += case.bytes;
-
         if (result.fault) |err| {
             if (err == error.MissingIndex) {
                 const kind = try std.fmt.allocPrint(a, "MissingIndex {s}", .{result.missing orelse "?"});
@@ -207,7 +206,7 @@ pub fn run(a: A, io: Io, root: S, top: usize, oracle: bool, unlocked: bool, w: *
                 continue;
             }
             try faults.record(a, case.dir, err);
-            if (err == error.MissingRegistrySource) for (p.missingSources(a, &lanes[result.lane].cache, case.dir, batch.opts) catch &.{}) |key| {
+            if (err == error.MissingRegistrySource) for (try p.missingSources(a, &lanes[result.lane].cache, case.dir, batch.opts)) |key| {
                 const item = try missing.map.getOrPut(a, key);
                 if (!item.found_existing) item.value_ptr.* = .{ .kind = key, .example = std.fs.path.basename(case.dir) };
                 item.value_ptr.count += 1;
@@ -266,7 +265,7 @@ pub fn complete(a: A, io: Io, base: S, unlocked: bool, w: *Io.Writer) !void {
     for ([_]S{ "crates", "src", "index" }) |sub| try Io.Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ base, sub }));
     const guard = try Io.Dir.cwd().createFile(io, try std.fs.path.join(a, &.{ base, "fetch.lock" }), .{ .truncate = false, .lock = .exclusive });
     defer guard.close(io);
-    try @import("../rust/package/population.zig").ensure(a, io, base);
+    try @import("../rust/package/fetch.zig").ensurePopulation(a, io, base);
     const src = try std.fs.path.join(a, &.{ base, "src" });
     const index = try std.fs.path.join(a, &.{ base, "index" });
     const cases = try list(a, io, base, src);
@@ -293,9 +292,7 @@ fn fill(io: Io, base: S, src: S, index: S, cases: []const Case, opts: p.Options,
         if (roots) {
             for (cases) |case| {
                 const key = std.fs.path.basename(case.dir);
-                const dot = std.mem.indexOfScalar(u8, key, '.') orelse return error.InvalidVersion;
-                const dash = std.mem.lastIndexOfScalar(u8, key[0..dot], '-') orelse return error.InvalidRegistryName;
-                const name = key[0..dash];
+                const name = try @import("../rust/package/corpus.zig").registryName(key);
                 _ = cache.records(name) catch |err| switch (err) {
                     error.MissingIndex => try names.put(a, name, {}),
                     else => return err,
