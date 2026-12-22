@@ -1485,6 +1485,15 @@ test "rust.body a variant behind a written type matches through a reference, and
     closure.row("fn f<'a>(s:&'a u8){g(|x:&u8,y:&'a u8|->&'a u8{s})}", null);
     closure.row("fn f<'a>(s:&'a u8){g(|x:&u8,y:&'a u16|->&'a u8{s})}", .unsatisfied_bound);
     try closure.end();
+    var general: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fn<A:Tu>:FnMut<A>{} struct M<T>(T); trait O<D,A>{} impl<T:FnOnce(A)->u8,A> O<M<A>,(A,)> for T{} impl<T:FnOnce(&A)->u8,A> O<M<&'static A>,(&'static A,u8)> for T{} fn o<D,A,F:O<D,A>>(d:D,f:F){} trait P{} impl<T:FnOnce(&u8)->u8> P for T{} fn p<F:P>(f:F){} fn h<F:FnOnce(&u8)->u8>(f:F){}" };
+    general.row("fn f<A>(d:M<A>){o(d,move|a:A|1u8)}", null);
+    general.row("fn f(){p(|a:&u8|1u8)}", null);
+    general.row("fn f(){p(|a:u8|1u8)}", .unsatisfied_bound);
+    general.row("fn f(){p(|a|1u8)}", .unsatisfied_bound);
+    general.row("fn f<'x>(s:&'x u8){p(|a:&'x u8|1u8)}", .unsatisfied_bound);
+    general.row("fn f(){let g=|a:&u8|1u8; h(g)}", null);
+    general.row("fn f<'x>(s:&'x u8){let g=|a:&'x u8|1u8; h(g)}", .unsatisfied_bound);
+    try general.end();
 }
 
 test "rust.body what a value's own parts say comes before what a bound in scope would choose" {
@@ -1502,6 +1511,8 @@ test "rust.body what a value's own parts say comes before what a bound in scope 
     var capture: Table = .{ .after = base ++ "#[lang=\"index\"] trait Index<I>{type Output:?Z; fn index(&self,i:I)->&Self::Output;} struct V<T>(T); trait Ix<T>{type O;} impl<T> Ix<T> for usize{type O=T;} impl<T,I:Ix<T>> Index<I> for V<T>{type Output=I::O; fn index(&self,i:I)->&I::O{loop{}}} struct W{v:V<u8>} fn g<F:Fn()->u32>(f:F){}" };
     capture.row("fn f(w:&W,i:usize){g(||w.v[i] as u32)}", null);
     capture.row("fn f(w:&W,i:usize){g(||w.v[i])}", true);
+    capture.row("fn f(v:V<u8>,i:usize)->u8{let h=|i|{let n=v[i]; v[i]}; h(i)}", null);
+    capture.row("fn f(v:V<u8>,i:bool)->u8{let h=|i|v[i]; h(i)}", .unsatisfied_bound);
     try capture.end();
 }
 
