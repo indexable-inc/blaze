@@ -16,6 +16,7 @@ const methods = @import("methods.zig");
 const unused = @import("unused.zig");
 pub const orphan = overlap.orphan;
 pub const coherence = overlap.coherence;
+pub const runnable = @import("entry.zig").check;
 const Member = overlap.Member;
 const Members = overlap.Members;
 const propagate = overlap.propagate;

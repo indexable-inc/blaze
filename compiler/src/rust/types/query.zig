@@ -424,6 +424,7 @@ pub const LangItem = enum {
     panic_impl,
     eh_personality,
     start,
+    termination,
 
     global_alloc_ty,
     non_null,

@@ -60,6 +60,8 @@ pub const Options = struct {
     id: ids.Crate,
     read: modules.Read,
     edition: ids.Edition,
+    /// It is to run, so it needs a `main`.
+    program: bool = false,
     /// What `file!()` and `Location` print for a file below a directory. Null prints the path as it was read.
     printed: ?Printed = null,
     deps: []const Dependency = &.{},

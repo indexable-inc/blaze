@@ -533,6 +533,7 @@ pub const Plan = struct {
             .printed = p.printed,
             .read = read,
             .edition = u.edition,
+            .program = u.target.kind != .lib and u.target.kind != .proc_macro and !u.harness,
             .cfg = .{ .flags = flags.items, .values = values.items, .features = u.features },
             .deps = deps.items,
             .without = if (given) |o| o.without else &.{},

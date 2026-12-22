@@ -126,7 +126,7 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
 }
 
 /// The rules between definitions, once every definition has an answer.
-pub const rules = .{ items.check.orphan, items.check.coherence, items.check.wellFormed };
+pub const rules = .{ items.check.orphan, items.check.coherence, items.check.wellFormed, items.check.runnable };
 
 pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
     const p = root.column(d, .place);

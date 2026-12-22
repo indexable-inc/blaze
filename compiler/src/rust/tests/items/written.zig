@@ -341,3 +341,46 @@ test "rust.items a const fn belongs in an inherent impl, not in a trait or its i
         .{ "const trait T{fn f();} impl const T for u8{fn f(){}}", null },
     }) |case| try expectItems(.rust2024, lang ++ case[0], case[1]);
 }
+
+// Every row was run through rustc.
+test "rust.items a program needs a main that the runtime can call" {
+    const defs = lang ++ "#[lang=\"termination\"] trait Te{} impl Te for (){} impl Te for !{} enum Rs<T,E>{A(T),B(E)} impl<T:Te,E:De> Te for Rs<T,E>{} trait De{} impl De for u8{} #[lang=\"future_trait\"] trait Fu{#[lang=\"future_output\"] type O;} ";
+    const dep = "pub fn go(){} pub fn drop<T>(_:T){} pub fn exit(_:u8)->!{loop{}}";
+    inline for (.{
+        .{ "fn main(){}", null },
+        .{ "const fn main(){}", null },
+        .{ "fn main()->!{loop{}}", null },
+        .{ "fn main()->Rs<(),u8>{loop{}}", null },
+        .{ "fn main()->impl Te{}", null },
+        .{ "mod m{pub fn main(){}} use m::*;", null },
+        .{ "mod m{pub fn go(){}} use m::go as main;", null },
+        .{ "macro_rules! k{()=>{fn main(){}}} k!();", null },
+        .{ "use dep::go as main;", null },
+        .{ "#![no_main] async fn main(){}", null },
+        .{ "fn f(){}", "E0601" },
+        .{ "mod m{pub fn main(){}}", "E0601" },
+        .{ "struct main;", "E0601" },
+        .{ "const main: fn()=||{};", "E0601" },
+        .{ "enum E{main} use E::main;", "E0601" },
+        .{ "fn main<T>(){}", "E0131" },
+        .{ "fn main<'a>(){}", "E0131" },
+        .{ "fn main() where u8:Copy {}", "E0646" },
+        .{ "async fn main(){}", "E0752" },
+        .{ "async fn main<T>(x:T){}", "E0752" },
+        .{ "mod m{pub async fn go(){}} use m::go as main;", "E0752" },
+        .{ "fn main()->u8{0}", "E0277" },
+        .{ "fn main(x:u8)->u8{0}", "E0277" },
+        .{ "fn main()->Rs<u8,u8>{loop{}}", "E0277" },
+        .{ "struct N; fn main()->Rs<(),N>{loop{}}", "E0277" },
+        .{ "fn main()->impl Copy{0u8}", "E0277" },
+        .{ "fn main(x:u8){}", "E0580" },
+        .{ "fn main(x:&u8){}", "E0580" },
+        .{ "unsafe fn main(){}", "E0580" },
+        .{ "extern \"C\" fn main(){}", "E0580" },
+        .{ "use dep::exit as main;", "E0580" },
+        .{ "use dep::drop as main;", "E0580" },
+    }) |row| {
+        errdefer std.debug.print("{s}\n", .{row[0]});
+        try expectVerdict(try source.itemsOfProgram(dep, row[0] ++ " " ++ defs), row[1]);
+    }
+}

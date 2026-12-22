@@ -223,6 +223,7 @@ pub const Gap = error{
     GapLoopCount,
     GapMadeItem,
     GapMainAbi,
+    GapMainResult,
     GapMemberAssembly,
     GapMemberCapture,
     GapMemberClosure,

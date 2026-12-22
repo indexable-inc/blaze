@@ -1626,13 +1626,8 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     if (out.test_mode) return @import("test_program.zig").build(&queue, root, workers);
     var wrap = false;
     {
-        // The entry point can be private. Export lookup hides it.
-        const path = [_]ids.Symbol{try root.intern("main")};
-        const found = root.table.resolve(root.table.root, .values, &path, .scope) orelse return error.MissingMain;
-        if (found.unresolved != 0) return error.InvalidMain;
-        const res = found.res;
-        if (res != .def or q.kind(res.def) != .fn_) return error.InvalidMain;
-        const d = res.def;
+        // `items/entry.zig` says why, where the crate was checked.
+        const d = try @import("../items/entry.zig").find(&q, root) orelse return error.MissingMain;
         if ((try q.generics(d)).count() != 0) return error.GenericMain;
         const sig = queue.ts.get((try q.signature(d)).sig).sig;
 
