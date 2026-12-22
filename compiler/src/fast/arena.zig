@@ -20,6 +20,9 @@ lock: @import("sync.zig").Lock = .{},
 spare: ?*Chunk = null,
 own: ?*Own = null,
 
+/// An image starts without memory: see `store/heap_image.zig`.
+pub const unsaved = .{ "current", "lock", "spare", "own" };
+
 const Chunk = struct {
     behind: ?*Chunk,
     /// With the header.

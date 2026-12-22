@@ -14,7 +14,7 @@ const E = hir.Expr;
 const P = g.Place;
 const A = std.mem.Allocator;
 const List = std.ArrayList;
-const Label = struct { exit: g.Block, head: ?g.Block, dest: P, mark: usize };
+const Label = struct { of: E, exit: g.Block, head: ?g.Block, dest: P, mark: usize };
 const unit: g.Operand = .{ .constant = .{ .ty = .unit, .value = .zero_sized } };
 const nominal = @import("facts.zig");
 const Facts = nominal.Facts;
@@ -74,13 +74,15 @@ const Builder = struct {
     t: *const typed.Typed,
     ts: ty.Types,
     overflow: bool,
-    map: []?g.Local,
+    /// The bindings of this body. A closure has few of all that the body around it has.
+    map: IdMap(hir.Local, g.Local) = .empty,
     /// `.look` leaves a value that a binding moves where it is, and `.take` binds only those.
     binding: enum { all, look, take } = .all,
     looks: @import("../../map.zig").Map(hir.Local, P) = .empty,
     /// The alternative of a `|` that a guard runs for.
     chosen: @import("../../map.zig").Map(hir.Pat, hir.Pat) = .empty,
-    labels: []?Label,
+    /// The loops and blocks around the current place that a jump can name, the inner ones last.
+    labels: List(Label) = .empty,
     locals: List(g.LocalInfo) = .empty,
     blocks: List(g.BlockInfo) = .empty,
     statements: List(g.Statement) = .empty,
@@ -104,6 +106,14 @@ const Builder = struct {
     first: u32 = 0,
     depth: u32 = 0,
     region: u32 = 0,
+    fn label(s: *const Builder, e: E) ?Label {
+        var i = s.labels.items.len;
+        while (i != 0) {
+            i -= 1;
+            if (s.labels.items[i].of == e) return s.labels.items[i];
+        }
+        return null;
+    }
     pub fn block(s: *Builder) !g.Block {
         const id = std.math.cast(u32, s.blocks.items.len) orelse return error.TooManyBlocks;
         try s.blocks.append(s.a, undefined);
@@ -486,7 +496,7 @@ const Builder = struct {
     /// while a guard looks at it, or captured by the closure being built.
     pub fn bound(s: *Builder, l: hir.Local) !P {
         if (s.looks.get(l)) |p| return p;
-        if (s.map[@backingInt(l)]) |own| return .of(own);
+        if (s.map.get(l)) |own| return .of(own);
         if (s.env) |env| return env.lookup(s, l);
         return error.UnboundLocal;
     }
@@ -556,10 +566,10 @@ const Builder = struct {
     pub fn declare(s: *Builder, p: hir.Pat, o: O) !void {
         const b = s.h.pats[@backingInt(p)].bind;
         const at = @backingInt(b.local);
-        if (s.map[at] != null) return error.DuplicateBinding;
+        if (s.map.contains(b.local)) return error.DuplicateBinding;
         const info = s.h.locals[at];
         const l = try s.local(s.t.local_ty[at], b.mode.is_mut, info.name, info.origin);
-        s.map[at] = l;
+        try s.map.put(s.a, b.local, l);
         try s.live(l, o);
         if (s.simple(p)) try s.ascribe(p, .of(l), o);
     }
@@ -589,7 +599,7 @@ const Builder = struct {
     }
     pub fn initialize(s: *Builder, p: hir.Pat, value: g.Operand, o: O) !void {
         const i = @backingInt(p);
-        const l = s.map[@backingInt(s.h.pats[i].bind.local)] orelse return error.UnboundLocal;
+        const l = s.map.get(s.h.pats[i].bind.local) orelse return error.UnboundLocal;
         switch (s.t.pat_mode[i]) {
             .move => try s.assign(.of(l), .{ .use = value }, o),
             .ref => |mut| {
@@ -913,7 +923,7 @@ const Builder = struct {
                 try adjust.outer(s, stmts);
                 const begin = s.active.items.len;
                 const exit = if (v.labelled) try s.block() else null;
-                if (exit) |x| s.labels[i] = .{ .exit = x, .head = null, .dest = d, .mark = begin };
+                if (exit) |x| try s.labels.append(s.a, .{ .of = e, .exit = x, .head = null, .dest = d, .mark = begin });
                 for (stmts) |st| switch (st) {
                     .expr => |x| try s.discard(x.value),
                     .item => {},
@@ -982,28 +992,28 @@ const Builder = struct {
                 if (exit) |x| {
                     s.finish(.{ .goto = x }, o);
                     s.start(x);
-                    s.labels[i] = null;
+                    _ = s.labels.pop();
                 }
             },
             .loop => |v| {
                 const head = try s.block();
                 const exit = try s.block();
-                s.labels[i] = .{ .head = head, .exit = exit, .dest = d, .mark = mark };
+                try s.labels.append(s.a, .{ .of = e, .head = head, .exit = exit, .dest = d, .mark = mark });
                 s.finish(.{ .goto = head }, o);
                 s.start(head);
                 try s.discard(v.body);
                 s.finish(.{ .goto = head }, o);
                 s.start(exit);
-                s.labels[i] = null;
+                _ = s.labels.pop();
             },
             .break_ => |v| {
-                const l = s.labels[@backingInt(v.label)] orelse return error.InvalidBreak;
+                const l = s.label(v.label) orelse return error.InvalidBreak;
                 try s.optional(v.value, l.dest, o);
                 try s.leave(l.mark, .{ .goto = l.exit }, o);
                 s.start(try s.block());
             },
             .continue_ => |v| {
-                const l = s.labels[@backingInt(v)] orelse return error.InvalidContinue;
+                const l = s.label(v) orelse return error.InvalidContinue;
                 try s.leave(l.mark, .{ .goto = l.head orelse return error.InvalidContinue }, o);
                 s.start(try s.block());
             },
@@ -1108,13 +1118,14 @@ pub fn withFacts(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, 
 pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, overflow: bool, facts: Facts, env: ?*closures.Environment) !g.Body {
     if (t.faults.len != 0) return error.GapFaultedBody;
     const o = h.expr_origins[@backingInt(h.value)];
-    var s = Builder{ .env = env, .facts = facts, .a = a, .h = h, .ts = ts, .t = t, .overflow = overflow, .map = try a.alloc(?g.Local, h.locals.len), .labels = try a.alloc(?Label, h.exprs.len) };
-    try s.annotations.collect(&s);
-    @memset(s.map, null);
-    @memset(s.labels, null);
-    try s.statements.ensureTotalCapacity(a, h.exprs.len);
-    try s.origins.ensureTotalCapacity(a, h.exprs.len);
-    try s.locals.ensureTotalCapacity(a, 1 + h.locals.len);
+    var s = Builder{ .env = env, .facts = facts, .a = a, .h = h, .ts = ts, .t = t, .overflow = overflow };
+    if (facts.annotations) |x| s.annotations = x else try s.annotations.collect(a, h, t);
+    // `h` holds the expressions of the closures too, and each of them comes here.
+    if (env == null) {
+        try s.statements.ensureTotalCapacity(a, h.exprs.len);
+        try s.origins.ensureTotalCapacity(a, h.exprs.len);
+        try s.locals.ensureTotalCapacity(a, 1 + h.locals.len);
+    }
     _ = try s.block();
     _ = try s.local(output, true, .empty, o);
     const offset: usize = @intFromBool(env != null);
@@ -1125,7 +1136,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
             const b = h.pats[i].bind;
             const l = @backingInt(b.local);
             const into = try s.local(t.local_ty[l], b.mode.is_mut, h.locals[l].name, h.pat_origins[i]);
-            s.map[l] = into;
+            try s.map.put(a, b.local, into);
             // Of a closure only: what a function's inputs say is in its signature.
             try s.ascribe(p, .of(into), h.pat_origins[i]);
             continue;
@@ -1149,7 +1160,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
         const own = try s.local(cap.ty, facts.mutable[@backingInt(cap.local)], from.name, from.origin);
         try s.live(own, from.origin);
         try s.assign(.of(own), .{ .use = try s.read(cap.ty, try capture.slot(&s, i)) }, from.origin);
-        s.map[@backingInt(cap.local)] = own;
+        try s.map.put(a, cap.local, own);
     };
     s.root = h.value;
     try s.into(h.value, .of(.ret));
