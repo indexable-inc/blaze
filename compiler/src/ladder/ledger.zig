@@ -177,11 +177,14 @@ pub const Class = enum(u8) {
     /// A build script refuses its defaults here, such as one that wants a feature or a system library, so it is scored
     /// with other features, under which its scripts run.
     script_features,
+    /// All that it lacks are names in unstable modules of the library. They come and go with the nightly, and the pinned
+    /// one has other names there, so rustc refuses the crate too.
+    toolchain,
 
     /// Nothing in this compiler can make such a crate whole.
     pub fn apart(c: Class) bool {
         return switch (c) {
-            .source, .system => true,
+            .source, .system, .toolchain => true,
             .ours, .other_features, .tried_features, .script_features => false,
         };
     }

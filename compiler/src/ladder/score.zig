@@ -145,7 +145,7 @@ fn whole(a: A, w: *Io.Writer, table: *const ledger.Table, stage: Stage) !void {
     try w.print(", on all of these {d}", .{all});
     if (without != 0) try w.print("; apart from those, {d} without a system library of this machine, {d} of them with nothing else against them", .{ without, unharmed });
     if (away != 0) try w.print("; {d} of the scored for another system that they are for", .{away});
-    for ([_]ledger.Class{ .source, .system, .other_features, .script_features }, [_]S{ "refused by its source", "for a system we do not have", "needs other features", "with a build script that refuses its defaults here" }) |class, text| {
+    for ([_]ledger.Class{ .source, .system, .toolchain, .other_features, .script_features }, [_]S{ "refused by its source", "for a system we do not have", "for the library of another nightly", "needs other features", "with a build script that refuses its defaults here" }) |class, text| {
         const n = classes.get(class);
         if (n == 0) continue;
         try w.print("; {d} {s} ({s}):", .{ n, text, if (class.apart()) "not in the counts" else if (class == .script_features) "scored with other features" else "scored with those of docs.rs" });

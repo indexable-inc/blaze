@@ -454,7 +454,7 @@ fn nameCodes(code: defs.Code) []const u16 {
     return switch (code) {
         .syntax, .unresolved_macro, .no_rule_matched, .recursion_limit, .invalid_attribute, .compile_error, .missing_library, .gap => &.{},
         .unresolved_import => &.{ 432, 433, 463 },
-        .unresolved_path => &.{ 261, 405, 408, 411, 412, 416, 423, 424, 425, 426, 433, 531, 532, 573, 574, 576 },
+        .unresolved_path, .unresolved_unstable => &.{ 261, 405, 408, 411, 412, 416, 423, 424, 425, 426, 433, 531, 532, 573, 574, 576 },
         .outer_parameter => &.{401},
         .outer_label => &.{767},
         .outer_local => &.{434},
