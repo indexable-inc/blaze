@@ -16,6 +16,21 @@ output shapes, constness and safety. It excludes external binders and aliases.
 The rate covers the query table, item answers and index on the generated
 declarations. It does not measure name resolution, parsing or whole-library speed.
 
+## Real roots
+
+For the pinned workspace, pass the aggregate last so both rungs use its plan.
+
+```sh
+zig build ladder -Doptimize=ReleaseFast -- --rung=items "$library"/{core,alloc,std} --failures
+zig build ladder -Doptimize=ReleaseFast -- --rung=items "$library/sysroot" "$subset" --unlocked
+```
+
+For a subset, use a directory with the first 300 rows of the corpus
+`top5000.tsv` and symlinks to its `src` and `index`. Item diagnostics group by
+definition and syntax kind. Missing registry sources include the package
+selected by the planner when available. Answers count completed queries.
+An incomplete index or failed checks still prevent crate completion.
+
 ## Ownership
 
 * Pass immutable crates and their definition counts in crate-id order to
