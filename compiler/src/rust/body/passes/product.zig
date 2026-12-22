@@ -24,6 +24,8 @@ pub const Product = struct {
     cols: std.ArrayList(Column) = .empty,
     code: std.ArrayList(Op) = .empty,
     scratch: Matrix,
+    /// The arms that each open part of the search still has to ask, one list after the other.
+    live: std.ArrayList(u32) = .empty,
     arm: usize = 0,
     steps: usize = 0,
     scanning: bool = true,
@@ -265,38 +267,44 @@ pub const Product = struct {
         return stack[0];
     }
 
-    /// Whether the arms from `first` on take every value in the current spans. Splits only where the
+    /// Whether the arms from `first` on in `live` take every value in the current spans. Splits only where the
     /// first arm that can match is undecided, so arms that share no test cost their sum, not their product.
+    /// Each part keeps only the arms that can match in it, or a table of 1,000 slices is read once for each cell.
     fn search(z: *Product, arms: []const hir.Arm, ends: []const usize, useful: []bool, first: usize, depth: u32) !bool {
         if (depth > 1024) return error.GapPatternSearch;
-        var i = first;
-        while (i < arms.len) {
-            const at = switch (try z.matches(z.code.items[if (i == 0) 0 else ends[i - 1]..ends[i]])) {
-                .no => {
-                    i += 1;
-                    continue;
-                },
+        const kept = z.live.items.len;
+        defer z.live.shrinkRetainingCapacity(kept);
+        var split: ?@FieldType(Verdict, "open") = null;
+        for (first..kept) |k| {
+            const i = z.live.items[k];
+            switch (try z.matches(z.code.items[if (i == 0) 0 else ends[i - 1]..ends[i]])) {
+                .no => continue,
                 .yes => {
-                    useful[i] = true;
-                    if (arms[i].guard == .none) return true;
-                    i += 1;
-                    continue;
+                    const last = arms[i].guard == .none;
+                    if (split != null) try z.live.append(z.a, i) else {
+                        useful[i] = true;
+                        if (last) return true;
+                    }
+                    if (last) break;
                 },
-                .open => |x| x,
-            };
-            const old = z.cols.items[at.col].span;
-            defer z.cols.items[at.col].span = old;
-            const lo = @max(old.lo, at.span.lo);
-            const end = @min(old.end, at.span.end);
-            var complete = true;
-            for ([_]Span{ .{ .lo = lo, .end = end }, .{ .lo = old.lo, .end = lo }, .{ .lo = end, .end = old.end } }) |piece| {
-                if (piece.lo == piece.end) continue;
-                z.cols.items[at.col].span = piece;
-                complete = try z.search(arms, ends, useful, i, depth + 1) and complete;
+                .open => |x| {
+                    if (split == null) split = x;
+                    try z.live.append(z.a, i);
+                },
             }
-            return complete;
         }
-        return false;
+        const at = split orelse return false;
+        const old = z.cols.items[at.col].span;
+        defer z.cols.items[at.col].span = old;
+        const lo = @max(old.lo, at.span.lo);
+        const end = @min(old.end, at.span.end);
+        var complete = true;
+        for ([_]Span{ .{ .lo = lo, .end = end }, .{ .lo = old.lo, .end = lo }, .{ .lo = end, .end = old.end } }) |piece| {
+            if (piece.lo == piece.end) continue;
+            z.cols.items[at.col].span = piece;
+            complete = try z.search(arms, ends, useful, kept, depth + 1) and complete;
+        }
+        return complete;
     }
 
     pub fn solve(z: *Product, q: anytype, arms: []const hir.Arm, useful: []bool) !bool {
@@ -326,6 +334,8 @@ pub const Product = struct {
         }
         @memset(useful, false);
         for (z.scratch.opaque_.items) |i| useful[i] = true;
+        defer z.live.deinit(z.a);
+        for (0..arms.len) |i| try z.live.append(z.a, @intCast(i));
         return z.search(arms, ends, useful, 0, 0);
     }
 };

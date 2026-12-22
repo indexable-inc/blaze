@@ -1537,6 +1537,19 @@ test "rust.body what a value's own parts say comes before what a bound in scope 
     through.row("fn f()->V<[u16;4]>{let v=V(loop{}); r(&v); v}", true);
     through.row("fn f(){let v=V(1u8); r(&v);}", .type_annotations_needed);
     try through.end();
+    // A generated table: each part of the search asks only the arms that can match there.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    try text.appendSlice(std.testing.allocator, "fn f(x:&[u8])->u8{match x{");
+    for (0..1600) |i| try text.print(std.testing.allocator, "[{d},{d},{d}]=>1,", .{ i / 40 + 97, i % 40 + 97, i * 7 % 256 });
+    const arms = text.items.len;
+    var listed: Table = .{ .after = base };
+    try text.appendSlice(std.testing.allocator, "_=>0}}");
+    listed.row(text.items, null);
+    text.shrinkRetainingCapacity(arms);
+    try text.appendSlice(std.testing.allocator, "}}");
+    listed.row(text.items, .non_exhaustive);
+    try listed.end();
 }
 
 test "rust.types an impl's value for an associated type answers before what the trait declares of it" {
