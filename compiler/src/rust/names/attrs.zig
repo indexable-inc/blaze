@@ -110,7 +110,7 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?
             .remove => return null,
             .ordinary => {},
         };
-        try inspect(c, t, v, at, &out);
+        try inspect(c, t, v, place, at, &out);
     }
     out.places = try places.toOwnedSlice(c.a);
     return out;
@@ -159,7 +159,7 @@ fn synthetic(a: A, t: *tree.Tree, v: tt.View, inner: @FieldType(Attr, "inner"), 
     } });
 }
 
-fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, at: Place, out: *Attrs) !void {
+fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *Attrs) !void {
     const attr = t.as(.attr, at.node);
     const path = t.as(.path, attr.path);
     const segments = t.list(path.segments);
@@ -175,7 +175,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, at: Place, out: *Attrs) !void {
         } else if (isTool(name)) {
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         } else if (c.proc(at) == null) {
-            try c.fault(at, .gap, v.word(@backingInt(t.token(segments[segments.len - 1]))));
+            try unresolved(c, place, at, v.word(@backingInt(t.token(segments[segments.len - 1]))));
         }
         return;
     }
@@ -226,6 +226,14 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, at: Place, out: *Attrs) !void {
     }
     if (isInert(name) or c.proc(at) != null) return;
     if (@import("builtin.zig").deferred(name)) return;
+    try unresolved(c, place, at, name);
+}
+
+fn unresolved(c: *Crate, p: Place, at: Place, name: Str) !void {
+    if (c.ast(p.buffer).tag(p.node) == .item_foreign_mod) {
+        const entry = try c.builtins.attributes.foreign_attrs.getOrPut(c.a, p);
+        if (!entry.found_existing) entry.value_ptr.* = at;
+    }
     try c.fault(at, .gap, name);
 }
 

@@ -11,6 +11,7 @@ const Decision = enum { keep, remove, ordinary };
 const Key = enum { derive, derive_const, @"test", bench, test_case, cfg_eval, cfg_accessible, define_opaque, contract_test, global_allocator, alloc_error_handler, contracts_ensures, contracts_requires, eii, unsafe_eii, eii_declaration, autodiff_forward, autodiff_reverse, offload_kernel };
 const Pending = struct { item: Place, attr: Place, scope: ids.Def };
 pub const State = struct {
+    foreign_attrs: std.AutoHashMapUnmanaged(Place, Place) = .empty,
     allocator: ?Place = null,
     alloc_error: ?Place = null,
     derives: std.AutoHashMapUnmanaged(Place, bool) = .empty,
