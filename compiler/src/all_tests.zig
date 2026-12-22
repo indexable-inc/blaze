@@ -62,6 +62,7 @@ comptime {
     _ = @import("fast/chase_lev.zig");
     _ = @import("fast/general.zig");
     _ = @import("fast/meter.zig");
+    _ = @import("fast/squeeze.zig");
     _ = @import("fast/sync.zig");
     _ = @import("fast/team.zig");
     _ = @import("fast/work_pool.zig");
@@ -99,6 +100,7 @@ comptime {
     _ = @import("ladder/slow.zig");
     _ = @import("ladder/steady.zig");
     _ = @import("ladder/system.zig");
+    _ = @import("project/archives.zig");
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
     _ = @import("project/dependencies.zig");
@@ -140,6 +142,7 @@ comptime {
     _ = @import("rust/code/wide.zig");
     _ = @import("rust/code/width_test.zig");
     _ = @import("rust/edition.zig");
+    _ = @import("rust/facts.zig");
     _ = @import("rust/flow/build/format.zig");
     _ = @import("rust/flow/build/quad.zig");
     _ = @import("rust/flow/check/init.zig");
@@ -168,6 +171,7 @@ comptime {
     _ = @import("rust/host/reruns.zig");
     _ = @import("rust/host/server.zig");
     _ = @import("rust/host/spawn.zig");
+    _ = @import("rust/host/statics.zig");
     _ = @import("rust/host/text.zig");
     _ = @import("rust/host/tool_broker.zig");
     _ = @import("rust/host/undecided.zig");
@@ -186,6 +190,7 @@ comptime {
     _ = @import("rust/mono/linked.zig");
     _ = @import("rust/mono/native.zig");
     _ = @import("rust/mono/sections.zig");
+    _ = @import("rust/mono/symbols.zig");
     _ = @import("rust/names/attrs.zig");
     _ = @import("rust/names/builtin.zig");
     _ = @import("rust/names/builtin/asm.zig");
@@ -287,6 +292,7 @@ comptime {
     _ = @import("rust/tests/nesting.zig");
     _ = @import("rust/tests/programs.zig");
     _ = @import("rust/tests/recursion.zig");
+    _ = @import("rust/tests/reuse.zig");
     _ = @import("rust/tests/safe.zig");
     _ = @import("rust/tests/soft.zig");
     _ = @import("rust/tests/solve.zig");
@@ -303,6 +309,7 @@ comptime {
     _ = @import("rust/types/fold.zig");
     _ = @import("rust/types/infer.zig");
     _ = @import("rust/types/match.zig");
+    _ = @import("rust/types/reads.zig");
     _ = @import("rust/types/relate.zig");
     _ = @import("rust/types/select.zig");
     _ = @import("rust/types/show.zig");

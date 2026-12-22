@@ -481,7 +481,7 @@ test "rust.types adapter chain throughput and recursion limits" {
         defer if (kept.wide) |w2| table.a.destroy(w2);
         s.cache = &kept;
         defer s.cache = &cache;
-        if (open) try table.closures.put(table.a, id('h'), try w.callable(id('h')));
+        if (open) try table.setClosure(id('h'), try w.callable(id('h')));
         defer _ = table.closures.remove(id('h'));
         for (0..2) |_| try std.testing.expectEqual(.yes, (try s.prove(try w.goal("Ch"))).status);
         try std.testing.expectEqual(asked, kept.evaluations.load(.monotonic));

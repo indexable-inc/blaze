@@ -399,12 +399,8 @@ pub const Member = struct {
 };
 pub const Members = IdMap(Member, Def);
 
-/// Whether `d` answers for the pair: the later one of a crate, or the one in the later crate, which sees
-/// both and knows of its own types what no crate below it can.
-fn asks(d: Def, other: Def) bool {
-    return if (d.crate == other.crate) d.index > other.index else d.crate > other.crate;
-}
-
+/// Of a pair, the later one of a crate answers, or the one in the later crate, which sees both and knows of its own
+/// types what no crate below it can.
 pub fn coherence(q: anytype, d: Def) Error!void {
     if (q.kind(d) != .impl) return;
     const i = try q.impl(d);
@@ -423,9 +419,11 @@ pub fn coherence(q: anytype, d: Def) Error!void {
         const flags = (try q.trait(tr.def)).flags;
         var candidates = q.implsOf(tr.def, key);
         while (candidates.next()) |other| {
-            if (!asks(d, other)) continue;
+            if (d == other or d.crate < other.crate) continue;
             const j = try q.impl(other);
+            // Most pairs end here, without a word about their order.
             if (types.match.apart(q.types, tr.args, j.trait.?.args)) continue;
+            if (!q.implFollows(tr.def, d, other)) continue;
             const opposite = j.trait.?.polarity != tr.polarity;
             if (!opposite and flags.marker) continue;
             var undecided = false;
@@ -458,7 +456,8 @@ pub fn coherence(q: anytype, d: Def) Error!void {
         defer names.deinit(a);
         for (i.items) |item| try names.put(a, Member.key(q, item), item);
         for (q.inherentImpls(key)) |other| {
-            if (!asks(d, other)) continue;
+            // Both are in the bucket, which has its order.
+            if (if (d.crate == other.crate) d.index <= other.index else d.crate < other.crate) continue;
             const j = try q.impl(other);
             if (types.match.apart(q.types, i.self, j.self)) continue;
             for (j.items) |item| {

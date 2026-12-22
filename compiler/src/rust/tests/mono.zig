@@ -271,7 +271,7 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
         if (f.why) |why| {
             // Its code met the refused field after the queries had run.
             refused += 1;
-            try t.expectEqualStrings("E0107", why.reason);
+            try t.expectEqualStrings("E0107", session.symbols.get(why.reason));
         } else try t.expectEqualStrings(coverage.failures.items[0].reason, f.reason);
     }
     try t.expectEqual(1, refused);

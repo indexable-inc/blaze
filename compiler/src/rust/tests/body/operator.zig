@@ -32,7 +32,7 @@ test "rust.body operator dispatch records method, output projection and implicit
     try t.expectEqual(0, names.faults().len);
     var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
     var q = db.worker(a, 0);
-    errdefer for (q.faults.items) |fault| std.debug.print("{s}\n", .{fault.reason});
+    errdefer for (q.faults.items) |fault| std.debug.print("{s}\n", .{q.text(fault.reason)});
     try q.buildIndex();
     for (db.definitions) |d| {
         if (q.kind(d) != .fn_) continue;

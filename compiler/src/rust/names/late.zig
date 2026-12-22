@@ -386,11 +386,31 @@ pub const Walk = struct {
         for (0..list.len) |i| {
             const n = w.ast().list(list)[i];
             const tag = w.ast().tag(n);
-            if (!collect.declaration(tag)) try w.visit(n);
-            if (tag != .item_macro_rules) continue;
-            // Textual macros enter scope at their declaration.
-            const def = w.c.owners.get(.{ .buffer = w.at.buffer, .node = n }) orelse continue;
-            try w.push(w.key(w.ast().as(.item_macro_rules, n).name, .macro), .{ .def = def });
+            if (!collect.declaration(tag)) try w.visit(n) else try w.declared(.{ .buffer = w.at.buffer, .node = n });
+        }
+    }
+    /// Textual macros enter scope at their declaration, and so do those that a macro on a declaration
+    /// gives. Collection has expanded these, to a limited depth.
+    fn declared(w: *Walk, at: Place) anyerror!void {
+        const c = w.c;
+        const t = c.ast(at.buffer);
+        switch (t.get(at.node)) {
+            .root => |x| for (t.list(x.items)) |n| try w.declared(.{ .buffer = at.buffer, .node = n }),
+            .item_macro_call, .stmt_macro => if (c.output(at)) |given| try w.declared(given),
+            .block => |x| for (t.list(x.stmts)) |n| try w.declared(.{ .buffer = at.buffer, .node = n }),
+            inline else => |x| if (@hasField(@TypeOf(x), "attrs")) {
+                if (c.owners.get(at)) |def| {
+                    if (@TypeOf(x) == @FieldType(tree.Node, "item_macro_rules")) {
+                        const outer = w.at;
+                        defer w.at = outer;
+                        w.at = at;
+                        try w.push(w.key(x.name, .macro), .{ .def = def });
+                    }
+                    for (c.attrs(def)) |own| if (c.output(own)) |given| try w.declared(given);
+                } else if (c.replaced.get(at)) |places| {
+                    for (places) |own| if (c.output(own)) |given| try w.declared(given);
+                } else for (t.list(x.attrs)) |n| if (c.output(.{ .buffer = at.buffer, .node = n })) |given| try w.declared(given);
+            },
         }
     }
     fn nested(w: *Walk, n: Index, kind: d.Kind) !ids.Def {

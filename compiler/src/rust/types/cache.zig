@@ -8,18 +8,20 @@ const std = @import("std");
 const Lock = @import("../../fast/sync.zig").Lock;
 const query = @import("query.zig");
 const ty = @import("ty.zig");
+const reads = @import("reads.zig");
 const Def = @import("../ids.zig").Def;
+const Symbol = @import("../ids.zig").Symbol;
 const A = std.mem.Allocator;
 const parking = std.Io.Threaded.global_single_threaded.io();
 
-pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, suspended, revealed, adt, trait, impl, closures, scalar, unsizedTail, inert, objectSafe, checked, graph, graphInConst };
+pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, suspended, revealed, adt, trait, impl, closures, scalar, inferredOutlives, unsizedTail, inert, objectSafe, checked, graph, graphInConst };
 /// What the table holds for each topic.
 pub fn Answer(comptime topic: Topic) type {
     return switch (topic) {
         .generics => query.Generics,
         .identity => ty.List,
         .param => ty.Term,
-        .predicates, .superPredicates, .itemBounds => []const ty.Pred,
+        .predicates, .superPredicates, .itemBounds, .inferredOutlives => []const ty.Pred,
         .typeOf, .revealed => ty.Ty,
         .signature => query.Signature,
         .callable => query.Callable,
@@ -35,7 +37,8 @@ pub fn Answer(comptime topic: Topic) type {
     };
 }
 pub const Step = struct { def: Def, topic: Topic };
-pub const Fault = struct { def: Def, state: @import("../state.zig").State, reason: []const u8, path: []const Step = &.{} };
+/// Stays with answers that outlive whoever met it: see `Kept` in `state.zig`.
+pub const Fault = struct { def: Def, state: @import("../state.zig").State, reason: Symbol, path: []const Step = &.{} };
 
 const State = std.atomic.Value(u32);
 const vacant = 0;
@@ -63,7 +66,7 @@ pub const Table = struct {
     /// Checked bodies and graphs that were computed here, not mapped with an image.
     bodies: std.atomic.Value(u32) = .init(0),
 
-    const width = std.meta.fieldNames(Topic).len;
+    pub const width = std.meta.fieldNames(Topic).len;
     const Slot = struct { state: *State, view: **const anyopaque };
 
     pub fn init(a: A, total: usize, lanes: u32) !Table {
@@ -114,6 +117,12 @@ pub const Table = struct {
         w.point(at + @offsetOf(Table, "views"), views);
     }
 
+    /// The answer at `at`, once it is there and nothing was refused for it.
+    pub fn clean(t: *const Table, comptime topic: Topic, at: usize) ?*const Answer(topic) {
+        if (t.states[at].load(.acquire) != ready) return null;
+        return @ptrCast(@alignCast(t.views[at]));
+    }
+
     fn slot(t: *Table, index: usize, topic: Topic) Slot {
         const i = index * width + @backingInt(topic);
         return .{ .state = &t.states[i], .view = &t.views[i] };
@@ -147,7 +156,7 @@ pub const Table = struct {
                     if (cursor == q.lane) break;
                 }
                 try path.append(q.a, edge.target);
-                try q.note(.{ .def = edge.target.def, .state = .wrong, .reason = "item query cycle", .path = path.items });
+                try q.note(.{ .def = edge.target.def, .state = .wrong, .reason = try q.symbol("item query cycle"), .path = path.items });
                 return error.Cycle;
             }
         }
@@ -189,18 +198,21 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
     const slot = table.slot(q.db.position(d), topic);
     const state = slot.state;
     const step: Step = .{ .def = d, .topic = topic };
+    const record = reads.from(q);
+    if (record) |r| r.step(d, @backingInt(topic));
     while (true) {
         const owner = state.load(.acquire) & ~parked;
+        if (record) |r| if (owner == noisy or owner == reported or owner == cycle) r.touch(.faulty);
         switch (owner) {
             ready => return @ptrCast(@alignCast(slot.view.*)),
             noisy => {
                 const view: *const T = @ptrCast(@alignCast(slot.view.*));
-                if (q.stack.items.len != 0) try q.hear(causes(T, view));
+                if (q.db.replays) try q.tell(causes(T, view)) else if (q.stack.items.len != 0) try q.hear(causes(T, view));
                 return view;
             },
             reported, cycle => {
                 const list = refusal(slot);
-                if (q.stack.items.len != 0) try q.hear(list);
+                if (q.db.replays) try q.tell(list) else if (q.stack.items.len != 0) try q.hear(list);
                 q.why = if (list.len != 0) list[0] else null;
                 return if (owner == cycle) error.Cycle else error.Reported;
             },
@@ -214,6 +226,14 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
                 q.why = null;
                 try q.stack.append(q.a, step);
                 defer _ = q.stack.pop();
+                var whole = false;
+                if (record) |r| r.open();
+                defer if (record) |r| {
+                    const made = r.close();
+                    if (!whole) r.touch(.faulty) else r.steps.append(r.a, .{ .slot = @intCast(q.db.position(d) * r.width + @backingInt(topic)), .from = made }) catch {
+                        r.broken = true;
+                    };
+                };
                 const value = compute(q, d) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     const list = try q.a.create([]const Fault);
@@ -235,11 +255,13 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
                 view.* = value;
                 slot.view.* = @ptrCast(view);
                 if (T == query.Stored and value.final) _ = table.bodies.fetchAdd(1, .monotonic);
+                whole = list.len == 0 and (T != query.Stored or value.final);
                 publish(state, if (T == query.Stored and !value.final) vacant else if (list.len == 0) ready else noisy);
                 return view;
             },
             else => table.wait(q, .{ .stack = q.stack.items, .target = step, .state = state, .owner = owner }) catch |err| {
                 if (err == error.Cycle) q.cycles += 1;
+                if (record) |r| r.touch(.faulty);
                 return err;
             },
         }
@@ -307,6 +329,9 @@ test "rust.items wait graph reconstructs nested stacks and ignores completed own
         faults: std.ArrayList(Fault) = .empty,
         fn note(l: *@This(), f: Fault) A.Error!void {
             try l.faults.append(l.a, f);
+        }
+        fn symbol(_: *@This(), _: []const u8) A.Error!Symbol {
+            return .empty;
         }
     };
     var x: Lane = .{ .lane = 0, .a = a };

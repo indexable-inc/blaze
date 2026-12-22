@@ -121,7 +121,7 @@ const Live = struct {
     fn one(l: *Live, a: A, plan: *const session.Plan, index: usize, dir: S) !?S {
         try Dir.cwd().deleteTree(l.io, dir);
         try Dir.cwd().createDirPath(l.io, dir);
-        const compiler: host_program.Compiler = .{ .io = l.io, .library = l.lib, .code = l.o.out, .stored = &.{l.replay.store.home}, .workers = l.workers, .names = true };
+        const compiler: host_program.Compiler = .{ .io = l.io, .library = l.lib, .code = l.o.out, .stored = &.{l.replay.store.home}, .workers = l.workers };
         return compiler.compile(a, plan.units, index, plan.scripts, plan.macros.?, null, try path.join(a, &.{ dir, "program" }));
     }
 

@@ -128,10 +128,10 @@ fn whole(w: *Io.Writer, roots: *const ledger.Roots, stage: Stage) !void {
     try w.print(", on all of these {d}", .{all});
     if (without != 0) try w.print("; apart from those, {d} without a system library of this machine, {d} of them with nothing else against them", .{ without, unharmed });
     if (away != 0) try w.print("; {d} of the scored for another system that they are for", .{away});
-    for ([_]ledger.Class{ .source, .system, .other_features }, [_]S{ "refused by its source", "for a system we do not have", "needs other features" }) |class, text| {
+    for ([_]ledger.Class{ .source, .system, .other_features, .script_features }, [_]S{ "refused by its source", "for a system we do not have", "needs other features", "with a build script that refuses its defaults here" }) |class, text| {
         const n = classes.get(class);
         if (n == 0) continue;
-        try w.print("; {d} {s} ({s}):", .{ n, text, if (class.apart()) "not in the counts" else "scored with those of docs.rs" });
+        try w.print("; {d} {s} ({s}):", .{ n, text, if (class.apart()) "not in the counts" else if (class == .script_features) "scored with other features" else "scored with those of docs.rs" });
         for (roots.keys(), roots.values()) |name, *root| if (root.age == 0 and root.class == class) try w.print(" {s}", .{name});
     }
     if (scored != roots.count()) try w.print("; {d} more were whole when last scored", .{roots.count() - scored});
