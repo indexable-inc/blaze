@@ -35,7 +35,8 @@ pub fn attributes(c: *Crate, walk: anytype) !void {
             const t = c.ast(at.buffer);
             if (t.tag(at.node) != .attr or c.proc(at) != null) continue;
             const attr = t.as(.attr, at.node);
-            if (c.builtins.attributes.derives.get(at)) |is_const| {
+            const derived = state.derives.get(at) orelse try @import("attributes.zig").settleDerive(c, c.scope(d), at);
+            if (derived) |is_const| {
                 try list(c, walk, d, at, attr.args, is_const);
                 continue;
             }

@@ -261,7 +261,10 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
 }
 
 fn unresolved(c: *Crate, p: Place, at: Place, name: Str) !void {
-    if (c.ast(p.buffer).tag(p.node) == .item_foreign_mod) {
+    const tag = c.ast(p.buffer).tag(p.node);
+    if (tag == .item_struct or tag == .item_enum or tag == .item_union)
+        return c.builtins.attributes.unresolved.put(c.a, at, name);
+    if (tag == .item_foreign_mod) {
         const entry = try c.builtins.attributes.foreign_attrs.getOrPut(c.a, p);
         if (!entry.found_existing) entry.value_ptr.* = at;
     }

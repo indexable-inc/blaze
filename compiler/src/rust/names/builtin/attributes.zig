@@ -11,6 +11,7 @@ const Decision = enum { keep, remove, ordinary };
 const Key = enum { derive, derive_const, @"test", bench, test_case, cfg_eval, cfg_accessible, define_opaque, contract_test, global_allocator, alloc_error_handler, contracts_ensures, contracts_requires, eii, unsafe_eii, eii_declaration, autodiff_forward, autodiff_reverse, offload_kernel };
 const Pending = struct { item: Place, attr: Place, scope: ids.Def };
 pub const State = struct {
+    unresolved: std.AutoHashMapUnmanaged(Place, Str) = .empty,
     foreign_attrs: std.AutoHashMapUnmanaged(Place, Place) = .empty,
     allocator: ?Place = null,
     alloc_error: ?Place = null,
@@ -45,6 +46,20 @@ fn resolve(c: *Crate, scope: ids.Def, at: Place) !?Resolved {
     const name = c.text(if (key == .empty) c.row(d).name else key);
     const kind = std.meta.stringToEnum(Key, name) orelse return null;
     return .{ .kind = kind, .path = path, .result = res };
+}
+
+// A module may precede the extern declaration or re-export used in its
+// attribute path. Only derive expansion is still valid after collection.
+pub fn settleDerive(c: *Crate, scope: ids.Def, at: Place) !?bool {
+    const entry = c.builtins.attributes.unresolved.fetchRemove(at) orelse return null;
+    if (try resolve(c, scope, at)) |r| {
+        if (r.kind == .derive or r.kind == .derive_const) {
+            try c.record(r.path, r.result);
+            return r.kind == .derive_const;
+        }
+    }
+    try c.fault(at, .gap, entry.value);
+    return null;
 }
 
 pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?Resolved) !Decision {
@@ -318,7 +333,9 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
             \\#[rustc_builtin_macro(cfg_accessible)] pub macro exists($t:tt){}
             \\#[rustc_diagnostic_item="Default"] trait Init {fn make()->Self;}
             \\#[rustc_builtin_macro(Default,attributes(default))] pub macro Build($t:tt){}
+            \\#[crate::later::apply(Build)] struct Early;
             \\#[rustc_builtin_macro(derive)] pub macro apply($t:tt){}
+            \\mod later { pub use crate::apply; }
             \\macro_rules! tagged { ($d:ty)=>{#[crate::apply($d)] enum Value {#[default] A{n:u32=7},B}} }
             \\tagged!(Build);
             \\#[exists(Value)] #[mark(Later)] fn foo(){}
@@ -348,5 +365,6 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
     try std.testing.expect(c.lookup(c.table.root, .values, try c.intern("missing")) == null);
     try std.testing.expect(c.lookup(c.table.root, .values, try c.intern("private_item")) == null);
     try std.testing.expectEqual(1, c.builtins.attributes.opaque_defs.count());
+    try std.testing.expectEqual(3, std.mem.countScalar(@import("../defs.zig").Kind, c.rows.items(.kind), .impl));
     try std.testing.expect(c.output(c.builtins.attributes.alloc_error.?) != null);
 }
