@@ -233,6 +233,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
         switch (q.kind(member)) {
             .assoc_fn => try methods.check(q, member, decl, args, &projections),
             .assoc_type => try methods.checkType(q, member, decl, args, &projections),
+            .assoc_const => try methods.checkConst(q, member, decl, args, &projections),
             else => {},
         }
     }

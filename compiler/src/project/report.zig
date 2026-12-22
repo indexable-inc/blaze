@@ -385,6 +385,7 @@ fn rule(code: u16) S {
         323 => "the trait has an item with this name, but it is not a constant",
         324 => "the trait has an item with this name, but it is not a method",
         390 => "a primitive type cannot have an inherent impl here",
+        326 => "this constant does not have the type that the trait declares",
         403 => "this parameter is declared twice",
         404 => "this is not a trait",
         407 => "the trait has no method with this name",

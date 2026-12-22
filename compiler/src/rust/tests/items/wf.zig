@@ -229,6 +229,34 @@ test "rust.items a member of an impl asks for no more than the trait's" {
     });
 }
 
+// Every row was run through rustc.
+test "rust.items a constant of an impl has the type that the trait's has" {
+    const more = "struct O<T:?Sized>(*const T); ";
+    inline for (.{
+        .{ "trait T{const C:u8;} impl T for u8{const C:u8=0;}", null },
+        .{ "trait T{const C:u8;} impl T for u8{const C:u16=0;}", "E0326" },
+        .{ "trait T{const C:u8=1;} impl T for u8{const C:u16=0;}", "E0326" },
+        .{ "trait T{const C:Self;} impl T for u8{const C:u8=0;}", null },
+        .{ "trait T{const C:Self;} impl T for u8{const C:u16=0;}", "E0326" },
+        .{ "trait T<X>{const C:O<X>;} impl T<u8> for u8{const C:O<u8>=O(&0);}", null },
+        .{ "trait T<X>{const C:O<X>;} impl T<u8> for u8{const C:O<u16>=O(&0);}", "E0326" },
+        .{ "trait T{type Y;const C:Self::Y;} impl T for u8{type Y=u8;const C:u8=0;}", null },
+        .{ "trait T{type Y;const C:Self::Y;} impl T for u8{type Y=u8;const C:u16=0;}", "E0326" },
+        .{ "trait T:B{const C:O<Self::X>;} impl T for u8{const C:O<u16>=O(&0);}", null },
+        .{ "trait T:B{const C:O<Self::X>;} impl T for u8{const C:O<u8>=O(&0);}", "E0326" },
+        .{ "trait T{const C:[u8;2];} impl T for u8{const C:[u8;2]=[0,0];}", null },
+        .{ "trait T{const C:[u8;2];} impl T for u8{const C:[u8;3]=[0,0,0];}", "E0326" },
+        .{ "trait T{const C:!;} impl T for u8{const C:u8=0;}", "E0326" },
+        .{ "trait T{const C:&'static u8;} impl<'a> T for &'a (){const C:&'a u8=&0;}", "E0478" },
+        .{ "trait T{const C:&'static u8;} impl<'a> T for &'a (){const C:&'static u8=&0;}", null },
+        .{ "trait T<'a>{const C:&'a u8;} impl<'a> T<'a> for u8{const C:&'static u8=&0;}", null },
+        .{ "trait T<'a,'b>{const C:&'b u8;} impl<'a,'b> T<'a,'b> for u8{const C:&'a u8=&0;}", "E0478" },
+        .{ "trait T<'a:'b,'b>{const C:&'b u8;} impl<'a:'b,'b> T<'a,'b> for u8{const C:&'a u8=&0;}", null },
+        .{ "trait T{const C:for<'a> fn(&'a u8);} impl T for u8{const C:fn(&'static u8)=loop{};}", "E0478" },
+        .{ "trait T{const C:fn(&'static u8);} impl T for u8{const C:fn(&u8)=loop{};}", null },
+    }) |row| try table(&.{.{ more ++ row[0], row[1] }});
+}
+
 test "rust.items a method of an impl has the lifetime parameters of the trait's" {
     // Every verdict is rustc's, in both editions.
     const cases = [_]struct { []const u8, ?[]const u8 }{
@@ -437,7 +465,6 @@ test "rust.items an object type says the value of each associated type" {
         .{ "trait C:B<X=u8>{} trait D:C{} fn f(x:&dyn D){}", null },
         .{ "trait H<T>{type Y;} trait I2<T>:H<T,Y=T>{} fn f(x:&dyn I2<u8>){}", null },
     });
-
 }
 
 // Every row was run through rustc, with std's names for these.
@@ -467,6 +494,8 @@ test "rust.items a receiver leads to the type of its impl" {
         .{ more ++ "trait Id{type O;} impl<X> Id for X{type O=X;} impl S{fn m(self:&<S as Id>::O){}}", null },
         .{ more ++ "trait T{type O;fn m(self:Self::O);}", "E0307" },
         .{ more ++ "trait T:De{fn m(self:&Self::Target);}", "E0307" },
+    });
+}
 
 // Every row was run through rustc.
 test "rust.items a program starts at a function that the runtime can call" {
@@ -510,6 +539,4 @@ test "rust.items a program starts at a function that the runtime can call" {
     }
     try std.testing.expectEqual(null, try @import("../solve.zig").itemsOfProgram("#![no_main]" ++ more));
     try std.testing.expectEqual(null, try items(more));
-    });
-}
 }

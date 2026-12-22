@@ -1,4 +1,4 @@
-//! A method of an impl against the one that its trait declares.
+//! An item of an impl against the one that its trait declares.
 const std = @import("std");
 const IdMap = @import("../map.zig").Map;
 const Def = @import("../ids.zig").Def;
@@ -32,7 +32,7 @@ pub fn check(q: anytype, member: Def, decl: Def, args: ty.List, projections: any
     var c: Compare(@TypeOf(q)) = .{ .q = q, .member = member, .decl = decl, .trait_args = args, .projections = projections };
     const asked = c.demands(.{ sig.sig, expected.sig }) catch |err| return overlap.propagate(q, member, err);
     if (asked) |code| return q.fail(member, code);
-    const fault = c.run(sig, expected) catch |err| return overlap.propagate(q, member, err);
+    const fault = c.run(.{ x.tys, y.tys }, .{ sig.regions, expected.regions }) catch |err| return overlap.propagate(q, member, err);
     if (fault) |code| return q.fail(member, code);
 }
 
@@ -42,6 +42,17 @@ pub fn checkType(q: anytype, member: Def, decl: Def, args: ty.List, projections:
     var c: Compare(@TypeOf(q)) = .{ .q = q, .member = member, .decl = decl, .trait_args = args, .projections = projections };
     const asked = c.demands(null) catch |err| return overlap.propagate(q, member, err);
     if (asked) |code| return q.fail(member, code);
+}
+
+/// An associated constant of an impl against the one that its trait declares: a function without inputs, as types go.
+pub fn checkConst(q: anytype, member: Def, decl: Def, args: ty.List, projections: anytype) Error!void {
+    try parameters(q, member, decl);
+    var c: Compare(@TypeOf(q)) = .{ .q = q, .member = member, .decl = decl, .trait_args = args, .projections = projections, .mismatch = "E0326" };
+    const asked = c.demands(null) catch |err| return overlap.propagate(q, member, err);
+    if (asked) |code| return q.fail(member, code);
+    const tys = .{ try q.types.list(&.{.of(.ty, try q.typeOf(member))}), try q.types.list(&.{.of(.ty, try q.typeOf(decl))}) };
+    const fault = c.run(tys, .{ 0, 0 }) catch |err| return overlap.propagate(q, member, err);
+    if (fault) |code| return q.fail(member, code);
 }
 
 fn parameters(q: anytype, member: Def, decl: Def) Error!void {
@@ -75,15 +86,18 @@ fn Compare(comptime Q: type) type {
         decl: Def,
         trait_args: ty.List,
         projections: *MethodTypes(Q),
+        /// The code for types that differ in more than lifetimes.
+        mismatch: []const u8 = "E0053",
 
-        /// Null when the method can stand in for the trait's; otherwise rustc's code.
-        fn run(c: *S, sig: query.Signature, declared: query.Signature) !?[]const u8 {
+        /// Null when the item can stand in for the trait's; otherwise rustc's code. `tys` are the types of the inputs and
+        /// the result, the item's own and the trait's, and `bound` how many lifetimes each binds.
+        fn run(c: *S, tys: [2]ty.List, bound: [2]u32) !?[]const u8 {
             const q = c.q;
             const g = try q.generics(c.member);
             const own = q.types.items(try q.identity(c.member))[g.start..];
             const subst = try types.solve.concat(q.types, q.types.items(c.trait_args), own);
-            var given = q.types.field(sig.sig, .sig, .tys);
-            var wanted = try types.fold.subst(q.types, q.types.field(declared.sig, .sig, .tys), subst);
+            var given = tys[0];
+            var wanted = try types.fold.subst(q.types, tys[1], subst);
             if (witness.named(q, c.projections.owner)) {
                 // Only what converts freely may differ from the trait's view, `Self via W`.
                 wanted = try witness.free(q.types, try c.projections.visit(wanted));
@@ -105,8 +119,8 @@ fn Compare(comptime Q: type) type {
             var solver = types.solve.Solver(Q).init(q, &table, &cache, try table.ts.list(env));
             var values: Values = .{ .q = q, .table = &table, .decl = c.decl };
             defer values.deinit();
-            var y = try values.visit(try subtype.open(&table, wanted, declared.regions, true));
-            var x = try subtype.open(&table, given, sig.regions, false);
+            var y = try values.visit(try subtype.open(&table, wanted, bound[1], true));
+            var x = try subtype.open(&table, given, bound[0], false);
             var formed: std.ArrayList(ty.Term) = .empty;
             defer formed.deinit(a);
             try formed.append(a, y);
@@ -220,7 +234,7 @@ fn Compare(comptime Q: type) type {
             defer table.rollback(snap);
             var relation: subtype.Relation(Q) = .{ .table = table, .q = c.q, .cache = solver.cache };
             defer relation.deinit();
-            if (!try relation.function(x, y, 0)) return "E0053";
+            if (!try relation.function(x, y, 0)) return c.mismatch;
             const granted: []const outlives.Bound = if (values.found.items.len == 0 and debts == 0) &.{} else try c.wellFormed(table, solver.env, formed);
             for (0..debts) |i| if (try c.pays(solver, &relation, granted, table.owed.items[i])) |code| return code;
             if (try values.bounds(solver, &relation, granted)) |code| return code;
