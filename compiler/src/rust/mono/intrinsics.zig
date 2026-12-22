@@ -42,7 +42,7 @@ pub const Rule = union(enum) {
     box_write,
     /// Clears bits of an address.
     mask,
-    /// Calls a function and says whether a panic was caught. Here a panic ends the program, so none is.
+    /// Calls a function and says whether a panic was caught. With `cfg.panic` abort none ever is.
     catch_panic,
     /// Panics when the type cannot hold the value: no value at all, or a filled one.
     valid: enum { inhabited, zero, one },
@@ -508,6 +508,7 @@ pub const Rewrite = struct {
                 break :blk .{ .cast = .{ .kind = .with_exposed_provenance, .value = .{ .copy = kept }, .ty = dest } };
             },
             .catch_panic => {
+                comptime std.debug.assert(@import("../package/cfg.zig").panic == .abort);
                 if (dest != T.bool) return error.InvalidIntrinsic;
                 const run = try r.home(block, args[0]);
                 const first: u32 = @intCast(r.operands.items.len);
