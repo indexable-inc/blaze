@@ -55,7 +55,8 @@ report gaps. Reborrows with a single origin keep their backing loans live.
 The region pass checks reference returns and annotated bindings against
 signature and predicate bounds. It follows nested references through arrays
 and slices, enforcing invariance below mutable references. Direct calls can
-return a static reference or one tied to a single late-bound input. The
+return a static reference, one tied to a single late-bound input, or a shared
+reference that keeps every input of its region alive. The
 oracle distinguishes rustc's unnumbered lifetime diagnostic from numbered
 errors. Higher-ranked closure requirements and opaque member constraints
 remain open.
