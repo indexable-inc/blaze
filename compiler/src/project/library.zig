@@ -195,9 +195,11 @@ pub const Library = struct {
         l.* = undefined;
     }
 
-    /// A session that sees the library and nothing that another program added.
-    pub fn program(l: *const Library, a: A) !session.Session {
+    /// A session that sees the library and nothing that another program added. `backing` takes back what is freed, as
+    /// an arena does not: the tables for one crate are often larger than the crate.
+    pub fn program(l: *const Library, a: A, backing: A) !session.Session {
         var front = try session.Session.init(a, l.front.crates.items);
+        front.lane = .init(backing);
         front.base = l.db;
         return front;
     }
