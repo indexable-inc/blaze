@@ -330,12 +330,36 @@ fn settle(s: anytype, o: hir.Origin, flag: g.Place, mark: usize, yes: g.Block, n
 }
 
 /// Goes on in the current block when the value at `p` has the parts of `v`.
-fn same(s: anytype, o: hir.Origin, p: g.Place, t: ty.Ty, v: ty.Term, no: g.Block, depth: usize) anyerror!void {
+fn same(s: anytype, o: hir.Origin, p: g.Place, declared: ty.Ty, v: ty.Term, no: g.Block, depth: usize) anyerror!void {
     if (depth >= 128) return error.GapPatternDepth;
     const k = s.ts.get(v);
+    // A field declared as `T::Inner` has the type that its value has.
+    const t = if (s.ts.tag(declared) != .alias) declared else switch (k) {
+        inline .ct_int, .ct_tree => |x| x.ty,
+        else => return error.GapConstantPatternPart,
+    };
     if (k == .ct_int) {
         const n = k.ct_int;
         const next = try s.block();
+        const base = s.ts.bare(t);
+        if (base != t or s.ts.tag(base) == .ptr) {
+            // The bits decide, and a switch takes a plain number.
+            const plain: ty.Ty = if (s.ts.tag(base) == .ptr) .prim(.usize) else base;
+            try Subject.scalar(s, plain);
+            const mark = s.active.items.len;
+            const bits = try s.temp(plain, o);
+            try s.assign(bits, .{ .cast = .{ .kind = .transmute, .ty = plain, .value = .{ .copy = p } } }, o);
+            const pass = try s.block();
+            const fail = try s.block();
+            try s.branch(.{ .copy = bits }, plain, @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96, pass, fail, o);
+            s.start(fail);
+            try s.deaths(mark, o);
+            s.finish(.{ .goto = no }, o);
+            s.start(pass);
+            try s.end(mark, o);
+            s.finish(.{ .goto = next }, o);
+            return s.start(next);
+        }
         try Subject.scalar(s, t);
         switch (s.ts.get(t).prim) {
             .f16, .f32, .f64, .f128 => {
