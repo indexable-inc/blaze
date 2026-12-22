@@ -827,6 +827,31 @@ test "rust.flow a closure follows references and a cast borrows again" {
 }
 
 // Every row was run through rustc.
+test "rust.flow a place starts at the value that a coercion made" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(a:&mut [i32;2])->&mut i32 {&mut (a as &mut [i32])[0]}", 0 },
+        .{ "fn f<const N:usize>(a:&mut [i32;N])->&mut i32 {let r=&mut (a as &mut [i32])[0]; r}", 0 },
+        .{ "fn f(a:&mut [i32;2])->i32 {let r=&mut (a as &mut [i32])[0]; a[1]=2; *r}", 506 },
+        .{ "fn f(a:&mut [i32;2])->i32 {(a as &mut [i32])[0]=1; a[1]=2; a[0]}", 0 },
+        .{ "fn f<'a>(a:&'a mut Sv)->&'a mut (dyn Tr+'a) {&mut *(a as &mut dyn Tr)} trait Tr{} struct Sv; impl Tr for Sv{}", 0 },
+        .{ "fn f()->&'static mut [i32] {let mut a=[1,2]; &mut *(&mut a as &mut [i32])}", 515 },
+    });
+}
+
+// Every row was run through rustc.
+test "rust.flow a closure that indexes a captured slice reads its length from the capture" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(s:&[i32],i:usize)->i32 {let c=|i:usize|s[i]; c(i)}", 0 },
+        .{ "fn f(s:&mut [i32]) {let mut c=|i:usize|{s[i]=1;}; c(0); c(1); s[0]=2;}", 0 },
+        .{ "fn f(s:&mut [i32]) {let mut c=|i:usize|{s[i]=1;}; s[0]=2; c(1);}", 503 },
+        .{ "fn f(s:&mut [i32]) {let mut c=move|i:usize|{s[i]=1;}; c(0); c(1);}", 0 },
+        .{ "fn f(p:&mut Pr<'_>)->i32 {let mut c=|i:usize|{p.a[i]=1;}; p.b=2; c(1); p.b} struct Pr<'a>{a:&'a mut [i32],b:i32}", 0 },
+        .{ "fn f(s:&[i32])->i32 {let c=||{let d=|i:usize|s[i]; d(0)+d(1)}; c()}", 0 },
+        .{ "fn f(s:&[i32])->i32 {let c=||match *s {[a,..,b]=>a+b,_=>0}; c()}", 0 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow a temporary lives as long as the bindings that the source extends it to" {
     const own = " struct Own(i32); impl D for Own{fn release(&mut self){}} fn g()->Own{Own(1)}";
     try sources(false, [_]struct { []const u8, u16 }{
