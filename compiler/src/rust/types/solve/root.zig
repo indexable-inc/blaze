@@ -423,7 +423,7 @@ pub fn Solver(comptime Q: type) type {
                 const imp = try s.q.impl(inst.def);
                 const item = imp.provides(s.q, p.def);
                 if (item == null and (try s.q.trait(tr)).flags.specialization) return error.InheritedSpecializedItem;
-                if (imp.has_defaults and ts.flags(args).has_param) return ambiguous;
+                if (ts.flags(args).has_param and !imp.settles(s.q, inst.def, item)) return ambiguous;
                 const subst = if (item != null) try concat(ts, ts.items(inst.args), items[n..]) else args;
                 var value = try s.asCompared(try fold.subst(ts, try s.q.typeOf(item orelse p.def), subst));
                 var expected = p.term.term();
@@ -645,7 +645,7 @@ pub fn Solver(comptime Q: type) type {
             }
             const id = only orelse return null;
             const imp = try s.q.impl(id);
-            if (imp.has_defaults) return null;
+            if (kind == .is_projection and !imp.settles(s.q, id, imp.provides(s.q, kind.is_projection.def))) return null;
             if (comptime witness.known(Q)) if (receiver and witness.direct(s.q, id, imp) and !try witness.agrees(s, id, tr, args)) return null;
             const vars = try s.instance(id, args) orelse return null;
             try s.oweHeader(id, imp.trait.?.args, vars);
