@@ -1,0 +1,175 @@
+//! One arena per plan. Unit numbers include build scripts and unrelated
+//! targets, so assign dense crate numbers only as dependencies become ready.
+const std = @import("std");
+const names = @import("names/crate.zig");
+const cfg = @import("names/cfg.zig");
+const graph = @import("package/mod.zig");
+const Unit = graph.Unit;
+const manifest = @import("../front/manifest.zig");
+const A = std.mem.Allocator;
+const Str = []const u8;
+const Crate = names.Crate;
+pub const Database = @import("items/mod.zig").Database(Crate);
+const Global = @import("types/ty.zig").Global;
+const Read = @import("names/modules.zig").Read;
+
+pub const Session = struct {
+    a: A,
+    symbols: *names.Symbols,
+    libraries: []const *const Crate,
+    crates: std.ArrayList(*const Crate) = .empty,
+    global: ?*Global = null,
+
+    pub fn init(a: A, libraries: []const *const Crate) !Session {
+        const symbols = if (libraries.len != 0) libraries[0].symbols else blk: {
+            const s = try a.create(names.Symbols);
+            try s.init(a);
+            break :blk s;
+        };
+        for (libraries, 0..) |lib, i| {
+            if (@backingInt(lib.options.id) != i or lib.symbols != symbols) return error.InvalidLibraryOrder;
+        }
+        var s: Session = .{ .a = a, .symbols = symbols, .libraries = libraries };
+        try s.crates.appendSlice(a, libraries);
+        return s;
+    }
+
+    pub fn add(s: *Session, options: names.Options) !*const Crate {
+        if (options.symbols != s.symbols or @backingInt(options.id) != s.crates.items.len) return error.InvalidCrateOrder;
+        const c = try s.a.create(Crate);
+        c.* = try names.build(s.a, options);
+        try s.crates.append(s.a, c);
+        return c;
+    }
+
+    pub fn vendored(a: A, io: std.Io, base: Str, aggregate: Str, read: Read) ![]const Unit {
+        const src = try std.fs.path.join(a, &.{ base, "vendor" });
+        var cache: graph.Cache = .{ .a = a, .io = io, .src_dir = src, .index_dir = src };
+        var dir = try std.Io.Dir.cwd().openDir(io, src, .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        const Record = @import("package/index.zig").Record;
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .directory) continue;
+            const root = try std.fs.path.join(a, &.{ src, entry.name });
+            const doc = try read(a, try std.fs.path.join(a, &.{ root, "Cargo.toml" }));
+            const pkg = (try manifest.parse(a, doc)).package;
+            const slot = try cache.headers.getOrPut(a, pkg.name);
+            if (slot.found_existing) return error.MultipleVendoredVersions;
+            const list = try a.alloc(Record, 1);
+            list[0] = .{ .version = try @import("package/semver.zig").Version.parse(pkg.version), .text = pkg.version, .line = doc, .yanked = false };
+            slot.value_ptr.* = list;
+        }
+        return graph.plan(a, &cache, aggregate, .{});
+    }
+
+    pub fn queries(s: *Session, lanes: u32) !Database {
+        const counts = try s.a.alloc(usize, s.crates.items.len);
+        for (s.crates.items, counts) |c, *count| {
+            if (c.faults().len != 0 or c.total != c.resolved) return error.IncompleteNames;
+            count.* = c.rows.len;
+        }
+        if (s.global == null) {
+            const g = try s.a.create(Global);
+            try g.init(s.a);
+            s.global = g;
+        }
+        return Database.init(s.a, s.symbols, s.global.?, s.crates.items, counts, lanes);
+    }
+
+    pub const Plan = struct {
+        units: []const Unit,
+        needed: []bool,
+        built: []?*const Crate,
+        cursor: usize = 0,
+
+        pub fn init(a: A, units: []const Unit, root: usize) !Plan {
+            if (root >= units.len) return error.InvalidBuildOrder;
+            const need = try a.alloc(bool, root + 1);
+            @memset(need, false);
+            need[root] = true;
+            var n = root + 1;
+            while (n != 0) {
+                n -= 1;
+                if (!need[n]) continue;
+                for (units[n].dependencies) |dep| {
+                    if (dep.unit >= n) return error.InvalidBuildOrder;
+                    need[dep.unit] = true;
+                }
+            }
+            const built = try a.alloc(?*const Crate, need.len);
+            @memset(built, null);
+            return .{ .units = units[0..need.len], .needed = need, .built = built };
+        }
+
+        pub fn next(p: *Plan, s: *Session, read: Read) !?*const Crate {
+            while (p.cursor < p.units.len and !p.needed[p.cursor]) p.cursor += 1;
+            if (p.cursor == p.units.len) return null;
+            const u = p.units[p.cursor];
+            const a = s.a;
+            var deps: std.ArrayList(names.Dependency) = .empty;
+            for (u.dependencies) |dep| {
+                try deps.append(a, .{ .name = dep.extern_name, .crate = p.built[dep.unit] orelse return error.InvalidBuildOrder });
+            }
+            var flags: std.ArrayList(Str) = .empty;
+            var values: std.ArrayList(cfg.Value) = .empty;
+            for (u.cfgs) |flag| {
+                if (std.mem.indexOfScalar(u8, flag, '=')) |eq| {
+                    try values.append(a, .{ .key = flag[0..eq], .value = std.mem.trim(u8, flag[eq + 1 ..], "\"") });
+                } else try flags.append(a, flag);
+            }
+            const env = try a.alloc(@import("names/builtin.zig").Env, u.env.len);
+            for (env, u.env) |*out, v| out.* = .{ .key = v.name, .value = v.value };
+            const c = try s.add(.{
+                .id = @fromBackingInt(@as(u32, @intCast(s.crates.items.len))),
+                .symbols = s.symbols,
+                .libraries = s.libraries,
+                .file = u.root,
+                .read = read,
+                .edition = u.edition,
+                .cfg = .{ .flags = flags.items, .values = values.items, .features = u.features },
+                .deps = deps.items,
+                .env = env,
+                .name = u.crate_name,
+            });
+            p.built[p.cursor] = c;
+            p.cursor += 1;
+            return c;
+        }
+    };
+};
+
+test "rust.session plans host macros, skips unrelated targets and shares item queries" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Fixture = struct {
+        fn read(_: A, file: Str) !Str {
+            if (std.mem.eql(u8, file, "input")) return "pub struct Marker;";
+            if (std.mem.eql(u8, file, "host")) return "#[cfg(proc_macro)] pub fn build(x: dep::Marker) {}";
+            return error.FileNotFound;
+        }
+        fn unit(name: Str) Unit {
+            return .{ .package = .{ .name = name, .version = "1.0.0" }, .target = .{ .kind = .lib, .name = name, .path = name }, .crate_name = name, .root = name, .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
+        }
+    };
+    var units = [_]Unit{ Fixture.unit("unrelated"), Fixture.unit("input"), Fixture.unit("host") };
+    units[2].target.kind = .proc_macro;
+    units[2].cfgs = &.{"proc_macro"};
+    units[2].dependencies = &.{.{ .extern_name = "dep", .unit = 1 }};
+    var p = try Session.Plan.init(a, &units, 2);
+    var s = try Session.init(a, &.{});
+    const dep = (try p.next(&s, Fixture.read)).?;
+    const root = (try p.next(&s, Fixture.read)).?;
+    try t.expect(try p.next(&s, Fixture.read) == null);
+    try t.expectEqual(2, root.rows.len);
+    var db = try s.queries(1);
+    var q = db.worker(a, 0);
+    for (db.definitions) |d| try q.answer(d);
+    const sig = try q.signature(root.children(root.table.root)[0]);
+    const input = q.types.items(q.types.get(sig.sig).sig.tys)[0].term();
+    try t.expectEqual(dep.children(dep.table.root)[0], q.types.get(input).adt.def);
+    units[2].dependencies = &.{.{ .extern_name = "cycle", .unit = 2 }};
+    try t.expectError(error.InvalidBuildOrder, Session.Plan.init(a, &units, 2));
+}

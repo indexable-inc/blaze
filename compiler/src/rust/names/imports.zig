@@ -15,6 +15,7 @@ const spaces = [_]Ns{ .types, .values, .macros };
 const none = std.math.maxInt(u32);
 
 pub const Use = struct {
+    textual: ?Binding = null,
     scope: Def,
     path: []const Symbol,
     alias: ?Symbol = null,
@@ -27,11 +28,20 @@ pub const Use = struct {
 
 pub const Key = struct { scope: Def, ns: Ns, name: Symbol };
 const Module = struct {
+    associated: bool = false,
     parent: Def = .none,
+    block: bool = false,
     keys: List(Key) = .empty,
     globs: List(u32) = .empty,
 };
+const Prim = @import("../types/ty.zig").Prim;
 const Binding = struct {
+    fn res(b: Binding) defs.Res {
+        if (b.primitive) |p| return .{ .prim = p };
+        return .{ .def = b.def };
+    }
+
+    primitive: ?Prim = null,
     def: Def,
     vis: Vis,
     problem: ?defs.Code = null,
@@ -53,11 +63,13 @@ const Pending = struct {
     use: Use,
     source: ?Def = null,
     resolved: ?Def = null,
+    primitive: ?Prim = null,
     problem: ?defs.Code = null,
     queued: bool = false,
 };
 const Event = union(enum) { check: u32, change: Key };
 const Search = struct {
+    anchor: ?Def = null,
     scope: Def,
     path: []const Symbol,
     global: bool,
@@ -111,6 +123,30 @@ pub const Table = struct {
 
     pub fn module(t: *Table, def: Def, parent: Def) !void {
         (try t.ensureModule(def)).parent = parent;
+    }
+
+    pub fn associated(t: *Table, def: Def) void {
+        t.modules.getPtr(def).?.associated = true;
+    }
+
+    pub fn block(t: *Table, def: Def, parent: Def) !void {
+        const m = try t.ensureModule(def);
+        m.parent = parent;
+        m.block = true;
+    }
+
+    pub fn enclosingModule(t: *const Table, def: Def) Def {
+        var scope = def;
+        while (t.home(scope).modules.get(scope)) |m| {
+            if (!m.block) break;
+            scope = m.parent;
+        }
+        return scope;
+    }
+
+    pub fn blockBinding(t: *const Table, def: Def, ns: Ns, name: Symbol) bool {
+        const slot = t.slots.get(.{ .scope = def, .ns = ns, .name = name }) orelse return false;
+        return slot.winner != null;
     }
 
     fn ensureModule(t: *Table, def: Def) !*Module {
@@ -231,7 +267,7 @@ pub const Table = struct {
             if (best == null or weak != c.glob) {
                 best = b;
                 weak = c.glob;
-            } else if (best.?.def != b.def) {
+            } else if (best.?.def != b.def or best.?.primitive != b.primitive) {
                 best.?.problem = if (weak) .ambiguous else .duplicate;
             } else if (t.wider(b.vis, best.?.vis)) best.?.vis = b.vis;
         }
@@ -269,14 +305,15 @@ pub const Table = struct {
         var scope = q.scope;
         var lexical = !q.global;
         if (first == t.crate_kw) {
-            scope = t.root;
+            scope = q.anchor orelse t.root;
             lexical = false;
             i = 1;
         } else if (first == t.self_kw or first == t.super_kw) {
             lexical = false;
+            scope = t.enclosingModule(scope);
             if (first == t.self_kw) i = 1;
             while (i < q.path.len and q.path[i] == t.super_kw) : (i += 1) {
-                scope = (t.modules.get(scope) orelse return .{}).parent;
+                scope = t.enclosingModule((t.home(scope).modules.get(scope) orelse return .{}).parent);
                 if (scope == Def.none) return .{};
             }
         } else if (old and (q.use != null or q.global)) {
@@ -288,6 +325,12 @@ pub const Table = struct {
             const ns = if (i + 1 == q.path.len) q.ns else Ns.types;
             var key: Key = .{ .scope = scope, .ns = ns, .name = q.path[i] };
             var result = try t.read(key, q.use);
+            while (result == null and lexical and i == 0) {
+                const m = t.home(key.scope).modules.get(key.scope) orelse break;
+                if (!m.block) break;
+                key.scope = m.parent;
+                result = try t.read(key, q.use);
+            }
             if (result == null and lexical and i == 0 and !old and ns == .types) {
                 key.scope = .none;
                 result = try t.read(key, q.use);
@@ -299,6 +342,15 @@ pub const Table = struct {
             if (result == null and lexical and i == 0 and ns == .macros and t.macro_prelude != null and q.use == null) {
                 key.scope = t.macro_prelude.?;
                 result = try t.read(key, null);
+            }
+            if (result == null and i == 0 and lexical and ns == .types and q.use != null) {
+                const word = t.symbols.get(first);
+                if (std.meta.stringToEnum(Prim, word)) |prim| if (prim != .never) {
+                    result = .{ .def = .none, .primitive = prim, .vis = .public };
+                };
+            }
+            if (result == null and i > 0 and q.use == null and q.ns != .macros) {
+                if (t.home(scope).modules.get(scope)) |m| if (m.associated) return .{ .binding = found, .rest = @intCast(q.path.len - i) };
             }
             found = result orelse return .{};
             if (found.problem) |issue| return .{ .problem = issue };
@@ -313,16 +365,22 @@ pub const Table = struct {
         const slot = t.home(scope).slots.get(.{ .scope = scope, .ns = ns, .name = name }) orelse return null;
         const b = slot.winner orelse return null;
         if (b.problem != null or b.vis != .public) return null;
-        return .{ .def = b.def };
+        return b.res();
     }
 
     fn query(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, global: bool) Answer {
         return t.search(.{ .scope = scope, .ns = ns, .path = path, .global = global }) catch unreachable; // No subscriptions, no allocations.
     }
 
+    // A hygienic crate prefix changes the search root, not the caller's visibility.
+    pub fn fromRoot(t: *const Table, scope: Def, root: Def, ns: Ns, path: []const Symbol) ?defs.Partial {
+        const a = t.search(.{ .scope = scope, .anchor = root, .ns = ns, .path = path, .global = false }) catch unreachable;
+        return .{ .res = (a.binding orelse return null).res(), .unresolved = a.rest };
+    }
+
     pub fn resolve(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, global: bool) ?defs.Partial {
         const a = t.query(scope, ns, path, global);
-        return .{ .res = .{ .def = (a.binding orelse return null).def }, .unresolved = a.rest };
+        return .{ .res = (a.binding orelse return null).res(), .unresolved = a.rest };
     }
 
     pub fn problem(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, global: bool) ?defs.Code {
@@ -332,7 +390,7 @@ pub const Table = struct {
     pub fn imported(t: *const Table, place: defs.Place) ?defs.Partial {
         const id = t.positions.get(place) orelse return null;
         const u = t.uses.items[id];
-        return .{ .res = if (u.resolved) |d| .{ .def = d } else .err };
+        return .{ .res = if (u.primitive) |p| .{ .prim = p } else if (u.resolved) |d| .{ .def = d } else .err };
     }
 
     fn spread(t: *Table, id: u32, key: Key) !void {
@@ -356,6 +414,7 @@ pub const Table = struct {
         p.queued = false;
         p.problem = null;
         p.resolved = null;
+        p.primitive = null;
         if (u.path.len == 0) return;
         const self_leaf = u.path.len > 1 and u.path[u.path.len - 1] == t.self_kw;
         const path = if (self_leaf) u.path[0 .. u.path.len - 1] else u.path;
@@ -363,7 +422,7 @@ pub const Table = struct {
         var failure: ?defs.Code = null;
         for (spaces) |ns| {
             if ((u.glob or self_leaf) and ns != .types) break;
-            const a = try t.search(.{ .scope = u.scope, .ns = ns, .path = path, .global = u.global, .use = id });
+            const a: Answer = if (ns == .macros and u.textual != null) .{ .binding = u.textual } else try t.search(.{ .scope = u.scope, .ns = ns, .path = path, .global = u.global, .use = id });
             if (a.problem) |issue| failure = issue;
             var imported_binding: ?Binding = null;
             if (a.binding) |b| {
@@ -371,8 +430,11 @@ pub const Table = struct {
                     if (u.glob) {
                         if (t.isModule(b.def) and b.def != u.scope) p.resolved = b.def;
                     } else {
-                        if (p.resolved == null) p.resolved = b.def;
-                        imported_binding = .{ .def = b.def, .vis = u.vis };
+                        if (p.resolved == null) {
+                            p.resolved = b.def;
+                            p.primitive = b.primitive;
+                        }
+                        imported_binding = .{ .def = b.def, .primitive = b.primitive, .vis = u.vis };
                         if (!t.wider(b.vis, u.vis)) {
                             imported_binding.?.vis = b.vis;
                             p.problem = .private;
