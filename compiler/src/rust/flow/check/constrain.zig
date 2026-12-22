@@ -1827,7 +1827,7 @@ pub fn Constraints(comptime Q: type) type {
         fn copied(s: *S, t: T) !void {
             if (!s.guarded) return;
             switch (s.ts.tag(t)) {
-                .adt, .tuple, .array, .closure, .alias, .pattern => {},
+                .adt, .tuple, .array, .closure, .coroutine_closure, .alias, .pattern => {},
                 else => return,
             }
             if (try s.quiet(t)) return;
