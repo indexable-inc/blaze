@@ -9,34 +9,70 @@ const rust = @import("../rust/mod.zig");
 const Options = @import("mod.zig").Options;
 const ladder = @import("names.zig");
 
-pub fn score(s: *rust.session.Session, db: *rust.session.Database, keep: A, scratch: A, targets: []const ?*ladder.Result, stage: ladder.Stage) !void {
+const Database = rust.session.Database;
+const Team = @import("team.zig").Team;
+const Lane = struct {
+    q: Database.Worker,
+    /// Query answers outlive the lane, in the session's arena.
+    answers: std.heap.ArenaAllocator,
+    answered: []usize,
+    out_of_memory: bool = false,
+};
+const Shared = struct {
+    db: *Database,
+    first: usize,
+    lanes: []Lane,
+    targets: []const ?*ladder.Result,
+
+    fn answer(self: *Shared, lane: usize, i: usize) void {
+        const l = &self.lanes[lane];
+        const d = self.db.definitions[self.first + i];
+        if (self.targets[d.crate] == null) return;
+        l.q.answer(d) catch |err| {
+            if (err == error.OutOfMemory) l.out_of_memory = true;
+            return;
+        };
+        l.answered[d.crate] += 1;
+    }
+
+    fn check(self: *Shared, lane: usize, i: usize) void {
+        const l = &self.lanes[lane];
+        const d = self.db.definitions[self.first + i];
+        if (self.targets[d.crate] == null) return;
+        inline for (.{ rust.items.check.orphan, rust.items.check.coherence, rust.items.check.wellFormed }) |pass| {
+            pass(&l.q, d) catch |err| if (err == error.OutOfMemory) {
+                l.out_of_memory = true;
+            };
+        }
+    }
+};
+
+pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targets: []const ?*ladder.Result, stage: ladder.Stage, team: Team) !void {
     const start = now();
-    var q = db.worker(s.a, 0);
-    q.query_scratch = scratch;
-    q.buildIndex() catch |err| switch (err) {
+    const lanes = try s.a.alloc(Lane, team.size());
+    for (lanes, 0..) |*l, i| {
+        l.* = .{ .q = undefined, .answers = .init(s.a), .answered = try s.a.alloc(usize, targets.len) };
+        @memset(l.answered, 0);
+        l.q = db.worker(l.answers.allocator(), @intCast(i));
+        l.q.query_scratch = backing;
+    }
+    lanes[0].q.buildIndex() catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.Cycle, error.Reported => {
             for (targets) |target| if (target) |r| try r.count(keep, "incomplete impl index");
         },
     };
     if (stage == .items or stage == .score) {
-        for (db.definitions) |d| {
-            const r = targets[d.crate] orelse continue;
-            q.answer(d) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                error.Cycle, error.Reported => continue,
-            };
-            r.answered += 1;
+        var first = db.definitions.len;
+        var end = first;
+        for (targets, 0..) |target, i| {
+            if (target == null) continue;
+            first = @min(first, db.offsets[i]);
+            end = if (i + 1 == db.offsets.len) db.definitions.len else db.offsets[i + 1];
         }
-        if (db.indexed) for (db.definitions) |d| {
-            if (targets[d.crate] == null) continue;
-            inline for (.{ rust.items.check.orphan, rust.items.check.coherence, rust.items.check.wellFormed }) |pass| {
-                pass(&q, d) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    error.Cycle, error.Reported => {},
-                };
-            }
-        };
+        var shared: Shared = .{ .db = db, .lanes = lanes, .targets = targets, .first = first };
+        team.each(end - first, &shared, Shared.answer);
+        if (db.indexed) team.each(end - first, &shared, Shared.check);
         const elapsed = now() - start;
         var count: usize = 0;
         for (targets) |target| if (target != null) {
@@ -45,18 +81,25 @@ pub fn score(s: *rust.session.Session, db: *rust.session.Database, keep: A, scra
         for (targets) |target| if (target) |r| {
             r.query_ns = elapsed / count;
         };
-        for (q.faults.items) |f| {
-            var buffer: [512]u8 = undefined;
-            const key = std.fmt.bufPrint(&buffer, "{s} ({s}/{s})", .{ f.reason, @tagName(q.kind(f.def)), @tagName(q.node(f.def)) }) catch return error.OversizedDiagnostic;
-            if (targets[f.def.crate]) |r| try r.count(keep, key) else {
-                for (targets) |target| if (target) |r| try r.count(keep, key);
+        for (lanes) |*l| {
+            if (l.out_of_memory) return error.OutOfMemory;
+            for (targets, l.answered) |target, n| if (target) |r| {
+                r.answered += n;
+            };
+            for (l.q.faults.items) |f| {
+                var buffer: [512]u8 = undefined;
+                const key = std.fmt.bufPrint(&buffer, "{s} ({s}/{s})", .{ f.reason, @tagName(l.q.kind(f.def)), @tagName(l.q.node(f.def)) }) catch return error.OversizedDiagnostic;
+                if (targets[f.def.crate]) |r| try r.countAt(keep, key, db.crates[f.def.crate], l.q.row(f.def).place, null) else {
+                    for (targets) |target| if (target) |r| try r.count(keep, key);
+                }
             }
         }
     }
     for (targets) |target| if (target) |r| {
         r.item_faults = r.counts.count();
     };
-    if (stage == .bodies or stage == .flow or stage == .score) try @import("bodies.zig").score(s, db, keep, scratch, targets, stage != .bodies);
+    if (stage == .bodies or stage == .flow or stage == .score) try @import("bodies.zig").score(s, db, keep, backing, targets, stage != .bodies, team);
+    if (stage == .code or stage == .score) try @import("code.zig").score(db, keep, backing, targets, stage == .code, team.pool);
 }
 
 pub fn run(comptime _: type, a: A, io: Io, roots: []const Str, opts: Options, w: *Io.Writer) !u8 {
@@ -269,6 +312,7 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
         if (r.failed) |err| try r.count(a, if (err == error.OutOfMemory and exceeded) "CorpusMemoryLimit" else @errorName(err));
         sum.bodies.add(r.bodies);
         sum.flow.add(r.flow);
+        sum.code.add(r.code);
         if (queries) {
             r.total = r.definitions;
             r.resolved = r.answered;
@@ -286,16 +330,16 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
         sum.total += r.total;
         if (r.ns != 0) measured += 1;
         if (r.counts.count() == 0) passed += 1;
-        for (r.counts.keys(), r.counts.values()) |key, n| {
+        for (r.counts.keys(), r.counts.values(), 0..) |key, n, index| {
             const e = try clusters.getOrPut(a, key);
-            if (!e.found_existing) e.value_ptr.* = .{ .key = key, .example = pkg.root };
+            if (!e.found_existing) e.value_ptr.* = .{ .key = key, .example = r.sites.get(index) orelse pkg.root };
             e.value_ptr.faults += n;
             e.value_ptr.crates += 1;
             if (r.counts.count() == 1) e.value_ptr.sole += 1;
         }
     }
     std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
-    if (stage == .bodies) try sum.bodies.print(w, elapsed, workers) else if (stage == .flow) try sum.flow.print(w, elapsed, workers) else {
+    if (stage == .code) try sum.code.print(passed, results.len, w) else if (stage == .bodies) try sum.bodies.print(w, elapsed, workers) else if (stage == .flow) try sum.flow.print(w, elapsed, workers) else {
         if (queries) try w.print("items: {d}/{d} crates complete, {d}/{d} known definitions answered, {d} crates measured\n", .{ passed, results.len, sum.resolved, sum.total, measured }) else try w.print("names: {d}/{d} crates fully expanded and resolved, {d}/{d} paths resolved in {d} measured crates (Apple silicon, {s})\n", .{ passed, results.len, sum.resolved, sum.total, measured, if (planned) "planned features" else "explicit packages" });
         try w.print("wall {d:.2} ms on {d} workers, {d} bytes", .{ @as(f64, @floatFromInt(elapsed)) / 1e6, workers, sum.bytes });
         if (sum.ns != 0) {
@@ -319,10 +363,13 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
     }
     for (clusters.values()[0..@min(top, clusters.count())]) |c| try w.print("{d} sole, {d} crates, {d} {s}: {s}\n    {s}\n", .{ c.sole, c.crates, c.faults, if (stage == .bodies or stage == .flow) "failures" else "faults", c.key, c.example });
     if (stage == .bodies or stage == .flow) for (results) |*r| try r.bodies.examples(w);
+    if (stage == .code and failures) for (results) |*r| {
+        for (r.code.examples.items) |line| try w.print("{s}\n", .{line});
+    };
     return @intFromBool(passed != results.len);
 }
 
-test "rust.names ladder groups inputs missing workspace configuration" {
+test "rust.names ladder groups packages missing build targets" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -330,14 +377,12 @@ test "rust.names ladder groups inputs missing workspace configuration" {
     for ([_][]const u8{ "b", "a" }) |name| {
         var dir = try tmp.dir.createDirPathOpen(t.io, name, .{});
         defer dir.close(t.io);
-        try dir.createDirPath(t.io, "src");
-        try dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = "" });
         try dir.writeFile(t.io, .{
             .sub_path = "Cargo.toml",
             .data =
             \\[package]
             \\name = "x"
-            \\edition.workspace = true
+            \\edition = "2021"
             ,
         });
     }
@@ -349,6 +394,6 @@ test "rust.names ladder groups inputs missing workspace configuration" {
     errdefer std.debug.print("{s}", .{out.written()});
     try t.expectEqual(1, try ladder.run(a, t.io, &.{base}, 5, null, 1, false, false, &out.writer));
     try t.expect(std.mem.startsWith(u8, out.written(), "names: 0/2 crates"));
-    try t.expect(std.mem.indexOf(u8, out.written(), "2 sole, 2 crates, 2 faults: MissingWorkspaceField") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "2 sole, 2 crates, 2 faults: NoBuildTargets") != null);
     try t.expect(std.mem.endsWith(u8, out.written(), "a\n"));
 }

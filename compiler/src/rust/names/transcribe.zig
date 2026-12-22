@@ -165,7 +165,7 @@ const State = struct {
         };
         var start = f.start;
         var end = f.end;
-        if (f.kind != .tt and start < end and s.input.tokens.tags[start] == .open_none and s.input.mate[start] == end - 1) {
+        if (f.tail == null and f.kind != .tt and start < end and s.input.tokens.tags[start] == .open_none and s.input.mate[start] == end - 1) {
             start += 1;
             end -= 1;
         }
@@ -187,6 +187,11 @@ const State = struct {
                 continue;
             }
             try s.append(s.input.tokens.tags[k], s.input.tokens.text[k], s.input.origin(k));
+        }
+        if (f.tail) |prefix| {
+            var origin = s.input.origin(end);
+            origin.joint = false;
+            try s.append(prefix, .empty, origin);
         }
         if (grouped) try s.append(.close_none, .empty, marker);
     }

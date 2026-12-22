@@ -273,3 +273,48 @@ pub const Places = struct {
         return old;
     }
 };
+
+// Every visited node checks this set, but most buffers have no disabled nodes.
+pub const Inactive = struct {
+    const A = std.mem.Allocator;
+    buffers: std.ArrayList(std.ArrayList(u64)) = .empty,
+
+    pub const empty: Inactive = .{};
+
+    pub fn contains(self: *const Inactive, p: Place) bool {
+        const i = @backingInt(p.buffer);
+        if (i >= self.buffers.items.len) return false;
+        const words = self.buffers.items[i].items;
+        const node = @backingInt(p.node);
+        return node / 64 < words.len and words[node / 64] & (@as(u64, 1) << @truncate(node)) != 0;
+    }
+
+    pub fn put(self: *Inactive, a: A, p: Place, _: void) A.Error!void {
+        const i: usize = @backingInt(p.buffer);
+        const old = self.buffers.items.len;
+        if (i >= old) {
+            try self.buffers.resize(a, i + 1);
+            @memset(self.buffers.items[old..], .empty);
+        }
+        const words = &self.buffers.items[i];
+        const node = @backingInt(p.node);
+        const n = words.items.len;
+        if (node / 64 >= n) {
+            try words.resize(a, node / 64 + 1);
+            @memset(words.items[n..], 0);
+        }
+        words.items[node / 64] |= @as(u64, 1) << @truncate(node);
+    }
+};
+
+test "rust.names disabled nodes stay local to their buffer across word growth" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var set: Inactive = .empty;
+    for ([_]u32{ 63, 128, 64, 0, 128 }) |n| {
+        try set.put(arena.allocator(), .{ .buffer = @fromBackingInt(3), .node = @fromBackingInt(n) }, {});
+    }
+    for (0..5) |b| {
+        for (0..130) |n| try std.testing.expectEqual(b == 3 and (n == 63 or n == 128 or n == 64 or n == 0), set.contains(.{ .buffer = @fromBackingInt(@as(u32, @intCast(b))), .node = @fromBackingInt(@as(u32, @intCast(n))) }));
+    }
+}

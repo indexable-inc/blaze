@@ -70,3 +70,7 @@ on the ReleaseFast ladder executable for peak RSS including allocator overhead.
   declaration order. Slices start with a length, unions with a tag and optional
   values with a presence bit. Generic parent links are definition ids. The
   record needs matching symbol and type interners. Rebuild the index on load.
+
+The names and items library reports show the first source site for each
+fault group, with a zero-based byte offset and a short excerpt. Expanded
+code points to the outer call. Groups without a site show the crate path.

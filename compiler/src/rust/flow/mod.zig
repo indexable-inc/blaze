@@ -19,6 +19,7 @@ pub fn runWithItems(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hi
 }
 pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, overflow: bool, children: ?*std.ArrayList(g.Body)) !Result {
     if (t.faults.len != 0) return error.GapFaultedBody;
+    if (t.closures.len != 0 and t.closures[0].def == h.owner) return @import("build/future.zig").family(a, ts, q, h, t, declared, edition, overflow, children);
     const output = if (t.opaque_defs.len == 0) declared else blk: {
         var walk: Reveal = .{ .a = a, .ts = ts };
         for (t.opaque_defs) |def| {
@@ -33,6 +34,10 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body
     const parent = try finish(a, ts, &b, q, facts);
     if (parent == .fault or t.closures.len == 0) return parent;
     for (h.exprs, 0..) |node, i| if (node == .closure) {
+        if (ts.tag(t.expr_ty[i]) == .coroutine) {
+            if (try @import("build/future.zig").block(a, ts, q, h, t, node.closure, edition, overflow, facts, children)) |fault| return .{ .fault = fault };
+            continue;
+        }
         const child = try @import("build/closure.zig").child(a, ts, h, t, i, edition, overflow, facts);
         const out = try finish(a, ts, &child, null, facts);
         if (out == .fault) return out;
@@ -43,7 +48,7 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body
 pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
     return finish(a, ts, b, null, .{});
 }
-fn finish(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !Result {
+pub fn finish(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !Result {
     try validate(b);
     if (try @import("check/init.zig").check(a, b)) |f| return .{ .fault = f };
     for (b.statements, b.statement_origins) |st, o| {
@@ -67,8 +72,18 @@ fn finish(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, fact
         };
     }
     const regions = @import("check/regions.zig");
-    const calls: regions.Calls = if (comptime @TypeOf(q) != @TypeOf(null)) try regions.callsFor(a, ts, q, b) else .empty;
-    if (try @import("check/borrow.zig").check(a, b, ts, @TypeOf(q) != @TypeOf(null), calls)) |f| return .{ .fault = f };
+    var calls: regions.Calls = if (comptime @TypeOf(q) != @TypeOf(null)) try regions.callsFor(a, ts, q, b) else .empty;
+    if (facts.formats.sources.count() != 0) for (b.blocks, 0..) |block, i| {
+        if (block.terminator != .call) continue;
+        const c = block.terminator.call;
+        if (c.callee != .constant) continue;
+        const fn_ty = ts.get(c.callee.constant.ty);
+        if (fn_ty != .fn_def) continue;
+        const index = facts.formats.sources.get(fn_ty.fn_def.def) orelse continue;
+        if (index >= c.args.len) return error.GapFormatSignature;
+        try calls.put(a, i, .{ .argument = b.operands[c.args.start + index] });
+    };
+    if (try @import("check/borrow.zig").check(a, b, ts, @TypeOf(q) != @TypeOf(null), calls, facts.formats.elem, facts.pin)) |f| return .{ .fault = f };
     if (comptime @TypeOf(q) != @TypeOf(null)) {
         if (try regions.check(a, ts, q, b, calls)) |f| return .{ .fault = f };
     }
@@ -77,6 +92,7 @@ fn finish(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, fact
     }
     const body = try @import("drops/mod.zig").elaborateWithFacts(a, ts, b, facts);
     try validate(&body);
+    if (facts.context != null or facts.generator) return .{ .body = body };
     if (body.phase == .checked) return .{ .body = try coroutine.transform(a, ts, &body) };
     if (comptime @TypeOf(q) != @TypeOf(null)) {
         const expanded = try @import("drops/glue.zig").expand(a, ts, q, &body);

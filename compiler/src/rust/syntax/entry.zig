@@ -40,6 +40,8 @@ pub const Entry = enum {
 pub const Parsed = struct {
     tree: tree.Tree,
     node: tree.Index,
-    /// The first token not used.
+    /// The first token not fully consumed.
     end: u32,
+    /// Remaining punctuation at end when a fragment consumed part of a joint token.
+    remainder: ?@import("tokens.zig").Tag = null,
 };

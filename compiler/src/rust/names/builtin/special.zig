@@ -198,6 +198,9 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
             \\    let pair=(recurse!(),use_later!());
             \\}
             \\macro_rules! member { (later) => {} }
+            \\struct Wrap<T>(T);
+            \\macro_rules! inside { ($(A<$ty:ty>),*) => { type Parts=($($ty,)*); }; }
+            \\inside!(A<Wrap<u8>>, A<Wrap<Wrap<u16>>>, A<u32>);
             \\mod helpers;
             \\mod nested {
             \\    const FILE:u32=exported!();
@@ -281,4 +284,44 @@ test "rust.builtin extern macro prelude is lexical and accepts selected exports"
     try std.testing.expectEqual(6, c.sources().len);
     try std.testing.expect(!c.table.macro_imports.contains(try syms.intern("extra")));
     try std.testing.expect(c.lookup(c.table.root, .macros, try syms.intern("leaf")) == null);
+}
+
+test "rust.builtin 4497 crate limits count nested expansions independently of body syntax" {
+    const fixture = struct {
+        fn read(_: A, source: Str) !Str {
+            return source;
+        }
+    };
+    const inputs: [160]u8 = @splat(',');
+    const long = "macro_rules! fold { () => {0}; ($x:tt $($xs:tt)*) => {1+fold!($($xs)*)} } fn f()->u32 { fold!(" ++ inputs ++ ") }";
+    const concat = "#[rustc_builtin_macro(concat)] macro_rules! join {()=>{}} ";
+    const eager = concat ++ "macro_rules! word {()=>{\"x\"}} fn f(){let _=join!(join!(word!()));}";
+    const wrapped = concat ++ "macro_rules! outer {()=>{join!(join!(\"x\"))}} fn f(){let _=outer!();}";
+    const deep = concat ++ "fn f(){let _=" ++ (comptime blk: {
+        var x: Str = "\"x\"";
+        for (0..70) |_| x = "join!(" ++ x ++ ")";
+        break :blk x;
+    }) ++ ";}";
+    const short = "macro_rules! one {()=>{7}} fn f()->u32 { (((one!()))) }";
+    for ([_]struct { Str, usize }{
+        .{ "#![recursion_limit=\"256\"]" ++ long, 0 },
+        .{ long, 1 },
+        .{ deep, 0 },
+        .{ "#![recursion_limit=\"3\"]" ++ eager, 0 },
+        .{ "#![recursion_limit=\"2\"]" ++ eager, 1 },
+        .{ "#![recursion_limit=\"3\"]" ++ wrapped, 0 },
+        .{ "#![recursion_limit=\"2\"]" ++ wrapped, 1 },
+        .{ "#![recursion_limit=\"1\"]" ++ short, 0 },
+        .{ "#![recursion_limit=\"0\"]" ++ short, 1 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(tt.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2021 });
+        try std.testing.expectEqual(case[1], c.faults().len);
+        for (c.faults()) |f| try std.testing.expect(f.code == .recursion_limit);
+    }
 }
