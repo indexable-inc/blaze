@@ -182,7 +182,7 @@ pub fn refuse(queue: anytype, o: *const asmr.Output, err: anyerror) anyerror {
 }
 
 /// The code of a naked function: its text.
-pub fn naked(queue: anytype, body: g.Body, args: ty.List, depth: u32) !*ssa.Machine {
+pub fn naked(queue: anytype, body: *const g.Body, args: ty.List, depth: u32) !*ssa.Machine {
     // The rules of the body leave one block.
     if (body.asms.len != 1) return error.InvalidAsm;
     var b = try plain(queue, queue.a, body.asms[0], args, false);
@@ -215,7 +215,7 @@ pub const Globals = struct {
 
     /// Reads the text of one item. No linker sees it, so anything but functions is refused.
     pub fn add(self: *Globals, queue: anytype, d: ids.Def) !void {
-        const body = &(try queue.graph(.{ .def = d, .args = T.no_args })).body;
+        const body = &(try queue.graph(.{ .def = d, .args = T.no_args })).body.head;
         if (body.asms.len != 1) return error.InvalidAsm;
         const b = try plain(queue, queue.a, body.asms[0], T.no_args, true);
         const n: u32 = @intCast(self.blocks.items.len);
