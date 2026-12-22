@@ -247,9 +247,13 @@ pub fn Solver(comptime Q: type) type {
                     const f = (try s.q.trait(p.trait)).flags;
                     break :blk p.polarity == .positive and (f.auto or f.coinductive);
                 },
+                // A projection between two traits only asks what its impl asks, as in
+                // `struct S(AtomicPtr<S>)`: `S: Sized` needs `<*mut S as P>::Storage`, whose impl needs `S: Sized`.
+                .is_projection => true,
                 else => false,
             };
-            var all = co;
+            // A projection that needs itself has no value.
+            var all = co and s.ts.tag(g) == .is_trait;
             var i = s.depth;
             while (i > 0) {
                 i -= 1;
