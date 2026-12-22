@@ -394,8 +394,11 @@ fn typeBase(c: anytype, e: Expr, p: *const hir.Path) !Base {
                 .struct_, .union_, .enum_, .type_alias, .foreign_type => blk: {
                     const args = try calls.freshArgs(c, d);
                     const raw = if (ownerArgs(p)) |syntax| try explicit(c, e, d, args, syntax) else args;
-                    try calls.bounds(c, e, d, args);
-                    break :blk .{ .ty = try instantiate(c, d, args), .raw = try fold.subst(c.ts, try c.q.typeOf(d), raw) };
+                    // `type G<'a, T> = Guard<'a, T>` accepts what Guard does: nothing checks an alias's own bounds.
+                    if (c.q.kind(d) != .type_alias) try calls.bounds(c, e, d, args);
+                    const t = try instantiate(c, d, args);
+                    if (c.q.kind(d) == .type_alias and c.ts.tag(t) == .adt) try calls.bounds(c, e, c.ts.get(t).adt.def, c.ts.get(t).adt.args);
+                    break :blk .{ .ty = t, .raw = try fold.subst(c.ts, try c.q.typeOf(d), raw) };
                 },
                 else => error.PathBaseKind,
             },
@@ -628,11 +631,9 @@ fn constant(c: anytype, def: Def, expected: T) !T {
             return c.ts.make(.{ .ct_unevaluated = .{ .def = def, .args = .no_args } });
         },
         .anon_const => {
-            const place = c.q.row(def).place;
-            const owner = c.q.parent(def) orelse return error.ConstArgumentParent;
-            if (place.buffer != c.q.row(owner).place.buffer) return error.ExpandedConstArgument;
+            // Its owner can be written in another buffer than an argument that a macro expanded to.
             var context: @import("../../items/context.zig").Context = .{};
-            return @import("../../items/lower.zig").constant(c.q, owner, &context, place.node, expected);
+            return @import("../../items/lower.zig").constant(c.q, def, &context, c.q.row(def).place.node, expected);
         },
         else => return error.ExplicitConstArgument,
     }

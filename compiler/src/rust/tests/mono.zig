@@ -189,6 +189,7 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         .{ "static A: i32 = 5; static T: &i32 = &A; const C: &i32 = &A; fn run() -> i32 { *T * 10 + *C }", 55 },
         .{ "static A: Cell<i32> = Cell { v: 5 }; fn run() -> i32 { let p = &A.v as *const i32 as *mut i32; unsafe { *p = 9; } A.v }", 9 },
         .{ "static mut A: (i32, i32) = (5, 6); fn run() -> i32 { unsafe { A.1 = 9; A.0 * 10 + A.1 } }", 59 },
+        .{ "macro_rules! fold { ($($n:literal)*) => { 0 $(+ step::<$n>() * 3 + step::<{ $n + 1 }>())* } } fn step<const N: i32>() -> i32 { N } fn run() -> i32 { fold!(1 2) }", 14 },
         .{ "struct W<const M: Mode>; impl<const M: Mode> W<M> { fn get(&self) -> i32 { read(M) } } const L: Mode = Mode::Level(16); fn run() -> i32 { W::<L>.get() * 100 + W::<{ Mode::Pair(1, 2) }>.get() }", 1603 },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);

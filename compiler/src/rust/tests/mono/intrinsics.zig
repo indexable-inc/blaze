@@ -141,3 +141,102 @@ test "rust.code fills, overlapping copies and volatile accesses" {
     }
     try std.testing.expectEqual(0, failed);
 }
+
+const reflective =
+    \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
+    \\#[lang="panic_nounwind"] const fn quiet(s:&'static str)->!{unsafe{unreachable()}}
+    \\#[rustc_intrinsic] const unsafe fn unreachable()->!;
+    \\#[rustc_intrinsic] const fn type_id<T:PointeeSized>()->Id;
+    \\#[rustc_intrinsic] const fn type_name<T:PointeeSized>()->&'static str;
+    \\#[rustc_intrinsic] const fn assert_zero_valid<T>();
+    \\#[rustc_intrinsic] const fn assert_mem_uninitialized_valid<T>();
+    \\#[rustc_intrinsic] const fn assert_inhabited<T>();
+    \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+    \\#[rustc_intrinsic] unsafe fn float_to_int_unchecked<F,I>(x:F)->I;
+    \\#[rustc_intrinsic] const fn fsub_algebraic<T>(a:T,b:T)->T;
+    \\struct Id{data:[*const ();2]} struct Text{at:*const [u8;64],len:usize}
+    \\const fn id<T:PointeeSized>()->u128{unsafe{transmute(type_id::<T>())}}
+    \\trait Shape {} struct W<T>(T); struct V<T>(T); mod inner{pub struct Deep; pub fn work(){}}
+    \\#[repr(u8)] enum One{A=1,B=2} #[repr(i8)] enum Gap{A= -1,B=1} enum Two{A,B} enum Solo{A(&'static ())} #[repr(u8)] enum Big{A(u64,u64,u64)=1,B(u64)=2} enum Void{} enum Opt<T>{N,S(T)}
+    \\struct S(u32,fn()); struct Fine(u32,bool,char); union U{a:&'static u8,b:fn()}
+    \\
+;
+
+test "rust.code types have identities and names" {
+    const dispatch = @import("../programs.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var failed: usize = 0;
+    for ([_][]const u8{
+        "id::<u8>()==id::<u8>() && id::<W<V<u8>>>()==id::<W<V<u8>>>() && id::<&'static u8>()==id::<&u8>()",
+        "id::<u8>()!=id::<i8>() && id::<W<u8>>()!=id::<V<u8>>() && id::<W<V<u8>>>()!=id::<V<W<u8>>>()",
+        "id::<[u8;2]>()!=id::<[u8;3]>() && id::<[u8]>()!=id::<[u8;0]>() && id::<&u8>()!=id::<&mut u8>() && id::<*const u8>()!=id::<&u8>()",
+        "id::<(u8,u16)>()!=id::<(u16,u8)>() && id::<((u8,),u8)>()!=id::<(u8,(u8,))>() && id::<dyn Shape>()!=id::<W<u8>>()",
+        // A lifetime that a pointer binds is part of its type.
+        "id::<for<'a> fn(&'a u8)>()!=id::<fn(&'static u8)>() && id::<for<'a,'b> fn(&'a u8,&'b u8)>()!=id::<for<'a> fn(&'a u8,&'a u8)>()",
+    }) |case| {
+        dispatch.expectSource(try std.mem.concat(a, u8, &.{ reflective, "const K:bool=", case, "; fn f()->i32{if K&&", case, "{37} else {0}}" }), 37) catch |err| {
+            std.debug.print("case {t}: {s}\n", .{ err, case });
+            failed += 1;
+        };
+    }
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "u8", "u8" },
+        .{ "W<Opt<&'static str>>", "entry::W<entry::Opt<&str>>" },
+        .{ "(inner::Deep,)", "(entry::inner::Deep,)" },
+        .{ "[*mut u8;3]", "[*mut u8; 3]" },
+        .{ "fn(u8)", "fn(u8)" },
+        .{ "&'static dyn Shape", "&dyn entry::Shape" },
+    }) |case| {
+        const call = "{let t:Text=unsafe{transmute(type_name::<{s}>())}; let want=b\"{s}\"; let mut i=0; let mut ok=t.len=={d}; while ok&&i<{d}{ok=unsafe{(*t.at)[i]==want[i]}; i+=1;} ok}";
+        const body = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, call, "::<{s}>", try std.fmt.allocPrint(a, "::<{s}>", .{case[0]})), "{s}", case[1]);
+        const text = try std.mem.replaceOwned(u8, a, body, "{d}", try std.fmt.allocPrint(a, "{d}", .{case[1].len}));
+        dispatch.expectSource(try std.mem.concat(a, u8, &.{ reflective, "const fn run()->bool", text, " const K:bool=run(); fn f()->i32{if K&&run(){37} else {0}}" }), 37) catch |err| {
+            std.debug.print("case {t}: {s}\n", .{ err, case[0] });
+            failed += 1;
+        };
+    }
+    for ([_][]const u8{
+        "unsafe{float_to_int_unchecked::<f64,i32>(37.9)}",
+        "unsafe{float_to_int_unchecked::<f32,i64>(-3.5) as i32+40}",
+        "fsub_algebraic(40.0f64,3.0) as i32",
+    }) |case| dispatch.expectSource(try std.mem.concat(a, u8, &.{ reflective, "fn f()->i32{", case, "}" }), 37) catch |err| {
+        std.debug.print("case {t}: {s}\n", .{ err, case });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
+test "rust.code refuses the filled values that rustc refuses" {
+    const mono = @import("../../mono/mod.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var failed: usize = 0;
+    // Whether zeroes and ones pass, as a program that rustc built answered.
+    for ([_]struct { []const u8, u1, u1 }{
+        .{ "u32", 1, 1 },                .{ "bool", 1, 1 },            .{ "char", 1, 0 },             .{ "&'static u8", 0, 0 },
+        .{ "&'static ()", 0, 1 },        .{ "&'static [u8]", 0, 1 },   .{ "&'static [u32]", 0, 0 },   .{ "&'static str", 0, 1 },
+        .{ "&'static dyn Shape", 0, 0 }, .{ "*const u8", 1, 1 },       .{ "*const [u8]", 1, 1 },      .{ "*const dyn Shape", 0, 0 },
+        .{ "fn()", 0, 1 },               .{ "S", 0, 1 },               .{ "Fine", 1, 0 },             .{ "U", 1, 1 },
+        .{ "One", 0, 1 },                .{ "Gap", 1, 1 },             .{ "Two", 1, 1 },              .{ "Solo", 0, 1 },
+        .{ "Big", 0, 1 },                .{ "[&'static u8;1]", 1, 1 }, .{ "Opt<&'static u8>", 1, 1 }, .{ "Opt<bool>", 1, 1 },
+        .{ "Opt<One>", 1, 1 },           .{ "(u8,fn())", 0, 1 },       .{ "()", 1, 1 },               .{ "Void", 0, 0 },
+    }) |case| for ([_][]const u8{ "assert_zero_valid", "assert_mem_uninitialized_valid", "assert_inhabited" }, [_]bool{ case[1] == 1, case[2] == 1, !std.mem.eql(u8, case[0], "Void") }) |name, want| {
+        const text = try std.fmt.allocPrint(a, "{s}{s}const K:()={s}::<{s}>(); #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{{K; {s}::<{s}>(); 37}}", .{ mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], reflective, name, case[0], name, case[0] });
+        var product: mono.Product = .{};
+        const got = if (@import("../../compile.zig").single(a, text, null, &product)) true else |err| switch (err) {
+            error.UnreachableExecuted => false,
+            else => {
+                std.debug.print("{t} {?s}: {s} {s}\n", .{ err, product.fault, name, case[0] });
+                failed += 1;
+                continue;
+            },
+        };
+        if (got == want) continue;
+        std.debug.print("{s}::<{s}> passed: {}\n", .{ name, case[0], got });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}

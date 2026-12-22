@@ -127,18 +127,22 @@ test "peephole check refuses each unproved side condition" {
     }
 }
 
-test "peephole check follows any number of calls between two cuts" {
-    const n = 40;
-    var words: [n + 1]u32 = @splat(enc.blr(16));
-    words[n] = enc.RET;
-    var cuts: [n + 1]u32 = @splat(std.math.maxInt(u32));
-    cuts[0] = 0;
-    var calls: [n]proof.Call = undefined;
-    for (&calls, 0..) |*c, i| c.* = .{ .pos = @intCast(i), .reads = 1, .lost = 0x7ffff };
-    var in = proof.Input{ .old = .{ .words = &words }, .new = .{ .words = &words }, .returned = returned, .cuts = &cuts, .calls = &calls };
+test "peephole check follows any number of calls in one block" {
+    var words: [64]u32 = @splat(enc.blr(16));
+    words[63] = enc.RET;
+    var calls: [63]proof.Call = undefined;
+    for (&calls, 0..) |*c, i| c.* = .{ .pos = @intCast(i), .reads = 1, .lost = 0x3ffff };
+    var cuts: [64]u32 = undefined;
+    for (&cuts, 0..) |*c, i| c.* = @intCast(i);
+    var in = proof.Input{ .old = .{ .words = &words }, .new = .{ .words = &words }, .returned = returned, .calls = &calls, .cuts = &cuts };
     try proof.prove(std.testing.allocator, in);
-    in.new.words = words[1..];
-    try std.testing.expect(try refused(in));
+    var other = words;
+    for (0..63) |i| {
+        other[i] = enc.blr(17);
+        defer other[i] = words[i];
+        in.new.words = &other;
+        try std.testing.expect(try refused(in));
+    }
 }
 
 test "peephole check sees a wrong last use and a relocation left behind" {

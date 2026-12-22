@@ -28,6 +28,7 @@ const intrinsics = @import("intrinsics.zig");
 const calls = code.calls;
 const unrolling = @import("expand.zig");
 const places = @import("../code/places.zig");
+const slices = @import("../code/slices.zig");
 const witness = @import("../types/witness.zig");
 pub const native = @import("native.zig");
 pub const foreign_fixture = @embedFile("foreign.rs");
@@ -108,7 +109,7 @@ const Constants = struct {
         const value = try fold.mapChildren(q.ts, t, self);
         if (q.ts.tag(value) != .ct_unevaluated) return value;
         const ct = q.ts.get(value).ct_unevaluated;
-        const key: Item = .{ .def = ct.def, .args = try fold.erase(q.ts, ct.args) };
+        const key: Item = .{ .def = ct.def, .args = try fold.eraseAll(q.ts, ct.args) };
         return q.structural(key);
     }
 };
@@ -404,7 +405,7 @@ pub const Queue = struct {
         var result = if (args == T.no_args) term else try fold.subst(ts, term, args);
         const open = ts.flags(result);
         if (open.has_param or open.has_infer or open.has_placeholder) {
-            result = try fold.erase(ts, result);
+            result = try fold.eraseAll(ts, result);
             const left = ts.flags(result);
             if (left.has_param or left.has_infer or left.has_placeholder) return error.GapOpenInstance;
         }
@@ -426,7 +427,7 @@ pub const Queue = struct {
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
             if ((try solver.normalize(&result)).status != .yes or result == before) return error.GapInstanceNormalization;
         }
-        result = try fold.erase(ts, result);
+        result = try fold.eraseAll(ts, result);
         const f = ts.flags(result);
         if (f.has_err or f.has_infer or f.has_placeholder or f.has_param) return error.GapOpenInstance;
         if (f.has_alias) return error.GapInstanceNormalization;
@@ -674,10 +675,23 @@ pub const Queue = struct {
         }
         for (g.blocks) |block| for (try code.range(cfg.Statement, g.statements, block.statements), block.statements.start..) |stmt, i| {
             if (stmt != .assign) continue;
-            const r = stmt.assign.value;
+            var r = stmt.assign.value;
+            if (r == .cast and r.cast.kind == .closure_fn) {
+                const key = try @import("callable.zig").pointed(self, try cfg.operandType(self.ts, g.locals, g.projections, r.cast.value), r.cast.ty);
+                r.cast.kind = .reify_fn;
+                r.cast.value = .{ .constant = .{ .ty = key, .value = .zero_sized } };
+                statements[i].assign.value = r;
+                if (self.program == null) try self.demand(key, depth + 1);
+            }
             if (r == .cast and r.cast.kind == .reify_fn and self.program == null) {
                 const item = try cfg.operandType(self.ts, g.locals, g.projections, r.cast.value);
                 try self.addressed(item, depth + 1);
+            }
+            if (r == .cast and r.cast.kind == .ptr_to_ptr and slices.fat(self.ts, &self.records, r.cast.ty)) {
+                const src = try cfg.operandType(self.ts, g.locals, g.projections, r.cast.value);
+                const from = try code.records_api.tail(self.ts, &self.records, try places.pointee(self.ts, src));
+                const to = try code.records_api.tail(self.ts, &self.records, try places.pointee(self.ts, r.cast.ty));
+                if (self.ts.tag(from) == .dynamic and self.ts.tag(to) == .dynamic) try self.dispatch.recast(self, from, to);
             }
             if (r != .cast or r.cast.kind != .unsize) continue;
             const old = body.statements[i].assign.value.cast;
@@ -693,7 +707,7 @@ pub const Queue = struct {
             if (self.ts.tag(object) == .dynamic and seen != plain) return error.GapWitnessObject;
             try self.dispatch.vtable(self, try places.pointee(self.ts, plain), object, depth);
         };
-        var rewrite: intrinsics.Rewrite = .{ .a = self.scratch, .ts = self.ts, .b = &g, .blocks = blocks };
+        var rewrite: intrinsics.Rewrite = .{ .a = self.scratch, .ts = self.ts, .b = &g, .blocks = blocks, .depth = depth };
         try @import("coerce.zig").structs(self, &rewrite, depth);
         for (blocks, 0..) |*block, i| {
             if (block.terminator != .call) continue;
@@ -749,16 +763,26 @@ pub const Queue = struct {
                     } else try self.evaluate(key);
                 },
                 .static => |d| try self.bind(d, depth),
-                .bytes => |lit| {
-                    const image = self.pool.literals.get(lit) orelse try self.pool.literal(lit, self.q.text(lit.text));
-                    if (self.program == null and self.pool.image(image).home == null) try self.pool.place(image, false);
-                },
+                .bytes => |lit| try self.hold(lit),
                 .term, .zero_sized => {},
             }
             // Functions lower in parallel and cannot add data.
             if (self.program == null) try self.pool.reach(self.ts, out);
         }
         return out;
+    }
+
+    fn hold(self: *Queue, lit: @FieldType(@FieldType(cfg.Constant, "value"), "bytes")) !void {
+        const image = self.pool.literals.get(lit) orelse try self.pool.literal(lit, self.q.text(lit.text));
+        if (self.program == null and self.pool.image(image).home == null) try self.pool.place(image, false);
+    }
+
+    /// A `&'static str`, of type `t`, that no source spells.
+    pub fn string(self: *Queue, text: []const u8, t: T) !cfg.Operand {
+        const k: cfg.Constant = .{ .ty = t, .value = .{ .bytes = .{ .text = try self.q.symbol(text), .kind = .str } } };
+        try self.hold(k.value.bytes);
+        if (self.program == null) try self.pool.reach(self.ts, k);
+        return .{ .constant = k };
     }
 
     fn options(self: *Queue, job: Job) calls.Options {
@@ -1009,12 +1033,18 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         const sig = queue.ts.get((try q.signature(d)).sig).sig;
 
         const params = queue.ts.items(sig.tys);
-        if (params.len != 1 or sig.flags.variadic) return error.GapMainAbi;
+        if (sig.flags.variadic) return error.GapMainAbi;
         if (has(&q, root.table.root, "no_main")) {
-            if (sig.abi != queue.c or !has(&q, d, "no_mangle") or params[0].term() != T.i32) return error.GapMainAbi;
+            // The C runtime passes the arguments in any case.
+            const plain = switch (params.len) {
+                1 => true,
+                3 => params[0].term() == T.i32 and queue.ts.tag(params[1].term()) == .ptr,
+                else => false,
+            };
+            if (sig.abi != queue.c or !has(&q, d, "no_mangle") or !plain or params[params.len - 1].term() != T.i32) return error.GapMainAbi;
             try queue.seed(d);
         } else {
-            if (sig.abi != .empty or sig.flags.is_unsafe) return error.InvalidMain;
+            if (sig.abi != .empty or sig.flags.is_unsafe or params.len != 1) return error.InvalidMain;
             const hook = q.lang(.start) orelse return error.GapStartRuntime;
             const ty = queue.ts;
             const result = params[0].term();

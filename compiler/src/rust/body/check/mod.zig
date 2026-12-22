@@ -310,7 +310,12 @@ pub fn Context(comptime Q: type) type {
                 cl.return_ty = try c.finish(cl.return_ty);
                 cl.yield_ty = try c.finish(cl.yield_ty);
                 cl.signature.sig = try c.finish(cl.signature.sig);
-                for (@constCast(cl.captures)) |*cap| cap.ty = try c.finish(cap.ty);
+                for (@constCast(cl.captures)) |*cap| {
+                    cap.ty = try c.finish(cap.ty);
+                    for (@constCast(cap.path)) |*step| if (step.* == .field) {
+                        step.field.ty = try c.finish(step.field.ty);
+                    };
+                }
             }
             try ops.validate(c);
             try comptime_check.contained(c);
@@ -425,7 +430,7 @@ pub fn Context(comptime Q: type) type {
                             if (l.else_.unwrap()) |alt| _ = try c.expr(alt, .never);
                             try pattern(c, l.pat, value, .move);
                             if (c.lambda.scope) |closure| if (l.init.unwrap()) |init| {
-                                try closure.patterns.put(c.a, init, l.pat);
+                                try closure.patterns.put(c.a, init, try c.a.dupe(h.Pat, &.{l.pat}));
                             };
                         },
                         .expr => |s| {
@@ -464,6 +469,7 @@ pub fn Context(comptime Q: type) type {
                 },
                 .let_ => |x| {
                     try pattern(c, x.pat, try c.expr(x.value, null), .move);
+                    if (c.lambda.scope) |closure| try closure.patterns.put(c.a, x.value, try c.a.dupe(h.Pat, &.{x.pat}));
                     return .bool;
                 },
                 .match => |x| {
@@ -477,6 +483,11 @@ pub fn Context(comptime Q: type) type {
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
                         const value = try c.expr(arm.body, expected);
                         if (expected == null) try joined.add(c, arm.body, value);
+                    }
+                    if (c.lambda.scope) |closure| {
+                        const pats = try c.a.alloc(h.Pat, arms.len);
+                        for (pats, arms) |*to, arm| to.* = arm.pat;
+                        try closure.patterns.put(c.a, x.value, pats);
                     }
                     if (expected == null) for (arms) |arm| {
                         _ = try ops.coerce(c, arm.body, c.expr_ty[@backingInt(arm.body)], joined.ty);
@@ -552,13 +563,17 @@ pub fn fieldType(c: anytype, d: ids.Def, args: T) !T {
     return value;
 }
 
-pub fn project(c: anytype, e: E, v: T, name: ids.Symbol) !?T {
+/// The field `name` of the struct or union `v`, if it has one.
+pub fn project(c: anytype, e: E, v: T, name: ids.Symbol) !?union(enum) { value: T, private } {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "name")) return error.RecordField;
     const adt = c.ts.get(v).adt;
     const fs = try fields(c, adt.def);
     const i = try fieldIndex(c, adt.def, fs, name) orelse return null;
+    if (comptime @hasDecl(@TypeOf(c.q.*), "row") or @hasDecl(@TypeOf(c.q.*), "visible")) {
+        if (!try @import("../visibility.zig").visible(c.q, fs[i], c.b.owner)) return .private;
+    }
     c.resolution[@backingInt(e)] = .{ .field = i };
-    return try fieldType(c, fs[i], adt.args);
+    return .{ .value = try fieldType(c, fs[i], adt.args) };
 }
 
 const omitted = @import("expected.zig");
@@ -594,7 +609,6 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     if (c.q.kind(d) == .type_alias) {
         const subst = try calls.freshArgs(c, d);
         const raw = if (path.args.len != 0) try associated.explicit(c, e, d, subst, &path.args[0]) else subst;
-        try calls.bounds(c, e, d, subst);
         try associated.given(c, e, try types.fold.subst(c.ts, try c.q.typeOf(d), raw));
         fixed = try fieldType(c, d, subst);
         if (c.ts.tag(fixed.?) != .adt) return error.RecordAlias;

@@ -40,11 +40,6 @@ pub const Counts = struct {
         }
     }
 
-    fn record(self: *Counts, keep: A, d: rust.ids.Def, reason: Str, x: Example) !void {
-        const line = x.text[0 .. std.mem.indexOfScalar(u8, x.text, '\n') orelse x.text.len];
-        try self.every.append(keep, try std.fmt.allocPrint(keep, "{x:0>12} {s} {s}:{d}: {s} [{s} / {s}]", .{ d.raw(), reason, x.path, x.line, line, x.left, x.right }));
-    }
-
     fn note(self: *Counts, keep: A, reason: Str, x: Example) !void {
         return self.noteMany(keep, reason, 1, x);
     }

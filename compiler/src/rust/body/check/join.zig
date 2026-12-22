@@ -2,7 +2,6 @@
 //! Order matters: the next value converts to the type so far, else everything so far converts to the next value's type.
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
-const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const solver = @import("../../types/solve/root.zig");
 const calls = @import("calls.zig");
@@ -121,10 +120,7 @@ fn functions(c: anytype, a: T, b: T) !?T {
 fn pointer(c: anytype, v: T) !?T {
     switch (c.ts.get(v)) {
         .fn_ptr => return v,
-        .fn_def => |f| {
-            const s = try c.q.signature(f.def);
-            return try c.ts.make(.{ .fn_ptr = .{ .regions = s.regions, .sig = try fold.erase(c.ts, try fold.subst(c.ts, s.sig, f.args)) } });
-        },
+        .fn_def => |f| return try calls.pointer(c, f.def, f.args),
         .closure => |f| {
             const s = try c.lambda.get(f.def);
             if (s.captures.len != 0 or c.lambda.mentioned.contains(f.def)) return null;

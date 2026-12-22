@@ -2,13 +2,52 @@
 //! print as `?`, erased regions not at all.
 const std = @import("std");
 const ty = @import("ty.zig");
-const Def = @import("../ids.zig").Def;
+const ids = @import("../ids.zig");
+const Def = ids.Def;
 const Term = ty.Term;
 const W = *std.Io.Writer;
 
 /// Needs `text`, `name` and `parent` of an item query.
 pub fn write(w: W, ts: ty.Types, q: anytype, t: Term) std.Io.Writer.Error!void {
     return term(w, ts, q, t, 0);
+}
+
+/// The same with the path of each item from its crate, as `type_name` prints it.
+pub fn writePaths(w: W, ts: ty.Types, q: anytype, t: Term) std.Io.Writer.Error!void {
+    return term(w, ts, Paths(@TypeOf(q)){ .q = q }, t, 0);
+}
+
+fn Paths(comptime Q: type) type {
+    return struct {
+        q: Q,
+        pub const paths = true;
+        fn text(s: @This(), name_: ids.Symbol) []const u8 {
+            return s.q.text(name_);
+        }
+        fn name(s: @This(), d: Def) ids.Symbol {
+            return s.q.name(d);
+        }
+        fn parent(s: @This(), d: Def) ?Def {
+            return s.q.parent(d);
+        }
+        fn kind(s: @This(), d: Def) @TypeOf(s.q.kind(d)) {
+            return s.q.kind(d);
+        }
+    };
+}
+
+fn full(comptime Q: type) bool {
+    return @typeInfo(Q) == .@"struct" and @hasDecl(Q, "paths");
+}
+
+fn item(w: W, q: anytype, d: Def) std.Io.Writer.Error!void {
+    if (comptime full(@TypeOf(q))) if (q.parent(d)) |up| {
+        try item(w, q, up);
+        try w.writeAll("::");
+    };
+    const word = q.text(q.name(d));
+    if (comptime full(@TypeOf(q))) if (word.len == 0) return w.print("{{{{{t}}}}}", .{q.kind(d)});
+    try w.writeAll(word);
 }
 
 fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error!void {
@@ -18,10 +57,10 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
         .prim => |p| try w.writeAll(if (p == .never) "!" else @tagName(p)),
         .arbitrary_int => |x| try w.print("{c}{d}", .{ @as(u8, if (x.value.signed) 'i' else 'u'), x.value.bits }),
         inline .adt, .fn_def => |x| {
-            try w.writeAll(q.text(q.name(x.def)));
+            try item(w, q, x.def);
             try generics(w, ts, q, ts.items(x.args), n);
         },
-        .foreign => |x| try w.writeAll(q.text(q.name(x.def))),
+        .foreign => |x| try item(w, q, x.def),
         .ref => |x| {
             try w.writeAll(if (x.mutability == .mut) "&mut " else "&");
             try term(w, ts, q, x.ty, n);
@@ -44,8 +83,9 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
         },
         .tuple => |x| {
             try w.writeByte('(');
-            try list(w, ts, q, ts.items(x.elems), n);
-            try w.writeByte(')');
+            const elems = ts.items(x.elems);
+            try list(w, ts, q, elems, n);
+            try w.writeAll(if (elems.len == 1) ",)" else ")");
         },
         .fn_ptr => |x| {
             try binder(w, x.regions);
@@ -55,10 +95,12 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
             const all = ts.items(x.tys);
             try w.writeAll("fn(");
             try list(w, ts, q, all[0 .. all.len - 1], n);
-            try w.writeAll(") -> ");
+            try w.writeByte(')');
+            if (comptime full(@TypeOf(q))) if (all[all.len - 1].term() == Term.unit) return;
+            try w.writeAll(" -> ");
             try term(w, ts, q, all[all.len - 1].term(), n);
         },
-        inline .closure, .coroutine, .coroutine_closure => |x, k| try w.print("{{{t}#{d}}}", .{ k, x.def.index }),
+        inline .closure, .coroutine, .coroutine_closure => |x, k| if (comptime full(@TypeOf(q))) try item(w, q, x.def) else try w.print("{{{t}#{d}}}", .{ k, x.def.index }),
         .dynamic => |x| {
             try w.writeAll("dyn ");
             try binder(w, x.regions);
@@ -74,7 +116,7 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
                 try projection(w, ts, q, x.def, args, n);
             } else {
                 try w.writeAll(if (x.kind == .opaque_) "impl#" else "");
-                try w.writeAll(q.text(q.name(x.def)));
+                try item(w, q, x.def);
                 try generics(w, ts, q, args, n);
             }
         },
@@ -120,7 +162,7 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
             try w.writeAll(": ");
             if (x.constness != .not) try w.writeAll(if (x.constness == .const_) "const " else "[const] ");
             if (x.polarity == .negative) try w.writeByte('!');
-            try w.writeAll(q.text(q.name(x.trait)));
+            try item(w, q, x.trait);
             if (args.len != 0) try generics(w, ts, q, args[1..], n);
         },
         .is_projection => |x| {
@@ -146,14 +188,14 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
             try term(w, ts, q, x.ty, n);
         },
         .exists_trait => |x| {
-            try w.writeAll(q.text(q.name(x.trait)));
+            try item(w, q, x.trait);
             try generics(w, ts, q, ts.items(x.args), n);
         },
         .exists_projection => |x| {
             try w.print("{s}=", .{q.text(q.name(x.def))});
             try term(w, ts, q, x.term.term(), n);
         },
-        .exists_auto => |x| try w.writeAll(q.text(q.name(x.trait))),
+        .exists_auto => |x| try item(w, q, x.trait),
     }
 }
 
@@ -164,7 +206,10 @@ fn binder(w: W, regions: u32) !void {
 fn projection(w: W, ts: ty.Types, q: anytype, d: Def, args: []const ty.Arg, n: u32) !void {
     try w.writeByte('<');
     if (args.len != 0) try term(w, ts, q, args[0].term(), n);
-    if (q.parent(d)) |tr| try w.print(" as {s}", .{q.text(q.name(tr))});
+    if (q.parent(d)) |tr| {
+        try w.writeAll(" as ");
+        try item(w, q, tr);
+    }
     if (args.len != 0) try generics(w, ts, q, args[1..], n);
     try w.print(">::{s}", .{q.text(q.name(d))});
 }
@@ -190,7 +235,7 @@ fn list(w: W, ts: ty.Types, q: anytype, args: []const ty.Arg, n: u32) !void {
 
 test "rust.types.show prints predicates with generics and leaves erased regions out" {
     const t = std.testing;
-    const Symbol = @import("../ids.zig").Symbol;
+    const Symbol = ids.Symbol;
     const Q = struct {
         pub fn text(_: @This(), s: Symbol) []const u8 {
             return switch (@backingInt(s)) {

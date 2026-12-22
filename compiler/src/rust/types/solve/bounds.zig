@@ -116,6 +116,8 @@ pub fn implied(ts: ty.Types, parent: @FieldType(ty.Kind, "is_trait"), sup: Term)
 const Search = struct {
     choice: ?Term = null,
     answer: ?Term = null,
+    /// The bounds are those that the alias or object itself declares.
+    own: bool = false,
 
     fn visit(m: *Search, s: anytype, source: Term, g: Term) anyerror!?Result {
         const cache = &s.table.bounds;
@@ -144,7 +146,7 @@ const Search = struct {
             const snap = s.table.snapshot();
             defer s.table.rollback(snap);
             const regional = s.regional;
-            if (!try matches(s, g, candidate)) {
+            if ((m.own and !try about(s, g, candidate)) or !try matches(s, g, candidate)) {
                 // It fails whatever the lifetimes are.
                 s.regional = regional;
                 continue;
@@ -171,14 +173,38 @@ fn lookup(s: anytype, g: Term, t: Term, env: Term) anyerror!?Result {
     defer if (commit) s.table.commit(start) else s.table.rollback(start);
     var m: Search = .{};
     if (env != Term.no_args) if (try m.visit(s, env, g)) |r| return r;
-    if (extra and (m.choice == null or s.ts.flags(g).has_infer)) if (try m.visit(s, t, g)) |r| return r;
+    if (extra and (m.choice == null or s.ts.flags(g).has_infer)) {
+        m.own = true;
+        // `type A: Id<This: Copy>` declares the bound of `<A as Id>::This` on A.
+        var of = t;
+        while (true) {
+            if (try m.visit(s, of, g)) |r| return r;
+            if (m.choice != null or s.ts.tag(of) != .alias or s.ts.get(of).alias.kind != .projection) break;
+            of = s.table.shallow(s.ts.items(s.ts.get(of).alias.args)[0].term());
+            if (s.ts.tag(of) != .alias) break;
+        }
+    }
     const selected = m.choice orelse return null;
     if (!try matches(s, g, selected)) return error.InconsistentBound;
     commit = true;
     return root.yes;
 }
 
-/// A declared bound can name an alias that another bound defines:
+/// `type A: Id<This: Copy>` says that `<A as Id>::This` is Copy. A bound in scope that makes
+/// it `A` does not turn that into a fact about `A`.
+fn about(s: anytype, g: Term, candidate: Term) anyerror!bool {
+    const args = [2]Term{ g, candidate };
+    var self: [2]Term = undefined;
+    for (args, &self) |p, *to| to.* = switch (s.ts.get(p)) {
+        inline .is_trait, .is_projection => |x| s.ts.items(x.args)[0].term(),
+        else => return error.InvalidBoundGoal,
+    };
+    const snap = s.table.snapshot();
+    defer s.table.rollback(snap);
+    return relate.eq(s.table, self[0], self[1]);
+}
+
+/// A bound can name an alias that another bound defines:
 /// `T: IntoIterator<Item = u8>` makes `T::IntoIter::Item` a u8.
 fn written(s: anytype, t: Term) anyerror!Term {
     if (!s.ts.flags(t).has_alias) return t;
@@ -216,8 +242,12 @@ fn matches(s: anytype, g: Term, candidate: Term) anyerror!bool {
             if (c != .is_projection or c.is_projection.def != p.def) return false;
             const x = c.is_projection;
             if (p.regions != x.regions or p.term.sort != x.term.sort or !try arguments(s, p.args, x.args)) return false;
-            if (try s.table.resolve(p.term.term()) == x.term.term()) return true;
-            return relate.eq(s.table, p.term.term(), try written(s, x.term.term()));
+            const wanted = try s.table.resolve(p.term.term());
+            if (wanted == x.term.term()) return true;
+            const value = try written(s, x.term.term());
+            if (try relate.eq(s.table, wanted, value)) return true;
+            // `G::E == F::E` holds where both are bound to one type.
+            return s.ts.flags(wanted).has_alias and try relate.eq(s.table, try written(s, wanted), value);
         },
         else => return error.InvalidBoundGoal,
     }
