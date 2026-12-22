@@ -160,3 +160,7 @@ test {
 
 pub const Cache = @import("cache.zig").Cache;
 pub const Image = @import("cache.zig").Image;
+pub const native_tool = @import("native_tool.zig");
+test {
+    _ = native_tool;
+}

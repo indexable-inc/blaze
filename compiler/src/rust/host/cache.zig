@@ -99,6 +99,7 @@ pub const Cache = struct {
             add(&h, &try snapshot(a, io, path));
         }
         add(&h, out);
+        if (image.runtime.native) |native| add(&h, &native.pin);
         for (env) |v| {
             add(&h, v.name);
             add(&h, v.value);
