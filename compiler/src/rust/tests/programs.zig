@@ -316,6 +316,52 @@ test "rust.code a library that a block names is loaded by its own path" {
     }
 }
 
+test "rust.code a program links what it needs of an archive" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const t = std.testing;
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    const given: mono.Archive = .{ .name = "given", .bytes = @embedFile("archive.a") };
+    const source = start ++
+        \\#[link(name="given", kind="static")] unsafe extern "C" { fn first(x: i32) -> i32; }
+        \\#[unsafe(no_mangle)] pub extern "C" fn from_rust(x: i32) -> i32 { x + 6 }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
+        \\    // -2350 each time, and then what each case adds.
+        \\    let sum = unsafe { first(0) + first(1) + first(2) + first(3) + first(4) + first(5) };
+        \\    if sum == 6 * -2350 + 21 + 119 + 2000 + 5 + 45 + 1 { 37 } else { 1 }
+        \\}
+    ;
+    for ([_]struct { []const mono.Archive, ?anyerror }{
+        .{ &.{given}, null },
+        // All of it needs a function that nothing has. The system could have it, so only the loader can say so.
+        .{ &.{.{ .name = "given", .bytes = given.bytes, .whole = true }}, error.NotLoaded },
+        .{ &.{.{ .name = "given", .bytes = given.bytes[0 .. given.bytes.len - 900] }}, error.InvalidObject },
+        .{ &.{.{ .name = "given", .bytes = "nothing" }}, error.GapObjectFormat },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{ .archives = case[0] };
+        errdefer std.debug.print("{?s}\n", .{out.fault});
+        compile.single(a, source, null, &out) catch |err| {
+            try t.expectEqual(case[1] orelse error.Compiles, @as(anyerror, err));
+            continue;
+        };
+        try t.expectEqual(null, try @import("../mono/linked.zig").unlinked(&out.module));
+        // The way that `blaze build` goes, since only a whole image has room for every kind of reference.
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+        const file = try std.fs.path.join(a, &.{ home, "program" });
+        var hits: usize = 0;
+        const image = try @import("../mono/native.zig").compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
+        try image.write(a, t.io, file, out.entry, "program");
+        const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
+        const died = got.term == .signal;
+        try t.expectEqual(case[1] != null, died);
+        if (!died) try t.expectEqual(37, got.term.exited);
+    }
+}
+
 test "rust.code statics lie in the sections they name, and start functions run before main" {
     if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
     const t = std.testing;
