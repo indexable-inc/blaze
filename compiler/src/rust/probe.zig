@@ -445,7 +445,7 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
     try features(mem, types, q, root, &checked.h, &checked.t, verdict);
     const erased = try @import("types/mod.zig").fold.erase(types, output);
     switch (try flow.runWithItems(mem, types, q, cache, &checked.h, &checked.t, erased, edition, true)) {
-        .body => {},
+        .body => |*b| try @import("check.zig").valued(q, d, b),
         .fault => |fault| try verdict.note(@backingInt(fault.code) < 9000, @tagName(fault.code), d, fault.origin.place, @backingInt(fault.origin.token)),
     }
 }

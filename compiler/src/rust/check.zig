@@ -125,7 +125,7 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
     if (depth == .graph) {
         const before = q.faults.items.len;
         switch ((try flows.stored.graph(q, d, false)).*) {
-            .family => {},
+            .family => try valued(q, d, null),
             .fault => |f| return .{ .flow = f },
             .refused => |r| {
                 try r.recall(q, before);
@@ -147,14 +147,51 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
     };
     switch (try flows.runWithItems(a, ts, q, cache, &checked.h, t, try types.fold.erase(ts, output), edition, true)) {
         .fault => |f| return .{ .flow = f },
-        .body => {},
+        .body => |*b| try valued(q, d, b),
     }
     cost.nodes = t.expr_ty.len + t.pat_ty.len;
     return .ok;
 }
 
+/// A constant or static without parameters has a value, whether something uses it or not. With its body at hand
+/// most need no evaluation.
+pub fn valued(q: *Database.Worker, d: Def, b: ?*const @import("flow/graph.zig").Body) !void {
+    switch (q.kind(d)) {
+        .const_, .static => {
+            if (b) |x| if (@import("flow/sure.zig").sure(q, x)) return;
+            if (q.db.above) |above| try above.judge(q, d);
+        },
+        else => {},
+    }
+}
+
+/// The numbers of the variants of an enum, and the constants inside the types of an item.
+fn counted(q: *Database.Worker, d: Def) !void {
+    const above = q.db.above orelse return;
+    switch (q.kind(d)) {
+        .enum_ => {
+            const variants = (try q.adt(d)).variants;
+            // Counting from zero fails in no enum that fits `i8`.
+            if (variants.len <= 128) for (variants) |v| {
+                if (v.discriminant == .explicit) break;
+            } else return;
+        },
+        .anon_const => {
+            const context = q.column(d, .const_context);
+            if (context != .array_length and context != .argument) return;
+            switch (q.kind(q.parent(d) orelse return)) {
+                // Nobody evaluates what an alias or a default says before something uses it. An enum is asked for its variants.
+                .type_alias, .assoc_type, .param_const, .param_type, .variant => return,
+                else => if (q.node(d) == .lit) return,
+            }
+        },
+        else => return,
+    }
+    try above.judge(q, d);
+}
+
 /// The rules between definitions, once every definition has an answer.
-pub const rules = .{ items.check.orphan, items.check.coherence, items.check.wellFormed, items.check.runnable };
+pub const rules = .{ items.check.orphan, items.check.coherence, items.check.wellFormed, items.check.runnable, counted };
 
 pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
     const p = root.column(d, .place);

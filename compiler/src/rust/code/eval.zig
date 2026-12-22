@@ -703,12 +703,12 @@ pub const Frame = struct {
             .unknown => {},
             .intrinsic => |op| {
                 try @import("intrinsics.zig").evaluate(self, op, try self.place(call.dest), try range(graph.Operand, self.body.operands, call.args));
-                return call.target orelse error.InvalidDivergingCall;
+                return call.target orelse error.UnreachableExecuted;
             },
             .body => |callee| {
                 const dest = try self.place(call.dest);
                 try self.callBody(callee.body, callee.about, try range(graph.Operand, self.body.operands, call.args), dest, null, callee.variadic, bodies, fuel, depth);
-                return if (dest.t == ty.Ty.never) error.UnreachableExecuted else call.target.?;
+                return call.target orelse error.UnreachableExecuted;
             },
         }
         if (call.unwind != .unreachable_) return error.GapCallUnwind;
@@ -718,7 +718,7 @@ pub const Frame = struct {
         if (self.intrinsics) |table| if (table.get(item)) |op| {
             if (call.callee == .constant) known.* = .{ .intrinsic = op };
             try @import("intrinsics.zig").evaluate(self, op, try self.place(call.dest), operands);
-            return call.target orelse error.InvalidDivergingCall;
+            return call.target orelse error.UnreachableExecuted;
         };
         const resolved = if (try virtual.method(self.vtables.registry, item)) |m| try self.vtables.resolve(self, m, operands) else null;
         const callee = try self.bodyOf(bodies, if (resolved) |v| v.item else item);
@@ -726,7 +726,6 @@ pub const Frame = struct {
         const variadic = if (resolved == null) try self.variadicDefinition(item, callee) else false;
         if (!variadic and operands.len != callee.args) return error.CallArity;
         const dest = try self.place(call.dest);
-        if (call.target == null and dest.t != ty.Ty.never) return error.InvalidDivergingCall;
         if (!try interchangeable(self.ts, dest.t, callee.locals[0].ty)) return error.CallResultType;
         const about = try self.known.localsOf(self.a, self.ts, self.loaded.pool, callee);
         if (resolved) |v| {
@@ -736,7 +735,7 @@ pub const Frame = struct {
             if (call.callee == .constant) known.* = .{ .body = .{ .body = callee, .about = about, .variadic = variadic } };
             try self.callBody(callee, about, operands, dest, null, variadic, bodies, fuel, depth);
         }
-        return if (dest.t == ty.Ty.never) error.UnreachableExecuted else call.target.?;
+        return call.target orelse error.UnreachableExecuted;
     }
 
     fn drop(self: *Frame, d: @FieldType(graph.Terminator, "drop"), bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
@@ -753,7 +752,8 @@ pub const Frame = struct {
     }
 
     fn callBody(self: *Frame, callee: *const graph.Body, about: *Locals, operands: []const graph.Operand, dest: ?Slot, receiver: ?Slot, variadic: bool, bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!void {
-        if (depth >= 63) return error.EvalDepthLimit;
+        // The same as `recursion_limit` of rustc.
+        if (depth >= 127) return error.EvalDepthLimit;
         try self.step(1);
         if (callee.phase != .lowered) return error.NotLowered;
         if (callee.spread) return error.GapSpreadArguments;

@@ -186,7 +186,7 @@ const Reveal = struct {
 };
 
 /// What item queries ask of the parts above them.
-pub const above: DB.Above = .{ .checked = &bodies.stored.compute, .graph = &flows.stored.compute, .revealed = &bodies.stored.revealed, .closures = &bodies.stored.closures, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .keeps = &flows.stored.keeps, .dismiss = &record.Store.dismiss };
+pub const above: DB.Above = .{ .checked = &bodies.stored.compute, .graph = &flows.stored.compute, .revealed = &bodies.stored.revealed, .closures = &bodies.stored.closures, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .judge = &@import("judge.zig").judge, .keeps = &flows.stored.keeps, .dismiss = &record.Store.dismiss };
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
     // It remembers the bodies and the answers behind a value, so a value depends on all that the evaluator has read.
@@ -343,7 +343,7 @@ pub const Queue = struct {
                 self.q.cycles += 1;
                 break :cycle .cycle;
             },
-            else => .{ .fault = if (self.q.behind(err)) |f| .{ .state = f.state, .reason = f.reason } else .{ .state = .of(err), .reason = try self.q.symbol(self.out.fault orelse @errorName(err)) } },
+            else => .{ .fault = if (self.q.behind(err)) |f| .{ .state = f.state, .reason = f.reason } else .{ .state = .of(err), .reason = try self.q.symbol(try @import("judge.zig").words(self.scratch, err, self.out.fault)) } },
         };
         self.q.forget(mark);
         self.out.fault = fault;
@@ -354,6 +354,22 @@ pub const Queue = struct {
         };
         if (answer != .cycle) try self.answers.put(self.a, key, answer);
         return answer;
+    }
+
+    /// Why a constant or static has no value: `at` is the one that failed first.
+    pub const Failure = struct { err: anyerror, at: Def, words: ?[]const u8 };
+    pub fn trial(self: *Queue, d: Def) A.Error!?Failure {
+        const out = .{ self.out.fault, self.out.step, self.out.constant };
+        self.out.fault = null;
+        self.out.constant = .none;
+        const mark = self.q.mark();
+        const failed: ?Failure = if (if (self.q.kind(d) == .static) self.bind(d, 0) else self.evaluate(.{ .def = d, .args = T.no_args })) null else |err| .{ .err = err, .at = self.out.constant, .words = self.out.fault };
+        self.q.forget(mark);
+        self.out.fault, self.out.step, self.out.constant = out;
+        if (self.evaluating.count() == 0) if (self.arena) |arena| {
+            _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+        };
+        return failed;
     }
 
     fn structural(self: *Queue, key: Item) anyerror!T {

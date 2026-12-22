@@ -30,7 +30,7 @@ pub const Normalizer = struct {
 fn integer(n: anytype) u128 {
     return @as(u128, n.w3) << 96 | @as(u128, n.w2) << 64 | @as(u128, n.w1) << 32 | n.w0;
 }
-fn signedInteger(n: anytype) !i128 {
+pub fn signedInteger(n: anytype) !i128 {
     const shift: u7 = switch (n.ty) {
         ty.Ty.prim(.i8) => 120,
         ty.Ty.prim(.i16) => 112,
