@@ -24,6 +24,7 @@ const fixtures = [_]struct { file: S, source: S }{
     .{ .file = "start.rs", .source = mono.start_fixture },
     .{ .file = "reduced.rs", .source = mono.reduced },
     .{ .file = "iterator.rs", .source = mono.iterator_fixture },
+    .{ .file = "intrinsics.rs", .source = mono.intrinsic_fixture },
 };
 
 pub fn worker(a: A, file: S) !u8 {

@@ -4,6 +4,7 @@ const rust = @import("../mod.zig");
 const T = rust.ty.Term;
 const Worker = rust.session.Database.Worker;
 const Solver = rust.types.solve.Solver(*Worker);
+const intrinsics = @import("intrinsics.zig");
 const Symbol = struct { name: rust.ids.Symbol, internal: bool };
 
 pub const Dispatch = struct {
@@ -11,6 +12,7 @@ pub const Dispatch = struct {
     resolved: std.AutoHashMapUnmanaged(T, T) = .empty,
 
     intrinsics: @import("../code/intrinsics.zig").Table = .empty,
+    rules: std.AutoHashMapUnmanaged(Def, ?intrinsics.Rule) = .empty,
     providers: std.AutoHashMapUnmanaged(Symbol, Def) = .empty,
     indexed: bool = false,
 
@@ -53,15 +55,25 @@ pub const Dispatch = struct {
         return result;
     }
 
+    /// Reads a function item. Null for every callee that needs an instance.
+    pub fn rule(self: *Dispatch, queue: anytype, callee: g.Operand) !?intrinsics.Rule {
+        if (callee != .constant or queue.ts.tag(callee.constant.ty) != .fn_def) return null;
+        const d = queue.ts.get(callee.constant.ty).fn_def.def;
+        // Bounds and promotion items use a crate number past the session's.
+        if (d.crate >= queue.q.db.crates.len) return null;
+        const slot = try self.rules.getOrPut(queue.a, d);
+        if (slot.found_existing) return slot.value_ptr.*;
+        errdefer _ = self.rules.remove(d);
+        slot.value_ptr.* = intrinsics.find(queue.q, d) catch |err| {
+            if (err == error.GapIntrinsic) queue.out.fault = try std.fmt.allocPrint(queue.a, "GapIntrinsic {s}", .{queue.q.text(queue.q.name(d))});
+            return err;
+        };
+        return slot.value_ptr.*;
+    }
+
     pub fn intrinsic(self: *Dispatch, queue: anytype, key: T) !bool {
-        if (self.intrinsics.contains(key)) return true;
-        if (queue.closures.items.contains(key)) return false;
-        const q = queue.q;
-        const f = queue.ts.get(key).fn_def;
-        if (!@import("../items/data.zig").hasAttribute(q, f.def, "rustc_intrinsic")) return false;
-        const name = q.text(q.name(f.def));
-        const op: @import("../code/intrinsics.zig").Op = if (std.mem.eql(u8, name, "rotate_left")) .rotate_left else if (std.mem.eql(u8, name, "rotate_right")) .rotate_right else return error.GapIntrinsic;
-        try self.intrinsics.put(queue.a, key, op);
+        const found = try self.rule(queue, .{ .constant = .{ .ty = key, .value = .zero_sized } }) orelse return false;
+        if (found == .op) try self.intrinsics.put(queue.a, key, found.op);
         return true;
     }
 

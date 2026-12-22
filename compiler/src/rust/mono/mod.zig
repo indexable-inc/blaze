@@ -13,6 +13,7 @@ const T = rust.ty.Term;
 const fold = rust.types.fold;
 const Body = rust.graph.Body;
 const adapters = @import("dispatch.zig");
+const intrinsics = @import("intrinsics.zig");
 const calls = rust.code.calls;
 pub const native = @import("native.zig");
 pub const foreign_fixture = @embedFile("foreign.rs");
@@ -24,6 +25,7 @@ pub const virtual_fixture = @embedFile("virtual.rs");
 pub const fixture = @embedFile("entry.rs");
 pub const reduced = @embedFile("reduced.rs");
 pub const iterator_fixture = @embedFile("iterator.rs");
+pub const intrinsic_fixture = @embedFile("intrinsics.rs");
 
 pub const Product = struct {
     test_mode: bool = false,
@@ -256,7 +258,16 @@ const Queue = struct {
                 stmt.* = try self.visit(stmt.*, args, depth, body);
             }
             switch (block.terminator) {
-                inline .call, .tail_call => |c| try self.fields(body, operands, c.args, args, depth),
+                inline .call, .tail_call => |c, tag| {
+                    // Only one of the two functions belongs to this mode. Visiting the other would demand it.
+                    const rule = if (tag == .call) try self.dispatch.rule(self, c.callee) else null;
+                    if (rule != null and rule.? == .select_eval) {
+                        for ([_]usize{ 0, intrinsics.Rewrite.branch(self) }) |k| {
+                            if (k >= c.args.len) return error.CallArity;
+                            try self.fields(body, operands, .{ .start = c.args.start + @as(u32, @intCast(k)), .len = 1 }, args, depth);
+                        }
+                    } else try self.fields(body, operands, c.args, args, depth);
+                },
                 else => {},
             }
         }
@@ -271,6 +282,13 @@ const Queue = struct {
             const r = stmt.assign.value;
             if (r == .cast and r.cast.kind == .unsize) try self.dispatch.cast(self, g, r.cast, depth);
         };
+        var rewrite: intrinsics.Rewrite = .{ .a = self.scratch, .ts = self.ts, .b = &g, .blocks = blocks };
+        for (blocks, 0..) |*block, i| {
+            if (block.terminator != .call) continue;
+            const rule = try self.dispatch.rule(self, block.terminator.call.callee) orelse continue;
+            if (rule != .op) try rewrite.call(self, i, rule);
+        }
+        rewrite.finish();
         return g;
     }
 
