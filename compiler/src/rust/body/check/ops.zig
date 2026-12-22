@@ -610,7 +610,7 @@ pub fn knownThin(c: anytype, t: T) !bool {
 // its final field, even through layers of transparent newtypes.
 fn metadataTail(c: anytype, start: T) !T {
     var t = start;
-    for (0..128) |_| {
+    for (0..@import("../../recursion.zig").of(c.q)) |_| {
         switch (c.ts.get(t)) {
             .adt => |a| {
                 const info = try c.q.adt(a.def);
