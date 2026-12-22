@@ -120,7 +120,8 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     const lease = try work.acquirePool(io, opts.jobs);
     defer lease.release();
     const start = now();
-    const lib = try library.Library.load(a, std.heap.smp_allocator, io, .{}, lease.pool);
+    var lib = try library.Library.load(a, std.heap.smp_allocator, io, .{}, lease.pool);
+    defer @import("../project/commands.zig").keep(&lib, w);
     const loaded = now() - start;
     var batch: Batch = .{
         .io = io,

@@ -1119,7 +1119,8 @@ pub const Queue = struct {
             self.out.at = f.def;
             if (self.q.kind(f.def) != .closure and has(self.q, f.def, "naked")) {
                 if (self.asks != null) self.outside = true;
-                self.jobs.items[i].machine = try assembly.naked(self, try self.named(job.key), f.args, job.depth);
+                const machine = try assembly.naked(self, try self.named(job.key), f.args, job.depth);
+                self.jobs.items[i].machine = machine;
                 return;
             }
             if (try self.adopt(i)) return if (self.compare) self.confirm(i);
@@ -1496,7 +1497,8 @@ pub const Queue = struct {
             }
         } else for (self.jobs.items, 0..) |job, j| {
             self.out.at = self.ts.get(job.key).fn_def.def;
-            self.out.module.functions.items[j] = try self.lower(j, self.a);
+            const lowered = try self.lower(j, self.a);
+            self.out.module.functions.items[j] = lowered;
         }
         self.out.at = Def.none;
     }
