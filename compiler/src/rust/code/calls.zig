@@ -26,6 +26,7 @@ pub const Instance = abi.Instance;
 pub const Instances = abi.Instances;
 pub const Target = abi.Target;
 pub const Checks = abi.Checks;
+pub const Foreign = abi.Foreign;
 pub const Options = abi.Options;
 pub const intrinsics = @import("intrinsics.zig");
 pub const definition = abi.definition;
@@ -339,7 +340,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     const sig = c.ts.get(sig_id).sig;
     if (sig.flags.variadic and sig.abi == .empty) return error.GapVariadicAbi;
     const is_c = sig.abi != .empty;
-    if (is_c and sig.abi != opts.c_abi) return error.GapAbi;
+    if (is_c and !(opts.c_abi orelse return error.GapAbi).has(sig.abi)) return error.GapAbi;
     const types = c.ts.items(sig.tys);
 
     if (types.len == 0) return error.InvalidSignature;

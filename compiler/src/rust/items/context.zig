@@ -11,8 +11,11 @@ pub const Context = struct {
     object: ?ty.Region = null,
     binder: tree.List = .{},
     depth: u32 = 0,
-    /// Outside a trait object: `&mut dyn Iterator<Item = &T>` elides both alike.
+    /// Outside the nearest trait object or `fn` pointer, one binder further out.
     around: ?*Context = null,
+    /// An elided lifetime does not come from `around`, as in the output of `Fn(..)` and `fn(..)`.
+    /// Otherwise it does: `&mut dyn Iterator<Item = &T>` elides both alike.
+    shut: bool = false,
     generics: ?*const query.Generics = null,
     /// Where `_` gets its variable. A declaration has none.
     holes: ?*@import("../types/infer.zig").Table = null,

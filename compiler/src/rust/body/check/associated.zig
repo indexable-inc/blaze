@@ -228,7 +228,7 @@ pub const Miss = struct {
     }
 };
 
-pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiver: ?T, from: enum { all, own }, miss: *Miss) !?Candidate {
+pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiver: ?T, from: enum { all, own, scope }, miss: *Miss) !?Candidate {
     const target = receiver orelse base;
     const kind = c.ts.get(base);
     if (comptime @hasField(@TypeOf(c.q.*), "db")) {
@@ -248,7 +248,7 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
         if (source == .inherent and (kind == .param or kind == .alias or kind == .infer)) continue;
         // A bound on an associated type does not bring its trait into scope.
         if (source == .bound and kind != .param and kind != .dynamic) continue;
-        if (source == .scope and from == .own) continue;
+        if (from != .all and (source == .scope) != (from == .scope)) continue;
         var buf: [2048]u8 = undefined;
         var chosen: ?Candidate = null;
         const is_trait = source != .inherent;

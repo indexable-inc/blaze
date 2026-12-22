@@ -491,7 +491,7 @@ fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, c: bool, opt
 pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32, opts: code.calls.Options) !ssa.Function {
     if (ts.tag(signature) != .sig) return error.InvalidSignature;
     const sig = ts.get(signature).sig;
-    if (sig.abi == .empty or sig.abi != opts.c_abi) return error.GapAbi;
+    if (!(opts.c_abi orelse return error.GapAbi).has(sig.abi)) return error.GapAbi;
     if (sig.flags.variadic) return error.GapForeignVariadic;
     const types = ts.items(sig.tys);
     if (types.len == 0) return error.InvalidSignature;
