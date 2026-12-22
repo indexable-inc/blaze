@@ -28,7 +28,11 @@ pub const Locations = struct {
     pub fn at(self: *Locations, queue: anytype, site: constants.Site) !void {
         if (queue.pool.locations.contains(site)) return;
         const home = queue.q.db.crates[site.crate];
-        const found = try input.position(home, site.origin.place.buffer, @backingInt(site.origin.token));
+        const place = site.origin.place;
+        // A method call reports the method's name: the receiver may start lines above.
+        const node = home.ast(place.buffer).get(place.node);
+        const token = if (node == .expr_method) node.expr_method.name else site.origin.token;
+        const found = try input.position(home, place.buffer, @backingInt(token));
         const lines = try self.lines.getOrPut(queue.a, .{ site.crate, found.buffer });
         if (!lines.found_existing) {
             errdefer _ = self.lines.remove(.{ site.crate, found.buffer });
