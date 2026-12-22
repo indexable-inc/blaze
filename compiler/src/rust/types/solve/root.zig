@@ -16,6 +16,7 @@ const bounds = @import("bounds.zig");
 const builtin = @import("builtin.zig");
 pub const constItem = builtin.constItem;
 const integer = @import("integer.zig");
+pub const rank = @import("rank.zig");
 const Term = ty.Term;
 const Arg = ty.Arg;
 pub const Status = enum { yes, no, ambiguous, overflow };
@@ -156,6 +157,7 @@ pub fn Solver(comptime Q: type) type {
         // Branching searches can exhaust work long before exhausting stack.
         goal_limit: usize = 8192,
         remaining: usize = 0,
+        ranking: ?*const rank.Pair = null,
         cycles: usize = 0,
         closure_reads: usize = 0,
         trace: ?*scoped.Trace = null,
@@ -485,7 +487,7 @@ pub fn Solver(comptime Q: type) type {
             }
             if (s.q.kind(tr) == .trait_alias) {
                 if (neg or kind != .is_trait or constness != .not) return error.UnsupportedTraitAliasGoal;
-                const answer = (try s.conditions(tr, trait_args, constness)).result;
+                const answer = (try s.conditions(tr, trait_args, constness, &.{})).result;
                 s.uniform = true;
                 return answer;
             }
@@ -515,8 +517,12 @@ pub fn Solver(comptime Q: type) type {
                 const p = kind.is_projection;
                 const imp = try s.q.impl(inst.def);
                 const own = imp.provides(s.q, p.def);
-                if (ts.flags(args).has_param and !imp.settles(s.q, inst.def, own)) return ambiguous;
                 const from: ?Instance = if (own) |d| .{ .def = d, .args = inst.args } else s.inherited(tr, trait_args, inst.def, p.def) catch |err| return if (err == error.AmbiguousImpl) ambiguous else err;
+                // A more special impl may still apply, but not replace an item that is given for good.
+                if (ts.flags(args).has_param and imp.has_defaults) {
+                    const giver = if (from) |i| s.q.parent(i.def) orelse return error.MissingImplParent else inst.def;
+                    if (!(try s.q.impl(giver)).settles(s.q, giver, if (from) |i| i.def else null)) return ambiguous;
+                }
                 const subst = if (from) |i| try concat(ts, ts.items(i.args), items[n..]) else args;
                 var value = try s.asCompared(try fold.subst(ts, try s.q.typeOf(if (from) |i| i.def else p.def), subst));
                 // An impl's region that nothing fixes matters only where the value names it.
@@ -788,6 +794,11 @@ pub fn Solver(comptime Q: type) type {
             const n = (try s.q.generics(tr)).count();
             const args = if (n == items.len) all else try ts.list(items[0..n]);
             var only: ?Def = null;
+            // What every impl that can apply says of each argument, while they specialize one another.
+            var shared: std.ArrayList(?Term) = .empty;
+            defer shared.deinit(s.table.a);
+            var finals: usize = 0;
+            var many = false;
             var it = s.q.implsOf(tr, query.SelfKey.of(ts, self));
             var receiver = false;
             if (comptime witness.known(Q)) if (ts.tag(self) == .via) {
@@ -810,10 +821,32 @@ pub fn Solver(comptime Q: type) type {
                     .overflow => return null,
                     .yes, .ambiguous => {},
                 }
-                if (only != null or header.polarity != .positive) return null;
+                if (header.polarity != .positive) return null;
+                if (!(try s.q.impl(id)).has_defaults) finals += 1;
+                many = only != null;
+                if (many and (finals > 1 or kind != .is_trait)) return null;
                 only = id;
+                for (ts.items(args), 0..) |arg, i| {
+                    const now = try s.table.resolve(arg.term());
+                    // The trial's own variables end with it.
+                    const said: ?Term = if (now.isLocal()) null else now;
+                    if (!many) try shared.append(s.table.a, said) else if (shared.items[i] != said) shared.items[i] = null;
+                }
             }
             const id = only orelse return null;
+            if (many) {
+                // `Vec<T>: SpecExtend<?E, IntoIter<T>>`: each impl says that ?E is T. The goal itself
+                // stays, and a variable is gone, so this ends.
+                var learned = false;
+                for (ts.items(args), shared.items) |arg, said| {
+                    if (!arg.term().isLocal() or said == null) continue;
+                    if (!try eq(s.table, arg.term(), said.?)) return null;
+                    learned = true;
+                }
+                if (!learned) return null;
+                try goals.append(s.table.a, try s.table.resolve(g));
+                return .{};
+            }
             const imp = try s.q.impl(id);
             if (kind == .is_projection and !imp.settles(s.q, id, imp.provides(s.q, kind.is_projection.def))) return null;
             if (comptime witness.known(Q)) if (receiver and witness.direct(s.q, id, imp) and !try witness.agrees(s, id, tr, args)) return null;
@@ -858,7 +891,10 @@ pub fn Solver(comptime Q: type) type {
                     .ambiguous => return error.AmbiguousImpl,
                     .overflow => return error.SolverOverflow,
                 }
-                if (found != null) return error.AmbiguousImpl;
+                if (parent) |old| {
+                    if (try s.outranks(old, id)) continue;
+                    if (!try s.outranks(id, old)) return error.AmbiguousImpl;
+                }
                 found = .{ .def = member, .args = a.args };
                 parent = id;
             }
@@ -937,10 +973,11 @@ pub fn Solver(comptime Q: type) type {
                     const prev = try s.q.impl(old.def);
                     if (args.isLocal()) return ambiguous;
                     if (prev.has_defaults == imp.has_defaults) {
-                        if (!(try s.q.trait(tr)).flags.marker) return ambiguous;
-                        continue;
-                    }
-                    if (imp.has_defaults) continue;
+                        if ((try s.q.trait(tr)).flags.marker) continue;
+                        if (!imp.has_defaults) return ambiguous;
+                        if (try s.outranks(old.def, id)) continue;
+                        if (!try s.outranks(id, old.def)) return ambiguous;
+                    } else if (imp.has_defaults) continue;
                 }
                 best = .{ .def = id, .args = a.args };
                 indebted = s.table.owed.items.len != probe.owed;
@@ -956,18 +993,24 @@ pub fn Solver(comptime Q: type) type {
             out.* = inst;
             return yes;
         }
+        fn outranks(s: *Self, child: Def, parent: Def) anyerror!bool {
+            return rank.specializes(s.q, s.table.a, s.ts.global, s.cache, child, parent, s.ranking);
+        }
         fn apply(s: *Self, id: Def, args: Term, constness: ty.Constness) anyerror!Attempt {
-            const head = try s.instance(id, args, null);
+            // `impl<F: Fn(T) -> U, U: P> D<T> for W<F, U::X>`: only a condition says what U is, so
+            // an alias of the header that has no value yet is one more condition.
+            var open: std.ArrayList(Term) = .empty;
+            defer open.deinit(s.table.a);
+            const head = try s.instance(id, args, &open);
             if (head.result.status != .yes and head.result.status != .ambiguous) return head;
-            const out = try s.conditions(id, head.args, constness);
+            const out = try s.conditions(id, head.args, constness, open.items);
             if (out.result.status == .yes and head.result.status != .yes) return head;
             if (out.result.status == .yes) try s.oweHeader(id, (try s.q.impl(id)).trait.?.args, out.args);
             return out;
         }
-        /// The impl's arguments once its header matches. Ambiguous when the value
-        /// of an alias in the header is not known yet, so that it still may not.
-        /// With `goals`, for a caller that has no other impl, such an associated type becomes a goal.
-        fn instance(s: *Self, id: Def, args: Term, goals: ?*std.ArrayList(Term)) anyerror!Attempt {
+        /// The impl's arguments once its header matches. An associated type in the header whose
+        /// value is not known yet becomes a goal. Ambiguous when another alias has none.
+        fn instance(s: *Self, id: Def, args: Term, goals: *std.ArrayList(Term)) anyerror!Attempt {
             const refuted: Attempt = .{ .result = .{ .status = .no } };
             const imp = try s.q.impl(id);
             var pattern = imp.trait.?.args;
@@ -1015,8 +1058,8 @@ pub fn Solver(comptime Q: type) type {
                     .yes => if (!try eq(s.table, value, alias.target)) return refuted,
                     .ambiguous => {
                         const k = s.ts.get(try s.table.resolve(alias.alias));
-                        if (goals != null and k == .alias and k.alias.kind == .projection) {
-                            try goals.?.append(s.table.a, try s.valued(k.alias, alias.target));
+                        if (k == .alias and k.alias.kind == .projection) {
+                            try goals.append(s.table.a, try s.valued(k.alias, alias.target));
                         } else undecided = true;
                     },
                     .no, .overflow => return .{ .result = reduced },
@@ -1024,8 +1067,10 @@ pub fn Solver(comptime Q: type) type {
             }
             return .{ .result = if (undecided) ambiguous else yes, .args = vars };
         }
-        fn conditions(s: *Self, id: Def, vars: Term, constness: ty.Constness) anyerror!Attempt {
-            const predicates = try s.q.predicates(id);
+        fn conditions(s: *Self, id: Def, vars: Term, constness: ty.Constness, more: []const Term) anyerror!Attempt {
+            const own = try s.q.predicates(id);
+            const predicates = if (more.len == 0) own else try std.mem.concat(s.table.a, Term, &.{ own, more });
+            defer if (more.len != 0) s.table.a.free(predicates);
             // A later projection can constrain an earlier obligation. Revisit
             // only stalled predicates while the set of answers grows.
             var inline_goals: [16]Term = undefined;
@@ -1040,7 +1085,9 @@ pub fn Solver(comptime Q: type) type {
                         owes = true;
                         continue;
                     }
-                    var goal = try s.asCompared(try fold.subst(s.ts, p, try s.table.resolve(vars)));
+                    // Only a goal from the header names variables, and it has the arguments in it already.
+                    const known = try s.table.resolve(vars);
+                    var goal = try s.asCompared(if (p.isLocal()) try s.table.resolve(p) else try fold.subst(s.ts, p, known));
                     var k = s.ts.get(goal);
                     if (k == .is_trait and k.is_trait.constness == .maybe) {
                         k.is_trait.constness = constness;
@@ -1060,7 +1107,7 @@ pub fn Solver(comptime Q: type) type {
                 goals = pending[0..stalled];
             }
             const args = try s.table.resolve(vars);
-            if (owes) for (predicates, 0..) |p, i| if (outlives.is(s.ts, p)) try s.owe(id, i, p, args);
+            if (owes) for (own, 0..) |p, i| if (outlives.is(s.ts, p)) try s.owe(id, i, p, args);
             // `T: 'a` alone never binds 'a. Left free, it would make a settled impl look undecided.
             return .{ .result = yes, .args = try s.asCompared(args) };
         }

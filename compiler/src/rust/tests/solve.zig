@@ -339,6 +339,53 @@ test "rust.body inference learns from every goal that has one answer" {
     };
 }
 
+test "rust.body impls that specialize one another settle what they agree on" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} trait It{type Item;} trait Tl:It{} trait Ra{} trait Rc:Ra{}
+        \\ struct Vec<T>(T); struct Into<T>(T); impl<T> It for Into<T>{type Item=T;} impl<T> Tl for Into<T>{}
+        \\ trait Ext<T,I>{fn ext(&mut self,i:I);} fn new<T>()->Vec<T>{loop{}}
+        \\ impl<T,I:It<Item=T>> Ext<T,I> for Vec<T>{default fn ext(&mut self,i:I){}}
+        \\ impl<T,I:Tl<Item=T>> Ext<T,I> for Vec<T>{default fn ext(&mut self,i:I){}}
+        \\ impl<T> Ext<T,Into<T>> for Vec<T>{fn ext(&mut self,i:Into<T>){}}
+        \\ struct Zip<A,B>(A,B); trait Z<A,B>{type Item;fn nth(&mut self)->Option<Self::Item>;fn sup(&mut self)->Option<Self::Item>;} enum Option<T>{Some(T),None}
+    ;
+    const zip =
+        \\ impl<A,B> Zip<A,B>{fn all(&mut self)->Option<(A::Item,B::Item)> where A:It,B:It{loop{}}}
+        \\ impl<A:It,B:It> Z<A,B> for Zip<A,B>{type Item=(A::Item,B::Item);default fn nth(&mut self)->Option<(A::Item,B::Item)>{self.all()} default fn sup(&mut self)->Option<(A::Item,B::Item)>{self.all()}}
+        \\ impl<A:Ra+It,B:Ra+It> Z<A,B> for Zip<A,B>{default fn nth(&mut self)->Option<Self::Item>{self.all()}}
+        \\ impl<A:Rc+It,B:Rc+It> Z<A,B> for Zip<A,B>{fn nth(&mut self)->Option<Self::Item>{self.all()}}
+    ;
+    for ([_]struct { []const u8, bool }{
+        .{ "fn f<T>(i:Into<T>)->Vec<T>{let mut v=new(); v.ext(i); v}", false },
+        .{ "fn f(i:Into<u8>)->Vec<u8>{let mut v=new(); v.ext(i); v}", false },
+        .{ "fn f(i:Into<u8>)->Vec<u16>{let mut v=new(); v.ext(i); v}", true },
+        .{ zip, false },
+    }) |case| {
+        const text = try std.mem.concat(std.testing.allocator, u8, &.{ case[0], decl });
+        defer std.testing.allocator.free(text);
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(case[1], try check(text) != null);
+    }
+}
+
+test "rust.body a condition says what an associated type in an impl's header is" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} trait To<U>{} trait P{type Item;} trait C<I>{type R;}
+        \\ trait Fold<T>{type Out;fn done(self)->Self::Out;} struct Fm<C,F,R>(C,F,R);
+        \\ impl<T,U:P,C:self::C<U::Item>,F:To<U>> Fold<T> for Fm<C,F,C::R>{type Out=C::R;fn done(self)->Self::Out{self.2}}
+    ;
+    for ([_]struct { []const u8, bool }{
+        .{ "", false },
+        .{ "struct N;struct G;struct K;impl P for N{type Item=u8;} impl To<N> for G{} impl C<u8> for K{type R=u16;} fn f(x:Fm<K,G,u16>)->u16{<Fm<K,G,u16> as Fold<u8>>::done(x)}", false },
+        .{ "struct N;struct G;struct K;impl P for N{type Item=u8;} impl To<N> for G{} impl C<u8> for K{type R=u16;} fn f(x:Fm<K,G,u32>)->u16{<Fm<K,G,u32> as Fold<u8>>::done(x)}", true },
+    }) |case| {
+        const text = try std.mem.concat(std.testing.allocator, u8, &.{ case[0], decl });
+        defer std.testing.allocator.free(text);
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(case[1], try check(text) != null);
+    }
+}
+
 test "rust.body an object with for<'a> takes what holds for every lifetime" {
     const decl =
         \\ #[lang="sized"] trait Sized{} #[lang="unsize"] trait Unsize<T:?Sized>{} #[lang="tuple_trait"] trait Tuple{}
