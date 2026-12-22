@@ -322,8 +322,8 @@ fn features(mem: A, types: ty.Types, q: anytype, root: *const names.Crate, h: *c
         .fn_, .assoc_fn => (try q.signature(h.owner)).constness == .const_,
         else => true,
     };
-    const late = try body.passes.deferredBodies(mem, h);
-    for (h.exprs, late, 0..) |node, deferred, i| {
+    const parts = try body.passes.constParts(mem, h, constant);
+    for (h.exprs, 0..) |node, i| {
         const origin = h.expr_origins[i];
         const item: ?ids.Def = switch (typed.resolution[i]) {
             .item => |x| x.def,
@@ -342,7 +342,6 @@ fn features(mem: A, types: ty.Types, q: anytype, root: *const names.Crate, h: *c
             else => null,
         };
         if (used) |def| if (root.needs(def)) |feature| try unstable(verdict, root, h.owner, origin.place, origin.token, feature);
-        if (deferred) continue;
         const callee = switch (node) {
             // Naming a function is no call.
             .path => continue,
@@ -352,7 +351,7 @@ fn features(mem: A, types: ty.Types, q: anytype, root: *const names.Crate, h: *c
             },
             else => item orelse continue,
         };
-        if (!constant) {
+        if (parts == null or !parts.?[i]) {
             if (stability.attribute(root, callee, "rustc_comptime") != null) try verdict.note(false, "compile-time function at run time", h.owner, origin.place, @backingInt(origin.token));
             continue;
         }

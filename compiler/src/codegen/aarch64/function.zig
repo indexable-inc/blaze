@@ -228,7 +228,7 @@ pub fn compileFunction(
                 .block, .phi, .param, .argument_area, .stack_alloc, .nop => {},
                 .atomic_fence => {
                     if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
-                    try code.append(allocator, enc.dmbIsh());
+                    if (func.insts.items(.aux)[i] != ssa.COMPILER_ONLY) try code.append(allocator, enc.dmbIsh());
                 },
                 .atomic_load, .atomic_store => {
                     if (mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
@@ -501,7 +501,7 @@ pub fn compileFunction(
     }
 
     try frame.finish(allocator, code, mode, &allocation, div_trap_patches.items, fuel_trap_patches.items, branch_patches.items, block_word_off);
-    if (check.on) try check.verify(scratch, func, mode, &allocation, callee_clobbers, .{
+    const proved = if (check.on) try check.input(scratch, func, mode, &allocation, callee_clobbers, .{
         .code = code.items,
         .marks = marks.items,
         .starts = block_word_off,
@@ -513,15 +513,29 @@ pub fn compileFunction(
         .rodata = rodata_patches.items,
         .globals = global_patches.items,
         .externs = extern_patches.items,
-    }, syscall_target == .linux_jit);
+    }, syscall_target == .linux_jit) else {};
+    if (check.on) try check.verify(scratch, proved, code.items);
+    if (mode != .native) return frame_size;
+
+    const old: []const u32 = if (check.on) try scratch.dupe(u32, code.items) else &.{};
+    const cuts: []u32 = if (check.on) try scratch.alloc(u32, old.len) else &.{};
     if (cold.len != 0) @import("branch.zig").hintCold(cold, code.items, branch_patches.items);
-    if (mode == .native) code.items.len = try @import("peephole.zig").optimize(scratch, code.items, .strict, .{
+    const relocations: @import("peephole.zig").Patches = .{
         .last_use = last_use.items,
         .calls = call_patches.items,
         .functions = fn_addr_patches.items,
         .rodata = rodata_patches.items,
         .globals = global_patches.items,
         .externs = extern_patches.items,
+        .cuts = cuts,
+    };
+    code.items.len = try @import("peephole.zig").optimize(scratch, code.items, .strict, relocations);
+    if (check.on) try check.peephole_check.prove(scratch, .{
+        .old = .{ .words = old, .patches = proved.patches },
+        .new = .{ .words = code.items, .patches = try check.relocations(scratch, relocations) },
+        .calls = try check.calls(scratch, proved, old),
+        .returned = check.returned(proved),
+        .cuts = cuts,
     });
     return frame_size;
 }

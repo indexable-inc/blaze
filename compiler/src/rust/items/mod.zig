@@ -13,6 +13,7 @@ const A = std.mem.Allocator;
 const Error = query.Error;
 pub const check = @import("check.zig");
 pub const cache = @import("../types/cache.zig");
+const Memo = @import("../types/solve/root.zig").Cache;
 
 /// The database over real crates; small tests bring a crate of their own.
 pub const CrateDatabase = Database(@import("../names/crate.zig").Crate);
@@ -111,6 +112,16 @@ pub fn Database(comptime Names: type) type {
             /// Kept by `Above.constant` between constants.
             evaluator: ?*anyopaque = null,
             holding: @import("holding.zig").Holding = .{},
+            memo: ?*Memo = null,
+
+            /// Answers about items stay true for every later item of this lane.
+            pub fn memory(q: *Q) std.mem.Allocator.Error!*Memo {
+                if (q.memo) |m| return m;
+                const m = try q.a.create(Memo);
+                m.* = .{};
+                q.memo = m;
+                return m;
+            }
 
             /// The program breaks a rule, or the compiler broke one of its own.
             pub fn fail(q: *Q, d: Def, reason: []const u8) Error {
@@ -166,6 +177,9 @@ pub fn Database(comptime Names: type) type {
             }
             pub fn adt(q: *Q, d: Def) Error!*const query.Adt {
                 return (try cache.ask(q, d, .adt, query.Adt, @import("data.zig").adt));
+            }
+            pub fn unsizedTail(q: *Q, d: Def) Error!bool {
+                return (try cache.ask(q, d, .unsizedTail, bool, @import("tail.zig").unsizedTail)).*;
             }
             pub fn trait(q: *Q, d: Def) Error!*const query.Trait {
                 return (try cache.ask(q, d, .trait, query.Trait, @import("data.zig").trait));

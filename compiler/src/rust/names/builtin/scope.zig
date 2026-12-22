@@ -89,7 +89,7 @@ pub fn localSite(c: *const Crate, ctx: ids.Context) ?Site {
     return .{ .def = def, .name = row.name, .context = c.view(place.buffer).tokens.context(@backingInt(tok)) };
 }
 
-fn macroMark(c: *Crate, p: Place, n: tree.Index) ?Def {
+pub fn macroMark(c: *Crate, p: Place, n: tree.Index) ?Def {
     const t = c.ast(p.buffer);
     const tok = t.token(t.list(t.as(.path, n).segments)[0]);
     return definition(c, c.view(p.buffer).tokens.context(@backingInt(tok)));

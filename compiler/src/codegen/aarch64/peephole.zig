@@ -12,6 +12,9 @@ pub const Patches = struct {
     rodata: []types.RodataPatch = &.{},
     globals: []types.GlobalPatch = &.{},
     externs: []types.ExternPatch = &.{},
+    /// Filled when as long as the words: where each old word went, NONE inside
+    /// a rewrite whose middle has no counterpart. `peephole_check` reads it.
+    cuts: []u32 = &.{},
 };
 fn rd(w: u32) u5 {
     return @truncate(w);
@@ -182,8 +185,9 @@ fn shiftedDiamond(w: []const u32) ?[6]u32 {
 }
 
 pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, patches: Patches) types.CodegenError!usize {
+    for (patches.cuts, 0..) |*to, i| to.* = @intCast(i);
     if (words.len < 2) return words.len;
-    const Entry = packed struct { incoming: u2 = 0, last_use: bool = false };
+    const Entry = packed struct { incoming: u2 = 0, last_use: bool = false, inside: bool = false };
     const entries = try allocator.alloc(Entry, words.len + 1);
     defer allocator.free(entries);
     @memset(entries, .{});
@@ -215,6 +219,7 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
                     out += 1;
                 }
                 @memset(map[i + 6 ..][0..2], out);
+                for (entries[i + 1 ..][0..7]) |*e| e.inside = true;
                 i += 8;
                 continue;
             }
@@ -226,6 +231,7 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
         if (w.len >= 4 and entries[i + 1].incoming == 0 and entries[i + 2].incoming == 0 and entries[i + 3].incoming == 1) {
             if (diamond(w)) |sel| {
                 @memset(map[i..][0..4], out);
+                for (entries[i + 1 ..][0..3]) |*e| e.inside = true;
                 words[out] = sel;
                 out += 1;
                 i += 4;
@@ -274,6 +280,7 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
         i += 1;
     }
     map[words.len] = out;
+    for (patches.cuts, map[0..patches.cuts.len], entries[0..patches.cuts.len]) |*to, pc, e| to.* = if (e.inside) std.math.maxInt(u32) else pc;
     if (out == words.len) return out;
     // A consumed run maps to a single PC. The last input index owns the
     // retained word (including the branch in a CMP+B.cond rewrite).

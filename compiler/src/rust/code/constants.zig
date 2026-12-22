@@ -254,9 +254,19 @@ pub fn literalSlice(c: *lower.Context, k: g.Constant) !@import("wide.zig").Pair 
         const it = c.pool.?.image(value.image);
         return .{ .lo = try part(c, it, 0), .hi = try part(c, it, 8) };
     }
-    if (k.value != .bytes or k.value.bytes.kind != .str or try places.pointee(c.ts, k.ty) != ty.Ty.prim(.str)) return error.GapSliceConstant;
     const id = try target(c.pool, k);
-    return .{ .lo = try address(c.pool.?, c.b, id), .hi = try c.b.constU64(c.pool.?.image(id).bytes.len) };
+    return .{ .lo = try address(c.pool.?, c.b, id), .hi = try c.b.constU64(try literalLength(c.ts, c.records, c.pool.?, k, id)) };
+}
+
+/// A C string counts its final zero: `CStr` is a record around the whole slice.
+fn literalLength(ts: ty.Types, table: ?*const @import("records.zig").Table, pool: *const Pool, k: g.Constant, id: ImageId) !u64 {
+    if (k.value != .bytes) return error.GapSliceConstant;
+    const counted = switch (k.value.bytes.kind) {
+        .str => try places.pointee(ts, k.ty) == ty.Ty.prim(.str),
+        .c_str => try slices.meta(ts, table, k.ty) == .length,
+        .byte_str => false,
+    };
+    return if (counted) pool.image(id).bytes.len else error.GapSliceConstant;
 }
 
 /// The address of a record, tuple or array constant.
@@ -302,7 +312,7 @@ pub const Loaded = struct {
             addr.value_ptr.* = try frame.mem.alloc(frame.a, shape.size, shape.alignment);
             try frame.write(.{ .t = info.t, .address = addr.value_ptr.* }, info.initial);
         }
-        try frame.mem.writePointer(dst.address, 8, addr.value_ptr.*);
+        try frame.mem.writePointer(dst.address, dst.by(8), addr.value_ptr.*);
     }
 
     pub fn load(state: *Loaded, frame: *eval.Frame, id: ImageId) anyerror!memory.Pointer {
@@ -348,10 +358,9 @@ pub const Loaded = struct {
             return frame.mem.copy(dst.address, try state.load(frame, value.image), size, 1, false);
         }
         const id = try target(state.pool, k);
-        try frame.mem.writePointer(dst.address, 8, try state.load(frame, id));
+        try frame.mem.writePointer(dst.address, dst.by(8), try state.load(frame, id));
         if (slices.fat(frame.ts, frame.table, k.ty)) {
-            if (k.value != .bytes or k.value.bytes.kind != .str or try places.pointee(frame.ts, k.ty) != ty.Ty.prim(.str)) return error.GapSliceConstant;
-            try frame.mem.write(try frame.mem.offset(dst.address, 8), 8, 8, state.pool.?.image(id).bytes.len);
+            try frame.mem.write(try frame.mem.offset(dst.address, 8), 8, dst.by(8), try literalLength(frame.ts, frame.table, state.pool.?, k, id));
         }
     }
 };

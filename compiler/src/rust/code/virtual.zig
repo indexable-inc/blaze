@@ -1,4 +1,5 @@
-//! The native module stores signed 32-bit displacements from method slots.
+//! The native module stores the size and alignment of the object, then signed 32-bit
+//! displacements from the slots of its drop glue and methods.
 //! The evaluator keeps vtable provenance separate from integer metadata.
 const std = @import("std");
 const IdMap = @import("../map.zig").Map;
@@ -23,7 +24,12 @@ pub const Method = struct {
     /// to it instead, and the entry moves the value out.
     owned: bool = false,
 };
-pub const Table = struct { offset: u32, entries: []const ty.Ty, key: Key };
+pub const size_at = 0;
+pub const alignment_at = 8;
+const entries_at = 12;
+/// About the object behind the pointer.
+pub const Info = struct { size: u64, alignment: u32 };
+pub const Table = struct { offset: u32, entries: []const ty.Ty, key: Key, info: Info };
 pub const Registry = struct {
     methods: IdMap(ty.Ty, Method) = .empty,
     interfaces: IdMap(ty.Ty, []const ty.Ty) = .empty,
@@ -35,8 +41,8 @@ pub const Registry = struct {
         self.tables.deinit(a);
     }
 
-    pub fn bind(self: *Registry, a: A, ts: ty.Types, module: *ssa.Module, instances: *const calls.Instances, concrete: ty.Ty, interface: ty.Ty, slots: []const ty.Ty, entries: []const ty.Ty) !void {
-        if (ts.tag(interface) != .dynamic or entries.len == 0 or entries.len != slots.len or entries.len > std.math.maxInt(u30)) return error.InvalidVtable;
+    pub fn bind(self: *Registry, a: A, ts: ty.Types, module: *ssa.Module, instances: *const calls.Instances, concrete: ty.Ty, info: Info, interface: ty.Ty, slots: []const ty.Ty, entries: []const ty.Ty) !void {
+        if (ts.tag(interface) != .dynamic or entries.len == 0 or entries.len != slots.len or entries.len > std.math.maxInt(u29)) return error.InvalidVtable;
         const key: Key = .{ .source = concrete, .interface = interface };
         if (self.tables.contains(key)) return error.DuplicateVtable;
         if (self.interfaces.get(interface)) |previous| {
@@ -69,13 +75,19 @@ pub const Registry = struct {
         }
         try self.tables.ensureUnusedCapacity(a, 1);
         try self.interfaces.ensureUnusedCapacity(a, 1);
-        const offset = try module.addVtable(a, ids);
-        module.rodata_alignment = @max(module.rodata_alignment, 4);
+        var header: [entries_at]u8 = undefined;
+        std.mem.writeInt(u64, header[size_at..][0..8], info.size, .little);
+        std.mem.writeInt(u32, header[alignment_at..][0..4], info.alignment, .little);
+        const offset = try module.addVtable(a, &header, ids);
         self.interfaces.putAssumeCapacity(interface, slots);
-        self.tables.putAssumeCapacity(key, .{ .key = key, .offset = offset, .entries = entries });
+        self.tables.putAssumeCapacity(key, .{ .key = key, .offset = offset, .entries = entries, .info = info });
     }
 };
 
+/// The bytes of a whole table in the module.
+pub fn bytes(t: Table) u32 {
+    return @intCast(entries_at + t.entries.len * 4);
+}
 pub fn table(reg: ?*const Registry, source: ty.Ty, interface: ty.Ty) !Table {
     const r = reg orelse return error.GapVtable;
     return r.tables.get(.{ .source = source, .interface = interface }) orelse error.GapVtable;
@@ -89,9 +101,9 @@ pub fn method(reg: ?*const Registry, item: ty.Ty) !?Method {
 }
 
 pub fn target(c: *lower.Context, m: Method, args: []const g.Operand) !ssa.ValueId {
-    if (args.len == 0 or m.index > std.math.maxInt(u30)) return error.InvalidVtableSlot;
+    if (args.len == 0 or m.index > std.math.maxInt(u29)) return error.InvalidVtableSlot;
     const b = c.b;
-    const entry = try b.add((try receiver(c, m, args[0])).hi, try b.constU64(m.index * 4));
+    const entry = try b.add((try receiver(c, m, args[0])).hi, try b.constU64(entries_at + m.index * 4));
     const offset = try b.load32(entry, 0);
     const delta = try (lower.Integer{ .bits = 32, .signed = true }).extend(b, offset);
     return b.add(entry, delta);
@@ -140,15 +152,19 @@ pub const Loaded = struct {
         }
         const src = try frame.pointerOperand(args[0]);
         if (try places.pointee(frame.ts, src.t) != m.interface) return error.InvalidVtableReceiver;
-        const ptr = try frame.mem.readPointer(src.address, 8);
-        const meta = try frame.mem.readPointer(try frame.mem.offset(src.address, 8), 8);
+        const ptr = try frame.mem.readPointer(src.address, src.by(8));
+        const meta = try frame.mem.readPointer(try frame.mem.offset(src.address, 8), src.by(8));
         const found = try self.select(m, ptr, meta);
         try frame.consume(args[0], src);
         return found;
     }
+    pub fn of(self: *const Loaded, meta: mem.Pointer) !Table {
+        if (meta.offset != 0) return error.InvalidVtable;
+        return self.tables.get(meta.id) orelse error.InvalidVtable;
+    }
     fn select(self: *Loaded, m: Method, ptr: mem.Pointer, meta: mem.Pointer) !Entry {
-        const t = self.tables.get(meta.id) orelse return error.InvalidVtable;
-        if (meta.offset != 0 or t.key.interface != m.interface or m.index >= t.entries.len) return error.InvalidVtableSlot;
+        const t = try self.of(meta);
+        if (t.key.interface != m.interface or m.index >= t.entries.len) return error.InvalidVtableSlot;
         return .{ .item = t.entries[m.index], .receiver = .{ .address = ptr, .t = t.key.source } };
     }
 };
@@ -192,7 +208,7 @@ test "rust.code virtual methods select signed relative entries and preserve rece
         try instances.put(a, impls[i], .{ .id = id, .signature = concrete_sig });
         try bodies.put(a, impls[i], f);
     }
-    try registry.bind(a, ts, &module, &instances, word, interface, &methods, &impls);
+    try registry.bind(a, ts, &module, &instances, word, .{ .size = 8, .alignment = 8 }, interface, &methods, &impls);
     var caller = try native.parse(a, "2 u64 u64 u64 u64 u64 u64; 3 copy 1; 4 copy 3; 5 copy 4; goto 1; ret");
     const locals = try a.dupe(g.LocalInfo, caller.locals);
     caller.locals = locals;

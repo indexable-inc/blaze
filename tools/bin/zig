@@ -24,6 +24,7 @@ if [ "$pool" = ladder ]; then
   "$0" build ladder-dev || exit
   exec zig-out/bin/blaze-ladder-dev "$@"
 fi
+"$(dirname "$0")/mains"
 export ZIG_SLOT=1
 wait=0
 while :; do

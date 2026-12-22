@@ -488,7 +488,7 @@ pub fn lineStarts(a: A, source: Str) ![]const u32 {
 
 pub fn location(c: *Crate, buf: ids.Buffer, at: u32, name: Str) !Str {
     const p = try position(c, buf, at);
-    if (std.mem.eql(u8, name, "file")) return p.file;
+    if (std.mem.eql(u8, name, "file")) return if (c.options.printed) |printed| printed.file(c.a, p.file) else p.file;
     const lines = try c.builtins.lines.getOrPut(c.a, p.buffer);
     if (!lines.found_existing) {
         errdefer _ = c.builtins.lines.remove(p.buffer);

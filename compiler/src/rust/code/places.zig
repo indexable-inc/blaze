@@ -12,19 +12,20 @@ const arrays = @import("arrays.zig");
 const lower = @import("lower.zig");
 const floats = @import("floats.zig");
 const values = @import("values.zig");
+const measure = @import("measure.zig");
 const C = lower.Context;
 const V = ssa.ValueId;
 const B = ssa.SsaBuilder;
 
 pub fn pointer(ts: ty.Types, t: ty.Ty) bool {
-    return switch (ts.tag(t)) {
+    return switch (ts.tag(ts.bare(t))) {
         .ref, .ptr, .fn_ptr => true,
         else => false,
     };
 }
 
 pub fn pointee(ts: ty.Types, t: ty.Ty) !ty.Ty {
-    return switch (ts.get(t)) {
+    return switch (ts.get(ts.bare(t))) {
         inline .ref, .ptr => |p| p.ty,
         else => error.InvalidDeref,
     };
@@ -127,10 +128,14 @@ pub const Slot = struct {
                 const in_memory = s.projected();
                 s.fold(p.path.start + @as(u32, @intCast(i)));
                 if (in_memory or try values.inMemory(c.ts, c.records, s.t)) {
-                    const off = try fieldOffset(c, s.t, s.variant, field);
+                    const start = try fieldOffset(c, s.t, s.variant, field);
                     // The path a later deref replays includes the downcast that names the variant.
                     if (s.indirect == null) s.indirect = .{ .root = s.t, .path = .{ .start = p.path.start + @as(u32, @intCast(i)) - @intFromBool(s.variant != null), .len = 0 }, .before = s.derefs };
-                    s.offset = std.math.add(u32, s.offset orelse 0, off) catch return error.FieldOffsetOverflow;
+                    if (start.dynamic) {
+                        const chain = &s.indirect.?;
+                        chain.path.len = p.path.start + @as(u32, @intCast(i)) + 1 - chain.path.start;
+                        s.offset = null;
+                    } else s.offset = std.math.add(u32, s.offset orelse 0, start.at) catch return error.FieldOffsetOverflow;
                     s.t = field.ty;
                     s.variant = null;
                     continue;
@@ -239,9 +244,11 @@ pub const Slot = struct {
         var len: Length = .{ .word = s.id + 1 };
         for (try lower.range(g.Projection, c.body.projections, path)) |proj| switch (proj) {
             .field => |field| {
-                const off = try fieldOffset(c, t, variant, field);
+                const start = try fieldOffset(c, t, variant, field);
                 variant = null;
-                if (off != 0) ptr = try c.b.add(ptr, try c.b.constU64(off));
+                if (start.dynamic) {
+                    ptr = try c.b.add(ptr, try measure.nativeTail(c, try records_api.lookup(c.records, t), start.at, try len.length(c)));
+                } else if (start.at != 0) ptr = try c.b.add(ptr, try c.b.constU64(start.at));
                 t = field.ty;
             },
             .deref => {
@@ -302,15 +309,11 @@ pub const Slot = struct {
     }
 };
 
-fn fieldOffset(c: *C, t: ty.Ty, variant: ?u32, field: @FieldType(g.Projection, "field")) !u32 {
+fn fieldOffset(c: *C, t: ty.Ty, variant: ?u32, field: @FieldType(g.Projection, "field")) !struct { at: u32, dynamic: bool } {
     if (!records_api.nominal(c.ts, t) and c.ts.tag(t) != .tuple) return error.GapProjection;
     const record = try records_api.lookup(c.records, t);
-    const off = if (record.enumeration) |e| blk: {
-        break :blk try e.fieldOffset(variant, field);
-    } else blk: {
-        break :blk try record.offset(field);
-    };
-    return std.math.cast(u32, off) orelse error.FieldOffsetOverflow;
+    const start: records_api.Record.Start = if (record.enumeration) |e| .{ .at = try e.fieldOffset(variant, field), .dynamic = false } else try record.offset(field);
+    return .{ .at = std.math.cast(u32, start.at) orelse return error.FieldOffsetOverflow, .dynamic = start.dynamic };
 }
 
 fn ensureHomes(c: *C, a: std.mem.Allocator) ![]Home {
@@ -380,7 +383,7 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
         var info: [2]layout.Layout = undefined;
         for (fields, 0..) |field, i| {
             const size = try width(c.ts, field.term(), c.records);
-            info[i] = if (c.ts.tag(field.term()) == .prim) layout.primitive(c.ts.get(field.term()).prim) else .{ .size = size, .alignment = size, .class = .scalar };
+            info[i] = if (c.ts.tag(c.ts.bare(field.term())) == .prim) layout.primitive(c.ts.get(c.ts.bare(field.term())).prim) else .{ .size = size, .alignment = size, .class = .scalar };
         }
         var buf: [256]u8 align(16) = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&buf);

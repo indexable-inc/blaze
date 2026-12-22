@@ -1,0 +1,139 @@
+//! The type that the arms of a `match`, the branches of an `if` or the elements of an array share when nothing expects one.
+//! Order matters: the next value converts to the type so far, else everything so far converts to the next value's type.
+const std = @import("std");
+const ty = @import("../../types/ty.zig");
+const eq = @import("../../types/relate.zig").eq;
+const solver = @import("../../types/solve/root.zig");
+const calls = @import("calls.zig");
+const ops = @import("ops.zig");
+const operator = @import("operator.zig");
+const T = ty.Term;
+const E = @import("../hir.zig").Expr;
+
+pub const Join = struct {
+    ty: T = .never,
+    /// Some value so far is converted by more than a reborrow. Such a value cannot
+    /// convert again: rustc has no program for `&A, &B, &C` where each derefs to the next.
+    converted: bool = false,
+
+    pub fn add(j: *Join, c: anytype, e: E, value: T) !void {
+        if (value == j.ty or value == T.never) return;
+        if (j.ty == T.never) {
+            j.ty = value;
+            return;
+        }
+        const have = try ops.outer(c, j.ty);
+        const next = try ops.outer(c, value);
+        if (try functions(c, have, next)) |both| {
+            j.converted = j.converted or both != have;
+            j.ty = both;
+            return;
+        }
+        if (try fits(c, next, have)) |step| {
+            j.converted = j.converted or step == .converts;
+            return;
+        }
+        if (!j.converted) if (try fits(c, have, next)) |step| {
+            j.converted = step == .converts;
+            j.ty = next;
+            return;
+        };
+        return c.fault(e, .mismatched_types, next, have);
+    }
+};
+
+const Step = enum { reborrows, converts };
+
+/// How a value of `from` becomes one of `to`. `ops.coerce` records the steps once the shared type is known.
+fn fits(c: anytype, from: T, to: T) !?Step {
+    if (try eq(&c.table, from, to)) return .reborrows;
+    const x = c.ts.get(from);
+    const y = c.ts.get(to);
+    switch (x) {
+        .ref => |r| switch (y) {
+            .ref => |s| {
+                if (s.mutability == .mut and r.mutability != .mut) return null;
+                if (try eq(&c.table, r.ty, s.ty)) return .reborrows;
+                return if (try unsizes(c, r.ty, s.ty) or try operator.reaches(c, from, to)) .converts else null;
+            },
+            .ptr => |s| {
+                if (s.mutability == .mut and r.mutability != .mut) return null;
+                return if (try eq(&c.table, r.ty, s.ty) or try unsizes(c, r.ty, s.ty)) .converts else null;
+            },
+            else => return null,
+        },
+        .ptr => |r| {
+            if (y != .ptr or y.ptr.mutability == .mut and r.mutability != .mut) return null;
+            return if (try eq(&c.table, r.ty, y.ptr.ty) or try unsizes(c, r.ty, y.ptr.ty)) .converts else null;
+        },
+        .fn_def, .fn_ptr, .closure => {
+            if (y != .fn_ptr) return null;
+            const actual = try pointer(c, from) orelse return null;
+            if (try eq(&c.table, actual, to)) return .converts;
+            return if (try eq(&c.table, try relaxed(c, actual), to)) .converts else null;
+        },
+        .adt => |r| {
+            if (y != .adt or r.def != y.adt.def) return null;
+            return if (try proves(c, .coerce_unsized, from, to)) .converts else null;
+        },
+        else => return null,
+    }
+}
+
+fn unsizes(c: anytype, source: T, target: T) !bool {
+    const from = c.table.shallow(source);
+    const to = c.table.shallow(target);
+    const x = c.ts.get(from);
+    const y = c.ts.get(to);
+    if (x == .infer or y == .infer) return false;
+    if (x == .array and y == .slice) return eq(&c.table, x.array.elem, y.slice.elem);
+    // A sized value commits to the trait object; the bound it owes is checked later.
+    if (y == .dynamic and x != .dynamic and x != .param) return x != .slice and from != T.prim(.str);
+    if (y == .dynamic or x == .param or (x == .adt and y == .adt and x.adt.def == y.adt.def)) return proves(c, .unsize, from, to);
+    return false;
+}
+
+fn proves(c: anytype, comptime item: @import("../../types/query.zig").LangItem, from: T, to: T) !bool {
+    const tr = c.q.lang(item) orelse return false;
+    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
+    const snap = c.table.snapshot();
+    // `ops.coerce` states this goal again where the value is written.
+    defer c.table.rollback(snap);
+    return (try s.prove(try s.traitGoal(tr, try c.ts.list(&.{ .of(.ty, from), .of(.ty, to) })))).status == .yes;
+}
+
+/// Two different functions share a pointer type at once, an unsafe one if either is unsafe.
+fn functions(c: anytype, a: T, b: T) !?T {
+    for ([_]T{ a, b }) |v| switch (c.ts.tag(v)) {
+        .fn_def, .closure => {},
+        else => return null,
+    };
+    if (try eq(&c.table, a, b)) return a;
+    const first = try pointer(c, a) orelse return null;
+    const second = try pointer(c, b) orelse return null;
+    if (try eq(&c.table, first, second)) return first;
+    const wide = try relaxed(c, first);
+    return if (try eq(&c.table, wide, try relaxed(c, second))) wide else null;
+}
+
+/// The pointer to a function or to a closure that captures nothing.
+fn pointer(c: anytype, v: T) !?T {
+    switch (c.ts.get(v)) {
+        .fn_ptr => return v,
+        .fn_def => |f| return try calls.pointer(c, f.def, f.args),
+        .closure => |f| {
+            const s = try c.lambda.get(f.def);
+            if (s.captures.len != 0 or c.lambda.mentioned.contains(f.def)) return null;
+            return try c.ts.make(.{ .fn_ptr = .{ .regions = s.signature.regions, .sig = s.signature.sig } });
+        },
+        else => return null,
+    }
+}
+
+fn relaxed(c: anytype, v: T) !T {
+    var f = c.ts.get(v).fn_ptr;
+    var sig = c.ts.get(f.sig).sig;
+    sig.flags.is_unsafe = true;
+    f.sig = try c.ts.make(.{ .sig = sig });
+    return c.ts.make(.{ .fn_ptr = f });
+}

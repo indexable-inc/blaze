@@ -142,7 +142,8 @@ pub const Int = struct {
     bytes: u8,
     signed: bool,
 
-    pub fn of(ts: ty.Types, t: ty.Ty) !Int {
+    pub fn of(ts: ty.Types, whole: ty.Ty) !Int {
+        const t = ts.bare(whole);
         if (ts.tag(t) != .prim) return error.GapNonInteger;
         const p = ts.get(t).prim;
         const signed = switch (p) {

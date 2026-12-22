@@ -153,7 +153,7 @@ test "MAP_JIT slot-relative signed vtable dispatch swaps indirect arguments" {
         _ = try mod.addFunction(allocator, try b.finish());
     }
     _ = try mod.addRodata(allocator, "x");
-    const offset = try mod.addVtable(allocator, &.{ 0, 1 });
+    const offset = try mod.addVtable(allocator, &.{}, &.{ 0, 1 });
     try testing.expectEqual(@as(u32, 4), offset);
     try testing.expectEqualSlices(u8, &@as([8]u8, @splat(0)), mod.rodata.items[offset..][0..8]);
 
