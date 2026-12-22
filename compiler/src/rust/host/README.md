@@ -29,7 +29,7 @@ Only use these workers with compiler fixtures pending platform validation.
 Windows requires a private copy and does not accept extra read roots.
 Mac monitors resident memory by sampling. It has no hard address-space cap.
 
-Call `Session.Plan.prepareHost` before the first target unit with images
+Call `Plan.prepareHost` before the first target unit with images
 indexed by unit. It visits only scripts required by the plan, including
 metadata sources and build dependencies. Give each script its own immutable
 dependency grants in `Image.reads`. Macro calls use `Runner.reads`. Keep cache storage and the outputs alive together. A cold
@@ -76,7 +76,7 @@ run on the item as it stood there (`names/replaced.zig`). `Span::def_site()` is 
 
 ## Programs that a script starts
 
-`tool_broker.zig`. A script finds only our shims by name (`rustc`, `cc`, `c++`, `clang`, `gcc`, `ar`,
+`tool_broker.zig`. A script finds only our shims by name (`rustc`, `pkg-config`, `cc`, `c++`, `clang`, `gcc`, `ar`,
 `ranlib`), and can start nothing of the machine's own. A shim writes its command line to the script's
 private directory and waits, and the script's clock stands still meanwhile.
 
@@ -96,6 +96,17 @@ The digest of Zig and its library is part of the tool set and of each script's i
 Trap: clang stats the files behind its stdout and stderr, so give a guest pipes. A file outside its
 grants fails every compile without a message.
 
+`pkg-config` (`libraries.zig`) knows the libraries of the tool set, none so far, and never the machine's.
+A script that fails after it heard that one is missing is refused with `MissingSystemLibrary` and its name.
+If the script reads `DOCS_RS`, it first gets a second run with that variable, and `Cache.output` keeps what
+it says as an output for checking only: `Output.without` names the libraries, also in every script above.
+- it is never the script's own output. That has another key, and it comes first when the library is there.
+- a cfg or variable that only the script can decide leaves no output: nobody knows the answer.
+- `names.without` collects the names over the whole graph. `check` prints them once and exits with 2, `build`
+  and `run` refuse, the score counts such crates in a column of their own. What the second run did not make
+  (`include!`, `env!`) is the fault `missing_library`.
+- it cannot tell whether an installed library is new enough for the features that the crate asks for.
+
 ## Corpus outputs
 
 `zig build host-scripts && zig-out/bin/blaze-ladder --scripts ~/.blaze/corpus` compiles and runs
@@ -111,10 +122,13 @@ Host units see `panic="unwind"` whatever the target has, so a target's cfg rerun
 compiling them.
 The compiler never loads a macro crate. Each becomes a program (`macros.zig`, `macro_program.rs`) that
 runs confined and opens one library, our bridge server (`src/macro_host_main.zig`, step `host-macros`).
+A macro reads the manifest first and, if that fails, the package that calls it and its build output, nothing else.
+`macro_parents.c` then answers `realpath` as `parents.c` does for scripts, and a panic names the path that was refused.
 `--macros-native` compares its answers with those of the programs that the older compiler left. Those
 are used only where ours does not compile.
 
 A probe answer that is wrong selects the wrong flag without a message. After a change to `probe.zig`,
 `names/gates.zig` or `names/stability.zig`, run `zig build ladder-score && python3 -I
 src/rust/host/probes.py`: it gives each source of `probes.rs` to the probe and to rustc. `gap` is a
-refusal by name. `WRONG` is a defect.
+refusal by name. `WRONG` is a defect. After a `--scripts` run, `probes_stored.py` asks rustc everything
+that the scripts asked and compares it with the stored answers.

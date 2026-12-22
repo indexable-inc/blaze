@@ -41,7 +41,7 @@ fn relate(table: *Table, left: Term, right: Term, depth: u32) Error!bool {
     const x = ts.get(a);
     const y = ts.get(b);
     // One pointer type is a subtype of another by its binder. A body leaves that to flow.
-    if (tag == .fn_ptr and table.erased and x.fn_ptr.regions != 0 and x.fn_ptr.regions == y.fn_ptr.regions)
+    if (tag == .fn_ptr and table.erased and x.fn_ptr.regions != 0 and y.fn_ptr.regions != 0)
         return relate(table, try fold.erase(ts, x.fn_ptr.sig), try fold.erase(ts, y.fn_ptr.sig), depth + 1);
     // Reflection keeps the equality traversal exhaustive when terms gain fields.
     switch (x) {

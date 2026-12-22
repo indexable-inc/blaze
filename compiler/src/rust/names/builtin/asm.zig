@@ -4,6 +4,7 @@ const IdMap = @import("../../map.zig").Map;
 const tt = @import("../tt.zig");
 const ids = @import("../../ids.zig");
 const syntax = @import("../../syntax/parse.zig");
+const cfg = @import("../cfg.zig");
 const lexer = @import("../../syntax/lexer.zig");
 const Tag = @import("../../syntax/tokens.zig").Tag;
 const A = std.mem.Allocator;
@@ -56,7 +57,7 @@ pub const Input = struct {
     }
 };
 
-const Context = struct { c: *@import("../crate.zig").Crate, owner: ids.Def };
+const Context = struct { c: *@import("../crate.zig").Crate, owner: ids.Def, place: @import("../defs.zig").Place };
 const Parser = struct {
     context: ?Context,
     a: A,
@@ -90,6 +91,26 @@ const Parser = struct {
         return p.i < p.end and std.mem.eql(u8, p.v.word(p.i), s);
     }
 
+    /// Whether the argument at `i` stays. Passes its `cfg` attributes, and the whole argument when one is false.
+    fn active(p: *Parser) !bool {
+        var stays = true;
+        while (p.tag() == .pound) {
+            const open = p.i + 1;
+            if (open + 1 >= p.end or p.v.tokens.tags[open] != .l_bracket) return error.InvalidAsmAttribute;
+            const close = p.v.mate(open);
+            p.i = open + 1;
+            if (!p.word("cfg")) return error.UnsupportedAsmAttribute;
+            const ctx = p.context orelse return error.UnsupportedAsmAttribute;
+            var needs: cfg.Needs = .{};
+            stays = (try cfg.expand(p.a, p.v, p.i, close, ctx.c.options.cfg, &needs)) != null and stays;
+            try ctx.c.gate(ctx.place, &needs);
+            p.i = close + 1;
+        }
+        if (stays) return true;
+        while (p.i < p.end and p.tag() != .comma) p.i = @max(p.i, p.v.mate(p.i)) + 1;
+        return false;
+    }
+
     fn string(p: *Parser) ![]const u8 {
         const t = p.tag();
         if (t != .str_lit and t != .raw_str_lit) return error.ExpectedAsmString;
@@ -103,7 +124,7 @@ const Parser = struct {
         const input = @import("input.zig");
         const stop = try input.delimiter(p.v, p.i, p.end);
         defer p.i = stop;
-        return input.message(ctx.c, ctx.owner, p.v, p.i, stop);
+        return input.message(ctx.c, ctx.owner, ctx.place, p.v, p.i, stop);
     }
 
     fn expression(p: *Parser, mode: Mode) !Range {
@@ -275,12 +296,16 @@ pub fn parseIn(ctx: ?Context, a: A, v: tt.View, start: u32, end: u32, kind: Kind
     if (start >= end or end >= v.tokens.tags.len) return error.ExpectedAsmString;
     var p: Parser = .{ .context = ctx, .a = a, .v = v, .i = start, .end = end, .kind = kind };
     var src: std.ArrayList(u8) = .empty;
-    try src.appendSlice(a, try p.templatePart());
+    var started = false;
     var grouped = false;
     while (p.i < end) {
-        if (!p.eat(.comma)) return error.ExpectedAsmComma;
+        if (p.i != start and !p.eat(.comma)) return error.ExpectedAsmComma;
         if (p.i == end) break;
-        if (p.word("options") or p.word("clobber_abi")) {
+        if (!try p.active()) continue;
+        if (!started) {
+            started = true;
+            try src.appendSlice(a, try p.templatePart());
+        } else if (p.word("options") or p.word("clobber_abi")) {
             grouped = true;
             try p.group(p.word("clobber_abi"));
         } else if (grouped) {
@@ -290,6 +315,7 @@ pub fn parseIn(ctx: ?Context, a: A, v: tt.View, start: u32, end: u32, kind: Kind
             try src.appendSlice(a, try p.templatePart());
         } else try p.operand();
     }
+    if (!started) return error.ExpectedAsmString;
     try p.validate();
     return .{
         .kind = kind,

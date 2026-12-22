@@ -1,0 +1,147 @@
+//! Digests of files as an earlier run of the same command read them. One small file per use, with the rows that its
+//! last run needed, so nothing has to clean it. Losing it costs one run that reads all files again.
+const std = @import("std");
+const cache = @import("cache.zig");
+const publication = @import("../../store/publication.zig");
+const Io = std.Io;
+const S = []const u8;
+const A = std.mem.Allocator;
+const Digest = [32]u8;
+
+/// A file cannot change and keep its `ctime`.
+pub const Identity = extern struct {
+    size: u64,
+    inode: u64,
+    mtime: [2]u64,
+    ctime: [2]u64,
+
+    pub fn of(stat: Io.File.Stat) Identity {
+        return .{ .size = stat.size, .inode = @intCast(stat.inode), .mtime = @bitCast(@as(i128, stat.mtime.nanoseconds)), .ctime = @bitCast(@as(i128, stat.ctime.nanoseconds)) };
+    }
+};
+const Row = extern struct { is: Identity, digest: Digest };
+/// Some systems count the time of a file in steps of some milliseconds: a second write in one step looks like none.
+const step = 100 * std.time.ns_per_ms;
+
+pub const Known = struct {
+    a: A,
+    io: Io,
+    path: S,
+    step: i96 = step,
+    lock: Io.Mutex = .init,
+    old: std.AutoHashMapUnmanaged(Identity, Digest) = .empty,
+    used: std.AutoArrayHashMapUnmanaged(Identity, Digest) = .empty,
+    read: usize = 0,
+
+    /// `a` has to outlive this, and every thread that asks can use it.
+    pub fn open(a: A, io: Io, path: S) !Known {
+        var out: Known = .{ .a = a, .io = io, .path = path };
+        const bytes = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(256 << 20)) catch |err| return if (err == error.FileNotFound) out else err;
+        // Half written or damaged: as if there were none.
+        if (bytes.len < 32 or (bytes.len - 32) % @sizeOf(Row) != 0 or !std.mem.eql(u8, bytes[0..32], &sum(bytes[32..]))) return out;
+        const rows = (bytes.len - 32) / @sizeOf(Row);
+        try out.old.ensureTotalCapacity(a, std.math.cast(u32, rows) orelse return out);
+        for (0..rows) |i| {
+            const row = std.mem.bytesToValue(Row, bytes[32 + i * @sizeOf(Row) ..][0..@sizeOf(Row)]);
+            out.old.putAssumeCapacity(row.is, row.digest);
+        }
+        return out;
+    }
+
+    /// The digest of a file, or of what it held when an earlier run read it, if it is still that file.
+    pub fn file(known: ?*Known, io: Io, dir: Io.Dir, path: S) !Digest {
+        const k = known orelse return cache.fileHash(io, dir, path);
+        const stat = try dir.statFile(io, path, .{ .follow_symlinks = false });
+        if (stat.kind != .file) return cache.fileHash(io, dir, path);
+        const is: Identity = .of(stat);
+        {
+            try k.lock.lock(io);
+            defer k.lock.unlock(io);
+            if (k.old.get(is) orelse k.used.get(is)) |digest| {
+                try k.used.put(k.a, is, digest);
+                return digest;
+            }
+        }
+        const start = Io.Clock.real.now(io).nanoseconds;
+        const digest = try cache.fileHash(io, dir, path);
+        const after: Identity = .of(try dir.statFile(io, path, .{ .follow_symlinks = false }));
+        try k.lock.lock(io);
+        defer k.lock.unlock(io);
+        k.read += 1;
+        if (std.meta.eql(is, after) and start - stat.ctime.nanoseconds >= k.step) try k.used.put(k.a, is, digest);
+        return digest;
+    }
+
+    /// Leaves the next run what this one needed.
+    pub fn keep(k: *Known) !void {
+        if (k.read == 0) return;
+        const rows = try k.a.alloc(Row, k.used.count());
+        defer k.a.free(rows);
+        for (rows, k.used.keys(), k.used.values()) |*row, is, digest| row.* = .{ .is = is, .digest = digest };
+        const bytes = std.mem.sliceAsBytes(rows);
+        try publication.write(k.io, Io.Dir.cwd(), k.path, &.{ &sum(bytes), bytes }, .{ .kind = .private, .make_path = true });
+    }
+
+    fn sum(bytes: S) Digest {
+        var out: Digest = undefined;
+        std.crypto.hash.Blake3.hash(bytes, &out, .{});
+        return out;
+    }
+};
+
+test "rust.host a file is read once until it changes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const store = try std.fs.path.join(a, &.{ root, "store", "known" });
+    const tree = try std.fs.path.join(a, &.{ root, "app" });
+    try tmp.dir.createDirPath(t.io, "app/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/a", .data = "one" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/b", .data = "two" });
+    const Edit = union(enum) { none, write: S, replace: S, damage, delete };
+    // How many files each run reads.
+    for ([_]struct { Edit, usize }{
+        .{ .none, 2 },
+        .{ .none, 0 },
+        // As long as before, in place and as another file.
+        .{ .{ .write = "six" }, 1 },
+        .{ .none, 0 },
+        .{ .{ .replace = "ten" }, 1 },
+        .{ .delete, 0 },
+        // The run before did not need it.
+        .{ .{ .write = "two" }, 1 },
+        .{ .damage, 2 },
+        .{ .none, 0 },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        switch (case[0]) {
+            .none => {},
+            .write => |text| try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/b", .data = text }),
+            .replace => |text| {
+                try tmp.dir.writeFile(t.io, .{ .sub_path = "new", .data = text });
+                try tmp.dir.rename("new", tmp.dir, "app/src/b", t.io);
+            },
+            .delete => try tmp.dir.deleteFile(t.io, "app/src/b"),
+            .damage => {
+                const text = try tmp.dir.readFileAlloc(t.io, "store/known", a, .unlimited);
+                text[40] ^= 1;
+                try tmp.dir.writeFile(t.io, .{ .sub_path = "store/known", .data = text });
+            },
+        }
+        var known: Known = try .open(a, t.io, store);
+        known.step = 0;
+        try t.expectEqual(try cache.snapshot(a, t.io, tree, .package, null), try cache.snapshot(a, t.io, tree, .package, &known));
+        try t.expectEqual(case[1], known.read);
+        try known.keep();
+    }
+    // It can be written again before the clock moves on.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/a", .data = "new" });
+    var known: Known = try .open(a, t.io, store);
+    known.step = std.time.ns_per_hour;
+    for (0..2) |_| _ = try Known.file(&known, t.io, tmp.dir, "app/a");
+    try t.expectEqual(2, known.read);
+}

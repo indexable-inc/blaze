@@ -1,0 +1,230 @@
+//! Which sources decide what a store entry holds. Each entry is named after a digest of these files and not of the
+//! program, so an edit elsewhere keeps it, and two programs with the same sources share it.
+//! Usage: sources SRC OUT.zig      writes the digests, which the compiler imports as "sources"
+//!        sources SRC --list NAME  the files behind one digest
+//! The files are all that the entry's writer can name: its imports, theirs, and so on. A digest is over tokens, so
+//! comments, layout and tests do not count. What a file outside hands in at run time is an input of the entry's key.
+const std = @import("std");
+const S = []const u8;
+const Blake3 = std.crypto.hash.Blake3;
+
+const Entry = struct {
+    name: S,
+    /// Where the writing starts.
+    writer: S,
+    /// Folders that an import may not make part of it, or the entry changes with every edit there.
+    apart: []const S,
+};
+const entries = [_]Entry{
+    .{ .name = "names", .writer = "project/library_names.zig", .apart = &.{ "rust/types/", "rust/items/", "rust/body/", "rust/flow/", "rust/code/", "rust/mono/", "rust/layout/", "codegen/", "ir/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
+    .{ .name = "library", .writer = "project/library.zig", .apart = &.{ "codegen/aarch64/module.zig", "codegen/aarch64/function.zig", "codegen/x86_64.zig", "codegen/executable.zig", "codegen/jit.zig", "ir/opt/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
+    .{ .name = "verdicts", .writer = "project/verdicts.zig", .apart = &.{ "codegen/aarch64/module.zig", "codegen/aarch64/function.zig", "codegen/x86_64.zig", "codegen/executable.zig", "codegen/jit.zig", "ir/opt/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
+    .{ .name = "arm64", .writer = "rust/mono/native.zig", .apart = &.{ "rust/mono/mod.zig", "rust/types/", "rust/items/", "project/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
+};
+
+const File = struct { digest: [32]u8, imports: []const S, errors: []const S };
+
+const Tree = struct {
+    a: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    files: std.StringHashMapUnmanaged(File) = .empty,
+
+    fn file(t: *Tree, path: S) !File {
+        const slot = try t.files.getOrPut(t.a, path);
+        if (!slot.found_existing) {
+            const text = t.dir.readFileAllocOptions(t.io, path, t.a, .limited(64 << 20), .of(u8), 0) catch |err| {
+                std.debug.print("sources: src/{s}: {t}\n", .{ path, err });
+                return err;
+            };
+            slot.value_ptr.* = if (std.mem.endsWith(u8, path, ".zig")) read(t.a, path, text) catch |err| {
+                std.debug.print("sources: src/{s}: {t}: @src, @cImport or an import without a literal name\n", .{ path, err });
+                return err;
+            } else .{ .digest = hash(text), .imports = &.{}, .errors = &.{} };
+        }
+        return slot.value_ptr.*;
+    }
+
+    /// Every file from `writer` on, by path, each with the one that first led to it.
+    fn reach(t: *Tree, writer: S) !std.array_hash_map.String(S) {
+        var found: std.array_hash_map.String(S) = .empty;
+        try found.put(t.a, writer, "");
+        var i: usize = 0;
+        while (i < found.count()) : (i += 1) {
+            const from = found.keys()[i];
+            for ((try t.file(from)).imports) |to| {
+                const slot = try found.getOrPut(t.a, to);
+                if (!slot.found_existing) slot.value_ptr.* = from;
+            }
+        }
+        return found;
+    }
+};
+
+fn less(_: void, x: S, y: S) bool {
+    return std.mem.lessThan(u8, x, y);
+}
+
+fn hash(text: S) [32]u8 {
+    var out: [32]u8 = undefined;
+    Blake3.hash(text, &out, .{});
+    return out;
+}
+
+/// The digest of the tokens outside of tests, and the files that they name.
+fn read(a: std.mem.Allocator, path: S, text: [:0]const u8) !File {
+    var imports: std.ArrayList(S) = .empty;
+    var errors: std.ArrayList(S) = .empty;
+    // How far `error.Name` or `error{ Names }` has been read.
+    var raised: enum { none, word, dot, set } = .none;
+    var h = Blake3.init(.{});
+    var tokens = std.zig.Tokenizer.init(text);
+    var depth: u32 = 0;
+    // Set between the word `test` and the brace that ends its body.
+    var skipped = false;
+    var takes_path = false;
+    while (true) {
+        const token = tokens.next();
+        const word = text[token.loc.start..token.loc.end];
+        switch (token.tag) {
+            .eof => break,
+            .doc_comment, .container_doc_comment => continue,
+            // In a container a test is a declaration, and nowhere else is the word one.
+            .keyword_test => if (!skipped) {
+                skipped = true;
+                depth = 0;
+                continue;
+            },
+            else => {},
+        }
+        if (skipped) {
+            if (token.tag == .l_brace) depth += 1;
+            if (token.tag == .r_brace) {
+                depth -= 1;
+                if (depth == 0) skipped = false;
+            }
+            continue;
+        }
+        h.update(word);
+        h.update("\n");
+        if (token.tag == .identifier and (raised == .dot or raised == .set)) try errors.append(a, word);
+        raised = switch (token.tag) {
+            .keyword_error => .word,
+            .period => if (raised == .word) .dot else .none,
+            .l_brace => if (raised == .word) .set else .none,
+            .r_brace => .none,
+            else => if (raised == .set) .set else .none,
+        };
+        if (token.tag == .builtin) {
+            takes_path = std.mem.eql(u8, word, "@import") or std.mem.eql(u8, word, "@embedFile");
+            if (std.mem.eql(u8, word, "@src") or std.mem.eql(u8, word, "@cImport")) return error.HiddenInput;
+        } else if (takes_path and token.tag != .l_paren) {
+            takes_path = false;
+            if (token.tag != .string_literal) return error.HiddenInput;
+            const name = try std.zig.string_literal.parseAlloc(a, word);
+            // A module without a file is Zig's own, whose version and target the key has beside this digest.
+            if (std.mem.findScalar(u8, name, '.') == null) continue;
+            const full = try std.fs.path.resolvePosix(a, &.{ "/", std.fs.path.dirnamePosix(path) orelse "", name });
+            try imports.append(a, full[1..]);
+        }
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return .{ .digest = out, .imports = imports.items, .errors = errors.items };
+}
+
+/// Of all files that `writer` reaches. Null when one of them is in `apart`, after saying how it got there.
+fn digest(t: *Tree, e: Entry) !?[32]u8 {
+    const found = try t.reach(e.writer);
+    var bad = false;
+    for (found.keys()) |path| for (e.apart) |x| if (std.mem.startsWith(u8, path, x)) {
+        std.debug.print("sources: \"{s}\" would change with src/{s}, because its writer reaches it: src/{s}", .{ e.name, path, path });
+        var at = path;
+        while (true) {
+            at = found.get(at).?;
+            if (at.len == 0) break;
+            std.debug.print(" < {s}", .{at});
+        }
+        std.debug.print("\n", .{});
+        bad = true;
+    };
+    if (bad) return null;
+    const paths = try t.a.dupe(S, found.keys());
+    std.mem.sortUnstable(S, paths, {}, less);
+    var h = Blake3.init(.{});
+    for (paths) |path| {
+        h.update(path);
+        h.update("\n");
+        h.update(&(try t.file(path)).digest);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const a = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(a);
+    if (args.len < 3) return error.Usage;
+    var tree: Tree = .{ .a = a, .io = init.io, .dir = try std.Io.Dir.cwd().openDir(init.io, args[1], .{}) };
+    defer tree.dir.close(init.io);
+    if (std.mem.eql(u8, args[2], "--list")) {
+        for (entries) |e| if (args.len > 3 and std.mem.eql(u8, e.name, args[3])) {
+            const found = try tree.reach(e.writer);
+            for (found.keys(), found.values()) |path, from| std.debug.print("{s} < {s}\n", .{ path, from });
+            return 0;
+        };
+        return error.UnknownEntry;
+    }
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(a, "//! Written by sources.zig.\n");
+    var bad = false;
+    for (entries) |e| {
+        const d = try digest(&tree, e) orelse {
+            bad = true;
+            continue;
+        };
+        try text.print(a, "/// Every error that these files name. Each program numbers its errors in its own way.\npub const {s}_errors = error{{", .{e.name});
+        const found = try tree.reach(e.writer);
+        var names: std.array_hash_map.String(void) = .empty;
+        for (found.keys()) |path| for ((try tree.file(path)).errors) |name| try names.put(a, name, {});
+        std.mem.sortUnstable(S, names.keys(), {}, less);
+        for (names.keys()) |name| try text.print(a, " {s},", .{name});
+        try text.appendSlice(a, " };\n");
+        try text.print(a, "pub const {s}: [32]u8 = .{any};\n", .{ e.name, d });
+    }
+    if (bad) return 1;
+    var out = try std.Io.Dir.cwd().createFileAtomic(init.io, args[2], .{ .replace = true });
+    defer out.deinit(init.io);
+    try out.file.writeStreamingAll(init.io, text.items);
+    // Two builds of one checkout can run at a time.
+    try out.replace(init.io);
+    return 0;
+}
+
+test "sources: comments, layout and tests are not part of a digest; everything else and every import is" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plain = try read(a, "x/a.zig", "const b = @import(\"../y/b.zig\");\nfn f() u8 { return 1; }\n");
+    const same = [_][:0]const u8{
+        "//! What it is.\nconst b = @import(\"../y/b.zig\");\n/// Doc.\nfn f() u8 {\n    return 1; // one\n}\n",
+        "const b = @import(\"../y/b.zig\");\ntest \"n\" { if (true) { _ = @import(\"c.zig\"); } }\nfn f() u8 { return 1; }\ntest f {}\ntest { _ = b; }\n",
+    };
+    for (same) |text| {
+        const got = try read(a, "x/a.zig", text);
+        try t.expectEqualSlices(u8, &plain.digest, &got.digest);
+        try t.expectEqual(1, got.imports.len);
+        try t.expectEqualStrings("y/b.zig", got.imports[0]);
+    }
+    const other = try read(a, "x/a.zig", "const b = @import(\"../y/b.zig\");\nfn f() u8 { return 2; }\n");
+    try t.expect(!std.mem.eql(u8, &plain.digest, &other.digest));
+    try t.expectError(error.HiddenInput, read(a, "x/a.zig", "const line = @src().line;"));
+    const raised = try read(a, "x/a.zig", "const E = error{ One, Two }; fn g() anyerror!void { if (e == error.Three) return error.Four; const z = .{ .five = e.six }; }");
+    try t.expectEqual(4, raised.errors.len);
+    for ([_]S{ "One", "Two", "Three", "Four" }, raised.errors) |want, got| try t.expectEqualStrings(want, got);
+    const names = try read(a, "x/a.zig", "const s = @import(\"std\"); const text = @embedFile(\"t.txt\");");
+    try t.expectEqual(1, names.imports.len);
+    try t.expectEqualStrings("x/t.txt", names.imports[0]);
+}

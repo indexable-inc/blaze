@@ -8,6 +8,7 @@ const tree = @import("../syntax/tree.zig");
 const cfg = @import("cfg.zig");
 const modules = @import("modules.zig");
 const tt = @import("tt.zig");
+const Tokens = @import("../syntax/tokens.zig").Tokens;
 const Scratch = @import("../scratch.zig").Scratch;
 const known = @import("../symbols.zig").known;
 const A = std.mem.Allocator;
@@ -22,9 +23,27 @@ pub const Loaded = struct { child: modules.Child, parsed: anyerror!Parsed };
 pub fn parse(keep: A, scratch: *Scratch, symbols: *tt.Symbols, src: Str, edition: ids.Edition) !Parsed {
     const top = scratch.mark();
     defer scratch.rewind(top);
-    const view = try tt.lexInto(keep, scratch.allocator(), symbols, src, edition);
+    var view = try tt.lexInto(keep, scratch.allocator(), symbols, src, edition, .unspelled);
     const made = try @import("../syntax/parse.zig").parseFull(scratch.allocator(), &view.tokens);
+    try spell(scratch.allocator(), &made.tree, &view.tokens, symbols, src);
+    view.tokens = try view.tokens.keep(keep);
     return .{ .view = view, .src = src, .tree = try made.tree.exact(keep, @import("attrs.zig").conditional(&made.tree, view)), .node = made.node };
+}
+
+/// Gives doc comments that a macro reads their text. The others have a node, and `proc.zig` finds theirs in the file.
+fn spell(scratch: A, t: *const tree.Tree, tokens: *Tokens, symbols: *tt.Symbols, src: Str) !void {
+    var left: std.ArrayList(u32) = .empty;
+    for (tokens.tags, 0..) |tag, i| if (tag == .doc_outer or tag == .doc_inner) try left.append(scratch, @intCast(i));
+    if (left.items.len == 0) return;
+    var marked: std.DynamicBitSetUnmanaged = try .initEmpty(scratch, tokens.tags.len);
+    for (0..t.len()) |n| {
+        const node: tree.Index = @fromBackingInt(@as(u32, @intCast(n)));
+        if (t.tag(node) == .doc) marked.set(@backingInt(t.token(node)));
+    }
+    const text = @constCast(tokens.text.all);
+    for (left.items) |i| {
+        if (!marked.isSet(i)) text[i] = try symbols.intern(@import("../syntax/source.zig").comment(src, tokens.starts.?.at(i)));
+    }
 }
 
 const File = struct {
@@ -120,10 +139,12 @@ pub const Files = struct {
                 const start = @backingInt(tr.token(tr.list(name.segments)[0]));
                 const args = @backingInt(attr.args.start);
                 const end = @backingInt(attr.args.end);
-                const word = p.view.tokens.text[start];
+                const word = p.view.tokens.text.at(start);
                 if (word == known("cfg")) {
                     var active: std.ArrayList(cfg.Range) = .empty;
-                    if (!(cfg.appendActive(a, p.view, start, end, f.cfg, &active) catch continue :next)) continue :next;
+                    // Judged when the item is collected.
+                    var needs: cfg.Needs = .{};
+                    if (!(cfg.appendActive(a, p.view, start, end, f.cfg, &active, &needs) catch continue :next)) continue :next;
                 } else if (word == known("path")) {
                     const tags = p.view.tokens.tags;
                     if (end != args + 2 or tags[args] != .eq) continue :next;

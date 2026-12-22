@@ -1,14 +1,19 @@
 //! `blaze check`, `blaze build` and `blaze run` for a package or a single source file on disk.
 const std = @import("std");
+const general = @import("../fast/general.zig").general;
 const builtin = @import("builtin");
 const project = @import("package.zig");
 const files = @import("files.zig");
 const report = @import("report.zig");
 const Library = @import("library.zig").Library;
-const Replay = @import("scripts.zig").Replay;
+const Scripts = @import("scripts.zig").Command;
 const checker = @import("../rust/check.zig");
 const session = @import("../rust/session.zig");
 const names = @import("../rust/names/crate.zig");
+const verdicts = @import("verdicts.zig");
+const Settled = @import("settled.zig").Settled;
+const library_names = @import("library_names.zig");
+const Team = @import("../fast/team.zig").Team;
 const ids = @import("../rust/ids.zig");
 const mono = @import("../rust/mono/mod.zig");
 const confined = @import("confined.zig");
@@ -21,7 +26,10 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 /// A package with every body checked.
-const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report, times: Times, library: ?*Library };
+const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report, times: Times, library: ?*Library, settling: ?Settling };
+
+/// What makes a check with no fault the last one until something changes.
+const Settling = struct { record: Settled, witness: *const files.Witness };
 
 /// Nanoseconds from the source to a program on disk, one stage after the other.
 pub const Times = struct {
@@ -47,8 +55,9 @@ fn threads() !u32 {
     return n;
 }
 
-fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer) !Loaded {
-    const backing = std.heap.smp_allocator;
+/// `for_check` gives `error.Unchanged` when an earlier check found nothing and all is as it was then.
+fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, for_check: bool) !Loaded {
+    const backing = general;
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
     const file: ?S = if (std.mem.endsWith(u8, real, ".rs") and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
@@ -56,21 +65,53 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
     var cache = try project.registry(a, io);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple() };
-    // Tests write packages that need no library.
-    const lib: ?*Library = if (builtin.is_test or shared != null) null else blk: {
-        const l = try a.create(Library);
-        l.* = try Library.load(a, backing, io, options, workers);
-        if (l.refused) |err| try w.print("the library is read again, because its image is refused: {t}\n", .{err});
-        break :blk l;
+    var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
+    defer if (scripts) |*s| s.close();
+    if (scripts) |*s| if (target == Target.host) {
+        s.making.library = shared;
     };
-    errdefer if (lib) |l| keep(l, w);
-    var replay: ?Replay = if (builtin.is_test) null else try Replay.open(a, io, try files.corpus(a));
-    defer if (replay) |*r| r.close();
-    var p = try project.Package.open(a, shared orelse lib, &cache, if (replay) |*r| r else null, .{ .dir = dir, .file = file, .goal = .targets, .graph = options, .pool = workers });
+    var lib: ?*Library = null;
+    // A script that ran has loaded it.
+    errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| keep(l, w);
+    const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = .targets, .graph = options, .pool = workers };
+    const ready: project.Ready = try .of(a, &cache, if (scripts) |*s| .{ .made = s } else null, o);
+    var settling: ?Settling = null;
+    const witness = try a.create(files.Witness);
+    witness.* = .{ .a = a, .io = io };
+    if (for_check and !builtin.is_test) {
+        const home = try userHome();
+        const corpus = try files.corpus(a);
+        const below: library_names.Place = try .of(a, io, home, try session.pinned(a), options, try @import("replay.zig").identity(a, io, corpus));
+        const record: Settled = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file);
+        if (try record.holds(a, corpus, .{ .pool = workers })) return error.Unchanged;
+        // Macros read it.
+        for (ready.plan.units) |u| if (file == null) try witness.note(try std.fs.path.join(a, &.{ u.package.dir, "Cargo.toml" }));
+        settling = .{ .record = record, .witness = witness };
+    }
+    // Tests write packages that need no library.
+    if (!builtin.is_test and shared == null) {
+        lib = (if (scripts) |*s| (if (target == Target.host) s.making.loaded else null) else null) orelse blk: {
+            const l = try a.create(Library);
+            l.* = try Library.load(a, backing, io, options, workers);
+            break :blk l;
+        };
+        if (lib.?.refused) |err| try w.print("the library is read again, because its image is refused: {t}\n", .{err});
+    }
+    var above = o;
+    if (lib) |l| {
+        above.kept = .{ .library = l, .published = cache.src_dir };
+    }
+    var p = try ready.open(a, shared orelse lib, io, above, if (settling != null) witness else null);
+    errdefer p.release();
+    if (p.plan.macros) |m| if (m.sawAll()) {
+        settling = null;
+    };
+    if (lib) |l| if (l.dependencies) |d| if (d.refused) |err| try w.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
     const db = try a.create(session.Database);
     db.* = try p.front.queries(@intCast(workers.threadCount()));
     const built = now();
-    const found = try checker.program(a, backing, db, try p.crates(a), .{ .pool = workers });
+    const at: ?verdicts.At = if (lib) |l| (if (l.place) |place| .{ .home = place.home, .base = place.key, .contents = if (l.dependencies) |d| d.contents else &.{} } else null) else null;
+    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, .{ .pool = workers });
     const whole = now() - built;
     const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
     return .{
@@ -81,33 +122,38 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         .db = db,
         .report = found,
         .library = lib,
+        .settling = settling,
         .times = .{ .read = built - start, .check = whole, .borrow = @intFromFloat(share * @as(f64, @floatFromInt(whole))) },
     };
 }
 
 /// Leaves the next build what this one found out about the library. The build is done, so a failure only costs time.
 pub fn keep(l: *Library, w: *Io.Writer) void {
-    if (l.keep(std.heap.smp_allocator)) |_| {} else |err| w.print("the image of the library is not written: {t}\n", .{err}) catch {};
+    if (l.keep(general)) |_| {} else |err| w.print("the image of the library is not written: {t}\n", .{err}) catch {};
 }
 
 /// What `check` checks for. A system without native programs has the answers of Apple silicon, like the ladder.
 pub const checked: Target = Target.host orelse .aarch64_macos;
 
-/// 0 when every body was checked, 1 for an error, 2 when something was skipped.
+/// 0 when every body was checked, 1 for an error, 2 when something was skipped or a system library is not here.
 pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
-    const l = load(a, io, null, dir, checked, lease.pool, w) catch |err| {
+    const l = load(a, io, null, dir, checked, lease.pool, w, true) catch |err| {
+        if (err == error.Unchanged) return 0;
         try w.print("not checked: {s}: {t}\n", .{ dir, err });
         return 2;
     };
     defer if (l.library) |x| keep(x, w);
     try report.write(a, w, l.dir, l.name, l.report);
+    const lacks = try l.package.without(a);
+    try report.without(w, lacks);
+    if (l.report.status() == 0 and lacks.len == 0) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
     try w.flush();
-    return l.report.status();
+    return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();
 }
 
 pub const BuildOptions = struct {
@@ -146,7 +192,7 @@ pub const BuildOptions = struct {
 
 /// Writes the package's programs, once every body is checked. Statuses are those of `check`.
 pub fn build(io: Io, o: BuildOptions, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
@@ -160,7 +206,7 @@ pub fn build(io: Io, o: BuildOptions, w: *Io.Writer) !u8 {
 
 /// Builds one program and runs it. After that the status is the program's own.
 pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
     if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
@@ -189,7 +235,7 @@ pub const Made = struct {
     dir: S = "",
     alone: bool = false,
     programs: []const S = &.{},
-    plan: ?session.Session.Plan = null,
+    plan: ?session.Plan = null,
     times: Times = .{},
     library: ?*Library = null,
 
@@ -209,7 +255,7 @@ fn store(o: BuildOptions) !S {
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
 pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    const l = load(a, io, lib, o.dir, target, workers, w) catch |err| {
+    const l = load(a, io, lib, o.dir, target, workers, w, false) catch |err| {
         try w.print("not built: {s}: {t}\n", .{ o.dir, err });
         return .{ .status = 2 };
     };
@@ -246,6 +292,8 @@ pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, worker
         const out = o.output orelse blk: {
             const dir = try std.fs.path.join(a, &.{ l.dir, "target", "blaze" });
             try Io.Dir.cwd().createDirPath(io, dir);
+            // The package's own scripts and macros do not depend on what is in there.
+            Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ l.dir, "target", "CACHEDIR.TAG" }), .data = "Signature: 8a477f597d28d172789f06886806bc55\n# blaze and cargo can make all of this again.\n", .flags = .{ .exclusive = true } }) catch |err| if (err != error.PathAlreadyExists) return err;
             break :blk try std.fs.path.join(a, &.{ dir, name });
         };
         try p.image.write(a, io, out, p.product.entry, name);
@@ -265,34 +313,36 @@ pub const Program = struct { image: executable.Image, product: mono.Product, low
 /// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
 /// The commands and the ladder's run rung both end here.
 pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where)) !?Program {
+    const lacks = try names.without(a, &.{root});
+    if (lacks.len != 0) {
+        try w.print("not built: `{s}`: `{s}` links {s}, which is not on this machine\n", .{ root.options.name, lacks[0].crate, lacks[0].library });
+        return null;
+    }
     const start = now();
     var product: mono.Product = .{ .target = target.convention() };
     mono.fromDatabase(a, db, root, workers, &product, null) catch |err| {
         try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err), stopped);
         return null;
     };
+    if (try mono.unlinked(product.module.extern_syms.items)) |import| {
+        try w.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{ root.options.name, import.name, import.library.? });
+        return null;
+    }
     const lowered = now();
     var hits: usize = 0;
-    const image = try mono.native.compile(a, io, home, target, &product.module, &hits);
-    return .{ .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
-}
-
-/// Where each function of a macOS program starts and what it was made from, for a crash report, which has only addresses.
-/// `text` is where the code starts in the file.
-pub fn addresses(p: *const Program, db: *session.Database, text: u32, w: *Io.Writer) !void {
-    var q = db.worker(db.types.allocator(), 0);
-    for (p.image.aarch64_macos.fn_byte_offsets.items[0..p.product.owners.len], p.product.owners) |offset, d| {
-        try w.print("{x} ", .{text + offset});
-        if (d.crate < db.crates.len) try path(w, &q, d) else try w.writeAll("(made by the compiler)");
-        try w.writeByte('\n');
+    var image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
+    var q = db.worker(a, 0);
+    switch (image) {
+        inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, machine.fn_byte_offsets.items.len),
     }
+    return .{ .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
 }
 
 /// One line for each cause, the one that stops most functions first.
 fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, first: S, stopped: ?*std.ArrayList(report.Where)) !void {
     var product: mono.Product = .{ .target = target.convention() };
     var coverage: mono.Coverage = .{ .root = root.options.id };
-    mono.fromDatabase(a, db, root, workers, &product, .{ .backing = std.heap.smp_allocator, .coverage = &coverage, .from = .entry }) catch |err| {
+    mono.fromDatabase(a, db, root, workers, &product, .{ .backing = general, .coverage = &coverage, .from = .entry }) catch |err| {
         return w.print("not built: `{s}`: {s}\n", .{ root.options.name, product.fault orelse @errorName(err) });
     };
     if (coverage.failures.items.len == 0) return w.print("not built: `{s}`: {s}\n", .{ root.options.name, first });
@@ -385,6 +435,60 @@ test "rust.check workspace checks all targets and dependencies, separating fault
             try t.expect(std.mem.indexOf(u8, out.written(), "lib.rs") != null);
             try t.expect(std.mem.indexOf(u8, out.written(), case.text) != null);
         }
+    }
+}
+
+test "rust.check a crate is checked again when it, a file it includes or a dependency changed" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "app/src");
+    try tmp.dir.createDirPath(t.io, "dep/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ndep={path='../dep'}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/Cargo.toml", .data = "[package]\nname='dep'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/part.rs", .data = "()" });
+    // The last case changes only the included file.
+    const include = "#[rustc_builtin_macro] macro_rules! include { () => {} } pub fn f() { include!(\"part.rs\") }";
+    const lease = try pool.acquirePool(t.io, 2);
+    defer lease.release();
+    const one = "pub fn f() {}";
+    const wrong = "pub fn f() -> bool { 1u8 }";
+    // Of `dep` and `app`: which are known, and the status.
+    for ([_]struct { S, S, u8, [2]bool, u8 }{
+        .{ one, "fn main() { dep::f() }", 0, .{ false, false }, 0 },
+        .{ one, "fn main() { dep::f() }", 0, .{ true, true }, 0 },
+        .{ "// said\npub  fn f() {}", "fn main() { dep::f() }", 0, .{ true, true }, 0 },
+        .{ one, "fn main() { dep::f(); }", 0, .{ true, false }, 0 },
+        .{ one, "fn main() { dep::f(); }", 1, .{ false, false }, 0 },
+        .{ one, "fn main() -> u8 { dep::f() }", 0, .{ true, false }, 1 },
+        .{ one, "fn main() -> u8 { dep::f() }", 0, .{ true, false }, 1 },
+        .{ wrong, "fn main() { dep::f(); }", 0, .{ false, false }, 1 },
+        .{ wrong, "fn main() { dep::f(); }", 0, .{ false, true }, 1 },
+        .{ include, "fn main() { dep::f(); }", 0, .{ false, false }, 0 },
+        .{ include, "fn main() { dep::f(); }", 0, .{ true, true }, 0 },
+        .{ include ++ " ", "fn main() { dep::f(); }", 0, .{ false, false }, 0 },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        if (std.mem.endsWith(u8, case[0], " ")) try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/part.rs", .data = "{ }" });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data = case[0] });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = case[1] });
+        var cache = try project.registry(a, t.io);
+        var p = try project.Package.open(a, null, &cache, null, .{ .dir = try std.fs.path.join(a, &.{ root, "app" }), .backing = std.testing.allocator, .goal = .targets, .pool = lease.pool });
+        defer p.release();
+        var db = try p.front.queries(@intCast(lease.pool.threadCount()));
+        // The third field stands for another compiler or library.
+        const at: verdicts.At = .{ .home = root, .base = @splat(case[2]) };
+        const team: Team = .{ .pool = lease.pool };
+        const stored = try verdicts.Verdicts.open(t.io, root);
+        defer stored.close();
+        const keys = try verdicts.keys(a, &p.plan, p.keys, at, team);
+        try t.expectEqual(2, keys.len);
+        for (keys, case[3]) |key, known| try t.expectEqual(known, try stored.has(key));
+        try t.expectEqual(case[4], (try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, team)).status());
     }
 }
 
@@ -503,6 +607,9 @@ test "rust.check build writes a program for every target from any machine" {
         \\#[cfg(target_os = "linux")] const SYSTEM: i32 = 2;
         \\#[cfg(target_arch = "x86_64")] const MACHINE: i32 = 10;
         \\#[cfg(target_arch = "aarch64")] const MACHINE: i32 = 20;
+        \\#[used] #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+        \\#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array.00099"))]
+        \\static START: extern "C" fn() = { extern "C" fn start() {} start };
         \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 { unsafe { abs(-SYSTEM - MACHINE) } }
     });
     const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
@@ -520,4 +627,108 @@ test "rust.check build writes a program for every target from any machine" {
         const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
         try @import("../fast/exits.zig").expect(a, file, &.{}, got.term, code);
     }
+}
+
+test "rust.check a program that uses std runs" {
+    const t = std.testing;
+    const host = Target.host orelse return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Elsewhere the ladder's run rung builds programs like this one, and this takes long without optimisation.
+    const named = @import("../fast/os_fast.zig").envVar("BLAZE_STD");
+    if (named == null and builtin.os.tag != .linux) return error.SkipZigTest;
+    const source = named orelse try session.pinned(a);
+    Io.Dir.cwd().access(t.io, source, .{}) catch |err| {
+        std.debug.print("no source of the standard library in {s}: name one in BLAZE_STD, as .github/workflows/ci.yml does\n", .{source});
+        return err;
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "hello.rs", .data =
+        \\use std::{cell::RefCell, collections::HashMap, sync::mpsc, thread};
+        \\struct Last(mpsc::Sender<String>);
+        \\impl Drop for Last { fn drop(&mut self) { let _ = self.0.send("dropped with its thread".to_string()); } }
+        \\thread_local! { static LAST: RefCell<Option<Last>> = const { RefCell::new(None) }; }
+        \\fn main() {
+        \\    println!("hello {}", std::env::args().skip(1).collect::<Vec<_>>().join("+"));
+        \\    let squares: HashMap<u64, u64> = (0..100).map(|i| (i, i * i)).collect();
+        \\    println!("{} {:.2}", squares.values().sum::<u64>(), 2f64.sqrt());
+        \\    let (send, receive) = mpsc::channel();
+        \\    let named = thread::Builder::new().name("worker".into()).spawn(move || {
+        \\        LAST.with(|l| *l.borrow_mut() = Some(Last(send)));
+        \\        thread::current().name().map(str::len)
+        \\    });
+        \\    println!("{:?} {}", named.unwrap().join().unwrap(), receive.recv().unwrap());
+        \\    println!("{:?}", std::fs::read("/no/such/file").map_err(|e| e.kind()));
+        \\    std::process::exit(37);
+        \\}
+    });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const lease = try pool.acquirePool(t.io, try threads());
+    defer lease.release();
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    var lib = try Library.open(a, general, t.io, source, .{ .host = checked.triple(), .target = host.triple() }, null, lease.pool);
+    _ = try lib.index(a, general, @intCast(lease.pool.threadCount()));
+    const file = try std.fs.path.join(a, &.{ dir, "hello" });
+    const made = try make(a, t.io, dir, &lib, .{ .dir = try std.fs.path.join(a, &.{ dir, "hello.rs" }), .output = file, .target = host }, lease.pool, &out.writer);
+    try t.expectEqual(0, made.status);
+    @import("../rust/flow/drops/audit.zig").allow(.states);
+    const got = try std.process.run(a, t.io, .{ .argv = &.{ file, "one", "two" } });
+    try t.expectEqualStrings("", got.stderr);
+    try t.expectEqualStrings("hello one+two\n328350 1.41\nSome(6) dropped with its thread\nErr(NotFound)\n", got.stdout);
+    try @import("../fast/exits.zig").expect(a, file, &.{ "one", "two" }, got.term, 37);
+}
+
+test "rust.session a program that needs a system library that is not here is refused by its name" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Unit = @import("../rust/package/mod.zig").Unit;
+    const Fixture = struct {
+        const prelude = "#[rustc_builtin_macro] macro_rules! include {()=>{}} #[rustc_builtin_macro] macro_rules! env {()=>{}}\n";
+        fn read(_: A, file: S) !S {
+            if (std.mem.eql(u8, file, "sys")) return prelude ++ "include!(\"/out/made.rs\"); pub const V: &str = env!(\"MADE\");";
+            if (std.mem.eql(u8, file, "app")) return "fn main() {}";
+            return error.FileNotFound;
+        }
+    };
+    const script: Unit = .{ .package = .{ .dir = "sys", .name = "x-sys", .version = "1.0.0" }, .target = .{ .kind = .build, .name = "build", .path = "build.rs" }, .crate_name = "build", .root = "build", .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
+    var sys = script;
+    sys.target = .{ .kind = .lib, .name = "x_sys", .path = "lib.rs" };
+    sys.crate_name = "x_sys";
+    sys.root = "sys";
+    sys.build_script = 0;
+    // One that reads the first one's metadata wants nothing new.
+    var above = sys;
+    above.crate_name = "above";
+    above.root = "app";
+    above.dependencies = &.{.{ .unit = 1, .extern_name = "x_sys" }};
+    var app = above;
+    app.crate_name = "app";
+    app.build_script = null;
+    app.dependencies = &.{.{ .unit = 2, .extern_name = "above" }};
+    const units = [_]Unit{ script, sys, above, app };
+    var plan = try session.Plan.init(a, &units, &.{3});
+    plan.scripts = &.{.{ .digest = @splat(0), .out_dir = "/out", .ordered = &.{}, .stdout = "", .stderr = "", .without = &.{ "x >= 2", "y" } }};
+    var front = try session.Session.init(a, &.{});
+    while (try plan.next(&front, Fixture.read)) |_| {}
+    const root = plan.built[3].?;
+    try t.expectEqualDeep(@as([]const names.Lack, &.{ .{ .crate = "x_sys", .library = "x >= 2" }, .{ .crate = "x_sys", .library = "y" } }), try names.without(a, &.{root}));
+    // What the script would have made is not called a file that is missing.
+    const faults = plan.built[1].?.faults();
+    try t.expectEqual(2, faults.len);
+    for (faults) |f| {
+        try t.expectEqual(.missing_library, f.code);
+        try t.expectEqualStrings("x >= 2, y", f.text);
+    }
+    var out = Io.Writer.Allocating.init(a);
+    // It stops before the machine code, which `run` and scripts need as well.
+    try t.expectEqual(null, try program(a, t.io, "", checked, undefined, root, null, &out.writer, null));
+    try t.expectEqualStrings("not built: `app`: `x_sys` links x >= 2, which is not on this machine\n", out.written());
+    out.clearRetainingCapacity();
+    try report.without(&out.writer, try names.without(a, &.{root}));
+    try t.expectEqualStrings("checked without x >= 2 (for `x_sys`), y (for `x_sys`): not on this machine, so their versions and link lines are not known, and no program can be built\n", out.written());
 }

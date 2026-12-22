@@ -1,10 +1,9 @@
-//! Machine code of a module, and the program of a crate's tests.
+//! Machine code of a module. Only commands import it, so that an edit of a code generator keeps the library's image.
 const std = @import("std");
 const A = std.mem.Allocator;
 const ssa = @import("../../ir/ssa/mod.zig");
 const dep = @import("../../codegen/dep_fn_cache.zig");
 const summary = @import("../../codegen/fn_summary.zig");
-const artifact = @import("../../store/artifact_cache.zig");
 const arm = @import("../../codegen/aarch64/module.zig");
 const types = @import("../../codegen/aarch64/types.zig");
 const executable = @import("../../codegen/executable.zig");
@@ -33,7 +32,7 @@ pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, mo
 }
 
 fn leaves(a: A, io: std.Io, home: []const u8, mode: types.CodegenMode, cpu: types.CpuFeatures, module: *const ssa.Module, hits: *usize) !types.CompiledModule {
-    const compiler = summary.depKey(try artifact.compilerId(io), "rust.mono.aarch64.v1", @splat(0), "", 0);
+    const compiler = summary.depKey(@import("sources").arm64, "rust.mono.aarch64.v2 " ++ @import("builtin").zig_version_string, @splat(0), "", 0);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -106,34 +105,4 @@ test "rust.mono native leaves survive renaming and reordering but invalidate on 
         try t.expectEqualSlices(u32, expected.words.items, actual.words.items);
         try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);
     }
-}
-
-const work = @import("../../fast/work_pool.zig");
-
-pub fn tests(self: anytype, root: anytype, workers: ?*work.WorkPool) !void {
-    const has = @import("../items/data.zig").hasAttribute;
-    const T = @import("../types/ty.zig").Term;
-    var entries: std.ArrayList(ssa.FnId) = .empty;
-    for (root.builtins.tests.items) |case| {
-        if (case.kind != .unit) return error.GapCustomTest;
-        const d = root.owners.get(case.place) orelse return error.MissingTestDefinition;
-        self.out.at = d;
-        if (self.q.kind(d) != .fn_ or (try self.q.generics(d)).count() != 0) return error.InvalidTest;
-        if (has(self.q, d, "should_panic")) return error.GapExpectedPanic;
-        const signature = try self.q.signature(d);
-        const sig = self.ts.get(signature.sig).sig;
-        const params = self.ts.items(sig.tys);
-        if (signature.is_async or sig.flags.is_unsafe or sig.flags.variadic or sig.abi != .empty or params.len != 1 or params[0].term() != T.unit) return error.GapTestSignature;
-        const key = try self.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
-        try self.demand(key, 1);
-        if (!has(self.q, d, "ignore")) try entries.append(self.a, self.ids.get(key).?.id);
-    }
-    if (self.jobs.items.len == 0) return error.NoTestRoots;
-    try self.finish(workers);
-    var b = try ssa.SsaBuilder.init(self.a, "", &.{}, .u64);
-    defer b.deinit();
-    b.switchToBlock(try b.createBlock());
-    for (entries.items) |id| _ = try b.call(id, .void, &.{});
-    try b.ret(try b.constU64(0));
-    self.out.entry = try self.out.module.addFunction(self.a, try b.finish());
 }

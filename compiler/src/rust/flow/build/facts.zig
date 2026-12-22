@@ -1,5 +1,6 @@
 //! Resolve each concrete nominal type once, before emitting storage edges.
 const std = @import("std");
+const nesting = @import("../../nesting.zig");
 const IdMap = @import("../../map.zig").Map;
 const types = @import("../../types/mod.zig");
 const ty = @import("../../types/ty.zig");
@@ -13,7 +14,16 @@ pub const Behavior = enum { copy, move, drop };
 pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 /// `bare`: every field of the type is a parameter itself or mentions none, so
 /// the type is covariant.
-const Constructor = struct { index: u32, count: usize, owner: ids.Def, overlay: bool, bare: bool };
+pub const Constructor = struct {
+    index: u32,
+    count: usize,
+    owner: ids.Def,
+    overlay: bool,
+    bare: bool,
+    /// A variant's declared value: `after` more than the constant `value`, or than nothing.
+    value: ?ids.Def,
+    after: u32,
+};
 pub const Destructors = IdMap(ty.Ty, void);
 /// An instance has no lifetimes left to check, so its loans are proved in the generic body.
 pub const Part = enum {
@@ -31,6 +41,8 @@ pub const Facts = struct {
     /// end one by one there, while outside only the state says what a coroutine still holds.
     coroutine: ?struct { kind: @import("../../types/query.zig").Coroutine.Kind, ty: ty.Ty } = null,
     context: ?ty.Ty = null,
+    /// What the source says about types, for the body and its closures. Null where nobody collected them.
+    annotations: ?@import("adjust.zig").Annotations = null,
     /// See `check/loans.zig`.
     args: ty.List = .no_args,
     paid: ?*@import("../check/constrain.zig").Paid = null,
@@ -74,6 +86,8 @@ pub const Facts = struct {
     /// What a pattern compares with, part by part, by its expression.
     values: IdMap(hir.Expr, ty.Term) = .empty,
     offset_of: ?ids.Def = null,
+    /// The strings among those parts, by the reference to them.
+    texts: IdMap(ty.Term, ids.Symbol) = .empty,
     /// Compares two strings.
     textual: ?@FieldType(typed.Resolution, "item") = null,
     closures: IdMap(ids.Def, usize) = .empty,
@@ -98,10 +112,9 @@ pub const Facts = struct {
                 .free => error.GapAliasOwnership,
             },
             .slice, .dynamic, .foreign => error.GapUnsizedOwnership,
-            .coroutine_closure => error.GapCoroutineOwnership,
             .pattern => error.GapPatternOwnership,
             .param => error.GapParameterOwnership,
-            .closure => error.GapCaptureOwnership,
+            .closure, .coroutine_closure => error.GapCaptureOwnership,
             else => error.GapCopyAndDropQuery,
         };
     }
@@ -143,6 +156,14 @@ pub const Facts = struct {
         };
     }
 
+    /// The type of a field of a value with these arguments, as concrete as the bounds make it.
+    fn held(solver: anytype, field: ids.Def, args: anytype) !ty.Ty {
+        const ts = solver.ts;
+        const written = try types.fold.erase(ts, try types.fold.subst(ts, try solver.q.typeOf(field), args));
+        if (!ts.flags(written).has_alias) return written;
+        var concrete = written;
+        return if ((try solver.normalize(&concrete)).status == .yes) types.fold.erase(ts, concrete) else written;
+    }
     /// Records the fields that end one by one, and returns the most that one owes.
     fn divide(f: *Facts, solver: anytype, v: ty.Ty, info: anytype, depth: usize) anyerror!?Behavior {
         const ts = solver.ts;
@@ -150,11 +171,7 @@ pub const Facts = struct {
         const elems = try solver.table.a.alloc(ty.Arg, fields.len);
         var most: Behavior = .move;
         for (fields, elems) |field, *elem| {
-            var ft = try types.fold.erase(ts, try types.fold.subst(ts, try solver.q.typeOf(field), ts.get(v).adt.args));
-            if (ts.flags(ft).has_alias) {
-                var concrete = ft;
-                if ((try solver.normalize(&concrete)).status == .yes) ft = concrete;
-            }
+            const ft = try held(solver, field, ts.get(v).adt.args);
             const mode = try f.classify(solver, ft, depth + 1) orelse return null;
             if (@backingInt(mode) > @backingInt(most)) most = mode;
             elem.* = .of(.ty, ft);
@@ -176,7 +193,7 @@ pub const Facts = struct {
         const slot = try f.variants.getOrPut(a, .{ .t = value, .index = index });
         if (slot.found_existing) return;
         const info = try q.adt(k.adt.def);
-        if (info.kind == .union_ or index >= info.variants.len) return error.GapVariantPattern;
+        if (index >= info.variants.len) return error.GapVariantPattern;
         const tag = try f.tags.getOrPut(a, value);
         if (!tag.found_existing) tag.value_ptr.* = .prim(info.repr.int orelse .isize);
         const row = info.variants[index];
@@ -185,7 +202,7 @@ pub const Facts = struct {
         }
         const elems = try a.alloc(ty.Arg, row.fields.len);
         for (row.fields, elems) |field, *elem| {
-            const ft = try types.fold.erase(ts, try types.fold.subst(ts, try q.typeOf(field), k.adt.args));
+            const ft = try held(solver, field, k.adt.args);
             _ = try f.classify(solver, ft, 0);
             elem.* = .of(.ty, ft);
         }
@@ -194,11 +211,18 @@ pub const Facts = struct {
 
     /// The variants that the parts of a constant have.
     fn spelled(f: *Facts, solver: anytype, v: ty.Term, depth: usize) anyerror!void {
-        if (depth >= 128) return error.GapPatternDepth;
+        if (depth >= nesting.limit) return error.GapPatternDepth;
         const ts = solver.ts;
         if (ts.tag(v) != .ct_tree) return;
         const x = ts.get(v).ct_tree;
         var items = ts.items(x.fields);
+        if (patterns.textual(ts, x.ty)) {
+            const bytes = ts.items(ts.get(items[0].term()).ct_tree.fields);
+            const text = try solver.table.a.alloc(u8, bytes.len);
+            for (bytes, text) |b, *c| c.* = @intCast(ts.get(b.term()).ct_int.w0);
+            if (f.textual == null) f.textual = try @import("../../body/check/operator.zig").textual(ts, solver.q);
+            return f.texts.put(solver.table.a, v, try solver.q.symbol(text));
+        }
         if (ts.tag(x.ty) == .adt) {
             const enumeration = (try solver.q.adt(ts.get(x.ty).adt.def)).kind == .enum_;
             try f.variant(solver, x.ty, if (enumeration) ts.get(items[0].term()).ct_int.w0 else 0);
@@ -274,7 +298,7 @@ pub const Facts = struct {
                 break :blk result;
             },
             // Captures by reference are references, so the types say all there is to know.
-            .closure => |closure| blk: {
+            inline .closure, .coroutine_closure => |closure| blk: {
                 const captures = try types.fold.erase(ts, try types.fold.subst(ts, (try solver.closure(closure.def)).captures, closure.args));
                 var result: Behavior = .copy;
                 for (ts.items(captures)) |capture| {
@@ -394,7 +418,7 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
         switch (q.kind(d)) {
             // The bound on Self in a default body is implicit.
             .trait => try preds.append(a, .of(.ty, try ts.make(.{ .is_trait = .{ .regions = 0, .trait = d, .args = try types.fold.erase(ts, try q.identity(d)), .polarity = .positive, .constness = .not } }))),
-            .impl, .assoc_fn, .fn_ => {},
+            .impl, .assoc_fn, .fn_, .assoc_const => {},
             else => break,
         }
     } else return error.GapCopyPredicateDepth;
@@ -419,10 +443,16 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     for (columns) |col| for (col) |v| {
         _ = try facts.classify(&solver, v, 0);
     };
-    for (t.closures) |closure| {
+    for (t.closures) |*closure| {
         for (closure.captures) |capture| _ = try facts.classify(&solver, capture.ty, 0);
-        if (closure.coroutine != null) _ = try facts.classify(&solver, try @import("future.zig").state(a, ts, closure.captures), 0);
+        const task = if (closure.task.len != 0) &closure.task[0] else closure;
+        if (task != closure) for (task.captures) |capture| {
+            _ = try facts.classify(&solver, capture.ty, 0);
+        };
+        if (task.coroutine != null) _ = try facts.classify(&solver, try @import("future.zig").state(a, ts, task.captures), 0);
     }
+    facts.annotations = .{};
+    try facts.annotations.?.collect(a, h, t);
     if (t.closures.len != 0) {
         const mutable = try a.alloc(bool, h.locals.len);
         @memset(mutable, false);
@@ -501,8 +531,15 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             } else true;
             if (!plain) break false;
         } else true;
+        var start: ?ids.Def = null;
+        var after: u32 = 0;
         for (info.variants, 0..) |v, n| {
-            const entry: Constructor = .{ .index = @intCast(n), .count = v.fields.len, .owner = owner, .overlay = info.kind == .union_, .bare = bare };
+            if (v.discriminant == .explicit) {
+                start = v.discriminant.explicit;
+                after = 0;
+            }
+            const entry: Constructor = .{ .index = @intCast(n), .count = v.fields.len, .owner = owner, .overlay = info.kind == .union_, .bare = bare, .value = start, .after = after };
+            after += 1;
             try facts.constructors.put(a, v.def, entry);
             if (v.constructor) |ctor| try facts.constructors.put(a, ctor, entry);
             if (v.shape == .record) for (v.fields, 0..) |field, j| {
@@ -570,11 +607,11 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
 
 /// Finds the borrows that a `let` would extend to its own scope. A constant's value has no scope.
 fn keep(facts: *Facts, a: std.mem.Allocator, h: *const hir.Body, t: *const typed.Typed, e: hir.Expr, depth: usize) anyerror!void {
-    if (depth >= 128) return error.GapExpressionDepth;
+    if (depth >= nesting.limit) return error.GapExpressionDepth;
     const list = switch (h.exprs[@backingInt(e)]) {
         .borrow => |b| {
             var base = b.value;
-            for (0..128) |_| {
+            for (0..nesting.limit) |_| {
                 try facts.lasting.put(a, base, {});
                 base = switch (h.exprs[@backingInt(base)]) {
                     .field => |f| f.value,
@@ -634,11 +671,13 @@ pub fn indirect(s: anytype, callee: hir.Expr, args: hir.Range(hir.Expr), res: ty
     // The callee's type cannot tell: an instance knows which closure a parameter stands for.
     const receiver = s.ts.get(s.result(callee));
     const value = if (receiver == .ref) s.ts.get(receiver.ref.ty) else receiver;
-    if (value == .closure and value.closure.def == item.def)
-        return .{ method, try operands(s, args, callee) };
+    switch (value) {
+        inline .closure, .coroutine_closure => |v| if (v.def == item.def) return .{ method, try operands(s, args, callee) },
+        else => {},
+    }
     const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     _ = try s.operands.addManyAsSlice(s.a, 2);
-    const self = try s.operand(callee);
+    const self = try s.queued(callee);
     const input = s.ts.items(item.args)[1].term();
     const packed_args: g.Operand = if (input == ty.Ty.unit) .{ .constant = .{ .ty = .unit, .value = .zero_sized } } else blk: {
         const fields = try operands(s, args, null);
@@ -656,11 +695,11 @@ fn evaluate(s: anytype, exprs: []const hir.Expr, receiver: ?hir.Expr) anyerror!g
     const count = try std.math.add(u32, @intCast(exprs.len), @intFromBool(receiver != null));
     _ = try s.operands.addManyAsSlice(s.a, count);
     if (receiver) |e| {
-        const v = try s.operand(e);
+        const v = try s.queued(e);
         s.operands.items[at] = v;
     }
     for (exprs, at + @as(usize, @intFromBool(receiver != null))..) |e, i| {
-        const v = try s.operand(e);
+        const v = try s.queued(e);
         s.operands.items[i] = v;
     }
     return .{ .start = at, .len = count };
@@ -673,6 +712,8 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
     if (res != .item) return false;
     const item = res.item.def;
     const ctor = s.facts.constructors.get(item) orelse return false;
+    // A value that `Deref` makes callable.
+    if (node == .call and s.ts.tag(s.t.expr_ty[index]) != .fn_def) return false;
     const t = s.ts.get(s.t.expr_ty[i]);
     if (t != .adt) return false;
     if (t.adt.def != ctor.owner) return error.GapConstructorOwner;
@@ -703,7 +744,7 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
             for (s.h.list(x.fields)) |field| {
                 const j = s.facts.field_index.get(.{ .def = item, .name = field.name }) orelse return error.GapRecordField;
                 if (j >= count) return error.InvalidRecordField;
-                const value = try s.operand(field.value);
+                const value = try s.queued(field.value);
                 s.operands.items[at + j] = value;
             }
             if (x.base == .value) {
@@ -732,6 +773,8 @@ pub fn projectedPlace(s: anytype, i: usize, exprs: []const hir.Expr) anyerror!g.
     const mut = s.facts.projected.get(item.def) orelse return error.GapOperatorSignature;
     const reference = try s.ts.make(.{ .ref = .{ .region = .re_erased, .mutability = mut, .ty = s.t.expr_ty[i] } });
     const result = try s.temp(reference, s.h.expr_origins[i]);
+    const waiting = s.waiting;
     try s.dispatch(i, result, try arguments(s, exprs));
+    try s.release(waiting, s.h.expr_origins[i]);
     return s.project(result, .deref);
 }

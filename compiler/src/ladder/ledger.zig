@@ -163,6 +163,27 @@ pub const Cost = struct {
     }
 };
 
+/// Who decides whether a crate can build.
+pub const Class = enum(u8) {
+    ours,
+    /// Names that its own source uses are there only with its docs.rs features, so it is scored with those.
+    other_features,
+    /// Its docs.rs features did not help, or some script has no output for them yet.
+    tried_features,
+    /// Its own source has a `compile_error!` on every system asked, with its docs.rs features too.
+    source,
+    /// docs.rs builds it only for systems that this compiler has no cfgs or no machine code for, and it fails elsewhere.
+    system,
+
+    /// Nothing in this compiler can make such a crate whole.
+    pub fn apart(c: Class) bool {
+        return switch (c) {
+            .source, .system => true,
+            .ours, .other_features, .tried_features => false,
+        };
+    }
+};
+
 pub const Root = struct {
     /// What `blaze-ladder DIR --rung=R` takes to measure it alone.
     dir: S,
@@ -175,6 +196,11 @@ pub const Root = struct {
     peak: u64 = 0,
     cells: std.EnumArray(Rung, Cell) = .initFill(.{}),
     rows: Rows = .{},
+    /// The system libraries that are not here, with the crate that wants each. Such a crate is never whole.
+    without: S = "",
+    /// The triple that it was scored for, when that is not the system of this machine. See `system.zig`.
+    system: S = "",
+    class: Class = .ours,
 
     /// The names rung is the first that needs the whole crate.
     pub fn loads(r: *const Root) bool {
@@ -182,6 +208,11 @@ pub const Root = struct {
     }
 
     pub fn clean(r: *const Root, rung: Rung) bool {
+        return r.without.len == 0 and r.unharmed(rung);
+    }
+
+    /// Also of a crate that was checked without a library.
+    pub fn unharmed(r: *const Root, rung: Rung) bool {
         const c = r.cells.get(rung);
         if (!c.measured or c.done != c.total) return false;
         for (r.rows.bad.items) |row| if (row.rung == rung) return false;
@@ -193,7 +224,13 @@ pub const Roots = std.StringArrayHashMapUnmanaged(Root);
 pub const Table = std.EnumArray(Group, Roots);
 
 /// Layout: head, strings (length, bytes), roots. A row names its strings by number.
-const magic = "blaze ledger 5\n";
+const magic = "blaze ledger 8\n";
+/// Without classes.
+const seventh_magic = "blaze ledger 7\n";
+/// Also without systems.
+const sixth_magic = "blaze ledger 6\n";
+/// Also without missing libraries.
+const fifth_magic = "blaze ledger 5\n";
 /// Without inputs.
 const fourth_magic = "blaze ledger 4\n";
 /// Without ages and costs.
@@ -220,6 +257,8 @@ pub fn write(a: A, w: *Io.Writer, table: *const Table) !void {
     for (&table.values) |*roots| for (roots.keys(), roots.values()) |name, *root| {
         _ = try strings.id(name);
         _ = try strings.id(root.dir);
+        _ = try strings.id(root.without);
+        _ = try strings.id(root.system);
         for (root.rows.bad.items) |row| inline for (texts) |f| {
             _ = try strings.id(@field(row, f));
         };
@@ -241,6 +280,9 @@ pub fn write(a: A, w: *Io.Writer, table: *const Table) !void {
             try w.writeInt(u32, root.age, .little);
             try w.writeInt(u64, root.peak, .little);
             try w.writeInt(u64, root.inputs, .little);
+            try w.writeInt(u32, try strings.id(root.without), .little);
+            try w.writeInt(u32, try strings.id(root.system), .little);
+            try w.writeByte(@backingInt(root.class));
             for (root.cells.values) |c| {
                 try w.writeByte(@intFromBool(c.measured));
                 inline for (.{ c.done, c.total, c.ns, c.instructions }) |n| try w.writeInt(u64, n, .little);
@@ -296,7 +338,10 @@ const Input = struct {
 pub fn parse(a: A, bytes: S) !Table {
     const first = std.mem.startsWith(u8, bytes, first_magic);
     const newest = std.mem.startsWith(u8, bytes, magic);
-    const aged = newest or std.mem.startsWith(u8, bytes, fourth_magic);
+    const systems = newest or std.mem.startsWith(u8, bytes, seventh_magic);
+    const libraries = systems or std.mem.startsWith(u8, bytes, sixth_magic);
+    const known = libraries or std.mem.startsWith(u8, bytes, fifth_magic);
+    const aged = known or std.mem.startsWith(u8, bytes, fourth_magic);
     const counted = aged or std.mem.startsWith(u8, bytes, third_magic);
     if (!first and !counted and !std.mem.startsWith(u8, bytes, second_magic)) return error.InvalidLedger;
     const width = std.enums.values(Rung).len - @intFromBool(first);
@@ -309,7 +354,7 @@ pub fn parse(a: A, bytes: S) !Table {
             const slot = try roots.getOrPut(a, try in.text(strings));
             if (slot.found_existing) return error.InvalidLedger;
             const root = slot.value_ptr;
-            root.* = .{ .dir = try in.text(strings), .age = if (aged) try in.int(u32) else 0, .peak = if (aged) try in.int(u64) else 0, .inputs = if (newest) try in.int(u64) else 0 };
+            root.* = .{ .dir = try in.text(strings), .age = if (aged) try in.int(u32) else 0, .peak = if (aged) try in.int(u64) else 0, .inputs = if (known) try in.int(u64) else 0, .without = if (libraries) try in.text(strings) else "", .system = if (systems) try in.text(strings) else "", .class = if (newest) std.enums.fromInt(Class, try in.int(u8)) orelse return error.InvalidLedger else .ours };
             for (root.cells.values[0..width]) |*c| c.* = .{ .measured = try in.int(u8) != 0, .done = try in.int(u64), .total = try in.int(u64), .ns = try in.int(u64), .instructions = if (counted) try in.int(u64) else 0 };
             for (root.rows.ok.values[0..width]) |*ok| {
                 const keys = try a.alloc(u64, try in.count(8));
@@ -407,7 +452,7 @@ test "rust.session ledger settles one row per item and survives its file" {
     try t.expectEqual(Mark.wrong, rows.bad.items[0].mark);
     try t.expectEqual(2, rows.bad.items[1].n);
     try t.expect(rows.has(.bodies, 9) and !rows.has(.bodies, 7) and !rows.has(.flow, 9));
-    try table.getPtr(.corpus).put(a, "c-1.0.0", .{ .dir = "/x/c-1.0.0", .age = 3, .inputs = 8, .rows = rows });
+    try table.getPtr(.corpus).put(a, "c-1.0.0", .{ .dir = "/x/c-1.0.0", .age = 3, .inputs = 8, .rows = rows, .without = "x >= 2", .system = "s", .class = .source });
     const costs = [_]Cost{.{ .rung = .code, .path = "c::g", .file = "src/lib.rs", .line = 5, .instructions = 1 << 40, .n = 6 }};
     try table.getPtr(.corpus).getPtr("c-1.0.0").?.costs.appendSlice(a, &costs);
     table.getPtr(.corpus).getPtr("c-1.0.0").?.cells.getPtr(.code).* = .{ .measured = true, .done = 1, .total = 2, .ns = 3, .instructions = 4 };
@@ -418,6 +463,9 @@ test "rust.session ledger settles one row per item and survives its file" {
     try t.expectEqual(4, back.getPtrConst(.corpus).get("c-1.0.0").?.cells.get(.code).instructions);
     try t.expectEqual(3, back.getPtrConst(.corpus).get("c-1.0.0").?.age);
     try t.expectEqual(8, back.getPtrConst(.corpus).get("c-1.0.0").?.inputs);
+    try t.expectEqualStrings("x >= 2", back.getPtrConst(.corpus).get("c-1.0.0").?.without);
+    try t.expectEqualStrings("s", back.getPtrConst(.corpus).get("c-1.0.0").?.system);
+    try t.expectEqual(.source, back.getPtrConst(.corpus).get("c-1.0.0").?.class);
     try t.expectEqualDeep(&costs, back.getPtrConst(.corpus).get("c-1.0.0").?.costs.items);
     // Every cut of the file is refused.
     for (0..out.written().len) |n| try t.expectError(error.InvalidLedger, parse(a, out.written()[0..n]));

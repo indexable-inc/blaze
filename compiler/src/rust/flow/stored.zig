@@ -70,7 +70,7 @@ pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
         if (made != .family) final = q.cycles == cycles;
     } else |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        out.* = .{ .refused = .{ .err = err, .cause = q.since(mark), .why = q.why } };
+        out.* = .{ .refused = .{ .err = err, .cause = q.since(mark), .why = q.behind(err) } };
         final = q.cycles == cycles and err != error.Cycle;
     }
     return .{ .kind = .graph, .body = out, .final = final };
@@ -87,24 +87,24 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
     var children: std.ArrayList(g.Body) = .empty;
     return switch (try flow.family(a, ts, q, solved, &body.h, &body.t, output, q.db.crates[d.crate].options.edition, checks, &children, .whole)) {
         .fault => |f| .{ .fault = f },
-        .body => |b| .{ .family = try keep(q.a, b, children.items) },
+        .body => |b| .{ .family = try keep(q.a, a, .{ .global = ts.global }, q, b, children.items) },
     };
 }
 
-/// The family in memory of its own, without what only the checks read.
-pub fn keep(a: A, body: g.Body, children: []const g.Body) !Family {
+/// The family in memory of its own, without what only the checks read. `ts` makes types that live as long.
+pub fn keep(a: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body, children: []const g.Body) !Family {
     const rest = try a.alloc(g.Body, children.len);
-    for (children, rest) |child, *slot| slot.* = try own(a, child);
-    return .{ .body = try own(a, body), .children = rest };
+    for (children, rest) |child, *slot| slot.* = try own(a, scratch, ts, q, child);
+    return .{ .body = try own(a, scratch, ts, q, body), .children = rest };
 }
 
-fn own(a: A, body: g.Body) !g.Body {
-    var out = try alone(a, body);
+fn own(a: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body) !g.Body {
+    var out = try alone(a, scratch, ts, q, body);
     // Every promoted constant can name every other one, so all of them hold the same list.
     const promoted = try a.alloc(*const g.Body, body.promoted.len);
     for (body.promoted, promoted) |inner, *slot| {
         const kept = try a.create(g.Body);
-        kept.* = try alone(a, inner.*);
+        kept.* = try alone(a, scratch, ts, q, inner.*);
         kept.promoted = promoted;
         slot.* = kept;
     }
@@ -112,13 +112,18 @@ fn own(a: A, body: g.Body) !g.Body {
     return out;
 }
 
-fn alone(a: A, body: g.Body) !g.Body {
+/// The body in memory of its own, beside the promoted constants that it had.
+pub fn alone(a: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body) !g.Body {
     var out = body;
     out.promoted = &.{};
     out.annotations = &.{};
     out.written = &.{};
     out.claims = &.{};
     out.frozen = &.{};
+    out.questions = null;
     if (bodies.lent(out)) return error.GapUnsettledBody;
-    return bodies.copy(a, out);
+    out = try bodies.copy(a, out);
+    out.promoted = body.promoted;
+    out.questions = try @import("questions.zig").list(a, scratch, ts, q, &out);
+    return out;
 }

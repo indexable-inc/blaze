@@ -1,4 +1,5 @@
 const std = @import("std");
+const nesting = @import("../nesting.zig");
 const toks = @import("tokens.zig");
 const Tag = toks.Tag;
 const t = @import("tree.zig");
@@ -26,7 +27,8 @@ fn run(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32, full: bool
         // ordinary files, cap speculative space for opaque macro inputs.
         const size: usize = @min(tokens.tags.len, 1 << 20);
         try p.tree.rows.ensureTotalCapacity(a, size);
-        try p.tree.extra.ensureTotalCapacity(a, 2 * size);
+        try p.tree.payloads.ensureTotalCapacity(a, size);
+        try p.tree.lists.ensureTotalCapacity(a, size);
     }
     _ = try p.tree.add(a, p.at(), .{ .invalid = .{} });
     const node = p.read(entry) catch |err| switch (err) {
@@ -52,7 +54,7 @@ pub const Parser = struct {
     depth: u32 = 0,
 
     fn read(p: *Parser, entry: en.Entry) Error!t.Index {
-        if (p.pos >= p.tokens.tags.len or p.tokens.tags.len > std.math.maxInt(u32) or p.tokens.tags[p.tokens.tags.len - 1] != .eof or p.tokens.tags.len != p.tokens.text.len) return p.fail("invalid token range");
+        if (p.pos >= p.tokens.tags.len or p.tokens.tags.len > std.math.maxInt(u32) or p.tokens.tags[p.tokens.tags.len - 1] != .eof or p.tokens.tags.len != p.tokens.text.len()) return p.fail("invalid token range");
         p.current = p.classify(p.pos);
         const n = switch (entry) {
             .file, .items, .trait_items, .impl_items, .foreign_items => blk: {
@@ -97,7 +99,7 @@ pub const Parser = struct {
         return n;
     }
     pub fn enter(p: *Parser) Error!void {
-        if (p.depth >= 512) return p.fail("syntax nesting limit");
+        if (p.depth >= nesting.limit) return p.fail("syntax nesting limit");
         p.depth += 1;
     }
     pub fn leave(p: *Parser) void {
@@ -189,7 +191,7 @@ pub const Parser = struct {
     }
     pub fn wordAt(p: *const Parser, offset: u32, comptime s: []const u8) bool {
         const i = p.pos +| offset;
-        return i < p.tokens.text.len and p.tokens.tags[i] != .raw_ident and p.tokens.text[i] == comptime symbols.known(s);
+        return i < p.tokens.tags.len and p.tokens.tags[i] != .raw_ident and p.tokens.text.at(i) == comptime symbols.known(s);
     }
     pub fn ident(p: *const Parser) bool {
         return p.tag() != .kw_try and p.tag() != .kw_gen and toks.isIdentLike(p.tag());
@@ -205,7 +207,7 @@ pub const Parser = struct {
         return k == .kw_true or k == .kw_false or (@backingInt(k) >= @backingInt(Tag.int_lit) and @backingInt(k) <= @backingInt(Tag.raw_c_str_lit));
     }
     pub fn add(p: *Parser, start: t.Token, node: t.Node) Error!t.Index {
-        if (p.tree.rows.len >= std.math.maxInt(u32) or p.tree.extra.items.len > std.math.maxInt(u32) - 32) return p.fail("syntax tree too large");
+        if (p.tree.rows.len >= std.math.maxInt(u32) or p.tree.payloads.items.len > std.math.maxInt(u32) - 32) return p.fail("syntax tree too large");
         return p.tree.add(p.a, start, node);
     }
     pub fn mark(p: *const Parser) usize {
@@ -217,7 +219,7 @@ pub const Parser = struct {
     pub fn finish(p: *Parser, m: usize) Error!t.List {
         defer p.scratch.shrinkRetainingCapacity(m);
         if (m == p.mark()) return .{};
-        if (p.tree.extra.items.len + p.mark() - m > std.math.maxInt(u32)) return p.fail("syntax list too large");
+        if (p.tree.lists.items.len + p.mark() - m > std.math.maxInt(u32)) return p.fail("syntax list too large");
         return p.tree.addList(p.a, p.scratch.items[m..]);
     }
     pub fn group(p: *Parser) Error!t.Range {
@@ -290,7 +292,7 @@ test "rust.syntax editions and unstable item and expression forms" {
     try s.init(a);
     defer s.deinit();
     const samples = [_]struct { @import("../ids.zig").Edition, []const u8 }{
-        .{ .rust2015, "fn async(dyn: T) { try!(dyn); } fn await() {}" },
+        .{ .rust2015, "fn async(dyn: T) { try!(dyn); } fn await() {} impl A for dyn (::b::C) {}" },
         .{ .rust2021, "fn gen(){ let _ = async move { f().await }; }" },
         .{ .rust2024, "unsafe auto trait T {} impl !T for Q {} trait A = T + Z; extern \"C\" { type X; }" },
         .{ .rust2024, "const trait A {} impl const A for T {} struct S { a: T = f() }" },

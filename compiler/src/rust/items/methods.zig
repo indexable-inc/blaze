@@ -30,14 +30,27 @@ pub fn check(q: anytype, member: Def, decl: Def, args: ty.List, projections: any
     }
     const g = try q.generics(member);
     const required_g = try q.generics(decl);
+    const lifetimes = regions(g);
+    if (lifetimes != regions(required_g)) {
+        return q.fail(member, if (g.own.len - lifetimes != required_g.own.len - regions(required_g)) "E0049" else "E0195");
+    }
     if (g.own.len != required_g.own.len) return q.fail(member, "E0049");
     for (g.own, required_g.own) |actual, formal| {
         if (actual.sort != formal.sort) return q.fail(member, "E0049");
         if (actual.synthetic != formal.synthetic) return q.fail(member, "E0643");
+        // No parameter can stand in the type of a constant, so nothing is substituted.
+        if (actual.sort == .const_ and try q.typeOf(actual.def) != try q.typeOf(formal.def)) return q.fail(member, "E0053");
     }
     var c: Compare(@TypeOf(q)) = .{ .q = q, .member = member, .decl = decl, .trait_args = args, .projections = projections };
     const fault = c.run(sig, expected) catch |err| return overlap.propagate(q, member, err);
     if (fault) |code| return q.fail(member, code);
+}
+
+/// The lifetimes that the caller chooses; one that the inputs decide is in the signature's binder instead.
+fn regions(g: anytype) usize {
+    var n: usize = 0;
+    for (g.own) |p| n += @intFromBool(p.sort == .region);
+    return n;
 }
 
 fn Compare(comptime Q: type) type {

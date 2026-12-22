@@ -57,49 +57,90 @@ pub fn each(c: *Crate, walk: anytype, d: Def, places: []const Place) !void {
     }
 }
 
-/// `copy`: whether this list or one before it derives Copy.
-fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const: bool, copy: *bool) !void {
-    const v = c.view(at.buffer);
-    const tags = v.tokens.tags;
-    var i = @backingInt(args.start);
-    const end = @backingInt(args.end);
-    if (i >= end or end - i < 2 or tags[i] != .l_paren or v.mate[i] != end - 1) return c.fault(at, .invalid_attribute, "derive");
-    i += 1;
-    const scope = c.scope(d);
-    var segments: std.ArrayList(ids.Symbol) = .empty;
-    var found: std.ArrayList(struct { tok: u32, home: *const Crate, name: Str }) = .empty;
-    while (i < end - 1) {
-        segments.clearRetainingCapacity();
-        const outer = i;
-        while (i < end - 1 and tags[i] == .open_none) i += 1;
-        if (i == end - 1) return c.fault(at, .invalid_attribute, "derive path");
-        const inner = i;
-        const global = tags[i] == .colon_colon;
-        if (global) i += 1;
+/// The macros that a derive names, in order.
+const Named = struct {
+    v: tt.View,
+    i: u32,
+    end: u32,
+    segments: std.ArrayList(ids.Symbol) = .empty,
+
+    const Macro = struct { tok: u32, found: ?Def };
+
+    fn init(v: tt.View, args: tree.Range) error{InvalidDerive}!Named {
+        const start = @backingInt(args.start);
+        const end = @backingInt(args.end);
+        if (start >= end or end - start < 2 or v.tokens.tags[start] != .l_paren or v.mate(start) != end - 1) return error.InvalidDerive;
+        return .{ .v = v, .i = start + 1, .end = end - 1 };
+    }
+
+    fn next(n: *Named, c: *Crate, scope: Def) !?Macro {
+        const tags = n.v.tokens.tags;
+        const end = n.end;
+        if (n.i >= end) return null;
+        n.segments.clearRetainingCapacity();
+        const outer = n.i;
+        while (n.i < end and tags[n.i] == .open_none) n.i += 1;
+        if (n.i == end) return error.InvalidDerivePath;
+        const inner = n.i;
+        const global = tags[n.i] == .colon_colon;
+        if (global) n.i += 1;
         while (true) {
-            if (i >= end - 1 or !tt.ident(tags[i])) return c.fault(at, .invalid_attribute, "derive path");
-            try segments.append(c.a, try c.intern(v.word(i)));
-            i += 1;
-            if (i >= end - 1 or tags[i] != .colon_colon) break;
-            i += 1;
+            if (n.i >= end or !tt.ident(tags[n.i])) return error.InvalidDerivePath;
+            try n.segments.append(c.a, try c.intern(n.v.word(n.i)));
+            n.i += 1;
+            if (n.i >= end or tags[n.i] != .colon_colon) break;
+            n.i += 1;
         }
-        const tok = i - 1;
+        const tok = n.i - 1;
         var open = inner;
         while (open > outer) {
             open -= 1;
-            if (v.mate[open] != i) return c.fault(at, .invalid_attribute, "derive path");
-            i += 1;
+            if (n.v.mate(open) != n.i) return error.InvalidDerivePath;
+            n.i += 1;
         }
-        if (i < end - 1 and tags[i] != .comma) return c.fault(at, .invalid_attribute, "derive separator");
-        i += 1;
+        if (n.i < end and tags[n.i] != .comma) return error.InvalidDeriveSeparator;
+        n.i += 1;
         const collect = @import("../collect.zig");
-        const site = collect.definition(c, v.tokens.context(inner + @as(u32, @intFromBool(global))));
-        const r = collect.markedPath(c, scope, site, segments.items, global);
-        if (r == null or r.?.res != .def or r.?.unresolved != 0) {
+        const site = collect.definition(c, n.v.tokens.context(inner + @as(u32, @intFromBool(global))));
+        const r = collect.markedPath(c, scope, site, .attribute, n.segments.items, if (global) c.absolute(n.v.tokens.editionAt(inner)) else .scope) orelse return .{ .tok = tok, .found = null };
+        return .{ .tok = tok, .found = if (r.res == .def and r.unresolved == 0) r.res.def else null };
+    }
+};
+
+/// Whether a macro that the derive `at` names claims the attribute `name`. Null while one of them has no meaning yet.
+pub fn claims(c: *Crate, scope: Def, at: Place, name: ids.Symbol) !?bool {
+    var unknown = false;
+    // `list` reports what is wrong with the derive.
+    var named = Named.init(c.view(at.buffer), c.ast(at.buffer).as(.attr, at.node).args) catch return false;
+    while (named.next(c, scope) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    }) |x| {
+        const m = x.found orelse {
+            unknown = true;
+            continue;
+        };
+        for (@import("../proc.zig").helpersOf(c, m) orelse continue) |helper| if (helper == name) return true;
+    }
+    return if (unknown) null else false;
+}
+
+/// `copy`: whether this list or one before it derives Copy.
+fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const: bool, copy: *bool) !void {
+    const v = c.view(at.buffer);
+    const scope = c.scope(d);
+    var found: std.ArrayList(struct { tok: u32, home: *const Crate, name: Str }) = .empty;
+    var named = Named.init(v, args) catch return c.fault(at, .invalid_attribute, "derive");
+    while (named.next(c, scope) catch |err| switch (err) {
+        error.InvalidDerivePath => return c.fault(at, .invalid_attribute, "derive path"),
+        error.InvalidDeriveSeparator => return c.fault(at, .invalid_attribute, "derive separator"),
+        else => |e| return e,
+    }) |x| {
+        const tok = x.tok;
+        const m = x.found orelse {
             try c.fault(at, .unresolved_macro, v.word(tok));
             continue;
-        }
-        const m = r.?.res.def;
+        };
         const h = c.home(m);
         const key = h.metadata.items[m.index].builtin orelse {
             if (try walk.derive(d, at, m, v.origin(tok))) continue;
@@ -284,7 +325,8 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
     const zs = try c.intern("__Sized");
     const source = c.view(p.buffer);
     var copied = spans.items;
-    for (v.tokens.text, origins, v.tokens.starts.?, 0..) |s, *o, offset, i| {
+    for (v.tokens.text.all, origins, 0..) |s, *o, i| {
+        const offset = v.tokens.starts.?.at(i);
         // User tokens can spell any of the compiler's private bindings.
         if (copied.len != 0 and copied[0].offset == offset) {
             o.* = source.origin(@backingInt(copied[0].token));
@@ -300,7 +342,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
         try c.direct.put(a, .{ .buffer = target, .token = @intCast(i) }, def);
     }
     if (copied.len != 0) return error.InvalidDeriveSpan;
-    return .{ .tags = v.tokens.tags, .text = v.tokens.text, .origin = origins, .edition = origin.edition };
+    return .{ .tags = v.tokens.tags, .text = v.tokens.text, .origin = .{ .loose = origins }, .edition = origin.edition };
 }
 
 fn stateBound(h: *const Crate, method: Def) !Def {
@@ -317,7 +359,7 @@ fn stateBound(h: *const Crate, method: Def) !Def {
     var buf: [16]ids.Symbol = undefined;
     if (q.segments.len == 0 or q.segments.len > buf.len) return error.HashState;
     const seg = h.segments(.{ .buffer = p.buffer, .node = path }, &buf);
-    const r = h.table.resolve(h.scope(method), .types, seg, q.global == .yes) orelse return error.HashState;
+    const r = h.table.resolve(h.scope(method), .types, seg, h.start(.{ .buffer = p.buffer, .node = path })) orelse return error.HashState;
     if (r.unresolved != 0 or r.res != .def) return error.HashState;
     return r.res.def;
 }
@@ -365,11 +407,11 @@ test "rust.builtin ten field expansion" {
     const fast = @import("builtin").mode == .fast;
     const n = if (fast) 4096 else 1;
     const warm = try derive(&c, &c, d, "Clone", origin, false, false);
-    try t.expectEqual(10, std.mem.countScalar(ids.Symbol, warm.text, try c.intern("dup")) - 1);
+    try t.expectEqual(10, std.mem.countScalar(ids.Symbol, warm.text.all, try c.intern("dup")) - 1);
     // A type that is Copy is read in one piece. Its fields are only checked, as they are not const in a const impl.
     const whole = try derive(&c, &c, d, "Clone", origin, true, true);
-    try t.expectEqual(1, std.mem.countScalar(ids.Symbol, whole.text, try c.intern("dup")));
-    try t.expectEqual(11, std.mem.countScalar(ids.Symbol, whole.text, try c.intern("__is")));
+    try t.expectEqual(1, std.mem.countScalar(ids.Symbol, whole.text.all, try c.intern("dup")));
+    try t.expectEqual(11, std.mem.countScalar(ids.Symbol, whole.text.all, try c.intern("__is")));
     const start = now();
     for (0..n) |_| {
         const tokens = try derive(&c, &c, d, "Clone", origin, false, false);
@@ -391,7 +433,7 @@ fn singlePath(h: *const Crate, owner: Def, p: Place, n: tree.Index) ?Def {
     const q = t.as(.path, n);
     if (q.segments.len != 1 or q.qself != .none) return null;
     const sym = h.symbol(p, t.token(t.list(q.segments)[0]));
-    const r = h.table.resolve(h.scope(owner), .types, &.{sym}, q.global == .yes) orelse return null;
+    const r = h.table.resolve(h.scope(owner), .types, &.{sym}, h.start(.{ .buffer = p.buffer, .node = n })) orelse return null;
     return if (r.res == .def and r.unresolved == 0) r.res.def else null;
 }
 

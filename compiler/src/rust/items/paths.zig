@@ -114,6 +114,8 @@ pub fn args(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, pref
         const n = if (at < stop) nodes[at] else Index.none;
         const region = n != .none and tr.tag(n) == .lifetime;
         if (p.sort == .region and !region) {
+            // Only a type's own name may leave them out: what a trait's item borrows from is not to be seen there.
+            if (q.kind(target) == .assoc_type) return q.fail(d, "E0107");
             all[i] = .of(.region, try lo.lifetime(q, d, c, .none));
             continue;
         }
@@ -486,7 +488,7 @@ pub fn path(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         };
     }
     for (segments[pos..]) |seg| {
-        const sym = src.tokens.text[@backingInt(src.tree.token(seg))];
+        const sym = src.tokens.text.at(@backingInt(src.tree.token(seg)));
         const m = if (qualified) |r0| try member(q, d, r0, sym) else try inferred(q, d, subject, sym, self_owner);
         // A body infers the lifetimes that a declaration must name.
         if (c.holes == null and c.output != @as(?ty.Region, .re_erased) and try uninferred(q, d, m.args)) return q.fail(d, "E0212");

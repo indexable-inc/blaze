@@ -40,7 +40,19 @@ pub fn collect(facts: *Facts, solver: anytype, h: *const hir.Body, t: *const typ
     for (h.exprs, 0..) |node, i| {
         const e: E = @fromBackingInt(@as(u32, @intCast(i)));
         const steps = w.adjustments(e);
-        if (steps.len != 0 and steps[0].kind == .borrow) try w.based(e, steps[0].kind.borrow.mutability);
+        if (steps.len != 0) switch (steps[0].kind) {
+            .borrow => |b| try w.based(e, b.mutability),
+            // `Deref::deref(&e)`.
+            .deref => |by| if (by) |mut| try w.based(e, mut),
+            else => {},
+        };
+        if (t.resolution[i] == .item) switch (node) {
+            .unary, .index => if (facts.projected.get(t.resolution[i].item.def)) |mut| {
+                const v = if (node == .index) node.index.value else node.unary.value;
+                if (w.adjustments(v).len == 0) try w.based(v, mut);
+            },
+            else => {},
+        };
         switch (node) {
             .match => |m| for (h.list(m.arms)) |arm| {
                 if (!try w.lends(m.value, arm.pat, false)) break;
@@ -91,6 +103,7 @@ fn examine(q: *Worker, d: ids.Def) anyerror!bool {
     var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.a);
     defer arena.deinit();
     const a = arena.allocator();
+    q.whole(d);
     const h = try bodies.lower(a, home, d, home.symbols);
     const local = try a.create(ty.Types.Local);
     try local.init(a);
@@ -107,7 +120,7 @@ fn examine(q: *Worker, d: ids.Def) anyerror!bool {
 fn Search(comptime S: type) type {
     return struct {
         const W = @This();
-        const limit = 128;
+        const limit = @import("../../nesting.zig").limit;
         facts: *Facts,
         solver: S,
         h: *const hir.Body,
@@ -575,7 +588,7 @@ pub const Promotions = struct {
         const p = g.Place.of(@fromBackingInt(1));
         // The value names no local, so the same tables build it in a body of its own.
         var claims: std.ArrayList(g.Claim) = .empty;
-        var made = std.meta.Child(@TypeOf(s)){ .forever = true, .facts = s.facts, .promotions = self.*, .a = s.a, .h = s.h, .t = s.t, .ts = s.ts, .overflow = false, .annotations = s.annotations, .map = &.{}, .labels = &.{}, .depth = s.depth, .claims = &claims };
+        var made = std.meta.Child(@TypeOf(s)){ .forever = true, .facts = s.facts, .promotions = self.*, .a = s.a, .h = s.h, .t = s.t, .ts = s.ts, .overflow = false, .annotations = s.annotations, .depth = s.depth, .claims = &claims };
         _ = try made.block();
         _ = try made.local(t, true, .empty, o);
         _ = try made.local(pointee, false, .empty, s.h.expr_origins[@backingInt(e)]);

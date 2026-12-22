@@ -42,6 +42,7 @@ pub const Fakes = struct {
         try f.places.append(s.a, p);
     }
     pub fn take(f: *Fakes, s: anytype, o: hir.Origin) !void {
+        f.loans.clearRetainingCapacity();
         for (f.places.items) |p| {
             const t = try g.placeType(s.ts, s.locals.items, s.projections.items, p);
             // It is gone before codegen, so it needs no storage.

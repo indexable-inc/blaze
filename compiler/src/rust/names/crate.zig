@@ -70,28 +70,56 @@ pub const Options = struct {
     cfg: @import("cfg.zig").Set = .{},
     env: []const builtin.Env = &.{},
     outputs: []const Proc = &.{},
+    /// The system libraries that its build script wanted and that are not here: the crate can be checked, not linked.
+    without: []const Str = &.{},
     /// Without one, a call of a procedural macro stays a gap.
     expander: ?proc_mod.Expander = null,
     /// Shared by the crates one thread builds in turn. A crate without one makes its own in its arena.
     lane: ?*Lane = null,
 };
 const Item = struct { name: Symbol, def: Def };
+
+pub const Lack = struct { crate: Str, library: Str };
+/// The system libraries that `roots` and all that they depend on would need to be linked and that are not here. Each
+/// is named once, with the crate nearest to it.
+pub fn without(a: A, roots: []const *const Crate) ![]const Lack {
+    const Walk = struct {
+        a: A,
+        seen: std.AutoHashMapUnmanaged(*const Crate, void) = .empty,
+        found: std.StringArrayHashMapUnmanaged(Str) = .empty,
+
+        fn visit(w: *@This(), c: *const Crate) !void {
+            if ((try w.seen.getOrPut(w.a, c)).found_existing) return;
+            for (c.options.deps) |dep| try w.visit(dep.crate);
+            for (c.options.without) |library| {
+                const slot = try w.found.getOrPut(w.a, library);
+                if (!slot.found_existing) slot.value_ptr.* = c.options.name;
+            }
+        }
+    };
+    var w: Walk = .{ .a = a };
+    for (roots) |c| try w.visit(c);
+    const out = try a.alloc(Lack, w.found.count());
+    for (out, w.found.keys(), w.found.values()) |*to, library, crate| to.* = .{ .crate = crate, .library = library };
+    return out;
+}
 const Map = @import("../map.zig").Map;
 const List = std.ArrayList;
 const Slice = struct { start: usize = 0, len: usize = 0 };
 const Key = struct { owner: Def, name: Symbol };
-const BufferData = struct { tokens: tt.View, src: Str };
+const Text = @import("text.zig").Text;
+const Sparse = @import("../../store/sparse.zig").Sparse;
 
 pub const Spot = struct {
     file: Str,
-    bytes: Str,
+    text: *const Text,
     offset: u32,
     /// Bytes of the token there.
     len: usize,
     expanded: bool,
 
     pub fn line(s: Spot) u32 {
-        return @intCast(1 + std.mem.countScalar(u8, s.bytes[0..s.offset], '\n'));
+        return s.text.line(s.offset);
     }
 };
 
@@ -110,13 +138,19 @@ pub const Crate = struct {
     /// Some type here is `blaze::linear` or `blaze::must_handle`.
     obligations: bool = false,
     bytes: usize = 0,
+    /// Names the text of the files that macros read inside another macro's arguments. No buffer shows that text.
+    included: [32]u8 = @splat(0),
     total: usize = 0,
     resolved: usize = 0,
     buffers: List(defs.Source) = .empty,
-    data: List(BufferData) = .empty,
+    /// Of each buffer: where the other end of each delimiter is.
+    mates: List(@FieldType(tt.View, "mates")) = .empty,
+    /// Of the buffers that were read from a file, by the crate or by `include!`.
+    texts: Map(ids.Buffer, Text) = .empty,
     rows: std.MultiArrayList(defs.Row) = .empty,
-    /// Most definitions share `plain`.
+    /// Without `places` once the crate is built: those are in `written`. Most definitions share one.
     metadata: List(*attrs_mod.Attrs) = .empty,
+    written: Sparse([]const Place) = .{},
     langs: List(Item) = .empty,
     diagnostics: List(Item) = .empty,
     issues: List(defs.Fault) = .empty,
@@ -132,10 +166,9 @@ pub const Crate = struct {
     traits: Map(Def, []const Def) = .empty,
     /// By crate number: the crates whose definitions this one can name.
     foreign: List(?*const Crate) = .empty,
-    /// By crate number: whether a program with this crate holds that one. A crate of procedural macros runs
-    /// while this one is compiled, so neither its impls nor those of what it uses are here.
-    linked: List(bool) = .empty,
-    /// Its functions are procedural macros.
+    /// Which of `foreign` a program of this crate holds: not what a crate of procedural macros uses to run.
+    loaded: List(bool) = .empty,
+    /// It has procedural macros, so a crate that uses it gets nothing else of it.
     procedural: bool = false,
     matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
     emitted: @import("builtin/scope.zig").Emitted = .{},
@@ -172,28 +205,25 @@ pub const Crate = struct {
         const id = @backingInt(other.options.id);
         if (id < c.foreign.items.len) if (c.foreign.items[id]) |prev| {
             if (prev != other) return error.InvalidDependency;
-            if (c.linked.items[id] or other.procedural) return;
+            // What a macro crate used first can be a dependency of its own.
+            if (c.loaded.items[id] or other.procedural) return;
         };
         const len = @max(id + 1, c.foreign.items.len, other.foreign.items.len);
         try c.foreign.appendNTimes(c.a, null, len - c.foreign.items.len);
-        try c.linked.appendNTimes(c.a, false, len - c.linked.items.len);
+        try c.loaded.appendNTimes(c.a, false, len - c.loaded.items.len);
         c.foreign.items[id] = other;
+        c.loaded.items[id] = !other.procedural;
         for (other.foreign.items, 0..) |x, i| if (x) |crate| {
             c.foreign.items[i] = crate;
+            if (!other.procedural and other.loaded.items[i]) c.loaded.items[i] = true;
         };
-        if (!other.procedural) {
-            c.linked.items[id] = true;
-            for (other.linked.items, 0..) |x, i| if (x) {
-                c.linked.items[i] = true;
-            };
-        }
         try c.table.borrow(&other.table);
     }
 
     /// Whether the impls of `other` count here: it is this crate, one that it uses, or a library.
     pub fn sees(c: *const Crate, other: ids.Crate) bool {
         const i = @backingInt(other);
-        if (other == c.options.id or (i < c.linked.items.len and c.linked.items[i])) return true;
+        if (other == c.options.id or (i < c.loaded.items.len and c.loaded.items[i])) return true;
         for (c.options.libraries) |lib| if (lib.options.id == other) return true;
         return false;
     }
@@ -201,7 +231,7 @@ pub const Crate = struct {
     /// Whether rustc would load the crate of `d` here. One session holds the crates of many programs, and their
     /// impls for `[T]` or `str` are all in one index: a crate without `alloc` has no `to_vec`.
     pub fn links(c: *const Crate, d: Def) bool {
-        return d.owner() == c.options.id or (d.crate < c.linked.items.len and c.linked.items[d.crate]);
+        return d.owner() == c.options.id or (d.crate < c.loaded.items.len and c.loaded.items[d.crate]);
     }
 
     pub fn externalCrate(c: *Crate, name: Symbol) !?Def {
@@ -272,7 +302,8 @@ pub const Crate = struct {
         return h.edges[r.start..][0..r.len];
     }
     pub fn attrs(c: *const Crate, d: Def) []const Place {
-        return c.home(d).metadata.items[d.index].places;
+        const h = c.home(d);
+        return h.written.get(d.index) orelse h.metadata.items[d.index].places;
     }
     pub fn gated(c: *const Crate, item: Def) bool {
         return c.needs(item) != null;
@@ -296,13 +327,13 @@ pub const Crate = struct {
         return c.buffers.items;
     }
     pub fn view(c: *const Crate, b: ids.Buffer) tt.View {
-        return c.data.items[@backingInt(b)].tokens;
+        return .{ .tokens = c.buffers.items[@backingInt(b)].tokens, .symbols = c.symbols, .buffer = b, .mates = c.mates.items[@backingInt(b)] };
     }
     pub fn ast(c: *const Crate, b: ids.Buffer) *const tree.Tree {
         return &c.sources()[@backingInt(b)].tree;
     }
     pub fn symbol(c: *const Crate, p: Place, t: tree.Token) Symbol {
-        return c.view(p.buffer).tokens.text[@backingInt(t)];
+        return c.view(p.buffer).tokens.text.at(@backingInt(t));
     }
     pub fn intern(c: *const Crate, s: Str) !Symbol {
         return try c.symbols.intern(s);
@@ -327,10 +358,10 @@ pub const Crate = struct {
             before = @backingInt(at.buffer);
             if (@backingInt(at.buffer) >= c.sources().len) return error.InvalidOffset;
             const src = &c.sources()[@backingInt(at.buffer)];
-            if (src.from != .call or c.builtins.files.contains(at.buffer)) return at;
-            if (src.tokens.origin) |origins| {
-                if (at.token >= origins.len) return error.InvalidOffset;
-                const o = origins[at.token];
+            if (src.from != .call or c.texts.contains(at.buffer)) return at;
+            if (src.tokens.origin.len()) |n| {
+                if (at.token >= n) return error.InvalidOffset;
+                const o = src.tokens.origin.at(at.token);
                 // An argument is older than the call. A buffer that is not is another crate's: `core`'s `macro mir` wrote the token.
                 if (o.context == .root and @backingInt(o.span.buffer) < @backingInt(at.buffer)) {
                     at = o.span;
@@ -347,14 +378,13 @@ pub const Crate = struct {
         const token = first orelse if (place.node != .none) @backingInt(c.ast(place.buffer).token(place.node)) else return null;
         const at = c.whence(place.buffer, token) catch |err| return if (err == error.InvalidOffset) null else err;
         const src = &c.sources()[@backingInt(at.buffer)];
-        if (src.from == .call) return null;
+        const written = c.texts.getPtr(at.buffer) orelse return null;
         const starts = src.tokens.starts orelse return null;
-        const bytes = c.data.items[@backingInt(at.buffer)].src;
-        if (at.token >= starts.len or starts[at.token] >= bytes.len) return null;
+        if (at.token >= starts.len() or starts.at(at.token) >= written.len) return null;
         // An argument is where the person wrote it, whatever macro it went through.
         const o = c.view(place.buffer).origin(token);
         const added = place.buffer != at.buffer and (o.context != .root or o.span.buffer == place.buffer);
-        return .{ .file = src.from.file, .bytes = bytes, .offset = starts[at.token], .len = c.view(at.buffer).word(at.token).len, .expanded = added };
+        return .{ .file = written.file, .text = written, .offset = starts.at(at.token), .len = c.view(at.buffer).word(at.token).len, .expanded = added };
     }
     pub fn faults(c: *const Crate) []const defs.Fault {
         return c.issues.items;
@@ -403,13 +433,31 @@ pub const Crate = struct {
         return (c.builtins.attributes.opaque_owners.get(alias) orelse return &.{}).items;
     }
     pub fn traitsInScope(c: *const Crate, p: Place) []const Def {
-        return c.traits.get(c.scope(c.owners.get(p) orelse return &.{})) orelse &.{};
+        return c.traits.get(c.scopeAt(p) orelse return &.{}) orelse &.{};
+    }
+    /// The module, or block with items, whose names the item or block at `p` sees.
+    pub fn scopeAt(c: *const Crate, p: Place) ?Def {
+        return c.scope(c.owners.get(p) orelse return null);
     }
     pub fn fault(c: *Crate, p: Place, code: defs.Code, msg: Str) !void {
         try c.issues.append(c.a, .{ .place = p, .token = c.ast(p.buffer).token(p.node), .code = code, .text = msg });
     }
+    /// Refuse the predicates that a `cfg` at `p` asked without the feature for them.
+    pub fn gate(c: *Crate, p: Place, asked: *const @import("cfg.zig").Needs) !void {
+        var each = @constCast(asked).iterator();
+        while (each.next()) |x| {
+            const token: tree.Token = @fromBackingInt(x.value.*);
+            const name = @tagName(x.key);
+            const feature = try c.symbols.intern(name);
+            if (c.enables(feature) or @import("stability.zig").allowed(c, p, token, feature)) continue;
+            // An item's attributes can be read more than once.
+            for (c.issues.items) |f| {
+                if (f.code == .feature_gate and std.meta.eql(f.place, p) and f.token == token) break;
+            } else try c.issues.append(c.a, .{ .place = p, .token = token, .code = .feature_gate, .text = name });
+        }
+    }
     pub fn record(c: *Crate, p: Place, r: defs.Partial) !void {
-        const old = try c.owners.record(c.a, p, c.ast(p.buffer).rows.len, r);
+        const old = try c.owners.record(c.work, p, c.ast(p.buffer).len(), r);
         const tag = c.ast(p.buffer).tag(p.node);
         if (tag == .path or tag == .use_tree) {
             if (old == null) c.total += 1 else if (old.?.res != .err) c.resolved -= 1;
@@ -431,7 +479,7 @@ pub const Crate = struct {
         var d = owner;
         // A body can still name its generics. An item declared inside it cannot.
         while (kinds[d.index] == .module and rows.items(.name)[d.index] == .empty and d != c.table.root) {
-            if (c.table.blockBinding(d, ns, name)) return if (c.table.resolve(d, ns, &.{name}, false)) |r| r.res else null;
+            if (c.table.blockBinding(d, ns, name)) return if (c.table.resolve(d, ns, &.{name}, .scope)) |r| r.res else null;
             d = parents[d.index];
         }
         while (kinds[d.index] != .module) : (d = parents[d.index]) {
@@ -444,7 +492,7 @@ pub const Crate = struct {
             })
                 return if (ns == .values) .{ .self_constructor = d } else .{ .self_type = d };
         }
-        if (c.table.resolve(d, ns, &.{name}, false)) |r| return r.res;
+        if (c.table.resolve(d, ns, &.{name}, .scope)) |r| return r.res;
         if (ns == .types and !std.mem.eql(u8, c.text(name), "never")) {
             if (std.meta.stringToEnum(@import("defs.zig").Prim, c.text(name))) |prim| return .{ .prim = prim };
             return defs.integerName(c.text(name));
@@ -456,6 +504,26 @@ pub const Crate = struct {
         const list = t.list(t.as(.path, p.node).segments);
         for (list, 0..) |n, i| buf[i] = c.symbol(p, t.token(n));
         return buf[0..list.len];
+    }
+    /// Where the path at `p` begins.
+    pub fn start(c: *const Crate, p: Place) imports.Start {
+        const t = c.ast(p.buffer);
+        const q = t.as(.path, p.node);
+        if (q.global != .yes) return .scope;
+        const colons = if (q.qself == .none) @backingInt(t.token(p.node)) else @backingInt(t.token(t.list(q.segments)[0])) - 1;
+        return c.absolute(c.view(p.buffer).tokens.editionAt(colons));
+    }
+    /// Where a path begins after a `::` of `edition`.
+    pub fn absolute(c: *const Crate, edition: ids.Edition) imports.Start {
+        if (edition != .rust2015) return .@"extern";
+        return if (c.options.edition == .rust2015) .root else .root_or_extern;
+    }
+    /// Where a `use` begins, by its first prefix. Edition 2015 writes no `::` for the root.
+    pub fn useStart(c: *const Crate, p: Place) imports.Start {
+        const t = c.ast(p.buffer);
+        const q = t.as(.path, p.node);
+        if (q.global == .yes or q.segments.len == 0) return c.start(p);
+        return if (c.view(p.buffer).tokens.editionAt(@backingInt(t.token(t.list(q.segments)[0]))) == .rust2015) c.absolute(.rust2015) else .scope;
     }
     /// The expansion that wrote a block's first token.
     fn wrote(c: *const Crate, block: Def) ids.Context {
@@ -481,7 +549,7 @@ pub const Crate = struct {
         return c.intern(marked);
     }
     pub fn resolvePath(c: *Crate, owner: Def, p: Place, ns: defs.Namespace, first: ?defs.Res) !defs.Partial {
-        try c.owners.put(c.a, p, c.ast(p.buffer).rows.len, owner);
+        try c.owners.put(c.work, p, c.ast(p.buffer).len(), owner);
         const t = c.ast(p.buffer);
         const q = t.as(.path, p.node);
         var small: [16]Symbol = undefined;
@@ -490,7 +558,8 @@ pub const Crate = struct {
         if (q.qself != .none and q.trait_len == 0) {
             return .{ .res = .{ .qualified = .{ .buffer = p.buffer, .node = q.qself } }, .unresolved = q.segments.len };
         }
-        const global = q.global == .yes;
+        const begin = c.start(p);
+        const global = begin != .scope;
         var scope_id = c.scope(owner);
         const tok = t.token(t.list(q.segments)[0]);
         const v = c.view(p.buffer);
@@ -508,12 +577,12 @@ pub const Crate = struct {
                     defer seg[0] = written;
                     const own = seg[0] != written or c.wrote(around) == ctx;
                     if (own and c.table.blockBinding(around, if (seg.len > 1) .types else ns, seg[0])) {
-                        if (c.table.resolve(around, ns, seg, false)) |result| return result;
+                        if (c.table.resolve(around, ns, seg, .scope)) |result| return result;
                     }
                 }
                 if (first) |local| return .{ .res = local };
                 scope_id = h.scope(d);
-                if (!global and ns == .types and seg.len == 1 and c.table.resolve(scope_id, ns, seg, false) == null)
+                if (!global and ns == .types and seg.len == 1 and c.table.resolve(scope_id, ns, seg, .scope) == null)
                     if (std.meta.stringToEnum(defs.Prim, c.text(seg[0]))) |prim| if (prim != .never) return .{ .res = .{ .prim = prim } };
             }
         }
@@ -529,8 +598,8 @@ pub const Crate = struct {
                 if (seg.len == 1 or r != .def or !c.table.isModule(r.def)) return .{ .res = r, .unresolved = @intCast(seg.len - 1) };
             }
         }
-        if (c.table.resolve(scope_id, ns, seg, global)) |r| return r;
-        const problem = c.table.problem(scope_id, ns, seg, global);
+        if (c.table.resolve(scope_id, ns, seg, begin)) |r| return r;
+        const problem = c.table.problem(scope_id, ns, seg, begin);
         if (problem == null and !global and seg.len > 1 and ns != .macros) {
             if (std.meta.stringToEnum(@import("defs.zig").Prim, c.text(seg[0]))) |prim| if (prim != .never) return .{ .res = .{ .prim = prim }, .unresolved = @intCast(seg.len - 1) };
         }
@@ -541,12 +610,15 @@ pub const Crate = struct {
         const d = try Def.init(c.options.id, @intCast(c.rows.len));
         try c.rows.append(c.work, r);
         try c.sites.append(c.work, c.current);
-        const own: *attrs_mod.Attrs = if (std.meta.eql(m, plain)) @constCast(&plain) else try c.a.create(attrs_mod.Attrs);
-        if (own != &plain) own.* = m;
-        try c.metadata.append(c.work, own);
+        try c.metadata.append(c.work, if (std.meta.eql(m, plain)) @constCast(&plain) else own: {
+            const own = try c.work.create(attrs_mod.Attrs);
+            own.* = m;
+            break :own own;
+        });
+        if (m.procedural != null) c.procedural = true;
         if (m.lang) |s| try c.langs.append(c.a, .{ .name = s, .def = d });
         if (m.diagnostic) |s| try c.diagnostics.append(c.a, .{ .name = s, .def = d });
-        try c.owners.put(c.a, r.place, c.ast(r.place.buffer).rows.len, d);
+        try c.owners.put(c.work, r.place, c.ast(r.place.buffer).len(), d);
         return d;
     }
     pub fn parse(c: *Crate, v: tt.View, src: Str, from: @FieldType(defs.Source, "from"), kind: entry.Entry) !Place {
@@ -586,12 +658,14 @@ pub const Crate = struct {
     pub fn source(c: *Crate, parsed: files_mod.Parsed, from: @FieldType(defs.Source, "from")) !Place {
         var tokens = parsed.view;
         tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+        tokens.tokens = try tokens.tokens.keep(c.a);
         const kept = parsed.tree;
         const src = parsed.src;
         const p: Place = .{ .buffer = tokens.buffer, .node = parsed.node };
         try c.buffers.append(c.work, .{ .tokens = tokens.tokens, .tree = kept, .from = from });
-        try c.data.append(c.work, .{ .tokens = tokens, .src = src });
-        try c.owners.addBuffer(c.a, kept.rows.capacity);
+        try c.mates.append(c.work, tokens.mates);
+        if (from == .file) try c.texts.put(c.a, tokens.buffer, try .of(c.a, from.file, src));
+        try c.owners.addBuffer(c.work, kept.capacity());
         c.bytes += src.len;
         for (kept.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
         if (from == .call) try c.outputs.put(c.work, from.call, p);
@@ -600,10 +674,17 @@ pub const Crate = struct {
     /// Leave the lane: what later stages read moves to `c.a` at its exact size.
     fn settle(c: *Crate) !void {
         try c.table.settle(c.a);
+        try c.owners.settle(c.a);
         c.rows = try exact(defs.Row, c.a, c.rows, 0);
-        c.metadata = .fromOwnedSlice(try c.a.dupe(*attrs_mod.Attrs, c.metadata.items));
+        const all = c.metadata.items;
+        var n: usize = 0;
+        for (all) |m| n += @intFromBool(m.places.len != 0);
+        var places: Sparse([]const Place).Builder = try .init(c.a, all.len, n);
+        for (all, 0..) |m, i| if (m.places.len != 0) places.put(@intCast(i), m.places);
+        c.written = places.finish();
+        c.metadata = .fromOwnedSlice(try attrs_mod.Attrs.share(c.a, c.work, all));
         c.buffers = .fromOwnedSlice(try c.a.dupe(defs.Source, c.buffers.items));
-        c.data = .fromOwnedSlice(try c.a.dupe(BufferData, c.data.items));
+        c.mates = .fromOwnedSlice(try c.a.dupe(std.meta.Child(@TypeOf(c.mates.items)), c.mates.items));
         c.outputs = try c.outputs.clone(c.a);
         c.params = try c.params.clone(c.a);
         c.sites = .empty;
@@ -641,7 +722,7 @@ pub const Crate = struct {
                 var traits_list: List(Def) = .empty;
                 for (c.table.names(d)) |key| {
                     if (key.ns != .types) continue;
-                    const res = c.table.resolve(d, .types, &.{key.name}, false) orelse continue;
+                    const res = c.table.resolve(d, .types, &.{key.name}, .scope) orelse continue;
                     if (res.res == .def and c.row(res.res.def).kind == .trait) try traits_list.append(c.a, res.res.def);
                 }
                 if (i != 0 and c.rows.items(.name)[i] == .empty) {
@@ -680,12 +761,12 @@ pub fn build(a: A, o: Options) !Crate {
     var own: Lane = .init(a);
     defer own.deinit();
     const lane = o.lane orelse &own;
-    defer _ = lane.work.reset(.free_all);
+    defer lane.work.reset(0);
     const work = lane.work.allocator();
     // Another thread may still hold a file of this crate when the crate is done.
     const files = try a.create(files_mod.Files);
     files.* = .{ .a = a, .symbols = o.symbols, .edition = o.edition, .cfg = o.cfg, .read = o.read, .queue = o.queue };
-    var c: Crate = .{ .a = a, .scratch = &lane.scratch, .work = work, .files = files, .options = o, .symbols = o.symbols, .table = try .init(work, o.symbols, root, o.edition) };
+    var c: Crate = .{ .a = a, .scratch = &lane.scratch, .work = work, .files = files, .options = o, .symbols = o.symbols, .table = try .init(work, o.symbols, root) };
     c.table.prelude = o.prelude;
     for (o.deps) |dep| {
         const other = dep.crate;
@@ -785,7 +866,7 @@ test "rust.names prelude, module attributes, opaque expressions and exported con
     try std.testing.expect(c.lookup(c.table.prelude.?, .values, try c.intern("Arg")) != null);
 }
 
-test "rust.names a const closure needs its feature before the blaze edition" {
+test "rust.names a const closure and an unstable cfg need their feature" {
     const fixture = struct {
         threadlocal var text: Str = "";
         fn read(_: A, _: Str) anyerror!Str {
@@ -798,6 +879,13 @@ test "rust.names a const closure needs its feature before the blaze edition" {
         .{ ids.Edition.rust2024, "#![feature(const_closures)] " ++ plain, 0 },
         .{ ids.Edition.blaze, plain, 0 },
         .{ ids.Edition.rust2024, "fn f() { let x = const { || {} }; }", 0 },
+        .{ ids.Edition.rust2024, "#[cfg(version(\"1.42\"))] fn f() {} #[cfg(any(true, target(os = \"x\")))] fn g() {}", 2 },
+        .{ ids.Edition.rust2024, "#[cfg(not(version(\"1.42\")))] fn f() {} struct A { #[cfg_attr(false, x)] a: u8, #[cfg(fmt_debug = \"full\")] b: u8 }", 2 },
+        .{ ids.Edition.rust2024, "macro_rules! m { () => { #[cfg(target_object_format = \"elf\")] fn f() {} } } m!{}", 1 },
+        .{ ids.Edition.rust2024, "#[cfg(ub_checks)] fn f() {} #[cfg(overflow_checks)] fn g() {}", 2 },
+        .{ ids.Edition.rust2024, "#[cfg(false)] mod a { #[cfg(version(\"1.42\"))] fn f() {} }", 0 },
+        .{ ids.Edition.rust2024, "#![feature(cfg_version)] #[cfg(version(\"1.42\"))] fn f() {}", 0 },
+        .{ ids.Edition.rust2024, "#![cfg_attr(version(\"1.42\"), feature(cfg_version))] #[cfg(version(\"1\"))] fn f() {}", 0 },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
@@ -834,7 +922,7 @@ test "rust.names builtin dispatch uses declared keys and ignores local shadows" 
     try std.testing.expectEqualStrings("\"sample::nested\"", c.view(@fromBackingInt(2)).word(0));
     var seen = false;
     const buf: ids.Buffer = @fromBackingInt(1);
-    for (0..c.ast(buf).rows.len) |idx| {
+    for (0..c.ast(buf).len()) |idx| {
         const result = c.path(.{ .buffer = buf, .node = @fromBackingInt(@as(u32, @intCast(idx))) }) orelse continue;
         if (result.res == .def) {
             try std.testing.expectEqual(c.langItems()[0].def, result.res.def);
@@ -883,6 +971,50 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
     const legacy = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "legacy", .file = "legacy", .read = fixture.read, .edition = .rust2015, .libraries = &.{&lib} });
     try std.testing.expectEqual(0, legacy.faults().len);
     try std.testing.expectEqual(11, c.sources().len);
+}
+
+test "rust.names a path begins where the edition of the macro that wrote it says" {
+    const t = std.testing;
+    const fixture = struct {
+        var call: Str = "";
+        fn read(a: A, file: Str) !Str {
+            if (!std.mem.eql(u8, file, "m")) return std.mem.concat(a, u8, &.{ "pub struct Own; mod inner { m::", call, "!(); }" });
+            return
+            \\pub struct X;
+            \\#[macro_export] macro_rules! dep { () => { fn d(_: ::m::X) {} } }
+            \\#[macro_export] macro_rules! own { () => { fn o(_: ::Own) {} } }
+            \\#[macro_export] macro_rules! use_dep { () => { mod ud { use m::X; fn f(_: X) {} } } }
+            \\#[macro_export] macro_rules! use_own { () => { mod uo { use Own; fn f(_: Own) {} } } }
+            \\#[macro_export] macro_rules! near { () => { mod n { mod k { pub struct N; } use k::N; fn f(_: N) {} } } }
+            ;
+        }
+    };
+    const Old = enum { neither, caller, macro, both };
+    // Whether rustc accepts it, by which of the two crates is of edition 2015.
+    inline for (.{
+        .{ "dep", .{ .neither = true, .caller = true, .macro = true, .both = false } },
+        .{ "own", .{ .neither = false, .caller = false, .macro = true, .both = true } },
+        .{ "use_dep", .{ .neither = true, .caller = true, .macro = true, .both = false } },
+        .{ "use_own", .{ .neither = false, .caller = false, .macro = true, .both = true } },
+        .{ "near", .{ .neither = true, .caller = true, .macro = false, .both = false } },
+    }) |row| inline for (comptime std.enums.values(Old)) |old| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(Symbols);
+        try syms.init(a);
+        fixture.call = row[0];
+        const of = [_]ids.Edition{ .rust2021, .rust2015 };
+        const m = try a.create(Crate);
+        m.* = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "m", .file = "m", .read = fixture.read, .edition = of[@intFromBool(old == .macro or old == .both)] });
+        try t.expectEqual(0, m.faults().len);
+        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "c", .file = "c", .read = fixture.read, .edition = of[@intFromBool(old == .caller or old == .both)], .deps = &.{.{ .name = "m", .crate = m }} });
+        t.expectEqual(@field(row[1], @tagName(old)), c.faults().len == 0) catch |err| {
+            std.debug.print("{s} with {t} of 2015\n", .{ row[0], old });
+            for (c.faults()) |f| std.debug.print("  {t} {s}\n", .{ f.code, f.text });
+            return err;
+        };
+    };
 }
 
 test "rust.names a printed path replaces only the directory it stands for" {

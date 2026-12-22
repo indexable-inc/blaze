@@ -2,6 +2,8 @@
 //! Tags follow with_api! in the pinned bridge/mod.rs, in declaration order.
 const std = @import("std");
 const b = @import("bridge.zig");
+const nfc = @import("../syntax/nfc.zig");
+const runs = @import("../syntax/lex_runs.zig");
 const S = []const u8;
 const Trees = std.ArrayList(b.Tree);
 const Map = std.StringHashMapUnmanaged;
@@ -52,6 +54,10 @@ pub const Location = struct {
     /// Spans with the same number have the same hygiene. 0 is that of the source as written, 1 to 3 are of the
     /// spans that every call gets, and what macros wrote is above.
     context: u32,
+    /// Tells the call apart from every other call of its crate, for the spans that every call gets. Else 0.
+    call: u64 = 0,
+    /// The span of the macro variable that this token came through, or 0. See `transcribe.Variables`.
+    variable: u32 = 0,
 };
 
 pub const Diagnostic = struct {
@@ -124,10 +130,20 @@ pub const Server = struct {
 
     fn identifier(w: *b.Writer, text: S) !void {
         var valid = text.len != 0;
-        for (text, 0..) |ch, i| {
-            if (ch >= 128) return error.UnsupportedMacroIdentifierNormalization;
-            if (ch != '_' and !std.ascii.isAlphabetic(ch) and !(i != 0 and std.ascii.isDigit(ch))) valid = false;
+        var i: usize = 0;
+        while (i < text.len) {
+            const ch = text[i];
+            const len = if (ch >= 128) wide: {
+                const rune = runs.rune(text[i..]);
+                if (rune.kind != .start and !(i != 0 and rune.kind == .continuation)) valid = false;
+                break :wide rune.len;
+            } else ascii: {
+                if (ch != '_' and !std.ascii.isAlphabetic(ch) and !(i != 0 and std.ascii.isDigit(ch))) valid = false;
+                break :ascii 1;
+            };
+            i += len;
         }
+        if (valid and !try nfc.plain(text)) return error.UnsupportedMacroIdentifierNormalization;
         try w.flag(!valid);
         if (valid) try w.text(text);
     }
@@ -187,6 +203,7 @@ pub const Server = struct {
             const from = s.spans[@backingInt(o.context) - 1];
             loc.parent = from.parent;
             loc.context = from.context;
+            loc.call = from.call;
             loc.source = if (from.source == o.context) span else from.source;
         }
         return loc;
@@ -199,23 +216,39 @@ pub const Server = struct {
 
     /// `rustc_span::Span::to`, and null for two files.
     fn joined(s: *Server, x: b.Span, y: b.Span) !?b.Span {
-        const first = try s.location(x);
-        const second = try s.location(y);
+        var first = try s.location(x);
+        var second = try s.location(y);
         if (!std.mem.eql(u8, first.file, second.file)) return null;
+        var from = try s.origin(x);
+        var to = try s.origin(y);
+        // A token that a macro was given stands for its variable where the other end is of that macro.
         if (first.context != second.context) {
-            // Two contexts that macros made can meet in the variable of a macro that one of them went through,
-            // and the call does not say which tokens did.
-            if (first.context > mixed_context and second.context > mixed_context) return error.UnsupportedBridgeMethod;
-            return if (first.context == 0) y else x;
+            const one = try s.variable(from);
+            const other = try s.variable(to);
+            const own = first.context;
+            if (other != null and other.?.at.context == own) {
+                second, to = .{ other.?.at, other.?.from };
+            } else if (one != null and one.?.at.context == second.context) {
+                first, from = .{ one.?.at, one.?.from };
+            } else if (one != null and other != null and one.?.at.context == other.?.at.context) {
+                first, from = .{ one.?.at, one.?.from };
+                second, to = .{ other.?.at, other.?.from };
+            } else return if (own == 0) y else x;
         }
-        const from = try s.origin(x);
-        const to = try s.origin(y);
         const start = if (second.start < first.start) to else from;
         return try s.derive(.{
             .place = start.place,
             .end = if (second.end > first.end) to.end else from.end,
             .context = start.context,
         });
+    }
+
+    fn variable(s: *const Server, o: Derived) !?struct { at: Location, from: Derived } {
+        if (o.place != o.end or o.place != o.context) return null;
+        const id = s.spans[@backingInt(o.place) - 1].variable;
+        if (id == 0) return null;
+        const span: b.Span = @fromBackingInt(id);
+        return .{ .at = try s.location(span), .from = try s.origin(span) };
     }
 
     fn derive(s: *Server, pair: Derived) !b.Span {
@@ -254,6 +287,12 @@ pub const Server = struct {
             },
         }
         return value;
+    }
+
+    fn made(s: *Server, r: *b.Reader) !b.Tree {
+        const tree = try r.tree();
+        if (tree == .group and tree.group.delimiter == .fragment) return error.InvalidBridgeTag;
+        return s.importTree(tree);
     }
 
     pub fn input(s: *Server, items: []const b.Tree) !b.Stream {
@@ -304,13 +343,19 @@ pub const Server = struct {
                     for (trees) |tree| {
                         var value = tree;
                         if (value == .group) {
+                            if (value.group.delimiter == .fragment) value.group.delimiter = .none;
                             if (value.group.stream) |inner| value.group.stream = try s.expose(@backingInt(inner));
                         }
                         try w.tree(value);
                     }
                 }
             },
-            .ts_from_token_tree => try w.handle(try s.input(&.{try r.tree()})),
+            .ts_from_token_tree => {
+                try s.charge(1);
+                var list = try Trees.initCapacity(s.a, 1);
+                list.appendAssumeCapacity(try s.made(&r));
+                try w.handle(try s.store(list));
+            },
             .ts_concat_trees, .ts_concat_streams => {
                 var list: Trees = .empty;
                 if (!try r.flag()) {
@@ -328,7 +373,7 @@ pub const Server = struct {
                 for (0..@as(usize, @intCast(count))) |_| {
                     if (op == .ts_concat_trees) {
                         try s.charge(1);
-                        try list.append(s.a, try s.importTree(try r.tree()));
+                        try list.append(s.a, try s.made(&r));
                     } else {
                         const index = try s.resolve(try r.handle(b.Stream), true);
                         try s.charge(s.streams.items[index].items.len);
@@ -337,7 +382,7 @@ pub const Server = struct {
                 }
                 try w.handle(try s.store(list));
             },
-            .span_parent, .span_source, .span_byte_range, .span_line, .span_column, .span_file, .span_local_file, .span_source_text => {
+            .span_debug, .span_parent, .span_source, .span_byte_range, .span_line, .span_column, .span_file, .span_local_file, .span_source_text => {
                 const span = try r.handle(b.Span);
                 const loc = try s.location(span);
                 switch (op) {
@@ -346,6 +391,13 @@ pub const Server = struct {
                         if (loc.parent) |id| try w.handle(id);
                     },
                     .span_source => try w.handle(loc.source),
+                    // As rustc writes it. Macros hash it to name what one call makes (defmt), so no two calls of a
+                    // crate have the same: rustc counts bytes over all files, and here the file is in the number.
+                    .span_debug => {
+                        const base = (std.hash.Wyhash.hash(0, loc.file) >> 32) << 28;
+                        const number = if (loc.call != 0) loc.call else loc.context;
+                        try w.text(try std.fmt.allocPrint(s.a, "#{d} bytes({d}..{d})", .{ number, base + loc.start, base + loc.end }));
+                    },
                     .span_byte_range => {
                         try w.number(u64, loc.start);
                         try w.number(u64, loc.end);
@@ -397,7 +449,7 @@ pub const Server = struct {
                 try w.flag(span == null);
                 if (span) |id| try w.handle(id);
             },
-            .ts_expand_expr, .span_debug, .span_start, .span_end, .span_subspan => {
+            .ts_expand_expr, .span_start, .span_end, .span_subspan => {
                 s.refused = @tagName(op);
                 return error.UnsupportedBridgeMethod;
             },
@@ -458,10 +510,40 @@ test "rust.host bridge streams consume handles and validate tracked inputs" {
     for ([_]S{ one ++ three, three ++ one, three ++ "\x05\x00\x00\x00", "\x05\x00\x00\x00" ++ three }, [_]u8{ 3, 3, 3, 5 }) |pair, id| {
         try t.expectEqualSlices(u8, &.{ 0, 0, id, 0, 0, 0 }, try placed.dispatch(try std.mem.concat(arena.allocator(), u8, &.{ join, pair }), &bytes));
     }
-    try t.expectError(error.UnsupportedBridgeMethod, placed.dispatch(join ++ three ++ "\x04\x00\x00\x00", &bytes));
+    const four = "\x04\x00\x00\x00";
+    // Two that macros made: the first, unless one was given to the macro that made the other, or both to one.
+    for ([_][3]u32{ .{ 0, 0, 3 }, .{ 4, 0, 6 }, .{ 0, 3, 7 }, .{ 5, 5, 5 }, .{ 5, 0, 3 } }, [_]u32{ 0, 6, 5, 2, 0 }) |x, context| {
+        places[2].variable = x[0];
+        places[3].variable = x[1];
+        const got = try placed.dispatch(join ++ three ++ four, &bytes);
+        try t.expectEqual(0, got[1]);
+        const id = std.mem.readInt(u32, got[2..6], .little);
+        if (context == 0) try t.expectEqual(x[2], id) else try t.expectEqual(context, (try placed.location(@fromBackingInt(id))).context);
+    }
+    places[2].variable = 0;
+    places[3].variable = 0;
     places[1].file = "g";
     try t.expectEqualSlices(u8, "\x00\x01", try placed.dispatch(join ++ one ++ two, &bytes));
     try t.expectError(error.MacroNeedsPositions, unplaced.dispatch("\x14" ++ one, &bytes));
+    // Two calls at one place differ, and so does one place in two files.
+    var seen: [4]S = undefined;
+    for (&seen, [_]u64{ 7, 8, 7, 7 }, [_]S{ "f", "f", "g", "f" }) |*text, call, file| {
+        places[0].call = call;
+        places[0].file = file;
+        text.* = try arena.allocator().dupe(u8, (try placed.dispatch("\x0e" ++ one, &bytes))[9..]);
+    }
+    try t.expectEqualStrings(seen[0], seen[3]);
+    try t.expect(!std.mem.eql(u8, seen[0], seen[1]) and !std.mem.eql(u8, seen[0], seen[2]));
+    try t.expect(std.mem.startsWith(u8, seen[0], "#7 bytes("));
+    for ([_]S{ "\u{d9e}", "\u{e9}1", "1\u{e9}", "\u{b7}a", "a\u{b7}" }, [_]bool{ true, true, false, false, true }) |name, valid| {
+        var ask = b.Writer{ .rest = try arena.allocator().alloc(u8, 32) };
+        const all_of = ask.rest;
+        try ask.number(u8, @backingInt(Op.symbol_normalize_and_validate_ident));
+        try ask.text(name);
+        const answer = try s.dispatch(all_of[0 .. all_of.len - ask.rest.len], &bytes);
+        try t.expectEqual(!valid, answer[1] != 0);
+        if (valid) try t.expectEqualStrings(name, answer[10..]);
+    }
     try t.expectError(error.UndeclaredMacroPath, s.dispatch("\x01" ++ count ++ "x", &bytes));
     try t.expectError(error.UndeclaredMacroEnvironment, s.dispatch("\x00" ++ count ++ "v\x01", &bytes));
     s.roots = &.{"/root"};

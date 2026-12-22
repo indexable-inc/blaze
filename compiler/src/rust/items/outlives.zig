@@ -7,6 +7,7 @@ const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const outlives = @import("../types/outlives.zig");
 const concat = @import("../types/solve/root.zig").concat;
+const bounds = @import("../types/solve/bounds.zig");
 const Reason = @import("../state.zig").Reason;
 const query = @import("../types/query.zig");
 const Def = @import("../ids.zig").Def;
@@ -256,7 +257,7 @@ fn Checker(comptime Q: type) type {
             } else return error.PredicateParentDepth;
             var i: usize = 0;
             while (i < c.facts.count()) : (i += 1) {
-                if (i == 1024) return error.BoundOverflow;
+                if (i == bounds.long and try bounds.endless(c.ts.allocator(), c.ts, c.q, c.facts.keys())) return error.BoundOverflow;
                 const k = c.ts.get(c.facts.keys()[i]);
                 if (k != .is_trait or k.is_trait.polarity != .positive) continue;
                 for (try c.q.superPredicates(k.is_trait.trait)) |p| {

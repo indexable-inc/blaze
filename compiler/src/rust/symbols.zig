@@ -41,6 +41,7 @@ const words = blk: {
         "link",
         "link_name",
         "link_ordinal",
+        "link_section",
         "linkage",
         "macro_escape",
         "macro_export",
@@ -97,6 +98,7 @@ const words = blk: {
         "stable",
         "test",
         "thread_local",
+        "used",
         "track_caller",
         "unstable",
     };

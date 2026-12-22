@@ -2,6 +2,7 @@
 const std = @import("std");
 const check = @import("../rust/check.zig");
 const names = @import("../rust/names/crate.zig");
+const files = @import("files.zig");
 const paths = @import("../rust/paths.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -73,13 +74,13 @@ pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
         try w.writeAll(": ");
         try sentence(w, line.fault.*);
         try w.writeByte('\n');
-        try show(w, line, line.fault.*);
+        try show(a, w, line, line.fault.*);
     }
     for (open) |line| {
         try w.writeAll("not checked: ");
         try skip(w, line.fault.*);
         try w.writeByte('\n');
-        try show(w, line, null);
+        try show(a, w, line, null);
     }
     if (wrong.len != 0) {
         try w.print("error: could not compile `{s}` due to {d} error{s}\n", .{ name, wrong.len, if (wrong.len == 1) "" else "s" });
@@ -89,6 +90,14 @@ pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
         if (cut != 0) try w.print(" ({d} definitions use something that was refused)", .{cut});
         try w.writeByte('\n');
     }
+}
+
+/// What was checked only as far as anyone can without these. Once for the whole answer.
+pub fn without(w: *Io.Writer, lacks: []const names.Lack) !void {
+    if (lacks.len == 0) return;
+    try w.writeAll("checked without");
+    for (lacks, 0..) |lack, i| try w.print("{s} {s} (for `{s}`)", .{ if (i == 0) "" else ",", lack.library, lack.crate });
+    try w.print(": not on this machine, so {s} link lines are not known, and no program can be built\n", .{if (lacks.len == 1) "its version and" else "their versions and"});
 }
 
 fn sorted(lines: []Line) ![]Line {
@@ -102,14 +111,14 @@ fn sorted(lines: []Line) ![]Line {
     return lines[0..n];
 }
 
-fn show(w: *Io.Writer, line: Line, label: ?check.Fault) !void {
+fn show(a: A, w: *Io.Writer, line: Line, label: ?check.Fault) !void {
     const file = line.file;
     const spot = line.spot orelse return w.print(" --> {s}\n\n", .{file});
-    const start = if (std.mem.lastIndexOfScalar(u8, spot.bytes[0..spot.offset], '\n')) |i| i + 1 else 0;
-    const rest = spot.bytes[start..];
+    const number = spot.line();
+    const start = spot.text.lines[number - 1];
+    const rest = (try spot.text.read(a, files.again))[start..];
     const text = std.mem.trimEnd(u8, rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len], " \t\r");
     const at = spot.offset - start;
-    const number = spot.line();
     const margin = std.fmt.count("{d}", .{number});
     try w.splatByteAll(' ', margin);
     try w.print("--> {s}:{d}:{d}\n", .{ file, number, 1 + width(text[0..@min(at, text.len)]) });
@@ -143,8 +152,11 @@ fn width(text: S) usize {
 
 fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
     switch (f.cause) {
-        .script => try w.writeAll("this crate needs the output of its build script, and no confined run of it is stored"),
-        .names => |code| if (code == .gap) try w.print("blaze does not support this yet ({s})", .{f.reason}) else {
+        .script => {
+            try w.writeAll("this crate needs the output of its build script, ");
+            if (f.left.len == 0) try w.writeAll("and blaze-host-worker, which confines scripts, is not installed beside blaze") else try w.print("which was refused: {s}", .{f.left});
+        },
+        .names => |code| if (code == .gap or code == .missing_library) try sentence(w, f) else {
             try sentence(w, f);
             try w.writeAll(", unless something that is not supported yet defines it");
         },
@@ -178,6 +190,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .recursion_limit => return w.print("this expands without an end in sight ({s})", .{f.reason}),
             .invalid_attribute => return w.print("this attribute is not valid here ({s})", .{f.reason}),
             .feature_gate => return w.print("this is not stable: add `#![feature({s})]` to the crate", .{f.reason}),
+            .missing_library => return w.print("its build script makes this only with {s}, which is not on this machine", .{f.reason}),
             .gap => return w.print("blaze does not support this yet ({s})", .{f.reason}),
         },
         .typed => |code| {

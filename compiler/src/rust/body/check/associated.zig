@@ -109,10 +109,9 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
         if (comptime @hasField(@TypeOf(c.q.*), "db")) {
             if (c.ts.tag(self) == .param) {
                 if (try c.table.loops.inside(c.ts, self)) return true;
-                var blanket = c.q.db.index.blanketImpls(tr);
+                var blanket = c.q.blanketImpls(tr);
                 if (blanket.next() != null) return true;
-                var buf: [2048]u8 = undefined;
-                for (try boundTraits(c, env, self, &buf)) |bound| if (bound == tr) return true;
+                for (try boundTraits(c, env, self)) |bound| if (bound == tr) return true;
                 return false;
             }
         }
@@ -183,16 +182,17 @@ fn inScope(c: anytype, at: Expr, name: ids.Symbol) ![]const Def {
 
 // Lookup needs only trait identities. The solver checks the instantiated
 // arguments, including multiple paths through the same supertrait.
-fn boundTraits(c: anytype, env: T, base: T, buf: []u8) ![]const Def {
-    const std = @import("std");
-    var fixed = std.heap.FixedBufferAllocator.init(buf);
-    const a = fixed.allocator();
-    var set: std.AutoArrayHashMapUnmanaged(Def, void) = .empty;
+fn boundTraits(c: anytype, env: T, base: T) ![]const Def {
+    const known = try c.bound_traits.getOrPut(c.a, .{ .env = env, .base = base });
+    if (known.found_existing) return known.value_ptr.*;
+    known.value_ptr.* = &.{};
+    const a = c.a;
+    var set: @import("std").array_hash_map.Auto(Def, void) = .empty;
     const kind = c.ts.get(base);
     if (kind == .dynamic) {
         for (c.ts.items(kind.dynamic.preds)) |entry| {
             const pred = c.ts.get(entry.term());
-            if (pred == .exists_trait) set.put(a, pred.exists_trait.trait, {}) catch return error.MethodBoundLimit;
+            if (pred == .exists_trait) try set.put(a, pred.exists_trait.trait, {});
         }
     } else {
         for (c.ts.items(env)) |entry| {
@@ -200,7 +200,7 @@ fn boundTraits(c: anytype, env: T, base: T, buf: []u8) ![]const Def {
             if (pred != .is_trait or pred.is_trait.polarity != .positive) continue;
             const args = c.ts.items(pred.is_trait.args);
             if (args.len == 0 or args[0].term() != base) continue;
-            set.put(a, pred.is_trait.trait, {}) catch return error.MethodBoundLimit;
+            try set.put(a, pred.is_trait.trait, {});
         }
     }
     if (comptime @hasDecl(@TypeOf(c.q.*), "superPredicates")) {
@@ -209,10 +209,12 @@ fn boundTraits(c: anytype, env: T, base: T, buf: []u8) ![]const Def {
             for (try c.q.superPredicates(set.keys()[i])) |p| {
                 const pred = c.ts.get(p);
                 if (pred != .is_trait or pred.is_trait.polarity != .positive) continue;
-                set.put(a, pred.is_trait.trait, {}) catch return error.MethodBoundLimit;
+                try set.put(a, pred.is_trait.trait, {});
             }
         }
     }
+    // The queries above can check bodies, but not with this checker.
+    known.value_ptr.* = set.keys();
     return set.keys();
 }
 
@@ -233,7 +235,7 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
     const target = receiver orelse base;
     const kind = c.ts.get(base);
     if (comptime @hasField(@TypeOf(c.q.*), "db")) {
-        if (kind != .param and kind != .alias and kind != .infer) for (c.q.db.index.failedInherent(name)) |parent| {
+        if (kind != .param and kind != .alias and kind != .infer) for (c.q.failedInherent(name)) |parent| {
             for (c.q.children(parent)) |item| {
                 if (c.q.name(item) != name or !isValue(c.q, item)) continue;
                 if (receiver != null and c.q.kind(item) != .assoc_fn) continue;
@@ -253,13 +255,12 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
         // A bound on an associated type does not bring its trait into scope.
         if (source == .bound and kind != .param and kind != .dynamic) continue;
         if (from != .all and (source == .scope) != (from == .scope)) continue;
-        var buf: [2048]u8 = undefined;
         var chosen: ?Candidate = null;
         const is_trait = source != .inherent;
         const parents: []const Def = switch (source) {
             .inherent => c.q.inherentImpls(.of(c.ts, base)),
             .scope => if (indexed) try inScope(c, at, name) else c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place),
-            .bound => try boundTraits(c, s.env, base, &buf),
+            .bound => try boundTraits(c, s.env, base),
         };
         for (parents) |parent| {
             const items = if (comptime @hasDecl(@TypeOf(c.q.*), "children")) c.q.children(parent) else if (is_trait) (try c.q.trait(parent)).items else (try c.q.impl(parent)).items;
@@ -309,7 +310,7 @@ pub fn path(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
         if (resolution != .item) return error.ExplicitPathArguments;
         const def = resolution.item.def;
         const owner = switch (c.q.kind(def)) {
-            .fn_, .assoc_fn => def,
+            .fn_, .assoc_fn, .assoc_const => def,
             .constructor => try constructorOwner(c.q, def),
             else => return error.ExplicitPathArguments,
         };
@@ -385,12 +386,13 @@ pub fn given(c: anytype, e: Expr, raw: T) !void {
     try if (k == .adt) c.annotate(k.adt.args, .{ .args = e }) else c.annotate(raw, .{ .owner = e });
 }
 
-fn selfType(c: anytype, owner: Def) !T {
+/// What `Self` stands for: for `impl Tr for <u8 as Of>::It`, the type that this names.
+pub fn selfType(c: anytype, owner: Def) !T {
     if (c.q.kind(owner) == .trait) {
         if (comptime @hasDecl(@TypeOf(c.q.*), "param")) return c.q.param(owner);
         return error.TraitSelfFacts;
     }
-    return fold.erase(c.ts, try c.q.typeOf(owner));
+    return calls.normalized(c, try fold.erase(c.ts, try c.q.typeOf(owner)));
 }
 
 /// The same type twice: in `raw` it has the lifetimes that the source gives.
@@ -495,7 +497,7 @@ fn ownerArgs(p: *const hir.Path) ?*const hir.Path.Args {
 }
 
 /// `<T as Tr>` gives omitted arguments their defaults; `Tr::f` infers them.
-const none: hir.Path.Args = .{ .segment = 0, .on_owner = true, .explicit = &.{}, .inferred_lifetimes = true };
+const none: hir.Path.Args = .{ .segment = 0, .on_owner = true, .explicit = &.{}, .inferred_lifetimes = true, .infers = false };
 
 fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T, p: *const hir.Path) !T {
     for ((try c.q.trait(tr)).items) |d| {
@@ -517,7 +519,7 @@ pub fn record(c: anytype, e: Expr, p: *const hir.Path) !?T {
         .qualified, .ty => {},
         .res => |r| switch (r) {
             .self_type => |d| if (c.q.kind(d) == .impl) {
-                const own = c.ts.get(try c.q.typeOf(d));
+                const own = c.ts.get(try selfType(c, d));
                 if (own == .adt) for ((try c.q.adt(own.adt.def)).variants) |v| {
                     if (c.q.kind(v.def) == .variant and c.q.name(v.def) == p.rest[0]) return null;
                 };
@@ -532,6 +534,12 @@ pub fn record(c: anytype, e: Expr, p: *const hir.Path) !?T {
     if (c.ts.tag(known) != .adt) return error.RecordAssociated;
     try given(c, e, found.raw);
     return known;
+}
+
+/// The type before the last name of a path that starts at a trait, such as `<T as Tr>::Kind::A`.
+pub fn before(c: anytype, e: Expr, p: *const hir.Path) !Base {
+    const found = try chain(c, e, p, p.rest[0 .. p.rest.len - 1]);
+    return .{ .raw = found.raw, .ty = try calls.known(c, try calls.deferProjections(c, e, found.ty)) };
 }
 
 /// The type that `names` lead to from the base of `p`. For a value they are all segments but the last.
@@ -603,7 +611,12 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
         }
     }
     const written: Base = if (p.rest.len == 1) try typeBase(c, e, p) else try chain(c, e, p, p.rest[0 .. p.rest.len - 1]);
-    const base = try calls.known(c, try calls.deferProjections(c, e, written.ty));
+    var base = try calls.known(c, try calls.deferProjections(c, e, written.ty));
+    // `Matrix::<T, <N as Add<U1>>::Output, <A as Alloc<..>>::Buf<T>>::new`: the values choose among the impls.
+    if (c.ts.flags(written.ty).has_alias and c.ts.flags(base).has_infer) {
+        try calls.solve(c, false);
+        base = try c.table.resolve(base);
+    }
     switch (c.ts.get(base)) {
         .adt => |a| if (c.q.kind(a.def) == .enum_) {
             if (try constructor(c, e, a.def, a.args, name)) |t| {
@@ -646,10 +659,10 @@ fn supplied(c: anytype, at: anytype, def: Def, args: T, syntax: *const hir.Path.
     const all = c.ts.items(args);
     const raw = try c.a.dupe(ty.Arg, all);
     var i: usize = 0;
-    // `Iter::<'a> { .. }` and `id::<>(x)` leave the types to inference.
+    // `Iter::<'a> { .. }`, `Iter::<>::new` and `id::<>(x)` leave the types to inference.
     const open = omitted == .inferred and for (syntax.explicit) |arg| {
         if (arg != .lifetime) break false;
-    } else true;
+    } else syntax.infers;
     for (g.own, g.start..) |param, position| {
         if (param.synthetic or (g.has_self and param.def == def)) continue;
         if (open and param.sort != .region) continue;

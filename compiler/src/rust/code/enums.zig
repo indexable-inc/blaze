@@ -115,8 +115,16 @@ pub const Enum = struct {
         return false;
     }
     /// The tag's bytes. An enum with one possible variant has none.
+    pub fn tagBytes(e: Enum) ?struct { offset: u32, size: u8 } {
+        return switch (e.info.tag) {
+            .direct => |w| .{ .offset = 0, .size = w },
+            .niche => |n| .{ .offset = @intCast(n.offset), .size = n.width },
+            .none, .single => null,
+        };
+    }
     fn tagHome(e: Enum, base: V) places.Home {
-        return .{ .base = base, .offset = if (e.info.tag == .niche) @intCast(e.info.tag.niche.offset) else 0, .size = e.tagWidth() };
+        const at = e.tagBytes();
+        return .{ .base = base, .offset = if (at) |x| x.offset else 0, .size = if (at) |x| x.size else 0 };
     }
     /// The halves of a tag of sixteen bytes. Such an enum is always in memory: its payload is no register word.
     fn wideTag(e: Enum, base: V) [2]places.Home {
@@ -124,11 +132,7 @@ pub const Enum = struct {
         return .{ .{ .base = base, .offset = at.offset, .size = 8 }, .{ .base = base, .offset = at.offset + 8, .size = 8 } };
     }
     fn tagWidth(e: Enum) u8 {
-        return switch (e.info.tag) {
-            .direct => |w| w,
-            .niche => |n| n.width,
-            .none, .single => 0,
-        };
+        return if (e.tagBytes()) |at| at.size else 0;
     }
     /// Where a register word lives in memory: the tag first, then the payload.
     /// An untagged enum has only its payload.
@@ -158,8 +162,8 @@ pub const Enum = struct {
     }
 };
 
-pub fn get(table: ?*const records.Table, t: ty.Ty) !Enum {
-    return (try records.lookup(table, t)).enumeration orelse error.ExpectedEnum;
+pub fn get(table: ?*const records.Table, t: ty.Ty) !*const Enum {
+    return if ((try records.lookup(table, t)).enumeration) |*e| e else error.ExpectedEnum;
 }
 /// The place whose discriminant a switch over variants compares.
 pub fn subject(body: *const g.Body, block: g.BlockInfo, tag: g.Operand) !g.Place {

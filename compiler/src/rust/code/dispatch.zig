@@ -57,7 +57,7 @@ pub fn checkReceiver(ts: ty.Types, t: ty.Ty, receiver: ty.Ty) !void {
 /// The address of `item` as a value of a function pointer type.
 pub fn pointer(c: *lower.Context, item: ty.Ty) !ssa.ValueId {
     const instance = (c.instances orelse return error.GapInstance).get(item) orelse return error.GapInstance;
-    return if (instance.symbol) |s| c.b.externAddr(s) else c.b.fnPtr(try instance.pointer());
+    return c.b.reinterpret(if (instance.symbol) |s| try c.b.externAddr(s) else try c.b.fnPtr(try instance.pointer()), .u64);
 }
 
 pub const Functions = struct {

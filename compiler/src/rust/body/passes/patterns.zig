@@ -1,6 +1,7 @@
 //! Scalar constructors partitioned at pattern endpoints. Each cell is
 //! consumed at most once, even when many ranges overlap.
 const std = @import("std");
+const nesting = @import("../../nesting.zig");
 const hir = @import("../hir.zig");
 const typed = @import("../typed.zig");
 const ty = @import("../../types/ty.zig");
@@ -125,9 +126,19 @@ pub fn textual(ts: ty.Types, t: ty.Ty) bool {
     return ts.tag(t) == .ref and ts.get(t).ref.ty == ty.Ty.prim(.str);
 }
 
+/// Whether a value has a string in it, which only a call compares.
+pub fn spells(ts: ty.Types, v: ty.Term, depth: u32) error{PatternDepth}!bool {
+    if (depth > nesting.limit) return error.PatternDepth;
+    if (ts.tag(v) != .ct_tree) return false;
+    const x = ts.get(v).ct_tree;
+    if (textual(ts, x.ty)) return true;
+    for (ts.items(x.fields)) |f| if (try spells(ts, f.term(), depth + 1)) return true;
+    return false;
+}
+
 /// Whether a value has a NaN in it, which `==` never finds.
 fn unordered(ts: ty.Types, v: ty.Term, depth: u32) error{PatternDepth}!bool {
-    if (depth > 256) return error.PatternDepth;
+    if (depth > nesting.limit) return error.PatternDepth;
     switch (ts.get(v)) {
         .ct_tree => |x| for (ts.items(x.fields)) |f| {
             if (try unordered(ts, f.term(), depth + 1)) return true;
@@ -170,7 +181,7 @@ fn scalar(x: u21) i130 {
 }
 
 pub fn irrefutable(b: *const hir.Body, p: hir.Pat, depth: u32) Error!bool {
-    if (depth > 256) return error.PatternDepth;
+    if (depth > nesting.limit) return error.PatternDepth;
     switch (b.pats[@backingInt(p)]) {
         .wild, .rest => return true,
         .bind => |x| return if (x.sub.unwrap()) |s| irrefutable(b, s, depth + 1) else true,
@@ -230,7 +241,7 @@ pub const Matrix = struct {
     }
 
     fn add(m: *Matrix, p: hir.Pat, arm: usize, depth: u32) Error!void {
-        if (depth > 256) return error.PatternDepth;
+        if (depth > nesting.limit) return error.PatternDepth;
         const all = m.bounds;
         const span: Span = switch (m.b.pats[@backingInt(p)]) {
             .wild => all,
@@ -395,7 +406,7 @@ pub fn parts(m: *const Matrix, p: hir.Pat) ?ty.Term {
 }
 
 pub fn flat(m: *Matrix, ts: ty.Types, t: *const typed.Typed, p: hir.Pat, i: usize, depth: u32) Error!void {
-    if (depth > 256) return error.PatternDepth;
+    if (depth > nesting.limit) return error.PatternDepth;
     const b = m.b;
     const index = @backingInt(p);
     if (parts(m, p) != null or unions.tested(b, ts, t, p) != null) return error.PatternProduct;
@@ -455,9 +466,7 @@ fn cover(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anyty
     for (arms, 0..) |arm, i| flat(&m, ts, t, arm.pat, i, 0) catch |err| {
         if (err != error.PatternProduct) return err;
         var z: @import("product.zig").Product = .{ .a = a, .ts = ts, .b = b, .t = t, .scratch = .{ .a = a, .ts = ts, .b = b, .bounds = whole, .constants = constants } };
-        if (try z.solve(q, arms, useful)) return true;
-        if (valid and z.hollow) return error.EmptyVariantProduct;
-        return false;
+        return try z.solve(q, arms, useful, valid) or valid and try empty(ts, q, b.owner, scrutinee, 0);
     };
     if (try m.solve(arms, useful)) return true;
     if (!valid) return false;
@@ -484,7 +493,7 @@ fn cover(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anyty
 /// Whether the value at `e` must be valid, so that a variant with an empty payload cannot be there.
 /// Behind a pointer, a reference, a static or a union it may be invalid as long as nothing reads it.
 fn known(b: *const hir.Body, ts: ty.Types, t: *const typed.Typed, q: anytype, e: hir.Expr, depth: u32) !bool {
-    if (depth > 256) return error.PatternDepth;
+    if (depth > nesting.limit) return error.PatternDepth;
     const r = t.resolution[@backingInt(e)];
     const base = switch (b.exprs[@backingInt(e)]) {
         .unary => |x| return x.op != .deref,
@@ -503,13 +512,12 @@ fn known(b: *const hir.Body, ts: ty.Types, t: *const typed.Typed, q: anytype, e:
     return known(b, ts, t, q, base, depth + 1);
 }
 
-/// Whether some variant of the enum `t` is visibly empty.
-pub fn hides(ts: ty.Types, q: anytype, owner: Def, t: ty.Ty) !bool {
+/// Adds the variants of the enum `t` that are visibly empty.
+pub fn hollows(a: A, ts: ty.Types, q: anytype, owner: Def, t: ty.Ty, out: *std.ArrayList(u32)) !void {
     const x = ts.get(t).adt;
     const adt = try q.adt(x.def);
-    if (adt.kind != .enum_) return false;
-    for (adt.variants) |v| if (try hollow(ts, q, owner, true, v, x.args, 0)) return true;
-    return false;
+    if (adt.kind != .enum_) return;
+    for (adt.variants, 0..) |v, i| if (try hollow(ts, q, owner, true, v, x.args, 0)) try out.append(a, @intCast(i));
 }
 
 fn hollow(ts: ty.Types, q: anytype, owner: Def, open: bool, v: anytype, args: ty.List, depth: u32) anyerror!bool {

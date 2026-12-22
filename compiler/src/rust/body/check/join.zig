@@ -29,11 +29,11 @@ pub const Join = struct {
             j.ty = both;
             return;
         }
-        if (try fits(c, next, have)) |step| {
+        if (try fits(c, e, next, have)) |step| {
             j.converted = j.converted or step == .converts;
             return;
         }
-        if (!j.converted) if (try fits(c, have, next)) |step| {
+        if (!j.converted) if (try fits(c, e, have, next)) |step| {
             j.converted = step == .converts;
             j.ty = next;
             return;
@@ -45,7 +45,7 @@ pub const Join = struct {
 const Step = enum { reborrows, converts };
 
 /// How a value of `from` becomes one of `to`. `ops.coerce` records the steps once the shared type is known.
-fn fits(c: anytype, from: T, to: T) !?Step {
+fn fits(c: anytype, e: E, from: T, to: T) !?Step {
     if (try eq(&c.table, from, to)) return .reborrows;
     const x = c.ts.get(from);
     const y = c.ts.get(to);
@@ -54,7 +54,7 @@ fn fits(c: anytype, from: T, to: T) !?Step {
             .ref => |s| {
                 if (s.mutability == .mut and r.mutability != .mut) return null;
                 if (try eq(&c.table, r.ty, s.ty)) return .reborrows;
-                return if (try unsizes(c, r.ty, s.ty) or try operator.reaches(c, from, to)) .converts else null;
+                return if (try unsizes(c, r.ty, s.ty) or try operator.reaches(c, e, from, to)) .converts else null;
             },
             .ptr => |s| {
                 if (s.mutability == .mut and r.mutability != .mut) return null;
@@ -104,6 +104,10 @@ fn unsizes(c: anytype, source: T, target: T) !bool {
 
 pub fn proves(c: anytype, comptime item: @import("../../types/query.zig").LangItem, from: T, to: T) !bool {
     return try proof(c, item, from, to) == .yes;
+}
+
+pub fn refutes(c: anytype, comptime item: @import("../../types/query.zig").LangItem, from: T, to: T) !bool {
+    return try proof(c, item, from, to) == .no;
 }
 
 fn proof(c: anytype, comptime item: @import("../../types/query.zig").LangItem, from: T, to: T) !@FieldType(solver.Result, "status") {

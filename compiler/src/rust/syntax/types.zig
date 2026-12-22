@@ -133,7 +133,7 @@ fn takeMut(p: *P) t.Mutability {
 
 fn dynIn2015(next: Tag) bool {
     return switch (next) {
-        .kw_for, .kw_Self, .kw_self, .kw_super, .kw_crate, .lifetime, .question => true,
+        .kw_for, .kw_Self, .kw_self, .kw_super, .kw_crate, .lifetime, .question, .l_paren => true,
         else => @import("tokens.zig").isIdentLike(next),
     };
 }

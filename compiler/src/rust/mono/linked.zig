@@ -1,10 +1,12 @@
 //! The library that a `#[link]` attribute names, as the image must spell it. Nothing here reads the
-//! system: a program for macOS is made on any machine.
+//! system: a program for macOS is made on any machine. Code that calls a library which is not known here is
+//! still made, and the library's bare name stands for it: only the link, `unlinked`, refuses it.
 const std = @import("std");
 const items = @import("../items/mod.zig");
 const ids = @import("../ids.zig");
 const builtin = @import("../names/builtin.zig");
 pub const Target = @import("../../ir/ssa/mod.zig").convention.Target;
+const Import = @import("../../ir/ssa/mod.zig").Import;
 const Worker = items.CrateDatabase.Worker;
 const S = []const u8;
 
@@ -38,7 +40,16 @@ const apple = std.StaticStringMap(S).initComptime(.{
 /// These are parts of the platform's own C library, whose names need no library.
 const own = std.StaticStringMap(void).initComptime(.{ .{"c"}, .{"m"}, .{"pthread"}, .{"dl"}, .{"util"}, .{"rt"}, .{"System"}, .{"proc"}, .{"info"} });
 
-/// `kind = "static"` needs the archive that a build script makes, and any other name a library search.
+/// The first import that names a library which is not known here, as one of `kind = "static"`, for which the build
+/// script makes an archive. No image can hold it.
+pub fn unlinked(symbols: anytype) !?Import {
+    for (symbols) |symbol| {
+        const import = try Import.parse(symbol);
+        if (!import.found()) return import;
+    }
+    return null;
+}
+
 pub fn library(a: std.mem.Allocator, q: *Worker, block: ids.Def, target: ?Target) !?S {
     var result: ?S = null;
     for (q.attrs(block)) |place| {
@@ -52,10 +63,13 @@ pub fn library(a: std.mem.Allocator, q: *Worker, block: ids.Def, target: ?Target
         if (!std.mem.eql(u8, v.word(@backingInt(tree.token(segments[0]))), "link")) continue;
         var i = @backingInt(attr.args.start);
         const end = @backingInt(attr.args.end);
-        if (end - i < 2 or v.tokens.tags[i] != .l_paren or v.mate[i] + 1 != end) return error.GapLinkedLibrary;
+        if (end - i < 2 or v.tokens.tags[i] != .l_paren or v.mate(i) + 1 != end) return error.GapLinkedLibrary;
         i += 1;
         var name: ?S = null;
-        var kind: enum { dylib, framework } = .dylib;
+        var kind: enum { dylib, framework, static, @"raw-dylib" } = .dylib;
+        // The link decides what these mean for the library that it finds.
+        var plain = true;
+        var host = false;
         while (i + 1 < end) : (i += 4) {
             if (i + 3 >= end or v.tokens.tags[i + 1] != .eq) return error.GapLinkedLibrary;
             const value = try builtin.decode(a, v, i + 2);
@@ -64,13 +78,23 @@ pub fn library(a: std.mem.Allocator, q: *Worker, block: ids.Def, target: ?Target
                 name = value;
             } else if (std.mem.eql(u8, key, "kind")) {
                 kind = std.meta.stringToEnum(@TypeOf(kind), value) orelse return error.GapLinkedLibrary;
+            } else if (std.mem.eql(u8, key, "modifiers") or std.mem.eql(u8, key, "import_name_type")) {
+                plain = false;
+            } else if (std.mem.eql(u8, key, "wasm_import_module")) {
+                host = true;
             } else return error.GapLinkedLibrary;
             if (i + 4 < end and v.tokens.tags[i + 3] != .comma) return error.GapLinkedLibrary;
         }
-        const path = try installed(a, name orelse return error.GapLinkedLibrary, kind == .framework, target orelse .apple_arm64) orelse continue;
+        // Its module is the host's, and it means nothing to a machine.
+        if (host and name == null) continue;
+        const word = name orelse return error.GapLinkedLibrary;
+        if (word.len == 0 or std.mem.findAny(u8, word, "/!\x00") != null) return error.GapLinkedLibrary;
+        const path = switch (if (plain) kind else .static) {
+            .static, .@"raw-dylib" => word,
+            .dylib, .framework => try installed(a, word, kind == .framework, target orelse .apple_arm64) orelse continue,
+        };
         // Which of two libraries has a name is known only by reading them.
-        if (result != null) return error.GapLinkedLibrary;
-        result = path;
+        result = if (result) |other| try std.mem.join(a, " or ", &.{ std.fs.path.basename(other), std.fs.path.basename(path) }) else path;
     }
     return result;
 }
@@ -79,15 +103,12 @@ pub fn library(a: std.mem.Allocator, q: *Worker, block: ids.Def, target: ?Target
 fn installed(a: std.mem.Allocator, name: S, framework: bool, target: Target) !?S {
     switch (target) {
         .apple_arm64 => {
-            if (framework) {
-                if (name.len == 0 or std.mem.findAny(u8, name, "/!\x00") != null) return error.GapLinkedLibrary;
-                return try std.fmt.allocPrint(a, "/System/Library/Frameworks/{0s}.framework/{0s}", .{name});
-            }
+            if (framework) return try std.fmt.allocPrint(a, "/System/Library/Frameworks/{0s}.framework/{0s}", .{name});
             if (own.has(name)) return null;
-            return try std.fmt.allocPrint(a, "/usr/lib/{s}.dylib", .{apple.get(name) orelse return error.GapLinkedLibrary});
+            return try std.fmt.allocPrint(a, "/usr/lib/{s}.dylib", .{apple.get(name) orelse return name});
         },
-        .aapcs64, .sysv => return if (!framework and own.has(name)) null else error.GapLinkedLibrary,
-        .win64 => return error.GapLinkedLibrary,
+        .aapcs64, .sysv => return if (!framework and own.has(name)) null else name,
+        .win64 => return name,
     }
 }
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+const nesting = @import("../../nesting.zig");
 const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const hir = @import("../../body/hir.zig");
@@ -13,13 +14,29 @@ const E = hir.Expr;
 const P = g.Place;
 const A = std.mem.Allocator;
 const List = std.ArrayList;
-const Label = struct { exit: g.Block, head: ?g.Block, dest: P, mark: usize };
+const Label = struct { of: E, exit: g.Block, head: ?g.Block, dest: P, mark: usize };
 const unit: g.Operand = .{ .constant = .{ .ty = .unit, .value = .zero_sized } };
 const nominal = @import("facts.zig");
 const Facts = nominal.Facts;
 const adjust = @import("adjust.zig");
 const closures = @import("closure.zig");
 const teardown = @import("../teardown.zig");
+/// A jump that ends on its way what is live above `mark`. `from` gets its terminator in `unify`.
+const Exit = struct { from: g.Block, to: g.Terminator, mark: usize, top: u32 = undefined, origin: O, written: ?g.Local };
+/// A live local above those that end after it. Exits with one target share the way down from where they
+/// meet: with a way for each, a literal of n fields that each may return takes n * n statements.
+const Node = struct {
+    local: g.Local,
+    below: u32,
+    depth: usize,
+    cleanup: ?g.Block,
+    drops: bool,
+    parts: ?[]const teardown.Part,
+    /// What `unify` knows for the target that it is at.
+    target: u32 = std.math.maxInt(u32),
+    shared: bool = false,
+    entry: ?g.Block = null,
+};
 const Builder = struct {
     env: ?*closures.Environment = null,
     context: ?g.Local = null,
@@ -32,24 +49,40 @@ const Builder = struct {
     extended: IdMap(E, g.Local) = .empty,
     /// The same for what the adjustments of such a value make.
     coerced: IdMap(E, g.Local) = .empty,
+    /// The same for the arguments that a formatted text keeps.
+    arrays: IdMap(E, g.Local) = .empty,
     /// Set while a promoted constant is built.
     claims: ?*std.ArrayList(g.Claim) = null,
     cleanup: List(?g.Block) = .empty,
     teardowns: IdMap(g.Local, []teardown.Part) = .empty,
     resume_block: ?g.Block = null,
+    /// How many locals on top of `active` are values that an operation waits to take while it makes its other
+    /// operands. They end before every temporary of the statement, so a new one goes below them.
+    waiting: usize = 0,
+    /// The last expression that was a scope of temporaries by itself. Its operands end in one order with them.
+    root: ?E = null,
+    /// The operation being made is `root`.
+    rooted: bool = false,
+    /// The temporaries whose value is still being made: no list of what is live ends them.
+    unmade: IdMap(g.Local, void) = .empty,
+    /// The one of them that was just written, while the locals of its making end. A panic there ends it first, since
+    /// it can borrow from what its making left. rustc leaks it.
+    written: ?g.Local = null,
 
     a: A,
     h: *const hir.Body,
     t: *const typed.Typed,
     ts: ty.Types,
     overflow: bool,
-    map: []?g.Local,
+    /// The bindings of this body. A closure has few of all that the body around it has.
+    map: IdMap(hir.Local, g.Local) = .empty,
     /// `.look` leaves a value that a binding moves where it is, and `.take` binds only those.
     binding: enum { all, look, take } = .all,
     looks: @import("../../map.zig").Map(hir.Local, P) = .empty,
     /// The alternative of a `|` that a guard runs for.
     chosen: @import("../../map.zig").Map(hir.Pat, hir.Pat) = .empty,
-    labels: []?Label,
+    /// The loops and blocks around the current place that a jump can name, the inner ones last.
+    labels: List(Label) = .empty,
     locals: List(g.LocalInfo) = .empty,
     blocks: List(g.BlockInfo) = .empty,
     statements: List(g.Statement) = .empty,
@@ -61,14 +94,26 @@ const Builder = struct {
     active: List(g.Local) = .empty,
     /// Block tails being lowered whose temporaries outlive locals with a destructor: where the tail begins.
     tails: List(usize) = .empty,
-    /// Jumps out of such a tail. Which temporaries outlive the locals is known only at its end, so `hole` is filled last.
-    exits: List(struct { live: []g.Local, mark: usize, hole: g.Block, after: g.Block, origin: O }) = .empty,
+    /// Jumps out of such a tail. Which temporaries outlive the locals is known only at its end.
+    waits: List(struct { live: []g.Local, exit: Exit }) = .empty,
+    exits: List(Exit) = .empty,
+    nodes: List(Node) = .empty,
+    /// The nodes of the last exit, from the bottom.
+    trail: List(u32) = .empty,
     /// The operands made in such a tail. What takes them ends them, so they never outlive the locals.
     passed: IdMap(g.Local, void) = .empty,
     current: g.Block = .entry,
     first: u32 = 0,
     depth: u32 = 0,
     region: u32 = 0,
+    fn label(s: *const Builder, e: E) ?Label {
+        var i = s.labels.items.len;
+        while (i != 0) {
+            i -= 1;
+            if (s.labels.items[i].of == e) return s.labels.items[i];
+        }
+        return null;
+    }
     pub fn block(s: *Builder) !g.Block {
         const id = std.math.cast(u32, s.blocks.items.len) orelse return error.TooManyBlocks;
         try s.blocks.append(s.a, undefined);
@@ -97,6 +142,13 @@ const Builder = struct {
     }
     pub fn temp(s: *Builder, t: T, o: O) !P {
         const l = try s.local(t, true, .empty, o);
+        try s.live(l, o);
+        return .of(l);
+    }
+    /// A temporary for one value, which `settle` completes.
+    pub fn unsettled(s: *Builder, t: T, o: O) !P {
+        const l = try s.local(t, true, .empty, o);
+        if (!s.forever) try s.unmade.put(s.a, l, {});
         try s.live(l, o);
         return .of(l);
     }
@@ -145,13 +197,31 @@ const Builder = struct {
         try s.origins.append(s.a, o);
     }
     pub fn drops(s: *Builder, l: g.Local) bool {
+        return !s.unmade.contains(l) and s.owns(l);
+    }
+    fn owns(s: *Builder, l: g.Local) bool {
         return s.teardowns.contains(l) or s.facts.behavior.count() != 0 and s.facts.behavior.get(s.locals.items[@backingInt(l)].ty) == .drop;
     }
     pub fn unwind(s: *Builder, n: usize) g.Unwind {
-        if (n == 0 or s.cleanup.items.len == 0) return .resume_;
-        return if (s.cleanup.items[@backingInt(s.active.items[n - 1])]) |b| .{ .cleanup = b } else .resume_;
+        return if (n == 0) .resume_ else after(s.cleanupOf(s.active.items[n - 1]));
+    }
+    fn after(cleanup: ?g.Block) g.Unwind {
+        return if (cleanup) |b| .{ .cleanup = b } else .resume_;
+    }
+    fn cleanupOf(s: *const Builder, l: g.Local) ?g.Block {
+        return if (@backingInt(l) < s.cleanup.items.len) s.cleanup.items[@backingInt(l)] else null;
     }
     pub fn activate(s: *Builder, l: g.Local, o: O) !void {
+        const at = s.active.items.len - s.waiting;
+        try s.chain(l, at, o);
+        try s.active.insert(s.a, at, l);
+        if (s.waiting != 0 and s.drops(l)) try s.rechain(at + 1, o);
+    }
+    fn rechain(s: *Builder, from: usize, o: O) !void {
+        for (from..s.active.items.len) |n| try s.chain(s.active.items[n], n, o);
+    }
+    /// What an unwind ends when `l` stands on the first `below` live locals.
+    fn chain(s: *Builder, l: g.Local, below: usize, o: O) !void {
         if (s.facts.behavior.count() != 0) {
             var whole = [_]teardown.Part{.{ .place = .of(l) }};
             var parts = try teardown.parts(s, l);
@@ -159,36 +229,67 @@ const Builder = struct {
                 _ = s.teardowns.remove(l);
                 parts = &whole;
             }
-            const prior = s.unwind(s.active.items.len);
+            const prior = s.unwind(below);
             var top: ?g.Block = if (prior == .cleanup) prior.cleanup else null;
-            if (s.drops(l)) {
-                if (s.resume_block == null) {
-                    const b = try s.block();
-                    s.blocks.items[@backingInt(b)] = .{ .origin = o, .statements = .{}, .terminator = .unwind_resume, .cleanup = true };
-                    s.resume_block = b;
-                }
-                var i = parts.len;
-                while (i > 0) {
-                    i -= 1;
-                    const b = try s.block();
-                    s.blocks.items[@backingInt(b)] = .{ .origin = o, .statements = .{}, .terminator = .{ .drop = .{ .place = parts[i].place, .target = top orelse s.resume_block.?, .unwind = .terminate, .with = parts[i].with } }, .cleanup = true };
-                    parts[i].cleanup = b;
-                    top = b;
-                }
-            }
+            if (s.drops(l)) top = try s.rescue(parts, top, o);
             if (s.cleanup.items.len <= @backingInt(l)) try s.cleanup.resize(s.a, @as(usize, @backingInt(l)) + 1);
             s.cleanup.items[@backingInt(l)] = top;
         }
-        try s.active.append(s.a, l);
+    }
+    pub const Scope = struct { waiting: usize, base: usize };
+    /// What follows ends its own locals from the top of `active`, so what waits below counts as one of them.
+    pub fn open(s: *Builder) Scope {
+        defer s.waiting = 0;
+        return .{ .waiting = s.waiting, .base = s.active.items.len };
+    }
+    /// What the scope left belongs to the statement.
+    pub fn close(s: *Builder, x: Scope, o: O) !void {
+        s.waiting = x.waiting;
+        const left = s.active.items[x.base..];
+        if (x.waiting == 0 or left.len == 0) return;
+        const drop = for (left) |l| {
+            if (s.drops(l)) break true;
+        } else false;
+        const at = x.base - x.waiting;
+        std.mem.rotate(g.Local, s.active.items[at..], x.waiting);
+        if (drop) try s.rechain(at, o);
+    }
+    /// The operation took what waited for it.
+    pub fn release(s: *Builder, waiting: usize, o: O) !void {
+        while (s.waiting > waiting) : (s.waiting -= 1) try s.emit(.{ .storage_dead = s.active.pop().? }, o);
+    }
+    /// Ends `parts` on the way of an unwind to `next`.
+    fn rescue(s: *Builder, parts: []teardown.Part, next: ?g.Block, o: O) !g.Block {
+        var top = next orelse s.resume_block orelse resumes: {
+            const b = try s.block();
+            s.blocks.items[@backingInt(b)] = .{ .origin = o, .statements = .{}, .terminator = .unwind_resume, .cleanup = true };
+            s.resume_block = b;
+            break :resumes b;
+        };
+        var i = parts.len;
+        while (i > 0) {
+            i -= 1;
+            const b = try s.block();
+            s.blocks.items[@backingInt(b)] = .{ .origin = o, .statements = .{}, .terminator = .{ .drop = .{ .place = parts[i].place, .target = top, .unwind = .terminate, .with = parts[i].with } }, .cleanup = true };
+            parts[i].cleanup = b;
+            top = b;
+        }
+        return top;
     }
     fn destroy(s: *Builder, l: g.Local, remaining: usize, o: O) !void {
-        if (s.drops(l)) try s.destroyPlace(.of(l), remaining, o);
+        if (s.drops(l)) try s.destroyParts(l, s.teardowns.get(l), s.unwind(remaining), o);
     }
-    fn destroyPlace(s: *Builder, p: P, remaining: usize, o: O) !void {
-        const parts: []const teardown.Part = (if (p.path.len == 0) s.teardowns.get(p.local) else null) orelse &.{.{ .place = p }};
+    fn destroyParts(s: *Builder, whose: g.Local, some: ?[]const teardown.Part, last: g.Unwind, o: O) !void {
+        const parts = some orelse &[_]teardown.Part{.{ .place = .of(whose) }};
         for (parts, 1..) |part, i| {
             const next = try s.block();
-            const failed: g.Unwind = if (i < parts.len) .{ .cleanup = parts[i].cleanup } else s.unwind(remaining);
+            var failed: g.Unwind = if (i < parts.len) .{ .cleanup = parts[i].cleanup } else last;
+            if (s.written) |l| if (s.owns(l)) {
+                var whole = [_]teardown.Part{.{ .place = .of(l) }};
+                const next_end: ?g.Block = if (failed == .cleanup) failed.cleanup else null;
+                const first = try s.rescue(s.teardowns.get(l) orelse &whole, next_end, o);
+                failed = .{ .cleanup = first };
+            };
             s.finish(.{ .drop = .{ .place = part.place, .target = next, .unwind = failed, .with = part.with } }, o);
             s.start(next);
         }
@@ -199,14 +300,20 @@ const Builder = struct {
         try s.activate(l, o);
     }
     /// The value of a temporary is complete. It ends before the temporaries that its making left,
-    /// which it can borrow from. The unwind path still meets it twice, and the flags skip one.
+    /// which it can borrow from.
     pub fn settle(s: *Builder, l: g.Local, o: O) !void {
+        if (try s.complete(l)) try s.activate(l, o);
+    }
+    /// Takes `l` out of `active` when it must get another place there.
+    fn complete(s: *Builder, l: g.Local) !bool {
+        _ = s.unmade.remove(l);
+        s.written = null;
         const list = s.active.items;
-        if (s.forever or list.len == 0 or list[list.len - 1] == l or !s.drops(l)) return;
-        const at = std.mem.findScalarLast(g.Local, list, l) orelse return;
+        if (s.forever or list.len == 0 or !s.drops(l)) return false;
+        const at = std.mem.findScalarLast(g.Local, list, l) orelse return false;
         std.mem.copyForwards(g.Local, list[at..], list[at + 1 ..]);
         s.active.items.len -= 1;
-        try s.activate(l, o);
+        return true;
     }
     pub fn deaths(s: *Builder, mark: usize, o: O) !void {
         var i = s.active.items.len;
@@ -221,24 +328,104 @@ const Builder = struct {
         const pending = for (s.tails.items) |tail| {
             if (mark < tail and s.active.items.len > tail) break true;
         } else false;
-        if (!pending) {
-            try s.deaths(mark, o);
-            return s.finish(to, o);
-        }
-        const hole = try s.block();
-        const after = try s.block();
-        try s.exits.append(s.a, .{ .live = try s.a.dupe(g.Local, s.active.items), .mark = mark, .hole = hole, .after = after, .origin = o });
-        s.finish(.{ .goto = hole }, o);
-        s.start(after);
-        s.finish(to, o);
+        if (!pending and s.active.items.len == mark) return s.finish(to, o);
+        var exit: Exit = .{ .from = s.current, .to = to, .mark = mark, .origin = o, .written = s.written };
+        s.finish(.unreachable_, o);
+        if (pending) return s.waits.append(s.a, .{ .live = try s.a.dupe(g.Local, s.active.items), .exit = exit });
+        exit.top = try s.nodeOf();
+        try s.exits.append(s.a, exit);
     }
-    fn fill(s: *Builder) !void {
-        for (s.exits.items) |x| {
-            s.start(x.hole);
-            s.active.items.len = 0;
-            for (x.live) |l| try s.activate(l, x.origin);
-            try s.deaths(x.mark, x.origin);
-            s.finish(.{ .goto = x.after }, x.origin);
+    /// The node of what is live now.
+    fn nodeOf(s: *Builder) !u32 {
+        const live_now = s.active.items;
+        var n: usize = 0;
+        while (n < live_now.len and n < s.trail.items.len) : (n += 1) {
+            const node = s.nodes.items[s.trail.items[n]];
+            if (node.local != live_now[n] or node.cleanup != s.cleanupOf(live_now[n])) break;
+        }
+        s.trail.items.len = n;
+        for (live_now[n..], n + 1..) |l, depth| {
+            const id = std.math.cast(u32, s.nodes.items.len) orelse return error.TooManyExits;
+            try s.nodes.append(s.a, .{ .local = l, .below = s.trail.getLastOrNull() orelse undefined, .depth = depth, .cleanup = s.cleanupOf(l), .drops = s.drops(l), .parts = s.teardowns.get(l) });
+            try s.trail.append(s.a, id);
+        }
+        return s.trail.getLast();
+    }
+    /// Places the jumps whose order waited for the end of a tail.
+    fn settleWaits(s: *Builder) !void {
+        s.active.items.len = 0;
+        s.waiting = 0;
+        for (s.waits.items) |x| {
+            const n = std.mem.findDiff(g.Local, s.active.items, x.live) orelse x.live.len;
+            s.active.items.len = n;
+            for (x.live[n..]) |l| try s.activate(l, x.exit.origin);
+            var exit = x.exit;
+            exit.top = try s.nodeOf();
+            try s.exits.append(s.a, exit);
+        }
+    }
+    fn unify(s: *Builder) !void {
+        try s.settleWaits();
+        const key = struct {
+            fn of(x: Exit) u128 {
+                const to: u64 = switch (x.to) {
+                    .goto => |b| @backingInt(b),
+                    .return_ => 1 << 32,
+                    .canceled => 1 << 33,
+                    else => unreachable,
+                };
+                // Only a temporary is written there, and local 0 is what the body returns.
+                return @as(u128, to) << 32 | if (x.written) |l| @backingInt(l) else 0;
+            }
+            fn less(_: void, x: Exit, y: Exit) bool {
+                return of(x) < of(y);
+            }
+        };
+        std.mem.sort(Exit, s.exits.items, {}, key.less);
+        var i: usize = 0;
+        var target: u32 = 0;
+        while (i < s.exits.items.len) : (target += 1) {
+            const begin = i;
+            while (i < s.exits.items.len and key.of(s.exits.items[i]) == key.of(s.exits.items[begin])) i += 1;
+            const same = s.exits.items[begin..i];
+            for (same) |x| {
+                var at = x.top;
+                for (x.mark..s.nodes.items[x.top].depth) |_| {
+                    const node = &s.nodes.items[at];
+                    if (node.target == target) {
+                        node.shared = true;
+                        break;
+                    }
+                    node.target = target;
+                    node.shared = false;
+                    node.entry = null;
+                    at = node.below;
+                }
+            }
+            s.written = same[0].written;
+            for (same) |x| try s.descend(x);
+        }
+    }
+    fn descend(s: *Builder, x: Exit) !void {
+        var from = x.from;
+        var at = x.top;
+        for (x.mark..s.nodes.items[x.top].depth) |_| {
+            const node = &s.nodes.items[at];
+            if (node.entry) |b| {
+                s.blocks.items[@backingInt(from)].terminator = .{ .goto = b };
+                return;
+            }
+            if (node.shared or at == x.top) {
+                const b = try s.block();
+                s.blocks.items[@backingInt(from)].terminator = .{ .goto = b };
+                node.entry = b;
+                s.start(b);
+            }
+            if (node.drops) try s.destroyParts(node.local, node.parts, after(if (node.depth > 1) s.nodes.items[node.below].cleanup else null), x.origin);
+            try s.emit(.{ .storage_dead = node.local }, x.origin);
+            s.finish(x.to, x.origin);
+            from = s.current;
+            at = node.below;
         }
     }
     /// What an operation takes. Only an unwind or a jump before that ends it.
@@ -270,8 +457,8 @@ const Builder = struct {
         const temps = all[locals.len..];
         const entries = try s.a.alloc(?g.Block, temps.len);
         for (temps, entries) |l, *entry| entry.* = if (s.drops(l)) s.cleanup.items[@backingInt(l)] else null;
-        for (s.exits.items[jumps..]) |x| {
-            if (x.mark >= tail) continue;
+        for (s.waits.items[jumps..]) |x| {
+            if (x.exit.mark >= tail) continue;
             var kept: usize = 0;
             while (kept < temps.len and tail + kept < x.live.len and x.live[tail + kept] == temps[kept]) kept += 1;
             _ = try s.arrange(x.live[mark .. tail + kept], locals.len);
@@ -289,8 +476,19 @@ const Builder = struct {
         try s.end(kept, o);
     }
     pub fn end(s: *Builder, mark: usize, o: O) !void {
+        std.debug.assert(s.waiting == 0);
         try s.deaths(mark, o);
         s.active.items.len = mark;
+    }
+    /// Ends the temporaries of a `let`, from `mark` to `bindings`. The bindings outlive them, also where the end of one unwinds.
+    pub fn endBelow(s: *Builder, bindings: usize, mark: usize, o: O) !void {
+        const kept = s.active.items.len - bindings;
+        const drop = for (s.active.items[mark..bindings]) |l| {
+            if (s.drops(l)) break true;
+        } else false;
+        std.mem.rotate(g.Local, s.active.items[mark..], bindings - mark);
+        if (drop) try s.rechain(mark, o);
+        try s.end(mark + kept, o);
     }
     pub fn local(s: *Builder, t: T, mut: bool, name: ids.Symbol, o: O) !g.Local {
         _ = try s.copyable(t, 0);
@@ -299,7 +497,7 @@ const Builder = struct {
         return @fromBackingInt(id);
     }
     pub fn place(s: *Builder, e: E) anyerror!P {
-        if (s.depth >= 256) return error.GapPlaceDepth;
+        if (s.depth >= nesting.limit) return error.GapPlaceDepth;
         s.depth += 1;
         defer s.depth -= 1;
         return adjust.place(s, e, s.adjustments(e));
@@ -308,7 +506,7 @@ const Builder = struct {
     /// while a guard looks at it, or captured by the closure being built.
     pub fn bound(s: *Builder, l: hir.Local) !P {
         if (s.looks.get(l)) |p| return p;
-        if (s.map[@backingInt(l)]) |own| return .of(own);
+        if (s.map.get(l)) |own| return .of(own);
         if (s.env) |env| return env.lookup(s, l);
         return error.UnboundLocal;
     }
@@ -378,30 +576,40 @@ const Builder = struct {
     pub fn declare(s: *Builder, p: hir.Pat, o: O) !void {
         const b = s.h.pats[@backingInt(p)].bind;
         const at = @backingInt(b.local);
-        if (s.map[at] != null) return error.DuplicateBinding;
+        if (s.map.contains(b.local)) return error.DuplicateBinding;
         const info = s.h.locals[at];
         const l = try s.local(s.t.local_ty[at], b.mode.is_mut, info.name, info.origin);
-        s.map[at] = l;
+        try s.map.put(s.a, b.local, l);
         try s.live(l, o);
         if (s.simple(p)) try s.ascribe(p, .of(l), o);
     }
     /// The binding has the type of the value that the pattern takes.
-    fn simple(s: *const Builder, p: hir.Pat) bool {
+    pub fn simple(s: *const Builder, p: hir.Pat) bool {
         const x = s.h.pats[@backingInt(p)];
         return x == .bind and x.bind.sub == .none and s.t.pat_mode[@backingInt(p)] == .move;
     }
     /// The source gives what `p` takes, found at `at`, a type.
-    fn ascribe(s: *Builder, p: hir.Pat, at: ?g.Place, o: O) !void {
+    fn ascribe(s: *Builder, p: hir.Pat, at: g.Place, o: O) !void {
         const index = s.annotations.patterns.get(p) orelse return;
-        try s.emit(.{ .ascribe = .{ .place = at orelse return error.GapPatternAnnotation, .annotation = index, .variance = .covariant } }, o);
+        try s.emit(.{ .ascribe = .{ .place = at, .annotation = index, .variance = .covariant } }, o);
     }
-    /// `declare` does it for a binding that takes the whole value.
-    pub fn ascribeWhole(s: *Builder, p: hir.Pat, at: ?g.Place, o: O) !void {
-        if (!s.simple(p)) try s.ascribe(p, at, o);
+    /// The same for a value of type `t`.
+    pub fn given(s: *Builder, p: hir.Pat, v: g.Operand, t: T, o: O) !void {
+        if (!s.simple(p) and s.annotations.patterns.contains(p)) try s.ascribe(p, try s.stand(v, t, o), o);
+    }
+    /// Where a value is. A constant gets a place that nothing drops: only its lifetimes count.
+    pub fn stand(s: *Builder, v: g.Operand, t: T, o: O) !g.Place {
+        switch (v) {
+            .copy, .move => |p| return p,
+            .constant => {},
+        }
+        const l = try s.local(t, true, .empty, o);
+        try s.assign(.of(l), .{ .use = v }, o);
+        return .of(l);
     }
     pub fn initialize(s: *Builder, p: hir.Pat, value: g.Operand, o: O) !void {
         const i = @backingInt(p);
-        const l = s.map[@backingInt(s.h.pats[i].bind.local)] orelse return error.UnboundLocal;
+        const l = s.map.get(s.h.pats[i].bind.local) orelse return error.UnboundLocal;
         switch (s.t.pat_mode[i]) {
             .move => try s.assign(.of(l), .{ .use = value }, o),
             .ref => |mut| {
@@ -477,6 +685,13 @@ const Builder = struct {
         return .{ .ty = s.t.expr_ty[i], .value = .{ .item = .{ .def = r.item.def, .args = r.item.args } }, .written = s.annotations.of(i) };
     }
     pub fn operand(s: *Builder, e: E) anyerror!g.Operand {
+        return s.operandFor(e, false);
+    }
+    /// An operand that waits, until `release`, while the operation makes more.
+    pub fn queued(s: *Builder, e: E) anyerror!g.Operand {
+        return s.operandFor(e, !s.rooted);
+    }
+    fn operandFor(s: *Builder, e: E, wait: bool) anyerror!g.Operand {
         const i = @backingInt(e);
         const t = s.result(e);
         if (s.adjustments(e).len == 0) {
@@ -488,9 +703,13 @@ const Builder = struct {
             if (s.ts.tag(t) == .fn_def and s.h.exprs[i] == .path and s.t.resolution[i] == .item) return .{ .constant = .{ .ty = t, .value = .zero_sized, .written = s.annotations.of(i) } };
             if (s.h.exprs[i] == .path and !s.facts.guarded.contains(t)) if (s.named(i)) |c| return .{ .constant = c };
         }
-        const d = try s.temp(t, s.h.expr_origins[i]);
+        const d = try s.unsettled(t, s.h.expr_origins[i]);
         try s.into(e, d);
-        try s.settle(d.local, s.h.expr_origins[i]);
+        if (!wait) try s.settle(d.local, s.h.expr_origins[i]) else if (try s.complete(d.local)) {
+            try s.chain(d.local, s.active.items.len, s.h.expr_origins[i]);
+            try s.active.append(s.a, d.local);
+            s.waiting += 1;
+        }
         try s.taken(d.local);
         if (s.facts.guarded.contains(t)) return .{ .move = d };
         return s.read(t, d);
@@ -505,7 +724,7 @@ const Builder = struct {
         const o = s.h.expr_origins[@backingInt(e)];
         const value = try s.temp(s.result(e), o);
         try s.into(e, value);
-        try s.ascribe(p, value, s.h.pat_origins[@backingInt(p)]);
+        try s.ascribe(p, value, o);
         try s.emit(.{ .mention = value }, o);
         try s.end(mark, o);
     }
@@ -515,7 +734,7 @@ const Builder = struct {
         switch (s.h.exprs[@backingInt(e)]) {
             .break_, .return_, .continue_ => try s.into(e, .of(.ret)),
             else => {
-                const value = try s.temp(s.result(e), o);
+                const value = try s.unsettled(s.result(e), o);
                 try s.into(e, value);
                 try s.settle(value.local, o);
             },
@@ -523,11 +742,14 @@ const Builder = struct {
         try s.end(mark, o);
     }
     pub fn into(s: *Builder, e: E, d: P) anyerror!void {
-        if (s.depth >= 256) return error.GapExpressionDepth;
+        if (s.depth >= nesting.limit) return error.GapExpressionDepth;
         s.depth += 1;
         defer s.depth -= 1;
         const adj = s.adjustments(e);
-        if (adj.len != 0 and !(adj.len == 1 and adj[0].kind == .never_to_any)) return adjust.apply(s, e, d, adj);
+        if (adj.len != 0 and !(adj.len == 1 and adj[0].kind == .never_to_any)) {
+            try adjust.apply(s, e, d, adj);
+            return s.wrote(d);
+        }
         const i = @backingInt(e);
         const reads = switch (s.h.exprs[i]) {
             .path, .local, .field, .index => true,
@@ -562,7 +784,50 @@ const Builder = struct {
         s.finish(.unreachable_, o);
         s.start(next);
     }
+    /// Nothing that `e` makes lives longer than `e`.
+    fn alone(s: *Builder, e: E, d: P) !void {
+        const o = s.h.expr_origins[@backingInt(e)];
+        const scope = s.open();
+        s.root = e;
+        try s.into(e, d);
+        try s.end(scope.base, o);
+        try s.close(scope, o);
+    }
+    fn wrote(s: *Builder, d: P) void {
+        s.written = if (d.path.len == 0 and s.unmade.contains(d.local)) d.local else null;
+    }
     pub fn rawValue(s: *Builder, e: E, d: P) anyerror!void {
+        s.written = null;
+        const rooted = s.rooted;
+        const o = s.h.expr_origins[@backingInt(e)];
+        const node = s.h.exprs[@backingInt(e)];
+        // What the head of a `for` made ends with the loop in every edition, also where the loop is a block's tail.
+        const loops = node == .match and node.match.source == .for_;
+        if (loops) s.root = e;
+        s.rooted = s.root == e;
+        defer s.rooted = rooted;
+        if (loops) {
+            const scope = s.open();
+            try s.make(e, d);
+            try s.release(0, o);
+            try s.end(scope.base, o);
+            try s.close(scope, o);
+        } else switch (node) {
+            .if_, .loop, .block, .asm_, .repeat => {
+                const scope = s.open();
+                try s.make(e, d);
+                try s.release(0, o);
+                try s.close(scope, o);
+            },
+            else => {
+                const waiting = s.waiting;
+                try s.make(e, d);
+                try s.release(waiting, o);
+            },
+        }
+        s.wrote(d);
+    }
+    fn make(s: *Builder, e: E, d: P) anyerror!void {
         const i = @backingInt(e);
         const o = s.h.expr_origins[i];
         const t = s.t.expr_ty[i];
@@ -603,22 +868,22 @@ const Builder = struct {
             .binary => |b| {
                 if (r == .item) return s.dispatch(i, d, try nominal.arguments(s, &.{ b.lhs, b.rhs }));
                 if (r != .builtin) return error.GapOverloadedBinary;
-                const lhs = try s.operand(b.lhs);
                 if (b.op == .and_ or b.op == .or_) {
                     const rhs = try s.block();
                     const join = try s.block();
-                    try s.assign(d, .{ .use = lhs }, o);
-                    try s.branch(lhs, .bool, @intFromBool(b.op == .and_), rhs, join, o);
+                    try s.alone(b.lhs, d);
+                    try s.branch(.{ .copy = d }, .bool, @intFromBool(b.op == .and_), rhs, join, o);
                     s.start(rhs);
-                    const before = s.active.items.len;
-                    try s.into(b.rhs, d);
-                    try s.end(before, o);
+                    try s.alone(b.rhs, d);
                     s.finish(.{ .goto = join }, o);
                     s.start(join);
-                } else try math.binary(s, o, d, b.op, s.result(b.lhs), lhs, try s.operand(b.rhs));
+                } else {
+                    const lhs = try s.operand(b.lhs);
+                    try math.binary(s, o, d, b.op, s.result(b.lhs), lhs, try s.operand(b.rhs));
+                }
             },
             .assign => |v| {
-                const rhs = try s.operand(v.rhs);
+                const rhs = try s.queued(v.rhs);
                 const lhs = try s.place(v.lhs);
                 if (lhs.path.len == 0 and s.teardowns.contains(lhs.local)) {
                     try s.destroy(lhs.local, s.active.items.len, o);
@@ -675,10 +940,10 @@ const Builder = struct {
             .block => |v| {
                 // They run where the constant is borrowed.
                 const stmts = if (s.forever) &.{} else s.h.list(v.stmts);
-                try adjust.outer(s, stmts);
-                const begin = s.active.items.len;
+                try adjust.outer(s, stmts, v.labelled);
+                var begin = s.active.items.len;
                 const exit = if (v.labelled) try s.block() else null;
-                if (exit) |x| s.labels[i] = .{ .exit = x, .head = null, .dest = d, .mark = begin };
+                if (exit) |x| try s.labels.append(s.a, .{ .of = e, .exit = x, .head = null, .dest = d, .mark = begin });
                 for (stmts) |st| switch (st) {
                     .expr => |x| try s.discard(x.value),
                     .item => {},
@@ -686,11 +951,13 @@ const Builder = struct {
                         const at = s.h.pat_origins[@backingInt(l.pat)];
                         if (adjust.super(s, l)) |init| {
                             const base = s.active.items.len;
-                            var kept = base;
-                            const value = try adjust.initializer(s, l.pat, init, &kept);
-                            if (kept != base) return error.GapSuperLet;
+                            const value = try adjust.taken(s, l.pat, init);
+                            if (!s.map.contains(s.h.pats[@backingInt(l.pat)].bind.local)) try s.declare(l.pat, at);
                             try s.initialize(l.pat, value, at);
-                            try s.end(base, at);
+                            if (s.active.items.len == base) continue;
+                            // The temporaries of the initializer belong to what the block is in.
+                            if (base != begin or v.labelled) return error.GapSuperLet;
+                            begin = s.active.items.len;
                             continue;
                         }
                         if (l.else_.unwrap()) |other| {
@@ -709,32 +976,29 @@ const Builder = struct {
                                         const looked = try s.place(init);
                                         try s.ascribe(l.pat, looked, at);
                                         try s.emit(.{ .mention = looked }, at);
-                                    } else try s.ignore(l.pat, init);
+                                    } else {
+                                        try s.ignore(l.pat, init);
+                                    }
                                 }
                                 continue;
                             }
                             var base = s.active.items.len;
                             const value = if (l.init.unwrap()) |init| try adjust.initializer(s, l.pat, init, &base) else null;
                             const before = s.active.items.len;
-                            try s.ascribeWhole(l.pat, if (value) |v_| switch (v_) {
-                                .copy, .move => |from| from,
-                                .constant => null,
-                            } else null, at);
+                            if (value) |x| try s.given(l.pat, x, s.result(l.init.unwrap().?), at);
                             try s.bind(l.pat, value, at);
-                            const bindings = s.active.items[before..];
-                            s.active.items.len = before;
-                            try s.end(base, at);
-                            for (bindings) |id| try s.activate(id, at);
+                            try s.endBelow(before, base, at);
                         }
                     },
                 };
                 const tail = s.active.items.len;
-                const jumps = s.exits.items.len;
+                const jumps = s.waits.items.len;
                 const legacy = s.h.longTemporaries(o);
                 const waits = legacy and for (s.active.items[begin..]) |l| {
                     if (s.drops(l)) break true;
                 } else false;
                 if (waits) try s.tails.append(s.a, tail);
+                if (!legacy) s.root = v.tail.unwrap();
                 // A block that never ends has no value, whatever type it stands for.
                 if (v.tail != .none or s.t.expr_ty[i] != T.never) try s.optional(v.tail, d, o);
                 if (waits) s.tails.items.len -= 1;
@@ -747,28 +1011,28 @@ const Builder = struct {
                 if (exit) |x| {
                     s.finish(.{ .goto = x }, o);
                     s.start(x);
-                    s.labels[i] = null;
+                    _ = s.labels.pop();
                 }
             },
             .loop => |v| {
                 const head = try s.block();
                 const exit = try s.block();
-                s.labels[i] = .{ .head = head, .exit = exit, .dest = d, .mark = mark };
+                try s.labels.append(s.a, .{ .of = e, .head = head, .exit = exit, .dest = d, .mark = mark });
                 s.finish(.{ .goto = head }, o);
                 s.start(head);
                 try s.discard(v.body);
                 s.finish(.{ .goto = head }, o);
                 s.start(exit);
-                s.labels[i] = null;
+                _ = s.labels.pop();
             },
             .break_ => |v| {
-                const l = s.labels[@backingInt(v.label)] orelse return error.InvalidBreak;
+                const l = s.label(v.label) orelse return error.InvalidBreak;
                 try s.optional(v.value, l.dest, o);
                 try s.leave(l.mark, .{ .goto = l.exit }, o);
                 s.start(try s.block());
             },
             .continue_ => |v| {
-                const l = s.labels[@backingInt(v)] orelse return error.InvalidContinue;
+                const l = s.label(v) orelse return error.InvalidContinue;
                 try s.leave(l.mark, .{ .goto = l.head orelse return error.InvalidContinue }, o);
                 s.start(try s.block());
             },
@@ -808,6 +1072,19 @@ const Builder = struct {
             .repeat => |v| {
                 const array = s.ts.get(t);
                 if (array != .array) return error.GapNonCopyRepeat;
+                // Few enough elements that none is copied.
+                if (@import("../paths.zig").count(s.ts, t)) |n| if (n < 2 and !try s.copyable(array.array.elem, 0)) {
+                    const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+                    if (n == 0) {
+                        const kept = s.active.items.len;
+                        const value = try s.temp(s.result(v.value), o);
+                        try s.into(v.value, value);
+                        try s.end(kept, o);
+                    }
+                    const one = if (n == 1) try s.operand(v.value) else null;
+                    if (one) |x| try s.operands.append(s.a, x);
+                    return s.assign(d, .{ .aggregate = .{ .kind = .{ .array = array.array.elem }, .fields = .{ .start = at, .len = n } } }, o);
+                };
                 // A constant is made anew for each element.
                 const j = @backingInt(v.value);
                 const made: ?@FieldType(@FieldType(g.Constant, "value"), "item") = if (s.adjustments(v.value).len != 0) null else switch (s.h.exprs[j]) {
@@ -860,13 +1137,14 @@ pub fn withFacts(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, 
 pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, overflow: bool, facts: Facts, env: ?*closures.Environment) !g.Body {
     if (t.faults.len != 0) return error.GapFaultedBody;
     const o = h.expr_origins[@backingInt(h.value)];
-    var s = Builder{ .env = env, .facts = facts, .a = a, .h = h, .ts = ts, .t = t, .overflow = overflow, .map = try a.alloc(?g.Local, h.locals.len), .labels = try a.alloc(?Label, h.exprs.len) };
-    try s.annotations.collect(&s);
-    @memset(s.map, null);
-    @memset(s.labels, null);
-    try s.statements.ensureTotalCapacity(a, h.exprs.len);
-    try s.origins.ensureTotalCapacity(a, h.exprs.len);
-    try s.locals.ensureTotalCapacity(a, 1 + h.locals.len);
+    var s = Builder{ .env = env, .facts = facts, .a = a, .h = h, .ts = ts, .t = t, .overflow = overflow };
+    if (facts.annotations) |x| s.annotations = x else try s.annotations.collect(a, h, t);
+    // `h` holds the expressions of the closures too, and each of them comes here.
+    if (env == null) {
+        try s.statements.ensureTotalCapacity(a, h.exprs.len);
+        try s.origins.ensureTotalCapacity(a, h.exprs.len);
+        try s.locals.ensureTotalCapacity(a, 1 + h.locals.len);
+    }
     _ = try s.block();
     _ = try s.local(output, true, .empty, o);
     const offset: usize = @intFromBool(env != null);
@@ -877,7 +1155,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
             const b = h.pats[i].bind;
             const l = @backingInt(b.local);
             const into = try s.local(t.local_ty[l], b.mode.is_mut, h.locals[l].name, h.pat_origins[i]);
-            s.map[l] = into;
+            try s.map.put(a, b.local, into);
             // Of a closure only: what a function's inputs say is in its signature.
             try s.ascribe(p, .of(into), h.pat_origins[i]);
             continue;
@@ -896,17 +1174,19 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
         if (h.pats[j] == .wild or s.simple(p)) continue;
         try s.bind(p, try s.read(s.locals.items[i].ty, .of(l)), h.pat_origins[j]);
     }
-    if (env) |capture| if (capture.binds) for (capture.record.captures, 0..) |cap, i| {
+    if (env) |capture| for (capture.record.captures[0..capture.binds], 0..) |cap, i| {
         const from = h.locals[@backingInt(cap.local)];
         const own = try s.local(cap.ty, facts.mutable[@backingInt(cap.local)], from.name, from.origin);
         try s.live(own, from.origin);
         try s.assign(.of(own), .{ .use = try s.read(cap.ty, try capture.slot(&s, i)) }, from.origin);
-        s.map[@backingInt(cap.local)] = own;
+        try s.map.put(a, cap.local, own);
+        if (i < capture.params.len) try s.ascribe(capture.params[i].pat, .of(own), from.origin);
     };
+    s.root = h.value;
     try s.into(h.value, .of(.ret));
     try s.end(0, o);
     s.finish(.return_, o);
-    try s.fill();
+    try s.unify();
     if (env) |v| try v.rewrite(&s);
     return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(s.annotations.written.items), .asms = s.asms.items, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
 }

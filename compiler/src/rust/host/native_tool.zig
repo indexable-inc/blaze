@@ -86,7 +86,7 @@ fn compiler(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
             i += 1;
             if (i == r.args.len) return error.InvalidNativeArgument;
             try out.appendSlice(a, &.{ arg, r.args[i] });
-        } else if (equals(arg, &.{ "-c", "-E", "-S", "-w", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nostdlibinc", "-nostdlib", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM", "-v", "-?", "--version", "-dumpversion", "-dumpmachine", "-dM", "-P", "-C", "-ansi", "-pedantic", "-pedantic-errors", "-Wa,--noexecstack", "-xassembler-with-cpp", "-xc", "-xc++" }) or (arg.len != 0 and arg[0] != '-')) {
+        } else if (equals(arg, &.{ "-c", "-E", "-S", "-w", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nostdlibinc", "-nostdlib", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM", "-v", "-?", "--version", "-dumpversion", "-dumpmachine", "-dM", "-P", "-C", "-ansi", "-pedantic", "-pedantic-errors", "-Wa,--noexecstack", "-Wa,-mbranches-within-32B-boundaries", "-static", "-xassembler-with-cpp", "-xc", "-xc++", "-xobjective-c", "-xobjective-c++", "-z relro", "-z now", "-z noexecstack" }) or (arg.len != 0 and arg[0] != '-')) {
             try out.append(a, arg);
         } else {
             // Each names a program, a plugin, or a second set of flags.
@@ -167,6 +167,7 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "cc", "--target=x86_64-apple-macosx10.12 -c a.c", "cc -target x86_64-macos.10.12 " ++ head ++ " -c a.c" },
         .{ "cc", "-c a.c -o /dev/null", "cc -target aarch64-macos " ++ head ++ " -c a.c -o /n" },
         .{ "cc", "-c a.c -o/o/a.o", "cc -target aarch64-macos " ++ head ++ " -c a.c -o /o/a.o" },
+        .{ "cc", "-static -xobjective-c -fobjc-exceptions -c a.m", "cc -target aarch64-macos " ++ head ++ " -static -xobjective-c -fobjc-exceptions -c a.m" },
         .{ "cc", "--version", "cc -target aarch64-macos --version -E" },
         .{ "ar", "cqD /o/liba.a /o/a.o", "ar cqD /o/liba.a /o/a.o" },
         .{ "ranlib", "/o/liba.a", "ranlib /o/liba.a" },

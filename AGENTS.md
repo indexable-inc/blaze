@@ -40,6 +40,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 | `export PATH=<checkout>/tools/bin:$PATH` | `zig` that queues heavy builds machine-wide: four test builds (`HEAVY=n`), three `ladder` builds, one optimised build (`-Doptimize`) at a time |
 | `tools/join.sh BRANCH...` | merge branches one at a time, all tests after each; one that breaks a test is left out and named |
 | `tools/round.sh OUT` | one scoring round over all merged branches: every stage, library + top 300 (`ALL=1`: 5,000); after the first only crates that failed and a tenth of the rest (`FULL=1` before a landing: all), ok/gap/wrong per function, blockers with places; rustc's must-fail tests; exit 1 when a function was lost or a refused program is now accepted |
+| `tools/commands.sh OUT [A-B]` | `blaze check` and `build` on the crates of those ranks: where they differ from the score (`LEDGER=F`: from that one); time and instructions cold, warm, after an edit |
 | `blaze-ladder ~/.blaze/ui/*/tests/ui[/DIR or /FILE.rs] --rung=reject` | rustc's own programs that must not compile: refused with the same code and line, or ACCEPTED (unsound, each listed). Run it on the directory of the check you change: 5-25 s |
 | `tools/fast.sh ladder --score --rung=flow` | after an edit: borrow-check all 300 crates and list what got worse since the last such run; any rung but `code` |
 | `blaze-ladder --plan LEDGER` (`OUT/plan` of a round) | which causes to fix together, best first, for the most crates that compile whole; read it to pick work |
@@ -68,14 +69,14 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - Done = a real command uses it and the old path is deleted.
 - Bug → why did the design allow it? Fix there: type > lint/simulation > test > written rule.
 - Workers = the harness's own subagents (Agent tool, default model). Never launch another agent CLI from a shell.
-- Parallel = rounds. Workers only write: each owns its files, reads the failure lists, fixes causes, runs `zig build check` and one filtered test, commits. Never amend or rebase a commit: the coordinator may have merged it; add another. One coordinator joins the branches with `tools/join.sh`, runs `tools/round.sh OUT` (build once, score everything once), lands, hands `OUT` back. Workers claim a cause (`tools/claim.sh`) before editing and never score everything, run the gate or the full suite: N workers doing that is N times the CPU for one answer.
+- Parallel = rounds. Workers only write: each owns its files, reads the failure lists, fixes causes, runs `zig build check` and one filtered test, commits. Never amend or rebase a commit: the coordinator may have merged it; add another. One coordinator joins the branches with `tools/join.sh`, runs `tools/round.sh OUT` (build once, score everything once), lands, hands `OUT` back. Workers take a FREE cause (`tools/claim.sh --plan OUT/plan`, then `tools/claim.sh CAUSE`) before editing and never score everything, run the gate or the full suite: N workers doing that is N times the CPU for one answer.
 - Warm checkouts `/tmp/blaze-slot-1`..`8`: one worker each, own `.zig-cache`. Merge at least hourly; branches that agree alone still break each other's tests.
 - One fix per branch. Land: `tools/land.sh "Title" body.md` (merge main in, full gate, PR, admin squash). Never push `main`.
 - Not yours → no `git stash`, no deleting unread.
 
 ## Check (in `compiler/`)
 
-- Editing: `zig build check` (allowed on battery); `tools/fast.sh test <topic>` (Mac), `zig build test -Dfilter=<topic>` elsewhere and for aarch64 code generation. Full gate: `tools/gate.sh` (`zig build gate` and the tests in `compiler/gate_tests.txt` as x86-64 under Rosetta: tests, format, Linux and Windows checks in one parallel run); `land.sh` runs it, once.
+- Editing: `zig build check` (allowed on battery); `tools/fast.sh test <topic>` (Mac), `zig build test -Dfilter=<topic>` elsewhere and for aarch64 code generation. Full gate: `tools/gate.sh` (`zig build gate` and the tests as x86-64 under Rosetta: tests, format, Linux and Windows checks in one parallel run); `land.sh` runs it, once.
 - Codegen or kernels: + `zig build test-bench`. OS, install, release: + ReleaseFast.
 - CI: every PR, macOS + Linux + Windows. Draft PR = how to test a system you lack. Diff failures against `main`.
 - Rust code: `blaze`, never `cargo`; `rustc` only as an oracle. Native `blaze check`: exit 0 = checked, 1 = program errors, 2 = incomplete. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).

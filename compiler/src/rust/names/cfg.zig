@@ -15,7 +15,7 @@ pub const Range = struct {
     // A forwarded fragment must fill exactly one grammar slot.
     pub fn ungroup(self: Range, v: View) Range {
         var r = self;
-        while (r.start < r.end and v.tokens.tags[r.start] == .open_none and v.mate[r.start] == r.end - 1) {
+        while (r.start < r.end and v.tokens.tags[r.start] == .open_none and v.mate(r.start) == r.end - 1) {
             r.start += 1;
             r.end -= 1;
         }
@@ -24,12 +24,14 @@ pub const Range = struct {
 };
 pub const Value = struct { key: Str, value: Str };
 const package = @import("../package/cfg.zig");
+/// The Rust release whose language and library this compiler has.
+pub const release = "1.102.0";
 pub const Set = struct {
     flags: []const Str = &.{},
     values: []const Value = &.{},
     features: []const Str = &.{},
-    /// Release used by the language's version predicate.
-    version: ?Str = null,
+    /// What `version` compares with.
+    version: Str = release,
 
     /// What a panic does in this crate's code. `cfg(panic)` and the code always agree, so a set that does not say
     /// `unwind` gets none.
@@ -68,6 +70,54 @@ pub const appleSilicon: Set = .{
     },
     .values = &(base ++ atomics ++ cpu),
 };
+
+/// The language feature that lets a crate ask each of these.
+pub const Feature = enum {
+    cfg_contract_checks,
+    cfg_overflow_checks,
+    cfg_relocation_model,
+    cfg_sanitize,
+    cfg_sanitizer_cfi,
+    cfg_target_compact,
+    cfg_target_has_atomic,
+    cfg_target_has_reliable_f16_f128,
+    cfg_target_has_reliable_f16b,
+    cfg_target_has_threads,
+    cfg_target_object_format,
+    cfg_target_thread_local,
+    cfg_ub_checks,
+    cfg_version,
+    fmt_debug,
+};
+const gated = std.StaticStringMap(Feature).initComptime(.{
+    .{ "contract_checks", .cfg_contract_checks },
+    .{ "fmt_debug", .fmt_debug },
+    .{ "overflow_checks", .cfg_overflow_checks },
+    .{ "relocation_model", .cfg_relocation_model },
+    .{ "sanitize", .cfg_sanitize },
+    .{ "sanitizer_cfi_generalize_pointers", .cfg_sanitizer_cfi },
+    .{ "sanitizer_cfi_normalize_integers", .cfg_sanitizer_cfi },
+    .{ "target_has_atomic_load_store", .cfg_target_has_atomic },
+    .{ "target_has_reliable_f128", .cfg_target_has_reliable_f16_f128 },
+    .{ "target_has_reliable_f128_math", .cfg_target_has_reliable_f16_f128 },
+    .{ "target_has_reliable_f16", .cfg_target_has_reliable_f16_f128 },
+    .{ "target_has_reliable_f16_math", .cfg_target_has_reliable_f16_f128 },
+    .{ "target_has_reliable_f16b", .cfg_target_has_reliable_f16b },
+    .{ "target_has_threads", .cfg_target_has_threads },
+    .{ "target_object_format", .cfg_target_object_format },
+    .{ "target_thread_local", .cfg_target_thread_local },
+    .{ "ub_checks", .cfg_ub_checks },
+    .{ "version", .cfg_version },
+});
+comptime {
+    // `target(..)` is a form, not a name.
+    for (std.enums.values(Feature)) |f| if (f != .cfg_target_compact and std.mem.findScalar(Feature, gated.values(), f) == null)
+        @compileError("no predicate needs " ++ @tagName(f));
+}
+/// The features that evaluated predicates need, each with the first token that asks. Also of a branch that decides
+/// nothing. `Crate.gate` judges them.
+pub const Needs = std.EnumMap(Feature, u32);
+
 const base = [_]Value{
     .{ .key = "fmt_debug", .value = "full" },
     .{ .key = "panic", .value = @tagName(package.panic("aarch64-apple-darwin", .target) catch unreachable) },
@@ -110,23 +160,22 @@ fn eq(a: Str, b: Str) bool {
 
 const Error = error{
     InvalidCfg,
-    InvalidCfgVersion,
-    MissingCfgVersion,
     CfgRecursionLimit,
     EscapedCfgLiteralTooLong,
     UnsupportedCfgPredicate,
 };
 
-fn version(text: Str) Error![3]u16 {
+/// `1.90` or `1.90.1`. rustc takes any other text for a release still to come, with a warning.
+fn version(text: Str) ?[3]u16 {
     var parts = std.mem.splitScalar(u8, text, '.');
     var out: [3]u16 = @splat(0);
     var i: usize = 0;
     while (parts.next()) |part| : (i += 1) {
-        if (i >= out.len) return error.InvalidCfgVersion;
-        for (part) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidCfgVersion;
-        out[i] = std.fmt.parseInt(u16, part, 10) catch return error.InvalidCfgVersion;
+        if (i >= out.len) return null;
+        for (part) |ch| if (!std.ascii.isDigit(ch)) return null;
+        out[i] = std.fmt.parseInt(u16, part, 10) catch return null;
     }
-    return out;
+    return if (i < 2) null else out;
 }
 
 const Cursor = struct {
@@ -134,6 +183,7 @@ const Cursor = struct {
     set: Set,
     at: u32,
     end: u32,
+    needs: *Needs,
 
     fn peek(self: Cursor) Tag {
         return if (self.at < self.end) self.view.tokens.tags[self.at] else .eof;
@@ -146,7 +196,7 @@ const Cursor = struct {
     }
 
     fn literal(self: *Cursor, buf: []u8) Error!Str {
-        const last = if (self.peek() == .open_none) self.view.mate[self.at] else self.at;
+        const last = if (self.peek() == .open_none) self.view.mate(self.at) else self.at;
         if (last >= self.end) return error.InvalidCfg;
         const r = (Range{ .start = self.at, .end = last + 1 }).ungroup(self.view);
         if (r.end - r.start != 1) return error.InvalidCfg;
@@ -166,6 +216,18 @@ const Cursor = struct {
         };
     }
 
+    fn need(self: *Cursor, feature: Feature, token: u32) void {
+        if (!self.needs.contains(feature)) self.needs.put(feature, token);
+    }
+
+    fn asks(self: *Cursor, target: bool, name: Str, token: u32) void {
+        if (!target) {
+            if (gated.get(name)) |f| self.need(f, token);
+        } else for (gated.keys(), gated.values()) |key, f| {
+            if (Set.sameKey(true, name, key)) self.need(f, token);
+        }
+    }
+
     fn compare(self: *Cursor, target: bool, name: Str) Error!bool {
         var buf: [2048]u8 = undefined;
         const value = try self.literal(&buf);
@@ -174,11 +236,11 @@ const Cursor = struct {
 
     fn checkVersion(self: *Cursor) Error!bool {
         var buf: [128]u8 = undefined;
-        const required = try version(try self.literal(&buf));
-        const actual = try version(self.set.version orelse return error.MissingCfgVersion);
+        const required = version(try self.literal(&buf));
+        const actual = version(self.set.version).?;
         _ = self.eat(.comma);
         if (!self.eat(.r_paren)) return error.InvalidCfg;
-        return std.mem.order(u16, &actual, &required) != .lt;
+        return std.mem.order(u16, &actual, &(required orelse return false)) != .lt;
     }
 
     fn predicate(self: *Cursor, target: bool, depth: u32) Error!bool {
@@ -192,14 +254,20 @@ const Cursor = struct {
         if (self.eat(.kw_false)) return false;
         if (!tt.ident(self.peek())) return error.InvalidCfg;
         const name = self.view.word(self.at);
+        const token = self.at;
         self.at += 1;
+        if (self.peek() != .l_paren) self.asks(target, name, token);
         if (self.eat(.eq)) return self.compare(target, name);
         if (!self.eat(.l_paren)) return self.set.contains(target, name, null);
-        if (eq(name, "version")) return self.checkVersion();
+        if (eq(name, "version")) {
+            self.need(.cfg_version, token);
+            return self.checkVersion();
+        }
         const neg = eq(name, "not");
         const any = eq(name, "any");
         const prefix = eq(name, "target");
         if (!any and !neg and !prefix and !eq(name, "all")) return error.UnsupportedCfgPredicate;
+        if (prefix) self.need(.cfg_target_compact, token);
         var result = !any;
         var count: u32 = 0;
         // Even a dead branch must be a valid predicate.
@@ -214,9 +282,9 @@ const Cursor = struct {
     }
 };
 
-pub fn eval(view: View, start: u32, end: u32, set: Set) Error!bool {
+pub fn eval(view: View, start: u32, end: u32, set: Set, needs: *Needs) Error!bool {
     if (start >= end or end > view.tokens.tags.len) return error.InvalidCfg;
-    var p: Cursor = .{ .view = view, .at = start, .end = end, .set = set };
+    var p: Cursor = .{ .view = view, .at = start, .end = end, .set = set, .needs = needs };
     const yes = try p.predicate(false, 0);
     _ = p.eat(.comma);
     if (p.at != end) return error.InvalidCfg;
@@ -229,6 +297,7 @@ const Expansion = struct {
     view: View,
     set: Set,
     out: *std.ArrayList(Range),
+    needs: *Needs,
 
     fn attr(self: *Expansion, start: u32, end: u32, depth: u32) ExpandError!bool {
         if (depth >= 128) return error.CfgRecursionLimit;
@@ -242,9 +311,9 @@ const Expansion = struct {
         const nested = eq(name, "cfg_attr");
         const tags = self.view.tokens.tags;
         if ((nested or eq(name, "cfg")) and !(start + 1 < end and tags[start + 1] == .colon_colon)) {
-            if (end - start < 3 or tags[start + 1] != .l_paren or self.view.mate[start + 1] != end - 1) return error.InvalidCfg;
+            if (end - start < 3 or tags[start + 1] != .l_paren or self.view.mate(start + 1) != end - 1) return error.InvalidCfg;
             if (nested) {
-                var p: Cursor = .{ .view = self.view, .at = start + 2, .end = end - 1, .set = self.set };
+                var p: Cursor = .{ .view = self.view, .at = start + 2, .end = end - 1, .set = self.set, .needs = self.needs };
                 const yes = try p.predicate(false, 0);
                 if (!p.eat(.comma)) return error.InvalidCfg;
                 while (p.at < p.end) {
@@ -252,7 +321,7 @@ const Expansion = struct {
                     while (p.at < p.end and p.peek() != .comma) : (p.at += 1) {
                         switch (p.peek()) {
                             .l_paren, .l_brace, .l_bracket, .open_none => {
-                                const close = self.view.mate[p.at];
+                                const close = self.view.mate(p.at);
                                 if (close <= p.at or close >= p.end) return error.InvalidCfg;
                                 p.at = close;
                             },
@@ -265,7 +334,7 @@ const Expansion = struct {
                 }
                 return true;
             }
-            if (!try eval(self.view, start + 2, end - 1, self.set)) return false;
+            if (!try eval(self.view, start + 2, end - 1, self.set, self.needs)) return false;
         }
         try self.out.append(self.a, .{ .start = start, .end = end });
         return true;
@@ -274,17 +343,17 @@ const Expansion = struct {
 
 /// Input excludes the brackets. null removes the owner, an empty list
 /// removes just this attribute. Retain a true cfg like any inert attribute.
-pub fn expand(a: A, view: View, start: u32, end: u32, set: Set) ExpandError!?[]const Range {
+pub fn expand(a: A, view: View, start: u32, end: u32, set: Set, needs: *Needs) ExpandError!?[]const Range {
     var out: std.ArrayList(Range) = .empty;
     defer out.deinit(a);
-    if (!try appendActive(a, view, start, end, set, &out)) return null;
+    if (!try appendActive(a, view, start, end, set, &out, needs)) return null;
     return try out.toOwnedSlice(a);
 }
 
 /// A nested cfg can disable the owner after emitting earlier attributes.
 /// Keep the caller's prefix intact on both rejection and failure.
-pub fn appendActive(a: A, view: View, start: u32, end: u32, set: Set, out: *std.ArrayList(Range)) ExpandError!bool {
-    var batch: Expansion = .{ .a = a, .view = view, .set = set, .out = out };
+pub fn appendActive(a: A, view: View, start: u32, end: u32, set: Set, out: *std.ArrayList(Range), needs: *Needs) ExpandError!bool {
+    var batch: Expansion = .{ .a = a, .view = view, .set = set, .out = out, .needs = needs };
     const mark = out.items.len;
     errdefer out.shrinkRetainingCapacity(mark);
     if (try batch.attr(start, end, 0)) return true;
@@ -317,10 +386,19 @@ test "rust.names cfg predicates and ordered conditional attributes" {
         .{ "any(feature = \"neon\", target_feature = \"alpha\")", false },
         .{ "version(\"1.90\")", true },
         .{ "version(\"1.90.2\")", false },
+        .{ "version(\"0.7\",)", true },
+        .{ "version(\"1\")", false },
+        .{ "version(\"1.90.0-stable\")", false },
+        .{ "version(\"1.0.65536\")", false },
+        .{ "version(\"1.0.0.0\")", false },
+        .{ "version(\".7\")", false },
+        .{ "version(1.20)", null },
+        .{ "version(\"1.43\", \"1.44\")", null },
     };
     for (cases) |case| {
         const v = try tt.lex(a, symbols, case[0], .rust2024);
-        const got = eval(v, 0, @intCast(v.tokens.tags.len - 1), set);
+        var needs: Needs = .{};
+        const got = eval(v, 0, @intCast(v.tokens.tags.len - 1), set, &needs);
         if (case[1]) |yes| try t.expectEqual(yes, try got) else try t.expectError(error.InvalidCfg, got);
     }
     const attrs = [_]struct { Str, ?[]const Str }{
@@ -332,7 +410,8 @@ test "rust.names cfg predicates and ordered conditional attributes" {
     };
     for (attrs) |case| {
         const v = try tt.lex(a, symbols, case[0], .rust2024);
-        const active = try expand(a, v, 0, @intCast(v.tokens.tags.len - 1), set);
+        var needs: Needs = .{};
+        const active = try expand(a, v, 0, @intCast(v.tokens.tags.len - 1), set, &needs);
         if (case[1]) |names| {
             try t.expectEqual(names.len, active.?.len);
             for (names, active.?) |name, r| try t.expectEqualStrings(name, v.word(r.start));

@@ -1,6 +1,6 @@
 //! Language features and unstable attributes that a crate writes (E0658).
 //! A compiler probe must not accept what the pinned compiler refuses, so an
-//! attribute or ABI that no table lists is unknown and never accepted.
+//! attribute or ABI that no table lists is unknown and never accepted. `Crate.gate` judges the predicates of a `cfg`.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
@@ -47,14 +47,6 @@ const arguments = [_]struct { Str, Str, Str }{
     .{ "doc", "fake_variadic", "rustdoc_internals" }, .{ "doc", "search_unbox", "rustdoc_internals" },
     .{ "doc", "keyword", "rustdoc_internals" },       .{ "doc", "attribute", "rustdoc_internals" },
 };
-const predicates = [_]Gate{
-    .{ "contract_checks", "cfg_contract_checks" },                       .{ "overflow_checks", "cfg_overflow_checks" },
-    .{ "relocation_model", "cfg_relocation_model" },                     .{ "sanitize", "cfg_sanitize" },
-    .{ "sanitizer_cfi_generalize_pointers", "cfg_sanitizer_cfi" },       .{ "sanitizer_cfi_normalize_integers", "cfg_sanitizer_cfi" },
-    .{ "target_has_reliable_f128", "cfg_target_has_reliable_f16_f128" }, .{ "target_has_reliable_f16", "cfg_target_has_reliable_f16_f128" },
-    .{ "target_thread_local", "cfg_target_thread_local" },               .{ "ub_checks", "cfg_ub_checks" },
-    .{ "version", "cfg_version" },
-};
 const abis = std.StaticStringMap(void).initComptime(.{ .{"Rust"}, .{"C"}, .{"C-unwind"}, .{"system"}, .{"system-unwind"} });
 
 const Walk = struct {
@@ -81,13 +73,6 @@ const Walk = struct {
         if (std.mem.eql(u8, name, "rust-call")) return w.needs(token.unwrap().?, "unboxed_closures");
         if (!abis.has(name)) try w.unknown("abi");
     }
-    fn words(w: Walk, args: tree.Range, table: []const Gate) !void {
-        const v = w.c.view(w.at.buffer);
-        for (@backingInt(args.start)..@backingInt(args.end)) |i| {
-            if (!tt.ident(v.tokens.tags[i])) continue;
-            for (table) |gate| if (std.mem.eql(u8, v.word(@intCast(i)), gate[0])) try w.needs(@fromBackingInt(@as(u32, @intCast(i))), gate[1]);
-        }
-    }
     fn attribute(w: Walk, node: @FieldType(tree.Node, "attr")) !void {
         const t = w.c.ast(w.at.buffer);
         const path = t.list(t.as(.path, node.path).segments);
@@ -98,7 +83,6 @@ const Walk = struct {
         if (std.mem.startsWith(u8, name, "rustc_")) return w.needs(token, "rustc_attrs");
         for (attributes) |gate| if (std.mem.eql(u8, name, gate[0])) return w.needs(token, gate[1]);
         if (!stable_attributes.has(name)) return w.unknown("attribute");
-        if (std.mem.eql(u8, name, "cfg") or std.mem.eql(u8, name, "cfg_attr")) return w.words(node.args, &predicates);
         const v = w.c.view(w.at.buffer);
         for (arguments) |gate| if (std.mem.eql(u8, name, gate[0])) {
             for (@backingInt(node.args.start)..@backingInt(node.args.end)) |i| {
@@ -222,13 +206,6 @@ const Walk = struct {
                 if (!std.mem.eql(u8, w.word(t.token(path[path.len - 1])), "cfg")) return w.unknown("attribute of an expression");
             },
             .expr_attrs => try w.needs(token, "stmt_expr_attributes"),
-            inline .item_macro_call, .ty_macro, .pat_macro, .stmt_macro, .expr_macro => |x| {
-                const r = w.c.path(.{ .buffer = w.at.buffer, .node = x.path }) orelse return;
-                if (r.res != .def) return;
-                const builtin = w.c.home(r.res.def).metadata.items[r.res.def.index].builtin orelse return;
-                const name = if (builtin == .empty) w.c.home(r.res.def).row(r.res.def).name else builtin;
-                if (std.mem.eql(u8, w.c.text(name), "cfg")) try w.words(x.args, &predicates);
-            },
             else => {},
         }
     }
@@ -240,21 +217,14 @@ const Walk = struct {
 pub fn uses(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use)) !void {
     for (c.sources(), 0..) |*source, b| {
         const buffer: ids.Buffer = @fromBackingInt(@as(u32, @intCast(b)));
-        var dead = try std.DynamicBitSetUnmanaged.initEmpty(a, source.tree.rows.len);
-        for (0..source.tree.rows.len) |i| {
+        var dead = try std.DynamicBitSetUnmanaged.initEmpty(a, source.tree.len());
+        for (0..source.tree.len()) |i| {
             const at: defs.Place = .{ .buffer = buffer, .node = @fromBackingInt(@as(u32, @intCast(i))) };
             if (!c.active(at)) try bury(a, &source.tree, at.node, &dead);
         }
-        for (0..source.tree.rows.len) |i| {
+        for (0..source.tree.len()) |i| {
             const w: Walk = .{ .a = a, .c = c, .out = out, .at = .{ .buffer = buffer, .node = @fromBackingInt(@as(u32, @intCast(i))) } };
-            if (!dead.isSet(i)) {
-                try w.judge();
-            } else if (source.tree.tag(w.at.node) == .attr) {
-                // The predicate that removed an item is itself judged.
-                const x = source.tree.as(.attr, w.at.node);
-                const path = source.tree.list(source.tree.as(.path, x.path).segments);
-                if (path.len == 1 and std.mem.startsWith(u8, w.word(source.tree.token(path[0])), "cfg")) try w.attribute(x);
-            }
+            if (!dead.isSet(i)) try w.judge();
         }
     }
     for (c.rows.items(.kind), c.rows.items(.place), c.rows.items(.parent)) |kind, place, parent| {

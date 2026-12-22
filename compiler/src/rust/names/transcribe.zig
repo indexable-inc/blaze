@@ -25,8 +25,13 @@ const Error = A.Error || error{
 };
 
 pub fn run(keep: A, a: A, template: View, start: u32, end: u32, input: View, captures: matching.Captures, context: ids.Context) Error!Tokens {
-    return marked(keep, a, template, start, end, input, captures, .{ .context = context, .crate_keyword = context, .dollar_crate = context });
+    return marked(keep, keep, a, template, start, end, input, captures, .{ .context = context, .crate_keyword = context, .dollar_crate = context });
 }
+
+/// Of a token that a macro was given as `$x`: the `$x` that put it into the answer. rustc's `METAVAR_SPANS`. The first
+/// one stays. rustc gives a tree that comes out of two of them the place of the second; here it keeps its own place.
+pub const Variables = std.AutoHashMapUnmanaged(Written, Tokens.Origin);
+pub const Written = struct { span: ids.Span, context: ids.Context };
 
 const Marks = struct {
     context: ids.Context,
@@ -38,20 +43,22 @@ const Marks = struct {
         to: *std.ArrayList(ids.Mark),
         /// A transparent macro's names are the caller's.
         transparent: bool,
+        /// Null when no procedural macro can ask.
+        variables: ?*Variables = null,
         /// Contexts are numbered per crate: the marks of the template's crate, when it is another.
         foreign: ?[]const ids.Mark,
     } = null,
 };
-/// The tokens live in `keep` at their exact size. `a` is scratch.
-pub fn marked(keep: A, a: A, template: View, start: u32, end: u32, input: View, captures: matching.Captures, marks: Marks) Error!Tokens {
+/// The tokens live in `made` until a crate takes them. `a` is scratch.
+pub fn marked(keep: A, made: A, a: A, template: View, start: u32, end: u32, input: View, captures: matching.Captures, marks: Marks) Error!Tokens {
     if (start > end or end >= template.tokens.tags.len) return error.InvalidTemplate;
     var state: State = .{ .keep = keep, .a = a, .template = template, .input = input, .captures = captures, .marks = marks };
     try state.emit(start, end, 0, 0);
     try state.append(.eof, .empty, try state.mark(end));
     return .{
-        .tags = try keep.dupe(Tag, state.rows.items(.tag)),
-        .text = try keep.dupe(Symbol, state.rows.items(.text)),
-        .origin = try keep.dupe(Tokens.Origin, state.rows.items(.origin)),
+        .tags = try made.dupe(Tag, state.rows.items(.tag)),
+        .text = .{ .all = try made.dupe(Symbol, state.rows.items(.text)) },
+        .origin = .{ .loose = try made.dupe(Tokens.Origin, state.rows.items(.origin)) },
         .edition = template.tokens.edition,
     };
 }
@@ -68,6 +75,8 @@ const State = struct {
     indices: [128]u32 = undefined,
     lengths: [128]u32 = undefined,
     last_bound: ids.Context = .root,
+    /// In `$($x)*`. rustc notes no tree that comes out of one.
+    bare: bool = false,
     /// Written context to this expansion's.
     layered: std.AutoHashMapUnmanaged(ids.Context, ids.Context) = .empty,
     // Even an expansion made entirely of ignore expressions must terminate cheaply.
@@ -124,7 +133,7 @@ const State = struct {
             // rustc forgets it after a bracket too.
             else => origin.spacing = .alone,
         }
-        try s.append(s.template.tokens.tags[i], s.template.tokens.text[i], origin);
+        try s.append(s.template.tokens.tags[i], s.template.tokens.text.at(i), origin);
     }
 
     fn intern(s: *State, bytes: []const u8) Error!Symbol {
@@ -133,7 +142,7 @@ const State = struct {
 
     fn nameAt(s: *State, i: u32) Error!Symbol {
         if (!tt.ident(s.template.tokens.tags[i])) return error.InvalidTemplate;
-        const name = s.template.tokens.text[i];
+        const name = s.template.tokens.text.at(i);
         if (name != .empty) return name;
         return s.intern(s.template.word(i));
     }
@@ -145,7 +154,7 @@ const State = struct {
         var i = first;
         while (i < end) {
             if (tags[i] != .dollar or matching.terminalDollar(s.template, i, end)) {
-                if (i >= call_end and i > first and tags[i - 1] == .bang and (tags[i] == .l_paren or tags[i] == .l_bracket or tags[i] == .l_brace)) call_end = s.template.mate[i];
+                if (i >= call_end and i > first and tags[i - 1] == .bang and (tags[i] == .l_paren or tags[i] == .l_bracket or tags[i] == .l_brace)) call_end = s.template.mate(i);
                 try s.literal(i);
                 i += 1;
                 continue;
@@ -157,17 +166,17 @@ const State = struct {
                     var origin = try s.mark(i);
                     origin.context = s.marks.dollar_crate;
                     origin.dollar = true;
-                    try s.append(.kw_crate, s.template.tokens.text[i], origin);
+                    try s.append(.kw_crate, s.template.tokens.text.at(i), origin);
                 },
                 .l_brace => {
-                    const close = s.template.mate[i];
+                    const close = s.template.mate(i);
                     if (close >= end) return error.InvalidTemplate;
                     try s.meta(i, close, depth);
                     i = close;
                 },
                 .l_paren => {
                     if (depth == s.indices.len) return error.TranscriptionLimit;
-                    const close = s.template.mate[i];
+                    const close = s.template.mate(i);
                     if (close >= end or close + 1 >= end) return error.InvalidTemplate;
                     const sep = close + 1;
                     const op = switch (tags[sep]) {
@@ -183,6 +192,9 @@ const State = struct {
                         else => return error.InvalidTemplate,
                     }
                     s.lengths[depth] = n;
+                    const around = s.bare;
+                    defer s.bare = around;
+                    s.bare = sep == op and tags[op] != .question and close - i == 3 and tags[i + 1] == .dollar;
                     for (0..n) |k| {
                         if (k > 0 and sep != op) try s.literal(sep);
                         s.indices[depth] = @intCast(k);
@@ -208,6 +220,12 @@ const State = struct {
         }
     }
 
+    fn note(s: *State, own: Tokens.Origin, variable: Tokens.Origin) Error!void {
+        const known = (s.marks.layers orelse return).variables orelse return;
+        const slot = try known.getOrPut(s.keep, .{ .span = own.span, .context = own.context });
+        if (!slot.found_existing) slot.value_ptr.* = variable;
+    }
+
     fn splice(s: *State, f: anytype, i: u32, forwarded: bool) Error!void {
         // Macro arguments preserve nonterminals. In ordinary syntax only
         // precedence-sensitive fragments still require invisible parentheses.
@@ -218,7 +236,7 @@ const State = struct {
         };
         var start = f.start;
         var end = f.end;
-        if (f.tail == null and f.kind != .tt and start < end and s.input.tokens.tags[start] == .open_none and s.input.mate[start] == end - 1) {
+        if (f.tail == null and f.kind != .tt and start < end and s.input.tokens.tags[start] == .open_none and s.input.mate(start) == end - 1) {
             start += 1;
             end -= 1;
         }
@@ -227,31 +245,36 @@ const State = struct {
         // A statement keeps its group: no `;` has to follow it.
         const grouped = grouping == .syntax or (grouping == .forward and (forwarded or f.kind == .stmt));
         var marker = try s.mark(i);
-        marker.forward_only = grouping == .forward;
+        marker.wrap = if (f.kind == .stmt) .statement else if (grouping == .forward) .forward else .syntax;
         if (grouped) try s.append(.open_none, .empty, marker);
+        // Of a tree in delimiters, those and not what is inside.
+        if (start < end and (f.kind == .ident or f.kind == .lifetime or (f.kind == .tt and !s.bare))) {
+            try s.note(s.input.origin(start), marker);
+            if (end - start > 1) try s.note(s.input.origin(end - 1), marker);
+        }
         var k = start;
         var opaque_until: u32 = 0;
         var enclosed: u32 = 0;
         while (k < end) : (k += 1) {
             const tags = s.input.tokens.tags;
-            if (k >= opaque_until and k > start and tags[k - 1] == .bang and (tags[k] == .l_paren or tags[k] == .l_brace or tags[k] == .l_bracket)) opaque_until = s.input.mate[k];
-            if (!forwarded and k >= opaque_until and (tags[k] == .open_none or tags[k] == .close_none) and s.input.origin(k).forward_only) continue;
+            if (k >= opaque_until and k > start and tags[k - 1] == .bang and (tags[k] == .l_paren or tags[k] == .l_brace or tags[k] == .l_bracket)) opaque_until = s.input.mate(k);
+            if (!forwarded and k >= opaque_until and (tags[k] == .open_none or tags[k] == .close_none) and s.input.origin(k).wrap == .forward) continue;
             if (!forwarded and k >= opaque_until and f.kind != .tt and matching.literalGroup(s.input, k)) {
                 var origin = s.input.origin(k + 1);
                 if (k + 3 >= end) origin.spacing = .alone;
-                try s.append(tags[k + 1], s.input.tokens.text[k + 1], origin);
+                try s.append(tags[k + 1], s.input.tokens.text.at(k + 1), origin);
                 k += 2;
                 continue;
             }
             var origin = s.input.origin(k);
             // Inside of delimiters `<` can compare.
             if ((f.kind == .path or f.kind == .ty) and k >= enclosed) switch (tags[k]) {
-                .l_paren, .l_brace, .l_bracket => enclosed = s.input.mate[k],
+                .l_paren, .l_brace, .l_bracket => enclosed = s.input.mate(k),
                 .lt, .shl => origin.arguments = origin.arguments or (k > start and tt.ident(tags[k - 1])),
                 else => {},
             };
             if (f.kind != .tt and k + 1 == end) origin.spacing = if (f.kind == .ident) .captured else .alone;
-            try s.append(s.input.tokens.tags[k], s.input.tokens.text[k], origin);
+            try s.append(s.input.tokens.tags[k], s.input.tokens.text.at(k), origin);
         }
         if (f.tail) |prefix| {
             var origin = s.input.origin(end);
@@ -292,7 +315,7 @@ const State = struct {
 
     fn meta(s: *State, open: u32, close: u32, depth: usize) Error!void {
         const tags = s.template.tokens.tags;
-        if (close - open < 4 or tags[open + 2] != .l_paren or s.template.mate[open + 2] != close - 1) return error.InvalidTemplate;
+        if (close - open < 4 or tags[open + 2] != .l_paren or s.template.mate(open + 2) != close - 1) return error.InvalidTemplate;
         const first = open + 3;
         const end = close - 1;
         const Op = enum { index, len, count, ignore, concat };
@@ -406,8 +429,9 @@ test "rust.names transcribe nested repetition, counts, identifier construction a
         const got = try run(a, a, template, 0, @intCast(template.tokens.tags.len - 1), input, captures, context);
         const want = try tt.lex(a, symbols, case[1], .rust2021);
         try t.expectEqualSlices(Tag, want.tokens.tags, got.tags);
-        try t.expectEqualSlices(Symbol, want.tokens.text, got.text);
-        for (got.origin.?, got.text, got.tags) |origin, text, tag| {
+        try t.expectEqualSlices(Symbol, want.tokens.text.all, got.text.all);
+        for (got.text.all, got.tags, 0..) |text, tag, i| {
+            const origin = got.origin.at(i);
             const spliced = tag == .ident and symbols.get(text).len == 1;
             try t.expectEqual(if (spliced) ids.Context.root else context, origin.context);
             try t.expectEqual(if (spliced) ids.Edition.rust2018 else ids.Edition.rust2021, origin.edition);
@@ -443,15 +467,15 @@ test "rust.names forward nonterminals and desugar documentation before matching"
         const first = (try matcher.match(a, input.view, input.start, input.end, parse)).?;
         const nested = try run(a, a, forward, 0, @intCast(forward.tokens.tags.len - 1), input.view, first, @fromBackingInt(1));
         const view = try tt.index(a, symbols, nested, @fromBackingInt(1));
-        const second = (try matcher.match(a, view, 3, view.mate[2], parse)).?;
+        const second = (try matcher.match(a, view, 3, view.mate(2), parse)).?;
         const result = try run(a, a, output, 0, @intCast(output.tokens.tags.len - 1), view, second, @fromBackingInt(2));
         const parsed = try parse(a, &result, .items, 0);
         try t.expectEqual(0, parsed.tree.errors.items.len);
         try t.expectEqual(1, parsed.tree.as(.root, .none).items.len);
         const wrapped = try run(a, a, relay, 0, @intCast(relay.tokens.tags.len - 1), input.view, first, @fromBackingInt(1));
         const args = try tt.index(a, symbols, wrapped, @fromBackingInt(1));
-        try t.expect((try whole.match(a, args, 3, args.mate[2], parse)) != null);
-        const captured = (try pass.match(a, args, 3, args.mate[2], parse)).?;
+        try t.expect((try whole.match(a, args, 3, args.mate(2), parse)) != null);
+        const captured = (try pass.match(a, args, 3, args.mate(2), parse)).?;
         const relayed = try run(a, a, emit, 0, @intCast(emit.tokens.tags.len - 1), args, captured, @fromBackingInt(2));
         try t.expectEqualSlices(Tag, result.tags, relayed.tags);
     }

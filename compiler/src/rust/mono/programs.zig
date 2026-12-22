@@ -204,6 +204,52 @@ pub const whole = [_]Program{
     \\#[cfg(target_arch = "aarch64")] fn main() { unsafe { vendor::run() } }
     \\#[cfg(not(target_arch = "aarch64"))] fn main() {}
     },
+    // A constructor that takes private fields is not imported, so its name is free for a parameter.
+    .{ .name = "private_constructor", .body =
+    \\mod half { #[allow(non_camel_case_types)] #[derive(Clone, Copy, Debug)] pub struct h16(u16); pub fn one() -> h16 { h16(1) } }
+    \\mod other { #[allow(non_snake_case)] pub fn h16() -> u8 { 7 } }
+    \\mod user { use super::half::*; use super::other::*; #[derive(Debug)] pub enum S { F(h16) } pub fn a(h16: h16) -> S { S::F(h16) } pub fn b() -> u8 { h16() } }
+    \\fn main() { println!("{:?} {}", user::a(half::one()), user::b()); }
+    },
+    // The integer of an enum is the type that a macro was given.
+    .{ .name = "repr_fragment", .body =
+    \\macro_rules! e { ($t:ty, $n:ident) => { #[repr($t)] #[derive(Clone, Copy)] enum $n { A = 3, B = 5 } } }
+    \\e!(u8, Small); e!(u64, Large);
+    \\fn main() { println!("{} {} {} {}", size_of::<Small>(), size_of::<Large>(), Small::A as u8, Large::B as u64); }
+    },
+    // A pattern's constant comes from a trait that only the function's own block imports.
+    .{ .name = "block_trait", .body =
+    \\mod props {
+    \\    pub trait P { const N: &'static [u8]; const M: &'static [u8]; }
+    \\    pub struct A;
+    \\    impl P for A { const N: &'static [u8] = "a".as_bytes(); const M: &'static [u8] = b"bc"; }
+    \\}
+    \\fn find(p: &[u8]) -> Option<u8> { use self::props::*; Some(match p { A::N | A::M => 1, _ => return None }) }
+    \\fn main() { println!("{:?} {:?} {:?} {}", find(b"a"), find(b"bc"), find(b"b"), 0x7F as char <= 'z'); }
+    },
+    .{ .name = "default_const", .body =
+    \\struct V<T, P = [u8; { 1 + 1 }], const MIN: usize = { usize::MIN }, const MAX: usize = { usize::MAX - 1 }>(Vec<T>, core::marker::PhantomData<P>);
+    \\type W<T, const MIN: usize = 3, const MAX: usize = { u8::MAX as usize }> = V<T, (), MIN, MAX>;
+    \\impl<T, P, const MIN: usize, const MAX: usize> V<T, P, MIN, MAX> {
+    \\    fn new(v: Vec<T>) -> Self { V(v, core::marker::PhantomData) }
+    \\    fn say(&self) -> (usize, usize, usize, usize) { (self.0.len(), size_of::<P>(), MIN, MAX) }
+    \\}
+    \\impl<T, P, const MIN: usize, const MAX: usize> core::ops::Deref for V<T, P, MIN, MAX> { type Target = Vec<T>; fn deref(&self) -> &Vec<T> { &self.0 } }
+    \\struct S { v: V<u8>, w: W<u16> }
+    \\fn main() {
+    \\    let s = S { v: V::new(vec![1, 2]), w: V::new(vec![4]) };
+    \\    println!("{:?} {:?} {}", s.v.say(), s.w.say(), s.v.iter().count() + s.w.iter().count());
+    \\}
+    },
+    .{ .name = "record_alias", .body =
+    \\trait Okay<F: ?Sized> { type Mark; }
+    \\struct Here { n: u8 }
+    \\struct S;
+    \\impl Okay<str> for S { type Mark = Here; }
+    \\impl<'a, F: ?Sized, T: Okay<F>> Okay<&'a F> for &'a T { type Mark = T::Mark; }
+    \\type Mark<F, T> = <T as Okay<F>>::Mark;
+    \\fn main() { let m = Mark::<&str, &S> { n: 7 }; println!("{}", m.n); }
+    },
     // The reference has a niche, so it is first in memory: an address of the pair must agree.
     .{ .name = "niche_pair", .body =
     \\struct A { n: u64, m: u64 }
@@ -402,6 +448,11 @@ pub const all = [_]Program{
     .{ .name = "checked", .body = "fn get(x: Option<u32>) -> i32 { match x { Some(v) => v as i32, None => 50 } } fn run() -> i32 { get(7u32.checked_add(8)) + get(u32::MAX.checked_add(1)) }" },
     .{ .name = "str_len", .body = "fn run() -> i32 { \"twelve bytes\".len() as i32 }" },
     .{ .name = "size_of", .body = "fn run() -> i32 { (size_of::<Option<Box<u8>>>() + size_of::<Result<u32, u8>>() * 2 + size_of::<Option<core::num::NonZeroI32>>() * 4 + size_of::<Option<core::time::Duration>>()) as i32 }" },
+    .{ .name = "valued_enum", .body = "#[repr(u8)] #[derive(Clone, Copy, PartialEq)] enum Load<V, const N: usize> { Clear([V; N]) = 3, Keep = 4, Any = 10 } fn tag<V: Copy, const N: usize>(x: &Load<V, N>) -> i32 { unsafe { *(x as *const _ as *const u8) as i32 } } fn run() -> i32 { let c: Load<u16, 2> = Load::Clear([1, 2]); let k: Load<Box<u8>, 0> = Load::Keep; let k = std::mem::discriminant(&k) == std::mem::discriminant(&Load::Keep); tag(&c) + tag(&Load::<u8, 1>::Any) + size_of_val(&c) as i32 + k as i32 }" },
+    .{ .name = "enum_values_from_its_variants", .body = "#[repr(i8)] #[derive(Clone, Copy, PartialEq)] enum E { A = -3, B, C = E::A as i8 * 4 + E::B as u8 as i8, D = Self::C as i8 + 9, F } #[derive(Clone, Copy)] enum N { Z, Y = N::Z as isize + 5 } fn run() -> i32 { let e = [E::A, E::B, E::C, E::D, E::F]; let mut h = 0; for x in e { h = h * 3 + x as i32; } h ^ E::F as i32 ^ (N::Y as i32) << 3 ^ N::Z as i32 ^ (e[2] == E::C) as i32 }" },
+    .{ .name = "deref_seventy_five_times", .body = "struct W<T>(T); impl<T> std::ops::Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } } type A<T> = W<W<W<W<W<T>>>>>; type B<T> = A<A<A<A<A<T>>>>>; trait Make { fn make() -> Self; } impl<T: Make> Make for W<T> { fn make() -> Self { W(T::make()) } } struct Last { v: i32 } impl Make for Last { fn make() -> Self { Last { v: 5 } } } impl Last { fn seen(&self) -> i32 { self.v + 1 } } fn at(x: &Last) -> i32 { x.v } fn run() -> i32 { let x: B<B<B<Last>>> = Make::make(); x.seen() * 100 + x.v * 10 + at(&x) }" },
+    // Only `Fail<R>` says what R is, and `R::Done` beside it waits for that.
+    .{ .name = "role_from_a_closures_error", .body = "trait Role { type Done; type Io; fn code(self) -> i32; } struct Fail<R: Role>(R); struct Left; struct Right; impl Role for Left { type Done = i32; type Io = u8; fn code(self) -> i32 { 3 } } impl Role for Right { type Done = (); type Io = u16; fn code(self) -> i32 { 5 } } trait Small {} impl Small for u8 {} impl Small for u16 {} trait Step { type Out; fn step(self) -> Self::Out; } struct Start<F>(F); impl<R, F> Step for Start<F> where R: Role, R::Io: Small, F: FnOnce(u8) -> Result<R::Done, Fail<R>> { type Out = Result<R::Done, Fail<R>>; fn step(self) -> Self::Out { (self.0)(7) } } fn drive<S: Step>(s: S) -> S::Out { s.step() } fn run() -> i32 { let n = 4; let a = drive(Start(move |x: u8| -> Result<i32, Fail<Left>> { Ok(x as i32 * n) })); let b = drive(Start(|_: u8| -> Result<(), Fail<Right>> { Err(Fail(Right)) })); let a = match a { Ok(v) => v, Err(f) => f.0.code() }; let b = match b { Ok(()) => 0, Err(f) => f.0.code() }; a * 2 + b }" },
     .{ .name = "caller", .body =
     \\use core::panic::Location;
     \\#[track_caller] fn line() -> &'static Location<'static> { Location::caller() }
@@ -418,6 +469,30 @@ pub const all = [_]Program{
     \\        .at());
     \\    h = h.wrapping_mul(7) ^ hash(here!());
     \\    h = h.wrapping_mul(7) ^ call(line);
+    \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
+    \\}
+    },
+    .{ .name = "caller_const", .body =
+    \\use core::panic::Location;
+    \\type L = &'static Location<'static>;
+    \\#[track_caller] const fn line() -> L { Location::caller() }
+    \\#[track_caller] const fn through(_: u8) -> L { line() }
+    \\const fn own() -> L { line() }
+    \\struct Unit;
+    \\impl Unit { #[track_caller] const fn at(&self) -> L { Location::caller() } }
+    \\macro_rules! here { () => { line() } }
+    \\const A: L = line();
+    \\const B: [L; 3] = [ through(1),
+    \\    Unit
+    \\      .at(), here!()];
+    \\static C: (L, L) = (own(), Location::caller());
+    \\const LINE: u32 = line().line() * 100 + line().column();
+    \\const FILE: usize = line().file().len();
+    \\fn hash(l: L) -> u32 { l.line().wrapping_mul(31) ^ l.column() }
+    \\fn run() -> i32 {
+    \\    let mut h = LINE;
+    \\    for l in [A, B[0], B[1], B[2], C.0, C.1, const { line() }] { h = h.wrapping_mul(7) ^ hash(l); }
+    \\    assert_eq!(FILE, A.file().len());
     \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
     \\}
     },
@@ -523,6 +598,7 @@ pub const all = [_]Program{
     \\    show(format_args!("O {} {}", 340282366920938463463374607431768211455u128, 1_0i8));
     \\    show(format_args!("P {n} {n} {}", 1, n = 4));
     \\    show(format_args!("Q {} {:1$}", x, 5));
+    \\    show(format_args!("R {:1$} {:.*} {0:.3$}", x, &w, 2.5, &mut &w));
     \\    show(format_args!("S {} {}", &format_args!("n{}", x), format_args!("lit")));
     \\    payload(|| panic!("plain")) | payload(|| panic!("gone {}", 3)) << 2 | payload(|| { let n = std::env::args().count(); panic!("gone {}", n) }) << 4
     \\}

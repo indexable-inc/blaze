@@ -60,26 +60,33 @@ pub fn module(unit: Unit, inputs: Inputs, earlier: []const Digest) !Digest {
     return finish(&h);
 }
 
-/// Sibling directories that a script's root file reaches with
+/// Directories beside the package that a script's root file reaches with
 /// `#[path = "../name/..."]`. They are inputs like the package itself.
 /// A deeper escape stays outside every grant and fails to compile.
 pub fn siblings(a: A, io: std.Io, unit: Unit) ![]const S {
     if (unit.target.kind != .build) return &.{};
     const text = try std.Io.Dir.cwd().readFileAlloc(io, unit.root, a, .limited(16 << 20));
+    const here = std.fs.path.dirname(unit.root) orelse return error.OutsideSourceRoot;
+    const parent = std.fs.path.dirname(unit.package.dir) orelse return error.OutsideSourceRoot;
     var found: std.ArrayList(S) = .empty;
     var rest: S = text;
-    const start = "#[path = \"../";
-    while (std.mem.find(u8, rest, start)) |at| {
+    const start = "#[path = \"";
+    while (std.mem.find(u8, rest, start ++ "../")) |at| {
         rest = rest[at + start.len ..];
-        const end = std.mem.findAny(u8, rest, "/\"\n") orelse break;
-        if (rest[end] != '/' or end == 0 or std.mem.eql(u8, rest[0..end], "..")) return error.OutsideSourceRoot;
-        const parent = std.fs.path.dirname(unit.package.dir) orelse return error.OutsideSourceRoot;
-        const dir = try std.fs.path.join(a, &.{ parent, rest[0..end] });
+        const end = std.mem.findAny(u8, rest, "\"\n") orelse break;
+        const file = try std.fs.path.resolve(a, &.{ here, rest[0..end] });
+        if (below(file, unit.package.dir) != null) continue;
+        const inside = below(file, parent) orelse return error.OutsideSourceRoot;
+        const dir = file[0 .. file.len - inside.len + (std.mem.findAny(u8, inside, std.fs.path.sep_str) orelse return error.OutsideSourceRoot)];
         for (found.items) |old| {
             if (std.mem.eql(u8, old, dir)) break;
         } else try found.append(a, dir);
     }
     return found.items;
+}
+
+fn below(file: S, dir: S) ?S {
+    return if (file.len > dir.len + 1 and std.mem.startsWith(u8, file, dir) and std.fs.path.isSep(file[dir.len])) file[dir.len + 1 ..] else null;
 }
 
 pub const Planner = struct {
@@ -94,31 +101,45 @@ pub const Planner = struct {
     pub fn next(self: *Planner, unit: Unit, earlier: []const Digest, script_result: ?Digest) !Digest {
         const path = unit.package.dir;
         if (!std.fs.path.isAbsolute(path) or path.len < 2) return error.MissingHostPackageDirectory;
-        const root = try self.roots.getOrPut(self.a, path);
-        if (!root.found_existing) root.value_ptr.* = if (self.cache) |cache| try cache.hashed(self.a, path, .tree) else try @import("cache.zig").snapshot(self.a, self.io, path);
-        var sources = root.value_ptr.*;
         const extra = try siblings(self.a, self.io, unit);
+        const macros = for (unit.dependencies) |dep| {
+            if (self.macro_units.contains(dep.unit)) break true;
+        } else false;
+        const reruns = if (self.cache) |cache| (if (cache.reruns) |r| (if (r.owns(unit, extra.len, macros)) r else null) else null) else null;
+        const seed = try module(unit, .{ .sources = @splat(0), .script_result = script_result }, earlier);
+        const own = if (reruns) |r| try r.tree(self.a, seed) else null;
+        const tree = own orelse try self.whole(path);
+        var sources = tree;
         if (extra.len != 0) {
             var h = Hash.init(.{});
             add(&h, &sources);
             for (extra) |dir| {
                 add(&h, dir);
-                add(&h, &if (self.cache) |cache| try cache.hashed(self.a, dir, .tree) else try @import("cache.zig").snapshot(self.a, self.io, dir));
+                add(&h, &if (self.cache) |cache| try cache.hashed(self.a, dir, .tree) else try @import("cache.zig").snapshot(self.a, self.io, dir, .package, null));
             }
             sources = finish(&h);
         }
         // A script is compiled with the text its macros gave, so it follows what ran them.
         // The macro crate does not: its program is the same whoever starts it.
-        if (unit.target.kind == .build) if (self.cache) |cache| for (unit.dependencies) |dep| {
-            if (!self.macro_units.contains(dep.unit)) continue;
+        if (unit.target.kind == .build and macros) if (self.cache) |cache| {
             var h = Hash.init(.{});
             add(&h, &sources);
             add(&h, cache.macros);
             sources = finish(&h);
-            break;
         };
         if (unit.target.kind == .proc_macro) try self.macro_units.put(self.a, earlier.len, {});
-        return module(unit, .{ .sources = sources, .script_result = script_result }, earlier);
+        const key = try module(unit, .{ .sources = sources, .script_result = script_result }, earlier);
+        if (reruns) |r| {
+            try r.seen.put(r.a, earlier.len, .{ .seed = seed, .tree = tree });
+            try r.trees.put(r.a, key, tree);
+        }
+        return key;
+    }
+
+    fn whole(self: *Planner, path: S) !Digest {
+        const root = try self.roots.getOrPut(self.a, path);
+        if (!root.found_existing) root.value_ptr.* = if (self.cache) |cache| try cache.hashed(self.a, path, .tree) else try @import("cache.zig").snapshot(self.a, self.io, path, .package, null);
+        return root.value_ptr.*;
     }
 };
 

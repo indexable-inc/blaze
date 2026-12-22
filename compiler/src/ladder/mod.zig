@@ -2,6 +2,9 @@
 //! Every file is measured alone, so one missing feature never hides another.
 //! zig build ladder -- DIR --rung=syntax [--all-files] [--failures] [--jobs=1]
 //! zig build ladder -- DIR --rung=code --twice makes each shared instance in its program too: `RecordDiffers` is a bug.
+//! zig build ladder -- src/rust/mono --rung=run [--only=hex,regex] [--twice]
+//! Compiles and runs the programs against rustc's. Without --only, or with --twice, it also builds them from nothing
+//! with 1 and with --jobs threads and compares every byte. See steady.zig.
 //! zig build ladder -- --score [CORPUS] [--rung=flow] [--all | --ranks=A-B] [--jobs=4]
 //! Every function of the pinned sysroot and the first 300 roots (all 5,000 with --all) on every
 //! rung: ok, gap (we say we do not support it) or wrong (we report an error, or broke our own rule).
@@ -96,7 +99,7 @@ fn measure(rung: Rung, input: File, lane: *Lane) !Result {
     const lexed_at = now();
     out.lex_ns = lexed_at - start;
     if (std.mem.indexOfScalar(@import("../rust/syntax/tokens.zig").Tag, tokens.tags, .invalid)) |invalid| {
-        out.fault = try faultAt(keep, "invalid token", src, tokens.starts.?[invalid]);
+        out.fault = try faultAt(keep, "invalid token", src, tokens.starts.?.at(invalid));
         return out;
     }
     const ast = try parser.parseFull(a, &tokens);
@@ -106,7 +109,7 @@ fn measure(rung: Rung, input: File, lane: *Lane) !Result {
     const at = @backingInt(err.token);
     const before: @import("../rust/syntax/tokens.zig").Tag = if (at == 0) .eof else tokens.tags[at - 1];
     const kind = try std.fmt.allocPrint(keep, "{s} after {s}: {s}", .{ @tagName(tokens.tags[at]), @tagName(before), err.message });
-    out.fault = try faultAt(keep, kind, src, tokens.starts.?[at]);
+    out.fault = try faultAt(keep, kind, src, tokens.starts.?.at(at));
     return out;
 }
 
@@ -125,7 +128,10 @@ fn faultAt(a: Allocator, kind: []const u8, src: []const u8, offset: u32) !Fault 
 
 const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole: u32 = 0, last: u32 = std.math.maxInt(u32), path: []const u8, fault: Fault };
 
-pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, names_root: ?[]const u8 = null, only: ?[]const u8 = null };
+/// The system that crates are scored for when nothing else is said.
+pub const here = (@import("../rust/package/mod.zig").Options{}).target;
+
+pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, names_root: ?[]const u8 = null, target: []const u8 = here, only: ?[]const u8 = null };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
     if (args.len != 0 and std.mem.eql(u8, args[0], "--reduce")) return @import("reduce.zig").command(a, io, args[1..], w);
@@ -134,6 +140,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     if (args.len != 0 and std.mem.eql(u8, args[0], "--scripts-lane")) return @import("scripts.zig").lane(a, io, w);
     if (args.len != 0 and std.mem.eql(u8, args[0], "--macros-native")) return @import("native_macros.zig").command(a, io, args[1..], w);
     if (@import("code.zig").isWorker(args)) std.process.exit(try @import("code.zig").worker(a, args[1]));
+    if (@import("steady.zig").isWorker(args)) return @import("steady.zig").worker(a, io, args, w);
+    if (args.len > 1 and std.mem.eql(u8, args[0], "--steady")) return @import("steady.zig").main(a, io, args[1..], w);
     var opts: Options = .{};
     var roots: std.ArrayList([]const u8) = .empty;
     var fetch = false;
@@ -141,6 +149,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var all = false;
     var explicit_rung = false;
     var build_scripts = false;
+    var systems: ?[]const u8 = null;
     var ready = false;
     var programs: @import("scripts.zig").Programs = .all;
     var compare = false;
@@ -154,6 +163,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var part: ?[]const u8 = null;
     var part_stage: @import("names.zig").Stage = .score;
     var rows = false;
+    var commands = false;
     var output: ?[]const u8 = null;
     for (args) |arg| {
         if (std.mem.startsWith(u8, arg, "--rung=")) {
@@ -181,6 +191,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             part_stage = std.meta.stringToEnum(@import("names.zig").Stage, arg["--stage=".len..]) orelse return error.UnknownRung;
         } else if (std.mem.eql(u8, arg, "--rows")) {
             rows = true;
+        } else if (std.mem.eql(u8, arg, "--commands")) {
+            commands = true;
         } else if (std.mem.startsWith(u8, arg, "--ranks=")) {
             ranks = try @import("score.zig").Ranks.parse(arg["--ranks=".len..]);
         } else if (std.mem.eql(u8, arg, "--all")) {
@@ -189,6 +201,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             fetch = true;
         } else if (std.mem.eql(u8, arg, "--scripts")) {
             build_scripts = true;
+        } else if (std.mem.startsWith(u8, arg, "--systems=")) {
+            systems = arg["--systems=".len..];
         } else if (std.mem.eql(u8, arg, "--ready")) {
             ready = true;
         } else if (std.mem.eql(u8, arg, "--no-macros")) {
@@ -199,6 +213,9 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             opts.names_root = arg["--names-root=".len..];
         } else if (std.mem.startsWith(u8, arg, "--only=")) {
             opts.only = arg["--only=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--target=")) {
+            opts.target = arg["--target=".len..];
+            _ = try @import("../rust/package/cfg.zig").flags(opts.target, .target);
         } else if (std.mem.eql(u8, arg, "--twice")) {
             opts.twice = true;
         } else if (std.mem.eql(u8, arg, "--oracle")) {
@@ -218,9 +235,9 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         } else try roots.append(a, arg);
     }
     opts.top = top orelse opts.top;
-    if (opts.twice and (score or opts.rung != .code)) return error.TwiceNeedsRungCode;
+    if (opts.twice and (score or (opts.rung != .code and opts.rung != .run))) return error.TwiceNeedsRungCodeOrRun;
     // Only score.zig passes this, to a process of its own.
-    if (part) |dir| return @import("names.zig").work(a, io, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneCorpus, dir, opts.jobs, part_stage);
+    if (part) |dir| return @import("names.zig").work(a, io, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneCorpus, dir, opts.jobs, part_stage, opts.target);
     if (blockers) {
         if (score or !explicit_rung or roots.items.len != 1) return error.ExpectedOneLedgerAndRung;
         return @import("blockers.zig").run(a, io, roots.items[0], opts.rung, top orelse 3, w);
@@ -228,6 +245,10 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     if (slow) {
         if (score or compare or plan or roots.items.len != 1) return error.ExpectedOneLedger;
         return @import("slow.zig").run(a, io, roots.items[0], top orelse 20, w);
+    }
+    if (commands) {
+        if (score or roots.items.len != 3) return error.ExpectedBlazeLedgerAndOutput;
+        return @import("commands.zig").run(a, io, roots.items[0], roots.items[1], roots.items[2], try @import("../project/files.zig").corpus(a), ranks orelse .{ .last = 30 }, w);
     }
     if (ranks != null and (!score or all)) return error.RanksRequireScore;
     if ((since != null or seconds != null) and !score) return error.PartialRequiresScore;
@@ -258,13 +279,14 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         };
         return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (all) 5000 else 300 }, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .output = output, .since = since, .seconds = seconds orelse 20 }, w);
     }
+    if (systems != null and !build_scripts) return error.SystemsRequireScripts;
     if (ready) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
         return @import("scripts.zig").finished(a, io, roots.items[0], if (all) 5000 else 300, w);
     }
     if (build_scripts) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
-        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, programs, opts.top, w);
+        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, programs, opts.top, systems, if (opts.jobs == 0) @import("scripts.zig").usual_lanes else opts.jobs, w);
     }
     if (programs != .all) return error.NoMacrosRequiresScripts;
     if (all) return error.AllRequiresScore;
@@ -284,7 +306,7 @@ pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *I
     if (opts.rung == .code or opts.rung == .run) return @import("code.zig").run(a, io, roots, opts, w);
     if (opts.rung == .bodies) return @import("bodies.zig").run(a, io, roots, opts, w);
     if (opts.rung == .flow) return @import("flow.zig").run(a, io, roots, opts, w);
-    if (opts.rung == .names) return @import("names.zig").run(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.failures, w);
+    if (opts.rung == .names) return @import("names.zig").run(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.target, opts.failures, w);
     if (opts.rung == .items) {
         if (opts.oracle) {
             if (roots.len != 1) return error.ExpectedOneCorpus;
@@ -504,6 +526,7 @@ test {
     _ = @import("graph.zig");
     _ = @import("score.zig");
     _ = @import("compare.zig");
+    _ = @import("commands.zig");
     _ = @import("rows.zig");
     _ = @import("plan.zig");
     _ = @import("parts.zig");

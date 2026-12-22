@@ -6,6 +6,7 @@ const std = @import("std");
 const ledger = @import("ledger.zig");
 const Rung = @import("mod.zig").Rung;
 const Clock = @import("../fast/meter.zig").Clock;
+const Budget = @import("../fast/budget.zig").Budget;
 const now = @import("../accel/platform.zig").now;
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -16,7 +17,7 @@ pub const Slot = extern struct {
     /// Place in `todo` plus one, or one of the two below.
     crate: u32 align(64) = idle,
     rung: u32 = 0,
-    /// 1: it used more time than the limit. 2: the worker died here.
+    /// 1: it used twice the time of the limit. 2: the worker died here. 3: it is over the limit and gets no memory.
     over: u32 = 0,
     /// Not 0 while it waits for a crate that another lane builds.
     waits: u32 = 0,
@@ -47,6 +48,9 @@ pub const Slot = extern struct {
     }
     pub fn at(s: *const Slot) Rung {
         return @fromBackingInt(@intCast(@atomicLoad(u32, &s.rung, .monotonic)));
+    }
+    pub fn late(s: *const Slot) bool {
+        return @atomicLoad(u32, &s.over, .monotonic) == 3;
     }
     pub fn end(s: *Slot) void {
         @atomicStore(u32, &s.crate, idle, .release);
@@ -82,11 +86,13 @@ pub const Part = struct {
     unless: []const u64,
     sysroot: bool,
     slots: *[max_lanes]Slot,
+    /// By lane. Set before the first crate begins.
+    budgets: []Budget = &.{},
     map: Io.File.MemoryMap,
     journal: Io.File,
     end: u64 = 0,
     lock: Io.Mutex = .init,
-    /// Take no new crate: one is over the limit, and the others may still finish.
+    /// Take no new crate: one does not end, and the others may still finish.
     drain: std.atomic.Value(bool) = .init(false),
     finished: std.atomic.Value(bool) = .init(false),
     failed: ?anyerror = null,
@@ -154,8 +160,8 @@ pub const Part = struct {
         p.drain.store(true, .monotonic);
     }
 
-    /// Runs beside the lanes. A lane that is over the limit cannot be stopped alone, so once every other lane is idle
-    /// the process ends with it.
+    /// Runs beside the lanes. A crate over the limit gets no more memory, which ends it, and the lane goes on. One that
+    /// asks for none cannot be stopped alone, so once every other lane is idle the process ends with it.
     pub fn watch(p: *Part) void {
         const parent = parentId();
         while (!p.finished.load(.acquire)) {
@@ -171,13 +177,18 @@ pub const Part = struct {
     }
 
     fn mark(p: *Part) void {
-        for (p.slots) |*s| {
+        for (p.slots, 0..) |*s, lane| {
             const crate = s.doing();
-            if (!Slot.isCrate(crate) or s.over != 0) continue;
+            if (!Slot.isCrate(crate) or s.over == 1) continue;
             const clock: Clock = @bitCast(s.clock);
             const spent = clock.ns() -| s.from;
             // The lane may have moved on while we read.
             if (s.doing() != crate or spent <= p.limit_ns) continue;
+            if (spent <= 2 * p.limit_ns) {
+                s.over = 3;
+                p.budgets[lane].stop(crate);
+                continue;
+            }
             s.over = 1;
             p.drain.store(true, .monotonic);
         }
@@ -187,7 +198,7 @@ pub const Part = struct {
         var any = false;
         for (p.slots) |*s| {
             if (s.doing() == Slot.idle or @atomicLoad(u32, &s.waits, .acquire) != 0) continue;
-            if (s.over == 0) return false;
+            if (s.over != 1) return false;
             any = true;
         }
         return any;
@@ -209,6 +220,8 @@ pub const Workers = struct {
     corpus: S,
     dir: S,
     stage: @import("names.zig").Stage,
+    /// The triple that the crates are scored for.
+    target: S = @import("mod.zig").here,
     seconds: u32,
     w: *Io.Writer,
     /// How many crates to score in all, for the lines of progress.
@@ -283,6 +296,7 @@ pub const Workers = struct {
             try std.process.executablePathAlloc(p.io, p.a),
             try std.fmt.allocPrint(p.a, "--part={s}", .{p.dir}),
             try std.fmt.allocPrint(p.a, "--stage={t}", .{p.stage}),
+            try std.fmt.allocPrint(p.a, "--target={s}", .{p.target}),
             try std.fmt.allocPrint(p.a, "--jobs={d}", .{jobs}),
             p.corpus,
         } });
@@ -341,6 +355,9 @@ pub fn score(a: A, workers: anytype, src: S, all: []const S, jobs: u32, limit_s:
         const end = try workers.run(part, library, width);
         try ledger.join(a, end.journal, table);
         workers.crates = corpus.count();
+        for (corpus.keys()[before..], corpus.values()[before..]) |name, *root| for (root.rows.bad.items) |row| {
+            if (std.mem.eql(u8, row.reason, late)) try tell(w, name, root.dir, row);
+        };
         if (units.count() == 0) {
             const rung = std.enums.fromInt(Rung, end.slots[0].rung) orelse return error.InvalidSlots;
             try w.print("CRASH the library in {t}\n", .{rung});
@@ -386,12 +403,22 @@ pub fn score(a: A, workers: anytype, src: S, all: []const S, jobs: u32, limit_s:
 /// A crash is our bug, and more time than the limit is something that we do not do yet.
 fn convict(a: A, w: *Io.Writer, corpus: *ledger.Roots, src: S, name: S, slot: *const Slot, limit_s: ?u32) !void {
     const rung = std.enums.fromInt(Rung, slot.rung) orelse return error.InvalidSlots;
-    const reason: S = if (limit_s == null) "crash" else "time";
-    const detail = if (limit_s) |s| try std.fmt.allocPrint(a, "more than {d} s of one core", .{s}) else "the scorer died here";
+    const reason: S = "crash";
+    const row: ledger.Row = if (limit_s) |s| try overtime(a, rung, s) else .{ .key = std.hash.Wyhash.hash(0, reason), .rung = rung, .mark = .wrong, .reason = reason, .detail = "the scorer died here" };
     var root: ledger.Root = .{ .dir = try path.join(a, &.{ src, name }) };
-    try root.rows.bad.append(a, .{ .key = std.hash.Wyhash.hash(0, reason), .rung = rung, .mark = if (limit_s == null) .wrong else .gap, .reason = reason, .detail = detail });
+    try root.rows.bad.append(a, row);
     try corpus.put(a, name, root);
-    try w.print("{s} {s} in {t}: {s}; alone: zig-out/bin/blaze-ladder {s} --rung={t}\n", .{ if (limit_s == null) "CRASH" else "TIME", name, rung, detail, root.dir, rung });
+    try tell(w, name, root.dir, row);
+}
+
+const late: S = "time";
+
+pub fn overtime(a: A, rung: Rung, limit_s: u64) !ledger.Row {
+    return .{ .key = std.hash.Wyhash.hash(0, late), .rung = rung, .mark = .gap, .reason = late, .detail = try std.fmt.allocPrint(a, "more than {d} s of one core", .{limit_s}) };
+}
+
+fn tell(w: *Io.Writer, name: S, dir: S, row: ledger.Row) !void {
+    try w.print("{s} {s} in {t}: {s}; alone: zig-out/bin/blaze-ladder {s} --rung={t}\n", .{ if (row.mark == .wrong) "CRASH" else "TIME", name, row.rung, row.detail, dir, row.rung });
     try w.flush();
 }
 

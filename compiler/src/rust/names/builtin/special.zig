@@ -77,14 +77,14 @@ pub fn expand(c: *Crate, p: Place, name: Str, start: u32, end: u32) !Tokens {
     return switch (tag) {
         .item_macro_call => .{
             .tags = &.{.eof},
-            .text = &.{.empty},
-            .origin = try c.a.dupe(Tokens.Origin, &.{o}),
+            .text = .{ .all = &.{.empty} },
+            .origin = .{ .loose = try c.a.dupe(Tokens.Origin, &.{o}) },
             .edition = o.edition,
         },
         .expr_macro, .stmt_macro => .{
             .tags = &.{ .l_paren, .r_paren, .eof },
-            .text = &.{ .empty, .empty, .empty },
-            .origin = try c.a.dupe(Tokens.Origin, &.{ o, o, o }),
+            .text = .{ .all = &.{ .empty, .empty, .empty } },
+            .origin = .{ .loose = try c.a.dupe(Tokens.Origin, &.{ o, o, o }) },
             .edition = o.edition,
         },
         else => error.InvalidDiagnosticMacroPosition,
@@ -107,7 +107,7 @@ fn surround(a: A, v: tt.View, start: u32, end: u32, prefix: []const Token, suffi
     }
     const after = prefix.len + (end - start);
     @memcpy(tags[prefix.len..after], v.tokens.tags[start..end]);
-    @memcpy(text[prefix.len..after], v.tokens.text[start..end]);
+    v.tokens.text.copy(text[prefix.len..after], start);
     for (origins[prefix.len..after], start..) |*o, i| o.* = v.origin(@intCast(i));
     for (suffix, after..) |tok, i| {
         tags[i] = tok[0];
@@ -115,13 +115,13 @@ fn surround(a: A, v: tt.View, start: u32, end: u32, prefix: []const Token, suffi
     }
     tags[len - 1] = .eof;
     text[len - 1] = .empty;
-    return .{ .tags = tags, .text = text, .origin = origins, .edition = mark.edition };
+    return .{ .tags = tags, .text = .{ .all = text }, .origin = .{ .loose = origins }, .edition = mark.edition };
 }
 
 fn generator(a: A, v: tt.View, start: u32, end: u32) !Tokens {
     var i = start;
     var limit = end;
-    while (i < limit and v.tokens.tags[i] == .open_none and v.mate[i] == limit - 1) {
+    while (i < limit and v.tokens.tags[i] == .open_none and v.mate(i) == limit - 1) {
         i += 1;
         limit -= 1;
     }
@@ -165,7 +165,7 @@ test "rust.builtin generator closure and direct const retain operand spans" {
         const parsed = try syntax.parse(a, &out, .whole_expr, 0);
         try t.expectEqual(0, parsed.tree.errors.items.len);
         try t.expect(parsed.tree.as(.expr_closure, parsed.node).flags.is_gen);
-        try t.expectEqual(v.origin(0), out.origin.?[1]);
+        try t.expectEqual(v.origin(0), out.origin.at(1));
     }
     const num = try tt.lex(a, syms, "5", .rust2024);
     try t.expectError(error.ExpectedGeneratorClosure, generator(a, num, 0, 1));
@@ -174,7 +174,7 @@ test "rust.builtin generator closure and direct const retain operand spans" {
     const value = try tt.lex(a, syms, "N + 1,", .rust2024);
     const out = try directConstant(a, value, 0, 4);
     try t.expectEqualSlices(tokens.Tag, &.{ .ident, .pound, .ident, .l_paren, .ident, .plus, .int_lit, .r_paren, .eof }, out.tags);
-    try t.expectEqual(value.origin(2), out.origin.?[6]);
+    try t.expectEqual(value.origin(2), out.origin.at(6));
 }
 
 test "rust.builtin diagnostic events are ordered and scoped to the invoking crate" {
@@ -213,7 +213,10 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
             \\    pub macro wrapped(){report!(marked)}
             \\    #[rustc_macro_transparency="semiopaque"] pub macro mixed(){report!()}
             \\    #[rustc_macro_transparency="transparent"] pub macro value(){local}
+            \\    mod hidden { pub macro inner(){44} pub macro outer(){crate::origin::hidden::inner!()} }
+            \\    pub use self::hidden::outer;
             \\}
+            \\const REACHED:u32=origin::outer!();
             \\macro_rules! report { () => {33} }
             \\fn transparent(){let local=3; let _=(origin::mixed!(),origin::value!());}
             \\fn f() { origin::wrapped!(); trace_it!(true); emit!(name + 2); trace_it!(false); emit!(outside); }
@@ -240,9 +243,9 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
     for (c.sources()) |source| {
         const ts = source.tokens;
         if (ts.tags.len != 2 or ts.tags[0] != .int_lit) continue;
-        if (std.mem.eql(u8, c.text(ts.text[0]), "11")) hits[0] += 1;
-        if (std.mem.eql(u8, c.text(ts.text[0]), "22")) hits[1] += 1;
-        if (std.mem.eql(u8, c.text(ts.text[0]), "33")) hits[2] += 1;
+        if (std.mem.eql(u8, c.text(ts.text.at(0)), "11")) hits[0] += 1;
+        if (std.mem.eql(u8, c.text(ts.text.at(0)), "22")) hits[1] += 1;
+        if (std.mem.eql(u8, c.text(ts.text.at(0)), "33")) hits[2] += 1;
     }
     try t.expectEqual([3]usize{ 1, 1, 1 }, hits);
     const diag = c.builtins.diagnostics;
@@ -307,7 +310,11 @@ test "rust.builtin 4497 crate limits count nested expansions independently of bo
     const steps: [300]u8 = @splat(',');
     const far = "#[rustc_builtin_macro(line)] macro_rules! row {()=>{}} macro_rules! far { () => {row!()}; ($x:tt $($xs:tt)*) => {far!($($xs)*)} } fn f()->u32 { far!(" ++ steps ++ ") }";
     const short = "macro_rules! one {()=>{7}} fn f()->u32 { (((one!()))) }";
+    const many: [520]u8 = @splat(',');
+    const items = "macro_rules! gone { () => {}; ($x:tt $($xs:tt)*) => {gone!{$($xs)*}} } macro_rules! last {()=>{pub struct Last;}} macro_rules! eat { () => {last!{}}; ($x:tt $($xs:tt)*) => {eat!{$($xs)*}} } mod m { eat!{" ++ many ++ "} } use m::Last;";
     for ([_]struct { Str, usize }{
+        .{ "#![recursion_limit=\"1000\"]" ++ items, 0 },
+        .{ "#![recursion_limit=\"1000\"]" ++ items ++ "trait T{} impl T for Last{ gone!{" ++ steps ++ "} }", 0 },
         .{ "#![recursion_limit=\"256\"]" ++ long, 0 },
         .{ long, 1 },
         .{ deep, 0 },

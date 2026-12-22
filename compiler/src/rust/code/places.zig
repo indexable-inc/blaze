@@ -432,7 +432,10 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
                 if (c.ts.tag(src) != .fn_def or c.ts.tag(dest.t) != .fn_ptr) return error.GapFunctionItem;
                 try lower.calls.checkItem(x.value);
                 const instance = (c.instances orelse return error.GapInstance).get(src) orelse return error.GapInstance;
-                if (c.ts.get(dest.t).fn_ptr.sig != instance.signature) return error.CallSignatureMismatch;
+                // A foreign declaration is unsafe, and the function that defines its symbol need not be.
+                const to = c.ts.get(c.ts.get(dest.t).fn_ptr.sig).sig;
+                const from = c.ts.get(instance.signature).sig;
+                if (to.tys != from.tys or to.abi != from.abi or to.flags.variadic != from.flags.variadic) return error.CallSignatureMismatch;
                 break :blk try @import("dispatch.zig").pointer(c, src);
             }
             if (x.kind == .with_exposed_provenance) {
@@ -449,8 +452,8 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     try dest.put(c, try floats.bits(c.b, v, .u64));
 }
 
-const native = @import("native_test.zig");
 test "rust.code stores through mutable borrows update the original scalar" {
+    const native = @import("native_test.zig");
     const global = try std.testing.allocator.create(ty.Global);
     defer std.testing.allocator.destroy(global);
     try global.init(std.testing.allocator);
@@ -477,6 +480,7 @@ test "rust.code stores through mutable borrows update the original scalar" {
 }
 
 test "rust.code addressable wide limbs alias through load and store" {
+    const native = @import("native_test.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

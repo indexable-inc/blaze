@@ -19,6 +19,7 @@ const Bytes = std.ArrayList(u8);
 pub const Env = struct { key: []const u8, value: []const u8 };
 pub const Options = struct {
     cfg: cfg.Set = .{},
+    needs: *cfg.Needs,
     file: ?[]const u8 = null,
     included: ?*input.Included = null,
     source: ?[]const u8 = null,
@@ -64,10 +65,10 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
     switch (key) {
         .assert, .core_panic, .std_panic, .unreachable_, .@"asm", .naked_asm, .global_asm => return error.RequiresExpansionContext,
         .cfg => {
-            const yes = try cfg.eval(v, start, last, opts.cfg);
+            const yes = try cfg.eval(v, start, last, opts.cfg, opts.needs);
             return literal(a, v, start, if (yes) .kw_true else .kw_false, "");
         },
-        .cfg_select => return select(a, v, start, end, opts.cfg),
+        .cfg_select => return select(a, v, start, end, opts.cfg, opts.needs),
         .concat, .concat_bytes => {
             const bytes = key == .concat_bytes;
             return string(a, v, start, try concat(a, v, start, end, bytes), bytes);
@@ -109,7 +110,7 @@ pub fn generated(a: A, v: tt.View, at: u32, source: []const u8) !Tokens {
         o.* = origin;
         o.joint = out.origin(@intCast(i)).joint;
     }
-    return .{ .tags = out.tokens.tags, .text = out.tokens.text, .edition = origin.edition, .origin = origins };
+    return .{ .tags = out.tokens.tags, .text = out.tokens.text, .edition = origin.edition, .origin = .{ .loose = origins } };
 }
 
 fn literal(a: A, v: tt.View, at: u32, tag: Tag, text: []const u8) !Tokens {
@@ -117,8 +118,8 @@ fn literal(a: A, v: tt.View, at: u32, tag: Tag, text: []const u8) !Tokens {
     const sym: ids.Symbol = try v.symbols.intern(text);
     return .{
         .tags = try a.dupe(Tag, &.{ tag, .eof }),
-        .text = try a.dupe(ids.Symbol, &.{ sym, .empty }),
-        .origin = try a.dupe(Tokens.Origin, &.{ o, o }),
+        .text = .{ .all = try a.dupe(ids.Symbol, &.{ sym, .empty }) },
+        .origin = .{ .loose = try a.dupe(Tokens.Origin, &.{ o, o }) },
         .edition = o.edition,
     };
 }
@@ -157,7 +158,7 @@ fn stop(v: tt.View, start: u32, end: u32, needle: Tag) !u32 {
         const tag = v.tokens.tags[i];
         if (tag == needle) break;
         if (tag == .l_paren or tag == .l_bracket or tag == .l_brace) {
-            const close = v.mate[i];
+            const close = v.mate(i);
             if (close <= i or close >= end) return error.InvalidDelimiter;
             i = close;
         }
@@ -165,7 +166,7 @@ fn stop(v: tt.View, start: u32, end: u32, needle: Tag) !u32 {
     return i;
 }
 
-fn select(a: A, v: tt.View, start: u32, end: u32, set: cfg.Set) !Tokens {
+fn select(a: A, v: tt.View, start: u32, end: u32, set: cfg.Set, needs: *cfg.Needs) !Tokens {
     const tags = v.tokens.tags;
     var from: ?u32 = null;
     var to: u32 = 0;
@@ -174,10 +175,10 @@ fn select(a: A, v: tt.View, start: u32, end: u32, set: cfg.Set) !Tokens {
         const arrow = try stop(v, i, end, .fat_arrow);
         if (arrow == i or arrow == end or arrow + 1 == end) return error.InvalidCfgArm;
         const wildcard = arrow == i + 1 and std.mem.eql(u8, v.word(i), "_");
-        const active = wildcard or try cfg.eval(v, i, arrow, set);
+        const active = wildcard or try cfg.eval(v, i, arrow, set, needs);
         i = arrow + 1;
         const block = tags[i] == .l_brace;
-        const close = if (block) v.mate[i] else blk: {
+        const close = if (block) v.mate(i) else blk: {
             var parsed = try @import("../syntax/parse.zig").parse(a, &v.tokens, .arm_expr, i);
             defer parsed.tree.deinit(a);
             if (parsed.tree.errors.items.len != 0 or parsed.end > end) return error.InvalidCfgArmExpression;
@@ -198,11 +199,11 @@ fn select(a: A, v: tt.View, start: u32, end: u32, set: cfg.Set) !Tokens {
     const text = try a.alloc(ids.Symbol, n + 1);
     const origins = try a.alloc(Tokens.Origin, n + 1);
     @memcpy(out[0..n], tags[first..to]);
-    @memcpy(text[0..n], v.tokens.text[first..to]);
+    v.tokens.text.copy(text[0..n], first);
     for (origins, first..) |*o, j| o.* = v.origin(@intCast(j));
     out[n] = .eof;
     text[n] = .empty;
-    return .{ .tags = out, .text = text, .origin = origins, .edition = v.tokens.edition };
+    return .{ .tags = out, .text = .{ .all = text }, .origin = .{ .loose = origins }, .edition = v.tokens.edition };
 }
 
 fn integer(text: []const u8) !u128 {
@@ -257,7 +258,7 @@ pub fn concat(a: A, v: tt.View, start: u32, end: u32, bytes: bool) ![]const u8 {
             .byte_lit => try out.append(a, try byte(v, i)),
             .byte_str_lit, .raw_byte_str_lit => try out.appendSlice(a, try lexer.unescapeStringLit(a, word, @fromBackingInt(@backingInt(tags[i])))),
             .l_bracket => {
-                const close = v.mate[i];
+                const close = v.mate(i);
                 if (close <= i or close >= end) return error.InvalidDelimiter;
                 try byteArray(a, v, &out, i + 1, close);
                 i = close;
@@ -321,7 +322,7 @@ fn spaced(v: tt.View, p: u32, i: u32) bool {
     const tag = v.tokens.tags[i];
     // Inside braces the opening one decides for both ends.
     if (prev == .l_brace) return tag != .r_brace and v.origin(p).spacing != .joined;
-    if (tag == .r_brace) return v.origin(v.mate[i]).spacing != .joined;
+    if (tag == .r_brace) return v.origin(v.mate(i)).spacing != .joined;
     if (prev == .l_paren or prev == .l_bracket or tag == .r_paren or tag == .r_bracket) return false;
     const origin = v.origin(p);
     if (origin.spacing == .joined) return false;
@@ -345,7 +346,9 @@ test "rust.builtin values, selected token origins and expansion context" {
     const symbols = try a.create(tt.Symbols);
     try symbols.init(a);
     defer symbols.deinit();
+    var needs: cfg.Needs = .{};
     const opts: Options = .{
+        .needs = &needs,
         .source = "x\nβ ",
         .offset = 5,
         .module = "a::b",
@@ -373,15 +376,15 @@ test "rust.builtin values, selected token origins and expansion context" {
         const view = try tt.lex(a, symbols, case[1], .rust2021);
         const out = try run(a, case[0], view, 0, @intCast(view.tokens.tags.len - 1), opts);
         try t.expectEqual(2, out.tags.len);
-        try t.expectEqualStrings(case[2], symbols.get(out.text[0]));
-        if (std.mem.eql(u8, case[0], "cfg_select")) try t.expectEqual(view.origin(10), out.origin.?[0]);
+        try t.expectEqualStrings(case[2], symbols.get(out.text.at(0)));
+        if (std.mem.eql(u8, case[0], "cfg_select")) try t.expectEqual(view.origin(10), out.origin.at(0));
     }
     // An arm that ends with a block needs no comma.
     for ([_][]const u8{ "any() => if a { b } else { c } _ => d", "any() => match a {} all() => d, _ => e" }) |text| {
         const view = try tt.lex(a, symbols, text, .rust2021);
         const out = try run(a, "cfg_select", view, 0, @intCast(view.tokens.tags.len - 1), opts);
         try t.expectEqual(2, out.tags.len);
-        try t.expectEqualStrings("d", symbols.get(out.text[0]));
+        try t.expectEqualStrings("d", symbols.get(out.text.at(0)));
     }
     const open = try tt.lex(a, symbols, "any() => a _ => d", .rust2021);
     try t.expectError(error.InvalidCfgArmExpression, run(a, "cfg_select", open, 0, @intCast(open.tokens.tags.len - 1), opts));
@@ -411,8 +414,15 @@ pub fn moduleName(c: *const Crate, scope: ids.Def) ![]const u8 {
 
 pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: Place, start: u32, end: u32) !Tokens {
     return expandInner(c, h, scope, name, p, start, end) catch |err| {
-        if (err != error.EagerRecursionLimit) return err;
-        try c.fault(p, .recursion_limit, name);
+        switch (err) {
+            error.EagerRecursionLimit => try c.fault(p, .recursion_limit, name),
+            // The script ran for checking only, and that can skip what it makes for the crate.
+            error.FileNotFound, error.UndefinedEnvironmentVariable => {
+                if (c.options.without.len == 0) return err;
+                try c.fault(p, .missing_library, try std.mem.join(c.a, ", ", c.options.without));
+            },
+            else => return err,
+        }
         return error.BuiltinReported;
     };
 }
@@ -420,12 +430,13 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
 fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: Place, start: u32, end: u32) !Tokens {
     const v = c.view(p.buffer);
     var at = p;
-    while (!c.builtins.files.contains(at.buffer) and c.sources()[@backingInt(at.buffer)].from == .call) at = c.sources()[@backingInt(at.buffer)].from.call;
+    while (!c.texts.contains(at.buffer)) at = c.sources()[@backingInt(at.buffer)].from.call;
     const file = c.sources()[@backingInt(at.buffer)];
-    const loc = c.builtins.files.get(at.buffer) orelse input.Included{ .file = file.from.file, .source = c.data.items[@backingInt(at.buffer)].src };
+    const loc = c.texts.getPtr(at.buffer).?;
     const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return @import("builtin/special.zig").expand(c, p, name, start, end);
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
-    var options: Options = .{ .cfg = c.options.cfg, .file = loc.file, .source = loc.source, .offset = if (file.tokens.starts) |s| s[@backingInt(file.tree.token(at.node))] else null, .read = c.options.read };
+    var needs: cfg.Needs = .{};
+    var options: Options = .{ .cfg = c.options.cfg, .needs = &needs, .file = loc.file, .source = loc.bytes.?, .offset = if (file.tokens.starts) |s| s.at(@backingInt(file.tree.token(at.node))) else null, .read = c.options.read };
     if (key == .module_path) options.module = try moduleName(c, c.table.enclosingModule(c.scope(scope)));
     switch (key) {
         .line, .column => {
@@ -435,7 +446,7 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         },
         .compile_error => {
             const last = if (end > start and v.tokens.tags[end - 1] == .comma) end - 1 else end;
-            try c.fault(p, .compile_error, try input.message(c, scope, v, start, last));
+            try c.fault(p, .compile_error, try input.message(c, scope, p, v, start, last));
             return error.BuiltinReported;
         },
         .assert, .core_panic, .std_panic, .unreachable_, .@"asm", .naked_asm, .global_asm, .format_args, .format_args_nl, .const_format_args => return input.expand(c, h, scope, p, key, start, end, target),
@@ -446,18 +457,19 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         var included: input.Included = undefined;
         if (key == .include) options.included = &included;
         const result = if (last > start + 1) blk: {
-            const path = try input.message(c, scope, v, start, last);
+            const path = try input.message(c, scope, p, v, start, last);
             const file_arg = try string(c.a, v, start, path, false);
             break :blk try run(c.a, name, try tt.index(c.a, c.symbols, file_arg, p.buffer), 0, 1, options);
         } else try run(c.a, name, v, start, end, options);
-        if (key == .include) try c.builtins.files.put(c.a, target, included);
+        if (key == .include) try c.texts.put(c.a, target, try .of(c.a, included.file, included.source));
         return result;
     }
-    if (key == .concat) return string(c.a, v, start, try input.join(c, scope, v, start, end, 0), false);
+    if (key == .concat) return string(c.a, v, start, try input.join(c, scope, p, v, start, end, 0), false);
     if (key == .env or key == .option_env) {
-        const resolved = try input.variable(c, scope, v, start, end, 0, key == .option_env);
+        const resolved = try input.variable(c, scope, p, v, start, end, 0, key == .option_env);
         if (key == .env) {
             if (resolved.value) |value| return string(c.a, v, start, value, false);
+            if (c.options.without.len != 0) return error.UndefinedEnvironmentVariable;
             const diagnostic = resolved.diagnostic orelse try std.fmt.allocPrint(c.a, "UndefinedEnvironmentVariable: {s}", .{resolved.key});
             try c.fault(p, .gap, diagnostic);
             return error.BuiltinReported;
@@ -469,7 +481,7 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
             "__variant::<&'static str>";
         const result = try generated(c.a, v, start, source);
         const row = h.row(variant);
-        if (h.table.resolve(row.parent, .values, &.{row.name}, false)) |res| {
+        if (h.table.resolve(row.parent, .values, &.{row.name}, .scope)) |res| {
             if (res.unresolved != 0 or res.res != .def) return error.MissingConstructor;
             const child = res.res.def;
             if (h.row(child).kind != .constructor) return error.MissingConstructor;
@@ -478,7 +490,9 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         }
         return error.MissingConstructor;
     }
-    return run(c.a, name, v, start, end, options);
+    const out = try run(c.a, name, v, start, end, options);
+    try c.gate(p, &needs);
+    return out;
 }
 
 test "rust.builtin resolved aliases keep derive methods, user operands and program errors" {
@@ -535,10 +549,10 @@ test "rust.builtin resolved aliases keep derive methods, user operands and progr
     var copies: usize = 0;
     for (c.sources(), 0..) |src, buffer| {
         if (src.from != .call) continue;
-        for (src.tokens.text, 0..) |word, i| {
-            if (word != field or c.direct.contains(.{ .buffer = @fromBackingInt(@as(u32, @intCast(buffer))), .token = @intCast(i) })) continue;
-            const span = src.tokens.origin.?[i].span;
-            try std.testing.expectEqual(field, c.view(span.buffer).tokens.text[span.token]);
+        for (0..src.tokens.text.len()) |i| {
+            if (src.tokens.text.at(i) != field or c.direct.contains(.{ .buffer = @fromBackingInt(@as(u32, @intCast(buffer))), .token = @intCast(i) })) continue;
+            const span = src.tokens.origin.at(i).span;
+            try std.testing.expectEqual(field, c.view(span.buffer).tokens.text.at(span.token));
             copies += 1;
         }
     }

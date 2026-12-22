@@ -10,10 +10,11 @@
 # must not compile, and each error that we accept; one that we refused last round is a loss too. OUT/<rung>: every
 # blocker in the library with places. OUT/plan: which causes to fix together, best first, for the most whole crates,
 # and the library functions most waited for. OUT/slow: the crates and functions that took the most instructions and
-# memory. OUT/run: programs compiled and run against rustc's; one that ran last round and fails now is a loss.
+# memory. OUT/run: programs compiled and run against rustc's; one that ran last round and fails now is a loss, and
+# so is a program whose bytes depend on the process that builds it.
 # OUT/before/: the last round. Workers read OUT and fix causes; they never score everything.
 set -euo pipefail
-[ $# -eq 1 ] || { sed -n '2,14p' "$0" >&2; exit 2; }
+[ $# -eq 1 ] || { sed -n '2,15p' "$0" >&2; exit 2; }
 here=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$1"; out=$(cd "$1" && pwd)
 jobs=--jobs=${JOBS:-6}
@@ -33,7 +34,10 @@ ZIG_SLOT=1 zig build ladder-score
 if [ "${SCRIPTS:-1}" != 0 ] && ! "$ladder" --ready "$corpus" ${ALL:+--all}; then
     ZIG_SLOT=1 zig build host-scripts
     # Exit 1 is a script that was refused: its crates say so.
-    "$ladder" --scripts "$corpus" ${ALL:+--all} "$jobs" > "$out/scripts" 2>&1 || [ $? -eq 1 ] || { tail -5 "$out/scripts"; exit 1; }
+    # A crate that is for another system needs what its scripts say there. The last score knows which.
+    systems=
+    if [ -f "$out/before/ledger" ]; then systems=--systems=$out/before/ledger; fi
+    "$ladder" --scripts "$corpus" ${ALL:+--all} ${systems:+"$systems"} "$jobs" > "$out/scripts" 2>&1 || [ $? -eq 1 ] || { tail -5 "$out/scripts"; exit 1; }
     tail -1 "$out/scripts"
 fi
 since=
@@ -42,7 +46,7 @@ if [ -z "${FULL:-}" ] && [ -f "$out/before/ledger" ]; then since=--since=$out/be
 "$ladder" --slow "$out/ledger" > "$out/slow"
 # A cause in the plan may be fixed since: the plan names the commit that was scored.
 { git log -1 --date=iso --format='Scored at %h, %cd. What landed since may have fixed a cause: git log --oneline --no-merges %h.. -- compiler/src/rust'; "$ladder" --plan "$out/ledger"; } > "$out/plan"
-rg '^[0-9]+\. ' "$out/plan" | head -3 | cut -c1-200
+sed -nE '/^[0-9]+\. /p' "$out/plan" | head -3 | cut -c1-200
 worse=0
 if [ -f "$out/before/ledger" ]; then
     "$ladder" --compare "$out/before/ledger" "$out/ledger" > "$out/worse" 2>&1 || worse=$?
@@ -72,7 +76,9 @@ for rung in names items bodies flow code; do "$ladder" --blockers "$out/ledger" 
 code=0
 "$ladder" src/rust/mono --rung=run "$jobs" > "$out/run" 2>&1 || code=$?
 { echo "run: $(rg -c '^run: .* rustc$' "$out/run" || echo 0) programs as rustc's"; rg '^run: .* FAILED' "$out/run" || true; } | tee -a "$out/score"
-rg -q '^[0-9]+ instances, ' "$out/run" || { worse=1; { echo "run stopped with exit $code:"; tail -3 "$out/run"; } | tee -a "$out/score"; }
+rg '^steady: ' "$out/run" | tee -a "$out/score" || true
+! rg -q '^steady: FAILED' "$out/run" || worse=1
+rg -q '^run: [0-9]+/[0-9]+ programs' "$out/run" || { worse=1; { echo "run stopped with exit $code:"; tail -3 "$out/run"; } | tee -a "$out/score"; }
 if [ -f "$out/before/run" ]; then
     ran() { sed -nE 's/^run: ([^ ]+) .* rustc$/\1/p' "$1" | sort -u; }
     comm -23 <(ran "$out/before/run") <(ran "$out/run") | sed 's/^/run lost: /' > "$out/worse.run"

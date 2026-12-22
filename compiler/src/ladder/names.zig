@@ -4,7 +4,8 @@
 //! Names, items, bodies and flow load the pinned sysroot once. A library
 //! workspace selects all reachable units. Subdirectories select individual
 //! results from that same plan. --names-root can specify the workspace.
-//! Planned roots reaching compile_error retry once with docs.rs features. When a dependency reaches it,
+//! Planned roots reaching compile_error retry once with docs.rs features. So do roots that miss a name of their
+//! own, but that attempt counts only when it finds every name. When a dependency reaches it,
 //! the root also turns on its own features that request the dependency's docs.rs ones.
 //! The rate includes reading the crate. Discovery and clustering stay off
 //! the per-core clock. The denominator includes missing inputs.
@@ -19,11 +20,13 @@ const graph = @import("../rust/package/mod.zig");
 const names = @import("../rust/names/crate.zig");
 
 const Session = @import("../rust/session.zig").Session;
+const Plan = @import("../rust/session.zig").Plan;
 const items = @import("items.zig");
 const ledger = @import("ledger.zig");
 const Keys = @import("keys.zig").Keys;
 const defs = @import("../rust/names/defs.zig");
 const Rung = @import("mod.zig").Rung;
+const here = @import("mod.zig").here;
 const Team = @import("../fast/team.zig").Team;
 pub const Package = struct {
     root: []const u8,
@@ -98,6 +101,11 @@ pub const Result = struct {
     counts: std.StringArrayHashMapUnmanaged(usize) = .empty,
     failed: ?anyerror = null,
     compile_error: bool = false,
+    /// A file of the root itself says `compile_error!`, outside any macro that could have taken a wrong arm.
+    refuses: bool = false,
+    /// The root uses a name that is not there, and no missing output explains it.
+    misses: bool = false,
+    class: ledger.Class = .ours,
     /// The root's features that turn on what a dependency with a compile error needs.
     requests: []const S = &.{},
     docs_retry: bool = false,
@@ -108,6 +116,8 @@ pub const Result = struct {
     rows: ledger.Rows = .{},
     costs: std.ArrayList(ledger.Cost) = .empty,
     inputs: u64 = 0,
+    /// See `ledger.Root`.
+    without: S = "",
     peak: u64 = 0,
     /// Where a scoring worker says which rung it is on.
     slot: ?*parts.Slot = null,
@@ -216,7 +226,13 @@ pub const Result = struct {
         self.definitions += c.rows.len;
         for (c.faults()) |fault| {
             if (fault.code == .compile_error) self.compile_error = true;
-            if (lack != null and missesName(fault)) continue;
+            if (lack) |l| if (l.explains(unit, fault)) continue;
+            if (missesName(fault)) self.misses = true;
+            if (fault.code == .compile_error and c.sources()[@backingInt(fault.place.buffer)].from == .file) {
+                // A procedural macro that reports an error has this code too.
+                const x = try @import("bodies.zig").excerpt(c, fault.place, @backingInt(fault.token), .{});
+                if (std.mem.indexOf(u8, x.text, "compile_error!") != null) self.refuses = true;
+            }
             var buffer: [256]u8 = undefined;
             const text = try label(&buffer, fault);
             try self.countAt(keep, text, c, fault.place, @backingInt(fault.token));
@@ -224,7 +240,7 @@ pub const Result = struct {
         }
         // After the rows of the gaps themselves, which show the place to look at.
         if (lack) |l| for (c.faults()) |fault| {
-            if (!missesName(fault)) continue;
+            if (!l.explains(unit, fault)) continue;
             var buffer: [256]u8 = undefined;
             const text = try std.fmt.allocPrint(keep, "blocked by names: {s}", .{if (l.fault) |f| try label(&buffer, f) else no_outputs});
             try self.countAt(keep, text, c, fault.place, @backingInt(fault.token));
@@ -236,19 +252,21 @@ pub const Result = struct {
 };
 
 const Database = @import("../rust/session.zig").Database;
+const Arena = @import("../fast/arena.zig");
 const Lane = struct {
     library: ?*const Library = null,
-    scratch: std.heap.ArenaAllocator,
-    keep: std.heap.ArenaAllocator,
+    scratch: Arena,
+    keep: Arena,
     /// Holds `scripts` for the whole run.
-    outputs: std.heap.ArenaAllocator,
-    registry: std.heap.ArenaAllocator,
+    outputs: Arena,
+    registry: Arena,
     cache: ?graph.Cache = null,
     /// Keys of the library's crates, which every root shares.
     keys: []const ?[]const u64 = &.{},
     unlocked: bool = false,
+    target: S,
     /// Counts what the arenas hold, in a scoring worker.
-    budget: ?*items.Budget = null,
+    budget: ?*Budget = null,
     team: Team = .{},
     /// What other lanes built too. Null when there is one crate to score.
     held: ?Shared.Held = null,
@@ -258,42 +276,57 @@ const Lane = struct {
     stage: Stage,
     part: ?*parts.Part = null,
 
+    /// After a crate that got no memory, which can have stopped halfway in any of these.
+    fn empty(l: *Lane) void {
+        l.scratch.reset(0);
+        l.keep.reset(0);
+        l.forget();
+    }
+
+    fn forget(l: *Lane) void {
+        const cache = &l.cache.?;
+        l.registry.reset(0);
+        cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
+    }
+
     fn planned(l: *Lane, pkg: Package, r: *Result) !void {
         const cache = &l.cache.?;
-        if (l.registry.queryCapacity() > 64 << 20) {
-            _ = l.registry.reset(.free_all);
-            cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
-        }
-        const defaults: graph.Options = .{ .use_lock = !l.unlocked };
+        if (l.registry.capacity() > 64 << 20) l.forget();
+        // The score of the corpus takes its newest versions, and macro programs exist for those: a
+        // run of one of its crates asks the same question, and not its own lockfile's.
+        const own = std.mem.startsWith(u8, pkg.root, cache.src_dir) and pkg.root.len > cache.src_dir.len and pkg.root[cache.src_dir.len] == '/';
+        const defaults: graph.Options = .{ .use_lock = !l.unlocked and !own, .target = l.target };
         r.show_sites = l.part == null and (l.stage == .items or l.stage == .names);
         try l.attempt(pkg, r, defaults);
-        if (!r.compile_error and r.requests.len == 0) return;
+        const stopped = r.compile_error or r.requests.len != 0;
+        if (!stopped and !r.misses) return;
         const a = l.scratch.allocator();
-        const docs = try l.documented(pkg, pkg.root, try cache.readPublished(pkg.root), defaults);
+        const docs = try documented(a, cache, pkg.base, pkg.root, try cache.readPublished(pkg.root), defaults);
         if (docs == null and r.requests.len == 0) return;
         var opts = docs orelse defaults;
         opts.features = try std.mem.concat(a, S, &.{ opts.features, r.requests });
         var retry: Result = .{ .docs_retry = true, .slot = r.slot, .show_sites = r.show_sites };
         const inputs = r.inputs;
-        r.docs_retry = true;
+        r.docs_retry = stopped;
         l.unless = 0;
-        try l.attempt(pkg, &retry, opts);
+        l.attempt(pkg, &retry, opts) catch |err| {
+            if (stopped or err == error.OutOfMemory) return err;
+            // What the defaults say stays true.
+            r.class = .tried_features;
+            return;
+        };
+        retry.class = if (retry.name_faults == 0) .other_features else .tried_features;
+        // Only features differ between the two. A name that both lack is not a matter of features.
+        if (!stopped and retry.class != .other_features) {
+            r.class = retry.class;
+            return;
+        }
         // The first attempt decides whether there is this one.
         retry.inputs = inputs;
         r.* = retry;
     }
 
-    /// How docs.rs builds the package in `dir`, when not with its defaults.
-    fn documented(l: *Lane, pkg: Package, dir: S, published: @import("../rust/package/model.zig").Package, defaults: graph.Options) !?graph.Options {
-        const a = l.scratch.allocator();
-        const cache = &l.cache.?;
-        const reader: files.Reader = .{ .io = cache.io, .roots = &.{ pkg.base, cache.src_dir } };
-        const file = try reader.canonical(a, try path.join(a, &.{ dir, "Cargo.toml" }));
-        const doc = try Io.Dir.cwd().readFileAlloc(cache.io, file, a, .limited(16 << 20));
-        return @import("graph.zig").docsOptions(a, doc, published, defaults);
-    }
-
-    fn requests(l: *Lane, pkg: Package, plan: *const Session.Plan, roots: []const usize, defaults: graph.Options) ![]const S {
+    fn requests(l: *Lane, pkg: Package, plan: *const Plan, roots: []const usize, defaults: graph.Options) ![]const S {
         const a = l.scratch.allocator();
         var found: std.StringArrayHashMapUnmanaged(void) = .empty;
         for (plan.built, 0..) |built, i| {
@@ -303,7 +336,7 @@ const Lane = struct {
                 if (f.code == .compile_error) break;
             } else continue;
             const stopped = plan.units[i].package;
-            const docs = try l.documented(pkg, stopped.dir, stopped, defaults) orelse continue;
+            const docs = try documented(a, &l.cache.?, pkg.base, stopped.dir, stopped, defaults) orelse continue;
             var search: Requests = .{ .a = a, .units = plan.units, .stopped = i, .wanted = docs.features };
             for (roots) |root| for (plan.units[root].package.features) |feature| {
                 if (try search.reaches(root, feature.name)) try found.put(a, feature.name, {});
@@ -313,10 +346,10 @@ const Lane = struct {
     }
 
     fn measure(lane: *Lane, pkg: Package, result: *Result) void {
-        _ = lane.scratch.reset(.{ .retain_with_limit = 8 << 20 });
+        lane.scratch.reset(8 << 20);
         if (lane.held) |*h| h.release();
         // What the crate before it had is given back by now.
-        if (lane.budget) |b| b.high.store(b.used(), .monotonic);
+        if (lane.budget) |b| b.begin(result.slot.?.crate);
         lane.planned(pkg, result) catch |err| {
             if (err == error.MissingRegistrySource and lane.cache.?.last_missing != null) {
                 const keep = lane.keep.allocator();
@@ -340,8 +373,12 @@ const Lane = struct {
     fn attempt(l: *Lane, pkg: Package, r: *Result, opts: graph.Options) !void {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
-        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| s else null, .{ .dir = pkg.root, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .main, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
+        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| .{ .stored = s } else null, .{ .dir = pkg.root, .backing = l.scratch.child_allocator, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .main, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
+        defer p.release();
         r.inputs = p.inputs;
+        var lacks_libraries = Io.Writer.Allocating.init(keep);
+        for (try p.without(a), 0..) |lack, i| try lacks_libraries.writer.print("{s}{s} ({s})", .{ if (i == 0) "" else ", ", lack.library, lack.crate });
+        r.without = lacks_libraries.written();
         r.enter(.names);
         r.graph_ns = p.graph_ns;
         r.graph_instructions = p.graph_instructions;
@@ -374,9 +411,17 @@ const Lane = struct {
         @memset(targets, null);
         for (roots) |c| targets[@backingInt(c.options.id)] = r;
         var db = try p.front.queries(l.team.size());
-        try items.score(&p.front, &db, keep, l.scratch.child_allocator, targets, l.stage, l.team, l.keys);
+        try items.score(&p.front, &db, keep, l.scratch.child_allocator, targets, l.stage, l.target, l.team, l.keys);
     }
 };
+
+/// How docs.rs builds the package in `dir`, when not with its defaults.
+pub fn documented(a: A, cache: *graph.Cache, base: S, dir: S, published: @import("../rust/package/model.zig").Package, defaults: graph.Options) !?graph.Options {
+    const reader: files.Reader = .{ .io = cache.io, .roots = &.{ base, cache.src_dir } };
+    const file = try reader.canonical(a, try path.join(a, &.{ dir, "Cargo.toml" }));
+    const doc = try Io.Dir.cwd().readFileAlloc(cache.io, file, a, .limited(16 << 20));
+    return @import("graph.zig").docsOptions(a, doc, published, defaults);
+}
 
 /// Which features of a crate turn on a wanted one of the dependency that stopped.
 const Requests = struct {
@@ -422,7 +467,7 @@ const Requests = struct {
 
 /// The crates that need one without its script's output. Their faults may be for want of it, and
 /// that crate has a row, so they are not named as a cause.
-fn wanting(a: A, plan: *const Session.Plan) ![]const bool {
+fn wanting(a: A, plan: *const Plan) ![]const bool {
     const out = try a.alloc(bool, plan.units.len);
     for (plan.units, out, 0..) |unit, *needs, i| {
         needs.* = for (unit.dependencies) |dep| {
@@ -438,16 +483,32 @@ fn wanting(a: A, plan: *const Session.Plan) ![]const bool {
 
 /// Why a crate can miss names: a macro call or an import without a result, or a script without its
 /// output (no `fault`), in the crate itself or else in one that it needs.
-const Lack = struct { unit: usize, crate: S, fault: ?defs.Fault };
+const Lack = struct {
+    unit: usize,
+    crate: S,
+    fault: ?defs.Fault,
+
+    /// Whether `f` of the crate `unit` can be for want of this. A script also gives its own crate variables,
+    /// files, and the cfgs without which it can refuse to build.
+    fn explains(l: Lack, unit: usize, f: defs.Fault) bool {
+        if (missesName(f)) return true;
+        if (l.fault != null or l.unit != unit) return false;
+        return switch (f.code) {
+            .compile_error, .missing_file => true,
+            .gap => std.mem.indexOf(u8, f.text, @errorName(error.UndefinedEnvironmentVariable)) != null,
+            else => false,
+        };
+    }
+};
 
 fn missesName(f: defs.Fault) bool {
     return switch (f.code) {
         .unresolved_import, .unresolved_path, .unresolved_macro => true,
-        .syntax, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate, .gap => false,
+        .syntax, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate, .missing_library, .gap => false,
     };
 }
 
-fn lacking(a: A, plan: *const Session.Plan) ![]const ?Lack {
+fn lacking(a: A, plan: *const Plan) ![]const ?Lack {
     const out = try a.alloc(?Lack, plan.units.len);
     for (plan.units, out, 0..) |unit, *lack, i| {
         lack.* = null;
@@ -485,13 +546,20 @@ const Batch = struct {
         result.slot = slot;
         lane.unless = part.unless[i];
         lane.measure(self.packages[i], result);
+        if (slot.late() and lane.budget.?.exceeded()) {
+            // Whatever it says is for want of memory.
+            lane.budget.?.begin(0);
+            lane.empty();
+            result.* = .{ .slot = slot };
+            const row = parts.overtime(lane.keep.allocator(), slot.at(), part.limit_ns / std.time.ns_per_s) catch |e| return part.fail(e);
+            result.rows.bad.append(lane.keep.allocator(), row) catch |e| return part.fail(e);
+        }
         if (result.failed) |err| if (err == error.Unchanged) {
             var same: ledger.Root = .{ .dir = self.packages[i].root, .age = 1 };
             return part.record(.corpus, &same) catch |e| part.fail(e);
         } else if (err == error.OutOfMemory) {
             // The lane is full, and the row needs some.
-            _ = lane.scratch.reset(.free_all);
-            _ = lane.keep.reset(.free_all);
+            lane.empty();
             result.* = .{ .slot = slot };
             result.whole(lane.keep.allocator(), slot.at(), .gap, "memory") catch |e| return part.fail(e);
         };
@@ -499,31 +567,32 @@ const Batch = struct {
         record(lane.keep.allocator(), part, .corpus, self.packages[i], result) catch |err| part.fail(err);
         // The journal has it all.
         result.* = .{};
-        _ = lane.keep.reset(.{ .retain_with_limit = 8 << 20 });
+        lane.keep.reset(8 << 20);
     }
 };
 
-pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, jobs: u32, unlocked: bool, failures: bool, w: *Io.Writer) !u8 {
-    return runStage(a, io, roots, top, names_root, jobs, unlocked, .names, failures, w);
+pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, jobs: u32, unlocked: bool, target: S, failures: bool, w: *Io.Writer) !u8 {
+    return runStage(a, io, roots, top, names_root, jobs, unlocked, target, .names, failures, w);
 }
 
 const parts = @import("parts.zig");
+const Budget = @import("../fast/budget.zig").Budget;
 const Shared = @import("../project/shared.zig").Shared;
 const session_mod = @import("../rust/session.zig");
 const files = @import("../project/files.zig");
 const Library = @import("../project/library.zig").Library;
-const Replay = @import("../project/scripts.zig").Replay;
+const Replay = @import("../project/replay.zig").Replay;
 const project = @import("../project/package.zig");
 /// `twice` is `code` that also makes every shared instance in its program and refuses a difference.
 pub const Stage = enum { names, items, bodies, flow, code, twice, score };
 const S = []const u8;
 
-pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
-    return execute(io, roots, top, boundary, jobs, unlocked, stage, failures, w, null);
+pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, target: S, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
+    return execute(io, roots, top, boundary, jobs, unlocked, target, stage, failures, w, null);
 }
 
 /// Scores what a parent asked for in `dir`.
-pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage) !u8 {
+pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, target: S) !u8 {
     var part = try parts.Part.open(a, io, dir, stage);
     const watch = try std.Thread.spawn(.{}, parts.Part.watch, .{&part});
     defer {
@@ -532,7 +601,7 @@ pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage) !u8 {
     }
     var buffer: [512]u8 = undefined;
     var discard = Io.Writer.Discarding.init(&buffer);
-    _ = try execute(io, &.{corpus}, 0, null, jobs, true, stage, false, &discard.writer, &part);
+    _ = try execute(io, &.{corpus}, 0, null, jobs, true, target, stage, false, &discard.writer, &part);
     if (part.failed) |err| return err;
     return 0;
 }
@@ -569,7 +638,13 @@ pub fn ranked(a: A, io: Io, dir: S, limit: usize, packages: *std.ArrayList(Packa
 
 fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result) !void {
     if (r.failed) |err| try r.whole(a, if (r.graph_ns == 0) .graph else .names, .of(.of(err)), @errorName(err));
-    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak, .inputs = r.inputs };
+    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak, .inputs = r.inputs, .without = r.without, .class = r.class };
+    if (r.refuses) {
+        // A gap can be why the source got there.
+        root.class = for (r.rows.bad.items) |row| {
+            if (row.mark == .gap and (row.rung == .graph or row.rung == .names)) break r.class;
+        } else .source;
+    }
     root.cells.set(.graph, .{ .measured = true, .done = @intFromBool(r.graph_ns != 0), .total = 1, .ns = r.graph_ns, .instructions = r.graph_instructions });
     if (r.ns != 0) for (std.enums.values(Rung)) |rung| {
         if (!covers(part.stage, rung)) continue;
@@ -591,9 +666,9 @@ fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result
     try part.record(group, &root);
 }
 
-fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer, part: ?*parts.Part) !u8 {
+fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, target: S, stage: Stage, failures: bool, w: *Io.Writer, part: ?*parts.Part) !u8 {
     if (roots.len == 0) return error.EmptyCorpus;
-    var budget = items.Budget.init(std.heap.smp_allocator, 6_000_000_000);
+    var budget = Budget.init(std.heap.smp_allocator, 6_000_000_000);
     const backing = budget.allocator();
     var arena = std.heap.ArenaAllocator.init(backing);
     defer arena.deinit();
@@ -633,7 +708,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     if (vendored or !@import("builtin").is_test) {
         const dir = if (vendored) base.? else try session_mod.pinned(a);
         const library = try a.create(Library);
-        library.* = try .open(a, backing, io, dir, .{}, dir_scripts, lease.pool);
+        library.* = try .open(a, backing, io, dir, .{ .target = target }, dir_scripts, lease.pool);
         base_library = library;
         defer {
             if (library.db) |db| @import("../rust/mod.zig").body.stored.dismiss(db);
@@ -697,7 +772,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
                 const db = try a.create(Database);
                 db.* = try library.front.queries(whole.size());
                 library.db = db;
-                try items.score(&library.front, db, a, backing, targets[0..libraries.len], stage, whole, known);
+                try items.score(&library.front, db, a, backing, targets[0..libraries.len], stage, target, whole, known);
             } else {
                 const q = try library.index(a, backing, whole.size());
                 if (corpus != null) try w.print("sysroot index: {d} faults, {d} unplaced impls outside root counts\n", .{ q.faults.items.len, library.db.?.index.unplaced.items.len });
@@ -726,12 +801,13 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     };
     const lanes = try a.alloc(Lane, lease.pool.threadCount());
     // A crate that needs more than its lane may have costs no other crate its verdict.
-    const budgets = try a.alloc(items.Budget, if (part != null) lanes.len else 0);
+    const budgets = try a.alloc(Budget, if (part != null) lanes.len else 0);
     for (budgets) |*b| b.* = .init(std.heap.smp_allocator, 4_000_000_000);
+    if (part) |p| p.budgets = budgets;
     for (lanes, 0..) |*lane, i| {
         const b = if (part != null) &budgets[i] else null;
         const from = if (b) |own| own.allocator() else backing;
-        lane.* = .{ .stage = stage, .part = part, .budget = b, .scratch = .init(from), .keep = .init(from), .outputs = .init(from), .registry = .init(from) };
+        lane.* = .{ .stage = stage, .target = target, .part = part, .budget = b, .scratch = .init(from), .keep = .init(from), .outputs = .init(from), .registry = .init(from) };
     }
     const dir = corpus orelse try files.corpus(a);
     var shared: ?Shared = if (base_library != null and packages.items.len != 1) try .init(a, io, &base_library.?.front, 6_000_000_000) else null;
@@ -743,7 +819,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         lane.library = base_library;
         lane.keys = known;
         if (shared) |*s| lane.held = .{ .shared = s, .waits = if (part) |p| &p.slots[i].waits else null };
-        if (dir_scripts) |home| lane.scripts = try Replay.open(lane.outputs.allocator(), io, home);
+        if (dir_scripts) |home| lane.scripts = try Replay.open(lane.outputs.allocator(), io, home, null);
         lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = if (corpus != null) packages.items[0].base else try path.join(a, &.{ dir, "src" }), .index_dir = try path.join(a, &.{ dir, "index" }) };
     }
     if (dir_scripts != null and lanes[0].scripts == null) try w.writeAll("no build script outputs with the keys of this source, so their crates are blocked; run: zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus\n");
@@ -772,8 +848,8 @@ test "rust.builtin compile errors of a root and of its dependencies request one 
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "top5000.tsv", .data = "first\t0\t0\t1.0.0\nsecond\t0\t0\t1.0.0\nthird\t0\t0\t1.0.0\nfourth\t0\t0\t1.0.0\n" });
-    inline for (.{ "first", "second", "third" }, 0..) |name, i| {
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "top5000.tsv", .data = "first\t0\t0\t1.0.0\nsecond\t0\t0\t1.0.0\nthird\t0\t0\t1.0.0\nfourth\t0\t0\t1.0.0\nfifth\t0\t0\t1.0.0\nsixth\t0\t0\t1.0.0\n" });
+    inline for (.{ "first", "second", "third", "fifth", "sixth" }, 0..) |name, i| {
         const dir = "src/" ++ name ++ "-1.0.0";
         try tmp.dir.createDirPath(t.io, dir ++ "/src");
         try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/Cargo.toml", .data = "[package]\nname='" ++ name ++ "'\nversion='1.0.0'\n[workspace]\n[features]\nextra=[]\n[package.metadata.docs.rs]\nfeatures=['extra']\n" });
@@ -781,9 +857,16 @@ test "rust.builtin compile errors of a root and of its dependencies request one 
             0 => "not(feature=\"extra\")",
             1 => "all()",
             2 => "feature=\"extra\"",
+            3, 4 => "any()",
             else => unreachable,
         };
-        try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/src/lib.rs", .data = "#[rustc_builtin_macro(compile_error)] macro_rules! stop {()=>{}}\n#[cfg(" ++ condition ++ ")] stop!(\"blocked\");\n" });
+        // One name is there with the feature, the other never.
+        const more = switch (i) {
+            3 => "#[cfg(feature=\"extra\")] mod m { pub struct X; }\npub use m::X;\n",
+            4 => "pub use m::X;\n",
+            else => "",
+        };
+        try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/src/lib.rs", .data = "#[rustc_builtin_macro(compile_error)] macro_rules! stop {()=>{}}\n#[cfg(" ++ condition ++ ")] stop!(\"blocked\");\n" ++ more });
     }
     // It has no docs.rs features, and one of its own turns on what `first` needs.
     try tmp.dir.createDirPath(t.io, "src/fourth-1.0.0/src");
@@ -793,11 +876,13 @@ test "rust.builtin compile errors of a root and of its dependencies request one 
     try tmp.dir.writeFile(t.io, .{ .sub_path = "index/first", .data = "{\"name\":\"first\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{\"extra\":[]},\"yanked\":false}\n" });
     var out = Io.Writer.Allocating.init(a);
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    try t.expectEqual(1, try run(a, t.io, &.{base}, 10, null, 1, true, true, &out.writer));
-    try t.expect(std.mem.indexOf(u8, out.written(), "docs.rs features: 3 roots retried, 1 still blocked by compile_error") != null);
+    try t.expectEqual(1, try run(a, t.io, &.{base}, 10, null, 1, true, here, true, &out.writer));
+    try t.expect(std.mem.indexOf(u8, out.written(), "docs.rs features: 4 roots retried, 1 still blocked by compile_error") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "first-1.0.0 (docs.rs): resolved") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "fourth-1.0.0 (docs.rs): resolved") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "second-1.0.0 (docs.rs): compile_error") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "fifth-1.0.0 (docs.rs): resolved") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "sixth-1.0.0") != null and std.mem.indexOf(u8, out.written(), "sixth-1.0.0 (docs.rs)") == null);
     try t.expect(std.mem.indexOf(u8, out.written(), "  1 compile_error: blocked") != null);
 }
 
@@ -825,14 +910,14 @@ test "rust.session directory and explicit workspace select the same dependency c
     for ([_]?S{ null, root }) |boundary| {
         var out = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("{s}", .{out.written()});
-        try t.expectEqual(0, try runStage(a, t.io, &.{root}, 5, boundary, 1, false, .items, true, &out.writer));
+        try t.expectEqual(0, try runStage(a, t.io, &.{root}, 5, boundary, 1, false, here, .items, true, &out.writer));
         try t.expect(std.mem.indexOf(u8, out.written(), "items: 2/2 crates complete, 4/4 known definitions answered") != null);
     }
     // A crate that waits says for whom and why, in the words of that crate's own row.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=Absent;" });
     var waits = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{waits.written()});
-    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .items, true, &waits.writer));
+    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, here, .items, true, &waits.writer));
     for ([_]S{ "unresolved_path: Absent", "blocked items refused name", "blocked names blocked by names: unresolved_path: Absent  leaf  ", "leaf" ++ std.fs.path.sep_str ++ "src" ++ std.fs.path.sep_str ++ "lib.rs:1: pub type T=Absent;" }) |text|
         try t.expect(std.mem.indexOf(u8, waits.written(), text) != null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=u8;" });
@@ -845,9 +930,15 @@ test "rust.session directory and explicit workspace select the same dependency c
     try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=extra::Absent;" });
     var starved = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{starved.written()});
-    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .names, true, &starved.writer));
+    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, here, .names, true, &starved.writer));
     try t.expect(std.mem.indexOf(u8, starved.written(), "blocked by names: gap: build outputs") != null);
     try t.expect(std.mem.indexOf(u8, starved.written(), "blocked by names: unresolved_path") == null);
+    // A script gives its own crate cfgs and variables too.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "extra/src/lib.rs", .data = "#[rustc_builtin_macro(compile_error)] macro_rules! stop {()=>{}} #[rustc_builtin_macro(env)] macro_rules! env {()=>{}} #[cfg(not(made))] stop!(\"no backend\"); const X: &str = env!(\"MADE\");" });
+    var unmade = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{unmade.written()});
+    try t.expectEqual(1, try runStage(a, t.io, &.{try path.join(a, &.{ root, "extra" })}, 5, null, 1, false, here, .names, true, &unmade.writer));
+    try t.expect(std.mem.indexOf(u8, unmade.written(), "2 blocked by names: gap: build outputs") != null);
     try tmp.dir.deleteFile(t.io, "extra/build.rs");
     // A macro without output can hold the name that `leaf` or its user does not find. The gap is the cause.
     const made = "#[rustc_builtin_macro(no_such_macro)] macro_rules! make {()=>{}} make!();";
@@ -856,12 +947,12 @@ test "rust.session directory and explicit workspace select the same dependency c
         try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = texts[1] });
         var short = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("{s}", .{short.written()});
-        try t.expectEqual(1, try runStage(a, t.io, &.{try path.join(a, &.{ root, "leaf" })}, 5, null, 1, false, .names, true, &short.writer));
+        try t.expectEqual(1, try runStage(a, t.io, &.{try path.join(a, &.{ root, "leaf" })}, 5, null, 1, false, here, .names, true, &short.writer));
         try t.expect(std.mem.indexOf(u8, short.written(), "blocked by names: gap: make") != null);
         try t.expect(std.mem.indexOf(u8, short.written(), "unresolved_path") == null);
     }
     for ([_]S{ "extra", "leaf" }) |dir| try tmp.dir.writeFile(t.io, .{ .sub_path = try path.join(a, &.{ dir, "src/lib.rs" }), .data = "" });
     var bad = Io.Writer.Allocating.init(a);
-    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .names, false, &bad.writer));
+    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, here, .names, false, &bad.writer));
     try t.expect(std.mem.indexOf(u8, bad.written(), "lib.rs byte 10  ") != null);
 }

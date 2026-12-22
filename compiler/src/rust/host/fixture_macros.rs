@@ -59,3 +59,25 @@ pub fn beside(args: TokenStream, item: TokenStream) -> TokenStream {
     if args.is_empty() { return item; }
     item.into_iter().chain(unit(&args.to_string())).collect()
 }
+
+/// `a .. b | c`: fails unless the join of `a` and `b` has the hygiene of `c`.
+#[proc_macro]
+pub fn whose(input: TokenStream) -> TokenStream {
+    let context = |s: Span| { let text = format!("{s:?}"); text[..text.find(' ').unwrap()].to_string() };
+    let spans: Vec<_> = input.into_iter().map(|t| t.span()).collect();
+    let n = spans.len();
+    assert_eq!(context(spans[0].join(spans[n - 3]).unwrap()), context(spans[n - 1]));
+    TokenStream::new()
+}
+
+/// Finds the real path of a file of the package that calls it, and may not leave that package.
+#[proc_macro]
+pub fn real(input: TokenStream) -> TokenStream {
+    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let notes = std::path::Path::new(&dir).join("./notes");
+    assert_eq!(notes.canonicalize().unwrap(), std::path::Path::new(&dir).join("notes"));
+    assert!(std::fs::read_dir(&dir).unwrap().count() == 3 && std::fs::read_dir(format!("{dir}/..")).is_err());
+    assert!(std::env::vars().all(|(name, _)| !name.starts_with("DYLD_") && !name.starts_with("BLAZE_")));
+    if !input.is_empty() { std::fs::read("/etc/hosts").expect("no hosts"); }
+    unit("Real")
+}

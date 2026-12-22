@@ -1,7 +1,9 @@
 const std = @import("std");
+const general = @import("../../fast/general.zig").general;
 const Allocator = std.mem.Allocator;
 const ssa = @import("../../ir/ssa/mod.zig");
 const common = @import("../common.zig");
+const tables = @import("../unwind_tables.zig");
 const work_pool = @import("../../fast/work_pool.zig");
 const x86 = @import("../x86_64.zig");
 const CodegenMode = x86.CodegenMode;
@@ -13,19 +15,25 @@ pub const CompiledModule = struct {
     fn_byte_offsets: std.ArrayListUnmanaged(u32) = .empty,
     fn_byte_lens: std.ArrayListUnmanaged(u32) = .empty,
     fn_frame_sizes: std.ArrayListUnmanaged(u32) = .empty,
+    /// One for each function, or none at all. The caller keeps them.
+    names: []const []const u8 = &.{},
     // Embedders can supply borrowed initializers for externally laid out globals.
     globals: []const u8 = &.{},
     globals_alignment: u32 = 1,
     owned_globals: []u8 = &.{},
     threads: ssa.Threads = .{},
+    sections: []const ssa.Section = &.{},
     global_patches: std.ArrayListUnmanaged(common.GlobalPatch) = .empty,
     extern_patches: std.ArrayListUnmanaged(common.ExternPatch) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
     data_pointers: []const common.DataPointer = &.{},
+    unwind: tables.Tables = .{},
     pub fn deinit(self: *CompiledModule, a: Allocator) void {
         a.free(self.owned_globals);
         a.free(self.data_pointers);
+        a.free(self.unwind.entries);
         a.free(self.threads.offsets);
+        ssa.Section.free(self.sections, a);
         self.global_patches.deinit(a);
         self.extern_patches.deinit(a);
         for (self.extern_syms.items) |name| a.free(name);
@@ -66,6 +74,7 @@ pub const FunctionCode = struct {
     refs: std.ArrayListUnmanaged(Relocation) = .empty,
     landings: std.ArrayListUnmanaged(common.Landing) = .empty,
     frame: CodegenError!u32 = undefined,
+    unwinding: ?tables.Frame = null,
 };
 
 const CompileFn = *const fn (Allocator, *const ssa.Function, CodegenMode, *FunctionCode) CodegenError!u32;
@@ -80,12 +89,13 @@ const Batch = struct {
         return m.functions.items[i].insts.len > m.functions.items[j].insts.len;
     }
     fn run(self: *const Batch, job: usize, _: *work_pool.WorkerCtx) void {
-        self.emit(std.heap.smp_allocator, self.order[job]);
+        self.emit(general, self.order[job]);
     }
     fn emit(self: *const Batch, a: Allocator, i: usize) void {
         const result = &self.results[i];
         result.frame = self.lower(a, &self.module.functions.items[i], self.mode, result);
-        if (result.landings.items.len != 0) result.frame = if (result.frame) |_| error.NoUnwindTables else |err| err;
+        // Windows raises structured exceptions, for which nothing writes tables yet.
+        if (result.landings.items.len != 0 and (self.module.personality == null or self.mode != .native)) result.frame = if (result.frame) |_| error.NoUnwindTables else |err| err;
     }
 };
 
@@ -96,6 +106,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     out.globals = out.owned_globals;
     out.globals_alignment = m.globals_alignment;
     out.threads = try m.threads.dupe(a);
+    out.sections = try ssa.Section.dupe(m.sections.items, a);
     try out.extern_syms.ensureTotalCapacity(a, m.extern_syms.items.len);
     for (m.extern_syms.items) |name| out.extern_syms.appendAssumeCapacity(try a.dupe(u8, name));
     const count = m.functions.items.len;
@@ -103,7 +114,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     try out.fn_byte_lens.ensureTotalCapacity(a, count);
     try out.fn_frame_sizes.ensureTotalCapacity(a, count);
     const parallel = count >= 8;
-    const backing = if (parallel) std.heap.smp_allocator else a;
+    const backing = if (parallel) general else a;
     const results = try a.alloc(FunctionCode, count);
     defer a.free(results);
     @memset(results, .{});
@@ -175,6 +186,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     for (pointers, m.data_pointers.items) |*to, from| to.* = .{ .at = from.at, .target = switch (from.target) {
         .rodata => |offset| .{ .image = std.math.add(u32, out.code_len, offset) catch return error.RipOutOfRange },
         .global => |offset| .{ .global = offset },
+        .external => |place| .{ .external = place },
         .function => |id| .{ .image = if (id < count) out.fn_byte_offsets.items[id] else return error.UnsupportedOp },
     } };
     // Vtable entries hold signed offsets relative to the slot itself.
@@ -184,5 +196,20 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
         const delta = @as(i64, out.fn_byte_offsets.items[slot.callee]) - out.code_len - slot.rodata_offset;
         std.mem.writeInt(i32, rodata[slot.rodata_offset..][0..4], std.math.cast(i32, delta) orelse return error.RipOutOfRange, .little);
     }
+    if (m.personality) |id| if (mode == .native and count != 0) {
+        if (id >= count) return error.UnsupportedOp;
+        const functions = try a.alloc(tables.Function, count);
+        defer a.free(functions);
+        for (functions, results, out.fn_byte_offsets.items, out.fn_byte_lens.items) |*f, *r, start, len| f.* = .{
+            .start = start,
+            .end = start + len,
+            .frame = if (r.unwinding) |*frame| frame else null,
+            .landings = r.landings.items,
+        };
+        out.unwind = tables.write(a, &out.bytes, 0, .x86_64, out.fn_byte_offsets.items[id], functions) catch |err| return switch (err) {
+            error.InvalidLanding => error.WrongAllocation,
+            else => |e| e,
+        };
+    };
     return out;
 }

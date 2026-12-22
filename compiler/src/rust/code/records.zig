@@ -24,12 +24,36 @@ fn wordField(ts: ty.Types, t: ty.Ty) bool {
 /// A type of its own whose fields its declaration gives: a struct, union, enum, closure or coroutine.
 pub fn nominal(ts: ty.Types, t: ty.Ty) bool {
     return switch (ts.tag(t)) {
-        .adt, .closure, .coroutine => true,
+        .adt, .closure, .coroutine, .coroutine_closure => true,
         else => false,
     };
 }
 
-pub const Table = IdMap(ty.Ty, Record);
+/// Each record is written once and stays where it is.
+pub const Table = struct {
+    at: IdMap(ty.Ty, *const Record) = .empty,
+
+    pub const empty: Table = .{};
+    /// Pointers that work, by how wide they are.
+    const pointers = widths: {
+        const all = std.enums.values(layout.Metadata);
+        var out: [all.len]Record = undefined;
+        for (all) |m| out[@backingInt(m)] = .{ .fields = &.{}, .info = .{ .metadata = m }, .c = false };
+        break :widths out;
+    };
+
+    pub fn get(table: *const Table, t: ty.Ty) ?*const Record {
+        return table.at.get(t);
+    }
+    pub fn contains(table: *const Table, t: ty.Ty) bool {
+        return table.at.contains(t);
+    }
+    pub fn put(table: *Table, a: std.mem.Allocator, t: ty.Ty, rec: Record) !void {
+        const own = try a.create(Record);
+        own.* = rec;
+        try table.at.put(a, t, own);
+    }
+};
 pub const Record = struct {
     fields: []const ty.Ty,
     info: layout.Layout,
@@ -44,12 +68,12 @@ pub const Record = struct {
     why: ?Refusal = null,
 
     /// Its fields, if any, hold no bytes either.
-    pub fn emptyRecord(rec: Record) bool {
+    pub fn emptyRecord(rec: *const Record) bool {
         if (rec.enumeration) |e| return e.info.size == 0 and e.payload == null and !e.memory;
         return rec.info.size == 0 and rec.info.metadata == .none;
     }
     /// One or two scalar fields that fill registers without a memory copy.
-    pub fn scalars(rec: Record, ts: ty.Types) bool {
+    pub fn scalars(rec: *const Record, ts: ty.Types) bool {
         const info = rec.info;
         if (rec.enumeration != null or rec.overlay or info.metadata != .none or info.offsets.len != rec.fields.len) return false;
         if (!rec.compact()) {
@@ -66,15 +90,17 @@ pub const Record = struct {
     }
     /// Only the vtable knows the alignment of an object, so one starts at the next multiple of it.
     pub const Start = struct { at: u64, dynamic: bool };
-    pub fn offset(rec: Record, field: @FieldType(g.Projection, "field")) !Start {
+    pub fn offset(rec: *const Record, field: @FieldType(g.Projection, "field")) !Start {
         if (field.index >= rec.fields.len or rec.fields[field.index] != field.ty) return error.InvalidField;
         return .{ .at = rec.info.offsets[field.index], .dynamic = rec.info.metadata == .vtable and field.index + 1 == rec.fields.len };
     }
     /// The fields an aggregate fills: all of a struct's, one of a union's.
-    fn written(rec: Record, ts: ty.Types, t: ty.Ty, kind: g.Aggregate) !g.Range {
+    fn written(rec: *const Record, ts: ty.Types, t: ty.Ty, kind: g.Aggregate) !g.Range {
         if (kind == .closure) {
-            const known = ts.get(t);
-            if (known != .closure or !std.meta.eql(known.closure, .{ .def = kind.closure.def, .args = kind.closure.args })) return error.InvalidRecord;
+            switch (ts.get(t)) {
+                inline .closure, .coroutine_closure => |known| if (known.def != kind.closure.def or known.args != kind.closure.args) return error.InvalidRecord,
+                else => return error.InvalidRecord,
+            }
             return .{ .len = @intCast(rec.fields.len) };
         }
         if (kind != .adt or ts.tag(t) != .adt) return error.InvalidRecord;
@@ -85,25 +111,25 @@ pub const Record = struct {
         if (active >= rec.fields.len) return error.InvalidRecord;
         return .{ .start = active, .len = 1 };
     }
-    pub fn compact(rec: Record) bool {
+    pub fn compact(rec: *const Record) bool {
         return rec.enumeration == null and !rec.overlay and rec.info.class != .vector and (rec.fields.len == 1 or rec.fields.len == 2) and (rec.info.size == 1 or rec.info.size == 2 or rec.info.size == 4 or rec.info.size == 8);
     }
     /// A C function sees such an enum as an integer of its size.
-    pub fn number(rec: Record) ?lower.Integer {
+    pub fn number(rec: *const Record) ?lower.Integer {
         const e = rec.enumeration orelse return null;
         return if (e.scalar()) .{ .bits = @intCast(rec.info.size * 8), .signed = e.signed() } else null;
     }
-    pub fn singles(rec: Record) bool {
+    pub fn singles(rec: *const Record) bool {
         return rec.compact() and rec.fields.len == 2 and rec.fields[0] == ty.Ty.prim(.f32) and rec.fields[1] == ty.Ty.prim(.f32);
     }
-    pub fn combine(rec: Record, c: *C, pair_value: Pair) !V {
+    pub fn combine(rec: *const Record, c: *C, pair_value: Pair) !V {
         if (rec.number()) |int| return int.extend(c.b, pair_value.lo);
         if (rec.fields.len == 1) return pair_value.lo;
         const shift = try c.b.constU64(rec.info.offsets[1] * 8);
         const low = if (rec.singles()) try c.b.bitAnd(pair_value.lo, try c.b.constU64(0xffffffff)) else pair_value.lo;
         return c.b.bitOr(low, try c.b.shl(pair_value.hi, shift));
     }
-    pub fn split(rec: Record, c: *C, dest: Slot, v: V) !void {
+    pub fn split(rec: *const Record, c: *C, dest: Slot, v: V) !void {
         if (rec.number()) |int| return values.put(c, dest, .{ .word = try int.narrow(c.b, v) });
         var parts: [2]V = @splat(ssa.NONE);
         for (rec.fields, rec.info.offsets, 0..) |field, off, i| {
@@ -120,7 +146,7 @@ pub const Record = struct {
             for (elems, fields) |elem, *field| field.* = elem.term();
             return .{ .fields = fields, .info = try cache.get(t), .c = false };
         }
-        if (ts.tag(t) == .closure) return .{ .fields = try cache.captures(t), .info = try cache.get(t), .c = false };
+        if (ts.tag(t) == .closure or ts.tag(t) == .coroutine_closure) return .{ .fields = try cache.captures(t), .info = try cache.get(t), .c = false };
         if (ts.tag(t) == .coroutine) return .{ .fields = (try cache.frame(t)).fields, .info = try cache.get(t), .c = false };
         if (ts.tag(t) != .adt) return error.ExpectedRecord;
         const a = cache.types.get(t).adt;
@@ -154,7 +180,7 @@ pub fn remember(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty
     const t = ts.bare(whole);
     try inside(table, gpa, cache, t);
     switch (ts.tag(t)) {
-        .adt, .closure, .coroutine, .tuple => if (table.get(t)) |rec| if (rec.fault) |err| {
+        .adt, .closure, .coroutine, .coroutine_closure, .tuple => if (table.get(t)) |rec| if (rec.fault) |err| {
             if (comptime explains(@TypeOf(cache))) cache.items.why = rec.why;
             return err;
         },
@@ -174,13 +200,12 @@ fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty.Ty) !
         inline .array, .slice => |s| return inside(table, gpa, cache, s.elem),
         inline .ref, .ptr => |p| {
             const tag = ts.tag(p.ty);
-            if ((tag != .adt and tag != .closure and tag != .coroutine and tag != .tuple) or table.contains(t)) return;
+            if ((tag != .adt and tag != .closure and tag != .coroutine and tag != .coroutine_closure and tag != .tuple) or table.contains(t)) return;
             const known = if (table.get(p.ty)) |pointee| if (pointee.fault == null) pointee.info.metadata else null else null;
             const metadata = if (known) |m| m else cache.metadata(p.ty);
-            const rec: Record = if (metadata) |m| .{ .fields = &.{}, .info = .{ .metadata = m }, .c = false } else |err| try failed(cache, err);
-            return table.put(gpa, t, rec);
+            return if (metadata) |m| table.at.put(gpa, t, &Table.pointers[@backingInt(m)]) else |err| table.put(gpa, t, try failed(cache, err));
         },
-        .adt, .closure, .coroutine, .tuple => {
+        .adt, .closure, .coroutine, .coroutine_closure, .tuple => {
             if (t == ty.Ty.unit or table.contains(t)) return;
             const rec = Record.query(cache, t) catch |err| try failed(cache, err);
             try table.put(gpa, t, rec);
@@ -210,7 +235,7 @@ pub fn refusal(table: *const Table, ts: ty.Types, whole: ty.Ty, seen: *IdMap(ty.
         else => {},
     }
     if ((try seen.getOrPut(a, t)).found_existing) return null;
-    if (table.getPtr(t)) |rec| {
+    if (table.get(t)) |rec| {
         if (rec.why) |why| return why;
         for (rec.fields) |field| if (try refusal(table, ts, field, seen, a)) |why| return why;
         if (rec.enumeration) |e| for (e.variants) |types| for (types) |field| if (try refusal(table, ts, field, seen, a)) |why| return why;
@@ -222,12 +247,12 @@ pub fn refusal(table: *const Table, ts: ty.Types, whole: ty.Ty, seen: *IdMap(ty.
 }
 
 /// A record whose fields travel as scalar words.
-pub fn pair(ts: ty.Types, table: ?*const Table, t: ty.Ty) !Record {
+pub fn pair(ts: ty.Types, table: ?*const Table, t: ty.Ty) !*const Record {
     const record = try lookup(table, t);
     return if (record.scalars(ts)) record else error.ExpectedScalarRecord;
 }
 
-pub fn fieldHome(c: *C, rec: Record, base: V, index: usize) !@import("places.zig").Home {
+pub fn fieldHome(c: *C, rec: *const Record, base: V, index: usize) !@import("places.zig").Home {
     return .{ .base = base, .offset = @intCast(rec.info.offsets[index]), .size = if (rec.compact()) try @import("places.zig").width(c.ts, rec.fields[index], c.records) else 8 };
 }
 
@@ -237,7 +262,7 @@ fn started(a: std.mem.Allocator, ts: ty.Types, table: ?*const Table, t: ty.Ty, a
     if (ts.tag(t) != .coroutine or !std.meta.eql(ts.get(t).coroutine, .{ .def = made.def, .args = made.args })) return error.InvalidRecord;
     const rec = try lookup(table, t);
     const own = try lower.range(g.Operand, pool, ag.fields);
-    const held: Record = if (rec.fields[1] == ty.Ty.unit) .{ .fields = &.{}, .info = .{}, .c = false } else try lookup(table, rec.fields[1]);
+    const held: *const Record = if (rec.fields[1] == ty.Ty.unit) &.{ .fields = &.{}, .info = .{}, .c = false } else try lookup(table, rec.fields[1]);
     if (own.len != held.fields.len) return error.InvalidRecord;
     const operands = try a.alloc(g.Operand, own.len + 1);
     const fields = try a.alloc(ty.Ty, own.len + 1);
@@ -299,88 +324,13 @@ const Database = struct {
     }
 };
 
-fn sample(a: std.mem.Allocator, ts: ty.Types, table: *Table, fields: [2]ty.Ty) !ty.Ty {
+pub fn sample(a: std.mem.Allocator, ts: ty.Types, table: *Table, fields: [2]ty.Ty) !ty.Ty {
     const def = Def.fromRaw(3);
     const t = try ts.make(.{ .adt = .{ .def = def, .args = .no_args } });
     const db: Database = .{ .fields = fields, .definition = .{ .kind = .struct_, .repr = .{ .c = true }, .variants = &.{.{ .def = def, .constructor = null, .shape = .record, .fields = &.{ .fromRaw(0), .fromRaw(1) }, .discriminant = .previous_plus_one }} } };
     var cache: layout.Cache(*const Database) = .{ .arena = a, .types = ts, .items = &db };
     try table.put(a, t, try Record.query(&cache, t));
     return t;
-}
-
-pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, target_address: usize, n: u32, kinds: [2]ty.Prim) !void {
-    const native = @import("native_test.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var table: Table = .{};
-    const fields = [_]ty.Ty{ .prim(kinds[0]), .prim(kinds[1]) };
-    const rec = try sample(a, ts, &table, fields);
-    const single = kinds[0] == .f32;
-    const word = ty.Ty.prim(if (single) .u32 else .u64);
-    const symbol: @import("../ids.zig").Symbol = @fromBackingInt(1);
-    var body = try native.parse(a, "3 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64; 6 copy 2; 7 copy 3; 4 copy 2; goto 1; 8 copy 5; 9 copy 5; 0 sub 8 9; ret");
-    const locals = try a.dupe(g.LocalInfo, body.locals);
-    body.locals = locals;
-    for ([_]usize{ 0, 2, 3, 8, 9 }) |i| locals[i].ty = word;
-    locals[4].ty = rec;
-    locals[5].ty = rec;
-    const types = try a.alloc(ty.Arg, n + 3);
-    @memset(types, .of(.ty, word));
-    if (single) @memset(types[0..n], .of(.ty, .prim(.f32)));
-    types[n] = .of(.ty, rec);
-    types[n + 2] = .of(.ty, rec);
-    const sig = try ts.make(.{ .sig = .{ .abi = symbol, .tys = try ts.list(types), .flags = .{} } });
-    locals[1].ty = try ts.make(.{ .fn_ptr = .{ .sig = sig, .regions = 0 } });
-    const stmts = try a.dupe(g.Statement, body.statements);
-    body.statements = stmts;
-    stmts[2].assign.value = .{ .aggregate = .{ .kind = .{ .adt = .{ .def = ts.get(rec).adt.def, .variant = 0, .args = .no_args } }, .fields = .{ .len = 2 } } };
-    for (fields, 0..) |field, k| {
-        locals[6 + k].ty = field;
-        const path: g.Range = .{ .start = @intCast(k), .len = 1 };
-        stmts[3 + k].assign.value.use.copy.path = path;
-        if (field != word) {
-            const conversion: g.CastKind = if (!single and (try lookup(&table, rec)).compact()) .int_to_int else .transmute;
-            const input = stmts[k].assign.value.use;
-            const output = stmts[3 + k].assign.value.use;
-            stmts[k].assign.value = .{ .cast = .{ .value = input, .ty = field, .kind = conversion } };
-            stmts[3 + k].assign.value = .{ .cast = .{ .value = output, .ty = word, .kind = conversion } };
-        }
-    }
-    body.projections = &.{ .{ .field = .{ .index = 0, .ty = fields[0] } }, .{ .field = .{ .index = 1, .ty = fields[1] } } };
-    const operands = try a.alloc(g.Operand, n + 4);
-    body.operands = operands;
-    @memset(operands, .{ .copy = .of(@fromBackingInt(2)) });
-    operands[0] = .{ .copy = .of(@fromBackingInt(6)) };
-    operands[1] = .{ .copy = .of(@fromBackingInt(7)) };
-    if (single) @memset(operands[2 .. n + 2], operands[0]);
-    operands[n + 2] = .{ .copy = .of(@fromBackingInt(4)) };
-    operands[n + 3] = .{ .copy = .of(@fromBackingInt(3)) };
-    const blocks = try a.dupe(g.BlockInfo, body.blocks);
-    body.blocks = blocks;
-    blocks[0].terminator = .{ .call = .{ .callee = .{ .copy = .of(@fromBackingInt(1)) }, .args = .{ .start = 2, .len = n + 2 }, .dest = .of(@fromBackingInt(5)), .target = @fromBackingInt(1), .unwind = .unreachable_ } };
-    var module: @import("../../ir/ssa/mod.zig").Module = .{};
-    const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .c_abi = .only(symbol, "C"), .target = abi }));
-    var code = try native.publishAbi(a, &module, abi);
-    defer code.deinit();
-    const cc = comptime native.callerConvention(abi);
-    const run = try code.getFn(*const fn (usize, u64, u64) callconv(cc) u64, id);
-    var random = std.Random.DefaultPrng.init(n);
-    const rng = random.random();
-    for (0..2048) |_| {
-        const x = rng.int(u64);
-        const y = rng.int(u64);
-        errdefer std.debug.print("struct {s} {d} {x} {x}\n", .{ @tagName(abi), n, x, y });
-        var total: u64 = 1;
-        for (0..n) |_| total = total *% 31 +% x;
-        if (single) {
-            try std.testing.expectEqual(@as(u64, @as(u32, @truncate((x +% total) -% (y *% 4)))), run(target_address, x, y));
-            continue;
-        }
-        const left = if (floats.kind(fields[0]) != null) std.math.maxInt(u64) else (try lower.Integer.of(ts, fields[0])).mask();
-        const right = if (floats.kind(fields[1]) != null) std.math.maxInt(u64) else (try lower.Integer.of(ts, fields[1])).mask();
-        try std.testing.expectEqual(((x +% total) & left) -% ((y *% 3 +% y) & right), run(target_address, x, y));
-    }
 }
 
 const eval = @import("eval.zig");
@@ -460,12 +410,8 @@ test "rust.code record field projections preserve both words" {
     }
 }
 
-pub fn lookup(table: ?*const Table, t: ty.Ty) !Record {
-    return (try find(table, t)).*;
-}
-/// The record in its table, until the table grows.
-pub fn find(table: ?*const Table, t: ty.Ty) !*const Record {
-    const rec = (table orelse return error.GapRecordLayout).getPtr(t) orelse return error.GapRecordLayout;
+pub fn lookup(table: ?*const Table, t: ty.Ty) !*const Record {
+    const rec = (table orelse return error.GapRecordLayout).get(t) orelse return error.GapRecordLayout;
     if (rec.fault) |err| return err;
     return rec;
 }

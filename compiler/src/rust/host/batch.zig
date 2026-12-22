@@ -74,6 +74,9 @@ pub fn encode(a: A, requests: []const Request, source: S, out_dir: ?S, reads: []
             try field(&out, a, u32, @backingInt(loc.source));
             for ([_]u64{ loc.start, loc.end, loc.line, loc.column }) |v| try field(&out, a, u64, v);
             try field(&out, a, u32, loc.context);
+            try field(&out, a, u64, loc.call);
+            if (loc.variable > request.sent()) return error.UnknownBridgeSpan;
+            try field(&out, a, u32, loc.variable);
         }
         try optional(&out, a, request.attribute);
         try blob(&out, a, request.input);
@@ -84,10 +87,14 @@ pub fn encode(a: A, requests: []const Request, source: S, out_dir: ?S, reads: []
 
 const groups = @import("groups.zig");
 pub const Registration = struct { entry: client.Client, attribute: bool };
-pub fn serve(a: A, registry: []const Registration, packet: S) !S {
+/// Says which path the sandbox refused last, since a macro's own message often does not.
+pub const Refused = *const fn (to: [*]u8, size: usize) callconv(.c) usize;
+
+pub fn serve(a: A, registry: []const Registration, packet: S, refused: ?Refused) !S {
     var r = b.Reader{ .rest = packet };
     const count = try r.number(u32);
     if (count == 0 or count > 4096) return error.InvalidMacroBatch;
+    var none: [1]u8 = undefined;
     var out: std.ArrayList(u8) = .empty;
     var base = api.Server{ .a = a, .spans = &.{} };
     const roots = try r.number(u32);
@@ -101,7 +108,9 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
         const name = try r.text();
         try base.env.put(a, name, try r.text());
     }
-    const scratch = try a.alloc(u8, 4 << 20);
+    // Not `alloc`, which writes to every page in a safe build.
+    const scratch = (std.heap.page_allocator.rawAlloc(b.most_message, .fromByteUnits(std.heap.page_size_min), @returnAddress()) orelse return error.OutOfMemory)[0..b.most_message];
+    defer std.heap.page_allocator.rawFree(scratch, .fromByteUnits(std.heap.page_size_min), @returnAddress());
     for (0..count) |_| {
         var tmp = std.heap.ArenaAllocator.init(a);
         defer tmp.deinit();
@@ -113,7 +122,7 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
         for (&globals) |*span| span.* = try r.handle(b.Span);
         const n = try r.number(u32);
         const placed = try r.flag();
-        if (placed and n > r.rest.len / 54) return error.TruncatedBridgeFrame;
+        if (placed and n > r.rest.len / 66) return error.TruncatedBridgeFrame;
         const spans = try mem.alloc(api.Location, if (placed) n else 0);
         for (spans) |*loc| {
             loc.file = try r.text();
@@ -128,6 +137,9 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
             loc.line = try r.number(u64);
             loc.column = try r.number(u64);
             loc.context = try r.number(u32);
+            loc.call = try r.number(u64);
+            loc.variable = try r.number(u32);
+            if (loc.variable > n) return error.UnknownBridgeSpan;
         }
         var s = api.Server{ .a = mem, .spans = spans, .unplaced = n, .roots = base.roots, .env = base.env };
         const attr = !try r.flag();
@@ -135,6 +147,8 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
         var ids: [2]b.Stream = undefined;
         const args = ids[if (attr) @as(usize, 0) else 1..];
         for (args) |*id| id.* = try groups.input(&s, try r.take(try r.number(u64)));
+        // What an earlier call was refused says nothing about this one.
+        if (refused) |last| _ = last(&none, 0);
         switch (try client.expand(&s, reg.entry, scratch, globals, args)) {
             .stream => |id| if (response(&s, scratch, id)) |frame| {
                 const diagnostics = try @import("diagnostics.zig").encode(mem, s.diagnostics.items);
@@ -150,11 +164,15 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
             } else |err| try refuse(&out, a, "", err),
             .panicked => |message| {
                 try out.append(a, @backingInt(Status.panicked));
-                try blob(&out, a, message[0..@min(message.len, 4096)]);
+                const said = message[0..@min(message.len, 4096)];
+                var buffer: [1024]u8 = undefined;
+                const path = buffer[0..if (refused) |last| last(&buffer, buffer.len) else 0];
+                const named = path.len == 0 or std.mem.find(u8, said, path) != null;
+                try blob(&out, a, if (named) said else try std.mem.concat(mem, u8, &.{ said, " (the sandbox refused ", path, ")" }));
             },
             .failed => |err| if (err == error.MacroNeedsPositions) try out.append(a, @backingInt(Status.positions)) else try refuse(&out, a, s.refused, err),
         }
-        if (out.items.len > 4 << 20) return error.MacroBatchTooLarge;
+        if (out.items.len > b.most_output) return error.MacroBatchTooLarge;
     }
     if (r.rest.len != 0) return error.TrailingBridgeData;
     return out.items;

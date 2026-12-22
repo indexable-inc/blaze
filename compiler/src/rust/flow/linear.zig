@@ -180,7 +180,7 @@ pub const Plan = struct {
         return t;
     }
 
-    fn owed(p: *const Plan, state: anytype, op: g.Operand) bool {
+    pub fn owed(p: *const Plan, state: anytype, op: g.Operand) bool {
         return switch (op) {
             .copy => false,
             // Each evaluation of a constant makes a new value.

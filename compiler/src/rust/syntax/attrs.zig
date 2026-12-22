@@ -39,10 +39,7 @@ pub fn meta(p: *P) E!t.Index {
 fn attribute(p: *P, at: t.Token, inner: bool) E!t.Index {
     const unsafe_ = p.eat(.kw_unsafe);
     if (unsafe_) _ = try p.expect(.l_paren);
-    // `#[$t]`: a type fragment can be a path.
-    const fragment = p.eat(.open_none);
     const path = try paths.path(p, .simple);
-    if (fragment) _ = try p.expect(.close_none);
     const start = p.at();
     switch (p.tag()) {
         .l_brace, .l_bracket, .l_paren => _ = try p.group(),
@@ -82,4 +79,31 @@ pub fn restricted(p: *P, at: t.Token) E!t.Index {
     const path: t.Index = if (kind == .in_path) try paths.path(p, .simple) else .none;
     _ = try p.expect(.r_paren);
     return p.add(at, .{ .visibility = .{ .kind = kind, .path = path } });
+}
+
+test "rust.syntax a type fragment as the path of an attribute" {
+    const std = @import("std");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try a.create(@import("../symbols.zig").Symbols);
+    try s.init(a);
+    defer s.deinit();
+    // Braces stand for the group, which no source can write.
+    for ([_]struct { []const u8, u32 }{
+        .{ "#[{a}] struct S;", 0 },
+        .{ "#[{a}(b)] struct S;", 0 },
+        .{ "#[unsafe({a}(b))] struct S;", 0 },
+        .{ "#[{a(b)}] struct S;", 1 },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const input = try @import("source.zig").lex(a, s, case[0], .rust2024);
+        for (@constCast(input.tags)) |*tag| tag.* = switch (tag.*) {
+            .l_brace => .open_none,
+            .r_brace => .close_none,
+            else => |x| x,
+        };
+        const got = try @import("parse.zig").parse(a, &input, .file, 0);
+        try std.testing.expectEqual(case[1], got.tree.errors.items.len);
+    }
 }

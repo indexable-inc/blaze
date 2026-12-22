@@ -1,7 +1,11 @@
 const std = @import("std");
+const general = @import("general.zig").general;
 const darwin = @import("builtin").os.tag.isDarwin();
 const A = std.mem.Allocator;
 const Atomic = std.atomic.Value;
+/// Source nests deep and each stage recurses over it, see rust/nesting.zig. Only touched pages cost memory.
+/// build.zig and tools/fast.sh give a program's first thread the same.
+pub const stack_bytes = 256 * 1024 * 1024;
 pub const DEFAULT_ARENA_BYTES: usize = 4 * 1024 * 1024;
 
 pub const BumpArena = struct {
@@ -121,7 +125,7 @@ pub const WorkPool = struct {
         var spawned: usize = 0;
         errdefer self.stop(spawned);
         while (spawned < n - 1) : (spawned += 1) {
-            self.threads[spawned] = try std.Thread.spawn(.{}, worker, .{ self, spawned + 1 });
+            self.threads[spawned] = try std.Thread.spawn(.{ .stack_size = stack_bytes }, worker, .{ self, spawned + 1 });
         }
         return self;
     }
@@ -298,7 +302,7 @@ pub const SharedPoolLease = struct {
 pub fn acquirePool(io: std.Io, jobs: u32) !SharedPoolLease {
     if (jobs != 0) {
         return .{
-            .pool = try WorkPool.initWithArena(std.heap.smp_allocator, io, jobs, 0),
+            .pool = try WorkPool.initWithArena(general, io, jobs, 0),
             .from = .own,
         };
     }
@@ -313,7 +317,7 @@ pub fn acquirePool(io: std.Io, jobs: u32) !SharedPoolLease {
     errdefer shared_pool_mutex.unlock();
     if (shared_pool_instance == null) {
         const cpus = std.Thread.getCpuCount() catch 4;
-        shared_pool_instance = try WorkPool.initWithArena(std.heap.smp_allocator, parking, @min(6, cpus), 0);
+        shared_pool_instance = try WorkPool.initWithArena(general, parking, @min(6, cpus), 0);
     }
     shared_pool_holder.store(me, .monotonic);
     return .{ .pool = shared_pool_instance.?, .from = .shared };

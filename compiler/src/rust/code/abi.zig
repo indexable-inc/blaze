@@ -151,7 +151,7 @@ pub fn carrier(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty, c: bo
     }
     switch (ts.tag(at)) {
         .prim, .ref, .ptr, .fn_ptr => {},
-        .adt, .closure, .coroutine, .tuple => if (c or try values.inMemory(ts, records, at)) return t,
+        .adt, .closure, .coroutine, .coroutine_closure, .tuple => if (c or try values.inMemory(ts, records, at)) return t,
         else => return t,
     }
     if (c) {
@@ -169,7 +169,7 @@ pub fn unwrapped(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !ty
 }
 
 /// The one field that is all the bytes of a record, or of an enum whose other variant is zero.
-pub fn wrapped(ts: ty.Types, records: ?*const records_api.Table, rec: records_api.Record) !?ty.Ty {
+pub fn wrapped(ts: ty.Types, records: ?*const records_api.Table, rec: *const records_api.Record) !?ty.Ty {
     if (rec.info.class == .vector) return null;
     const fields, const offsets = if (rec.enumeration) |e| switch (e.info.tag) {
         .niche => |n| if (n.value == 0 and e.count == 2) .{ e.variants[n.payload], e.info.variants[n.payload].offsets } else return null,
@@ -185,6 +185,12 @@ pub fn wrapped(ts: ty.Types, records: ?*const records_api.Table, rec: records_ap
     return found;
 }
 
+/// Nothing of it goes to C or comes back, also where it has an address, as `[u8; 0]` does.
+pub fn empty(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !bool {
+    const info = try values.layoutOf(ts, records, t);
+    return info.size == 0 and info.metadata == .none;
+}
+
 pub fn words(ts: ty.Types, whole: ty.Ty, c: bool, records: ?*const records_api.Table) !u2 {
     const t = try carrier(ts, records, whole, c);
     const class = try values.classify(ts, records, t);
@@ -193,20 +199,19 @@ pub fn words(ts: ty.Types, whole: ty.Ty, c: bool, records: ?*const records_api.T
         .word, .memory => 1,
         .pair => 2,
     };
+    if (ts.tag(t) == .fn_def) return error.GapCFunctionItem;
+    if (try empty(ts, records, t)) return 0;
     switch (ts.tag(t)) {
-        .fn_def => return error.GapCFunctionItem,
-        .array, .tuple => return if (t == ty.Ty.unit) 0 else error.GapCAggregate,
-        .adt, .closure, .coroutine => {
+        .array, .tuple => return error.GapCAggregate,
+        .adt, .closure, .coroutine, .coroutine_closure => {
             const rec = try records_api.lookup(records, t);
-            if (rec.emptyRecord()) return error.GapCEmptyRecord;
-            if (rec.enumeration != null) return if (rec.number() != null) 1 else error.GapCEnum;
+            if (rec.enumeration) |e| return if (rec.number() != null or e.memory) 1 else error.GapCEnum;
             // One field that is all of it is passed as the field, whatever the attribute.
             const inner = if (rec.c) null else try wrapped(ts, records, rec) orelse return error.GapCRepresentation;
             return if (inner) |field| words(ts, ts.bare(field), c, records) else if (class == .pair and !rec.compact()) 2 else 1;
         },
         else => {},
     }
-    if (slices.fat(ts, records, t)) return error.GapCAggregate;
     return if (class == .word) 1 else 2;
 }
 
@@ -286,6 +291,8 @@ fn registers(row: *const convention.Convention, ts: ty.Types, records: ?*const r
     if (t == ty.Ty.prim(.f16)) return .one(.f32);
     if (t == ty.Ty.prim(.f128)) return .{ .len = if (row.quad == .pointer) 0 else 2, .types = .{ .quad_lo, .quad_hi, .u64, .u64 } };
     if (lower.wideInteger(ts, t)) return .{ .len = if (row.wide == .pointer) 0 else 2 };
+    // A slice pointer is a record of two words.
+    if (slices.fat(ts, records, t)) return .{ .len = if (row.records == .integer) 0 else 2 };
     if (!records_api.nominal(ts, t)) return .one(.u64);
     return aggregate.registers(row, ts, records, t);
 }
@@ -330,12 +337,17 @@ pub const Cursor = struct {
     /// `t` is a `carrier`.
     pub fn next(cur: *Cursor, ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !Passed {
         const row = convention.of(cur.target);
+        if (try empty(ts, records, t)) {
+            // rustc 1.102 passes nothing, and crashes on such an argument for Windows.
+            return if (row.records == .integer) error.GapCEmptyArgument else .{ .registers = .{ .len = 0 } };
+        }
         var regs = try registers(row, ts, records, t);
         if (regs.len == 0 and (row.large == .pointer or lower.wide(ts, t)))
             return .{ .pointer = if (cur.take(.one(.u64))) null else try cur.push(8, 8) };
         regs.pad = (lower.wideInteger(ts, t) or regs.len == 2 and regs.floats() == 0 and regs.natural == 16) and row.wide == .even_pair and cur.gp % 2 != 0;
         if (regs.len != 0 and cur.take(regs)) return .{ .registers = regs };
         if (lower.wide(ts, t)) return .{ .stack = try cur.push(16, 16) };
+        if (slices.fat(ts, records, t)) return .{ .stack = try cur.push(16, 8) };
         if (records_api.nominal(ts, t)) {
             const rec = try records_api.lookup(records, t);
             const info = rec.info;
@@ -434,7 +446,6 @@ pub const Plan = struct {
     pub fn add(p: *Plan, ts: ty.Types, t: ty.Ty) !void {
         const n = try words(ts, t, p.c != null, p.records);
         if (p.c) |*c| {
-            if (n == 0) return error.GapCUnitArgument;
             const passed = try c.cursor.next(ts, p.records, try carrier(ts, p.records, t, true));
             if (passed == .registers) {
                 const r = passed.registers;

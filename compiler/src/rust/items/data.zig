@@ -153,10 +153,18 @@ const Attribute = struct {
         if (path.segments.len != 1 or path.global != .no) return null;
         const token = t.token(t.list(path.segments)[0]);
         return .{
-            .name = src.tokens.text[@backingInt(token)],
+            .name = src.tokens.text.at(@backingInt(token)),
             .tokens = &src.tokens,
             .at = @backingInt(a.args.start),
             .end = @backingInt(a.args.end),
+        };
+    }
+
+    /// Steps over the marks of a macro's fragment: `#[repr($t)]` with `$t: ty` is `#[repr(u8)]`.
+    fn unmark(self: *Attribute) void {
+        while (self.at < self.end) switch (self.tokens.tags[self.at]) {
+            .open_none, .close_none => self.at += 1,
+            else => return,
         };
     }
 
@@ -165,21 +173,23 @@ const Attribute = struct {
     }
 
     fn eat(self: *Attribute, tag: Tag) bool {
+        self.unmark();
         if (self.at == self.end or self.tokens.tags[self.at] != tag) return false;
         self.at += 1;
         return true;
     }
 
     fn word(self: *Attribute, q: anytype) ?[]const u8 {
+        self.unmark();
         if (self.at == self.end) return null;
         const token = self.at;
         self.at += 1;
-        return q.text(self.tokens.text[token]);
+        return q.text(self.tokens.text.at(token));
     }
 
     fn alignment(self: *Attribute, q: anytype, d: Def) Error!u32 {
         if (!self.eat(.int_lit)) return q.fail(d, "E0589");
-        const bytes = q.text(self.tokens.text[self.at - 1]);
+        const bytes = q.text(self.tokens.text.at(self.at - 1));
         const value = std.fmt.parseUnsigned(u32, bytes, 0) catch return q.fail(d, "E0589");
         if (value == 0 or value > 1 << 29 or value & (value - 1) != 0) return q.fail(d, "E0589");
         if (!self.eat(.r_paren)) return q.fail(d, "E0589");
@@ -218,6 +228,7 @@ const Attribute = struct {
                 break;
             }
         }
+        self.unmark();
         if (self.at != self.end) return q.fail(d, "repr trailing tokens");
     }
 };

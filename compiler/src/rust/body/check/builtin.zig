@@ -103,7 +103,11 @@ pub fn format(c: anytype, x: *const h.Format) anyerror!T {
                 if (count != .arg) continue;
                 if (count.arg >= x.args.len) return error.FormatCountIndex;
                 const at = x.args[count.arg];
-                const actual = c.expr_ty[@backingInt(at)];
+                // The library's constructor takes a `&usize`, so `width` can be any reference to one.
+                var actual = try calls.known(c, c.expr_ty[@backingInt(at)]);
+                while (c.ts.get(actual) == .ref) actual = try calls.known(c, c.ts.get(actual).ref.ty);
+                // An overloaded `Deref` coerces too.
+                if (c.ts.tag(actual) == .adt) return error.GapFormatCountDeref;
                 if (!try @import("../../types/relate.zig").eq(&c.table, actual, .usize)) return c.fault(at, .mismatched_types, actual, .usize);
             }
         },

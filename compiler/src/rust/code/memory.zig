@@ -6,6 +6,7 @@ const A = std.mem.Allocator;
 pub const Error = A.Error || error{
     AllocationTooLarge,
     ConstantCycle,
+    ForeignStaticInConstant,
     TooManyAllocations,
     InvalidAlignment,
     InvalidScalarWidth,
@@ -40,8 +41,8 @@ const Allocation = struct {
     below: u32,
     state: enum { live, resting, dead } = .live,
     frozen: bool = false,
-    /// A static that is still being evaluated. It has an address and no value.
-    pending: bool = false,
+    /// Why it has an address and no value: a static still being evaluated, or one that another image holds.
+    closed: ?Error = null,
 };
 
 // Tag each byte so that copying a packed pointer in pieces preserves it.
@@ -154,7 +155,7 @@ pub const Memory = struct {
         if (p.offset > info.size or size > info.size - p.offset) return error.OutOfBounds;
         if (info.alignment < alignment or p.offset % alignment != 0) return error.Misaligned;
         if (writing and info.frozen and size != 0) return error.ReadOnly;
-        if (info.pending and size != 0) return error.ConstantCycle;
+        if (size != 0) if (info.closed) |why| return why;
         return info.start + @as(usize, @intCast(p.offset));
     }
 
@@ -169,9 +170,10 @@ pub const Memory = struct {
         return base;
     }
 
-    pub fn pending(self: *Memory, a: A, size: u64, alignment: u32) Error!Pointer {
+    /// A place to point at, with nothing to read or write.
+    pub fn closed(self: *Memory, a: A, size: u64, alignment: u32, why: Error) Error!Pointer {
         const base = try self.alloc(a, size, alignment);
-        self.allocations.items[base.id - 1].pending = true;
+        self.allocations.items[base.id - 1].closed = why;
         return base;
     }
 
@@ -237,7 +239,8 @@ pub const Memory = struct {
     };
 
     /// The bytes are borrowed until the next allocation. The two lists belong to the caller.
-    pub fn contents(self: *const Memory, a: A, id: u32) Error!Contents {
+    /// Bytes without a value become zero: a program holds them, and what this process had there would change with each run.
+    pub fn contents(self: *Memory, a: A, id: u32) Error!Contents {
         const info = try self.allocation(.{ .id = id });
         if (info.size > std.math.maxInt(u32)) return error.AllocationTooLarge;
         var undef: std.ArrayList(Contents.Span) = .empty;
@@ -254,6 +257,7 @@ pub const Memory = struct {
             const start = i;
             if (tags[i] == uninitialized) {
                 while (i < tags.len and tags[i] == uninitialized) i += 1;
+                @memset(self.bytes.items[info.start..][start..i], 0);
                 try undef.append(a, .{ .start = @intCast(start), .len = @intCast(i - start) });
                 continue;
             }
@@ -378,6 +382,20 @@ test "rust.code memory a resting place wakes empty and stack storage returns in 
     try t.expectEqual(24, mem.bytes.items.len);
     try mem.free(kept);
     try t.expectEqual(0, mem.bytes.items.len);
+}
+
+test "rust.code memory contents hold nothing of this process where there is no value" {
+    const t = std.testing;
+    var mem: Memory = .{};
+    defer mem.deinit(t.allocator);
+    const p = try mem.alloc(t.allocator, 8, 1);
+    try mem.fill(p, 8, 1, 0xaa);
+    try mem.uninit(try mem.offset(p, 2), 3);
+    const found = try mem.contents(t.allocator, p.id);
+    defer t.allocator.free(found.undef);
+    defer t.allocator.free(found.pointers);
+    try t.expectEqualSlices(u8, &.{ 0xaa, 0xaa, 0, 0, 0, 0xaa, 0xaa, 0xaa }, found.bytes);
+    try t.expectEqualSlices(Memory.Contents.Span, &.{.{ .start = 2, .len = 3 }}, found.undef);
 }
 
 test "rust.code memory failed reservations never publish an allocation" {

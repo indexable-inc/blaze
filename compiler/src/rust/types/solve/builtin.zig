@@ -131,13 +131,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
                 },
                 else => unreachable,
             };
-            var output = try s.asCompared(try fold.subst(s.ts, value, c.args));
-            const answer = try s.normalize(&output);
-            if (answer.status != .yes) return answer;
-            var wanted = p.is_projection.term.term();
-            const rhs = try s.normalize(&wanted);
-            if (rhs.status != .yes) return rhs;
-            return check(try relate.eq(s.table, wanted, output), goal);
+            return try s.says(goal, try s.asCompared(try fold.subst(s.ts, value, c.args)), p.is_projection.term.term());
         },
         else => {},
     };
@@ -220,7 +214,6 @@ fn constDestruct(s: anytype, tr: Def, t: Term, k: ty.Kind, condition: ty.Constne
         .adt => |a| {
             const adt = try s.q.adt(a.def);
             if (adt.flags.manually_drop or adt.flags.phantom_data) return yes;
-            if (adt.flags.owned_box) return error.ConstOwnedPointeeDrop;
             const drop = s.q.lang(.drop) orelse return error.MissingDropLangItem;
             const args = try s.ts.list(&.{.of(.ty, t)});
             const custom = s.selectImpl(drop, args) catch |err| return if (err == error.AmbiguousImpl and t.isLocal()) maybe else err;
@@ -230,6 +223,11 @@ fn constDestruct(s: anytype, tr: Def, t: Term, k: ty.Kind, condition: ty.Constne
                 if (answer.status != .yes) return answer;
             }
             if (adt.kind == .union_) return yes;
+            // The compiler drops what a box owns, and no field has that type.
+            if (adt.flags.owned_box) {
+                const answer = try req.prove(s, s.ts.items(a.args)[0].term());
+                if (answer.status != .yes) return answer;
+            }
         },
         .coroutine => return error.ConstCoroutineDrop,
         else => {},
@@ -296,13 +294,14 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         },
         .tuple => |x| return try all(s, req, x.elems),
         inline .closure, .coroutine_closure => |c| {
-            const captures = (try s.closure(c.def)).captures;
-            return try all(s, req, try s.asCompared(try fold.subst(s.ts, captures, c.args)));
+            const own = try s.closure(c.def);
+            if (own.known != .all) return @import("root.zig").ambiguous;
+            return try all(s, req, try s.asCompared(try fold.subst(s.ts, own.captures, c.args)));
         },
         .coroutine => |c| {
             if (s.table.coroutines.contains(c.def)) {
                 // Its body is not checked to the end, so nobody knows yet what it holds. The proof comes with the graph.
-                s.closure_reads +%= 1;
+                s.askedAbout(@import("../infer.zig").unknown);
                 try s.table.owed.append(s.table.a, .{ .def = .none, .need = .{ .goal = try s.traitGoal(req.tr, try s.ts.list(&.{.of(.ty, try s.ts.make(k))})) }, .args = .no_args });
                 return yes;
             }
@@ -317,6 +316,11 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         .alias => |a| {
             if (a.kind != .opaque_) return null;
             const args = try query.front(s.q, s.ts, a.def, a.args);
+            const owner = query.definer(s.q, a.def) orelse return error.MissingOpaqueParent;
+            if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) {
+                const value = @import("../hidden.zig").find(s, owner, a.def, args) catch |err| return if (err == error.AmbiguousImpl) maybe else err;
+                return try req.prove(s, try s.asCompared(value orelse return null));
+            };
             return try req.prove(s, try s.asCompared(try fold.subst(s.ts, try s.q.revealed(a.def), args)));
         },
         .dynamic, .foreign, .param, .placeholder => return null,
@@ -403,6 +407,7 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
         else => unreachable,
     };
     var params: Term = .no_args;
+    var guess = false;
     const sig: query.Signature = switch (k) {
         .fn_ptr => |ptr| .{ .regions = ptr.regions, .sig = ptr.sig, .constness = .not, .has_self = false },
         .fn_def => |f| blk: {
@@ -413,6 +418,12 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
             const info = try s.closure(c.def);
             if (@backingInt(info.kind) > @backingInt(requested)) return check(false, goal);
             params = c.args;
+            guess = info.known == .signature;
+            // Only an `AsyncFn*` lets what a call returns borrow from the closure.
+            if (k == .coroutine_closure and !async_call and requested != .fn_once) {
+                if (info.lends) return check(false, goal);
+                guess = info.known != .all;
+            }
             break :blk info.signature;
         },
         else => return null,
@@ -443,8 +454,14 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     // Without a binder a closure takes one lifetime there, not each: `|a: &'x u8|` is no `for<'a> Fn(&'a u8)`.
     // An input still to be inferred can become a type without lifetimes only where the goal has none.
     if (closure and sig.regions == 0 and s.ts.flags(args[1].term()).has_placeholder) return check(false, goal);
+    if (guess and requested != .fn_once) return @import("root.zig").ambiguous;
     const out = values[values.len - 1].term();
     const p = s.ts.get(goal);
+    // The caller has to hold what it gets back. A closure's body has shown that already.
+    if (!closure and p == .is_trait) if (s.q.lang(.sized)) |sized| {
+        const held = try s.require(sized, out);
+        if (held.status == .no) return held;
+    };
     if (async_call) {
         const future = s.q.lang(.future_trait) orelse return error.MissingFutureTrait;
         const proof = try s.require(future, out);
@@ -462,14 +479,8 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     }
     if (p == .is_projection) {
         // A function's written output can name an associated type.
-        var value = out;
-        const answer = try s.normalize(&value);
-        if (answer.status != .yes) return answer;
-        var target = p.is_projection.term.term();
-        if (erased) target = try fold.erase(s.ts, target);
-        const expected = try s.normalize(&target);
-        if (expected.status != .yes) return expected;
-        return check(try relate.eq(s.table, target, value), goal);
+        const target = p.is_projection.term.term();
+        return try s.says(goal, out, if (erased) try fold.erase(s.ts, target) else target);
     }
     return yes;
 }

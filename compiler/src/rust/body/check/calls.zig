@@ -1,4 +1,5 @@
 //! Calls and deferred obligations for the current body.
+const recursion = @import("../../recursion.zig");
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const hir = @import("../hir.zig");
@@ -22,13 +23,24 @@ pub const Goal = struct {
     pred: T,
     /// False where another expression owes the same: what the proof ignored about lifetimes is dropped.
     owes: bool = true,
+    /// The goal in `Waits.slots` whose proof needs this one.
+    of: ?u32 = null,
 };
 
 pub fn environment(c: anytype) !T {
     if (comptime @hasField(@TypeOf(c.*), "env")) if (c.env) |saved| return saved;
+    const result = try clauses(c, c.b.owner);
+    if (comptime @hasField(@TypeOf(c.*), "env")) {
+        c.env = result;
+    }
+    return result;
+}
+
+/// What the text of `of` may assume, in its own parameters.
+pub fn clauses(c: anytype, of: Def) !T {
     var list: std.ArrayList(ty.Arg) = .empty;
     defer list.deinit(c.a);
-    var d = c.b.owner;
+    var d = of;
     for (0..64) |_| {
         for (try c.q.predicates(d)) |pred| {
             if (outlives.is(c.ts, pred)) {
@@ -61,11 +73,7 @@ pub fn environment(c: anytype) !T {
         }
     } else return error.PredicateParentDepth;
     try staticSupers(c, &list);
-    const result = try c.ts.list(list.items);
-    if (comptime @hasField(@TypeOf(c.*), "env")) {
-        c.env = result;
-    }
-    return result;
+    return c.ts.list(list.items);
 }
 
 /// `T: Tr` also says `T: 'static` when `Tr` or a supertrait does.
@@ -81,7 +89,7 @@ fn staticSupers(c: anytype, list: *std.ArrayList(ty.Arg)) !void {
         const k = c.ts.get(fact);
         if (k != .is_trait or k.is_trait.polarity != .positive) continue;
         if ((try seen.getOrPut(c.a, fact)).found_existing) continue;
-        if (seen.count() > 1024) return error.BoundOverflow;
+        if (seen.count() == evidence.long and try evidence.endless(c.a, c.ts, c.q, list.items[0..direct])) return error.BoundOverflow;
         for (try c.q.superPredicates(k.is_trait.trait)) |sup| switch (c.ts.get(sup)) {
             .outlives_ty => |p| if (p.regions == 0) {
                 const subject = try fold.subst(c.ts, p.ty, k.is_trait.args);
@@ -187,17 +195,30 @@ pub const Waits = struct {
     ready: std.ArrayList(u32) = .empty,
     /// Stalled since the last search for an only impl.
     stalled: std.ArrayList(u32) = .empty,
-    /// The answer read a closure, whose signature hides variables of its own.
+    /// The answer read a closure, which can be left open.
+    readers: std.ArrayList(u32) = .empty,
+    /// The answer read a closure that the goal does not name, so any fact may matter.
     restless: std.ArrayList(u32) = .empty,
     /// Position in the table's journal.
     seen: usize = 0,
+    /// Closures left open now have their captures, which writes no variable.
+    closed: bool = false,
     live: usize = 0,
+    /// The goal that stands for all equal ones of the body. A projection counts without its value: it has
+    /// one, so `<A as P>::X == ?1` and `<A as P>::X == ?2` are one goal with ?1 = ?2. An impl's trait goal and
+    /// each projection on it repeat the impl's bounds, so without this a nest of n adapters asks k^n goals. Each
+    /// call around a nest asks for all of it again, so they are shared between expressions too.
+    first: std.AutoHashMapUnmanaged(T, u32) = .empty,
+    /// Goals that an equal one answers for. The first `rooted` are known to form no ring.
+    shared: std.ArrayList(struct { goal: u32, by: u32 }) = .empty,
+    rooted: usize = 0,
 
     const end = std.math.maxInt(u32);
-    const Slot = struct { goal: Goal, state: enum { ready, waiting, done } };
+    /// `ignores`: its proof ignored a lifetime.
+    const Slot = struct { goal: Goal, state: enum { ready, waiting, done }, ignores: bool = false };
 
     pub fn deinit(w: *Waits, a: std.mem.Allocator) void {
-        inline for (.{ &w.slots, &w.links, &w.heads, &w.ready, &w.stalled, &w.restless }) |list| list.deinit(a);
+        inline for (.{ &w.slots, &w.links, &w.heads, &w.ready, &w.stalled, &w.readers, &w.restless, &w.first, &w.shared }) |list| list.deinit(a);
         w.* = undefined;
     }
 
@@ -228,6 +249,104 @@ pub const Waits = struct {
         try w.ready.append(a, i);
     }
 
+    /// Whether an equal goal answers for this one from now on.
+    fn repeats(w: *Waits, c: anytype, i: u32) !bool {
+        const goal = w.slots.items[i].goal;
+        // A value that is written as a projection has to be normalized first: the proof does it.
+        switch (c.ts.get(goal.pred)) {
+            .is_projection => |p| if (c.ts.flags(p.term.term()).has_alias) return false,
+            else => {},
+        }
+        const pred = try c.table.resolve(goal.pred);
+        var key = pred;
+        const value: ?T = switch (c.ts.get(pred)) {
+            .is_projection => |p| if (p.regions == 0 and p.term.sort == .ty) blk: {
+                var bare = p;
+                bare.term = .of(.ty, .err);
+                key = try c.ts.make(.{ .is_projection = bare });
+                break :blk p.term.term();
+            } else null,
+            else => null,
+        };
+        const slot = try w.first.getOrPut(c.a, key);
+        if (!slot.found_existing) slot.value_ptr.* = i;
+        const by = slot.value_ptr.*;
+        if (by == i) return false;
+        // An expansion can leave its own goal behind. That one still has to be proved, and stands for the rest.
+        var up = goal.of;
+        while (up) |at| : (up = w.slots.items[at].goal.of) if (at == by) {
+            slot.value_ptr.* = i;
+            return false;
+        };
+        if (value) |v| {
+            const other = c.ts.get(w.slots.items[by].goal.pred).is_projection.term.term();
+            const before = c.table.snapshot();
+            // Its own proof says what does not fit.
+            if (!try eq(&c.table, other, v)) {
+                c.table.rollback(before);
+                return false;
+            }
+            c.table.commit(before);
+        }
+        try w.shared.append(c.a, .{ .goal = i, .by = by });
+        return true;
+    }
+
+    /// Goals may share a proof but not be each other's: a ring of them would hold for no reason.
+    /// What the proof ignored about lifetimes was placed at its own expression, so a goal of another one owes itself.
+    fn grounded(w: *Waits, c: anytype) !void {
+        if (w.shared.items.len == w.rooted) return;
+        const a = c.a;
+        const none = std.math.maxInt(u32);
+        const n = w.slots.items.len;
+        const needs = try a.alloc(u32, 3 * n);
+        defer a.free(needs);
+        @memset(needs[0..n], 0);
+        const by = needs[n..][0..n];
+        @memset(by, none);
+        for (w.shared.items) |x| by[x.goal] = x.by;
+        // Leaves first: a goal goes when all that it needs is gone. `needs` counts what is left.
+        // A shared proof is needed by every goal in the chain at `users`.
+        const users = needs[2 * n ..];
+        @memset(users, none);
+        const next = try a.alloc(u32, n);
+        defer a.free(next);
+        for (w.slots.items, by, 0..) |s, to, i| {
+            if (s.goal.of) |of| needs[of] += 1;
+            if (to == none) continue;
+            needs[i] += 1;
+            next[i] = users[to];
+            users[to] = @intCast(i);
+        }
+        var gone: std.ArrayList(u32) = try .initCapacity(a, n);
+        defer gone.deinit(a);
+        for (needs[0..n], 0..) |k, i| if (k == 0) gone.appendAssumeCapacity(@intCast(i));
+        var at: usize = 0;
+        while (at < gone.items.len) : (at += 1) {
+            const i = gone.items[at];
+            const ignores = w.slots.items[i].ignores;
+            if (w.slots.items[i].goal.of) |of| {
+                w.slots.items[of].ignores = w.slots.items[of].ignores or ignores;
+                needs[of] -= 1;
+                if (needs[of] == 0) gone.appendAssumeCapacity(of);
+            }
+            var user = users[i];
+            while (user != none) : (user = next[user]) {
+                w.slots.items[user].ignores = w.slots.items[user].ignores or ignores;
+                needs[user] -= 1;
+                if (needs[user] == 0) gone.appendAssumeCapacity(user);
+            }
+        }
+        if (gone.items.len != n) return error.ObligationDepth;
+        for (w.shared.items[w.rooted..]) |x| {
+            const g = w.slots.items[x.goal];
+            const other = w.slots.items[x.by].goal;
+            if (g.ignores and g.goal.owes and (g.goal.at != other.at or !other.owes))
+                try c.table.owed.append(a, .{ .at = g.goal.at, .def = .none, .need = .{ .goal = g.goal.pred }, .args = .no_args });
+        }
+        w.rooted = w.shared.items.len;
+    }
+
     /// New goals, then the ones whose variables moved.
     pub fn refill(w: *Waits, c: anytype) !void {
         const before = w.seen;
@@ -238,7 +357,12 @@ pub const Waits = struct {
             var at = head.value;
             while (at != end) : (at = w.links.items[at].next) try w.wake(c.a, w.links.items[at].slot);
         }
-        if (w.seen != before) {
+        if (w.seen != before or w.closed) {
+            if (w.closed) {
+                for (w.readers.items) |i| try w.wake(c.a, i);
+                w.readers.clearRetainingCapacity();
+            }
+            w.closed = false;
             for (w.restless.items) |i| try w.wake(c.a, i);
             w.restless.clearRetainingCapacity();
             // Oldest first: with `E: From<F>` in scope, `E: From<?X>` takes F for ?X, but an earlier goal
@@ -254,29 +378,49 @@ pub const Waits = struct {
         c.pending.clearRetainingCapacity();
     }
 
-    fn stall(w: *Waits, c: anytype, i: u32, restless: bool) !void {
+    fn stall(w: *Waits, c: anytype, i: u32, reader: bool) !void {
         w.slots.items[i].state = .waiting;
         try w.stalled.append(c.a, i);
-        if (restless) try w.restless.append(c.a, i);
         const pred = try c.table.resolve(w.slots.items[i].goal.pred);
-        var watch: Watch = .{ .w = w, .table = &c.table, .slot = i };
+        var watch: Watch = .{ .w = w, .table = &c.table, .slot = i, .bodies = reader };
+        defer watch.seen.deinit(c.a);
         _ = try watch.visit(pred);
+        if (reader) try (if (watch.named) &w.readers else &w.restless).append(c.a, i);
     }
 
     const Watch = struct {
         w: *Waits,
         table: *@import("../../types/infer.zig").Table,
         slot: u32,
+        /// Also what the closures and coroutines that it names wait for. Their types do not show it.
+        bodies: bool,
+        named: bool = false,
+        seen: IdMap(T, void) = .empty,
 
         pub fn visit(v: *Watch, t: T) anyerror!T {
-            if (!v.table.ts.flags(t).has_infer) return t;
-            const id = v.table.root(t) orelse return fold.mapChildren(v.table.ts, t, v);
-            const head = try v.w.heads.getOrPut(v.table.a, id);
-            if (!head.found_existing) head.value_ptr.* = end;
-            if (head.value_ptr.* != end and v.w.links.items[head.value_ptr.*].slot == v.slot) return t;
-            try v.w.links.append(v.table.a, .{ .slot = v.slot, .next = head.value_ptr.* });
-            head.value_ptr.* = @intCast(v.w.links.items.len - 1);
-            return t;
+            if (v.table.ts.flags(t).has_infer) if (v.table.root(t)) |id| {
+                const head = try v.w.heads.getOrPut(v.table.a, id);
+                if (!head.found_existing) head.value_ptr.* = end;
+                if (head.value_ptr.* != end and v.w.links.items[head.value_ptr.*].slot == v.slot) return t;
+                try v.w.links.append(v.table.a, .{ .slot = v.slot, .next = head.value_ptr.* });
+                head.value_ptr.* = @intCast(v.w.links.items.len - 1);
+                return t;
+            };
+            if (!v.bodies) return if (v.table.ts.flags(t).has_infer) fold.mapChildren(v.table.ts, t, v) else t;
+            if ((try v.seen.getOrPut(v.table.a, t)).found_existing) return t;
+            switch (v.table.ts.get(t)) {
+                inline .closure, .coroutine_closure => |x| if (v.table.closures.get(x.def)) |own| {
+                    v.named = true;
+                    _ = try v.visit(try v.table.resolve(own.signature.sig));
+                    _ = try v.visit(try v.table.resolve(own.captures));
+                },
+                .coroutine => |x| if (v.table.coroutines.get(x.def)) |own| {
+                    v.named = true;
+                    for ([_]T{ own.resume_ty, own.yield_ty, own.output }) |part| _ = try v.visit(try v.table.resolve(part));
+                },
+                else => {},
+            }
+            return fold.mapChildren(v.table.ts, t, v);
         }
     };
 };
@@ -285,7 +429,7 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
     std.debug.assert(c.table.level == 0);
     const w = &c.waits;
     try w.refill(c);
-    if (w.live == 0) return;
+    if (w.live == 0) return if (final) w.grounded(c);
     if (w.ready.items.len != 0 or w.stalled.items.len != 0) {
         if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
         if (comptime !@hasDecl(@TypeOf(c.q.*), "implsOf")) return error.PredicateFacts;
@@ -304,17 +448,33 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
     if (final) for (w.slots.items) |slot| {
         if (slot.state != .done) return c.fault(slot.goal.at, .type_annotations_needed, slot.goal.pred, .err);
     };
+    if (final) try w.grounded(c);
 }
 
 fn settle(c: anytype, s: anytype, i: u32) !void {
-    const g = c.waits.slots.items[i].goal;
+    const slot = &c.waits.slots.items[i];
+    const g = slot.goal;
+    // One without variables is proved from a cache, and then owes at its own expression.
+    if (c.ts.flags(try c.table.resolve(g.pred)).has_infer and try c.waits.repeats(c, i)) {
+        slot.state = .done;
+        c.waits.live -= 1;
+        return;
+    }
+    if (comptime @import("builtin").is_test) _ = c.cache.settled.fetchAdd(1, .monotonic);
+    const new = c.pending.items.len;
+    defer for (c.pending.items[new..]) |*p| {
+        p.of = i;
+    };
     // What a proof owes belongs to this goal, however often it is proved.
     const mark = c.table.owed.items.len;
     defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
+    const born = c.table.rows.len;
+    const moved = c.table.journal.items.len;
     const reads = s.closure_reads;
     const special = try @import("closure.zig").prove(c, s, g.pred);
     if (special != null and special.?.status == .yes) try s.oweGoal(try s.table.resolve(g.pred), false);
     const result = special orelse try s.prove(g.pred);
+    slot.ignores = c.table.owed.items.len != mark;
     switch (result.status) {
         .yes => {
             c.waits.slots.items[i].state = .done;
@@ -336,6 +496,9 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
         .ambiguous => {
             // The next proof owes all of it again.
             c.table.owed.shrinkRetainingCapacity(mark);
+            // Nobody waits for a variable that this proof made: with its writes, a goal that read a closure
+            // would wake itself without end.
+            try c.table.forget(moved, born);
             try c.waits.stall(c, i, special != null or s.closure_reads != reads);
         },
     }
@@ -389,10 +552,15 @@ fn expand(c: anytype, s: anytype) !void {
         const slot = &w.slots.items[i];
         if (slot.state != .waiting) continue;
         const g = slot.goal;
+        const new = c.pending.items.len;
+        defer for (c.pending.items[new..]) |*p| {
+            p.of = i;
+        };
         goals.clearRetainingCapacity();
         const mark = c.table.owed.items.len;
         defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
         const found = try s.expand(g.pred, &goals) orelse if (try s.split(g.pred, &goals)) solver.Expansion{} else continue;
+        slot.ignores = c.table.owed.items.len != mark;
         slot.state = .done;
         w.live -= 1;
         for (goals.items) |pred| try c.pending.append(c.a, .{ .at = g.at, .pred = try fold.eraseFree(c.ts, pred), .owes = g.owes });
@@ -525,7 +693,8 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
     // can still coerce, as `Box::new(f)` does for `Box<dyn Fn()>`.
     const hints = try c.a.alloc(T, inputs.len);
     for (hints, inputs) |*hint, param| hint.* = param.term();
-    if (expected) |t| if (out.isLocal()) {
+    // No result has an unsized type: in `Box::new(Clone::clone(x))` for a `Box<dyn Any>`, `x` is not a `&dyn Any`.
+    if (expected) |t| if (out.isLocal() and !try unsized(c, t)) {
         const snap = c.table.snapshot();
         defer c.table.rollback(snap);
         if (try eq(&c.table, out, t)) for (hints) |*hint| {
@@ -600,7 +769,7 @@ fn passArgument(c: anytype, a: Expr, param: T, hint: T) !void {
 /// Such a type is only a hint for a value: `Box::new(if b { f } else { g })` for a `Box<dyn Fn()>`.
 pub fn unsized(c: anytype, t: T) !bool {
     var v = c.table.shallow(t);
-    for (0..64) |_| switch (c.ts.get(v)) {
+    for (0..recursion.of(c.q)) |_| switch (c.ts.get(v)) {
         .prim => |p| return p == .str,
         .slice, .dynamic => return true,
         .tuple => |x| {
@@ -624,7 +793,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
     var callee = if (omitted) try c.hinted(x.callee, expected) else try c.expr(x.callee, null);
     const mark = c.table.owed.items.len;
     defer place(c, mark, e);
-    for (0..64) |_| {
+    for (0..recursion.of(c.q)) |_| {
         callee = try known(c, callee);
         switch (c.ts.get(callee)) {
             .ref => |r| {
@@ -639,7 +808,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
             inline .closure, .coroutine_closure => |cl| {
                 const found = try c.lambda.get(cl.def);
                 const m: ty.Mutability = if (found.kind == .fn_mut) .mut else .not;
-                if (found.kind != .fn_once) try borrowCallee(c, e, x.callee, callee, m);
+                if (found.known != .all) try @import("closure.zig").calledLater(c, cl.def, e, x.callee, callee) else if (found.kind != .fn_once) try borrowCallee(c, e, x.callee, callee, m);
                 c.resolution[@backingInt(e)] = .{ .item = .{ .def = cl.def, .args = cl.args } };
                 return arguments(c, e, x.args, found.signature.sig, false, 0, expected);
             },
@@ -654,7 +823,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
                 if (comptime !@hasField(@TypeOf(c.q.*), "db")) return error.CallableTrait;
                 var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
                 const operator = @import("operator.zig");
-                const next = c.table.shallow(try operator.deref(c, &s, callee) orelse return c.fault(e, .not_callable, callee, .err));
+                const next = c.table.shallow(try operator.deref(c, &s, e, callee) orelse return c.fault(e, .not_callable, callee, .err));
                 try operator.step(c, e, x.callee, callee, next, .not);
                 callee = next;
             },
@@ -664,7 +833,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
     return error.CallDerefDepth;
 }
 
-fn borrowCallee(c: anytype, e: Expr, callee: Expr, t: T, m: ty.Mutability) !void {
+pub fn borrowCallee(c: anytype, e: Expr, callee: Expr, t: T, m: ty.Mutability) !void {
     if (comptime @hasField(@TypeOf(c.*), "changes") and @hasField(@TypeOf(c.q.*), "db")) if (m == .mut) {
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
         try @import("operator.zig").mutate(c, &s, e, callee, c.changes.items.len);
@@ -679,9 +848,16 @@ fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, exp
     var inputs: ?T = null;
     var output: ?T = null;
     var parent: Def = Def.none;
+    var is_async = false;
     for (env) |entry| {
         const bound = try closure.useBound(c, entry.term()) orelse continue;
         if (bound.self != callee or c.ts.tag(bound.input) != .tuple) continue;
+        if (inputs != null and bound.is_async != is_async) {
+            // As in rustc, a callable that is both is called as `Fn`.
+            if (bound.is_async) continue;
+            best, inputs, output = .{ null, null, null };
+        }
+        is_async = bound.is_async;
         if (inputs != null and inputs.? != bound.input) return error.AmbiguousCallBound;
         inputs = bound.input;
         if (bound.output) |o| {
@@ -713,7 +889,10 @@ fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, exp
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = method_id, .args = args } };
     try bounds(c, e, method_id, args);
     const elems = c.ts.items(c.ts.get(inputs.?).tuple.elems);
-    const out = output orelse blk: {
+    const out = if (is_async) blk: {
+        const tys = c.ts.items(c.ts.get(try signature(c, method_id, args)).sig.tys);
+        break :blk try deferProjections(c, e, tys[tys.len - 1].term());
+    } else output orelse blk: {
         const target = try c.fresh(.general);
         const item = c.q.lang(.fn_once_output) orelse return error.MissingCallOutput;
         const pred = try c.ts.make(.{ .is_projection = .{ .def = item, .regions = 0, .args = args, .term = .of(.ty, target) } });
@@ -762,6 +941,8 @@ pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
 
 /// The types that dereferencing a receiver gives, found as they are needed.
 const Chain = struct {
+    /// The method call.
+    at: Expr,
     items: std.ArrayList(T) = .empty,
     /// What each step after the first one owes, as a range of `table.owed`.
     debts: std.ArrayList([2]usize) = .empty,
@@ -783,7 +964,7 @@ const Chain = struct {
         const next = switch (c.ts.get(last)) {
             .ref => |r| r.ty,
             .array => |a| try c.ts.make(.{ .slice = .{ .elem = a.elem } }),
-            .adt, .param, .dynamic, .alias => try @import("operator.zig").deref(c, s, last) orelse return false,
+            .adt, .param, .dynamic, .alias => try @import("operator.zig").deref(c, s, chain.at, last) orelse return false,
             else => return false,
         };
         // Settling solves goals of other expressions, whose debts stay.
@@ -804,7 +985,7 @@ const Chain = struct {
     /// With `x: &M`, `x.f()` can be M's `f(&self)`; with `x: Pin<&M>`, its
     /// `f(self: Pin<&Self>)`. Both come before any trait's method.
     fn below(chain: *Chain, c: anytype, s: anytype, e: Expr, name: ids.Symbol, from: usize, target: T, miss: *assoc.Miss) !?assoc.Candidate {
-        for (from + 1..64) |i| {
+        for (from + 1..@max(from + 1, recursion.of(c.q))) |i| {
             if (i == chain.items.items.len and !(chain.grow(c, s) catch |err| switch (err) {
                 // Only a method further down needs to know.
                 error.AmbiguousDerefTarget => return null,
@@ -827,7 +1008,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     defer place(c, mark, e);
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
     var miss: assoc.Miss = .{};
-    var chain: Chain = .{};
+    var chain: Chain = .{ .at = e };
     defer chain.items.deinit(c.a);
     defer chain.debts.deinit(c.a);
     try chain.items.append(c.a, try Chain.settled(c, initial));
@@ -846,7 +1027,7 @@ const Step = enum { value, shared, mutable, const_ptr };
 const Pick = struct { depth: usize, step: Step, target: T, candidate: assoc.Candidate };
 
 fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: *assoc.Miss) !?Pick {
-    for (0..64) |depth| {
+    for (0..recursion.of(c.q)) |depth| {
         const base = chain.items.items[depth];
         const kind = c.ts.get(base);
         if (kind == .infer and kind.infer.kind == .general) return error.InferredMethodReceiver;
@@ -1003,6 +1184,7 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
         b: *const hir.Body,
         pending: std.ArrayList(Goal) = .empty,
         waits: Waits = .{},
+        bound_traits: IdMap(struct { env: T, base: T }, []const Def) = .empty,
         resolution: [1]typed.Resolution = .{.builtin},
         edition: ids.Edition = .rust2024,
         adjusted: [2]typed.Kind = undefined,

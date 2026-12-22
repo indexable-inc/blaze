@@ -1,5 +1,5 @@
 //! Prefix type constructors, digits for parameters. A rule is its head
-//! followed by a space and its obligation, if any.
+//! followed by its obligations, at most two, each after a space.
 const std = @import("std");
 const ids = @import("../../ids.zig");
 const defs = @import("../../names/defs.zig");
@@ -25,7 +25,7 @@ const Row = struct {
     tr: q.Trait = .{ .items = &.{}, .flags = .{} },
     im: ?q.Impl = null,
     lang: ?q.LangItem = null,
-    bound: [1]T = .{.err},
+    bound: [2]T = .{ .err, .err },
     value: ?T = null,
     sig: ?q.Signature = null,
 };
@@ -81,7 +81,7 @@ pub const World = struct {
         var it = std.mem.tokenizeScalar(u8, rule, ' ');
         const h = w.ts.get(try w.goal(it.next().?)).is_trait;
         r.im = .{ .trait = .{ .def = h.trait, .args = h.args, .polarity = h.polarity, .constness = h.constness }, .self = w.ts.items(h.args)[0].term(), .items = if (h.trait == id('J')) &.{comptime id('$')} else &.{}, .has_defaults = false };
-        if (it.next()) |b| r.bound[0] = try w.goal(b);
+        for (&r.bound) |*b| b.* = try w.goal(it.next() orelse break);
         if (it.next() != null) return error.BadRule;
         r.g = gens(if (contains(rule, '1')) 2 else if (contains(rule, '0')) 1 else 0);
         w.end += 1;
@@ -167,7 +167,7 @@ pub const World = struct {
     }
     pub fn predicates(w: *World, d: Def) q.Error![]const T {
         const b = &w.rows[d.index].bound;
-        return if (b[0] == T.err) &.{} else b;
+        return b[0 .. std.mem.indexOfScalar(T, b, .err) orelse b.len];
     }
     pub const superPredicates = predicates;
     pub const itemBounds = predicates;
@@ -354,6 +354,53 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
     try std.testing.expectEqual(before + 2, table.bounds.builds);
 }
 
+test "rust.types an answer found inside a cycle is the one that its goal has alone" {
+    const a = std.testing.allocator;
+    // `no` names the traits whose goals fail.
+    const Case = struct { rules: []const []const u8, holds: bool = false, env: []const u8 = "", goals: [3][]const u8, no: []const u8 = "" };
+    for ([_]Case{
+        // `Ki` asks for `Mi` again, which has no answer there. Then the bound proves `Mi`, and so `Ki`.
+        .{ .rules = &.{ "M0 K0", "K0 M0" }, .env = "Mi", .goals = .{ "Mi", "Ki", "Mi" } },
+        .{ .rules = &.{ "M0 K0", "K0 Q0", "Q0 M0" }, .env = "Mi", .goals = .{ "Mi", "Ki", "Qi" } },
+        .{ .rules = &.{ "M0 K0", "K0 Q0", "Q0 M0" }, .env = "Ki", .goals = .{ "Mi", "Ki", "Qi" } },
+        // While `Ki` is open, nothing says that the negative impl applies, so `Mi` holds. Alone, the bound says it.
+        .{ .rules = &.{ "K0 M0", "-M0 K0", "M0" }, .env = "Ki", .goals = .{ "Ki", "Mi", "Ki" }, .no = "M" },
+        // `Kb` holds while `Mb` is open, and `Mb` fails by its second bound.
+        .{ .rules = &.{ "M0 K0 I0", "K0 M0" }, .holds = true, .goals = .{ "Mb", "Kb", "Mb" }, .no = "MKQ" },
+        .{ .rules = &.{ "M0 K0 I0", "K0 Q0", "Q0 M0" }, .holds = true, .goals = .{ "Mb", "Kb", "Qb" }, .no = "MKQ" },
+        .{ .rules = &.{ "M0 K0", "K0 Q0 I0", "Q0 M0" }, .holds = true, .goals = .{ "Mb", "Kb", "Qb" }, .no = "MKQ" },
+        .{ .rules = &.{ "M0 K0 I0", "K0 Q0", "Q0 M0" }, .holds = true, .goals = .{ "Mi", "Ki", "Qi" } },
+    }) |case| for ([_][3]u8{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } }) |order| {
+        const global = try a.create(ty.Global);
+        defer a.destroy(global);
+        try global.init(a);
+        defer global.deinit();
+        const local = try a.create(ty.Types.Local);
+        defer a.destroy(local);
+        try local.init(a);
+        defer local.deinit();
+        const ts: ty.Types = .{ .global = global, .local = local };
+        var w = World.init(a, ts);
+        try w.setup();
+        w.rows['Q'] = .{ .g = w.rows['M'].g };
+        if (case.holds) for ("MKQ") |c| {
+            w.rows[c].tr.flags.coinductive = true;
+        };
+        for (case.rules) |rule| try w.add(rule);
+        var cache: root.Cache = .{};
+        var table = infer.Table.init(a, ts);
+        defer table.deinit();
+        const env = if (case.env.len == 0) T.no_args else try ts.list(&.{.of(.ty, try w.goal(case.env))});
+        for (order) |i| {
+            var s = root.Solver(*World).init(&w, &table, &cache, env);
+            const status = (try s.prove(try w.goal(case.goals[i]))).status;
+            const expected: @TypeOf(status) = if (World.contains(case.no, case.goals[i][0])) .no else .yes;
+            if (status != expected) std.debug.print("{s} under {s}, order {any}\n", .{ case.goals[i], case.env, order });
+            try std.testing.expectEqual(expected, status);
+        }
+    };
+}
+
 // BLAZE_TEST_JOBS=1 zig build test -j2 -Doptimize=ReleaseFast -Dfilter='rust.types adapter'
 test "rust.types adapter chain throughput and recursion limits" {
     const a = std.testing.allocator;
@@ -403,7 +450,15 @@ test "rust.types adapter chain throughput and recursion limits" {
         std.debug.print("adapter bytes={d} cold_ns={d} cached_ns={d} samples={d}\n", .{ text.len, cold, elapsed, n });
     }
     try std.testing.expect((try s.prove(try w.goal("Wi"))).status == .ambiguous);
-    try std.testing.expect((try s.prove(try w.goal("I" ++ adapters ++ adapters ++ adapters ++ adapters ++ adapters ++ "b"))).status == .overflow);
+    // rustc goes 128 goals deep. Of a deeper chain nothing is known, whatever its end is.
+    const hundred = adapters ++ adapters ++ adapters ++ adapters ++ adapters;
+    try std.testing.expect((try s.prove(try w.goal("I" ++ hundred ++ adapters ++ adapters ++ "b"))).status == .overflow);
+    try std.testing.expect((try s.prove(try w.goal("I" ++ hundred ++ "b"))).status == .no);
+    s.limit = 200;
+    try std.testing.expect((try s.prove(try w.goal("I" ++ hundred ++ adapters ++ adapters ++ "b"))).status == .no);
+    s.limit = 20;
+    try std.testing.expect((try s.prove(try w.goal("I" ++ adapters ++ adapters ++ "0"))).status == .overflow);
+    s.limit = 128;
     const actual = try s.selectImpl(id('M'), ts.get(try w.goal("Mi")).is_trait.args);
     try std.testing.expectEqual(id(concrete), actual.?.def);
     var nested = try w.parse("t%m%i");
@@ -426,7 +481,7 @@ test "rust.types adapter chain throughput and recursion limits" {
         defer if (kept.wide) |w2| table.a.destroy(w2);
         s.cache = &kept;
         defer s.cache = &cache;
-        if (open) try table.closures.put(table.a, id('h'), try w.callable(id('h')));
+        if (open) try table.setClosure(id('h'), try w.callable(id('h')));
         defer _ = table.closures.remove(id('h'));
         for (0..2) |_| try std.testing.expectEqual(.yes, (try s.prove(try w.goal("Ch"))).status);
         try std.testing.expectEqual(asked, kept.evaluations.load(.monotonic));

@@ -120,13 +120,13 @@ fn Holds(comptime Q: type, comptime Closures: type) type {
                 .param, .alias => if (!try w.static(t)) {
                     if (w.ts.tag(t) == .param) w.loan = true else return w.children(t);
                 },
-                .closure => |x| {
+                inline .closure, .coroutine_closure => |x| {
                     const known = if (Closures == void) null else w.closures.get(x.def);
                     if (known) |callable| {
-                        _ = try w.visit(callable.captures);
+                        if (callable.known != .all) w.open = true else _ = try w.visit(callable.captures);
                     } else w.loan = true;
                 },
-                .re_erased, .re_param, .re_bound, .re_placeholder, .placeholder, .dynamic, .coroutine, .coroutine_closure => w.loan = true,
+                .re_erased, .re_param, .re_bound, .re_placeholder, .placeholder, .dynamic, .coroutine => w.loan = true,
                 .fn_ptr => {
                     w.loan = mentions(w.ts, t);
                     return if (w.loan) t else w.children(t);

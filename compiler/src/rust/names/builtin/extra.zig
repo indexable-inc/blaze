@@ -24,7 +24,7 @@ fn eq(x: Str, y: Str) bool {
 fn hasName(t: *const tree.Tree, v: tt.View, x: Attr, comptime key: Str) bool {
     const q = t.as(.path, x.path);
     if (q.global == .yes or q.segments.len != 1) return false;
-    return v.tokens.text[@backingInt(t.token(t.list(q.segments)[0]))] == @import("../../symbols.zig").known(key);
+    return v.tokens.text.at(@backingInt(t.token(t.list(q.segments)[0]))) == @import("../../symbols.zig").known(key);
 }
 
 pub fn helper(c: *Crate, scope: Def, p: Place, at: Place) !bool {
@@ -42,7 +42,7 @@ pub fn helper(c: *Crate, scope: Def, p: Place, at: Place) !bool {
         const start = @backingInt(x.args.start);
         const end = @backingInt(x.args.end);
         const tags = v.tokens.tags;
-        if (start >= end or tags[start] != .l_paren or v.mate[start] != end - 1) continue;
+        if (start >= end or tags[start] != .l_paren or v.mate(start) != end - 1) continue;
         var i = start + 1;
         while (i < end - 1) {
             path.clearRetainingCapacity();
@@ -59,7 +59,7 @@ pub fn helper(c: *Crate, scope: Def, p: Place, at: Place) !bool {
             i += 1;
             const collect = @import("../collect.zig");
             const site = collect.definition(c, v.tokens.context(first));
-            const res = collect.markedPath(c, scope, site, path.items, global) orelse continue;
+            const res = collect.markedPath(c, scope, site, .attribute, path.items, if (global) c.absolute(v.tokens.editionAt(first - 1)) else .scope) orelse continue;
             if (res.unresolved != 0 or res.res != .def) continue;
             const d = res.res.def;
             const key = c.home(d).metadata.items[d.index].builtin orelse continue;
@@ -161,7 +161,7 @@ fn shared(c: *Crate, d: Def, p: Place, g: tree.Index) !Input {
     const range = arg orelse return error.MissingSharedTarget;
     const first = @backingInt(range.start);
     const after = @backingInt(range.end);
-    if (after <= first or after - first < 3 or v.tokens.tags[first] != .l_paren or v.mate[first] != after - 1) return error.InvalidSharedTarget;
+    if (after <= first or after - first < 3 or v.tokens.tags[first] != .l_paren or v.mate(first) != after - 1) return error.InvalidSharedTarget;
     var parsed = try parse(c.a, &v.tokens, .ty, first + 1);
     defer parsed.tree.deinit(c.a);
     const tr = &parsed.tree;
@@ -252,11 +252,12 @@ pub fn expand(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Orig
     try out.append(a, '}');
     const result = try tt.lex(a, c.symbols, out.items, origin.edition);
     const starts = result.tokens.starts orelse return error.MissingGeneratedPositions;
-    const origins = try a.alloc(Tokens.Origin, starts.len);
+    const origins = try a.alloc(Tokens.Origin, starts.len());
     var pos: ?u32 = null;
     var part: usize = 0;
     var original = input.start;
-    for (starts, origins, 0..) |start, *o, i| {
+    for (origins, 0..) |*o, i| {
+        const start = starts.at(i);
         if (part < count and start >= copies[part].end) {
             if (original != input.end) return error.DeriveTokenBoundary;
             original = input.start;
@@ -272,7 +273,7 @@ pub fn expand(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Orig
     }
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
     try c.direct.put(a, .{ .buffer = target, .token = pos orelse return error.MissingDeriveBinding }, trait);
-    return .{ .tags = result.tokens.tags, .text = result.tokens.text, .origin = origins, .edition = origin.edition };
+    return .{ .tags = result.tokens.tags, .text = result.tokens.text, .origin = .{ .loose = origins }, .edition = origin.edition };
 }
 
 test "rust.builtin conversion, reborrow and shortened shared targets" {

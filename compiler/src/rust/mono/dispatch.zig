@@ -24,12 +24,13 @@ const has = items_data.hasAttribute;
 
 /// How `#[linkage]` places a definition. A weak one gives way to another definition of its symbol.
 /// The program is one module that exports no names, so nothing outside can replace it.
-pub fn linkage(q: *Worker, d: Def) enum { external, weak, other } {
+pub fn linkage(q: *Worker, d: Def) enum { external, weak, extern_weak, other } {
     if (!has(q, d, "linkage")) return .external;
     var space: [512]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&space);
     const text = (attributeText(fixed.allocator(), q, d, "linkage") catch null) orelse return .other;
     if (std.mem.eql(u8, text, "weak")) return .weak;
+    if (std.mem.eql(u8, text, "extern_weak")) return .extern_weak;
     return if (std.mem.eql(u8, text, "external")) .external else .other;
 }
 
@@ -99,7 +100,11 @@ pub const Dispatch = struct {
     fn index(self: *Dispatch, queue: anytype) !void {
         if (self.indexed) return;
         const q = queue.q;
-        for (q.db.crates) |crate| {
+        // Of several weak definitions the first counts, and a linker meets the program's own code before the library's.
+        var n = q.db.crates.len;
+        while (n != 0) {
+            n -= 1;
+            const crate = q.db.crates[n];
             const runtime = try panicRuntime(q, crate, queue.panic);
             for (crate.langItems()) |item| {
                 const parent = crate.row(item.def).parent;
@@ -353,9 +358,7 @@ pub const Dispatch = struct {
             if (!method.location) try queue.addressed(entry.*, depth + 1);
         }
         const info = try queue.layout.get(source);
-        const module = &queue.out.module;
-        try module.functions.resize(queue.a, queue.jobs.items.len);
-        try self.vtables.bind(queue.a, ts, module, &queue.ids, &queue.records, source, .{ .size = info.size, .alignment = info.alignment }, object, shape, entries);
+        try self.vtables.bind(queue.a, ts, &queue.out.module, queue.jobs.items.len, &queue.ids, &queue.records, source, .{ .size = info.size, .alignment = info.alignment }, object, shape, entries);
     }
 };
 
@@ -431,52 +434,6 @@ pub fn bounds(a: std.mem.Allocator, target: ssa.FnId, location: bool) !ssa.Funct
     _ = try b.call(target, .void, words[0..n]);
     try b.trap();
     return b.finish();
-}
-
-// Flow preserves unreachable continuations for diagnostics. Only a block that `unwinds` can reach
-// may demand another instance or a constant.
-pub fn reachable(a: std.mem.Allocator, b: g.Body, unwinds: bool) ![]bool {
-    const live = try a.alloc(bool, b.blocks.len);
-    @memset(live, false);
-    const todo = try a.alloc(g.Block, b.blocks.len);
-    defer a.free(todo);
-    const Visit = struct {
-        live: []bool,
-        todo: []g.Block,
-        n: usize = 0,
-        fn add(self: *@This(), block: g.Block) !void {
-            const i = @backingInt(block);
-            if (i >= self.live.len) return error.InvalidBlock;
-            if (self.live[i]) return;
-            self.live[i] = true;
-            self.todo[self.n] = block;
-            self.n += 1;
-        }
-    };
-    var v = Visit{ .todo = todo, .live = live };
-    try v.add(.entry);
-    var i: usize = 0;
-    while (i < v.n) : (i += 1) {
-        const terminator = b.blocks[@backingInt(todo[i])].terminator;
-        if (unwinds) switch (code.unwind.edge(terminator)) {
-            .cleanup => |to| try v.add(to),
-            .resume_, .terminate, .unreachable_ => {},
-        };
-        switch (terminator) {
-            .goto => |dest| try v.add(dest),
-            .switch_int => |sw| {
-                for (try code.range(g.Target, b.targets, sw.targets)) |t| try v.add(t.block);
-                if (sw.otherwise) |dest| try v.add(dest);
-            },
-            .call => |c| if (c.target) |dest| try v.add(dest),
-            inline .assert, .drop => |c| try v.add(c.target),
-            .unreachable_, .return_, .tail_call => {},
-            .unwind_terminate => {},
-            .unwind_resume => if (!unwinds) return error.InvalidLoweredTerminator,
-            .yield, .canceled, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
-        }
-    }
-    return live;
 }
 
 // Empty and single-field environments retain closure identity only in function keys.
@@ -596,18 +553,20 @@ pub fn importName(queue: anytype, block: ids.Def, d: ids.Def) ![]const u8 {
         queue.out.step = .items;
         return error.GapUnexpandedMacro;
     };
-    if (std.mem.findScalar(u8, name, '!') != null) return error.GapForeignName;
-    const library = try linked.library(a, q, block, queue.out.target) orelse return name;
+    if (name[name.len - 1] == '?') return error.GapForeignName;
+    const library = try linked.library(a, q, block, queue.out.target) orelse return if (std.mem.findScalar(u8, name, '!') == null) name else std.mem.concat(a, u8, &.{ "!", name });
     return std.fmt.allocPrint(a, "{s}!{s}", .{ library, name });
 }
 
+/// As the source has it.
+pub fn symbolName(q: *Worker, d: ids.Def) []const u8 {
+    return q.text(q.db.crates[d.crate].metadata.items[d.index].link_name orelse q.name(d));
+}
+
 pub fn linkName(q: *Worker, d: ids.Def) ![]const u8 {
-    const name = q.db.crates[d.crate].metadata.items[d.index].link_name orelse {
-        // An attribute without a string has no name to give.
-        if (has(q, d, "link_name")) return error.GapForeignName;
-        return q.text(q.name(d));
-    };
-    const text = q.text(name);
+    // An attribute without a string has no name to give.
+    if (q.db.crates[d.crate].metadata.items[d.index].link_name == null and has(q, d, "link_name")) return error.GapForeignName;
+    const text = symbolName(q, d);
     if (text.len == 0 or text[0] == 1 or std.mem.findScalar(u8, text, 0) != null) return error.GapForeignName;
     return text;
 }

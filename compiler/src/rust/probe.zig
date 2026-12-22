@@ -12,7 +12,7 @@ const data = @import("items/data.zig");
 const tree = @import("syntax/tree.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
-const release = "1.102.0-nightly";
+const release = @import("names/cfg.zig").release ++ "-nightly";
 const commit = "5f4effd579500175af844241eb179e756190f1e7";
 const date = "2026-11-13";
 const version = "rustc " ++ release ++ " (" ++ commit[0..9] ++ " " ++ date ++ ")\n";
@@ -84,11 +84,11 @@ fn place(c: *const names.Crate, start: defs.Place, first: ?u32) struct { file: S
         token = null;
     }
     const src = &c.sources()[@backingInt(p.buffer)];
-    const bytes = c.data.items[@backingInt(p.buffer)].src;
+    const bytes = c.texts.get(p.buffer).?.bytes.?;
     const starts = src.tokens.starts orelse return .{ .file = src.from.file, .line = 0, .text = "" };
     const index = token orelse if (p.node == .none) 0 else @backingInt(src.tree.token(p.node));
-    if (index >= starts.len or starts[index] > bytes.len) return .{ .file = src.from.file, .line = 0, .text = "" };
-    const at = starts[index];
+    if (index >= starts.len() or starts.at(index) > bytes.len) return .{ .file = src.from.file, .line = 0, .text = "" };
+    const at = starts.at(index);
     const begin = if (std.mem.findScalarLast(u8, bytes[0..at], '\n')) |j| j + 1 else 0;
     const end = std.mem.findScalarPos(u8, bytes, at, '\n') orelse bytes.len;
     return .{ .file = src.from.file, .line = 1 + std.mem.countScalar(u8, bytes[0..at], '\n'), .text = std.mem.trim(u8, bytes[begin..@min(end, begin + 180)], " \t\r") };
@@ -216,6 +216,11 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     }
     if (args.len == 4 and eql(args[0], "--print") and eql(args[1], "target-features") and eql(args[2], "--target"))
         return .{ .stdout = try a.dupe(u8, try targetFeatures(args[3])) };
+    // The oldest macOS that rustc makes programs for when nothing asks for another.
+    if (args.len == 3 and eql(args[0], "--print=deployment-target") and eql(args[1], "--target")) {
+        if (!eql(args[2], "aarch64-apple-darwin")) return error.UnsupportedProbeTarget;
+        return .{ .stdout = try a.dupe(u8, "MACOSX_DEPLOYMENT_TARGET=11.0\n") };
+    }
     var show_version = false;
     var verbose = false;
     for (args) |arg| {
@@ -253,7 +258,7 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     });
     var verdict: Verdict = .{ .a = mem, .crates = session.crates.items, .root = root.options.id };
     const top = try ids.Def.init(root.options.id, 0);
-    for (root.faults()) |fault| try verdict.note(fault.code != .gap, try std.fmt.allocPrint(mem, "{t} {s}", .{ fault.code, fault.text }), top, fault.place, @backingInt(fault.token));
+    for (root.faults()) |fault| try verdict.note(fault.code != .gap, if (fault.code == .feature_gate) try std.fmt.allocPrint(mem, "E0658 {s}", .{fault.text}) else try std.fmt.allocPrint(mem, "{t} {s}", .{ fault.code, fault.text }), top, fault.place, @backingInt(fault.token));
     if (root.faults().len != 0) return verdict.result(a);
     var db = try session.queries(1);
     var q = db.worker(mem, 0);
@@ -310,7 +315,7 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
 /// What a program needs besides a library: `fn main()`. A result other than `()` is not judged here.
 fn entry(q: anytype, types: ty.Types, root: *const names.Crate, top: ids.Def, verdict: *Verdict) !void {
     const name = try root.intern("main");
-    const found = root.table.resolve(root.table.root, .values, &.{name}, false) orelse return verdict.note(true, "E0601", top, null, null);
+    const found = root.table.resolve(root.table.root, .values, &.{name}, .scope) orelse return verdict.note(true, "E0601", top, null, null);
     if (found.unresolved != 0 or found.res != .def or q.kind(found.res.def) != .fn_) return verdict.note(false, "InvalidMain", top, null, null);
     const d = found.res.def;
     const sig = types.get((try q.signature(d)).sig).sig;
@@ -490,6 +495,9 @@ test "rust.host compiler probe reports pinned identity and checks stdin through 
     defer a.free(listed);
     try t.expect(std.mem.startsWith(u8, listed, "Features supported by rustc for this target:\n    aes "));
     try t.expectError(error.UnsupportedProbeTarget, run(a, &.{ "--print", "target-features", "--target", "riscv64gc-unknown-linux-gnu" }, ctx));
+    const oldest = (try run(a, &.{ "--print=deployment-target", "--target", "aarch64-apple-darwin" }, ctx)).stdout;
+    defer a.free(oldest);
+    try t.expectEqualStrings("MACOSX_DEPLOYMENT_TARGET=11.0\n", oldest);
     const verbose = (try run(a, &.{"-vV"}, ctx)).stdout;
     defer a.free(verbose);
     try t.expect(std.mem.find(u8, verbose, "host: host\n") != null);

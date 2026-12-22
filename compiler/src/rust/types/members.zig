@@ -235,7 +235,7 @@ fn each(s: anytype, input: T) anyerror!?solver.Result {
     }
     const at = first orelse return null;
     // The answer belongs to this body's loops, not to the parameters.
-    s.closure_reads +%= 1;
+    s.askedAbout(@import("infer.zig").unknown);
     const loop = items[at];
     var domain = try s.table.resolve(loop.domain);
     const normal = try s.normalize(&domain);

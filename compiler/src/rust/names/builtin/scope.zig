@@ -5,12 +5,14 @@ const IdMap = @import("../../map.zig").Map;
 const ids = @import("../../ids.zig");
 const tt = @import("../tt.zig");
 const Crate = @import("../crate.zig").Crate;
+const Start = @import("../imports.zig").Start;
 const Def = ids.Def;
 const Snapshot = Crate.Snapshot;
 const Key = struct { scope: Def, name: ids.Symbol };
 
 pub const Emitted = struct {
     names: IdMap(Key, std.ArrayList(Def)) = .empty,
+    added: u32 = 0,
 
     fn earlier(c: *const Crate, left: Snapshot, right: Snapshot) bool {
         var a = left;
@@ -28,6 +30,7 @@ pub const Emitted = struct {
     }
 
     pub fn add(self: *Emitted, c: *Crate, start: Def, name: ids.Symbol, d: Def) !void {
+        self.added += 1;
         var scope = start;
         while (true) {
             const slot = try self.names.getOrPut(c.a, .{ .scope = scope, .name = name });
@@ -137,29 +140,31 @@ pub fn opaqueMark(c: *Crate, site: ?Def) bool {
     return c.home(d).metadata.items[d.index].local_inner_macros or transparency(c, d) == .@"opaque";
 }
 
-pub fn macroPath(c: *Crate, scope: Def, p: Place, n: tree.Index, seg: []const Symbol, global: bool) ?defs.Partial {
-    return bangPath(c, scope, macroMark(c, p, n), seg, global);
+pub fn macroPath(c: *Crate, scope: Def, p: Place, n: tree.Index, seg: []const Symbol, start: Start) ?defs.Partial {
+    return bangPath(c, scope, macroMark(c, p, n), seg, start);
 }
 
 // local_inner_macros prefixes only template-authored, unqualified bang calls.
-pub fn bangPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, global: bool) ?defs.Partial {
-    if (!global and seg.len == 1) {
+pub fn bangPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, start: Start) ?defs.Partial {
+    if (start == .scope and seg.len == 1) {
         if (site) |d| {
             const h = c.home(d);
             if (h.metadata.items[d.index].local_inner_macros)
                 return c.table.fromRoot(scope, h.table.root, .macros, &.{ c.table.crate_kw, seg[0] });
         }
     }
-    return markedPath(c, scope, site, seg, global);
+    return markedPath(c, scope, site, .call, seg, start);
 }
 
-pub fn markedPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, global: bool) ?defs.Partial {
+pub fn markedPath(c: *Crate, scope: Def, site: ?Def, sort: @import("../imports.zig").Sort, seg: []const Symbol, start: Start) ?defs.Partial {
     if (site) |d| {
         const h = c.home(d);
-        if (seg[0] == c.table.crate_kw) return c.table.fromRoot(scope, h.table.root, .macros, seg);
-        if (transparency(c, d) == .@"opaque") return h.table.resolve(h.scope(d), .macros, seg, global);
+        const own = transparency(c, d) == .@"opaque";
+        // What such a macro names is private or not from where the macro is, also below its crate's root.
+        if (seg[0] == c.table.crate_kw) return if (own) h.table.fromRoot(h.scope(d), h.table.root, .macros, seg) else c.table.fromRoot(scope, h.table.root, .macros, seg);
+        if (own) return h.table.macro(h.scope(d), sort, seg, start);
     }
-    return c.table.resolve(scope, .macros, seg, global);
+    return c.table.macro(scope, sort, seg, start);
 }
 
 pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import("../../syntax/tokens.zig").Tokens {
@@ -200,14 +205,14 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
     const tags = v.tokens.tags;
     const single = node == .item_macro and tags[i] == .l_paren;
     if (node == .item_macro and !single) {
-        end = v.mate[i];
+        end = v.mate(i);
         i += 1;
     }
     while (i < end) {
-        const close = v.mate[i];
+        const close = v.mate(i);
         if (close <= i or close >= end) return error.InvalidMatcher;
         const rhs = close + 1 + @as(u32, if (single) 0 else 1);
-        if (rhs >= end or (!single and tags[close + 1] != .fat_arrow) or v.mate[rhs] <= rhs or v.mate[rhs] >= end) return error.InvalidTemplate;
+        if (rhs >= end or (!single and tags[close + 1] != .fat_arrow) or v.mate(rhs) <= rhs or v.mate(rhs) >= end) return error.InvalidTemplate;
         const key: Crate.Arm = .{ .def = d, .at = i };
         const matcher = c.matchers.get(key) orelse blk: {
             const compiled = try @import("../match.zig").compile(c.a, scratch, v, i + 1, close);
@@ -219,7 +224,7 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
             const context: ids.Context = @fromBackingInt(@as(u32, @intCast(c.contexts.items.len)));
             const mode = transparency(c, d);
             const caller = source.tokens.context(raw_first -| 1);
-            return @import("../transcribe.zig").marked(c.a, scratch, v, rhs + 1, v.mate[rhs], input, caps, .{
+            return @import("../transcribe.zig").marked(c.a, c.work, scratch, v, rhs + 1, v.mate(rhs), input, caps, .{
                 .context = if (mode == .transparent) caller else context,
                 .crate_keyword = if (mode == .@"opaque") context else .root,
                 .dollar_crate = context,
@@ -227,11 +232,12 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
                     .macro = d,
                     .to = &c.contexts,
                     .transparent = mode == .transparent,
+                    .variables = if (c.options.expander != null) &c.macros.variables else null,
                     .foreign = if (h == c) null else h.contexts.items,
                 },
             });
         }
-        i = v.mate[rhs] + 1;
+        i = v.mate(rhs) + 1;
         if (i < end and (tags[i] == .semi or tags[i] == .comma)) i += 1;
     }
     return error.NoRuleMatched;
@@ -288,8 +294,8 @@ test "rust.names block items hoist, preserve generic and module scope and stay p
     const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2021 });
     for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
-    const outer = c.table.resolve(c.table.root, .types, &.{try c.intern("outer")}, false).?.res.def;
-    try std.testing.expect(c.table.resolve(outer, .types, &.{try c.intern("Local")}, false) == null);
+    const outer = c.table.resolve(c.table.root, .types, &.{try c.intern("outer")}, .scope).?.res.def;
+    try std.testing.expect(c.table.resolve(outer, .types, &.{try c.intern("Local")}, .scope) == null);
     try std.testing.expectEqual(10, c.sources().len);
 }
 
@@ -369,6 +375,10 @@ test "rust.builtin delayed macro definitions respect invocation order, module bo
         .{ provider ++ "mod child {crate::factory::provide!();} fn sibling()->u32{fresh!()}", 1 },
         .{ provider ++ "#[macro_use] mod child {crate::factory::provide!();} fn sibling()->u32{fresh!()}", 0 },
         .{ provider ++ "factory::hidden!(); fn read()->u32{fresh!()}", 1 },
+        // An import in front of the call that makes the macro, and in a module before it.
+        .{ provider ++ "mod early {use crate::late::fresh; fn read()->u32{fresh!()}} mod late {crate::factory::provide!(); pub(crate) use fresh;} fn read()->u32{late::fresh!()}", 0 },
+        .{ provider ++ "macro_rules! fresh{(old)=>{6}} mod late {crate::factory::provide!(); pub(crate) use fresh;} fn read()->u32{late::fresh!()}", 0 },
+        .{ provider ++ "mod late {macro_rules! fresh{(old)=>{6}} pub(crate) use fresh; crate::factory::provide!();} fn read()->u32{late::fresh!(old)}", 0 },
         .{ provider ++ "factory::provide!(); macro_rules! fresh{(later)=>{6}} fn read()->u32{fresh!(later)}", 0 },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -381,6 +391,26 @@ test "rust.builtin delayed macro definitions respect invocation order, module bo
         try std.testing.expectEqual(case[1], c.faults().len);
         for (c.faults()) |fault| try std.testing.expectEqualStrings("fresh", fault.text);
     }
+}
+
+test "rust.names a type may be 200 deep" {
+    const front = @import("../crate.zig");
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, source: []const u8) anyerror![]const u8 {
+            return source;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(front.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const open: [200][2]u8 = @splat("W<".*);
+    const close: [200][2]u8 = @splat(" >".*);
+    const file = try std.mem.concat(a, u8, &.{ "struct W<T>(T); type A = ", std.mem.sliceAsBytes(&open), "u8", std.mem.sliceAsBytes(&close), ";" });
+    const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = file, .read = fixture.read, .edition = .rust2021 });
+    try std.testing.expectEqual(0, c.faults().len);
 }
 
 test "rust.builtin a generated macro keeps the crate its author wrote through later crates" {
@@ -426,6 +456,8 @@ test "rust.builtin a macro in a builtin's arguments is the one its call sees" {
         .{ "fn f(){macro_rules! s{()=>{\"a\"}} {macro_rules! op{()=>{say!(join!(s!()))}} op!()} macro_rules! s{()=>{\"b\"}}}", "a" },
         .{ "fn f(){macro_rules! s{()=>{\"a\"}} {macro_rules! op{()=>{say!(join!(s!()))}} op!(); let x=1; let y={op!()};}}", "aa" },
         .{ "macro_rules! s{()=>{\"o\"}} fn f(){macro_rules! s{()=>{\"a\"}} {macro_rules! s{()=>{\"b\"}} say!(join!(s!()));} say!(join!(s!()));}", "ab" },
+        .{ "say!(join!(s!(),x::t!())); mod x{macro_rules! t{()=>{\"t\"}} pub(crate) use t;} macro_rules! s{()=>{\"b\"}}", "say: UnresolvedEagerMacro" },
+        .{ "x::d!{{s}{t}} say!(join!(s!(),x::t!())); mod x{macro_rules! d{({$($n:ident)*}{$m:ident})=>{$crate::x::d!{$($n)*}}; ($($n:ident)*)=>{$(macro_rules! $n{()=>{\"n\"}})*}} pub(crate) use d; macro_rules! t{()=>{\"t\"}} pub(crate) use t;}", "nt" },
         .{ "fn f(){{macro_rules! op{()=>{say!(join!(s!()))}} op!()} macro_rules! s{()=>{\"b\"}}}", "say: UnresolvedEagerMacro" },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

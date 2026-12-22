@@ -162,7 +162,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "assume", .assume },
     .{ "unreachable", .unreachable_ },
     .{ "abort_immediate", .abort },
-    .{ "const_eval_select", .select_eval },
+    .{ @import("../flow/questions.zig").chooser, .select_eval },
     .{ "caller_location", .caller_location },
     .{ "ptr_offset_from", .distance },
     .{ "ptr_offset_from_unsigned", .distance },

@@ -54,10 +54,35 @@ pub fn expectProgramIn(edition: @import("../ids.zig").Edition, prefix: []const u
     try std.testing.expectEqual(expected, run());
 }
 
+/// `src` uses the crate `dep`.
+pub fn expectAcross(dep: []const u8, src: []const u8, editions: [2]@import("../ids.zig").Edition, expected: i32) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try @import("../session.zig").Session.init(a, &.{});
+    var product: mono.Product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
+    errdefer std.debug.print("{t} {t}: {s} fault {?s}\n", .{ editions[0], editions[1], src, product.fault });
+    const macros = try compile.add(&s, dep, &product, editions[0], &.{});
+    try compile.onTop(a, &s, src, null, &product, editions[1], &.{.{ .name = "dep", .crate = macros }});
+    var code = try @import("../code/native_test.zig").publish(a, &product.module);
+    defer code.deinit();
+    try std.testing.expectEqual(expected, (try code.getFn(*const fn () callconv(.c) i32, 0))());
+}
+
 test "rust.code reify a function item from a lowered source program" {
     try expectSource("fn leaf()->i32 {37} fn f()->i32{let p:fn()->i32=leaf; p()}", 37);
     try expectSource("#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} struct Table{call:unsafe fn()->i32,at:*const ()} fn leaf()->i32{37} const T:Table=Table{call:leaf,at:leaf as fn()->i32 as *const ()}; fn f()->i32{let t=&T; let p=leaf as fn()->i32 as *const (); if t.at==p {unsafe{(t.call)()}} else {0}}", 37);
     try expectSource("fn leaf()->i32 {41} fn pass(p:fn()->i32)->fn()->i32{p} fn f()->i32{pass(leaf)()}", 41);
+}
+
+test "rust.body statement macros that end in themselves are flat" {
+    // One statement a round: more rounds than a body may nest, and a `let` that the next round and `n` see.
+    const ones: [600]u8 = @bitCast(@as([300][2]u8, @splat(" 1".*)));
+    try expectProgram("#![recursion_limit=\"400\"]" ++ items, "macro_rules! put { ($v:ident) => {}; ($v:ident $t:tt $($r:tt)*) => { let $v=$t; put!($v $($r)*); } } fn f()->i32{let n=2; put!(n" ++ ones ++ " 37); n}", 37);
+}
+
+test "rust.names a captured path needs no `::` before its arguments, also after another macro handed it on" {
+    try expectSource("struct V<T,U>{t:T,u:U} impl V<u8,u16>{fn new(n:i32)->i32{n}} macro_rules! comma{(,)=>{u16}} macro_rules! call{($p:path)=>{$p(37)}} macro_rules! hand{($($t:tt)*)=>{$($t)*(0)}} macro_rules! on{($p:path)=>{hand!($p)}} fn f()->i32{on!(V<u8,u16>::new); call!(V<u8,comma![,]>::new)}", 37);
 }
 
 test "rust.code a place without a value stands for one of any type" {
@@ -161,6 +186,8 @@ test "rust.code aggregates of every layout" {
         "enum E{A=5,B=-3,C,D=300} fn n(e:E)->i32{match e{E::A=>1,E::B=>6,E::C=>10,E::D=>20}} fn f()->i32{n(E::A)+n(E::B)+n(E::C)+n(E::D)}",
         "#[repr(i8)] enum E{A=-1,B=-128,C=127} fn n(e:&E)->i32{match e{E::A=>30,E::B=>5,E::C=>2}} fn f()->i32{n(&E::A)+n(&E::B)+n(&E::C)}",
         "#[repr(u8)] enum E{A(i32)=200,B{x:i32,y:i32}=7,C} fn n(e:E)->i32{match e{E::A(x)=>x,E::B{x,y}=>x-y,E::C=>4}} fn f()->i32{n(E::A(30))+n(E::B{x:5,y:2})+n(E::C)}",
+        "const K:u8=6; #[repr(u8)] enum E<'a,T>{A(T)=200,B(&'a T)=K+1,C} fn n<T>(e:&E<T>)->i32{match e{E::A(_)=>30,E::B(_)=>5,E::C=>2}} fn f()->i32{n(&E::A(1u8))+n(&E::B(&1u64))+n::<u8>(&E::C)}",
+        "trait H{type O;} enum M{N,S(i32)} impl H for u8{type O=M;} enum E<X:H>{A(X::O),B} struct G<X:H>{o:X::O} fn n(e:&E<u8>)->i32{match e{E::A(M::S(x))=>*x,E::A(M::N)=>5,E::B=>1}} fn g<X:H<O=M>>(g:G<X>)->i32{match g{G{o:M::S(x)}=>x,G{o:M::N}=>2}} fn f()->i32{n(&E::A(M::S(20)))+n(&E::A(M::N))+n(&E::B)+g(G::<u8>{o:M::S(9)})+g(G::<u8>{o:M::N})}",
         "const K:isize=30; enum E{A=K+1,B} enum One{A=9} fn n(e:E)->i32{match e{E::A=>1,E::B=>36}} fn o(e:One)->i32{match e{One::A=>0}} fn f()->i32{n(E::A)+n(E::B)+o(One::A)}",
         "#[repr(i8)] enum E{A=-1,B=127} enum F{A=300,B} fn f()->i32{(E::A as i32)+(E::B as i32)+(F::B as i32)-390}",
         "#[rustc_intrinsic] const fn discriminant_value<T>(x:&T)->isize; enum E{A=-5,B=42} fn v(e:&E)->isize{discriminant_value(e)} fn f()->i32{(v(&E::A)+v(&E::B)) as i32}",
@@ -234,11 +261,14 @@ test "rust.code a framework import reaches the library its block names" {
     inline for (.{
         .{ "#[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
         .{ "#[link(kind=\"framework\", name=\"CoreFoundation\",)]", null },
-        .{ "#[link(name=\"z\", modifiers=\"+verbatim\")]", error.GapLinkedLibrary },
+        .{ "#[link(name=\"z\", modifiers=\"+verbatim\")]", "z" },
         .{ "#[link(name=\"c\")] #[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
-        .{ "#[link(name=\"nowhere\")]", error.GapLinkedLibrary },
-        .{ "#[link(name=\"z\")] #[link(name=\"objc\", kind=\"dylib\")]", error.GapLinkedLibrary },
-        .{ "#[link(name=\"CoreFoundation\", kind=\"static\")]", error.GapLinkedLibrary },
+        .{ "#[link(name=\"nowhere\")]", "nowhere" },
+        .{ "#[link(name=\"nowhere\", kind=\"static\")]", "nowhere" },
+        .{ "#[link(wasm_import_module=\"env\")] #[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
+        .{ "#[link(name=\"z\")] #[link(name=\"objc\", kind=\"dylib\")]", "libz.1.dylib or libobjc.A.dylib" },
+        .{ "#[link(name=\"CoreFoundation\", kind=\"static\")]", "CoreFoundation" },
+        .{ "#[link(name=\"z\", kind=\"own\")]", error.GapLinkedLibrary },
         .{ "#[link(kind=\"framework\")]", error.GapLinkedLibrary },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -247,11 +277,21 @@ test "rust.code a framework import reaches the library its block names" {
         var out: mono.Product = .{};
         errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
         const answer = compile.single(a, head ++ case[0] ++ tail, null, &out);
-        if (@as(?anyerror, case[1])) |fault| {
-            try t.expectError(fault, answer);
+        if (@TypeOf(case[1]) == @TypeOf(error.GapLinkedLibrary)) {
+            try t.expectError(case[1], answer);
             continue;
         }
         try answer;
+        const missing = try @import("../mono/linked.zig").unlinked(out.module.extern_syms.items);
+        if (@as(?[]const u8, case[1])) |library| {
+            // It has code, and no image.
+            try t.expectEqualStrings(library, missing.?.library.?);
+            try t.expectEqualStrings("CFStringConvertEncodingToWindowsCodepage", missing.?.name);
+            var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
+            try t.expectError(error.UnresolvedExternSymbol, @import("../../codegen/jit.zig").JitArena.load(a, &code));
+            continue;
+        }
+        try t.expectEqual(null, missing);
         try t.expectEqualStrings("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation!CFStringConvertEncodingToWindowsCodepage", out.module.extern_syms.items[0]);
         var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
         var image = try @import("../../codegen/jit.zig").JitArena.load(a, &code);
@@ -284,5 +324,50 @@ test "rust.code a library that a block names is loaded by its own path" {
         defer image.deinit();
         const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
         try t.expectEqual(37, run());
+    }
+}
+
+test "rust.code statics lie in the sections they name, and start functions run before main" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const t = std.testing;
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    const main = " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { unsafe { run() } }";
+    const list = "#[used] #[unsafe(link_section=\"__DATA,__list\")] static ";
+    const asm_ = "#[rustc_builtin_macro] macro_rules! global_asm{()=>{}} ";
+    const bounds = " unsafe extern \"C\" { #[link_name=\"\\x01section$start$__DATA$__list\"] static FIRST: i32; #[link_name=\"\\x01section$end$__DATA$__list\"] static LAST: i32; } ";
+    inline for (.{
+        // Nothing names either static or the functions.
+        .{ "static mut N: i32 = 1; const _: () = { #[used] #[unsafe(link_section=\"__DATA,__mod_init_func,mod_init_funcs\")] static A: extern \"C\" fn() = { extern \"C\" fn a() { unsafe { N = N * 10; } } a }; }; #[used] #[link_section=\"__DATA,__mod_init_func\"] static B: fn() = b; fn b() { unsafe { N = N + 5; } } unsafe fn run()->i32{N}", 15, null },
+        .{ list ++ "A: i32 = 5; static OTHER: i32 = 100; const _: () = { " ++ list ++ "B: i32 = 32; };" ++ bounds ++ "unsafe fn run()->i32{ let p = &raw const FIRST; let q = &raw const LAST; if q as usize - p as usize == 8 { *p + *((p as usize + 4) as *const i32) } else { OTHER } }", 37, null },
+        .{ bounds ++ "unsafe fn run()->i32{ (&raw const LAST as usize - &raw const FIRST as usize) as i32 }", 0, null },
+        // Text puts words beside the static, in front of it.
+        .{ asm_ ++ "static X: i32 = 30; fn two()->i32{2} global_asm!(\".pushsection __DATA,__list,regular,no_dead_strip\\n.p2align 3\\n.quad {0}\\n.quad {1}\\n.long 5\\n.popsection\", sym X, sym two); " ++ list ++ "B: i32 = 0;" ++ bounds ++ "unsafe fn run()->i32{ let p = &raw const FIRST as usize; let q = &raw const LAST as usize; if q - p != 24 { return 1 } **(p as *const &i32) + (*((p + 8) as *const fn()->i32))() + *((p + 16) as *const i32) }", 37, null },
+        .{ asm_ ++ "global_asm!(\".pushsection __DATA,__mod_init_func\\n.quad 0\\n.popsection\"); unsafe fn run()->i32{ 0 }", 0, error.GapLinkSection },
+        .{ asm_ ++ "global_asm!(\".pushsection __DATA,__list\\na: .quad 0\\n.popsection\"); unsafe fn run()->i32{ 0 }", 0, error.GapAssembly },
+        .{ asm_ ++ "global_asm!(\".pushsection __DATA,__list\\n.quad 0\"); unsafe fn run()->i32{ 0 }", 0, error.GapAssembly },
+        .{ asm_ ++ "global_asm!(\".weak _other\"); unsafe fn run()->i32{ 0 }", 0, error.GapAssembly },
+        .{ "#[used] #[unsafe(link_section=\"__TEXT,__words\")] static A: (i32, i32) = (30, 7); unsafe fn run()->i32{ A.0 + A.1 }", 37, null },
+        .{ "#[used] #[unsafe(link_section=\"__TEXT,__words\")] static A: &i32 = &7; unsafe fn run()->i32{ 0 }", 0, error.GapLinkSection },
+        // rustc's program does not call it either.
+        .{ "static mut N: i32 = 37; #[used] #[unsafe(link_section=\"__DATA,__mod_term_func\")] static A: fn() = a; fn a() { unsafe { N = 0; } } unsafe fn run()->i32{ N }", 37, null },
+        .{ "#[unsafe(link_section=\".own,end.X\")] static mut A: i32 = 30; #[unsafe(link_section=\".own,end.X\")] static B: i32 = 7; unsafe extern \"C\" { #[link_name=\"\\x01section$start$.own$end.X\"] static FIRST: i32; } unsafe fn run()->i32{ A = A + 0; if &raw const FIRST as usize == &raw const A as usize { A + B } else { 0 } }", 37, null },
+        .{ "#[unsafe(link_section=\"__DATA,__code\")] fn a() {} unsafe fn run()->i32{ a(); 0 }", 0, error.GapLinkSection },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
+        const answer = compile.single(a, start ++ case[0] ++ main, null, &out);
+        if (@as(?anyerror, case[2])) |fault| {
+            try t.expectError(fault, answer);
+            continue;
+        }
+        try answer;
+        var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
+        var image = try @import("../../codegen/jit.zig").JitArena.load(a, &code);
+        defer image.deinit();
+        const run = try image.getFn(*const fn (i32, [*]const ?[*:0]const u8) callconv(.c) i32, out.entry);
+        try t.expectEqual(case[1], run(1, &.{ "x", null }));
     }
 }
