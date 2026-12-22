@@ -451,6 +451,14 @@ pub fn Solver(comptime Q: type) type {
                 // A bound such as `T: Sized` must not choose T for the variable.
                 if (ts.get(t).infer.kind == .general) return ambiguous;
             }
+            // `<?S as Tr>::X: Sn` waits for S, which a bound on `<T as Tr>::X` must not choose either.
+            var of = t;
+            while (ts.tag(of) == .alias) {
+                const alias = ts.get(of).alias;
+                if (alias.kind != .projection) break;
+                of = s.table.shallow(ts.items(alias.args)[0].term());
+                if (ts.tag(of) == .infer and ts.get(of).infer.kind == .general) return ambiguous;
+            }
             if (comptime witness.known(Q)) if (s.trace) |trace| if (kind == .is_projection or kind.is_trait.polarity == .positive) {
                 const tr = if (kind == .is_trait) kind.is_trait.trait else s.q.parent(kind.is_projection.def) orelse return error.MissingProjectionParent;
                 const mark = trace.found.items.len;
