@@ -16,9 +16,11 @@ fn pointer(ts: ty.Types, v: T, m: ty.Mutability) !T {
     return ts.make(.{ .ptr = .{ .ty = v, .mutability = m } });
 }
 
-fn unsizes(c: anytype, e: E, a: T, b: T) !bool {
-    const x = c.ts.get(c.table.shallow(a));
-    const y = c.ts.get(c.table.shallow(b));
+fn unsizes(c: anytype, e: E, from: T, to: T) !bool {
+    const a = c.table.shallow(from);
+    const b = c.table.shallow(to);
+    const x = c.ts.get(a);
+    const y = c.ts.get(b);
     const structural = x == .adt and y == .adt and x.adt.def == y.adt.def;
     if (structural and try eq(&c.table, a, b)) return false;
     if ((y == .dynamic or structural or x == .param) and x != .infer and y != .infer and a != b) {
