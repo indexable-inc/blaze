@@ -1,0 +1,95 @@
+//! Items whose types have no size, or do not meet the bounds that they name.
+const std = @import("std");
+const items = @import("../tests/solve.zig").items;
+
+const lang =
+    \\#![feature(no_core)] #![no_core]
+    \\#[lang="pointee_sized"] trait PointeeSized{} #[lang="meta_sized"] trait MetaSized:PointeeSized{}
+    \\#[lang="sized"] trait Sized:MetaSized{} #[lang="sync"] auto trait Sync{} impl<T:?Sized> !Sync for *const T{}
+    \\trait A{} impl A for u8{} trait B{type X;} impl B for u8{type X=u16;}
+;
+
+fn table(cases: []const struct { []const u8, ?[]const u8 }) !void {
+    for (cases) |case| {
+        const got = items(try std.mem.concat(std.heap.page_allocator, u8, &.{ lang, case[0] })) catch |err| {
+            std.debug.print("{s}\n", .{case[0]});
+            return err;
+        };
+        errdefer std.debug.print("{s}: {s}\n", .{ case[0], got orelse "accepted" });
+        try std.testing.expectEqual(case[1] == null, got == null);
+        if (case[1]) |code| try std.testing.expectEqualStrings(code, got.?);
+    }
+}
+
+test "rust.items a type that holds itself by value has no size" {
+    try table(&.{
+        .{ "struct S{x:S}", "E0072" },
+        .{ "struct S(*const S,&'static S,[&'static S;2]);", null },
+        .{ "struct P{q:Q} struct Q{p:P}", "E0072" },
+        .{ "enum E{N,C(u8,(u8,E))}", "E0072" },
+        .{ "struct S([S;2]);", "E0072" },
+        .{ "enum O<T>{N,S(T)} struct S{x:O<S>}", "E0072" },
+        .{ "struct R<T>(*const T); struct S{x:R<S>}", null },
+        .{ "struct I<T>(u8,T); struct O<T>(I<T>); union U{x:u8} struct S{x:O<S>}", "E0072" },
+        .{ "struct W<T>(T); struct S<T>(W<T>); struct Z(S<u8>);", null },
+    });
+}
+
+test "rust.items a named type meets the bounds of what it names" {
+    try table(&.{
+        // Fields, signatures, constants and headers.
+        .{ "struct S<T:A>(T); struct Z(S<u8>);", null },
+        .{ "struct S<T:A>(T); struct Z(S<u16>);", "E0277" },
+        .{ "struct S<T:A>(T); struct Z<T>(S<T>);", "E0277" },
+        .{ "struct S<T:A>(T); struct Z<T:A>(S<T>);", null },
+        .{ "struct S<T:A>(T); fn f(x:&S<u16>){}", "E0277" },
+        .{ "struct S<T:A>(T); fn f()->*const S<u16>{loop{}}", "E0277" },
+        .{ "struct S<T:A>(T); trait Q{} impl Q for S<u16>{}", "E0277" },
+        .{ "struct S<T:A>(T); trait Q<T>{} impl Q<S<u16>> for u8{}", "E0277" },
+        .{ "struct S<T:A>(T); fn f<T>() where S<T>:B{}", "E0277" },
+        .{ "struct S(<u8 as B>::X);", null },
+        .{ "struct S(<u16 as B>::X);", "E0277" },
+        .{ "struct S<T>(T) where T:B<X=u8>; struct Z(S<u8>);", "E0271" },
+        .{ "struct S<T>(T) where T:B<X=u16>; struct Z(S<u8>);", null },
+        .{ "trait Q<T:A>{} fn f<T>()->impl Q<T>{loop{}}", "E0277" },
+        .{ "trait Q<T:A>{} fn f<T:A>()->impl Q<T>{loop{}}", null },
+        .{ "struct C(u8); trait D:Sync{} struct H{f:&'static dyn D} static X:H=0;", null },
+        .{ "trait D<'a>:Sync{} struct H{f:&'static dyn for<'a> D<'a>} static X:H=0;", null },
+        .{ "trait D<'a>{} struct H{f:&'static dyn for<'a> D<'a>} static X:H=0;", "E0277" },
+        .{ "trait I{type T;} trait P{type T;type J:I<T=Self::T>;} struct W<X,Y>(X,Y); impl<X:I,Y:I<T=X::T>> I for W<X,Y>{type T=X::T;} struct V<X,Y>(X,Y); impl<X:P,Y:P<T=X::T>> P for V<X,Y>{type T=X::T;type J=W<X::J,Y::J>;}", null },
+        .{ "trait I{type T;} fn f<L,R>() where for<'a> &'a L:I, for<'a> &'a R:I<T=<&'a L as I>::T>{}", null },
+        // Sizes.
+        .{ "struct S{x:[u8],y:u8}", "E0277" },
+        .{ "struct S{y:u8,x:[u8]}", null },
+        .{ "#[repr(packed)] struct S<T:?Sized>{x:T}", "E0277" },
+        .{ "#[repr(packed)] struct S{x:[u8]}", null },
+        .{ "enum E{C([u8])}", "E0277" },
+        .{ "struct S<T:?Sized>{x:T,y:u8}", "E0277" },
+        .{ "struct S(&'static [[u8]]);", "E0277" },
+        .{ "fn f(x:[u8]){}", "E0277" },
+        .{ "trait Q{fn f(x:[u8]);}", null },
+        .{ "fn f<T:?Sized>()->T{loop{}}", "E0277" },
+        .{ "static X:*const u8=0 as *const u8;", "E0277" },
+        .{ "static mut X:*const u8=0 as *const u8;", null },
+        .{ "trait P{type X;} impl<T> P for *mut T{type X=u8;} struct C<T:?Sized>(T); struct S(C<<*mut S as P>::X>); static X:S=0;", null },
+        // What a trait asks of its impls.
+        .{ "trait Q:A{} impl Q for u8{}", null },
+        .{ "trait Q:A{} impl Q for u16{}", "E0277" },
+        .{ "trait Q:A{} impl<T> Q for T{}", "E0277" },
+        .{ "trait Q:A{} impl<T:A> Q for T{}", null },
+        .{ "trait Q{type Y:A;} impl Q for u8{type Y=u8;}", null },
+        .{ "trait Q{type Y:A;} impl Q for u8{type Y=u16;}", "E0277" },
+        .{ "trait Q{type Y;} impl Q for u8{type Y=[u8];}", "E0277" },
+        .{ "trait Q{type Y:B<X=u8>;} impl Q for u8{type Y=u8;}", "E0271" },
+        .{ "trait Q{fn f(self);} impl<T> Q for T{fn f(self){}}", null },
+        .{ "trait Q{fn f(self){}}", "E0277" },
+        .{ "trait Q{fn f(self) where Self:Sized{}}", null },
+    });
+}
+
+test "rust.items an impl's trait argument may be computed from its own self type" {
+    try table(&.{
+        .{ "trait F<R=<Self as T>::R>{} trait T:F{type R;} struct N<T>(T); impl<U> T for N<U>{type R=u8;} impl<U> F for N<U>{}", null },
+        .{ "trait F<R=<Self as T>::R>{} trait T:F{type R;} struct N<T>(T); impl<U> T for N<U>{type R=u8;} impl<U> F<u16> for N<U>{}", "E0277" },
+    });
+}
