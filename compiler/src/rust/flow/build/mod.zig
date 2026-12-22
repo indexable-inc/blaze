@@ -474,16 +474,18 @@ const Builder = struct {
                 };
                 const tail = s.active.items.len;
                 try s.optional(v.tail, d, o);
-                if (s.edition == .rust2024 or s.edition == .blaze) {
+                const legacy = s.edition != .rust2024 and s.edition != .blaze;
+                if (!legacy or s.active.items.len == tail) {
                     try s.end(mark, o);
-                } else {
-                    // Earlier editions keep tail temporaries in the enclosing statement.
-                    if (s.resume_block != null and s.active.items.len != tail) return error.GapLegacyTailDrop;
-                    const stack = s.active.items;
-                    s.active.items.len = tail;
-                    try s.deaths(mark, o);
-                    std.mem.copyForwards(g.Local, stack[mark..], stack[tail..]);
-                    s.active.items.len = mark + (stack.len - tail);
+                } else if (tail != mark) {
+                    // Earlier editions keep tail temporaries in the enclosing statement: they
+                    // move below the block's locals, whose drops then unwind through them.
+                    const stack = try s.a.dupe(g.Local, s.active.items[mark..]);
+                    s.active.items.len = mark;
+                    for (stack[tail - mark ..]) |l| try s.activate(l, o);
+                    const kept = s.active.items.len;
+                    for (stack[0 .. tail - mark]) |l| try s.activate(l, o);
+                    try s.end(kept, o);
                 }
                 if (exit) |x| {
                     s.finish(.{ .goto = x }, o);
