@@ -140,7 +140,7 @@ pub const EscapeScan = struct {
     pub fn scan(self: @This(), comptime final: bool) void {
         for (self.f.insts.items(.op), self.base, self.f.insts.items(.rhs), self.f.insts.items(.aux), 0..) |op, a, b, c, id| {
             switch (op) {
-                .param, .argument_area, .stack_alloc, .block, .atomic_fence, .nop, .jump, .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr => {},
+                .param, .argument_area, .stack_alloc, .block, .atomic_fence, .nop, .trap, .jump, .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr => {},
 
                 .load8, .load16, .load32, .load64 => if (final) self.use(a),
                 .store8, .store16, .store32, .store64 => {

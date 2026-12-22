@@ -69,26 +69,35 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     const sig = plan.signature();
     var b = try Builder.init(a, "", sig.params, sig.result);
     defer b.deinit();
+    // A branch to the first graph block must not reload the arguments.
+    const prologue = needsPrologue(body);
+    if (prologue) _ = try b.createBlock();
     for (body.blocks) |_| _ = try b.createBlock();
     b.switchToBlock(0);
 
     // Single blocks need neither a reaching definition map nor phis.
-    const direct = if (body.blocks.len == 1) try a.alloc(V, body.locals.len * stride) else null;
+    const direct = if (!prologue and body.blocks.len == 1) try a.alloc(V, body.locals.len * stride) else null;
     defer if (direct) |d| a.free(d);
     if (direct) |d| @memset(d, ssa.NONE);
-    var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .pool = opts.pool, .vtables = opts.vtables, .records = opts.records, .instances = opts.instances };
+    var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .checks = opts.checks, .block_base = @intFromBool(prologue), .pool = opts.pool, .vtables = opts.vtables, .records = opts.records, .instances = opts.instances };
     defer c.scratch.deinit(a);
     defer if (c.homes) |homes| a.free(homes);
     try places.reserve(&c, a, opts.drops);
     const entry = try calls.parameters(&c, &plan);
+    if (prologue) try b.jump(1);
     for (body.blocks, 0..) |block, i| {
         if (block.cleanup) return error.GapCleanup;
-        if (i != 0) b.switchToBlock(@intCast(i));
+        if (i != 0 or prologue) b.switchToBlock(@intCast(i + c.block_base));
         for (try range(graph.Statement, body.statements, block.statements)) |s| switch (s) {
             .assign => |x| try c.assign(x.place, x.value),
             // Stack slots live for the entire frame.
             .storage_dead, .storage_live => {},
-            .assume => return error.GapAssume,
+            .assume => |op| {
+                if (try c.operandType(op) != ty.Ty.bool) return error.InvalidAssumption;
+                const next = try b.createBlock();
+                try b.branch(try c.operand(op), next, try c.failure());
+                b.switchToBlock(next);
+            },
             .set_discriminant => |d| try enums.set(&c, try c.slot(d.place), d.variant),
             .copy_nonoverlapping => |op| try arrays.copyNonoverlapping(&c, op),
             .fake_read, .ascribe, .mention => return error.BorrowStatementAfterLowering,
@@ -100,7 +109,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
                 const n = if (wide(sw.ty)) try c.pair(sw.value) else Pair{ .lo = try c.operand(sw.value), .hi = ssa.NONE };
                 const mask = if (n.hi == ssa.NONE) (try Integer.of(ts, sw.ty)).mask() else std.math.maxInt(u64);
                 const targets = try range(graph.Target, body.targets, sw.targets);
-                const fallback = try c.blockId(sw.otherwise orelse return error.GapExhaustiveSwitch);
+                const fallback = if (sw.otherwise) |other| try c.blockId(other) else try c.failure();
                 for (targets, 0..) |target, j| {
                     const next = if (j + 1 == targets.len) fallback else try b.createBlock();
                     const hit = try c.blockId(target.block);
@@ -112,16 +121,35 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
                 if (targets.len == 0) try b.jump(fallback);
             },
             .unwind_resume, .unwind_terminate => return error.GapUnwind,
-            .unreachable_ => return error.GapTrap,
+            .unreachable_ => try b.trap(),
             .drop => |d| try @import("dispatch.zig").emit(&c, d, opts),
             .call => |call| try calls.emit(&c, call, opts),
             .tail_call => return error.GapTailCall,
-            .assert => return error.GapAssert,
+            .assert => |check| try @import("dispatch.zig").assertion(&c, @fromBackingInt(@as(u32, @intCast(i))), check, opts),
             .yield, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
             .asm_ => return error.GapAssembly,
         }
     }
+    if (c.trap_block) |id| {
+        b.switchToBlock(id);
+        try b.trap();
+    }
     return b.finish();
+}
+
+fn needsPrologue(body: *const graph.Body) bool {
+    for (body.blocks) |block| {
+        if (switch (block.terminator) {
+            .goto => |t| t == .entry,
+            .switch_int => |s| s.otherwise == .entry,
+            .call => |s| s.target == .entry,
+            .drop => |s| s.target == .entry,
+            .assert => |s| s.target == .entry,
+            else => false,
+        }) return true;
+    }
+    for (body.targets) |t| if (t.block == .entry) return true;
+    return false;
 }
 
 pub fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
@@ -139,6 +167,9 @@ pub const Context = struct {
     body: *const graph.Body,
     b: *Builder,
     direct: ?[]V,
+    block_base: u32 = 0,
+    checks: ?calls.Checks = null,
+    trap_block: ?ssa.BlockId = null,
     vtables: ?*const virtual.Registry = null,
     pool: ?*const constants.Pool = null,
     records: ?*const records_api.Table = null,
@@ -146,9 +177,13 @@ pub const Context = struct {
     homes: ?[]places.Home = null,
     instances: ?*const calls.Instances = null,
 
+    fn failure(c: *Context) !ssa.BlockId {
+        if (c.trap_block == null) c.trap_block = try c.b.createBlock();
+        return c.trap_block.?;
+    }
     pub fn blockId(c: *Context, id: graph.Block) !ssa.BlockId {
-        if (id == .entry or @backingInt(id) >= c.body.blocks.len) return error.InvalidTarget;
-        return @backingInt(id);
+        if (@backingInt(id) >= c.body.blocks.len) return error.InvalidTarget;
+        return @backingInt(id) + c.block_base;
     }
 
     pub fn write(c: *Context, id: u32, value: V) !void {
@@ -289,7 +324,10 @@ pub const Context = struct {
                 if (l.metadata != .none) return error.UnsizedLayoutQuery;
                 break :blk try b.constU64(if (kind == .size_of) l.size else l.alignment);
             },
-            .runtime_check => return error.GapRuntimeCheck,
+            .runtime_check => |kind| blk: {
+                if (dest.t != ty.Ty.bool) return error.InvalidCheckType;
+                break :blk try b.constU64(@intFromBool((c.checks orelse return error.GapRuntimeCheck).enabled(kind)));
+            },
         };
         try dest.put(c, value);
     }
@@ -350,5 +388,42 @@ fn checkedOverflow(b: *Builder, t: Integer, op: graph.BinaryOp, x: V, y: V, v: V
             return b.cmp(.cmp_ule, sign, try b.bitAnd(a, d));
         },
         .div, .rem, .bit_xor, .bit_and, .bit_or, .eq, .lt, .le, .ne, .ge, .gt, .cmp, .offset => return error.InvalidCheckedOperation,
+    }
+}
+
+test "rust.code backedge argument phis and shared unreachable paths" {
+    const native = @import("native_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    var body = try native.parse(a, "2 u64 u64 u64 bool bool; 3 eq 1 2; 0 add 1 2; 1 copy 2; switch 3 2 0 0 1 1; 4 copy 3; ret; ret");
+    const blocks = try a.dupe(graph.BlockInfo, body.blocks);
+    body.blocks = blocks;
+    blocks[2].terminator = .unreachable_;
+    const st = try a.dupe(graph.Statement, body.statements);
+    body.statements = st;
+    st[3] = .{ .assume = .{ .copy = .of(@fromBackingInt(3)) } };
+    try native.runCases(ts, &body, false);
+    blocks[0].terminator.switch_int.otherwise = null;
+    try native.runCases(ts, &body, false);
+    var check = try native.parse(a, "0 bool; 0 copy 0; ret");
+    const statement = try a.dupe(graph.Statement, check.statements);
+    check.statements = statement;
+    const opts: calls.Checks = .{ .contracts = false, .ub = true, .overflow = true };
+    var module: ssa.Module = .{};
+    inline for (.{ .ub, .contracts, .overflow }) |kind| {
+        statement[0].assign.value = .{ .runtime_check = kind };
+        try std.testing.expectError(error.GapRuntimeCheck, lower(a, ts, &check));
+        const id = try module.addFunction(a, try lowerWith(a, ts, &check, .{ .checks = opts }));
+        var code = try native.publish(a, &module);
+        defer code.deinit();
+        const run = try code.getFn(*const fn () callconv(.c) u64, id);
+        const expected = try evaluator.program(a, ts, &check, &.{}, &.{}, 10, .{ .checks = opts });
+        try std.testing.expectEqual(@as(u128, @intFromBool(kind != .contracts)), expected);
+        try std.testing.expectEqual(expected, @as(u128, run()));
     }
 }

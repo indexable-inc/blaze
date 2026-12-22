@@ -467,6 +467,7 @@ pub fn compileFunction(
                         try branch_patches.append(scratch, .{ .word_idx = pf, .target_block = f_blk, .kind = .b });
                     }
                 },
+                .trap => try code.append(allocator, enc.brk(3)),
                 .ret => {
                     if (func.ret_type.isPair()) {
                         if (mode.isSfi() or !func.pairSlot(lhss[i])) return error.UnsupportedOp;

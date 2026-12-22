@@ -475,6 +475,7 @@ const Lower = struct {
                         if (unordered_false) |site| try patch(b, site, b.items.len);
                         try c.edge(id, x.aux);
                     },
+                    .trap => try b.appendSlice(a, "\x0f\x0b"),
                     .ret => {
                         if (c.f.ret_type.isPair()) {
                             if (c.strict or !c.f.pairSlot(x.lhs)) return error.UnsupportedOp;
