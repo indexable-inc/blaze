@@ -15,9 +15,16 @@ fn pointer(ts: ty.Types, v: T, m: ty.Mutability) !T {
     return ts.make(.{ .ptr = .{ .ty = v, .mutability = m } });
 }
 
-fn unsizes(c: anytype, a: T, b: T) !bool {
+fn unsizes(c: anytype, e: E, a: T, b: T) !bool {
     const x = c.ts.get(c.table.shallow(a));
     const y = c.ts.get(c.table.shallow(b));
+    if (y == .dynamic and x != .dynamic and x != .infer) {
+        const tr = c.q.lang(.unsize) orelse return error.MissingUnsize;
+        const args = try c.ts.list(&.{ .of(.ty, a), .of(.ty, b) });
+        const pred = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
+        try c.pending.append(c.a, .{ .at = e, .pred = pred });
+        return true;
+    }
     return x == .array and y == .slice and try eq(&c.table, x.array.elem, y.slice.elem);
 }
 
@@ -43,7 +50,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             if (!mutable and m == .mut) break;
             v = c.table.shallow(r.ty);
             count += 1;
-            const unsize = try unsizes(c, v, target);
+            const unsize = try unsizes(c, e, v, target);
             if (!unsize and !try eq(&c.table, v, target)) continue;
             if (count == 1 and !unsize and y == .ref and m == .not and x.ref.mutability == .not) return b;
             var current = a;
@@ -57,7 +64,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         }
     }
     if (x == .ptr and y == .ptr and (x.ptr.mutability == .mut or y.ptr.mutability == .not)) {
-        const unsize = try unsizes(c, x.ptr.ty, y.ptr.ty);
+        const unsize = try unsizes(c, e, x.ptr.ty, y.ptr.ty);
         if (unsize or try eq(&c.table, x.ptr.ty, y.ptr.ty)) {
             if (x.ptr.mutability != y.ptr.mutability) try c.adjust(e, .mut_to_const_ptr, try pointer(c.ts, x.ptr.ty, .not));
             if (unsize) try c.adjust(e, .unsize, b);
@@ -311,5 +318,35 @@ pub fn validate(c: anytype) !void {
             },
             else => {},
         }
+    }
+}
+
+test "rust.body object unsizing requires both size and trait evidence" {
+    const world = @import("../../types/solve/world.zig");
+    const solve = @import("../../types/solve/root.zig");
+    const infer_types = @import("../../types/infer.zig");
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+    try ts.global.init(a);
+    try ts.local.?.init(a);
+    var q = world.World.init(a, ts);
+    try q.setup();
+    var ctx = struct {
+        a: std.mem.Allocator,
+        ts: ty.Types,
+        q: *world.World,
+        table: infer_types.Table,
+        pending: std.ArrayList(@import("calls.zig").Goal) = .empty,
+    }{ .a = a, .ts = ts, .q = &q, .table = .init(a, ts) };
+    var cache: solve.Cache = .{};
+    var solver = solve.Solver(*world.World).init(&q, &ctx.table, &cache, .no_args);
+    const target = try q.parse("dI");
+    for ([_][]const u8{ "i", "b" }, 0..) |src, i| {
+        try t.expect(try unsizes(&ctx, @fromBackingInt(0), try q.parse(src), target));
+        const result = try solver.prove(ctx.pending.items[i].pred);
+        if (i == 0) try t.expect(result.status == .yes) else try t.expect(result.status == .no);
     }
 }
