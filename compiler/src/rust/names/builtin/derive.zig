@@ -29,6 +29,8 @@ pub fn attributes(c: *Crate, walk: anytype) !void {
         const row = c.row(d);
         if (row.kind == .constructor) continue;
         const state = &c.builtins.attributes;
+        if (state.allocator) |p| if (std.meta.eql(p, row.place))
+            try @import("attributes.zig").allocatorShim(c, walk, d);
         if (state.alloc_error) |p| if (std.meta.eql(p, row.place))
             try @import("attributes.zig").failureShim(c, walk, d);
         for (c.attrs(d)) |at| {
