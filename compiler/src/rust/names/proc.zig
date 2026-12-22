@@ -120,6 +120,56 @@ pub fn function(c: *Crate, macro: Def, at: Place, args: tree.Range) !Call {
     };
 }
 
+/// The call of the attribute `at` on an item. Its `cfg`s hold, and `places` are its attributes
+/// with every `cfg_attr` replaced by what it gave.
+pub fn attribute(c: *Crate, macro: Def, item: Place, at: Place, places: []const Place) !Call {
+    const t = c.ast(item.buffer);
+    const list: tree.List = switch (t.get(item.node)) {
+        inline else => |x| if (@hasField(@TypeOf(x), "attrs")) x.attrs else return error.MacroInputItem,
+    };
+    var w: Writer = .{ .c = c, .t = t, .v = c.view(item.buffer), .buffer = item.buffer };
+    var outer = list;
+    while (outer.len != 0 and inside(t, t.list(outer)[outer.len - 1])) outer.len -= 1;
+    const head = try w.region(outer) orelse return error.MacroInputItem;
+    const end = try extent(c, w.v, head.first);
+    for (places) |own| {
+        if (std.meta.eql(own, at) or inside(t, own.node)) continue;
+        if (t.tag(own.node) == .attr) {
+            const path = t.as(.path, t.as(.attr, own.node).path);
+            if (path.global == .no and path.segments.len == 1 and c.symbol(own, t.token(t.list(path.segments)[0])) == known("cfg")) continue;
+        }
+        try w.attribute(own.node);
+    }
+    w.at = head.last;
+    try w.upto(end);
+    const x = t.as(.attr, at.node);
+    const v = w.v;
+    var first = @backingInt(x.args.start);
+    var last = @backingInt(x.args.end);
+    if (first != last) {
+        first += 1;
+        if (v.tokens.tags[first - 1] != .eq) last -= 1;
+    }
+    const args = try tt.macroInput(c.work, v, first, last);
+    return .{
+        .macro = macro,
+        .kind = .attribute,
+        .at = at,
+        .site = v.origin(@backingInt(t.token(x.path))),
+        .context = try mark(c, macro),
+        .input = try w.finish(end),
+        .args = .{ .view = args.view, .first = args.start, .last = args.end },
+    };
+}
+
+/// `#![..]` stands in the item, behind its name.
+fn inside(t: *const tree.Tree, n: tree.Index) bool {
+    return switch (t.get(n)) {
+        inline .attr, .doc => |x| x.inner == .inner,
+        else => false,
+    };
+}
+
 /// A call whose answer is wanted now, from a body.
 pub fn single(c: *Crate, x: Expander, macro: Def, at: Place, args: tree.Range) !?Tokens {
     const call = try function(c, macro, at, args);
@@ -320,6 +370,7 @@ const Fake = struct {
         \\#[proc_macro] pub fn build(i: S) -> S { i }
         \\#[proc_macro] pub fn again(i: S) -> S { i }
         \\#[proc_macro] pub fn broken(i: S) -> S { i }
+        \\#[proc_macro_attribute] pub fn wrap(_: S, i: S) -> S { i }
         \\#[proc_macro_derive(Show, attributes(show, default))] pub fn derive_show(i: S) -> S { i }
     ;
     fn read(_: A, source: Str) anyerror!Str {
@@ -332,6 +383,8 @@ const Fake = struct {
         for (calls, answers) |call, *answer| {
             try std.testing.expectEqual(call.macro, c.contexts.items[@backingInt(call.context) - 1]);
             var text: std.ArrayList(u8) = .empty;
+            if (call.args) |x| for (x.first..x.last) |i| try text.print(f.a, "{s} ", .{x.view.word(@intCast(i))});
+            if (call.args != null) try text.appendSlice(f.a, "=>");
             for (call.input.first..call.input.last) |i| {
                 if (text.items.len != 0) try text.append(f.a, ' ');
                 try text.appendSlice(f.a, call.input.view.word(@intCast(i)));
@@ -345,7 +398,7 @@ const Fake = struct {
             else if (std.mem.eql(u8, name, "broken")) {
                 answer.* = .{ .panicked = "no" };
                 continue;
-            } else text.items;
+            } else text.items[if (std.mem.find(u8, text.items, "=>")) |i| i + 2 else 0..];
             answer.* = .{ .tokens = (try tt.lex(f.a, c.symbols, out, .rust2021)).tokens };
         }
     }
@@ -365,6 +418,16 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         .{ "fn f() -> u8 { m::build!(7) }", 1, &.{"7"}, &.{} },
         .{ "fn f() { #[derive(m::Show)] struct Inner; let _: derived1::Out; }", 1, &.{"struct Inner ;"}, &.{} },
         .{ "#[derive(m::Show)] struct A { #[other] a: u8 } struct B { #[show] b: u8 }", 1, &.{"struct A { # [ other ] a : u8 }"}, &.{ "other", "show" } },
+        // The answer replaces the item, whose later attributes act on it. A cfg acts first.
+        .{ "use m::wrap; #[wrap(a, b)] #[inline] /// Text\npub fn f() {}", 1, &.{"a , b => # [ inline ] # [ doc = \" Text\" ] pub fn f ( ) { }"}, &.{} },
+        .{ "#[m::wrap] #[cfg_attr(all(), m::wrap(2))] #[cfg(all())] #[derive(m::Show)] struct A;", 3, &.{ "=> # [ m :: wrap ( 2 ) ] # [ derive ( m :: Show ) ] struct A ;", "2 => # [ derive ( m :: Show ) ] struct A ;", "struct A ;" }, &.{} },
+        .{ "#[m::wrap] #[cfg(any())] struct A; #[m::wrap] mod n { #![allow(x)] fn g() {} }", 1, &.{"=> mod n { # ! [ allow ( x ) ] fn g ( ) { } }"}, &.{} },
+        .{ "struct A; impl A { #[m::wrap] fn f(&self) {} } trait T { #[m::wrap] fn g(&mut self, x: u8); } extern \"C\" { #[m::wrap] fn h(); }", 1, &.{ "=> fn f ( & self ) { }", "=> fn g ( & mut self , x : u8 ) ;", "=> fn h ( ) ;" }, &.{} },
+        .{ "fn f() { #[m::wrap] fn g() {} g() }", 1, &.{"=> fn g ( ) { }"}, &.{} },
+        // A call brings the name of an attribute. A name that nothing brings is a helper or an error.
+        .{ "#[late] struct A; m::build!{ use m::wrap as late; }", 2, &.{ "use m :: wrap as late ;", "=> struct A ;" }, &.{} },
+        .{ "#[derive(m::Show)] #[show] struct A; #[other] struct B; #[other] fn f() {}", 1, &.{"# [ show ] struct A ;"}, &.{ "other", "other" } },
+        .{ "#[derive(m::Show)] #[m::wrap] struct A;", 0, &.{}, &.{"wrap: DeriveBeforeAttributeMacro"} },
         .{ "m::broken!{}", 1, &.{""}, &.{"broken panicked: no"} },
         .{ "#![recursion_limit = \"3\"] m::again!{}", 4, &.{ "", "", "", "" }, &.{"item macro call"} },
     }) |case| {
@@ -385,6 +448,14 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         try t.expectEqual(case[3].len, c.faults().len);
         for (case[3], c.faults()) |want, got| try t.expectEqualStrings(want, got.text);
         try t.expectEqual(case[1], fake.batches);
+        // What a macro replaced is not left to a walk over the body around it.
+        if (std.mem.startsWith(u8, case[0], "fn f() { #[m::wrap]")) {
+            var gone: u32 = 0;
+            for (c.inactive.buffers.items) |words| for (words.items) |word| {
+                gone += @popCount(word);
+            };
+            try t.expectEqual(1, gone);
+        }
         try t.expectEqual(case[2].len, fake.inputs.items.len);
         for (case[2], fake.inputs.items) |want, got| try t.expectEqualStrings(want, got);
     }

@@ -99,9 +99,13 @@ pub const Dispatch = struct {
                 if (parent != Def.none and crate.row(parent).kind == .foreign_mod) try self.hooks.put(queue.a, item.def, item.name);
             }
             for (crate.rows.items(.kind), 0..) |kind, i| {
-                if (kind != .fn_) continue;
+                if (kind != .fn_ and kind != .static) continue;
                 const d = try Def.init(crate.options.id, @intCast(i));
-                if (q.node(d) != .item_fn or q.node(d).item_fn.body == .none) continue;
+                switch (q.node(d)) {
+                    .item_fn => |x| if (x.body == .none) continue,
+                    .item_static => |x| if (x.value == .none) continue,
+                    else => continue,
+                }
                 const found = try defined(q, d) orelse continue;
                 if (runtime == .other) continue;
                 const weak = linkage(q, d) == .weak;
@@ -119,7 +123,19 @@ pub const Dispatch = struct {
         try self.index(queue);
         const found = self.providers.get(.{ .name = try queue.q.symbol(name), .kind = .exported }) orelse return null;
         if (found.def == Def.none) return error.DuplicateInternalSymbol;
-        return found.def;
+        return if (queue.q.kind(found.def) == .fn_) found.def else error.GapInternalSymbolAbi;
+    }
+
+    /// The program's own static behind a foreign declaration of it.
+    pub fn static(self: *Dispatch, queue: anytype, d: Def) !?Def {
+        try self.index(queue);
+        const q = queue.q;
+        const found = self.providers.get(.{
+            .name = try q.symbol(try linkName(queue.scratch, q, d)),
+            .kind = if (has(q, d, "rustc_std_internal_symbol")) .internal else .exported,
+        }) orelse return null;
+        if (found.def == Def.none) return error.DuplicateInternalSymbol;
+        return if (q.kind(found.def) == .static) found.def else error.GapInternalSymbolAbi;
     }
 
     fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
@@ -150,6 +166,7 @@ pub const Dispatch = struct {
         };
         const d = provider.def;
         if (d == Def.none) return error.DuplicateInternalSymbol;
+        if (q.kind(d) != .fn_) return error.GapInternalSymbolAbi;
         if (d == f.def) return key;
         if (f.args != T.no_args or (try q.generics(d)).count() != 0) return error.GapGenericInternalSymbol;
         const decl = try queue.concrete((try q.signature(f.def)).sig, T.no_args);
@@ -215,8 +232,8 @@ pub const Dispatch = struct {
         const params = ts.items(f.args);
         if (params.len != 0 and ts.tag(params[0].term()) == .dynamic) {
             _ = try self.interface(queue, params[0].term());
-            if (!self.vtables.methods.contains(key)) return error.GapVirtualMethod;
-            return key;
+            // No impl may repeat what the object does itself, so `impl Display for dyn Error` is a plain call.
+            if (self.vtables.methods.contains(key)) return key;
         }
         var infer = solving.infer.Table.init(queue.scratch, ts);
         defer infer.deinit();
@@ -278,6 +295,8 @@ pub const Dispatch = struct {
     /// The table that a pointer to `from` carries once it points to `to`.
     pub fn vtable(self: *Dispatch, queue: anytype, from: T, to: T, depth: u32) anyerror!void {
         const ts = queue.ts;
+        // A pointer inside a record says only how wide it is, not what its target holds.
+        for ([_]T{ from, to }) |t| try code.records_api.remember(&queue.records, queue.a, &queue.layout, t);
         const ends = try code.records_api.unsized(ts, &queue.records, from, to);
         const source = ends.from;
         const object = ends.to;
@@ -477,7 +496,11 @@ pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, c: bool, ta
 fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, c: bool, opts: code.calls.Options) !ssa.Signature {
     const types = ts.items(ts.get(signature).sig.tys);
     var plan = try abi.Plan.init(ts, types[types.len - 1].term(), c, opts);
-    for (types[0 .. types.len - 1]) |t| try plan.add(ts, t.term());
+    for (types[0 .. types.len - 1]) |t| {
+        // The other signature may hold the bytes in a register, which has the same type as this address.
+        if (try code.calls.inMemory(ts, t.term(), c, opts)) return error.GapInternalSymbolAbi;
+        try plan.add(ts, t.term());
+    }
     const result = plan.signature();
     // Words past the registers and a result in memory need a copy.
     if (plan.bytes() != 0 or result.result.isPair() or plan.count != result.params.len) return error.GapInternalSymbolAbi;
@@ -487,7 +510,7 @@ fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, c: bool, opt
 pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32, opts: code.calls.Options) !ssa.Function {
     if (ts.tag(signature) != .sig) return error.InvalidSignature;
     const sig = ts.get(signature).sig;
-    if (sig.abi == .empty or sig.abi != opts.c_abi) return error.GapAbi;
+    if (!(opts.c_abi orelse return error.GapAbi).has(sig.abi)) return error.GapAbi;
     if (sig.flags.variadic) return error.GapForeignVariadic;
     const types = ts.items(sig.tys);
     if (types.len == 0) return error.InvalidSignature;

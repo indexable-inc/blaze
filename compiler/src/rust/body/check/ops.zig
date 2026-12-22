@@ -28,9 +28,10 @@ fn unsizes(c: anytype, e: E, from: T, to: T) !bool {
     const y = c.ts.get(b);
     const structural = x == .adt and y == .adt and x.adt.def == y.adt.def;
     if (structural and try eq(&c.table, a, b)) return false;
-    if ((y == .dynamic or structural or x == .param) and x != .infer and y != .infer and a != b) {
-        if (x == .param and y != .dynamic and y != .param and y != .slice and y != .adt) return false;
-        if (x == .param and y != .dynamic and c.q.lang(.unsize) == null) return false;
+    // `&1` is a `&dyn Debug` whichever integer it turns out to be.
+    if ((y == .dynamic or structural or x == .param) and !(x == .infer and x.infer.kind == .general) and y != .infer and a != b) {
+        // Only a bound makes a parameter unsize to such a type. Without one, `&T` can still deref to it.
+        if (x == .param and y != .dynamic and !try @import("join.zig").proves(c, .unsize, a, b)) return false;
         const tr = c.q.lang(.unsize) orelse return error.MissingUnsize;
         const args = try c.ts.list(&.{ .of(.ty, a), .of(.ty, b) });
         const pred = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
@@ -269,7 +270,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             },
         },
         .unary => |x| {
-            const v = try calls.known(c, try c.expr(x.value, null));
+            const v = try calls.known(c, try c.hinted(x.value, if (x.op == .deref) null else expected));
             if (x.op == .deref) return switch (c.ts.get(v)) {
                 .ptr => |r| r.ty,
                 .ref => |r| r.ty,
@@ -290,7 +291,9 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const same = comparison(x.op) and (c.ts.tag(left) == .ptr or omitted(c.b, x.rhs));
             const want: ?T = if (logical) .bool else if (same) left else if (builtin(c.ts, left)) null else try operator.takes(c, x.op, assign, left);
             const right = try calls.known(c, try c.expr(x.rhs, want));
-            if (!builtin(c.ts, left) or !builtin(c.ts, right)) return operator.binary(c, e, x, left, right, assign);
+            // The library's impl for raw pointers compares them with this same operator.
+            const raw = comparison(x.op) and c.ts.tag(left) == .ptr and c.ts.tag(right) == .ptr;
+            if (!raw and (!builtin(c.ts, left) or !builtin(c.ts, right))) return operator.binary(c, e, x, left, right, assign);
             if (x.op != .shl and x.op != .shr and !try eq(&c.table, left, right)) return c.fault(e, .mismatched_types, right, left);
             if (!logical and try scope.overrides(c, e, operator.traitOf(c.q, operator.of(x.op, assign).trait), &.{ left, right }))
                 return operator.binary(c, e, x, c.table.shallow(left), c.table.shallow(right), assign);
@@ -349,7 +352,13 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 return array(c.ts, elem, r.len);
             }
             var elem: Join = .{ .ty = if (r.len == 0) try c.fresh(.general) else .never };
-            for (children) |child| try elem.add(c, child, try c.expr(child, null));
+            // The first element's type is the hint for the others: `[(1, x as &dyn D), (2, &y)]`.
+            var first: ?T = null;
+            for (children) |child| {
+                const t = try c.hinted(child, first);
+                if (first == null and t != T.never) first = t;
+                try elem.add(c, child, t);
+            }
             for (children) |child| _ = try coerce(c, child, c.expr_ty[@backingInt(child)], elem.ty);
             return array(c.ts, elem.ty, r.len);
         },
@@ -461,9 +470,11 @@ fn enumCast(c: anytype, d: @import("../../ids.zig").Def) !bool {
     return true;
 }
 
-fn knownThin(c: anytype, t: T) !bool {
+pub fn knownThin(c: anytype, t: T) !bool {
     if (thin(c.ts, t)) return true;
     if (lengthMetadata(c.ts, t) or c.ts.tag(t) == .dynamic) return false;
+    // Not `Sized`, and yet nothing stands beside its address.
+    if (c.ts.tag(try metadataTail(c, t)) == .foreign) return true;
     const tr = c.q.lang(.sized) orelse return error.MissingSized;
     const solver = @import("../../types/solve/root.zig");
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
@@ -626,6 +637,8 @@ pub fn validate(c: anytype) !void {
                 const b = c.expr_ty[@backingInt(x.rhs)];
                 const k = class(c.ts, a);
                 const rhs = class(c.ts, b);
+                // The right side coerced to the pointer when it was checked: `b` is what it was before.
+                if (comparison(x.op) and c.ts.tag(a) == .ptr) continue;
                 if (k == .other or rhs == .other) return error.OverloadedBinary;
                 const valid = switch (x.op) {
                     .shl, .shr => integer(k) and integer(rhs),

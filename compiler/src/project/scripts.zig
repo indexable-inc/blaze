@@ -2,7 +2,6 @@
 const std = @import("std");
 const host = @import("../rust/host/mod.zig");
 const session = @import("../rust/session.zig");
-const files = @import("files.zig");
 const Unit = @import("../rust/package/mod.zig").Unit;
 const Io = std.Io;
 const S = []const u8;
@@ -30,9 +29,7 @@ pub const Replay = struct {
             store: host.images.Store,
 
             pub fn image(s: @This(), units: []const Unit, index: usize, keys: []const [32]u8, _: []const ?host.Output) !?host.Image {
-                const id = keys[index];
-                if (!try files.hasFile(s.store.io, try s.store.program(s.a, id))) return null;
-                return try s.store.image(s.a, units, index, id);
+                return s.store.image(s.a, units, index, keys[index]);
             }
 
             pub fn refused(_: @This(), _: usize, err: anyerror) !void {

@@ -209,14 +209,16 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
     out.captures = try places.emit(c, s.outer);
 }
 
-fn annotation(c: anytype, node: h.TyNode, on: @FieldType(t.Typed.Annotation, "on"), regions: u32) !T {
+/// `raw` keeps the lifetimes that the source names; those it leaves out are erased in both.
+const Said = struct { value: T, raw: T };
+fn annotation(c: anytype, node: h.TyNode, on: @FieldType(t.Typed.Annotation, "on"), regions: u32) !Said {
     const before = c.annotations.items.len;
     const value = try c.written(node, on);
+    const raw = if (c.annotations.items.len > before) c.annotations.items[before].ty else value;
     // Elisions inherit the expected binder. Explicit regions need a
     // higher-ranked relation before erasure can discard their identity.
-    if (regions != 0 and c.annotations.items.len > before and c.ts.flags(c.annotations.items[before].ty).has_region)
-        return error.HigherRankedClosureAnnotation;
-    return value;
+    if (regions != 0 and c.ts.flags(raw).has_region) return error.HigherRankedClosureAnnotation;
+    return .{ .value = value, .raw = raw };
 }
 
 pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
@@ -243,28 +245,35 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     } else &.{};
     if (expected.len != 0 and expected.len != x.params.len + 1) return c.fault(e, .mismatched_types, .err, hint.?);
     const args = try c.a.alloc(ty.Arg, x.params.len + 1);
-    var elided: u32 = 0;
-    // Set once the source names a lifetime, which the closure takes from around it.
+    // Each lifetime left out of an input that the source writes is any lifetime.
+    const quantified = try c.a.alloc(ty.Arg, x.params.len + 1);
+    // What the function around the closure binds is one lifetime here. `'static` stands for it until all are erased.
+    const around: []ty.Arg = switch (c.q.kind(c.b.owner)) {
+        .fn_, .assoc_fn => try c.a.alloc(ty.Arg, (try c.q.signature(c.b.owner)).regions),
+        else => &.{},
+    };
+    @memset(around, .of(.region, .re_static));
+    var elided: Elided = .{ .ts = c.ts, .bind = true };
+    // What the source writes, with the lifetimes that it names. Set once it names one.
+    const raw = try c.a.alloc(ty.Arg, x.params.len + 1);
     var outside = false;
-    var own: Own = .{ .ts = c.ts };
-    const quantified = try c.a.alloc(ty.Arg, args.len);
     for (x.params, 0..) |p, i| {
-        const v = if (p.ty.unwrap()) |node| blk: {
-            const before = c.annotations.items.len;
-            const written = try annotation(c, node, .{ .pat = p.pat }, regions);
-            elided += try erasedRegions(c.ts, written);
-            const names = c.annotations.items.len > before and c.ts.flags(c.annotations.items[before].ty).has_region;
-            outside = outside or names;
-            quantified[i] = .of(.ty, try own.visit(if (names) c.annotations.items[before].ty else written));
-            break :blk written;
-        } else if (expected.len != 0) expected[i].term() else try c.fresh(.general);
+        const said: ?Said = if (p.ty.unwrap()) |node| try annotation(c, node, .{ .pat = p.pat }, regions) else null;
+        const v = if (said) |w| w.value else if (expected.len != 0) expected[i].term() else try c.fresh(.general);
         args[i] = .of(.ty, v);
-        if (p.ty == .none) quantified[i] = args[i];
+        quantified[i] = if (said) |w| .of(.ty, try fold.eraseFree(c.ts, try elided.visit(try fold.open(c.ts, w.raw, try c.ts.list(around))))) else args[i];
+        raw[i] = .of(.ty, if (said) |w| w.raw else v);
+        outside = outside or (said != null and c.ts.flags(said.?.raw).has_region);
         try pattern(c, p.pat, v, .move);
     }
     const saved = c.output;
     defer c.output = saved;
-    c.output = if (x.ret.unwrap()) |node| try annotation(c, node, .{ .expr = e }, regions) else if (expected.len != 0) expected[x.params.len].term() else try c.fresh(.general);
+    var result_raw: ?T = null;
+    c.output = if (x.ret.unwrap()) |node| blk: {
+        result_raw = try c.lowered(node);
+        if (regions != 0 and c.ts.flags(result_raw.?).has_region) return error.HigherRankedClosureAnnotation;
+        break :blk c.ty_nodes[@backingInt(node)];
+    } else if (expected.len != 0) expected[x.params.len].term() else try c.fresh(.general);
     const saved_frame = c.suspension;
     defer c.suspension = saved_frame;
     c.suspension = try @import("coroutine.zig").begin(c, x, args);
@@ -277,12 +286,12 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     _ = try c.expr(x.body, c.output);
     args[x.params.len] = .of(.ty, c.output);
     quantified[x.params.len] = args[x.params.len];
-    if (regions == 0 and outside) {
-        elided = own.count;
-        named = try c.ts.list(quantified);
-    }
+    if (regions == 0 and elided.n != 0) named = try c.ts.list(quantified);
+    raw[x.params.len] = .of(.ty, result_raw orelse c.output);
+    // Only the body around the closure knows the lifetimes that it names.
+    if (outside or result_raw != null) try c.annotate(try c.ts.list(raw), .{ .signature = e });
     const sig = try c.ts.make(.{ .sig = .{ .tys = try c.ts.list(args), .flags = .{}, .abi = .empty } });
-    var out: t.Closure = .{ .def = x.def, .kind = kind, .signature = .{ .regions = if (regions != 0) regions else elided, .sig = sig, .constness = if (x.is_const) .const_ else .not, .bound = named }, .captures = &.{} };
+    var out: t.Closure = .{ .def = x.def, .kind = kind, .signature = .{ .regions = if (regions != 0) regions else elided.n, .sig = sig, .constness = if (x.is_const) .const_ else .not, .bound = named }, .captures = &.{} };
     try capture(c, &scope, x, &out);
     const result = try @import("coroutine.zig").resultType(c, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
@@ -290,30 +299,6 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     try out.record(&c.table);
     return result;
 }
-
-/// Binds what an annotation leaves out, and erases what it names.
-const Own = struct {
-    ts: ty.Types,
-    count: u32 = 0,
-    depth: u32 = 0,
-    pub fn visit(w: *Own, x: T) anyerror!T {
-        switch (w.ts.get(x)) {
-            .re_erased => {
-                if (w.depth != 0) return x;
-                defer w.count += 1;
-                return w.ts.make(.{ .re_bound = .{ .depth = 0, .index = w.count } });
-            },
-            .re_bound => |b| return if (b.depth < w.depth) x else .re_erased,
-            .re_static, .re_param, .re_infer, .re_placeholder => return .re_erased,
-            .fn_ptr, .dynamic => {
-                w.depth += 1;
-                defer w.depth -= 1;
-                return fold.mapChildren(w.ts, x, w);
-            },
-            else => return fold.mapChildren(w.ts, x, w),
-        }
-    }
-};
 
 const eq = @import("../../types/relate.zig").eq;
 const Bound = struct { self: T, input: T, output: ?T, kind: ty.ClosureKind };
@@ -386,24 +371,27 @@ pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
     return solve.yes;
 }
 
+/// Counts the lifetimes that a type leaves out, and with `bind` gives each a place in a binder.
+/// Those in a function pointer or an object belong to that type.
+const Elided = struct {
+    ts: ty.Types,
+    bind: bool,
+    n: u32 = 0,
+    pub fn visit(w: *Elided, x: T) anyerror!T {
+        switch (w.ts.tag(x)) {
+            .prim, .infer, .param, .fn_ptr, .dynamic, .err => return x,
+            .re_erased => {
+                defer w.n += 1;
+                return if (w.bind) w.ts.make(.{ .re_bound = .{ .depth = 0, .index = w.n } }) else x;
+            },
+            else => return fold.mapChildren(w.ts, x, w),
+        }
+    }
+};
 pub fn erasedRegions(ts: ty.Types, v: T) !u32 {
-    const Count = struct {
-        ts: ty.Types,
-        n: u32 = 0,
-        pub fn visit(w: *@This(), x: T) anyerror!T {
-            if (x == T.re_erased) w.n += 1;
-            return if (ts_leaf(w.ts, x)) x else fold.mapChildren(w.ts, x, w);
-        }
-        fn ts_leaf(types: ty.Types, x: T) bool {
-            return switch (types.tag(x)) {
-                .prim, .infer, .param, .re_erased, .fn_ptr, .dynamic, .err => true,
-                else => false,
-            };
-        }
-    };
-    var count: Count = .{ .ts = ts };
-    _ = try count.visit(v);
-    return count.n;
+    var w: Elided = .{ .ts = ts, .bind = false };
+    _ = try w.visit(v);
+    return w.n;
 }
 
 // The existential projection omits Self. It supplies an expectation

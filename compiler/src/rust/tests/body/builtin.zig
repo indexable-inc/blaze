@@ -172,6 +172,7 @@ test "rust.body formatting operands retain captures, counts and constructor iden
         \\fn example() { render!("literal") }
     );
     try testing.expectEqual(0, tail(empty).format.args.len);
+    try testing.expect(!tail(empty).format.written);
     const offset = try inspect(a,
         \\struct R { f: (u8,u8) }
         \\fn example() -> usize { builtin # offset_of(R, f.1) }
@@ -179,4 +180,48 @@ test "rust.body formatting operands retain captures, counts and constructor iden
     const value = tail(offset).offset_of;
     try testing.expectEqual(2, offset.list(value.fields).len);
     try testing.expectEqual(1, offset.ty_nodes.len);
+}
+
+test "rust.body formatting folds literals and nested formats where rustc does" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { []const u8, usize, usize, []const u8 };
+    // Arguments and placeholders that stay, and the first text. Oracle: rustc -Zunpretty=hir.
+    inline for ([_]Case{
+        .{ "\"A {} {} {}\", 3, 0xffu8, r\"raw\"", 0, 0, "A 3 255 raw" },
+        .{ "\"{} {}\", -1, 'c'", 2, 2, "" },
+        .{ "\"{:?} {:5} {}\", 3, 3, 1.5", 3, 3, "" },
+        .{ "\"E {0} {0:?} {0}\", 7", 1, 1, "E 7 " },
+        .{ "\"{} {}\", &mut 8, (&(&\"z\"))", 0, 0, "8 z" },
+        .{ "\"{}\", {8}", 1, 1, "" },
+        .{ "\"{} {}\", 2147483647, 18446744073709551615u64", 0, 0, "2147483647 18446744073709551615" },
+        .{ "\"{} {} {} {}\", 2147483648, 300u8, 128i8, 5f32", 4, 4, "" },
+        .{ "\"{1} {0:1$}\", v, 5", 2, 1, "5 " },
+        .{ "\"I {} {:?} {:9}\", render!(\"n{}{v}\", v), &render!(\"m{}\", 4), render!(\"{:1$}\", v, v)", 4, 3, "I n" },
+        .{ "\"{0} {0}\", render!(\"n{}\", v)", 1, 2, "" },
+    }) |case| {
+        const body = try inspect(a,
+            \\#[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
+            \\fn example(v:usize) { render!(
+        ++ case[0] ++ ") }", struct {
+            fn verify(_: A, names: *const @import("../../names/crate.zig").Crate, body: *const h.Body) !void {
+                if (case[3].len != 0) try testing.expectEqualStrings(case[3], names.text(tail(body.*).format.pieces[0].text));
+            }
+        }.verify);
+        const f = tail(body).format;
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try testing.expect(f.written);
+        try testing.expectEqual(case[1], f.args.len);
+        try testing.expectEqual(2 * case[2] + 1, f.pieces.len);
+        for (f.pieces, 0..) |piece, k| {
+            try testing.expectEqual(k % 2 == 0, piece == .text);
+            if (piece == .arg) try testing.expect(piece.arg.index < f.args.len);
+        }
+        // No node of a folded operand stays behind.
+        var formats: usize = 0;
+        for (body.exprs) |e| formats += @intFromBool(e == .format);
+        try testing.expectEqual(@as(usize, if (case[2] > case[1]) 2 else 1), formats);
+    }
 }

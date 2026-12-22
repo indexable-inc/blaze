@@ -14,10 +14,6 @@ const layout = @import("../../layout/mod.zig");
 const Facts = @import("facts.zig").Facts;
 const E = hir.Expr;
 
-/// Whether flow/check follows the lifetimes in `Body.promoted`. If it did not, a value with
-/// bounds that a lifetime could break would stay a temporary, where they are checked.
-pub const followed = true;
-
 /// `traps`: an overflow check in the value still has to run where the borrow stands.
 /// `effects`: so do the statements of a block whose tail is the value.
 pub const Root = struct { traps: bool = false, effects: bool = false, mutability: ty.Mutability = .not };
@@ -34,7 +30,7 @@ pub fn collect(facts: *Facts, solver: anytype, h: *const hir.Body, t: *const typ
     var w: Search(@TypeOf(solver)) = .{ .facts = facts, .solver = solver, .h = h, .t = t };
     for (t.annotations) |ann| switch (ann.on) {
         .pat => {},
-        .args, .owner => |e| if (!followed and solver.ts.flags(ann.ty).has_region) try w.annotated.put(a, e, {}),
+        .args, .owner, .signature => {},
         .expr => |e| if (solver.ts.flags(ann.ty).has_region) try w.annotated.put(a, e, {}),
     };
     switch (solver.q.kind(h.owner)) {
@@ -246,42 +242,10 @@ fn Search(comptime S: type) type {
                     steps = steps[2..];
                 }
             }
-            var from = w.t.expr_ty[@backingInt(e)];
-            for (w.adjustments(e)) |step| {
-                if (step.kind == .unsize and !w.timeless(from)) return false;
-                from = step.target;
-            }
             for (steps) |step| switch (step.kind) {
                 .reify_fn, .unsafe_fn, .closure_fn, .unsize, .mut_to_const_ptr, .array_to_ptr => {},
                 .union_widen, .witness, .never_to_any, .deref, .borrow, .borrow_raw => return false,
             };
-            return true;
-        }
-        /// Nothing about the type depends on a lifetime. The checker does not see how a promoted
-        /// value is made, so a step whose bounds could fail for some lifetime stays outside.
-        fn timeless(w: *W, t: ty.Ty) bool {
-            if (followed) return true;
-            const ts = w.solver.ts;
-            const v = switch (ts.get(t)) {
-                inline .ref, .ptr => |x| x.ty,
-                else => t,
-            };
-            // An array becomes a slice whatever its elements are.
-            if (ts.tag(v) == .array) return true;
-            const flags = ts.flags(v);
-            return !flags.has_param and !flags.has_alias and !flags.has_region and w.unnamed(v);
-        }
-        fn unnamed(w: *W, t: ty.Term) bool {
-            return followed or (@import("../../body/check/closure.zig").erasedRegions(w.solver.ts, t) catch 1) == 0;
-        }
-        /// The body has no lifetime that a closure in it could name.
-        fn nameless(w: *W) !bool {
-            if (followed) return true;
-            const q = w.solver.q;
-            if (q.kind(w.h.owner) == .closure) return false;
-            const generics = try q.generics(w.h.owner);
-            if (generics.late_regions != 0) return false;
-            for (0..generics.count()) |i| if (generics.at(@intCast(i)).sort == .region) return false;
             return true;
         }
         /// A borrow inside a constant value.
@@ -335,8 +299,7 @@ fn Search(comptime S: type) type {
                     .const_param => true,
                     .item => |item| blk: {
                         if (w.facts.constructors.contains(item.def)) break :blk true;
-                        if (ts.tag(w.t.expr_ty[i]) != .fn_def and !w.facts.constants.contains(item.def)) break :blk false;
-                        break :blk w.free(item.args);
+                        break :blk ts.tag(w.t.expr_ty[i]) == .fn_def or w.facts.constants.contains(item.def);
                     },
                     .builtin, .local, .field, .variant, .offset => false,
                 },
@@ -354,11 +317,6 @@ fn Search(comptime S: type) type {
                         .prim, .arbitrary_int, .adt => {},
                         else => break :blk false,
                     };
-                    // A cast of an address can unsize what is there.
-                    switch (ts.tag(w.result(c.value))) {
-                        .prim, .arbitrary_int, .adt, .fn_def, .fn_ptr => {},
-                        else => if (!w.timeless(w.result(c.value))) break :blk false,
-                    }
                     break :blk try w.adjusted(c.value, next);
                 },
                 .borrow => |b| if (b.raw) blk: {
@@ -377,14 +335,13 @@ fn Search(comptime S: type) type {
                     const j = @backingInt(c.callee);
                     const callee = w.t.resolution[j];
                     if (w.h.exprs[j] != .path or callee != .item or w.adjustments(c.callee).len != 0) break :blk false;
-                    if (w.annotated.contains(c.callee)) w.named = true;
                     if (!w.facts.constructors.contains(callee.item.def)) {
                         const k = ts.get(w.t.expr_ty[j]);
-                        if (k != .fn_def or k.fn_def.def != callee.item.def or !w.runs(e, callee.item.def) or !w.free(callee.item.args)) break :blk false;
+                        if (k != .fn_def or k.fn_def.def != callee.item.def or !w.runs(e, callee.item.def)) break :blk false;
                     }
                     break :blk try w.all(w.h.list(c.args), next);
                 },
-                .method => |m| res == .item and w.runs(e, res.item.def) and w.free(res.item.args) and try w.adjusted(m.receiver, next) and try w.all(w.h.list(m.args), next),
+                .method => |m| res == .item and w.runs(e, res.item.def) and try w.adjusted(m.receiver, next) and try w.all(w.h.list(m.args), next),
                 .struct_ => |x| blk: {
                     if (res != .item or !w.facts.constructors.contains(res.item.def)) break :blk false;
                     for (w.h.list(x.fields)) |f| if (!try w.adjusted(f.value, next)) break :blk false;
@@ -401,16 +358,11 @@ fn Search(comptime S: type) type {
                     };
                     break :blk try w.adjusted(b.tail.unwrap() orelse break :blk false, next);
                 },
-                .closure => |cl| ts.tag(w.t.expr_ty[i]) == .closure and w.t.closures[w.facts.closures.get(cl.def) orelse return error.GapClosureInfo].captures.len == 0 and try w.nameless(),
+                .closure => |cl| ts.tag(w.t.expr_ty[i]) == .closure and w.t.closures[w.facts.closures.get(cl.def) orelse return error.GapClosureInfo].captures.len == 0,
                 .local, .assign, .assign_op, .assign_pat, .if_, .let_, .match, .loop, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .yield_, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => false,
             };
         }
 
-        /// The checker does not relate a promoted value to the regions of an item's arguments.
-        fn free(w: *W, args: ty.List) bool {
-            for (w.solver.ts.items(args)) |arg| if (!w.unnamed(arg.term())) return false;
-            return true;
-        }
         /// A function that std lets every body promote, or one that this constant calls in any case.
         fn runs(w: *W, call: E, def: ids.Def) bool {
             if (@import("../../body/check/given.zig").of(w.t.given, call).len != 0) return false;
@@ -521,10 +473,10 @@ fn Search(comptime S: type) type {
                 if (q.kind(above) == .trait or (try q.impl(above)).trait != null) return false;
             }
             // A constant that cannot be read has its own report. Its value is not known here.
-            const faults = q.faults.items.len;
+            const mark = q.mark();
             return q.inert(d) catch |err| {
                 if (err == error.OutOfMemory) return err;
-                q.faults.shrinkRetainingCapacity(faults);
+                q.forget(mark);
                 return false;
             };
         }
@@ -630,15 +582,10 @@ pub const Promotions = struct {
         if (bare) try made.rawValue(e, p) else try made.into(e, p);
         try made.assign(.of(.ret), .{ .ref = .{ .place = p, .region = .erased, .kind = if (r.mutability == .mut) .mutable else .shared } }, o);
         made.finish(.return_, o);
-        // Its regions are erased, so nothing would check a lifetime that the source names in it.
-        if (!followed) {
-            for (made.operands.items) |x| if (written(x)) return error.GapRegionAnnotation;
-            for (made.blocks.items) |x| if (x.terminator == .call and written(x.terminator.call.callee)) return error.GapRegionAnnotation;
-        }
+        // flow/check/constrain.zig walks this body where the constant is used, so its lifetimes are checked.
         for (made.statements.items) |*x| switch (x.*) {
-            .assign => |*v| {
-                if (!followed and names(v.value)) return error.GapRegionAnnotation;
-                if (v.value == .ref) v.value.ref.region = .erased;
+            .assign => |*v| if (v.value == .ref) {
+                v.value.ref.region = .erased;
             },
             else => {},
         };
@@ -649,18 +596,6 @@ pub const Promotions = struct {
         try self.entries.append(s.a, body);
         return .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = s.h.owner, .args = .no_args, .promoted = index } } } };
     }
-    fn written(x: g.Operand) bool {
-        return x == .constant and x.constant.written.len != 0;
-    }
-    fn names(v: g.Rvalue) bool {
-        return switch (v) {
-            .aggregate => |x| x.kind == .adt and x.kind.adt.written.len != 0,
-            .use => |x| written(x),
-            inline .repeat, .cast => |x| written(x.value),
-            else => false,
-        };
-    }
-
     /// Every promoted body can refer to every other one of the same owner.
     pub fn finish(self: *Promotions, said: []const g.Written) ![]const *const g.Body {
         for (self.entries.items) |body| {

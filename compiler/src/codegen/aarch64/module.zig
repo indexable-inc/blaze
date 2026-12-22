@@ -201,7 +201,7 @@ pub fn compileFullAbi(allocator: Allocator, module: *const Module, mode: Codegen
 }
 
 pub fn compileWithDeps(a: Allocator, m: *const Module, cache: *DepBuild) !CompiledModule {
-    return emit(false, true, a, m, .native, cache.cpu, null, cache);
+    return emit(false, true, a, m, cache.mode, cache.cpu, null, cache);
 }
 
 fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module: *const Module, mode: CodegenMode, cpu: types.CpuFeatures, pending: ?[]bool, cache: anytype) (if (fused or @TypeOf(cache) != @TypeOf(null)) anyerror else CodegenError)!CompiledModule {
@@ -266,8 +266,9 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         // Publish all offsets before workers copy. Each relocation only
         // writes its own function, so patch directly in the destination.
         var total: usize = 0;
-        for (results) |*result| {
+        for (results, module.functions.items) |*result, *f| {
             out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
+            if (f.machine) |x| total = std.mem.alignForward(usize, total, @max(1, x.alignment / 4));
             out.fn_byte_offsets.appendAssumeCapacity(@intCast(total * 4));
             total += result.code().len;
             if (total > std.math.maxInt(u32) / 4) return error.AdrOutOfRange;
@@ -297,10 +298,12 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
                     const result = &m.results[i];
                     const base = m.offsets[i] / 4;
                     @memcpy(m.words[base..][0..result.code().len], result.code());
+                    const end = if (i + 1 < m.offsets.len) m.offsets[i + 1] / 4 else m.words.len;
+                    @memset(m.words[base + result.code().len .. end], 0xd503201f); // NOP
                     for (result.calls.items) |cp| {
                         const at = base + cp.word_idx;
                         const delta = @as(i64, m.offsets[cp.callee] / 4) - at;
-                        m.words[at] = enc.bl(std.math.cast(i26, delta) orelse return error.BranchOutOfRange);
+                        m.words[at] = enc.relink(m.words[at], std.math.cast(i26, delta) orelse return error.BranchOutOfRange);
                     }
                     for (result.addresses.items) |fp| try patchAddress(m.words, base + fp.word_idx, fp.rd, m.offsets[fp.target_fn]);
                     for (result.rodata.items) |rp| try patchAddress(m.words, base + rp.word_idx, rp.rd, m.rodata + rp.rodata_offset);
@@ -404,7 +407,7 @@ test "store.store_tests. BZFN native leaf splice preserves callers and invalidat
         try caller.ret(try caller.call(id, .u64, &.{}));
         _ = try m.addFunction(a, try caller.finish());
 
-        var cache: DepBuild = .{ .arena = a, .compiler = @splat(1), .cpu = cpu, .tier = 0, .store = .{ .io = t.io, .dir = try dir.dir.openDir(t.io, ".", .{}) } };
+        var cache: DepBuild = .{ .arena = a, .compiler = @splat(1), .mode = .native, .cpu = cpu, .tier = 0, .store = .{ .io = t.io, .dir = try dir.dir.openDir(t.io, ".", .{}) } };
         defer cache.deinit();
         try cache.prepare(2);
         for (0..2) |i| try cache.consider(@splat(2), &m, i);

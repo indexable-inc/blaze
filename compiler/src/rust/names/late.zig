@@ -26,6 +26,9 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
         w.regions.deinit(a);
         w.pending.deinit(a);
     }
+    const outer = c.reader;
+    defer c.reader = outer;
+    c.reader = .{ .body = &w };
     try w.visit(row.place.node);
 }
 
@@ -306,7 +309,11 @@ pub const Walk = struct {
         w.at = call;
         const segments = w.ast().list(w.ast().as(.path, n).segments);
         if (segments.len != 1) return null;
-        const r = w.lexical(w.key(w.ast().token(segments[0]), .macro)) orelse return null;
+        const tok = w.ast().token(segments[0]);
+        return w.macroNamed(w.c.symbol(w.at, tok), w.c.view(w.at.buffer).tokens.context(@backingInt(tok)));
+    }
+    pub fn macroNamed(w: *Walk, name: ids.Symbol, ctx: ids.Context) ?ids.Def {
+        const r = w.lexical(.{ .name = name, .context = w.macroContext(ctx), .space = .macro }) orelse return null;
         return r.res.def;
     }
     /// A call whose path has an answer but which has no output failed before,
