@@ -34,6 +34,14 @@ pub const Meter = struct {
     pub fn spent(m: Meter) u64 {
         return (read(m.scope) orelse return 0) -| (m.from orelse return 0);
     }
+
+    /// What was spent since the start or the last lap: one reading for each piece of work, where `start` and `spent`
+    /// take two. A reading is a call into the system.
+    pub fn lap(m: *Meter) u64 {
+        const now = read(m.scope);
+        defer m.from = now;
+        return (now orelse return 0) -| (m.from orelse return 0);
+    }
 };
 
 /// What a thread has done, which any thread of the process may read: the instructions it retired. Where the system does
@@ -52,12 +60,21 @@ pub const Work = packed struct(u64) {
         } };
     }
 
+    fn info(w: Work) ?counters.ThreadInfo {
+        if (os != .macos) return null;
+        var i: counters.ThreadInfo = .{};
+        return if (counters.proc_pidinfo(std.c.getpid(), counters.thread_info, w.thread, &i, @sizeOf(@TypeOf(i))) <= 0) null else i;
+    }
+
     /// Whether it waits for something other than a core. Null where the system does not say.
     pub fn blocked(w: Work) ?bool {
-        if (os != .macos) return null;
-        var info: counters.ThreadInfo = .{};
-        if (counters.proc_pidinfo(std.c.getpid(), counters.thread_info, w.thread, &info, @sizeOf(@TypeOf(info))) <= 0) return null;
-        return info.state != counters.running;
+        return (w.info() orelse return null).state != counters.running;
+    }
+
+    /// Four for each nanosecond that macOS says the thread ran.
+    fn ran(w: Work) u64 {
+        const i = w.info() orelse return 0;
+        return (i.user +| i.system) *| 4;
     }
 
     /// The processor time of the calling thread.
@@ -72,17 +89,11 @@ pub const Work = packed struct(u64) {
         switch (os) {
             .macos => {
                 var c: counters.ThreadCounts = .{};
-                if (counters.proc_pidinfo(std.c.getpid(), counters.thread_counts, w.thread, &c, @sizeOf(@TypeOf(c))) <= 0) return 0;
+                if (counters.proc_pidinfo(std.c.getpid(), counters.thread_counts, w.thread, &c, @sizeOf(@TypeOf(c))) <= 0) return w.ran();
                 var instructions: u64 = 0;
-                var ticks: u64 = 0;
-                for (c.levels[0..@min(c.len, c.levels.len)]) |l| {
-                    instructions += l.instructions;
-                    ticks += l.user + l.system;
-                }
-                if (instructions != 0) return instructions;
-                var base: std.c.mach_timebase_info_data = undefined;
-                if (std.c.mach_timebase_info(&base) != 0 or base.denom == 0) return 0;
-                return ticks *| base.numer / base.denom *| 4;
+                for (c.levels[0..@min(c.len, c.levels.len)]) |l| instructions += l.instructions;
+                // A virtual Mac answers with zeros, the times of the levels included.
+                return if (instructions != 0) instructions else w.ran();
             },
             .linux => {
                 // The kernel's number for the scheduler clock (2) of one thread (4).
@@ -117,6 +128,9 @@ test "rust.session another thread can read how much a thread did" {
     const from = spin.work.done();
     // Any amount will do, however busy the machine is; a count that stands still never ends this.
     while (spin.work.done() -| from < 1_000_000) try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    if (os != .macos) return;
+    const ran = spin.work.ran();
+    while (spin.work.ran() -| ran < 1_000_000) try std.testing.io.sleep(.fromMilliseconds(1), .awake);
 }
 
 test "rust.session a meter counts the instructions of its scope" {

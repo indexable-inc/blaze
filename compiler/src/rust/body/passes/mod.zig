@@ -66,7 +66,7 @@ fn onceSafe(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed,
     };
     const written = @import("../written.zig");
     if (comptime !written.known(@TypeOf(q))) return false;
-    if (!@import("../../items/data.zig").hasAttribute(q, callee, "rustc_deprecated_safe_2024")) return false;
+    if (!@import("../../items/data.zig").hasAttribute(q, callee, .rustc_deprecated_safe_2024)) return false;
     return switch (written.edition(q, b.owner, b.expr_origins[@backingInt(node.call.callee)]) orelse return false) {
         .rust2015, .rust2018, .rust2021 => true,
         .rust2024, .blaze => false,
@@ -498,7 +498,7 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
             .closure => {},
             .path => if (comptime @hasDecl(@TypeOf(q.*), "attrs")) {
                 const r = t.resolution[i];
-                if (r == .item and q.kind(r.item.def) == .static and @import("../../items/data.zig").hasAttribute(q, r.item.def, "thread_local"))
+                if (r == .item and q.kind(r.item.def) == .static and @import("../../items/data.zig").hasAttribute(q, r.item.def, .thread_local))
                     return .{ .code = .thread_local_in_constant, .origin = b.expr_origins[i] };
             },
             .format => |x| if (x.args.len != 0) return error.ConstFormatting,
@@ -590,7 +590,7 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
     }
     const const_body = if (sig != null) try @import("../../types/solve/builtin.zig").constBody(q, b.owner) else owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
     // The attribute marks a body the const evaluator replaces.
-    const replaced = if (comptime @hasDecl(@TypeOf(q.*), "attrs")) @import("../../items/data.zig").hasAttribute(q, b.owner, "rustc_do_not_const_check") else false;
+    const replaced = if (comptime @hasDecl(@TypeOf(q.*), "attrs")) @import("../../items/data.zig").hasAttribute(q, b.owner, .rustc_do_not_const_check) else false;
     if (!replaced) if (try constness(c, t, const_body)) |fault| return fault;
     return privacy(ts, q, b, t);
 }

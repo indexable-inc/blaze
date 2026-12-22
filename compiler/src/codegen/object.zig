@@ -360,7 +360,7 @@ fn elf(r: Reader, whole: bool) Error!Object {
         }
     };
     const sections = try r.a.alloc(Section, if (whole) heads.len else 0);
-    for (sections, heads) |*to, h| {
+    for (sections, heads[0..sections.len]) |*to, h| {
         const name = try r.text(names, h.name);
         // Not in memory: names, symbols, relocations, debug data. The rest of what is there is by its flags.
         const kind: Section.Kind = if (h.flags & 2 == 0 or std.mem.eql(u8, name, ".eh_frame")) .ignored else if (h.flags & 0x400 != 0 or std.mem.eql(u8, name, ".gcc_except_table"))

@@ -99,6 +99,14 @@ pub fn judge(ts: ty.Types, q: anytype, env: Term, closures: anytype, subject: Te
     return if (walk.loan) .owed else if (walk.open) .open else .proved;
 }
 
+/// A bound in scope as a body without lifetimes knows it. `T: 'static` holds for each lifetime,
+/// `T: 'a` for one that is not known any more, so the two stay apart.
+pub fn eraseBound(ts: ty.Types, bound: Term) !Term {
+    const k = ts.get(bound);
+    if (k != .outlives_ty or k.outlives_ty.region != Term.re_static) return fold.eraseFree(ts, bound);
+    return ts.make(.{ .outlives_ty = .{ .regions = k.outlives_ty.regions, .ty = try fold.eraseFree(ts, k.outlives_ty.ty), .region = .re_static } });
+}
+
 /// Whether a type can hold a loan. A projection cannot when its arguments do not.
 fn Holds(comptime Q: type, comptime Closures: type) type {
     return struct {

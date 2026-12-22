@@ -36,7 +36,7 @@ pub fn check(q: anytype, member: Def, decl: Def, args: ty.List, projections: any
     }
     if (g.own.len != required_g.own.len) return q.fail(member, "E0049");
     for (g.own, required_g.own) |actual, formal| {
-        if (actual.sort != formal.sort) return q.fail(member, "E0049");
+        if (actual.sort != formal.sort) return q.fail(member, "E0053");
         if (actual.synthetic != formal.synthetic) return q.fail(member, "E0643");
         // No parameter can stand in the type of a constant, so nothing is substituted.
         if (actual.sort == .const_ and try q.typeOf(actual.def) != try q.typeOf(formal.def)) return q.fail(member, "E0053");

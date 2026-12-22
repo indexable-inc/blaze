@@ -120,7 +120,7 @@ pub const Room = struct {
             break :new room;
         };
         if (room.depth == 0) {
-            _ = room.arena.reset(.{ .retain_with_limit = 1 << 20 });
+            _ = room.arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
             // Emptying the interner writes its whole directory, so it happens rarely.
             if (room.local.next_chunk.load(.monotonic) > 64) {
                 const backing = room.local.allocator();

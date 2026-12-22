@@ -1,4 +1,4 @@
-//! tokio = { version = "=1.47.1", default-features = false, features = ["rt", "rt-multi-thread", "sync", "time", "net", "io-util", "fs"] }
+//! tokio = { version = "=1.47.1", features = ["full"] }
 use std::{io, time::Duration};
 use tokio::{fs, io::*, net::{TcpListener, UnixListener, UnixStream}, sync::{Barrier, RwLock, Semaphore, watch}, task, time};
 async fn echo(s: UnixStream) -> io::Result<u64> { let (r, mut w) = s.into_split(); let mut r = BufReader::new(r); let mut l = String::new(); let mut n = 0; while r.read_line(&mut l).await? != 0 { w.write_all(l.to_uppercase().as_bytes()).await?; n += 1; l.clear(); } w.write_u32(n as u32).await?; Ok(n) }

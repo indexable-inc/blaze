@@ -43,7 +43,22 @@ pub const Edge = struct { from: Node, to: Node, guess: bool = false, at: @FieldT
 pub const Rigid = struct { node: Node, placeholder: bool = false, strict: bool = false, thread: bool = false, args: ?Node = null, subject: ?T = null };
 /// The records of `typed.Outlives` whose edges exist.
 pub const Debt = struct { def: Def, need: outlives.Need, args: T };
-pub const Paid = IdMap(Debt, void);
+pub const Paid = std.HashMapUnmanaged(Debt, void, struct {
+    /// `Map` cannot hash a union, and the general hash reads it field by field.
+    pub fn hash(_: @This(), d: Debt) u64 {
+        const payload: u32 = switch (d.need) {
+            .predicate => |i| i,
+            .goal => |t| @backingInt(t),
+            .header, .result => 0,
+        };
+        const Key = struct { def: Def, args: T, payload: u32, tag: u32 };
+        const key: Key = .{ .def = d.def, .args = d.args, .payload = payload, .tag = @backingInt(std.meta.activeTag(d.need)) };
+        return (@import("../../map.zig").Context(Key){}).hash(key);
+    }
+    pub fn eql(_: @This(), x: Debt, y: Debt) bool {
+        return std.meta.eql(x, y);
+    }
+}, std.hash_map.default_max_load_percentage);
 
 /// A lifetime that a closure body and the body around it both know: `'static`,
 /// a rigid node of their common bounds, a hidden region of the closure's type, or a generic type,
@@ -144,6 +159,7 @@ pub fn Constraints(comptime Q: type) type {
         meanings: IdMap(T, T) = .empty,
         lasting: IdMap(T, []const T) = .empty,
         goals: IdMap(T, void) = .empty,
+        sealed: bool = false,
         autos: [2]IdMap(T, bool) = @splat(.empty),
         /// Structs whose fields `implied` has read.
         budget: u32 = 1 << 16,
@@ -155,7 +171,13 @@ pub fn Constraints(comptime Q: type) type {
 
         // Nodes and edges.
 
+        /// How many nodes there are, for tables with a row each. There can be no more after this.
+        pub fn seal(s: *S) u32 {
+            s.sealed = true;
+            return s.nodes;
+        }
         fn node(s: *S) !Node {
+            std.debug.assert(!s.sealed);
             if (s.nodes == 1 << 22) return error.GapRegionCount;
             defer s.nodes += 1;
             return s.nodes;
@@ -1386,10 +1408,10 @@ pub fn Constraints(comptime Q: type) type {
         }
 
         fn prove(s: *S, pred: T, depth: usize) anyerror!void {
+            if ((try s.goals.getOrPut(s.a, pred)).found_existing) return;
             try s.pay(pred);
             const f = s.ts.flags(pred);
             if (!s.thorough and !f.has_infer and !f.has_param and !f.has_region and try s.quiet(pred)) return;
-            if ((try s.goals.getOrPut(s.a, pred)).found_existing) return;
             try s.spend();
             const goal = try s.instantiate(pred, .every);
             switch (s.ts.get(goal)) {
@@ -1827,7 +1849,7 @@ pub fn Constraints(comptime Q: type) type {
         fn copied(s: *S, t: T) !void {
             if (!s.guarded) return;
             switch (s.ts.tag(t)) {
-                .adt, .tuple, .array, .closure, .alias, .pattern => {},
+                .adt, .tuple, .array, .closure, .coroutine_closure, .alias, .pattern => {},
                 else => return,
             }
             if (try s.quiet(t)) return;
@@ -2213,7 +2235,7 @@ pub fn Constraints(comptime Q: type) type {
                 }
                 for (try s.q.predicates(d)) |p| {
                     const bound = try fold.subst(s.ts, p, s.generic);
-                    try erased.append(s.a, .of(.ty, try fold.eraseFree(s.ts, p)));
+                    try erased.append(s.a, .of(.ty, try outlives.eraseBound(s.ts, p)));
                     try preds.append(s.a, bound);
                 }
                 if (s.q.kind(d) == .trait) {
@@ -2267,13 +2289,12 @@ pub fn Constraints(comptime Q: type) type {
         /// The lifetimes that the traits of an object ask of it, which its own bound must outlive.
         fn kept(s: *S, t: T) ![]const T {
             var list: std.ArrayList(T) = .empty;
-            const binds = s.ts.get(t).dynamic.regions != 0;
             for (try s.own(t)) |row| {
                 if (s.ts.tag(row.pred) != .is_trait) continue;
                 for (try s.q.superPredicates(row.def)) |sup| if (s.ts.tag(sup) == .outlives_ty) {
                     const x = s.ts.get(try fold.subst(s.ts, sup, s.ts.get(row.pred).is_trait.args)).outlives_ty;
                     // `for<'x> Tr<'x>` with `trait Tr<'l>: 'l` asks nothing. Nor does one that the object binds.
-                    if (x.ty != t or s.ts.tag(x.region) == .re_bound or binds and x.region != T.re_static) continue;
+                    if (x.ty != t or s.ts.tag(x.region) == .re_bound) continue;
                     try list.append(s.a, x.region);
                 };
             }

@@ -367,7 +367,7 @@ pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: any
         const useful = try a.alloc(bool, arms.len);
         defer a.free(useful);
         if (!try coverage(a, ts, b, t, q, t.expr_ty[@backingInt(node.match.value)], arms, useful, try known(b, ts, t, q, node.match.value, 0)))
-            return .{ .code = .non_exhaustive, .origin = b.expr_origins[i] };
+            return if (node.match.source == .for_) .{ .code = .refutable, .origin = b.pat_origins[@backingInt(arms[0].pat)] } else .{ .code = .non_exhaustive, .origin = b.expr_origins[i] };
     }
     return null;
 }

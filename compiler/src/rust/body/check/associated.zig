@@ -234,13 +234,24 @@ fn boundTraits(c: anytype, env: T, base: T) ![]const Def {
             if (pred == .exists_trait) try set.put(a, pred.exists_trait.trait, {});
         }
     } else {
-        for (c.ts.items(env)) |entry| {
+        // With `T: Own<Owned = U>`, a bound on `T::Owned` is one on `U`.
+        const aliased = for (c.ts.items(env)) |entry| {
             const pred = c.ts.get(entry.term());
             if (pred != .is_trait or pred.is_trait.polarity != .positive) continue;
             const args = c.ts.items(pred.is_trait.args);
-            if (args.len == 0 or args[0].term() != base) continue;
+            if (args.len != 0 and c.ts.tag(args[0].term()) == .alias) break true;
+        } else false;
+        var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, env);
+        for ([_]T{ env, if (aliased) try @import("../../types/solve/bounds.zig").settledBounds(&s) else .no_args }) |list| for (c.ts.items(list)) |entry| {
+            const pred = c.ts.get(entry.term());
+            if (pred != .is_trait or pred.is_trait.polarity != .positive) continue;
+            const args = c.ts.items(pred.is_trait.args);
+            if (args.len == 0) continue;
+            const subject = args[0].term();
+            // `T: Own<Owned = U>, T::Owned: Tr` bounds `U`.
+            if (subject != base and (c.ts.tag(subject) != .alias or try calls.normalized(c, subject) != base)) continue;
             try set.put(a, pred.is_trait.trait, {});
-        }
+        };
     }
     if (comptime @hasDecl(@TypeOf(c.q.*), "superPredicates")) {
         var i: usize = 0;

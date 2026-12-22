@@ -143,7 +143,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                     const foreign = if (q.parent(d)) |owner| q.kind(owner) == .foreign_mod else false;
                     if (foreign and c.ts.tag(t) == .foreign) return;
                     if (q.kind(d) != .assoc_const or q.node(d).item_const.value != .none) try c.require(.sized, t);
-                    if (!foreign and q.node(d) == .item_static) if (!q.node(d).item_static.flags.is_mut and !hasAttribute(q, d, "thread_local")) try c.require(.sync, t);
+                    if (!foreign and q.node(d) == .item_static) if (!q.node(d).item_static.flags.is_mut and !hasAttribute(q, d, .thread_local)) try c.require(.sync, t);
                 },
                 else => unreachable,
             }
@@ -219,7 +219,12 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const body = c.q.node(c.owner).item_fn.body != .none;
             // Without a body nothing passes the values yet.
             if (body and !hasFeature(c.q, c.root(), "unsized_fn_params")) for (tys[0 .. tys.len - 1]) |t| try c.require(.sized, t.term());
-            if (body or foreign) try c.require(.sized, tys[tys.len - 1].term());
+            const output = tys[tys.len - 1].term();
+            if (body and c.ts.tag(output) == .dynamic) {
+                c.refused = true;
+                const err = c.q.report(c.at, .wrong, "E0746");
+                if (err != error.Reported) return err;
+            } else if (body or foreign) try c.require(.sized, output);
         }
 
         fn root(c: *Self) Def {

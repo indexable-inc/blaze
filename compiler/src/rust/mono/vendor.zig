@@ -87,8 +87,8 @@ fn shape(queue: anytype, t: T) !vendor.Shape {
     }
 }
 
-/// The value of an operand if it is a constant, or a local that only ever holds one. A vector counts if
-/// its lanes are equal. `fuel` bounds the locals on the way.
+/// The value of an operand if it is a constant, a local that only ever holds one, or a calculation with such
+/// integers. A vector counts if its lanes are equal. `fuel` bounds the locals on the way.
 fn known(queue: anytype, r: *Rewrite, op: g.Operand, fuel: u32) !?i128 {
     const p = switch (op) {
         .copy, .move => |p| p,
@@ -105,7 +105,10 @@ fn known(queue: anytype, r: *Rewrite, op: g.Operand, fuel: u32) !?i128 {
             return std.mem.readVarInt(u64, lanes[0..n], .little);
         },
     };
-    if (p.path.len != 0 or fuel == 0) return null;
+    // A calculation that checks for overflow makes a pair, and has checked before anyone reads the number in it.
+    const steps = try code.range(g.Projection, r.projections.items, p.path);
+    const first = steps.len == 1 and steps[0] == .field and steps[0].field.index == 0;
+    if ((steps.len != 0 and !first) or fuel == 0) return null;
     var found: ?g.Rvalue = null;
     for (r.blocks) |block| {
         if (block.terminator == .call and block.terminator.call.dest.local == p.local) return null;
@@ -120,7 +123,28 @@ fn known(queue: anytype, r: *Rewrite, op: g.Operand, fuel: u32) !?i128 {
             found = written.value;
         };
     }
-    return switch (found orelse return null) {
+    const value = found orelse return null;
+    if (first != (value == .checked)) return null;
+    return switch (value) {
+        inline .binary, .checked, .unchecked => |x| {
+            const lhs = try known(queue, r, x.lhs, fuel - 1) orelse return null;
+            const rhs = try known(queue, r, x.rhs, fuel - 1) orelse return null;
+            const t = try r.typeOf(x.lhs);
+            const bits = (code.Integer.of(queue.ts, t) catch return null).bits;
+            if (bits > 64) return null;
+            const amount: u7 = @intCast(@mod(rhs, bits));
+            return signed(queue, t, @bitCast(switch (x.op) {
+                .add => lhs + rhs,
+                .sub => lhs - rhs,
+                .mul => lhs *% rhs,
+                .bit_and => lhs & rhs,
+                .bit_or => lhs | rhs,
+                .bit_xor => lhs ^ rhs,
+                .shl => lhs << amount,
+                .shr => lhs >> amount,
+                else => return null,
+            }));
+        },
         .use => |from| try known(queue, r, from, fuel - 1),
         .cast => |x| if (x.kind != .int_to_int) null else try signed(queue, x.ty, @bitCast(try known(queue, r, x.value, fuel - 1) orelse return null)),
         else => null,

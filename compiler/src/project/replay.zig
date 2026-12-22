@@ -21,7 +21,12 @@ fn storeOf(a: A, io: Io, home: S) !?host.images.Store {
 
 /// The programs of the store that a plan asked for. While they are the same, so are the outputs that it got.
 pub const Uses = struct {
-    programs: []const struct { id: [32]u8, by: ?host.images.Compiler } = &.{},
+    programs: []const struct {
+        id: [32]u8,
+        by: ?host.images.Compiler,
+        /// It is there, and what it said is not.
+        without_output: bool = false,
+    } = &.{},
     /// Set when a program was there and its output was not: then any later run can bring it.
     unsettled: ?S = null,
 
@@ -151,8 +156,9 @@ pub const Replay = struct {
         var unsettled = false;
         for (found.scripts, found.outputs) |script, output| if (script) |id| {
             const by = try self.store.compiled(a, id);
-            try programs.append(a, .{ .id = id, .by = by });
-            unsettled = unsettled or (by != null and output == null);
+            const without_output = by != null and output == null;
+            try programs.append(a, .{ .id = id, .by = by, .without_output = without_output });
+            unsettled = unsettled or without_output;
         };
         for (found.macros) |crate| if (crate) |digest| {
             const id = host.images.macroProgram(digest);
