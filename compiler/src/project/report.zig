@@ -229,6 +229,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
         },
         .flow => |code| return w.writeAll(switch (code) {
             .lifetime => "a reference may not live long enough here",
+            .bound => "what this holds while it is suspended does not meet a bound",
             .uninitialized => "this is used before it has a value on every path",
             .moved => "this value was moved before",
             .immutable => "this is assigned twice, or borrowed as `&mut`, but it is not `mut`",

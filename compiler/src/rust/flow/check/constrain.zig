@@ -115,6 +115,8 @@ pub fn Constraints(comptime Q: type) type {
         quiets: IdMap(T, bool) = .empty,
         erasures: IdMap(T, T) = .empty,
         projections: IdMap(T, T) = .empty,
+        /// Those whose value is being looked for, without lifetimes.
+        sought: IdMap(T, void) = .empty,
         fields: IdMap(Part, T) = .empty,
         sources: IdMap(T, []const Row) = .empty,
         lasting: IdMap(T, []const T) = .empty,
@@ -1090,7 +1092,8 @@ pub fn Constraints(comptime Q: type) type {
             }
             if (s.q.kind(tr) == .trait_alias) return s.demand(tr, args, depth + 1);
             if ((try s.q.trait(tr)).flags.auto) {
-                if (!try s.structural(tr, s.ts.items(erased)[0].term(), 0)) try s.lose(&.{args});
+                const auto: @import("auto.zig").Auto(Q) = .{ .a = s.a, .ts = s.ts, .q = s.q, .table = &s.table, .cache = s.cache, .env = s.erased_env, .known = &s.autos, .budget = &s.budget };
+                if (!try auto.holds(tr, s.ts.items(erased)[0].term(), 0)) try s.lose(&.{args});
                 return;
             }
             if (lang) |item| switch (item) {
@@ -1162,84 +1165,20 @@ pub fn Constraints(comptime Q: type) type {
             }
         }
 
-        /// Whether an auto trait holds for a type whatever its lifetimes are.
-        fn structural(s: *S, tr: Def, t: T, depth: usize) anyerror!bool {
-            return s.anyway(tr, try s.ts.list(&.{.of(.ty, t)}), depth);
-        }
-        /// The same for any trait. One that is not auto needs an impl.
-        fn anyway(s: *S, tr: Def, list: T, depth: usize) anyerror!bool {
-            if (depth == 64) return false;
-            const goal = try s.traitGoal(tr, list);
-            const slot = try s.autos.getOrPut(s.a, goal);
-            // A cycle holds when the rest does.
-            if (slot.found_existing) return slot.value_ptr.*;
-            slot.value_ptr.* = true;
-            try s.spend();
-            const answer = try s.regardless(tr, list, depth + 1);
-            try s.autos.put(s.a, goal, answer);
-            return answer;
-        }
-        fn regardless(s: *S, tr: Def, list: T, depth: usize) !bool {
-            const t = s.ts.items(list)[0].term();
-            const auto = (try s.q.trait(tr)).flags.auto;
-            if (auto) switch (s.ts.get(t)) {
-                .prim, .arbitrary_int, .fn_def, .fn_ptr, .param, .alias, .dynamic, .foreign, .err => return true,
-                else => {},
-            };
-            const snap = s.table.snapshot();
-            defer s.table.rollback(snap);
-            var solver = Solver.init(s.q, &s.table, s.cache, s.erased_env);
-            const found = solver.selectImpl(tr, list) catch |err| return if (err == error.OutOfMemory) err else false;
-            if (found) |inst| {
-                const args = try s.table.resolve(inst.args);
-                if (s.ts.flags(args).has_infer) return false;
-                const imp = try s.q.impl(inst.def);
-                var seen: outlives.Repeats = .{ .ts = s.ts };
-                _ = try seen.visit(imp.trait.?.args);
-                if (seen.sensitive) return false;
-                for (try s.q.predicates(inst.def)) |p| switch (s.ts.get(p)) {
-                    .is_trait => |v| {
-                        if (s.q.langOf(v.trait)) |item| if (item == .sized or item == .meta_sized or item == .pointee_sized) continue;
-                        const inner = try s.erase(try fold.subst(s.ts, v.args, args));
-                        // The solver proved it, and it names nothing that a lifetime could change.
-                        if (v.regions == 0 and !s.ts.flags(inner).has_param and try s.quiet(inner)) continue;
-                        if (v.regions != 0 or !try s.anyway(v.trait, inner, depth)) return false;
-                    },
-                    .const_has_type => {},
-                    else => return false,
-                };
-                return true;
-            }
-            if (!auto) return false;
-            switch (s.ts.get(t)) {
-                .adt => |v| {
-                    const info = try s.q.adt(v.def);
-                    if (info.flags.phantom_data) return s.each(tr, v.args, depth);
-                    for (info.variants) |variant| for (variant.fields) |f| {
-                        const ft = try s.erase(try fold.subst(s.ts, try s.q.typeOf(f), v.args));
-                        if (!try s.structural(tr, ft, depth)) return false;
-                    };
-                    return true;
-                },
-                .tuple => |v| return s.each(tr, v.elems, depth),
-                .closure => |v| return s.each(tr, try fold.subst(s.ts, (try s.q.callable(v.def)).captures, v.args), depth),
-                .coroutine => |v| return s.each(tr, try fold.subst(s.ts, try s.q.held(v.def), v.args), depth),
-                inline .slice, .array => |v| return s.structural(tr, v.elem, depth),
-                inline .ref, .ptr, .pattern, .via => |v| return s.structural(tr, v.ty, depth),
-                else => return false,
-            }
-        }
-        fn each(s: *S, tr: Def, list: T, depth: usize) !bool {
-            for (s.ts.items(list)) |arg| if (arg.sort == .ty and !try s.structural(tr, try s.erase(arg.term()), depth)) return false;
-            return true;
-        }
         /// The value of a projection, or itself when nothing more is known.
         fn project(s: *S, t: T) anyerror!T {
             const slot = try s.projections.getOrPut(s.a, t);
             if (slot.found_existing) return slot.value_ptr.*;
             slot.value_ptr.* = t;
             try s.spend();
-            const out = try s.value(t);
+            // The impl can take the value from this projection again, through `where F: FnMut(A) -> R`
+            // and a bound that says `R` is the projection. It stands for itself, and each round gives
+            // it new lifetimes: the ones that it came with are what the body says.
+            const bare = try s.erase(t);
+            if ((try s.sought.getOrPut(s.a, bare)).found_existing) return t;
+            defer _ = s.sought.remove(bare);
+            const found = try s.value(t);
+            const out = if (found != t and try s.erase(found) == bare) t else found;
             try s.projections.put(s.a, t, out);
             const alias = s.ts.get(t).alias;
             // Types keep it as itself where a bound such as `Self: Sub` hides the impl. All that they

@@ -443,7 +443,7 @@ const Analysis = struct {
                         try self.operand(m.found);
                     },
                     .invalid_enum => |op| try self.operand(op),
-                    .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed_after_return, .resumed_after_panic, .resumed_after_drop => {},
+                    .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed => {},
                 }
                 self.unwind(v.unwind);
             },

@@ -39,7 +39,7 @@ pub fn classify(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !Class {
         .tuple => {
             return if (registerTuple(ts, table, t)) .pair else .memory;
         },
-        .adt, .closure => {
+        .adt, .closure, .coroutine => {
             const rec = try records.lookup(table, t);
             if (rec.emptyRecord()) return .none;
             if (rec.enumeration) |e| return if (e.memory) .memory else if (e.words() == 2) .pair else .word;
@@ -55,7 +55,7 @@ pub fn classify(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !Class {
 
 pub fn inMemory(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !bool {
     return switch (ts.tag(t)) {
-        .array, .tuple, .adt, .closure => try classify(ts, table, t) == .memory,
+        .array, .tuple, .adt, .closure, .coroutine => try classify(ts, table, t) == .memory,
         else => false,
     };
 }
@@ -104,7 +104,7 @@ pub fn read(c: *C, op: g.Operand) !Value {
 
 fn composite(ts: ty.Types, t: ty.Ty) bool {
     return switch (ts.tag(t)) {
-        .adt, .closure, .tuple, .array => true,
+        .adt, .closure, .coroutine, .tuple, .array => true,
         else => false,
     };
 }
@@ -156,14 +156,14 @@ pub fn store(c: *C, t: ty.Ty, at: V, offset: u64, value: Value) !void {
             return arrays.copyBytes(c, base, src, info.size);
         },
         .word => |v| {
-            if (tag != .adt and tag != .closure) return (try places.Home.init(c, t, base, 0)).store(c.b, v);
+            if (!records.nominal(c.ts, t)) return (try places.Home.init(c, t, base, 0)).store(c.b, v);
             const rec = try records.lookup(c.records, t);
             if (rec.enumeration) |e| return enums.store(c, e, base, .{ .lo = v, .hi = ssa.NONE });
             return (try records.fieldHome(c, rec, base, 0)).store(c.b, v);
         },
         .pair => |p| {
             const rec = switch (tag) {
-                .adt, .closure, .tuple => try records.lookup(c.records, t),
+                .adt, .closure, .coroutine, .tuple => try records.lookup(c.records, t),
                 else => {
                     try c.b.store64(base, p.lo, 0);
                     return c.b.store64(base, p.hi, 8);
@@ -208,7 +208,7 @@ pub fn layoutOf(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !layout.La
         .prim, .arbitrary_int => layout.widths.scalar(ts, t),
         .fn_def => .{},
         .array => arrays.shape(ts, table, t),
-        .adt, .closure => (try records.lookup(table, t)).info,
+        .adt, .closure, .coroutine => (try records.lookup(table, t)).info,
         .tuple => (try records.lookup(table, t)).info,
         else => if (slices.fat(ts, table, t)) .{ .size = 16, .alignment = 8 } else blk: {
             const n = try places.width(ts, t, table);

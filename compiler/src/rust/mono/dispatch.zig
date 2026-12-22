@@ -12,6 +12,7 @@ const Worker = items.CrateDatabase.Worker;
 const Solver = solving.solve.Solver(*Worker);
 const intrinsics = @import("intrinsics.zig");
 const Interface = @import("../code/virtual.zig").Interface;
+const callable = @import("callable.zig");
 const Symbol = struct { name: ids.Symbol, kind: enum { hook, internal, exported } };
 
 /// `def` is none when the program defines the symbol twice.
@@ -80,7 +81,7 @@ pub const Dispatch = struct {
     /// Std links one runtime for each thing a panic can do, and both define the same symbols.
     /// The runtime itself says which it is, in the feature that its users must name.
     fn panicRuntime(q: *Worker, crate: anytype, panic: anytype) !enum { none, chosen, other } {
-        const root = crate.table.root;
+        const root = crate.rootModule() orelse return .none;
         if (!has(q, root, "panic_runtime")) return .none;
         const feature = items_data.feature(q, root, "unstable") orelse return error.GapPanicRuntime;
         return if (std.mem.eql(u8, feature, switch (panic) {
@@ -225,7 +226,11 @@ pub const Dispatch = struct {
                 return key;
             }
         }
-        if (try @import("callable.zig").find(queue, key)) return key;
+        if (try callable.resumed(queue, key)) |own| {
+            try self.resolved.put(queue.a, key, own);
+            return own;
+        }
+        if (try callable.find(queue, key)) return key;
         if (queue.q.kind(f.def) != .assoc_fn) return self.internal(queue, key);
         const owner = queue.q.parent(f.def) orelse return error.MissingMethodOwner;
         if (queue.q.kind(owner) != .trait) return key;
@@ -362,7 +367,11 @@ pub fn assertions(queue: anytype, b: g.Body, depth: u32) !?*Assertions {
                 .bit_xor, .bit_and, .bit_or, .eq, .lt, .le, .ne, .ge, .gt, .cmp, .offset => return error.InvalidOverflowCheck,
             },
             .invalid_enum => return error.GapInvalidValuePanic,
-            .resumed_after_return, .resumed_after_drop, .resumed_after_panic => return error.GapResumePanic,
+            .resumed => |ended| switch (ended) {
+                .task_returned => queue.q.lang(.panic_const_async_fn_resumed),
+                .task_panicked => queue.q.lang(.panic_const_async_fn_resumed_panic),
+                .gen_panicked => queue.q.lang(.panic_const_gen_fn_none_panic),
+            },
         } orelse return error.GapPanicRuntime;
         const ts = queue.ts;
         var key = try ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });

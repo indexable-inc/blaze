@@ -23,7 +23,9 @@ fn address(comptime target: abi.Target, routine: soft.Routine) usize {
             const R = Zig(s.result);
             const A = Zig(s.args[0]);
             // The linked copy follows the host. The wrapper follows the target.
-            const F = if (s.args.len == 1) fn (A) callconv(.c) R else fn (A, A) callconv(.c) R;
+            const LA = Linked(A, R);
+            const LR = Linked(R, A);
+            const F = if (s.args.len == 1) fn (LA) callconv(.c) LR else fn (LA, LA) callconv(.c) LR;
             const linked = if (r == .__floatuntitf and host.cpu.arch == .x86_64 and host.os.tag == .windows) struct {
                 // Zig's copy takes this one integer as two words there.
                 fn call(x: u128) R {
@@ -33,15 +35,21 @@ fn address(comptime target: abi.Target, routine: soft.Routine) usize {
             }.call else @extern(*const F, .{ .name = @tagName(r) });
             const wrapper = struct {
                 fn one(x: native.Passed(A)) callconv(cc) native.Returned(R, target) {
-                    return native.as(native.Returned(R, target), linked(native.as(A, x)));
+                    return native.as(native.Returned(R, target), native.as(R, linked(native.as(LA, native.as(A, x)))));
                 }
                 fn two(x: native.Passed(A), y: native.Passed(A)) callconv(cc) native.Returned(R, target) {
-                    return native.as(native.Returned(R, target), linked(native.as(A, x), native.as(A, y)));
+                    return native.as(native.Returned(R, target), native.as(R, linked(native.as(LA, native.as(A, x)), native.as(LA, native.as(A, y)))));
                 }
             };
             return if (s.args.len == 1) @intFromPtr(&wrapper.one) else @intFromPtr(&wrapper.two);
         },
     };
+}
+/// How the linked copy takes or returns a T. On an x86-64 Mac, Apple's convention for these routines
+/// puts an f16 in an integer register, unless the other format is f128.
+fn Linked(comptime T: type, comptime other: type) type {
+    if (T == f16 and other != f128 and host.cpu.arch == .x86_64 and host.os.tag.isDarwin()) return u16;
+    return if (T == f16) native.Passed(T) else T;
 }
 fn Zig(comptime prim: ty.Prim) type {
     for (all) |T| if (std.mem.eql(u8, @typeName(T), @tagName(prim))) return T;
@@ -120,7 +128,7 @@ fn compute(comptime op: []const u8, comptime R: type, x: anytype, y: @TypeOf(x))
     if (comptime std.mem.eql(u8, op, "neg")) return -x;
     if (comptime std.mem.eql(u8, op, "cast")) {
         if (comptime !isFloat(A)) return @floatFromInt(x);
-        return if (comptime isFloat(R)) @floatCast(x) else std.math.lossyCast(R, x);
+        return if (comptime isFloat(R)) @import("../code/scalar_eval.zig").cast(R, x) else std.math.lossyCast(R, x);
     }
     return switch (comptime std.meta.stringToEnum(g.BinaryOp, op) orelse unreachable) {
         .add => x + y,
@@ -162,8 +170,6 @@ fn value(comptime T: type, rng: std.Random, i: usize) T {
 }
 
 test "rust.code soft floats agree with the evaluator and with Zig" {
-    // As in convention.zig.
-    if (@import("builtin").zig_backend == .stage2_x86_64) return error.SkipZigTest;
     if (native.callable.len == 0) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

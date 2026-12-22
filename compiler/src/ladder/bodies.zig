@@ -198,6 +198,7 @@ const Lane = struct {
         const r = &l.results[target.def.crate];
         l.q.current = root.options.id;
         _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        l.q.why = null;
         const prior = l.q.faults.items.len;
         const typed = r.flow.typed;
         const paid = r.bodies.instructions + r.flow.instructions;
@@ -214,7 +215,7 @@ const Lane = struct {
                 break :blk l.q.faults.items[prior].reason;
             } else blk: {
                 mark = .blocked;
-                break :blk "uses a refused item";
+                break :blk try keys.waits(l.scratch.allocator(), l.q.why);
             },
             else => blk: {
                 mark = .of(.of(err));
@@ -398,6 +399,64 @@ test "rust.body rust.session body and flow measurements share one database and s
     try t.expectEqual(1, r.flow.done());
     try t.expectEqual(1, r.rows.bad.items.len);
     try t.expectEqualDeep(ledger.Row{ .key = keys.made[0].?[2], .rung = .bodies, .mark = .wrong, .path = "sample::bad", .reason = "mismatched_types", .file = "lib.rs", .line = 3, .detail = "42u8 [u8 / bool]" }, r.rows.bad.items[0]);
+}
+
+test "rust.body rust.session a row that waits for a refused item says why" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Source = struct {
+        fn read(_: A, file: Str) !Str {
+            if (std.mem.eql(u8, file, "library")) return
+            \\#![no_core]
+            \\#[lang="sized"] pub trait Sized {}
+            \\pub struct G<T> { pub x: T }
+            \\pub struct Low { pub x: G }
+            ;
+            return
+            \\#![no_core] use library::{G, Low};
+            \\pub struct Unnamed { x: Missing }
+            \\pub struct Own { x: G<i32, i32, i32> }
+            \\pub fn first(w: Own) { w.x; }
+            \\pub fn second(w: Own) { w.x; }
+            \\pub fn third(w: Low) { w.x; }
+            \\pub fn fourth(w: Low) { w.x; }
+            \\pub fn fifth(w: Unnamed) { w.x; }
+            ;
+        }
+    };
+    var low = try rust.session.Session.init(a, &.{});
+    const library = try low.add(.{ .symbols = low.symbols, .id = @fromBackingInt(0), .name = "library", .file = "library", .read = Source.read, .edition = .rust2021 });
+    var base = try low.queries(1);
+    var reader = base.worker(a, 0);
+    try reader.buildIndex();
+    rust.body.stored.release(&reader);
+    defer rust.body.stored.dismiss(&base);
+    var high = try rust.session.Session.init(a, &.{library});
+    high.base = &base;
+    _ = try high.add(.{ .symbols = high.symbols, .id = @fromBackingInt(1), .name = "program", .file = "program", .read = Source.read, .edition = .rust2021, .deps = &.{.{ .name = "library", .crate = library }} });
+    var db = try high.queries(1);
+    var r: names.Result = .{};
+    const targets = [_]?*names.Result{ null, &r };
+    try @import("items.zig").score(&high, &db, a, t.allocator, &targets, .items, .{}, &.{});
+    var keys = try Keys.init(a, db.crates, &.{});
+    try keys.make(1);
+    try score(&high, &db, a, t.allocator, &targets, true, .{}, &keys);
+    errdefer for (r.rows.bad.items) |row| std.debug.print("{t} {t} {s}: {s}\n", .{ row.rung, row.mark, row.path, row.reason });
+    var waiting: usize = 0;
+    for (r.rows.bad.items) |row| {
+        try t.expect(!std.mem.eql(u8, row.reason, @import("keys.zig").unexplained));
+        if (row.rung != .bodies or !std.mem.startsWith(u8, row.reason, "blocked by items: ")) continue;
+        waiting += 1;
+        try t.expectEqual(.blocked, row.mark);
+        try t.expectEqualStrings("blocked by items: E0107 (field/field)", row.reason);
+    }
+    try t.expectEqual(4, waiting);
+    // The plan counts one cause because the item's own row has the same words.
+    for (r.rows.bad.items) |row| {
+        if (row.rung == .items and row.mark == .wrong and std.mem.eql(u8, row.reason, "E0107 (field/field)")) break;
+    } else return error.CauseWithoutRow;
 }
 
 test "rust.body rust.mono scores, closures and instances check each body once" {
