@@ -1,0 +1,1170 @@
+//! Prints a syntax tree as Rust source. The text parses back to the same tree.
+//! With `edits`, a node prints as what the edit makes of it.
+//! With a crate, a local macro call prints as its output, `mod x;` as the file's
+//! items, a dependency as a module, and cfg'd-out nodes not at all: one file that
+//! needs neither the package nor its macros.
+const std = @import("std");
+const t = @import("../rust/syntax/tree.zig");
+const tt = @import("../rust/names/tt.zig");
+const names = @import("../rust/names/crate.zig");
+const defs = @import("../rust/names/defs.zig");
+const ids = @import("../rust/ids.zig");
+const Tag = @import("../rust/syntax/tokens.zig").Tag;
+const A = std.mem.Allocator;
+const S = []const u8;
+const I = t.Index;
+
+/// What becomes of a node. `child` prints its n-th child of the same class.
+pub const Edit = union(enum) { keep, drop, text: S, child: I };
+
+/// The crates that become one file, and where each is found in it.
+pub const Flat = struct {
+    /// Crates below this number stay crates: the pinned library.
+    base: usize,
+    root: ids.Crate,
+    /// Module path of each crate number above `base`.
+    paths: []const S,
+    owners: *const std.AutoHashMapUnmanaged(defs.Place, ids.Def),
+    crate: *const names.Crate,
+    /// Every crate above `base`.
+    crates: []const *const names.Crate,
+
+    fn home(f: Flat, c: ids.Crate) ?S {
+        const i = @backingInt(c);
+        return if (i < f.base) null else f.paths[i - f.base];
+    }
+};
+
+const Error = error{ OutOfMemory, WriteFailed, InvalidTree, UnprintableConstruct };
+
+pub const Render = struct {
+    a: A,
+    out: std.ArrayList(u8) = .empty,
+    tree: *const t.Tree,
+    view: tt.View,
+    buffer: ids.Buffer = @fromBackingInt(0),
+    edits: ?[]const Edit = null,
+    flat: ?Flat = null,
+    /// Where the name of `want` landed.
+    want: ?defs.Place = null,
+    at: ?usize = null,
+    depth: usize = 0,
+    /// Bindings that a macro made, printed so far: raw tokens have no resolution.
+    made: std.AutoHashMapUnmanaged(Made, void) = .empty,
+
+    const Made = struct { name: ids.Symbol, context: ids.Context };
+
+    pub fn init(a: A, tree: *const t.Tree, view: tt.View) Render {
+        return .{ .a = a, .tree = tree, .view = view };
+    }
+
+    fn w(r: *Render, s: S) Error!void {
+        try r.out.appendSlice(r.a, s);
+    }
+
+    fn line(r: *Render) Error!void {
+        try r.w("\n");
+        try r.out.appendNTimes(r.a, ' ', r.depth * 4);
+    }
+
+    fn word(r: *Render, tok: anytype) Error!void {
+        const i: u32 = @backingInt(tok);
+        if (r.view.tokens.tags[i] == .raw_ident) try r.w("r#");
+        try r.w(r.view.word(i));
+    }
+
+    /// One name per expansion, or two macro locals with one spelling would meet.
+    fn local(r: *Render, view: tt.View, tok: t.Token) Error!void {
+        const i: u32 = @backingInt(tok);
+        if (view.tokens.tags[i] == .raw_ident) try r.w("r#");
+        try r.w(view.word(i));
+        const ctx = view.tokens.context(i);
+        if (ctx != .root) try r.w(try std.fmt.allocPrint(r.a, "_{d}", .{@backingInt(ctx)}));
+    }
+
+    fn madeName(r: *const Render, tok: t.Token) bool {
+        return r.flat != null and r.view.tokens.context(@backingInt(tok)) != .root;
+    }
+
+    fn binding(r: *Render, n: I, tok: t.Token) Error!void {
+        if (!r.madeName(tok)) return r.word(tok);
+        // A constant or a unit struct keeps its name.
+        if (r.flat.?.crate.path(.{ .buffer = r.buffer, .node = n })) |p| if (p.res != .local) return r.word(tok);
+        const i: u32 = @backingInt(tok);
+        try r.made.put(r.a, .{ .name = r.view.tokens.text[i], .context = r.view.tokens.context(i) }, {});
+        try r.local(r.view, tok);
+    }
+
+    /// Prints a one-name path that means a binding which a macro made.
+    fn madeBinding(r: *Render, n: I) Error!bool {
+        const f = r.flat orelse return false;
+        const res = f.crate.path(.{ .buffer = r.buffer, .node = n }) orelse return false;
+        if (res.res != .local) return false;
+        const p = res.res.local;
+        const tree = f.crate.ast(p.buffer);
+        if (tree.tag(p.node) != .pat_bind) return false;
+        const tok = tree.as(.pat_bind, p.node).name;
+        const view = f.crate.view(p.buffer);
+        if (view.tokens.context(@backingInt(tok)) == .root) return false;
+        try r.local(view, tok);
+        return true;
+    }
+
+    fn name(r: *Render, n: I, tok: t.Token) Error!void {
+        if (r.want) |p| if (p.node == n and p.buffer == r.buffer) {
+            r.at = r.out.items.len;
+        };
+        try r.word(tok);
+    }
+
+    fn edit(r: *const Render, n: I) Edit {
+        const e = r.edits orelse return .keep;
+        return e[@backingInt(n)];
+    }
+
+    fn gone(r: *const Render, n: I) bool {
+        if (n == .none or r.edit(n) == .drop) return true;
+        const f = r.flat orelse return false;
+        if (!f.crate.active(.{ .buffer = r.buffer, .node = n })) return true;
+        return switch (r.tree.tag(n)) {
+            .item_use => r.gone(r.tree.as(.item_use, n).tree),
+            .use_tree => r.importsMacro(n),
+            else => false,
+        };
+    }
+
+    /// Its calls are printed as what they expand to, and a macro that is not
+    /// exported has no path in the one module tree.
+    fn importsMacro(r: *const Render, n: I) bool {
+        const f = r.flat.?;
+        if (r.tree.as(.use_tree, n).kind != .simple) return false;
+        const res = f.crate.path(.{ .buffer = r.buffer, .node = n }) orelse return false;
+        if (res.res != .def) return false;
+        const i = @backingInt(res.res.def.owner());
+        return i >= f.base and f.crates[i - f.base].row(res.res.def).kind == .macro;
+    }
+
+    fn list(r: *Render, l: t.List, sep: S) Error!void {
+        var some = false;
+        for (r.tree.list(l)) |n| if (!r.gone(n)) {
+            if (some) try r.w(sep);
+            some = true;
+            try r.node(n);
+        };
+    }
+
+    fn count(r: *const Render, l: t.List) usize {
+        var n: usize = 0;
+        for (r.tree.list(l)) |x| n += @intFromBool(!r.gone(x));
+        return n;
+    }
+
+    /// A one-tuple keeps its comma.
+    fn tuple(r: *Render, l: t.List) Error!void {
+        try r.w("(");
+        try r.list(l, ", ");
+        if (r.count(l) == 1) try r.w(",");
+        try r.w(")");
+    }
+
+    fn opt(r: *Render, before: S, n: I) Error!void {
+        if (r.gone(n)) return;
+        try r.w(before);
+        try r.node(n);
+    }
+
+    fn optWord(r: *Render, tok: t.OptToken, after: S) Error!void {
+        if (tok == .none) return;
+        try r.word(tok);
+        try r.w(after);
+    }
+
+    fn lines(r: *Render, l: t.List, end: S) Error!void {
+        r.depth += 1;
+        for (r.tree.list(l)) |n| if (!r.gone(n)) {
+            try r.line();
+            try r.node(n);
+            try r.w(end);
+        };
+        r.depth -= 1;
+        try r.line();
+    }
+
+    fn eq(r: *const Render, tok: t.Token, s: S) bool {
+        return std.mem.eql(u8, r.view.word(@backingInt(tok)), s);
+    }
+
+    /// Tokens nobody parsed, with the crates in them renamed.
+    fn range(r: *Render, x: t.Range) Error!void {
+        const tags = r.view.tokens.tags;
+        var last: Tag = .eof;
+        for (@backingInt(x.start)..@backingInt(x.end)) |k| {
+            const i: u32 = @intCast(k);
+            const tag = tags[i];
+            if (tag == .open_none or tag == .close_none or tag == .doc_outer or tag == .doc_inner) continue;
+            const glue = switch (tag) {
+                .comma, .semi, .dot, .r_paren, .r_bracket, .question => last != .comma,
+                .colon_colon, .l_paren, .l_bracket => tt.ident(last) or last == .bang or last == .colon_colon or last == .gt,
+                .bang => tt.ident(last) and i + 1 < tags.len and tags[i + 1] != .eq,
+                else => last == .l_paren or last == .l_bracket or last == .colon_colon or last == .dot or last == .dollar,
+            };
+            // `$` binds to a name; two other marks stay apart, as `> >=` must.
+            if (last != .eof and !glue) try r.w(" ");
+            const next: Tag = if (i + 1 < @backingInt(x.end)) tags[i + 1] else .eof;
+            if (tag == .kw_crate) try r.crateWord(i) else if (next == .colon_colon and last != .colon_colon and last != .dot and last != .dollar and r.dependency(i) != null) {
+                try r.w(r.dependency(i).?);
+            } else if (last != .dot and r.made.contains(.{ .name = r.view.tokens.text[i], .context = r.view.tokens.context(i) })) {
+                try r.local(r.view, @fromBackingInt(i));
+            } else try r.word(@as(t.Token, @fromBackingInt(i)));
+            last = tag;
+        }
+    }
+
+    fn dependency(r: *const Render, i: u32) ?S {
+        const f = r.flat orelse return null;
+        for (f.crate.options.deps) |d| {
+            if (std.mem.eql(u8, d.name, r.view.word(i))) return f.home(d.crate.options.id);
+        }
+        return null;
+    }
+
+    fn crateWord(r: *Render, i: u32) Error!void {
+        const f = r.flat orelse return r.w("crate");
+        const ctx = @backingInt(r.view.tokens.context(i));
+        const of = if (ctx != 0 and ctx <= f.crate.contexts.items.len) f.crate.contexts.items[ctx - 1].owner() else f.crate.options.id;
+        try r.w(f.home(of) orelse "::std");
+    }
+
+    fn attr(r: *Render, n: I, inner: bool) Error!void {
+        const x = r.tree.as(.attr, n);
+        const first = r.tree.list(r.tree.as(.path, x.path).segments)[0];
+        if (r.flat != null) {
+            const s = r.view.word(@backingInt(r.tree.token(first)));
+            for (kept) |k| {
+                if (std.mem.eql(u8, k, s)) break;
+            } else if (!std.mem.startsWith(u8, s, "rustc_")) return;
+        }
+        try r.w(if (inner) "#![" else "#[");
+        if (x.is_unsafe == .yes) try r.w("unsafe(");
+        try r.node(x.path);
+        if (x.args.start != x.args.end) {
+            if (r.view.tokens.tags[@backingInt(x.args.start)] == .eq) try r.w(" ");
+            try r.range(x.args);
+        }
+        if (x.is_unsafe == .yes) try r.w(")");
+        try r.w("]");
+        if (inner) try r.line() else try r.w(" ");
+    }
+
+    /// What decides meaning. Lints, documentation and code generation hints go.
+    const kept = [_]S{ "derive", "repr", "default", "non_exhaustive", "no_std", "no_core", "feature", "recursion_limit", "no_implicit_prelude", "macro_use", "macro_export", "lang", "fundamental", "target_feature", "may_dangle", "marker", "const_trait" };
+
+    fn attrs(r: *Render, owner: I, l: t.List) Error!void {
+        if (r.flat) |f| if (f.owners.get(.{ .buffer = r.buffer, .node = owner })) |d| {
+            // After cfg_attr. A derive's own output can hold one, in another buffer.
+            for (f.crate.attrs(d)) |p| if (p.buffer == r.buffer) {
+                if (r.tree.tag(p.node) == .attr) try r.attr(p.node, owner == .none);
+            };
+            return;
+        };
+        for (r.tree.list(l)) |n| if (!r.gone(n) and r.tree.tag(n) == .attr) try r.attr(n, owner == .none);
+    }
+
+    fn output(r: *Render, call: I, path: I) ?defs.Place {
+        const f = r.flat orelse return null;
+        const place: defs.Place = .{ .buffer = r.buffer, .node = call };
+        const out = f.crate.output(place) orelse return null;
+        if (f.crate.proc(place) != null) return out;
+        const res = f.crate.path(.{ .buffer = r.buffer, .node = path }) orelse return null;
+        if (res.res != .def or f.home(res.res.def.owner()) == null) return null;
+        return out;
+    }
+
+    const Mark = struct { tree: *const t.Tree, view: tt.View, buffer: ids.Buffer };
+    fn enter(r: *Render, b: ids.Buffer) Mark {
+        const m: Mark = .{ .tree = r.tree, .view = r.view, .buffer = r.buffer };
+        const c = r.flat.?.crate;
+        r.tree = c.ast(b);
+        r.view = c.view(b);
+        r.buffer = b;
+        return m;
+    }
+    fn leave(r: *Render, m: Mark) void {
+        r.tree = m.tree;
+        r.view = m.view;
+        r.buffer = m.buffer;
+    }
+
+    fn invocation(r: *Render, path: I, args: t.Range, open: t.Token) Error!void {
+        try r.node(path);
+        try r.w("!");
+        const tag = r.view.tokens.tags[@backingInt(open)];
+        try r.w(if (tag == .l_paren) "(" else if (tag == .l_bracket) "[" else " { ");
+        try r.range(args);
+        try r.w(if (tag == .l_paren) ")" else if (tag == .l_bracket) "]" else " }");
+    }
+
+    fn macro(r: *Render, n: I, path: I, args: t.Range, open: t.Token, l: S, e: S) Error!void {
+        const out = r.output(n, path) orelse return r.invocation(path, args, open);
+        const m = r.enter(out.buffer);
+        defer r.leave(m);
+        try r.w(l);
+        try r.node(out.node);
+        try r.w(e);
+    }
+
+    fn statements(r: *Render, l: t.List, last_semi: bool) Error!void {
+        const all = r.tree.list(l);
+        for (all, 0..) |n, i| if (!r.gone(n)) {
+            try r.line();
+            try r.node(n);
+            if (last_semi and i + 1 == all.len and r.tree.tag(n) == .stmt_expr) try r.w(";");
+        };
+    }
+
+    fn block(r: *Render, n: I) Error!void {
+        const x = r.tree.as(.block, n);
+        if (x.label != .none) {
+            try r.word(x.label);
+            try r.w(": ");
+        }
+        try r.w(switch (x.kind) {
+            .plain => "{",
+            .unsafe_ => "unsafe {",
+            .const_ => "const {",
+            .async_ => "async {",
+            .async_move => "async move {",
+            .gen => "gen {",
+            .gen_move => "gen move {",
+            .async_gen => "async gen {",
+            .async_gen_move => "async gen move {",
+            .try_ => "try {",
+        });
+        if (r.count(x.stmts) != 0) {
+            r.depth += 1;
+            try r.statements(x.stmts, false);
+            r.depth -= 1;
+            try r.line();
+        }
+        try r.w("}");
+    }
+
+    fn generics(r: *Render, n: I) Error!void {
+        if (n == .none) return;
+        const x = r.tree.as(.generics, n);
+        if (r.count(x.params) == 0) return;
+        try r.w("<");
+        try r.list(x.params, ", ");
+        try r.w(">");
+    }
+
+    fn where(r: *Render, n: I) Error!void {
+        if (n == .none) return;
+        const x = r.tree.as(.generics, n);
+        if (r.count(x.where_) == 0) return;
+        try r.w(" where ");
+        try r.list(x.where_, ", ");
+    }
+
+    fn binder(r: *Render, l: t.List) Error!void {
+        if (r.count(l) == 0) return;
+        try r.w("for<");
+        try r.list(l, ", ");
+        try r.w("> ");
+    }
+
+    fn vis(r: *Render, n: I) Error!void {
+        if (r.gone(n)) return;
+        try r.node(n);
+        try r.w(" ");
+    }
+
+    fn colon(r: *Render, l: t.List) Error!void {
+        if (r.count(l) == 0) return;
+        try r.w(": ");
+        try r.list(l, " + ");
+    }
+
+    fn flags(r: *Render, f: anytype, comptime order: []const struct { S, S }) Error!void {
+        inline for (order) |x| if (@field(f, x[0])) try r.w(x[1] ++ " ");
+    }
+
+    fn pathNode(r: *Render, n: I, expr: bool) Error!void {
+        const x = r.tree.as(.path, n);
+        const segs = r.tree.list(x.segments);
+        if (x.global == .expected) {
+            try r.w(".");
+            for (segs) |s| try r.word(r.tree.token(s));
+            return;
+        }
+        if (segs.len == 1 and x.qself == .none and try r.madeBinding(n)) return;
+        var first: usize = 0;
+        if (x.qself != .none) {
+            try r.w("<");
+            try r.node(x.qself);
+            if (x.trait_len != 0) {
+                try r.w(" as ");
+                try r.segments(segs[0..x.trait_len], x.global == .yes, false);
+            }
+            try r.w(">::");
+            first = x.trait_len;
+        }
+        try r.segments(segs[first..], x.qself == .none and x.global == .yes, expr);
+    }
+
+    fn segments(r: *Render, segs: []const I, global: bool, expr: bool) Error!void {
+        for (segs, 0..) |s, i| {
+            const tok = r.tree.token(s);
+            const k: u32 = @backingInt(tok);
+            if (i != 0) try r.w("::") else if (global and r.dependency(k) == null) try r.w("::");
+            if (i == 0 and r.view.tokens.tags[k] == .kw_crate) {
+                try r.crateWord(k);
+            } else if (i == 0 and (segs.len > 1 or global) and r.dependency(k) != null) {
+                try r.w(r.dependency(k).?);
+            } else try r.word(tok);
+            const args = r.tree.as(.segment, s).args;
+            if (r.gone(args)) continue;
+            if (expr and r.tree.tag(args) == .angle_args) try r.w("::");
+            try r.node(args);
+        }
+    }
+
+    /// The items a module file or a macro call stands for.
+    fn module(r: *Render, n: I, b: ids.Buffer) Error!void {
+        const m = r.enter(b);
+        defer r.leave(m);
+        if (r.tree.tag(n) != .root) return r.node(n);
+        for (r.tree.list(r.tree.as(.root, n).items)) |i| if (!r.gone(i)) {
+            try r.line();
+            try r.node(i);
+        };
+    }
+
+    fn file(r: *Render, n: I) ?ids.Buffer {
+        const f = r.flat orelse return null;
+        const c = f.crate;
+        const d = f.owners.get(.{ .buffer = r.buffer, .node = n }) orelse return null;
+        for (c.children(d)) |child| {
+            var b = c.row(child).place.buffer;
+            while (c.sources()[@backingInt(b)].from == .call) b = c.sources()[@backingInt(b)].from.call.buffer;
+            if (b != r.buffer) return b;
+        }
+        return null;
+    }
+
+    pub fn root(r: *Render) Error!void {
+        const x = r.tree.as(.root, .none);
+        try r.attrs(.none, x.attrs);
+        for (r.tree.list(x.items)) |n| if (!r.gone(n)) {
+            try r.line();
+            try r.node(n);
+        };
+        try r.w("\n");
+    }
+
+    fn header(r: *Render, n: I, x: anytype, keyword: S) Error!void {
+        try r.attrs(n, x.attrs);
+        try r.vis(x.vis);
+        if (@hasField(@TypeOf(x), "impl_vis") and x.impl_vis != .none) return error.UnprintableConstruct;
+        if (@hasField(@TypeOf(x), "flags")) try r.flags(x.flags, &.{ .{ "is_default", "default" }, .{ "is_const", "const" }, .{ "is_unsafe", "unsafe" }, .{ "is_safe", "safe" }, .{ "is_auto", "auto" } });
+        try r.w(keyword);
+        try r.name(n, x.name);
+        if (@hasField(@TypeOf(x), "generics")) try r.generics(x.generics);
+    }
+
+    fn function(r: *Render, n: I) Error!void {
+        const x = r.tree.as(.item_fn, n);
+        if (x.flags.names_hazard) return error.UnprintableConstruct;
+        try r.attrs(n, x.attrs);
+        try r.vis(x.vis);
+        try r.flags(x.flags, &.{ .{ "is_default", "default" }, .{ "is_final", "final" }, .{ "is_const", "const" }, .{ "is_async", "async" }, .{ "is_gen", "gen" }, .{ "is_unsafe", "unsafe" }, .{ "is_safe", "safe" }, .{ "is_extern", "extern" } });
+        try r.optWord(x.abi, " ");
+        try r.w("fn ");
+        try r.name(n, x.name);
+        try r.generics(x.generics);
+        try r.w("(");
+        try r.list(x.params, ", ");
+        try r.w(")");
+        try r.opt(" -> ", x.ret);
+        try r.where(x.generics);
+        if (r.gone(x.body)) try r.w(";") else {
+            try r.w(" ");
+            try r.node(x.body);
+        }
+    }
+
+    fn wrapped(r: *Render, before: S, n: I, after: S) Error!void {
+        try r.w(before);
+        try r.node(n);
+        try r.w(after);
+    }
+
+    pub fn node(r: *Render, n: I) Error!void {
+        switch (r.edit(n)) {
+            .keep => {},
+            .drop => return,
+            .text => |s| return r.w(s),
+            .child => |c| return r.node(c),
+        }
+        const tr = r.tree;
+        switch (tr.get(n)) {
+            .invalid => return error.InvalidTree,
+            .lazy_body => |x| try r.range(x.body),
+            .root => |x| for (tr.list(x.items)) |i| if (!r.gone(i)) {
+                try r.line();
+                try r.node(i);
+            },
+            .attr => try r.attr(n, false),
+            .doc => {},
+            .visibility => |x| switch (x.kind) {
+                .public => try r.w("pub"),
+                .crate => try r.w("pub(crate)"),
+                .self => try r.w("pub(self)"),
+                .super => try r.w("pub(super)"),
+                .in_path => try r.wrapped("pub(in ", x.path, ")"),
+            },
+            .item_use => |x| {
+                try r.attrs(n, x.attrs);
+                try r.vis(x.vis);
+                try r.wrapped("use ", x.tree, ";");
+            },
+            .item_mod => |x| {
+                try r.header(n, x, "mod ");
+                try r.w(" {");
+                r.depth += 1;
+                if (x.inline_ == .inline_) {
+                    for (tr.list(x.items)) |i| if (!r.gone(i)) {
+                        try r.line();
+                        try r.node(i);
+                    };
+                } else if (r.file(n)) |b| try r.module(.none, b) else if (r.flat == null) return error.UnprintableConstruct;
+                r.depth -= 1;
+                try r.line();
+                try r.w("}");
+            },
+            .item_extern_crate => |x| {
+                if (r.dependency(@backingInt(x.name))) |p| {
+                    // At the file's root the module already has this name.
+                    const f = r.flat.?;
+                    const at_root = f.crate.options.id == f.root and x.rename == .none and f.crate.row(f.owners.get(.{ .buffer = r.buffer, .node = n }) orelse return error.InvalidTree).parent.index == 0;
+                    if (at_root) return;
+                    try r.vis(x.vis);
+                    try r.w("use ");
+                    try r.w(p);
+                } else {
+                    try r.attrs(n, x.attrs);
+                    try r.vis(x.vis);
+                    try r.w("extern crate ");
+                    try r.word(x.name);
+                }
+                if (x.rename != .none) {
+                    try r.w(" as ");
+                    try r.word(x.rename);
+                }
+                try r.w(";");
+            },
+            .item_foreign_mod => |x| {
+                try r.attrs(n, x.attrs);
+                try r.flags(x.flags, &.{.{ "is_unsafe", "unsafe" }});
+                try r.w("extern ");
+                try r.optWord(x.abi, " ");
+                try r.w("{");
+                try r.lines(x.items, "");
+                try r.w("}");
+            },
+            .item_fn => try r.function(n),
+            inline .item_struct, .item_union => |x, tag| {
+                try r.header(n, x, if (tag == .item_struct) "struct " else "union ");
+                const record = tr.tag(x.data) == .data_record;
+                if (record) try r.where(x.generics);
+                try r.node(x.data);
+                if (!record) {
+                    try r.where(x.generics);
+                    try r.w(";");
+                }
+            },
+            .item_enum => |x| {
+                try r.header(n, x, "enum ");
+                try r.where(x.generics);
+                try r.w(" {");
+                try r.lines(x.variants, ",");
+                try r.w("}");
+            },
+            .item_trait => |x| {
+                try r.header(n, x, "trait ");
+                try r.colon(x.bounds);
+                try r.where(x.generics);
+                try r.w(" {");
+                try r.lines(x.items, "");
+                try r.w("}");
+            },
+            .item_trait_alias => |x| {
+                try r.header(n, x, "trait ");
+                try r.w(" = ");
+                try r.list(x.bounds, " + ");
+                try r.where(x.generics);
+                try r.w(";");
+            },
+            .item_impl => |x| {
+                if (x.name != .none) return error.UnprintableConstruct;
+                try r.attrs(n, x.attrs);
+                try r.vis(x.vis);
+                try r.flags(x.flags, &.{ .{ "is_default", "default" }, .{ "is_unsafe", "unsafe" } });
+                try r.w("impl");
+                try r.generics(x.generics);
+                try r.w(" ");
+                try r.flags(x.flags, &.{.{ "is_const", "const" }});
+                if (x.flags.is_negative) try r.w("!");
+                if (!r.gone(x.trait)) {
+                    try r.pathNode(x.trait, false);
+                    try r.w(" for ");
+                }
+                try r.node(x.self);
+                try r.where(x.generics);
+                try r.w(" {");
+                try r.lines(x.items, "");
+                try r.w("}");
+            },
+            .item_type => |x| {
+                try r.header(n, x, "type ");
+                try r.colon(x.bounds);
+                try r.opt(" = ", x.ty);
+                try r.where(x.generics);
+                try r.w(";");
+            },
+            inline .item_const, .item_static => |x, tag| {
+                try r.header(n, x, if (tag == .item_const) "const " else if (x.flags.is_mut) "static mut " else "static ");
+                try r.wrapped(": ", x.ty, "");
+                try r.opt(" = ", x.value);
+                try r.w(";");
+            },
+            .item_macro_rules => |x| {
+                try r.attrs(n, x.attrs);
+                try r.w("macro_rules! ");
+                try r.name(n, x.name);
+                try r.w(" { ");
+                try r.range(x.body);
+                try r.w(" }");
+            },
+            .item_macro => |x| {
+                try r.attrs(n, x.attrs);
+                try r.vis(x.vis);
+                try r.w("macro ");
+                try r.name(n, x.name);
+                try r.w(" ");
+                try r.range(x.body);
+            },
+            .item_macro_call => |x| {
+                if (r.output(n, x.path)) |out| return r.module(out.node, out.buffer);
+                try r.attrs(n, x.attrs);
+                try r.invocation(x.path, x.args, x.open);
+                if (r.view.tokens.tags[@backingInt(x.open)] != .l_brace) try r.w(";");
+            },
+            .item_reuse => return error.UnprintableConstruct,
+            .item_global_asm => |x| {
+                try r.w("global_asm!(");
+                try r.range(x.args);
+                try r.w(");");
+            },
+            .use_tree => |x| {
+                const whole = x.kind == .simple and x.prefix != .none;
+                if (whole) {
+                    const segs = tr.list(tr.as(.path, x.prefix).segments);
+                    if (segs.len == 1) if (r.dependency(@backingInt(tr.token(segs[0])))) |p| {
+                        try r.w(p);
+                        if (x.rename != .none) {
+                            try r.w(" as ");
+                            try r.word(x.rename);
+                        }
+                        return;
+                    };
+                }
+                if (x.prefix != .none) {
+                    if (tr.as(.path, x.prefix).segments.len == 0) {
+                        if (tr.as(.path, x.prefix).global == .yes) try r.w("::");
+                    } else {
+                        const p = tr.as(.path, x.prefix);
+                        // The separator that follows a one-name prefix makes it a crate path.
+                        const segs = tr.list(p.segments);
+                        if (segs.len == 1 and x.kind != .simple and r.dependency(@backingInt(tr.token(segs[0]))) != null)
+                            try r.w(r.dependency(@backingInt(tr.token(segs[0]))).?)
+                        else
+                            try r.node(x.prefix);
+                        if (x.kind != .simple) try r.w("::");
+                    }
+                }
+                switch (x.kind) {
+                    .simple => {},
+                    .glob => try r.w("*"),
+                    .nested => {
+                        try r.w("{");
+                        try r.list(x.children, ", ");
+                        try r.w("}");
+                    },
+                }
+                if (x.rename != .none) {
+                    try r.w(" as ");
+                    try r.word(x.rename);
+                }
+            },
+            .generics => return error.InvalidTree,
+            .param_lifetime => |x| {
+                try r.attrs(n, x.attrs);
+                try r.word(x.name);
+                try r.colon(x.bounds);
+            },
+            .param_type => |x| {
+                try r.attrs(n, x.attrs);
+                try r.word(x.name);
+                try r.colon(x.bounds);
+                try r.opt(" = ", x.default);
+            },
+            .param_const => |x| {
+                try r.attrs(n, x.attrs);
+                try r.w("const ");
+                try r.word(x.name);
+                try r.wrapped(": ", x.ty, "");
+                try r.opt(" = ", x.default);
+            },
+            .where_bound => |x| {
+                try r.binder(x.binder);
+                try r.wrapped("", x.ty, ": ");
+                try r.list(x.bounds, " + ");
+            },
+            .where_outlives => |x| {
+                try r.word(x.lifetime);
+                try r.w(": ");
+                try r.list(x.bounds, " + ");
+            },
+            .bound_trait => |x| {
+                try r.binder(x.binder);
+                try r.flags(x.flags, &.{ .{ "is_const", "const" }, .{ "maybe_const", "[const]" } });
+                if (x.flags.maybe) try r.w("?");
+                if (x.flags.negative) try r.w("!");
+                try r.flags(x.flags, &.{.{ "is_async", "async" }});
+                try r.pathNode(x.path, false);
+            },
+            .bound_outlives => |x| try r.word(x.lifetime),
+            .bound_use => |x| {
+                try r.w("use<");
+                try r.list(x.args, ", ");
+                try r.w(">");
+            },
+            .lifetime => try r.word(tr.token(n)),
+            .data_unit => {},
+            .data_tuple => |x| {
+                try r.w("(");
+                try r.list(x.fields, ", ");
+                try r.w(")");
+            },
+            .data_record => |x| {
+                try r.w(" {");
+                if (r.count(x.fields) != 0) try r.lines(x.fields, ",");
+                try r.w("}");
+            },
+            .field => |x| {
+                try r.attrs(n, x.attrs);
+                try r.vis(x.vis);
+                try r.flags(x.flags, &.{.{ "is_unsafe", "unsafe" }});
+                try r.optWord(x.name, ": ");
+                try r.node(x.ty);
+                try r.opt(" = ", x.default);
+            },
+            .variant => |x| {
+                try r.attrs(n, x.attrs);
+                try r.word(x.name);
+                try r.node(x.data);
+                try r.opt(" = ", x.discriminant);
+            },
+            .param => |x| {
+                try r.attrs(n, x.attrs);
+                try r.opt("", x.pat);
+                if (x.ty == .none) {
+                    // Closures leave the type out; so does `...`.
+                    if (r.view.tokens.tags[@backingInt(tr.token(n))] == .dot_dot_dot) try r.w("...") else if (x.pat != .none and variadic(r, x.pat)) try r.w(": ...");
+                } else try r.wrapped(if (r.gone(x.pat)) "" else ": ", x.ty, "");
+            },
+            .param_self => |x| {
+                try r.attrs(n, x.attrs);
+                if (x.by_ref == .yes) {
+                    try r.w("&");
+                    try r.optWord(x.lifetime, " ");
+                }
+                if (x.mutability == .mut) try r.w("mut ");
+                try r.w("self");
+                if (tr.tag(x.ty) != .ty_self_implicit) try r.wrapped(": ", x.ty, "");
+            },
+            .path => try r.pathNode(n, true),
+            .segment => return error.InvalidTree,
+            .angle_args => |x| {
+                try r.w("<");
+                try r.list(x.args, ", ");
+                try r.w(">");
+            },
+            .paren_args => |x| {
+                try r.w("(");
+                try r.list(x.inputs, ", ");
+                try r.w(")");
+                try r.opt(" -> ", x.output);
+            },
+            .rtn_args => try r.w("(..)"),
+            .arg_const => |x| try r.node(x.value),
+            .assoc_eq => |x| {
+                try r.word(x.name);
+                try r.opt("", x.args);
+                try r.wrapped(" = ", x.value, "");
+            },
+            .assoc_bound => |x| {
+                try r.word(x.name);
+                try r.opt("", x.args);
+                try r.w(": ");
+                try r.list(x.bounds, " + ");
+            },
+
+            .ty_path => |x| try r.pathNode(x.path, false),
+            .ty_ref => |x| {
+                try r.w("&");
+                try r.optWord(x.lifetime, " ");
+                if (x.mutability == .mut) try r.w("mut ");
+                try r.node(x.ty);
+            },
+            .ty_ptr => |x| try r.wrapped(if (x.mutability == .mut) "*mut " else "*const ", x.ty, ""),
+            .ty_slice => |x| try r.wrapped("[", x.elem, "]"),
+            .ty_array => |x| {
+                try r.wrapped("[", x.elem, "; ");
+                try r.wrapped("", x.len, "]");
+            },
+            .ty_tuple => |x| try r.tuple(x.elems),
+            .ty_union => |x| try r.list(x.elems, " | "),
+            .ty_paren => |x| try r.wrapped("(", x.ty, ")"),
+            .ty_never => try r.w("!"),
+            .ty_infer => try r.w("_"),
+            .ty_impl => |x| {
+                try r.w("impl ");
+                try r.list(x.bounds, " + ");
+            },
+            .ty_dyn => |x| {
+                if (x.bare == .no) try r.w("dyn ");
+                try r.list(x.bounds, " + ");
+            },
+            .ty_fn => |x| {
+                try r.binder(x.binder);
+                try r.flags(x.flags, &.{ .{ "is_unsafe", "unsafe" }, .{ "is_extern", "extern" } });
+                try r.optWord(x.abi, " ");
+                try r.w("fn(");
+                try r.list(x.params, ", ");
+                try r.w(")");
+                try r.opt(" -> ", x.ret);
+            },
+            .ty_macro => |x| try r.macro(n, x.path, x.args, x.open, "", ""),
+            .ty_typeof, .ty_unsafe_binder, .ty_via => return error.UnprintableConstruct,
+            .ty_pattern => |x| {
+                try r.node(x.ty);
+                if (x.pat == .none) try r.w(" is !null") else try r.wrapped(" is ", x.pat, "");
+            },
+            .ty_self_implicit => {},
+
+            .pat_wild => try r.w("_"),
+            .pat_rest => try r.w(".."),
+            .pat_never => try r.w("!"),
+            .pat_bind => |x| {
+                if (x.flags.is_mut) try r.w("mut ");
+                if (x.flags.by_ref) try r.w("ref ");
+                if (x.flags.ref_mut) try r.w("mut ");
+                try r.binding(n, x.name);
+                try r.opt(" @ ", x.sub);
+            },
+            .pat_path => |x| try r.node(x.path),
+            .pat_lit => |x| try r.node(x.value),
+            .pat_range => |x| {
+                try r.opt("", x.start);
+                try r.w(if (x.kind == .closed) "..=" else "..");
+                try r.opt("", x.end);
+            },
+            .pat_ref => |x| try r.wrapped(if (x.mutability == .mut) "&mut " else "&", x.pat, ""),
+            .pat_deref => |x| try r.wrapped("builtin # deref(", x.pat, ")"),
+            .pat_box => |x| try r.wrapped("box ", x.pat, ""),
+            .pat_tuple => |x| {
+                // `(..)` and `(a, ..)` have no last comma to keep.
+                const all = tr.list(x.elems);
+                if (r.count(x.elems) == 1 and all.len == 1 and tr.tag(all[0]) == .pat_rest) try r.w("(..)") else try r.tuple(x.elems);
+            },
+            .pat_slice => |x| {
+                try r.w("[");
+                try r.list(x.elems, ", ");
+                try r.w("]");
+            },
+            .pat_tuple_struct => |x| {
+                try r.wrapped("", x.path, "(");
+                try r.list(x.elems, ", ");
+                try r.w(")");
+            },
+            .pat_struct => |x| {
+                try r.wrapped("", x.path, " { ");
+                try r.list(x.fields, ", ");
+                if (x.rest == .yes) try r.w(if (r.count(x.fields) != 0) ", .." else "..");
+                try r.w(" }");
+            },
+            .pat_field => |x| {
+                try r.attrs(n, x.attrs);
+                if (x.shorthand == .no or r.madeName(x.name)) {
+                    try r.word(x.name);
+                    try r.w(": ");
+                }
+                try r.node(x.pat);
+            },
+            .pat_or => |x| try r.list(x.alts, " | "),
+            .pat_paren => |x| try r.wrapped("(", x.pat, ")"),
+            .pat_guard => |x| {
+                try r.node(x.pat);
+                try r.wrapped(" if ", x.cond, "");
+            },
+            .pat_macro => |x| try r.macro(n, x.path, x.args, x.open, "", ""),
+
+            .stmt_let => |x| {
+                try r.attrs(n, x.attrs);
+                if (x.is_super == .yes) try r.w("super ");
+                try r.wrapped("let ", x.pat, "");
+                try r.opt(": ", x.ty);
+                try r.opt(" = ", x.init);
+                try r.opt(" else ", x.else_);
+                try r.w(";");
+            },
+            .stmt_expr => |x| {
+                try r.attrs(n, x.attrs);
+                try r.node(x.value);
+                if (x.semi == .yes) try r.w(";");
+            },
+            .stmt_macro => |x| {
+                if (r.output(n, x.path)) |out| {
+                    const m = r.enter(out.buffer);
+                    defer r.leave(m);
+                    if (r.tree.tag(out.node) == .block) return r.statements(r.tree.as(.block, out.node).stmts, x.semi == .yes);
+                    try r.node(out.node);
+                    if (x.semi == .yes) try r.w(";");
+                    return;
+                }
+                try r.invocation(x.path, x.args, x.open);
+                if (x.semi == .yes) try r.w(";");
+            },
+            .stmt_empty => try r.w(";"),
+
+            .block => try r.block(n),
+            .lit => try r.word(tr.token(n)),
+            .expr_path => |x| try r.node(x.path),
+            .expr_unary => |x| try r.wrapped(switch (x.op) {
+                .neg => "-",
+                .not => "!",
+                .deref => "*",
+            }, x.value, ""),
+            inline .expr_binary, .expr_assign_op => |x| {
+                try r.node(x.lhs);
+                try r.w(" ");
+                try r.w(r.view.word(@backingInt(x.op_token)));
+                try r.w(" ");
+                try r.node(x.rhs);
+            },
+            .expr_assign => |x| {
+                try r.node(x.lhs);
+                try r.wrapped(" = ", x.rhs, "");
+            },
+            .expr_borrow => |x| try r.wrapped(switch (x.raw) {
+                .not => if (x.mutability == .mut) "&mut " else "&",
+                .raw_const => "&raw const ",
+                .raw_mut => "&raw mut ",
+            }, x.value, ""),
+            .expr_cast => |x| {
+                try r.node(x.value);
+                try r.wrapped(" as ", x.ty, "");
+            },
+            .expr_range => |x| {
+                try r.opt("", x.start);
+                try r.w(if (x.kind == .closed) "..=" else "..");
+                try r.opt("", x.end);
+            },
+            .expr_call => |x| {
+                try r.wrapped("", x.callee, "(");
+                try r.list(x.args, ", ");
+                try r.w(")");
+            },
+            .expr_method => |x| {
+                try r.wrapped("", x.receiver, ".");
+                try r.word(x.name);
+                try r.opt("::", x.generics);
+                try r.w("(");
+                try r.list(x.args, ", ");
+                try r.w(")");
+            },
+            .expr_field => |x| {
+                try r.wrapped("", x.value, ".");
+                const s = r.view.word(@backingInt(x.name));
+                const dot = std.mem.indexOfScalar(u8, s, '.') orelse s.len;
+                switch (x.part) {
+                    .whole => try r.word(x.name),
+                    .first => try r.w(s[0..dot]),
+                    .second => try r.w(s[@min(s.len, dot + 1)..]),
+                }
+            },
+            .expr_index => |x| {
+                try r.wrapped("", x.value, "[");
+                try r.wrapped("", x.index, "]");
+            },
+            .expr_member => return error.UnprintableConstruct,
+            .expr_try => |x| try r.wrapped("", x.value, "?"),
+            .expr_await => |x| try r.wrapped("", x.value, ".await"),
+            .expr_if => |x| {
+                try r.wrapped("if ", x.cond, " ");
+                try r.node(x.then);
+                try r.opt(" else ", x.else_);
+            },
+            .expr_let => |x| {
+                try r.wrapped("let ", x.pat, " = ");
+                try r.node(x.value);
+            },
+            .expr_match => |x| {
+                try r.wrapped("match ", x.value, " {");
+                try r.lines(x.arms, ",");
+                try r.w("}");
+            },
+            .arm => |x| {
+                try r.attrs(n, x.attrs);
+                try r.node(x.pat);
+                try r.opt(" if ", x.guard);
+                try r.wrapped(" => ", x.body, "");
+            },
+            .expr_while => |x| {
+                try r.optWord(x.label, ": ");
+                try r.wrapped("while ", x.cond, " ");
+                try r.node(x.body);
+            },
+            .expr_for => |x| {
+                if (x.kind == .@"inline") return error.UnprintableConstruct;
+                try r.optWord(x.label, ": ");
+                try r.wrapped(if (x.kind == .await) "for await " else "for ", x.pat, " in ");
+                try r.wrapped("", x.iter, " ");
+                try r.node(x.body);
+            },
+            .expr_loop => |x| {
+                try r.optWord(x.label, ": ");
+                try r.wrapped("loop ", x.body, "");
+            },
+            .expr_break => |x| {
+                try r.w("break");
+                if (x.label != .none) {
+                    try r.w(" ");
+                    try r.word(x.label);
+                }
+                try r.opt(" ", x.value);
+            },
+            .expr_continue => |x| {
+                try r.w("continue");
+                if (x.label != .none) {
+                    try r.w(" ");
+                    try r.word(x.label);
+                }
+            },
+            .expr_return => |x| {
+                try r.w("return");
+                try r.opt(" ", x.value);
+            },
+            .expr_yield => |x| {
+                try r.w("yield");
+                try r.opt(" ", x.value);
+            },
+            .expr_become => |x| try r.wrapped("become ", x.value, ""),
+            .expr_yeet => |x| {
+                try r.w("do yeet");
+                try r.opt(" ", x.value);
+            },
+            .expr_closure => |x| {
+                try r.binder(x.binder);
+                try r.flags(x.flags, &.{ .{ "is_const", "const" }, .{ "is_static", "static" }, .{ "is_async", "async" }, .{ "is_gen", "gen" }, .{ "is_move", "move" } });
+                try r.w("|");
+                try r.list(x.params, ", ");
+                try r.w("|");
+                try r.opt(" -> ", x.ret);
+                try r.wrapped(" ", x.body, "");
+            },
+            .expr_tuple => |x| try r.tuple(x.elems),
+            .expr_array => |x| {
+                try r.w("[");
+                try r.list(x.elems, ", ");
+                try r.w("]");
+            },
+            .expr_repeat => |x| {
+                try r.wrapped("[", x.value, "; ");
+                try r.wrapped("", x.len, "]");
+            },
+            .expr_struct => |x| {
+                try r.wrapped("", x.path, " { ");
+                try r.list(x.fields, ", ");
+                const comma: S = if (r.count(x.fields) != 0) ", " else "";
+                if (x.rest == .yes or !r.gone(x.base)) try r.w(comma);
+                if (x.rest == .yes) try r.w("..");
+                try r.opt("..", x.base);
+                try r.w(" }");
+            },
+            .expr_struct_field => |x| {
+                try r.attrs(n, x.attrs);
+                // An edited value needs the name it stood for.
+                if (x.shorthand == .no or r.edit(x.value) != .keep or r.madeName(x.name)) {
+                    try r.word(x.name);
+                    try r.w(": ");
+                }
+                try r.node(x.value);
+            },
+            .expr_paren => |x| try r.wrapped("(", x.value, ")"),
+            .expr_infer => try r.w("_"),
+            .expr_builtin => |x| {
+                try r.w("builtin # ");
+                try r.word(x.name);
+                try r.w("(");
+                try r.range(x.args);
+                try r.w(")");
+            },
+            // An expansion is one expression whatever stands around it.
+            .expr_macro => |x| try r.macro(n, x.path, x.args, x.open, "(", ")"),
+            .expr_attrs => |x| {
+                try r.attrs(n, x.attrs);
+                try r.node(x.value);
+            },
+        }
+    }
+
+    fn variadic(r: *const Render, pat: I) bool {
+        const tags = r.view.tokens.tags;
+        var i: u32 = @backingInt(r.tree.token(pat));
+        while (i < tags.len and tags[i] != .comma and tags[i] != .r_paren and tags[i] != .pipe) : (i += 1) if (tags[i] == .dot_dot_dot) return true;
+        return false;
+    }
+};
+
+test "reduce.printed source parses back to the same tree" {
+    const T = std.testing;
+    const parse = @import("../rust/syntax/parse.zig");
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(@import("../rust/symbols.zig").Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    for ([_]S{
+        "#![no_std] use a::{self, b as _, c::*}; pub(in a::b) mod m { extern \"C\" { fn f(x: u8, ...); static mut S: u8; } } extern crate alloc as x;",
+        "struct U; pub struct T<'a: 'b, X: ?Sized + 'a = u8, const N: usize = 3>(pub &'a X, [u8; N]) where X: Fn(u8) -> u8; #[repr(u8)] enum E { A = 1, B(u8), C { x: u8 } } union V { a: u8 }",
+        "unsafe impl<T> !Send for S<T> where for<'a> &'a T: Tr<Item = u8, G<'a>: Copy> {} auto trait Q {} trait R: S { type A<'x>: B where Self: 'x; const C: u8 = 1; fn f(&'a mut self, _: impl Fn()) -> Self::A<'_>; }",
+        "async fn f(mut self: Box<Self>) -> impl Tr + use<'a, T> { let (a, ref mut b @ [_, .., 1..=2], &mut C { x, y: Some(z), .. }): (u8,) = <T as A>::b::<u8> else { return }; 'l: loop { break 'l } }",
+        "fn g() { x.0.1 += -1 * !y as u8 << 2; if let Some(x) = a && b { S { x, y: 1, ..z } } else if c {} else { [0; 3] }; for i in 0.. { match i { 1 | 2 if q => {} _ => a?.b::<T>(1)[2].await } } |x: u8, (y, _)| -> u8 { x } }",
+        "macro_rules! m { ($($x:expr),* $(,)?) => { $crate::f($($x),*) } } fn h() { m!(1, a >= b); let r#fn = &raw const p; unsafe { const { 1 } } ; (move || (1,), .., ..=2) }",
+    }) |src| {
+        const first = try tt.lex(a, syms, src, .rust2024);
+        const one = try parse.parse(a, &first.tokens, .file, 0);
+        try T.expectEqual(0, one.tree.errors.items.len);
+        var r: Render = .init(a, &one.tree, first);
+        try r.root();
+        const again = try tt.lex(a, syms, r.out.items, .rust2024);
+        const two = try parse.parse(a, &again.tokens, .file, 0);
+        errdefer std.debug.print("{s}\n", .{r.out.items});
+        try T.expectEqual(0, two.tree.errors.items.len);
+        try T.expectEqualSlices(t.Tag, one.tree.rows.items(.tag), two.tree.rows.items(.tag));
+    }
+}
