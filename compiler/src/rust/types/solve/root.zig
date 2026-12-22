@@ -1157,13 +1157,13 @@ pub fn Solver(comptime Q: type) type {
                     .receiver => {},
                 }
             };
-            // A rigid parameter can match only blanket impls. Inference
-            // variables still need the unrestricted iterator.
+            // A rigid parameter or alias can match only blanket impls: `match.header` refuses any other
+            // self type. Inference variables still need the unrestricted iterator.
             var it = if (comptime @hasField(@TypeOf(s.q.*), "db")) switch (s.ts.tag(self)) {
-                .param, .placeholder => s.q.db.index.blanketImpls(tr),
+                .param, .placeholder, .alias => s.q.db.index.blanketImpls(tr),
                 .via => switch (s.ts.tag(s.ts.get(self).via.ty)) {
                     // What T gets from a bound may be a blanket impl.
-                    .param, .placeholder => s.q.db.index.blanketImpls(tr),
+                    .param, .placeholder, .alias => s.q.db.index.blanketImpls(tr),
                     else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),
                 },
                 else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),

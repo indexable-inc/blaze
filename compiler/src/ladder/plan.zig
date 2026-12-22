@@ -19,10 +19,11 @@ const Crate = struct { name: S, open: Set, done: bool = false };
 /// and that function's own cause is not a row of this crate. A row that waits for a row here says nothing new.
 const Blame = struct { rung: Rung, reason: S, waits: bool };
 fn blame(row: ledger.Row) ?Blame {
-    if (row.mark != .blocked) return .{ .rung = row.rung, .reason = row.reason, .waits = false };
-    if (std.mem.startsWith(u8, row.reason, "gap: ")) return .{ .rung = row.rung, .reason = row.reason["gap: ".len..], .waits = false };
     const prefix = "blocked by ";
-    if (!std.mem.startsWith(u8, row.reason, prefix)) return null;
+    const waits = std.mem.startsWith(u8, row.reason, prefix);
+    if (row.mark != .blocked and !waits) return .{ .rung = row.rung, .reason = row.reason, .waits = false };
+    if (std.mem.startsWith(u8, row.reason, "gap: ")) return .{ .rung = row.rung, .reason = row.reason["gap: ".len..], .waits = false };
+    if (!waits) return null;
     const rest = row.reason[prefix.len..];
     const colon = std.mem.indexOf(u8, rest, ": ") orelse return null;
     return .{ .rung = std.meta.stringToEnum(Rung, rest[0..colon]) orelse return null, .reason = rest[colon + 2 ..], .waits = true };

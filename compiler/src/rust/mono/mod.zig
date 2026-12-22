@@ -1021,7 +1021,7 @@ pub const Queue = struct {
             self.jobs.items[i].body = g;
             try self.locations.body(self, &g, self.options(self.jobs.items[i]));
         } else if (job.shim != null) {
-            try self.locations.at(self, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def));
+            try self.locations.at(self, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), false);
         }
     }
 
@@ -1108,6 +1108,10 @@ pub const Queue = struct {
         for (root.rows.items(.kind), 0..) |kind, i| {
             if (kind != .fn_ and kind != .assoc_fn) continue;
             const d = try Def.init(root.options.id, @intCast(i));
+            if (has(self.q, d, "rustc_comptime")) {
+                coverage.compile_time += 1;
+                continue;
+            }
             const prior = self.q.faults.items.len;
             self.out.step = null;
             self.seedConcrete(d) catch |err| try coverage.failed(self, prior, d, err);
@@ -1202,13 +1206,15 @@ fn retain(a: A, f: *ssa.Function) !void {
 pub const Step = enum { items, bodies, flow, code };
 
 pub const Coverage = struct {
-    /// `why`: the item that was refused before and is the cause.
+    /// `why`: the fault of the item that is the cause, now or before.
     pub const Failure = struct { def: Def, step: Step, state: @import("../state.zig").State, reason: []const u8, why: ?Fault = null };
     const Fault = @import("../types/cache.zig").Fault;
     root: ids.Crate,
     /// Functions of `root` itself that wrap a vendor intrinsic or take scalable vectors. A library offers thousands of them, so
     /// one fails only the crate that reaches it from outside.
     offered: usize = 0,
+    /// Functions of `root` that only constant evaluation may call. No program holds code for one.
+    compile_time: usize = 0,
     /// One entry per instance, so a generic function comes back.
     done: std.ArrayList(Def) = .empty,
     failures: std.ArrayList(Failure) = .empty,
@@ -1245,7 +1251,7 @@ pub const Coverage = struct {
         // Without a fault of its own, the query met something that was refused before.
         const refused = err == error.Reported or err == error.Cycle;
         const step = q.out.step orelse if (query or refused) Step.items else .code;
-        try c.failures.append(q.a, .{ .def = d, .step = step, .state = if (query) q.q.faults.items[prior].state else .of(err), .reason = reason, .why = if (refused and !query) q.q.why else null });
+        try c.failures.append(q.a, .{ .def = d, .step = step, .state = if (query) q.q.faults.items[prior].state else .of(err), .reason = reason, .why = if (query) q.q.faults.items[prior] else if (refused) q.q.why else null });
         q.out.fault = null;
         q.out.step = null;
         q.out.constant = Def.none;
