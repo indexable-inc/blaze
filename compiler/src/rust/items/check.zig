@@ -2,7 +2,7 @@
 const std = @import("std");
 const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
-const query = @import("query.zig");
+const query = @import("../types/query.zig");
 const ty = @import("../types/ty.zig");
 const types = @import("../types/mod.zig");
 const Def = ids.Def;
@@ -366,8 +366,11 @@ fn checkImpl(q: anytype, d: Def) Error!void {
         .assoc_fn => "E0407",
         else => "E0438",
     });
-    if (q.langOf(tr.def)) |item| if (item == .plain_data or item == .zeroable)
-        try @import("../ext/safe/bytes.zig").check(q, d, i, item == .plain_data);
+    if (q.langOf(tr.def)) |item| switch (item) {
+        .plain_data, .zeroable => try @import("bytes.zig").check(q, d, i, item == .plain_data),
+        .copy => try @import("copy.zig").check(q, d, i),
+        else => {},
+    };
 }
 
 fn unsized(ts: ty.Types, t: ty.Term) bool {

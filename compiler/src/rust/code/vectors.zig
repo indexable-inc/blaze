@@ -1,12 +1,12 @@
 //! Vector calls that both targets run in 128-bit registers, sixteen bytes at a
-//! time. Every other vector call is spelled out by lane in `mono/vectors.zig`.
+//! time. Every other vector call arrives here spelled out by lane.
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
 const g = @import("../flow/graph.zig");
 const lower = @import("lower.zig");
 const places = @import("places.zig");
 const values = @import("values.zig");
-const lanes = @import("../mono/vectors.zig");
+const constants = @import("constants.zig");
 const C = lower.Context;
 const V = ssa.ValueId;
 const VectorOp = ssa.VectorOp;
@@ -17,7 +17,7 @@ pub const Op = struct {
     lane: u32,
     kind: Kind,
 
-    const Kind = union(enum) {
+    pub const Kind = union(enum) {
         direct: VectorOp,
         /// Eight bytes fit a general register.
         word: g.BinaryOp,
@@ -27,53 +27,28 @@ pub const Op = struct {
         /// The number of lanes in each input.
         shuffle: u32,
     };
-    const Element = enum { signed, unsigned, float };
 
-    fn sized(width: u32, comptime ops: anytype) ?VectorOp {
+    pub fn sized(width: u32, comptime ops: anytype) ?VectorOp {
         inline for (.{ 1, 2, 4, 8 }, 0..) |w, i| if (w == width) return if (@TypeOf(ops[i]) == @TypeOf(null)) null else @as(VectorOp, ops[i]);
         return null;
     }
+};
 
-    pub fn select(op: lanes.Op, size: u32, width: u32, elem: Element) ?Op {
-        const bitwise = op == .binary and elem != .float and (op.binary == .bit_and or op.binary == .bit_or or op.binary == .bit_xor);
-        if (bitwise and size == 8) return .{ .size = size, .lane = width, .kind = .{ .word = op.binary } };
-        if (size % 16 != 0) return null;
-        const kind: Kind = switch (op) {
-            .splat => if (width > 8) return null else .splat,
-            .binary => |b| .{ .direct = if (elem == .float) switch (b) {
-                .add => sized(width, .{ null, null, .vadd_f32x4, .vadd_f64x2 }),
-                .sub => sized(width, .{ null, null, .vsub_f32x4, .vsub_f64x2 }),
-                .mul => sized(width, .{ null, null, .vmul_f32x4, .vmul_f64x2 }),
-                .div => sized(width, .{ null, null, .vdiv_f32x4, .vdiv_f64x2 }),
-                else => null,
-            } orelse return null else switch (b) {
-                .bit_and => .vand128,
-                .bit_or => .vor128,
-                .bit_xor => .vxor128,
-                .add => sized(width, .{ .vadd_u8x16, .vadd_u16x8, .vadd_u32x4, .vadd_u64x2 }) orelse return null,
-                .sub => sized(width, .{ .vsub_u8x16, .vsub_u16x8, .vsub_u32x4, .vsub_u64x2 }) orelse return null,
-                .mul => sized(width, .{ null, .vmul_u16x8, null, .vmul_u64x2 }) orelse return null,
-                else => return null,
-            } },
-            .bits => |b| .{ .direct = switch (b) {
-                .saturating_add => if (elem == .signed) sized(width, .{ .vqadd_i8x16, .vqadd_i16x8, null, null }) else sized(width, .{ .vqadd_u8x16, .vqadd_u16x8, null, null }),
-                .saturating_sub => if (elem == .signed) sized(width, .{ .vqsub_i8x16, .vqsub_i16x8, null, null }) else sized(width, .{ .vqsub_u8x16, .vqsub_u16x8, null, null }),
-                else => null,
-            } orelse return null },
-            .compare => |b| blk: {
-                if (elem == .float) return null;
-                if (b == .eq or b == .ne) break :blk .{ .compare = .{ .op = sized(width, .{ .veq_u8x16, .veq_u16x8, .veq_u32x4, null }) orelse return null, .invert = b == .ne } };
-                break :blk .{ .compare = .{
-                    .op = sized(width, .{ .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, null }) orelse return null,
-                    .swap = b == .lt or b == .ge,
-                    .invert = b == .le or b == .ge,
-                    .bias = elem == .unsigned,
-                } };
-            },
-            .bitmask => if (size == 16 and width == 1 and elem != .float) .{ .direct = .vmask_u8x16 } else return null,
-            .neg, .abs, .cast, .shuffle, .extract, .insert, .select, .fold => return null,
-        };
-        return .{ .size = size, .lane = width, .kind = kind };
+/// The lane numbers that a shuffle's last argument holds.
+pub const Indices = struct {
+    bytes: []const u8,
+    pub fn of(pool: *const constants.Pool, value: g.Operand, len: u32, limit: u32) !Indices {
+        if (value != .constant) return error.GapShuffleIndices;
+        const found = try constants.find(pool, value.constant) orelse return error.GapShuffleIndices;
+        const image = pool.image(found.image);
+        for (image.undef) |span| if (span.start < @as(u64, len) * 4) return error.InvalidShuffle;
+        if (image.pointers.len != 0 or image.bytes.len < @as(u64, len) * 4) return error.InvalidShuffle;
+        const all: Indices = .{ .bytes = image.bytes };
+        for (0..len) |i| if (all.at(i) >= limit) return error.ShuffleOutOfBounds;
+        return all;
+    }
+    pub fn at(x: Indices, i: usize) u32 {
+        return std.mem.readInt(u32, x.bytes[4 * i ..][0..4], .little);
     }
 };
 
@@ -151,7 +126,7 @@ pub fn emit(c: *C, op: Op, dest: places.Slot, args: []const g.Operand) !void {
 }
 
 /// The instruction that alternates the lanes of one half of each input.
-fn interleave(op: Op, len: u32, idx: lanes.Indices) ?struct { op: VectorOp, x: bool, y: bool } {
+fn interleave(op: Op, len: u32, idx: Indices) ?struct { op: VectorOp, x: bool, y: bool } {
     const count = op.size / op.lane;
     if (op.size != 16 or len != count) return null;
     const half = count / 2;
@@ -168,7 +143,7 @@ fn interleave(op: Op, len: u32, idx: lanes.Indices) ?struct { op: VectorOp, x: b
 
 /// Lanes that stay neighbours move as one word. Every load comes before the
 /// first store, because the result may be an input.
-fn shuffle(c: *C, op: Op, len: u32, dest: V, x: V, y: V, idx: lanes.Indices) !void {
+fn shuffle(c: *C, op: Op, len: u32, dest: V, x: V, y: V, idx: Indices) !void {
     const b = c.b;
     if (interleave(op, len, idx)) |z| {
         _ = try b.vector(z.op, if (z.x) x else y, if (z.y) x else y, dest);

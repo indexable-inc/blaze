@@ -3,7 +3,7 @@ const std = @import("std");
 const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const Def = @import("../ids.zig").Def;
-const items_api = @import("../items/query.zig");
+const items_api = @import("../types/query.zig");
 const Adt = items_api.Adt;
 const layout = @import("mod.zig");
 const Layout = layout.Layout;
@@ -100,7 +100,7 @@ pub fn Cache(comptime Q: type) type {
                 },
                 .coroutine => return error.GapCoroutineState,
                 .alias => return error.GapUnnormalizedAlias,
-                .arbitrary_int => |v| return @import("../ext/types/widths.zig").integer(v.value.bits, v.value.signed),
+                .arbitrary_int => |v| return @import("widths.zig").integer(v.value.bits, v.value.signed),
                 .pattern => return self.pattern(t),
                 .via => |v| return self.get(v.ty),
                 .param, .placeholder, .infer => return error.GapNonMonomorphicLayout,
@@ -438,7 +438,7 @@ test "rust.layout generic substitution, recursive pointers and rejected cycles" 
 }
 
 test {
-    _ = @import("../ext/types/widths.zig");
+    _ = @import("widths.zig");
 }
 
 test "rust.layout pattern types leave the values outside their ranges free" {

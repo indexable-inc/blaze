@@ -1,7 +1,7 @@
 //! 64-bit targets. Offsets are indexed by declaration order.
 const std = @import("std");
 const ty = @import("../types/ty.zig");
-const Repr = @import("../items/query.zig").Adt.Repr;
+const Repr = @import("../types/query.zig").Adt.Repr;
 const A = std.mem.Allocator;
 pub const Cache = @import("query.zig").Cache;
 pub const Metadata = enum { none, length, vtable, foreign };

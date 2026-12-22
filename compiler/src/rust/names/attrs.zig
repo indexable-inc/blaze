@@ -32,6 +32,10 @@ pub const Attrs = struct {
     macro_use: bool = false,
     macro_names: std.ArrayList(ids.Symbol) = .empty,
     macro_export: bool = false,
+    /// The crate's `#![feature(..)]`.
+    features: std.ArrayList(ids.Symbol) = .empty,
+    /// `#[stable]` ends what an unstable parent hands down.
+    stability: union(enum) { inherited, stable, unstable: ids.Symbol } = .inherited,
     local_inner_macros: bool = false,
     builtin: ?ids.Symbol = null,
 };
@@ -204,7 +208,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     const end = @backingInt(attr.args.end);
     const tags = v.tokens.tags;
     if (segments.len != 1 or path.global == .yes) {
-        const effect = if (path.global == .no and segments.len == 2 and word == known("blaze")) @import("../ext/effects/row.zig").mark(v.word(@backingInt(t.token(segments[1])))) else null;
+        const effect = if (path.global == .no and segments.len == 2 and word == known("blaze")) @import("../effect.zig").mark(v.word(@backingInt(t.token(segments[1])))) else null;
         // Sources written for the older compiler still opt in; the widths are always on.
         const widths = path.global == .no and attr.inner == .inner and segments.len == 2 and word == known("blaze") and eq(v.word(@backingInt(t.token(segments[1]))), "arbitrary_ints") and start == end;
         if (effect) |m| {
@@ -258,6 +262,26 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     if (word == known("prelude_import")) {
         out.prelude_import = true;
         return;
+    }
+    if (word == known("stable")) {
+        out.stability = .stable;
+        return;
+    }
+    if (word == known("unstable") or word == known("feature")) {
+        if (end <= start or tags[start] != .l_paren or v.mate[start] != end - 1) return c.fault(at, .invalid_attribute, name);
+        var i = start + 1;
+        if (word == known("feature")) {
+            while (i < end - 1) : (i += 2) {
+                if (!tt.ident(tags[i]) or (i + 1 < end - 1 and tags[i + 1] != .comma)) return c.fault(at, .invalid_attribute, name);
+                try out.features.append(c.a, v.tokens.text[i]);
+            }
+            return;
+        }
+        while (i + 2 < end) : (i += 1) if (v.tokens.text[i] == known("feature") and tags[i + 1] == .eq and tags[i + 2] == .str_lit) {
+            out.stability = .{ .unstable = try c.symbols.intern(std.mem.trim(u8, v.word(i + 2), "\"")) };
+            return;
+        };
+        return c.fault(at, .invalid_attribute, name);
     }
     if (word == known("rustc_builtin_macro")) {
         if (start == end) {

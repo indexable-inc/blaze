@@ -4,7 +4,7 @@ const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
-const query = @import("query.zig");
+const query = @import("../types/query.zig");
 const paths = @import("paths.zig");
 const lower = @import("lower.zig");
 const Context = @import("context.zig").Context;
@@ -68,6 +68,7 @@ const Set = struct {
         if (segments.len == 0) return q.fail(d, "empty trait path");
         const a = t.as(.segment, segments[segments.len - 1]).args;
         c.input = a != .none and t.tag(a) == .paren_args;
+        if (c.input) c.around = null;
         var tr = try paths.traitRef(q, d, &c, b.path, subject);
         if (b.flags.is_async) {
             tr.def = switch (q.langOf(tr.def) orelse return q.fail(d, "async bound")) {
@@ -342,7 +343,7 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
         }
     }
     var s: Set = .{};
-    const inner: Context = .{ .depth = c.depth + 1, .generics = c.generics };
+    const inner: Context = .{ .depth = c.depth + 1, .generics = c.generics, .holes = c.holes, .around = c };
     for (nodes) |node| {
         if (t.tag(node) == .bound_outlives) continue;
         const flags: tree.BoundFlags = switch (t.get(node)) {

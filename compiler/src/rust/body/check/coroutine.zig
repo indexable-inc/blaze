@@ -149,7 +149,7 @@ pub fn prove(c: anytype, pred: T) anyerror!?bool {
         };
         return try eq(&c.table, goal.is_projection.term.term(), term);
     }
-    const expected: @import("../../items/query.zig").LangItem = switch (kind) {
+    const expected: @import("../../types/query.zig").LangItem = switch (kind) {
         .future => .future_trait,
         .gen => .iterator,
         .async_gen => .async_iterator,

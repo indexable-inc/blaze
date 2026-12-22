@@ -19,7 +19,7 @@ const nominal = @import("facts.zig");
 const Facts = nominal.Facts;
 const adjust = @import("adjust.zig");
 const closures = @import("closure.zig");
-const teardown = @import("../../ext/effects/teardown.zig");
+const teardown = @import("../teardown.zig");
 const Builder = struct {
     env: ?*const closures.Environment = null,
     context: ?g.Local = null,
@@ -372,7 +372,7 @@ const Builder = struct {
                 if (r == .item and s.ts.tag(t) == .fn_def) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .zero_sized } } }, o);
                 try s.assign(d, .{ .use = try s.read(t, try s.rawPlace(e)) }, o);
             },
-            .const_block => |def| try s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = def, .args = .no_args } } } } }, o),
+            .const_block => |def| try s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = def, .args = s.facts.generics } } } } }, o),
             .borrow => |b| {
                 if (adjust.static(s, b.value)) |def| {
                     if (b.mutability == .mut and s.facts.statics.get(def).? != .mut) return error.GapImmutableStaticBorrow;

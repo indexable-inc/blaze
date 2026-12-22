@@ -137,6 +137,10 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(x:u16)->char{x as char}", .cast_to_char },
         .{ "fn f(x:i32)->bool{x as bool}", .cast_to_bool },
         .{ "fn f(x:bool)->f32 {x as f32}", .invalid_cast },
+        .{ "#![blaze::arbitrary_ints] fn f(x:u24,y:i7,b:bool,c:char,g:f32)->u32{let _=(y as u24,x as i7,b as u3,c as u24,g as i7,y as f64,3u8 as u3);x as u32}", null },
+        .{ "#![blaze::arbitrary_ints] fn f(x:u24)->char{x as char}", .cast_to_char },
+        .{ "#![blaze::arbitrary_ints] fn f(x:u24)->bool{x as bool}", .cast_to_bool },
+        .{ "#![blaze::arbitrary_ints] fn f(x:&u24)->u24{x as u24}", .invalid_cast },
         .{ "fn f(x:i32){x();}", .not_callable },
     };
     for (cases) |case| {

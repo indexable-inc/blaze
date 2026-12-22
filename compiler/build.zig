@@ -67,9 +67,15 @@ fn buildBlaze(b: *std.Build) void {
     const check = b.step("check", "Typecheck blaze and both test suites without linking");
     check.dependOn(&b.addExecutable(.{ .name = "blaze", .root_module = main }).step);
     check.dependOn(&b.addExecutable(.{ .name = "blaze-rustc", .root_module = probe.root_module }).step);
+    // The order of the front end's parts; it reads the whole tree, so it always runs.
+    const layers = b.addRunArtifact(b.addExecutable(.{ .name = "layers", .root_module = b.createModule(.{ .root_source_file = b.path("layers.zig"), .target = b.graph.host }) }));
+    layers.addDirectoryArg(b.path("src/rust"));
+    layers.has_side_effects = true;
+    check.dependOn(&layers.step);
     // Everything a change needs before landing, in one parallel run.
     const gate = b.step("gate", "Format check, correctness tests, and Linux and Windows type checks");
-    gate.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("build.zig"), b.path("test_runner.zig") } }).step);
+    gate.dependOn(&layers.step);
+    gate.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("build.zig"), b.path("layers.zig"), b.path("test_runner.zig") } }).step);
     for ([_]std.Target.Query{
         .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
@@ -104,7 +110,7 @@ fn buildBlaze(b: *std.Build) void {
         // namespace so shared code does not run hardware tests in the PR gate.
         const correctness = comptime std.mem.eql(u8, step, "test");
         const selected: []const []const u8 = if (filters.len != 0) filters else if (correctness) &.{
-            "rust.", "ladder.", "check.", "backend_tests.", "store.", "tier0.", "fast.", "x86_64_tests.", "ir.", "main.", "codegen.aarch64.", "codegen.x86_64.", "codegen.regalloc.", "codegen.macho.", "codegen.pe_coff_tests.", "codegen.executable_memory.", "l1_frontier.", "know.", "cli.", "deploy.", "cas.",
+            "rust.", "ladder.", "check.", "backend_tests.", "store.", "tier0.", "fast.", "x86_64_tests.", "ir.", "main.", "codegen.aarch64.", "codegen.x86_64.", "codegen.regalloc.", "codegen.regalloc_check_test.", "codegen.macho.", "codegen.pe_coff_tests.", "codegen.executable_memory.", "l1_frontier.", "know.", "cli.", "deploy.", "cas.",
         } else &.{ "accel.", "codegen.neon_kernels", "store benchmark" };
         const binary = b.addTest(.{
             .name = name,

@@ -16,7 +16,7 @@ const Body = rust.graph.Body;
 const adapters = @import("dispatch.zig");
 const intrinsics = @import("intrinsics.zig");
 const calls = rust.code.calls;
-const unrolling = @import("../ext/comptime/expand.zig");
+const unrolling = @import("expand.zig");
 const places = @import("../code/places.zig");
 const witness = @import("../ext/types/witness.zig");
 pub const native = @import("native.zig");
@@ -40,7 +40,7 @@ pub const Product = struct {
     entry: ssa.FnId = 0,
     module: ssa.Module = .{},
     chain: u32 = 0,
-    effects: []const @import("../ext/effects/row.zig").Row = &.{},
+    effects: []const @import("../effect.zig").Row = &.{},
     fault: ?S = null,
     /// The member of an `inline for` that causes the fault.
     member: S = "",
@@ -51,7 +51,7 @@ pub const Product = struct {
     bytes: u64 = 0,
 };
 
-const Job = struct { bounds: ?ssa.FnId = null, shim: ?ssa.FnId = null, assertions: ?*const adapters.Assertions = null, external: ?u32 = null, foreign: T = .err, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
+const Job = struct { forward: ??T = null, bounds: ?ssa.FnId = null, shim: ?ssa.FnId = null, assertions: ?*const adapters.Assertions = null, external: ?u32 = null, foreign: T = .err, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
 const Checked = struct { h: rust.hir.Body, t: rust.typed.Typed };
 const Answer = @import("../types/solve/constant.zig").Answer;
 const Item = @FieldType(@FieldType(rust.graph.Constant, "value"), "item");
@@ -119,7 +119,8 @@ pub const Queue = struct {
 
     program: ?*Program = null,
     evaluating: IdMap(Item, void) = .empty,
-    /// Set when only types ask this queue. Nothing in scratch then outlives the outermost constant.
+    /// Set when only types ask this queue. Nothing in scratch then outlives the outermost constant,
+    /// except checked bodies, which stay in `a`: many constants call the same few functions.
     arena: ?*std.heap.ArenaAllocator = null,
     answers: IdMap(Item, Answer) = .empty,
 
@@ -160,7 +161,6 @@ pub const Queue = struct {
         self.out.step = step;
         self.out.constant = at;
         if (self.evaluating.count() == 0) if (self.arena) |arena| {
-            self.checked.clearRetainingCapacity();
             self.closures = .{};
             _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
         };
@@ -352,10 +352,11 @@ pub const Queue = struct {
     }
 
     pub fn demand(self: *Queue, key: T, depth: u32) !void {
-        if (self.dispatch.vtables.methods.contains(key)) return;
         if (self.ids.contains(key)) return;
         if (depth > 1024) return error.InstanceDepth;
         const target = try self.dispatch.resolve(self, key);
+        // `resolve` registers an interface's methods when it first meets one of them.
+        if (self.dispatch.vtables.methods.contains(key)) return;
         if (target != key) {
             try self.demand(target, depth);
             if (self.ids.get(target)) |instance| try self.ids.put(self.a, key, instance);
@@ -374,12 +375,17 @@ pub const Queue = struct {
         if (q.node(f.def) != .item_fn) return error.GapBodyOrigin;
         if (has(q, f.def, "linkage")) return error.GapLinkage;
         if (has(q, f.def, "export_name")) return error.GapExportName;
-        const foreign = q.node(f.def).item_fn.body == .none;
+        const forward = self.dispatch.forwards.get(key);
+        const foreign = forward == null and q.node(f.def).item_fn.body == .none;
         const signature = try q.signature(f.def);
         if (signature.is_async) return error.GapAsyncBody;
         const sig = try self.represent(signature.sig, f.args);
         const abi = self.ts.get(sig).sig.abi;
-        if (abi != .empty and abi != self.c) return error.GapAbi;
+        if (abi != .empty and abi != self.c) {
+            if (!std.mem.eql(u8, q.text(abi), "llvm-intrinsic")) return error.GapAbi;
+            self.out.fault = try std.fmt.allocPrint(self.a, "GapVendorIntrinsic {s}", .{try adapters.linkName(self.a, q, f.def)});
+            return error.GapVendorIntrinsic;
+        }
         var c_sig = sig;
         const symbol = if (self.dispatch.symbol(f.def)) |name| blk: {
             var s = self.ts.get(sig).sig;
@@ -395,7 +401,8 @@ pub const Queue = struct {
         } else null;
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
         try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .location = try adapters.tracked(q, f.def) });
-        try self.jobs.append(self.a, .{ .external = symbol, .foreign = c_sig, .key = key, .depth = depth, .c = abi == self.c });
+        try self.jobs.append(self.a, .{ .external = symbol, .foreign = c_sig, .key = key, .depth = depth, .c = abi == self.c, .forward = forward });
+        if (forward) |to| if (to) |provider| try self.demand(provider, depth + 1);
         self.out.chain = @max(self.out.chain, depth);
     }
 
@@ -424,6 +431,18 @@ pub const Queue = struct {
         return err;
     }
 
+    /// rustc calls a function that stands for `F: FnOnce` through a shim, which reports where the library
+    /// declares `call_once`. A function held in a local without generics reports the call.
+    fn untracked(self: *Queue, generic: *const Checked, typed: *const rust.typed.Typed) !void {
+        if (self.program != null) return;
+        for (generic.h.exprs) |e| if (e == .call) {
+            const callee = @backingInt(e.call.callee);
+            const item = typed.expr_ty[callee];
+            if (self.ts.tag(generic.t.expr_ty[callee]) == .fn_def or self.ts.tag(item) != .fn_def) continue;
+            if (try adapters.tracked(self.q, self.ts.get(try self.dispatch.resolve(self, item)).fn_def.def)) return error.GapGenericCallerLocation;
+        };
+    }
+
     pub fn graph(self: *Queue, d: Def, args: T) anyerror!Body {
         if (self.closures.items.count() != 0) {
             const key = try self.ts.make(.{ .fn_def = .{ .def = d, .args = args } });
@@ -437,8 +456,9 @@ pub const Queue = struct {
         const checked = if (self.checked.get(d)) |known| known orelse return self.refused(.bodies, error.BodyNeedsItself) else checked: {
             try self.checked.put(self.a, d, null);
             errdefer _ = self.checked.remove(d);
-            const h = rust.body.lower(self.scratch, home, d, home.symbols) catch |err| return self.refused(.bodies, err);
-            const t = rust.body.checkCached(self.scratch, self.ts, q, &h, home.options.edition, &self.solve_cache) catch |err| return self.refused(.bodies, err);
+            const keep = if (self.arena != null) self.a else self.scratch;
+            const h = rust.body.lower(keep, home, d, home.symbols) catch |err| return self.refused(.bodies, err);
+            const t = rust.body.checkCached(keep, self.ts, q, &h, home.options.edition, &self.solve_cache) catch |err| return self.refused(.bodies, err);
             if (t.faults.len != 0) {
                 const f = t.faults[0];
                 var text: std.Io.Writer.Allocating = .init(self.a);
@@ -451,7 +471,7 @@ pub const Queue = struct {
                 if (f.member) self.out.member = home.symbols.get(f.name);
                 return self.refused(.bodies, error.BodyFault);
             }
-            const done = try self.scratch.create(Checked);
+            const done = try keep.create(Checked);
             done.* = .{ .h = h, .t = t };
             self.checked.putAssumeCapacity(d, done);
             break :checked done;
@@ -471,12 +491,14 @@ pub const Queue = struct {
         if (checked.h.unrolled == 0) {
             var typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
             typed.args = args;
+            if (args != T.no_args) try self.untracked(checked, &typed);
             return flow.body(&checked.h, &typed, &children);
         }
         const base = (try q.generics(d)).count();
         const instance = try unrolling.arguments(self.scratch, self.ts, args, base, checked.h.unrolled);
         var typed = try self.visit(checked.t, instance, 0, null);
         typed.args = instance;
+        if (args != T.no_args) try self.untracked(checked, &typed);
         const all = try unrolling.unroll(self, self.scratch, &checked.h, &typed, base, std.math.maxInt(u32));
         return flow.body(&all.h, &all.t, &children) catch |err| {
             if (err != error.FlowFault) return err;
@@ -541,10 +563,7 @@ pub const Queue = struct {
             if (stmt != .assign) continue;
             const r = stmt.assign.value;
             if (r == .cast and r.cast.kind == .reify_fn and self.program == null) {
-                const item = switch (r.cast.value) {
-                    .constant => |k| k.ty,
-                    .copy, .move => |p| if (p.path.len == 0) g.locals[@backingInt(p.local)].ty else return error.GapFunctionItem,
-                };
+                const item = try rust.graph.operandType(self.ts, g.locals, g.projections, r.cast.value);
                 try self.addressed(item, depth + 1);
             }
             if (r != .cast or r.cast.kind != .unsize) continue;
@@ -644,6 +663,7 @@ pub const Queue = struct {
         const job = self.jobs.items[i];
         if (job.bounds) |target| return adapters.bounds(a, target, self.ids.get(job.key).?.location);
         const opts = self.options(job);
+        if (job.forward) |to| return adapters.forward(a, self.ts, self.ids.get(job.key).?.signature, job.c, if (to) |target| self.ids.get(target).? else null, opts);
         if (job.shim != null) return calls.shim(a, self.ts, self.ids.get(job.key).?, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), opts);
         return if (job.external) |symbol| try adapters.thunk(a, self.ts, job.foreign, symbol, opts) else try rust.code.lowerWith(a, self.ts, &job.body, opts);
     }
@@ -657,7 +677,7 @@ pub const Queue = struct {
 
     fn prepare(self: *Queue, i: usize) !void {
         const job = self.jobs.items[i];
-        if (job.external == null and job.bounds == null and job.shim == null) {
+        if (job.external == null and job.bounds == null and job.shim == null and job.forward == null) {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
             const g = try self.specialize(try self.graph(f.def, f.args), f.args, job.depth);
@@ -750,7 +770,7 @@ pub const Queue = struct {
     pub fn finish(self: *Queue, workers: ?*work.WorkPool) !void {
         var i: usize = 0;
         while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
-        try @import("../ext/effects/mod.zig").check(self);
+        try @import("effects/mod.zig").check(self);
         try self.pool.finish();
         const n = self.jobs.items.len;
         try self.out.module.functions.resize(self.a, n);
@@ -782,10 +802,23 @@ fn retain(a: A, f: *ssa.Function) !void {
 pub const Step = enum { items, bodies, flow, code };
 
 pub const Coverage = struct {
+    root: rust.ids.Crate,
     done: usize = 0,
+    /// Functions of `root` itself that wrap a vendor intrinsic. A library offers thousands of them, so
+    /// one fails only the crate that reaches it from outside.
+    offered: usize = 0,
     failures: std.EnumArray(Step, std.StringArrayHashMapUnmanaged(struct { count: usize, example: Def })) = .initFill(.empty),
     fn failed(c: *Coverage, q: *Queue, prior: usize, d: Def, err: anyerror) !void {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.GapVendorIntrinsic) {
+            // One cause, whatever the intrinsic.
+            q.out.fault = null;
+            if (d.owner() == c.root) {
+                c.offered += 1;
+                q.out.step = null;
+                return;
+            }
+        }
         const query = q.out.fault == null and q.q.faults.items.len > prior;
         const reason = q.out.fault orelse if (query) q.q.faults.items[prior].reason else @errorName(err);
         const step = q.out.step orelse if (query) Step.items else .code;
@@ -936,9 +969,9 @@ pub fn onTop(a: A, s: *Session, src: S, workers: ?*work.WorkPool, out: *Product,
 }
 
 test {
-    _ = native;
     _ = @import("vectors.zig");
-    _ = @import("../ext/effects/mod.zig");
-    _ = @import("../ext/comptime/test.zig");
-    _ = @import("../ext/safe/mod.zig");
+    _ = native;
+    _ = @import("effects/mod.zig");
+    _ = @import("../tests/comptime.zig");
+    _ = @import("../flow/range/mod.zig");
 }

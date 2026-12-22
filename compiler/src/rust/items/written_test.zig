@@ -1,0 +1,82 @@
+//! What a written type means in its place: its edition, its `_` and its elided lifetimes.
+const std = @import("std");
+const t = std.testing;
+const Edition = @import("../ids.zig").Edition;
+const Code = @import("../body/typed.zig").Code;
+const source = @import("../tests/solve.zig");
+
+const lang = " #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} impl Copy for u8{} ";
+
+fn expectItems(edition: Edition, text: []const u8, want: ?[]const u8) !void {
+    errdefer std.debug.print("{s}\n", .{text});
+    const got = try source.itemsIn(edition, text);
+    if (want) |code| try t.expectEqualStrings(code, got orelse return error.Accepted) else if (got) |code| {
+        std.debug.print("{s}\n", .{code});
+        return error.Refused;
+    }
+}
+
+test "rust.items a path to a trait is a trait object before edition 2021" {
+    const defs = lang ++ "trait E{} mod m{pub trait E{}} struct B<T:?Sized>(*const T); trait Has{type X;} ";
+    inline for (.{
+        "fn f(x:&E){}",
+        "fn f(x:&m::E,y:&'static mut E){}",
+        "fn f(x:B<E>)->*const E{x.0}",
+        "impl Has for B<E>{type X=B<m::E>;}",
+        "impl E for E{}",
+    }) |text| {
+        try expectItems(.rust2015, defs ++ text, null);
+        try expectItems(.rust2018, defs ++ text, null);
+        try expectItems(.rust2021, defs ++ text, "E0782");
+        try expectItems(.rust2024, defs ++ text, "E0782");
+    }
+    try t.expectEqual(null, try source.checkIn(.rust2018, "fn f(x:&dyn E){let y:&E=x;}" ++ defs));
+}
+
+test "rust.items a Copy impl needs every field to be Copy" {
+    const defs = lang ++ "struct N; ";
+    inline for (.{
+        .{ "struct A(u8); impl Copy for A{}", null },
+        .{ "struct A(N); impl Copy for A{}", "E0204" },
+        .{ "struct A<T>(T); impl<T:Copy> Copy for A<T>{}", null },
+        .{ "struct A<T>(T); impl<T> Copy for A<T>{}", "E0204" },
+        .{ "struct A<'a,T>(&'a T,*mut N); impl<'a,T> Copy for A<'a,T>{}", null },
+        .{ "struct A<'a>(&'a mut u8); impl<'a> Copy for A<'a>{}", "E0204" },
+        .{ "enum A{X(u8),Y{n:N}} impl Copy for A{}", "E0204" },
+        .{ "trait P{type X;} struct A<T:P>(T::X); impl<T:P> Copy for A<T> where T::X:Copy{}", null },
+        .{ "trait P{type X;} struct A<T:P>(T::X); impl<T:P> Copy for A<T>{}", "E0204" },
+    }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
+}
+
+test "rust.items elided lifetimes inside an object and behind a wrapped self" {
+    const defs = lang ++ "trait I{type X;} struct Pin<P>(P); #[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A>{#[lang=\"fn_once_output\"] type Output;} struct S; ";
+    inline for (.{
+        .{ "fn f(x:&mut dyn I<X=&u8>){}", null },
+        .{ "fn f(x:&dyn I<X=&u8>)->&u8{loop{}}", "E0106" },
+        .{ "static A:&dyn I<X=&u8>=loop{};", null },
+        .{ "fn f(x:*const dyn O(u8)->&u8){}", "E0106" },
+        .{ "impl S{fn f(self:Pin<&mut Self>,x:&u8)->&u8{loop{}}}", null },
+        .{ "impl S{fn f(x:&u8,y:&u8)->&u8{loop{}}}", "E0106" },
+    }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
+}
+
+test "rust.items a _ in a body's type is a variable and in a declaration is refused" {
+    const defs = lang ++ "struct W<T>(T); struct N<'a,H>{a:&'a u8,h:H} ";
+    const cases = [_]struct { []const u8, ?Code }{
+        .{ "fn f(x:u8){let y:W<_>=W(x); let z:u8=y.0;}", null },
+        .{ "fn f(x:&u8){let y:*const _=x; let z:*const u8=y;}", null },
+        .{ "fn f(x:&u8)->*const u8{x as *const _ as *const u8}", null },
+        .{ "fn f(x:*const u8){let y=x as *const _; let z:*const bool=y;}", null },
+        .{ "fn f(x:&u8){let y=x as *const _; let z:*const bool=y;}", .invalid_cast },
+        .{ "fn f(x:&u8){let y:(W<_>,_)=(W(x),true); let z:u8=y.1;}", .mismatched_types },
+        .{ "fn f<'a>(a:&'a u8)->N<'a,bool>{N::<'a>{a,h:true}}", null },
+        .{ "fn f<'a>(a:&'a u8)->N<'a,bool>{N::<'a,u8>{a,h:true}}", .mismatched_types },
+    };
+    for (cases) |case| {
+        var buffer: [512]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{s} {s}", .{ case[0], defs });
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqual(case[1], try source.check(text));
+    }
+    try expectItems(.rust2024, defs ++ "fn f(x:W<_>){}", "E0121");
+}

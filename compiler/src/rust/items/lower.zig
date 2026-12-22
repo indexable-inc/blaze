@@ -3,10 +3,11 @@ const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
+const fold = @import("../types/fold.zig");
 const paths = @import("paths.zig");
 const params = @import("generics.zig");
 const Context = @import("context.zig").Context;
-const Error = @import("query.zig").Error;
+const Error = @import("../types/query.zig").Error;
 const Def = ids.Def;
 const Index = tree.Index;
 
@@ -112,7 +113,15 @@ pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Regi
         c.impl_region = i + 1;
         return q.types.make(.{ .re_param = .{ .index = i, .name = .empty } });
     }
-    if (!c.input) return c.output orelse q.fail(d, "E0106");
+    if (!c.input) {
+        if (c.output) |r| return r;
+        const around = c.around orelse return q.fail(d, "E0106");
+        // The object's binder lies between this place and the elided region's.
+        return fold.shift(q.types, try lifetime(q, d, around, .none), 1) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => q.fail(d, "elided region binder"),
+        };
+    }
     const index = c.regions;
     c.regions = std.math.add(u32, index, 1) catch return q.fail(d, "region count overflow");
     return q.types.make(.{ .re_bound = .{ .depth = 0, .index = index } });
@@ -147,7 +156,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         },
         .ty_paren => |x| return lower(q, d, c, x.ty),
         .ty_never => return .never,
-        .ty_infer => return q.fail(d, "E0121"),
+        .ty_infer => return c.hole(q, d, .ty),
         .ty_impl => {
             const target = q.find(d, n) orelse return q.fail(d, "unindexed impl Trait");
             return switch (q.kind(target)) {
@@ -246,6 +255,7 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     if (n != outer) try q.expectConst(d, n, expected);
     const value = unparen(tr, outer);
     switch (tr.get(value)) {
+        .ty_infer, .expr_infer => return c.hole(q, d, .const_),
         .lit => return literal(q, d, value, expected, false),
         .expr_unary => |x| if (x.op == .neg and tr.tag(x.value) == .lit) return literal(q, d, x.value, expected, true),
         .ty_path, .expr_path, .path => {

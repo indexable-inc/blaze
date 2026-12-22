@@ -6,7 +6,7 @@ const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const outlives = @import("../types/outlives.zig");
-const query = @import("query.zig");
+const query = @import("../types/query.zig");
 const Def = @import("../ids.zig").Def;
 const Term = ty.Term;
 
