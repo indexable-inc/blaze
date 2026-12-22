@@ -52,12 +52,7 @@ pub fn clauses(c: anytype, of: Def) !T {
             }
             try list.append(c.a, .of(.ty, try fold.eraseFree(c.ts, pred)));
         }
-        // Only `const {}` knows the bounds around it. A constant in a type can be in one of those bounds, so knowing
-        // them would take its own value.
-        if (comptime @hasDecl(@TypeOf(c.q.*), "column")) if (c.q.kind(d) == .anon_const) switch (c.q.column(d, .const_context)) {
-            .argument, .array_length, .parameter => break,
-            .condition, .inline_body => {},
-        };
+        if (alone(c.q, d)) break;
         const parent = c.q.parent(d) orelse break;
         switch (c.q.kind(parent)) {
             .trait => {
@@ -80,6 +75,17 @@ pub fn clauses(c: anytype, of: Def) !T {
     } else return error.PredicateParentDepth;
     try staticSupers(c, &list);
     return c.ts.list(list.items);
+}
+
+/// A constant inside a type names no parameter, so it does not get the bounds around it either. One in a where clause
+/// would need its own value to know them.
+fn alone(q: anytype, d: Def) bool {
+    if (comptime !@hasField(@TypeOf(q.*), "db")) return false;
+    if (q.kind(d) != .anon_const) return false;
+    return switch (q.column(d, .const_context)) {
+        .argument, .array_length, .parameter => !@import("../../items/data.zig").hasFeature(q, .{ .crate = d.crate, .index = 0 }, "generic_const_exprs"),
+        .repeat_count, .condition, .inline_body => false,
+    };
 }
 
 /// `T: Tr` also says `T: 'static` when `Tr` or a supertrait does.
@@ -738,6 +744,8 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
         }
         try argument(c, a, param.term(), hint);
     }
+    // As in rustc: `let g = hint::<u16>(P::put); g(&&1u16)` passes a `&u16`, which the bound on `hint`'s parameter says.
+    if (comptime @hasField(@TypeOf(c.*), "waits")) try solve(c, false);
     if (has_closures) {
         // Later arguments can determine the types of earlier closure parameters.
         for (values, inputs, hints) |a, param, hint| if (c.b.exprs[@backingInt(a)] == .closure) {

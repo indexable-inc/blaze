@@ -870,7 +870,7 @@ pub const Walk = struct {
             .expr_continue => |p| try w.label(p.label, false),
             .expr_repeat => |p| {
                 try w.visit(p.value);
-                try w.constant(p.len, .array_length);
+                try w.constant(p.len, .repeat_count);
             },
             .expr_struct => |p| {
                 try w.visit(p.path);
