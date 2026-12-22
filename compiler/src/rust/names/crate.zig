@@ -834,6 +834,7 @@ test "rust.names a const closure and an unstable cfg need their feature" {
         .{ ids.Edition.rust2024, "#[cfg(version(\"1.42\"))] fn f() {} #[cfg(any(true, target(os = \"x\")))] fn g() {}", 2 },
         .{ ids.Edition.rust2024, "#[cfg(not(version(\"1.42\")))] fn f() {} struct A { #[cfg_attr(false, x)] a: u8, #[cfg(fmt_debug = \"full\")] b: u8 }", 2 },
         .{ ids.Edition.rust2024, "macro_rules! m { () => { #[cfg(target_object_format = \"elf\")] fn f() {} } } m!{}", 1 },
+        .{ ids.Edition.rust2024, "#[cfg(ub_checks)] fn f() {} #[cfg(overflow_checks)] fn g() {}", 2 },
         .{ ids.Edition.rust2024, "#[cfg(false)] mod a { #[cfg(version(\"1.42\"))] fn f() {} }", 0 },
         .{ ids.Edition.rust2024, "#![feature(cfg_version)] #[cfg(version(\"1.42\"))] fn f() {}", 0 },
         .{ ids.Edition.rust2024, "#![cfg_attr(version(\"1.42\"), feature(cfg_version))] #[cfg(version(\"1\"))] fn f() {}", 0 },

@@ -106,8 +106,14 @@ const gated = std.StaticStringMap(Feature).initComptime(.{
     .{ "target_has_threads", .cfg_target_has_threads },
     .{ "target_object_format", .cfg_target_object_format },
     .{ "target_thread_local", .cfg_target_thread_local },
+    .{ "ub_checks", .cfg_ub_checks },
     .{ "version", .cfg_version },
 });
+comptime {
+    // `target(..)` is a form, not a name.
+    for (std.enums.values(Feature)) |f| if (f != .cfg_target_compact and std.mem.findScalar(Feature, gated.values(), f) == null)
+        @compileError("no predicate needs " ++ @tagName(f));
+}
 /// The features that evaluated predicates need, each with the first token that asks. Also of a branch that decides
 /// nothing. `Crate.gate` judges them.
 pub const Needs = std.EnumMap(Feature, u32);
