@@ -1199,6 +1199,15 @@ pub fn Constraints(comptime Q: type) type {
         const Chosen = struct { def: Def, args: T };
         /// The impl for a goal, with nodes for its parameters that satisfy its header.
         fn select(s: *S, tr: Def, args: T, depth: usize) anyerror!?Chosen {
+            const it = try s.picked(tr, args) orelse return null;
+            const header = try s.land(try fold.subst(s.ts, (try s.q.impl(it.def)).trait.?.args, it.args), .unknown);
+            try s.lists(header, args, .exact, header, args, 0);
+            if (s.paid) |paid| try paid.put(s.a, .{ .def = it.def, .need = .header, .args = try s.erase(it.args) }, {});
+            try s.demand(it.def, it.args, depth + 1);
+            return it;
+        }
+        /// The impl and its arguments. Nothing is owed yet.
+        fn picked(s: *S, tr: Def, args: T) anyerror!?Chosen {
             const snap = s.table.snapshot();
             defer s.table.rollback(snap);
             var solver = Solver.init(s.q, &s.table, s.cache, s.erased_env);
@@ -1216,13 +1225,7 @@ pub fn Constraints(comptime Q: type) type {
                 try s.lose(&.{args});
                 return null;
             }
-            const imp = try s.q.impl(inst.def);
-            const params = try s.parameters(inst.def, imp.trait.?.args, args, erased);
-            const header = try s.land(try fold.subst(s.ts, imp.trait.?.args, params), .unknown);
-            try s.lists(header, args, .exact, header, args, 0);
-            if (s.paid) |paid| try paid.put(s.a, .{ .def = inst.def, .need = .header, .args = try s.erase(params) }, {});
-            try s.demand(inst.def, params, depth + 1);
-            return .{ .def = inst.def, .args = params };
+            return .{ .def = inst.def, .args = try s.parameters(inst.def, (try s.q.impl(inst.def)).trait.?.args, args, erased) };
         }
 
         /// The arguments of an impl's parameters that the goal fixes, or the value of a projection in a
@@ -2398,6 +2401,20 @@ pub fn Constraints(comptime Q: type) type {
                 else => {},
             }
         }
+        /// The traits that `def` asks for hold, so what their impls ask of a lifetime does too.
+        fn presumed(s: *S, def: Def, args: T, above: usize) anyerror!void {
+            if (above == 64) return error.GapRegionDepth;
+            for (try s.q.predicates(def)) |p| switch (s.ts.get(try fold.subst(s.ts, p, args))) {
+                .is_trait => |x| if (x.regions == 0 and x.polarity == .positive and !outlives.indifferent(s.q.langOf(x.trait))) {
+                    const of = try s.land(x.args, .unknown);
+                    const found = try s.picked(x.trait, of) orelse continue;
+                    try s.presumed(found.def, found.args, above + 1);
+                },
+                .outlives_ty => |x| if (above != 0 and x.regions == 0) try s.promise(try s.land(x.ty, .unknown), try s.free(x.region), 0),
+                .outlives_region => |x| if (above != 0 and x.regions == 0) try s.known.append(s.a, .{ .at = s.at, .from = try s.free(x.a), .to = try s.free(x.b) }),
+                else => {},
+            };
+        }
         const Implied = struct {
             s: *S,
             depth: usize,
@@ -2417,7 +2434,15 @@ pub fn Constraints(comptime Q: type) type {
                     const sig = try s.q.signature(owner);
                     const tys = s.ts.items(s.ts.get(try s.declared(sig.sig, .unknown)).sig.tys);
                     if (tys.len != params.len + 1) return error.GapRegionSignature;
-                    for (tys) |t| try s.implied(t.term(), 0);
+                    for (tys) |t| {
+                        try s.implied(t.term(), 0);
+                        var inner = t.term();
+                        while (s.ts.tag(inner) == .ref) inner = s.ts.get(inner).ref.ty;
+                        if (s.ts.tag(inner) == .adt) {
+                            const v = s.ts.get(inner).adt;
+                            if (try @import("compat.zig").promises(s.ts, s.q, owner, v.def)) try s.presumed(v.def, v.args, 0);
+                        }
+                    }
                     // What an argument of a projection needs is known even where its value leaves it out.
                     if (s.ts.flags(sig.sig).has_alias)
                         try s.implied(s.ts.get(try fold.open(s.ts, try fold.subst(s.ts, sig.sig, s.generic), s.late)).sig.tys, 0);
