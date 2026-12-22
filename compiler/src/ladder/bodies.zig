@@ -336,7 +336,7 @@ fn one(fault: *?rust.typed.Fault, a: A, ts: ty.Types, q: *DB.Worker, root: *cons
             r.bodies.lines += x.lines;
         }
     } else r.bodies.initialized += 1;
-    if (flow) return r.flow.lower(a, ts, q, d, &h, &t);
+    if (flow) return r.flow.lower(a, ts, q, cache, d, &h, &t);
     return null;
 }
 

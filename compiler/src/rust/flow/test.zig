@@ -501,7 +501,8 @@ fn sources(comptime execute: bool, cases: anytype) !void {
         const sig = try q.signature(h.owner);
         const terms = ts.items(ts.get(sig.sig).sig.tys);
         const output = try rust.types.fold.erase(ts, terms[terms.len - 1].term());
-        const out = flow.family(a, ts, &q, &h, &checked, output, .rust2024, true, &children) catch |e| {
+        var cache: flow.Cache = .{};
+        const out = flow.family(a, ts, &q, &cache, &h, &checked, output, .rust2024, true, &children) catch |e| {
             if (refused) continue;
             return e;
         };

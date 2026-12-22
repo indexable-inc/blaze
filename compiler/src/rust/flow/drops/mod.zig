@@ -528,7 +528,8 @@ test "rust.flow consuming capture and partial struct move use field drop flags" 
     const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
     const t = try rust.body.check(a, ts, &q, &h, .rust2024);
     var children: std.ArrayList(g.Body) = .empty;
-    const result = try rust.flow.family(a, ts, &q, &h, &t, t.expr_ty[@backingInt(h.value)], .rust2024, true, &children);
+    var cache: rust.flow.Cache = .{};
+    const result = try rust.flow.family(a, ts, &q, &cache, &h, &t, t.expr_ty[@backingInt(h.value)], .rust2024, true, &children);
     try std.testing.expect(result == .body);
     try std.testing.expectEqual(1, children.items.len);
     for ([_]g.Body{ result.body, children.items[0] }) |body| {
@@ -541,7 +542,7 @@ test "rust.flow consuming capture and partial struct move use field drop flags" 
     }
     const bad = try rust.body.lower(a, &names, names.children(names.table.root)[1], symbols);
     const typed = try rust.body.check(a, ts, &q, &bad, .rust2024);
-    const rejected = try rust.flow.runWithItems(a, ts, &q, &bad, &typed, typed.expr_ty[@backingInt(bad.value)], .rust2024, true);
+    const rejected = try rust.flow.runWithItems(a, ts, &q, &cache, &bad, &typed, typed.expr_ty[@backingInt(bad.value)], .rust2024, true);
     try std.testing.expect(rejected == .fault);
     try std.testing.expectEqual(509, @backingInt(rejected.fault.code));
 }
