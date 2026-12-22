@@ -70,22 +70,45 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         }
 
         const Entry = packed struct(u32) { id: Id = empty, tag: Tag = std.math.maxInt(Tag) };
-        const Table = struct {
-            slots: []Atomic(u32),
-            pub const changes = true;
-            pub fn imaged(table: *const Table, w: anytype, at: usize) @TypeOf(w.*).Error!void {
-                w.point(at + @offsetOf(Table, "slots"), try w.again(Atomic(u32), table.slots));
-            }
-        };
+        const Slots = [*]Atomic(u32);
+        /// A shard's slots lie in pieces: `fewest` of them, and then as many again each time they get full. So growing
+        /// leaves no old table behind, which a reader without the lock would keep from being freed.
+        const fewest = 64;
         const Shard = struct {
-            /// Replaced when it grows. A reader of an old table can only miss,
-            /// and a miss looks again under the lock.
-            table: Atomic(?*Table) = .init(null),
+            /// How many slots there are, a power of 2. A reader that sees them move can only miss, and a miss looks
+            /// again under the lock.
+            size: Atomic(u32) = .init(0),
             lock: Lock = .{},
             used: u32 = 0,
             /// The id of the next item, and the free words after it in its chunk.
             next: u32 = 0,
             left: u32 = 0,
+            /// Slot `i` is at `pieces[pieceOf(i)][i]`: each points as if the ones before it were there too.
+            pieces: [id_bits + 1]Atomic(usize) = if (sharing == .shared) @splat(.init(0)) else undefined,
+
+            inline fn pieceOf(i: usize) usize {
+                return @bitSizeOf(usize) - @as(usize, @clz(i / fewest));
+            }
+            fn startOf(n: usize) usize {
+                return if (n == 0) 0 else @as(usize, fewest / 2) << @intCast(n);
+            }
+            inline fn at(s: *const Shard, i: usize) *Atomic(u32) {
+                return @ptrFromInt(s.pieces[pieceOf(i)].load(.monotonic) +% i * @sizeOf(u32));
+            }
+            fn piece(s: *const Shard, n: usize) []Atomic(u32) {
+                const start = startOf(n);
+                const slots: Slots = @ptrFromInt(s.pieces[n].load(.monotonic) +% start * @sizeOf(u32));
+                return slots[0..if (n == 0) fewest else start];
+            }
+            fn count(s: *const Shard) usize {
+                const size = s.size.load(.monotonic);
+                return if (size == 0) 0 else pieceOf(size - 1) + 1;
+            }
+
+            pub const changes = true;
+            pub fn imaged(s: *const Shard, w: anytype, here: usize) @TypeOf(w.*).Error!void {
+                for (0..s.count()) |n| w.point(here + @offsetOf(Shard, "pieces") + n * @sizeOf(usize), try w.again(Atomic(u32), s.piece(n)) -% startOf(n) * @sizeOf(u32));
+            }
         };
         const Padded = struct { shard: Shard align(std.atomic.cache_line) = .{} };
 
@@ -182,8 +205,10 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         /// Whether the word at `at` can change when an item is added: all that `imaged` never leaves to the layer below.
         pub fn changes(self: *const Self, at: usize) bool {
             if (at -% @intFromPtr(self) < @sizeOf(Self)) return true;
-            for (&self.shards) |*s| if (s.shard.table.load(.monotonic)) |table|
-                if (at -% @intFromPtr(table.slots.ptr) < table.slots.len * @sizeOf(u32)) return true;
+            for (&self.shards) |*s| for (0..s.shard.count()) |n| {
+                const slots = s.shard.piece(n);
+                if (at -% @intFromPtr(slots.ptr) < slots.len * @sizeOf(u32)) return true;
+            };
             return false;
         }
 
@@ -237,11 +262,12 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
             return true;
         }
         fn find(self: *const Self, s: *const Shard, h: u64, item: []const T) ?u32 {
-            const slots = (s.table.load(.acquire) orelse return null).slots;
+            const size = s.size.load(.acquire);
+            if (size == 0) return null;
             const tag: u32 = @bitCast(Entry{ .id = 0, .tag = tagOf(h) });
-            var i = @as(usize, @truncate(h)) & (slots.len - 1);
-            while (true) : (i = (i + 1) & (slots.len - 1)) {
-                const word = slots[i].load(.acquire);
+            var i = @as(usize, @truncate(h)) & (size - 1);
+            while (true) : (i = (i + 1) & (size - 1)) {
+                const word = s.at(i).load(.acquire);
                 // The id alone where the tags agree: one comparison decides on most slots.
                 const id = word ^ tag;
                 if (id <= empty) {
@@ -252,26 +278,38 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         }
         /// Under the lock of the shard.
         fn insert(self: *Self, s: *Shard, h: u64, id: u32) A.Error!void {
-            var table = s.table.load(.monotonic);
-            if (table == null or (s.used + 1) * 4 > table.?.slots.len * 3) {
-                const a = self.arena.allocator();
-                const bigger = try a.create(Table);
-                bigger.* = .{ .slots = try a.alloc(Atomic(u32), if (table) |old| old.slots.len * 2 else 64) };
-                @memset(bigger.slots, .init(@bitCast(Entry{})));
-                if (table) |old| for (old.slots) |*slot| {
-                    const e: Entry = @bitCast(slot.load(.monotonic));
-                    if (e.id != empty) place(bigger, hash(self.get(e.id)), e.id);
-                };
-                s.table.store(bigger, .release);
-                table = bigger;
-            }
-            place(table.?, h, id);
+            const size = s.size.load(.monotonic);
+            if ((s.used + 1) * 4 > size * 3) try self.grow(s, size);
+            place(s, h, id);
             s.used += 1;
         }
-        fn place(table: *Table, h: u64, id: u32) void {
-            var i = @as(usize, @truncate(h)) & (table.slots.len - 1);
-            while (@as(Entry, @bitCast(table.slots[i].load(.monotonic))).id != empty) i = (i + 1) & (table.slots.len - 1);
-            table.slots[i].store(@bitCast(Entry{ .id = @intCast(id), .tag = tagOf(h) }), .release);
+        fn grow(self: *Self, s: *Shard, size: u32) A.Error!void {
+            const none: Atomic(u32) = .init(@bitCast(Entry{}));
+            const n: usize = if (size == 0) 0 else Shard.pieceOf(size);
+            const more = try self.arena.allocator().alloc(Atomic(u32), if (size == 0) fewest else size);
+            @memset(more, none);
+            // Freed before anything else is asked of this allocator, so an arena under it reuses the place.
+            const old = try self.allocator().alloc(u32, size);
+            defer self.allocator().free(old);
+            var from: usize = 0;
+            for (0..n) |i| {
+                const slots = s.piece(i);
+                for (old[from..][0..slots.len], slots) |*to, *slot| to.* = slot.load(.monotonic);
+                from += slots.len;
+            }
+            s.pieces[n].store(@intFromPtr(more.ptr) -% Shard.startOf(n) * @sizeOf(u32), .monotonic);
+            for (0..n) |i| for (s.piece(i)) |*slot| slot.store(none.raw, .monotonic);
+            s.size.store(@intCast(size + more.len), .release);
+            for (old) |word| {
+                const e: Entry = @bitCast(word);
+                if (e.id != empty) place(s, hash(self.get(e.id)), e.id);
+            }
+        }
+        fn place(s: *Shard, h: u64, id: u32) void {
+            const mask = s.size.load(.monotonic) - 1;
+            var i = @as(usize, @truncate(h)) & mask;
+            while (@as(Entry, @bitCast(s.at(i).load(.monotonic))).id != empty) i = (i + 1) & mask;
+            s.at(i).store(@bitCast(Entry{ .id = @intCast(id), .tag = tagOf(h) }), .release);
         }
     };
 }
