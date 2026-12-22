@@ -227,7 +227,8 @@ pub fn emit(s: anytype, i: usize, d: g.Place) anyerror!void {
     for (plan.calls, start..) |c, j| {
         const arg = try s.temp(plan.elem, o);
         try call(s, c.function, &.{values[c.index]}, arg, o);
-        s.operands.items[j] = try s.read(plan.elem, arg);
+        const operand = try s.read(plan.elem, arg);
+        s.operands.items[j] = operand;
     }
     try s.assign(array, .{ .aggregate = .{ .kind = .{ .array = plan.elem }, .fields = .{ .start = start, .len = len } } }, o);
     try call(s, plan.finish, &.{ plan.template, try borrow(s, array, plan.array, o) }, d, o);

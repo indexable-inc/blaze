@@ -212,7 +212,8 @@ const Graph = struct {
                 break;
             } else return error.MissingIncoming;
         }
-        g.w.bytes.items[at] = try narrow(u8, (g.w.bytes.items.len - at - 1) / 2);
+        const width = try narrow(u8, (g.w.bytes.items.len - at - 1) / 2);
+        g.w.bytes.items[at] = width;
     }
 
     fn lower(g: Graph, i: u32, x: ssa.Inst, phi: u32) !void {
