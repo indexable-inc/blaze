@@ -227,8 +227,7 @@ pub const Sections = struct {
         }
         for (texts.items) |x| {
             queue.out.at = x.def;
-            const prior = queue.q.faults.items.len;
-            self.fill(queue, x) catch |err| try failedSince(queue, coverage, prior, x.def, err);
+            self.fill(queue, x) catch |err| try failed(queue, coverage, x.def, err);
         }
         for (kept.items) |d| {
             queue.out.at = d;
