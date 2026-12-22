@@ -51,7 +51,7 @@ pub const Product = struct {
     roots: []const Root = &.{},
     test_mode: bool = false,
     /// The C convention of the machine that runs the program. Null refuses every C function by name.
-    target: ?ssa.convention.Target = ssa.convention.host,
+    target: ?ssa.convention.Target = if (@import("builtin").is_test) ssa.convention.tested else ssa.convention.host,
     /// What the target declares, for a file compiled on its own.
     cfg: []const @import("../names/cfg.zig").Value = &.{},
     entry: ssa.FnId = 0,

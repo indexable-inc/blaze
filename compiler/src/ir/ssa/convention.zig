@@ -12,6 +12,8 @@ pub const host: ?Target = switch (builtin.cpu.arch) {
     .x86_64 => if (builtin.os.tag == .windows) .win64 else if (builtin.os.tag.isDarwin()) null else .sysv,
     else => null,
 };
+/// What a test's code runs with. Only a 16-bit float tells an x86_64 Mac, where `tools/fast.sh` runs, from `sysv`.
+pub const tested: ?Target = host orelse if (builtin.cpu.arch == .x86_64) .sysv else null;
 
 // No field may have a default: a new rule must be decided for every row.
 pub const Convention = struct {

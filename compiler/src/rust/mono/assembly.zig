@@ -24,7 +24,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
     const ts = queue.ts;
     const x = r.b.asms[c.callee.constant.value.assembly];
     const a = r.a;
-    const target = ssa.convention.host orelse return error.GapAssemblyTarget;
+    const target = queue.out.target orelse return error.GapAssemblyTarget;
     if (x.options.att_syntax) return error.GapAttSyntax;
     // The function made here has no unwind table.
     if (x.options.may_unwind and queue.panic != .abort) return error.GapUnwindingAssembly;
