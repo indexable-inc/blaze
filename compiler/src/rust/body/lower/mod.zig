@@ -137,7 +137,7 @@ fn Builder(comptime Names: type) type {
         arguments: []h.Path.Arg = &.{},
 
         fn source(b: *B) *const defs.Source {
-            return &b.names.sources()[@backingInt(b.buffer)];
+            return b.names.buffer(b.buffer);
         }
         pub fn tree(b: *B) *const t.Tree {
             return &b.source().tree;

@@ -101,7 +101,7 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
         }
         const m = r.?.res.def;
         const h = c.home(m);
-        const key = h.metadata.items[m.index].builtin orelse {
+        const key = h.metadata.items(.rest)[m.index].builtin orelse {
             if (try walk.derive(d, at, m, v.origin(tok))) continue;
             try c.fault(at, .gap, v.word(tok));
             continue;

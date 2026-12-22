@@ -446,7 +446,7 @@ pub const Render = struct {
         const d = f.owners.get(.{ .buffer = r.buffer, .node = n }) orelse return null;
         for (c.children(d)) |child| {
             var b = c.row(child).place.buffer;
-            while (c.sources()[@backingInt(b)].from == .call) b = c.sources()[@backingInt(b)].from.call.buffer;
+            while (c.buffer(b).from == .call) b = c.buffer(b).from.call.buffer;
             if (b != r.buffer) return b;
         }
         return null;

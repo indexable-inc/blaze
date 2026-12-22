@@ -51,7 +51,7 @@ pub fn defined(a: A, io: std.Io, unit: Unit) ![]const Macro {
 /// `defined` see nothing that a macro of a dependency writes.
 fn selfMade(c: *const names.Crate, buffer: ids.Buffer) bool {
     var at = buffer;
-    while (true) switch (c.sources()[@backingInt(at)].from) {
+    while (true) switch (c.buffer(at).from) {
         .file => return true,
         .call => |call| {
             const t = c.ast(call.buffer);
