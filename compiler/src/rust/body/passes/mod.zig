@@ -18,7 +18,7 @@ fn adjusted(ts: *const typed.Typed, e: hir.Expr) ty.Ty {
 
 fn signature(ts: ty.Types, q: anytype, t: *const typed.Typed, node: hir.Node, i: usize) !?query.Signature {
     switch (node) {
-        .call => |c| switch (ts.get(adjusted(t, c.callee))) {
+        .call => |c| if (t.resolution[i] == .item and q.kind(t.resolution[i].item.def) == .assoc_fn) return try q.signature(t.resolution[i].item.def) else switch (ts.get(adjusted(t, c.callee))) {
             .ref => |r| if (ts.tag(r.ty) == .closure or ts.tag(r.ty) == .coroutine_closure) return null else return error.CallSafety,
             .fn_def => |f| {
                 if (q.kind(f.def) == .constructor) return null;

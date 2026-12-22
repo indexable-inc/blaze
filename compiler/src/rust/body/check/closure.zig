@@ -194,7 +194,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
 const eq = @import("../../types/relate.zig").eq;
 const Bound = struct { self: T, input: T, output: ?T, kind: ty.ClosureKind };
 
-fn bound(c: anytype, pred: T) ?Bound {
+pub fn bound(c: anytype, pred: T) ?Bound {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "lang")) return null;
     var output: ?T = null;
     var kind: ty.ClosureKind = .fn_once;

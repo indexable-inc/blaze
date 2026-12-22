@@ -147,7 +147,23 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
         _ = try eq(&c.table, out, t);
     };
     const inputs = all[@intFromBool(receiver) .. all.len - 1];
-    for (c.b.list(args), inputs) |a, param| _ = try c.expr(a, c.table.shallow(param.term()));
+    const values = c.b.list(args);
+    var has_closures = false;
+    for (values, inputs) |a, param| {
+        if (comptime @hasField(@TypeOf(c.b.*), "exprs")) {
+            if (c.b.exprs[@backingInt(a)] == .closure) {
+                has_closures = true;
+                continue;
+            }
+        }
+        _ = try c.expr(a, c.table.shallow(param.term()));
+    }
+    if (has_closures) {
+        // Later arguments can determine the types of earlier closure parameters.
+        for (values, inputs) |a, param| if (c.b.exprs[@backingInt(a)] == .closure) {
+            _ = try c.expr(a, c.table.shallow(param.term()));
+        };
+    }
     return out;
 }
 
@@ -174,9 +190,58 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
             return arguments(c, e, x.args, try fold.erase(c.ts, p.sig), false, expected);
         },
         .prim, .tuple, .array, .slice, .ptr => return c.fault(e, .not_callable, callee, .err),
+        .param, .adt, .alias, .dynamic => return callable(c, e, x, callee, expected),
         else => return error.CallableTrait,
     };
     return error.CallDerefDepth;
+}
+
+fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, expected: ?T) anyerror!T {
+    const env = c.ts.items(try environment(c));
+    const closure = @import("closure.zig");
+    var best: ?ty.ClosureKind = null;
+    var inputs: ?T = null;
+    var output: ?T = null;
+    var parent: Def = Def.none;
+    for (env) |entry| {
+        const bound = closure.bound(c, entry.term()) orelse continue;
+        if (bound.self != callee or c.ts.tag(bound.input) != .tuple) continue;
+        if (inputs != null and inputs.? != bound.input) return error.AmbiguousCallBound;
+        inputs = bound.input;
+        if (bound.output) |o| {
+            if (output != null and output.? != o) return error.AmbiguousCallOutput;
+            output = o;
+        } else if (best == null or @backingInt(bound.kind) < @backingInt(best.?)) {
+            best = bound.kind;
+            parent = c.ts.get(entry.term()).is_trait.trait;
+        }
+    }
+    const kind = best orelse return error.CallableTrait;
+    var method_id: Def = Def.none;
+    for ((try c.q.trait(parent)).items) |member| {
+        if (c.q.kind(member) != .assoc_fn) continue;
+        if (method_id != Def.none) return error.CallTraitMethods;
+        method_id = member;
+    }
+    if (method_id == Def.none) return error.MissingCallMethod;
+    const args = try c.ts.list(&.{ .of(.ty, callee), .of(.ty, inputs.?) });
+    if (kind != .fn_once) {
+        const m: ty.Mutability = if (kind == .fn_mut) .mut else .not;
+        try c.adjust(x.callee, .{ .borrow = .{ .mutability = m, .two_phase = m == .mut } }, try reference(c.ts, callee, m));
+    }
+    c.resolution[@backingInt(e)] = .{ .item = .{ .def = method_id, .args = args } };
+    try bounds(c, e, method_id, args);
+    const elems = c.ts.items(c.ts.get(inputs.?).tuple.elems);
+    const out = output orelse blk: {
+        const target = try c.fresh(.general);
+        const item = c.q.lang(.fn_once_output) orelse return error.MissingCallOutput;
+        const pred = try c.ts.make(.{ .is_projection = .{ .def = item, .regions = 0, .args = args, .term = .of(.ty, target) } });
+        try c.pending.append(c.a, .{ .pred = pred, .at = e });
+        break :blk target;
+    };
+    const all = try solver.concat(c.ts, elems, &.{.of(.ty, out)});
+    const sig = try c.ts.make(.{ .sig = .{ .tys = all, .flags = .{}, .abi = .empty } });
+    return arguments(c, e, x.args, sig, false, expected);
 }
 
 const Method = @FieldType(hir.Node, "method");

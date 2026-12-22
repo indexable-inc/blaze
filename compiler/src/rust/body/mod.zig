@@ -119,7 +119,20 @@ test "rust.body source to erased columns and rustc UI codes" {
 test "rust.body expanded functions use item signatures" {
     const fixture = struct {
         fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
-            return "macro_rules! inc { ($x:expr) => { $x + 1 } } fn add(x:u32)->u32 { inc!(x) } fn twice(x:u32)->u32 { add(add(x)) } struct Pair { x:u32, y:u32 } fn replace(p:Pair)->Pair { Pair { x:p.y, ..p } }";
+            return
+            \\#[lang="sized"] trait S {}
+            \\#[lang="fn_once"] #[rustc_paren_sugar] trait Invoke<Args> {
+            \\    #[lang="fn_once_output"] type Result;
+            \\    fn run(self, args:Args)->Self::Result;
+            \\}
+            \\macro_rules! inc { ($x:expr) => { $x + 1 } }
+            \\fn add(x:u32)->u32 { inc!(x) }
+            \\fn twice(x:u32)->u32 { add(add(x)) }
+            \\struct Pair { x:u32, y:u32 }
+            \\fn replace(p:Pair)->Pair { Pair { x:p.y, ..p } }
+            \\fn apply<T,F:Invoke(T)->u32>(f:F,v:T)->u32 { f(v) }
+            \\fn use_it(p:Pair)->u32 { apply(|v| v.x,p) }
+            ;
         }
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -138,10 +151,14 @@ test "rust.body expanded functions use item signatures" {
     var checked: usize = 0;
     for (db.definitions) |d| {
         if (q.kind(d) != .fn_) continue;
+        errdefer {
+            std.debug.print("body {s}\n", .{q.text(q.name(d))});
+            for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+        }
         const b = try lower(a, &names, d, symbols);
         const result = try check(a, ts, &q, &b, .rust2024);
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(3, checked);
+    try std.testing.expectEqual(5, checked);
 }
