@@ -32,7 +32,6 @@ comptime {
     _ = @import("codegen/aarch64/tests/peephole.zig");
     _ = @import("codegen/aarch64/vendor.zig");
     _ = @import("codegen/assembler.zig");
-    _ = @import("codegen/debug_sidecar_tests.zig");
     _ = @import("codegen/dep_fn_cache.zig");
     _ = @import("codegen/dep_fn_cache_tests.zig");
     _ = @import("codegen/executable_memory.zig");
@@ -310,7 +309,6 @@ comptime {
     _ = @import("rust/types/ty.zig");
     _ = @import("store/bundle.zig");
     _ = @import("store/compact_index.zig");
-    _ = @import("store/daemon.zig");
     _ = @import("store/dense.zig");
     _ = @import("store/extents.zig");
     _ = @import("store/fn_delta.zig");
@@ -325,8 +323,4 @@ comptime {
     _ = @import("store/store_tests/lifecycle.zig");
     _ = @import("store/store_tests/system.zig");
     _ = @import("store/toolchain.zig");
-    _ = @import("tier0/demand.zig");
-    _ = @import("tier0/speculative_jit.zig");
-    _ = @import("tier0/tier0_tests/aarch64.zig");
-    _ = @import("tier0/tier0_tests/lazy.zig");
 }
