@@ -482,6 +482,8 @@ test "rust.check workspace checks all targets and dependencies, separating fault
         .{ .src = "pub fn f() {}", .code = 0, .text = "" },
         .{ .src = "pub fn f() -> bool { 1u8 }", .code = 1, .text = "error[E0308]: this has type `u8`, but `bool` is expected here\n --> dep/src/lib.rs:1:22\n" },
         .{ .src = "pub fn f() { let x: u8; let y = x; }", .code = 1, .text = "error[E0381]: " },
+        .{ .src = "pub enum E { A = 1isize, B = -2 } pub fn f() {}", .code = 0, .text = "" },
+        .{ .src = "pub enum E { A = 1i64 } pub fn f() {}", .code = 1, .text = "error[E0308]: " },
         .{ .src = "pub fn f() {}", .code = 2, .text = "needs the output of its build script" },
     }) |case| {
         if (case.code == 2) try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/build.rs", .data = "fn main() {}" });
