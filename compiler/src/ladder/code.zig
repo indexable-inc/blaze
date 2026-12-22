@@ -13,7 +13,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const Io = std.Io;
 const Def = @import("../rust/ids.zig").Def;
-const programs = @import("../rust/mono/programs.zig").all;
+const programs = @import("../rust/mono/programs.zig");
 const supported = host.cpu.arch == .aarch64 and host.os.tag == .macos;
 const flag = "--mono-fixture-worker";
 
@@ -126,7 +126,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
         }
         var failed: usize = 0;
         const lib = try library.Library.load(a, io);
-        for (programs) |p| {
+        for (programs.all) |p| {
             const source = (try library.text(a, p.name)).?;
             const start = now();
             var product: mono.Product = .{};
@@ -145,6 +145,27 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
                 continue;
             };
             try w.print("run: {s} JIT and executable match rustc\n", .{p.name});
+        }
+        for (programs.packaged) |p| {
+            const start = now();
+            var product: mono.Product = .{};
+            const source = try std.mem.concat(a, u8, &.{ programs.head, programs.put, p.body, "\n" });
+            const unit = lib.compileWith(a, io, p, source, pool, &product) catch |err| {
+                failed += 1;
+                try w.print("run: {s} FAILED {s} at {f}\n", .{ p.package, product.fault orelse @errorName(err), At{ .lib = &lib, .def = product.at } });
+                continue;
+            };
+            var image = try arm.compileModule(a, &product.module, .native);
+            defer image.deinit(a);
+            stats.add(product, start);
+            const bin = try std.process.executableDirPathAlloc(io, a);
+            const guard = try Io.Dir.cwd().realPathFileAlloc(io, bin, a);
+            mono.native.compareConfined(a, io, try std.fs.path.join(a, &.{ guard, "blaze-host-worker" }), p.extern_name, unit, source, &image, product.entry) catch |err| {
+                failed += 1;
+                try w.print("run: {s} FAILED {t}\n", .{ p.package, err });
+                continue;
+            };
+            try w.print("run: {s} confined executable matches rustc\n", .{p.package});
         }
         try stats.print(w);
         return @intFromBool(failed != 0);

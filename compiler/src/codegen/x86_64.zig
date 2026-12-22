@@ -252,8 +252,7 @@ fn ArchConfig(comptime win: bool) type {
         pub const CodegenMode = @import("x86_64.zig").CodegenMode;
         pub const CodegenError = @import("x86_64.zig").CodegenError;
         pub const MAX_PARAMS = std.math.maxInt(u8);
-        pub const ABI_GPR = if (win) 0xf07 else 0xfc7;
-        pub const ABI_FPR = 0xffff;
+        const row = ssa.convention.of(if (win) .win64 else .sysv);
         pub const LINK_REGISTER = false;
         pub const REMAT_CONSTANTS = false;
         pub const NATIVE_CALLER_REGS = CALLER_REGS;
@@ -266,12 +265,16 @@ fn ArchConfig(comptime win: bool) type {
         }
 
         pub const MAX_REGS = 16;
-        pub const ARG_REGS: []const u5 = if (win) &.{ 1, 2, 8, 9 } else &.{ 7, 6, 2, 1, 8, 9 };
+        pub const ARG_REGS: []const u5 = row.gp;
         // rax, r10, r11 are scratch. Shifts and division own rcx and rdx.
         pub const CALLER_REGS: []const u5 = if (win) &.{ 8, 9 } else &.{ 7, 6, 8, 9 };
         // Indexed sandbox accesses use r15 even in native mode.
         pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 3, 12, 13, 14 };
         pub const CALLEE_REGS_SFI: []const u5 = &.{};
+        comptime {
+            const saved = ssa.convention.set(CALLEE_REGS_NATIVE);
+            if (saved & row.clobbers.gp != 0 or ssa.convention.set(CALLER_REGS) & ~row.clobbers.gp != 0) @compileError("allocator register sets disagree with the calling convention");
+        }
     };
 }
 const Config = ArchConfig(false);
@@ -301,19 +304,18 @@ const Lower = struct {
     alignment: u32 = 16,
     saves: []const u5 = &.{},
     fuel: bool = false,
-    fn argRegs(c: *Lower) []const u5 {
-        return if (c.mode == .native_win64) Win.ARG_REGS else Config.ARG_REGS;
+    fn target(c: *const Lower) ssa.convention.Target {
+        return if (c.mode == .native_win64) .win64 else .sysv;
     }
-    fn shadow(c: *Lower) u32 {
-        return if (c.mode == .native_win64) 32 else 0;
+    fn row(c: *const Lower) *const ssa.convention.Convention {
+        return ssa.convention.of(c.target());
     }
     fn plan(c: *Lower) !void {
         for (c.f.insts.items(.op), 0..) |op, i| switch (op) {
             .stack_alloc => {
                 if (c.f.insts.items(.aux)[i] != ssa.NONE) {
                     const x = c.f.insts.get(i);
-                    const abi: ssa.RegisterSave = if (c.mode == .native_win64) .win64 else .sysv;
-                    if (c.strict or x.aux != @backingInt(abi) or c.register_save != null or x.ty != .ptr or x.lhs != abi.size() or x.rhs != 16) return error.UnsupportedOp;
+                    if (c.strict or x.aux != @backingInt(c.target()) or c.register_save != null or x.ty != .ptr or x.lhs != c.row().saved() or x.rhs != 16) return error.UnsupportedOp;
                     c.register_save = i;
                 }
                 if (c.strict and c.f.insts.items(.rhs)[i] > 16) return error.FrameTooLarge;
@@ -337,7 +339,7 @@ const Lower = struct {
         allocation.* = try ra.allocate(c.tmp, c.f, if (c.strict) .sfi_x86_64_v1_strict else .native, &.{});
         // Home space precedes outgoing stack arguments. Syscalls also
         // borrow the two nonvolatile Win64 registers used as SysV inputs.
-        const home = if (allocation.has_calls) c.shadow() else 0;
+        const home = if (allocation.has_calls) c.row().shadow else 0;
         const syscall = c.mode == .native_win64 and c.has_syscall;
         if (syscall) {
             allocation.saved_callee[allocation.saved_callee_len..][0..2].* = .{ 7, 6 };
@@ -359,7 +361,7 @@ const Lower = struct {
         };
         for (c.f.insts.items(.op), 0..) |op, i| {
             if (op != .argument_area) continue;
-            allocation.locs[i].val = c.shadow() + if (c.f.insts.items(.aux)[i] == @backingInt(ssa.Area.incoming)) allocation.frame_size + extra + 16 else @as(u32, 0);
+            allocation.locs[i].val = c.row().shadow + if (c.f.insts.items(.aux)[i] == @backingInt(ssa.Area.incoming)) allocation.frame_size + extra + 16 else @as(u32, 0);
         }
         c.save_offset = home + allocation.outgoing_bytes;
         c.use_count = allocation.use_count;
@@ -436,10 +438,10 @@ const Lower = struct {
         if (c.register_save) |i| {
             const slot = c.loc[i];
             if (slot.tag != .stack_obj or slot.val % 16 != 0 or slot.val + c.f.insts.items(.lhs)[i] > c.frame) return error.UnsupportedOp;
-            for (c.argRegs(), 0..) |r, j| try enc.storeRsp64(b, a, @fromBackingInt(@intCast(r)), @intCast(slot.val + j * 8));
-            if (c.mode == .native) for (0..8) |j| try enc.storeRspXmm(b, a, @intCast(j), @intCast(slot.val + 48 + j * 16));
+            for (c.row().gp, 0..) |r, j| try enc.storeRsp64(b, a, @fromBackingInt(@intCast(r)), @intCast(slot.val + j * 8));
+            if (!c.row().positional) for (c.row().fp, 0..) |r, j| try enc.storeRspXmm(b, a, @intCast(r), @intCast(slot.val + c.row().savedGp() + j * 16));
         }
-        try scalar.parameters(c, c.argRegs(), c.shadow());
+        try scalar.parameters(c, c.row());
         if (c.f.ret_type.isVector() or (c.strict and c.f.ret_type.isFloat())) return error.UnsupportedOp;
         const starts = try c.tmp.alloc(usize, c.f.blocks.items.len);
         for (c.f.blocks.items, 0..) |blk, id| {
@@ -496,12 +498,12 @@ const Lower = struct {
                             const slot = c.loc[x.lhs];
                             if (slot.tag != .stack_obj) return error.UnsupportedOp;
                             if (c.f.ret_type != .pair64) {
-                                if (c.mode == .native_win64) return error.UnsupportedOp;
+                                if (c.row().records == .integer) return error.UnsupportedOp;
                                 try scalar.returnPair(c, c.f.ret_type, slot.val);
                             } else {
                                 try enc.loadRsp64(b, a, .rax, @intCast(slot.val));
                                 try enc.loadRsp64(b, a, .rdx, @intCast(slot.val + 8));
-                                if (c.mode == .native_win64) {
+                                if (c.row().wide_result == .vector) {
                                     try scalar.toXmm(c, 0, .f64);
                                     try b.appendSlice(a, "\x66\x48\x0f\x6e\xca\x66\x0f\x6c\xc1");
                                 }
@@ -546,10 +548,9 @@ const Lower = struct {
                                 continue;
                             }
                         }
-                        const regs = if (x.op == .syscall) Config.ARG_REGS else c.argRegs();
                         if (x.op == .call_indirect) try c.read(x.aux, .r11);
                         const variadic = x.op == .call_indirect and c.f.insts.items(.ty)[x.aux] == .variadic_ptr;
-                        try scalar.arguments(c, args, regs, c.shadow(), x.op == .syscall, variadic);
+                        try scalar.arguments(c, args, if (x.op == .syscall) ssa.convention.of(.sysv) else c.row(), x.op == .syscall, variadic);
                         if (x.op == .syscall) {
                             try enc.movImm32(b, a, .rax, x.aux);
                             try enc.syscall(b, a);
@@ -564,11 +565,11 @@ const Lower = struct {
                             const slot = c.loc[all[0]];
                             if (slot.tag != .stack_obj) return error.UnsupportedOp;
                             if (x.ty != .pair64) {
-                                if (c.mode == .native_win64) return error.UnsupportedOp;
+                                if (c.row().records == .integer) return error.UnsupportedOp;
                                 try scalar.receivePair(c, x.ty, slot.val);
                                 continue;
                             }
-                            if (c.mode == .native_win64) {
+                            if (c.row().wide_result == .vector) {
                                 try scalar.fromXmm(c, 0, .f64);
                                 try b.appendSlice(a, "\x66\x0f\x73\xd8\x08\x66\x48\x0f\x7e\xc2");
                             }

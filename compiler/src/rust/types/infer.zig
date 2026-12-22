@@ -29,6 +29,9 @@ pub const Table = struct {
     rows: std.MultiArrayList(Row) = .empty,
     log: std.ArrayList(Undo) = .empty,
     level: usize = 0,
+    /// Every variable whose row changed for good, oldest first. A reader keeps
+    /// its own position, so nested bodies that share the table miss nothing.
+    journal: std.ArrayList(u32) = .empty,
 
     pub fn init(a: std.mem.Allocator, ts: ty.Types) Table {
         return .{ .a = a, .ts = ts };
@@ -41,6 +44,7 @@ pub const Table = struct {
         self.closures.deinit(self.a);
         self.rows.deinit(self.a);
         self.log.deinit(self.a);
+        self.journal.deinit(self.a);
         self.* = undefined;
     }
 
@@ -76,7 +80,10 @@ pub const Table = struct {
     pub fn commit(self: *Table, s: Snapshot) void {
         std.debug.assert(self.level == s.level);
         self.level -= 1;
-        if (self.level == 0) self.log.clearRetainingCapacity();
+        if (self.level != 0) return;
+        // `write` reserved the room.
+        for (self.log.items) |u| self.journal.appendAssumeCapacity(u.id);
+        self.log.clearRetainingCapacity();
     }
 
     pub fn enter(self: *Table) Error!u32 {
@@ -99,13 +106,14 @@ pub const Table = struct {
     }
 
     fn write(self: *Table, id: u32, row: Row) Error!void {
-        if (self.level != 0) try self.log.append(self.a, .{ .id = id, .old = self.rows.get(id) });
+        try self.journal.ensureUnusedCapacity(self.a, self.log.items.len + 1);
+        if (self.level != 0) try self.log.append(self.a, .{ .id = id, .old = self.rows.get(id) }) else self.journal.appendAssumeCapacity(id);
         self.rows.set(id, row);
     }
 
     // Rank bounds the walk even across rollbacks. Path compression
     // would require undo entries for ordinary reads in probes.
-    fn root(self: *const Table, t: Term) ?u32 {
+    pub fn root(self: *const Table, t: Term) ?u32 {
         if (!t.isLocal()) return null;
         var id = switch (self.ts.get(t)) {
             inline .infer, .re_infer, .ct_infer => |v| v.id,
@@ -291,7 +299,9 @@ test "rust.types inference nested probes, numeric constraints and universes" {
     for ([_]Term{ x, y, int, float }) |v| try t.expectEqual(v, tab.shallow(v));
     const signed24 = try ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = 24, .signed = true } } });
     try t.expectError(error.TypeMismatch, tab.bind(float, signed24));
+    try t.expectEqual(0, tab.journal.items.len);
     try tab.bind(int, signed24);
+    try t.expectEqualSlices(u32, &.{tab.root(int).?}, tab.journal.items);
     try t.expectEqual(signed24, try tab.resolve(int));
 
     const region = try tab.fresh(.region, .general);

@@ -73,8 +73,15 @@ pub const Dispatch = struct {
 
     pub fn intrinsic(self: *Dispatch, queue: anytype, key: T) !bool {
         const found = try self.rule(queue, .{ .constant = .{ .ty = key, .value = .zero_sized } }) orelse return false;
+        if (found == .symbol) return false;
         if (try intrinsics.machine(queue.ts, found, key)) |op| try self.intrinsics.put(queue.a, key, op);
         return true;
+    }
+
+    /// The C library function that implements this item.
+    pub fn symbol(self: *Dispatch, d: Def) ?[]const u8 {
+        const found = (self.rules.get(d) orelse return null) orelse return null;
+        return if (found == .symbol) found.symbol else null;
     }
 
     pub fn resolve(self: *Dispatch, queue: anytype, key: T) !T {
@@ -121,7 +128,7 @@ pub const Dispatch = struct {
             const method = slot.method;
             const args = try queue.concrete(method.args, T.no_args);
             key.* = try ts.make(.{ .fn_def = .{ .def = method.def, .args = args } });
-            const signature = try queue.concrete((try queue.q.signature(method.def)).sig, args);
+            const signature = try queue.represent((try queue.q.signature(method.def)).sig, args);
             try registry.methods.put(queue.a, key.*, .{ .interface = object, .index = @intCast(i), .signature = signature });
         }
         try registry.interfaces.put(queue.a, object, keys);
@@ -273,13 +280,13 @@ pub const Family = struct {
             const fields = captures.get(child.owner) orelse return error.GapClosureInfo;
             const env = switch (fields.len) {
                 0 => T.unit,
-                1 => fields[0].ty,
+                1 => try queue.represent(fields[0].ty, T.no_args),
                 else => blk: {
                     const types = try a.alloc(T, fields.len);
                     const layouts = try queue.scratch.alloc(rust.layout.Layout, fields.len);
                     defer queue.scratch.free(layouts);
                     for (fields, types, layouts) |field, *t, *layout| {
-                        t.* = try queue.concrete(field.ty, T.no_args);
+                        t.* = try queue.represent(field.ty, T.no_args);
                         layout.* = try queue.layout.get(t.*);
                     }
                     const record = try ts.make(.{ .adt = .{ .def = child.owner, .args = closure.closure.args } });
@@ -310,8 +317,8 @@ pub const Family = struct {
             };
             try self.envs.put(a, closure_ty, env);
             const parts = try a.alloc(rust.ty.Arg, child.args + 1);
-            for (parts[0..child.args], child.locals[1..][0..child.args]) |*arg, local| arg.* = .of(.ty, try self.physical(ts, local.ty));
-            parts[child.args] = .of(.ty, try self.physical(ts, child.locals[0].ty));
+            for (parts[0..child.args], child.locals[1..][0..child.args]) |*arg, local| arg.* = .of(.ty, try queue.represent(try self.physical(ts, local.ty), T.no_args));
+            parts[child.args] = .of(.ty, try queue.represent(try self.physical(ts, child.locals[0].ty), T.no_args));
             const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(parts), .flags = .{}, .abi = .empty } });
             // A scoring lane drops the parent's arena before visiting the child.
             var body = child;
@@ -407,7 +414,7 @@ pub const Promotions = struct {
         if (init != .assign or ret != .assign or ret.assign.value != .ref or ret.assign.place.local != .ret or ret.assign.place.path.len != 0) return error.GapPromotionBody;
         const borrow = ret.assign.value.ref;
         if (borrow.kind != .shared or borrow.place.path.len != 0 or @backingInt(borrow.place.local) != 1 or !std.meta.eql(borrow.place, init.assign.place)) return error.GapPromotionBody;
-        const ty = try q.concrete(b.locals[1].ty, args);
+        const ty = try q.represent(b.locals[1].ty, args);
         if (q.ts.tag(ref) != .ref or q.ts.get(ref).ref.ty != ty) return error.InvalidPromotion;
         const info = try q.layout.get(ty);
         if (info.metadata != .none or info.size > std.math.maxInt(u32)) return error.GapPromotionLayout;
@@ -463,30 +470,36 @@ pub fn thunk(a: std.mem.Allocator, ts: rust.ty.Types, signature: rust.ty.Sig, sy
     const sig = ts.get(signature).sig;
     if (sig.abi == .empty or sig.abi != opts.c_abi) return error.GapAbi;
     if (sig.flags.variadic) return error.GapForeignVariadic;
-    if (opts.target != .apple_arm64) return error.GapForeignTarget;
     const types = ts.items(sig.tys);
     if (types.len == 0) return error.InvalidSignature;
     for (types) |arg| if (arg.sort != .ty) return error.InvalidSignature;
     const result = types[types.len - 1].term();
     var plan = try abi.Plan.init(ts, result, true, opts);
-    if (plan.indirect or plan.output.isPair()) return error.GapForeignReturn;
-    for (types[0 .. types.len - 1]) |param| {
-        try plan.add(ts, param.term());
-        // An incoming argument area belongs to the caller's frame.
-        if (plan.cursor.bytes != 0) return error.GapForeignStack;
-    }
+    for (types[0 .. types.len - 1]) |param| try plan.add(ts, param.term());
     const physical = plan.signature();
     var b = try ssa.SsaBuilder.init(a, "", physical.params, physical.result);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
+    // Both sides follow one convention, so every register passes through unread.
     var args: [ssa.MAX_PARAMS]ssa.ValueId = undefined;
-    for (physical.params, 0..) |_, i| args[i] = try b.param(@intCast(i));
+    const pair = physical.result.isPair();
+    if (pair) args[0] = try b.stackAlloc(16, 16);
+    const forwarded = args[@intFromBool(pair)..][0..physical.params.len];
+    for (forwarded, 0..) |*arg, i| arg.* = try b.param(@intCast(i));
+    // The callee owns its argument area, so it gets a copy and not the caller's.
+    if (plan.bytes() != 0) {
+        const size = std.mem.alignForward(u32, plan.bytes(), 8);
+        const in = try b.argumentArea(.incoming, size);
+        const out = try b.argumentArea(.outgoing, size);
+        var at: u32 = 0;
+        while (at < size) : (at += 8) try b.store64(out, try b.load64(in, at), at);
+    }
     const address = try b.externAddr(symbol);
-    const value = try b.invoke(.{ .indirect = address }, physical, args[0..physical.params.len]);
+    const value = try b.invoke(.{ .indirect = address }, physical, args[0 .. forwarded.len + @intFromBool(pair)]);
     if (result == rust.ty.Ty.never) {
         try b.trap();
     } else {
-        try b.ret(if (physical.result == .void) null else value);
+        try b.ret(if (physical.result == .void) null else if (pair) args[0] else value);
     }
     return b.finish();
 }

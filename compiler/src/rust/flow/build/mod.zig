@@ -186,7 +186,7 @@ const Builder = struct {
             },
             .field => |f| {
                 if (r != .field) return error.GapUnresolvedField;
-                return s.project(try s.place(f.value), .{ .field = .{ .index = r.field, .ty = s.result(e) } });
+                return s.project(try s.place(f.value), .{ .field = .{ .index = r.field, .ty = s.t.expr_ty[i] } });
             },
             .index => |x| {
                 if (r == .item) return nominal.projectedPlace(s, i, &.{ x.value, x.index });

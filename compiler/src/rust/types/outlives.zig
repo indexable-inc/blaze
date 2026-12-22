@@ -221,7 +221,7 @@ pub fn instance(ts: ty.Types, pred: Term, args: ty.List) !struct { subject: Term
 }
 
 test "rust.body a declared 'static matches erased types and is owed" {
-    const decl = " #[lang=\"sized\"] trait Sized{} trait Say{fn say(&self){}} trait Any{} impl Say for dyn Any+'static {} impl<T:Say> Say for Own<T>{} struct Own<T>(T); struct Ptr<T:?Sized>(*const T); impl<T:?Sized+Say> Say for Ptr<T>{} impl Say for &'static str{} trait From<T>{fn from(t:T)->Self;} impl From<&'static str> for u8{fn from(t:&'static str)->u8{1}} trait Get{type X;fn get(&self)->Self::X;} impl Get for u8{type X=&'static str; fn get(&self)->&'static str{\"a\"}} fn say<T:Say>(_:T){} fn take(_:&str){} fn need<T:Get<X=&'static str>>(_:T){} trait Tab{type Y:From<&'static str>;} impl dyn Any{fn is(&self)->bool{true}}";
+    const decl = " #[lang=\"sized\"] trait Sized{} trait Say{fn say(&self){}} trait Any{} impl Say for dyn Any+'static {} impl<T:Say> Say for Own<T>{} struct Own<T>(T); struct Ptr<T:?Sized>(*const T); impl<T:?Sized+Say> Say for Ptr<T>{} impl Say for &'static str{} trait From<T>{fn from(t:T)->Self;} impl From<&'static str> for u8{fn from(t:&'static str)->u8{1}} trait Get{type X;fn get(&self)->Self::X;} impl Get for u8{type X=&'static str; fn get(&self)->&'static str{\"a\"}} fn say<T:Say>(_:T){} fn take(_:&str){} fn need<T:Get<X=&'static str>>(_:T){} trait Tab{type Y:From<&'static str>;} impl dyn Any{fn is(&self)->bool{true}} trait Put<'a>{fn put(&self,x:&'a u8);} impl Put<'static> for bool{fn put(&self,x:&'static u8){}}";
     try expectOwed(decl, &.{
         .{ .owed = 1, .sound = true, .source = "fn f(p:Ptr<dyn Any>){say(p)}" },
         .{ .owed = 1, .sound = true, .source = "fn f(){say(\"a\")}" },
@@ -234,6 +234,7 @@ test "rust.body a declared 'static matches erased types and is owed" {
         .{ .owed = 0, .source = "fn f<T:From<&'static str>>()->T{T::from(\"a\")}" },
         .{ .owed = 0, .source = "fn f<T:Tab>()->T::Y{<T::Y as From<_>>::from(\"a\")}" },
         .{ .owed = 1, .source = "fn f(x:&dyn Any)->bool{x.is()}" },
+        .{ .owed = 1, .source = "fn f(t:bool,x:u8){t.put(&x)}" },
     });
 }
 
@@ -242,14 +243,14 @@ const Case = struct { owed: usize, sound: bool = false, source: []const u8 };
 fn expectOwed(decl: []const u8, cases: []const Case) !void {
     for (cases) |case| {
         errdefer std.debug.print("{s}\n", .{case.source});
-        var buf: [2048]u8 = undefined;
+        var buf: [4096]u8 = undefined;
         const text = try std.fmt.bufPrint(&buf, "{s}{s}", .{ case.source, decl });
         try std.testing.expectEqual(case.owed, try @import("solve/source_test.zig").owes(text, !case.sound));
     }
 }
 
 test "rust.body outlives obligations are proved from types or handed to flow" {
-    const decl = " #[lang=\"sized\"] trait S{} #[lang=\"fn_once\"] trait Once<A>{#[lang=\"fn_once_output\"] type Output;} fn want<T:'static>(_:T){} trait Any{} impl<T:'static> Any for T{} fn any<T:Any>(_:T){} struct Own<T>(T); trait Long:'static{} trait Longer:Long{} struct Held<'a,T:'a>(&'a T); trait Show{} impl<'a,T:'a> Show for Held<'a,T>{} fn show<T:Show>(_:T){} fn near<'a,T:'a>(_:&'a T){} fn far<'a,T:'a>(_:T,_:&'a u8){}";
+    const decl = " #[lang=\"sized\"] trait S{} #[lang=\"fn_once\"] trait Once<A>{#[lang=\"fn_once_output\"] type Output;} fn want<T:'static>(_:T){} trait Any{} impl<T:'static> Any for T{} fn any<T:Any>(_:T){} struct Own<T>(T); trait Long:'static{} trait Longer:Long{} struct Held<'a,T:'a>(&'a T); trait Show{} impl<'a,T:'a> Show for Held<'a,T>{} fn show<T:Show>(_:T){} fn near<'a,T:'a>(_:&'a T){} fn far<'a,T:'a>(_:T,_:&'a u8){} struct Cell<T>(T); fn none<T>()->Cell<T>{loop{}} fn get<T>(_:&Cell<T>)->T{loop{}} fn put<T>(_:&Cell<T>,_:T){} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type T;} struct Ptr<T>(T); struct In{a:u8} impl In{fn n(&self)->u8{0}} impl<T:'static> D for Ptr<T>{type T=In;}";
     try expectOwed(decl, &.{
         // `T: 'static` through a call, directly and through an impl's condition.
         .{ .owed = 1, .source = "fn f(x:&u8){want(x)}" },
@@ -261,6 +262,14 @@ test "rust.body outlives obligations are proved from types or handed to flow" {
         .{ .owed = 0, .source = "fn f(x:u8){want(x); any(Own(x))}" },
         .{ .owed = 0, .source = "fn f<T:'static>(x:T){want(Own(x))}" },
         .{ .owed = 0, .source = "fn f<T:Longer>(x:T){want(x)}" },
+        // A goal that waits for its type owes once, at its own place.
+        .{ .owed = 1, .source = "fn f(x:&u8){let o=none(); any(get(&o)); put(&o,x)}" },
+        .{ .owed = 2, .source = "fn f(x:&u8){let o=none(); any(get(&o)); any(get(&o)); put(&o,x)}" },
+        .{ .owed = 0, .source = "fn f(x:u8){let o=none(); any(get(&o)); put(&o,x)}" },
+        // So does a dereference on the way to a member.
+        .{ .owed = 1, .source = "fn f(x:Ptr<&u8>)->u8{x.a}" },
+        .{ .owed = 1, .source = "fn f(x:Ptr<&u8>)->u8{x.n()}" },
+        .{ .owed = 0, .source = "fn f(x:Ptr<u8>)->u8{x.n()}" },
         // A closure owes for what it captures.
         .{ .owed = 1, .source = "fn f(x:u8){let r=&x; want(move||{r;})}" },
         .{ .owed = 0, .source = "fn f(x:u8){want(move||{x;})}" },

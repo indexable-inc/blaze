@@ -41,7 +41,7 @@ pub fn Cache(comptime Q: type) type {
         tails: std.AutoHashMapUnmanaged(ty.Ty, ?Metadata) = .empty,
         substitutions: std.AutoHashMapUnmanaged(Sub, ty.Term) = .empty,
         depth: u32 = 0,
-        /// Evaluates the constants and aliases left in a field's type.
+        /// Evaluates the constants, aliases and witnesses left in a field's type.
         normalizer: ?Normalizer = null,
 
         const Self = @This();
@@ -206,7 +206,7 @@ pub fn Cache(comptime Q: type) type {
 
         fn normal(self: *Self, t: ty.Term) anyerror!ty.Term {
             const f = self.types.flags(t);
-            if (!f.has_unevaluated and !f.has_alias) return t;
+            if (!f.has_unevaluated and !f.has_alias and !f.has_via) return t;
             const n = self.normalizer orelse return t;
             return n.run(n.context, t);
         }
