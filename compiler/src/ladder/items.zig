@@ -78,6 +78,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
     var keys = try Keys.init(s.a, db.crates, known);
     for (targets, 0..) |target, i| if (target != null) try keys.make(i);
     if (stage == .items or stage == .score) {
+        for (targets) |target| if (target) |r| r.enter(.items);
         var first = db.definitions.len;
         var end = first;
         for (targets, 0..) |target, i| {

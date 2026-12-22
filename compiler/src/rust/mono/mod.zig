@@ -17,6 +17,7 @@ const bodies = @import("../body/mod.zig");
 const names = @import("../names/crate.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const work = @import("../../fast/work_pool.zig");
+const Meter = @import("../../fast/meter.zig").Meter;
 const DB = items.CrateDatabase;
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -1071,6 +1072,8 @@ pub const Queue = struct {
         queue: *Queue,
         arenas: []std.heap.ArenaAllocator,
         ids: []const usize = &.{},
+        /// Instructions of each of `ids` so far.
+        prices: []u64 = &.{},
 
         fn emitOne(p: *const Batch, i: usize, worker: *work.WorkerCtx) void {
             p.queue.out.module.functions.items[i] = p.queue.lower(i, p.arenas[worker.worker_id].allocator()) catch |err| {
@@ -1082,6 +1085,8 @@ pub const Queue = struct {
         fn lowerOne(self: *const Batch, n: usize, worker: *work.WorkerCtx) void {
             const i = self.ids[n];
             const arena = &self.arenas[worker.worker_id];
+            const meter = Meter.start(.thread);
+            defer self.prices[n] += meter.spent();
             defer _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
             _ = self.queue.lower(i, arena.allocator()) catch |err| {
                 self.queue.jobs.items[i].failure = err;
@@ -1111,6 +1116,7 @@ pub const Queue = struct {
         for (arenas) |*slot| slot.* = .init(backing);
         defer for (arenas) |*slot| slot.deinit();
         const ready = try self.a.alloc(usize, @max(1, lanes * 4));
+        const prices = try self.a.alloc(u64, ready.len);
         var i: usize = 0;
         while (i < self.jobs.items.len) {
             _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
@@ -1119,25 +1125,32 @@ pub const Queue = struct {
             while (i < limit) : (i += 1) {
                 const prior = self.q.faults.items.len;
                 self.out.step = null;
-                self.prepare(i) catch |err| {
+                const meter = Meter.start(.thread);
+                const prepared = self.prepare(i);
+                prices[count] = meter.spent();
+                prepared catch |err| {
                     const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
+                    try coverage.spent.append(self.a, .{ .def = d, .instructions = prices[count] });
                     try coverage.failed(self, prior, d, err);
                     continue;
                 };
                 ready[count] = i;
                 count += 1;
             }
-            const batch: Batch = .{ .queue = self, .arenas = arenas, .ids = ready[0..count] };
+            const batch: Batch = .{ .queue = self, .arenas = arenas, .ids = ready[0..count], .prices = prices };
             if (workers != null and count > 1) {
                 workers.?.parallelFor(count, &batch, Batch.lowerOne);
             } else if (count == 1) {
+                const meter = Meter.start(.thread);
+                defer prices[0] += meter.spent();
                 _ = self.lower(ready[0], self.scratch) catch |err| {
                     self.jobs.items[ready[0]].failure = err;
                 };
             }
             self.out.step = null;
-            for (batch.ids) |idx| {
+            for (batch.ids, prices[0..count]) |idx, price| {
                 const job = self.jobs.items[idx];
+                try coverage.spent.append(self.a, .{ .def = self.ts.get(job.key).fn_def.def, .instructions = price });
                 if (job.failure) |err| {
                     const d = self.ts.get(self.jobs.items[job.bounds orelse idx].key).fn_def.def;
                     try coverage.failed(self, self.q.faults.items.len, d, err);
@@ -1190,6 +1203,8 @@ pub const Coverage = struct {
     done: std.ArrayList(Def) = .empty,
     failures: std.ArrayList(Failure) = .empty,
     texts: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// What each instance took, failed or not.
+    spent: std.ArrayList(struct { def: Def, instructions: u64 }) = .empty,
 
     /// `reason: blocked by STEP: ...`, the same pointer for the same text.
     pub fn text(c: *Coverage, a: A, f: Failure) ![]const u8 {

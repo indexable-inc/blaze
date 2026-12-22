@@ -1,4 +1,5 @@
 //! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts DIR [--all] [--top=25]
+//! --ready in place of --scripts only says whether that was done with the keys of this source.
 //! Compiles the build scripts that the pinned sysroot and the first 300 roots
 //! of DIR/top5000.tsv need (every root with --all), and runs each one confined.
 //! Compiles the programs that run their macro crates too, which later rungs start.
@@ -33,6 +34,7 @@ const Live = struct {
     w: *Io.Writer,
     builder: host.images.Builder,
     cache: *host.Cache,
+    roots: usize,
     refusals: std.AutoArrayHashMapUnmanaged([32]u8, Refusal) = .empty,
     /// Scripts of this wave that no run compiled yet, each once.
     wanted: std.AutoArrayHashMapUnmanaged([32]u8, Wanted) = .empty,
@@ -161,6 +163,8 @@ const Live = struct {
     fn commit(l: *Live, over: bool) !void {
         var store = l.builder.store;
         store.count = l.ran.count();
+        // Until the run is over some roots still wait.
+        store.roots = if (over) l.roots else 0;
         const before = try host.images.Store.open(l.keep, l.io, store.home);
         if (before) |b| if (b.count > store.count) {
             if (over) try l.w.print("readers keep the {d} outputs of tools {s}: this run has {d}. Run it with the roots of the larger run (--all).\n", .{ b.count, b.tools[0..8], store.count });
@@ -227,6 +231,16 @@ const Crew = struct {
     }
 };
 
+/// Whether a finished run of this source's keys covered the first `limit` roots. Exit 1 when it did not.
+pub fn finished(a: A, io: Io, home: S, limit: usize, w: *Io.Writer) !u8 {
+    const store = try host.images.Store.open(a, io, try path.join(a, &.{ home, "host" })) orelse {
+        try w.writeAll("no build script ran with the keys of this source\n");
+        return 1;
+    };
+    try w.print("{d} build scripts have outputs, for the first {d} of {d} crates\n", .{ store.count, store.roots, limit });
+    return @intFromBool(store.roots < limit);
+}
+
 pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -253,7 +267,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8
     // The library and the unpacked crates never change under a finished path.
     cache.immutable = true;
     defer cache.store.?.close(io);
-    var live = Live{ .a = scratch.allocator(), .keep = keep, .io = io, .w = w, .builder = builder, .cache = &cache };
+    var live = Live{ .a = scratch.allocator(), .keep = keep, .io = io, .w = w, .builder = builder, .cache = &cache, .roots = limit };
     var failed: usize = 0;
     const base = try session.pinned(keep);
     {
