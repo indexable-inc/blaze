@@ -1528,6 +1528,10 @@ test "rust.flow an object can be coerced to itself, and a wrapper goes through i
         // A body that writes such an object owes it.
         .{ "fn f<'a>(x:&'a u8) {let o:P<dyn U+'a>;} struct P<T:?S>(*const T); trait U:'static{}", 1 },
         .{ "fn f<'a>(x:&'a u8) {let o:P<dyn U+'_>;} struct P<T:?S>(*const T); trait U:'static{}", 0 },
+        // An object that binds one lifetime still owes the other.
+        .{ "fn f<'a,'l>(x:&'a u8,y:&'l u8) {let o:P<dyn for<'x> L<'x,'l>+'a>;} struct P<T:?S>(*const T); trait L<'x,'l>:'l{}", 1 },
+        .{ "fn f<'a,'l:'a>(x:&'a &'l u8) {let o:P<dyn for<'x> L<'l,'x>+'a>;} struct P<T:?S>(*const T); trait L<'x,'l>:'l{}", 0 },
+        .{ "fn f<'a,'l>(o:&'a (dyn for<'x> L<'x,'l>+'a))->&'a (dyn for<'x> L<'x,'l>+'l) {o} trait L<'x,'l>:'l{}", 0 },
         .{ "fn f<'a>(x:&'a u8) {let o:P<dyn M+'a>;} struct P<T:?S>(*const T); trait M:for<'x> L<'x>{} trait L<'l>:'l{}", 0 },
         .{ "fn f<'a,'b>(o:&'b (dyn M+'a))->&'b (dyn M+'static) {o} trait M:for<'x> L<'x>{} trait L<'l>:'l{}", 1 },
         .{ "fn f<'a,G>(o:&'a mut (dyn Q<G>+'static))->&'a mut (dyn Q<G>+'a) {o} trait Q<G>{}", 0 },
