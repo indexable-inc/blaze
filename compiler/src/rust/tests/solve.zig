@@ -281,6 +281,20 @@ test "rust.body coerce arms, operands and tuple parts to the type that is wanted
     }
 }
 
+test "rust.body a macro in a body names an associated type of the function's parameter" {
+    const defs = " #[lang=\"sized\"] trait S{} trait Ar{type I; type J:Ar;} fn size<T>()->usize{0} macro_rules! m{($($t:tt)*)=>{$($t)*}}";
+    inline for (.{
+        "fn f<A>()->usize where A:Ar{m!(size::<A::I>())}",
+        "struct V<A:Ar>(A); impl<A:Ar> V<A>{fn f()->usize{m!(size::<(A::I,<A::J as Ar>::I)>())}}",
+        "fn f<A:Ar>()->usize{m!(size::<<A as Ar>::J>())}",
+    }) |text| try std.testing.expectEqual(null, try check(text ++ defs));
+}
+
+test "rust.body a deref step that is not taken owes nothing" {
+    const defs = " #[lang=\"sized\"] trait S{} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;} trait Ar{type I;} struct V<A:Ar>(A); impl<A:Ar> D for V<A>{type Target=[A::I]; fn deref(&self)->&[A::I]{loop{}}} impl<A:Ar> V<A>{fn new()->V<A>{loop{}} fn grow(&mut self,_:usize){}}";
+    try std.testing.expectEqual(null, try check("fn f<A:Ar>(n:usize)->V<A>{let mut v=V::new(); v.grow(n); v}" ++ defs));
+}
+
 test "rust.body find a method on an opaque type, and behind an associated type in its impl header" {
     const t = std.testing;
     const defs = " #[lang=\"sized\"] trait S{} trait P<I>{fn go(&self,_:&I)->u8{0}} trait It{fn go(&self,_:u8)->bool{true}} impl<T:It> It for &T{} struct A<T>(T); impl<T> P<T> for A<T>{} fn a<T>()->A<T>{loop{}}" ++

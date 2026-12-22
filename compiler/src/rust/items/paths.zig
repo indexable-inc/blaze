@@ -241,6 +241,10 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
     const frame = Projection{ .owner = d, .subject = subject, .name = name, .parent = q.projection };
     q.projection = &frame;
     defer q.projection = frame.parent;
+    // The bounds are read where they are declared, also for a type that a macro in the body wrote.
+    const expansion = q.expansion;
+    q.expansion = null;
+    defer q.expansion = expansion;
     if (q.types.tag(subject) == .alias) {
         const alias = q.types.get(subject).alias;
         if (alias.kind == .projection or alias.kind == .opaque_) {
