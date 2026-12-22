@@ -40,6 +40,8 @@ pub const Image = struct {
     vtable: ?virtual.View = null,
     /// It is a static, so `writable` is known from the start, whoever points at it.
     static: bool = false,
+    /// It is the text of a literal. Nothing may write to that, also where a static that can be written to points at it.
+    literal: bool = false,
     /// Why it has no value: a static still being evaluated (`ConstantCycle`), or the fault that ended that.
     missing: ?anyerror = null,
     /// The foreign static, by its symbol in the module, that this stands for. Another image holds its bytes.
@@ -203,8 +205,9 @@ pub const Pool = struct {
         try pool.statics.put(pool.allocator, def, id);
     }
     /// Give an image, and all it points at, an address in the module.
-    pub fn place(pool: *Pool, id: ImageId, writable: bool) anyerror!void {
+    pub fn place(pool: *Pool, id: ImageId, write: bool) anyerror!void {
         const it = &pool.images.items[@backingInt(id)];
+        const writable = write and !it.literal;
         if (it.function) |function| {
             if (it.home == null) try pool.wanted.append(pool.allocator, function);
             it.home = .{ .offset = 0 };
@@ -372,6 +375,7 @@ pub const Pool = struct {
         if (key.kind == .str and !std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
         if (key.kind == .c_str and (bytes.len == 0 or bytes[bytes.len - 1] != 0 or std.mem.indexOfScalar(u8, bytes[0 .. bytes.len - 1], 0) != null)) return error.InvalidCString;
         const id = try pool.plain(bytes, 1);
+        pool.images.items[@backingInt(id)].literal = true;
         try pool.literals.put(pool.allocator, key, id);
         return id;
     }
@@ -730,4 +734,20 @@ test "rust.code mutable static aliases share writes within one image" {
         try std.testing.expectEqual(@as(u64, 7), run(3));
         try std.testing.expectEqual(@as(u128, 4), try eval.program(a, ts, &body, &.{2}, &.{}, 64, .{ .pool = &pool }));
     }
+}
+
+test "rust.code a literal has one read-only place, also when memory that is written to points at it" {
+    const a = std.testing.allocator;
+    var module: ssa.Module = .{};
+    defer module.deinit(a);
+    var pool = Pool{ .allocator = a, .module = &module };
+    defer pool.deinit();
+    const id = try pool.literal(.{ .text = @fromBackingInt(1), .kind = .str }, "key");
+    try pool.static(.fromRaw(3), try pool.holding(&@as([8]u8, @splat(0)), 8, &.{.{ .offset = 0, .target = id }}), true);
+    const same = try pool.plain("key", 1);
+    try pool.place(same, false);
+    try std.testing.expect(!pool.image(id).home.?.global);
+    try std.testing.expectEqual(pool.image(id).home, pool.image(same).home);
+    // A literal that was placed first is no memory that the static could share with others.
+    try pool.place(id, true);
 }
