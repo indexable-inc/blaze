@@ -55,7 +55,6 @@ pub const Facts = struct {
     /// Types that nothing proves `Sized`. Their values have no temporary.
     unsized: IdMap(ty.Ty, void) = .empty,
     statics: IdMap(ids.Def, struct { mutability: ty.Mutability, thread: bool }) = .empty,
-    /// The body takes the address of a `#[thread_local]` static.
     constants: IdMap(ids.Def, void) = .empty,
     /// Expressions whose value is made once and lives forever.
     promoted: @import("promote.zig").Roots = .{},
