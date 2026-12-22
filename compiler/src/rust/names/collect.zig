@@ -16,6 +16,7 @@ const Context = struct {
     scope: Def,
     dir: Dir,
     depth: u32 = 0,
+    macro_depth: u32 = 0,
 };
 const Snapshot = Crate.Snapshot;
 const Gate = @import("builtin/attributes.zig").Gate;
@@ -116,7 +117,7 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List) !Def {
     var depth: u32 = 0;
     var source = buf;
     while (c.sources()[@backingInt(source)].from == .call) : (depth += 1) {
-        if (depth >= 128) {
+        if (depth >= (c.builtins.attributes.recursion_limit orelse 128)) {
             try c.fault(at, .recursion_limit, "block item expansion");
             return owner;
         }
@@ -171,7 +172,7 @@ const Walk = struct {
     }
     fn item(w: *Walk, ctx: Context, p: Place) anyerror!void {
         const c = w.c;
-        if (ctx.depth >= 128) return c.fault(p, .recursion_limit, "module or expansion");
+        if (ctx.depth >= 512) return c.fault(p, .recursion_limit, "module or expansion");
         const node = c.ast(p.buffer).get(p.node);
         var name: Symbol = .empty;
         var vis_node: tree.Index = .none;
@@ -372,6 +373,7 @@ const Walk = struct {
     }
     fn output(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
         const c = w.c;
+        if (ctx.macro_depth >= (c.builtins.attributes.recursion_limit orelse 128)) return c.fault(p, .recursion_limit, "item macro call");
         const v = tt.index(c.a, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
         const kind = c.row(ctx.parent).kind;
         const out = try c.parse(v, "", .{ .call = p }, switch (kind) {
@@ -384,6 +386,7 @@ const Walk = struct {
         if (t.tag(out.node) != .root) return c.fault(p, .gap, "item expansion root");
         var sub = ctx;
         sub.depth += 1;
+        sub.macro_depth += 1;
         try w.list(sub, out.buffer, t.as(.root, out.node).items);
     }
     fn expand(w: *Walk, call: Pending, d: Def) anyerror!void {

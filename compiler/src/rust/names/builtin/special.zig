@@ -285,3 +285,30 @@ test "rust.builtin extern macro prelude is lexical and accepts selected exports"
     try std.testing.expect(!c.table.macro_imports.contains(try syms.intern("extra")));
     try std.testing.expect(c.lookup(c.table.root, .macros, try syms.intern("leaf")) == null);
 }
+
+test "rust.builtin 4497 crate limits count nested expansions independently of body syntax" {
+    const fixture = struct {
+        fn read(_: A, source: Str) !Str {
+            return source;
+        }
+    };
+    const inputs: [160]u8 = @splat(',');
+    const long = "macro_rules! fold { () => {0}; ($x:tt $($xs:tt)*) => {1+fold!($($xs)*)} } fn f()->u32 { fold!(" ++ inputs ++ ") }";
+    const short = "macro_rules! one {()=>{7}} fn f()->u32 { (((one!()))) }";
+    for ([_]struct { Str, usize }{
+        .{ "#![recursion_limit=\"256\"]" ++ long, 0 },
+        .{ long, 1 },
+        .{ "#![recursion_limit=\"1\"]" ++ short, 0 },
+        .{ "#![recursion_limit=\"0\"]" ++ short, 1 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(tt.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2021 });
+        try std.testing.expectEqual(case[1], c.faults().len);
+        for (c.faults()) |f| try std.testing.expect(f.code == .recursion_limit);
+    }
+}

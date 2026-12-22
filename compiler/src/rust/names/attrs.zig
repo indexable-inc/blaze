@@ -185,10 +185,11 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         return;
     }
     const transparency = eq(name, "rustc_macro_transparency");
-    if (transparency or eq(name, "path") or eq(name, "lang") or eq(name, "rustc_diagnostic_item")) {
+    const limit = eq(name, "recursion_limit") and @backingInt(place.buffer) == 0 and t.tag(place.node) == .root;
+    if (limit or transparency or eq(name, "path") or eq(name, "lang") or eq(name, "rustc_diagnostic_item")) {
         if (end <= start or tags[start] != .eq) return c.fault(at, .invalid_attribute, name);
         const r = (cfg.Range{ .start = start + 1, .end = end }).ungroup(v);
-        if (r.end - r.start != 1 and !transparency and !eq(name, "path")) {
+        if (r.end - r.start != 1 and !limit and !transparency and !eq(name, "path")) {
             out.deferred = true;
             return;
         }
@@ -198,7 +199,10 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidLiteral => return c.fault(at, .invalid_attribute, name),
         };
-        if (transparency) {
+        if (limit) {
+            const slot = &c.builtins.attributes.recursion_limit;
+            if (slot.* == null) slot.* = std.fmt.parseUnsigned(usize, value, 10) catch return c.fault(at, .invalid_attribute, name);
+        } else if (transparency) {
             if (out.transparency != null) return c.fault(at, .duplicate, name);
             out.transparency = std.meta.stringToEnum(Transparency, value) orelse return c.fault(at, .invalid_attribute, name);
         } else if (eq(name, "path")) {
