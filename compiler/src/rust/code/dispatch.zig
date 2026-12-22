@@ -258,20 +258,27 @@ test "rust.code assert shims and diverging calls have no return edge" {
     try std.testing.expectError(error.UnreachableExecuted, eval.evalProgram(a, ts, &caller, &.{ 1, 2 }, &bodies, 50));
 }
 
-test "rust.code reify a function item from a lowered source program" {
+/// Add the coordinator's reduced program as a call to expectSource. Supply
+/// an f() -> i32 and any additional declarations its body needs.
+pub fn expectSource(source: []const u8, expected: i32) !void {
     const mono = @import("../mono/mod.zig");
     const prefix = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
     const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
-    const source = "fn leaf()->i32 {37} fn f()->i32{let p:fn()->i32=leaf; p()}";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var product: mono.Product = .{};
-    try mono.single(a, prefix ++ source ++ entry, null, &product);
+    errdefer std.debug.print("source {s} fault {?s}\n", .{ source, product.fault });
+    try mono.single(a, try std.mem.concat(a, u8, &.{ prefix, source, entry }), null, &product);
     var code = try @import("native_test.zig").publish(a, &product.module);
     defer code.deinit();
     const run = try code.getFn(*const fn () callconv(.c) i32, 0);
-    try std.testing.expectEqual(@as(i32, 37), run());
+    try std.testing.expectEqual(expected, run());
+}
+
+test "rust.code reify a function item from a lowered source program" {
+    try expectSource("fn leaf()->i32 {37} fn f()->i32{let p:fn()->i32=leaf; p()}", 37);
+    try expectSource("fn leaf()->i32 {41} fn pass(p:fn()->i32)->fn()->i32{p} fn f()->i32{pass(leaf)()}", 41);
 }
 
 pub fn throughTemporary(a: std.mem.Allocator, ts: ty.Types, native_caller: *g.Body, item: ty.Ty, sig: ty.Sig) !void {
