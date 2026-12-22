@@ -9,6 +9,8 @@ const ty = @import("../types/ty.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const places = @import("places.zig");
 const floats = @import("floats.zig");
+// Two limbs and a checked arithmetic flag.
+pub const stride = 3;
 const V = ssa.ValueId;
 const Builder = ssa.SsaBuilder;
 
@@ -56,7 +58,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     if (body.phase != .lowered) return error.GraphNotLowered;
     if (body.spread) return error.GapSpread;
     if (body.blocks.len == 0 or body.locals.len <= body.args) return error.InvalidBody;
-    if (body.locals.len > std.math.maxInt(u31)) return error.TooManyLocals;
+    if (body.locals.len > std.math.maxInt(u32) / stride) return error.TooManyLocals;
     const plan = try calls.definition(ts, body, opts);
     const sig = plan.signature();
     var b = try Builder.init(a, "", sig.params, sig.result);
@@ -65,7 +67,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     b.switchToBlock(0);
 
     // Single blocks need neither a reaching definition map nor phis.
-    const direct = if (body.blocks.len == 1) try a.alloc(V, body.locals.len * 2) else null;
+    const direct = if (body.blocks.len == 1) try a.alloc(V, body.locals.len * stride) else null;
     defer if (direct) |d| a.free(d);
     if (direct) |d| @memset(d, ssa.NONE);
     var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .instances = opts.instances };
@@ -188,8 +190,9 @@ pub const Context = struct {
         if (!wide(try c.operandType(op))) return error.ExpectedWide;
         switch (op) {
             .copy, .move => |p| {
-                const slot_id = (try c.slot(p)).id;
-                if (p.path.len != 0) return error.GapNestedPair;
+                const src = try c.slot(p);
+                if (src.derefs != 0) return error.GapNestedPair;
+                const slot_id = src.id;
                 return .{ .lo = try c.read(slot_id), .hi = try c.read(slot_id + 1) };
             },
             .constant => |k| {
@@ -218,6 +221,9 @@ pub const Context = struct {
             const fields = if (c.ts.tag(dest.t) == .tuple) c.ts.items(c.ts.get(dest.t).tuple.elems) else return error.InvalidCheckedType;
             if (fields.len != 2 or fields[1].term() != ty.Ty.bool) return error.InvalidCheckedType;
             const x = r.checked;
+            const lhs = try c.operandType(x.lhs);
+            if (fields[0].term() != lhs) return error.InvalidCheckedType;
+            if (wide(lhs)) return limbs.checked(c, dest.id, x, lhs == ty.Ty.prim(.i128));
             const t = try c.integer(x.lhs);
             const a = try c.operand(x.lhs);
             const y = try c.operand(x.rhs);
@@ -235,7 +241,7 @@ pub const Context = struct {
             return error.GapUnitValue;
         }
         if (wide(dest.t)) {
-            if (p.path.len != 0) return error.GapNestedPair;
+            if (dest.derefs != 0) return error.GapNestedPair;
             const pair_value = try limbs.value(c, r, dest.t == ty.Ty.prim(.i128));
             try c.write(dest.id, pair_value.lo);
             return c.write(dest.id + 1, pair_value.hi);

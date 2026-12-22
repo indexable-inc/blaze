@@ -53,7 +53,7 @@ fn divide(c: *Context, x: Pair, y: Pair, signed: bool, rem: bool) !Pair {
     const divisor = if (signed) try choose(b, sy, try negate(b, y), y) else y;
     const head = try b.createBlock();
     const exit = try b.createBlock();
-    const base: u32 = @intCast(c.body.locals.len * 2);
+    const base: u32 = @intCast(c.body.locals.len * lower.stride);
     if (base > std.math.maxInt(u32) - 4) return error.TooManyLocals;
     const init = [_]V{ dividend.lo, dividend.hi, z, z, try b.constU64(128) };
     for (init, 0..) |v, i| try b.writeVar(base + @as(u32, @intCast(i)), b.current_block, v);
@@ -105,17 +105,9 @@ pub fn value(c: *Context, r: graph.Rvalue, signed: bool) !Pair {
             }
             const y = try c.pair(x.rhs);
             switch (x.op) {
-                .add, .sub => {
-                    const add = x.op == .add;
-                    const lo = if (add) try b.add(l.lo, y.lo) else try b.sub(l.lo, y.lo);
-                    const carry = try b.cmp(.cmp_ult, if (add) lo else l.lo, if (add) l.lo else y.lo);
-                    const hi = if (add) try b.add(try b.add(l.hi, y.hi), carry) else try b.sub(try b.sub(l.hi, y.hi), carry);
-                    return .{ .lo = lo, .hi = hi };
-                },
-                .mul => {
-                    const cross = try b.add(try b.mul(l.hi, y.lo), try b.mul(l.lo, y.hi));
-                    return .{ .lo = try b.mul(l.lo, y.lo), .hi = try b.add(try b.umulh(l.lo, y.lo), cross) };
-                },
+                .add => return plus(b, l, y),
+                .sub => return minus(b, l, y),
+                .mul => return product(b, l, y),
                 .bit_and, .bit_or, .bit_xor => return .{ .lo = try binary(b, .{ .bits = 64 }, x.op, l.lo, y.lo), .hi = try binary(b, .{ .bits = 64 }, x.op, l.hi, y.hi) },
                 .div, .rem => return divide(c, l, y, signed, x.op == .rem),
                 .shl, .shr, .lt, .le, .gt, .ge, .eq, .ne, .cmp, .offset => return error.InvalidWideOperation,
@@ -140,6 +132,66 @@ fn shiftPair(b: *Builder, x: Pair, amount: V, right: bool, signed: bool) !Pair {
     }
     const lo = try b.shl(x.lo, n);
     return .{ .lo = try b.select(.u64, over, zero, lo), .hi = try b.select(.u64, over, lo, try b.bitOr(try b.shl(x.hi, n), cross)) };
+}
+
+fn product(b: *Builder, x: Pair, y: Pair) !Pair {
+    const cross = try b.add(try b.mul(x.hi, y.lo), try b.mul(x.lo, y.hi));
+    return .{ .lo = try b.mul(x.lo, y.lo), .hi = try b.add(try b.umulh(x.lo, y.lo), cross) };
+}
+
+fn productOverflow(b: *Builder, x: Pair, y: Pair, v: Pair, signed: bool) !V {
+    const z = try b.constU64(0);
+    const sx = if (signed) try b.cmp(.cmp_lt, x.hi, z) else z;
+    const sy = if (signed) try b.cmp(.cmp_lt, y.hi, z) else z;
+    const a = if (signed) try choose(b, sx, try negate(b, x), x) else x;
+    const d = if (signed) try choose(b, sy, try negate(b, y), y) else y;
+    // Unsigned terms never cancel. Any nonzero term above bit 127,
+    // or a carry out of the middle column, makes the magnitude too large.
+    const both = try b.bitAnd(try b.cmp(.cmp_ne, a.hi, z), try b.cmp(.cmp_ne, d.hi, z));
+    const high = try b.bitOr(try b.umulh(a.lo, d.hi), try b.umulh(a.hi, d.lo));
+    const middle = try b.umulh(a.lo, d.lo);
+    const partial = try b.add(middle, try b.mul(a.lo, d.hi));
+    const negative = if (signed) try b.bitXor(sx, sy) else z;
+    const magnitude = if (signed) try choose(b, negative, try negate(b, v), v) else v;
+    const carry = try b.bitOr(try b.cmp(.cmp_ult, partial, middle), try b.cmp(.cmp_ult, magnitude.hi, partial));
+    const overflow = try b.bitOr(try b.bitOr(carry, both), try b.cmp(.cmp_ne, high, z));
+    if (!signed) return overflow;
+    const sign = try b.constU64(1 << 63);
+    const min = try b.bitAnd(try b.cmp(.cmp_eq, magnitude.hi, sign), try b.cmp(.cmp_eq, magnitude.lo, z));
+    const allowed = try b.bitAnd(negative, min);
+    return b.bitOr(overflow, try b.bitAnd(try b.cmp(.cmp_ule, sign, magnitude.hi), try b.cmp(.cmp_eq, allowed, z)));
+}
+
+pub fn checked(c: *Context, id: u32, x: @FieldType(graph.Rvalue, "checked"), signed: bool) !void {
+    const b = c.b;
+    const a = try c.pair(x.lhs);
+    const shift = x.op == .shl or x.op == .shr;
+    const y = if (shift and !wide(try c.operandType(x.rhs))) Pair{ .lo = try c.operand(x.rhs), .hi = try b.constU64(0) } else try c.pair(x.rhs);
+    const v = switch (x.op) {
+        .add => try plus(b, a, y),
+        .sub => try minus(b, a, y),
+        .mul => try product(b, a, y),
+        .shl, .shr => try shiftPair(b, a, y.lo, x.op == .shr, signed),
+        else => return error.InvalidCheckedOperation,
+    };
+    const overflow = switch (x.op) {
+        .add, .sub => blk: {
+            if (!signed) break :blk if (x.op == .add) try compare(b, .lt, v, a, false) else try compare(b, .lt, a, y, false);
+            const diff = try b.bitAnd(try b.bitXor(a.hi, v.hi), try b.bitXor(y.hi, if (x.op == .add) v.hi else a.hi));
+            break :blk try b.cmp(.cmp_lt, diff, try b.constU64(0));
+        },
+        .mul => try productOverflow(b, a, y, v, signed),
+        .shl, .shr => try b.bitOr(try b.cmp(.cmp_ne, y.hi, try b.constU64(0)), try b.cmp(.cmp_ule, try b.constU64(128), y.lo)),
+        else => return error.InvalidCheckedOperation,
+    };
+    try c.write(id, v.lo);
+    try c.write(id + 1, v.hi);
+    try c.write(id + 2, overflow);
+}
+fn plus(b: *Builder, x: Pair, y: Pair) !Pair {
+    const lo = try b.add(x.lo, y.lo);
+    const carry = try b.cmp(.cmp_ult, lo, x.lo);
+    return .{ .lo = lo, .hi = try b.add(try b.add(x.hi, y.hi), carry) };
 }
 
 test "rust.code wide division, remainder, unary, comparisons and switches" {
@@ -194,6 +246,59 @@ test "rust.code full width division preserves both result limbs" {
                 const y = if (i < 128) x else @max(1, rng.int(u128) >> rng.int(u7));
                 const expected = try lower.eval(scratch.allocator(), ts, &body, &.{ x, y });
                 try std.testing.expectEqual(expected, run(@truncate(x), @truncate(x >> 64), @truncate(y), @truncate(y >> 64)));
+            }
+        }
+    }
+}
+
+test "rust.code checked wide values and flags survive field projection" {
+    const native = @import("native_test.zig");
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const global = try alloc.create(ty.Global);
+    try global.init(alloc);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var random = std.Random.DefaultPrng.init(3128);
+    const rng = random.random();
+    for ([_]ty.Prim{ .i128, .u128 }) |kind| {
+        const int = ty.Ty.prim(kind);
+        const tuple = try ts.make(.{ .tuple = .{ .elems = try ts.list(&.{ .of(.ty, int), .of(.ty, .bool) }) } });
+        var body = try native.parse(alloc, "2 bool u128 u128 u128; 3 add 1 2; 0 copy 3; ret");
+        const locals = try alloc.dupe(graph.LocalInfo, body.locals);
+        body.locals = locals;
+        locals[1].ty = int;
+        locals[2].ty = int;
+        locals[3].ty = tuple;
+        const statements = try alloc.dupe(graph.Statement, body.statements);
+        body.statements = statements;
+        statements[1].assign.value.use.copy.path.len = 1;
+        for ([_]graph.BinaryOp{ .add, .sub, .mul, .shl, .shr }) |op| {
+            statements[0].assign.value = .{ .checked = .{ .op = op, .lhs = .{ .copy = .of(@fromBackingInt(1)) }, .rhs = .{ .copy = .of(@fromBackingInt(2)) } } };
+            for (0..2) |index| {
+                locals[0].ty = if (index == 1) .bool else int;
+                body.projections = &.{.{ .field = .{ .index = @intCast(index), .ty = locals[0].ty } }};
+                var module: ssa.Module = .{};
+                const id = try module.addFunction(alloc, try lower.lower(alloc, ts, &body));
+                var code = try native.publish(alloc, &module);
+                defer code.deinit();
+                const run = try code.getFn(*const fn (u64, u64, u64, u64) callconv(.c) u128, id);
+                const flag = try code.getFn(*const fn (u64, u64, u64, u64) callconv(.c) u64, id);
+                const sign = @as(u128, 1) << 127;
+                const edges = [_]u128{ 0, 1, 2, 64, 127, 128, sign - 1, sign, sign + 1, ~@as(u128, 0) };
+                for (0..2148) |i| {
+                    defer _ = scratch.reset(.retain_capacity);
+                    const x = if (i < 100) edges[i / 10] else rng.int(u128) >> rng.int(u7);
+                    const y = if (i < 100) edges[i % 10] else rng.int(u128) >> rng.int(u7);
+                    errdefer std.debug.print("{s} {s} {x} {x} field {d}\n", .{ @tagName(kind), @tagName(op), x, y, index });
+                    const expected = try lower.eval(scratch.allocator(), ts, &body, &.{ x, y });
+                    const args = .{ @as(u64, @truncate(x)), @as(u64, @truncate(x >> 64)), @as(u64, @truncate(y)), @as(u64, @truncate(y >> 64)) };
+                    try std.testing.expectEqual(expected, if (index == 0) @call(.auto, run, args) else @as(u128, @call(.auto, flag, args)));
+                }
             }
         }
     }

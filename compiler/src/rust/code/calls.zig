@@ -209,7 +209,7 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
         const n = try words(c.ts, local.ty, plan.c);
         if (plan.c and n == 2) {
             const w = try cursor.wide(plan.target.?, c.ts);
-            const id: u32 = @intCast(i * 2);
+            const id: u32 = @intCast(i * lower.stride);
             switch (w) {
                 .regs => |pad| {
                     const start = index + @as(u32, @intFromBool(pad));
@@ -236,7 +236,7 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
                 break :blk if (plan.offset(index)) |off| try c.b.load64(args[limit - 1], off) else args[index];
             };
             if (floats.kind(local.ty)) |ft| v = try floats.bits(c.b, v, ft) else if (n == 1 and !places.pointer(c.ts, local.ty)) v = try (try Integer.of(c.ts, local.ty)).narrow(c.b, try floats.bits(c.b, v, .u64));
-            try c.write(@intCast(i * 2 + j), v);
+            try c.write(@intCast(i * lower.stride + j), v);
         }
     }
     return .{ .c_abi = plan.c, .result = if (plan.result == 2) args[0] else null };

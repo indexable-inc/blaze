@@ -88,7 +88,7 @@ pub const Slot = struct {
     pub fn of(c: *C, p: g.Place) !Slot {
         const local = @backingInt(p.local);
         if (local >= c.body.locals.len) return error.InvalidLocal;
-        var s = Slot{ .id = local * 2, .t = c.body.locals[local].ty };
+        var s = Slot{ .id = local * lower.stride, .t = c.body.locals[local].ty };
         for (try lower.range(g.Projection, c.body.projections, p.path)) |proj| switch (proj) {
             .deref => {
                 try thin(c.ts, s.t);
@@ -101,8 +101,13 @@ pub const Slot = struct {
                 if (fields.len != 2 or field.index >= 2) return error.GapTupleField;
                 s.t = fields[field.index].term();
                 if (s.t != field.ty) return error.InvalidField;
-                _ = try width(c.ts, s.t);
-                s.id += field.index;
+                if (lower.wide(fields[0].term())) {
+                    if (fields[1].term() != ty.Ty.bool) return error.GapNestedPair;
+                    s.id += field.index * 2;
+                } else {
+                    _ = try width(c.ts, s.t);
+                    s.id += field.index;
+                }
             },
             .index, .constant_index => return error.GapIndexProjection,
             .subslice => return error.GapSubslice,
@@ -140,12 +145,12 @@ pub fn reserve(c: *C, a: std.mem.Allocator) !void {
         const s = try Slot.of(c, p);
         if (s.derefs != 0) continue;
         if (c.homes == null) {
-            const homes = try a.alloc(Home, c.body.locals.len * 2);
+            const homes = try a.alloc(Home, c.body.locals.len * lower.stride);
             @memset(homes, .{});
             c.homes = homes;
         }
         const homes = c.homes.?;
-        const id = @backingInt(p.local) * 2;
+        const id = @backingInt(p.local) * lower.stride;
         if (homes[id].base != ssa.NONE) continue;
         const t = c.body.locals[@backingInt(p.local)].ty;
         if (c.ts.tag(t) == .tuple) {
