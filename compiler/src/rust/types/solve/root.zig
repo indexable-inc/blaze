@@ -367,7 +367,8 @@ pub fn Solver(comptime Q: type) type {
                         .free => try s.table.bind(o.target, try fold.subst(s.ts, try s.q.typeOf(a.def), a.args)),
                         .projection => {
                             const r = try s.prove(try s.ts.make(.{ .is_projection = .{ .regions = 0, .def = a.def, .args = a.args, .term = .of(.ty, o.target) } }));
-                            if (r.status != .yes) return r;
+                            // The rollback below ends this goal's variables; a caller may not see them.
+                            if (r.status != .yes) return .{ .status = r.status, .failed = if (r.failed) |f| (if (f.isLocal()) t.* else f) else null };
                         },
                         .opaque_ => return ambiguous,
                         .inherent => return error.InherentProjection,
