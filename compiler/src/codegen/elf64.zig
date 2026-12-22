@@ -90,11 +90,16 @@ pub fn emitExecutable(allocator: Allocator, compiled: *const x86_64.CompiledModu
     if (entry_fn >= compiled.fn_byte_offsets.items.len) return error.InvalidEntryFn;
     const offset = compiled.fn_byte_offsets.items[entry_fn];
     if (offset >= compiled.code_len) return error.InvalidEntryFn;
+    return image(allocator, &try callAndExit(offset), payload, compiled.code_len);
+}
+
+/// Calls the function at `offset` of the code right behind it, and ends the process with its result.
+fn callAndExit(offset: u32) error{ImageTooLarge}![16]u8 {
     var stub = [_]u8{ 0xe8, 0, 0, 0, 0, 0x48, 0x89, 0xc7, 0xb8, 0, 0, 0, 0, 0x0f, 0x05, 0x90 };
     const delta = @as(u64, offset) + stub.len - 5;
     put(i32, &stub, 1, std.math.cast(i32, delta) orelse return error.ImageTooLarge);
     put(u32, &stub, 9, SYS_EXIT_GROUP);
-    return image(allocator, &stub, payload, compiled.code_len);
+    return stub;
 }
 
 pub fn emitWriteAndExitExecutable(allocator: Allocator, msg: []const u8, exit_code: u8) Elf64Error![]u8 {
@@ -169,7 +174,7 @@ pub const LinkInput = struct {
 pub const DataPointer = @import("common.zig").DataPointer;
 const interp = "/lib64/ld-linux-x86-64.so.2\x00";
 const libs = "\x00libc.so.6\x00libpthread.so.0\x00libm.so.6\x00";
-const strings = names ++ ".data\x00.interp\x00.dynstr\x00.dynsym\x00.hash\x00.rela.dyn\x00.got\x00.dynamic\x00.tdata\x00.tbss\x00";
+const strings = names ++ ".data\x00.interp\x00.dynstr\x00.dynsym\x00.hash\x00.rela.dyn\x00.got\x00.dynamic\x00.tdata\x00.tbss\x00.start\x00";
 const limit = std.math.maxInt(i32);
 fn aligned(n: usize) usize {
     return std.mem.alignForward(usize, n, 8);
@@ -196,13 +201,66 @@ fn record(b: anytype, o: usize, v: []const u8) !void {
     if (@TypeOf(b) == []u8) @memcpy(b[o..][0..v.len], v) else if (!std.mem.eql(u8, b[o..][0..v.len], v)) return error.InvalidMetadata;
 }
 /// The loader copies `template` bytes, the last of the data, below each thread's pointer and clears the rest.
-const Tls = struct { template: usize, size: usize, alignment: usize };
+const Tls = struct {
+    template: usize,
+    size: usize,
+    alignment: usize,
+    /// From the start of the block to the thread pointer.
+    fn below(t: Tls) usize {
+        return std.mem.alignForward(usize, t.size, t.alignment);
+    }
+};
+/// Without a loader the image makes the first thread's block itself. Then it goes to the program's entry
+/// with the stack pointer and the zero in rdx that the kernel gave. A program that starts more threads
+/// without a libc gives each its own block, as PT_TLS describes it.
+const start_message = "no memory for the thread-locals of the first thread\n";
+const start_exit = "\xbf\x02\x00\x00\x00" ++ // mov edi, stderr
+    "\x48\x8d\x35\x18\x00\x00\x00" ++ // lea rsi, [rip + start_message]
+    "\xba" ++ word(start_message.len) ++ "\xb8" ++ word(SYS_WRITE) ++ "\x0f\x05" ++
+    "\xbf" ++ word(101) ++ "\xb8" ++ word(SYS_EXIT_GROUP) ++ "\x0f\x05";
+const start_len = 88 + start_exit.len + start_message.len;
+fn word(value: u32) *const [4]u8 {
+    return &std.mem.toBytes(std.mem.nativeToLittle(u32, value));
+}
+fn startCode(l: Layout, t: Tls, entry: usize) [start_len]u8 {
+    // What a thread pointer's own memory holds: its address first, the rest zeros.
+    const thread_len = 64;
+    var out: [start_len]u8 = undefined;
+    const mapped = "\x31\xff" ++ // xor edi, edi
+        "\xbe????" ++ // mov esi, length
+        "\xba" ++ word(3) ++ // mov edx, READ|WRITE
+        "\x41\xba" ++ word(0x22) ++ // mov r10d, PRIVATE|ANONYMOUS
+        "\x49\x83\xc8\xff\x45\x31\xc9" ++ // or r8, -1; xor r9d, r9d
+        "\xb8" ++ word(9) ++ "\x0f\x05" ++ // mmap
+        "\x48\x85\xc0\x78\x33"; // test rax, rax; js failed
+    const copied = "\x48\x89\xc7" ++ // mov rdi, rax
+        "\x48\x8d\x35????" ++ // lea rsi, [rip + template]
+        "\xb9????\xf3\x48\xa5" ++ // mov ecx, words; rep movsq
+        "\x48\x8d\xb0????" ++ // lea rsi, [rax + below]
+        "\x48\x89\x36"; // mov [rsi], rsi
+    const entered = "\xbf" ++ word(0x1002) ++ // mov edi, ARCH_SET_FS
+        "\xb8" ++ word(158) ++ "\x0f\x05" ++ // arch_prctl
+        "\x85\xc0\x75\x07" ++ // test eax, eax; jnz failed
+        "\x31\xd2\xe9????"; // xor edx, edx; jmp entry
+    comptime std.debug.assert(mapped.len + copied.len + entered.len == 88);
+    @memcpy(&out, mapped ++ copied ++ entered ++ start_exit ++ start_message);
+    put(u32, &out, 3, @intCast(t.below() + thread_len));
+    const template = l.data + l.ds - t.template;
+    put(i32, &out, mapped.len + 6, @intCast(@as(i64, @intCast(template)) - @as(i64, @intCast(l.start + mapped.len + 10))));
+    // Whole words: `ssa.Threads.template` says so.
+    put(u32, &out, mapped.len + 11, @intCast(t.template / 8));
+    put(u32, &out, mapped.len + 21, @intCast(t.below()));
+    put(i32, &out, 84, @intCast(@as(i64, @intCast(l.text + entry)) - @as(i64, @intCast(l.start + 88))));
+    return out;
+}
 const Layout = struct {
     tls: ?Tls,
     ph: u16,
     text: usize,
     ro: usize,
     ip: usize,
+    /// Of `startCode`, or the end of the read-only data.
+    start: usize,
     str: usize,
     sz: usize,
     sym: usize,
@@ -222,9 +280,12 @@ const Layout = struct {
         if (code == 0) return error.EmptyImage;
         if (@max(code, r, ds, n, sz) > limit) return error.ImageTooLarge;
         const d = n != 0;
-        // Without a loader nobody sets up the thread pointer.
-        if (tls) |t| if (!d or t.template > ds or t.template > t.size or t.size > limit - 4096) return error.UnsupportedThreadLocal;
-        const ph: u16 = if (d) 4 + @as(u16, @intFromBool(tls != null)) else if (ds != 0) 2 else 1;
+        if (tls) |t| {
+            if (t.template > ds or t.template > t.size or t.template % 8 != 0 or t.size > limit - 4096 - 64) return error.UnsupportedThreadLocal;
+            // The start code relies on a page being aligned enough.
+            if (t.alignment == 0 or t.alignment > 4096 or !std.math.isPowerOfTwo(t.alignment)) return error.UnsupportedThreadLocal;
+        }
+        const ph: u16 = if (d) 4 + @as(u16, @intFromBool(tls != null)) else if (tls != null) 3 else if (ds != 0) 2 else 1;
         const text: usize = std.mem.alignForward(usize, 64 + 56 * ph, 16);
         const ro = text + code;
         const ip = ro + r;
@@ -232,16 +293,18 @@ const Layout = struct {
         const sym = aligned(str + sz);
         const hash = sym + 24 * (n + 1);
         const rela = aligned(hash + 4 * (n + 4));
-        const rx = if (d) rela + 24 * n else ip;
+        const own = !d and tls != null;
+        const begin = if (own) std.mem.alignForward(usize, ip, 16) else ip;
+        const rx = if (d) rela + 24 * n else if (own) begin + start_len else ip;
         const data = if (ph > 1) std.mem.alignForward(usize, rx, 4096) else rx;
         const got = aligned(data + ds);
         const dyn = got + 8 * n;
         const end = if (d) dyn + 192 else data + ds;
         const sh = aligned(end + strings.len);
-        const count: u16 = if (tls != null) 14 else if (d) 12 else 5;
+        const count: u16 = if (own) 8 else if (tls != null) 14 else if (d) 12 else 5;
         const len = sh + 64 * count + 4;
         if (len > limit) return error.ImageTooLarge;
-        return .{ .tls = tls, .ph = ph, .text = text, .ro = ro, .ip = ip, .str = str, .sz = sz, .sym = sym, .hash = hash, .rela = rela, .rx = rx, .data = data, .ds = ds, .got = got, .dyn = dyn, .end = end, .sh = sh, .count = count, .n = n, .len = len };
+        return .{ .tls = tls, .ph = ph, .text = text, .ro = ro, .ip = ip, .start = begin, .str = str, .sz = sz, .sym = sym, .hash = hash, .rela = rela, .rx = rx, .data = data, .ds = ds, .got = got, .dyn = dyn, .end = end, .sh = sh, .count = count, .n = n, .len = len };
     }
 };
 // Generate or compare the same canonical headers and loader records.
@@ -251,7 +314,7 @@ fn metadata(b: anytype, l: Layout, entry: usize) !void {
     put(u16, &h, 16, ET_EXEC);
     put(u16, &h, 18, EM_X86_64);
     put(u32, &h, 20, 1);
-    put(u64, &h, 24, BASE_VADDR + l.text + entry);
+    put(u64, &h, 24, BASE_VADDR + if (l.count == 8) l.start else l.text + entry);
     put(u64, &h, 32, 64);
     put(u64, &h, 40, l.sh);
     put(u16, &h, 52, 64);
@@ -268,8 +331,9 @@ fn metadata(b: anytype, l: Layout, entry: usize) !void {
     const template = if (l.tls) |t| t.template else 0;
     const tdata = l.data + l.ds - template;
     if (l.tls) |t| {
-        program(h[288..], 7, PF_R, tdata, template, t.alignment);
-        put(u64, &h, 288 + 40, t.size);
+        const at = 64 + 56 * @as(usize, l.ph - 1);
+        program(h[at..], 7, PF_R, tdata, template, t.alignment);
+        put(u64, &h, at + 40, t.size);
     }
     try record(b, 0, h[0..l.text]);
     var s = std.mem.zeroes([896]u8);
@@ -285,11 +349,16 @@ fn metadata(b: anytype, l: Layout, entry: usize) !void {
         shdr(s[512..], ".rela.dyn", 4, 2, l.rela, 24 * l.n, 8, 24, 6, 9);
         shdr(s[576..], ".got", 1, 3, l.got, 8 * l.n, 8, 8, 0, 0);
         shdr(s[640..], ".dynamic", 6, 3, l.dyn, 192, 8, 16, 5, 0);
-        if (l.tls) |t| {
-            shdr(s[704..], ".tdata", 1, 0x403, tdata, template, t.alignment, 0, 0, 0);
-            shdr(s[768..], ".tbss", 8, 0x403, l.data + l.ds, t.size - template, 8, 0, 0, 0);
-        }
         try dynamic(b, l);
+    }
+    if (l.tls) |t| {
+        if (l.n == 0) {
+            shdr(s[256..], ".start", 1, 6, l.start, start_len, 16, 0, 0, 0);
+            try record(b, l.start, &startCode(l, t, entry));
+        }
+        const at = 64 * @as(usize, l.count - 3);
+        shdr(s[at..], ".tdata", 1, 0x403, tdata, template, t.alignment, 0, 0, 0);
+        shdr(s[at + 64 ..], ".tbss", 8, 0x403, l.data + l.ds, t.size - template, 8, 0, 0, 0);
     }
     try record(b, l.end, strings);
     try record(b, l.sh, s[0 .. 64 * l.count]);
@@ -385,7 +454,7 @@ pub fn emitLinkedExecutable(a: Allocator, input: LinkInput) ![]u8 {
         const o = l.text + p.offset;
         if (o + thread_site > l.ro) return error.InvalidPatch;
         // An executable's block ends at the thread pointer, whose own word holds its address.
-        const below = std.mem.alignForward(usize, l.tls.?.size, l.tls.?.alignment) - offset;
+        const below = l.tls.?.below() - offset;
         const site = b[o..][0..thread_site];
         @memcpy(site[0..12], "\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x48\x8d\x80"); // mov rax, fs:0; lea rax, [rax - below]
         put(i32, site, 12, -@as(i32, @intCast(below)));
@@ -408,23 +477,28 @@ pub fn emitLinkedExecutable(a: Allocator, input: LinkInput) ![]u8 {
 fn validateLinked(b: []const u8) !Elf64Info {
     const count = get(u16, b, 60);
     const sh = get(u64, b, 40);
-    if ((count != 5 and count != 12 and count != 14) or sh > b.len or b.len - sh != 64 * count + 4) return error.InvalidSections;
+    if ((count != 5 and count != 8 and count != 12 and count != 14) or sh > b.len or b.len - sh != 64 * count + 4) return error.InvalidSections;
     const s = b[sh..];
     const code = get(u64, s, 96);
-    const n = if (count != 5) get(u64, s, 544) / 24 else 0;
+    const linked = count >= 12;
+    const n = if (linked) get(u64, s, 544) / 24 else 0;
     var data = get(u64, s, 224);
     var tls: ?Tls = null;
-    if (count == 14) {
-        const template = get(u64, s, 736);
-        const zeros = get(u64, s, 800);
+    if (count == 8 or count == 14) {
+        const at = 64 * @as(usize, count - 3);
+        const template = get(u64, s, at + 32);
+        const zeros = get(u64, s, at + 96);
         if (@max(data, template, zeros) > limit) return error.InvalidSections;
         data += template;
-        tls = .{ .template = template, .size = template + zeros, .alignment = get(u64, s, 752) };
+        tls = .{ .template = template, .size = template + zeros, .alignment = get(u64, s, at + 48) };
     }
-    const l = try Layout.init(code, get(u64, s, 160), data, n, if (count != 5) get(u64, s, 352) else 0, tls);
+    const l = try Layout.init(code, get(u64, s, 160), data, n, if (linked) get(u64, s, 352) else 0, tls);
+    if (l.len != b.len or l.count != count) return error.InvalidHeader;
     const entry = get(u64, b, 24);
-    if (l.len != b.len or entry < BASE_VADDR + l.text or entry >= BASE_VADDR + l.ro) return error.InvalidHeader;
-    try metadata(b, l, entry - BASE_VADDR - l.text);
+    // The start code's last jump names the program's own entry.
+    const program_entry = if (count == 8) @as(u64, @intCast(BASE_VADDR + l.start + 88)) +% @as(u64, @bitCast(@as(i64, get(i32, b, l.start + 84)))) else entry;
+    if (program_entry < BASE_VADDR + l.text or program_entry >= BASE_VADDR + l.ro) return error.InvalidHeader;
+    try metadata(b, l, program_entry - BASE_VADDR - l.text);
     if (get(u32, b, b.len - 4) != std.hash.Crc32.hash(b[0 .. b.len - 4])) return error.InvalidChecksum;
     return .{ .entry = entry, .phnum = l.ph, .shnum = count, .text_offset = l.text, .text_size = code, .wx_clean = true };
 }
@@ -675,9 +749,6 @@ test "linked ELF and PE thread locals" {
                 try std.testing.expectEqualStrings("\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x48\x8d\x80", site[0..12]);
                 try std.testing.expectEqual(below, @as(i32, @bitCast(get(u32, site, 12))));
             }
-            input.extern_syms = &.{};
-            try std.testing.expectError(error.UnsupportedThreadLocal, emitLinkedExecutable(a, input));
-            input.extern_syms = &.{"exit"};
         } else {
             const info = try pe.verifyPe32Plus(image_bytes);
             const optional = pe.PE_HEADER_OFFSET + 24;
@@ -708,5 +779,73 @@ test "linked ELF and PE thread locals" {
             input.thread_patches = &.{wrong[0]};
             try std.testing.expectError(wrong[1], if (mode == .native) emitLinkedExecutable(a, input) else pe.emitLinkedPe(a, input));
         }
+    }
+}
+
+test "rust.code static ELF makes the block of its first thread" {
+    const t = std.testing;
+    const elf = std.elf;
+    for ([_]u32{ 8, 64, 4096 }) |alignment| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: ssa.Module = .{};
+        const text = try m.addAlignedRodata(a, "L", 1);
+        try m.placeThreads(a, &.{
+            .{ .bytes = &@as([40]u8, @splat(0)), .alignment = alignment },
+            .{ .bytes = &@as([8]u8, @splat(0)), .alignment = 8, .linked = true },
+            .{ .bytes = "\x07", .alignment = 1 },
+        });
+        try m.addDataPointer(a, .{ .at = m.threads.at + m.threads.offsets[1], .target = .{ .rodata = text } });
+        // 7 + 'L' + 1 = 84. Misplaced or dirty memory changes the sum.
+        var b = try ssa.SsaBuilder.init(a, "main", &.{}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const zeros = try b.threadAddr(0);
+        var sum = try b.add(try b.load64(zeros, 32), try b.bitAnd(zeros, try b.constU64(alignment - 1)));
+        try b.store64(zeros, try b.constU64(1), 32);
+        sum = try b.add(sum, try b.load64(zeros, 32));
+        sum = try b.add(sum, try b.load8(try b.load64(try b.threadAddr(1), 0), 0));
+        try b.ret(try b.add(sum, try b.load8(try b.threadAddr(2), 0)));
+        const main = try m.addFunction(a, try b.finish());
+        const c = try x86_64.compileModule(a, &m, .native);
+        const stub = try callAndExit(c.fn_byte_offsets.items[main]);
+        const pointers = try a.dupe(DataPointer, c.data_pointers);
+        for (pointers) |*p| p.target.image += stub.len;
+        const patches = try a.alloc(Patch, c.global_patches.items.len);
+        for (patches, c.global_patches.items) |*to, p| to.* = .{ .offset = p.word_idx + @as(u32, stub.len), .target = p.target.thread };
+        const bytes = try emitLinkedExecutable(a, .{
+            .code = try std.mem.concat(a, u8, &.{ &stub, c.bytes.items[0..c.code_len] }),
+            .rodata = c.bytes.items[c.code_len..],
+            .globals = c.globals,
+            .data_pointers = pointers,
+            .threads = c.threads,
+            .thread_patches = patches,
+        });
+        const info = try validateElf64(bytes);
+        try t.expectEqual(3, info.phnum);
+        var reader = std.Io.Reader.fixed(bytes);
+        const header = try elf.Header.read(&reader);
+        var segments = header.iterateProgramHeadersBuffer(bytes);
+        const code_segment = (try segments.next()).?;
+        try t.expect(code_segment.flags.X and header.entry >= code_segment.vaddr and header.entry + start_len <= code_segment.vaddr + code_segment.filesz);
+        const data_segment = (try segments.next()).?;
+        const tls = (try segments.next()).?;
+        try t.expectEqual(elf.PT.TLS, tls.type);
+        try t.expect(tls.vaddr % alignment == 0 and tls.@"align" == alignment and tls.memsz == c.threads.size);
+        try t.expectEqual(data_segment.vaddr + data_segment.filesz, tls.vaddr + tls.filesz);
+        for ([_]usize{ @intCast(header.entry - BASE_VADDR + 3), @intCast(header.entry - BASE_VADDR + 84), 176 + 48 }) |at| {
+            bytes[at] ^= 1;
+            defer bytes[at] ^= 1;
+            if (validateElf64(bytes)) |_| return error.AcceptedCorruption else |_| {}
+        }
+        const host = @import("builtin");
+        if (comptime host.os.tag != .linux or host.cpu.arch != .x86_64) continue;
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "threads", .data = bytes, .flags = .{ .permissions = .executable_file } });
+        const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "threads" });
+        const result = try std.process.run(a, t.io, .{ .argv = &.{path} });
+        try t.expectEqualStrings("", result.stderr);
+        try t.expectEqual(std.process.Child.Term{ .exited = 84 }, result.term);
     }
 }
