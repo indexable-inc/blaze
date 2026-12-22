@@ -462,6 +462,10 @@ pub const counters = struct {
         reserved: [3]u16 = @splat(0),
         levels: [4]extern struct { instructions: u64 = 0, cycles: u64 = 0, user: u64 = 0, system: u64 = 0, energy: u64 = 0 } = @splat(.{}),
     };
+    /// PROC_PIDTHREADID64INFO of libproc.h. A thread that could run, but has no core, is in state 1 too.
+    pub const thread_info = 15;
+    pub const ThreadInfo = extern struct { user: u64 = 0, system: u64 = 0, usage: i32 = 0, policy: i32 = 0, state: i32 = 0, flags: i32 = 0, sleep: i32 = 0, priority: [3]i32 = @splat(0), name: [64]u8 = @splat(0) };
+    pub const running = 1;
     pub extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, out: *anyopaque, size: c_int) c_int;
     pub extern "c" fn thread_selfcounts(kind: c_int, out: *[2]u64, size: usize) c_int;
     /// rusage_info_v4; v4 is the first with instructions.
