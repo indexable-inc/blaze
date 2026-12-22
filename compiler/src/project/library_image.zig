@@ -56,7 +56,7 @@ pub const Place = struct {
     /// changes meanwhile has another key at the next build.
     pub fn of(a: A, io: Io, home: S, dir: S, o: Options, scripts: S) !Place {
         var h = std.crypto.hash.Blake3.init(.{});
-        h.update("library image 2");
+        h.update("library image 3");
         h.update(&try @import("../store/artifact_cache.zig").compilerId(io));
         for ([_]S{ dir, o.host, o.target, scripts }) |s| text(&h, s);
         for (o.features) |s| text(&h, s);

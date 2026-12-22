@@ -277,7 +277,8 @@ pub fn Writer(comptime Above: type) type {
 }
 
 fn sum(bytes: []const u8) u64 {
-    return std.hash.XxHash3.hash(0, bytes[@sizeOf(u64)..]);
+    // Not XxHash3: the standard library's takes twenty times as long, which was half the cost of writing an image.
+    return std.hash.Wyhash.hash(0, bytes[@sizeOf(u64)..]);
 }
 
 /// Adding up the whole file takes longer than a small build. So the file `NAME.seal` holds the sum of the image that was

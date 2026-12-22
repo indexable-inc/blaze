@@ -123,11 +123,14 @@ pub const Library = struct {
         return .{ .front = front, .plan = null, .image = x, .uses = root.uses, .place = place, .db = root.db, .graph_ns = 0, .graph_instructions = 0, .names_instructions = 0 };
     }
 
+    /// Bytes to reserve for a first image. Only those that it fills cost anything, and growing copies all of them again.
+    const usual: usize = if (@import("builtin").is_test) 0 else 640 << 20;
+
     /// Writes what this build found out for the next one. Returns the size of a new image.
     pub fn keep(l: *Library, backing: A) !?usize {
         const place = l.place orelse return null;
         if (l.image != null and l.db.?.memo.bodies.load(.monotonic) == 0) return null;
-        return try place.save(backing, .{ .global = l.front.global.?, .db = l.db.?, .crates = l.front.crates.items, .uses = l.uses }, if (l.image) |x| x.memory.len else 0);
+        return try place.save(backing, .{ .global = l.front.global.?, .db = l.db.?, .crates = l.front.crates.items, .uses = l.uses }, if (l.image) |x| x.memory.len else usual);
     }
 
     /// One image is open at a time. A process that ends anyway saves itself the time that this takes.
