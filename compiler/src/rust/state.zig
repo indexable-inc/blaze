@@ -24,7 +24,6 @@ pub const Gap = error{
     GapAddress,
     GapAddressConstant,
     GapAdjustedConstructor,
-    GapAdjustedPlace,
     GapAdjustedScrutinee,
     GapAdtProjection,
     GapAggregate,
