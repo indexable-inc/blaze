@@ -22,7 +22,6 @@ pub const Code = enum(u16) {
     readonly = 594,
     borrow_mut = 596,
     dangling = 597,
-    thread_local_in_constant = 625,
     // Rules of the blaze edition; rustc has no number for them.
     arithmetic_may_overflow = 60002,
     divisor_may_be_zero = 60003,

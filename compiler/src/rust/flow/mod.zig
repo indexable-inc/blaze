@@ -116,13 +116,9 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
     return .{ .body = body };
 }
 fn checked(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !?Fault {
-    if (comptime @TypeOf(q) != @TypeOf(null)) if (facts.threads) for (b.statements, b.statement_origins) |stmt, o| {
-        if (stmt != .assign or stmt.assign.value != .thread_local) continue;
-        switch (q.kind(b.owner)) {
-            .const_, .assoc_const, .anon_const, .static => return .{ .code = .thread_local_in_constant, .origin = o },
-            // `check/constrain.zig` does not yet end this address with the body, so an escape would pass.
-            else => return error.GapThreadLocal,
-        }
+    if (comptime @TypeOf(q) != @TypeOf(null)) if (facts.threads) for (b.statements) |stmt| {
+        // `check/constrain.zig` does not yet end this address with the body, so an escape would pass.
+        if (stmt == .assign and stmt.assign.value == .thread_local) return error.GapThreadLocal;
     };
     if (try @import("check/access.zig").check(a, ts, b)) |f| return f;
     const regions = @import("check/regions.zig");

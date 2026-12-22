@@ -156,7 +156,7 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var out: Product = .{};
-    try t.expectError(error.FlowFault, single(arena.allocator(), try std.mem.concat(arena.allocator(), u8, &.{ prefix, "#[thread_local] static T:i32=9; static N:i32=T; fn leaf()->i32{ N }", entry }), null, &out));
+    try t.expectError(error.BodyFault, single(arena.allocator(), try std.mem.concat(arena.allocator(), u8, &.{ prefix, "#[thread_local] static T:i32=9; static N:i32=T; fn leaf()->i32{ N }", entry }), null, &out));
     try t.expectEqualStrings("thread_local_in_constant", out.fault.?);
     out = .{};
     try t.expectError(error.GapStartRuntime, single(arena.allocator(), "fn main() {}", null, &out));
