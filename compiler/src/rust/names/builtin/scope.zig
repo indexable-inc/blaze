@@ -150,16 +150,16 @@ pub fn bangPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, global: 
                 return c.table.fromRoot(scope, h.table.root, .macros, &.{ c.table.crate_kw, seg[0] });
         }
     }
-    return markedPath(c, scope, site, seg, global);
+    return markedPath(c, scope, site, .call, seg, global);
 }
 
-pub fn markedPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, global: bool) ?defs.Partial {
+pub fn markedPath(c: *Crate, scope: Def, site: ?Def, sort: @import("../imports.zig").Sort, seg: []const Symbol, global: bool) ?defs.Partial {
     if (site) |d| {
         const h = c.home(d);
         if (seg[0] == c.table.crate_kw) return c.table.fromRoot(scope, h.table.root, .macros, seg);
-        if (transparency(c, d) == .@"opaque") return h.table.resolve(h.scope(d), .macros, seg, global);
+        if (transparency(c, d) == .@"opaque") return h.table.macro(h.scope(d), sort, seg, global);
     }
-    return c.table.resolve(scope, .macros, seg, global);
+    return c.table.macro(scope, sort, seg, global);
 }
 
 pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import("../../syntax/tokens.zig").Tokens {

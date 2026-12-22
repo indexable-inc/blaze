@@ -414,11 +414,15 @@ const Walk = struct {
             .fn_, .static, .const_ => {
                 try c.table.define(scope, .values, bound, d, vis);
                 // Other crates import and call it by this name. What a call becomes is not known here.
-                if (kind == .fn_) if (m.procedural) |as| try c.table.define(scope, .macros, if (as == .derive) as.derive.name else bound, d, vis);
+                if (kind == .fn_) if (m.procedural) |as| {
+                    try c.table.sorts.put(c.table.a, d, if (as == .function) .call else .attribute);
+                    try c.table.define(scope, .macros, if (as == .derive) as.derive.name else bound, d, vis);
+                };
             },
             .assoc_type, .assoc_fn, .assoc_const => if (parent.kind == .trait) try c.table.define(scope, if (kind == .assoc_type) .types else .values, bound, d, vis),
             .param_lifetime, .param_const, .param_type => try c.params.put(c.work, .{ .owner = ctx.parent, .name = name }, d),
             .macro => {
+                if (m.builtin == null) try c.table.sorts.put(c.table.a, d, .call);
                 if (node == .item_macro) try c.table.define(scope, .macros, bound, d, vis) else {
                     try w.changes.append(c.work, .{ .name = name, .previous = w.lookup(name) });
                     try c.mark(w.boundary, name, d);
