@@ -18,6 +18,7 @@ pub const Snapshot = struct { level: usize, vars: usize, changes: usize, univers
 pub const Table = struct {
     a: std.mem.Allocator,
     ts: ty.Types,
+    obligations: std.ArrayList(@import("relate.zig").Deferred) = .empty,
     bounds: @import("solve/bounds.zig").Cache = .{},
     closures: std.AutoHashMapUnmanaged(@import("../ids.zig").Def, @import("../items/query.zig").Callable) = .empty,
     universe: u32 = 0,
@@ -30,6 +31,7 @@ pub const Table = struct {
     }
 
     pub fn deinit(self: *Table) void {
+        self.obligations.deinit(self.a);
         self.bounds.deinit(self.a);
         self.closures.deinit(self.a);
         self.rows.deinit(self.a);

@@ -397,8 +397,11 @@ test "rust.types adapter chain throughput and recursion limits" {
     const actual = try s.selectImpl(id('M'), ts.get(try w.goal("Mi")).is_trait.args);
     try std.testing.expectEqual(id(concrete), actual.?.def);
     var nested = try w.parse("t%m%i");
+    const rows = table.rows.len;
     try std.testing.expect((try s.normalize(&nested)).status == .yes);
     try std.testing.expectEqual(try w.parse("tmi"), nested);
+    try std.testing.expectEqual(rows, table.rows.len);
+    try std.testing.expectEqual(0, table.obligations.items.len);
     const builds = cache.normalizations.load(.monotonic);
     var again = try w.parse("t%m%i");
     var other = root.Solver(*World).init(&w, &table, &cache, .no_args);
