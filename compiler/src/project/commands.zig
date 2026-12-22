@@ -164,7 +164,8 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
     return confined.run(a, io, if (made.alone) null else made.dir, made.programs[0], args);
 }
 
-pub const Made = struct { status: u8, dir: S = "", alone: bool = false, programs: []const S = &.{}, plan: ?session.Session.Plan = null, times: Times = .{} };
+/// `stopped`: where the checker says something is wrong or was not checked.
+pub const Made = struct { status: u8, stopped: []const report.Where = &.{}, dir: S = "", alone: bool = false, programs: []const S = &.{}, plan: ?session.Session.Plan = null, times: Times = .{} };
 
 /// Tests keep machine code beside their own package.
 fn store(o: BuildOptions) !S {
@@ -179,7 +180,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, worker
         return .{ .status = 2 };
     };
     try report.write(a, w, l.dir, l.name, l.report);
-    if (l.report.status() != 0) return .{ .status = l.report.status() };
+    if (l.report.status() != 0) return .{ .status = l.report.status(), .stopped = try report.places(a, l.report), .plan = l.package.plan };
     var bins: std.ArrayList(usize) = .empty;
     for (l.package.plan.units, 0..) |u, i| {
         if (u.target.kind != .bin or u.harness) continue;

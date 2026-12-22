@@ -26,7 +26,8 @@ const supported = host.cpu.arch == .aarch64 and host.os.tag == .macos;
 const library_cfg = @import("../rust/names/cfg.zig").appleSilicon;
 const flag = "--mono-fixture-worker";
 
-const fixtures = [_]struct { file: S, source: S }{
+const Fixture = struct { file: S, source: S };
+const fixtures = [_]Fixture{
     .{ .file = "entry.rs", .source = mono.fixture },
     .{ .file = "foreign.rs", .source = mono.foreign_fixture },
     .{ .file = "mutable.rs", .source = mono.mutable_fixture },
@@ -112,9 +113,9 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     for (programs.whole) |p| if (wanted(opts.only, p.name)) try chosen.append(a, .{ .name = p.name, .source = p.body });
     for (programs.all) |p| if (wanted(opts.only, p.name)) try chosen.append(a, .{ .name = p.name, .source = p.body, .entry = .run });
     for (packages.all) |p| if (wanted(opts.only, p.name)) try chosen.append(a, p);
-    var jobs: std.ArrayList(Job) = .empty;
-    for (fixtures) |f| if (wanted(opts.only, f.file)) try jobs.append(a, .{ .fixture = .{ .file = f.file, .source = f.source } });
-    const total = jobs.items.len + chosen.items.len;
+    var samples: std.ArrayList(Fixture) = .empty;
+    for (fixtures) |f| if (wanted(opts.only, f.file)) try samples.append(a, f);
+    const total = samples.items.len + chosen.items.len;
     if (total == 0) return error.UnknownProgram;
     const lease = try work.acquirePool(io, opts.jobs);
     defer lease.release();
@@ -124,105 +125,66 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     var batch: Batch = .{
         .io = io,
         .root = roots[0],
-        .lib = &lib,
-        .panic = try library_cfg.panic(),
+        .samples = samples.items,
         .oracles = try .open(io, try std.fs.path.join(a, &.{ try @import("../project/files.zig").corpus(a), "oracle" })),
         .w = w,
     };
-    try batch.run(jobs.items, lease.pool);
-    if (chosen.items.len != 0) {
-        const same = try a.alloc(bool, chosen.items.len);
-        if (try packages.run(a, io, &lib, batch.oracles, chosen.items, batch.panic, lease.pool, w, same)) {
-            for (same) |ok| batch.matched += @intFromBool(ok);
-        } else if (same.len != 1) {
-            try w.writeAll("run: the programs cannot be built as one, so each is built alone\n");
-            try w.flush();
-            jobs.clearRetainingCapacity();
-            for (chosen.items) |p| try jobs.append(a, .{ .alone = p });
-            try batch.run(jobs.items, lease.pool);
-        }
-    }
+    lease.pool.parallelForSteal(samples.items.len, &batch, Batch.one);
+    if (batch.unwritten) |err| return err;
+    if (chosen.items.len != 0) batch.matched += try packages.run(std.heap.smp_allocator, io, &lib, batch.oracles, chosen.items, try library_cfg.panic(), lease.pool, w);
     try w.print("run: {d}/{d} programs match rustc, {d:.1}s, of which the library {d:.1}s\n", .{ batch.matched, total, @as(f64, @floatFromInt(now() - start)) / 1e9, @as(f64, @floatFromInt(loaded)) / 1e9 });
     return @intFromBool(batch.matched != total);
 }
 
-const Job = union(enum) {
-    fixture: struct { file: S, source: S },
-    alone: packages.Program,
-};
-
 const Batch = struct {
     io: Io,
     root: S,
-    lib: *const library.Library,
-    panic: @import("../rust/package/cfg.zig").Panic,
+    samples: []const Fixture,
     oracles: oracle.Oracles,
     w: *Io.Writer,
-    jobs: []const Job = &.{},
     matched: usize = 0,
     lock: Io.Mutex = .init,
     unwritten: ?anyerror = null,
-
-    fn run(b: *Batch, jobs: []const Job, pool: *work.WorkPool) !void {
-        b.jobs = jobs;
-        pool.parallelForSteal(jobs.len, b, one);
-        if (b.unwritten) |err| return err;
-    }
 
     fn one(b: *Batch, i: usize, _: *work.WorkerCtx) void {
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
         var out: Io.Writer.Allocating = .init(std.heap.smp_allocator);
         defer out.deinit();
-        const name = switch (b.jobs[i]) {
-            .fixture => |f| f.file,
-            .alone => |p| p.name,
-        };
         // One program that cannot run says nothing about the next, so go on and fail at the end.
-        const result = b.attempt(arena.allocator(), b.jobs[i], &out.writer);
+        const result = b.attempt(arena.allocator(), b.samples[i], &out.writer);
         b.lock.lockUncancelable(b.io);
         defer b.lock.unlock(b.io);
         b.matched += @intFromBool(result catch false);
-        b.say(name, result, out.written()) catch |err| {
+        b.say(b.samples[i].file, result, out.written()) catch |err| {
             b.unwritten = err;
         };
     }
 
     fn say(b: *Batch, name: S, result: anyerror!bool, text: S) !void {
         try b.w.writeAll(text);
-        if (result) |_| {} else |err| try b.w.print("run: {s} FAILED {t}\n", .{ name, err });
+        if (result) |same| {
+            try b.w.print("run: {s} {s}\n", .{ name, if (same) "matches rustc" else "FAILED" });
+        } else |err| try b.w.print("run: {s} FAILED {t}\n", .{ name, err });
         try b.w.flush();
     }
 
-    fn attempt(b: *Batch, a: A, job: Job, w: *Io.Writer) !bool {
+    fn attempt(b: *Batch, a: A, f: Fixture, w: *Io.Writer) !bool {
         const io = b.io;
-        switch (job) {
-            .fixture => |f| {
-                const path = try std.fs.path.join(a, &.{ b.root, f.file });
-                const src = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(f.source.len + 1)) catch |err| switch (err) {
-                    error.FileNotFound, error.StreamTooLong => return error.GapConfinedRunner,
-                    else => return err,
-                };
-                if (!std.mem.eql(u8, src, f.source)) return error.GapConfinedRunner;
-                var product: mono.Product = .{};
-                compile.single(a, f.source, null, &product) catch |err| {
-                    try w.print("{s} at definition {d}\n", .{ product.fault orelse @errorName(err), product.at.index });
-                    return err;
-                };
-                const image: Image = .{ .aarch64_macos = try arm.compileModule(a, &product.module, .native, .native()) };
-                // A core of its own, without a panic runtime.
-                const same = try oracle.compare(a, io, b.oracles, f.source, &.{ try std.process.executablePathAlloc(io, a), flag, f.file }, &image, product.entry, .abort, w);
-                try w.print("run: {s} {s}\n", .{ f.file, if (same) "matches rustc" else "FAILED" });
-                return same;
-            },
-            .alone => |p| {
-                const own = try work.acquirePool(io, 1);
-                defer own.release();
-                var same: [1]bool = .{false};
-                if (!try packages.run(a, io, b.lib, b.oracles, &.{p}, b.panic, own.pool, w, &same)) return error.NotBuilt;
-                return same[0];
-            },
-        }
+        const path = try std.fs.path.join(a, &.{ b.root, f.file });
+        const src = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(f.source.len + 1)) catch |err| switch (err) {
+            error.FileNotFound, error.StreamTooLong => return error.GapConfinedRunner,
+            else => return err,
+        };
+        if (!std.mem.eql(u8, src, f.source)) return error.GapConfinedRunner;
+        var product: mono.Product = .{};
+        compile.single(a, f.source, null, &product) catch |err| {
+            try w.print("{s} at definition {d}\n", .{ product.fault orelse @errorName(err), product.at.index });
+            return err;
+        };
+        const image: Image = .{ .aarch64_macos = try arm.compileModule(a, &product.module, .native, .native()) };
+        // A core of its own, without a panic runtime.
+        return oracle.compare(a, io, b.oracles, f.source, &.{ try std.process.executablePathAlloc(io, a), flag, f.file }, &image, product.entry, .abort, w);
     }
 };
 
