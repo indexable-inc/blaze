@@ -199,7 +199,7 @@ pub fn Context(comptime Q: type) type {
                 },
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
-                    c.const_context = if (s.constness == .const_) .maybe else .not;
+                    c.const_context = if (try @import("../../types/solve/builtin.zig").constBody(c.q, c.b.owner)) .maybe else .not;
                     const args = c.ts.items(c.ts.get(try types.fold.erase(c.ts, s.sig)).sig.tys);
                     if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
                     c.output = try @import("opaque.zig").output(c, args[args.len - 1].term(), s.is_async);

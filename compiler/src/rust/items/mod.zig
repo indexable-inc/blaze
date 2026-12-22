@@ -267,6 +267,10 @@ pub fn Database(comptime Names: type) type {
                 std.debug.assert(q.db.indexed);
                 return q.db.index.implsOf(tr, k);
             }
+            /// A const trait keeps this method out of constants, whatever an impl does.
+            pub fn keptFromConstants(q: *Q, d: Def) bool {
+                return @import("data.zig").hasAttribute(q, d, "rustc_non_const_trait_method");
+            }
             /// Whether the source of crate `home` can rely on the impl `d`.
             pub fn sees(q: *Q, home: ids.Crate, d: Def) bool {
                 return if (comptime @hasDecl(Names, "sees")) q.db.crates[@backingInt(home)].sees(d.owner()) else true;

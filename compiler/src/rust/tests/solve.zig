@@ -86,11 +86,11 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         return null;
     }
     errdefer for (q.faults.items) |f| std.debug.print("item fault: {s}\n", .{f.reason});
-    // The first item that is not a macro, or the first method of an impl.
+    // The first item that is not a macro, or the first method of an impl or trait.
     const first = for (home.children(home.table.root)) |d| {
         if (q.kind(d) != .macro) break d;
     } else return error.MissingItem;
-    const owner = if (q.kind(first) != .impl) first else for (home.children(first)) |d| {
+    const owner = if (q.kind(first) != .impl and q.kind(first) != .trait) first else for (home.children(first)) |d| {
         if (q.kind(d) == .assoc_fn) break d;
     } else return error.MissingMethod;
     const body = try rust.body.lower(a, home, owner, symbols);
