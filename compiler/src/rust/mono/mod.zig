@@ -51,7 +51,7 @@ pub const Product = struct {
     roots: []const Root = &.{},
     test_mode: bool = false,
     /// The C convention of the machine that runs the program. Null refuses every C function by name.
-    target: ?ssa.convention.Target = ssa.convention.host,
+    target: ?ssa.convention.Target = if (@import("builtin").is_test) ssa.convention.tested else ssa.convention.host,
     /// What the target declares, for a file compiled on its own.
     cfg: []const @import("../names/cfg.zig").Value = &.{},
     entry: ssa.FnId = 0,
@@ -398,19 +398,31 @@ pub const Queue = struct {
         if (thread and self.program != null) return error.ThreadLocalInConstant;
         if (has(self.q, d, "linkage")) return error.GapLinkage;
         const node = self.q.node(d);
-        if (node != .item_static or node.item_static.value == .none) return error.GapForeignStatic;
+        if (node != .item_static) return error.GapBodyOrigin;
         const mutable = node.item_static.flags.is_mut;
         if (mutable and self.program != null) return error.MutableStaticInConstant;
         if (self.pool.statics.contains(d) or self.pool.threads.contains(d)) return;
+        if (node.item_static.value == .none) {
+            const owner = self.q.parent(d) orelse return error.GapExternalSymbol;
+            if (thread or self.q.kind(owner) != .foreign_mod or has(self.q, d, "link_ordinal")) return error.GapForeignStatic;
+            if (try self.dispatch.static(self, d)) |own| {
+                try self.bind(own, depth);
+                return self.pool.statics.put(self.pool.allocator, d, self.pool.statics.get(own) orelse return error.GapForeignStatic);
+            }
+            const name = try adapters.importName(self.a, self.q, owner, d);
+            return self.pool.foreignStatic(d, try self.out.module.internExternSym(self.a, name));
+        }
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = d;
         };
         if (depth >= 128) return error.ConstantDepth;
         const body = try self.graph(try .closed(self, d, T.no_args));
-        const image = try self.run(body, T.no_args, depth + 1);
         const t = try self.represent(body.locals[0].ty, T.no_args);
         const writable = mutable or !try self.frozen(t);
-        if (thread) try self.pool.threadLocal(d, t, image, writable) else try self.pool.static(d, image, writable);
+        if (thread) return self.pool.threadLocal(d, t, try self.run(body, T.no_args, depth + 1), writable);
+        const shape = try self.layout.get(t);
+        try self.pool.begin(d, shape.size, shape.alignment, writable);
+        try self.pool.end(d, self.run(body, T.no_args, depth + 1));
     }
 
     /// Whether a shared reference to a value of `t` rules out writes to it.

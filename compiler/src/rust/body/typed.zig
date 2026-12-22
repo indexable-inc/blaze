@@ -60,6 +60,7 @@ pub const Closure = struct {
     signature: struct { regions: u32, sig: ty.Sig, constness: ty.Constness = .not, bound: ty.List = .no_args },
     captures: []const Capture,
     /// For coroutines.
+    coroutine: ?@import("../types/query.zig").Coroutine.Kind = null,
     yield_ty: ty.Ty = .unit,
     resume_ty: ty.Ty = .unit,
     return_ty: ty.Ty = .unit,

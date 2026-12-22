@@ -470,9 +470,11 @@ fn enumCast(c: anytype, d: @import("../../ids.zig").Def) !bool {
     return true;
 }
 
-fn knownThin(c: anytype, t: T) !bool {
+pub fn knownThin(c: anytype, t: T) !bool {
     if (thin(c.ts, t)) return true;
     if (lengthMetadata(c.ts, t) or c.ts.tag(t) == .dynamic) return false;
+    // Not `Sized`, and yet nothing stands beside its address.
+    if (c.ts.tag(try metadataTail(c, t)) == .foreign) return true;
     const tr = c.q.lang(.sized) orelse return error.MissingSized;
     const solver = @import("../../types/solve/root.zig");
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));

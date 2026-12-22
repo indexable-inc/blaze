@@ -34,7 +34,7 @@ pub const Table = struct {
     forms: IdMap(Term, struct { status: Status, search: u32 }) = .empty,
     searches: u32 = 0,
     closures: IdMap(@import("../ids.zig").Def, @import("query.zig").Callable) = .empty,
-    /// The coroutines of this body. Their fields are not known before the whole body is.
+    /// The coroutines of this body.
     coroutines: IdMap(@import("../ids.zig").Def, @import("query.zig").Coroutine) = .empty,
     loops: @import("members.zig").Loops = .{},
     /// The terms compared here lost their regions, as in a body. A declared

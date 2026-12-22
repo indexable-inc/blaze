@@ -99,9 +99,13 @@ pub const Dispatch = struct {
                 if (parent != Def.none and crate.row(parent).kind == .foreign_mod) try self.hooks.put(queue.a, item.def, item.name);
             }
             for (crate.rows.items(.kind), 0..) |kind, i| {
-                if (kind != .fn_) continue;
+                if (kind != .fn_ and kind != .static) continue;
                 const d = try Def.init(crate.options.id, @intCast(i));
-                if (q.node(d) != .item_fn or q.node(d).item_fn.body == .none) continue;
+                switch (q.node(d)) {
+                    .item_fn => |x| if (x.body == .none) continue,
+                    .item_static => |x| if (x.value == .none) continue,
+                    else => continue,
+                }
                 const found = try defined(q, d) orelse continue;
                 if (runtime == .other) continue;
                 const weak = linkage(q, d) == .weak;
@@ -119,7 +123,19 @@ pub const Dispatch = struct {
         try self.index(queue);
         const found = self.providers.get(.{ .name = try queue.q.symbol(name), .kind = .exported }) orelse return null;
         if (found.def == Def.none) return error.DuplicateInternalSymbol;
-        return found.def;
+        return if (queue.q.kind(found.def) == .fn_) found.def else error.GapInternalSymbolAbi;
+    }
+
+    /// The program's own static behind a foreign declaration of it.
+    pub fn static(self: *Dispatch, queue: anytype, d: Def) !?Def {
+        try self.index(queue);
+        const q = queue.q;
+        const found = self.providers.get(.{
+            .name = try q.symbol(try linkName(queue.scratch, q, d)),
+            .kind = if (has(q, d, "rustc_std_internal_symbol")) .internal else .exported,
+        }) orelse return null;
+        if (found.def == Def.none) return error.DuplicateInternalSymbol;
+        return if (q.kind(found.def) == .static) found.def else error.GapInternalSymbolAbi;
     }
 
     fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
@@ -150,6 +166,7 @@ pub const Dispatch = struct {
         };
         const d = provider.def;
         if (d == Def.none) return error.DuplicateInternalSymbol;
+        if (q.kind(d) != .fn_) return error.GapInternalSymbolAbi;
         if (d == f.def) return key;
         if (f.args != T.no_args or (try q.generics(d)).count() != 0) return error.GapGenericInternalSymbol;
         const decl = try queue.concrete((try q.signature(f.def)).sig, T.no_args);
@@ -215,8 +232,8 @@ pub const Dispatch = struct {
         const params = ts.items(f.args);
         if (params.len != 0 and ts.tag(params[0].term()) == .dynamic) {
             _ = try self.interface(queue, params[0].term());
-            if (!self.vtables.methods.contains(key)) return error.GapVirtualMethod;
-            return key;
+            // No impl may repeat what the object does itself, so `impl Display for dyn Error` is a plain call.
+            if (self.vtables.methods.contains(key)) return key;
         }
         var infer = solving.infer.Table.init(queue.scratch, ts);
         defer infer.deinit();
@@ -278,6 +295,8 @@ pub const Dispatch = struct {
     /// The table that a pointer to `from` carries once it points to `to`.
     pub fn vtable(self: *Dispatch, queue: anytype, from: T, to: T, depth: u32) anyerror!void {
         const ts = queue.ts;
+        // A pointer inside a record says only how wide it is, not what its target holds.
+        for ([_]T{ from, to }) |t| try code.records_api.remember(&queue.records, queue.a, &queue.layout, t);
         const ends = try code.records_api.unsized(ts, &queue.records, from, to);
         const source = ends.from;
         const object = ends.to;
@@ -406,7 +425,7 @@ pub fn reachable(a: std.mem.Allocator, b: g.Body, unwinds: bool) ![]bool {
             .unreachable_, .return_, .tail_call => {},
             .unwind_terminate => {},
             .unwind_resume => if (!unwinds) return error.InvalidLoweredTerminator,
-            .yield, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
+            .yield, .canceled, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
         }
     }
     return live;

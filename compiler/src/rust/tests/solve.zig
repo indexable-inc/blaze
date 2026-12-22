@@ -61,6 +61,10 @@ pub fn check(source: []const u8) !?typed.Code {
 pub fn across(dep: []const u8, source: []const u8) !?typed.Code {
     return (try told(run(.body, .{ .dep = dep }, source))).code;
 }
+/// The same where `dep` is a library as `alloc` is: a crate has it once it names it.
+pub fn beside(dep: []const u8, source: []const u8) !?typed.Code {
+    return (try told(run(.body, .{ .dep = dep, .library = true }, source))).code;
+}
 /// Checks the first item of the crate `dep`, which `source` uses.
 pub fn within(dep: []const u8, source: []const u8) !?typed.Code {
     return (try told(run(.body, .{ .dep = dep, .upstream = true }, source))).code;
@@ -100,7 +104,7 @@ pub fn itemsIn(edition: Edition, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .edition = edition }, source));
 }
 
-const In = struct { dep: []const u8 = "", edition: Edition = .rust2024, upstream: bool = false };
+const In = struct { dep: []const u8 = "", edition: Edition = .rust2024, upstream: bool = false, library: bool = false };
 fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, goals: usize, accepted: bool }) {
     said.clearRetainingCapacity();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -120,7 +124,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     Input.texts = .{ in.dep, source };
     const lib = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "dep", .file = "dep.rs", .read = Input.read, .edition = .rust2024 });
     try std.testing.expectEqual(0, lib.faults().len);
-    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "sample", .file = "ui.rs", .read = Input.read, .edition = in.edition, .deps = &.{.{ .name = "dep", .crate = &lib }} });
+    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "sample", .file = "ui.rs", .read = Input.read, .edition = in.edition, .deps = if (in.library) &.{} else &.{.{ .name = "dep", .crate = &lib }}, .libraries = if (in.library) &.{&lib} else &.{} });
     for (names.faults()) |f| say("name fault: {t} {s}; ", .{ f.code, f.text });
     if (names.faults().len != 0) return error.NameFault;
     var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{ &lib, &names }, &.{ lib.rows.len, names.rows.len }, 1, &rust.mono.above);
@@ -454,6 +458,14 @@ test "rust.body a parameter that `cfg` removes is no parameter" {
     try table.end();
 }
 
+test "rust.body what a method returns is `Send` where its trait says so" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} auto trait Send{} impl<X:?Sized> !Send for *const X{} trait P{} struct O<X>(X); trait T{fn m(&self)->O<impl P+Send>;} struct Q; impl P for Q{} struct R(*const u8); impl P for R{}" };
+    // Every verdict is rustc's.
+    table.row("impl T for u8{fn m(&self)->O<impl P>{O(Q)}}", null);
+    table.row("impl T for u8{fn m(&self)->O<impl P>{O(R(loop{}))}}", .unsatisfied_bound);
+    try table.end();
+}
+
 test "rust.body inference learns from every goal that has one answer" {
     const decl =
         \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} impl Copy for u8{}
@@ -710,10 +722,10 @@ test "rust.body an inherent impl that failed is in doubt only for types its crat
     var table: Table = .{ .in = .{ .dep = dep } };
     table.row("fn f(x:&M)->u8{x.a()} struct M; impl M{fn a(&self)->u8{0}}", null);
     table.row("fn f(x:&u8)->u8{x.a()} trait T{fn a(&self)->u8;} impl T for u8{fn a(&self)->u8{0}}", null);
-    table.row("fn f(x:&dep::H)->u8{x.a()}", error.IncompleteInherentImpl);
+    table.row("fn f(x:&dep::H)->u8{x.a()}", error.Reported);
     // With variables: the type is only in this body's own arena.
     table.row("fn f()->W<u8>{W::a(0)} struct W<T>(T); impl<T> W<T>{fn a(t:T)->W<T>{W(t)}}", null);
-    table.row("fn f()->u8{dep::J::a(0)}", error.IncompleteInherentImpl);
+    table.row("fn f()->u8{dep::J::a(0)}", error.Reported);
     try table.end();
 }
 

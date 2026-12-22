@@ -140,7 +140,6 @@ comptime {
     _ = @import("rust/host/text.zig");
     _ = @import("rust/ids.zig");
     _ = @import("rust/intern.zig");
-    _ = @import("rust/items/check.zig");
     _ = @import("rust/items/generics.zig");
     _ = @import("rust/items/index.zig");
     _ = @import("rust/items/lower.zig");
@@ -172,6 +171,7 @@ comptime {
     _ = @import("rust/names/match.zig");
     _ = @import("rust/names/modules.zig");
     _ = @import("rust/names/proc.zig");
+    _ = @import("rust/names/replaced.zig");
     _ = @import("rust/names/transcribe.zig");
     _ = @import("rust/names/tt.zig");
     _ = @import("rust/package/build_inputs.zig");

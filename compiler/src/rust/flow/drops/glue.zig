@@ -92,6 +92,13 @@ const Glue = struct {
         return try s.ts.make(.{ .fn_def = .{ .def = inst.def, .args = inst.args } });
     }
 
+    fn outOfLine(s: *Glue, solver: anytype, t: ty.Ty) !Callee {
+        return .{
+            .item = try s.ts.make(.{ .fn_def = .{ .def = solver.q.lang(.drop_glue) orelse return error.GapDropGlueLangItem, .args = try s.ts.list(&.{.of(.ty, t)}) } }),
+            .receiver = try s.ts.make(.{ .ref = .{ .ty = t, .mutability = .mut, .region = .re_erased } }),
+        };
+    }
+
     fn reserve(s: *Glue, n: usize) !g.Range {
         const start = s.fields.items.len;
         if (n > std.math.maxInt(u32) - start) return error.TooManyDropFields;
@@ -99,7 +106,12 @@ const Glue = struct {
         return .{ .start = @intCast(start) };
     }
 
-    fn field(s: *Glue, solver: anytype, p: *Plan, index: usize, t: ty.Ty, depth: usize) !void {
+    fn field(s: *Glue, solver: anytype, p: *Plan, index: usize, written: ty.Ty, depth: usize) !void {
+        // A step into the field reads this type, so it must be the one that the field has.
+        var t = written;
+        if (comptime @hasDecl(@TypeOf(solver.*), "normalize")) if (s.ts.flags(t).has_alias) {
+            _ = try solver.normalize(&t);
+        };
         if ((try s.plan(solver, t, depth + 1)).empty()) return;
         s.fields.items[p.fields.start + p.fields.len] = .{ .projection = .{ .field = .{ .index = @intCast(index), .ty = t } }, .t = t };
         p.fields.len += 1;
@@ -170,10 +182,7 @@ const Glue = struct {
                     const held = s.ts.items(adt.args)[0].term();
                     switch (s.ts.tag(held)) {
                         .prim, .arbitrary_int, .ref, .ptr, .fn_ptr, .fn_def => {},
-                        else => p.contents = .{
-                            .item = try s.ts.make(.{ .fn_def = .{ .def = solver.q.lang(.drop_glue) orelse return error.GapDropGlueLangItem, .args = try s.ts.list(&.{.of(.ty, held)}) } }),
-                            .receiver = try s.ts.make(.{ .ref = .{ .ty = held, .mutability = .mut, .region = .re_erased } }),
-                        },
+                        else => p.contents = try s.outOfLine(solver, held),
                     }
                 }
                 if (try s.destructor(solver, t)) |callee| p.method = .{
@@ -199,6 +208,8 @@ const Glue = struct {
                     }
                 }
             },
+            // Its machine drops what the state that it is in holds.
+            .coroutine => p.method = try s.outOfLine(solver, t),
             else => return error.GapDropGlueType,
         }
         // A compact type DAG can describe an exponentially large unrolled

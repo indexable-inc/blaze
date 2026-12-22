@@ -88,12 +88,15 @@ test "rust.code inline assembly runs with every kind of operand" {
 }
 
 test "rust.code naked functions and global assembly are their text" {
+    const windows = builtin.os.tag == .windows;
+    const first = if (windows) .{ "rcx", "ecx" } else .{ "rdi", "edi" };
+    const second = if (windows) "rdx" else "rsi";
     var failed: usize = 0;
     inline for (.{
-        // Arguments and the result go where the C convention puts them. The text takes a constant of the instance.
+        // Arguments and the result go where the system's C convention puts them. The text takes a constant of the instance.
         .{
             "#[unsafe(naked)] extern \"C\" fn add<const N:u64>(a:u64,b:u64)->u64{naked_asm!(\"add x0, x0, x1\", \"add x0, x0, #{n}\", \"ret\", n=const N)} fn f()->i32{(add::<3>(20,10)+add::<4>(0,0)) as i32}",
-            "#[unsafe(naked)] extern \"C\" fn add<const N:u64>(a:u64,b:u64)->u64{naked_asm!(\"lea rax, [rdi + rsi + {n}]\", \"ret\", n=const N)} fn f()->i32{(add::<3>(20,10)+add::<4>(0,0)) as i32}",
+            "#[unsafe(naked)] extern \"C\" fn add<const N:u64>(a:u64,b:u64)->u64{naked_asm!(\"lea rax, [" ++ first[0] ++ " + " ++ second ++ " + {n}]\", \"ret\", n=const N)} fn f()->i32{(add::<3>(20,10)+add::<4>(0,0)) as i32}",
         },
         // A jump to another function, through a pointer, with comments inside a statement and an aligned start.
         .{
@@ -103,7 +106,7 @@ test "rust.code naked functions and global assembly are their text" {
         // Two functions that call each other's block, one name for a start with another, and a Rust function by its name.
         .{
             "global_asm!(\".text\", \".globl " ++ us ++ "one, " ++ us ++ "uno\", \".p2align 2\", \"" ++ us ++ "one:\", \"" ++ us ++ "uno:\", \"add w0, w0, #{}\", \"b " ++ us ++ "two\", \".globl " ++ us ++ "unused\", \"" ++ us ++ "unused:\", \"b " ++ us ++ "nowhere\", const 1+1); global_asm!(\".globl " ++ us ++ "two\", \"" ++ us ++ "two:\", \"cbz w0, 2f\", \"b " ++ us ++ "three\", \"2: ret\"); #[unsafe(no_mangle)] extern \"C\" fn three(x:i32)->i32{x*3} extern \"C\"{fn one(x:i32)->i32; fn uno(x:i32)->i32; safe fn two(x:i32)->i32;} fn f()->i32{unsafe{one(10)+uno(-2)+two(0)+1}}",
-            "global_asm!(\".text\", \".globl " ++ us ++ "one, " ++ us ++ "uno\", \".p2align 4, 0x90\", \"" ++ us ++ "one:\", \"" ++ us ++ "uno:\", \"add edi, {}\", \"jmp " ++ us ++ "two\", \".globl " ++ us ++ "unused\", \"" ++ us ++ "unused:\", \"jmp " ++ us ++ "nowhere\", const 1+1); global_asm!(\".globl " ++ us ++ "two\", \"" ++ us ++ "two:\", \"mov eax, edi\", \"test edi, edi\", \"je 2f\", \"jmp " ++ us ++ "three\", \"2: ret\"); #[unsafe(no_mangle)] extern \"C\" fn three(x:i32)->i32{x*3} extern \"C\"{fn one(x:i32)->i32; fn uno(x:i32)->i32; safe fn two(x:i32)->i32;} fn f()->i32{unsafe{one(10)+uno(-2)+two(0)+1}}",
+            "global_asm!(\".text\", \".globl " ++ us ++ "one, " ++ us ++ "uno\", \".p2align 4, 0x90\", \"" ++ us ++ "one:\", \"" ++ us ++ "uno:\", \"add " ++ first[1] ++ ", {}\", \"jmp " ++ us ++ "two\", \".globl " ++ us ++ "unused\", \"" ++ us ++ "unused:\", \"jmp " ++ us ++ "nowhere\", const 1+1); global_asm!(\".globl " ++ us ++ "two\", \"" ++ us ++ "two:\", \"mov eax, " ++ first[1] ++ "\", \"test " ++ first[1] ++ ", " ++ first[1] ++ "\", \"je 2f\", \"jmp " ++ us ++ "three\", \"2: ret\"); #[unsafe(no_mangle)] extern \"C\" fn three(x:i32)->i32{x*3} extern \"C\"{fn one(x:i32)->i32; fn uno(x:i32)->i32; safe fn two(x:i32)->i32;} fn f()->i32{unsafe{one(10)+uno(-2)+two(0)+1}}",
         },
     }, 0..) |row, i| programs.expectSource(here(row[0], row[1]), 37) catch |err| {
         std.debug.print("row {d}: {t}\n", .{ i, err });
