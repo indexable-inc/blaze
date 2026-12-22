@@ -62,7 +62,8 @@ Apple silicon only. The ladder's run rung calls the same function. `blaze mono` 
 one file without std. `test`, `repl`, `eval`, `mcp` and `climb` are refused by name until the new
 front end can serve them.
 
-`store/` caches results by content. `fast/` holds the thread pool and in-memory emitters.
+`store/` caches results by content. `fast/` holds system calls, the thread pool and in-memory emitters.
+`layers.zig` has the order of all parts, and `zig build check` refuses an import that goes up.
 
 ## Where to change things
 
@@ -78,7 +79,7 @@ front end can serve them.
 | A move or borrow is judged wrongly | `src/rust/flow/` |
 | A call, place or constant lowers wrongly | `src/rust/code/` |
 | It compiles, but the program misbehaves | `src/ir/opt`, then `src/codegen/` |
-| A cached result is stale | `src/store/artifact_cache.zig`, `src/store/dep_fn_cache.zig` |
+| A cached result is stale | `src/store/artifact_cache.zig`, `src/codegen/dep_fn_cache.zig` |
 | A command or its output is wrong | `src/main.zig`, `src/project/`, `src/cli/` |
 
 Prefer making the general path handle a case over adding a special case for one std method.

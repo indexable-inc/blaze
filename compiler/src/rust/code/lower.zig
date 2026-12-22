@@ -17,6 +17,7 @@ const places = @import("places.zig");
 const values = @import("values.zig");
 const floats = @import("floats.zig");
 const soft = @import("soft.zig");
+pub const unwind = @import("unwind.zig");
 // The words of the widest value that lives in registers.
 pub const stride = 2;
 const V = ssa.ValueId;
@@ -90,12 +91,18 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     try places.reserve(&c, a, opts.drops);
     const entry = try calls.parameters(&c, &plan);
     c.location = entry.location;
+    const entered = try unwind.entered(&c, a, opts);
+    defer if (entered) |x| a.free(x);
     if (opts.variadic_definition) try @import("intrinsics.zig").start(&c, &plan);
     if (prologue) try b.jump(1);
     for (body.blocks, 0..) |block, i| {
-        if (block.cleanup) return error.GapCleanup;
         c.site = .{ .crate = body.owner.crate, .origin = block.origin };
+        c.block = @fromBackingInt(@as(u32, @intCast(i)));
         if (i != 0 or prologue) b.switchToBlock(@intCast(i + c.block_base));
+        if (entered) |x| if (!x[i]) {
+            try b.trap();
+            continue;
+        };
         for (try range(graph.Statement, body.statements, block.statements)) |s| switch (s) {
             .assign => |x| try c.assign(x.place, x.value),
             // Stack slots live for the entire frame.
@@ -114,7 +121,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
             .return_ => try entry.finish(&c),
             .goto => |target| try b.jump(try c.blockId(target)),
             .switch_int => |sw| {
-                const n = if (wide(sw.ty)) try c.pair(sw.value) else Pair{ .lo = try c.operand(sw.value), .hi = ssa.NONE };
+                const n = if (wide(c.ts, sw.ty)) try c.pair(sw.value) else Pair{ .lo = try c.operand(sw.value), .hi = ssa.NONE };
                 const mask = if (n.hi == ssa.NONE) (try Integer.of(ts, sw.ty)).mask() else std.math.maxInt(u64);
                 const targets = try range(graph.Target, body.targets, sw.targets);
                 const names: ?enums.Enum = if (sw.names == .variants) try enums.get(c.records, (try c.slot(try enums.subject(body, block, sw.value))).t) else null;
@@ -130,20 +137,23 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
                 }
                 if (targets.len == 0) try b.jump(fallback);
             },
-            .unwind_resume => return error.GapUnwind,
+            .unwind_resume => try unwind.onward(&c, opts.unwinding),
             .unwind_terminate, .unreachable_ => try b.trap(),
             .drop => |d| try @import("dispatch.zig").emit(&c, d, opts),
             .call => |call| try calls.emit(&c, call, opts),
             .tail_call => return error.GapTailCall,
-            .assert => |check| try @import("dispatch.zig").assertion(&c, @fromBackingInt(@as(u32, @intCast(i))), check, opts),
+            .assert => |check| try @import("dispatch.zig").assertion(&c, c.block, check, opts),
             .yield, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
-            .asm_ => return error.GapAssembly,
         }
     }
     if (c.trap_block) |id| {
         b.switchToBlock(id);
         try b.trap();
     }
+    for (std.enums.values(unwind.End)) |end| if (c.ends.get(end)) |id| {
+        b.switchToBlock(id);
+        try unwind.finish(&c, end, opts);
+    };
     return b.finish();
 }
 
@@ -168,10 +178,11 @@ pub fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
 }
 
 /// Two whole words that together are one value.
-pub fn wide(t: ty.Ty) bool {
-    return t == ty.Ty.prim(.f128) or wideInteger(t);
+pub fn wide(ts: ty.Types, t: ty.Ty) bool {
+    return ts.bare(t) == ty.Ty.prim(.f128) or wideInteger(ts, t);
 }
-pub fn wideInteger(t: ty.Ty) bool {
+pub fn wideInteger(ts: ty.Types, whole: ty.Ty) bool {
+    const t = ts.bare(whole);
     return t == ty.Ty.prim(.u128) or t == ty.Ty.prim(.i128);
 }
 const limbs = @import("wide.zig");
@@ -186,6 +197,9 @@ pub const Context = struct {
     va_list: V = ssa.NONE,
     checks: ?calls.Checks = null,
     trap_block: ?ssa.BlockId = null,
+    ends: std.EnumArray(unwind.End, ?ssa.BlockId) = .initFill(null),
+    /// The block being lowered.
+    block: graph.Block = .entry,
     vtables: ?*const virtual.Registry = null,
     pool: ?*const constants.Pool = null,
     records: ?*const records_api.Table = null,
@@ -207,6 +221,11 @@ pub const Context = struct {
     fn failure(c: *Context) !ssa.BlockId {
         if (c.trap_block == null) c.trap_block = try c.b.createBlock();
         return c.trap_block.?;
+    }
+    /// The block that reports a panic which must not go on.
+    pub fn end(c: *Context, why: unwind.End) !ssa.BlockId {
+        if (c.ends.get(why) == null) c.ends.set(why, try c.b.createBlock());
+        return c.ends.get(why).?;
     }
     pub fn blockId(c: *Context, id: graph.Block) !ssa.BlockId {
         if (@backingInt(id) >= c.body.blocks.len) return error.InvalidTarget;
@@ -253,7 +272,7 @@ pub const Context = struct {
     }
 
     pub fn pair(c: *Context, op: graph.Operand) !Pair {
-        if (!wide(try c.operandType(op))) return error.ExpectedWide;
+        if (!wide(c.ts, try c.operandType(op))) return error.ExpectedWide;
         switch (op) {
             .copy, .move => |p| {
                 const src = try c.slot(p);
@@ -300,7 +319,7 @@ pub const Context = struct {
             const x = r.checked;
             const lhs = try c.operandType(x.lhs);
             if (fields[0].term() != lhs) return error.InvalidCheckedType;
-            if (wide(lhs)) return limbs.checked(c, dest, x, lhs == ty.Ty.prim(.i128));
+            if (wide(c.ts, lhs)) return limbs.checked(c, dest, x, lhs == ty.Ty.prim(.i128));
             const t = try c.integer(x.lhs);
             const a = try c.operand(x.lhs);
             const y = try c.operand(x.rhs);
@@ -322,7 +341,7 @@ pub const Context = struct {
             return error.GapUnitValue;
         }
         if (try soft.assign(c, dest, r)) return;
-        if (wide(dest.t)) {
+        if (wide(c.ts, dest.t)) {
             return dest.writePair(c, try limbs.value(c, r, dest.t == ty.Ty.prim(.i128)));
         }
         if (slices.fat(c.ts, c.records, dest.t)) return slices.assign(c, dest, r);
@@ -333,8 +352,8 @@ pub const Context = struct {
             .use => |v| try c.operand(v),
             inline .binary, .unchecked => |x| blk: {
                 const left = try c.operandType(x.lhs);
-                if (wide(left)) break :blk try limbs.compare(b, x.op, try c.pair(x.lhs), try c.pair(x.rhs), left == ty.Ty.prim(.i128));
-                const rhs = if ((x.op == .shl or x.op == .shr) and wide(try c.operandType(x.rhs))) (try c.pair(x.rhs)).lo else try c.operand(x.rhs);
+                if (wide(c.ts, left)) break :blk try limbs.compare(b, x.op, try c.pair(x.lhs), try c.pair(x.rhs), left == ty.Ty.prim(.i128));
+                const rhs = if ((x.op == .shl or x.op == .shr) and wide(c.ts, try c.operandType(x.rhs))) (try c.pair(x.rhs)).lo else try c.operand(x.rhs);
                 break :blk try binary(b, try c.integer(x.lhs), x.op, try c.operand(x.lhs), rhs);
             },
             .checked => return error.InvalidCheckedType,
@@ -349,7 +368,7 @@ pub const Context = struct {
                     break :blk try t.narrow(b, try floats.bits(b, try c.operand(x.value), .u64));
                 }
                 if (x.kind != .int_to_int) return error.GapCast;
-                if (wide(try c.operandType(x.value))) break :blk try t.narrow(b, (try c.pair(x.value)).lo);
+                if (wide(c.ts, try c.operandType(x.value))) break :blk try t.narrow(b, (try c.pair(x.value)).lo);
                 const from = try c.integer(x.value);
                 break :blk try t.narrow(b, try from.extend(b, try c.operand(x.value)));
             },

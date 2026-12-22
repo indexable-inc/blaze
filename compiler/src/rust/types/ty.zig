@@ -9,7 +9,7 @@ const Interner = @import("../intern.zig").Interner;
 const A = std.mem.Allocator;
 const Def = ids.Def;
 
-const local_bit: u32 = 1 << 29;
+pub const local_bit: u32 = 1 << 29;
 pub const Prim = @import("../names/defs.zig").Prim;
 
 /// A term. The aliases below say which kinds a field holds; `Arg` carries the sort at run time.

@@ -29,6 +29,8 @@ pub fn Database(comptime Names: type) type {
         offsets: []usize,
         memo: cache.Table,
         expected: []std.atomic.Value(u32),
+        /// How often each body was checked, for tests.
+        checks: if (@import("builtin").is_test) []std.atomic.Value(u32) else void,
         places: IdMap(struct { crate: u32, place: defs.Place }, Def) = .empty,
         langs: std.EnumArray(query.LangItem, ?Def) = .initFill(null),
         reverse: IdMap(Def, query.LangItem) = .empty,
@@ -55,7 +57,9 @@ pub fn Database(comptime Names: type) type {
             }
             const expected = try a.alloc(std.atomic.Value(u32), total);
             @memset(expected, .init(@backingInt(ty.Term.err)));
-            var db: DB = .{ .above = above, .expected = expected, .crates = try a.dupe(*const Names, crates), .symbols = symbols, .types = .{ .global = global }, .definitions = try a.alloc(Def, total), .offsets = offsets, .memo = try .withPrefix(a, total, lanes, if (base) |b| b.definitions.len else 0) };
+            const checks = if (@import("builtin").is_test) try a.alloc(std.atomic.Value(u32), total) else {};
+            if (@import("builtin").is_test) @memset(checks, .init(0));
+            var db: DB = .{ .above = above, .expected = expected, .checks = checks, .crates = try a.dupe(*const Names, crates), .symbols = symbols, .types = .{ .global = global }, .definitions = try a.alloc(Def, total), .offsets = offsets, .memo = try .withPrefix(a, total, lanes, if (base) |b| b.definitions.len else 0) };
             if (base) |b| {
                 db.base = b;
                 db.index.base = &b.index;
@@ -71,7 +75,8 @@ pub fn Database(comptime Names: type) type {
                     const d = try Def.init(@fromBackingInt(@as(u32, @intCast(i))), @intCast(j));
                     db.definitions[offsets[i] + j] = d;
                     const r = cr.row(d);
-                    if (r.kind != .constructor) try db.places.put(a, .{ .crate = d.crate, .place = r.place }, d);
+                    // The future of an `async fn` has the place of the function, which comes first.
+                    if (r.kind != .constructor) _ = try db.places.getOrPutValue(a, .{ .crate = d.crate, .place = r.place }, d);
                 };
                 for (cr.langItems()) |entry| {
                     const lang_item = std.meta.stringToEnum(query.LangItem, symbols.get(entry.name)) orelse continue;
@@ -92,6 +97,7 @@ pub fn Database(comptime Names: type) type {
 
         /// Answers that need a checked body, given by the parts above. Null in tests of items alone.
         pub const Above = struct {
+            checked: *const fn (*Worker, Def) Error!query.Stored,
             closures: *const fn (*Worker, Def) Error![]const @import("signature.zig").Closure,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
@@ -113,6 +119,12 @@ pub fn Database(comptime Names: type) type {
             projection: ?*const @import("paths.zig").Projection = null,
             /// Kept by `Above.constant` between constants.
             evaluator: ?*anyopaque = null,
+            /// Scratch of an evaluator that a type created. `body/stored.zig` frees it with `checker`.
+            evaluator_scratch: ?*std.heap.ArenaAllocator = null,
+            /// Kept by `Above.checked` between bodies.
+            checker: ?*anyopaque = null,
+            /// Cycles met so far. A failure that met one is not final.
+            cycles: u32 = 0,
             holding: @import("holding.zig").Holding = .{},
             memo: ?*Memo = null,
 
@@ -171,6 +183,10 @@ pub fn Database(comptime Names: type) type {
                 if (!q.db.indexed) return q.fail(d, "closure requires impl index");
                 const sig = @import("signature.zig");
                 return (try cache.ask(q, d, .closures, []const sig.Closure, sig.closures)).*;
+            }
+            /// `body/stored.zig` gives it its type.
+            pub fn checked(q: *Q, d: Def) Error!*const anyopaque {
+                return (try cache.ask(q, d, .checked, query.Stored, @import("signature.zig").checked)).body;
             }
             pub fn callable(q: *Q, d: Def) Error!query.Callable {
                 if (!q.db.indexed) return q.fail(d, "closure requires impl index");
@@ -263,6 +279,9 @@ pub fn Database(comptime Names: type) type {
             pub fn symbol(q: *Q, bytes: []const u8) Error!ids.Symbol {
                 return q.db.symbols.intern(bytes);
             }
+            pub fn definesOpaque(q: *Q, d: Def) []const Def {
+                return q.db.crates[d.crate].definesOpaque(q.row(d).place);
+            }
             pub fn traitsInScope(q: *Q, p: defs.Place) []const Def {
                 return q.db.crates[@backingInt(q.current)].traitsInScope(p);
             }
@@ -339,7 +358,10 @@ pub fn Database(comptime Names: type) type {
                     raw = cell.load(.acquire);
                 }
                 if (raw == @backingInt(ty.Term.err)) return q.fail(d, "anonymous constant expected type");
-                return @fromBackingInt(raw);
+                const result: ty.Ty = @fromBackingInt(raw);
+                if (q.row(d).const_context == .inline_body and q.types.flags(result).has_region and !@import("inline_const.zig").fixed(q, result))
+                    return q.gap(d, "inline constant erased regions");
+                return result;
             }
 
             pub fn answer(q: *Q, d: Def) Error!void {

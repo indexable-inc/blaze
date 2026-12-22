@@ -5,6 +5,7 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 const Result = std.process.RunResult;
+const Panic = @import("../package/cfg.zig").Panic;
 
 pub const Runner = struct {
     confined: ?*const fn (A, Io, []const S, Io.Timeout) anyerror!Result = null,
@@ -38,7 +39,8 @@ fn match(expected: Result, actual: Result) !void {
 
 /// The caller supplies a built-in source. An empty worker command skips the
 /// JIT and compares only the linked executable. No path from a package is allowed here.
-pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @import("../../codegen/aarch64.zig").CompiledModule, entry: u32) !void {
+/// `panic` is what the image does.
+pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @import("../../codegen/aarch64.zig").CompiledModule, entry: u32, panic: Panic) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const tmp = arena.allocator();
@@ -48,7 +50,7 @@ pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @i
     const src = try std.fs.path.join(tmp, &.{ dir, "fixture.rs" });
     const exe = try std.fs.path.join(tmp, &.{ dir, if (@import("builtin").os.tag == .windows) "oracle.exe" else "oracle" });
     try cwd.writeFile(io, .{ .sub_path = src, .data = source });
-    try rustc(tmp, io, &.{ "--edition=2024", "-lSystem", src, "-o", exe });
+    try rustc(tmp, io, panic, &.{ "--edition=2024", "-lSystem", src, "-o", exe });
     const oracle = try Runner.fixture(tmp, io, &.{exe});
     if (worker_argv.len != 0) try match(oracle, try Runner.fixture(tmp, io, worker_argv));
     const linked = try std.fs.path.join(tmp, &.{ dir, "linked" });
@@ -67,8 +69,11 @@ pub fn scratchDir(a: A, io: Io) !S {
     return dir;
 }
 
-pub fn rustc(a: A, io: Io, args: []const S) !void {
-    const fixed = [_]S{ "rustc", "+nightly-2026-11-15", "-Cpanic=" ++ @tagName(@import("../package/cfg.zig").panic), "-Ccodegen-units=1" };
+pub fn rustc(a: A, io: Io, panic: Panic, args: []const S) !void {
+    const fixed = [_]S{ "rustc", "+nightly-2026-11-15", switch (panic) {
+        .abort => "-Cpanic=abort",
+        .unwind => "-Cpanic=unwind",
+    }, "-Ccodegen-units=1" };
     const build = try Runner.fixture(a, io, try std.mem.concat(a, S, &.{ &fixed, args }));
     if (build.term.success()) return;
     std.log.err("rustc {f}: {s}", .{ build.term, build.stderr });
@@ -94,8 +99,8 @@ test "rust.mono runner requires confinement and compares both streams and termin
 }
 
 const ssa = @import("../../ir/ssa/mod.zig");
-const dep = @import("../../store/dep_fn_cache.zig");
-const summary = @import("../../store/fn_summary.zig");
+const dep = @import("../../codegen/dep_fn_cache.zig");
+const summary = @import("../../codegen/fn_summary.zig");
 const artifact = @import("../../store/artifact_cache.zig");
 const arm = @import("../../codegen/aarch64/module.zig");
 const Image = @import("../../codegen/aarch64/types.zig").CompiledModule;

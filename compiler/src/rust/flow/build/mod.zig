@@ -30,6 +30,8 @@ const Builder = struct {
     annotations: adjust.Annotations = .{},
     /// The temporaries that live as long as the bindings of a `let`, made before its value.
     extended: IdMap(E, g.Local) = .empty,
+    /// The same for what the adjustments of such a value make.
+    coerced: IdMap(E, g.Local) = .empty,
     /// Set while a promoted constant is built.
     claims: ?*std.ArrayList(g.Claim) = null,
     cleanup: List(?g.Block) = .empty,
@@ -54,6 +56,7 @@ const Builder = struct {
     projections: List(g.Projection) = .empty,
     operands: List(g.Operand) = .empty,
     targets: List(g.Target) = .empty,
+    asms: std.ArrayList(g.Asm) = .empty,
     active: List(g.Local) = .empty,
     /// Block tails being lowered whose temporaries outlive locals with a destructor: where the tail begins.
     tails: List(usize) = .empty,
@@ -425,6 +428,7 @@ const Builder = struct {
         const d = try s.temp(t, s.h.expr_origins[i]);
         try s.into(e, d);
         try s.settle(d.local, s.h.expr_origins[i]);
+        if (s.facts.guarded.contains(t)) return .{ .move = d };
         return s.read(t, d);
     }
     pub fn optional(s: *Builder, e: hir.Opt(E), d: P, o: O) anyerror!void {
@@ -717,7 +721,7 @@ const Builder = struct {
             },
             .assign_pat => return error.GapAssignmentPattern,
             .become_ => return error.GapTailCall,
-            .asm_ => return error.GapAssembly,
+            .asm_ => |v| try @import("assembly.zig").emit(s, v, d, o),
             .format => try @import("format.zig").emit(s, i, d),
             // The sum of one call for each field on the path.
             .offset_of => {
@@ -794,5 +798,5 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     s.finish(.return_, o);
     try s.fill();
     if (env) |v| try v.rewrite(&s);
-    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + facts.captured.len + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(s.annotations.written.items), .asms = &.{}, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
+    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + facts.captured.len + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(s.annotations.written.items), .asms = s.asms.items, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
 }

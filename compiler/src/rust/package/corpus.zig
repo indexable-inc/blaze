@@ -1,6 +1,6 @@
 //! A batch borrows immutable sparse index rows. Only its producer mutates Cache.
 const std = @import("std");
-const staging = @import("../../store/gh_fetch.zig");
+const staging = @import("gh_fetch.zig");
 const fetch = @import("fetch.zig");
 const Version = @import("semver.zig").Version;
 const Cache = @import("mod.zig").Cache;

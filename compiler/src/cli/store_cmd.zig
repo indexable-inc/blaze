@@ -1,10 +1,10 @@
 const std = @import("std");
 const Io = std.Io;
-const workspace = @import("../store/os_fast.zig");
-const diagnose = @import("common.zig").diagnose;
-const elapsedMs = @import("common.zig").elapsedMs;
-const Bytes = @import("common.zig").Bytes;
-const eq = @import("common.zig").eq;
+const workspace = @import("../fast/os_fast.zig");
+const diagnose = @import("../fast/command.zig").diagnose;
+const elapsedMs = @import("../fast/command.zig").elapsedMs;
+const Bytes = @import("../fast/command.zig").Bytes;
+const eq = @import("../fast/command.zig").eq;
 const gc = @import("../store/gc.zig");
 
 fn decimal(value: Bytes) !u64 {
@@ -118,4 +118,30 @@ pub fn cmdStore(init: std.process.Init, args: []const Bytes, stdout: *Io.Writer)
         });
     }
     return 0;
+}
+
+test "store gc: environment and flag units and mode" {
+    try std.testing.expectEqual(32 << 30, try parseBytes("32G"));
+    try std.testing.expectEqual(512 << 20, try parseBytes("512M"));
+    try std.testing.expectEqual(501, try parseBytes("501"));
+    try std.testing.expectEqual(gc.Mode.off, try parseMode("off"));
+    try std.testing.expectEqual(gc.Mode.auto, try parseMode("auto"));
+    try std.testing.expectError(error.InvalidValue, parseMode("no"));
+    try std.testing.expectError(error.InvalidValue, parseBytes("18446744073709551615G"));
+    if (@import("builtin").os.tag == .windows) return;
+    const env: std.process.Environ = .{ .block = .{ .slice = &.{
+        "BLAZE_STORE_MAX_BYTES=32G",   "BLAZE_STORE_RESERVE_FREE_BYTES=10G",
+        "BLAZE_STORE_MIN_AGE_SECS=42", "BLAZE_STORE_GC=off",
+    } } };
+    const status = try StoreOptions.parse(env, &.{ "status", "--json" });
+    try std.testing.expect(status.status and status.json);
+    try std.testing.expectEqual(gc.Mode.off, status.config.mode);
+    try std.testing.expectEqual(32 << 30, status.config.max_bytes.?);
+    try std.testing.expectEqual(10 << 30, status.config.reserve_free.?);
+    try std.testing.expectEqual(42, status.config.min_age_secs);
+    const override = try StoreOptions.parse(env, &.{ "gc", "--dry-run", "--max-bytes=512M", "--reserve-free=0", "--min-age=2" });
+    try std.testing.expect(override.dry_run);
+    try std.testing.expectEqual(512 << 20, override.config.max_bytes.?);
+    try std.testing.expectEqual(0, override.config.reserve_free.?);
+    try std.testing.expectEqual(2, override.config.min_age_secs);
 }

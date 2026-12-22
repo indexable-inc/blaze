@@ -1,7 +1,7 @@
 //! Linux std.process.spawn can fork the multithreaded driver. Use libc's
 //! posix_spawn and hand only the two output pipes to the trusted supervisor.
 const std = @import("std");
-const c = @import("../../store/os_fast.zig").Spawn;
+const c = @import("../../fast/os_fast.zig").Spawn;
 const Io = std.Io;
 fn pipe() ![2]c_int {
     var pair: [2]c_int = undefined;

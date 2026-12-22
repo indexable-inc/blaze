@@ -65,6 +65,7 @@ pub const Options = struct {
     c_abi: ?@import("../ids.zig").Symbol = null,
     routines: ?*const soft.Routines = null,
     intrinsics: ?*const @import("intrinsics.zig").Table = null,
+    unwinding: @import("unwind.zig").Runtime = .{},
     variadic_definition: bool = false,
     /// The body itself is `Instance.location`.
     location: bool = false,
@@ -85,7 +86,7 @@ pub fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table
         .adt, .closure => {
             const rec = try records_api.lookup(records, t);
             if (rec.emptyRecord()) return error.GapCEmptyRecord;
-            if (rec.enumeration != null) return error.GapCEnum;
+            if (rec.enumeration != null) return if (rec.number() != null) 1 else error.GapCEnum;
             if (!rec.c) return error.GapCRepresentation;
             for (rec.fields) |field| if (soft.within(ts, records, field)) return error.GapCAggregate;
             if (class == .memory) return if (rec.info.size <= 16 or !records_api.wordsOnly(ts, rec)) error.GapCAggregate else 1;
@@ -166,7 +167,7 @@ fn registers(row: *const convention.Convention, ts: ty.Types, records: ?*const r
     // All of the vector register's low half, with the rest clear.
     if (t == ty.Ty.prim(.f16)) return .one(.f32);
     if (t == ty.Ty.prim(.f128)) return .{ .len = if (row.quad == .pointer) 0 else 2, .types = .{ .quad_lo, .quad_hi } };
-    if (lower.wideInteger(t)) return .{ .len = if (row.wide == .pointer) 0 else 2 };
+    if (lower.wideInteger(ts, t)) return .{ .len = if (row.wide == .pointer) 0 else 2 };
     if (!records_api.nominal(ts, t)) return .one(.u64);
     if (try values.classify(ts, records, t) == .memory) return .{ .len = 0 };
     const rec = try records_api.lookup(records, t);
@@ -175,7 +176,7 @@ fn registers(row: *const convention.Convention, ts: ty.Types, records: ?*const r
         .eightbytes => .one(.f64),
         .integer => .one(.u64),
     };
-    if (rec.compact()) return .one(.u64);
+    if (rec.compact() or rec.number() != null) return .one(.u64);
     if (rec.fields.len != 2) return error.GapCAggregate;
     const double = ty.Ty.prim(.f64);
     const left = rec.fields[0] == double;
@@ -227,13 +228,15 @@ pub const Cursor = struct {
     pub fn next(cur: *Cursor, ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !Passed {
         const row = convention.of(cur.target);
         var regs = try registers(row, ts, records, t);
-        if (regs.len == 0 and (row.large == .pointer or lower.wide(t)))
+        if (regs.len == 0 and (row.large == .pointer or lower.wide(ts, t)))
             return .{ .pointer = if (cur.take(.one(.u64))) null else try cur.push(8, 8) };
-        regs.pad = lower.wideInteger(t) and row.wide == .even_pair and cur.gp % 2 != 0;
+        regs.pad = lower.wideInteger(ts, t) and row.wide == .even_pair and cur.gp % 2 != 0;
         if (regs.len != 0 and cur.take(regs)) return .{ .registers = regs };
-        if (lower.wide(t)) return .{ .stack = try cur.push(16, 16) };
+        if (lower.wide(ts, t)) return .{ .stack = try cur.push(16, 16) };
         if (records_api.nominal(ts, t)) {
-            const info = (try records_api.lookup(records, t)).info;
+            const rec = try records_api.lookup(records, t);
+            const info = rec.info;
+            if (rec.number() != null) return .{ .stack = try cur.push(info.size, info.alignment) };
             // Only a record of floats packs. Any other one travels as whole words, even on Apple.
             const words_only = regs.len != 0 and regs.floats() == 0;
             const slot = try cur.push(info.size, if (words_only) @max(8, info.alignment) else info.alignment);
@@ -283,7 +286,7 @@ pub const Plan = struct {
         const row = convention.of(target);
         var start: Cursor = .{ .target = target };
         // A 128-bit integer result has a register rule of its own, which the code generator reads.
-        const regs: Registers = if (result == 0 or lower.wideInteger(output)) .{ .len = result } else try registers(row, ts, opts.records, output);
+        const regs: Registers = if (result == 0 or lower.wideInteger(ts, output)) .{ .len = result } else try registers(row, ts, opts.records, output);
         if (result != 0 and regs.len == 0) {
             plan.indirect = memory;
             plan.indirect_pair = !memory;

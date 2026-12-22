@@ -7,7 +7,7 @@ const x86 = @import("x86_64.zig");
 const arm = @import("aarch64.zig");
 const Step = check.Step;
 
-const Plant = enum { drop_move, drop_reload, drop_spill, exchange_operands, exchange_sources, reuse_slot, forget_clobber, unsaved_register, wrong_edge };
+const Plant = enum { drop_move, drop_reload, drop_spill, exchange_operands, exchange_sources, reuse_slot, forget_clobber, unsaved_register, wrong_edge, wrong_landing };
 
 /// The decoded function with one fault in it.
 fn Faulty(comptime Isa: type) type {
@@ -88,6 +88,38 @@ fn busy(a: std.mem.Allocator) !ssa.Module {
     try b.store64(slot, sum, 0);
     try b.store64(slot, try b.sub(x, sum), 8);
     try b.ret(slot);
+    _ = try m.addFunction(a, try b.finish());
+    return m;
+}
+
+/// A call of itself with a landing pad. All but the result is live only into the pad, more of it
+/// than there are callee-saved registers. Both blocks compute with what they receive: a value that
+/// is only copied stays in two registers, and a fault that reads the other one is no fault.
+fn cleanup(a: std.mem.Allocator) !ssa.Module {
+    var m = ssa.Module{};
+    errdefer m.deinit(a);
+    const types: [10]ssa.IrType = @splat(.u64);
+    var b = try ssa.SsaBuilder.init(a, "cleanup", &types, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    var p: [10]u32 = undefined;
+    for (&p, 0..) |*v, i| v.* = try b.param(@intCast(i));
+    var v: [32]u32 = undefined;
+    v[0] = try b.sub(p[0], p[1]);
+    for (1..v.len) |i| v[i] = try b.sub(v[i - 1], p[(i + 1) % p.len]);
+    const result = try b.call(0, .u64, v[0..10]);
+    const normal = try b.createBlock();
+    const pad = try b.createBlock();
+    try b.unwind(normal, pad);
+    b.switchToBlock(normal);
+    try b.sealBlock(normal);
+    try b.ret(try b.sub(result, try b.constU64(7)));
+    b.switchToBlock(pad);
+    try b.sealBlock(pad);
+    var sum = try b.sub(try b.caught(.cleanup), v[0]);
+    for (v[1..]) |one| sum = try b.sub(sum, one);
+    try b.ret(sum);
     _ = try m.addFunction(a, try b.finish());
     return m;
 }
@@ -189,6 +221,17 @@ fn Planter(comptime decode: type) type {
                 bad.jumps = jumps;
                 try self.plant(.wrong_edge, bad, plain);
             }
+            for (in.landings, 0..) |l, k| {
+                var bad = in;
+                bad.landings = in.landings[0..k];
+                try self.plant(.wrong_landing, bad, plain);
+                for ([_]check.Landing{ .{ .returns = isa.decode(l.returns).?.next, .pad = l.pad, .catches = l.catches }, .{ .returns = l.returns, .pad = in.starts[0], .catches = l.catches } }) |wrong| {
+                    const landings = try a.dupe(check.Landing, in.landings);
+                    landings[k] = wrong;
+                    bad.landings = landings;
+                    try self.plant(.wrong_landing, bad, plain);
+                }
+            }
         }
     };
 }
@@ -197,17 +240,27 @@ test "planted allocation faults are all refused" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var m = try busy(testing.allocator);
-    defer m.deinit(testing.allocator);
+    for ([_]bool{ false, true }) |pad| {
+        var m = try if (pad) cleanup(testing.allocator) else busy(testing.allocator);
+        defer m.deinit(testing.allocator);
+        try plantAll(a, &m, pad);
+    }
+}
+
+fn plantAll(a: std.mem.Allocator, m: *const ssa.Module, pad: bool) !void {
     inline for (.{ @import("aarch64/regalloc_decode.zig"), @import("x86_64/regalloc_decode.zig") }, 0..) |decode, isa| {
         const modes = if (isa == 0) .{arm.CodegenMode.native} else .{ x86.CodegenMode.native, x86.CodegenMode.native_win64 };
         inline for (modes) |mode| {
             var planter = Planter(decode){ .a = a };
             decode.witness = &planter.witness;
             defer decode.witness = null;
-            var out = try if (isa == 0) arm.compileModule(a, &m, mode, .native()) else x86.compileModule(a, &m, mode);
-            out.deinit(a);
+            const compiled = if (isa == 0) arm.compileModule(a, m, mode, .native()) else x86.compileModule(a, m, mode);
+            if (pad) try testing.expectError(error.NoUnwindTables, compiled) else {
+                var out = try compiled;
+                out.deinit(a);
+            }
             for (std.enums.values(Plant)) |kind| {
+                if (kind == @as(Plant, if (pad) .wrong_edge else .wrong_landing)) continue;
                 errdefer std.debug.print("{t} {t}: nothing planted\n", .{ mode, kind });
                 try testing.expect(planter.tried.get(kind) != 0);
             }
@@ -223,6 +276,7 @@ const Flipper = struct {
     a: std.mem.Allocator,
     tried: u32 = 0,
     passed: u32 = 0,
+    landings: u32 = 0,
 
     fn see(w: *proof.Witness, in: proof.Input) void {
         const self: *Flipper = @fieldParentPtr("witness", w);
@@ -243,6 +297,14 @@ const Flipper = struct {
                 std.debug.print("word {d} 0x{x} passed as 0x{x}\n", .{ k, word, words[k] });
             } else |err| if (err != error.WrongPeephole) return err;
         };
+        for (in.new.landings, 0..) |l, k| for ([_]check.Landing{ .{ .returns = l.returns + 1, .pad = l.pad, .catches = l.catches }, .{ .returns = l.returns, .pad = l.pad + 1, .catches = l.catches }, .{ .returns = l.returns, .pad = l.pad, .catches = !l.catches } }) |wrong| {
+            const landings = try self.a.dupe(check.Landing, in.new.landings);
+            landings[k] = wrong;
+            bad.new.landings = landings;
+            var fault: proof.Fault = .{};
+            try testing.expectError(error.WrongPeephole, proof.run(self.a, bad, &fault));
+            self.landings += 1;
+        };
     }
 };
 
@@ -251,11 +313,15 @@ test "every flipped bit after the aarch64 peephole is refused in a busy module" 
     defer arena.deinit();
     var m = try busy(testing.allocator);
     defer m.deinit(testing.allocator);
+    var unwinds = try cleanup(testing.allocator);
+    defer unwinds.deinit(testing.allocator);
     var flipper = Flipper{ .a = arena.allocator() };
     Flipper.proof.witness = &flipper.witness;
     defer Flipper.proof.witness = null;
     var out = try arm.compileModule(arena.allocator(), &m, .native, .native());
     out.deinit(arena.allocator());
+    try testing.expectError(error.NoUnwindTables, arm.compileModule(arena.allocator(), &unwinds, .native, .native()));
+    try testing.expect(flipper.landings != 0);
     try testing.expect(flipper.tried > 5000);
     try testing.expectEqual(0, flipper.passed);
 }
@@ -276,6 +342,100 @@ test "an incoming argument area survives a realigned stack on x86-64" {
     for ([_]x86.CodegenMode{ .native, .native_win64 }) |mode| {
         var out = try x86.compileModule(a, &m, mode);
         out.deinit(a);
+    }
+}
+
+/// The machine code of the function that calls another one, before the caller's address is known.
+fn Caller(comptime decode: type) type {
+    return struct {
+        const Self = @This();
+        witness: decode.Witness = .{ .see = see },
+        a: std.mem.Allocator,
+        code: []const u8 = &.{},
+        landings: usize = 0,
+        /// Registers that something live into the landing pad is in.
+        kept: u64 = 0,
+        lost: u64 = 0,
+        volatiles: u64 = 0,
+
+        fn see(w: *decode.Witness, in: check.Input, isa: decode.Decoder) void {
+            const self: *Self = @fieldParentPtr("witness", w);
+            const call: u32 = @intCast(std.mem.findScalar(ssa.Op, in.f.insts.items(.op), .call) orelse return);
+            const bytes = if (@hasField(decode.Decoder, "words")) std.mem.sliceAsBytes(isa.words) else isa.code;
+            self.code = self.a.dupe(u8, bytes) catch @panic("out of memory");
+            self.landings = in.landings.len;
+            self.lost = in.lost(call);
+            self.volatiles = in.abi.volatiles;
+            for (in.f.insts.items(.op), in.f.insts.items(.lhs), in.f.insts.items(.rhs), 0..) |op, l, r, i| {
+                if (op != .sub or i < call) continue;
+                for ([_]u32{ l, r }) |v| if (v < call and in.locs[v].tag == .reg) {
+                    self.kept |= @as(u64, 1) << @intCast(in.locs[v].val);
+                };
+            }
+        }
+    };
+}
+
+test "a landing pad costs a returning call nothing, and its values outlive every volatile register" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // Only a leaf has a summary of the registers it writes, which a call with a pad may not use.
+    for ([_]ssa.FnId{ 0, 1 }) |callee| try callForms(arena.allocator(), callee);
+}
+
+fn callForms(a: std.mem.Allocator, callee: ssa.FnId) !void {
+    const Form = enum { plain, idle_pad, busy_pad };
+    var modules: [3]ssa.Module = undefined;
+    for (&modules, std.enums.values(Form)) |*m, form| {
+        m.* = .{};
+        var b = try ssa.SsaBuilder.init(a, "caller", &.{ .u64, .u64 }, .u64);
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const result = try b.call(callee, .u64, &.{ x, y });
+        const pad = if (form == .plain) null else blk: {
+            const normal = try b.createBlock();
+            const pad = try b.createBlock();
+            try b.unwind(normal, pad);
+            try b.sealBlock(normal);
+            try b.sealBlock(pad);
+            b.switchToBlock(normal);
+            break :blk pad;
+        };
+        try b.ret(try b.sub(result, y));
+        if (pad) |block| {
+            b.switchToBlock(block);
+            const exception = try b.caught(.cleanup);
+            if (form == .idle_pad) try b.trap() else try b.ret(try b.sub(try b.reinterpret(exception, .u64), x));
+        }
+        _ = try m.addFunction(a, try b.finish());
+        var leaf = try ssa.SsaBuilder.init(a, "leaf", &.{ .u64, .u64 }, .u64);
+        leaf.switchToBlock(try leaf.createBlock());
+        try leaf.sealBlock(0);
+        try leaf.ret(try leaf.sub(try leaf.param(0), try leaf.param(1)));
+        _ = try m.addFunction(a, try leaf.finish());
+    }
+    try testing.expectEqualSlices(ssa.Op, &.{ .block, .param, .param, .call, .sub, .ret }, modules[0].functions.items[0].insts.items(.op));
+
+    inline for (.{ @import("aarch64/regalloc_decode.zig"), @import("x86_64/regalloc_decode.zig") }, 0..) |decode, isa| {
+        const modes = if (isa == 0) .{arm.CodegenMode.native} else .{ x86.CodegenMode.native, x86.CodegenMode.native_win64 };
+        inline for (modes) |mode| {
+            var seen: [3]Caller(decode) = @splat(.{ .a = a });
+            for (&modules, &seen, std.enums.values(Form)) |*m, *caller, form| {
+                errdefer std.debug.print("{t} {t}\n", .{ mode, form });
+                decode.witness = &caller.witness;
+                defer decode.witness = null;
+                const compiled = if (isa == 0) arm.compileModule(a, m, mode, .native()) else x86.compileModule(a, m, mode);
+                if (form == .plain) _ = try compiled else try testing.expectError(error.NoUnwindTables, compiled);
+                try testing.expectEqual(@intFromBool(form != .plain), caller.landings);
+                if (form != .plain) try testing.expectEqual(caller.volatiles, caller.lost);
+            }
+            if (isa == 0 and callee == 1) try testing.expect(seen[0].lost & 0xffff != seen[0].volatiles & 0xffff);
+            try testing.expect(seen[0].code.len != 0);
+            if (callee == 0) try testing.expect(std.mem.startsWith(u8, seen[1].code, seen[0].code));
+            try testing.expectEqual(0, seen[2].kept & seen[2].volatiles);
+        }
     }
 }
 
