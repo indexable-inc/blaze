@@ -53,7 +53,6 @@ pub const Counts = struct {
         const output = switch (q.kind(d)) {
             .fn_, .assoc_fn => blk: {
                 const sig = try q.signature(d);
-                if (sig.is_async) return error.GapAsyncBody;
                 const args = ts.items(ts.get(sig.sig).sig.tys);
                 break :blk args[args.len - 1].term();
             },

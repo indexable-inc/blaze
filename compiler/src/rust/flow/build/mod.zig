@@ -20,6 +20,7 @@ const adjust = @import("adjust.zig");
 const closures = @import("closure.zig");
 const Builder = struct {
     env: ?*const closures.Environment = null,
+    context: ?g.Local = null,
     facts: Facts,
     promotions: adjust.Promotions = .{},
     annotations: adjust.Annotations = .{},
@@ -103,7 +104,7 @@ const Builder = struct {
     fn drops(s: *Builder, l: g.Local) bool {
         return s.facts.behavior.count() != 0 and s.facts.behavior.get(s.locals.items[@backingInt(l)].ty) == .drop;
     }
-    fn unwind(s: *Builder, n: usize) g.Unwind {
+    pub fn unwind(s: *Builder, n: usize) g.Unwind {
         if (n == 0 or s.cleanup.items.len == 0) return .resume_;
         return if (s.cleanup.items[@backingInt(s.active.items[n - 1])]) |b| .{ .cleanup = b } else .resume_;
     }
@@ -175,6 +176,7 @@ const Builder = struct {
                 return P.of(s.map[@backingInt(r.local)] orelse return error.UnboundLocal);
             },
             .unary => |u| {
+                if (r == .item and u.op == .deref) return nominal.projectedPlace(s, i, &.{u.value});
                 if (u.op != .deref or r != .builtin) return error.GapDerefPlace;
                 const tag = s.ts.tag(s.result(u.value));
                 if (tag != .ref and tag != .ptr) return error.GapDerefType;
@@ -185,6 +187,7 @@ const Builder = struct {
                 return s.project(try s.place(f.value), .{ .field = .{ .index = r.field, .ty = s.result(e) } });
             },
             .index => |x| {
+                if (r == .item) return nominal.projectedPlace(s, i, &.{ x.value, x.index });
                 if (r != .builtin) return error.GapOverloadedIndex;
                 const base = s.ts.get(s.result(x.value));
                 if (base != .array and base != .slice) return error.GapNonArrayIndex;
@@ -236,8 +239,8 @@ const Builder = struct {
                     },
                 };
             },
-            .tuple, .ref => try pattern.destructure(s, p, v orelse return error.GapUninitializedTuple, o),
-            .rest, .never, .path, .value, .range, .deref, .box, .slice, .tuple_struct, .struct_, .or_, .guard, .err => return error.GapDestructuringBinding,
+            .tuple, .ref, .tuple_struct, .struct_, .slice, .path => try pattern.destructure(s, p, v orelse return error.GapUninitializedTuple, o),
+            .rest, .never, .value, .range, .deref, .box, .or_, .guard, .err => return error.GapDestructuringBinding,
         }
     }
     pub fn copyable(s: *Builder, t: T, depth: u32) anyerror!bool {
@@ -252,8 +255,7 @@ const Builder = struct {
             },
             .array => |v| return if (try s.copyable(v.elem, depth + 1)) true else error.GapAggregateMove,
             .closure => return closures.copyable(s, t, depth),
-            .adt => return if (s.facts.missing_index) error.GapDropImplIndex else error.GapCopyAndDropQuery,
-            else => return error.GapCopyAndDropQuery,
+            else => return s.facts.unknown(s.ts, t),
         }
     }
     pub fn literal(s: *Builder, t: T, v: hir.Lit) !g.Operand {
@@ -326,11 +328,11 @@ const Builder = struct {
         if (adj.len != 0 and !(adj.len == 1 and adj[0].kind == .never_to_any)) return adjust.apply(s, e, d, adj);
         return s.rawValue(e, d);
     }
-    fn dispatch(s: *Builder, i: usize, d: P, args: g.Range) anyerror!void {
+    pub fn dispatch(s: *Builder, i: usize, d: P, args: g.Range) anyerror!void {
         const item = s.t.resolution[i].item;
         const ft = try s.ts.make(.{ .fn_def = .{ .def = item.def, .args = item.args } });
         const next = try s.block();
-        s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = args, .dest = d, .target = if (s.t.expr_ty[i] == T.never) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);
+        s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = args, .dest = d, .target = if (s.t.expr_ty[i] == T.never and !s.facts.projected.contains(item.def)) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);
         s.start(next);
     }
     pub fn rawValue(s: *Builder, e: E, d: P) anyerror!void {
@@ -360,7 +362,7 @@ const Builder = struct {
             },
             .unary => |u| {
                 if (r == .item and u.op != .deref) return s.dispatch(i, d, try nominal.arguments(s, &.{u.value}));
-                if (r != .builtin) return error.GapOverloadedUnary;
+                if (r != .builtin and u.op != .deref) return error.GapOverloadedUnary;
                 switch (u.op) {
                     .deref => try s.assign(d, .{ .use = try s.read(t, try s.rawPlace(e)) }, o),
                     .neg => {
@@ -522,8 +524,9 @@ const Builder = struct {
                 const payload = if (value.unwrap()) |x| try s.operand(x) else unit;
                 if (s.unwind(s.active.items.len) == .cleanup) return error.GapSuspendedCleanup;
                 const next = try s.block();
-                s.finish(.{ .yield = .{ .value = payload, .resume_at = next, .resume_arg = d, .on_drop = null } }, o);
+                s.finish(.{ .yield = .{ .value = payload, .resume_at = next, .resume_arg = if (s.context) |l| .of(l) else d, .on_drop = null } }, o);
                 s.start(next);
+                if (s.context != null) try s.assign(d, .{ .use = unit }, o);
             },
             .cast => |v| try adjust.cast(s, v.value, d, t, o),
             .method => |v| {
@@ -540,10 +543,11 @@ const Builder = struct {
             .assign_pat => return error.GapAssignmentPattern,
             .become_ => return error.GapTailCall,
             .asm_ => return error.GapAssembly,
-            .format => return error.GapFormat,
+            .format => try @import("format.zig").emit(s, i, d),
             .offset_of => return error.GapOffset,
             .use_temp => return error.GapExtendedLifetime,
-            .pin_mut, .task_context => return error.GapCoroutineContext,
+            .pin_mut => |child| try @import("future.zig").pinMut(s, d, t, child, o),
+            .task_context => try @import("future.zig").context(s, d, t, o),
             .err => return error.GapErrorExpression,
         }
     }
@@ -576,20 +580,21 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
                 const l = @backingInt(b.local);
                 s.map[l] = try s.local(t.local_ty[l], b.mode.is_mut, h.locals[l].name, h.pat_origins[i]);
             },
-            .wild, .tuple, .ref => _ = try s.local(if (t.pat_derefs[i].len != 0) t.pat_derefs[i][0] else t.pat_ty[i], false, .empty, h.pat_origins[i]),
+            .wild, .tuple, .ref, .tuple_struct, .struct_, .slice, .path => _ = try s.local(if (t.pat_derefs[i].len != 0) t.pat_derefs[i][0] else t.pat_ty[i], false, .empty, h.pat_origins[i]),
             else => return error.GapParameterPattern,
         }
     }
+    try @import("future.zig").capture(&s, o);
     for (1..h.params.len + 1 + offset) |i| {
         const l: g.Local = @fromBackingInt(@as(u32, @intCast(i)));
         if (s.drops(l)) try s.activate(l, s.locals.items[i].origin);
     }
     for (h.params, 1 + offset..) |p, i| {
         const j = @backingInt(p);
-        if (h.pats[j] == .tuple or h.pats[j] == .ref) try s.bind(p, try s.read(t.pat_ty[j], .of(@fromBackingInt(@as(u32, @intCast(i))))), h.pat_origins[j]);
+        if (h.pats[j] != .bind and h.pats[j] != .wild) try s.bind(p, try s.read(s.locals.items[i].ty, .of(@fromBackingInt(@as(u32, @intCast(i))))), h.pat_origins[j]);
     }
     try s.into(h.value, .of(.ret));
     try s.end(0, o);
     s.finish(.return_, o);
-    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(&s), .asms = &.{}, .annotations = s.annotations.types.items };
+    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + facts.captured.len + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(&s), .asms = &.{}, .annotations = s.annotations.types.items };
 }
