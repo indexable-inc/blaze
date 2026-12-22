@@ -83,9 +83,48 @@ const Source = struct {
     local: bool = false,
 };
 
+// A late-bound result with exactly one matching reference input can only
+// borrow through that argument. Early-bound regions require substitution.
+pub const Call = union(enum) { permanent, argument: g.Operand };
+pub const Calls = std.AutoHashMapUnmanaged(usize, Call);
+pub fn callsFor(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !Calls {
+    var calls: Calls = .empty;
+    for (b.blocks, 0..) |block, i| {
+        if (block.terminator != .call) continue;
+        const c = block.terminator.call;
+        if (c.target == null or c.dest.path.len != 0 or ts.tag(b.locals[@backingInt(c.dest.local)].ty) != .ref or c.callee != .constant) continue;
+        const callee = ts.get(c.callee.constant.ty);
+        if (callee != .fn_def) continue;
+        const def = callee.fn_def.def;
+        switch (q.kind(def)) {
+            .fn_, .assoc_fn => {},
+            else => continue,
+        }
+        const sig = try q.signature(def);
+        const terms = ts.items(ts.get(sig.sig).sig.tys);
+        if (terms.len != @as(usize, c.args.len) + 1) continue;
+        const ret = ts.get(terms[c.args.len].term());
+        if (ret != .ref or ts.flags(ret.ref.ty).has_region) continue;
+        if (ret.ref.region == T.re_static) {
+            try calls.put(a, i, .permanent);
+            continue;
+        }
+        if (ts.tag(ret.ref.region) != .re_bound) continue;
+        var source: ?g.Operand = null;
+        for (terms[0..c.args.len], 0..) |term, j| {
+            if (!ts.flags(term.term()).has_region) continue;
+            const v = ts.get(term.term());
+            if (v != .ref or ts.flags(v.ref.ty).has_region or v.ref.region != ret.ref.region or source != null) break;
+            source = b.operands[c.args.start + j];
+        } else if (source) |op| try calls.put(a, i, .{ .argument = op });
+    }
+    return calls;
+}
+
 const Flow = struct {
     b: *const g.Body,
     ts: ty.Types,
+    calls: Calls,
     nested: bool = false,
     target: T,
     required: []const T,
@@ -194,8 +233,15 @@ const Flow = struct {
                 },
                 .call => |c| if (c.target) |next| {
                     if (c.dest.path.len == 0) {
-                        if (self.required[@backingInt(c.dest.local)] == self.target) return error.GapReturnCallRegions;
-                        self.set(c.dest.local, .{ .unknown = true });
+                        const src: Source = if (self.calls.get(@backingInt(id))) |call| switch (call) {
+                            .permanent => .{},
+                            .argument => |op| if (self.nested) .{ .unknown = true } else self.source(.{ .use = op }),
+                        } else .{ .unknown = true };
+                        if (self.required[@backingInt(c.dest.local)] == self.target) {
+                            if (src.unknown) return error.GapReturnCallRegions;
+                            if (src.short or src.local) return .{ .code = if (src.local) (if (c.dest.local == .ret) .escape else .dangling) else .lifetime, .origin = block.origin };
+                        }
+                        self.set(c.dest.local, src);
                     }
                     self.edge(next);
                 },
@@ -274,7 +320,7 @@ fn nestedReturns(a: A, ts: ty.Types, bounds: *Bounds, flow: *Flow, args: []const
     return error.GapRegionDepth;
 }
 
-pub fn check(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !?Fault {
+pub fn check(a: A, ts: ty.Types, q: anytype, b: *const g.Body, calls: Calls) !?Fault {
     if (ts.tag(b.locals[0].ty) != .ref and b.annotations.len == 0) return null;
     var args: []const ty.Arg = &.{};
     const output = switch (q.kind(b.owner)) {
@@ -322,6 +368,7 @@ pub fn check(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !?Fault {
         .b = b,
         .ts = ts,
         .required = required,
+        .calls = calls,
         .target = undefined,
         .state = try a.alloc(Word, width),
         .inputs = try a.alloc(Word, try std.math.mul(usize, width, b.blocks.len)),
@@ -407,7 +454,7 @@ test "rust.flow direct universal returns through aliases and transitive constrai
         .annotations = &.{},
     };
     for (0..3) |n| {
-        const fault = try check(a, ts, Query{ .sig = sig, .bounds = bounds[0..n] }, &body);
+        const fault = try check(a, ts, Query{ .sig = sig, .bounds = bounds[0..n] }, &body, .{});
         if (n == 2) try t.expect(fault == null) else {
             try t.expect(fault.?.code == .lifetime);
             try t.expectEqual(origin, fault.?.origin);

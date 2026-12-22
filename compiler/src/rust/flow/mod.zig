@@ -57,9 +57,11 @@ fn finish(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, fact
             .constant_index, .subslice, .downcast => return error.GapProjectedWrite,
         };
     }
-    if (try @import("check/borrow.zig").check(a, b, ts, @TypeOf(q) != @TypeOf(null))) |f| return .{ .fault = f };
+    const regions = @import("check/regions.zig");
+    const calls: regions.Calls = if (comptime @TypeOf(q) != @TypeOf(null)) try regions.callsFor(a, ts, q, b) else .empty;
+    if (try @import("check/borrow.zig").check(a, b, ts, @TypeOf(q) != @TypeOf(null), calls)) |f| return .{ .fault = f };
     if (comptime @TypeOf(q) != @TypeOf(null)) {
-        if (try @import("check/regions.zig").check(a, ts, q, b)) |f| return .{ .fault = f };
+        if (try regions.check(a, ts, q, b, calls)) |f| return .{ .fault = f };
     }
     if (comptime @TypeOf(q) == @TypeOf(null)) {
         if (b.annotations.len != 0) return error.GapRegionSignature;
