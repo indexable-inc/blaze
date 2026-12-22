@@ -15,20 +15,19 @@ const hasAttribute = @import("data.zig").hasAttribute;
 const Coverage = enum { local, uncovered, foreign };
 
 /// `t` is resolved. An inference variable stands for any type a downstream
-/// crate could write, like a parameter of the impl. So does a projection without a value where
-/// the answer may stay `open`.
-fn coverage(q: anytype, ts: ty.Types, d: Def, t: ty.Term, value: enum { needed, open }, depth: u32) Error!Coverage {
+/// crate could write, like a parameter of the impl. A projection without a value counts as `alias`.
+fn coverage(q: anytype, ts: ty.Types, d: Def, t: ty.Term, alias: Coverage, depth: u32) Error!Coverage {
     if (depth == 256) return q.gap(d, "orphan type depth");
     return switch (ts.get(t)) {
         .param => .uncovered,
         .infer => |v| if (v.kind == .general) .uncovered else .foreign,
-        .ref => |r| coverage(q, ts, d, r.ty, value, depth + 1),
+        .ref => |r| coverage(q, ts, d, r.ty, alias, depth + 1),
         .adt => |a| {
             if (a.def.crate == d.crate) return .local;
             if ((try q.adt(a.def)).flags.fundamental) {
                 for (ts.items(a.args)) |arg| {
                     if (arg.sort != .ty) continue;
-                    const found = try coverage(q, ts, d, arg.term(), value, depth + 1);
+                    const found = try coverage(q, ts, d, arg.term(), alias, depth + 1);
                     if (found != .foreign) return found;
                 }
             }
@@ -39,8 +38,8 @@ fn coverage(q: anytype, ts: ty.Types, d: Def, t: ty.Term, value: enum { needed, 
             (if (tr.crate == d.crate) Coverage.local else Coverage.foreign)
         else
             .foreign,
-        .alias => if (value == .open or t.isLocal()) .uncovered else return q.fail(d, "orphan projection normalization"),
-        inline .pattern, .via => |p| coverage(q, ts, d, p.ty, value, depth + 1),
+        .alias => alias,
+        inline .pattern, .via => |p| coverage(q, ts, d, p.ty, alias, depth + 1),
         else => .foreign,
     };
 }
@@ -92,11 +91,39 @@ pub fn orphan(q: anytype, d: Def) Error!void {
     const i = try q.impl(d);
     const tr = i.trait orelse return inherentOwner(q, d, i);
     if (tr.def.crate == d.crate) return;
+    if (!q.types.flags(tr.args).has_alias) return covered(q, q.types, d, i, tr.args);
+    valued(q, d, i) catch |e| return propagate(q, d, e);
+}
+
+/// Reads the header of `i` once its projections have their values. The impl's own conditions are
+/// not used: `where L: Tr` hides the value that the impl of `Tr` for L gives.
+fn valued(q: anytype, d: Def, i: *const query.Impl) anyerror!void {
+    const a = q.query_scratch orelse q.types.allocator();
+    var local: ty.Types.Local = undefined;
+    try local.init(a);
+    defer local.deinit();
+    const ts: ty.Types = .{ .global = q.types.global, .local = &local };
+    var table: types.infer.Table = .init(a, ts);
+    defer table.deinit();
+    var cache: types.solve.Cache = .{};
+    var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, .no_args);
+    var aliases: std.ArrayList(types.relate.Deferred) = .empty;
+    defer aliases.deinit(a);
+    const open = try types.fold.eraseFree(ts, try types.fold.subst(ts, i.trait.?.args, try specialize.fresh(q, d, &table)));
+    const head = try types.relate.generalize(&table, open, &aliases, .refuse);
+    if (!try settle(q, &solver, d, &aliases)) return error.HeaderWithoutValue;
+    return covered(q, ts, d, i, try table.resolve(head));
+}
+
+/// `args` are those of the trait in the header of `i`, with what is known of their projections.
+fn covered(q: anytype, ts: ty.Types, d: Def, i: *const query.Impl, args: ty.List) Error!void {
+    const tr = i.trait.?;
     var uncovered = false;
-    for (q.types.items(tr.args)) |arg| {
+    for (q.types.items(tr.args), ts.items(args)) |written, arg| {
         if (arg.sort != .ty) continue;
-        switch (try coverage(q, q.types, d, arg.term(), .needed, 0)) {
-            .uncovered => uncovered = true,
+        switch (try coverage(q, ts, d, arg.term(), .foreign, 0)) {
+            // A parameter that only the value of a projection shows is no reason to refuse: rustc warns.
+            .uncovered => uncovered = uncovered or try coverage(q, q.types, d, written.term(), .foreign, 0) == .uncovered,
             .foreign => {},
             .local => {
                 if (uncovered) return q.fail(d, "E0210");
@@ -130,7 +157,7 @@ fn knowable(q: anytype, ts: ty.Types, d: Def, tr: Def, args: ty.List) Error!bool
     var local = tr.crate == d.crate or flags.fundamental;
     for (ts.items(args)) |arg| {
         if (arg.sort != .ty) continue;
-        switch (try coverage(q, ts, d, arg.term(), .open, 0)) {
+        switch (try coverage(q, ts, d, arg.term(), .uncovered, 0)) {
             .local => local = true,
             .uncovered => return false,
             .foreign => {},
