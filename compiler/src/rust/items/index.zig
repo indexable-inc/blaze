@@ -111,6 +111,10 @@ pub const Index = struct {
         return .{ .exact = self.get(.keyed(tr, k)), .blanket = self.get(.keyed(tr, .any)) };
     }
 
+    pub fn blanketImpls(self: *const Index, tr: Def) ImplIterator {
+        return .{ .exact = self.get(.keyed(tr, .any)) };
+    }
+
     pub fn inherentImpls(self: *const Index, k: SelfKey) []const Def {
         return self.get(if (k == .any) .all(Def.none) else .keyed(Def.none, k));
     }
@@ -205,6 +209,9 @@ test "rust.items cross-crate candidate buckets isolate constructors and include 
     try t.expectEqualSlices(Def, &.{second}, merged.inherentImpls(k));
     try t.expectEqualSlices(Def, &.{ tr, first }, index.traitsWithMember(sym));
     try t.expectEqualSlices(Def, &.{second}, index.inherentImpls(k));
+    var blanket = merged.blanketImpls(tr);
+    try t.expectEqual(second, blanket.next().?);
+    try t.expect(blanket.next() == null);
     for ([_]SelfKey{ k, .any }) |key| {
         var it = index.implsOf(tr, key);
         try t.expectEqual(first, it.next().?);
