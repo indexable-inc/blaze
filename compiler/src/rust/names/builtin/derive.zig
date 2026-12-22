@@ -36,16 +36,12 @@ pub fn attributes(c: *Crate, walk: anytype) !void {
             if (path.segments.len != 1 or path.global == .yes) continue;
             const name = c.view(at.buffer).word(@backingInt(t.token(t.list(path.segments)[0])));
             if (!deferred(name)) continue;
-            if (eq(name, "derive_const")) {
-                try c.fault(at, .gap, name);
-                continue;
-            }
-            try list(c, walk, d, at, attr.args);
+            try list(c, walk, d, at, attr.args, eq(name, "derive_const"));
         }
     }
 }
 
-fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range) !void {
+fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const: bool) !void {
     const v = c.view(at.buffer);
     const tags = v.tokens.tags;
     var i = @backingInt(args.start);
@@ -80,7 +76,7 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range) !void {
             continue;
         };
         const name = c.text(if (key == .empty) c.row(m).name else key);
-        const result = derive(c, h, d, name, v.origin(tok)) catch |err| {
+        const result = derive(c, h, d, name, v.origin(tok), is_const) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ name, @errorName(err) }));
             continue;
@@ -117,7 +113,7 @@ fn packedRepr(c: *const Crate, d: Def) bool {
     return false;
 }
 
-fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin) !Tokens {
+fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, is_const: bool) !Tokens {
     const key = std.meta.stringToEnum(Key, name) orelse return error.UnsupportedDerive;
     const p = c.row(d).place;
     const t = c.ast(p.buffer);
@@ -125,7 +121,12 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin) 
         inline .item_struct, .item_enum, .item_union => |x| x.generics,
         else => return error.InvalidDeriveTarget,
     };
-    const trait = diagnostic(h, name) orelse return error.MissingDeriveTrait;
+    if (key == .CoercePointee) {
+        if (is_const) return error.ConstPointee;
+        return generics.pointee(c, h, d, p, g, origin);
+    }
+    const trait = (if (key == .ConstParamTy) lang(c, h, "const_param_ty") else diagnostic(h, name)) orelse return error.MissingDeriveTrait;
+    const equality = if (key == .ConstParamTy) diagnostic(h, "Eq") orelse return error.MissingEquality else Def.none;
     const union_clone = t.tag(p.node) == .item_union and key == .Clone;
     const is_packed = union_clone or (packedRepr(c, d) and key != .Default and key != .Copy);
     const copy = if (is_packed) lang(c, h, "copy") orelse return error.MissingPackedCopy else Def.none;
@@ -135,8 +136,9 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin) 
     const ty = c.text(c.row(d).name);
     for (0..@as(usize, if (marker == Def.none) 1 else 2)) |i| {
         const structural = marker != Def.none and i == 0;
-        try out.appendSlice(a, "#[automatically_derived] impl");
-        try generics.write(c, p, g, &out, "__Trait", if (!structural and is_packed) "__Packed" else null);
+        const constant = is_const and !structural;
+        try out.appendSlice(a, if (constant) "#[automatically_derived] const impl" else "#[automatically_derived] impl");
+        try generics.write(c, p, g, &out, if (key == .ConstParamTy) "__Equality+__Trait" else if (constant) "[const] __Trait" else "__Trait", if (!structural and is_packed) "__Packed" else null);
         try out.appendSlice(a, if (structural) " __Structural for " else " __Trait for ");
         try out.appendSlice(a, "r#");
         try out.appendSlice(a, ty);
@@ -154,7 +156,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin) 
     const multi = t.tag(p.node) == .item_enum and t.as(.item_enum, p.node).variants.len > 1;
     if (multi and (key == .Hash or key == .Ord or key == .PartialOrd)) disc = try discriminant(c, h);
     switch (key) {
-        .Copy => {},
+        .Copy, .ConstParamTy => {},
         .Clone, .PartialEq, .Default => {
             method = try required(h, trait);
             const fun = c.text(c.row(method).name);
@@ -204,12 +206,13 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin) 
             try construct.write(c, p, &out, .order, is_packed, fun);
             try out.append(a, '}');
         },
-        .CoercePointee, .ConstParamTy, .From, .Reborrow, .CoerceShared => return error.UnsupportedDerive,
+        .CoercePointee, .From, .Reborrow, .CoerceShared => return error.UnsupportedDerive,
     }
     try out.append(a, '}');
     const v = try tt.lex(a, c.symbols, out.items, origin.edition);
     const origins = try a.alloc(Tokens.Origin, v.tokens.tags.len);
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+    const es = try c.intern("__Equality");
     const ts = try c.intern("__Trait");
     const ps = try c.intern("__Packed");
     const ms = try c.intern("__Structural");
@@ -224,8 +227,8 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin) 
     for (v.tokens.text, origins, 0..) |s, *o, i| {
         o.* = origin;
         o.joint = v.origin(@intCast(i)).joint;
-        if (s == .empty) continue;
-        const def = if (s == ts) (if (v.tokens.tags[i + 1] == .colon_colon) method else trait) else if (s == ps) copy else if (s == ms) marker else if (s == hs) state else if (s == os) ordering else if (s == qs) option else if (s == ds) disc else if (s == fs) helpers.receiver else if (s == rs) helpers.result else if (s == record) helpers.record else if (s == tuple) helpers.tuple else continue;
+        if (s == .empty or v.tokens.tags[i] == .raw_ident) continue;
+        const def = if (s == ts) (if (v.tokens.tags[i + 1] == .colon_colon) method else trait) else if (s == es) equality else if (s == ps) copy else if (s == ms) marker else if (s == hs) state else if (s == os) ordering else if (s == qs) option else if (s == ds) disc else if (s == fs) helpers.receiver else if (s == rs) helpers.result else if (s == record) helpers.record else if (s == tuple) helpers.tuple else continue;
         if (def == Def.none) return error.DeriveBindingCollision;
         try c.direct.put(a, .{ .buffer = target, .token = @intCast(i) }, def);
     }
@@ -292,11 +295,11 @@ test "rust.builtin ten field expansion" {
     const now = @import("../../../accel/platform.zig").now;
     const fast = @import("builtin").mode == .fast;
     const n = if (fast) 4096 else 1;
-    const warm = try derive(&c, &c, d, "Clone", origin);
+    const warm = try derive(&c, &c, d, "Clone", origin, false);
     try t.expectEqual(10, std.mem.countScalar(ids.Symbol, warm.text, try c.intern("dup")) - 1);
     const start = now();
     for (0..n) |_| {
-        const tokens = try derive(&c, &c, d, "Clone", origin);
+        const tokens = try derive(&c, &c, d, "Clone", origin, false);
         std.mem.doNotOptimizeAway(tokens);
     }
     if (fast) std.debug.print("ten fields: {d} ns per token expansion\n", .{(now() - start) / n});

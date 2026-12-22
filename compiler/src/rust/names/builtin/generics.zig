@@ -17,7 +17,7 @@ const Emit = struct {
     fn token(e: Emit, i: u32) !void {
         const word = e.v.word(i);
         if (word.len == 0) return error.DeriveMissingSpelling;
-        if (e.v.tokens.tags[i] == .raw_ident) try e.out.appendSlice(e.a, "r#");
+        if (e.v.tokens.tags[i] == .raw_ident or (e.v.tokens.tags[i] == .ident and std.mem.startsWith(u8, word, "__"))) try e.out.appendSlice(e.a, "r#");
         try e.out.appendSlice(e.a, word);
     }
 
@@ -169,4 +169,100 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
     const actual = try tt.lex(a, syms, out.items, .rust2021);
     try std.testing.expectEqualSlices(@import("../../syntax/tokens.zig").Tag, expected.tokens.tags, actual.tokens.tags);
     try std.testing.expectEqualSlices(@import("../../ids.zig").Symbol, expected.tokens.text, actual.tokens.text);
+}
+
+const ids_mod = @import("../../ids.zig");
+const Def = ids_mod.Def;
+const Tokens = @import("../../syntax/tokens.zig").Tokens;
+
+pub fn pointee(c: *Crate, h: *const Crate, d: Def, p: Place, g: tree.Index, origin: Tokens.Origin) !Tokens {
+    const lang = @import("input.zig").lang;
+    const t = c.ast(p.buffer);
+    const v = c.view(p.buffer);
+    if (t.tag(p.node) != .item_struct or g == .none) return error.InvalidPointeeTarget;
+    const params = t.as(.generics, g);
+    if (params.params.len != 1 or params.where_.len != 0) return error.ComplexPointeeParameters;
+    const n = t.list(params.params)[0];
+    if (t.tag(n) != .param_type) return error.ExpectedPointeeType;
+    const param = t.as(.param_type, n);
+    if (param.bounds.len != 1) return error.PointeeBounds;
+    const b = t.list(param.bounds)[0];
+    if (t.tag(b) != .bound_trait) return error.PointeeBounds;
+    const bound = t.as(.bound_trait, b);
+    const q = t.as(.path, bound.path);
+    if (!bound.flags.maybe or q.segments.len != 1) return error.PointeeBounds;
+    const sym = c.symbol(p, t.token(t.list(q.segments)[0]));
+    const sized = lang(c, h, "sized") orelse return error.MissingSized;
+    const r = c.table.resolve(c.scope(d), .types, &.{sym}, q.global == .yes) orelse return error.PointeeBounds;
+    if (r.res != .def or r.res.def != sized) return error.PointeeBounds;
+    var transparent = false;
+    for (c.attrs(d)) |at| {
+        if (t.tag(at.node) != .attr) continue;
+        const a = t.as(.attr, at.node);
+        if (!std.mem.eql(u8, v.word(@backingInt(t.token(a.path))), "repr")) continue;
+        const i = @backingInt(a.args.start);
+        if (@backingInt(a.args.end) == i + 3 and std.mem.eql(u8, v.word(i + 1), "transparent")) transparent = true;
+    }
+    if (!transparent) return error.PointeeRepresentation;
+    const a = c.a;
+    var out: Bytes = .empty;
+    const name = c.text(c.row(d).name);
+    try out.print(a, "#[automatically_derived] impl<__T:?__Sized> __Validated for r#{s}<__T>{{}}", .{name});
+    for ([_]Str{ "__Dispatch", "__Coerce" }) |marker| {
+        try out.print(a, "#[automatically_derived] impl<__T:?__Sized+__Unsize<__S>,__S:?__Sized> {s}<r#{s}<__S>> for r#{s}<__T>{{}}", .{ marker, name, name });
+    }
+    const defs = [_]Def{ sized, lang(c, h, "coerce_pointee_validated") orelse return error.MissingPointeeValidation, lang(c, h, "dispatch_from_dyn") orelse return error.MissingDispatch, lang(c, h, "coerce_unsized") orelse return error.MissingCoercion, lang(c, h, "unsize") orelse return error.MissingUnsize };
+    const keys = [_]ids_mod.Symbol{ try c.intern("__Sized"), try c.intern("__Validated"), try c.intern("__Dispatch"), try c.intern("__Coerce"), try c.intern("__Unsize") };
+    const result = try @import("../tt.zig").lex(a, c.symbols, out.items, origin.edition);
+    const origins = try a.alloc(Tokens.Origin, result.tokens.tags.len);
+    const target: ids_mod.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+    for (result.tokens.text, origins, 0..) |s, *o, i| {
+        o.* = origin;
+        o.joint = result.origin(@intCast(i)).joint;
+        if (result.tokens.tags[i] != .ident) continue;
+        for (keys, defs) |key, def| if (s == key) {
+            try c.direct.put(a, .{ .buffer = target, .token = @intCast(i) }, def);
+            break;
+        };
+    }
+    return .{ .tags = result.tokens.tags, .text = result.tokens.text, .origin = origins, .edition = origin.edition };
+}
+
+test "rust.builtin coercion and const derive emit the oracle impl sets" {
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, _: Str) anyerror!Str {
+            return
+            \\#[lang="sized"] trait Size {}
+            \\#[lang="unsize"] trait Widen<T:?Size> {}
+            \\#[lang="coerce_pointee_validated"] trait Validated {}
+            \\#[lang="dispatch_from_dyn"] trait Dispatch<T> {}
+            \\#[lang="coerce_unsized"] trait Coerce<T> {}
+            \\#[rustc_builtin_macro(CoercePointee)] pub macro Pointee($t:item){}
+            \\#[repr(transparent)] #[derive(Pointee)] struct Ptr<T:?Size>(*const T);
+            \\#[rustc_diagnostic_item="Copy"] trait Bitwise {}
+            \\#[rustc_builtin_macro(Copy)] pub macro Bits($t:item){}
+            \\#[derive_const(Bits)] struct Pair<T>(T,T);
+            ;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(@import("../tt.zig").Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const c = try @import("../crate.zig").build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
+    for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
+    try t.expectEqual(0, c.faults().len);
+    var count: usize = 0;
+    for (c.rows.items(.kind), c.rows.items(.place)) |kind, p| {
+        if (kind != .impl) continue;
+        const impl = c.ast(p.buffer).as(.item_impl, p.node);
+        try t.expectEqual(count == 3, impl.flags.is_const);
+        const g = c.ast(p.buffer).as(.generics, impl.generics);
+        try t.expectEqual(@as(u32, if (count == 1 or count == 2) 2 else 1), g.params.len);
+        count += 1;
+    }
+    try t.expectEqual(4, count);
 }
