@@ -963,6 +963,16 @@ test "rust.flow an object or fn pointer inside a binder names its lifetimes" {
 }
 
 // Every row was run through rustc.
+test "rust.flow a default method knows that Self has the trait" {
+    const n = " struct By<'a,T>(&'a mut T); impl<T:J> J for By<'_,T>{type I=T::I;} fn g<T:J>(t:T)->T::I{loop{}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "trait J{type I; fn f(&mut self)->Self::I where Self:S {g(By(self))}}" ++ n, 0 },
+        .{ "trait J{type I; fn f<'a>(&'a mut self)->By<'a,Self> where Self:S {let i=g(By(self)); By(self)}}" ++ n, 0 },
+        .{ "trait J{type I; fn f<'a>(&mut self,o:&'a mut u8)->By<'a,Self> where Self:S {By(self)}}" ++ n, 1 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow a signature proves what the arguments of its projections need" {
     const n = " fn need<'a,T:'a>(){} trait Id{type O;} impl<T> Id for T{type O=u8;} trait As<A>{type O;}";
     try sources(false, [_]struct { []const u8, u16 }{
@@ -1137,6 +1147,16 @@ test "rust.flow the body around a closure checks the lifetimes that its signatur
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f<'a>(s:&'a u8)->&'a u8{let g=|k:&'a u8,j:&u8|->&'a u8{j}; g(s,s)}", 521 },
         .{ .refused, "fn f<'a,'b>(){let c=||{let d=|x:&'a i32|->&'b i32{x};};}", 521 },
+    });
+}
+
+test "rust.flow an object names one type for a member however many bounds name it" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,T>(s:&mut (dyn J<'a,T,Item=&'a mut T>+'a))->&'a mut T{s.next()} trait I{type Item;fn next(&mut self)->Self::Item;} trait J<'a,T:'a>:I<Item=&'a mut T>{}", 0 },
+        .{ "fn f<'a>(s:B<&'a i32,G>){r(s)} auto trait Send{} fn r<X:Send>(x:X){} struct G; trait Q{} impl Q for G{} struct B<T,X>(*const T,X); impl<T,X:Q> Send for B<T,X>{}", 0 },
+    });
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f<'a,'b,T>(s:&mut (dyn J<'a,T,Item=&'a mut T>+'a))->&'b mut T{s.next()} trait I{type Item;fn next(&mut self)->Self::Item;} trait J<'a,T:'a>:I<Item=&'a mut T>{}", 521 },
     });
 }
 

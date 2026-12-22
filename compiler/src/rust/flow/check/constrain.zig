@@ -865,6 +865,20 @@ pub fn Constraints(comptime Q: type) type {
             }
             return if (hit) |p| .{ .one = try s.landPred(try s.instantiate(p, .fresh)) } else .nothing;
         }
+        /// A projection has one value, so several bounds that give it one all name that one.
+        fn joined(s: *S, list: []const Row, def: Def, args: T, erased: T) !T {
+            var value_: ?T = null;
+            const before = s.guess;
+            defer s.guess = before;
+            for (list) |row| {
+                if (row.def != def or row.erased != erased or s.ts.tag(row.pred) != .is_projection) continue;
+                const p = s.ts.get(try s.landPred(try s.instantiate(row.pred, .fresh))).is_projection;
+                try s.equate(p.args, args);
+                if (value_) |known| try s.equate(p.term.term(), known) else value_ = p.term.term();
+                s.guess = true;
+            }
+            return value_.?;
+        }
         /// Constness does not change what a bound says about lifetimes.
         fn agree(s: *S, x: T, y: T) bool {
             if (x == y) return true;
@@ -1137,8 +1151,10 @@ pub fn Constraints(comptime Q: type) type {
                 for (try s.q.predicates(inst.def)) |p| switch (s.ts.get(p)) {
                     .is_trait => |v| {
                         if (s.q.langOf(v.trait)) |item| if (item == .sized or item == .meta_sized or item == .pointee_sized) continue;
-                        if (!(try s.q.trait(v.trait)).flags.auto) return false;
                         const inner = try s.erase(try fold.subst(s.ts, v.args, args));
+                        // The solver proved it already, and it has no lifetime to depend on.
+                        if (try s.quiet(inner)) continue;
+                        if (!(try s.q.trait(v.trait)).flags.auto) return false;
                         if (!try s.structural(v.trait, s.ts.items(inner)[0].term(), depth)) return false;
                     },
                     .const_has_type => {},
@@ -1200,10 +1216,7 @@ pub fn Constraints(comptime Q: type) type {
                     try s.equate(row.args, args);
                     return row.term.term();
                 },
-                .several => {
-                    try s.lose(&.{args});
-                    break;
-                },
+                .several => return s.joined(if (i == 0) s.env else try s.own(self), alias.def, args, erased),
                 .nothing => {},
             };
             const tr = s.q.parent(alias.def) orelse return error.MissingProjectionParent;
@@ -1740,7 +1753,9 @@ pub fn Constraints(comptime Q: type) type {
                     try preds.append(s.a, bound);
                 }
                 if (s.q.kind(d) == .trait) {
-                    try preds.append(s.a, try s.traitGoal(d, try query.front(s.q, s.ts, d, s.generic)));
+                    const own_args = try query.front(s.q, s.ts, d, s.generic);
+                    try preds.append(s.a, try s.traitGoal(d, own_args));
+                    try erased.append(s.a, .of(.ty, try s.traitGoal(d, try s.erase(own_args))));
                 }
                 // An item inside a function body does not see the function's generics.
                 if ((try s.q.generics(d)).parent == null) break;
