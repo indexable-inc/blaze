@@ -20,6 +20,7 @@ test "rust.body method forwarding through fields" {
     const copied = "trait I{type X;} struct It<'a>(&'a u8); impl<'a> I for It<'a>{type X=&'a u8;} struct C<J>(J); trait P{} impl P for u8{} trait Q{} impl<'a,J,T:'a> I for C<J> where J:I<X=&'a T>,T:P {type X=T;} fn need<J:I>(_:J) where J::X:P{} fn other<J:I>(_:J) where J::X:Q{} ";
     const special = "trait A{type X;fn n(&self)->Self::X;} impl<T> A for T{type X=u16; default fn n(&self)->u16{0}} impl A for u8{fn n(&self)->u16{1}} ";
     const wide = "#[lang=\"arbitrary_int\"] trait Ai{} trait Shown{fn fmt(&self)->u8;} trait Debug{fn fmt(&self)->u16;} impl<T:Ai> Debug for T{fn fmt(&self)->u16{0}} struct M; impl Shown for M{fn fmt(&self)->u8{0}} fn shown()->impl Shown{M} ";
+    const infers = "fn id<T>(t:T)->T{t} trait Tw<X=u8>{fn w()->X;} impl Tw for u16{fn w()->u8{1}} impl Tw<u32> for u16{fn w()->u32{1}} ";
     const record = "struct M; struct R<X>{v:X} trait Mk{type O; fn g()->Self::O;} ";
     const option = "enum O<T>{N,S(T)} type A<T>=O<T>; ";
     const both = "struct M; impl M{fn s(&self)->u8{0} fn m(&mut self)->u8{0}} impl<X> [X]{fn s(&self)->u8{0}} impl<X,const N:usize> [X;N]{fn a(&self)->u8{0}} impl u8{fn v(self)->u8{0}} " ++
@@ -56,6 +57,9 @@ test "rust.body method forwarding through fields" {
         .{ record ++ "impl Mk for M{type O=R<u8>; fn g()->R<u8>{loop{}}} fn g<X:Mk<O=R<u8>>>()->R<u8>{X::O{v:1}}", null },
         .{ wide ++ "fn g()->u8{shown().fmt()}", null },
         .{ wide ++ "fn g(x:u8)->u16{x.fmt()}", .no_method },
+        .{ infers ++ "fn g()->u8{id::<>(3)}", null },
+        .{ infers ++ "fn g(){let _=<u16 as Tw>::w();}", null },
+        .{ infers ++ "fn g()->u32{<u16 as Tw<>>::w()}", .mismatched_types },
         .{ cow ++ "fn g(m:&M){text(&from(m))}", null },
         .{ cow ++ "fn g(m:&M){loose(&from(m))}", .unsatisfied_bound },
         .{ object ++ "fn g(b:&W<dyn Er>)->u8{b.fmt()}", null },
