@@ -378,6 +378,7 @@ test "rust.types adapter chain throughput and recursion limits" {
     defer table.deinit();
     var s = root.Solver(*World).init(&w, &table, &cache, .no_args);
     const adapters = "mmmmmmmmmmmmmmmmmmmm";
+    const hundred = adapters ++ adapters ++ adapters ++ adapters ++ adapters;
     const text = "I" ++ adapters ++ "i";
     const goal20 = try w.goal(text);
     s.goal_limit = 3;
@@ -385,6 +386,7 @@ test "rust.types adapter chain throughput and recursion limits" {
     s.goal_limit = 8192;
     const start = now();
     try std.testing.expect((try s.prove(goal20)).status == .yes);
+    try std.testing.expect((try s.prove(try w.goal("I" ++ hundred ++ hundred ++ "i"))).status == .yes);
     const cold = now() - start;
     if (@import("builtin").mode == .fast) {
         const n = 1000000;
@@ -403,7 +405,7 @@ test "rust.types adapter chain throughput and recursion limits" {
         std.debug.print("adapter bytes={d} cold_ns={d} cached_ns={d} samples={d}\n", .{ text.len, cold, elapsed, n });
     }
     try std.testing.expect((try s.prove(try w.goal("Wi"))).status == .ambiguous);
-    try std.testing.expect((try s.prove(try w.goal("I" ++ adapters ++ adapters ++ adapters ++ adapters ++ adapters ++ "b"))).status == .overflow);
+    try std.testing.expect((try s.prove(try w.goal("I" ++ hundred ++ hundred ++ hundred ++ "b"))).status == .overflow);
     const actual = try s.selectImpl(id('M'), ts.get(try w.goal("Mi")).is_trait.args);
     try std.testing.expectEqual(id(concrete), actual.?.def);
     var nested = try w.parse("t%m%i");

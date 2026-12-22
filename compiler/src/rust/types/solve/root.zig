@@ -205,7 +205,8 @@ pub fn Solver(comptime Q: type) type {
         table: *infer.Table,
         cache: *Cache,
         env: Term,
-        stack: [96]Frame = undefined,
+        /// A step of a type-level division (`typenum`) takes two goals, and rustc allows 128 steps.
+        stack: [256]Frame = undefined,
         depth: usize = 0,
         // Branching searches can exhaust work long before exhausting stack.
         goal_limit: usize = 8192,
