@@ -1,7 +1,7 @@
 //! Manifest projection. A.b.c, [A.b] c and [A] b = { c = ... }
 //! share one table. Arrays of tables retain separate occurrences.
 const std = @import("std");
-const Cursor = @import("../../front/manifest_toml.zig").TomlCursor;
+const Cursor = @import("manifest_toml.zig").TomlCursor;
 const A = std.mem.Allocator;
 const S = []const u8;
 

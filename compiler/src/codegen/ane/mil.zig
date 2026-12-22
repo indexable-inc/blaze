@@ -152,6 +152,15 @@ fn refId(ids: []const usize, id: ssa.ValueId) !usize {
 }
 
 pub fn lower(a: std.mem.Allocator, f: *const ssa.Function, inputs: []const Tensor, bindings: []const Binding) ![]Node {
+    return lowerScalar(f64, a, f, inputs, bindings);
+}
+
+// Rust passes f32 bits in the low word of a u64 at each call boundary.
+pub fn lowerRust(a: std.mem.Allocator, f: *const ssa.Function, inputs: []const Tensor, bindings: []const Binding) ![]Node {
+    return lowerScalar(f32, a, f, inputs, bindings);
+}
+
+fn lowerScalar(comptime Scalar: type, a: std.mem.Allocator, f: *const ssa.Function, inputs: []const Tensor, bindings: []const Binding) ![]Node {
     if (inputs.len == 0 or inputs.len != f.param_count) return error.InvalidInputs;
     var nodes: std.ArrayList(Node) = .empty;
     errdefer nodes.deinit(a);
@@ -181,8 +190,16 @@ pub fn lower(a: std.mem.Allocator, f: *const ssa.Function, inputs: []const Tenso
                 ids[i] = try refId(prev, inst.lhs);
                 continue;
             },
+            .reinterpret => {
+                if (Scalar != f32 or inst.lhs >= i) return error.UnsupportedTensorOp;
+                const from = f.insts.items(.ty)[inst.lhs];
+                if (!(from == .u64 and inst.ty == .f32) and !(from == .f32 and inst.ty == .u64)) return error.UnsupportedTensorOp;
+                ids[i] = try refId(prev, inst.lhs);
+                continue;
+            },
             .const_u64 => {
-                const v: f64 = @bitCast(inst.constVal());
+                const bits = std.math.cast(if (Scalar == f32) u32 else u64, inst.constVal()) orelse return error.InvalidConstant;
+                const v: Scalar = @bitCast(bits);
                 n.op = .constant;
                 n.value = @floatCast(v);
                 if (!std.math.isFinite(n.value) or (n.dtype == .fp16 and !std.math.isFinite(@as(f16, @floatCast(v))))) return error.InvalidConstant;

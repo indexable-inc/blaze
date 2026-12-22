@@ -66,7 +66,7 @@ fn small(out: *[1000]usize, i: usize, _: *wp.WorkerCtx) void {
     out[i] = i + 1;
 }
 
-test "work_pool: persistent 18-core warm dispatch latency (< 50 us for 1,000 jobs) + LPT parallel mmap/pread read+lex of 105 ripgrep files" {
+test "work_pool: persistent 18-core warm dispatch latency (< 50 us for 1,000 jobs) + LPT parallel mmap/pread read+lex of 105 generated files" {
     const pool = try wp.WorkPool.init(smp, t.io, 0);
     defer pool.deinit();
     var samples: [200]f64 = undefined;

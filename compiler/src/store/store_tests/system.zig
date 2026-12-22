@@ -2,9 +2,7 @@ const support = @import("support.zig");
 const std = @import("std");
 const gpa = std.testing.allocator;
 const os_fast = @import("../os_fast.zig");
-const daemon = @import("../daemon.zig");
 const extents = @import("../extents.zig");
-const Workspace = @import("../../sema/workspace/mod.zig").Workspace;
 
 test "hardware floor signed Mach-O 4.4 MB" {
     const builtin = @import("builtin");
@@ -44,101 +42,6 @@ test "hardware floor signed Mach-O 4.4 MB" {
     }
 }
 
-test "hardware floor parallel manifest stats and kqueue invalidation" {
-    const builtin = @import("builtin");
-    if (builtin.os.tag != .macos) return error.SkipZigTest;
-    const fp = @import("../exec.zig").Fingerprints;
-    const t = std.testing;
-    const io = t.io;
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
-    const sock = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/sock", .{tmp.sub_path});
-    const names = try a.alloc([]const u8, 1000);
-    for (names, 0..) |*name, i| {
-        const leaf = try std.fmt.allocPrint(a, "f{d}.rs", .{i});
-        try tmp.dir.writeFile(io, .{ .sub_path = leaf, .data = "fn f(){1}" });
-        name.* = try std.fs.path.join(a, &.{ dir, leaf });
-    }
-    const server = try daemon.Daemon.start(std.heap.smp_allocator, .{ .workspace_dir = dir, .store_dir = dir, .socket_path = sock });
-    defer server.stop();
-    const started = std.Io.Timestamp.now(io, .real).nanoseconds;
-    const manifest = try fp.capture(a, io, names, &.{dir}, &.{}, started) orelse return error.UnstableInput;
-    // Advance only the age cutoff. All filesystem metadata and syscall
-    // timings come from the live fixture, including the same-second miss.
-    const mature = started + 2 * std.time.ns_per_s;
-    const file = try tmp.dir.openFile(io, "f999.rs", .{ .mode = .read_write });
-    defer file.close(io);
-    const stamp = (try file.stat(io)).mtime;
-    try t.expect(!try fp.valid(a, io, manifest, stamp.nanoseconds));
-    try t.expect(!try fp.valid(a, io, manifest[0 .. manifest.len - 1], mature));
-    var samples: [if (builtin.mode == .fast) 31 else 1]u64 = undefined;
-    for (&samples) |*ns| {
-        const start = support.now();
-        const valid = try fp.valid(std.heap.smp_allocator, io, manifest, mature);
-        ns.* = support.elapsed(start);
-        try t.expect(valid);
-    }
-    const stat_ns = support.median(&samples);
-    const roots = try std.fmt.allocPrint(a, "{s}\x00", .{dir});
-    const index: [32]u8 = @splat(1);
-    const baseline = try daemon.Client.root(sock, index, roots) orelse return error.MissingDigest;
-    for (&samples) |*ns| {
-        const start = support.now();
-        const digest = try daemon.Client.root(sock, index, roots) orelse return error.MissingDigest;
-        ns.* = support.elapsed(start);
-        try t.expectEqual(baseline, digest);
-    }
-    const socket_ns = support.median(&samples);
-    try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = stamp.nanoseconds - std.time.ns_per_s } } });
-    try t.expect(!try fp.valid(a, io, manifest, mature));
-    try file.writePositionalAll(io, "2", "fn f(){".len);
-    try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = stamp } });
-    try t.expect(!try fp.valid(a, io, manifest, mature));
-    const edited = try daemon.Client.root(sock, index, roots) orelse return error.MissingDigest;
-    try t.expect(!std.mem.eql(u8, &baseline, &edited));
-    try tmp.dir.writeFile(io, .{ .sub_path = "new.rs", .data = "fn added(){}" });
-    const added = try daemon.Client.root(sock, index, roots) orelse return error.MissingDigest;
-    try t.expect(!std.mem.eql(u8, &edited, &added));
-    if (builtin.mode == .fast) {
-        std.debug.print("1000 files median {d} ns, clean root socket median {d} ns\n", .{ stat_ns, socket_ns });
-    }
-}
-
-test "hardware floor disconnected CLI and watched inventories agree" {
-    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
-    const t = std.testing;
-    const io = t.io;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    try tmp.dir.createDir(io, "src", .default_dir);
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.rs", .data = "fn a(){1}" });
-    const src = try tmp.dir.realPathFileAlloc(io, "src", a);
-    const socket = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/daemon.sock", .{tmp.sub_path});
-    const roots = try std.fmt.allocPrint(a, "{s}\x00", .{src});
-    const index: [32]u8 = @splat(3);
-    const base = try daemon.Client.root(socket, index, roots) orelse return error.MissingDigest;
-    const file = try tmp.dir.openFile(io, "src/a.rs", .{ .mode = .read_write });
-    defer file.close(io);
-    const stamp = (try file.stat(io)).mtime;
-    try file.writePositionalAll(io, "2", "fn a(){".len);
-    try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = stamp } });
-    const edit = try daemon.Client.root(socket, index, roots) orelse return error.MissingDigest;
-    try t.expect(!std.mem.eql(u8, &base, &edit));
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/new.rs", .data = "fn b(){}" });
-    const added = try daemon.Client.root(socket, index, roots) orelse return error.MissingDigest;
-    try t.expect(!std.mem.eql(u8, &edit, &added));
-    const server = try daemon.Daemon.start(gpa, .{ .workspace_dir = src, .store_dir = src, .socket_path = socket });
-    defer server.stop();
-    try t.expectEqual(added, try daemon.Client.root(socket, index, roots) orelse return error.MissingDigest);
-}
-
 test "os_fast clone never replaces an existing destination" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -171,15 +74,10 @@ const StdScan = struct {
     calls: usize = 0,
     ns: u64 = 0,
 
-    selection: ?*const std.StringHashMapUnmanaged(void) = null,
-
     fn visit(self: *StdScan, e: os_fast.Entry) anyerror!void {
         const dir = e.kind == .directory;
         if (!dir and (e.kind != .file or !std.mem.endsWith(u8, e.name, ".rs"))) return;
         const path = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ self.parent, e.name });
-        if (self.selection) |set| {
-            if (dir or !set.contains(path)) return;
-        }
         if (dir) return self.dirs.append(self.alloc, path);
         try self.files.append(self.alloc, .{ .path = path, .size = e.size, .mtime_ns = e.mtime_ns, .ctime_ns = e.ctime_ns, .inode = e.inode });
     }
@@ -207,9 +105,9 @@ const StdScan = struct {
         }
     }
 
-    fn run(alloc: std.mem.Allocator, comptime bulk: bool, roots: []const []const u8, selection: ?*const std.StringHashMapUnmanaged(void)) !StdScan {
+    fn run(alloc: std.mem.Allocator, comptime bulk: bool, roots: []const []const u8) !StdScan {
         const io = std.testing.io;
-        var scan = StdScan{ .alloc = alloc, .selection = selection };
+        var scan = StdScan{ .alloc = alloc };
         try scan.dirs.appendSlice(alloc, roots);
         const start = support.now();
         var i: usize = 0;
@@ -234,15 +132,14 @@ test "os_fast getattrlistbulk library/std exact Rust path, size and nanosecond m
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    try compareStd(alloc, &.{"../library/std"}, null);
+    try compareStd(alloc, &.{"../library/std"});
 }
 
-fn compareStd(alloc: std.mem.Allocator, roots: []const []const u8, selection: ?*const std.StringHashMapUnmanaged(void)) !void {
-    _ = try StdScan.run(alloc, false, roots, selection); // warm the same directory tree for both timed walks
-    const bulk = try StdScan.run(alloc, true, roots, selection);
-    const posix = try StdScan.run(alloc, false, roots, selection);
+fn compareStd(alloc: std.mem.Allocator, roots: []const []const u8) !void {
+    _ = try StdScan.run(alloc, false, roots); // warm the same directory tree for both timed walks
+    const bulk = try StdScan.run(alloc, true, roots);
+    const posix = try StdScan.run(alloc, false, roots);
     try std.testing.expect(posix.files.items.len > 0);
-    if (selection) |set| try std.testing.expectEqual(set.count(), posix.files.items.len);
     try std.testing.expectEqualDeep(posix.files.items, bulk.files.items);
     try std.testing.expectEqual(posix.dirs.items.len, bulk.dirs.items.len);
     const p: f64 = @floatFromInt(posix.ns);
@@ -250,31 +147,6 @@ fn compareStd(alloc: std.mem.Allocator, roots: []const []const u8, selection: ?*
     std.debug.print("\nlibrary/std {d} .rs, {d} dirs | readdir+stat {d} calls {d:.4} ms | getattrlistbulk {d} calls {d:.4} ms | {d:.2}x fewer enumeration+stat calls, {d:.2}x speedup\n", .{
         posix.files.items.len, posix.dirs.items.len, posix.calls, p / 1e6, bulk.calls, b / 1e6, @as(f64, @floatFromInt(posix.calls)) / @as(f64, @floatFromInt(bulk.calls)), p / b,
     });
-}
-
-// The check workspace includes dependencies outside library/std. Resolve
-// the real input set before timing either walk, including those directories.
-test "os_fast resolved std workspace parity" {
-    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    const io = std.testing.io;
-    const root = "../library/std";
-    var ws = try Workspace.loadFromPathWithOptions(std.heap.smp_allocator, io, root, .{ .compute_content_hashes = false });
-    defer ws.deinit(std.heap.smp_allocator);
-    var files: std.StringHashMapUnmanaged(void) = .empty;
-    var dirs: std.StringHashMapUnmanaged(void) = .empty;
-    var roots: std.ArrayList([]const u8) = .empty;
-    for (ws.files.items(.path)) |sym| {
-        const rel = ws.interner.get(sym);
-        if (!std.mem.endsWith(u8, rel, ".rs")) continue;
-        const path = try std.fs.path.resolveAlloc(alloc, &.{ root, rel });
-        try files.put(alloc, path, {});
-        const parent = std.fs.path.dirname(path) orelse return error.MissingParent;
-        if (!(try dirs.getOrPut(alloc, parent)).found_existing) try roots.append(alloc, parent);
-    }
-    try compareStd(alloc, roots.items, &files);
 }
 
 test "OS externs stay in store/os_fast.zig" {

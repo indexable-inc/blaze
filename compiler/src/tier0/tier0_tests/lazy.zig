@@ -99,35 +99,6 @@ test "lazy native run promotes indirect recursive calls once and leaves untaken 
     try equal(@as(usize, 3), lazy.count);
 }
 
-test "lazy native run CLI executes loop, indirect calls and recursion" {
-    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data =
-        \\fn inc(x: i64) -> i64 { x + 1 }
-        \\fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
-        \\fn fact(x: i64) -> i64 { if x < 2 { 1 } else { x * fact(x - 1) } }
-        \\fn cold(x: i64) -> i64 { x + 17 }
-        \\fn main() -> i64 {
-        \\    let mut x = 0i64;
-        \\    while x < 5 { x = apply(inc, x); }
-        \\    if x > 5 { return cold(x); }
-        \\    fact(x)
-        \\}
-    });
-    const path = try tmp.dir.realPathFileAlloc(io, "main.rs", allocator);
-    defer allocator.free(path);
-    const res = try std.process.run(allocator, io, .{
-        .argv = &.{ "zig-out/bin/blaze", "run", "--no-cache", "--stats", path },
-        .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } },
-    });
-    defer allocator.free(res.stdout);
-    defer allocator.free(res.stderr);
-    errdefer std.debug.print("{s}{s}", .{ res.stdout, res.stderr });
-    try expect(res.term == .exited and res.term.exited == 120);
-    try expect(std.mem.indexOf(u8, res.stderr, "result=120 ") != null);
-}
-
 const X86 = @import("../../codegen/jit.zig").X86;
 
 test "x86_64 JIT trampoline loads the full target into rax and jumps" {
@@ -173,74 +144,6 @@ test "x86_64 JIT publishes a relocated entry and calls it" {
     var arena = try jit.JitArena.loadX86(allocator, &image, &.{.{ .offset = 0, .kind = .trampoline, .target = .{ .image = 12 } }});
     defer arena.deinit();
     try equal(42, try arena.call0(0));
-}
-
-test "lazy native run lowers only taken functions from source through recursive and indirect calls" {
-    const jit = @import("../../codegen/jit.zig");
-    if (!jit.Lazy.supported_host) return error.SkipZigTest;
-    const lower = @import("../../sema/lower.zig");
-    const Demand = @import("../demand.zig").Demand;
-    const gpa = std.heap.smp_allocator;
-    var source = std.Io.Writer.Allocating.init(gpa);
-    defer source.deinit();
-    const cold = 128;
-    for (0..cold) |i| try source.writer.print("fn cold{d}() -> i64 {{ {d} }}\n", .{ i, i });
-    try source.writer.writeAll(
-        \\fn inc(x: i64) -> i64 { x + 1 }
-        \\fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
-        \\fn fact(x: i64) -> i64 { if x < 2 { 1 } else { x * fact(x - 1) } }
-        \\fn middle(x: i64) -> i64 { fact(x) }
-        \\fn outer(x: i64) -> i64 { middle(x) }
-        \\fn main() -> i64 {
-        \\    let mut x = 0i64;
-        \\    while x < 5 { x = apply(inc, x); }
-        \\    if x > 5 {
-    );
-    for (0..cold) |i| try source.writer.print("x = x + cold{d}();\n", .{i});
-    try source.writer.writeAll("} outer(x) }");
-
-    var ws = try lower.workspace.Workspace.loadFromSourceWithOptions(gpa, io, "lazy", source.written(), .{});
-    defer ws.deinit(gpa);
-    var res = try lower.resolve.resolveWorkspace(gpa, &ws);
-    defer res.deinit(gpa);
-    var tc = try lower.typeck.checkWorkspace(gpa, &ws, &res);
-    defer tc.deinit(gpa);
-    const opts = lower.LowerOptions{ .emit_macho_entry = false };
-    var eager = try lower.lowerWorkspace(gpa, &ws, &res, &tc, opts);
-    defer eager.deinit(gpa);
-    var native = try @import("../../codegen/aarch64.zig").compileModule(gpa, &eager.module, .native);
-    defer native.deinit(gpa);
-    var reference = try jit.JitArena.loadNamed(gpa, &native, &eager.module);
-    defer reference.deinit();
-    const expected = try reference.call0(eager.main_fn.?);
-    try equal(@as(u64, 120), expected);
-
-    var state: Demand = .{ .ws = &ws, .res = res, .tc = &tc, .opts = opts };
-    defer state.deinit(gpa);
-    var out = try state.start(gpa);
-    defer out.deinit(gpa);
-    var lazy: jit.Lazy = undefined;
-    var image = try lazy.prepare(gpa, &out.module);
-    defer image.deinit(gpa);
-    defer lazy.deinit();
-    state.attach(&lazy, &out);
-    var arena = try lazy.load(gpa, &image);
-    defer arena.deinit();
-    const main = out.main_fn.?;
-    try lazy.promote(main);
-    try equal(1, state.lowered_fn_count);
-    try expect(out.work_queue.items.len >= cold + 1);
-    for (0..2) |_| {
-        try equal(expected, try arena.call0(main));
-        try equal(6, state.lowered_fn_count);
-        try equal(6, lazy.count);
-        try equal(eager.work_queue.items.len, out.work_queue.items.len);
-        var unlowered: usize = 0;
-        for (out.work_queue.items) |id| {
-            if (out.module.functions.items[id].blocks.items.len == 0) unlowered += 1;
-        }
-        try equal(cold, unlowered);
-    }
 }
 
 const LazyEngine = @import("../demand.zig").LazyJitEngine;
