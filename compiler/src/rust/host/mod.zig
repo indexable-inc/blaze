@@ -71,7 +71,8 @@ pub const Limits = struct {
     /// Generators such as those of cranelift need tens of seconds of the processor, and a script that builds a compiler
     /// from C++ waits for its tools for half an hour.
     pub const program: Limits = .{ .cpu = 120, .wall = 180, .all = 3600 };
-    pub const macros: Limits = .{ .cpu = 120, .wall = 180, .all = 3600, .memory = 1 << 30 };
+    /// wasm_bindgen takes 231 MB for web-sys as leptos has it, the most of the crates that were measured.
+    pub const macros: Limits = .{ .cpu = 120, .wall = 180, .all = 3600, .memory = 512 << 20 };
     /// Has room for one large source file.
     pub const tool: Limits = .{ .cpu = 600, .file = 1 << 30, .wall = 600, .all = 600, .memory = 4 << 30 };
 
