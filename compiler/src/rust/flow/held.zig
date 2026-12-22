@@ -36,7 +36,7 @@ fn examine(q: *Worker, owner: Def) anyerror![]const Held {
     defer q.current = saved;
     q.current = owner.owner();
     var out: std.ArrayList(Held) = .empty;
-    for (try @import("mod.zig").suspended(a, ts, q, &b.h, &b.t, q.db.crates[owner.crate].options.edition)) |c| {
+    for (try @import("mod.zig").suspended(a, ts, q, &b.h, &b.t)) |c| {
         const list: anyerror!ty.List = if (c.body) |body| types(a, ts, &body, c.record.captures) else |err| err;
         try out.append(q.a, .{ .def = c.record.def, .types = if (list) |known| .{ .known = known } else |err| if (err == error.OutOfMemory) return error.OutOfMemory else .{ .refused = .{ .state = .of(err), .reason = @errorName(err) } } });
     }

@@ -97,12 +97,15 @@ pub const Node = union(enum) {
     method: struct { receiver: Expr, name: ids.Symbol, args_generic: ?*const Path.Args, args: Range(Expr) },
     field: struct { value: Expr, name: ids.Symbol },
     index: struct { value: Expr, index: Expr },
-    if_: struct { cond: Expr, then: Expr, else_: Opt(Expr) },
+    /// `early`: what the condition made ends before the `else`, as edition 2024 says.
+    /// The edition is the one the `if` was written in, which a macro of another crate changes.
+    if_: struct { cond: Expr, then: Expr, else_: Opt(Expr), early: bool = false },
     /// Boolean; its bindings live in the rest of the condition and the `then`.
     let_: struct { pat: Pat, value: Expr },
     match: struct { value: Expr, arms: Range(Arm), source: MatchSource },
     loop: struct { body: Expr, source: LoopSource },
-    block: struct { stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../syntax/hazard.zig").Set = .all, labelled: bool, with: ?*const With = null },
+    /// `early`: what the tail made ends before the locals, by the edition the block was written in.
+    block: struct { stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../syntax/hazard.zig").Set = .all, labelled: bool, early: bool = false, with: ?*const With = null },
     /// `const { .. }`; a body of its own.
     const_block: Def,
     break_: struct { label: Label, value: Opt(Expr) },

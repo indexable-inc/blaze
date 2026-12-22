@@ -418,6 +418,13 @@ fn Builder(comptime Names: type) type {
             }
             return b.statements(i, x);
         }
+        /// Whether temporaries of `i` end as they do since edition 2024.
+        fn early(b: *B, i: I) bool {
+            return switch (b.source().tokens.editionAt(@backingInt(b.source().tree.token(i)))) {
+                .rust2015, .rust2018, .rust2021 => false,
+                .rust2024, .blaze => true,
+            };
+        }
         pub fn statements(b: *B, i: I, x: @FieldType(t.Node, "block")) Error!E {
             const id = try b.push(i, .err);
             if (x.label != .none) try b.labels.put(b.a, b.placeOf(i), id);
@@ -437,7 +444,7 @@ fn Builder(comptime Names: type) type {
             const list = b.pending_stmts.items[mark..];
             const start = try reserve(h.Stmt, b.a, &b.stmts, @intCast(list.len));
             @memcpy(b.stmts.items[start..], list);
-            b.exprs.items[@backingInt(id)] = .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(list.len) }, .tail = tail, .is_unsafe = x.kind == .unsafe_, .grant = x.grant, .labelled = x.label != .none } };
+            b.exprs.items[@backingInt(id)] = .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(list.len) }, .tail = tail, .is_unsafe = x.kind == .unsafe_, .grant = x.grant, .labelled = x.label != .none, .early = b.early(i) } };
             return id;
         }
         // The expansion's braces are a parser container, not a lexical scope.
@@ -591,7 +598,7 @@ fn Builder(comptime Names: type) type {
                 .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = try b.fieldName(x.name, x.part) } },
                 .expr_member => |x| .{ .member = .{ .value = try b.expr(x.value), .member = try b.expr(x.member) } },
                 .expr_index => |x| .{ .index = .{ .value = try b.expr(x.value), .index = try b.expr(x.index) } },
-                .expr_if => |x| .{ .if_ = .{ .cond = try b.expr(x.cond), .then = try b.expr(x.then), .else_ = try b.opt(x.else_) } },
+                .expr_if => |x| .{ .if_ = .{ .cond = try b.expr(x.cond), .then = try b.expr(x.then), .else_ = try b.opt(x.else_), .early = b.early(i) } },
                 .expr_let => |x| .{ .let_ = .{ .pat = try b.pat(x.pat, false), .value = try b.expr(x.value) } },
                 .expr_match => |x| blk: {
                     const value = try b.expr(x.value);
@@ -610,7 +617,7 @@ fn Builder(comptime Names: type) type {
                     const old = b.scope.target;
                     b.scope.target = id;
                     defer b.scope.target = old;
-                    const body = if (tag == .expr_loop) try b.expr(x.body) else try b.push(i, .{ .if_ = .{ .cond = try b.expr(x.cond), .then = try b.expr(x.body), .else_ = .of(try b.push(i, .{ .break_ = .{ .label = id, .value = .none } })) } });
+                    const body = if (tag == .expr_loop) try b.expr(x.body) else try b.push(i, .{ .if_ = .{ .cond = try b.expr(x.cond), .then = try b.expr(x.body), .else_ = .of(try b.push(i, .{ .break_ = .{ .label = id, .value = .none } })), .early = b.early(i) } });
                     b.exprs.items[@backingInt(id)] = .{ .loop = .{ .body = body, .source = if (tag == .expr_loop) .loop else .while_ } };
                     return id;
                 },
