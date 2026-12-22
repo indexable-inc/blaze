@@ -106,6 +106,37 @@ pub fn source(a: A, list: []const Macro) !S {
     return out.written();
 }
 
+/// The program that runs the macros of `units[index]`, as the unit after the last one it links. It exports nothing
+/// and `dir` holds only its source, which this writes. The caller plans up to that unit.
+pub fn programUnits(a: A, io: std.Io, units: []const Unit, index: usize, list: []const Macro, dir: S) ![]const Unit {
+    const crate = units[index];
+    if (crate.target.kind != .proc_macro) return error.ExpectedMacroCrate;
+    const root = try std.fs.path.join(a, &.{ dir, "main.rs" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = root, .data = try source(a, list) });
+    var flags: std.ArrayList(S) = .empty;
+    for (crate.cfgs) |flag| {
+        if (!std.mem.eql(u8, flag, "proc_macro") and !std.mem.startsWith(u8, flag, "feature=")) try flags.append(a, flag);
+    }
+    const out = try a.alloc(Unit, index + 2);
+    @memcpy(out[0 .. index + 1], units[0 .. index + 1]);
+    out[index + 1] = .{
+        .package = .{ .name = "macro-program", .version = "0.0.0", .dir = dir },
+        .target = .{ .kind = .bin, .name = "macro-program", .path = "main.rs" },
+        .crate_name = "macro_program",
+        .root = root,
+        .edition = .rust2024,
+        .features = &.{},
+        .cfgs = flags.items,
+        .env = &.{},
+        .run_env = &.{},
+        .dependencies = try a.dupe(std.meta.Elem(@FieldType(Unit, "dependencies")), &.{.{ .extern_name = "macros", .unit = index }}),
+        .build_script = null,
+        .host = true,
+        .harness = false,
+    };
+    return out;
+}
+
 const Edit = struct { start: usize, end: usize, text: S };
 /// A call of `name` in the crate that the script calls `crate`. The tokens
 /// `open..mate` hold the input.
@@ -214,6 +245,7 @@ pub const Script = struct {
             var mixed = locations.items[1];
             mixed.source = mixed_site;
             try locations.append(a, mixed);
+            for (locations.items, 1..) |*global, context| global.context = @intCast(context);
             for (spans, first..) |*span, i| {
                 const word = starts[i] + try self.width(@intCast(i));
                 const own: b.Span = @fromBackingInt(@as(u32, @intCast(locations.items.len + 1)));
@@ -268,7 +300,7 @@ fn locate(file: S, text: S, start: usize, end: usize, own: b.Span) host.server.L
     const line = if (std.mem.findScalarLast(u8, text[0..start], '\n')) |at| at + 1 else 0;
     var column: u64 = 1;
     for (text[line..start]) |ch| column += @intFromBool(ch & 0xc0 != 0x80);
-    return .{ .file = file, .local = file, .start = start, .end = end, .line = 1 + std.mem.countScalar(u8, text[0..start], '\n'), .column = column, .parent = null, .source = own, .text = if (start == end) null else text[start..end] };
+    return .{ .context = 0, .file = file, .local = file, .start = start, .end = end, .line = 1 + std.mem.countScalar(u8, text[0..start], '\n'), .column = column, .parent = null, .source = own, .text = if (start == end) null else text[start..end] };
 }
 
 /// The expansion as text that means the same where the call stood.

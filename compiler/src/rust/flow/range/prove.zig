@@ -847,7 +847,7 @@ fn Walk(comptime Q: type) type {
                     _ = try w.overwrite(y.resume_arg);
                     try w.edge(y.resume_at, null);
                 },
-                .return_, .unwind_resume, .unwind_terminate, .unreachable_, .tail_call => {},
+                .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .tail_call => {},
             }
         }
     };
@@ -873,7 +873,7 @@ fn order(a: A, b: *const g.Body, ways: []u32) ![]const u32 {
             .call => |x| if (k == 0) x.target else null,
             .yield => |x| if (k == 0) x.resume_at else null,
             .switch_int => |x| if (k < x.targets.len) b.targets[x.targets.start + k].block else if (k == x.targets.len) x.otherwise else null,
-            .return_, .unwind_resume, .unwind_terminate, .unreachable_, .tail_call => null,
+            .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .tail_call => null,
         };
         if (to) |x| {
             ways[@backingInt(x)] += 1;

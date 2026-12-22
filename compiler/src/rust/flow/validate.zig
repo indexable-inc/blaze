@@ -190,6 +190,7 @@ fn terminator(b: *const g.Body, t: g.Terminator, cleanup: bool) !void {
             } else if (s.targets.len == 0) return error.EmptySwitch;
         },
         .return_ => if (cleanup) return error.CleanupReturn,
+        .canceled => if (cleanup or b.phase == .lowered) return error.OutsideCoroutine,
         .unwind_resume, .unwind_terminate => if (!cleanup) return error.OutsideCleanup,
         .unreachable_ => {},
         .drop => |d| {

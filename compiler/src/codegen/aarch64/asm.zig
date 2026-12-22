@@ -3,14 +3,15 @@
 const std = @import("std");
 const asmr = @import("../assembler.zig");
 const enc = @import("enc.zig");
+const simd = @import("simd_asm.zig");
 const Error = asmr.Error;
 const Output = asmr.Output;
 const eql = std.mem.eql;
 
 const Width = enum { w, x };
 /// Element size and count of a vector: `v0.4s` is 4 elements of size 2.
-const Shape = struct { size: u2, q: bool };
-const Reg = struct {
+pub const Shape = struct { size: u2, q: bool };
+pub const Reg = struct {
     n: u5,
     kind: union(enum) { gp: Width, sp: Width, fp: enum(u3) { b, h, s, d, q }, vector: Shape, part: struct { size: u2, index: u8 }, whole },
 
@@ -31,7 +32,7 @@ fn cond(s: []const u8) Error!u32 {
     return error.InvalidOperands;
 }
 
-fn register(s: []const u8) ?Reg {
+pub fn register(s: []const u8) ?Reg {
     const fixed = [_]struct { []const u8, Reg }{
         .{ "sp", .{ .n = 31, .kind = .{ .sp = .x } } },  .{ "wsp", .{ .n = 31, .kind = .{ .sp = .w } } },
         .{ "xzr", .{ .n = 31, .kind = .{ .gp = .x } } }, .{ "wzr", .{ .n = 31, .kind = .{ .gp = .w } } },
@@ -87,7 +88,7 @@ fn gpSp(s: []const u8) Error!Reg {
     if (r.kind == .sp or (r.kind == .gp and r.n != 31)) return r;
     return error.InvalidOperands;
 }
-fn need(ok: bool) Error!void {
+pub fn need(ok: bool) Error!void {
     if (!ok) return error.InvalidOperands;
 }
 fn wide(s: []const u8) Error!u32 {
@@ -119,7 +120,7 @@ fn isNumber(s: []const u8) bool {
     return s.len != 0 and (s[0] == '#' or (register(s) == null and std.mem.findScalar(u8, "0123456789-(~", s[0]) != null));
 }
 /// An unsigned immediate of so many bits.
-fn unsigned(s: []const u8, bits: u5) Error!u32 {
+pub fn unsigned(s: []const u8, bits: u5) Error!u32 {
     const v = try number(s);
     if (v < 0 or v >= @as(i128, 1) << bits) return error.ImmediateRange;
     return @intCast(v);
@@ -193,7 +194,7 @@ fn memory(ops: []const []const u8) Error!Memory {
     return .{ .base = b.n, .kind = .{ .index = .{ .n = i.n, .option = option, .shifted = e.amount } } };
 }
 /// `[x0]` and nothing else.
-fn bare(ops: []const []const u8) Error!u32 {
+pub fn bare(ops: []const []const u8) Error!u32 {
     const m = try memory(ops);
     try need(ops.len == 1 and m.kind == .offset and m.kind.offset == 0);
     return m.base;
@@ -392,7 +393,7 @@ pub const Target = struct {
 
 fn encode(name: []const u8, ops: []const []const u8) Error!?u32 {
     if (ops.len == 0) return fixedWord(name);
-    inline for (.{ control, logical, arithmetic, moves, fields, multiply, selects, exclusive, loads, floats, vectors, crypto }) |group| if (try group(name, ops)) |w| return w;
+    inline for (.{ control, logical, arithmetic, moves, fields, multiply, selects, exclusive, loads, simd.encode, floats, vectors, crypto }) |group| if (try group(name, ops)) |w| return w;
     return null;
 }
 
@@ -1010,7 +1011,7 @@ fn loads(name: []const u8, ops: []const []const u8) Error!?u32 {
 }
 
 /// The type field of a scalar float instruction.
-fn precision(r: Reg) Error!u32 {
+pub fn precision(r: Reg) Error!u32 {
     if (r.kind != .fp) return error.InvalidOperands;
     return switch (r.kind.fp) {
         .s => 0,
@@ -1132,7 +1133,7 @@ fn floats(name: []const u8, ops: []const []const u8) Error!?u32 {
     return null;
 }
 
-fn shape(s: []const u8) ?struct { n: u32, v: Shape } {
+pub fn shape(s: []const u8) ?struct { n: u32, v: Shape } {
     const r = register(s) orelse return null;
     return if (r.kind == .vector) .{ .n = r.n, .v = r.kind.vector } else null;
 }
@@ -1209,17 +1210,17 @@ fn vectors(name: []const u8, ops: []const []const u8) Error!?u32 {
         return x[1] | q | m.n << 16 | n.n << 5 | d.n;
     };
     // Integers of the shape's size.
-    for ([_]Row{ .{ "add", 0x0e208400 }, .{ "sub", 0x2e208400 }, .{ "mul", 0x0e209c00 }, .{ "mla", 0x0e209400 }, .{ "mls", 0x2e209400 }, .{ "cmeq", 0x2e208c00 }, .{ "cmtst", 0x0e208c00 }, .{ "cmhi", 0x2e203400 }, .{ "cmhs", 0x2e203c00 }, .{ "cmgt", 0x0e203400 }, .{ "cmge", 0x0e203c00 }, .{ "umax", 0x2e206400 }, .{ "umin", 0x2e206c00 }, .{ "smax", 0x0e206400 }, .{ "smin", 0x0e206c00 }, .{ "addp", 0x0e20bc00 }, .{ "umaxp", 0x2e20a400 }, .{ "zip1", 0x0e003800 }, .{ "zip2", 0x0e007800 }, .{ "uzp1", 0x0e001800 }, .{ "uzp2", 0x0e005800 }, .{ "trn1", 0x0e002800 }, .{ "trn2", 0x0e006800 } }) |x| if (eql(u8, name, x[0])) {
+    for ([_]Row{ .{ "mul", 0x0e209c00 }, .{ "mla", 0x0e209400 }, .{ "mls", 0x2e209400 }, .{ "cmeq", 0x2e208c00 }, .{ "cmtst", 0x0e208c00 }, .{ "cmhi", 0x2e203400 }, .{ "cmhs", 0x2e203c00 }, .{ "cmgt", 0x0e203400 }, .{ "cmge", 0x0e203c00 }, .{ "umax", 0x2e206400 }, .{ "umin", 0x2e206c00 }, .{ "smax", 0x0e206400 }, .{ "smin", 0x0e206c00 }, .{ "addp", 0x0e20bc00 }, .{ "zip1", 0x0e003800 }, .{ "zip2", 0x0e007800 }, .{ "uzp1", 0x0e001800 }, .{ "uzp2", 0x0e005800 }, .{ "trn1", 0x0e002800 }, .{ "trn2", 0x0e006800 } }) |x| if (eql(u8, name, x[0])) {
         try need(ops.len == 3 and (d.v.size != 3 or d.v.q));
         const n = shape(ops[1]) orelse return error.InvalidOperands;
         const m = shape(ops[2]) orelse return error.InvalidOperands;
         try need(std.meta.eql(n.v, d.v) and std.meta.eql(m.v, d.v));
         // Products and extremes have no doublewords.
-        if (d.v.size == 3) for ([_][]const u8{ "mul", "mla", "mls", "umax", "umin", "smax", "smin", "umaxp" }) |bad| try need(!eql(u8, name, bad));
+        if (d.v.size == 3) for ([_][]const u8{ "mul", "mla", "mls", "umax", "umin", "smax", "smin" }) |bad| try need(!eql(u8, name, bad));
         return x[1] | q | size | m.n << 16 | n.n << 5 | d.n;
     };
     // Floats: halves have their own encoding.
-    for ([_]Row{ .{ "fadd", 0x0e20d400 }, .{ "fsub", 0x0ea0d400 }, .{ "fmul", 0x2e20dc00 }, .{ "fdiv", 0x2e20fc00 }, .{ "fmla", 0x0e20cc00 }, .{ "fmls", 0x0ea0cc00 }, .{ "fmax", 0x0e20f400 }, .{ "fmin", 0x0ea0f400 }, .{ "fmaxnm", 0x0e20c400 }, .{ "fminnm", 0x0ea0c400 }, .{ "fabd", 0x2ea0d400 }, .{ "faddp", 0x2e20d400 }, .{ "fcmeq", 0x0e20e400 }, .{ "fcmge", 0x2e20e400 }, .{ "fcmgt", 0x2ea0e400 } }) |x| if (eql(u8, name, x[0])) {
+    for ([_]Row{ .{ "fadd", 0x0e20d400 }, .{ "fsub", 0x0ea0d400 }, .{ "fmul", 0x2e20dc00 }, .{ "fdiv", 0x2e20fc00 }, .{ "fmla", 0x0e20cc00 }, .{ "fmls", 0x0ea0cc00 }, .{ "fmax", 0x0e20f400 }, .{ "fmin", 0x0ea0f400 }, .{ "fmaxnm", 0x0e20c400 }, .{ "fminnm", 0x0ea0c400 }, .{ "faddp", 0x2e20d400 }, .{ "fcmeq", 0x0e20e400 }, .{ "fcmge", 0x2e20e400 }, .{ "fcmgt", 0x2ea0e400 } }) |x| if (eql(u8, name, x[0])) {
         try need(ops.len == 3 and d.v.size != 0 and (d.v.size != 3 or d.v.q));
         const n = shape(ops[1]) orelse return error.InvalidOperands;
         const m = shape(ops[2]) orelse return error.InvalidOperands;
@@ -1234,13 +1235,12 @@ fn vectors(name: []const u8, ops: []const []const u8) Error!?u32 {
         const base = if (d.v.size == 1) x[1] | 0x00580000 else x[1] | @as(u32, d.v.size & 1) << 22;
         return base | q | n.n << 5 | d.n;
     };
-    for ([_]Row{ .{ "rev64", 0x0e200800 }, .{ "rev32", 0x2e200800 }, .{ "rev16", 0x0e201800 }, .{ "cnt", 0x0e205800 }, .{ "not", 0x2e205800 }, .{ "mvn", 0x2e205800 }, .{ "neg", 0x2e20b800 }, .{ "abs", 0x0e20b800 } }) |x| if (eql(u8, name, x[0])) {
+    for ([_]Row{ .{ "rev64", 0x0e200800 }, .{ "rev32", 0x2e200800 }, .{ "rev16", 0x0e201800 }, .{ "cnt", 0x0e205800 }, .{ "not", 0x2e205800 }, .{ "mvn", 0x2e205800 } }) |x| if (eql(u8, name, x[0])) {
         try need(ops.len == 2);
         const n = shape(ops[1]) orelse return error.InvalidOperands;
         const limit: u8 = switch (x[1]) {
             0x0e200800 => 2,
             0x2e200800 => 1,
-            0x2e20b800, 0x0e20b800 => if (d.v.q) 3 else 2,
             else => 0,
         };
         try need(std.meta.eql(n.v, d.v) and d.v.size <= limit);
@@ -1262,16 +1262,6 @@ fn vectors(name: []const u8, ops: []const []const u8) Error!?u32 {
         try need(std.meta.eql(n.v, d.v) and std.meta.eql(m.v, d.v));
         return 0x2e000000 | q | m.n << 16 | try unsigned(ops[3], if (d.v.q) 4 else 3) << 11 | n.n << 5 | d.n;
     }
-    for ([_]Row{ .{ "shl", 0x0f005400 }, .{ "ushr", 0x2f000400 }, .{ "sshr", 0x0f000400 }, .{ "usra", 0x2f001400 }, .{ "sri", 0x2f004400 }, .{ "sli", 0x2f005400 } }) |x| if (eql(u8, name, x[0])) {
-        try need(ops.len == 3 and (d.v.size != 3 or d.v.q));
-        const n = shape(ops[1]) orelse return error.InvalidOperands;
-        try need(std.meta.eql(n.v, d.v));
-        const bits = @as(u32, 8) << d.v.size;
-        const v = try unsigned(ops[2], 7);
-        const left = x[0][1] == 'h' or x[0][1] == 'l';
-        try need(if (left) v < bits else v >= 1 and v <= bits);
-        return x[1] | q | (if (left) bits + v else 2 * bits - v) << 16 | n.n << 5 | d.n;
-    };
     return null;
 }
 

@@ -29,7 +29,7 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
     const wide = switch (x.ty) {
         .u64 => true,
         .u32, .u16, .u8 => false,
-        .void, .i1, .ptr, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad, .quad_lo, .quad_hi, .arm_result, .variadic_ptr => return error.UnsupportedOp,
+        .void, .i1, .ptr, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad, .quad_lo, .quad_hi, .arm_result, .variadic_ptr, .sysv_ptr, .win64_ptr => return error.UnsupportedOp,
     };
     const word = x.ty == .u16;
     const byte = x.ty == .u8;

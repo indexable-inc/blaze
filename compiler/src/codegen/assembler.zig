@@ -251,10 +251,12 @@ fn uncommented(a: A, text: []const u8, c: Comments) Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var quoted = false;
     var line = false;
+    var begin: usize = 0;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
         if (text[i] == '\n') {
             line = false;
+            begin = i + 1;
         } else if (text[i] == '"' and !line) quoted = !quoted;
         if (!quoted and !line) {
             if (std.mem.startsWith(u8, text[i..], "/*")) {
@@ -263,11 +265,19 @@ fn uncommented(a: A, text: []const u8, c: Comments) Error![]const u8 {
                 i = close + 1;
                 continue;
             }
-            for (c.line) |mark| line = line or std.mem.startsWith(u8, text[i..], mark);
+            line = comment(text, begin, i, c);
+            if (!line and std.mem.startsWith(u8, text[i..], c.separator)) begin = i + c.separator.len;
         }
         try out.append(a, text[i]);
     }
     return out.items;
+}
+
+/// Whether a comment to the end of the line starts at `i`, in a statement that starts at `begin`.
+fn comment(s: []const u8, begin: usize, i: usize, c: Comments) bool {
+    for (c.line) |mark| if (std.mem.startsWith(u8, s[i..], mark)) return true;
+    // Where an instruction would start, `#` is one on every system.
+    return s[i] == '#' and std.mem.trimStart(u8, s[@min(begin, i)..i], " \t\r").len == 0;
 }
 
 /// Cuts one statement off, without its comment.
@@ -282,11 +292,11 @@ fn statement(rest: *[]const u8, c: Comments) []const u8 {
             rest.* = s[i + 1 ..];
             return s[0..i];
         }
-        for (c.line) |mark| if (std.mem.startsWith(u8, s[i..], mark)) {
+        if (comment(s, 0, i, c)) {
             const end = std.mem.findScalarPos(u8, s, i, '\n') orelse s.len;
             rest.* = s[@min(end + 1, s.len)..];
             return s[0..i];
-        };
+        }
         if (std.mem.startsWith(u8, s[i..], c.separator)) {
             rest.* = s[i + c.separator.len ..];
             return s[0..i];
@@ -559,7 +569,7 @@ test "codegen.assembler statements, labels and data" {
     };
     var target: Bytes = .{};
     var o: Output = .{ .a = arena.allocator() };
-    try assemble(&o, "2: JUMP 2f ; .byte 1, 2 // no\n jump 2b\n2: jump /* x\n */ out; .cfi_endproc\nout: .asciz \"ab\"", .{ .line = &.{"//"} }, &target);
+    try assemble(&o, "# x9\n2: JUMP 2f ; .byte 1, 2 // no\n # /* no\n jump 2b\n2: jump /* x\n */ out; .cfi_endproc\nout: .asciz \"ab\"", .{ .line = &.{"//"} }, &target);
     try o.finish();
     try t.expectEqualSlices(u8, &.{ 0xee, 4, 1, 2, 0xee, 0xfa, 0xee, 0, 'a', 'b', 0 }, o.bytes.items);
     var bad: Output = .{ .a = arena.allocator() };
