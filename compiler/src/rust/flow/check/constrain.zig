@@ -564,18 +564,39 @@ pub fn Constraints(comptime Q: type) type {
                 return s.relate(p.ref.ty, k.ref.ty, .co, 0);
             }
             if (p == .ptr and k == .ptr and s.ts.tag(p.ptr.ty) == .dynamic and s.ts.tag(k.ptr.ty) == .dynamic) return s.relate(p.ptr.ty, k.ptr.ty, .co, 0);
+            // And for an object at the end of a struct: `&RefCell<dyn Tr>`.
+            if (from != to and (p == .ref and k == .ref and p.ref.mutability == k.ref.mutability and try s.objectEnd(p.ref.ty) or
+                p == .ptr and k == .ptr and try s.objectEnd(p.ptr.ty))) return s.unsize(from, to, 0);
             // The same through a wrapper that coerces as its pointer does: `Pin<&mut dyn Tr>`.
-            if (from != to and p == .adt and k == .adt and p.adt.def == k.adt.def and s.wraps(from, 0)) if (s.q.lang(.coerce_unsized)) |tr|
+            if (from != to and p == .adt and k == .adt and p.adt.def == k.adt.def and try s.wraps(from, 0)) if (s.q.lang(.coerce_unsized)) |tr|
                 if (try s.select(tr, try s.ts.list(&.{ .of(.ty, from), .of(.ty, to) }), 0) != null) return;
             try s.relate(from, to, .co, 0);
         }
         /// Whether an argument of this type is a reference to an object, or such a type itself.
-        fn wraps(s: *S, t: T, depth: usize) bool {
+        fn wraps(s: *S, t: T, depth: usize) !bool {
             if (depth == 8) return false;
             for (s.ts.items(s.ts.get(t).adt.args)) |arg| if (arg.sort == .ty) switch (s.ts.get(arg.term())) {
                 .ref => |v| if (s.ts.tag(v.ty) == .dynamic) return true,
-                .adt => if (s.wraps(arg.term(), depth + 1)) return true,
+                .adt => if (try s.wraps(arg.term(), depth + 1) or try s.objectEnd(arg.term())) return true,
                 else => {},
+            };
+            return false;
+        }
+        /// Whether this is a struct with an object at its end.
+        fn objectEnd(s: *S, t: T) !bool {
+            var at = t;
+            for (0..max_depth) |i| switch (s.ts.get(at)) {
+                .dynamic => return i != 0,
+                .adt => |v| {
+                    // The object is always an argument, and most types have none.
+                    for (s.ts.items(v.args)) |arg| {
+                        if (arg.sort == .ty and (s.ts.tag(arg.term()) == .dynamic or s.ts.tag(arg.term()) == .adt)) break;
+                    } else return false;
+                    const info = try s.q.adt(v.def);
+                    if (info.kind != .struct_ or info.variants[0].fields.len == 0) return false;
+                    at = try s.field(at, 0, @intCast(info.variants[0].fields.len - 1), null);
+                },
+                else => return false,
             };
             return false;
         }
@@ -868,6 +889,7 @@ pub fn Constraints(comptime Q: type) type {
             if (s.ts.flags(t).outer == 0) switch (s.ts.get(t)) {
                 .ref => |v| try s.outlive(v.ty, try s.free(v.region), 0),
                 .adt => |v| try s.demand(v.def, v.args, 0),
+                .dynamic => |v| for (try s.kept(t)) |r| try s.edge(try s.free(v.region), try s.free(r)),
                 else => {},
             };
             var w: Formed = .{ .s = s, .depth = above + 1 };
@@ -1728,7 +1750,8 @@ pub fn Constraints(comptime Q: type) type {
             if (s.paid != null and (p == .ref or p == .adt)) if (s.q.lang(.coerce_unsized)) |tr|
                 if (try s.select(tr, try s.ts.list(&.{ .of(.ty, x), .of(.ty, y) }), depth) != null) return;
             // Below a pointer, only the bound of an object can become shorter.
-            if (p != .ref and p != .ptr and try s.erase(x) == try s.erase(y)) return if (depth == 0 or k == .dynamic) s.sub(x, y) else s.equate(x, y);
+            const same = p != .ref and p != .ptr and try s.erase(x) == try s.erase(y);
+            if (same and !try s.objectEnd(x)) return if (depth == 0 or k == .dynamic) s.sub(x, y) else s.equate(x, y);
             if (k == .dynamic) {
                 if (p == .dynamic) {
                     try s.relate(p.dynamic.region, k.dynamic.region, .co, 0);
@@ -1750,12 +1773,13 @@ pub fn Constraints(comptime Q: type) type {
                 .array => |v| if (k == .slice) return s.equate(v.elem, k.slice.elem),
                 .adt => |v| if (k == .adt and v.def == k.adt.def) {
                     for (s.ts.items(v.args), s.ts.items(k.adt.args)) |a, b| {
-                        if (a.sort == .region or a.sort == .ty and try s.erase(a.term()) == try s.erase(b.term())) try s.equate(a.term(), b.term());
+                        if (a.sort == .region or !same and a.sort == .ty and try s.erase(a.term()) == try s.erase(b.term())) try s.equate(a.term(), b.term());
                     }
                     // Only the last field has another type.
                     const info = try s.q.adt(v.def);
                     if (info.kind != .struct_ or info.variants[0].fields.len == 0) return s.lose(&.{ x, y });
                     const last: u32 = @intCast(info.variants[0].fields.len - 1);
+                    if (same) for (0..last) |i| try s.equate(try s.field(x, 0, @intCast(i), null), try s.field(y, 0, @intCast(i), null));
                     return s.unsize(try s.field(x, 0, last, null), try s.field(y, 0, last, null), depth + 1);
                 },
                 else => {},
@@ -1957,6 +1981,21 @@ pub fn Constraints(comptime Q: type) type {
             };
             return if (outer) null else try s.instantiate(p, .static);
         }
+        /// The lifetimes that the traits of an object ask of it, which its own bound must outlive.
+        fn kept(s: *S, t: T) ![]const T {
+            var list: std.ArrayList(T) = .empty;
+            for (try s.own(t)) |row| try s.inherited(row, &list);
+            const binds = s.ts.get(t).dynamic.regions != 0;
+            var n: usize = 0;
+            for (list.items) |p| {
+                const r = s.ts.get(p).outlives_ty.region;
+                // Any other may be one that the object binds.
+                if (binds and r != T.re_static) continue;
+                list.items[n] = r;
+                n += 1;
+            }
+            return list.items[0..n];
+        }
         /// The `Self: 'r` bounds of the trait in a row: `trait P: 'static`.
         fn inherited(s: *S, row: Row, list: *std.ArrayList(T)) !void {
             if (s.ts.tag(row.pred) != .is_trait or s.ts.get(row.pred).is_trait.polarity != .positive) return;
@@ -2065,6 +2104,8 @@ pub fn Constraints(comptime Q: type) type {
                 inline .ptr, .pattern, .via => |v| try s.implied(v.ty, depth),
                 inline .slice, .array => |v| try s.implied(v.elem, depth),
                 .fn_ptr, .sig, .dynamic, .exists_trait, .exists_projection => {
+                    if (s.ts.tag(t) == .dynamic and !bound) for (try s.kept(t)) |r|
+                        try s.known.append(s.a, .{ .at = s.at, .from = try s.free(s.ts.get(t).dynamic.region), .to = try s.free(r) });
                     var w: Implied = .{ .s = s, .depth = depth };
                     _ = try fold.mapChildren(s.ts, t, &w);
                 },
