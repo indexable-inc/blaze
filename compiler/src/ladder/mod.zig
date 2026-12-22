@@ -154,6 +154,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var part: ?[]const u8 = null;
     var part_stage: @import("names.zig").Stage = .score;
     var rows = false;
+    var commands = false;
     var output: ?[]const u8 = null;
     for (args) |arg| {
         if (std.mem.startsWith(u8, arg, "--rung=")) {
@@ -181,6 +182,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             part_stage = std.meta.stringToEnum(@import("names.zig").Stage, arg["--stage=".len..]) orelse return error.UnknownRung;
         } else if (std.mem.eql(u8, arg, "--rows")) {
             rows = true;
+        } else if (std.mem.eql(u8, arg, "--commands")) {
+            commands = true;
         } else if (std.mem.startsWith(u8, arg, "--ranks=")) {
             ranks = try @import("score.zig").Ranks.parse(arg["--ranks=".len..]);
         } else if (std.mem.eql(u8, arg, "--all")) {
@@ -226,6 +229,10 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     if (slow) {
         if (score or compare or plan or roots.items.len != 1) return error.ExpectedOneLedger;
         return @import("slow.zig").run(a, io, roots.items[0], top orelse 20, w);
+    }
+    if (commands) {
+        if (score or roots.items.len != 3) return error.ExpectedBlazeLedgerAndOutput;
+        return @import("commands.zig").run(a, io, roots.items[0], roots.items[1], roots.items[2], try @import("../project/files.zig").corpus(a), ranks orelse .{ .last = 30 }, w);
     }
     if (ranks != null and (!score or all)) return error.RanksRequireScore;
     if ((since != null or seconds != null) and !score) return error.PartialRequiresScore;
@@ -502,6 +509,7 @@ test {
     _ = @import("graph.zig");
     _ = @import("score.zig");
     _ = @import("compare.zig");
+    _ = @import("commands.zig");
     _ = @import("rows.zig");
     _ = @import("plan.zig");
     _ = @import("parts.zig");

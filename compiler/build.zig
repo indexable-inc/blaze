@@ -50,9 +50,11 @@ fn buildBlaze(b: *std.Build) void {
     b.step("ladder", "Score the front end over a directory of crates").dependOn(&try_.step);
     const split = b.addExecutable(.{ .name = "split", .root_module = b.createModule(.{ .root_source_file = b.path("tools/split/main.zig"), .target = b.graph.host, .optimize = .safe }) });
     // One LLVM thread needs 2 min for it.
-    const ladder = if (target.result.os.tag == .macos) splitLadder(b, target, split) else ladderTool(b, target, "blaze-ladder", .safe);
+    const ladder = if (target.result.os.tag == .macos) splitTool(b, target, split, "blaze-ladder", "src/ladder_main.zig") else ladderTool(b, target, "blaze-ladder", .safe);
     const score_step = b.step("ladder-score", "Install the optimised, checked ladder that tools/round.sh runs");
     score_step.dependOn(&b.addInstallArtifact(ladder, .{}).step);
+    const user = if (target.result.os.tag == .macos) splitTool(b, target, split, "blaze-user", "src/main.zig") else b.addExecutable(.{ .name = "blaze-user", .root_module = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = .safe, .link_libc = true }) });
+    b.step("user", "Install the optimised, checked blaze that tools/commands.sh judges").dependOn(&b.addInstallArtifact(user, .{}).step);
 
     if (target.result.os.tag == .macos) {
         const worker = b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true }) });
@@ -165,16 +167,16 @@ fn ladderTool(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8,
     }) });
 }
 
-/// The same program as ladderTool(.safe), with LLVM at work on all parts at once. See tools/split.
-fn splitLadder(b: *std.Build, target: std.Build.ResolvedTarget, split: *std.Build.Step.Compile) *std.Build.Step.Compile {
+/// The same program as one of .safe, with LLVM at work on all parts at once. See tools/split.
+fn splitTool(b: *std.Build, target: std.Build.ResolvedTarget, split: *std.Build.Step.Compile, name: []const u8, root: []const u8) *std.Build.Step.Compile {
     const triple = target.query.zigTriple(b.allocator) catch @panic("OOM");
     // Without a program to write, Zig stops before LLVM, 5 s in. It writes the module only when its own cache has no
     // answer, so the cache is a new directory each time.
     const front = b.addSystemCommand(&.{ b.graph.zig_exe, "build-exe", "-Osafe", "-lc", "-fno-emit-bin", "-target", triple });
-    front.addPrefixedFileArg("-Mroot=", b.path("src/ladder_main.zig"));
+    front.addPrefixedFileArg("-Mroot=", b.path(root));
     front.addArg("--cache-dir");
     _ = front.addOutputDirectoryArg("cache");
-    const whole = front.addPrefixedOutputFileArg("--verbose-llvm-bc=", "ladder.bc");
+    const whole = front.addPrefixedOutputFileArg("--verbose-llvm-bc=", b.fmt("{s}.bc", .{name}));
     // It names one source file of many.
     front.has_side_effects = true;
     const parts = 10;
@@ -182,13 +184,13 @@ fn splitLadder(b: *std.Build, target: std.Build.ResolvedTarget, split: *std.Buil
     run.addFileArg(whole);
     const dir = run.addOutputDirectoryArg("parts");
     run.addArgs(&.{ b.fmt("--parts={d}", .{parts}), "--inline=300" });
-    const exe = b.addExecutable(.{ .name = "blaze-ladder", .root_module = b.createModule(.{ .target = target, .optimize = .safe, .link_libc = true }) });
+    const exe = b.addExecutable(.{ .name = name, .root_module = b.createModule(.{ .target = target, .optimize = .safe, .link_libc = true }) });
     exe.link_gc_sections = true;
     for (0..parts) |i| {
         // The module names the processor's features itself.
         const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-O3", "-Wno-override-module", "-target", triple, "-c", "-o" });
         cc.setName(b.fmt("optimise part {d}", .{i}));
-        exe.root_module.addObjectFile(cc.addOutputFileArg(b.fmt("ladder{d}.o", .{i})));
+        exe.root_module.addObjectFile(cc.addOutputFileArg(b.fmt("{s}{d}.o", .{ name, i })));
         cc.addFileArg(dir.path(b, b.fmt("{d}.bc", .{i})));
     }
     return exe;
