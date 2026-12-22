@@ -194,3 +194,22 @@ test "rust.flow coroutine is Send for the lifetimes that it captured" {
         .{ {}, "fn f<'a>(y:Iv<&'a u8,&'a u8>,z:&'a u8) {send(async move {let x=make(z); tick().await; use_(x); use_(y)})}" ++ tasks ++ kinds ++ impls, 1 },
     });
 }
+
+test "rust.flow coroutine is Send when a projection in what it holds stands for something that is" {
+    const items =
+        \\ trait It{type V;} trait Kn:It{type K;} impl<P:?S+It<V=R<T,E>>,T,E> Kn for P{type K=T;} fn mk<T>()->T{loop{}} struct Bx<P:?S>(*const P);
+        \\ struct Hd<P:?S+Kn>(R<P::K,u8>,*const P); unsafe impl<P:?S+Kn> Send for Hd<P> where P::K:Send{}
+        \\ impl<P:?S+It> It for Bx<P>{type V=P::V;} trait Az{} impl It for dyn Az{type V=R<u8,u8>;}
+    ;
+    // What rustc 1.102 says of each, in edition 2024.
+    try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f() {send(async {let x=mk::<Hd<dyn It<V=R<u8,u8>>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
+        .{ "fn f() {send(async {let x=mk::<Hd<Bx<dyn It<V=R<u8,u8>>>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
+        .{ "fn f() {send(async {let x=mk::<Hd<dyn It<V=R<N,u8>>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
+    });
+    // The impl is only for an object that lives for ever, which nobody outside knows of a local.
+    try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{
+        .{ {}, "fn f() {send(async {let x=mk::<Hd<dyn Az>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
+        .{ {}, "fn f() {send(async {let x=mk::<Hd<Bx<dyn Az>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
+    });
+}
