@@ -4,6 +4,8 @@
 //! still in it, and a local that was moved out whole holds nothing.
 const std = @import("std");
 const g = @import("graph.zig");
+const order = @import("order.zig");
+const Next = order.Next;
 const ty = @import("../types/ty.zig");
 const query = @import("../types/query.zig");
 const Def = @import("../ids.zig").Def;
@@ -82,6 +84,16 @@ fn types(a: A, ts: ty.Types, b: *const g.Body, captures: anytype) !ty.List {
     return ts.list(args);
 }
 
+/// Adds `from` to `into`, and says whether anything was new.
+fn join(into: *Set, from: Set) bool {
+    var new: Set.MaskInt = 0;
+    for (into.masks[0 .. (into.bit_length + @bitSizeOf(Set.MaskInt) - 1) / @bitSizeOf(Set.MaskInt)], from.masks) |*to, bits| {
+        new |= bits & ~to.*;
+        to.* |= bits;
+    }
+    return new != 0;
+}
+
 /// `live` in a row is what a block needs on entry. The others are what it is entered with.
 const Scan = struct {
     b: *const g.Body,
@@ -89,48 +101,43 @@ const Scan = struct {
     row: Row,
 
     fn solve(s: *Scan, a: A) !void {
-        const n = s.rows.len;
-        const seen = try a.alloc(bool, n);
+        var work: order.Worklist = try .init(a, s.b);
+        const seen = try a.alloc(bool, s.rows.len);
         @memset(seen, false);
         seen[0] = true;
+        work.push(.entry);
+        while (work.pop()) |block| {
+            const i = @backingInt(block);
+            s.enter(i);
+            s.forward(i);
+            const written = s.leave(i);
+            var next: Next = .{ .b = s.b, .t = s.b.blocks[i].terminator };
+            while (next.next()) |to| {
+                const j = @backingInt(to);
+                const into = &s.rows[j];
+                var changed = join(&into.stored, s.row.stored);
+                changed = join(&into.borrowed, s.row.borrowed) or changed;
+                // Only this edge has what the terminator writes.
+                if (written) |w| if (w.to == to and !into.stored.isSet(w.local)) {
+                    into.stored.set(w.local);
+                    changed = true;
+                };
+                if (changed or !seen[j]) work.push(to);
+                seen[j] = true;
+            }
+        }
         var again = true;
         while (again) {
             again = false;
-            for (0..n) |i| {
-                if (!seen[i]) continue;
-                s.enter(i);
-                s.forward(i);
-                var next: Next = .{ .b = s.b, .t = s.b.blocks[i].terminator };
-                while (next.next()) |to| {
-                    s.leave(i, to);
-                    const j = @backingInt(to);
-                    const into = &s.rows[j];
-                    const before = into.stored.count() + into.borrowed.count();
-                    into.stored.setUnion(s.row.stored);
-                    into.borrowed.setUnion(s.row.borrowed);
-                    if (!seen[j] or before != into.stored.count() + into.borrowed.count()) again = true;
-                    seen[j] = true;
-                    // The edges differ in what the terminator writes.
-                    s.enter(i);
-                    s.forward(i);
-                }
-            }
-        }
-        again = true;
-        while (again) {
-            again = false;
-            var i = n;
-            while (i != 0) {
-                i -= 1;
-                if (!seen[i]) continue;
+            var at = work.order.len;
+            while (at != 0) {
+                at -= 1;
+                const i = @backingInt(work.order[at]);
                 s.row.live.unsetAll();
                 var next: Next = .{ .b = s.b, .t = s.b.blocks[i].terminator };
                 while (next.next()) |to| s.row.live.setUnion(s.rows[@backingInt(to)].live);
                 s.backward(i);
-                if (s.row.live.eql(s.rows[i].live)) continue;
-                again = true;
-                s.rows[i].live.unsetAll();
-                s.rows[i].live.setUnion(s.row.live);
+                if (join(&s.rows[i].live, s.row.live)) again = true;
             }
         }
     }
@@ -160,22 +167,23 @@ const Scan = struct {
         };
     }
 
-    /// What the end of block `i` does on its way to `to`.
-    fn leave(s: *Scan, i: usize, to: g.Block) void {
+    /// What the end of block `i` does on every way out, and the local that it writes on one of them.
+    fn leave(s: *Scan, i: usize) ?struct { to: g.Block, local: usize } {
         switch (s.b.blocks[i].terminator) {
             .call => |x| {
                 s.operand(x.callee);
                 for (s.b.operands[x.args.start..][0..x.args.len]) |op| s.operand(op);
-                if (x.target == to) s.row.stored.set(@backingInt(x.dest.local));
+                return if (x.target) |to| .{ .to = to, .local = @backingInt(x.dest.local) } else null;
             },
             .yield => |x| {
                 s.operand(x.value);
-                if (x.resume_at == to) s.row.stored.set(@backingInt(x.resume_arg.local));
+                return .{ .to = x.resume_at, .local = @backingInt(x.resume_arg.local) };
             },
             .switch_int => |x| s.operand(x.value),
             .assert => |x| s.operand(x.cond),
             else => {},
         }
+        return null;
     }
 
     /// A value moved out whole leaves nothing, unless a borrow can still reach where it was.
@@ -261,33 +269,5 @@ const Scan = struct {
             },
             else => {},
         }
-    }
-};
-
-/// The blocks that a terminator leads to.
-const Next = struct {
-    b: *const g.Body,
-    t: g.Terminator,
-    at: usize = 0,
-
-    fn next(n: *Next) ?g.Block {
-        while (true) {
-            const i = n.at;
-            n.at += 1;
-            const found: ?g.Block = switch (n.t) {
-                .goto => |to| if (i == 0) to else return null,
-                .switch_int => |x| if (i < x.targets.len) n.b.targets[x.targets.start + i].block else if (i == x.targets.len) x.otherwise else return null,
-                inline .drop, .assert => |x| if (i == 0) x.target else if (i == 1) cleanup(x.unwind) else return null,
-                .call => |x| if (i == 0) x.target else if (i == 1) cleanup(x.unwind) else return null,
-                .yield => |x| if (i == 0) x.resume_at else if (i == 1) x.on_drop else return null,
-                .false_edge => |x| if (i == 0) x.real else if (i == 1) x.imaginary else return null,
-                .false_unwind => |x| if (i == 0) x.real else if (i == 1) cleanup(x.unwind) else return null,
-                .return_, .canceled, .unwind_resume, .unwind_terminate, .unreachable_, .tail_call => return null,
-            };
-            if (found) |to| return to;
-        }
-    }
-    fn cleanup(u: g.Unwind) ?g.Block {
-        return if (u == .cleanup) u.cleanup else null;
     }
 };

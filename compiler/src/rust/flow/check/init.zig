@@ -3,6 +3,7 @@
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
+const Worklist = @import("../order.zig").Worklist;
 const ty = @import("../../types/ty.zig");
 const Key = @import("../paths.zig").Key;
 const Origin = @import("../../body/hir.zig").Origin;
@@ -22,8 +23,6 @@ const Word = struct {
     }
 };
 
-const Status = enum { unseen, queued, visited };
-
 // Field ids follow local ids. Only paths that can move need a bit.
 // The active sibling lists are scratch for one transfer, so restoring a
 // subtree visits moved descendants, never every sibling of every assignment.
@@ -36,6 +35,8 @@ const Path = struct {
 const Paths = struct {
     ids: IdMap(Key, g.Local) = .empty,
     nodes: []Path = &.{},
+    /// Every node whose links one transfer has set.
+    touched: std.DynamicBitSetUnmanaged = .{},
 
     fn intern(self: *Paths, a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, p: g.Place) !void {
         var id = p.local;
@@ -74,12 +75,14 @@ const Paths = struct {
         }
     }
 
-    fn activate(self: Paths, start: g.Local, root_count: usize) void {
+    fn activate(self: *Paths, start: g.Local, root_count: usize) void {
         var id = start;
         while (@backingInt(id) >= root_count) {
             const node = &self.nodes[@backingInt(id)];
             const parent = &self.nodes[@backingInt(node.parent)];
             if (parent.first == id or node.prev != .ret) break;
+            self.touched.set(@backingInt(id));
+            self.touched.set(@backingInt(node.parent));
             node.next = parent.first;
             if (parent.first != .ret) self.nodes[@backingInt(parent.first)].prev = id;
             parent.first = id;
@@ -98,11 +101,9 @@ const Analysis = struct {
     state: []Word,
     /// The obligation words before a switch narrows them for one edge.
     saved: []Word,
-    status: []Status,
-    queue: []g.Block,
-    head: usize = 0,
-    tail: usize = 0,
-    count: usize = 0,
+    /// By block, whether control reaches it.
+    seen: []bool,
+    work: Worklist,
     origin: Origin,
     fault: ?Fault = null,
     reporting: bool = false,
@@ -122,17 +123,13 @@ const Analysis = struct {
     }
     fn flow(self: *Analysis, target: g.Block, len: usize) void {
         if (self.reporting) return;
-        const status = &self.status[@backingInt(target)];
-        var changed = status.* == .unseen;
+        const seen = &self.seen[@backingInt(target)];
+        var changed = !seen.*;
+        seen.* = true;
         for (self.input(target)[0..len], self.state[0..len]) |*dest, src| {
             if (dest.join(src)) changed = true;
         }
-        if (!changed or status.* == .queued) return;
-        status.* = .queued;
-        self.queue[self.tail] = target;
-        self.tail += 1;
-        if (self.tail == self.queue.len) self.tail = 0;
-        self.count += 1;
+        if (changed) self.work.push(target);
     }
 
     fn unwind(self: *Analysis, action: g.Unwind) void {
@@ -355,10 +352,14 @@ const Analysis = struct {
     fn transfer(self: *Analysis, id: g.Block) !void {
         @memcpy(self.state, self.input(id));
         if (self.paths.nodes.len != 0) {
-            for (self.paths.nodes) |*node| node.* = .{ .parent = node.parent };
-            for (self.body.locals.len..self.paths.nodes.len) |i| {
-                const path: g.Local = @fromBackingInt(@as(u32, @intCast(i)));
-                if (self.moved(path)) self.paths.activate(path, self.body.locals.len);
+            var touched = self.paths.touched.iterator(.{});
+            while (touched.next()) |i| self.paths.nodes[i] = .{ .parent = self.paths.nodes[i].parent };
+            self.paths.touched.unsetAll();
+            const first = self.body.locals.len;
+            for (self.state[first >> 6 .. std.math.divCeil(usize, self.paths.nodes.len, 64) catch unreachable], first >> 6..) |w, i| {
+                var bits = w.moved;
+                if (i == first >> 6) bits &= ~@as(u64, 0) << @truncate(first);
+                while (bits != 0) : (bits &= bits - 1) self.paths.activate(@fromBackingInt(@as(u32, @intCast(i * 64 + @ctz(bits)))), first);
             }
         }
         const block = &self.body.blocks[@backingInt(id)];
@@ -471,6 +472,7 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
     var paths: Paths = .{};
     defer paths.ids.deinit(a);
     defer a.free(paths.nodes);
+    defer paths.touched.deinit(a);
     if (b.projections.len != 0) {
         for (b.statements) |stmt| try paths.collect(a, ts, b, stmt);
         for (b.blocks) |*block| try paths.collect(a, ts, b, block.terminator);
@@ -478,6 +480,7 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
         if (paths.ids.count() != 0) {
             paths.nodes = try a.alloc(Path, b.locals.len + paths.ids.count());
             @memset(paths.nodes, .{});
+            paths.touched = try .initEmpty(a, paths.nodes.len);
             var it = paths.ids.iterator();
             while (it.next()) |entry| paths.nodes[@backingInt(entry.value_ptr.*)].parent = @fromBackingInt(entry.key_ptr.parent);
         }
@@ -486,16 +489,16 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
     const inputs = try a.alloc(Word, std.math.mul(usize, n, width) catch return error.OutOfMemory);
     defer a.free(inputs);
     @memset(inputs, .{});
-    const status = try a.alloc(Status, n);
-    defer a.free(status);
-    @memset(status, .unseen);
+    const seen = try a.alloc(bool, n);
+    defer a.free(seen);
+    @memset(seen, false);
     const state = try a.alloc(Word, width);
     defer a.free(state);
     const saved = try a.alloc(Word, plan.width());
     defer a.free(saved);
     @memset(state, .{ .unavailable = ~@as(u64, 0) });
-    const queue = try a.alloc(g.Block, n);
-    defer a.free(queue);
+    var scratch: std.heap.ArenaAllocator = .init(a);
+    defer scratch.deinit();
     var analysis: Analysis = .{
         .plan = plan,
         .ts = ts,
@@ -504,8 +507,8 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
         .inputs = inputs,
         .state = state,
         .saved = saved,
-        .queue = queue,
-        .status = status,
+        .seen = seen,
+        .work = try .init(scratch.allocator(), b),
         .origin = b.blocks[0].origin,
     };
 
@@ -515,21 +518,14 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
         if (!plan.consumes) plan.arrive(state, l);
     }
     analysis.edge(.entry);
-    while (analysis.count != 0) {
-        const id = queue[analysis.head];
-        analysis.head += 1;
-        if (analysis.head == n) analysis.head = 0;
-        analysis.count -= 1;
-        status[@backingInt(id)] = .visited;
-        try analysis.transfer(id);
-    }
+    while (analysis.work.pop()) |id| try analysis.transfer(id);
     // An additional predecessor can change E0381 to E0382. Only revisit
     // rejected bodies, in stable block order, after all loops converge.
     if (analysis.fault == null) return null;
     analysis.reporting = true;
     analysis.fault = null;
-    for (status, 0..) |s, i| {
-        if (s == .unseen) continue;
+    for (seen, 0..) |reached, i| {
+        if (!reached) continue;
         try analysis.transfer(@fromBackingInt(@as(u32, @intCast(i))));
         if (analysis.fault) |fault| return fault;
     }
