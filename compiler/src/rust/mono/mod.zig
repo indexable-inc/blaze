@@ -406,10 +406,12 @@ pub const Queue = struct {
         };
         if (depth >= 128) return error.ConstantDepth;
         const body = try self.graph(try .closed(self, d, T.no_args));
-        const image = try self.run(body, T.no_args, depth + 1);
         const t = try self.represent(body.locals[0].ty, T.no_args);
         const writable = mutable or !try self.frozen(t);
-        if (thread) try self.pool.threadLocal(d, t, image, writable) else try self.pool.static(d, image, writable);
+        if (thread) return self.pool.threadLocal(d, t, try self.run(body, T.no_args, depth + 1), writable);
+        const shape = try self.layout.get(t);
+        try self.pool.begin(d, shape.size, shape.alignment, writable);
+        try self.pool.end(d, self.run(body, T.no_args, depth + 1));
     }
 
     /// Whether a shared reference to a value of `t` rules out writes to it.
