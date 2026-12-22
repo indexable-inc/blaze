@@ -1117,8 +1117,8 @@ pub fn Solver(comptime Q: type) type {
             const found = try s.expandOnly(try instantiate(s, written, true), goals) orelse return null;
             if (found.value) |value| {
                 // An associated type that waits, as in `fn(&mut C, C::Pixel)`, and every lifetime are for the goal itself, which stays.
-                const expected = try s.spread(try fold.erase(s.ts, found.expected), goals) orelse return null;
-                const actual = try s.spread(try fold.erase(s.ts, value), goals) orelse return null;
+                const expected = try s.spread(try fold.erase(s.ts, found.expected), goals, .refuse) orelse return null;
+                const actual = try s.spread(try fold.erase(s.ts, value), goals, .refuse) orelse return null;
                 if (!try eq(s.table, expected, actual)) return null;
             }
             goals.shrinkRetainingCapacity(had);
