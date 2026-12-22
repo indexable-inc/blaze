@@ -32,7 +32,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         // Non-const impls cannot supply a const candidate. Only compiler
         // generated impls remain after the explicit impl search.
         if (lang == .clone) switch (k) {
-            .tuple, .closure, .fn_ptr, .fn_def, .pattern => return error.ConstBuiltinClone,
+            .tuple, .closure, .coroutine_closure, .fn_ptr, .fn_def, .pattern => return error.ConstBuiltinClone,
             .infer => return maybe,
             else => return null,
         };
@@ -90,7 +90,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             .prim => |v| return check(v != .str, goal),
             .arbitrary_int, .fn_ptr, .fn_def, .ptr => return yes,
             .ref => |r| return check(r.mutability == .not, goal),
-            .tuple, .array, .closure, .pattern => return structural(s, .{ .tr = tr }, k),
+            .tuple, .array, .closure, .coroutine_closure, .pattern => return structural(s, .{ .tr = tr }, k),
             .infer => |v| return if (v.kind == .general) maybe else yes,
             else => return null,
         },
