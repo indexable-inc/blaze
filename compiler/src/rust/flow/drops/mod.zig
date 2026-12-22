@@ -1,38 +1,32 @@
-//! The builder schedules potential drops, including cleanup and overwrite.
-//! Each flag belongs to a storage location. A call initializes its destination
-//! only on the normal edge. A destructor consumes its value even when it unwinds.
+//! Decides what each scheduled drop of a built body ends. One rule covers whole
+//! values, fields, elements, enum payloads and the contents of a box: every part
+//! that some move takes is a node, and the analysis knows at each point whether
+//! the node may be live and whether it may be gone. A drop of a node that is
+//! always live runs, one that is never live disappears, and only a node that
+//! can be either has a flag. A destructor consumes its value even when it
+//! unwinds, and a call initializes its destination only on the normal edge.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const ty = @import("../../types/ty.zig");
+const types = @import("../../types/mod.zig");
+const paths = @import("../paths.zig");
 const Origin = @import("../../body/hir.zig").Origin;
-const A = std.mem.Allocator;
-
 const Facts = @import("../build/facts.zig").Facts;
+const A = std.mem.Allocator;
+const Key = paths.Key;
+const none = std.math.maxInt(u32);
 
-pub fn elaborate(a: A, ts: ty.Types, b: *const g.Body) !g.Body {
-    return lower(a, ts, b, null);
-}
-
-pub fn elaborateWithFacts(a: A, ts: ty.Types, b: *const g.Body, facts: Facts) !g.Body {
-    return lower(a, ts, b, facts);
-}
-
-fn lower(a: A, ts: ty.Types, b: *const g.Body, facts: ?Facts) !g.Body {
+/// `q` is null for a body without items.
+pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts) !g.Body {
     if (b.phase != .built) return error.ExpectedBuiltBody;
     var rewrite = false;
     var drops = false;
-    var suspended = facts != null and (facts.?.context != null or facts.?.generator);
+    var suspended = facts.context != null or facts.generator;
     for (b.blocks) |block| switch (block.terminator) {
         .false_edge, .false_unwind => rewrite = true,
-        .drop => |d| {
-            if (facts == null and d.place.path.len != 0) return error.GapProjectedDrop;
-            drops = true;
-        },
-        .yield => if (facts == null) {
-            return error.GapCoroutineTransform;
-        } else {
-            suspended = true;
-        },
+        .drop => drops = true,
+        .yield => suspended = true,
         .assert, .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .call, .tail_call, .asm_ => {},
     };
     for (b.statements) |stmt| switch (stmt) {
@@ -46,27 +40,24 @@ fn lower(a: A, ts: ty.Types, b: *const g.Body, facts: ?Facts) !g.Body {
     var out = b.*;
     out.phase = if (suspended) .checked else .lowered;
     out.annotations = &.{};
-    if (!drops and !rewrite) return out;
+    var s = Pass(@TypeOf(q)){ .a = a, .ts = ts, .solver = if (@TypeOf(q) == @TypeOf(null)) {} else .{ .q = q }, .b = b, .facts = facts };
+    if (!drops and !rewrite) return s.audited(out);
 
-    var s = Pass{ .a = a, .b = b, .linear = if (facts) |f| f.linear else .{} };
-    try s.operands.appendSlice(a, b.operands);
     try s.blocks.resize(a, b.blocks.len);
     try s.stmts.ensureTotalCapacity(a, b.statements.len);
     try s.origins.ensureTotalCapacity(a, b.statements.len);
-    for (b.blocks, 0..) |block, i| {
-        const start = s.cursor();
-        // The builder emits a distinct loop header, never a backedge to entry.
-        if (i == 0 and drops) try s.setup(ts, facts);
-        const r = block.statements;
-        for (b.statements[r.start..][0..r.len], b.statement_origins[r.start..][0..r.len]) |stmt, o| try s.statement(stmt, o);
-        var term = block.terminator;
-        try s.terminator(&term, block.origin);
-        const span = s.since(start);
-        if (drops) try s.split(&term, block);
-        s.blocks.items[i] = .{ .statements = span, .terminator = term, .origin = block.origin, .cleanup = block.cleanup };
-    }
     if (drops) {
-        out.projections = s.paths_table.projections.items;
+        try s.operands.appendSlice(a, b.operands);
+        try s.projections.appendSlice(a, b.projections);
+        try s.targets.appendSlice(a, b.targets);
+        try s.locals.appendSlice(a, b.locals);
+        try s.collect();
+        try s.solve();
+        try s.assignFlags();
+    }
+    for (b.blocks, 0..) |block, i| try s.lowerBlock(block, i);
+    if (drops) {
+        out.projections = s.projections.items;
         out.targets = s.targets.items;
         out.operands = s.operands.items;
         out.locals = s.locals.items;
@@ -74,302 +65,398 @@ fn lower(a: A, ts: ty.Types, b: *const g.Body, facts: ?Facts) !g.Body {
     out.statements = s.stmts.items;
     out.statement_origins = s.origins.items;
     out.blocks = s.blocks.items;
-    return out;
+    return s.audited(out);
 }
 
 const Node = struct {
-    children: g.Range = .{},
-    /// Variants of an enum that a move takes apart.
-    opened: g.Range = .{},
-    leaves: g.Range = .{},
-    tracked: bool = false,
-};
-/// Without glue only a contextual drop ends it. The flag of an enum says that it is whole. Those of its opened payloads say
-/// what is left after a move took it apart, so they start clear.
-const Leaf = struct { place: g.Place, flag: g.Local, glue: bool, contextual: bool = false, payload: bool = false };
-const Opened = struct { variant: u32, fields: g.Range };
-/// What a move takes, and the enums it goes through on the way, outermost first.
-const Target = struct {
-    leaves: g.Range = .{},
-    crossed: [64]struct { whole: g.Local, fields: g.Range } = undefined,
-    count: usize = 0,
+    place: g.Place,
+    t: ty.Ty,
+    parent: u32,
+    first: u32 = none,
+    next: u32 = none,
+    /// Its bit, then the end of the bits below it: parts are numbered in preorder.
+    bit: u32 = 0,
+    end: u32 = 0,
+    flag: ?g.Local = null,
+    /// A binding in scope ends this value as a whole, so nothing below it has a node.
+    whole: bool = false,
 };
 
-/// Each structural subtree covers a contiguous range of flags in field order.
-const Paths = struct {
-    nodes: std.ArrayList(Node) = .empty,
-    leaves: std.ArrayList(Leaf) = .empty,
-    projections: std.ArrayList(g.Projection) = .empty,
-    opened: std.ArrayList(Opened) = .empty,
-    /// By enum: the variants that some move of this body goes into.
-    taken: @import("../../map.zig").Map(ty.Ty, std.ArrayList(u32)) = .empty,
+/// May be live, may be gone, and may have been taken without what is around it.
+const Word = struct {
+    live: u64 = 0,
+    gone: u64 = 0,
+    split: u64 = 0,
 
-    fn init(s: *Paths, a: A, b: *const g.Body) !void {
-        try s.projections.appendSlice(a, b.projections);
-        try s.nodes.appendNTimes(a, .{}, b.locals.len);
+    fn join(self: *Word, src: Word) bool {
+        const old = self.*;
+        self.live |= src.live;
+        self.gone |= src.gone;
+        self.split |= src.split;
+        return old.live != self.live or old.gone != self.gone or old.split != self.split;
     }
+};
+/// What a run of events does to the words it touches.
+const Effect = struct { touched: u64 = 0, live: u64 = 0, split: u64 = 0 };
 
-    fn take(s: *Paths, a: A, b: *const g.Body, p: g.Place) !void {
-        var t = b.locals[@backingInt(p.local)].ty;
-        for (b.projection(p)) |x| switch (x) {
-            .field => |f| t = f.ty,
-            .downcast => |v| {
-                const list = try s.taken.getOrPut(a, t);
-                if (!list.found_existing) list.value_ptr.* = .empty;
-                if (std.mem.indexOfScalar(u32, list.value_ptr.items, v) == null) try list.value_ptr.append(a, v);
-            },
-            .deref, .index, .constant_index, .subslice => return,
-        };
-    }
+const Kind = enum { move, write };
+const Found = struct { node: u32 = none, below: bool = false };
+/// Where a drop continues. The panic edge is that of the last part.
+const Exit = struct { target: g.Block, unwind: g.Unwind };
 
-    fn track(s: *Paths, a: A, ts: ty.Types, b: *const g.Body, facts: ?Facts, l: g.Local) ![]const Leaf {
-        const i = @backingInt(l);
-        if (s.nodes.items[i].tracked) return &.{};
-        var stack: [64]g.Projection = undefined;
-        const start = s.leaves.items.len;
-        try s.descend(a, ts, facts, b.locals.len, i, l, b.locals[i].ty, &stack, 0, false);
-        return s.leaves.items[start..];
-    }
+fn Pass(comptime Q: type) type {
+    return struct {
+        a: A,
+        ts: ty.Types,
+        b: *const g.Body,
+        facts: Facts,
+        phase: enum { collect, solve, emit } = .collect,
 
-    fn descend(s: *Paths, a: A, ts: ty.Types, facts: ?Facts, base: usize, node: usize, l: g.Local, t: ty.Ty, stack: *[64]g.Projection, depth: usize, payload: bool) anyerror!void {
-        const start = s.leaves.items.len;
-        var current: Node = .{ .tracked = true };
-        const unit = if (facts) |f| f.linear.unit(t) and f.behavior.get(t) == .move else false;
-        const elements = if (facts) |f| (if (unit) null else f.parts(ts, t)) else null;
-        const glue = elements == null and ((depth == 0 and !unit) or (facts != null and try needsDrop(ts, facts.?, t)));
-        if (elements) |list| {
-            if (depth >= stack.len) return error.GapAggregateDropDepth;
-            current.children = try s.each(a, ts, facts, base, l, list, stack, depth, payload);
-        } else if (glue or unit) {
-            const p: g.Place = .{ .local = l, .path = .{ .start = @intCast(s.projections.items.len), .len = @intCast(depth) } };
-            try s.projections.appendSlice(a, stack[0..depth]);
-            const flag = std.math.cast(u32, base + start) orelse return error.TooManyDropFlags;
-            try s.leaves.append(a, .{ .place = p, .flag = @fromBackingInt(flag), .glue = glue, .payload = payload });
-            if (glue and facts != null and !facts.?.linear.holds(t)) if (s.taken.get(t)) |variants| {
-                if (depth + 1 >= stack.len) return error.GapAggregateDropDepth;
-                var rows: std.ArrayList(Opened) = .empty;
-                for (variants.items) |v| {
-                    const info = facts.?.variants.get(.{ .t = t, .index = v }) orelse return error.GapVariantDropFields;
-                    stack[depth] = .{ .downcast = v };
-                    try rows.append(a, .{ .variant = v, .fields = try s.each(a, ts, facts, base, l, info.elems, stack, depth + 1, true) });
+        roots: []u32 = &.{},
+        ids: IdMap(Key, u32) = .empty,
+        nodes: std.ArrayList(Node) = .empty,
+        /// The node of each bit.
+        order: []u32 = &.{},
+        width: usize = 0,
+        /// The state at the start of each block, block by block.
+        inputs: []Word = &.{},
+        state: []Word = &.{},
+        effect: []Effect = &.{},
+        flags: usize = 0,
+        fields_of: IdMap(struct { t: ty.Ty, variant: u32 }, []const ty.Arg) = .empty,
+        solver: if (Q == @TypeOf(null)) void else struct { q: Q, made: ?*Solver = null },
+
+        values: [2]g.Operand = undefined,
+        origin: Origin = undefined,
+        cleanup: bool = false,
+        resume_block: ?g.Block = null,
+
+        operands: std.ArrayList(g.Operand) = .empty,
+        projections: std.ArrayList(g.Projection) = .empty,
+        locals: std.ArrayList(g.LocalInfo) = .empty,
+        blocks: std.ArrayList(g.BlockInfo) = .empty,
+        stmts: std.ArrayList(g.Statement) = .empty,
+        origins: std.ArrayList(Origin) = .empty,
+        targets: std.ArrayList(g.Target) = .empty,
+
+        const S = @This();
+        const Solver = types.solve.Solver(Q);
+
+        /// Tests check every body here, also one that ends nothing.
+        fn audited(s: *S, out: g.Body) !g.Body {
+            if (!@import("builtin").is_test) return out;
+            const audit = @import("audit.zig");
+            for (s.nodes.items) |node| if (node.whole) {
+                audit.skip(.drop_with);
+                return out;
+            };
+            try audit.run(s, &out, s.b.locals.len);
+            return out;
+        }
+
+        // The nodes.
+
+        fn collect(s: *S) !void {
+            s.roots = try s.a.alloc(u32, s.b.locals.len);
+            @memset(s.roots, none);
+            for (s.b.blocks) |block| if (block.terminator == .drop) {
+                const l = block.terminator.drop.place.local;
+                if (s.roots[@backingInt(l)] != none) continue;
+                s.roots[@backingInt(l)] = @intCast(s.nodes.items.len);
+                try s.nodes.append(s.a, .{ .place = .of(l), .t = s.b.locals[@backingInt(l)].ty, .parent = none });
+            };
+            // A contextual drop comes first, because no part below it is a node.
+            for ([_]bool{ true, false }) |contextual| for (s.b.blocks) |block| {
+                if (block.terminator != .drop or (block.terminator.drop.with != null) != contextual) continue;
+                const found = try s.find(block.terminator.drop.place, true);
+                if (contextual and found.node != none) s.nodes.items[found.node].whole = true;
+            };
+            for (s.b.statements, s.b.statement_origins) |stmt, o| try s.uses(stmt, o);
+            for (s.b.blocks) |block| try s.used(block.terminator, block.origin);
+
+            const n = s.nodes.items.len;
+            s.order = try s.a.alloc(u32, n);
+            s.width = std.math.divCeil(usize, n, 64) catch unreachable;
+            var bit: u32 = 0;
+            for (s.roots) |root| {
+                var id = root;
+                while (id != none) {
+                    const node = &s.nodes.items[id];
+                    node.bit = bit;
+                    s.order[bit] = id;
+                    bit += 1;
+                    if (node.first != none) {
+                        id = node.first;
+                        continue;
+                    }
+                    while (true) {
+                        const done = &s.nodes.items[id];
+                        done.end = bit;
+                        id = if (id == root) none else if (done.next != none) done.next else {
+                            id = done.parent;
+                            continue;
+                        };
+                        break;
+                    }
                 }
-                current.opened = .{ .start = @intCast(s.opened.items.len), .len = @intCast(rows.items.len) };
-                try s.opened.appendSlice(a, rows.items);
+            }
+        }
+
+        fn find(s: *S, p: g.Place, create: bool) !Found {
+            var id = s.roots[@backingInt(p.local)];
+            if (id == none) return .{};
+            for (s.b.projection(p), 1..) |step, len| {
+                const node = s.nodes.items[id];
+                if (node.whole) return .{ .node = id, .below = true };
+                const key = Key.of(s.ts, node.t, id, step) orelse return if (step == .subslice) error.GapSubsliceMove else .{};
+                if (s.ids.get(key)) |known| {
+                    id = known;
+                    continue;
+                }
+                if (!create) return .{};
+                const new = std.math.cast(u32, s.nodes.items.len) orelse return error.TooManyDropPaths;
+                try s.ids.put(s.a, key, new);
+                try s.nodes.append(s.a, .{
+                    .place = .{ .local = p.local, .path = .{ .start = p.path.start, .len = @intCast(len) } },
+                    .t = try g.stepType(s.ts, node.t, step),
+                    .parent = id,
+                    .next = node.first,
+                });
+                s.nodes.items[id].first = new;
+                id = new;
+            }
+            return .{ .node = id };
+        }
+
+        pub fn droppable(s: *const S, t: ty.Ty) bool {
+            if (s.facts.behavior.get(t)) |mode| return mode == .drop;
+            return switch (s.ts.get(t)) {
+                .prim, .arbitrary_int, .ref, .ptr, .fn_ptr, .fn_def => false,
+                .tuple => |tuple| for (s.ts.items(tuple.elems)) |elem| {
+                    if (s.droppable(elem.term())) break true;
+                } else false,
+                .array => |array| s.droppable(array.elem),
+                // The glue of the whole type decides, and it names what it cannot.
+                else => true,
             };
         }
-        current.leaves = .{ .start = @intCast(start), .len = @intCast(s.leaves.items.len - start) };
-        s.nodes.items[node] = current;
-    }
 
-    fn each(s: *Paths, a: A, ts: ty.Types, facts: ?Facts, base: usize, l: g.Local, list: ty.List, stack: *[64]g.Projection, depth: usize, payload: bool) !g.Range {
-        const fields = ts.items(list);
-        const first = s.nodes.items.len;
-        try s.nodes.appendNTimes(a, .{}, fields.len);
-        for (fields, 0..) |field, index| {
-            stack[depth] = .{ .field = .{ .index = @intCast(index), .ty = field.term() } };
-            try s.descend(a, ts, facts, base, first + index, l, field.term(), stack, depth + 1, payload);
+        // The state.
+
+        fn bitOf(s: *const S, comptime row: []const u8, bit: u32) bool {
+            return @field(s.state[bit / 64], row) >> @intCast(bit % 64) & 1 != 0;
         }
-        return .{ .start = @intCast(first), .len = @intCast(fields.len) };
-    }
-
-    fn needsDrop(ts: ty.Types, facts: Facts, t: ty.Ty) !bool {
-        if (facts.behavior.get(t)) |mode| return mode == .drop;
-        switch (ts.tag(t)) {
-            .prim, .ref, .ptr, .fn_ptr, .fn_def => return false,
-            else => return error.GapTupleFieldDropQuery,
+        fn dynamic(s: *const S, id: u32) bool {
+            const bit = s.nodes.items[id].bit;
+            return s.bitOf("live", bit) and s.bitOf("gone", bit);
         }
-    }
-
-    /// The node of a place, or the leaf that contains it.
-    fn at(s: *const Paths, p: g.Place) struct { tracked: bool, inside: bool, leaves: g.Range, children: g.Range } {
-        var node = s.nodes.items[@backingInt(p.local)];
-        var inside = false;
-        for (s.projections.items[p.path.start..][0..p.path.len]) |projection| {
-            inside = projection != .field or projection.field.index >= node.children.len;
-            if (inside) break;
-            node = s.nodes.items[node.children.start + projection.field.index];
+        /// Something below was taken on its own.
+        fn divided(s: *const S, id: u32) bool {
+            const node = s.nodes.items[id];
+            var it: Masks = .{ .at = node.bit + 1, .end = node.end };
+            while (it.next()) |m| if (s.state[m.word].split & m.bits != 0) return true;
+            return false;
         }
-        return .{ .tracked = node.tracked, .inside = inside, .leaves = node.leaves, .children = node.children };
-    }
 
-    fn affected(s: *const Paths, p: g.Place) ![]Leaf {
-        const found = try s.target(p);
-        return s.leaves.items[found.leaves.start..][0..found.leaves.len];
-    }
-
-    fn target(s: *const Paths, p: g.Place) !Target {
-        var node = s.nodes.items[@backingInt(p.local)];
-        var out: Target = .{};
-        if (!node.tracked) return out;
-        var within: ?g.Range = null;
-        for (s.projections.items[p.path.start..][0..p.path.len]) |projection| {
-            // Nothing below needs a drop.
-            if (node.leaves.len == 0) return out;
-            switch (projection) {
-                .downcast => |v| {
-                    if (within != null) return error.GapPartialDropFlag;
-                    const fields = for (s.opened.items[node.opened.start..][0..node.opened.len]) |row| {
-                        if (row.variant == v) break row.fields;
-                    } else return error.GapPartialDropFlag;
-                    if (out.count == out.crossed.len) return error.GapAggregateDropDepth;
-                    out.crossed[out.count] = .{ .whole = s.leaves.items[node.leaves.start].flag, .fields = fields };
-                    out.count += 1;
-                    within = fields;
-                },
-                .field => |f| {
-                    const fields = within orelse node.children;
-                    within = null;
-                    if (f.index >= fields.len) return error.GapPartialDropFlag;
-                    node = s.nodes.items[fields.start + f.index];
-                },
-                .deref, .index, .constant_index, .subslice => return error.GapPartialDropFlag,
-            }
-        }
-        out.leaves = node.leaves;
-        return out;
-    }
-};
-
-const Pass = struct {
-    a: A,
-    b: *const g.Body,
-    linear: Facts.Linear,
-    operands: std.ArrayList(g.Operand) = .empty,
-    paths_table: Paths = .{},
-    /// Collects what moves take apart, before any flag exists.
-    scanning: bool = false,
-    values: [2]g.Operand = undefined,
-    locals: std.ArrayList(g.LocalInfo) = .empty,
-    blocks: std.ArrayList(g.BlockInfo) = .empty,
-    stmts: std.ArrayList(g.Statement) = .empty,
-    origins: std.ArrayList(Origin) = .empty,
-    targets: std.ArrayList(g.Target) = .empty,
-
-    fn setup(s: *Pass, ts: ty.Types, facts: ?Facts) !void {
-        for (&s.values, 0..) |*op, i| {
-            const v = try ts.make(.{ .ct_int = .{ .ty = .bool, .w0 = @intCast(i), .w1 = 0, .w2 = 0, .w3 = 0 } });
-            op.* = .{ .constant = .{ .ty = .bool, .value = .{ .term = v } } };
-        }
-        try s.targets.appendSlice(s.a, s.b.targets);
-        try s.locals.appendSlice(s.a, s.b.locals);
-        try s.paths_table.init(s.a, s.b);
-        s.scanning = true;
-        for (s.b.statements, s.b.statement_origins) |st, o| try s.uses(st, o);
-        for (s.b.blocks) |block| try s.used(block.terminator, block.origin);
-        s.scanning = false;
-        for (s.b.blocks) |block| {
-            if (block.terminator != .drop) continue;
-            const l = block.terminator.drop.place.local;
-            const i = @backingInt(l);
-            const o = s.b.locals[i].origin;
-            const first = s.paths_table.leaves.items.len;
-            _ = try s.paths_table.track(s.a, ts, s.b, facts, l);
-            for (s.paths_table.leaves.items[first..]) |leaf| {
-                try s.locals.append(s.a, .{ .ty = .bool, .mutable = true, .origin = o });
-                try s.writeFlag(leaf.flag, !leaf.payload and i > 0 and i <= s.b.args, o);
-            }
-            if (block.terminator.drop.with != null) for (try s.paths_table.affected(block.terminator.drop.place)) |*leaf| {
-                leaf.contextual = true;
+        /// The state of a part and of everything below it, and the flags that follow it.
+        fn turn(s: *S, id: u32, live: bool, o: Origin) !void {
+            const node = s.nodes.items[id];
+            if (s.phase == .emit and s.flags != 0) for (s.order[node.bit..node.end]) |i| {
+                const n = s.nodes.items[i];
+                const known = if (live) !s.bitOf("gone", n.bit) else !s.bitOf("live", n.bit);
+                if (n.flag) |f| if (!known) try s.writeFlag(f, live, o);
             };
+            var it: Masks = .{ .at = node.bit, .end = node.end };
+            while (it.next()) |m| if (s.phase == .solve) {
+                const e = &s.effect[m.word];
+                e.touched |= m.bits;
+                e.split &= ~m.bits;
+                if (live) e.live |= m.bits else e.live &= ~m.bits;
+            } else {
+                const w = &s.state[m.word];
+                w.split &= ~m.bits;
+                if (live) {
+                    w.live |= m.bits;
+                    w.gone &= ~m.bits;
+                } else {
+                    w.live &= ~m.bits;
+                    w.gone |= m.bits;
+                }
+            };
+            if (live or node.parent == none) return;
+            const bit = @as(u64, 1) << @intCast(node.bit % 64);
+            if (s.phase == .solve) s.effect[node.bit / 64].split |= bit else s.state[node.bit / 64].split |= bit;
         }
-    }
 
-    fn cursor(s: *const Pass) u32 {
-        return @intCast(s.stmts.items.len);
-    }
-
-    fn since(s: *const Pass, start: u32) g.Range {
-        return .{ .start = start, .len = s.cursor() - start };
-    }
-
-    fn emit(s: *Pass, stmt: g.Statement, o: Origin) !void {
-        try s.stmts.append(s.a, stmt);
-        try s.origins.append(s.a, o);
-    }
-
-    fn set(s: *Pass, p: g.Place, live: bool, o: Origin) !void {
-        if (try s.part(p, live, o)) return;
-        const found = try s.paths_table.target(p);
-        if (live and found.count != 0) return error.GapVariantWrite;
-        for (found.crossed[0..found.count]) |x| {
-            try s.share(x.whole, x.fields, found.leaves, o);
-            try s.writeFlag(x.whole, false, o);
-        }
-        for (s.paths_table.leaves.items[found.leaves.start..][0..found.leaves.len]) |leaf| try s.writeFlag(leaf.flag, live and !leaf.payload, o);
-    }
-
-    /// Each part of a whole enum is owned, except for what a move takes now.
-    fn share(s: *Pass, whole: g.Local, nodes: g.Range, taken: g.Range, o: Origin) !void {
-        for (s.paths_table.nodes.items[nodes.start..][0..nodes.len]) |node| {
-            if (node.children.len != 0) {
-                try s.share(whole, node.children, taken, o);
-            } else if (node.leaves.len != 0 and (node.leaves.start < taken.start or node.leaves.start >= taken.start + taken.len)) {
-                const flag = g.Place.of(s.paths_table.leaves.items[node.leaves.start].flag);
-                try s.emit(.{ .assign = .{ .place = flag, .value = .{ .binary = .{ .op = .bit_or, .lhs = .{ .copy = flag }, .rhs = .{ .copy = .of(whole) } } } } }, o);
-            }
-        }
-    }
-
-    fn writeFlag(s: *Pass, f: g.Local, live: bool, o: Origin) !void {
-        try s.emit(.{ .assign = .{ .place = .of(f), .value = .{ .use = s.values[@intFromBool(live)] } } }, o);
-    }
-
-    // Initialization proved that a contextual value moved in part is owed nowhere.
-    fn part(s: *Pass, p: g.Place, live: bool, o: Origin) !bool {
-        const node = s.paths_table.at(p);
-        if (!node.tracked or !node.inside) return false;
-        if (node.leaves.len == 0) return true;
-        const leaf = s.paths_table.leaves.items[node.leaves.start];
-        if (!leaf.contextual) return false;
-        const last = s.b.projection(p)[p.path.len - 1];
-        const held = last != .field or s.linear.holds(last.field.ty);
-        if (live == held) return error.GapTeardownPart;
-        if (!live) try s.writeFlag(leaf.flag, false, o);
-        return true;
-    }
-
-    fn consume(s: *Pass, op: g.Operand, o: Origin) !void {
-        if (op != .move) return;
-        if (s.scanning) try s.paths_table.take(s.a, s.b, op.move) else try s.set(op.move, false, o);
-    }
-
-    fn consumeList(s: *Pass, r: g.Range, o: Origin) !void {
-        for (s.b.operands[r.start..][0..r.len]) |v| try s.consume(v, o);
-    }
-
-    fn statement(s: *Pass, stmt: g.Statement, o: Origin) !void {
-        var lowered = stmt;
-        switch (lowered) {
-            .fake_read => |x| {
-                if (x.cause != .destructure or s.paths_table.nodes.items.len == 0) return;
-                const node = s.paths_table.at(x.place);
-                if (node.inside or node.children.len != 0) return;
-                for (s.paths_table.leaves.items[node.leaves.start..][0..node.leaves.len]) |leaf| if (leaf.contextual) try s.writeFlag(leaf.flag, false, o);
+        fn event(s: *S, kind: Kind, p: g.Place, o: Origin) !void {
+            if (s.roots.len == 0) return;
+            if (s.phase == .collect) {
+                if (kind == .move and s.droppable(try g.placeType(s.ts, s.b.locals, s.b.projections, p))) _ = try s.find(p, true);
                 return;
-            },
-            .ascribe, .mention => return,
-            .assign => |*x| if (x.value == .ref) {
-                x.value.ref.region = .erased;
-                if (x.value.ref.kind == .two_phase) x.value.ref.kind = .mutable;
-            },
-            .set_discriminant, .storage_live, .storage_dead, .assume, .copy_nonoverlapping => {},
+            }
+            const found = try s.find(p, false);
+            if (found.node == none) return;
+            if (found.below) {
+                // Initialization proved that a contextual value moved in part is owed nowhere.
+                const last = s.b.projection(p)[p.path.len - 1];
+                const held = last != .field or s.facts.linear.holds(last.field.ty);
+                if ((kind == .write) == held) return error.GapTeardownPart;
+                if (kind == .write) return;
+            }
+            try s.turn(found.node, kind == .write, o);
         }
-        try s.emit(lowered, o);
-        if (s.paths_table.nodes.items.len == 0) return;
-        try s.uses(stmt, o);
-        switch (stmt) {
-            .assign => |x| try s.set(x.place, true, o),
-            .storage_live, .storage_dead => |l| try s.set(.of(l), false, o),
-            .set_discriminant => |x| if ((try s.paths_table.affected(x.place)).len != 0) return error.GapVariantDropFlag,
-            .assume, .copy_nonoverlapping => {},
-            .ascribe, .mention, .fake_read => unreachable,
-        }
-    }
 
-    fn uses(s: *Pass, stmt: g.Statement, o: Origin) !void {
-        switch (stmt) {
-            .assign => |x| {
-                switch (x.value) {
+        fn run(s: *S, block_index: usize) !void {
+            const block_info = s.b.blocks[block_index];
+            const r = block_info.statements;
+            for (s.b.statements[r.start..][0..r.len], s.b.statement_origins[r.start..][0..r.len]) |stmt, o| {
+                try s.uses(stmt, o);
+                try s.defines(stmt, o);
+            }
+            try s.used(block_info.terminator, block_info.origin);
+        }
+
+        fn solve(s: *S) !void {
+            const n = s.b.blocks.len;
+            const w = s.width;
+            s.phase = .solve;
+            const effects = try s.a.alloc(Effect, try std.math.mul(usize, n, w));
+            @memset(effects, .{});
+            for (0..n) |i| {
+                s.effect = effects[i * w ..][0..w];
+                try s.run(i);
+            }
+            s.phase = .emit;
+            s.inputs = try s.a.alloc(Word, effects.len);
+            @memset(s.inputs, .{});
+            s.state = try s.a.alloc(Word, w);
+            @memset(s.state, .{});
+            for (s.roots, 0..) |root, l| if (root != none) {
+                try s.turn(root, l > 0 and l <= s.b.args, undefined);
+            };
+            @memcpy(s.inputs[0..w], s.state);
+
+            const Queue = struct {
+                items: []u32,
+                state: []enum { unseen, queued, done },
+                head: usize = 0,
+                len: usize = 0,
+
+                fn flow(q: *@This(), p: *S, to: g.Block) void {
+                    const i = @backingInt(to);
+                    var changed = q.state[i] == .unseen;
+                    for (p.inputs[i * p.width ..][0..p.width], p.state) |*dest, src| {
+                        if (dest.join(src)) changed = true;
+                    }
+                    if (!changed or q.state[i] == .queued) return;
+                    q.state[i] = .queued;
+                    q.items[(q.head + q.len) % q.items.len] = i;
+                    q.len += 1;
+                }
+                fn unwind(q: *@This(), p: *S, to: g.Unwind) void {
+                    switch (to) {
+                        .cleanup => |x| q.flow(p, x),
+                        .resume_, .terminate, .unreachable_ => {},
+                    }
+                }
+            };
+            var queue: Queue = .{ .items = try s.a.alloc(u32, n), .state = try s.a.alloc(@typeInfo(@FieldType(Queue, "state")).pointer.child, n) };
+            @memset(queue.state, .unseen);
+            queue.flow(s, .entry);
+            while (queue.len != 0) {
+                const i = queue.items[queue.head];
+                queue.head = (queue.head + 1) % n;
+                queue.len -= 1;
+                queue.state[i] = .done;
+                for (s.state, s.inputs[i * w ..][0..w], effects[i * w ..][0..w]) |*dest, in, e| dest.* = .{
+                    .live = in.live & ~e.touched | e.live,
+                    .gone = in.gone & ~e.touched | e.touched & ~e.live,
+                    .split = in.split & ~e.touched | e.split,
+                };
+                switch (s.b.blocks[i].terminator) {
+                    .goto => |to| queue.flow(s, to),
+                    .false_edge => |x| queue.flow(s, x.real),
+                    .false_unwind => |x| queue.flow(s, x.real),
+                    .switch_int => |x| {
+                        for (s.b.targets[x.targets.start..][0..x.targets.len]) |to| queue.flow(s, to.block);
+                        if (x.otherwise) |to| queue.flow(s, to);
+                    },
+                    .assert => |x| {
+                        queue.flow(s, x.target);
+                        queue.unwind(s, x.unwind);
+                    },
+                    .drop => |x| {
+                        const found = try s.find(x.place, false);
+                        if (found.node != none) try s.turn(found.node, false, undefined);
+                        queue.flow(s, x.target);
+                        queue.unwind(s, x.unwind);
+                    },
+                    .call => |x| {
+                        queue.unwind(s, x.unwind);
+                        const to = x.target orelse continue;
+                        try s.event(.write, x.dest, undefined);
+                        queue.flow(s, to);
+                    },
+                    .yield => |x| {
+                        if (x.on_drop) |to| queue.flow(s, to);
+                        try s.event(.write, x.resume_arg, undefined);
+                        queue.flow(s, x.resume_at);
+                    },
+                    .asm_ => return error.GapAsmDropFlag,
+                    .return_, .unwind_resume, .unwind_terminate, .unreachable_, .tail_call => {},
+                }
+            }
+            s.effect = effects;
+        }
+
+        /// The state where the block's terminator starts to act.
+        fn before(s: *S, i: usize) void {
+            const w = s.width;
+            for (s.state, s.inputs[i * w ..][0..w], s.effect[i * w ..][0..w]) |*dest, in, e| dest.* = .{
+                .live = in.live & ~e.touched | e.live,
+                .gone = in.gone & ~e.touched | e.touched & ~e.live,
+                .split = in.split & ~e.touched | e.split,
+            };
+        }
+
+        fn assignFlags(s: *S) !void {
+            for (s.b.blocks, 0..) |block_info, i| {
+                if (block_info.terminator != .drop) continue;
+                const found = try s.find(block_info.terminator.drop.place, false);
+                if (found.node == none) continue;
+                s.before(i);
+                try s.ask(found.node);
+            }
+            for (&s.values, 0..) |*op, i| {
+                const v = try s.ts.make(.{ .ct_int = .{ .ty = .bool, .w0 = @intCast(i), .w1 = 0, .w2 = 0, .w3 = 0 } });
+                op.* = .{ .constant = .{ .ty = .bool, .value = .{ .term = v } } };
+            }
+        }
+        fn ask(s: *S, id: u32) !void {
+            const node = &s.nodes.items[id];
+            if (!s.bitOf("live", node.bit)) return;
+            if (node.flag == null and s.dynamic(id)) {
+                const l = std.math.cast(u32, s.locals.items.len) orelse return error.TooManyDropFlags;
+                try s.locals.append(s.a, .{ .ty = .bool, .mutable = true, .origin = s.b.locals[@backingInt(node.place.local)].origin });
+                node.flag = @fromBackingInt(l);
+                s.flags += 1;
+            }
+            if (!s.divided(id)) return;
+            var child = node.first;
+            while (child != none) : (child = s.nodes.items[child].next) try s.ask(child);
+        }
+
+        // The events of the built body.
+
+        fn consume(s: *S, op: g.Operand, o: Origin) !void {
+            if (op == .move) try s.event(.move, op.move, o);
+        }
+        fn consumeList(s: *S, r: g.Range, o: Origin) !void {
+            for (s.b.operands[r.start..][0..r.len]) |v| try s.consume(v, o);
+        }
+        fn uses(s: *S, stmt: g.Statement, o: Origin) !void {
+            switch (stmt) {
+                .assign => |x| switch (x.value) {
                     .use => |op| try s.consume(op, o),
                     inline .repeat, .cast, .unary => |v| try s.consume(v.value, o),
                     inline .checked, .unchecked, .binary => |v| {
@@ -378,293 +465,336 @@ const Pass = struct {
                     },
                     .aggregate => |v| try s.consumeList(v.fields, o),
                     .ref, .raw_ref, .thread_local, .discriminant, .size_of, .align_of, .runtime_check => {},
-                }
-            },
-            .assume => |op| try s.consume(op, o),
-            .copy_nonoverlapping => |x| {
-                try s.consume(x.from, o);
-                try s.consume(x.to, o);
-                try s.consume(x.count, o);
-            },
-            .storage_live, .storage_dead, .set_discriminant, .ascribe, .mention, .fake_read => {},
-        }
-    }
-
-    fn terminator(s: *Pass, t: *g.Terminator, o: Origin) !void {
-        switch (t.*) {
-            inline .false_edge, .false_unwind => |x| t.* = .{ .goto = x.real },
-            .drop, .call, .tail_call, .switch_int, .assert, .asm_, .yield, .return_, .unreachable_, .unwind_resume, .unwind_terminate, .goto => {},
-        }
-        if (s.paths_table.nodes.items.len != 0) try s.used(t.*, o);
-    }
-
-    fn used(s: *Pass, t: g.Terminator, o: Origin) !void {
-        switch (t) {
-            .switch_int => |x| try s.consume(x.value, o),
-            .call => |x| {
-                try s.consume(x.callee, o);
-                try s.consumeList(x.args, o);
-            },
-            .assert => |x| try s.consume(x.cond, o),
-            .asm_ => return error.GapAsmDropFlag,
-            .goto, .drop, .tail_call, .return_, .unreachable_, .unwind_resume, .unwind_terminate => {},
-            .yield => |y| try s.consume(y.value, o),
-            .false_edge, .false_unwind => {},
-        }
-    }
-
-    fn appendBlock(s: *Pass, t: g.Terminator, r: g.Range, o: Origin, cleanup: bool) !g.Block {
-        const id = std.math.cast(u32, s.blocks.items.len) orelse return error.TooManyDropBlocks;
-        try s.blocks.append(s.a, .{ .terminator = t, .statements = r, .origin = o, .cleanup = cleanup });
-        return @fromBackingInt(id);
-    }
-
-    fn fresh(s: *Pass, t: ty.Ty, o: Origin) !g.Place {
-        try s.locals.append(s.a, .{ .ty = t, .mutable = true, .origin = o });
-        return .of(@fromBackingInt(@as(u32, @intCast(s.locals.items.len - 1))));
-    }
-
-    fn teardown(s: *Pass, leaf: Leaf, with: g.Teardown, target: g.Block, unwind: g.Unwind, o: Origin) !g.Terminator {
-        const c = with.call;
-        var context: g.Operand = .{ .copy = c.context };
-        if (c.by) |kind| {
-            const r = try s.fresh(c.ty, o);
-            try s.emit(.{ .assign = .{ .place = r, .value = .{ .ref = .{ .kind = kind, .region = .erased, .place = c.context } } } }, o);
-            context = .{ .move = r };
-        }
-        const start: u32 = @intCast(s.operands.items.len);
-        try s.operands.appendSlice(s.a, &.{ .{ .move = leaf.place }, context });
-        return .{ .call = .{ .callee = .{ .constant = .{ .ty = c.callee, .value = .zero_sized } }, .args = .{ .start = start, .len = 2 }, .dest = try s.fresh(.unit, o), .target = target, .unwind = unwind } };
-    }
-
-    fn guarded(s: *Pass, leaf: Leaf, with: ?g.Teardown, target: g.Block, unwind: g.Unwind, o: Origin, cleanup: bool) !g.Terminator {
-        const start = s.cursor();
-        try s.writeFlag(leaf.flag, false, o);
-        const end: g.Terminator = if (with) |w| try s.teardown(leaf, w, target, unwind, o) else .{ .drop = .{ .place = leaf.place, .target = target, .unwind = unwind } };
-        const block = try s.appendBlock(end, s.since(start), o, cleanup);
-        const i: u32 = @intCast(s.targets.items.len);
-        try s.targets.append(s.a, .{ .value = 1, .block = block });
-        return .{ .switch_int = .{ .value = .{ .copy = .of(leaf.flag) }, .ty = .bool, .targets = .{ .start = i, .len = 1 }, .otherwise = target } };
-    }
-
-    fn split(s: *Pass, t: *g.Terminator, source: g.BlockInfo) !void {
-        const next: g.Block = @fromBackingInt(@as(u32, @intCast(s.blocks.items.len)));
-        const start = s.cursor();
-        const o = source.origin;
-        var extra = source;
-        if (t.* == .drop) {
-            const leaves = try s.paths_table.affected(t.drop.place);
-            const with = t.drop.with;
-            var kept: usize = 0;
-            for (leaves) |leaf| kept += @intFromBool(leaf.glue or with != null);
-            var target = t.drop.target;
-            var unwind = t.drop.unwind;
-            var i = leaves.len;
-            while (i > 0) {
-                i -= 1;
-                const leaf = leaves[i];
-                if (!leaf.glue and with == null) continue;
-                kept -= 1;
-                const branch = try s.guarded(leaf, with, target, unwind, o, source.cleanup);
-                if (kept == 0) {
-                    t.* = branch;
-                    return;
-                }
-                target = try s.appendBlock(branch, .{}, o, source.cleanup);
-                // Each field's panic edge starts at the next field. Share the
-                // cleanup suffix across all earlier fields.
-                if (!source.cleanup and (unwind == .cleanup or unwind == .resume_)) {
-                    const tail = if (unwind == .cleanup) unwind.cleanup else try s.appendBlock(.unwind_resume, .{}, o, true);
-                    const clean = try s.guarded(leaf, with, tail, .terminate, o, true);
-                    unwind = .{ .cleanup = try s.appendBlock(clean, .{}, o, true) };
-                }
+                },
+                .assume => |op| try s.consume(op, o),
+                .copy_nonoverlapping => |x| {
+                    try s.consume(x.from, o);
+                    try s.consume(x.to, o);
+                    try s.consume(x.count, o);
+                },
+                // The parts of a contextual value are owed on their own from here.
+                .fake_read => |x| if (x.cause == .destructure and s.phase != .collect and s.roots.len != 0) {
+                    const found = try s.find(x.place, false);
+                    if (found.node != none and !found.below and s.nodes.items[found.node].whole) try s.turn(found.node, false, o);
+                },
+                .storage_live, .storage_dead, .set_discriminant, .ascribe, .mention => {},
             }
-            t.* = .{ .goto = target };
-            return;
-        } else if (t.* == .call) {
-            const dst = t.call.dest;
-            const target = t.call.target orelse return;
-            if ((try s.paths_table.affected(dst)).len == 0) return;
-            try s.set(dst, true, o);
-            extra.terminator = .{ .goto = target };
-            t.call.target = next;
-        } else return;
-        extra.statements = s.since(start);
-        try s.blocks.append(s.a, extra);
+        }
+        fn defines(s: *S, stmt: g.Statement, o: Origin) !void {
+            switch (stmt) {
+                .assign => |x| try s.event(.write, x.place, o),
+                .storage_live, .storage_dead => |l| if (s.roots.len != 0 and s.roots[@backingInt(l)] != none) try s.turn(s.roots[@backingInt(l)], false, o),
+                .set_discriminant => |x| if (s.roots.len != 0 and (try s.find(x.place, false)).node != none) return error.GapVariantDropFlag,
+                .assume, .copy_nonoverlapping, .ascribe, .mention, .fake_read => {},
+            }
+        }
+        fn used(s: *S, t: g.Terminator, o: Origin) !void {
+            switch (t) {
+                .switch_int => |x| try s.consume(x.value, o),
+                .call => |x| {
+                    try s.consume(x.callee, o);
+                    try s.consumeList(x.args, o);
+                },
+                .assert => |x| try s.consume(x.cond, o),
+                .yield => |y| try s.consume(y.value, o),
+                .asm_, .goto, .drop, .tail_call, .return_, .unreachable_, .unwind_resume, .unwind_terminate, .false_edge, .false_unwind => {},
+            }
+        }
+
+        // The new body.
+
+        fn cursor(s: *const S) u32 {
+            return @intCast(s.stmts.items.len);
+        }
+        fn since(s: *const S, start: u32) g.Range {
+            return .{ .start = start, .len = s.cursor() - start };
+        }
+        fn emit(s: *S, stmt: g.Statement, o: Origin) !void {
+            try s.stmts.append(s.a, stmt);
+            try s.origins.append(s.a, o);
+        }
+        fn writeFlag(s: *S, f: g.Local, live: bool, o: Origin) !void {
+            try s.emit(.{ .assign = .{ .place = .of(f), .value = .{ .use = s.values[@intFromBool(live)] } } }, o);
+        }
+        fn append(s: *S, t: g.Terminator, r: g.Range, cleanup: bool) !g.Block {
+            const id = std.math.cast(u32, s.blocks.items.len) orelse return error.TooManyDropBlocks;
+            try s.blocks.append(s.a, .{ .terminator = t, .statements = r, .origin = s.origin, .cleanup = cleanup });
+            return @fromBackingInt(id);
+        }
+        fn fresh(s: *S, t: ty.Ty) !g.Place {
+            try s.locals.append(s.a, .{ .ty = t, .mutable = true, .origin = s.origin });
+            return .of(@fromBackingInt(@as(u32, @intCast(s.locals.items.len - 1))));
+        }
+
+        fn lowerBlock(s: *S, source: g.BlockInfo, i: usize) !void {
+            const start = s.cursor();
+            s.origin = source.origin;
+            s.cleanup = source.cleanup;
+            if (s.width != 0) @memcpy(s.state, s.inputs[i * s.width ..][0..s.width]);
+            // The builder emits a distinct loop header, never a backedge to entry.
+            if (i == 0 and s.flags != 0) for (s.nodes.items) |node| if (node.flag) |f| {
+                const l = @backingInt(node.place.local);
+                try s.writeFlag(f, l > 0 and l <= s.b.args, s.b.locals[l].origin);
+            };
+            const r = source.statements;
+            for (s.b.statements[r.start..][0..r.len], s.b.statement_origins[r.start..][0..r.len]) |stmt, o| {
+                var lowered = stmt;
+                switch (lowered) {
+                    .assign => |*x| if (x.value == .ref) {
+                        x.value.ref.region = .erased;
+                        if (x.value.ref.kind == .two_phase) x.value.ref.kind = .mutable;
+                    },
+                    .ascribe, .mention, .fake_read, .set_discriminant, .storage_live, .storage_dead, .assume, .copy_nonoverlapping => {},
+                }
+                switch (stmt) {
+                    .ascribe, .mention, .fake_read => {},
+                    .assign, .set_discriminant, .storage_live, .storage_dead, .assume, .copy_nonoverlapping => try s.emit(lowered, o),
+                }
+                if (s.width == 0) continue;
+                try s.uses(stmt, o);
+                try s.defines(stmt, o);
+            }
+            var term = source.terminator;
+            if (s.width != 0) try s.used(term, source.origin);
+            const span = s.since(start);
+            switch (term) {
+                inline .false_edge, .false_unwind => |x| term = .{ .goto = x.real },
+                .drop => |x| term = try s.drop(x),
+                .call => |*x| if (x.target) |to| {
+                    x.target = try s.arrive(x.dest, to);
+                },
+                .yield => |*x| x.resume_at = try s.arrive(x.resume_arg, x.resume_at),
+                .tail_call, .switch_int, .assert, .asm_, .return_, .unreachable_, .unwind_resume, .unwind_terminate, .goto => {},
+            }
+            s.blocks.items[i] = .{ .statements = span, .terminator = term, .origin = source.origin, .cleanup = source.cleanup };
+        }
+
+        /// The edge on which `dest` gets its value.
+        fn arrive(s: *S, dest: g.Place, to: g.Block) !g.Block {
+            if (s.width == 0) return to;
+            const start = s.cursor();
+            try s.event(.write, dest, s.origin);
+            const span = s.since(start);
+            return if (span.len == 0) to else s.append(.{ .goto = to }, span, s.cleanup);
+        }
+
+        fn drop(s: *S, d: @FieldType(g.Terminator, "drop")) !g.Terminator {
+            const found = try s.find(d.place, false);
+            // Behind a reference, a pointer or a computed index the value is always whole.
+            if (found.node == none) return .{ .drop = .{ .place = d.place, .target = d.target, .unwind = d.unwind } };
+            if (found.below) return error.GapTeardownPart;
+            const id = found.node;
+            var exit: Exit = .{ .target = d.target, .unwind = d.unwind };
+            const start = s.cursor();
+            for (s.order[s.nodes.items[id].bit..s.nodes.items[id].end]) |i| {
+                const n = s.nodes.items[i];
+                if (n.flag) |f| if (s.bitOf("live", n.bit)) try s.writeFlag(f, false, s.origin);
+            }
+            const span = s.since(start);
+            if (span.len != 0) {
+                exit.target = try s.append(.{ .goto = d.target }, span, s.cleanup);
+                if (d.unwind == .cleanup) exit.unwind = .{ .cleanup = try s.append(.{ .goto = d.unwind.cleanup }, span, true) };
+            }
+            const entry = (try s.end(id, d.with, exit, false)).target;
+            const last = s.blocks.items.len - 1;
+            if (@backingInt(entry) == last and last >= s.b.blocks.len and s.blocks.items[last].statements.len == 0) return s.blocks.pop().?.terminator;
+            return .{ .goto = entry };
+        }
+
+        /// Ends one part. Both continuations are built together: `earlier` says
+        /// that something before it can unwind, and then needs an entry here.
+        fn end(s: *S, id: u32, with: ?g.Teardown, exit: Exit, earlier: bool) anyerror!Exit {
+            const n = s.nodes.items[id];
+            if (!s.bitOf("live", n.bit)) return exit;
+            const inside = if (s.divided(id)) try s.parts(id, exit, earlier) else try s.leaf(n.place, with, false, exit, earlier);
+            const f = if (s.dynamic(id)) n.flag.? else return inside;
+            var out = inside;
+            out.target = try s.guard(f, inside.target, exit.target, s.cleanup);
+            if (earlier and inside.unwind == .cleanup) out.unwind = .{ .cleanup = try s.guard(f, inside.unwind.cleanup, (try s.tail(exit.unwind)).?, true) };
+            return out;
+        }
+
+        fn guard(s: *S, f: g.Local, yes: g.Block, no: g.Block, cleanup: bool) !g.Block {
+            if (yes == no) return no;
+            const i: u32 = @intCast(s.targets.items.len);
+            try s.targets.append(s.a, .{ .value = 1, .block = yes });
+            return s.append(.{ .switch_int = .{ .value = .{ .copy = .of(f) }, .ty = .bool, .targets = .{ .start = i, .len = 1 }, .otherwise = no } }, .{}, cleanup);
+        }
+
+        /// The block where a panic in the part before continues, or null where it cannot.
+        fn tail(s: *S, u: g.Unwind) !?g.Block {
+            return switch (u) {
+                .cleanup => |to| to,
+                .resume_ => s.resume_block orelse {
+                    s.resume_block = try s.append(.unwind_resume, .{}, true);
+                    return s.resume_block;
+                },
+                .terminate, .unreachable_ => null,
+            };
+        }
+
+        fn leaf(s: *S, place: g.Place, with: ?g.Teardown, shell: bool, exit: Exit, earlier: bool) !Exit {
+            var out = exit;
+            if (earlier and !s.cleanup) if (try s.tail(exit.unwind)) |to| {
+                out.unwind = .{ .cleanup = try s.once(place, with, shell, to, .terminate, true) };
+            };
+            out.target = try s.once(place, with, shell, exit.target, exit.unwind, s.cleanup);
+            return out;
+        }
+
+        fn once(s: *S, place: g.Place, with: ?g.Teardown, shell: bool, target: g.Block, unwind: g.Unwind, cleanup: bool) !g.Block {
+            const start = s.cursor();
+            const c = (with orelse return s.append(.{ .drop = .{ .place = place, .target = target, .unwind = unwind, .shell = shell } }, .{}, cleanup)).call;
+            var context: g.Operand = .{ .copy = c.context };
+            if (c.by) |kind| {
+                const r = try s.fresh(c.ty);
+                try s.emit(.{ .assign = .{ .place = r, .value = .{ .ref = .{ .kind = kind, .region = .erased, .place = c.context } } } }, s.origin);
+                context = .{ .move = r };
+            }
+            const at: u32 = @intCast(s.operands.items.len);
+            try s.operands.appendSlice(s.a, &.{ .{ .move = place }, context });
+            return s.append(.{ .call = .{ .callee = .{ .constant = .{ .ty = c.callee, .value = .zero_sized } }, .args = .{ .start = at, .len = 2 }, .dest = try s.fresh(.unit), .target = target, .unwind = unwind } }, s.since(start), cleanup);
+        }
+
+        fn parts(s: *S, id: u32, exit: Exit, earlier: bool) anyerror!Exit {
+            const n = s.nodes.items[id];
+            const first = s.nodes.items[n.first];
+            if (s.ids.get(.{ .parent = id, .index = 0, .kind = .box })) |content| {
+                // The contents end first. The allocation goes even without them.
+                const held = s.bitOf("live", s.nodes.items[content].bit);
+                return s.end(content, null, try s.leaf(n.place, null, true, exit, earlier or held), earlier);
+            }
+            if (paths.count(s.ts, n.t)) |len| {
+                if (len > 4096) return error.GapArrayDropLadder;
+                var out = exit;
+                var i = len;
+                while (i > 0) {
+                    i -= 1;
+                    const step: g.Projection = .{ .constant_index = .{ .offset = i, .min_len = len, .from_end = false } };
+                    out = try s.field(id, step, s.ts.get(n.t).array.elem, .{ .parent = id, .index = i, .kind = .element }, out, earlier or i != 0);
+                }
+                return out;
+            }
+            if (s.b.projection(first.place)[first.place.path.len - 1] != .downcast) return s.ladder(id, id, 0, exit, earlier);
+
+            const start: u32 = @intCast(s.targets.items.len);
+            var count: u32 = 0;
+            var child = n.first;
+            while (child != none) : (child = s.nodes.items[child].next) count += 1;
+            const both = earlier and !s.cleanup;
+            const panic = if (both) try s.tail(exit.unwind) else null;
+            const copies: u32 = if (panic != null) 2 else 1;
+            try s.targets.appendNTimes(s.a, undefined, count * copies);
+            child = n.first;
+            var i: u32 = 0;
+            while (child != none) : (child = s.nodes.items[child].next) {
+                const variant = s.variantOf(child);
+                const entry = try s.ladder(child, id, variant, exit, earlier);
+                s.targets.items[start + i] = .{ .value = variant, .block = entry.target };
+                if (panic) |to| s.targets.items[start + count + i] = .{ .value = variant, .block = if (entry.unwind == .cleanup) entry.unwind.cleanup else to };
+                i += 1;
+            }
+            const rest = try s.leaf(n.place, null, false, exit, earlier);
+            const tag = s.facts.tags.get(n.t) orelse return error.GapVariantDropFields;
+            var out: Exit = .{ .target = try s.dispatch(n.place, tag, .{ .start = start, .len = count }, rest.target, s.cleanup), .unwind = rest.unwind };
+            if (panic != null) out.unwind = .{ .cleanup = try s.dispatch(n.place, tag, .{ .start = start + count, .len = count }, rest.unwind.cleanup, true) };
+            return out;
+        }
+
+        fn variantOf(s: *const S, id: u32) u32 {
+            const p = s.nodes.items[id].place;
+            return s.b.projection(p)[p.path.len - 1].downcast;
+        }
+
+        fn dispatch(s: *S, p: g.Place, t: ty.Ty, targets: g.Range, otherwise: g.Block, cleanup: bool) !g.Block {
+            const start = s.cursor();
+            const tag = try s.fresh(t);
+            try s.emit(.{ .assign = .{ .place = tag, .value = .{ .discriminant = p } } }, s.origin);
+            return s.append(.{ .switch_int = .{ .value = .{ .copy = tag }, .ty = t, .targets = targets, .otherwise = otherwise, .names = .variants } }, s.since(start), cleanup);
+        }
+
+        /// The fields below `id`, which is `owner` or one of its variants.
+        fn ladder(s: *S, id: u32, owner: u32, variant: u32, exit: Exit, earlier: bool) anyerror!Exit {
+            const list = try s.fields(s.nodes.items[owner].t, variant);
+            var low: usize = 0;
+            while (low < list.len and !s.droppable(list[low].term())) low += 1;
+            var out = exit;
+            var i = list.len;
+            while (i > low) {
+                i -= 1;
+                const t = list[i].term();
+                const index: u32 = @intCast(i);
+                out = try s.field(id, .{ .field = .{ .index = index, .ty = t } }, t, .{ .parent = id, .index = index, .kind = .field }, out, earlier or i != low);
+            }
+            return out;
+        }
+
+        fn field(s: *S, id: u32, step: g.Projection, t: ty.Ty, key: Key, exit: Exit, earlier: bool) !Exit {
+            if (s.ids.get(key)) |child| return s.end(child, null, exit, earlier);
+            if (!s.droppable(t)) return exit;
+            const base = s.nodes.items[id].place;
+            const start = s.projections.items.len;
+            try s.projections.ensureUnusedCapacity(s.a, base.path.len + 1);
+            s.projections.appendSliceAssumeCapacity(s.projections.items[base.path.start..][0..base.path.len]);
+            s.projections.appendAssumeCapacity(step);
+            const at = std.math.cast(u32, start) orelse return error.TooManyDropProjections;
+            return s.leaf(.{ .local = base.local, .path = .{ .start = at, .len = base.path.len + 1 } }, null, false, exit, earlier);
+        }
+
+        pub fn fields(s: *S, t: ty.Ty, variant: u32) anyerror![]const ty.Arg {
+            if (s.facts.variants.get(.{ .t = t, .index = variant })) |v| return s.ts.items(v.elems);
+            if (s.facts.parts(s.ts, t)) |list| return s.ts.items(list);
+            const slot = try s.fields_of.getOrPut(s.a, .{ .t = t, .variant = variant });
+            if (slot.found_existing) return slot.value_ptr.*;
+            errdefer _ = s.fields_of.remove(.{ .t = t, .variant = variant });
+            const out: []const ty.Arg = switch (s.ts.get(t)) {
+                inline .pattern, .via => |v| try s.fields(v.ty, variant),
+                .adt => |adt| blk: {
+                    if (comptime Q == @TypeOf(null)) return error.GapDropFields;
+                    const variants = (try s.solver.q.adt(adt.def)).variants;
+                    if (variant >= variants.len) return error.InvalidVariant;
+                    const row = try s.a.alloc(ty.Arg, variants[variant].fields.len);
+                    for (variants[variant].fields, row) |f, *elem| {
+                        var ft = try types.fold.erase(s.ts, try types.fold.subst(s.ts, try s.solver.q.typeOf(f), adt.args));
+                        _ = try (try s.solving()).normalize(&ft);
+                        elem.* = .of(.ty, ft);
+                    }
+                    break :blk row;
+                },
+                .closure => |c| blk: {
+                    if (comptime Q == @TypeOf(null)) return error.GapDropFields;
+                    break :blk s.ts.items(try types.fold.erase(s.ts, try types.fold.subst(s.ts, (try (try s.solving()).closure(c.def)).captures, c.args)));
+                },
+                else => return error.GapDropFields,
+            };
+            try s.fields_of.put(s.a, .{ .t = t, .variant = variant }, out);
+            return out;
+        }
+
+        fn solving(s: *S) !*Solver {
+            if (s.solver.made) |x| return x;
+            const table = try s.a.create(types.infer.Table);
+            table.* = .init(s.a, s.ts);
+            table.erased = true;
+            const x = try s.a.create(Solver);
+            x.* = .init(s.solver.q, table, s.facts.cache orelse return error.MissingSolverCache, .no_args);
+            s.solver.made = x;
+            return x;
+        }
+    };
+}
+
+/// The words that hold the bits `at..end`.
+const Masks = struct {
+    at: u32,
+    end: u32,
+
+    fn next(it: *Masks) ?struct { word: usize, bits: u64 } {
+        if (it.at >= it.end) return null;
+        const low = it.at % 64;
+        const n = @min(64 - low, it.end - it.at);
+        const bits = (if (n == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n)) - 1) << @intCast(low);
+        defer it.at += n;
+        return .{ .word = it.at / 64, .bits = bits };
     }
 };
-
-test "rust.flow drop flags clear moves before calls and initialize only on success" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const ts: ty.Types = .{ .global = try a.create(ty.Global) };
-    try ts.global.init(a);
-
-    const o: Origin = .{
-        .place = .{ .buffer = @fromBackingInt(0), .node = @fromBackingInt(0) },
-        .token = @fromBackingInt(0),
-    };
-    const def = try @import("../../ids.zig").Def.init(@fromBackingInt(0), 1);
-    const f = try ts.make(.{ .fn_def = .{ .def = def, .args = .no_args } });
-    const adt = try ts.make(.{ .adt = .{ .def = try .init(@fromBackingInt(0), 2), .args = .no_args } });
-    const arg: g.Place = .of(@fromBackingInt(1));
-    const done: g.Block = @fromBackingInt(1);
-    const cleanup: g.Block = @fromBackingInt(2);
-    const b: g.Body = .{
-        .phase = .built,
-        .owner = try .init(@fromBackingInt(0), 3),
-        .args = 1,
-        .locals = &.{
-            .{ .ty = .unit, .mutable = true, .origin = o },
-            .{ .ty = adt, .mutable = true, .origin = o },
-        },
-        .blocks = &.{
-            .{ .origin = o, .statements = .{ .len = 1 }, .terminator = .{ .call = .{
-                .callee = .{ .constant = .{ .ty = f, .value = .zero_sized } },
-                .args = .{ .len = 1 },
-                .dest = arg,
-                .target = done,
-                .unwind = .{ .cleanup = cleanup },
-            } } },
-            .{ .origin = o, .statements = .{}, .terminator = .{ .drop = .{
-                .place = arg,
-                .target = @fromBackingInt(3),
-                .unwind = .resume_,
-            } } },
-            .{ .origin = o, .statements = .{}, .cleanup = true, .terminator = .{ .drop = .{
-                .place = arg,
-                .target = @fromBackingInt(4),
-                .unwind = .terminate,
-            } } },
-            .{ .origin = o, .statements = .{ .start = 1, .len = 1 }, .terminator = .return_ },
-            .{ .origin = o, .statements = .{}, .cleanup = true, .terminator = .unwind_resume },
-        },
-        .statements = &.{
-            .{ .mention = arg },
-            .{ .assign = .{ .place = .of(.ret), .value = .{ .use = .{ .constant = .{ .ty = .unit, .value = .zero_sized } } } } },
-        },
-        .statement_origins = &.{ o, o },
-        .operands = &.{.{ .move = arg }},
-        .targets = &.{},
-        .promoted = &.{},
-        .annotations = &.{},
-        .asms = &.{},
-        .projections = &.{},
-    };
-    const validate = @import("../validate.zig").validate;
-    try validate(&b);
-    const out = try elaborate(a, ts, &b);
-    try validate(&out);
-    try t.expectEqual(3, out.locals.len);
-    try t.expectEqual(8, out.blocks.len);
-    const flag_local: g.Local = @fromBackingInt(2);
-    const call = out.blocks[0].terminator.call;
-    try t.expectEqual(cleanup, call.unwind.cleanup);
-    try t.expectEqual(done, out.blocks[@backingInt(call.target.?)].terminator.goto);
-    try t.expectEqual(2, out.blocks[0].statements.len);
-    for ([_]u32{ 0, 0, 5, 6, 7 }, [_]u32{ 0, 1, 0, 0, 0 }, [_]u32{ 1, 0, 1, 0, 0 }) |block, offset, value| {
-        const stmt = out.statements[out.blocks[block].statements.start + offset].assign;
-        try t.expectEqual(flag_local, stmt.place.local);
-        try t.expectEqual(value, ts.get(stmt.value.use.constant.value.term).ct_int.w0);
-    }
-    for (1..3) |i| {
-        const branch = out.blocks[i].terminator.switch_int;
-        try t.expectEqual(flag_local, branch.value.copy.local);
-        const drop = out.blocks[@backingInt(out.targets[branch.targets.start].block)];
-        try t.expectEqual(i == 2, drop.cleanup);
-        try t.expectEqual(branch.otherwise.?, drop.terminator.drop.target);
-    }
-    try t.expectEqual(g.Phase.built, b.phase);
-    try t.expectEqual(1, b.blocks[0].statements.len);
-
-    var changed = b;
-    const blocks = try a.dupe(g.BlockInfo, b.blocks);
-    changed.blocks = blocks;
-    blocks[1].terminator.drop.place.path.len = 1;
-    try t.expectError(error.GapProjectedDrop, elaborate(a, ts, &changed));
-    blocks[1].terminator = .{ .yield = .{
-        .value = .{ .move = arg },
-        .resume_at = done,
-        .resume_arg = arg,
-        .on_drop = null,
-    } };
-    try t.expectError(error.GapCoroutineTransform, elaborate(a, ts, &changed));
-}
-
-test "rust.flow partial tuple move clears one flag and panic drops the live suffix" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const ts: ty.Types = .{ .global = try a.create(ty.Global) };
-    try ts.global.init(a);
-    const o: Origin = .{ .place = .{ .buffer = @fromBackingInt(0), .node = @fromBackingInt(0) }, .token = @fromBackingInt(0) };
-    const data = try ts.make(.{ .adt = .{ .def = try .init(@fromBackingInt(0), 1), .args = .no_args } });
-    const fields = try ts.list(&.{ .of(.ty, data), .of(.ty, .bool), .of(.ty, data), .of(.ty, data) });
-    const tuple = try ts.make(.{ .tuple = .{ .elems = fields } });
-    const arg: g.Local = @fromBackingInt(1);
-    const b: g.Body = .{
-        .phase = .built,
-        .owner = try .init(@fromBackingInt(0), 2),
-        .args = 1,
-        .locals = &.{
-            .{ .ty = data, .mutable = true, .origin = o },
-            .{ .ty = tuple, .mutable = false, .origin = o },
-        },
-        .blocks = &.{
-            .{ .origin = o, .statements = .{ .len = 1 }, .terminator = .{ .drop = .{ .place = .of(arg), .target = @fromBackingInt(1), .unwind = .resume_ } } },
-            .{ .origin = o, .statements = .{}, .terminator = .return_ },
-        },
-        .projections = &.{.{ .field = .{ .index = 2, .ty = data } }},
-        .statements = &.{.{ .assign = .{ .place = .of(.ret), .value = .{ .use = .{ .move = .{ .local = arg, .path = .{ .len = 1 } } } } } }},
-        .statement_origins = &.{o},
-        .operands = &.{},
-        .targets = &.{},
-        .asms = &.{},
-        .annotations = &.{},
-        .promoted = &.{},
-    };
-    var facts: Facts = .{};
-    try t.expectError(error.GapTupleFieldDropQuery, elaborateWithFacts(a, ts, &b, facts));
-    try facts.behavior.put(a, data, .drop);
-    const out = try elaborateWithFacts(a, ts, &b, facts);
-    try @import("../validate.zig").validate(&out);
-    try t.expectEqual(5, out.locals.len);
-    try t.expectEqual(5, out.blocks[0].statements.len);
-    const moved = out.statements[4].assign;
-    try t.expectEqual(3, @backingInt(moved.place.local));
-    try t.expectEqual(0, ts.get(moved.value.use.constant.value.term).ct_int.w0);
-    var next: g.Block = .entry;
-    var unwind: g.Block = undefined;
-    for ([_]u32{ 0, 2, 3 }, 2..) |field, flag| {
-        const guard = out.blocks[@backingInt(next)].terminator.switch_int;
-        try t.expectEqual(flag, @backingInt(guard.value.copy.local));
-        const d = out.blocks[@backingInt(out.targets[guard.targets.start].block)].terminator.drop;
-        try t.expectEqual(field, out.projection(d.place)[0].field.index);
-        if (field == 0) unwind = d.unwind.cleanup;
-        next = d.target;
-    }
-    try t.expect(out.blocks[@backingInt(next)].terminator == .return_);
-    for ([_]u32{ 2, 3 }, 3..) |field, flag| {
-        const guard = out.blocks[@backingInt(unwind)].terminator.switch_int;
-        try t.expectEqual(flag, @backingInt(guard.value.copy.local));
-        const d = out.blocks[@backingInt(out.targets[guard.targets.start].block)].terminator.drop;
-        try t.expectEqual(field, out.projection(d.place)[0].field.index);
-        try t.expect(d.unwind == .terminate);
-        unwind = d.target;
-    }
-    var overwrite = b;
-    var blocks = b.blocks[0..2].*;
-    blocks[0].terminator.drop.place.path.len = 1;
-    overwrite.blocks = &blocks;
-    const replaced = try elaborateWithFacts(a, ts, &overwrite, facts);
-    try @import("../validate.zig").validate(&replaced);
-    const guard = replaced.blocks[0].terminator.switch_int;
-    try t.expectEqual(3, @backingInt(guard.value.copy.local));
-    const drop = replaced.blocks[@backingInt(replaced.targets[guard.targets.start].block)].terminator.drop;
-    try t.expectEqual(2, replaced.projection(drop.place)[0].field.index);
-    try t.expectEqual(1, @backingInt(drop.target));
-    try t.expect(out.blocks[@backingInt(unwind)].terminator == .unwind_resume);
-}

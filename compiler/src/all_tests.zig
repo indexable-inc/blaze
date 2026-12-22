@@ -107,7 +107,6 @@ comptime {
     _ = @import("rust/flow/check/regions.zig");
     _ = @import("rust/flow/drops/coroutine.zig");
     _ = @import("rust/flow/drops/glue.zig");
-    _ = @import("rust/flow/drops/mod.zig");
     _ = @import("rust/flow/validate.zig");
     _ = @import("rust/host/bridge.zig");
     _ = @import("rust/host/diagnostics.zig");

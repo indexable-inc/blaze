@@ -8,6 +8,8 @@ const Builder = ssa.SsaBuilder;
 const V = ssa.ValueId;
 const wide = lower.wide;
 const binary = lower.binary;
+const places = @import("places.zig");
+const values = @import("values.zig");
 pub const Pair = struct { lo: V, hi: V };
 
 fn minus(b: *Builder, x: Pair, y: Pair) !Pair {
@@ -167,7 +169,7 @@ fn productOverflow(b: *Builder, x: Pair, y: Pair, v: Pair, signed: bool) !V {
     return b.bitOr(overflow, try b.bitAnd(try b.cmp(.cmp_ule, sign, magnitude.hi), try b.cmp(.cmp_eq, allowed, z)));
 }
 
-pub fn checked(c: *Context, id: u32, x: @FieldType(graph.Rvalue, "checked"), signed: bool) !void {
+pub fn checked(c: *Context, dest: places.Slot, x: @FieldType(graph.Rvalue, "checked"), signed: bool) !void {
     const b = c.b;
     const a = try c.pair(x.lhs);
     const shift = x.op == .shl or x.op == .shr;
@@ -189,9 +191,10 @@ pub fn checked(c: *Context, id: u32, x: @FieldType(graph.Rvalue, "checked"), sig
         .shl, .shr => try b.bitOr(try b.cmp(.cmp_ne, y.hi, try b.constU64(0)), try b.cmp(.cmp_ule, try b.constU64(128), y.lo)),
         else => return error.InvalidCheckedOperation,
     };
-    try c.write(id, v.lo);
-    try c.write(id + 1, v.hi);
-    try c.write(id + 2, overflow);
+    const rec = try @import("records.zig").lookup(c.records, dest.t);
+    const base = try dest.address(c);
+    try values.store(c, rec.fields[0], base, rec.info.offsets[0], .{ .pair = v });
+    try values.store(c, rec.fields[1], base, rec.info.offsets[1], .{ .word = overflow });
 }
 fn plus(b: *Builder, x: Pair, y: Pair) !Pair {
     const lo = try b.add(x.lo, y.lo);
@@ -279,6 +282,8 @@ test "rust.code checked wide values and flags survive field projection" {
         locals[1].ty = int;
         locals[2].ty = int;
         locals[3].ty = tuple;
+        var records: @import("records.zig").Table = .{};
+        try records.put(alloc, tuple, .{ .fields = &.{ int, .bool }, .info = .{ .size = 32, .alignment = 16, .offsets = &.{ 0, 16 } }, .c = false });
         const statements = try alloc.dupe(graph.Statement, body.statements);
         body.statements = statements;
         statements[1].assign.value.use.copy.path.len = 1;
@@ -288,7 +293,7 @@ test "rust.code checked wide values and flags survive field projection" {
                 locals[0].ty = if (index == 1) .bool else int;
                 body.projections = &.{.{ .field = .{ .index = @intCast(index), .ty = locals[0].ty } }};
                 var module: ssa.Module = .{};
-                const id = try module.addFunction(alloc, try lower.lower(alloc, ts, &body));
+                const id = try module.addFunction(alloc, try lower.lowerWith(alloc, ts, &body, .{ .records = &records }));
                 var code = try native.publish(alloc, &module);
                 defer code.deinit();
                 const run = try code.getFn(*const fn (u64, u64, u64, u64) callconv(.c) u128, id);
@@ -300,7 +305,7 @@ test "rust.code checked wide values and flags survive field projection" {
                     const x = if (i < 100) edges[i / 10] else rng.int(u128) >> rng.int(u7);
                     const y = if (i < 100) edges[i % 10] else rng.int(u128) >> rng.int(u7);
                     errdefer std.debug.print("{s} {s} {x} {x} field {d}\n", .{ @tagName(kind), @tagName(op), x, y, index });
-                    const expected = try lower.eval(scratch.allocator(), ts, &body, &.{ x, y });
+                    const expected = try lower.evaluator.program(scratch.allocator(), ts, &body, &.{ x, y }, &.{}, 1_000_000, .{ .table = &records });
                     const args = .{ @as(u64, @truncate(x)), @as(u64, @truncate(x >> 64)), @as(u64, @truncate(y)), @as(u64, @truncate(y >> 64)) };
                     try std.testing.expectEqual(expected, if (index == 0) @call(.auto, run, args) else @as(u128, @call(.auto, flag, args)));
                 }

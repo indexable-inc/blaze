@@ -156,8 +156,7 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
             }
         }
         const next = try deref(c, &s, current) orelse break;
-        if (mut) try mutable(c, e, current);
-        try step(c, x.value, mutability(if (mut) .mutable else .shared), current, next);
+        try step(c, e, x.value, current, next, mutability(if (mut) .mutable else .shared));
         current = next;
     } else return error.IndexDerefDepth;
     const op: Operator = if (mut) .{ .trait = .index_mut, .lhs = .mutable, .project = true } else .{ .trait = .index, .lhs = .shared, .project = true };
@@ -245,7 +244,22 @@ fn apply(c: anytype, e: E, op: Operator, left: Operand, right: ?Operand) anyerro
     return k.ref.ty;
 }
 
+/// What a box owns. The language itself reaches it, so it can be borrowed in part and moved out.
+pub fn contents(c: anytype, t: T) ?T {
+    const kind = c.ts.get(t);
+    if (kind != .adt or (c.q.lang(.owned_box) orelse return null) != kind.adt.def) return null;
+    return c.table.shallow(c.ts.items(kind.adt.args)[0].term());
+}
+
+/// Record that `at` is dereferenced from `base` to `next`. A type that inference had not decided must still turn out to have it.
+pub fn step(c: anytype, e: E, at: E, base: T, next: T, mut: ty.Mutability) !void {
+    const built_in = contents(c, base) != null;
+    if (mut == .mut and !built_in) try mutable(c, e, base);
+    try c.adjust(at, .{ .deref = if (built_in) null else mut }, next);
+    if (!built_in and base.isLocal()) if (c.q.lang(.deref)) |tr| try @import("associated.zig").traitBound(c, e, tr, try c.ts.list(&.{.of(.ty, base)}));
+}
 pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
+    if (contents(c, base)) |t| return t;
     // Without the trait nothing can overload `*`.
     const tr = c.q.lang(.deref) orelse return null;
     if (c.ts.tag(base) == .adt and !try @import("associated.zig").headed(c, s.env, tr, base)) return null;
@@ -273,12 +287,6 @@ pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
         },
         .overflow => return error.MethodDerefDepth,
     }
-}
-
-/// Takes an overloaded deref. A type that inference had not decided must still turn out to have it.
-pub fn step(c: anytype, e: E, m: ty.Mutability, from: T, to: T) !void {
-    try c.adjust(e, .{ .deref = m }, to);
-    if (from.isLocal()) if (c.q.lang(.deref)) |tr| try @import("associated.zig").traitBound(c, e, tr, try c.ts.list(&.{.of(.ty, from)}));
 }
 
 pub fn mutable(c: anytype, e: E, base: T) !void {
@@ -336,8 +344,7 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
         }
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
         const next = try deref(c, &s, base) orelse return c.fault(e, .no_field, base, .err);
-        if (mut) try mutable(c, e, base);
-        try step(c, x.value, mutability(if (mut) .mutable else .shared), base, next);
+        try step(c, e, x.value, base, next, mutability(if (mut) .mutable else .shared));
         base = next;
     }
     return error.FieldDerefDepth;
@@ -376,8 +383,7 @@ pub fn coerceReference(c: anytype, e: E, from: T, to: T) anyerror!T {
             },
             .adt, .param, .dynamic => {
                 const next = try deref(c, &s, base) orelse break;
-                if (dest.mutability == .mut) try mutable(c, e, base);
-                try step(c, e, dest.mutability, base, next);
+                try step(c, e, e, base, next, dest.mutability);
                 base = next;
             },
             else => break,

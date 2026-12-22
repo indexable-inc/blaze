@@ -35,6 +35,19 @@ pub const Proc = struct {
     /// Non-null for additive derive outputs. Symbols belong to this session.
     derive_helpers: ?[]const Symbol = null,
 };
+pub const Printed = struct {
+    dir: Str,
+    as: Str,
+
+    pub fn file(p: Printed, a: A, path: Str) !Str {
+        const below = if (std.mem.startsWith(u8, path, p.dir)) path[p.dir.len..] else return path;
+        if (below.len == 0 or !std.fs.path.isSep(below[0])) return path;
+        const out = try std.mem.concat(a, u8, &.{ p.as, below });
+        std.mem.replaceScalar(u8, out[p.as.len..], '\\', '/');
+        return out;
+    }
+};
+
 pub const Options = struct {
     symbols: *Symbols,
     file: Str,
@@ -42,6 +55,8 @@ pub const Options = struct {
     id: ids.Crate,
     read: modules.Read,
     edition: ids.Edition,
+    /// What `file!()` and `Location` print for a file below a directory. Null prints the path as it was read.
+    printed: ?Printed = null,
     deps: []const Dependency = &.{},
     prelude: ?Def = null,
     libraries: []const *const Crate = &.{},
@@ -672,4 +687,18 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
     const legacy = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "legacy", .file = "legacy", .read = fixture.read, .edition = .rust2015, .libraries = &.{&lib} });
     try std.testing.expectEqual(0, legacy.faults().len);
     try std.testing.expectEqual(10, c.sources().len);
+}
+
+test "rust.names a printed path replaces only the directory it stands for" {
+    const t = std.testing;
+    const p: Printed = .{ .dir = "/a/library", .as = "/rustc/c0/library" };
+    inline for (.{
+        .{ "/a/library/core/src/lib.rs", "/rustc/c0/library/core/src/lib.rs" },
+        .{ "/a/library2/core.rs", "/a/library2/core.rs" },
+        .{ "src/lib.rs", "src/lib.rs" },
+    }) |case| {
+        const got = try p.file(t.allocator, case[0]);
+        defer if (got.ptr != @as(Str, case[0]).ptr) t.allocator.free(got);
+        try t.expectEqualStrings(case[1], got);
+    }
 }
