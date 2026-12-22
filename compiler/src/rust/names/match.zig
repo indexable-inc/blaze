@@ -628,7 +628,7 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
     return end;
 }
 
-test "rust.names a matcher holds $crate and the arrow <- as tokens" {
+test "rust.names a matcher holds crate and the arrow <- as tokens" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -637,7 +637,7 @@ test "rust.names a matcher holds $crate and the arrow <- as tokens" {
     try symbols.init(a);
     defer symbols.deinit();
     for ([_][3][]const u8{
-        .{ "@parse $crate::$x:ident", "@parse crate::Ix0", "@parse self::Ix0" },
+        .{ "@parse crate::$x:ident", "@parse crate::Ix0", "@parse self::Ix0" },
         .{ "m $t:tt", "m <-", "m < -" },
         .{ "<- $t:tt", "<- 1", "< 1" },
     }) |row| {
@@ -648,6 +648,10 @@ test "rust.names a matcher holds $crate and the arrow <- as tokens" {
             try t.expectEqual(i == 0, caps != null);
         }
     }
+    // Only a `$crate` that another macro wrote matches one, as in rustc.
+    const pattern = try tt.lex(a, symbols, "$crate", .rust2021);
+    const input = try tt.lex(a, symbols, "crate", .rust2021);
+    try t.expectEqual(null, try run(a, pattern, 0, @intCast(pattern.tokens.tags.len - 1), input, 0, @intCast(input.tokens.tags.len - 1), null));
 }
 
 test "rust.names NFA empty nested captures, separator forks and local ambiguity" {

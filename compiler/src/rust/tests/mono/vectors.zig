@@ -127,6 +127,9 @@ test "rust.code vector shuffles, casts and lane access" {
         "let v:S<u8,16> =simd_shuffle(A,B,const{I([5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20])}); (v.0[10]+v.0[11]) as i32+v.0[0] as i32+1",
         "let v:S<u8,16> =simd_shuffle(A,B,const{I([15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0])}); (v.0[0]+v.0[1]) as i32+v.0[15] as i32+8",
         "let v:S<u8,32> =simd_shuffle(A,B,const{I([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31])}); v.0[31] as i32+v.0[6] as i32",
+        // A constant with a name holds the lane numbers, also one that an impl's own argument gives.
+        "const N:I<4> =I([4,1,7,2]); let v:S<i32,4> =simd_shuffle(F,F,N); v.0[0]+v.0[1]+v.0[3]+39",
+        "struct P<const K:u32>; impl<const K:u32> P<K>{const N:I<2> =I([K,3]);} let v:S<i32,2> =simd_shuffle(F,F,P::<1>::N); v.0[0]+v.0[1]-365",
         // The result replaces an input.
         "let mut v=F; v=simd_shuffle(v,v,const{I([3,0,1,2])}); v.0[0]+v.0[1]+v.0[2]-364",
         // Padding follows three and six lanes.
@@ -160,6 +163,7 @@ test "rust.code vector square roots, fused sums and rounding at the edges" {
         \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
         \\#[rustc_intrinsic] unsafe fn simd_fsqrt<T>(x:T)->T;
         \\#[rustc_intrinsic] const unsafe fn simd_fma<T>(x:T,y:T,z:T)->T;
+        \\#[rustc_intrinsic] const unsafe fn simd_minimum_number_nsz<T>(x:T,y:T)->T; #[rustc_intrinsic] const unsafe fn simd_maximum_number_nsz<T>(x:T,y:T)->T;
         \\#[rustc_intrinsic] const unsafe fn simd_floor<T>(x:T)->T; #[rustc_intrinsic] const unsafe fn simd_ceil<T>(x:T)->T;
         \\#[rustc_intrinsic] const unsafe fn simd_round<T>(x:T)->T; #[rustc_intrinsic] const unsafe fn simd_round_ties_even<T>(x:T)->T;
         \\#[repr(simd)] struct S<E,const N:usize>([E;N]); impl<E,const N:usize> Duplicable for S<E,N> {}
@@ -174,6 +178,7 @@ test "rust.code vector square roots, fused sums and rounding at the edges" {
         "let v:S<f64,2> =simd_fsqrt(S([1225.0,4.0])); (v.0[0]+v.0[1]) as i32",
         "let v:S<f32,3> =simd_fsqrt(S([1024.0,16.0,1.0])); (v.0[0]+v.0[1]+v.0[2]) as i32",
         // Rounding the product and then the sum gives 33554432.
+        "let n=0.0f32/0.0; let x:S<f32,4> =S([n,5.0,-2.0,7.0]); let y:S<f32,4> =S([1.0,n,3.0,-4.0]); let a:S<f32,4> =simd_minimum_number_nsz(x,y); let b:S<f32,4> =simd_maximum_number_nsz(x,y); (a.0[0]+a.0[1]+a.0[2]+a.0[3]) as i32+(b.0[0]+b.0[1]+b.0[2]+b.0[3]) as i32+21",
         "let v:S<f32,2> =simd_fma(S([1.2441319227218628,2.0]),S([1.6075465679168701,3.0]),S([33554432.0,1.0])); (v.0[0]-33554432.0) as i32*8+(v.0[1] as i32-2)",
         // Zeros keep a sign; halves go away from zero, or to the even side.
         "let v:S<f64,2> =simd_ceil(S([-0.5,36.5])); if transmute::<f64,u64>(v.0[0])==1<<63 {v.0[1] as i32} else {0}",

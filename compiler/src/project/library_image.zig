@@ -15,7 +15,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 /// Newest first. More than one compiler and target share a home, and each image is large.
-const kept = 4;
+const kept = 2;
 
 pub const Root = struct {
     global: *Global,
@@ -94,6 +94,8 @@ pub const Place = struct {
 
     /// Nobody may ask the library anything meanwhile.
     pub fn save(p: Place, backing: A, root: Root, expected: usize) !usize {
+        // `load` refuses there too, so that nothing below is part of that compiler.
+        if (builtin.os.tag == .windows) return error.GapImageMapping;
         const dir = try p.open();
         defer dir.close(p.io);
         const size = try Image.save(Above{}, backing, p.io, dir, &p.name(), p.key, &root, expected);
@@ -242,6 +244,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
 }
 
 test "rust.mono old images of the library are removed" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -257,6 +260,6 @@ test "rust.mono old images of the library are removed" {
     var it = tmp.dir.iterate();
     while (try it.next(t.io)) |_| n += 1;
     try t.expectEqual(kept + 1, n);
-    // The times 0, 1 and 2.
+    // The times 0 to 4.
     for ([_]S{ "0.library", "3.library", "6.library" }) |old| try t.expectError(error.FileNotFound, tmp.dir.access(t.io, old, .{}));
 }

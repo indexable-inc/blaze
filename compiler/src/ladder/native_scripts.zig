@@ -60,10 +60,10 @@ const Live = struct {
         g.value_ptr.roots += s.roots;
     }
 
-    fn package(l: *Live, a: A, number: usize, units: []const Unit, root: usize) !void {
+    fn package(l: *Live, a: A, number: usize, units: []const Unit, roots: []const usize) !void {
         l.scratch = a;
         l.keys.clearRetainingCapacity();
-        var plan = try session.Session.Plan.init(a, units, root);
+        var plan = try session.Session.Plan.init(a, units, roots);
         plan.scoring = true;
         const found = try l.replay.cache.collect(a, l.replay.store.compiler, plan.units, plan.needed, l);
         plan.scripts = found.outputs;
@@ -245,11 +245,12 @@ pub fn run(gpa: A, io: Io, home: S, given: Options, w: *Io.Writer) !u8 {
             unplanned += 1;
             continue;
         };
-        const root = session.libraryUnit(units, pkg.root) catch {
+        const roots = session.mainUnits(a, units, pkg.root) catch |err| {
+            if (err == error.OutOfMemory) return err;
             unplanned += 1;
             continue;
         };
-        try live.package(a, i, units, root);
+        try live.package(a, i, units, roots);
     }
     if (unplanned != 0) try w.print("{d} of {d} roots not planned\n", .{ unplanned, packages.items.len });
     try live.report();

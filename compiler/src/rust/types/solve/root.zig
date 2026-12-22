@@ -89,6 +89,21 @@ const Orders = struct {
         slot.finer = finer;
     }
 };
+/// Room for the answers of a solver that lives as long as a crate. A program made of nested closures asks for
+/// tens of thousands of them again and again, and in a small table they evict each other.
+pub const Wide = struct {
+    const form_bits = 15;
+    const slot_bits = 16;
+    forms: [1 << form_bits]Normal,
+    slots: [1 << slot_bits]std.atomic.Value(u64),
+
+    pub fn create(a: std.mem.Allocator) error{OutOfMemory}!*Wide {
+        const w = try a.create(Wide);
+        @memset(&w.forms, .{});
+        @memset(&w.slots, .init(0));
+        return w;
+    }
+};
 /// Its answers hold for one view of opaque types, so what looks through them has its own.
 pub const Cache = struct {
     /// Gives the value of an opaque type, erased. Null where its bounds are all that anyone may know.
@@ -103,8 +118,15 @@ pub const Cache = struct {
     forms: [1024]Normal = @splat(.{}),
     evaluations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     slots: [4096]std.atomic.Value(u64) = @splat(.init(0)),
+    /// Set before the first question by an owner that keeps the cache. The small tables are for one that does not.
+    wide: ?*Wide = null,
     fn slot(c: *Cache, k: u64) *std.atomic.Value(u64) {
-        return &c.slots[(k *% 0x9e3779b97f4a7c15) >> 52];
+        const h = k *% 0x9e3779b97f4a7c15;
+        return if (c.wide) |w| &w.slots[h >> (64 - Wide.slot_bits)] else &c.slots[h >> 52];
+    }
+    fn form(c: *Cache, k: u64) *Normal {
+        const h = k *% 0x9e3779b97f4a7c15;
+        return if (c.wide) |w| &w.forms[h >> (64 - Wide.form_bits)] else &c.forms[h >> 54];
     }
 };
 pub fn concat(ts: ty.Types, a: []const Arg, b: []const Arg) !Term {
@@ -448,8 +470,10 @@ pub fn Solver(comptime Q: type) type {
             s.table.rollback(snap);
             try s.table.owed.appendSlice(a, kept);
         }
-        /// A declared term as this table compares it.
+        /// A declared term as this table compares it. The types of an instance keep no lifetime, not even
+        /// a binder's own: `for<'a> fn(&'a u8)`.
         pub fn asCompared(s: *Self, t: Term) !Term {
+            if (s.cache.reveal != null) return fold.eraseAll(s.ts, t);
             return if (s.table.erased) fold.eraseKnown(s.ts, t) else t;
         }
         /// Matching ignored each `'static` in the header.
@@ -692,7 +716,7 @@ pub fn Solver(comptime Q: type) type {
             if (!flags.has_alias) return yes;
             const closed = !flags.has_infer and !s.env.isLocal() and s.trace == null;
             const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(t.*);
-            const slot = &s.cache.forms[(k *% 0x9e3779b97f4a7c15) >> 54];
+            const slot = s.cache.form(k);
             if (closed) if (slot.get(k)) |hit| if (!hit.regional or s.depth != 0 or !s.table.erased) {
                 s.regional = s.regional or (hit.regional and hit.value != t.*);
                 t.* = hit.value;
@@ -1338,7 +1362,7 @@ pub fn Solver(comptime Q: type) type {
             };
             const vars = try s.ts.list(all);
             if (answer != .unsure) return .{ .result = yes, .args = vars };
-            const own = if (s.table.erased) try fold.eraseStatic(s.ts, pattern) else pattern;
+            const own = if (s.cache.reveal != null) try fold.eraseAll(s.ts, pattern) else if (s.table.erased) try fold.eraseStatic(s.ts, pattern) else pattern;
             const header = try fold.subst(s.ts, own, vars);
             if (!s.ts.flags(header).has_alias) return if (try eq(s.table, header, args)) .{ .result = yes, .args = vars } else refuted;
             // In `impl<S: Tr> D<H<S>> for M<S::X>` the second argument says what S is, and `[T; 4 - 1]`
