@@ -44,7 +44,7 @@ pub fn Database(comptime Names: type) type {
         /// The layer between `base` and this program, if one has no database: see `mono/record.zig`.
         common: ?*anyopaque = null,
         /// Those of `common`.
-        proofs: ?*@import("../flow/proofs.zig").Proofs = null,
+        proofs: ?*@import("../proofs.zig").Proofs = null,
         /// The library's faults that this program has reported. Under `lock`, as is `idle`.
         told: IdMap(Told, void) = .empty,
         /// Whoever reads an answer that was refused reports its faults, whoever asked for it first, as for the library's.

@@ -157,7 +157,7 @@ pub const Common = struct {
     words: ty.Shared,
     arena: std.heap.ArenaAllocator,
     store: Store = .{},
-    proofs: @import("../flow/proofs.zig").Proofs,
+    proofs: @import("../proofs.zig").Proofs,
     /// Programs, and the owner while new programs get this one.
     users: usize = 1,
 

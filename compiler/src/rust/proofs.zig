@@ -3,9 +3,9 @@
 //! a proof can need the graph of another body.
 //! Only a proof that succeeds is here. Whoever meets a body without one tries again, so it finds the fault itself.
 const std = @import("std");
-const ids = @import("../ids.zig");
-const IdMap = @import("../map.zig").Map;
-const Lock = @import("../../fast/sync.zig").Lock;
+const ids = @import("ids.zig");
+const IdMap = @import("map.zig").Map;
+const Lock = @import("../fast/sync.zig").Lock;
 const A = std.mem.Allocator;
 
 pub const Proofs = struct {

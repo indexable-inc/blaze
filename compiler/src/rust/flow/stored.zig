@@ -3,7 +3,7 @@
 //! - `.drop`: whether the place's type owes anything, and which function ends it;
 //! - a type, a constant, or a callee that names a parameter or a projection;
 //! - the locals from `Body.owing` on, which are dead where no drop they serve is owed.
-//! A graph is only ever of a body whose borrows were proved, here or by a program on the same layer (`proofs.zig`).
+//! A graph is only ever of a body whose borrows were proved, here or by a program on the same layer (`../proofs.zig`).
 //! What the key of a result has to hold is what `body/stored.zig` lists for its checked body.
 const std = @import("std");
 const g = @import("graph.zig");
@@ -14,7 +14,7 @@ const query = @import("../types/query.zig");
 const squeeze = @import("../../fast/squeeze.zig");
 const bodies = @import("../body/stored.zig");
 const flow = @import("mod.zig");
-const Proofs = @import("proofs.zig").Proofs;
+const Proofs = @import("../proofs.zig").Proofs;
 const Def = ids.Def;
 const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
 const A = std.mem.Allocator;
