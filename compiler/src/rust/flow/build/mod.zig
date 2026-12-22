@@ -26,7 +26,7 @@ const Builder = struct {
     promotions: adjust.Promotions = .{},
     annotations: adjust.Annotations = .{},
     cleanup: List(?g.Block) = .empty,
-    teardowns: std.AutoHashMapUnmanaged(g.Local, g.Teardown) = .empty,
+    teardowns: std.AutoHashMapUnmanaged(g.Local, []teardown.Part) = .empty,
     resume_block: ?g.Block = null,
 
     a: A,
@@ -112,7 +112,12 @@ const Builder = struct {
     }
     fn activate(s: *Builder, l: g.Local, o: O) !void {
         if (s.facts.behavior.count() != 0) {
-            if (try teardown.find(s, l)) |with| try s.teardowns.put(s.a, l, with) else _ = s.teardowns.remove(l);
+            var whole = [_]teardown.Part{.{ .place = .of(l) }};
+            var parts = try teardown.parts(s, l);
+            if (parts.len != 0) try s.teardowns.put(s.a, l, parts) else {
+                _ = s.teardowns.remove(l);
+                parts = &whole;
+            }
             const prior = s.unwind(s.active.items.len);
             var top: ?g.Block = if (prior == .cleanup) prior.cleanup else null;
             if (s.drops(l)) {
@@ -121,9 +126,14 @@ const Builder = struct {
                     s.blocks.items[@backingInt(b)] = .{ .origin = o, .statements = .{}, .terminator = .unwind_resume, .cleanup = true };
                     s.resume_block = b;
                 }
-                const b = try s.block();
-                s.blocks.items[@backingInt(b)] = .{ .origin = o, .statements = .{}, .terminator = .{ .drop = .{ .place = .of(l), .target = top orelse s.resume_block.?, .unwind = .terminate, .with = s.teardowns.get(l) } }, .cleanup = true };
-                top = b;
+                var i = parts.len;
+                while (i > 0) {
+                    i -= 1;
+                    const b = try s.block();
+                    s.blocks.items[@backingInt(b)] = .{ .origin = o, .statements = .{}, .terminator = .{ .drop = .{ .place = parts[i].place, .target = top orelse s.resume_block.?, .unwind = .terminate, .with = parts[i].with } }, .cleanup = true };
+                    parts[i].cleanup = b;
+                    top = b;
+                }
             }
             if (s.cleanup.items.len <= @backingInt(l)) try s.cleanup.resize(s.a, @as(usize, @backingInt(l)) + 1);
             s.cleanup.items[@backingInt(l)] = top;
@@ -134,9 +144,13 @@ const Builder = struct {
         if (s.drops(l)) try s.destroyPlace(.of(l), remaining, o);
     }
     fn destroyPlace(s: *Builder, p: P, remaining: usize, o: O) !void {
-        const next = try s.block();
-        s.finish(.{ .drop = .{ .place = p, .target = next, .unwind = s.unwind(remaining), .with = if (p.path.len == 0) s.teardowns.get(p.local) else null } }, o);
-        s.start(next);
+        const parts: []const teardown.Part = (if (p.path.len == 0) s.teardowns.get(p.local) else null) orelse &.{.{ .place = p }};
+        for (parts, 1..) |part, i| {
+            const next = try s.block();
+            const failed: g.Unwind = if (i < parts.len) .{ .cleanup = parts[i].cleanup } else s.unwind(remaining);
+            s.finish(.{ .drop = .{ .place = part.place, .target = next, .unwind = failed, .with = part.with } }, o);
+            s.start(next);
+        }
     }
     pub fn live(s: *Builder, l: g.Local, o: O) !void {
         try s.emit(.{ .storage_live = l }, o);
@@ -212,7 +226,8 @@ const Builder = struct {
                 try s.assertion(.{ .copy = valid }, true, .{ .bounds = .{ .index = at, .len = len } }, o);
                 return s.project(root, .{ .index = index.local });
             },
-            .lit, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .pin_mut, .task_context, .err => return error.GapTemporaryPlace,
+            .lit, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .pin_mut, .task_context, .zero_sized, .err => return error.GapTemporaryPlace,
+            .inline_for, .member => return error.GapMemberLoop,
         }
     }
 
@@ -333,8 +348,10 @@ const Builder = struct {
     pub fn dispatch(s: *Builder, i: usize, d: P, args: g.Range) anyerror!void {
         const item = s.t.resolution[i].item;
         const ft = try s.ts.make(.{ .fn_def = .{ .def = item.def, .args = item.args } });
+        const diverges = s.t.expr_ty[i] == T.never and !s.facts.projected.contains(item.def);
+        const dest = if (diverges) try s.temp(T.never, s.h.expr_origins[i]) else d;
         const next = try s.block();
-        s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = args, .dest = d, .target = if (s.t.expr_ty[i] == T.never and !s.facts.projected.contains(item.def)) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);
+        s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = args, .dest = dest, .target = if (diverges) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);
         s.start(next);
     }
     pub fn rawValue(s: *Builder, e: E, d: P) anyerror!void {
@@ -425,8 +442,10 @@ const Builder = struct {
                     },
                     else => try nominal.indirect(s, v.callee, v.args, r, o),
                 };
+                // The coerced type belongs to the code after the call, which never runs.
+                const dest = if (t == T.never) try s.temp(t, o) else d;
                 const next = try s.block();
-                s.finish(.{ .call = .{ .callee = callee, .args = args, .dest = d, .target = if (t == T.never) null else next, .unwind = s.unwind(s.active.items.len) } }, o);
+                s.finish(.{ .call = .{ .callee = callee, .args = args, .dest = dest, .target = if (t == T.never) null else next, .unwind = s.unwind(s.active.items.len) } }, o);
                 s.start(next);
             },
             .array, .tuple => |v| {
@@ -553,6 +572,9 @@ const Builder = struct {
             .use_temp => |child| try s.into(child, d),
             .pin_mut => |child| try @import("future.zig").pinMut(s, d, t, child, o),
             .task_context => try @import("future.zig").context(s, d, t, o),
+            .zero_sized => try s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .zero_sized } } }, o),
+            // Each instance unrolls its loops first. A generic body keeps them.
+            .inline_for, .member => return error.GapMemberLoop,
             .err => return error.GapErrorExpression,
         }
     }
@@ -592,7 +614,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     try @import("future.zig").capture(&s, o);
     for (1..h.params.len + 1 + offset) |i| {
         const l: g.Local = @fromBackingInt(@as(u32, @intCast(i)));
-        if (s.drops(l) or try teardown.find(&s, l) != null) try s.activate(l, s.locals.items[i].origin);
+        if (s.drops(l) or (try teardown.parts(&s, l)).len != 0) try s.activate(l, s.locals.items[i].origin);
     }
     for (h.params, 1 + offset..) |p, i| {
         const j = @backingInt(p);

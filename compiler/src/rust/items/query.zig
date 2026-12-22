@@ -199,6 +199,8 @@ pub const LangItem = enum {
     structural_peq,
     fn_ptr_trait,
     transmute_trait,
+    plain_data,
+    zeroable,
     add,
     sub,
     mul,
@@ -303,4 +305,8 @@ pub const LangItem = enum {
     va_list,
     type_id,
     dyn_metadata,
+
+    blaze_struct,
+    blaze_fields,
+    field_representing_type,
 };

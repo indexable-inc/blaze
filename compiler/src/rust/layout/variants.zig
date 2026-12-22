@@ -58,6 +58,23 @@ pub fn enumeration(a: A, variants: []const Variant, r: Repr) !Layout {
     return direct;
 }
 
+/// The variant that a value of zero bytes would be, if there is one. Its
+/// fields may still refuse zero.
+pub fn atZero(whole: Layout, variants: []const Variant) ?usize {
+    const found = switch (whole.tag) {
+        .none => return null,
+        .single => |i| i,
+        .direct => |width| for (variants, 0..) |v, i| {
+            if (@as(u128, @bitCast(v.discriminant)) & layout.mask(width) == 0) break i;
+        } else return null,
+        .niche => |n| blk: {
+            const step = (0 -% n.value) & layout.mask(n.width);
+            break :blk if (step <= n.last - n.first) n.first + @as(usize, @intCast(step)) else n.payload;
+        },
+    };
+    return if (variants[found].uninhabited()) null else found;
+}
+
 fn placed(a: A, variants: []const Variant, r: Repr) ![]Layout {
     const out = try a.alloc(Layout, variants.len);
     for (variants, out) |v, *l| l.* = try layout.record(a, v.fields, r);
