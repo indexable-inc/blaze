@@ -92,7 +92,14 @@ pub const Attributes = packed struct(u8) {
 
 pub const MAX_PARAMS: usize = 32;
 
+pub const Signature = struct { params: []const IrType, result: IrType };
+pub const Callee = union(enum) { direct: FnId, indirect: ValueId };
+
 pub const Function = struct {
+    pub fn signature(self: *const Function) Signature {
+        return .{ .params = self.param_types[0..self.param_count], .result = self.ret_type };
+    }
+
     // Bit i certifies that pointer parameter i is exclusive for the call.
     param_noalias_mask: u32 = 0,
     name: []const u8,
