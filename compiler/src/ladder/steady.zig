@@ -1,0 +1,84 @@
+//! One package gives the same program, byte for byte, whatever the process that builds it: with any number of threads,
+//! from nothing or with all that earlier builds saved. The run rung builds its programs again in processes of their own,
+//! so that each has other addresses and other rests in its memory, and compares the files.
+const std = @import("std");
+const commands = @import("../project/commands.zig");
+const Library = @import("../project/library.zig").Library;
+const work = @import("../fast/work_pool.zig");
+const A = std.mem.Allocator;
+const Io = std.Io;
+const S = []const u8;
+const flag = "--build-from-nothing";
+
+pub fn isWorker(args: []const S) bool {
+    return args.len == 5 and std.mem.eql(u8, args[0], flag);
+}
+
+/// `args`: the package, an empty directory in the place of the user's saved code, the output and the threads.
+pub fn worker(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
+    const lease = try work.acquirePool(io, try std.fmt.parseInt(u32, args[4], 10));
+    defer lease.release();
+    const backing = std.heap.smp_allocator;
+    // Not `load`, which takes the saved library.
+    var lib = try Library.open(a, backing, io, try @import("../rust/session.zig").pinned(a), .{}, try @import("../project/files.zig").corpus(a), lease.pool);
+    _ = try lib.index(a, backing, @intCast(lease.pool.threadCount()));
+    return (try commands.make(a, io, args[2], &lib, .{ .dir = args[1], .output = args[3] }, lease.pool, w)).status;
+}
+
+/// Whether the builds of `app` with one thread and with `jobs` equal the program `ours`. `top` is for their files.
+pub fn check(a: A, io: Io, app: S, ours: S, top: S, jobs: u32, w: *Io.Writer) !bool {
+    const cwd = Io.Dir.cwd();
+    const limit: Io.Limit = .limited(1 << 30);
+    const want = try cwd.readFileAlloc(io, ours, a, limit);
+    var same = true;
+    for ([_]u32{ 1, @max(2, jobs) }) |n| {
+        const home = try std.fmt.allocPrint(a, "{s}/nothing-{d}", .{ top, n });
+        const output = try std.fmt.allocPrint(a, "{s}/steady-{d}", .{ top, n });
+        try cwd.createDirPath(io, home);
+        const ran = try std.process.run(a, io, .{
+            .argv = &.{ try std.process.executablePathAlloc(io, a), flag, app, home, output, try std.fmt.allocPrint(a, "{d}", .{n}) },
+            .stdout_limit = .limited(1 << 20),
+            .stderr_limit = .limited(1 << 20),
+        });
+        if (!std.meta.eql(ran.term, .{ .exited = 0 })) {
+            try w.print("{s}{s}steady: FAILED to build from nothing with {d} threads: {any}\n", .{ ran.stdout, ran.stderr, n, ran.term });
+            same = false;
+            continue;
+        }
+        const have = try cwd.readFileAlloc(io, output, a, limit);
+        if (difference(want, have)) |d| {
+            try w.print("steady: FAILED: {d} bytes differ between the program and one built from nothing with {d} threads, first at {x} of {d} and {d} bytes: {x} and {x}\n", .{ d.count, n, d.first, want.len, have.len, near(want, d.first), near(have, d.first) });
+            same = false;
+        }
+    }
+    if (same) try w.print("steady: {d} bytes are the same from nothing with 1 and {d} threads\n", .{ want.len, @max(2, jobs) });
+    try w.flush();
+    return same;
+}
+
+const Difference = struct { count: usize, first: usize };
+
+fn difference(x: S, y: S) ?Difference {
+    if (std.mem.eql(u8, x, y)) return null;
+    const n = @min(x.len, y.len);
+    var d: Difference = .{ .count = @max(x.len, y.len) - n, .first = n };
+    for (x[0..n], y[0..n], 0..) |p, q, i| if (p != q) {
+        d.first = @min(d.first, i);
+        d.count += 1;
+    };
+    return d;
+}
+
+fn near(x: S, at: usize) S {
+    return x[@min(at, x.len)..@min(at + 16, x.len)];
+}
+
+test "rust.ladder steady names the first byte that differs" {
+    const t = std.testing;
+    for ([_]struct { S, S, ?Difference }{
+        .{ "abcd", "abcd", null },
+        .{ "abcd", "aXcY", .{ .count = 2, .first = 1 } },
+        .{ "abc", "abcde", .{ .count = 2, .first = 3 } },
+        .{ "Xbc", "abcde", .{ .count = 3, .first = 0 } },
+    }) |row| try t.expectEqualDeep(row[2], difference(row[0], row[1]));
+}
