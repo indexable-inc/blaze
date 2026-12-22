@@ -322,7 +322,7 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
     return @intFromBool(passed != results.len);
 }
 
-test "rust.names ladder groups inputs missing workspace configuration" {
+test "rust.names ladder groups packages missing build targets" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -334,7 +334,7 @@ test "rust.names ladder groups inputs missing workspace configuration" {
             .data =
             \\[package]
             \\name = "x"
-            \\edition.workspace = true
+            \\edition = "2021"
             ,
         });
     }
@@ -346,6 +346,6 @@ test "rust.names ladder groups inputs missing workspace configuration" {
     errdefer std.debug.print("{s}", .{out.written()});
     try t.expectEqual(1, try ladder.run(a, t.io, &.{base}, 5, null, 1, false, false, &out.writer));
     try t.expect(std.mem.startsWith(u8, out.written(), "names: 0/2 crates"));
-    try t.expect(std.mem.indexOf(u8, out.written(), "2 sole, 2 crates, 2 faults: MissingWorkspaceField") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "2 sole, 2 crates, 2 faults: NoBuildTargets") != null);
     try t.expect(std.mem.endsWith(u8, out.written(), "a\n"));
 }
