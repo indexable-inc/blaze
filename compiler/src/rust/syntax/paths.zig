@@ -38,9 +38,9 @@ pub fn omitted(p: *P) E!t.Index {
 }
 
 pub fn path(p: *P, mode: Mode) E!t.Index {
-    // `#[$t]`, where a macro took `$t` as a type.
+    // `#[$t]` with `$t:ty`: a captured type that is a path serves as one.
     if (mode == .simple and p.eat(.open_none)) {
-        const inner = try path(p, mode);
+        const inner = try path(p, .simple);
         _ = try p.expect(.close_none);
         return inner;
     }

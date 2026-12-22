@@ -141,7 +141,8 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         .ptr, .ref => return yes,
         else => {},
     };
-    if (lang == .unpin and k == .coroutine) return error.UnknownCoroutineMovability;
+    // Only what never borrows from itself across a suspension can move after it started.
+    if (lang == .unpin and k == .coroutine) return check((try s.coroutine(k.coroutine.def)).kind == .gen, goal);
     return structural(s, .{ .tr = tr }, k);
 }
 fn tail(s: anytype, k: ty.Kind) anyerror!?Term {
@@ -293,14 +294,15 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
             return try all(s, req, try s.asCompared(try fold.subst(s.ts, captures, c.args)));
         },
         .coroutine => |c| {
-            const fields = (try s.q.coroutine(c.def)).fields;
+            const fields = try s.q.held(c.def);
             return try all(s, req, try s.asCompared(try fold.subst(s.ts, fields, c.args)));
         },
         inline .ptr, .ref, .pattern => |p| return try req.prove(s, p.ty),
         inline .array, .slice => |a| return try req.prove(s, a.elem),
         .prim, .arbitrary_int, .fn_ptr, .fn_def, .err => return yes,
         .infer => return maybe,
-        .alias => |a| return if (a.kind == .opaque_) error.OpaqueAutoTrait else null,
+        // Whether the type behind an `impl Trait` is `Send` is no secret.
+        .alias => |a| return if (a.kind == .opaque_) try req.prove(s, try s.asCompared(try fold.subst(s.ts, try s.q.revealed(a.def), a.args))) else null,
         .dynamic, .foreign, .param, .placeholder => return null,
         else => return error.InvalidAutoSelf,
     }
@@ -416,9 +418,12 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     if (written.status != .yes) return written;
     // A closure's signature has no regions left. Its binder says whether
     // it is general; flow checks the regions themselves.
-    const erased = k == .closure or k == .coroutine_closure;
+    const closure = k == .closure or k == .coroutine_closure;
+    // Code generation erases a pointer's bound regions too, so a goal's region has no name to meet there.
+    // It alone reveals opaque types. A check of a body still has to tell `fn(&'x u8)` from `for<'a> fn(&'a u8)`.
+    const erased = closure or (k == .fn_ptr and s.cache.reveal != null);
     const wanted = if (erased) try fold.erase(s.ts, args[1].term()) else args[1].term();
-    if (erased and sig.regions == 0 and s.ts.flags(args[1].term()).has_placeholder) return error.HigherRankedClosure;
+    if (closure and sig.regions == 0 and s.ts.flags(args[1].term()).has_placeholder) return error.HigherRankedClosure;
     if (!try relate.eq(s.table, wanted, input)) return check(false, goal);
     const out = values[values.len - 1].term();
     const p = s.ts.get(goal);

@@ -376,7 +376,7 @@ const Analysis = struct {
                 self.readLocal(.ret);
                 self.owe(self.plan.exit(self.state));
             },
-            .unwind_resume, .unwind_terminate, .unreachable_ => {},
+            .unwind_resume, .unwind_terminate, .unreachable_, .canceled => {},
             .switch_int => |v| {
                 try self.operand(v.value);
                 const targets = self.body.targets[v.targets.start..][0..v.targets.len];

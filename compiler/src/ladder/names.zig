@@ -103,7 +103,15 @@ pub const Result = struct {
     lexed: usize = 0,
     parsed: usize = 0,
     rows: ledger.Rows = .{},
+    costs: std.ArrayList(ledger.Cost) = .empty,
+    peak: u64 = 0,
+    /// Where a scoring worker says which rung it is on.
+    slot: ?*parts.Slot = null,
     sites: std.AutoHashMapUnmanaged(usize, S) = .empty,
+
+    pub fn enter(self: *const Result, rung: Rung) void {
+        if (self.slot) |s| s.enter(rung);
+    }
 
     /// What is wrong with the crate as a whole.
     pub fn whole(self: *Result, keep: A, rung: Rung, mark: ledger.Mark, reason: S) !void {
@@ -184,6 +192,12 @@ pub const Result = struct {
         try self.bodies.join(keep, &part.bodies);
         self.flow.add(part.flow);
         try self.rows.copy(keep, &part.rows);
+        for (part.costs.items) |cost| {
+            var own = cost;
+            own.path = try keep.dupe(u8, cost.path);
+            own.file = try keep.dupe(u8, cost.file);
+            try self.costs.append(keep, own);
+        }
         for (part.counts.keys(), part.counts.values()) |key, n| {
             if (self.counts.getPtr(key)) |old| old.* += n else try self.counts.put(keep, try keep.dupe(u8, key), n);
         }
@@ -207,15 +221,19 @@ const Lane = struct {
     library: ?*const Library = null,
     scratch: std.heap.ArenaAllocator,
     keep: std.heap.ArenaAllocator,
+    /// Holds `scripts` for the whole run.
+    outputs: std.heap.ArenaAllocator,
     registry: std.heap.ArenaAllocator,
     cache: ?graph.Cache = null,
     /// Keys of the library's crates, which every root shares.
     keys: []const ?[]const u64 = &.{},
     unlocked: bool = false,
+    /// Counts what the arenas hold, in a scoring worker.
+    budget: ?*items.Budget = null,
     team: Team = .{},
     scripts: ?Replay = null,
     stage: Stage,
-    report: ?*scoring.Report = null,
+    part: ?*parts.Part = null,
 
     fn planned(l: *Lane, pkg: Package, r: *Result) !void {
         const cache = &l.cache.?;
@@ -231,16 +249,39 @@ const Lane = struct {
         const file = try reader.canonical(a, try path.join(a, &.{ pkg.root, "Cargo.toml" }));
         const doc = try Io.Dir.cwd().readFileAlloc(cache.io, file, a, .limited(16 << 20));
         const opts = try @import("graph.zig").docsOptions(a, doc, try cache.readPublished(pkg.root), defaults) orelse return;
-        var retry: Result = .{ .docs_retry = true };
+        var retry: Result = .{ .docs_retry = true, .slot = r.slot };
         r.docs_retry = true;
         try l.attempt(pkg, &retry, opts);
         r.* = retry;
+    }
+
+    fn measure(lane: *Lane, pkg: Package, result: *Result) void {
+        _ = lane.scratch.reset(.{ .retain_with_limit = 8 << 20 });
+        lane.planned(pkg, result) catch |err| {
+            if (err == error.MissingRegistrySource and lane.cache.?.last_missing != null) {
+                const keep = lane.keep.allocator();
+                const key = std.fmt.allocPrint(keep, "MissingRegistrySource {s}", .{path.basename(lane.cache.?.last_missing.?)}) catch {
+                    result.failed = error.OutOfMemory;
+                    return;
+                };
+                result.whole(keep, .graph, .gap, key) catch {
+                    result.failed = error.OutOfMemory;
+                };
+            } else result.failed = err;
+        };
+        if (lane.part != null) if (result.source) |c| {
+            result.sourcesOf(lane.keep.allocator(), c) catch |err| {
+                result.failed = err;
+            };
+        };
+        result.source = null;
     }
 
     fn attempt(l: *Lane, pkg: Package, r: *Result, opts: graph.Options) !void {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
         var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| s else null, .{ .dir = pkg.root, .roots = &.{pkg.base}, .goal = .library, .graph = opts, .pool = l.team.pool });
+        r.enter(.names);
         r.graph_ns = p.graph_ns;
         r.graph_instructions = p.graph_instructions;
         for (p.front.libraries) |lib| try r.waits(keep, lib.options.name, lib, false);
@@ -277,29 +318,29 @@ const Batch = struct {
 
     fn work(self: *const Batch, i: usize, worker: *pool.WorkerCtx) void {
         const lane = &self.lanes[worker.worker_id];
-        _ = lane.scratch.reset(.{ .retain_with_limit = 8 << 20 });
         const result = &self.results[i];
         result.* = .{};
-        {
-            lane.planned(self.packages[i], result) catch |err| {
-                if (err == error.MissingRegistrySource and lane.cache.?.last_missing != null) {
-                    const keep = lane.keep.allocator();
-                    const key = std.fmt.allocPrint(keep, "MissingRegistrySource {s}", .{path.basename(lane.cache.?.last_missing.?)}) catch {
-                        result.failed = error.OutOfMemory;
-                        return;
-                    };
-                    result.whole(keep, .graph, .gap, key) catch {
-                        result.failed = error.OutOfMemory;
-                    };
-                } else result.failed = err;
-            };
-            if (lane.report != null) if (result.source) |c| {
-                result.sourcesOf(lane.keep.allocator(), c) catch |err| {
-                    result.failed = err;
-                };
-            };
-            result.source = null;
-        }
+        const part = lane.part orelse return lane.measure(self.packages[i], result);
+        if (part.drain.load(.monotonic)) return;
+        const slot = &part.slots[worker.worker_id];
+        slot.beginCrate(i);
+        defer slot.end();
+        result.slot = slot;
+        const budget = lane.budget.?;
+        budget.high.store(budget.used(), .monotonic);
+        lane.measure(self.packages[i], result);
+        if (result.failed) |err| if (err == error.OutOfMemory) {
+            // The lane is full, and the row needs some.
+            _ = lane.scratch.reset(.free_all);
+            _ = lane.keep.reset(.free_all);
+            result.* = .{ .slot = slot };
+            result.whole(lane.keep.allocator(), slot.at(), .gap, "memory") catch |e| return part.fail(e);
+        };
+        result.peak = budget.peak();
+        record(lane.keep.allocator(), part, .corpus, self.packages[i], result) catch |err| part.fail(err);
+        // The journal has it all.
+        result.* = .{};
+        _ = lane.keep.reset(.{ .retain_with_limit = 8 << 20 });
     }
 };
 
@@ -307,7 +348,7 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
     return runStage(a, io, roots, top, names_root, jobs, unlocked, .names, failures, w);
 }
 
-const scoring = @import("score.zig");
+const parts = @import("parts.zig");
 const session_mod = @import("../rust/session.zig");
 const files = @import("../project/files.zig");
 const Library = @import("../project/library.zig").Library;
@@ -317,13 +358,34 @@ pub const Stage = enum { names, items, bodies, flow, code, score };
 const S = []const u8;
 
 pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
-    return execute(io, roots, top, boundary, jobs, unlocked, stage, failures, w, null, std.math.maxInt(usize));
+    return execute(io, roots, top, boundary, jobs, unlocked, stage, failures, w, null);
 }
 
-pub fn score(_: A, io: Io, corpus: S, limit: usize, jobs: u32, stage: Stage, report: *scoring.Report) !void {
+/// Scores what a parent asked for in `dir`.
+pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage) !u8 {
+    var part = try parts.Part.open(a, io, dir, stage);
+    const watch = try std.Thread.spawn(.{}, parts.Part.watch, .{&part});
+    defer {
+        part.finished.store(true, .release);
+        watch.join();
+    }
     var buffer: [512]u8 = undefined;
     var discard = Io.Writer.Discarding.init(&buffer);
-    _ = try execute(io, &.{corpus}, 0, null, jobs, true, stage, false, &discard.writer, report, limit);
+    _ = try execute(io, &.{corpus}, 0, null, jobs, true, stage, false, &discard.writer, &part);
+    if (part.failed) |err| return err;
+    return 0;
+}
+
+/// Whether a score that stops at `stage` measures `rung`.
+pub fn covers(stage: Stage, rung: Rung) bool {
+    return switch (rung) {
+        .graph, .lex, .syntax, .names => true,
+        .items => stage == .items or stage == .score,
+        .bodies => stage == .bodies or stage == .flow or stage == .score,
+        .flow => stage == .flow or stage == .score,
+        .code => stage == .code or stage == .score,
+        .run, .reject => false,
+    };
 }
 
 /// Appends the first rows of DIR/top5000.tsv. False when DIR has none.
@@ -344,24 +406,31 @@ pub fn ranked(a: A, io: Io, dir: S, limit: usize, packages: *std.ArrayList(Packa
     return true;
 }
 
-fn record(out: *scoring.Report, group: ledger.Group, stage: Stage, pkg: Package, r: *Result) !void {
-    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows };
-    const planned = r.graph_ns != 0;
-    root.cells.set(.graph, .{ .measured = true, .done = @intFromBool(planned), .total = 1, .ns = r.graph_ns, .instructions = r.graph_instructions });
-    if (r.ns != 0) {
-        root.cells.set(.lex, .{ .measured = true, .done = r.lexed, .total = r.sources });
-        root.cells.set(.syntax, .{ .measured = true, .done = r.parsed, .total = r.sources });
-        root.cells.set(.names, .{ .measured = true, .done = r.resolved, .total = r.total, .ns = r.ns, .instructions = r.instructions });
-        if (stage == .items or stage == .score) root.cells.set(.items, .{ .measured = true, .done = r.answered, .total = r.definitions, .ns = r.query_ns, .instructions = r.query_instructions });
-        if (stage == .bodies or stage == .flow or stage == .score) root.cells.set(.bodies, .{ .measured = true, .done = r.bodies.done(), .total = r.bodies.total(), .ns = r.bodies.ns, .instructions = r.bodies.instructions });
-        if (stage == .flow or stage == .score) root.cells.set(.flow, .{ .measured = true, .done = r.flow.done(), .total = r.flow.total(), .ns = r.flow.ns, .instructions = r.flow.instructions });
-        if (stage == .code or stage == .score) root.cells.set(.code, .{ .measured = true, .done = r.code.stats.count, .total = r.code.total, .ns = r.code.ns, .instructions = r.code.instructions });
-    }
-    for (root.rows.bad.items) |*row| row.file = try @import("../rust/paths.zig").shown(out.a, pkg.root, row.file);
-    try out.record(group, &root);
+fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result) !void {
+    if (r.failed) |err| try r.whole(a, if (r.graph_ns == 0) .graph else .names, .of(.of(err)), @errorName(err));
+    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak };
+    root.cells.set(.graph, .{ .measured = true, .done = @intFromBool(r.graph_ns != 0), .total = 1, .ns = r.graph_ns, .instructions = r.graph_instructions });
+    if (r.ns != 0) for (std.enums.values(Rung)) |rung| {
+        if (!covers(part.stage, rung)) continue;
+        root.cells.set(rung, switch (rung) {
+            .graph => continue,
+            .lex => .{ .measured = true, .done = r.lexed, .total = r.sources },
+            .syntax => .{ .measured = true, .done = r.parsed, .total = r.sources },
+            .names => .{ .measured = true, .done = r.resolved, .total = r.total, .ns = r.ns, .instructions = r.instructions },
+            .items => .{ .measured = true, .done = r.answered, .total = r.definitions, .ns = r.query_ns, .instructions = r.query_instructions },
+            .bodies => .{ .measured = true, .done = r.bodies.done(), .total = r.bodies.total(), .ns = r.bodies.ns, .instructions = r.bodies.instructions },
+            .flow => .{ .measured = true, .done = r.flow.done(), .total = r.flow.total(), .ns = r.flow.ns, .instructions = r.flow.instructions },
+            .code => .{ .measured = true, .done = r.code.stats.count, .total = r.code.total, .ns = r.code.ns, .instructions = r.code.instructions },
+            .run, .reject => unreachable,
+        });
+    };
+    const shown = @import("../rust/paths.zig").shown;
+    for (root.rows.bad.items) |*row| row.file = try shown(a, pkg.root, row.file);
+    for (root.costs.items) |*cost| cost.file = try shown(a, pkg.root, cost.file);
+    try part.record(group, &root);
 }
 
-fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer, report: ?*scoring.Report, limit: usize) !u8 {
+fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer, part: ?*parts.Part) !u8 {
     if (roots.len == 0) return error.EmptyCorpus;
     var budget = items.Budget.init(std.heap.smp_allocator, 6_000_000_000);
     const backing = budget.allocator();
@@ -372,7 +441,11 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     var corpus: ?[]const u8 = null;
     {
         const dir = try Io.Dir.cwd().realPathFileAlloc(io, roots[roots.len - 1], a);
-        if (try ranked(a, io, dir, limit, &packages)) corpus = dir;
+        if (part) |p| {
+            const src = try Io.Dir.cwd().realPathFileAlloc(io, try path.join(a, &.{ dir, "src" }), a);
+            for (p.names) |name| try packages.append(a, .{ .root = try path.join(a, &.{ src, name }), .base = src });
+            corpus = dir;
+        } else if (try ranked(a, io, dir, std.math.maxInt(usize), &packages)) corpus = dir;
     }
     const explicit = roots[0 .. roots.len - @as(usize, @intFromBool(corpus != null))];
     var base: ?S = if (boundary) |dir| try Io.Dir.cwd().realPathFileAlloc(io, dir, a) else null;
@@ -391,6 +464,11 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     const lease = try pool.acquirePool(io, jobs);
     defer lease.release();
     const whole: Team = .{ .pool = lease.pool };
+    if (part) |p| {
+        if (lease.pool.threadCount() > p.slots.len) return error.TooManyJobs;
+        p.slots[0].beginSysroot();
+    }
+    const score_library = if (part) |p| p.sysroot else false;
     if (vendored or !@import("builtin").is_test) {
         const dir = if (vendored) base.? else try session_mod.pinned(a);
         const library = try a.create(Library);
@@ -427,7 +505,8 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             if (!all and !selected) continue;
             const r = &results[pkgs.items.len];
             try pkgs.append(a, .{ .root = unit.package.dir, .base = dir });
-            if (report != null) try r.sourcesOf(a, c);
+            if (part) |p| r.slot = &p.slots[0];
+            if (score_library) try r.sourcesOf(a, c);
             targets[@backingInt(c.options.id)] = r;
             r.ns = elapsed;
             r.bytes = c.bytes;
@@ -438,7 +517,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             while (needs.next()) |i| if (i != index) {
                 try r.waits(a, units[i].package.name, plan.built[i].?, plan.missingOutput(i));
             };
-            r.show_sites = report == null and (stage == .items or stage == .names);
+            r.show_sites = part == null and (stage == .items or stage == .names);
             try r.report(a, c);
             r.name_faults = r.counts.count();
         }
@@ -451,7 +530,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             known = keys.made;
         }
         if (stage != .names) {
-            if (report != null or (vendored and corpus == null)) {
+            if (score_library or (vendored and corpus == null)) {
                 const db = try a.create(Database);
                 db.* = try library.front.queries(whole.size());
                 library.db = db;
@@ -461,19 +540,20 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
                 if (corpus != null) try w.print("sysroot index: {d} faults, {d} unplaced impls outside root counts\n", .{ q.faults.items.len, library.db.?.index.unplaced.items.len });
             }
         }
-        if (report) |out| for (pkgs.items, sys) |pkg, *r| {
+        if (score_library) for (pkgs.items, sys) |pkg, *r| {
             r.graph_ns = @max(1, graph_ns / sys.len);
             r.graph_instructions = library.graph_instructions / sys.len;
             // Units are read side by side, so only their sum is known.
             r.instructions = library.names_instructions / sys.len;
-            try record(out, .sysroot, stage, pkg, r);
+            try record(a, part.?, .sysroot, pkg, r);
         };
         if (vendored and corpus == null) return items.summarize(a, pkgs.items, sys, now() - started, if (stage == .names) 1 else whole.size(), stage, true, false, budget.exceeded(), top, failures, w);
     }
     if (corpus == null) for (roots) |root| {
         try collect(a, io, root, &packages);
     };
-    if (packages.items.len == 0) return error.EmptyCorpus;
+    if (part) |p| p.slots[0].end();
+    if (packages.items.len == 0) return if (part != null) 0 else error.EmptyCorpus;
     if (corpus == null) if (dir_scripts) |home| {
         // A published crate reads its dependencies, which lie beside it.
         const src = try path.join(a, &.{ home, "src" });
@@ -482,7 +562,14 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         };
     };
     const lanes = try a.alloc(Lane, lease.pool.threadCount());
-    for (lanes) |*lane| lane.* = .{ .stage = stage, .report = report, .scratch = .init(backing), .keep = .init(backing), .registry = .init(backing) };
+    // A crate that needs more than its lane may have costs no other crate its verdict.
+    const budgets = try a.alloc(items.Budget, if (part != null) lanes.len else 0);
+    for (budgets) |*b| b.* = .init(std.heap.smp_allocator, 4_000_000_000);
+    for (lanes, 0..) |*lane, i| {
+        const b = if (part != null) &budgets[i] else null;
+        const from = if (b) |own| own.allocator() else backing;
+        lane.* = .{ .stage = stage, .part = part, .budget = b, .scratch = .init(from), .keep = .init(from), .outputs = .init(from), .registry = .init(from) };
+    }
     const dir = corpus orelse try files.corpus(a);
     for (lanes) |*lane| {
         lane.unlocked = unlocked;
@@ -490,7 +577,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         lane.team = if (packages.items.len == 1) whole else .{};
         lane.library = base_library;
         lane.keys = known;
-        if (dir_scripts) |home| lane.scripts = try Replay.open(lane.keep.allocator(), io, home);
+        if (dir_scripts) |home| lane.scripts = try Replay.open(lane.outputs.allocator(), io, home);
         lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = if (corpus != null) packages.items[0].base else try path.join(a, &.{ dir, "src" }), .index_dir = try path.join(a, &.{ dir, "index" }) };
     }
     if (dir_scripts != null and lanes[0].scripts == null) try w.writeAll("no build script outputs with the keys of this source, so their crates are blocked; run: zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus\n");
@@ -498,6 +585,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         if (lane.scripts) |*replay| replay.close();
         lane.scratch.deinit();
         lane.keep.deinit();
+        lane.outputs.deinit();
         lane.registry.deinit();
     };
     const results = try a.alloc(Result, packages.items.len);
@@ -506,10 +594,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     lease.pool.parallelForSteal(results.len, &batch, Batch.work);
     const elapsed = now() - start;
 
-    if (report) |out| for (packages.items, results) |pkg, *r| {
-        if (r.failed) |err| try r.whole(a, if (r.graph_ns == 0) .graph else .names, .of(.of(err)), @errorName(err));
-        try record(out, .corpus, stage, pkg, r);
-    };
+    if (part != null) return 0;
     return items.summarize(a, packages.items, results, elapsed, lanes.len, stage, true, corpus != null, budget.exceeded(), top, failures, w);
 }
 
@@ -574,7 +659,7 @@ test "rust.session directory and explicit workspace select the same dependency c
     var waits = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{waits.written()});
     try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .items, true, &waits.writer));
-    for ([_]S{ "unresolved_path: Absent", "blocked names blocked by names: unresolved_path: Absent  leaf  ", "leaf" ++ std.fs.path.sep_str ++ "src" ++ std.fs.path.sep_str ++ "lib.rs:1: pub type T=Absent;" }) |text|
+    for ([_]S{ "unresolved_path: Absent", "blocked items refused name", "blocked names blocked by names: unresolved_path: Absent  leaf  ", "leaf" ++ std.fs.path.sep_str ++ "src" ++ std.fs.path.sep_str ++ "lib.rs:1: pub type T=Absent;" }) |text|
         try t.expect(std.mem.indexOf(u8, waits.written(), text) != null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=u8;" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "sysroot/src/lib.rs", .data = "fn bad(_: Missing) {}" });

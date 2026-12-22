@@ -204,7 +204,7 @@ pub fn Solver(comptime Q: type) type {
             s.closure_reads +%= 1;
             return s.table.closures.get(d) orelse try s.q.callable(d);
         }
-        /// What it yields and returns. What it holds while suspended is `s.q.coroutine`'s to say.
+        /// What it yields and returns. What it holds while suspended is `s.q.held`'s to say.
         pub fn coroutine(s: *Self, d: Def) !query.Coroutine {
             s.closure_reads +%= 1;
             return s.table.coroutines.get(d) orelse try s.q.coroutine(d);
@@ -274,14 +274,40 @@ pub fn Solver(comptime Q: type) type {
                 }
                 if (hit == rejected) return no(g);
             }
-            if (s.depth == 0) s.remaining = s.goal_limit;
+            if (s.depth == 0) {
+                s.remaining = s.goal_limit;
+                s.table.newSearch();
+            }
+            // Each condition of an adapter asks for the inner iterator's item again: without this, the
+            // work doubles or worse with every adapter.
+            const again: ?Term = if (global or s.trace != null) null else try s.answerKey(g);
+            if (again) |k2| if (s.table.answer(k2)) |found| {
+                const holds = found.status != .yes or k2 == g or try eq(s.table, s.ts.get(found.goal).is_projection.term.term(), s.ts.get(g).is_projection.term.term());
+                if (holds) {
+                    if (found.reads) s.closure_reads +%= 1;
+                    s.regional = s.regional or found.regional;
+                    return switch (found.status) {
+                        .yes => yes,
+                        .no => .{ .status = .no, .failed = found.failed },
+                        .ambiguous => .{ .status = .ambiguous, .failed = found.failed },
+                    };
+                }
+            };
             if (s.depth == s.stack.len or s.remaining == 0) return overflow(g);
             s.remaining -= 1;
+            const left = s.remaining;
             const key = if (s.ts.flags(g).has_infer) blk: {
                 var c: Canonical = .{ .ts = s.ts };
                 defer c.ids.deinit(s.ts.allocator());
                 break :blk try c.visit(g);
             } else g;
+            // A placeholder belongs to a binder that ends with the trial.
+            const shared = again != null and s.table.universe == 0 and s.ts.flags(g).has_infer;
+            if (shared) if (s.table.form(key)) |status| return switch (status) {
+                .yes => yes,
+                .no => no(g),
+                .ambiguous => ambiguous,
+            };
             const cycle: Cycle = switch (s.ts.get(g)) {
                 .is_trait => |p| blk: {
                     const f = (try s.q.trait(p.trait)).flags;
@@ -342,7 +368,29 @@ pub fn Solver(comptime Q: type) type {
                 if (indebted and result.status == .yes) try s.keepOwed(snap) else s.table.rollback(snap);
             } else s.table.commit(snap);
             if (regional and s.depth == 1) try s.oweGoal(g, !inner);
+            // An answer that asked nothing else is as cheap to find again.
+            if (again) |k2| if (before == s.cycles and left != s.remaining) {
+                const status: @FieldType(infer.Answer, "status") = switch (result.status) {
+                    .yes => .yes,
+                    .no => .no,
+                    .ambiguous => .ambiguous,
+                    .overflow => return result,
+                };
+                const goal = if (status == .yes) try s.table.resolve(g) else g;
+                if (shared and independent and !indebted and !regional and goal == g) {
+                    try s.table.rememberForm(key, status);
+                } else try s.table.remember(.{ .key = k2, .goal = goal, .failed = result.failed, .status = status, .regional = regional, .reads = !independent });
+            };
             return result;
+        }
+        /// Who asks for an associated type's value brings a new variable for it each time.
+        fn answerKey(s: *Self, g: Term) !Term {
+            var k = s.ts.get(g);
+            if (k != .is_projection or k.is_projection.term.sort != .ty or s.ts.flags(k.is_projection.args).has_infer) return g;
+            const value = s.ts.get(k.is_projection.term.term());
+            if (value != .infer or value.infer.kind != .general) return g;
+            k.is_projection.term = .of(.ty, .err);
+            return s.ts.make(k);
         }
         fn ignored(s: *Self, g: Term) !void {
             s.regional = true;
@@ -805,8 +853,13 @@ pub fn Solver(comptime Q: type) type {
             switch (kind) {
                 inline .is_trait, .is_projection => |*p| {
                     // A variable can stand for no lifetime of the goal's binder.
-                    if (p.regions != 0 or !s.ts.flags(p.args).has_alias) return false;
-                    p.args = try s.spread(p.args, goals) orelse return false;
+                    if (p.regions != 0) return false;
+                    if (s.ts.flags(p.args).has_alias) p.args = try s.spread(p.args, goals) orelse return false;
+                    // `<T as Tr>::X == <(?A, ?B) as Tr>::X`, where T's bound gives no value.
+                    if (@hasField(@TypeOf(p.*), "term")) if (s.ts.flags(p.term.term()).has_alias) {
+                        const value = try s.spread(try s.ts.list(&.{p.term}), goals) orelse return false;
+                        p.term = s.ts.items(value)[0];
+                    };
                 },
                 else => return false,
             }
@@ -896,7 +949,9 @@ pub fn Solver(comptime Q: type) type {
                 return .{ .value = try ts.make(.{ .tuple = .{ .elems = try ts.list(tys[0 .. tys.len - 1]) } }), .expected = items[1].term() };
             };
             switch (ts.tag(self)) {
-                .alias, .param, .placeholder, .dynamic => return null,
+                .param, .placeholder, .dynamic => return null,
+                // Only an impl for all types fits one, and its own bounds come first, below.
+                .alias => if (ts.get(self).alias.kind != .opaque_ or s.q.langOf(tr) != null) return null,
                 .adt => {},
                 // `n + x` with `x: u32` fits one impl, so a literal's `n` is that u32 and not
                 // the default. The language's own impls for `uN` take `uN` alone.
@@ -1108,14 +1163,23 @@ pub fn Solver(comptime Q: type) type {
             var uncertain = false;
             var barred = false;
             const reads = s.closure_reads;
+            // The last impl that fits stays applied until another is tried: to try the only one and
+            // then apply it doubles the work with every level of nesting.
+            var held: ?infer.Snapshot = null;
+            defer if (held) |h| s.table.rollback(h);
             while (it.next()) |id| {
                 const imp = try s.q.impl(id);
                 const header = imp.trait orelse return error.InherentInTraitIndex;
                 if (header.def != tr or !s.sees(id)) continue;
                 if (constness != .not and header.constness != .const_) continue;
                 it.learn(.of(s.table, header.args));
+                if (held) |h| s.table.rollback(h);
+                held = null;
                 const probe = s.table.snapshot();
-                defer s.table.rollback(probe);
+                var keep = false;
+                defer if (keep) {
+                    held = probe;
+                } else s.table.rollback(probe);
                 const regional = s.regional;
                 const opposed = (header.polarity == .negative) != neg;
                 const asked: ?Term = if (opposed and args.isLocal()) try s.renamed(args) else null;
@@ -1158,6 +1222,7 @@ pub fn Solver(comptime Q: type) type {
                     }
                 }
                 best = .{ .def = id, .args = a.args };
+                keep = !contested;
                 indebted = s.table.owed.items.len != probe.owed;
             }
             if (uncertain or barred and best != null) return ambiguous;
@@ -1166,9 +1231,14 @@ pub fn Solver(comptime Q: type) type {
             if (contested and args.isLocal() and !try s.covers(inst.def, args, constness)) return ambiguous;
             // Every trial was undone, and with it what one taught about a closure's signature.
             if (indebted or reads != s.closure_reads or args.isLocal() or inst.args.isLocal() or s.env.isLocal()) {
-                const a = try s.apply(inst.def, args, constness);
-                if (a.result.status != .yes) return a.result;
-                inst.args = a.args;
+                if (held) |h| {
+                    held = null;
+                    s.table.commit(h);
+                } else {
+                    const a = try s.apply(inst.def, args, constness);
+                    if (a.result.status != .yes) return a.result;
+                    inst.args = a.args;
+                }
             }
             out.* = inst;
             return yes;

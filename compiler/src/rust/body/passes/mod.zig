@@ -227,7 +227,7 @@ fn inherited(a: A, ts: ty.Types, q: anytype, d: ids.Def) !hazard.Set {
 
 /// Marks what constant evaluation can reach: the body itself if it is const,
 /// and the body of each `const` closure. Null when that is nothing.
-pub fn constParts(a: A, b: *const hir.Body, const_body: bool) !?[]const bool {
+pub fn constParts(a: A, b: *const hir.Body, const_body: bool) !?[]bool {
     var any = const_body;
     for (b.exprs) |n| any = any or (n == .closure and n.closure.is_const);
     if (!any) return null;
@@ -246,6 +246,97 @@ pub fn constParts(a: A, b: *const hir.Body, const_body: bool) !?[]const bool {
     };
     return parts;
 }
+
+/// Takes from `parts` what stands after an expression that never ends: rustc's rules for constants
+/// hold for what control flow reaches, whatever a condition's value is.
+fn dropUnreached(a: A, b: *const hir.Body, t: *const typed.Typed, parts: []bool) !void {
+    const known = try a.alloc(?bool, b.exprs.len);
+    defer a.free(known);
+    @memset(known, null);
+    var walk: Unreached = .{ .a = a, .b = b, .t = t, .known = known, .parts = parts };
+    defer walk.dropped.deinit(a);
+    for (b.exprs, 0..) |n, i| if (n == .block or n == .call or n == .method) {
+        _ = try walk.ends(@fromBackingInt(@as(u32, @intCast(i))));
+    };
+    while (walk.dropped.pop()) |v| {
+        const i = @backingInt(v.e);
+        parts[i] = false;
+        // A closure's body is a part of its own.
+        if (b.exprs[i] != .closure) try v.children(a, b, &walk.dropped, false);
+    }
+}
+
+const Unreached = struct {
+    a: A,
+    b: *const hir.Body,
+    t: *const typed.Typed,
+    known: []?bool,
+    parts: []bool,
+    dropped: std.ArrayList(Visit) = .empty,
+
+    /// Whether nothing runs after this expression. Asked once for each, with the operands before it.
+    fn ends(w: *Unreached, e: hir.Expr) std.mem.Allocator.Error!bool {
+        const i = @backingInt(e);
+        if (w.known[i]) |answer| return answer;
+        const never = w.t.expr_ty[i] == ty.Term.never;
+        const answer = switch (w.b.exprs[i]) {
+            .return_, .break_, .continue_, .become_ => true,
+            .loop => never,
+            // A type that the context expects hides that no arm ends, so the arms say it.
+            .if_ => |x| blk: {
+                const cut = try w.ends(x.cond);
+                const then = try w.next(cut, x.then);
+                break :blk if (x.else_.unwrap()) |v| try w.next(cut, v) and then else cut;
+            },
+            .match => |x| blk: {
+                const cut = try w.ends(x.value);
+                var all = true;
+                for (w.b.list(x.arms)) |arm| {
+                    if (arm.guard.unwrap()) |v| _ = try w.next(cut, v);
+                    all = try w.next(cut, arm.body) and all;
+                }
+                break :blk all;
+            },
+            .call => |x| try w.called(i, x.callee, x.args) or never,
+            .method => |x| try w.called(i, x.receiver, x.args) or never,
+            .block => |x| blk: {
+                var cut = false;
+                for (w.b.list(x.stmts)) |s| switch (s) {
+                    .item => {},
+                    .expr => |v| cut = try w.next(cut, v.value),
+                    .let => |l| {
+                        if (l.init.unwrap()) |v| cut = try w.next(cut, v);
+                        if (l.else_.unwrap()) |v| if (cut) try w.drop(v);
+                    },
+                };
+                if (x.tail.unwrap()) |v| cut = try w.next(cut, v);
+                // A `break` can leave a labelled block before its end.
+                break :blk never or cut and !x.labelled;
+            },
+            else => false,
+        };
+        w.known[i] = answer;
+        return answer;
+    }
+
+    fn called(w: *Unreached, i: usize, first: hir.Expr, args: hir.Range(hir.Expr)) !bool {
+        var cut = try w.ends(first);
+        for (w.b.list(args)) |arg| cut = try w.next(cut, arg);
+        if (cut) w.parts[i] = false;
+        return cut;
+    }
+
+    /// `cut` says whether something before `e` ends; the answer says it for what follows.
+    fn next(w: *Unreached, cut: bool, e: hir.Expr) !bool {
+        if (!cut) return w.ends(e);
+        try w.drop(e);
+        return true;
+    }
+
+    fn drop(w: *Unreached, e: hir.Expr) !void {
+        try w.dropped.append(w.a, .{ .e = e, .grant = .{} });
+    }
+};
 
 /// A constant can show only a `&str` when it panics.
 fn panicsWithOther(c: anytype, t: *const typed.Typed, n: hir.Node) !bool {
@@ -301,6 +392,7 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
     const b = c.b;
     const parts = try constParts(c.a, b, const_body) orelse return null;
     defer c.a.free(parts);
+    try dropUnreached(c.a, b, t, parts);
     for (b.exprs, parts, 0..) |n, evaluated, i| {
         if (!evaluated) continue;
         const fault: Fault = .{ .code = .not_const, .origin = b.expr_origins[i] };

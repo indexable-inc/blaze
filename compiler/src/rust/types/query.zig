@@ -19,6 +19,8 @@
 //!   signature(def) Error!Signature
 //!   callable(def) Error!Callable
 //!   coroutine(def) Error!Coroutine
+//!   held(def) Error!List                      the types that a coroutine can hold while it is suspended
+//!   revealed(def) Error!ty.Ty                the type behind an `impl Trait`, erased, in the parameters that name it
 //!   adt(def) Error!*const Adt
 //!   trait(def) Error!*const Trait
 //!   impl(def) Error!*const Impl
@@ -114,7 +116,14 @@ pub const Signature = struct {
 };
 
 pub const Callable = struct { kind: ty.ClosureKind, signature: Signature, captures: ty.List };
-pub const Coroutine = struct { kind: enum { future, gen, async_gen, plain }, resume_ty: ty.Term, yield_ty: ty.Term, output: ty.Term, fields: ty.List };
+pub const Coroutine = struct {
+    kind: Kind,
+    resume_ty: ty.Term,
+    yield_ty: ty.Term,
+    output: ty.Term,
+
+    pub const Kind = enum { future, gen, async_gen, plain };
+};
 
 pub const Adt = struct {
     kind: enum { struct_, union_, enum_ },

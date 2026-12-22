@@ -14,7 +14,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, x: anytype) Error!Term {
     const tree = &q.source(d).tree;
     for (tree.list(tree.as(.path, x.witness).segments)) |seg|
         if (tree.as(.segment, seg).args != .none) return q.fail(d, "a witness takes no arguments");
-    const r = q.path(d, x.witness) orelse return q.fail(d, "unresolved witness");
+    const r = try @import("paths.zig").resolved(q, d, x.witness, "unresolved witness");
     if (r.unresolved != 0 or r.res != .def or !witness.named(q, r.res.def)) return q.fail(d, "a witness must be a named impl");
     const w = r.res.def;
     const wanted = query.SelfKey.of(q.types, try q.typeOf(w));

@@ -78,7 +78,7 @@ test "every x86-64 encoder is decoded with the registers that it was given" {
         if (comptime named(name, .{ "forward", "bind" }) or starts(name, .{"sfi"})) continue;
         const params = @typeInfo(F).@"fn".param_types;
         const registers: [4][3]Reg = .{ .{ .rbx, .rsi, .r9 }, .{ .r8, .rdi, .r12 }, .{ .r13, .r12, .rbx }, .{ .rdi, .r13, .rsi } };
-        for (registers) |regs| for ([_]i32{ 0, 5, 300 }) |number| {
+        for (registers, [_]u4{ 0, 6, 9, 15 }) |regs, vector| for ([_]i32{ 0, 5, 300 }) |number| {
             var args: std.meta.ArgsTuple(F) = undefined;
             var given: [3]u8 = undefined;
             var n: usize = 0;
@@ -93,9 +93,9 @@ test "every x86-64 encoder is decoded with the registers that it was given" {
                     n += 1;
                 },
                 x86_enc.Cond => args[k] = .ne,
-                // Shift counts, narrow displacements and a vector register.
+                // Shift counts and narrow displacements.
                 u8, i8 => args[k] = 7,
-                u3 => args[k] = 6,
+                u4 => args[k] = vector,
                 else => args[k] = @intCast(number),
             };
             try @call(.auto, @field(x86_enc, name), args);
@@ -107,7 +107,8 @@ test "every x86-64 encoder is decoded with the registers that it was given" {
             if (comptime starts(name, .{ "div", "idiv" })) extra = .{ .reads = 5, .writes = 5, .sp = false };
             if (comptime named(name, .{"cqo"})) extra = .{ .reads = 1, .writes = 4, .sp = false };
             if (comptime std.mem.endsWith(u8, name, "Cl64")) extra.reads = 2;
-            if (comptime named(name, .{"storeRspXmm"})) extra.reads = 1 << (FP + 6);
+            if (comptime named(name, .{"storeRspXmm"})) extra.reads = @as(u64, 1) << (FP + @as(u6, vector));
+            if (comptime named(name, .{"loadRspXmm"})) extra.writes = @as(u64, 1) << (FP + @as(u6, vector));
             const isa = x86_decode.Decoder{ .code = buf.items };
             const s = isa.decode(0);
             tried += 1;
@@ -142,7 +143,7 @@ test "every aarch64 encoder is decoded with the registers that it was given" {
         const F = @TypeOf(@field(arm_enc, name));
         if (@typeInfo(F) != .@"fn" or @typeInfo(F).@"fn".return_type != u32) continue;
         // Transformations of another word, and lane words: the test of operations has them.
-        if (comptime named(name, outside) or named(name, .{ "precision", "neonBinary", "umovHalf" }) or starts(name, .{"sfi"})) continue;
+        if (comptime named(name, outside) or named(name, .{ "precision", "neonBinary", "umovHalf", "relink" }) or starts(name, .{"sfi"})) continue;
         const params = @typeInfo(F).@"fn".param_types;
         for ([_][4]u5{ .{ 1, 2, 3, 4 }, .{ 30, 17, 9, 0 } }) |regs| for ([_]bool{ false, true }) |flag| {
             var args: std.meta.ArgsTuple(F) = undefined;
@@ -262,7 +263,7 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
             try b.store64(slot, try in.p(0), 8);
             break :blk try b.load64(slot, 8);
         },
-        .argument_area => try b.load64(try b.argumentArea(.incoming, 16), 8),
+        .argument_area => try b.load64(try b.argumentArea(.incoming, 16, .system), 8),
         .load8 => try b.load8(try in.p(0), 1),
         .load16 => try b.load16(try in.p(0), 2),
         .load32 => try b.load32(try in.p(0), 4),

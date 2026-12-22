@@ -111,6 +111,27 @@ const Builder = struct {
         s.projections.appendAssumeCapacity(step);
         return .{ .local = p.local, .path = .{ .start = @intCast(at), .len = count } };
     }
+    /// Puts the length of the slice at `p` in `to`. It is beside the pointer that reaches `p`, also where the slice
+    /// is the last field of what that points to.
+    pub fn length(s: *Builder, to: P, p: P, by: enum { indexed, matched_place }, o: O) !void {
+        const steps = s.projections.items[p.path.start..][0..p.path.len];
+        var n = steps.len;
+        while (n != 0) {
+            n -= 1;
+            switch (steps[n]) {
+                .field => {},
+                .deref => {
+                    try s.emit(.{ .fake_read = .{ .cause = switch (by) {
+                        .indexed => .indexed,
+                        .matched_place => .matched_place,
+                    }, .place = p } }, o);
+                    return s.assign(to, .{ .unary = .{ .op = .ptr_metadata, .value = .{ .copy = .{ .local = p.local, .path = .{ .start = p.path.start, .len = @intCast(n) } } } } }, o);
+                },
+                .index, .constant_index, .subslice, .downcast => return error.InvalidUnsizedPlace,
+            }
+        }
+        return error.GapUnsizedLocal;
+    }
     pub fn integer(s: *Builder, t: T, bits: u128) !g.Operand {
         const k = try s.ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } });
         return .{ .constant = .{ .ty = t, .value = .{ .term = k } } };
@@ -302,12 +323,8 @@ const Builder = struct {
                 try s.into(x.index, index);
                 try fakes.release(s, .index, o);
                 const len: g.Operand = if (base == .array) .{ .constant = .{ .ty = .usize, .value = .{ .term = base.array.len } } } else blk: {
-                    var ptr = root;
-                    if (ptr.path.len == 0) return error.GapUnsizedLocal;
-                    ptr.path.len -= 1;
-                    if (s.projections.items[ptr.path.start + ptr.path.len] != .deref) return error.GapUnsizedField;
                     const size = try s.temp(.usize, o);
-                    try s.assign(size, .{ .unary = .{ .op = .ptr_metadata, .value = .{ .copy = ptr } } }, o);
+                    try s.length(size, root, .indexed, o);
                     break :blk .{ .copy = size };
                 };
                 const at: g.Operand = .{ .copy = index };
@@ -475,6 +492,19 @@ const Builder = struct {
         defer s.depth -= 1;
         const adj = s.adjustments(e);
         if (adj.len != 0 and !(adj.len == 1 and adj[0].kind == .never_to_any)) return adjust.apply(s, e, d, adj);
+        const i = @backingInt(e);
+        const reads = switch (s.h.exprs[i]) {
+            .path, .local, .field, .index => true,
+            .unary => |u| u.op == .deref,
+            else => false,
+        };
+        if (adj.len != 0 and reads and s.t.expr_ty[i] == T.never) {
+            // Unlike a call or a loop, reading a value of `!` does not end the block by itself.
+            const o = s.h.expr_origins[i];
+            try s.rawValue(e, try s.temp(T.never, o));
+            s.finish(.unreachable_, o);
+            return s.start(try s.block());
+        }
         return s.rawValue(e, d);
     }
     pub fn dispatch(s: *Builder, i: usize, d: P, args: g.Range) anyerror!void {
@@ -707,11 +737,16 @@ const Builder = struct {
             },
             .closure => try closures.emit(s, i, t, d, o),
             .yield_ => |value| {
-                if (s.unwind(mark) == .cleanup) return error.GapSuspendedCleanup;
                 const payload = if (value.unwrap()) |x| try s.operand(x) else unit;
-                if (s.unwind(s.active.items.len) == .cleanup) return error.GapSuspendedCleanup;
                 const next = try s.block();
-                s.finish(.{ .yield = .{ .value = payload, .resume_at = next, .resume_arg = if (s.context) |l| .of(l) else d, .on_drop = null } }, o);
+                const dropped: ?g.Block = for (s.active.items) |l| {
+                    if (s.drops(l)) break try s.block();
+                } else null;
+                s.finish(.{ .yield = .{ .value = payload, .resume_at = next, .resume_arg = if (s.context) |l| .of(l) else d, .on_drop = dropped } }, o);
+                if (dropped) |b| {
+                    s.start(b);
+                    try s.leave(0, .canceled, o);
+                }
                 s.start(next);
                 if (s.context != null) try s.assign(d, .{ .use = unit }, o);
             },
@@ -812,7 +847,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
             else => return error.GapParameterPattern,
         }
     }
-    try @import("future.zig").capture(&s, o);
+    if (facts.context) |ctx| s.context = try s.local(ctx, true, .empty, o);
     for (1..h.params.len + 1 + offset) |i| {
         const l: g.Local = @fromBackingInt(@as(u32, @intCast(i)));
         if (s.drops(l) or (try teardown.parts(&s, l)).len != 0) try s.activate(l, s.locals.items[i].origin);
@@ -822,10 +857,17 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
         const at: g.Place = .of(@fromBackingInt(@as(u32, @intCast(i))));
         if (h.pats[j] != .bind and h.pats[j] != .wild) try s.bind(p, try s.read(s.locals.items[i].ty, at), h.pat_origins[j]);
     }
+    if (env) |capture| if (capture.binds) for (capture.record.captures, 0..) |cap, i| {
+        const from = h.locals[@backingInt(cap.local)];
+        const own = try s.local(cap.ty, facts.mutable[@backingInt(cap.local)], from.name, from.origin);
+        try s.live(own, from.origin);
+        try s.assign(.of(own), .{ .use = try s.read(cap.ty, try capture.slot(&s, i)) }, from.origin);
+        s.map[@backingInt(cap.local)] = own;
+    };
     try s.into(h.value, .of(.ret));
     try s.end(0, o);
     s.finish(.return_, o);
     try s.fill();
     if (env) |v| try v.rewrite(&s);
-    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + facts.captured.len + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(s.annotations.written.items), .asms = s.asms.items, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
+    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(s.annotations.written.items), .asms = s.asms.items, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
 }

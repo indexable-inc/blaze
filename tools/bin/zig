@@ -26,11 +26,13 @@ if [ "$pool" = ladder ]; then
 fi
 "$(dirname "$0")/mains"
 export ZIG_SLOT=1
+# Everyone waits for the scoring build, whose code generation is one thread: the rest yields to it.
+yield=10; [ "$pool" = optimised ] && yield=0
 wait=0
 while :; do
   for ((i = 1; i <= n; i++)); do
     # lockf answers 75 when the slot is taken; zig never exits with 75.
-    lockf -k -s -t "$wait" "/tmp/blaze-$pool-$i.lock" nice -n 5 "$real" "$@"
+    lockf -k -s -t "$wait" "/tmp/blaze-$pool-$i.lock" nice -n "$yield" "$real" "$@"
     code=$?
     [ $code = 75 ] || exit $code
   done

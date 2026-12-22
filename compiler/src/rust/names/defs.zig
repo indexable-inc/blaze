@@ -115,6 +115,19 @@ pub const Res = union(enum) {
 /// remaining segments, such as `T::Item` and `Vec::new`, from types.
 pub const Partial = struct { res: Res, unresolved: u32 = 0 };
 
+/// The ones of `nodes` that no `cfg` removes.
+pub fn active(a: std.mem.Allocator, names: anytype, buffer: ids.Buffer, nodes: []const tree.Index) std.mem.Allocator.Error![]const tree.Index {
+    if (comptime !@hasDecl(std.meta.Child(@TypeOf(names)), "active")) return nodes;
+    for (nodes, 0..) |n, i| {
+        if (names.active(.{ .buffer = buffer, .node = n })) continue;
+        var kept: std.ArrayList(tree.Index) = .empty;
+        try kept.appendSlice(a, nodes[0..i]);
+        for (nodes[i + 1 ..]) |x| if (names.active(.{ .buffer = buffer, .node = x })) try kept.append(a, x);
+        return kept.items;
+    }
+    return nodes;
+}
+
 pub fn integerName(word: []const u8) ?Res {
     if (word.len < 2 or word.len > 4 or (word[0] != 'u' and word[0] != 'i') or word[1] == '0') return null;
     var bits: u16 = 0;

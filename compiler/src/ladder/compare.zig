@@ -82,6 +82,7 @@ fn work(w: *Io.Writer, old: *const ledger.Table, new: *const ledger.Table) !void
         var sums: [2]ledger.Cell = @splat(.{});
         for (std.enums.values(ledger.Group)) |group| for (old.getPtrConst(group).keys(), old.getPtrConst(group).values()) |name, *before| {
             const after = new.getPtrConst(group).getPtr(name) orelse continue;
+            if (after.age != 0) continue;
             const cells = [_]ledger.Cell{ before.cells.get(rung), after.cells.get(rung) };
             if (cells[0].instructions == 0 or cells[1].instructions == 0) continue;
             for (&sums, cells) |*sum, c| inline for (.{ "done", "total", "instructions" }) |f| {
@@ -107,6 +108,7 @@ pub fn print(a: A, w: *Io.Writer, old: *const ledger.Table, new: *const ledger.T
     var gone: usize = 0;
     var gained: usize = 0;
     var unloaded: usize = 0;
+    var skipped: usize = 0;
     for (std.enums.values(ledger.Group)) |group| {
         const now = new.getPtrConst(group);
         for (old.getPtrConst(group).keys(), old.getPtrConst(group).values()) |name, *before| {
@@ -115,10 +117,16 @@ pub fn print(a: A, w: *Io.Writer, old: *const ledger.Table, new: *const ledger.T
                 try w.print("UNLOADED {s}: not in the new score\n", .{name});
                 continue;
             };
+            // Its rows are those of the old score, and say nothing about the new compiler.
+            if (root.age != 0) {
+                skipped += 1;
+                continue;
+            }
             if (!root.loads()) {
                 if (!before.loads()) continue;
                 unloaded += 1;
-                try w.print("UNLOADED {s}: {s}\n", .{ name, if (root.rows.bad.items.len != 0) root.rows.bad.items[0].reason else "no reason recorded" });
+                try w.print("UNLOADED {s}: ", .{name});
+                if (root.rows.bad.items.len != 0) try root.rows.bad.items[0].print(w) else try w.writeAll("no reason recorded\n");
                 continue;
             }
             if (!before.loads()) continue;
@@ -158,6 +166,7 @@ pub fn print(a: A, w: *Io.Writer, old: *const ledger.Table, new: *const ledger.T
     }
     try work(w, old, new);
     try w.print("compare: {d} lost, {d} gap->wrong, {d} waiting on those, {d} gone, {d} crates unloaded; {d} newly ok\n", .{ totals.get(.lost), totals.get(.accused), totals.get(.waits), gone, unloaded, gained });
+    if (skipped != 0) try w.print("compare: {d} crates were not scored this time, so nothing is known about them; a full score is needed before landing\n", .{skipped});
     return clusters.count() != 0 or gone != 0 or unloaded != 0;
 }
 
@@ -190,7 +199,8 @@ test "rust.session compare names each lost function once and by its cause" {
     for ([_]struct { ledger.Root, bool, []const S, []const S }{
         .{ try Build.root(a, &.{ 1, 2, 3, 5 }, &.{row(4, .bodies, .gap, "other gap")}), false, &.{"0 lost, 0 gap->wrong, 0 waiting on those, 0 gone, 0 crates unloaded; 2 newly ok"}, &.{ "LOST", "WAITS" } },
         .{ try Build.root(a, &.{3}, &.{ row(1, .bodies, .wrong, "mismatched_types"), row(2, .bodies, .wrong, "mismatched_types"), row(1, .flow, .blocked, "y"), row(4, .bodies, .wrong, "x"), row(9, .bodies, .wrong, "new item") }), true, &.{ "LOST bodies mismatched_types: 2 in 1 crates", "GAP->WRONG bodies x: 1 in 1 crates", "--rung=bodies --failures | rg -F 'src/lib.rs:3'", "2 lost, 1 gap->wrong, 0 waiting" }, &.{ "WAITS", "new item" } },
-        .{ .{ .dir = "/x/c", .rows = .{ .bad = .fromOwnedSlice(try a.dupe(ledger.Row, &.{.{ .key = 1, .rung = .graph, .mark = .gap, .reason = "MissingRegistrySource z" }})) } }, true, &.{ "UNLOADED c: MissingRegistrySource z", "0 lost" }, &.{"LOST"} },
+        .{ .{ .dir = "/x/c", .rows = .{ .bad = .fromOwnedSlice(try a.dupe(ledger.Row, &.{.{ .key = 1, .rung = .graph, .mark = .gap, .reason = "MissingRegistrySource z" }})) } }, true, &.{ "UNLOADED c: gap graph MissingRegistrySource z", "0 lost" }, &.{"LOST"} },
+        .{ .{ .dir = "/x/c", .age = 1 }, false, &.{ "0 lost", "compare: 1 crates were not scored this time" }, &.{ "GONE", "UNLOADED" } },
     }) |case| {
         var tables: [2]ledger.Table = @splat(.initFill(.empty));
         try tables[0].getPtr(.corpus).put(a, "c", old);

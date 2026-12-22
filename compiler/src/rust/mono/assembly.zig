@@ -25,7 +25,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
     const ts = queue.ts;
     const x = r.b.asms[c.callee.constant.value.assembly];
     const a = r.a;
-    const target = ssa.convention.host orelse return error.GapAssemblyTarget;
+    const target = queue.out.target orelse return error.GapAssemblyTarget;
     if (x.options.att_syntax) return error.GapAttSyntax;
     // The function made here has no unwind table.
     if (x.options.may_unwind and queue.panic != .abort) return error.GapUnwindingAssembly;
@@ -203,7 +203,7 @@ pub const Globals = struct {
 
     /// Reads the text of one item. No linker sees it, so anything but functions is refused.
     pub fn add(self: *Globals, queue: anytype, d: ids.Def) !void {
-        const body = try queue.graph(.{ .def = d, .args = T.no_args });
+        const body = &(try queue.graph(.{ .def = d, .args = T.no_args })).body;
         if (body.asms.len != 1) return error.InvalidAsm;
         const b = try plain(queue, queue.a, body.asms[0], T.no_args, true);
         const n: u32 = @intCast(self.blocks.items.len);
@@ -280,7 +280,9 @@ const Symbol = union(enum) {
 fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
     if (queue.q.kind(d) == .static) {
         try queue.bind(d, depth);
-        const home = queue.pool.image(queue.pool.statics.get(d) orelse return error.GapAssemblySymbol).home orelse return error.GapAssemblySymbol;
+        const image = queue.pool.image(queue.pool.statics.get(d) orelse return error.GapAssemblySymbol);
+        if (image.external) |s| return .{ .external = s };
+        const home = image.home orelse return error.GapAssemblySymbol;
         return .{ .data = .{ .offset = home.offset, .global = home.global } };
     }
     const key = try queue.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
@@ -311,7 +313,7 @@ fn register(queue: anytype, m: *const ssa.Machine, sig: T, depth: u32) !T {
     const def = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), n + 1);
     const key = try queue.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
     try queue.ids.put(queue.a, key, .{ .id = n, .signature = sig });
-    try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .machine = m, .c = false });
+    try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .machine = m });
     queue.out.chain = @max(queue.out.chain, depth + 1);
     return key;
 }
