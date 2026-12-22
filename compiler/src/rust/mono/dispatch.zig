@@ -27,7 +27,7 @@ const has = items_data.hasAttribute;
 pub const Linkage = enum { external, weak, extern_weak, other };
 
 pub fn linkage(q: *Worker, d: Def) Linkage {
-    if (!has(q, d, "linkage")) return .external;
+    if (!has(q, d, .linkage)) return .external;
     var space: [512]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&space);
     const text = (attributeText(fixed.allocator(), q, d, "linkage") catch null) orelse return .other;
@@ -38,31 +38,31 @@ pub fn linkage(q: *Worker, d: Def) Linkage {
 
 /// The symbol that a function with a body defines for declarations elsewhere.
 fn defined(q: *Worker, d: Def) !?Symbol {
-    if (has(q, d, "panic_handler")) return .{ .name = try q.symbol("panic_impl"), .kind = .hook };
-    if (has(q, d, "rustc_std_internal_symbol")) return .{ .name = q.name(d), .kind = .internal };
+    if (has(q, d, .panic_handler)) return .{ .name = try q.symbol("panic_impl"), .kind = .hook };
+    if (has(q, d, .rustc_std_internal_symbol)) return .{ .name = q.name(d), .kind = .internal };
     return if (exported(q, d)) |name| .{ .name = name, .kind = .exported } else null;
 }
 
 /// The symbol that `#[export_name]` gives a definition, or `#[no_mangle]` leaves it.
 pub fn exported(q: *Worker, d: Def) ?ids.Symbol {
-    return q.db.crates[d.crate].metadata.items[d.index].export_name orelse if (has(q, d, "no_mangle")) q.name(d) else null;
+    return q.db.crates[d.crate].metadata.items[d.index].export_name orelse if (has(q, d, .no_mangle)) q.name(d) else null;
 }
 
 /// `#[track_caller]`, on the function or on the trait method it implements.
 pub fn tracked(q: *Worker, d: Def) !bool {
-    if (has(q, d, "track_caller")) return true;
+    if (has(q, d, .track_caller)) return true;
     const owner = q.parent(d) orelse return false;
     if (q.kind(d) != .assoc_fn or q.kind(owner) != .impl) return false;
     const implemented = (try q.impl(owner)).trait orelse return false;
     for ((try q.trait(implemented.def)).items) |item| {
-        if (q.kind(item) == .assoc_fn and q.name(item) == q.name(d)) return has(q, item, "track_caller");
+        if (q.kind(item) == .assoc_fn and q.name(item) == q.name(d)) return has(q, item, .track_caller);
     }
     return false;
 }
 
 /// Where a function reports its caller when it is called through a pointer: its own first token after the attributes.
 pub fn definitionSite(q: *Worker, d: Def) code.constants.Site {
-    const place = q.db.crates[d.crate].row(d).place;
+    const place = q.db.crates[d.crate].column(d, .place);
     return .{ .crate = d.crate, .origin = .{ .place = place, .token = q.src(d, place).tree.token(place.node) } };
 }
 
@@ -86,7 +86,7 @@ pub const Dispatch = struct {
 
     pub fn marksOf(self: *Dispatch, queue: anytype, d: Def) !Marks {
         const slot = try self.marks.getOrPut(queue.a, d);
-        if (!slot.found_existing) slot.value_ptr.* = .{ .linkage = linkage(queue.q, d), .naked = queue.q.kind(d) != .closure and has(queue.q, d, "naked") };
+        if (!slot.found_existing) slot.value_ptr.* = .{ .linkage = linkage(queue.q, d), .naked = queue.q.kind(d) != .closure and has(queue.q, d, .naked) };
         return slot.value_ptr.*;
     }
 
@@ -109,8 +109,8 @@ pub const Dispatch = struct {
     /// The runtime itself says which it is, in the feature that its users must name.
     fn panicRuntime(q: *Worker, crate: anytype, panic: anytype) !enum { none, chosen, other } {
         const root = crate.rootModule() orelse return .none;
-        if (!has(q, root, "panic_runtime")) return .none;
-        const feature = items_data.feature(q, root, "unstable") orelse return error.GapPanicRuntime;
+        if (!has(q, root, .panic_runtime)) return .none;
+        const feature = items_data.feature(q, root, .unstable) orelse return error.GapPanicRuntime;
         return if (std.mem.eql(u8, feature, switch (panic) {
             .abort => "panic_abort",
             .unwind => "panic_unwind",
@@ -127,8 +127,8 @@ pub const Dispatch = struct {
             const crate = q.db.crates[n];
             const runtime = try panicRuntime(q, crate, queue.panic);
             for (crate.langItems()) |item| {
-                const parent = crate.row(item.def).parent;
-                if (parent != Def.none and crate.row(parent).kind == .foreign_mod) try self.hooks.put(queue.a, item.def, item.name);
+                const parent = crate.column(item.def, .parent);
+                if (parent != Def.none and crate.column(parent, .kind) == .foreign_mod) try self.hooks.put(queue.a, item.def, item.name);
             }
             for (crate.rows.items(.kind), 0..) |kind, i| {
                 if (kind != .fn_ and kind != .static) continue;
@@ -164,7 +164,7 @@ pub const Dispatch = struct {
         const q = queue.q;
         const found = self.providers.get(.{
             .name = try q.symbol(try linkName(q, d)),
-            .kind = if (has(q, d, "rustc_std_internal_symbol")) .internal else .exported,
+            .kind = if (has(q, d, .rustc_std_internal_symbol)) .internal else .exported,
         }) orelse return null;
         if (found.def == Def.none) return error.DuplicateInternalSymbol;
         return if (q.kind(found.def) == .static) found.def else error.GapInternalSymbolAbi;
@@ -180,12 +180,12 @@ pub const Dispatch = struct {
         };
         if (replaceable == null) {
             const owner = q.parent(f.def) orelse return key;
-            if (q.kind(owner) != .foreign_mod or has(q, owner, "link") or has(q, f.def, "link_ordinal")) return key;
+            if (q.kind(owner) != .foreign_mod or has(q, owner, .link) or has(q, f.def, .link_ordinal)) return key;
         }
         try self.index(queue);
         const wanted: Symbol = replaceable orelse if (self.hooks.get(f.def)) |item| .{ .name = item, .kind = .hook } else .{
-            .name = if (has(q, f.def, "link_name")) try q.symbol(try linkName(q, f.def)) else q.name(f.def),
-            .kind = if (has(q, f.def, "rustc_std_internal_symbol")) .internal else .exported,
+            .name = if (has(q, f.def, .link_name)) try q.symbol(try linkName(q, f.def)) else q.name(f.def),
+            .kind = if (has(q, f.def, .rustc_std_internal_symbol)) .internal else .exported,
         };
         errdefer queue.outside = true;
         const provider = self.providers.get(wanted) orelse self.providers.get(try fallback(queue, wanted)) orelse return switch (wanted.kind) {
@@ -319,7 +319,7 @@ pub const Dispatch = struct {
                 break :by try ts.make(.{ .sig = .{ .tys = try ts.list(types), .flags = declared.flags, .abi = declared.abi } });
             } else signature;
             try receiver(queue, ts.items(declared.tys)[0].term());
-            try registry.methods.put(queue.a, key.*, .{ .interface = object, .index = @intCast(i), .signature = taken, .owned = owned, .location = has(queue.q, method.def, "track_caller") });
+            try registry.methods.put(queue.a, key.*, .{ .interface = object, .index = @intCast(i), .signature = taken, .owned = owned, .location = has(queue.q, method.def, .track_caller) });
         }
         const shape: Interface = try .arrange(queue.a, keys, shared, found.shapes, traits);
         try registry.interfaces.put(queue.a, object, shape);
@@ -585,7 +585,7 @@ pub fn symbolName(q: *Worker, d: ids.Def) []const u8 {
 
 pub fn linkName(q: *Worker, d: ids.Def) ![]const u8 {
     // An attribute without a string has no name to give.
-    if (q.db.crates[d.crate].metadata.items[d.index].link_name == null and has(q, d, "link_name")) return error.GapForeignName;
+    if (q.db.crates[d.crate].metadata.items[d.index].link_name == null and has(q, d, .link_name)) return error.GapForeignName;
     const text = symbolName(q, d);
     if (text.len == 0 or text[0] == 1 or std.mem.findScalar(u8, text, 0) != null) return error.GapForeignName;
     return text;

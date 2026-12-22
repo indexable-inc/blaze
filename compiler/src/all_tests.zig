@@ -91,6 +91,7 @@ comptime {
     _ = @import("ladder/mod.zig");
     _ = @import("ladder/names.zig");
     _ = @import("ladder/oracle.zig");
+    _ = @import("ladder/outputs.zig");
     _ = @import("ladder/packages.zig");
     _ = @import("ladder/parts.zig");
     _ = @import("ladder/plan.zig");
@@ -111,6 +112,7 @@ comptime {
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
     _ = @import("project/replay.zig");
+    _ = @import("project/report.zig");
     _ = @import("project/scripts.zig");
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");

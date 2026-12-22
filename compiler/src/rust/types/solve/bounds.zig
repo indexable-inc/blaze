@@ -241,7 +241,7 @@ const Search = struct {
         if (s.ts.tag(t) != .alias and s.ts.tag(t) != .dynamic) return null;
         // A bound in scope comes before those that the alias declares, also where the goal has variables:
         // `where <X as Try>::Residual: Residual<B>` over `type Residual: Residual<Self::Output>`.
-        if (m.choice != null and (s.ts.tag(t) == .alias or !s.ts.flags(g).has_infer)) return null;
+        if (m.choice != null and (s.ts.tag(t) == .alias or !g.isLocal())) return null;
         if (s.ts.tag(t) == .alias and try defined(s, t)) return null;
         m.own = true;
         // `type A: Id<This: Copy>` declares the bound of `<A as Id>::This` on A.
@@ -336,7 +336,7 @@ const Search = struct {
             m.answer = resolved;
             m.choice = candidate;
             m.form = row.form;
-            if (!s.ts.flags(g).has_infer) break;
+            if (!g.isLocal()) break;
         }
         return null;
     }
@@ -421,11 +421,11 @@ fn lookup(s: anytype, g: Term, t: Term, env: Term) anyerror!?Result {
     defer if (commit) s.table.commit(start) else s.table.rollback(start);
     var m: Search = .{};
     if (try m.gather(s, g, t, env)) |r| return r;
-    if (m.opens != 0 and (m.choice == null or s.ts.flags(g).has_infer)) return root.ambiguous;
+    if (m.opens != 0 and (m.choice == null or g.isLocal())) return root.ambiguous;
     const selected = m.choice orelse return null;
     // `A: Alloc<N, Buf = B> + Alloc<M>`: the one bound that says a value is not the only one that `Alloc<?X>` can be.
     const k = s.ts.get(g);
-    if (k == .is_projection and s.ts.flags(k.is_projection.args).has_infer) {
+    if (k == .is_projection and k.is_projection.args.isLocal()) {
         const tr = s.q.parent(k.is_projection.def) orelse return error.MissingProjectionParent;
         const probe = s.table.snapshot();
         defer s.table.rollback(probe);
@@ -509,7 +509,7 @@ fn underBinder(s: anytype, g: Term, pred: Term, candidate: Term) anyerror!?Term 
         inline .is_trait, .is_projection => |*p| {
             if (p.regions == 0 or !s.ts.flags(p.args).has_alias or !try sameItem(s, g, candidate)) return null;
             const value = try written(s, p.args);
-            if (value.open or value.value == p.args or s.ts.flags(value.value).has_infer) return null;
+            if (value.open or value.value == p.args or value.value.isLocal()) return null;
             p.args = value.value;
         },
         else => return null,
@@ -549,7 +549,7 @@ fn arguments(s: anytype, goal: Term, candidate: Term, form: Index.Form) anyerror
         defer s.table.rollback(snap);
         if (!try relate.eq(s.table, s.ts.items(goal)[0].term(), own)) return .no;
     }
-    if (!s.ts.flags(goal).has_infer and try relate.eq(s.table, goal, candidate)) return .yes;
+    if (!goal.isLocal() and try relate.eq(s.table, goal, candidate)) return .yes;
     const rest = try s.ts.list(all[1..]);
     if ((try written(s, rest)).open and try s.table.resolve(goal) != try s.table.resolve(candidate)) {
         if (!try relate.eq(s.table, s.ts.items(goal)[0].term(), (try written(s, own)).value)) return .no;

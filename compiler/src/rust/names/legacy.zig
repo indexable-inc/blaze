@@ -18,7 +18,7 @@ pub const Legacy = struct {
     /// The const parameter that argument `i` gives.
     pub fn param(l: Legacy, c: *const Crate, i: usize) ?ids.Def {
         var left = std.mem.findScalar(u8, l.positions, std.math.cast(u8, i) orelse return null) orelse return null;
-        for (c.children(l.target)) |d| if (c.row(d).kind == .param_const) {
+        for (c.children(l.target)) |d| if (c.column(d, .kind) == .param_const) {
             if (left == 0) return d;
             left -= 1;
         };
@@ -34,7 +34,7 @@ pub fn of(c: *const Crate, callee: defs.Place, buf: *[16]u8) error{InvalidLegacy
     const r = c.path(.{ .buffer = callee.buffer, .node = path }) orelse return null;
     if (r.unresolved != 0 or r.res != .def) return null;
     const target = r.res.def;
-    if (target.owner() == c.options.id or c.row(target).kind != .fn_) return null;
+    if (target.owner() == c.options.id or c.column(target, .kind) != .fn_) return null;
     const at = @import("stability.zig").attribute(c, target, "rustc_legacy_const_generics") orelse return null;
     const segments = t.list(t.as(.path, path).segments);
     if (t.as(.segment, segments[segments.len - 1]).args != .none) return null;

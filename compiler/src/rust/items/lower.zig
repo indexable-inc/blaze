@@ -464,7 +464,7 @@ pub fn capturesAll(q: anytype, d: Def, src: anytype, node: tree.Index) bool {
 
 pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
     const src = q.source(target);
-    const node = q.row(target).place.node;
+    const node = q.column(target, .place).node;
     var all = capturesAll(q, d, src, node);
     var set: Captures = .{};
     defer set.names.deinit(q.a);
