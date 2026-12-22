@@ -162,7 +162,7 @@ pub const Base = struct {
 
 /// A program that differs from `base` in these functions, some of them new in what is `around` them, and in nothing else. They have definitions that the old ones had
 /// not, and those that are `gone` are in the database no more.
-pub const Edit = struct { base: *const Base, edited: []const Def, added: []const Def, gone: []const Def, around: []const Def };
+pub const Edit = struct { base: *const Base, edited: []const Def, added: []const Def, gone: []const Def, around: []const Def, sought: []const @import("items/index.zig").Key };
 /// By `reads.Ask`, the questions that were asked, and the answers that were only compared.
 pub const Counts = struct { asked: [3]usize = @splat(0), compared: usize = 0 };
 
@@ -223,6 +223,13 @@ pub const Reuse = struct {
             if (at == gone) continue;
             r.red.set(at);
             try queue.append(a, at);
+        }
+        for (edit.sought) |k| {
+            const name = r.facts.bucketName(.{ k.owner, k.tag, k.payload, @backingInt(k.name) });
+            for (g.buckets, g.facts.len..) |b, i| if (b.name == name) {
+                r.red.set(i);
+                try queue.append(a, @intCast(i));
+            };
         }
         var out: [3]List(Def) = @splat(.empty);
         const units = flat(g, .{ .kind = .unit, .index = 0 });

@@ -211,10 +211,10 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
     return d;
 }
 
-/// Adds a function to a module of a crate that is done, for `splice.zig`.
-pub fn late(c: *Crate, module: Def, at: Place) !void {
+/// Adds a function to a module, or to an impl in one, of a crate that is done, for `splice.zig`.
+pub fn late(c: *Crate, parent: Def, at: Place) !void {
     var w: Walk = .{ .c = c };
-    try w.item(.{ .parent = module, .scope = module, .dir = Dir.root(c.options.file) }, at);
+    try w.item(.{ .parent = parent, .scope = if (c.row(parent).kind == .impl) c.row(parent).parent else parent, .dir = Dir.root(c.options.file) }, at);
     if (w.guarded.items.len != 0 or w.pending.items.len != 0 or w.calls.items.len != 0) return error.NotSpliced;
 }
 
@@ -548,7 +548,11 @@ const Walk = struct {
                     try c.mark(w.boundary, change.name, change.previous);
                 };
             },
-            inline .item_impl, .item_trait, .item_foreign_mod => |x| try w.list(sub, p.buffer, x.items),
+            .item_impl => |x| {
+                try w.list(sub, p.buffer, x.items);
+                if (c.options.again) try c.ends.put(c.a, d, c.current);
+            },
+            inline .item_trait, .item_foreign_mod => |x| try w.list(sub, p.buffer, x.items),
             .item_enum => |x| try w.list(sub, p.buffer, x.variants),
             inline .item_struct, .item_union, .variant => |x| {
                 const data = c.ast(p.buffer).get(x.data);
