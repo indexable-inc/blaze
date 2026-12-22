@@ -334,3 +334,94 @@ test "rust.ext_safe a path without its type takes the expected type" {
     try each(.blaze, &.{.{ back, null }});
     try each(.rust2024, &.{.{ back, "" }});
 }
+
+/// Compiles `src` in the blaze edition and calls its `main`.
+fn execute(a: std.mem.Allocator, src: []const u8) !i32 {
+    const mono = rust.mono;
+    const head = mono.fixture[0..std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    var out: mono.Product = .{};
+    errdefer std.debug.print("{s}\n{s}\n", .{ src, out.fault orelse "" });
+    try mono.singleEdition(a, try std.mem.concat(a, u8, &.{ head, "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {} impl Copy for i32 {}\n", src }), null, &out, .blaze);
+    var image = try @import("../../../codegen/aarch64.zig").compileModule(a, &out.module, .native);
+    defer image.deinit(a);
+    var code = try @import("../../../codegen/jit.zig").JitArena.loadNamed(a, &image, &out.module);
+    defer code.deinit();
+    return (try code.getFn(*const fn () callconv(.c) i32, out.entry))();
+}
+
+test "rust.ext_safe native code runs omitted types, default fields and plain data casts" {
+    const host = @import("builtin");
+    if (host.cpu.arch != .aarch64 or host.os.tag != .macos) return error.SkipZigTest;
+    const cases = [_]struct { []const u8, i32 }{
+        .{
+            \\enum Mode { Off, Level(i32), Pair { x: i32, y: i32 } }
+            \\const BASE: i32 = 64;
+            \\struct Opts { mode: Mode, base: i32 = BASE, extra: i32 = 1 }
+            \\impl Opts { fn new(n: i32) -> Opts { .{ mode: .Level(n), .. } } }
+            \\fn score(o: Opts) -> i32 { (match o.mode { .Off => 0, .Level(n) => n, .Pair { x, y } => x | y }) | o.base | o.extra }
+            \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
+            \\    score(.new(16)) ^ score(.{ mode: .Pair { x: 2, y: 4 }, base: 0, extra: 8 }) ^ score(.{ mode: .Off, extra: 32, .. })
+            \\}
+            ,
+            (16 | 64 | 1) ^ (2 | 4 | 8) ^ (64 | 32),
+        },
+        .{
+            \\#[lang="plain_data"] trait Plain: Copy {} #[repr(C)] struct H { a: u16, b: [u8; 2] } impl Copy for H {} impl Plain for H {}
+            \\fn cast<A: Plain, B: Plain>(a: A) -> B { let p = &a as *const A as *const B; unsafe(ptr) { *p } }
+            \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 { let h: H = cast(0x05040203i32); (h.a as i32) ^ (h.b[1] as i32) }
+            ,
+            0x0203 ^ 5,
+        },
+    };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        try t.expectEqual(case[1], try execute(arena.allocator(), case[0]));
+    }
+}
+
+test "rust.ext_safe the layout proves plain data and zero bytes" {
+    const src =
+        \\#[lang="plain_data"] trait Plain {} #[lang="zeroable"] trait Zero {} #[lang="phantom_data"] struct Ghost<T>;
+        \\#[lang="unsafe_cell"] struct Cell<T> { v: T } fn plain<T: Plain>(t: T) {} fn zero<T: Zero>(t: T) {}
+        \\
+    ;
+    const both = [_]Case{
+        // Plain data: accepted.
+        .{ src ++ "struct H { a: u32, b: [u16; 2] } impl Plain for H {} fn f(h: H) { plain(h) }", null },
+        .{ src ++ "struct H { a: u8, b: u32, c: u16, d: u8 } impl Plain for H {}", null },
+        .{ src ++ "#[repr(C, packed)] struct H { a: u8, b: u32 } impl Plain for H {}", null },
+        .{ src ++ "const N: usize = 3; #[repr(C)] struct H { a: u8, b: [u8; N], c: i32 } impl Plain for H {}", null },
+        .{ src ++ "struct H<T> { a: T, b: [T; 3], c: Ghost<T> } impl<T: Plain> Plain for H<T> {} fn f(h: H<f32>) { plain(h) }", null },
+        .{ src ++ "union U { a: u32, b: f32 } impl Plain for U {}", null },
+        .{ src ++ "fn f(a: [u8; 4], b: f64) { plain(a); plain(b); plain(3) }", null },
+        // Refused, each at its own cause.
+        .{ src ++ "#[repr(C)] struct H { a: u8, b: u32 } impl Plain for H {}", "padding_after_field" },
+        .{ src ++ "#[repr(C)] struct H { a: u32, b: u16 } impl Plain for H {}", "padding_after_field" },
+        .{ src ++ "#[repr(align(4))] struct H { a: u8 } impl Plain for H {}", "padding_after_field" },
+        .{ src ++ "union U { a: u32, b: u8 } impl Plain for U {}", "padding_after_field" },
+        .{ src ++ "#[repr(align(4))] struct P { a: u32, b: u8, c: u8, d: u16 } struct H { a: P, b: bool } impl Plain for P {} impl Plain for H {}", "field_is_not_plain_data" },
+        .{ src ++ "struct Even { a: u8 } struct H { a: Even } impl Plain for H {}", "field_is_not_plain_data" },
+        .{ src ++ "struct H { a: *const u8 } impl Plain for H {}", "field_is_not_plain_data" },
+        .{ src ++ "struct H { a: (u8, u8) } impl Plain for H {}", "field_is_not_plain_data" },
+        .{ src ++ "struct H<T> { a: T } impl<T> Plain for H<T> {}", "field_is_not_plain_data" },
+        .{ src ++ "struct H<T> { a: T, b: u8 } impl<T: Plain> Plain for H<T> {}", "layout_depends_on_parameter" },
+        .{ src ++ "union U<T> { a: T, b: [T; 2] } impl<T: Plain> Plain for U<T> {}", "layout_depends_on_parameter" },
+        .{ src ++ "impl<T: Plain> Plain for Cell<T> {}", "interior_mutability" },
+        .{ src ++ "enum E { A, B } impl Plain for E {}", "enum_is_not_plain_data" },
+        .{ src ++ "impl Plain for bool {}", "raw_bytes_need_a_struct" },
+        .{ src ++ "struct H { a: u8 } fn f(h: H) { plain(h) }", "unsatisfied_bound" },
+        // Zero bytes.
+        .{ src ++ "struct H { a: bool, b: u64, c: *const H, d: (char, u8) } impl Zero for H {} fn f(h: H) { zero(h) }", null },
+        .{ src ++ "struct H<T> { a: T, b: u8 } impl<T: Zero> Zero for H<T> {}", null },
+        .{ src ++ "enum E { A = 1, B(u8) = 0 } impl Zero for E {}", null },
+        .{ src ++ "enum E<'a> { None, Some(&'a u8) } impl<'a> Zero for E<'a> {}", null },
+        .{ src ++ "enum E { A, B(bool) } impl Zero for E {}", null },
+        .{ src ++ "struct H<'a> { a: &'a u8 } impl<'a> Zero for H<'a> {}", "field_is_not_zeroable" },
+        .{ src ++ "enum E { A = 1, B = 2 } impl Zero for E {}", "no_variant_at_zero" },
+        .{ src ++ "enum E { A(fn()), B(u8) } impl Zero for E {}", "field_is_not_zeroable" },
+        .{ src ++ "enum E<T> { A, B(T) } impl<T> Zero for E<T> {}", "layout_depends_on_parameter" },
+    };
+    try each(.rust2024, &both);
+    try each(.blaze, &both);
+}

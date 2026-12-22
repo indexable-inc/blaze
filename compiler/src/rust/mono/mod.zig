@@ -15,6 +15,7 @@ const Body = rust.graph.Body;
 const adapters = @import("dispatch.zig");
 const intrinsics = @import("intrinsics.zig");
 const calls = rust.code.calls;
+const unrolling = @import("../ext/comptime/expand.zig");
 const places = @import("../code/places.zig");
 const witness = @import("../ext/types/witness.zig");
 pub const native = @import("native.zig");
@@ -40,6 +41,8 @@ pub const Product = struct {
     chain: u32 = 0,
     effects: []const @import("../ext/effects/row.zig").Row = &.{},
     fault: ?S = null,
+    /// The member of an `inline for` that causes the fault.
+    member: S = "",
     /// The step that refused `fault`; null means code generation itself.
     step: ?Step = null,
     at: Def = Def.none,
@@ -49,7 +52,29 @@ pub const Product = struct {
 
 const Job = struct { bounds: ?ssa.FnId = null, assertions: ?*const adapters.Assertions = null, external: ?u32 = null, foreign: T = .err, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
 const Checked = struct { h: rust.hir.Body, t: rust.typed.Typed };
+const Answer = @import("../types/solve/constant.zig").Answer;
 const Item = @FieldType(@FieldType(rust.graph.Constant, "value"), "item");
+
+const Flow = struct {
+    queue: *Queue,
+    home: std.meta.Elem(@FieldType(DB, "crates")),
+    output: T,
+    overflow: bool,
+
+    fn run(f: Flow, h: *const rust.hir.Body, t: *const rust.typed.Typed, children: *std.ArrayList(Body)) !rust.flow.Result {
+        const s = f.queue;
+        return rust.flow.family(s.scratch, s.ts, s.q, &s.solve_cache, h, t, f.output, f.home.options.edition, f.overflow, children);
+    }
+    fn body(f: Flow, h: *const rust.hir.Body, t: *const rust.typed.Typed, children: *std.ArrayList(Body)) !Body {
+        const result = f.run(h, t, children) catch |err| return f.queue.refused(.flow, err);
+        if (result == .fault) {
+            f.queue.out.fault = @tagName(result.fault.code);
+            return f.queue.refused(.flow, error.FlowFault);
+        }
+        if (children.items.len != 0) try f.queue.closures.add(f.queue, t, children.items);
+        return result.body;
+    }
+};
 
 const Constants = struct {
     queue: *Queue,
@@ -65,15 +90,11 @@ const Constants = struct {
         if (q.ts.tag(value) != .ct_unevaluated) return value;
         const ct = q.ts.get(value).ct_unevaluated;
         const key: Item = .{ .def = ct.def, .args = try fold.erase(q.ts, ct.args) };
-        try q.evaluate(key);
-        const scalar = q.pool.items.get(key).?;
-        if (q.ts.tag(scalar.t) != .prim) return error.GapStructuralConstant;
-        const bits = scalar.bits;
-        return q.ts.make(.{ .ct_int = .{ .ty = scalar.t, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } });
+        return q.structural(key);
     }
 };
 
-const Queue = struct {
+pub const Queue = struct {
     a: A,
     ts: rust.ty.Types,
     q: *DB.Worker,
@@ -96,30 +117,98 @@ const Queue = struct {
 
     program: ?*Program = null,
     evaluating: std.AutoHashMapUnmanaged(Item, void) = .empty,
+    /// Set when only types ask this queue. Nothing in scratch then outlives the outermost constant.
+    arena: ?*std.heap.ArenaAllocator = null,
+    answers: std.AutoHashMapUnmanaged(Item, Answer) = .empty,
 
-    // The evaluator needs a closed graph. Constant-only callees do not take
-    // runtime ids, and nested evaluations must not see half-built graphs.
+    /// The worker's one evaluator: code generation's queue, or one that the first constant in a type creates.
+    pub fn evaluator(q: *DB.Worker) !*Queue {
+        if (q.evaluator) |queue| return queue;
+        const a = q.a;
+        const queue = try a.create(Queue);
+        const out = try a.create(Product);
+        out.* = .{};
+        const local = try a.create(rust.ty.Types.Local);
+        try local.init(a);
+        const arena = try a.create(std.heap.ArenaAllocator);
+        arena.* = .init(q.query_scratch orelse a);
+        queue.* = .{ .layout = .{ .arena = a, .types = q.types, .items = q }, .a = a, .scratch = arena.allocator(), .arena = arena, .q = q, .out = out, .c = try q.symbol("C"), .ts = .{ .global = q.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
+        queue.layout.normalizer = .{ .context = queue, .run = Queue.normal };
+        q.evaluator = queue;
+        return queue;
+    }
+
+    /// The value of a constant that a type names. `args` hold no regions and no inference variables.
+    pub fn constant(self: *Queue, def: Def, args: T) A.Error!Answer {
+        const key: Item = .{ .def = def, .args = args };
+        if (self.answers.get(key)) |known| return known;
+        const fault = self.out.fault;
+        const step = self.out.step;
+        const at = self.out.constant;
+        const prior = self.q.faults.items.len;
+        const answer: Answer = if (self.structural(key)) |t| .{ .value = t } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.GapOpenInstance => .open,
+            // Not remembered: whether there is a cycle depends on where it was entered.
+            error.ConstantCycle, error.Cycle, error.BodyNeedsItself => .cycle,
+            else => .{ .fault = if (self.q.faults.items.len > prior) self.q.faults.items[prior].reason else self.out.fault orelse @errorName(err) },
+        };
+        self.q.faults.shrinkRetainingCapacity(prior);
+        self.out.fault = fault;
+        self.out.step = step;
+        self.out.constant = at;
+        if (self.evaluating.count() == 0) if (self.arena) |arena| {
+            self.checked.clearRetainingCapacity();
+            self.closures = .{};
+            _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
+        };
+        if (answer != .cycle) try self.answers.put(self.a, key, answer);
+        return answer;
+    }
+
+    fn structural(self: *Queue, key: Item) anyerror!T {
+        try self.evaluate(key);
+        const value = self.pool.items.get(key).?;
+        if (self.ts.tag(value.t) != .prim) return error.GapStructuralConstant;
+        const bits = value.bits;
+        return self.ts.make(.{ .ct_int = .{ .ty = value.t, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } });
+    }
+
+    // Constant-only callees do not take runtime ids, and nested evaluations
+    // must not see half-built graphs.
     const Program = struct {
+        queue: *Queue,
         bodies: rust.code.evaluator.Bodies = .empty,
-        keys: std.ArrayList(T) = .empty,
+        depth: u32,
+
+        fn load(context: *anyopaque, key: T) anyerror!*const Body {
+            const p: *Program = @ptrCast(@alignCast(context));
+            const self = p.queue;
+            const f = self.ts.get(key).fn_def;
+            if (self.q.kind(f.def) != .fn_ and self.q.kind(f.def) != .assoc_fn) return error.GapConstantShim;
+            if (!try self.constCallable(key)) return error.NonConstCall;
+            const body = try self.scratch.create(Body);
+            body.* = try self.specialize(try self.graph(f.def, f.args), f.args, p.depth);
+            try p.bodies.put(self.scratch, key, body);
+            return body;
+        }
     };
+
+    fn constCallable(self: *Queue, key: T) !bool {
+        const f = self.ts.get(key).fn_def;
+        var table = rust.types.infer.Table.init(self.a, self.ts);
+        defer table.deinit();
+        var solver = rust.types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
+        return (try rust.types.solve.constItem(&solver, f.def, f.args, .const_, key)).status == .yes;
+    }
+
     pub fn scalar(self: *Queue, generic: Body, args: T, depth: u32) anyerror!u128 {
-        var program: Program = .{};
+        var program: Program = .{ .queue = self, .depth = depth + 1 };
         const previous = self.program;
         defer self.program = previous;
         self.program = &program;
         const g = try self.specialize(generic, args, depth);
-        var i: usize = 0;
-        while (i < program.keys.items.len) : (i += 1) {
-            const key = program.keys.items[i];
-            const f = self.ts.get(key).fn_def;
-            if (self.q.kind(f.def) != .fn_ and self.q.kind(f.def) != .assoc_fn) return error.GapConstantShim;
-            if ((try self.q.signature(f.def)).constness != .const_) return error.NonConstCall;
-            const body = try self.scratch.create(Body);
-            body.* = try self.specialize(try self.graph(f.def, f.args), f.args, depth + 1);
-            program.bodies.getPtr(key).?.* = body;
-        }
-        return rust.code.evaluator.program(self.scratch, self.ts, &g, &.{}, &program.bodies, 1000000, .{ .pool = &self.pool, .table = &self.records, .intrinsics = &self.dispatch.intrinsics });
+        return rust.code.evaluator.program(self.scratch, self.ts, &g, &.{}, &program.bodies, 1000000, .{ .source = .{ .context = &program, .load = Program.load }, .pool = &self.pool, .table = &self.records, .intrinsics = &self.dispatch.intrinsics });
     }
 
     fn evaluate(self: *Queue, key: Item) anyerror!void {
@@ -130,6 +219,20 @@ const Queue = struct {
         if (self.evaluating.count() >= 64) return error.ConstantDepth;
         if ((try self.evaluating.getOrPut(self.a, key)).found_existing) return error.ConstantCycle;
         defer _ = self.evaluating.remove(key);
+        const parent = self.q.parent(key.def);
+        if (self.q.kind(key.def) == .assoc_const and parent != null and self.q.kind(parent.?) == .trait) {
+            var infer = rust.types.infer.Table.init(self.a, self.ts);
+            defer infer.deinit();
+            var solver = rust.types.solve.Solver(*DB.Worker).init(self.q, &infer, &self.solve_cache, T.no_args);
+            const found = rust.types.select.resolveInstance(&solver, key.def, key.args) catch |err| return if (err == error.NonConcreteInstance) error.GapOpenInstance else err;
+            // The trait's own default stays under this key.
+            if (found.def != key.def) {
+                const item: Item = .{ .def = found.def, .args = try self.concrete(found.args, T.no_args) };
+                try self.evaluate(item);
+                const value = self.pool.items.get(item).?;
+                return self.pool.scalar(key, value.t, value.bits);
+            }
+        }
         const generic = try self.graph(key.def, key.args);
         const bits = try self.scalar(generic, key.args, self.evaluating.count());
         try self.pool.scalar(key, try self.represent(generic.locals[0].ty, key.args), bits);
@@ -148,6 +251,12 @@ const Queue = struct {
     pub fn concrete(self: *Queue, term: T, args: T) anyerror!T {
         const ts = self.ts;
         var result = if (args == T.no_args) term else try fold.subst(ts, term, args);
+        const open = ts.flags(result);
+        if (open.has_param or open.has_infer or open.has_placeholder) {
+            result = try fold.erase(ts, result);
+            const left = ts.flags(result);
+            if (left.has_param or left.has_infer or left.has_placeholder) return error.GapOpenInstance;
+        }
         if (ts.flags(result).has_unevaluated) {
             var constants: Constants = .{ .queue = self };
             result = try constants.visit(result);
@@ -163,8 +272,7 @@ const Queue = struct {
         const f = ts.flags(result);
         if (f.has_err or f.has_infer or f.has_placeholder or f.has_param) return error.GapOpenInstance;
         if (f.has_alias) return error.GapInstanceNormalization;
-        if ((ts.tag(result) == .adt or (ts.tag(result) == .tuple and result != T.unit)) and !self.records.contains(result))
-            try self.records.put(self.a, result, try rust.code.records_api.Record.query(&self.layout, result));
+        try rust.code.records_api.remember(&self.records, self.a, &self.layout, result);
         return result;
     }
 
@@ -244,6 +352,7 @@ const Queue = struct {
                     try rust.types.show.write(&text.writer, self.ts, q, f.a);
                 }
                 self.out.fault = text.written();
+                if (f.member) self.out.member = home.symbols.get(f.name);
                 return self.refused(.bodies, error.BodyFault);
             }
             const done = try self.scratch.create(Checked);
@@ -252,7 +361,6 @@ const Queue = struct {
             break :checked done;
         };
         // Flow needs concrete ownership facts before it can elaborate drops.
-        const typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
         const output = switch (q.kind(d)) {
             .fn_, .assoc_fn => blk: {
                 const sig = try q.signature(d);
@@ -262,14 +370,30 @@ const Queue = struct {
             .const_, .assoc_const, .anon_const, .static => try q.typeOf(d),
             else => return error.GapGraphOwner,
         };
+        const flow: Flow = .{ .queue = self, .home = home, .output = try self.concrete(output, args), .overflow = self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) };
         var children: std.ArrayList(Body) = .empty;
-        const result = rust.flow.family(self.scratch, self.ts, q, &self.solve_cache, &checked.h, &typed, try self.concrete(output, args), home.options.edition, self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn), &children) catch |err| return self.refused(.flow, err);
-        if (result == .fault) {
-            self.out.fault = @tagName(result.fault.code);
-            return self.refused(.flow, error.FlowFault);
+        if (checked.h.unrolled == 0) {
+            const typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
+            return flow.body(&checked.h, &typed, &children);
         }
-        if (children.items.len != 0) try self.closures.add(self, &typed, children.items);
-        return result.body;
+        const base = (try q.generics(d)).count();
+        const typed = try self.visit(checked.t, try unrolling.arguments(self.scratch, self.ts, args, base, checked.h.unrolled), 0, null);
+        const all = try unrolling.unroll(self, self.scratch, &checked.h, &typed, base, std.math.maxInt(u32));
+        return flow.body(&all.h, &all.t, &children) catch |err| {
+            if (err != error.FlowFault) return err;
+            // A fault stays when copies are added, so its first copy is a binary search.
+            const fault = self.out.fault.?;
+            var low: u32 = 0;
+            var high = all.copies;
+            while (low < high) {
+                const most = low + (high - low) / 2;
+                const some = try unrolling.unroll(self, self.scratch, &checked.h, &typed, base, most);
+                const same = if (flow.run(&some.h, &some.t, &children)) |r| r == .fault and std.mem.eql(u8, @tagName(r.fault.code), fault) else |_| false;
+                if (same) high = most else low = most + 1;
+            }
+            self.out.member = home.symbols.get((try unrolling.unroll(self, self.scratch, &checked.h, &typed, base, low)).last);
+            return err;
+        };
     }
 
     // Instantiation never writes into the columns returned by flow.
@@ -395,12 +519,7 @@ const Queue = struct {
         if (V == rust.graph.Constant) {
             if (self.ts.tag(out.ty) == .fn_def) {
                 if (try self.dispatch.intrinsic(self, out.ty)) return out;
-                if (self.program) |p| {
-                    if (!(try p.bodies.getOrPut(self.scratch, out.ty)).found_existing) {
-                        if (p.keys.items.len >= 65536) return error.ConstantInstanceLimit;
-                        try p.keys.append(self.scratch, out.ty);
-                    }
-                } else try self.demand(out.ty, depth + 1);
+                if (self.program == null) try self.demand(out.ty, depth + 1);
             }
             switch (out.value) {
                 .item => |key| {
@@ -611,6 +730,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const rust.names.Crate, workers: ?*wor
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try root.intern("C"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
     queue.layout.normalizer = .{ .context = &queue, .run = Queue.normal };
+    q.evaluator = &queue;
     if (measurement) |m| return queue.measure(root, m.backing, m.coverage, workers);
     if (out.roots.len != 0) {
         if (out.test_mode) return error.ConflictingRoots;
@@ -722,5 +842,6 @@ pub fn onTop(a: A, s: *Session, src: S, workers: ?*work.WorkPool, out: *Product,
 test {
     _ = native;
     _ = @import("../ext/effects/mod.zig");
+    _ = @import("../ext/comptime/test.zig");
     _ = @import("../ext/safe/mod.zig");
 }

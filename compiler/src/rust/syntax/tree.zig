@@ -250,6 +250,8 @@ pub const Node = union(enum(u8)) {
     /// second half of the float token `0.1` is named by `part`.
     expr_field: struct { value: Index, name: Token, part: enum(u32) { whole, first, second } },
     expr_index: struct { value: Index, index: Index },
+    /// `x.[f]`: the field of `x` that the value `f` stands for.
+    expr_member: struct { value: Index, member: Index },
     expr_try: struct { value: Index },
     expr_await: struct { value: Index },
     /// `cond` may contain `expr_let` joined by `and_`.
@@ -258,7 +260,7 @@ pub const Node = union(enum(u8)) {
     expr_match: struct { value: Index, arms: List },
     arm: struct { attrs: List, pat: Index, guard: Index, body: Index },
     expr_while: struct { label: OptToken, cond: Index, body: Index },
-    expr_for: struct { label: OptToken, pat: Index, iter: Index, body: Index, is_await: enum(u32) { no, yes } },
+    expr_for: struct { label: OptToken, pat: Index, iter: Index, body: Index, kind: enum(u32) { plain, await, @"inline" } },
     expr_loop: struct { label: OptToken, body: Index },
     expr_break: struct { label: OptToken, value: Index },
     expr_continue: struct { label: OptToken },

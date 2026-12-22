@@ -116,7 +116,7 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
             !(v.use == .write and n == .field))
             return .{ .code = .needs_unsafe, .origin = b.expr_origins[i] };
         switch (n) {
-            .lit, .path, .local, .continue_, .const_block, .offset_of => {},
+            .lit, .path, .local, .continue_, .const_block, .offset_of, .zero_sized => {},
             .block => |x| {
                 const inner: Visit = .{ .e = v.e, .grant = if (x.is_unsafe) v.grant.with(x.grant) else v.grant };
                 if (inner.grant == hazard.Set.all) continue;
@@ -145,6 +145,14 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
             .index => |x| {
                 try v.push(a, &stack, x.value);
                 try v.push(a, &stack, x.index);
+            },
+            .member => |x| {
+                try v.push(a, &stack, x.value);
+                try v.push(a, &stack, x.member);
+            },
+            .inline_for => |x| {
+                try v.push(a, &stack, x.domain);
+                try v.push(a, &stack, x.body);
             },
             .call => |x| {
                 try v.push(a, &stack, x.callee);
@@ -190,7 +198,7 @@ fn constCall(c: anytype, resolution: typed.Resolution) !bool {
     const condition: ty.Constness = if (c.q.kind(c.b.owner) == .fn_ or c.q.kind(c.b.owner) == .assoc_fn) .maybe else .const_;
     const env = try @import("../check/calls.zig").environment(c);
     var solver = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, env);
-    const rule = @import("../../types/solve/builtin.zig").constItem;
+    const rule = @import("../../types/solve/root.zig").constItem;
     return switch ((try rule(&solver, item.def, item.args, condition, ty.Term.err)).status) {
         .yes => true,
         .no => false,
