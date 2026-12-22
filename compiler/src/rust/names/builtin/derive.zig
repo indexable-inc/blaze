@@ -121,6 +121,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
         inline .item_struct, .item_enum, .item_union => |x| x.generics,
         else => return error.InvalidDeriveTarget,
     };
+    if (key == .From or key == .Reborrow or key == .CoerceShared) return @import("extra.zig").expand(c, h, d, name, origin, is_const);
     if (key == .CoercePointee) {
         if (is_const) return error.ConstPointee;
         return generics.pointee(c, h, d, p, g, origin);

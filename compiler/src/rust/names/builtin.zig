@@ -528,6 +528,7 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place) !enum { kee
     var small: [8]ids.Symbol = undefined;
     const path = Place{ .buffer = at.buffer, .node = attr.path };
     const seg = c.segments(path, if (q.segments.len <= small.len) &small else try c.a.alloc(ids.Symbol, q.segments.len));
+    if (try @import("builtin/extra.zig").helper(c, scope, place, at)) return .keep;
     const res = c.table.resolve(scope, .macros, seg, q.global == .yes) orelse return .ordinary;
     if (res.unresolved != 0 or res.res != .def) return .ordinary;
     const d = res.res.def;
