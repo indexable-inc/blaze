@@ -5,6 +5,7 @@
 //! Append the corpus after library packages to share their declared preludes.
 //! With that flag, path dependencies between the supplied packages are built
 //! first, sharing symbols. All other dependency edges remain explicit gaps.
+//! Planned roots reaching compile_error retry once with docs.rs features.
 //! The rate includes reading the crate. Discovery and clustering stay off
 //! the per-core clock. The denominator includes missing inputs.
 const std = @import("std");
@@ -98,6 +99,8 @@ const Result = struct {
     ns: u64 = 0,
     counts: std.StringArrayHashMapUnmanaged(usize) = .empty,
     failed: ?anyerror = null,
+    compile_error: bool = false,
+    docs_retry: bool = false,
 
     fn count(self: *Result, keep: A, key: []const u8) !void {
         if (self.counts.getPtr(key)) |n| {
@@ -164,6 +167,7 @@ const Result = struct {
 
     fn report(self: *Result, keep: A, c: *const names.Crate) !void {
         for (c.faults()) |fault| {
+            if (fault.code == .compile_error) self.compile_error = true;
             const code = @tagName(fault.code);
             switch (fault.code) {
                 .compile_error, .unresolved_path, .unresolved_import, .gap, .syntax, .invalid_attribute, .no_rule_matched, .unresolved_macro => {
@@ -242,10 +246,26 @@ const Lane = struct {
     unlocked: bool = false,
 
     fn planned(l: *Lane, pkg: Package, r: *Result) !void {
+        const defaults: graph.Options = .{ .use_lock = !l.unlocked };
+        try l.attempt(pkg, r, defaults);
+        if (!r.compile_error) return;
+        const a = l.scratch.allocator();
+        const cache = &l.cache.?;
+        const reader: Reader = .{ .io = cache.io, .base = pkg.base };
+        const file = try reader.canonical(a, try path.join(a, &.{ pkg.root, "Cargo.toml" }));
+        const doc = try Io.Dir.cwd().readFileAlloc(cache.io, file, a, .limited(16 << 20));
+        const opts = try @import("graph.zig").docsOptions(a, doc, try cache.readPublished(pkg.root), defaults) orelse return;
+        var retry: Result = .{ .docs_retry = true };
+        r.docs_retry = true;
+        try l.attempt(pkg, &retry, opts);
+        r.* = retry;
+    }
+
+    fn attempt(l: *Lane, pkg: Package, r: *Result, opts: graph.Options) !void {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
         const cache = &l.cache.?;
-        const units = try graph.plan(a, cache, pkg.root, .{ .use_lock = !l.unlocked });
+        const units = try graph.plan(a, cache, pkg.root, opts);
         const root = for (units, 0..) |u, i| {
             if (std.mem.eql(u8, u.package.dir, pkg.root) and u.target.kind == .lib) break i;
         } else return error.MissingLibraryTarget;
@@ -432,6 +452,20 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
         const rate = @as(f64, @floatFromInt(sum.bytes)) * 1000 / @as(f64, @floatFromInt(sum.ns));
         try w.print(", {d:.2} MB/s per core\n", .{rate});
     } else try w.writeAll(", throughput unavailable\n");
+    if (corpus != null) {
+        var retries: usize = 0;
+        var unresolved: usize = 0;
+        for (results) |r| {
+            retries += @intFromBool(r.docs_retry);
+            unresolved += @intFromBool(r.compile_error);
+        }
+        try w.print("docs.rs features: {d} roots retried, {d} still blocked by compile_error\n", .{ retries, unresolved });
+        for (packages.items, results) |pkg, r| {
+            if (!r.compile_error and !r.docs_retry) continue;
+            const status = if (r.failed) |err| @errorName(err) else if (r.compile_error) "compile_error" else if (r.counts.count() != 0) "other faults" else "resolved";
+            try w.print("    {s} ({s}): {s}\n", .{ path.basename(pkg.root), if (r.docs_retry) "docs.rs" else "defaults", status });
+        }
+    }
     for (clusters.values()[0..@min(top, clusters.count())]) |c| try w.print("{d} sole, {d} crates, {d} faults: {s}\n    {s}\n", .{ c.sole, c.crates, c.faults, c.key, c.example });
     return @intFromBool(passed != results.len);
 }
@@ -479,4 +513,33 @@ test "rust.names ladder groups inputs missing workspace configuration" {
     try t.expect(std.mem.startsWith(u8, out.written(), "names: 0/2 crates"));
     try t.expect(std.mem.indexOf(u8, out.written(), "2 sole, 2 crates, 2 faults: WorkspaceEdition") != null);
     try t.expect(std.mem.endsWith(u8, out.written(), "a\n"));
+}
+
+test "rust.builtin root compile errors alone request one docs.rs replan" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "top5000.tsv", .data = "first\t0\t0\t1.0.0\nsecond\t0\t0\t1.0.0\nthird\t0\t0\t1.0.0\n" });
+    inline for (.{ "first", "second", "third" }, 0..) |name, i| {
+        const dir = "src/" ++ name ++ "-1.0.0";
+        try tmp.dir.createDirPath(t.io, dir ++ "/src");
+        try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/Cargo.toml", .data = "[package]\nname='" ++ name ++ "'\nversion='1.0.0'\n[workspace]\n[features]\nextra=[]\n[package.metadata.docs.rs]\nfeatures=['extra']\n" });
+        const condition = switch (i) {
+            0 => "not(feature=\"extra\")",
+            1 => "all()",
+            2 => "feature=\"extra\"",
+            else => unreachable,
+        };
+        try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/src/lib.rs", .data = "#[rustc_builtin_macro(compile_error)] macro_rules! stop {()=>{}}\n#[cfg(" ++ condition ++ ")] stop!(\"blocked\");\n" });
+    }
+    var out = Io.Writer.Allocating.init(a);
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try t.expectEqual(1, try run(a, t.io, &.{base}, 10, null, 1, true, &out.writer));
+    try t.expect(std.mem.indexOf(u8, out.written(), "docs.rs features: 2 roots retried, 1 still blocked by compile_error") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "first-1.0.0 (docs.rs): resolved") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "second-1.0.0 (docs.rs): compile_error") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "compile_error: blocked") != null);
 }
