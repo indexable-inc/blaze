@@ -375,7 +375,7 @@ pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
     const sig = c.ts.items(c.ts.get(cl.signature.sig).sig.tys);
     const input = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(sig[0 .. sig.len - 1]) } });
     // Regions are erased here, so generality is a fact of the closure.
-    if (quantified and cl.signature.regions == 0 and try erasedRegions(c.ts, input) != 0) return error.HigherRankedClosure;
+    if (quantified and cl.signature.regions == 0 and try erasedRegions(c.ts, input) != 0) return solve.no(pred);
     const args = try s.normalize(&b.input);
     if (args.status != .yes) return args;
     if (!try eq(&c.table, b.input, input)) return solve.no(pred);
