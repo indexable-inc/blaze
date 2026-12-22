@@ -249,7 +249,7 @@ test "rust.items a _ in a body's type is a variable and in a declaration is refu
     }
     try expectItems(.rust2024, defs ++ "fn f(x:W<_>){}", "E0121");
     // A closure takes what its annotation leaves out from the body around it.
-    inline for (.{ "fn f(){let c=||->W<_>{W(1u8)};}", "fn f(){let c=|x:W<_>|->u8{x.0};}" }) |text| try expectItems(.rust2024, defs ++ text, null);
+    inline for (.{ "fn f(){let c=||->W<_>{W(1u8)};}", "fn f(){let c=|x:W<_>|->u8{x.0};}", "fn f(b:&u8){let c=|x:u8|->&u8{b};}", "fn f(b:&u8){let c=|x:&u8|->W<&u8>{W(b)};}" }) |text| try expectItems(.rust2024, defs ++ text, null);
 }
 
 test "rust.items a const fn belongs in an inherent impl, not in a trait or its impl" {

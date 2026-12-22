@@ -140,6 +140,10 @@ fn resolve(q: anytype, d: Def, c: *Context, t: tree.OptToken, unseen: bool) Erro
         return q.types.make(.{ .re_param = .{ .index = g.start + i, .name = .empty } });
     }
     if (!c.input) {
+        if (c.unsaid) |found| {
+            found.* = true;
+            return .re_erased;
+        }
         if (c.output) |r| return r;
         const around = if (c.shut) null else c.around;
         if (around == null) return q.fail(d, if (c.named and !c.shut and !unseen) "E0637" else "E0106");
