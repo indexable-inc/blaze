@@ -14,7 +14,7 @@ const Symbol = @import("../ids.zig").Symbol;
 const A = std.mem.Allocator;
 const parking = std.Io.Threaded.global_single_threaded.io();
 
-pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, suspended, revealed, adt, trait, impl, closures, scalar, inferredOutlives, resultOutlives, unsizedTail, inert, objectSafe, checked, graph, graphInConst };
+pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, suspended, revealed, adt, trait, impl, closures, scalar, inferredOutlives, resultOutlives, unsizedTail, inert, objectSafe, valueless, checked, graph, graphInConst };
 /// What the table holds for each topic.
 pub fn Answer(comptime topic: Topic) type {
     return switch (topic) {
@@ -32,6 +32,7 @@ pub fn Answer(comptime topic: Topic) type {
         .trait => query.Trait,
         .impl => query.Impl,
         .closures => []const query.Closure,
+        .valueless => []const ty.Term,
         .scalar => query.Answer,
         .unsizedTail, .inert, .objectSafe => bool,
         .checked, .graph, .graphInConst => query.Stored,

@@ -407,3 +407,33 @@ test "rust.items an object type names a trait that a vtable can stand for" {
     }
     try std.testing.expectEqual(0, wrong);
 }
+
+// Every row was run through rustc.
+test "rust.items an object type says the value of each associated type" {
+    try table(&.{
+        .{ "fn f(x:&dyn B){}", "E0191" },
+        .{ "fn f(x:&dyn B<X=u8>){}", null },
+        .{ "trait C:B{} fn f(x:&dyn C){}", "E0191" },
+        .{ "trait C:B{} fn f(x:&dyn C<X=u8>){}", null },
+        .{ "trait C:B<X=u8>{} fn f(x:&dyn C){}", null },
+        .{ "trait C where Self:B<X=u8>{} fn f(x:&dyn C){}", null },
+        .{ "trait C:B<X=<Self as C>::Y>{type Y;} fn f(x:&dyn C<Y=u8>){}", "E0191" },
+        .{ "trait C{type Y where Self:Sized;} fn f(x:&dyn C){}", null },
+        .{ "trait H<T>{type Y;} trait G:H<u8>+H<u16>{} fn f(x:&dyn G){}", "E0191" },
+        .{ "trait H<T>{type Y;} trait G:H<u8,Y=u8>+H<u16>{} fn f(x:&dyn G){}", "E0191" },
+        .{ "trait H<T>{type Y;} trait G:H<u8,Y=u8>+H<u16,Y=u8>{} fn f(x:&dyn G){}", null },
+        .{ "trait J<'a>{type Y;} trait K:for<'a> J<'a>{} fn f(x:&dyn K){}", "E0191" },
+        .{ "trait J<'a>{type Y;} trait K:for<'a> J<'a,Y=u8>{} fn f(x:&dyn K){}", null },
+        .{ "trait J<'a>{type Y;} fn f(x:&dyn for<'a> J<'a,Y=u8>){}", null },
+        .{ "trait J<'a>{type Y;} fn f(x:&dyn for<'a> J<'a>){}", "E0191" },
+        .{ "trait C{type Y;fn m()->Self;} fn f(x:&dyn C){}", "E0191" },
+        .{ "trait C{type G<'a>;} fn f(x:&dyn C){}", "E0038" },
+        .{ "trait H<T>{type Y;} trait G<T>:H<T>{} fn f<T>(x:&dyn G<T,Y=T>){}", null },
+        .{ "trait M<T:?Sized>{} trait C:M<dyn B<X=u8>>{} fn f(x:&dyn C){}", null },
+        .{ "trait C{type Y;fn m(&self,x:&dyn C<Y=u8>);} fn f(x:&dyn C<Y=u8>){}", null },
+        .{ "trait P{type X;} trait Q:P{type X;} fn f(x:&dyn Q<X=u8>){}", "E0191" },
+        .{ "struct K<T:?Sized>(*const T); struct S(K<dyn B>);", "E0191" },
+        .{ "trait C:B<X=u8>{} trait D:C{} fn f(x:&dyn D){}", null },
+        .{ "trait H<T>{type Y;} trait I2<T>:H<T,Y=T>{} fn f(x:&dyn I2<u8>){}", null },
+    });
+}

@@ -110,7 +110,7 @@ test "rust.items an associated type through a higher-ranked bound" {
         .{ "fn f<T:for<'b> K<'b,J=u8>>(x:<T as O<'static,'static>>::J)->u8{x}", null },
         .{ "fn f<T:S<X:Copy>>(){c::<<T as P<'static>>::X>()} fn c<A:Copy>(){}", null },
         .{ "fn f<T:S>(){c::<<T as P<'static>>::X>()} fn c<A:Copy>(){}", .unsatisfied_bound },
-        .{ "fn f(x:&dyn S<X=u8,Z=u8>){}", null },
+        .{ "fn f(x:&dyn S<X=u8,Y=u8,Z=u8>){}", null },
     }) |case| try t.expectEqual(@as(?@import("../../body/typed.zig").Code, case[1]), try source.checkIn(.rust2024, case[0] ++ pair));
     // A body infers the lifetime.
     try t.expectEqual(null, try source.checkIn(.rust2024, "fn some<A>()->*const A{loop{}} fn f<T:for<'a> P<'a>>(x:&T){let y=some::<T::X>();let z:*const T::X=some();}" ++ defs));

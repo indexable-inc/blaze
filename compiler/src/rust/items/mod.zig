@@ -430,6 +430,10 @@ pub fn Database(comptime Names: type) type {
             pub fn objectSafe(q: *Q, d: Def) Error!bool {
                 return (try cache.ask(q, d, .objectSafe, @import("object.zig").compatible)).*;
             }
+            /// The associated types that `dyn d` has to give values.
+            pub fn valueless(q: *Q, d: Def) Error![]const ty.Term {
+                return (try cache.ask(q, d, .valueless, @import("object.zig").valueless)).*;
+            }
             pub fn impl(q: *Q, d: Def) Error!*const query.Impl {
                 return (try cache.ask(q, d, .impl, @import("data.zig").impl));
             }

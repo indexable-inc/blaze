@@ -357,6 +357,7 @@ fn rule(code: u16) S {
         186 => "this method does not take `self`, but the trait's does",
         197 => "an inherent impl cannot be `unsafe`",
         198 => "a negative impl cannot be `unsafe`",
+        191 => "this trait object leaves out the value of an associated type",
         199 => "this trait is safe, so its impl cannot be `unsafe`",
         200 => "this trait is `unsafe`, so its impl must be too",
         201 => "this impl defines the same item twice",
