@@ -319,7 +319,8 @@ pub const Crate = struct {
             if (src.tokens.origin) |origins| {
                 if (at.token >= origins.len) return error.InvalidOffset;
                 const o = origins[at.token];
-                if (o.context == .root and o.span.buffer != at.buffer) {
+                // An argument is older than the call. A buffer that is not is another crate's: `core`'s `macro mir` wrote the token.
+                if (o.context == .root and @backingInt(o.span.buffer) < @backingInt(at.buffer)) {
                     at = o.span;
                     continue;
                 }
