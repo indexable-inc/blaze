@@ -160,6 +160,13 @@ pub fn carrier(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty, c: bo
     return at;
 }
 
+/// The pointer that a record is once its wrappers are taken off, as `Pin<Box<T>>` is `*const T`. A pointer is itself.
+pub fn unwrapped(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !ty.Ty {
+    var at = t;
+    while (records_api.nominal(ts, at)) at = ts.bare(try wrapped(ts, records, try records_api.lookup(records, at)) orelse return error.GapWrappedPointer);
+    return if (places.pointer(ts, at)) at else error.GapWrappedPointer;
+}
+
 /// The one field that is all the bytes of a record, or of an enum whose other variant is zero.
 fn wrapped(ts: ty.Types, records: ?*const records_api.Table, rec: records_api.Record) !?ty.Ty {
     if (rec.info.class == .vector) return null;

@@ -419,6 +419,7 @@ pub const Gap = error{
     GapWideRvalue,
     GapWideVararg,
     GapWitnessObject,
+    GapWrappedPointer,
     UnsupportedBridgeMethod,
     UnsupportedBuiltin,
     UnsupportedCfgPredicate,

@@ -584,7 +584,6 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
                 return t;
             }
         },
-        // `<_>::default()`: only the traits in scope can have it, and the type may come later.
         else => {},
     }
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
