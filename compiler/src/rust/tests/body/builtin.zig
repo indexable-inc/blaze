@@ -44,6 +44,14 @@ fn tail(body: h.Body) h.Node {
 }
 
 fn typed(a: A, names: *const @import("../../names/crate.zig").Crate, body: *const h.Body) !void {
+    _ = try checked(a, names, body);
+}
+fn borrowing(a: A, names: *const @import("../../names/crate.zig").Crate, body: *const h.Body) !void {
+    const closures = (try checked(a, names, body)).closures;
+    try std.testing.expectEqual(1, closures.len);
+    try std.testing.expect(closures[0].captures[0].mode == .by_ref);
+}
+fn checked(a: A, names: *const @import("../../names/crate.zig").Crate, body: *const h.Body) !@import("../../body/typed.zig").Typed {
     const ty = @import("../../types/ty.zig");
     const rust = @import("../../mod.zig");
     const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
@@ -57,6 +65,7 @@ fn typed(a: A, names: *const @import("../../names/crate.zig").Crate, body: *cons
     try std.testing.expectEqual(0, result.faults.len);
     try std.testing.expectEqual(body.exprs.len, result.expr_ty.len);
     for (result.expr_ty) |v| try std.testing.expect(v != ty.Term.err and !ts.flags(v).has_region);
+    return result;
 }
 
 test "rust.body resolved assembly aliases, split outputs and local operands" {
@@ -152,6 +161,13 @@ test "rust.body formatting operands retain captures, counts and constructor iden
         \\impl Second for u32 {}
         \\fn example(n:usize, v:u32) { render!("{v:n$} {0:?} {v:x}", v); }
     , typed);
+    // Text that names a value only looks at it.
+    _ = try inspect(a, declaration ++ constructors ++
+        \\#[lang="format_arguments"] struct Packet<'a>(&'a u8);
+        \\#[lang="copy"] trait Copied {}
+        \\struct V; impl First for V {}
+        \\fn example(v:V) { || {render!("{v}");}; }
+    , borrowing);
     const empty = try fixture(a, declaration ++
         \\fn example() { render!("literal") }
     );

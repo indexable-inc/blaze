@@ -35,10 +35,16 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
         var table = types.infer.Table.init(a, ts);
         table.erased = true;
         var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
+        if (t.args == ty.List.no_args) {
+            var ignored: @import("build/facts.zig").Facts = .{};
+            solver.env = try @import("build/facts.zig").copyBounds(&ignored, a, ts, q, h.owner);
+        }
         var args = o.args;
         var need = o.need;
         const status = (try solver.normalize(if (need == .goal) &need.goal else &args)).status;
-        if (status != .yes or !paid.contains(.{ .def = o.def, .need = need, .args = args })) return error.GapOutlives;
+        // Nobody checks lifetimes that this ignored, unless they were checked in the generic body.
+        const unchecked = t.args == ty.List.no_args and table.owed.items.len != 0;
+        if (status != .yes or unchecked or !paid.contains(.{ .def = o.def, .need = need, .args = args })) return error.GapOutlives;
     }
     return out;
 }
@@ -157,7 +163,13 @@ const Reveal = struct {
         w.depth += 1;
         defer w.depth -= 1;
         const result = switch (w.ts.get(t)) {
-            .alias => |v| if (v.kind == .opaque_) try w.visit(w.defs.get(v.def) orelse return error.GapOpaqueDefinition) else return error.GapOpaqueAlias,
+            .alias => |v| blk: {
+                if (v.kind != .opaque_) return error.GapOpaqueAlias;
+                if (w.defs.get(v.def)) |hidden| break :blk try w.visit(hidden);
+                // Another item's opaque type stays closed here. Only its arguments can name a region.
+                if (w.ts.flags(t).has_region) return error.GapOpaqueMemberConstraint;
+                break :blk try @import("../types/fold.zig").mapChildren(w.ts, t, w);
+            },
             .ref, .re_erased, .closure, .coroutine, .coroutine_closure, .param => return error.GapOpaqueMemberConstraint,
             else => if (w.ts.flags(t).has_region) return error.GapOpaqueMemberConstraint else try @import("../types/fold.zig").mapChildren(w.ts, t, w),
         };

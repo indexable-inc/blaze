@@ -162,6 +162,9 @@ pub fn sarImm64(b: Buf, a: Allocator, dst: Reg, count: u8) !void {
 pub fn sarCl64(b: Buf, a: Allocator, dst: Reg) !void {
     try rr(b, a, true, 0xd3, 7, dst);
 }
+pub fn neg64(b: Buf, a: Allocator, r: Reg) !void {
+    try rr(b, a, true, 0xf7, 3, r);
+}
 pub fn mulReg64(b: Buf, a: Allocator, r: Reg) !void {
     try rr(b, a, true, 0xf7, 4, r);
 }

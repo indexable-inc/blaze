@@ -20,7 +20,7 @@ its initializers. Commands and arbitrary executables have no grant.
 `Image.program` marks an image that is an executable with `main` instead of a
 library. macOS only. The worker applies the same profile, then replaces itself
 with exactly that image. `Program.rustc` is the one other executable the script
-may start. Use the binary of `zig build host-rustc`: it inherits the sandbox and
+may start, and `Program.library` the one library it may open. Use the binary of `zig build host-rustc`: it inherits the sandbox and
 answers version, target-feature and status-only requests with this front end. When it cannot
 answer, it leaves the reason in the output directory and the run fails with
 `UnansweredCompilerProbe`, because a script reads a failed status as "feature
@@ -88,3 +88,16 @@ Each distinct script compiles once, two at a time, first what most crates wait f
 dependencies need other outputs waits for a later wave. Scripts that cannot see their own package
 share one package identity, so the older compiler does not prove the library again (30 s) for each.
 Rerun after the compiler changes: probe answers belong to one compiler digest.
+A library whose own script ran is compiled with the flags, variables and files that script gave. One
+whose script linked something is refused.
+The older compiler never gets a macro crate, because it would load some into its own process. Each
+becomes a program (`macros.zig`, `macro_program.rs`) that runs confined and opens one library, our
+bridge server (`src/macro_host_main.zig`, step `host-macros`). It runs before the script compiles, and
+its answer replaces the call. Only `name::macro!(..)` as an expression or statement of a script with
+one file works. Any other mention of the crate, hygienic names in the answer, and a library dependency
+that uses macros are refused by name.
+
+A probe answer that is wrong selects the wrong flag without a message. After a change to `probe.zig`,
+`names/gates.zig` or `names/stability.zig`, run `zig build host-rustc && python3 -I
+src/rust/host/probes.py`: it gives each source of `probes.rs` to the probe and to rustc. `gap` is a
+refusal by name. `WRONG` is a defect.

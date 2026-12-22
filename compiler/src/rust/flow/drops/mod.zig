@@ -41,9 +41,9 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
     out.phase = if (suspended) .checked else .lowered;
     out.annotations = &.{};
     out.written = &.{};
-    if (!drops and !rewrite) return out;
-
     var s = Pass(@TypeOf(q)){ .a = a, .ts = ts, .solver = if (@TypeOf(q) == @TypeOf(null)) {} else .{ .q = q }, .b = b, .facts = facts };
+    if (!drops and !rewrite) return s.audited(out);
+
     try s.blocks.resize(a, b.blocks.len);
     try s.stmts.ensureTotalCapacity(a, b.statements.len);
     try s.origins.ensureTotalCapacity(a, b.statements.len);
@@ -66,11 +66,7 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
     out.statements = s.stmts.items;
     out.statement_origins = s.origins.items;
     out.blocks = s.blocks.items;
-    const contextual = for (s.nodes.items) |node| {
-        if (node.whole) break true;
-    } else false;
-    if (@import("builtin").is_test and drops and !contextual) try @import("audit.zig").run(&s, &out, b.locals.len);
-    return out;
+    return s.audited(out);
 }
 
 const Node = struct {
@@ -79,6 +75,8 @@ const Node = struct {
     parent: u32,
     first: u32 = none,
     next: u32 = none,
+    /// How the parts below it divide it, once one of them is a node. All divide it the same way.
+    division: ?@FieldType(Key, "kind") = null,
     /// Its bit, then the end of the bits below it: parts are numbered in preorder.
     bit: u32 = 0,
     end: u32 = 0,
@@ -147,6 +145,18 @@ fn Pass(comptime Q: type) type {
         const S = @This();
         const Solver = types.solve.Solver(Q);
 
+        /// Tests check every body here, also one that ends nothing.
+        fn audited(s: *S, out: g.Body) !g.Body {
+            if (!@import("builtin").is_test) return out;
+            const audit = @import("audit.zig");
+            for (s.nodes.items) |node| if (node.whole) {
+                audit.skip(.drop_with);
+                return out;
+            };
+            try audit.run(s, &out, s.b.locals.len);
+            return out;
+        }
+
         // The nodes.
 
         fn collect(s: *S) !void {
@@ -207,6 +217,7 @@ fn Pass(comptime Q: type) type {
                     continue;
                 }
                 if (!create) return .{};
+                if (node.division) |kind| if (kind != key.kind) return error.MixedDropParts;
                 const new = std.math.cast(u32, s.nodes.items.len) orelse return error.TooManyDropPaths;
                 try s.ids.put(s.a, key, new);
                 try s.nodes.append(s.a, .{
@@ -216,6 +227,7 @@ fn Pass(comptime Q: type) type {
                     .next = node.first,
                 });
                 s.nodes.items[id].first = new;
+                s.nodes.items[id].division = key.kind;
                 id = new;
             }
             return .{ .node = id };
@@ -434,9 +446,15 @@ fn Pass(comptime Q: type) type {
                 node.flag = @fromBackingInt(l);
                 s.flags += 1;
             }
-            if (!s.divided(id)) return;
+            if (s.divided(id)) try s.askParts(id);
+        }
+        fn askParts(s: *S, id: u32) anyerror!void {
+            const node = s.nodes.items[id];
             var child = node.first;
-            while (child != none) : (child = s.nodes.items[child].next) try s.ask(child);
+            while (child != none) : (child = s.nodes.items[child].next) {
+                // The enum's flag speaks for a variant: only fields are taken.
+                if (node.division != .variant) try s.ask(child) else if (s.divided(child)) try s.askParts(child);
+            }
         }
 
         // The events of the built body.
@@ -651,29 +669,33 @@ fn Pass(comptime Q: type) type {
 
         fn parts(s: *S, id: u32, exit: Exit, earlier: bool) anyerror!Exit {
             const n = s.nodes.items[id];
-            const first = s.nodes.items[n.first];
-            if (s.ids.get(.{ .parent = id, .index = 0, .kind = .box })) |content| {
-                // The contents end first. The allocation goes even without them.
-                const held = s.bitOf("live", s.nodes.items[content].bit);
-                return s.end(content, null, try s.leaf(n.place, null, true, exit, earlier or held), earlier);
+            switch (n.division.?) {
+                .variant => {},
+                .field => return s.ladder(id, id, 0, exit, earlier),
+                .box => {
+                    // The contents end first. The allocation goes even without them.
+                    const held = s.bitOf("live", s.nodes.items[n.first].bit);
+                    return s.end(n.first, null, try s.leaf(n.place, null, true, exit, earlier or held), earlier);
+                },
+                .element => {
+                    const len = paths.count(s.ts, n.t).?;
+                    if (len > 4096) return error.GapArrayDropLadder;
+                    var out = exit;
+                    var i = len;
+                    while (i > 0) {
+                        i -= 1;
+                        const step: g.Projection = .{ .constant_index = .{ .offset = i, .min_len = len, .from_end = false } };
+                        out = try s.field(id, step, s.ts.get(n.t).array.elem, .{ .parent = id, .index = i, .kind = .element }, out, earlier or i != 0);
+                    }
+                    return out;
+                },
             }
-            if (paths.count(s.ts, n.t)) |len| {
-                if (len > 4096) return error.GapArrayDropLadder;
-                var out = exit;
-                var i = len;
-                while (i > 0) {
-                    i -= 1;
-                    const step: g.Projection = .{ .constant_index = .{ .offset = i, .min_len = len, .from_end = false } };
-                    out = try s.field(id, step, s.ts.get(n.t).array.elem, .{ .parent = id, .index = i, .kind = .element }, out, earlier or i != 0);
-                }
-                return out;
-            }
-            if (s.b.projection(first.place)[first.place.path.len - 1] != .downcast) return s.ladder(id, id, 0, exit, earlier);
 
+            // A variant that no path took apart is whole wherever the enum is, so it ends with the rest.
             const start: u32 = @intCast(s.targets.items.len);
             var count: u32 = 0;
             var child = n.first;
-            while (child != none) : (child = s.nodes.items[child].next) count += 1;
+            while (child != none) : (child = s.nodes.items[child].next) count += @intFromBool(s.divided(child));
             const both = earlier and !s.cleanup;
             const panic = if (both) try s.tail(exit.unwind) else null;
             const copies: u32 = if (panic != null) 2 else 1;
@@ -681,6 +703,7 @@ fn Pass(comptime Q: type) type {
             child = n.first;
             var i: u32 = 0;
             while (child != none) : (child = s.nodes.items[child].next) {
+                if (!s.divided(child)) continue;
                 const variant = s.variantOf(child);
                 const entry = try s.ladder(child, id, variant, exit, earlier);
                 s.targets.items[start + i] = .{ .value = variant, .block = entry.target };

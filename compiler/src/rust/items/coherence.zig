@@ -131,6 +131,55 @@ fn knowable(q: anytype, ts: ty.Types, d: Def, tr: Def, args: ty.List) Error!bool
     return local;
 }
 
+/// Compares each alias that has a value by now with what stands in its place.
+/// The rest stay in `aliases`. False when a value differs.
+fn settle(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.relate.Deferred)) !bool {
+    const table = solver.table;
+    const ts = table.ts;
+    var goals: std.ArrayList(ty.Term) = .empty;
+    defer goals.deinit(table.a);
+    var left: usize = 0;
+    var i: usize = 0;
+    // A value can bring more aliases, which are read in the same pass.
+    while (i < aliases.items.len) : (i += 1) {
+        const alias = aliases.items[i];
+        var value = try table.resolve(alias.alias);
+        if (value == try table.resolve(alias.target)) continue;
+        const known = switch ((try solver.normalize(&value)).status) {
+            .yes => value,
+            .no, .ambiguous => try onlyValue(q, solver, d, alias, &goals),
+            .overflow => return error.OverlapOverflow,
+        } orelse {
+            aliases.items[left] = alias;
+            left += 1;
+            continue;
+        };
+        const shape = try types.relate.generalize(table, try types.fold.eraseFree(ts, known), aliases, .refuse);
+        if (!try types.relate.eq(table, shape, alias.target)) return false;
+        if (aliases.items.len > 256) return error.OverlapOverflow;
+    }
+    aliases.shrinkRetainingCapacity(left);
+    return true;
+}
+
+/// The value of an alias whose arguments are still open, when one impl gives
+/// it for all of them and no other crate may add an impl.
+fn onlyValue(q: anytype, solver: anytype, d: Def, alias: types.relate.Deferred, goals: *std.ArrayList(ty.Term)) !?ty.Term {
+    const ts = solver.ts;
+    const term = try solver.table.resolve(alias.alias);
+    if (ts.tag(term) != .alias) return null;
+    const p = ts.get(term).alias;
+    if (p.kind != .projection) return null;
+    const tr = q.parent(p.def) orelse return error.MissingProjectionParent;
+    const own = try ts.list(ts.items(p.args)[0..(try q.generics(tr)).count()]);
+    if (!try knowable(q, ts, d, tr, own)) return null;
+    // That the impl's conditions hold is not asked: a header with this alias needs them anyway.
+    goals.clearRetainingCapacity();
+    const goal = try ts.make(.{ .is_projection = .{ .regions = 0, .def = p.def, .args = p.args, .term = .of(.ty, alias.target) } });
+    const found = try solver.expand(goal, goals) orelse return null;
+    return found.value;
+}
+
 fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     var local: ty.Types.Local = undefined;
     const a = q.query_scratch orelse q.types.allocator();
@@ -150,27 +199,14 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
         const head = if (i.trait) |tr| tr.args else i.self;
         heads[n] = try types.fold.subst(ts, head, substitutions[n]);
     }
-    if (ts.flags(heads[0]).has_alias or ts.flags(heads[1]).has_alias) {
-        // If even fresh variables cannot unify the heads, no evaluation
-        // of their constants or projections can make them overlap.
-        {
-            const snap = table.snapshot();
-            defer table.rollback(snap);
-            var obligations: std.ArrayList(types.relate.Deferred) = .empty;
-            defer obligations.deinit(a);
-            var shapes: [2]ty.Term = undefined;
-            for (heads, &shapes) |head, *shape| {
-                shape.* = try types.relate.generalize(&table, try types.fold.eraseFree(ts, head), &obligations);
-            }
-            if (!try types.relate.eq(&table, shapes[0], shapes[1])) return false;
-        }
-        for (&heads) |*head| {
-            if ((try solver.normalize(head)).status != .yes) return error.OverlapNormalization;
-        }
-    }
+    // An alias is unknown until the heads around it have matched: `impl<I> P<I, <I as S>::X> for &str`
+    // and `impl<F, I, O> P<I, O> for F` meet for every O, and only the bound on F keeps them apart.
+    var aliases: std.ArrayList(types.relate.Deferred) = .empty;
+    defer aliases.deinit(a);
     // Different named regions cannot prove disjointness.
-    for (&heads) |*head| head.* = try types.fold.eraseFree(ts, head.*);
+    for (&heads) |*head| head.* = try types.relate.generalize(&table, try types.fold.eraseFree(ts, head.*), &aliases, .refuse);
     if (!try types.relate.eq(&table, heads[0], heads[1])) return false;
+    if (!try settle(q, &solver, first, &aliases)) return false;
     var ambiguous = false;
     var unknowable = false;
     for (defs, substitutions) |d, args| {
@@ -215,8 +251,9 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
             }
         }
     }
+    if (!try settle(q, &solver, first, &aliases)) return false;
     if (unknowable) return error.IntercrateOverlap;
-    if (ambiguous) return error.AmbiguousOverlap;
+    if (ambiguous or aliases.items.len != 0) return error.AmbiguousOverlap;
     return true;
 }
 

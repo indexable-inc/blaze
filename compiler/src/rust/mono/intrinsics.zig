@@ -8,12 +8,14 @@ const ids = @import("../ids.zig");
 const code = @import("../code/lower.zig");
 const layouts = @import("../layout/mod.zig");
 const types = @import("../types/mod.zig");
+const fold = types.fold;
 const g = @import("../flow/graph.zig");
 const T = ty.Term;
 const Def = ids.Def;
 const bits = @import("bits.zig");
+const machine_ops = @import("../code/intrinsics.zig");
+const atomic = machine_ops.atomic;
 const vectors = @import("vectors.zig");
-const atomic = @import("../code/atomic.zig");
 
 pub const Rule = union(enum) {
     bits: bits.Op,
@@ -23,15 +25,20 @@ pub const Rule = union(enum) {
     checked: g.BinaryOp,
     /// A compile-time number about the type argument.
     fact: enum { size, alignment, drops, variant, variant_value },
-    /// The same about the value a pointer names.
-    value_fact: enum { size, alignment },
+    /// The same about the value a pointer names, which a wide pointer decides at run time.
+    value_fact: @import("../code/measure.zig").Fact,
     check: @FieldType(g.Rvalue, "runtime_check"),
     read,
     write,
     transmute,
     use,
     skip,
-    inhabited,
+    /// Panics when the type cannot hold the value: no value at all, or a filled one.
+    valid: enum { inhabited, zero, one },
+    type_id,
+    type_name,
+    /// The caller promises that the integer can hold the value.
+    float_to_int,
     discriminant,
     metadata,
     raw_ptr,
@@ -44,6 +51,14 @@ pub const Rule = union(enum) {
     abort,
     caller_location,
     distance,
+    /// An enum of one signed byte: -1, 0 or 1.
+    three_way,
+    volatile_load,
+    volatile_store,
+    unaligned_volatile_load,
+    unaligned_volatile_store,
+    /// Fills or copies a counted range.
+    transfer: machine_ops.transfer.Spec,
     /// The type argument decides whether `min` and `max` are signed.
     atomic: atomic.Kind,
     /// Calls one of two functions with the first argument spread out.
@@ -96,7 +111,18 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "black_box", .use },
     .{ "forget", .skip },
     .{ "cold_path", .skip },
-    .{ "assert_inhabited", .inhabited },
+    .{ "assert_inhabited", Rule{ .valid = .inhabited } },
+    .{ "assert_zero_valid", Rule{ .valid = .zero } },
+    .{ "assert_mem_uninitialized_valid", Rule{ .valid = .one } },
+    .{ "type_id", .type_id },
+    .{ "type_name", .type_name },
+    .{ "float_to_int_unchecked", .float_to_int },
+    // Exact IEEE results are among those that the algebraic ones allow.
+    .{ "fadd_algebraic", Rule{ .binary = .add } },
+    .{ "fsub_algebraic", Rule{ .binary = .sub } },
+    .{ "fmul_algebraic", Rule{ .binary = .mul } },
+    .{ "fdiv_algebraic", Rule{ .binary = .div } },
+    .{ "frem_algebraic", Rule{ .binary = .rem } },
     .{ "discriminant_value", .discriminant },
     .{ "ptr_metadata", .metadata },
     .{ "aggregate_raw_ptr", .raw_ptr },
@@ -110,12 +136,18 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "caller_location", .caller_location },
     .{ "ptr_offset_from", .distance },
     .{ "ptr_offset_from_unsigned", .distance },
-    .{ "compare_bytes", Rule{ .symbol = "memcmp" } },
+    .{ "volatile_load", .volatile_load },
+    .{ "volatile_store", .volatile_store },
+    .{ "unaligned_volatile_load", .unaligned_volatile_load },
+    .{ "unaligned_volatile_store", .unaligned_volatile_store },
+    .{ "copy", Rule{ .transfer = .{ .kind = .move, .source_first = true } } },
+    .{ "write_bytes", Rule{ .transfer = .{ .kind = .fill } } },
+    .{ "volatile_set_memory", Rule{ .transfer = .{ .kind = .fill, .@"volatile" = true } } },
+    .{ "volatile_copy_memory", Rule{ .transfer = .{ .kind = .move, .@"volatile" = true } } },
+    .{ "volatile_copy_nonoverlapping_memory", Rule{ .transfer = .{ .kind = .copy, .@"volatile" = true } } },
     .{ "atomic_load", Rule{ .atomic = .load } },
     .{ "atomic_store", Rule{ .atomic = .store } },
     .{ "atomic_xchg", Rule{ .atomic = .exchange } },
-    .{ "atomic_cxchg", Rule{ .atomic = .compare_exchange } },
-    .{ "atomic_cxchgweak", Rule{ .atomic = .compare_exchange } },
     .{ "atomic_xadd", Rule{ .atomic = .add } },
     .{ "atomic_xsub", Rule{ .atomic = .sub } },
     .{ "atomic_and", Rule{ .atomic = .bit_and } },
@@ -123,12 +155,15 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "atomic_or", Rule{ .atomic = .bit_or } },
     .{ "atomic_xor", Rule{ .atomic = .bit_xor } },
     .{ "atomic_max", Rule{ .atomic = .max } },
-    .{ "atomic_min", Rule{ .atomic = .min } },
     .{ "atomic_umax", Rule{ .atomic = .max } },
+    .{ "atomic_min", Rule{ .atomic = .min } },
     .{ "atomic_umin", Rule{ .atomic = .min } },
+    .{ "atomic_cxchg", Rule{ .atomic = .compare_exchange } },
+    .{ "atomic_cxchgweak", Rule{ .atomic = .compare_exchange } },
     .{ "atomic_fence", Rule{ .atomic = .fence } },
-    // A fence of the processor also holds the compiler back.
-    .{ "atomic_singlethreadfence", Rule{ .atomic = .fence } },
+    .{ "atomic_singlethreadfence", Rule{ .atomic = .compiler_fence } },
+    .{ "three_way_compare", .three_way },
+    .{ "compare_bytes", Rule{ .symbol = "memcmp" } },
     .{ "arith_offset", Rule{ .binary = .offset } },
     .{ "simd_add", Rule{ .vector = .{ .binary = .add } } },
     .{ "simd_sub", Rule{ .vector = .{ .binary = .sub } } },
@@ -187,37 +222,60 @@ pub fn find(q: anytype, d: Def) !?Rule {
 }
 
 /// The back end's own operation for this item, if a rewrite does not cover it.
-pub fn machine(queue: anytype, rule: Rule, key: T) !?@import("../code/intrinsics.zig").Binding {
+pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
     const ts = queue.ts;
-    if (rule == .caller_location) return .{ .simple = .caller_location };
-    if (rule == .distance) return .{ .simple = .pointer_distance };
-    if (rule == .atomic) {
-        const args = ts.items(ts.get(key).fn_def.args);
-        var orders: [2]atomic.Order = undefined;
-        var n: usize = 0;
-        for (args) |arg| if (arg.sort == .const_ and n < orders.len and arg.term() != T.err) {
-            // `VOLATILE` follows the orderings, and no access here is ever merged or dropped.
-            if (try order(ts, arg.term())) |o| {
-                orders[n] = o;
-                n += 1;
-            }
-        };
-        if (n != @as(usize, if (rule.atomic == .compare_exchange) 2 else 1)) return error.InvalidAtomicOrder;
-        return .{ .atomic = .{ .kind = rule.atomic, .order = orders[0], .failure = if (n == 2) orders[1] else null } };
-    }
-    if (rule == .vector) return if (try vectors.native(queue, rule.vector, key)) |op| .{ .vector = op } else null;
-    if (rule != .bits or !try bits.wideRotation(ts, rule.bits, ts.items(ts.get(key).fn_def.args)[0].term())) return null;
-    return .{ .simple = if (rule.bits == .rotate_left) .rotate_left else .rotate_right };
+    const op: machine_ops.Op = switch (rule) {
+        .atomic => |kind| {
+            try available(queue, kind, key);
+            return .{ .atomic = try ordered(ts, kind, key) };
+        },
+        .vector => |v| return if (try vectors.native(queue, v, key)) |op| .{ .vector = op } else null,
+        .caller_location => .caller_location,
+        .distance => .pointer_distance,
+        .volatile_load => .volatile_load,
+        .volatile_store => .volatile_store,
+        .unaligned_volatile_load => .unaligned_volatile_load,
+        .unaligned_volatile_store => .unaligned_volatile_store,
+        .transfer => |spec| return .{ .transfer = spec },
+        .value_fact => |fact| switch ((try queue.layout.get(ts.items(ts.get(key).fn_def.args)[0].term())).metadata) {
+            .none => return null,
+            .length, .vtable => if (fact == .size) .value_size else .value_alignment,
+            // Nothing says how large a foreign type is.
+            .foreign => return error.GapUnsizedValueLayout,
+        },
+        .bits => |b| if (!try bits.wideRotation(ts, b, ts.items(ts.get(key).fn_def.args)[0].term())) return null else if (b == .rotate_left) .rotate_left else .rotate_right,
+        else => return null,
+    };
+    return .{ .simple = op };
 }
 
-/// The library declares the orderings in this order. Null for a constant that is no enum.
-fn order(ts: ty.Types, k: T) !?atomic.Order {
-    if (ts.tag(k) != .ct_tree) return null;
-    const fields = ts.items(ts.get(k).ct_tree.fields);
-    if (fields.len != 1 or ts.tag(fields[0].term()) != .ct_int) return error.InvalidAtomicOrder;
-    const all = [_]atomic.Order{ .relaxed, .release, .acquire, .acq_rel, .seq_cst };
-    const n = ts.get(fields[0].term()).ct_int.w0;
-    return if (n < all.len) all[n] else error.InvalidAtomicOrder;
+/// An x86-64 processor without `cmpxchg16b` has no instruction for sixteen bytes.
+fn available(queue: anytype, kind: atomic.Kind, key: T) !void {
+    const callee = queue.ts.get(key).fn_def;
+    if (kind == .fence or kind == .compiler_fence or !code.wide(queue.ts.items(callee.args)[0].term())) return;
+    for (queue.q.db.crates[callee.def.crate].options.cfg.values) |v| {
+        if (std.mem.eql(u8, v.key, "target_has_atomic") and std.mem.eql(u8, v.value, "128")) return;
+    }
+    return error.GapAtomicWidth;
+}
+
+/// The orders stand among the generic arguments as `AtomicOrdering` values: success, then failure.
+fn ordered(ts: ty.Types, kind: atomic.Kind, key: T) !atomic.Spec {
+    // The declaration order of the library's `AtomicOrdering`, which the language fixes.
+    const orders = [_]atomic.Order{ .relaxed, .release, .acquire, .acq_rel, .seq_cst };
+    var found: [2]atomic.Order = undefined;
+    var n: usize = 0;
+    for (ts.items(ts.get(key).fn_def.args)) |arg| {
+        if (ts.tag(arg.term()) != .ct_tree) continue;
+        const variant = ts.items(ts.get(arg.term()).ct_tree.fields);
+        if (variant.len != 1 or ts.tag(variant[0].term()) != .ct_int) return error.InvalidAtomicOrder;
+        const i = ts.get(variant[0].term()).ct_int.w0;
+        if (n == found.len or i >= orders.len) return error.InvalidAtomicOrder;
+        found[n] = orders[i];
+        n += 1;
+    }
+    if (n != @as(usize, if (kind == .compare_exchange) 2 else 1)) return error.InvalidAtomicOrder;
+    return .{ .kind = kind, .order = found[0], .failure = if (n == 2) found[1] else null };
 }
 
 fn constant(ts: ty.Types, t: T, n: u128) !T {
@@ -229,6 +287,12 @@ fn number(ts: ty.Types, t: T, n: u64) !g.Rvalue {
     return .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = term } } } };
 }
 
+fn typeName(queue: anytype, t: T) ![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(queue.scratch);
+    types.show.writePaths(&text.writer, queue.ts, queue.q, t) catch return error.OutOfMemory;
+    return text.written();
+}
+
 const Call = @FieldType(g.Terminator, "call");
 
 /// Edits one lowered instance. Its columns are copied on the first intrinsic,
@@ -238,6 +302,8 @@ pub const Rewrite = struct {
     ts: ty.Types,
     b: *g.Body,
     blocks: []g.BlockInfo,
+    /// Of the instance, in the chain of calls that asked for it.
+    depth: u32,
     started: bool = false,
     locals: std.ArrayList(g.LocalInfo) = .empty,
     statements: std.ArrayList(g.Statement) = .empty,
@@ -247,7 +313,7 @@ pub const Rewrite = struct {
 
     const columns = .{ .{ "locals", "locals" }, .{ "statements", "statements" }, .{ "origins", "statement_origins" }, .{ "projections", "projections" }, .{ "operands", "operands" } };
 
-    fn start(r: *Rewrite) !void {
+    pub fn start(r: *Rewrite) !void {
         if (r.started) return;
         r.started = true;
         inline for (columns) |c| try @field(r, c[0]).appendSlice(r.a, @field(r.b, c[1]));
@@ -281,10 +347,10 @@ pub const Rewrite = struct {
         return r.temporary(block, op.constant.ty, .{ .use = op });
     }
 
-    pub fn temporary(r: *Rewrite, block: *g.BlockInfo, t: T, value: g.Rvalue) !g.Place {
+    pub fn temporary(r: *Rewrite, block: *g.BlockInfo, t: T, value: ?g.Rvalue) !g.Place {
         const p: g.Place = .of(@fromBackingInt(@intCast(r.locals.items.len)));
         try r.locals.append(r.a, .{ .ty = t, .mutable = false, .origin = block.origin });
-        try r.push(block, .{ .assign = .{ .place = p, .value = value } });
+        if (value) |v| try r.push(block, .{ .assign = .{ .place = p, .value = v } });
         return p;
     }
 
@@ -325,17 +391,17 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .atomic => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => return error.InvalidIntrinsic,
             inline .bits, .vector => |op| op.arity(),
-            .fact, .check, .inhabited => 0,
+            .fact, .check, .valid, .type_id, .type_name => 0,
             .skip => args.len,
-            .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume => 1,
-            .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap => 2,
+            .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume, .float_to_int => 1,
+            .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap, .three_way => 2,
             .copy => 3,
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .atomic => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => unreachable,
             .vector => |op| {
                 try vectors.lower(r, queue, block, op, args, c.dest, dest);
                 return r.jump(block, c);
@@ -345,9 +411,18 @@ pub const Rewrite = struct {
             .unchecked => |op| .{ .unchecked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .checked => |op| .{ .checked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .fact => |kind| try r.fact(queue, kind, generics[0].term(), dest),
-            .value_fact => |kind| try r.valueFact(queue, block, if (kind == .size) .size else .alignment, args[0], generics[0].term(), dest),
+            .value_fact => |kind| try r.fact(queue, if (kind == .size) .size else .alignment, generics[0].term(), dest),
             // Constant evaluation always looks for undefined behaviour. The run tier has every check off.
             .check => |kind| try number(r.ts, .bool, if (queue.program == null) 0 else if (kind == .ub) 1 else return error.GapConstantCheck),
+            .three_way => blk: {
+                var sides: [2]g.Operand = undefined;
+                for (&sides, [_]g.BinaryOp{ .gt, .lt }) |*side, op| {
+                    const flag = try r.temporary(block, .bool, .{ .binary = .{ .op = op, .lhs = args[0], .rhs = args[1] } });
+                    side.* = .{ .copy = try r.temporary(block, .prim(.i8), .{ .cast = .{ .kind = .int_to_int, .ty = .prim(.i8), .value = .{ .copy = flag } } }) };
+                }
+                const sign = try r.temporary(block, .prim(.i8), .{ .binary = .{ .op = .sub, .lhs = sides[0], .rhs = sides[1] } });
+                break :blk try r.transmute(queue, .{ .copy = sign }, dest);
+            },
             .use => .{ .use = args[0] },
             .transmute => try r.transmute(queue, args[0], dest),
             .read => .{ .use = .{ .copy = try r.extend(try r.home(block, args[0]), &.{.deref}) } },
@@ -357,10 +432,30 @@ pub const Rewrite = struct {
                 return r.jump(block, c);
             },
             .skip => null,
-            .inhabited => blk: {
-                if ((try queue.layout.get(generics[0].term())).uninhabited) return error.GapInvalidValuePanic;
-                break :blk null;
+            .valid => |need| {
+                const t = generics[0].term();
+                const inhabited = !(try queue.layout.get(t)).uninhabited;
+                const ok = inhabited and (need == .inhabited or try @import("../layout/initial.zig").allows(&queue.layout, t, if (need == .zero) .zero else .one));
+                if (ok) return r.jump(block, c);
+                const name = try typeName(queue, t);
+                const text = try if (!inhabited)
+                    std.fmt.allocPrint(r.a, "attempted to instantiate uninhabited type `{s}`", .{name})
+                else if (need == .zero)
+                    std.fmt.allocPrint(r.a, "attempted to zero-initialize type `{s}`, which is invalid", .{name})
+                else
+                    std.fmt.allocPrint(r.a, "attempted to leave type `{s}` uninitialized, which is invalid", .{name});
+                return r.panic(queue, block, c, text);
             },
+            .type_id => blk: {
+                const t = try fold.eraseFree(r.ts, generics[0].term());
+                // Two types that differ only in their impls would pass a downcast.
+                if (try @import("../types/witness.zig").represent(r.ts, t) != t) return error.GapWitnessObject;
+                const wide: T = .prim(.u128);
+                const n = try constant(r.ts, wide, try types.digest.of(r.a, r.ts, queue.q, t));
+                break :blk try r.transmute(queue, .{ .constant = .{ .ty = wide, .value = .{ .term = n } } }, dest);
+            },
+            .type_name => .{ .use = try queue.string(try typeName(queue, generics[0].term()), dest) },
+            .float_to_int => .{ .cast = .{ .kind = .float_to_int, .value = args[0], .ty = dest } },
             .discriminant => blk: {
                 const place = try r.extend(try r.home(block, args[0]), &.{.deref});
                 const t = try r.placeType(place);
@@ -411,7 +506,7 @@ pub const Rewrite = struct {
 
     /// Integers of one width and pointers with one kind of metadata keep their
     /// bits under a plain cast, which both engines already lower.
-    fn transmute(r: *Rewrite, queue: anytype, value: g.Operand, dest: T) !g.Rvalue {
+    pub fn transmute(r: *Rewrite, queue: anytype, value: g.Operand, dest: T) !g.Rvalue {
         const src = try r.typeOf(value);
         if (src == dest) return .{ .use = value };
         const from = try queue.layout.get(src);
@@ -443,6 +538,17 @@ pub const Rewrite = struct {
         return (try queue.layout.get(pointee)).metadata;
     }
 
+    fn panic(r: *Rewrite, queue: anytype, block: *g.BlockInfo, c: Call, text: []const u8) !void {
+        const hook = queue.q.lang(.panic_nounwind) orelse return error.GapPanicRuntime;
+        const key = try r.ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
+        if (queue.program == null) try queue.demand(key, r.depth + 1);
+        const message = try r.ts.make(.{ .ref = .{ .ty = .prim(.str), .mutability = .not, .region = .re_erased } });
+        const first: u32 = @intCast(r.operands.items.len);
+        try r.operands.append(r.a, try queue.string(text, message));
+        const never = try r.temporary(block, T.never, null);
+        block.terminator = .{ .call = .{ .callee = .{ .constant = .{ .ty = key, .value = .zero_sized } }, .args = .{ .start = first, .len = 1 }, .dest = never, .target = null, .unwind = c.unwind } };
+    }
+
     fn jump(_: *Rewrite, block: *g.BlockInfo, c: Call) !void {
         block.terminator = .{ .goto = c.target orelse return error.InvalidDivergingCall };
     }
@@ -464,22 +570,6 @@ pub const Rewrite = struct {
         const l = try queue.layout.get(t);
         if (l.metadata != .none) return error.UnsizedLayoutQuery;
         return number(r.ts, dest, if (kind == .size) l.size else l.alignment);
-    }
-
-    fn valueFact(r: *Rewrite, queue: anytype, block: *g.BlockInfo, kind: @FieldType(Rule, "fact"), pointer: g.Operand, t: T, dest: T) !g.Rvalue {
-        const l = try queue.layout.get(t);
-        if (l.metadata == .none) return r.fact(queue, kind, t, dest);
-        const elem: T = switch (r.ts.get(t)) {
-            .slice => |x| x.elem,
-            .prim => |x| if (x == .str) try r.ts.make(.{ .prim = .u8 }) else return error.InvalidIntrinsic,
-            // A trait object keeps both in its vtable; a record adds its tail to its head.
-            else => return error.GapUnsizedValueLayout,
-        };
-        const each = try r.fact(queue, kind, elem, dest);
-        if (kind == .alignment) return each;
-        const len = try r.temporary(block, dest, .{ .unary = .{ .op = .ptr_metadata, .value = pointer } });
-        // The size of a value that exists fits in isize.
-        return .{ .unchecked = .{ .op = .mul, .lhs = .{ .copy = len }, .rhs = each.use } };
     }
 
     fn select(r: *Rewrite, queue: anytype, block: *g.BlockInfo, c: Call, args: []const g.Operand) !void {

@@ -18,7 +18,12 @@ const foldBinop = @import("const_fold.zig").foldBinop;
 const rules = @import("rules.zig");
 const OptStats = @import("driver.zig").OptStats;
 
+/// A constant a debug build already has in this block.
+pub const DevConst = struct { val: u64 = 0, ty: IrType = .void, id: ValueId = NONE };
+
 /// Shared scalar facts for one pass. Only release mode owns a value table.
+/// The pass itself sees `canonical` as read-only: every replacement of a value
+/// is made here, and an algebraic one comes from `rules.zig`.
 pub fn Scalar(comptime release: bool) type {
     return struct {
         const Self = @This();
@@ -27,12 +32,12 @@ pub fn Scalar(comptime release: bool) type {
         canonical: []ValueId,
         is_const: l1.DenseBitset,
         const_val: []u64,
+        hoisted: *std.ArrayListUnmanaged(Inst),
         stats: *OptStats,
         gvn: if (release) struct {
             slots: []GvnSlot,
             undo: *std.ArrayListUnmanaged(u32),
             is_bool: l1.DenseBitset,
-            hoisted: *std.ArrayListUnmanaged(Inst),
             small: *[64]ValueId,
         } else void,
 
@@ -49,6 +54,166 @@ pub fn Scalar(comptime release: bool) type {
             }
             try gvnInsert(slots, mask, self.gvn.undo, self.scratch, key, i);
             return true;
+        }
+
+        pub fn identity(a: Allocator, n: usize) ![]ValueId {
+            const map = try a.alloc(ValueId, n);
+            for (map, 0..) |*id, i| id.* = @intCast(i);
+            return map;
+        }
+
+        fn alias(self: *const Self, i: ValueId, id: ValueId) void {
+            self.canonical[i] = id;
+            if (self.is_const.get(id)) {
+                self.is_const.set(i);
+                self.const_val[i] = self.const_val[id];
+            }
+        }
+
+        fn facts(self: *const Self) rules.Facts {
+            const n = self.func.insts.len;
+            const insts = &self.func.insts;
+            return .{
+                .ops = insts.items(.op)[0..n],
+                .tys = insts.items(.ty)[0..n],
+                .lhs = insts.items(.lhs)[0..n],
+                .rhs = insts.items(.rhs)[0..n],
+                .aux = insts.items(.aux)[0..n],
+                .is_const = self.is_const,
+                .is_bool = if (release) self.gvn.is_bool else .{ .words = &.{}, .bit_len = 0 },
+                .values = self.const_val,
+            };
+        }
+
+        pub fn copy(self: *const Self, i: ValueId) void {
+            self.alias(i, self.canonical[self.func.insts.items(.lhs)[i]]);
+        }
+
+        /// A phi is its only incoming value, if it has only one besides itself.
+        pub fn phi(self: *const Self, i: ValueId) void {
+            const start = self.func.insts.items(.lhs)[i];
+            const count = self.func.insts.items(.rhs)[i];
+            var same: ValueId = NONE;
+            var trivial = true;
+            for (self.func.phi_incomings.items[start .. start + count]) |*inc| {
+                // Only canonicalize values that are already strictly dominated/processed;
+                // back-edge values have canonical[v] == v initially so this is always safe.
+                inc.value = self.canonical[inc.value];
+                if (inc.value == i or inc.value == same) continue;
+                if (same == NONE) same = inc.value else trivial = false;
+            }
+            if (!trivial or same == NONE) return;
+            self.alias(i, same);
+            self.stats.folded += 1;
+        }
+
+        /// Select and gep: three operands, of which gep's last is its scale.
+        pub fn ternary(self: *const Self, i: ValueId, comptime op: Op, ty: IrType) !void {
+            const insts = &self.func.insts;
+            const a = self.canonical[insts.items(.lhs)[i]];
+            const b = self.canonical[insts.items(.rhs)[i]];
+            const c = if (op == .gep) insts.items(.aux)[i] else self.canonical[insts.items(.aux)[i]];
+            insts.items(.lhs)[i] = a;
+            insts.items(.rhs)[i] = b;
+            insts.items(.aux)[i] = c;
+            const known = self.facts();
+            if (rules.rewrite(&known, .{ .op = op }, .{ a, b, c })) |found| {
+                self.alias(i, found.value);
+                self.stats.folded += 1;
+                return;
+            }
+            if (!release) return;
+            if (op != .gep and rules.isBool(&known, op, b, c)) self.gvn.is_bool.set(i);
+            _ = try self.intern(i, .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = a, .rhs = b, .aux = c });
+        }
+
+        /// Moves constant steps of the address into the access's displacement.
+        pub fn address(self: *const Self, i: ValueId, disp: *u32) void {
+            const base = &self.func.insts.items(.lhs)[i];
+            base.* = self.canonical[base.*];
+            const known = self.facts();
+            for (0..4) |_| {
+                const found = rules.rewrite(&known, .address, .{ base.*, disp.*, NONE }) orelse return;
+                base.* = self.canonical[found.address.base];
+                disp.* = found.address.disp;
+                self.stats.folded += 1;
+            }
+        }
+
+        /// Load i of `width` bytes reads what a store of v of that width left.
+        pub fn loaded(self: *const Self, i: ValueId, v: ValueId, width: u8, ty: IrType) !void {
+            const insts = &self.func.insts;
+            const known = self.facts();
+            const found = switch (width) {
+                inline 1, 2, 4, 8 => |bytes| rules.rewrite(&known, comptime switch (bytes) {
+                    1 => .low8,
+                    2 => .low16,
+                    4 => .low32,
+                    8 => .low64,
+                    else => unreachable,
+                }, .{ v, NONE, NONE }).?,
+                else => unreachable,
+            };
+            if (found == .value) {
+                self.alias(i, v);
+                self.stats.folded += 1;
+                return;
+            }
+            const to = found.op;
+            if (self.is_const.get(v)) {
+                const old = self.const_val[v];
+                const mask = switch (to.r) {
+                    .value => |id| self.const_val[id],
+                    .constant => |c| c,
+                };
+                const new = foldBinop(to.op, old, mask).?;
+                if (new != old) return self.constant(i, ty, new);
+                self.alias(i, v);
+                self.stats.folded += 1;
+                return;
+            }
+            const mask = try self.materialize(to.r) orelse return;
+            insts.items(.op)[i] = to.op;
+            insts.items(.lhs)[i] = v;
+            insts.items(.rhs)[i] = mask;
+            self.stats.folded += 1;
+            try self.binary(i, to.op, ty);
+        }
+
+        /// Debug builds share equal constants of one block, without a table.
+        pub fn shareConst(self: *const Self, i: ValueId, ty: IrType, block: *[64]DevConst) void {
+            const c = self.const_val[i];
+            const entry = &block[@as(usize, @truncate(c ^ (c >> 17) ^ @as(u64, @backingInt(ty)) *% 0x9e3779b9)) & 63];
+            if (entry.id != NONE and entry.ty == ty and entry.val == c) {
+                self.canonical[i] = entry.id;
+                self.stats.cse_hits += 1;
+            } else entry.* = .{ .val = c, .ty = ty, .id = i };
+        }
+
+        /// Forward block references can leave chains. Flatten once before DCE.
+        /// Reuses the dead constant flags as marks.
+        pub fn flatten(self: *const Self) !void {
+            const canonical = self.canonical;
+            const visited = self.is_const;
+            visited.clearAll();
+            var path: std.ArrayListUnmanaged(ValueId) = .empty;
+            for (canonical[0..self.func.insts.len], 0..) |parent, id| {
+                if (parent == id) continue;
+                var root: ValueId = @intCast(id);
+                // Unreachable cycles of trivial phis may have no external value.
+                while (canonical[root] != root and !visited.get(root)) {
+                    visited.set(root);
+                    try path.append(self.scratch, root);
+                    root = canonical[root];
+                }
+                if (visited.get(root)) canonical[root] = root;
+                for (path.items) |v| {
+                    canonical[v] = root;
+                    visited.clear(v);
+                }
+                path.clearRetainingCapacity();
+            }
+            for (self.func.phi_incomings.items) |*inc| inc.value = canonical[inc.value];
         }
 
         fn constant(self: *const Self, i: ValueId, ty: IrType, value: u64) !void {
@@ -97,18 +262,8 @@ pub fn Scalar(comptime release: bool) type {
             }
             if (!release) return;
 
-            const is_bool = self.gvn.is_bool;
-            if (op.isCompare() or op == .adds_c or op == .subs_b) is_bool.set(i);
-            const facts = rules.Facts{
-                .ops = ops[0..orig_n],
-                .tys = tys[0..orig_n],
-                .lhs = lhss[0..orig_n],
-                .rhs = rhss[0..orig_n],
-                .is_const = is_const,
-                .is_bool = is_bool,
-                .values = const_val,
-            };
-            while (rules.apply(&facts, cur_op, a, b)) |found| switch (found) {
+            const known = self.facts();
+            while (rules.apply(&known, cur_op, a, b)) |found| switch (found) {
                 .value => |id| {
                     canonical[i] = id;
                     stats.folded += 1;
@@ -126,9 +281,10 @@ pub fn Scalar(comptime release: bool) type {
                     rhss[i] = b;
                     stats.strength_reduced += 1;
                 },
+                .address => unreachable,
             };
 
-            if (cur_op == .bit_and and is_const.get(b) and const_val[b] == 1) is_bool.set(i);
+            if (rules.isBool(&known, cur_op, b, NONE)) self.gvn.is_bool.set(i);
             _ = try self.intern(i, .{ .op = @backingInt(cur_op), .ty = @backingInt(ty), .lhs = a, .rhs = b, .aux = NONE });
         }
 
@@ -139,11 +295,13 @@ pub fn Scalar(comptime release: bool) type {
                 .constant => |v| v,
             };
             const base = self.canonical.len - max_hoisted;
-            const hoisted = self.gvn.hoisted;
-            if (v < 64) {
+            const hoisted = self.hoisted;
+            if (release and v < 64) {
                 const id = try getSmallConst(self.scratch, base, hoisted, self.gvn.small, self.is_const, self.const_val, @intCast(v));
                 return if (id == NONE) null else id;
             }
+            // At most max_hoisted words, so this scan is of bounded cost.
+            if (std.mem.findScalar(u64, self.const_val[base..][0..hoisted.items.len], v)) |k| return @intCast(base + k);
             if (hoisted.items.len >= max_hoisted) return null;
             const id: ValueId = @intCast(base + hoisted.items.len);
             try hoisted.append(self.scratch, Inst.makeConst(.u64, v));

@@ -30,7 +30,7 @@ pub fn closures(q: *CrateDatabase.Worker, owner: Def) Error![]const Closure {
     for (result.closures, out) |cl, *slot| {
         const args = try a.alloc(ty.Arg, cl.captures.len);
         for (cl.captures, args) |cap, *arg| arg.* = .of(.ty, cap.ty);
-        slot.* = .{ .def = cl.def, .value = .{ .kind = cl.kind, .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = .not, .has_self = false }, .captures = try q.types.list(args) } };
+        slot.* = .{ .def = cl.def, .value = .{ .kind = cl.kind, .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .has_self = false }, .captures = try q.types.list(args) } };
     }
     std.mem.sortUnstable(Closure, out, {}, Closure.before);
     return out;

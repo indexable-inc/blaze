@@ -191,6 +191,7 @@ pub const Closure = struct {
     ret: Opt(TyNode),
     body: Expr,
     by_move: bool,
+    is_const: bool = false,
     kind: enum { closure, async_closure, async_block, gen_block, async_gen_block, coroutine },
 };
 

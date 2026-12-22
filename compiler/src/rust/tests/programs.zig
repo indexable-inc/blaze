@@ -21,7 +21,7 @@ fn expectProgramIn(edition: @import("../ids.zig").Edition, prefix: []const u8, s
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var product: mono.Product = .{};
+    var product: mono.Product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
     errdefer std.debug.print("source {s} fault {?s}\n", .{ source, product.fault });
     try compile.singleEdition(a, try std.mem.concat(a, u8, &.{ prefix, source, entry }), null, &product, edition);
     var code = try @import("../code/native_test.zig").publish(a, &product.module);

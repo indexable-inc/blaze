@@ -37,6 +37,10 @@ test "rust.code atomics of every width and pointers, and addresses as numbers" {
         "let mut x=30usize; let p=&raw mut x; let (o,y)=atomic_cxchg::<_,{O::AcqRel},{O::Acquire}>(p,30usize,36usize); let (n,z)=atomic_cxchg::<_,{O::SeqCst},{O::Relaxed}>(p,30usize,99usize); atomic_fence::<{O::SeqCst}>(); atomic_singlethreadfence::<{O::Release}>(); if y && !z && o==30 {n as i32+1} else {0}",
         // A pointer is exchanged as one, and counted in bytes.
         "let mut a=[36i32,37]; let mut p=&raw mut a[0]; let q=&raw mut p; let mut d=0i32; let old=atomic_xadd::<*mut i32,usize,{O::AcqRel}>(q,4usize); let r=atomic_load::<*mut i32,{O::Acquire},false>(q); let v=*old+*r; atomic_store::<*mut i32,{O::Release},false>(q,&raw mut d); atomic_xchg::<*mut i32,{O::AcqRel}>(q,r); loop{ let (_,y)=atomic_cxchgweak::<*mut i32,{O::AcqRel},{O::Relaxed}>(q,r,old); if y {break} } v-*p",
+        // Sixteen bytes: a carry, both signs, and a pair that differs in one half.
+        "let mut x=(1u128<<64)-1; let p=&raw mut x; let o=atomic_xadd::<_,u128,{O::AcqRel}>(p,5u128); atomic_xsub::<_,u128,{O::AcqRel}>(p,1u128<<64); atomic_or::<_,u128,{O::Relaxed}>(p,1u128<<100); let v=atomic_load::<_,{O::Acquire},false>(p); if o==(1u128<<64)-1 && v==(1u128<<100|4) {v as i32+33} else {0}",
+        "let mut x=-1i128; let p=&raw mut x; let a=atomic_max::<_,{O::SeqCst}>(p,3i128<<70); let b=atomic_min::<_,{O::SeqCst}>(p,-5i128); let c=atomic_xchg::<_,{O::SeqCst}>(p,40i128); let d=atomic_nand::<_,i128,{O::SeqCst}>(p,0i128); if a== -1 && b==3i128<<70 && x== -1 {(c+d) as i32+2} else {0}",
+        "let mut x=5u128; let p=&raw mut x; atomic_store::<_,{O::SeqCst},false>(p,7u128<<64|5); let (o,y)=atomic_cxchg::<_,{O::AcqRel},{O::Acquire}>(p,5u128,1u128); let (n,z)=atomic_cxchgweak::<_,{O::AcqRel},{O::Acquire}>(p,7u128<<64|5,30u128); let m=atomic_umax::<_,{O::Relaxed}>(p,9u128); atomic_umin::<_,{O::Relaxed}>(p,1u128<<90); atomic_xor::<_,u128,{O::Relaxed}>(p,1u128<<64|1); atomic_and::<_,u128,{O::Relaxed}>(p,!(1u128<<64)); if y || !z || o!=n || o!=(7u128<<64|5) || m!=30 {0} else {x as i32+6}",
         "let a=[1u32,2,3,37]; let p=arith_offset(&raw const a[0],100); *arith_offset(p,-97) as i32",
         "let a=[1u16,37]; let n=&raw const a[0] as usize; let p=(n+2) as *const u16; let w=n as u128+2; let q=(&raw const a[0] as u128+2==w) as i32; *p as i32+q-1",
         "fn g()->i32{37} let f:fn()->i32=g; let n=f as usize; if n!=0 && n as u8==f as u8 {f()} else {0}",
@@ -47,5 +51,192 @@ test "rust.code atomics of every width and pointers, and addresses as numbers" {
             failed += 1;
         };
     }
+    try std.testing.expectEqual(0, failed);
+    // A target that declares no sixteen byte atomics gets no instruction for them.
+    const mono = @import("../../mono/mod.zig");
+    var product: mono.Product = .{};
+    const wide = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{let x=5u128; atomic_load::<_,{O::Acquire},false>(&raw const x) as i32}}";
+    try std.testing.expectError(error.GapAtomicWidth, @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], prelude, wide }), null, &product));
+
+    // Neither a lost update nor half of one: every call sees another count.
+    product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
+    const add = "static mut N:u128=0; #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{let p=&raw mut N; let o=atomic_xadd::<_,u128,{O::AcqRel}>(p,1u128<<64|1); let v=atomic_load::<_,{O::Acquire},false>(p); if (o>>64) as u64==o as u64 && (v>>64) as u64==v as u64 {o as i32} else {-1}}}";
+    try @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], prelude, add }), null, &product);
+    var code = try @import("../../code/native_test.zig").publish(a, &product.module);
+    defer code.deinit();
+    const Shared = struct {
+        run: *const fn () callconv(.c) i32,
+        sum: std.atomic.Value(i64) = .init(0),
+        torn: std.atomic.Value(u32) = .init(0),
+        fn work(x: *@This()) void {
+            for (0..20_000) |_| {
+                const n = x.run();
+                if (n < 0) _ = x.torn.fetchAdd(1, .monotonic) else _ = x.sum.fetchAdd(n, .monotonic);
+            }
+        }
+    };
+    var shared: Shared = .{ .run = try code.getFn(*const fn () callconv(.c) i32, 0) };
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Shared.work, .{&shared});
+    for (threads) |t| t.join();
+    try std.testing.expectEqual(0, shared.torn.load(.monotonic));
+    try std.testing.expectEqual(80_000 * 79_999 / 2, shared.sum.load(.monotonic));
+}
+
+test "rust.code three way comparison gives the ordering enum" {
+    const dispatch = @import("../programs.zig");
+    try dispatch.expectSource(
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[repr(i8)] enum Order{Less=-1,Equal=0,Greater=1}
+        \\#[rustc_intrinsic] const fn three_way_compare<T>(x:T,y:T)->Order;
+        \\const fn digit(o:Order)->i32{match o {Order::Less=>1,Order::Equal=>2,Order::Greater=>3}}
+        \\const fn all<T:Duplicable>(x:T,y:T)->i32{digit(three_way_compare(x,y))*100+digit(three_way_compare(y,x))*10+digit(three_way_compare(x,x))}
+        \\const fn run()->i32{
+        \\  if all(-1i8,1i8)!=132 {return 1} if all(200u8,3u8)!=312 {return 2} if all(-5i64,-4i64)!=132 {return 3}
+        \\  if all(1u128<<100,5u128)!=312 {return 4} if all(-1i128,0i128)!=132 {return 5} if all('a','b')!=132 {return 6} if all(true,false)!=312 {return 7}
+        \\  37 }
+        \\const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}
+    , 37);
+}
+
+test "rust.code fills, overlapping copies and volatile accesses" {
+    const dispatch = @import("../programs.zig");
+    const prelude =
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[rustc_intrinsic] const unsafe fn write_bytes<T>(d:*mut T,v:u8,n:usize);
+        \\#[rustc_intrinsic] const unsafe fn copy<T>(s:*const T,d:*mut T,n:usize);
+        \\#[rustc_intrinsic] const unsafe fn volatile_set_memory<T>(d:*mut T,v:u8,n:usize);
+        \\#[rustc_intrinsic] const unsafe fn volatile_copy_memory<T>(d:*mut T,s:*const T,n:usize);
+        \\#[rustc_intrinsic] const unsafe fn volatile_copy_nonoverlapping_memory<T>(d:*mut T,s:*const T,n:usize);
+        \\#[rustc_intrinsic] const unsafe fn volatile_load<T>(s:*const T)->T;
+        \\#[rustc_intrinsic] const unsafe fn volatile_store<T>(d:*mut T,v:T);
+        \\#[rustc_intrinsic] const unsafe fn unaligned_volatile_load<T>(s:*const T)->T;
+        \\#[rustc_intrinsic] const unsafe fn unaligned_volatile_store<T>(d:*mut T,v:T);
+        \\struct Pair(u64,u8,u16);
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var failed: usize = 0;
+    for ([_][]const u8{
+        // A word, a tail and what lies on both sides.
+        "let mut a=[1u8;13]; write_bytes(&raw mut a[1],7,11); a[0] as i32+a[1] as i32+a[8] as i32+a[9] as i32+a[11] as i32+a[12] as i32+7",
+        "let mut a=[9u16;5]; write_bytes(&raw mut a[0],1,4); write_bytes(&raw mut a[0],5,0); if a[0]==257&&a[3]==257&&a[4]==9 {37} else {0}",
+        "let mut a=Pair(1,2,3); write_bytes(&raw mut a,0xff,1); if a.0==18446744073709551615&&a.1==255&&a.2==65535 {37} else {0}",
+        "let mut u=(); write_bytes(&raw mut u,1,9); copy(&raw const u,&raw mut u,9); 37",
+        "let mut a=[1u32,2,3,4,5]; let p=&raw mut a[0]; copy(p as *const u32,&raw mut a[1],4); if a[0]==1&&a[1]==1&&a[2]==2&&a[4]==4 {37} else {0}",
+        "let mut a=[1u32,2,3,4,5]; copy(&raw const a[1],&raw mut a[0],4); copy(&raw const a[0],&raw mut a[3],0); if a[0]==2&&a[3]==5&&a[4]==5 {37} else {0}",
+        "let mut a=[1u16,2,3,4]; volatile_copy_memory(&raw mut a[1],&raw const a[0],3); volatile_set_memory(&raw mut a[0],2,1); if a[0]==514&&a[1]==1&&a[3]==3 {37} else {0}",
+        "let a=[1u64,2]; let mut b=[0u64;2]; volatile_copy_nonoverlapping_memory(&raw mut b[0],&raw const a[0],2); b[1] as i32+35",
+        "let mut a=[0u8;24]; let p=&raw mut a[3]; unaligned_volatile_store(p as *mut u32,70000); unaligned_volatile_store(&raw mut a[7] as *mut u64,1<<40); if a[2]==0&&a[3]==112&&a[12]==1&&unaligned_volatile_load(p as *const u32)==70000&&unaligned_volatile_load(&raw const a[7] as *const u64)==1<<40 {37} else {0}",
+        // More units than are written out one by one.
+        "let mut a=[1u32;100]; let mut b=a; b[99]=36; volatile_store(&raw mut a,b); let c=volatile_load(&raw const a); (c[0]+c[99]) as i32",
+        "let mut x=1u128<<100; volatile_store(&raw mut x,1u128<<90|37); let y=volatile_load(&raw const x); if (y>>90) as i32==1 {y as i32} else {0}",
+    }) |case| {
+        dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "const fn run()->i32{unsafe{", case, "}} const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}" }), 37) catch |err| {
+            std.debug.print("case {t}: {s}\n", .{ err, case });
+            failed += 1;
+        };
+    }
+    try std.testing.expectEqual(0, failed);
+}
+
+const reflective =
+    \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
+    \\#[lang="panic_nounwind"] const fn quiet(s:&'static str)->!{unsafe{unreachable()}}
+    \\#[rustc_intrinsic] const unsafe fn unreachable()->!;
+    \\#[rustc_intrinsic] const fn type_id<T:PointeeSized>()->Id;
+    \\#[rustc_intrinsic] const fn type_name<T:PointeeSized>()->&'static str;
+    \\#[rustc_intrinsic] const fn assert_zero_valid<T>();
+    \\#[rustc_intrinsic] const fn assert_mem_uninitialized_valid<T>();
+    \\#[rustc_intrinsic] const fn assert_inhabited<T>();
+    \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+    \\#[rustc_intrinsic] unsafe fn float_to_int_unchecked<F,I>(x:F)->I;
+    \\#[rustc_intrinsic] const fn fsub_algebraic<T>(a:T,b:T)->T;
+    \\struct Id{data:[*const ();2]} struct Text{at:*const [u8;64],len:usize}
+    \\const fn id<T:PointeeSized>()->u128{unsafe{transmute(type_id::<T>())}}
+    \\trait Shape {} struct W<T>(T); struct V<T>(T); mod inner{pub struct Deep; pub fn work(){}}
+    \\#[repr(u8)] enum One{A=1,B=2} #[repr(i8)] enum Gap{A= -1,B=1} enum Two{A,B} enum Solo{A(&'static ())} #[repr(u8)] enum Big{A(u64,u64,u64)=1,B(u64)=2} enum Void{} enum Opt<T>{N,S(T)}
+    \\struct S(u32,fn()); struct Fine(u32,bool,char); union U{a:&'static u8,b:fn()}
+    \\
+;
+
+test "rust.code types have identities and names" {
+    const dispatch = @import("../programs.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var failed: usize = 0;
+    for ([_][]const u8{
+        "id::<u8>()==id::<u8>() && id::<W<V<u8>>>()==id::<W<V<u8>>>() && id::<&'static u8>()==id::<&u8>()",
+        "id::<u8>()!=id::<i8>() && id::<W<u8>>()!=id::<V<u8>>() && id::<W<V<u8>>>()!=id::<V<W<u8>>>()",
+        "id::<[u8;2]>()!=id::<[u8;3]>() && id::<[u8]>()!=id::<[u8;0]>() && id::<&u8>()!=id::<&mut u8>() && id::<*const u8>()!=id::<&u8>()",
+        "id::<(u8,u16)>()!=id::<(u16,u8)>() && id::<((u8,),u8)>()!=id::<(u8,(u8,))>() && id::<dyn Shape>()!=id::<W<u8>>()",
+        // A lifetime that a pointer binds is part of its type.
+        "id::<for<'a> fn(&'a u8)>()!=id::<fn(&'static u8)>() && id::<for<'a,'b> fn(&'a u8,&'b u8)>()!=id::<for<'a> fn(&'a u8,&'a u8)>()",
+    }) |case| {
+        dispatch.expectSource(try std.mem.concat(a, u8, &.{ reflective, "const K:bool=", case, "; fn f()->i32{if K&&", case, "{37} else {0}}" }), 37) catch |err| {
+            std.debug.print("case {t}: {s}\n", .{ err, case });
+            failed += 1;
+        };
+    }
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "u8", "u8" },
+        .{ "W<Opt<&'static str>>", "entry::W<entry::Opt<&str>>" },
+        .{ "(inner::Deep,)", "(entry::inner::Deep,)" },
+        .{ "[*mut u8;3]", "[*mut u8; 3]" },
+        .{ "fn(u8)", "fn(u8)" },
+        .{ "&'static dyn Shape", "&dyn entry::Shape" },
+    }) |case| {
+        const call = "{let t:Text=unsafe{transmute(type_name::<{s}>())}; let want=b\"{s}\"; let mut i=0; let mut ok=t.len=={d}; while ok&&i<{d}{ok=unsafe{(*t.at)[i]==want[i]}; i+=1;} ok}";
+        const body = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, call, "::<{s}>", try std.fmt.allocPrint(a, "::<{s}>", .{case[0]})), "{s}", case[1]);
+        const text = try std.mem.replaceOwned(u8, a, body, "{d}", try std.fmt.allocPrint(a, "{d}", .{case[1].len}));
+        dispatch.expectSource(try std.mem.concat(a, u8, &.{ reflective, "const fn run()->bool", text, " const K:bool=run(); fn f()->i32{if K&&run(){37} else {0}}" }), 37) catch |err| {
+            std.debug.print("case {t}: {s}\n", .{ err, case[0] });
+            failed += 1;
+        };
+    }
+    for ([_][]const u8{
+        "unsafe{float_to_int_unchecked::<f64,i32>(37.9)}",
+        "unsafe{float_to_int_unchecked::<f32,i64>(-3.5) as i32+40}",
+        "fsub_algebraic(40.0f64,3.0) as i32",
+    }) |case| dispatch.expectSource(try std.mem.concat(a, u8, &.{ reflective, "fn f()->i32{", case, "}" }), 37) catch |err| {
+        std.debug.print("case {t}: {s}\n", .{ err, case });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
+test "rust.code refuses the filled values that rustc refuses" {
+    const mono = @import("../../mono/mod.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var failed: usize = 0;
+    // Whether zeroes and ones pass, as a program that rustc built answered.
+    for ([_]struct { []const u8, u1, u1 }{
+        .{ "u32", 1, 1 },                .{ "bool", 1, 1 },            .{ "char", 1, 0 },             .{ "&'static u8", 0, 0 },
+        .{ "&'static ()", 0, 1 },        .{ "&'static [u8]", 0, 1 },   .{ "&'static [u32]", 0, 0 },   .{ "&'static str", 0, 1 },
+        .{ "&'static dyn Shape", 0, 0 }, .{ "*const u8", 1, 1 },       .{ "*const [u8]", 1, 1 },      .{ "*const dyn Shape", 0, 0 },
+        .{ "fn()", 0, 1 },               .{ "S", 0, 1 },               .{ "Fine", 1, 0 },             .{ "U", 1, 1 },
+        .{ "One", 0, 1 },                .{ "Gap", 1, 1 },             .{ "Two", 1, 1 },              .{ "Solo", 0, 1 },
+        .{ "Big", 0, 1 },                .{ "[&'static u8;1]", 1, 1 }, .{ "Opt<&'static u8>", 1, 1 }, .{ "Opt<bool>", 1, 1 },
+        .{ "Opt<One>", 1, 1 },           .{ "(u8,fn())", 0, 1 },       .{ "()", 1, 1 },               .{ "Void", 0, 0 },
+    }) |case| for ([_][]const u8{ "assert_zero_valid", "assert_mem_uninitialized_valid", "assert_inhabited" }, [_]bool{ case[1] == 1, case[2] == 1, !std.mem.eql(u8, case[0], "Void") }) |name, want| {
+        const text = try std.fmt.allocPrint(a, "{s}{s}const K:()={s}::<{s}>(); #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{{K; {s}::<{s}>(); 37}}", .{ mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], reflective, name, case[0], name, case[0] });
+        var product: mono.Product = .{};
+        const got = if (@import("../../compile.zig").single(a, text, null, &product)) true else |err| switch (err) {
+            error.UnreachableExecuted => false,
+            else => {
+                std.debug.print("{t} {?s}: {s} {s}\n", .{ err, product.fault, name, case[0] });
+                failed += 1;
+                continue;
+            },
+        };
+        if (got == want) continue;
+        std.debug.print("{s}::<{s}> passed: {}\n", .{ name, case[0], got });
+        failed += 1;
+    };
     try std.testing.expectEqual(0, failed);
 }

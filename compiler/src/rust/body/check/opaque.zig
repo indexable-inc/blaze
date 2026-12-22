@@ -30,11 +30,12 @@ pub fn output(c: anytype, result: T, is_async: bool) anyerror!T {
     return error.MissingAsyncProjection;
 }
 
-pub fn constants(c: anytype, t: T) !T {
+/// A type as the body declares it, its constants and associated types computed.
+pub fn declared(c: anytype, t: T) !T {
     if (!c.ts.flags(t).has_alias) return t;
     var walk: Reveal(@TypeOf(c)) = .{ .c = c, .reveal = false };
     defer walk.cache.deinit(c.a);
-    return walk.visit(t);
+    return @import("calls.zig").normalized(c, try walk.visit(t));
 }
 
 fn Reveal(comptime C: type) type {

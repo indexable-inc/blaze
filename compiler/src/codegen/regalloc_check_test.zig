@@ -216,6 +216,50 @@ test "planted allocation faults are all refused" {
     }
 }
 
+/// Flips each bit of each word that the peephole returned for a real module.
+const Flipper = struct {
+    const proof = @import("aarch64/peephole_check.zig");
+    witness: proof.Witness = .{ .see = see },
+    a: std.mem.Allocator,
+    tried: u32 = 0,
+    passed: u32 = 0,
+
+    fn see(w: *proof.Witness, in: proof.Input) void {
+        const self: *Flipper = @fieldParentPtr("witness", w);
+        self.all(in) catch |err| std.debug.panic("flipping failed: {t}", .{err});
+    }
+    fn all(self: *Flipper, in: proof.Input) !void {
+        const words = try self.a.dupe(u32, in.new.words);
+        var bad = in;
+        bad.new.words = words;
+        for (words, 0..) |word, k| for (0..32) |bit| {
+            words[k] = word ^ @as(u32, 1) << @intCast(bit);
+            defer words[k] = word;
+            self.tried += 1;
+            var fault: proof.Fault = .{};
+            if (proof.run(self.a, bad, &fault)) |_| {
+                if (@import("aarch64/tests/peephole.zig").harmless(word, @intCast(bit))) continue;
+                self.passed += 1;
+                std.debug.print("word {d} 0x{x} passed as 0x{x}\n", .{ k, word, words[k] });
+            } else |err| if (err != error.WrongPeephole) return err;
+        };
+    }
+};
+
+test "every flipped bit after the aarch64 peephole is refused in a busy module" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var m = try busy(testing.allocator);
+    defer m.deinit(testing.allocator);
+    var flipper = Flipper{ .a = arena.allocator() };
+    Flipper.proof.witness = &flipper.witness;
+    defer Flipper.proof.witness = null;
+    var out = try arm.compileModule(arena.allocator(), &m, .native, .native());
+    out.deinit(arena.allocator());
+    try testing.expect(flipper.tried > 5000);
+    try testing.expectEqual(0, flipper.passed);
+}
+
 test "an incoming argument area survives a realigned stack on x86-64" {
     const a = testing.allocator;
     var m = ssa.Module{};

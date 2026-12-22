@@ -33,6 +33,7 @@ pub const Record = struct {
     enumeration: ?enums.Enum = null,
     /// A union: every field starts at the first byte.
     overlay: bool = false,
+    pack: ?u32 = null,
     /// Why this type has no record. Only a use of the layout reports it.
     fault: ?anyerror = null,
 
@@ -57,11 +58,11 @@ pub const Record = struct {
         }
         return true;
     }
-    pub fn offset(rec: Record, field: @FieldType(g.Projection, "field")) !u64 {
+    /// Only the vtable knows the alignment of an object, so one starts at the next multiple of it.
+    pub const Start = struct { at: u64, dynamic: bool };
+    pub fn offset(rec: Record, field: @FieldType(g.Projection, "field")) !Start {
         if (field.index >= rec.fields.len or rec.fields[field.index] != field.ty) return error.InvalidField;
-        // Only the vtable knows the alignment of a dynamic tail, and so where it starts.
-        if (rec.info.metadata == .vtable and field.index + 1 == rec.fields.len) return error.GapDynField;
-        return rec.info.offsets[field.index];
+        return .{ .at = rec.info.offsets[field.index], .dynamic = rec.info.metadata == .vtable and field.index + 1 == rec.fields.len };
     }
     /// The fields an aggregate fills: all of a struct's, one of a union's.
     fn written(rec: Record, ts: ty.Types, t: ty.Ty, kind: g.Aggregate) !g.Range {
@@ -117,7 +118,7 @@ pub const Record = struct {
         if (adt.variants.len != 1) return error.InvalidRecord;
         const ids = adt.variants[0].fields;
         const fields = try cache.arena.alloc(ty.Ty, ids.len);
-        for (ids, fields) |id, *field| field.* = try @import("../types/fold.zig").erase(ts, try cache.fieldType(id, a.args));
+        for (ids, fields) |id, *field| field.* = try @import("../types/fold.zig").eraseAll(ts, try cache.fieldType(id, a.args));
         var info = try cache.get(t);
         const overlay = adt.kind == .union_;
         // Neither layout lists offsets, and in both every field is at zero.
@@ -126,15 +127,16 @@ pub const Record = struct {
             @memset(offsets, 0);
             info.offsets = offsets;
         }
-        return .{ .fields = fields, .info = info, .c = adt.repr.c, .overlay = overlay };
+        return .{ .fields = fields, .info = info, .c = adt.repr.c, .overlay = overlay, .pack = adt.repr.pack };
     }
 };
 
 /// Record the layouts that code using a value of type `t` can ask for: its own, those of the
 /// fields inside it, and, for a pointer, those of what it points at.
 /// The pointee of a field needs only whether the pointer is thin, or types that grow would never end.
-pub fn remember(table: *Table, gpa: std.mem.Allocator, cache: anytype, t: ty.Ty) !void {
+pub fn remember(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty.Ty) !void {
     const ts: ty.Types = cache.types;
+    const t = ts.bare(whole);
     try inside(table, gpa, cache, t);
     switch (ts.get(t)) {
         inline .ref, .ptr => |p| try inside(table, gpa, cache, p.ty),
@@ -142,8 +144,9 @@ pub fn remember(table: *Table, gpa: std.mem.Allocator, cache: anytype, t: ty.Ty)
         else => {},
     }
 }
-fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, t: ty.Ty) !void {
+fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty.Ty) !void {
     const ts: ty.Types = cache.types;
+    const t = ts.bare(whole);
     switch (ts.get(t)) {
         inline .array, .slice => |s| return inside(table, gpa, cache, s.elem),
         inline .ref, .ptr => |p| {
@@ -211,6 +214,9 @@ const Database = struct {
     fields: [2]ty.Ty,
     pub fn adt(self: *const Database, _: Def) !*const items.Adt {
         return &self.definition;
+    }
+    pub fn unsizedTail(_: *const Database, _: Def) !bool {
+        return false;
     }
     pub fn typeOf(db: *const Database, id: Def) !ty.Ty {
         return db.fields[id.index];
@@ -316,13 +322,16 @@ pub fn evalFields(self: *eval.Frame, dst: eval.Slot, ops: g.Range, fields: []con
     const operands = try lower.range(g.Operand, self.body.operands, ops);
     if (operands.len != fields.len) return error.InvalidRecord;
     const info = try self.shape(dst.t);
-    const temp = try self.mem.alloc(self.a, info.size, info.alignment);
+    var temp: eval.Slot = .{ .t = dst.t, .address = try self.mem.alloc(self.a, info.size, info.alignment) };
+    if (nominal(self.ts, dst.t)) if ((try lookup(self.table, dst.t)).pack) |most| {
+        temp.most = temp.by(most);
+    };
     for (operands, fields, offsets) |op, t, off| {
         if (op == .constant and op.constant.ty != t) return error.InvalidField;
-        try self.assign(.{ .t = t, .address = try self.mem.offset(temp, @intCast(off)) }, .{ .use = op });
+        try self.assign(try temp.part(self.mem, t, off), .{ .use = op });
     }
-    try self.mem.copy(dst.address, temp, info.size, info.alignment, true);
-    try self.mem.free(temp);
+    try self.mem.copy(dst.address, temp.address, info.size, dst.by(info.alignment), true);
+    try self.mem.free(temp.address);
 }
 
 test "rust.code record field projections preserve both words" {
@@ -376,6 +385,29 @@ pub fn lookup(table: ?*const Table, t: ty.Ty) !Record {
     const rec = (table orelse return error.GapRecordLayout).get(t) orelse return error.GapRecordLayout;
     if (rec.fault) |err| return err;
     return rec;
+}
+
+/// Behind a pointer that becomes wide, structs differ in their last field alone. This is
+/// that field, down to the array or value on one side and the slice or object on the other.
+pub const Unsized = struct { from: ty.Ty, to: ty.Ty };
+pub fn unsized(ts: ty.Types, table: ?*const Table, from: ty.Ty, to: ty.Ty) !Unsized {
+    var at: Unsized = .{ .from = from, .to = to };
+    while (at.from != at.to and ts.tag(at.from) == .adt and ts.tag(at.to) == .adt) {
+        if (ts.get(at.from).adt.def != ts.get(at.to).adt.def) return error.InvalidUnsize;
+        at = .{ .from = try last(table, at.from), .to = try last(table, at.to) };
+    }
+    return at;
+}
+/// The slice, `str` or object that decides what a pointer to `t` carries.
+pub fn tail(ts: ty.Types, table: ?*const Table, t: ty.Ty) !ty.Ty {
+    var at = t;
+    while (ts.tag(at) == .adt or ts.tag(at) == .tuple) at = try last(table, at);
+    return at;
+}
+fn last(table: ?*const Table, t: ty.Ty) !ty.Ty {
+    const rec = try lookup(table, t);
+    if (rec.enumeration != null or rec.overlay or rec.fields.len == 0) return error.InvalidUnsize;
+    return rec.fields[rec.fields.len - 1];
 }
 
 /// Every C convention here passes these records by the same rules. Float

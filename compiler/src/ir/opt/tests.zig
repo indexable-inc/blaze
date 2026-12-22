@@ -10,7 +10,7 @@ test "pruning walks calls, function pointers and only referenced vtable ranges" 
     const a = std.testing.allocator;
     var m: Module = .{};
     defer m.deinit(a);
-    const table = try m.addVtable(a, &.{ 0, 4, 5 });
+    const table = try m.addVtable(a, &.{}, &.{ 0, 4, 5 });
     for (0..6) |i| {
         var b = try ssa.SsaBuilder.init(a, "node", &.{}, .u64);
         defer b.deinit();

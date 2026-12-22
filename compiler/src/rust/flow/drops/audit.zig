@@ -16,6 +16,34 @@ const Part = extern struct { live: u32 = 0, known: u32 = none };
 /// A flag's value, or the enum whose discriminant a local holds.
 const Value = extern struct { tag: enum(u32) { unknown, flag, enumeration } = .unknown, v: u32 = 0 };
 
+const max_states = 20_000;
+
+/// Why a body, or the rest of its paths, was not checked.
+pub const Reason = enum { states, asm_, drop_with };
+pub const Counts = std.enums.EnumFieldStruct(Reason, u32, 0);
+/// Since the last `expect`. The test runner fails a test that ends with any left here.
+var unaudited: [std.enums.values(Reason).len]std.atomic.Value(u32) = @splat(.init(0));
+
+pub fn skip(reason: Reason) void {
+    _ = unaudited[@backingInt(reason)].fetchAdd(1, .monotonic);
+    // `zig build check` compiles the tests with Zig's own runner, which runs none of them.
+    const root = @import("root");
+    if (@hasDecl(root, "after")) root.after.store(&settle, .monotonic);
+}
+fn settle() anyerror!void {
+    try expect(.{});
+}
+/// A test whose bodies cannot all be checked says how many cannot, and why.
+pub fn expect(expected: Counts) !void {
+    var found: Counts = .{};
+    inline for (comptime std.meta.fieldNames(Reason)) |name| {
+        @field(found, name) = unaudited[@backingInt(@field(Reason, name))].swap(0, .monotonic);
+    }
+    if (std.meta.eql(found, expected)) return;
+    std.debug.print("audit: bodies not checked for drops: {any}, expected {any}\n", .{ found, expected });
+    return error.UnauditedBodies;
+}
+
 /// `pass` answers what a type holds; `flags` is the first local it added.
 pub fn run(pass: anytype, b: *const g.Body, flags: usize) !void {
     var s = Audit(@TypeOf(pass)){ .pass = pass, .ts = pass.ts, .a = pass.a, .b = b, .flags = flags };
@@ -251,8 +279,7 @@ fn Audit(comptime Pass: type) type {
             @memset(s.values, .{});
             for (s.roots, 0..) |root, l| if (root != none) s.set(root, l > 0 and l <= s.b.args);
             try s.to(.entry);
-            // A body with more states than this is only checked in part.
-            for (0..20_000) |_| {
+            for (0..max_states) |_| {
                 const next = s.work.pop() orelse return;
                 s.load(next.state);
                 const block = s.b.blocks[@backingInt(next.block)];
@@ -288,11 +315,22 @@ fn Audit(comptime Pass: type) type {
                     .return_ => try s.end(),
                     .unwind_resume => try s.end(),
                     .unwind_terminate, .unreachable_ => {},
-                    // The path is not followed further: the coroutine transform owns what is live at a yield.
-                    .yield, .tail_call, .asm_ => {},
+                    .yield => |x| {
+                        try s.use(x.value);
+                        if (x.on_drop) |block_| try s.to(block_);
+                        try s.write(x.resume_arg);
+                        try s.to(x.resume_at);
+                    },
+                    .tail_call => |x| {
+                        try s.use(x.callee);
+                        try s.list(x.args);
+                        try s.end();
+                    },
+                    .asm_ => return skip(.asm_),
                     .false_edge, .false_unwind => return error.ExpectedLoweredBody,
                 }
             }
+            if (s.work.items.len != 0) skip(.states);
         }
 
         fn branch(s: *S, x: @FieldType(g.Terminator, "switch_int")) !void {

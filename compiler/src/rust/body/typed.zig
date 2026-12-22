@@ -19,6 +19,7 @@ pub const Kind = union(enum) {
     borrow: struct { mutability: ty.Mutability, two_phase: bool },
     borrow_raw: ty.Mutability,
     reify_fn,
+    /// To another pointer type for the same function: an unsafe one, or one with fewer lifetimes in its binder.
     unsafe_fn,
     closure_fn: struct { is_unsafe: bool },
     mut_to_const_ptr,
@@ -44,14 +45,14 @@ pub const CaptureMode = union(enum) { by_value, by_ref: enum { shared, unique_im
 pub const Capture = struct {
     local: hir.Local,
     /// Fields and derefs from the local to the captured place.
-    path: []const union(enum) { deref, field: struct { index: u32, variant: u32 } },
+    path: []const union(enum) { deref, field: struct { index: u32, variant: u32, ty: ty.Ty } },
     ty: ty.Ty,
     mode: CaptureMode,
 };
 pub const Closure = struct {
     def: Def,
     kind: ty.ClosureKind,
-    signature: struct { regions: u32, sig: ty.Sig },
+    signature: struct { regions: u32, sig: ty.Sig, constness: ty.Constness = .not },
     captures: []const Capture,
     /// For coroutines.
     yield_ty: ty.Ty = .unit,
@@ -66,7 +67,7 @@ pub const Closure = struct {
         for (args, cl.captures) |*arg, cap| arg.* = .of(.ty, cap.ty);
         try table.closures.put(table.a, cl.def, .{
             .kind = cl.kind,
-            .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = .not, .has_self = false },
+            .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .has_self = false },
             .captures = try table.ts.list(args),
         });
     }
