@@ -127,7 +127,14 @@ test "rust.host supervised fixture" {
     const image = try std.fs.path.join(a, &.{ root, "script.dylib" });
     const src = try std.fs.path.join(a, &.{ root, "src" });
     const out = try std.fs.path.join(a, &.{ root, "out" });
-    const result = try runner.run(a, image, src, out, &.{});
+    var cache = Cache{ .arena = a, .runner = runner };
+    const script = Unit{ .package = .{ .name = "example", .version = "1.0.0" }, .target = .{ .name = "build", .path = "build.rs", .kind = .build }, .crate_name = "build", .root = "build.rs", .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
+    const images = [_]?Image{.{ .library = image, .source = src, .runtime = .{ .out_dir = out, .cargo = "/tools/build", .rustc_probe = "/tools/probe", .rustdoc = "/tools/docs", .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} } }};
+    _ = try cache.execute(a, &.{script}, &images);
+    const result = (try cache.execute(a, &.{script}, &images))[0].?;
+    try t.expectEqual(1, cache.executions);
+    const applied = try result.apply(a, script);
+    try t.expectEqualStrings("confined", applied.cfgs[0]);
     try t.expectEqualStrings("confined", result.ordered[0].cfg);
     try t.expectError(error.HostMemoryExceeded, runner.run(a, image, src, out, &.{.{ .name = "CASE", .value = "memory" }}));
     try t.expectError(error.HostWallTimeExceeded, runner.run(a, image, src, out, &.{.{ .name = "CASE", .value = "timeout" }}));
@@ -140,3 +147,6 @@ pub const probe = @import("probe.zig");
 test {
     _ = probe;
 }
+
+pub const Cache = @import("cache.zig").Cache;
+pub const Image = @import("cache.zig").Image;
