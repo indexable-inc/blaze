@@ -34,6 +34,21 @@ const Line = struct {
     }
 };
 
+/// Counted from one.
+pub const Where = struct { file: S, line: usize };
+
+/// Of every fault that is a cause of its own.
+pub fn places(a: A, r: check.Report) ![]const Where {
+    var out: std.ArrayList(Where) = .empty;
+    for (r.faults) |f| {
+        if (f.cause == .cut) continue;
+        const at = f.at orelse continue;
+        const spot = try at.crate.find(at.place, at.token);
+        try out.append(a, if (spot) |s| .{ .file = s.file, .line = s.line() } else .{ .file = at.crate.options.file, .line = 1 });
+    }
+    return out.items;
+}
+
 /// Paths below `dir` are shown from there.
 pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
     var errors: std.ArrayList(Line) = .empty;

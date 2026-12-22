@@ -74,23 +74,24 @@ fn compiler(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
             target = arg[prefix.len..];
         } else if (starts(arg, &.{ "-mmacosx-version-min=", "-mmacos-version-min=" })) |prefix| {
             version = arg[prefix.len..];
-        } else if (equals(arg, &.{"-o"})) {
-            i += 1;
+        } else if (starts(arg, &.{"-o"}) != null) {
+            i += @intFromBool(arg.len == 2);
             if (i == r.args.len) return error.InvalidNativeArgument;
             why.* = r.args[i];
-            const to = if (std.mem.eql(u8, r.args[i], "/dev/null")) call.nowhere else r.args[i];
+            const name = if (arg.len == 2) r.args[i] else arg[2..];
+            const to = if (std.mem.eql(u8, name, "/dev/null")) call.nowhere else name;
             if (to.ptr != call.nowhere.ptr and !try within(a, call.out, r.cwd, to)) return error.NativeOutputOutsideOutDir;
             try out.appendSlice(a, &.{ "-o", to });
         } else if (equals(arg, &.{ "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-x", "-MF", "-MT", "-MQ", "-D", "-U", "-L" })) {
             i += 1;
             if (i == r.args.len) return error.InvalidNativeArgument;
             try out.appendSlice(a, &.{ arg, r.args[i] });
-        } else if (equals(arg, &.{ "-c", "-E", "-S", "-w", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nostdlib", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM", "-v", "-?", "--version", "-dumpversion", "-dumpmachine", "-dM", "-P", "-C", "-ansi", "-pedantic", "-pedantic-errors", "-Wa,--noexecstack", "-xassembler-with-cpp", "-xc", "-xc++" }) or (arg.len != 0 and arg[0] != '-')) {
+        } else if (equals(arg, &.{ "-c", "-E", "-S", "-w", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nostdlibinc", "-nostdlib", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM", "-v", "-?", "--version", "-dumpversion", "-dumpmachine", "-dM", "-P", "-C", "-ansi", "-pedantic", "-pedantic-errors", "-Wa,--noexecstack", "-xassembler-with-cpp", "-xc", "-xc++" }) or (arg.len != 0 and arg[0] != '-')) {
             try out.append(a, arg);
         } else {
             // Each names a program, a plugin, or a second set of flags.
             if (starts(arg, &.{ "-Wl,", "-Wa,", "-Wp,", "-fplugin", "-fpass-plugin", "-fuse-ld", "-fmodule", "-fprofile", "-fsanitize-", "-fcrash", "-ftrain", "-fembed", "-mllvm", "-mlinker" }) != null) return error.UnsupportedNativeFlag;
-            if (starts(arg, &.{ "-O", "-W", "-f", "-m", "-g", "-std=", "-stdlib=", "-D", "-U", "-I", "-isystem", "-l", "-L" }) == null) return error.UnsupportedNativeFlag;
+            if (starts(arg, &.{ "-O", "-W", "-f", "-m", "-g", "-std=", "-stdlib=", "-D", "-U", "-I", "-isystem", "-include", "-l", "-L" }) == null) return error.UnsupportedNativeFlag;
             try out.append(a, arg);
         }
     }
@@ -161,10 +162,11 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
     const call: Call = .{ .target = "aarch64-apple-darwin", .source = "/s", .out = "/o", .nowhere = "/n" };
     const head = "-fno-sanitize=undefined -ffile-prefix-map=/o=out -ffile-prefix-map=/s=src";
     const good = [_]struct { S, S, S }{
-        .{ "cc", "-O3 -I include -DX=1 --target=arm64-apple-macosx -mmacosx-version-min=11.0 -c a.c -o /o/a.o", "cc -target aarch64-macos.11.0 " ++ head ++ " -O3 -I include -DX=1 -c a.c -o /o/a.o" },
+        .{ "cc", "-O3 -I include -include/s/x.h -DX=1 --target=arm64-apple-macosx -mmacosx-version-min=11.0 -c a.c -o /o/a.o", "cc -target aarch64-macos.11.0 " ++ head ++ " -O3 -I include -include/s/x.h -DX=1 -c a.c -o /o/a.o" },
         .{ "clang++", "-arch arm64 -std=c++17 -E x.cc", "c++ -target aarch64-macos " ++ head ++ " -std=c++17 -E x.cc" },
         .{ "cc", "--target=x86_64-apple-macosx10.12 -c a.c", "cc -target x86_64-macos.10.12 " ++ head ++ " -c a.c" },
         .{ "cc", "-c a.c -o /dev/null", "cc -target aarch64-macos " ++ head ++ " -c a.c -o /n" },
+        .{ "cc", "-c a.c -o/o/a.o", "cc -target aarch64-macos " ++ head ++ " -c a.c -o /o/a.o" },
         .{ "cc", "--version", "cc -target aarch64-macos --version -E" },
         .{ "ar", "cqD /o/liba.a /o/a.o", "ar cqD /o/liba.a /o/a.o" },
         .{ "ranlib", "/o/liba.a", "ranlib /o/liba.a" },
@@ -178,6 +180,7 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "ld", "", error.UnknownNativeTool },
         .{ "cc", "@flags", error.InvalidNativeArgument },
         .{ "cc", "-c a.c -o ../o/../s/a.o", error.NativeOutputOutsideOutDir },
+        .{ "cc", "-c a.c -o/s/a.o", error.NativeOutputOutsideOutDir },
         .{ "cc", "-c a.c -o /out/a.o", error.NativeOutputOutsideOutDir },
         .{ "ar", "cq liba.a a.o", error.NativeOutputOutsideOutDir },
         .{ "ar", "x /o/liba.a", error.UnsupportedNativeFlag },

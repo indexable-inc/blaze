@@ -27,6 +27,10 @@ pub const Context = struct {
     /// What the driver already knows of `libraries`.
     base: ?*@import("session.zig").Database = null,
     cfg: @import("names/cfg.zig").Set = .{},
+    elsewhere: ?Elsewhere = null,
+
+    /// Says whether the library's source has a feature of this name for any target.
+    pub const Elsewhere = struct { context: *const anyopaque, declares: *const fn (*const anyopaque, A, S) anyerror!bool };
 };
 
 /// A rejected probe is a Rust error. A gap is Rust that this front end cannot
@@ -132,8 +136,8 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
             named = true;
             i += 1;
             if (i == args.len) return error.MissingProbeOptionValue;
-            // Nothing is written: the caller reads only the status.
-            if (!eql(args[i], if (@import("builtin").os.tag == .windows) "NUL" else "/dev/null") and !allowedOutput(ctx.out_dir, args[i])) return error.UndeclaredProbeOutput;
+            // Nothing is written, to standard output neither: the caller reads only the status.
+            if (!eql(args[i], "-") and !eql(args[i], if (@import("builtin").os.tag == .windows) "NUL" else "/dev/null") and !allowedOutput(ctx.out_dir, args[i])) return error.UndeclaredProbeOutput;
             continue;
         }
         if (!std.mem.startsWith(u8, arg, "--")) return error.UnsupportedProbeArgument;
@@ -148,6 +152,7 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
         };
         switch (key) {
             .@"crate-type" => {
+                if (eql(value, "bin")) continue;
                 if (!eql(value, "lib") and !eql(value, "rlib")) return error.UnsupportedProbeCrateType;
                 opts.library = true;
             },
@@ -168,7 +173,7 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
                 if (!allowedOutput(ctx.out_dir, value)) return error.UndeclaredProbeOutput;
             },
             .emit => {
-                if (!eql(value, "llvm-ir") and !eql(value, "metadata") and !eql(value, "dep-info,metadata")) return error.UnsupportedProbeEmission;
+                if (!eql(value, "llvm-ir") and !eql(value, "obj") and !eql(value, "metadata") and !eql(value, "dep-info,metadata")) return error.UnsupportedProbeEmission;
             },
             .@"cap-lints" => {
                 if (!eql(value, "allow")) return error.UnsupportedProbeLintLevel;
@@ -181,7 +186,6 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
         }
     }
     if (opts.input == null) return error.MissingProbeInput;
-    if (!opts.library) return error.UnsupportedProbeCrateType;
     return opts;
 }
 
@@ -267,7 +271,11 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
         for (used.keys()) |name| _ = unknown.swapRemove(name);
         for (0..lib.rows.len) |i| data.declaredFeatures(&q, try .init(lib.options.id, @intCast(i)), &unknown);
     };
-    for (unknown.keys()) |name| try verdict.note(false, try std.fmt.allocPrint(mem, "unknown feature {s}", .{name}), top, null, null);
+    for (unknown.keys()) |name| {
+        // A library feature that this target's library leaves out. Any other name can be a language feature.
+        const real = if (context.elsewhere) |e| try e.declares(e.context, mem, name) else false;
+        try verdict.note(real, try std.fmt.allocPrint(mem, "{s}unknown feature {s}", .{ if (real) "E0635 " else "", name }), top, null, null);
+    }
     var named: std.ArrayList(stability.Use) = .empty;
     try stability.uses(mem, root, &named);
     for (named.items) |use| try verdict.note(true, try std.fmt.allocPrint(mem, "E0658 {s}", .{session.symbols.get(use.feature)}), top, use.place, null);
@@ -294,8 +302,21 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
             else => if (q.faults.items.len == faulted) try verdict.note(false, @errorName(err), d, null, null),
         };
     }
+    if (!opts.library) try entry(&q, types, root, top, &verdict);
     try verdict.itemFaults(q.faults.items);
     return verdict.result(a);
+}
+
+/// What a program needs besides a library: `fn main()`. A result other than `()` is not judged here.
+fn entry(q: anytype, types: ty.Types, root: *const names.Crate, top: ids.Def, verdict: *Verdict) !void {
+    const name = try root.intern("main");
+    const found = root.table.resolve(root.table.root, .values, &.{name}, false) orelse return verdict.note(true, "E0601", top, null, null);
+    if (found.unresolved != 0 or found.res != .def or q.kind(found.res.def) != .fn_) return verdict.note(false, "InvalidMain", top, null, null);
+    const d = found.res.def;
+    const sig = types.get((try q.signature(d)).sig).sig;
+    const params = types.items(sig.tys);
+    if (params.len > 1) return verdict.note(true, "E0580", d, null, null);
+    if ((try q.generics(d)).count() != 0 or sig.abi != .empty or sig.flags.is_unsafe or params[0].term() != ty.Term.unit) return verdict.note(false, "UnjudgedMain", d, null, null);
 }
 
 const gates = @import("names/gates.zig");
@@ -306,7 +327,7 @@ fn unstable(verdict: *Verdict, root: *const names.Crate, d: ids.Def, at: defs.Pl
     try verdict.note(true, try std.fmt.allocPrint(verdict.a, "E0658 {s}", .{root.symbols.get(feature)}), d, at, @backingInt(token));
 }
 
-/// Giving a trait's unstable item a value uses that item.
+/// Giving a trait's unstable item a value uses that item. A trait without the item is an error.
 fn implements(q: anytype, root: *const names.Crate, d: ids.Def, verdict: *Verdict) !void {
     const kind = q.kind(d);
     if (kind != .assoc_fn and kind != .assoc_const and kind != .assoc_type) return;
@@ -317,7 +338,15 @@ fn implements(q: anytype, root: *const names.Crate, d: ids.Def, verdict: *Verdic
         if (q.name(item) != q.name(d) or q.kind(item) != kind) continue;
         const at = root.row(d).place;
         if (root.needs(item)) |feature| try unstable(verdict, root, d, at, root.ast(at.buffer).token(at.node), feature);
+        return;
     }
+    const code = switch (kind) {
+        .assoc_fn => "E0407",
+        .assoc_type => "E0437",
+        .assoc_const => "E0438",
+        else => unreachable,
+    };
+    try verdict.note(true, code, d, null, null);
 }
 
 /// The uses that only types reveal. `stability.uses` has those a path names.
@@ -380,9 +409,23 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
             break :blk terms[terms.len - 1].term();
         },
         .const_, .assoc_const, .static => try q.typeOf(d),
-        .global_asm, .foreign_mod, .foreign_type, .anon_const, .closure => return error.GapProbeDefinition,
-        .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .use, .extern_crate, .macro => return,
+        .foreign_type => {
+            const at = root.row(d).place;
+            const token = root.ast(at.buffer).token(at.node);
+            const feature = try root.intern("extern_types");
+            if (stability.allowed(root, at, token, feature)) return error.GapProbeDefinition;
+            return unstable(verdict, root, d, at, token, feature);
+        },
+        .global_asm, .anon_const, .closure => return error.GapProbeDefinition,
+        // Its items are judged one by one.
+        .foreign_mod, .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .use, .extern_crate, .macro => return,
     };
+    if (!@import("check.zig").hasBody(root, d, kind)) {
+        const parent = q.parent(d) orelse return error.MissingBody;
+        // Anywhere else rustc wants a body.
+        if (q.kind(parent) != .trait and q.kind(parent) != .foreign_mod) return error.MissingBody;
+        return;
+    }
     const checked = switch ((try body.stored.checked(q, d)).*) {
         .body => |*x| x,
         .fault => |fault| {
@@ -453,6 +496,9 @@ test "rust.host compiler probe reports pinned identity and checks stdin through 
     try t.expectEqualStrings(version, (try run(a, &.{"--version"}, ctx)).stdout);
     const args: []const S = &.{ "--crate-name", "p", "--crate-type=lib", "--out-dir", "/out", "--emit=llvm-ir", "--target", "target", "--edition=2021", "-" };
     try t.expect((try run(a, args, ctx)) == .stdout);
+    const headless = (try run(a, &.{ "--emit=obj", "-" }, ctx)).rejected;
+    defer a.free(headless);
+    try t.expect(std.mem.startsWith(u8, headless, "E0601"));
     const plain = &[_]S{ "--crate-type=rlib", "--emit=metadata", "--target", "target", "-o" };
     try t.expect((try run(a, plain ++ &[_]S{ "/out/probe", "-" }, ctx)) == .stdout);
     try t.expectError(error.UndeclaredProbeOutput, run(a, plain ++ &[_]S{ "/other", "-" }, ctx));

@@ -426,7 +426,8 @@ pub const Tier0Emitter = struct {
                 const target = (if (fix.id < labels.len) labels[fix.id] else extra.get(fix.id)) orelse
                     return error.UndefinedLabel;
                 if (target == buf.items.len) return error.InvalidBranchTarget;
-                buf.items[fix.at] = try fix.resolve(target);
+                const word = try fix.resolve(target);
+                buf.items[fix.at] = word;
             }
         }
     }

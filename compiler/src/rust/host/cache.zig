@@ -191,7 +191,8 @@ pub const Cache = struct {
             var root = try Dir.cwd().openDir(io, out, .{ .iterate = true, .follow_symlinks = false });
             defer root.close(io);
             var it = root.iterate();
-            if (try it.next(io) != null) return error.ExpectedFreshOutput;
+            // A run that was stopped left these, and no record tells what they are.
+            while (try it.next(io)) |left| try root.deleteTree(io, left.name);
             self.executions += 1;
             break :blk try self.runner.run(self.arena, image.library, image.source, out, env);
         };

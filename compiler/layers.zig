@@ -1,4 +1,5 @@
-//! Fails when a part of the compiler imports a part above it. Usage: layers SRC
+//! Fails when a part of the compiler imports a part above it, or a line keeps the address of a list
+//! element while a call can move the list (`stale`). Usage: layers SRC
 const std = @import("std");
 const S = []const u8;
 
@@ -41,6 +42,21 @@ fn rank(path: S) ?usize {
     return null;
 }
 
+/// Zig takes the address on the left of `=` before it runs the right side. When that side makes the
+/// list grow, the value goes to the memory that the list has left, and nothing reports it.
+fn stale(line: S) bool {
+    const at = std.mem.indexOf(u8, line, " = ") orelse return false;
+    const target = std.mem.trim(u8, line[0..at], " ");
+    return std.mem.indexOfScalar(u8, target, ' ') == null and std.mem.indexOf(u8, target, ".items[") != null and std.mem.indexOf(u8, line[at..], "try ") != null;
+}
+
+test stale {
+    const t = std.testing;
+    try t.expect(stale("    u.exprs.items[id].value = try u.node(x);"));
+    try t.expect(!stale("    const v = u.exprs.items[try u.at(x)];"));
+    try t.expect(!stale("    u.exprs.items[id].value = made;"));
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const io = init.io;
@@ -65,6 +81,10 @@ pub fn main(init: std.process.Init) !u8 {
         while (lines.next()) |line| {
             const code = std.mem.trimStart(u8, line, " ");
             if (std.mem.startsWith(u8, code, "//") or std.mem.startsWith(u8, code, "\\\\")) continue;
+            if (stale(line)) {
+                std.debug.print("layers: src/{s} keeps an element's address while a call can move its list: put the value in a constant first: {s}\n", .{ path, code });
+                bad = true;
+            }
             var rest = line;
             while (std.mem.indexOf(u8, rest, "@import(\"")) |at| {
                 rest = rest[at + 9 ..];

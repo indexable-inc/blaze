@@ -43,7 +43,6 @@ const Builder = struct {
     t: *const typed.Typed,
     ts: ty.Types,
     overflow: bool,
-    edition: ids.Edition,
     map: []?g.Local,
     /// `.look` leaves a value that a binding moves where it is, and `.take` binds only those.
     binding: enum { all, look, take } = .all,
@@ -64,6 +63,8 @@ const Builder = struct {
     tails: List(usize) = .empty,
     /// Jumps out of such a tail. Which temporaries outlive the locals is known only at its end, so `hole` is filled last.
     exits: List(struct { live: []g.Local, mark: usize, hole: g.Block, after: g.Block, origin: O }) = .empty,
+    /// The operands made in such a tail. What takes them ends them, so they never outlive the locals.
+    passed: IdMap(g.Local, void) = .empty,
     current: g.Block = .entry,
     first: u32 = 0,
     depth: u32 = 0,
@@ -240,6 +241,27 @@ const Builder = struct {
             s.finish(.{ .goto = x.after }, x.origin);
         }
     }
+    /// What an operation takes. Only an unwind or a jump before that ends it.
+    pub fn taken(s: *Builder, l: g.Local) !void {
+        if (s.tails.items.len != 0) try s.passed.put(s.a, l, {});
+    }
+    /// The temporaries that live on, the locals, then the operands: the end takes them from the back.
+    fn arrange(s: *Builder, list: []g.Local, locals: usize) !usize {
+        const old = try s.a.dupe(g.Local, list);
+        var n: usize = 0;
+        for (old[locals..]) |l| if (!s.passed.contains(l)) {
+            list[n] = l;
+            n += 1;
+        };
+        const kept = n;
+        @memcpy(list[n..][0..locals], old[0..locals]);
+        n += locals;
+        for (old[locals..]) |l| if (s.passed.contains(l)) {
+            list[n] = l;
+            n += 1;
+        };
+        return kept;
+    }
     /// Ends the locals of a block, `mark..tail`, below the temporaries of its
     /// tail, which live on. An unwind or a jump out of the tail also ends the locals first.
     fn outlive(s: *Builder, mark: usize, tail: usize, jumps: usize, o: O) !void {
@@ -252,15 +274,14 @@ const Builder = struct {
             if (x.mark >= tail) continue;
             var kept: usize = 0;
             while (kept < temps.len and tail + kept < x.live.len and x.live[tail + kept] == temps[kept]) kept += 1;
-            std.mem.rotate(g.Local, x.live[mark .. tail + kept], locals.len);
+            _ = try s.arrange(x.live[mark .. tail + kept], locals.len);
         }
         const ordered = for (locals) |l| {
             if (s.drops(l)) break true;
         } else false;
         s.active.items.len = mark;
-        for (temps) |l| try s.activate(l, o);
-        const kept = s.active.items.len;
-        for (locals) |l| try s.activate(l, o);
+        const kept = mark + try s.arrange(all, tail - mark);
+        for (all) |l| try s.activate(l, o);
         if (ordered) for (entries) |entry| if (entry) |b| {
             // The flags skip what the unwind did not reach.
             s.blocks.items[@backingInt(b)].terminator = .{ .goto = s.unwind(s.active.items.len).cleanup };
@@ -445,6 +466,12 @@ const Builder = struct {
     fn inlineConstant(s: *const Builder, t: T, def: @import("../../ids.zig").Def) g.Operand {
         return .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = def, .args = s.facts.generics } } } };
     }
+    /// The constant item that expression `i` names.
+    fn named(s: *const Builder, i: usize) ?g.Constant {
+        const r = s.t.resolution[i];
+        if (r != .item or !s.facts.constants.contains(r.item.def)) return null;
+        return .{ .ty = s.t.expr_ty[i], .value = .{ .item = .{ .def = r.item.def, .args = r.item.args } }, .written = s.annotations.of(i) };
+    }
     pub fn operand(s: *Builder, e: E) anyerror!g.Operand {
         const i = @backingInt(e);
         const t = s.result(e);
@@ -452,13 +479,15 @@ const Builder = struct {
             // It is passed where it stands. An instance may well know its size.
             if (s.facts.unsized.contains(t)) return .{ .move = try s.rawPlace(e) };
             if (s.h.exprs[i] == .lit) return s.literal(t, s.h.exprs[i].lit);
-            // A shuffle takes its lane numbers from the operand itself.
+            // A shuffle takes its lane numbers from the operand itself, a block or a named constant.
             if (s.h.exprs[i] == .const_block) return s.inlineConstant(t, s.h.exprs[i].const_block);
             if (s.ts.tag(t) == .fn_def and s.h.exprs[i] == .path and s.t.resolution[i] == .item) return .{ .constant = .{ .ty = t, .value = .zero_sized, .written = s.annotations.of(i) } };
+            if (s.h.exprs[i] == .path and !s.facts.guarded.contains(t)) if (s.named(i)) |c| return .{ .constant = c };
         }
         const d = try s.temp(t, s.h.expr_origins[i]);
         try s.into(e, d);
         try s.settle(d.local, s.h.expr_origins[i]);
+        try s.taken(d.local);
         if (s.facts.guarded.contains(t)) return .{ .move = d };
         return s.read(t, d);
     }
@@ -538,7 +567,7 @@ const Builder = struct {
         switch (s.h.exprs[i]) {
             .lit => |v| try s.assign(d, .{ .use = try s.literal(t, v) }, o),
             .path, .local, .field, .downcast, .index => {
-                if (r == .item and s.facts.constants.contains(r.item.def)) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = r.item.def, .args = r.item.args } }, .written = s.annotations.of(i) } } }, o);
+                if (s.named(i)) |c| return s.assign(d, .{ .use = .{ .constant = c } }, o);
                 if (r == .const_param) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = r.const_param } } } }, o);
                 if (r == .item and s.ts.tag(t) == .fn_def) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .zero_sized, .written = s.annotations.of(i) } } }, o);
                 try s.readInto(e, t, d, o);
@@ -700,7 +729,7 @@ const Builder = struct {
                 };
                 const tail = s.active.items.len;
                 const jumps = s.exits.items.len;
-                const legacy = s.edition != .rust2024 and s.edition != .blaze;
+                const legacy = s.h.longTemporaries(o);
                 const waits = legacy and for (s.active.items[begin..]) |l| {
                     if (s.drops(l)) break true;
                 } else false;
@@ -821,16 +850,16 @@ const Builder = struct {
         }
     }
 };
-pub fn build(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, edition: ids.Edition, overflow: bool) !g.Body {
-    return withFacts(a, ts, h, t, output, edition, overflow, .{});
+pub fn build(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, overflow: bool) !g.Body {
+    return withFacts(a, ts, h, t, output, overflow, .{});
 }
-pub fn withFacts(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, edition: ids.Edition, overflow: bool, facts: Facts) !g.Body {
-    return inner(a, ts, h, t, output, edition, overflow, facts, null);
+pub fn withFacts(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, overflow: bool, facts: Facts) !g.Body {
+    return inner(a, ts, h, t, output, overflow, facts, null);
 }
-pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, edition: ids.Edition, overflow: bool, facts: Facts, env: ?*closures.Environment) !g.Body {
+pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, overflow: bool, facts: Facts, env: ?*closures.Environment) !g.Body {
     if (t.faults.len != 0) return error.GapFaultedBody;
     const o = h.expr_origins[@backingInt(h.value)];
-    var s = Builder{ .env = env, .facts = facts, .a = a, .h = h, .ts = ts, .t = t, .overflow = overflow, .edition = edition, .map = try a.alloc(?g.Local, h.locals.len), .labels = try a.alloc(?Label, h.exprs.len) };
+    var s = Builder{ .env = env, .facts = facts, .a = a, .h = h, .ts = ts, .t = t, .overflow = overflow, .map = try a.alloc(?g.Local, h.locals.len), .labels = try a.alloc(?Label, h.exprs.len) };
     try s.annotations.collect(&s);
     @memset(s.map, null);
     @memset(s.labels, null);

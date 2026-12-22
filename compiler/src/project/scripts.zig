@@ -10,7 +10,7 @@ const A = std.mem.Allocator;
 /// Changes with any output that the store in `home` can give.
 pub fn identity(a: A, io: Io, home: S) !S {
     const store = try host.images.Store.open(a, io, try std.fs.path.join(a, &.{ home, "host" })) orelse return "";
-    return store.text(a);
+    return store.readyText(a);
 }
 
 /// Reads outputs of earlier runs. It never compiles, and starts only macros, confined.

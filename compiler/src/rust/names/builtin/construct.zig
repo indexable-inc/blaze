@@ -33,7 +33,20 @@ fn writeBody(c: *Crate, p: Place, out: *std.ArrayList(u8), spans: *SourceMap, ki
     switch (w.t.get(p.node)) {
         .item_struct => |x| try w.body(null, try w.shape(x.data)),
         .item_enum => |x| try w.enumeration(w.t.list(x.variants)),
-        .item_union => if (kind == .clone) try w.put("*self") else return error.UnionDerive,
+        .item_union => |x| switch (kind) {
+            .clone => try w.put("*self"),
+            // Never run: the fields' types are checked.
+            .check => {
+                if (packed_) return error.UnionDerive;
+                for ((try w.shape(x.data)).fields) |n| {
+                    if (!c.active(w.place(n))) continue;
+                    try w.put("__is(unsafe{&self.");
+                    try w.ident(w.t.as(.field, n).name.unwrap() orelse return error.InvalidDeriveData);
+                    try w.put("});");
+                }
+            },
+            else => return error.UnionDerive,
+        },
         else => return error.InvalidDeriveTarget,
     }
 }
@@ -332,6 +345,7 @@ test "rust.builtin packed copies and enum dispatch match expansion oracle" {
             \\#[repr(i16)] pub enum Code { A=12,B=-1,C,#[cfg(any())] Disabled(u32) }
             \\pub enum One { Only, #[cfg(any())] Hidden }
             \\#[repr(i16)] pub enum E { A=5,B(u32)=1 }
+            \\pub union U { a:u8, #[cfg(any())] h:u8, b:u32 }
             ;
         }
     };
@@ -364,6 +378,8 @@ test "rust.builtin packed copies and enum dispatch match expansion oracle" {
         .{ "One", .hash, false, "" },
         .{ "One", .equal, false, "true" },
         .{ "E", .equal, false, "match (self,other) {(Self::A,Self::A)=>true,(Self::B(__a_0,),Self::B(__b_0,))=>__a_0 == __b_0,_ => false,}" },
+        .{ "U", .clone, false, "*self" },
+        .{ "U", .check, false, "__is(unsafe{&self.a});__is(unsafe{&self.b});" },
         .{ "E", .clone, false, "match self {Self::A=>Self::A,Self::B(__a_0,)=>Self::B(__Trait::call(__a_0),),}" },
     }) |case| {
         const r = c.lookup(c.table.root, .types, try c.intern(case[0])) orelse return error.MissingTarget;

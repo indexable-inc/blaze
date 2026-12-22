@@ -30,6 +30,15 @@ pub const Tokens = struct {
     /// Rust macro matchers must leave extension syntax for later arms.
     extensions: bool = true,
 
+    /// A macro's body forgets how its own tokens were spaced, except around delimiters.
+    pub const Spacing = enum(u2) {
+        alone,
+        /// None was written.
+        joined,
+        /// `alone`, after an identifier that a macro was given as `$i:ident`.
+        captured,
+    };
+
     pub const Origin = struct {
         context: ids.Context,
         span: ids.Span,
@@ -37,18 +46,18 @@ pub const Tokens = struct {
         edition: ids.Edition,
         /// No space before the next punctuation token.
         joint: bool = false,
+        /// What `stringify!` knows of the space before the next token, of any kind.
+        spacing: Spacing = .alone,
         /// Invisible group required during matching but transparent in parsed output.
         forward_only: bool = false,
-        /// This `<` opens arguments in a captured `$p:path`, so an expression needs no `::` before it.
-        path_args: bool = false,
+        /// A `$crate`. A matcher does not take a written `crate` for it.
+        dollar: bool = false,
+        /// A `<` in a captured path or type, which starts arguments without a `::` before it, in an expression too.
+        arguments: bool = false,
     };
 
     pub fn context(self: *const Tokens, token: u32) ids.Context {
         return if (self.origin) |o| o[token].context else .root;
-    }
-
-    pub fn pathArgs(self: *const Tokens, token: u32) bool {
-        return if (self.origin) |o| o[token].path_args else false;
     }
 
     pub fn editionAt(self: *const Tokens, token: u32) ids.Edition {

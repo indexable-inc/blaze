@@ -68,7 +68,8 @@ pub const Environment = struct {
             const from = &x.assign.value.ref.place;
             from.* = try w.pointer(from.*);
             const t = try g.placeType(s.ts, s.locals.items, s.projections.items, from.*);
-            s.locals.items[@backingInt(x.assign.place.local)].ty = try s.ts.make(.{ .ref = .{ .region = .re_erased, .ty = t, .mutability = .not } });
+            const borrowed = try s.ts.make(.{ .ref = .{ .region = .re_erased, .ty = t, .mutability = .not } });
+            s.locals.items[@backingInt(x.assign.place.local)].ty = borrowed;
         } else try w.visit(x);
         for (s.blocks.items) |*x| try w.visit(&x.terminator);
         for (s.operands.items) |*x| try w.visit(x);
@@ -172,7 +173,7 @@ pub fn emit(s: anytype, e: usize, t: T, d: g.Place, o: hir.Origin) anyerror!void
     try s.assign(d, .{ .aggregate = .{ .kind = kind, .fields = .{ .start = start, .len = @intCast(info.captures.len) } } }, o);
 }
 
-pub fn child(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, e: usize, edition: ids.Edition, overflow: bool, facts: Facts) !g.Body {
+pub fn child(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, e: usize, overflow: bool, facts: Facts) !g.Body {
     const cl = h.exprs[e].closure;
     const info = &t.closures[facts.closures.get(cl.def) orelse return error.GapClosureInfo];
     const sig = ts.items(ts.get(info.signature.sig).sig.tys);
@@ -186,7 +187,7 @@ pub fn child(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const t
     view.owner = cl.def;
     view.value = cl.body;
     var env = try Environment.init(a, ts, info, t.expr_ty[e]);
-    var out = try @import("mod.zig").inner(a, ts, &view, t, output, edition, overflow, facts, &env);
+    var out = try @import("mod.zig").inner(a, ts, &view, t, output, overflow, facts, &env);
     out.frozen = try frozen(a, info, &facts);
     return out;
 }

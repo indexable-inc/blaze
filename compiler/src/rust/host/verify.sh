@@ -51,7 +51,8 @@ for pair in aarch64-unknown-linux-gnu:aarch64 x86_64-unknown-linux-gnu:x86 i686-
     rustc +nightly-2026-11-15 --print target-features --target "${pair%:*}" | cmp - "src/rust/host/target_features/${pair#*:}.txt"
 done
 export BLAZE_HOST_FIXTURE=$root
-export BLAZE_HOST_ZIG="$(command -v zig)"
+# Not the wrapper that `zig` is in tools/bin: a tool runs confined, and may open only this directory.
+export BLAZE_HOST_ZIG="$HOME/.local/zig/zig"
 export BLAZE_HOST_LIBC="$HOME/.local/zig/lib/libc"
 export BLAZE_HOST_SDK="$(xcrun --show-sdk-path)"
 python3 -I src/rust/host/startup.py "$root"
