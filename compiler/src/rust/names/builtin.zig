@@ -4,6 +4,10 @@ const std = @import("std");
 const tt = @import("tt.zig");
 const ids = @import("../ids.zig");
 const cfg = @import("cfg.zig");
+const input = @import("builtin/input.zig");
+pub const State = input.State;
+pub const deferred = @import("builtin/derive.zig").deferred;
+pub const attributes = @import("builtin/derive.zig").attributes;
 const format = @import("format.zig");
 const lexer = @import("../../front/lexer.zig");
 const Tokens = @import("../syntax/tokens.zig").Tokens;
@@ -27,6 +31,12 @@ pub const Options = struct {
 
 const Key = enum {
     assert,
+    core_panic,
+    std_panic,
+    unreachable_,
+    @"asm",
+    naked_asm,
+    global_asm,
     cfg,
     cfg_select,
     concat,
@@ -48,12 +58,12 @@ const Key = enum {
 };
 
 pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Options) !Tokens {
-    const key = std.meta.stringToEnum(Key, name) orelse return error.UnsupportedBuiltin;
+    const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return error.UnsupportedBuiltin;
     if (start > end or end >= v.tokens.tags.len) return error.InvalidArguments;
     const tags = v.tokens.tags;
     const last = if (end > start and tags[end - 1] == .comma) end - 1 else end;
     switch (key) {
-        .assert => return error.MissingLanguageItem,
+        .assert, .core_panic, .std_panic, .unreachable_, .@"asm", .naked_asm, .global_asm => return error.RequiresExpansionContext,
         .cfg => {
             const yes = try cfg.eval(v, start, last, opts.cfg);
             return literal(a, v, start, if (yes) .kw_true else .kw_false, "");
@@ -398,13 +408,26 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
     var at = p;
     while (c.sources()[@backingInt(at.buffer)].from == .call) at = c.sources()[@backingInt(at.buffer)].from.call;
     const file = c.sources()[@backingInt(at.buffer)];
-    const key = std.meta.stringToEnum(Key, name) orelse return error.UnsupportedBuiltin;
+    const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return error.UnsupportedBuiltin;
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
     var options: Options = .{ .cfg = c.options.cfg, .env = c.options.env, .file = file.from.file, .source = c.data.items[@backingInt(at.buffer)].src, .offset = if (file.tokens.starts) |s| s[@backingInt(file.tree.token(at.node))] else null, .read = c.options.read };
     if (key == .module_path) options.module = try moduleName(c, scope);
+    switch (key) {
+        .compile_error => {
+            const last = if (end > start and v.tokens.tags[end - 1] == .comma) end - 1 else end;
+            if (last != start + 1) return error.ExpectedCompileErrorLiteral;
+            try c.fault(p, .compile_error, try decode(c.a, v, start));
+            return error.BuiltinReported;
+        },
+        .core_panic, .std_panic, .unreachable_, .@"asm", .naked_asm, .global_asm, .format_args, .format_args_nl, .const_format_args => return input.expand(c, h, p, key, start, end, target),
+        else => {},
+    }
     if (key == .assert) {
         const panic = lang(h, "panic") orelse return error.MissingLanguageItem;
-        const result = try assertion(c.a, v, start, end, c.row(panic).name);
+        const result = assertion(c.a, v, start, end, c.row(panic).name) catch |err| {
+            if (err == error.FormattedAssertion) return input.expand(c, h, p, key, start, end, target);
+            return err;
+        };
         try c.direct.put(c.a, .{ .buffer = target, .token = @intCast(result.tags.len - 6) }, panic);
         return result;
     }
@@ -451,4 +474,41 @@ fn assertion(a: A, v: tt.View, start: u32, end: u32, panic: ids.Symbol) !Tokens 
     text[n + 5] = panic;
     text[n + 7] = try v.symbols.intern(try quote(a, msg, false));
     return .{ .tags = tags, .text = text, .origin = origin, .edition = v.tokens.edition };
+}
+
+test "rust.builtin resolved aliases keep derive methods, user operands and program errors" {
+    const fixture = struct {
+        fn read(_: A, _: []const u8) anyerror![]const u8 {
+            return
+            \\#[rustc_diagnostic_item="Clone"] trait Duplicate {fn dup(&self)->Self;}
+            \\#[rustc_diagnostic_item="Copy"] #[lang="copy"] trait Bitwise {}
+            \\#[rustc_diagnostic_item="PartialEq"] trait Compare {fn same(&self,rhs:&Self)->bool;}
+            \\#[lang="structural_peq"] trait Structural {}
+            \\#[rustc_builtin_macro(Clone)] pub macro Dup($t:item){}
+            \\#[rustc_builtin_macro(Copy)] pub macro Bits($t:item){}
+            \\#[rustc_builtin_macro(PartialEq)] pub macro Same($t:item){}
+            \\#[repr(packed)] #[derive(Dup,Bits,Same)] struct S<T>(T,u8);
+            \\#[derive(Dup,Same)] enum E {A=5,B(u32)=1}
+            \\#[lang="panic"] fn fail(x:&str)->!{loop{}}
+            \\#[lang="panic_fmt"] fn report(x:&str)->!{loop{}}
+            \\#[rustc_builtin_macro(assert)] macro_rules! check {()=>{}}
+            \\#[rustc_builtin_macro(core_panic)] macro_rules! abort {()=>{}}
+            \\#[rustc_builtin_macro(compile_error)] macro_rules! reject {()=>{}}
+            \\fn f(v:u32){check!(v!=0,"oops {v}");abort!("oops {}",v)}
+            \\reject!("diagnostic");
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const c = try @import("crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
+    for (c.faults()) |f| if (f.code != .compile_error) std.debug.print("{s}: {s}\n", .{ @tagName(f.code), f.text });
+    try std.testing.expectEqual(1, c.faults().len);
+    try std.testing.expectEqualStrings("diagnostic", c.faults()[0].text);
+    try std.testing.expectEqual(2, c.builtins.inputs.count());
+    try std.testing.expectEqual(7, std.mem.countScalar(@import("defs.zig").Kind, c.rows.items(.kind), .impl));
 }
