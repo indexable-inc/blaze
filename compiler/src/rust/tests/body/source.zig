@@ -223,7 +223,7 @@ test "rust.body source to erased columns and rustc UI codes" {
             }
             try t.expectEqual(out.expr_ty.len + 1, out.adjust_at.len);
             try t.expectEqual(out.adjusts.len, out.adjust_at[out.expr_ty.len]);
-            for ([_][]const ty.Term{ out.expr_ty, out.local_ty, out.pat_ty, out.ty_nodes }) |col| for (col) |v| try t.expect(!v.isLocal() and !ts.flags(v).has_region and v != ty.Term.err);
+            for ([_][]const ty.Term{ out.expr_ty, out.local_ty, out.pat_ty, out.ty_nodes }) |col| for (col) |v| try t.expect(!v.isLocal() and v == try rust.types.fold.erase(ts, v) and v != ty.Term.err);
         }
     }
 }

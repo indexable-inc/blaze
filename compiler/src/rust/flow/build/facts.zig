@@ -33,6 +33,8 @@ pub const Facts = struct {
     linear: linear.Facts = .{},
     /// By expression: the constant for each field that `..` can fill.
     defaults: IdMap(usize, []const ?g.Operand) = .empty,
+    /// By expression: the types of the fields that `..base` can fill.
+    updates: IdMap(usize, []const ty.Ty) = .empty,
     constructors: IdMap(ids.Def, Constructor) = .empty,
     field_index: IdMap(struct { def: ids.Def, name: ids.Symbol }, u32) = .empty,
     /// The type of an enum's discriminant, for each enum matched or cast.
@@ -40,8 +42,12 @@ pub const Facts = struct {
     variants: IdMap(struct { t: ty.Ty, index: u32 }, Variant) = .empty,
     drop_fields: IdMap(ty.Ty, ty.List) = .empty,
     behavior: IdMap(ty.Ty, Behavior) = .empty,
+    /// Types that nothing proves `Sized`. Their values have no temporary.
+    unsized: IdMap(ty.Ty, void) = .empty,
     statics: IdMap(ids.Def, ty.Mutability) = .empty,
     constants: IdMap(ids.Def, void) = .empty,
+    /// Borrowed expressions, other than literals, whose value is made once and lives forever.
+    promoted: IdMap(hir.Expr, void) = .empty,
     /// The body's own generic arguments, which a `const` block inside it shares.
     generics: ty.List = .no_args,
     floats: IdMap(ids.Symbol, []const u8) = .empty,
@@ -79,14 +85,18 @@ pub const Facts = struct {
         };
     }
 
-    /// A parameter, a projection that nothing resolves, or a type made of them:
-    /// what the caller's bounds do not prove copyable moves, and may owe a drop.
+    /// A parameter, a projection that nothing resolves, an opaque type, or a type
+    /// made of them: what the bounds do not prove copyable moves, and may owe a drop.
     fn abstract(solver: anytype, v: ty.Ty) !?Behavior {
         const copy = solver.q.lang(.copy) orelse return null;
+        const debts = solver.table.owed.items.len;
+        // As for `selectImpl` in `classify`.
         return switch ((try solver.require(copy, v)).status) {
-            .yes => .copy,
+            .yes => if (solver.table.owed.items.len == debts) .copy else null,
             .no => .drop,
-            .ambiguous, .overflow => null,
+            // Only the hidden type could still be copyable, and this body may not use that.
+            .ambiguous => if (try namesOpaque(solver.table.a, solver.ts, v)) .drop else null,
+            .overflow => null,
         };
     }
 
@@ -202,12 +212,19 @@ pub const Facts = struct {
         if (f.behavior.get(v)) |mode| return mode;
         if (depth >= 64) return null;
         const ts = solver.ts;
-        const debts = solver.table.owed.items.len;
         const mode: Behavior = switch (ts.get(v)) {
             .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
             // The bound can come through a supertrait.
-            .param => if (solver.q.lang(.copy) == null) .drop else try abstract(solver, v) orelse return null,
+            .param => blk: {
+                if (solver.q.lang(.sized)) |sized| if ((try solver.require(sized, v)).status != .yes) try f.unsized.put(solver.table.a, v, {});
+                break :blk if (solver.q.lang(.copy) == null) .drop else try abstract(solver, v) orelse return null;
+            },
             .ref => |r| if (r.mutability == .mut) .move else .copy,
+            // Only its vtable knows what it owns.
+            .dynamic => blk: {
+                try f.unsized.put(solver.table.a, v, {});
+                break :blk .drop;
+            },
             inline .pattern, .via => |p| try f.classify(solver, p.ty, depth + 1) orelse return null,
             .tuple => |tuple| blk: {
                 var result: Behavior = .copy;
@@ -247,13 +264,17 @@ pub const Facts = struct {
                 break :blk if (n.w0 | n.w1 | n.w2 | n.w3 == 0) .move else .drop;
             },
             .alias => |alias| blk: {
-                if (alias.kind == .opaque_ or alias.kind == .inherent) return null;
+                if (alias.kind == .inherent) return null;
                 var concrete = v;
                 if ((try solver.normalize(&concrete)).status != .yes) return null;
                 // The body checker owes for naming the type. Here only a proof of `Copy` counts.
                 solver.table.owed.shrinkRetainingCapacity(debts);
                 if (concrete != v) break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
-                if (alias.kind != .projection or !ts.flags(v).has_param) return null;
+                switch (alias.kind) {
+                    .projection => if (!ts.flags(v).has_param and !try namesOpaque(solver.table.a, ts, v)) return null,
+                    .opaque_ => {},
+                    .inherent, .free => return null,
+                }
                 break :blk try abstract(solver, v) orelse return null;
             },
             .adt => blk: {
@@ -274,7 +295,13 @@ pub const Facts = struct {
                     break :blk if (mode == .drop) try f.generic(solver, v, depth) else mode;
                 }
                 const args = try ts.list(&.{.of(.ty, v)});
-                if (try solver.selectImpl(copy, args) != null) break :blk .copy;
+                // `impl Copy for S<'static>` copies only some of these values. What finding the type itself
+                // owes is not counted: the body's own check has that.
+                const debts = solver.table.owed.items.len;
+                if (try solver.selectImpl(copy, args) != null) {
+                    if (solver.table.owed.items.len != debts) return null;
+                    break :blk .copy;
+                }
                 const needs = try types.select.needsDrop(solver, v);
                 // A struct that owes a teardown for a field ends field by field too.
                 const owes = comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db");
@@ -291,12 +318,28 @@ pub const Facts = struct {
             },
             else => return null,
         };
-        // `impl Copy for S<'static>` copies only some of these values.
-        if (mode == .copy and solver.table.owed.items.len != debts) return null;
         try f.behavior.put(solver.table.a, v, mode);
         return mode;
     }
 };
+
+fn namesOpaque(a: std.mem.Allocator, ts: ty.Types, t: ty.Ty) !bool {
+    var walk: struct {
+        ts: ty.Types,
+        a: std.mem.Allocator,
+        seen: IdMap(ty.Ty, void) = .empty,
+        found: bool = false,
+
+        pub fn visit(w: *@This(), v: ty.Ty) anyerror!ty.Ty {
+            if (w.found or !w.ts.flags(v).has_alias or (try w.seen.getOrPut(w.a, v)).found_existing) return v;
+            const k = w.ts.get(v);
+            if (k == .alias and k.alias.kind == .opaque_) w.found = true else _ = try types.fold.mapChildren(w.ts, v, w);
+            return v;
+        }
+    } = .{ .ts = ts, .a = a };
+    _ = try walk.visit(t);
+    return walk.found;
+}
 
 // Only an explicit positive bound licenses a copy before monomorphization.
 // Region erasure must not turn a lifetime-specific bound into a blanket one.
@@ -350,17 +393,17 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     for (t.closures) |closure| for (closure.captures) |capture| {
         _ = try facts.classify(&solver, capture.ty, 0);
     };
+    if (t.closures.len != 0) {
+        const mutable = try a.alloc(bool, h.locals.len);
+        @memset(mutable, false);
+        for (h.pats) |p| if (p == .bind) {
+            mutable[@backingInt(p.bind.local)] = p.bind.mode.is_mut;
+        };
+        facts.mutable = mutable;
+    }
     for (h.exprs, 0..) |node, i| if (node == .closure and ts.tag(t.expr_ty[i]) == .coroutine) {
         switch (node.closure.kind) {
             .async_block, .gen_block => {
-                if (facts.mutable.len == 0 and h.locals.len != 0) {
-                    const mutable = try a.alloc(bool, h.locals.len);
-                    @memset(mutable, false);
-                    for (h.pats) |p| if (p == .bind) {
-                        mutable[@backingInt(p.bind.local)] = p.bind.mode.is_mut;
-                    };
-                    facts.mutable = mutable;
-                }
                 try facts.behavior.put(a, t.expr_ty[i], .move);
             },
             else => return error.GapCoroutineKind,
@@ -400,6 +443,16 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         const owner = if (node == .struct_) blk: {
             const k = ts.get(value);
             if (k != .adt) return error.GapRecordType;
+            if (node.struct_.base == .value) {
+                const fields = (try q.adt(k.adt.def)).variants[0].fields;
+                const row = try a.alloc(ty.Ty, fields.len);
+                for (fields, row) |field, *ft| {
+                    ft.* = try types.fold.erase(ts, try types.fold.subst(ts, try q.typeOf(field), k.adt.args));
+                    if (ts.flags(ft.*).has_alias) _ = try solver.normalize(ft);
+                    _ = try facts.classify(&solver, ft.*, 0);
+                }
+                try facts.updates.put(a, i, row);
+            }
             if (node.struct_.base == .rest) {
                 const fields = (try q.adt(k.adt.def)).variants[0].fields;
                 const row = try a.alloc(?g.Operand, fields.len);
@@ -458,7 +511,8 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     };
     for (t.resolution) |r| if (r == .item) switch (q.kind(r.item.def)) {
         .static => {
-            if (q.attrs(r.item.def).len != 0) return error.GapStaticAttributes;
+            // A borrow of it does not live forever.
+            if (@import("../../items/data.zig").hasAttribute(q, r.item.def, "thread_local")) return error.GapThreadLocal;
             const node = q.node(r.item.def);
             if (node != .item_static) return error.GapStaticOrigin;
             try facts.statics.put(a, r.item.def, if (node.item_static.flags.is_mut) .mut else .not);
@@ -466,8 +520,84 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         .const_, .assoc_const => try facts.constants.put(a, r.item.def, {}),
         else => {},
     };
+    for (h.exprs) |node| {
+        if (node != .borrow or node.borrow.raw) continue;
+        const e = node.borrow.value;
+        const empty = h.exprs[@backingInt(e)] == .array and h.exprs[@backingInt(e)].array.len == 0;
+        if (node.borrow.mutability == .mut and !empty) continue;
+        if (h.exprs[@backingInt(e)] == .lit or !constant(&facts, ts, h, t, e)) continue;
+        if (try inert(&facts, &solver, h, t, e)) try facts.promoted.put(a, e, {});
+    }
     facts.linear = try .collect(&solver, &facts.behavior, t.resolution, h.owner, output, t.local_ty);
     return facts;
+}
+
+/// Whether a value is made of literals and constants alone, so that making it
+/// cannot fail and depends on nothing around it.
+fn constant(facts: *const Facts, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, e: hir.Expr) bool {
+    const i = @backingInt(e);
+    const item: ?ids.Def = if (t.resolution[i] == .item) t.resolution[i].item.def else null;
+    for (t.adjusts[t.adjust_at[i]..t.adjust_at[i + 1]]) |x| switch (x.kind) {
+        .reify_fn, .unsafe_fn => return h.exprs[i] == .path,
+        .deref => |via| if (via != null) return false,
+        .borrow => |b| if (b.mutability == .mut) return false,
+        .unsize => {},
+        else => return false,
+    };
+    const list = switch (h.exprs[i]) {
+        .lit => return true,
+        .path => {
+            if (facts.constructors.contains(item orelse return false)) return true;
+            if (!facts.constants.contains(item.?)) return false;
+            // The checker does not relate a promoted value to the regions of a constant's arguments.
+            for (ts.items(t.resolution[i].item.args)) |arg| {
+                if ((@import("../../body/check/closure.zig").erasedRegions(ts, arg.term()) catch 1) != 0) return false;
+            }
+            return true;
+        },
+        .unary => |u| return item == null and u.op == .neg and h.exprs[@backingInt(u.value)] == .lit and constant(facts, ts, h, t, u.value),
+        .repeat => |r| return constant(facts, ts, h, t, r.value),
+        .borrow => |b| return !b.raw and b.mutability == .not and constant(facts, ts, h, t, b.value),
+        .array, .tuple => |r| h.list(r),
+        .call => |c| blk: {
+            const at = @backingInt(c.callee);
+            if (h.exprs[at] != .path or t.resolution[at] != .item or !facts.constructors.contains(t.resolution[at].item.def)) return false;
+            break :blk h.list(c.args);
+        },
+        .struct_ => |x| {
+            const ctor = facts.constructors.get(item orelse return false) orelse return false;
+            if (x.base != .none or ctor.overlay) return false;
+            for (h.list(x.fields)) |f| if (!constant(facts, ts, h, t, f.value)) return false;
+            return true;
+        },
+        else => return false,
+    };
+    for (list) |x| if (!constant(facts, ts, h, t, x)) return false;
+    return true;
+}
+
+/// Whether this value owes no drop and holds nothing that a shared reference can write.
+fn inert(facts: *Facts, solver: anytype, h: *const hir.Body, t: *const typed.Typed, e: hir.Expr) anyerror!bool {
+    const i = @backingInt(e);
+    switch (h.exprs[i]) {
+        .array, .tuple => |r| {
+            for (h.list(r)) |x| if (!try inert(facts, solver, h, t, x)) return false;
+            return true;
+        },
+        else => {},
+    }
+    const v = t.expr_ty[i];
+    const mode = try facts.classify(solver, v, 0);
+    if (mode != null and mode != .drop and try frozen(solver, v)) return true;
+    // A variant without fields holds nothing, whatever the others hold.
+    return h.exprs[i] == .path and t.resolution[i] == .item and facts.constructors.contains(t.resolution[i].item.def) and solver.ts.tag(v) == .adt and !facts.destructors.contains(v);
+}
+
+/// No write can go through a shared reference to a value of this type.
+fn frozen(solver: anytype, v: ty.Ty) !bool {
+    if (solver.ts.tag(v) == .prim) return true;
+    const lang = solver.q.lang(.freeze) orelse return solver.q.lang(.unsafe_cell) == null;
+    return (try solver.require(lang, v)).status == .yes;
 }
 
 pub fn arguments(s: anytype, exprs: []const hir.Expr) anyerror!g.Range {
@@ -555,9 +685,8 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
                 try s.operands.append(s.a, value);
                 break :blk .{ .start = @intCast(s.operands.items.len - 1), .len = 1 };
             }
-            if (x.base == .value) return error.GapRecordUpdate;
             const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
-            const count: u32 = if (x.base == .rest) @intCast(ctor.count) else x.fields.len;
+            const count: u32 = if (x.base != .none) @intCast(ctor.count) else x.fields.len;
             _ = try std.math.add(u32, at, count);
             const slots = try s.operands.addManyAsSlice(s.a, count);
             if (x.base == .rest) for (s.facts.defaults.get(i) orelse return error.MissingDefaultFields, slots) |op, *slot| {
@@ -570,12 +699,23 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
                 const value = try s.operand(field.value);
                 s.operands.items[at + j] = value;
             }
+            if (x.base == .value) {
+                const row = s.facts.updates.get(i) orelse return error.GapRecordUpdate;
+                const written = try s.a.alloc(bool, row.len);
+                @memset(written, false);
+                for (s.h.list(x.fields)) |field| written[s.facts.field_index.get(.{ .def = item, .name = field.name }).?] = true;
+                const base = try @import("adjust.zig").borrowed(s, x.base.value);
+                for (row, written, 0..) |ft, done, j| if (!done) {
+                    const value = try s.read(ft, try s.project(base, .{ .field = .{ .index = @intCast(j), .ty = ft } }));
+                    s.operands.items[at + j] = value;
+                };
+            }
             break :blk .{ .start = at, .len = count };
         },
         else => return false,
     };
     if (active == null and fields.len != ctor.count) return error.GapConstructorArity;
-    const kind: g.Aggregate = .{ .adt = .{ .def = ctor.owner, .args = t.adt.args, .variant = ctor.index, .active_field = active } };
+    const kind: g.Aggregate = .{ .adt = .{ .def = ctor.owner, .args = t.adt.args, .variant = ctor.index, .active_field = active, .written = s.annotations.of(index) } };
     try s.assign(dest, .{ .aggregate = .{ .kind = kind, .fields = fields } }, s.h.expr_origins[i]);
     return true;
 }

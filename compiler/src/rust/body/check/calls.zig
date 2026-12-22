@@ -49,7 +49,7 @@ pub fn environment(c: anytype) !T {
                 try list.append(c.a, .of(.ty, pred));
                 d = parent;
             },
-            .impl, .fn_, .assoc_fn => d = parent,
+            .impl, .fn_, .assoc_fn, .anon_const => d = parent,
             else => break,
         }
     } else return error.PredicateParentDepth;
@@ -297,8 +297,10 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             const tr = c.q.parent(p.def) orelse return error.MissingProjectionParent;
             const n = (try c.q.generics(tr)).count();
             // Without the trait there is no value to disagree with.
-            const bound = try s.traitGoal(tr, try c.ts.list(c.ts.items(p.args)[0..n]));
-            const missing = p.regions == 0 and (try s.prove(bound)).status == .no;
+            var goal = c.ts.get(try s.traitGoal(tr, try c.ts.list(c.ts.items(p.args)[0..n]))).is_trait;
+            goal.regions = p.regions;
+            const bound = try c.ts.make(.{ .is_trait = goal });
+            const missing = (try s.prove(bound)).status == .no;
             return if (missing) c.fault(g.at, .unsatisfied_bound, bound, failed) else c.fault(g.at, .projection_mismatch, g.pred, failed);
         },
         .overflow => return error.ObligationOverflow,
@@ -361,17 +363,7 @@ fn expand(c: anytype, s: anytype) !void {
         goals.clearRetainingCapacity();
         const mark = c.table.owed.items.len;
         defer place(c, mark, g.at);
-        const goal = switch (try unstuck(c, s, g)) {
-            .open => |deferred| {
-                slot.state = .done;
-                w.live -= 1;
-                try c.pending.append(c.a, .{ .at = g.at, .pred = deferred });
-                continue;
-            },
-            .rigid => |p| p,
-            .stuck => continue,
-        };
-        const found = try s.expand(goal, &goals) orelse continue;
+        const found = try s.expand(g.pred, &goals) orelse if (try s.split(g.pred, &goals)) solver.Expansion{} else continue;
         slot.state = .done;
         w.live -= 1;
         for (goals.items) |pred| try c.pending.append(c.a, .{ .at = g.at, .pred = try fold.eraseFree(c.ts, pred) });
@@ -379,32 +371,6 @@ fn expand(c: anytype, s: anytype) !void {
         const actual = try deferProjections(c, g.at, try fold.eraseFree(c.ts, value));
         const wanted = try deferProjections(c, g.at, found.expected);
         if (!try eq(&c.table, actual, wanted)) return c.fault(g.at, .projection_mismatch, g.pred, .err);
-    }
-}
-
-/// A stalled goal whose aliases are ones that nothing here defines. Each alias
-/// that waits for a variable becomes a variable and a goal of its own, so that
-/// the rest of the goal can teach it.
-fn unstuck(c: anytype, s: anytype, g: Goal) !union(enum) { rigid: T, open: T, stuck } {
-    const pred = try c.table.resolve(g.pred);
-    var kind = c.ts.get(pred);
-    switch (kind) {
-        inline .is_trait, .is_projection => |*p| {
-            if (!c.ts.flags(p.args).has_alias) return .{ .rigid = pred };
-            // A variable can stand for no lifetime of the goal's binder.
-            if (p.regions != 0 or c.ts.tag(c.table.shallow(c.ts.items(p.args)[0].term())) == .infer) return .stuck;
-            var args = p.args;
-            const answer = try s.normalize(&args);
-            switch (answer.status) {
-                .yes => p.args = try c.table.resolve(args),
-                .ambiguous => p.args = try deferProjections(c, g.at, p.args),
-                .no => return .stuck,
-                .overflow => return error.ObligationOverflow,
-            }
-            const now = try c.ts.make(kind);
-            return if (answer.status == .yes) .{ .rigid = now } else .{ .open = now };
-        },
-        else => return .{ .rigid = pred },
     }
 }
 
@@ -469,12 +435,25 @@ pub fn signature(c: anytype, def: Def, args: T) !T {
     return fold.erase(c.ts, try fold.subst(c.ts, s.sig, args));
 }
 
+/// The pointer that a function item becomes. It keeps the function's own binder.
+pub fn pointer(c: anytype, def: Def, args: T) !T {
+    const s = try c.q.signature(def);
+    return fold.erase(c.ts, try c.ts.make(.{ .fn_ptr = .{ .regions = s.regions, .sig = try fold.subst(c.ts, s.sig, args) } }));
+}
+
 pub fn deferProjections(c: anytype, at: Expr, term: T) !T {
     if (!c.ts.flags(term).has_alias) return term;
     const relate = @import("../../types/relate.zig");
     var obligations: std.ArrayList(relate.Deferred) = .empty;
     defer obligations.deinit(c.a);
-    const result = try relate.generalize(&c.table, term, &obligations);
+    const result = relate.generalize(&c.table, term, &obligations, .refuse) catch |err| blk: {
+        if (err != error.EscapingAliasBinder) return err;
+        var value = term;
+        var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
+        // A value that still waits for a variable has no place to go to: this stays a named gap.
+        if ((try s.normalize(&value)).status != .yes) return err;
+        break :blk try relate.generalize(&c.table, value, &obligations, .keep);
+    };
     for (obligations.items) |o| {
         const alias = switch (c.ts.get(o.alias)) {
             .alias => |a| a,
@@ -502,6 +481,8 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
     const all = c.ts.items(s.tys);
     if (all.len == 0) return error.EmptySignature;
     const out = all[all.len - 1].term();
+    const outside = @as(usize, @intFromBool(receiver)) + hidden;
+    if (all.len - 1 < outside) return c.fault(e, .argument_count, .err, .err);
     const inputs = all[@intFromBool(receiver) .. all.len - 1 - hidden];
     if (if (s.flags.variadic) args.len < inputs.len else args.len != inputs.len)
         return c.fault(e, if (s.flags.variadic) .variadic_argument_count else .argument_count, .err, .err);
@@ -847,7 +828,7 @@ fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick) !
     };
     if (overloaded and (p.step == .mutable or (p.step == .value and kind == .ref and kind.ref.mutability == .mut))) try @import("operator.zig").makeMutable(c, x.receiver, chain[0], start);
     const m = try assoc.attempt(c, s, e, p.target, p.candidate, true, true) orelse return error.MethodProbeChanged;
-    if (x.args_generic) |syntax| try assoc.explicit(c, e, p.candidate.item, m.args, syntax);
+    if (x.args_generic) |syntax| try c.annotate(try assoc.explicit(c, e, p.candidate.item, m.args, syntax), .{ .args = e });
     switch (p.step) {
         .value => if (kind == .ref) {
             try c.adjust(x.receiver, .{ .deref = null }, kind.ref.ty);
@@ -964,9 +945,17 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
         adjusted: [2]typed.Kind = undefined,
         n: usize = 0,
         input: T,
+        ty_nodes: []const T = &.{},
         pub fn written(_: *@This(), _: hir.TyNode, _: @FieldType(typed.Typed.Annotation, "on")) !T {
             return error.UnexpectedAnnotation;
         }
+        pub fn lowered(_: *@This(), _: hir.TyNode) !T {
+            return error.UnexpectedAnnotation;
+        }
+        pub fn lifetime(_: *@This(), _: @import("../../names/defs.zig").Place) !T {
+            return error.UnexpectedAnnotation;
+        }
+        pub fn annotate(_: *@This(), _: T, _: @FieldType(typed.Typed.Annotation, "on")) !void {}
         pub fn expr(c: *@This(), _: Expr, _: ?T) anyerror!T {
             return c.input;
         }

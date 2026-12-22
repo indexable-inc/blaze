@@ -35,7 +35,7 @@ pub const Enum = struct {
         for (adt.variants, variants) |variant, *types| {
             if (variant.discriminant == .explicit) explicit = true;
             const elems = try cache.arena.alloc(ty.Ty, variant.fields.len);
-            for (variant.fields, elems) |id, *out| out.* = try @import("../types/fold.zig").erase(ts, try cache.fieldType(id, a.args));
+            for (variant.fields, elems) |id, *out| out.* = try @import("../types/fold.zig").eraseAll(ts, try cache.fieldType(id, a.args));
             types.* = elems;
         }
         var result: Enum = .{ .count = @intCast(variants.len), .variants = variants, .info = try cache.get(t) };
@@ -92,6 +92,12 @@ pub const Enum = struct {
     pub fn value(e: Enum, index: u128) !u128 {
         if (index >= e.count) return error.InvalidVariant;
         return if (e.values.len == 0) index else @bitCast(e.values[@intCast(index)]);
+    }
+    /// The variant that `value` gives these bits.
+    pub fn variantOf(e: Enum, bits: u128) !u32 {
+        if (e.values.len == 0) return if (bits < e.count) @intCast(bits) else error.InvalidDiscriminant;
+        for (e.values, 0..) |v, i| if (@as(u128, @bitCast(v)) == bits) return @intCast(i);
+        return error.InvalidDiscriminant;
     }
     /// Whether the tag's bytes sign-extend to the declared values.
     fn signed(e: Enum) bool {
@@ -225,7 +231,7 @@ pub fn evalSet(frame: *eval.Frame, dest: eval.Slot, index: u32) !void {
     const e = try get(frame.table, dest.t);
     const bits = try e.encoded(index) orelse return;
     const home = e.tagHome(ssa.NONE);
-    try frame.mem.write(try frame.mem.offset(dest.address, home.offset), home.size, home.size, bits);
+    try frame.mem.write(try frame.mem.offset(dest.address, home.offset), home.size, dest.by(home.size), bits);
 }
 pub fn evalAggregate(frame: *eval.Frame, dest: eval.Slot, e: Enum, ag: @FieldType(g.Rvalue, "aggregate")) !void {
     _ = try e.fields(frame.ts, dest.t, frame.body, ag);
@@ -239,7 +245,7 @@ pub fn evalDiscriminant(frame: *eval.Frame, s: eval.Slot) !u128 {
         .none => return if (e.count == 0) 0 else e.value(0),
         .single => |only| return e.value(only),
         .direct => |width| {
-            const v = try frame.mem.read(s.address, width, width);
+            const v = try frame.mem.read(s.address, width, s.by(width));
             if (e.values.len == 0) return if (v < e.count) v else error.InvalidDiscriminant;
             for (e.values) |declared| {
                 const bits: u128 = @bitCast(declared);
@@ -248,7 +254,7 @@ pub fn evalDiscriminant(frame: *eval.Frame, s: eval.Slot) !u128 {
             return error.InvalidDiscriminant;
         },
         .niche => |n| {
-            const bits = frame.mem.read(try frame.mem.offset(s.address, @intCast(n.offset)), n.width, n.width) catch |err| {
+            const bits = frame.mem.read(try frame.mem.offset(s.address, @intCast(n.offset)), n.width, s.by(n.width)) catch |err| {
                 // Only the payload can hold an address.
                 if (err != error.PointerAsInteger) return err;
                 return n.payload;
@@ -266,6 +272,9 @@ const Database = struct {
     elem: ty.Ty,
     pub fn adt(db: *const Database, _: Def) !*const items.Adt {
         return &db.def;
+    }
+    pub fn unsizedTail(_: *const Database, _: Def) !bool {
+        return false;
     }
     pub fn typeOf(db: *const Database, _: Def) !ty.Ty {
         return db.elem;

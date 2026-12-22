@@ -1,0 +1,10 @@
+#!/bin/bash
+# Return when this Mac has mains power: heavy work waits here instead of draining the battery. BATTERY=1 goes on anyway.
+# Everywhere else it returns at once. Called by tools/bin/zig, fast.sh, round.sh and gate.sh.
+[ -z "$BATTERY" ] && command -v pmset >/dev/null || exit 0
+told=
+while pmset -g batt | head -1 | /usr/bin/fgrep -q 'Battery Power'; do
+  [ -n "$told" ] || echo "mains: on battery, waiting for power before heavy work (BATTERY=1 to go on)" >&2
+  told=1
+  sleep 20
+done

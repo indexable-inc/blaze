@@ -70,14 +70,18 @@ pub fn vtable(s: anytype, object: Term) ![]Slot {
         .dynamic => |d| d,
         else => return error.ExpectedObject,
     };
-    if (d.regions != 0) return error.HigherRankedObject;
     const a = s.table.a;
+    // Every `for<'a>` of the object shares one table.
+    const erased = try a.alloc(ty.Arg, d.regions);
+    defer a.free(erased);
+    @memset(erased, .of(.region, .re_erased));
+    const preds = if (d.regions == 0) d.preds else try fold.open(s.ts, d.preds, try s.ts.list(erased));
     var b: Builder = .{ .a = a };
     defer b.visited.deinit(a);
     errdefer b.slots.deinit(a);
     try b.slots.appendSlice(a, &.{ .drop, .size, .alignment });
     var principal = false;
-    for (s.ts.items(d.preds)) |pred| {
+    for (s.ts.items(preds)) |pred| {
         switch (s.ts.get(pred.term())) {
             .exists_trait => |p| {
                 if (principal) return error.MultiplePrincipalTraits;
@@ -175,7 +179,8 @@ fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerr
         .alias => {
             if (comptime !@hasDecl(@TypeOf(s.*), "normalize")) return error.UnnormalizedDropType;
             var concrete = t;
-            if ((try s.normalize(&concrete)).status != .yes or concrete == t) return error.UnnormalizedDropType;
+            if ((try s.normalize(&concrete)).status != .yes) return error.UnnormalizedDropType;
+            if (concrete == t) return if (ts.get(t).alias.kind == .opaque_) true else error.UnnormalizedDropType;
             return dropInner(s, concrete, seen, depth + 1);
         },
         else => return error.NonConcreteDropType,

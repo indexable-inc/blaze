@@ -14,19 +14,21 @@ const convention = @import("../../ir/ssa/convention.zig");
 
 pub const atomic = @import("atomic.zig");
 const vectors = @import("vectors.zig");
-pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance };
-pub const Binding = union(enum) { simple: Op, atomic: atomic.Spec, vector: vectors.Op };
+pub const transfer = @import("transfer.zig");
+const measure = @import("measure.zig");
+pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, volatile_load, volatile_store, unaligned_volatile_load, unaligned_volatile_store, value_size, value_alignment };
+pub const Binding = union(enum) { simple: Op, atomic: atomic.Spec, vector: vectors.Op, transfer: transfer.Spec };
 pub const Table = struct {
     entries: IdMap(Ty, Binding) = .empty,
     pub const empty: Table = .{};
-    pub fn bind(self: *Table, a: std.mem.Allocator, t: Ty, binding: Binding) !void {
-        try self.entries.put(a, t, binding);
-    }
     pub fn put(self: *Table, a: std.mem.Allocator, t: Ty, op: Op) !void {
         try self.entries.put(a, t, .{ .simple = op });
     }
     pub fn putAtomic(self: *Table, a: std.mem.Allocator, t: Ty, spec: atomic.Spec) !void {
         try self.entries.put(a, t, .{ .atomic = spec });
+    }
+    pub fn bind(self: *Table, a: std.mem.Allocator, t: Ty, binding: Binding) !void {
+        try self.entries.put(a, t, binding);
     }
     pub fn contains(self: *const Table, t: Ty) bool {
         return self.entries.contains(t);
@@ -96,6 +98,7 @@ fn rotation(result: Ty, x: Ty, n: Ty) !void {
 pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void {
     if (binding == .atomic) return atomic.emit(c, binding.atomic, dest, args);
     if (binding == .vector) return vectors.emit(c, binding.vector, dest, args);
+    if (binding == .transfer) return transfer.emit(c, binding.transfer, args);
     const op = binding.simple;
     switch (op) {
         .caller_location => {
@@ -117,6 +120,16 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
                 break :blk if (signed) try b.asr(bytes, by) else try b.lsr(bytes, by);
             } else if (signed) try b.sdiv(bytes, try b.constU64(size)) else try b.udiv(bytes, try b.constU64(size)));
         },
+        .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store => {
+            const values = @import("values.zig");
+            if (args.len == 0) return error.CallArity;
+            const elem = try accessed(c.ts, c.records, op, dest.t, args.len, try c.operandType(args[0]), if (args.len == 2) try c.operandType(args[1]) else dest.t);
+            const ptr = try c.operand(args[0]);
+            const aligned = op == .volatile_load or op == .volatile_store;
+            if (loads(op)) try values.readVolatile(c, dest, ptr, aligned) else try values.writeVolatile(c, elem, ptr, args[1], aligned);
+        },
+        .value_size => try measure.emit(c, .size, dest, args),
+        .value_alignment => try measure.emit(c, .alignment, dest, args),
         .va_arg => {
             if (args.len != 0) return error.CallArity;
             try next(c, dest);
@@ -140,10 +153,22 @@ fn counted(ts: @import("../types/ty.zig").Types, records: ?*const @import("recor
     return @import("arrays.zig").element(ts, records, x);
 }
 
+fn loads(op: Op) bool {
+    return op == .volatile_load or op == .unaligned_volatile_load;
+}
+
+fn accessed(ts: @import("../types/ty.zig").Types, records: ?*const @import("records.zig").Table, op: Op, result: Ty, count: usize, pointer: Ty, value: ?Ty) !Ty {
+    if (count != @as(usize, if (loads(op)) 1 else 2)) return error.CallArity;
+    const elem = try @import("arrays.zig").element(ts, records, pointer);
+    if ((value orelse elem) != elem or (!loads(op) and (result != Ty.unit or ts.get(pointer).ptr.mutability != .mut))) return error.PointerTypeMismatch;
+    return elem;
+}
+
 pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const g.Operand) !void {
     if (binding == .atomic) return atomic.evaluate(f, binding.atomic, dest, args);
     // A body for the evaluator has its lanes spelled out.
     if (binding == .vector) return error.InvalidVectorEvaluation;
+    if (binding == .transfer) return transfer.evaluate(f, binding.transfer, args);
     const op = binding.simple;
     switch (op) {
         .caller_location => return error.GapCallerLocation,
@@ -153,14 +178,32 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             const x = try f.pointerOperand(args[0]);
             const y = try f.pointerOperand(args[1]);
             const size = (try f.shape(try counted(f.ts, f.table, dest.t, x.t, y.t))).size;
-            const p = try f.mem.readPointer(x.address, 8);
-            const q = try f.mem.readPointer(y.address, 8);
+            const p = try f.mem.readPointer(x.address, x.by(8));
+            const q = try f.mem.readPointer(y.address, y.by(8));
             if (p.id != q.id) return error.UnrelatedPointers;
             const bytes = @as(i128, p.offset) - q.offset;
             if (size == 0 or @rem(bytes, size) != 0 or (bytes < 0 and dest.t == Ty.prim(.usize))) return error.InvalidPointerDistance;
             const n: i64 = @intCast(@divExact(bytes, size));
             try f.write(dest, @as(u64, @bitCast(n)));
         },
+        .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store => {
+            if (args.len == 0) return error.CallArity;
+            const x = try f.pointerOperand(args[0]);
+            // An assignment checks the type of a stored value.
+            const elem = try accessed(f.ts, f.table, op, dest.t, args.len, x.t, if (loads(op)) dest.t else null);
+            const at = try f.mem.readPointer(x.address, x.by(8));
+            try f.consume(args[0], x);
+            const info = try f.shape(elem);
+            const alignment = if (op == .volatile_load or op == .volatile_store) info.alignment else 1;
+            try f.charge(info.size);
+            if (loads(op)) return f.mem.copy(dest.address, at, info.size, dest.by(alignment), false);
+            const value: eval.Slot = .{ .address = try f.mem.alloc(f.a, info.size, info.alignment), .t = elem };
+            try f.assign(value, .{ .use = args[1] });
+            try f.mem.copy(at, value.address, info.size, alignment, false);
+            try f.mem.free(value.address);
+        },
+        .value_size => try measure.evaluate(f, .size, dest, args),
+        .value_alignment => try measure.evaluate(f, .alignment, dest, args),
         .va_arg => {
             if (args.len != 0) return error.CallArity;
             const values = f.varargs orelse return error.MissingVariadicFrame;
@@ -227,7 +270,7 @@ fn evalLanes(f: *eval.Frame, op: Op, dest: eval.Slot, args: []const g.Operand) !
     for (bytes[0..n], 0..) |*v, i| v.* = @intCast(try f.mem.read(try f.mem.offset(src.address, @intCast(i)), 1, 1));
     try f.consume(args[0], src);
     if (op == .widen_add_pairs) {
-        for (0..8) |i| try f.mem.write(try f.mem.offset(dest.address, @intCast(i * 2)), 2, 2, @as(u16, bytes[2 * i]) + bytes[2 * i + 1]);
+        for (0..8) |i| try f.mem.write(try f.mem.offset(dest.address, @intCast(i * 2)), 2, dest.by(2), @as(u16, bytes[2 * i]) + bytes[2 * i + 1]);
     } else {
         var result: u32 = 0;
         for (bytes, 0..) |byte, i| result |= @as(u32, byte >> 7) << @intCast(i);

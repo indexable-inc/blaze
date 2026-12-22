@@ -135,22 +135,22 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         const target = c.ts.get(y.fn_ptr.sig).sig;
         var actual = c.ts.get(cl.signature.sig).sig;
         actual.flags.is_unsafe = target.flags.is_unsafe;
-        if (y.fn_ptr.regions != cl.signature.regions or !try eq(&c.table, try c.ts.make(.{ .sig = actual }), y.fn_ptr.sig)) return c.fault(e, .mismatched_types, a, b);
+        if ((cl.signature.regions == 0 and y.fn_ptr.regions != 0) or !try eq(&c.table, try c.ts.make(.{ .sig = actual }), try fold.erase(c.ts, y.fn_ptr.sig))) return c.fault(e, .mismatched_types, a, b);
         try c.adjust(e, .{ .closure_fn = .{ .is_unsafe = target.flags.is_unsafe } }, b);
         return b;
     }
     if (x == .fn_def and y == .fn_ptr) {
-        const sig = try c.q.signature(x.fn_def.def);
-        const actual = try fold.erase(c.ts, try fold.subst(c.ts, sig.sig, x.fn_def.args));
-        const reified = try c.ts.make(.{ .fn_ptr = .{ .regions = sig.regions, .sig = actual } });
+        const reified = try calls.pointer(c, x.fn_def.def, x.fn_def.args);
         try c.adjust(e, .reify_fn, reified);
         return coerce(c, e, reified, b);
     }
     if (x == .fn_ptr and y == .fn_ptr) {
-        var sig = c.ts.get(x.fn_ptr.sig).sig;
-        if (!sig.flags.is_unsafe and c.ts.get(y.fn_ptr.sig).sig.flags.is_unsafe) {
-            sig.flags.is_unsafe = true;
-            if (try eq(&c.table, try c.ts.make(.{ .fn_ptr = .{ .regions = x.fn_ptr.regions, .sig = try c.ts.make(.{ .sig = sig }) } }), b)) {
+        var sig = c.ts.get(try fold.erase(c.ts, x.fn_ptr.sig)).sig;
+        const widens = !sig.flags.is_unsafe and c.ts.get(y.fn_ptr.sig).sig.flags.is_unsafe;
+        // `for<'a> fn(&'a u8)` serves as `fn(&'static u8)`. Flow asks whether the binders allow it.
+        if (widens or x.fn_ptr.regions != y.fn_ptr.regions) {
+            sig.flags.is_unsafe = sig.flags.is_unsafe or widens;
+            if (try eq(&c.table, try c.ts.make(.{ .sig = sig }), try fold.erase(c.ts, y.fn_ptr.sig))) {
                 try c.adjust(e, .unsafe_fn, b);
                 return b;
             }
@@ -195,7 +195,15 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             return b;
         }
     }
-    if (x == .ref and y == .ref and (c.ts.tag(c.table.shallow(x.ref.ty)) == .adt or c.ts.tag(c.table.shallow(x.ref.ty)) == .param or c.ts.tag(c.table.shallow(y.ref.ty)) == .adt)) return operator.coerceReference(c, e, a, b);
+    if (x == .ref and y == .ref) {
+        // `&&String` reaches `&str` too.
+        var inner = c.table.shallow(x.ref.ty);
+        while (c.ts.tag(inner) == .ref) inner = c.table.shallow(c.ts.get(inner).ref.ty);
+        switch (c.ts.tag(inner)) {
+            .adt, .param, .dynamic => return operator.coerceReference(c, e, a, b),
+            else => if (c.ts.tag(c.table.shallow(y.ref.ty)) == .adt) return operator.coerceReference(c, e, a, b),
+        }
+    }
     const hides = (x == .alias and x.alias.kind == .opaque_) or (y == .alias and y.alias.kind == .opaque_);
     if (x == .adt or y == .adt or hides) return error.UserCoercion;
     if (!settled and (c.ts.flags(a).has_alias or c.ts.flags(b).has_alias)) return error.UserCoercion;
@@ -320,7 +328,8 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         .tuple => |r| {
             const xs = c.b.list(r);
             const args = try c.a.alloc(ty.Arg, xs.len);
-            const hints: []const ty.Arg = if (hint != null and hint.? == .tuple) c.ts.items(hint.?.tuple.elems) else &.{};
+            const known = if (expected != null and hint.? != .tuple) c.ts.get(try calls.known(c, expected.?)) else hint;
+            const hints: []const ty.Arg = if (known != null and known.? == .tuple) c.ts.items(known.?.tuple.elems) else &.{};
             for (xs, args, 0..) |child, *arg, i| arg.* = .of(.ty, try c.expr(child, if (hints.len == xs.len) hints[i].term() else null));
             return c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(args) } });
         },
@@ -371,7 +380,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 var context: @import("../../items/context.zig").Context = .{};
                 break :blk try @import("../../items/lower.zig").constant(c.q, c.b.owner, &context, place_.node, .usize);
             };
-            const len = try @import("opaque.zig").constants(c, raw);
+            const len = try @import("opaque.zig").declared(c, raw);
             const elem = try c.expr(x.value, if (hint != null and hint.? == .array) hint.?.array.elem else null);
             return c.ts.make(.{ .array = .{ .elem = elem, .len = len } });
         },
@@ -543,9 +552,7 @@ pub fn validate(c: anytype) !void {
                     }
                     if (left == .fn_def and (integer(to) or right == .ptr)) {
                         if (right == .ptr and !try knownThin(c, right.ptr.ty)) return c.fault(e, .invalid_cast, a, b);
-                        const sig = try c.q.signature(left.fn_def.def);
-                        const reified = try c.ts.make(.{ .fn_ptr = .{ .regions = sig.regions, .sig = try calls.signature(c, left.fn_def.def, left.fn_def.args) } });
-                        try c.adjust(x.value, .reify_fn, reified);
+                        try c.adjust(x.value, .reify_fn, try calls.pointer(c, left.fn_def.def, left.fn_def.args));
                         continue;
                     }
                     if ((left == .ptr or left == .ref) and right == .ptr) {

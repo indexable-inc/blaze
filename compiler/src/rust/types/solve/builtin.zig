@@ -37,9 +37,12 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             else => return null,
         };
         if (lang != .@"fn" and lang != .fn_once and lang != .fn_mut) return null;
-        // No closure is const yet, and a pointer forgets what it points to.
-        if (k != .fn_def) return null;
-        const answer = try constItem(s, k.fn_def.def, k.fn_def.args, p.is_trait.constness, goal);
+        const answer = switch (k) {
+            .fn_def => |f| try constItem(s, f.def, f.args, p.is_trait.constness, goal),
+            .closure => |c| if ((try s.closure(c.def)).signature.constness == .const_) try constClosure(s, c.def, c.args, p.is_trait.constness) else return null,
+            // A pointer forgets what it points to.
+            else => return null,
+        };
         return if (answer.status == .yes) callable(s, lang.?, k, goal, args) else answer;
     }
     if (lang) |item| switch (item) {
@@ -145,7 +148,7 @@ fn tail(s: anytype, k: ty.Kind) anyerror!?Term {
             if (adt.kind != .struct_) return null;
             const fields = adt.variants[0].fields;
             if (fields.len == 0) return null;
-            return try fold.subst(s.ts, try s.q.typeOf(fields[fields.len - 1]), a.args);
+            return try s.asCompared(try fold.subst(s.ts, try s.q.typeOf(fields[fields.len - 1]), a.args));
         },
         .pattern => |p| return p.ty,
         else => return null,
@@ -279,11 +282,11 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         .tuple => |x| return try all(s, req, x.elems),
         inline .closure, .coroutine_closure => |c| {
             const captures = (try s.closure(c.def)).captures;
-            return try all(s, req, try fold.subst(s.ts, captures, c.args));
+            return try all(s, req, try s.asCompared(try fold.subst(s.ts, captures, c.args)));
         },
         .coroutine => |c| {
             const fields = (try s.q.coroutine(c.def)).fields;
-            return try all(s, req, try fold.subst(s.ts, fields, c.args));
+            return try all(s, req, try s.asCompared(try fold.subst(s.ts, fields, c.args)));
         },
         inline .ptr, .ref, .pattern => |p| return try req.prove(s, p.ty),
         inline .array, .slice => |a| return try req.prove(s, a.elem),
@@ -294,20 +297,39 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         else => return error.InvalidAutoSelf,
     }
 }
+/// A `const` closure relies on the `[const]` bounds of the item it is written
+/// in, whose parameters are the closure's own.
+fn constClosure(s: anytype, closure: Def, args: Term, condition: ty.Constness) anyerror!Result {
+    var item = s.q.parent(closure) orelse return error.MissingClosureOwner;
+    while (s.q.kind(item) == .closure) item = s.q.parent(item) orelse return error.MissingClosureOwner;
+    const answer = try constBounds(s, item, args, condition);
+    if (answer.status != .yes) return answer;
+    switch (s.q.kind(item)) {
+        .assoc_fn, .assoc_const => {},
+        else => return yes,
+    }
+    const parent = s.q.parent(item) orelse return error.MissingMethodOwner;
+    if (s.q.kind(parent) != .trait) return constBounds(s, parent, args, condition);
+    if (!(try s.q.trait(parent)).flags.const_) return yes;
+    const own = s.ts.items(args)[0..(try s.q.generics(parent)).count()];
+    return s.prove(try s.ts.make(.{ .is_trait = .{ .trait = parent, .args = try s.ts.list(own), .regions = 0, .polarity = .positive, .constness = condition } }));
+}
+/// The `[const]` bounds of an item, each as strong as the caller needs.
+fn constBounds(s: anytype, d: Def, args: Term, condition: ty.Constness) anyerror!Result {
+    for (try s.q.predicates(d)) |bound| {
+        var p = s.ts.get(bound);
+        if (p != .is_trait or p.is_trait.constness != .maybe) continue;
+        p.is_trait.constness = condition;
+        const answer = try s.prove(try fold.subst(s.ts, try s.ts.make(p), args));
+        if (answer.status != .yes) return answer;
+    }
+    return yes;
+}
 /// Whether constant evaluation may call this item. A `[const]` bound of the
 /// item must hold as strongly as the caller needs.
 pub fn constItem(s: anytype, d: Def, args: Term, condition: ty.Constness, goal: Term) anyerror!Result {
     if (s.q.kind(d) == .constructor) return yes;
-    if ((try s.q.signature(d)).constness == .const_) {
-        for (try s.q.predicates(d)) |bound| {
-            var p = s.ts.get(bound);
-            if (p != .is_trait or p.is_trait.constness != .maybe) continue;
-            p.is_trait.constness = condition;
-            const answer = try s.prove(try fold.subst(s.ts, try s.ts.make(p), args));
-            if (answer.status != .yes) return answer;
-        }
-        return yes;
-    }
+    if ((try s.q.signature(d)).constness == .const_) return constBounds(s, d, args, condition);
     if (s.q.kind(d) != .assoc_fn) return check(false, goal);
     const parent = s.q.parent(d) orelse return error.MissingMethodOwner;
     const own = s.ts.items(args);
@@ -366,8 +388,7 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     if (written.status != .yes) return written;
     // A closure's signature has no regions left. Its binder says whether
     // it is general; flow checks the regions themselves.
-    // A body erases what a function pointer's binder names, too.
-    const erased = k == .closure or k == .coroutine_closure or (k == .fn_ptr and s.table.erased and sig.regions != 0);
+    const erased = k == .closure or k == .coroutine_closure;
     const wanted = if (erased) try fold.erase(s.ts, args[1].term()) else args[1].term();
     if (erased and sig.regions == 0 and s.ts.flags(args[1].term()).has_placeholder) return error.HigherRankedClosure;
     if (!try relate.eq(s.table, wanted, input)) return check(false, goal);

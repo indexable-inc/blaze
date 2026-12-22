@@ -3,6 +3,7 @@
 # time the same tests as an x86-64 program under Rosetta, because the native suite executes no x86 code.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+tools/bin/mains
 logs=$(mktemp -d)
 rosetta=
 if [ "$(uname -sm)" = "Darwin arm64" ]; then

@@ -87,7 +87,8 @@ pub fn binary(c: anytype, e: E, x: anytype, left: T, right: T, comptime assign: 
 /// `string + &other` passes a `&str`.
 pub fn takes(c: anytype, op: h.Op, assign: bool, left: T) !?T {
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return null;
-    if (open(c, left)) return null;
+    // A `with` in scope can supply another impl.
+    if (c.scopes.now != null or open(c, left)) return null;
     const tr = traitOf(c.q, of(op, assign).trait) orelse return error.MissingOperatorTrait;
     const right = try c.table.fresh(.ty, .general);
     const goal = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = try c.ts.list(&.{ .of(.ty, left), .of(.ty, right) }), .regions = 0, .constness = .not, .polarity = .positive } });
@@ -285,6 +286,7 @@ pub fn step(c: anytype, e: E, at: E, base: T, next: T, mut: ty.Mutability) !void
     try c.adjust(at, .{ .deref = if (built_in) null else mut }, next);
     if (!built_in and base.isLocal()) if (c.q.lang(.deref)) |tr| try @import("associated.zig").traitBound(c, e, tr, try c.ts.list(&.{.of(.ty, base)}));
 }
+
 pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
     if (contents(c, base)) |t| return t;
     // Without the trait nothing can overload `*`.

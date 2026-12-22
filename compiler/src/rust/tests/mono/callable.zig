@@ -7,6 +7,7 @@ test "rust.code clone of tuples, closures and functions" {
         \\#[lang="clone"] trait Dup:Sized {fn clone(&self)->Self; fn clone_from(&mut self,o:&Self){*self=o.clone()}}
         \\impl Dup for i32{fn clone(&self)->i32{*self}} impl Duplicable for i32{}
         \\struct N(i32); impl Dup for N{fn clone(&self)->N{N(self.0+1)}}
+        \\#[lang="fn_ptr_trait"] trait Pointer:Duplicable {fn code(self)->Address; unsafe fn back(p:Address)->Self;} struct Address(*const u8); impl Dup for Address{fn clone(&self)->Address{*self}} impl Duplicable for Address{}
         \\fn twice<T:Dup>(x:&T)->T{let y=x.clone(); y.clone()}
         \\fn g()->i32{37}
         \\
@@ -22,9 +23,30 @@ test "rust.code clone of tuples, closures and functions" {
         "let n=33i32; let c=move|x:i32|n+x; twice(&c)(4)",
         "let p:fn()->i32=g; twice(&p)()",
         "twice(&g)()",
+        "let p:fn()->i32=g; let a=p.code(); if a.0 as usize==p as usize {let q:fn()->i32=unsafe{Pointer::back(a)}; q()} else {0}",
         "twice(&()); let mut t=(N(1),0i32); t.clone_from(&(N(35),1)); t.0.0+t.1",
     }) |case| dispatch.expectSource(try std.mem.concat(arena.allocator(), u8, &.{ prelude, "fn f()->i32{", case, "} " }), 37) catch |err| {
         std.debug.print("clone case {t}: {s}\n", .{ err, case });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
+test "rust.code closures as function pointers" {
+    const mono = @import("../../mono/mod.zig");
+    const prelude = mono.closure_fixture[0..comptime std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++ "#[lang=\"drop\"] trait Dispose {} ";
+    var failed: usize = 0;
+    for ([_][]const u8{
+        "fn f()->i32{let p:fn(i32)->i32=|x|x+1; p(36)}",
+        "fn f()->i32{let p:fn()->i32=||37; p()}",
+        // The same closure behind a safe and an unsafe pointer, and behind generic arguments.
+        "fn f()->i32{let c=|x:i32,y:i32|x-y; let p:fn(i32,i32)->i32=c; let q:unsafe fn(i32,i32)->i32=c; p(40,20)+unsafe{q(20,3)}}",
+        "fn pick<T>(b:bool)->fn(T,T)->T{if b {|x,_|x} else {|_,y|y}} fn f()->i32{pick::<i32>(true)(30,1)+(pick::<u8>(false)(1,7) as i32)}",
+        "struct Big(u64,u64,i32); fn f()->i32{let p:fn(Big,&Big)->Big=|a,b|Big(a.0,b.1,a.2+b.2); p(Big(1,2,30),&Big(3,4,7)).2}",
+        // A captured field has the type that the body names, without the pointer's own lifetimes.
+        "fn id<'a>(x:&'a i32)->&'a i32{x} fn f()->i32{let g:for<'a> fn(&'a i32)->&'a i32=id; let x=37; let c=move||*g(&x); c()}",
+    }) |case| @import("../programs.zig").expectProgram(prelude, case, 37) catch |err| {
+        std.debug.print("case {t}: {s}\n", .{ err, case });
         failed += 1;
     };
     try std.testing.expectEqual(0, failed);

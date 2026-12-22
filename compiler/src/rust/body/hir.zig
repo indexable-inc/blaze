@@ -74,7 +74,7 @@ pub const Path = struct {
         explicit: []const Arg,
         inferred_lifetimes: bool,
     };
-    pub const Arg = union(enum) { ty: TyNode, const_: Def, lifetime: names.Res, infer };
+    pub const Arg = union(enum) { ty: TyNode, const_: Def, lifetime: names.Place, infer };
 };
 
 pub const Callee = union(enum) { method: struct { name: ids.Symbol, args: ?Path.Args } };
@@ -191,6 +191,7 @@ pub const Closure = struct {
     ret: Opt(TyNode),
     body: Expr,
     by_move: bool,
+    is_const: bool = false,
     kind: enum { closure, async_closure, async_block, gen_block, async_gen_block, coroutine },
 };
 

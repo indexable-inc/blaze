@@ -37,7 +37,8 @@ pub const Replay = struct {
             a: A,
             store: host.images.Store,
 
-            pub fn image(s: @This(), units: []const Unit, index: usize, id: [32]u8) !?host.Image {
+            pub fn image(s: @This(), units: []const Unit, index: usize, keys: []const [32]u8, _: []const ?host.Output) !?host.Image {
+                const id = keys[index];
                 if (!try names.hasFile(s.store.io, try s.store.program(s.a, id))) return null;
                 return try s.store.image(s.a, units, index, id);
             }
@@ -76,24 +77,49 @@ const Live = struct {
     waits: bool = false,
     compiled: usize = 0,
 
-    pub fn image(l: *Live, units: []const Unit, index: usize, id: [32]u8) !?host.Image {
-        if (l.refusals.getPtr(id)) |r| {
-            r.plans += @intFromBool(r.last != l.package);
-            r.last = l.package;
-            return null;
-        }
+    fn known(l: *Live, id: [32]u8) ?*Refusal {
+        const r = l.refusals.getPtr(id) orelse return null;
+        r.plans += @intFromBool(r.last != l.package);
+        r.last = l.package;
+        return r;
+    }
+
+    /// True when `id` was wanted before. Otherwise the caller prepares it.
+    fn want(l: *Live, id: [32]u8, name: S) !bool {
+        const entry = try l.wanted.getOrPut(l.keep, id);
+        if (entry.found_existing) {
+            entry.value_ptr.plans += @intFromBool(entry.value_ptr.last != l.package);
+            entry.value_ptr.last = l.package;
+        } else entry.value_ptr.* = .{ .script = name, .last = l.package };
+        return entry.found_existing;
+    }
+
+    pub fn image(l: *Live, units: []const Unit, index: usize, keys: []const [32]u8, outputs: []const ?host.Output) !?host.Image {
+        const id = keys[index];
+        if (l.known(id) != null) return null;
         l.units = units;
         l.id = id;
         l.out_dir = null;
         const result = try l.builder.image(l.a, units, index, id) orelse {
-            const entry = try l.wanted.getOrPut(l.keep, id);
-            if (entry.found_existing) {
-                entry.value_ptr.plans += @intFromBool(entry.value_ptr.last != l.package);
-                entry.value_ptr.last = l.package;
-            } else {
+            // The macros a script calls run before it compiles.
+            var ready = true;
+            for (units[index].dependencies) |dep| {
+                if (units[dep.unit].target.kind != .proc_macro) continue;
+                const macros = host.images.macroProgram(keys[dep.unit]);
+                if (l.known(macros)) |r| {
+                    l.builder.diagnostic = r.detail;
+                    return error.MacroCrateRefused;
+                }
+                if (try names.hasFile(l.io, try l.builder.store.program(l.a, macros))) continue;
+                ready = false;
+                const name = try std.fmt.allocPrint(l.keep, "the macros of {s}-{s}", .{ units[dep.unit].package.name, units[dep.unit].package.version });
+                if (try l.want(macros, name)) continue;
+                errdefer _ = l.wanted.swapRemove(macros);
+                try l.builder.prepareMacros(l.a, units, dep.unit, macros, outputs);
+            }
+            if (ready and !try l.want(id, try l.script(units[index]))) {
                 errdefer _ = l.wanted.swapRemove(id);
-                try l.builder.prepare(l.a, units, index, id);
-                entry.value_ptr.* = .{ .script = try l.script(units[index]), .last = l.package };
+                try l.builder.prepare(l.a, units, index, keys, outputs);
             }
             l.waits = true;
             return null;
@@ -209,7 +235,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8
     defer guard.close(io);
     const user = std.mem.span(@import("../store/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
     const bin = try std.process.executableDirPathAlloc(io, keep);
-    const builder = try host.images.Builder.install(keep, io, store_dir, try path.join(keep, &.{ user, ".blaze", "bin", "blaze" }), try path.join(keep, &.{ bin, "blaze-host-worker" }), try path.join(keep, &.{ bin, "blaze-rustc" }));
+    const builder = try host.images.Builder.install(keep, io, store_dir, try path.join(keep, &.{ user, ".blaze", "bin", "blaze" }), try path.join(keep, &.{ bin, "blaze-host-worker" }), try path.join(keep, &.{ bin, "blaze-rustc" }), try path.join(keep, &.{ bin, "libblaze-macro-host.dylib" }));
     var cache = try builder.store.cached(keep, false);
     // The library and the unpacked crates never change under a finished path.
     cache.immutable = true;
