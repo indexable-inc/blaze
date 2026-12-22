@@ -231,7 +231,13 @@ pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
     switch ((try s.prove(goal)).status) {
         .yes => return c.table.shallow(next),
         .no => return null,
-        .ambiguous => return error.AmbiguousDerefTarget,
+        // The fresh output keeps a projection local even for a concrete
+        // non-dereferenceable type. Ask about the input alone before stalling.
+        .ambiguous => switch ((try s.require(c.q.lang(.deref) orelse return error.MissingOperatorTrait, base)).status) {
+            .no => return null,
+            .yes, .ambiguous => return error.AmbiguousDerefTarget,
+            .overflow => return error.MethodDerefDepth,
+        },
         .overflow => return error.MethodDerefDepth,
     }
 }
