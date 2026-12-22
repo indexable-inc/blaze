@@ -17,6 +17,8 @@ pub const Package = struct {
     corpus: ?S = null,
     workspace: ?S = null,
     libraries: []const *const names.Crate = &.{},
+    base: ?*const @import("../rust/session.zig").Database = null,
+    library_faults: usize = 0,
 
     fn less(_: void, x: Package, y: Package) bool {
         return std.mem.lessThan(u8, x.root, y.root);
@@ -124,7 +126,19 @@ pub fn withLibraries(a: A, io: Io, roots: []const S, base: S, symbols: *names.Sy
     const libs = try load(a, io, .{ .root = dir, .workspace = boundary.root }, symbols, false);
     const targets = try collect(a, io, roots[1..]);
     const packages = try a.dupe(Package, targets);
-    for (packages) |*pkg| pkg.libraries = libs.crates;
+    var session = try Session.init(a, libs.crates);
+    const db = try a.create(@import("../rust/session.zig").Database);
+    db.* = try session.queries(1);
+    var q = db.worker(a, 0);
+    q.buildIndex() catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.Reported, error.Cycle => if (!db.indexed) return error.IncompleteLibraryIndex,
+    };
+    for (packages) |*pkg| {
+        pkg.libraries = libs.crates;
+        pkg.base = db;
+        pkg.library_faults = q.faults.items.len;
+    }
     return packages;
 }
 
