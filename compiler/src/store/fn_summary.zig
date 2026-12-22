@@ -60,7 +60,8 @@ pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u3
     const ops = f.insts.items(.op);
     for (ops, f.insts.items(.lhs), f.insts.items(.rhs)) |op, lhs, rhs| {
         switch (op) {
-            .call, .call_indirect, .syscall => {
+            // Not a leaf either way: both follow a call.
+            .call, .call_indirect, .syscall, .unwind, .caught => {
                 flags.is_leaf = false;
                 flags.is_pure = false;
             },

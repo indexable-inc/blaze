@@ -456,6 +456,35 @@ pub const all = [_]Program{
     \\    (h ^ unsafe { DROPPED }) & 255
     \\}
     },
+    .{ .name = "c_enums", .body =
+    \\#[repr(i32)] #[derive(Clone, Copy)] enum Order { Less = -1, Same, More }
+    \\#[repr(u8)] #[derive(Clone, Copy)] enum Small { Low = 3, High = 250 }
+    \\#[repr(i8)] #[derive(Clone, Copy)] enum Signed { Down = -7, Up = 7 }
+    \\type Compare = extern "C" fn(*const i32, *const i32) -> Order;
+    \\unsafe extern "C" { fn qsort(base: *mut i32, count: usize, size: usize, by: Option<Compare>); }
+    \\extern "C" fn down(a: *const i32, b: *const i32) -> Order {
+    \\    let (a, b) = unsafe { (*a, *b) };
+    \\    if a > b { Order::Less } else if a == b { Order::Same } else { Order::More }
+    \\}
+    \\type Many = extern "C" fn(i64, i64, i64, i64, i64, i64, i64, Small, Signed, Small, Order, Option<&i32>, Signed) -> Signed;
+    \\extern "C" fn many(a: i64, _: i64, _: i64, _: i64, _: i64, _: i64, _: i64, h: Small, i: Signed, j: Small, k: Order, l: Option<&i32>, m: Signed) -> Signed {
+    \\    let n = a ^ h as i64 ^ (i as i64) << 3 ^ (j as i64) << 5 ^ (k as i64) << 7 ^ *l.unwrap_or(&9) as i64 ^ (m as i64) << 11;
+    \\    if n == 9827 { Signed::Down } else { Signed::Up }
+    \\}
+    \\type Plain = extern "C" fn(i64, i64, i64, i64, i64, i64, i64, u8, i8, u8, i32, *const i32, i8) -> i8;
+    \\fn run() -> i32 {
+    \\    let mut row = [4, 9, -3, 9, 1];
+    \\    unsafe { qsort(&raw mut row as *mut i32, 5, 4, Some(down)) };
+    \\    let [p, q, r, s, t] = row;
+    \\    let h = p ^ q << 1 ^ r << 2 ^ s << 3 ^ t << 4;
+    \\    let x = 400;
+    \\    let f: Many = many;
+    \\    let g: Plain = unsafe { core::mem::transmute(f) };
+    \\    let a = f(1, 2, 3, 4, 5, 6, 7, Small::High, Signed::Down, Small::High, Order::Less, Some(&x), Signed::Up);
+    \\    let b = g(1, 2, 3, 4, 5, 6, 7, 3, 7, 250, -1, core::ptr::null(), -7);
+    \\    (h ^ (a as i32) << 3 ^ b as i32) & 127
+    \\}
+    },
     .{ .name = "wide_floats", .body =
     \\extern "C" fn pass(a: f128, b: f64, c: f128) -> f128 { a - c * b as f128 }
     \\fn mix(h: u64, x: u64) -> u64 { (h ^ x).wrapping_mul(0x100000001b3) }

@@ -313,6 +313,10 @@ pub const Crate = struct {
     pub fn path(c: *const Crate, p: Place) ?defs.Partial {
         return c.owners.path(p) orelse c.table.imported(p);
     }
+    /// The type aliases whose `impl Trait` the item at `p` gives a value, as `#[define_opaque]` says.
+    pub fn definesOpaque(c: *const Crate, p: Place) []const Def {
+        return c.builtins.attributes.opaque_defs.get(p) orelse &.{};
+    }
     pub fn traitsInScope(c: *const Crate, p: Place) []const Def {
         return c.traits.get(c.scope(c.owners.get(p) orelse return &.{})) orelse &.{};
     }
@@ -424,6 +428,8 @@ pub const Crate = struct {
                 }
                 if (first) |local| return .{ .res = local };
                 scope_id = h.scope(d);
+                if (!global and ns == .types and seg.len == 1 and c.table.resolve(scope_id, ns, seg, false) == null)
+                    if (std.meta.stringToEnum(defs.Prim, c.text(seg[0]))) |prim| if (prim != .never) return .{ .res = .{ .prim = prim } };
             }
         }
         if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len and v.tokens.tags[@backingInt(tok)] == .kw_crate) {

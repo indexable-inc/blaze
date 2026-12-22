@@ -86,6 +86,9 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         try c.adjust(e, .never_to_any, b);
         return b;
     }
+    // Relating `P<?T>` to `P<[u8]>` would choose `?T`, which a goal can already say is `[u8; 1]`.
+    if (a != b and c.ts.tag(a) == .adt and c.ts.tag(b) == .adt and c.ts.get(a).adt.def == c.ts.get(b).adt.def and c.ts.flags(try c.table.resolve(a)).has_infer)
+        try calls.solve(c, false);
     // `Hp<{ LEN }>` and `Hp<32>` are one type, and not one that unsizes to the other.
     const settled = a == b or try settle(c, e, &a, &b);
     try scope.meet(c, e, a, b);
@@ -205,7 +208,10 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             else => if (c.ts.tag(c.table.shallow(y.ref.ty)) == .adt) return operator.coerceReference(c, e, a, b),
         }
     }
-    const hides = (x == .alias and x.alias.kind == .opaque_) or (y == .alias and y.alias.kind == .opaque_);
+    // Outside its defining body an opaque type is only itself.
+    const query = @import("../../types/query.zig");
+    const hides = (x == .alias and x.alias.kind == .opaque_ and query.defines(c.q, c.b.owner, x.alias.def)) or
+        (y == .alias and y.alias.kind == .opaque_ and query.defines(c.q, c.b.owner, y.alias.def));
     // `CoerceUnsized` relates only two forms of one struct, so nothing else turns into an `adt`.
     if (hides or !settled and (c.ts.flags(a).has_alias or c.ts.flags(b).has_alias)) return error.UserCoercion;
     return c.fault(e, .mismatched_types, a, b);
@@ -374,8 +380,9 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         .closure => return error.BodyExpressionDispatch,
         .repeat => |x| {
             const place_ = c.q.row(x.len).place;
-            _ = try c.anonymous(x.len, .usize);
-            const raw = blk: {
+            const inferred = c.q.node(x.len) == .expr_infer;
+            if (!inferred) _ = try c.anonymous(x.len, .usize);
+            const raw = if (inferred) try c.table.fresh(.const_, .general) else blk: {
                 const saved = c.q.expansion;
                 defer c.q.expansion = saved;
                 c.q.expansion = .{ .owner = c.b.owner, .depth = c.q.stack.items.len, .buffer = place_.buffer };
@@ -563,7 +570,8 @@ pub fn validate(c: anytype) !void {
                         const src = c.ts.get(from_ty);
                         const dst = c.ts.get(right.ptr.ty);
                         const widen = (src == .array and dst == .slice and src.array.elem == dst.slice.elem) or
-                            (dst == .dynamic and from_ty != right.ptr.ty);
+                            (dst == .dynamic and from_ty != right.ptr.ty) or
+                            (src == .param and dst == .param and from_ty != right.ptr.ty and try @import("join.zig").proves(c, .unsize, from_ty, right.ptr.ty));
                         if ((widen or (left == .ref and from_ty == right.ptr.ty)) and (mut == .mut or right.ptr.mutability == .not)) {
                             // Both types are written back. A cast to an inferred
                             // pointer can now select the same coercion as a let.
@@ -584,8 +592,11 @@ pub fn validate(c: anytype) !void {
                     }
                     if ((left == .ptr and lengthMetadata(c.ts, left.ptr.ty) and integer(to)) or (right == .ptr and lengthMetadata(c.ts, right.ptr.ty) and integer(from)))
                         return c.fault(e, .invalid_cast, a, b);
-                    if (left == .ptr and right == .ptr and lengthMetadata(c.ts, try metadataTail(c, right.ptr.ty)) and try knownThin(c, left.ptr.ty))
-                        return c.fault(e, .thin_to_wide, a, b);
+                    if (left == .ptr and right == .ptr) {
+                        const end = try metadataTail(c, right.ptr.ty);
+                        if ((lengthMetadata(c.ts, end) or c.ts.tag(end) == .param) and try knownThin(c, left.ptr.ty))
+                            return c.fault(e, .thin_to_wide, a, b);
+                    }
                     return error.NonScalarCast;
                 }
                 if ((numeric(from) and numeric(to)) or ((from == .bool or from == .char) and integer(to)) or (a == T.prim(.u8) and to == .char)) continue;

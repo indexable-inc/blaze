@@ -15,7 +15,7 @@ const Term = ty.Term;
 const Set = struct {
     preds: std.ArrayList(Term) = .empty,
     // A where clause may relax an earlier parameter's implicit bound.
-    sizedness: IdMap(Term, void) = .empty,
+    sizedness: IdMap(Term, enum { relaxed, named }) = .empty,
 
     fn add(s: *Set, q: anytype, k: ty.Kind) Error!void {
         try s.preds.append(q.a, try q.types.make(k));
@@ -32,8 +32,10 @@ const Set = struct {
     }
 
     fn sized(s: *Set, q: anytype, d: Def, subject: Term) Error!void {
-        if (!s.sizedness.contains(subject))
-            try s.positive(q, subject, q.lang(.sized) orelse return q.fail(d, "missing lang sized"));
+        const said = s.sizedness.get(subject) orelse
+            return s.positive(q, subject, q.lang(.sized) orelse return q.fail(d, "missing lang sized"));
+        // `?Sized` alone means `MetaSized`; `?Sized + PointeeSized` does not.
+        if (said == .relaxed) if (q.lang(.meta_sized)) |meta| try s.positive(q, subject, meta);
     }
 
     fn bounds(s: *Set, q: anytype, d: Def, base: Context, subject: Term, list: tree.List) Error!void {
@@ -80,12 +82,12 @@ const Set = struct {
         }
         if (b.flags.maybe) {
             if (tr.def != q.lang(.sized)) return q.gap(d, "relaxed non-sized bound");
-            try s.sizedness.put(q.a, subject, {});
-            if (q.lang(.meta_sized)) |meta| try s.positive(q, subject, meta);
+            const said = try s.sizedness.getOrPut(q.a, subject);
+            if (!said.found_existing) said.value_ptr.* = .relaxed;
             return;
         }
         if (tr.def == q.lang(.sized) or tr.def == q.lang(.meta_sized) or tr.def == q.lang(.pointee_sized))
-            try s.sizedness.put(q.a, subject, {});
+            try s.sizedness.put(q.a, subject, .named);
         try s.add(q, .{ .is_trait = .{
             .regions = c.regions,
             .trait = tr.def,

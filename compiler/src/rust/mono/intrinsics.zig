@@ -42,7 +42,7 @@ pub const Rule = union(enum) {
     box_write,
     /// Clears bits of an address.
     mask,
-    /// Calls a function and says whether a panic was caught. With `cfg.panic` abort none ever is.
+    /// Calls a function and says whether a panic was caught. Where a panic aborts, none ever is.
     catch_panic,
     /// Panics when the type cannot hold the value: no value at all, or a filled one.
     valid: enum { inhabited, zero, one },
@@ -62,6 +62,7 @@ pub const Rule = union(enum) {
     unreachable_,
     abort,
     caller_location,
+    barrier: @import("../../ir/ssa/mod.zig").Barrier.Kind,
     distance,
     raw_equal,
     /// An enum of one signed byte: -1, 0 or 1.
@@ -253,8 +254,18 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "simd_reduce_any", Rule{ .vector = .{ .fold = .any } } },
 });
 
+/// Operations of one processor, which its vendor's headers and the library declare under these link names.
+const vendor = std.StaticStringMap(Rule).initComptime(rows: {
+    const Barrier = @import("../../ir/ssa/mod.zig").Barrier;
+    var out: [Barrier.rows.len]struct { []const u8, Rule } = undefined;
+    for (Barrier.rows, &out) |row, *o| o.* = .{ row.link, .{ .barrier = row.kind } };
+    break :rows out;
+});
+
 /// Null means an ordinary function, including an intrinsic whose library body is its definition.
 pub fn find(q: anytype, d: Def) !?Rule {
+    if (q.kind(d) == .fn_) if (q.parent(d)) |owner| if (q.kind(owner) == .foreign_mod and std.mem.eql(u8, q.text(q.types.get((try q.signature(d)).sig).sig.abi), "llvm-intrinsic"))
+        return vendor.get(try @import("dispatch.zig").linkName(q.types.allocator(), q, d));
     if (q.kind(d) != .fn_ or !@import("../items/data.zig").hasAttribute(q, d, "rustc_intrinsic")) return null;
     if (rules.get(q.text(q.name(d)))) |rule| return rule;
     if (q.node(d) == .item_fn and q.node(d).item_fn.body != .none) return null;
@@ -271,6 +282,8 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
         },
         .vector => |v| return if (try vectors.native(queue, v, key)) |op| .{ .vector = op } else null,
         .caller_location => .caller_location,
+        .catch_panic => if (queue.panic == .unwind) .catch_panic else return null,
+        .barrier => |kind| return .{ .barrier = kind },
         .distance => .pointer_distance,
         .raw_equal => .raw_equal,
         .table_fact => |fact| if (fact == .size) .vtable_size else .vtable_alignment,
@@ -439,7 +452,7 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic, .barrier => return error.InvalidIntrinsic,
             inline .bits, .vector => |op| op.arity(),
             .fact, .check, .valid, .type_id, .type_name => 0,
             .skip => args.len,
@@ -449,7 +462,7 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic, .barrier => unreachable,
             .vector => |op| {
                 try vectors.lower(r, queue, block, op, args, c.dest, dest);
                 return r.jump(block, c);
@@ -520,7 +533,7 @@ pub const Rewrite = struct {
                 break :blk .{ .cast = .{ .kind = .with_exposed_provenance, .value = .{ .copy = kept }, .ty = dest } };
             },
             .catch_panic => {
-                comptime std.debug.assert(@import("../package/cfg.zig").panic == .abort);
+                std.debug.assert(queue.panic == .abort);
                 if (dest != T.bool) return error.InvalidIntrinsic;
                 const run = try r.home(block, args[0]);
                 const first: u32 = @intCast(r.operands.items.len);

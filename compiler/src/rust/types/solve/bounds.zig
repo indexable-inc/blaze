@@ -126,7 +126,9 @@ const Search = struct {
     fn gather(m: *Search, s: anytype, g: Term, t: Term, env: Term) anyerror!?Result {
         if (env != Term.no_args) if (try m.visit(s, env, g)) |r| return r;
         if (s.ts.tag(t) != .alias and s.ts.tag(t) != .dynamic) return null;
-        if (m.choice != null and !s.ts.flags(g).has_infer) return null;
+        // A bound in scope comes before those that the alias declares, also where the goal has variables:
+        // `where <X as Try>::Residual: Residual<B>` over `type Residual: Residual<Self::Output>`.
+        if (m.choice != null and (s.ts.tag(t) == .alias or !s.ts.flags(g).has_infer)) return null;
         m.own = true;
         // `type A: Id<This: Copy>` declares the bound of `<A as Id>::This` on A.
         var of = t;

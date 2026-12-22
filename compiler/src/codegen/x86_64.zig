@@ -21,7 +21,7 @@ pub const CodegenMode = enum {
         return self == .sfi_x86_64_v1_strict;
     }
 };
-pub const CodegenError = error{ WorkerPoolUnavailable, SyscallForbiddenInSfi, UnconfinedMemForbiddenInSfi, DirectCallForbiddenInSfi, BranchOutOfRange, RipOutOfRange, FrameTooLarge, TooManyCallArgs, UnsupportedOp, WrongAllocation, OutOfMemory };
+pub const CodegenError = error{ WorkerPoolUnavailable, SyscallForbiddenInSfi, UnconfinedMemForbiddenInSfi, DirectCallForbiddenInSfi, BranchOutOfRange, RipOutOfRange, FrameTooLarge, TooManyCallArgs, UnsupportedOp, WrongAllocation, NoUnwindTables, OutOfMemory };
 
 const image = @import("x86_64/module.zig");
 pub const CompiledModule = image.CompiledModule;
@@ -234,6 +234,7 @@ fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, resu
         .mode = mode,
         .strict = mode.isSfi(),
         .refs = &result.refs,
+        .landings = &result.landings,
     };
     try c.run();
     return @intCast(c.frame);
@@ -298,6 +299,7 @@ const Lower = struct {
     register_save: ?usize = null,
     has_syscall: bool = false,
     refs: *std.ArrayListUnmanaged(Relocation),
+    landings: *std.ArrayListUnmanaged(common.Landing),
     loc: []const Loc = &.{},
     edges: std.ArrayListUnmanaged(Edge) = .empty,
     frame: i32 = 0,
@@ -404,18 +406,24 @@ const Lower = struct {
         if (!c.strict) try enc.popReg(c.b, c.a, .rbp);
         try enc.ret(c.b, c.a);
     }
-    fn edge(c: *Lower, from: usize, to: u32) !void {
+    fn carry(c: *Lower, from: usize, to: u32) !void {
         var moves: std.ArrayListUnmanaged(common.Move) = .empty;
         try common.collectPhiMoves(c.tmp, c.f, @intCast(from), to, c.loc, &moves);
         try c.parallel(moves.items);
+    }
+    fn hop(c: *Lower, to: u32) !void {
+        try enc.jmpRel32(c.b, c.a, 0);
+        try c.edges.append(c.tmp, .{ .end = c.b.items.len, .block = to });
+    }
+    fn edge(c: *Lower, from: usize, to: u32) !void {
+        try c.carry(from, to);
         if (c.strict and to <= from) {
             c.fuel = true;
             try enc.sfiSubFuel(c.b, c.a, 1);
             try enc.jccRel32(c.b, c.a, .l, 0);
             try c.edges.append(c.tmp, .{ .end = c.b.items.len, .block = null });
         }
-        try enc.jmpRel32(c.b, c.a, 0);
-        try c.edges.append(c.tmp, .{ .end = c.b.items.len, .block = to });
+        try c.hop(to);
     }
 
     fn run(c: *Lower) !void {
@@ -473,6 +481,14 @@ const Lower = struct {
                 switch (x.op) {
                     .block, .param, .nop, .argument_area, .stack_alloc, .phi => continue,
                     .jump => try c.edge(id, x.aux),
+                    .unwind => {
+                        if (c.strict) return error.UnsupportedOp;
+                        try c.carry(id, x.aux);
+                        // A landing pad costs a returning call nothing.
+                        if (x.aux != id + 1) try c.hop(x.aux);
+                    },
+                    // The unwinder put it in rax, where a result is stored from below.
+                    .caught => {},
                     .branch => {
                         var unordered_false: ?usize = null;
                         if (fused) |cc| {
@@ -575,6 +591,9 @@ const Lower = struct {
                             const at = std.math.cast(u32, b.items.len) orelse return error.BranchOutOfRange;
                             try c.refs.append(a, .{ .call = .{ .word_idx = at - 4, .callee = x.aux } });
                         }
+                        if (c.f.unwinds(i)) {
+                            try c.landings.append(a, .{ .returns = std.math.cast(u32, b.items.len) orelse return error.BranchOutOfRange, .pad = c.f.insts.items(.rhs)[i + 1] });
+                        }
                         if (pair) {
                             const slot = c.loc[all[0]];
                             if (slot.tag != .stack_obj) return error.UnsupportedOp;
@@ -604,6 +623,7 @@ const Lower = struct {
         const exit = b.items.len;
         if (c.fuel) try c.finish();
         for (c.edges.items) |e| try patch(b, e.end, if (e.block) |id| starts[id] else exit);
+        common.Landing.place(c.landings.items, starts);
         if (check.on) try check.verify(c.a, c.f, switch (c.mode) {
             .native => .sysv,
             .native_win64 => .win64,
@@ -616,6 +636,7 @@ const Lower = struct {
             .exit = exit,
             .frame = @intCast(c.frame),
             .alignment = c.alignment,
+            .landings = c.landings.items,
         });
     }
 };
