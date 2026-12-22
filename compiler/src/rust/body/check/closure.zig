@@ -295,12 +295,14 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     _ = try c.expr(x.body, c.output);
     args[x.params.len] = .of(.ty, c.output);
     quantified[x.params.len] = args[x.params.len];
-    if (regions == 0 and elided.n != 0) named = try c.ts.list(quantified);
+    // Where a bound gives the signature, a lifetime left out is the one that the bound has there.
+    const any: u32 = if (expected.len == 0) elided.n else 0;
+    if (any != 0) named = try c.ts.list(quantified);
     raw[x.params.len] = .of(.ty, result_raw orelse c.output);
     // Only the body around the closure knows the lifetimes that it names.
     if (outside or result_raw != null) try c.annotate(try c.ts.list(raw), .{ .signature = e });
     const sig = try c.ts.make(.{ .sig = .{ .tys = try c.ts.list(args), .flags = .{}, .abi = .empty } });
-    var out: t.Closure = .{ .def = x.def, .kind = kind, .signature = .{ .regions = if (regions != 0) regions else elided.n, .sig = sig, .constness = if (x.is_const) .const_ else .not, .bound = named }, .captures = &.{} };
+    var out: t.Closure = .{ .def = x.def, .kind = kind, .signature = .{ .regions = if (regions != 0) regions else any, .sig = sig, .constness = if (x.is_const) .const_ else .not, .bound = named }, .captures = &.{} };
     try capture(c, &scope, x, &out);
     const result = try @import("coroutine.zig").resultType(c, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);

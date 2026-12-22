@@ -1596,6 +1596,7 @@ test "rust.flow what a closure writes keeps the lifetimes of the function around
         .{ "fn f<'a>(x:&'a i32) {let c=|z:&'a i32|{let y:&'a i32=z;}; c(x)}", 0 },
         .{ "fn f<'a>(x:&'a i32) {let c=|z:&'a i32,w:&i32|{let y:&'a i32=z;}; let n=1; c(x,&n)}", 0 },
         .{ "fn f<'a>(x:&'a i32) {let c=|w:&i32,z:&'a i32|{let y:&'a i32=z;}; {let n=1; c(&n,x)} let n=2; c(&n,x)}", 0 },
+        .{ "fn f<'a>(x:&'a i32)->&'a i32 {k(|z:&i32|z,x)} fn k<'a,F:FnOnce(&'a i32)->&'a i32>(g:F,x:&'a i32)->&'a i32 {g(x)}", 0 },
         .{ "fn f<T:'static>() {None::<&'static T>;} enum Option<T>{None,Some(T)} use Option::None;", 0 },
         .{ "impl<'a> W<'a>{fn f(x:&'a i32) {let c=||{Self{x};}; c()}} struct W<'a>{x:&'a i32}", 0 },
     });
