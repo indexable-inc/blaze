@@ -102,6 +102,7 @@ fn receivePair(c: *Context, dest: places.Slot, base: V, offset: u32) !void {
 }
 
 fn cParameter(c: *Context, dest: places.Slot, passed: abi.Passed, args: []const V, area: V) !void {
+    if (try abi.empty(c.ts, c.records, dest.t)) return;
     const memory = try values.inMemory(c.ts, c.records, dest.t);
     switch (passed) {
         .registers => |r| {
@@ -233,6 +234,7 @@ const Out = struct {
         const passed = try cursor.next(c.ts, c.records, item);
         defer o.index += passed.count();
         const args = o.args[o.index..];
+        if (try abi.empty(c.ts, c.records, item)) return;
         if (value == .memory) {
             const info = (try records_api.lookup(c.records, item)).info;
             if (passed == .stack) return arrays.copyBytes(c, try b.add(o.area, try b.constU64(passed.stack.offset)), value.memory, info.size);
@@ -250,7 +252,7 @@ const Out = struct {
         const pair: Pair = switch (value) {
             .pair => |p| p,
             .word => |v| .{ .lo = v, .hi = ssa.NONE },
-            .none, .memory => return error.GapCAggregate,
+            .none, .memory => unreachable,
         };
         switch (passed) {
             .registers => |r| {
@@ -386,7 +388,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
                 .i8, .i16, .u8, .u16, .bool, .f16, .f32 => return error.UnpromotedVariadicArgument,
                 .i128, .u128, .f128 => return error.GapWideVararg,
                 else => {},
-            } else if (!places.pointer(c.ts, actual)) return error.GapAggregateVararg;
+            } else if (!places.pointer(c.ts, actual) and !records_api.nominal(c.ts, actual)) return error.GapAggregateVararg;
         }
         try plan.add(c.ts, if (method != null and i == 0) ty.Ty.prim(.u64) else actual);
     }
@@ -433,7 +435,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     } else if (pair_slot != ssa.NONE) {
         const pair = Pair{ .lo = try b.load64(pair_slot, 0), .hi = try b.load64(pair_slot, 8) };
         try values.put(c, dest, .{ .pair = pair });
-    } else if (is_c and !plan.indirect and records_api.nominal(c.ts, dest.t)) {
+    } else if (is_c and !plan.indirect and plan.result != 0 and records_api.nominal(c.ts, dest.t)) {
         try (try records_api.lookup(c.records, dest.t)).split(c, dest, try floats.bits(b, v, .u64));
     } else if (plan.result == 1 and !plan.indirect and records_api.nominal(c.ts, dest.t)) {
         try values.put(c, dest, .{ .word = v });
