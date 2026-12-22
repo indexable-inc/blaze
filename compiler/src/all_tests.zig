@@ -161,6 +161,7 @@ comptime {
     _ = @import("rust/host/batch.zig");
     _ = @import("rust/host/bridge.zig");
     _ = @import("rust/host/cache.zig");
+    _ = @import("rust/host/causes.zig");
     _ = @import("rust/host/diagnostics.zig");
     _ = @import("rust/host/directives.zig");
     _ = @import("rust/host/environment.zig");

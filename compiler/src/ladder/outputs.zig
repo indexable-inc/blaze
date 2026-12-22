@@ -31,7 +31,11 @@ pub const Count = struct {
 
     pub fn print(c: Count, w: *Io.Writer) !void {
         try w.print("{d} programs of build scripts and macros are asked for: {d} have no output here, {d} of them unexplained; {d} crates wait for one\n", .{ c.programs, c.lacking, c.unexplained.len, c.roots });
-        for (c.refused) |g| try w.print("  {d} roots  refused, {s}: {d} programs, such as {s}\n", .{ g.roots, g.needs, g.programs, g.name });
+        for (c.refused) |g| {
+            try w.print("  {d} roots  refused, {s}: {d} programs, such as {s}\n", .{ g.roots, g.needs, g.programs, g.name });
+            for (g.of, 0..) |root, i| try w.print("{s}{s}", .{ if (i == 0) "    " else " ", root });
+            if (g.of.len != 0) try w.writeByte('\n');
+        }
         for (c.unexplained[0..@min(c.unexplained.len, 40)]) |p| try w.print("  {d} roots  unexplained, {s}: the {s} has no {s}\n", .{ p.roots, p.name, if (p.macros) "macro crate" else "script", if (p.compiled) "output" else "program" });
         if (c.broken != 0) try w.print("{d} more crates ask for an output that was changed after its script ran, or could not be read\n", .{c.broken});
     }
@@ -39,7 +43,8 @@ pub const Count = struct {
 
 const Id = [32]u8;
 
-pub const Group = struct { needs: S, name: S, programs: usize = 0, roots: usize = 0 };
+/// `of` are its roots, by name.
+pub const Group = struct { needs: S, name: S, programs: usize = 0, roots: usize = 0, of: []const S = &.{} };
 
 pub const Program = struct {
     /// Empty when it is there.
@@ -59,14 +64,11 @@ fn more(comptime T: type) fn (void, T, T) bool {
     }.before;
 }
 
-const waits = "waits for a refused one";
-
-/// What a refused script asked for, as far as its words name it. For a person to group by; nothing is decided by it.
-fn needs(a: A, r: host.images.Refusal) !S {
-    const words = [_][2]S{ .{ "libclang", "libclang" }, .{ "protoc", "protoc" }, .{ "cmake", "cmake" }, .{ "Python", "python" }, .{ "python", "python" }, .{ "\"perl\"", "perl" }, .{ "make is required", "make" }, .{ "`make`", "make" }, .{ "\"make\"", "make" } };
-    for (words) |word| if (std.mem.find(u8, r.detail, word[0]) != null) return std.mem.concat(a, u8, &.{ "needs ", word[1] });
-    return a.dupe(u8, r.err);
+fn earlier(_: void, x: S, y: S) bool {
+    return std.mem.lessThan(u8, x, y);
 }
+
+const waits = "waits for a refused one";
 
 const Lane = struct {
     keep: std.heap.ArenaAllocator,
@@ -75,8 +77,8 @@ const Lane = struct {
     replay: Replay,
     /// The programs asked for.
     seen: std.AutoHashMapUnmanaged(Id, Program) = .empty,
-    /// How many roots lack something, by why.
-    groups: std.StringHashMapUnmanaged(usize) = .empty,
+    /// The roots that lack something, by why.
+    groups: std.StringHashMapUnmanaged(std.ArrayList(S)) = .empty,
     roots: usize = 0,
     broken: usize = 0,
     failed: ?anyerror = null,
@@ -106,7 +108,7 @@ const Lane = struct {
                     const after = for (unit.metadata_sources) |src| {
                         if (plan.scripts[src.script] == null) break true;
                     } else false;
-                    known.value_ptr.* = .{ .name = try keep.dupe(u8, path.basename(unit.package.dir)), .macros = unit.target.kind == .proc_macro, .compiled = p.by != null, .needs = if (try l.replay.store.refusal(a, p.id)) |why| try needs(keep, why) else if (after) waits else "" };
+                    known.value_ptr.* = .{ .name = try keep.dupe(u8, path.basename(unit.package.dir)), .macros = unit.target.kind == .proc_macro, .compiled = p.by != null, .needs = if (try l.replay.store.refusal(a, p.id)) |why| try host.causes.named(keep, why.err, why.detail) else if (after) waits else "" };
                 }
                 known.value_ptr.roots += 1;
                 const why = known.value_ptr.needs;
@@ -114,7 +116,8 @@ const Lane = struct {
                     if (std.mem.eql(u8, old, why)) break;
                 } else {
                     try met.append(a, why);
-                    (try l.groups.getOrPutValue(l.keep.allocator(), why, 0)).value_ptr.* += 1;
+                    const group = try l.groups.getOrPutValue(l.keep.allocator(), why, .empty);
+                    try group.value_ptr.append(l.keep.allocator(), try l.keep.allocator().dupe(u8, path.basename(dir)));
                 }
             }
             waiting = waiting or lacks;
@@ -195,8 +198,11 @@ pub fn count(gpa: A, io: Io, corpus: S, roots: []const names.Package, target: S,
     };
     for (groups.keys(), groups.values()) |name, *group| {
         group.name = try gpa.dupe(u8, group.name);
-        group.roots = 0;
-        for (lanes) |*l| group.roots += l.groups.get(name) orelse 0;
+        var of: std.ArrayList(S) = .empty;
+        for (lanes) |*l| if (l.groups.get(name)) |some| for (some.items) |root| try of.append(gpa, try gpa.dupe(u8, root));
+        std.mem.sortUnstable(S, of.items, {}, earlier);
+        group.of = of.items;
+        group.roots = of.items.len;
     }
     std.mem.sortUnstable(Program, unexplained.items, {}, more(Program));
     std.mem.sortUnstable(Group, groups.values(), {}, more(Group));
@@ -215,9 +221,8 @@ test "rust.session a score starts when each lacking program has a cause" {
     try t.expect((Count{ .programs = 9, .lacking = 5, .refused = &.{.{ .needs = "needs cmake", .name = "b", .programs = 5, .roots = 2 }} }).enough());
     try t.expect(!(Count{ .programs = 1000, .lacking = 1, .unexplained = &unexplained }).enough());
     try t.expect(!(Count{ .programs = 1000, .broken = 1 }).enough());
-    for ([_][3]S{
-        .{ "HostGuestFailed", "is `cmake` not installed? | must exit now", "needs cmake" },
-        .{ "HostGuestFailed", "please make sure that python3 is in PATH", "needs python" },
-        .{ "MissingSystemLibrary", "alsa.pc needs to be installed", "MissingSystemLibrary" },
-    }) |c| try t.expectEqualStrings(c[2], try needs(a, .{ .id = "", .script = "", .err = c[0], .detail = c[1] }));
+    const one = Group{ .needs = "needs cmake", .name = "b-1.0.0", .programs = 2, .roots = 2, .of = &.{ "c-1.0.0", "d-1.0.0" } };
+    var out: Io.Writer.Allocating = .init(a);
+    try (Count{ .programs = 9, .lacking = 2, .roots = 2, .refused = &.{one} }).print(&out.writer);
+    try t.expectStringEndsWith(out.written(), "  2 roots  refused, needs cmake: 2 programs, such as b-1.0.0\n    c-1.0.0 d-1.0.0\n");
 }

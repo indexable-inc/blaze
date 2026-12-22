@@ -322,7 +322,9 @@ pub const tool_broker = @import("tool_broker.zig");
 pub const probes = @import("probes.zig");
 pub const libraries = @import("libraries.zig");
 pub const undecided = @import("undecided.zig");
+pub const causes = @import("causes.zig");
 test {
+    _ = causes;
     _ = undecided;
     _ = libraries;
     _ = tool_broker;
