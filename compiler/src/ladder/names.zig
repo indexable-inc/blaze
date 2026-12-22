@@ -240,13 +240,14 @@ pub const Result = struct {
 };
 
 const Database = @import("../rust/session.zig").Database;
+const Arena = @import("../fast/arena.zig");
 const Lane = struct {
     library: ?*const Library = null,
-    scratch: std.heap.ArenaAllocator,
-    keep: std.heap.ArenaAllocator,
+    scratch: Arena,
+    keep: Arena,
     /// Holds `scripts` for the whole run.
-    outputs: std.heap.ArenaAllocator,
-    registry: std.heap.ArenaAllocator,
+    outputs: Arena,
+    registry: Arena,
     cache: ?graph.Cache = null,
     /// Keys of the library's crates, which every root shares.
     keys: []const ?[]const u64 = &.{},
@@ -265,8 +266,8 @@ const Lane = struct {
 
     fn planned(l: *Lane, pkg: Package, r: *Result) !void {
         const cache = &l.cache.?;
-        if (l.registry.queryCapacity() > 64 << 20) {
-            _ = l.registry.reset(.free_all);
+        if (l.registry.capacity() > 64 << 20) {
+            l.registry.reset(0);
             cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
         }
         // The score of the corpus takes its newest versions, and macro programs exist for those: a
@@ -321,7 +322,7 @@ const Lane = struct {
     }
 
     fn measure(lane: *Lane, pkg: Package, result: *Result) void {
-        _ = lane.scratch.reset(.{ .retain_with_limit = 8 << 20 });
+        lane.scratch.reset(8 << 20);
         if (lane.held) |*h| h.release();
         // What the crate before it had is given back by now.
         if (lane.budget) |b| b.high.store(b.used(), .monotonic);
@@ -518,8 +519,8 @@ const Batch = struct {
             return part.record(.corpus, &same) catch |e| part.fail(e);
         } else if (err == error.OutOfMemory) {
             // The lane is full, and the row needs some.
-            _ = lane.scratch.reset(.free_all);
-            _ = lane.keep.reset(.free_all);
+            lane.scratch.reset(0);
+            lane.keep.reset(0);
             result.* = .{ .slot = slot };
             result.whole(lane.keep.allocator(), slot.at(), .gap, "memory") catch |e| return part.fail(e);
         };
@@ -527,7 +528,7 @@ const Batch = struct {
         record(lane.keep.allocator(), part, .corpus, self.packages[i], result) catch |err| part.fail(err);
         // The journal has it all.
         result.* = .{};
-        _ = lane.keep.reset(.{ .retain_with_limit = 8 << 20 });
+        lane.keep.reset(8 << 20);
     }
 };
 

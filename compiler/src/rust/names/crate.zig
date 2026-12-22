@@ -713,7 +713,7 @@ pub fn build(a: A, o: Options) !Crate {
     var own: Lane = .init(a);
     defer own.deinit();
     const lane = o.lane orelse &own;
-    defer _ = lane.work.reset(.free_all);
+    defer lane.work.reset(0);
     const work = lane.work.allocator();
     // Another thread may still hold a file of this crate when the crate is done.
     const files = try a.create(files_mod.Files);
