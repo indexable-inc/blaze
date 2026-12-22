@@ -194,7 +194,14 @@ pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerr
     const from = s.ts.get(s.result(value));
     const to = s.ts.get(t);
     if (from == .adt and (to == .prim or to == .arbitrary_int)) {
-        const tag = try s.temp(s.facts.tags.get(s.result(value)) orelse return error.GapPointerCast, o);
+        const int = s.facts.tags.get(s.result(value)) orelse return error.GapPointerCast;
+        const tag = try s.temp(int, o);
+        // In `enum E { A = 1, B = E::A as isize }` a value of `E` needs a layout, which needs the value of `B`.
+        if (declared(s, value)) |ctor| {
+            const start: g.Operand = if (ctor.value) |def| .{ .constant = .{ .ty = int, .value = .{ .item = .{ .def = def, .args = .no_args } } } } else try s.integer(int, 0);
+            try s.assign(tag, if (ctor.after == 0) .{ .use = start } else .{ .binary = .{ .op = .add, .lhs = start, .rhs = try s.integer(int, ctor.after) } }, o);
+            return s.assign(d, .{ .cast = .{ .kind = .int_to_int, .ty = t, .value = .{ .copy = tag } } }, o);
+        }
         const whole = try s.temp(s.result(value), o);
         try s.into(value, whole);
         try s.assign(tag, .{ .discriminant = whole }, o);
@@ -219,6 +226,13 @@ pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerr
         break :blk if (ff) (if (ft) .float_to_float else .float_to_int) else if (ft) .int_to_float else .int_to_int;
     };
     try s.assign(d, .{ .cast = .{ .kind = k, .ty = t, .value = try s.operand(value) } }, o);
+}
+
+/// The variant that `e` names, where it is no more than that name.
+fn declared(s: anytype, e: h.Expr) ?@import("facts.zig").Constructor {
+    const i = @backingInt(e);
+    if (s.h.exprs[i] != .path or s.t.resolution[i] != .item or s.t.adjust_at[i] != s.t.adjust_at[i + 1]) return null;
+    return s.facts.constructors.get(s.t.resolution[i].item.def);
 }
 
 pub fn borrowed(s: anytype, e: h.Expr) anyerror!g.Place {

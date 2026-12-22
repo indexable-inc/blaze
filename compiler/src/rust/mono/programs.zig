@@ -449,6 +449,7 @@ pub const all = [_]Program{
     .{ .name = "str_len", .body = "fn run() -> i32 { \"twelve bytes\".len() as i32 }" },
     .{ .name = "size_of", .body = "fn run() -> i32 { (size_of::<Option<Box<u8>>>() + size_of::<Result<u32, u8>>() * 2 + size_of::<Option<core::num::NonZeroI32>>() * 4 + size_of::<Option<core::time::Duration>>()) as i32 }" },
     .{ .name = "valued_enum", .body = "#[repr(u8)] #[derive(Clone, Copy, PartialEq)] enum Load<V, const N: usize> { Clear([V; N]) = 3, Keep = 4, Any = 10 } fn tag<V: Copy, const N: usize>(x: &Load<V, N>) -> i32 { unsafe { *(x as *const _ as *const u8) as i32 } } fn run() -> i32 { let c: Load<u16, 2> = Load::Clear([1, 2]); let k: Load<Box<u8>, 0> = Load::Keep; let k = std::mem::discriminant(&k) == std::mem::discriminant(&Load::Keep); tag(&c) + tag(&Load::<u8, 1>::Any) + size_of_val(&c) as i32 + k as i32 }" },
+    .{ .name = "enum_values_from_its_variants", .body = "#[repr(i8)] #[derive(Clone, Copy, PartialEq)] enum E { A = -3, B, C = E::A as i8 * 4 + E::B as u8 as i8, D = Self::C as i8 + 9, F } #[derive(Clone, Copy)] enum N { Z, Y = N::Z as isize + 5 } fn run() -> i32 { let e = [E::A, E::B, E::C, E::D, E::F]; let mut h = 0; for x in e { h = h * 3 + x as i32; } h ^ E::F as i32 ^ (N::Y as i32) << 3 ^ N::Z as i32 ^ (e[2] == E::C) as i32 }" },
     .{ .name = "caller", .body =
     \\use core::panic::Location;
     \\#[track_caller] fn line() -> &'static Location<'static> { Location::caller() }
