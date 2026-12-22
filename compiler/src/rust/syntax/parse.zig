@@ -290,7 +290,7 @@ test "rust.syntax editions and unstable item and expression forms" {
     try s.init(a);
     defer s.deinit();
     const samples = [_]struct { @import("../ids.zig").Edition, []const u8 }{
-        .{ .rust2015, "fn async(dyn: T) { try!(dyn); } fn await() {}" },
+        .{ .rust2015, "fn async(dyn: T) { try!(dyn); } fn await() {} impl A for dyn (::b::C) {}" },
         .{ .rust2021, "fn gen(){ let _ = async move { f().await }; }" },
         .{ .rust2024, "unsafe auto trait T {} impl !T for Q {} trait A = T + Z; extern \"C\" { type X; }" },
         .{ .rust2024, "const trait A {} impl const A for T {} struct S { a: T = f() }" },
