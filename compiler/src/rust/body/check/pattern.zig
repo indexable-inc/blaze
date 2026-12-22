@@ -57,7 +57,7 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
     const index = @backingInt(p);
     const node = c.b.pats[index];
     if (node == .path) if (node.path.value.unwrap()) |e| {
-        if (try isConstant(c, node.path.path)) return constant(c, p, input, e);
+        if (try isConstant(c, e, node.path.path)) return constant(c, p, input, e);
         c.expr_ty[@backingInt(e)] = .unit;
         c.resolution[@backingInt(e)] = .builtin;
     };
@@ -190,15 +190,24 @@ fn named(c: anytype, pat: h.Pat) !?*const h.Path {
 }
 
 /// Whether a path without fields names a constant. A variant hides an associated constant.
-fn isConstant(c: anytype, path: *const h.Path) !bool {
-    const owner: Def = switch (path.base) {
+/// `Self::Column::Id`: an associated type names the enum. A constructor or a constant right below the base is found without one.
+fn throughType(path: *const h.Path) bool {
+    return path.rest.len > 1 and path.base != .lang and path.base != .expected;
+}
+
+fn isConstant(c: anytype, e: h.Expr, path: *const h.Path) !bool {
+    const owner: Def = if (throughType(path)) blk: {
+        const t = c.ts.get((try associated.before(c, e, path)).ty);
+        break :blk if (t == .adt) t.adt.def else return true;
+    } else switch (path.base) {
         .res => |r| switch (r) {
             .def => |d| switch (c.q.kind(d)) {
                 .const_, .assoc_const, .param_const, .trait, .param_type, .param_impl => return true,
                 .enum_, .struct_, .union_ => d,
                 .type_alias => blk: {
-                    const t = c.ts.get(try c.q.typeOf(d));
-                    break :blk if (t == .adt) t.adt.def else return true;
+                    var t = try c.q.typeOf(d);
+                    if (c.ts.tag(t) == .alias) t = try calls.normalized(c, try fold.subst(c.ts, t, try calls.freshArgs(c, d)));
+                    break :blk if (c.ts.tag(t) == .adt) c.ts.get(t).adt.def else return true;
                 },
                 else => return false,
             },
@@ -217,8 +226,8 @@ fn isConstant(c: anytype, path: *const h.Path) !bool {
         .qualified => return true,
         .lang, .expected => return false,
     };
-    if (path.rest.len != 1) return path.rest.len != 0;
-    return (try c.q.adt(owner)).kind != .enum_ or try variantIndex(c, owner, path.rest[0]) == null;
+    if (path.rest.len == 0) return false;
+    return (try c.q.adt(owner)).kind != .enum_ or try variantIndex(c, owner, path.rest[path.rest.len - 1]) == null;
 }
 
 /// No implicit dereference applies: a constant can itself be a reference.
@@ -260,14 +269,24 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
     var raw: ?T = null;
     // `E::<u8>::V::<u8>`: only one of the two can have them.
     if (path.args.len > 1) return report(c, p, .other, t, .err);
-    const d: Def = switch (path.base) {
+    const d: Def = if (throughType(path)) blk: {
+        const node = c.b.pats[@backingInt(p)];
+        // Only a feature lets fields follow a path that starts with `<`.
+        if (node != .path and path.base == .qualified) return error.QualifiedPattern;
+        const at = if (node == .path) node.path.value.unwrap() else null;
+        const found = try associated.before(c, at orelse if (c.depth != 0) c.stack[c.depth - 1] else c.b.value, path);
+        if (c.ts.tag(found.ty) != .adt) return error.PatternKind;
+        fixed = found.ty;
+        raw = found.raw;
+        break :blk c.ts.get(found.ty).adt.def;
+    } else switch (path.base) {
         .res => |r| switch (r) {
             .def => |item| if (q.kind(item) != .type_alias) item else blk: {
                 const args = try calls.freshArgs(c, item);
                 if (path.args.len != 0 and path.args[0].on_owner != (path.rest.len != 0)) return report(c, p, .other, t, .err);
                 const said = if (path.args.len != 0) try associated.explicit(c, p, item, args, &path.args[0]) else args;
                 raw = try fold.subst(c.ts, try q.typeOf(item), said);
-                const aliased = try c.table.resolve(try fold.erase(c.ts, try fold.subst(c.ts, try q.typeOf(item), args)));
+                const aliased = try calls.normalized(c, try c.table.resolve(try fold.erase(c.ts, try fold.subst(c.ts, try q.typeOf(item), args))));
                 if (c.ts.tag(aliased) != .adt) return error.PatternKind;
                 fixed = aliased;
                 break :blk c.ts.get(aliased).adt.def;
@@ -335,7 +354,7 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
         for (c.pending.items[goals..]) |*g| g.owes = false;
     }
     const i: u32 = if (adt.kind == .enum_) blk: {
-        const name = if (path.rest.len == 1 and variant == owner) path.rest[0] else if (path.rest.len == 0 and variant != owner) q.name(variant) else return error.EnumPatternPath;
+        const name = if (path.rest.len != 0 and variant == owner) path.rest[path.rest.len - 1] else if (path.rest.len == 0 and variant != owner) q.name(variant) else return error.EnumPatternPath;
         break :blk try variantIndex(c, owner, name) orelse return error.PatternVariant;
     } else if (path.rest.len == 0) 0 else return error.AssociatedPattern;
     const v = adt.variants[i];

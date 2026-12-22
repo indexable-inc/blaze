@@ -19,6 +19,8 @@ pub const Unit = graph.Unit;
 
 pub const Options = struct {
     dir: S,
+    /// For what is needed only while a crate is built. It takes back what is freed.
+    backing: A,
     /// One program without a manifest: a file in `dir`.
     file: ?S = null,
     /// Where sources may lie. Without any, in the packages of the plan and in `dir`.
@@ -36,20 +38,19 @@ pub const Options = struct {
 /// Where the outputs of build scripts and the programs of macros come from.
 pub const Scripts = union(enum) { stored: *Replay, made: *@import("scripts.zig").Command };
 
-pub const Package = struct {
+/// A package whose crates are known and not yet read.
+pub const Ready = struct {
     plan: session.Plan,
-    front: session.Session,
-    /// `session.mainUnits` with `Options.goal` `.main`, otherwise every target.
+    /// See `Package`.
     roots: []const usize,
+    /// Where the sources may lie.
+    sources: []const S,
     graph_ns: u64,
     graph_instructions: u64,
-    /// Equal when its crate and all that it depends on are built from the same.
     inputs: u64,
-    /// By unit of the plan.
     keys: []const session.Key,
 
-    /// `lib` is null only in tests that have no library.
-    pub fn open(a: A, lib: ?*const Library, cache: *graph.Cache, scripts: ?Scripts, o: Options) !Package {
+    pub fn of(a: A, cache: *graph.Cache, scripts: ?Scripts, o: Options) !Ready {
         const start = now();
         const meter = Meter.start(.thread);
         const units = if (o.file) |name| try a.dupe(Unit, &.{try alone(a, o.dir, name, o.graph.target)}) else try graph.plan(a, cache, o.dir, o.graph);
@@ -91,14 +92,46 @@ pub const Package = struct {
                 try roots.appendSlice(a, try c.roots(a));
             },
         };
-        var front = if (lib) |l| try l.program(a) else try session.Session.init(a, &.{});
         const keys = try plan.keys(a);
         var whole = std.hash.Wyhash.init(0);
         for (main) |i| whole.update(&keys[i]);
-        const inputs = whole.final();
-        if (o.unless != 0 and inputs == o.unless) return error.Unchanged;
-        if (o.held) |held| try held.shared.build(&plan, keys, &front, .{ .io = cache.io, .roots = roots.items }, held) else _ = try files.build(&plan, &front, .{ .io = cache.io, .roots = roots.items }, o.pool);
-        return .{ .plan = plan, .front = front, .roots = main, .graph_ns = planned, .graph_instructions = instructions, .inputs = inputs, .keys = keys };
+        return .{ .plan = plan, .roots = main, .sources = roots.items, .graph_ns = planned, .graph_instructions = instructions, .inputs = whole.final(), .keys = keys };
+    }
+
+    /// `lib` is null only in tests that have no library. `witness` hears of every file that is read.
+    pub fn open(ready: Ready, a: A, lib: ?*const Library, io: std.Io, o: Options, witness: ?*files.Witness) !Package {
+        var plan = ready.plan;
+        var front = if (lib) |l| try l.program(a, o.backing) else try session.Session.init(a, &.{});
+        if (lib == null) front.lane = .init(o.backing);
+        errdefer front.lane.deinit();
+        const reader: files.Reader = .{ .io = io, .roots = ready.sources, .witness = witness };
+        if (o.held) |held| try held.shared.build(&plan, ready.keys, &front, reader, held) else _ = try files.build(&plan, &front, reader, o.pool);
+        return .{ .plan = plan, .front = front, .roots = ready.roots, .graph_ns = ready.graph_ns, .graph_instructions = ready.graph_instructions, .inputs = ready.inputs, .keys = ready.keys };
+    }
+};
+
+pub const Package = struct {
+    plan: session.Plan,
+    front: session.Session,
+    /// `session.mainUnits` with `Options.goal` `.main`, otherwise every target.
+    roots: []const usize,
+    graph_ns: u64,
+    graph_instructions: u64,
+    /// Equal when its crate and all that it depends on are built from the same.
+    inputs: u64,
+    /// By unit of the plan.
+    keys: []const session.Key,
+
+    /// `lib` is null only in tests that have no library.
+    pub fn open(a: A, lib: ?*const Library, cache: *graph.Cache, scripts: ?Scripts, o: Options) !Package {
+        const ready: Ready = try .of(a, cache, scripts, o);
+        if (o.unless != 0 and ready.inputs == o.unless) return error.Unchanged;
+        return ready.open(a, lib, cache.io, o, null);
+    }
+
+    /// Gives back what `Options.backing` holds. The crates stay.
+    pub fn release(p: *Package) void {
+        p.front.lane.release();
     }
 
     /// The system libraries that are not here, for `roots`.

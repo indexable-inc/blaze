@@ -58,6 +58,8 @@ const Making = struct {
     home: S,
     /// This machine's, with the outputs of its own scripts. Loaded when it is asked for and not there.
     library: ?*const library.Library = null,
+    /// `library`, when this loaded it. Who made this writes what was learned.
+    loaded: ?*library.Library = null,
     live: Live = undefined,
     cache: host.Cache = undefined,
     prober: Prober = undefined,
@@ -167,6 +169,8 @@ pub const Command = struct {
             store: host.images.Store,
             own: ?Place,
             base: S,
+            units: []const Unit,
+            w: *Io.Writer,
 
             pub fn image(s: @This(), units: []const Unit, index: usize, keys: []const [32]u8, _: []const ?host.Output) !?host.Image {
                 if (isPublished(s.store, s.base, units[index])) return s.store.image(s.a, units, index, keys[index]);
@@ -176,8 +180,10 @@ pub const Command = struct {
                 return result;
             }
 
-            pub fn refused(_: @This(), _: usize, err: anyerror) !void {
-                if (err != error.MissingHostTranscript) return err;
+            pub fn refused(s: @This(), index: usize, err: anyerror) !void {
+                if (err == error.MissingHostTranscript) return;
+                try s.w.print("the stored output of {s} is refused\n", .{s.units[index].root});
+                return err;
             }
         };
         const base = try session.pinned(a);
@@ -186,7 +192,7 @@ pub const Command = struct {
             r.dir.close(r.io);
             self.published.cache.reruns = null;
         };
-        var found = try self.published.cache.collect(a, plan.units, plan.needed, Supply{ .a = a, .store = self.published.store, .own = self.own, .base = base });
+        var found = try self.published.cache.collect(a, plan.units, plan.needed, Supply{ .a = a, .store = self.published.store, .own = self.own, .base = base, .units = plan.units, .w = self.making.w });
         const published = self.published.place();
         const making = self.making;
         var why: []const S = &.{};
@@ -207,6 +213,7 @@ pub const Command = struct {
                 const lib = try making.a.create(library.Library);
                 lib.* = try .load(making.a, std.heap.smp_allocator, making.io, .{}, making.workers);
                 making.library = lib;
+                making.loaded = lib;
                 break :blk lib;
             };
             if (mine) making.cache.reruns = try self.own.?.reruns(a, self.published.store, base);
@@ -502,11 +509,16 @@ pub const Live = struct {
 
     /// Runs the library's own scripts. Later ones compile against, and probe, the library that their package will see.
     pub fn libraryScripts(l: *Live) !void {
-        const plan = try library.plan(l.keep, l.io, l.base, .{});
-        l.outputs = (try l.replay(l.keep, plan.units, plan.needed, try calledMacros(l.keep, plan.units, plan.needed))).outputs;
+        l.outputs = try l.libraryScriptsFor(.{});
         l.probes = true;
         l.library = null;
         _ = l.of_library.reset(.free_all);
+    }
+
+    /// Those that a crate for the system of `options` reads. They are programs of this machine all the same.
+    pub fn libraryScriptsFor(l: *Live, options: @import("../rust/package/mod.zig").Options) ![]const ?host.Output {
+        const plan = try library.plan(l.keep, l.io, l.base, options);
+        return (try l.replay(l.keep, plan.units, plan.needed, try calledMacros(l.keep, plan.units, plan.needed))).outputs;
     }
 };
 

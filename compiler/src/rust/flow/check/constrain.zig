@@ -38,15 +38,31 @@ pub const Edge = struct { from: Node, to: Node, guess: bool = false, at: @FieldT
 /// lifetime at once, so nothing made before it can depend on it. A `thread`
 /// one is the address of a thread-local: it outlives nothing but this body.
 /// A projection also outlives what everything with an edge into `args` outlives.
-/// `subject`: the erased generic type that the node stands for, when its name holds no lifetime.
+/// `subject`: the generic type that the node stands for.
 pub const Rigid = struct { node: Node, placeholder: bool = false, thread: bool = false, args: ?Node = null, subject: ?T = null };
 /// The records of `typed.Outlives` whose edges exist.
 pub const Debt = struct { def: Def, need: outlives.Need, args: T };
 pub const Paid = IdMap(Debt, void);
 
 /// A lifetime that a closure body and the body around it both know: `'static`,
-/// a rigid node of their common bounds, a hidden region of the closure's type, or a generic type.
-pub const End = union(enum) { static, shared: u32, hidden: u32, subject: T };
+/// a rigid node of their common bounds, a hidden region of the closure's type, or a generic type,
+/// in which each region variable is the `code` of an end.
+pub const End = union(enum) {
+    static,
+    shared: u32,
+    hidden: u32,
+    subject: T,
+    pub fn code(e: End) ?u32 {
+        return switch (e) {
+            .shared => |i| 2 * i,
+            .hidden => |i| 2 * i + 1,
+            .static, .subject => null,
+        };
+    }
+    fn decode(n: u32) End {
+        return if (n % 2 == 0) .{ .shared = n / 2 } else .{ .hidden = n / 2 };
+    }
+};
 /// `from` must outlive `to` for the body of a closure to be right.
 /// `guess` as for an `Edge`.
 pub const Need = struct { from: End, to: End, guess: bool };
@@ -114,6 +130,8 @@ pub fn Constraints(comptime Q: type) type {
         promised: IdMap(T, std.ArrayList(T)) = .empty,
         due: std.ArrayList(Due) = .empty,
         landed: IdMap(T, void) = .empty,
+        /// Signatures of closed function pointers, opened for any lifetimes.
+        openings: IdMap(T, T) = .empty,
         quiets: IdMap(T, bool) = .empty,
         erasures: IdMap(T, T) = .empty,
         projections: IdMap(T, T) = .empty,
@@ -535,7 +553,7 @@ pub fn Constraints(comptime Q: type) type {
             const n = try s.universal();
             slot.value_ptr.* = n;
             const erased = try s.erase(t);
-            if ((try s.all(erased)).len == 0) s.rigid.items[s.rigid.items.len - 1].subject = erased;
+            s.rigid.items[s.rigid.items.len - 1].subject = if ((try s.all(erased)).len == 0) erased else t;
             const k = s.ts.get(t);
             if (k == .alias and k.alias.kind == .projection) {
                 const at = s.rigid.items.len - 1;
@@ -771,9 +789,24 @@ pub fn Constraints(comptime Q: type) type {
         fn unbind(s: *S, t: T, regions: u32, how: Opening) !T {
             return if (regions == 0) t else s.land(try s.open(t, regions, how), .unknown);
         }
+        /// The inputs and the output of `to`, for any lifetimes that it binds. When neither side has a free
+        /// lifetime, no node of the body can take part, so every such use shares one opening: a table of
+        /// a thousand handlers has the placeholders of one.
+        fn called(s: *S, to: @FieldType(ty.Kind, "fn_ptr"), from: T) ![]const Arg {
+            const shared = to.regions != 0 and s.closed(to.sig) and s.closed(from);
+            const known = if (shared) s.openings.get(to.sig) else null;
+            const opened = known orelse try s.unbind(to.sig, to.regions, .every);
+            if (shared and known == null) try s.openings.put(s.a, to.sig, opened);
+            return s.ts.items(s.ts.get(opened).sig.tys);
+        }
+        /// Of a landed type: nothing in it names a lifetime of the body.
+        fn closed(s: *S, t: T) bool {
+            const f = s.ts.flags(t);
+            return !f.has_infer and !f.has_alias and !f.has_param;
+        }
         /// `from` serves wherever `to` is called.
         fn function(s: *S, from: @FieldType(ty.Kind, "fn_ptr"), to: @FieldType(ty.Kind, "fn_ptr"), x: T, y: T, depth: usize) !void {
-            const wanted = s.ts.items(s.ts.get(try s.unbind(to.sig, to.regions, .every)).sig.tys);
+            const wanted = try s.called(to, x);
             const given = s.ts.items(s.ts.get(try s.unbind(from.sig, from.regions, .fresh)).sig.tys);
             if (wanted.len != given.len) return s.differ(x, y);
             for (given, wanted, 1..) |a, b, i| try s.relate(a.term(), b.term(), if (i == given.len) .co else .contra, depth);
@@ -1056,8 +1089,8 @@ pub fn Constraints(comptime Q: type) type {
                     const args = try query.front(s.q, s.ts, v.def, v.args);
                     for (try s.q.itemBounds(v.def)) |p| try preds.append(s.a, try fold.subst(s.ts, p, args));
                 },
-                .dynamic => |v| for (s.ts.items(try s.open(v.preds, v.regions, .fresh))) |p|
-                    try preds.append(s.a, try evidence.existential(s, t, p.term(), 0)),
+                .dynamic => |v| for (s.ts.items(v.preds)) |p|
+                    try preds.append(s.a, try evidence.existential(s, t, p.term(), v.regions)),
                 else => {},
             }
             var list = try s.rows(preds.items);
@@ -1074,6 +1107,17 @@ pub fn Constraints(comptime Q: type) type {
                     try once.append(s.a, row);
                 }
                 list = once.items;
+            }
+            // `impl Tr` with `trait Tr: P<Out: Q>` says that its `Out` is `Q`.
+            if (s.ts.tag(t) == .alias and s.ts.get(t).alias.kind == .projection) {
+                const base = s.ts.items(s.ts.get(t).alias.args)[0];
+                if (base.sort == .ty and hasOwn(s.ts.get(base.term()))) {
+                    var both_lists: std.ArrayList(Row) = .empty;
+                    try both_lists.appendSlice(s.a, list);
+                    const self = try s.erase(t);
+                    for (try s.own(base.term())) |row| if (s.ts.items(row.erased)[0].term() == self) try both_lists.append(s.a, row);
+                    list = both_lists.items;
+                }
             }
             try s.sources.put(s.a, t, list);
             return list;
@@ -1100,7 +1144,7 @@ pub fn Constraints(comptime Q: type) type {
                 return null;
             }
             const imp = try s.q.impl(inst.def);
-            const params = try s.meet(imp.trait.?.args, args, erased);
+            const params = try s.parameters(inst.def, imp.trait.?.args, args, erased);
             const header = try s.land(try fold.subst(s.ts, imp.trait.?.args, params), .unknown);
             try s.lists(header, args, .exact, header, args, 0);
             if (s.paid) |paid| try paid.put(s.a, .{ .def = inst.def, .need = .header, .args = try s.erase(params) }, {});
@@ -1108,44 +1152,98 @@ pub fn Constraints(comptime Q: type) type {
             return .{ .def = inst.def, .args = params };
         }
 
-        /// The arguments of an impl whose header is `header` and has to be `args`. What the header names
-        /// is the goal's own type and no copy of it: under new lifetimes each goal below would be
-        /// another one, and the proof of a nested type grows by a factor for each level.
-        fn meet(s: *S, header: T, args: T, erased: T) !T {
-            const params = try s.a.dupe(Arg, s.ts.items(erased));
-            const met = try s.a.alloc(bool, params.len);
-            @memset(met, false);
-            try s.match(header, args, params, met);
-            for (params, met) |*arg, done| if (!done) {
-                arg.* = .of(arg.sort, try s.land(arg.term(), .fresh));
-            };
-            return s.ts.list(params);
-        }
-        fn match(s: *S, header: T, t: T, params: []Arg, met: []bool) anyerror!void {
-            if (!s.ts.flags(header).has_param) return;
-            const k = s.ts.get(t);
-            switch (s.ts.get(header)) {
-                inline .param, .re_param, .ct_param => |v| if (!met[v.index] and s.ts.flags(t).outer == 0 and try s.erase(t) == params[v.index].term()) {
-                    params[v.index] = .of(params[v.index].sort, t);
-                    met[v.index] = true;
-                },
-                .ref => |v| if (k == .ref) {
-                    try s.match(v.region, k.ref.region, params, met);
-                    try s.match(v.ty, k.ref.ty, params, met);
-                },
-                .ptr => |v| if (k == .ptr) try s.match(v.ty, k.ptr.ty, params, met),
-                .slice => |v| if (k == .slice) try s.match(v.elem, k.slice.elem, params, met),
-                .array => |v| if (k == .array) {
-                    try s.match(v.elem, k.array.elem, params, met);
-                    try s.match(v.len, k.array.len, params, met);
-                },
-                .tuple => |v| if (k == .tuple) try s.match(v.elems, k.tuple.elems, params, met),
-                .adt => |v| if (k == .adt and v.def == k.adt.def) try s.match(v.args, k.adt.args, params, met),
-                .list => |list| if (k == .list and k.list.len == list.len) for (list, k.list) |x, y| try s.match(x.term(), y.term(), params, met),
-                // The rest meets a copy, which `lists` relates.
-                else => {},
+        /// The arguments of an impl's parameters that the goal fixes, or the value of a projection in a
+        /// bound: `F: Fn(A) -> R` gives `R`. New nodes that equal them say the same, but then no two
+        /// proofs of one goal have the same terms, and nested futures take exponential time.
+        fn parameters(s: *S, def: Def, header: T, given: T, erased: T) !T {
+            const wanted = s.ts.items(erased);
+            var fit: Fit = .{ .s = s, .erased = wanted, .found = try s.a.alloc(?Arg, wanted.len) };
+            for (fit.found, wanted) |*slot, arg| {
+                slot.* = if (try s.quiet(arg.term())) arg else null;
+                fit.missing += @intFromBool(slot.* == null);
             }
+            try fit.pair(header, given, 0);
+            const preds = if (fit.missing == 0) &.{} else try s.q.predicates(def);
+            var before = fit.missing + 1;
+            while (fit.missing != 0 and fit.missing < before) {
+                before = fit.missing;
+                for (preds) |pred| if (s.ts.tag(pred) == .is_projection) {
+                    const p = s.ts.get(pred).is_projection;
+                    if (p.regions != 0 or p.term.sort != .ty or try fit.lacks(p.term.term()) == 0 or try fit.lacks(p.args) != 0) continue;
+                    const known = try s.a.dupe(Arg, wanted);
+                    for (known, fit.found) |*arg, slot| arg.* = slot orelse arg.*;
+                    const of = try s.land(try fold.subst(s.ts, p.args, try s.ts.list(known)), .unknown);
+                    try fit.pair(p.term.term(), try s.project(try s.ts.make(.{ .alias = .{ .kind = .projection, .def = p.def, .args = of } })), 0);
+                };
+            }
+            const out = try s.a.dupe(Arg, wanted);
+            for (out, fit.found) |*arg, slot| arg.* = slot orelse .of(arg.sort, try s.land(arg.term(), .fresh));
+            return s.ts.list(out);
         }
+        const Fit = struct {
+            s: *S,
+            erased: []const Arg,
+            found: []?Arg,
+            missing: usize = 0,
+
+            fn index(k: ty.Kind) ?u32 {
+                return switch (k) {
+                    inline .param, .re_param, .ct_param => |v| v.index,
+                    else => null,
+                };
+            }
+            fn pair(w: *Fit, pattern: T, value_: T, above: usize) anyerror!void {
+                const s = w.s;
+                if (w.missing == 0 or above == 128 or !s.ts.flags(pattern).has_param or s.ts.flags(value_).outer != 0) return;
+                const p = s.ts.get(pattern);
+                if (index(p)) |i| {
+                    if (w.found[i] != null or try s.erase(value_) != w.erased[i].term()) return;
+                    w.found[i] = .of(w.erased[i].sort, value_);
+                    w.missing -= 1;
+                    return;
+                }
+                const k = s.ts.get(value_);
+                // What a projection is made of does not follow from it.
+                if (p == .alias or std.meta.activeTag(p) != std.meta.activeTag(k)) return;
+                switch (p) {
+                    .list, .prim => {},
+                    inline else => |v| if (@hasField(@TypeOf(v), "regions") and v.regions != 0) return,
+                }
+                var x: Kids = .{ .a = s.a };
+                var y: Kids = .{ .a = s.a };
+                _ = try fold.mapChildren(s.ts, pattern, &x);
+                _ = try fold.mapChildren(s.ts, value_, &y);
+                if (x.list.items.len != y.list.items.len) return;
+                for (x.list.items, y.list.items) |a, b| try w.pair(a, b, above + 1);
+            }
+            /// How many parameters in a term have no argument yet.
+            fn lacks(w: *Fit, t: T) !usize {
+                var names: Names = .{ .w = w };
+                _ = try names.visit(t);
+                return names.count;
+            }
+            const Names = struct {
+                w: *Fit,
+                count: usize = 0,
+                pub fn visit(n: *Names, t: T) anyerror!T {
+                    const ts = n.w.s.ts;
+                    if (!ts.flags(t).has_param) return t;
+                    if (index(ts.get(t))) |i| {
+                        n.count += @intFromBool(n.w.found[i] == null);
+                        return t;
+                    }
+                    return fold.mapChildren(ts, t, n);
+                }
+            };
+            const Kids = struct {
+                a: std.mem.Allocator,
+                list: std.ArrayList(T) = .empty,
+                pub fn visit(w: *Kids, t: T) anyerror!T {
+                    try w.list.append(w.a, t);
+                    return t;
+                }
+            };
+        };
 
         /// The solver may have found an impl for what the owner's bounds say too.
         /// Whoever proved the bound proved what that impl asks.
@@ -1766,7 +1864,7 @@ pub fn Constraints(comptime Q: type) type {
                 .reify_fn, .unsafe_fn, .closure_fn => {
                     const to = s.ts.get(into);
                     if (to != .fn_ptr) return s.lose(&.{ from, into });
-                    const wanted = s.ts.items(s.ts.get(try s.unbind(to.fn_ptr.sig, to.fn_ptr.regions, .every)).sig.tys);
+                    const wanted = try s.called(to.fn_ptr, from);
                     const sig = try s.callable(from, .proven, 0) orelse return s.lose(&.{ from, into });
                     if (wanted.len != sig.inputs.len + 1) return s.lose(&.{ from, into });
                     for (sig.inputs, wanted[0..sig.inputs.len]) |x, y| try s.sub(y.term(), x.term());
@@ -1884,7 +1982,14 @@ pub fn Constraints(comptime Q: type) type {
             };
             for (needs.get(def) orelse return error.GapClosureNeeds) |need| {
                 s.guess = before or need.guess;
-                try s.edge(try s.end(mine, need.from), try s.end(mine, need.to));
+                const to = try s.end(mine, need.to);
+                switch (need.from) {
+                    .subject => |t| {
+                        var w: Ends = .{ .s = s, .ts = s.ts, .mine = mine };
+                        try s.outlive(try w.visit(t), to, 0);
+                    },
+                    else => try s.edge(try s.end(mine, need.from), to),
+                }
             }
         }
 
@@ -1896,6 +2001,16 @@ pub fn Constraints(comptime Q: type) type {
                 .subject => |t| s.subject(t),
             };
         }
+        const Ends = struct {
+            s: *S,
+            ts: ty.Types,
+            mine: []const Arg,
+            pub fn visit(w: *Ends, t: T) anyerror!T {
+                if (!w.ts.flags(t).has_infer) return t;
+                const k = w.ts.get(t);
+                return if (k == .re_infer) w.s.term(try w.s.end(w.mine, .decode(k.re_infer.id))) else fold.mapChildren(w.ts, t, w);
+            }
+        };
         /// A closure sees the generics of the item around it as they are.
         fn enclosed(s: *S, k: ty.Kind) !void {
             const args = s.ts.items((try madeOf(k)).args);
@@ -2367,7 +2482,10 @@ pub fn Constraints(comptime Q: type) type {
                         if (s.b.args != 0 and try s.erase(into) == try s.erase(first)) try s.equate(first, into) else try s.lose(&.{into});
                     },
                     // The assembler sees pointers only.
-                    .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .assert, .drop, .false_edge, .false_unwind => {},
+                    .switch_int => |v| if (v.value == .constant) {
+                        _ = try s.operand(v.value);
+                    },
+                    .goto, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .assert, .drop, .false_edge, .false_unwind => {},
                 }
             }
         }

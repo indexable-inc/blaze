@@ -315,7 +315,7 @@ pub fn deref(c: anytype, s: anytype, at: E, base: T) anyerror!?T {
     // A step that is not taken owes nothing, and its debts would name variables that nothing decides.
     const mark = c.table.owed.items.len;
     var taken = false;
-    defer if (!taken) c.table.owed.shrinkRetainingCapacity(mark);
+    defer if (taken) calls.place(c, mark, at) else c.table.owed.shrinkRetainingCapacity(mark);
     const next = try c.table.fresh(.ty, .general);
     const args = try c.ts.list(&.{.of(.ty, base)});
     const goal = try c.ts.make(.{ .is_projection = .{ .regions = 0, .def = target, .args = args, .term = .of(.ty, next) } });
@@ -334,7 +334,12 @@ pub fn deref(c: anytype, s: anytype, at: E, base: T) anyerror!?T {
                 if (comptime !@hasField(@TypeOf(c.q.*), "db")) return error.AmbiguousDerefTarget;
                 var goals: std.ArrayList(T) = .empty;
                 defer goals.deinit(c.a);
-                var to = (try s.expand(goal, &goals) orelse return error.AmbiguousDerefTarget).value.?;
+                var to = (try s.expand(goal, &goals) orelse {
+                    // Which impl of several it is can wait for a goal: `Matrix<T, <Shape as Same<N, N>>::Rows, ..>`.
+                    try calls.solve(c, false);
+                    const now = try c.table.resolve(base);
+                    return if (now != base) deref(c, s, at, now) else error.AmbiguousDerefTarget;
+                }).value.?;
                 if ((try s.normalize(&to)).status != .yes) {
                     // A field's `ArrayVec<S::Stack>` has a variable for `S::Stack` until its goal is solved.
                     try calls.solve(c, false);
@@ -512,6 +517,7 @@ pub fn reaches(c: anytype, e: E, from: T, to: T) anyerror!bool {
             .adt, .param, .dynamic, .alias => try deref(c, &s, e, base) orelse return false,
             else => return false,
         };
+        base = try calls.known(c, base);
         if (c.ts.tag(base) == .infer) return false;
         if (try eq(&c.table, base, target)) return true;
     }
@@ -536,6 +542,8 @@ pub fn coerceReference(c: anytype, e: E, from: T, to: T) anyerror!T {
             },
             else => break,
         }
+        // `ManuallyDrop<<S as Class>::Inner>`: a projection inside is a variable until its goal is solved.
+        base = try calls.known(c, base);
         if (try eq(&c.table, base, dest.ty)) {
             try c.adjust(e, .{ .borrow = .{ .mutability = dest.mutability, .two_phase = false } }, to);
             return to;
