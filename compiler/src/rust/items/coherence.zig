@@ -1,0 +1,307 @@
+//! Passes over frozen item answers. Overlap needs a complete impl index.
+const std = @import("std");
+const ids = @import("../ids.zig");
+const query = @import("query.zig");
+const ty = @import("../types/ty.zig");
+const types = @import("../types/mod.zig");
+const Def = ids.Def;
+const Error = query.Error;
+
+const hasAttribute = @import("data.zig").hasAttribute;
+
+const Coverage = enum { local, uncovered, foreign };
+
+fn coverage(q: anytype, d: Def, t: ty.Term, depth: u32) Error!Coverage {
+    if (depth == 256) return q.fail(d, "orphan type depth");
+    return switch (q.types.get(t)) {
+        .param => .uncovered,
+        .ref => |r| coverage(q, d, r.ty, depth + 1),
+        .adt => |a| {
+            if (a.def.crate == d.crate) return .local;
+            if ((try q.adt(a.def)).flags.fundamental) {
+                for (q.types.items(a.args)) |arg| {
+                    if (arg.sort != .ty) continue;
+                    const found = try coverage(q, d, arg.term(), depth + 1);
+                    if (found != .foreign) return found;
+                }
+            }
+            return .foreign;
+        },
+        .foreign => |f| if (f.def.crate == d.crate) .local else .foreign,
+        .dynamic => if (query.SelfKey.of(q.types, t).dynamic) |tr|
+            (if (tr.crate == d.crate) Coverage.local else Coverage.foreign)
+        else
+            .foreign,
+        .alias => return q.fail(d, "orphan projection normalization"),
+        .pattern => |p| coverage(q, d, p.ty, depth + 1),
+        else => .foreign,
+    };
+}
+
+fn inherentOwner(q: anytype, d: Def, i: *const query.Impl) Error!void {
+    const nominal: ?Def = switch (q.types.get(i.self)) {
+        inline .adt, .foreign => |a| a.def,
+        .dynamic => query.SelfKey.of(q.types, i.self).dynamic orelse return q.fail(d, "E0785"),
+        .param, .alias => return q.fail(d, "E0118"),
+        else => null,
+    };
+    const code = if (nominal) |owner| blk: {
+        if (owner.crate == d.crate) return;
+        if (!hasAttribute(q, owner, "rustc_has_incoherent_inherent_impls")) return q.fail(d, "E0116");
+        break :blk "E0116";
+    } else blk: {
+        var root = d;
+        while (q.parent(root)) |p| root = p;
+        if (hasAttribute(q, root, "rustc_coherence_is_core")) return;
+        break :blk "E0390";
+    };
+    if (i.items.len == 0) return q.fail(d, code);
+    for (i.items) |member| {
+        if (!hasAttribute(q, member, "rustc_allow_incoherent_impl")) return q.fail(member, code);
+    }
+}
+
+pub fn orphan(q: anytype, d: Def) Error!void {
+    if (q.kind(d) != .impl) return;
+    const i = try q.impl(d);
+    const tr = i.trait orelse return inherentOwner(q, d, i);
+    if (tr.def.crate == d.crate) return;
+    var uncovered = false;
+    for (q.types.items(tr.args)) |arg| {
+        if (arg.sort != .ty) continue;
+        switch (try coverage(q, d, arg.term(), 0)) {
+            .uncovered => uncovered = true,
+            .foreign => {},
+            .local => {
+                if (uncovered) return q.fail(d, "E0210");
+                if ((try q.trait(tr.def)).flags.auto) {
+                    switch (q.types.get(i.self)) {
+                        inline .adt, .foreign => |a| if (a.def.crate != d.crate) return q.fail(d, "E0321"),
+                        else => return q.fail(d, "E0321"),
+                    }
+                }
+                return;
+            },
+        }
+    }
+    return q.fail(d, if (uncovered) "E0210" else "E0117");
+}
+
+pub fn propagate(q: anytype, d: Def, err: anyerror) Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Reported => error.Reported,
+        error.Cycle => error.Cycle,
+        else => q.fail(d, @errorName(err)),
+    };
+}
+
+fn instantiate(q: anytype, d: Def, table: *types.infer.Table) !ty.Term {
+    const g = try q.generics(d);
+    const args = try table.a.alloc(ty.Arg, g.count());
+    defer table.a.free(args);
+    for (args, 0..) |*a, n| {
+        const sort = g.at(@intCast(n)).sort;
+        a.* = .of(sort, try table.fresh(sort, .general));
+    }
+    return table.ts.list(args);
+}
+
+fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
+    var local: ty.Types.Local = undefined;
+    const a = q.query_scratch orelse q.types.allocator();
+    try local.init(a);
+    defer local.deinit();
+    const ts: ty.Types = .{ .global = q.types.global, .local = &local };
+    var table: types.infer.Table = .init(a, ts);
+    defer table.deinit();
+    var cache: types.solve.Cache = .{};
+    var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, .no_args);
+    const defs = [_]Def{ first, second };
+    var substitutions: [2]ty.List = undefined;
+    var heads: [2]ty.Term = undefined;
+    for (defs, 0..) |d, n| {
+        const i = try q.impl(d);
+        substitutions[n] = try instantiate(q, d, &table);
+        const head = if (i.trait) |tr| tr.args else i.self;
+        heads[n] = try types.fold.subst(ts, head, substitutions[n]);
+    }
+    if (ts.flags(heads[0]).has_alias or ts.flags(heads[1]).has_alias) {
+        // If even fresh variables cannot unify the heads, no evaluation
+        // of their constants or projections can make them overlap.
+        {
+            const snap = table.snapshot();
+            defer table.rollback(snap);
+            var obligations: std.ArrayList(types.relate.Deferred) = .empty;
+            defer obligations.deinit(a);
+            var shapes: [2]ty.Term = undefined;
+            for (heads, &shapes) |head, *shape| {
+                shape.* = try types.relate.generalize(&table, try types.fold.eraseFree(ts, head), &obligations);
+            }
+            if (!try types.relate.eq(&table, shapes[0], shapes[1])) return false;
+        }
+        for (&heads) |*head| {
+            if ((try solver.normalize(head)).status != .yes) return error.OverlapNormalization;
+        }
+    }
+    // Different named regions cannot prove disjointness.
+    for (&heads) |*head| head.* = try types.fold.eraseFree(ts, head.*);
+    if (!try types.relate.eq(&table, heads[0], heads[1])) return false;
+    var ambiguous = false;
+    for (defs, substitutions) |d, args| {
+        for (try q.predicates(d)) |bound| {
+            var goal = try types.fold.subst(ts, bound, args);
+            switch (ts.tag(goal)) {
+                .outlives_region, .outlives_ty, .const_has_type => continue,
+                .is_trait => {
+                    // Overlap at runtime suffices even if only one impl can run in const contexts.
+                    var pred = ts.get(goal).is_trait;
+                    if (pred.constness == .maybe) {
+                        pred.constness = .not;
+                        goal = try ts.make(.{ .is_trait = pred });
+                    }
+                },
+                else => {},
+            }
+            switch ((try solver.prove(goal)).status) {
+                .yes => {},
+                .no => {
+                    // A foreign trait may acquire a new upstream impl.
+                    const k = ts.get(goal);
+                    if (k != .is_trait or k.is_trait.trait.crate != d.crate) return error.IntercrateOverlap;
+                    return false;
+                },
+                .overflow => return error.OverlapOverflow,
+                .ambiguous => ambiguous = true,
+            }
+        }
+    }
+    if (ambiguous) return error.AmbiguousOverlap;
+    return true;
+}
+
+pub const Member = struct {
+    name: ids.Symbol,
+    is_type: bool,
+
+    pub fn key(q: anytype, d: Def) Member {
+        return .{ .name = q.name(d), .is_type = q.kind(d) == .assoc_type };
+    }
+};
+pub const Members = std.AutoHashMapUnmanaged(Member, Def);
+
+pub fn coherence(q: anytype, d: Def) Error!void {
+    if (q.kind(d) != .impl) return;
+    const i = try q.impl(d);
+    const key = query.SelfKey.of(q.types, i.self);
+    if (i.trait) |tr| {
+        const flags = (try q.trait(tr.def)).flags;
+        var candidates = q.implsOf(tr.def, key);
+        while (candidates.next()) |other| {
+            if (d.crate == other.crate and other.index >= d.index) continue;
+            const j = try q.impl(other);
+            const opposite = j.trait.?.polarity != tr.polarity;
+            if (!opposite and flags.marker) continue;
+            if (!(overlaps(q, d, other) catch |err| return propagate(q, d, err))) continue;
+            if (opposite) return q.fail(d, "E0751");
+            if (i.has_defaults or j.has_defaults) {
+                if (j.has_defaults and (specializes(q, d, other) catch |err| return propagate(q, d, err))) {
+                    try overrides(q, i, other, j);
+                    continue;
+                }
+                if (i.has_defaults and (specializes(q, other, d) catch |err| return propagate(q, d, err))) {
+                    try overrides(q, j, d, i);
+                    continue;
+                }
+                return q.fail(d, "impl specialization");
+            }
+            return q.fail(d, "E0119");
+        }
+    } else {
+        var names: Members = .empty;
+        const a = q.types.allocator();
+        defer names.deinit(a);
+        for (i.items) |item| try names.put(a, Member.key(q, item), item);
+        for (q.inherentImpls(key)) |other| {
+            if (d.crate == other.crate and other.index >= d.index) continue;
+            for ((try q.impl(other)).items) |item| {
+                const duplicate = names.get(Member.key(q, item)) orelse continue;
+                if (overlaps(q, d, other) catch |err| return propagate(q, d, err)) return q.fail(duplicate, "E0592");
+                break;
+            }
+        }
+    }
+}
+
+// Keep the child parameters rigid. Proving overlap with both sides fresh
+// only shows that the intersection is nonempty.
+fn specializes(q: anytype, child: Def, parent: Def) !bool {
+    const concrete = (try q.impl(child)).trait.?;
+    const general = (try q.impl(parent)).trait.?;
+    if (concrete.polarity != .positive or general.polarity != .positive) return false;
+    if (!q.types.flags(general.args).has_param) return false;
+    if (q.types.flags(general.args).has_alias or q.types.flags(concrete.args).has_alias) return false;
+    var local: ty.Types.Local = undefined;
+    const a = q.query_scratch orelse q.types.allocator();
+    try local.init(a);
+    defer local.deinit();
+    const ts: ty.Types = .{ .global = q.types.global, .local = &local };
+    var table: types.infer.Table = .init(a, ts);
+    defer table.deinit();
+    // Equal shapes may still specialize by predicates alone. Leave that
+    // case open until implication can be checked in both directions.
+    {
+        const snap = table.snapshot();
+        defer table.rollback(snap);
+        const reverse = try types.fold.subst(ts, concrete.args, try instantiate(q, child, &table));
+        if (try types.relate.eq(&table, try types.fold.eraseFree(ts, reverse), try types.fold.eraseFree(ts, general.args))) return false;
+    }
+    const vars = try instantiate(q, parent, &table);
+    const pattern = try types.fold.subst(ts, general.args, vars);
+    if (!try types.relate.eq(&table, pattern, concrete.args)) return false;
+    const args = try table.resolve(vars);
+    if (ts.flags(args).has_infer) return false;
+    const facts = try q.predicates(child);
+    const env = try a.alloc(ty.Arg, facts.len);
+    defer a.free(env);
+    for (env, facts) |*arg, p| arg.* = .of(.ty, p);
+    var cache: types.solve.Cache = .{};
+    var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, try ts.list(env));
+    for (try q.predicates(parent)) |bound| {
+        const goal = try types.fold.subst(ts, bound, args);
+        switch (ts.tag(goal)) {
+            .outlives_region, .outlives_ty => if (std.mem.indexOfScalar(ty.Term, facts, goal) == null) return false,
+            else => if ((try solver.prove(goal)).status != .yes) return false,
+        }
+    }
+    return true;
+}
+
+fn overrides(q: anytype, child: *const query.Impl, parent: Def, general: *const query.Impl) Error!void {
+    if (q.node(parent).item_impl.flags.is_default) return;
+    const a = q.types.allocator();
+    var final: Members = .empty;
+    defer final.deinit(a);
+    for (general.items) |item| {
+        switch (q.node(item)) {
+            inline .item_fn, .item_type, .item_const => |node| if (node.flags.is_default) continue,
+            else => return q.fail(item, "specialization member kind"),
+        }
+        try final.put(a, Member.key(q, item), item);
+    }
+    for (child.items) |item| {
+        if (final.contains(Member.key(q, item))) return q.fail(item, "E0520");
+    }
+}
+
+pub fn inheritedMembers(q: anytype, d: Def, i: *const query.Impl, out: *Members) Error!void {
+    const tr = i.trait.?;
+    var candidates = q.implsOf(tr.def, query.SelfKey.of(q.types, i.self));
+    while (candidates.next()) |parent| {
+        if (parent == d) continue;
+        const general = try q.impl(parent);
+        if (!general.has_defaults) continue;
+        if (!(specializes(q, d, parent) catch |err| return propagate(q, d, err))) continue;
+        for (general.items) |item| try out.put(q.types.allocator(), Member.key(q, item), item);
+    }
+}

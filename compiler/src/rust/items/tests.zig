@@ -379,3 +379,30 @@ test "rust.items conditional const impl bounds permit ordinary overlap" {
     try t.expectError(error.Reported, items.check.coherence(&q, db.definitions[db.definitions.len - 1]));
     try t.expectEqualStrings("E0119", q.faults.items[0].reason);
 }
+
+test "rust.items strict specialization inherits methods and forbids final overrides" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\#[lang="sized"] trait S {}
+        \\trait A { fn f(); fn g(); }
+        \\impl<T> A for T { default fn f() {} fn g() {} }
+        \\impl A for u8 { fn f() {} }
+        \\impl A for u16 { fn g() {} }
+    );
+    var q = db.worker(a, 0);
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    try q.buildIndex();
+    var count: usize = 0;
+    for (db.definitions) |d| {
+        if (q.kind(d) != .impl) continue;
+        try items.check.wellFormed(&q, d);
+        if (count == 2) {
+            try t.expectError(error.Reported, items.check.coherence(&q, d));
+            try t.expectEqualStrings("E0520", q.faults.items[0].reason);
+        } else try items.check.coherence(&q, d);
+        count += 1;
+    }
+    try t.expectEqual(3, count);
+}
