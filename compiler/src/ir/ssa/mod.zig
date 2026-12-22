@@ -199,7 +199,12 @@ pub const Import = struct {
 
 /// An eight-byte slot in `globals` that holds the address of module data or of a function.
 /// Only writable memory can hold one: the loader fills it before the entry runs.
-pub const DataPointer = struct { at: u32, target: union(enum) { rodata: u32, global: u32, function: FnId } };
+pub const DataPointer = struct {
+    at: u32,
+    target: union(enum) { rodata: u32, global: u32, function: FnId },
+    /// The vtables that code can read through this address. Pruning keeps their functions.
+    tables: struct { offset: u32 = 0, len: u32 = 0 } = .{},
+};
 
 pub const Module = struct {
     functions: std.ArrayListUnmanaged(Function) = .empty,

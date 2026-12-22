@@ -1,5 +1,7 @@
 //! The native module stores the size and alignment of the object, then signed 32-bit
-//! displacements from the slots of its drop glue and methods.
+//! displacements from the slots of its drop glue and methods. A supertrait whose slots come first reads
+//! this same table. Every other one has a whole table at a fixed distance before this one, so an
+//! upcast is a subtraction and loads nothing.
 //! The evaluator keeps vtable provenance separate from integer metadata.
 const std = @import("std");
 const IdMap = @import("../map.zig").Map;
@@ -12,6 +14,7 @@ const mem = @import("memory.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const places = @import("places.zig");
 const slices = @import("slices.zig");
+const Shape = @import("../types/select.zig").Shape;
 const A = std.mem.Allocator;
 const Key = struct { source: ty.Ty, interface: ty.Ty };
 pub const Method = struct {
@@ -29,10 +32,86 @@ pub const alignment_at = 8;
 const entries_at = 12;
 /// About the object behind the pointer.
 pub const Info = struct { size: u64, alignment: u32 };
-pub const Table = struct { offset: u32, entries: []const ty.Ty, key: Key, info: Info };
+/// `before` is the bytes of supertraits' tables in front of `offset`.
+pub const Table = struct { offset: u32, before: u32, entries: []const ty.Ty, key: Key, info: Info };
+
+/// A supertrait's table, seen from the table of an object.
+pub const Super = struct {
+    trait: ty.Ty,
+    /// The distance back from the object's table. Zero when both share it.
+    before: u32,
+    /// Its slots, as positions among the object's slots.
+    slots: []const u32,
+};
+/// What every table of one object type looks like.
+pub const Interface = struct {
+    slots: []const ty.Ty,
+    /// The principal, as `exists_trait` with its arguments normalized. Null when only auto traits are listed.
+    trait: ?ty.Ty = null,
+    supers: []const Super = &.{},
+    /// The bytes of supertraits' tables before this one, a multiple of eight.
+    before: u32 = 0,
+
+    /// `slots` starts with `shared` slots of no trait, which start every supertrait's table too.
+    /// The principal's own follow in its order. `traits` runs beside `shapes`.
+    pub fn arrange(a: A, slots: []const ty.Ty, shared: u32, shapes: []const Shape, traits: []const ty.Ty) !Interface {
+        if (shapes.len == 0) return .{ .slots = slots };
+        // A shape names methods in the order of their discovery.
+        const order = shapes[shapes.len - 1].methods;
+        const position = try a.alloc(u32, order.len);
+        for (order, shared..) |m, at| position[m] = @intCast(at);
+        const placed = try a.alloc(Super, shapes.len);
+        const inner = try a.alloc([]const Super, shapes.len);
+        for (shapes, traits, placed, inner) |shape, trait, *own, *below| {
+            const mine = try a.alloc(u32, shared + shape.methods.len);
+            for (mine[0..shared], 0..) |*to, i| to.* = @intCast(i);
+            for (shape.methods, mine[shared..]) |m, *to| to.* = position[m];
+            var supers: std.ArrayList(Super) = .empty;
+            var before: u32 = 0;
+            for (shape.supers) |id| {
+                const super = placed[id];
+                if (find(supers.items, super.trait, null) != null) continue;
+                // Sharing a table shares what lies before it too, so only one supertrait can bring any.
+                const shares = std.mem.startsWith(u32, mine, super.slots) and (before == 0 or super.before == 0);
+                const at = if (shares) 0 else before + std.mem.alignForward(u32, size(super.slots.len), 8);
+                before = @max(before, at + super.before);
+                // Diamonds can double the bytes at every level.
+                if (before > 1 << 20) return error.VtableOverflow;
+                try supers.append(a, .{ .trait = super.trait, .before = at, .slots = super.slots });
+                for (inner[id]) |s| if (find(supers.items, s.trait, at + s.before) == null) {
+                    try supers.append(a, .{ .trait = s.trait, .before = at + s.before, .slots = s.slots });
+                };
+            }
+            // Until a subtrait places it, `before` holds the bytes that come with it.
+            own.* = .{ .trait = trait, .before = before, .slots = mine };
+            below.* = supers.items;
+        }
+        const last = shapes.len - 1;
+        return .{ .slots = slots, .trait = traits[last], .supers = inner[last], .before = placed[last].before };
+    }
+
+    /// The slot that `wanted` calls `index` in the table `before` bytes back, as a position among these slots.
+    fn slot(self: Interface, before: u32, wanted: Interface, index: u32) !u32 {
+        if (index >= wanted.slots.len) return error.InvalidVtableSlot;
+        // Without a trait there is only the glue, at the start of every table.
+        const trait = wanted.trait orelse return index;
+        if (before == 0 and self.trait == trait) return index;
+        const super = find(self.supers, trait, before) orelse return error.InvalidVtableSlot;
+        return if (index < super.slots.len) super.slots[index] else error.InvalidVtableSlot;
+    }
+};
+fn find(supers: []const Super, trait: ty.Ty, before: ?u32) ?Super {
+    return for (supers) |s| {
+        if (s.trait == trait and (before == null or before.? == s.before)) break s;
+    } else null;
+}
+fn size(slots: usize) u32 {
+    return @intCast(entries_at + slots * 4);
+}
+
 pub const Registry = struct {
     methods: IdMap(ty.Ty, Method) = .empty,
-    interfaces: IdMap(ty.Ty, []const ty.Ty) = .empty,
+    interfaces: IdMap(ty.Ty, Interface) = .empty,
     tables: IdMap(Key, Table) = .empty,
 
     pub fn deinit(self: *Registry, a: A) void {
@@ -41,12 +120,24 @@ pub const Registry = struct {
         self.tables.deinit(a);
     }
 
-    pub fn bind(self: *Registry, a: A, ts: ty.Types, module: *ssa.Module, instances: *const calls.Instances, concrete: ty.Ty, info: Info, interface: ty.Ty, slots: []const ty.Ty, entries: []const ty.Ty) !void {
+    /// How far before a table of `from` its table of `to` is. Zero for a list that differs only in auto
+    /// traits and for a supertrait that shares the table.
+    pub fn distance(self: *const Registry, from: ty.Ty, to: ty.Ty) !u32 {
+        if (from == to) return 0;
+        const have = self.interfaces.get(from) orelse return error.GapVtable;
+        const want = self.interfaces.get(to) orelse return error.GapVtable;
+        const trait = want.trait orelse return 0;
+        if (have.trait == trait) return 0;
+        return (find(have.supers, trait, null) orelse return error.GapObjectUpcast).before;
+    }
+
+    pub fn bind(self: *Registry, a: A, ts: ty.Types, module: *ssa.Module, instances: *const calls.Instances, concrete: ty.Ty, info: Info, interface: ty.Ty, shape: Interface, entries: []const ty.Ty) !void {
+        const slots = shape.slots;
         if (ts.tag(interface) != .dynamic or entries.len == 0 or entries.len != slots.len or entries.len > std.math.maxInt(u29)) return error.InvalidVtable;
         const key: Key = .{ .source = concrete, .interface = interface };
         if (self.tables.contains(key)) return error.DuplicateVtable;
         if (self.interfaces.get(interface)) |previous| {
-            if (!std.mem.eql(ty.Ty, previous, slots)) return error.InvalidVtableSlot;
+            if (!std.mem.eql(ty.Ty, previous.slots, slots)) return error.InvalidVtableSlot;
         }
         const ids = try a.alloc(ssa.FnId, entries.len);
         defer a.free(ids);
@@ -78,15 +169,50 @@ pub const Registry = struct {
         var header: [entries_at]u8 = undefined;
         std.mem.writeInt(u64, header[size_at..][0..8], info.size, .little);
         std.mem.writeInt(u32, header[alignment_at..][0..4], info.alignment, .little);
-        const offset = try module.addVtable(a, &header, ids);
-        self.interfaces.putAssumeCapacity(interface, slots);
-        self.tables.putAssumeCapacity(key, .{ .key = key, .offset = offset, .entries = entries, .info = info });
+        const callees = try a.alloc(ssa.FnId, ids.len);
+        defer a.free(callees);
+        var back = shape.before;
+        var first: ?u32 = null;
+        const offset = while (true) {
+            // Of the traits that share a table, the one with the most slots describes it.
+            var n: usize = if (back == 0) ids.len else 0;
+            if (back == 0) @memcpy(callees, ids);
+            var nearer: u32 = 0;
+            for (shape.supers) |super| {
+                if (super.before < back) nearer = @max(nearer, super.before);
+                if (super.before != back or super.slots.len <= n) continue;
+                n = super.slots.len;
+                for (super.slots, callees[0..n]) |at, *id| id.* = ids[at];
+            }
+            const at = try module.addVtable(a, &header, callees[0..n]);
+            if (first == null) first = at;
+            if (at != first.? + (shape.before - back)) return error.InvalidVtable;
+            if (back == 0) break at;
+            back = nearer;
+        };
+        self.interfaces.putAssumeCapacity(interface, shape);
+        self.tables.putAssumeCapacity(key, .{ .key = key, .offset = offset, .before = shape.before, .entries = entries, .info = info });
     }
 };
 
-/// The bytes of a whole table in the module.
-pub fn bytes(t: Table) u32 {
-    return @intCast(entries_at + t.entries.len * 4);
+/// A table, seen from `before` bytes in front of it.
+pub const View = struct {
+    table: Table,
+    before: u32,
+
+    pub fn offset(v: View) u32 {
+        return v.table.offset - v.before;
+    }
+    /// Every byte that code can read from here. Upcasts go further back.
+    pub fn span(v: View) struct { offset: u32, len: u32 } {
+        return .{ .offset = v.table.offset - v.table.before, .len = v.table.before + size(v.table.entries.len) };
+    }
+};
+/// The address of a table. Upcasts read the bytes in front of it, so the reference covers them.
+pub fn address(b: *ssa.SsaBuilder, v: View) !ssa.ValueId {
+    const all = v.span();
+    const start = try b.reinterpret(try b.strPtr(all.offset, all.len), .u64);
+    return if (v.offset() == all.offset) start else b.add(start, try b.constU64(v.offset() - all.offset));
 }
 pub fn table(reg: ?*const Registry, source: ty.Ty, interface: ty.Ty) !Table {
     const r = reg orelse return error.GapVtable;
@@ -95,7 +221,7 @@ pub fn table(reg: ?*const Registry, source: ty.Ty, interface: ty.Ty) !Table {
 pub fn method(reg: ?*const Registry, item: ty.Ty) !?Method {
     const r = reg orelse return null;
     const m = r.methods.get(item) orelse return null;
-    const slots = r.interfaces.get(m.interface) orelse return error.GapVtable;
+    const slots = (r.interfaces.get(m.interface) orelse return error.GapVtable).slots;
     if (m.index >= slots.len or slots[m.index] != item) return error.InvalidVtableSlot;
     return m;
 }
@@ -117,27 +243,35 @@ pub fn receiver(c: *lower.Context, m: Method, op: g.Operand) !lower.Pair {
         if (s.t != m.interface) return error.InvalidVtableReceiver;
         return .{ .lo = try s.address(c), .hi = try s.length(c) };
     }
-    const src = try slices.source(c, op);
-    if (try places.pointee(c.ts, src.t) != m.interface) return error.InvalidVtableReceiver;
-    return src.readPair(c);
+    if (try places.pointee(c.ts, try c.operandType(op)) != m.interface) return error.InvalidVtableReceiver;
+    return slices.pair(c, op);
 }
 
 pub const Loaded = struct {
     registry: ?*const Registry,
     addresses: IdMap(u32, mem.Pointer) = .empty,
-    tables: IdMap(u32, Table) = .empty,
+    tables: IdMap(u32, View) = .empty,
     const Entry = struct { item: ty.Ty, receiver: eval.Slot };
     pub fn deinit(self: *Loaded, a: A) void {
         self.addresses.deinit(a);
         self.tables.deinit(a);
     }
     pub fn metadata(self: *Loaded, frame: *eval.Frame, source: ty.Ty, interface: ty.Ty) !mem.Pointer {
-        const t = try table(self.registry, source, interface);
-        const entry = try self.addresses.getOrPut(frame.a, t.offset);
+        return self.view(frame, .{ .table = try table(self.registry, source, interface), .before = 0 });
+    }
+    /// The table `by` bytes before the one at `meta`.
+    pub fn raise(self: *Loaded, frame: *eval.Frame, meta: mem.Pointer, by: u32) !mem.Pointer {
+        if (by == 0) return meta;
+        const v = try self.of(meta);
+        if (by > v.table.before - v.before) return error.InvalidVtable;
+        return self.view(frame, .{ .table = v.table, .before = v.before + by });
+    }
+    pub fn view(self: *Loaded, frame: *eval.Frame, v: View) !mem.Pointer {
+        const entry = try self.addresses.getOrPut(frame.a, v.offset());
         if (!entry.found_existing) {
             const ptr = try frame.mem.alloc(frame.a, 0, 4);
             try frame.mem.freeze(ptr);
-            try self.tables.put(frame.a, ptr.id, t);
+            try self.tables.put(frame.a, ptr.id, v);
             entry.value_ptr.* = ptr;
         }
         return entry.value_ptr.*;
@@ -158,14 +292,18 @@ pub const Loaded = struct {
         try frame.consume(args[0], src);
         return found;
     }
-    pub fn of(self: *const Loaded, meta: mem.Pointer) !Table {
+    pub fn of(self: *const Loaded, meta: mem.Pointer) !View {
         if (meta.offset != 0) return error.InvalidVtable;
         return self.tables.get(meta.id) orelse error.InvalidVtable;
     }
     fn select(self: *Loaded, m: Method, ptr: mem.Pointer, meta: mem.Pointer) !Entry {
-        const t = try self.of(meta);
-        if (t.key.interface != m.interface or m.index >= t.entries.len) return error.InvalidVtableSlot;
-        return .{ .item = t.entries[m.index], .receiver = .{ .address = ptr, .t = t.key.source } };
+        const v = try self.of(meta);
+        const t = v.table;
+        const registry = self.registry orelse return error.GapVtable;
+        const have = registry.interfaces.get(t.key.interface) orelse return error.GapVtable;
+        const at = try have.slot(v.before, registry.interfaces.get(m.interface) orelse return error.GapVtable, m.index);
+        if (at >= t.entries.len) return error.InvalidVtableSlot;
+        return .{ .item = t.entries[at], .receiver = .{ .address = ptr, .t = t.key.source } };
     }
 };
 
@@ -208,7 +346,7 @@ test "rust.code virtual methods select signed relative entries and preserve rece
         try instances.put(a, impls[i], .{ .id = id, .signature = concrete_sig });
         try bodies.put(a, impls[i], f);
     }
-    try registry.bind(a, ts, &module, &instances, word, .{ .size = 8, .alignment = 8 }, interface, &methods, &impls);
+    try registry.bind(a, ts, &module, &instances, word, .{ .size = 8, .alignment = 8 }, interface, .{ .slots = &methods }, &impls);
     var caller = try native.parse(a, "2 u64 u64 u64 u64 u64 u64; 3 copy 1; 4 copy 3; 5 copy 4; goto 1; ret");
     const locals = try a.dupe(g.LocalInfo, caller.locals);
     caller.locals = locals;
@@ -243,4 +381,67 @@ test "rust.code virtual methods select signed relative entries and preserve rece
             try std.testing.expectEqual(expected, @as(u128, run(x, y)));
         }
     }
+}
+
+test "rust.code virtual every supertrait's table is whole at the distance its subtrait says" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Terms are only compared. Each trait has one method, found supertraits first:
+    // R; A: R; B: R; C: A + B; D: B + C.
+    const none: @FieldType(Shape, "trait") = .{ .def = .fromRaw(1), .args = .no_args };
+    const shapes = [_]Shape{
+        .{ .trait = none, .methods = &.{0}, .supers = &.{} },
+        .{ .trait = none, .methods = &.{ 0, 1 }, .supers = &.{0} },
+        .{ .trait = none, .methods = &.{ 0, 2 }, .supers = &.{0} },
+        .{ .trait = none, .methods = &.{ 0, 1, 2, 3 }, .supers = &.{ 1, 2 } },
+        .{ .trait = none, .methods = &.{ 0, 2, 1, 3, 4 }, .supers = &.{ 2, 3 } },
+    };
+    var traits: [shapes.len]ty.Ty = undefined;
+    for (&traits, 1..) |*trait, i| trait.* = @fromBackingInt(@intCast(i));
+    var all: [shapes.len]Interface = undefined;
+    for (&all, 0..) |*out, i| {
+        // Slot k of the object calls method k - 1. Slot 0 is the glue.
+        const slots = try a.alloc(ty.Ty, shapes[i].methods.len + 1);
+        @memset(slots, .unit);
+        // A shape alone numbers its methods as it finds them.
+        const alone = try a.dupe(Shape, shapes[0 .. i + 1]);
+        for (alone) |*s| {
+            const methods = try a.dupe(u32, s.methods);
+            for (methods) |*m| m.* = @intCast(std.mem.indexOfScalar(u32, shapes[i].methods, m.*) orelse shapes[i].methods.len);
+            s.methods = methods;
+        }
+        // Those that it does not inherit are absent from a real one.
+        var kept: std.ArrayList(Shape) = .empty;
+        var names: std.ArrayList(ty.Ty) = .empty;
+        var ids: [shapes.len]u32 = undefined;
+        for (alone, 0..) |s, k| {
+            if (std.mem.indexOfScalar(u32, s.methods, @intCast(shapes[i].methods.len)) != null) continue;
+            const supers = try a.dupe(u32, s.supers);
+            for (supers) |*id| id.* = ids[id.*];
+            ids[k] = @intCast(kept.items.len);
+            try kept.append(a, .{ .trait = none, .methods = s.methods, .supers = supers });
+            try names.append(a, traits[k]);
+        }
+        out.* = try .arrange(a, slots, 1, kept.items, names.items);
+    }
+    try t.expectEqual(0, find(all[1].supers, traits[0], null).?.before);
+    try t.expectEqual(0, find(all[3].supers, traits[1], null).?.before);
+    // B in C: a header of 12 bytes and three slots.
+    try t.expectEqual(24, find(all[3].supers, traits[2], null).?.before);
+    try t.expectEqual(24, all[3].before);
+    // C in D has a table of its own, with that of B before it.
+    try t.expectEqual(32, find(all[4].supers, traits[3], null).?.before);
+    try t.expectEqual(56, all[4].before);
+    for (all) |object| for (object.supers) |super| {
+        const own = all[std.mem.indexOfScalar(ty.Ty, &traits, super.trait).?];
+        try t.expectEqual(own.slots.len, super.slots.len);
+        try t.expect(super.before + own.before <= object.before);
+        // Each cast from the supertrait lands on a table of the object with the same slots.
+        for (own.supers) |next| {
+            const far = find(object.supers, next.trait, super.before + next.before) orelse return error.MissingTable;
+            for (next.slots, far.slots) |inside, slot| try t.expectEqual(slot, super.slots[inside]);
+        }
+    };
 }

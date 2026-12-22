@@ -15,7 +15,7 @@ const Target = abi.Target;
 const A = std.mem.Allocator;
 const t = std.testing;
 
-const Kind = enum { u8, i8, u16, i16, u32, i32, u64, i64, u128, f32, f64, Bytes, Small, Singles, Words, Doubles, WordDouble, DoubleWord, Large, Huge };
+const Kind = enum { u8, i8, u16, i16, u32, i32, u64, i64, u128, f16, f32, f64, f128, Bytes, Small, Singles, Words, Doubles, WordDouble, DoubleWord, Large, Huge };
 
 const Bytes = extern struct { a: u8, b: u8 };
 const Small = extern struct { a: u8, b: u32 };
@@ -38,8 +38,10 @@ fn Zig(comptime kind: Kind) type {
         .u64 => u64,
         .i64 => i64,
         .u128 => u128,
+        .f16 => f16,
         .f32 => f32,
         .f64 => f64,
+        .f128 => f128,
         inline else => |k| @field(@This(), @tagName(k)),
     };
 }
@@ -67,36 +69,43 @@ const signatures = blk: {
     break :blk out;
 };
 
+/// Zig aligns an f128 to 8 on ARM Darwin. Rust aligns it to 16 everywhere.
+fn alignment(comptime T: type) usize {
+    return if (T == f128) 16 else @alignOf(T);
+}
+
 fn Frame(comptime s: Signature) type {
     const k = s.args;
     return extern struct {
-        a0: Zig(k[0]),
-        a1: Zig(k[1]),
-        a2: Zig(k[2]),
-        a3: Zig(k[3]),
-        a4: Zig(k[4]),
-        a5: Zig(k[5]),
-        a6: Zig(k[6]),
-        a7: Zig(k[7]),
-        a8: Zig(k[8]),
-        a9: Zig(k[9]),
-        a10: Zig(k[10]),
-        a11: Zig(k[11]),
+        a0: Zig(k[0]) align(alignment(Zig(k[0]))),
+        a1: Zig(k[1]) align(alignment(Zig(k[1]))),
+        a2: Zig(k[2]) align(alignment(Zig(k[2]))),
+        a3: Zig(k[3]) align(alignment(Zig(k[3]))),
+        a4: Zig(k[4]) align(alignment(Zig(k[4]))),
+        a5: Zig(k[5]) align(alignment(Zig(k[5]))),
+        a6: Zig(k[6]) align(alignment(Zig(k[6]))),
+        a7: Zig(k[7]) align(alignment(Zig(k[7]))),
+        a8: Zig(k[8]) align(alignment(Zig(k[8]))),
+        a9: Zig(k[9]) align(alignment(Zig(k[9]))),
+        a10: Zig(k[10]) align(alignment(Zig(k[10]))),
+        a11: Zig(k[11]) align(alignment(Zig(k[11]))),
         /// What the callee returns, and what its caller received.
-        returned: Zig(s.result),
-        received: Zig(s.result),
+        returned: Zig(s.result) align(alignment(Zig(s.result))),
+        received: Zig(s.result) align(alignment(Zig(s.result))),
         /// Where the callee puts its arguments.
         seen: *@This(),
     };
 }
 
-fn Callee(comptime s: Signature, comptime cc: std.lang.CallingConvention) type {
+fn Callee(comptime s: Signature, comptime target: Target) type {
     const k = s.args;
+    const cc = native.callerConvention(target);
+    const Result = native.Returned(Zig(s.result), target);
     return struct {
-        fn run(p: *Frame(s), a0: Zig(k[0]), a1: Zig(k[1]), a2: Zig(k[2]), a3: Zig(k[3]), a4: Zig(k[4]), a5: Zig(k[5]), a6: Zig(k[6]), a7: Zig(k[7]), a8: Zig(k[8]), a9: Zig(k[9]), a10: Zig(k[10]), a11: Zig(k[11])) callconv(cc) Zig(s.result) {
+        fn run(p: *Frame(s), a0: native.Passed(Zig(k[0])), a1: native.Passed(Zig(k[1])), a2: native.Passed(Zig(k[2])), a3: native.Passed(Zig(k[3])), a4: native.Passed(Zig(k[4])), a5: native.Passed(Zig(k[5])), a6: native.Passed(Zig(k[6])), a7: native.Passed(Zig(k[7])), a8: native.Passed(Zig(k[8])), a9: native.Passed(Zig(k[9])), a10: native.Passed(Zig(k[10])), a11: native.Passed(Zig(k[11]))) callconv(cc) Result {
             const out = p.seen;
-            inline for (0..arity) |i| @field(out, name(i)) = .{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11 }[i];
-            return p.returned;
+            inline for (0..arity) |i| @field(out, name(i)) = native.as(Zig(k[i]), .{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11 }[i]);
+            return native.as(Result, p.returned);
         }
     };
 }
@@ -232,7 +241,7 @@ fn build(types: *Types, comptime s: Signature, def: u32) !Built {
 fn fill(rng: std.Random, value: anytype) void {
     switch (@typeInfo(@TypeOf(value.*))) {
         .int => value.* = rng.int(@TypeOf(value.*)),
-        .float => value.* = rng.float(@TypeOf(value.*)),
+        .float => value.* = @floatCast(rng.float(f64)),
         .@"struct" => |info| inline for (info.field_names) |field| fill(rng, &@field(value, field)),
         else => comptime unreachable,
     }
@@ -245,8 +254,8 @@ fn Convention(comptime target: Target, comptime s: Signature) type {
         const Caller = *const fn (usize, *F) callconv(cc) void;
 
         fn call(p: *F, callee: usize) void {
-            const run: *const @TypeOf(Callee(s, cc).run) = @ptrFromInt(callee);
-            p.received = run(p, p.a0, p.a1, p.a2, p.a3, p.a4, p.a5, p.a6, p.a7, p.a8, p.a9, p.a10, p.a11);
+            const run: *const @TypeOf(Callee(s, target).run) = @ptrFromInt(callee);
+            p.received = native.as(Zig(s.result), run(p, native.pass(p.a0), native.pass(p.a1), native.pass(p.a2), native.pass(p.a3), native.pass(p.a4), native.pass(p.a5), native.pass(p.a6), native.pass(p.a7), native.pass(p.a8), native.pass(p.a9), native.pass(p.a10), native.pass(p.a11)));
         }
 
         fn check(comptime what: []const u8, rng: std.Random, caller: ?Caller, callee: usize) !void {
@@ -378,6 +387,7 @@ test "rust.code convention rows place arguments and results as their documents s
     inline for ([_]struct { Kind, []const u8 }{
         .{ .u128, "pair64 pair64 pair64 pair64" },
         .{ .f32, "f32 f32 f32 f32" },
+        .{ .f128, "pair_quad pair_quad pair_quad *u64" },
         .{ .Small, "u64 u64 u64 u64" },
         .{ .Singles, "pair_ff pair_ff f64 u64" },
         .{ .Words, "pair64 pair64 pair64 *u64" },
@@ -416,7 +426,7 @@ fn agree(comptime target: Target, comptime s: Signature, a: A, types: *Types, bu
     }
     errdefer std.debug.print("{t} args {any} result {t}\n", .{ target, s.args, s.result });
     const C = Convention(target, s);
-    const zig_callee = @intFromPtr(&Callee(s, C.cc).run);
+    const zig_callee = @intFromPtr(&Callee(s, target).run);
     const opts: abi.Options = .{ .records = &types.table, .c_abi = c_symbol, .target = target };
     var exported = opts;
     exported.export_c = true;

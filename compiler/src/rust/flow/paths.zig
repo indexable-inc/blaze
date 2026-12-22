@@ -30,3 +30,17 @@ pub fn count(ts: ty.Types, t: ty.Ty) ?u32 {
     if (n != .ct_int or n.ct_int.w1 | n.ct_int.w2 | n.ct_int.w3 != 0) return null;
     return n.ct_int.w0;
 }
+
+/// The type of a run of elements: a shorter array, or the slice's own type.
+pub fn part(ts: ty.Types, t: ty.Ty, sub: @FieldType(g.Projection, "subslice")) !ty.Ty {
+    const k = ts.get(t);
+    if (k == .slice) return t;
+    if (k != .array) return error.InvalidSubslice;
+    const n = count(ts, t) orelse return error.GapSymbolicArrayPart;
+    if (sub.to > n) return error.InvalidSubslice;
+    const end = if (sub.from_end) n - sub.to else sub.to;
+    if (sub.from > end) return error.InvalidSubslice;
+    var len = ts.get(k.array.len).ct_int;
+    len.w0 = end - sub.from;
+    return ts.make(.{ .array = .{ .elem = k.array.elem, .len = try ts.make(.{ .ct_int = len }) } });
+}

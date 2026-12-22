@@ -93,6 +93,7 @@ test "rust.code pointers and integers behind a pattern" {
 
 test "rust.code constants read and write packed fields" {
     const prelude =
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {fn drop(&mut self);} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
         \\#[repr(C,packed)] struct P{a:u8,n:u32,w:u64} #[repr(C,packed(2))] struct Two{a:u8,n:u64,s:[u16;2]} #[repr(C,packed)] struct Refs<'a>{a:u8,r:&'a i32,s:&'a [i32]}
         \\#[repr(C)] struct Whole{x:u32,y:u32} #[repr(C,packed)] struct Holds{a:u8,w:Whole,o:Maybe<u32>} enum Maybe<T>{No,Yes(T)}
         \\

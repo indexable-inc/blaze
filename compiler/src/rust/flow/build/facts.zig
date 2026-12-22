@@ -15,6 +15,14 @@ pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 /// the type is covariant.
 const Constructor = struct { index: u32, count: usize, owner: ids.Def, overlay: bool, bare: bool };
 pub const Destructors = IdMap(ty.Ty, void);
+/// An instance has no lifetimes left to check, so its loans are proved in the generic body.
+pub const Part = enum {
+    whole,
+    /// Every check of a generic body, without a graph to run. The graph that comes out is not for use.
+    proof,
+    /// The graph of an instance whose generic body has its proof. What its types owe is still checked.
+    instance,
+};
 pub const Facts = struct {
     pub const Linear = linear.Facts;
     cache: ?*types.solve.Cache = null,
@@ -26,6 +34,7 @@ pub const Facts = struct {
     /// See `check/loans.zig`.
     args: ty.List = .no_args,
     paid: ?*@import("../check/constrain.zig").Paid = null,
+    part: Part = .whole,
     captured: []const typed.Capture = &.{},
     mutable: []const bool = &.{},
     pin: ?ids.Def = null,
@@ -48,6 +57,8 @@ pub const Facts = struct {
     constants: IdMap(ids.Def, void) = .empty,
     /// Borrowed expressions, other than literals, whose value is made once and lives forever.
     promoted: IdMap(hir.Expr, void) = .empty,
+    /// Borrowed expressions whose temporaries the value of a constant or static keeps.
+    lasting: IdMap(hir.Expr, void) = .empty,
     /// The body's own generic arguments, which a `const` block inside it shares.
     generics: ty.List = .no_args,
     floats: IdMap(ids.Symbol, []const u8) = .empty,
@@ -525,8 +536,46 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         if (h.exprs[@backingInt(e)] == .lit or !constant(&facts, ts, h, t, e)) continue;
         if (try inert(&facts, &solver, h, t, e)) try facts.promoted.put(a, e, {});
     }
+    switch (q.kind(h.owner)) {
+        .static, .const_, .assoc_const, .anon_const => try keep(&facts, a, h, t, h.value, 0),
+        else => {},
+    }
     facts.linear = try .collect(&solver, &facts.behavior, t.resolution, h.owner, output, t.local_ty);
     return facts;
+}
+
+/// Finds the borrows that a `let` would extend to its own scope. A constant's value has no scope.
+fn keep(facts: *Facts, a: std.mem.Allocator, h: *const hir.Body, t: *const typed.Typed, e: hir.Expr, depth: usize) anyerror!void {
+    if (depth >= 128) return error.GapExpressionDepth;
+    const list = switch (h.exprs[@backingInt(e)]) {
+        .borrow => |b| {
+            var base = b.value;
+            for (0..128) |_| {
+                try facts.lasting.put(a, base, {});
+                base = switch (h.exprs[@backingInt(base)]) {
+                    .field => |f| f.value,
+                    .index => |x| x.value,
+                    .unary => |u| if (u.op == .deref) u.value else break,
+                    else => break,
+                };
+            } else return error.GapExpressionDepth;
+            return keep(facts, a, h, t, b.value, depth + 1);
+        },
+        .cast => |c| return keep(facts, a, h, t, c.value, depth + 1),
+        .block => |b| return if (b.tail.unwrap()) |tail| keep(facts, a, h, t, tail, depth + 1),
+        .if_ => |x| {
+            try keep(facts, a, h, t, x.then, depth + 1);
+            return if (x.else_.unwrap()) |other| keep(facts, a, h, t, other, depth + 1);
+        },
+        .array, .tuple => |r| h.list(r),
+        .call => |c| if (t.resolution[@backingInt(c.callee)] == .item and facts.constructors.contains(t.resolution[@backingInt(c.callee)].item.def)) h.list(c.args) else return,
+        .struct_ => |x| {
+            for (h.list(x.fields)) |f| try keep(facts, a, h, t, f.value, depth + 1);
+            return;
+        },
+        else => return,
+    };
+    for (list) |x| try keep(facts, a, h, t, x, depth + 1);
 }
 
 /// Whether a value is made of literals and constants alone, so that making it

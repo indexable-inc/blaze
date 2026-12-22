@@ -197,6 +197,23 @@ pub const callable: []const Target = switch (host.cpu.arch) {
     else => &.{},
 };
 
+/// Zig on ARM Darwin passes an f128 as two integers. LLVM, and so rustc, uses a vector register there too.
+pub fn Passed(comptime T: type) type {
+    return if (T == f128 and jit.arm_host and host.os.tag.isDarwin()) @Vector(2, u64) else T;
+}
+/// Zig returns an f128 in xmm0 on Win64. LLVM, and so rustc, writes it where a hidden first argument points,
+/// as both do for a record of its size.
+pub fn Returned(comptime T: type, comptime target: Target) type {
+    return if (T == f128 and target == .win64) extern struct { value: f128 } else Passed(T);
+}
+pub fn pass(x: anytype) Passed(@TypeOf(x)) {
+    return as(Passed(@TypeOf(x)), x);
+}
+pub fn as(comptime T: type, x: anytype) T {
+    comptime std.debug.assert(@sizeOf(T) == @sizeOf(@TypeOf(x)));
+    return std.mem.bytesToValue(T, std.mem.asBytes(&x));
+}
+
 // `.c` is the host's convention, so it calls code built for any other target wrongly.
 pub fn callerConvention(comptime target: Target) std.lang.CallingConvention {
     return switch (target) {
@@ -262,11 +279,7 @@ pub fn runCases(ts: ty.Types, body: *const g.Body, division: bool) !void {
         const expected = try eval(scratch.allocator(), ts, body, &.{ x, y });
         const actual = run(x, y);
         if (@import("scalar_eval.zig").Float.of(body.locals[0].ty)) |ft| {
-            const both_nan = switch (ft) {
-                .single => std.math.isNan(@as(f32, @bitCast(@as(u32, @truncate(expected))))) and std.math.isNan(@as(f32, @bitCast(@as(u32, @truncate(actual))))),
-                .double => std.math.isNan(@as(f64, @bitCast(@as(u64, @truncate(expected))))) and std.math.isNan(@as(f64, @bitCast(actual))),
-            };
-            if (both_nan) continue;
+            if (ft.isNan(expected) and ft.isNan(actual)) continue;
         }
         try t.expectEqual(expected, @as(u128, actual));
     }
@@ -328,7 +341,7 @@ test "rust.code graph text faults and lowering refusals" {
         .{ .source = "1 u64 u64; ret 1", .fault = error.ExtraOperand },
     }) |c| try t.expectError(c.fault, parse(a, c.source));
     for ([_]Case{
-        .{ .source = "1 f16 f16; 0 copy 1; ret", .fault = error.GapFloat },
+        .{ .source = "2 f128 f128 f128; 0 add 1 2; ret", .fault = error.GapFloatRoutine },
     }) |c| {
         const body = try parse(a, c.source);
         try t.expectError(c.fault, lower(t.allocator, ts, &body));

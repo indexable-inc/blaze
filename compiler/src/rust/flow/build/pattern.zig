@@ -479,8 +479,6 @@ const Fields = struct {
         for (pats) |child| {
             const n = s.h.pats[@backingInt(child)];
             if (n != .rest and !(n == .bind and n.bind.sub != .none and nested(s, child) == null)) continue;
-            // A part of an array has another type.
-            if (n == .bind and s.ts.tag(parent.t) != .slice) return error.GapBoundSliceRest;
             rest = true;
         }
         const min: u32 = @intCast(pats.len - @intFromBool(rest));
@@ -529,8 +527,8 @@ const Fields = struct {
                 };
                 if (node == .bind and node.bind.sub != .none and nested(s, p) == null) {
                     it.rest = true;
-                    const middle = try s.project(base, .{ .subslice = .{ .from = @intCast(it.pos - 1), .to = @intCast(it.pats.len - it.pos), .from_end = true } });
-                    return .{ .pat = p, .index = it.pos - 1, .subject = .{ .t = it.parent.t, .value = .{ .move = middle } } };
+                    const step: g.Projection = .{ .subslice = .{ .from = @intCast(it.pos - 1), .to = @intCast(it.pats.len - it.pos), .from_end = true } };
+                    return .{ .pat = p, .index = it.pos - 1, .subject = .{ .t = try g.stepType(s.ts, it.parent.t, step), .value = .{ .move = try s.project(base, step) } } };
                 }
                 const offset = if (it.rest) it.pats.len - it.pos + 1 else it.pos - 1;
                 const field = try s.project(base, .{ .constant_index = .{ .offset = @intCast(offset), .min_len = seq.min, .from_end = it.rest } });

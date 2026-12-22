@@ -143,7 +143,9 @@ pub fn print(a: A, w: *Io.Writer, old: *const ledger.Table, new: *const ledger.T
             var here: usize = 0;
             var bad: std.AutoHashMapUnmanaged(u64, void) = .empty;
             for (root.rows.bad.items) |row| if (row.rung == .items) try bad.put(a, row.key, {});
-            for (before.rows.ok.getPtrConst(.items).items) |key| here += @intFromBool(!root.rows.has(.items, key) and !bad.contains(key));
+            if (root.cells.getPtrConst(.items).measured) {
+                for (before.rows.ok.getPtrConst(.items).items) |key| here += @intFromBool(!root.rows.has(.items, key) and !bad.contains(key));
+            }
             if (here != 0) try w.print("GONE {s}: {d} items that were ok no longer exist\n", .{ name, here });
             gone += here;
         }

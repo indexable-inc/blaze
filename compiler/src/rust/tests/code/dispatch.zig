@@ -15,12 +15,17 @@ test "rust.code an assignment inside another value ends the old one first" {
 }
 
 test "rust.code patterns with alternatives, nested bindings and slice rests run" {
-    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} enum O{A(i32),B(i32),C} ";
+    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} enum O{A(i32),B(i32),C} ";
     inline for (.{
         .{ "fn g(x:O)->i32{match x{O::A(y)|O::B(y)=>y,O::C=>5}} fn f()->i32{g(O::A(100))+g(O::B(20))+g(O::C)}", 125 },
         .{ "fn g(x:i32,y:i32)->i32{match (x,y){(1,z)|(z,1)=>z,_=>0}} fn f()->i32{g(1,40)+g(2,1)+g(3,3)}", 42 },
         .{ "fn g(x:i32)->i32{match x{-5..=-2=>1,-1=>2,y@(3|4)=>y*10,_=>0}} fn f()->i32{g(-5)+g(-1)+g(4)+g(-6)}", 43 },
         .{ "fn g(x:&[i32])->i32{match x{[a,m@..,b]=>*a+*b+g(m),[a]=>*a*100,[]=>0}} fn f()->i32{g(&[1,2,3,4,5])}", 312 },
+        // Part of an array is a shorter array.
+        .{ "fn f()->i32{let x=[1,2,3,4,5]; let [a,m@..,b]=&x; *a+*b*10+m[1]*100+m[2]*1000}", 4351 },
+        .{ "fn f()->i32{let [_,m@..]=[1,2,3]; m[0]*10+m[1]}", 23 },
+        .{ "fn f()->i32{let x=[[1,2,3],[4,5,6]]; let [_,[_,m@..]]=&x; m[0]*10+m[1]}", 56 },
+        .{ "fn f()->i32{let mut x=[1,2,3]; let [_,m@..]=&mut x; m[1]=7; x[1]*10+x[2]}", 27 },
     }) |row| try @import("../programs.zig").expectSource(prefix ++ row[0], row[1]);
 }
 
@@ -41,5 +46,25 @@ test "rust.code borrowed constants, struct updates and repeated constants run" {
         .{ "fn g()->&'static [E;3]{&[E::A,E::B(3),E::C{x:W(-1)}]} fn v(e:&E)->i32{match e{E::A=>10,E::B(n)=>*n,E::C{x}=>x.0}} fn f()->i32{let [a,b,c]=g(); v(a)+v(b)+v(c)}", 12 },
         .{ "struct P{a:W,b:W,c:i32} fn g(p:P)->P{P{b:W(5),..p}} fn f()->i32{let p=g(P{a:W(1),b:W(20),c:300}); p.a.0+p.b.0+p.c}", 306 },
         .{ "fn f()->i32{const N:W=W(4); let [a,_,c]=[N;3]; a.0+c.0}", 8 },
+    }) |row| try @import("../programs.zig").expectSource(prefix ++ row[0], row[1]);
+}
+
+// The shared form of each operator gives the first half and the mutable one the second, so the result says which ran.
+test "rust.code a receiver that a method changes is reached mutably all the way down" {
+    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?Sized; fn deref(&self)->&Self::Target;} #[lang=\"deref_mut\"] trait DerefMut:Deref{fn deref_mut(&mut self)->&mut Self::Target;} " ++
+        "#[lang=\"index\"] trait Index<I>{type Output:?Sized; fn index(&self,i:I)->&Self::Output;} #[lang=\"index_mut\"] trait IndexMut<I>:Index<I>{fn index_mut(&mut self,i:I)->&mut Self::Output;} " ++
+        "struct N(i32); impl N{fn set(&mut self,n:i32){self.0=n;} fn get(&self)->i32{self.0}} struct H{n:N} " ++
+        "struct V<T>(T,T); impl<T> Index<usize> for V<T>{type Output=T; fn index(&self,_:usize)->&T{&self.0}} impl<T> IndexMut<usize> for V<T>{fn index_mut(&mut self,_:usize)->&mut T{&mut self.1}} " ++
+        "struct P<T>(T,T); impl<T> Deref for P<T>{type Target=T; fn deref(&self)->&T{&self.0}} impl<T> DerefMut for P<T>{fn deref_mut(&mut self)->&mut T{&mut self.1}} ";
+    inline for (.{
+        .{ "fn f()->i32{let mut v=V(N(1),N(2)); v[0].set(5); v.0.0*10+v.1.0}", 15 },
+        .{ "fn f()->i32{let v=V(N(1),N(2)); v[0].get()}", 1 },
+        .{ "fn f()->i32{let mut p=P(N(1),N(2)); (*p).set(5); p.0.0*10+p.1.0}", 15 },
+        .{ "fn f()->i32{let mut p=P(N(1),N(2)); p.set(5); p.0.0*10+p.1.0}", 15 },
+        .{ "fn f()->i32{let mut p=P(H{n:N(1)},H{n:N(2)}); p.n.set(5); p.0.n.0*10+p.1.n.0}", 15 },
+        .{ "fn f()->i32{let mut p=P(V(N(1),N(2)),V(N(3),N(4))); p[0].set(5); p.0.0.0*1000+p.0.1.0*100+p.1.0.0*10+p.1.1.0}", 1235 },
+        .{ "fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut v=V(&mut a,&mut b); v[0].set(5);} a.0*10+b.0}", 15 },
+        // The index is only read.
+        .{ "fn f()->i32{let w=V(0,1); let mut v=V(N(1),N(2)); v[w[0]].set(5); v.0.0*10+v.1.0}", 15 },
     }) |row| try @import("../programs.zig").expectSource(prefix ++ row[0], row[1]);
 }
