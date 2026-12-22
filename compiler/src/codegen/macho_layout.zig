@@ -207,7 +207,9 @@ pub fn payloadOffset(has_got: bool, initialized: bool, threads: ?ThreadSections,
     return alignUp64(mach_hdr_size + commandSize(has_got, initialized, threads, unwinds, sections), alignment);
 }
 
-/// Imports split by library, in symbol order, and the libraries to load beside libSystem.
+/// Imports split by library, in symbol order, and the libraries to load beside libSystem. A name without a library
+/// is libSystem's; with `libraries` it is what the first of all that are loaded has, as for a linker that searches
+/// them in order. Which one that is depends on the system that runs the image, so the loader looks.
 pub const Imports = struct {
     ordinals: []u8,
     paths: std.StringArrayHashMapUnmanaged(void),
@@ -217,7 +219,7 @@ pub const Imports = struct {
 
     pub const Error = error{ InvalidSymbol, ImageTooLarge, TooManyLibraries, TooManySections, UnsupportedSegment, UnsupportedLibrary, OutOfMemory };
 
-    pub fn init(a: std.mem.Allocator, symbols: []const []const u8, initialized: bool, threads: ?ThreadSections, unwinds: bool, sections: []const ssa.Section) Error!Imports {
+    pub fn init(a: std.mem.Allocator, symbols: []const []const u8, initialized: bool, threads: ?ThreadSections, unwinds: bool, sections: []const ssa.Section, libraries: []const []const u8) Error!Imports {
         // The linker makes a segment for each other name, and `getsectiondata` finds sections by it.
         for (sections) |s| if (s.len != 0 and !std.mem.eql(u8, s.segment, if (s.global) "__DATA" else "__TEXT")) return error.UnsupportedSegment;
         // The code starts on the second page.
@@ -226,25 +228,34 @@ pub const Imports = struct {
         var self: Imports = .{ .ordinals = try a.alloc(u8, symbols.len), .paths = .empty, .load_size = 0, .pool_size = 1 };
         errdefer self.deinit(a);
         const room = CS_PAGE_SIZE - mach_hdr_size - commands;
+        for (libraries) |path| _ = try self.load(a, path, room);
         for (symbols, self.ordinals) |symbol, *ordinal| {
             const import = try ssa.Import.parse(symbol);
             if (self.pool_size >= 1 << 23) return error.ImageTooLarge;
             self.pool_size += import.name.len + @as(u64, if (import.name[0] == 1) 0 else 2);
-            ordinal.* = 1;
+            ordinal.* = if (libraries.len == 0) 1 else any;
             const path = import.library orelse continue;
-            if (std.mem.eql(u8, path, LIBSYSTEM_PATH)) continue;
             if (!import.found()) return error.UnsupportedLibrary;
-            const slot = try self.paths.getOrPut(a, path);
-            // dyld reads ordinals above 240 as special negative values.
-            if (slot.index + 2 > 240) return error.TooManyLibraries;
-            ordinal.* = @intCast(slot.index + 2);
-            if (slot.found_existing) continue;
+            ordinal.* = try self.load(a, path, room);
+        }
+        for (self.paths.keys()) |path| self.pool_size += path.len + 1;
+        return self;
+    }
+
+    /// BIND_SPECIAL_DYLIB_FLAT_LOOKUP
+    const any: u8 = @bitCast(@as(i8, -2));
+
+    fn load(self: *Imports, a: std.mem.Allocator, path: []const u8, room: u64) Error!u8 {
+        if (std.mem.eql(u8, path, LIBSYSTEM_PATH)) return 1;
+        const slot = try self.paths.getOrPut(a, path);
+        // dyld reads ordinals above 240 as special negative values.
+        if (slot.index + 2 > 240) return error.TooManyLibraries;
+        if (!slot.found_existing) {
             // Load commands share the header page with everything before the code.
             if (path.len >= room or dylibSize(path) > room - self.load_size) return error.TooManyLibraries;
             self.load_size += dylibSize(path);
         }
-        for (self.paths.keys()) |path| self.pool_size += path.len + 1;
-        return self;
+        return @intCast(slot.index + 2);
     }
 
     pub fn deinit(self: *Imports, a: std.mem.Allocator) void {
@@ -701,14 +712,14 @@ test "rust.code Mach-O imports name the library that holds each symbol" {
     try t.expectEqualStrings("stop! now", odd.name);
     // One of the program's own segments, and a static that can change among the code.
     for ([_][]const u8{ ".own", "__TEXT" }) |segment| {
-        try t.expectError(error.UnsupportedSegment, Imports.init(a, &.{}, true, null, false, &.{.{ .segment = segment, .name = "end", .global = true, .at = 0, .len = 8, .alignment = 8 }}));
+        try t.expectError(error.UnsupportedSegment, Imports.init(a, &.{}, true, null, false, &.{.{ .segment = segment, .name = "end", .global = true, .at = 0, .len = 8, .alignment = 8 }}, &.{}));
     }
     const long: [CS_PAGE_SIZE / 2]u8 = @splat('x');
     var buf: [3][]u8 = undefined;
     for (&buf, "abc") |*s, c| s.* = try std.fmt.allocPrint(a, "{c}/{s}!f", .{ c, long });
     defer for (buf) |s| a.free(s);
-    try t.expectError(error.TooManyLibraries, Imports.init(a, &buf, false, null, false, &.{}));
-    for ([_][]const u8{ "", "?", "!", "lib!", "lib!?", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, false, null, false, &.{}));
+    try t.expectError(error.TooManyLibraries, Imports.init(a, &buf, false, null, false, &.{}, &.{}));
+    for ([_][]const u8{ "", "?", "!", "lib!", "lib!?", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, false, null, false, &.{}, &.{}));
 }
 
 test "rust.code a library import runs in the JIT and in an executable" {

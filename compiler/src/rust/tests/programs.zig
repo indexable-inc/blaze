@@ -377,6 +377,48 @@ test "rust.code a program links what it needs of an archive" {
     }
 }
 
+test "rust.code a bare name is found in the libraries that a program loads" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const t = std.testing;
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    // Of libobjc, of CoreFoundation, and of libSystem.
+    const source = start ++
+        \\unsafe extern "C" { fn sel_registerName(x: *const u8) -> usize; fn CFAbsoluteTimeGetCurrent() -> f64; fn abs(x: i32) -> i32; }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
+        \\    unsafe { if sel_registerName(&97u8 as *const u8) != 0 && CFAbsoluteTimeGetCurrent() > 1.0 { abs(-37) } else { 1 } }
+        \\}
+    ;
+    const objc = "/usr/lib/libobjc.A.dylib";
+    const foundation = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+    for ([_]struct { []const []const u8, ?[]const u8 }{
+        .{ &.{ objc, foundation }, null },
+        .{ &.{ objc, foundation, "/usr/lib/libnone.dylib" }, "/usr/lib/libnone.dylib" },
+        .{ &.{objc}, "CFAbsoluteTimeGetCurrent" },
+        .{ &.{}, "sel_registerName" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        try compile.single(a, source, null, &out);
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+        const file = try std.fs.path.join(a, &.{ home, "program" });
+        var hits: usize = 0;
+        var image = try @import("../mono/native.zig").compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
+        const machine = &image.aarch64_macos;
+        machine.libraries = case[0];
+        const absent = try @import("../../project/archives.zig").absent(a, machine.extern_syms.items, case[0]);
+        if (case[1]) |what| try t.expectEqualStrings(what, absent.?.name orelse absent.?.library) else try t.expectEqual(null, absent);
+        try image.write(a, t.io, file, out.entry, "program");
+        const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
+        // The loader agrees with the check.
+        try t.expectEqual(case[1] != null, got.term == .signal);
+        if (case[1] == null) try t.expectEqual(37, got.term.exited);
+    }
+}
+
 test "rust.code statics lie in the sections they name, and start functions run before main" {
     if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
     const t = std.testing;
