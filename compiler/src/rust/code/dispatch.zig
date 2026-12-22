@@ -152,3 +152,96 @@ test "rust.code drop glue observes fields and mutates the original pointee" {
         try std.testing.expectEqual(result, @as(u128, run(x, y)));
     }
 }
+
+// Each cold shim owns the source location and static payload of one
+// assertion. Only the dynamic fields have to cross the call boundary.
+pub const Assertions = std.AutoHashMapUnmanaged(g.Block, ty.Ty);
+pub fn assertion(c: *lower.Context, block: g.Block, check: @FieldType(g.Terminator, "assert"), opts: calls.Options) !void {
+    if (check.unwind != .unreachable_) return error.GapAssertUnwind;
+    const shims = opts.assertions orelse return error.GapAssert;
+    const item = shims.get(block) orelse return error.GapAssert;
+    const instances = opts.instances orelse return error.GapInstance;
+    const instance = instances.get(item) orelse return error.GapInstance;
+    if (c.ts.tag(item) != .fn_def or c.ts.tag(instance.signature) != .sig) return error.InvalidAssertSignature;
+    const sig = c.ts.get(instance.signature).sig;
+    const types = c.ts.items(sig.tys);
+    const args: []const g.Operand = switch (check.message) {
+        .bounds => |x| &.{ x.len, x.index },
+        .misaligned => |x| &.{ x.required, x.found },
+        .invalid_enum => |x| &.{x},
+        .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed_after_return, .resumed_after_panic, .resumed_after_drop => &.{},
+    };
+    if (sig.abi != .empty or sig.flags.variadic or types.len != args.len + 1 or types[args.len].sort != .ty or types[args.len].term() != ty.Ty.never) return error.InvalidAssertSignature;
+    if (try c.operandType(check.cond) != ty.Ty.bool) return error.InvalidAssertCondition;
+    const b = c.b;
+    const success = try c.blockId(check.target);
+    const failure = try b.createBlock();
+    try b.branch(try c.operand(check.cond), if (check.expected) success else failure, if (check.expected) failure else success);
+    b.switchToBlock(failure);
+    var words: [2]ssa.ValueId = undefined;
+    for (args, 0..) |arg, i| {
+        const t = try c.operandType(arg);
+        if (types[i].sort != .ty or types[i].term() != t) return error.InvalidAssertSignature;
+        _ = try lower.Integer.of(c.ts, t);
+        words[i] = try c.operand(arg);
+    }
+    _ = try b.invoke(.{ .direct = instance.id }, .{ .params = (&[_]ssa.IrType{ .u64, .u64 })[0..args.len], .result = .void }, words[0..args.len]);
+    try b.trap();
+}
+
+test "rust.code assert shims and diverging calls have no return edge" {
+    const native = @import("native_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const word = ty.Ty.prim(.u64);
+    const item = try ts.make(.{ .fn_def = .{ .def = .fromRaw(1), .args = .no_args } });
+    const sig = try ts.make(.{ .sig = .{ .abi = .empty, .flags = .{}, .tys = try ts.list(&.{ .of(.ty, word), .of(.ty, word), .of(.ty, ty.Ty.never) }) } });
+    var shim = try native.parse(a, "2 u64 u64 u64; ret");
+    const inputs = try a.dupe(g.LocalInfo, shim.locals);
+    shim.locals = inputs;
+    inputs[0].ty = ty.Ty.never;
+    try std.testing.expectError(error.ReturnFromNever, lower.lower(a, ts, &shim));
+    const cold = try a.dupe(g.BlockInfo, shim.blocks);
+    shim.blocks = cold;
+    cold[0].terminator = .unreachable_;
+    var module: ssa.Module = .{};
+    const id = try module.addFunction(a, try lower.lower(a, ts, &shim));
+    var instances: calls.Instances = .{};
+    try instances.put(a, item, .{ .id = id, .signature = sig });
+    var assertions: Assertions = .{};
+    try assertions.put(a, .entry, item);
+    const opts: calls.Options = .{ .assertions = &assertions, .instances = &instances };
+    var caller = try native.parse(a, "2 u64 u64 u64 bool u64; 3 lt 1 2; goto 1; 0 sub 2 1; ret; ret");
+    const locals = try a.dupe(g.LocalInfo, caller.locals);
+    caller.locals = locals;
+    locals[4].ty = ty.Ty.never;
+    const blocks = try a.dupe(g.BlockInfo, caller.blocks);
+    caller.blocks = blocks;
+    const x: g.Operand = .{ .copy = .of(@fromBackingInt(1)) };
+    const y: g.Operand = .{ .copy = .of(@fromBackingInt(2)) };
+    caller.operands = &.{ x, y };
+    blocks[2].terminator = .{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .len = 2 }, .dest = .of(@fromBackingInt(4)), .target = null, .unwind = .unreachable_ } };
+    blocks[0].terminator = .{ .assert = .{ .cond = .{ .copy = .of(@fromBackingInt(3)) }, .expected = true, .target = @fromBackingInt(1), .message = .{ .bounds = .{ .len = y, .index = x } }, .unwind = .unreachable_ } };
+    try std.testing.expectError(error.GapAssert, lower.lower(a, ts, &caller));
+    try std.testing.expectError(error.AssertionFailed, eval.eval(a, ts, &caller, &.{ 2, 1 }));
+    const entry = try module.addFunction(a, try lower.lowerWith(a, ts, &caller, opts));
+    var code = try native.publish(a, &module);
+    defer code.deinit();
+    const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, entry);
+    var rand = std.Random.DefaultPrng.init(173);
+    const rng = rand.random();
+    for (0..2048) |_| {
+        const i = rng.int(u32);
+        const n = @as(u64, rng.int(u32)) + i + 1;
+        try std.testing.expectEqual(try eval.eval(a, ts, &caller, &.{ i, n }), @as(u128, run(i, n)));
+    }
+    var bodies: eval.Bodies = .{};
+    try bodies.put(a, item, &shim);
+    blocks[0].terminator = .{ .goto = @fromBackingInt(2) };
+    try std.testing.expectError(error.UnreachableExecuted, eval.evalProgram(a, ts, &caller, &.{ 1, 2 }, &bodies, 50));
+}
