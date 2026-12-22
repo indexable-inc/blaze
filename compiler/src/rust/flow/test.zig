@@ -228,3 +228,43 @@ test "rust.flow.speed straight line scaling" {
         std.debug.print("rust.flow warm 1 core {d} typed nodes/body {d} bodies {d:.3} M nodes/s {d:.2} source MB/s\n", .{ nodes, reps, rate * @as(f64, @floatFromInt(nodes)), rate * @as(f64, @floatFromInt(bytes)) });
     }
 }
+
+test "rust.flow source through lowered graphs" {
+    const rust = @import("../mod.zig");
+    const Input = struct {
+        threadlocal var source: []const u8 = "";
+        fn read(_: A, _: []const u8) anyerror![]const u8 {
+            return source;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(rust.names.Symbols);
+    try symbols.init(a);
+    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+    try ts.global.init(a);
+    try ts.local.?.init(a);
+    const cases = [_]struct { []const u8, u128 }{
+        .{ "fn f()->i32{let x=7;match x{0=>1,_=>x+3}}", 10 },
+        .{ "fn f()->i32{loop{break 9;}}", 9 },
+        .{ "fn f()->i32{let mut x=1;if x==1{x=8;}x}", 8 },
+        .{ "fn f()->i32{let x=12;x/3}", 4 },
+        .{ "fn f()->i32{if false && true {1}else{5}}", 5 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("source: {s}\n", .{case[0]});
+        Input.source = case[0];
+        const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
+        try t.expectEqual(0, names.faults().len);
+        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+        var q = db.worker(a, 0);
+        try q.buildIndex();
+        const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
+        const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
+        try t.expectEqual(0, checked.faults.len);
+        const out = try flow.run(a, ts, &h, &checked, .i32, .rust2024, true);
+        try t.expect(out == .body);
+        try t.expectEqual(case[1], try eval(a, ts, &out.body, &.{}));
+    }
+}

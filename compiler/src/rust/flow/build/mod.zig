@@ -115,6 +115,9 @@ const Builder = struct {
         s.depth += 1;
         defer s.depth -= 1;
         if (s.adjustments(e).len != 0) return error.GapAdjustedPlace;
+        return s.rawPlace(e);
+    }
+    fn rawPlace(s: *Builder, e: E) anyerror!P {
         const i = @backingInt(e);
         const o = s.h.expr_origins[i];
         const r = s.t.resolution[i];
@@ -217,14 +220,19 @@ const Builder = struct {
         try s.into(e, d);
         return s.read(t, d);
     }
-    fn fields(s: *Builder, r: hir.Range(E)) !g.Range {
+    fn fields(s: *Builder, r: hir.Range(E), receiver: ?E) !g.Range {
         const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
-        _ = try s.operands.addManyAsSlice(s.a, r.len);
-        for (s.h.list(r), at..) |e, i| {
+        const count = try std.math.add(u32, r.len, @intFromBool(receiver != null));
+        _ = try s.operands.addManyAsSlice(s.a, count);
+        if (receiver) |e| {
+            const v = try s.operand(e);
+            s.operands.items[at] = v;
+        }
+        for (s.h.list(r), at + @as(usize, @intFromBool(receiver != null))..) |e, i| {
             const v = try s.operand(e);
             s.operands.items[i] = v;
         }
-        return .{ .start = at, .len = r.len };
+        return .{ .start = at, .len = count };
     }
     fn optional(s: *Builder, e: hir.Opt(E), d: P, o: O) anyerror!void {
         if (e.unwrap()) |v| return s.into(v, d);
@@ -233,7 +241,10 @@ const Builder = struct {
     fn discard(s: *Builder, e: E) anyerror!void {
         const mark = s.active.items.len;
         const o = s.h.expr_origins[@backingInt(e)];
-        try s.into(e, try s.temp(s.result(e), o));
+        switch (s.h.exprs[@backingInt(e)]) {
+            .break_, .return_, .continue_ => try s.into(e, .of(.ret)),
+            else => try s.into(e, try s.temp(s.result(e), o)),
+        }
         try s.end(mark, o);
     }
     pub fn into(s: *Builder, e: E, d: P) anyerror!void {
@@ -246,6 +257,12 @@ const Builder = struct {
         const r = s.t.resolution[i];
         const mark = s.active.items.len;
         const adj = s.adjustments(e);
+        if (adj.len == 1 and adj[0].kind == .borrow) {
+            const b = adj[0].kind.borrow;
+            const p = try s.rawPlace(e);
+            s.region += 1;
+            return s.assign(d, .{ .ref = .{ .kind = if (b.two_phase) .two_phase else if (b.mutability == .mut) .mutable else .shared, .place = p, .region = @fromBackingInt(s.region) } }, o);
+        }
         if (adj.len != 0 and !(adj.len == 1 and adj[0].kind == .never_to_any)) return error.GapAdjustment;
         switch (s.h.exprs[i]) {
             .lit => |v| try s.assign(d, .{ .use = try s.literal(t, v) }, o),
@@ -304,7 +321,7 @@ const Builder = struct {
             .call => |v| {
                 if (s.ts.tag(s.result(v.callee)) != .fn_def) return error.GapIndirectCall;
                 const callee = try s.operand(v.callee);
-                const args = try s.fields(v.args);
+                const args = try s.fields(v.args, null);
                 const next = try s.block();
                 s.finish(.{ .call = .{ .callee = callee, .args = args, .dest = d, .target = if (t == T.never) null else next, .unwind = .resume_ } }, o);
                 s.start(next);
@@ -312,7 +329,7 @@ const Builder = struct {
             .array, .tuple => |v| {
                 if (t == T.unit) return s.assign(d, .{ .use = unit }, o);
                 const kind: g.Aggregate = if (s.ts.tag(t) == .array) .{ .array = s.ts.get(t).array.elem } else .tuple;
-                try s.assign(d, .{ .aggregate = .{ .kind = kind, .fields = try s.fields(v) } }, o);
+                try s.assign(d, .{ .aggregate = .{ .kind = kind, .fields = try s.fields(v, null) } }, o);
             },
             .match => try pattern.match(s, e, d),
             .if_ => |v| {
@@ -338,13 +355,31 @@ const Builder = struct {
                     .item => {},
                     .let => |l| {
                         const at = s.h.pat_origins[@backingInt(l.pat)];
-                        if (l.else_.unwrap()) |other| try pattern.letElse(s, l.pat, l.init.unwrap() orelse return error.MissingInitializer, other, at) else try s.bind(l.pat, if (l.init.unwrap()) |init| try s.operand(init) else null, at);
+                        if (l.else_.unwrap()) |other| {
+                            try pattern.letElse(s, l.pat, l.init.unwrap() orelse return error.MissingInitializer, other, at);
+                        } else {
+                            const base = s.active.items.len;
+                            const value = if (l.init.unwrap()) |init| try s.operand(init) else null;
+                            const before = s.active.items.len;
+                            try s.bind(l.pat, value, at);
+                            const binding = if (s.active.items.len > before) s.active.pop() else null;
+                            try s.end(base, at);
+                            if (binding) |id| try s.active.append(s.a, id);
+                        }
                     },
                 };
                 const tail = s.active.items.len;
                 try s.optional(v.tail, d, o);
-                if (s.edition == .rust2024 or s.edition == .blaze) try s.end(tail, o);
-                try s.end(mark, o);
+                if (s.edition == .rust2024 or s.edition == .blaze) {
+                    try s.end(mark, o);
+                } else {
+                    // Earlier editions keep tail temporaries in the enclosing statement.
+                    const stack = s.active.items;
+                    s.active.items.len = tail;
+                    try s.deaths(mark, o);
+                    std.mem.copyForwards(g.Local, stack[mark..], stack[tail..]);
+                    s.active.items.len = mark + (stack.len - tail);
+                }
                 if (exit) |x| {
                     s.finish(.{ .goto = x }, o);
                     s.start(x);
@@ -383,8 +418,23 @@ const Builder = struct {
             },
             .closure => return error.GapClosure,
             .yield_ => return error.GapCoroutine,
-            .cast => return error.GapCast,
-            .method => return error.GapMethod,
+            .cast => |v| {
+                const from = s.ts.get(s.result(v.value));
+                const to = s.ts.get(t);
+                if (from != .prim or to != .prim) return error.GapPointerCast;
+                const float_from = @backingInt(from.prim) >= @backingInt(ty.Prim.f16);
+                const float_to = @backingInt(to.prim) >= @backingInt(ty.Prim.f16);
+                const k: g.CastKind = if (float_from) (if (float_to) .float_to_float else .float_to_int) else if (float_to) .int_to_float else .int_to_int;
+                try s.assign(d, .{ .cast = .{ .kind = k, .ty = t, .value = try s.operand(v.value) } }, o);
+            },
+            .method => |v| {
+                if (r != .item) return error.GapMethod;
+                const ft = try s.ts.make(.{ .fn_def = .{ .def = r.item.def, .args = r.item.args } });
+                const args = try s.fields(v.args, v.receiver);
+                const next = try s.block();
+                s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = args, .dest = d, .target = if (t == T.never) null else next, .unwind = .resume_ } }, o);
+                s.start(next);
+            },
             .struct_ => return error.GapStruct,
             .let_ => return error.GapLetChain,
             .repeat => return error.GapRepeat,

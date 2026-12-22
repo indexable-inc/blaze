@@ -5,6 +5,8 @@ import subprocess
 import tempfile
 
 cases = re.findall(r'\.\{ \.\w+, "(fn f[^"]+)", (\d+), (\d+) \}', Path(__file__).with_name("test.zig").read_text())
+cases.extend((source, "0", result) for source, result in re.findall(
+    r'\.\{ "(fn f[^"]+)", (\d+) \}', Path(__file__).with_name("test.zig").read_text()))
 assert cases
 with tempfile.TemporaryDirectory() as root:
     for source, code, result in cases:
