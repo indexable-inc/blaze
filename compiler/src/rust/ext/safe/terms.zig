@@ -4,6 +4,7 @@
 //! result: every operation is proved to fit, and the first one that did not
 //! would contradict the proof made from the operations before it.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const g = @import("../../flow/graph.zig");
 const A = std.mem.Allocator;
 
@@ -89,7 +90,7 @@ pub const Range = struct { lo: N, hi: N };
 pub const Terms = struct {
     a: A,
     rows: std.ArrayList(Term) = .empty,
-    index: std.AutoHashMapUnmanaged(Key, Id) = .empty,
+    index: IdMap(Key, Id) = .empty,
     /// Steps left for one question. Running out answers "unknown".
     fuel: u32 = 0,
 

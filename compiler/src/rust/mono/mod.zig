@@ -1,6 +1,7 @@
 //! Instance identity is the interned function item type. Queue order is SSA
 //! function order, so recursive edges need no fixups.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const rust = @import("../mod.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const work = @import("../../fast/work_pool.zig");
@@ -109,17 +110,17 @@ pub const Queue = struct {
     closures: adapters.Family = .{},
     /// Null while the body is being checked. A constant inside it re-enters
     /// `graph` and may grow this map, so a finished body has its own address.
-    checked: std.AutoHashMapUnmanaged(Def, ?*const Checked) = .empty,
+    checked: IdMap(Def, ?*const Checked) = .empty,
     pool: rust.code.constants.Pool,
     solve_cache: rust.types.solve.Cache = .{},
     records: rust.code.records_api.Table = .empty,
     layout: rust.layout.Cache(*DB.Worker),
 
     program: ?*Program = null,
-    evaluating: std.AutoHashMapUnmanaged(Item, void) = .empty,
+    evaluating: IdMap(Item, void) = .empty,
     /// Set when only types ask this queue. Nothing in scratch then outlives the outermost constant.
     arena: ?*std.heap.ArenaAllocator = null,
-    answers: std.AutoHashMapUnmanaged(Item, Answer) = .empty,
+    answers: IdMap(Item, Answer) = .empty,
 
     /// The worker's one evaluator: code generation's queue, or one that the first constant in a type creates.
     pub fn evaluator(q: *DB.Worker) !*Queue {
@@ -857,7 +858,7 @@ pub fn singleEdition(a: A, src: S, workers: ?*work.WorkPool, out: *Product, edit
 pub fn onTop(a: A, s: *Session, src: S, workers: ?*work.WorkPool, out: *Product, edition: rust.ids.Edition, deps: []const rust.names.Dependency) !void {
     source = src;
     defer source = null;
-    const c = try s.add(.{ .id = @fromBackingInt(@as(u32, @intCast(s.crates.items.len))), .symbols = s.symbols, .libraries = s.libraries, .edition = edition, .deps = deps, .name = "entry", .file = "entry.rs", .read = read, .cfg = .{ .flags = if (out.test_mode) &.{"test"} else &.{} } });
+    const c = try s.add(.{ .id = @fromBackingInt(@as(u32, @intCast(s.crates.items.len))), .symbols = s.symbols, .libraries = try s.preludes(deps), .edition = edition, .deps = deps, .name = "entry", .file = "entry.rs", .read = read, .cfg = .{ .flags = if (out.test_mode) &.{"test"} else &.{} } });
     for (s.crates.items) |dep| if (s.base == null or @backingInt(dep.options.id) >= s.base.?.crates.len) try complete(dep, out);
     var db = try s.queries(1);
     return fromDatabase(a, &db, c, workers, out, null);

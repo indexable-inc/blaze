@@ -1,6 +1,7 @@
 //! Reaching a member of an error union. The value is field 0 of the lang item: an enum whose
 //! variant `i` holds member `i`.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const types = @import("../../types/mod.zig");
 const ty = @import("../../types/ty.zig");
 const hir = @import("../../body/hir.zig");
@@ -11,7 +12,7 @@ const unions = @import("unions.zig");
 pub const Storage = struct { repr: ty.Ty, tag: ty.Ty };
 
 pub const Facts = struct {
-    storage: std.AutoHashMapUnmanaged(ty.Ty, Storage) = .empty,
+    storage: IdMap(ty.Ty, Storage) = .empty,
     widen: ?ids.Def = null,
 
     /// Returns the members of a union met for the first time: a remainder moves them.
