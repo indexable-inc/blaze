@@ -21,6 +21,15 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn f()->[u8;6]{macro_rules! a{($n:expr)=>{[1;$n*2]}} a!(3)}", null },
+        .{ "fn f()->[u8;2]{macro_rules! a{()=>{[1;3]}} a!()}", .mismatched_types },
+        .{ "fn f(x:bool)->u8{let g=if x {|n:u8|n} else {|n:u8|n+1};g(5)}", null },
+        .{ "fn f(x:u8)->u8{let g=[a,|n:u8|n+1];g[0](x)} fn a(n:u8)->u8{n}", null },
+        .{ "fn f(x:u8){let _=[|n:u8|n+x,|n:u8|n];}", .mismatched_types },
+        .{ "fn f(x:bool)->u8{let g=if x {a} else {b};g()} fn a()->u8{1} fn b()->u8{2}", null },
+        .{ "fn f(x:u8)->u8{let g=match x {0=>a,1=>b,_=>return 0};g()} fn a()->u8{1} fn b()->u8{2}", null },
+        .{ "fn f(x:bool,a:&mut u8,b:&u8)->u8{let p=if x {a}else{b}; *p}", null },
+        .{ "fn f(x:bool){let _=if x {&[1u8]}else{&[2u8,3]};}", .mismatched_types },
         .{ "fn f(x:*const [u8])->*const Bytes {x as _} struct Bytes([u8]);", null },
         .{ "fn f()->usize {g as usize} fn g(){}", null },
         .{ "fn f(x:fn())->*mut () {x as *mut ()}", null },
