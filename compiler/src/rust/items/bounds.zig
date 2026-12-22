@@ -63,6 +63,7 @@ const Set = struct {
         var c = base;
         if (b.binder.len != 0) {
             if (c.binder.len != 0) return q.fail(d, "E0316");
+            if (c.regions != 0) return q.gap(d, "binder in a constraint through a higher-ranked supertrait");
             c.binder = b.binder;
             c.regions = b.binder.len;
         }
@@ -70,7 +71,10 @@ const Set = struct {
         if (segments.len == 0) return q.fail(d, "empty trait path");
         const a = t.as(.segment, segments[segments.len - 1]).args;
         c.input = a != .none and t.tag(a) == .paren_args;
-        if (c.input) c.shut = true;
+        if (c.input) {
+            c.shut = true;
+            c.impl_region = null;
+        }
         var tr = try paths.traitRef(q, d, &c, b.path, subject);
         if (b.flags.is_async) {
             tr.def = switch (q.langOf(tr.def) orelse return q.gap(d, "async bound")) {
@@ -98,29 +102,30 @@ const Set = struct {
         if (a != .none) try s.bindings(q, d, &c, tr, a, b.flags.is_async);
     }
 
-    fn bindings(s: *Set, q: anytype, d: Def, c: *Context, tr: paths.TraitRef, a: tree.Index, is_async: bool) Error!void {
+    fn bindings(s: *Set, q: anytype, d: Def, outer: *Context, tr: paths.TraitRef, a: tree.Index, is_async: bool) Error!void {
         const src = q.source(d);
         const t = &src.tree;
         switch (t.get(a)) {
             .paren_args => |p| {
                 const out = if (is_async) q.lang(.async_fn_once_output) else q.lang(.fn_once_output);
                 try s.add(q, .{ .is_projection = .{
-                    .regions = c.regions,
+                    .regions = outer.regions,
                     .def = out orelse return q.fail(d, "missing callable output"),
                     .args = tr.args,
-                    .term = .of(.ty, if (p.output == .none) .unit else try lower.lower(q, d, c, p.output)),
+                    .term = .of(.ty, if (p.output == .none) .unit else try lower.lower(q, d, outer, p.output)),
                 } });
             },
             .angle_args => |angle| for (t.list(angle.args)) |child| switch (t.get(child)) {
                 inline .assoc_eq, .assoc_bound => |binding, tag| {
                     const name = src.tokens.text[@backingInt(binding.name)];
-                    const m = try paths.member(q, d, tr, name);
-                    if (try paths.uninferred(q, d, m.args)) return q.gap(d, "constraint through a higher-ranked supertrait");
+                    const found = try paths.constrained(q, d, tr, name, outer.regions);
+                    const m = found.item;
+                    var inner = outer.*;
+                    inner.regions = found.binder;
+                    const c = &inner;
                     const args = try paths.args(q, d, c, m.def, binding.args, m.args);
                     if (tag == .assoc_eq) {
                         if (t.tag(binding.value) == .arg_const) return q.gap(d, "associated const equality");
-                        const object = c.object;
-                        defer c.object = object;
                         c.object = .re_static;
                         try s.add(q, .{ .is_projection = .{
                             .regions = c.regions,
@@ -197,11 +202,15 @@ pub fn predicates(q: anytype, d: Def) Error![]const ty.Pred {
     }
     var s: Set = .{};
     const g = try q.generics(d);
+    var next: u32 = 0;
     for (g.own) |p| {
         if (p.def == d) continue;
         switch (q.node(p.def)) {
             .param_type => |x| try s.bounds(q, p.def, .{}, try q.param(p.def), x.bounds),
-            .ty_impl => |x| try s.bounds(q, p.def, .{}, try q.param(p.def), x.bounds),
+            .ty_impl => |x| {
+                const elides = g.own[0].sort == .region and g.own[0].synthetic;
+                try s.bounds(q, p.def, .{ .impl_region = if (elides) &next else null }, try q.param(p.def), x.bounds);
+            },
             .param_const => |x| {
                 var c: Context = .{};
                 try s.add(q, .{ .const_has_type = .{ .value = try q.param(p.def), .ty = try lower.lower(q, p.def, &c, x.ty) } });
@@ -219,7 +228,7 @@ pub fn predicates(q: anytype, d: Def) Error![]const ty.Pred {
     return s.preds.items;
 }
 
-fn traitBounds(q: anytype, d: Def) Error!tree.List {
+pub fn traitBounds(q: anytype, d: Def) Error!tree.List {
     return switch (q.node(d)) {
         .item_trait => |x| x.bounds,
         .item_trait_alias => |x| x.bounds,
@@ -284,8 +293,7 @@ pub fn itemBounds(q: anytype, d: Def) Error![]const ty.Pred {
             var ctx: Context = .{ .depth = 1 };
             if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) {
                 const sig = try q.signature(owner);
-                const terms = q.types.items(q.types.get(sig.sig).sig.tys);
-                if (try @import("signature.zig").elidedOutput(q, owner, sig.has_self, terms[0 .. terms.len - 1])) |r| {
+                if (sig.elided) |r| {
                     ctx.output = @import("../types/fold.zig").shift(q.types, r, 1) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => return q.gap(d, "opaque lifetime binder"),
@@ -374,7 +382,7 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
         }
     }
     var s: Set = .{};
-    const inner: Context = .{ .depth = c.depth + 1, .generics = c.generics, .holes = c.holes, .around = c };
+    const inner: Context = .{ .depth = c.depth + 1, .generics = c.generics, .holes = c.holes, .around = c, .said = c.said, .said_depth = c.said_depth + 1 };
     for (nodes) |node| {
         if (t.tag(node) == .bound_outlives) continue;
         const flags: tree.BoundFlags = switch (t.get(node)) {
@@ -398,7 +406,7 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
                 } else {
                     if (principal != null) return q.fail(d, "E0225");
                     principal = .{ .def = tr.trait, .args = tr.args };
-                    regions = tr.regions;
+                    regions = @max(regions, tr.regions);
                     const tail = try q.types.list(args[1..]);
                     if (q.types.flags(tail).has_placeholder) return q.fail(d, "object default references Self");
                     try out.append(q.a, .of(.ty, try q.types.make(.{ .exists_trait = .{ .trait = tr.trait, .args = tail } })));
@@ -407,6 +415,7 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
             .is_projection => |proj| {
                 const args = q.types.items(proj.args);
                 if (args.len == 0 or args[0].term() != self) return q.gap(d, "object projection");
+                regions = @max(regions, proj.regions);
                 const tail = try q.types.list(args[1..]);
                 if (q.types.flags(tail).has_placeholder) return q.fail(d, "object projection references Self");
                 try out.append(q.a, .of(.ty, try q.types.make(.{ .exists_projection = .{ .def = proj.def, .args = tail, .term = proj.term } })));

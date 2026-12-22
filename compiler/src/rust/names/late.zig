@@ -89,7 +89,7 @@ pub const Walk = struct {
             while (macro) |i| {
                 if (i < limit and w.stack.items[i].res.def == site.def) {
                     limit = i;
-                    k.context = site.context;
+                    k.context = site.written;
                     break;
                 }
                 macro = w.stack.items[i].prev;
@@ -592,7 +592,7 @@ pub const Walk = struct {
             inline .ty_macro, .pat_macro, .expr_macro, .stmt_macro, .item_macro_call => |p, tag| try w.expansion(p.path, p.args, switch (tag) {
                 .ty_macro => .whole_ty,
                 .pat_macro => .whole_pat,
-                .expr_macro => .whole_expr,
+                .expr_macro => .called_expr,
                 .stmt_macro, .item_macro_call => .stmts,
                 else => unreachable,
             }),
@@ -719,7 +719,7 @@ pub const Walk = struct {
     }
 };
 
-test "rust.names macros written in a loop use its label, and given blocks end statements" {
+test "rust.names macros written in a loop use its label, given blocks end statements, and an import does not see itself" {
     const front = @import("crate.zig");
     const Str = []const u8;
     const fixture = struct {
@@ -727,6 +727,7 @@ test "rust.names macros written in a loop use its label, and given blocks end st
             return source;
         }
     };
+    const deep = "mod a { pub mod a { pub mod a { pub fn q() {} } pub fn r() {} } pub fn s() {} } ";
     for ([_]struct { Str, usize }{
         // Names a `macro` writes into its caller's block: its own to see, and not shared by two calls.
         .{ "macro weak($n:ident) { static WORD: () = (); use inner::part; let $n = (&WORD, part); } mod inner { pub static part: () = (); } fn f() { weak!(a); weak!(b); (a, b); }", 0 },
@@ -739,6 +740,30 @@ test "rust.names macros written in a loop use its label, and given blocks end st
         // Not a label from the call, and not through a closure.
         .{ "macro_rules! next { () => { continue 'a } } fn f() { 'a: loop { next!(); } }", 1 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } || next!(); } }", 1 },
+        .{ "trait A { type E; fn a() -> Self::E; } macro_rules! e { ($t:ty, $r:ty) => { fn f() -> <$t as $r>::E { <$t as $r>::a() } } } struct R; e!(R, crate::A);", 0 },
+        .{ "mod m { pub trait A { fn a(); } } macro_rules! e { ($r:ty) => { fn f() { <R as $r::A>::a() } } } struct R; e!(m);", 2 },
+        .{ "macro_rules! e { () => { struct X; } } macro_rules! h { ($e:expr) => { $e; let _ = X; } } fn f() { h!(e!()); }", 0 },
+        .{ "macro_rules! e { () => { struct X; } } macro_rules! h { () => { e!() } } fn f() { h!{} let _ = 1; }", 0 },
+        .{ "macro_rules! e { () => { struct X; } } fn f() { e!() }", 1 },
+        .{ "macro_rules! e { () => {} } fn f() { e!() }", 1 },
+        .{ "macro_rules! e { () => { { 1 } == 1 } } fn f() -> bool { e!() }", 0 },
+        .{ "fn g() {} macro_rules! e { () => { g(); } } fn f() { e!() }", 0 },
+        .{ "fn g() {} macro_rules! e { () => { g(); g(); } } fn f() { e!() }", 1 },
+        // An import does not see itself: its path starts at what the name means without it.
+        .{ deep ++ "fn f() { use a::a; a::r(); a::a::q(); }", 0 },
+        .{ deep ++ "mod m { pub use super::a::a; pub use a::r; pub fn g() { r() } }", 0 },
+        .{ deep ++ "fn f() { use a::a::{a, r}; r(); a::q(); }", 2 },
+        .{ deep ++ "fn f() { use a::*; s(); }", 1 },
+        .{ "mod a { pub fn a() {} } fn f() { use a::a; a(); }", 0 },
+        .{ "mod m { use self::x as x; }", 1 },
+        .{ "mod m { pub use nope; }", 1 },
+        // A macro that a macro wrote holds names of the outer call and of the outer macro.
+        .{ "macro_rules! mm { ($b:ident) => { macro_rules! wb { () => { b } } } } fn f() { let b = 1; mm!{b} wb!(); }", 1 },
+        .{ "macro_rules! mm { ($b:ident) => { let c = 2; macro_rules! wb { () => { $b + c } } } } fn f() -> i32 { let b = 1; mm!{b} wb!() }", 0 },
+        .{ "macro_rules! mm { ($b:ident) => { macro_rules! wb { () => { $b + c } } } } fn f() -> i32 { let b = 1; let c = 2; mm!{b} wb!() }", 1 },
+        .{ "macro_rules! mm { ($b:ident) => { macro_rules! wb { () => { $b } } } } fn f() -> i32 { mm!{b} let b = 1; wb!() }", 1 },
+        .{ "macro_rules! mm { ($b:ident) => { macro_rules! wb { () => { { let $b = 1; let b = 2; $b } } } } } fn f() -> i32 { mm!{b} wb!() }", 0 },
+        .{ "macro_rules! mm { ($b:ident) => { macro_rules! wb { () => { let $b = 1; } } } } fn f() -> i32 { mm!{b} wb!(); b }", 1 },
         .{ "macro_rules! step { ($e:expr, $n:ident) => { $e $n += 1; } } fn f() { let mut n = 0; step!({ n = 2; }, n); step!(if true {}, n); step!(match n { _ => {} }, n); }", 0 },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});

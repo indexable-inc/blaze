@@ -43,9 +43,7 @@ const Live = struct {
     pub fn image(l: *Live, units: []const Unit, index: usize, keys: []const [32]u8, _: []const ?host.Output) !?host.Image {
         const id = keys[index];
         try l.keys.append(l.keep, .{ .unit = index, .id = id });
-        var store = l.replay.store;
-        store.library = store.published;
-        return store.image(l.scratch, units, index, id);
+        return l.replay.store.image(l.scratch, units, index, id);
     }
 
     pub fn refused(_: *Live, _: usize, err: anyerror) !void {
@@ -114,9 +112,7 @@ const Live = struct {
         }
         const old = plan.scripts[index] orelse return "compiles; the older compiler gave no output to compare";
         const unit = plan.units[index];
-        var store = l.replay.store;
-        store.library = store.published;
-        const at = try store.imageBy(a, plan.units, index, id, .older);
+        const at = try l.replay.store.imageBy(a, plan.units, index, id, .older);
         const metadata = try a.alloc(?[]const @import("../rust/package/model.zig").Env, index);
         for (metadata, plan.scripts[0..index]) |*m, given| m.* = if (given) |g| try g.metadata(a) else null;
         var runtime = at.runtime;

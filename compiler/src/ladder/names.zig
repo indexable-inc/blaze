@@ -139,12 +139,16 @@ pub const Result = struct {
         });
     }
 
-    /// A crate that this one needs is not whole. The row has the first cause in the words of that
+    /// A crate that this one needs is not whole. `lack` is why that crate can miss names. The row has the first cause in the words of that
     /// crate's own row, so that the plan counts both as one. A crate without a script's output has
     /// other faults for want of it.
-    fn waits(self: *Result, keep: A, crate: S, c: *const names.Crate, outputs_missing: bool) !void {
+    fn waits(self: *Result, keep: A, crate: S, c: *const names.Crate, lack: ?Lack, outputs_missing: bool) !void {
         var buffer: [256]u8 = undefined;
-        const fault: ?defs.Fault = if (outputs_missing or c.faults().len == 0) null else c.faults()[0];
+        const fault: ?defs.Fault = if (outputs_missing) null else for (c.faults()) |f| {
+            if (lack == null or !missesName(f)) break f;
+        } else null;
+        // Every fault follows from the lack, which has a row.
+        if (fault == null and !outputs_missing and c.faults().len != 0) return;
         const cause = if (outputs_missing) no_outputs else if (fault) |f| try label(&buffer, f) else if (c.total != c.resolved) "gap: a path without a fault" else return;
         const reason = try std.fmt.allocPrint(keep, "blocked by names: {s}", .{cause});
         try self.count(keep, reason);
@@ -204,15 +208,26 @@ pub const Result = struct {
         }
     }
 
-    fn report(self: *Result, keep: A, c: *const names.Crate) !void {
+    /// A name that is not found while some macro has no output is no fault yet: that output can hold it.
+    fn report(self: *Result, keep: A, c: *const names.Crate, lack: ?Lack, unit: usize) !void {
         self.definitions = c.rows.len;
         for (c.faults()) |fault| {
             if (fault.code == .compile_error) self.compile_error = true;
+            if (lack != null and missesName(fault)) continue;
             var buffer: [256]u8 = undefined;
             const text = try label(&buffer, fault);
             try self.countAt(keep, text, c, fault.place, @backingInt(fault.token));
             try self.at(keep, .names, .of(fault.code.state()), text, c, fault.place, @backingInt(fault.token));
         }
+        // After the rows of the gaps themselves, which show the place to look at.
+        if (lack) |l| for (c.faults()) |fault| {
+            if (!missesName(fault)) continue;
+            var buffer: [256]u8 = undefined;
+            const text = try std.fmt.allocPrint(keep, "blocked by names: {s}", .{if (l.fault) |f| try label(&buffer, f) else no_outputs});
+            try self.countAt(keep, text, c, fault.place, @backingInt(fault.token));
+            // A row about the crate itself names no other crate.
+            try self.placed(keep, if (l.unit == unit) "" else l.crate, .names, .blocked, text, c, fault.place, @backingInt(fault.token));
+        };
         if (self.counts.count() == 0 and self.total != self.resolved) return error.UnreportedPath;
     }
 };
@@ -297,13 +312,14 @@ const Lane = struct {
         r.enter(.names);
         r.graph_ns = p.graph_ns;
         r.graph_instructions = p.graph_instructions;
-        for (p.front.libraries) |lib| try r.waits(keep, lib.options.name, lib, false);
+        for (p.front.libraries) |lib| try r.waits(keep, lib.options.name, lib, null, false);
         const starved = try wanting(a, &p.plan);
+        const lacks = try lacking(a, &p.plan);
         for (p.plan.built, 0..) |built, i| {
             const c = built orelse continue;
             const missing = p.plan.missingOutput(i);
             if (i != p.root) {
-                if (!starved[i]) try r.waits(keep, std.fs.path.basename(p.plan.units[i].package.dir), c, missing);
+                if (!starved[i]) try r.waits(keep, std.fs.path.basename(p.plan.units[i].package.dir), c, lacks[i], missing);
             } else if (missing) try r.whole(keep, .names, .gap, no_outputs);
         }
         const c = p.plan.built[p.root].?;
@@ -312,7 +328,7 @@ const Lane = struct {
         r.bytes = c.bytes;
         r.resolved = c.resolved;
         r.total = c.total;
-        try r.report(keep, c);
+        try r.report(keep, c, lacks[p.root], p.root);
         r.name_faults = r.counts.count();
         r.source = c;
         if (l.stage == .names) return;
@@ -337,6 +353,37 @@ fn wanting(a: A, plan: *const Session.Plan) ![]const bool {
     for (out, 0..) |*needs, i| if (plan.missingOutput(i)) {
         needs.* = false;
     };
+    return out;
+}
+
+/// Why a crate can miss names: a macro call or an import without a result, or a script without its
+/// output (no `fault`), in the crate itself or else in one that it needs.
+const Lack = struct { unit: usize, crate: S, fault: ?defs.Fault };
+
+fn missesName(f: defs.Fault) bool {
+    return switch (f.code) {
+        .unresolved_import, .unresolved_path, .unresolved_macro => true,
+        .syntax, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate, .gap => false,
+    };
+}
+
+fn lacking(a: A, plan: *const Session.Plan) ![]const ?Lack {
+    const out = try a.alloc(?Lack, plan.units.len);
+    for (plan.units, out, 0..) |unit, *lack, i| {
+        lack.* = null;
+        const c = plan.built[i] orelse continue;
+        const crate = std.fs.path.basename(unit.package.dir);
+        if (plan.missingOutput(i)) {
+            lack.* = .{ .unit = i, .crate = crate, .fault = null };
+            continue;
+        }
+        lack.* = for (c.faults()) |f| {
+            if (f.code == .gap) break .{ .unit = i, .crate = crate, .fault = f };
+        } else for (unit.dependencies) |dep| {
+            // What a macro crate lacks shows at the calls of its macros.
+            if (plan.units[dep.unit].target.kind != .proc_macro) if (out[dep.unit]) |l| break l;
+        } else null;
+    }
     return out;
 }
 
@@ -387,7 +434,8 @@ const files = @import("../project/files.zig");
 const Library = @import("../project/library.zig").Library;
 const Replay = @import("../project/scripts.zig").Replay;
 const project = @import("../project/package.zig");
-pub const Stage = enum { names, items, bodies, flow, code, score };
+/// `twice` is `code` that also makes every shared instance in its program and refuses a difference.
+pub const Stage = enum { names, items, bodies, flow, code, twice, score };
 const S = []const u8;
 
 pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
@@ -416,7 +464,7 @@ pub fn covers(stage: Stage, rung: Rung) bool {
         .items => stage == .items or stage == .score,
         .bodies => stage == .bodies or stage == .flow or stage == .score,
         .flow => stage == .flow or stage == .score,
-        .code => stage == .code or stage == .score,
+        .code => stage == .code or stage == .twice or stage == .score,
         .run, .reject => false,
     };
 }
@@ -511,7 +559,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             if (library.db) |db| @import("../rust/mod.zig").body.stored.dismiss(db);
             library.front.lane.deinit();
         }
-        const plan = &library.plan;
+        const plan = &library.plan.?;
         const graph_ns = @max(1, library.graph_ns);
         var requested: std.StringHashMapUnmanaged(void) = .empty;
         var all = corpus != null;
@@ -528,6 +576,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         // By unit: the crates that are not whole among those it needs, and itself.
         const broken = try a.alloc(std.bit_set.DynamicBitSetUnmanaged, units.len);
         const starved = try wanting(a, plan);
+        const lacks = try lacking(a, plan);
         for (units, 0..) |unit, index| {
             broken[index] = try .initEmpty(a, units.len);
             const c = plan.built[index] orelse continue;
@@ -549,10 +598,10 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             if (missing) try r.whole(a, .names, .gap, no_outputs);
             var needs = broken[index].iterator(.{});
             while (needs.next()) |i| if (i != index and !starved[i]) {
-                try r.waits(a, units[i].package.name, plan.built[i].?, plan.missingOutput(i));
+                try r.waits(a, units[i].package.name, plan.built[i].?, lacks[i], plan.missingOutput(i));
             };
             r.show_sites = part == null and (stage == .items or stage == .names);
-            try r.report(a, c);
+            try r.report(a, c, lacks[index], index);
             r.name_faults = r.counts.count();
         }
         if (requested.count() != 0) return error.OutsideDependencyPlan;
@@ -713,6 +762,18 @@ test "rust.session directory and explicit workspace select the same dependency c
     try t.expect(std.mem.indexOf(u8, starved.written(), "blocked by names: gap: build outputs") != null);
     try t.expect(std.mem.indexOf(u8, starved.written(), "blocked by names: unresolved_path") == null);
     try tmp.dir.deleteFile(t.io, "extra/build.rs");
+    // A macro without output can hold the name that `leaf` or its user does not find. The gap is the cause.
+    const made = "#[rustc_builtin_macro(no_such_macro)] macro_rules! make {()=>{}} make!();";
+    for ([_][2]S{ .{ made, "pub type T=extra::Absent;" }, .{ "", made ++ " pub type T=Absent;" } }) |texts| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "extra/src/lib.rs", .data = texts[0] });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = texts[1] });
+        var short = Io.Writer.Allocating.init(a);
+        errdefer std.debug.print("{s}", .{short.written()});
+        try t.expectEqual(1, try runStage(a, t.io, &.{try path.join(a, &.{ root, "leaf" })}, 5, null, 1, false, .names, true, &short.writer));
+        try t.expect(std.mem.indexOf(u8, short.written(), "blocked by names: gap: make") != null);
+        try t.expect(std.mem.indexOf(u8, short.written(), "unresolved_path") == null);
+    }
+    for ([_]S{ "extra", "leaf" }) |dir| try tmp.dir.writeFile(t.io, .{ .sub_path = try path.join(a, &.{ dir, "src/lib.rs" }), .data = "" });
     var bad = Io.Writer.Allocating.init(a);
     try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .names, false, &bad.writer));
     try t.expect(std.mem.indexOf(u8, bad.written(), "lib.rs byte 10  ") != null);

@@ -17,6 +17,8 @@ pub const Entry = enum {
     /// A `block` holding the statements a macro produced.
     stmts,
     whole_expr,
+    /// What a macro called as an expression gives. rustc only warns about a `;` after it.
+    called_expr,
     whole_ty,
     whole_pat,
 

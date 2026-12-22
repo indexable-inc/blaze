@@ -7,6 +7,12 @@ const Io = std.Io;
 const S = []const u8;
 const A = std.mem.Allocator;
 
+/// Changes with any output that the store in `home` can give.
+pub fn identity(a: A, io: Io, home: S) !S {
+    const store = try host.images.Store.open(a, io, try std.fs.path.join(a, &.{ home, "host" })) orelse return "";
+    return store.readyText(a);
+}
+
 /// Reads outputs of earlier runs. It never compiles, and starts only macros, confined.
 pub const Replay = struct {
     store: host.images.Store,
@@ -21,9 +27,7 @@ pub const Replay = struct {
         self.cache.store.?.close(self.store.io);
     }
 
-    pub fn outputs(self: *Replay, a: A, plan: *session.Session.Plan, from: enum { library, corpus }) !void {
-        var store = self.store;
-        if (from == .corpus) store.library = store.published;
+    pub fn outputs(self: *Replay, a: A, plan: *session.Session.Plan) !void {
         const Supply = struct {
             a: A,
             store: host.images.Store,
@@ -36,7 +40,7 @@ pub const Replay = struct {
                 if (err != error.MissingHostTranscript) return err;
             }
         };
-        const found = try self.cache.collect(a, self.store.compiler, plan.units, plan.needed, Supply{ .a = a, .store = store });
+        const found = try self.cache.collect(a, self.store.compiler, plan.units, plan.needed, Supply{ .a = a, .store = self.store });
         plan.scripts = found.outputs;
         const macros = try a.create(host.expander.Macros);
         macros.* = try .stored(a, self.store, self.cache.store.?, found.macros);

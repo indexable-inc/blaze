@@ -20,8 +20,8 @@ pub const Cache = @import("../types/mod.zig").solve.Cache;
 const Paid = @import("check/constrain.zig").Paid;
 pub const Result = union(enum) { body: g.Body, fault: Fault };
 
-pub fn run(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, edition: ids.Edition, overflow: bool) !Result {
-    const b = try build(a, ts, h, t, output, edition, overflow);
+pub fn run(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, overflow: bool) !Result {
+    const b = try build(a, ts, h, t, output, overflow);
     return lower(a, ts, &b);
 }
 pub fn runWithItems(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, edition: ids.Edition, overflow: bool) !Result {
@@ -35,7 +35,8 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
     var debts: @import("debts.zig").Debts(@TypeOf(q)) = .{ .a = a, .ts = ts, .q = q, .cache = cache, .paid = &paid, .generic = t.args == ty.List.no_args, .owner = h.owner };
     for (t.outlives) |o| {
         if (try stalled(ts, q, o.need)) |goal| switch (try sends(a, ts, q, cache, h.owner, t, goal)) {
-            .yes => continue,
+            // A proof that rests on lifetimes is a debt like others.
+            .yes => |anyway| if (anyway) continue,
             .no => return .{ .fault = .{ .code = .bound, .origin = h.expr_origins[@backingInt(o.at)] } },
             .ambiguous, .overflow => return error.GapCoroutineTrait,
         };
@@ -50,7 +51,9 @@ fn stalled(ts: ty.Types, q: anytype, need: @import("../types/outlives.zig").Need
     if (ts.tag(ts.items(goal.args)[0].term()) != .coroutine) return null;
     return if (q.kind(goal.trait) == .trait and (try q.trait(goal.trait)).flags.auto) need.goal else null;
 }
-fn sends(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, owner: ids.Def, t: *const typed.Typed, goal: ty.Term) !@import("../types/solve/root.zig").Status {
+/// `yes`: whether it is so for any lifetimes.
+const Sends = union(enum) { yes: bool, no, ambiguous, overflow };
+fn sends(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, owner: ids.Def, t: *const typed.Typed, goal: ty.Term) !Sends {
     if (comptime @TypeOf(q) == @TypeOf(null)) return .ambiguous;
     const types = @import("../types/mod.zig");
     var table = types.infer.Table.init(a, ts);
@@ -60,16 +63,17 @@ fn sends(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, owner: i
         var ignored: @import("build/facts.zig").Facts = .{};
         solver.env = try @import("build/facts.zig").copyBounds(&ignored, a, ts, q, owner);
     }
-    const status = (try solver.prove(goal)).status;
-    // Nobody has shown which lifetimes the values have, so an impl for some of them does not count.
-    if (status == .yes) {
-        const k = ts.get(goal).is_trait;
-        var known: IdMap(ty.Term, bool) = .empty;
-        var budget: u32 = 1 << 16;
-        const auto: @import("check/auto.zig").Auto(@TypeOf(q)) = .{ .a = a, .ts = ts, .q = q, .table = &table, .cache = cache, .env = solver.env, .known = &known, .budget = &budget };
-        if (!try auto.holds(k.trait, ts.items(k.args)[0].term(), 0)) return error.GapOutlives;
+    switch ((try solver.prove(goal)).status) {
+        .no => return .no,
+        .ambiguous => return .ambiguous,
+        .overflow => return .overflow,
+        .yes => {},
     }
-    return status;
+    const k = ts.get(goal).is_trait;
+    var known: IdMap(ty.Term, bool) = .empty;
+    var budget: u32 = 1 << 16;
+    const auto: @import("check/auto.zig").Auto(@TypeOf(q)) = .{ .a = a, .ts = ts, .q = q, .table = &table, .cache = cache, .env = solver.env, .known = &known, .budget = &budget };
+    return .{ .yes = try auto.holds(k.trait, ts.items(k.args)[0].term(), 0) };
 }
 const Child = struct { record: *const typed.Closure, ty: ty.Ty, value: hir.Expr, expr: usize, depth: usize, out: anyerror!Made = error.GapClosureOrder };
 /// The closures and coroutines of a body in the order of the source.
@@ -91,7 +95,7 @@ fn taskOf(h: *const hir.Body, t: *const typed.Typed) ?*const typed.Closure {
 }
 pub const Suspended = struct { record: *const typed.Closure, body: anyerror!g.Body };
 /// The graph of each coroutine in a checked body, before any check of its own.
-pub fn suspended(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, edition: ids.Edition) ![]const Suspended {
+pub fn suspended(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed) ![]const Suspended {
     var cache: Cache = .{};
     var walk = try Reveal.of(a, ts, t);
     const task = taskOf(h, t);
@@ -105,7 +109,7 @@ pub fn suspended(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.B
         var own = facts;
         const made = body: {
             const result = walk.erased(c.record.return_ty) catch |err| break :body err;
-            break :body future.body(a, ts, q, h, t, c.record, c.ty, result, c.value, edition, false, &own);
+            break :body future.body(a, ts, q, h, t, c.record, c.ty, result, c.value, false, &own);
         };
         _ = made catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
         try out.append(a, .{ .record = c.record, .body = made });
@@ -122,7 +126,7 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
     var facts = try @import("build/facts.zig").collect(a, ts, q, cache, h, t, output);
     facts.paid = paid;
     facts.part = part;
-    const b = if (task) |record| try future.constructor(a, ts, h, record, output) else try @import("build/mod.zig").withFacts(a, ts, h, t, output, edition, overflow, facts);
+    const b = if (task) |record| try future.constructor(a, ts, h, record, output) else try @import("build/mod.zig").withFacts(a, ts, h, t, output, overflow, facts);
     const proved = switch (try safe.guard(a, ts, q, h.owner, edition, &b)) {
         .fault => |f| return .{ .fault = f },
         .body => |x| x,
@@ -162,7 +166,7 @@ const Made = union(enum) { bodies: []const g.Body, fault: Fault };
 fn closure(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, c: anytype, output: ty.Ty, edition: ids.Edition, overflow: bool, around: @import("build/facts.zig").Facts) anyerror!Made {
     var facts = around;
     const checks = overflow or safe.proves(q, h.owner, edition);
-    const made = if (ts.tag(c.ty) == .closure) try @import("build/closure.zig").child(a, ts, h, t, c.expr, edition, checks, facts) else try future.body(a, ts, q, h, t, c.record, c.ty, output, c.value, edition, checks, &facts);
+    const made = if (ts.tag(c.ty) == .closure) try @import("build/closure.zig").child(a, ts, h, t, c.expr, checks, facts) else try future.body(a, ts, q, h, t, c.record, c.ty, output, c.value, checks, &facts);
     const proved = switch (try safe.guard(a, ts, q, h.owner, edition, &made)) {
         .fault => |f| return .{ .fault = f },
         .body => |x| x,

@@ -128,6 +128,7 @@ fn spelling(tag: Tag) []const u8 {
         .bang_eq => "!=",
         .lt => "<",
         .lt_eq => "<=",
+        .l_arrow => "<-",
         .shl => "<<",
         .shl_eq => "<<=",
         .gt => ">",
@@ -178,8 +179,27 @@ test "rust.names token tree indexes both directions and keeps token provenance" 
 
 const Input = struct { view: View, start: u32, end: u32 };
 
-/// Doc comments are attributes by the time a declarative matcher sees them.
-pub fn macroInput(a: A, v: View, first: u32, last: u32) !Input {
+/// The longest run of `"#..#` in the text, the quote included.
+fn rawHashes(text: []const u8) usize {
+    var most: usize = 0;
+    var run: usize = 0;
+    for (text) |b| {
+        run = if (b == '"') 1 else if (b == '#' and run != 0) run + 1 else 0;
+        most = @max(most, run);
+    }
+    return most;
+}
+
+/// How a doc comment's text is spelled where it becomes an attribute. `stringify!` shows it.
+pub const Doc = enum {
+    /// `"text"`, for a procedural macro.
+    str,
+    /// `r"text"` with as many `#` as the text needs, for a declarative one.
+    raw,
+};
+
+/// Doc comments are attributes by the time a macro sees them.
+pub fn macroInput(a: A, v: View, first: u32, last: u32, as: Doc) !Input {
     const tags = v.tokens.tags[first..last];
     const outer = std.mem.countScalar(Tag, tags, .doc_outer);
     const inner = std.mem.countScalar(Tag, tags, .doc_inner);
@@ -204,20 +224,25 @@ pub fn macroInput(a: A, v: View, first: u32, last: u32) !Input {
         const body = comment[3..end];
         var string: std.ArrayList(u8) = .empty;
         defer string.deinit(a);
+        const hashes = if (as == .raw) rawHashes(body) else 0;
+        if (as == .raw) try string.append(a, 'r');
+        try string.appendNTimes(a, '#', hashes);
         try string.append(a, '"');
         for (body, 0..) |b, j| {
             if (b == '\r' and j + 1 < body.len and body[j + 1] == '\n') continue;
-            if (b == '\\' or b == '"') try string.append(a, '\\');
+            if (as == .str and (b == '\\' or b == '"')) try string.append(a, '\\');
             try string.append(a, b);
         }
         try string.append(a, '"');
+        try string.appendNTimes(a, '#', hashes);
         const literal = try v.symbols.intern(string.items);
-        origin.joint = false;
-        for ([_]Tag{ .pound, .bang, .l_bracket, .ident, .eq, .str_lit, .r_bracket }) |k| {
+        const lit: Tag = if (as == .raw) .raw_str_lit else .str_lit;
+        for ([_]Tag{ .pound, .bang, .l_bracket, .ident, .eq, lit, .r_bracket }) |k| {
             if (k == .bang and tag == .doc_outer) continue;
+            origin.joint = k == .pound or k == .bang;
             rows.appendAssumeCapacity(.{ .tag = k, .text = switch (k) {
                 .ident => doc,
-                .str_lit => literal,
+                .str_lit, .raw_str_lit => literal,
                 else => .empty,
             }, .origin = origin });
         }

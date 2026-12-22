@@ -130,7 +130,8 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             // Only the outermost reference unsizes: `&&[u8; 2]` is no `&[u8]`.
             const unsize = count == 1 and try unsizes(c, e, v, target);
             if (!unsize and !try eq(&c.table, v, target)) continue;
-            if (count == 1 and !unsize and y == .ref and m == .not and x.ref.mutability == .not) return b;
+            // The same value either way, but a closure captures what the reference points at.
+            if (count == 1 and !unsize and y == .ref and m == .not and x.ref.mutability == .not and c.lambda.scope == null) return b;
             if (y == .ref and m == .mut) try operator.mutateValue(c, e);
             var current = a;
             for (0..count) |_| {

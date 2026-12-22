@@ -14,6 +14,7 @@ const Index = tree.Index;
 
 pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
     var c: Context = .{};
+    var header: u32 = 0;
     switch (q.kind(d)) {
         .struct_, .enum_, .union_ => return q.types.make(.{ .adt = .{ .def = d, .args = try q.identity(d) } }),
         .anon_const => return q.anonymous(d),
@@ -43,12 +44,12 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
                 const k = q.types.get(ret);
                 if (k == .alias and k.alias.def == d) return ret;
                 // `'_` in a bound counts as a capture, as it does where the signature names this type.
-                c.output = try @import("signature.zig").elidedOutput(q, owner, sig.has_self, terms[0 .. terms.len - 1]);
+                c.output = sig.elided;
             }
             return opaqueType(q, owner, &c, d);
         },
         .static, .const_, .assoc_const => c.output = .re_static,
-        .impl => c.impl_region = 0,
+        .impl => c.impl_region = &header,
         .field, .param_const, .type_alias, .assoc_type => {},
         else => return q.fail(d, "definition has no declared type"),
     }
@@ -76,6 +77,12 @@ pub fn selfType(q: anytype, d: Def) Error!ty.Ty {
 }
 
 pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Region {
+    const r = try resolve(q, d, c, t);
+    if (c.said) |said| try said.add(q, r, c.said_depth);
+    return r;
+}
+
+fn resolve(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Region {
     if (t.unwrap()) |tok| {
         const src = q.source(d);
         const name = src.tokens.text[@backingInt(tok)];
@@ -115,11 +122,12 @@ pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Regi
             return q.fail(d, "E0261");
         }
     }
-    if (c.impl_region) |i| {
-        const g = try q.generics(d);
+    if (c.impl_region) |next| {
+        const i = next.*;
+        const g = try q.generics(if (q.kind(d) == .param_impl) q.parent(d) orelse return q.fail(d, "argument owner") else d);
         if (i >= g.own.len or !g.own[i].synthetic or g.own[i].sort != .region) return q.fail(d, "E0106");
-        c.impl_region = i + 1;
-        return q.types.make(.{ .re_param = .{ .index = i, .name = .empty } });
+        next.* = i + 1;
+        return q.types.make(.{ .re_param = .{ .index = g.start + i, .name = .empty } });
     }
     if (!c.input) {
         if (c.output) |r| return r;
@@ -269,7 +277,7 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     const outer = if (tr.tag(n) == .arg_const) tr.as(.arg_const, n).value else n;
     try q.expectConst(d, outer, expected);
     if (n != outer) try q.expectConst(d, n, expected);
-    const value = unparen(tr, outer);
+    const value = braced(q, d, unparen(tr, outer));
     switch (tr.get(value)) {
         .ty_infer, .expr_infer => return c.hole(q, d, .const_),
         .lit => return literal(q, d, value, expected, false),
@@ -304,6 +312,19 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     // The default of a parameter can name only the ones before it.
     const args = if (c.generics) |g| try @import("generics.zig").parameters(q, g) else try q.identity(d);
     return q.types.make(.{ .ct_unevaluated = .{ .def = target, .args = args } });
+}
+
+/// `{ N }` for a parameter is the parameter. Any other block is a constant of its own.
+fn braced(q: anytype, d: Def, n: Index) Index {
+    const tr = &q.source(d).tree;
+    if (n == .none or tr.tag(n) != .block) return n;
+    const block = tr.as(.block, n);
+    const stmts = tr.list(block.stmts);
+    if (block.kind != .plain or block.label != .none or stmts.len != 1 or tr.tag(stmts[0]) != .stmt_expr) return n;
+    const tail = tr.as(.stmt_expr, stmts[0]);
+    if (tail.semi == .yes or tr.tag(tail.value) != .expr_path) return n;
+    const r = q.path(d, tr.as(.expr_path, tail.value).path) orelse return n;
+    return if (r.res == .def and r.unresolved == 0 and q.kind(r.res.def) == .param_const) tail.value else n;
 }
 
 fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!ty.Const {
@@ -390,6 +411,7 @@ const Captures = struct {
             inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_via, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
                 const binds = self.binds;
                 defer self.binds = binds;
+                if (tag == .path and @import("generics.zig").omitted(q, d, n) != 0) try self.add(q, try q.symbol("'_"));
                 if (tag == .paren_args or tag == .ty_fn) self.binds = true;
                 inline for (comptime std.meta.fieldNames(@TypeOf(x))) |field| {
                     const child = @field(x, field);

@@ -133,7 +133,8 @@ fn Checker(comptime Q: type) type {
                 if (w.code != null or t == w.bound) return t;
                 const k = c.ts.get(t);
                 switch (k) {
-                    .prim, .re_static => return t,
+                    // A constant may name the parameters around it, but its value holds no loan.
+                    .prim, .re_static, .ct_unevaluated => return t,
                     .re_bound => if (w.bound_here) return t,
                     else => {},
                 }

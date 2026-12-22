@@ -95,18 +95,20 @@ const defs = @import("../defs.zig");
 const attrs = @import("../attrs.zig");
 const Symbol = ids.Symbol;
 const Place = defs.Place;
-const Site = struct { def: Def, name: Symbol, context: ids.Context };
+/// `context` is of the macro's name, `written` of the token before the expansion.
+const Site = struct { def: Def, name: Symbol, context: ids.Context, written: ids.Context };
 
 pub fn localSite(c: *const Crate, ctx: ids.Context) ?Site {
     if (ctx == .root or @backingInt(ctx) > c.contexts.items.len) return null;
-    const def = c.contexts.items[@backingInt(ctx) - 1];
+    const mark = c.contexts.items[@backingInt(ctx) - 1];
+    const def = mark.macro;
     if (def.owner() != c.options.id) return null;
     const row = c.row(def);
     const place = row.place;
     const t = c.ast(place.buffer);
     if (t.tag(place.node) != .item_macro_rules) return null;
     const tok = t.as(.item_macro_rules, place.node).name;
-    return .{ .def = def, .name = row.name, .context = c.view(place.buffer).tokens.context(@backingInt(tok)) };
+    return .{ .def = def, .name = row.name, .context = c.view(place.buffer).tokens.context(@backingInt(tok)), .written = mark.written };
 }
 
 pub fn macroMark(c: *Crate, p: Place, n: tree.Index) ?Def {
@@ -117,7 +119,7 @@ pub fn macroMark(c: *Crate, p: Place, n: tree.Index) ?Def {
 
 pub fn definition(c: *Crate, context: ids.Context) ?Def {
     const ctx = @backingInt(context);
-    return if (ctx != 0 and ctx <= c.contexts.items.len) c.contexts.items[ctx - 1] else null;
+    return if (ctx != 0 and ctx <= c.contexts.items.len) c.contexts.items[ctx - 1].macro else null;
 }
 
 pub fn isOpaque(c: *Crate, p: Place, n: tree.Index) bool {
@@ -182,7 +184,7 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
     const mark = c.scratch.mark();
     defer c.scratch.rewind(mark);
     const scratch = c.scratch.allocator();
-    const normalized = try tt.macroInput(scratch, source, raw_first, raw_last);
+    const normalized = try tt.macroInput(scratch, source, raw_first, raw_last, .raw);
     const input = normalized.view;
     var whole: @import("../match.zig").Input = .{ .view = input, .first = normalized.start, .last = normalized.end };
     const v = h.view(r.place.buffer);
@@ -213,7 +215,7 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
             break :blk compiled;
         };
         if (try matcher.matchIn(scratch, &whole, @import("../../syntax/parse.zig").parse)) |caps| {
-            try c.contexts.append(c.a, d);
+            try c.contexts.append(c.a, .{ .macro = d });
             const context: ids.Context = @fromBackingInt(@as(u32, @intCast(c.contexts.items.len)));
             const mode = transparency(c, d);
             const caller = source.tokens.context(raw_first -| 1);
@@ -221,7 +223,12 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
                 .context = if (mode == .transparent) caller else context,
                 .crate_keyword = if (mode == .@"opaque") context else .root,
                 .dollar_crate = context,
-                .foreign = if (h == c) null else .{ .from = h.contexts.items, .to = &c.contexts },
+                .layers = .{
+                    .macro = d,
+                    .to = &c.contexts,
+                    .transparent = mode == .transparent,
+                    .foreign = if (h == c) null else h.contexts.items,
+                },
             });
         }
         i = v.mate[rhs] + 1;

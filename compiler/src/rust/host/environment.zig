@@ -7,12 +7,7 @@ const variable = @import("../package/environment.zig").variable;
 const S = m.S;
 const A = std.mem.Allocator;
 
-/// What the compiler probe needs to check source: the pinned library and the
-/// recorded output of each library script, named by unit number.
-pub const Library = struct { root: S, outputs: S };
-
 pub const Runtime = struct {
-    library: ?Library = null,
     out_dir: S,
     cargo: S,
     rustc_probe: S,
@@ -28,7 +23,8 @@ pub const Runtime = struct {
     wrapper: ?S = null,
     workspace_wrapper: ?S = null,
     linker: ?S = null,
-    native: ?@import("native_tool.zig").Grant = null,
+    /// Where a script finds programs by name: only our own shims.
+    path: ?S = null,
 };
 
 const Variables = struct {
@@ -60,15 +56,7 @@ pub fn complete(a: A, base: []const m.Env, r: Runtime, sources: []const Source, 
     if (r.effective_cfg) |flags| {
         for (flags) |v| try vars.put(try variable(a, "CARGO_CFG_", v.name), v.value);
     }
-    if (r.native) |grant| {
-        const host = vars.table.get("HOST") orelse return error.MissingHost;
-        const target = vars.table.get("TARGET") orelse return error.MissingTarget;
-        for (try grant.environment(a, host, target)) |v| try vars.put(v.name, v.value);
-    }
-    if (r.library) |library| {
-        try vars.tool("BLAZE_LIBRARY", library.root);
-        try vars.tool("BLAZE_LIBRARY_OUTPUTS", library.outputs);
-    }
+    if (r.path) |path| try vars.tool("PATH", path);
     try vars.put("OUT_DIR", r.out_dir);
     try vars.tool("CARGO", r.cargo);
     try vars.tool("RUSTC", r.rustc_probe);

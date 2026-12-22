@@ -344,6 +344,8 @@ pub const Annotations = struct {
     types: @import("std").ArrayList(ty.Ty) = .empty,
     /// A binding of the whole value has the type on its local; any other pattern on the value that it takes apart.
     patterns: IdMap(h.Pat, u32) = .empty,
+    /// The type of what a constructor pattern takes apart.
+    constructors: IdMap(h.Pat, u32) = .empty,
     casts: IdMap(h.Expr, u32) = .empty,
     written: @import("std").ArrayList(g.Written) = .empty,
     items: IdMap(h.Expr, g.WrittenRange) = .empty,
@@ -353,6 +355,10 @@ pub const Annotations = struct {
             switch (ann.on) {
                 .pat => |p| {
                     try self.patterns.put(s.a, p, @intCast(self.types.items.len));
+                    try self.types.append(s.a, ann.ty);
+                },
+                .constructor => |p| {
+                    try self.constructors.put(s.a, p, @intCast(self.types.items.len));
                     try self.types.append(s.a, ann.ty);
                 },
                 .expr => |e| {

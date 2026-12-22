@@ -60,6 +60,10 @@ test "rust.code closures over parts of a place run" {
         // A callable field behind a reference, and an unsized field behind one.
         .{ "struct X<F>{n:i32,f:F} impl<F:FnMut(i32)->i32> X<F>{fn go(&mut self)->i32{let mut k=|a|(self.f)(a); k(3)+k(4)+self.n}} fn f()->i32{let mut t=1; X{n:10,f:|a:i32|{t+=a;t}}.go()}", 22 },
         .{ "trait L{fn at(&self,i:usize)->i32;} impl L for [i32]{fn at(&self,i:usize)->i32{if i==0{5}else{6}}} struct P<T:?Sized>{a:usize,d:T} fn g(s:&mut P<[i32]>)->i32{once(||s.d.at(s.a))} fn f()->i32{let mut p=P{a:1,d:[1,2]}; g(&mut p)}", 6 },
+        // itertools' `format_with`: a closure is given another as a trait object whose argument is one too.
+        .{ "trait Show{fn show(&self,x:&mut i32)->i32;} impl Show for i32{fn show(&self,x:&mut i32)->i32{*x+=*self;*x}} struct W<F>{f:F} trait G{fn go(self,x:&mut i32)->i32;} " ++
+            "impl<F:FnMut(i32,&mut dyn FnMut(&dyn Show)->i32)->i32> G for W<F>{fn go(self,x:&mut i32)->i32{let mut f=self.f; let a=f(3,&mut |d:&dyn Show|d.show(x)); let mut r=|e:i32|f(e,&mut |d:&dyn Show|d.show(x)); a+r(28)}} " ++
+            "fn f()->i32{let mut x=0; W{f:|e:i32,g:&mut dyn FnMut(&dyn Show)->i32|g(&e)}.go(&mut x)+3}", 37 },
         // One slice is used whole, through its methods and by index.
         .{ "#[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} trait L{fn n(&self)->i32;} impl L for [i32]{fn n(&self)->i32{2}} fn h(a:&[i32],b:&[i32])->i32{a[0]+b[1]} fn g(s:&[i32],p:i32)->i32{let k=|i:usize|if s[i]!=p{s.n()}else{h(s,s)}; k(0)*10+k(1)} fn f()->i32{g(&[3,4],4)}", 27 },
         // A written cast to a reference converts its value once.

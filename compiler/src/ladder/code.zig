@@ -9,7 +9,7 @@ const Keys = @import("keys.zig").Keys;
 const Spent = @import("keys.zig").Spent;
 const library = @import("../project/library.zig");
 const packages = @import("packages.zig");
-const commands = @import("../project/commands.zig");
+const oracle = @import("oracle.zig");
 const Image = @import("../codegen/executable.zig").Image;
 const arm = @import("../codegen/aarch64.zig");
 const jit = @import("../codegen/jit.zig");
@@ -26,7 +26,8 @@ const supported = host.cpu.arch == .aarch64 and host.os.tag == .macos;
 const library_cfg = @import("../rust/names/cfg.zig").appleSilicon;
 const flag = "--mono-fixture-worker";
 
-const fixtures = [_]struct { file: S, source: S }{
+const Fixture = struct { file: S, source: S };
+const fixtures = [_]Fixture{
     .{ .file = "entry.rs", .source = mono.fixture },
     .{ .file = "foreign.rs", .source = mono.foreign_fixture },
     .{ .file = "mutable.rs", .source = mono.mutable_fixture },
@@ -104,100 +105,98 @@ const Stats = struct {
 pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) !u8 {
     if (opts.rung == .code) {
         if (opts.oracle or opts.all_files) return error.CodeRequiresPackageRoots;
-        return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, .code, opts.failures, w);
+        return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, if (opts.twice) .twice else .code, opts.failures, w);
     }
     if (!supported) return error.GapNativeTarget;
-    const lease = if (opts.jobs == 1) null else try work.acquirePool(io, opts.jobs);
-    defer if (lease) |l| l.release();
-    const pool = if (lease) |l| l.pool else null;
-    var stats: Stats = .{};
-    {
-        if (roots.len != 1) return error.GapConfinedRunner;
-        var failed: usize = 0;
-        var chosen: usize = 0;
-        for (fixtures) |sample| {
-            if (!wanted(opts.only, sample.file, &chosen)) continue;
-            const path = try std.fs.path.join(a, &.{ roots[0], sample.file });
-            const src = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(sample.source.len + 1)) catch |err| switch (err) {
-                error.FileNotFound, error.StreamTooLong => return error.GapConfinedRunner,
-                else => return err,
-            };
-            if (!std.mem.eql(u8, src, sample.source)) return error.GapConfinedRunner;
-            const start = now();
-            var product: mono.Product = .{};
-            compile.single(a, sample.source, pool, &product) catch |err| {
-                failed += 1;
-                try w.print("run: {s} FAILED {s} at definition {d}\n", .{ sample.file, product.fault orelse @errorName(err), product.at.index });
-                continue;
-            };
-            var image: Image = .{ .aarch64_macos = try arm.compileModule(a, &product.module, .native, .native()) };
-            defer image.deinit(a);
-            stats.add(product, start);
-            try mono.native.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image, product.entry, .abort);
-            try w.print("run: {s} JIT and executable match rustc\n", .{sample.file});
-        }
-        // The fixtures above have a core of their own, without a panic runtime.
-        const panic = try library_cfg.panic();
-        const lib = try library.Library.load(a, a, io, .{}, pool);
-        for (programs.whole ++ programs.all, 0..) |p, i| {
-            if (!wanted(opts.only, p.name, &chosen)) continue;
-            const source = if (i < programs.whole.len) p.body else try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
-            const start = now();
-            // One refused program says nothing about the next, so go on and fail at the end.
-            const made = try onLibrary(a, io, &lib, source, pool, w) orelse {
-                failed += 1;
-                try w.print("run: {s} FAILED\n", .{p.name});
-                continue;
-            };
-            stats.add(made.product, start);
-            // A JIT worker would load the whole library again for each program.
-            mono.native.compare(a, io, source, &.{}, &made.image, made.product.entry, panic) catch |err| {
-                failed += 1;
-                try w.print("run: {s} FAILED {t}\n", .{ p.name, err });
-                continue;
-            };
-            try w.print("run: {s} executable matches rustc\n", .{p.name});
-        }
-        for (packages.all) |p| {
-            if (!wanted(opts.only, p.name, &chosen)) continue;
-            const own = if (pool == null) try work.acquirePool(io, 1) else null;
-            defer if (own) |l| l.release();
-            const same = packages.run(a, io, p.name, p.source, panic, pool orelse own.?.pool, w) catch |err| blk: {
-                try w.print("run: {s}: {t}\n", .{ p.name, err });
-                break :blk false;
-            };
-            failed += @intFromBool(!same);
-            try w.print("run: {s} {s}\n", .{ p.name, if (same) "executable matches rustc" else "FAILED" });
-            try w.flush();
-        }
-        if (chosen == 0) return error.UnknownProgram;
-        try stats.print(w);
-        return @intFromBool(failed != 0);
-    }
+    if (roots.len != 1) return error.GapConfinedRunner;
+    var chosen: std.ArrayList(packages.Program) = .empty;
+    for (programs.whole) |p| if (wanted(opts.only, p.name)) try chosen.append(a, .{ .name = p.name, .source = p.body });
+    for (programs.all) |p| if (wanted(opts.only, p.name)) try chosen.append(a, .{ .name = p.name, .source = p.body, .entry = .run });
+    for (packages.all) |p| if (wanted(opts.only, p.name)) try chosen.append(a, p);
+    var samples: std.ArrayList(Fixture) = .empty;
+    for (fixtures) |f| if (wanted(opts.only, f.file)) try samples.append(a, f);
+    const total = samples.items.len + chosen.items.len;
+    if (total == 0) return error.UnknownProgram;
+    const lease = try work.acquirePool(io, opts.jobs);
+    defer lease.release();
+    const start = now();
+    const lib = try library.Library.load(a, std.heap.smp_allocator, io, .{}, lease.pool);
+    const loaded = now() - start;
+    var batch: Batch = .{
+        .io = io,
+        .root = roots[0],
+        .samples = samples.items,
+        .oracles = try .open(io, try std.fs.path.join(a, &.{ try @import("../project/files.zig").corpus(a), "oracle" })),
+        .w = w,
+    };
+    lease.pool.parallelForSteal(samples.items.len, &batch, Batch.one);
+    if (batch.unwritten) |err| return err;
+    if (chosen.items.len != 0) batch.matched += try packages.run(std.heap.smp_allocator, io, &lib, batch.oracles, chosen.items, try library_cfg.panic(), lease.pool, w);
+    try w.print("run: {d}/{d} programs match rustc, {d:.1}s, of which the library {d:.1}s\n", .{ batch.matched, total, @as(f64, @floatFromInt(now() - start)) / 1e9, @as(f64, @floatFromInt(loaded)) / 1e9 });
+    return @intFromBool(batch.matched != total);
 }
 
+const Batch = struct {
+    io: Io,
+    root: S,
+    samples: []const Fixture,
+    oracles: oracle.Oracles,
+    w: *Io.Writer,
+    matched: usize = 0,
+    lock: Io.Mutex = .init,
+    unwritten: ?anyerror = null,
+
+    fn one(b: *Batch, i: usize, _: *work.WorkerCtx) void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer arena.deinit();
+        var out: Io.Writer.Allocating = .init(std.heap.smp_allocator);
+        defer out.deinit();
+        // One program that cannot run says nothing about the next, so go on and fail at the end.
+        const result = b.attempt(arena.allocator(), b.samples[i], &out.writer);
+        b.lock.lockUncancelable(b.io);
+        defer b.lock.unlock(b.io);
+        b.matched += @intFromBool(result catch false);
+        b.say(b.samples[i].file, result, out.written()) catch |err| {
+            b.unwritten = err;
+        };
+    }
+
+    fn say(b: *Batch, name: S, result: anyerror!bool, text: S) !void {
+        try b.w.writeAll(text);
+        if (result) |same| {
+            try b.w.print("run: {s} {s}\n", .{ name, if (same) "matches rustc" else "FAILED" });
+        } else |err| try b.w.print("run: {s} FAILED {t}\n", .{ name, err });
+        try b.w.flush();
+    }
+
+    fn attempt(b: *Batch, a: A, f: Fixture, w: *Io.Writer) !bool {
+        const io = b.io;
+        const path = try std.fs.path.join(a, &.{ b.root, f.file });
+        const src = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(f.source.len + 1)) catch |err| switch (err) {
+            error.FileNotFound, error.StreamTooLong => return error.GapConfinedRunner,
+            else => return err,
+        };
+        if (!std.mem.eql(u8, src, f.source)) return error.GapConfinedRunner;
+        var product: mono.Product = .{};
+        compile.single(a, f.source, null, &product) catch |err| {
+            try w.print("{s} at definition {d}\n", .{ product.fault orelse @errorName(err), product.at.index });
+            return err;
+        };
+        const image: Image = .{ .aarch64_macos = try arm.compileModule(a, &product.module, .native, .native()) };
+        // A core of its own, without a panic runtime.
+        return oracle.compare(a, io, b.oracles, f.source, &.{ try std.process.executablePathAlloc(io, a), flag, f.file }, &image, product.entry, .abort, w);
+    }
+};
+
 /// `--only=a,b` runs the programs of those names.
-fn wanted(only: ?S, name: S, chosen: *usize) bool {
+fn wanted(only: ?S, name: S) bool {
     if (only) |text| {
         var names_ = std.mem.splitScalar(u8, text, ',');
         while (names_.next()) |n| {
             if (std.mem.eql(u8, n, name)) break;
         } else return false;
     }
-    chosen.* += 1;
     return true;
-}
-
-/// Each program sees only the library, never an earlier program. Null after `w` says why.
-fn onLibrary(a: A, io: Io, lib: *const library.Library, source: S, workers: ?*work.WorkPool, w: *Io.Writer) !?commands.Program {
-    var front = try lib.program(a);
-    var refused: mono.Product = .{ .cfg = library_cfg.values };
-    const root = compile.add(&front, source, &refused, .rust2024, &.{}) catch |err| {
-        try w.print("{s}\n", .{refused.fault orelse @errorName(err)});
-        return null;
-    };
-    var db = try front.queries(1);
-    return commands.program(a, io, try commands.userHome(), .aarch64_macos, &db, root, workers, w);
 }
 
 pub fn isWorker(args: []const S) bool {
@@ -234,7 +233,7 @@ pub const Counts = struct {
     }
 };
 
-pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, targets: []const ?*names.Result, standalone: bool, workers: ?*work.WorkPool, keys: *Keys) !void {
+pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, targets: []const ?*names.Result, stage: names.Stage, workers: ?*work.WorkPool, keys: *Keys) !void {
     for (targets, 0..) |target, i| {
         const r = target orelse continue;
         if (!db.indexed or db.index.unplaced.items.len != 0) {
@@ -253,7 +252,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
             r.code.instructions = meter.spent();
         }
         // Every session reads its crates for this one target, whatever machine scores them.
-        var out: mono.Product = .{ .bytes = root.bytes, .target = .apple_arm64 };
+        var out: mono.Product = .{ .bytes = root.bytes, .target = .apple_arm64, .compare = stage == .twice };
         var coverage: mono.Coverage = .{ .root = root.options.id };
         try mono.fromDatabase(a, db, root, workers, &out, .{ .backing = scratch, .coverage = &coverage });
         r.code.stats = .{ .count = coverage.done.items.len, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };
@@ -267,7 +266,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         var rows: std.AutoArrayHashMapUnmanaged(struct { def: Def, reason: [*]const u8, len: usize, step: mono.Step }, ledger.Row) = .empty;
         for (coverage.failures.items) |f| {
             r.code.failed.getPtr(f.step).* += 1;
-            const reason = if (f.why) |why| try coverage.shared(a, try keys.waits(a, why)) else try coverage.text(a, f);
+            const reason = if (f.why != null or std.mem.eql(u8, f.reason, @errorName(error.Reported))) try coverage.shared(a, try keys.waits(a, f.why)) else try coverage.text(a, f);
             const slot = try rows.getOrPut(a, .{ .def = f.def, .reason = reason.ptr, .len = reason.len, .step = f.step });
             if (slot.found_existing) {
                 slot.value_ptr.n += 1;
@@ -282,7 +281,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
                     .detail = "in a function that the compiler makes",
                 };
             }
-            if (standalone) try r.count(keep, reason);
+            if (stage != .score) try r.count(keep, reason);
         }
         try r.rows.bad.appendSlice(keep, rows.values());
         const ok = r.rows.ok.getPtr(.code);

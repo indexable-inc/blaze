@@ -63,8 +63,14 @@ fn statement(p: *P, fragment: bool) E!I {
     const value = try expr.stmtExpr(p);
     const semi = !fragment and p.eat(.semi);
     if (!semi and !fragment and p.tag() != .r_brace and p.tag() != .eof and !expr.withBlock(p, value)) return p.fail("expected semicolon after expression");
-    if (p.tree.tag(value) == .expr_macro) {
-        const call = p.tree.as(.expr_macro, value);
+    // `$e;` with a call captured as `$e:expr` is a statement call. A call without braces before the
+    // end of a block gives an expression, `m!() }`, and not statements.
+    var called = value;
+    if (semi) while (p.tree.tag(called) == .expr_paren and p.tokens.tags[@backingInt(p.tree.token(called))] == .open_none) {
+        called = p.tree.as(.expr_paren, called).value;
+    };
+    if (p.tree.tag(called) == .expr_macro and (fragment or semi or p.tag() != .r_brace or expr.withBlock(p, called))) {
+        const call = p.tree.as(.expr_macro, called);
         return p.add(at, .{ .stmt_macro = .{
             .attrs = outer,
             .path = call.path,

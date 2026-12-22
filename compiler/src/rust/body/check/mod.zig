@@ -148,6 +148,7 @@ pub fn Context(comptime Q: type) type {
         changes: std.ArrayList(struct { expr: E, adjustment: t.Adjust }) = .empty,
         spans: []Span,
         annotations: std.ArrayList(t.Typed.Annotation) = .empty,
+        closure_results: std.ArrayList(h.TyNode) = .empty,
         /// Goals since the last `calls.solve`; undecided ones move to `waits`.
         pending: std.ArrayList(calls.Goal) = .empty,
         waits: calls.Waits = .{},
@@ -155,7 +156,7 @@ pub fn Context(comptime Q: type) type {
         defaults: std.ArrayList(T) = .empty,
         diverging: std.ArrayList(T) = .empty,
         /// Operand and target types of pointer casts that inference has not closed.
-        casts: std.ArrayList([2]T) = .empty,
+        casts: std.ArrayList(struct { T, T, h.Origin }) = .empty,
         /// Casts such as `f as _`, whose kind waits for a type that a later use gives.
         late_casts: std.ArrayList(struct { value: E, source: T, target: T }) = .empty,
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
@@ -244,7 +245,10 @@ pub fn Context(comptime Q: type) type {
                 // that differ make another kind of cast, `&[] as *const u8` one to an element, which writeback judges.
                 const x = c.ts.get(c.table.shallow(from));
                 const y = c.ts.get(c.table.shallow(to));
-                _ = if (x == .array and y != .array and y != .infer) try types.relate.eq(&c.table, x.array.elem, if (y == .slice) y.slice.elem else to) else try types.relate.eq(&c.table, from, to);
+                const element = x == .array and y != .array and y != .slice and y != .infer;
+                // `&[] as *const Data` with an unsized `Data`: no array has such elements.
+                if (element and !try ops.knownThin(c, to)) return c.report(pair[2], .invalid_cast, c.table.shallow(pair[0]), c.table.shallow(pair[1]));
+                _ = if (element or y == .slice and x == .array) try types.relate.eq(&c.table, x.array.elem, if (y == .slice) y.slice.elem else to) else try types.relate.eq(&c.table, from, to);
             }
             try c.lateCasts();
             try c.writeback();
@@ -253,9 +257,14 @@ pub fn Context(comptime Q: type) type {
         /// A function's own arguments follow from the pointer that it became.
         fn lateCasts(c: *C) anyerror!void {
             for (c.late_casts.items) |x| {
+                // What the defaults settled can still name the target.
+                if (c.ts.tag(c.table.shallow(x.target)) == .infer) try calls.solve(c, false);
                 const from = c.table.shallow(x.source);
                 const to = c.table.shallow(x.target);
-                if (coerces(c.ts.get(to))) _ = try castInto(c, x.value, from, to);
+                const k = c.ts.get(to);
+                // Nothing coerces the operand after this, so a target named later would go unchecked.
+                if (k == .infer and k.infer.kind == .general) return c.fault(x.value, .type_annotations_needed, to, .err);
+                if (coerces(k)) _ = try castInto(c, x.value, from, to);
             }
             for (c.nested.items) |child| {
                 c.lend(child);
@@ -361,6 +370,7 @@ pub fn Context(comptime Q: type) type {
             };
             try c.sizes();
             try c.objects();
+            if (comptime @hasField(@TypeOf(c.q.*), "db")) try @import("../../items/wf.zig").writtenIn(c, try calls.environment(c));
             for (c.changes.items) |*ch| ch.adjustment.target = try c.finish(ch.adjustment.target);
             for (c.pat_derefs) |ds| for (@constCast(ds)) |*v| {
                 v.* = try c.finish(v.*);
@@ -383,7 +393,7 @@ pub fn Context(comptime Q: type) type {
                 cl.yield_ty = try c.finish(cl.yield_ty);
                 cl.signature.sig = try c.finish(cl.signature.sig);
                 // What inference or an annotation made different is not what the bound says.
-                const named = try c.table.resolve(cl.signature.bound);
+                const named = try valued(c, try c.table.resolve(cl.signature.bound));
                 cl.signature.bound = if (try @import("../../types/fold.zig").erase(c.ts, named) == c.ts.get(cl.signature.sig).sig.tys) named else .no_args;
                 for (@constCast(cl.captures)) |*cap| {
                     cap.ty = try c.finish(cap.ty);
@@ -394,6 +404,17 @@ pub fn Context(comptime Q: type) type {
             }
             try ops.validate(c);
             try comptime_check.contained(c);
+        }
+        /// A bound can say `&<I as Iterator>::Item`, whose value can name the binder's lifetimes.
+        fn valued(c: *C, bound: T) !T {
+            if (comptime !@hasField(@TypeOf(c.q.*), "db")) return bound;
+            if (!c.ts.flags(bound).has_alias) return bound;
+            var s = types.solve.Solver(Q).init(c.q, &c.table, c.cache, try calls.environment(c));
+            const mark = c.table.owed.items.len;
+            defer c.table.owed.shrinkRetainingCapacity(mark);
+            var out = bound;
+            const answer = s.normalize(&out) catch |err| return if (err == error.EscapingAliasBinder or err == error.UnevaluatedConstant) bound else err;
+            return if (answer.status == .yes) c.table.resolve(out) else bound;
         }
         /// Every object type in a body is one that it writes, or that an item with a check of its own names.
         fn objects(c: *C) !void {
@@ -529,7 +550,7 @@ pub fn Context(comptime Q: type) type {
                     const source = try c.expr(x.value, null);
                     const left = c.ts.get(c.table.shallow(source));
                     const right = c.ts.get(c.table.shallow(target));
-                    if (right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer)) try c.casts.append(c.a, .{ source, target });
+                    if (right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer)) try c.casts.append(c.a, .{ source, target, c.b.expr_origins[@backingInt(e)] });
                     if (left == .infer or right == .infer) try c.late_casts.append(c.a, .{ .value = x.value, .source = source, .target = target });
                     return target;
                 },
@@ -670,11 +691,15 @@ pub fn indexFields(c: anytype, d: ids.Def, fs: []const ids.Def) ![]const ids.Def
 
 pub fn fieldIndex(c: anytype, d: ids.Def, fs: []const ids.Def, name: ids.Symbol) !?u32 {
     if (fs.len == 0 or c.q.name(fs[0]) != .empty) return c.field_index.get(.{ .owner = d, .name = name });
-    const word = c.q.text(name);
+    return numbered(c.q.text(name), fs.len);
+}
+
+/// The field of a tuple struct that a record literal or pattern calls `word`.
+pub fn numbered(word: []const u8, count: usize) ?u32 {
     if (word.len == 0 or (word.len > 1 and word[0] == '0')) return null;
     for (word) |ch| if (!std.ascii.isDigit(ch)) return null;
     const i = std.fmt.parseUnsigned(u32, word, 10) catch return null;
-    return if (i < fs.len) i else null;
+    return if (i < count) i else null;
 }
 
 pub fn fieldType(c: anytype, d: ids.Def, args: T) !T {
@@ -731,7 +756,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
         const subst = try calls.freshArgs(c, d);
         const raw = if (path.args.len != 0) try associated.explicit(c, e, d, subst, &path.args[0]) else subst;
         try associated.given(c, e, try types.fold.subst(c.ts, try c.q.typeOf(d), raw));
-        fixed = try fieldType(c, d, subst);
+        fixed = try c.table.resolve(try fieldType(c, d, subst));
         if (c.ts.tag(fixed.?) != .adt) return error.RecordAlias;
         d = c.ts.get(fixed.?).adt.def;
     }
@@ -744,7 +769,11 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     const args = if (fixed) |v| c.ts.get(v).adt.args else try calls.freshArgs(c, d);
     if (path.args.len != 0 and fixed == null) try c.annotate(try associated.explicit(c, e, d, args, &path.args[0]), .{ .args = e });
     const result = try c.ts.make(.{ .adt = .{ .def = d, .args = args } });
-    if (expected) |hint| _ = try types.relate.eq(&c.table, result, hint);
+    // A bare variable expects nothing. Tied to it now, `0..3` would meet its `?X: Iterator` before the fields
+    // are seen, and a bound in scope such as `Range<T>: Iterator` would choose T.
+    if (expected) |hint| if (c.ts.tag(c.table.shallow(hint)) != .infer) {
+        _ = try types.relate.eq(&c.table, result, hint);
+    };
     try calls.bounds(c, e, d, args);
     const variant = if (adt.kind == .enum_) blk: {
         const name = if (rest.len == 1) rest[0] else if (c.q.kind(target) == .variant) c.q.name(target) else return error.RecordVariant;
