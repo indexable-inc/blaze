@@ -28,127 +28,24 @@ pub const Program = struct {
     entry: enum { main, run } = .main,
 };
 
-/// The programs of `packages/`.
-pub const all = blk: {
-    const names = [_]S{
-        "adler2",
-        "aho_corasick",
-        "anstyle",
-        "arrayvec",
-        "async_executor",
-        "base64",
-        "base64ct",
-        "bit_set",
-        "bitflags",
-        "blake2",
-        "bs58",
-        "bstr",
-        "bumpalo",
-        "byteorder",
-        "bytes",
-        "clap_lex",
-        "const_oid",
-        "convert_case",
-        "crc",
-        "crc32fast",
-        "data_encoding",
-        "either",
-        "equivalent",
-        "fallible_iterator",
-        "fancy_regex",
-        "fastrand",
-        "fixedbitset",
-        "fnv",
-        "foldhash",
-        "form_urlencoded",
-        "futures_util",
-        "gimli",
-        "glob",
-        "hashbrown",
-        "hashlink",
-        "heck",
-        "hex",
-        "http",
-        "httparse",
-        "httpdate",
-        "humantime",
-        "hyper",
-        "idna",
-        "indexmap",
-        "inventory",
-        "ipnet",
-        "itertools",
-        "itoa",
-        "kurbo",
-        "lazy_static",
-        "litemap",
-        "lru",
-        "lz4_flex",
-        "matchit",
-        "memchr",
-        "mime",
-        "minimal_lexical",
-        "miniz_oxide",
-        "nom",
-        "once_cell",
-        "ordermap",
-        "pem",
-        "percent_encoding",
-        "petgraph",
-        "priority_queue",
-        "quick_xml",
-        "rand_core",
-        "rangemap",
-        "regex",
-        "regex_automata",
-        "regex_syntax",
-        "roxmltree",
-        "rustc_demangle",
-        "rustc_hash",
-        "ryu",
-        "scopeguard",
-        "sections",
-        "semver",
-        "serde_json",
-        "sha2",
-        "shlex",
-        "simd_adler32",
-        "similar",
-        "siphasher",
-        "slab",
-        "smallvec",
-        "smol_str",
-        "strsim",
-        "subtle",
-        "textwrap",
-        "time",
-        "tinyvec",
-        "tokio",
-        "tokio_util",
-        "toml_edit",
-        "tower",
-        "tracing",
-        "twox_hash",
-        "typenum",
-        "unicase",
-        "unicode_bidi",
-        "unicode_ident",
-        "unicode_normalization",
-        "unicode_segmentation",
-        "unicode_width",
-        "unicode_xid",
-        "url",
-        "utf8parse",
-        "uuid",
-        "weezl",
-        "wildmatch",
-        "xxhash_rust",
-        "zeroize",
-    };
-    var out: [names.len]Program = undefined;
-    for (&out, names) |*o, name| o.* = .{ .name = name, .source = @embedFile("packages/" ++ name ++ ".rs") };
-    break :blk out;
-};
+/// The programs of `packages/`, by name. They run confined, so what a file says there needs no check.
+pub fn all(a: A, io: Io, mono: S) ![]const Program {
+    const path = try join(a, &.{ mono, "..", "..", "ladder", "packages" });
+    var dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    var out: std.ArrayList(Program) = .empty;
+    var files = dir.iterate();
+    while (try files.next(io)) |f| {
+        if (!std.mem.endsWith(u8, f.name, ".rs")) return error.UnexpectedFile;
+        try out.append(a, .{ .name = try a.dupe(u8, f.name[0 .. f.name.len - ".rs".len]), .source = try dir.readFileAlloc(io, f.name, a, .limited(1 << 20)) });
+    }
+    std.mem.sort(Program, out.items, {}, struct {
+        fn before(_: void, x: Program, y: Program) bool {
+            return std.mem.lessThan(u8, x.name, y.name);
+        }
+    }.before);
+    return out.items;
+}
 
 /// `modules`: the text of `src/program_NAME.rs` for each program.
 const Joined = struct { manifest: S, main: S, modules: []const S };
@@ -194,13 +91,14 @@ const chosen = "BLAZE_PROGRAM";
 
 /// Says for each program whether it does what rustc's does, and returns how many do. One that did not build
 /// in the last run is built alone, so that the others are not built twice. `steady` becomes false when a second build
-/// of what builds gives other bytes; null asks for no second build.
+/// of what builds gives other bytes; null asks for no second build. That takes two minutes, most of them for the
+/// library, so a program that is alone among others has none: the next run builds it with the rest.
 pub fn run(gpa: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs: []const Program, panic: Panic, pool: *WorkPool, steady: ?*bool, w: *Io.Writer) !usize {
     var fine: std.ArrayList(Program) = .empty;
     defer fine.deinit(gpa);
     var matched: usize = 0;
     for (programs) |p| {
-        if (!try oracles.marked(io, p.name)) try fine.append(gpa, p) else matched += try group(gpa, io, lib, oracles, &.{p}, panic, pool, steady, w);
+        if (!try oracles.marked(io, p.name)) try fine.append(gpa, p) else matched += try group(gpa, io, lib, oracles, &.{p}, panic, pool, if (programs.len == 1) steady else null, w);
     }
     return matched + try group(gpa, io, lib, oracles, fine.items, panic, pool, steady, w);
 }
@@ -233,13 +131,14 @@ fn group(gpa: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs: 
     var good: std.ArrayList(Program) = .empty;
     for (programs, stops) |p, stop| try (if (stop) &bad else &good).append(a, p);
     if (bad.items.len == 0 or good.items.len == 0) {
-        try w.print("run: {d} programs do not build together ({t}), so each half is built\n", .{ programs.len, why });
+        const said = std.mem.trimEnd(u8, out.written(), "\n");
+        try w.print("run: {d} programs do not build together ({t}), so each half is built\n{s}\n", .{ programs.len, why, said[0..@min(said.len, 1000)] });
         try w.flush();
         const half = programs.len / 2;
         return try group(gpa, io, lib, oracles, programs[0..half], panic, pool, steady, w) + try group(gpa, io, lib, oracles, programs[half..], panic, pool, steady, w);
     }
     var matched = try group(gpa, io, lib, oracles, good.items, panic, pool, steady, w);
-    for (bad.items) |p| matched += try group(gpa, io, lib, oracles, &.{p}, panic, pool, steady, w);
+    for (bad.items) |p| matched += try group(gpa, io, lib, oracles, &.{p}, panic, pool, null, w);
     return matched;
 }
 
@@ -293,7 +192,9 @@ fn together(a: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs:
     for (programs, text.modules) |p, source| try cwd.writeFile(io, .{ .sub_path = try module(a, app, p), .data = source });
     const made = try commands.make(a, io, try commands.userHome(), lib, .{ .dir = app }, pool, w);
     if (made.status != 0) {
-        if (made.plan) |plan| try blame(a, plan.units, app, programs, made.stopped, stops);
+        const plan = made.plan orelse return null;
+        try blame(a, plan.units, app, programs, made.stopped, stops);
+        if (programs.len == 1) try w.print("rustc: {s}\n", .{try verdict(a, io, plan, top, app, panic)});
         return null;
     }
     const t = made.times;
@@ -303,7 +204,14 @@ fn together(a: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs:
     }
     const start = now();
     const units = made.plan.?.units;
-    const theirs = try link(a, made.plan.?, top, app, panic);
+    const theirs = link(a, made.plan.?, top, app, panic) catch |err| {
+        if (err == error.GapOracleMacro) for (programs, stops) |p, *stop| {
+            for (units, try needed(a, units, p)) |u, yes| if (yes and u.target.kind == .proc_macro) {
+                stop.* = true;
+            };
+        };
+        return err;
+    };
     const files = try a.alloc(S, units.len);
     for (units, files) |u, *digest| digest.* = if (std.mem.eql(u8, u.package.dir, app)) "" else try a.dupe(u8, &try snapshot(a, io, u.package.dir, .package, null));
     const runs = try a.alloc(Run, programs.len);
@@ -375,6 +283,14 @@ const Runs = struct {
 
 fn seconds(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / 1e9;
+}
+
+/// What rustc says of a program that ours refuses: a fault of the program is not one of ours.
+fn verdict(a: A, io: Io, plan: Plan, top: S, app: S, panic: Panic) !S {
+    const theirs = link(a, plan, top, app, panic) catch |err| return @errorName(err);
+    try Io.Dir.cwd().createDir(io, try join(a, &.{ top, "rustc" }), .default_dir);
+    for (theirs.commands) |argv| if (argv.len != 0) if (try rustc.refusal(a, io, argv)) |text| return text;
+    return "builds it";
 }
 
 /// How rustc makes the program from the units of our own plan, so that both read the same files with the same cfg.
