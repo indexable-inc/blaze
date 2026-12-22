@@ -376,6 +376,8 @@ test "rust.flow closure environment and captured loan lifetime" {
         .{ "fn f(x:&i32)->&i32 {keep(x)} fn keep(x:&i32)->&i32{x}", 0 },
         .{ "fn f(mut x:i32)->i32 {let y=keep(&x); x=3; *y} fn keep(x:&i32)->&i32{x}", 506 },
         .{ "fn f(x:i32)->&'static i32 {keep(&x)} fn keep(x:&i32)->&i32{x}", 515 },
+        .{ "fn f(x:bool)->impl M {x} trait M {} impl M for bool {}", 0 },
+        .{ "fn f(x:bool)->(impl M,u8) {(x,0)} trait M {} impl M for bool {}", 0 },
         .{ "fn f(x:&R)->i32 {match x {R{b:y,..}=>*y}} struct R{a:bool,b:i32}", 0 },
         .{ "fn f(x:&E)->i32 {match x {E::A(y)=>*y, E::B=>0}} enum E {A(i32),B}", 0 },
         .{ "fn f(x:&i32)->i32 {*x=3; *x}", 594 },
@@ -388,7 +390,7 @@ test "rust.flow closure environment and captured loan lifetime" {
     };
     for (cases) |case| {
         errdefer std.debug.print("source: {s}\n", .{case[0]});
-        Input.source = case[0];
+        Input.source = try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {}" });
         const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
         try t.expectEqual(0, names.faults().len);
         var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
