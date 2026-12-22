@@ -92,10 +92,26 @@ pub fn read(c: *C, op: g.Operand) !Pair {
         .copy, .move => |p| p,
         .constant => return error.GapRecordConstant,
     };
-    if (p.path.len != 0) return error.GapNestedRecord;
     const s = try c.slot(p);
     const rec = try pair(c.ts, c.records, s.t, false);
-    return .{ .lo = try c.read(s.id), .hi = if (rec.fields.len == 1) ssa.NONE else try c.read(s.id + 1) };
+    if (s.derefs == 0 and s.offset == null and s.index == null) return .{ .lo = try c.read(s.id), .hi = if (rec.fields.len == 1) ssa.NONE else try c.read(s.id + 1) };
+    const base = try s.address(c);
+    return .{ .lo = try (try fieldHome(c, rec, base, 0)).load(c.b), .hi = if (rec.fields.len == 1) ssa.NONE else try (try fieldHome(c, rec, base, 1)).load(c.b) };
+}
+
+pub fn fieldHome(c: *C, rec: Record, base: V, index: usize) !@import("places.zig").Home {
+    return .{ .base = base, .offset = @intCast(rec.info.offsets[index]), .size = if (rec.compact()) try @import("places.zig").width(c.ts, rec.fields[index]) else 8 };
+}
+
+pub fn store(c: *C, dest: Slot, rec: Record, parts: Pair) !void {
+    if (dest.derefs == 0 and dest.offset == null and dest.index == null) {
+        try c.write(dest.id, parts.lo);
+        if (rec.fields.len == 2) try c.write(dest.id + 1, parts.hi);
+        return;
+    }
+    const base = try dest.address(c);
+    try (try fieldHome(c, rec, base, 0)).store(c.b, parts.lo);
+    if (rec.fields.len == 2) try (try fieldHome(c, rec, base, 1)).store(c.b, parts.hi);
 }
 
 pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
@@ -118,7 +134,6 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     }
     if ((try lookup(c.records, dest.t)).info.size > 16) return assignLarge(c, dest, r);
     const rec = try pair(c.ts, c.records, dest.t, false);
-    if (dest.derefs != 0) return error.GapNestedRecord;
     const parts: Pair = switch (r) {
         .use => |op| blk: {
             if (try c.operandType(op) != dest.t) return error.InvalidAssignment;
@@ -135,8 +150,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
         },
         else => return error.GapRecordRvalue,
     };
-    try c.write(dest.id, try floats.bits(c.b, parts.lo, .u64));
-    if (rec.fields.len == 2) try c.write(dest.id + 1, try floats.bits(c.b, parts.hi, .u64));
+    try store(c, dest, rec, .{ .lo = try floats.bits(c.b, parts.lo, .u64), .hi = if (rec.fields.len == 2) try floats.bits(c.b, parts.hi, .u64) else ssa.NONE });
 }
 
 const Def = @import("../ids.zig").Def;
@@ -432,6 +446,7 @@ test "rust.code scalar record arguments and returns preserve the field" {
     const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} ";
     inline for (.{
         "struct Number { value:i32 } fn pass(n:Number)->Number { n } fn f()->i32{ pass(Number { value: 37 }).value }",
+        "struct Number { value:i32 } fn put(n:&mut Number,v:Number){*n=v;} fn f()->i32{let mut x=Number{value:0}; put(&mut x,Number{value:37});x.value}",
         "struct Empty {} fn pass(e:Empty)->Empty { e } fn take(e:Empty,n:i32)->i32{n} fn f()->i32{ take(pass(Empty {}),37) }",
     }) |source| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

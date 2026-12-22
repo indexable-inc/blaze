@@ -280,7 +280,7 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
         }
         const rec = try records_api.pair(c.ts, c.records, t, false);
         const base = try c.b.stackAlloc(@intCast(rec.info.size), rec.info.alignment);
-        for (rec.fields, rec.info.offsets, 0..) |field, off, i| homes[id + i] = .{ .base = base, .size = if (rec.compact()) try width(c.ts, field) else 8, .offset = @intCast(off) };
+        for (0..rec.fields.len) |i| homes[id + i] = try records_api.fieldHome(c, rec, base, i);
     } else if (c.ts.tag(t) == .tuple) {
         const fields = c.ts.items(c.ts.get(t).tuple.elems);
         if (fields.len != 2) return error.GapTupleHome;
