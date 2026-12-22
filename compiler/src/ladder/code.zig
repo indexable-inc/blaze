@@ -133,8 +133,8 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             try w.print("run: {s} JIT and executable match rustc\n", .{sample.file});
         }
         const lib = try library.Library.load(a, a, io, pool);
-        for ([_]programs.Program{.{ .name = "hello", .body = programs.hello }} ++ programs.all, 0..) |p, i| {
-            const source = if (i == 0) p.body else try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
+        for (programs.whole ++ programs.all, 0..) |p, i| {
+            const source = if (i < programs.whole.len) p.body else try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
             const start = now();
             // One refused program says nothing about the next, so go on and fail at the end.
             const made = try onLibrary(a, io, &lib, source, pool, w) orelse {
