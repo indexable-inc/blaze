@@ -121,11 +121,15 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
                     if (from[written].context == .root) return error.UnboundMacroCrate;
                     tags[written] = .kw_crate;
                     text[written] = try symbols.intern("crate");
+                    from[written].dollar = true;
                     continue;
                 }
                 const tag = try identifier(v.symbol);
                 // Only `$crate` names the crate of its macro.
-                if (tag == .kw_crate) from[written].context = .root;
+                if (tag == .kw_crate) {
+                    from[written].context = .root;
+                    from[written].dollar = false;
+                }
                 tags[written] = switch (v.prefix) {
                     .normal => tag,
                     .raw => .raw_ident,

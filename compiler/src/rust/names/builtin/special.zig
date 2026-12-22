@@ -317,6 +317,7 @@ test "rust.builtin 4497 crate limits count nested expansions independently of bo
         .{ "#![recursion_limit=\"2\"]" ++ wrapped, 1 },
         .{ "#![recursion_limit=\"400\"]" ++ far, 0 },
         .{ "#![recursion_limit=\"1\"]" ++ short, 0 },
+        .{ concat ++ "macro_rules! word {()=>{\"x\";}} macro_rules! all {()=>{join!(word!(), \"y\");}} #[export_name = all!()] pub fn f() {}", 0 },
         .{ "#![recursion_limit=\"0\"]" ++ short, 1 },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

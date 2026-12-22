@@ -68,7 +68,8 @@ pub const Environment = struct {
             const from = &x.assign.value.ref.place;
             from.* = try w.pointer(from.*);
             const t = try g.placeType(s.ts, s.locals.items, s.projections.items, from.*);
-            s.locals.items[@backingInt(x.assign.place.local)].ty = try s.ts.make(.{ .ref = .{ .region = .re_erased, .ty = t, .mutability = .not } });
+            const borrowed = try s.ts.make(.{ .ref = .{ .region = .re_erased, .ty = t, .mutability = .not } });
+            s.locals.items[@backingInt(x.assign.place.local)].ty = borrowed;
         } else try w.visit(x);
         for (s.blocks.items) |*x| try w.visit(&x.terminator);
         for (s.operands.items) |*x| try w.visit(x);

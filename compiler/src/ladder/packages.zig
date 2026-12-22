@@ -13,6 +13,8 @@ const Unit = @import("../rust/package/mod.zig").Unit;
 const Plan = @import("../rust/session.zig").Session.Plan;
 const Panic = @import("../rust/package/cfg.zig").Panic;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
+const WorkerCtx = @import("../fast/work_pool.zig").WorkerCtx;
+const now = @import("../accel/platform.zig").now;
 const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
@@ -28,54 +30,123 @@ pub const Program = struct {
 
 /// The programs of `packages/`.
 pub const all = blk: {
-    const names = [_]S{ "equivalent", "either", "itoa", "ryu", "memchr", "bitflags", "smallvec", "hashbrown", "indexmap", "once_cell", "aho_corasick", "regex", "base64", "hex", "semver", "sha2", "crc32fast", "regex_syntax", "regex_automata", "bytes", "arrayvec", "fnv", "percent_encoding", "unicode_ident", "rand_core", "serde_json", "async_executor", "tokio", "heck", "itertools", "strsim", "unicode_width", "byteorder", "fastrand", "slab", "scopeguard", "lazy_static", "miniz_oxide", "shlex", "rustc_hash", "foldhash", "tinyvec", "httparse", "nom", "fixedbitset", "unicode_segmentation", "adler2", "form_urlencoded" };
+    const names = [_]S{
+        "adler2",
+        "aho_corasick",
+        "arrayvec",
+        "async_executor",
+        "base64",
+        "bitflags",
+        "byteorder",
+        "bytes",
+        "crc32fast",
+        "either",
+        "equivalent",
+        "fastrand",
+        "fixedbitset",
+        "fnv",
+        "foldhash",
+        "form_urlencoded",
+        "futures_util",
+        "hashbrown",
+        "heck",
+        "hex",
+        "httparse",
+        "hyper",
+        "indexmap",
+        "itertools",
+        "itoa",
+        "lazy_static",
+        "memchr",
+        "miniz_oxide",
+        "nom",
+        "once_cell",
+        "percent_encoding",
+        "rand_core",
+        "regex",
+        "regex_automata",
+        "regex_syntax",
+        "rustc_hash",
+        "ryu",
+        "scopeguard",
+        "semver",
+        "serde_json",
+        "sha2",
+        "shlex",
+        "slab",
+        "smallvec",
+        "strsim",
+        "tinyvec",
+        "tokio",
+        "tokio_util",
+        "tower",
+        "tracing",
+        "unicode_ident",
+        "unicode_segmentation",
+        "unicode_width",
+    };
     var out: [names.len]Program = undefined;
     for (&out, names) |*o, name| o.* = .{ .name = name, .source = @embedFile("packages/" ++ name ++ ".rs") };
     break :blk out;
 };
 
-/// `starts`: the line of `source` where each program starts.
-const Joined = struct { manifest: S, source: S, starts: []const usize };
+/// `modules`: the text of `src/program_NAME.rs` for each program.
+const Joined = struct { manifest: S, main: S, modules: []const S };
 
 fn joined(a: A, programs: []const Program) !Joined {
     var wants: std.array_hash_map.String(void) = .empty;
-    var modules: std.ArrayList(u8) = .empty;
+    var names: std.ArrayList(u8) = .empty;
     var arms: std.ArrayList(u8) = .empty;
-    const starts = try a.alloc(usize, programs.len);
-    for (programs, starts) |p, *start| {
-        start.* = std.mem.countScalar(u8, modules.items, '\n') + 1;
-        var rest = p.source;
-        while (std.mem.startsWith(u8, rest, "//! ")) {
-            const end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
-            try wants.put(a, rest["//! ".len..end], {});
-            rest = rest[@min(end + 1, rest.len)..];
-        }
-        // The name of a crate would hide the crate.
-        try modules.print(a, "mod program_{s} {{\n{s}\npub fn start() -> std::process::ExitCode {{ {s} }}\n}}\n", .{ p.name, rest, switch (p.entry) {
+    const modules = try a.alloc(S, programs.len);
+    for (programs, modules) |p, *text| {
+        var lines = dependencies(p);
+        while (lines.next()) |line| try wants.put(a, line, {});
+        // The name of a crate would hide the crate. The program comes first, so its lines stay where they are.
+        text.* = try std.fmt.allocPrint(a, "{s}\npub fn start() -> std::process::ExitCode {{ {s} }}\n", .{ p.source, switch (p.entry) {
             .main => "std::process::Termination::report(main())",
             .run => "std::process::ExitCode::from(run() as u8)",
         } });
+        try names.print(a, "mod program_{s};\n", .{p.name});
         try arms.print(a, "        \"{s}\" => program_{s}::start(),\n", .{ p.name, p.name });
     }
-    const front = try std.mem.concat(a, u8, &.{
-        "#![feature(termination_trait_lib)]\n",                                                                       @import("../rust/mono/programs.zig").features,
-        "fn main() -> std::process::ExitCode {\n    match std::env::var(\"" ++ chosen ++ "\").unwrap().as_str() {\n", arms.items,
-        "        name => panic!(\"no program {name}\"),\n    }\n}\n",
-    });
-    for (starts) |*start| start.* += std.mem.countScalar(u8, front, '\n');
     return .{
         .manifest = try std.mem.concat(a, u8, &.{ "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[dependencies]\n", try std.mem.join(a, "\n", wants.keys()), "\n" }),
-        .source = try std.mem.concat(a, u8, &.{ front, modules.items }),
-        .starts = starts,
+        .main = try std.mem.concat(a, u8, &.{ head, names.items, "fn main() -> std::process::ExitCode {\n    match std::env::var(\"" ++ chosen ++ "\").unwrap().as_str() {\n", arms.items, "        name => panic!(\"no program {name}\"),\n    }\n}\n" }),
+        .modules = modules,
     };
 }
 
+const head = "#![feature(termination_trait_lib)]\n" ++ @import("../rust/mono/programs.zig").features;
+
+/// The lines `NAME = VERSION` of its manifest.
+fn dependencies(p: Program) Dependencies {
+    return .{ .lines = std.mem.splitScalar(u8, p.source, '\n') };
+}
+const Dependencies = struct {
+    lines: std.mem.SplitIterator(u8, .scalar),
+    fn next(d: *Dependencies) ?S {
+        const line = d.lines.next() orelse return null;
+        return if (std.mem.startsWith(u8, line, "//! ")) line["//! ".len..] else null;
+    }
+};
+
 const chosen = "BLAZE_PROGRAM";
 
-/// Says for each program whether it does what rustc's does, and returns how many do. One that stops the build
-/// of all is built alone, for its reasons, and the others are built without it. Where no place in
-/// one is named, the set is halved instead.
+/// Says for each program whether it does what rustc's does, and returns how many do. One that did not build
+/// in the last run is built alone, so that the others are not built twice.
 pub fn run(gpa: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs: []const Program, panic: Panic, pool: *WorkPool, w: *Io.Writer) !usize {
+    var fine: std.ArrayList(Program) = .empty;
+    defer fine.deinit(gpa);
+    var matched: usize = 0;
+    for (programs) |p| {
+        if (!try oracles.marked(io, p.name)) try fine.append(gpa, p) else matched += try group(gpa, io, lib, oracles, &.{p}, panic, pool, w);
+    }
+    return matched + try group(gpa, io, lib, oracles, fine.items, panic, pool, w);
+}
+
+/// One that stops the build of all is built alone, for its reasons, and the others are built without it.
+/// Where no place in one is named, the set is halved instead.
+fn group(gpa: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs: []const Program, panic: Panic, pool: *WorkPool, w: *Io.Writer) !usize {
     if (programs.len == 0) return 0;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -88,11 +159,13 @@ pub fn run(gpa: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs
         const n = found orelse break :blk error.NotBuilt;
         try w.writeAll(out.written());
         try w.flush();
+        if (programs.len == 1) try oracles.mark(io, programs[0].name, false);
         return n;
     } else |err| err;
     if (programs.len == 1) {
         try w.print("{s}run: {s} FAILED {t}\n", .{ out.written(), programs[0].name, why });
         try w.flush();
+        try oracles.mark(io, programs[0].name, true);
         return 0;
     }
     var bad: std.ArrayList(Program) = .empty;
@@ -102,41 +175,48 @@ pub fn run(gpa: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs
         try w.print("run: {d} programs do not build together ({t}), so each half is built\n", .{ programs.len, why });
         try w.flush();
         const half = programs.len / 2;
-        return try run(gpa, io, lib, oracles, programs[0..half], panic, pool, w) + try run(gpa, io, lib, oracles, programs[half..], panic, pool, w);
+        return try group(gpa, io, lib, oracles, programs[0..half], panic, pool, w) + try group(gpa, io, lib, oracles, programs[half..], panic, pool, w);
     }
-    var matched = try run(gpa, io, lib, oracles, good.items, panic, pool, w);
-    for (bad.items) |p| matched += try run(gpa, io, lib, oracles, &.{p}, panic, pool, w);
+    var matched = try group(gpa, io, lib, oracles, good.items, panic, pool, w);
+    for (bad.items) |p| matched += try group(gpa, io, lib, oracles, &.{p}, panic, pool, w);
     return matched;
 }
 
-/// Marks each program that a place is in: in its text, or in a crate that it needs.
-fn blame(a: A, plan: Plan, app: S, starts: []const usize, programs: []const Program, places: []const Where, stops: []bool) !void {
-    const units = plan.units;
+/// The units that a program is built from, beside the one that all share.
+fn needed(a: A, units: []const Unit, p: Program) ![]const bool {
     const reached = try a.alloc(bool, units.len);
-    for (programs, starts, 0..) |p, start, i| {
-        @memset(reached, false);
-        var needs: std.ArrayList(usize) = .empty;
-        var lines = std.mem.splitScalar(u8, p.source, '\n');
-        while (lines.next()) |line| {
-            if (!std.mem.startsWith(u8, line, "//! ")) break;
-            const name = std.mem.trimEnd(u8, line["//! ".len .. std.mem.indexOfScalar(u8, line, '=') orelse return error.InvalidDependency], " ");
-            // Each version of it, since only one is this program's own but the plan has no names for that.
-            for (units, 0..) |u, n| if (std.mem.eql(u8, u.package.name, name)) try needs.append(a, n);
-        }
-        while (needs.pop()) |n| {
-            if (reached[n]) continue;
-            reached[n] = true;
-            for (units[n].dependencies) |d| try needs.append(a, d.unit);
-        }
-        const end = if (i + 1 == starts.len) std.math.maxInt(usize) else starts[i + 1];
+    @memset(reached, false);
+    var needs: std.ArrayList(usize) = .empty;
+    var lines = dependencies(p);
+    while (lines.next()) |line| {
+        const name = std.mem.trimEnd(u8, line[0 .. std.mem.indexOfScalar(u8, line, '=') orelse return error.InvalidDependency], " ");
+        // Each version of it, since only one is this program's own but the plan has no names for that.
+        for (units, 0..) |u, n| if (std.mem.eql(u8, u.package.name, name)) try needs.append(a, n);
+    }
+    while (needs.pop()) |n| {
+        if (reached[n]) continue;
+        reached[n] = true;
+        for (units[n].dependencies) |d| try needs.append(a, d.unit);
+    }
+    return reached;
+}
+
+/// Marks each program that a place is in: in its text, or in a crate that it needs.
+fn blame(a: A, units: []const Unit, app: S, programs: []const Program, places: []const Where, stops: []bool) !void {
+    for (programs, stops) |p, *stop| {
+        const reached = try needed(a, units, p);
+        const own = try module(a, app, p);
         for (places) |at| {
-            if (paths.below(app, at.file) != null) {
-                if (start <= at.line and at.line < end) stops[i] = true;
-            } else for (units, reached) |u, yes| {
-                if (yes and paths.below(u.package.dir, at.file) != null) stops[i] = true;
+            if (std.mem.eql(u8, at.file, own)) stop.* = true;
+            for (units, reached) |u, yes| {
+                if (yes and paths.below(u.package.dir, at.file) != null) stop.* = true;
             }
         }
     }
+}
+
+fn module(a: A, app: S, p: Program) !S {
+    return std.fmt.allocPrint(a, "{s}/src/program_{s}.rs", .{ app, p.name });
 }
 
 /// Null after `w` says why the package cannot be built and `stops` the programs that a named place is in.
@@ -148,77 +228,124 @@ fn together(a: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs:
     try cwd.createDirPath(io, try join(a, &.{ app, "src" }));
     const text = try joined(a, programs);
     try cwd.writeFile(io, .{ .sub_path = try join(a, &.{ app, "Cargo.toml" }), .data = text.manifest });
-    try cwd.writeFile(io, .{ .sub_path = try join(a, &.{ app, "src", "main.rs" }), .data = text.source });
+    try cwd.writeFile(io, .{ .sub_path = try join(a, &.{ app, "src", "main.rs" }), .data = text.main });
+    for (programs, text.modules) |p, source| try cwd.writeFile(io, .{ .sub_path = try module(a, app, p), .data = source });
     const made = try commands.make(a, io, try commands.userHome(), lib, .{ .dir = app }, pool, w);
     if (made.status != 0) {
-        if (made.plan) |plan| try blame(a, plan, app, text.starts, programs, made.stopped, stops);
+        if (made.plan) |plan| try blame(a, plan.units, app, programs, made.stopped, stops);
         return null;
     }
     const t = made.times;
     try w.print("built {d} programs in {d:.2}s: read {d:.2}, check {d:.2} (borrow {d:.2}), lower {d:.2}, native {d:.2}, write {d:.2}\n", .{ programs.len, seconds(t.total()), seconds(t.read), seconds(t.check), seconds(t.borrow), seconds(t.lower), seconds(t.native), seconds(t.write) });
+    const start = now();
+    const units = made.plan.?.units;
     const theirs = try link(a, made.plan.?, top, app, panic);
-    var inputs: std.ArrayList(S) = .empty;
-    try inputs.appendSlice(a, &.{ text.manifest, text.source, "" });
-    for (made.plan.?.units) |u| if (!std.mem.eql(u8, u.package.dir, app)) try inputs.append(a, try a.dupe(u8, &try snapshot(a, io, u.package.dir)));
+    const files = try a.alloc(S, units.len);
+    for (units, files) |u, *digest| digest.* = if (std.mem.eql(u8, u.package.dir, app)) "" else try a.dupe(u8, &try snapshot(a, io, u.package.dir));
+    const runs = try a.alloc(Run, programs.len);
     var built = false;
+    for (programs, text.modules, runs) |p, source, *r| {
+        var inputs: std.ArrayList(S) = .empty;
+        var argvs: std.ArrayList([]const S) = .empty;
+        try inputs.appendSlice(a, &.{ head, p.name, source });
+        try argvs.append(a, theirs.shared);
+        for (try needed(a, units, p), theirs.commands, files) |yes, argv, digest| if (yes) {
+            try inputs.append(a, digest);
+            if (argv.len != 0) try argvs.append(a, argv);
+        };
+        r.* = .{ .program = p, .id = try rustc.digest(a, top, argvs.items, inputs.items), .expected = null };
+        r.expected = try oracles.load(a, io, r.id);
+        if (r.expected != null or built) continue;
+        try cwd.createDir(io, try join(a, &.{ top, "rustc" }), .default_dir);
+        for (theirs.commands) |argv| if (argv.len != 0) try rustc.build(a, io, argv);
+        built = true;
+    }
+    const compared = now();
+    const all_runs: Runs = .{ .io = io, .app = app, .ours = made.programs[0], .theirs = theirs.program, .oracles = oracles, .runs = runs };
+    pool.parallelForSteal(runs.len, &all_runs, Runs.one);
     var matched: usize = 0;
-    for (programs) |p| {
+    for (runs) |r| {
+        try w.writeAll(r.text);
+        if (r.result) |same| {
+            try w.print("run: {s} {s}\n", .{ r.program.name, if (same) "matches rustc" else "FAILED" });
+            matched += @intFromBool(same);
+        } else |err| try w.print("run: {s} FAILED {t}\n", .{ r.program.name, err });
+    }
+    try w.print("rustc {d:.2}s, runs {d:.2}s\n", .{ seconds(compared - start), seconds(now() - compared) });
+    return matched;
+}
+
+const Run = struct { program: Program, id: [32]u8, expected: ?std.process.RunResult, result: anyerror!bool = error.NotRun, text: S = "" };
+
+/// Each program is a process of its own, so they run at the same time.
+const Runs = struct {
+    io: Io,
+    app: S,
+    ours: S,
+    theirs: S,
+    oracles: rustc.Oracles,
+    runs: []Run,
+
+    fn one(all_runs: *const Runs, i: usize, _: *WorkerCtx) void {
+        const r = &all_runs.runs[i];
+        // Lives as long as the process, like the text that `r` keeps.
+        const a = std.heap.smp_allocator;
+        var out: Io.Writer.Allocating = .init(a);
+        r.result = all_runs.attempt(a, r.*, &out.writer);
+        r.text = out.written();
+    }
+
+    fn attempt(all_runs: *const Runs, a: A, r: Run, w: *Io.Writer) !bool {
         var env: std.process.Environ.Map = .init(a);
-        try env.put(chosen, p.name);
-        inputs.items[2] = p.name;
-        const id = try rustc.digest(a, top, theirs.commands, inputs.items);
-        const expected = try oracles.load(a, io, id) orelse blk: {
-            if (!built) {
-                try cwd.createDir(io, try join(a, &.{ top, "rustc" }), .default_dir);
-                for (theirs.commands) |argv| try rustc.build(a, io, argv);
-                built = true;
-            }
-            const said = try confined.capture(a, io, app, theirs.program, &env);
-            try oracles.keep(a, io, id, said);
+        try env.put(chosen, r.program.name);
+        const expected = r.expected orelse blk: {
+            const said = try confined.capture(a, all_runs.io, all_runs.app, all_runs.theirs, &env);
+            try all_runs.oracles.keep(a, all_runs.io, r.id, said);
             break :blk said;
         };
         // Silence would match silence, so a program has to say something.
-        const silent = p.entry == .main and expected.stdout.len == 0;
-        const same = !silent and try rustc.agree(expected, try confined.capture(a, io, app, made.programs[0], &env), w);
-        try w.print("run: {s} {s}\n", .{ p.name, if (silent) "says nothing" else if (same) "matches rustc" else "FAILED" });
-        matched += @intFromBool(same);
+        if (r.program.entry == .main and expected.stdout.len == 0) return error.SaysNothing;
+        return rustc.agree(expected, try confined.capture(a, all_runs.io, all_runs.app, all_runs.ours, &env), w);
     }
-    return matched;
-}
+};
 
 fn seconds(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / 1e9;
 }
 
 /// How rustc makes the program from the units of our own plan, so that both read the same files with the same cfg.
-fn link(a: A, plan: Plan, top: S, app: S, panic: Panic) !struct { commands: []const []const S, program: S } {
+/// `commands` has an empty one for a unit that rustc does not build. `shared` is that of the program without its crates.
+fn link(a: A, plan: Plan, top: S, app: S, panic: Panic) !struct { commands: []const []const S, shared: []const S, program: S } {
     const libs = try a.alloc(?S, plan.units.len);
     @memset(libs, null);
     const path = try join(a, &.{ top, "rustc" });
-    var argvs: std.ArrayList([]const S) = .empty;
+    const argvs = try a.alloc([]const S, plan.units.len);
+    @memset(argvs, &.{});
+    var shared: []const S = &.{};
     var last: ?S = null;
-    for (plan.units, 0..) |given, i| {
+    for (plan.units, argvs, libs) |given, *argv, *built| {
         // Build scripts ran confined before, and only their stored output is used.
         if (given.host or given.target.kind == .build) continue;
         const u = if (given.build_script) |script| try (plan.scripts[script] orelse return error.MissingBuildScriptOutput).apply(a, given) else given;
         const program = u.target.kind == .bin;
-        const out = try join(a, &.{ path, if (program) "app" else try std.fmt.allocPrint(a, "lib{s}-{d}.rlib", .{ u.crate_name, i }) });
+        const out = try join(a, &.{ path, if (program) "app" else try std.fmt.allocPrint(a, "lib{s}-{s}.rlib", .{ u.crate_name, u.package.version }) });
         var args: std.ArrayList(S) = .empty;
         try args.appendSlice(a, &.{ "--cap-lints=allow", if (program) "--crate-type=bin" else "--crate-type=rlib", "--crate-name", u.crate_name, "--edition", @tagName(u.edition)["rust".len..], u.root, "-o", out, "-L", path });
         try args.append(a, try std.fmt.allocPrint(a, "--remap-path-prefix={s}/=", .{app}));
         // Two versions of one crate need different symbols.
-        try args.append(a, try std.fmt.allocPrint(a, "-Cmetadata={d}", .{i}));
+        try args.append(a, try std.fmt.allocPrint(a, "-Cmetadata={s}", .{u.package.version}));
         for (u.cfgs) |cfg| try args.appendSlice(a, &.{ "--cfg", cfg });
         for (u.features) |feature| try args.appendSlice(a, &.{ "--cfg", try std.fmt.allocPrint(a, "feature=\"{s}\"", .{feature}) });
+        if (program) shared = try rustc.command(a, panic, args.items, u.env);
         for (u.dependencies) |dep| {
             // rustc would run a macro unconfined.
             const lib = libs[dep.unit] orelse return error.GapOracleMacro;
             try args.appendSlice(a, &.{ "--extern", try std.fmt.allocPrint(a, "{s}={s}", .{ dep.extern_name, lib }) });
         }
-        try argvs.append(a, try rustc.command(a, panic, args.items, u.env));
-        if (program) last = out else libs[i] = out;
+        argv.* = try rustc.command(a, panic, args.items, u.env);
+        if (program) last = out else built.* = out;
     }
-    return .{ .commands = argvs.items, .program = last orelse return error.NoTargets };
+    return .{ .commands = argvs, .shared = shared, .program = last orelse return error.NoTargets };
 }
 
 test "rust.ladder joined programs are modules, and what one needs the package needs once" {
@@ -229,11 +356,7 @@ test "rust.ladder joined programs are modules, and what one needs the package ne
         .{ .name = "y", .source = "//! b = \"=2.0.0\"\nfn run() -> i32 { 3 }", .entry = .run },
     });
     try std.testing.expect(std.mem.endsWith(u8, text.manifest, "[dependencies]\na = \"=1.0.0\"\nb = \"=2.0.0\"\n"));
-    for ([_]S{ "\"x\" => program_x::start(),", "mod program_x {\nfn main() {}\n//! c\n", "from(run() as u8)" }) |part|
-        try std.testing.expect(std.mem.indexOf(u8, text.source, part) != null);
-    for (text.starts, [_]S{ "mod program_x {", "mod program_y {" }) |start, want| {
-        var lines = std.mem.splitScalar(u8, text.source, '\n');
-        for (1..start) |_| _ = lines.next();
-        try std.testing.expectEqualStrings(want, lines.next().?);
-    }
+    try std.testing.expect(std.mem.endsWith(u8, text.main, "mod program_x;\nmod program_y;\nfn main() -> std::process::ExitCode {\n    match std::env::var(\"BLAZE_PROGRAM\").unwrap().as_str() {\n        \"x\" => program_x::start(),\n        \"y\" => program_y::start(),\n        name => panic!(\"no program {name}\"),\n    }\n}\n"));
+    try std.testing.expect(std.mem.startsWith(u8, text.modules[0], "//! a = \"=1.0.0\"\n//! b = \"=2.0.0\"\nfn main() {}\n//! c\npub fn start"));
+    try std.testing.expect(std.mem.indexOf(u8, text.modules[1], "from(run() as u8)") != null);
 }

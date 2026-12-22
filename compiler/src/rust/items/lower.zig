@@ -445,7 +445,12 @@ pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
     const src = q.source(target);
     const node = q.row(target).place.node;
     const edition = src.tokens.editionAt(@backingInt(src.tree.token(node)));
-    var all = edition == .rust2024 or edition == .blaze or q.kind(d) == .assoc_fn and ofTrait(q, d);
+    // The value of an alias or of an associated type may name each lifetime declared there, in every edition.
+    var all = edition == .rust2024 or edition == .blaze or switch (q.kind(d)) {
+        .type_alias, .assoc_type => true,
+        .assoc_fn => ofTrait(q, d),
+        else => false,
+    };
     var set: Captures = .{};
     defer set.names.deinit(q.a);
     switch (src.tree.get(node)) {

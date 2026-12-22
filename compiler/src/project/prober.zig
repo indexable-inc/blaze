@@ -20,6 +20,9 @@ fn read(_: A, path: S) anyerror!S {
 }
 
 pub const Prober = struct {
+    io: std.Io,
+    /// The library's source directory.
+    source: S,
     context: *anyopaque,
     /// Null while the library's own scripts run: nothing can check a source yet.
     library: *const fn (context: *anyopaque) anyerror!?*const Library,
@@ -58,9 +61,28 @@ pub const Prober = struct {
         ctx.cfg = .{ .flags = flags.items, .values = values.items };
         ctx.libraries = lib.front.crates.items;
         ctx.base = lib.db;
+        ctx.elsewhere = .{ .context = p, .declares = declares };
         return probe.run(a, q.args, ctx);
     }
 };
+
+fn declares(context: *const anyopaque, a: A, name: S) !bool {
+    const p: *const Prober = @ptrCast(@alignCast(context));
+    const attribute = try std.fmt.allocPrint(a, "feature = \"{s}\"", .{name});
+    for ([_]S{ "core", "alloc", "std" }) |crate| {
+        var dir = try std.Io.Dir.cwd().openDir(p.io, try std.fs.path.join(a, &.{ p.source, crate, "src" }), .{ .iterate = true });
+        defer dir.close(p.io);
+        var walk = try dir.walk(a);
+        defer walk.deinit();
+        while (try walk.next(p.io)) |item| {
+            if (item.kind != .file or !std.mem.endsWith(u8, item.path, ".rs")) continue;
+            const text = try dir.readFileAlloc(p.io, item.path, std.heap.smp_allocator, .limited(16 << 20));
+            defer std.heap.smp_allocator.free(text);
+            if (std.mem.find(u8, text, attribute) != null) return true;
+        }
+    }
+    return false;
+}
 
 /// `blaze-ladder --probe` with a question on standard input: for probes.py, which gives the same to rustc.
 pub fn command(a: A, io: std.Io, w: *std.Io.Writer) !u8 {
@@ -73,7 +95,7 @@ pub fn command(a: A, io: std.Io, w: *std.Io.Writer) !u8 {
     var in = std.Io.File.stdin().readerStreaming(io, &buffer);
     const lib = try a.create(Library);
     lib.* = try .load(a, std.heap.smp_allocator, io, .{}, null);
-    const prober = Prober{ .context = lib, .library = Held.library };
+    const prober = Prober{ .io = io, .source = try @import("../rust/session.zig").pinned(a), .context = lib, .library = Held.library };
     while (try in.interface.takeDelimiter('\n')) |line| {
         const q = try std.json.parseFromSliceLeaky(probes.Question, a, line, .{ .allocate = .alloc_always });
         const c = prober.compiler();

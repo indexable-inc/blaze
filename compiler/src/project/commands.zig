@@ -106,7 +106,7 @@ fn judge(a: A, backing: A, io: Io, p: *const project.Package, db: *session.Datab
 }
 
 /// Leaves the next build what this one found out about the library. The build is done, so a failure only costs time.
-fn keep(l: *Library, w: *Io.Writer) void {
+pub fn keep(l: *Library, w: *Io.Writer) void {
     if (l.keep(std.heap.smp_allocator)) |_| {} else |err| w.print("the image of the library is not written: {t}\n", .{err}) catch {};
 }
 

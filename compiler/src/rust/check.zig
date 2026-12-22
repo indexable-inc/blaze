@@ -333,6 +333,7 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team)
         keep.* = .init(a);
         l.* = .{ .q = db.worker(keep.allocator(), @intCast(i)), .keep = keep.allocator(), .scratch = .init(backing) };
         l.q.query_scratch = backing;
+        l.cache.wide = try .create(a);
         try l.local.init(backing);
         l.ts = .{ .global = db.types.global, .local = &l.local };
         ready += 1;
