@@ -19,7 +19,11 @@ fn pointer(ts: ty.Types, v: T, m: ty.Mutability) !T {
 fn unsizes(c: anytype, e: E, a: T, b: T) !bool {
     const x = c.ts.get(c.table.shallow(a));
     const y = c.ts.get(c.table.shallow(b));
-    if (y == .dynamic and x != .infer and a != b) {
+    const structural = x == .adt and y == .adt and x.adt.def == y.adt.def;
+    if (structural and try eq(&c.table, a, b)) return false;
+    if ((y == .dynamic or structural or x == .param) and x != .infer and y != .infer and a != b) {
+        if (x == .param and y != .dynamic and y != .param and y != .slice and y != .adt) return false;
+        if (x == .param and y != .dynamic and c.q.lang(.unsize) == null) return false;
         const tr = c.q.lang(.unsize) orelse return error.MissingUnsize;
         const args = try c.ts.list(&.{ .of(.ty, a), .of(.ty, b) });
         const pred = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
@@ -230,7 +234,24 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         },
         .borrow => |x| {
             if (x.raw) try place(c, x.value);
-            const v = try c.expr(x.value, null);
+            // Borrowing is not a coercion site for a place. Propagate only
+            // the element expectation into an array literal, keeping its length.
+            const child = c.b.exprs[@backingInt(x.value)];
+            const expected_array: ?T = blk: {
+                if (child != .array or hint == null or x.raw) break :blk null;
+                const target = switch (hint.?) {
+                    .ref => |r| r.ty,
+                    .ptr => |p| p.ty,
+                    else => break :blk null,
+                };
+                const k = c.ts.get(c.table.shallow(target));
+                const elem = switch (k) {
+                    inline .array, .slice => |r| r.elem,
+                    else => break :blk null,
+                };
+                break :blk try array(c.ts, elem, child.array.len);
+            };
+            const v = try c.expr(x.value, expected_array);
             if (x.raw) return pointer(c.ts, v, x.mutability);
             return reference(c.ts, v, x.mutability);
         },
