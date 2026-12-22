@@ -420,6 +420,7 @@ test "rust.flow callable parameters take one argument tuple" {
         .{ " fn f(mut v:V) {v[0].m()} struct V(Sv); struct Sv{n:i32} impl Sv{fn m(&mut self){self.n=1;}} #[lang=\"index\"] trait Ix<I>{type Output; fn index(&self,i:I)->&Self::Output;} #[lang=\"index_mut\"] trait Im<I>:Ix<I>{fn index_mut(&mut self,i:I)->&mut Self::Output;} impl Ix<usize> for V{type Output=Sv; fn index(&self,_:usize)->&Sv{&self.0}}", 596 },
         .{ " fn f()->usize {builtin # offset_of(R,b.1)} struct R{a:u8,b:(u8,i64)} #[rustc_intrinsic] #[lang=\"offset_of\"] const fn at<T>(v:u32,f:u32)->usize;", 0 },
         .{ " fn f<'a>(x:&'a u8)->usize {builtin # offset_of(R<'a>,b)} struct R<'a>{a:u8,b:&'a u8} #[rustc_intrinsic] #[lang=\"offset_of\"] const fn at<T>(v:u32,f:u32)->usize;", 0 },
+        .{ " fn f<'v>()->usize {builtin # offset_of(R<'v>,b)} struct R<'v>{a:&'v u8,b:u8} #[rustc_intrinsic] #[lang=\"offset_of\"] const fn at<T>(v:u32,f:u32)->usize;", 0 },
         .{ "fn f(s:&mut (i32,(i32,i32)))->i32 {let mut k=||{s.1.0=1;}; s.1.1=2; k(); s.1.1}", 0 },
         .{ "fn f(s:&mut (i32,(i32,i32)))->i32 {let mut k=||{s.1.0=1;}; s.1.0=2; k(); s.1.0}", 506 },
         .{ " fn f<'a>(mut p:P<&'a mut i32>) {g(*p)} fn g(_:&mut i32) {} #[lang=\"deref_mut\"] trait M:Deref{fn deref_mut(&mut self)->&mut Self::Target;} struct P<T>(T); impl<T> Deref for P<T>{type Target=T; fn deref(&self)->&T{&self.0}}", 596 },
@@ -537,6 +538,14 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ "fn f<'a,T>(x:It<'a,T>) where It<'a,T>:P {x.put()} struct It<'a,T>(&'a T); trait P:S{fn put(self);} impl<'a,T:'a> P for It<'a,T>{fn put(self){}}", 0 },
         // A bound's projection has the value that an impl with lifetimes of its own gives.
         .{ "fn f(x:&i32)->bool {at(Q,x).own(|w| *w.1.0==1)} struct Q; struct W<'a>(&'a i32); trait P<I>{type O;} impl<'x> P<&'x i32> for Q{type O=W<'x>;} struct R<I,T>(I,T); impl<I,T> R<I,T>{fn map<F:FnOnce(T)->bool>(self,_:F)->bool{loop{}} fn own<F:FnOnce(R<I,T>)->bool>(self,_:F)->bool{loop{}}} fn at<I,E:P<I>>(_:E,_:I)->R<I,E::O>{loop{}}", 0 },
+        .{ "fn f<'a,T>(x:Hd<'a,T>,y:&'a T)->&'a T {let _:O<Hd<T>>=O::N; keep(x.0.0)} struct Hd<'a,T>(Md<'a,T>); struct Md<'a,T>(&'a T); enum O<T>{N,Y(T)} fn keep<'a,T:'a>(x:&'a T)->&'a T {x}", 0 },
+        // The arguments of a trait in the middle of a path are not those of the item at its end.
+        .{ "fn f<'a,T:Fc<'a>>(x:&T)->u8 {<T as Fc<'a>>::D::text(1)} trait Fc<'a>{type D:Tx;} trait Tx{fn text(x:u8)->u8;}", 0 },
+        .{ "fn f<'a,T:Fc<'a>>(x:&'a T)->&'a u8 {<T as Fc<'a>>::D::text(x)} trait Fc<'a>{type D:Tx;} trait Tx{fn text<'b,U>(x:&'b U)->&'b u8;}", 0 },
+        // A field's projection, fn pointer or object needs its arguments well formed, which bounds the type's own lifetimes.
+        .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(<&'a &'b u8 as P>::O); trait P{type O;} impl<T> P for T{type O=T;}", 0 },
+        .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(for<'x> fn(&'x &'b u8,&'a &'b u8));", 0 },
+        .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(&'static dyn P<&'a &'b u8>); trait P<X>{}", 0 },
         // A projection outlives what a signature, its declaration or its arguments say.
         .{ "fn f<'a,T:P>(x:&'a T)->&'a T::O {x.get()} trait P{type O; fn get(&self)->&Self::O;}", 0 },
         .{ "fn f<'a,T:P>(x:&'a T::O)->&'a T::O {g(x)} trait P{type O;} fn g<U>(x:&U)->&U {x}", 0 },
@@ -544,6 +553,10 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ "fn f<T:P>(x:T::O) {keep(x)} trait P{type O:'static;} fn keep<U:'static>(_:U){}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f<'a>(x:&'a u8) {<u8 as Fc<'static>>::D::text(V(x))} struct V<'a>(&'a u8); trait Fc<'a>{type D:Tx<'a>;} trait Tx<'a>{fn text(x:V<'a>);} impl<'a> Fc<'a> for u8{type D=W<'a>;} struct W<'a>(&'a u8); impl<'a> Tx<'a> for W<'a>{fn text(x:V<'a>){}}", 1 },
+        // The fields of a type need these bounds, and nobody wrote them.
+        .{ .refused, "fn f<T>() {let _:O<Hd<'static,T>>=O::N;} struct Hd<'a,T>(Md<'a,T>); struct Md<'a,T>(&'a T); enum O<T>{N,Y(T)}", 310 },
+        .{ .refused, "fn f<'c>(x:&'c u8) {let _:O<Hd<'static,&'c u8>>=O::N;} struct Hd<'a,T>(Md<'a,T>); struct Md<'a,T>(&'a T); enum O<T>{N,Y(T)}", 1 },
         .{ .refused, "fn f(mut x:i32)->i32 {let v=wrap(&x); x=2; *v.x} struct V<'a>{x:&'a i32} fn wrap<'a>(x:&'a i32)->V<'a>{V{x}}", 506 },
         .{ .refused, "fn f(x:&mut [(i32,i32);2],i:usize)->i32 {let a=&mut x[i].1; let [ref mut b,_]=*x; *a=2; b.1=1; b.1}", 499 },
         .{ .refused, "fn f(mut x:i32)->i32 {let u=U{b:&x}; x=2; unsafe{*u.b}} union U<'a>{a:u32,b:&'a i32}", 506 },
@@ -1486,6 +1499,9 @@ test "rust.flow a closure body means the lifetimes of the function around it by 
 test "rust.flow an object can be coerced to itself, and a wrapper goes through its last field" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a,G>(o:&'a dyn Q<G>,g:G)->E<'a,G> {E(g,o)} trait Q<G>{} struct E<'a,G:'a>(G,&'a dyn Q<G>);", 0 },
+        .{ "fn f<'a,'b>(o:&'b (dyn U+'a))->&'b (dyn U+'static) {o} trait U:V{} trait V:'static{}", 0 },
+        .{ "fn f<'a,'b,'l>(o:&'b (dyn L<'l>+'a))->&'b (dyn L<'l>+'l) {o} trait L<'l>:'l{}", 0 },
+        .{ "fn f<'a,'b>(o:&'b (dyn M+'a))->&'b (dyn M+'static) {o} trait M:for<'x> L<'x>{} trait L<'l>:'l{}", 1 },
         .{ "fn f<'a,G>(o:&'a mut (dyn Q<G>+'static))->&'a mut (dyn Q<G>+'a) {o} trait Q<G>{}", 0 },
         .{ "fn f<'a,'b>(o:&'b mut (dyn Q<&'a i32>+'b))->&'b mut (dyn Q<&'b i32>+'b) where 'a:'b {o} trait Q<G>{}", 1 },
         .{ "fn f<'a,'b>(o:&'a (dyn Q<i32>+'a),b:&'b i32)->&'a (dyn Q<i32>+'b) {o} trait Q<G>{}", 1 },

@@ -18,7 +18,12 @@ pub const State = enum(u8) {
     }
 };
 
+/// Lives as long as `text` does, so only for a caller that looks at it at once.
 pub const Reason = struct { state: State, text: []const u8 };
+
+/// A refusal that an answer keeps. Answers outlive the lane, and in a library the program, that met the refusal, so
+/// the words are a symbol: every layer has the same symbols, and they outlive all layers.
+pub const Kept = struct { state: State, reason: @import("ids.zig").Symbol };
 
 /// Errors that name a construct we do not support. The test below keeps the list complete.
 pub const Gap = error{
@@ -51,7 +56,6 @@ pub const Gap = error{
     GapAssert,
     GapAssertInstance,
     GapAssignmentPattern,
-    GapAsyncClosureByValue,
     GapAsyncProbe,
     GapAtomicPointer,
     GapAtomicType,
@@ -186,6 +190,7 @@ pub const Gap = error{
     GapIndexProjection,
     GapIndexType,
     GapIndirectCall,
+    GapInferredBounds,
     GapInherentOwnership,
     GapInitialValue,
     GapInstance,

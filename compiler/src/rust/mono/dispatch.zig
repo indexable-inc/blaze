@@ -202,7 +202,7 @@ pub const Dispatch = struct {
         if (callee != .constant or queue.ts.tag(callee.constant.ty) != .fn_def) return null;
         const d = queue.ts.get(callee.constant.ty).fn_def.def;
         // Bounds and promotion items use a crate number past the session's.
-        if (d.crate >= queue.q.db.crates.len) return null;
+        if (d.isMade()) return null;
         return self.ruled(queue, d);
     }
 
@@ -404,7 +404,7 @@ pub fn assertions(queue: anytype, b: g.Body, depth: u32) !?*Assertions {
 
 /// The item of the function that a failed bounds check calls.
 pub fn boundsKey(queue: anytype) !T {
-    return queue.ts.make(.{ .fn_def = .{ .def = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), 0), .args = T.no_args } });
+    return queue.ts.make(.{ .fn_def = .{ .def = try ids.Def.init(.made, 0), .args = T.no_args } });
 }
 
 /// The assertion ABI supplies length first. Rust expects index first.

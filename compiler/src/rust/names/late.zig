@@ -474,6 +474,11 @@ pub const Walk = struct {
                 if (x.flags.is_const and old and !w.c.enables(feature) and !@import("stability.zig").allowed(w.c, w.at, token, feature))
                     try w.c.fault(w.at, .feature_gate, "const_closures");
                 w.enclosing = try w.nested(n, .closure);
+                if (x.flags.is_async) {
+                    // `call_once` can need a future of its own. The place still finds the closure.
+                    _ = try w.nested(n, .closure);
+                    try w.c.owners.put(w.c.work, w.at, t.len(), w.enclosing.?);
+                }
             },
             .ty_impl => {
                 // `impl A<T = impl B>` in an argument declares two parameters of the function, not one inside the other.

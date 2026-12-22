@@ -574,9 +574,9 @@ pub const Server = struct {
             },
             .ts_expand_expr => {
                 s.refused = @tagName(op);
-                const value = try s.constant(try s.resolve(try r.handle(b.Stream), false));
-                try w.flag(value == null);
-                if (value) |id| try w.handle(id);
+                const literal = try s.constant(try s.resolve(try r.handle(b.Stream), false));
+                try w.flag(literal == null);
+                if (literal) |id| try w.handle(id);
             },
         }
         if (r.rest.len != 0) return error.TrailingBridgeData;

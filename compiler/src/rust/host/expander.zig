@@ -67,6 +67,33 @@ pub const Macros = struct {
     /// Set when a macro was given every file of the package that calls it.
     wide: *std.atomic.Value(bool),
     twin: ?Twin = null,
+    /// Collects the answers of the plan.
+    given: ?*Given = null,
+
+    /// What macros gave to the crates of a plan, whoever gave it and in whatever order.
+    pub const Given = struct {
+        a: A,
+        io: std.Io,
+        lock: std.Io.Mutex = .init,
+        list: std.ArrayList(Digest) = .empty,
+
+        fn add(g: *Given, one: Digest) !void {
+            try g.lock.lock(g.io);
+            defer g.lock.unlock(g.io);
+            try g.list.append(g.a, one);
+        }
+
+        pub fn digest(g: *Given) Digest {
+            std.mem.sort(Digest, g.list.items, {}, struct {
+                fn less(_: void, x: Digest, y: Digest) bool {
+                    return std.mem.order(u8, &x, &y) == .lt;
+                }
+            }.less);
+            var h = Hash.init(.{});
+            for (g.list.items) |one| h.update(&one);
+            return cache.finish(&h);
+        }
+    };
 
     /// Runs a second program of the same macro crate on every packet, to compare what two compilers made.
     pub const Twin = struct {
@@ -301,10 +328,12 @@ const Run = struct {
         return slot.*.?;
     }
 
-    fn identify(r: *Run, w: *Work) !void {
+    /// Without `tools` it is the call alone, whoever answers it.
+    fn identify(r: *Run, w: *const Work, tools: ?S) !Digest {
         const g = try r.grant(w.wide);
         var h = Hash.init(.{});
-        for ([_]S{ "expansion-v3", r.caller.macros.tools, macros.program, &w.home.id, std.fs.path.basename(w.home.program), dense.one(&w.index), w.input, if (w.args == null) "" else "attribute", w.args orelse "", if (w.wide) "package" else "manifest", g.source, &g.digest }) |part| cache.add(&h, part);
+        if (tools) |by| for ([_]S{ "expansion-v3", by, macros.program, &w.home.id, std.fs.path.basename(w.home.program) }) |part| cache.add(&h, part);
+        for ([_]S{ dense.one(&w.index), w.input, if (w.args == null) "" else "attribute", w.args orelse "", if (w.wide) "package" else "manifest", g.source, &g.digest }) |part| cache.add(&h, part);
         for (r.env) |v| {
             cache.add(&h, v.name);
             cache.add(&h, v.value);
@@ -326,7 +355,17 @@ const Run = struct {
             cache.add(&h, "variables");
             cache.add(&h, std.mem.sliceAsBytes(w.variables));
         }
-        w.alone = cache.finish(&h);
+        return cache.finish(&h);
+    }
+
+    /// The macro crate is not in it, but in the key of what is compiled.
+    fn answered(r: *Run, w: *const Work, bytes: S) !void {
+        const given = r.caller.macros.given orelse return;
+        var h = Hash.init(.{});
+        cache.add(&h, dense.one(&@as(u64, r.caller.index)));
+        cache.add(&h, &try r.identify(w, null));
+        cache.add(&h, bytes);
+        try given.add(cache.finish(&h));
     }
 
     /// Settles all that is pending. A call that needs more joins the next round.
@@ -335,7 +374,7 @@ const Run = struct {
         r.pending = .empty;
         var works: std.ArrayList(Work) = .empty;
         for (now) |*w| {
-            r.identify(w) catch |err| {
+            w.alone = r.identify(w, r.caller.macros.tools) catch |err| {
                 try r.failed(w.call, err, w.why);
                 continue;
             };
@@ -379,6 +418,7 @@ const Run = struct {
                 try r.runMissing(works[i..], ran[i..], memory);
             };
             const one = answer orelse continue;
+            try r.answered(w, one.bytes);
             // One that is asked again was never here for the macro.
             if (!try r.settle(w, one.answer) or !one.changed) continue;
             try memory.earlier.append(r.c.a, try kept(r.c.a, request(w)));
@@ -761,6 +801,20 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
     // One crash does not take the calls beside it along.
     try Fixture.check(a, &m, dir, calls ++ " m::crash!{}", &made, &.{ "crash: Host", "Show panicked: only structs" });
     try Fixture.check(a, &m, dir, "m::real!{} m::real!{ x }", &.{"Real"}, &.{"real panicked: no hosts: Os { code: 1, kind: PermissionDenied, message: \"Operation not permitted\" } (the sandbox refused /etc/hosts)"});
+    // Another library that says the same changes nothing that follows from the answers.
+    var said: [3]Digest = undefined;
+    for (&said, [_]S{ "one", "two", "two" }, [_]S{ "A", "A", "Z" }) |*digest, tools, name| {
+        var given: Macros.Given = .{ .a = a, .io = t.io };
+        m.given = &given;
+        m.tools = tools;
+        try Fixture.check(a, &m, dir, try std.fmt.allocPrint(a, "#[derive(m::Show)] struct {s} {{ #[show] a: u8 }} m::same!{{ pub struct B; }}", .{name}), &.{"B"}, &.{});
+        try t.expectEqual(2, given.list.items.len);
+        digest.* = given.digest();
+    }
+    m.given = null;
+    m.tools = "";
+    try t.expectEqual(said[0], said[1]);
+    try t.expect(!std.mem.eql(u8, &said[1], &said[2]));
     // Whose hygiene a join over two macros has. rustc accepts this text.
     try Fixture.check(a, &m, dir,
         \\macro_rules! inner { ($a:ident $b:tt $r:ident) => { m::whose!($a w | w); m::whose!(w $a | w); m::whose!($a $b | $r); m::whose!($b $a | $r); } }

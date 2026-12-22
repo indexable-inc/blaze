@@ -26,12 +26,13 @@ zig cc -O2 src/rust/host/tool_fixture.c -o "$root/tool_fixture"
 cp "$root/tool_fixture" "$root/hostile/zig"
 zig run sources.zig -- src "$root/sources.zig"
 zig build-exe -O ReleaseSafe -lc --dep sources -Mroot=src/host_tool_main.zig -Msources="$root/sources.zig" -femit-bin="$root/shim"
-for name in rustc pkg-config cc c++ clang clang++ gcc g++ ar ranlib; do cp "$root/shim" "$root/shims/$name"; done
+for name in rustc pkg-config cc c++ clang clang++ gcc g++ ar ranlib x86_64-linux-gnu-gcc; do cp "$root/shim" "$root/shims/$name"; done
 zig cc -O2 -shared src/rust/host/parents.c -o "$root/shims/libblaze-host-parents.dylib"
 echo SECRET >"$root/secret"
 echo 'int f(int x) { return x + 1; }' >"$root/csrc/t.c"
 printf '#define A f\n.globl A\nA:\n' >"$root/csrc/t.S"
 echo 'int f(' >"$root/csrc/bad.c"
+printf '#include <stdio.h>\n#ifndef __linux__\n#error host\n#endif\nint g(void) { return puts("x"); }\n' >"$root/csrc/libc.c"
 echo 'char big[1500000000] = {1};' >"$root/csrc/big.c"
 sed '/^#\[proc_macro/d' src/rust/host/fixture_macros.rs >"$root/macros.rs"
 { echo '#![feature(proc_macro_span)]'; cat src/rust/host/macro_program.rs -; } >"$root/macro_program.rs" <<'RUST'

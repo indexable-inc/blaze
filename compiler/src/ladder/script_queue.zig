@@ -57,11 +57,21 @@ const Item = struct {
     options: graph.Options,
     /// Tasks before it whose outputs it needs.
     needs: []const u32,
+    script: bool,
     roots: usize = 0,
     state: enum { waiting, running, good, refused, blocked } = .waiting,
     err: S = "",
     detail: S = "",
     spent: Spent = .{},
+};
+
+const Plan = struct {
+    root: S,
+    options: graph.Options,
+    tasks: []const u32,
+    /// The plan with other features for the same root, when a script of this one was refused.
+    otherwise: ?u32 = null,
+    second: bool = false,
 };
 
 pub const Queue = struct {
@@ -75,8 +85,7 @@ pub const Queue = struct {
     /// By what a script is before any script ran: its sources and those of all that it needs. Two of these can still
     /// be one program, which the lanes find out.
     items: std.AutoArrayHashMapUnmanaged([32]u8, Item) = .empty,
-    /// By root: its tasks.
-    plans: std.ArrayList([]const u32) = .empty,
+    plans: std.ArrayList(Plan) = .empty,
     /// The scripts that have outputs, by id. True for those that are for checking only, as a system library is missing.
     ran: std.StringArrayHashMapUnmanaged(bool) = .empty,
     order: []u32 = &.{},
@@ -115,15 +124,30 @@ pub const Queue = struct {
                 defer only[i] = false;
                 var needs: std.ArrayList(u32) = .empty;
                 for (try host.Cache.required(a, units, only), 0..) |up, k| if (up and k != i and units[k].target.kind == .build) try needs.append(q.a, task[k].?);
-                g.value_ptr.* = .{ .name = try std.fmt.allocPrint(q.a, "{s}{s}-{s}", .{ if (unit.target.kind == .build) "" else "the macros of ", unit.package.name, unit.package.version }), .root = try q.a.dupe(u8, root), .unit = i, .options = try owned(q.a, options), .needs = needs.items };
+                g.value_ptr.* = .{ .name = try std.fmt.allocPrint(q.a, "{s}{s}-{s}", .{ if (unit.target.kind == .build) "" else "the macros of ", unit.package.name, unit.package.version }), .root = try q.a.dupe(u8, root), .unit = i, .options = try owned(q.a, options), .needs = needs.items, .script = unit.target.kind == .build };
             }
             g.value_ptr.roots += 1;
             try mine.append(q.a, @intCast(g.index));
         }
-        try q.plans.append(q.a, mine.items);
+        try q.plans.append(q.a, .{ .root = try q.a.dupe(u8, root), .options = try owned(q.a, options), .tasks = mine.items });
     }
 
-    pub fn run(q: *Queue, lanes: usize, setup: S, top: usize) !u8 {
+    /// Whether a script of this package was refused in the plan.
+    pub fn refuses(q: *const Queue, plan: u32, package: S) bool {
+        for (q.plans.items[plan].tasks) |i| {
+            const item = &q.items.values()[i];
+            if (item.script and item.state == .refused and std.mem.eql(u8, item.name, package)) return true;
+        }
+        return false;
+    }
+
+    pub fn whole(q: *const Queue, plan: u32) bool {
+        for (q.plans.items[plan].tasks) |i| if (q.items.values()[i].state != .good) return false;
+        return true;
+    }
+
+    /// Runs what was added since the last call.
+    pub fn run(q: *Queue, lanes: usize, setup: S) !void {
         const items = q.items.values();
         q.order = try q.a.alloc(u32, items.len);
         for (q.order, 0..) |*to, i| to.* = @intCast(i);
@@ -139,6 +163,9 @@ pub const Queue = struct {
         for (threads) |*t| t.* = try .spawn(.{}, work, .{ q, setup });
         for (threads) |t| t.join();
         if (q.failed) |err| return err;
+    }
+
+    pub fn finished(q: *Queue, top: usize) !u8 {
         try q.commit(true);
         return q.report(top);
     }
@@ -279,11 +306,13 @@ pub const Queue = struct {
 
     fn report(q: *Queue, top: usize) !u8 {
         const items = q.items.values();
-        var whole: usize = 0;
-        for (q.plans.items) |plan| {
-            for (plan) |i| {
-                if (items[i].state != .good) break;
-            } else whole += 1;
+        var plans: usize = 0;
+        var have: usize = 0;
+        var others: usize = 0;
+        for (q.plans.items, 0..) |plan, i| {
+            if (plan.second) continue;
+            plans += 1;
+            if (q.whole(@intCast(i))) have += 1 else if (plan.otherwise) |k| others += @intFromBool(q.whole(k));
         }
         var checking: usize = 0;
         for (q.ran.values()) |only| checking += @intFromBool(only);
@@ -311,7 +340,7 @@ pub const Queue = struct {
             inline for (comptime std.meta.fieldNames(Spent)) |name| try q.w.print(" {s} {d:.1} s ({d:.1} s of processor)", .{ name, @as(f64, @floatFromInt(@field(spent, name)[0])) / std.time.ns_per_s, @as(f64, @floatFromInt(@field(spent, name)[1])) / std.time.ns_per_s });
             try q.w.writeByte('\n');
         }
-        try q.w.print("roots: {d} of {d} have all they need, {d} not planned\n", .{ whole, q.plans.items.len, q.unplanned });
+        try q.w.print("roots: {d} of {d} have all they need, {d} more with other features, {d} not planned\n", .{ have, plans, others, q.unplanned });
         var left = top;
         for (q.order) |i| {
             const item = items[i];

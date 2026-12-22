@@ -148,7 +148,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     var q = db.worker(a, 0);
     const home = if (in.upstream) &lib else &names;
     q.current = home.options.id;
-    defer for (q.faults.items) |f| say("item fault: {s}; ", .{f.reason});
+    defer for (q.faults.items) |f| say("item fault: {s}; ", .{q.text(f.reason)});
     q.buildIndex() catch |err| {
         if (err != error.Reported) return err;
         // A dependency's impl without a type reaches the body, which decides whether it matters.
@@ -157,7 +157,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     if (what == .coherence) {
         for (db.definitions) |d| {
             inline for (.{ rust.items.check.coherence, rust.items.check.wellFormed }) |pass| pass(&q, d) catch |err| switch (err) {
-                error.Reported => return std.heap.page_allocator.dupe(u8, q.faults.items[q.faults.items.len - 1].reason) catch unreachable,
+                error.Reported => return std.heap.page_allocator.dupe(u8, q.text(q.faults.items[q.faults.items.len - 1].reason)) catch unreachable,
                 else => return err,
             };
         }
@@ -1748,6 +1748,16 @@ test "rust.body branches, casts and repeats convert as their place asks" {
     t.row("fn f(b:bool,x:P<dyn It<u8>>){let o=if b{x}else{p(em::<u16>())};}", .mismatched_types);
     t.row("fn f(s:&[u8;4]){let a:&[&[u8];2]=&[s;2];}", null);
     t.row("fn f(s:&[u16;4]){let a:&[&[u8];2]=&[s;2];}", .mismatched_types);
+    try t.end();
+}
+
+test "rust.body a bound of the call says what a borrowed argument holds" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait Bo<T>{} impl<T> Bo<T> for T{} struct M<K>(K); impl<K> M<K>{fn get<Q>(&self,q:&Q) where K:Bo<Q>{}}" };
+    t.row("fn f(m:&M<(&u8,u16)>,k:&&u8){m.get(&(k,1))}", null);
+    t.row("fn f(m:&M<((&u8,u8),u16)>,k:&&u8){m.get(&((k,2),1))}", null);
+    t.row("fn f(m:&M<(&u8,u16)>,k:&u8){m.get(&(k,k))}", .mismatched_types);
+    // A place does not coerce behind its borrow.
+    t.row("fn f(m:&M<(&u8,u16)>,k:&&u8){let x=(k,1); m.get(&x)}", .mismatched_types);
     try t.end();
 }
 

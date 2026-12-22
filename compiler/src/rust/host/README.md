@@ -126,6 +126,9 @@ The compiler never loads a macro crate. Each becomes a program (`macros.zig`, `m
 runs confined and opens one library, our bridge server (`src/macro_host_main.zig`, step `host-macros`).
 A macro reads the manifest first and, if that fails, the package that calls it and its build output, nothing else.
 `macro_parents.c` then answers `realpath` as `parents.c` does for scripts, and a panic names the path that was refused.
+The program only opens the library, so a change of how macros run compiles none of them again.
+A script's key has the digest of what its macros gave (`Cache.asks`, `Cache.with`), not of the library that ran them:
+a new library asks again, and the same answers start no script. `HOST/<asks>/answers` holds that digest.
 `--macros-native` compares its answers with those of the programs that the older compiler left. Those
 are used only where ours does not compile.
 

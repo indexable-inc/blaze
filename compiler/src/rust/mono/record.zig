@@ -79,7 +79,7 @@ pub const Need = union(enum) {
     site: Place,
 
     pub const Callee = struct { key: T, signature: T, location: bool };
-    pub const Form = enum { own, thread, external };
+    pub const Form = union(enum) { own, thread, external, function: T };
 };
 
 /// The memory of a constant.
@@ -583,20 +583,29 @@ const Writer = struct {
 
     fn static(w: *Writer, d: ids.Def) !void {
         const pool = &w.queue.pool;
-        if (pool.threads.contains(d)) {
-            _ = try w.need(.{ .static = .{ .def = d, .form = .thread } });
-            return;
-        }
-        const id = pool.statics.get(d) orelse return;
+        const form: Need.Form = switch (pool.standing(d) orelse return) {
+            .thread => {
+                _ = try w.need(.{ .static = .{ .def = d, .form = .thread } });
+                return;
+            },
+            .external => .external,
+            .own => .own,
+            .function => |key| form: {
+                try w.function(key);
+                try w.address(key);
+                break :form .{ .function = key };
+            },
+        };
+        const id = pool.statics.get(d).?;
         if (w.named.contains(id)) return;
-        try w.named.put(w.a, id, try w.need(.{ .static = .{ .def = d, .form = if (pool.image(id).external != null) .external else .own } }));
+        try w.named.put(w.a, id, try w.need(.{ .static = .{ .def = d, .form = form } }));
     }
 
     fn datum(w: *Writer, id: constants.ImageId) anyerror!u32 {
         if (w.known.get(id)) |at| return at;
         const image = w.queue.pool.image(id);
         // Memory that something may write to is one object, so it cannot be copied.
-        if (image.writable or image.static or image.missing != null) return error.OutsideRecord;
+        if (image.writable or image.static or image.state == .missing) return error.OutsideRecord;
         const links = try w.a.alloc(Datum.Link, image.pointers.len);
         for (image.pointers, links) |p, *to| to.* = .{ .offset = p.offset, .to = try w.target(p.target) };
         const at: u32 = @intCast(w.data.items.len);
@@ -680,7 +689,7 @@ fn reaches(global: *const ty.Global, x: anytype) bool {
 /// Whether the program says what runs under this name: a foreign declaration, or a definition that gives way.
 fn declared(queue: *Queue, key: T) !bool {
     const d = queue.ts.get(key).fn_def.def;
-    if (d.crate >= queue.q.db.crates.len or queue.q.kind(d) != .fn_ or queue.q.node(d) != .item_fn) return false;
+    if (d.isMade() or queue.q.kind(d) != .fn_ or queue.q.node(d) != .item_fn) return false;
     return queue.q.node(d).item_fn.body == .none or adapters.linkage(queue.q, d) != .external;
 }
 

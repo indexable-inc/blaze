@@ -4,7 +4,7 @@ const std = @import("std");
 const batch = @import("rust/host/batch.zig");
 const Entry = extern struct { client: @FieldType(batch.Registration, "entry"), attribute: u8 };
 
-/// `blaze_macro_serve` in macro_parents.c, which programs look up, passes its arguments on.
+/// `blaze_macro_run` in macro_parents.c, which programs look up, calls it with the packet that it read.
 export fn blaze_macro_answer(entries: [*]const Entry, count: usize, packet: [*]const u8, len: usize, refused: batch.Refused) callconv(.c) c_int {
     serve(entries[0..count], packet[0..len], refused) catch |err| {
         std.debug.print("macro {s}\n", .{@errorName(err)});

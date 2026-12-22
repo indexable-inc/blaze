@@ -160,7 +160,7 @@ pub const Crate = struct {
     builtins: builtin.State = .{},
     direct: Map(ids.Span, Def) = .empty,
     outputs: Map(Place, Place) = .empty,
-    /// The attributes, after cfg_attr, of the items with derives that an attribute macro replaced: these have no definition.
+    /// The attributes of an item that a macro replaced and that had derives, with every `cfg_attr` replaced by what it gave.
     replaced: Map(Place, []const Place) = .empty,
     provided: Map(Place, *const Proc) = .empty,
     inactive: defs.Inactive = .empty,

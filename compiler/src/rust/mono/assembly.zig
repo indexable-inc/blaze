@@ -185,7 +185,7 @@ pub fn refuse(queue: anytype, o: *const asmr.Output, err: anyerror) anyerror {
 }
 
 /// The code of a naked function: its text.
-pub fn naked(queue: anytype, body: g.Body, args: ty.List, depth: u32) !*ssa.Machine {
+pub fn naked(queue: anytype, body: *const g.Body, args: ty.List, depth: u32) !*ssa.Machine {
     // The rules of the body leave one block.
     if (body.asms.len != 1) return error.InvalidAsm;
     var b = try plain(queue, queue.a, body.asms[0], args, false);
@@ -231,7 +231,7 @@ pub const Globals = struct {
 
     /// Reads the text of one item. No linker sees it, so anything but functions is refused.
     pub fn add(self: *Globals, queue: anytype, d: ids.Def) !void {
-        const body = &(try queue.graph(.{ .def = d, .args = T.no_args })).body;
+        const body = &(try queue.graph(.{ .def = d, .args = T.no_args })).body.head;
         if (body.asms.len != 1) return error.InvalidAsm;
         const b = try plain(queue, queue.a, body.asms[0], T.no_args, true);
         // A symbol that nothing defines is null then. Code here never asks for one, except for the ends of a section.
@@ -321,7 +321,7 @@ fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
         try queue.bind(d, depth);
         const image = queue.pool.image(queue.pool.statics.get(d) orelse return error.GapAssemblySymbol);
         if (image.external) |s| return .{ .external = s };
-        const home = image.home orelse return error.GapAssemblySymbol;
+        const home = try image.placement();
         return .{ .data = .{ .offset = home.offset, .global = home.global } };
     }
     const key = try queue.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
@@ -352,8 +352,8 @@ pub fn function(queue: anytype, machine: ssa.Machine, sig: T, depth: u32) !T {
 
 pub fn register(queue: anytype, m: *const ssa.Machine, sig: T, depth: u32) !T {
     const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
-    // Item 0 of the crate past the last is the bounds check. The number of a job is unique too.
-    const def = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), n + 1);
+    // Item 0 is the bounds check. The number of a job is unique too.
+    const def = try ids.Def.init(.made, n + 1);
     const key = try queue.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
     try queue.ids.put(queue.a, key, .{ .id = n, .signature = sig });
     try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .machine = m });

@@ -455,8 +455,14 @@ pub extern "c" fn sandbox_init(profile_text: [*:0]const u8, flags: u64, message:
 /// macOS only.
 pub const counters = struct {
     pub const cpi = 1;
-    /// The kernel's name of a thread. mach_thread_self would count a reference on each call.
-    pub extern "c" fn pthread_mach_thread_np(thread: std.c.pthread_t) std.c.mach_port_t;
+    /// PROC_PIDTHREADCOUNTS of XNU's proc_info: by the core's performance level.
+    pub const thread_counts = 34;
+    pub const ThreadCounts = extern struct {
+        len: u16 = 0,
+        reserved: [3]u16 = @splat(0),
+        levels: [4]extern struct { instructions: u64 = 0, cycles: u64 = 0, user: u64 = 0, system: u64 = 0, energy: u64 = 0 } = @splat(.{}),
+    };
+    pub extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, out: *anyopaque, size: c_int) c_int;
     pub extern "c" fn thread_selfcounts(kind: c_int, out: *[2]u64, size: usize) c_int;
     /// rusage_info_v4; v4 is the first with instructions.
     pub const Usage = extern struct { uuid: [16]u8, before: [29]u64, instructions: u64, cycles: u64, after: [4]u64 };

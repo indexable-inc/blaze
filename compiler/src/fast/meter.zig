@@ -36,50 +36,59 @@ pub const Meter = struct {
     }
 };
 
-/// Processor time of a thread, which any thread of the process may read. Time on the wall would count what other
-/// programs do on a loaded machine. It stands still on Windows, where nothing asks.
-pub const Clock = packed struct(u64) {
+/// What a thread has done, which any thread of the process may read: the instructions it retired. Where the system does
+/// not count them it is processor time at four a nanosecond, which a loaded machine changes. It stands still on Windows.
+pub const Work = packed struct(u64) {
     thread: u64,
 
-    pub fn current() Clock {
+    pub fn current() Work {
         return .{ .thread = switch (os) {
-            .macos => counters.pthread_mach_thread_np(std.c.pthread_self()),
+            .macos => id: {
+                var id: u64 = 0;
+                break :id if (std.c.pthread_threadid_np(null, &id) == 0) id else 0;
+            },
             .linux => @intCast(std.os.linux.gettid()),
             else => 0,
         } };
     }
 
-    pub fn ns(c: Clock) u64 {
+    pub fn done(w: Work) u64 {
         switch (os) {
             .macos => {
-                var info: std.c.thread_basic_info = undefined;
-                var count = std.c.THREAD.BASIC.INFO_COUNT;
-                if (std.c.thread_info(@intCast(c.thread), std.c.THREAD.BASIC.INFO, @ptrCast(&info), &count) != 0) return 0;
-                var sum: u64 = 0;
-                for ([_]std.c.time_value_t{ info.user_time, info.system_time }) |t| sum += @as(u64, @intCast(t.seconds)) * std.time.ns_per_s + @as(u64, @intCast(t.microseconds)) * std.time.ns_per_us;
-                return sum;
+                var c: counters.ThreadCounts = .{};
+                if (counters.proc_pidinfo(std.c.getpid(), counters.thread_counts, w.thread, &c, @sizeOf(@TypeOf(c))) <= 0) return 0;
+                var instructions: u64 = 0;
+                var ticks: u64 = 0;
+                for (c.levels[0..@min(c.len, c.levels.len)]) |l| {
+                    instructions += l.instructions;
+                    ticks += l.user + l.system;
+                }
+                if (instructions != 0) return instructions;
+                var base: std.c.mach_timebase_info_data = undefined;
+                if (std.c.mach_timebase_info(&base) != 0 or base.denom == 0) return 0;
+                return ticks *| base.numer / base.denom *| 4;
             },
             .linux => {
                 // The kernel's number for the scheduler clock (2) of one thread (4).
-                const id: isize = (~@as(isize, @intCast(c.thread)) << 3) | 6;
+                const id: isize = (~@as(isize, @intCast(w.thread)) << 3) | 6;
                 var t: std.os.linux.timespec = undefined;
                 if (std.os.linux.errno(std.os.linux.syscall2(.clock_gettime, @bitCast(id), @intFromPtr(&t))) != .SUCCESS) return 0;
-                return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
+                return (@as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec))) * 4;
             },
             else => return 0,
         }
     }
 };
 
-test "rust.session another thread can read how long a thread worked" {
+test "rust.session another thread can read how much a thread did" {
     if (os != .macos and os != .linux) return error.SkipZigTest;
     const Spin = struct {
-        clock: Clock = undefined,
+        work: Work = undefined,
         ready: std.atomic.Value(bool) = .init(false),
         stop: std.atomic.Value(bool) = .init(false),
 
         fn run(s: *@This()) void {
-            s.clock = .current();
+            s.work = .current();
             s.ready.store(true, .release);
             while (!s.stop.load(.acquire)) std.atomic.spinLoopHint();
         }
@@ -89,9 +98,9 @@ test "rust.session another thread can read how long a thread worked" {
     defer thread.join();
     defer spin.stop.store(true, .release);
     while (!spin.ready.load(.acquire)) std.atomic.spinLoopHint();
-    const from = spin.clock.ns();
-    // Any amount will do, however busy the machine is; a clock that stands still never ends this.
-    while (spin.clock.ns() -| from < std.time.ns_per_ms) try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    const from = spin.work.done();
+    // Any amount will do, however busy the machine is; a count that stands still never ends this.
+    while (spin.work.done() -| from < 1_000_000) try std.testing.io.sleep(.fromMilliseconds(1), .awake);
 }
 
 test "rust.session a meter counts the instructions of its scope" {

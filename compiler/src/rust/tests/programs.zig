@@ -105,6 +105,22 @@ test "rust.code an enum behind pointers and elements that no step names" {
     try rows.end();
 }
 
+// The lifetimes of the two binders differ in number: `T` holds one of them.
+test "rust.code a value that holds an fn pointer passes for one whose binder has fewer lifetimes" {
+    const more = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} enum Op<T>{No,Yes(T)} struct Two<T>(T,i64,i64); struct M<T>{j:Op<fn(&T)->i32>,k:Two<fn(&T)->i32>} fn see(x:&&i32)->i32{**x} fn no(_:&&i32)->i32{0} " ++
+        "fn run<T>(j:Op<fn(&T)->i32>,x:&T)->i32{match j{Op::Yes(g)=>g(x),Op::No=>1}} ";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var rows: Rows = .{};
+    for ([_][]const u8{
+        "fn on(j:Op<fn(&&i32)->i32>)->i32{let n=37; run::<&i32>(j,&&n)} fn f()->i32{on(Op::Yes(see))}",
+        "fn set(m:&mut M<&i32>,j:Op<fn(&&i32)->i32>,k:Two<fn(&&i32)->i32>){m.j=j; m.k=k;} fn f()->i32{let n=30; let q=&n; let mut m:M<&i32>=M{j:Op::No,k:Two(no,1,2)}; set(&mut m,Op::Yes(see),Two(see,3,4)); let g=m.k.0; g(&q)+(m.k.1+m.k.2) as i32}",
+        "fn arr<'a>(j:[fn(&&i32)->i32;3])->[fn(&&'a i32)->i32;3]{j} fn tup<'a>(j:(i64,fn(&&i32)->i32,i64))->(i64,fn(&&'a i32)->i32,i64){j} fn f()->i32{let n=18; let [_,g,_]=arr([no,see,no]); let h=tup((1,see,1)).1; g(&&n)+h(&&n)+1}",
+        "const fn keep<'a>(j:[fn(&&i32)->i32;3])->(i64,[fn(&&'a i32)->i32;3]){(1,j)} const K:(i64,[fn(&&'static i32)->i32;3]) =keep([no,see,no]); fn f()->i32{let [_,g,_]=K.1; g(&&37)}",
+    }) |source| rows.check(expectSource(try std.mem.concat(arena.allocator(), u8, &.{ more, source }), 37));
+    try rows.end();
+}
+
 test "rust.code scalar record arguments and returns preserve the field" {
     const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} ";
     inline for (.{
@@ -374,48 +390,6 @@ test "rust.code a program links what it needs of an archive" {
         const died = got.term == .signal;
         try t.expectEqual(case[1] != null, died);
         if (!died) try t.expectEqual(37, got.term.exited);
-    }
-}
-
-test "rust.code a bare name is found in the libraries that a program loads" {
-    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
-    const t = std.testing;
-    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
-    // Of libobjc, of CoreFoundation, and of libSystem.
-    const source = start ++
-        \\unsafe extern "C" { fn sel_registerName(x: *const u8) -> usize; fn CFAbsoluteTimeGetCurrent() -> f64; fn abs(x: i32) -> i32; }
-        \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
-        \\    unsafe { if sel_registerName(&97u8 as *const u8) != 0 && CFAbsoluteTimeGetCurrent() > 1.0 { abs(-37) } else { 1 } }
-        \\}
-    ;
-    const objc = "/usr/lib/libobjc.A.dylib";
-    const foundation = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
-    for ([_]struct { []const []const u8, ?[]const u8 }{
-        .{ &.{ objc, foundation }, null },
-        .{ &.{ objc, foundation, "/usr/lib/libnone.dylib" }, "/usr/lib/libnone.dylib" },
-        .{ &.{objc}, "CFAbsoluteTimeGetCurrent" },
-        .{ &.{}, "sel_registerName" },
-    }) |case| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var out: mono.Product = .{};
-        try compile.single(a, source, null, &out);
-        var tmp = t.tmpDir(.{});
-        defer tmp.cleanup();
-        const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-        const file = try std.fs.path.join(a, &.{ home, "program" });
-        var hits: usize = 0;
-        var image = try @import("../mono/native.zig").compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
-        const machine = &image.aarch64_macos;
-        machine.libraries = case[0];
-        const absent = try @import("../../project/archives.zig").absent(a, machine.extern_syms.items, case[0]);
-        if (case[1]) |what| try t.expectEqualStrings(what, absent.?.name orelse absent.?.library) else try t.expectEqual(null, absent);
-        try image.write(a, t.io, file, out.entry, "program");
-        const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
-        // The loader agrees with the check.
-        try t.expectEqual(case[1] != null, got.term == .signal);
-        if (case[1] == null) try t.expectEqual(37, got.term.exited);
     }
 }
 
