@@ -713,7 +713,7 @@ const Whole = struct {
             };
             const zero: rust.ids.Buffer = @fromBackingInt(0);
             var r: render.Render = .init(a, c.ast(zero), c.view(zero));
-            r.flat = .{ .base = base, .root = w.root.options.id, .paths = paths, .owners = &owners, .crate = c };
+            r.flat = .{ .base = base, .root = w.root.options.id, .paths = paths, .owners = &owners, .crate = c, .crates = all };
             if (i == 0) r.want = item;
             if (i != 0) {
                 try out.appendSlice(a, try std.fmt.allocPrint(a, "#[macro_use] pub mod {s} {{\n", .{paths[i - 1]["crate::".len..]}));

@@ -26,6 +26,8 @@ pub const Flat = struct {
     paths: []const S,
     owners: *const std.AutoHashMapUnmanaged(defs.Place, ids.Def),
     crate: *const names.Crate,
+    /// Every crate above `base`.
+    crates: []const *const names.Crate,
 
     fn home(f: Flat, c: ids.Crate) ?S {
         const i = @backingInt(c);
@@ -82,7 +84,23 @@ pub const Render = struct {
     fn gone(r: *const Render, n: I) bool {
         if (n == .none or r.edit(n) == .drop) return true;
         const f = r.flat orelse return false;
-        return !f.crate.active(.{ .buffer = r.buffer, .node = n });
+        if (!f.crate.active(.{ .buffer = r.buffer, .node = n })) return true;
+        return switch (r.tree.tag(n)) {
+            .item_use => r.gone(r.tree.as(.item_use, n).tree),
+            .use_tree => r.importsMacro(n),
+            else => false,
+        };
+    }
+
+    /// Its calls are printed as what they expand to, and a macro that is not
+    /// exported has no path in the one module tree.
+    fn importsMacro(r: *const Render, n: I) bool {
+        const f = r.flat.?;
+        if (r.tree.as(.use_tree, n).kind != .simple) return false;
+        const res = f.crate.path(.{ .buffer = r.buffer, .node = n }) orelse return false;
+        if (res.res != .def) return false;
+        const i = @backingInt(res.res.def.owner());
+        return i >= f.base and f.crates[i - f.base].row(res.res.def).kind == .macro;
     }
 
     fn list(r: *Render, l: t.List, sep: S) Error!void {
