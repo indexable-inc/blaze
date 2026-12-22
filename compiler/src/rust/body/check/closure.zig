@@ -24,7 +24,6 @@ const Use = struct {
 pub const State = struct {
     closures: std.ArrayList(t.Closure) = .empty,
     index: IdMap(ids.Def, usize) = .empty,
-    coroutines: IdMap(ids.Def, @import("../../types/query.zig").Coroutine.Kind) = .empty,
     scope: ?*Scope = null,
     mentioned: IdMap(ids.Def, void) = .empty,
     copy_status: IdMap(ids.Def, enum { active, yes, no }) = .empty,
@@ -347,7 +346,6 @@ const solve = @import("../../types/solve/root.zig");
 
 pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
     if (comptime !@hasField(@TypeOf(c.*), "lambda")) return null;
-    if (try @import("coroutine.zig").prove(c, pred)) |ok| return if (ok) solve.yes else solve.no(pred);
     const quantified = switch (c.ts.get(pred)) {
         inline .is_trait, .is_projection => |p| blk: {
             // The solver decides whether a closure is const.
