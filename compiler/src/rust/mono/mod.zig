@@ -414,17 +414,23 @@ pub const Queue = struct {
         defer self.asks = held;
         const thread = has(self.q, d, "thread_local");
         if (thread and self.program != null) return error.ThreadLocalInConstant;
-        if (has(self.q, d, "linkage")) return error.GapLinkage;
+        const linked = has(self.q, d, "linkage");
         const node = self.q.node(d);
         if (node != .item_static) return error.GapBodyOrigin;
         const mutable = node.item_static.flags.is_mut;
         if (mutable and self.program != null) return error.MutableStaticInConstant;
+        if (linked and (node.item_static.value != .none or mutable or thread or self.program != null or adapters.linkage(self.q, d) != .extern_weak)) return error.GapLinkage;
         if (self.pool.statics.contains(d) or self.pool.threads.contains(d)) return;
         if (node.item_static.value == .none) {
             const owner = self.q.parent(d) orelse return error.GapExternalSymbol;
             if (thread or self.q.kind(owner) != .foreign_mod or has(self.q, d, "link_ordinal")) return error.GapForeignStatic;
             errdefer self.outside = true;
-            if (try Sections.bound(self, adapters.symbolName(self.q, d))) |home| return self.pool.boundary(d, home);
+            if (linked) {
+                if ((try self.layout.get(try self.represent(try self.q.typeOf(d), T.no_args))).size != 8) return error.GapLinkage;
+                const name = try std.mem.concat(self.scratch, u8, &.{ ssa.Import.weak_mark, try adapters.importName(self, owner, d) });
+                return self.pool.weakStatic(d, try self.out.module.internExternSym(self.a, name));
+            }
+            if (try Sections.bound(self, d.crate, adapters.symbolName(self.q, d))) |home| return self.pool.boundary(d, home);
             if (try self.dispatch.static(self, d)) |own| {
                 try self.bind(own, depth);
                 return self.pool.statics.put(self.pool.allocator, d, self.pool.statics.get(own) orelse return error.GapForeignStatic);
@@ -439,7 +445,7 @@ pub const Queue = struct {
         const section = self.q.db.crates[d.crate].metadata.items[d.index].link_section;
         if (section) |s| {
             if (thread) return error.GapLinkSection;
-            try sections.check(self.out.target, self.q.text(s));
+            try sections.check(self.q.db.crates[d.crate], self.q.text(s));
         }
         const body = (try self.graph(try .closed(self, d, T.no_args))).body;
         const t = try self.represent(body.locals[0].ty, T.no_args);
@@ -597,7 +603,7 @@ pub const Queue = struct {
             .external => {},
             // A weak declaration is null where nothing defines it, which a call cannot say.
             .weak => if (q.node(f.def).item_fn.body == .none) return error.GapLinkage,
-            .other => return error.GapLinkage,
+            .extern_weak, .other => return error.GapLinkage,
         }
         const forward = self.dispatch.forwards.get(key);
         const foreign = forward == null and q.node(f.def).item_fn.body == .none;
@@ -949,7 +955,7 @@ pub const Queue = struct {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
             if (self.q.db.crates[f.def.crate].metadata.items[f.def.index].link_section) |s| {
-                if (!sections.plainCode(self.out.target orelse return error.GapLinkSection, self.q.text(s))) return error.GapLinkSection;
+                if (!try sections.plainCode(self.q.db.crates[f.def.crate], self.q.text(s))) return error.GapLinkSection;
             }
             if (self.q.kind(f.def) != .closure and has(self.q, f.def, "naked")) {
                 if (self.asks != null) self.outside = true;

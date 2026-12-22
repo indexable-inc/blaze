@@ -122,6 +122,7 @@ pub const CompiledModule = struct {
             .rodata => |offset| .{ .image = @intCast(rodata_at + offset) },
             .global => |offset| .{ .global = offset },
             .function => |id| .{ .image = if (id < self.fn_byte_offsets.items.len) self.fn_byte_offsets.items[id] else return error.InvalidFunctionReference },
+            .import => |sym| .{ .import = if (sym < self.extern_syms.items.len) sym else return error.InvalidFunctionReference },
         } };
     }
 

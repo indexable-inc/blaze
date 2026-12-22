@@ -197,6 +197,17 @@ pub const Pool = struct {
         try pool.statics.put(pool.allocator, def, id);
         if (pool.traced) try pool.owners.put(pool.allocator, id, def);
     }
+    /// `#[linkage = "extern_weak"]`: the static holds the address of its symbol, or null where no library has it.
+    pub fn weakStatic(pool: *Pool, def: ids.Def, sym: u32) !void {
+        const symbol = try pool.add(.{ .bytes = &.{}, .alignment = 1, .writable = true, .external = sym, .home = .{ .offset = 0 } });
+        const id = try pool.plain(&@as([8]u8, @splat(0)), 8);
+        const it = &pool.images.items[@backingInt(id)];
+        it.pointers = try pool.allocator.dupe(Image.Link, &.{.{ .offset = 0, .target = symbol }});
+        it.static = true;
+        try pool.statics.put(pool.allocator, def, id);
+        if (pool.traced) try pool.owners.put(pool.allocator, id, def);
+        try pool.place(id, false);
+    }
     /// A foreign static that stands for an address in the module.
     pub fn boundary(pool: *Pool, def: ids.Def, home: Image.Home) !void {
         const id = try pool.add(.{ .bytes = &.{}, .alignment = 1, .writable = true, .static = true, .home = home });
@@ -268,7 +279,11 @@ pub const Pool = struct {
                     try pool.module.addDataPointer(pool.allocator, .{ .at = it.home.?.offset + p.offset, .target = .{ .function = try instance.pointer() } });
                     continue;
                 }
-                if (pool.image(p.target).external != null) return error.GapForeignStaticPointer;
+                if (pool.image(p.target).external) |sym| {
+                    if (try it.word(p.offset) != 0) return error.GapForeignStaticPointer;
+                    try pool.module.addDataPointer(pool.allocator, .{ .at = it.home.?.offset + p.offset, .target = .{ .import = sym } });
+                    continue;
+                }
                 const to = pool.image(p.target).home orelse return error.UnplacedConstant;
                 if (pool.image(p.target).vtable) |view| {
                     if (try it.word(p.offset) != 0) return error.InvalidVtable;

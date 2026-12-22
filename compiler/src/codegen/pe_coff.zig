@@ -388,6 +388,8 @@ pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
                 // Where each thread's bytes start is no address that the program has.
                 .global => |offset| if (offset > if (tls) |t| t.at else input.globals.len) return error.InvalidPatch,
                 .image => {},
+                // The loader fills the import table alone.
+                .import => return error.UnsupportedImportPointer,
             }
             data_pointers[to] = .{ .at = if (inside) p.at + moved else p.at, .target = p.target };
             to += 1;
@@ -456,6 +458,7 @@ pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
         const rva: u64 = switch (p.target) {
             .image => |offset| if (offset < text.len) l.textRva(offset) else if (offset - text.len <= input.rodata.len) l.rdataRva(@intCast(offset - text.len)) else return error.InvalidPatch,
             .global => |offset| l.idata_rva + offset,
+            .import => unreachable, // refused above
         };
         put(u64, data, p.at, DEFAULT_IMAGE_BASE + rva);
     }

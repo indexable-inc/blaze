@@ -219,6 +219,39 @@ test "Linux images hold addresses in data and leave zeros out of the file" {
     }
 }
 
+test "Linux images hold addresses of imports in data, and null for a weak one that no library has" {
+    const a = testing.allocator;
+    var p: Program = .{};
+    defer p.deinit();
+    const at = try p.m.addGlobal(a, &@as([24]u8, @splat(0)), 8);
+    const weak = ssa.Import.weak_mark;
+    const names = [_][]const u8{ weak ++ "strlen", weak ++ "blaze_no_such_symbol", "strlen" };
+    for (names, 0..) |name, i| try p.m.addDataPointer(a, .{ .at = at + 8 * @as(u32, @intCast(i)), .target = .{ .import = try p.m.internExternSym(a, name) } });
+    var b = try fixture.builder("main", &.{});
+    defer b.deinit();
+    const slots = try b.globalAddr(at);
+    const text = try b.strPtr(try p.m.addRodata(a, "Linux\x00"), 6);
+    var sum = try b.callIndirect(try b.load64(slots, 0), .u64, &.{text});
+    sum = try b.add(sum, try b.load64(slots, 8));
+    sum = try b.add(sum, try b.callIndirect(try b.load64(slots, 16), .u64, &.{text}));
+    try b.ret(sum);
+    const main = try p.m.addFunction(a, try b.finish());
+    try expectRun(p.arena.allocator(), &p.m, main, .{ .code = 10 });
+    for (std.enums.values(elf64.Machine), [_]u32{ 6, 1025 }) |machine, kind| {
+        const r = try Reader.init(try link(p.arena.allocator(), machine, &p.m, main));
+        const symbols = (try r.section(".dynsym")).?.addr;
+        const data = (try r.section(".data")).?.addr;
+        const rela = (try r.section(".rela.dyn")).?;
+        try testing.expectEqual(24 * (names.len + 1 + names.len), rela.size);
+        for ([_]u8{ elf.STB_WEAK, elf.STB_WEAK, elf.STB_GLOBAL }, 0..) |binding, i| {
+            try testing.expectEqual(binding << 4, (try r.data(symbols + 24 * (i + 1)))[4]);
+            const fill = rela.addr + 24 * (names.len + 1 + i);
+            try testing.expectEqual(data + at + 8 * i, try r.word(fill));
+            try testing.expectEqual((@as(u64, i + 1) << 32) | kind, try r.word(fill + 8));
+        }
+    }
+}
+
 test "Linux images start thread locals from their image in each thread" {
     const a = testing.allocator;
     for ([_]u32{ 8, 64, 4096 }) |alignment| for ([_]bool{ false, true }) |other| {

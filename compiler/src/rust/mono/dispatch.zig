@@ -24,13 +24,13 @@ const has = items_data.hasAttribute;
 
 /// How `#[linkage]` places a definition. A weak one gives way to another definition of its symbol.
 /// The program is one module that exports no names, so nothing outside can replace it.
-pub fn linkage(q: *Worker, d: Def) enum { external, weak, other } {
+pub fn linkage(q: *Worker, d: Def) enum { external, weak, extern_weak, other } {
     if (!has(q, d, "linkage")) return .external;
     var space: [512]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&space);
     const text = (attributeText(fixed.allocator(), q, d, "linkage") catch null) orelse return .other;
-    if (std.mem.eql(u8, text, "weak")) return .weak;
-    return if (std.mem.eql(u8, text, "external")) .external else .other;
+    inline for (.{ .weak, .extern_weak, .external }) |known| if (std.mem.eql(u8, text, @tagName(known))) return known;
+    return .other;
 }
 
 /// The symbol that a function with a body defines for declarations elsewhere.

@@ -252,12 +252,20 @@ pub const VtableEntry = struct { rodata_offset: u32, callee: FnId };
 pub const Import = struct {
     library: ?[]const u8 = null,
     name: []const u8,
+    /// Its address is zero where no library has it.
+    weak: bool = false,
+
+    /// Goes in front of the symbol. No object file's name starts with it.
+    pub const weak_mark = "\x02";
 
     pub fn parse(symbol: []const u8) error{InvalidSymbol}!Import {
-        if (symbol.len == 0 or std.mem.findScalar(u8, symbol, 0) != null) return error.InvalidSymbol;
-        const at = std.mem.findScalar(u8, symbol, '!') orelse return .{ .name = symbol };
-        if (at == 0 or at + 1 == symbol.len) return error.InvalidSymbol;
-        return .{ .library = symbol[0..at], .name = symbol[at + 1 ..] };
+        const strong = std.mem.cutPrefix(u8, symbol, weak_mark);
+        const all = strong orelse symbol;
+        const weak = strong != null;
+        if (all.len == 0 or std.mem.findScalar(u8, all, 0) != null) return error.InvalidSymbol;
+        const at = std.mem.findScalar(u8, all, '!') orelse return .{ .name = all, .weak = weak };
+        if (at == 0 or at + 1 == all.len) return error.InvalidSymbol;
+        return .{ .library = all[0..at], .name = all[at + 1 ..], .weak = weak };
     }
 
     /// A bare name stands for a library that nobody found. Code can call it, and no macOS image can load it.
@@ -266,11 +274,11 @@ pub const Import = struct {
     }
 };
 
-/// An eight-byte slot in `globals` that holds the address of module data or of a function.
+/// An eight-byte slot in `globals` that holds the address of module data, of a function or of an import.
 /// Only writable memory can hold one: the loader fills it before the entry runs.
 pub const DataPointer = struct {
     at: u32,
-    target: union(enum) { rodata: u32, global: u32, function: FnId },
+    target: union(enum) { rodata: u32, global: u32, function: FnId, import: u32 },
     /// The vtables that code can read through this address. Pruning keeps their functions.
     tables: struct { offset: u32 = 0, len: u32 = 0 } = .{},
 };
@@ -481,6 +489,7 @@ pub const Module = struct {
             .global => |offset| if (offset > self.globals.items.len) return error.InvalidDataPointer,
             // Data comes before the functions it names. `validateModule` checks them.
             .function => |id| if (id == NONE) return error.InvalidDataPointer,
+            .import => |sym| if (sym >= self.extern_syms.items.len) return error.InvalidDataPointer,
         }
         try self.data_pointers.append(allocator, pointer);
     }

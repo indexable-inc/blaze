@@ -469,15 +469,24 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     const imports = if (linked) input.extern_syms.len + 1 else 0;
     var strings: std.ArrayList(u8) = .empty;
     defer strings.deinit(a);
-    const symbols = try a.alloc(u32, imports);
+    const Symbol = struct { name: u32, weak: bool };
+    const symbols = try a.alloc(Symbol, imports);
     defer a.free(symbols);
+    // The loader fills a slot for each import and the globals that hold its address.
+    var fills = imports;
+    for (input.data_pointers) |p| if (p.target == .import) {
+        if (p.target.import >= input.extern_syms.len) return error.InvalidPatch;
+        // Each thread copies the bytes that it starts from.
+        if (p.at >= globals.len) return error.UnsupportedThreadLocal;
+        fills += 1;
+    };
     var tags: std.ArrayList([2]u64) = .empty;
     defer tags.deinit(a);
     if (linked) {
         try strings.append(a, 0);
         for (libraries) |library| {
             for (input.extern_syms) |s| {
-                if (!library.has(s)) continue;
+                if (!library.has((try ssa.Import.parse(s)).name)) continue;
                 try tags.append(a, .{ elf.DT_NEEDED, strings.items.len });
                 try strings.print(a, "{s}\x00", .{library.file});
                 break;
@@ -487,7 +496,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             const import = try ssa.Import.parse(if (i < input.extern_syms.len) input.extern_syms[i] else "__libc_start_main");
             if (import.library != null) return error.UnsupportedLibrary;
             if (import.name.len > limit - strings.items.len) return error.ImageTooLarge;
-            slot.* = @intCast(strings.items.len);
+            slot.* = .{ .name = @intCast(strings.items.len), .weak = import.weak };
             try strings.print(a, "{s}\x00", .{import.name});
         }
     }
@@ -500,7 +509,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         try l.add(.dynstr, strings.items.len, 1);
         try l.add(.dynsym, 24 * (imports + 1), 8);
         try l.add(.hash, 4 * (imports + 4), 4);
-        try l.add(.rela, 24 * imports, 8);
+        try l.add(.rela, 24 * fills, 8);
     }
     var start: Start = .{ .tls = tls, .libc = if (linked) base else null };
     try l.add(.start, start.code(machine).len, 16);
@@ -523,7 +532,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             .{ elf.DT_STRSZ, strings.items.len },
             .{ elf.DT_SYMENT, 24 },
             .{ elf.DT_RELA, l.address(.rela) },
-            .{ elf.DT_RELASZ, 24 * imports },
+            .{ elf.DT_RELASZ, 24 * fills },
             .{ elf.DT_RELAENT, 24 },
             .{ elf.DT_NULL, 0 },
         });
@@ -632,9 +641,14 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         // One empty bucket: the image exports nothing, and the loader looks here for every symbol of every library.
         record(b, l.at(.hash), .{ @as(u32, 1), @as(u32, @intCast(imports + 1)) });
         for (symbols, 0..) |symbol, i| {
-            record(b, l.at(.dynsym) + 24 * (i + 1), .{ symbol, @as(u8, 0x10) }); // global, no type
+            record(b, l.at(.dynsym) + 24 * (i + 1), .{ symbol.name, @as(u8, if (symbol.weak) elf.STB_WEAK else elf.STB_GLOBAL) << 4 }); // no type
             record(b, l.at(.rela) + 24 * i, .{ l.address(.got) + 8 * i, facts.glob_dat, @as(u32, @intCast(i + 1)) });
         }
+        var at = l.at(.rela) + 24 * imports;
+        for (input.data_pointers) |p| if (p.target == .import) {
+            record(b, at, .{ l.address(.data) + p.at, facts.glob_dat, p.target.import + 1 });
+            at += 24;
+        };
         for (tags.items, 0..) |tag, i| record(b, l.at(.dynamic) + 16 * i, .{ tag[0], tag[1] });
     }
 
@@ -667,6 +681,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         const target = switch (p.target) {
             .image => |offset| if (offset <= text.len) l.address(.text) + offset else return error.InvalidPatch,
             .global => |offset| if (offset <= globals.len) l.address(.data) + offset else return error.InvalidPatch,
+            .import => continue,
         };
         put(u64, b, if (p.at < globals.len) l.at(.data) + p.at else l.at(.tdata) + p.at - globals.len, target);
     }
