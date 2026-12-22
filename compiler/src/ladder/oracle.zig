@@ -288,6 +288,13 @@ pub const Confined = struct {
 
     /// `argv` is of `command`. rustup, which its first words ask, would read more than rustc does.
     pub fn build(c: Confined, a: A, io: Io, argv: []const S) !void {
+        const text = try c.refusal(a, io, argv) orelse return;
+        std.log.err("rustc {s}", .{text});
+        return error.OracleCompilationFailed;
+    }
+
+    /// How rustc ended and what it said, or null when it built what `argv` asks for.
+    pub fn refusal(c: Confined, a: A, io: Io, argv: []const S) !?S {
         const at = for (argv, 0..) |arg, i| {
             if (std.mem.eql(u8, arg, "rustc")) break i;
         } else return error.NotRustc;
@@ -312,9 +319,8 @@ pub const Confined = struct {
             .stdout_limit = .limited(1 << 20),
             .stderr_limit = .limited(1 << 20),
         });
-        if (done.term.success()) return;
-        std.log.err("rustc {f}: {s}", .{ done.term, done.stderr });
-        return error.OracleCompilationFailed;
+        if (done.term.success()) return null;
+        return try std.fmt.allocPrint(a, "{f}: {s}", .{ done.term, done.stderr });
     }
 };
 

@@ -67,7 +67,7 @@ pub const From = enum {
     verdicts,
 };
 
-fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, from: From) !Loaded {
+fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, from: From, tests: bool) !Loaded {
     const backing = general;
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
@@ -76,7 +76,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     var cache = try project.registry(a, io);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
-    const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple() };
+    const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple(), .testing = tests };
     var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
     defer if (scripts) |*s| s.close();
     if (scripts) |*s| if (target == Target.host) {
@@ -173,7 +173,7 @@ pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
-    const l = load(a, io, null, dir, checked, lease.pool, w, from) catch |err| {
+    const l = load(a, io, null, dir, checked, lease.pool, w, from, false) catch |err| {
         if (err == error.Unchanged) return 0;
         try w.print("not checked: {s}: {t}\n", .{ dir, err });
         return 2;
@@ -198,6 +198,8 @@ pub const BuildOptions = struct {
     output: ?S = null,
     /// Without it, this machine.
     target: ?Target = null,
+    /// The programs that run the package's tests, in place of its own.
+    tests: bool = false,
 
     /// Null when the words do not fit.
     pub fn parse(args: []const S) ?BuildOptions {
@@ -264,6 +266,32 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
     return confined.run(a, io, if (made.alone) null else made.dir, made.programs[0], args);
 }
 
+/// Builds the package's tests and runs them, one program after the other. The status is the first that is not 0.
+pub fn runTests(io: Io, given: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(general);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var o = given;
+    o.tests = true;
+    if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
+    try confined.supported();
+    const made = blk: {
+        const lease = try pool.acquirePool(io, try threads());
+        defer lease.release();
+        break :blk try make(a, io, try store(o), null, o, lease.pool, w);
+    };
+    defer if (made.library) |l| keep(l, w);
+    if (made.status != 0) return made.status;
+    var status: u8 = 0;
+    for (made.programs) |file| {
+        try w.print("running {s}\n", .{file});
+        try w.flush();
+        const said = try confined.run(a, io, if (made.alone) null else made.dir, file, args);
+        if (status == 0) status = said;
+    }
+    return status;
+}
+
 pub const Made = struct {
     status: u8,
     /// Where something is wrong, was not checked or has no machine code.
@@ -291,7 +319,7 @@ fn store(o: BuildOptions) !S {
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    const l = load(a, io, lib, o.dir, target, workers, w, .verdicts) catch |err| {
+    const l = load(a, io, lib, o.dir, target, workers, w, .verdicts, o.tests) catch |err| {
         try w.print("not built: {s}: {t}\n", .{ o.dir, err });
         return .{ .status = 2 };
     };
@@ -300,12 +328,12 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     if (l.report.status() != 0) return .{ .status = l.report.status(), .stopped = try report.places(a, l.report), .plan = l.package.plan, .library = l.library };
     var bins: std.ArrayList(usize) = .empty;
     for (l.package.plan.units, 0..) |u, i| {
-        if (u.target.kind != .bin or u.harness) continue;
+        if (u.harness != o.tests or (u.target.kind != .bin and !o.tests)) continue;
         if (o.bin) |name| if (!std.mem.eql(u8, name, u.target.name)) continue;
         try bins.append(a, i);
     }
     if (bins.items.len == 0) {
-        if (o.bin) |name| try w.print("there is no program `{s}` in {s}\n", .{ name, l.dir }) else try w.print("{s} has no program to build\n", .{l.dir});
+        if (o.bin) |name| try w.print("there is no program `{s}` in {s}\n", .{ name, l.dir }) else try w.print("{s} has no {s} to build\n", .{ l.dir, if (o.tests) "tests" else "program" });
         return .{ .status = 1, .library = l.library };
     }
     if (o.output != null and bins.items.len != 1) {
@@ -317,7 +345,8 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     var status: u8 = 0;
     var stopped: std.ArrayList(report.Where) = .empty;
     for (bins.items) |i| {
-        const name = l.package.plan.units[i].target.name;
+        const own = l.package.plan.units[i].target;
+        const name = if (o.tests) try testsOf(a, own) else own.name;
         const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped) orelse {
             status = 2;
             continue;
@@ -337,6 +366,11 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         try made.append(a, out);
     }
     return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .plan = l.package.plan, .times = times, .library = l.library };
+}
+
+/// The name of the program that runs the tests of `t`.
+pub fn testsOf(a: A, t: @FieldType(project.Unit, "target")) !S {
+    return std.fmt.allocPrint(a, "{s}{s}-tests", .{ t.name, if (t.kind == .bin) "-bin" else "" });
 }
 
 /// Its store keeps the machine code of functions from one build to the next.

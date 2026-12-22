@@ -65,6 +65,8 @@ pub const Options = struct {
     deps: []const Dependency = &.{},
     prelude: ?Def = null,
     libraries: []const *const Crate = &.{},
+    /// Built with `--test`: its `main` runs its tests.
+    harness: bool = false,
     /// Threads that read and parse this crate's files ahead of its walk.
     queue: ?*files_mod.Queue = null,
     cfg: @import("cfg.zig").Set = .{},
@@ -165,6 +167,8 @@ pub const Crate = struct {
     issues: List(defs.Fault) = .empty,
     builtins: builtin.State = .{},
     direct: Map(ids.Span, Def) = .empty,
+    /// The `main` that runs the tests.
+    harness: Def = .none,
     outputs: Map(Place, Place) = .empty,
     /// The keys of `outputs`. Nearly every node is asked about, and hardly any has one.
     called: defs.Inactive = .empty,
@@ -215,7 +219,7 @@ pub const Crate = struct {
         return error.NoSource;
     }
 
-    fn borrow(c: *Crate, other: *const Crate) !void {
+    pub fn borrow(c: *Crate, other: *const Crate) !void {
         if (other.symbols != c.symbols or other.options.id == c.options.id) return error.InvalidDependency;
         const id = @backingInt(other.options.id);
         if (id < c.foreign.items.len) if (c.foreign.items[id]) |prev| {

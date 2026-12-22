@@ -70,6 +70,8 @@ pub const Visibility = union(enum) {
 pub const ConstContext = union(enum) {
     argument,
     array_length,
+    /// `N` in the expression `[x; N]`.
+    repeat_count,
     condition,
     inline_body,
     parameter: Def,

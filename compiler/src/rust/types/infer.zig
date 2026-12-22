@@ -189,6 +189,24 @@ pub const Table = struct {
             return fold.mapChildren(self.ts, t, w);
         }
     };
+    /// How many variables decide `t`.
+    pub fn unknowns(self: *Table, t: Term) !usize {
+        var walk: Unknowns = .{ .table = self };
+        defer walk.seen.deinit(self.a);
+        _ = try walk.visit(try self.resolve(t));
+        return walk.count;
+    }
+    const Unknowns = struct {
+        table: *Table,
+        count: usize = 0,
+        seen: IdMap(Term, void) = .empty,
+        pub fn visit(w: *Unknowns, t: Term) anyerror!Term {
+            if (!t.isLocal() or (try w.seen.getOrPut(w.table.a, t)).found_existing) return t;
+            if (w.table.root(t) == null) return fold.mapChildren(w.table.ts, t, w);
+            w.count += 1;
+            return t;
+        }
+    };
     /// Reads what the closures learned.
     fn catchUp(self: *Table) !void {
         if (self.log.items.len != 0) return;

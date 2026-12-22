@@ -14,12 +14,16 @@ fn read(scope: Scope) ?u64 {
             var out: [2]u64 = undefined;
             break :blk if (counters.thread_selfcounts(counters.cpi, &out, @sizeOf(@TypeOf(out))) == 0) out[0] else 0;
         },
-        .process => blk: {
-            var out: counters.Usage = undefined;
-            break :blk if (counters.proc_pid_rusage(std.c.getpid(), 4, &out) == 0) out.instructions else 0;
-        },
+        .process => return retired(std.c.getpid()),
     };
     return if (n == 0) null else n;
+}
+
+/// By all threads of a process of this user since it began. Null where the system has no counter.
+pub fn retired(pid: c_int) ?u64 {
+    if (os != .macos) return null;
+    var out: counters.Usage = undefined;
+    return if (counters.proc_pid_rusage(pid, 4, &out) != 0 or out.instructions == 0) null else out.instructions;
 }
 
 pub const Meter = struct {
