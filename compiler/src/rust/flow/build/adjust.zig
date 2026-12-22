@@ -17,7 +17,12 @@ pub fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
         const l = try s.local(s.t.expr_ty[i], true, .empty, o);
         try s.emit(.{ .storage_live = l }, o);
         break :blk g.Place.of(l);
-    } else try s.temp(s.t.expr_ty[i], o);
+    } else {
+        const own = try s.temp(s.t.expr_ty[i], o);
+        try s.rawValue(e, own);
+        try s.settle(own.local, o);
+        return own;
+    };
     try s.rawValue(e, temp);
     return temp;
 }
@@ -175,7 +180,8 @@ pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerr
         return s.assign(d, .{ .cast = .{ .kind = .int_to_int, .ty = t, .value = .{ .copy = tag } } }, o);
     }
     // A coercion already made the value, so the cast changes no more than regions.
-    if (try fold.erase(s.ts, s.result(value)) == try fold.erase(s.ts, t)) {
+    // From one raw pointer to another it is still a cast: the two lifetimes need not agree.
+    if (from != .ptr and try fold.erase(s.ts, s.result(value)) == try fold.erase(s.ts, t)) {
         // `r as &mut T` borrows from `r` again and does not move it.
         if (from == .ref and from.ref.mutability == .mut) return borrow(s, .{ .raw = false, .mutability = from.ref.mutability }, try s.project(try s.place(value), .deref), d, o);
         return s.assign(d, .{ .use = try s.operand(value) }, o);
@@ -213,8 +219,8 @@ pub fn initializer(s: anytype, pat: h.Pat, e: h.Expr, mark: *usize) anyerror!g.O
 
 /// Starts the temporaries that a `let` with this pattern gives the scope of its bindings.
 pub fn extends(s: anytype, pat: h.Pat, e: h.Expr) !void {
-    if (try lends(s, pat, 0)) try hold(s, e);
     try extend(s, e, 0);
+    if (try lends(s, pat, 0)) try hold(s, e, 0);
 }
 /// The pattern says `ref` itself. A binding that borrows by its default mode does not count.
 fn lends(s: anytype, pat: h.Pat, depth: usize) anyerror!bool {
@@ -233,20 +239,18 @@ fn lends(s: anytype, pat: h.Pat, depth: usize) anyerror!bool {
     for (s.h.list(list)) |x| if (try lends(s, x, depth + 1)) return true;
     return false;
 }
-/// Starts the temporary of each value that the place `e` is in.
-fn hold(s: anytype, start: h.Expr) !void {
-    var e = start;
-    for (0..128) |_| {
-        const i = @backingInt(e);
-        if (!named(s, e) and !s.facts.promoted.base.contains(e) and !s.extended.contains(e))
-            try s.extended.put(s.a, e, (try s.temp(s.t.expr_ty[i], s.h.expr_origins[i])).local);
-        e = switch (s.h.exprs[i]) {
-            inline .field, .index, .borrow => |x| x.value,
-            .unary => |u| if (u.op == .deref) u.value else return,
-            else => return,
-        };
+/// Starts the temporary of each value that the place `e` is in, the innermost first: what
+/// borrows from another ends before it.
+fn hold(s: anytype, e: h.Expr, depth: usize) anyerror!void {
+    if (depth >= 128) return error.GapExpressionDepth;
+    const i = @backingInt(e);
+    switch (s.h.exprs[i]) {
+        inline .field, .index, .borrow => |x| try hold(s, x.value, depth + 1),
+        .unary => |u| if (u.op == .deref) try hold(s, u.value, depth + 1),
+        else => {},
     }
-    return error.GapExpressionDepth;
+    if (!named(s, e) and !s.facts.promoted.base.contains(e) and !s.extended.contains(e))
+        try s.extended.put(s.a, e, (try s.temp(s.t.expr_ty[i], s.h.expr_origins[i])).local);
 }
 
 /// The initializer of a `super let`.
@@ -283,8 +287,8 @@ fn extend(s: anytype, e: h.Expr, depth: usize) anyerror!void {
         },
         .borrow => |b| {
             if (shared(s, b.value) != null or @import("promote.zig").Promotions.eligible(s, b) != null) return;
-            try hold(s, b.value);
-            return extend(s, b.value, depth + 1);
+            try extend(s, b.value, depth + 1);
+            return hold(s, b.value, 0);
         },
         .cast => |c| return extend(s, c.value, depth + 1),
         .array, .tuple => |r| s.h.list(r),
