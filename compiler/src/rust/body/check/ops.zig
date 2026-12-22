@@ -208,7 +208,10 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             else => if (c.ts.tag(c.table.shallow(y.ref.ty)) == .adt) return operator.coerceReference(c, e, a, b),
         }
     }
-    const hides = (x == .alias and x.alias.kind == .opaque_) or (y == .alias and y.alias.kind == .opaque_);
+    // Outside its defining body an opaque type is only itself.
+    const query = @import("../../types/query.zig");
+    const hides = (x == .alias and x.alias.kind == .opaque_ and query.defines(c.q, c.b.owner, x.alias.def)) or
+        (y == .alias and y.alias.kind == .opaque_ and query.defines(c.q, c.b.owner, y.alias.def));
     // `CoerceUnsized` relates only two forms of one struct, so nothing else turns into an `adt`.
     if (hides or !settled and (c.ts.flags(a).has_alias or c.ts.flags(b).has_alias)) return error.UserCoercion;
     return c.fault(e, .mismatched_types, a, b);

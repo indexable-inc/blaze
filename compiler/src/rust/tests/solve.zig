@@ -994,3 +994,39 @@ test "rust.types a bound in scope comes before the one that the associated type 
     t.row("fn f<S:X>() where S::A:R<u16>{let y:u8=<S::A as R<u8>>::mk();}", null);
     try t.end();
 }
+
+test "rust.items a trait's default for a constant names only the parameters before it" {
+    const lib = " #[lang=\"sized\"] trait Z{} #[lang=\"copy\"] trait Cp{} #[lang=\"manually_drop\"] struct MD<T:?Z>(T); impl<T> MD<T>{const fn new(x:T)->MD<T>{MD(x)} fn into(x:MD<T>)->T{loop{}}} impl<T> Cp for MD<T>{} struct As{a:bool} impl As{const NO:Self=As{a:false};}";
+    var t: Table = .{ .after = lib };
+    t.row("trait TF<S,const A:As={As::NO}> where S:?Z{unsafe fn t(s:S)->Self where S:Z,Self:Z{let x:u8=1; loop{}}}", null);
+    t.row("trait TF<S,const A:u8={1}> where S:?Z{unsafe fn t(s:S)->Self where S:Z,Self:Z{union X<S,D>{s:MD<S>,d:MD<D>} let x=X{s:MD::new(s)}; let d=unsafe{x.d}; MD::into(d)}}", null);
+    t.row("trait TF<S>{unsafe fn t(s:S)->Self where S:Z,Self:Z{union X<S,D>{s:MD<S>,d:MD<D>} let x=X{s:MD::new(s)}; let d=unsafe{x.d}; MD::into(d)}}", null);
+    t.row("trait TF<S>{unsafe fn t(s:S)->Self where S:Z,Self:Z{union X<S,D>{s:MD<S>,d:MD<D>} let x=X::<S,Self>{s:MD::new(s)}; loop{}}}", null);
+    t.row("trait TF<S>{unsafe fn t(s:S)->Self where S:Z,Self:Z{struct X<S>{s:MD<S>} loop{}}}", null);
+    try t.end();
+}
+test "rust.items a computed default of a constant parameter is its value" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} struct As{a:bool} impl As{const NO:Self=As{a:false};} trait TF<S,const A:u8={1}>{fn t(&self,s:[u8;1]);} struct K<const N:usize={1+1}>; const fn two()->usize{2} trait Dn<const N:usize,const M:usize={two()}>{fn a(&self)->[u8;M];}" };
+    t.row("fn f<T:TF<u8,1>>(t:T){g(t)} fn g<T:TF<u8>>(t:T){}", null);
+    t.row("fn f<T:TF<u8,2>>(t:T){g(t)} fn g<T:TF<u8>>(t:T){}", true);
+    t.row("fn f(k:K)->K<2>{k}", null);
+    t.row("fn f(k:K)->K<3>{k}", true);
+    t.row("fn f<T:Dn<7>>(t:T)->[u8;2]{t.a()}", null);
+    t.row("fn f<T:Dn<7>>(t:T)->[u8;7]{t.a()}", true);
+    try t.end();
+}
+
+test "rust.body the opaque type of an alias has its value where `define_opaque` says" {
+    const lib = " #[lang=\"sized\"] trait Z{} #[lang=\"copy\"] trait Cp{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"tuple_trait\"] trait Tu{} struct M<'a,F>(&'a u8,F); fn m<F:FnOnce()->u8>(x:&u8,f:F)->M<'_,F>{M(x,f)} fn g()->u8{1}";
+    var t: Table = .{ .before = "#[rustc_builtin_macro(define_opaque)] macro define_opaque($t:tt){} ", .after = lib };
+    t.row("#[define_opaque(L)] fn f(c:u8)->L{move||c} type L=impl (FnOnce()->u8)+Cp;", null);
+    t.row("#[define_opaque(L)] fn f(c:u8)->L{g} type L=impl FnOnce()->u8;", null);
+    t.row("#[define_opaque(L)] fn f(c:u8)->L{||true} type L=impl FnOnce()->u8;", true);
+    t.row("fn f(c:u8)->L{g} type L=impl FnOnce()->u8;", true);
+    t.row("#[define_opaque(K)] fn f(c:u8)->L{g} type L=impl FnOnce()->u8; type K=impl FnOnce()->u8;", true);
+    t.row("#[define_opaque(L)] fn f<'a>(c:&'a u8)->L<'a>{M(c,g)} type L<'a>=M<'a,impl FnOnce()->u8>;", null);
+    t.row("#[define_opaque(L)] fn f(c:&u8)->L<'_>{m(c,g)} type L<'a>=M<'a,impl FnOnce()->u8>;", null);
+    t.row("#[define_opaque(L)] fn f(c:&u8)->L<'_>{m(c,1u8)} type L<'a>=M<'a,impl FnOnce()->u8>;", true);
+    t.row("fn f(c:&u8){#[define_opaque(L)] fn h(c:&u8)->L<'_>{m(c,g)} h(c);} type L<'a>=M<'a,impl FnOnce()->u8>;", null);
+    try t.end();
+}

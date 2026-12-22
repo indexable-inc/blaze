@@ -75,6 +75,15 @@ pub fn definer(q: anytype, def: Def) ?Def {
     return at;
 }
 
+/// Whether the body of `owner` gives the opaque type `def` its value.
+pub fn defines(q: anytype, owner: Def, def: Def) bool {
+    const at = definer(q, def) orelse return false;
+    if (at == owner) return true;
+    if (comptime !@hasDecl(@import("std").meta.Child(@TypeOf(q)), "definesOpaque")) return false;
+    if (q.kind(at) != .type_alias) return false;
+    return @import("std").mem.indexOfScalar(Def, q.definesOpaque(owner), at) != null;
+}
+
 /// The arguments of `def` itself. Those of a method or a hidden region can go on after them.
 pub fn front(q: anytype, ts: ty.Types, def: Def, args: ty.List) !ty.List {
     const all = ts.items(args);
