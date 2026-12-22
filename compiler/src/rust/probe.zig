@@ -216,6 +216,11 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     }
     if (args.len == 4 and eql(args[0], "--print") and eql(args[1], "target-features") and eql(args[2], "--target"))
         return .{ .stdout = try a.dupe(u8, try targetFeatures(args[3])) };
+    // The oldest macOS that rustc makes programs for when nothing asks for another.
+    if (args.len == 3 and eql(args[0], "--print=deployment-target") and eql(args[1], "--target")) {
+        if (!eql(args[2], "aarch64-apple-darwin")) return error.UnsupportedProbeTarget;
+        return .{ .stdout = try a.dupe(u8, "MACOSX_DEPLOYMENT_TARGET=11.0\n") };
+    }
     var show_version = false;
     var verbose = false;
     for (args) |arg| {
@@ -490,6 +495,9 @@ test "rust.host compiler probe reports pinned identity and checks stdin through 
     defer a.free(listed);
     try t.expect(std.mem.startsWith(u8, listed, "Features supported by rustc for this target:\n    aes "));
     try t.expectError(error.UnsupportedProbeTarget, run(a, &.{ "--print", "target-features", "--target", "riscv64gc-unknown-linux-gnu" }, ctx));
+    const oldest = (try run(a, &.{ "--print=deployment-target", "--target", "aarch64-apple-darwin" }, ctx)).stdout;
+    defer a.free(oldest);
+    try t.expectEqualStrings("MACOSX_DEPLOYMENT_TARGET=11.0\n", oldest);
     const verbose = (try run(a, &.{"-vV"}, ctx)).stdout;
     defer a.free(verbose);
     try t.expect(std.mem.find(u8, verbose, "host: host\n") != null);
