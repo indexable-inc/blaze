@@ -534,6 +534,12 @@ pub fn record(c: anytype, e: Expr, p: *const hir.Path) !?T {
     return known;
 }
 
+/// The type before the last name of a path that starts at a trait, such as `<T as Tr>::Kind::A`.
+pub fn before(c: anytype, e: Expr, p: *const hir.Path) !Base {
+    const found = try chain(c, e, p, p.rest[0 .. p.rest.len - 1]);
+    return .{ .raw = found.raw, .ty = try calls.known(c, try calls.deferProjections(c, e, found.ty)) };
+}
+
 /// The type that `names` lead to from the base of `p`. For a value they are all segments but the last.
 fn chain(c: anytype, e: Expr, p: *const hir.Path, names: []const ids.Symbol) !Base {
     if (comptime !@hasField(@TypeOf(c.q.*), "projection")) return error.ProjectionFacts;

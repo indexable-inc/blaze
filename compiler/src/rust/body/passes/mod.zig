@@ -517,7 +517,13 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
         }
     }
     if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "lang")) for (b.pats, 0..) |n, i| {
-        if ((n != .value and n != .path) or !patterns.textual(ts, t.pat_ty[i])) continue;
+        if (n != .value and n != .path) continue;
+        if (!patterns.textual(ts, t.pat_ty[i])) {
+            if (ts.tag(t.pat_ty[i]) == .prim) continue;
+            const e = patterns.compared(b, t, i) orelse continue;
+            const v = try patterns.Constants.value(ts, b, t, q, e) orelse continue;
+            if (!try patterns.spells(ts, v, 0)) continue;
+        }
         if (try constCall(c, .{ .item = try @import("../check/operator.zig").textual(ts, q) })) break;
         // The pattern may stand in a part that no constant reaches.
         if (std.mem.indexOfScalar(bool, parts, false) != null) return error.GapClosureTextPattern;
@@ -607,6 +613,10 @@ test "rust.body call safety, constness and visibility use different facts" {
 
         pub fn signature(f: *@This(), d: ids.Def) query.Error!query.Signature {
             return f.sigs[d.index];
+        }
+
+        pub fn name(_: *@This(), _: ids.Def) ids.Symbol {
+            return .empty;
         }
 
         pub fn parent(_: *@This(), _: ids.Def) ?ids.Def {
