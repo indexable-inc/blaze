@@ -177,7 +177,7 @@ pub const Result = struct {
         const scripted = if (m.package.build) |script| script.len != 0 else try hasFile(io, try path.join(a, &.{ pkg.root, "build.rs" }));
         if (scripted) try self.count(keep, "gap: build outputs");
         try self.report(keep, c);
-        if (queries and session == null) try items.score(frontend, keep, &.{self});
+        if (queries and session == null) try items.score(frontend, keep, std.heap.smp_allocator, &.{self});
     }
 
     fn report(self: *Result, keep: A, c: *const names.Crate) !void {
@@ -271,7 +271,7 @@ const Ordered = struct {
         for (g.results) |*r| if (r.ns == 0) {
             r.failed = error.OutsideDependencyPlan;
         };
-        if (queries) try items.score(&g.frontend, a, targets[0..g.frontend.crates.items.len]);
+        if (queries) try items.score(&g.frontend, a, std.heap.smp_allocator, targets[0..g.frontend.crates.items.len]);
         return g.frontend.crates.items;
     }
 
@@ -298,7 +298,7 @@ const Ordered = struct {
             for (g.crates, results) |opt, *r| if (opt) |c| {
                 by_id[@backingInt(c.options.id)] = r;
             };
-            try items.score(&g.frontend, a, by_id);
+            try items.score(&g.frontend, a, std.heap.smp_allocator, by_id);
         }
         return g.frontend.crates.items;
     }
@@ -314,6 +314,7 @@ const Lane = struct {
     base: ?*const Database = null,
     scratch: std.heap.ArenaAllocator,
     keep: std.heap.ArenaAllocator,
+    registry: std.heap.ArenaAllocator,
     cache: ?graph.Cache = null,
     libraries: []const *const names.Crate = &.{},
     unlocked: bool = false,
@@ -323,6 +324,10 @@ const Lane = struct {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
         const cache = &l.cache.?;
+        if (l.registry.queryCapacity() > 64 << 20) {
+            _ = l.registry.reset(.free_all);
+            cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
+        }
         const units = try graph.plan(a, cache, pkg.root, .{ .use_lock = !l.unlocked });
         const root = try libraryUnit(units, pkg.root);
         var plan = try Session.Plan.init(a, units, root);
@@ -353,7 +358,7 @@ const Lane = struct {
                 const targets = try a.alloc(?*Result, frontend.crates.items.len);
                 @memset(targets, null);
                 targets[targets.len - 1] = r;
-                try items.score(&frontend, keep, targets);
+                try items.score(&frontend, keep, l.scratch.child_allocator, targets);
             }
         }
     }
@@ -410,7 +415,12 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
     return runStage(a, io, roots, top, names_root, jobs, unlocked, false, false, w);
 }
 
-pub fn runStage(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, jobs: u32, unlocked: bool, queries: bool, failures: bool, w: *Io.Writer) !u8 {
+pub fn runStage(_: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, jobs: u32, unlocked: bool, queries: bool, failures: bool, w: *Io.Writer) !u8 {
+    var budget = items.Budget.init(std.heap.smp_allocator, 6_000_000_000);
+    const backing = budget.allocator();
+    var arena = std.heap.ArenaAllocator.init(backing);
+    defer arena.deinit();
+    const a = arena.allocator();
     var packages: std.ArrayList(Package) = .empty;
     var corpus: ?[]const u8 = null;
     if (roots.len == 1 or names_root != null) {
@@ -437,7 +447,7 @@ pub fn runStage(a: A, io: Io, roots: []const []const u8, top: usize, names_root:
 
     var lib_packages: std.ArrayList(Package) = .empty;
     const shared = try a.create(names.Symbols);
-    try shared.init(std.heap.smp_allocator);
+    try shared.init(backing);
     defer shared.deinit();
     var libraries: std.ArrayList(*const names.Crate) = .empty;
     const ordered = names_root != null and corpus == null;
@@ -479,16 +489,17 @@ pub fn runStage(a: A, io: Io, roots: []const []const u8, top: usize, names_root:
     const lease = try pool.acquirePool(io, jobs);
     defer lease.release();
     const lanes = try a.alloc(Lane, if (ordered) 1 else lease.pool.threadCount());
-    for (lanes) |*lane| lane.* = .{ .queries = queries, .scratch = .init(std.heap.smp_allocator), .keep = .init(std.heap.smp_allocator) };
+    for (lanes) |*lane| lane.* = .{ .queries = queries, .scratch = .init(backing), .keep = .init(backing), .registry = .init(backing) };
     if (corpus) |dir| for (lanes) |*lane| {
         lane.unlocked = unlocked;
         lane.libraries = libraries.items;
         lane.base = prefix;
-        lane.cache = .{ .a = lane.keep.allocator(), .io = io, .src_dir = packages.items[0].base, .index_dir = try path.join(a, &.{ dir, "index" }) };
+        lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = packages.items[0].base, .index_dir = try path.join(a, &.{ dir, "index" }) };
     };
     defer for (lanes) |*lane| {
         lane.scratch.deinit();
         lane.keep.deinit();
+        lane.registry.deinit();
     };
     const results = try a.alloc(Result, packages.items.len);
     const batch: Batch = .{ .io = io, .packages = packages.items, .results = results, .lanes = lanes };
@@ -504,7 +515,7 @@ pub fn runStage(a: A, io: Io, roots: []const []const u8, top: usize, names_root:
     var measured: usize = 0;
     var sum: Result = .{};
     for (packages.items, results) |pkg, *r| {
-        if (r.failed) |err| try r.count(a, @errorName(err));
+        if (r.failed) |err| try r.count(a, if (err == error.OutOfMemory and budget.exceeded()) "CorpusMemoryLimit" else @errorName(err));
         if (queries) {
             r.total = r.definitions;
             r.resolved = r.answered;
