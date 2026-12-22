@@ -25,6 +25,7 @@ if [ "$pool" = ladder ]; then
   exec zig-out/bin/blaze-ladder-dev "$@"
 fi
 "$(dirname "$0")/mains"
+"$(dirname "$0")/zig-trim"
 export ZIG_SLOT=1
 # Everyone waits for the scoring build, whose code generation is one thread: the rest yields to it.
 yield=10; [ "$pool" = optimised ] && yield=0
