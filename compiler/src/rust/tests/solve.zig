@@ -961,6 +961,11 @@ test "rust.items the sealed traits of integers and function pointers keep impls 
     var table: Table = .{ .before = defs };
     for (cases) |case| table.items(case[0], case[1]);
     try table.end();
+    var literal: Table = .{ .after = " " ++ defs ++ "impl Copy for u8{} trait Of<T>{fn of(x:T)->Self;} impl<T> Of<T> for T{fn of(x:T)->T{x}} impl<S:Copy,D:If<S>> Of<S> for D{fn of(x:S)->D{loop{}}} trait To<T>{fn to(self)->T;} impl<T,U:Of<T>> To<U> for T{fn to(self)->U{loop{}}}" };
+    literal.row("fn f()->u8{0.to()}", null);
+    literal.row("fn f(x:u3)->u16{x.to()} impl Copy for u3{}", null);
+    literal.row("fn f(x:u8)->u16{x.to()}", true);
+    try literal.end();
 }
 
 // Methods of axum, clap and hybrid-array, with every trait and bound on their paths. rustc accepts and

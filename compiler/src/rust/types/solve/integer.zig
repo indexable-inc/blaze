@@ -63,6 +63,9 @@ pub fn decide(ts: ty.Types, lang: ?LangItem, args: []const ty.Term) ?Status {
                 s.* = .of(k);
                 if (s.* == null and (!open(ts, arg) or (k == .infer and k.infer.kind == .float))) return .no;
             }
+            // A literal has a standard type unless something names another: `let x: u8 = 0.into()` has one
+            // impl, that of `T` for `T`.
+            for (keys, 0..) |k, i| if (k == .infer and k.infer.kind == .int) if (shapes[1 - i]) |other| if (!other.arbitrary) return .no;
             const to = shapes[0] orelse return .ambiguous;
             const from = shapes[1] orelse return .ambiguous;
             if (!to.arbitrary and !from.arbitrary) return .no;
@@ -93,6 +96,7 @@ test "rust.types.solve integer traits compare ranges on every target" {
     const @"u24" = try wide(ts, false, 24);
     const param = try ts.make(.{ .param = .{ .index = 0, .name = .empty } });
     const fresh = try ts.make(.{ .infer = .{ .id = 0, .kind = .general } });
+    const literal = try ts.make(.{ .infer = .{ .id = 1, .kind = .int } });
     const Case = struct { ty.Term, ty.Term, Status, Status };
     for ([_]Case{
         .{ .prim(.u16), @"u3", .yes, .no },
@@ -108,6 +112,8 @@ test "rust.types.solve integer traits compare ranges on every target" {
         .{ param, param, .no, .no },
         .{ param, @"u3", .no, .no },
         .{ fresh, @"u3", .ambiguous, .ambiguous },
+        .{ .prim(.u8), literal, .no, .no },
+        .{ @"u24", literal, .ambiguous, .ambiguous },
     }) |case| {
         try t.expectEqual(case[2], decide(ts, .int_from, &.{ case[0], case[1] }));
         try t.expectEqual(case[3], decide(ts, .int_try_from, &.{ case[0], case[1] }));
