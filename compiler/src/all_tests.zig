@@ -196,6 +196,7 @@ comptime {
     _ = @import("rust/tests/body/pattern.zig");
     _ = @import("rust/tests/body/scope.zig");
     _ = @import("rust/tests/body/source.zig");
+    _ = @import("rust/tests/code/dispatch.zig");
     _ = @import("rust/tests/comptime.zig");
     _ = @import("rust/tests/convention.zig");
     _ = @import("rust/tests/effects.zig");
@@ -214,6 +215,8 @@ comptime {
     _ = @import("rust/tests/linear.zig");
     _ = @import("rust/tests/mono.zig");
     _ = @import("rust/tests/mono/callable.zig");
+    _ = @import("rust/tests/mono/coerce.zig");
+    _ = @import("rust/tests/mono/dispatch.zig");
     _ = @import("rust/tests/mono/intrinsics.zig");
     _ = @import("rust/tests/mono/vectors.zig");
     _ = @import("rust/tests/programs.zig");

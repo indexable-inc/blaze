@@ -588,6 +588,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             } else {
                 var q = db.worker(a, 0);
                 q.query_scratch = backing;
+                defer @import("../rust/body/mod.zig").stored.release(&q);
                 q.buildIndex() catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     error.Reported, error.Cycle => if (!db.indexed) return error.IncompleteLibraryIndex,

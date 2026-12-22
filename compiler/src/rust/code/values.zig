@@ -239,7 +239,7 @@ pub fn transmute(c: *C, dest: places.Slot, op: g.Operand) !void {
     try put(c, dest, if (class == .memory) .{ .memory = base } else try load(c, dest.t, base));
 }
 
-fn unitType(size: u64) !ssa.IrType {
+pub fn unitType(size: u64) !ssa.IrType {
     return switch (size) {
         1 => .u8,
         2 => .u16,
@@ -250,59 +250,50 @@ fn unitType(size: u64) !ssa.IrType {
 }
 
 /// Whether one access moves the whole value.
-fn single(c: *C, t: ty.Ty, info: layout.Layout) !bool {
-    return !composite(c.ts, t) and try classify(c.ts, c.records, t) == .word and info.size <= info.alignment;
+fn single(c: *C, t: ty.Ty, info: layout.Layout, aligned: bool) !bool {
+    return (aligned or info.size == 1) and !composite(c.ts, t) and try classify(c.ts, c.records, t) == .word and info.size <= info.alignment;
 }
 
-/// The aligned accesses that together cover a volatile value.
-const Units = struct {
-    size: u32,
-    count: u64,
-    type: ssa.IrType,
-    fn of(info: layout.Layout) !Units {
-        const size = @min(info.alignment, 8);
-        if (info.size / size > 64) return error.GapVolatileSize;
-        return .{ .size = size, .count = info.size / size, .type = try unitType(size) };
+/// Moves a volatile value in the widest units that its address allows.
+fn moveVolatile(c: *C, to: V, from: V, info: layout.Layout, aligned: bool) !void {
+    const b = c.b;
+    const unit: u8 = if (aligned) @intCast(@min(info.alignment, 8)) else 1;
+    if (info.size / unit > 16) return arrays.transferBytes(c, to, unit, try b.constU64(info.size), .{ .copy = from }, .{ .ascending = true, .each = true });
+    const t = try unitType(unit);
+    var i: u64 = 0;
+    while (i < info.size) : (i += unit) {
+        const at = try b.constU64(i);
+        try b.atomicStore(t, try b.add(to, at), try b.atomicLoad(t, try b.add(from, at)));
     }
-};
+}
 
 /// An ordered access is the one kind that no pass removes, repeats, splits or merges.
-pub fn readVolatile(c: *C, dest: places.Slot, ptr: V) !void {
+pub fn readVolatile(c: *C, dest: places.Slot, ptr: V, aligned: bool) !void {
     const info = try layoutOf(c.ts, c.records, dest.t);
     if (info.size == 0) return;
     const b = c.b;
-    if (try single(c, dest.t, info)) {
+    if (try single(c, dest.t, info, aligned)) {
         const unit = try unitType(info.size);
         const v = try atomic.widen(b, unit, try b.atomicLoad(unit, ptr));
         return dest.put(c, try floats.bits(b, v, floats.kind(dest.t) orelse .u64));
     }
-    const units: Units = try .of(info);
     const temp = try reserve(c, info);
-    for (0..units.count) |i| {
-        const at: u32 = @intCast(i * units.size);
-        const v = try b.atomicLoad(units.type, try b.add(ptr, try b.constU64(at)));
-        try (places.Home{ .base = temp, .offset = at, .size = @intCast(units.size) }).store(b, v);
-    }
+    try moveVolatile(c, temp, ptr, info, aligned);
     try put(c, dest, if (try classify(c.ts, c.records, dest.t) == .memory) .{ .memory = temp } else try load(c, dest.t, temp));
 }
 
-pub fn writeVolatile(c: *C, t: ty.Ty, ptr: V, op: g.Operand) !void {
+pub fn writeVolatile(c: *C, t: ty.Ty, ptr: V, op: g.Operand, aligned: bool) !void {
     const info = try layoutOf(c.ts, c.records, t);
     const value = try read(c, op);
     if (info.size == 0) return;
     const b = c.b;
-    if (try single(c, t, info)) return b.atomicStore(try unitType(info.size), ptr, if (floats.kind(t) != null) try floats.bits(b, value.word, .u64) else value.word);
-    const units: Units = try .of(info);
+    if (try single(c, t, info, aligned)) return b.atomicStore(try unitType(info.size), ptr, if (floats.kind(t) != null) try floats.bits(b, value.word, .u64) else value.word);
     const base = if (value == .memory) value.memory else blk: {
         const temp = try reserve(c, info);
         try store(c, t, temp, 0, value);
         break :blk temp;
     };
-    for (0..units.count) |i| {
-        const at: u32 = @intCast(i * units.size);
-        const v = try (places.Home{ .base = base, .offset = at, .size = @intCast(units.size) }).load(b);
-        try b.atomicStore(units.type, try b.add(ptr, try b.constU64(at)), v);
-    }
+    try moveVolatile(c, ptr, base, info, aligned);
 }
 
 pub fn reserve(c: *C, info: layout.Layout) !V {

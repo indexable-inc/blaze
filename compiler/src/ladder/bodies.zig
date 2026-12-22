@@ -40,6 +40,11 @@ pub const Counts = struct {
         }
     }
 
+    fn record(self: *Counts, keep: A, d: rust.ids.Def, reason: Str, x: Example) !void {
+        const line = x.text[0 .. std.mem.indexOfScalar(u8, x.text, '\n') orelse x.text.len];
+        try self.every.append(keep, try std.fmt.allocPrint(keep, "{x:0>12} {s} {s}:{d}: {s} [{s} / {s}]", .{ d.raw(), reason, x.path, x.line, line, x.left, x.right }));
+    }
+
     fn note(self: *Counts, keep: A, reason: Str, x: Example) !void {
         return self.noteMany(keep, reason, 1, x);
     }
@@ -117,6 +122,7 @@ const names = @import("names.zig");
 const Str = []const u8;
 const Cache = @import("../rust/types/solve/root.zig").Cache;
 const DB = rust.session.Database;
+const Fault = body.stored.Checked.Fault;
 const Team = @import("team.zig").Team;
 const Keys = @import("keys.zig").Keys;
 const ledger = @import("ledger.zig");
@@ -137,12 +143,6 @@ pub const Example = struct {
         return std.mem.lessThan(u8, x.path, y.path);
     }
 };
-
-fn label(a: A, ts: ty.Types, q: *DB.Worker, t: ty.Term) !Str {
-    var out = std.Io.Writer.Allocating.init(a);
-    rust.types.show.write(&out.writer, ts, q, t) catch return error.OutOfMemory;
-    return out.written();
-}
 
 // Expanded bodies have no source-byte throughput. Report the outer call site
 // without counting the invocation once per generated definition.
@@ -225,9 +225,9 @@ const Lane = struct {
         const prior = l.q.faults.items.len;
         const typed = r.flow.typed;
         const ts: ty.Types = .{ .global = db.types.global, .local = &l.local };
-        var fault: ?rust.typed.Fault = null;
+        var fault: ?Fault = null;
         var mark: ledger.Mark = .wrong;
-        const reason = one(&fault, l.scratch.allocator(), ts, &l.q, root, target.def, &l.cache, r, target.x, target.is_fn, flow) catch |err| switch (err) {
+        const reason = one(&fault, l.scratch.allocator(), ts, &l.q, target.def, &l.cache, r, target.x, target.is_fn, flow) catch |err| switch (err) {
             error.OutOfMemory => return err,
             // Without a fault of its own, the query met something that was refused before.
             error.Reported, error.Cycle => if (l.q.faults.items.len > prior) blk: {
@@ -268,8 +268,8 @@ const Lane = struct {
         const place = root.row(target.def).place;
         var sample = if (fault) |f| try excerpt(root, f.origin.place, null, target.x) else if (target.x.line != 0) target.x else try excerpt(root, place, null, target.x);
         if (fault) |f| {
-            if (f.a != ty.Term.err) sample.left = try label(l.scratch.allocator(), ts, &l.q, f.a);
-            if (sample.left.len != 0 and f.b != ty.Term.err) sample.right = try label(l.scratch.allocator(), ts, &l.q, f.b);
+            sample.left = f.left;
+            if (f.left.len != 0) sample.right = f.right;
         }
         try r.bodies.note(keep, reason, sample);
         if (sample.left.len != 0) row.detail = try std.fmt.allocPrint(keep, "{s} [{s} / {s}]", .{ row.detail, sample.left, sample.right });
@@ -314,6 +314,7 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
     const lanes = try files.allocator().alloc(Lane, team.size());
     var ready: usize = 0;
     defer for (lanes[0..ready]) |*l| {
+        body.stored.release(&l.q);
         l.local.deinit();
         l.scratch.deinit();
         l.notes.deinit();
@@ -343,22 +344,29 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
     }
 }
 
-fn one(fault: *?rust.typed.Fault, a: A, ts: ty.Types, q: *DB.Worker, root: *const rust.names.Crate, d: rust.ids.Def, cache: *Cache, r: *names.Result, x: Example, is_fn: bool, flow: bool) !?Str {
+fn one(fault: *?Fault, a: A, ts: ty.Types, q: *DB.Worker, d: rust.ids.Def, cache: *Cache, r: *names.Result, x: Example, is_fn: bool, flow: bool) !?Str {
     const start = now();
-    var h: rust.hir.Body = undefined;
-    const t = blk: {
+    const prior = q.faults.items.len;
+    const found = blk: {
         const meter = Meter.start(.thread);
         defer {
             r.bodies.ns += now() - start;
             r.bodies.instructions += meter.spent();
         }
-        h = try body.lower(a, root, d, root.symbols);
-        break :blk try body.checkCached(a, ts, q, &h, root.options.edition, cache);
+        // Cheap when something else needed this body first.
+        break :blk try body.stored.checked(q, d);
     };
-    if (t.faults.len != 0) {
-        fault.* = t.faults[0];
-        return @tagName(t.faults[0].code);
-    }
+    const checked = switch (found.*) {
+        .body => |*b| b,
+        .fault => |f| {
+            fault.* = f;
+            return @tagName(f.code);
+        },
+        .refused => |x| {
+            try x.recall(q, prior);
+            return x.err;
+        },
+    };
     if (is_fn) {
         r.bodies.checked += 1;
         r.bodies.checked_no_call += @intFromBool(!x.calls);
@@ -368,7 +376,7 @@ fn one(fault: *?rust.typed.Fault, a: A, ts: ty.Types, q: *DB.Worker, root: *cons
             r.bodies.lines += x.lines;
         }
     } else r.bodies.initialized += 1;
-    if (flow) return r.flow.lower(a, ts, q, cache, d, &h, &t);
+    if (flow) return r.flow.lower(a, ts, q, cache, d, &checked.h, &checked.t);
     return null;
 }
 
@@ -420,4 +428,59 @@ test "rust.body rust.session body and flow measurements share one database and s
     try t.expectEqual(1, r.flow.done());
     try t.expectEqual(1, r.rows.bad.items.len);
     try t.expectEqualDeep(ledger.Row{ .key = keys.made[0].?[2], .rung = .bodies, .mark = .wrong, .path = "sample::bad", .reason = "mismatched_types", .file = "lib.rs", .line = 3, .detail = "42u8 [u8 / bool]" }, r.rows.bad.items[0]);
+}
+
+test "rust.body rust.mono scores, closures and instances check each body once" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Source = struct {
+        fn read(_: A, _: Str) !Str {
+            return
+            \\#![no_core]
+            \\#[lang="sized"] trait Sized {}
+            \\#[lang="copy"] trait Copy {} impl Copy for i32 {}
+            \\const N: usize = 2;
+            \\fn pair(x: i32) -> [i32; N] { [x, x] }
+            \\fn id<T>(x: T) -> T { x }
+            \\fn capture(y: i32) -> i32 { let f = move || y; y }
+            \\fn first() -> i32 { id(1); id(2) }
+            \\fn second() -> bool { first(); id(true) }
+            ;
+        }
+    };
+    var session = try rust.session.Session.init(a, &.{});
+    const root = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = Source.read, .edition = .rust2021 });
+    try t.expectEqual(0, root.faults().len);
+    var db = try session.queries(1);
+    var worker = db.worker(a, 0);
+    try worker.buildIndex();
+    var r: names.Result = .{};
+    var keys = try Keys.init(a, db.crates, &.{});
+    try keys.make(0);
+    try score(&session, &db, a, t.allocator, &.{&r}, true, .{}, &keys);
+    errdefer for (r.rows.bad.items) |row| std.debug.print("{s}: {s}\n", .{ row.path, row.reason });
+    try t.expectEqual(6, r.bodies.done());
+    var asked: usize = 0;
+    for (0..root.rows.len) |i| {
+        const d = try rust.ids.Def.init(root.options.id, @intCast(i));
+        if (worker.kind(d) == .fn_) asked += (try worker.closures(d)).len;
+    }
+    try t.expectEqual(1, asked);
+    var out: rust.mono.Product = .{};
+    var coverage: rust.mono.Coverage = .{ .root = root.options.id };
+    try rust.mono.fromDatabase(a, &db, root, null, &out, .{ .backing = t.allocator, .coverage = &coverage });
+    try t.expect(coverage.done.items.len != 0);
+    for (db.checks, 0..) |*n, i| {
+        const d = try rust.ids.Def.init(root.options.id, @intCast(i));
+        errdefer std.debug.print("{t} {d}\n", .{ worker.kind(d), i });
+        // Only a constant that something needs is checked.
+        if (worker.kind(d) == .anon_const and n.load(.monotonic) == 0) continue;
+        const expected: u32 = switch (worker.kind(d)) {
+            .fn_, .const_, .anon_const => 1,
+            else => 0,
+        };
+        try t.expectEqual(expected, n.load(.monotonic));
+    }
 }

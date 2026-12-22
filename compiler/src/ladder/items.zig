@@ -60,11 +60,14 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
     const start = now();
     const meter = Meter.start(if (team.pool == null) .thread else .process);
     const lanes = try s.a.alloc(Lane, team.size());
+    var ready: usize = 0;
+    defer for (lanes[0..ready]) |*l| rust.body.stored.release(&l.q);
     for (lanes, 0..) |*l, i| {
         l.* = .{ .q = undefined, .answers = .init(s.a), .answered = try s.a.alloc(usize, targets.len) };
         @memset(l.answered, 0);
         l.q = db.worker(l.answers.allocator(), @intCast(i));
         l.q.query_scratch = backing;
+        ready += 1;
     }
     lanes[0].q.buildIndex() catch |err| switch (err) {
         error.OutOfMemory => return err,

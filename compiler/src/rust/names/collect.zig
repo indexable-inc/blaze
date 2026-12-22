@@ -260,6 +260,7 @@ const Walk = struct {
                 const root = c.ast(file.buffer).as(.root, file.node);
                 const inner = try attrs.read(c, file, root.attrs) orelse return c.inactive.put(c.a, p, {});
                 m.macro_use = m.macro_use or inner.macro_use;
+                if (inner.stability != .inherited) m.stability = inner.stability;
                 module_buf = file.buffer;
                 module_items = root.items;
             }

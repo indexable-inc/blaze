@@ -1,0 +1,284 @@
+//! The one home of a checked body. A definition is lowered and checked once per database;
+//! the bodies rung, closure signatures, borrow checking and instances all read that result.
+//!
+//! What a result depends on, and so what a key that outlives the database has to hold:
+//! - the definition's syntax after expansion, with every name in it resolved. This includes the
+//!   anonymous constants inside, which are checked with it, and the traits in scope at each block;
+//! - the edition of its crate;
+//! - each item answer the check read, by (definition, topic): `types/cache.zig` answers them all;
+//! - each lookup in the impl index, by its key and not by what it found: a new impl changes an
+//!   answer that was empty;
+//! - the value of each constant that a type names, and so the bodies that evaluation read;
+//! - `obligations`, which is set for the whole database.
+//! Nothing records these reads yet. Until something does, a result is valid for its database only,
+//! where none of them can change. Terms and symbols are ids of the session's interners.
+const std = @import("std");
+const hir = @import("hir.zig");
+const typed = @import("typed.zig");
+const ids = @import("../ids.zig");
+const ty = @import("../types/ty.zig");
+const query = @import("../types/query.zig");
+const show = @import("../types/show.zig");
+const memo = @import("../types/cache.zig");
+const Def = ids.Def;
+const Closure = @import("../items/signature.zig").Closure;
+const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
+const Solved = @import("../types/solve/root.zig").Cache;
+const lower = @import("lower/mod.zig").lower;
+const checkCached = @import("check/mod.zig").checkCached;
+const A = std.mem.Allocator;
+const Str = []const u8;
+
+pub const Checked = union(enum) {
+    body: Body,
+    /// The program is wrong here, or uses something the checker has no support for.
+    fault: Fault,
+    refused: Refused,
+
+    /// `ty_nodes` and `capabilities` are empty: only the check reads them.
+    pub const Body = struct { h: hir.Body, t: typed.Typed };
+    /// `typed.Fault` with its types as text, because they can name variables of the check.
+    pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool };
+    pub const Refused = struct {
+        err: anyerror,
+        /// The first fault that a query reported during the check.
+        cause: ?memo.Fault,
+
+        /// Reports the cause again, unless this read ran the check and so has just reported it.
+        /// `prior` is the number of faults before the read.
+        pub fn recall(r: Refused, q: *Worker, prior: usize) A.Error!void {
+            if (q.faults.items.len == prior) if (r.cause) |f| try q.faults.append(q.a, f);
+        }
+
+        /// For a caller that shows every fault of the worker: the cause is among them once.
+        pub fn list(r: Refused, q: *Worker) A.Error!void {
+            const cause = r.cause orelse return;
+            for (q.faults.items) |f| if (f.def == cause.def and f.state == cause.state and std.mem.eql(u8, f.reason, cause.reason)) return;
+            try q.faults.append(q.a, cause);
+        }
+    };
+};
+
+/// `error.Cycle` when the check of `d` is what asks.
+pub fn checked(q: *Worker, d: Def) query.Error!*const Checked {
+    return @ptrCast(@alignCast(try q.checked(d)));
+}
+
+/// Memory that a worker's checks share. A check can need the value of a constant, whose body is
+/// checked meanwhile, so it is emptied only between outermost checks.
+const Room = struct {
+    solved: Solved,
+    arena: std.heap.ArenaAllocator,
+    local: ty.Types.Local,
+    depth: u32,
+
+    fn enter(q: *Worker) A.Error!*Room {
+        const room: *Room = if (q.checker) |known| @ptrCast(@alignCast(known)) else new: {
+            const backing = q.query_scratch orelse q.a;
+            const room = try q.a.create(Room);
+            room.solved = .{};
+            room.arena = .init(backing);
+            room.depth = 0;
+            try room.local.init(backing);
+            q.checker = room;
+            break :new room;
+        };
+        if (room.depth == 0) {
+            _ = room.arena.reset(.{ .retain_with_limit = 1 << 20 });
+            // Emptying the interner writes its whole directory, so it happens rarely.
+            if (room.local.next_chunk.load(.monotonic) > 64) {
+                const backing = room.local.allocator();
+                room.local.deinit();
+                room.local.init(backing) catch |err| {
+                    room.arena.deinit();
+                    q.checker = null;
+                    return err;
+                };
+            }
+        }
+        room.depth += 1;
+        return room;
+    }
+};
+
+/// Frees what the worker's checks used. Results stay.
+pub fn release(q: *Worker) void {
+    const room: *Room = @ptrCast(@alignCast(q.checker orelse return));
+    std.debug.assert(room.depth == 0);
+    room.arena.deinit();
+    room.local.deinit();
+    q.checker = null;
+}
+
+/// Computes the answer of the topic `checked`.
+pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
+    if (@import("builtin").is_test) _ = q.db.checks[q.db.offsets[d.crate] + d.index].fetchAdd(1, .monotonic);
+    const room = try Room.enter(q);
+    defer room.depth -= 1;
+    // An outer check may have lent the worker its own interner.
+    const crate = q.current;
+    const terms = q.types;
+    defer {
+        q.current = crate;
+        q.types = terms;
+    }
+    q.current = d.owner();
+    q.types = q.db.types;
+    const prior = q.faults.items.len;
+    const cycles = q.cycles;
+    const ts: ty.Types = .{ .global = q.db.types.global, .local = &room.local };
+    const out = try q.a.create(Checked);
+    var final = true;
+    if (run(room.arena.allocator(), ts, q, d, &room.solved)) |b| {
+        if (b.t.faults.len == 0) {
+            // The room's interner is emptied, so a term of it must not get out.
+            if (!lent(b.t)) {
+                out.* = .{ .body = try pack(q.a, b) };
+            } else out.* = .{ .refused = .{ .err = error.GapUnsettledBody, .cause = null } };
+        } else {
+            const f = b.t.faults[0];
+            out.* = .{ .fault = .{ .origin = f.origin, .code = f.code, .left = try text(q, ts, f.a), .right = try text(q, ts, f.b), .name = f.name, .member = f.member } };
+            final = q.cycles == cycles;
+        }
+    } else |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        out.* = .{ .refused = .{ .err = err, .cause = if (q.faults.items.len > prior) q.faults.items[prior] else null } };
+        final = q.cycles == cycles and err != error.Cycle;
+    }
+    // A failure that met a cycle depends on where the cycle was entered, so it is not remembered.
+    return .{ .body = out, .final = final };
+}
+
+fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {
+    const home = q.db.crates[d.crate];
+    const h = try a.create(hir.Body);
+    h.* = try lower(a, home, d, home.symbols);
+    return .{ .h = h.*, .t = try checkCached(a, ts, q, h, home.options.edition, solved) };
+}
+
+fn text(q: *Worker, ts: ty.Types, t: ty.Term) A.Error!Str {
+    if (t == ty.Term.err) return "";
+    var out: std.Io.Writer.Allocating = .init(q.a);
+    defer out.deinit();
+    show.write(&out.writer, ts, q, t) catch return error.OutOfMemory;
+    return q.a.dupe(u8, out.written());
+}
+
+fn pack(a: A, b: Checked.Body) A.Error!Checked.Body {
+    var kept = b;
+    kept.h.ty_nodes = &.{};
+    kept.h.capabilities = &.{};
+    kept.t.ty_nodes = &.{};
+    return copy(a, kept);
+}
+
+/// Whether `v` names a term of the check's own interner.
+fn lent(v: anytype) bool {
+    const V = @TypeOf(v);
+    if (V == ty.Term) return @backingInt(v) & ty.local_bit != 0;
+    switch (@typeInfo(V)) {
+        .pointer => |p| {
+            if (comptime !terms(p.child)) return false;
+            if (p.size == .one) return lent(v.*);
+            for (v) |x| if (lent(x)) return true;
+            return false;
+        },
+        .optional => return if (v) |x| lent(x) else false,
+        .@"struct" => {
+            inline for (comptime std.meta.fieldNames(V)) |name| if (comptime terms(@FieldType(V, name))) {
+                if (lent(@field(v, name))) return true;
+            };
+            return false;
+        },
+        .@"union" => switch (v) {
+            inline else => |x| return if (comptime terms(@TypeOf(x))) lent(x) else false,
+        },
+        else => return false,
+    }
+}
+
+fn terms(comptime V: type) bool {
+    @setEvalBranchQuota(10_000);
+    if (V == ty.Term) return true;
+    switch (@typeInfo(V)) {
+        .pointer => |p| return terms(p.child),
+        .optional => |o| return terms(o.child),
+        .@"struct", .@"union" => {
+            inline for (comptime std.meta.fieldNames(V)) |name| if (terms(@FieldType(V, name))) return true;
+            return false;
+        },
+        else => return false,
+    }
+}
+
+/// Whether values of `V` hold memory of the check.
+fn points(comptime V: type) bool {
+    @setEvalBranchQuota(10_000);
+    switch (@typeInfo(V)) {
+        .pointer => return true,
+        .optional => |o| return points(o.child),
+        .array => |x| return points(x.child),
+        .@"struct", .@"union" => {
+            inline for (comptime std.meta.fieldNames(V)) |name| if (points(@FieldType(V, name))) return true;
+            return false;
+        },
+        else => return false,
+    }
+}
+
+/// The same value in memory of its own, without room to grow.
+fn copy(a: A, v: anytype) A.Error!@TypeOf(v) {
+    const V = @TypeOf(v);
+    if (comptime !points(V)) return v;
+    switch (@typeInfo(V)) {
+        .pointer => |p| switch (p.size) {
+            .slice => {
+                if (v.len == 0) return &.{};
+                const out = try a.dupe(p.child, v);
+                if (comptime points(p.child)) for (out) |*x| {
+                    x.* = try copy(a, x.*);
+                };
+                return out;
+            },
+            .one => {
+                const out = try a.create(p.child);
+                out.* = try copy(a, v.*);
+                return out;
+            },
+            else => @compileError("a stored body cannot hold " ++ @typeName(V)),
+        },
+        .optional => return if (v) |x| try copy(a, x) else null,
+        .array => {
+            var out = v;
+            for (&out) |*x| x.* = try copy(a, x.*);
+            return out;
+        },
+        .@"struct" => {
+            var out = v;
+            inline for (comptime std.meta.fieldNames(V)) |name| @field(out, name) = try copy(a, @field(v, name));
+            return out;
+        },
+        .@"union" => switch (v) {
+            inline else => |x, tag| return @unionInit(V, @tagName(tag), try copy(a, x)),
+        },
+        else => comptime unreachable,
+    }
+}
+
+/// What items ask about closures: only the checked body of their owner knows it.
+pub fn closures(q: *Worker, owner: Def) query.Error![]const Closure {
+    const body = switch ((try checked(q, owner)).*) {
+        .body => |*b| b,
+        .fault => |f| return q.report(owner, f.code.state(), @tagName(f.code)),
+        .refused => |r| return q.failed(owner, r.err),
+    };
+    const out = try q.a.alloc(Closure, body.t.closures.len);
+    for (body.t.closures, out) |cl, *slot| {
+        const args = try q.a.alloc(ty.Arg, cl.captures.len);
+        defer q.a.free(args);
+        for (cl.captures, args) |cap, *arg| arg.* = .of(.ty, cap.ty);
+        slot.* = .{ .def = cl.def, .value = .{ .kind = cl.kind, .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .has_self = false }, .captures = try q.db.types.list(args) } };
+    }
+    std.mem.sortUnstable(Closure, out, {}, Closure.before);
+    return out;
+}

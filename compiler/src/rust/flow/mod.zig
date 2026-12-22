@@ -8,6 +8,7 @@ const g = @import("graph.zig");
 pub const coroutine = @import("drops/coroutine.zig");
 pub const build = @import("build/mod.zig").build;
 pub const validate = @import("validate.zig").validate;
+pub const Part = @import("build/facts.zig").Part;
 pub const Destructors = @import("build/facts.zig").Destructors;
 pub const Fault = @import("fault.zig").Fault;
 const safe = @import("range/mod.zig");
@@ -21,13 +22,13 @@ pub fn run(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const typ
     return lower(a, ts, &b);
 }
 pub fn runWithItems(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, edition: ids.Edition, overflow: bool) !Result {
-    return family(a, ts, q, cache, h, t, output, edition, overflow, null);
+    return family(a, ts, q, cache, h, t, output, edition, overflow, null, .whole);
 }
-pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body)) !Result {
+pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part) !Result {
     if (t.faults.len != 0) return error.GapFaultedBody;
     var paid: Paid = .empty;
-    const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, if (t.outlives.len == 0) null else &paid);
-    if (out == .fault) return out;
+    const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, part, if (t.outlives.len == 0 or part == .instance) null else &paid);
+    if (out == .fault or part == .instance) return out;
     for (t.outlives) |o| {
         if (paid.contains(.{ .def = o.def, .need = o.need, .args = o.args })) continue;
         // An instance of a body can leave projections that the constraints resolve.
@@ -35,16 +36,22 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
         var table = types.infer.Table.init(a, ts);
         table.erased = true;
         var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
+        if (t.args == ty.List.no_args) {
+            var ignored: @import("build/facts.zig").Facts = .{};
+            solver.env = try @import("build/facts.zig").copyBounds(&ignored, a, ts, q, h.owner);
+        }
         var args = o.args;
         var need = o.need;
         const status = (try solver.normalize(if (need == .goal) &need.goal else &args)).status;
-        if (status != .yes or !paid.contains(.{ .def = o.def, .need = need, .args = args })) return error.GapOutlives;
+        // Nobody checks lifetimes that this ignored, unless they were checked in the generic body.
+        const unchecked = t.args == ty.List.no_args and table.owed.items.len != 0;
+        if (status != .yes or unchecked or !paid.contains(.{ .def = o.def, .need = need, .args = args })) return error.GapOutlives;
     }
     return out;
 }
-fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), paid: ?*Paid) !Result {
+fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, paid: ?*Paid) !Result {
     const overflow = checks or safe.proves(q, h.owner, edition);
-    if (t.closures.len != 0 and t.closures[0].def == h.owner) return @import("build/future.zig").family(a, ts, q, cache, h, t, declared, edition, overflow, children, paid);
+    if (t.closures.len != 0 and t.closures[0].def == h.owner) return @import("build/future.zig").family(a, ts, q, cache, h, t, declared, edition, overflow, children, part, paid);
     // A signature can still name its own binder here.
     const erased = try @import("../types/mod.zig").fold.erase(ts, declared);
     const output = if (t.opaque_defs.len == 0) erased else blk: {
@@ -58,6 +65,7 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
     };
     var facts = try @import("build/facts.zig").collect(a, ts, q, cache, h, t, output);
     facts.paid = paid;
+    facts.part = part;
     const b = try @import("build/mod.zig").withFacts(a, ts, h, t, output, edition, overflow, facts);
     const proved = switch (try safe.guard(a, ts, q, h.owner, edition, &b)) {
         .fault => |f| return .{ .fault = f },
@@ -87,37 +95,26 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
 pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !Result {
     try validate(built);
     const plan = try @import("linear.zig").plan(a, ts, built, facts);
+    // What an instance owes depends on its types, so this runs for each one.
     if (try @import("check/init.zig").check(a, ts, built, plan)) |f| return .{ .fault = f };
     const settled = try @import("teardown.zig").settle(a, built, plan.reached);
     const b = &settled;
-    for (b.statements, b.statement_origins) |st, o| {
-        if (st != .assign or st.assign.place.path.len == 0) continue;
-        const p = st.assign.place;
-        var t = b.locals[@backingInt(p.local)].ty;
-        var readonly = false;
-        for (b.projection(p)) |step| switch (step) {
-            .deref => switch (ts.get(t)) {
-                .ref => |v| {
-                    readonly = readonly or v.mutability == .not;
-                    t = v.ty;
-                },
-                // A raw pointer can be written wherever it is found.
-                .ptr => |v| {
-                    readonly = v.mutability == .not;
-                    t = v.ty;
-                },
-                .adt => t = try g.stepType(ts, t, step),
-                else => return error.GapDerefWrite,
-            },
-            .field => |f| t = f.ty,
-            .index => switch (ts.get(t)) {
-                inline .array, .slice => |v| t = v.elem,
-                else => return error.GapIndexWrite,
-            },
-            .constant_index, .subslice, .downcast => return error.GapProjectedWrite,
-        };
-        if (readonly) return .{ .fault = .{ .origin = o, .code = .readonly } };
+    if (facts.part != .instance) if (try checked(a, ts, b, q, facts)) |f| return .{ .fault = f };
+    // What runs a task is made from the finished graph, and its own checks come after that.
+    if (facts.part == .proof and facts.context == null and !facts.generator) return .{ .body = b.* };
+    const body = try @import("drops/mod.zig").elaborate(a, ts, q, b, facts);
+    try validate(&body);
+    if (facts.context != null or facts.generator) return .{ .body = body };
+    if (body.phase == .checked) return .{ .body = try coroutine.transform(a, ts, &body) };
+    if (comptime @TypeOf(q) != @TypeOf(null)) {
+        const expanded = try @import("drops/glue.zig").expand(a, ts, q, facts.cache orelse return error.MissingSolverCache, &body);
+        if (expanded.blocks.ptr != body.blocks.ptr) try validate(&expanded);
+        return .{ .body = expanded };
     }
+    return .{ .body = body };
+}
+fn checked(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !?Fault {
+    if (try @import("check/access.zig").check(a, ts, b)) |f| return f;
     const regions = @import("check/regions.zig");
     var calls: regions.Calls = if (comptime @TypeOf(q) != @TypeOf(null)) try regions.callsFor(a, ts, q, b) else .empty;
     if (facts.formats.sources.count() != 0) for (b.blocks, 0..) |block, i| {
@@ -135,32 +132,25 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
     else
         .{ .loans = .conflict };
     if (proof.loans != .accepted) {
-        if (try @import("check/borrow.zig").check(a, b, ts, @TypeOf(q) != @TypeOf(null), calls, facts.formats.elem, facts.pin)) |f| return .{ .fault = f };
+        if (try @import("check/borrow.zig").check(a, b, ts, @TypeOf(q) != @TypeOf(null), calls, facts.formats.elem, facts.pin)) |f| return f;
     }
     if (comptime @TypeOf(q) != @TypeOf(null)) if (proof.lifetimes != .held or proof.loans == .stored) {
-        if (proof.fault) |f| if (proof.lifetimes == .broken or proof.loans == .stored) return .{ .fault = f };
+        if (proof.fault) |f| if (proof.lifetimes == .broken or proof.loans == .stored) return f;
         if (proof.loans == .stored) return error.GapCallStoresLoan;
         if (proof.lifetimes == .broken) return error.GapRegionConstraint;
+        // The older check does not know what a path says.
+        if (b.written.len != 0) return proof.fault orelse error.GapRegionAnnotation;
         // Exact for a returned reference and for annotations.
         const found = regions.check(a, ts, q, b, calls) catch |err| {
-            return .{ .fault = proof.fault orelse return err };
+            return proof.fault orelse return err;
         };
-        if (found) |f| return .{ .fault = f };
-        if (ts.tag(b.locals[0].ty) != .ref) return if (proof.fault) |f| .{ .fault = f } else error.GapRegionConstraint;
+        if (found) |f| return f;
+        if (ts.tag(b.locals[0].ty) != .ref) return proof.fault orelse error.GapRegionConstraint;
     };
     if (comptime @TypeOf(q) == @TypeOf(null)) {
         if (b.annotations.len != 0) return error.GapRegionSignature;
     }
-    const body = try @import("drops/mod.zig").elaborate(a, ts, q, b, facts);
-    try validate(&body);
-    if (facts.context != null or facts.generator) return .{ .body = body };
-    if (body.phase == .checked) return .{ .body = try coroutine.transform(a, ts, &body) };
-    if (comptime @TypeOf(q) != @TypeOf(null)) {
-        const expanded = try @import("drops/glue.zig").expand(a, ts, q, facts.cache orelse return error.MissingSolverCache, &body);
-        if (expanded.blocks.ptr != body.blocks.ptr) try validate(&expanded);
-        return .{ .body = expanded };
-    }
-    return .{ .body = body };
+    return null;
 }
 test {
     _ = @import("unions.zig");
@@ -182,7 +172,8 @@ const Reveal = struct {
         w.depth += 1;
         defer w.depth -= 1;
         const result = switch (w.ts.get(t)) {
-            .alias => |v| if (v.kind == .opaque_) try w.visit(w.defs.get(v.def) orelse return error.GapOpaqueDefinition) else return error.GapOpaqueAlias,
+            // What another body hides stays hidden here.
+            .alias => |v| if (v.kind != .opaque_) return error.GapOpaqueAlias else if (w.defs.get(v.def)) |own| try w.visit(own) else if (w.ts.flags(t).has_region) return error.GapOpaqueMemberConstraint else t,
             .ref, .re_erased, .closure, .coroutine, .coroutine_closure, .param => return error.GapOpaqueMemberConstraint,
             else => if (w.ts.flags(t).has_region) return error.GapOpaqueMemberConstraint else try @import("../types/fold.zig").mapChildren(w.ts, t, w),
         };

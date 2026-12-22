@@ -38,6 +38,13 @@ pub const Error = std.mem.Allocator.Error || error{
     Reported,
 };
 
+/// A checked body, which only the parts above `types` can read.
+pub const Stored = struct {
+    body: *const anyopaque,
+    /// False when a later question has to ask again.
+    final: bool,
+};
+
 /// Parameter indices run over the whole chain: `Self`, the parent's, then own.
 pub const Generics = struct {
     parent: ?*const Generics,

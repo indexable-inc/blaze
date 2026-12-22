@@ -7,7 +7,7 @@ const Def = @import("../ids.zig").Def;
 const A = std.mem.Allocator;
 const parking = std.Io.Threaded.global_single_threaded.io();
 
-pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, adt, trait, impl, closures, scalar };
+pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, adt, trait, impl, closures, scalar, unsizedTail, checked };
 pub const Step = struct { def: Def, topic: Topic };
 pub const Fault = struct { def: Def, state: @import("../state.zig").State, reason: []const u8, path: []const Step = &.{} };
 
@@ -165,10 +165,13 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime T: type, comptime
                 const view = try q.a.create(T);
                 view.* = value;
                 slot.view.* = @ptrCast(view);
-                publish(state, ready);
+                publish(state, if (T != query.Stored or value.final) ready else vacant);
                 return view;
             },
-            else => try table.wait(q, .{ .stack = q.stack.items, .target = step, .state = state, .owner = owner }),
+            else => table.wait(q, .{ .stack = q.stack.items, .target = step, .state = state, .owner = owner }) catch |err| {
+                if (err == error.Cycle) q.cycles += 1;
+                return err;
+            },
         }
     }
 }
@@ -265,7 +268,7 @@ pub const Record = struct {
             inline for (comptime std.meta.fieldNames(Topic), 0..) |name, k| {
                 const pos = j * width + k;
                 w.words.items[pos] = std.math.cast(u32, w.words.items.len) orelse return error.RecordTooLarge;
-                if (comptime std.mem.eql(u8, name, "scalar")) continue;
+                if (comptime std.mem.eql(u8, name, "scalar") or std.mem.eql(u8, name, "checked")) continue;
                 const state = q.db.memo.status(base * width + pos);
                 if (state != vacant) {
                     if (state != ready) return error.IncompleteRecord;

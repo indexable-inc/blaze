@@ -386,17 +386,22 @@ const Checker = struct {
 
     fn body(c: *Checker, ts: rust.ty.Types, q: *rust.session.Database.Worker, cache: *rust.flow.Cache, d: rust.ids.Def, kind: rust.defs.Kind) !void {
         const root = c.root.?;
-        const h = try rust.body.lower(c.a, root, d, root.symbols);
-        const typed = try rust.body.checkCached(c.a, ts, q, &h, root.options.edition, cache);
-        for (typed.faults) |f| {
-            const n = @backingInt(f.code);
-            const codes: []const u16 = switch (f.code) {
-                .gap, .other, .member_escapes => &.{},
-                else => try c.a.dupe(u16, &.{n}),
-            };
-            try c.put(f.code.state(), codes, @tagName(f.code), f.origin.place, @backingInt(f.origin.token));
-        }
-        if (typed.faults.len != 0 or kind == .anon_const) return;
+        const checked = switch ((try rust.body.stored.checked(q, d)).*) {
+            .body => |*x| x,
+            .fault => |f| {
+                const n = @backingInt(f.code);
+                const codes: []const u16 = switch (f.code) {
+                    .gap, .other, .member_escapes => &.{},
+                    else => try c.a.dupe(u16, &.{n}),
+                };
+                return c.put(f.code.state(), codes, @tagName(f.code), f.origin.place, @backingInt(f.origin.token));
+            },
+            .refused => |r| {
+                try r.list(q);
+                return r.err;
+            },
+        };
+        if (kind == .anon_const) return;
         const output = switch (kind) {
             .fn_, .assoc_fn => blk: {
                 const args = ts.items(ts.get((try q.signature(d)).sig).sig.tys);
@@ -405,7 +410,7 @@ const Checker = struct {
             else => try q.typeOf(d),
         };
         const erased = try rust.types.fold.erase(ts, output);
-        switch (try rust.flow.runWithItems(c.a, ts, q, cache, &h, &typed, erased, root.options.edition, true)) {
+        switch (try rust.flow.runWithItems(c.a, ts, q, cache, &checked.h, &checked.t, erased, root.options.edition, true)) {
             .body => {},
             .fault => |f| try c.put(f.code.state(), try flowCodes(c.a, f.code), @tagName(f.code), f.origin.place, @backingInt(f.origin.token)),
         }

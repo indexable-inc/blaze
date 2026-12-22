@@ -42,9 +42,15 @@ pub const Scope = struct {
     chain: std.ArrayList(E) = .empty,
     start: usize,
     borrows: IdMap(E, ty.Mutability) = .empty,
+    /// Whether the first dereference is built in: then a pointer is followed, not borrowed.
+    follows: IdMap(E, bool) = .empty,
 
     fn adjustments(s: *Scope, c: anytype) !void {
         for (c.changes.items[s.start..]) |ch| switch (ch.adjustment.kind) {
+            .deref => |overloaded| {
+                const first = try s.follows.getOrPut(c.a, ch.expr);
+                if (!first.found_existing) first.value_ptr.* = overloaded == null;
+            },
             .borrow => |b| try s.borrows.put(c.a, ch.expr, b.mutability),
             .borrow_raw => |m| try s.borrows.put(c.a, ch.expr, m),
             else => {},
@@ -162,6 +168,10 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             else => {},
         };
 
+        if (borrow != null and s.follows.get(last) orelse false) switch (c.ts.tag(base)) {
+            .ref, .ptr => indirect = true,
+            else => {},
+        };
         const moved = borrow == null and !try copied(c, base);
         const write = borrow == .mut;
         const access: Mode = if (moved) .value else if (!write) .shared else if (indirect) .unique else .mutable;
@@ -196,7 +206,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
             break :blk c.ts.items(c.ts.get(p.sig).sig.tys);
         },
         .infer => try expectations(c, e, c.table.shallow(v), &regions),
-        .dynamic => |obj| try objectSignature(c, obj),
+        .dynamic => |obj| try objectSignature(c, obj, &regions),
         .alias => return error.UnnormalizedClosureExpectation,
         else => &.{},
     } else &.{};
@@ -218,10 +228,16 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     const saved_frame = c.suspension;
     defer c.suspension = saved_frame;
     c.suspension = try @import("coroutine.zig").begin(c, x, args);
+    const calls_const = comptime @hasField(@TypeOf(c.*), "const_context");
+    const saved_const = if (calls_const) c.const_context;
+    defer if (calls_const) {
+        c.const_context = saved_const;
+    };
+    if (calls_const) c.const_context = if (x.is_const) .maybe else .not;
     _ = try c.expr(x.body, c.output);
     args[x.params.len] = .of(.ty, c.output);
     const sig = try c.ts.make(.{ .sig = .{ .tys = try c.ts.list(args), .flags = .{}, .abi = .empty } });
-    var out: t.Closure = .{ .def = x.def, .kind = .fn_, .signature = .{ .regions = if (regions != 0) regions else elided, .sig = sig }, .captures = &.{} };
+    var out: t.Closure = .{ .def = x.def, .kind = .fn_, .signature = .{ .regions = if (regions != 0) regions else elided, .sig = sig, .constness = if (x.is_const) .const_ else .not }, .captures = &.{} };
     try capture(c, &scope, x, &out);
     const result = try @import("coroutine.zig").resultType(c, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
@@ -275,7 +291,7 @@ pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
     if (try @import("coroutine.zig").prove(c, pred)) |ok| return if (ok) solve.yes else solve.no(pred);
     const quantified = switch (c.ts.get(pred)) {
         inline .is_trait, .is_projection => |p| blk: {
-            // Whether a closure is const is not decided here.
+            // The solver decides whether a closure is const.
             if (comptime @hasField(@TypeOf(p), "constness")) if (p.constness != .not) return null;
             const args = c.ts.items(p.args);
             if (args.len != 2 or c.ts.tag(c.table.shallow(args[0].term())) != .closure) return null;
@@ -323,10 +339,12 @@ pub fn erasedRegions(ts: ty.Types, v: T) !u32 {
 
 // The existential projection omits Self. It supplies an expectation
 // without turning a borrowing closure into a function pointer.
-fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic")) ![]const ty.Arg {
-    if (obj.regions != 0) return error.HigherRankedObject;
+fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic"), regions: *u32) ![]const ty.Arg {
     const output = c.q.lang(.fn_once_output) orelse return &.{};
-    for (c.ts.items(obj.preds)) |arg| {
+    const erased = try c.a.alloc(ty.Arg, obj.regions);
+    @memset(erased, .of(.region, .re_erased));
+    const preds = if (obj.regions == 0) obj.preds else try @import("../../types/fold.zig").open(c.ts, obj.preds, try c.ts.list(erased));
+    for (c.ts.items(preds)) |arg| {
         const k = c.ts.get(arg.term());
         if (k != .exists_projection or k.exists_projection.def != output) continue;
         const p = k.exists_projection;
@@ -336,6 +354,7 @@ fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic")) ![]const ty.
         const values = try c.a.alloc(ty.Arg, inputs.len + 1);
         @memcpy(values[0..inputs.len], inputs);
         values[inputs.len] = p.term;
+        regions.* = obj.regions;
         return values;
     }
     return &.{};

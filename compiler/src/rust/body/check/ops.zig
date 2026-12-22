@@ -9,6 +9,7 @@ const h = @import("../hir.zig");
 const omitted = @import("expected.zig").omitted;
 const T = ty.Term;
 const operator = @import("operator.zig");
+const Join = @import("join.zig").Join;
 const calls = @import("calls.zig");
 const E = h.Expr;
 
@@ -51,43 +52,9 @@ fn unsizes(c: anytype, e: E, from: T, to: T) !bool {
     return accepted;
 }
 
-fn reifyClosure(c: anytype, v: T) !T {
-    const k = c.ts.get(c.table.shallow(v));
-    if (k != .closure) return v;
-    const cl = try c.lambda.get(k.closure.def);
-    if (cl.captures.len != 0 or c.lambda.mentioned.contains(k.closure.def)) return v;
-    return c.ts.make(.{ .fn_ptr = .{ .regions = cl.signature.regions, .sig = cl.signature.sig } });
-}
-
-// Without a concrete expectation, a later arm can force earlier function
-// items to reify or a mutable reference to become shared.
-pub fn join(c: anytype, e: E, first: T, second: T) !T {
-    if (first == second or second == T.never) return first;
-    if (first == T.never) return second;
-    const a = try outer(c, first);
-    const b = try outer(c, second);
-    const x = c.ts.get(c.table.shallow(a));
-    const y = c.ts.get(c.table.shallow(b));
-    if (x == .ref and y == .ref and c.ts.tag(x.ref.ty) == .array and c.ts.tag(y.ref.ty) == .array and !try eq(&c.table, x.ref.ty, y.ref.ty))
-        return c.fault(e, .mismatched_types, b, a);
-    if (x == .ptr and y == .ptr and x.ptr.mutability != y.ptr.mutability and try eq(&c.table, x.ptr.ty, y.ptr.ty))
-        return if (x.ptr.mutability == .not) a else b;
-    if (x == .ptr and y == .ref and (x.ptr.mutability == .not or y.ref.mutability == .mut) and try eq(&c.table, x.ptr.ty, y.ref.ty))
-        return a;
-    if (x == .ref and y == .ptr and (y.ptr.mutability == .not or x.ref.mutability == .mut) and try eq(&c.table, x.ref.ty, y.ptr.ty))
-        return b;
-    const both_callable = (x == .closure or x == .fn_ptr or x == .fn_def) and (y == .closure or y == .fn_ptr or y == .fn_def);
-    const left = if (both_callable) try reifyClosure(c, a) else a;
-    const right = if (both_callable) try reifyClosure(c, b) else b;
-    if (try @import("../../types/relate.zig").lub(&c.table, c.q, left, right)) |both| return both;
-    if (try operator.reaches(c, right, left)) return left;
-    if (try operator.reaches(c, left, right)) return right;
-    return c.fault(e, .mismatched_types, b, a);
-}
-
 // A coercion depends on both outer types. Comparing with a variable would
 // choose it, although a waiting goal can already say what it is.
-fn outer(c: anytype, term: T) !T {
+pub fn outer(c: anytype, term: T) !T {
     const t = try calls.known(c, term);
     switch (c.ts.get(t)) {
         inline .ref, .ptr => |r| _ = try calls.known(c, r.ty),
@@ -123,7 +90,8 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             if (!mutable and m == .mut) break;
             v = c.table.shallow(r.ty);
             count += 1;
-            const unsize = try unsizes(c, e, v, target);
+            // Only the outermost reference unsizes: `&&[u8; 2]` is no `&[u8]`.
+            const unsize = count == 1 and try unsizes(c, e, v, target);
             if (!unsize and !try eq(&c.table, v, target)) continue;
             if (count == 1 and !unsize and y == .ref and m == .not and x.ref.mutability == .not) return b;
             var current = a;
@@ -223,7 +191,15 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             return b;
         }
     }
-    if (x == .ref and y == .ref and (c.ts.tag(c.table.shallow(x.ref.ty)) == .adt or c.ts.tag(c.table.shallow(x.ref.ty)) == .param or c.ts.tag(c.table.shallow(y.ref.ty)) == .adt)) return operator.coerceReference(c, e, a, b);
+    if (x == .ref and y == .ref) {
+        // `&&String` reaches `&str` too.
+        var inner = c.table.shallow(x.ref.ty);
+        while (c.ts.tag(inner) == .ref) inner = c.table.shallow(c.ts.get(inner).ref.ty);
+        switch (c.ts.tag(inner)) {
+            .adt, .param, .dynamic => return operator.coerceReference(c, e, a, b),
+            else => if (c.ts.tag(c.table.shallow(y.ref.ty)) == .adt) return operator.coerceReference(c, e, a, b),
+        }
+    }
     const hides = (x == .alias and x.alias.kind == .opaque_) or (y == .alias and y.alias.kind == .opaque_);
     if (x == .adt or y == .adt or hides) return error.UserCoercion;
     if (!settled and (c.ts.flags(a).has_alias or c.ts.flags(b).has_alias)) return error.UserCoercion;
@@ -301,7 +277,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const left = try calls.known(c, lhs);
             // A raw pointer compares only with its own type, to which the right side then coerces.
             const same = comparison(x.op) and (c.ts.tag(left) == .ptr or omitted(c.b, x.rhs));
-            const right = try calls.known(c, try c.expr(x.rhs, if (logical) .bool else if (same) left else null));
+            const right = try calls.known(c, try c.expr(x.rhs, if (logical) .bool else if (same) left else try operator.wanted(c, left, x.op, assign)));
             if (!builtin(c.ts, left) or !builtin(c.ts, right)) return operator.binary(c, e, x, left, right, assign);
             if (x.op != .shl and x.op != .shr and !try eq(&c.table, left, right)) return c.fault(e, .mismatched_types, right, left);
             if (!logical and try scope.overrides(c, e, operator.traitOf(c.q, operator.of(x.op, assign).trait), &.{ left, right }))
@@ -347,7 +323,8 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         .tuple => |r| {
             const xs = c.b.list(r);
             const args = try c.a.alloc(ty.Arg, xs.len);
-            const hints: []const ty.Arg = if (hint != null and hint.? == .tuple) c.ts.items(hint.?.tuple.elems) else &.{};
+            const known = if (expected != null and hint.? != .tuple) c.ts.get(try calls.known(c, expected.?)) else hint;
+            const hints: []const ty.Arg = if (known != null and known.? == .tuple) c.ts.items(known.?.tuple.elems) else &.{};
             for (xs, args, 0..) |child, *arg, i| arg.* = .of(.ty, try c.expr(child, if (hints.len == xs.len) hints[i].term() else null));
             return c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(args) } });
         },
@@ -358,10 +335,10 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 for (children) |child| _ = try c.expr(child, elem);
                 return array(c.ts, elem, r.len);
             }
-            var elem: T = if (r.len == 0) try c.fresh(.general) else .never;
-            for (children) |child| elem = try join(c, child, elem, try c.expr(child, null));
-            for (children) |child| _ = try coerce(c, child, c.expr_ty[@backingInt(child)], elem);
-            return array(c.ts, elem, r.len);
+            var elem: Join = .{ .ty = if (r.len == 0) try c.fresh(.general) else .never };
+            for (children) |child| try elem.add(c, child, try c.expr(child, null));
+            for (children) |child| _ = try coerce(c, child, c.expr_ty[@backingInt(child)], elem.ty);
+            return array(c.ts, elem.ty, r.len);
         },
         .member => |x| return @import("comptime.zig").member(c, e, x),
         .field => |x| return operator.field(c, e, x, try c.expr(x.value, null)),
@@ -398,7 +375,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 var context: @import("../../items/context.zig").Context = .{};
                 break :blk try @import("../../items/lower.zig").constant(c.q, c.b.owner, &context, place_.node, .usize);
             };
-            const len = try @import("opaque.zig").constants(c, raw);
+            const len = try @import("opaque.zig").declared(c, raw);
             const elem = try c.expr(x.value, if (hint != null and hint.? == .array) hint.?.array.elem else null);
             return c.ts.make(.{ .array = .{ .elem = elem, .len = len } });
         },

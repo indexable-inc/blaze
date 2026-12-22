@@ -267,6 +267,47 @@ pub const all = [_]Program{
     \\const EVALUATED: u32 = hash();
     \\fn run() -> i32 { let h = hash(); if h != EVALUATED { return 1; } ((h ^ h >> 8 ^ h >> 16 ^ h >> 24) & 255) as i32 }
     },
+    .{ .name = "raw_equal", .body =
+    \\use core::intrinsics::raw_eq;
+    \\/// Counts the bytes whose change is seen.
+    \\const fn seen<const N: usize>() -> i32 {
+    \\    let (mut x, y) = ([7u8; N], [7u8; N]);
+    \\    let mut n = if unsafe { raw_eq(&x, &y) } { 1 } else { 0 };
+    \\    let mut i = 0;
+    \\    while i < N {
+    \\        unsafe { *x.as_mut_ptr().add(i) = 9; }
+    \\        if unsafe { !raw_eq(&x, &y) } { n += 1; }
+    \\        unsafe { *x.as_mut_ptr().add(i) = 7; }
+    \\        i += 1;
+    \\    }
+    \\    n
+    \\}
+    \\const KNOWN: i32 = seen::<0>() + seen::<7>() + seen::<64>() + seen::<77>();
+    \\fn run() -> i32 {
+    \\    let live = seen::<0>() + seen::<7>() + seen::<64>() + seen::<77>() + seen::<80>();
+    \\    let arrays = [1u32, 2, 3] == [1, 2, 3] && [1u64; 3] != [1, 1, 2];
+    \\    (live ^ KNOWN << 1 ^ arrays as i32) & 127
+    \\}
+    },
+    .{ .name = "hidden", .body =
+    \\trait Weigh { fn weigh(&self) -> u32; }
+    \\static mut ENDED: u32 = 0;
+    \\struct Held(u32);
+    \\impl Weigh for Held { fn weigh(&self) -> u32 { self.0 * 3 } }
+    \\impl Drop for Held { fn drop(&mut self) { unsafe { ENDED += self.0; } } }
+    \\struct Two<A, B>(A, B);
+    \\impl<A: Weigh, B: Weigh> Weigh for Two<A, B> { fn weigh(&self) -> u32 { self.0.weigh() ^ self.1.weigh() << 1 } }
+    \\fn held(n: u32) -> impl Weigh { Held(n) }
+    \\/// Hides a type that another function hides, beside one of its own parameter.
+    \\fn two<T: Weigh>(n: u32, x: T) -> impl Weigh { Two(held(n), x) }
+    \\fn steps(n: u32) -> impl Iterator<Item = u32> { (0..n).step_by(2) }
+    \\fn pairs(n: u32) -> impl Iterator<Item = (u32, u32)> { steps(n).zip((0..n).skip(1).step_by(2)) }
+    \\fn run() -> i32 {
+    \\    let mut n = { let x = two(2, two(5, Held(1))); held(4); x.weigh() };
+    \\    for (a, b) in pairs(9) { n = n.wrapping_mul(5) ^ a ^ b << 2; }
+    \\    ((n ^ n >> 9 ^ unsafe { ENDED } << 1) & 127) as i32
+    \\}
+    },
     .{ .name = "atomics", .body =
     \\use core::intrinsics::{self as raw, AtomicOrdering as AO};
     \\trait Word: Copy { fn of(n: i32) -> Self; fn bits(self) -> u32; }

@@ -454,6 +454,7 @@ test "rust.session sibling closures share an inferred parent signature table" {
     var db = try s.queries(1);
     var q = db.worker(a, 0);
     q.query_scratch = t.allocator;
+    defer @import("body/mod.zig").stored.release(&q);
     try t.expectError(error.Reported, q.signature(defs[0]));
     try q.buildIndex();
     for (defs, 0..) |d, i| {

@@ -68,12 +68,18 @@ const Bodies = struct {
         const root = b.db.crates[d.crate];
         b.q.current = root.options.id;
         const ts: ty.Types = .{ .global = b.db.types.global, .local = &b.local };
-        const h = try rust.body.lower(b.a, root, d, root.symbols);
-        const typed = try rust.body.checkCached(b.a, ts, &b.q, &h, root.options.edition, &b.cache);
-        if (typed.faults.len != 0) return @tagName(typed.faults[0].code);
+        const prior = b.q.faults.items.len;
+        const checked = switch ((try rust.body.stored.checked(&b.q, d)).*) {
+            .body => |*x| x,
+            .fault => |f| return @tagName(f.code),
+            .refused => |r| {
+                try r.recall(&b.q, prior);
+                return r.err;
+            },
+        };
         if (!b.flow) return null;
         var counts: @import("flow.zig").Counts = .{};
-        return counts.lower(b.a, ts, &b.q, &b.cache, d, &h, &typed);
+        return counts.lower(b.a, ts, &b.q, &b.cache, d, &checked.h, &checked.t);
     }
 };
 

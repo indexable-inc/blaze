@@ -12,7 +12,7 @@ const places = @import("places.zig");
 const values = @import("values.zig");
 pub const Pair = struct { lo: V, hi: V };
 
-fn minus(b: *Builder, x: Pair, y: Pair) !Pair {
+pub fn minus(b: *Builder, x: Pair, y: Pair) !Pair {
     const borrow = try b.cmp(.cmp_ult, x.lo, y.lo);
     return .{ .lo = try b.sub(x.lo, y.lo), .hi = try b.sub(try b.sub(x.hi, y.hi), borrow) };
 }
@@ -191,12 +191,16 @@ pub fn checked(c: *Context, dest: places.Slot, x: @FieldType(graph.Rvalue, "chec
         .shl, .shr => try b.bitOr(try b.cmp(.cmp_ne, y.hi, try b.constU64(0)), try b.cmp(.cmp_ule, try b.constU64(128), y.lo)),
         else => return error.InvalidCheckedOperation,
     };
+    try flagged(c, dest, v, overflow);
+}
+/// Writes `(u128, bool)`, which lives in memory.
+pub fn flagged(c: *Context, dest: places.Slot, v: Pair, flag: V) !void {
     const rec = try @import("records.zig").lookup(c.records, dest.t);
     const base = try dest.address(c);
     try values.store(c, rec.fields[0], base, rec.info.offsets[0], .{ .pair = v });
-    try values.store(c, rec.fields[1], base, rec.info.offsets[1], .{ .word = overflow });
+    try values.store(c, rec.fields[1], base, rec.info.offsets[1], .{ .word = flag });
 }
-fn plus(b: *Builder, x: Pair, y: Pair) !Pair {
+pub fn plus(b: *Builder, x: Pair, y: Pair) !Pair {
     const lo = try b.add(x.lo, y.lo);
     const carry = try b.cmp(.cmp_ult, lo, x.lo);
     return .{ .lo = lo, .hi = try b.add(try b.add(x.hi, y.hi), carry) };
