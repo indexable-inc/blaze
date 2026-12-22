@@ -297,7 +297,7 @@ fn Formed(comptime Q: type, comptime fields: bool) type {
 }
 
 /// `t: 'r` holds only when each component's does.
-fn component(ts: ty.Types, t: Term, part: Term, depth: u32) !bool {
+pub fn component(ts: ty.Types, t: Term, part: Term, depth: u32) !bool {
     if (t == part) return true;
     if (depth == 128) return error.FoldOverflow;
     switch (ts.get(t)) {

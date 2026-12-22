@@ -6,6 +6,7 @@ const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const outlives = @import("../types/outlives.zig");
+const concat = @import("../types/solve/root.zig").concat;
 const Reason = @import("../state.zig").Reason;
 const query = @import("../types/query.zig");
 const Def = @import("../ids.zig").Def;
@@ -22,19 +23,25 @@ pub fn check(q: anytype, d: Def) !?Reason {
             if (tr.polarity == .negative) return null;
             for ([_][]const ty.Pred{ try q.predicates(tr.def), try q.superPredicates(tr.def) }) |list|
                 for (list) |p| if (try c.declared(p, tr.args)) |code| return code;
-            for (imp.items) |item| {
-                if (q.kind(item) != .assoc_type) continue;
-                const decl = for ((try q.trait(tr.def)).items) |x| {
-                    if (q.kind(x) == .assoc_type and q.name(x) == q.name(item)) break x;
-                } else continue;
+            for ((try q.trait(tr.def)).items) |decl| {
+                if (q.kind(decl) != .assoc_type) continue;
+                const item = imp.provides(q, decl) orelse continue;
+                const count = (try q.generics(decl)).own.len;
+                if (count != (try q.generics(item)).own.len) continue;
+                // The type's own parameters stand for the trait's, and its `where` counts only here.
+                var own: Checker(@TypeOf(q)) = .{ .q = q, .ts = c.ts, .owner = item };
+                defer own.facts.deinit(c.ts.allocator());
+                const at = if (count == 0) &c else &own;
+                const args = if (count == 0) tr.args else blk: {
+                    const identity = c.ts.items(try q.identity(item));
+                    break :blk try concat(c.ts, c.ts.items(tr.args), identity[identity.len - count ..]);
+                };
                 for (try q.itemBounds(decl)) |p| {
                     if (!outlives.is(c.ts, p)) continue;
-                    // Parameters of a generic associated type need the impl's own numbering.
-                    if ((try q.generics(decl)).own.len != 0) return .{ .state = .gap, .text = "outlives bound on a generic associated type" };
-                    const x = try outlives.instance(c.ts, p, tr.args);
+                    const x = try outlives.instance(c.ts, p, args);
                     if (x.binder) return .{ .state = .gap, .text = "quantified outlives bound" };
-                    const own = c.ts.tag(x.subject) == .alias and c.ts.get(x.subject).alias.def == decl;
-                    if (try c.holds(if (own) try q.typeOf(item) else x.subject, x.bound)) |code| return code;
+                    const itself = c.ts.tag(x.subject) == .alias and c.ts.get(x.subject).alias.def == decl;
+                    if (try at.holds(if (itself) try q.typeOf(item) else x.subject, x.bound)) |code| return code;
                 }
             }
             return null;
@@ -169,7 +176,7 @@ fn Checker(comptime Q: type) type {
                 const from = reach.keys()[i];
                 if (from == bound or from == Term.re_static) return null;
                 for (c.facts.keys()) |fact| switch (c.ts.get(fact)) {
-                    .outlives_ty => |p| if (p.ty == from) try reach.put(a, p.region, {}),
+                    .outlives_ty => |p| if (try outlives.component(c.ts, p.ty, from, 0)) try reach.put(a, p.region, {}),
                     .outlives_region => |p| if (p.a == from) try reach.put(a, p.b, {}),
                     else => {},
                 };
@@ -228,7 +235,7 @@ fn Checker(comptime Q: type) type {
             var d = c.owner;
             for (0..64) |_| {
                 switch (c.q.kind(d)) {
-                    .impl, .trait, .fn_, .assoc_fn, .struct_, .enum_, .union_ => {},
+                    .impl, .trait, .fn_, .assoc_fn, .assoc_type, .struct_, .enum_, .union_ => {},
                     else => break,
                 }
                 for (try c.q.predicates(d)) |p| try c.facts.put(a, p, {});
