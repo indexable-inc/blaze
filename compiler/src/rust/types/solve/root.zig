@@ -976,8 +976,8 @@ pub fn Solver(comptime Q: type) type {
             const had = goals.items.len;
             switch (kind) {
                 inline .is_trait, .is_projection => |*p| {
-                    // A variable can stand for no lifetime of the goal's binder.
-                    if (p.regions != 0) return false;
+                    // Under a binder too: `FnMut(&mut <P as Parser<?I>>::Output)`. `spread` gives up on a type that
+                    // names a lifetime of the binder, which no variable can stand for.
                     if (s.ts.flags(p.args).has_alias) p.args = try s.spread(p.args, goals) orelse return false;
                     // `<T as Tr>::X == <(?A, ?B) as Tr>::X`, where T's bound gives no value.
                     if (@hasField(@TypeOf(p.*), "term")) if (s.ts.flags(p.term.term()).has_alias) {
@@ -1123,6 +1123,8 @@ pub fn Solver(comptime Q: type) type {
                 // The language supplies impls that the index does not list.
                 else => |tag| if (s.q.langOf(tr)) |lang| switch (lang) {
                     .unsize, .index, .index_mut => {},
+                    // Of these only a coroutine has it without an impl.
+                    .iterator => if (tag == .coroutine or tag == .coroutine_closure) return null,
                     .deref, .eq, .partial_ord, .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr => if (tag != .ref and !((lang == .eq or lang == .partial_ord) and (tag == .array or tag == .slice))) return null,
                     .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .bitand_assign, .bitor_assign, .bitxor_assign, .shl_assign, .shr_assign => if (tag != .ref) return null,
                     else => return null,
