@@ -295,7 +295,12 @@ pub fn Context(comptime Q: type) type {
                 cl.return_ty = try c.finish(cl.return_ty);
                 cl.yield_ty = try c.finish(cl.yield_ty);
                 cl.signature.sig = try c.finish(cl.signature.sig);
-                for (@constCast(cl.captures)) |*cap| cap.ty = try c.finish(cap.ty);
+                for (@constCast(cl.captures)) |*cap| {
+                    cap.ty = try c.finish(cap.ty);
+                    for (@constCast(cap.path)) |*step| if (step.* == .field) {
+                        step.field.ty = try c.finish(step.field.ty);
+                    };
+                }
             }
             try ops.validate(c);
             try comptime_check.contained(c);

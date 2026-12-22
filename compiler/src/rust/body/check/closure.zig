@@ -42,11 +42,17 @@ pub const Scope = struct {
     chain: std.ArrayList(E) = .empty,
     start: usize,
     borrows: IdMap(E, ty.Mutability) = .empty,
+    /// How often `*` was inserted after an expression: `self.f()` uses `*self`.
+    derefs: IdMap(E, u32) = .empty,
 
     fn adjustments(s: *Scope, c: anytype) !void {
         for (c.changes.items[s.start..]) |ch| switch (ch.adjustment.kind) {
             .borrow => |b| try s.borrows.put(c.a, ch.expr, b.mutability),
             .borrow_raw => |m| try s.borrows.put(c.a, ch.expr, m),
+            .deref => |via| if (via == null) {
+                const n = try s.derefs.getOrPutValue(c.a, ch.expr, 0);
+                n.value_ptr.* += 1;
+            },
             else => {},
         };
     }
@@ -143,6 +149,16 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             continue;
         }
         const last = s.chain.items[use.start];
+        for (0..s.derefs.get(last) orelse 0) |_| {
+            if (c.ts.tag(base) != .ref) break;
+            base = c.table.shallow(c.ts.get(base).ref.ty);
+            if (precise and !x.by_move) {
+                id = try places.intern(c.a, .{ .local = use.local, .parent = id, .field = null }, base);
+            } else {
+                precise = false;
+                indirect = true;
+            }
+        }
         if (s.patterns.get(last)) |pat| {
             if (!s.borrows.contains(last)) {
                 try places.destructure(c, id, pat, precise, indirect, x.by_move, out);
@@ -437,7 +453,15 @@ const Places = struct {
     fn record(p: *Places, id: usize, out: *t.Closure, access: Mode, by_move: bool) void {
         if (access == .value) out.kind = .fn_once else if (access != .shared and out.kind == .fn_) out.kind = .fn_mut;
         const mode = if (by_move) Mode.value else access;
-        const node = &p.nodes.items[id];
+        var at = id;
+        // Nothing moves out through a pointer: the pointer moves in whole.
+        if (mode == .value) {
+            var i = id;
+            while (p.nodes.items[i].key.parent) |parent| : (i = parent) if (p.nodes.items[i].key.field == null) {
+                at = parent;
+            };
+        }
+        const node = &p.nodes.items[at];
         node.direct = true;
         if (@backingInt(mode) > @backingInt(node.mode)) node.mode = mode;
     }
@@ -577,7 +601,7 @@ const Places = struct {
             const start = steps.items.len;
             var key = node.key;
             while (key.parent) |i| : (key = p.nodes.items[i].key)
-                steps.appendAssumeCapacity(if (key.field) |idx| .{ .field = .{ .index = idx, .variant = 0 } } else .deref);
+                steps.appendAssumeCapacity(if (key.field) |idx| .{ .field = .{ .index = idx, .variant = 0, .ty = p.nodes.items[p.index.get(key).?].ty } } else .deref);
             std.mem.reverse(Step, steps.items[start..]);
             const mode: t.CaptureMode = switch (node.mode) {
                 .value => .by_value,

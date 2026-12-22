@@ -323,6 +323,17 @@ test "rust.code patterns with alternatives, nested bindings and slice rests run"
     }) |row| try expectSource(prefix ++ row[0], row[1]);
 }
 
+test "rust.code closures over parts of a place run" {
+    const prefix = "#[lang=\"drop\"] trait Dispose {} struct V{a:i32,b:(i32,i32)} fn once<F:FnOnce()->i32>(f:F)->i32{f()} ";
+    const mono = @import("../mono/mod.zig");
+    const callable = mono.closure_fixture[0..comptime std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?];
+    inline for (.{
+        .{ "fn g(s:&mut V)->i32{let mut k=||{s.b.1+=s.a; s.b.0}; k()+k()} fn f()->i32{let mut v=V{a:3,b:(10,1)}; let r=g(&mut v); r+v.b.1}", 27 },
+        .{ "fn g(s:&V)->i32{let k=||{let h=||s.a*s.b.1; h()+s.b.0}; k()} fn f()->i32{g(&V{a:3,b:(10,4)})}", 22 },
+        .{ "fn g(s:&V)->i32{once(move||s.a+once(||s.b.1))} fn f()->i32{g(&V{a:3,b:(10,4)})}", 7 },
+    }) |row| try expectProgram(callable, prefix ++ row[0], row[1]);
+}
+
 pub fn throughTemporary(a: std.mem.Allocator, ts: ty.Types, native_caller: *g.Body, item: ty.Ty, sig: ty.Sig) !void {
     const origin = native_caller.locals[0].origin;
     const ptr = try ts.make(.{ .fn_ptr = .{ .regions = 0, .sig = sig } });

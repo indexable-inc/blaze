@@ -42,7 +42,7 @@ pub const CaptureMode = union(enum) { by_value, by_ref: enum { shared, unique_im
 pub const Capture = struct {
     local: hir.Local,
     /// Fields and derefs from the local to the captured place.
-    path: []const union(enum) { deref, field: struct { index: u32, variant: u32 } },
+    path: []const union(enum) { deref, field: struct { index: u32, variant: u32, ty: ty.Ty } },
     ty: ty.Ty,
     mode: CaptureMode,
 };

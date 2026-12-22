@@ -21,7 +21,7 @@ const adjust = @import("adjust.zig");
 const closures = @import("closure.zig");
 const teardown = @import("../teardown.zig");
 const Builder = struct {
-    env: ?*const closures.Environment = null,
+    env: ?*closures.Environment = null,
     context: ?g.Local = null,
     facts: Facts,
     promotions: adjust.Promotions = .{},
@@ -218,13 +218,15 @@ const Builder = struct {
         defer s.depth -= 1;
         return adjust.place(s, e, s.adjustments(e));
     }
-    /// Where a binding is: in its own local, or still inside the matched value while a guard looks at it.
-    pub fn bound(s: *const Builder, l: hir.Local) !P {
+    /// Where a binding is: in its own local, still inside the matched value
+    /// while a guard looks at it, or captured by the closure being built.
+    pub fn bound(s: *Builder, l: hir.Local) !P {
         if (s.looks.get(l)) |p| return p;
-        return P.of(s.map[@backingInt(l)] orelse return error.UnboundLocal);
+        if (s.map[@backingInt(l)]) |own| return .of(own);
+        if (s.env) |env| return env.lookup(s, l);
+        return error.UnboundLocal;
     }
     pub fn rawPlace(s: *Builder, e: E) anyerror!P {
-        if (s.env) |env| if (try env.lookup(s, e)) |p| return p;
         const i = @backingInt(e);
         const o = s.h.expr_origins[i];
         const r = s.t.resolution[i];
@@ -527,14 +529,14 @@ const Builder = struct {
                         } else {
                             if (s.h.pats[@backingInt(l.pat)] == .wild) {
                                 if (l.init.unwrap()) |init| {
-                                    const ri = s.t.resolution[@backingInt(init)];
-                                    if (s.adjustments(init).len == 0 and (ri == .local or s.h.exprs[@backingInt(init)] == .local)) {
-                                        try s.emit(.{ .mention = try s.place(init) }, at);
-                                    } else switch (s.h.exprs[@backingInt(init)]) {
-                                        // A place is not moved by `_`, and an owned temporary ends here.
-                                        .path, .field, .index, .unary => if (!try s.copyable(s.result(init), 0)) return error.GapWildcardMove else try s.discard(init),
-                                        else => try s.discard(init),
-                                    }
+                                    // `_` looks at a place without a read or a move.
+                                    const seen = s.adjustments(init).len == 0 and switch (s.h.exprs[@backingInt(init)]) {
+                                        .local, .field, .index => true,
+                                        .path => s.t.resolution[@backingInt(init)] == .local,
+                                        .unary => |u| u.op == .deref,
+                                        else => false,
+                                    };
+                                    if (seen) try s.emit(.{ .mention = try s.place(init) }, at) else try s.discard(init);
                                 }
                                 continue;
                             }
@@ -637,7 +639,7 @@ pub fn build(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
 pub fn withFacts(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, edition: ids.Edition, overflow: bool, facts: Facts) !g.Body {
     return inner(a, ts, h, t, output, edition, overflow, facts, null);
 }
-pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, edition: ids.Edition, overflow: bool, facts: Facts, env: ?*const closures.Environment) !g.Body {
+pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, edition: ids.Edition, overflow: bool, facts: Facts, env: ?*closures.Environment) !g.Body {
     if (t.faults.len != 0) return error.GapFaultedBody;
     const o = h.expr_origins[@backingInt(h.value)];
     var s = Builder{ .env = env, .facts = facts, .a = a, .h = h, .ts = ts, .t = t, .overflow = overflow, .edition = edition, .map = try a.alloc(?g.Local, h.locals.len), .labels = try a.alloc(?Label, h.exprs.len) };
@@ -676,5 +678,6 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     try s.into(h.value, .of(.ret));
     try s.end(0, o);
     s.finish(.return_, o);
+    if (env) |v| try v.rewrite(&s);
     return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + facts.captured.len + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(&s), .asms = &.{}, .annotations = s.annotations.types.items };
 }

@@ -586,6 +586,28 @@ test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
     });
 }
 
+test "rust.flow a closure captures the parts of a place that it uses" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(s:&V)->i32 {let g=|| s.a+s.c.1; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(s:&mut V)->i32 {let a=&mut s.a; let g=|| s.c.0; let r=g(); *a=r; r} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(s:&mut V)->i32 {let a=&mut s.c; let g=|| s.c.0; let r=g(); a.0=r; r} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 502 },
+        .{ "fn f(s:&mut V) {let mut g=|| {s.a=3; s.c.0+=1;}; g(); s.a=4; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 506 },
+        .{ "fn f(s:&mut V) {let mut g=|| s.a=3; g(); s.c.0=4; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(s:&V) {let mut g=|| s.a=3; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 596 },
+        .{ "fn f(s:V)->Own {let g=|| s.b; let n=s.a; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(s:V)->Own {let g=|| s.b; g(); s.b} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 382 },
+        .{ "fn f(s:V)->i32 {let g=move || s.c.0; let o=s.b; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(s:&V)->Own {let g=|| s.b; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 507 },
+        .{ "fn f(s:&V)->i32 {let g=|| {let h=|| s.a+s.c.0; h()}; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(mut s:V)->i32 {let mut g=|| {let mut h=|| s.c.1+=1; h()}; g(); s.c.1} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(mut s:V)->i32 {let mut g=|| {let mut h=|| s.c.1+=1; h()}; let n=s.c.1; g(); n} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 503 },
+        .{ "fn f(s:V)->i32 {let g=|| {let V{a,..}=s; a}; let o=s.b; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(s:V)->i32 {let g=|| {let _=s.b; let V{b:_,a,..}=&s; *a}; g()} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(s:&V)->i32 {let _=s.b; let _=*s; let _=s.c.0; s.a} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+        .{ "fn f(s:V)->Own {let g=|| {let _=s; let _=s.a; 1}; let o=s.b; g(); o} struct V{a:i32,b:Own,c:(i32,i32)} struct Own(i32);", 0 },
+    });
+}
+
 const callables =
     \\ #[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A> {#[lang="fn_once_output"] type Output; fn call_once(self,a:A)->Self::Output;}
     \\ #[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A> {fn call_mut(&mut self,a:A)->Self::Output;}
