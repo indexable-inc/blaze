@@ -1080,3 +1080,23 @@ test "rust.body a constant's written type has the values of what it names" {
     t.row("fn f<T:H>(){e(&T::A,&[1u8;4])}", null);
     try t.end();
 }
+
+test "rust.body a method's type may hold associated types that wait, and a parameter's bound comes before the traits in scope" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait St{type X;} trait It{fn take(self)->u8; fn next(&mut self)->u8;} impl<J:It> It for &mut J{fn take(self)->u8{1} fn next(&mut self)->u8{1}} " ++
+        "trait Pa<I,O>{fn next(&mut self,i:&mut I)->O; fn take(self)->K<Self,O> where Self:Sized{loop{}}} struct K<P,O>(P,O); struct V<P,O>(P,O); struct L; " ++
+        "impl<I:St> Pa<I,I::X> for L{fn next(&mut self,i:&mut I)->I::X{loop{}}} impl<I:St,O,Q:Pa<I,O>> Pa<I,I::X> for K<Q,O>{fn next(&mut self,i:&mut I)->I::X{loop{}}} impl<I:St,O,Q:Pa<I,O>> Pa<I,()> for V<Q,O>{fn next(&mut self,i:&mut I)->(){loop{}}} " ++
+        "fn one<I:St>()->impl Pa<I,I::X>{L} fn v<I,O,P:Pa<I,O>>(p:P)->V<P,O>{loop{}} fn w<I:St,O,P:Pa<I,O>>(p:P)->impl Pa<I,O>{p} " };
+    t.row("fn f<I:St>(i:&mut I)->I::X{one().take().next(i)}", null);
+    t.row("fn f<I:St>(i:&mut I)->I::X{v(one()).take().next(i)}", null);
+    t.row("fn f<I:St>(i:&mut I)->I::X{w(v(one())).take().next(i)}", null);
+    t.row("fn f<I:St>(i:&mut I)->u8{one().take().next(i)}", true);
+    t.row("fn f<I:St>(i:&mut I)->I::X{v(one()).take().next(i)} impl<P,O> It for V<P,O>{fn take(self)->u8{1} fn next(&mut self)->u8{1}}", .ambiguous_method);
+    try t.end();
+
+    // What a parameter's own bound gives comes before every trait in scope, also behind a reference.
+    var own: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait B{fn r(&self)->u16;} impl<T:A> B for T{fn r(&self)->u16{1}} struct S; impl A for S{fn r(&self)->u8{1}}" };
+    own.row("fn f<T:A>(t:&T)->u8{t.r()} trait A{fn r(&self)->u8;}", null);
+    own.row("fn f<T:A>(t:&T)->u16{t.r()} trait A{fn r(&self)->u8;}", true);
+    own.row("fn f(t:&S)->u8{t.r()} trait A{fn r(&self)->u8;}", .ambiguous_method);
+    try own.end();
+}
