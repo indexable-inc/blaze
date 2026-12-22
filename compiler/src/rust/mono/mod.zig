@@ -783,7 +783,11 @@ pub const Queue = struct {
     fn visit(self: *Queue, v: anytype, args: T, depth: u32, parent: ?Body) anyerror!@TypeOf(v) {
         const V = @TypeOf(v);
         if (V == T) {
-            if (parent == null) return fold.subst(self.ts, v, args);
+            // Drops are elaborated from these types, so each names what it owns.
+            if (parent == null) {
+                const t = try fold.subst(self.ts, v, args);
+                return if (self.ts.flags(t).has_alias) self.concrete(t, T.no_args) else t;
+            }
             // A list holds the arguments of an item, which keep their witnesses.
             return if (self.ts.tag(v) == .list) self.concrete(v, args) else self.represent(v, args);
         }
