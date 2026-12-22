@@ -5,7 +5,7 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const native = @import("native_test.zig");
 const lower = @import("lower.zig");
 const intrin = @import("intrinsics.zig");
-const Atomic = @FieldType(intrin.Op, "atomic");
+const Atomic = intrin.atomic.Spec;
 const Kind = @FieldType(Atomic, "kind");
 const Order = @FieldType(Atomic, "order");
 const A = std.mem.Allocator;
@@ -111,7 +111,7 @@ test "rust.code ordered atomic graphs return old bits and update addressable loc
                 errdefer std.debug.print("lower {s} {s} {s}\n", .{ @tagName(prim), @tagName(kind), @tagName(order) });
                 const atom: Atomic = .{ .kind = kind, .order = order, .failure = if (kind == .compare_exchange) .relaxed else null };
                 const item = try ts.make(.{ .fn_def = .{ .def = .fromRaw(@intCast(cases.items.len + 1)), .args = .no_args } });
-                try table.put(a, item, .{ .atomic = atom });
+                try table.putAtomic(a, item, atom);
                 const body = try graph(a, ts, word, item, kind);
                 const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .intrinsics = &table }));
                 try @import("../../ir/opt/validate.zig").validateFunc(a, &module.functions.items[id], &module);
