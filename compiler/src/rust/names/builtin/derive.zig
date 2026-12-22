@@ -356,7 +356,11 @@ pub const Helpers = struct { receiver: Def = Def.none, result: Def = Def.none, r
 pub fn typePath(h: *const Crate, owner: Def, p: Place, ty: tree.Index) ?Def {
     const t = h.ast(p.buffer);
     if (ty == .none or t.tag(ty) != .ty_path) return null;
-    const n = t.as(.ty_path, ty).path;
+    return singlePath(h, owner, p, t.as(.ty_path, ty).path);
+}
+
+fn singlePath(h: *const Crate, owner: Def, p: Place, n: tree.Index) ?Def {
+    const t = h.ast(p.buffer);
     const q = t.as(.path, n);
     if (q.segments.len != 1 or q.qself != .none) return null;
     const sym = h.symbol(p, t.token(t.list(q.segments)[0]));
@@ -398,6 +402,9 @@ fn formatting(c: *Crate, h: *const Crate, method: Def) !Helpers {
             const elem = t.as(.ty_slice, slice).elem;
             if (t.tag(elem) != .ty_ref or t.tag(t.as(.ty_ref, elem).ty) != .ty_dyn) continue;
             const def = h.owners.get(.{ .buffer = place.buffer, .node = n }) orelse continue;
+            const bounds = t.list(t.as(.ty_dyn, t.as(.ty_ref, elem).ty).bounds);
+            if (bounds.len != 1 or t.tag(bounds[0]) != .bound_trait) continue;
+            if (singlePath(h, def, place, t.as(.bound_trait, bounds[0]).path) != h.row(method).parent) continue;
             if (typePath(h, def, place, fun.ret) != result.result) continue;
             const slot = if (params.len == 3) &result.tuple else &result.record;
             if (slot.* != Def.none) return error.AmbiguousFormatHelper;
