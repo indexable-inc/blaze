@@ -1421,6 +1421,11 @@ pub fn Constraints(comptime Q: type) type {
             try s.pay(pred);
             const f = s.ts.flags(pred);
             if (!s.thorough and !f.has_infer and !f.has_param and !f.has_region and try s.quiet(pred)) return;
+            // `T: Sized` is owed for each type parameter. Below, the goal would be made again with nodes, to end the same.
+            if (!s.thorough and !f.has_alias and !f.has_unevaluated and s.ts.tag(pred) == .is_trait) {
+                const p = s.ts.get(pred).is_trait;
+                if (p.regions == 0 and outlives.indifferent(s.q.langOf(p.trait))) return;
+            }
             try s.spend();
             const goal = try s.instantiate(pred, .every);
             switch (s.ts.get(goal)) {
