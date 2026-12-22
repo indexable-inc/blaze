@@ -36,6 +36,7 @@ pub const Rule = union(enum) {
     unreachable_,
     abort,
     caller_location,
+    distance,
     /// Calls one of two functions with the first argument spread out.
     select_eval,
     /// A C library function with this name takes the same arguments.
@@ -98,6 +99,8 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "abort_immediate", .abort },
     .{ "const_eval_select", .select_eval },
     .{ "caller_location", .caller_location },
+    .{ "ptr_offset_from", .distance },
+    .{ "ptr_offset_from_unsigned", .distance },
     .{ "compare_bytes", Rule{ .symbol = "memcmp" } },
 });
 
@@ -112,6 +115,7 @@ pub fn find(q: anytype, d: Def) !?Rule {
 /// The back end's own operation for this item, if a rewrite does not cover it.
 pub fn machine(ts: rust.ty.Types, rule: Rule, key: T) !?@import("../code/intrinsics.zig").Op {
     if (rule == .caller_location) return .caller_location;
+    if (rule == .distance) return .pointer_distance;
     if (rule != .bits or !try bits.wideRotation(ts, rule.bits, ts.items(ts.get(key).fn_def.args)[0].term())) return null;
     return if (rule.bits == .rotate_left) .rotate_left else .rotate_right;
 }
@@ -156,28 +160,11 @@ pub const Rewrite = struct {
     }
 
     fn typeOf(r: *Rewrite, op: g.Operand) !T {
-        const p = switch (op) {
-            .constant => |k| return k.ty,
-            .copy, .move => |p| p,
-        };
-        return r.placeType(p);
+        return g.operandType(r.ts, r.locals.items, r.projections.items, op);
     }
 
     fn placeType(r: *Rewrite, p: g.Place) !T {
-        var t = r.locals.items[@backingInt(p.local)].ty;
-        for (r.projections.items[p.path.start..][0..p.path.len]) |step| t = switch (step) {
-            .deref => switch (r.ts.get(t)) {
-                inline .ref, .ptr => |x| x.ty,
-                else => return error.InvalidDeref,
-            },
-            .field => |f| f.ty,
-            .index, .constant_index => switch (r.ts.get(t)) {
-                inline .array, .slice => |x| x.elem,
-                else => return error.InvalidIndexType,
-            },
-            .subslice, .downcast => t,
-        };
-        return t;
+        return g.placeType(r.ts, r.locals.items, r.projections.items, p);
     }
 
     fn extend(r: *Rewrite, p: g.Place, steps: []const g.Projection) !g.Place {
@@ -238,7 +225,7 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance => return error.InvalidIntrinsic,
             .bits => |op| op.arity(),
             .fact, .check, .inhabited => 0,
             .skip => args.len,
@@ -248,7 +235,7 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance => unreachable,
             .bits => |op| try bits.lower(r, block, op, args, generics[0].term(), dest),
             .binary => |op| .{ .binary = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .unchecked => |op| .{ .unchecked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
@@ -323,8 +310,8 @@ pub const Rewrite = struct {
     fn transmute(r: *Rewrite, queue: anytype, value: g.Operand, dest: T) !g.Rvalue {
         const src = try r.typeOf(value);
         if (src == dest) return .{ .use = value };
-        const from = try queue.layout.get(try queue.closures.physical(r.ts, src));
-        const to = try queue.layout.get(try queue.closures.physical(r.ts, dest));
+        const from = try queue.layout.get(src);
+        const to = try queue.layout.get(dest);
         if (from.metadata != .none or to.metadata != .none) return error.UnsizedLayoutQuery;
         if (from.size != to.size) return error.InvalidTransmuteSize;
         const kind: g.CastKind = if (isInteger(r.ts, src) and isInteger(r.ts, dest))
@@ -349,7 +336,7 @@ pub const Rewrite = struct {
             inline .ref, .ptr => |x| x.ty,
             else => return null,
         };
-        return (try queue.layout.get(try queue.closures.physical(r.ts, pointee))).metadata;
+        return (try queue.layout.get(pointee)).metadata;
     }
 
     fn jump(_: *Rewrite, block: *g.BlockInfo, c: Call) !void {
@@ -370,13 +357,13 @@ pub const Rewrite = struct {
             };
             return number(r.ts, dest, v.index);
         }
-        const l = try queue.layout.get(try queue.closures.physical(r.ts, t));
+        const l = try queue.layout.get(t);
         if (l.metadata != .none) return error.UnsizedLayoutQuery;
         return number(r.ts, dest, if (kind == .size) l.size else l.alignment);
     }
 
     fn valueFact(r: *Rewrite, queue: anytype, block: *g.BlockInfo, kind: @FieldType(Rule, "fact"), pointer: g.Operand, t: T, dest: T) !g.Rvalue {
-        const l = try queue.layout.get(try queue.closures.physical(r.ts, t));
+        const l = try queue.layout.get(t);
         if (l.metadata == .none) return r.fact(queue, kind, t, dest);
         const elem: T = switch (r.ts.get(t)) {
             .slice => |x| x.elem,

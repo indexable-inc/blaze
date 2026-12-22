@@ -30,6 +30,7 @@ comptime {
     _ = @import("store/bundle.zig");
     _ = @import("ir/verify_bundle.zig");
     _ = @import("codegen/pe_coff_tests.zig");
+    _ = @import("codegen/regalloc_check_test.zig");
     _ = @import("know/mod.zig");
     _ = @import("check.zig");
     _ = @import("cli/deploy_cmd.zig");

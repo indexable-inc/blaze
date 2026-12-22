@@ -106,7 +106,6 @@ pub const Slot = struct {
         var s = Slot{ .id = local * lower.stride, .t = c.body.locals[local].ty };
         for (try lower.range(g.Projection, c.body.projections, p.path), 0..) |proj, i| switch (proj) {
             .deref => {
-                if (s.index != null or s.trim != null) return error.GapNestedDeref;
                 const at = p.path.start + @as(u32, @intCast(i));
                 if (slices.fat(c.ts, c.records, s.t)) {
                     if (s.projected()) {
@@ -118,13 +117,16 @@ pub const Slot = struct {
                 if (s.indirect) |*chain| {
                     chain.path.len = at + 1 - chain.path.start;
                     s.offset = null;
+                    s.index = null;
+                    s.trim = null;
                 }
                 s.t = try pointee(c.ts, s.t);
                 s.derefs += 1;
             },
             .field => |field| {
-                if (s.index != null) return error.GapIndexedField;
-                if (s.projected() or try values.inMemory(c.ts, c.records, s.t)) {
+                const in_memory = s.projected();
+                s.fold(p.path.start + @as(u32, @intCast(i)));
+                if (in_memory or try values.inMemory(c.ts, c.records, s.t)) {
                     const off = try fieldOffset(c, s.t, s.variant, field);
                     // The path a later deref replays includes the downcast that names the variant.
                     if (s.indirect == null) s.indirect = .{ .root = s.t, .path = .{ .start = p.path.start + @as(u32, @intCast(i)) - @intFromBool(s.variant != null), .len = 0 }, .before = s.derefs };
@@ -134,7 +136,7 @@ pub const Slot = struct {
                     continue;
                 }
                 s.part = true;
-                if (c.ts.tag(s.t) == .adt) {
+                if (records_api.nominal(c.ts, s.t)) {
                     const record = try records_api.lookup(c.records, s.t);
                     if (record.enumeration) |e| {
                         s.id += try e.field(s.variant, field);
@@ -162,6 +164,9 @@ pub const Slot = struct {
                 }
             },
             .index, .constant_index => {
+                const at = p.path.start + @as(u32, @intCast(i));
+                if (s.index != null) s.fold(at);
+                if (s.indirect == null) s.indirect = .{ .root = s.t, .path = .{ .start = at - @intFromBool(s.trim != null), .len = 0 }, .before = s.derefs };
                 s.index = try arrays.Index.of(c, s.t, proj);
                 s.t = switch (c.ts.get(s.t)) {
                     inline .array, .slice => |a| a.elem,
@@ -181,17 +186,34 @@ pub const Slot = struct {
         };
         return s;
     }
+    /// Make the steps before `at` part of the path, so one more step can follow an index.
+    fn fold(s: *Slot, at: u32) void {
+        if (s.index == null) return;
+        const chain = &s.indirect.?;
+        chain.path.len = at - chain.path.start;
+        s.offset = null;
+        s.index = null;
+        s.trim = null;
+    }
     /// The place is reached through memory, so its value is not in a local's registers.
     pub fn projected(s: Slot) bool {
         return s.derefs != 0 or s.index != null or s.offset != null;
     }
-    pub fn length(s: Slot, c: *C) !V {
-        const len = if (s.fat) |path| try c.b.load64(try s.walk(c, path), 8) else try c.read(s.id + 1);
-        if (s.trim) |sub| {
-            if (!sub.from_end) return c.b.constU64(sub.to - sub.from);
-            return c.b.sub(len, try c.b.constU64(@as(u64, sub.from) + sub.to));
+    const Length = struct {
+        word: u32 = 0,
+        /// The address of the wide pointer in memory.
+        beside: ?V = null,
+        trim: ?@FieldType(g.Projection, "subslice") = null,
+
+        pub fn length(l: Length, c: *C) !V {
+            if (l.trim) |sub| if (!sub.from_end) return c.b.constU64(sub.to - sub.from);
+            const len = if (l.beside) |ptr| try c.b.load64(ptr, 8) else try c.read(l.word);
+            return if (l.trim) |sub| c.b.sub(len, try c.b.constU64(@as(u64, sub.from) + sub.to)) else len;
         }
-        return len;
+    };
+    pub fn length(s: Slot, c: *C) !V {
+        const constant = s.trim != null and !s.trim.?.from_end;
+        return (Length{ .word = s.id + 1, .beside = if (s.fat != null and !constant) try s.walk(c, s.fat.?) else null, .trim = s.trim }).length(c);
     }
     pub fn address(s: Slot, c: *C) !V {
         var base = try s.baseAddress(c);
@@ -200,9 +222,9 @@ pub const Slot = struct {
         };
         if (s.trim) |sub| {
             const elem = if (s.index == null) c.ts.get(s.t).slice.elem else s.t;
-            base = try c.b.add(base, try c.b.constU64(@as(u64, sub.from) * try width(c.ts, elem, c.records)));
+            base = try c.b.add(base, try c.b.constU64(@as(u64, sub.from) * (try values.layoutOf(c.ts, c.records, elem)).size));
         }
-        return if (s.index) |idx| idx.address(c, base, s) else base;
+        return if (s.index) |idx| idx.address(c, base, s.t, s) else base;
     }
     fn baseAddress(s: Slot, c: *C) !V {
         const chain = s.indirect orelse return s.rootAddress(c, s.derefs);
@@ -213,6 +235,8 @@ pub const Slot = struct {
         var ptr = try s.rootAddress(c, chain.before);
         var t = chain.root;
         var variant: ?u32 = null;
+        // A slice reached without a load has its length in the local's second word.
+        var len: Length = .{ .word = s.id + 1 };
         for (try lower.range(g.Projection, c.body.projections, path)) |proj| switch (proj) {
             .field => |field| {
                 const off = try fieldOffset(c, t, variant, field);
@@ -221,11 +245,24 @@ pub const Slot = struct {
                 t = field.ty;
             },
             .deref => {
+                len = .{ .beside = ptr };
                 ptr = try c.b.load64(ptr, 0);
                 t = try pointee(c.ts, t);
             },
             .downcast => |index| variant = index,
-            .index, .constant_index, .subslice => return error.GapNestedDeref,
+            .index, .constant_index => {
+                const index = try arrays.Index.of(c, t, proj);
+                t = switch (c.ts.get(t)) {
+                    inline .array, .slice => |x| x.elem,
+                    else => return error.GapIndexProjection,
+                };
+                ptr = try index.address(c, ptr, t, len);
+            },
+            .subslice => |sub| {
+                if (len.trim != null) return error.GapSubslice;
+                len.trim = sub;
+                ptr = try c.b.add(ptr, try c.b.constU64(@as(u64, sub.from) * (try values.layoutOf(c.ts, c.records, c.ts.get(t).slice.elem)).size));
+            },
         };
         return ptr;
     }
@@ -266,7 +303,7 @@ pub const Slot = struct {
 };
 
 fn fieldOffset(c: *C, t: ty.Ty, variant: ?u32, field: @FieldType(g.Projection, "field")) !u32 {
-    if (c.ts.tag(t) != .adt and c.ts.tag(t) != .tuple) return error.GapProjection;
+    if (!records_api.nominal(c.ts, t) and c.ts.tag(t) != .tuple) return error.GapProjection;
     const record = try records_api.lookup(c.records, t);
     const off = if (record.enumeration) |e| blk: {
         break :blk try e.fieldOffset(variant, field);
@@ -289,7 +326,7 @@ pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig"
     for (c.body.locals, 0..) |local, i| {
         if (!try values.inMemory(c.ts, c.records, local.ty)) continue;
         const homes = try ensureHomes(c, a);
-        const info = if (c.ts.tag(local.ty) == .array) try arrays.shape(c.ts, local.ty) else (try records_api.lookup(c.records, local.ty)).info;
+        const info = if (c.ts.tag(local.ty) == .array) try arrays.shape(c.ts, c.records, local.ty) else (try records_api.lookup(c.records, local.ty)).info;
         homes[i * lower.stride].base = try values.reserve(c, info);
     }
     for (c.body.statements) |stmt| {
@@ -315,14 +352,14 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
     const id = @backingInt(p.local) * lower.stride;
     if (homes[id].base != ssa.NONE) return;
     const t = c.body.locals[@backingInt(p.local)].ty;
-    if (c.ts.tag(t) == .fn_def or t == ty.Ty.unit) {
+    if (c.ts.tag(t) == .fn_def or values.empty(t)) {
         // Even a zero-sized borrow requires a non-null address.
         homes[id].base = try c.b.stackAlloc(1, 1);
     } else if (lower.wide(t) or slices.fat(c.ts, c.records, t)) {
         const base = try c.b.stackAlloc(16, if (lower.wide(t)) 16 else 8);
         homes[id] = .{ .base = base, .size = 8 };
         homes[id + 1] = .{ .base = base, .size = 8, .offset = 8 };
-    } else if (c.ts.tag(t) == .adt) {
+    } else if (records_api.nominal(c.ts, t)) {
         const info = try records_api.lookup(c.records, t);
         if (info.emptyRecord()) {
             homes[id].base = try c.b.stackAlloc(1, info.info.alignment);
