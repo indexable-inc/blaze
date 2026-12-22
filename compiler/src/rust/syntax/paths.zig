@@ -280,13 +280,17 @@ pub fn singleBound(p: *P) E!t.Index {
     return p.add(at, .{ .bound_trait = .{ .binder = bind, .flags = flags, .path = trait } });
 }
 
+pub fn atUsing(p: *P) bool {
+    return p.tokens.extensions and p.word("using") and (p.peek(1) == .kw_mut or p.peek(2) == .colon);
+}
+
 pub fn whereClause(p: *P) E!t.List {
     if (!p.eat(.kw_where)) return .{};
     const mark = p.mark();
     while (true) {
         switch (p.tag()) {
             .eq, .l_brace, .semi, .eof => break,
-            else => {},
+            else => if (atUsing(p)) break,
         }
         const at = p.at();
         if (p.eat(.lifetime)) {

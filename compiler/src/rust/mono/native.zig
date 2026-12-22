@@ -162,13 +162,14 @@ fn shard(f: *const ssa.Function) summary.FnValId {
 }
 
 pub fn compile(a: A, io: std.Io, home: []const u8, module: *const ssa.Module, hits: *usize) !Image {
-    const compiler = summary.compiledKey(try artifact.compilerId(io), &.{}, 0, "rust.mono.aarch64-macos.native.v1");
+    const compiler = summary.depKey(try artifact.compilerId(io), "rust.mono.aarch64-macos.native.v1", @splat(0), "", 0);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
     var cache: dep.Build = .{
         .store = .{ .io = io, .dir = try dep.openDir(io, home) },
         .compiler = compiler,
+        .cpu = .native(),
         .arena = scratch,
         .tier = 0,
     };
@@ -225,7 +226,7 @@ test "rust.mono native leaves survive renaming and reordering but invalidate on 
         if (case.first) _ = try m.addFunction(a, f);
         _ = try m.addFunction(a, try caller.finish());
         if (!case.first) _ = try m.addFunction(a, f);
-        const expected = try arm.compileModule(a, &m, .native);
+        const expected = try arm.compileModule(a, &m, .native, .native());
         var hits: usize = 0;
         const actual = try compile(a, t.io, home, &m, &hits);
         try t.expectEqual(case.hits, hits);
@@ -274,7 +275,7 @@ test "rust.mono code rung scores shared demands once in a package" {
     out = std.Io.Writer.Allocating.init(a);
     try t.expectEqual(1, try ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1", "--failures" }, &out.writer));
     try t.expect(std.mem.indexOf(u8, out.written(), "4 demands, 3 instances") != null);
-    try t.expect(std.mem.indexOf(u8, out.written(), "broken token") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "root.rs:1: fn broken()") != null);
     // The body rung refused it, so it is not a failure of this one.
     try t.expect(std.mem.indexOf(u8, out.written(), "0 failed here, 1 blocked (items 0, bodies 1, flow 0)") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "blocked by bodies: ") != null);
@@ -301,7 +302,9 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
     out = .{};
     if (@import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64) {
         try single(arena.allocator(), bounds_fixture, null, &out);
-        try std.testing.expectEqual(5, out.module.functions.items.len);
+        // The foreign function is called by its symbol and has no instance.
+        try std.testing.expectEqual(1, out.module.extern_syms.items.len);
+        try std.testing.expectEqual(4, out.module.functions.items.len);
         out = .{};
         try single(arena.allocator(), foreign_fixture, null, &out);
         try std.testing.expectEqual(1, out.module.extern_syms.items.len);
@@ -479,11 +482,10 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
     var out: Product = .{};
     var coverage: mono.Coverage = .{ .root = root.options.id };
     try mono.fromDatabase(a, &db, root, lease.pool, &out, .{ .backing = t.allocator, .coverage = &coverage });
-    errdefer for (std.meta.tags(mono.Step)) |step| for (coverage.failures.get(step).keys()) |reason| std.debug.print("failure {s} {s}\n", .{ @tagName(step), reason });
-    try t.expectEqual(11, coverage.done);
-    var causes: usize = 0;
-    for (coverage.failures.values) |found| causes += found.count();
-    try t.expectEqual(1, causes);
+    errdefer for (coverage.failures.items) |f| std.debug.print("failure {t} {s}\n", .{ f.step, f.reason });
+    try t.expectEqual(11, coverage.done.items.len);
+    for (coverage.failures.items) |f| try t.expectEqualStrings(coverage.failures.items[0].reason, f.reason);
+    try t.expect(coverage.failures.items.len != 0);
     try t.expectEqual(2, out.chain);
 }
 pub fn tests(self: anytype, root: anytype, workers: ?*work.WorkPool) !void {

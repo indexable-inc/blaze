@@ -37,7 +37,7 @@ test "AArch64 fused optimization emits the serial image in FnId order on every r
         defer single.deinit(a);
         try Leaf.append(&single, i);
         _ = try opt.optimizeModule(a, &single);
-        var code = try aarch64.compileModule(a, &single, .native);
+        var code = try aarch64.compileModule(a, &single, .native, .native());
         defer code.deinit(a);
         try serial.fn_byte_offsets.append(a, @intCast(serial.asBytes().len));
         try serial.fn_frame_sizes.appendSlice(a, code.fn_frame_sizes.items);
@@ -47,7 +47,7 @@ test "AArch64 fused optimization emits the serial image in FnId order on every r
         var mod: Module = .{};
         defer mod.deinit(a);
         for (0..count) |i| try Leaf.append(&mod, i);
-        var fused = try backend.compileOptimizedModuleFused(a, &mod, .native);
+        var fused = try backend.compileOptimizedModuleFused(a, &mod, .native, .native());
         defer fused.deinit(a);
         try testing.expectEqualSlices(u32, serial.fn_byte_offsets.items, fused.fn_byte_offsets.items);
         try testing.expectEqualSlices(u32, serial.fn_frame_sizes.items, fused.fn_frame_sizes.items);
@@ -90,7 +90,7 @@ test "AArch64 worker scratch reuse preserves serial call displacements and bytes
     defer mod.deinit(a);
     for (0..count) |i| try Pair.append(&mod, i);
     const backend = @import("../codegen/aarch64/module.zig");
-    var parallel = try backend.compileOptimizedModuleFused(a, &mod, .native);
+    var parallel = try backend.compileOptimizedModuleFused(a, &mod, .native, .native());
     defer parallel.deinit(a);
 
     // Relative branches inside each pair are independent of the pair's base.
@@ -100,7 +100,7 @@ test "AArch64 worker scratch reuse preserves serial call displacements and bytes
         defer pair.deinit(a);
         try Pair.append(&pair, i);
         _ = try opt.optimizeModule(a, &pair);
-        var serial = try aarch64.compileModule(a, &pair, .native);
+        var serial = try aarch64.compileModule(a, &pair, .native, .native());
         defer serial.deinit(a);
         try testing.expectEqual(2, serial.fn_byte_offsets.items.len);
         for (serial.fn_byte_offsets.items, 0..) |relative, j| {

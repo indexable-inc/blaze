@@ -6,39 +6,12 @@ const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const constants = @import("../code/constants.zig");
+const calls = @import("../code/lanes.zig");
 const T = ty.Term;
 const bits = @import("bits.zig");
-const code = @import("../code/vectors.zig");
-const Native = code.Op;
+const Native = @import("../code/vectors.zig").Op;
 
-pub const Op = union(enum) {
-    binary: g.BinaryOp,
-    /// A lane is all ones for true.
-    compare: g.BinaryOp,
-    bits: bits.Op,
-    neg,
-    abs,
-    cast,
-    shuffle,
-    splat,
-    extract,
-    insert,
-    select,
-    bitmask,
-    fold: Fold,
-
-    pub const Fold = enum { add, mul, bit_and, bit_or, bit_xor, min, max, add_ordered, mul_ordered, all, any };
-
-    pub fn arity(op: Op) usize {
-        return switch (op) {
-            .bits => |b| b.arity(),
-            .neg, .abs, .cast, .splat, .bitmask => 1,
-            .binary, .compare, .extract => 2,
-            .shuffle, .insert, .select => 3,
-            .fold => |f| if (f == .add_ordered or f == .mul_ordered) 2 else 1,
-        };
-    }
-};
+pub const Op = calls.Op;
 
 /// A `repr(simd)` struct: one array of scalars.
 pub const Shape = struct {
@@ -90,50 +63,12 @@ pub fn native(queue: anytype, op: Op, key: T) !?Native {
         return .{ .size = out.len * s.width, .lane = s.width, .kind = .{ .shuffle = s.len } };
     }
     if (s.len * s.width != s.size) return null;
-    return select(op, s.size, s.width, kindOf(ts, s.elem));
-}
-
-fn select(op: Op, size: u32, width: u32, elem: Kind) ?Native {
-    if (elem == .other) return null;
-    const bitwise = op == .binary and elem != .float and (op.binary == .bit_and or op.binary == .bit_or or op.binary == .bit_xor);
-    if (bitwise and size == 8) return .{ .size = size, .lane = width, .kind = .{ .word = op.binary } };
-    if (size % 16 != 0) return null;
-    const kind: Native.Kind = switch (op) {
-        .splat => if (width > 8) return null else .splat,
-        .binary => |b| .{ .direct = if (elem == .float) switch (b) {
-            .add => Native.sized(width, .{ null, null, .vadd_f32x4, .vadd_f64x2 }),
-            .sub => Native.sized(width, .{ null, null, .vsub_f32x4, .vsub_f64x2 }),
-            .mul => Native.sized(width, .{ null, null, .vmul_f32x4, .vmul_f64x2 }),
-            .div => Native.sized(width, .{ null, null, .vdiv_f32x4, .vdiv_f64x2 }),
-            else => null,
-        } orelse return null else switch (b) {
-            .bit_and => .vand128,
-            .bit_or => .vor128,
-            .bit_xor => .vxor128,
-            .add => Native.sized(width, .{ .vadd_u8x16, .vadd_u16x8, .vadd_u32x4, .vadd_u64x2 }) orelse return null,
-            .sub => Native.sized(width, .{ .vsub_u8x16, .vsub_u16x8, .vsub_u32x4, .vsub_u64x2 }) orelse return null,
-            .mul => Native.sized(width, .{ null, .vmul_u16x8, null, .vmul_u64x2 }) orelse return null,
-            else => return null,
-        } },
-        .bits => |b| .{ .direct = switch (b) {
-            .saturating_add => if (elem == .signed) Native.sized(width, .{ .vqadd_i8x16, .vqadd_i16x8, null, null }) else Native.sized(width, .{ .vqadd_u8x16, .vqadd_u16x8, null, null }),
-            .saturating_sub => if (elem == .signed) Native.sized(width, .{ .vqsub_i8x16, .vqsub_i16x8, null, null }) else Native.sized(width, .{ .vqsub_u8x16, .vqsub_u16x8, null, null }),
-            else => null,
-        } orelse return null },
-        .compare => |b| blk: {
-            if (elem == .float) return null;
-            if (b == .eq or b == .ne) break :blk .{ .compare = .{ .op = Native.sized(width, .{ .veq_u8x16, .veq_u16x8, .veq_u32x4, null }) orelse return null, .invert = b == .ne } };
-            break :blk .{ .compare = .{
-                .op = Native.sized(width, .{ .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, null }) orelse return null,
-                .swap = b == .lt or b == .ge,
-                .invert = b == .le or b == .ge,
-                .bias = elem == .unsigned,
-            } };
-        },
-        .bitmask => if (size == 16 and width == 1 and elem != .float) .{ .direct = .vmask_u8x16 } else return null,
-        .neg, .abs, .cast, .shuffle, .extract, .insert, .select, .fold => return null,
-    };
-    return .{ .size = size, .lane = width, .kind = kind };
+    return Native.select(op, s.size, s.width, switch (kindOf(ts, s.elem)) {
+        .signed => .signed,
+        .unsigned => .unsigned,
+        .float => .float,
+        .other => return null,
+    });
 }
 
 fn Lanes(comptime R: type) type {
@@ -299,7 +234,7 @@ pub fn lower(r: anytype, queue: anytype, block: *g.BlockInfo, op: Op, args: []co
     const y = if (args.len > 1) try r.home(block, args[1]) else x;
     if (op == .shuffle) {
         if (s.elem != out.elem) return error.InvalidVector;
-        const indices = try code.Indices.of(&queue.pool, args[2], out.len, 2 * s.len);
+        const indices = try calls.Indices.of(&queue.pool, args[2], out.len, 2 * s.len);
         for (lanes, 0..) |*v, i| {
             const n = indices.at(i);
             v.* = if (n < s.len) try l.lane(s, x, n) else try l.lane(s, y, n - s.len);
