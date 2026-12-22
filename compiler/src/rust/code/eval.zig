@@ -4,6 +4,7 @@ const slices = @import("slices.zig");
 const enums = @import("enums.zig");
 const virtual = @import("virtual.zig");
 const std = @import("std");
+const interchangeable = @import("../types/relate.zig").interchangeable;
 const IdMap = @import("../map.zig").Map;
 const graph = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
@@ -454,7 +455,7 @@ pub const Frame = struct {
             .use => |op| switch (op) {
                 .copy, .move => |p| {
                     const src = try self.place(p);
-                    if (!try @import("places.zig").agrees(self.a, self.ts, src.t, dst.t)) return error.InvalidAssignment;
+                    if (!try interchangeable(self.ts, dst.t, src.t)) return error.InvalidAssignment;
                     const s = try self.shape(dst.t);
                     try self.charge(s.size);
                     try self.mem.copy(dst.address, src.address, s.size, dst.by(src.by(s.alignment)), false);
@@ -464,7 +465,7 @@ pub const Frame = struct {
                     if (c.value == .static or c.value == .bytes) return self.loaded.assign(self, dst, c);
                     if (self.ts.tag(dst.t) != .prim and try constants.find(self.loaded.pool, c) != null) return self.loaded.assign(self, dst, c);
                     if (records.nominal(self.ts, dst.t) and (try records.lookup(self.table, dst.t)).emptyRecord()) {
-                        if (c.ty != dst.t or c.value != .zero_sized) return error.InvalidRecord;
+                        if (!try interchangeable(self.ts, c.ty, dst.t) or c.value != .zero_sized) return error.InvalidRecord;
                         return;
                     }
                     if (self.ts.tag(dst.t) == .fn_def) {
@@ -583,7 +584,7 @@ pub const Frame = struct {
                 try self.charge(arr.shape.size);
                 if (arr.len == 0) return;
                 const first = try arr.at(self.mem, dst, 0);
-                if (rep.value == .constant and rep.value.constant.ty != first.t) return error.InvalidArrayElement;
+                if (rep.value == .constant and !try interchangeable(self.ts, rep.value.constant.ty, first.t)) return error.InvalidArrayElement;
                 try self.assign(first, .{ .use = rep.value });
                 var done = arr.stride;
                 while (done < arr.shape.size) {
@@ -600,7 +601,7 @@ pub const Frame = struct {
                 if (ag.kind == .raw_ptr) return slices.evalRaw(self, dst, ag);
                 if (ag.kind != .array) return error.GapAggregate;
                 const arr = try self.array(dst.t);
-                if (ag.kind.array != arr.elem) return error.InvalidArrayElement;
+                if (!try interchangeable(self.ts, ag.kind.array, arr.elem)) return error.InvalidArrayElement;
                 const fields = try range(graph.Operand, self.body.operands, ag.fields);
                 if (fields.len != arr.len) return error.InvalidArrayLength;
                 try self.charge(arr.shape.size);
@@ -619,7 +620,7 @@ pub const Frame = struct {
                 try self.elements.resize(self.a, fields.len);
                 for (fields, self.elements.items) |op, *bits| {
                     const val = try self.operand(op);
-                    if (val.t != arr.elem) return error.InvalidArrayElement;
+                    if (!try interchangeable(self.ts, val.t, arr.elem)) return error.InvalidArrayElement;
                     bits.* = val.bits;
                 }
                 for (self.elements.items, 0..) |bits, i| try self.write(try arr.at(self.mem, dst, i), bits);
@@ -726,7 +727,7 @@ pub const Frame = struct {
         if (!variadic and operands.len != callee.args) return error.CallArity;
         const dest = try self.place(call.dest);
         if (call.target == null and dest.t != ty.Ty.never) return error.InvalidDivergingCall;
-        if (!try @import("places.zig").agrees(self.a, self.ts, callee.locals[0].ty, dest.t)) return error.CallResultType;
+        if (!try interchangeable(self.ts, dest.t, callee.locals[0].ty)) return error.CallResultType;
         const about = try self.known.localsOf(self.a, self.ts, self.loaded.pool, callee);
         if (resolved) |v| {
             if ((try virtual.behind(self.ts, self.table, callee.locals[1].ty, v.declared)).from != v.receiver.t) return error.InvalidVtableReceiver;
@@ -774,7 +775,7 @@ pub const Frame = struct {
         const fixed = operands[0..if (variadic) callee.args else operands.len];
         for (fixed, (if (receiver == null) @as(usize, 1) else 2)..) |op, i| {
             const dst = try child.place(.of(@fromBackingInt(@as(u32, @intCast(i)))));
-            if (op == .constant and op.constant.ty != dst.t) return error.CallArgumentType;
+            if (op == .constant and !try interchangeable(self.ts, op.constant.ty, dst.t)) return error.CallArgumentType;
             try self.assign(dst, .{ .use = op });
         }
         if (receiver) |src| try self.mem.writePointer(locals[1].?, 8, src.address);

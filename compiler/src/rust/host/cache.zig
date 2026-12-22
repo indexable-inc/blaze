@@ -225,7 +225,7 @@ pub const Cache = struct {
         if (self.immutable) if (self.hashes.get(path)) |digest| return digest;
         const digest = switch (kind) {
             .file => try Known.file(self.known, self.runner.io, Dir.cwd(), path),
-            .tree => try snapshot(a, self.runner.io, path, .package, self.known),
+            .tree => if (self.known) |k| try k.tree(a, path) else try snapshot(a, self.runner.io, path, .package, null),
         };
         if (self.immutable) try self.hashes.put(self.arena, try self.arena.dupe(u8, path), digest);
         return digest;

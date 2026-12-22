@@ -346,7 +346,7 @@ pub const Queue = struct {
 
         fn tracked(context: *anyopaque, d: Def) anyerror!bool {
             const p: *Program = @ptrCast(@alignCast(context));
-            return adapters.tracked(p.queue.q, d);
+            return p.queue.dispatch.tracks(p.queue, d);
         }
         fn located(context: *anyopaque, site: code.constants.Site) anyerror!code.constants.ImageId {
             const p: *Program = @ptrCast(@alignCast(context));
@@ -660,7 +660,7 @@ pub const Queue = struct {
         const q = self.q;
         if (q.kind(f.def) != .fn_ and q.kind(f.def) != .assoc_fn) return error.GapCallableShim;
         if (q.node(f.def) != .item_fn) return error.GapBodyOrigin;
-        switch (adapters.linkage(q, f.def)) {
+        switch ((try self.dispatch.marksOf(self, f.def)).linkage) {
             .external => {},
             // A weak declaration is null where nothing defines it, which a call cannot say.
             .weak => if (q.node(f.def).item_fn.body == .none) return error.GapLinkage,
@@ -706,7 +706,7 @@ pub const Queue = struct {
             return self.ids.put(self.a, key, .{ .id = id, .symbol = symbol, .signature = sig });
         }
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
-        try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .location = try adapters.tracked(q, f.def) });
+        try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .location = try self.dispatch.tracks(self, f.def) });
         try self.jobs.append(self.a, .{ .external = symbol, .external_signature = c_sig, .key = key, .depth = depth, .foreign = foreign_abi, .forward = forward });
         if (forward) |to| if (to) |provider| try self.demand(provider, depth + 1);
         self.out.chain = @max(self.out.chain, depth);
@@ -766,7 +766,7 @@ pub const Queue = struct {
     }
 
     /// The body of `d` as its source says it, with its types.
-    pub fn checkedBody(self: *Queue, d: Def) anyerror!*const bodies.stored.Checked.Body {
+    pub fn checkedBody(self: *Queue, d: Def) anyerror!*const bodies.stored.Checked.Kept {
         const q = self.q;
         const prior = q.faults.items.len;
         const found = bodies.stored.checked(q, d) catch |err| return self.refused(.bodies, if (err == error.Cycle) error.BodyNeedsItself else err);
@@ -797,7 +797,7 @@ pub const Queue = struct {
         q.current = d.owner();
         const checked = try self.checkedBody(d);
         const in_const = self.program != null;
-        const whole: ?*const Family = if (checked.h.unrolled != 0) null else whole: {
+        const whole: ?*const Family = if (checked.unrolled != 0) null else whole: {
             const prior = q.faults.items.len;
             const found = flows.stored.graph(q, d, in_const) catch |err| return self.refused(.flow, if (err == error.Cycle) error.BodyNeedsItself else err);
             break :whole switch (found.*) {
@@ -809,15 +809,16 @@ pub const Queue = struct {
                 },
             };
         };
-        if (whole) |f| if (!q.db.obligations or !try self.varies(d, &checked.t)) return f;
+        if (whole) |f| if (!q.db.obligations or !try self.varies(d, checked)) return f;
         const slot: Narrow = .{ .key = key, .in_const = in_const };
         if (self.narrow.get(slot)) |f| return f;
         const made = try self.a.create(Family);
-        made.* = if (whole == null) try self.unrolledGraph(key, checked) else made: {
+        const body = try checked.open(self.scratch);
+        made.* = if (whole == null) try self.unrolledGraph(key, &body) else made: {
             // The generic graph is the proof. What the arguments make a type owe is still checked.
-            var typed = try self.visit(checked.t, key.args);
+            var typed = try self.visit(body.t, key.args);
             typed.args = key.args;
-            break :made switch (try self.flow(key, &checked.h, &typed, .instance)) {
+            break :made switch (try self.flow(key, &body.h, &typed, .instance)) {
                 .family => |f| f,
                 .fault => |fault| return self.flowFault(fault),
                 .refused => unreachable,
@@ -867,10 +868,8 @@ pub const Queue = struct {
     }
 
     /// Whether the types of the body change on the way to an instance.
-    fn varies(self: *Queue, d: Def, t: *const typed_tree.Typed) !bool {
-        if ((try self.q.generics(d)).count() != 0 or self.ts.flags(try flows.stored.declared(self.ts, self.q, d)).has_alias) return true;
-        inline for (.{ t.expr_ty, t.pat_ty, t.local_ty }) |column| for (column) |x| if (self.ts.flags(x).has_alias) return true;
-        return false;
+    fn varies(self: *Queue, d: Def, checked: *const bodies.stored.Checked.Kept) !bool {
+        return checked.projects or (try self.q.generics(d)).count() != 0 or self.ts.flags(try flows.stored.declared(self.ts, self.q, d)).has_alias;
     }
 
     /// At most `most` copies of the members of each loop, with the types that only a member decides.
@@ -961,7 +960,7 @@ pub const Queue = struct {
 
     pub fn hold(self: *Queue, lit: @FieldType(@FieldType(cfg.Constant, "value"), "bytes")) !void {
         const image = self.pool.literals.get(lit) orelse try self.pool.literal(lit, self.q.text(lit.text));
-        if (self.program == null and self.pool.image(image).home == null) try self.pool.place(image, false);
+        if (self.program == null and self.pool.image(image).state != .placed) try self.pool.place(image, false);
     }
 
     /// A `&'static str`, of type `t`, that no source spells.
@@ -1021,7 +1020,7 @@ pub const Queue = struct {
             if (self.q.db.crates[f.def.crate].metadata.items[f.def.index].link_section) |s| {
                 if (!try sections.plainCode(self.q.db.crates[f.def.crate], self.q.text(s))) return error.GapLinkSection;
             }
-            if (self.q.kind(f.def) != .closure and has(self.q, f.def, "naked")) {
+            if ((try self.dispatch.marksOf(self, f.def)).naked) {
                 if (self.asks != null) self.outside = true;
                 const machine = try assembly.naked(self, &(try self.named(job.key)).head, f.args, job.depth);
                 self.jobs.items[i].machine = machine;
@@ -1132,10 +1131,17 @@ pub const Queue = struct {
             },
             .static => |s| {
                 try self.bind(s.def, depth);
-                if (self.pool.threads.get(s.def)) |t| return if (s.form == .thread) .{ .number = t.number } else null;
-                const image = self.pool.image(self.pool.statics.get(s.def).?);
-                if (image.external) |symbol| return if (s.form == .external) .{ .number = symbol } else null;
-                return if (s.form == .own) .{ .number = image.home.?.offset } else null;
+                return switch (self.pool.standing(s.def) orelse return error.GapStatic) {
+                    .thread => |number| if (s.form == .thread) .{ .number = number } else null,
+                    .external => |symbol| if (s.form == .external) .{ .number = symbol } else null,
+                    // The need for its address has the number.
+                    .function => |key| if (s.form == .function and s.form.function == key) .{} else null,
+                    .own => |state| switch (state) {
+                        .placed => |home| if (s.form == .own) .{ .number = home.offset } else null,
+                        // The program finds out by itself what its value lacks.
+                        .missing, .loose => null,
+                    },
+                };
             },
             .personality => try self.personality(depth),
             .@"resume" => try self.resumes(),
@@ -1147,7 +1153,7 @@ pub const Queue = struct {
             // One without code keeps no memory either.
             .site => |site| if ((self.shared[0] orelse self.shared[1].?).variant.options.code) {
                 try self.locations.at(self, site.site, site.called);
-                return .{ .number = self.pool.image(self.pool.locations.get(site.site).?).home.?.offset };
+                return .{ .number = (try self.pool.image(self.pool.locations.get(site.site).?).placement()).offset };
             },
         }
         return .{};
@@ -1179,7 +1185,7 @@ pub const Queue = struct {
         const out = try self.a.alloc(u32, c.sites.len);
         for (c.sites, out) |site, *to| to.* = switch (site.to) {
             .need => |n| numbers[n].number,
-            .datum => |n| self.pool.image(images[n]).home.?.offset,
+            .datum => |n| (try self.pool.image(images[n]).placement()).offset,
             .symbol => |name| try self.out.module.internExternSym(self.a, name),
         };
         return out;
@@ -1565,7 +1571,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         }
         try queue.finish(workers);
         // Nothing here runs before the roots.
-        if (queue.sections.starts.len != 0) return error.GapLinkSection;
+        if (queue.sections.begins()) return error.GapLinkSection;
         return;
     }
     if (out.test_mode) return @import("test_program.zig").build(&queue, root, workers);
@@ -1622,7 +1628,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     }
     if (measurement) |m| return queue.measure(m.backing, m.coverage, workers, null);
     try queue.finish(workers);
-    if (wrap or queue.sections.starts.len != 0) {
+    if (wrap or queue.sections.begins()) {
         var b = try ssa.SsaBuilder.init(a, "", &.{ .u64, .u64 }, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());

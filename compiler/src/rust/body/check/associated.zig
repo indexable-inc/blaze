@@ -632,7 +632,7 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
     const candidate = while (true) {
         if (try probe(c, &s, e, name, base, null, .all, &miss)) |found| break found;
         if (miss.retry()) continue;
-        if (miss.private) return error.PrivateAssociatedValue;
+        if (miss.private) return c.fault(e, .private_item, base, .err);
         return c.fault(e, .no_method, base, .err);
     };
     const m = try attempt(c, &s, e, base, candidate, false, true) orelse return error.AssociatedProbeChanged;

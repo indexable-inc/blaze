@@ -345,7 +345,7 @@ const Sweep = struct {
         _ = s.arena.reset(.retain_capacity);
         const a = s.arena.allocator();
         var used: u8 = 0;
-        const m = (around(a, op, vector, ty, at, operand, &used) catch |err| return if (err == error.NoSuchOperation) 0 else err) orelse return 0;
+        const m = (around(a, op, vector, ty, at, operand, &used) catch |err| return if (err == error.NoSuchOperation or err == error.VariableChangesType) 0 else err) orelse return 0;
         inline for (.{ arm.CodegenMode, x86.CodegenMode }) |Mode| for (std.enums.values(Mode)) |mode| {
             // Confined memory has no meaning outside SFI.
             if (!mode.isSfi() and (confined(op) or operand == .result and confined(operand.result))) continue;

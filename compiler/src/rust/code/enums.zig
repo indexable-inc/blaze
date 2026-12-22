@@ -1,4 +1,5 @@
 const std = @import("std");
+const interchangeable = @import("../types/relate.zig").interchangeable;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const layout = @import("../layout/mod.zig");
@@ -155,7 +156,7 @@ pub const Enum = struct {
         if (ag.kind != .adt) return error.InvalidEnum;
         const a = ag.kind.adt;
         const def = ts.get(t).adt;
-        if (def.def != a.def or def.args != a.args or a.active_field != null or a.variant >= e.count) return error.InvalidEnum;
+        if (def.def != a.def or !try interchangeable(ts, def.args, a.args) or a.active_field != null or a.variant >= e.count) return error.InvalidEnum;
         const ops = try lower.range(g.Operand, body.operands, ag.fields);
         if (ops.len != e.variants[a.variant].len) return error.InvalidEnum;
         return ops;
@@ -215,7 +216,7 @@ pub fn assign(c: *C, dest: places.Slot, e: Enum, r: g.Rvalue) !void {
             var payload = ssa.NONE;
             if (ops.len == 1) {
                 const v = ops[0];
-                if (try c.operandType(v) != e.elem()) return error.InvalidField;
+                if (!try interchangeable(c.ts, try c.operandType(v), e.elem())) return error.InvalidField;
                 payload = try @import("floats.zig").bits(c.b, try c.operand(v), .u64);
             }
             const tag = try e.encoded(variant);
@@ -227,7 +228,7 @@ pub fn assign(c: *C, dest: places.Slot, e: Enum, r: g.Rvalue) !void {
             try values.put(c, dest, .{ .word = word });
         },
         .use => |op| {
-            if (!try c.agrees(try c.operandType(op), dest.t)) return error.InvalidEnum;
+            if (!try interchangeable(c.ts, try c.operandType(op), dest.t)) return error.InvalidEnum;
             try values.put(c, dest, try values.read(c, op));
         },
         else => return error.GapEnumRvalue,

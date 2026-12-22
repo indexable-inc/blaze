@@ -4,6 +4,7 @@ pub const records_api = @import("records.zig");
 const slices = @import("slices.zig");
 const enums = @import("enums.zig");
 const std = @import("std");
+const interchangeable = @import("../types/relate.zig").interchangeable;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -29,15 +30,6 @@ pub fn pointee(ts: ty.Types, t: ty.Ty) !ty.Ty {
         inline .ref, .ptr => |p| p.ty,
         else => error.InvalidDeref,
     };
-}
-
-/// Whether a value of one type can go where the other is written. Pointers to functions, which can be deep inside,
-/// differ in the lifetimes that they bind: `fn(&'static str)` takes a `for<'a> fn(&'a str)`. The checks before this
-/// decided which way it goes.
-pub fn agrees(a: std.mem.Allocator, ts: ty.Types, value: ty.Ty, place: ty.Ty) !bool {
-    if (value == place) return true;
-    var table = @import("../types/infer.zig").Table.codegen(a, ts);
-    return @import("../types/relate.zig").eq(&table, value, place);
 }
 
 pub fn thinWith(ts: ty.Types, t: ty.Ty, table: ?*const records_api.Table) !void {
@@ -427,7 +419,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
         // The word of an object beside its address is a pointer too.
         .unary => |x| if (x.op == .ptr_metadata) try slices.metadata(c, dest.t, x.value) else return error.GapPointerRvalue,
         .use => |op| blk: {
-            if (try c.operandType(op) != dest.t) return error.PointerTypeMismatch;
+            if (!try interchangeable(c.ts, try c.operandType(op), dest.t)) return error.PointerTypeMismatch;
             break :blk try c.operand(op);
         },
         inline .ref, .raw_ref => |x| blk: {

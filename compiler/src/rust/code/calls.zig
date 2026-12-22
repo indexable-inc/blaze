@@ -2,6 +2,7 @@ pub const records_api = @import("records.zig");
 const slices = @import("slices.zig");
 const virtual = @import("virtual.zig");
 const std = @import("std");
+const interchangeable = @import("../types/relate.zig").interchangeable;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -375,13 +376,13 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     const fixed = types.len - 1;
     if (fixed > operands.len or (!sig.flags.variadic and fixed != operands.len)) return error.CallArity;
     const result = types[fixed];
-    if (result.sort != .ty or !try c.agrees(result.term(), dest.t)) return error.CallResultType;
+    if (result.sort != .ty or !try interchangeable(c.ts, result.term(), dest.t)) return error.CallResultType;
     var plan = try Plan.init(c.ts, dest.t, foreign, opts);
     for (operands, 0..) |op, i| {
         const actual = try c.operandType(op);
         if (i < fixed) {
             const owned = i == 0 and method != null and method.?.owned;
-            if (types[i].sort != .ty or !try c.agrees(actual, if (owned) try places.pointee(c.ts, types[i].term()) else types[i].term())) return error.CallArgumentType;
+            if (types[i].sort != .ty or !try interchangeable(c.ts, if (owned) try places.pointee(c.ts, types[i].term()) else types[i].term(), actual)) return error.CallArgumentType;
         } else {
             if (i == fixed) plan.c.?.cursor.variadic();
             if (c.ts.tag(actual) == .prim) switch (c.ts.get(actual).prim) {

@@ -1,5 +1,6 @@
 const enums = @import("enums.zig");
 const std = @import("std");
+const interchangeable = @import("../types/relate.zig").interchangeable;
 const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
@@ -106,7 +107,7 @@ pub const Record = struct {
         if (kind != .adt or ts.tag(t) != .adt) return error.InvalidRecord;
         const adt = kind.adt;
         const def = ts.get(t).adt;
-        if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or (adt.active_field != null) != rec.overlay) return error.InvalidRecord;
+        if (adt.def != def.def or !try interchangeable(ts, adt.args, def.args) or adt.variant != 0 or (adt.active_field != null) != rec.overlay) return error.InvalidRecord;
         const active = adt.active_field orelse return .{ .len = @intCast(rec.fields.len) };
         if (active >= rec.fields.len) return error.InvalidRecord;
         return .{ .start = active, .len = 1 };
@@ -281,7 +282,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     if (rec.enumeration) |e| return enums.assign(c, dest, e, r);
     switch (r) {
         .use => |op| {
-            if (!try c.agrees(try c.operandType(op), dest.t)) return error.InvalidAssignment;
+            if (!try interchangeable(c.ts, try c.operandType(op), dest.t)) return error.InvalidAssignment;
             try values.put(c, dest, try values.read(c, op));
         },
         .aggregate => |ag| {
@@ -296,7 +297,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             if (!rec.scalars(c.ts)) return values.aggregate(c, dest, fields, rec.fields[part.start..][0..part.len], rec.info.offsets[part.start..][0..part.len]);
             var parts: [2]V = @splat(ssa.NONE);
             for (fields, rec.fields, parts[0..fields.len]) |op, t, *v| {
-                if (!try c.agrees(try c.operandType(op), t)) return error.InvalidField;
+                if (!try interchangeable(c.ts, try c.operandType(op), t)) return error.InvalidField;
                 v.* = try floats.bits(c.b, try c.operand(op), .u64);
             }
             try values.put(c, dest, if (fields.len == 1) .{ .word = parts[0] } else .{ .pair = .{ .lo = parts[0], .hi = parts[1] } });
@@ -356,7 +357,7 @@ fn evalEach(self: *eval.Frame, dst: eval.Slot, operands: []const g.Operand, fiel
         temp.most = temp.by(most);
     };
     for (operands, fields, offsets) |op, t, off| {
-        if (op == .constant and op.constant.ty != t) return error.InvalidField;
+        if (op == .constant and !try interchangeable(self.ts, op.constant.ty, t)) return error.InvalidField;
         try self.assign(try temp.part(self.mem, t, off), .{ .use = op });
     }
     try self.mem.copy(dst.address, temp.address, info.size, dst.by(info.alignment), true);

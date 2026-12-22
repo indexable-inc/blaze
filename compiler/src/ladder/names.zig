@@ -541,7 +541,7 @@ const Lack = struct {
 fn missesName(f: defs.Fault) bool {
     return switch (f.code) {
         .unresolved_import, .unresolved_path, .unresolved_macro => true,
-        .syntax, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate, .missing_library, .gap => false,
+        .syntax, .outer_parameter, .outer_label, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate, .missing_library, .gap => false,
     };
 }
 
@@ -588,7 +588,7 @@ const Batch = struct {
             lane.budget.?.begin(0);
             lane.empty();
             result.* = .{ .slot = slot };
-            const row = parts.overtime(lane.keep.allocator(), slot.at(), part.limit_ns / std.time.ns_per_s) catch |e| return part.fail(e);
+            const row = parts.overtime(lane.keep.allocator(), slot.at(), part.limit / 1_000_000_000) catch |e| return part.fail(e);
             result.rows.bad.append(lane.keep.allocator(), row) catch |e| return part.fail(e);
         }
         if (result.failed) |err| if (err == error.Unchanged) {
@@ -855,7 +855,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         lane.team = if (packages.items.len == 1) whole else .{};
         lane.library = base_library;
         lane.keys = known;
-        if (shared) |*s| lane.held = .{ .shared = s, .waits = if (part) |p| &p.slots[i].waits else null };
+        if (shared) |*s| lane.held = .{ .shared = s, .wait = if (part) |p| &p.slots[i].wait else null };
         if (dir_scripts) |home| lane.scripts = try Replay.open(lane.outputs.allocator(), io, home, null);
         lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = if (corpus != null) packages.items[0].base else try path.join(a, &.{ dir, "src" }), .index_dir = try path.join(a, &.{ dir, "index" }) };
     }

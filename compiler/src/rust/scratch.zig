@@ -101,7 +101,8 @@ pub const Scratch = struct {
     fn resize(ctx: *anyopaque, memory: []u8, _: Alignment, len: usize, _: usize) bool {
         const s: *Scratch = @ptrCast(@alignCast(ctx));
         const chunk = s.chunks.items[s.top.chunk];
-        if (memory.ptr + memory.len != chunk.ptr + s.top.used) return len <= memory.len;
+        // The chunk before can end where this one starts, so its last allocation ends there too while this one is empty.
+        if (memory.len > s.top.used or memory.ptr + memory.len != chunk.ptr + s.top.used) return len <= memory.len;
         const start = s.top.used - memory.len;
         if (len > chunk.len - start) return false;
         s.top.used = start + len;
@@ -148,4 +149,20 @@ test "rust.names scratch can be used after memory ran out" {
     try t.expectError(error.OutOfMemory, a.alloc(u8, 1 << 20));
     a.free(kept);
     try t.expectEqual(0, s.top.used);
+}
+
+test "rust.names scratch frees what ends where the next chunk starts" {
+    const t = std.testing;
+    const room = try t.allocator.alloc(u8, 1 << 21);
+    defer t.allocator.free(room);
+    var fixed: std.heap.FixedBufferAllocator = .init(room);
+    var s: Scratch = .init(fixed.allocator());
+    defer s.deinit();
+    const a = s.allocator();
+    _ = try a.alloc(u8, Scratch.first_chunk - 1);
+    const last = try a.alloc(u8, 1);
+    a.free(try a.alloc(u8, 8));
+    try t.expectEqual(s.chunks.items[1].ptr, last.ptr + last.len);
+    a.free(last);
+    try t.expectEqual(Scratch.Mark{ .chunk = 1 }, s.top);
 }

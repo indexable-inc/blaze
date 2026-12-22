@@ -1,6 +1,7 @@
 //! How a value of a type travels: in no register, one, two, or behind an address.
 //! Locals, stores, arguments and results all ask `classify`, so they cannot disagree.
 const std = @import("std");
+const interchangeable = @import("../types/relate.zig").interchangeable;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -185,7 +186,7 @@ pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand, fields: []con
     const held = try c.b.allocator.alloc(Value, ops.len);
     defer c.b.allocator.free(held);
     for (ops, fields, held) |op, t, *v| {
-        if (!try c.agrees(try c.operandType(op), t)) return error.InvalidField;
+        if (!try interchangeable(c.ts, try c.operandType(op), t)) return error.InvalidField;
         v.* = try read(c, op);
         if (v.* != .memory) continue;
         const src = switch (op) {

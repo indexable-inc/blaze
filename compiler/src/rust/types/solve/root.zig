@@ -53,6 +53,26 @@ const Normal = struct {
         slot.value = value;
     }
 };
+/// Which impl a goal without variables selects.
+const Pick = struct {
+    /// `ignores`: finding it ignored a lifetime. `owes`: it left a debt, which has no room here.
+    const Answer = struct { inst: ?Instance, ignores: bool, owes: bool };
+    busy: std.atomic.Value(bool) = .init(false),
+    key: u128 = std.math.maxInt(u128),
+    answer: Answer = undefined,
+
+    fn get(slot: *Pick, key: u128) ?Answer {
+        if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return null;
+        defer slot.busy.store(false, .release);
+        return if (slot.key == key) slot.answer else null;
+    }
+    fn put(slot: *Pick, key: u128, answer: Answer) void {
+        if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return;
+        defer slot.busy.store(false, .release);
+        slot.key = key;
+        slot.answer = answer;
+    }
+};
 /// How each nominal type uses its parameters, two bits each.
 pub const Variance = struct {
     const Slot = struct { busy: std.atomic.Value(bool) = .init(false), key: u32 = std.math.maxInt(u32), bits: u64 = 0 };
@@ -154,6 +174,7 @@ pub const Cache = struct {
     /// See `flow/check/reach.zig`.
     reach: Variance = .{},
     orders: Orders = .{},
+    picks: [1024]Pick = @splat(.{}),
     normalizations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     forms: [1024]Normal = @splat(.{}),
     evaluations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
@@ -174,6 +195,10 @@ pub const Cache = struct {
     }
     fn slot(c: *Cache, k: u64) *std.atomic.Value(u64) {
         return if (c.wide) |w| &w.slots[c.slotAt(k)] else &c.slots[c.slotAt(k)];
+    }
+    fn pick(c: *Cache, k: u128) *Pick {
+        const h = (@as(u64, @truncate(k)) ^ @as(u64, @truncate(k >> 64))) *% 0x9e3779b97f4a7c15;
+        return &c.picks[h >> 54];
     }
     fn form(c: *Cache, k: u64) *Normal {
         return if (c.wide) |w| &w.forms[c.formAt(k)] else &c.forms[c.formAt(k)];
@@ -1195,6 +1220,28 @@ pub fn Solver(comptime Q: type) type {
             return .{ .def = from.def, .args = try concat(ts, ts.items(from.args), ts.items(args)[ts.items(trait_args).len..]) };
         }
         pub fn selectImpl(s: *Self, tr: Def, args: Term) anyerror!?Instance {
+            return s.selection(tr, args, .kept);
+        }
+        /// `ignored`: the caller asks for what the impl owes in its own way.
+        pub fn selection(s: *Self, tr: Def, args: Term, debts: enum { kept, ignored }) anyerror!?Instance {
+            const shared = !args.isLocal() and !s.env.isLocal() and s.trace == null and !s.ts.flags(args).has_infer;
+            const key = @as(u128, @as(u32, @bitCast(tr))) << 64 | @as(u64, @backingInt(s.env)) << 32 | @backingInt(args);
+            if (shared) if (s.cache.pick(key).get(key)) |hit| if (!hit.owes or debts == .ignored) {
+                s.regional = s.regional or hit.ignores;
+                return hit.inst;
+            };
+            const outside = s.regional;
+            s.regional = false;
+            defer s.regional = s.regional or outside;
+            const reads = s.closure_reads;
+            const cycles = s.cycles;
+            const owed = s.table.owed.items.len;
+            const inst = try s.selected(tr, args);
+            if (shared and reads == s.closure_reads and cycles == s.cycles and (inst == null or !inst.?.args.isLocal()))
+                s.cache.pick(key).put(key, .{ .inst = inst, .ignores = s.regional, .owes = s.table.owed.items.len != owed });
+            return inst;
+        }
+        fn selected(s: *Self, tr: Def, args: Term) anyerror!?Instance {
             var chosen: ?Instance = null;
             var refused: ?Result = null;
             var sole: ?Def = null;
@@ -1341,7 +1388,14 @@ pub fn Solver(comptime Q: type) type {
                 if (k != .alias) return null;
                 switch (k.alias.kind) {
                     .opaque_ => try s.table.bind(o.target, o.alias),
-                    .projection => try goals.append(s.table.a, try s.valued(k.alias, o.target)),
+                    .projection => {
+                        // One that waits for no variable has its value now. As a goal, `<T as Tr>::X` of a parameter
+                        // would give itself back, and be parted again without end.
+                        var value = o.alias;
+                        if (!s.ts.flags(o.alias).has_infer and (try s.normalize(&value)).status == .yes) {
+                            try s.table.bind(o.target, value);
+                        } else try goals.append(s.table.a, try s.valued(k.alias, o.target));
+                    },
                     .inherent, .free => return null,
                 }
             }
