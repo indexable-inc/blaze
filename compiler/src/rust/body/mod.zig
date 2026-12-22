@@ -20,6 +20,7 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn f(p:P)-><Q as A>::X{p.get()} trait A{type X;fn get(self)->Self::X;} struct P;struct Q;impl A for P{type X=u8;fn get(self)->u8{1}} impl A for Q{type X=u8;fn get(self)->u8{2}}", null },
         .{ "fn f()->u8 {macro_rules! val { () => {{ let v:(u8,bool)=(7,true); v.0 }} } val!()}", null },
         .{ "fn f(shared:&(u8,u8))->u8 {let g=||shared.0+shared.1;g()}", null },
         .{ "fn f(x:[bool;2]) {match x {[true,..] | [false,true] | [false,false]=>()}}", null },
