@@ -102,10 +102,20 @@ questions again, and only a script whose answers changed runs again.
 Below OUT_DIR: a script with the shims may start a program that it compiled there (a configure script's probes). That
 is native code of its own either way, so it gains nothing:
 - the sandbox asks about the resolved path. A symlink or `..` that leads out is refused, and so is a hard link.
-- the program keeps the profile: no network, the same files, no other program, so no `#!/bin/sh` either.
+- the program keeps the profile: no network, the same files, no other program of the machine.
 - a setuid or setgid file is refused.
 - a run without shims has no such grant. Proc macros never have shims.
 Each of these is a case of the test "a script starts programs below its OUT_DIR". macOS only, as are the shims.
+
+The base set (`src/base/`, D192, `docs/plan/design/base-tools.md`): `sh`, `make`, `sed`, `awk`, `grep`, `cp`, `patch` and
+the others in `base/names.zig` are one program of ours, the shim itself. They run in the script's own sandbox and ask
+the driver nothing:
+- what one of them does not do fails the script with `UnsupportedBaseProgram` and the words for it. It is never a
+  status, because a configure script takes that for an answer.
+- `uname`, `hostname`, `date` and the order of a directory are the same on every machine.
+- their tests hold what the Mac's own programs gave: `base/recorded.zig` for single programs, `base/cases` for scripts.
+- a file that starts with `#!/bin/sh` runs in our shell also when the script starts it directly (`parents.c`).
+- not there: cmake, perl, python, m4, bash. A script then hears of a missing program, as on a machine without it.
 
 The C toolchain: the driver checks the command (`native_tool.zig`) and runs the pinned Zig as a second guest:
 - it reads what the script reads and Zig's library, and writes OUT_DIR and a cache

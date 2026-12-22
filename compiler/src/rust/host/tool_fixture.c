@@ -77,6 +77,15 @@ static int common(const char *what, const char *path) {
     return 9;
 }
 
+// A script of the shell, started as a program: the system would start /bin/sh for it.
+static int configure(void) {
+    int f = open("configure", O_WRONLY | O_CREAT, 0755);
+    return write(f, "#! /bin/sh\necho ran $*\n", 22) != 22 || close(f);
+}
+static int direct(void) {
+    say("spawn", start("./configure", (char *[]){"./configure", "a", "b", NULL}));
+    return execvp("./configure", (char *[]){"./configure", "c", NULL});
+}
 static int copy(const char *from, const char *to) {
     char bytes[1 << 16];
     int in = open(from, O_RDONLY), made = open(to, O_WRONLY | O_CREAT | O_EXCL, 0755);
@@ -93,7 +102,7 @@ static int child(const char *what, const char *image, const char *out) {
     if (!strcmp(what, "hardlink")) return say(what, link(getenv("ZIG"), p));
     if (!strcmp(what, "script")) {
         int f = open(p, O_WRONLY | O_CREAT, 0755);
-        if (write(f, "#!/bin/sh\nexit 0\n", 17) != 17 || close(f)) return 1;
+        if (write(f, "#!/bin/zsh\nexit 0\n", 18) != 18 || close(f)) return 1;
         return say(what, start(p, (char *[]){p, NULL}) < 0);
     }
     if (!strcmp(what, "dots")) {
@@ -125,6 +134,17 @@ int main(int argc, char **argv) {
         if (cc((char *[]){"cc", "-O2", "-g", "-c", "t.c", "-o", a, NULL})) return 1;
         return cc((char *[]){"ar", "cq", b, a, NULL});
     }
+    if (!strcmp(what, "base-refuses")) return cc((char *[]){"sh", "-c", "if ls -l; then :; fi; echo went on", NULL});
+    // What configure scripts do: a probe that compiles, runs and is read back, then a header, then make.
+    if (!strcmp(what, "base")) return chdir(out) || configure() || cc((char *[]){"sh", "-c",
+        "PATH=$0; export PATH\n"
+        "cat >conftest.c <<_EOF\n#include <stdio.h>\nint main(void) { FILE *f = fopen(\"conftest.out\", \"w\"); return fprintf(f, \"%d\", (int)sizeof(void *)) < 0 || fclose(f); }\n_EOF\n"
+        "if { cc -o conftest conftest.c; } 2>conftest.err && ./conftest; then echo 'compiler works'; else cat conftest.err; exit 1; fi\n"
+        "size=`cat conftest.out`; echo \"size $size\"\n"
+        "echo '#undef SIZE' | sed \"s/^#undef \\(SIZE\\)/#define \\1 $size/\" >config.h\n"
+        "rm -f conftest*\n"
+        "printf 'all: f.o ; @echo made $(basename $<)\\nf.o: f.c ; @$(CC) -c $< -o $@\\nf.c: ; @echo \"int f;\" > $@\\n' >Makefile\n"
+        "make CC=cc\n", getenv("PATH"), NULL}) || direct();
     if (!strcmp(what, "sdk")) return cc((char *[]){"cc", "-c", "sdk.c", "-o", a, NULL});
     if (!strcmp(what, "flag")) return cc((char *[]){"cc", "-fplugin=x.so", "-c", "t.c", "-o", a, NULL});
     if (!strcmp(what, "outside")) return cc((char *[]){"cc", "-c", "t.c", "-o", "t.o", NULL});

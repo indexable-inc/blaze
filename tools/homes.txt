@@ -10,6 +10,7 @@ affine dependence and bounds proofs	crates/blaze-lir	blaze_lir::polyhedral
 ar archive reading (BSD and GNU)	crates/blaze-ar	blaze_ar
 arena collections (no stored allocator)	crates/blaze-own	blaze_own::cap::Vec
 arena hash map and set (no stored allocator)	crates/blaze-hash	blaze_hash::cap
+base tools	compiler/src/base	the programs that a build script finds: sh, make, sed
 base64	crates/blaze-base64	blaze_base64::Engine
 blake3	crates/blaze-blake3	blaze_blake3::hash
 blaze home and checkout paths	crates/blaze-paths	blaze_paths

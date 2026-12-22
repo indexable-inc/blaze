@@ -26,7 +26,7 @@ zig cc -O2 src/rust/host/tool_fixture.c -o "$root/tool_fixture"
 cp "$root/tool_fixture" "$root/hostile/zig"
 zig run sources.zig -- src "$root/sources.zig"
 zig build-exe -O ReleaseSafe -lc --dep sources -Mroot=src/host_tool_main.zig -Msources="$root/sources.zig" -femit-bin="$root/shim"
-for name in rustc pkg-config cc c++ clang clang++ gcc g++ ar ranlib x86_64-linux-gnu-gcc; do cp "$root/shim" "$root/shims/$name"; done
+for name in $(sed -n 's/^    "\(.*\)",$/\1/p' src/base/names.zig) rustc pkg-config cc c++ clang clang++ gcc g++ ar ranlib x86_64-linux-gnu-gcc; do cp "$root/shim" "$root/shims/$name"; done
 zig cc -O2 -shared src/rust/host/parents.c -o "$root/shims/libblaze-host-parents.dylib"
 echo SECRET >"$root/secret"
 echo 'int f(int x) { return x + 1; }' >"$root/csrc/t.c"
@@ -59,6 +59,11 @@ rustc +nightly-2026-11-15 -Ccodegen-units=1 --edition 2024 "$root/macro_program.
 rustc +nightly-2026-11-15 -vV >"$root/version"
 for pair in aarch64-unknown-linux-gnu:aarch64 x86_64-unknown-linux-gnu:x86 i686-unknown-linux-gnu:x86; do
     rustc +nightly-2026-11-15 --print target-features --target "${pair%:*}" | cmp - "src/rust/host/target_features/${pair#*:}.txt"
+done
+# Recorded from the Mac's own programs: see base/record.py.
+for case in shell files make patch; do
+    mkdir "$root/base_$case"
+    (cd "$root/base_$case" && env -i HOME=/ PATH="$root/shims" "$root/shims/sh" "$OLDPWD/src/base/cases/$case.sh" 2>/dev/null) | cmp - "src/base/cases/$case.out"
 done
 export BLAZE_HOST_FIXTURE=$root
 # Not the wrapper that `zig` is in tools/bin: a tool runs confined, and may open only this directory.

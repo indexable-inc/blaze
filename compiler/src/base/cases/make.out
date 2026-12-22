@@ -1,0 +1,85 @@
+echo cc -O1 -c src/a.c -o out/src/a.o stem=out/src/a && cp src/a.c out/src/a.o
+cc -O1 -c src/a.c -o out/src/a.o stem=out/src/a
+sym a.o a.sym
+echo cc -O1 -c src/b.c -o out/src/b.o stem=out/src/b && cp src/b.c out/src/b.o
+cc -O1 -c src/b.c -o out/src/b.o stem=out/src/b
+sym b.o b.sym
+echo cc -O1 -c src/c.c -o out/src/c.o stem=out/src/c && cp src/c.c out/src/c.o
+cc -O1 -c src/c.c -o out/src/c.o stem=out/src/c
+sym c.o c.sym
+echo 3 a.sym b.sym c.sym > out/ns.gen.h
+cp out/ns.gen.h out/ns.h
+echo cc -O1 -DPIC -c src/a.c -o out/src/a.pic.o stem=out/src/a.pic && cp src/a.c out/src/a.pic.o
+cc -O1 -DPIC -c src/a.c -o out/src/a.pic.o stem=out/src/a.pic
+echo cc -O1 -DPIC -c src/b.c -o out/src/b.pic.o stem=out/src/b.pic && cp src/b.c out/src/b.pic.o
+cc -O1 -DPIC -c src/b.c -o out/src/b.pic.o stem=out/src/b.pic
+echo cc -O1 -DPIC -c src/c.c -o out/src/c.pic.o stem=out/src/c.pic && cp src/c.c out/src/c.pic.o
+cc -O1 -DPIC -c src/c.c -o out/src/c.pic.o stem=out/src/c.pic
+echo hello world
+hello world
+second
+make: [lib] Error 1 (ignored)
+false
+make: [lib] Error 1 (ignored)
+item ns.h
+item a.pic.o
+item b.pic.o
+item c.pic.o
+-rx none one 3 a b c x.a <1> <2>
+a.x b.d bbnbnb b c a/ ./ a/b .y a.o b.o a1 b2
+a b src/a.c file simple q b
+sub 7 1
+0
+echo hello world
+hello world
+second
+make: [lib] Error 1 (ignored)
+false
+make: [lib] Error 1 (ignored)
+item ns.h
+item a.pic.o
+item b.pic.o
+item c.pic.o
+0
+echo cc -O1 -c src/b.c -o out/src/b.o stem=out/src/b && cp src/b.c out/src/b.o
+cc -O1 -c src/b.c -o out/src/b.o stem=out/src/b
+sym b.o b.sym
+echo 3 a.sym b.sym c.sym > out/ns.gen.h
+echo cc -O1 -DPIC -c src/b.c -o out/src/b.pic.o stem=out/src/b.pic && cp src/b.c out/src/b.pic.o
+cc -O1 -DPIC -c src/b.c -o out/src/b.pic.o stem=out/src/b.pic
+echo hello world
+hello world
+second
+make: [lib] Error 1 (ignored)
+false
+make: [lib] Error 1 (ignored)
+item ns.h
+item a.pic.o
+item b.pic.o
+item c.pic.o
+0
+0
+2
+mkdir -p out/src
+echo cc -O1 -c src/a.c -o out/src/a.o stem=out/src/a && cp src/a.c out/src/a.o
+0
+3 a.sym b.sym c.sym
+3 a.sym b.sym c.sym
+int a(void){return 1;}
+int a(void){return 1;}
+int a(void){return 1;}
+int b(void){return 1;}
+int b(void){return 1;}
+int b(void){return 1;}
+int c(void){return 1;}
+int c(void){return 1;}
+int c(void){return 1;}
+rule src/a.c a.o
+suffix src/a.c
+one
+two
+1c d one two t all 4
+2
+one
+0
+2

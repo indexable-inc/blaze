@@ -16,6 +16,13 @@ comptime {
     _ = @import("backend_tests/sandbox.zig");
     _ = @import("backend_tests/specialization.zig");
     _ = @import("backend_tests/targets.zig");
+    _ = @import("base/awk.zig");
+    _ = @import("base/files.zig");
+    _ = @import("base/glob.zig");
+    _ = @import("base/programs.zig");
+    _ = @import("base/regex.zig");
+    _ = @import("base/sed.zig");
+    _ = @import("base/text.zig");
     _ = @import("cas.zig");
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/env_cmd.zig");

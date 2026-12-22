@@ -34,7 +34,7 @@ pub const Tools = struct {
     libraries: []const libraries.Library = &.{},
 
     /// What a script can start.
-    pub const names = native_tool.names ++ [_]S{ "rustc", "pkg-config" };
+    pub const names = native_tool.names ++ [_]S{ "rustc", "pkg-config" } ++ @import("../../base/names.zig").all;
 
     pub fn measure(a: A, io: Io, zig: S) ![32]u8 {
         var h = std.crypto.hash.Blake3.init(.{});
@@ -43,6 +43,9 @@ pub const Tools = struct {
         return cache.finish(&h);
     }
 };
+
+/// The name in a request of `base/refuse.zig`, which only macOS compiles.
+pub const unsupported = "+unsupported";
 
 pub const Options = struct { worker: S, tools: Tools, source: S, out: S, reads: []const S, env: []const Env, probes: ?probes.Records };
 
@@ -171,6 +174,10 @@ pub const Broker = struct {
             break :blk bytes;
         };
         const request = std.json.parseFromSliceLeaky(native_tool.Request, a, text, .{}) catch return error.InvalidToolRequest;
+        if (std.mem.eql(u8, request.program, unsupported)) {
+            why.* = if (request.args.len == 1) request.args[0] else return error.InvalidToolRequest;
+            return error.UnsupportedBaseProgram;
+        }
         why.* = request.cwd;
         if (!try b.granted(a, request.cwd)) return error.ToolOutsideGrants;
         if (std.mem.eql(u8, request.program, "rustc")) return b.probed(a, name, request, why);
@@ -452,6 +459,7 @@ test "rust.host a refused command or a limit fails the script by name" {
         .{ "outside", error.NativeOutputOutsideOutDir, "t.o" },
         .{ "limit", error.HostToolKilled, "cc" },
         .{ "junk", error.InvalidToolRequest, "x.json" },
+        .{ "base-refuses", error.UnsupportedBaseProgram, "ls: the option -l" },
         .{ "secret", error.ToolOutsideGrants, "Operation not permitted" },
         .{ "escape", error.UnsupportedHostFile, "x.h leads to " },
     }) |case| {
@@ -462,7 +470,21 @@ test "rust.host a refused command or a limit fails the script by name" {
     }
 }
 
+test "rust.host a script runs a configure script that starts what it compiled, and make" {
+    var f: Fixture = undefined;
+    try f.init("");
+    defer f.arena.deinit();
+    const dir, const result = f.script("base") catch |err| {
+        std.debug.print("{s}\n", .{f.runner.diagnostic});
+        return err;
+    };
+    try testing.expectEqualStrings("compiler works\nsize 8\nmade f\nsh=0\nran a b\nspawn 0\nran c\n", result.stdout);
+    const a = f.arena.allocator();
+    try testing.expectEqualStrings("#define SIZE 8\n", try Dir.cwd().readFileAlloc(testing.io, try join(a, &.{ dir, "config.h" }), a, .limited(64)));
+}
+
 test "rust.host a script starts programs below its OUT_DIR, which have its confinement and its limits" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init("hostile");
     defer f.arena.deinit();
