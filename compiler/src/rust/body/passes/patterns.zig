@@ -75,14 +75,14 @@ const Constants = struct {
 
     fn evaluate(x: *Constants, a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype) !void {
         for (x.missing.items) |e| {
-            const slot = try x.values.getOrPut(a, e);
-            if (slot.found_existing) continue;
-            const of = ts.get(t.expr_ty[@backingInt(e)]);
+            if (x.values.contains(e)) continue;
+            const t_ = t.expr_ty[@backingInt(e)];
+            var inner = t_;
+            while (ts.tag(inner) == .ref) inner = ts.get(inner).ref.ty;
+            const of = ts.get(inner);
             // No list of these covers the type.
-            if (of == .prim and domain(ts, t.expr_ty[@backingInt(e)]) == null) {
-                _ = x.values.remove(e);
-                continue;
-            }
+            if (of == .prim and domain(ts, inner) == null) continue;
+            if (of != .prim or inner != t_) return error.ConstantPatternTree;
             const item: ty.Term = switch (b.exprs[@backingInt(e)]) {
                 .const_block => |d| try ts.make(.{ .ct_unevaluated = .{ .def = d, .args = t.args } }),
                 else => switch (t.resolution[@backingInt(e)]) {
@@ -91,10 +91,10 @@ const Constants = struct {
                 },
             };
             const v = try @import("../../types/solve/constant.zig").value(q, item, ts) orelse return error.ConstantPatternOpen;
-            if (of != .prim or ts.tag(v) != .ct_int) return error.ConstantPatternTree;
+            if (ts.tag(v) != .ct_int) return error.ConstantPatternTree;
             const n = ts.get(v).ct_int;
             const raw = @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96;
-            slot.value_ptr.* = switch (of.prim) {
+            try x.values.put(a, e, switch (of.prim) {
                 .char => scalar(@intCast(raw)),
                 .i8, .i16, .i32, .i64, .i128, .isize => signed: {
                     const n_bits = width(of.prim);
@@ -103,7 +103,7 @@ const Constants = struct {
                     break :signed if (low < span.end) low else @as(i130, low) + 2 * span.lo;
                 },
                 else => raw,
-            };
+            });
         }
         x.missing.clearRetainingCapacity();
     }
