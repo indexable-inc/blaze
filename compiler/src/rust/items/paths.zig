@@ -451,7 +451,13 @@ pub fn path(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         subject = try lo.lower(q, d, c, p.qself);
         pos = p.trait_len;
         if (pos >= segments.len) return q.fail(d, "invalid qualified type");
-        if (pos != 0) {
+        if (pos == 0) {
+            // `<Self>::X` is `Self::X`.
+            const only = unparen(&src.tree, p.qself);
+            if (src.tree.tag(only) == .ty_path) if (q.path(d, src.tree.as(.ty_path, only).path)) |r| {
+                if (r.unresolved == 0 and r.res == .self_type) self_owner = r.res.self_type;
+            };
+        } else {
             const part = try resolved(q, d, n, "unresolved qualified trait");
             if (part.res != .def) return q.fail(d, "E0404");
             var target = part.res.def;

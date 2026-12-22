@@ -703,6 +703,10 @@ test "rust.body an object with for<'a> takes what holds for every lifetime" {
         .{ "fn f()->u8{call(&long)}", .unsatisfied_bound },
         .{ "fn f<'x>(p:fn(&'x u8)->u8)->u8{call(&p)}", .unsatisfied_bound },
         .{ "fn f(p:fn(&u8)->u8)->u8{call(&p)}", null },
+        // Two closures meet in a pointer, which keeps what each says of its lifetimes.
+        .{ "fn f(c:u8)->u8{let g=match c{0=>|x:&u8|*x,_=>|x:&u8|1u8}; call(&g)}", null },
+        .{ "fn f(c:u8)->u8{let g=match c{0=>|x:&u8|*x,_=>get}; call(&g)}", null },
+        .{ "fn f(c:u8)->u8{let g=match c{0=>|x:&'static u8|*x,_=>|x:&'static u8|1u8}; call(&g)}", .unsatisfied_bound },
         .{ "fn f()->u8{two(&half)}", null },
         .{ "fn f()->u8{two(&both)}", .unsatisfied_bound },
         .{ "fn f<'x>()->u8{by(&own2::<'x>)}", null },
