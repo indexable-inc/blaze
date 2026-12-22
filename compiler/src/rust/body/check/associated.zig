@@ -86,6 +86,13 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
                     const traits = c.q.traitsInScope(c.q.row(c.b.owner).place);
                     try c.scope.?.ensureTotalCapacity(c.a, @intCast(traits.len));
                     for (traits) |tr| c.scope.?.putAssumeCapacity(tr, {});
+                    // An impl brings its trait into method scope even when
+                    // the header names it through a qualified path.
+                    if (c.q.parent(c.b.owner)) |owner| {
+                        if (c.q.kind(owner) == .impl) {
+                            if ((try c.q.impl(owner)).trait) |tr| try c.scope.?.put(c.a, tr.def, {});
+                        }
+                    }
                 }
                 if (!c.scope.?.contains(parent)) continue;
             }
@@ -386,4 +393,61 @@ fn constant(c: anytype, def: Def, expected: T) !T {
         },
         else => return error.ExplicitConstArgument,
     }
+}
+
+test "rust.body method forwarding through fields" {
+    const std = @import("std");
+    const rust = @import("../../mod.zig");
+    const t = std.testing;
+    const lang = "#[lang=\"sized\"] trait S {} #[lang=\"deref\"] trait D {#[lang=\"deref_target\"] type T;}";
+    const qualified = "mod m {pub trait A {fn f(&self)->u8;}} struct P; struct Q(P); impl m::A for P{fn f(&self)->u8{0}} ";
+    const cases = [_]struct { []const u8, ?@import("../typed.zig").Code }{
+        .{ "trait A{fn f(self)->usize where Self:S;} struct W<I>{it:I} impl<I:A> A for W<I>{fn f(self)->usize{self.it.f()}}", null },
+        .{ qualified ++ "impl m::A for Q {fn f(&self)->u8{self.0.f()}}", null },
+        .{ qualified ++ "fn g(x:Q)->u8{x.0.f()}", .no_method },
+        .{ "struct P; struct Q(P); trait A{fn f(&self);} impl A for Q{fn f(&self){self.0.f()}}", .no_method },
+    };
+    var failed = false;
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const symbols = try a.create(@import("../../symbols.zig").Symbols);
+        try symbols.init(a);
+        const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+        try ts.global.init(a);
+        try ts.local.?.init(a);
+        const fixture = struct {
+            threadlocal var source: []const u8 = "";
+            fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
+                return source;
+            }
+        };
+        fixture.source = try std.mem.concat(a, u8, &.{ lang, case[0] });
+        const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2024 });
+        try t.expectEqual(0, names.faults().len);
+        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+        var q = db.worker(a, 0);
+        try q.buildIndex();
+        const roots = names.children(names.table.root);
+        var d: Def = .none;
+        for (roots) |root| {
+            if (q.kind(root) == .fn_) d = root;
+            if (q.kind(root) == .impl) for (q.children(root)) |child| {
+                if (q.kind(child) == .assoc_fn) d = child;
+            };
+        }
+        try t.expect(d != Def.none);
+        const b = try rust.body.lower(a, &names, d, symbols);
+        const result = rust.body.check(a, ts, &q, &b, .rust2024) catch |err| {
+            std.debug.print("{s} {t}\n", .{ case[0], err });
+            failed = true;
+            continue;
+        };
+        if (result.faults.len != @intFromBool(case[1] != null) or (case[1] != null and result.faults[0].code != case[1].?)) {
+            std.debug.print("{s} {any}\n", .{ case[0], result.faults });
+            failed = true;
+        }
+    }
+    try t.expect(!failed);
 }
