@@ -685,4 +685,5 @@ pub fn onTop(a: A, s: *Session, src: S, workers: ?*work.WorkPool, out: *Product,
 test {
     _ = native;
     _ = @import("../ext/effects/mod.zig");
+    _ = @import("../ext/safe/mod.zig");
 }
