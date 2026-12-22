@@ -167,6 +167,9 @@ pub const SelfKey = union(enum) {
 /// Add a name when a rule of the language needs it, never for a library's sake.
 pub const LangItem = enum {
     arbitrary_int,
+    arbitrary_signed,
+    int_from,
+    int_try_from,
     sized,
     meta_sized,
     pointee_sized,

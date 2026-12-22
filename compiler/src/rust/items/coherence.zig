@@ -11,29 +11,32 @@ const hasAttribute = @import("data.zig").hasAttribute;
 
 const Coverage = enum { local, uncovered, foreign };
 
-fn coverage(q: anytype, d: Def, t: ty.Term, depth: u32) Error!Coverage {
+/// `t` is resolved. An inference variable stands for any type a downstream
+/// crate could write, like a parameter of the impl.
+fn coverage(q: anytype, ts: ty.Types, d: Def, t: ty.Term, depth: u32) Error!Coverage {
     if (depth == 256) return q.fail(d, "orphan type depth");
-    return switch (q.types.get(t)) {
+    return switch (ts.get(t)) {
         .param => .uncovered,
-        .ref => |r| coverage(q, d, r.ty, depth + 1),
+        .infer => |v| if (v.kind == .general) .uncovered else .foreign,
+        .ref => |r| coverage(q, ts, d, r.ty, depth + 1),
         .adt => |a| {
             if (a.def.crate == d.crate) return .local;
             if ((try q.adt(a.def)).flags.fundamental) {
-                for (q.types.items(a.args)) |arg| {
+                for (ts.items(a.args)) |arg| {
                     if (arg.sort != .ty) continue;
-                    const found = try coverage(q, d, arg.term(), depth + 1);
+                    const found = try coverage(q, ts, d, arg.term(), depth + 1);
                     if (found != .foreign) return found;
                 }
             }
             return .foreign;
         },
         .foreign => |f| if (f.def.crate == d.crate) .local else .foreign,
-        .dynamic => if (query.SelfKey.of(q.types, t).dynamic) |tr|
+        .dynamic => if (query.SelfKey.of(ts, t).dynamic) |tr|
             (if (tr.crate == d.crate) Coverage.local else Coverage.foreign)
         else
             .foreign,
-        .alias => return q.fail(d, "orphan projection normalization"),
-        .pattern => |p| coverage(q, d, p.ty, depth + 1),
+        .alias => if (ts.flags(t).has_infer) .uncovered else return q.fail(d, "orphan projection normalization"),
+        .pattern => |p| coverage(q, ts, d, p.ty, depth + 1),
         else => .foreign,
     };
 }
@@ -71,7 +74,7 @@ pub fn orphan(q: anytype, d: Def) Error!void {
     var uncovered = false;
     for (q.types.items(tr.args)) |arg| {
         if (arg.sort != .ty) continue;
-        switch (try coverage(q, d, arg.term(), 0)) {
+        switch (try coverage(q, q.types, d, arg.term(), 0)) {
             .uncovered => uncovered = true,
             .foreign => {},
             .local => {
@@ -107,6 +110,23 @@ fn instantiate(q: anytype, d: Def, table: *types.infer.Table) !ty.Term {
         a.* = .of(sort, try table.fresh(sort, .general));
     }
     return table.ts.list(args);
+}
+
+/// Whether an impl that is missing now stays missing: neither an upstream nor
+/// a downstream crate may add it. `args` are resolved.
+fn knowable(q: anytype, ts: ty.Types, d: Def, tr: Def, args: ty.List) Error!bool {
+    const flags = (try q.trait(tr)).flags;
+    if (flags.deny_explicit_impl) return true;
+    var local = tr.crate == d.crate or flags.fundamental;
+    for (ts.items(args)) |arg| {
+        if (arg.sort != .ty) continue;
+        switch (try coverage(q, ts, d, arg.term(), 0)) {
+            .local => local = true,
+            .uncovered => return false,
+            .foreign => {},
+        }
+    }
+    return local;
 }
 
 fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
@@ -150,6 +170,7 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     for (&heads) |*head| head.* = try types.fold.eraseFree(ts, head.*);
     if (!try types.relate.eq(&table, heads[0], heads[1])) return false;
     var ambiguous = false;
+    var unknowable = false;
     for (defs, substitutions) |d, args| {
         for (try q.predicates(d)) |bound| {
             var goal = try types.fold.subst(ts, bound, args);
@@ -168,22 +189,21 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
             switch ((try solver.prove(goal)).status) {
                 .yes => {},
                 .no => {
-                    // A foreign trait can gain an upstream impl unless the
-                    // instantiated inputs put this obligation under our orphan rules.
-                    const k = ts.get(try table.resolve(goal));
-                    if (k != .is_trait) return error.IntercrateOverlap;
-                    if (k.is_trait.trait.crate == first.crate) return false;
-                    if (q.langOf(k.is_trait.trait) == .arbitrary_int) return false;
-                    for (ts.items(k.is_trait.args)) |arg| {
-                        if (arg.sort != .ty) continue;
-                        if (arg.term().isLocal()) break;
-                        switch (try coverage(q, first, arg.term(), 0)) {
-                            .local => return false,
-                            .uncovered => break,
-                            .foreign => {},
-                        }
-                    }
-                    return error.IntercrateOverlap;
+                    const missing = switch (ts.get(try table.resolve(goal))) {
+                        .is_trait => |x| x,
+                        .is_projection => |x| blk: {
+                            // An impl that exists fixes its associated types.
+                            const tr = q.parent(x.def) orelse return error.IntercrateOverlap;
+                            const own = try ts.list(ts.items(x.args)[0..(try q.generics(tr)).count()]);
+                            const holds = try ts.make(.{ .is_trait = .{ .regions = x.regions, .trait = tr, .args = own, .polarity = .positive, .constness = .not } });
+                            if ((try solver.prove(holds)).status == .yes) return false;
+                            break :blk ts.get(holds).is_trait;
+                        },
+                        else => return error.IntercrateOverlap,
+                    };
+                    if (try knowable(q, ts, first, missing.trait, missing.args)) return false;
+                    // A later bound may still separate the impls.
+                    unknowable = true;
                 },
                 .overflow => return error.OverlapOverflow,
                 .ambiguous => {
@@ -193,6 +213,7 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
             }
         }
     }
+    if (unknowable) return error.IntercrateOverlap;
     if (ambiguous) return error.AmbiguousOverlap;
     return true;
 }
