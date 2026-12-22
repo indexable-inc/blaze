@@ -10,7 +10,6 @@ comptime {
     _ = @import("backend_tests/parallel.zig");
     _ = @import("backend_tests/pool.zig");
     _ = @import("backend_tests/sandbox.zig");
-    _ = @import("backend_tests/shallow.zig");
     _ = @import("backend_tests/targets.zig");
     _ = @import("cas.zig");
     _ = @import("cli/deploy_cmd.zig");
@@ -58,8 +57,6 @@ comptime {
     _ = @import("ir/opt/tests.zig");
     _ = @import("ir/opt/tests/control_flow.zig");
     _ = @import("ir/opt/tests/memory.zig");
-    _ = @import("ir/shallow_bridge.zig");
-    _ = @import("ir/verify_bundle.zig");
     _ = @import("ir/verify_packet.zig");
     _ = @import("know/mod.zig");
     _ = @import("l1_frontier.zig");
