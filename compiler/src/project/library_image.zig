@@ -201,8 +201,11 @@ test "rust.mono an image of the library gives later sessions the same programs" 
         const torn = try run(a, home, dir, programs[0]);
         try t.expectEqual(error.TornImage, torn.refused.?);
         try t.expectEqualSlices(u8, cold[0].code, torn.code);
-        // Answers point to addresses of the one file of names that they were made on, not to any other with its key.
-        try t.expect(!torn.mapped);
+        // Answers point to addresses of the file of names that they were made on. One with its key serves them only when
+        // it has the same bytes, which it often has.
+        if (damage == .byte) whole[whole.len / 2] ^= 1;
+        const same = kind == .names and std.mem.eql(u8, whole, try store.readFileAlloc(io, name, a, .unlimited));
+        try t.expectEqual(same, torn.mapped);
         try t.expect((try run(a, home, dir, programs[0])).mapped);
     };
     // An item of the same length changes.
