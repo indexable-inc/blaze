@@ -7,6 +7,7 @@ const typed = @import("../body/typed.zig");
 const ty = @import("../types/ty.zig");
 const flow = @import("../flow/mod.zig");
 const eval = @import("../code/eval.zig").eval;
+const Meter = @import("../../fast/meter.zig").Meter;
 const A = std.mem.Allocator;
 const Case = enum { add, branch, labelled, binding, uninitialized, immutable, moved, destructors, rescope, repeated, speed };
 const Body = struct { h: hir.Body, types: typed.Typed };
@@ -880,7 +881,7 @@ test "rust.flow a loan holds while a live local has it" {
     });
 }
 
-test "rust.flow a body with more loans than one batch takes has the first conflict of all" {
+test "rust.flow a body with hundreds of loans has the first conflict of all" {
     // What rustc 1.102 says of each.
     @setEvalBranchQuota(20_000);
     const one = " {let n=&mut x; *n=2; look(&y);}";
@@ -894,14 +895,44 @@ test "rust.flow a body with more loans than one batch takes has the first confli
         .{ "fn f(){let mut x=1u8; let y=2u8;" ++ many ++ " x=3;}" ++ items, 0 },
         .{ "fn f(){let mut x=1u8; let mut y=2u8; let r=&y;" ++ many ++ " y=3; look(r);}" ++ items, 506 },
         .{ "fn f(){let mut x=1u8; let y=2u8;" ++ many ++ " let r=&mut x; let s=&x; look(r); look(s);}" ++ items, 502 },
-        // A two-phase loan of the last batch and what holds one of the first.
+        // A late two-phase loan and what holds an early one.
         .{ "fn f(){let mut x=1u8; let y=2u8; let mut p=P(1); let r=&p;" ++ many ++ " p.put(1); look(r);}" ++ items, 502 },
         .{ "fn f(){let mut x=1u8; let y=2u8; let mut p=P(1); let r=&p;" ++ many ++ " look(r); p.put(p.get());}" ++ items, 0 },
-        // The later batch has the earlier conflict, and the other way around.
+        // The later loan has the earlier conflict, and the other way around.
         .{ "fn f(){let mut x=1u8; let mut y=2u8; let r=&y;" ++ many ++ " let s=&mut x; let u=&mut x; look(s); look(u); y=3; look(r);}" ++ items, 499 },
         .{ "fn f(){let mut x=1u8; let mut y=2u8; let r=&y;" ++ many ++ " y=3; look(r); let s=&mut x; let u=&mut x; look(s); look(u);}" ++ items, 506 },
     });
 }
+
+test "rust.flow a body twice as long costs twice as much" {
+    // What a template engine writes: each part has temporaries, loops and exits to the same few blocks.
+    const part = " {let s=w.wrap(&x.a); if let O::Y(b)=w.put(&s) {return O::Y(b);} if x.on {if let O::Y(b)=w.put(&x.a) {return O::Y(b);}} else if let O::Y(ref y)=x.o {let k=w.wrap(y); if let O::Y(b)=w.put(&k) {return O::Y(b);}} while x.on {let k=w.wrap(&x.a); if let O::Y(b)=w.put(&k) {return O::Y(b);}}}";
+    const head = "fn f(x:&V,w:&mut W)->O<B> {";
+    const tail = " O::N} struct B(i32); impl D for B{fn release(&mut self){}} struct V{a:B,on:bool,o:O<B>} enum O<T>{N,Y(T)} struct W; impl W{fn wrap(&self,x:&B)->B{B(x.0)} fn put(&mut self,x:&B)->O<B>{O::N}}";
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const audit = @import("../flow/drops/audit.zig");
+    const most = audit.most;
+    audit.most = 0;
+    defer audit.most = most;
+    // The first run pays for what a run does once, such as the translation of this program to another processor.
+    var cost: [4]u64 = undefined;
+    for (&cost, [_]usize{ 40, 100, 200, 400 }) |*c, n| {
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(arena.allocator(), head);
+        for (0..n) |_| try text.appendSlice(arena.allocator(), part);
+        try text.appendSlice(arena.allocator(), tail);
+        const meter: Meter = .start(.thread);
+        try sources(false, [_]struct { []const u8, u16 }{.{ text.items, 0 }});
+        c.* = meter.spent();
+    }
+    try audit.expect(.{ .states = cost.len });
+    if (cost[0] == 0) return error.SkipZigTest;
+    // The differences leave out what every run costs.
+    errdefer std.debug.print("instructions for 100, 200 and 400 parts: {any}\n", .{cost[1..]});
+    try t.expect(10 * (cost[3] -| cost[2]) <= 23 * (cost[2] -| cost[1]));
+}
+
 test "rust.flow a closure follows references and a cast borrows again" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f(r:&mut i32)->i32 {let a=r as &mut i32; *a=1; *r}", 0 },

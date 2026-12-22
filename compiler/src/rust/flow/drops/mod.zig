@@ -8,6 +8,8 @@
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
+const Order = @import("../order.zig").Order;
+const Work = @import("../order.zig").Work;
 const ty = @import("../../types/ty.zig");
 const types = @import("../../types/mod.zig");
 const paths = @import("../paths.zig");
@@ -356,19 +358,18 @@ fn Pass(comptime Q: type) type {
                 try s.turn(root, l > 0 and l <= s.b.args, undefined);
             };
 
+            const order: Order = try .init(s.a, s.b);
             const Queue = struct {
-                items: []u32,
-                state: []enum { unseen, queued, done },
-                head: usize = 0,
-                len: usize = 0,
+                order: Order,
+                work: Work,
+                /// By position.
+                seen: []bool,
 
                 fn flow(q: *@This(), p: *S, to: g.Block) !void {
-                    const i = @backingInt(to);
-                    const changed = try p.states.join(i);
-                    if (!changed and q.state[i] != .unseen or q.state[i] == .queued) return;
-                    q.state[i] = .queued;
-                    q.items[(q.head + q.len) % q.items.len] = i;
-                    q.len += 1;
+                    const at = q.order.at[@backingInt(to)];
+                    if (!try p.states.join(@backingInt(to)) and q.seen[at]) return;
+                    q.seen[at] = true;
+                    q.work.put(at);
                 }
                 fn unwind(q: *@This(), p: *S, to: g.Unwind) !void {
                     switch (to) {
@@ -377,14 +378,12 @@ fn Pass(comptime Q: type) type {
                     }
                 }
             };
-            var queue: Queue = .{ .items = try s.a.alloc(u32, n), .state = try s.a.alloc(@typeInfo(@FieldType(Queue, "state")).pointer.child, n) };
-            @memset(queue.state, .unseen);
+            const seen = try s.a.alloc(bool, order.blocks.len);
+            @memset(seen, false);
+            var queue: Queue = .{ .order = order, .work = try .init(s.a, order.blocks.len, .forward), .seen = seen };
             try queue.flow(s, .entry);
-            while (queue.len != 0) {
-                const i = queue.items[queue.head];
-                queue.head = (queue.head + 1) % n;
-                queue.len -= 1;
-                queue.state[i] = .done;
+            while (queue.work.pop()) |at| {
+                const i = @backingInt(order.blocks[at]);
                 s.before(i);
                 switch (s.b.blocks[i].terminator) {
                     .goto => |to| try queue.flow(s, to),

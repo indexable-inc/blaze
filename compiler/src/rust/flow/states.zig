@@ -1,11 +1,13 @@
 //! The state of an analysis at the start of each block. Blocks next to each other differ in a few values, so a row is
 //! made of pages, and a page that did not change is the same one in both rows: memory follows what the blocks change,
-//! not blocks times values. A page that the state still shares with its row costs one comparison of two numbers, so time
-//! follows the changes too.
+//! not blocks times values. Equal pages have one number, so to load or join a page that is the same costs one comparison.
+//! Of a body with thousands of exits to one block each exit differs from that block in most pages, so what two pages
+//! make together is remembered.
 const std = @import("std");
 const A = std.mem.Allocator;
 
 const page_len = 16;
+const none = std.math.maxInt(u32);
 
 /// The words that hold the bits from `at` to `end`.
 pub const Masks = struct {
@@ -36,7 +38,13 @@ pub fn States(comptime Word: type) type {
         /// Page by page.
         pages: std.ArrayList(Word) = .empty,
         users: std.ArrayList(usize) = .empty,
+        /// How often the number of a page was given to another content.
+        ages: std.ArrayList(u32) = .empty,
         free: std.ArrayList(u32) = .empty,
+        /// Every page by its content.
+        known: std.HashMapUnmanaged(u32, void, Content, 80) = .empty,
+        /// What two pages make together, by a hash of both.
+        sums: []Sum,
         /// The state being changed, and the page that each part of it was read from.
         state: []Word,
         from: []u32,
@@ -45,6 +53,25 @@ pub fn States(comptime Word: type) type {
         dirtied: std.ArrayList(u32),
 
         const Self = @This();
+        const Sum = struct { to: u32 = none, from: u32 = none, to_age: u32 = 0, from_age: u32 = 0, both: u32 = 0, age: u32 = 0 };
+        const Content = struct {
+            s: *const Self,
+            pub fn hash(c: Content, id: u32) u64 {
+                return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(c.s.page(id)));
+            }
+            pub fn eql(_: Content, x: u32, y: u32) bool {
+                return x == y;
+            }
+        };
+        const Wanted = struct {
+            s: *const Self,
+            pub fn hash(_: Wanted, words: []const Word) u64 {
+                return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(words));
+            }
+            pub fn eql(c: Wanted, words: []const Word, id: u32) bool {
+                return same(words, c.s.page(id));
+            }
+        };
 
         pub fn init(a: A, rows: usize, width: usize) A.Error!Self {
             const stride = @max(1, @min(page_len, width));
@@ -60,15 +87,21 @@ pub fn States(comptime Word: type) type {
             @memset(dirty, false);
             var dirtied: std.ArrayList(u32) = try .initCapacity(a, span);
             errdefer dirtied.deinit(a);
+            // A small body has few pages to join, and a large one takes a table that is small beside it.
+            const sums = try a.alloc(Sum, std.math.ceilPowerOfTwoAssert(usize, std.math.clamp(rows, 1, 1 << 14)));
+            errdefer a.free(sums);
+            @memset(sums, .{});
             // Whole pages. What lies behind the width stays empty.
             const state = try a.alloc(Word, span * stride);
             errdefer a.free(state);
             @memset(state, .{});
-            var s: Self = .{ .a = a, .width = width, .stride = stride, .span = span, .rows = table, .state = state, .from = from, .dirty = dirty, .dirtied = dirtied };
-            errdefer s.pages.deinit(a);
-            try s.pages.appendNTimes(a, .{}, stride);
+            var s: Self = .{ .a = a, .width = width, .stride = stride, .span = span, .rows = table, .state = state, .from = from, .dirty = dirty, .dirtied = dirtied, .sums = sums };
+            errdefer s.forget();
             // One more than slots, so that it is never free.
-            try s.users.append(a, 1 + table.len + from.len);
+            const empty: [page_len]Word = @splat(.{});
+            const id = try s.intern(empty[0..stride]);
+            std.debug.assert(id == 0);
+            s.users.items[0] = 1 + table.len + from.len;
             return s;
         }
 
@@ -78,9 +111,15 @@ pub fn States(comptime Word: type) type {
             s.a.free(s.dirty);
             s.dirtied.deinit(s.a);
             s.a.free(s.state);
+            s.a.free(s.sums);
+            s.forget();
+        }
+        fn forget(s: *Self) void {
             s.pages.deinit(s.a);
             s.users.deinit(s.a);
+            s.ages.deinit(s.a);
             s.free.deinit(s.a);
+            s.known.deinit(s.a);
         }
 
         pub fn get(s: *const Self, i: usize) Word {
@@ -94,6 +133,20 @@ pub fn States(comptime Word: type) type {
                 s.dirtied.appendAssumeCapacity(@intCast(p));
             }
             return &s.state[0..s.width][i];
+        }
+
+        /// A word of a row.
+        pub fn read(s: *const Self, row: usize, i: usize) Word {
+            return s.page(s.rows[row * s.span + i / page_len])[i % page_len];
+        }
+        /// The first word from `i` on that is not in an empty page, of a row or, without one, of the state.
+        pub fn after(s: *const Self, row: ?usize, i: usize) usize {
+            var p = i / page_len;
+            if (row) |r| {
+                const ids = s.rows[r * s.span ..][0..s.span];
+                while (p < s.span and ids[p] == 0) p += 1;
+            } else while (p < s.span and s.from[p] == 0 and !s.dirty[p]) p += 1;
+            return @min(@max(i, p * page_len), s.width);
         }
 
         /// Makes the state that of a row.
@@ -110,38 +163,46 @@ pub fn States(comptime Word: type) type {
             };
         }
 
+        /// Makes a row that of the state.
+        pub fn store(s: *Self, row: usize) A.Error!void {
+            try s.settle();
+            for (s.rows[row * s.span ..][0..s.span], s.from) |*to, from| s.hold(to, from);
+        }
+
         /// Adds the state to a row. Whether that changed the row.
         pub fn join(s: *Self, row: usize) A.Error!bool {
-            for (s.dirtied.items) |i| s.dirty[i] = !same(s.part(i), s.page(s.from[i]));
+            try s.settle();
             var changed = false;
-            for (s.rows[row * s.span ..][0..s.span], s.from, 0..) |*to, *from, i| {
-                if (to.* == from.* and !s.dirty[i]) continue;
-                const state = s.part(i);
-                var sum: [page_len]Word = undefined;
-                const all = sum[0..s.stride];
-                @memcpy(all, s.page(to.*));
-                var more = false;
-                for (all, state) |*x, y| if (x.join(y)) {
-                    more = true;
-                };
-                if (!more) continue;
+            for (s.rows[row * s.span ..][0..s.span], s.from) |*to, from| {
+                if (to.* == from) continue;
+                const both = try s.sum(to.*, from);
+                if (both == to.*) continue;
                 changed = true;
-                if (same(all, state)) {
-                    // The next blocks take the page from here.
-                    if (s.dirty[i]) {
-                        try s.publish(from, state);
-                        s.dirty[i] = false;
-                    }
-                    s.hold(to, from.*);
-                } else if (s.users.items[to.*] == 1) @memcpy(s.page(to.*), all) else try s.publish(to, all);
+                s.hold(to, both);
             }
-            var kept: usize = 0;
-            for (s.dirtied.items) |i| if (s.dirty[i]) {
-                s.dirtied.items[kept] = i;
-                kept += 1;
-            };
-            s.dirtied.shrinkRetainingCapacity(kept);
             return changed;
+        }
+        fn settle(s: *Self) A.Error!void {
+            for (s.dirtied.items) |i| {
+                s.dirty[i] = false;
+                s.hold(&s.from[i], try s.intern(s.part(i)));
+            }
+            s.dirtied.clearRetainingCapacity();
+        }
+        fn sum(s: *Self, to: u32, from: u32) A.Error!u32 {
+            const ages = s.ages.items;
+            const hit = &s.sums[(to *% 0x9e3779b1 ^ from *% 0x85ebca6b) >> 7 & s.sums.len - 1];
+            if (hit.to == to and hit.from == from and hit.to_age == ages[to] and hit.from_age == ages[from] and hit.age == ages[hit.both]) return hit.both;
+            var words: [page_len]Word = undefined;
+            const all = words[0..s.stride];
+            @memcpy(all, s.page(to));
+            var more = false;
+            for (all, s.page(from)) |*x, y| if (x.join(y)) {
+                more = true;
+            };
+            const both = if (more) try s.intern(all) else to;
+            hit.* = .{ .to = to, .from = from, .to_age = s.ages.items[to], .from_age = s.ages.items[from], .both = both, .age = s.ages.items[both] };
+            return both;
         }
 
         fn part(s: *const Self, i: usize) []Word {
@@ -166,25 +227,32 @@ pub fn States(comptime Word: type) type {
 
         fn drop(s: *Self, id: u32) void {
             s.users.items[id] -= 1;
-            // There is room: see `publish`.
-            if (s.users.items[id] == 0) s.free.appendAssumeCapacity(id);
+            if (s.users.items[id] != 0) return;
+            _ = s.known.removeContext(id, .{ .s = s });
+            s.ages.items[id] += 1;
+            // There is room: see `intern`.
+            s.free.appendAssumeCapacity(id);
         }
 
-        /// `content` lies outside the pages, which can move.
-        fn publish(s: *Self, slot: *u32, content: []const Word) A.Error!void {
+        /// The page with this content, which lies outside the pages: they can move. Nobody holds a new one yet.
+        fn intern(s: *Self, content: []const Word) A.Error!u32 {
+            const slot = try s.known.getOrPutContextAdapted(s.a, content, Wanted{ .s = s }, .{ .s = s });
+            if (slot.found_existing) return slot.key_ptr.*;
+            errdefer s.known.removeByPtr(slot.key_ptr);
             const id = s.free.pop() orelse id: {
-                const n = s.users.items.len;
+                const n = std.math.cast(u32, s.users.items.len) orelse return error.OutOfMemory;
+                if (n == none) return error.OutOfMemory;
                 try s.users.ensureUnusedCapacity(s.a, 1);
+                try s.ages.ensureUnusedCapacity(s.a, 1);
                 try s.free.ensureTotalCapacity(s.a, s.users.capacity);
                 _ = try s.pages.addManyAsSlice(s.a, s.stride);
                 s.users.appendAssumeCapacity(0);
-                break :id std.math.cast(u32, n) orelse return error.OutOfMemory;
+                s.ages.appendAssumeCapacity(0);
+                break :id n;
             };
+            slot.key_ptr.* = id;
             @memcpy(s.page(id), content);
-            s.users.items[id] = 1;
-            const old = slot.*;
-            slot.* = id;
-            s.drop(old);
+            return id;
         }
 
         comptime {
@@ -244,7 +312,18 @@ test "rust.flow states of blocks are those of a dense table" {
         }
         for (0..rows) |row| {
             s.load(row);
-            for (dense[row * width ..][0..width], 0..) |v, i| try t.expectEqual(v, s.get(i));
+            for (dense[row * width ..][0..width], 0..) |v, i| {
+                try t.expectEqual(v, s.get(i));
+                try t.expectEqual(v, s.read(row, i));
+            }
+            for ([_]?usize{ row, null }) |from| {
+                var next: usize = 0;
+                for (dense[row * width ..][0..width], 0..) |v, i| {
+                    if (next == i) next = s.after(from, i);
+                    if (next == i) next += 1 else try t.expectEqual(Bits{}, v);
+                }
+            }
+            try s.store(row);
         }
         // Every page is in use or free.
         for (s.users.items, 0..) |users, id| {
@@ -253,6 +332,7 @@ test "rust.flow states of blocks are those of a dense table" {
             try t.expectEqual(users == 0, std.mem.findScalar(u32, s.free.items, @intCast(id)) != null);
         }
         try t.expect(s.users.items.len <= rows * s.span + s.span + 2);
+        try t.expectEqual(s.users.items.len - s.free.items.len, s.known.count());
     }
 }
 
