@@ -1,4 +1,4 @@
-//! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts DIR [--all] [--no-macros] [--top=25]
+//! zig build host-scripts && zig-out/bin/blaze-ladder --scripts DIR [--all] [--no-macros] [--top=25]
 //! --ready in place of --scripts only says whether that was done with the keys of this source.
 //! Runs, confined, the build scripts that the pinned sysroot and the first 300
 //! roots of DIR/top5000.tsv need (every root with --all). This compiler compiles
