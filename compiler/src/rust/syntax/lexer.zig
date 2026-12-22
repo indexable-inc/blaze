@@ -388,9 +388,10 @@ pub fn unescapeStringLit(gpa: Allocator, raw: []const u8, ttag: TokenTag) ![]u8 
     const first_q = std.mem.indexOfScalar(u8, raw, '"') orelse return error.InvalidLiteral;
     const last_q = std.mem.lastIndexOfScalar(u8, raw, '"') orelse return error.InvalidLiteral;
     if (last_q <= first_q) return error.InvalidLiteral;
+    // Only the hashes of a raw literal can follow. A suffix is for macros, and no literal with one has a value.
+    if (raw.len - last_q - 1 != std.mem.countScalar(u8, raw[0..first_q], '#')) return error.InvalidLiteral;
     const inner = raw[first_q + 1 .. last_q];
     if (ttag == .raw_str_lit or ttag == .raw_byte_str_lit) return gpa.dupe(u8, inner);
-    if (ttag == .raw_c_str_lit and (first_q < 2 or raw.len - last_q - 1 != first_q - 2)) return error.InvalidLiteral;
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(gpa);
     try buf.ensureTotalCapacity(gpa, inner.len + @as(usize, @intFromBool(c_string)));
@@ -442,6 +443,19 @@ pub fn unescapeStringLit(gpa: Allocator, raw: []const u8, ttag: TokenTag) ![]u8 
         try buf.append(gpa, 0);
     }
     return buf.toOwnedSlice(gpa);
+}
+
+test "a suffix belongs to its literal, and no literal with one has a value" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\"a"i b"a"i r#"a"#i br"a"i c"a"i 'a'i b'a'i '\n'i "a" 'a
+    ;
+    var result = try lex(gpa, src);
+    defer result.deinit(gpa);
+    const tags = result.tokens.items(.tag);
+    try std.testing.expectEqualSlices(TokenTag, &.{ .str_lit, .byte_str_lit, .raw_str_lit, .raw_byte_str_lit, .c_str_lit, .char_lit, .byte_lit, .char_lit, .str_lit, .lifetime, .eof }, tags);
+    for (0..5) |i| try std.testing.expectError(error.InvalidLiteral, unescapeStringLit(gpa, result.slice(src, @intCast(i)), tags[i]));
+    for (5..8) |i| try std.testing.expectEqual(null, charValue(result.slice(src, @intCast(i))));
 }
 
 test "C strings preserve raw bytes, decode escapes and forbid embedded NUL" {
