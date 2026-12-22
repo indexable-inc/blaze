@@ -447,16 +447,21 @@ const Builder = struct {
             .assign => |v| {
                 const rhs = try s.operand(v.rhs);
                 const lhs = try s.place(v.lhs);
-                if (lhs.path.len == 0) {
+                if (lhs.path.len == 0 and s.teardowns.contains(lhs.local)) {
                     try s.destroy(lhs.local, s.active.items.len, o);
-                } else if (s.facts.behavior.get(s.result(v.lhs)) == .drop) {
-                    var parent = s.locals.items[@backingInt(lhs.local)].ty;
-                    for (s.projections.items[lhs.path.start..][0..lhs.path.len]) |step| {
-                        if (step != .field or s.ts.tag(parent) != .tuple) return error.GapProjectedDrop;
-                        parent = step.field.ty;
-                    }
-                    if (!s.drops(lhs.local)) return error.GapUntrackedDrop;
-                    try s.destroyPlace(lhs, s.active.items.len, o);
+                } else if (lhs.path.len == 0 and s.drops(lhs.local) or s.facts.behavior.get(s.result(v.lhs)) == .drop) {
+                    const next = try s.block();
+                    const failed = try s.block();
+                    s.finish(.{ .drop = .{ .place = lhs, .target = next, .unwind = .{ .cleanup = failed } } }, o);
+                    // The place may be reached again after the panic, so it gets its new value there too.
+                    s.start(failed);
+                    try s.assign(lhs, .{ .use = rhs }, o);
+                    s.finish(switch (s.unwind(s.active.items.len)) {
+                        .cleanup => |to| .{ .goto = to },
+                        .resume_, .terminate, .unreachable_ => .unwind_resume,
+                    }, o);
+                    s.blocks.items[@backingInt(failed)].cleanup = true;
+                    s.start(next);
                 }
                 try s.assign(lhs, .{ .use = rhs }, o);
                 try s.assign(d, .{ .use = unit }, o);
