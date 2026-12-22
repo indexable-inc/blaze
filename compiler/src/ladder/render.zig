@@ -49,6 +49,10 @@ pub const Render = struct {
     want: ?defs.Place = null,
     at: ?usize = null,
     depth: usize = 0,
+    /// Bindings that a macro made, printed so far: raw tokens have no resolution.
+    made: std.AutoHashMapUnmanaged(Made, void) = .empty,
+
+    const Made = struct { name: ids.Symbol, context: ids.Context };
 
     pub fn init(a: A, tree: *const t.Tree, view: tt.View) Render {
         return .{ .a = a, .tree = tree, .view = view };
@@ -67,6 +71,43 @@ pub const Render = struct {
         const i: u32 = @backingInt(tok);
         if (r.view.tokens.tags[i] == .raw_ident) try r.w("r#");
         try r.w(r.view.word(i));
+    }
+
+    /// One name per expansion, or two macro locals with one spelling would meet.
+    fn local(r: *Render, view: tt.View, tok: t.Token) Error!void {
+        const i: u32 = @backingInt(tok);
+        if (view.tokens.tags[i] == .raw_ident) try r.w("r#");
+        try r.w(view.word(i));
+        const ctx = view.tokens.context(i);
+        if (ctx != .root) try r.w(try std.fmt.allocPrint(r.a, "_{d}", .{@backingInt(ctx)}));
+    }
+
+    fn madeName(r: *const Render, tok: t.Token) bool {
+        return r.flat != null and r.view.tokens.context(@backingInt(tok)) != .root;
+    }
+
+    fn binding(r: *Render, n: I, tok: t.Token) Error!void {
+        if (!r.madeName(tok)) return r.word(tok);
+        // A constant or a unit struct keeps its name.
+        if (r.flat.?.crate.path(.{ .buffer = r.buffer, .node = n })) |p| if (p.res != .local) return r.word(tok);
+        const i: u32 = @backingInt(tok);
+        try r.made.put(r.a, .{ .name = r.view.tokens.text[i], .context = r.view.tokens.context(i) }, {});
+        try r.local(r.view, tok);
+    }
+
+    /// Prints a one-name path that means a binding which a macro made.
+    fn madeBinding(r: *Render, n: I) Error!bool {
+        const f = r.flat orelse return false;
+        const res = f.crate.path(.{ .buffer = r.buffer, .node = n }) orelse return false;
+        if (res.res != .local) return false;
+        const p = res.res.local;
+        const tree = f.crate.ast(p.buffer);
+        if (tree.tag(p.node) != .pat_bind) return false;
+        const tok = tree.as(.pat_bind, p.node).name;
+        const view = f.crate.view(p.buffer);
+        if (view.tokens.context(@backingInt(tok)) == .root) return false;
+        try r.local(view, tok);
+        return true;
     }
 
     fn name(r: *Render, n: I, tok: t.Token) Error!void {
@@ -172,6 +213,8 @@ pub const Render = struct {
             const next: Tag = if (i + 1 < @backingInt(x.end)) tags[i + 1] else .eof;
             if (tag == .kw_crate) try r.crateWord(i) else if (next == .colon_colon and last != .colon_colon and last != .dot and last != .dollar and r.dependency(i) != null) {
                 try r.w(r.dependency(i).?);
+            } else if (last != .dot and r.made.contains(.{ .name = r.view.tokens.text[i], .context = r.view.tokens.context(i) })) {
+                try r.local(r.view, @fromBackingInt(i));
             } else try r.word(@as(t.Token, @fromBackingInt(i)));
             last = tag;
         }
@@ -354,6 +397,7 @@ pub const Render = struct {
             for (segs) |s| try r.word(r.tree.token(s));
             return;
         }
+        if (segs.len == 1 and x.qself == .none and try r.madeBinding(n)) return;
         var first: usize = 0;
         if (x.qself != .none) {
             try r.w("<");
@@ -827,7 +871,7 @@ pub const Render = struct {
                 if (x.flags.is_mut) try r.w("mut ");
                 if (x.flags.by_ref) try r.w("ref ");
                 if (x.flags.ref_mut) try r.w("mut ");
-                try r.word(x.name);
+                try r.binding(n, x.name);
                 try r.opt(" @ ", x.sub);
             },
             .pat_path => |x| try r.node(x.path),
@@ -863,7 +907,7 @@ pub const Render = struct {
             },
             .pat_field => |x| {
                 try r.attrs(n, x.attrs);
-                if (x.shorthand == .no) {
+                if (x.shorthand == .no or r.madeName(x.name)) {
                     try r.word(x.name);
                     try r.w(": ");
                 }
@@ -1063,7 +1107,7 @@ pub const Render = struct {
             .expr_struct_field => |x| {
                 try r.attrs(n, x.attrs);
                 // An edited value needs the name it stood for.
-                if (x.shorthand == .no or r.edit(x.value) != .keep) {
+                if (x.shorthand == .no or r.edit(x.value) != .keep or r.madeName(x.name)) {
                     try r.word(x.name);
                     try r.w(": ");
                 }

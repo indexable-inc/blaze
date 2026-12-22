@@ -105,7 +105,8 @@ const Verdict = struct {
     faults: usize = 0,
 };
 
-const Refusal = struct { ok: bool, code: S };
+/// `line` is where rustc first complains.
+const Refusal = struct { ok: bool, code: S, line: S = "" };
 
 const Lane = struct {
     arena: std.heap.ArenaAllocator,
@@ -172,17 +173,19 @@ const Oracle = struct {
         for (o.cfg.features) |f| try args.appendSlice(a, &.{ "--cfg", try std.fmt.allocPrint(a, "feature=\"{s}\"", .{f}) });
         try args.append(a, file);
         const res = std.process.run(a, o.io, .{ .argv = args.items, .stdout_limit = .limited(1 << 20), .stderr_limit = .limited(16 << 20), .timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } } }) catch |err| switch (err) {
-            error.Timeout => return .{ .ok = false, .code = "rustc does not end" },
+            error.Timeout => return .{ .ok = false, .code = "", .line = "rustc does not end" },
             else => return err,
         };
         const ok = res.term == .exited and res.term.exited == 0;
         if (ok) return .{ .ok = true, .code = "" };
-        const at = std.mem.indexOf(u8, res.stderr, "error[") orelse return .{ .ok = false, .code = res.stderr[0..@min(res.stderr.len, 300)] };
+        const at = std.mem.indexOf(u8, res.stderr, "error[") orelse return .{ .ok = false, .code = "", .line = res.stderr[0..@min(res.stderr.len, 300)] };
         const end = std.mem.indexOfScalarPos(u8, res.stderr, at, '\n') orelse res.stderr.len;
-        return .{ .ok = false, .code = res.stderr[at..end] };
+        const line = if (std.mem.lastIndexOfScalar(u8, res.stderr[0..at], '\n')) |b| b + 1 else 0;
+        return .{ .ok = false, .code = res.stderr[at..end], .line = res.stderr[line..end] };
     }
 
     fn sameCode(o: *const Oracle, r: Refusal) bool {
+        if (r.code.len == 0) return false;
         const n = std.mem.indexOfScalar(u8, o.code, ']') orelse o.code.len;
         return !r.ok and std.mem.startsWith(u8, r.code, o.code[0..n]);
     }
@@ -895,9 +898,10 @@ fn run(io: Io, root: S, item: S, opts: Options, w: *Io.Writer) !u8 {
     if (o.want) |want| {
         if (!v.reached) return stop(w, io, first.src, "the one-file program lost the item", name);
         if (v.reason == null or !std.mem.eql(u8, v.reason.?, want)) return stop(w, io, first.src, "in one file the reason changes to", v.reason orelse "none");
-        if (!r.ok) return stop(w, io, first.src, "rustc refuses the one-file program", r.code);
+        if (!r.ok) return stop(w, io, first.src, "rustc refuses the one-file program", r.line);
     } else {
         if (r.ok) return stop(w, io, first.src, "nothing to reduce", "rustc and we both accept it");
+        if (r.code.len == 0) return stop(w, io, first.src, "rustc refuses it without an error code", r.line);
         o.code = r.code;
     }
 
