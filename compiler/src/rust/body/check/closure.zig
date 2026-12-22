@@ -379,20 +379,44 @@ pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
 }
 
 /// Counts the lifetimes that a type leaves out, and with `bind` gives each a place in a binder.
-/// Those in a function pointer or an object belong to that type.
+/// Those in a function pointer belong to that type.
 const Elided = struct {
     ts: ty.Types,
     bind: bool,
     n: u32 = 0,
+    /// Binders of objects around this place.
+    depth: u32 = 0,
     pub fn visit(w: *Elided, x: T) anyerror!T {
-        switch (w.ts.tag(x)) {
-            .prim, .infer, .param, .fn_ptr, .dynamic, .err => return x,
+        switch (w.ts.get(x)) {
+            .prim, .infer, .param, .fn_ptr, .err => return x,
             .re_erased => {
                 defer w.n += 1;
-                return if (w.bind) w.ts.make(.{ .re_bound = .{ .depth = 0, .index = w.n } }) else x;
+                return if (w.bind) w.bound(w.n) else x;
+            },
+            .ref => |v| {
+                if (!w.bind or v.region != T.re_erased or w.ts.tag(v.ty) != .dynamic) return fold.mapChildren(w.ts, x, w);
+                var out = v;
+                out.region = try w.visit(v.region);
+                var object = w.ts.get(v.ty).dynamic;
+                // `&dyn P` is `&'a (dyn P + 'a)`: one lifetime, not two.
+                if (object.region == T.re_erased) object.region = out.region;
+                out.ty = try w.visit(try w.ts.make(.{ .dynamic = object }));
+                return w.ts.make(.{ .ref = out });
+            },
+            .dynamic => |v| {
+                if (!w.bind) return x;
+                var out = v;
+                out.region = try w.visit(v.region);
+                w.depth += 1;
+                defer w.depth -= 1;
+                out.preds = try w.visit(v.preds);
+                return w.ts.make(.{ .dynamic = out });
             },
             else => return fold.mapChildren(w.ts, x, w),
         }
+    }
+    fn bound(w: *Elided, index: u32) !T {
+        return w.ts.make(.{ .re_bound = .{ .depth = w.depth, .index = index } });
     }
 };
 pub fn erasedRegions(ts: ty.Types, v: T) !u32 {
