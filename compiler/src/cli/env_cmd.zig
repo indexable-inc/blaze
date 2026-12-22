@@ -72,7 +72,7 @@ pub fn command(init: std.process.Init, args: []const Bytes, out: *std.Io.Writer)
     if (eq(cmd, "hook")) return hook(init, args[1..], out, store);
     if (eq(cmd, "exec")) return execute(store, try std.process.currentPathAlloc(init.io, a), args[1..], out);
     const flag = eq(args[args.len - 1], "--json");
-    const json = flag or common.cfg.format == .json;
+    const json = flag;
     const n = args.len - @as(usize, @intFromBool(flag));
     if (eq(cmd, "delta") and n == 3) {
         const stats = try @import("../store/fn_delta.zig").compareDirectories(init.io, init.gpa, args[1], args[2]);
@@ -113,7 +113,7 @@ const Options = struct {
 
     fn parse(args: []const Bytes) !Options {
         if (args.len == 0 or std.mem.startsWith(u8, args[0], "--")) return error.MissingTool;
-        var preview = common.cfg.format == .json;
+        var preview = false;
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
             if (common.eq(args[i], "--")) {
@@ -232,7 +232,7 @@ fn runGuest(store: env.Store, e: env.Entry, args: []const Bytes, out: *std.Io.Wr
     return code;
 }
 
-test "e2e_tests. env exec preserves child flags after separator" {
+test "env exec preserves child flags after separator" {
     const t = std.testing;
     const opts = try Options.parse(&.{ "x", "--", "--json", "--dry-run" });
     try t.expect(!opts.preview);
@@ -242,7 +242,7 @@ test "e2e_tests. env exec preserves child flags after separator" {
     try t.expectError(error.InvalidArguments, Options.parse(&.{ "x", "--bad" }));
 }
 
-test "e2e_tests. env exec maps selected generation, previews without spawning and returns OS exit" {
+test "env exec maps selected generation, previews without spawning and returns OS exit" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -266,7 +266,7 @@ test "e2e_tests. env exec maps selected generation, previews without spawning an
     try t.expectEqual(1, try execute(store, store.root, &.{"foreign"}, &out));
 }
 
-test "e2e_tests. env exec invokes verified SFI image with guest argv and rejects changed bytes" {
+test "env exec invokes verified SFI image with guest argv and rejects changed bytes" {
     if (comptime !sfi.supported) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{});

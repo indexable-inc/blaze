@@ -235,7 +235,7 @@ pub fn syscall(self: Calls, i: ValueId, vectors: []const u5, sum: Sum, syscall_t
     if (syscall_target == .linux_jit) {
         // The runtime helpers express traps in Darwin's numbering. Linux
         // takes the number in x8 and returns negative errors directly in x0.
-        const runtime = @import("../../sema/runtime_helpers/common.zig");
+        const runtime = @import("../runtime.zig");
         const linux: std.os.linux.syscalls.Arm64 = switch (number) {
             runtime.DARWIN_SYS_MMAP => blk: {
                 // The only mapping primitive in the guest runtime is

@@ -86,9 +86,9 @@ test "Rust delimiters crossing all lanes" {
 fn report(label: []const u8, bytes: usize, ns: u64) void {
     print("{s} {d} bytes {d:.6} GB/s {d:.6} ms\n", .{ label, bytes, f(bytes) / f(ns), f(ns) / 1e6 });
 }
-test "ripgrep parity and aggregate SIMD time" {
+test "rust parity and aggregate SIMD time" {
     const io = t.io;
-    const dir = try std.Io.Dir.cwd().openDir(io, @import("fixtures").ripgrep_root, .{ .iterate = true });
+    const dir = try std.Io.Dir.cwd().openDir(io, "src/rust", .{ .iterate = true });
     defer dir.close(io);
     var walk = try dir.walk(a);
     defer walk.deinit();
@@ -108,7 +108,7 @@ test "ripgrep parity and aggregate SIMD time" {
     }
     try t.expect(files > 0);
     print("{d} files ", .{files});
-    report("ripgrep", bytes, ns);
+    report("rust", bytes, ns);
 }
 test "parallel newline seams inside multiline raw strings and nested comments" {
     try t.expectEqual(8, @sizeOf(l.Token));

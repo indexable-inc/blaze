@@ -8,6 +8,7 @@ const S = []const u8;
 const A = std.mem.Allocator;
 
 pub const Counts = struct {
+    fault: ?rust.flow.Fault = null,
     known: usize = 0,
     typed: usize = 0,
     lowered: usize = 0,
@@ -62,7 +63,10 @@ pub const Counts = struct {
         const erased = try rust.types.fold.erase(ts, output);
         const edition = q.db.crates[d.crate].options.edition;
         const result = try rust.flow.runWithItems(a, ts, q, h, t, erased, edition, true);
-        if (result == .fault) return @tagName(result.fault.code);
+        if (result == .fault) {
+            c.fault = result.fault;
+            return @tagName(result.fault.code);
+        }
         c.success_ns += now() - start;
         c.nodes += t.expr_ty.len + t.pat_ty.len;
         c.lowered += 1;
