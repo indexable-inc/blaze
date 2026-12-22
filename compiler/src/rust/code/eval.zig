@@ -599,11 +599,8 @@ pub const Frame = struct {
     /// Bytes keep their provenance, so a pointer may pass through any layout.
     /// False leaves two scalars to the checked path.
     fn reinterpret(self: *Frame, dst: Slot, op: graph.Operand) !bool {
-        const p = switch (op) {
-            .copy, .move => |p| p,
-            .constant => return false,
-        };
-        const src = try self.place(p);
+        if (op == .constant and self.ts.tag(op.constant.ty) == .prim) return false;
+        const src = try self.slotOperand(op);
         if (self.ts.tag(src.t) == .prim and self.ts.tag(dst.t) == .prim) return false;
         const from = try self.shape(src.t);
         const to = try self.shape(dst.t);
