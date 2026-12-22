@@ -142,25 +142,29 @@ pub fn Solver(comptime Q: type) type {
         pub fn mayApply(s: *Self, input: Term, local: *std.AutoHashMapUnmanaged(Term, bool)) anyerror!bool {
             const g = try s.table.resolve(input);
             const global = !g.isLocal() and !s.env.isLocal();
-            const reusable = !s.env.isLocal() and s.table.universe == 0;
+            const reusable = !global and !s.env.isLocal() and s.table.universe == 0;
             var canonical: Canonical = .{ .ts = s.ts };
             defer canonical.ids.deinit(s.ts.allocator());
             const key = if (reusable and s.ts.flags(g).has_infer) try canonical.visit(g) else g;
             const negative = (1 << 61) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(g);
             if (global and s.cache.slot(negative).load(.monotonic) == negative) return false;
-            if (!global and reusable) if (local.get(key)) |hit| return hit;
+            if (reusable) if (local.get(key)) |hit| return hit;
+            const snap = s.table.snapshot();
+            defer s.table.rollback(snap);
             const reads = s.closure_reads;
             const cycles = s.cycles;
             const result = try s.prove(g);
             const ok = switch (result.status) {
                 .yes => true,
                 .no => false,
-                .ambiguous => return true,
+                .ambiguous => true,
                 .overflow => return error.MethodPredicateOverflow,
             };
             if (reads == s.closure_reads and cycles == s.cycles) {
                 if (global) {
-                    if (!ok) s.cache.slot(negative).store(negative, .monotonic);
+                    // prove already remembers direct rejections. A failed
+                    // subgoal can only be reused here, without diagnostics.
+                    if (!ok and result.failed != g) s.cache.slot(negative).store(negative, .monotonic);
                 } else if (reusable) try local.put(s.table.a, key, ok);
             }
             return ok;
@@ -261,6 +265,14 @@ pub fn Solver(comptime Q: type) type {
             if (items.len == 0) return error.MissingSelf;
             const t = items[0].term();
             if (try bounds.search(s, g, t)) |r| return r;
+            // This sealed language trait is decided by the outer type, even
+            // for a reference containing unresolved inference variables.
+            if (kind == .is_trait and s.q.langOf(kind.is_trait.trait) == .arbitrary_int) {
+                return switch (ts.tag(t)) {
+                    .infer, .alias, .param, .placeholder => ambiguous,
+                    else => if ((ts.tag(t) == .arbitrary_int) == (kind.is_trait.polarity == .positive)) yes else no(g),
+                };
+            }
             if (ts.tag(t) == .infer and kind == .is_trait and s.q.langOf(kind.is_trait.trait) != null)
                 return (try builtin.evaluate(s, g)) orelse ambiguous;
             if (ts.flags(args).has_alias) {
@@ -402,7 +414,12 @@ pub fn Solver(comptime Q: type) type {
         }
         fn choose(s: *Self, tr: Def, args: Term, neg: bool, constness: ty.Constness, out: *?Instance) anyerror!?Result {
             const self = s.ts.items(args)[0].term();
-            var it = s.q.implsOf(tr, query.SelfKey.of(s.ts, self));
+            // A rigid parameter can match only blanket impls. Inference
+            // variables still need the unrestricted iterator.
+            var it = if (comptime @hasField(@TypeOf(s.q.*), "db")) switch (s.ts.tag(self)) {
+                .param, .placeholder => s.q.db.index.blanketImpls(tr),
+                else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),
+            } else s.q.implsOf(tr, query.SelfKey.of(s.ts, self));
             var best: ?Instance = null;
             var failure: ?Result = null;
             var uncertain = false;

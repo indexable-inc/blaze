@@ -252,11 +252,13 @@ fn sequence(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, dep
     const elem = switch (c.ts.get(t)) {
         .slice => |s| s.elem,
         .array => |arr| blk: {
-            const n = c.ts.get(c.table.shallow(arr.len));
+            const length = try c.table.resolve(arr.len);
+            const n = c.ts.get(try @import("opaque.zig").constants(c, length));
             if (n != .ct_int) return error.SymbolicArrayPattern;
             var size = n.ct_int;
             if (size.w1 | size.w2 | size.w3 != 0) return error.LargeArrayPattern;
-            if (required > size.w0 or (rest == null and required != size.w0)) return error.ArrayPatternArity;
+            if (rest == null and required != size.w0) return report(c, p, .array_pattern_length, t, .err);
+            if (required > size.w0) return report(c, p, .array_pattern_minimum, t, .err);
             if (rest != null) {
                 size.w0 -= @intCast(required);
                 middle = try c.ts.make(.{ .array = .{ .len = try c.ts.make(.{ .ct_int = size }), .elem = arr.elem } });
@@ -264,7 +266,8 @@ fn sequence(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, dep
             break :blk arr.elem;
         },
         .infer => return error.UnknownSlicePattern,
-        else => return report(c, p, .mismatched_types, t, .err),
+        .alias => return error.UnresolvedSlicePattern,
+        else => return report(c, p, .expected_sequence, t, .err),
     };
     for (children) |child| {
         if (rest == child) {

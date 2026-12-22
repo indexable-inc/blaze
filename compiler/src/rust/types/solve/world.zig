@@ -414,6 +414,12 @@ test "rust.types adapter chain throughput and recursion limits" {
     const y = try table.fresh(.ty, .general);
     try std.testing.expect((try s.require(id('I'), y)).status == .ambiguous);
     try std.testing.expectEqual(y, try table.resolve(y));
+    w.rows['Z'].lang = .arbitrary_int;
+    const narrow = try ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = 24, .signed = true } } });
+    const borrowed = try ts.make(.{ .ref = .{ .ty = y, .region = .re_static, .mutability = .not } });
+    inline for ([_]T{ narrow, .i32, borrowed, y }, .{ .yes, .no, .no, .ambiguous }) |subject, expected| {
+        try std.testing.expectEqual(expected, (try s.require(id('Z'), subject)).status);
+    }
     const assumed = try w.goal("X0");
     s.env = try ts.list(&.{.of(.ty, assumed)});
     try std.testing.expect((try s.prove(assumed)).status == .yes);

@@ -21,6 +21,21 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn f(x:bool,a:*const u8,b:*mut u8){let _=if x{b}else{a};}", null },
+        .{ "fn f(x:bool,a:*const u8,b:&u8){let _=if x{b}else{a};}", null },
+        .{ "fn f(x:bool,a:*mut u8,b:&u8){let _=if x{a}else{b};}", .mismatched_types },
+        .{ "fn f(x:&[u8;5])->*const [u8]{x as _}", null },
+        .{ "fn f(x:*mut [u8;5])->*const [u8]{x as *const [u8]}", null },
+        .{ "fn f(x:&u8)->usize{x as usize}", .invalid_cast },
+        .{ "fn f(x:&u8)->*mut u8{x as *mut u8}", .invalid_cast },
+        .{ "fn f(x:&u8)->*const i8{x as *const i8}", .invalid_cast },
+        .{ "fn f()->u64{read(*b\"ABC\\0DEFG\")} fn read(x:[u8;8])->u64{0}", null },
+        .{ "fn f(x:*const u8)->*const [u8]{x as _}", .thin_to_wide },
+        .{ "fn f(x:[u8;2]){let [a]=x;}", .array_pattern_length },
+        .{ "fn f(x:[u8;2]){let [a,b,c,..]=x;}", .array_pattern_minimum },
+        .{ "fn f(x:u8){let [a]=x;}", .expected_sequence },
+        .{ "fn f()->S{S{x:1,x:2}}struct S{x:u8}", .duplicate_field },
+        .{ "fn f()->u8{let [a,b]=pair::<2>();a+b} fn pair<const N:usize>()->[u8;N]{[1;N]}", null },
         .{ "fn f(a:&[u8;2],b:&[u8;3]){let _: &[&[u8]]=&[a,b];}", null },
         .{ "fn f()->[u8;6]{macro_rules! a{($n:expr)=>{[1;$n*2]}} a!(3)}", null },
         .{ "fn f()->[u8;2]{macro_rules! a{()=>{[1;3]}} a!()}", .mismatched_types },
@@ -167,6 +182,10 @@ test "rust.body source to erased columns and rustc UI codes" {
                 try t.expectEqual(1, out.adjusts.len);
                 try t.expect(out.adjusts[0].kind == .array_to_ptr);
             }
+            if (std.mem.indexOf(u8, case[0], "[u8;5]") != null) {
+                try t.expect(out.adjusts.len >= 2);
+                try t.expect(out.adjusts[out.adjusts.len - 1].kind == .unsize);
+            }
             if (std.mem.indexOf(u8, case[0], "&[&[u8]]") != null) {
                 try t.expectEqual(9, out.adjusts.len);
                 for ([_]usize{ 2, 5, 8 }) |idx| try t.expect(out.adjusts[idx].kind == .unsize);
@@ -231,6 +250,12 @@ test "rust.body expanded functions use item signatures" {
             \\struct Tail<T:?S>(u32,T);
             \\fn tail(x:&Tail<[u8;2]>)->&Tail<[u8]> { x }
             \\fn slice<T:?S+Widen<U>,U:?S>(x:&T)->&U { x }
+            \\#[lang="CStr"] struct Terminated([u8]);
+            \\fn terminated()->&'static Terminated { c"abc" }
+            \\fn dyn_arg(y:u32) { let _: &dyn Invoke(u32)->u32 = &|x| x + y; }
+            \\auto trait Marker {}
+            \\impl dyn Parent { fn accepts<T:Parent>(&self)->bool { true } }
+            \\fn forward<T:Parent>(x:&(dyn Parent+Marker+'static))->bool { <dyn Parent>::accepts::<T>(x) }
             \\fn qualified()->Pair{ <Pair as Build<u32>>::make(7) }
             ;
         }
@@ -276,5 +301,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(20, checked);
+    try std.testing.expectEqual(23, checked);
 }
