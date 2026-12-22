@@ -5,6 +5,7 @@
 //! the chunk directory, which stays in L1, and the item itself. Finding an item
 //! that exists takes no lock, whatever other threads insert.
 const std = @import("std");
+const general = @import("../fast/general.zig").general;
 const dense = @import("../store/dense.zig");
 const Lock = @import("../fast/sync.zig").Lock;
 const A = std.mem.Allocator;
@@ -198,7 +199,7 @@ test "rust.intern ids are stable across growth and threads" {
     const Words = Interner(u32, &.{ &.{}, &.{ 7, 7 } }, .shared);
     const words = try t.allocator.create(Words);
     defer t.allocator.destroy(words);
-    try words.init(std.heap.smp_allocator);
+    try words.init(general);
     defer words.deinit();
     try t.expectEqual(0, try words.intern(&.{}));
     try t.expectEqual(1, try words.intern(&.{ 7, 7 }));

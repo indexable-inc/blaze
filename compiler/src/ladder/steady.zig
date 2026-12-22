@@ -1,7 +1,8 @@
 //! One package gives the same program, byte for byte, whatever the process that builds it: with any number of threads,
 //! from nothing or with all that earlier builds saved. The run rung builds its programs again in processes of their own,
-//! so that each has other addresses and other rests in its memory, and compares the files.
+//! each with another byte in all memory that it did not write yet, and compares the files.
 const std = @import("std");
+const general = @import("../fast/general.zig").general;
 const commands = @import("../project/commands.zig");
 const Library = @import("../project/library.zig").Library;
 const work = @import("../fast/work_pool.zig");
@@ -17,9 +18,12 @@ pub fn isWorker(args: []const S) bool {
 
 /// `args`: the package, an empty directory in the place of the user's saved code, the output and the threads.
 pub fn worker(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
-    const lease = try work.acquirePool(io, try std.fmt.parseInt(u32, args[4], 10));
+    const threads = try std.fmt.parseInt(u32, args[4], 10);
+    // Another one for each of the two builds. A byte that no code writes then differs between them.
+    @import("../fast/general.zig").rest = if (threads == 1) 0xa5 else 0x5a;
+    const lease = try work.acquirePool(io, threads);
     defer lease.release();
-    const backing = std.heap.smp_allocator;
+    const backing = general;
     // Not `load`, which takes the saved library.
     var lib = try Library.open(a, backing, io, try @import("../rust/session.zig").pinned(a), .{}, try @import("../project/files.zig").corpus(a), lease.pool);
     _ = try lib.index(a, backing, @intCast(lease.pool.threadCount()));

@@ -1,5 +1,6 @@
 //! `blaze check`, `blaze build` and `blaze run` for a package or a single source file on disk.
 const std = @import("std");
+const general = @import("../fast/general.zig").general;
 const builtin = @import("builtin");
 const project = @import("package.zig");
 const files = @import("files.zig");
@@ -48,7 +49,7 @@ fn threads() !u32 {
 }
 
 fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer) !Loaded {
-    const backing = std.heap.smp_allocator;
+    const backing = general;
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
     const file: ?S = if (std.mem.endsWith(u8, real, ".rs") and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
@@ -87,7 +88,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
 
 /// Leaves the next build what this one found out about the library. The build is done, so a failure only costs time.
 pub fn keep(l: *Library, w: *Io.Writer) void {
-    if (l.keep(std.heap.smp_allocator)) |_| {} else |err| w.print("the image of the library is not written: {t}\n", .{err}) catch {};
+    if (l.keep(general)) |_| {} else |err| w.print("the image of the library is not written: {t}\n", .{err}) catch {};
 }
 
 /// What `check` checks for. A system without native programs has the answers of Apple silicon, like the ladder.
@@ -95,7 +96,7 @@ pub const checked: Target = Target.host orelse .aarch64_macos;
 
 /// 0 when every body was checked, 1 for an error, 2 when something was skipped.
 pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
@@ -146,7 +147,7 @@ pub const BuildOptions = struct {
 
 /// Writes the package's programs, once every body is checked. Statuses are those of `check`.
 pub fn build(io: Io, o: BuildOptions, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
@@ -160,7 +161,7 @@ pub fn build(io: Io, o: BuildOptions, w: *Io.Writer) !u8 {
 
 /// Builds one program and runs it. After that the status is the program's own.
 pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
     if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
@@ -292,7 +293,7 @@ pub fn addresses(p: *const Program, db: *session.Database, text: u32, w: *Io.Wri
 fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, first: S, stopped: ?*std.ArrayList(report.Where)) !void {
     var product: mono.Product = .{ .target = target.convention() };
     var coverage: mono.Coverage = .{ .root = root.options.id };
-    mono.fromDatabase(a, db, root, workers, &product, .{ .backing = std.heap.smp_allocator, .coverage = &coverage, .from = .entry }) catch |err| {
+    mono.fromDatabase(a, db, root, workers, &product, .{ .backing = general, .coverage = &coverage, .from = .entry }) catch |err| {
         return w.print("not built: `{s}`: {s}\n", .{ root.options.name, product.fault orelse @errorName(err) });
     };
     if (coverage.failures.items.len == 0) return w.print("not built: `{s}`: {s}\n", .{ root.options.name, first });

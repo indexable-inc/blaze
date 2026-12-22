@@ -58,6 +58,7 @@ comptime {
     _ = @import("deploy/scripted.zig");
     _ = @import("deploy/wire.zig");
     _ = @import("fast/chase_lev.zig");
+    _ = @import("fast/general.zig");
     _ = @import("fast/meter.zig");
     _ = @import("fast/sync.zig");
     _ = @import("fast/team.zig");
