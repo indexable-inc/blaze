@@ -175,6 +175,7 @@ const Builder = struct {
                 return P.of(s.map[@backingInt(r.local)] orelse return error.UnboundLocal);
             },
             .unary => |u| {
+                if (r == .item and u.op == .deref) return nominal.projectedPlace(s, i, &.{u.value});
                 if (u.op != .deref or r != .builtin) return error.GapDerefPlace;
                 const tag = s.ts.tag(s.result(u.value));
                 if (tag != .ref and tag != .ptr) return error.GapDerefType;
@@ -185,6 +186,7 @@ const Builder = struct {
                 return s.project(try s.place(f.value), .{ .field = .{ .index = r.field, .ty = s.result(e) } });
             },
             .index => |x| {
+                if (r == .item) return nominal.projectedPlace(s, i, &.{ x.value, x.index });
                 if (r != .builtin) return error.GapOverloadedIndex;
                 const base = s.ts.get(s.result(x.value));
                 if (base != .array and base != .slice) return error.GapNonArrayIndex;
@@ -326,11 +328,11 @@ const Builder = struct {
         if (adj.len != 0 and !(adj.len == 1 and adj[0].kind == .never_to_any)) return adjust.apply(s, e, d, adj);
         return s.rawValue(e, d);
     }
-    fn dispatch(s: *Builder, i: usize, d: P, args: g.Range) anyerror!void {
+    pub fn dispatch(s: *Builder, i: usize, d: P, args: g.Range) anyerror!void {
         const item = s.t.resolution[i].item;
         const ft = try s.ts.make(.{ .fn_def = .{ .def = item.def, .args = item.args } });
         const next = try s.block();
-        s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = args, .dest = d, .target = if (s.t.expr_ty[i] == T.never) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);
+        s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = args, .dest = d, .target = if (s.t.expr_ty[i] == T.never and !s.facts.projected.contains(item.def)) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);
         s.start(next);
     }
     pub fn rawValue(s: *Builder, e: E, d: P) anyerror!void {
@@ -360,7 +362,7 @@ const Builder = struct {
             },
             .unary => |u| {
                 if (r == .item and u.op != .deref) return s.dispatch(i, d, try nominal.arguments(s, &.{u.value}));
-                if (r != .builtin) return error.GapOverloadedUnary;
+                if (r != .builtin and u.op != .deref) return error.GapOverloadedUnary;
                 switch (u.op) {
                     .deref => try s.assign(d, .{ .use = try s.read(t, try s.rawPlace(e)) }, o),
                     .neg => {

@@ -10,6 +10,7 @@ pub const Behavior = enum { copy, move, drop };
 pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 const Constructor = struct { index: u32, count: usize, owner: ids.Def };
 pub const Facts = struct {
+    projected: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
     constructors: std.AutoHashMapUnmanaged(ids.Def, Constructor) = .empty,
     field_index: std.AutoHashMapUnmanaged(struct { def: ids.Def, name: ids.Symbol }, u32) = .empty,
     variants: std.AutoHashMapUnmanaged(struct { t: ty.Ty, index: u32 }, Variant) = .empty,
@@ -77,7 +78,19 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Bod
     };
     var indexed: std.AutoHashMapUnmanaged(ids.Def, void) = .empty;
     for (h.exprs, t.expr_ty, t.resolution) |node, value, res| {
-        if (res != .item or (node != .struct_ and node != .path)) continue;
+        if (res != .item) continue;
+        if (node == .index or (node == .unary and node.unary.op == .deref)) {
+            const slot = try facts.projected.getOrPut(a, res.item.def);
+            if (slot.found_existing) continue;
+            const sig = try q.signature(res.item.def);
+            const terms = ts.items(ts.get(sig.sig).sig.tys);
+            if (terms.len < 2) return error.GapOperatorSignature;
+            const out = ts.get(terms[terms.len - 1].term());
+            if (out != .ref) return error.GapOperatorResult;
+            slot.value_ptr.* = out.ref.mutability;
+            continue;
+        }
+        if (node != .struct_ and node != .path) continue;
         const owner = if (node == .struct_) blk: {
             const k = ts.get(value);
             if (k != .adt) return error.GapRecordType;
@@ -208,4 +221,59 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
     const kind: g.Aggregate = .{ .adt = .{ .def = ctor.owner, .args = t.adt.args, .variant = ctor.index } };
     try s.assign(dest, .{ .aggregate = .{ .kind = kind, .fields = fields } }, s.h.expr_origins[i]);
     return true;
+}
+
+pub fn projectedPlace(s: anytype, i: usize, exprs: []const hir.Expr) anyerror!g.Place {
+    const item = s.t.resolution[i].item;
+    const mut = s.facts.projected.get(item.def) orelse return error.GapOperatorSignature;
+    const reference = try s.ts.make(.{ .ref = .{ .region = .re_erased, .mutability = mut, .ty = s.t.expr_ty[i] } });
+    const result = try s.temp(reference, s.h.expr_origins[i]);
+    try s.dispatch(i, result, try arguments(s, exprs));
+    return s.project(result, .deref);
+}
+
+test "rust.flow overloaded index returns a borrowed place and assignment reserves the receiver" {
+    const rust = @import("../../mod.zig");
+    const Fixture = struct {
+        fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
+            return
+            \\fn f(mut x:V)->u32 { x+=1u32; x[0u32] }
+            \\#[lang="sized"] trait S {}
+            \\#[lang="copy"] trait C {}
+            \\#[lang="drop"] trait D {}
+            \\#[lang="add_assign"] trait B<R> { fn add_assign(&mut self, r:R); }
+            \\#[lang="index"] trait I<R> { fn index(&self, r:R)->&u32; }
+            \\struct V(u32);
+            \\impl B<u32> for V { fn add_assign(&mut self,r:u32) {self.0+=r;} }
+            \\impl I<u32> for V { fn index(&self,i:u32)->&u32 {&self.0} }
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(rust.names.Symbols);
+    try symbols.init(a);
+    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+    try ts.global.init(a);
+    try ts.local.?.init(a);
+    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Fixture.read, .edition = .rust2024 });
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+    var q = db.worker(a, 0);
+    try q.buildIndex();
+    const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
+    const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
+    const facts = try collect(a, ts, &q, &h, &checked, .prim(.u32));
+    const built = try @import("mod.zig").withFacts(a, ts, &h, &checked, .prim(.u32), .rust2024, true, facts);
+    const out = try @import("../mod.zig").runWithItems(a, ts, &q, &h, &checked, .prim(.u32), .rust2024, true);
+    try std.testing.expect(out == .body);
+    var calls: usize = 0;
+    for (out.body.blocks) |block| {
+        if (block.terminator == .call) calls += 1;
+    }
+    try std.testing.expectEqual(2, calls);
+    for (built.statements) |st| {
+        if (st == .assign and st.assign.value == .ref and st.assign.value.ref.kind == .two_phase) return;
+    }
+    return error.MissingReservation;
 }
