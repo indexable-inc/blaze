@@ -150,3 +150,9 @@ Tried and reverted: 18.4 s became 22.1 s and a cross-crate `#[track_caller]` clo
 about: crates/blaze-cli
 seen: 2026-11-26
 Tried: `--version` stayed at 3.2 ms. macOS process start alone is about 2 ms.
+
+## Every done extension links to a named Zig test
+about: compiler/src/rust/ext
+holds: compiler/src/rust/ext/README.md tests
+End each completed row with `| done | [exact test name](relative/file.zig) |`.
+Run `blaze know --check` after renaming tests.
