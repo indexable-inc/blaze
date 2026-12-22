@@ -320,7 +320,7 @@ test "rust.host a parser sees through the groups that a program made or handed b
             const id: b.Span = @fromBackingInt(@as(u32, if (forwards and tag == .open_none) 2 else 1));
             span.* = .{ .token = id, .entire = id };
         }
-        var s = @import("server.zig").Server{ .a = a, .spans = &.{}, .unplaced = 2 };
+        var s = @import("server.zig").Server{ .a = a, .lists = a, .spans = &.{}, .unplaced = 2 };
         const groups = @import("groups.zig");
         var id = try groups.input(&s, try input(try a.alloc(u8, 4096), view, 0, spans));
         if (way == .rebuilt) {
