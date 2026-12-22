@@ -193,6 +193,10 @@ pub const Int = struct {
         return stored.get(ty.primOf(t) orelse return null);
     }
 
+    pub fn integer(p: ty.Prim) ?Int {
+        return integers.get(p);
+    }
+
     pub fn of(ts: ty.Types, whole: ty.Ty) !Int {
         if (ty.primOf(whole)) |p| return integers.get(p) orelse error.GapNonInteger;
         const t = ts.bare(whole);

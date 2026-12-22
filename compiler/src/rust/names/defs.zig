@@ -4,27 +4,14 @@ const std = @import("std");
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const tokens = @import("../syntax/tokens.zig");
-const Asleep = @import("../../store/asleep.zig").Asleep;
 const Def = ids.Def;
 
 /// One parsed buffer: a file, or the output of one macro call.
 pub const Source = struct {
-    pub const derived = .{"mate"};
     tokens: tokens.Tokens,
-    /// By token: the other delimiter of a pair.
-    mate: []const u32,
     tree: tree.Tree,
-    /// What was read. An expansion that nobody printed has none.
-    src: []const u8,
     /// For a file its path; for an expansion the call it replaces.
-    from: From,
-
-    pub const From = union(enum) { file: []const u8, call: Place };
-
-    pub fn derive(s: *Source) void {
-        // They were matched before.
-        @import("tt.zig").match(s.tokens.tags, @constCast(s.mate)) catch unreachable;
-    }
+    from: union(enum) { file: []const u8, call: Place },
 };
 
 /// A node anywhere in the crate.
@@ -183,7 +170,7 @@ pub const Code = enum {
 ///
 ///   row(def) Row
 ///   children(def) []const Def                      source order
-///   buffer(id) *const Source
+///   sources() []const Source
 ///   expansion(place) ?ids.Buffer                   output of a macro call or derive
 ///   path(place) ?Partial                           for every `path`, `use_tree` leaf, `pat_bind`, label, lifetime
 ///   traitsInScope(place) []const Def               for method lookup in the body at `place`
@@ -249,20 +236,20 @@ pub const Places = struct {
     const A = std.mem.Allocator;
     const Slot = struct { owner: Def = Def.none, result: u32 = 0 };
     const page_size = 512;
-    buffers: std.ArrayList(Asleep([]Slot)) = .empty,
-    pages: std.ArrayList(Asleep(*[page_size]Partial)) = .empty,
+    buffers: std.ArrayList([]Slot) = .empty,
+    pages: std.ArrayList(*[page_size]Partial) = .empty,
     count: u32 = 0,
 
     pub fn addBuffer(self: *Places, a: A, n: usize) !void {
         const rows = try a.alloc(Slot, n);
         @memset(rows, .{});
-        try self.buffers.append(a, .{ .value = rows });
+        try self.buffers.append(a, rows);
     }
 
     fn slot(self: *const Places, p: Place) ?*Slot {
         const i = @backingInt(p.buffer);
         if (i >= self.buffers.items.len) return null;
-        const rows = self.buffers.items[i].get();
+        const rows = self.buffers.items[i];
         const j = @backingInt(p.node);
         return if (j < rows.len) &rows[j] else null;
     }
@@ -272,7 +259,7 @@ pub const Places = struct {
         // cfg_attr can materialize extra attribute paths after parsing.
         const j = @backingInt(p.node);
         if (j >= n) return error.InvalidPlace;
-        const rows = &self.buffers.items[@backingInt(p.buffer)].value;
+        const rows = &self.buffers.items[@backingInt(p.buffer)];
         const old = rows.len;
         rows.* = try a.realloc(rows.*, n);
         @memset(rows.*[old..], .{});
@@ -294,7 +281,7 @@ pub const Places = struct {
 
     fn answer(self: *const Places, id: u32) *Partial {
         const i = id - 1;
-        return &self.pages.items[i / page_size].get()[i % page_size];
+        return &self.pages.items[i / page_size][i % page_size];
     }
 
     pub fn path(self: *const Places, p: Place) ?Partial {
@@ -307,7 +294,7 @@ pub const Places = struct {
         const old = if (cell.result != 0) self.answer(cell.result).* else null;
         if (cell.result == 0) {
             if (self.count == std.math.maxInt(u32)) return error.TooManyResolutions;
-            if (self.count % page_size == 0) try self.pages.append(a, .{ .value = try a.create([page_size]Partial) });
+            if (self.count % page_size == 0) try self.pages.append(a, try a.create([page_size]Partial));
             self.count += 1;
             cell.result = self.count;
         }

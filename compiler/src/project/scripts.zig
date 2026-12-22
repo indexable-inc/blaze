@@ -40,7 +40,7 @@ pub const Replay = struct {
                 if (err != error.MissingHostTranscript) return err;
             }
         };
-        const found = try self.cache.collect(a, self.store.compiler, plan.units, plan.needed, Supply{ .a = a, .store = self.store });
+        const found = try self.cache.collect(a, plan.units, plan.needed, Supply{ .a = a, .store = self.store });
         plan.scripts = found.outputs;
         const macros = try a.create(host.expander.Macros);
         macros.* = try .stored(a, self.store, self.cache.store.?, found.macros);

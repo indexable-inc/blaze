@@ -96,12 +96,12 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
         const site = collect.definition(c, v.tokens.context(inner + @as(u32, @intFromBool(global))));
         const r = collect.markedPath(c, scope, site, segments.items, global);
         if (r == null or r.?.res != .def or r.?.unresolved != 0) {
-            try c.fault(at, .gap, v.word(tok));
+            try c.fault(at, .unresolved_macro, v.word(tok));
             continue;
         }
         const m = r.?.res.def;
         const h = c.home(m);
-        const key = h.metadata.items(.rest)[m.index].builtin orelse {
+        const key = h.metadata.items[m.index].builtin orelse {
             if (try walk.derive(d, at, m, v.origin(tok))) continue;
             try c.fault(at, .gap, v.word(tok));
             continue;

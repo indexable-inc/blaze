@@ -81,8 +81,12 @@ const Event = struct {
 };
 
 const Step = struct { parent: u32, deref: bool = false, reference: bool = false, owner: bool = false };
-const Key = struct { parent: u32, step: u32 };
-const deref_step = std.math.maxInt(u32);
+const Key = struct { parent: u32, step: u64 };
+/// The fields of two variants never hold a value at the same time.
+fn fieldStep(variant: u32, index: u32) u64 {
+    return @as(u64, variant) << 32 | index;
+}
+const deref_step = std.math.maxInt(u64);
 const element_step = deref_step - 1;
 
 const Counts = struct {
@@ -208,6 +212,8 @@ fn Analysis(comptime Q: type) type {
         nodes: std.ArrayList(Node) = .empty,
         used: []u32 = &.{},
         dropped: []u32 = &.{},
+        /// What the end of each dropped local looks at.
+        ended: std.AutoArrayHashMapUnmanaged(g.Local, []const T) = .empty,
         /// Drop slots start here.
         drops: u32 = 0,
         /// The slots live at the start of each block.
@@ -241,7 +247,7 @@ fn Analysis(comptime Q: type) type {
         open: u32 = 0,
         kept: u32 = 0,
 
-        fn child(s: *S, step: Step, key: u32) !u32 {
+        fn child(s: *S, step: Step, key: u64) !u32 {
             const entry = try s.paths.getOrPut(s.a, .{ .parent = step.parent, .step = key });
             if (!entry.found_existing) {
                 entry.value_ptr.* = @intCast(s.steps.items.len);
@@ -270,13 +276,14 @@ fn Analysis(comptime Q: type) type {
             var t = s.shapes.local(p.local);
             // The fields of a union share their memory, so its path stands for all below it.
             var all = false;
+            var variant: u32 = 0;
             for (s.b.projection(p)) |x| {
                 if (x == .field and try s.overlay(t)) all = true;
                 if (all) {
                     if (x == .index) try s.event(.of(x.index), .read);
                 } else switch (x) {
                     .deref => at = try s.child(.{ .parent = at, .deref = true, .reference = s.ts.tag(t) != .adt }, deref_step),
-                    .field => |f| at = try s.child(.{ .parent = at, .owner = try s.owner(t) }, f.index),
+                    .field => |f| at = try s.child(.{ .parent = at, .owner = try s.owner(t) }, fieldStep(variant, f.index)),
                     .index => |l| {
                         try s.event(.of(l), .read);
                         at = try s.child(.{ .parent = at }, element_step);
@@ -287,6 +294,7 @@ fn Analysis(comptime Q: type) type {
                     },
                     .downcast => {},
                 }
+                variant = if (x == .downcast) x.downcast else 0;
                 t = try s.shapes.step(t, x);
             }
             return at;
@@ -604,13 +612,13 @@ fn Analysis(comptime Q: type) type {
                 const to = index.get(e.to) orelse continue;
                 if (from != n) s.promise(to)[from / 64] |= @as(u64, 1) << @truncate(from);
             }
-            var ends: IdMap(Node, usize) = .empty;
+            var named_at: IdMap(Node, usize) = .empty;
             s.named = try s.a.alloc(std.ArrayList(Part), n);
             for (s.c.rigid.items, s.named, 0..) |r, *part, i| {
                 part.* = .empty;
-                if (r.args) |args| try ends.put(s.a, args, i);
+                if (r.args) |args| try named_at.put(s.a, args, i);
             }
-            if (ends.count() != 0) for (s.c.hard.items) |e| if (ends.get(e.to)) |i|
+            if (named_at.count() != 0) for (s.c.hard.items) |e| if (named_at.get(e.to)) |i|
                 try s.named[i].append(s.a, if (index.get(e.from)) |k| .{ .rigid = k } else .{ .node = e.from });
             // Whatever outlives 'static outlives everything.
             for (0..2) |_| {
@@ -796,6 +804,16 @@ fn Analysis(comptime Q: type) type {
 
         // Where each local is live.
 
+        fn ends(s: *S) !void {
+            if (s.loans.items.len == 0) return;
+            for (s.events.items) |ev| if (ev.access == .drop and ev.owned) {
+                const entry = try s.ended.getOrPut(s.a, ev.local);
+                if (entry.found_existing) continue;
+                var seen: std.ArrayList(T) = .empty;
+                try reach.local(&s.c, s.c.locals[@backingInt(ev.local)], &seen);
+                entry.value_ptr.* = seen.items;
+            };
+        }
         fn arrange(s: *S) !void {
             s.words = (s.loans.items.len + 63) / 64;
             const n = s.b.locals.len;
@@ -810,18 +828,12 @@ fn Analysis(comptime Q: type) type {
                 try s.slot(&s.used[l], @fromBackingInt(@as(u32, @intCast(l))), from);
             }
             s.drops = @intCast(s.slots.items.len);
-            const asked = try s.a.alloc(bool, n);
-            @memset(asked, false);
-            for (s.events.items) |ev| if (ev.access == .drop and ev.owned) {
-                const l = @backingInt(ev.local);
-                if (asked[l] or s.used[l] == none) continue;
-                asked[l] = true;
-                var seen: std.ArrayList(T) = .empty;
-                try reach.local(&s.c, s.c.locals[l], &seen);
+            for (s.ended.keys(), s.ended.values()) |l, seen| {
+                if (s.used[@backingInt(l)] == none) continue;
                 const from = s.nodes.items.len;
-                for (seen.items) |t| for (try s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
-                try s.slot(&s.dropped[l], ev.local, from);
-            };
+                for (seen) |t| for (try s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
+                try s.slot(&s.dropped[@backingInt(l)], l, from);
+            }
             const states = try std.math.mul(usize, s.blocks.len, 2 * s.words + s.slots.items.len / 64 + 1);
             if (states > 1 << 23 or try std.math.mul(usize, s.slots.items.len, s.words) > 1 << 23) return error.GapLoanCount;
 
@@ -1222,15 +1234,20 @@ fn Analysis(comptime Q: type) type {
             var i: usize = 0;
             var j: usize = 0;
             while (true) {
-                while (i < x.len and x[i] == .downcast) : (i += 1) t = s.shapes.step(t, x[i]) catch return true;
-                while (j < y.len and y[j] == .downcast) j += 1;
+                var lent: u32 = 0;
+                var used: u32 = 0;
+                while (i < x.len and x[i] == .downcast) : (i += 1) {
+                    lent = x[i].downcast;
+                    t = s.shapes.step(t, x[i]) catch return true;
+                }
+                while (j < y.len and y[j] == .downcast) : (j += 1) used = y[j].downcast;
                 if (i == x.len) return !fake or j == y.len or (s.overlay(t) catch true);
                 const p = x[i];
                 // The path of a union is all of it.
                 if (p == .field and (s.overlay(t) catch return true)) return true;
                 if (j < y.len) {
                     if (p == .field and y[j] == .field) {
-                        if (p.field.index != y[j].field.index) return false;
+                        if (p.field.index != y[j].field.index or lent != used) return false;
                     } else if (p != .deref and y[j] != .deref and p != .field and y[j] != .field) {
                         if (apart(p, y[j])) return false;
                     } else if (p != .deref or y[j] != .deref) return true;
@@ -1335,6 +1352,7 @@ fn Analysis(comptime Q: type) type {
                 block.end = @intCast(s.events.items.len);
                 block.edges_end = @intCast(s.edges.items.len);
             }
+            try s.ends();
             try s.prepare();
             try s.promises();
             var proof: Proof = .{};
@@ -1384,7 +1402,7 @@ pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g
         .q = q,
         .b = b,
         .shapes = .{ .a = a, .ts = ts, .b = b },
-        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = facts.args, .coroutine = if (facts.coroutine) |c| c.ty else null, .guarded = facts.guarded.count() != 0, .paid = facts.paid, .needs = facts.needs, .table = .init(a, ts) },
+        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = facts.args, .coroutine = if (facts.coroutine) |c| c.ty else null, .guarded = facts.guarded.count() != 0, .paid = facts.paid, .thorough = facts.thorough, .needs = facts.needs, .table = .init(a, ts) },
         .movable = if (facts.coroutine) |c| c.kind == .gen else false,
         .blocks = blocks,
         .at = b.blocks[0].origin,

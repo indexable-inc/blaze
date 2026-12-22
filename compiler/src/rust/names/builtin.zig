@@ -295,28 +295,46 @@ pub fn concat(a: A, v: tt.View, start: u32, end: u32, bytes: bool) ![]const u8 {
     return out.items;
 }
 
+/// As rustc prints tokens, but on one line.
 pub fn stringify(a: A, v: tt.View, start: u32, end: u32) ![]const u8 {
     var out: Bytes = .empty;
-    var i = start;
     const tags = v.tokens.tags;
+    // Invisible delimiters print nothing, so the token before may be further back.
+    var last: ?u32 = null;
+    var i = start;
     while (i < end) : (i += 1) {
         const tag = tags[i];
         if (tag == .open_none or tag == .close_none) continue;
-        if (i > start) {
-            const prev = tags[i - 1];
-            const attached = if (v.tokens.starts) |s| s[i] - s[i - 1] == v.word(i - 1).len + @as(usize, if (prev == .raw_ident) 2 else 0) else v.origin(i - 1).joint or switch (tag) {
-                .r_paren, .r_bracket, .comma, .semi, .dot, .colon_colon, .question => true,
-                .l_paren => @import("../syntax/tokens.zig").isIdentLike(prev) or prev == .bang,
-                else => prev == .l_paren or prev == .l_bracket or prev == .dot or prev == .colon_colon,
-            };
-            if (!attached) try out.append(a, ' ');
-        }
+        if (last) |p| if (spaced(v, p, i)) try out.append(a, ' ');
+        last = i;
         if (tag == .raw_ident) try out.appendSlice(a, "r#");
         const word = v.word(i);
         if (word.len == 0) return error.MissingTokenSpelling;
         try out.appendSlice(a, word);
     }
     return out.items;
+}
+
+/// Whether a space is printed between two tokens that follow each other.
+fn spaced(v: tt.View, p: u32, i: u32) bool {
+    const prev = v.tokens.tags[p];
+    const tag = v.tokens.tags[i];
+    // Inside braces the opening one decides for both ends.
+    if (prev == .l_brace) return tag != .r_brace and v.origin(p).spacing != .joined;
+    if (tag == .r_brace) return v.origin(v.mate[i]).spacing != .joined;
+    if (prev == .l_paren or prev == .l_bracket or tag == .r_paren or tag == .r_bracket) return false;
+    const origin = v.origin(p);
+    if (origin.spacing == .joined) return false;
+    const name = @import("../syntax/tokens.zig").isIdentLike(prev) and
+        (prev != .kw_gen or @backingInt(origin.edition) < @backingInt(@TypeOf(origin.edition).rust2024));
+    if (prev == .dot) return tt.punctuation(tag);
+    return switch (tag) {
+        .comma, .semi, .dot => tt.punctuation(prev),
+        .bang => !name,
+        .l_paren => origin.spacing == .captured or !(name or prev == .kw_fn or prev == .kw_Self or prev == .kw_pub),
+        .l_bracket => prev != .pound,
+        else => prev != .dollar or !tt.ident(tag),
+    };
 }
 
 test "rust.builtin values, selected token origins and expansion context" {
@@ -402,9 +420,9 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
 fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: Place, start: u32, end: u32) !Tokens {
     const v = c.view(p.buffer);
     var at = p;
-    while (!c.builtins.files.contains(at.buffer) and c.buffer(at.buffer).from == .call) at = c.buffer(at.buffer).from.call;
-    const file = c.buffer(at.buffer).*;
-    const loc = c.builtins.files.get(at.buffer) orelse input.Included{ .file = file.from.file, .source = c.buffer(at.buffer).src };
+    while (!c.builtins.files.contains(at.buffer) and c.sources()[@backingInt(at.buffer)].from == .call) at = c.sources()[@backingInt(at.buffer)].from.call;
+    const file = c.sources()[@backingInt(at.buffer)];
+    const loc = c.builtins.files.get(at.buffer) orelse input.Included{ .file = file.from.file, .source = c.data.items[@backingInt(at.buffer)].src };
     const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return @import("builtin/special.zig").expand(c, p, name, start, end);
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
     var options: Options = .{ .cfg = c.options.cfg, .file = loc.file, .source = loc.source, .offset = if (file.tokens.starts) |s| s[@backingInt(file.tree.token(at.node))] else null, .read = c.options.read };
@@ -515,8 +533,7 @@ test "rust.builtin resolved aliases keep derive methods, user operands and progr
     try std.testing.expectEqual(13, std.mem.countScalar(@import("defs.zig").Kind, c.rows.items(.kind), .impl));
     const field = try c.intern("__Packed");
     var copies: usize = 0;
-    for (c.buffers.items, 0..) |*held, buffer| {
-        const src = held.get();
+    for (c.sources(), 0..) |src, buffer| {
         if (src.from != .call) continue;
         for (src.tokens.text, 0..) |word, i| {
             if (word != field or c.direct.contains(.{ .buffer = @fromBackingInt(@as(u32, @intCast(buffer))), .token = @intCast(i) })) continue;

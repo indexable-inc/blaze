@@ -225,7 +225,7 @@ const Walk = struct {
             inline .item_macro_call, .ty_macro, .pat_macro, .stmt_macro, .expr_macro => |x| {
                 const r = w.c.path(.{ .buffer = w.at.buffer, .node = x.path }) orelse return;
                 if (r.res != .def) return;
-                const builtin = w.c.home(r.res.def).metadata.items(.rest)[r.res.def.index].builtin orelse return;
+                const builtin = w.c.home(r.res.def).metadata.items[r.res.def.index].builtin orelse return;
                 const name = if (builtin == .empty) w.c.home(r.res.def).row(r.res.def).name else builtin;
                 if (std.mem.eql(u8, w.c.text(name), "cfg")) try w.words(x.args, &predicates);
             },
@@ -238,8 +238,7 @@ const Walk = struct {
 };
 
 pub fn uses(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use)) !void {
-    for (c.buffers.items, 0..) |*held, b| {
-        const source = held.get();
+    for (c.sources(), 0..) |*source, b| {
         const buffer: ids.Buffer = @fromBackingInt(@as(u32, @intCast(b)));
         var dead = try std.DynamicBitSetUnmanaged.initEmpty(a, source.tree.rows.len);
         for (0..source.tree.rows.len) |i| {

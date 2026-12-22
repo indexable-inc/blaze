@@ -117,6 +117,7 @@ comptime {
     _ = @import("rust/code/lower.zig");
     _ = @import("rust/code/memory.zig");
     _ = @import("rust/code/native_test.zig");
+    _ = @import("rust/code/numbers.zig");
     _ = @import("rust/code/places.zig");
     _ = @import("rust/code/records.zig");
     _ = @import("rust/code/scalar_eval.zig");
@@ -280,7 +281,6 @@ comptime {
     _ = @import("rust/types/solve/integer.zig");
     _ = @import("rust/types/solve/world.zig");
     _ = @import("rust/types/ty.zig");
-    _ = @import("store/asleep.zig");
     _ = @import("store/bundle.zig");
     _ = @import("store/compact_index.zig");
     _ = @import("store/daemon.zig");

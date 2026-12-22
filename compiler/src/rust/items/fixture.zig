@@ -24,7 +24,7 @@ pub fn parse(a: A, symbols: *Symbols, source: []const u8) !Crate {
 }
 pub fn fromTree(a: A, symbols: *Symbols, tokens: @import("../syntax/tokens.zig").Tokens, tree: t.Tree) !Crate {
     if (tree.errors.items.len != 0) return error.Syntax;
-    var c: Crate = .{ .a = a, .symbols = symbols, .source = .{ .tree = tree, .tokens = tokens, .mate = &.{}, .src = "", .from = .{ .file = "fixture.rs" } }, .owners = try a.alloc(Def, tree.rows.len) };
+    var c: Crate = .{ .a = a, .symbols = symbols, .source = .{ .tree = tree, .tokens = tokens, .from = .{ .file = "fixture.rs" } }, .owners = try a.alloc(Def, tree.rows.len) };
     @memset(c.owners, .none);
     try c.visit(.none, .none, false, false);
     return c;
@@ -55,8 +55,8 @@ pub const Crate = struct {
     pub fn children(c: *const Crate, d: Def) []const Def {
         return c.entries.items[d.index].children.items;
     }
-    pub fn buffer(c: *const Crate, _: ids.Buffer) *const defs.Source {
-        return &c.source;
+    pub fn sources(c: *const Crate) []const defs.Source {
+        return @as(*const [1]defs.Source, @ptrCast(&c.source));
     }
     pub fn attrs(c: *const Crate, d: Def) []const Place {
         return c.entries.items[d.index].attrs.items;

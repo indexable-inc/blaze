@@ -267,9 +267,9 @@ pub const Session = struct {
             return .{ .units = units[0..need.len], .needed = need, .built = built, .ns = ns, .instructions = instructions };
         }
 
-        pub fn prepareHost(p: *Plan, a: A, cache: *@import("host/mod.zig").Cache, compiler: [32]u8, images: []const ?@import("host/mod.zig").Image) !void {
+        pub fn prepareHost(p: *Plan, a: A, cache: *@import("host/mod.zig").Cache, images: []const ?@import("host/mod.zig").Image) !void {
             if (p.cursor != 0) return error.HostPlanAlreadyStarted;
-            p.scripts = try cache.execute(a, compiler, p.units, p.needed, images);
+            p.scripts = try cache.execute(a, p.units, p.needed, images);
         }
 
         pub fn missingOutput(p: *const Plan, index: usize) bool {
@@ -666,10 +666,7 @@ test "rust.session threads build the same crates in the plan's order" {
                 try t.expectEqual(i, @backingInt(c.options.id));
                 try w.print("{s} {d}/{d}\n", .{ c.options.name, c.resolved, c.total });
                 for (c.options.libraries) |lib| try w.print(" sees {s}\n", .{lib.options.name});
-                for (c.buffers.items) |*held| {
-                    const x = held.get();
-                    try w.print(" {s} {d}\n", .{ if (x.from == .file) x.from.file else "call", x.tree.rows.len });
-                }
+                for (c.sources()) |x| try w.print(" {s} {d}\n", .{ if (x.from == .file) x.from.file else "call", x.tree.rows.len });
                 for (0..c.rows.len) |n| {
                     const r = c.rows.get(n);
                     try w.print(" {s} {t} {any} {any}\n", .{ c.text(r.name), r.kind, r.parent, r.place });

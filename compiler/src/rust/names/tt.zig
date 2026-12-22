@@ -28,13 +28,19 @@ pub const View = struct {
             .span = .{ .buffer = self.buffer, .token = i },
             .edition = self.tokens.edition,
             .joint = self.joint(i),
+            .spacing = if (self.adjacent(i)) .joined else .alone,
         };
     }
 
     fn joint(self: View, i: u32) bool {
+        const tags = self.tokens.tags;
+        return i + 1 < tags.len and punctuation(tags[i + 1]) and self.adjacent(i);
+    }
+
+    fn adjacent(self: View, i: u32) bool {
         const starts = self.tokens.starts orelse return false;
         const tags = self.tokens.tags;
-        if (i + 1 >= tags.len or !punctuation(tags[i + 1])) return false;
+        if (i + 1 >= tags.len) return false;
         const size = self.word(i).len + @as(usize, if (tags[i] == .raw_ident) 2 else 0);
         return starts[i + 1] - starts[i] == size;
     }
@@ -58,23 +64,16 @@ pub fn index(a: A, symbols: *Symbols, tokens: Tokens, buffer: ids.Buffer) !View 
     if (tokens.starts) |s| if (s.len != n) return error.InvalidTokenBuffer;
 
     const mate = try a.alloc(u32, n);
-    errdefer a.free(mate);
-    try match(tokens.tags, mate);
-    return .{ .tokens = tokens, .symbols = symbols, .buffer = buffer, .mate = mate };
-}
-
-/// Fills `mate`, which has a place for every tag.
-pub fn match(tags: []const Tag, mate: []u32) !void {
     const empty = std.math.maxInt(u32);
     var top: u32 = empty;
-    for (tags, 0..) |tag, pos| {
+    for (tokens.tags, 0..) |tag, pos| {
         const i: u32 = @intCast(pos);
-        if (tag == .invalid or (tag == .eof and i + 1 != tags.len)) return error.InvalidToken;
+        if (tag == .invalid or (tag == .eof and i + 1 != n)) return error.InvalidToken;
         if (closer(tag) != null) {
             mate[i] = top;
             top = i;
         } else if (isClose(tag)) {
-            if (top == empty or closer(tags[top]) != tag) return error.MismatchedDelimiter;
+            if (top == empty or closer(tokens.tags[top]) != tag) return error.MismatchedDelimiter;
             mate[i] = top;
             top = mate[top];
             mate[mate[i]] = i;
@@ -83,6 +82,7 @@ pub fn match(tags: []const Tag, mate: []u32) !void {
         }
     }
     if (top != empty) return error.UnclosedDelimiter;
+    return .{ .tokens = tokens, .symbols = symbols, .buffer = buffer, .mate = mate };
 }
 
 fn closer(tag: Tag) ?Tag {
@@ -100,7 +100,7 @@ fn isClose(tag: Tag) bool {
     return tag == .r_paren or tag == .r_brace or tag == .r_bracket;
 }
 
-fn punctuation(tag: Tag) bool {
+pub fn punctuation(tag: Tag) bool {
     return @backingInt(tag) >= @backingInt(Tag.comma) and @backingInt(tag) <= @backingInt(Tag.caret_eq);
 }
 

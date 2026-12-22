@@ -323,16 +323,19 @@ fn eager(c: *Crate, scope: ids.Def, d: ids.Def, v: tt.View, first: u32, begin: u
     if (depth == 0) {
         depth = 1;
         var buffer = v.buffer;
-        while (c.buffer(buffer).from == .call) {
-            buffer = c.buffer(buffer).from.call.buffer;
+        while (c.sources()[@backingInt(buffer)].from == .call) {
+            buffer = c.sources()[@backingInt(buffer)].from.call.buffer;
             depth += 1;
         }
     }
     if (depth >= (c.builtins.attributes.recursion_limit orelse 128)) return error.EagerRecursionLimit;
-    const key = c.home(d).metadata.items(.rest)[d.index].builtin orelse {
+    const key = c.home(d).metadata.items[d.index].builtin orelse {
         const out = try @import("../collect.zig").declarative(c, d, v, begin, stop);
         const expanded = try tt.index(c.a, c.symbols, out, v.buffer);
-        return part(c, scope, expanded, 0, @intCast(out.tags.len - 1), depth + 1, scalar);
+        // An expression takes one `;` after what a macro wrote.
+        const end = out.tags.len - 1;
+        const semi = end > 1 and out.tags[end - 1] == .semi;
+        return part(c, scope, expanded, 0, @intCast(end - @intFromBool(semi)), depth + 1, scalar);
     };
     const name = c.text(if (key == .empty) c.row(d).name else key);
     if (std.mem.eql(u8, name, "stringify")) return builtin.stringify(c.a, v, begin, stop);
@@ -486,8 +489,8 @@ pub const Position = struct {
 
 pub fn position(c: *const Crate, buf: ids.Buffer, at: u32) !Position {
     const w = try c.whence(buf, at);
-    const file = c.buffer(w.buffer).*;
-    const loc = c.builtins.files.get(w.buffer) orelse Included{ .file = file.from.file, .source = c.buffer(w.buffer).src };
+    const file = c.sources()[@backingInt(w.buffer)];
+    const loc = c.builtins.files.get(w.buffer) orelse Included{ .file = file.from.file, .source = c.data.items[@backingInt(w.buffer)].src };
     const starts = file.tokens.starts orelse return error.MissingLocation;
     if (w.token >= starts.len or starts[w.token] > loc.source.len) return error.InvalidOffset;
     return .{ .buffer = w.buffer, .file = loc.file, .source = loc.source, .byte = starts[w.token] };
@@ -539,7 +542,7 @@ test "rust.builtin panic payloads obey the call edition and diagnostic identity"
         try t.expectEqual(@as(usize, if (edition == .rust2018) 0 else 4), c.faults().len);
         try t.expectEqual(@as(usize, if (edition == .rust2018) 0 else 2), c.builtins.inputs.count());
         var messages: usize = 0;
-        for (c.buffers.items[1..]) |*src| for (src.get().tokens.text) |sym| {
+        for (c.sources()[1..]) |src| for (src.tokens.text) |sym| {
             if (std.mem.startsWith(u8, c.text(sym), "\"assertion failed: ")) messages += 1;
         };
         try t.expectEqual(2, messages);

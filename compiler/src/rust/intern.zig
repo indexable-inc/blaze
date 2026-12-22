@@ -125,7 +125,7 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
             for (1..n) |i| {
                 const to = start + (i - 1) * chunk;
                 @memcpy(w.bytes.items[to..][0..chunk], std.mem.sliceAsBytes(self.chunks[i].load(.monotonic).?[0..chunk_words]));
-                try w.point(at + @offsetOf(Self, "chunks") + i * @sizeOf(usize), to);
+                w.point(at + @offsetOf(Self, "chunks") + i * @sizeOf(usize), to);
             }
         }
 

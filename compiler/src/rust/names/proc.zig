@@ -72,7 +72,7 @@ pub const State = struct {
 };
 
 pub fn of(c: *const Crate, d: Def, kind: Kind) bool {
-    const macro = c.home(d).metadata.items(.rest)[d.index].procedural orelse return false;
+    const macro = c.home(d).metadata.items[d.index].procedural orelse return false;
     return macro == kind;
 }
 
@@ -88,15 +88,15 @@ pub fn give(c: *Crate, by: Place, names: []const Symbol) !void {
 /// The helper attributes of `macro`. Null if it is no derive that this build can run.
 pub fn helpersOf(c: *const Crate, macro: Def) ?[]const Symbol {
     if (c.options.expander == null or !of(c, macro, .derive)) return null;
-    return c.home(macro).metadata.items(.rest)[macro.index].procedural.?.derive.helpers;
+    return c.home(macro).metadata.items[macro.index].procedural.?.derive.helpers;
 }
 
 /// Whether a derive on the item around `place` claims the attribute `name`.
 pub fn claimed(c: *const Crate, place: Place, name: Symbol) bool {
     if (c.macros.given.count() != 0) {
         var buffer = place.buffer;
-        while (c.buffer(buffer).from == .call) {
-            const by = c.buffer(buffer).from.call;
+        while (c.sources()[@backingInt(buffer)].from == .call) {
+            const by = c.sources()[@backingInt(buffer)].from.call;
             if (c.macros.given.contains(.{ .by = by, .name = name })) return true;
             buffer = by.buffer;
         }
@@ -200,7 +200,7 @@ pub fn single(c: *Crate, x: Expander, macro: Def, at: Place, args: tree.Range) !
 
 pub fn accept(c: *Crate, call: Call, answer: Answer) !?Tokens {
     // People know a derive by the name they write, not by its function.
-    const macro = c.home(call.macro).metadata.items(.rest)[call.macro.index].procedural orelse return error.MissingMacro;
+    const macro = c.home(call.macro).metadata.items[call.macro.index].procedural orelse return error.MissingMacro;
     const name = c.text(if (macro == .derive) macro.derive.name else c.row(call.macro).name);
     switch (answer) {
         .tokens => |tokens| return tokens,

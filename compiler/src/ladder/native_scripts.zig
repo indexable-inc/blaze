@@ -65,7 +65,7 @@ const Live = struct {
         l.keys.clearRetainingCapacity();
         var plan = try session.Session.Plan.init(a, units, roots);
         plan.scoring = true;
-        const found = try l.replay.cache.collect(a, l.replay.store.compiler, plan.units, plan.needed, l);
+        const found = try l.replay.cache.collect(a, plan.units, plan.needed, l);
         plan.scripts = found.outputs;
         const stored = try a.create(host.expander.Macros);
         stored.* = try .stored(a, l.replay.store, l.replay.cache.store.?, found.macros);

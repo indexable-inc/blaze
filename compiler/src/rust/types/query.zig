@@ -47,18 +47,10 @@ pub const Stored = struct {
     body: *const anyopaque,
     /// False when a later question has to ask again.
     final: bool,
-    /// A program reads few of the bodies in the library's image.
-    nap: @import("../../store/asleep.zig").Nap = .{},
-
-    /// `s` is the answer in place: this may write to it.
-    pub fn read(s: *const Stored) *const anyopaque {
-        s.nap.wake(s.body, null);
-        return s.body;
-    }
 
     /// `w.above` knows the types.
     pub fn imaged(self: *const Stored, w: anytype, at: usize) @TypeOf(w.*).Error!void {
-        return w.above.stored(w, self, at + @offsetOf(Stored, "body"), at + @offsetOf(Stored, "nap"));
+        w.point(at + @offsetOf(Stored, "body"), try w.above.stored(w, self.kind, self.body));
     }
 };
 
@@ -142,7 +134,15 @@ pub const Signature = struct {
     bound: ty.List = .no_args,
 };
 
-pub const Callable = struct { kind: ty.ClosureKind, signature: Signature, captures: ty.List };
+pub const Callable = struct {
+    kind: ty.ClosureKind,
+    signature: Signature,
+    captures: ty.List,
+    known: Known = .all,
+
+    /// A closure in the body being checked can wait for a type to know what it captures, and so its kind.
+    pub const Known = enum { signature, kind, all };
+};
 pub const Coroutine = struct {
     kind: Kind,
     resume_ty: ty.Term,

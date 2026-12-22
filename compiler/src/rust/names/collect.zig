@@ -63,7 +63,7 @@ fn settle(w: *Walk) anyerror!void {
         if (w.statement(call.ctx)) continue;
         const x = bang(c, call.place);
         try c.record(.{ .buffer = call.place.buffer, .node = x.path }, .{ .res = .err });
-        try c.fault(call.place, .gap, c.text(call.segments[call.segments.len - 1]));
+        try c.fault(call.place, .unresolved_macro, c.text(call.segments[call.segments.len - 1]));
     };
 }
 
@@ -142,7 +142,7 @@ fn written(c: *const Crate, buf: ids.Buffer) struct { file: []const u8, depth: u
     var depth: u32 = 0;
     var source = buf;
     var included: ?[]const u8 = null;
-    while (true) switch (c.buffer(source).from) {
+    while (true) switch (c.sources()[@backingInt(source)].from) {
         .file => |file| return .{ .file = included orelse file, .depth = depth },
         .call => |call| {
             depth += 1;
@@ -490,7 +490,7 @@ const Walk = struct {
             var request: @import("imports.zig").Use = .{ .scope = scope, .root = root, .path = path, .global = absolute, .glob = u.kind == .glob, .alias = if (u.rename.unwrap()) |tok| try c.hygienic(scope, p, tok) else try w.imported(scope, p, u), .vis = vis, .place = p, .token = t.token(p.node) };
             if (!absolute and !request.glob and path.len == 1) {
                 if (w.lookup(path[0])) |d| {
-                    request.textual = .{ .def = d, .vis = if (c.metadata.items(.rest)[d.index].macro_export) .public else .{ .restricted = c.table.root } };
+                    request.textual = .{ .def = d, .vis = if (c.metadata.items[d.index].macro_export) .public else .{ .restricted = c.table.root } };
                 }
             }
             try c.table.add(request);
@@ -637,7 +637,7 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
         }
         const d = target orelse {
             try c.record(path, .{ .res = .err });
-            return c.fault(p, .gap, c.text(seg[seg.len - 1]));
+            return c.fault(p, .unresolved_macro, c.text(seg[seg.len - 1]));
         };
         try c.record(path, .{ .res = .{ .def = d } });
         break :blk try checked(c, d, p, args, owner) orelse return;
