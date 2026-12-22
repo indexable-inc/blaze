@@ -1080,6 +1080,15 @@ test "rust.flow a signature proves what the arguments of its projections need" {
 }
 
 // Every row was run through rustc.
+test "rust.flow a bound on a parameter hides the impls that its projection could come from" {
+    const n = " enum Re<T,E>{O(T),N(E)} trait To<T>{type E; fn to(self)->Re<T,Self::E>;} impl<T,U:Of<T>> To<U> for T{type E=U::E; fn to(self)->Re<U,U::E>{loop{}}} trait Of<T>{type E;} struct Q<'a>(&'a u8);";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'s,P:To<Q<'s>>>(p:P)->Re<Q<'s>,P::E> {p.to()}" ++ n, 0 },
+        .{ "fn f<'s,'t,P:To<Q<'s>>>(p:P)->Re<Q<'t>,P::E> {p.to()}" ++ n, 1 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow a bound that names a projection is a bound by its value" {
     const m = " trait M<A>{fn m(&self,a:A){}} trait G{type V;} fn need<T:for<'a> M<&'a T>>(t:&T){}";
     try sources(false, [_]struct { []const u8, u16 }{
