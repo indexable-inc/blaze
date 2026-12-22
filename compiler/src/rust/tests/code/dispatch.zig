@@ -15,7 +15,7 @@ test "rust.code an assignment inside another value ends the old one first" {
 }
 
 test "rust.code patterns with alternatives, nested bindings and slice rests run" {
-    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} enum O{A(i32),B(i32),C} ";
+    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} enum O{A(i32),B(i32),C} ";
     inline for (.{
         .{ "fn g(x:O)->i32{match x{O::A(y)|O::B(y)=>y,O::C=>5}} fn f()->i32{g(O::A(100))+g(O::B(20))+g(O::C)}", 125 },
         .{ "fn g(x:i32,y:i32)->i32{match (x,y){(1,z)|(z,1)=>z,_=>0}} fn f()->i32{g(1,40)+g(2,1)+g(3,3)}", 42 },
@@ -51,7 +51,7 @@ test "rust.code borrowed constants, struct updates and repeated constants run" {
 
 // The shared form of each operator gives the first half and the mutable one the second, so the result says which ran.
 test "rust.code a receiver that a method changes is reached mutably all the way down" {
-    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?Sized; fn deref(&self)->&Self::Target;} #[lang=\"deref_mut\"] trait DerefMut:Deref{fn deref_mut(&mut self)->&mut Self::Target;} " ++
+    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?Sized; fn deref(&self)->&Self::Target;} #[lang=\"deref_mut\"] trait DerefMut:Deref{fn deref_mut(&mut self)->&mut Self::Target;} " ++
         "#[lang=\"index\"] trait Index<I>{type Output:?Sized; fn index(&self,i:I)->&Self::Output;} #[lang=\"index_mut\"] trait IndexMut<I>:Index<I>{fn index_mut(&mut self,i:I)->&mut Self::Output;} " ++
         "struct N(i32); impl N{fn set(&mut self,n:i32){self.0=n;} fn get(&self)->i32{self.0}} struct H{n:N} " ++
         "struct V<T>(T,T); impl<T> Index<usize> for V<T>{type Output=T; fn index(&self,_:usize)->&T{&self.0}} impl<T> IndexMut<usize> for V<T>{fn index_mut(&mut self,_:usize)->&mut T{&mut self.1}} " ++
