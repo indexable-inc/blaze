@@ -24,6 +24,7 @@ const ty = @import("../types/ty.zig");
 const query = @import("../types/query.zig");
 const show = @import("../types/show.zig");
 const memo = @import("../types/cache.zig");
+const squeeze = @import("../../fast/squeeze.zig");
 const Def = ids.Def;
 const Closure = @import("../items/signature.zig").Closure;
 const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
@@ -34,13 +35,29 @@ const A = std.mem.Allocator;
 const Str = []const u8;
 
 pub const Checked = union(enum) {
-    body: Body,
+    body: Kept,
     /// The program is wrong here, or uses something the checker has no support for.
     fault: Fault,
     refused: Refused,
 
     /// `ty_nodes` and `capabilities` are empty: only the check reads them.
     pub const Body = struct { h: hir.Body, t: typed.Typed };
+    /// A body as it waits for its readers. Flow reads it once or twice in a run, so it is kept squeezed, with
+    /// what others ask without opening it.
+    pub const Kept = struct {
+        bytes: []const u8,
+        /// Of `hir.Body`.
+        unrolled: u32,
+        /// Whether the type of a part names a projection, which only the arguments decide.
+        projects: bool,
+        opaque_defs: []const typed.Opaque,
+
+        /// The body in the memory of `a`.
+        pub fn open(k: *const Kept, a: A) A.Error!Body {
+            var r: squeeze.Reader = .{ .bytes = k.bytes };
+            return r.one(a, Body);
+        }
+    };
     /// `typed.Fault` with its types as text, because they can name variables of the check.
     pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool };
     pub const Refused = struct {
@@ -72,7 +89,7 @@ pub const Checked = union(enum) {
         pub fn list(r: Refused, q: *Worker) A.Error!void {
             q.why = r.blame();
             const cause = r.cause orelse return;
-            for (q.faults.items) |f| if (f.def == cause.def and f.state == cause.state and std.mem.eql(u8, f.reason, cause.reason)) return;
+            for (q.faults.items) |f| if (f.def == cause.def and f.state == cause.state and f.reason == cause.reason) return;
             try q.note(cause);
         }
     };
@@ -103,7 +120,7 @@ pub const Room = struct {
             break :new room;
         };
         if (room.depth == 0) {
-            _ = room.arena.reset(.{ .retain_with_limit = 1 << 20 });
+            _ = room.arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
             // Emptying the interner writes its whole directory, so it happens rarely.
             if (room.local.next_chunk.load(.monotonic) > 64) {
                 const backing = room.local.allocator();
@@ -165,7 +182,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         if (b.t.faults.len == 0) {
             // The room's interner is emptied, so a term of it must not get out.
             if (!lent(b.t)) {
-                out.* = .{ .body = try pack(q.a, b) };
+                out.* = .{ .body = try pack(q.a, room.arena.allocator(), ts, b) };
             } else out.* = .{ .refused = .{ .err = error.GapUnsettledBody, .cause = null } };
         } else {
             const f = b.t.faults[0];
@@ -197,12 +214,19 @@ fn text(q: *Worker, ts: ty.Types, t: ty.Term) A.Error!Str {
     return q.a.dupe(u8, out.written());
 }
 
-fn pack(a: A, b: Checked.Body) A.Error!Checked.Body {
+fn pack(a: A, scratch: A, ts: ty.Types, b: Checked.Body) A.Error!Checked.Kept {
     var kept = b;
     kept.h.ty_nodes = &.{};
     kept.h.capabilities = &.{};
     kept.t.ty_nodes = &.{};
-    return copy(a, kept);
+    const projects = for ([_][]const ty.Ty{ kept.t.expr_ty, kept.t.pat_ty, kept.t.local_ty }) |column| {
+        if (for (column) |t| {
+            if (ts.flags(t).has_alias) break true;
+        } else false) break true;
+    } else false;
+    var w: squeeze.Writer = .{ .a = scratch };
+    try w.one(Checked.Body, &kept);
+    return .{ .bytes = try a.dupe(u8, w.bytes.items), .unrolled = kept.h.unrolled, .projects = projects, .opaque_defs = try a.dupe(typed.Opaque, kept.t.opaque_defs) };
 }
 
 /// Whether `v` names a term of the check's own interner.
@@ -299,7 +323,7 @@ pub fn copy(a: A, v: anytype) A.Error!@TypeOf(v) {
 }
 
 /// The checked body of `owner`, for a question that has no answer without it.
-pub fn sound(q: *Worker, owner: Def) query.Error!*const Checked.Body {
+pub fn sound(q: *Worker, owner: Def) query.Error!*const Checked.Kept {
     return switch ((try checked(q, owner)).*) {
         .body => |*b| b,
         .fault => |f| q.report(owner, f.code.state(), @tagName(f.code)),
@@ -316,14 +340,25 @@ fn taken(q: *Worker, captures: []const typed.Capture) !ty.List {
 
 /// What items ask about closures: only the checked body of their owner knows it.
 pub fn closures(q: *Worker, owner: Def) query.Error![]const Closure {
-    const body = try sound(q, owner);
-    const out = try q.a.alloc(Closure, body.t.closures.len);
-    for (body.t.closures, out) |cl, *slot| {
+    const kept = try sound(q, owner);
+    var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.a);
+    defer arena.deinit();
+    const body = try kept.open(arena.allocator());
+    var out: std.ArrayList(Closure) = try .initCapacity(q.a, body.t.closures.len);
+    for (body.t.closures) |cl| {
         const task = if (cl.task.len != 0) cl.task[0] else cl;
-        slot.* = .{ .def = cl.def, .value = .{ .kind = cl.kind, .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .bound = cl.signature.bound, .has_self = false }, .captures = try taken(q, cl.captures), .lends = cl.lends }, .coroutine = if (task.coroutine) |kind| .{ .kind = kind, .resume_ty = task.resume_ty, .yield_ty = task.yield_ty, .output = task.return_ty, .captures = try taken(q, task.captures), .taken = try copy(q.a, cl.taken) } else null };
+        try out.append(q.a, .{ .def = cl.def, .value = .{ .kind = cl.kind, .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .bound = cl.signature.bound, .has_self = false }, .captures = try taken(q, cl.captures), .moved = cl.moved }, .coroutine = if (task.coroutine) |kind| .{ .kind = kind, .resume_ty = task.resume_ty, .yield_ty = task.yield_ty, .output = task.return_ty, .captures = try taken(q, task.captures), .taken = try copy(q.a, cl.taken) } else null });
+        if (cl.moved == null) continue;
+        var other = out.items[out.items.len - 1];
+        const captures = try taken(q, cl.task[1].captures);
+        other.def = cl.task[1].def;
+        other.value = .{ .kind = .fn_once, .signature = other.value.signature, .captures = captures };
+        other.coroutine.?.captures = captures;
+        other.coroutine.?.taken = &.{};
+        try out.append(q.a, other);
     }
-    std.mem.sortUnstable(Closure, out, {}, Closure.before);
-    return out;
+    std.mem.sortUnstable(Closure, out.items, {}, Closure.before);
+    return out.items;
 }
 
 /// The type that a body gives the opaque type `def`, in the parameters that name `def`.
@@ -360,7 +395,7 @@ pub fn hides(q: *Worker, owner: Def, def: Def) anyerror!ty.Ty {
 
 fn valueOf(q: *Worker, owner: Def, def: Def) anyerror!typed.Opaque {
     switch ((try checked(q, owner)).*) {
-        .body => |*b| for (b.t.opaque_defs) |found| if (found.def == def) return found,
+        .body => |*b| for (b.opaque_defs) |found| if (found.def == def) return found,
         .fault => |f| return q.report(owner, f.code.state(), @tagName(f.code)),
         .refused => |r| return r.answer(q, owner),
     }

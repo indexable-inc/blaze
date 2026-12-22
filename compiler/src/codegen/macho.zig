@@ -30,6 +30,7 @@ pub const MachOError = wire.Imports.Error || error{
     InvalidGlobalAlignment,
     ImageTooLarge,
     AdrpOutOfRange,
+    InvalidPatch,
     OutOfMemory,
 };
 
@@ -127,6 +128,11 @@ pub fn emitExecutable(
     return emitImage(allocator, compiled, entry_fn, identifier, null);
 }
 
+fn patchHalf(word: *[4]u8, part: ssa.Machine.Ref.Part, pc: u64, target: u64) error{InvalidPatch}!void {
+    const old = std.mem.readInt(u32, word, .little);
+    std.mem.writeInt(u32, word, aarch64.enc.half(old, part == .low, pc, target) orelse return error.InvalidPatch, .little);
+}
+
 fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: FnId, identifier: []const u8, capture: ?*DeltaLayout) MachOError![]u8 {
     const payload = compiled.asBytes();
     if (payload.len == 0) return error.EmptyImage;
@@ -144,13 +150,13 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     const pointers = compiled.data_pointers;
     const unwinds = compiled.unwind.len != 0;
     const has_got = syms.len != 0 or pointers.len != 0;
-    var imports = try wire.Imports.init(allocator, syms, compiled.globals.len != 0, thread_sections, unwinds, compiled.sections);
+    var imports = try wire.Imports.init(allocator, syms, has_got, compiled.globals.len, thread_sections, unwinds, compiled.sections, compiled.libraries);
     defer imports.deinit(allocator);
     // ADRP uses 4 KiB PC pages. Match the page-aligned MAP_JIT base.
     if (!ssa.Module.validGlobalAlignment(compiled.globals_alignment)) return error.InvalidGlobalAlignment;
     if (compiled.globals.len > std.math.maxInt(u32)) return error.ImageTooLarge;
     const globals_size = wire.alignUp64(compiled.globals.len, wire.PAGE_SIZE);
-    const code_off = wire.payloadOffset(has_got, compiled.globals.len != 0, thread_sections, unwinds, compiled.sections, 4096);
+    const code_off = imports.codeOffset();
     const code_end = code_off + payload.len + if (plan) |p| p.codeSize() else 0;
     const unwind: ?wire.UnwindSections = if (unwinds) .{
         .index = wire.alignUp64(code_end, 4),
@@ -180,16 +186,25 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         raw_bss = @max(raw_bss, @as(u64, offset) + 64);
     }
     const bss_size = wire.alignUp64Checked(@max(wire.PAGE_SIZE, raw_bss -| globals_size), wire.PAGE_SIZE) orelse return error.ImageTooLarge;
-    const got_pages: u16 = @intCast(got_file_size / wire.PAGE_SIZE);
     const globals_off = text_seg_size + got_file_size;
     const fixups_off = globals_off + globals_size;
     const starts_offset = 28;
-    const segment_offset = 20; // segment count and four offsets
     const page = wire.PAGE_SIZE;
-    const pointer_pages: u32 = if (pointers.len == 0) 0 else @intCast(pointers[pointers.len - 1].at / page + 1);
-    const chained_pages = std.math.cast(u16, got_pages + pointer_pages) orelse return error.ImageTooLarge;
-    const segment_size: u32 = 22 + 2 * @as(u32, chained_pages);
-    const imports_offset = wire.alignUp32(starts_offset + segment_offset + segment_size, 4);
+    // A count and an offset for each segment, then a table for each that has pages with links.
+    var chains: u32 = std.mem.alignForward(u32, starts_offset + 4 * (4 + @as(u32, @intCast(imports.segments.len))), 8);
+    const first_chain = chains;
+    const links_end = got_file_size + if (pointers.len == 0) 0 else (@as(u64, pointers[pointers.len - 1].at) / page + 1) * page;
+    const chainedPages = struct {
+        fn of(segment: wire.Segment, end: u64) error{ImageTooLarge}!u16 {
+            return std.math.cast(u16, (@min(segment.end, end) -| segment.start) / wire.PAGE_SIZE) orelse error.ImageTooLarge;
+        }
+    }.of;
+    const chain_size = 22; // before the pages
+    for (imports.segments) |segment| {
+        const n = try chainedPages(segment, links_end);
+        if (n != 0) chains = std.mem.alignForward(u32, chains + chain_size + 2 * @as(u32, n), 8);
+    }
+    const imports_offset = chains;
     // An import has one distance, so an address after a symbol is an import of its own.
     var distant: usize = 0;
     for (pointers) |p| distant += @intFromBool(p.target == .external and p.target.external.distance != 0);
@@ -248,7 +263,6 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     // Reuse the compiler's team (up to 18 cores). Unpatched images can copy
     // and hash each page together. A relocation can straddle pages, so finish
     // all copies before patching when either relocation list is populated.
-    std.debug.assert(code_off == wire.CS_PAGE_SIZE);
     const lease = if (!@import("builtin").single_threaded and n_code_slots >= 16)
         work_pool.acquireSharedPool() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -259,10 +273,11 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     defer if (lease) |held| held.release();
     const hash_start = code_limit + wire.CS_SUPERBLOB_HDR + hash_offset_in_cd;
     const hashes = img[hash_start..][0 .. n_code_slots * wire.CS_HASH_SIZE];
+    const header_pages: usize = @intCast(code_off / wire.CS_PAGE_SIZE);
     var pages: SigningPages = .{
-        .image = img[wire.CS_PAGE_SIZE..code_limit],
+        .image = img[@intCast(code_off)..code_limit],
         .payload = payload,
-        .hashes = hashes[wire.CS_HASH_SIZE..],
+        .hashes = hashes[header_pages * wire.CS_HASH_SIZE ..],
     };
     if (lease) |held| {
         if (compiled.global_patches.items.len != 0 or compiled.extern_patches.items.len != 0) {
@@ -277,7 +292,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     // Globals share a base across initialized data and trailing zero fill.
     // Relocate before signing so the page digests include the final addresses.
     for (compiled.global_patches.items) |gp| {
-        if (@as(u64, gp.word_idx) * 4 + 16 > payload.len) return error.ImageTooLarge;
+        if (@as(u64, gp.word_idx) * 4 + @as(u64, if (gp.part == .site) 16 else 4) > payload.len) return error.ImageTooLarge;
         const pc_vm: u64 = wire.PAGEZERO_SIZE + code_off + @as(u64, gp.word_idx) * 4;
         const target_vm = switch (gp.target) {
             .global => |offset| globals_vmaddr + offset,
@@ -288,6 +303,11 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         const page_delta = std.math.cast(i21, target_page - pc_page) orelse return error.AdrpOutOfRange;
         const page_off: u12 = @intCast(target_vm & 0xFFF);
         const file_off: usize = @intCast(code_off + @as(u64, gp.word_idx) * 4);
+        if (gp.part != .site) {
+            if (gp.target == .thread) return error.UnsupportedThreadLocal;
+            try patchHalf(img[file_off..][0..4], gp.part, pc_vm, target_vm);
+            continue;
+        }
         std.mem.writeInt(u32, img[file_off..][0..4], aarch64.enc.adrp(gp.rd, page_delta), .little);
         std.mem.writeInt(u32, img[file_off + 4 ..][0..4], aarch64.enc.addImm(gp.rd, gp.rd, page_off, false), .little);
         const rest: [2]u32 = if (gp.target == .thread) threads.call else @splat(aarch64.enc.NOP);
@@ -324,25 +344,35 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         w.u32Le(if (distant == 0) 1 else 2); // DYLD_CHAINED_IMPORT, or with an addend
         w.u32Le(0); // uncompressed names
 
-        w.u32Le(4); // only __DATA has chains
-        w.u32Le(0);
-        w.u32Le(0);
-        w.u32Le(segment_offset);
-        w.u32Le(0);
-        w.u32Le(segment_size);
-        w.u16Le(@intCast(wire.PAGE_SIZE));
-        w.u16Le(6); // DYLD_CHAINED_PTR_64_OFFSET
-        w.u64Le(text_seg_size);
-        w.u32Le(0);
-        w.u16Le(chained_pages);
-        const starts = w.pos;
-        for (0..chained_pages) |_| w.u16Le(0xffff); // no chain
-        for (links, 0..) |slot, k| {
-            const same = k + 1 < links.len and links[k + 1].at / page == slot.at / page;
-            const next: u64 = if (same) (links[k + 1].at - slot.at) / 4 else 0;
-            if (next >= 1 << 12 or slot.value & ~Slot.is_bind >= 1 << 36) return error.ImageTooLarge;
-            std.mem.writeInt(u64, img[@intCast(text_seg_size + slot.at)..][0..8], next << 51 | slot.value, .little);
-            if (k == 0 or links[k - 1].at / page != slot.at / page) std.mem.writeInt(u16, img[@intCast(starts + slot.at / page * 2)..][0..2], @intCast(slot.at % page), .little);
+        w.u32Le(3 + @as(u32, @intCast(imports.segments.len)));
+        // Neither __PAGEZERO, __TEXT nor __LINKEDIT has links.
+        @memset(img[w.pos..][0 .. 4 * (3 + imports.segments.len)], 0);
+        const offsets = w.pos + 8;
+        var at = first_chain;
+        var k: usize = 0;
+        for (imports.segments, 0..) |segment, number| {
+            const count = try chainedPages(segment, links_end);
+            if (count == 0) continue;
+            std.mem.writeInt(u32, img[offsets + number * 4 ..][0..4], at - starts_offset, .little);
+            const size = chain_size + 2 * @as(u32, count);
+            w.pos = @intCast(fixups_off + at);
+            at = std.mem.alignForward(u32, at + size, 8);
+            w.u32Le(size);
+            w.u16Le(@intCast(page));
+            w.u16Le(6); // DYLD_CHAINED_PTR_64_OFFSET
+            w.u64Le(text_seg_size + segment.start);
+            w.u32Le(0);
+            w.u16Le(count);
+            const starts = w.pos;
+            for (0..count) |_| w.u16Le(0xffff); // no chain
+            while (k < links.len and links[k].at < segment.end) : (k += 1) {
+                const slot = links[k];
+                const same = k + 1 < links.len and links[k + 1].at / page == slot.at / page;
+                const next: u64 = if (same) (links[k + 1].at - slot.at) / 4 else 0;
+                if (next >= 1 << 12 or slot.value & ~Slot.is_bind >= 1 << 36) return error.ImageTooLarge;
+                std.mem.writeInt(u64, img[@intCast(text_seg_size + slot.at)..][0..8], next << 51 | slot.value, .little);
+                if (k == 0 or links[k - 1].at / page != slot.at / page) std.mem.writeInt(u16, img[@intCast(starts + (slot.at - segment.start) / page * 2)..][0..2], @intCast(slot.at % page), .little);
+            }
         }
 
         var pool: wire.Writer = .{ .buf = img[@intCast(fixups_off + symbols_offset)..], .pos = 1 };
@@ -367,7 +397,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
             w.u32Le(words[p.target.external.sym]);
             w.u32Le(@bitCast(p.target.external.distance));
         };
-        // The UUID skips the header page, so it covers the load commands' paths through these copies.
+        // The UUID skips the first page, so it covers the load commands' paths through these copies.
         for (imports.paths.keys()) |path| {
             pool.bytes(path);
             pool.u8Byte(0);
@@ -376,10 +406,14 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     }
 
     for (compiled.extern_patches.items) |ep| {
-        if (@as(u64, ep.word_idx) * 4 + 16 > payload.len or ep.sym_id >= compiled.extern_syms.items.len) return error.ImageTooLarge;
+        if (@as(u64, ep.word_idx) * 4 + @as(u64, if (ep.part == .site) 16 else 4) > payload.len or ep.sym_id >= compiled.extern_syms.items.len) return error.ImageTooLarge;
         w.pos = @intCast(code_off + @as(u64, ep.word_idx) * 4);
         const pc_vm: u64 = wire.PAGEZERO_SIZE + w.pos;
         const target_vm = data_vmaddr + @as(u64, ep.sym_id) * 8;
+        if (ep.part != .site) {
+            try patchHalf(img[w.pos..][0..4], ep.part, pc_vm, target_vm);
+            continue;
+        }
         const pc_page: i64 = @intCast(pc_vm >> 12);
         const target_page: i64 = @intCast(target_vm >> 12);
         const page_delta = std.math.cast(i21, target_page - pc_page) orelse return error.AdrpOutOfRange;
@@ -394,14 +428,15 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
 
     // Per-page FIPS 180-4 SHA-256 digests over `[0 .. code_limit)`
     // Chained fixups can leave a partial final page. Sign exactly its file bytes.
-    // Hash pages 1..N in parallel first (page 0 holds LC_UUID), derive LC_UUID from
+    // Hash the pages after the first, which holds LC_UUID, derive LC_UUID from
     // identifier + non-header page digests (Merkle commitment), then hash page 0.
     std.debug.assert(w.pos == hash_start);
     if (lease) |held| {
-        held.pool.parallelForSteal(n_code_slots - 1, pages, SigningPages.sign);
+        held.pool.parallelForSteal(n_code_slots - header_pages, pages, SigningPages.sign);
     } else {
-        for (0..n_code_slots - 1) |i| pages.hash(i);
+        for (0..n_code_slots - header_pages) |i| pages.hash(i);
     }
+    for (1..header_pages) |i| Sha256.hash(img[i * wire.CS_PAGE_SIZE ..][0..wire.CS_PAGE_SIZE], hashes[i * wire.CS_HASH_SIZE ..][0..wire.CS_HASH_SIZE], .{});
 
     wire.writeUuid(uuid, identifier, hashes[wire.CS_HASH_SIZE..]);
 

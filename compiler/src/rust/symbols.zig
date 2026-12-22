@@ -79,6 +79,7 @@ const words = blk: {
         "rustc_diagnostic_item",
         "rustc_do_not_const_check",
         "rustc_has_incoherent_inherent_impls",
+        "rustc_inherit_overflow_checks",
         "rustc_intrinsic",
         "rustc_macro_transparency",
         "rustc_non_const_trait_method",
@@ -103,6 +104,9 @@ const words = blk: {
         "unstable",
     };
 };
+
+/// Every word that `known` takes has a smaller number.
+pub const count = words.len;
 
 pub inline fn known(comptime spelling: []const u8) Symbol {
     return comptime blk: {

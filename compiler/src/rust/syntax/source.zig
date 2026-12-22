@@ -23,26 +23,41 @@ const Columns = struct {
     }
 
     fn comments(c: *Columns, syms: *symbols.Symbols, bytes: []const u8, offset: usize, docs: Docs) A.Error!void {
-        var i: usize = 0;
-        while (std.mem.findScalar(u8, bytes[i..], '/')) |delta| {
-            i += delta;
-            const start = i;
-            const tail = bytes[start..];
-            if (tail.len < 2) return;
-            const line = tail[1] == '/';
-            i = if (line)
-                start + (std.mem.findScalar(u8, tail, '\n') orelse tail.len)
-            else
-                scan.blockEnd(true, bytes, i + 2) orelse {
-                    c.put(offset + start, .invalid, try syms.intern(tail));
-                    return;
-                };
-            if (tail.len < 3) continue;
-            const inner = tail[2] == '!';
-            if (!inner and (tail[2] != tail[1] or (tail.len > 3 and tail[3] == tail[1]) or (!line and i == start + 4))) continue;
-            const text: ids.Symbol = if (docs == .spelled) try syms.intern(comment(bytes, start)) else .empty;
-            c.put(offset + start, if (inner) .doc_inner else .doc_outer, text);
-        }
+        var it: Comments = .{ .bytes = bytes };
+        while (it.next()) |x| switch (x.kind) {
+            .plain => {},
+            .open => c.put(offset + x.start, .invalid, try syms.intern(bytes[x.start..])),
+            .outer, .inner => {
+                const text: ids.Symbol = if (docs == .spelled) try syms.intern(comment(bytes, x.start)) else .empty;
+                c.put(offset + x.start, if (x.kind == .inner) .doc_inner else .doc_outer, text);
+            },
+        };
+    }
+};
+
+/// The comments between two tokens.
+const Comments = struct {
+    bytes: []const u8,
+    at: usize = 0,
+
+    /// Nothing ends an open one.
+    const Kind = enum { plain, outer, inner, open };
+
+    fn next(c: *Comments) ?struct { start: usize, kind: Kind } {
+        const start = c.at + (std.mem.findScalar(u8, c.bytes[c.at..], '/') orelse return null);
+        const tail = c.bytes[start..];
+        if (tail.len < 2) return null;
+        const line = tail[1] == '/';
+        c.at = if (line)
+            start + (std.mem.findScalar(u8, tail, '\n') orelse tail.len)
+        else
+            scan.blockEnd(true, c.bytes, start + 2) orelse {
+                c.at = c.bytes.len;
+                return .{ .start = start, .kind = .open };
+            };
+        const inner = tail.len > 2 and tail[2] == '!';
+        const plain = tail.len < 3 or (!inner and (tail[2] != tail[1] or (tail.len > 3 and tail[3] == tail[1]) or (!line and c.at == start + 4)));
+        return .{ .start = start, .kind = if (plain) .plain else if (inner) .inner else .outer };
     }
 };
 
@@ -125,6 +140,64 @@ pub fn lexInto(keep: A, scratch: A, syms: *symbols.Symbols, bytes: []const u8, e
         c.put(start, @fromBackingInt(@backingInt(tag)), text);
     }
     return .{ .tags = c.tags[0..c.n], .text = .{ .all = c.text[0..c.n] }, .starts = try .of(keep, c.starts[0..c.n]), .edition = edition };
+}
+
+/// Two files with one digest give the same tokens, which touch each other in the same places. Only where the tokens
+/// stand can differ. Null for a file that no crate can have.
+pub fn digest(scratch: A, bytes: []const u8) A.Error!?[32]u8 {
+    if (bytes.len >= std.math.maxInt(u32)) return null;
+    var result = try lexer.lex(scratch, bytes);
+    defer result.deinit(scratch);
+    var h = std.crypto.hash.Blake3.init(.{});
+    var end: usize = 0;
+    for (result.tokens.items(.tag), result.tokens.items(.start), result.tokens.items(.len), 0..) |tag, start, len, i| {
+        // As `lexInto`, which looks at the first gap after the mark and the `#!` line.
+        if (i == 0) {
+            if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) end = 3;
+            if (std.mem.startsWith(u8, bytes[end..start], "#!")) end += std.mem.findScalar(u8, bytes[end..], '\n') orelse bytes.len - end;
+        }
+        var it: Comments = .{ .bytes = bytes[end..start] };
+        while (it.next()) |x| switch (x.kind) {
+            .plain => {},
+            .open => return null,
+            .outer, .inner => {
+                const text = comment(it.bytes, x.start);
+                h.update(&.{ 1, @backingInt(x.kind) });
+                h.update(std.mem.asBytes(&@as(u32, @intCast(text.len))));
+                h.update(text);
+            },
+        };
+        const Row = extern struct { len: u32, tag: u16, touches: u16 };
+        h.update(&.{0});
+        h.update(std.mem.asBytes(&Row{ .len = len, .tag = @backingInt(tag), .touches = @intFromBool(i != 0 and start == end) }));
+        h.update(bytes[start..][0..len]);
+        end = start + len;
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+test "rust.syntax the digest of a file tells its tokens and nothing else" {
+    const t = std.testing;
+    const same = [_][]const []const u8{
+        &.{ "fn f() { a += 1. }\n", "// one\nfn  f() {\n/* /** x */ */ a += 1. }\n// end", "\xef\xbb\xbffn f() { a //// four\n += 1. /**/ } ", "#!/bin/x\nfn f() { a /*** three */ += 1. }\r\n" },
+        &.{ "/// doc\nfn f() {}", "\n\n/// doc\n// plain\nfn f() {}", "/// doc\r\nfn f() {}" },
+    };
+    for (same) |list| for (list) |x| try t.expectEqual((try digest(t.allocator, list[0])).?, (try digest(t.allocator, x)).?);
+    const all = [_][]const u8{
+        "a",              "b",        "a a",      "aa",              "a + = b",       "a += b", "a +/**/= b",
+        "/// a\na",       "/// b\na", "//! a\na", "/** a */a",       "a /// a",       "r#a",    "\"a\"",
+        "b\"a\"",         "'a",       "'a'",      "/// a\n/// a\na", "/// a/// a\na", "// a\n", "#![a]",
+        "#!/a\n#![a]\na", "x.0.1",    "x.0. 1",
+    };
+    // `+ =` and `+/**/=` are the same two tokens.
+    for (all, 0..) |x, i| for (all[0..i]) |y| {
+        const equal = std.mem.eql(u8, x, "a +/**/= b") and std.mem.eql(u8, y, "a + = b");
+        try t.expectEqual(equal, std.mem.eql(u8, &(try digest(t.allocator, x)).?, &(try digest(t.allocator, y)).?));
+    };
+    try t.expectEqual(null, try digest(t.allocator, "a /* b"));
+    try t.expectEqual(null, try digest(t.allocator, "a /* /* b */"));
 }
 
 test "rust.syntax source recovers docs and preserves spelling" {

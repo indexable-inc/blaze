@@ -112,6 +112,7 @@ fn parens(p: *P) E!t.Index {
     return p.add(at, .{ .paren_args = .{ .inputs = inputs, .output = output } });
 }
 
+/// An empty list says what no list says: `T<>` is `T`, also where arguments are not allowed.
 pub fn angles(p: *P) E!t.Index {
     try p.enter();
     defer p.leave();
@@ -122,6 +123,7 @@ pub fn angles(p: *P) E!t.Index {
         if (!p.eat(.comma)) break;
     }
     _ = try p.expect(.gt);
+    if (p.mark() == mark) return .none;
     return p.add(at, .{ .angle_args = .{ .args = try p.finish(mark) } });
 }
 

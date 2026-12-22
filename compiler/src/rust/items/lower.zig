@@ -50,7 +50,8 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
         },
         .static, .const_, .assoc_const => c.output = .re_static,
         .impl => c.impl_region = &header,
-        .field, .param_const, .type_alias, .assoc_type => {},
+        .field, .type_alias => {},
+        .param_const, .assoc_type => c.named = true,
         else => return q.fail(d, "definition has no declared type"),
     }
     const n = switch (q.node(d)) {
@@ -77,12 +78,21 @@ pub fn selfType(q: anytype, d: Def) Error!ty.Ty {
 }
 
 pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Region {
-    const r = try resolve(q, d, c, t);
+    return noted(q, d, c, t, false);
+}
+
+/// The lifetime that a path does not show: `R` for `R<'_>`.
+pub fn hidden(q: anytype, d: Def, c: *Context) Error!ty.Region {
+    return noted(q, d, c, .none, true);
+}
+
+fn noted(q: anytype, d: Def, c: *Context, t: tree.OptToken, unseen: bool) Error!ty.Region {
+    const r = try resolve(q, d, c, t, unseen);
     if (c.said) |said| try said.add(q, r, c.said_depth);
     return r;
 }
 
-fn resolve(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Region {
+fn resolve(q: anytype, d: Def, c: *Context, t: tree.OptToken, unseen: bool) Error!ty.Region {
     if (t.unwrap()) |tok| {
         const src = q.source(d);
         const name = src.tokens.text.at(@backingInt(tok));
@@ -132,9 +142,9 @@ fn resolve(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Region {
     if (!c.input) {
         if (c.output) |r| return r;
         const around = if (c.shut) null else c.around;
-        if (around == null) return q.fail(d, "E0106");
+        if (around == null) return q.fail(d, if (c.named and !c.shut and !unseen) "E0637" else "E0106");
         // The object's binder lies between this place and the elided region's.
-        return fold.shift(q.types, try lifetime(q, d, around.?, .none), 1) catch |err| switch (err) {
+        return fold.shift(q.types, try noted(q, d, around.?, .none, unseen), 1) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => q.fail(d, "elided region binder"),
         };
@@ -454,7 +464,7 @@ pub fn capturesAll(q: anytype, d: Def, src: anytype, node: tree.Index) bool {
 
 pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
     const src = q.source(target);
-    const node = q.row(target).place.node;
+    const node = q.column(target, .place).node;
     var all = capturesAll(q, d, src, node);
     var set: Captures = .{};
     defer set.names.deinit(q.a);

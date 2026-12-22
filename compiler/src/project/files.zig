@@ -49,7 +49,7 @@ pub const Reader = struct {
         };
     }
 
-    fn bytes(self: Reader, a: A, file: []const u8) ![]const u8 {
+    pub fn bytes(self: Reader, a: A, file: []const u8) ![]const u8 {
         try self.named(a, file);
         const cwd = Io.Dir.cwd();
         // Opening something else can wait for ever.

@@ -99,6 +99,35 @@ const Batch = struct {
     }
 };
 
+/// Makes the references to what the module itself defines direct: `mov rax, [rip + slot]` becomes a `lea`, and
+/// `call [rip + slot]` a call with a prefix that means nothing to it.
+fn settle(out: *CompiledModule, a: Allocator, settled: common.Settled) CodegenError!void {
+    var kept: usize = 0;
+    for (out.extern_patches.items) |p| {
+        const place = settled.places[p.sym_id];
+        if (place == .import) {
+            out.extern_patches.items[kept] = p;
+            out.extern_patches.items[kept].sym_id = place.import;
+            kept += 1;
+            continue;
+        }
+        if (p.word_idx < 3) return error.UnsupportedOp;
+        const before = out.bytes.items[p.word_idx - 3 ..][0..3];
+        const called = before[1] == 0xFF and before[2] == 0x15;
+        if (called and place == .code) {
+            before[1..3].* = .{ 0x67, 0xE8 };
+        } else if (!called and std.mem.eql(u8, before, "\x48\x8b\x05")) {
+            before[1] = 0x8D;
+        } else return error.UnsupportedOp;
+        switch (place) {
+            .import => unreachable,
+            .code => |at| patch(&out.bytes, p.word_idx + 4, at) catch return error.RipOutOfRange,
+            .global => |at| try out.global_patches.append(a, .{ .word_idx = p.word_idx, .target = .{ .global = at }, .rd = 0 }),
+        }
+    }
+    out.extern_patches.items.len = kept;
+}
+
 pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: CompileFn) CodegenError!CompiledModule {
     var out: CompiledModule = .{};
     errdefer out.deinit(a);
@@ -189,6 +218,12 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
         .external => |place| .{ .external = place },
         .function => |id| .{ .image = if (id < count) out.fn_byte_offsets.items[id] else return error.UnsupportedOp },
     } };
+    if (m.definitions.items.len != 0) {
+        const settled = try common.Settled.init(a, m.definitions.items, &out.extern_syms, out.fn_byte_offsets.items);
+        defer a.free(settled.places);
+        settled.pointers(pointers);
+        try settle(&out, a, settled);
+    }
     // Vtable entries hold signed offsets relative to the slot itself.
     const rodata = out.bytes.items[out.code_len..];
     for (m.vtable_entries.items) |slot| {

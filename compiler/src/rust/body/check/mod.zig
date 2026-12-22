@@ -183,7 +183,8 @@ pub fn Context(comptime Q: type) type {
         irrefutable: bool = false,
 
         pub const Refused = @import("../../types/infer.zig").Error || error{Reported};
-        pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) Refused {
+        pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) anyerror {
+            if (code == .unsatisfied_bound) if (try @import("refusal.zig").of(c, e, left, right)) |own| return c.report(c.b.expr_origins[@backingInt(e)], own.code, own.left, own.right);
             return c.report(c.b.expr_origins[@backingInt(e)], code, left, right);
         }
         /// Resolves now: the probe that fails here rolls back the variables it made.
@@ -224,6 +225,8 @@ pub fn Context(comptime Q: type) type {
                     if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
                     const declared = c.ts.items(c.ts.get(s.sig).sig.tys);
                     c.output = try @import("opaque.zig").output(c, declared[declared.len - 1].term(), s.is_async);
+                    // `items/wf.zig` sees the future, not what it gives.
+                    if (s.is_async and c.ts.tag(c.output) == .dynamic) return c.fault(c.b.value, .object_return, c.output, .err);
                     for (c.b.params, 0..) |p, i| try pattern(c, p, try @import("opaque.zig").declared(c, args[i].term()), .move);
                 },
                 else => return error.BodyOwner,
@@ -380,7 +383,7 @@ pub fn Context(comptime Q: type) type {
                     c.failure = result.faults[0];
                     return error.Reported;
                 }
-                const p = c.q.row(child.b.owner).place;
+                const p = c.q.column(child.b.owner, .place);
                 try c.q.expectConst(child.b.owner, p.node, try child.finish(child.output));
             }
             try @import("operator.zig").decide(c);
@@ -619,7 +622,7 @@ pub fn Context(comptime Q: type) type {
                     const right = c.ts.get(c.table.shallow(target));
                     try ops.castLiteral(c, x.value, source, target);
                     const left = c.ts.get(c.table.shallow(source));
-                    const open = right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer);
+                    const open = right == .ptr and (target.isLocal() or source.isLocal());
                     if (open or left == .infer or right == .infer) try c.late_casts.append(c.a, .{ .cast = e, .value = x.value, .source = source, .target = target });
                     return target;
                 },
@@ -677,6 +680,14 @@ pub fn Context(comptime Q: type) type {
                         _ = try ops.coerce(c, other, second, both.ty);
                         return both.ty;
                     }
+                    // Only `()` can come of the side that is not written.
+                    if (try c.demand(expected)) |target| {
+                        const known = c.table.shallow(target);
+                        if (known != ty.Term.unit and known != ty.Term.never and c.ts.tag(known) != .infer) {
+                            _ = try c.expr(x.then, known);
+                            return c.fault(e, .missing_else, .unit, known);
+                        }
+                    }
                     _ = try c.expr(x.then, .unit);
                     return .unit;
                 },
@@ -691,9 +702,12 @@ pub fn Context(comptime Q: type) type {
                     const target = try c.demand(expected);
                     const arms = c.b.list(x.arms);
                     var covered: @import("../unions.zig").Covered = .{};
+                    // `match s.as_ref() { b if b.len() == 1 => .., "k" => .. }`: a later pattern says what `b` is.
                     for (arms) |arm| {
                         try scrutinee(c, arm.pat, x.value, v);
                         if (c.union_patterns) try covered.arm(c, arm);
+                    }
+                    for (arms) |arm| {
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
                         const value = try c.part(arm.body, expected, target);
                         if (target == null) try joined.add(c, arm.body, value);
@@ -729,6 +743,7 @@ pub fn Context(comptime Q: type) type {
                 .continue_ => return .never,
                 .return_ => |x| {
                     if (c.nesting != 0 and c.lambda.scope == null) return error.ReturnFromConst;
+                    if (x == .none and !try types.relate.eq(&c.table, c.output, .unit)) return c.fault(e, .missing_return_value, .unit, c.output);
                     try c.exitValue(e, x, c.output);
                     return .never;
                 },
@@ -789,7 +804,7 @@ pub fn numbered(word: []const u8, count: usize) ?u32 {
 }
 
 pub fn fieldType(c: anytype, d: ids.Def, args: T) !T {
-    const value = try types.fold.erase(c.ts, try types.fold.subst(c.ts, try c.q.typeOf(d), args));
+    const value = try types.fold.substErase(c.ts, try c.q.typeOf(d), args);
     if (c.ts.flags(value).has_alias) return calls.deferProjections(c, c.b.value, value);
     return value;
 }

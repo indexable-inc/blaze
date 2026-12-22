@@ -79,7 +79,7 @@ pub const Need = union(enum) {
     site: Place,
 
     pub const Callee = struct { key: T, signature: T, location: bool };
-    pub const Form = enum { own, thread, external };
+    pub const Form = union(enum) { own, thread, external, function: T };
 };
 
 /// The memory of a constant.
@@ -413,7 +413,7 @@ pub const Lane = struct {
     pub fn make(l: *Lane, key: T) anyerror!*const Record {
         const queue = &l.queue;
         const q = &l.worker;
-        _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        _ = l.scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
         if (l.arena.queryCapacity() > if (l.variant.common) |c| @min(c.room, most) else most) {
             _ = l.arena.reset(.free_all);
             try l.start();
@@ -564,10 +564,9 @@ const Writer = struct {
 
     fn address(w: *Writer, key: T) !void {
         const queue = w.queue;
-        if (queue.dispatch.vtables.methods.contains(key)) return;
         const instance = queue.ids.get(key) orelse return;
         if (instance.symbol != null) return;
-        const chosen = try declared(queue, key) or !queue.jobs.items[instance.id].plain();
+        const chosen = queue.dispatch.vtables.methods.contains(key) or try declared(queue, key) or !queue.jobs.items[instance.id].plain();
         const own = if (chosen) key else queue.jobs.items[instance.id].key;
         if ((try w.addresses.getOrPut(w.a, own)).found_existing) return;
         const at = try w.need(.{ .address = .{ .key = own, .demanded = chosen } });
@@ -583,20 +582,29 @@ const Writer = struct {
 
     fn static(w: *Writer, d: ids.Def) !void {
         const pool = &w.queue.pool;
-        if (pool.threads.contains(d)) {
-            _ = try w.need(.{ .static = .{ .def = d, .form = .thread } });
-            return;
-        }
-        const id = pool.statics.get(d) orelse return;
+        const form: Need.Form = switch (pool.standing(d) orelse return) {
+            .thread => {
+                _ = try w.need(.{ .static = .{ .def = d, .form = .thread } });
+                return;
+            },
+            .external => .external,
+            .own => .own,
+            .function => |key| form: {
+                try w.function(key);
+                try w.address(key);
+                break :form .{ .function = key };
+            },
+        };
+        const id = pool.statics.get(d).?;
         if (w.named.contains(id)) return;
-        try w.named.put(w.a, id, try w.need(.{ .static = .{ .def = d, .form = if (pool.image(id).external != null) .external else .own } }));
+        try w.named.put(w.a, id, try w.need(.{ .static = .{ .def = d, .form = form } }));
     }
 
     fn datum(w: *Writer, id: constants.ImageId) anyerror!u32 {
         if (w.known.get(id)) |at| return at;
         const image = w.queue.pool.image(id);
         // Memory that something may write to is one object, so it cannot be copied.
-        if (image.writable or image.static or image.missing != null) return error.OutsideRecord;
+        if (image.writable or image.static or image.state == .missing) return error.OutsideRecord;
         const links = try w.a.alloc(Datum.Link, image.pointers.len);
         for (image.pointers, links) |p, *to| to.* = .{ .offset = p.offset, .to = try w.target(p.target) };
         const at: u32 = @intCast(w.data.items.len);
@@ -680,7 +688,7 @@ fn reaches(global: *const ty.Global, x: anytype) bool {
 /// Whether the program says what runs under this name: a foreign declaration, or a definition that gives way.
 fn declared(queue: *Queue, key: T) !bool {
     const d = queue.ts.get(key).fn_def.def;
-    if (d.crate >= queue.q.db.crates.len or queue.q.kind(d) != .fn_ or queue.q.node(d) != .item_fn) return false;
+    if (d.isMade() or queue.q.kind(d) != .fn_ or queue.q.node(d) != .item_fn) return false;
     return queue.q.node(d).item_fn.body == .none or adapters.linkage(queue.q, d) != .external;
 }
 

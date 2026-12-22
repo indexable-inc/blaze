@@ -18,6 +18,15 @@ pub fn eq(table: *Table, a: Term, b: Term) Error!bool {
     return success;
 }
 
+/// Whether a value of one type can be moved to a place of the other in machine code. Types that differ only in how
+/// many lifetimes the binder of an fn pointer has are subtypes of each other, but stay two types for `TypeId`.
+pub fn interchangeable(ts: ty.Types, a: Term, b: Term) Error!bool {
+    if (a == b) return true;
+    var table: Table = .codegen(ts.allocator(), ts);
+    defer table.deinit();
+    return eq(&table, a, b);
+}
+
 fn variable(tag: ty.Tag) bool {
     return tag == .infer or tag == .ct_infer or tag == .re_infer;
 }
@@ -78,6 +87,9 @@ pub const Escaping = union(enum) {
     keep,
     /// Its lifetimes become placeholders. The caller releases them when the value is known.
     hold: *fold.Held,
+    /// Its lifetimes are erased and a variable stands for its value. Only for the types of a body, which keep no
+    /// lifetime: `flow` relates the declared types again.
+    erase,
 };
 
 /// Break a potential occurs cycle through aliases. The replacement must
@@ -135,6 +147,7 @@ const Generalizer = struct {
                 const alias = if (flags.outer == 0) t else switch (self.escaping) {
                     .refuse => return error.EscapingAliasBinder,
                     .keep => break :blk t,
+                    .erase => try fold.erase(ts, t),
                     .hold => |held| opened: {
                         // Before the target: only a variable of this universe or a later one can name them.
                         if (held.levels.items.len == 0) held.universe = try self.table.enter();

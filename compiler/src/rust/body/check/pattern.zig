@@ -120,6 +120,15 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
         .or_ => |r| for (c.b.list(r)) |child| try visit(c, child, t, mode, depth + 1),
         .value => |e| _ = try c.expr(e, t),
         .range => |r| {
+            const value = c.table.shallow(t);
+            switch (@import("ops.zig").class(c.ts, value)) {
+                .signed, .unsigned, .float, .char => {},
+                .bool => return report(c, p, .unordered_range, value, .err),
+                .other => switch (c.ts.tag(value)) {
+                    .infer, .arbitrary_int, .alias, .pattern, .err => {},
+                    else => return report(c, p, .unordered_range, value, .err),
+                },
+            }
             if (r.start.unwrap()) |e| _ = try c.expr(e, t);
             if (r.end.unwrap()) |e| _ = try c.expr(e, t);
         },
@@ -286,7 +295,7 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
                 if (path.args.len != 0 and path.args[0].on_owner != (path.rest.len != 0)) return report(c, p, .other, t, .err);
                 const said = if (path.args.len != 0) try associated.explicit(c, p, item, args, &path.args[0]) else args;
                 raw = try fold.subst(c.ts, try q.typeOf(item), said);
-                const aliased = try calls.normalized(c, try c.table.resolve(try fold.erase(c.ts, try fold.subst(c.ts, try q.typeOf(item), args))));
+                const aliased = try calls.normalized(c, try c.table.resolve(try fold.substErase(c.ts, try q.typeOf(item), args)));
                 if (c.ts.tag(aliased) != .adt) return error.PatternKind;
                 fixed = aliased;
                 break :blk c.ts.get(aliased).adt.def;
@@ -371,7 +380,7 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
             const required = children.len - @intFromBool(rest != null);
             if (required > v.fields.len or (rest == null and required != v.fields.len)) return error.TuplePatternArity;
             if (adt.kind == .struct_) for (v.fields) |f| {
-                if (!try visible(q, f, c.b.owner)) return report(c, p, .private, t, .err);
+                if (!try visible(q, f, c.b.owner)) return report(c, p, .private_constructor, t, .err);
             };
             var next: usize = 0;
             for (children, 0..) |child, j| {
@@ -394,7 +403,7 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
                 const j = try @import("mod.zig").fieldIndex(c, v.def, v.fields, field.name) orelse return error.UnknownPatternField;
                 if ((try seen.getOrPut(c.a, j)).found_existing) return error.DuplicatePatternField;
                 const f = v.fields[j];
-                if (adt.kind != .enum_ and !try visible(q, f, c.b.owner)) return report(c, p, .private, t, .err);
+                if (adt.kind != .enum_ and !try visible(q, f, c.b.owner)) return report(c, p, .private_member, t, .err);
                 try visit(c, field.pat, try part(c, f, args, made), mode, depth);
             }
             if (adt.kind != .union_ and !x.rest and x.fields.len != v.fields.len) return error.MissingPatternFields;

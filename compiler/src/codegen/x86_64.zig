@@ -221,6 +221,15 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
     }
 }
 
+/// Whether the instruction that ends with the disp32 after `before` reads eight bytes there: a `mov` into any
+/// register, a call or a jump. Another would take the slot of an import for the import.
+pub fn readsSlot(before: []const u8) bool {
+    if (before.len < 3) return false;
+    const last = before[before.len - 3 ..];
+    if (last[1] == 0xFF) return last[2] == 0x15 or last[2] == 0x25;
+    return last[0] & 0xF8 == 0x48 and last[1] == 0x8B and last[2] & 0xC7 == 0x05;
+}
+
 const Bytes = std.ArrayListUnmanaged(u8);
 const Relocation = image.Relocation;
 const patch = image.patch;
@@ -234,8 +243,7 @@ fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, resu
             .function => |id| .{ .function = .{ .word_idx = r.at, .target_fn = id, .rd = 0 } },
             .rodata => |at| .{ .data = .{ .word_idx = r.at, .rodata_offset = at, .rd = 0 } },
             .global => |at| .{ .global = .{ .word_idx = r.at, .target = .{ .global = at }, .rd = 0 } },
-            // An external address is loaded from a table, which the text does not say.
-            .external => return error.UnsupportedOp,
+            .external => |id| .{ .external = .{ .word_idx = r.at, .sym_id = id, .rd = 0 } },
         });
         return m.frame;
     }
@@ -257,6 +265,7 @@ fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, resu
 }
 
 pub fn compileModule(a: Allocator, m: *const ssa.Module, mode: CodegenMode) CodegenError!CompiledModule {
+    try @import("regalloc_check.zig").signatures(m);
     return image.compile(a, m, mode, compileFunction);
 }
 

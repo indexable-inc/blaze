@@ -15,7 +15,8 @@ const Tables = @import("unwind_tables.zig").Tables;
 /// an import reads its slot: 48 8B 05 or FF 15. On arm64 it names the first of four instructions that leave an address in `rd`.
 /// `target` is an offset in the globals, the number of an import or the number of a thread-local.
 /// For a thread-local on x86-64 `offset` names the first of `thread_site` bytes.
-pub const Patch = struct { offset: u32, target: u32, rd: u5 = 0 };
+/// Another `part` than a site names one instruction of compiled C on arm64.
+pub const Patch = struct { offset: u32, target: u32, rd: u5 = 0, part: ssa.Machine.Ref.Part = .site };
 /// Internal references are resolved. The literals follow the code at once.
 pub const LinkInput = struct {
     code: []const u8,
@@ -715,17 +716,17 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     }
 
     for (std.enums.values(Site)) |site| {
-        const len = site.len(machine);
         for (switch (site) {
             .data => input.global_patches,
             .slot => input.extern_patches,
             .thread => input.thread_patches,
         }) |p| {
+            const len = if (p.part == .site) site.len(machine) else 4;
             if (@as(usize, p.offset) + len > input.code.len) return error.InvalidPatch;
             // Any other instruction would take the slot for the function.
             if (site == .slot and machine == .x86_64) {
                 const before = input.code[0..p.offset];
-                if (!std.mem.endsWith(u8, before, "\x48\x8b\x05") and !std.mem.endsWith(u8, before, "\xff\x15")) return error.InvalidPatch;
+                if (!x86_64.readsSlot(before)) return error.InvalidPatch;
             }
             const target: i64 = switch (site) {
                 .data => if (p.target <= globals.len) @intCast(l.address(.data) + p.target) else return error.InvalidPatch,
@@ -735,6 +736,12 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
                     break :blk tls.?.fromPointer(machine) + offset;
                 },
             };
+            if (p.part != .site) {
+                if (machine != .aarch64 or site == .thread) return error.InvalidPatch;
+                const word = text[p.offset..][0..4];
+                put(u32, word, 0, enc.half(std.mem.readInt(u32, word, .little), p.part == .low, l.address(.text) + p.offset, @intCast(target)) orelse return error.InvalidPatch);
+                continue;
+            }
             try site.write(machine, text[p.offset..][0..len], p.rd, l.address(.text) + p.offset, target);
         }
     }
@@ -785,10 +792,10 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
                     .global => |offset| .{ &globals, offset },
                     .thread => |number| .{ &threads, number },
                 };
-                try list.append(scratch, .{ .offset = try std.math.mul(u32, p.word_idx, unit), .target = target, .rd = p.rd });
+                try list.append(scratch, .{ .offset = try std.math.mul(u32, p.word_idx, unit), .target = target, .rd = p.rd, .part = p.part });
             }
             const externs = try scratch.alloc(Patch, c.extern_patches.items.len);
-            for (externs, c.extern_patches.items) |*to, p| to.* = .{ .offset = try std.math.mul(u32, p.word_idx, unit), .target = p.sym_id, .rd = p.rd };
+            for (externs, c.extern_patches.items) |*to, p| to.* = .{ .offset = try std.math.mul(u32, p.word_idx, unit), .target = p.sym_id, .rd = p.rd, .part = p.part };
             const bytes = c.asBytes();
             const starts = c.fn_byte_offsets.items;
             if (c.names.len != 0 and c.names.len != starts.len) return error.InvalidSymbol;

@@ -278,7 +278,12 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
             break :blk try in.p(1);
         },
         .gep => try b.load64(try b.gep(try in.p(0), try in.p(1), width), 0),
-        .call => try b.call(0, .u64, &.{ try in.p(0), try in.p(1), try in.p(2), try in.x(), try in.y() }),
+        .call => blk: {
+            const args = [_]u32{ try in.p(0), try in.p(1), try in.p(2), try in.x(), try in.y() };
+            // A call of another signature is refused as a whole: `regalloc_check.signatures`.
+            for (args, 0..) |v, k| if (!b.insts.items(.ty)[b.resolve(v)].sameRegister(if (k < 3) .u64 else ty)) return error.NoSuchOperation;
+            break :blk try b.call(0, .u64, &args);
+        },
         .fn_ptr => try b.fnPtr(0),
         .call_indirect => try b.callIndirect(try in.p(2), .u64, &.{ try in.p(0), try in.p(1), try in.p(2) }),
         .syscall => try b.smulh(try in.p(0), try in.p(1)),
@@ -345,7 +350,7 @@ const Sweep = struct {
         _ = s.arena.reset(.retain_capacity);
         const a = s.arena.allocator();
         var used: u8 = 0;
-        const m = (around(a, op, vector, ty, at, operand, &used) catch |err| return if (err == error.NoSuchOperation) 0 else err) orelse return 0;
+        const m = (around(a, op, vector, ty, at, operand, &used) catch |err| return if (err == error.NoSuchOperation or err == error.VariableChangesType) 0 else err) orelse return 0;
         inline for (.{ arm.CodegenMode, x86.CodegenMode }) |Mode| for (std.enums.values(Mode)) |mode| {
             // Confined memory has no meaning outside SFI.
             if (!mode.isSfi() and (confined(op) or operand == .result and confined(operand.result))) continue;

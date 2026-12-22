@@ -13,14 +13,14 @@ pub fn build(self: anytype, root: anytype, workers: ?*work.WorkPool) !void {
         const d = root.owners.get(case.place) orelse return error.MissingTestDefinition;
         self.out.at = d;
         if (self.q.kind(d) != .fn_ or (try self.q.generics(d)).count() != 0) return error.InvalidTest;
-        if (has(self.q, d, "should_panic")) return error.GapExpectedPanic;
+        if (has(self.q, d, .should_panic)) return error.GapExpectedPanic;
         const signature = try self.q.signature(d);
         const sig = self.ts.get(signature.sig).sig;
         const params = self.ts.items(sig.tys);
         if (signature.is_async or sig.flags.is_unsafe or sig.flags.variadic or sig.abi != .empty or params.len != 1 or params[0].term() != T.unit) return error.GapTestSignature;
         const key = try self.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
         try self.demand(key, 1);
-        if (!has(self.q, d, "ignore")) try entries.append(self.a, self.ids.get(key).?.id);
+        if (!has(self.q, d, .ignore)) try entries.append(self.a, self.ids.get(key).?.id);
     }
     if (self.jobs.items.len == 0) return error.NoTestRoots;
     try self.finish(workers);

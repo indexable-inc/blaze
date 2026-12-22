@@ -1,0 +1,178 @@
+//! What build scripts ask a program to link: the archives that they made, and the system's libraries.
+const std = @import("std");
+const names = @import("../rust/names/crate.zig");
+const links = @import("../rust/mono/linked.zig");
+const Archive = @import("../rust/mono/mod.zig").Archive;
+const A = std.mem.Allocator;
+const Io = std.Io;
+const S = []const u8;
+
+/// `[KIND[:MODIFIERS]=]NAME[:RENAME]`, as rustc reads it.
+const Wanted = struct {
+    name: S,
+    /// `any`: an archive, or else a library of the system.
+    kind: enum { any, static, dylib, framework } = .any,
+    whole: bool = false,
+
+    fn parse(text: S) ?Wanted {
+        var w: Wanted = .{ .name = text };
+        if (std.mem.findScalar(u8, text, '=')) |eq| {
+            w.name = text[eq + 1 ..];
+            var parts = std.mem.splitScalar(u8, text[0..eq], ':');
+            // A `raw-dylib` is only for Windows.
+            w.kind = std.meta.stringToEnum(@TypeOf(w.kind), parts.first()) orelse return null;
+            if (parts.next()) |all| {
+                var each = std.mem.splitScalar(u8, all, ',');
+                while (each.next()) |m| if (std.mem.eql(u8, m, "+whole-archive")) {
+                    w.whole = true;
+                };
+            }
+        }
+        if (std.mem.findScalar(u8, w.name, ':')) |colon| w.name = w.name[colon + 1 ..];
+        return if (w.name.len == 0) null else w;
+    }
+};
+
+pub const Missing = struct { crate: S, library: S, static: bool };
+pub const Found = struct { archives: []const Archive, libraries: *std.StringArrayHashMapUnmanaged(void), crates: []const *const names.Crate };
+
+/// Those of `root` and of all that it depends on, each before what it depends on. `missing` is set where a script
+/// asks for a library that is not there.
+pub fn find(a: A, io: Io, root: *const names.Crate, target: links.Target, missing: *?Missing) !Found {
+    var walk: Walk = .{ .a = a, .io = io, .target = target, .libraries = try a.create(std.StringArrayHashMapUnmanaged(void)) };
+    walk.libraries.* = .empty;
+    try walk.visit(root, missing);
+    return .{ .archives = walk.found.items, .libraries = walk.libraries, .crates = walk.seen.keys() };
+}
+
+const Walk = struct {
+    a: A,
+    io: Io,
+    seen: std.AutoArrayHashMapUnmanaged(*const names.Crate, void) = .empty,
+    paths: std.StringHashMapUnmanaged(void) = .empty,
+    found: std.ArrayList(Archive) = .empty,
+    target: links.Target,
+    libraries: *std.StringArrayHashMapUnmanaged(void),
+
+    fn visit(w: *Walk, c: *const names.Crate, missing: *?Missing) !void {
+        if ((try w.seen.getOrPut(w.a, c)).found_existing) return;
+        each: for (c.options.links) |text| {
+            const wanted = Wanted.parse(text) orelse continue;
+            const file = try std.fmt.allocPrint(w.a, "lib{s}.a", .{wanted.name});
+            if (wanted.kind == .any or wanted.kind == .static) for (c.options.link_dirs) |dir| {
+                const path = try std.fs.path.join(w.a, &.{ place(dir) orelse continue, file });
+                if ((try w.paths.getOrPut(w.a, path)).found_existing) continue :each;
+                const bytes = Io.Dir.cwd().readFileAlloc(w.io, path, w.a, .limited(1 << 30)) catch |err| switch (err) {
+                    error.FileNotFound, error.NotDir => {
+                        _ = w.paths.remove(path);
+                        continue;
+                    },
+                    else => return err,
+                };
+                try w.found.append(w.a, .{ .name = wanted.name, .bytes = bytes, .whole = wanted.whole });
+                continue :each;
+            };
+            if (wanted.kind != .static) {
+                const path = try links.installed(w.a, wanted.name, wanted.kind == .framework, w.target) orelse continue;
+                if (std.mem.findScalar(u8, path, '/') != null) {
+                    try w.libraries.put(w.a, path, {});
+                    continue;
+                }
+            }
+            if (missing.* == null) missing.* = .{ .crate = c.options.name, .library = wanted.name, .static = wanted.kind == .static };
+        }
+        for (c.options.deps) |dep| try w.visit(dep.crate, missing);
+    }
+};
+
+/// What stops the image on this macOS: a library that is not here, or a name that none has. The loader would say
+/// it only when the program starts.
+pub fn absent(a: A, imports: []const []u8, libraries: []const S) !?struct { library: S = "", name: ?S = null } {
+    const system: @import("../fast/system_exports.zig").Exports = try .open(a);
+    for (libraries) |path| if (!system.has(path)) return .{ .library = path };
+    const own = [_]S{"/usr/lib/libSystem.B.dylib"};
+    each: for (imports) |symbol| {
+        const import = try @import("../ir/ssa/mod.zig").Import.parse(symbol);
+        if (import.weak) continue;
+        const name = std.mem.cutPrefix(u8, import.name, "\x01") orelse try std.mem.concat(a, u8, &.{ "_", import.name });
+        if (import.library) |path| {
+            if (!system.has(path)) return .{ .library = path };
+            if (try system.exports(path, name)) continue;
+        } else for ([_][]const S{ &own, libraries }) |paths| for (paths) |path| if (try system.exports(path, name)) continue :each;
+        return .{ .name = import.name };
+    }
+    return null;
+}
+
+/// Null for a directory that holds other things.
+fn place(text: S) ?S {
+    const eq = std.mem.findScalar(u8, text, '=') orelse return text;
+    const kind = std.meta.stringToEnum(enum { native, all, dependency, crate, framework }, text[0..eq]) orelse return text;
+    return switch (kind) {
+        .native, .all => text[eq + 1 ..],
+        .dependency, .crate, .framework => null,
+    };
+}
+
+test "project.archives lines that ask for a library" {
+    const t = std.testing;
+    for ([_]struct { S, ?Wanted }{
+        .{ "static=x", .{ .name = "x", .kind = .static } },
+        .{ "static:+whole-archive,-bundle=x", .{ .name = "x", .kind = .static, .whole = true } },
+        .{ "static=x:y", .{ .name = "y", .kind = .static } },
+        .{ "x", .{ .name = "x" } },
+        .{ "dylib=x", .{ .name = "x", .kind = .dylib } },
+        .{ "framework=Security", .{ .name = "Security", .kind = .framework } },
+        .{ "raw-dylib=x", null },
+        .{ "static=", null },
+    }) |case| try t.expectEqualDeep(case[1], Wanted.parse(case[0]));
+    try t.expectEqualStrings("/a=b", place("/a=b").?);
+    try t.expectEqualStrings("/a", place("native=/a").?);
+    try t.expectEqual(null, place("dependency=/a"));
+}
+
+test "project.archives a bare name is found in the libraries that a program loads" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const t = std.testing;
+    const mono = @import("../rust/mono/mod.zig");
+    const compile = @import("../rust/compile.zig");
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    // Of libobjc, of CoreFoundation, and of libSystem.
+    const source = start ++
+        \\unsafe extern "C" { fn sel_registerName(x: *const u8) -> usize; fn CFAbsoluteTimeGetCurrent() -> f64; fn abs(x: i32) -> i32; }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
+        \\    unsafe { if sel_registerName(&97u8 as *const u8) != 0 && CFAbsoluteTimeGetCurrent() > 1.0 { abs(-37) } else { 1 } }
+        \\}
+    ;
+    const objc = "/usr/lib/libobjc.A.dylib";
+    const foundation = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+    for ([_]struct { []const []const u8, ?[]const u8 }{
+        .{ &.{ objc, foundation }, null },
+        .{ &.{ objc, foundation, "/usr/lib/libnone.dylib" }, "/usr/lib/libnone.dylib" },
+        .{ &.{objc}, "CFAbsoluteTimeGetCurrent" },
+        .{ &.{}, "sel_registerName" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        try compile.single(a, source, null, &out);
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+        const file = try std.fs.path.join(a, &.{ home, "program" });
+        var hits: usize = 0;
+        var image = try @import("../rust/mono/native.zig").compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
+        const machine = &image.aarch64_macos;
+        machine.libraries = case[0];
+        const missing = try absent(a, machine.extern_syms.items, case[0]);
+        if (case[1]) |what| try t.expectEqualStrings(what, missing.?.name orelse missing.?.library) else try t.expectEqual(null, missing);
+        try image.write(a, t.io, file, out.entry, "program");
+        const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
+        // The loader runs what the check accepts and never starts without a library. A name that no library of the
+        // program has it may still find: in one that another library loaded, which differs between versions of macOS.
+        if (case[1]) |what| {
+            if (what[0] == '/') try t.expect(got.term == .signal);
+        } else try t.expectEqual(37, got.term.exited);
+    }
+}

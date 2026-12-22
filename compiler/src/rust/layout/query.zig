@@ -153,7 +153,13 @@ pub fn Cache(comptime Q: type) type {
 
         fn fieldLayouts(self: *Self, ids: []const Def, args: ty.List) ![]const Layout {
             const fields = try self.arena.alloc(Layout, ids.len);
-            for (ids, fields) |id, *out| out.* = try self.get(try self.fieldType(id, args));
+            for (ids, fields) |id, *out| {
+                const t = try self.fieldType(id, args);
+                out.* = self.get(t) catch |err| {
+                    if (comptime @hasDecl(@typeInfo(Q).pointer.child, "explain")) if (err == error.Reported and self.types.flags(t).has_err) self.items.explain(id);
+                    return err;
+                };
+            }
             return fields;
         }
 

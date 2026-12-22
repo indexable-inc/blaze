@@ -84,7 +84,7 @@ fn sends(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, owner: i
         .yes => {},
     }
     const k = ts.get(goal).is_trait;
-    var known: IdMap(ty.Term, bool) = .empty;
+    var known: [2]IdMap(ty.Term, bool) = @splat(.empty);
     var budget: u32 = 1 << 16;
     const auto: @import("check/auto.zig").Auto(@TypeOf(q)) = .{ .a = a, .ts = ts, .q = q, .table = &table, .cache = cache, .env = solver.env, .known = &known, .budget = &budget };
     return .{ .yes = try auto.holds(k.trait, ts.items(k.args)[0].term(), 0) };
@@ -100,9 +100,8 @@ fn nested(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t:
         while (up != h.owner) : (depth += 1) up = q.parent(up) orelse return error.GapClosureInfo;
         const record = &t.closures[facts.closures.get(node.closure.def) orelse return error.GapClosureInfo];
         try inner.append(a, .{ .record = record, .ty = t.expr_ty[i], .value = node.closure.body, .expr = i, .depth = depth });
-        if (record.task.len == 0) continue;
         const tys = ts.items(ts.get(record.signature.sig).sig.tys);
-        try inner.append(a, .{ .record = &record.task[0], .ty = tys[tys.len - 1].term(), .value = node.closure.body, .expr = i, .depth = depth, .binds = node.closure.params.len, .params = node.closure.params });
+        for (record.task) |*made| try inner.append(a, .{ .record = made, .ty = try ts.make(.{ .coroutine = .{ .def = made.def, .args = ts.get(tys[tys.len - 1].term()).coroutine.args } }), .value = node.closure.body, .expr = i, .depth = depth, .binds = node.closure.params.len, .params = node.closure.params });
     };
     return inner.items;
 }
@@ -133,10 +132,16 @@ pub fn suspended(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.B
     };
     return out.items;
 }
+/// Whether the code of `d` stops where the result of `+` and the like does not fit. A function of the library can take
+/// this from the program it is in.
+pub fn overflows(q: anytype, d: ids.Def) bool {
+    if (comptime !@import("../body/written.zig").known(@TypeOf(q))) return false;
+    return q.db.crates[d.crate].options.cfg.overflow() or @import("../items/data.zig").hasAttribute(q, d, .rustc_inherit_overflow_checks);
+}
 fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, paid: ?*Paid, thorough: bool) !Result {
     // Evaluation never runs a closure, so what a constant checks is no concern of the closures in it.
     const inside = safe.proves(q, h.owner, edition);
-    const overflow = checks or inside;
+    const overflow = checks or inside or overflows(q, h.owner);
     const task = taskOf(h, t);
     var walk = try Reveal.of(a, ts, t);
     const output = try walk.erased(declared);
@@ -167,7 +172,7 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
         const c = &inner[i];
         c.out = child: {
             const result = if (c.record.coroutine == null) ty.Ty.unit else walk.erased(c.record.return_ty) catch |err| break :child err;
-            break :child closure(a, ts, q, h, t, c.*, result, edition, inside, facts);
+            break :child closure(a, ts, q, h, t, c.*, result, edition, inside or overflows(q, c.record.def), facts);
         };
         _ = c.out catch |err| if (err == error.OutOfMemory) return err;
     }

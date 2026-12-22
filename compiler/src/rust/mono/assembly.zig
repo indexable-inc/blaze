@@ -28,7 +28,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
     const x = r.b.asms[c.callee.constant.value.assembly];
     const a = r.a;
     const target = queue.out.target orelse return error.GapAssemblyTarget;
-    if (x.options.att_syntax) return error.GapAttSyntax;
+    if (x.options.att_syntax and target != .sysv and target != .win64) return error.GapAttSyntax;
     // The function made here has no unwind table.
     if (x.options.may_unwind and queue.panic != .abort) return error.GapUnwindingAssembly;
 
@@ -49,6 +49,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
         .operands = text.operands,
         .abis = abis,
         .noreturn_ = x.options.noreturn,
+        .att = x.options.att_syntax,
         .exit = if (labels) (try slot(queue, out.?, @intCast((try code.records_api.lookup(&queue.records, out.?)).fields.len - 1))).offset else null,
     }) catch |err| return refuse(queue, &text.o, err);
     const refs = try text.refs(queue, text.o.refs.items, depth);
@@ -156,12 +157,10 @@ pub const Block = struct {
         for (list, result) |ref, *to| {
             const s: Symbol = if (ref.symbol < b.symbols.items.len) try symbol(queue, b.symbols.items[ref.symbol].item, depth) else outside: {
                 const name = b.o.outside.items[ref.symbol - b.o.symbols];
-                if (try queue.globals.demand(queue, name, depth)) |id| break :outside .{ .function = id };
-                const d = try queue.dispatch.routine(queue, name) orelse {
+                break :outside try provided(queue, name, depth) orelse {
                     queue.out.fault = try std.fmt.allocPrint(queue.a, "GapExternalAssemblySymbol {s}", .{name});
                     return error.GapExternalAssemblySymbol;
                 };
-                break :outside try symbol(queue, d, depth);
             };
             to.* = .{
                 .at = ref.at,
@@ -187,7 +186,7 @@ pub fn refuse(queue: anytype, o: *const asmr.Output, err: anyerror) anyerror {
 }
 
 /// The code of a naked function: its text.
-pub fn naked(queue: anytype, body: g.Body, args: ty.List, depth: u32) !*ssa.Machine {
+pub fn naked(queue: anytype, body: *const g.Body, args: ty.List, depth: u32) !*ssa.Machine {
     // The rules of the body leave one block.
     if (body.asms.len != 1) return error.InvalidAsm;
     var b = try plain(queue, queue.a, body.asms[0], args, false);
@@ -203,11 +202,11 @@ pub fn naked(queue: anytype, body: g.Body, args: ty.List, depth: u32) !*ssa.Mach
 
 fn plain(queue: anytype, a: std.mem.Allocator, x: g.Asm, args: ty.List, global: bool) !Block {
     const target = queue.out.target orelse return error.GapAssemblyTarget;
-    if (x.options.att_syntax) return error.GapAttSyntax;
+    if (x.options.att_syntax and target != .sysv and target != .win64) return error.GapAttSyntax;
     var b: Block = .{ .a = a, .o = .{ .a = a, .underscore = underscored(target) }, .template = undefined, .operands = undefined };
     if (global) b.o.global = .empty;
     try b.read(queue, x, args, null, null);
-    maker.assembleText(&b.o, target, b.template, b.operands) catch |err| return refuse(queue, &b.o, err);
+    maker.assembleText(&b.o, target, .{ .template = b.template, .operands = b.operands, .att = x.options.att_syntax }) catch |err| return refuse(queue, &b.o, err);
     return b;
 }
 
@@ -233,7 +232,7 @@ pub const Globals = struct {
 
     /// Reads the text of one item. No linker sees it, so anything but functions is refused.
     pub fn add(self: *Globals, queue: anytype, d: ids.Def) !void {
-        const body = &(try queue.graph(.{ .def = d, .args = T.no_args })).body;
+        const body = &(try queue.graph(.{ .def = d, .args = T.no_args })).body.head;
         if (body.asms.len != 1) return error.InvalidAsm;
         const b = try plain(queue, queue.a, body.asms[0], T.no_args, true);
         // A symbol that nothing defines is null then. Code here never asks for one, except for the ends of a section.
@@ -312,12 +311,18 @@ const Symbol = union(enum) {
     external: u32,
 };
 
+/// What the program itself defines under a name that a linker would see.
+pub fn provided(queue: anytype, name: []const u8, depth: u32) !?Symbol {
+    if (try queue.globals.demand(queue, name, depth)) |id| return .{ .function = id };
+    return try symbol(queue, try queue.dispatch.routine(queue, name) orelse return null, depth);
+}
+
 fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
     if (queue.q.kind(d) == .static) {
         try queue.bind(d, depth);
         const image = queue.pool.image(queue.pool.statics.get(d) orelse return error.GapAssemblySymbol);
         if (image.external) |s| return .{ .external = s };
-        const home = image.home orelse return error.GapAssemblySymbol;
+        const home = try image.placement();
         return .{ .data = .{ .offset = home.offset, .global = home.global } };
     }
     const key = try queue.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
@@ -346,10 +351,10 @@ pub fn function(queue: anytype, machine: ssa.Machine, sig: T, depth: u32) !T {
     return key;
 }
 
-fn register(queue: anytype, m: *const ssa.Machine, sig: T, depth: u32) !T {
+pub fn register(queue: anytype, m: *const ssa.Machine, sig: T, depth: u32) !T {
     const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
-    // Item 0 of the crate past the last is the bounds check. The number of a job is unique too.
-    const def = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), n + 1);
+    // Item 0 is the bounds check. The number of a job is unique too.
+    const def = try ids.Def.init(.made, n + 1);
     const key = try queue.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
     try queue.ids.put(queue.a, key, .{ .id = n, .signature = sig });
     try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .machine = m });

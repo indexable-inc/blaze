@@ -62,7 +62,7 @@ const Bodies = struct {
         const prior = b.q.faults.items.len;
         return b.check(d) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            else => if (b.q.faults.items.len > prior) b.q.faults.items[prior].reason else @errorName(err),
+            else => if (b.q.faults.items.len > prior) b.q.text(b.q.faults.items[prior].reason) else @errorName(err),
         };
     }
 

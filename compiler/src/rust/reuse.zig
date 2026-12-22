@@ -44,7 +44,7 @@ const Unit = extern struct { what: u32, from: Vertex };
 const Node = extern struct { start: u32, len: u32 };
 
 const Head = extern struct {
-    /// Of all that follows.
+    /// Of all that follows. By Wyhash, as for images: XxHash3 of the standard library takes twenty times as long.
     sum: u64 = undefined,
     pad: u64 = 0,
     key: Key,
@@ -80,7 +80,7 @@ const Graph = struct {
             at += from.len;
         }
         @memcpy(out[0..@sizeOf(Head)], std.mem.asBytes(&head));
-        const sum = std.hash.XxHash3.hash(0, out[16..]);
+        const sum = std.hash.Wyhash.hash(0, out[16..]);
         @memcpy(out[0..8], std.mem.asBytes(&sum));
         return out;
     }
@@ -89,7 +89,7 @@ const Graph = struct {
     fn read(from: []align(16) const u8, key: Key) ?Graph {
         if (from.len < @sizeOf(Head)) return null;
         const head: *const Head = @ptrCast(from.ptr);
-        if (!std.mem.eql(u8, &head.key, &key) or head.sum != std.hash.XxHash3.hash(0, from[16..])) return null;
+        if (!std.mem.eql(u8, &head.key, &key) or head.sum != std.hash.Wyhash.hash(0, from[16..])) return null;
         var g: Graph = .{};
         var at: usize = @sizeOf(Head);
         inline for (columns, head.counts) |name, n| {
@@ -454,6 +454,16 @@ const Keep = struct {
             .old_bucket = try blank(a, r.old.buckets.len),
             .made = made,
         };
+        // Most edits leave a graph of about the old size.
+        const old = &r.old;
+        try k.names.ensureTotalCapacity(a, old.names.len + old.names.len / 8);
+        try k.facts.ensureTotalCapacity(a, old.facts.len + old.facts.len / 8);
+        try k.buckets.ensureTotalCapacity(a, old.buckets.len + old.buckets.len / 8);
+        try k.steps.ensureTotalCapacity(a, old.steps.len + old.steps.len / 8);
+        try k.units.ensureTotalCapacity(a, old.units.len + old.units.len / 8);
+        try k.nodes.ensureTotalCapacity(a, old.nodes.len + old.nodes.len / 8);
+        try k.edges.ensureTotalCapacity(a, old.edges.len + old.edges.len / 8);
+        try k.work.ensureTotalCapacity(a, old.nodes.len + old.steps.len);
         try k.facts.append(a, .{ .digest = 0, .what = none });
         return k;
     }

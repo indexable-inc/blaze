@@ -124,6 +124,38 @@ pub fn index(a: A, symbols: *Symbols, tokens: Tokens, buffer: ids.Buffer) !View 
     return .{ .tokens = tokens, .symbols = symbols, .buffer = buffer, .mates = out };
 }
 
+/// What rustc says of a file without a tree, at the bracket that has no partner. Null when nothing here is wrong.
+pub fn broken(tokens: *const Tokens, symbols: *const Symbols) ?@import("../syntax/tree.zig").Error {
+    var open: [256]u32 = undefined;
+    var n: usize = 0;
+    const tags = tokens.tags;
+    for (tags, 0..) |tag, pos| {
+        const i: u32 = @intCast(pos);
+        const text = if (tokens.text.at(i) == .empty) "" else symbols.get(tokens.text.at(i));
+        if (tag == .invalid) return .{ .token = @fromBackingInt(i), .message = if (std.mem.startsWith(u8, text, "/*")) "this comment has no end" else "no token starts with this" };
+        // It reaches to the end of the file, so any bracket behind it is in it.
+        if (i + 2 == tags.len and text.len != 0 and (text[0] == '"' or tag == .str_lit or tag == .byte_str_lit) and (text.len < 2 or text[text.len - 1] != '"'))
+            return .{ .token = @fromBackingInt(i), .message = "this string has no end" };
+    }
+    for (tags, 0..) |tag, pos| {
+        const i: u32 = @intCast(pos);
+        if (closer(tag) != null) {
+            if (n == open.len) return null;
+            open[n] = i;
+            n += 1;
+        } else if (isClose(tag)) {
+            if (n != 0 and closer(tags[open[n - 1]]) == tag) {
+                n -= 1;
+                continue;
+            }
+            // Where a bracket further out waits for this one, the last one that was opened has no partner.
+            for (open[0..n]) |at| if (closer(tags[at]) == tag) return .{ .token = @fromBackingInt(open[n - 1]), .message = "this bracket is never closed" };
+            return .{ .token = @fromBackingInt(i), .message = "this bracket closes nothing" };
+        }
+    }
+    return if (n == 0) null else .{ .token = @fromBackingInt(open[n - 1]), .message = "this bracket is never closed" };
+}
+
 fn closer(tag: Tag) ?Tag {
     if (tag == .open_none) return .close_none;
     return switch (tag) {

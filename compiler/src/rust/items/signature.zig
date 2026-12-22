@@ -18,7 +18,7 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
     switch (q.node(d)) {
         .item_fn => |f| {
             var flags = f.flags;
-            if (@import("data.zig").hasAttribute(q, d, "rustc_comptime")) flags.is_const = true;
+            if (@import("data.zig").hasAttribute(q, d, .rustc_comptime)) flags.is_const = true;
             var abi = f.abi;
             var owner = d;
             if (q.parent(d)) |parent| {
@@ -198,7 +198,7 @@ pub fn held(q: anytype, d: Def) Error!ty.List {
     const found = try record(q, d, try q.suspended(try maker(q, d)));
     return switch (found.types) {
         .known => |list| list,
-        .refused => |r| q.report(d, r.state, r.reason),
+        .refused => |r| q.repeat(d, r),
     };
 }
 

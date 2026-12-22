@@ -112,7 +112,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     var chosen: std.ArrayList(packages.Program) = .empty;
     for (programs.whole) |p| if (wanted(opts.only, p.name)) try chosen.append(a, .{ .name = p.name, .source = p.body });
     for (programs.all) |p| if (wanted(opts.only, p.name)) try chosen.append(a, .{ .name = p.name, .source = p.body, .entry = .run });
-    for (packages.all) |p| if (wanted(opts.only, p.name)) try chosen.append(a, p);
+    for (try packages.all(a, io, roots[0])) |p| if (wanted(opts.only, p.name)) try chosen.append(a, p);
     var samples: std.ArrayList(Fixture) = .empty;
     for (fixtures) |f| if (wanted(opts.only, f.file)) try samples.append(a, f);
     const total = samples.items.len + chosen.items.len;
@@ -210,6 +210,7 @@ pub const Counts = struct {
     total: usize = 0,
     offered: usize = 0,
     compile_time: usize = 0,
+    panicking: usize = 0,
     ns: u64 = 0,
     instructions: u64 = 0,
     stats: Stats = .{},
@@ -218,6 +219,7 @@ pub const Counts = struct {
         c.total += o.total;
         c.offered += o.offered;
         c.compile_time += o.compile_time;
+        c.panicking += o.panicking;
         c.ns += o.ns;
         c.instructions += o.instructions;
         for (&c.failed.values, o.failed.values) |*n, more| n.* += more;
@@ -233,6 +235,7 @@ pub const Counts = struct {
         const f = c.failed;
         try w.print("{d} failed here, {d} blocked (items {d}, bodies {d}, flow {d})\n", .{ f.get(.code), f.get(.items) + f.get(.bodies) + f.get(.flow), f.get(.items), f.get(.bodies), f.get(.flow) });
         if (c.compile_time != 0) try w.print("{d} functions not scored: they run only at compile time\n", .{c.compile_time});
+        if (c.panicking != 0) try w.print("{d} functions not scored: a constant in them panics, and only a program that calls an inline function has them\n", .{c.panicking});
         if (c.offered != 0) try w.print("{d} functions not scored: they offer an operation of one processor to other crates\n", .{c.offered});
     }
 };
@@ -271,6 +274,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         counts.total = coverage.done.items.len + coverage.failures.items.len;
         counts.offered = coverage.offered;
         counts.compile_time = coverage.compile_time;
+        counts.panicking = coverage.panicking;
         const spent = try a.alloc(Spent, coverage.spent.items.len);
         for (spent, coverage.spent.items) |*to, from| to.* = .{ .def = from.def, .rung = .code, .instructions = from.instructions };
         try keys.dearest(keep, a, &r.costs, spent);
@@ -285,7 +289,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
             } else {
                 const mark: ledger.Mark = if (f.step == .code) .of(f.state) else .blocked;
                 // Glue and shims belong to no crate, so they have no path that another run could find.
-                slot.value_ptr.* = if (f.def.crate < db.crates.len) try keys.row(keep, f.def, .code, mark, reason, null) else .{
+                slot.value_ptr.* = if (!f.def.isMade()) try keys.row(keep, f.def, .code, mark, reason, null) else .{
                     .key = std.hash.Wyhash.hash(0, reason),
                     .rung = .code,
                     .mark = mark,
@@ -293,12 +297,12 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
                     .detail = "in a function that the compiler makes",
                 };
             }
-            if (stage != .score) try r.count(keep, reason);
+            try r.count(keep, reason);
         }
         try r.rows.bad.appendSlice(keep, rows.values());
         const ok = r.rows.ok.getPtr(.code);
         try ok.ensureUnusedCapacity(keep, coverage.done.items.len);
-        for (coverage.done.items) |d| if (d.crate < db.crates.len) ok.appendAssumeCapacity(try keys.of(d));
+        for (coverage.done.items) |d| if (!d.isMade()) ok.appendAssumeCapacity(try keys.of(d));
         if (first and r.name_faults != 0) try r.whole(keep, .code, .blocked, "blocked by names");
         if (r.name_faults == 0 and r.resolved != r.total) return error.UnreportedPath;
     }
@@ -382,4 +386,29 @@ test "rust.mono code rung scores shared demands once in a package" {
     // The body rung refused it, so it is not a failure of this one.
     try t.expect(std.mem.indexOf(u8, out.written(), "0 failed here, 1 blocked (items 0, bodies 1, flow 0)") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "blocked by bodies: ") != null);
+}
+
+test "rust.ladder a rung has the faults of those before it" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\npath = \"root.rs\"\n" });
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const bodies = [_]S{ "bodies", "flow", "code" };
+    for ([_]struct { S, S, []const S }{
+        // Nothing asks for an instance of it.
+        .{ "pub fn never<T>() -> i32 { false }", "mismatched_types", &bodies },
+        .{ "trait Tr {} pub struct X; impl Tr for X {} impl Tr for X {}", "E0119", &(.{"items"} ++ bodies) },
+    }) |row| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data = row[0] });
+        for (row[2]) |rung| {
+            var out = std.Io.Writer.Allocating.init(a);
+            errdefer std.debug.print("{s}: {s}", .{ rung, out.written() });
+            try t.expectEqual(1, try @import("mod.zig").command(a, t.io, &.{ root, try std.fmt.allocPrint(a, "--rung={s}", .{rung}), "--jobs=1", "--failures" }, &out.writer));
+            try t.expect(std.mem.indexOf(u8, out.written(), row[1]) != null);
+        }
+    }
 }

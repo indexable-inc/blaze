@@ -22,6 +22,7 @@ test "rust.body method forwarding through fields" {
     const wide = "#[lang=\"arbitrary_int\"] trait Ai{} trait Shown{fn fmt(&self)->u8;} trait Debug{fn fmt(&self)->u16;} impl<T:Ai> Debug for T{fn fmt(&self)->u16{0}} struct M; impl Shown for M{fn fmt(&self)->u8{0}} fn shown()->impl Shown{M} ";
     const infers = "fn id<T>(t:T)->T{t} trait Tw<X=u8>{fn w()->X;} impl Tw for u16{fn w()->u8{1}} impl Tw<u32> for u16{fn w()->u32{1}} ";
     const record = "struct M; struct R<X>{v:X} trait Mk{type O; fn g()->Self::O;} ";
+    const held_self = "trait Ar{type A;} trait To{fn to(&self)->u8;} struct G; enum Ag{X(u8),Y} impl Ar for G{type A=Ag;} struct H; struct Ah{v:u8} impl Ar for H{type A=Ah;} ";
     const option = "enum O<T>{N,S(T)} type A<T>=O<T>; ";
     const both = "struct M; impl M{fn s(&self)->u8{0} fn m(&mut self)->u8{0}} impl<X> [X]{fn s(&self)->u8{0}} impl<X,const N:usize> [X;N]{fn a(&self)->u8{0}} impl u8{fn v(self)->u8{0}} " ++
         "trait T{fn s(&self)->u16{1} fn m(&self)->u16{1} fn a(&self)->u16{1} fn v(&self)->u16{1}} impl T for M{} impl T for [u8]{} impl T for [u8;3]{} impl T for u8{} ";
@@ -53,6 +54,8 @@ test "rust.body method forwarding through fields" {
         .{ option ++ "fn f(s:O<u8>)->u8{match s{A::S::<u8>(x)=>x,_=>0}}", .other },
         .{ option ++ "impl O<u8>{fn f(s:O<u8>)->u8{match s{Self::S::<u8>(x)=>x,_=>0}}}", .other },
         .{ record ++ "impl Mk for M{type O=R<u8>; fn g()->R<u8>{Self::O{v:1}}}", null },
+        .{ held_self ++ "impl To for <G as Ar>::A{fn to(&self)->u8{match self{Self::X(x)=>*x,Self::Y=>0}}}", null },
+        .{ held_self ++ "impl To for <H as Ar>::A{fn to(&self)->u8{let Self{v}=self; let n=Self{v:1}; n.v}}", null },
         .{ record ++ "impl Mk for M{type O=R<u8>; fn g()->R<u8>{<M as Mk>::O{v:true}}}", .mismatched_types },
         .{ record ++ "impl Mk for M{type O=R<u8>; fn g()->R<u8>{loop{}}} fn g<X:Mk<O=R<u8>>>()->R<u8>{X::O{v:1}}", null },
         .{ wide ++ "fn g()->u8{shown().fmt()}", null },
@@ -96,6 +99,16 @@ test "rust.body method forwarding through fields" {
         .{ "trait A{fn pick(self,v:Self)->Self;} impl A for u8{fn pick(self,v:u8)->u8{v}} impl A for u32{fn pick(self,v:u32)->u32{v}} fn g(v:u8)->u8{let x=1;x.pick(v)}", null },
         .{ "trait A{fn pick(self,v:Self)->Self;} impl A for f32{fn pick(self,v:f32)->f32{v}} fn g(v:f32){let x=1.0;let _=x.pick(v);}", null },
         .{ "trait A{fn pick(self,v:Self)->Self;} impl A for f32{fn pick(self,v:f32)->f32{v}} fn g(v:u8)->u8{let x=1;x.pick(v)}", .no_method },
+        // What an opaque type's associated type yields is what its own bound says: zip loops over one so.
+        .{ "trait I{type X; fn n(&mut self)->Self::X;} trait E{type X; type J:I<X=Self::X>; fn i(self)->Self::J;} impl I for u8{type X=(u8,u16); fn n(&mut self)->(u8,u16){(1,2)}} impl<T:I> E for T{type X=T::X; type J=T; fn i(self)->T{self}} fn o()->impl E<X=(u8,u16)>{1u8} fn g()->u8{let mut j=o().i(); let (a,b)=j.n(); a}", null },
+        .{ "trait I{type X; fn n(&mut self)->Self::X;} trait E{type X; type J:I<X=Self::X>; fn i(self)->Self::J;} impl I for u8{type X=(u8,u16); fn n(&mut self)->(u8,u16){(1,2)}} impl<T:I> E for T{type X=T::X; type J=T; fn i(self)->T{self}} fn o()->impl E<X=(u8,u16)>{1u8} fn g()->u8{let mut j=o().i(); let (a,b)=j.n(); b}", .mismatched_types },
+        .{ "trait I{type X; fn n(&mut self)->Self::X;} trait E{type X; type J:I<X=Self::X>; fn i(self)->Self::J;} impl I for u8{type X=(u8,u16); fn n(&mut self)->(u8,u16){(1,2)}} impl<T:I> E for T{type X=T::X; type J=T; fn i(self)->T{self}} fn o()->impl E<X=(u8,u16)>{1u8} fn g<R:M>(r:R)->u8{let mut j=o().i(); let (a,b)=j.n(); a} trait M{}", null },
+        // A bound on what another bound says is a parameter: borsh reads `Box<T>` so.
+        .{ "trait A{type X;} trait B{fn b()->u8;} fn g<T:A<X=U>,U>()->u8 where T::X:B{T::X::b()}", null },
+        .{ "trait A{type X;} trait B{fn b()->u8;} fn g<T:A<X=U>,U>()->u8 where T::X:B{U::b()}", null },
+        .{ "trait A{type X;} trait B{fn b(&self)->u8;} fn g<T:A<X=U>,U>(u:U)->u8 where T::X:B{u.b()}", null },
+        .{ "trait A{type X;} trait B{fn b()->u8;} fn g<T:A<X=U>,U:B>()->u8{T::X::b()}", null },
+        .{ "trait A{type X;} trait B{fn b()->u8;} fn g<T:A<X=U>,U,V:A>()->u8 where V::X:B{T::X::b()}", .no_method },
         .{ "trait A{const V:Self;} fn g<T:A>()->T{T::V}", null },
         .{ "trait A{const V:Self;} fn g<T>()->T{T::V}", .no_method },
         .{ "struct X; trait A{fn hit(&self);} trait B{fn hit(&self);} impl A for X{fn hit(&self){}} impl B for X{fn hit(&self){}} fn g(x:X){x.hit()}", .ambiguous_method },
@@ -142,9 +155,9 @@ test "rust.body method forwarding through fields" {
         .{ glob ++ "use m::p::*; fn g(x:&M){x.b();x.c()}", null },
         .{ glob ++ "use m::B as _; fn g(x:&M){x.b();x.c()}", .no_method },
         .{ "struct M; fn g(x:&M){struct G{a:u8} impl G{fn n(&self)->u8{self.a}} let g=G{a:1};g.n();}", null },
-        .{ "struct M; fn g(x:&M){mod q{pub struct G{a:u8}} let g=q::G{a:1};}", .private },
+        .{ "struct M; fn g(x:&M){mod q{pub struct G{a:u8}} let g=q::G{a:1};}", .private_member },
         .{ "mod q{pub union G{pub a:u8,b:u8}} fn g(){let g=q::G{a:1};}", null },
-        .{ "mod q{pub union G{pub a:u8,b:u8}} fn g(){let g=q::G{b:1};}", .private },
+        .{ "mod q{pub union G{pub a:u8,b:u8}} fn g(){let g=q::G{b:1};}", .private_member },
         .{ held ++ "fn g(x:m::W<Row>)->u8{x.v}", null },
         .{ held ++ "fn g(x:m::W<u8>)->u8{x.v}", .private },
         .{ held ++ "fn g(x:m::W<Row>)->u8{x.w}", .no_field },

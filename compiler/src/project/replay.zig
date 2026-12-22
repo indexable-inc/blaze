@@ -21,7 +21,12 @@ fn storeOf(a: A, io: Io, home: S) !?host.images.Store {
 
 /// The programs of the store that a plan asked for. While they are the same, so are the outputs that it got.
 pub const Uses = struct {
-    programs: []const struct { id: [32]u8, by: ?host.images.Compiler } = &.{},
+    programs: []const struct {
+        id: [32]u8,
+        by: ?host.images.Compiler,
+        /// It is there, and what it said is not.
+        without_output: bool = false,
+    } = &.{},
     /// Set when a program was there and its output was not: then any later run can bring it.
     unsettled: ?S = null,
 
@@ -31,7 +36,11 @@ pub const Uses = struct {
 
     fn same(self: Uses, a: A, store: host.images.Store) !bool {
         if (self.unsettled) |text| if (!std.mem.eql(u8, text, try store.readyText(a))) return false;
-        for (self.programs) |p| if (!std.meta.eql(p.by, try store.compiled(a, p.id))) return false;
+        for (self.programs) |p| {
+            if (!std.meta.eql(p.by, try store.compiled(a, p.id))) return false;
+            // A script was named by what it asks its macros, as nothing had answered.
+            if (p.by == null and try store.answers(a, p.id) != null) return false;
+        }
         return true;
     }
 };
@@ -80,16 +89,18 @@ pub fn homes(a: A, published: Place, own: ?Place) ![]const S {
 
 /// What runs the macros that `units` call. An answer holds the text of the crate that asked, so it lies where the
 /// outputs of that crate do.
-pub fn expanders(a: A, published: Place, own: ?Place, base: S, units: []const Unit, ids: []const ?[32]u8, why: []const S) !*const host.expander.Macros {
+pub fn expanders(a: A, published: Place, own: ?Place, base: S, units: []const Unit, ids: []const ?[32]u8, why: []const S, given: ?*host.expander.Macros.Given) !*const host.expander.Macros {
     const shared = try a.create(host.expander.Macros);
     shared.* = try .stored(a, published.store, published.records, ids);
     shared.why = why;
+    shared.given = given;
     const p = own orelse return shared;
     const mine = try a.alloc(bool, units.len);
     for (units, mine) |unit, *yes| yes.* = !isPublished(published.store, base, unit);
     const macros = try a.create(host.expander.Macros);
     macros.* = try .stored(a, p.store, p.records, ids);
     macros.why = why;
+    macros.given = given;
     macros.published = published.store;
     shared.own = .{ .macros = macros, .units = mine };
     return shared;
@@ -121,8 +132,12 @@ pub const Replay = struct {
             a: A,
             store: host.images.Store,
 
-            pub fn image(s: @This(), units: []const Unit, index: usize, keys: []const [32]u8, _: []const ?host.Output) !?host.Image {
-                return s.store.image(s.a, units, index, keys[index]);
+            pub fn image(s: @This(), units: []const Unit, index: usize, before: host.Cache.Before) !?host.Image {
+                return s.store.image(s.a, units, index, before.keys[index], before.outputs);
+            }
+
+            pub fn answers(s: @This(), _: []const Unit, _: usize, asks: [32]u8, _: host.Cache.Before) !?[32]u8 {
+                return s.store.answers(s.a, asks);
             }
 
             pub fn refused(_: @This(), _: usize, err: anyerror) !void {
@@ -131,7 +146,7 @@ pub const Replay = struct {
         };
         const found = try self.cache.collect(a, plan.units, plan.needed, Supply{ .a = a, .store = self.store });
         plan.scripts = found.outputs;
-        plan.macros = try expanders(a, self.place(), null, try front.pinned(a), plan.units, found.macros, &.{});
+        plan.macros = try expanders(a, self.place(), null, try front.pinned(a), plan.units, found.macros, &.{}, null);
         return self.used(a, found);
     }
 
@@ -141,8 +156,9 @@ pub const Replay = struct {
         var unsettled = false;
         for (found.scripts, found.outputs) |script, output| if (script) |id| {
             const by = try self.store.compiled(a, id);
-            try programs.append(a, .{ .id = id, .by = by });
-            unsettled = unsettled or (by != null and output == null);
+            const without_output = by != null and output == null;
+            try programs.append(a, .{ .id = id, .by = by, .without_output = without_output });
+            unsettled = unsettled or without_output;
         };
         for (found.macros) |crate| if (crate) |digest| {
             const id = host.images.macroProgram(digest);

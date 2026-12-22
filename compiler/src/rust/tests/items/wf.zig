@@ -107,6 +107,18 @@ test "rust.items a type names each lifetime of an associated type" {
     for (cases) |case| try table(&.{.{ try std.mem.concat(std.heap.page_allocator, u8, &.{ more, case[0] }), case[1] }});
 }
 
+// Every row was run through rustc. windows-implement writes `T<>`.
+test "rust.items an empty argument list is none" {
+    try table(&.{
+        .{ "trait Has{type O;} fn f<T:Has<>>(x:T<>,y:u8<>,z:T<>::O<>,w:<T<> as Has<>>::O<>)->u8<>{loop{}}", null },
+        .{ "struct Uu;impl Uu<>{fn f(x:Self<>)->Self<>{x}}", null },
+        .{ "struct Vv<T>(T);fn f(x:Vv<>){}", "E0107" },
+        .{ "fn f<T>(x:T<u8>){}", "E0109" },
+        .{ "fn f(x:u8<'static>){}", "E0109" },
+        .{ "struct Uu;impl Uu{fn f(x:Self<u8>){}}", "E0109" },
+    });
+}
+
 test "rust.items a method of an impl serves wherever the trait's is called" {
     const more = "struct Co<'a,T>(&'a T); struct In<'a>(&'a mut &'a u8,fn(&'a u8)->&'a u8); struct W<'a>(&'a u8); trait P{type V;} trait Mk<'a>{type V;} #[lang=\"send\"] unsafe auto trait Send{} enum Option<T>{None,Some(T)} ";
     // Every verdict is rustc's, and every code but the one for `+'static`, which it calls E0477.
@@ -163,6 +175,11 @@ test "rust.items a method of an impl serves wherever the trait's is called" {
         .{ "trait D{type O;fn m(self)->Self::O;} struct S<X>(X); struct M<'o,X>(&'o mut S<X>); impl<'o,X:'o> D for M<'o,X>{type O=&'o mut S<X>;fn m(self)->&'o mut S<X>{loop{}}}", null },
         .{ "struct C; impl C{const M:usize=1;} struct S<X>{a:&'static [u8;C::M],p:X}", null },
         .{ "struct S<X>{a:&'static [X;1]}", "E0310" },
+        // What the fields of a type need counts for whoever names it, also through types that hold each other.
+        .{ "struct S<X>{a:C<'static,X>} struct C<'a,X>{a:E<'a,X>} struct E<'a,X>{a:&'a X}", "E0310" },
+        .{ "struct S<X>{a:C<'static,X>} struct C<'a,X>{a:&'a E<'a,X>} struct E<'a,X>{a:&'a C<'a,X>,b:&'a X}", "E0310" },
+        .{ "struct S<'b,X>{a:C<'b,X>} struct C<'a,X>{a:&'a E<'a,X>} struct E<'a,X>{a:&'a C<'a,X>,b:&'a X}", null },
+        .{ "struct S<X>{a:C<'static,X>} struct C<'a,X>{a:&'a u8,b:X}", null },
         .{ "trait Y<'a>:'static{} trait N<X:'static>{} impl<X:for<'a> Y<'a>> N<X> for u8{}", null },
         .{ "trait Y<'a>{} trait N<X:'static>{} impl<X:for<'a> Y<'a>> N<X> for u8{}", "E0310" },
         .{ "trait Y<'a>:'a{} trait N<X:'static>{} impl<X:for<'a> Y<'a>> N<X> for u8{}", null },
@@ -172,6 +189,8 @@ test "rust.items a method of an impl serves wherever the trait's is called" {
         .{ "trait T{fn m<A,B>(a:A,b:B);} impl T for u8{fn m<A,B>(a:B,b:A){}}", "E0053" },
         .{ "trait T{fn m<const I:u8>();} impl T for u8{fn m<const I:usize>(){}}", "E0053" },
         .{ "type Byte=u8; trait T{fn m<const I:u8>();} impl T for u8{fn m<const J:Byte>(){}}", null },
+        .{ "trait T{fn m<A>();} impl T for u8{fn m<const I:u8>(){}}", "E0053" },
+        .{ "trait T{} trait U{fn m()->dyn T;} fn m()->dyn T{loop{}}", "E0746" },
     };
     inline for (cases) |case| try table(&.{.{ more ++ case[0], case[1] }});
 }

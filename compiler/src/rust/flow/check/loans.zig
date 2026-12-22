@@ -46,6 +46,14 @@ const Loan = struct {
     kind: g.BorrowKind,
     region: Node,
     origin: Origin,
+    /// The local that the reference is first put into.
+    holder: g.Local,
+    /// A closure or an `async` block captures it.
+    captured: bool = false,
+    /// Its closure alone may use the place, though the place could not be borrowed as `&mut` by name.
+    unique: bool,
+    /// The event that starts it.
+    issue: u32 = none,
     /// The next two-phase loan of the same temporary.
     next: u32 = none,
 };
@@ -63,6 +71,8 @@ const Event = struct {
     cut: bool = false,
     /// A drop that an assignment to the same place follows.
     replaced: bool = false,
+    /// The borrow of a `unique` loan that a closure captures.
+    capture: bool = false,
     /// A drop of what the local itself owns.
     owned: bool = false,
     use_ends: bool = false,
@@ -128,33 +138,52 @@ const Totals = struct {
 const Block = struct { pred: u32 = none, first: u32 = 0, end: u32 = 0, edges: u32 = 0, edges_end: u32 = 0, seen: bool = false, queued: bool = false };
 const Slot = struct { local: g.Local, nodes: g.Range };
 
-const Set = struct {
-    words: []u64 = &.{},
-
-    fn has(b: Set, i: usize) bool {
-        return b.words[i / 64] >> @truncate(i) & 1 != 0;
+const Bits = extern struct {
+    x: u64 = 0,
+    pub fn join(b: *Bits, other: Bits) bool {
+        const old = b.x;
+        b.x |= other.x;
+        return b.x != old;
     }
+};
+const Grid = @import("../states.zig").States(Bits);
+/// Bits of a row, or without one of the state. They start at a word.
+const Set = struct {
+    of: *Grid,
+    row: ?usize = null,
+    base: usize = 0,
+    /// In words.
+    len: usize,
+
+    fn word(b: Set, i: usize) u64 {
+        return (if (b.row) |row| b.of.read(row, b.base + i) else b.of.get(b.base + i)).x;
+    }
+    fn has(b: Set, i: usize) bool {
+        return b.word(i / 64) >> @truncate(i) & 1 != 0;
+    }
+    /// Of the state only.
     fn put(b: Set, i: usize, on: bool) void {
-        const bit = @as(u64, 1) << @truncate(i);
-        if (on) b.words[i / 64] |= bit else b.words[i / 64] &= ~bit;
+        if (b.has(i) != on) b.of.at(b.base + i / 64).x ^= @as(u64, 1) << @truncate(i);
     }
     fn iterate(b: Set) Iterator {
-        return .{ .words = b.words, .word = if (b.words.len == 0) 0 else b.words[0] };
+        return .{ .set = b };
     }
 };
 /// Looks at each word once, so clearing a bit that it gave is safe.
 const Iterator = struct {
-    words: []const u64,
-    word: u64,
+    set: Set,
+    word: u64 = 0,
+    /// Of the next word.
     at: usize = 0,
     fn next(it: *Iterator) ?u32 {
         while (it.word == 0) {
+            it.at = it.set.of.after(it.set.row, it.set.base + it.at) - it.set.base;
+            if (it.at >= it.set.len) return null;
+            it.word = it.set.word(it.at);
             it.at += 1;
-            if (it.at >= it.words.len) return null;
-            it.word = it.words[it.at];
         }
         defer it.word &= it.word - 1;
-        return @intCast(64 * it.at + @ctz(it.word));
+        return @intCast(64 * (it.at - 1) + @ctz(it.word));
     }
 };
 fn join(to: []u64, from: []const u64) bool {
@@ -197,7 +226,10 @@ fn Analysis(comptime Q: type) type {
         /// Set inclusions by source.
         heads: []u32 = &.{},
         flows: std.ArrayList(Link) = .empty,
+        /// The nodes behind each source that `leads` was asked about, one bit each, until `flows` grows.
+        behind: IdMap(Node, []u64) = .empty,
         places: std.ArrayList(Origin) = .empty,
+        /// The caller's lifetimes that reach each node, and in the last bit whether any loan does.
         sets: []u64 = &.{},
         width: usize = 0,
         queued: []bool = &.{},
@@ -213,6 +245,10 @@ fn Analysis(comptime Q: type) type {
         // Which loans hold where. A slot is a local that can be used, or one that can be ended.
 
         slots: std.ArrayList(Slot) = .empty,
+        /// By local, then by local that a drop ends.
+        kinds: std.ArrayList(Slot) = .empty,
+        /// How many nodes there are once `layout` has run: the rows of every table by node.
+        sized: u32 = 0,
         nodes: std.ArrayList(Node) = .empty,
         used: []u32 = &.{},
         dropped: []u32 = &.{},
@@ -221,11 +257,11 @@ fn Analysis(comptime Q: type) type {
         /// Drop slots start here.
         drops: u32 = 0,
         /// The slots live at the start of each block.
-        entries: []u64 = &.{},
+        entries: *Grid = undefined,
         order: std.ArrayList(u32) = .empty,
-        words: usize = 0,
-        rows: []u64 = &.{},
-        pinned: Set = .{},
+        /// The loans of each node, then of each slot, then those that the caller could keep.
+        held: *Grid = undefined,
+        pinned: Set = undefined,
         /// The first two-phase loan of each temporary.
         reserved: []u32 = &.{},
         /// The loans at or below each path.
@@ -238,11 +274,13 @@ fn Analysis(comptime Q: type) type {
 
         /// Live locals that hold each loan. The caller counts as one.
         holders: []u32 = &.{},
-        on: Set = .{},
-        ending: Set = .{},
-        full: Set = .{},
-        scope: Set = .{},
-        active: Set = .{},
+        on: []bool = &.{},
+        ending: []bool = &.{},
+        /// Slots that the block set in either.
+        lit: std.ArrayList(u32) = .empty,
+        full: Set = undefined,
+        scope: Set = undefined,
+        active: Set = undefined,
         off: std.ArrayList(u32) = .empty,
         lost: std.ArrayList(u32) = .empty,
         /// Null until the scopes are known.
@@ -389,9 +427,12 @@ fn Analysis(comptime Q: type) type {
                 .kind = kind,
                 .region = s.c.borrows[at] orelse return error.GapBorrowType,
                 .origin = s.at,
+                .holder = dest.local,
+                .unique = kind == .unique_capture or kind == .mutable and !s.b.locals[@backingInt(p.local)].mutable,
                 .next = if (kind == .two_phase) first.* else none,
             });
             if (kind == .two_phase) first.* = id;
+            s.loans.items[id].issue = @intCast(s.events.items.len);
             _ = try s.append(p, .issue, id);
         }
 
@@ -409,7 +450,31 @@ fn Analysis(comptime Q: type) type {
                     try s.read(v.lhs);
                     try s.read(v.rhs);
                 },
-                .aggregate => |v| for (s.b.operands[v.fields.start..][0..v.fields.len]) |op| try s.read(op),
+                .aggregate => |v| {
+                    const parts = s.b.operands[v.fields.start..][0..v.fields.len];
+                    for (parts) |op| try s.read(op);
+                    switch (v.kind) {
+                        // The borrows for it are the last ones made, in the order of the captures.
+                        .closure, .coroutine => {
+                            var i = parts.len;
+                            var left = s.loans.items;
+                            while (i > 0 and left.len > 0) {
+                                i -= 1;
+                                const loan = &left[left.len - 1];
+                                const from = switch (parts[i]) {
+                                    .copy, .move => |p| p.local,
+                                    .constant => continue,
+                                };
+                                if (from != loan.holder) continue;
+                                loan.captured = true;
+                                // Its access comes just before its issue.
+                                if (loan.unique) s.events.items[loan.issue - 1].capture = true;
+                                left.len -= 1;
+                            }
+                        },
+                        else => {},
+                    }
+                },
             }
             try s.replace(dest);
         }
@@ -548,21 +613,13 @@ fn Analysis(comptime Q: type) type {
             return s.sets[@as(usize, n) * s.width ..][0..s.width];
         }
         fn prepare(s: *S) !void {
-            s.width = (s.loans.items.len + s.c.rigid.items.len + 63) / 64;
-            s.heads = try s.a.alloc(u32, s.c.nodes);
+            s.heads = try s.a.alloc(u32, s.sized);
             @memset(s.heads, none);
-            s.queued = try s.a.alloc(bool, s.c.nodes);
+            s.queued = try s.a.alloc(bool, s.sized);
             @memset(s.queued, false);
-            try s.restart(true);
-        }
-        fn restart(s: *S, guesses: bool) !void {
-            const size = try std.math.mul(usize, s.width, s.c.nodes);
-            // One loan per word of a large body: refuse before it turns quadratic.
-            if (size > 1 << 23) return error.GapLoanCount;
-            s.sets = try s.a.alloc(u64, size);
+            s.width = (s.c.rigid.items.len + 64) / 64;
+            s.sets = try s.a.alloc(u64, try std.math.mul(usize, s.width, s.sized));
             @memset(s.sets, 0);
-            for (s.loans.items, 0..) |loan, i| if (guesses or loan.region != constrain.unknown) try s.start(loan.region, i);
-            for (s.c.rigid.items, s.loans.items.len..) |r, i| try s.start(r.node, i);
         }
         fn start(s: *S, n: Node, bit: usize) !void {
             s.set(n)[bit / 64] |= @as(u64, 1) << @truncate(bit);
@@ -574,24 +631,21 @@ fn Analysis(comptime Q: type) type {
             try s.work.append(s.a, n);
         }
 
-        /// Sets only grow, so later constraints continue from the earlier ones.
         fn add(s: *S, edges: []const constrain.Edge) !void {
+            s.behind.clearRetainingCapacity();
             for (edges) |e| {
                 try s.flows.append(s.a, .{ .to = e.to, .next = s.heads[e.from], .guess = e.guess or e.from == constrain.unknown or e.to == constrain.unknown });
                 try s.places.append(s.a, e.at);
                 s.heads[e.from] = @intCast(s.flows.items.len - 1);
-                try s.wake(e.from);
             }
-            try s.spread(true);
         }
-        fn spread(s: *S, guesses: bool) !void {
+        fn spread(s: *S) !void {
             while (s.work.pop()) |n| {
                 s.queued[n] = false;
                 var next = s.heads[n];
                 while (next != none) {
                     const link = s.flows.items[next];
                     next = link.next;
-                    if (link.guess and !guesses) continue;
                     if (join(s.set(link.to), s.set(n))) try s.wake(link.to);
                 }
             }
@@ -642,7 +696,7 @@ fn Analysis(comptime Q: type) type {
         /// The last link of a way from one node to another that needs no guess.
         fn proven(s: *S, from: Node, to: Node) !?u32 {
             if (s.came.len == 0) {
-                s.came = try s.a.alloc(u32, s.c.nodes);
+                s.came = try s.a.alloc(u32, s.sized);
                 @memset(s.came, none);
             }
             // The next walk needs it as it was, without a look at every node.
@@ -665,6 +719,28 @@ fn Analysis(comptime Q: type) type {
             }
             return null;
         }
+        /// Whether `proven` has an answer. One walk answers for every target.
+        fn leads(s: *S, from: Node, to: Node) !bool {
+            const known = try s.behind.getOrPut(s.a, from);
+            if (!known.found_existing) {
+                const seen = try s.a.alloc(u64, (s.sized + 63) / 64);
+                @memset(seen, 0);
+                known.value_ptr.* = seen;
+                std.debug.assert(s.work.items.len == 0);
+                try s.work.append(s.a, from);
+                while (s.work.pop()) |n| {
+                    var next = s.heads[n];
+                    while (next != none) : (next = s.flows.items[next].next) {
+                        const m = s.flows.items[next].to;
+                        const bit = @as(u64, 1) << @truncate(m);
+                        if (m == from or seen[m / 64] & bit != 0 or s.flows.items[next].guess) continue;
+                        seen[m / 64] |= bit;
+                        try s.work.append(s.a, m);
+                    }
+                }
+            }
+            return known.value_ptr.*[to / 64] >> @truncate(to) & 1 != 0;
+        }
         const Part = union(enum) { rigid: usize, node: Node };
         fn promise(s: *S, i: usize) []u64 {
             return s.promised[i * s.span ..][0..s.span];
@@ -686,19 +762,19 @@ fn Analysis(comptime Q: type) type {
         /// outlive it also reaches it, the projection that holds it included, so `contents` cannot tell.
         fn sameAs(s: *S, n: Node, i: usize, above: usize) error{OutOfMemory}!bool {
             const got = s.set(n);
-            for (s.c.rigid.items, s.loans.items.len.., 0..) |r, bit, k| {
-                if (r.subject != null or r.args != null or r.placeholder or got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
-                if (try s.outlives(k, i, above + 1) and try s.proven(n, r.node) != null) return true;
+            for (s.c.rigid.items, 0..) |r, k| {
+                if (r.subject != null or r.args != null or r.placeholder or got[k / 64] >> @truncate(k) & 1 == 0) continue;
+                if (try s.outlives(k, i, above + 1) and try s.leads(n, r.node)) return true;
             }
             return false;
         }
         /// Whether all that reaches `n` outlives rigid `i`. That `j` does is what is asked.
         fn contents(s: *S, n: Node, j: usize, i: usize, above: usize) error{OutOfMemory}!bool {
             const got = s.set(n);
-            const loans = s.loans.items.len;
-            for (0..loans + s.c.rigid.items.len) |bit| {
-                if (got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
-                if (bit < loans or bit == loans + j or !try s.outlives(bit - loans, i, above + 1)) return false;
+            const loan = s.c.rigid.items.len;
+            for (0..loan + 1) |k| {
+                if (got[k / 64] >> @truncate(k) & 1 == 0) continue;
+                if (k == loan or k == j or !try s.outlives(k, i, above + 1)) return false;
             }
             return true;
         }
@@ -708,7 +784,7 @@ fn Analysis(comptime Q: type) type {
             if (s.c.own_hidden.len == 0) return false;
             const rigid = s.c.rigid.items;
             const x = try s.outside(from) orelse try s.outside(try s.longest(from) orelse return false) orelse return false;
-            const sure = try s.proven(rigid[from].node, if (to == rigid.len) constrain.static else rigid[to].node) != null;
+            const sure = try s.leads(rigid[from].node, if (to == rigid.len) constrain.static else rigid[to].node);
             if (try s.outside(to)) |y| {
                 try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
                 return true;
@@ -767,7 +843,7 @@ fn Analysis(comptime Q: type) type {
                 const n = k.re_infer.id;
                 if (n == constrain.static) return .re_static;
                 for (w.s.c.rigid.items, 0..) |r, i| {
-                    if (r.subject != null or r.node != n and (try w.s.proven(n, r.node) == null or try w.s.proven(r.node, n) == null)) continue;
+                    if (r.subject != null or r.node != n and (!try w.s.leads(n, r.node) or !try w.s.leads(r.node, n))) continue;
                     const e = try w.s.outside(i) orelse continue;
                     return w.ts.make(.{ .re_infer = .{ .id = e.code() orelse continue } });
                 }
@@ -780,10 +856,8 @@ fn Analysis(comptime Q: type) type {
         fn follows(s: *S, j: usize, got: []const u64) !bool {
             const rigid = s.c.rigid.items;
             if (rigid[j].subject == null) return false;
-            const loans = s.loans.items.len;
             for (rigid, 0..) |r, k| {
-                const bit = loans + k;
-                if (r.subject == null and got[bit / 64] >> @truncate(bit) & 1 != 0 and try s.outlives(j, k, 0)) return true;
+                if (r.subject == null and got[k / 64] >> @truncate(k) & 1 != 0 and try s.outlives(j, k, 0)) return true;
             }
             return false;
         }
@@ -791,12 +865,10 @@ fn Analysis(comptime Q: type) type {
         /// Whether each lifetime of the caller got only what may outlive it.
         fn holdsAll(s: *S) !bool {
             const rigid = s.c.rigid.items;
-            const loans = s.loans.items.len;
             for (0..rigid.len + 1) |i| {
                 const got = s.set(if (i == rigid.len) constrain.static else rigid[i].node);
                 for (0..rigid.len) |j| {
-                    const bit = loans + j;
-                    if (got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
+                    if (got[j / 64] >> @truncate(j) & 1 == 0) continue;
                     if (try s.outlives(j, i, 0)) continue;
                     if (try s.follows(j, got)) continue;
                     if (try s.owe(j, i)) continue;
@@ -812,17 +884,16 @@ fn Analysis(comptime Q: type) type {
             if (last == 0) return true;
             const mask = try s.a.alloc(u64, s.width);
             @memset(mask, 0);
-            for (rigid, loans..) |r, bit| if (r.placeholder) {
+            for (rigid, 0..) |r, bit| if (r.placeholder) {
                 mask[bit / 64] |= @as(u64, 1) << @truncate(bit);
             };
             var next: usize = 0;
             for (0..rigid[last - 1].node) |n| {
                 while (rigid[next].node <= n) : (next += 1) if (rigid[next].placeholder) {
-                    const bit = loans + next;
-                    mask[bit / 64] &= ~(@as(u64, 1) << @truncate(bit));
+                    mask[next / 64] &= ~(@as(u64, 1) << @truncate(next));
                 };
                 for (s.set(@intCast(n)), mask, 0..) |word, m, i| if (word & m != 0) {
-                    const r = rigid[i * 64 + @ctz(word & m) - loans];
+                    const r = rigid[i * 64 + @ctz(word & m)];
                     if (r.strict) try s.blame(.lifetime, r.node, @intCast(n));
                     return false;
                 };
@@ -833,7 +904,6 @@ fn Analysis(comptime Q: type) type {
         /// Whether one lifetime of the choice, or `'static`, is outlived by all that reaches the node.
         fn chooses(s: *S, x: constrain.Choice) !bool {
             const rigid = s.c.rigid.items;
-            const loans = s.loans.items.len;
             const got = s.set(x.node);
             var worst: ?usize = null;
             next: for (0..x.from.len + 1) |i| {
@@ -841,8 +911,7 @@ fn Analysis(comptime Q: type) type {
                     if (r.node == x.from[i]) break j;
                 } else if (x.from[i] == constrain.static) rigid.len else continue;
                 for (0..rigid.len) |j| {
-                    const bit = loans + j;
-                    if (got[bit / 64] >> @truncate(bit) & 1 == 0 or try s.outlives(j, to, 0)) continue;
+                    if (got[j / 64] >> @truncate(j) & 1 == 0 or try s.outlives(j, to, 0)) continue;
                     worst = j;
                     continue :next;
                 }
@@ -864,29 +933,36 @@ fn Analysis(comptime Q: type) type {
                 entry.value_ptr.* = seen.items;
             };
         }
-        fn arrange(s: *S) !void {
-            s.words = (s.loans.items.len + 63) / 64;
-            const n = s.b.locals.len;
-            s.used = try s.a.alloc(u32, n);
-            s.dropped = try s.a.alloc(u32, n);
-            @memset(s.used, none);
-            @memset(s.dropped, none);
+        /// The nodes that each local keeps, and those that its drop does. To ask for them can make nodes and edges, so
+        /// it comes before every table by node.
+        fn layout(s: *S) !void {
+            if (s.loans.items.len == 0 or s.refusal != null) return;
             for (s.c.locals, 0..) |t, l| {
                 const from = s.nodes.items.len;
                 // The caller chooses what it does with the result.
                 for (try if (l == 0) s.c.all(t) else s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
-                try s.slot(&s.used[l], @fromBackingInt(@as(u32, @intCast(l))), from);
+                try s.lasts(@fromBackingInt(@as(u32, @intCast(l))), from);
             }
-            s.drops = @intCast(s.slots.items.len);
             for (s.ended.keys(), s.ended.values()) |l, seen| {
-                if (s.used[@backingInt(l)] == none) continue;
                 const from = s.nodes.items.len;
                 for (seen) |t| for (try s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
-                try s.slot(&s.dropped[@backingInt(l)], l, from);
+                try s.lasts(l, from);
             }
-            const states = try std.math.mul(usize, s.blocks.len, 2 * s.words + s.slots.items.len / 64 + 1);
-            if (states > 1 << 23 or try std.math.mul(usize, s.slots.items.len, s.words) > 1 << 23) return error.GapLoanCount;
-
+        }
+        fn lasts(s: *S, l: g.Local, from: usize) !void {
+            try s.kinds.append(s.a, .{ .local = l, .nodes = .{ .start = @intCast(from), .len = @intCast(s.nodes.items.len - from) } });
+        }
+        fn arrange(s: *S) !void {
+            s.used = try s.a.alloc(u32, s.b.locals.len);
+            s.dropped = try s.a.alloc(u32, s.b.locals.len);
+            @memset(s.used, none);
+            @memset(s.dropped, none);
+            for (s.kinds.items[0..s.used.len], s.used) |x, *out| try s.slot(out, x);
+            s.drops = @intCast(s.slots.items.len);
+            for (s.kinds.items[s.used.len..]) |x| {
+                const l = @backingInt(x.local);
+                if (s.used[l] != none) try s.slot(&s.dropped[l], x);
+            }
             s.under = try s.a.alloc(u32, s.steps.items.len);
             @memset(s.under, none);
             for (s.loans.items, 0..) |loan, i| {
@@ -899,22 +975,16 @@ fn Analysis(comptime Q: type) type {
             try s.sort();
             try s.liveness();
         }
-        /// A slot for the nodes from `from` on, when a loan reaches one.
-        fn slot(s: *S, out: *u32, l: g.Local, from: usize) !void {
-            for (s.nodes.items[from..]) |n| {
+        /// A slot of its own when a loan reaches one of the nodes.
+        fn slot(s: *S, out: *u32, x: Slot) !void {
+            for (s.nodes.items[x.nodes.start..][0..x.nodes.len]) |n| {
                 if (s.reached(n)) break;
-            } else return s.nodes.shrinkRetainingCapacity(from);
+            } else return;
             out.* = @intCast(s.slots.items.len);
-            try s.slots.append(s.a, .{ .local = l, .nodes = .{ .start = @intCast(from), .len = @intCast(s.nodes.items.len - from) } });
+            try s.slots.append(s.a, x);
         }
         fn reached(s: *S, n: Node) bool {
-            for (s.set(n)[0..s.words], 0..) |word, i| if (word & s.loanBits(i) != 0) return true;
-            return false;
-        }
-        /// The bits of loans in word `i` of a set.
-        fn loanBits(s: *S, i: usize) u64 {
-            const left = s.loans.items.len - 64 * i;
-            return if (left >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @truncate(left)) - 1;
+            return s.held.after(n, 0) != s.held.width;
         }
 
         /// The reached blocks, each before its successors where no loop forbids it.
@@ -947,11 +1017,10 @@ fn Analysis(comptime Q: type) type {
         }
 
         fn liveness(s: *S) !void {
-            const width = (s.slots.items.len + 63) / 64;
-            const out = try s.a.alloc(u64, width * s.blocks.len);
-            @memset(out, 0);
-            s.entries = try s.a.alloc(u64, width * s.blocks.len);
-            const state = try s.a.alloc(u64, width);
+            // By block: what is live at its start, and after them all what is live at its end.
+            const live = try s.grid(2 * s.blocks.len, s.slots.items.len);
+            s.entries = live;
+            const state: Set = .{ .of = live, .len = live.width };
             for (s.order.items) |i| {
                 s.blocks[i].queued = true;
                 try s.work.append(s.a, i);
@@ -959,19 +1028,24 @@ fn Analysis(comptime Q: type) type {
             while (s.work.pop()) |i| {
                 const block = &s.blocks[i];
                 block.queued = false;
-                @memcpy(state, out[i * width ..][0..width]);
+                live.load(s.blocks.len + i);
                 // The last run of a block sees the final state, so its marks are final too.
-                s.backward(block.*, .{ .words = state });
-                @memcpy(s.entries[i * width ..][0..width], state);
+                s.backward(block.*, state);
+                try live.store(i);
                 var next = block.pred;
                 while (next != none) {
                     const link = s.preds.items[next];
                     next = link.next;
-                    if (!join(out[link.to * width ..][0..width], state) or s.blocks[link.to].queued) continue;
+                    if (!try live.join(s.blocks.len + link.to) or s.blocks[link.to].queued) continue;
                     s.blocks[link.to].queued = true;
                     try s.work.append(s.a, link.to);
                 }
             }
+        }
+        fn grid(s: *S, rows: usize, bits: usize) !*Grid {
+            const out = try s.a.create(Grid);
+            out.* = try .init(s.a, rows, try std.math.divCeil(usize, bits, 64));
+            return out;
         }
         fn backward(s: *S, block: Block, live: Set) void {
             var i = block.end;
@@ -1003,40 +1077,44 @@ fn Analysis(comptime Q: type) type {
 
         // Where each loan holds.
 
+        fn holds(s: *S, n: Node, id: u32) bool {
+            return (Set{ .of = s.held, .row = n, .len = s.held.width }).has(id);
+        }
         fn row(s: *S, i: usize) Set {
-            return .{ .words = s.rows[i * s.words ..][0..s.words] };
+            return .{ .of = s.held, .row = s.sized + i, .len = s.held.width };
         }
 
         /// The first conflict with the loans that reach each node now.
         fn decide(s: *S) !?Fault {
-            const n = s.words;
             s.off.clearRetainingCapacity();
             s.lost.clearRetainingCapacity();
             s.open = 0;
             s.kept = 0;
-            s.rows = try s.a.alloc(u64, s.slots.items.len * n);
-            @memset(s.rows, 0);
-            for (s.slots.items, 0..) |x, i| for (s.nodes.items[x.nodes.start..][0..x.nodes.len]) |node| s.gather(s.row(i), node);
-            s.pinned = .{ .words = try s.zeros(n) };
-            s.gather(s.pinned, constrain.static);
-            s.gather(s.pinned, constrain.unknown);
-            for (s.c.rigid.items) |r| s.gather(s.pinned, r.node);
+            for (s.slots.items, 0..) |x, i| for (s.nodes.items[x.nodes.start..][0..x.nodes.len]) |node| try s.gather(i, node);
+            const keep = s.slots.items.len;
+            s.pinned = s.row(keep);
+            try s.gather(keep, constrain.static);
+            try s.gather(keep, constrain.unknown);
+            for (s.c.rigid.items) |r| try s.gather(keep, r.node);
 
             s.holders = try s.a.alloc(u32, s.loans.items.len);
-            for (s.holders, 0..) |*count, i| count.* = @intFromBool(s.pinned.has(i));
-            const slots = (s.slots.items.len + 63) / 64;
-            s.on = .{ .words = try s.zeros(slots) };
-            s.ending = .{ .words = try s.zeros(slots) };
+            @memset(s.holders, 0);
+            var keeps = s.pinned.iterate();
+            while (keeps.next()) |l| s.holders[l] = 1;
+            s.on = try s.a.alloc(bool, s.slots.items.len);
+            s.ending = try s.a.alloc(bool, s.slots.items.len);
+            @memset(s.on, false);
+            @memset(s.ending, false);
 
             // One row per block: the drop slots with a value, the loans in scope, those that are active.
-            const width = slots + 2 * n;
-            const in = try s.zeros(width * s.blocks.len);
-            const state = try s.zeros(width);
-            s.full = .{ .words = state[0..slots] };
-            s.scope = .{ .words = state[slots..][0..n] };
-            s.active = .{ .words = state[slots + n ..] };
-            const entry: Set = .{ .words = in[0..slots] };
-            for (s.dropped[1..][0..s.b.args]) |d| if (d != none) entry.put(d, true);
+            const slots = s.entries.width;
+            const n = s.held.width;
+            const in = try s.grid(s.blocks.len, 64 * (slots + 2 * n));
+            s.full = .{ .of = in, .len = slots };
+            s.scope = .{ .of = in, .base = slots, .len = n };
+            s.active = .{ .of = in, .base = slots + n, .len = n };
+            for (s.dropped[1..][0..s.b.args]) |d| if (d != none) s.full.put(d, true);
+            _ = try in.join(0);
 
             s.totals = null;
             for (s.order.items) |i| s.blocks[i].queued = true;
@@ -1047,7 +1125,7 @@ fn Analysis(comptime Q: type) type {
                     const block = &s.blocks[i];
                     if (!block.queued) continue;
                     block.queued = false;
-                    @memcpy(state, in[i * width ..][0..width]);
+                    in.load(i);
                     _ = try s.forward(i);
                     for (s.edges.items[block.edges..block.edges_end]) |e| {
                         // A call that panics made no value.
@@ -1055,7 +1133,7 @@ fn Analysis(comptime Q: type) type {
                         const had = made != none and s.full.has(made);
                         if (had) s.full.put(made, false);
                         defer if (had) s.full.put(made, true);
-                        if (!join(in[e.to * width ..][0..width], state)) continue;
+                        if (!try in.join(e.to)) continue;
                         s.blocks[e.to].queued = true;
                         again = true;
                     }
@@ -1064,29 +1142,24 @@ fn Analysis(comptime Q: type) type {
             s.totals = try s.a.alloc(Totals, s.steps.items.len);
             @memset(s.totals.?, .{});
             for (s.order.items) |i| {
-                @memcpy(state, in[i * width ..][0..width]);
+                in.load(i);
                 if (try s.forward(i)) |f| return f;
             }
             return null;
         }
-        fn zeros(s: *S, n: usize) ![]u64 {
-            const out = try s.a.alloc(u64, n);
-            @memset(out, 0);
-            return out;
-        }
-        fn gather(s: *S, to: Set, n: Node) void {
-            for (to.words, s.set(n)[0..s.words], 0..) |*x, word, i| x.* |= word & s.loanBits(i);
+        fn gather(s: *S, slot_: usize, n: Node) !void {
+            s.held.load(n);
+            _ = try s.held.join(s.sized + slot_);
         }
 
         fn forward(s: *S, i: u32) !?Fault {
-            const width = (s.slots.items.len + 63) / 64;
             const block = s.blocks[i];
             // The totals start with the loans of the predecessors, below.
             const totals = s.totals;
             s.totals = null;
-            var it = (Set{ .words = s.entries[i * width ..][0..width] }).iterate();
+            var it = (Set{ .of = s.entries, .row = i, .len = s.entries.width }).iterate();
             while (it.next()) |x| {
-                if (x >= s.drops) s.ending.put(x, true);
+                if (x >= s.drops) try s.arm(x);
                 if (x < s.drops or s.full.has(x)) try s.turn(x, true);
             }
             s.totals = totals;
@@ -1100,16 +1173,18 @@ fn Analysis(comptime Q: type) type {
                 for (s.lost.items) |l| if (s.holders[l] == 0) s.scope.put(l, false);
                 s.lost.clearRetainingCapacity();
             }
-            for (s.active.words, s.scope.words) |*x, y| x.* &= y;
+            it = s.active.iterate();
+            while (it.next()) |l| if (!s.scope.has(l)) s.active.put(l, false);
             it = s.scope.iterate();
             while (it.next()) |l| s.tally(l, false);
-            it = s.on.iterate();
-            while (it.next()) |x| {
-                s.on.put(x, false);
+            for (s.lit.items) |x| {
+                s.ending[x] = false;
+                if (!s.on[x]) continue;
+                s.on[x] = false;
                 var held = s.row(x).iterate();
                 while (held.next()) |l| s.holders[l] -= 1;
             }
-            @memset(s.ending.words, 0);
+            s.lit.clearRetainingCapacity();
             return null;
         }
 
@@ -1119,8 +1194,9 @@ fn Analysis(comptime Q: type) type {
             s.off.clearRetainingCapacity();
         }
         fn turn(s: *S, x: u32, on: bool) !void {
-            if (s.on.has(x) == on) return;
-            s.on.put(x, on);
+            if (s.on[x] == on) return;
+            s.on[x] = on;
+            if (on) try s.lit.append(s.a, x);
             var it = s.row(x).iterate();
             while (it.next()) |l| {
                 if (on) {
@@ -1134,10 +1210,14 @@ fn Analysis(comptime Q: type) type {
                 }
             }
         }
+        fn arm(s: *S, d: u32) !void {
+            s.ending[d] = true;
+            try s.lit.append(s.a, d);
+        }
         /// A value that can be ended holds what its destructor looks at.
         fn owes(s: *S, d: u32) !void {
-            const on = s.full.has(d) and s.ending.has(d);
-            if (on) try s.turn(d, true) else if (s.on.has(d)) try s.off.append(s.a, d);
+            const on = s.full.has(d) and s.ending[d];
+            if (on) try s.turn(d, true) else if (s.on[d]) try s.off.append(s.a, d);
         }
 
         fn apply(s: *S, ev: Event) !?Fault {
@@ -1146,21 +1226,22 @@ fn Analysis(comptime Q: type) type {
             const d = s.dropped[l];
             switch (ev.access) {
                 .issue => {
-                    const held = s.holders[ev.path] != 0;
-                    if (held and s.scope.has(ev.path)) s.tally(ev.path, false);
-                    s.scope.put(ev.path, true);
-                    s.active.put(ev.path, false);
-                    if (held) s.tally(ev.path, true) else try s.lost.append(s.a, ev.path);
+                    const id = ev.path;
+                    const held = s.holders[id] != 0;
+                    if (held and s.scope.has(id)) s.tally(id, false);
+                    s.scope.put(id, true);
+                    s.active.put(id, false);
+                    if (held) s.tally(id, true) else try s.lost.append(s.a, id);
                 },
                 .write, .live, .dead => {
                     try s.settle();
                     if (ev.use_starts) try s.turn(u, true);
                     if (d != none) {
-                        if (ev.drop_starts) s.ending.put(d, true);
+                        if (ev.drop_starts) try s.arm(d);
                         s.full.put(d, ev.access == .write);
                         try s.owes(d);
                     }
-                    if (s.check(ev)) |f| return f;
+                    if (try s.check(ev)) |f| return f;
                     if (!ev.cut) return null;
                     var link = s.under[ev.path];
                     while (link != none) {
@@ -1173,7 +1254,7 @@ fn Analysis(comptime Q: type) type {
                 },
                 else => {
                     if (ev.uses() or ev.access == .activate) if (try s.activate(ev)) |f| return f;
-                    if (s.check(ev)) |f| return f;
+                    if (try s.check(ev)) |f| return f;
                     if (ev.access == .suspended) {
                         try s.settle();
                         var it = s.scope.iterate();
@@ -1181,7 +1262,7 @@ fn Analysis(comptime Q: type) type {
                     }
                     if (ev.use_ends) try s.off.append(s.a, u);
                     if (d == none) return null;
-                    if (ev.drop_ends) s.ending.put(d, false);
+                    if (ev.drop_ends) s.ending[d] = false;
                     if (ev.place.path.len == 0 and (ev.access == .move or ev.access == .drop)) s.full.put(d, false);
                     try s.owes(d);
                 },
@@ -1191,10 +1272,11 @@ fn Analysis(comptime Q: type) type {
 
         /// The first use of its temporary makes a two-phase loan exclusive.
         fn activate(s: *S, ev: Event) !?Fault {
-            var id = s.reserved[@backingInt(ev.local)];
-            while (id != none) {
-                const loan = s.loans.items[id];
-                defer id = loan.next;
+            var next = s.reserved[@backingInt(ev.local)];
+            while (next != none) {
+                const loan = s.loans.items[next];
+                const id = next;
+                next = loan.next;
                 if (!s.scope.has(id) or s.active.has(id)) continue;
                 const held = s.holders[id] != 0;
                 if (held) s.tally(id, false);
@@ -1321,7 +1403,7 @@ fn Analysis(comptime Q: type) type {
             }
         }
 
-        fn check(s: *S, ev: Event) ?Fault {
+        fn check(s: *S, ev: Event) !?Fault {
             if (s.totals == null) return null;
             const depth: Depth, const against: Against = switch (ev.access) {
                 .read, .shared => .{ .deep, .exclusive },
@@ -1332,25 +1414,29 @@ fn Analysis(comptime Q: type) type {
                 .exclusive => .{ .deep, .any },
                 .write, .live, .dead => .{ .shallow, .any },
                 .drop => .{ .dropped, .any },
-                .returned, .unwound => return s.leave(ev.access == .unwound),
+                .returned, .unwound => return try s.leave(ev.access == .unwound),
                 .use, .activate, .issue, .suspended => return null,
             };
             const id = s.clash(ev.place, ev.path, depth, against) orelse return null;
             if (s.class(id) == .fake) return .{ .code = .tested, .origin = ev.origin };
             const code: fault.Code = switch (ev.access) {
                 .read, .peek, .length => .borrowed_use,
-                .shared => .conflict,
-                .reserve, .exclusive => if (s.class(id) == .shared) .conflict else .double_mut,
+                .shared => if (s.loans.items[id].captured and s.loans.items[id].unique) .before_capture else .conflict,
+                .reserve, .exclusive => if (s.loans.items[id].captured and s.loans.items[id].unique)
+                    if (ev.capture) .captured_twice else .before_capture
+                else if (ev.capture)
+                    .capture_after
+                else if (s.class(id) == .shared) .conflict else .double_mut,
                 .move => .borrowed_move,
                 .write => .borrowed_assign,
-                .drop => if (ev.replaced) .borrowed_assign else return s.outlived(id),
-                .live, .dead => return s.outlived(id),
+                .drop => if (ev.replaced) .borrowed_assign else return try s.outlived(id),
+                .live, .dead => return try s.outlived(id),
                 .returned, .unwound, .use, .activate, .issue, .suspended => unreachable,
             };
             return .{ .code = code, .origin = ev.origin, .of = if (ev.access == .move) g.placeType(s.ts, s.b.locals, s.b.projections, ev.place) catch null else null };
         }
         /// No local survives the body, except in a constant or a static.
-        fn leave(s: *S, unwinds: bool) ?Fault {
+        fn leave(s: *S, unwinds: bool) !?Fault {
             if ((if (unwinds) s.kept else s.open) == 0) return null;
             switch (s.q.kind(s.b.owner)) {
                 .static, .const_, .assoc_const, .anon_const => return null,
@@ -1359,36 +1445,81 @@ fn Analysis(comptime Q: type) type {
             var it = s.scope.iterate();
             while (it.next()) |id| {
                 if (s.holders[id] == 0 or s.loans.items[id].through) continue;
-                if (!unwinds or s.pinned.has(id)) return s.outlived(id);
+                if (!unwinds or s.pinned.has(id)) return try s.outlived(id);
             }
             unreachable;
         }
-        fn outlived(s: *S, id: u32) Fault {
+        fn outlived(s: *S, id: u32) !Fault {
+            const loan = &s.loans.items[id];
             const u = s.used[0];
-            const l = @backingInt(s.loans.items[id].place.local);
+            const l = @backingInt(loan.place.local);
             const temporary = l > s.b.args and s.b.locals[l].name == .empty;
-            const returned = u != none and s.row(u).has(id);
-            return .{ .code = if (returned) .escape else if (temporary) .temporary else .dangling, .origin = s.loans.items[id].origin };
+            // A constant returns nothing.
+            const returned = u != none and s.row(u).has(id) and switch (s.q.kind(s.b.owner)) {
+                .static, .const_, .assoc_const, .anon_const => false,
+                else => true,
+            };
+            const code: fault.Code = if (try s.destroys(loan.place))
+                .destroyed
+            else if (loan.captured and !temporary and (returned or s.handed(id)))
+                .captured_escape
+            else if (returned) .escape else if (temporary) .temporary else .dangling;
+            return .{ .code = code, .origin = loan.origin };
+        }
+        /// Whether one of the caller's lifetimes or `'static` holds the loan.
+        fn handed(s: *S, id: u32) bool {
+            for (s.c.rigid.items) |r| if (!r.placeholder and s.holds(r.node, id)) return true;
+            return s.holds(constrain.static, id);
+        }
+        /// Whether the place lies in a value whose own destructor runs.
+        fn destroys(s: *S, p: g.Place) !bool {
+            var t = s.shapes.local(p.local);
+            for (s.b.projection(p)) |x| {
+                if (x == .field and try s.owner(t)) return true;
+                t = try s.shapes.step(t, x);
+            }
+            return false;
         }
 
         fn judge(s: *S) !Loans {
             if (s.loans.items.len == 0) return .accepted;
             if (s.refusal) |e| return .{ .gap = e };
+            // Each local has at most two slots.
+            const rows = try std.math.add(usize, s.sized, 2 * s.b.locals.len + 1);
+            s.held = try s.grid(rows, s.loans.items.len);
+            try s.carry(true);
             try s.arrange();
-            const first = try s.decide() orelse {
+            const found = try s.decide() orelse {
                 // A placeholder is any lifetime, and no loan lives that long.
                 for (s.c.rigid.items) |r| if (r.placeholder and s.reached(r.node)) return .{ .gap = error.GapPlaceholderLoan };
                 return if (s.refusal) |e| .{ .gap = e } else .accepted;
             };
-            if (!s.reached(constrain.unknown)) for (s.flows.items) |link| {
-                if (link.guess) break;
-            } else return .{ .fault = first };
             // A conflict counts only when no guess was needed to find it.
-            const sets = s.sets;
-            defer s.sets = sets;
-            try s.restart(false);
-            try s.spread(false);
+            for (s.flows.items) |link| {
+                if (link.guess) break;
+            } else if (!s.reached(constrain.unknown)) return .{ .fault = found };
+            s.held = try s.grid(rows, s.loans.items.len);
+            try s.carry(false);
             return if (try s.decide()) |f| .{ .fault = f } else .{ .gap = error.GapLoanGuess };
+        }
+        /// Brings each loan to the nodes that it reaches.
+        fn carry(s: *S, guesses: bool) !void {
+            for (s.loans.items, 0..) |loan, i| if (guesses or loan.region != constrain.unknown) {
+                s.held.load(loan.region);
+                s.held.at(i / 64).x |= @as(u64, 1) << @truncate(i);
+                if (try s.held.join(loan.region)) try s.wake(loan.region);
+            };
+            while (s.work.pop()) |n| {
+                s.queued[n] = false;
+                s.held.load(n);
+                var next = s.heads[n];
+                while (next != none) {
+                    const link = s.flows.items[next];
+                    next = link.next;
+                    if (link.guess and !guesses) continue;
+                    if (try s.held.join(link.to)) try s.wake(link.to);
+                }
+            }
         }
 
         fn run(s: *S) !Proof {
@@ -1408,12 +1539,17 @@ fn Analysis(comptime Q: type) type {
                 block.edges_end = @intCast(s.edges.items.len);
             }
             try s.ends();
+            try s.layout();
+            s.sized = s.c.seal();
             try s.prepare();
             try s.promises();
             var proof: Proof = .{};
             try s.add(s.c.hard.items);
             proof.loans = try s.judge();
             try s.add(s.c.returned.items);
+            for (s.c.rigid.items, 0..) |r, i| try s.start(r.node, i);
+            for (s.loans.items) |loan| try s.start(loan.region, s.c.rigid.items.len);
+            try s.spread();
             proof.held = try s.holdsAll();
             proof.fault = s.fault;
             if (s.c.own_hidden.len != 0) try s.c.needs.?.put(s.a, s.b.owner, s.needs.keys());

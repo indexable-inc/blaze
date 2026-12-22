@@ -57,7 +57,7 @@ pub fn member(c: anytype, e: E, x: @FieldType(hir.Node, "member")) anyerror!T {
     if (c.resolution[@backingInt(x.member)] != .local) return error.GapMemberExpression;
     var base = c.table.shallow(try c.expr(x.value, null));
     const mut = operator.mutating(c, e);
-    for (0..64) |_| {
+    for (0..@import("../../recursion.zig").of(c.q)) |_| {
         const snap = c.table.snapshot();
         if (try eq(&c.table, base, container)) {
             c.table.commit(snap);
@@ -87,7 +87,7 @@ pub fn blame(c: anytype) void {
     const f = if (c.failure) |*f| f else return;
     const who = c.table.loops.culprit orelse return;
     switch (f.code) {
-        .unsatisfied_bound, .no_method, .invalid_operand, .projection_mismatch => {},
+        .unsatisfied_bound, .undecided_bound, .call_inputs, .call_arity, .closure_kind, .no_method, .invalid_operand, .assigned_operand, .unary_operand, .not_indexable, .not_dereferencable, .projection_mismatch => {},
         else => return,
     }
     f.origin = who.loop;

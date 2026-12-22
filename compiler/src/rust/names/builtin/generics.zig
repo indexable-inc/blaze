@@ -213,7 +213,7 @@ const Projections = struct {
                     const start = v.t.token(segments[0]);
                     const name = v.e.v.tokens.text.at(@backingInt(start));
                     if (v.c.params.get(.{ .owner = v.d, .name = name })) |param| {
-                        if (v.c.row(param).kind == .param_type) try v.emit(@backingInt(start), segments[segments.len - 1]);
+                        if (v.c.column(param, .kind) == .param_type) try v.emit(@backingInt(start), segments[segments.len - 1]);
                     }
                 }
                 try v.node(x.path);
@@ -291,7 +291,7 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
         .edition = .rust2021,
     });
     const d = c.lookup(c.table.root, .types, try c.intern("S")) orelse return error.MissingTestStruct;
-    const p = c.row(d.def).place;
+    const p = c.column(d.def, .place);
     const g = c.ast(p.buffer).as(.item_struct, p.node).generics;
     var out: Bytes = .empty;
     try write(&c, p, g, &out, "M", "P");
@@ -301,7 +301,7 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
     try projected(&c, d.def, p, g, &out, "M", "P");
     const lent = (c.lookup(c.table.root, .types, try c.intern("L")) orelse return error.MissingTestStruct).def;
     var none: Bytes = .empty;
-    const at = c.row(lent).place;
+    const at = c.column(lent, .place);
     try projected(&c, lent, at, c.ast(at.buffer).as(.item_struct, at.node).generics, &none, "M", null);
     try std.testing.expectEqual(0, none.items.len);
     const expected = try tt.lex(a, syms, "<'a,r#type:M+P+A<B<C>,X=u8>,const N:usize> M for S<'a,r#type,N> where r#type:D<'a,(Option<u32>)>,<X as F>::Y:D<u8>,r#type::Member<u8>:M+P,r#type::X:M+P", .rust2021);
@@ -345,7 +345,7 @@ pub fn pointee(c: *Crate, h: *const Crate, d: Def, p: Place, g: tree.Index, orig
     if (!transparent) return error.PointeeRepresentation;
     const a = c.a;
     var out: Bytes = .empty;
-    const name = c.text(c.row(d).name);
+    const name = c.text(c.column(d, .name));
     try out.print(a, "#[automatically_derived] impl<__T:?__Sized> __Validated for r#{s}<__T>{{}}", .{name});
     for ([_]Str{ "__Dispatch", "__Coerce" }) |marker| {
         try out.print(a, "#[automatically_derived] impl<__T:?__Sized+__Unsize<__S>,__S:?__Sized> {s}<r#{s}<__S>> for r#{s}<__T>{{}}", .{ marker, name, name });

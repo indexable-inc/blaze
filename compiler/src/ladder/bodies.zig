@@ -199,7 +199,7 @@ const Lane = struct {
         const root = db.crates[target.def.crate];
         const r = &l.results[target.def.crate];
         l.q.current = root.options.id;
-        _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        _ = l.scratch.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
         l.q.why = null;
         const typed = r.flow.typed;
         const paid = r.bodies.instructions + r.flow.instructions;
@@ -604,7 +604,7 @@ test "rust.body programs over one library share its answers and none of theirs" 
         // The library cannot ask about the program.
         const prior = w.faults.items.len;
         try t.expectError(error.Reported, w.typeOf(mine[1]));
-        try t.expectEqualStrings("the library asks about a crate above it", w.faults.items[prior].reason);
+        try t.expectEqualStrings("the library asks about a crate above it", w.text(w.faults.items[prior].reason));
     }
     try t.expectEqualSlices(*const anyopaque, answers[0], answers[1]);
     for (base.checks, 0..) |*n, i| {

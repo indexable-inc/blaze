@@ -70,14 +70,68 @@ fn constrained(q: anytype, d: Def, i: *const query.Impl) Error!void {
     defer params.seen.deinit(a);
     const term = if (i.trait) |tr| tr.args else i.self;
     _ = params.visit(term) catch |err| return propagate(q, d, err);
-    for (g.own, used[g.start..]) |param, present| {
-        if (param.sort == .region or present) continue;
+    for (used[g.start..]) |present| if (!present) {
         try constrainProjections(q, d, i, &params);
         break;
-    }
-    for (g.own, used[g.start..]) |param, present| {
-        if (param.sort != .region and !present) return q.fail(param.def, "E0207");
-    }
+    };
+    var loose = false;
+    for (g.own, used[g.start..]) |param, present| if (!present) {
+        if (param.sort != .region) return q.fail(param.def, "E0207");
+        loose = true;
+    };
+    if (loose) if (i.trait) |tr| for (i.items) |item| try fixed(q, item, tr.def, used);
+}
+
+/// A lifetime that nothing in the header of an impl fixes may be in no associated type, the one behind an
+/// `impl Trait` or an `async fn` included: the value of a projection would not say which it is.
+fn fixed(q: anytype, item: Def, tr: Def, used: []const bool) Error!void {
+    const value = switch (q.kind(item)) {
+        .assoc_type => try q.typeOf(item),
+        .assoc_fn => for ((try q.trait(tr)).items) |decl| {
+            if (q.name(decl) != q.name(item) or q.kind(decl) != .assoc_fn) continue;
+            if (!try hides(q, decl)) return;
+            const g = try q.generics(q.parent(item).?);
+            // The hidden type of the method names every parameter in scope.
+            if (try hides(q, item)) for (g.own, used[g.start..]) |param, present| if (!present) return q.fail(param.def, "E0207");
+            break try result(q, item);
+        } else return,
+        else => return,
+    };
+    const a = q.types.allocator();
+    const all = try a.alloc(bool, (try q.generics(item)).count());
+    defer a.free(all);
+    @memset(all, true);
+    @memcpy(all[0..used.len], used);
+    var missing: std.ArrayList(usize) = .empty;
+    defer missing.deinit(a);
+    var params: Parameters = .{ .ts = q.types, .found = all, .inputs = true, .changed = &missing };
+    defer params.seen.deinit(a);
+    _ = params.visit(value) catch |err| return propagate(q, item, err);
+    if (missing.items.len == 0) return;
+    const g = try q.generics(q.parent(item).?);
+    return q.fail(g.own[missing.items[0] - g.start].def, "E0207");
+}
+
+/// Whether the result of a method has an `impl Trait` in it, as the future of an `async fn` is one.
+fn hides(q: anytype, d: Def) Error!bool {
+    const Opaque = struct {
+        ts: ty.Types,
+        found: bool = false,
+        pub fn visit(w: *@This(), t: ty.Term) types.fold.Error!ty.Term {
+            if (w.found or !w.ts.flags(t).has_alias) return t;
+            const k = w.ts.get(t);
+            if (k == .alias and k.alias.kind == .opaque_) w.found = true;
+            return types.fold.mapChildren(w.ts, t, w);
+        }
+    };
+    var w: Opaque = .{ .ts = q.types };
+    _ = w.visit(try result(q, d)) catch |err| return propagate(q, d, err);
+    return w.found;
+}
+
+fn result(q: anytype, d: Def) Error!ty.Term {
+    const tys = q.types.items(q.types.get((try q.signature(d)).sig).sig.tys);
+    return tys[tys.len - 1].term();
 }
 
 fn constrainProjections(q: anytype, d: Def, i: *const query.Impl, output: *Parameters) Error!void {
@@ -150,7 +204,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     }
     if (unsafe_ and !trait.flags.unsafe_) {
         for (q.children(d)) |child| {
-            if (hasAttribute(q, child, "may_dangle")) break;
+            if (hasAttribute(q, child, .may_dangle)) break;
         } else return q.fail(d, "E0199");
     }
     if (!unsafe_ and trait.flags.unsafe_) return q.fail(d, "E0200");
