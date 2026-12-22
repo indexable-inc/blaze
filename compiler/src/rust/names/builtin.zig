@@ -1,5 +1,6 @@
 //! Dispatch only after resolution to a declaration carrying rustc_builtin_macro.
 //! The key is the attribute's argument, or the declared name for a bare attribute.
+//! Audit with python3 src/rust/names/builtin/inventory.py LIBRARY [NAMES_REPORT ...] --list
 const std = @import("std");
 const tt = @import("tt.zig");
 const ids = @import("../ids.zig");
