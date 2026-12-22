@@ -124,6 +124,11 @@ const Queue = struct {
         try self.pool.scalar(key, try self.concrete(generic.locals[0].ty, key.args), bits);
     }
 
+    fn normal(context: *anyopaque, t: T) anyerror!T {
+        const self: *Queue = @ptrCast(@alignCast(context));
+        return self.concrete(t, T.no_args);
+    }
+
     pub fn concrete(self: *Queue, term: T, args: T) anyerror!T {
         const ts = self.ts;
         var result = if (args == T.no_args) term else try fold.subst(ts, term, args);
@@ -538,6 +543,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const rust.names.Crate, workers: ?*wor
     const local = try a.create(rust.ty.Types.Local);
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try root.intern("C"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
+    queue.layout.normalizer = .{ .context = &queue, .run = Queue.normal };
     if (measurement) |m| return queue.measure(root, m.backing, m.coverage, workers);
     if (out.test_mode) return native.tests(&queue, root, workers);
     var wrap = false;
