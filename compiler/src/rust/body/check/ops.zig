@@ -5,6 +5,7 @@ const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const h = @import("../hir.zig");
 const T = ty.Term;
+const operator = @import("operator.zig");
 const E = h.Expr;
 
 pub fn reference(ts: ty.Types, v: T, m: ty.Mutability) !T {
@@ -156,9 +157,9 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 .ptr => |r| r.ty,
                 .ref => |r| r.ty,
                 .prim => c.fault(e, .not_dereferencable, v, .err),
-                else => error.OverloadedDeref,
+                else => operator.unary(c, e, x, v),
             };
-            if (c.ts.tag(v) == .ref) return error.OverloadedUnary;
+            if (c.ts.tag(v) != .prim and c.ts.tag(v) != .infer) return operator.unary(c, e, x, v);
             return v;
         },
         inline .binary, .assign_op => |x, tag| {
@@ -166,9 +167,8 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             if (assign) try place(c, x.lhs);
             const logical = x.op == .and_ or x.op == .or_;
             const left = try c.expr(x.lhs, if (logical) .bool else null);
-            if (c.ts.tag(left) != .prim and c.ts.tag(left) != .infer) return error.OverloadedBinary;
             const right = try c.expr(x.rhs, if (logical) .bool else null);
-            if (c.ts.tag(right) != .prim and c.ts.tag(right) != .infer) return error.OverloadedBinary;
+            if ((c.ts.tag(left) != .prim and c.ts.tag(left) != .infer) or (c.ts.tag(right) != .prim and c.ts.tag(right) != .infer)) return operator.binary(c, e, x, left, right, assign);
             if (x.op != .shl and x.op != .shr and !try eq(&c.table, left, right)) return c.fault(e, .mismatched_types, right, left);
             return if (assign) .unit else if (comparison(x.op)) .bool else left;
         },
@@ -211,13 +211,17 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         },
         .index => |x| {
             const v = try autoderef(c, x.value);
+            const idx = try c.expr(x.index, null);
             const elem = switch (c.ts.get(v)) {
                 .array => |arr| arr.elem,
                 .slice => |s| s.elem,
-                else => return error.OverloadedIndex,
+                else => return operator.index(c, e, x, v, idx),
             };
-            _ = try c.expr(x.index, .usize);
-            return elem;
+            if (idx == ty.Term.usize or (c.ts.tag(idx) == .infer and c.ts.get(idx).infer.kind == .int)) {
+                _ = try coerce(c, x.index, idx, .usize);
+                return elem;
+            }
+            return operator.index(c, e, x, v, idx);
         },
         .use_temp => |child| return c.expr(child, expected),
         .assign_pat => return error.DestructuringAssignment,
@@ -312,6 +316,7 @@ pub fn validate(c: anytype) !void {
                 return c.fault(e, .invalid_cast, a, b);
             },
             .unary => |x| {
+                if (c.resolution[i] == .item) continue;
                 if (x.op == .deref) continue;
                 const a = c.expr_ty[@backingInt(x.value)];
                 const k = class(c.ts, a);
@@ -321,6 +326,7 @@ pub fn validate(c: anytype) !void {
                 return c.fault(e, .not_iterable, a, .err);
             },
             inline .binary, .assign_op => |x| {
+                if (c.resolution[i] == .item) continue;
                 const a = c.expr_ty[@backingInt(x.lhs)];
                 const b = c.expr_ty[@backingInt(x.rhs)];
                 const k = class(c.ts, a);

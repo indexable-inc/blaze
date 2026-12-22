@@ -205,7 +205,7 @@ fn typeBase(c: anytype, e: Expr, p: *const hir.Path) !T {
     };
 }
 
-fn traitBound(c: anytype, at: Expr, parent: Def, args: T) !void {
+pub fn traitBound(c: anytype, at: Expr, parent: Def, args: T) !void {
     const count = (try c.q.generics(parent)).count();
     const all = c.ts.items(args);
     if (count == 0 or count > all.len) return error.TraitMethodArguments;

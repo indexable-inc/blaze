@@ -107,7 +107,7 @@ pub fn signature(c: anytype, def: Def, args: T) !T {
     return fold.erase(c.ts, try fold.subst(c.ts, s.sig, args));
 }
 
-fn deferProjections(c: anytype, at: Expr, term: T) !T {
+pub fn deferProjections(c: anytype, at: Expr, term: T) !T {
     if (!c.ts.flags(term).has_alias) return term;
     const relate = @import("../../types/relate.zig");
     var obligations: std.ArrayList(relate.Deferred) = .empty;
