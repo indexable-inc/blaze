@@ -24,7 +24,9 @@ const Builder = struct {
     env: ?*closures.Environment = null,
     context: ?g.Local = null,
     facts: Facts,
-    promotions: adjust.Promotions = .{},
+    promotions: @import("promote.zig").Promotions = .{},
+    /// The body makes a constant: no storage in it ends and nothing in it is dropped.
+    forever: bool = false,
     annotations: adjust.Annotations = .{},
     cleanup: List(?g.Block) = .empty,
     teardowns: IdMap(g.Local, []teardown.Part) = .empty,
@@ -161,6 +163,7 @@ const Builder = struct {
         }
     }
     pub fn live(s: *Builder, l: g.Local, o: O) !void {
+        if (s.forever) return;
         try s.emit(.{ .storage_live = l }, o);
         try s.activate(l, o);
     }
@@ -469,7 +472,7 @@ const Builder = struct {
                     if (b.mutability == .mut and s.facts.statics.get(def).? != .mut) return error.GapImmutableStaticBorrow;
                     return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .static = def } } } }, o);
                 }
-                if (try s.promotions.emit(s, b, t, d, o)) return;
+                if (try s.promotions.borrow(s, b, t, d, o)) return;
                 const p = try adjust.borrowed(s, b.value);
                 try adjust.borrow(s, b, p, d, o);
             },

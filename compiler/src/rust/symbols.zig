@@ -80,6 +80,7 @@ const words = blk: {
         "rustc_macro_transparency",
         "rustc_non_const_trait_method",
         "rustc_paren_sugar",
+        "rustc_promotable",
         "rustc_reallocator",
         "rustc_skip_during_method_dispatch",
         "rustc_specialization_trait",
