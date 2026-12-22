@@ -1010,9 +1010,9 @@ pub fn Solver(comptime Q: type) type {
             g = try ts.make(kind);
             const items = ts.items(all);
             const self = items[0].term();
-            if (kind == .is_projection and ts.tag(self) != .infer) if (try bounds.pending(s, g, self)) |value| {
+            if (ts.tag(self) != .infer) if (try bounds.pending(s, g, self)) |found| {
                 if (s.sensitive(g)) try s.oweGoal(g, true);
-                return .{ .value = value, .expected = kind.is_projection.term.term() };
+                return found;
             };
             // A function has one signature, so what its aliases wait for does not matter.
             if (ts.tag(self) == .fn_def) if (s.q.langOf(tr)) |lang| if (lang == .@"fn" or lang == .fn_mut or lang == .fn_once) {
