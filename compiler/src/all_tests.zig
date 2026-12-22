@@ -95,6 +95,7 @@ comptime {
     _ = @import("project/confined.zig");
     _ = @import("project/files.zig");
     _ = @import("project/host_program.zig");
+    _ = @import("project/library_image.zig");
     _ = @import("project/shared.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
@@ -283,6 +284,7 @@ comptime {
     _ = @import("store/fn_delta.zig");
     _ = @import("store/fs_caps.zig");
     _ = @import("store/gc.zig");
+    _ = @import("store/heap_image.zig");
     _ = @import("store/journal.zig");
     _ = @import("store/store_tests/cache.zig");
     _ = @import("store/store_tests/lifecycle.zig");

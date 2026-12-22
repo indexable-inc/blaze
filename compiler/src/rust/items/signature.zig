@@ -147,14 +147,7 @@ fn constructor(q: anytype, d: Def) Error!query.Signature {
     return .{ .regions = 0, .sig = try q.types.make(.{ .sig = .{ .tys = try q.types.list(args[0 .. count + 1]), .abi = .empty, .flags = .{} } }), .has_self = false, .constness = .const_ };
 }
 
-pub const Closure = struct {
-    def: Def,
-    value: query.Callable,
-    coroutine: ?query.Coroutine,
-    pub fn before(_: void, l: Closure, r: Closure) bool {
-        return l.def.raw() < r.def.raw();
-    }
-};
+pub const Closure = query.Closure;
 
 pub fn closures(q: anytype, owner: Def) Error![]const Closure {
     const above = q.db.above orelse return q.fail(owner, "body source unavailable");
@@ -191,16 +184,7 @@ pub fn coroutine(q: anytype, d: Def) Error!query.Coroutine {
     return (try closure(q, d)).coroutine orelse q.fail(d, "not a coroutine");
 }
 
-/// What a coroutine can hold while it is suspended, or why its graph could not be made.
-pub const Held = struct {
-    def: Def,
-    types: union(enum) { known: ty.List, refused: struct { state: @import("../state.zig").State, reason: []const u8 } },
-    pub fn before(_: void, l: Held, r: Held) bool {
-        return l.def.raw() < r.def.raw();
-    }
-};
-
-pub fn suspended(q: anytype, owner: Def) Error![]const Held {
+pub fn suspended(q: anytype, owner: Def) Error![]const query.Held {
     const above = q.db.above orelse return q.fail(owner, "body source unavailable");
     return above.held(q, owner);
 }

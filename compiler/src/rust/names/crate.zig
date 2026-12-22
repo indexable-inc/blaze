@@ -52,6 +52,8 @@ pub const Printed = struct {
 };
 
 pub const Options = struct {
+    /// Used only while the crate is built.
+    pub const unsaved = .{ "read", "queue", "expander", "lane" };
     symbols: *Symbols,
     file: Str,
     name: Str,
@@ -94,6 +96,9 @@ pub const Spot = struct {
 };
 
 pub const Crate = struct {
+    pub const unsaved = .{ "scratch", "work", "files", "reader" };
+    /// Other crates point to it.
+    pub const pointed = .{"table"};
     a: A,
     /// Both are valid only while the crate is being built.
     scratch: *@import("../scratch.zig").Scratch,
