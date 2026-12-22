@@ -144,7 +144,7 @@ fn settle(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.rel
             left += 1;
             continue;
         };
-        const shape = try types.relate.generalize(table, try types.fold.eraseFree(ts, known), aliases);
+        const shape = try types.relate.generalize(table, try types.fold.eraseFree(ts, known), aliases, .refuse);
         if (!try types.relate.eq(table, shape, alias.target)) return false;
         if (aliases.items.len > 256) return error.OverlapOverflow;
     }
@@ -194,7 +194,7 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     var aliases: std.ArrayList(types.relate.Deferred) = .empty;
     defer aliases.deinit(a);
     // Different named regions cannot prove disjointness.
-    for (&heads) |*head| head.* = try types.relate.generalize(&table, try types.fold.eraseFree(ts, head.*), &aliases);
+    for (&heads) |*head| head.* = try types.relate.generalize(&table, try types.fold.eraseFree(ts, head.*), &aliases, .refuse);
     if (!try types.relate.eq(&table, heads[0], heads[1])) return false;
     if (!try settle(q, &solver, first, &aliases)) return false;
     var ambiguous = false;
