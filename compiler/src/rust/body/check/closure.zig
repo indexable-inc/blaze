@@ -174,6 +174,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     const expected: []const ty.Arg = if (hint) |v| switch (c.ts.get(c.table.shallow(v))) {
         .fn_ptr => |p| c.ts.items(c.ts.get(p.sig).sig.tys),
         .infer => try expectations(c, c.table.shallow(v)),
+        .dynamic => |obj| try objectSignature(c, obj),
         else => return error.ClosureExpectation,
     } else &.{};
     if (expected.len != 0 and expected.len != x.params.len + 1) return c.fault(e, .mismatched_types, .err, hint.?);
@@ -250,6 +251,26 @@ pub fn prove(c: anytype, pred: T) anyerror!?bool {
     if (!try eq(&c.table, b.input, input)) return false;
     if (b.output) |v| return try eq(&c.table, v, sig[sig.len - 1].term());
     return true;
+}
+
+// The existential projection omits Self. It supplies an expectation
+// without turning a borrowing closure into a function pointer.
+fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic")) ![]const ty.Arg {
+    if (obj.regions != 0) return error.HigherRankedObject;
+    const output = c.q.lang(.fn_once_output) orelse return &.{};
+    for (c.ts.items(obj.preds)) |arg| {
+        const k = c.ts.get(arg.term());
+        if (k != .exists_projection or k.exists_projection.def != output) continue;
+        const p = k.exists_projection;
+        const args = c.ts.items(p.args);
+        if (args.len != 1 or c.ts.tag(args[0].term()) != .tuple or p.term.sort != .ty) return error.CallableObjectSignature;
+        const inputs = c.ts.items(c.ts.get(args[0].term()).tuple.elems);
+        const values = try c.a.alloc(ty.Arg, inputs.len + 1);
+        @memcpy(values[0..inputs.len], inputs);
+        values[inputs.len] = p.term;
+        return values;
+    }
+    return &.{};
 }
 
 fn expectations(c: anytype, self: T) ![]const ty.Arg {

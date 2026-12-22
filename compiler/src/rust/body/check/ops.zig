@@ -242,6 +242,13 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             // Borrowing is not a coercion site for a place. Propagate only
             // the element expectation into an array literal, keeping its length.
             const child = c.b.exprs[@backingInt(x.value)];
+            if (child == .closure and !x.raw and hint != null and hint.? == .ref) {
+                const target = c.table.shallow(hint.?.ref.ty);
+                if (c.ts.tag(target) == .dynamic) {
+                    const v = try c.hinted(x.value, target);
+                    return reference(c.ts, v, x.mutability);
+                }
+            }
             const expected_array: ?T = blk: {
                 if (child != .array or hint == null or x.raw) break :blk null;
                 const target = switch (hint.?) {
@@ -487,6 +494,8 @@ pub fn validate(c: anytype) !void {
                     }
                     if ((left == .ptr and lengthMetadata(c.ts, left.ptr.ty) and integer(to)) or (right == .ptr and lengthMetadata(c.ts, right.ptr.ty) and integer(from)))
                         return c.fault(e, .invalid_cast, a, b);
+                    if (left == .ptr and right == .ptr and lengthMetadata(c.ts, try metadataTail(c, right.ptr.ty)) and try knownThin(c, left.ptr.ty))
+                        return c.fault(e, .thin_to_wide, a, b);
                     return error.NonScalarCast;
                 }
                 if ((numeric(from) and numeric(to)) or ((from == .bool or from == .char) and integer(to)) or (a == T.prim(.u8) and to == .char)) continue;

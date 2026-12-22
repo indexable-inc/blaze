@@ -275,14 +275,18 @@ pub fn Context(comptime Q: type) type {
             return c.ty_nodes[i];
         }
         pub fn expr(c: *C, e: E, expected: ?T) anyerror!T {
+            const value = try c.hinted(e, expected);
+            if (expected) |to| return ops.coerce(c, e, value, to);
+            return c.table.shallow(value);
+        }
+        pub fn hinted(c: *C, e: E, expected: ?T) anyerror!T {
             if (c.depth >= 256) return error.BodyDepth;
             c.stack[c.depth] = e;
             c.depth += 1;
             defer c.depth -= 1;
             const value = try c.infer(e, expected);
             c.expr_ty[@backingInt(e)] = value;
-            if (expected) |to| return ops.coerce(c, e, value, to);
-            return c.table.shallow(value);
+            return value;
         }
         fn infer(c: *C, e: E, expected: ?T) anyerror!T {
             const i = @backingInt(e);
@@ -515,7 +519,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     const seen = try fill(c.a, bool, fs.len, false);
     for (c.b.list(x.fields)) |f| {
         const index = try fieldIndex(c, variant.def, fs, f.name) orelse return c.fault(f.value, .not_a_struct_field, result, .err);
-        if (seen[index]) return error.DuplicateFieldInitializer;
+        if (seen[index]) return c.fault(f.value, .duplicate_field, result, .err);
         seen[index] = true;
         _ = try c.expr(f.value, try fieldType(c, fs[index], args));
     }
