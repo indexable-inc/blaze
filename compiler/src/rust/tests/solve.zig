@@ -11,6 +11,10 @@ pub fn check(source: []const u8) !?typed.Code {
 pub fn across(dep: []const u8, source: []const u8) !?typed.Code {
     return (try run(.body, .{ .dep = dep }, source)).code;
 }
+/// Checks the first item of the crate `dep`, which `source` uses.
+pub fn within(dep: []const u8, source: []const u8) !?typed.Code {
+    return (try run(.body, .{ .dep = dep, .upstream = true }, source)).code;
+}
 pub fn checkIn(edition: Edition, source: []const u8) !?typed.Code {
     return (try run(.body, .{ .edition = edition }, source)).code;
 }
@@ -46,7 +50,7 @@ pub fn itemsIn(edition: Edition, source: []const u8) !?[]const u8 {
     return run(.coherence, .{ .edition = edition }, source);
 }
 
-const In = struct { dep: []const u8 = "", edition: Edition = .rust2024 };
+const In = struct { dep: []const u8 = "", edition: Edition = .rust2024, upstream: bool = false };
 fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, goals: usize, accepted: bool }) {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -69,7 +73,8 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     try std.testing.expectEqual(0, names.faults().len);
     var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{ &lib, &names }, &.{ lib.rows.len, names.rows.len }, 1, &rust.mono.above);
     var q = db.worker(a, 0);
-    q.current = names.options.id;
+    const home = if (in.upstream) &lib else &names;
+    q.current = home.options.id;
     try q.buildIndex();
     if (what == .coherence) {
         for (db.definitions) |d| {
@@ -82,13 +87,13 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     }
     errdefer for (q.faults.items) |f| std.debug.print("item fault: {s}\n", .{f.reason});
     // The first item that is not a macro, or the first method of an impl.
-    const first = for (names.children(names.table.root)) |d| {
+    const first = for (home.children(home.table.root)) |d| {
         if (q.kind(d) != .macro) break d;
     } else return error.MissingItem;
-    const owner = if (q.kind(first) != .impl) first else for (names.children(first)) |d| {
+    const owner = if (q.kind(first) != .impl) first else for (home.children(first)) |d| {
         if (q.kind(d) == .assoc_fn) break d;
     } else return error.MissingMethod;
-    const body = try rust.body.lower(a, &names, owner, symbols);
+    const body = try rust.body.lower(a, home, owner, symbols);
     var answers: rust.types.solve.Cache = .{};
     const out = try rust.body.checkCached(a, ts, &q, &body, in.edition, &answers);
     // An answer that another body left in the cache owes what it owed there.
@@ -417,6 +422,16 @@ test "rust.body inference learns from every goal that has one answer" {
     try std.testing.expectError(error.InferredMethodReceiver, check("fn f(v:Vec<Flow<u8,u8>>)->(Option<u8>,u8){let u=blank(); let b=odd(v,&u).stop(); (b,u)}" ++ decl));
 }
 
+test "rust.body an impl in a crate that uses this one settles nothing here" {
+    const dep =
+        \\ fn f(x:&u8){x.same(any())} #[lang="sized"] pub trait Sized{} pub fn any<T>()->T{loop{}}
+        \\ pub trait Same<T>{fn same(&self,o:T);} impl Same<u8> for u8{fn same(&self,o:u8){}}
+    ;
+    const user = "fn f(x:&u8){x.same(dep::any())} use dep::Same; struct V; impl Same<V> for u8{fn same(&self,o:V){}}";
+    try std.testing.expectEqual(null, try within(dep, user));
+    try std.testing.expectEqual(.type_annotations_needed, try across(dep, user));
+}
+
 test "rust.body impls that specialize one another settle what they agree on" {
     const decl =
         \\ #[lang="sized"] trait Sized{} trait It{type Item;} trait Tl:It{} trait Ra{} trait Rc:Ra{}
@@ -474,6 +489,7 @@ test "rust.body an object with for<'a> takes what holds for every lifetime" {
         \\ trait Send{} impl Send for u8{} trait P<'a>{fn put(&self,x:&'a u8)->&'a u8;} struct S; impl<'a> P<'a> for S{fn put(&self,x:&'a u8)->&'a u8{x}} fn takes(_:&dyn for<'a> P<'a>){}
         \\ fn two(_:&dyn Fn(&u8,&'static u8)->u8)->u8{0} fn half(_:&u8,_:&'static u8)->u8{0} fn both(_:&'static u8,_:&'static u8)->u8{0}
         \\ fn by<'x>(_:&dyn Fn(&u8,&'x u8)->u8)->u8{0} fn own2<'x:'x>(_:&u8,_:&'x u8)->u8{0} fn own1<'x:'x>(_:&'x u8,_:&'x u8)->u8{0}
+        \\ trait G<T>{} struct No<T>(T); impl<T> G<T> for No<T>{} fn none<T>()->No<T>{loop{}}
         \\ struct U; impl P<'static> for U{fn put(&self,x:&'static u8)->&'static u8{x}} struct V<'v>(&'v u8); impl<'v> P<'v> for V<'v>{fn put(&self,x:&'v u8)->&'v u8{x}}
     ;
     const cases = [_]struct { []const u8, ?typed.Code }{
@@ -483,6 +499,9 @@ test "rust.body an object with for<'a> takes what holds for every lifetime" {
         .{ "fn f(k:u8)->u8{call(&|x|get(x)+k)}", null },
         .{ "fn f()->Own<dyn Fn(&u8)->u8>{own(|x|*x)}", null },
         .{ "fn f<F:Fn(&u8)->u8>(g:F)->Own<dyn Fn(&u8)->u8>{own(g)}", null },
+        // Only the object, behind two structs, says what the value is of.
+        .{ "fn f()->Own<Own<dyn G<u8>>>{own(own(none()))}", null },
+        .{ "fn f()->Own<Own<dyn G<u8>>>{own(own(none::<u16>()))}", .unsatisfied_bound },
         .{ "fn f<'x>(d:&dyn for<'a> P<'a>,x:&'x u8)->&'x u8{takes(d); d.put(x)}", null },
         .{ "fn f(){takes(&S)}", null },
         .{ "fn f()->u8{call(&wide)}", .unsatisfied_bound },

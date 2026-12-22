@@ -33,7 +33,7 @@ fn home(row: ledger.Row, dir: S) S {
     return row.file[0 .. std.mem.lastIndexOf(u8, row.file, "/src/") orelse return dir];
 }
 
-/// The functions that crates wait for, the ones that alone hold up the most crates first.
+/// The functions and crates that other crates wait for, the ones that alone hold up the most crates first.
 fn functions(a: A, w: *Io.Writer, roots: *const ledger.Roots, steps: usize) !void {
     const Wait = struct { row: ledger.Row, crates: usize = 0, alone: usize = 0 };
     var waits: std.StringArrayHashMapUnmanaged(Wait) = .empty;
@@ -59,7 +59,7 @@ fn functions(a: A, w: *Io.Writer, roots: *const ledger.Roots, steps: usize) !voi
             return if (x.alone != y.alone) x.alone > y.alone else x.crates > y.crates;
         }
     }.less);
-    if (list.len != 0) try w.print("{d} functions of other crates are waited for:\n", .{list.len});
+    if (list.len != 0) try w.print("{d} functions and crates are waited for:\n", .{list.len});
     for (list[0..@min(steps, list.len)]) |x| {
         try w.print("    {d} crates, {d} of them only for this: {s}", .{ x.crates, x.alone, x.row.reason["blocked by ".len..] });
         try x.row.place(w);
@@ -176,7 +176,7 @@ test "rust.session plan takes the causes that finish the most crates" {
         "NO CAUSE mute",
         "1 of 8 crates are whole up to code. 6 causes stop 6, 1 have no cause.",
         "1. 1 fixes -> +3 crates, 4 whole after 1 fixes: a b waiter\n",
-        "1 functions of other crates are waited for:\n    1 crates, 1 of them only for this: flow: x",
+        "1 functions and crates are waited for:\n    1 crates, 1 of them only for this: flow: x",
         "wrong flow y (stops 3)",
         "7 whole after 6 fixes",
     }) |text| try t.expect(std.mem.indexOf(u8, out.written(), text) != null);

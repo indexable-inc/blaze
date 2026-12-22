@@ -42,6 +42,15 @@ pub fn pattern(c: anytype, p: h.Pat, input: T, mode: Mode) anyerror!void {
     return visit(c, p, input, mode, 0);
 }
 
+/// The pattern that takes the place `e` apart. `ref mut` borrows from it to change it.
+pub fn scrutinee(c: anytype, p: h.Pat, e: h.Expr, input: T) anyerror!void {
+    const outer = c.ref_mut;
+    defer c.ref_mut = outer;
+    c.ref_mut = false;
+    try pattern(c, p, input, .move);
+    if (c.ref_mut) try @import("operator.zig").mutateValue(c, e);
+}
+
 fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!void {
     if (depth >= 256) return error.PatternDepth;
     const index = @backingInt(p);
@@ -86,6 +95,7 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
             if (x.mode.by_ref and x.mode.is_mut) return error.MutableReferenceBinding;
             if (strict and mode == .ref and (x.mode.by_ref or x.mode.is_mut)) return report(c, p, .other, t, .err);
             const binding: Mode = if (x.mode.by_ref) .{ .ref = if (x.mode.ref_mut) .mut else .not } else if (x.mode.is_mut) .move else mode;
+            if (x.mode.by_ref and x.mode.ref_mut) c.ref_mut = true;
             const bound = if (binding == .ref) try reference(c, t, binding.ref) else t;
             const local = &c.local_ty[@backingInt(x.local)];
             if (local.* != ty.Term.err) try expect(c, p, bound, local.*);
@@ -216,6 +226,7 @@ fn constant(c: anytype, p: h.Pat, input: T, e: h.Expr) !void {
     switch (c.pat_resolution[i]) {
         .item => |x| if (c.q.kind(x.def) != .const_ and c.q.kind(x.def) != .assoc_const) return error.PatternKind,
         .const_param => return report(c, p, .open_constant, t, .err),
+        .offset => unreachable,
         else => return error.PatternResolution,
     }
     // Matching compares structure, so the type has to promise that `==` does too.

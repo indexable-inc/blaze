@@ -3,6 +3,23 @@ const std = @import("std");
 const mono = @import("../mono/mod.zig");
 const compile = @import("../compile.zig");
 
+/// A table of programs, all of which run, so that one run names every row that fails:
+/// `rows.check(expectSource(..))` for each, then `try rows.end()`.
+pub const Rows = struct {
+    failed: usize = 0,
+
+    /// The program prints its own source.
+    pub fn check(rows: *Rows, result: anyerror!void) void {
+        result catch |err| {
+            std.debug.print("row failed: {t}\n", .{err});
+            rows.failed += 1;
+        };
+    }
+    pub fn end(rows: Rows) !void {
+        if (rows.failed != 0) return error.RowsFailed;
+    }
+};
+
 /// Add the coordinator's reduced program as a call to expectSource. Supply
 /// an f() -> i32 and any additional declarations its body needs.
 pub fn expectSource(source: []const u8, expected: i32) !void {
@@ -41,6 +58,7 @@ test "rust.code scalar record arguments and returns preserve the field" {
         "struct Number { value:i32 } fn pass(n:Number)->Number { n } fn f()->i32{ pass(Number { value: 37 }).value }",
         "struct Number { value:i32 } fn put(n:&mut Number,v:Number){*n=v;} fn f()->i32{let mut x=Number{value:0}; put(&mut x,Number{value:37});x.value}",
         "struct Number { value:i32 } fn make()->Number{Number{value:37}} fn put(n:&mut Number){*n=make();} fn f()->i32{let mut x=Number{value:0}; put(&mut x);x.value}",
+        "#[repr(C)] struct At{p:*const i32} extern \"C\" fn pass(a:At)->At{a} fn f()->i32{let x=37; unsafe{*pass(At{p:&raw const x}).p}}",
         "struct Empty {} fn pass(e:Empty)->Empty { e } fn take(e:Empty,n:i32)->i32{n} fn f()->i32{ take(pass(Empty {}),37) }",
     }) |source| try expectSource(traits ++ source, 37);
 }

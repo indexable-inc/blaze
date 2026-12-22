@@ -382,9 +382,9 @@ pub const Table = struct {
             if (result == null and lexical and i == 0 and ns == .macros and q.use == null) {
                 if (t.macro_imports.get(key.name)) |d| result = .{ .def = d, .vis = .{ .restricted = t.root } };
             }
-            if (result == null and lexical and i == 0 and t.prelude != null and q.use == null) {
+            if (result == null and lexical and i == 0 and t.prelude != null) {
                 key.scope = t.prelude.?;
-                result = try t.read(key, null);
+                result = try t.read(key, q.use);
             }
             if (result == null and lexical and i == 0 and ns == .macros and t.macro_prelude != null and q.use == null) {
                 key.scope = t.macro_prelude.?;
@@ -638,6 +638,11 @@ test "rust.names imports wake late aliases, retract shadowed globs and preserve 
     try testing.expectEqual(y, consumer.resolve(dep, .values, &.{ alias, item }, true).?.res.def);
     consumer.prelude = root;
     try testing.expectEqual(x, consumer.resolve(dep, .types, &.{item}, false).?.res.def);
+    // An import may begin in the prelude too.
+    const own = try sym(s, "own");
+    try consumer.add(.{ .scope = dep, .root = dep, .path = &.{item}, .alias = own, .vis = .public, .place = at, .token = @fromBackingInt(0) });
+    try consumer.solve();
+    try testing.expectEqual(y, consumer.lookup(dep, .values, own).?.def);
     consumer.edition = .rust2015;
     try testing.expect(consumer.resolve(dep, .types, &.{alias}, true) == null);
     try testing.expectEqual(root, consumer.resolve(dep, .types, &.{alias}, false).?.res.def);

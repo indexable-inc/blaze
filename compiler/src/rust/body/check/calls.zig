@@ -589,7 +589,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
             inline .closure, .coroutine_closure => |cl| {
                 const found = try c.lambda.get(cl.def);
                 const m: ty.Mutability = if (found.kind == .fn_mut) .mut else .not;
-                if (found.kind != .fn_once) try c.adjust(x.callee, .{ .borrow = .{ .mutability = m, .two_phase = m == .mut } }, try reference(c.ts, callee, m));
+                if (found.kind != .fn_once) try borrowCallee(c, e, x.callee, callee, m);
                 c.resolution[@backingInt(e)] = .{ .item = .{ .def = cl.def, .args = cl.args } };
                 return arguments(c, e, x.args, found.signature.sig, false, 0, expected);
             },
@@ -612,6 +612,14 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
         }
     }
     return error.CallDerefDepth;
+}
+
+fn borrowCallee(c: anytype, e: Expr, callee: Expr, t: T, m: ty.Mutability) !void {
+    if (comptime @hasField(@TypeOf(c.*), "changes") and @hasField(@TypeOf(c.q.*), "db")) if (m == .mut) {
+        var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
+        try @import("operator.zig").mutate(c, &s, e, callee, c.changes.items.len);
+    };
+    try c.adjust(callee, .{ .borrow = .{ .mutability = m, .two_phase = m == .mut } }, try reference(c.ts, t, m));
 }
 
 fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, expected: ?T) anyerror!?T {
@@ -650,7 +658,7 @@ fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, exp
     const args = try c.ts.list(&.{ .of(.ty, callee), .of(.ty, inputs.?) });
     if (kind != .fn_once) {
         const m: ty.Mutability = if (kind == .fn_mut) .mut else .not;
-        try c.adjust(x.callee, .{ .borrow = .{ .mutability = m, .two_phase = m == .mut } }, try reference(c.ts, callee, m));
+        try borrowCallee(c, e, x.callee, callee, m);
     }
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = method_id, .args = args } };
     try bounds(c, e, method_id, args);
@@ -690,11 +698,6 @@ fn implemented(c: anytype, count: usize, callee: T) !?Overloaded {
     return null;
 }
 
-/// Where the next recorded change goes.
-fn changed(c: anytype) usize {
-    return if (comptime @hasField(@TypeOf(c.*), "changes")) c.changes.items.len else 0;
-}
-
 const Method = @FieldType(hir.Node, "method");
 
 const reference = @import("ops.zig").reference;
@@ -702,8 +705,7 @@ const reference = @import("ops.zig").reference;
 pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentImpls")) return error.MethodFacts;
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
-    const from = changed(c);
-    const sig = try select(c, e, x, try known(c, try c.expr(x.receiver, null)), from);
+    const sig = try select(c, e, x, try known(c, try c.expr(x.receiver, null)));
     return arguments(c, e, x.args, sig, true, try given.implicit(c, c.resolution[@backingInt(e)].item.def), expected);
 }
 
@@ -769,7 +771,7 @@ const Chain = struct {
 };
 
 // Keep the solver and its cache off recursive expression frames.
-fn select(c: anytype, e: Expr, x: Method, initial: T, from: usize) !T {
+fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     const mark = c.table.owed.items.len;
     defer place(c, mark, e);
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
@@ -781,7 +783,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T, from: usize) !T {
     while (true) {
         if (try pick(c, &s, e, x.name, &chain, &miss)) |found| {
             chain.settle(c, found.depth);
-            return take(c, &s, e, x, chain.items.items[0 .. found.depth + 1], found, from);
+            return take(c, &s, e, x, chain.items.items[0 .. found.depth + 1], found);
         }
         if (!miss.retry()) break;
     }
@@ -817,7 +819,7 @@ fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: 
 }
 
 /// Record the steps from the receiver to the method that was found.
-fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick, from: usize) !T {
+fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick) !T {
     const base = chain[chain.len - 1];
     const kind = c.ts.get(base);
     const array: ?T = if (chain.len > 1 and c.ts.tag(chain[chain.len - 2]) == .array) chain[chain.len - 2] else null;
@@ -827,7 +829,7 @@ fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick, f
         else => try @import("operator.zig").step(c, e, x.receiver, base_ty, to, .not),
     };
     const changing = p.step == .mutable or (p.step == .value and kind == .ref and kind.ref.mutability == .mut);
-    if (comptime @hasField(@TypeOf(c.*), "changes")) if (changing) try @import("operator.zig").mutate(c, s, e, x.receiver, from);
+    if (comptime @hasField(@TypeOf(c.*), "changes")) if (changing) try @import("operator.zig").mutate(c, s, e, x.receiver, c.changes.items.len);
     const m = try assoc.attempt(c, s, e, p.target, p.candidate, true, true) orelse return error.MethodProbeChanged;
     if (x.args_generic) |syntax| try c.annotate(try assoc.explicit(c, e, p.candidate.item, m.args, syntax), .{ .args = e });
     switch (p.step) {

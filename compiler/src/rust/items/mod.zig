@@ -267,6 +267,10 @@ pub fn Database(comptime Names: type) type {
                 std.debug.assert(q.db.indexed);
                 return q.db.index.implsOf(tr, k);
             }
+            /// Whether the source of crate `home` can rely on the impl `d`.
+            pub fn sees(q: *Q, home: ids.Crate, d: Def) bool {
+                return if (comptime @hasDecl(Names, "sees")) q.db.crates[@backingInt(home)].sees(d.owner()) else true;
+            }
             pub fn inherentImpls(q: *Q, k: query.SelfKey) []const Def {
                 std.debug.assert(q.db.indexed);
                 return q.db.index.inherentImpls(k);
