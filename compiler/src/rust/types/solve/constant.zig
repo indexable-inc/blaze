@@ -35,7 +35,7 @@ fn settle(q: anytype, d: Def, answer: Answer) Error!?ty.Term {
 
 fn written(q: anytype, d: Def) Error!Answer {
     if (q.stack.items.len >= 96) return q.gap(d, "constant definition depth");
-    return (try cache.ask(q, d, .scalar, Answer, compute)).*;
+    return (try cache.ask(q, d, .scalar, compute)).*;
 }
 
 fn compute(q: anytype, d: Def) Error!Answer {

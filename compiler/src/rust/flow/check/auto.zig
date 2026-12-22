@@ -51,16 +51,17 @@ pub fn Auto(comptime Q: type) type {
         fn regardless(s: S, tr: Def, goal: T, list: T, depth: usize) !bool {
             const t = s.ts.items(list)[0].term();
             const auto = (try s.q.trait(tr)).flags.auto;
+            if (!outlives.mentions(s.ts, list)) {
+                // Every lifetime below is `'static` or one that a type binds: nothing could change.
+                const flags = s.ts.flags(list);
+                if (!flags.has_param and !flags.has_alias) return true;
+                if (!auto) for (s.ts.items(s.env)) |p| if (try s.says(p.term(), goal, 0)) return true;
+            }
             if (auto) switch (s.ts.get(t)) {
                 .prim, .arbitrary_int, .fn_def, .fn_ptr, .param, .dynamic, .foreign, .err => return true,
                 .alias => |v| return s.alias(tr, t, v, depth),
                 else => {},
-            } else if (!outlives.mentions(s.ts, list)) {
-                // Without a parameter or a projection there is nothing that a lifetime could change.
-                const flags = s.ts.flags(list);
-                if (!flags.has_param and !flags.has_alias) return true;
-                for (s.ts.items(s.env)) |p| if (try s.says(p.term(), goal, 0)) return true;
-            }
+            };
             switch (try s.chosen(tr, list, depth)) {
                 .impl => return true,
                 .refused => return false,
@@ -99,7 +100,7 @@ pub fn Auto(comptime Q: type) type {
             const imp = try s.q.impl(found.def);
             var seen: outlives.Repeats = .{ .ts = s.ts };
             _ = try seen.visit(imp.trait.?.args);
-            if (seen.sensitive) return .refused;
+            if (seen.sensitive and outlives.mentions(s.ts, list)) return .refused;
             for (try s.q.predicates(found.def)) |p| switch (s.ts.get(p)) {
                 .is_trait => |v| {
                     if (outlives.indifferent(s.q.langOf(v.trait))) continue;

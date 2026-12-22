@@ -105,9 +105,13 @@ pub const Store = struct {
 
     /// Lets readers use this store from now on. The caller holds HOME/lock.
     pub fn commit(self: Store, a: A) !void {
+        try replace(self.io, try join(a, &.{ self.home, try ready(a) }), try self.text(a));
+    }
+
+    /// What `open` reads.
+    pub fn text(self: Store, a: A) !S {
         const library = self.published orelse Library{ .root = "", .outputs = "" };
-        const text = try std.fmt.allocPrint(a, "{s}\n{s}\n{d}\n{s}\n{s}\n{s}\n{d}\n", .{ try hex(a, self.compiler), self.tools, self.count, library.root, if (self.published == null) "" else library.outputs[library.outputs.len - 64 ..], if (self.native) |digest| try hex(a, digest) else "", self.roots });
-        try replace(self.io, try join(a, &.{ self.home, try ready(a) }), text);
+        return std.fmt.allocPrint(a, "{s}\n{s}\n{d}\n{s}\n{s}\n{s}\n{d}\n", .{ try hex(a, self.compiler), self.tools, self.count, library.root, if (self.published == null) "" else library.outputs[library.outputs.len - 64 ..], if (self.native) |digest| try hex(a, digest) else "", self.roots });
     }
 
     pub fn tool(self: Store, a: A, name: S) !S {
