@@ -89,6 +89,21 @@ const Orders = struct {
         slot.finer = finer;
     }
 };
+/// Room for the answers of a solver that lives as long as a crate. A program made of nested closures asks for
+/// tens of thousands of them again and again, and in a small table they evict each other.
+pub const Wide = struct {
+    const form_bits = 15;
+    const slot_bits = 16;
+    forms: [1 << form_bits]Normal,
+    slots: [1 << slot_bits]std.atomic.Value(u64),
+
+    pub fn create(a: std.mem.Allocator) error{OutOfMemory}!*Wide {
+        const w = try a.create(Wide);
+        @memset(&w.forms, .{});
+        @memset(&w.slots, .init(0));
+        return w;
+    }
+};
 /// Its answers hold for one view of opaque types, so what looks through them has its own.
 pub const Cache = struct {
     /// Gives the value of an opaque type, erased. Null where its bounds are all that anyone may know.
@@ -103,8 +118,15 @@ pub const Cache = struct {
     forms: [1024]Normal = @splat(.{}),
     evaluations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     slots: [4096]std.atomic.Value(u64) = @splat(.init(0)),
+    /// Set before the first question by an owner that keeps the cache. The small tables are for one that does not.
+    wide: ?*Wide = null,
     fn slot(c: *Cache, k: u64) *std.atomic.Value(u64) {
-        return &c.slots[(k *% 0x9e3779b97f4a7c15) >> 52];
+        const h = k *% 0x9e3779b97f4a7c15;
+        return if (c.wide) |w| &w.slots[h >> (64 - Wide.slot_bits)] else &c.slots[h >> 52];
+    }
+    fn form(c: *Cache, k: u64) *Normal {
+        const h = k *% 0x9e3779b97f4a7c15;
+        return if (c.wide) |w| &w.forms[h >> (64 - Wide.form_bits)] else &c.forms[h >> 54];
     }
 };
 pub fn concat(ts: ty.Types, a: []const Arg, b: []const Arg) !Term {
@@ -200,14 +222,17 @@ pub fn Solver(comptime Q: type) type {
             return .{ .ts = table.ts, .q = q, .table = table, .cache = cache, .env = env };
         }
         pub fn closure(s: *Self, d: Def) !query.Callable {
-            // Even a global closure id can hide local inference variables.
+            // A closure of the body in hand can hold inference variables that its id hides. Any other is finished:
+            // the query would meet a cycle in a body that is not.
+            const open = s.table.closures.get(d) orelse return s.q.callable(d);
             s.closure_reads +%= 1;
-            return s.table.closures.get(d) orelse try s.q.callable(d);
+            return open;
         }
         /// What it yields and returns. What it holds while suspended is `s.q.held`'s to say.
         pub fn coroutine(s: *Self, d: Def) !query.Coroutine {
+            const open = s.table.coroutines.get(d) orelse return s.q.coroutine(d);
             s.closure_reads +%= 1;
-            return s.table.coroutines.get(d) orelse try s.q.coroutine(d);
+            return open;
         }
         pub fn require(s: *Self, tr: Def, t: Term) anyerror!Result {
             return s.prove(try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})));
@@ -674,7 +699,7 @@ pub fn Solver(comptime Q: type) type {
             if (!flags.has_alias) return yes;
             const closed = !flags.has_infer and !s.env.isLocal() and s.trace == null;
             const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(t.*);
-            const slot = &s.cache.forms[(k *% 0x9e3779b97f4a7c15) >> 54];
+            const slot = s.cache.form(k);
             if (closed) if (slot.get(k)) |hit| if (!hit.regional or s.depth != 0 or !s.table.erased) {
                 s.regional = s.regional or (hit.regional and hit.value != t.*);
                 t.* = hit.value;

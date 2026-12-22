@@ -1287,6 +1287,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic() };
     queue.attach();
+    queue.solve_cache.wide = try .create(a);
     for (db.crates) |crate| for (crate.rows.items(.kind), 0..) |kind, i| {
         if (kind != .global_asm) continue;
         const d = try Def.init(crate.options.id, @intCast(i));
