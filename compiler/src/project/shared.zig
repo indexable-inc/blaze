@@ -57,13 +57,13 @@ pub const Shared = struct {
         instructions: u64 = 0,
     };
 
-    /// `a` lives as long as the result. A quarter of `room` is for what programs learn about the crates.
-    pub fn init(a: A, io: Io, library: *const session.Session, room: usize) !Shared {
+    /// `a` lives as long as the result.
+    pub fn init(a: A, io: Io, library: *const session.Session, rooms: Rooms) !Shared {
         const none = try a.create(Crate);
         none.* = try .empty(a, library.symbols);
         const budget = try a.create(Budget);
         budget.* = .init(general, std.math.maxInt(usize));
-        return .{ .io = io, .a = general, .room = room - room / 4, .first = library.crates.items.len, .none = none, .budget = budget, .common_room = room / 4 };
+        return .{ .io = io, .a = general, .room = rooms.crates, .first = library.crates.items.len, .none = none, .budget = budget, .common_room = rooms.common };
     }
 
     pub fn deinit(s: *Shared) void {
@@ -86,6 +86,20 @@ pub const Shared = struct {
         s.a.free(e.deps);
         s.a.destroy(e);
     }
+
+    /// Bytes for the crates, and for what programs share about them.
+    pub const Rooms = struct {
+        crates: usize,
+        common: usize,
+
+        /// An eighth each of what the system can give now, since other programs run beside this one. A table that is
+        /// too small for one large program starts again for each: with 1.5 GB for `common`, the crates of datafusion
+        /// make most of their instances anew.
+        pub fn within(available: u64) Rooms {
+            const share = std.math.lossyCast(usize, available / 8);
+            return .{ .crates = @min(share, 4_500_000_000), .common = @min(share, 6_000_000_000) };
+        }
+    };
 
     /// How long a lane waited for others. The lane writes it.
     pub const Wait = extern struct {
@@ -332,7 +346,7 @@ test "rust.session programs share the crates that they are built from" {
     var library = try session.Session.init(a, &.{});
     // With no room, each program frees what it does not use.
     for ([_]usize{ 1 << 30, 0 }, [_]usize{ 6, 8 }) |room, built| {
-        var s = try Shared.init(a, t.io, &library, room);
+        var s = try Shared.init(a, t.io, &library, .{ .crates = room, .common = room });
         defer s.deinit();
         var held: Shared.Held = .{ .shared = &s };
         defer held.deinit();

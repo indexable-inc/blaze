@@ -888,7 +888,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         lane.* = .{ .stage = stage, .target = target, .part = part, .budget = b, .scratch = .init(from), .keep = .init(from), .outputs = .init(from), .registry = .init(from) };
     }
     const dir = corpus orelse try files.corpus(a);
-    var shared: ?Shared = if (base_library != null and packages.items.len != 1) try .init(a, io, &base_library.?.front, 6_000_000_000) else null;
+    var shared: ?Shared = if (base_library != null and packages.items.len != 1) try .init(a, io, &base_library.?.front, .within(try @import("../accel/platform.zig").available(io))) else null;
     defer if (shared) |*s| s.deinit();
     for (lanes, 0..) |*lane, i| {
         lane.unlocked = unlocked;
