@@ -62,6 +62,8 @@ test "rust.code reify a function item from a lowered source program" {
 
 test "rust.code a place without a value stands for one of any type" {
     try expectSource("#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} enum Way{Known(i32),Gone(!)} struct Big(i64,i64,i64); fn big(x:&!)->Big{*x} fn open(w:&Way)->i32{match w{Way::Known(n)=>*n,Way::Gone(x)=>if big(x).1==0{*x}else{let y: ! = *x;y}}} fn f()->i32{open(&Way::Known(37))}", 37);
+    // A variant without values has no tag when it comes before the ones that have, and code can still name it.
+    try expectSource("#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} enum W<T>{Gone(T),Two(bool),N} fn make<T:Duplicable>(x:&T)->W<T>{W::Gone(*x)} fn code<T>(w:W<T>)->i32{match w{W::Two(true)=>37,W::Two(false)=>1,W::N=>2,W::Gone(_)=>3}} enum Way{Known(i32),Gone(!)} fn open(w:&Way)->i32{match w{Way::Known(n)=>*n,Way::Gone(x)=>code(make(x))}} fn f()->i32{code(W::<!>::Two(true))+code(W::<!>::N)-2+open(&Way::Known(0))}", 37);
 }
 
 test "rust.code scalar record arguments and returns preserve the field" {
