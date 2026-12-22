@@ -28,8 +28,11 @@ pub fn attributes(c: *Crate, walk: anytype) !void {
         const d = try Def.init(c.options.id, @intCast(index));
         const row = c.row(d);
         if (row.kind == .constructor) continue;
-        if (std.meta.eql(c.builtins.attributes.alloc_error, @as(?Place, row.place)))
+        const state = &c.builtins.attributes;
+        if (state.alloc_error) |p| if (std.meta.eql(p, row.place))
             try @import("attributes.zig").failureShim(c, walk, d);
+        if (state.allocator) |p| if (std.meta.eql(p, row.place))
+            try @import("attributes.zig").allocatorShims(c, walk, d);
         if (row.kind == .assoc_fn and c.row(row.parent).kind == .impl) {
             const method = c.text(row.name);
             if (std.mem.startsWith(u8, method, "new_") and std.meta.stringToEnum(@import("../format.zig").Style, method[4..]) != null)

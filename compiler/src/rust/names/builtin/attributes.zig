@@ -69,7 +69,6 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place) !Decision {
             const slot = if (alloc) &c.builtins.attributes.allocator else &c.builtins.attributes.alloc_error;
             if (tag != (if (alloc) tree.Tag.item_static else tree.Tag.item_fn) or attr.args.start != attr.args.end) try c.fault(at, .invalid_attribute, name) else if (slot.* != null) try c.fault(at, .duplicate, name) else {
                 slot.* = place;
-                if (alloc) try c.fault(at, .gap, "global_allocator: allocator ABI shims");
             }
             return .keep;
         },
@@ -197,7 +196,7 @@ fn opaqueDefs(c: *Crate, x: Pending) ![]const ids.Def {
     return defs.items;
 }
 
-fn layoutConstructor(c: *Crate) !ids.Def {
+fn layoutConstructor(c: *Crate, name: Str) !ids.Def {
     const layout = @import("input.zig").lang(c, c, "alloc_layout") orelse return error.MissingLayout;
     const h = c.home(layout);
     var found: ?ids.Def = null;
@@ -205,7 +204,7 @@ fn layoutConstructor(c: *Crate) !ids.Def {
         if (kind != .assoc_fn) continue;
         const method = try ids.Def.init(h.options.id, @intCast(i));
         const row = h.row(method);
-        if (!eq(h.text(row.name), "from_size_align_unchecked")) continue;
+        if (!eq(h.text(row.name), name)) continue;
         const parent = h.row(row.parent);
         if (parent.kind != .impl) continue;
         const p = parent.place;
@@ -217,9 +216,80 @@ fn layoutConstructor(c: *Crate) !ids.Def {
     return found orelse error.MissingLayoutConstructor;
 }
 
+const Abi = struct { method: Str, attr: Str, params: Str, args: Str, ret: Str };
+const functions = [_]Abi{
+    .{ .method = "alloc", .attr = "rustc_allocator", .params = "size:usize,align:__Align", .args = "__layout(size,align)", .ret = "*mut u8" },
+    .{ .method = "dealloc", .attr = "rustc_deallocator", .params = "ptr:*mut u8,size:usize,align:__Align", .args = "ptr,__layout(size,align)", .ret = "()" },
+    .{ .method = "realloc", .attr = "rustc_reallocator", .params = "ptr:*mut u8,size:usize,align:__Align,new_size:usize", .args = "ptr,__layout(size,align),new_size", .ret = "*mut u8" },
+    .{ .method = "alloc_zeroed", .attr = "rustc_allocator_zeroed", .params = "size:usize,align:__Align", .args = "__layout(size,align)", .ret = "*mut u8" },
+};
+const Methods = [functions.len]ids.Def;
+
+fn allocatorMethods(h: *const Crate) !Methods {
+    var result: ?Methods = null;
+    for (h.rows.items(.kind), 0..) |kind, i| {
+        if (kind != .trait) continue;
+        const trait = try ids.Def.init(h.options.id, @intCast(i));
+        const p = h.row(trait).place;
+        const t = h.ast(p.buffer);
+        const tr = t.as(.item_trait, p.node);
+        if (!tr.flags.is_unsafe) continue;
+        // The trait has no language item. Only use its declared stability
+        // feature in the crate defining the layout language item.
+        for (h.attrs(trait)) |at| {
+            const ast = h.ast(at.buffer);
+            if (ast.tag(at.node) != .attr) continue;
+            const attr = ast.as(.attr, at.node);
+            const v = h.view(at.buffer);
+            if (!eq(v.word(@backingInt(ast.token(attr.path))), "stable")) continue;
+            const start = @backingInt(attr.args.start);
+            if (@backingInt(attr.args.end) < start + 5 or !eq(v.word(start + 1), "feature") or !eq(v.word(start + 3), "\"global_alloc\"")) continue;
+            if (result != null) return error.AmbiguousAllocator;
+            var methods: Methods = @splat(ids.Def.none);
+            for (t.list(tr.items)) |node| {
+                if (t.tag(node) != .item_fn) continue;
+                const name = h.view(p.buffer).word(@backingInt(t.as(.item_fn, node).name));
+                for (functions, &methods) |abi, *dest| {
+                    if (eq(name, abi.method)) dest.* = h.owners.get(.{ .buffer = p.buffer, .node = node }) orelse return error.MissingAllocationMethod;
+                }
+            }
+            for (methods) |m| if (m == ids.Def.none) return error.MissingAllocationMethod;
+            result = methods;
+        }
+    }
+    return result orelse error.MissingAllocator;
+}
+
+pub fn allocatorShims(c: *Crate, walk: anytype, d: ids.Def) !void {
+    const p = c.row(d).place;
+    const make = layoutConstructor(c, "from_size_alignment_unchecked") catch |err| return c.fault(p, .gap, @errorName(err));
+    const h = c.home(make);
+    const site = h.row(make).place;
+    const t = h.ast(site.buffer);
+    const params = t.list(t.as(.item_fn, site.node).params);
+    if (params.len != 2 or t.tag(params[1]) != .param) return c.fault(p, .gap, "allocator layout signature");
+    const alignment = @import("derive.zig").typePath(h, make, site, t.as(.param, params[1]).ty) orelse return c.fault(p, .gap, "allocator alignment");
+    const methods = allocatorMethods(h) catch |err| return c.fault(p, .gap, @errorName(err));
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(c.a, "const _: () = {");
+    for (functions, 0..) |abi, i| {
+        try out.print(c.a, "#[rustc_std_internal_symbol] #[{s}] unsafe fn __rust_{s}({s})->{s}{{__call{d}(&__instance,{s})}}", .{ abi.attr, abi.method, abi.params, abi.ret, i, abi.args });
+    }
+    try out.appendSlice(c.a, "};");
+    const tokens = try @import("../builtin.zig").generated(c.a, c.view(p.buffer), @backingInt(c.ast(p.buffer).token(p.node)), out.items);
+    const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+    for (tokens.text, 0..) |sym, i| {
+        if (sym == .empty) continue;
+        const name = c.text(sym);
+        const def = if (eq(name, "__instance")) d else if (eq(name, "__layout")) make else if (eq(name, "__Align")) alignment else if (std.mem.startsWith(u8, name, "__call")) methods[name[6] - '0'] else continue;
+        try c.direct.put(c.a, .{ .buffer = target, .token = @intCast(i) }, def);
+    }
+    try walk.derived(c.scope(d), p, tokens);
+}
+
 pub fn failureShim(c: *Crate, walk: anytype, d: ids.Def) !void {
     const p = c.row(d).place;
-    const make = layoutConstructor(c) catch |err| return c.fault(p, .gap, @errorName(err));
+    const make = layoutConstructor(c, "from_size_align_unchecked") catch |err| return c.fault(p, .gap, @errorName(err));
     const source =
         \\const _: () = {
         \\    #[rustc_std_internal_symbol]
@@ -272,6 +342,13 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
             \\impl Shape {unsafe fn from_size_align_unchecked(a:usize,b:usize)->Self {Shape}}
             \\#[rustc_builtin_macro(alloc_error_handler)] pub macro handle($t:tt){}
             \\#[handle] fn failure(x:Shape)->!{loop{}}
+            \\struct Boundary;
+            \\impl Shape {unsafe fn from_size_alignment_unchecked(a:usize,b:Boundary)->Self {Shape}}
+            \\#[stable(feature="global_alloc")] unsafe trait Provider {
+            \\    fn alloc(); fn dealloc(); fn realloc(); fn alloc_zeroed();
+            \\}
+            \\#[rustc_builtin_macro(global_allocator)] pub macro memory($t:tt){}
+            \\#[memory] static INSTANCE:u8=1;
             ;
         }
     };
@@ -286,4 +363,5 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
     try std.testing.expectEqual(0, c.faults().len);
     try std.testing.expectEqual(1, c.builtins.attributes.opaque_defs.count());
     try std.testing.expect(c.output(c.builtins.attributes.alloc_error.?) != null);
+    try std.testing.expect(c.output(c.builtins.attributes.allocator.?) != null);
 }
