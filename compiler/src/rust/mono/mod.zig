@@ -1023,7 +1023,7 @@ pub const Queue = struct {
             self.jobs.items[i].body = g;
             try self.locations.body(self, &g, self.options(self.jobs.items[i]));
         } else if (job.shim != null) {
-            try self.locations.at(self, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def));
+            try self.locations.at(self, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), false);
         }
     }
 

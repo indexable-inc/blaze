@@ -9,6 +9,7 @@ const constants = code.constants;
 const S = []const u8;
 
 const ImageId = constants.ImageId;
+const Crate = @import("../names/crate.zig").Crate;
 const input = @import("../names/builtin/input.zig");
 const Key = struct { file: ImageId, line: u32, column: u32 };
 
@@ -23,25 +24,15 @@ pub const Locations = struct {
     pub fn body(self: *Locations, queue: anytype, b: *const g.Body, opts: code.calls.Options) !void {
         for (b.blocks, 0..) |block, i| {
             if (!try code.calls.needsLocation(queue.ts, b, opts, @fromBackingInt(@intCast(i)))) continue;
-            try self.at(queue, .{ .crate = b.owner.crate, .origin = block.origin });
+            try self.at(queue, .{ .crate = b.owner.crate, .origin = block.origin }, block.terminator == .call);
         }
     }
 
-    pub fn at(self: *Locations, queue: anytype, site: constants.Site) !void {
+    /// `called` when an operator there is a function of its type.
+    pub fn at(self: *Locations, queue: anytype, site: constants.Site, called: bool) !void {
         if (queue.pool.locations.contains(site)) return;
         const home = queue.q.db.crates[site.crate];
-        const place = site.origin.place;
-        // A method call reports the method's name: the receiver may start lines above.
-        const node = home.ast(place.buffer).get(place.node);
-        const token = @backingInt(if (node == .expr_method) node.expr_method.name else site.origin.token);
-        // A block is found by its brace, and one that makes a coroutine starts at the words before it.
-        const words: u32 = if (node == .block) switch (node.block.kind) {
-            .async_, .gen => 1,
-            .async_move, .async_gen, .gen_move => 2,
-            .async_gen_move => 3,
-            .const_, .unsafe_, .plain, .try_ => 0,
-        } else 0;
-        const found = try input.position(home, place.buffer, token - words);
+        const found = try input.position(home, site.origin.place.buffer, reported(home, site.origin, called));
         const lines = try self.lines.getOrPut(queue.a, .{ site.crate, found.buffer });
         if (!lines.found_existing) {
             errdefer _ = self.lines.remove(.{ site.crate, found.buffer });
@@ -49,6 +40,52 @@ pub const Locations = struct {
         }
         const where = try found.lineColumn(lines.value_ptr.*);
         try queue.pool.locate(site, try self.record(queue, home.options.printed, found.file, where.line, where.column));
+    }
+
+    /// The token that stands for an expression.
+    fn reported(home: *const Crate, origin: @FieldType(constants.Site, "origin"), called: bool) u32 {
+        const place = origin.place;
+        const tree = home.ast(place.buffer);
+        const v = home.view(place.buffer);
+        const first = @backingInt(origin.token);
+        // What it starts with, and a token of the expression itself.
+        const start: u32, const own: u32 = switch (tree.get(place.node)) {
+            // The receiver of a method may start lines above.
+            .expr_method => |x| .{ @backingInt(x.name), @backingInt(x.name) + 1 },
+            .expr_index => |x| blk: {
+                const open = before(v, @backingInt(tree.token(x.index)), .l_bracket);
+                break :blk .{ if (called) open else first, open };
+            },
+            .expr_call => |x| .{ first, if (x.args.len != 0) before(v, @backingInt(tree.token(tree.list(x.args)[0])), .l_paren) else after(v, first, .l_paren) },
+            inline .expr_binary, .expr_assign_op => |x| .{ first, @backingInt(x.op_token) },
+            // A block is found by its brace, and one that makes a coroutine starts at the words before it.
+            .block => |x| blk: {
+                const words: u32 = switch (x.kind) {
+                    .async_, .gen => 1,
+                    .async_move, .async_gen, .gen_move => 2,
+                    .async_gen_move => 3,
+                    .const_, .unsafe_, .plain, .try_ => 0,
+                };
+                break :blk .{ first - words, first - words };
+            },
+            else => .{ first, first },
+        };
+        // An expression that a macro makes of its arguments is the macro's.
+        return if (v.origin(own).context == .root) start else own;
+    }
+
+    fn before(v: anytype, from: u32, tag: @TypeOf(v.tokens.tags[0])) u32 {
+        var i = from;
+        while (i != 0) {
+            i -= 1;
+            if (v.tokens.tags[i] == tag) return i;
+        }
+        return from;
+    }
+
+    fn after(v: anytype, from: u32, tag: @TypeOf(v.tokens.tags[0])) u32 {
+        for (v.tokens.tags[from..], from..) |t, i| if (t == tag) return @intCast(i);
+        return from;
     }
 
     fn record(self: *Locations, queue: anytype, printed: ?@import("../names/crate.zig").Printed, file: S, line: u32, column: u32) !ImageId {
