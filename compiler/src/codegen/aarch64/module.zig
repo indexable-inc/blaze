@@ -56,6 +56,7 @@ const opt = @import("../../ir/opt/driver.zig");
 const CompileBatch = struct {
     module: *const Module,
     mode: CodegenMode,
+    cpu: types.CpuFeatures,
 
     ipra: Clobbers = .{},
     arenas: []std.heap.ArenaAllocator,
@@ -84,7 +85,7 @@ const CompileBatch = struct {
         const result = &batch.results[idx];
         const arena = batch.arenas[id].allocator();
         result.* = .{};
-        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs);
+        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs);
         if (batch.ipra.callee_clobbers) |masks| result.clobber_mask = result.summarize(masks);
     }
 
@@ -172,28 +173,28 @@ const CompileBatch = struct {
     }
 };
 
-pub fn compileOptimizedModuleFused(allocator: Allocator, module: *Module, mode: CodegenMode) !CompiledModule {
+pub fn compileOptimizedModuleFused(allocator: Allocator, module: *Module, mode: CodegenMode, cpu: types.CpuFeatures) !CompiledModule {
     var dirty: []bool = undefined;
     _ = try opt.rounds(allocator, module, .{}, &dirty);
     defer allocator.free(dirty);
-    return emit(true, true, allocator, module, mode, dirty, null);
+    return emit(true, true, allocator, module, mode, cpu, dirty, null);
 }
 
 /// Compiles an entire `Module` into a flat, position-independent AArch64 image
 /// usable identically in both `MAP_JIT` and standalone Mach-O executables.
-pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenMode) CodegenError!CompiledModule {
-    return emit(false, true, allocator, module, mode, null, null);
+pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenMode, cpu: types.CpuFeatures) CodegenError!CompiledModule {
+    return emit(false, true, allocator, module, mode, cpu, null, null);
 }
 
-pub fn compileFullAbi(allocator: Allocator, module: *const Module, mode: CodegenMode) CodegenError!CompiledModule {
-    return emit(false, false, allocator, module, mode, null, null);
+pub fn compileFullAbi(allocator: Allocator, module: *const Module, mode: CodegenMode, cpu: types.CpuFeatures) CodegenError!CompiledModule {
+    return emit(false, false, allocator, module, mode, cpu, null, null);
 }
 
-pub fn compileWithDeps(a: Allocator, m: *const Module, cache: *DepBuild) !CompiledModule {
-    return emit(false, true, a, m, .native, null, cache);
+pub fn compileWithDeps(a: Allocator, m: *const Module, cpu: types.CpuFeatures, cache: *DepBuild) !CompiledModule {
+    return emit(false, true, a, m, .native, cpu, null, cache);
 }
 
-fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module: *const Module, mode: CodegenMode, pending: ?[]bool, cache: anytype) (if (fused or @TypeOf(cache) != @TypeOf(null)) anyerror else CodegenError)!CompiledModule {
+fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module: *const Module, mode: CodegenMode, cpu: types.CpuFeatures, pending: ?[]bool, cache: anytype) (if (fused or @TypeOf(cache) != @TypeOf(null)) anyerror else CodegenError)!CompiledModule {
     var out: CompiledModule = .{};
     errdefer out.deinit(allocator);
 
@@ -228,7 +229,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         defer for (workers) |*arena| arena.deinit();
         const failures = try scratch.alloc(?anyerror, lanes);
         @memset(failures, null);
-        var batch = CompileBatch{ .module = module, .mode = mode, .arenas = workers, .results = results, .ipra = .{ .callee_clobbers = masks }, .pending = pending, .output = .{ .child = allocator }, .failures = failures };
+        var batch = CompileBatch{ .module = module, .mode = mode, .cpu = cpu, .arenas = workers, .results = results, .ipra = .{ .callee_clobbers = masks }, .pending = pending, .output = .{ .child = allocator }, .failures = failures };
         // Fused jobs classify after optimization. Emit leaves in the first pass.
         var first: usize = 0;
         for (module.functions.items, results, 0..) |*f, *r, i| {
@@ -378,8 +379,8 @@ test "store.store_tests. BZFN native leaf splice preserves callers and invalidat
         try cache.prepare(2);
         for (0..2) |i| try cache.consider(@splat(2), &m, i);
         try t.expect(cache.pending[1]);
-        const expected = try compileModule(a, &m, .native);
-        const actual = try compileWithDeps(a, &m, &cache);
+        const expected = try compileModule(a, &m, .native, .native());
+        const actual = try compileWithDeps(a, &m, .native(), &cache);
         try t.expectEqual(hits, cache.count);
         try t.expectEqualSlices(u32, expected.words.items, actual.words.items);
         try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);

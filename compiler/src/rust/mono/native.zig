@@ -183,7 +183,7 @@ pub fn compile(a: A, io: std.Io, home: []const u8, module: *const ssa.Module, hi
         f.name = "rust.mono";
         try cache.consider(shard(f), &view, i);
     }
-    const image = try arm.compileWithDeps(a, &view, &cache);
+    const image = try arm.compileWithDeps(a, &view, .native(), &cache);
     hits.* = cache.count;
     return image;
 }
@@ -225,7 +225,7 @@ test "rust.mono native leaves survive renaming and reordering but invalidate on 
         if (case.first) _ = try m.addFunction(a, f);
         _ = try m.addFunction(a, try caller.finish());
         if (!case.first) _ = try m.addFunction(a, f);
-        const expected = try arm.compileModule(a, &m, .native);
+        const expected = try arm.compileModule(a, &m, .native, .native());
         var hits: usize = 0;
         const actual = try compile(a, t.io, home, &m, &hits);
         try t.expectEqual(case.hits, hits);

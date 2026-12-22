@@ -257,7 +257,7 @@ pub const LazyJitEngine = struct {
         var constants: std.ArrayList(types.RodataPatch) = .empty;
         var globals: std.ArrayList(types.GlobalPatch) = .empty;
         var externs: std.ArrayList(types.ExternPatch) = .empty;
-        const frame = try @import("../codegen/aarch64/function.zig").compileFunction(a, a, a, if (release) &optimized else original, .native, &.{}, &words, &calls, &pointers, &constants, &globals, &externs);
+        const frame = try @import("../codegen/aarch64/function.zig").compileFunction(a, a, a, if (release) &optimized else original, .native, .native(), &.{}, &words, &calls, &pointers, &constants, &globals, &externs);
         var summary: ipo.FnSummary = .{};
         if (release) {
             summary = initial;

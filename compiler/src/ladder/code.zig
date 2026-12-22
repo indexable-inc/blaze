@@ -37,7 +37,7 @@ pub fn worker(a: A, file: S) !u8 {
         if (std.mem.eql(u8, sample.file, file)) break sample.source;
     } else return error.UnknownFixture;
     try mono.single(a, source, null, &product);
-    var image = try arm.compileModule(a, &product.module, .native);
+    var image = try arm.compileModule(a, &product.module, .native, .native());
     defer image.deinit(a);
     var code = try jit.JitArena.loadNamed(a, &image, &product.module);
     defer code.deinit();
@@ -118,7 +118,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
                 try w.print("run: {s} FAILED {s} at definition {d}\n", .{ sample.file, product.fault orelse @errorName(err), product.at.index });
                 continue;
             };
-            var image = try arm.compileModule(a, &product.module, .native);
+            var image = try arm.compileModule(a, &product.module, .native, .native());
             defer image.deinit(a);
             stats.add(product, start);
             try mono.native.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image, product.entry);
@@ -135,7 +135,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
                 try w.print("run: {s} FAILED {s} at {f}\n", .{ p.name, product.fault orelse @errorName(err), At{ .lib = &lib, .def = product.at } });
                 continue;
             };
-            var image = try arm.compileModule(a, &product.module, .native);
+            var image = try arm.compileModule(a, &product.module, .native, .native());
             defer image.deinit(a);
             stats.add(product, start);
             // A JIT worker would load the whole library again for each program.
@@ -155,7 +155,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
                 try w.print("run: {s} FAILED {s} at {f}\n", .{ p.package, product.fault orelse @errorName(err), At{ .lib = &lib, .def = product.at } });
                 continue;
             };
-            var image = try arm.compileModule(a, &product.module, .native);
+            var image = try arm.compileModule(a, &product.module, .native, .native());
             defer image.deinit(a);
             stats.add(product, start);
             const worker_path = opts.host_worker orelse try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(io, a), "blaze-host-worker" });

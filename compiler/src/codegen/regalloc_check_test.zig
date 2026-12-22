@@ -205,7 +205,7 @@ test "planted allocation faults are all refused" {
             var planter = Planter(decode){ .a = a };
             decode.witness = &planter.witness;
             defer decode.witness = null;
-            var out = try (if (isa == 0) arm else x86).compileModule(a, &m, mode);
+            var out = try if (isa == 0) arm.compileModule(a, &m, mode, .native()) else x86.compileModule(a, &m, mode);
             out.deinit(a);
             for (std.enums.values(Plant)) |kind| {
                 errdefer std.debug.print("{t} {t}: nothing planted\n", .{ mode, kind });

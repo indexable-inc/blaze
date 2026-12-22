@@ -45,6 +45,7 @@ pub fn compileFunction(
     patch_allocator: Allocator,
     original: *const Function,
     syscall_target: CodegenMode,
+    cpu: types.CpuFeatures,
     callee_clobbers: ?[]const u32,
     code: *std.ArrayListUnmanaged(u32),
     call_patches: *std.ArrayListUnmanaged(CallPatch),
@@ -74,11 +75,11 @@ pub fn compileFunction(
         }
     }
     defer if (lowered) |*f| f.deinit(scratch);
-    const scalars: []emit.Scalar = if (mode == .native and enc.hasCssc()) try arithmetic.scalarize(scratch, original, &lowered) else &.{};
+    const scalars: []emit.Scalar = if (mode == .native and cpu.cssc) try arithmetic.scalarize(scratch, original, &lowered) else &.{};
     const func = if (lowered) |*f| f else original;
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
-    const cold: []const bool = if (mode == .native) try @import("branch.zig").coldBlocks(scratch, func) else &.{};
+    const cold: []const bool = if (mode == .native) try @import("branch.zig").coldBlocks(scratch, func, cpu) else &.{};
     if (n_insts == 0 or n_blocks == 0) return 0;
 
     const ops = func.insts.items(.op);
@@ -320,7 +321,7 @@ pub fn compileFunction(
                 .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try arithmetic.convert(allocator, code, func, mode, locs, i),
                 .select => {
                     const user = if (mode == .native and use_count[i] == 1) allocation.single_user[i] else NONE;
-                    try arithmetic.select(allocator, code, func, mode, locs, i, fused, user != NONE and ops[user] == .store8 and rhss[user] == i);
+                    try arithmetic.select(allocator, code, func, mode, cpu, locs, i, fused, user != NONE and ops[user] == .store8 and rhss[user] == i);
                 },
                 .gep => {
                     const rbase = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);

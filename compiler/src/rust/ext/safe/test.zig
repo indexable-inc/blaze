@@ -342,7 +342,7 @@ fn execute(a: std.mem.Allocator, src: []const u8) !i32 {
     var out: mono.Product = .{};
     errdefer std.debug.print("{s}\n{s}\n", .{ src, out.fault orelse "" });
     try mono.singleEdition(a, try std.mem.concat(a, u8, &.{ head, "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {} impl Copy for i32 {}\n", src }), null, &out, .blaze);
-    var image = try @import("../../../codegen/aarch64.zig").compileModule(a, &out.module, .native);
+    var image = try @import("../../../codegen/aarch64.zig").compileModule(a, &out.module, .native, .native());
     defer image.deinit(a);
     var code = try @import("../../../codegen/jit.zig").JitArena.loadNamed(a, &image, &out.module);
     defer code.deinit();
