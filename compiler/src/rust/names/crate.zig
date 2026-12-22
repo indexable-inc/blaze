@@ -930,9 +930,11 @@ pub fn build(a: A, o: Options) !Crate {
     try files.ask(c.scratch, &first, .root(o.file));
     const p = try c.source(first, .{ .file = o.file });
     const node = c.ast(p.buffer).as(.root, p.node);
-    const m = try attrs_mod.read(&c, p, node.attrs);
-    _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, m orelse .{});
-    if (m) |flags| {
+    // A crate that its own `#![cfg]` turns off is an empty one, with the library and a test harness as any other.
+    const on = try attrs_mod.read(&c, p, node.attrs);
+    _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, on orelse .{});
+    {
+        const flags = on orelse @as(@typeInfo(@TypeOf(on)).optional.child, .{});
         if (!flags.no_core and !flags.no_implicit_prelude) for (o.libraries) |lib| {
             const meta = lib.metadata.items[0];
             if (flags.no_std and !meta.no_core) continue;
@@ -955,7 +957,7 @@ pub fn build(a: A, o: Options) !Crate {
                 } else try c.fault(p, .gap, "edition prelude");
             }
         };
-        try @import("collect.zig").run(&c, p, node.items);
+        try @import("collect.zig").run(&c, p, if (on == null) .{} else node.items);
     }
     try c.finish();
     try c.settle();

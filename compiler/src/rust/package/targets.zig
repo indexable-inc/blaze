@@ -39,10 +39,37 @@ pub fn discoverTables(a: A, io: Io, tables: []const Table, p: m.Package) ![]cons
     const auto = try flag(pkg, "autobins", p.edition != .rust2015 or bin_count == 0);
     if (auto or bin_count > 0) {
         const candidates = if (auto or infer_bin_paths) try source.binaries() else &.{};
-        try source.mergeBins(&out, tables, candidates, auto);
+        try source.merge(&out, tables, candidates, auto, .bin);
     }
     if (out.items.len == first) return error.NoBuildTargets;
     return out.items;
+}
+
+/// The programs of `tests/`, and those that the manifest names. Only a root's are ever built, so `discover` leaves them out.
+pub fn integration(a: A, io: Io, tables: []const Table, p: m.Package) ![]const m.Target {
+    var package: ?Table = null;
+    var named: usize = 0;
+    for (tables) |t| {
+        if (t.is("package") or t.is("project")) package = t;
+        named += @intFromBool(t.is("test"));
+    }
+    const pkg = package orelse return error.MissingPackage;
+    const dir = try Io.Dir.cwd().openDir(io, p.dir, .{});
+    defer dir.close(io);
+    const source: Source = .{ .a = a, .io = io, .dir = dir, .package = p };
+    const auto = try flag(pkg, "autotests", p.edition != .rust2015 or named == 0);
+    if (!auto and named == 0) return &.{};
+    var candidates: Targets = .empty;
+    try source.below(&candidates, "tests", .@"test");
+    var out: Targets = .empty;
+    try source.merge(&out, tables, candidates.items, auto, .@"test");
+    return out.items;
+}
+
+/// Cargo's `test` and `harness` of a target.
+fn testsOf(t: Table) !m.Tests {
+    if (!try flag(t, "test", true)) return .none;
+    return if (try flag(t, "harness", true)) .harness else .own;
 }
 
 fn eq(a: S, b: S) bool {
@@ -77,7 +104,7 @@ fn procMacro(t: Table) !bool {
     return proc;
 }
 
-fn binRequirements(t: Table) ![]const S {
+fn requirements(t: Table) ![]const S {
     if (try flag(t, "proc-macro", try flag(t, "proc_macro", false))) return error.BinaryProcMacro;
     if (t.field("crate-type") orelse t.field("crate_type")) |f| {
         const types = f.array orelse return error.InvalidBinaryType;
@@ -159,43 +186,49 @@ const Source = struct {
             .edition = if (lib) |t| try edition(t) else null,
             .name = name,
             .path = path,
+            .tests = if (lib) |t| try testsOf(t) else .harness,
         };
     }
 
     fn binaries(self: Source) ![]const m.Target {
         var bins: Targets = .empty;
         if (try self.file("src/main.rs")) try bins.append(self.a, .{ .kind = .bin, .name = self.package.name, .path = "src/main.rs" });
-        const dir = self.dir.openDir(self.io, "src/bin", .{ .iterate = true }) catch |err| switch (err) {
-            error.FileNotFound => return bins.items,
+        try self.below(&bins, "src/bin", .bin);
+        return bins.items;
+    }
+
+    /// Each file of `folder`, and each folder in it with a `main.rs`.
+    fn below(self: Source, out: *Targets, comptime folder: S, kind: @FieldType(m.Target, "kind")) !void {
+        const dir = self.dir.openDir(self.io, folder, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return,
             else => return err,
         };
         defer dir.close(self.io);
         var it = dir.iterate();
         while (try it.next(self.io)) |entry| {
             if (entry.name.len == 0 or entry.name[0] == '.') continue;
-            const kind = switch (entry.kind) {
+            const what = switch (entry.kind) {
                 .sym_link, .unknown => (try dir.statFile(self.io, entry.name, .{})).kind,
                 else => entry.kind,
             };
-            const bin: m.Target = switch (kind) {
+            const target: m.Target = switch (what) {
                 .file => blk: {
                     if (!std.mem.endsWith(u8, entry.name, ".rs")) continue;
-                    const path = try std.fmt.allocPrint(self.a, "src/bin/{s}", .{entry.name});
-                    break :blk .{ .kind = .bin, .name = std.fs.path.stem(path), .path = path };
+                    const path = try std.fmt.allocPrint(self.a, folder ++ "/{s}", .{entry.name});
+                    break :blk .{ .kind = kind, .name = std.fs.path.stem(path), .path = path };
                 },
                 .directory => blk: {
-                    const path = try std.fmt.allocPrint(self.a, "src/bin/{s}/main.rs", .{entry.name});
+                    const path = try std.fmt.allocPrint(self.a, folder ++ "/{s}/main.rs", .{entry.name});
                     if (!try self.file(path)) continue;
-                    break :blk .{ .kind = .bin, .name = path["src/bin/".len..][0..entry.name.len], .path = path };
+                    break :blk .{ .kind = kind, .name = path[folder.len + 1 ..][0..entry.name.len], .path = path };
                 },
                 else => continue,
             };
-            try bins.append(self.a, bin);
+            try out.append(self.a, target);
         }
-        return bins.items;
     }
 
-    fn mergeBins(self: Source, out: *Targets, tables: []const Table, candidates: []const m.Target, auto: bool) !void {
+    fn merge(self: Source, out: *Targets, tables: []const Table, candidates: []const m.Target, auto: bool, comptime kind: @FieldType(m.Target, "kind")) !void {
         const first = out.items.len;
         var inferred: std.StringHashMapUnmanaged(?S) = .empty;
         for (candidates) |candidate| {
@@ -205,23 +238,24 @@ const Source = struct {
         var names: std.StringHashMapUnmanaged(void) = .empty;
         var paths: std.StringHashMapUnmanaged(void) = .empty;
         for (tables) |t| {
-            if (!t.is("bin")) continue;
+            if (!t.is(@tagName(kind))) continue;
             const name = t.get("name") orelse return error.MissingBinaryName;
             if (name.len == 0) return error.MissingBinaryName;
             if ((try names.getOrPut(self.a, name)).found_existing) return error.DuplicateBinary;
             const path: S = blk: {
                 if (t.get("path")) |path| break :blk try self.explicit(path);
                 if (inferred.get(name)) |unique| break :blk unique orelse return error.AmbiguousBinary;
-                if (self.package.edition == .rust2015 and try self.file("src/main.rs")) break :blk "src/main.rs";
+                if (kind == .bin and self.package.edition == .rust2015 and try self.file("src/main.rs")) break :blk "src/main.rs";
                 return error.MissingBinaryPath;
             };
             try paths.put(self.a, path, {});
             try out.append(self.a, .{
-                .kind = .bin,
+                .kind = kind,
                 .path = path,
                 .name = name,
                 .edition = try edition(t),
-                .required = try binRequirements(t),
+                .required = try requirements(t),
+                .tests = try testsOf(t),
             });
         }
         // An explicit entry can rename the inferred target or move it to another path.
@@ -301,6 +335,18 @@ test "rust.package explicit targets and file discovery by edition" {
     }) |failure| {
         try testing.expectError(failure.err, discover(a, io, failure.src, pkg));
     }
+    try tmp.dir.createDirPath(io, "tests/big");
+    for ([_]S{ "tests/a.rs", "tests/big/main.rs", "tests/big/part.rs", "tests/data.txt" }) |path| try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "" });
+    const names = "[package]\n[lib]\ntest=false\n[[test]]\nname='x'\npath='tests/a.rs'\nharness=false\nrequired-features=['f']\n";
+    for ([_]S{ "[package]", names, "[package]\nautotests=false\n[[test]]\nname='big'" }, [_][]const S{ &.{ "a", "big" }, &.{ "big", "x" }, &.{"big"} }) |src, want| {
+        const found = try integration(a, io, try toml.parse(a, src), pkg);
+        try testing.expectEqual(want.len, found.len);
+        for (want, found) |name, target| {
+            try testing.expectEqualStrings(name, target.name);
+            try testing.expect(target.kind == .@"test" and target.tests == @as(m.Tests, if (eq(name, "x")) .own else .harness));
+        }
+    }
+    try testing.expectEqual(.none, (try discover(a, io, names, pkg))[1].tests);
     try tmp.dir.writeFile(io, .{ .sub_path = "src/bin/tool.rs", .data = "" });
     try testing.expectError(error.AmbiguousBinary, discover(a, io, "[package]", pkg));
 }

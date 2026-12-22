@@ -1801,6 +1801,14 @@ test "rust.body a path through an inferred type finds a trait's item" {
     try t.end();
 }
 
+test "rust.body a closure whose result names a projection of the caller's type fits a goal that names its value" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;} trait Pa{type O; type E;} struct Tk<E>(E); impl<E> Pa for Tk<E>{type O=u8; type E=E;} struct Fm<F,G>(F,G);" ++
+        " impl<F:Pa,G,H> Pa for Fm<F,G> where G:FnOnce(<F as Pa>::O)->H,H:Pa<E=<F as Pa>::E>{type O=H::O; type E=F::E;} fn take<C,E>(c:C)->impl Pa<O=u8,E=E>{Tk(loop{})} fn fm<F:Pa,G,H>(f:F,g:G)->Fm<F,G> where G:FnOnce(F::O)->H,H:Pa<E=F::E>{Fm(f,g)}" };
+    t.row("fn f<X,F:Pa<E=X>>(f:F)->impl Pa<O=u8,E=X>{fm(f,|n|take(n))}", null);
+    t.row("fn f<X,Y,F:Pa<E=X>>(f:F)->impl Pa<O=u8,E=Y>{fm(f,|n|take(n))}", .projection_mismatch);
+    try t.end();
+}
+
 test "rust.body a projection's value is known before an argument or an async block's result meets it" {
     var t: Table = .{ .after = " #[lang=\"copy\"] trait Cp{} #[lang=\"sized\"] trait Z{} #[lang=\"future_trait\"] trait Fu{#[lang=\"future_output\"] type O;} struct Or<X,Y>(X,Y); trait Q{} impl<T,X:Fu<O=T>,Y:Fu<O=T>> Q for Or<X,Y>{} fn need<X:Q>(x:X){} trait Two:Fu{fn two<F:Fu<O=Self::O>>(self,f:F)->Or<Self,F> where Self:Z{loop{}}} impl<F:Fu> Two for F{}" ++
         " trait D{type G;} struct Pin<P>(P); impl<P:D> Pin<P>{fn set(&mut self,v:P::G) where P::G:Z{loop{}}} struct Bx<T>(T); impl<T> D for Bx<T>{type G=T;} trait Bo<T>{} impl<T> Bo<T> for T{} impl<T> Bo<T> for &T{} struct M<T>(T); struct A<B,T>(B,T); fn new<T,B:Bo<M<T>>>(b:B)->A<B,T>{loop{}}" };

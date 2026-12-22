@@ -278,6 +278,16 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
             else => try goals.append(a, goal),
         }
     };
+    // `R: Ranged<O = Def>` says no for `G<?T>` as soon as its only impl says `O = NoDef`, whatever T is. The goal
+    // alone stays open until T is known.
+    for (goals.items) |goal| switch (ts.get(goal)) {
+        .is_projection => |p| if (p.regions == 0 and p.term.sort == .ty) {
+            const target = try types.relate.generalize(&table, try types.fold.eraseFree(ts, p.term.term()), &aliases, .refuse);
+            const alias = try types.fold.eraseFree(ts, try ts.make(.{ .alias = .{ .kind = .projection, .def = p.def, .args = p.args } }));
+            try aliases.append(a, .{ .alias = alias, .target = target });
+        },
+        else => {},
+    };
     const given = try a.dupe(ty.Term, goals.items);
     defer a.free(given);
     var unknowable = false;
