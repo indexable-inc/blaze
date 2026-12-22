@@ -17,8 +17,17 @@ pub fn run(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const typ
 pub fn runWithItems(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, edition: ids.Edition, overflow: bool) !Result {
     return family(a, ts, q, h, t, output, edition, overflow, null);
 }
-pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, edition: ids.Edition, overflow: bool, children: ?*std.ArrayList(g.Body)) !Result {
+pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, overflow: bool, children: ?*std.ArrayList(g.Body)) !Result {
     if (t.faults.len != 0) return error.GapFaultedBody;
+    const output = if (t.opaque_defs.len == 0) declared else blk: {
+        var walk: Reveal = .{ .a = a, .ts = ts };
+        for (t.opaque_defs) |def| {
+            const entry = try walk.defs.getOrPut(a, def.def);
+            if (entry.found_existing) return error.GapOpaqueInstantiation;
+            entry.value_ptr.* = def.ty;
+        }
+        break :blk try walk.visit(declared);
+    };
     const facts = try @import("build/facts.zig").collect(a, ts, q, h, t, output);
     const b = try @import("build/mod.zig").withFacts(a, ts, h, t, output, edition, overflow, facts);
     const parent = try finish(a, ts, &b, q, facts);
@@ -80,3 +89,27 @@ test {
     _ = @import("test.zig");
     _ = @import("drops/coroutine.zig");
 }
+
+// The typed body erases even free regions. Looking at has_region alone
+// would let a hidden reference escape without a member constraint.
+const Reveal = struct {
+    a: std.mem.Allocator,
+    ts: ty.Types,
+    defs: std.AutoHashMapUnmanaged(ids.Def, ty.Ty) = .empty,
+    cache: std.AutoHashMapUnmanaged(ty.Ty, ty.Ty) = .empty,
+    depth: usize = 0,
+
+    pub fn visit(w: *Reveal, t: ty.Ty) anyerror!ty.Ty {
+        if (w.cache.get(t)) |known| return known;
+        if (w.depth >= 128) return error.GapOpaqueDepth;
+        w.depth += 1;
+        defer w.depth -= 1;
+        const result = switch (w.ts.get(t)) {
+            .alias => |v| if (v.kind == .opaque_) try w.visit(w.defs.get(v.def) orelse return error.GapOpaqueDefinition) else return error.GapOpaqueAlias,
+            .ref, .re_erased, .closure, .coroutine, .coroutine_closure, .param => return error.GapOpaqueMemberConstraint,
+            else => if (w.ts.flags(t).has_region) return error.GapOpaqueMemberConstraint else try @import("../types/fold.zig").mapChildren(w.ts, t, w),
+        };
+        try w.cache.put(w.a, t, result);
+        return result;
+    }
+};
