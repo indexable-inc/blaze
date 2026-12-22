@@ -305,7 +305,7 @@ fn less(_: void, a: Def, b: Def) bool {
     return a.raw() < b.raw();
 }
 
-fn objectDefault(q: anytype, d: Def, tr: Def, args: Term) Error!Term {
+fn objectDefault(q: anytype, d: Def, tr: Def, args: Term) Error!?Term {
     const fold = @import("../types/fold.zig");
     var found: ?Term = null;
     var ambiguous = false;
@@ -325,7 +325,7 @@ fn objectDefault(q: anytype, d: Def, tr: Def, args: Term) Error!Term {
         else => {},
     };
     if (ambiguous) return q.fail(d, "E0227");
-    return found orelse .re_static;
+    return found;
 }
 
 /// `nodes` are the bounds after `dyn`, or the one path of a bare trait.
@@ -389,11 +389,12 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
         try out.append(q.a, .of(.ty, try q.types.make(.{ .exists_auto = .{ .trait = tr } })));
     }
     if (out.items.len == 0) return q.fail(d, "E0224");
+    // A lifetime the trait asks of every implementor wins over the enclosing type's.
+    const bound = if (explicit == null) if (principal) |tr| try objectDefault(q, d, tr.def, tr.args) else null else null;
     // The object's own binder encloses its lifetime too.
-    const outer = if (explicit orelse c.object) |r| @import("../types/fold.zig").shift(q.types, r, 1) catch |err| switch (err) {
+    const r: Term = bound orelse if (explicit orelse c.object) |x| @import("../types/fold.zig").shift(q.types, x, 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return q.fail(d, "object lifetime binder"),
-    } else null;
-    const r: Term = outer orelse if (principal) |tr| try objectDefault(q, d, tr.def, tr.args) else .re_static;
+    } else .re_static;
     return q.types.make(.{ .dynamic = .{ .regions = regions, .preds = try q.types.list(out.items), .region = r } });
 }

@@ -190,7 +190,8 @@ fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerr
         .alias => {
             if (comptime !@hasDecl(@TypeOf(s.*), "normalize")) return error.UnnormalizedDropType;
             var concrete = t;
-            if ((try s.normalize(&concrete)).status != .yes or concrete == t) return error.UnnormalizedDropType;
+            if ((try s.normalize(&concrete)).status != .yes) return error.UnnormalizedDropType;
+            if (concrete == t) return if (ts.get(t).alias.kind == .opaque_) true else error.UnnormalizedDropType;
             return dropInner(s, concrete, seen, depth + 1);
         },
         else => return error.NonConcreteDropType,

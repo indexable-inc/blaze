@@ -115,6 +115,7 @@ comptime {
     _ = @import("rust/host/expansion.zig");
     _ = @import("rust/host/groups.zig");
     _ = @import("rust/host/images.zig");
+    _ = @import("rust/host/macros.zig");
     _ = @import("rust/host/mod.zig");
     _ = @import("rust/host/modules.zig");
     _ = @import("rust/host/native_tool.zig");
@@ -211,6 +212,7 @@ comptime {
     _ = @import("rust/tests/flow/unions.zig");
     _ = @import("rust/tests/host/source.zig");
     _ = @import("rust/tests/items/source.zig");
+    _ = @import("rust/tests/items/wf.zig");
     _ = @import("rust/tests/items/written.zig");
     _ = @import("rust/tests/linear.zig");
     _ = @import("rust/tests/mono.zig");

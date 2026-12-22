@@ -30,6 +30,8 @@ const decl =
     \\struct Mix<T:Get>(T::X); fn cl<'a,F:Fn()->&'a u8>(f:F,x:&'a u8){}
 ;
 const sound = [_][]const u8{
+    // Only the impl's own bound says what `I::X` is.
+    "impl<I,T,E> It for H<'_,I,E> where I:It<Item=R<T,E>>{type Item=T; fn next(&mut self)->Op<Self::Item>{let item=self.1.next(); self.g(item)}} trait It{type Item; fn next(&mut self)->Op<Self::Item>;} enum Op<T>{S(T),N} struct R<T,E>(T,E); struct H<'a,I,E:'a>(&'a mut E,I); impl<I,E> H<'_,I,E>{fn g<T>(&mut self,x:Op<R<T,E>>)->Op<T>{loop{}}}",
     "fn f(x:&'static u8){need(x)}",
     "fn f(x:&'static u8){let y=W(x); from(y)}",
     "fn f(x:&'static u8){stat(x)}",
@@ -65,6 +67,8 @@ const sound = [_][]const u8{
     "fn f<'a,T>(x:Pu<T>)->Bu<'a,T>{Bu{b:mk7(x)}} struct Bu<'a,T>{b:&'a T} struct Pu<T>(*const T); fn mk7<'a,T>(x:Pu<T>)->&'a T{loop{}}",
 };
 const broken = [_][]const u8{
+    // The body erases both sides, so only flow can tell them apart.
+    "fn f(){let y:&dyn Fn(&u8)=&st;} fn st(x:&'static u8){}",
     "fn f(x:&u8){need(x)}",
     "fn f(x:&u8){let y=W(x); from(y)}",
     "fn f(x:&u8){stat(x)}",
