@@ -130,6 +130,8 @@ pub fn Constraints(comptime Q: type) type {
         promised: IdMap(T, std.ArrayList(T)) = .empty,
         due: std.ArrayList(Due) = .empty,
         landed: IdMap(T, void) = .empty,
+        /// Signatures of closed function pointers, opened for any lifetimes.
+        openings: IdMap(T, T) = .empty,
         quiets: IdMap(T, bool) = .empty,
         erasures: IdMap(T, T) = .empty,
         projections: IdMap(T, T) = .empty,
@@ -787,9 +789,24 @@ pub fn Constraints(comptime Q: type) type {
         fn unbind(s: *S, t: T, regions: u32, how: Opening) !T {
             return if (regions == 0) t else s.land(try s.open(t, regions, how), .unknown);
         }
+        /// The inputs and the output of `to`, for any lifetimes that it binds. When neither side has a free
+        /// lifetime, no node of the body can take part, so every such use shares one opening: a table of
+        /// a thousand handlers has the placeholders of one.
+        fn called(s: *S, to: @FieldType(ty.Kind, "fn_ptr"), from: T) ![]const Arg {
+            const shared = to.regions != 0 and s.closed(to.sig) and s.closed(from);
+            const known = if (shared) s.openings.get(to.sig) else null;
+            const opened = known orelse try s.unbind(to.sig, to.regions, .every);
+            if (shared and known == null) try s.openings.put(s.a, to.sig, opened);
+            return s.ts.items(s.ts.get(opened).sig.tys);
+        }
+        /// Of a landed type: nothing in it names a lifetime of the body.
+        fn closed(s: *S, t: T) bool {
+            const f = s.ts.flags(t);
+            return !f.has_infer and !f.has_alias and !f.has_param;
+        }
         /// `from` serves wherever `to` is called.
         fn function(s: *S, from: @FieldType(ty.Kind, "fn_ptr"), to: @FieldType(ty.Kind, "fn_ptr"), x: T, y: T, depth: usize) !void {
-            const wanted = s.ts.items(s.ts.get(try s.unbind(to.sig, to.regions, .every)).sig.tys);
+            const wanted = try s.called(to, x);
             const given = s.ts.items(s.ts.get(try s.unbind(from.sig, from.regions, .fresh)).sig.tys);
             if (wanted.len != given.len) return s.differ(x, y);
             for (given, wanted, 1..) |a, b, i| try s.relate(a.term(), b.term(), if (i == given.len) .co else .contra, depth);
@@ -1072,8 +1089,8 @@ pub fn Constraints(comptime Q: type) type {
                     const args = try query.front(s.q, s.ts, v.def, v.args);
                     for (try s.q.itemBounds(v.def)) |p| try preds.append(s.a, try fold.subst(s.ts, p, args));
                 },
-                .dynamic => |v| for (s.ts.items(try s.open(v.preds, v.regions, .fresh))) |p|
-                    try preds.append(s.a, try evidence.existential(s, t, p.term(), 0)),
+                .dynamic => |v| for (s.ts.items(v.preds)) |p|
+                    try preds.append(s.a, try evidence.existential(s, t, p.term(), v.regions)),
                 else => {},
             }
             var list = try s.rows(preds.items);
@@ -1847,7 +1864,7 @@ pub fn Constraints(comptime Q: type) type {
                 .reify_fn, .unsafe_fn, .closure_fn => {
                     const to = s.ts.get(into);
                     if (to != .fn_ptr) return s.lose(&.{ from, into });
-                    const wanted = s.ts.items(s.ts.get(try s.unbind(to.fn_ptr.sig, to.fn_ptr.regions, .every)).sig.tys);
+                    const wanted = try s.called(to.fn_ptr, from);
                     const sig = try s.callable(from, .proven, 0) orelse return s.lose(&.{ from, into });
                     if (wanted.len != sig.inputs.len + 1) return s.lose(&.{ from, into });
                     for (sig.inputs, wanted[0..sig.inputs.len]) |x, y| try s.sub(y.term(), x.term());
