@@ -39,7 +39,7 @@ fn get(a: A, io: Io, url: S, want: S) !S {
     var body: Io.Writer.Allocating = .init(a);
     const got = try client.fetch(.{ .location = .{ .url = url }, .response_writer = &body.writer, .headers = .{ .accept_encoding = .{ .override = "identity" } } });
     if (got.status != .ok) {
-        print("release: {s}: {d}\n", .{ url, @intFromEnum(got.status) });
+        print("release: {s}: {d}\n", .{ url, @backingInt(got.status) });
         return error.NotFetched;
     }
     const bytes = body.written();
