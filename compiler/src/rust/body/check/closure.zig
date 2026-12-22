@@ -167,7 +167,20 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             continue;
         }
         const last = s.chain.items[use.start];
-        for (0..if (s.derefs.get(last)) |d| d.n else 0) |_| {
+        var borrow = s.borrows.get(last);
+        var follows: usize = if (s.derefs.get(last)) |d| d.n else 0;
+        // A cast from a reference to a pointer lends what the reference points at.
+        if (follows == 0 and borrow == null and c.ts.tag(base) == .ref) if (use.parent) |parent| switch (c.b.exprs[@backingInt(parent)]) {
+            .cast => |as| switch (c.ts.get(c.table.shallow(c.expr_ty[@backingInt(parent)]))) {
+                .ptr => |to| if (as.value == last) {
+                    follows = 1;
+                    borrow = to.mutability;
+                },
+                else => {},
+            },
+            else => {},
+        };
+        for (0..follows) |_| {
             // A pointer is followed, not borrowed, and no place behind it is captured.
             if (c.ts.tag(base) == .ptr) indirect = true;
             if (c.ts.tag(base) != .ref) break;
@@ -186,7 +199,6 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
                 continue;
             }
         }
-        var borrow = s.borrows.get(last);
         if (use.parent) |parent| switch (c.b.exprs[@backingInt(parent)]) {
             inline .assign, .assign_op => |op| if (op.lhs == last) {
                 borrow = .mut;
