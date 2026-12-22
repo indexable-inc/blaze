@@ -98,6 +98,7 @@ comptime {
     _ = @import("project/host_program.zig");
     _ = @import("project/library_image.zig");
     _ = @import("project/scripts.zig");
+    _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");
     _ = @import("project/verdicts.zig");
     _ = @import("rust/body/check/calls.zig");

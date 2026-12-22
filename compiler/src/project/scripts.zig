@@ -137,6 +137,8 @@ const Making = struct {
     home: S,
     /// This machine's, with the outputs of its own scripts. Loaded when it is asked for and not there.
     library: ?*const library.Library = null,
+    /// `library`, when this loaded it. Who made this writes what was learned.
+    loaded: ?*library.Library = null,
     live: Live = undefined,
     cache: host.Cache = undefined,
     prober: Prober = undefined,
@@ -253,6 +255,8 @@ pub const Replay = struct {
             own: ?Place,
             making: bool,
             base: S,
+            units: []const Unit,
+            w: ?*Io.Writer,
 
             pub fn image(s: @This(), units: []const Unit, index: usize, keys: []const [32]u8, _: []const ?host.Output) !?host.Image {
                 if (!s.making or isPublished(s.store, s.base, units[index])) return s.store.image(s.a, units, index, keys[index]);
@@ -262,8 +266,10 @@ pub const Replay = struct {
                 return result;
             }
 
-            pub fn refused(_: @This(), _: usize, err: anyerror) !void {
-                if (err != error.MissingHostTranscript) return err;
+            pub fn refused(s: @This(), index: usize, err: anyerror) !void {
+                if (err == error.MissingHostTranscript) return;
+                if (s.w) |w| try w.print("the stored output of {s} is refused\n", .{s.units[index].root});
+                return err;
             }
         };
         const base = try session.pinned(a);
@@ -274,7 +280,7 @@ pub const Replay = struct {
             r.dir.close(r.io);
             self.cache.reruns = null;
         };
-        var found = try self.cache.collect(a, plan.units, plan.needed, Supply{ .a = a, .store = self.store, .own = self.own, .making = self.making != null, .base = base });
+        var found = try self.cache.collect(a, plan.units, plan.needed, Supply{ .a = a, .store = self.store, .own = self.own, .making = self.making != null, .base = base, .units = plan.units, .w = if (self.making) |m| m.w else null });
         const records = self.cache.store.?;
         const published: Place = .{ .store = self.store, .records = records, .probes = records };
         const making = self.making orelse {
@@ -300,6 +306,7 @@ pub const Replay = struct {
                 const lib = try making.a.create(library.Library);
                 lib.* = try .load(making.a, std.heap.smp_allocator, making.io, .{}, making.workers);
                 making.library = lib;
+                making.loaded = lib;
                 break :blk lib;
             };
             if (mine) making.cache.reruns = try self.own.?.reruns(a, self.store, base);
