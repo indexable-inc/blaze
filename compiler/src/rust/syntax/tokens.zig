@@ -27,6 +27,8 @@ pub const Tokens = struct {
     /// For a source file, the byte offset of each token.
     starts: ?[]const u32 = null,
     edition: ids.Edition,
+    /// Rust macro matchers must leave extension syntax for later arms.
+    extensions: bool = true,
 
     pub const Origin = struct {
         context: ids.Context,

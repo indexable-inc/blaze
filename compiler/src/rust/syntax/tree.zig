@@ -172,6 +172,7 @@ pub const Node = union(enum(u8)) {
     ty_slice: struct { elem: Index },
     ty_array: struct { elem: Index, len: Index },
     ty_tuple: struct { elems: List },
+    ty_union: struct { elems: List },
     ty_paren: struct { ty: Index },
     ty_never: struct {},
     ty_infer: struct {},

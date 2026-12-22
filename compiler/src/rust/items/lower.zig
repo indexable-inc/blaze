@@ -352,7 +352,7 @@ const Captures = struct {
                 if (x.lifetime.unwrap()) |lt| try self.names.put(q.a, src.tokens.text[@backingInt(lt)], {});
                 try self.visit(q, d, x.ty);
             },
-            inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x| {
+            inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x| {
                 inline for (comptime std.meta.fieldNames(@TypeOf(x))) |field| {
                     const child = @field(x, field);
                     if (@TypeOf(child) == tree.List) {

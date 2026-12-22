@@ -8,6 +8,17 @@ const patterns = @import("patterns.zig");
 const expr = @import("expr.zig");
 
 pub fn ty(p: *P) E!t.Index {
+    const at = p.at();
+    const first = try parse(p, true);
+    if (p.tag() != .pipe or !p.tokens.extensions) return first;
+    const mark = p.mark();
+    try p.push(first);
+    while (p.eat(.pipe)) try p.push(try parse(p, true));
+    return p.add(at, .{ .ty_union = .{ .elems = try p.finish(mark) } });
+}
+
+// The closing bar belongs to the closure. A union here needs parentheses.
+pub fn closureParam(p: *P) E!t.Index {
     return parse(p, true);
 }
 
@@ -305,4 +316,34 @@ test "rust.syntax 2015 anonymous parameters retain type and receiver syntax" {
         try std.testing.expectEqual(tag, tree.tag(param.ty));
     }
     try std.testing.expectEqual(t.Tag.pat_tuple, tree.tag(tree.as(.param, params[5]).pat));
+}
+
+test "rust.ext_types union boundaries" {
+    const std = @import("std");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(@import("../symbols.zig").Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const Case = struct { []const u8, @import("entry.zig").Entry, bool, ?t.Tag };
+    for ([_]Case{
+        .{ "A | B | C", .whole_ty, true, .ty_union },
+        .{ "X<A | B>", .whole_ty, true, .ty_path },
+        .{ "A |", .whole_ty, true, null },
+        .{ "A | B", .whole_ty, false, null },
+        .{ "X<A | B>", .whole_ty, false, null },
+        .{ "|x: fn() -> A| x", .whole_expr, true, .expr_closure },
+        .{ "|x: (A | B)| x", .whole_expr, true, .expr_closure },
+        .{ "x as A | y", .whole_expr, true, .expr_binary },
+    }) |case| {
+        var tokens = try @import("source.zig").lex(a, syms, case[0], .rust2021);
+        tokens.extensions = case[2];
+        const result = try @import("parse.zig").parse(a, &tokens, case[1], 0);
+        if (case[3]) |expected| {
+            try std.testing.expectEqual(0, result.tree.errors.items.len);
+            try std.testing.expectEqual(expected, result.tree.tag(result.node));
+            if (expected == .ty_union) try std.testing.expectEqual(3, result.tree.as(.ty_union, result.node).elems.len);
+        } else try std.testing.expect(result.tree.errors.items.len != 0);
+    }
 }
