@@ -40,6 +40,7 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
     var out = b.*;
     out.phase = if (suspended) .checked else .lowered;
     out.annotations = &.{};
+    out.written = &.{};
     var s = Pass(@TypeOf(q)){ .a = a, .ts = ts, .solver = if (@TypeOf(q) == @TypeOf(null)) {} else .{ .q = q }, .b = b, .facts = facts };
     if (!drops and !rewrite) return s.audited(out);
 

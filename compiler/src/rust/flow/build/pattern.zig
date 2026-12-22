@@ -10,6 +10,14 @@ const Subject = struct {
     value: g.Operand,
 
     fn evaluate(s: anytype, e: hir.Expr) anyerror!Subject {
+        const subject = try evaluated(s, e);
+        switch (subject.value) {
+            .copy, .move => |p| try s.emit(.{ .mention = p }, s.h.expr_origins[@backingInt(e)]),
+            .constant => {},
+        }
+        return subject;
+    }
+    fn evaluated(s: anytype, e: hir.Expr) anyerror!Subject {
         const i = @backingInt(e);
         const t = s.t.expr_ty[i];
         if (s.t.adjust_at[i] != s.t.adjust_at[i + 1]) return error.GapAdjustedScrutinee;
@@ -58,33 +66,77 @@ const Subject = struct {
         }
         return current;
     }
-    fn bind(raw: Subject, s: anytype, p: hir.Pat, tested: bool, depth: usize) anyerror!void {
+    const Mode = struct {
+        /// A decision found that the value matches.
+        tested: bool = false,
+        /// The bindings have storage already.
+        declared: bool = false,
+    };
+
+    fn bind(raw: Subject, s: anytype, p: hir.Pat, mode: Mode, depth: usize) anyerror!void {
         if (depth >= 128) return error.GapPatternDepth;
         const i = @backingInt(p);
         const self = try raw.adjusted(s, p, null);
         switch (s.h.pats[i]) {
             .bind => {
                 const value = if (self.value == .move and s.t.pat_mode[i] == .move) try s.read(self.t, self.value.move) else self.value;
-                try s.bind(p, value, s.h.pat_origins[i]);
+                const moved = value == .move and s.t.pat_mode[i] == .move;
+                const l = s.h.pats[i].bind.local;
+                switch (s.binding) {
+                    .all => {},
+                    .look => if (moved) return if (mode.declared) error.GapOrPatternGuard else s.looks.put(s.a, l, value.move),
+                    .take => if (moved) {
+                        _ = s.looks.remove(l);
+                    } else return,
+                }
+                if (!mode.declared) try s.declare(p, s.h.pat_origins[i]);
+                try s.initialize(p, value, s.h.pat_origins[i]);
+                const sub = nested(s, p) orelse return;
+                if (!binds(s, sub)) return;
+                // Bindings on both sides may only look at the value.
+                if (moved or !try looks(s, p, 0)) return error.GapNestedBinding;
+                try self.bind(s, sub, mode, depth + 1);
             },
-            .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).bind(s, r.pat, tested, depth + 1),
+            .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).bind(s, r.pat, mode, depth + 1),
             .wild => {},
             .tuple => |r| {
                 var fields = try Fields.init(s, self, r);
                 while (try fields.next(s)) |field| {
-                    try field.subject.bind(s, field.pat, tested, depth + 1);
+                    try field.subject.bind(s, field.pat, mode, depth + 1);
                 }
             },
-            .range, .value => if (!tested) return error.GapUntestedLetPattern,
+            .range, .value => if (!mode.tested) return error.GapUntestedLetPattern,
             .or_ => |r| {
-                if (!tested) return error.GapUntestedLetPattern;
-                try discharge(self, s, s.h.list(r), s.h.pat_origins[i], depth + 1);
+                const o = s.h.pat_origins[i];
+                const alts = s.h.list(r);
+                if (alts.len == 0) return error.EmptyOrPattern;
+                if (!binds(s, p)) {
+                    if (!mode.tested) return error.GapUntestedLetPattern;
+                    return discharge(self, s, alts, o, depth + 1);
+                }
+                // The guard's look bound them all; one that moves is refused there.
+                if (s.binding == .take) return;
+                if (!mode.declared) try declare(s, alts[0], 0);
+                // The test before did not keep which alternative matched. It
+                // was one of them, so the last needs no second test.
+                const join = try s.block();
+                for (alts, 1..) |alt, n| {
+                    const next = if (n == alts.len) null else try s.block();
+                    if (next) |miss| {
+                        const enter = try s.block();
+                        try self.decide(s, alt, enter, miss, depth + 1);
+                        s.start(enter);
+                    }
+                    try self.bind(s, alt, .{ .tested = true, .declared = true }, depth + 1);
+                    s.finish(.{ .goto = join }, o);
+                    s.start(next orelse join);
+                }
             },
             .path, .tuple_struct, .struct_, .slice => {
                 try self.destructured(s, p);
                 // The body checker proves irrefutability at let and parameter sites.
                 var fields = try Fields.aggregate(s, self, p, null);
-                while (try fields.next(s)) |field| try field.subject.bind(s, field.pat, tested, depth + 1);
+                while (try fields.next(s)) |field| try field.subject.bind(s, field.pat, mode, depth + 1);
             },
             .guard, .deref, .box, .rest, .never, .err => return error.GapDestructuringBinding,
         }
@@ -163,10 +215,10 @@ const Subject = struct {
     }
 
     fn compare(self: Subject, s: anytype, o: hir.Origin, op: g.BinaryOp, e: hir.Expr, yes: g.Block, no: g.Block) anyerror!void {
-        const bits = try literal(s, e);
         const mark = s.active.items.len;
+        const rhs = if (try literal(s, self.t, e)) |bits| try s.integer(self.t, bits) else try s.operand(e);
         const flag = try s.temp(.bool, o);
-        try s.assign(flag, .{ .binary = .{ .op = op, .lhs = self.value, .rhs = try s.integer(self.t, bits) } }, o);
+        try s.assign(flag, .{ .binary = .{ .op = op, .lhs = self.value, .rhs = rhs } }, o);
         const pass = try s.block();
         const fail = try s.block();
         try s.branch(.{ .copy = flag }, .bool, 1, pass, fail, o);
@@ -178,23 +230,19 @@ const Subject = struct {
         s.finish(.{ .goto = no }, o);
     }
 
-    fn decide(raw: Subject, s: anytype, p: hir.Pat, yes: g.Block, no: g.Block, depth: usize, alternative: bool) anyerror!void {
+    fn decide(raw: Subject, s: anytype, p: hir.Pat, yes: g.Block, no: g.Block, depth: usize) anyerror!void {
         if (depth == 128) return error.GapPatternDepth;
         const i = @backingInt(p);
         const o = s.h.pat_origins[i];
         // A plain binding fails on nothing, and may move the value it takes.
-        const plain = s.h.pats[i] == .bind and s.h.pats[i].bind.sub == .none;
+        const plain = s.h.pats[i] == .bind and nested(s, p) == null;
         const self = if (plain) raw else try raw.adjusted(s, p, no);
         switch (s.h.pats[i]) {
             .wild => s.finish(.{ .goto = yes }, o),
-            .bind => |b| {
-                if (alternative) return error.GapOrPatternBinding;
-                if (b.sub != .none) return error.GapNestedBinding;
-                s.finish(.{ .goto = yes }, o);
-            },
+            .bind => if (nested(s, p)) |sub| try self.decide(s, sub, yes, no, depth + 1) else s.finish(.{ .goto = yes }, o),
             .value => |e| {
                 try scalar(s, self.t);
-                try s.branch(self.value, self.t, try literal(s, e), yes, no, o);
+                if (try literal(s, self.t, e)) |bits| try s.branch(self.value, self.t, bits, yes, no, o) else try self.compare(s, o, .eq, e, yes, no);
             },
             .range => |r| {
                 try scalar(s, self.t);
@@ -209,7 +257,7 @@ const Subject = struct {
                 var fields = try Fields.init(s, self, r);
                 while (try fields.next(s)) |field| {
                     const pass = try s.block();
-                    try field.subject.decide(s, field.pat, pass, no, depth + 1, alternative);
+                    try field.subject.decide(s, field.pat, pass, no, depth + 1);
                     s.start(pass);
                 }
                 s.finish(.{ .goto = yes }, o);
@@ -218,7 +266,7 @@ const Subject = struct {
                 if (r.len == 0) return error.EmptyOrPattern;
                 for (s.h.list(r), 0..) |alt, j| {
                     const miss = if (j + 1 == r.len) no else try s.block();
-                    try self.decide(s, alt, yes, miss, depth + 1, true);
+                    try self.decide(s, alt, yes, miss, depth + 1);
                     if (miss != no) s.start(miss);
                 }
             },
@@ -226,13 +274,13 @@ const Subject = struct {
                 var fields = try Fields.aggregate(s, self, p, no);
                 while (try fields.next(s)) |field| {
                     const pass = try s.block();
-                    try field.subject.decide(s, field.pat, pass, no, depth + 1, alternative);
+                    try field.subject.decide(s, field.pat, pass, no, depth + 1);
                     s.start(pass);
                 }
                 s.finish(.{ .goto = yes }, o);
             },
             .guard => return error.GapGuardPattern,
-            .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).decide(s, r.pat, yes, no, depth + 1, alternative),
+            .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).decide(s, r.pat, yes, no, depth + 1),
             .deref, .box => return error.GapPatternDeref,
             .rest, .never, .err => return error.InvalidScalarPattern,
         }
@@ -297,8 +345,10 @@ const Fields = struct {
         var rest = false;
         for (pats) |child| {
             const n = s.h.pats[@backingInt(child)];
-            if (n == .bind and n.bind.sub != .none) return error.GapBoundSliceRest;
-            if (n == .rest) rest = true;
+            if (n != .rest and !(n == .bind and n.bind.sub != .none and nested(s, child) == null)) continue;
+            // A part of an array has another type.
+            if (n == .bind and s.ts.tag(parent.t) != .slice) return error.GapBoundSliceRest;
+            rest = true;
         }
         const min: u32 = @intCast(pats.len - @intFromBool(rest));
         const k = s.ts.get(parent.t);
@@ -359,6 +409,11 @@ const Fields = struct {
                     .copy, .move => |v| v,
                     .constant => return error.GapSlicePatternConstant,
                 };
+                if (node == .bind and node.bind.sub != .none and nested(s, p) == null) {
+                    it.rest = true;
+                    const middle = try s.project(base, .{ .subslice = .{ .from = @intCast(it.pos - 1), .to = @intCast(it.pats.len - it.pos), .from_end = true } });
+                    return .{ .pat = p, .index = it.pos - 1, .subject = .{ .t = it.parent.t, .value = .{ .move = middle } } };
+                }
                 const offset = if (it.rest) it.pats.len - it.pos + 1 else it.pos - 1;
                 const field = try s.project(base, .{ .constant_index = .{ .offset = @intCast(offset), .min_len = seq.min, .from_end = it.rest } });
                 return .{ .pat = p, .index = offset, .subject = .{ .t = seq.elem, .value = try s.read(seq.elem, field) } };
@@ -391,13 +446,98 @@ const Fields = struct {
     }
 };
 
-pub fn destructure(s: anytype, p: hir.Pat, v: g.Operand, _: hir.Origin) anyerror!void {
-    const subject = Subject{ .t = s.t.pat_ty[@backingInt(p)], .value = v };
-    try subject.bind(s, p, false, 0);
+pub fn destructure(s: anytype, p: hir.Pat, v: ?g.Operand, _: hir.Origin) anyerror!void {
+    const subject = Subject{ .t = s.t.pat_ty[@backingInt(p)], .value = v orelse return declare(s, p, 0) };
+    try subject.bind(s, p, .{}, 0);
 }
 
-fn literal(s: anytype, e: hir.Expr) !u128 {
+/// The pattern after `@`, except the `..` that binds the rest of a slice.
+fn nested(s: anytype, p: hir.Pat) ?hir.Pat {
+    const sub = s.h.pats[@backingInt(p)].bind.sub.unwrap() orelse return null;
+    return if (s.h.pats[@backingInt(sub)] == .rest) null else sub;
+}
+
+/// Every pattern directly inside `p`. The alternatives of `|` bind the same names.
+fn part(s: anytype, p: hir.Pat, i: usize) ?hir.Pat {
+    const list = switch (s.h.pats[@backingInt(p)]) {
+        .tuple, .slice, .or_ => |r| s.h.list(r),
+        .tuple_struct => |x| s.h.list(x.elems),
+        .struct_ => |x| {
+            const fields = s.h.list(x.fields);
+            return if (i < fields.len) fields[i].pat else null;
+        },
+        .bind => return if (i == 0) nested(s, p) else null,
+        .ref => |r| return if (i == 0) r.pat else null,
+        .guard => |x| return if (i == 0) x.pat else null,
+        .deref, .box => |x| return if (i == 0) x else null,
+        .wild, .rest, .never, .value, .range, .path, .err => return null,
+    };
+    return if (i < list.len) list[i] else null;
+}
+
+fn binds(s: anytype, p: hir.Pat) bool {
+    if (s.h.pats[@backingInt(p)] == .bind) return true;
+    var i: usize = 0;
+    while (part(s, p, i)) |child| : (i += 1) if (binds(s, child)) return true;
+    return false;
+}
+
+/// Every binding copies or borrows shared.
+fn looks(s: anytype, p: hir.Pat, depth: usize) anyerror!bool {
+    if (depth >= 128) return error.GapPatternDepth;
+    const at = @backingInt(p);
+    if (s.h.pats[at] == .bind) switch (s.t.pat_mode[at]) {
+        .move => if (!try s.copyable(s.t.local_ty[@backingInt(s.h.pats[at].bind.local)], 0)) return false,
+        .ref => |mut| if (mut == .mut) return false,
+    };
+    var i: usize = 0;
+    while (part(s, p, i)) |child| : (i += 1) if (!try looks(s, child, depth + 1)) return false;
+    return true;
+}
+
+fn declare(s: anytype, p: hir.Pat, depth: usize) anyerror!void {
+    if (depth >= 128) return error.GapPatternDepth;
+    const node = s.h.pats[@backingInt(p)];
+    if (node == .bind) try s.declare(p, s.h.pat_origins[@backingInt(p)]);
+    var i: usize = 0;
+    while (part(s, p, i)) |child| : (i += 1) {
+        try declare(s, child, depth + 1);
+        if (node == .or_) return;
+    }
+}
+
+/// A guard runs for each alternative that matches, so two that can match one
+/// value would need two runs. Different variants cannot.
+fn overlaps(s: anytype, p: hir.Pat) bool {
+    var i: usize = 0;
+    while (part(s, p, i)) |child| : (i += 1) if (overlaps(s, child)) return true;
+    if (s.h.pats[@backingInt(p)] != .or_ or !binds(s, p)) return false;
+    const alts = s.h.list(s.h.pats[@backingInt(p)].or_);
+    for (alts, 0..) |alt, n| {
+        const res = s.t.pat_resolution[@backingInt(alt)];
+        if (res != .variant) return true;
+        for (alts[0..n]) |other| if (s.t.pat_resolution[@backingInt(other)].variant == res.variant) return true;
+    }
+    return false;
+}
+
+/// The bits of a literal; null for a named constant.
+fn literal(s: anytype, t: ty.Ty, e: hir.Expr) !?u128 {
     const node = s.h.exprs[@backingInt(e)];
+    if (node == .unary and node.unary.op == .neg) {
+        const v = s.h.exprs[@backingInt(node.unary.value)];
+        if (v != .lit or v.lit != .int) return error.GapPatternExpression;
+        const bits: u8 = switch (s.ts.get(t).prim) {
+            .i8 => 8,
+            .i16 => 16,
+            .i32 => 32,
+            .i64, .isize => 64,
+            .i128 => 128,
+            else => return error.GapNonIntegerPattern,
+        };
+        return (0 -% v.lit.int.value) & (@as(u128, @import("std").math.maxInt(u128)) >> @intCast(128 - @as(u32, bits)));
+    }
+    if (node == .path) return null;
     if (node != .lit) return error.GapPatternExpression;
     return switch (node.lit) {
         .int => |v| v.value,
@@ -418,13 +558,14 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     for (s.h.list(m.arms)) |arm| {
         const enter = try s.block();
         const next = try s.block();
+        if (arm.guard != .none and overlaps(s, arm.pat)) return error.GapOrPatternGuard;
         const arm_mark = s.active.items.len;
-        try subject.decide(s, arm.pat, enter, next, 0, false);
+        try subject.decide(s, arm.pat, enter, next, 0);
         s.start(enter);
         if (arm.guard.unwrap()) |guard| {
             // A failed guard leaves the value whole, so it looks at what a binding will move where it is.
             s.binding = .look;
-            try subject.bind(s, arm.pat, true, 0);
+            try subject.bind(s, arm.pat, .{ .tested = true }, 0);
             s.binding = .all;
             const go = s.h.expr_origins[@backingInt(guard)];
             const success = try s.block();
@@ -437,9 +578,9 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
             s.start(success);
             try s.end(before, go);
             s.binding = .take;
-            try subject.bind(s, arm.pat, true, 0);
+            try subject.bind(s, arm.pat, .{ .tested = true }, 0);
             s.binding = .all;
-        } else try subject.bind(s, arm.pat, true, 0);
+        } else try subject.bind(s, arm.pat, .{ .tested = true }, 0);
         try s.into(arm.body, d);
         try s.end(arm_mark, o);
         s.finish(.{ .goto = join }, o);
@@ -470,12 +611,12 @@ pub fn conditional(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     try condition(s, v.cond, yes, no, if (legacy) &keep else null, 0);
     s.start(yes);
     try s.into(v.then, d);
+    // Earlier editions keep what the scrutinee made in the enclosing statement.
     try s.end(keep, o);
-    try s.deaths(mark, o);
     s.finish(.{ .goto = join }, o);
     s.start(no);
     try s.optional(v.else_, d, o);
-    try s.end(mark, o);
+    try s.end(keep, o);
     s.finish(.{ .goto = join }, o);
     s.start(join);
 }
@@ -500,14 +641,14 @@ fn condition(s: anytype, e: hir.Expr, yes: g.Block, no: g.Block, legacy: ?*usize
         const subject = try Subject.evaluate(s, l.value);
         const enter = try s.block();
         const failure = try s.block();
-        try subject.decide(s, l.pat, enter, failure, 0, false);
+        try subject.decide(s, l.pat, enter, failure, 0);
         s.start(failure);
         if (legacy) |keep| {
             keep.* = s.active.items.len;
         } else try s.deaths(mark, o);
         s.finish(.{ .goto = no }, o);
         s.start(enter);
-        try subject.bind(s, l.pat, true, 0);
+        try subject.bind(s, l.pat, .{ .tested = true }, 0);
         s.finish(.{ .goto = yes }, o);
     } else {
         const cond = try s.operand(e);
@@ -529,7 +670,7 @@ pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.
     const subject = try Subject.evaluate(s, value);
     const enter = try s.block();
     const failure = try s.block();
-    try subject.decide(s, p, enter, failure, 0, false);
+    try subject.decide(s, p, enter, failure, 0);
     s.start(failure);
     const saved = try s.a.dupe(@TypeOf(s.active.items[0]), s.active.items[mark..]);
     try s.end(mark, o);
@@ -538,5 +679,5 @@ pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.
     try s.active.appendSlice(s.a, saved);
     s.finish(.unreachable_, o);
     s.start(enter);
-    try subject.bind(s, p, true, 0);
+    try subject.bind(s, p, .{ .tested = true }, 0);
 }

@@ -85,6 +85,46 @@ pub const Facts = struct {
         };
     }
 
+    /// What a nominal type that is not `Copy` owes when its arguments are still
+    /// open. An impl of `Drop` covers every argument, so its presence decides.
+    fn generic(f: *Facts, solver: anytype, v: ty.Ty, depth: usize) anyerror!Behavior {
+        const ts = solver.ts;
+        const info = try solver.q.adt(ts.get(v).adt.def);
+        if (info.flags.manually_drop) return .move;
+        if (info.flags.owned_box) return .drop;
+        var impls = solver.q.implsOf(solver.q.lang(.drop).?, .of(ts, v));
+        if (impls.next() != null) {
+            try f.destructors.put(solver.table.a, v, {});
+            return .drop;
+        }
+        return switch (info.kind) {
+            .struct_ => try f.divide(solver, v, info, depth) orelse .drop,
+            .enum_ => .drop,
+            // The language drops no field of a union.
+            .union_ => .move,
+        };
+    }
+
+    /// Records the fields that end one by one, and returns the most that one owes.
+    fn divide(f: *Facts, solver: anytype, v: ty.Ty, info: anytype, depth: usize) anyerror!?Behavior {
+        const ts = solver.ts;
+        const fields = info.variants[0].fields;
+        const elems = try solver.table.a.alloc(ty.Arg, fields.len);
+        var most: Behavior = .move;
+        for (fields, elems) |field, *elem| {
+            var ft = try types.fold.erase(ts, try types.fold.subst(ts, try solver.q.typeOf(field), ts.get(v).adt.args));
+            if (ts.flags(ft).has_alias) {
+                var concrete = ft;
+                if ((try solver.normalize(&concrete)).status == .yes) ft = concrete;
+            }
+            const mode = try f.classify(solver, ft, depth + 1) orelse return null;
+            if (@backingInt(mode) > @backingInt(most)) most = mode;
+            elem.* = .of(.ty, ft);
+        }
+        if (most == .drop or (comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db")) and solver.q.db.obligations) try f.drop_fields.put(solver.table.a, v, try ts.list(elems));
+        return most;
+    }
+
     // A body can mention types whose storage it never owns. Leave incomplete
     // queries absent so only a use that needs their behavior reports a gap.
     fn classify(f: *Facts, solver: anytype, v: ty.Ty, depth: usize) anyerror!?Behavior {
@@ -127,6 +167,10 @@ pub const Facts = struct {
                 if (elem != .drop) break :blk elem;
                 const len = ts.get(array.len);
                 if (len == .ct_param) break :blk .drop;
+                if (ts.flags(array.len).has_unevaluated or ts.flags(array.len).has_alias) {
+                    var concrete = v;
+                    if ((try solver.normalize(&concrete)).status == .yes and concrete != v) break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
+                }
                 if (len != .ct_int) return null;
                 const n = len.ct_int;
                 break :blk if (n.w0 | n.w1 | n.w2 | n.w3 == 0) .move else .drop;
@@ -151,13 +195,13 @@ pub const Facts = struct {
                 if (flags.has_unevaluated) return null;
                 const copy = solver.q.lang(.copy) orelse return null;
                 if (solver.q.lang(.drop) == null) return null;
-                if (flags.has_param or flags.has_alias) break :blk try abstract(solver, v) orelse return null;
+                if (flags.has_param or flags.has_alias) {
+                    const mode = try abstract(solver, v) orelse return null;
+                    break :blk if (mode == .drop) try f.generic(solver, v, depth) else mode;
+                }
                 const args = try ts.list(&.{.of(.ty, v)});
                 if (try solver.selectImpl(copy, args) != null) break :blk .copy;
-                const needs = types.select.needsDrop(solver, v) catch |err| switch (err) {
-                    error.UnnormalizedDropType => try @import("../drops/glue.zig").needsDrop(solver, v),
-                    else => return err,
-                };
+                const needs = try types.select.needsDrop(solver, v);
                 // A struct that owes a teardown for a field ends field by field too.
                 const owes = comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db");
                 if (needs or (owes and solver.q.db.obligations)) {
@@ -166,14 +210,7 @@ pub const Facts = struct {
                     if (needs and !info.flags.owned_box and try solver.selectImpl(solver.q.lang(.drop).?, args) != null) {
                         try f.destructors.put(solver.table.a, v, {});
                     } else if (info.kind == .struct_ and !info.flags.owned_box and !info.flags.manually_drop) {
-                        const fields = info.variants[0].fields;
-                        const elems = try solver.table.a.alloc(ty.Arg, fields.len);
-                        for (fields, elems) |field, *elem| {
-                            const ft = try types.fold.erase(ts, try types.fold.subst(ts, try solver.q.typeOf(field), adt.args));
-                            _ = try f.classify(solver, ft, depth + 1) orelse return null;
-                            elem.* = .of(.ty, ft);
-                        }
-                        try f.drop_fields.put(solver.table.a, v, try ts.list(elems));
+                        _ = try f.divide(solver, v, info, depth) orelse return null;
                     }
                 }
                 break :blk if (needs) .drop else .move;
@@ -239,17 +276,17 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     for (t.closures) |closure| for (closure.captures) |capture| {
         _ = try facts.classify(&solver, capture.ty, 0);
     };
+    if (t.closures.len != 0) {
+        const mutable = try a.alloc(bool, h.locals.len);
+        @memset(mutable, false);
+        for (h.pats) |p| if (p == .bind) {
+            mutable[@backingInt(p.bind.local)] = p.bind.mode.is_mut;
+        };
+        facts.mutable = mutable;
+    }
     for (h.exprs, 0..) |node, i| if (node == .closure and ts.tag(t.expr_ty[i]) == .coroutine) {
         switch (node.closure.kind) {
             .async_block, .gen_block => {
-                if (facts.mutable.len == 0 and h.locals.len != 0) {
-                    const mutable = try a.alloc(bool, h.locals.len);
-                    @memset(mutable, false);
-                    for (h.pats) |p| if (p == .bind) {
-                        mutable[@backingInt(p.bind.local)] = p.bind.mode.is_mut;
-                    };
-                    facts.mutable = mutable;
-                }
                 try facts.behavior.put(a, t.expr_ty[i], .move);
             },
             else => return error.GapCoroutineKind,
@@ -486,7 +523,7 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
         else => return false,
     };
     if (active == null and fields.len != ctor.count) return error.GapConstructorArity;
-    const kind: g.Aggregate = .{ .adt = .{ .def = ctor.owner, .args = t.adt.args, .variant = ctor.index, .active_field = active } };
+    const kind: g.Aggregate = .{ .adt = .{ .def = ctor.owner, .args = t.adt.args, .variant = ctor.index, .active_field = active, .written = s.annotations.of(index) } };
     try s.assign(dest, .{ .aggregate = .{ .kind = kind, .fields = fields } }, s.h.expr_origins[i]);
     return true;
 }

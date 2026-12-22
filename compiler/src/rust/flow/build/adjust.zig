@@ -151,7 +151,8 @@ pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerr
         return s.assign(d, .{ .cast = .{ .kind = .int_to_int, .ty = t, .value = .{ .copy = tag } } }, o);
     }
     // `f as fn()`: a coercion already made the pointer, so the cast changes no more than regions.
-    if (from == .fn_ptr and to == .fn_ptr and try fold.erase(s.ts, s.result(value)) == try fold.erase(s.ts, t))
+    // `r as &mut T` borrows from `r` again and does not move it.
+    if ((from == .fn_ptr or from == .ref and from.ref.mutability == .not) and try fold.erase(s.ts, s.result(value)) == try fold.erase(s.ts, t))
         return s.assign(d, .{ .use = try s.operand(value) }, o);
     const k: g.CastKind = if (to == .ptr) switch (from) {
         .ptr, .ref => .ptr_to_ptr,
@@ -211,24 +212,53 @@ pub fn borrow(s: anytype, b: anytype, p: g.Place, d: g.Place, o: h.Origin) !void
 pub const Annotations = struct {
     types: @import("std").ArrayList(ty.Ty) = .empty,
     patterns: IdMap(h.Pat, u32) = .empty,
+    casts: IdMap(h.Expr, u32) = .empty,
+    written: @import("std").ArrayList(g.Written) = .empty,
+    items: IdMap(h.Expr, g.WrittenRange) = .empty,
 
     pub fn collect(self: *Annotations, s: anytype) !void {
         for (s.t.annotations) |ann| {
             if (!s.ts.flags(ann.ty).has_region or unconstrained(s, ann)) continue;
-            if (ann.on != .pat) return error.GapRegionAnnotation;
-            const p = ann.on.pat;
-            if (s.h.pats[@backingInt(p)] != .bind or s.t.pat_mode[@backingInt(p)] != .move) return error.GapPatternAnnotation;
-            try self.patterns.put(s.a, p, @intCast(self.types.items.len));
-            try self.types.append(s.a, ann.ty);
+            switch (ann.on) {
+                .pat => |p| {
+                    if (s.h.pats[@backingInt(p)] != .bind or s.t.pat_mode[@backingInt(p)] != .move) return error.GapPatternAnnotation;
+                    try self.patterns.put(s.a, p, @intCast(self.types.items.len));
+                    try self.types.append(s.a, ann.ty);
+                },
+                .expr => |e| {
+                    if (s.h.exprs[@backingInt(e)] != .cast) return error.GapRegionAnnotation;
+                    try self.casts.put(s.a, e, @intCast(self.types.items.len));
+                    try self.types.append(s.a, ann.ty);
+                },
+                // What one path says is recorded together, unless a block among its arguments has paths.
+                inline .args, .owner => |e, is| {
+                    const slot = try self.items.getOrPut(s.a, e);
+                    const end: u32 = @intCast(self.written.items.len);
+                    if (!slot.found_existing) slot.value_ptr.* = .{ .start = end };
+                    if (slot.value_ptr.start + slot.value_ptr.len != end) return error.GapRegionAnnotation;
+                    slot.value_ptr.len += 1;
+                    try self.written.append(s.a, .{ .ty = ann.ty, .is = switch (is) {
+                        .args => .args,
+                        .owner => .owner,
+                        else => comptime unreachable,
+                    } });
+                },
+            }
         }
+    }
+
+    pub fn of(self: *const Annotations, e: usize) g.WrittenRange {
+        return self.items.get(@fromBackingInt(@as(u32, @intCast(e)))) orelse .{};
     }
 
     /// `None::<&'static T>` holds no reference, and a covariant `'static`
     /// argument fits every region: nothing is left to check.
     fn unconstrained(s: anytype, ann: anytype) bool {
-        if (ann.on != .expr) return false;
-        const i = @backingInt(ann.on.expr);
-        const t = s.ts.get(ann.ty);
+        if (ann.on != .args) return false;
+        const i = @backingInt(ann.on.args);
+        const list = s.ts.items(ann.ty);
+        if (list.len != 1) return false;
+        const t = s.ts.get(list[0].term());
         if (t != .ref or t.ref.region != ty.Term.re_static or s.ts.flags(t.ref.ty).has_region) return false;
         if (s.h.exprs[i] != .path or s.t.resolution[i] != .item) return false;
         const ctor = s.facts.constructors.get(s.t.resolution[i].item.def) orelse return false;

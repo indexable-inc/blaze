@@ -81,26 +81,4 @@ pub const Shapes = struct {
         for (s.b.projection(p)) |x| t = try s.step(t, x);
         return t;
     }
-
-    /// Whether the place can be borrowed mutably.
-    pub fn mutable(s: *Shapes, p: g.Place) !bool {
-        var t = s.local(p.local);
-        var root = s.b.locals[@backingInt(p.local)].mutable;
-        var chain = true;
-        for (s.b.projection(p)) |x| {
-            if (x == .deref) switch (s.ts.get(t)) {
-                .ref => |v| {
-                    chain = chain and v.mutability == .mut;
-                    root = chain;
-                },
-                .ptr => |v| {
-                    chain = v.mutability == .mut;
-                    root = chain;
-                },
-                else => {},
-            };
-            t = try s.step(t, x);
-        }
-        return root;
-    }
 };
