@@ -59,6 +59,8 @@ pub const Crate = struct {
     options: Options,
     symbols: *Symbols,
     table: imports.Table,
+    /// Some type here is `blaze::linear` or `blaze::must_handle`.
+    obligations: bool = false,
     bytes: usize = 0,
     total: usize = 0,
     resolved: usize = 0,

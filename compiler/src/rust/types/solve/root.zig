@@ -745,6 +745,29 @@ test "rust.types.solve const trait calls require a const implementation or condi
     try t.expect(try check("const fn f<T:A>(v:&T)->u8{v.n()}" ++ defs) == .not_const);
 }
 
+test "rust.types.solve a const callable bound asks the signature of the function item" {
+    const t = std.testing;
+    const check = @import("source_test.zig").check;
+    const defs = "#[lang=\"sized\"] trait S{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] const trait O<A:Tu>{#[lang=\"fn_once_output\"] type Output;} " ++
+        "const trait A{fn n(self)->u8;} struct V; struct N(u8); struct P; impl const A for V{fn n(self)->u8{1}} impl A for P{fn n(self)->u8{1}}" ++
+        "const fn need<X:Tu,F:const O<X,Output=R>,R>(_:X,_:F){} const fn c(x:u8)->bool{true} fn r(x:u8)->bool{true} const fn cond<T:[const] A>(x:T)->u8{0} ";
+    const cases = [_]struct { []const u8, ?@import("../../body/typed.zig").Code }{
+        .{ "need((0u8,),c)", null },
+        .{ "need((0u8,),r)", .unsatisfied_bound },
+        .{ "need((true,),c)", .unsatisfied_bound },
+        .{ "need((0u8,),N)", null },
+        .{ "need((0u8,),c as fn(u8)->bool)", .unsatisfied_bound },
+        .{ "need((V,),V::n)", null },
+        .{ "need((P,),P::n)", .unsatisfied_bound },
+        .{ "need((V,),cond::<V>)", null },
+        .{ "need((P,),cond::<P>)", .unsatisfied_bound },
+    };
+    inline for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqual(case[1], try check("fn f(){" ++ case[0] ++ "} " ++ defs));
+    }
+}
+
 test "rust.types.solve compare associated types on both sides of a bound" {
     const t = std.testing;
     const check = @import("source_test.zig").check;

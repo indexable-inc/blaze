@@ -40,29 +40,29 @@ applicable stages work and link the exact Zig test name to its file.
 | Specializable traits | `#[blaze::specialization_trait]` | pending | — |
 | Drop policy | `#[blaze::drop(early)]`, `#[blaze::drop(scoped)]` | pending | — |
 | Early drop | `#![blaze::early_drop]` | pending | — |
-| Contextual teardown | `#[blaze::drop_with]` | pending | — |
+| Contextual teardown | `#[blaze::drop_with]` | names, flow, code | [rust.ext_effects drop_with ends each value once, in reverse order](effects/linear_test.zig) |
 | Pipes | `x \|> f(a, _)` | pending | — |
 | Postfix match | `x.match { ... }` | pending | — |
 | Effect checking | `#![blaze::effects]` | pending | — |
-| Effect rows | `#[blaze::expect(...)]`, `fn() expect(...)` | pending | — |
+| Effect rows | `fn f() -> T / {io}` in the blaze edition; `fn() expect(...)` and `#[blaze::expect(...)]` are pending | syntax, instance check | [rust.ext_effects instances and witnesses](effects/test.zig) |
 | Legacy effect declaration | `#[blaze::may(...)]` | pending | — |
-| Allocation | `#[blaze::noalloc]` | pending | — |
-| Blocking | `#[blaze::nonblocking]` | pending | — |
-| Panic | `#[blaze::nopanic]` | pending | — |
-| Purity | `#[blaze::pure]` | pending | — |
+| Allocation | `#[blaze::noalloc]` | names, instance check | [rust.ext_effects instances and witnesses](effects/test.zig) |
+| Blocking | `#[blaze::nonblocking]` | names, instance check | [rust.ext_effects instances and witnesses](effects/test.zig) |
+| Panic | `#[blaze::nopanic]` | names, instance check | [rust.ext_effects instances and witnesses](effects/test.zig) |
+| Purity | `#[blaze::pure]` | names, instance check | [rust.ext_effects instances and witnesses](effects/test.zig) |
 | Memoization | `#[blaze::memo]` | pending | — |
 | Caching | `#[blaze::cache]` | pending | — |
 | Request handling | `#[blaze::answers_request]` | pending | — |
 | Bounded work | `#[blaze::bounded_turn]` | pending | — |
 | Lock checking | `#[blaze::lock_checked]` | pending | — |
 | Suspension | `#[blaze::may_suspend]` | pending | — |
-| I/O isolation | `#[blaze::sans_io]` | pending | — |
+| I/O isolation | `#[blaze::sans_io]` | names, instance check | [rust.ext_effects instances and witnesses](effects/test.zig) |
 | Capability checking | `#![blaze::capabilities]` | pending | — |
 | Position rendering | `#[blaze::renders_positions]` | pending | — |
-| Linearity | `#[blaze::linear]` | pending | — |
-| Consumption | `#[blaze::consumes]` | pending | — |
-| Held resources | `#[blaze::holds]` | pending | — |
-| Required handling | `#[blaze::must_handle]` | pending | — |
+| Linearity | `#[blaze::linear]`; `<#[blaze::linear] T>` is merged into the check of each instance | names, flow | [rust.ext_effects linear values and errors end exactly once](effects/linear_test.zig) |
+| Consumption | `#[blaze::consumes]` | names, flow | [rust.ext_effects linear values and errors end exactly once](effects/linear_test.zig) |
+| Held resources | `#[blaze::holds]` is merged into a `PhantomData<T>` field, which owes what `T` owes | names, flow | [rust.ext_effects linear values and errors end exactly once](effects/linear_test.zig) |
+| Required handling | `#[blaze::must_handle]` | names, flow | [rust.ext_effects linear values and errors end exactly once](effects/linear_test.zig) |
 | Program lifetime | `#[blaze::program_lifetime]` | pending | — |
 | Trust | `#![blaze::trust(...)]` | pending | — |
 | Canonical encoding | `#![blaze::canonical_cbor]` | pending | — |
@@ -89,3 +89,14 @@ applicable stages work and link the exact Zig test name to its file.
 | Loop dispatch | `#[loop_match]`, `#[const_continue]` | pending | — |
 | Tail calls | `become f()` | syntax, body lowering | — |
 | Extension crates | `blaze-ext` | retired with the old host, see [history](../../../../docs/plan/design/extensions.md) | — |
+
+## Limits of linearity and teardown
+
+- A closure cannot capture an owed value (`linear_lost`), and an async function
+  cannot take one (`GapLinearCapture`).
+- Parts behind an index, a dereference or a `Box` are not tracked one by one.
+- A returned value whose type holds an obligation counts as owed.
+- A struct or tuple that holds a linear field has no derived teardown: it stays
+  `linear_drop` until compile-time derivation exists.
+- A teardown is refused when the value or its context holds a loan
+  (`GapTeardownBrand`) or when the value also has drop glue (`GapTeardownGlue`).

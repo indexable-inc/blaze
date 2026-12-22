@@ -373,6 +373,7 @@ const Analysis = struct {
             },
             .drop => |v| {
                 try s.place(v.place, .move);
+                if (v.with) |w| if (w == .call) try s.place(w.call.context, if (w.call.by) |kind| (if (kind == .mutable) .mutable else .shared) else .read);
                 try s.edge(v.target);
                 try s.unwind(v.unwind);
             },
@@ -384,7 +385,8 @@ const Analysis = struct {
                 try s.edge(e.real);
                 try s.unwind(e.unwind);
             },
-            .return_, .unwind_resume, .unwind_terminate, .unreachable_ => {},
+            .return_ => try s.event(.ret, .read),
+            .unwind_resume, .unwind_terminate, .unreachable_ => {},
             .yield => |y| {
                 // A scalar payload cannot itself transport a loan out of the frame.
                 const ts = s.ts orelse return error.SuspendedLoan;
