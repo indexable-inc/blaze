@@ -376,7 +376,7 @@ pub const Input = struct {
             };
             pieces[i * 2 + 1] = .{ .arg = .{
                 .index = self.bindings.index(f.argument),
-                .trait = try callbacks.formatTrait(style),
+                .constructor = try callbacks.formatConstructor(style),
                 .options = .{
                     .fill = f.fill,
                     .alignment = if (f.alignment) |al| switch (al) {
@@ -460,9 +460,9 @@ test "rust.builtin format expression boundaries, captures, indices and options" 
         fn expression(_: @This(), i: u32, _: Arg) !hir.Expr {
             return @fromBackingInt(i);
         }
-        fn formatTrait(_: @This(), style: Style) !ids.Def {
+        fn formatConstructor(_: @This(), style: Style) !ids.Symbol {
             try t.expectEqual(Style.debug, style);
-            return ids.Def.init(@fromBackingInt(0), 17);
+            return @fromBackingInt(17);
         }
     }{};
     const result = try input.lower(a, callbacks);

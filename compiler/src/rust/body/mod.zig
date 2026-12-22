@@ -4,6 +4,7 @@ const ty = @import("../types/ty.zig");
 const rust = @import("../mod.zig");
 const Symbols = @import("../symbols.zig").Symbols;
 const typed = @import("typed.zig");
+pub const formatConstructor = @import("check/builtin.zig").formatConstructor;
 pub const lower = @import("lower/mod.zig").lower;
 pub const checkCached = @import("check/mod.zig").checkCached;
 pub const check = @import("check/mod.zig").check;
@@ -20,6 +21,27 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn f(a:&[u8;2],b:&[u8;3]){let _: &[&[u8]]=&[a,b];}", null },
+        .{ "fn f()->[u8;6]{macro_rules! a{($n:expr)=>{[1;$n*2]}} a!(3)}", null },
+        .{ "fn f()->[u8;2]{macro_rules! a{()=>{[1;3]}} a!()}", .mismatched_types },
+        .{ "fn f(x:bool)->u8{let g=if x {|n:u8|n} else {|n:u8|n+1};g(5)}", null },
+        .{ "fn f(x:u8)->u8{let g=[a,|n:u8|n+1];g[0](x)} fn a(n:u8)->u8{n}", null },
+        .{ "fn f(x:u8){let _=[|n:u8|n+x,|n:u8|n];}", .mismatched_types },
+        .{ "fn f(x:bool)->u8{let g=if x {a} else {b};g()} fn a()->u8{1} fn b()->u8{2}", null },
+        .{ "fn f(x:u8)->u8{let g=match x {0=>a,1=>b,_=>return 0};g()} fn a()->u8{1} fn b()->u8{2}", null },
+        .{ "fn f(x:bool,a:&mut u8,b:&u8)->u8{let p=if x {a}else{b}; *p}", null },
+        .{ "fn f(x:bool){let _=if x {&[1u8]}else{&[2u8,3]};}", .mismatched_types },
+        .{ "fn f(x:*const [u8])->*const Bytes {x as _} struct Bytes([u8]);", null },
+        .{ "fn f()->usize {g as usize} fn g(){}", null },
+        .{ "fn f(x:fn())->*mut () {x as *mut ()}", null },
+        .{ "fn f()->fn(u8)->u8 { (|x:u8| x) as fn(u8)->u8 }", null },
+        .{ "fn f()->[u8;2*2]{[1,2,3,4]}", null },
+        .{ "fn f()->[u8;2*2]{[1,2,3]}", .mismatched_types },
+        .{ "fn f(x:[u8;4])->[u8;4]{same::<{2*2}>(x)} fn same<const N:usize>(x:[u8;N])->[u8;N]{x}", null },
+        .{ "fn encode()->[u8;WIDTH]{pack([1,2,3])} const WIDTH:usize=SIZE; const SIZE:usize=3; fn pack(x:[u8;WIDTH])->[u8;SIZE]{x}", null },
+        .{ "fn count(x:&Entry)->u8{match x{Entry::Func(_)=>1,_=>0}} enum Entry<'a>{Func(&'a Entry<'a>),List(&'a [Entry<'a>]),End}", null },
+        .{ "fn leaf()->i32{take([1,2,3])} const N:usize=3; fn take(x:[u8;N])->i32{7}", null },
+        .{ "fn leaf()->i32{take([1,2])} const N:usize=3; fn take(x:[u8;N])->i32{7}", .mismatched_types },
         .{ "fn f(p:P)-><Q as A>::X{p.get()} trait A{type X;fn get(self)->Self::X;} struct P;struct Q;impl A for P{type X=u8;fn get(self)->u8{1}} impl A for Q{type X=u8;fn get(self)->u8{2}}", null },
         .{ "fn f()->u8 {macro_rules! val { () => {{ let v:(u8,bool)=(7,true); v.0 }} } val!()}", null },
         .{ "fn f(shared:&(u8,u8))->u8 {let g=||shared.0+shared.1;g()}", null },
@@ -95,8 +117,11 @@ test "rust.body source to erased columns and rustc UI codes" {
         var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
         var q = db.worker(a, 0);
         try q.buildIndex();
-        const b = try lower(a, &names, names.children(names.table.root)[0], symbols);
-        const out = try check(a, ts, &q, &b, .rust2024);
+        var scratch = std.heap.ArenaAllocator.init(t.allocator);
+        defer scratch.deinit();
+        const b = try lower(scratch.allocator(), &names, names.children(names.table.root)[0], symbols);
+        const out = try check(scratch.allocator(), ts, &q, &b, .rust2024);
+        try t.expect(scratch.queryCapacity() < 1024 * 1024);
         if (case[1]) |code| {
             try t.expectEqual(1, out.faults.len);
             try t.expectEqual(code, out.faults[0].code);
@@ -142,7 +167,11 @@ test "rust.body source to erased columns and rustc UI codes" {
                 try t.expectEqual(1, out.adjusts.len);
                 try t.expect(out.adjusts[0].kind == .array_to_ptr);
             }
-            if (std.mem.indexOf(u8, case[0], "&[u8;3]") != null) {
+            if (std.mem.indexOf(u8, case[0], "&[&[u8]]") != null) {
+                try t.expectEqual(9, out.adjusts.len);
+                for ([_]usize{ 2, 5, 8 }) |idx| try t.expect(out.adjusts[idx].kind == .unsize);
+            }
+            if (std.mem.indexOf(u8, case[0], "x:&[u8;3])->") != null) {
                 try t.expectEqual(3, out.adjusts.len);
                 try t.expect(out.adjusts[2].kind == .unsize);
             }
@@ -185,6 +214,23 @@ test "rust.body expanded functions use item signatures" {
             \\fn both()->(u8,bool){ Cell::<u8>::pack::<bool>(2,true) }
             \\trait Build<T>{fn make(t:T)->Self;}
             \\impl Build<u32> for Pair {fn make(t:u32)->Self{Pair{x:t,y:t}}}
+            \\impl<'a> Wrapper<'a> { pub fn helper(&self)->u32{*self.0} }
+            \\struct Wrapper<'a>(&'a u32);
+            \\fn generated(w:&Wrapper)->u32{Wrapper::helper(w)}
+            \\fn cast<T,U>(p:*mut T)->*mut U { p as *mut U }
+            \\fn addr(p:*const Pair)->usize { p as usize }
+            \\#[lang="unsize"] trait Widen<T:?S> {}
+            \\trait Parent {}
+            \\trait Child: Parent {}
+            \\fn up(p:&dyn Child)->&dyn Parent { p }
+            \\fn projected<T:Assoc<X=u8>>(a:&[u8;2])->&[T::X] { a }
+            \\#[lang="coerce_unsized"] trait Convert<T> {}
+            \\struct Holder<T:?S>(*const T);
+            \\impl Convert<Holder<[u8]>> for Holder<[u8;4]> {}
+            \\fn widen(x:Holder<[u8;4]>)->Holder<[u8]> { x }
+            \\struct Tail<T:?S>(u32,T);
+            \\fn tail(x:&Tail<[u8;2]>)->&Tail<[u8]> { x }
+            \\fn slice<T:?S+Widen<U>,U:?S>(x:&T)->&U { x }
             \\fn qualified()->Pair{ <Pair as Build<u32>>::make(7) }
             ;
         }
@@ -209,10 +255,26 @@ test "rust.body expanded functions use item signatures" {
             std.debug.print("body {s}\n", .{q.text(q.name(d))});
             for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
         }
-        const b = try lower(a, &names, d, symbols);
+        var b = try lower(a, &names, d, symbols);
+        if (std.mem.eql(u8, q.text(q.name(d)), "generated")) {
+            // Derive expansion supplies an already-resolved path to the helper.
+            const h = @import("hir.zig");
+            const nodes = try a.dupe(h.Node, b.exprs);
+            const path = try a.create(h.Path);
+            const helper = for (db.definitions) |id| {
+                if (q.kind(id) == .assoc_fn and std.mem.eql(u8, q.text(q.name(id)), "helper")) break id;
+            } else return error.MissingHelper;
+            path.* = .{ .base = .{ .res = .{ .def = helper } }, .rest = &.{}, .args = &.{} };
+            for (nodes) |*node| {
+                if (node.* != .path) continue;
+                node.path = path;
+                break;
+            } else return error.MissingHelperCall;
+            b.exprs = nodes;
+        }
         const result = try check(a, ts, &q, &b, .rust2024);
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(12, checked);
+    try std.testing.expectEqual(20, checked);
 }

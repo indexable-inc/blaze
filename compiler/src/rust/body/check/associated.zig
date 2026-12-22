@@ -46,11 +46,46 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
     return if (commit) .{ .args = args, .sig = sig } else .{ .args = .no_args, .sig = .err };
 }
 
+// Lookup needs only trait identities. The solver checks the instantiated
+// arguments, including multiple paths through the same supertrait.
+fn boundTraits(c: anytype, env: T, base: T, buf: []u8) ![]const Def {
+    const std = @import("std");
+    var fixed = std.heap.FixedBufferAllocator.init(buf);
+    const a = fixed.allocator();
+    var set: std.AutoArrayHashMapUnmanaged(Def, void) = .empty;
+    const kind = c.ts.get(base);
+    if (kind == .dynamic) {
+        for (c.ts.items(kind.dynamic.preds)) |entry| {
+            const pred = c.ts.get(entry.term());
+            if (pred == .exists_trait) set.put(a, pred.exists_trait.trait, {}) catch return error.MethodBoundLimit;
+        }
+    } else {
+        for (c.ts.items(env)) |entry| {
+            const pred = c.ts.get(entry.term());
+            if (pred != .is_trait or pred.is_trait.polarity != .positive) continue;
+            const args = c.ts.items(pred.is_trait.args);
+            if (args.len == 0 or args[0].term() != base) continue;
+            set.put(a, pred.is_trait.trait, {}) catch return error.MethodBoundLimit;
+        }
+    }
+    if (comptime @hasDecl(@TypeOf(c.q.*), "superPredicates")) {
+        var i: usize = 0;
+        while (i < set.count()) : (i += 1) {
+            for (try c.q.superPredicates(set.keys()[i])) |p| {
+                const pred = c.ts.get(p);
+                if (pred != .is_trait or pred.is_trait.polarity != .positive) continue;
+                set.put(a, pred.is_trait.trait, {}) catch return error.MethodBoundLimit;
+            }
+        }
+    }
+    return set.keys();
+}
+
 pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiver: ?T, hidden: *bool) !?Candidate {
     const target = receiver orelse base;
     const kind = c.ts.get(base);
     if (comptime @hasField(@TypeOf(c.q.*), "db")) {
-        if (kind != .param) for (c.q.db.index.failedInherent(name)) |parent| {
+        if (kind != .param and kind != .alias) for (c.q.db.index.failedInherent(name)) |parent| {
             for (c.q.children(parent)) |item| {
                 if (c.q.name(item) != name or !isValue(c.q, item)) continue;
                 if (receiver == null or c.q.kind(item) == .assoc_fn) return error.IncompleteInherentImpl;
@@ -62,30 +97,30 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
     const indexed = comptime @hasField(@TypeOf(c.*), "scope") and @hasDecl(@TypeOf(c.q.*), "traitsWithMember");
     const Source = enum { inherent, bound, scope };
     for ([_]Source{ .inherent, .bound, .scope }) |source| {
-        if (source == .inherent and kind == .param) continue;
-        if (source == .bound and kind != .param) continue;
+        if (source == .inherent and (kind == .param or kind == .alias)) continue;
+        if (source == .bound and kind != .param and kind != .dynamic) continue;
+        var buf: [2048]u8 = undefined;
         var chosen: ?Candidate = null;
         const is_trait = source != .inherent;
         const parents: []const Def = switch (source) {
             .inherent => c.q.inherentImpls(.of(c.ts, base)),
             .scope => if (indexed) c.q.traitsWithMember(name) else c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place),
-            .bound => &.{},
+            .bound => try boundTraits(c, s.env, base, &buf),
         };
-        const env: []const ty.Arg = if (source == .bound) c.ts.items(s.env) else &.{};
-        for (0..parents.len + env.len) |i| {
-            const parent = if (source == .bound) blk: {
-                const pred = c.ts.get(env[i].term());
-                if (pred != .is_trait or pred.is_trait.polarity != .positive) continue;
-                const args = c.ts.items(pred.is_trait.args);
-                if (args.len == 0 or args[0].term() != base) continue;
-                break :blk pred.is_trait.trait;
-            } else parents[i];
+        for (parents) |parent| {
             if (indexed and source == .scope) {
                 if (c.scope == null) {
                     c.scope = .empty;
                     const traits = c.q.traitsInScope(c.q.row(c.b.owner).place);
                     try c.scope.?.ensureTotalCapacity(c.a, @intCast(traits.len));
                     for (traits) |tr| c.scope.?.putAssumeCapacity(tr, {});
+                    // An impl brings its trait into method scope even when
+                    // the header names it through a qualified path.
+                    if (c.q.parent(c.b.owner)) |owner| {
+                        if (c.q.kind(owner) == .impl) {
+                            if ((try c.q.impl(owner)).trait) |tr| try c.scope.?.put(c.a, tr.def, {});
+                        }
+                    }
                 }
                 if (!c.scope.?.contains(parent)) continue;
             }
@@ -248,7 +283,12 @@ fn direct(c: anytype, e: Expr, def: Def, subject: ?T) !T {
                     // A lang item already identifies the exact inherent member.
                     if (c.q.langOf(def) != null) break :impl;
                     if (comptime !@hasDecl(@TypeOf(c.q.*), "identity")) return error.ImplIdentity;
-                    if (c.q.parent(c.b.owner) != parent) return error.UnqualifiedImplMember;
+                    if (c.q.parent(c.b.owner) != parent) {
+                        // A derive can supply a resolved inherent helper directly.
+                        // Its impl parameters are inferred from this call, not Self.
+                        if ((try c.q.impl(parent)).trait != null) return error.UnqualifiedTraitImplMember;
+                        break :impl;
+                    }
                     const fixed = c.ts.items(try fold.erase(c.ts, try c.q.identity(parent)));
                     if (fixed.len > c.ts.items(args).len) return error.ImplArgumentCount;
                     for (fixed, c.ts.items(args)[0..fixed.len]) |a, b| if (!try eq(&c.table, a.term(), b.term())) return error.ImplArguments;
@@ -353,7 +393,9 @@ pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.
                     if (param.sort != .const_) return error.GenericArgumentSort;
                     const expected = try c.table.resolve(try instantiate(c, param.def, args));
                     if (expected.isLocal()) return error.InferredConstArgumentType;
-                    break :blk try constant(c, d, expected);
+                    const v = try constant(c, d, expected);
+                    if (c.ts.tag(v) != .ct_unevaluated) break :blk v;
+                    break :blk try @import("../../types/solve/constant.zig").literal(c.q, v, c.ts) orelse v;
                 },
             }
         };
@@ -379,4 +421,71 @@ fn constant(c: anytype, def: Def, expected: T) !T {
         },
         else => return error.ExplicitConstArgument,
     }
+}
+
+test "rust.body method forwarding through fields" {
+    const std = @import("std");
+    const rust = @import("../../mod.zig");
+    const t = std.testing;
+    const lang = "#[lang=\"sized\"] trait S {} #[lang=\"deref\"] trait D {#[lang=\"deref_target\"] type T;}";
+    const qualified = "mod m {pub trait A {fn f(&self)->u8;}} struct P; struct Q(P); impl m::A for P{fn f(&self)->u8{0}} ";
+    const cases = [_]struct { []const u8, ?@import("../typed.zig").Code }{
+        .{ "trait A{fn f(self)->usize where Self:S;} struct W<I>{it:I} impl<I:A> A for W<I>{fn f(self)->usize{self.it.f()}}", null },
+        .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A>(x:T)->T::X{x.f()}", null },
+        .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A>(x:T)->u8{x.f()}", .projection_mismatch },
+        .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A,U:A>(x:T)->U::X{x.f()}", .projection_mismatch },
+        .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A<X=u8>>(x:T)->u8{x.f()}", null },
+        .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A>(x:T){let _=x.f();}", null },
+        .{ "mod m{pub trait B{fn b(self);} pub trait A:B{}} fn g<T:m::A>(x:T){x.b()}", null },
+        .{ "mod m{pub trait B{fn b(self);} pub trait A{}} fn g<T:m::A,U:m::B>(x:T){x.b()}", .no_method },
+        .{ "mod m{pub trait B{fn b(&self);}} fn g(x:&dyn m::B){x.b()}", null },
+        .{ "trait B{fn b(self);} trait A{type X:B;fn f(self)->Self::X;} fn g<T:A>(x:T){x.f().b()}", null },
+        .{ "mod m{pub trait B{fn b(&self);}} fn g(x:&dyn m::B){x.other()}", .no_method },
+        .{ qualified ++ "impl m::A for Q {fn f(&self)->u8{self.0.f()}}", null },
+        .{ qualified ++ "fn g(x:Q)->u8{x.0.f()}", .no_method },
+        .{ "struct P; struct Q(P); trait A{fn f(&self);} impl A for Q{fn f(&self){self.0.f()}}", .no_method },
+    };
+    var failed = false;
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const symbols = try a.create(@import("../../symbols.zig").Symbols);
+        try symbols.init(a);
+        const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+        try ts.global.init(a);
+        try ts.local.?.init(a);
+        const fixture = struct {
+            threadlocal var source: []const u8 = "";
+            fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
+                return source;
+            }
+        };
+        fixture.source = try std.mem.concat(a, u8, &.{ lang, case[0] });
+        const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2024 });
+        try t.expectEqual(0, names.faults().len);
+        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+        var q = db.worker(a, 0);
+        try q.buildIndex();
+        const roots = names.children(names.table.root);
+        var d: Def = .none;
+        for (roots) |root| {
+            if (q.kind(root) == .fn_) d = root;
+            if (q.kind(root) == .impl) for (q.children(root)) |child| {
+                if (q.kind(child) == .assoc_fn) d = child;
+            };
+        }
+        try t.expect(d != Def.none);
+        const b = try rust.body.lower(a, &names, d, symbols);
+        const result = rust.body.check(a, ts, &q, &b, .rust2024) catch |err| {
+            std.debug.print("{s} {t}\n", .{ case[0], err });
+            failed = true;
+            continue;
+        };
+        if (result.faults.len != @intFromBool(case[1] != null) or (case[1] != null and result.faults[0].code != case[1].?)) {
+            std.debug.print("{s} {any}\n", .{ case[0], result.faults });
+            failed = true;
+        }
+    }
+    try t.expect(!failed);
 }
