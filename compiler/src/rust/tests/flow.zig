@@ -290,7 +290,7 @@ test "rust.flow a thread local static is reached through an address that the thr
     }) |row| {
         const text = try std.mem.concat(a, u8, &.{ row[0], items });
         errdefer std.debug.print("source: {s}\n", .{row[0]});
-        const b = (try (try loweredIn(.rust2024, .graph, a, ts, symbols, text)).out).body;
+        const b = (try (try loweredIn(.rust2024, .instance, a, ts, symbols, text)).out).body;
         var asked: usize = 0;
         for (b.statements) |stmt| if (stmt == .assign and stmt.assign.value == .thread_local) {
             asked += 1;

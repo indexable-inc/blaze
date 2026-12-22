@@ -25,11 +25,11 @@ pub const Constructor = struct {
     after: u32,
 };
 pub const Destructors = IdMap(ty.Ty, void);
+/// An instance has no lifetimes left to check, so its loans are proved in the generic body.
 pub const Part = enum {
     whole,
-    /// Another graph has the proof of its loans and of what its types ask of lifetimes: that of the generic body for an
-    /// instance, which has no lifetimes left to check, or that of another program. What its types owe is still checked.
-    graph,
+    /// The graph of an instance whose generic body has its proof. What its types owe is still checked.
+    instance,
 };
 pub const Facts = struct {
     pub const Linear = linear.Facts;

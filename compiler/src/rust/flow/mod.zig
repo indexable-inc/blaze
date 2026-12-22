@@ -31,8 +31,8 @@ pub fn runWithItems(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cach
 pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part) !Result {
     if (t.faults.len != 0) return error.GapFaultedBody;
     var paid: Paid = .empty;
-    const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, part, if (t.outlives.len == 0 or part == .graph) null else &paid, false);
-    if (out == .fault or part == .graph) return out;
+    const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, part, if (t.outlives.len == 0 or part == .instance) null else &paid, false);
+    if (out == .fault or part == .instance) return out;
     const Debts = @import("debts.zig").Debts(@TypeOf(q));
     const none: Debts = .{ .a = a, .ts = ts, .q = q, .cache = cache, .paid = &paid, .generic = t.args == ty.List.no_args, .owner = h.owner };
     var debts = none;
@@ -195,7 +195,7 @@ fn closure(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t
             const b = try future.call(a, ts, h, c.record, c.ty, h.expr_origins[c.expr], &facts);
             if (try @import("check/access.zig").check(a, ts, &b)) |f| return .{ .fault = f };
             // Its lifetimes are related at each call.
-            facts.part = .graph;
+            facts.part = .instance;
             break :call b;
         },
         else => try future.body(a, ts, q, h, t, c.record, c.ty, output, c.value, c.binds, c.params, checks, &facts),
@@ -238,7 +238,7 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, whole: *const g.Body, q: anyty
     if (try @import("check/init.zig").check(a, ts, built, plan)) |f| return .{ .fault = try judged(ts, q, f) };
     var settled = try teardown.settle(a, built, plan.reached);
     const b = &settled;
-    if (proven.part != .graph) if (try checked(a, ts, b, q, proven)) |f| return .{ .fault = try judged(ts, q, f) };
+    if (proven.part != .instance) if (try checked(a, ts, b, q, proven)) |f| return .{ .fault = try judged(ts, q, f) };
     // What the graph drops depends on the values of opaque types, and nothing below is proved of them.
     var facts = proven;
     if (facts.cache) |c| facts.cache = c.proved orelse c;

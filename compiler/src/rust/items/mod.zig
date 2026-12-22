@@ -43,8 +43,6 @@ pub fn Database(comptime Names: type) type {
         instances: Instances = .{},
         /// The layer between `base` and this program, if one has no database: see `mono/record.zig`.
         common: ?*anyopaque = null,
-        /// Those of `common`.
-        proofs: ?*@import("../proofs.zig").Proofs = null,
         /// The library's faults that this program has reported. Under `lock`, as is `idle`.
         told: IdMap(Told, void) = .empty,
         /// Whoever reads an answer that was refused reports its faults, whoever asked for it first, as for the library's.
@@ -70,7 +68,7 @@ pub fn Database(comptime Names: type) type {
         obligations: bool = false,
 
         /// Whoever maps an image sets `scratch` and `above`.
-        pub const unsaved = .{ "base", "common", "proofs", "idle", "told", "lock", "above" };
+        pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above" };
         /// `mono/record.zig` gives them their type.
         pub const Instances = struct {
             store: ?*anyopaque = null,

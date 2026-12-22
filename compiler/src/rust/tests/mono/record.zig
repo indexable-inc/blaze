@@ -210,30 +210,22 @@ test "rust.mono what fails in one program is made again in the next" {
 }
 
 // A crate can be a dependency of many programs and the root of none, so a dependent has to say what is wrong with it.
-test "rust.mono programs on a shared layer prove the borrows of a crate once, and each reports what is wrong with it" {
+test "rust.mono every program on a shared layer reports the borrows that are wrong in a crate that it shares" {
     var budget: Budget = .init(t.allocator, std.math.maxInt(usize));
-    {
-        // Without room for records every program needs the graphs again.
+    // With room the second program finds the record of the failure, and without it finds the fault again.
+    for ([_]usize{ 1 << 30, 0 }) |room| {
         var l: Library = undefined;
         try l.init(shared, 4);
         defer l.deinit();
-        try l.addMiddle("#![no_core] use entry::*; pub fn long<'a>(x:&i32,y:&'a i32)->&'a i32 {x} fn keep<T:'static>(x:T) {} fn hold<'a>(x:&'a i32,y:&'static i32)->i32 {keep(y); *x} pub fn sound()->i32 {hold(&4,&5)} pub fn middle()->i32 {*long(&3,&4)}", &budget, 0);
-        const proofs = &l.common.?.proofs;
-        var before: usize = 0;
-        for (0..2) |i| {
-            // What a type asks of a lifetime is proved with the borrows.
+        try l.addMiddle("#![no_core] use entry::*; pub fn long<'a>(x:&i32,y:&'a i32)->&'a i32 {x} fn keep<T:'static>(x:T) {} fn hold<'a>(x:&'a i32,y:&'static i32)->i32 {keep(y); *x} pub fn sound()->i32 {hold(&4,&5)} pub fn middle()->i32 {*long(&3,&4)}", &budget, room);
+        for (0..2) |_| {
             try l.expect("fn f()->i32{sound()}", 4);
-            if (i == 0) before = proofs.of.count();
             var arena = std.heap.ArenaAllocator.init(t.allocator);
             defer arena.deinit();
             var product: mono.Product = .{};
             try t.expectError(error.FlowFault, l.program(arena.allocator(), "fn f()->i32{middle()}", &product));
         }
-        // `sound`, `hold` and `keep`, then `middle`, whose own borrows are right. Nothing of the programs.
-        try t.expectEqual(3, before);
-        try t.expectEqual(4, proofs.of.count());
     }
-    try t.expectEqual(0, budget.used());
 }
 
 // In the scorer's process a small crate can come after two thousand others that share its numbers.

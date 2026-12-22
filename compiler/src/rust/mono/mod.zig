@@ -818,7 +818,7 @@ pub const Queue = struct {
             // The generic graph is the proof. What the arguments make a type owe is still checked.
             var typed = try self.visit(body.t, key.args);
             typed.args = key.args;
-            break :made switch (try self.flow(key, &body.h, &typed, .graph)) {
+            break :made switch (try self.flow(key, &body.h, &typed, .instance)) {
                 .family => |f| f,
                 .fault => |fault| return self.flowFault(fault),
                 .refused => unreachable,
@@ -834,7 +834,7 @@ pub const Queue = struct {
         const checks = self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
         const output = try self.normalized(try flows.stored.declared(self.ts, q, d), key.args);
         var children: std.ArrayList(Body) = .empty;
-        const result = flows.family(self.scratch, self.ts, q, if (part == .graph) &self.solve_cache else &self.proof_cache, h, t, output, q.db.crates[d.crate].options.edition, checks, &children, part) catch |err| return self.refused(.flow, err);
+        const result = flows.family(self.scratch, self.ts, q, if (part == .instance) &self.solve_cache else &self.proof_cache, h, t, output, q.db.crates[d.crate].options.edition, checks, &children, part) catch |err| return self.refused(.flow, err);
         return switch (result) {
             .fault => |f| .{ .fault = f },
             .body => |b| .{ .family = try flows.stored.keep(self.a, self.scratch, self.ts, q, b, children.items) },

@@ -46,7 +46,6 @@ const single = std.StaticStringMap(S).initComptime(.{
     .{ "rust/nesting.zig", "rust/base" },
     .{ "rust/paths.zig", "rust/base" },
     .{ "rust/probe.zig", "rust/session" },
-    .{ "rust/proofs.zig", "rust/base" },
     .{ "rust/recursion.zig", "rust/base" },
     .{ "rust/reuse.zig", "rust/session" },
     .{ "rust/scratch.zig", "rust/base" },
