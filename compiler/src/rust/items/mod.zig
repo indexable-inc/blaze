@@ -9,6 +9,7 @@ pub const query = @import("../types/query.zig");
 const idx = @import("index.zig");
 const Def = ids.Def;
 const State = @import("../state.zig").State;
+const Lock = @import("../../fast/sync.zig").Lock;
 const A = std.mem.Allocator;
 const Error = query.Error;
 pub const check = @import("check.zig");
@@ -21,12 +22,22 @@ pub const CrateDatabase = Database(@import("../names/crate.zig").Crate);
 pub fn Database(comptime Names: type) type {
     return struct {
         const DB = @This();
-        base: ?*const DB = null,
+        a: A,
+        /// Backs what workers for programs above use while they compute.
+        scratch: A,
+        /// The library this program is built on. It answers what is asked about its crates.
+        base: ?*DB = null,
+        /// Workers that no program above uses now.
+        idle: std.ArrayList(*Worker) = .empty,
+        /// The library's faults that this program has reported. Under `lock`, as is `idle`.
+        told: IdMap(Told, void) = .empty,
+        lock: Lock = .{},
         crates: []const *const Names,
         symbols: *Symbols,
         types: ty.Types,
         definitions: []Def,
         offsets: []usize,
+        /// Of this database's own definitions, like `expected` and `checks`.
         memo: cache.Table,
         expected: []std.atomic.Value(u32),
         /// How often each body was checked, for tests.
@@ -40,11 +51,14 @@ pub fn Database(comptime Names: type) type {
         /// Off in a program without linear types, which then pays nothing for them.
         obligations: bool = false,
 
+        const Told = struct { def: u64, fault: u64 };
+
         pub fn init(a: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32, above: ?*const Above) !DB {
-            return initWithBase(a, symbols, global, crates, counts, lanes, null, above);
+            return initWithBase(a, a, symbols, global, crates, counts, lanes, null, above);
         }
 
-        pub fn initWithBase(a: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32, base: ?*const DB, above: ?*const Above) !DB {
+        /// With a base, `a` and `scratch` of the base serve threads of every program on it, until the last ends.
+        pub fn initWithBase(a: A, scratch: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32, base: ?*DB, above: ?*const Above) !DB {
             if (base) |b| {
                 if (!b.indexed or b.base != null or b.symbols != symbols or b.crates.len > crates.len or !std.mem.eql(*const Names, b.crates, crates[0..b.crates.len])) return error.InvalidLibraryIndex;
             }
@@ -55,11 +69,12 @@ pub fn Database(comptime Names: type) type {
                 if (n > 1 << 21 or i >= 1 << 11) return error.TooManyDefinitions;
                 total += n;
             }
-            const expected = try a.alloc(std.atomic.Value(u32), total);
+            const own = total - if (base) |b| b.definitions.len else 0;
+            const expected = try a.alloc(std.atomic.Value(u32), own);
             @memset(expected, .init(@backingInt(ty.Term.err)));
-            const checks = if (@import("builtin").is_test) try a.alloc(std.atomic.Value(u32), total) else {};
+            const checks = if (@import("builtin").is_test) try a.alloc(std.atomic.Value(u32), own) else {};
             if (@import("builtin").is_test) @memset(checks, .init(0));
-            var db: DB = .{ .above = above, .expected = expected, .checks = checks, .crates = try a.dupe(*const Names, crates), .symbols = symbols, .types = .{ .global = global }, .definitions = try a.alloc(Def, total), .offsets = offsets, .memo = try .withPrefix(a, total, lanes, if (base) |b| b.definitions.len else 0) };
+            var db: DB = .{ .a = a, .scratch = scratch, .above = above, .expected = expected, .checks = checks, .crates = try a.dupe(*const Names, crates), .symbols = symbols, .types = .{ .global = global }, .definitions = try a.alloc(Def, total), .offsets = offsets, .memo = try .init(a, own, lanes) };
             if (base) |b| {
                 db.base = b;
                 db.index.base = &b.index;
@@ -95,6 +110,11 @@ pub fn Database(comptime Names: type) type {
             return .{ .db = db, .a = a, .types = db.types, .lane = lane, .current = @fromBackingInt(0) };
         }
 
+        /// The place of a definition of this database's own among them.
+        pub fn position(db: *const DB, d: Def) usize {
+            return db.offsets[d.crate] + d.index - if (db.base) |b| b.definitions.len else 0;
+        }
+
         /// Answers that need a checked body, given by the parts above. Null in tests of items alone.
         pub const Above = struct {
             checked: *const fn (*Worker, Def) Error!query.Stored,
@@ -127,6 +147,91 @@ pub fn Database(comptime Names: type) type {
             cycles: u32 = 0,
             holding: @import("holding.zig").Holding = .{},
             memo: ?*Memo = null,
+            /// The worker of the library that this one's questions about it run on.
+            lent: ?*Worker = null,
+            /// In a library's database: what the running questions met, new or reported before, in order.
+            trail: std.ArrayList(cache.Fault) = .empty,
+            /// Where the innermost question's part of `trail` starts.
+            heard: usize = 0,
+
+            pub fn reader(q: *Q) A.Error!*Worker {
+                if (q.lent) |w| return w;
+                const base = q.db.base.?;
+                {
+                    base.lock.lock();
+                    defer base.lock.unlock();
+                    q.lent = base.idle.pop();
+                }
+                if (q.lent) |w| return w;
+                const w = try base.a.create(Worker);
+                w.* = base.worker(base.a, try base.memo.join());
+                w.query_scratch = base.scratch;
+                q.lent = w;
+                return w;
+            }
+            /// Hands the library's worker to the next program, with what it remembers.
+            pub fn giveBack(q: *Q) void {
+                const w = q.lent orelse return;
+                const base = q.db.base.?;
+                std.debug.assert(w.stack.items.len == 0);
+                q.lent = null;
+                base.lock.lock();
+                defer base.lock.unlock();
+                // Without room it is not used again.
+                base.idle.append(base.a, w) catch {};
+            }
+
+            pub fn note(q: *Q, f: cache.Fault) A.Error!void {
+                try q.faults.append(q.a, f);
+                try q.hear(&.{f});
+            }
+            pub fn hear(q: *Q, list: []const cache.Fault) A.Error!void {
+                if (q.db.base != null) return;
+                for (list) |f| if (!among(q.trail.items[q.heard..], f)) try q.trail.append(q.a, f);
+            }
+            /// Starts a question and returns the place of the one that asks it.
+            pub fn begin(q: *Q) usize {
+                if (q.stack.items.len == 0) q.trail.clearRetainingCapacity();
+                defer q.heard = q.trail.items.len;
+                return if (q.stack.items.len == 0) 0 else q.heard;
+            }
+            /// The faults that the innermost question met, each once.
+            pub fn said(q: *Q) A.Error![]const cache.Fault {
+                const list = q.trail.items[@min(q.heard, q.trail.items.len)..];
+                if (list.len == 0) return &.{};
+                var out: std.ArrayList(cache.Fault) = .empty;
+                for (list) |f| if (!among(out.items, f)) try out.append(q.a, f);
+                return out.items;
+            }
+            fn among(list: []const cache.Fault, f: cache.Fault) bool {
+                for (list) |x| if (x.def == f.def and x.state == f.state and std.mem.eql(u8, x.reason, f.reason)) return true;
+                return false;
+            }
+            pub fn tell(q: *Q, list: []const cache.Fault) A.Error!void {
+                if (list.len == 0) return;
+                q.db.lock.lock();
+                defer q.db.lock.unlock();
+                for (list) |f| {
+                    const key: Told = .{ .def = f.def.raw(), .fault = std.hash.Wyhash.hash(@backingInt(f.state), f.reason) };
+                    if (!(try q.db.told.getOrPut(q.db.a, key)).found_existing) try q.faults.append(q.a, f);
+                }
+            }
+
+            pub const Mark = struct { faults: usize, trail: usize };
+            pub fn mark(q: *const Q) Mark {
+                return .{ .faults = q.faults.items.len, .trail = q.trail.items.len };
+            }
+            /// The first fault since `m`. In a library also one that was reported before, because which
+            /// program met it first is chance.
+            pub fn since(q: *const Q, m: Mark) ?cache.Fault {
+                if (q.stack.items.len != 0 and q.trail.items.len > m.trail) return q.trail.items[m.trail];
+                return if (q.faults.items.len > m.faults) q.faults.items[m.faults] else null;
+            }
+            /// Drops the faults since `m`, whose failure the caller has dealt with.
+            pub fn forget(q: *Q, m: Mark) void {
+                q.faults.shrinkRetainingCapacity(m.faults);
+                q.trail.shrinkRetainingCapacity(@min(m.trail, q.trail.items.len));
+            }
 
             /// Answers about items stay true for every later item of this lane.
             pub fn memory(q: *Q) std.mem.Allocator.Error!*Memo {
@@ -151,7 +256,7 @@ pub fn Database(comptime Names: type) type {
                 return q.report(d, .of(err), @errorName(err));
             }
             pub fn report(q: *Q, d: Def, state: State, reason: []const u8) Error {
-                q.faults.append(q.a, .{ .def = d, .state = state, .reason = reason }) catch return error.OutOfMemory;
+                try q.note(.{ .def = d, .state = state, .reason = reason });
                 return error.Reported;
             }
             pub fn generics(q: *Q, d: Def) Error!*const query.Generics {
@@ -282,6 +387,9 @@ pub fn Database(comptime Names: type) type {
             pub fn definesOpaque(q: *Q, d: Def) []const Def {
                 return q.db.crates[d.crate].definesOpaque(q.row(d).place);
             }
+            pub fn opaqueOwners(q: *Q, alias: Def) []const Def {
+                return q.db.crates[alias.crate].opaqueOwners(alias);
+            }
             pub fn traitsInScope(q: *Q, p: defs.Place) []const Def {
                 return q.db.crates[@backingInt(q.current)].traitsInScope(p);
             }
@@ -318,7 +426,9 @@ pub fn Database(comptime Names: type) type {
             pub fn expectConst(q: *Q, d: Def, n: tree.Index, t: ty.Ty) Error!void {
                 const target = q.find(d, n) orelse return;
                 if (q.kind(target) != .anon_const) return;
-                const cell = &q.db.expected[q.db.offsets[target.crate] + target.index];
+                // The library fills its own when it answers what the constant's type is.
+                if (q.db.base) |b| if (target.crate < b.crates.len) return;
+                const cell = &q.db.expected[q.db.position(target)];
                 if (cell.cmpxchgStrong(@backingInt(ty.Term.err), @backingInt(t), .release, .monotonic)) |old| {
                     if (old != @backingInt(t)) return q.fail(d, "conflicting constant argument types");
                 }
@@ -343,7 +453,7 @@ pub fn Database(comptime Names: type) type {
                     return .prim((try q.adt(adt_def)).repr.int orelse .isize);
                 }
                 try q.answer(owner);
-                const cell = &q.db.expected[q.db.offsets[d.crate] + d.index];
+                const cell = &q.db.expected[q.db.position(d)];
                 var raw = cell.load(.acquire);
                 if (raw == @backingInt(ty.Term.err) and q.db.indexed) {
                     // The same checked body supplies closure signatures and

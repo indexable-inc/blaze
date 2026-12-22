@@ -36,8 +36,13 @@ fn run(single: c.Client, pair: c.Client, generate: c.Client, pair_generate: c.Cl
         const input = try s.input(trees);
         const inputs = [_]b.Stream{ try s.input(&.{}), input };
         const start = now();
-        const output = try c.expand(&s, if (i % 2 == 0) single else pair, scratch, @splat(span), inputs[if (i % 2 == 0) @as(usize, 1) else 0..]) orelse return error.EmptyExpansion;
+        const answer = try c.expand(&s, if (i % 2 == 0) single else pair, scratch, @splat(span), inputs[if (i % 2 == 0) @as(usize, 1) else 0..]);
         const elapsed = now() - start;
+        const output = switch (answer) {
+            .stream => |id| id orelse return error.EmptyExpansion,
+            .panicked => return error.MacroPanicked,
+            .failed => |err| return err,
+        };
         const result = try s.finish(output);
         if (result.len != n + 2) return error.WrongTokenCount;
         if (s.diagnostics.items.len != 2 or s.diagnostics.items[1].parent != 0 or s.diagnostics.items[0].level != .warning) return error.WrongDiagnostic;

@@ -12,6 +12,10 @@
 //! - `obligations`, which is set for the whole database.
 //! Nothing records these reads yet. Until something does, a result is valid for its database only,
 //! where none of them can change. Terms and symbols are ids of the session's interners.
+//!
+//! A body of the library belongs to the library's database, which every program of a run shares. The
+//! rules of Rust let it depend on nothing above: the library was checked before any program existed.
+//! `types/cache.zig` holds the check to that.
 const std = @import("std");
 const hir = @import("hir.zig");
 const typed = @import("typed.zig");
@@ -47,14 +51,14 @@ pub const Checked = union(enum) {
         /// Reports the cause again, unless this read ran the check and so has just reported it.
         /// `prior` is the number of faults before the read.
         pub fn recall(r: Refused, q: *Worker, prior: usize) A.Error!void {
-            if (q.faults.items.len == prior) if (r.cause) |f| try q.faults.append(q.a, f);
+            if (q.faults.items.len == prior) if (r.cause) |f| try q.note(f);
         }
 
         /// For a caller that shows every fault of the worker: the cause is among them once.
         pub fn list(r: Refused, q: *Worker) A.Error!void {
             const cause = r.cause orelse return;
             for (q.faults.items) |f| if (f.def == cause.def and f.state == cause.state and std.mem.eql(u8, f.reason, cause.reason)) return;
-            try q.faults.append(q.a, cause);
+            try q.note(cause);
         }
     };
 };
@@ -103,6 +107,7 @@ const Room = struct {
 
 /// Frees what the worker's checks and the constants in its types used. Results stay.
 pub fn release(q: *Worker) void {
+    q.giveBack();
     if (q.evaluator_scratch) |arena| {
         arena.deinit();
         q.evaluator_scratch = null;
@@ -115,9 +120,15 @@ pub fn release(q: *Worker) void {
     q.checker = null;
 }
 
+/// Releases the workers that programs above `db` used. None of these programs runs any more.
+pub fn dismiss(db: *@import("../items/mod.zig").CrateDatabase) void {
+    for (db.idle.items) |w| release(w);
+    db.idle = .empty;
+}
+
 /// Computes the answer of the topic `checked`.
 pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
-    if (@import("builtin").is_test) _ = q.db.checks[q.db.offsets[d.crate] + d.index].fetchAdd(1, .monotonic);
+    if (@import("builtin").is_test) _ = q.db.checks[q.db.position(d)].fetchAdd(1, .monotonic);
     const room = try Room.enter(q);
     defer room.depth -= 1;
     // An outer check may have lent the worker its own interner.
@@ -129,7 +140,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
     }
     q.current = d.owner();
     q.types = q.db.types;
-    const prior = q.faults.items.len;
+    const mark = q.mark();
     const cycles = q.cycles;
     const ts: ty.Types = .{ .global = q.db.types.global, .local = &room.local };
     const out = try q.a.create(Checked);
@@ -147,7 +158,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         }
     } else |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        out.* = .{ .refused = .{ .err = err, .cause = if (q.faults.items.len > prior) q.faults.items[prior] else null } };
+        out.* = .{ .refused = .{ .err = err, .cause = q.since(mark) } };
         final = q.cycles == cycles and err != error.Cycle;
     }
     // A failure that met a cycle depends on where the cycle was entered, so it is not remembered.

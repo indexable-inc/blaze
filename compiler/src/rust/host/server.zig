@@ -5,7 +5,7 @@ const b = @import("bridge.zig");
 const S = []const u8;
 const Trees = std.ArrayList(b.Tree);
 const Map = std.StringHashMapUnmanaged;
-const Op = enum(u8) {
+pub const Op = enum(u8) {
     track_env_var,
     track_path,
     literal_from_str,
@@ -58,6 +58,9 @@ pub const Diagnostic = struct {
     parent: ?usize,
 };
 
+/// A span the guest made: the place of one sent span with the hygiene of another.
+pub const Derived = struct { place: b.Span, context: b.Span };
+
 pub const Server = struct {
     diagnostics: std.ArrayList(Diagnostic) = .empty,
     saved: std.ArrayList(b.Span) = .empty,
@@ -65,6 +68,10 @@ pub const Server = struct {
     call_site: ?b.Span = null,
     a: std.mem.Allocator,
     spans: []const Location,
+    /// How many spans were sent when their places were not.
+    unplaced: usize = 0,
+    derived: std.ArrayList(Derived) = .empty,
+    derivations: std.AutoHashMapUnmanaged(Derived, b.Span) = .empty,
     env: Map(?S) = .empty,
     roots: []const S = &.{},
     paths: Map(void) = .empty,
@@ -100,7 +107,7 @@ pub const Server = struct {
         const spans = try s.a.alloc(b.Span, @intCast(count));
         for (spans) |*id| {
             id.* = try r.handle(b.Span);
-            _ = try s.location(id.*);
+            _ = try s.origin(id.*);
         }
         const index = s.diagnostics.items.len;
         try s.diagnostics.append(s.a, .{ .level = @fromBackingInt(level), .message = message, .parent = parent, .spans = spans });
@@ -149,32 +156,61 @@ pub const Server = struct {
         return index;
     }
 
-    fn location(s: *Server, span: b.Span) !Location {
+    pub fn sent(s: *const Server) usize {
+        return if (s.spans.len != 0) s.spans.len else s.unplaced;
+    }
+
+    fn origin(s: *const Server, span: b.Span) !Derived {
         const n = @backingInt(span);
-        if (n == 0 or n > s.spans.len) return error.UnknownBridgeSpan;
-        return s.spans[n - 1];
+        const count = s.sent();
+        if (n == 0 or n > count + s.derived.items.len) return error.UnknownBridgeSpan;
+        return if (n <= count) .{ .place = span, .context = span } else s.derived.items[n - 1 - count];
+    }
+
+    fn location(s: *const Server, span: b.Span) !Location {
+        const o = try s.origin(span);
+        if (s.spans.len == 0) return error.MacroNeedsPositions;
+        var loc = s.spans[@backingInt(o.place) - 1];
+        if (o.context != o.place) {
+            const from = s.spans[@backingInt(o.context) - 1];
+            loc.parent = from.parent;
+            loc.source = if (from.source == o.context) span else from.source;
+        }
+        return loc;
+    }
+
+    fn resolvedAt(s: *Server, span: b.Span, at: b.Span) !b.Span {
+        const pair = Derived{ .place = (try s.origin(span)).place, .context = (try s.origin(at)).context };
+        if (pair.place == pair.context) return pair.place;
+        const slot = try s.derivations.getOrPut(s.a, pair);
+        if (!slot.found_existing) {
+            try s.charge(1);
+            try s.derived.append(s.a, pair);
+            slot.value_ptr.* = @fromBackingInt(@as(u32, @intCast(s.sent() + s.derived.items.len)));
+        }
+        return slot.value_ptr.*;
     }
 
     fn importTree(s: *Server, tree: b.Tree) !b.Tree {
         var value = tree;
         switch (value) {
             .group => |*g| {
-                _ = try s.location(g.open);
-                _ = try s.location(g.close);
-                _ = try s.location(g.entire);
+                _ = try s.origin(g.open);
+                _ = try s.origin(g.close);
+                _ = try s.origin(g.entire);
                 if (g.stream) |id| {
                     const index = try s.resolve(id, true);
                     s.shared.items[index] = true;
                     g.stream = @fromBackingInt(index);
                 }
             },
-            .punct => |p| _ = try s.location(p.span),
+            .punct => |p| _ = try s.origin(p.span),
             .ident => |*i| {
-                _ = try s.location(i.span);
+                _ = try s.origin(i.span);
                 i.symbol = try s.a.dupe(u8, i.symbol);
             },
             .literal => |*l| {
-                _ = try s.location(l.span);
+                _ = try s.origin(l.span);
                 l.symbol = try s.a.dupe(u8, l.symbol);
                 if (l.suffix) |suffix| l.suffix = try s.a.dupe(u8, suffix);
             },
@@ -287,7 +323,7 @@ pub const Server = struct {
             .symbol_normalize_and_validate_ident => try identifier(&w, try r.text()),
             .span_save_span => {
                 const span = try r.handle(b.Span);
-                _ = try s.location(span);
+                _ = try s.origin(span);
                 try w.number(u64, s.saved.items.len);
                 try s.saved.append(s.a, span);
             },
@@ -298,12 +334,16 @@ pub const Server = struct {
             },
             .literal_from_str, .ts_from_str => {
                 const span = s.call_site orelse return error.MissingMacroCallSite;
-                _ = try s.location(span);
+                _ = try s.origin(span);
                 const text = try r.text();
                 if (op == .literal_from_str) try @import("text.zig").parseLiteral(&w, text, span) else try @import("text.zig").parse(s, &w, text, span);
             },
             .ts_to_string => try @import("text.zig").print(s, &w, try s.resolve(try r.handle(b.Stream), false)),
-            .ts_expand_expr, .span_debug, .span_start, .span_end, .span_join, .span_subspan, .span_resolved_at => {
+            .span_resolved_at => {
+                const span = try r.handle(b.Span);
+                try w.handle(try s.resolvedAt(span, try r.handle(b.Span)));
+            },
+            .ts_expand_expr, .span_debug, .span_start, .span_end, .span_join, .span_subspan => {
                 s.refused = @tagName(op);
                 return error.UnsupportedBridgeMethod;
             },
@@ -339,6 +379,13 @@ test "rust.host bridge streams consume handles and validate tracked inputs" {
     try t.expectEqual(2, (try b.decode((try s.dispatch("\x0d\x05\x00\x00\x00", &bytes))[1..], &items)).len);
     try t.expectEqualSlices(u8, "\x00\x00" ++ count ++ "+", try s.dispatch("\x1b" ++ one, &bytes));
     try t.expectError(error.UnknownBridgeSpan, s.dispatch("\x1b" ++ two, &bytes));
+    var unplaced = Server{ .a = arena.allocator(), .spans = &.{}, .unplaced = 2 };
+    // The same pair is the same span, and a span resolved at itself is itself.
+    for ([_]S{ two ++ one, two ++ one, "\x03\x00\x00\x00" ++ one, one ++ one }, [_]S{ "\x03", "\x03", "\x03", "\x01" }) |request, id| {
+        const answer = try unplaced.dispatch(try std.mem.concat(arena.allocator(), u8, &.{ "\x1a", request }), &bytes);
+        try t.expectEqualSlices(u8, &.{ 0, id[0], 0, 0, 0 }, answer);
+    }
+    try t.expectError(error.MacroNeedsPositions, unplaced.dispatch("\x14" ++ one, &bytes));
     try t.expectError(error.UndeclaredMacroPath, s.dispatch("\x01" ++ count ++ "x", &bytes));
     try t.expectError(error.UndeclaredMacroEnvironment, s.dispatch("\x00" ++ count ++ "v\x01", &bytes));
     s.roots = &.{"/root"};

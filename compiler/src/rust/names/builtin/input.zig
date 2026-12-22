@@ -279,14 +279,7 @@ fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: usiz
     }
     if (path.items.len == 0 or last - i < 3 or tags[i] != .bang or v.mate[i + 1] != last - 1) return error.ExpectedFormatLiteral;
     if (path.items.len == 1 and !global and !collect.opaqueMark(c, site)) {
-        // Item calls run during collection. Their module's own definition
-        // predates the textual declarations visible at the call.
-        const sym = path.items[0];
-        const local = if (c.row(scope).kind == .module)
-            c.emitted.lookup(c, scope, sym, c.current, c.atSite(.none, sym, c.current))
-        else
-            c.textual(scope, sym);
-        if (local) |d| return eager(c, scope, d, v, first, i + 2, last - 1, depth, scalar);
+        if (c.reader.find(c, scope, path.items[0], v.tokens.context(first))) |d| return eager(c, scope, d, v, first, i + 2, last - 1, depth, scalar);
     }
     const r = collect.bangPath(c, c.scope(scope), site, path.items, global) orelse return error.UnresolvedEagerMacro;
     if (r.unresolved != 0 or r.res != .def) return error.UnresolvedEagerMacro;
