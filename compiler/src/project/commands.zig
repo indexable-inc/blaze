@@ -11,6 +11,7 @@ const session = @import("../rust/session.zig");
 const names = @import("../rust/names/crate.zig");
 const ids = @import("../rust/ids.zig");
 const mono = @import("../rust/mono/mod.zig");
+const confined = @import("confined.zig");
 const executable = @import("../codegen/executable.zig");
 const Target = executable.Target;
 const pool = @import("../fast/work_pool.zig");
@@ -111,7 +112,8 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    if (Target.host != .aarch64_macos or (o.target != null and o.target != Target.host)) return error.GapConfinedRunner;
+    if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
+    try confined.supported();
     const made = try make(a, io, o, w);
     if (made.status != 0) return made.status;
     if (made.programs.len != 1) {
@@ -119,7 +121,7 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
         return 1;
     }
     try w.flush();
-    return confined(a, io, made.dir, made.programs[0], args);
+    return confined.run(a, io, made.dir, made.programs[0], args);
 }
 
 const Made = struct { status: u8, dir: S = "", programs: []const S = &.{} };
@@ -165,31 +167,6 @@ fn make(a: A, io: Io, o: BuildOptions, w: *Io.Writer) !Made {
         try made.append(a, out);
     }
     return .{ .status = status, .dir = l.dir, .programs = made.items };
-}
-
-/// The program reads the system's libraries and its package, writes below its package, and has no network.
-const profile =
-    \\(version 1)
-    \\(deny default)
-    \\(allow process-exec (literal (param "PROGRAM")))
-    \\(allow file-read-metadata)
-    \\(allow file-read* (literal "/") (literal (param "PROGRAM")) (subpath (param "PACKAGE"))
-    \\    (subpath "/usr/lib") (subpath "/usr/share") (subpath "/System/Library") (subpath "/dev"))
-    \\(allow file-write* (subpath (param "PACKAGE")) (literal "/dev/null") (literal "/dev/tty"))
-    \\(allow sysctl-read)
-    \\(allow signal (target self))
-;
-
-fn confined(a: A, io: Io, dir: S, file: S, args: []const S) !u8 {
-    const real = try Io.Dir.cwd().realPathFileAlloc(io, file, a);
-    const head = [_]S{ "/usr/bin/sandbox-exec", "-D", try std.fmt.allocPrint(a, "PROGRAM={s}", .{real}), "-D", try std.fmt.allocPrint(a, "PACKAGE={s}", .{dir}), "-p", profile, real };
-    var child = try std.process.spawn(io, .{ .argv = try std.mem.concat(a, S, &.{ &head, args }) });
-    defer child.kill(io);
-    return switch (try child.wait(io)) {
-        .exited => |code| code,
-        .signal => |sig| std.math.cast(u8, 128 + @as(u32, @intCast(@backingInt(sig)))) orelse error.UnknownSignal,
-        .stopped, .unknown => error.AbnormalTermination,
-    };
 }
 
 /// Its store keeps the machine code of functions from one build to the next.
@@ -311,7 +288,8 @@ test "rust.check workspace checks all targets and dependencies, separating fault
 }
 
 test "rust.check run builds a program and confines it" {
-    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    confined.supported() catch return error.SkipZigTest;
+    if (Target.host == null) return error.SkipZigTest;
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -320,25 +298,57 @@ test "rust.check run builds a program and confines it" {
     const a = arena.allocator();
     try tmp.dir.createDirPath(t.io, "app/src");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "secret", .data = "s" });
+    // The status is the number of the first line that went wrong. The first two must work, and the rest must not.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
+        \\#![no_main]
+        \\unsafe extern "C" {
+        \\    fn creat(p: *const u8, mode: u32) -> i32;
+        \\    fn open(p: *const u8, flags: i32) -> i32;
+        \\    fn write(fd: i32, p: *const u8, n: usize) -> isize;
+        \\    fn chmod(p: *const u8, mode: u32) -> i32;
+        \\    fn unlink(p: *const u8) -> i32;
+        \\    fn socket(a: i32, b: i32, c: i32) -> i32;
+        \\    fn bind(fd: i32, to: *const u32, len: u32) -> i32;
+        \\    fn calloc(n: usize, size: usize) -> *mut u32;
+        \\    fn fork() -> i32;
+        \\    fn getppid() -> i32;
+        \\    fn kill(pid: i32, signal: i32) -> i32;
+        \\}
+        \\#[cfg(target_os = "macos")] fn family() -> u32 { 0x210 }
+        \\#[cfg(target_os = "linux")] fn family() -> u32 { 2 }
+        \\#[repr(C)] struct Args { program: *const u8, a: *const u8, b: *const u8, c: *const u8, d: *const u8 }
+        \\#[unsafe(no_mangle)] extern "C" fn main(n: i32, args: *const Args) -> i32 {
+        \\    unsafe {
+        \\        if n != 5 { return 100; }
+        \\        let file = creat((*args).a, 420);
+        \\        if file < 0 { return 1; }
+        \\        if write(file, (*args).a, 3) != 3 { return 2; }
+        \\        if kill(getppid(), 0) == 0 { return 4; }
+        \\        if creat((*args).b, 420) >= 0 { return 5; }
+        \\        if open((*args).c, 0) >= 0 { return 6; }
+        \\        if chmod((*args).c, 0) == 0 { return 7; }
+        \\        if unlink((*args).c) == 0 { return 8; }
+        \\        let any = calloc(1, 16);
+        \\        *any = family();
+        \\        if bind(socket(2, 1, 0), any, 16) == 0 { return 9; }
+        \\        if open((*args).d, 0) >= 0 { return 10; }
+        \\        if fork() >= 0 { return 11; }
+        \\        42
+        \\    }
+        \\}
+    });
     const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
-    const outside = try std.fs.path.join(a, &.{ std.fs.path.dirname(root).?, "outside" });
+    const parent = std.fs.path.dirname(root).?;
     const inside = try std.fs.path.join(a, &.{ root, "inside" });
-    for ([_]S{ inside, outside }, [_]u8{ 41, 7 }) |path_, code| {
-        const src = try std.fmt.allocPrint(a,
-            \\#![no_main]
-            \\unsafe extern "C" {{ fn creat(p: *const u8, mode: u16) -> i32; }}
-            \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 {{
-            \\    let p: &'static [u8; {d}] = b"{s}\0";
-            \\    if unsafe {{ creat(p as *const [u8; {d}] as *const u8, 420) }} == -1 {{ 7 }} else {{ 41 }}
-            \\}}
-        , .{ path_.len + 1, path_, path_.len + 1 });
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = src });
-        var out = Io.Writer.Allocating.init(a);
-        errdefer std.debug.print("{s}", .{out.written()});
-        try t.expectEqual(code, try run(t.io, .{ .dir = root }, &.{}, &out.writer));
-    }
+    const outside = try std.fs.path.join(a, &.{ parent, "outside" });
+    const secret = try std.fs.path.join(a, &.{ parent, "secret" });
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(42, try run(t.io, .{ .dir = root }, &.{ inside, outside, secret, "/etc/passwd" }, &out.writer));
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "outside", .{}));
-    try tmp.dir.access(t.io, "app/inside", .{});
+    try t.expectEqual(3, (try tmp.dir.statFile(t.io, "app/inside", .{})).size);
+    try t.expectEqual(1, (try tmp.dir.readFileAlloc(t.io, "secret", a, .limited(8))).len);
 }
 
 test "rust.check build writes a program for every target from any machine" {

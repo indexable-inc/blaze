@@ -56,8 +56,9 @@ each blocker and its place. `ladder/` holds that stage runner, and the scoring o
 `blaze build [DIR] [--bin NAME] [--target TRIPLE] [-o PATH]` checks the same way, then writes each
 program to `DIR/target/blaze/NAME`. `codegen/executable.zig` lists the targets: macOS on Apple
 silicon, and Linux with glibc on arm64 and x86-64. Any of them can be built on any machine. When
-`main` reaches functions that cannot be compiled yet, it lists them by cause and exits 2. `blaze run` builds one program and runs it in the macOS sandbox: it can read and
-write its package, and has no network. It is refused elsewhere, by name. The ladder's run rung calls
+`main` reaches functions that cannot be compiled yet, it lists them by cause and exits 2. `blaze run` builds one program and runs it confined
+(`project/confined.zig`): it can read and write its package and starts nothing else, and it has no
+network. That needs macOS, or Linux 6.2 with Landlock. Other systems are refused by name. The ladder's run rung calls
 the same function. `blaze mono` runs every step on one file without std. `test`, `repl`, `eval`,
 `mcp` and `climb` are refused by name until the new front end can serve them.
 

@@ -72,6 +72,7 @@ comptime {
     _ = @import("ladder/render.zig");
     _ = @import("ladder/score.zig");
     _ = @import("project/commands.zig");
+    _ = @import("project/confined.zig");
     _ = @import("project/files.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
