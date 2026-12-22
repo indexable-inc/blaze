@@ -860,7 +860,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     const dir = corpus orelse try files.corpus(a);
     var shared: ?Shared = if (base_library != null and packages.items.len != 1) try .init(a, io, &base_library.?.front, 6_000_000_000) else null;
     defer if (shared) |*s| s.deinit();
-    var files_of: ?stored.Store = if (store) |at| try .init(a, io, at, base_library.?.front.crates.items, w) else null;
+    var files_of: ?stored.Store = if (store) |at| try .init(a, io, at, base_library.?.front.crates.items, &budget, w) else null;
     for (lanes, 0..) |*lane, i| {
         lane.store = if (files_of) |*x| x else null;
         lane.unlocked = unlocked;

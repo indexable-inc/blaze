@@ -1,13 +1,19 @@
 //! Whether the files of `project/bodies.zig` change a program. Each crate is made three times: from nothing, from what
-//! the crates before it left in the store, and from a store that has everything. All must give the same code.
+//! the crates before it left in the store, and from a store that has everything. All must give the same
+//! machine code for each function, before the optimiser that sees more than one, and the same data.
 const std = @import("std");
 const rust = @import("../rust/mod.zig");
 const mono = @import("../rust/mono/mod.zig");
+const digest = @import("../rust/mono/digest.zig");
+const ssa = @import("../ir/ssa/mod.zig");
+const arm = @import("../codegen/aarch64/types.zig");
+const compileFunction = @import("../codegen/aarch64/function.zig").compileFunction;
 const session = @import("../rust/session.zig");
 const verdicts = @import("../project/verdicts.zig");
 const Bodies = @import("../project/bodies.zig").Bodies;
 const Package = @import("../project/package.zig").Package;
 const Team = @import("../fast/team.zig").Team;
+const Budget = @import("../fast/budget.zig").Budget;
 const Meter = @import("../fast/meter.zig").Meter;
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -20,15 +26,16 @@ pub const Store = struct {
     /// Names the library.
     base: verdicts.Key,
     w: *Io.Writer,
+    budget: *Budget,
     lock: Io.Mutex = .init,
     same: usize = 0,
     differs: usize = 0,
     sums: [3]u64 = @splat(0),
 
-    pub fn init(a: A, io: Io, dir: S, library: []const *const rust.names.Crate, w: *Io.Writer) !Store {
+    pub fn init(a: A, io: Io, dir: S, library: []const *const rust.names.Crate, budget: *Budget, w: *Io.Writer) !Store {
         var h = std.crypto.hash.Blake3.init(.{});
         for (library) |c| h.update(&verdicts.content(c));
-        var out: Store = .{ .io = io, .dir = undefined, .base = undefined, .w = w };
+        var out: Store = .{ .io = io, .dir = undefined, .base = undefined, .budget = budget, .w = w };
         h.final(&out.base);
         try Io.Dir.cwd().createDirPath(io, dir);
         out.dir = try Io.Dir.cwd().realPathFileAlloc(io, dir, a);
@@ -52,6 +59,8 @@ const Run = struct {
     failed: usize = 0,
     err: ?anyerror = null,
     instructions: u64 = 0,
+    /// The most memory it held above what was there before. Exact with one job.
+    peak: usize = 0,
     /// Checked bodies and graphs that this program made.
     bodies: u32 = 0,
 
@@ -59,6 +68,21 @@ const Run = struct {
         return x.done == y.done and x.failed == y.failed and x.err == y.err and x.digests.data == y.digests.data and std.mem.eql(u64, x.digests.code.items, y.digests.code.items);
     }
 };
+
+/// The machine code of one function, with what the linker puts into it, or why it has none.
+fn machineCode(a: A, f: *const ssa.Function) A.Error!u64 {
+    var words: std.ArrayList(u32) = .empty;
+    var calls: std.ArrayList(arm.CallPatch) = .empty;
+    var addresses: std.ArrayList(arm.FnAddrPatch) = .empty;
+    var rodata: std.ArrayList(arm.RodataPatch) = .empty;
+    var globals: std.ArrayList(arm.GlobalPatch) = .empty;
+    var externs: std.ArrayList(arm.ExternPatch) = .empty;
+    var unwind: arm.Unwind = .{};
+    const frame = compileFunction(a, a, a, f, .native, .native(), null, &words, &calls, &addresses, &rodata, &globals, &externs, &unwind) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else std.hash.Wyhash.hash(digest.of(f), @errorName(err));
+    // The rest of `saved` is not set.
+    const kept: ?struct { u8, u32, []const @TypeOf(unwind.frame.?).Saved } = if (unwind.frame) |*x| .{ x.base, x.size, x.saved[0..x.len] } else null;
+    return digest.of(&.{ frame, words, calls, addresses, rodata, globals, externs, unwind.landings, kept });
+}
 
 pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, root: *const rust.names.Crate, target: S, team: Team) !void {
     // Records of instances would stand for the bodies.
@@ -75,7 +99,9 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
     var refused: ?anyerror = null;
     for (&runs, 0..) |*run, i| {
         const start = Meter.start(if (team.pool == null) .thread else .process);
-        run.* = .{ .digests = .{ .a = a } };
+        run.* = .{ .digests = .{ .a = a, .of = &machineCode } };
+        s.budget.begin(0);
+        const held = s.budget.used();
         var db = try p.front.queries(team.size());
         var bodies: ?Bodies = if (i == 0) null else try .open(a, s.io, s.dir, &db, first, s.base, own, team);
         defer if (bodies) |*b| b.close();
@@ -94,6 +120,7 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
         run.failed = coverage.failures.items.len;
         run.bodies = db.memo.bodies.load(.monotonic);
         run.instructions = start.spent();
+        run.peak = s.budget.peak() -| held;
         if (bodies) |b| {
             const kept = try b.keep(backing, team);
             if (i == 1) {
@@ -108,7 +135,7 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
     if (same) s.same += 1 else s.differs += 1;
     for (&s.sums, runs) |*sum, run| sum.* += run.instructions;
     try s.w.print("stored: {s} {s} {d} instances", .{ name, if (same) "same" else "DIFFERS", runs[0].done });
-    for (runs) |run| try s.w.print(", {d:.2} G {d} bodies", .{ giga(run.instructions), run.bodies });
+    for (runs) |run| try s.w.print(", {d:.2} G {d} bodies {d} MiB", .{ giga(run.instructions), run.bodies, run.peak >> 20 });
     try s.w.print(", wrote {d} files {d} kB", .{ files, bytes / 1000 });
     if (refused) |err| try s.w.print(", {t}", .{err});
     if (runs[0].err) |err| try s.w.print(", ends with {t}", .{err});

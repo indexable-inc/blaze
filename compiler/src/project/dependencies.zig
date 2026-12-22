@@ -162,7 +162,8 @@ pub const Dependencies = struct {
 
     /// `row` is that of the library, whose image has all terms and symbols by now.
     pub fn save(d: *const Dependencies, l: *const Library, strange: *?anyerror, backing: A, row: []const u64) !void {
-        _ = try d.bodies.keep(backing, d.team);
+        const written = try d.bodies.keep(backing, d.team);
+        if (written.files != 0) try d.bodies.prune(backing, std.Io.Clock.real.now(d.place.io).nanoseconds, try @import("../store/gc.zig").volume(d.place.io, d.bodies.dir), Bodies.room);
         const dir = try d.place.open();
         defer dir.close(d.place.io);
         var buf: Place.Name = .{};

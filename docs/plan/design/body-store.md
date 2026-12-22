@@ -78,7 +78,10 @@ lie in one file for each crate, in `~/.blaze/store/bodies-1`:
 - The header has the key and a sum over the tables, and each body a sum of its own, checked when it is looked up. What
   does not match counts as absent, and the next writer writes the file whole.
 - Faults, refusals and bodies that name a function which the compiler made are not stored.
-- Nobody deletes old files yet.
+- After a build wrote files, `prune` deletes those that were not mapped for longest, until at most 8 GiB are left and
+  the disk has 10 GiB free. Mapping a file that is older than a day marks it used. What a killed writer left goes
+  after an hour. The choice is `gc.plan` in `store/gc.zig`.
+- A file is written again only if a new body can really be stored: some never can, and would cause it on each build.
 
 Traps:
 
@@ -89,14 +92,16 @@ Traps:
 - Who records what a check read (`q.reads`) has to run the check, so it gets nothing from a file.
 
 `blaze-ladder --rung=code --stored=STORE DIR` makes each crate from nothing, with the files that the crates before it
-left, and with all of them, and compares the code.
+left, and with all of them. It compares the machine code of each function with its relocations, landing pads and unwind
+rows, and the data. The optimiser that sees more than one function runs later, so its result is not compared.
 
 ## Tests
 
 `rust/tests/portable.zig` and `project/bodies.zig`: one crate has the same bytes below two programs that number it
-differently, and below one with a type that must be used up. A flipped byte or a short file costs only the check.
+differently, and below one with a type that must be used up. A flipped byte or a short file costs only the check. Two
+writers and a killed one, in each order of their steps, leave a whole file.
 
-Not tested: two writers at once, a writer that is killed, one crate's instances below two programs.
+Not tested: one crate's instances below two programs, Windows, loss of power between write and rename.
 
 ## Is the crate's key too coarse
 

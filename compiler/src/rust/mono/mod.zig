@@ -265,8 +265,8 @@ pub const Queue = struct {
     shared: record.Source.All = @splat(null),
     /// Makes every shared instance here as well and refuses a difference.
     compare: bool = false,
-    /// Whether `Coverage.digests` asks for the digest of each job.
-    digested: bool = false,
+    /// `Coverage.digests` while `measure` runs.
+    digests: ?*Digests = null,
     /// In a lane: what the body being prepared asks for. Null while something else runs that a record names whole.
     asks: ?*record.Asks = null,
     /// In a lane: the instance depends on what only a program knows.
@@ -1010,7 +1010,7 @@ pub const Queue = struct {
     /// Makes the code of a job and drops it.
     fn tryLower(self: *Queue, i: usize, a: A) !void {
         const f = try self.lower(i, a);
-        if (self.digested) self.jobs.items[i].digest = digest.function(&f);
+        if (self.digests) |all| self.jobs.items[i].digest = try all.of(a, &f);
     }
 
     fn seedConcrete(self: *Queue, d: Def) !void {
@@ -1360,7 +1360,7 @@ pub const Queue = struct {
         const ready = try self.a.alloc(usize, @max(1, lanes * 4));
         const prices = try self.a.alloc(u64, ready.len);
         var i: usize = 0;
-        self.digested = coverage.digests != null;
+        self.digests = coverage.digests;
         defer if (coverage.digests) |all| {
             all.data = digest.data(&self.out.module);
         };
@@ -1474,7 +1474,8 @@ pub const Step = enum { items, bodies, flow, code };
 
 pub const Shape = struct { size: u64, alignment: u32 };
 
-pub const Digests = struct { a: A, code: std.ArrayList(u64) = .empty, data: u64 = 0 };
+/// `of` gives the digest of a function. Its memory ends with the call.
+pub const Digests = struct { a: A, of: *const fn (A, *const ssa.Function) A.Error!u64, code: std.ArrayList(u64) = .empty, data: u64 = 0 };
 
 pub const Coverage = struct {
     /// `why`: the fault of the item that is the cause.

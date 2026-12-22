@@ -136,8 +136,14 @@ pub const Writer = struct {
             },
         }
         var b: Bytes = .{ .by = w, .a = w.a, .bytes = w.term_bytes };
+        const at = b.bytes.items.len;
         try b.one(Kind, &kind);
         w.term_bytes = b.bytes;
+        // A term with a number, whose bytes name nothing, would pass in the next body that has it.
+        if (w.failed) |err| {
+            w.term_bytes.shrinkRetainingCapacity(at);
+            return err;
+        }
         try w.term_ends.append(w.a, std.math.cast(u32, w.term_bytes.items.len) orelse return error.OutOfMemory);
         const n: u32 = @intCast(ty.known_terms + w.term_ends.items.len - 1);
         try w.term_of.put(w.a, t, n);

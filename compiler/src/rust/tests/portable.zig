@@ -73,6 +73,18 @@ pub const Program = struct {
         return p;
     }
 
+    /// Checks every second body of `middle`, from the first or the second on.
+    pub fn check(p: *Program, a: A, half: u1) !void {
+        var q = p.db.worker(a, 0);
+        q.query_scratch = t.allocator;
+        defer bodies.release(&q);
+        try q.buildIndex();
+        for (0..p.middle.rows.len) |i| {
+            const d: Def = try .init(p.middle.options.id, @intCast(i));
+            if (i % 2 == half and hasBody(p.middle, d, q.kind(d))) _ = try bodies.checked(&q, d);
+        }
+    }
+
     /// Everything about `middle`.
     pub fn file(p: *Program, a: A) ![]align(8) const u8 {
         var q = p.db.worker(a, 0);
@@ -139,4 +151,21 @@ test "rust.portable a type of the program that must be used up changes no body b
     const with: *Program = try .init(a, null, linear);
     try t.expect(with.db.obligations);
     try same(a, try (try Program.init(a, null, plain)).file(a), try with.file(a));
+}
+
+test "rust.portable a type that names what the compiler made is refused each time" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p: *Program = try .init(a, null, plain);
+    const Term = @import("../types/ty.zig").Term;
+    const named = try p.db.types.make(.{ .fn_def = .{ .def = try .init(.made, 0), .args = .no_args } });
+    var w: portable.Writer = .{ .a = a, .ts = p.db.types, .text = p.front.symbols };
+    for (0..2) |_| {
+        var b = w.bytes(a);
+        try b.one(Term, &named);
+        try t.expectEqual(error.GapMadeItem, w.failed.?);
+        w.failed = null;
+    }
+    try t.expectEqual(0, w.term_ends.items.len);
 }

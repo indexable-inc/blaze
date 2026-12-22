@@ -4,9 +4,9 @@ const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
 const Hash = std.hash.Wyhash;
 
-pub fn function(f: *const ssa.Function) u64 {
+pub fn of(x: anytype) u64 {
     var h: Hash = .init(0);
-    add(&h, f.*);
+    add(&h, x.*);
     return h.final();
 }
 
