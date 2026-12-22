@@ -24,14 +24,7 @@ if ! git diff --quiet origin/main HEAD -- compiler; then
     # Merged branches are often unformatted. That is not a reason to run the gate twice.
     (cd compiler && zig fmt . > /dev/null)
     git diff --quiet || git commit -qam "Format"
-    log=$(mktemp)
-    if ! (cd compiler && zig build gate --summary all) > "$log" 2>&1; then
-        grep -E '^FAIL|error:|passed,' "$log" | head -40 >&2 || true
-        echo "land: the gate failed; full log: $log" >&2
-        exit 1
-    fi
-    grep -E 'passed,' "$log"
-    rm -f "$log"
+    tools/gate.sh || { echo "land: the gate failed" >&2; exit 1; }
 fi
 retry git push -q -u origin "$branch"
 gh pr view "$branch" --json url --jq .url 2>/dev/null ||

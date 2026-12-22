@@ -118,7 +118,7 @@ pub fn format(c: anytype, x: *const h.Format) anyerror!T {
             if (input != .ref or input.ref.mutability != .not) return error.FormatConstructorSignature;
             if (!try @import("../../types/relate.zig").eq(&c.table, value, input.ref.ty)) return error.FormatConstructorInput;
             try calls.bounds(c, e, ctor, args);
-            for ([_]h.Format.Count{ p.options.width, p.options.precision }) |count| {
+            for ([_]h.Format.Amount{ p.options.width, p.options.precision }) |count| {
                 if (count != .arg) continue;
                 if (count.arg >= x.args.len) return error.FormatCountIndex;
                 const at = x.args[count.arg];

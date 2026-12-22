@@ -1,6 +1,5 @@
-//! Items whose types have no size, or do not meet the bounds that they name.
 const std = @import("std");
-const items = @import("../tests/solve.zig").items;
+const items = @import("../solve.zig").items;
 
 const lang =
     \\#![feature(no_core)] #![no_core]

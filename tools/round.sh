@@ -20,7 +20,8 @@ if [ -f "$out/ledger" ] || [ ! -d "$out/before" ]; then
     for f in score ledger worse reject reject.ledger names items bodies flow code; do [ ! -f "$out/$f" ] || mv "$out/$f" "$out/before/"; done
 fi
 cd "$here/compiler"
-{ git log -1 --format='%h %cd %s'; zig build ladder-score 2>&1; zig-out/bin/blaze-ladder --score ${ALL:+--all} --ledger="$out/ledger" "$jobs" 2>&1; } | tee "$out/score"
+# ZIG_SLOT: every worker waits for this score, so its build does not queue behind theirs.
+{ git log -1 --format='%h %cd %s'; ZIG_SLOT=1 zig build ladder-score 2>&1; zig-out/bin/blaze-ladder --score ${ALL:+--all} --ledger="$out/ledger" "$jobs" 2>&1; } | tee "$out/score"
 ladder=zig-out/bin/blaze-ladder
 worse=0
 if [ -f "$out/before/ledger" ]; then
@@ -28,7 +29,7 @@ if [ -f "$out/before/ledger" ]; then
     [ $worse -eq 0 ] || head -40 "$out/worse"
 fi
 # rustc's tests at the commit whose library is pinned. They are data: nothing in them ever runs.
-commit=$(sed -nE 's/^const commit = "([0-9a-f]{40})";/\1/p' src/rust/host/probe.zig)
+commit=$(sed -nE 's/^const commit = "([0-9a-f]{40})";/\1/p' src/rust/probe.zig)
 ui=$HOME/.blaze/ui/$commit
 if [ ! -d "$ui" ]; then
     mkdir -p "$HOME/.blaze/ui"; new=$(mktemp -d "$HOME/.blaze/ui/new.XXXXXX")

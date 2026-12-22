@@ -1,5 +1,5 @@
 //! Primitive operators constrain inference now. Legality follows numeric fallback.
-const witness = @import("../../ext/types/witness.zig");
+const witness = @import("witness.zig");
 const scope = @import("scope.zig");
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
@@ -61,9 +61,11 @@ fn reifyClosure(c: anytype, v: T) !T {
 
 // Without a concrete expectation, a later arm can force earlier function
 // items to reify or a mutable reference to become shared.
-pub fn join(c: anytype, e: E, a: T, b: T) !T {
-    if (a == b or b == T.never) return a;
-    if (a == T.never) return b;
+pub fn join(c: anytype, e: E, first: T, second: T) !T {
+    if (first == second or second == T.never) return first;
+    if (first == T.never) return second;
+    const a = try outer(c, first);
+    const b = try outer(c, second);
     const x = c.ts.get(c.table.shallow(a));
     const y = c.ts.get(c.table.shallow(b));
     if (x == .ref and y == .ref and c.ts.tag(x.ref.ty) == .array and c.ts.tag(y.ref.ty) == .array and !try eq(&c.table, x.ref.ty, y.ref.ty))
@@ -77,7 +79,10 @@ pub fn join(c: anytype, e: E, a: T, b: T) !T {
     const both_callable = (x == .closure or x == .fn_ptr or x == .fn_def) and (y == .closure or y == .fn_ptr or y == .fn_def);
     const left = if (both_callable) try reifyClosure(c, a) else a;
     const right = if (both_callable) try reifyClosure(c, b) else b;
-    return try @import("../../types/relate.zig").lub(&c.table, c.q, left, right) orelse c.fault(e, .mismatched_types, b, a);
+    if (try @import("../../types/relate.zig").lub(&c.table, c.q, left, right)) |both| return both;
+    if (try operator.reaches(c, right, left)) return left;
+    if (try operator.reaches(c, left, right)) return right;
+    return c.fault(e, .mismatched_types, b, a);
 }
 
 // A coercion depends on both outer types. Comparing with a variable would
@@ -198,7 +203,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
     }
     if (y == .adt and c.q.lang(.error_union) == y.adt.def) {
         if (c.ts.flags(a).has_infer or c.ts.flags(a).has_param) return error.UnresolvedUnionSource;
-        if (try @import("../../ext/types/unions.zig").injection(c.ts, y.adt.def, b, a) == null)
+        if (try @import("../../types/unions.zig").injection(c.ts, y.adt.def, b, a) == null)
             return c.fault(e, .mismatched_types, a, b);
         const widen = c.q.lang(.error_union_widen) orelse return error.MissingUnionWiden;
         const args = try c.ts.list(&.{ .of(.ty, a), .of(.ty, b) });
@@ -293,8 +298,10 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             if (assign) try place(c, x.lhs);
             const logical = x.op == .and_ or x.op == .or_;
             const lhs = try c.expr(x.lhs, if (logical) .bool else null);
-            const right = try calls.known(c, try c.expr(x.rhs, if (logical) .bool else if (comparison(x.op) and omitted(c.b, x.rhs)) lhs else null));
             const left = try calls.known(c, lhs);
+            // A raw pointer compares only with its own type, to which the right side then coerces.
+            const same = comparison(x.op) and (c.ts.tag(left) == .ptr or omitted(c.b, x.rhs));
+            const right = try calls.known(c, try c.expr(x.rhs, if (logical) .bool else if (same) left else null));
             if (!builtin(c.ts, left) or !builtin(c.ts, right)) return operator.binary(c, e, x, left, right, assign);
             if (x.op != .shl and x.op != .shr and !try eq(&c.table, left, right)) return c.fault(e, .mismatched_types, right, left);
             if (!logical and try scope.overrides(c, e, operator.traitOf(c.q, operator.of(x.op, assign).trait), &.{ left, right }))

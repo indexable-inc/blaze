@@ -2,12 +2,11 @@
 //! and the `Fn` methods of closures, functions and function pointers. Each is a flow graph, so the
 //! evaluator, both targets and the drop glue read it like any other.
 const std = @import("std");
-const rust = @import("../mod.zig");
+const g = @import("../flow/graph.zig");
+const ty = @import("../types/ty.zig");
+const typing = @import("../types/mod.zig");
 const adapters = @import("dispatch.zig");
-const g = rust.graph;
-const ty = rust.ty;
 const T = ty.Ty;
-const Def = rust.ids.Def;
 
 /// Adds the body of `key` when it is one of these. A closure's own body comes from its owner,
 /// which a caller can reach later than the closure.
@@ -34,7 +33,9 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
         },
         .assoc_fn => {
             const owner = q.parent(f.def) orelse return error.MissingMethodOwner;
-            const kind: ty.ClosureKind = switch (q.langOf(owner) orelse return false) {
+            const lang = q.langOf(owner) orelse return false;
+            if (lang == .clone) return clone(queue, key);
+            const kind: ty.ClosureKind = switch (lang) {
                 .@"fn" => .fn_,
                 .fn_mut => .fn_mut,
                 .fn_once => .fn_once,
@@ -159,6 +160,64 @@ fn constructor(queue: anytype, key: T) !void {
     } } } });
     try b.end(.return_);
     try b.finish(queue, key, n);
+}
+
+/// `clone` of a type whose impl the language supplies. A tuple or closure clones its fields.
+fn clone(queue: anytype, key: T) !bool {
+    const q = queue.q;
+    const ts = queue.ts;
+    const f = ts.get(key).fn_def;
+    // `clone_from` has a body of its own.
+    if (q.node(f.def) != .item_fn or q.node(f.def).item_fn.body != .none) return false;
+    const args = ts.items(f.args);
+    if (args.len != 1) return false;
+    const t = args[0].term();
+    const fields: []const T = switch (ts.get(t)) {
+        .fn_def, .fn_ptr => &.{},
+        .closure => try queue.layout.captures(t),
+        .tuple => |x| blk: {
+            const out = try queue.scratch.alloc(T, ts.items(x.elems).len);
+            for (out, ts.items(x.elems)) |*to, elem| to.* = elem.term();
+            break :blk out;
+        },
+        else => return false,
+    };
+    var b = try start(queue, key);
+    const out = try b.local(t);
+    const self = try b.local(try ts.make(.{ .ref = .{ .ty = t, .mutability = .not, .region = .re_erased } }));
+    var table = typing.infer.Table.init(queue.scratch, ts);
+    defer table.deinit();
+    table.erased = true;
+    var solver = typing.solve.Solver(@TypeOf(q)).init(q, &table, &queue.solve_cache, T.no_args);
+    const copy = q.lang(.copy) orelse return error.GapCopyTrait;
+    if ((try solver.prove(try solver.traitGoal(copy, f.args))).status == .yes) {
+        const value = try b.project(self, .deref);
+        // `()` and functions have no bytes to copy.
+        if (t != T.unit) try b.statements.append(b.a, .{ .assign = .{ .place = .of(out), .value = .{ .use = .{ .copy = value } } } });
+        try b.end(.return_);
+        try b.finish(queue, key, 1);
+        return true;
+    }
+    const values = try queue.scratch.alloc(g.Operand, fields.len);
+    for (fields, values, 0..) |field, *value, i| {
+        const ref = try b.local(try ts.make(.{ .ref = .{ .ty = field, .mutability = .not, .region = .re_erased } }));
+        const at: u32 = @intCast(b.projections.items.len);
+        try b.projections.appendSlice(b.a, &.{ .deref, .{ .field = .{ .index = @intCast(i), .ty = field } } });
+        try b.statements.append(b.a, .{ .assign = .{ .place = .of(ref), .value = .{ .ref = .{ .region = .erased, .kind = .shared, .place = .{ .local = self, .path = .{ .start = at, .len = 2 } } } } } });
+        const item = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(&.{.of(.ty, field)}) } });
+        const new = try b.local(field);
+        value.* = .{ .move = .of(new) };
+        try b.operands.append(b.a, .{ .copy = .of(ref) });
+        try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = @intCast(i), .len = 1 }, .dest = .of(new), .target = @fromBackingInt(@intCast(i + 1)), .unwind = .unreachable_ } });
+    }
+    try b.operands.appendSlice(b.a, values);
+    try b.statements.append(b.a, .{ .assign = .{ .place = .of(out), .value = .{ .aggregate = .{
+        .kind = if (ts.tag(t) == .tuple) .tuple else .{ .closure = .{ .def = ts.get(t).closure.def, .args = ts.get(t).closure.args } },
+        .fields = .{ .start = @intCast(fields.len), .len = @intCast(fields.len) },
+    } } } });
+    try b.end(.return_);
+    try b.finish(queue, key, 1);
+    return true;
 }
 
 /// `call`, `call_mut` or `call_once` on a value: it takes the arguments as one tuple, and its callee

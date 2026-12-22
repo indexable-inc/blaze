@@ -13,27 +13,15 @@ const ty = @import("../types/ty.zig");
 const LangItem = @import("../types/query.zig").LangItem;
 const Def = ids.Def;
 
-pub const Expr = enum(u32) { _ };
-pub const Pat = enum(u32) { _ };
+pub const Expr = ids.Expr;
+pub const Pat = ids.Pat;
+pub const Opt = ids.Opt;
 /// A binding, parameter or desugaring temporary.
 pub const Local = enum(u32) { _ };
 /// A type written in the body, or omitted (`_`).
 pub const TyNode = enum(u32) { _ };
 /// Target of `break` and `continue`: the loop or labelled block itself.
 pub const Label = Expr;
-
-pub fn Opt(comptime T: type) type {
-    return enum(u32) {
-        none = std.math.maxInt(u32),
-        _,
-        pub fn of(v: T) @This() {
-            return @fromBackingInt(@backingInt(v));
-        }
-        pub fn unwrap(self: @This()) ?T {
-            return if (self == .none) null else @fromBackingInt(@backingInt(self));
-        }
-    };
-}
 
 /// Ids in `Body.extra`.
 pub fn Range(comptime T: type) type {
@@ -44,7 +32,10 @@ pub fn Range(comptime T: type) type {
     };
 }
 
-pub const Origin = struct { place: names.Place, token: tree.Token };
+pub const Origin = names.Origin;
+pub const Format = @import("../names/format.zig").Lowered;
+pub const Asm = @import("../names/builtin/asm.zig").Asm(Path);
+pub const Unroll = @import("../types/members.zig").Unroll;
 
 pub const Lit = union(enum) {
     /// The suffix, when written, fixes the type.
@@ -157,21 +148,6 @@ pub const Capability = struct { call: Expr, value: Expr, scope: u32 };
 /// What a `with` block puts in scope for its tail; its bindings are the statements before.
 pub const With = struct { witnesses: []const Def, values: []const Local };
 
-pub const Unroll = struct {
-    /// Counts the unrolled loops of the body.
-    index: u32,
-    pat: Pat,
-    domain: Expr,
-    body: Expr,
-    /// Everything `pat` and `body` own lies between these two in each column.
-    first: Mark,
-    last: Mark,
-    pub const Mark = struct { expr: u32, pat: u32, local: u32 };
-    pub fn holds(x: *const Unroll, e: Expr) bool {
-        return @backingInt(e) >= x.first.expr and @backingInt(e) < x.last.expr;
-    }
-};
-
 pub const MatchSource = enum { match, for_, question, await_, assign };
 pub const LoopSource = enum { loop, while_, for_ };
 
@@ -190,7 +166,9 @@ pub const PatNode = union(enum) {
     rest,
     never,
     bind: struct { local: Local, mode: tree.BindingFlags, sub: Opt(Pat) },
-    path: *const Path,
+    /// A unit constructor or a constant. `value` is the same path as an expression, present
+    /// where it can be a constant.
+    path: struct { path: *const Path, value: Opt(Expr) },
     /// A literal or const block.
     value: Expr,
     range: struct { start: Opt(Expr), end: Opt(Expr), closed: bool },
@@ -214,30 +192,6 @@ pub const Closure = struct {
     body: Expr,
     by_move: bool,
     kind: enum { closure, async_closure, async_block, gen_block, async_gen_block, coroutine },
-};
-
-pub const Format = struct {
-    /// Decoded text and placeholders in order.
-    pieces: []const union(enum) { text: ids.Symbol, arg: struct { index: u32, constructor: ids.Symbol, options: Options } },
-    args: []const Expr,
-    pub const Count = union(enum) { none, literal: u32, arg: u32 };
-    pub const Options = struct { fill: u21 = ' ', alignment: enum { none, left, right, center } = .none, plus: bool = false, minus: bool = false, alternate: bool = false, zero: bool = false, debug_hex: enum { none, lower, upper } = .none, width: Count = .none, precision: Count = .none };
-};
-
-pub const Asm = struct {
-    template: []const union(enum) { text: ids.Symbol, operand: struct { index: u32, modifier: ?u8 } },
-    operands: []const Operand,
-    clobber_abis: []const ids.Symbol,
-    options: packed struct(u16) { pure: bool = false, nomem: bool = false, readonly: bool = false, preserves_flags: bool = false, noreturn: bool = false, nostack: bool = false, att_syntax: bool = false, raw: bool = false, may_unwind: bool = false, _: u7 = 0 },
-    pub const Reg = struct { name: ids.Symbol, explicit: bool };
-    pub const Operand = union(enum) {
-        in: struct { reg: Reg, value: Expr },
-        out: struct { reg: Reg, late: bool, place: Opt(Expr) },
-        in_out: struct { reg: Reg, late: bool, value: Expr, place: Opt(Expr) },
-        const_: Def,
-        sym: *const Path,
-        label: Expr,
-    };
 };
 
 /// What a local is, for diagnostics and debug information.

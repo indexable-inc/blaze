@@ -1,11 +1,11 @@
 //! zig build test -Doptimize=ReleaseFast -Dfilter=rust.flow.speed
 const std = @import("std");
 const t = std.testing;
-const g = @import("graph.zig");
+const g = @import("../flow/graph.zig");
 const hir = @import("../body/hir.zig");
 const typed = @import("../body/typed.zig");
 const ty = @import("../types/ty.zig");
-const flow = @import("mod.zig");
+const flow = @import("../flow/mod.zig");
 const eval = @import("../code/eval.zig").eval;
 const A = std.mem.Allocator;
 const Case = enum { add, branch, labelled, binding, uninitialized, immutable, moved, conflict, nll, destructors, rescope, repeated, speed };
@@ -278,6 +278,7 @@ test "rust.flow callable parameters take one argument tuple" {
         .{ "fn f<'a,T:P<'a>>(mut t:T,x:&'a i32) {t.put(x); t.put(x)} trait P<'a>{fn put(&mut self,x:&'a i32);}", 0 },
         .{ "fn f<T:Q>(t:&mut T,x:i32) {t.put(&x)} trait Q{fn put(&mut self,x:&i32);}", 0 },
         .{ "fn f<F:Fn(&mut i32)>(g:F,mut x:i32)->i32 {g(&mut x); x=2; g(&mut x); x}", 0 },
+        .{ "fn f(g:fn(&i32)) {h(g)} fn h<F:Fn(&i32)>(f:F){}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f<F:Fn(&i32)->&i32>(g:F,mut x:i32)->i32 {let r=g(&x); x=2; *r}", 506 },
@@ -287,6 +288,7 @@ test "rust.flow callable parameters take one argument tuple" {
         .{ .refused, "fn f(mut t:U,x:i32) {t.put(&x)} struct U; trait P<'a>{fn put(&mut self,x:&'a i32);} impl P<'static> for U{fn put(&mut self,x:&'static i32){}}", 597 },
         .{ .refused, "fn f<F:FnMut(&'static i32)>(mut g:F,x:i32) {g(&x)}", 597 },
         .{ .refused, "fn f<F:Fn(&mut i32,&i32)>(g:F,mut x:i32) {g(&mut x,&x)}", 502 },
+        .{ .refused, "fn f(g:fn(&i32,&'static i32)) {h(g)} fn h<F:Fn(&i32,&i32)>(f:F){}", 1 },
     });
 }
 
@@ -449,9 +451,9 @@ test "rust.flow parameter cleanup shares suffix and unwinds in reverse order" {
     const a = arena.allocator();
     const ts = try types(a);
     const input = try fixture(a, ts, .destructors, 0);
-    var facts: @import("build/facts.zig").Facts = .{};
+    var facts: @import("../flow/build/facts.zig").Facts = .{};
     try facts.behavior.put(a, input.types.local_ty[0], .drop);
-    const b = try @import("build/mod.zig").withFacts(a, ts, &input.h, &input.types, .i32, .rust2024, true, facts);
+    const b = try @import("../flow/build/mod.zig").withFacts(a, ts, &input.h, &input.types, .i32, .rust2024, true, facts);
     const checked = try flow.lower(a, ts, &b);
     try t.expect(checked == .body);
     const traced = try traceDrops(a, ts, checked.body);
@@ -560,7 +562,7 @@ const callables =
     \\ #[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A> {fn call_mut(&mut self,a:A)->Self::Output;}
     \\ #[lang="fn"] #[rustc_paren_sugar] trait Fn<A>:FnMut<A> {fn call(&self,a:A)->Self::Output;}
 ;
-const Lowered = struct { checked: typed.Typed, children: []const @import("graph.zig").Body, out: anyerror!flow.Result };
+const Lowered = struct { checked: typed.Typed, children: []const @import("../flow/graph.zig").Body, out: anyerror!flow.Result };
 
 /// Runs the first function of a source, or the first method of a leading impl or trait, through flow.
 pub fn lowered(a: A, ts: ty.Types, symbols: anytype, text: []const u8) !Lowered {
@@ -572,7 +574,7 @@ fn loweredIn(edition: @import("../ids.zig").Edition, a: A, ts: ty.Types, symbols
     const names = try a.create(rust.names.Crate);
     names.* = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = edition });
     try t.expectEqual(0, names.faults().len);
-    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{names}, &.{names.rows.len}, 1);
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{names}, &.{names.rows.len}, 1, &rust.mono.above);
     var q = db.worker(a, 0);
     try q.buildIndex();
     const item = names.children(names.table.root)[0];
@@ -761,10 +763,10 @@ test "rust.flow failed if let drops the scrutinee before else starting in 2024" 
     const a = arena.allocator();
     const ts = try types(a);
     const input = try fixture(a, ts, .rescope, 0);
-    var facts: @import("build/facts.zig").Facts = .{};
+    var facts: @import("../flow/build/facts.zig").Facts = .{};
     try facts.behavior.put(a, input.types.local_ty[0], .drop);
     for ([_]@import("../ids.zig").Edition{ .rust2021, .rust2024 }) |edition| {
-        const b = try @import("build/mod.zig").withFacts(a, ts, &input.h, &input.types, .i32, edition, true, facts);
+        const b = try @import("../flow/build/mod.zig").withFacts(a, ts, &input.h, &input.types, .i32, edition, true, facts);
         try flow.validate(&b);
         const branch = b.blocks[0].terminator.switch_int;
         const temp = branch.value.copy.local;
@@ -793,7 +795,7 @@ test "rust.flow failed if let drops the scrutinee before else starting in 2024" 
 
 // The evaluator has no destructor or unwind operation. Keep the generated
 // flag tests and successors, recording one digit per dropped marker.
-fn traceDrops(a: A, ts: ty.Types, body: @import("graph.zig").Body) !@import("graph.zig").Body {
+fn traceDrops(a: A, ts: ty.Types, body: @import("../flow/graph.zig").Body) !@import("../flow/graph.zig").Body {
     const blocks = try a.dupe(g.BlockInfo, body.blocks);
     const locals = try a.alloc(g.LocalInfo, body.locals.len + 1);
     @memcpy(locals[0..body.locals.len], body.locals);

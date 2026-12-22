@@ -1,0 +1,145 @@
+const std = @import("std");
+
+test "rust.code vector lanes, instructions and the evaluator agree" {
+    const dispatch = @import("../programs.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prelude =
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\#[repr(simd)] struct S<E,const N:usize>([E;N]); impl<E,const N:usize> Duplicable for S<E,N> {}
+        \\struct I<const N:usize>([u32;N]);
+        \\const fn one(a:[u64;1])->u64{a[0]}
+        \\const fn two(a:[u64;2])->u64{a[0]^(a[1]<<1)^(a[1]>>63)}
+        \\const fn four(a:[u64;4])->u64{a[0]^(a[1]<<1)^(a[1]>>63)^(a[2]<<2)^(a[2]>>62)^(a[3]<<3)^(a[3]>>61)}
+        \\
+    ;
+    // Lanes at the edges of every width, some equal in both inputs.
+    const inputs = [2][]const u8{
+        "0x80ff7f0001fe8081u64,0x7fffffff80000000u64,0x0102030405060708u64,0xfffffffffffffffeu64",
+        "0x80017f00ff028180u64,0x7fffffff7fffffffu64,0x0107030a05000708u64,0x0000000100000002u64",
+    };
+    // Ordinary numbers for floats: exact, so both sides round alike.
+    const floats = [2][]const u8{ "3.5,-2.0,0.0,1024.0,-0.0,7.0,100.0,-9.25", "0.5,-2.0,4.0,-3.0,8.0,7.0,-1.0,2.0" };
+    var failed: usize = 0;
+    const Case = struct { ops: []const u8, types: []const u8, sizes: []const u32 = &.{ 8, 16, 32 }, form: enum { two, one, mask, count } = .two };
+    for ([_]Case{
+        .{ .ops = "add sub mul and or xor saturating_add saturating_sub", .types = "u8 i8 u16 i16 u32 i32 u64 i64" },
+        .{ .ops = "eq ne lt le gt ge", .types = "u8 i8 u16 i16 u32 i32 u64 i64", .form = .mask },
+        .{ .ops = "neg bswap bitreverse", .types = "i8 i16 i32 i64", .form = .one, .sizes = &.{16} },
+        .{ .ops = "ctlz cttz ctpop", .types = "u8 u16 i32 u64", .form = .one, .sizes = &.{16} },
+        .{ .ops = "add sub mul div", .types = "f32 f64" },
+        .{ .ops = "eq ne lt le gt ge", .types = "f32 f64", .form = .mask, .sizes = &.{16} },
+        .{ .ops = "neg fabs", .types = "f32 f64", .form = .one },
+        .{ .ops = "bitmask", .types = "i8 u8", .form = .count, .sizes = &.{ 8, 16 } },
+    }) |case| {
+        var types = std.mem.tokenizeScalar(u8, case.types, ' ');
+        while (types.next()) |t| for (case.sizes) |size| {
+            const float = t[0] == 'f';
+            const width = try std.fmt.parseInt(u32, t[1..], 10) / 8;
+            const n = size / width;
+            var text: std.Io.Writer.Allocating = .init(a);
+            const w = &text.writer;
+            try w.writeAll(prelude);
+            var ops = std.mem.tokenizeScalar(u8, case.ops, ' ');
+            var body: std.Io.Writer.Allocating = .init(a);
+            var count: u32 = 0;
+            while (ops.next()) |op| : (count += 1) {
+                const mask = try std.fmt.allocPrint(a, "S<i{d},{d}>", .{ width * 8, n });
+                const vector = try std.fmt.allocPrint(a, "S<{s},{d}>", .{ t, n });
+                switch (case.form) {
+                    .two => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T>(x:T,y:T)->T;", .{op}),
+                    .one => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T>(x:T)->T;", .{op}),
+                    .mask => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T,U>(x:T,y:T)->U;", .{op}),
+                    .count => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T,U>(x:T)->U;", .{op}),
+                }
+                const digest = if (size == 8) "one" else if (size == 16) "two" else "four";
+                const args = if (case.form == .two or case.form == .mask) "x,y" else "x";
+                if (case.form == .count)
+                    try body.writer.print("let v:u{d}=unsafe{{simd_{s}::<{s},u{d}>(x)}}; h=(h<<7)^(h>>57)^(v as u64);", .{ n, op, vector, n })
+                else
+                    try body.writer.print("let v:{s}=unsafe{{simd_{s}({s})}}; h=(h<<7)^(h>>57)^{s}(unsafe{{transmute(v)}});", .{ if (case.form == .mask) mask else vector, op, args, digest });
+            }
+            try w.writeAll("const fn run()->u64{let mut h=0u64;");
+            for ("xy", if (float) floats else inputs) |name, all| {
+                var it = std.mem.splitScalar(u8, all, ',');
+                try w.print("let {c}:S<{s},{d}>=", .{ name, t, n });
+                if (float) try w.writeAll("S([") else try w.writeAll("unsafe{transmute([");
+                for (0..if (float) n else size / 8) |_| try w.print("{s},", .{it.next().?});
+                try w.writeAll(if (float) "]);" else "])};");
+            }
+            try w.print("{s} h}} const K:u64=run(); fn f()->i32{{if run()==K {{37}} else {{0}}}} ", .{body.written()});
+            dispatch.expectSource(text.written(), 37) catch |err| {
+                std.debug.print("vector case {t}: {s} of {s} in {d} bytes\n", .{ err, case.ops, t, size });
+                failed += 1;
+            };
+        };
+    }
+    try std.testing.expectEqual(0, failed);
+}
+
+test "rust.code vector shuffles, casts and lane access" {
+    const dispatch = @import("../programs.zig");
+    const prelude =
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\#[rustc_intrinsic] const unsafe fn simd_shuffle<T,U,V>(x:T,y:T,i:U)->V;
+        \\#[rustc_intrinsic] const unsafe fn simd_cast<T,U>(x:T)->U;
+        \\#[rustc_intrinsic] const unsafe fn simd_splat<T,U>(x:U)->T;
+        \\#[rustc_intrinsic] const unsafe fn simd_select<M,T>(m:M,x:T,y:T)->T;
+        \\#[rustc_intrinsic] const unsafe fn simd_extract<T,U>(x:T,i:u32)->U;
+        \\#[rustc_intrinsic] const unsafe fn simd_extract_dyn<T,U>(x:T,i:u32)->U;
+        \\#[rustc_intrinsic] const unsafe fn simd_insert<T,U>(x:T,i:u32,v:U)->T;
+        \\#[rustc_intrinsic] const unsafe fn simd_reduce_add_ordered<T,U>(x:T,y:U)->U;
+        \\#[rustc_intrinsic] const unsafe fn simd_reduce_max<T,U>(x:T)->U;
+        \\#[rustc_intrinsic] const unsafe fn simd_bitmask<T,U>(x:T)->U;
+        \\#[rustc_intrinsic] const unsafe fn simd_reduce_any<T>(x:T)->bool;
+        \\#[rustc_intrinsic] const unsafe fn simd_reduce_all<T>(x:T)->bool;
+        \\#[repr(simd)] struct S<E,const N:usize>([E;N]); impl<E,const N:usize> Duplicable for S<E,N> {}
+        \\#[repr(simd)] struct I<const N:usize>([u32;N]);
+        \\#[rustc_intrinsic] const fn size_of<T>()->usize; #[rustc_intrinsic] const fn align_of<T>()->usize;
+        \\const A:S<u8,16> =S([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]);
+        \\const B:S<u8,16> =S([16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]);
+        \\const F:S<i32,4> =S([-1,2,-3,400]);
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var failed: usize = 0;
+    // Each `run` gives 37 when compiled and when evaluated.
+    for ([_][]const u8{
+        // Interleaved low and high halves, in either order of inputs.
+        "let v:S<u8,16> =simd_shuffle(A,B,const{I([0,16,1,17,2,18,3,19,4,20,5,21,6,22,7,23])}); (v.0[1]+v.0[3]) as i32+v.0[14] as i32-3",
+        "let v:S<u8,16> =simd_shuffle(A,B,const{I([24,8,25,9,26,10,27,11,28,12,29,13,30,14,31,15])}); (v.0[0]+v.0[1]) as i32+v.0[2] as i32-20",
+        // Halves, joins, windows across both inputs, and a reversal.
+        "let v:S<u8,8> =simd_shuffle(A,A,const{I([8,9,10,11,12,13,14,15])}); (v.0[0]+v.0[7]) as i32+14",
+        "let v:S<u8,16> =simd_shuffle(A,B,const{I([5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20])}); (v.0[10]+v.0[11]) as i32+v.0[0] as i32+1",
+        "let v:S<u8,16> =simd_shuffle(A,B,const{I([15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0])}); (v.0[0]+v.0[1]) as i32+v.0[15] as i32+8",
+        "let v:S<u8,32> =simd_shuffle(A,B,const{I([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31])}); v.0[31] as i32+v.0[6] as i32",
+        // The result replaces an input.
+        "let mut v=F; v=simd_shuffle(v,v,const{I([3,0,1,2])}); v.0[0]+v.0[1]+v.0[2]-364",
+        // Padding follows three and six lanes.
+        "let v:S<u8,3> =simd_shuffle(A,B,const{I([17,2,1])}); let w:S<u8,6> =simd_shuffle(v,v,const{I([0,3,1,4,2,5])}); let n:S<i32,6> =simd_cast(w); let s:i32=simd_reduce_add_ordered(n,-3); s+n.0[5]-2+simd_bitmask::<S<i8,3>,u8>(S([-1,1,1])) as i32",
+        "let v:S<u8,2> =simd_shuffle(A,B,const{I([30,7])}); (v.0[0]+v.0[1]) as i32",
+        // Casts widen by the sign of the source, narrow by truncation, and round floats toward zero.
+        "let v:S<i64,4> =simd_cast(F); let w:S<u8,4> =simd_cast(v); (v.0[0]+v.0[1]) as i32+w.0[3] as i32+w.0[0] as i32-363",
+        "let v:S<u16,16> =simd_cast(B); v.0[15] as i32+v.0[0] as i32-10",
+        "let v:S<f64,4> =simd_cast(F); let w:S<f32,4> =simd_cast(v); let u:S<i32,4> =simd_cast(w); u.0[0]+u.0[1]+u.0[2]+u.0[3]-361",
+        "let x:S<f32,2> =S([-3.75,40.5]); let v:S<i16,2> =simd_cast(x); (v.0[0]+v.0[1]) as i32",
+        "let v:S<u8,16> =simd_splat(9u8); let w:S<u16,8> =simd_splat(300u16); let u:S<f32,4> =simd_splat(2.0f32); let i:S<i32,4> =simd_cast(u); v.0[15] as i32+w.0[7] as i32+i.0[3]-274",
+        "let m:S<i32,4> =S([-1,0,-1,0]); let v:S<i32,4> =simd_splat(39); let r=simd_select(m,v,F); r.0[0]+r.0[1]+r.0[2]-43",
+        "let v:S<u8,16> =simd_insert(A,const{3},30u8); let x:u8=simd_extract(v,const{3}); let y:u8=simd_extract(v,2); x as i32+y as i32+5",
+        "let mut i=5u32; i=i+2; let x:u8=simd_extract_dyn(B,i); x as i32+14",
+        "let s:u8=simd_reduce_add_ordered(A,1u8); let m:i32=simd_reduce_max(F); s as i32+m-484",
+        "let z:S<i8,16> =simd_splat(0i8); let m:S<i8,16> =simd_splat(-1i8); if simd_reduce_any(z) {0} else if simd_reduce_any(simd_insert(z,9,-1i8)) {if simd_reduce_all(m) {37} else {1}} else {2}",
+        // A size is a power of two; a local has its whole alignment.
+        "(size_of::<S<u8,3>>()+align_of::<S<u32,3>>()+size_of::<S<u64,2>>()) as i32+1",
+        "struct H{n:u8,v:S<u32,8>} let h=H{n:1,v:simd_splat(18u32)}; let g=h.v; let p=&g; (p.0[7]+h.v.0[0]) as i32+h.n as i32",
+    }) |case| dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "const fn run()->i32{unsafe{", case, "}} const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}} " }), 37) catch |err| {
+        std.debug.print("vector case {t}: {s}\n", .{ err, case });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}
