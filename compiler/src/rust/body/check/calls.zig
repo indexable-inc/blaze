@@ -52,6 +52,12 @@ pub fn clauses(c: anytype, of: Def) !T {
             }
             try list.append(c.a, .of(.ty, try fold.eraseFree(c.ts, pred)));
         }
+        // Only `const {}` knows the bounds around it. A constant in a type can be in one of those bounds, so knowing
+        // them would take its own value.
+        if (comptime @hasDecl(@TypeOf(c.q.*), "column")) if (c.q.kind(d) == .anon_const) switch (c.q.column(d, .const_context)) {
+            .argument, .array_length, .parameter => break,
+            .condition, .inline_body => {},
+        };
         const parent = c.q.parent(d) orelse break;
         switch (c.q.kind(parent)) {
             .trait => {
