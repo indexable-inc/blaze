@@ -466,7 +466,10 @@ const Walk = struct {
             var row = tab.rows.get(id);
             if (tab.root(row.value) == null) {
                 const value = try self.visit(row.value);
-                return if (self.needle == null) value else t;
+                if (self.needle != null) return t;
+                // The next walk starts from here. No binding below is undone while none is on trial.
+                if (tab.log.items.len == 0) tab.rows.items(.value)[id] = value;
+                return value;
             }
             if (self.needle != null and row.universe > self.ceiling) {
                 row.universe = self.ceiling;
