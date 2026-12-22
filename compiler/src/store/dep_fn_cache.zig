@@ -208,7 +208,7 @@ pub const Pack = struct {
             try out.extern_syms.ensureUnusedCapacity(a, e.extern_syms.len);
             for (e.extern_syms) |name| out.extern_syms.appendAssumeCapacity(try a.dupe(u8, name));
             for (e.extern_patches) |ep| try out.extern_patches.append(a, .{ .word_idx = base + ep.word_idx, .rd = ep.rd, .sym_id = first + ep.sym_id });
-            for (e.global_patches) |gp| try out.global_patches.append(a, .{ .word_idx = base + gp.word_idx, .rd = gp.rd, .offset = gp.offset });
+            for (e.global_patches) |gp| try out.global_patches.append(a, .{ .word_idx = base + gp.word_idx, .rd = gp.rd, .target = gp.target });
         }
         return out;
     }
@@ -325,8 +325,9 @@ pub const Build = struct {
     fn match(b: *Build, s: *Shard, m: *const ssa.Module, i: usize) !void {
         const f = &m.functions.items[i];
         if (f.name.len == 0 or f.insts.len == 0) return;
+        // A pack is shared by programs. A global's offset and a thread-local's number belong to one of them.
         for (f.insts.items(.op)) |op| switch (op) {
-            .call, .call_indirect, .syscall, .str_ptr, .global_addr, .extern_addr, .fn_ptr => return,
+            .call, .call_indirect, .syscall, .str_ptr, .global_addr, .extern_addr, .thread_addr, .fn_ptr => return,
             else => {},
         };
         // The concrete SSA and physical signature subsume substitutions,

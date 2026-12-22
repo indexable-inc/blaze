@@ -468,8 +468,8 @@ const Builder = struct {
             },
             .const_block => |def| try s.assign(d, .{ .use = s.inlineConstant(t, def) }, o),
             .borrow => |b| {
-                if (adjust.static(s, b.value)) |def| {
-                    if (b.mutability == .mut and s.facts.statics.get(def).? != .mut) return error.GapImmutableStaticBorrow;
+                if (adjust.shared(s, b.value)) |def| {
+                    if (b.mutability == .mut and s.facts.statics.get(def).?.mutability != .mut) return error.GapImmutableStaticBorrow;
                     return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .static = def } } } }, o);
                 }
                 if (try s.promotions.borrow(s, b, t, d, o)) return;
@@ -562,11 +562,13 @@ const Builder = struct {
             .match => try pattern.match(s, e, d),
             .if_ => try pattern.conditional(s, e, d),
             .block => |v| {
-                try adjust.outer(s, s.h.list(v.stmts));
+                // They run where the constant is borrowed.
+                const stmts = if (s.forever) &.{} else s.h.list(v.stmts);
+                try adjust.outer(s, stmts);
                 const begin = s.active.items.len;
                 const exit = if (v.labelled) try s.block() else null;
                 if (exit) |x| s.labels[i] = .{ .exit = x, .head = null, .dest = d, .mark = begin };
-                for (s.h.list(v.stmts)) |st| switch (st) {
+                for (stmts) |st| switch (st) {
                     .expr => |x| try s.discard(x.value),
                     .item => {},
                     .let => |l| {
@@ -768,5 +770,5 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     s.finish(.return_, o);
     try s.fill();
     if (env) |v| try v.rewrite(&s);
-    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + facts.captured.len + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(), .asms = &.{}, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
+    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + facts.captured.len + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(s.annotations.written.items), .asms = &.{}, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
 }

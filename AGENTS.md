@@ -45,7 +45,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 | `blaze-ladder --plan LEDGER` (`OUT/plan` of a round) | which causes to fix together, best first, for the most crates that compile whole; read it to pick work |
 | `blaze-ladder --compare OLD NEW` (ledgers of two rounds) | every function that was ok and is not, by cause, with places and the command that reruns one |
 | `tools/zig-reach.sh [ROOT.zig..]` | Zig files no program or suite imports |
-| `tools/ci.sh [branch\|run\|job] [regex]` | CI state; clean log tail of each failed job, or lines matching regex |
+| `tools/ci.sh [--wait] [branch\|run\|job] [regex]` | CI state; each failed test once, with its systems and what it printed; or lines matching regex |
 
 ## Map
 

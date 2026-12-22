@@ -1,6 +1,7 @@
 const std = @import("std");
 
 test "rust.code an assignment inside another value ends the old one first" {
+    var rows: @import("../programs.zig").Rows = .{};
     const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} struct R(*mut i32,i32); impl Drop for R{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1}}} struct W<T>{a:T,b:i32} struct G<T>{a:T} impl<T> Drop for G<T>{fn drop(&mut self){}} ";
     inline for (.{
         // Behind a reference, then the owner.
@@ -11,10 +12,12 @@ test "rust.code an assignment inside another value ends the old one first" {
         // Moved out first, so there is nothing to end.
         .{ "fn g(n:*mut i32){let mut x=W{a:R(n,1),b:0}; let y=x.a; x.a=R(n,2);}", 12 },
         .{ "fn take<T>(x:W<T>)->T{x.a} fn g(n:*mut i32){let y=take(W{a:R(n,3),b:0}); R(n,4);}", 43 },
-    }) |row| try @import("../programs.zig").expectSource(prefix ++ row[0] ++ " fn f()->i32{let mut n=0; g(&raw mut n); n}", row[1]);
+    }) |row| rows.check(@import("../programs.zig").expectSource(prefix ++ row[0] ++ " fn f()->i32{let mut n=0; g(&raw mut n); n}", row[1]));
+    try rows.end();
 }
 
 test "rust.code patterns with alternatives, nested bindings and slice rests run" {
+    var rows: @import("../programs.zig").Rows = .{};
     const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} enum O{A(i32),B(i32),C} ";
     inline for (.{
         .{ "fn g(x:O)->i32{match x{O::A(y)|O::B(y)=>y,O::C=>5}} fn f()->i32{g(O::A(100))+g(O::B(20))+g(O::C)}", 125 },
@@ -26,10 +29,12 @@ test "rust.code patterns with alternatives, nested bindings and slice rests run"
         .{ "fn f()->i32{let [_,m@..]=[1,2,3]; m[0]*10+m[1]}", 23 },
         .{ "fn f()->i32{let x=[[1,2,3],[4,5,6]]; let [_,[_,m@..]]=&x; m[0]*10+m[1]}", 56 },
         .{ "fn f()->i32{let mut x=[1,2,3]; let [_,m@..]=&mut x; m[1]=7; x[1]*10+x[2]}", 27 },
-    }) |row| try @import("../programs.zig").expectSource(prefix ++ row[0], row[1]);
+    }) |row| rows.check(@import("../programs.zig").expectSource(prefix ++ row[0], row[1]));
+    try rows.end();
 }
 
 test "rust.code the offset of a nested field, of a variant's field and in a union" {
+    var rows: @import("../programs.zig").Rows = .{};
     const prefix = "#![feature(no_core,lang_items,offset_of_enum)] #![no_core] #![no_main] #[lang=\"pointee_sized\"] pub trait PointeeSized {} #[lang=\"meta_sized\"] pub trait MetaSized: PointeeSized {} #[lang=\"sized\"] pub trait Sized: MetaSized {} " ++
         "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[rustc_intrinsic] #[lang=\"offset_of\"] const fn offset_of<T:PointeeSized>(variant:u32,field:u32)->usize; ";
     inline for (.{
@@ -37,11 +42,13 @@ test "rust.code the offset of a nested field, of a variant's field and in a unio
         .{ "#[repr(C)] struct R<T>(u8,T); fn g<T>()->usize{const{builtin # offset_of(R<T>,1)}} fn f()->i32{(g::<u8>()*100+g::<i64>()) as i32}", 108 },
         .{ "enum O<T>{N(u8),S(u8,T)} fn f()->i32{(builtin # offset_of(O<i64>,S.1)) as i32}", 8 },
         .{ "union U{a:u8,b:i64} #[repr(C)] struct R{a:u8,u:U} fn f()->i32{(builtin # offset_of(R,u.a)) as i32}", 8 },
-    }) |row| try @import("../programs.zig").expectProgram(prefix, row[0], row[1]);
+    }) |row| rows.check(@import("../programs.zig").expectProgram(prefix, row[0], row[1]));
+    try rows.end();
 }
 
 test "rust.code closures over parts of a place run" {
-    const prefix = "#[lang=\"drop\"] trait Dispose {} struct V{a:i32,b:(i32,i32)} fn once<F:FnOnce()->i32>(f:F)->i32{f()} ";
+    var rows: @import("../programs.zig").Rows = .{};
+    const prefix = "#[lang=\"drop\"] trait Dispose {} struct V{a:i32,b:(i32,i32)} fn once<F:FnOnce()->i32>(f:F)->i32{f()} #[lang=\"unsize\"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T:PointeeSized>{} ";
     const mono = @import("../../mono/mod.zig");
     const callable = mono.closure_fixture[0..comptime std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?];
     inline for (.{
@@ -49,17 +56,19 @@ test "rust.code closures over parts of a place run" {
         .{ "fn g(s:&V)->i32{let k=||{let h=||s.a*s.b.1; h()+s.b.0}; k()} fn f()->i32{g(&V{a:3,b:(10,4)})}", 22 },
         .{ "fn g(s:&V)->i32{once(move||s.a+once(||s.b.1))} fn f()->i32{g(&V{a:3,b:(10,4)})}", 7 },
         // A callable field behind a reference, and an unsized field behind one.
-        .{ "struct X<F>{n:i32,f:F} impl<F:FnMut(i32)->i32> X<F>{fn go(&mut self)->i32{let mut k=|a|(self.f)(a); k(3)+k(4)+self.n}} fn f()->i32{let mut t=1; X{n:10,f:|a|{t+=a;t}}.go()}", 22 },
+        .{ "struct X<F>{n:i32,f:F} impl<F:FnMut(i32)->i32> X<F>{fn go(&mut self)->i32{let mut k=|a|(self.f)(a); k(3)+k(4)+self.n}} fn f()->i32{let mut t=1; X{n:10,f:|a:i32|{t+=a;t}}.go()}", 22 },
         .{ "trait L{fn at(&self,i:usize)->i32;} impl L for [i32]{fn at(&self,i:usize)->i32{if i==0{5}else{6}}} struct P<T:?Sized>{a:usize,d:T} fn g(s:&mut P<[i32]>)->i32{once(||s.d.at(s.a))} fn f()->i32{let mut p=P{a:1,d:[1,2]}; g(&mut p)}", 6 },
         // One slice is used whole, through its methods and by index.
         .{ "#[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} trait L{fn n(&self)->i32;} impl L for [i32]{fn n(&self)->i32{2}} fn h(a:&[i32],b:&[i32])->i32{a[0]+b[1]} fn g(s:&[i32],p:i32)->i32{let k=|i:usize|if s[i]!=p{s.n()}else{h(s,s)}; k(0)*10+k(1)} fn f()->i32{g(&[3,4],4)}", 27 },
         // Each closure has constants of its own.
         .{ "fn f()->i32{let g=|i:usize|->i32{let r:&'static i32=&[3,5][i]; *r}; let h=||->i32{let r:&'static (i32,)=&(7,); r.0}; g(1)*10+h()}", 57 },
-    }) |row| try @import("../programs.zig").expectProgram(callable, prefix ++ row[0], row[1]);
+    }) |row| rows.check(@import("../programs.zig").expectProgram(callable, prefix ++ row[0], row[1]));
+    try rows.end();
 }
 
 test "rust.code borrowed constants, struct updates and repeated constants run" {
-    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} struct W(i32); enum E{A,B(i32),C{x:W}} ";
+    var rows: @import("../programs.zig").Rows = .{};
+    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} struct W(i32); enum E{A,B(i32),C{x:W}} ";
     inline for (.{
         .{ "fn g()->&'static [E;3]{&[E::A,E::B(3),E::C{x:W(-1)}]} fn v(e:&E)->i32{match e{E::A=>10,E::B(n)=>*n,E::C{x}=>x.0}} fn f()->i32{let [a,b,c]=g(); v(a)+v(b)+v(c)}", 12 },
         .{ "struct P{a:W,b:W,c:i32} fn g(p:P)->P{P{b:W(5),..p}} fn f()->i32{let p=g(P{a:W(1),b:W(20),c:300}); p.a.0+p.b.0+p.c}", 306 },
@@ -68,12 +77,18 @@ test "rust.code borrowed constants, struct updates and repeated constants run" {
         .{ "fn g(i:usize)->&'static i32{&[3,5][i]} fn f()->i32{*g(0)*10+*g(1)}", 35 },
         .{ "struct P{a:i32,b:i32} fn g()->&'static P{const N:P=P{a:1,b:2}; &P{a:N.b+40,..N}} fn f()->i32{let p=g(); p.a*10+p.b}", 422 },
         .{ "fn g()->&'static (i32,i32,bool){const N:i32=-7; &(N/2,-N%4,N<2)} fn f()->i32{let r=g(); if r.2{r.0*10+r.1}else{0}}", -27 },
+        // The statements run once for each borrow.
+        .{ "fn g(n:&mut i32)->&'static i32{&{*n+=1; 40}} fn f()->i32{let mut n=0; let a=*g(&mut n)+*g(&mut n); a+n}", 82 },
+        .{ "enum O{N,S(i32,W)} fn g()->&'static i32{const N:O=O::S(3,W(4)); match N{O::S(_,ref w)=>&w.0,O::N=>&9}} fn h()->&'static i32{let (ref a,b)=(5,6); a} fn f()->i32{*g()*10+*h()}", 45 },
+        .{ "impl Drop for W{fn drop(&mut self){}} enum O{N,S(W)} const N:O=if true{O::N}else{O::N}; fn g()->&'static O{&N} fn f()->i32{match g(){O::N=>7,O::S(w)=>w.0}}", 7 },
         .{ "impl W{fn n(&self)->&i32{&self.0}} fn g()->&'static i32{W(6).n()} fn f()->i32{*g()}", 6 },
-    }) |row| try @import("../programs.zig").expectSource(prefix ++ row[0], row[1]);
+    }) |row| rows.check(@import("../programs.zig").expectSource(prefix ++ row[0], row[1]));
+    try rows.end();
 }
 
 // The shared form of each operator gives the first half and the mutable one the second, so the result says which ran.
 test "rust.code a place that is borrowed to change it is reached mutably all the way down" {
+    var rows: @import("../programs.zig").Rows = .{};
     const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?Sized; fn deref(&self)->&Self::Target;} #[lang=\"deref_mut\"] trait DerefMut:Deref{fn deref_mut(&mut self)->&mut Self::Target;} " ++
         "#[lang=\"index\"] trait Index<I>{type Output:?Sized; fn index(&self,i:I)->&Self::Output;} #[lang=\"index_mut\"] trait IndexMut<I>:Index<I>{fn index_mut(&mut self,i:I)->&mut Self::Output;} " ++
         "struct N(i32); impl N{fn set(&mut self,n:i32){self.0=n;} fn get(&self)->i32{self.0}} struct H{n:N} " ++
@@ -92,11 +107,23 @@ test "rust.code a place that is borrowed to change it is reached mutably all the
         .{ "fn f()->i32{let mut p=P(H{n:N(1)},H{n:N(2)}); match *p{H{n:ref mut n}=>n.set(5)} let H{n:ref m}=*p; p.1.n.0*10+m.0}", 51 },
         .{ "#[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output; extern \"rust-call\" fn call_once(self,a:A)->Self::Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{extern \"rust-call\" fn call_mut(&mut self,a:A)->Self::Output;} " ++
             "impl FnOnce<(i32,)> for N{type Output=(); extern \"rust-call\" fn call_once(mut self,a:(i32,)){self.0+=a.0;}} impl FnMut<(i32,)> for N{extern \"rust-call\" fn call_mut(&mut self,a:(i32,)){self.0+=a.0;}} fn f()->i32{let mut p=P(N(1),N(2)); p(5); p.0.0*10+p.1.0}", 17 },
-    }) |row| try @import("../programs.zig").expectSource(prefix ++ row[0], row[1]);
+        .{ "fn g(n:&mut N){n.set(5);} struct R<'a>{n:&'a mut N} fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut p=P(R{n:&mut a},R{n:&mut b}); g(p.n);} a.0*10+b.0}", 15 },
+    }) |row| rows.check(@import("../programs.zig").expectSource(prefix ++ row[0], row[1]));
+    var wrong: usize = 0;
     // Valid, 15. Nothing pays yet what a type that holds `&mut N` owes about the lifetime in its Output.
-    inline for (.{
+    for ([_][]const u8{
         "fn g(n:&mut N){n.set(5);} fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut p=P(&mut a,&mut b); g(*p);} a.0*10+b.0}",
-        "fn g(n:&mut N){n.set(5);} struct R<'a>{n:&'a mut N} fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut p=P(R{n:&mut a},R{n:&mut b}); g(p.n);} a.0*10+b.0}",
         "fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut v=V(&mut a,&mut b); v[0].set(5);} a.0*10+b.0}",
-    }) |row| try std.testing.expectError(error.GapOutlives, @import("../programs.zig").expectSource(prefix ++ row, 15));
+    }) |row| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, row });
+        defer std.testing.allocator.free(source);
+        const got = @import("../programs.zig").expectSource(source, 15);
+        if (got) |_| std.debug.print("now runs: {s}\n", .{row}) else |e| {
+            if (e == error.GapOutlives) continue;
+            std.debug.print("{t}: {s}\n", .{ e, row });
+        }
+        wrong += 1;
+    }
+    try std.testing.expectEqual(0, wrong);
+    try rows.end();
 }

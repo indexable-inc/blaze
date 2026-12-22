@@ -53,10 +53,14 @@ pub const Facts = struct {
     behavior: IdMap(ty.Ty, Behavior) = .empty,
     /// Types that nothing proves `Sized`. Their values have no temporary.
     unsized: IdMap(ty.Ty, void) = .empty,
-    statics: IdMap(ids.Def, ty.Mutability) = .empty,
+    statics: IdMap(ids.Def, struct { mutability: ty.Mutability, thread: bool }) = .empty,
+    /// The body takes the address of a `#[thread_local]` static.
+    threads: bool = false,
     constants: IdMap(ids.Def, void) = .empty,
     /// Expressions whose value is made once and lives forever.
     promoted: @import("promote.zig").Roots = .{},
+    /// Of a constant: see `promote.inertConstant`.
+    inert: bool = false,
     /// Borrowed expressions whose temporaries the value of a constant or static keeps.
     lasting: IdMap(hir.Expr, void) = .empty,
     /// The body's own generic arguments, which a `const` block inside it shares.
@@ -520,11 +524,11 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     };
     for (t.resolution) |r| if (r == .item) switch (q.kind(r.item.def)) {
         .static => {
-            // A borrow of it does not live forever.
-            if (@import("../../items/data.zig").hasAttribute(q, r.item.def, "thread_local")) return error.GapThreadLocal;
             const node = q.node(r.item.def);
             if (node != .item_static) return error.GapStaticOrigin;
-            try facts.statics.put(a, r.item.def, if (node.item_static.flags.is_mut) .mut else .not);
+            const thread = @import("../../items/data.zig").hasAttribute(q, r.item.def, "thread_local");
+            facts.threads = facts.threads or thread;
+            try facts.statics.put(a, r.item.def, .{ .mutability = if (node.item_static.flags.is_mut) .mut else .not, .thread = thread });
         },
         .const_, .assoc_const => try facts.constants.put(a, r.item.def, {}),
         else => {},

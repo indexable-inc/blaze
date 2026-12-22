@@ -178,7 +178,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                         }
                     }
                 },
-                .fn_ptr, .str_ptr, .global_addr, .extern_addr => {
+                .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr => {
                     if (!release) continue;
                     const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] };
                     _ = try scalar.intern(i, key);
