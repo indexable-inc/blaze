@@ -226,6 +226,7 @@ comptime {
     _ = @import("rust/package/mod.zig");
     _ = @import("rust/package/oracle.zig");
     _ = @import("rust/package/package_source.zig");
+    _ = @import("rust/package/profile.zig");
     _ = @import("rust/package/semver.zig");
     _ = @import("rust/package/targets.zig");
     _ = @import("rust/package/toml.zig");
