@@ -1200,6 +1200,16 @@ test "rust.body what a borrow is expected to hold is a hint for the value" {
     try t.end();
 }
 
+test "rust.body an operator's operand takes what the only impl for the other one asks for" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"eq\"] trait E<R:?Z=Self>{fn eq(&self,o:&R)->bool;} impl E for u8{fn eq(&self,o:&u8)->bool{true}} impl E for i32{fn eq(&self,o:&i32)->bool{true}} impl<T:E<U>,U,const N:usize> E<[U;N]> for [T;N]{fn eq(&self,o:&[U;N])->bool{true}} impl<T:E<U>,U,const N:usize> E<[U]> for [T;N]{fn eq(&self,o:&[U])->bool{true}} #[lang=\"index\"] trait X<I:?Z>{type Output:?Z; fn index(&self,i:I)->&Self::Output;} struct M<K>(K); trait B<Q:?Z>{} impl<T:?Z> B<T> for T{} impl<K:B<Q>,Q:?Z> X<&Q> for M<K>{type Output=K; fn index(&self,i:&Q)->&K{&self.0}}" };
+    t.row("fn f(o:[u8;2])->bool{[1,2]==o}", null);
+    t.row("fn f(o:&[u8])->bool{[1,2]==*o}", null);
+    t.row("fn f(o:[i32;2])->bool{[1u8,2]==o}", true);
+    t.row("fn f(m:&M<u8>,k:&u8)->u8{m[k]}", null);
+    t.row("fn f(m:&M<u8>,k:u8)->u8{m[k]}", true);
+    try t.end();
+}
+
 test "rust.types a bound hides the impl that gives its associated types" {
     const P = "#[lang=\"sized\"] trait Z{} trait J{type Item;} trait K:J{} struct I<T>(T); impl<T> J for I<T>{type Item=T;} fn pair<X:J<Item=Y::Item>,Y:J>(x:X,y:Y){} fn one<X:J<Item=Y>,Y>(x:X){} fn eq<X:J>(x:X,y:X::Item){} ";
     var t: Table = .{ .after = P };

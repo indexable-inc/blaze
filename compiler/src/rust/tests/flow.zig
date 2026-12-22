@@ -1568,6 +1568,18 @@ test "rust.flow a function pointer without lifetimes is 'static" {
     });
 }
 
+test "rust.flow function pointers with unlike binders are one where each takes what the other is given" {
+    const n = " struct Hs<T>(T); struct Hc<T>(*mut T);";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(x:Hs<for<'a,'b> fn(&'a u8,&'b u8)>)->Hs<for<'a> fn(&'a u8,&'a u8)> {x}" ++ n, 0 },
+        .{ "fn f(x:Hs<for<'a> fn(&'a u8,&'a u8)>)->Hs<for<'a,'b> fn(&'a u8,&'b u8)> {x}" ++ n, 0 },
+    });
+    try sources(false, [_]struct { void, []const u8, u16 }{
+        .{ {}, "fn f(x:Hs<for<'a> fn(&'a u8,&'a u8)->&'a u8>)->Hs<for<'a,'b> fn(&'a u8,&'b u8)->&'a u8> {x}" ++ n, 0 },
+        .{ {}, "fn f(x:Hc<for<'a,'b> fn(&'a u8,&'b u8)->&'a u8>)->Hc<for<'a> fn(&'a u8,&'a u8)->&'a u8> {x}" ++ n, 0 },
+    });
+}
+
 test "rust.flow a function that returns what its parameters say is a parser for any lifetime" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<I:T,E>() {v(any::<I,E>)} trait T{type K;} enum R<A,B>{A(A),B(B)} fn any<I:T,E>(i:&mut I)->R<I::K,E>{loop{}} trait P<I,O,E>{} impl<F:FnMut(&mut I)->R<O,E>,I,O,E> P<I,O,E> for F{} fn v<I,O,E,X:P<I,O,E>>(x:X){}", 0 },

@@ -87,23 +87,35 @@ pub fn binary(c: anytype, e: E, x: anytype, left: T, right: T, comptime assign: 
 /// The right side that the only impl for `left` takes, to which the operand then coerces:
 /// `string + &other` passes a `&str`.
 pub fn takes(c: anytype, op: h.Op, assign: bool, left: T) !?T {
-    if (comptime !@hasField(@TypeOf(c.q.*), "db")) return null;
     // A `with` in scope can supply another impl.
     if (c.scopes.now != null or open(c, left)) return null;
+    // Without the trait no impl says what it takes.
+    return accepted(c, traitOf(c.q, of(op, assign).trait) orelse return null, left);
+}
+
+fn accepted(c: anytype, tr: Def, left: T) !?T {
+    if (comptime !@hasField(@TypeOf(c.q.*), "db")) return null;
     // `it.next() == Some(b"")` knows the item only after the goals on it.
     if (c.ts.flags(try c.table.resolve(left)).has_infer) try calls.solve(c, false);
-    // Without the trait no impl says what it takes.
-    const tr = traitOf(c.q, of(op, assign).trait) orelse return null;
     const right = try c.table.fresh(.ty, .general);
-    const goal = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = try c.ts.list(&.{ .of(.ty, left), .of(.ty, right) }), .regions = 0, .constness = .not, .polarity = .positive } });
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
     // The operator itself proves the goal and owes what that takes.
     const mark = c.table.owed.items.len;
     defer c.table.owed.shrinkRetainingCapacity(mark);
     var goals: std.ArrayList(T) = .empty;
     defer goals.deinit(c.a);
-    if (try s.expand(goal, &goals) == null) return null;
+    if (try s.expand(try between(c, tr, left, right), &goals) == null) return null;
+    // `&[u8]: PartialOrd<&?B>` leaves `[u8]: PartialOrd<?B>`, which has one answer too.
+    var i: usize = 0;
+    while (i < goals.items.len and i < 8 and c.ts.flags(try c.table.resolve(right)).has_infer) : (i += 1) {
+        const goal = try c.table.resolve(goals.items[i]);
+        if (c.ts.tag(goal) == .is_trait and c.ts.flags(goal).has_infer) _ = try s.expand(goal, &goals);
+    }
     return if (open(c, right)) null else try c.table.resolve(right);
+}
+
+fn between(c: anytype, tr: Def, left: T, right: T) !T {
+    return c.ts.make(.{ .is_trait = .{ .trait = tr, .args = try c.ts.list(&.{ .of(.ty, left), .of(.ty, right) }), .regions = 0, .constness = .not, .polarity = .positive } });
 }
 
 pub fn mutating(c: anytype, e: E) bool {
@@ -138,7 +150,7 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
     const mark = c.table.owed.items.len;
     defer calls.place(c, mark, e);
     // A loop variable has its type only after the iterator is solved.
-    const idx = try calls.known(c, written);
+    var idx = try calls.known(c, written);
     var current = base;
     const mut = mutating(c, e);
     for (0..64) |_| {
@@ -162,9 +174,7 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
         // An index implementation on the wrapper takes precedence over
         // dereferencing it. Probe the shared operation before requiring mutation.
         if (c.q.lang(.index)) |tr| {
-            const args = try c.ts.list(&.{ .of(.ty, current), .of(.ty, idx) });
-            const goal = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
-            switch ((try s.prove(goal)).status) {
+            switch ((try s.prove(try between(c, tr, current, idx))).status) {
                 .yes => break,
                 .ambiguous => {
                     var candidates = c.q.implsOf(tr, .of(c.ts, current));
@@ -174,7 +184,11 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
                         if (pred == .is_trait and pred.is_trait.trait == tr) return error.AmbiguousIndex;
                     }
                 },
-                .no => {},
+                // `map[id]` with a `&&K` passes the `&K` that the only impl takes.
+                .no => if (c.scopes.now == null and c.ts.tag(idx) == .ref) if (try accepted(c, tr, current)) |to| if (c.ts.tag(to) == .ref) {
+                    idx = try ops.coerce(c, x.index, idx, to);
+                    break;
+                },
                 .overflow => return error.IndexObligationOverflow,
             }
         }
