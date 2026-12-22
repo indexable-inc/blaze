@@ -301,6 +301,29 @@ test "rust.code refuses the filled values that rustc refuses" {
     try std.testing.expectEqual(0, failed);
 }
 
+test "rust.code a niche of sixteen bytes in each half and across both" {
+    try @import("../programs.zig").expectSource(
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[rustc_builtin_macro(pattern_type)] macro_rules! pattern_type {($($t:tt)*)=>{}} #[rustc_intrinsic] const fn size_of<T>()->usize; #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\struct Low(pattern_type!(u128 is 1..)); struct High(pattern_type!(u128 is 0..=0xffffffffffffffff_fffffffffffffffc)); struct Mid(pattern_type!(u128 is 0..=0xfffffffffffffffe));
+        \\enum One{Empty,Full(Low)} enum Two{A,Full(High),B} enum Three{A,B,Full(Mid)} struct Held(u8,Two);
+        \\const fn one(x:One)->u128{match x {One::Empty=>1,One::Full(n)=>unsafe{transmute(n)}}}
+        \\const fn two(x:Two)->u128{match x {Two::A=>1,Two::B=>2,Two::Full(n)=>unsafe{transmute(n)}}}
+        \\const fn three(x:Three)->u128{match x {Three::A=>1,Three::B=>2,Three::Full(n)=>unsafe{transmute(n)}}}
+        \\const fn low(n:u128)->One{One::Full(unsafe{transmute(n)})} const fn high(n:u128)->Two{Two::Full(unsafe{transmute(n)})} const fn mid(n:u128)->Three{Three::Full(unsafe{transmute(n)})}
+        \\const fn run()->i32{unsafe{
+        \\  if size_of::<One>()!=16||size_of::<Two>()!=16||size_of::<Three>()!=16||size_of::<Held>()!=32 {return 1}
+        \\  if one(One::Empty)!=1||one(low(1<<64))!=1<<64||one(low(5))!=5 {return 2}
+        \\  if two(Two::A)!=1||two(Two::B)!=2||two(high(0))!=0||two(high(0xffffffffffffffff_fffffffffffffffc))!=0xffffffffffffffff_fffffffffffffffc {return 3}
+        \\  if three(Three::A)!=1||three(Three::B)!=2||three(mid(0))!=0||three(mid(0xfffffffffffffffe))!=0xfffffffffffffffe {return 4}
+        \\  let mut h=Held(3,high(9)); h.1=Two::B; if h.0!=3||two(h.1)!=2 {return 5}
+        \\  let a:u128=transmute(One::Empty); let b:u128=transmute(Two::A); let c:u128=transmute(Two::B); if a!=0||b!=0xffffffffffffffff_fffffffffffffffd||c!=0xffffffffffffffff_ffffffffffffffff {return 6}
+        \\  let a:u128=transmute(Three::A); let b:u128=transmute(Three::B); if a!=0xffffffffffffffff||b!=1<<64 {return 7}
+        \\  37}}
+        \\const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}
+    , 37);
+}
+
 test "rust.code barriers and hints are the instructions that rustc emits" {
     const Barrier = @import("../../../ir/ssa/mod.zig").Barrier;
     // From `rustc -O`, for each option that the library names.
