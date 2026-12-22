@@ -251,9 +251,21 @@ pub fn Context(comptime Q: type) type {
                 _ = if (element or y == .slice and x == .array) try types.relate.eq(&c.table, x.array.elem, if (y == .slice) y.slice.elem else to) else try types.relate.eq(&c.table, from, to);
             }
             try c.lateCasts();
+            try c.closeAll();
             try c.writeback();
         }
 
+        fn closeAll(c: *C) anyerror!void {
+            try @import("closure.zig").close(c);
+            for (c.nested.items) |child| {
+                c.lend(child);
+                defer c.reclaim(child);
+                errdefer if (child.failure) |f| {
+                    c.failure = f;
+                };
+                try child.closeAll();
+            }
+        }
         /// A function's own arguments follow from the pointer that it became.
         fn lateCasts(c: *C) anyerror!void {
             for (c.late_casts.items) |x| {

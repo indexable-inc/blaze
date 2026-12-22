@@ -1532,6 +1532,16 @@ test "rust.body what a value's own parts say comes before what a bound in scope 
     capture.row("fn f(v:V<u8>,i:usize)->u8{let h=|i|{let n=v[i]; v[i]}; h(i)}", null);
     capture.row("fn f(v:V<u8>,i:bool)->u8{let h=|i|v[i]; h(i)}", .unsatisfied_bound);
     try capture.end();
+    // What a closure captures, and so its kind, waits for a type that only later code names.
+    var late: Table = .{ .after = base ++ "enum Q<T>{S(T),E} impl<T:Cp> Cp for Q<T>{} struct N; fn c<F:FnMut()>(f:F){} fn g<F:Fn()>(f:F){}" };
+    late.row("fn f()->Q<u8>{let x=Q::E; let h=||x; let y=h(); let z:Q<u8>=h(); y}", null);
+    late.row("fn f()->Q<u8>{let x=Q::E; let h=||{let k=||x; k()}; h(); h()}", null);
+    late.row("fn f()->Q<u8>{let mut x=Q::E; let y=Q::E; let h=||{x=y;}; c(h); x}", null);
+    late.row("fn f()->Q<N>{let mut x=Q::E; let y=Q::E; let h=||{x=y;}; c(h); x}", .unsatisfied_bound);
+    late.row("fn f()->Q<u8>{let mut x=Q::E; let y=Q::E; let h=||{x=y;}; g(h); x}", .unsatisfied_bound);
+    late.row("fn f()->Q<u8>{let mut x=Q::E; let y=Q::E; g(||{x=y;}); x}", .unsatisfied_bound);
+    late.row("fn f(){let x=Q::E; let h=||x; h();}", .type_annotations_needed);
+    try late.end();
 }
 
 test "rust.types an impl's value for an associated type answers before what the trait declares of it" {
