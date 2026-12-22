@@ -606,13 +606,13 @@ fn Analysis(comptime Q: type) type {
                 const to = index.get(e.to) orelse continue;
                 if (from != n) s.promise(to)[from / 64] |= @as(u64, 1) << @truncate(from);
             }
-            var ends: IdMap(Node, usize) = .empty;
+            var named_at: IdMap(Node, usize) = .empty;
             s.named = try s.a.alloc(std.ArrayList(Part), n);
             for (s.c.rigid.items, s.named, 0..) |r, *part, i| {
                 part.* = .empty;
-                if (r.args) |args| try ends.put(s.a, args, i);
+                if (r.args) |args| try named_at.put(s.a, args, i);
             }
-            if (ends.count() != 0) for (s.c.hard.items) |e| if (ends.get(e.to)) |i|
+            if (named_at.count() != 0) for (s.c.hard.items) |e| if (named_at.get(e.to)) |i|
                 try s.named[i].append(s.a, if (index.get(e.from)) |k| .{ .rigid = k } else .{ .node = e.from });
             // Whatever outlives 'static outlives everything.
             for (0..2) |_| {

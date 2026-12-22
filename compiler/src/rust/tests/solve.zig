@@ -1474,6 +1474,8 @@ test "rust.body an element or a last expression that a macro gives with a false 
     try t.expect(try accepts(head ++ "macro_rules! n { () => { m!(#[cfg(any())] { Gone::A }) } } fn f(x: u8) { m!(#[cfg(any())] { Gone::A }) } fn g(x: u8) { if true { n!() } }"));
     try t.expect(try accepts(head ++ "fn f(x: u8) -> u8 { return 1; m!(#[cfg(any())] { Gone::A }) } fn g(x: u8) -> u8 { m!(#[cfg(all())] { 1 }) }"));
     try t.expect(!try accepts(head ++ "fn f(x: u8) -> u8 { 1u8; m!(#[cfg(any())] { Gone::A }) }"));
+    // An element keeps its `#[cfg]` through `$e:expr`, as in `vec!`.
+    try t.expect(try accepts(head ++ "macro_rules! l { ($($e:expr),*) => { [$($e),*] } } fn f() -> [u8; 2] { l!(1, #[cfg(any())] Gone::A, #[cfg(all())] 2) }"));
 }
 
 test "rust.body a variant behind a written type matches through a reference, and a closure for any lifetime can name one" {

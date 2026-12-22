@@ -86,7 +86,7 @@ fn compiler(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
             i += 1;
             if (i == r.args.len) return error.InvalidNativeArgument;
             try out.appendSlice(a, &.{ arg, r.args[i] });
-        } else if (equals(arg, &.{ "-c", "-E", "-S", "-w", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nostdlib", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM", "-v", "-?", "--version", "-dumpversion", "-dumpmachine", "-dM", "-P", "-C", "-ansi", "-pedantic", "-pedantic-errors", "-Wa,--noexecstack", "-xassembler-with-cpp", "-xc", "-xc++" }) or (arg.len != 0 and arg[0] != '-')) {
+        } else if (equals(arg, &.{ "-c", "-E", "-S", "-w", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nostdlibinc", "-nostdlib", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM", "-v", "-?", "--version", "-dumpversion", "-dumpmachine", "-dM", "-P", "-C", "-ansi", "-pedantic", "-pedantic-errors", "-Wa,--noexecstack", "-xassembler-with-cpp", "-xc", "-xc++" }) or (arg.len != 0 and arg[0] != '-')) {
             try out.append(a, arg);
         } else {
             // Each names a program, a plugin, or a second set of flags.

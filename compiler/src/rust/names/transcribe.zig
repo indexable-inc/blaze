@@ -119,6 +119,11 @@ const State = struct {
             const written = s.template.origin(i).context;
             origin.context = if (written == .root) s.marks.crate_keyword else try s.bound(written);
         }
+        switch (s.template.tokens.tags[i]) {
+            .l_paren, .r_paren, .l_brace, .r_brace, .l_bracket => {},
+            // rustc forgets it after a bracket too.
+            else => origin.spacing = .alone,
+        }
         try s.append(s.template.tokens.tags[i], s.template.tokens.text[i], origin);
     }
 
@@ -232,7 +237,9 @@ const State = struct {
             if (k >= opaque_until and k > start and tags[k - 1] == .bang and (tags[k] == .l_paren or tags[k] == .l_brace or tags[k] == .l_bracket)) opaque_until = s.input.mate[k];
             if (!forwarded and k >= opaque_until and (tags[k] == .open_none or tags[k] == .close_none) and s.input.origin(k).forward_only) continue;
             if (!forwarded and k >= opaque_until and f.kind != .tt and matching.literalGroup(s.input, k)) {
-                try s.append(tags[k + 1], s.input.tokens.text[k + 1], s.input.origin(k + 1));
+                var origin = s.input.origin(k + 1);
+                if (k + 3 >= end) origin.spacing = .alone;
+                try s.append(tags[k + 1], s.input.tokens.text[k + 1], origin);
                 k += 2;
                 continue;
             }
@@ -243,7 +250,8 @@ const State = struct {
                 .lt, .shl => origin.arguments = origin.arguments or (k > start and tt.ident(tags[k - 1])),
                 else => {},
             };
-            try s.append(tags[k], s.input.tokens.text[k], origin);
+            if (f.kind != .tt and k + 1 == end) origin.spacing = if (f.kind == .ident) .captured else .alone;
+            try s.append(s.input.tokens.tags[k], s.input.tokens.text[k], origin);
         }
         if (f.tail) |prefix| {
             var origin = s.input.origin(end);

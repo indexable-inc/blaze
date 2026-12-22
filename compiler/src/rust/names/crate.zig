@@ -361,6 +361,11 @@ pub const Crate = struct {
             switch (written.tag(at.node)) {
                 .expr_macro => at = c.output(at) orelse return true,
                 inline .expr_attrs, .stmt_expr => |tag| at.node = written.as(tag, at.node).value,
+                // What a macro was given as `$e:expr` keeps its `#[cfg]`. Written parentheses hide it.
+                .expr_paren => {
+                    if (c.view(at.buffer).tokens.tags[@backingInt(written.token(at.node))] != .open_none) return true;
+                    at.node = written.as(.expr_paren, at.node).value;
+                },
                 else => return true,
             }
         }
