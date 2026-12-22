@@ -610,7 +610,12 @@ pub const Walk = struct {
             },
             .expr_call => |p| {
                 try w.visit(p.callee);
-                try w.many(p.args);
+                var buf: [16]u8 = undefined;
+                const legacy = try @import("legacy.zig").of(w.c, .{ .buffer = w.at.buffer, .node = p.callee }, &buf) orelse return w.many(p.args);
+                for (0..p.args.len) |i| {
+                    const arg = w.ast().list(p.args)[i];
+                    if (!legacy.has(i)) try w.visit(arg) else try w.constant(arg, if (legacy.param(w.c, i)) |x| .{ .parameter = x } else .argument);
+                }
             },
             .expr_method => |p| {
                 try w.visit(p.receiver);
