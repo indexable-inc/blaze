@@ -166,7 +166,6 @@ pub const Result = struct {
             .read = Reader.read,
             .edition = edition,
             .cfg = cfg.appleSilicon,
-            .env = if (session != null) &.{.{ .key = "STD_ENV_ARCH", .value = "aarch64" }} else &.{},
             .id = @fromBackingInt(@as(u32, @intCast(frontend.crates.items.len))),
             .deps = deps.items,
             .libraries = preludes.items,
@@ -236,7 +235,22 @@ const Ordered = struct {
         defer current = previous;
         current = .{ .io = g.io, .base = base };
         const aggregate = g.packages[g.packages.len - 1].root;
-        const units = try Session.vendored(a, g.io, base, aggregate, Reader.read);
+        const units = try a.dupe(graph.Unit, try Session.vendored(a, g.io, base, aggregate, Reader.read));
+        // The pinned sysroot forwards this target value unconditionally. Keep
+        // build outputs incomplete, even when we can supply this one input.
+        for (units) |*unit| {
+            const script = units[unit.build_script orelse continue];
+            const source = try Reader.read(a, script.root);
+            if (!std.mem.containsAtLeast(u8, source, 1,
+                \\"cargo:rustc-env=STD_ENV_ARCH={}", env::var("CARGO_CFG_TARGET_ARCH").unwrap());
+            )) continue;
+            for (script.run_env) |var_| {
+                if (!std.mem.eql(u8, var_.name, "CARGO_CFG_TARGET_ARCH")) continue;
+                const Env = std.meta.Child(@TypeOf(unit.env));
+                unit.env = try std.mem.concat(a, Env, &.{ unit.env, &.{.{ .name = "STD_ENV_ARCH", .value = var_.value }} });
+                break;
+            }
+        }
         const root = try libraryUnit(units, aggregate);
         var plan = try Session.Plan.init(a, units, root);
         const targets = try a.alloc(?*Result, units.len);
