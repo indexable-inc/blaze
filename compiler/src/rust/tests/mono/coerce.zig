@@ -63,6 +63,8 @@ test "rust.code unsizing through structs, to slices and to objects" {
         "impl Get for [u16;3]{fn get(&self)->i32{0}} fn f()->i32{let a=[1u16,2,3]; facts(&a) as i32-25}",
         "impl Get for [u16;3]{fn get(&self)->i32{0}} const K:usize={let a=[1u16,2,3]; facts(&a)}; fn f()->i32{K as i32-25}",
         "const fn g()->usize{let a=5i32; let p:*const dyn Get=aggregate_raw_ptr(&a as *const i32,table(&a)); facts(unsafe{&*p})} const K:usize=g(); fn f()->i32{K as i32-7}",
+        // Only the field of a record names the struct that it points to.
+        "struct Two(usize,usize); fn f()->i32{let a=5i32; let r:Raw<Counted<[i32;2]>>=unsafe{transmute(Raw{p:&a as *const i32})}; let w:Raw<Counted<[i32]>>=r; let t:Two=unsafe{transmute(w)}; t.1 as i32+35}",
     }) |case| dispatch.expectProgram(prelude, case, 37) catch |err| {
         std.debug.print("case {t}: {s}\n", .{ err, case });
         failed += 1;
