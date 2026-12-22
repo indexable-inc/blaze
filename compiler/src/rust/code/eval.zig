@@ -238,7 +238,7 @@ pub const Frame = struct {
 
     fn tuple(self: *Frame, t: ty.Ty) !?*const records.Record {
         const rec = (self.table orelse return null).get(t) orelse return null;
-        if (rec.fault) |err| return err;
+        if (rec.refused) |r| return r.err;
         return rec;
     }
 
@@ -339,7 +339,7 @@ pub const Frame = struct {
             .field => |f| {
                 if (records.nominal(self.ts, slot.t)) {
                     const rec = try records.lookup(self.table, slot.t);
-                    if (rec.enumeration) |*e| {
+                    if (rec.enumeration) |e| {
                         slot.address = try self.mem.offset(slot.address, @intCast(try e.fieldOffset(slot.variant, f)));
                         slot.t = f.ty;
                         slot.variant = null;

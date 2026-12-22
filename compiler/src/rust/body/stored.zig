@@ -115,6 +115,8 @@ pub const Checked = union(enum) {
             return k.open(a, reader);
         }
 
+        /// What the bytes in a file or an image hold.
+        pub const squeezed = [_]type{ Front, Body };
         const Front = struct { unrolled: u32, projects: bool, opaque_defs: []const typed.Opaque, closures: bool, expects: []const Expect, hides: []const Def };
         pub fn write(k: *const Kept, w: *portable.Writer, scratch: A, item: u32) !void {
             const body = try k.open(scratch, .file);
@@ -129,7 +131,17 @@ pub const Checked = union(enum) {
         pub fn read(r: *portable.Record, a: A, item: u32) portable.Record.Error!?Kept {
             const found = r.find(item, .checked) orelse return null;
             const front = try r.one(a, Front, found.front);
-            return .{ .bytes = found.rest, .from = r, .unrolled = front.unrolled, .projects = front.projects, .opaque_defs = front.opaque_defs, .closures = front.closures, .expects = front.expects, .hides = front.hides };
+            const out: Kept = .{ .bytes = found.rest, .from = r, .unrolled = front.unrolled, .projects = front.projects, .opaque_defs = front.opaque_defs, .closures = front.closures, .expects = front.expects, .hides = front.hides };
+            if (squeeze.marked) {
+                // Opened once, so that later nobody finds that it cannot be read.
+                var arena = std.heap.ArenaAllocator.init(r.ts.allocator());
+                defer arena.deinit();
+                _ = out.open(arena.allocator(), .file) catch |err| switch (err) {
+                    error.GapPassedBody => unreachable,
+                    else => |e| return e,
+                };
+            }
+            return out;
         }
     };
     /// `typed.Fault` with its types as text, because they can name variables of the check.
@@ -236,7 +248,7 @@ pub fn dismiss(db: *CrateDatabase) void {
 /// Computes the answer of the topic `checked`.
 pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
     // Who keeps what a check read has to run it.
-    if (q.reads == null) if (q.db.recordOf(d)) |record| if (Checked.Kept.read(record, q.a, d.index) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.failed(d, err)) |found| {
+    if (q.reads == null) if (q.db.recordOf(d)) |record| if (try record.miss(?Checked.Kept, Checked.Kept.read(record, q.a, d.index))) |found| {
         for (found.expects) |x| try q.expectOf(d, x.def, x.ty);
         const out = try q.a.create(Checked);
         out.* = .{ .body = found };
