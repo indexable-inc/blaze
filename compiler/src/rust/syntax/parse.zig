@@ -24,7 +24,7 @@ fn run(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32, full: bool
     if (full) {
         // The tree and payload columns grow independently. Reserve once for
         // ordinary files, cap speculative space for opaque macro inputs.
-        const size = @min(tokens.tags.len, 1 << 20);
+        const size: usize = @min(tokens.tags.len, 1 << 20);
         try p.tree.rows.ensureTotalCapacity(a, size);
         try p.tree.extra.ensureTotalCapacity(a, 2 * size);
     }

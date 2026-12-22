@@ -901,13 +901,11 @@ pub fn Constraints(comptime Q: type) type {
                 try s.pass(items[1].term(), sig);
                 return sig.output;
             };
-            if (try s.select(tr, header, 0)) |inst| {
-                const imp = try s.q.impl(inst.def);
-                const item = imp.provides(s.q, alias.def);
-                const given = try s.q.typeOf(item orelse alias.def);
-                const with = if (item != null) try solve.concat(s.ts, s.ts.items(inst.args), items[count..]) else args;
-                return s.land(try fold.subst(s.ts, given, with), .unknown);
-            }
+            // An item that the impl leaves out is found below.
+            if (try s.select(tr, header, 0)) |inst| if ((try s.q.impl(inst.def)).provides(s.q, alias.def)) |item| {
+                const with = try solve.concat(s.ts, s.ts.items(inst.args), items[count..]);
+                return s.land(try fold.subst(s.ts, try s.q.typeOf(item), with), .unknown);
+            };
             const before = try s.erase(t);
             var after = before;
             const snap = s.table.snapshot();
@@ -1288,6 +1286,8 @@ pub fn Constraints(comptime Q: type) type {
                     const count = (try s.q.generics(d)).count();
                     try preds.append(s.a, try s.traitGoal(d, try s.ts.list(s.ts.items(s.generic)[0..count])));
                 }
+                // An item inside a function body does not see the function's generics.
+                if ((try s.q.generics(d)).parent == null) break;
                 d = s.q.parent(d) orelse break;
             } else return error.GapRegionParentDepth;
             if (!instance) s.erased_env = try s.ts.list(erased.items);
@@ -1309,13 +1309,10 @@ pub fn Constraints(comptime Q: type) type {
                     else => {},
                 };
             }
-            var up: ?Def = item;
-            while (up) |x| : (up = s.q.parent(x)) {
-                if (s.q.kind(x) != .impl) continue;
-                const imp = try s.q.impl(x);
+            if (s.q.kind(d) == .impl) {
+                const imp = try s.q.impl(d);
                 try s.implied(try s.land(try fold.subst(s.ts, imp.self, s.generic), .unknown), 0);
                 if (imp.trait) |tr| try s.implied(try s.land(try fold.subst(s.ts, tr.args, s.generic), .unknown), 0);
-                break;
             }
         }
 

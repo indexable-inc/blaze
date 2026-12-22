@@ -39,6 +39,8 @@ pub const Facts = struct {
     behavior: IdMap(ty.Ty, Behavior) = .empty,
     statics: IdMap(ids.Def, ty.Mutability) = .empty,
     constants: IdMap(ids.Def, void) = .empty,
+    /// The body's own generic arguments, which a `const` block inside it shares.
+    generics: ty.List = .no_args,
     floats: IdMap(ids.Symbol, []const u8) = .empty,
     closures: IdMap(ids.Def, usize) = .empty,
     unions: @import("../../ext/types/unions_flow.zig").Facts = .{},
@@ -359,6 +361,10 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         slot.value_ptr.* = .{ .def = variant.def, .tag = if (info.kind == .enum_) tag.value_ptr.* else null, .elems = try ts.list(elems) };
     }
     for (t.adjusts) |adj| _ = try facts.classify(&solver, adj.target, 0);
+    for (h.exprs) |node| if (node == .const_block) {
+        facts.generics = try types.fold.erase(ts, try q.identity(h.owner));
+        break;
+    };
     for (h.exprs) |node| if (node == .lit and node.lit == .float) {
         const sym = node.lit.float.text;
         const entry = try facts.floats.getOrPut(a, sym);
