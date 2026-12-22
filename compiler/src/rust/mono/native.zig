@@ -37,8 +37,8 @@ fn match(expected: Result, actual: Result) !void {
     if (!std.mem.eql(u8, expected.stderr, actual.stderr)) return error.StderrMismatch;
 }
 
-/// The caller supplies a built-in source and either a worker command or a
-/// linked fixture. No path from a package is allowed here.
+/// The caller supplies a built-in source. An empty worker command skips the
+/// JIT and compares only the linked executable. No path from a package is allowed here.
 pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @import("../../codegen/aarch64.zig").CompiledModule, entry: u32) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -51,8 +51,7 @@ pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @i
     try cwd.writeFile(io, .{ .sub_path = src, .data = source });
     try rustc(tmp, io, &.{ "--edition=2024", "-lSystem", src, "-o", exe });
     const oracle = try Runner.fixture(tmp, io, &.{exe});
-    const worker = try Runner.fixture(tmp, io, worker_argv);
-    try match(oracle, worker);
+    if (worker_argv.len != 0) try match(oracle, try Runner.fixture(tmp, io, worker_argv));
     const linked = try std.fs.path.join(tmp, &.{ dir, "linked" });
     try @import("../../codegen/macho.zig").writeExecutableFile(tmp, io, linked, image, entry, "fixture");
     try match(oracle, try Runner.fixture(tmp, io, &.{linked}));

@@ -3,11 +3,13 @@
 const Program = struct { name: []const u8, body: []const u8 };
 
 /// Programs that call a published crate. Its code is not ours, so both
-/// executables run confined, print what they find and exit with zero.
+/// executables run confined, print what they find and exit with zero. Printing
+/// avoids checked arithmetic, whose panics need the caller's location.
 pub const Packaged = struct { package: []const u8, extern_name: []const u8, body: []const u8 };
 pub const put =
     \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
-    \\fn put(n: i32) { let mut d = 1; while n / d > 9 { d *= 10; } while d != 0 { unsafe { putchar(48 + n / d % 10); } d /= 10; } unsafe { putchar(10); } }
+    \\fn digit(n: &mut i32, unit: i32) { let mut c = 48; while *n >= unit { *n = n.wrapping_sub(unit); c = 1i32.wrapping_add(c); } unsafe { putchar(c); } }
+    \\fn put(mut n: i32) { digit(&mut n, 100); digit(&mut n, 10); digit(&mut n, 1); unsafe { putchar(10); } }
     \\
 ;
 pub const packaged = [_]Packaged{
@@ -23,8 +25,8 @@ pub const packaged = [_]Packaged{
     \\    put(size(&Id(4), &a, &b));
     \\    put(size(&Id(9), &a, &b));
     \\    put(size(&Id(5), &a, &b));
-    \\    put(same(&7, &7) * 100 + same(&7, &8) * 10 + 1);
-    \\    put(same("key", "key") * 1000 + same("key", "kez") * 100 + same("key", "keys") * 10 + 2);
+    \\    put(same(&7, &7)); put(same(&7, &8));
+    \\    put(same("key", "key")); put(same("key", "kez")); put(same("key", "keys"));
     \\    0
     \\}
     },

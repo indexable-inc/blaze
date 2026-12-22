@@ -35,9 +35,9 @@ fn buildBlaze(b: *std.Build) void {
     // Unoptimised builds in 20 s and runs the library in 15 s, so an edit is judged with it.
     // Rounds use the checked optimised one: 2 min to build. Never .fast: it scored freed memory.
     const dev = ladderTool(b, target, "blaze-ladder-dev", .debug);
-    b.step("ladder-dev", "Install the unoptimised ladder").dependOn(&b.addInstallArtifact(dev, .{}).step);
+    const dev_step = b.step("ladder-dev", "Install the unoptimised ladder");
+    dev_step.dependOn(&b.addInstallArtifact(dev, .{}).step);
     const try_ = b.addRunArtifact(dev);
-    try_.addPassthruArgs();
     b.step("ladder", "Score the front end over a directory of crates").dependOn(&try_.step);
     const ladder = ladderTool(b, target, "blaze-ladder", .safe);
     b.step("ladder-score", "Install the optimised, checked ladder that tools/round.sh runs").dependOn(&b.addInstallArtifact(ladder, .{}).step);
@@ -53,6 +53,9 @@ fn buildBlaze(b: *std.Build) void {
     if (target.result.os.tag == .macos) {
         const worker = b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true }) });
         worker.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/worker.c") });
+        // --rung=run executes published crates under it.
+        dev_step.dependOn(&b.addInstallArtifact(worker, .{}).step);
+        try_.addPrefixedArtifactArg("--host-worker=", worker);
         const scripts = b.addRunArtifact(ladder);
         scripts.addArg("--scripts");
         scripts.addPrefixedArtifactArg("--host-worker=", worker);
@@ -60,6 +63,8 @@ fn buildBlaze(b: *std.Build) void {
         scripts.addPassthruArgs();
         b.step("host-scripts", "Compile and run, confined, the build scripts a corpus needs").dependOn(&scripts.step);
     }
+
+    try_.addPassthruArgs();
 
     // Compile steps without output consumers use -fno-emit-bin.
     const check = b.step("check", "Typecheck blaze and both test suites without linking");
