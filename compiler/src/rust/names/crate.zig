@@ -504,6 +504,21 @@ pub const Crate = struct {
         }
         return null;
     }
+    /// Whether an item around `owner` has the parameter, which no item inside may name.
+    pub fn outerParameter(c: *const Crate, owner: Def, name: Symbol, ns: defs.Namespace) bool {
+        const rows = c.home(owner).rows;
+        const kinds = rows.items(.kind);
+        const parents = rows.items(.parent);
+        var d = owner;
+        while (d != c.table.root) : (d = parents[d.index]) {
+            if (c.params.get(.{ .owner = d, .name = name })) |param| if ((kinds[param.index] == .param_const) == (ns == .values)) return true;
+            if (name == @import("../symbols.zig").known("Self")) switch (kinds[d.index]) {
+                .trait, .impl, .struct_, .union_, .enum_ => return true,
+                else => {},
+            };
+        }
+        return false;
+    }
     pub fn segments(c: *const Crate, p: Place, buf: []Symbol) []Symbol {
         const t = c.ast(p.buffer);
         const list = t.list(t.as(.path, p.node).segments);
@@ -608,7 +623,8 @@ pub const Crate = struct {
         if (problem == null and !global and seg.len > 1 and ns != .macros) {
             if (std.meta.stringToEnum(@import("defs.zig").Prim, c.text(seg[0]))) |prim| if (prim != .never) return .{ .res = .{ .prim = prim }, .unresolved = @intCast(seg.len - 1) };
         }
-        try c.fault(p, problem orelse .unresolved_path, c.text(seg[0]));
+        const outer = !global and c.outerParameter(owner, seg[0], if (seg.len > 1) .types else ns);
+        try c.fault(p, problem orelse if (outer) .outer_parameter else .unresolved_path, c.text(seg[0]));
         return .{ .res = .err };
     }
     pub fn add(c: *Crate, r: defs.Row, m: attrs_mod.Attrs) !Def {

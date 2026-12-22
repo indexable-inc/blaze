@@ -106,7 +106,7 @@ pub const Walk = struct {
         try w.c.record(w.at, .{ .res = res });
     }
     fn missing(w: *Walk, name: ids.Symbol) !void {
-        try w.c.fault(w.at, .unresolved_path, w.c.symbols.get(name));
+        try w.c.fault(w.at, if (w.c.outerParameter(w.owner, name, .types)) .outer_parameter else .unresolved_path, w.c.symbols.get(name));
         try w.set(.err);
     }
     fn push(w: *Walk, k: Key, res: Res) !void {
@@ -298,6 +298,8 @@ pub const Walk = struct {
         }
         if (w.lexical(k)) |e| {
             if (e.label_scope == w.barrier) return w.set(e.res);
+            try w.c.fault(w.at, .outer_label, w.c.symbols.get(k.name));
+            return w.set(.err);
         }
         return w.missing(k.name);
     }
@@ -811,6 +813,38 @@ pub const Walk = struct {
         }
     }
 };
+
+test "rust.names a name of the item around, and a label outside a closure, are refused as such" {
+    const front = @import("crate.zig");
+    const Str = []const u8;
+    const fixture = struct {
+        fn read(_: A, source: Str) anyerror!Str {
+            return source;
+        }
+    };
+    inline for ([_]struct { Str, d.Code }{
+        .{ "fn f<T>() { fn g(x: T) {} }", .outer_parameter },
+        .{ "fn f<const N: usize>() { static X: usize = N; }", .outer_parameter },
+        .{ "fn f<'a>() { fn g(x: &'a u8) {} }", .outer_parameter },
+        .{ "struct S; impl S { fn f() { fn g(x: Self) {} } }", .outer_parameter },
+        .{ "trait R<T> { fn f() { struct Q(T); } }", .outer_parameter },
+        .{ "fn f<T>() { fn g() { T } }", .unresolved_path },
+        .{ "fn f() { fn g(x: T) {} }", .unresolved_path },
+        .{ "fn f() { 'a: loop { || { break 'a }; } }", .outer_label },
+        .{ "fn f() { 'a: loop {} break 'a; }", .unresolved_path },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(front.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2021 });
+        try std.testing.expectEqual(1, c.faults().len);
+        try std.testing.expectEqual(case[1], c.faults()[0].code);
+    }
+}
 
 test "rust.names macros written in a loop use its label, given blocks end statements, and an import does not see itself" {
     const front = @import("crate.zig");
