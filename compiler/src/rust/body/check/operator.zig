@@ -157,7 +157,7 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
         }
         const next = try deref(c, &s, current) orelse break;
         if (mut) try mutable(c, e, current);
-        try c.adjust(x.value, .{ .deref = if (mut) .mut else .not }, next);
+        try step(c, x.value, mutability(if (mut) .mutable else .shared), current, next);
         current = next;
     } else return error.IndexDerefDepth;
     const op: Operator = if (mut) .{ .trait = .index_mut, .lhs = .mutable, .project = true } else .{ .trait = .index, .lhs = .shared, .project = true };
@@ -311,11 +311,25 @@ pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
         // non-dereferenceable type. Ask about the input alone before stalling.
         .ambiguous => switch ((try s.require(tr, base)).status) {
             .no => return null,
-            .yes, .ambiguous => return error.AmbiguousDerefTarget,
+            .yes, .ambiguous => {
+                // What `Cow<?B>` derefs to follows from its only impl. Whether that applies is the step's goal.
+                if (comptime !@hasField(@TypeOf(c.q.*), "db")) return error.AmbiguousDerefTarget;
+                var goals: std.ArrayList(T) = .empty;
+                defer goals.deinit(c.a);
+                var to = (try s.expand(goal, &goals) orelse return error.AmbiguousDerefTarget).value.?;
+                if ((try s.normalize(&to)).status != .yes or !try eq(&c.table, next, to)) return error.AmbiguousDerefTarget;
+                return c.table.shallow(next);
+            },
             .overflow => return error.MethodDerefDepth,
         },
         .overflow => return error.MethodDerefDepth,
     }
+}
+
+/// Takes an overloaded deref. A type that inference had not decided must still turn out to have it.
+pub fn step(c: anytype, e: E, m: ty.Mutability, from: T, to: T) !void {
+    try c.adjust(e, .{ .deref = m }, to);
+    if (from.isLocal()) if (c.q.lang(.deref)) |tr| try @import("associated.zig").traitBound(c, e, tr, try c.ts.list(&.{.of(.ty, from)}));
 }
 
 pub fn mutable(c: anytype, e: E, base: T) !void {
@@ -374,7 +388,7 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
         const next = try deref(c, &s, base) orelse return c.fault(e, .no_field, base, .err);
         if (mut) try mutable(c, e, base);
-        try c.adjust(x.value, .{ .deref = if (mut) .mut else .not }, next);
+        try step(c, x.value, mutability(if (mut) .mutable else .shared), base, next);
         base = next;
     }
     return error.FieldDerefDepth;
@@ -394,7 +408,7 @@ pub fn coerceReference(c: anytype, e: E, from: T, to: T) anyerror!T {
             .adt, .param, .dynamic => {
                 const next = try deref(c, &s, base) orelse break;
                 if (dest.mutability == .mut) try mutable(c, e, base);
-                try c.adjust(e, .{ .deref = dest.mutability }, next);
+                try step(c, e, dest.mutability, base, next);
                 base = next;
             },
             else => break,

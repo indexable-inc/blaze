@@ -44,7 +44,7 @@ pub fn environment(c: anytype) !T {
                     .trait = parent,
                     .args = try fold.erase(c.ts, try c.q.identity(parent)),
                     .polarity = .positive,
-                    .constness = .not,
+                    .constness = if ((try c.q.trait(parent)).flags.const_) .maybe else .not,
                 } });
                 try list.append(c.a, .of(.ty, pred));
                 d = parent;
@@ -406,7 +406,7 @@ pub fn bounds(c: anytype, at: Expr, def: Def, args: T) !void {
         if (comptime @hasField(@TypeOf(c.*), "const_context")) {
             var k = c.ts.get(goal);
             if (k == .is_trait and k.is_trait.constness == .maybe) {
-                k.is_trait.constness = if (c.const_context) .const_ else .not;
+                k.is_trait.constness = c.const_context;
                 goal = try c.ts.make(k);
             }
         }
@@ -568,8 +568,10 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
                 if (try callable(c, e, x, callee, expected)) |out| return out;
                 if (comptime !@hasField(@TypeOf(c.q.*), "db")) return error.CallableTrait;
                 var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
-                callee = c.table.shallow(try @import("operator.zig").deref(c, &s, callee) orelse return c.fault(e, .not_callable, callee, .err));
-                try c.adjust(x.callee, .{ .deref = .not }, callee);
+                const operator = @import("operator.zig");
+                const next = c.table.shallow(try operator.deref(c, &s, callee) orelse return c.fault(e, .not_callable, callee, .err));
+                try operator.step(c, x.callee, .not, callee, next);
+                callee = next;
             },
             else => return error.CallableTrait,
         }
@@ -784,7 +786,7 @@ fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick) !
         .ref => try c.adjust(x.receiver, .{ .deref = null }, to),
         .array => {},
         else => {
-            try c.adjust(x.receiver, .{ .deref = .not }, to);
+            try @import("operator.zig").step(c, x.receiver, .not, from, to);
             overloaded = true;
         },
     };
