@@ -2,14 +2,15 @@
 # What a join of branches must pass before it is pushed. About 15 minutes on a busy Mac; a full round comes later.
 # Usage: tools/join-check.sh LEDGER [OUT]     LEDGER: the last full score. JOBS=4 threads.
 #        tools/join-check.sh --judge LEDGER OUT     only compares the ledgers in OUT again, with the ladder built there.
-# The end repeats every part, the failed ones first. Exit 1 when any failed. In a pipe, set pipefail or lose that.
+# The end repeats every part, the failed ones first, then `join-check: PASS` or `FAIL` as the last line. Exit 1 when any
+# failed; a pipe hides that without pipefail, so read the last line.
 # 1. `zig build check` for four systems. 2. Both halves of the test suite. 3. A program that an unoptimised and an
 # optimised compiler build in turn (tools/two-modes.sh). 4. Compared with LEDGER, where every function that it had and
 # this checkout lost is named: the 300 most used crates through the borrow checker, and to machine code the 60 most used
 # and the 100 of tools/sample100.txt. A smaller choice once missed a refused nom and a crash.
 set -euo pipefail
 judge=; [ "${1:-}" != --judge ] || { judge=1; shift; [ -d "${2:-}" ] || { echo "join-check: --judge LEDGER OUT" >&2; exit 2; }; }
-{ [ $# -ge 1 ] && [ -f "$1" ]; } || { sed -n '2,10p' "$0" >&2; exit 2; }
+{ [ $# -ge 1 ] && [ -f "$1" ]; } || { sed -n '2,11p' "$0" >&2; exit 2; }
 here=$(cd "$(dirname "$0")/.." && pwd)
 base=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 out=${2:-/tmp/blaze-join-check}; [ "$judge" ] || rm -rf "$out"; mkdir -p "$out"; out=$(cd "$out" && pwd)
@@ -23,10 +24,13 @@ part() { # ok|FAIL TEXT
     if [ "$1" = ok ]; then passed+=("$2"); else failed+=("$2"); fi
 }
 finish() {
-    echo; echo "join-check: ${#failed[@]} failed, ${#passed[@]} ok, $lost functions lost; details: $out"
+    echo; echo "details: $out"
     [ ${#failed[@]} = 0 ] || printf 'FAIL %s\n' "${failed[@]}"
     [ ${#passed[@]} = 0 ] || printf 'ok   %s\n' "${passed[@]}"
-    [ ${#failed[@]} = 0 ] || exit 1
+    # Last, so that output cut to its end still has the verdict. No such line: the check did not end.
+    local verdict=PASS; [ ${#failed[@]} = 0 ] || verdict=FAIL
+    echo "join-check: $verdict, ${#failed[@]} failed, ${#passed[@]} ok, $lost functions lost"
+    [ $verdict = PASS ] || exit 1
     exit 0
 }
 stage() { # NAME PID...
