@@ -227,12 +227,13 @@ pub fn Constraints(comptime Q: type) type {
             }
         };
 
-        /// A body type `for<'a> fn(&'a T)` keeps its binder but erases what is
+        /// The pointer that a closure becomes has a binder, but nothing says what is
         /// bound there. When each erased input lifetime can be one bound
         /// lifetime, it is: a local's type may be any that its uses accept.
         fn bind(s: *S, t: T) !?T {
             var k = s.ts.get(t).fn_ptr;
-            if (k.regions == 0) return null;
+            // `for<'a> fn(&'a T, &'static T)` says it: what is erased there is not bound.
+            if (k.regions == 0 or s.ts.flags(k.sig).outer != 0) return null;
             var sig = s.ts.get(k.sig).sig;
             const tys = try s.a.dupe(Arg, s.ts.items(sig.tys));
             var w: Bind = .{ .s = s };
@@ -818,6 +819,7 @@ pub fn Constraints(comptime Q: type) type {
             const list = switch (s.ts.get(t)) {
                 .tuple => |v| v.elems,
                 .array => |v| try s.ts.list(&.{.of(.ty, v.elem)}),
+                .pattern => |v| try s.ts.list(&.{.of(.ty, v.ty)}),
                 .closure => |v| blk: {
                     const captures = try s.land(try fold.subst(s.ts, (try s.q.callable(v.def)).captures, v.args), .fresh);
                     try s.tie(captures, try s.hidden(s.ts.get(t)) orelse unknown);

@@ -47,8 +47,9 @@ pub const Output = struct {
 };
 
 /// The image is an executable, not a library exporting blaze_entry. It may
-/// start one other executable, the compiler probe, under the same confinement.
-pub const Program = struct { rustc: ?S = null };
+/// start one other executable, the compiler probe, under the same confinement,
+/// and open one library.
+pub const Program = struct { rustc: ?S = null, library: ?S = null };
 
 /// The probe leaves the reason here when it cannot answer. A failed exit alone
 /// would read as "the compiler rejects this" and select the wrong branch.
@@ -116,10 +117,11 @@ pub const Runner = struct {
         if (self.program) |program| {
             if (builtin.os.tag != .macos) return error.UnsupportedHostProgram;
             try args.append(a, "+exec");
-            if (program.rustc) |path| {
+            for ([_]S{ "+rustc", "+library" }, [_]?S{ program.rustc, program.library }) |option, grant| {
+                const path = grant orelse continue;
                 self.diagnostic = path;
                 if (!std.fs.path.isAbsolute(path) or !std.mem.eql(u8, path, try std.Io.Dir.cwd().realPathFileAlloc(self.io, path, a))) return error.NonCanonicalHostPath;
-                try args.appendSlice(a, &.{ "+rustc", path });
+                try args.appendSlice(a, &.{ option, path });
             }
         }
         for ([_]S{ source, image, self.worker }) |path| {
@@ -227,6 +229,10 @@ test {
 }
 pub const modules = @import("modules.zig");
 pub const images = @import("images.zig");
+pub const macros = @import("macros.zig");
+test {
+    _ = macros;
+}
 test {
     _ = images;
 }
