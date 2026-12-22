@@ -83,7 +83,7 @@ pub const Frame = struct {
 
     fn shape(self: *Frame, t: ty.Ty) !Shape {
         if (self.ts.tag(t) == .adt) {
-            const info = (try records.pair(self.ts, self.table, t, false)).info;
+            const info = if (try records.large(self.ts, self.table, t)) (try records.lookup(self.table, t)).info else (try records.pair(self.ts, self.table, t, false)).info;
             return .{ .size = info.size, .alignment = info.alignment, .offsets = .{ 0, 8 } };
         }
         if (slices.fat(self.ts, t)) return .{ .size = 16, .alignment = 8 };
@@ -136,8 +136,8 @@ pub const Frame = struct {
             },
             .field => |f| {
                 if (self.ts.tag(slot.t) == .adt) {
-                    const rec = try records.pair(self.ts, self.table, slot.t, false);
-                    if (f.index >= 2 or rec.fields[f.index] != f.ty) return error.InvalidField;
+                    const rec = try records.lookup(self.table, slot.t);
+                    if (f.index >= rec.fields.len or rec.fields[f.index] != f.ty) return error.InvalidField;
                     slot.address = try self.mem.offset(slot.address, @intCast(rec.info.offsets[f.index]));
                     slot.t = f.ty;
                     continue;

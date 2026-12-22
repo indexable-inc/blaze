@@ -58,6 +58,7 @@ pub fn read(c: *C, op: g.Operand) !Pair {
 }
 
 pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
+    if ((try lookup(c.records, dest.t)).info.size > 16) return assignLarge(c, dest, r);
     const rec = try pair(c.ts, c.records, dest.t, false);
     if (dest.derefs != 0) return error.GapNestedRecord;
     const parts: Pair = switch (r) {
@@ -105,7 +106,7 @@ fn sample(a: std.mem.Allocator, ts: ty.Types, table: *Table, fields: [2]ty.Ty) !
     return t;
 }
 
-pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, address: usize, n: u32, kinds: [2]ty.Prim) !void {
+pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, target_address: usize, n: u32, kinds: [2]ty.Prim) !void {
     const native = @import("native_test.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -165,20 +166,21 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, address: usize, n: 
         errdefer std.debug.print("struct {s} {d} {x} {x}\n", .{ @tagName(abi), n, x, y });
         var total: u64 = 1;
         for (0..n) |_| total = total *% 31 +% x;
-        try std.testing.expectEqual((x +% total) -% (y *% 3 +% y), run(address, x, y));
+        try std.testing.expectEqual((x +% total) -% (y *% 3 +% y), run(target_address, x, y));
     }
 }
 
 const eval = @import("eval.zig");
 pub fn evalAggregate(self: *eval.Frame, dst: eval.Slot, ag: @FieldType(g.Rvalue, "aggregate")) !void {
-    const rec = try pair(self.ts, self.table, dst.t, false);
-    if (ag.fields.len != 2) return error.InvalidRecord;
+    const rec = try lookup(self.table, dst.t);
+    if (ag.fields.len != rec.fields.len) return error.InvalidRecord;
     const adt = ag.kind.adt;
     const def = self.ts.get(dst.t).adt;
     if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or adt.active_field != null) return error.InvalidRecord;
     const fields = try lower.range(g.Operand, self.body.operands, ag.fields);
-    var bits: [2]u128 = undefined;
-    for (fields, rec.fields, &bits) |op, t, *v| {
+    try self.elements.resize(self.a, rec.fields.len);
+    const bits = self.elements.items;
+    for (fields, rec.fields, bits) |op, t, *v| {
         const val = try self.operand(op);
         if (val.t != t) return error.InvalidField;
         v.* = val.bits;
@@ -225,4 +227,61 @@ test "rust.code record field projections preserve both words" {
         try std.testing.expectEqual(@as(u128, x -% y), expected);
         try std.testing.expectEqual(expected, @as(u128, run(x, y)));
     }
+}
+
+pub fn lookup(table: ?*const Table, t: ty.Ty) !Record {
+    return (table orelse return error.GapRecordLayout).get(t) orelse error.GapRecordLayout;
+}
+
+pub fn large(ts: ty.Types, table: ?*const Table, t: ty.Ty) !bool {
+    if (ts.tag(t) != .adt) return false;
+    const rec = try lookup(table, t);
+    const info = rec.info;
+    if (info.size <= 16) return false;
+    if (info.metadata != .none or info.alignment != 8 or info.size != rec.fields.len * 8 or info.size > std.math.maxInt(u24) or rec.fields.len != info.offsets.len) return error.GapRecordLayout;
+    for (rec.fields, info.offsets, 0..) |field, offset, i| {
+        if (offset != 8 * i or (try lower.Integer.of(ts, field)).bits != 64) return error.GapRecordField;
+    }
+    return true;
+}
+
+pub fn local(c: *C, t: ty.Ty) !V {
+    const info = (try lookup(c.records, t)).info;
+    return c.b.stackAlloc(@intCast(info.size), info.alignment);
+}
+const V = ssa.ValueId;
+pub fn address(c: *C, op: g.Operand) !V {
+    const p = switch (op) {
+        .copy, .move => |p| p,
+        .constant => return error.GapRecordConstant,
+    };
+    return (try c.slot(p)).address(c);
+}
+
+pub fn assignLarge(c: *C, dest: Slot, r: g.Rvalue) !void {
+    const rec = try lookup(c.records, dest.t);
+    const base = try dest.address(c);
+    switch (r) {
+        .use => |op| {
+            if (try c.operandType(op) != dest.t) return error.InvalidAssignment;
+            try @import("arrays.zig").copy(c, dest.t, base, try address(c, op));
+        },
+        .aggregate => |ag| {
+            if (ag.kind != .adt or ag.fields.len != rec.fields.len) return error.InvalidRecord;
+            const adt = ag.kind.adt;
+            const def = c.ts.get(dest.t).adt;
+            if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or adt.active_field != null) return error.InvalidRecord;
+            const fields = try lower.range(g.Operand, c.body.operands, ag.fields);
+            try c.scratch.resize(c.b.allocator, fields.len);
+            for (fields, rec.fields, c.scratch.items) |op, t, *v| {
+                if (try c.operandType(op) != t) return error.InvalidField;
+                v.* = try c.operand(op);
+            }
+            for (c.scratch.items, rec.info.offsets) |v, off| try c.b.store64(base, v, @intCast(off));
+        },
+        else => return error.GapRecordRvalue,
+    }
+}
+test {
+    _ = @import("large_oracle.zig");
 }

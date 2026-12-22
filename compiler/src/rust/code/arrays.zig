@@ -98,6 +98,10 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
 }
 
 pub fn copy(c: *C, t: ty.Ty, dest: V, src: V) !void {
+    if (c.ts.tag(t) == .adt) {
+        const rec = try @import("records.zig").lookup(c.records, t);
+        return transfer(c, dest, .prim(.u64), rec.info.size / 8, .{ .copy = src });
+    }
     const arr = c.ts.get(t).array;
     const n = try length(c.ts, arr.len);
     if (n != 0) try transfer(c, dest, arr.elem, n, .{ .copy = src });

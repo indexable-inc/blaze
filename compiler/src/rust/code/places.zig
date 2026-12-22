@@ -88,6 +88,7 @@ pub const Slot = struct {
     t: ty.Ty,
     derefs: u32 = 0,
     record_float: bool = false,
+    offset: ?u32 = null,
     index: ?arrays.Index = null,
     trim: ?@FieldType(g.Projection, "subslice") = null,
 
@@ -105,7 +106,14 @@ pub const Slot = struct {
             },
             .field => |field| {
                 if (c.ts.tag(s.t) == .adt and s.derefs == 0) {
-                    const record = try records_api.pair(c.ts, c.records, s.t, false);
+                    const record = try records_api.lookup(c.records, s.t);
+                    if (record.info.size > 16) {
+                        if (field.index >= record.fields.len or record.fields[field.index] != field.ty) return error.InvalidField;
+                        s.offset = @intCast(record.info.offsets[field.index]);
+                        s.t = field.ty;
+                        continue;
+                    }
+                    _ = try records_api.pair(c.ts, c.records, s.t, false);
                     if (field.index >= 2 or record.fields[field.index] != field.ty) return error.InvalidField;
                     s.id += field.index;
                     s.t = field.ty;
@@ -151,6 +159,7 @@ pub const Slot = struct {
     }
     pub fn address(s: Slot, c: *C) !V {
         var base = try s.baseAddress(c);
+        if (s.offset) |off| return c.b.add(base, try c.b.constU64(off));
         if (s.trim) |sub| {
             const elem = if (s.index == null) c.ts.get(s.t).slice.elem else s.t;
             base = try c.b.add(base, try c.b.constU64(@as(u64, sub.from) * try width(c.ts, elem)));
@@ -169,12 +178,12 @@ pub const Slot = struct {
     }
     pub fn get(s: Slot, c: *C) !V {
         if (s.record_float) return floats.bits(c.b, try c.read(s.id), .f64);
-        if (s.derefs == 0 and s.index == null) return c.read(s.id);
+        if (s.derefs == 0 and s.index == null and s.offset == null) return c.read(s.id);
         return (try Home.init(c.ts, s.t, try s.address(c), 0)).load(c.b);
     }
     pub fn put(s: Slot, c: *C, v: V) !void {
         if (s.record_float) return c.write(s.id, try floats.bits(c.b, v, .u64));
-        if (s.derefs == 0 and s.index == null) return c.write(s.id, v);
+        if (s.derefs == 0 and s.index == null and s.offset == null) return c.write(s.id, v);
         return (try Home.init(c.ts, s.t, try s.address(c), 0)).store(c.b, v);
     }
 };
@@ -190,6 +199,11 @@ fn ensureHomes(c: *C, a: std.mem.Allocator) ![]Home {
 
 pub fn reserve(c: *C, a: std.mem.Allocator) !void {
     for (c.body.locals, 0..) |local, i| {
+        if (try records_api.large(c.ts, c.records, local.ty)) {
+            const homes = try ensureHomes(c, a);
+            homes[i * lower.stride].base = try records_api.local(c, local.ty);
+            continue;
+        }
         if (c.ts.tag(local.ty) != .array) continue;
         const info = try arrays.shape(c.ts, local.ty);
         if (info.size > std.math.maxInt(u24)) return error.FrameTooLarge;

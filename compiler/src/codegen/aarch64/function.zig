@@ -231,7 +231,7 @@ pub fn compileFunction(
                         .u32 => if (load) enc.ldar32(rt, ptr) else enc.stlr32(rt, ptr),
                         .u16 => if (load) enc.ldarh(rt, ptr) else enc.stlrh(rt, ptr),
                         .u8 => if (load) enc.ldarb(rt, ptr) else enc.stlrb(rt, ptr),
-                        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi => return error.UnsupportedOp,
+                        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .arm_result => return error.UnsupportedOp,
                     });
                     if (load and dst.tag != .none) try emitStoreToLoc(allocator, code, dst, rt);
                 },

@@ -42,6 +42,7 @@ pub const Cursor = struct {
     pub const Slot = union(enum) { gp: u5, fp: u5, stack: u32 };
 
     pub fn next(self: *Cursor, ty: ssa.IrType) Slot {
+        if (ty == .arm_result) return .{ .gp = 8 };
         if (ty.isFloat()) {
             if (self.fp < 8) {
                 defer self.fp += 1;
@@ -57,12 +58,19 @@ pub const Cursor = struct {
 };
 
 fn arguments(self: Calls, args: []const ValueId, indirect: ?ValueId) CodegenError!void {
-    // x0..x7 and x17. No need to grow the block's phi move buffer.
-    var moves: [9]Move = undefined;
+    return self.argumentsWithResult(args, indirect, null);
+}
+
+fn argumentsWithResult(self: Calls, args: []const ValueId, indirect: ?ValueId, sret: ?ValueId) CodegenError!void {
+    var moves: [10]Move = undefined;
     for (args, 0..) |arg, index| {
         moves[index] = .{ .dst = .{ .tag = .reg, .val = @intCast(index) }, .src = self.locs[arg] };
     }
     var count = args.len;
+    if (sret) |v| {
+        moves[count] = .{ .dst = .{ .tag = .reg, .val = 8 }, .src = self.locs[v] };
+        count += 1;
+    }
     if (indirect) |target| {
         moves[count] = .{ .dst = .{ .tag = .reg, .val = SCR1 }, .src = self.locs[target] };
         count += 1;
@@ -93,12 +101,18 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
     // disjoint from all sources and this keeps x17 free for indirect calls.
     if (args.len > ssa.MAX_PARAMS) return error.TooManyCallArgs;
     var gp: [8]ValueId = undefined;
+    var sret: ?ValueId = null;
     var cursor: Cursor = .{};
     const tys = self.func.insts.items(.ty);
     for (args) |arg| {
         const ty = if (self.mode.isSfi()) .u64 else tys[arg];
         switch (cursor.next(ty)) {
-            .gp => |r| gp[r] = arg,
+            .gp => |r| {
+                if (r == 8) {
+                    if (sret != null) return error.UnsupportedOp;
+                    sret = arg;
+                } else gp[r] = arg;
+            },
             .fp => |r| {
                 const src = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[arg], SCR0);
                 try self.code.append(self.allocator, enc.precision(enc.fmovGprToD(r, src), ty == .f32));
@@ -109,10 +123,10 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
             },
         }
     }
-    try self.arguments(gp[0..cursor.gp], switch (target) {
+    try self.argumentsWithResult(gp[0..cursor.gp], switch (target) {
         .direct => null,
         .indirect => |v| v,
-    });
+    }, sret);
     switch (target) {
         .indirect => try self.code.append(self.allocator, enc.blr(SCR1)),
         .direct => |callee| {
@@ -165,7 +179,7 @@ pub fn atomic(self: Calls, i: ValueId, op: Atomic) CodegenError!void {
         .u32 => enc.ldaxr32(3, 0),
         .u16 => enc.ldaxrh(3, 0),
         .u8 => enc.ldaxrb(3, 0),
-        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi => return error.UnsupportedOp,
+        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .arm_result => return error.UnsupportedOp,
     });
     try self.code.append(self.allocator, switch (op) {
         .cas => if (ty == .u64) enc.cmpReg(3, 1) else enc.cmpWReg(3, 1),
@@ -183,7 +197,7 @@ pub fn atomic(self: Calls, i: ValueId, op: Atomic) CodegenError!void {
         .u32 => enc.stlxr32(4, 2, 0),
         .u16 => enc.stlxrh(4, 2, 0),
         .u8 => enc.stlxrb(4, 2, 0),
-        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi => unreachable,
+        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .arm_result => unreachable,
     });
     try self.code.append(self.allocator, enc.cbnzW(4, -@as(i19, @intCast(self.code.items.len - retry))));
     if (cas) {

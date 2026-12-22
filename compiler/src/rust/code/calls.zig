@@ -30,6 +30,10 @@ pub const Options = struct {
 
 fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table) !u2 {
     if (ts.tag(t) == .adt) {
+        if (try records_api.large(ts, records, t)) {
+            if (c and !(try records_api.lookup(records, t)).c) return error.GapCRepresentation;
+            return 1;
+        }
         _ = try records_api.pair(ts, records, t, c);
         return 2;
     }
@@ -131,6 +135,13 @@ const Cursor = struct {
         return .{ .stack = offset };
     }
 
+    fn memory(cur: *Cursor, target: Target, ts: ty.Types, t: ty.Ty, records: ?*const records_api.Table) !?Stack {
+        if (target != .sysv) return cur.next(target, ts, .prim(.u64));
+        const bytes: u32 = @intCast((try records_api.lookup(records, t)).info.size);
+        if (cur.bytes > std.math.maxInt(u24) - bytes) return error.ArgumentAreaTooLarge;
+        defer cur.bytes += bytes;
+        return .{ .offset = cur.bytes, .size = 8 };
+    }
     fn next(cur: *Cursor, target: Target, ts: ty.Types, t: ty.Ty) !?Stack {
         const f = floats.kind(t);
         const counter = if (f != null and target != .win64) &cur.fp else &cur.gp;
@@ -168,13 +179,20 @@ const Plan = struct {
         const result = try words(ts, output, c, opts.records);
         if (c and opts.target == null) return error.GapCTarget;
         var plan: Plan = .{ .records = opts.records, .result = result, .c = c, .target = opts.target, .output = if (result != 1) .void else if (c) floats.kind(output) orelse .u64 else .u64 };
-        if (ts.tag(output) == .array) {
+        if (ts.tag(output) == .array or (ts.tag(output) == .adt and result == 1)) {
             plan.indirect = true;
             plan.output = .void;
             plan.params[0] = .u64;
+            if (c) switch (opts.target.?) {
+                .apple_arm64, .aapcs64 => plan.params[0] = .arm_result,
+                .win64, .sysv => {
+                    plan.cursor.gp = 1;
+                    plan.output = .u64;
+                },
+            };
             plan.count = 1;
         }
-        if (c and ts.tag(output) == .adt and opts.target == .win64) {
+        if (c and result == 2 and ts.tag(output) == .adt and opts.target == .win64) {
             plan.win_record = true;
             plan.params[0] = .u64;
             plan.cursor.gp = 1;
@@ -199,6 +217,10 @@ const Plan = struct {
                     if (bank == .pair_ff or bank == .pair_if) p.params[p.count + 1] = .f64;
                 }
                 p.count += slot.count();
+                return;
+            }
+            if (ts.tag(t) == .adt) {
+                if (try p.cursor.memory(p.target.?, ts, t, p.records) == null) p.count += 1;
                 return;
             }
             if (try p.cursor.next(p.target.?, ts, t) == null) {
@@ -235,7 +257,7 @@ pub const Entry = struct {
     pub fn finish(e: Entry, c: *Context) !void {
         if (e.indirect) |ptr| {
             try arrays.copy(c, c.body.locals[0].ty, ptr, c.homes.?[0].base);
-            return c.b.ret(null);
+            return c.b.ret(if (c.b.ret_type == .void) null else ptr);
         }
         if (e.result) |ptr| {
             try c.b.store64(ptr, try c.read(0), 0);
@@ -256,10 +278,20 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
     if (first == 1) args[0] = try c.b.stackAlloc(16, 16);
     for (first..@min(plan.count, limit)) |i| args[i] = try c.b.param(@intCast(i - first));
     const area = if (plan.cursor.bytes != 0) try c.b.argumentArea(.incoming, plan.cursor.bytes) else ssa.NONE;
-    var cursor: Cursor = .{ .gp = @intFromBool(plan.win_record) };
+    var cursor: Cursor = .{ .gp = @intFromBool(plan.win_record or (plan.indirect and plan.output == .u64)) };
     var index: u32 = first + @as(u32, @intFromBool(plan.indirect or plan.win_record));
     for (c.body.locals[1..][0..c.body.args], 1..) |local, i| {
         const n = try words(c.ts, local.ty, plan.c, c.records);
+        if (plan.c and n == 1 and c.ts.tag(local.ty) == .adt) {
+            const src = if (try cursor.memory(plan.target.?, c.ts, local.ty, c.records)) |slot|
+                if (plan.target == .sysv) try c.b.add(area, try c.b.constU64(slot.offset)) else try slot.load(c.b, area)
+            else blk: {
+                defer index += 1;
+                break :blk args[index];
+            };
+            try arrays.copy(c, local.ty, c.homes.?[i * lower.stride].base, src);
+            continue;
+        }
         if (plan.c and n == 2) {
             const w = try cursor.wide(plan.target.?, c.ts, local.ty, try records_api.banks(c.ts, c.records, local.ty, plan.target.?));
             const id: u32 = @intCast(i * lower.stride);
@@ -288,7 +320,7 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
                 defer index += 1;
                 break :blk if (plan.offset(index)) |off| try c.b.load64(args[limit - 1], off) else args[index];
             };
-            if (c.ts.tag(local.ty) == .array) {
+            if (c.ts.tag(local.ty) == .array or (n == 1 and c.ts.tag(local.ty) == .adt)) {
                 try arrays.copy(c, local.ty, c.homes.?[i * lower.stride].base, v);
                 continue;
             }
@@ -307,6 +339,17 @@ const Out = struct {
     area: V = ssa.NONE,
     fn cArgument(o: *Out, c: *Context, item: ty.Ty, operand: g.Operand) !void {
         const b = c.b;
+        if (c.ts.tag(item) == .adt and (try records_api.lookup(c.records, item)).info.size > 16) {
+            const src = try records_api.address(c, operand);
+            const slot = try o.cursor.memory(o.plan.target.?, c.ts, item, c.records);
+            if (o.plan.target == .sysv) {
+                return arrays.copy(c, item, try b.add(o.area, try b.constU64(slot.?.offset)), src);
+            }
+            const temp = try records_api.local(c, item);
+            try arrays.copy(c, item, temp, src);
+            if (slot) |s| return s.store(b, o.area, temp);
+            return o.push(b, try floats.bits(b, temp, .u64));
+        }
         if (lower.wide(item) or c.ts.tag(item) == .adt) {
             const pair = if (lower.wide(item)) try c.pair(operand) else try records_api.read(c, operand);
             const w = try o.cursor.wide(o.plan.target.?, c.ts, item, try records_api.banks(c.ts, c.records, item, o.plan.target.?));
@@ -388,7 +431,10 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     var out: Out = .{ .plan = &plan };
     if (plan.cursor.bytes != 0) out.area = try b.argumentArea(.outgoing, plan.cursor.bytes);
     if (plan.count > limit) out.args[limit - 1] = try b.stackAlloc((plan.count - (limit - 1)) * 8, 8);
-    if (plan.indirect) try out.push(b, try floats.bits(b, try dest.address(c), .u64));
+    if (plan.indirect) {
+        if (plan.output == .u64) out.cursor.gp = 1;
+        try out.push(b, try floats.bits(b, try dest.address(c), plan.params[0]));
+    }
     var result_slot: V = ssa.NONE;
     if (plan.result == 2) {
         result_slot = try b.stackAlloc(16, 16);
@@ -401,7 +447,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             try out.cArgument(c, item, op);
         } else if (item == ty.Ty.unit) {
             if (op == .constant and op.constant.value != .zero_sized) return error.GapConstant;
-        } else if (c.ts.tag(item) == .array) {
+        } else if (c.ts.tag(item) == .array or (c.ts.tag(item) == .adt and (try records_api.lookup(c.records, item)).info.size > 16)) {
             const slot = switch (op) {
                 .copy, .move => |p| try c.slot(p),
                 .constant => return error.GapArrayConstant,

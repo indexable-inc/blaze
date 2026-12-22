@@ -28,6 +28,8 @@ pub const IrType = enum(u8) {
     pair_ff,
     pair_if,
     pair_fi,
+    // AAPCS64 passes an indirect result pointer in x8 outside the GP bank.
+    arm_result,
 
     pub fn isPair(self: IrType) bool {
         return self == .pair64 or self == .pair_ff or self == .pair_if or self == .pair_fi;
@@ -38,7 +40,7 @@ pub const IrType = enum(u8) {
     }
 
     pub fn isIntOrPtr(self: IrType) bool {
-        return self == .ptr or self.isInt();
+        return self == .ptr or self == .arm_result or self.isInt();
     }
 
     pub fn isFloat(self: IrType) bool {
@@ -57,7 +59,7 @@ pub const IrType = enum(u8) {
             .u64x1, .u64x2 => .u64,
             .f32x2, .f32x4 => .f32,
             .f64x1, .f64x2 => .f64,
-            .pair64, .pair_ff, .pair_if, .pair_fi, .void, .ptr, .i1, .u8, .u16, .u32, .u64, .f32, .f64 => self,
+            .pair64, .pair_ff, .pair_if, .pair_fi, .arm_result, .void, .ptr, .i1, .u8, .u16, .u32, .u64, .f32, .f64 => self,
         };
     }
 
@@ -67,7 +69,7 @@ pub const IrType = enum(u8) {
             .i1, .u8 => 1,
             .u16 => 2,
             .u32, .f32 => 4,
-            .u64, .ptr, .f64, .u8x8, .u16x4, .u32x2, .u64x1, .f32x2, .f64x1 => 8,
+            .u64, .ptr, .arm_result, .f64, .u8x8, .u16x4, .u32x2, .u64x1, .f32x2, .f64x1 => 8,
             .u8x16, .u16x8, .u32x4, .u64x2, .f32x4, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi => 16,
         };
     }

@@ -43,6 +43,8 @@ def oracle(work, abi):
     pairs = [("u64","u64"),("f64","f64"),("u64","f64"),("f64","u64")]
     for k,(left,right) in enumerate(pairs):
         header.append(f"typedef struct {{ {left} a; {right} b; }} Pair{k};")
+    for width in (3, 4, 7):
+        header.append(f"typedef struct {{ U a[{width}]; }} Record{width};")
     c = header.copy()
     declarations = header.copy()
     zig = ['const std = @import("std");', 'const ty = @import("rust/types/ty.zig");',
@@ -104,6 +106,19 @@ def oracle(work, abi):
             c.append("U a=__builtin_bit_cast(U,p.a)+v, b=__builtin_bit_cast(U,p.b)*3+y;")
             c.append(f"return (Pair{k}){{__builtin_bit_cast({left},a),__builtin_bit_cast({right},b)}}; }}")
             zig.append(f'try @import("rust/code/records.zig").check(.{abi},.{{.global=global}},callee({i}),{n},.{{.{left},.{right}}});')
+    for width in (3, 4, 7):
+        for n in range(12):
+            i = len(names)
+            names.append(f"probe{i}")
+            args = ", ".join([f"U x{j}" for j in range(n)] + [f"Record{width} p", "U y"])
+            signature = f"{attr}Record{width} probe{i}({args})"
+            declarations.append(signature + ";")
+            c.append(signature + " { U v=1;")
+            c.extend(f"v=v*31+x{j};" for j in range(n))
+            c.append("volatile U *data=p.a;")
+            c.extend(f"data[{j}]=data[{j}]*{j+1}+v+y;" for j in range(width))
+            c.append("return p; }")
+            zig.append(f'try @import("rust/code/large_oracle.zig").check(.{abi},.{{.global=global}},callee({i}),{n},{width});')
     extra = []
     if abi == "aapcs64":
         extra = aapcs(work, c, names)
