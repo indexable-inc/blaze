@@ -7,6 +7,7 @@ const items_api = @import("../types/query.zig");
 const Adt = items_api.Adt;
 const layout = @import("mod.zig");
 const Layout = layout.Layout;
+const shapes = layout.shapes;
 const Metadata = @FieldType(Layout, "metadata");
 
 pub fn length(types: ty.Types, term: ty.Const) !u64 {
@@ -45,7 +46,10 @@ pub fn Cache(comptime Q: type) type {
         arena: std.mem.Allocator,
         types: ty.Types,
         items: Q,
-        answers: IdMap(ty.Ty, ?Layout) = .empty,
+        answers: IdMap(ty.Ty, shapes.Id) = .empty,
+        shapes: shapes.Shapes = .{},
+        /// What a layout is computed from. It lasts until the outermost question has its answer.
+        scratch: ?std.heap.ArenaAllocator = null,
         tails: IdMap(ty.Ty, ?Metadata) = .empty,
         substitutions: IdMap(Sub, ty.Term) = .empty,
         depth: u32 = 0,
@@ -55,32 +59,54 @@ pub fn Cache(comptime Q: type) type {
         const Self = @This();
         const Sub = struct { term: ty.Term, args: ty.List };
 
-        pub fn get(self: *Self, t: ty.Ty) anyerror!Layout {
-            if (self.types.tag(t) == .prim) return layout.primitive(self.types.get(t).prim);
-            if (self.depth >= 256) return error.GapLayoutDepth;
-            const entry = try self.answers.getOrPut(self.arena, t);
-            if (entry.found_existing) return entry.value_ptr.* orelse error.RecursiveLayout;
-            entry.value_ptr.* = null;
-            errdefer _ = self.answers.remove(t);
+        fn enter(self: *Self) std.mem.Allocator {
             self.depth += 1;
-            defer self.depth -= 1;
-            const result = try self.compute(t);
-            // Descending into fields may move the table.
-            self.answers.getPtr(t).?.* = result;
-            return result;
+            if (self.scratch == null) self.scratch = .init(self.arena);
+            return self.scratch.?.allocator();
+        }
+        fn leave(self: *Self) void {
+            self.depth -= 1;
+            if (self.depth == 0) _ = self.scratch.?.reset(.retain_capacity);
         }
 
-        fn compute(self: *Self, t: ty.Ty) anyerror!Layout {
+        /// The answer stays where it is as long as the cache's memory.
+        pub fn get(self: *Self, t: ty.Ty) anyerror!*const Layout {
+            if (self.types.tag(t) == .prim) return layout.known(self.types.get(t).prim);
+            if (self.depth >= 256) return error.GapLayoutDepth;
+            const entry = try self.answers.getOrPut(self.arena, t);
+            if (entry.found_existing) return if (entry.value_ptr.* == .pending) error.RecursiveLayout else self.shapes.at(entry.value_ptr.*);
+            entry.value_ptr.* = .pending;
+            errdefer _ = self.answers.remove(t);
+            const a = self.enter();
+            defer self.leave();
+            const id = try self.shapes.intern(self.arena, try self.compute(a, t));
+            // Descending into fields may move the table.
+            self.answers.getPtr(t).?.* = id;
+            return self.shapes.at(id);
+        }
+
+        /// `of` with `count` fields that all start at its first byte.
+        pub fn overlaid(self: *Self, of: *const Layout, count: usize) !*const Layout {
+            const a = self.enter();
+            defer self.leave();
+            const offsets = try a.alloc(u64, count);
+            @memset(offsets, 0);
+            var out = of.*;
+            out.offsets = offsets;
+            return self.shapes.at(try self.shapes.intern(self.arena, out));
+        }
+
+        fn compute(self: *Self, scratch: std.mem.Allocator, t: ty.Ty) anyerror!Layout {
             const ts = self.types;
             switch (ts.get(t)) {
                 .prim => |p| return layout.primitive(p),
                 .ref => |r| return layout.pointer(true, try self.metadata(r.ty)),
                 .ptr => |p| return layout.pointer(false, try self.metadata(p.ty)),
                 .fn_ptr => return layout.pointer(true, .none),
-                .fn_def => return self.get(.unit),
-                .array => |a| return layout.array(try self.get(a.elem), try length(ts, a.len)),
+                .fn_def => return .{},
+                .array => |a| return layout.array((try self.get(a.elem)).*, try length(ts, a.len)),
                 .slice => |s| {
-                    var out = try layout.array(try self.get(s.elem), 0);
+                    var out = try layout.array((try self.get(s.elem)).*, 0);
                     out.metadata = .length;
                     return out;
                 },
@@ -90,48 +116,48 @@ pub fn Cache(comptime Q: type) type {
                 .foreign => return .{ .metadata = .foreign },
                 .tuple => |tuple| {
                     const elems = ts.items(tuple.elems);
-                    const fields = try self.arena.alloc(Layout, elems.len);
+                    const fields = try scratch.alloc(Layout, elems.len);
                     for (elems, fields) |elem, *field| {
                         if (elem.sort != .ty) return error.InvalidTupleField;
-                        field.* = try self.get(elem.term());
+                        field.* = (try self.get(elem.term())).*;
                     }
-                    return layout.record(self.arena, fields, .{});
+                    return layout.record(scratch, fields, .{});
                 },
-                .adt => |a| return self.adtLayout(a.def, a.args),
+                .adt => |a| return self.adtLayout(scratch, a.def, a.args),
                 .closure, .coroutine_closure => {
                     const captured = try self.captures(t);
-                    const fields = try self.arena.alloc(Layout, captured.len);
+                    const fields = try scratch.alloc(Layout, captured.len);
                     for (captured, fields) |capture, *field| {
-                        field.* = try self.get(capture);
+                        field.* = (try self.get(capture)).*;
                         if (field.metadata != .none) return error.UnsizedCapture;
                     }
-                    return layout.record(self.arena, fields, .{});
+                    return layout.record(scratch, fields, .{});
                 },
                 .coroutine => {
                     const own = try self.frame(t);
-                    const fields = try self.arena.alloc(Layout, own.fields.len);
+                    const fields = try scratch.alloc(Layout, own.fields.len);
                     for (own.fields, fields) |part, *field| {
-                        field.* = try self.get(part);
+                        field.* = (try self.get(part)).*;
                         if (field.metadata != .none) return error.UnsizedCapture;
                         // Only the state always holds a value.
                         field.niche = .{};
                         field.uninhabited = false;
                     }
-                    var out = try layout.record(self.arena, fields, .{});
+                    var out = try layout.record(scratch, fields, .{});
                     out.niche = .{ .offset = out.offsets[0], .width = 4, .start = 0, .end = own.states - 1 };
                     return out;
                 },
                 .alias => return error.GapUnnormalizedAlias,
                 .arbitrary_int => |v| return @import("widths.zig").integer(v.value.bits, v.value.signed),
                 .pattern => return self.pattern(t),
-                .via => |v| return self.get(v.ty),
+                .via => |v| return (try self.get(v.ty)).*,
                 .param, .placeholder, .infer => return error.GapNonMonomorphicLayout,
                 .err => return error.Reported,
                 .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
             }
         }
 
-        fn adtLayout(self: *Self, id: Def, args: ty.List) anyerror!Layout {
+        fn adtLayout(self: *Self, scratch: std.mem.Allocator, id: Def, args: ty.List) anyerror!Layout {
             const def = try self.items.adt(id);
             const repr = def.repr;
             if (repr.scalable) return error.GapScalableVector;
@@ -141,30 +167,27 @@ pub fn Cache(comptime Q: type) type {
                 const field = try self.fieldType(def.variants[0].fields[0], args);
                 if (self.types.tag(field) != .array) return error.InvalidVector;
                 const lanes = self.types.get(field).array;
-                return layout.vector(try self.get(lanes.elem), try length(self.types, lanes.len), repr.pack != null);
+                return layout.vector((try self.get(lanes.elem)).*, try length(self.types, lanes.len), repr.pack != null);
             }
-            if (def.kind == .enum_) return self.enumLayout(def, args);
-            const fields = try self.fieldLayouts(def.variants[0].fields, args);
+            if (def.kind == .enum_) return layout.enumeration(scratch, try self.variantsOf(scratch, def, args), repr);
+            const fields = try self.fieldLayouts(scratch, def.variants[0].fields, args);
             if (def.kind == .union_) return layout.unionLayout(fields, repr);
-            var result = try (if (fields.len > 1 and try self.items.unsizedTail(id)) layout.unsizable(self.arena, fields, repr) else layout.record(self.arena, fields, repr));
+            var result = try (if (fields.len > 1 and try self.items.unsizedTail(id)) layout.unsizable(scratch, fields, repr) else layout.record(scratch, fields, repr));
             if (def.flags.unsafe_cell) result.niche = .{};
             return result;
         }
 
-        fn fieldLayouts(self: *Self, ids: []const Def, args: ty.List) ![]const Layout {
-            const fields = try self.arena.alloc(Layout, ids.len);
+        fn fieldLayouts(self: *Self, scratch: std.mem.Allocator, ids: []const Def, args: ty.List) ![]const Layout {
+            const fields = try scratch.alloc(Layout, ids.len);
             for (ids, fields) |id, *out| {
                 const t = try self.fieldType(id, args);
-                out.* = self.get(t) catch |err| {
+                const l = self.get(t) catch |err| {
                     if (comptime @hasDecl(@typeInfo(Q).pointer.child, "explain")) if (err == error.Reported and self.types.flags(t).has_err) self.items.explain(id);
                     return err;
                 };
+                out.* = l.*;
             }
             return fields;
-        }
-
-        fn enumLayout(self: *Self, def: *const Adt, args: ty.List) anyerror!Layout {
-            return layout.enumeration(self.arena, try self.variantsOf(def, args), def.repr);
         }
 
         /// The first padding byte of a struct or union; see `layout.gap`.
@@ -172,8 +195,10 @@ pub fn Cache(comptime Q: type) type {
             const a = self.types.get(t).adt;
             const def = try self.items.adt(a.def);
             if (def.kind == .enum_) return error.InvalidVariantCount;
+            const scratch = self.enter();
+            defer self.leave();
             const whole = try self.get(t);
-            return layout.gap(self.arena, whole, try self.fieldLayouts(def.variants[0].fields, a.args), def.kind == .union_);
+            return layout.gap(scratch, whole.*, try self.fieldLayouts(scratch, def.variants[0].fields, a.args), def.kind == .union_);
         }
 
         /// The variant of an enum that zero bytes spell; see `atZero`.
@@ -181,20 +206,22 @@ pub fn Cache(comptime Q: type) type {
             const a = self.types.get(t).adt;
             const def = try self.items.adt(a.def);
             if (def.kind != .enum_) return error.InvalidVariantCount;
-            return layout.variants_api.atZero(try self.get(t), try self.variantsOf(def, a.args));
+            const scratch = self.enter();
+            defer self.leave();
+            return layout.variants_api.atZero((try self.get(t)).*, try self.variantsOf(scratch, def, a.args));
         }
 
-        fn variantsOf(self: *Self, def: *const Adt, args: ty.List) anyerror![]const layout.variants_api.Variant {
-            const variants = try self.arena.alloc(layout.variants_api.Variant, def.variants.len);
-            for (def.variants, try self.discriminants(def), variants) |variant, value, *out| {
-                out.* = .{ .fields = try self.fieldLayouts(variant.fields, args), .discriminant = value };
+        fn variantsOf(self: *Self, scratch: std.mem.Allocator, def: *const Adt, args: ty.List) anyerror![]const layout.variants_api.Variant {
+            const variants = try scratch.alloc(layout.variants_api.Variant, def.variants.len);
+            for (def.variants, try self.discriminants(scratch, def), variants) |variant, value, *out| {
+                out.* = .{ .fields = try self.fieldLayouts(scratch, variant.fields, args), .discriminant = value };
             }
             return variants;
         }
 
         /// The declared value of each variant.
-        pub fn discriminants(self: *Self, def: *const Adt) anyerror![]const i128 {
-            const values = try self.arena.alloc(i128, def.variants.len);
+        pub fn discriminants(self: *Self, a: std.mem.Allocator, def: *const Adt) anyerror![]const i128 {
+            const values = try a.alloc(i128, def.variants.len);
             var next: i128 = 0;
             for (def.variants, values) |variant, *out| {
                 if (variant.discriminant == .explicit) {
@@ -211,7 +238,7 @@ pub fn Cache(comptime Q: type) type {
 
         fn pattern(self: *Self, t: ty.Ty) anyerror!Layout {
             const p = self.types.get(t).pattern;
-            var out = try self.get(p.ty);
+            var out = (try self.get(p.ty)).*;
             if (p.kind == .non_null) {
                 const base = self.types.get(p.ty);
                 if (base != .ptr) return error.InvalidPatternBase;

@@ -152,7 +152,7 @@ pub fn store(c: *C, t: ty.Ty, at: V, offset: u64, value: Value) !void {
     switch (value) {
         .none => unreachable,
         .memory => |src| {
-            const info = if (tag == .array) try arrays.shape(c.ts, c.records, t) else (try records.lookup(c.records, t)).info;
+            const info = if (tag == .array) try arrays.shape(c.ts, c.records, t) else (try records.lookup(c.records, t)).info.extent();
             if (info.class == .vector) return @import("vectors.zig").copy(c, base, src, info.size);
             return arrays.copyBytes(c, base, src, info.size);
         },
@@ -194,7 +194,7 @@ pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand, fields: []con
             .constant => continue,
         };
         if (dest.derefs == 0 and src.derefs == 0 and src.id / lower.stride != dest.id / lower.stride) continue;
-        const info = if (c.ts.tag(t) == .array) try arrays.shape(c.ts, c.records, t) else (try records.lookup(c.records, t)).info;
+        const info = if (c.ts.tag(t) == .array) try arrays.shape(c.ts, c.records, t) else (try records.lookup(c.records, t)).info.extent();
         const temp = try reserve(c, info);
         try arrays.copyBytes(c, temp, v.memory, info.size);
         v.* = .{ .memory = temp };
@@ -203,14 +203,14 @@ pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand, fields: []con
     for (held, fields, offsets) |v, t, off| try store(c, t, base, off, v);
 }
 
-pub fn layoutOf(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !layout.Layout {
+pub fn layoutOf(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !layout.Extent {
     if (empty(t)) return .{};
     return switch (ts.get(ts.bare(t))) {
-        .prim, .arbitrary_int => layout.widths.scalar(ts, t),
+        .prim => |p| layout.known(p).extent(),
+        .arbitrary_int => (try layout.widths.scalar(ts, t)).extent(),
         .fn_def => .{},
         .array => arrays.shape(ts, table, t),
-        .adt, .closure, .coroutine, .coroutine_closure => (try records.lookup(table, t)).info,
-        .tuple => (try records.lookup(table, t)).info,
+        .adt, .closure, .coroutine, .coroutine_closure, .tuple => (try records.lookup(table, t)).info.extent(),
         else => if (slices.fat(ts, table, t)) .{ .size = 16, .alignment = 8 } else blk: {
             const n = try places.width(ts, t, table);
             break :blk .{ .size = n, .alignment = n };
@@ -250,12 +250,12 @@ pub fn unitType(size: u64) !ssa.IrType {
 }
 
 /// Whether one access moves the whole value.
-fn single(c: *C, t: ty.Ty, info: layout.Layout, aligned: bool) !bool {
+fn single(c: *C, t: ty.Ty, info: layout.Extent, aligned: bool) !bool {
     return (aligned or info.size == 1) and !composite(c.ts, t) and try classify(c.ts, c.records, t) == .word and info.size <= info.alignment;
 }
 
 /// Moves a volatile value in the widest units that its address allows.
-fn moveVolatile(c: *C, to: V, from: V, info: layout.Layout, aligned: bool) !void {
+fn moveVolatile(c: *C, to: V, from: V, info: layout.Extent, aligned: bool) !void {
     const b = c.b;
     const unit: u8 = if (aligned) @intCast(@min(info.alignment, 8)) else 1;
     if (info.size / unit > 16) return arrays.transferBytes(c, to, unit, try b.constU64(info.size), .{ .copy = from }, .{ .ascending = true, .each = true });
@@ -296,7 +296,7 @@ pub fn writeVolatile(c: *C, t: ty.Ty, ptr: V, op: g.Operand, aligned: bool) !voi
     try moveVolatile(c, ptr, base, info, aligned);
 }
 
-pub fn reserve(c: *C, info: layout.Layout) !V {
+pub fn reserve(c: *C, info: layout.Extent) !V {
     if (info.metadata != .none) return error.GapUnsizedLocal;
     if (info.size > std.math.maxInt(u24)) return error.FrameTooLarge;
     // A borrow of a zero-sized value still needs an address.

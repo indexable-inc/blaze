@@ -65,6 +65,8 @@ pub const Options = struct {
     deps: []const Dependency = &.{},
     prelude: ?Def = null,
     libraries: []const *const Crate = &.{},
+    /// Built with `--test`: its `main` runs its tests.
+    harness: bool = false,
     /// Threads that read and parse this crate's files ahead of its walk.
     queue: ?*files_mod.Queue = null,
     cfg: @import("cfg.zig").Set = .{},
@@ -163,6 +165,8 @@ pub const Crate = struct {
     issues: List(defs.Fault) = .empty,
     builtins: builtin.State = .{},
     direct: Map(ids.Span, Def) = .empty,
+    /// The `main` that runs the tests.
+    harness: Def = .none,
     outputs: Map(Place, Place) = .empty,
     /// The keys of `outputs`. Nearly every node is asked about, and hardly any has one.
     called: defs.Inactive = .empty,
@@ -211,7 +215,7 @@ pub const Crate = struct {
         return error.NoSource;
     }
 
-    fn borrow(c: *Crate, other: *const Crate) !void {
+    pub fn borrow(c: *Crate, other: *const Crate) !void {
         if (other.symbols != c.symbols or other.options.id == c.options.id) return error.InvalidDependency;
         const id = @backingInt(other.options.id);
         if (id < c.foreign.items.len) if (c.foreign.items[id]) |prev| {
@@ -233,8 +237,7 @@ pub const Crate = struct {
 
     /// Whether the impls of `other` count here: it is this crate, one that it uses, or a library.
     pub fn sees(c: *const Crate, other: ids.Crate) bool {
-        const i = @backingInt(other);
-        if (other == c.options.id or (i < c.loaded.items.len and c.loaded.items[i])) return true;
+        if (c.loads(other)) return true;
         for (c.options.libraries) |lib| if (lib.options.id == other) return true;
         return false;
     }
@@ -242,7 +245,12 @@ pub const Crate = struct {
     /// Whether rustc would load the crate of `d` here. One session holds the crates of many programs, and their
     /// impls for `[T]` or `str` are all in one index: a crate without `alloc` has no `to_vec`.
     pub fn links(c: *const Crate, d: Def) bool {
-        return d.owner() == c.options.id or (d.crate < c.loaded.items.len and c.loaded.items[d.crate]);
+        return c.loads(d.owner());
+    }
+
+    pub fn loads(c: *const Crate, other: ids.Crate) bool {
+        const i = @backingInt(other);
+        return other == c.options.id or (i < c.loaded.items.len and c.loaded.items[i]);
     }
 
     pub fn externalCrate(c: *Crate, name: Symbol) !?Def {
@@ -331,12 +339,17 @@ pub const Crate = struct {
     /// The feature that this crate must enable to use the item, and has not.
     pub fn needs(c: *const Crate, item: Def) ?Symbol {
         if (item.owner() == c.options.id) return null;
+        const feature = c.unstable(item) orelse return null;
+        return if (c.enables(feature)) null else feature;
+    }
+    /// The feature that the item is behind, enabled or not.
+    fn unstable(c: *const Crate, item: Def) ?Symbol {
         const h = c.home(item);
         var d = item;
         while (d != Def.none) : (d = h.column(d, .parent)) switch (h.metadata.items[d.index].stability) {
             .inherited => {},
             .stable => return null,
-            .unstable => |feature| return if (c.enables(feature)) null else feature,
+            .unstable => |feature| return feature,
         };
         return null;
     }
@@ -692,11 +705,28 @@ pub const Crate = struct {
             if (in_constant) .constant_local else .outer_local
         else
             .unresolved_path;
-        // The first segment that names nothing.
-        var last: usize = 0;
-        if (code == .unresolved_path) while (last + 1 < seg.len and c.table.resolve(scope_id, .types, seg[0 .. last + 1], begin) != null) : (last += 1) {};
-        try c.fault(p, code, c.text(seg[last]));
+        if (code == .unresolved_path and seg.len > 1 and ns != .macros) {
+            const lost = c.absent(scope_id, seg, begin);
+            if (lost.unstable) {
+                const whole = try c.a.alloc(Str, seg.len);
+                for (whole, seg) |*text_, s| text_.* = c.text(s);
+                try c.fault(p, .unresolved_unstable, try std.mem.join(c.a, "::", whole));
+            } else try c.fault(p, code, c.text(seg[lost.at]));
+            return .{ .res = .err };
+        }
+        try c.fault(p, code, c.text(seg[0]));
         return .{ .res = .err };
+    }
+    /// The first segment of an unresolved path that is not there, and whether the module before it is another crate's
+    /// and unstable.
+    fn absent(c: *Crate, scope_id: Def, seg: []const Symbol, begin: imports.Start) struct { at: usize, unstable: bool = false } {
+        var n = seg.len - 1;
+        while (n != 0) : (n -= 1) {
+            const r = c.table.resolve(scope_id, .types, seg[0..n], begin) orelse continue;
+            if (r.unresolved != 0 or r.res != .def) continue;
+            return .{ .at = n, .unstable = r.res.def.owner() != c.options.id and c.unstable(r.res.def) != null };
+        }
+        return .{ .at = 0 };
     }
     pub fn add(c: *Crate, r: defs.Row, m: attrs_mod.Attrs) !Def {
         const d = try Def.init(c.options.id, @intCast(c.rows.len));
@@ -1131,4 +1161,48 @@ test "rust.names a printed path replaces only the directory it stands for" {
     const own = try (Printed{ .dir = "/a/app", .as = "" }).file(t.allocator, "/a/app/src/main.rs");
     defer t.allocator.free(own);
     try t.expectEqualStrings("src/main.rs", own);
+}
+
+test "rust.names an unresolved path names the segment that is not there, and an unstable module of another crate" {
+    const t = std.testing;
+    const fixture = struct {
+        fn read(_: A, file: Str) !Str {
+            if (std.mem.eql(u8, file, "provider")) return "#[unstable(feature = \"inner\", issue = \"none\")] pub mod inner { pub fn here() {} #[stable(feature = \"x\", since = \"1\")] pub mod kept {} } pub mod open {}";
+            return
+            \\#![feature(inner)]
+            \\mod own { pub mod deep {} }
+            \\fn a() { provider::inner::here(); }
+            \\fn b() { provider::inner::gone(); }
+            \\fn c() { provider::inner::kept::gone(); }
+            \\fn d() { provider::open::gone(); }
+            \\fn e() { own::deep::gone(); }
+            \\fn f() { own::lost::gone(); }
+            \\fn g() { lost::gone(); }
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(Symbols);
+    try syms.init(a);
+    const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "provider", .file = "provider", .read = fixture.read, .edition = .rust2021 });
+    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = "client", .read = fixture.read, .edition = .rust2021, .deps = &.{.{ .name = "provider", .crate = &lib }} });
+    const want = [_]struct { defs.Code, Str }{
+        .{ .unresolved_unstable, "provider::inner::gone" },
+        .{ .unresolved_path, "gone" },
+        .{ .unresolved_path, "gone" },
+        .{ .unresolved_path, "gone" },
+        .{ .unresolved_path, "lost" },
+        .{ .unresolved_path, "lost" },
+    };
+    var found: usize = 0;
+    for (c.faults()) |f| {
+        if (f.code != .unresolved_path and f.code != .unresolved_unstable) continue;
+        errdefer std.debug.print("{d}: {t} {s}\n", .{ found, f.code, f.text });
+        try t.expectEqual(want[found][0], f.code);
+        try t.expectEqualStrings(want[found][1], f.text);
+        found += 1;
+    }
+    try t.expectEqual(want.len, found);
 }

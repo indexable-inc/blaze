@@ -963,6 +963,11 @@ const Builder = struct {
                         if (l.else_.unwrap()) |other| {
                             try pattern.letElse(s, l.pat, l.init.unwrap() orelse return error.MissingInitializer, other, at);
                         } else {
+                            // No value has the type, which still has to be well formed. It need not have a size, and a local's must.
+                            if (l.init == .none and !s.simple(l.pat) and s.annotations.patterns.contains(l.pat)) {
+                                const ptr = try s.ts.make(.{ .ptr = .{ .ty = s.t.pat_ty[@backingInt(l.pat)], .mutability = .not } });
+                                try s.ascribe(l.pat, try s.project(.of(try s.local(ptr, false, .empty, at)), .deref), at);
+                            }
                             if (s.h.pats[@backingInt(l.pat)] == .wild) {
                                 if (l.init.unwrap()) |init| {
                                     // `_` looks at a place without a read or a move.

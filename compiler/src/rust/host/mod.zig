@@ -54,9 +54,55 @@ pub const Output = struct {
 /// toolchain, and start nothing else.
 pub const Program = struct { library: ?S = null, tools: ?tool_broker.Tools = null };
 
+/// What one run may use. No answer depends on them, and none of a run that met one is stored: so they are in no key.
+pub const Limits = struct {
+    /// Seconds of the processor, of a program and of each that it starts.
+    cpu: u64,
+    /// Bytes of one written file.
+    file: u64 = 64 << 20,
+    /// Seconds of the clock without the time that tools take, and with it. They only end a run that waits for ever: on
+    /// a loaded machine, probes that need one second of the processor took more than five.
+    wall: u64,
+    all: u64,
+    /// Resident bytes. The worker waits until the Mac has as many.
+    memory: u64 = 256 << 20,
+
+    pub const library: Limits = .{ .cpu = 5, .wall = 5, .all = 900 };
+    /// Generators such as those of cranelift need tens of seconds of the processor, and a script that builds a compiler
+    /// from C++ waits for its tools for half an hour.
+    pub const program: Limits = .{ .cpu = 120, .wall = 180, .all = 3600 };
+    /// wasm_bindgen takes 231 MB for web-sys as leptos has it, the most of the crates that were measured.
+    pub const macros: Limits = .{ .cpu = 120, .wall = 180, .all = 3600, .memory = 512 << 20 };
+    /// Has room for one large source file.
+    pub const tool: Limits = .{ .cpu = 600, .file = 1 << 30, .wall = 600, .all = 600, .memory = 4 << 30 };
+
+    /// The worker's first argument.
+    pub fn text(l: Limits, a: A) !S {
+        return std.fmt.allocPrint(a, "{d},{d},{d},{d},{d}", .{ l.cpu, l.file, l.wall * std.time.ns_per_s, l.all * std.time.ns_per_s, l.memory });
+    }
+
+    /// The limit that ended a run, with its size. Null when none did.
+    pub fn met(l: Limits, a: A, term: std.process.Child.Term) !?S {
+        return switch (term) {
+            .exited => |code| switch (code) {
+                73 => try std.fmt.allocPrint(a, "the limit of {d} s of the clock ({d} s with its tools)", .{ l.wall, l.all }),
+                74 => try std.fmt.allocPrint(a, "the limit of {d} MiB of memory", .{l.memory >> 20}),
+                75 => "this Mac had no room for more processes or memory",
+                76 => "the limit of 16 processes",
+                78 => try std.fmt.allocPrint(a, "the limit of {d} s of the processor", .{l.cpu}),
+                79 => try std.fmt.allocPrint(a, "the limit of {d} MiB for one file", .{l.file >> 20}),
+                else => null,
+            },
+            else => null,
+        };
+    }
+};
+
 pub const Runner = struct {
     io: std.Io,
     worker: S,
+    /// Null for those of `program`, or of a library without one.
+    limits: ?Limits = null,
     diagnostic: S = "",
     reads: []const S = &.{},
     program: ?Program = null,
@@ -115,12 +161,14 @@ pub const Runner = struct {
         self.asked = &.{};
         self.missing = &.{};
         var args: std.ArrayList(S) = .empty;
-        for ([_]S{ self.worker, image, source, out }) |path| {
+        const limits = self.limits orelse if (self.program != null) Limits.program else Limits.library;
+        for ([_]S{ self.worker, image, source, out }, 0..) |path, i| {
             self.diagnostic = path;
             if (path.len < 2 or !std.fs.path.isAbsolute(path) or std.mem.findScalar(u8, path, 0) != null) return error.InvalidHostPath;
             const real = try std.Io.Dir.cwd().realPathFileAlloc(self.io, path, a);
             if (!std.mem.eql(u8, path, real)) return error.NonCanonicalHostPath;
             try args.append(a, path);
+            if (i == 0 and builtin.os.tag == .macos) try args.append(a, try limits.text(a));
         }
         if (self.program) |program| {
             if (builtin.os.tag != .macos) return error.UnsupportedHostProgram;
@@ -179,6 +227,7 @@ pub const Runner = struct {
             .exited => |code| try std.fmt.allocPrint(a, "it said nothing and ended with status {d}", .{code}),
             else => "",
         };
+        if (try limits.met(a, result.term)) |limit| self.diagnostic = limit;
         ended(result.term) catch |err| {
             if (err == error.HostGuestFailed) try self.lacks(a);
             return err;
@@ -192,12 +241,13 @@ pub const Runner = struct {
             .exited => |code| switch (code) {
                 0 => {},
                 71 => return error.HostSupervisorFailed,
-                73 => return error.HostTimeExceeded,
+                73, 78 => return error.HostTimeExceeded,
                 74 => return error.HostMemoryExceeded,
                 // Other work on this machine left no room for the guest's probes. A later run can succeed.
                 75 => return error.HostMachineBusy,
                 76 => return error.HostProcessesExceeded,
                 77 => return error.HostToolKilled,
+                79 => return error.HostFileSizeExceeded,
                 else => return error.HostGuestFailed,
             },
             else => return error.HostSupervisorFailed,
@@ -267,6 +317,7 @@ test {}
 pub const Cache = @import("cache.zig").Cache;
 pub const Final = @import("cache.zig").Final;
 pub const Image = @import("cache.zig").Image;
+pub const Published = @import("cache.zig").Published;
 pub const tool_broker = @import("tool_broker.zig");
 pub const probes = @import("probes.zig");
 pub const libraries = @import("libraries.zig");

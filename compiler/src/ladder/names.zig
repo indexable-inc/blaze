@@ -26,7 +26,7 @@ const ledger = @import("ledger.zig");
 const Keys = @import("keys.zig").Keys;
 const defs = @import("../rust/names/defs.zig");
 const Rung = @import("mod.zig").Rung;
-const here = @import("mod.zig").here;
+const Options = @import("mod.zig").Options;
 const Team = @import("../fast/team.zig").Team;
 pub const Package = struct {
     root: []const u8,
@@ -120,6 +120,7 @@ pub const Result = struct {
     inputs: u64 = 0,
     /// See `ledger.Root`.
     without: S = "",
+    needs: ledger.Needs = .initFill(&.{}),
     peak: u64 = 0,
     /// Where a scoring worker says which rung it is on.
     slot: ?*parts.Slot = null,
@@ -381,7 +382,24 @@ const Lane = struct {
         r.enter(.names);
         r.graph_ns = p.graph_ns;
         r.graph_instructions = p.graph_instructions;
-        for (p.front.libraries) |lib| try r.waits(keep, lib.options.name, lib, null, false);
+        if (l.library) |library| {
+            const plan = &library.plan.?;
+            const starved = try wanting(a, plan);
+            const lacks = try lacking(a, plan);
+            var names_needed: std.ArrayList(S) = .empty;
+            for (plan.units, plan.built, 0..) |unit, built, i| {
+                const c = built orelse continue;
+                // `core` alone for a crate that asks for no more.
+                const loaded = for (p.plan.built) |user| {
+                    if (user) |u| if (u.loads(c.options.id)) break true;
+                } else false;
+                if (!loaded) continue;
+                try names_needed.append(keep, try keep.dupe(u8, path.basename(unit.package.dir)));
+                if (!starved[i]) try r.waits(keep, unit.package.name, c, lacks[i], plan.missingOutput(i));
+            }
+            r.needs.set(.sysroot, names_needed.items);
+        } else for (p.front.libraries) |lib| try r.waits(keep, lib.options.name, lib, null, false);
+        r.needs.set(.corpus, try packagesOf(keep, &p.plan, pkg.root));
         const starved = try wanting(a, &p.plan);
         const lacks = try lacking(a, &p.plan);
         for (p.plan.built, 0..) |built, i| {
@@ -507,6 +525,18 @@ const Requests = struct {
     }
 };
 
+/// The packages of a plan by the names that they have in a ledger, without the one in `root`.
+fn packagesOf(keep: A, plan: *const Plan, root: S) ![]const S {
+    var found: std.StringArrayHashMapUnmanaged(void) = .empty;
+    const own = path.basename(root);
+    for (plan.units, plan.built) |unit, built| {
+        const name = path.basename(unit.package.dir);
+        if (built == null or std.mem.eql(u8, name, own) or found.contains(name)) continue;
+        try found.put(keep, try keep.dupe(u8, name), {});
+    }
+    return found.keys();
+}
+
 /// The crates that need one without its script's output. Their faults may be for want of it, and
 /// that crate has a row, so they are not named as a cause.
 fn wanting(a: A, plan: *const Plan) ![]const bool {
@@ -545,7 +575,7 @@ const Lack = struct {
 
 fn missesName(f: defs.Fault) bool {
     return switch (f.code) {
-        .unresolved_import, .unresolved_path, .unresolved_macro => true,
+        .unresolved_import, .unresolved_path, .unresolved_unstable, .unresolved_macro => true,
         .syntax, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .lifetime_name, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate, .missing_library, .gap => false,
     };
 }
@@ -613,10 +643,6 @@ const Batch = struct {
     }
 };
 
-pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, jobs: u32, unlocked: bool, target: S, failures: bool, w: *Io.Writer) !u8 {
-    return runStage(a, io, roots, top, names_root, jobs, unlocked, target, .names, failures, w);
-}
-
 const parts = @import("parts.zig");
 const stored = @import("stored.zig");
 const Budget = @import("../fast/budget.zig").Budget;
@@ -632,13 +658,9 @@ const project = @import("../project/package.zig");
 pub const Stage = enum { names, items, bodies, flow, code, twice };
 const S = []const u8;
 
-pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, target: S, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
-    return execute(io, roots, top, boundary, jobs, unlocked, target, stage, failures, w, null, null);
-}
-
-/// See stored.zig. `store` is the directory with the files, which a second run finds full.
-pub fn runStored(io: Io, roots: []const S, top: usize, jobs: u32, target: S, store: S, w: *Io.Writer) !u8 {
-    return execute(io, roots, top, null, jobs, true, target, .code, false, w, null, store);
+/// With `opts.stored` see stored.zig: the directory with the files, which a second run finds full.
+pub fn runStage(_: A, io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer) !u8 {
+    return execute(io, roots, opts, stage, w, null);
 }
 
 /// Scores what a parent asked for in `dir`.
@@ -651,7 +673,7 @@ pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, target: S)
     }
     var buffer: [512]u8 = undefined;
     var discard = Io.Writer.Discarding.init(&buffer);
-    _ = try execute(io, &.{corpus}, 0, null, jobs, true, target, stage, false, &discard.writer, &part, null);
+    _ = try execute(io, &.{corpus}, .{ .top = 0, .jobs = jobs, .unlocked = true, .target = target }, stage, &discard.writer, &part);
     if (part.failed) |err| return err;
     return 0;
 }
@@ -667,7 +689,7 @@ pub fn covers(stage: Stage, rung: Rung) bool {
         .bodies => .bodies,
         .flow => .flow,
         .code => .code,
-        .run, .reject => return false,
+        .run, .reject, .tests => return false,
     };
     return @backingInt(stage) >= @backingInt(first);
 }
@@ -692,13 +714,21 @@ pub fn ranked(a: A, io: Io, dir: S, limit: usize, packages: *std.ArrayList(Packa
 
 fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result) !void {
     if (r.failed) |err| try r.whole(a, if (r.graph_ns == 0) .graph else .names, .of(.of(err)), @errorName(err));
-    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak, .inputs = r.inputs, .without = r.without, .class = r.class };
+    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak, .inputs = r.inputs, .without = r.without, .needs = r.needs, .class = r.class };
     if (r.refuses) {
         // A gap can be why the source got there.
         root.class = for (r.rows.bad.items) |row| {
             if (row.mark == .gap and (row.rung == .graph or row.rung == .names)) break r.class;
         } else .source;
     }
+    // Such a name can also be there once a gap is closed or a script has run, and then other rows say so.
+    var toolchain = false;
+    for (r.rows.bad.items) |row| {
+        if (row.rung != .graph and row.rung != .names) continue;
+        toolchain = std.mem.startsWith(u8, row.reason, @tagName(defs.Code.unresolved_unstable) ++ ": ");
+        if (!toolchain) break;
+    }
+    if (toolchain and group == .corpus) root.class = .toolchain;
     root.cells.set(.graph, .{ .measured = true, .done = @intFromBool(r.graph_ns != 0), .total = 1, .ns = r.graph_ns, .instructions = r.graph_instructions });
     if (r.ns != 0) for (std.enums.values(Rung)) |rung| {
         if (!covers(part.stage, rung)) continue;
@@ -711,7 +741,7 @@ fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result
             .bodies => .{ .measured = true, .done = r.bodies.done(), .total = r.bodies.total(), .ns = r.bodies.ns, .instructions = r.bodies.instructions },
             .flow => .{ .measured = true, .done = r.flow.done(), .total = r.flow.total(), .ns = r.flow.ns, .instructions = r.flow.instructions },
             .code => .{ .measured = true, .done = r.code.stats.count, .total = r.code.total, .ns = r.code.ns, .instructions = r.code.instructions },
-            .run, .reject => unreachable,
+            .run, .reject, .tests => unreachable,
         });
     };
     const shown = @import("../rust/paths.zig").shown;
@@ -720,7 +750,8 @@ fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result
     try part.record(group, &root);
 }
 
-fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, target: S, stage: Stage, failures: bool, w: *Io.Writer, part: ?*parts.Part, store: ?S) !u8 {
+fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer, part: ?*parts.Part) !u8 {
+    const target = opts.target;
     if (roots.len == 0) return error.EmptyCorpus;
     var budget = Budget.init(std.heap.smp_allocator, 6_000_000_000);
     const backing = budget.allocator();
@@ -737,8 +768,9 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             corpus = dir;
         } else if (try ranked(a, io, dir, std.math.maxInt(usize), &packages)) corpus = dir;
     }
+    if (opts.corpus != null and corpus != null) return error.TwoCorpora;
     const explicit = roots[0 .. roots.len - @as(usize, @intFromBool(corpus != null))];
-    var base: ?S = if (boundary) |dir| try Io.Dir.cwd().realPathFileAlloc(io, dir, a) else null;
+    var base: ?S = if (opts.names_root) |dir| try Io.Dir.cwd().realPathFileAlloc(io, dir, a) else null;
     if (base == null and explicit.len != 0) {
         const dir = try Io.Dir.cwd().realPathFileAlloc(io, explicit[0], a);
         if (try isVendored(a, io, dir)) base = dir else if (path.dirname(dir)) |parent| {
@@ -748,10 +780,10 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     const vendored = if (base) |dir| try isVendored(a, io, dir) else false;
     const started = now();
     // Tests score only what they wrote.
-    const dir_scripts: ?S = corpus orelse if (@import("builtin").is_test) null else try files.corpus(a);
+    const home: ?S = corpus orelse opts.corpus orelse if (@import("builtin").is_test) null else try files.corpus(a);
     var base_library: ?*Library = null;
     var known: []const ?[]const u64 = &.{};
-    const lease = try pool.acquirePool(io, jobs);
+    const lease = try pool.acquirePool(io, opts.jobs);
     defer lease.release();
     const whole: Team = .{ .pool = lease.pool };
     if (part) |p| {
@@ -762,7 +794,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     if (vendored or !@import("builtin").is_test) {
         const dir = if (vendored) base.? else try session_mod.pinned(a);
         const library = try a.create(Library);
-        library.* = try .open(a, backing, io, dir, .{ .target = target }, dir_scripts, lease.pool);
+        library.* = try .open(a, backing, io, dir, .{ .target = target }, home, lease.pool);
         base_library = library;
         defer {
             if (library.db) |db| @import("../rust/mod.zig").body.stored.dismiss(db);
@@ -784,14 +816,21 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         @memset(results, .{});
         // By unit: the crates that are not whole among those it needs, and itself.
         const broken = try a.alloc(std.bit_set.DynamicBitSetUnmanaged, units.len);
+        // By unit: all that it needs, and itself.
+        const reached = try a.alloc(std.bit_set.DynamicBitSetUnmanaged, units.len);
         const starved = try wanting(a, plan);
         const lacks = try lacking(a, plan);
         for (units, 0..) |unit, index| {
             broken[index] = try .initEmpty(a, units.len);
+            reached[index] = try .initEmpty(a, units.len);
             const c = plan.built[index] orelse continue;
             const elapsed = plan.ns[index];
             const missing = plan.missingOutput(index);
-            for (unit.dependencies) |dep| broken[index].setUnion(broken[dep.unit]);
+            for (unit.dependencies) |dep| {
+                broken[index].setUnion(broken[dep.unit]);
+                reached[index].setUnion(reached[dep.unit]);
+            }
+            defer reached[index].set(index);
             broken[index].setValue(index, missing or c.faults().len != 0 or c.total != c.resolved);
             const selected = requested.remove(unit.package.dir);
             if (!all and !selected) continue;
@@ -804,9 +843,13 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             r.bytes = c.bytes;
             r.resolved = c.resolved;
             r.total = c.total;
+            const needs = try a.alloc(S, reached[index].count());
+            var each = reached[index].iterator(.{});
+            for (needs) |*name| name.* = path.basename(units[each.next().?].package.dir);
+            r.needs.set(.sysroot, needs);
             if (missing) try r.whole(a, .names, .gap, no_outputs);
-            var needs = broken[index].iterator(.{});
-            while (needs.next()) |i| if (i != index and !starved[i]) {
+            var unwhole = broken[index].iterator(.{});
+            while (unwhole.next()) |i| if (i != index and !starved[i]) {
                 try r.waits(a, units[i].package.name, plan.built[i].?, lacks[i], plan.missingOutput(i));
             };
             r.show_sites = part == null and (stage == .items or stage == .names);
@@ -839,16 +882,21 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             r.instructions = library.names_instructions / sys.len;
             try record(a, part.?, .sysroot, pkg, r);
         };
-        if (vendored and corpus == null) return items.summarize(a, pkgs.items, sys, now() - started, if (stage == .names) 1 else whole.size(), stage, true, false, budget.exceeded(), top, failures, w);
+        if (vendored and corpus == null) return items.summarize(a, pkgs.items, sys, now() - started, if (stage == .names) 1 else whole.size(), stage, true, false, budget.exceeded(), opts.top, opts.failures, w);
     }
     if (corpus == null) for (roots) |root| {
         try collect(a, io, root, &packages);
     };
     if (part) |p| p.slots[0].end();
     if (packages.items.len == 0) return if (part != null) 0 else error.EmptyCorpus;
-    if (corpus == null) if (dir_scripts) |home| {
+    const dir = home orelse try files.corpus(a);
+    // Where the sources really lie: that is in the keys of their outputs, and a copy of the store links to them.
+    const src = Io.Dir.cwd().realPathFileAlloc(io, try path.join(a, &.{ dir, "src" }), a) catch |err| switch (err) {
+        error.FileNotFound => if (opts.corpus == null) try path.join(a, &.{ dir, "src" }) else return error.CorpusWithoutSources,
+        else => return err,
+    };
+    if (corpus == null) if (home != null) {
         // A published crate reads its dependencies, which lie beside it.
-        const src = try path.join(a, &.{ home, "src" });
         for (packages.items) |*pkg| if ((files.Reader{ .io = io, .roots = &.{src} }).contains(pkg.root)) {
             pkg.base = src;
         };
@@ -863,22 +911,21 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         const from = if (b) |own| own.allocator() else backing;
         lane.* = .{ .stage = stage, .target = target, .part = part, .budget = b, .scratch = .init(from), .keep = .init(from), .outputs = .init(from), .registry = .init(from) };
     }
-    const dir = corpus orelse try files.corpus(a);
     var shared: ?Shared = if (base_library != null and packages.items.len != 1) try .init(a, io, &base_library.?.front, .within(try @import("../accel/platform.zig").available(io))) else null;
     defer if (shared) |*s| s.deinit();
-    var files_of: ?stored.Store = if (store) |at| try .init(a, io, at, base_library.?.front.crates.items, &budget, w) else null;
+    var files_of: ?stored.Store = if (opts.stored) |at| try .init(a, io, at, base_library.?.front.crates.items, &budget, w) else null;
     for (lanes, 0..) |*lane, i| {
         lane.store = if (files_of) |*x| x else null;
-        lane.unlocked = unlocked;
+        lane.unlocked = opts.unlocked or opts.stored != null;
         // One package runs on the calling thread, so it may use the pool itself.
         lane.team = if (packages.items.len == 1) whole else .{};
         lane.library = base_library;
         lane.keys = known;
         if (shared) |*s| lane.held = .{ .shared = s, .wait = if (part) |p| &p.slots[i].wait else null };
-        if (dir_scripts) |home| lane.scripts = try Replay.open(lane.outputs.allocator(), io, home, null);
-        lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = if (corpus != null) packages.items[0].base else try path.join(a, &.{ dir, "src" }), .index_dir = try path.join(a, &.{ dir, "index" }) };
+        if (home) |at| lane.scripts = try Replay.open(lane.outputs.allocator(), io, at, null);
+        lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = src, .index_dir = try path.join(a, &.{ dir, "index" }) };
     }
-    if (dir_scripts != null and lanes[0].scripts == null) try w.writeAll("no build script outputs with the keys of this source, so their crates are blocked; run: zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus\n");
+    if (home != null and lanes[0].scripts == null) try w.writeAll("no build script outputs with the keys of this source, so their crates are blocked; run: zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus\n");
     defer for (lanes) |*lane| {
         if (lane.held) |*h| h.deinit();
         if (lane.scripts) |*replay| replay.close();
@@ -898,7 +945,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         for (packages.items, results) |pkg, r| if (r.failed) |err| try w.print("stored: {s} was not made: {t}\n", .{ path.basename(pkg.root), err });
         return x.end();
     }
-    return items.summarize(a, packages.items, results, elapsed, lanes.len, stage, true, corpus != null, budget.exceeded(), top, failures, w);
+    return items.summarize(a, packages.items, results, elapsed, lanes.len, stage, true, corpus != null, budget.exceeded(), opts.top, opts.failures, w);
 }
 
 test "rust.builtin compile errors of a root and of its dependencies request one docs.rs replan" {
@@ -936,7 +983,7 @@ test "rust.builtin compile errors of a root and of its dependencies request one 
     try tmp.dir.writeFile(t.io, .{ .sub_path = "index/first", .data = "{\"name\":\"first\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{\"extra\":[]},\"yanked\":false}\n" });
     var out = Io.Writer.Allocating.init(a);
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    try t.expectEqual(1, try run(a, t.io, &.{base}, 10, null, 1, true, here, true, &out.writer));
+    try t.expectEqual(1, try runStage(a, t.io, &.{base}, .{ .top = 10, .jobs = 1, .unlocked = true, .failures = true }, .names, &out.writer));
     try t.expect(std.mem.indexOf(u8, out.written(), "docs.rs features: 4 roots retried, 1 still blocked by compile_error") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "first-1.0.0 (docs.rs): resolved") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "fourth-1.0.0 (docs.rs): resolved") != null);
@@ -1004,14 +1051,14 @@ test "rust.session directory and explicit workspace select the same dependency c
     for ([_]?S{ null, root }) |boundary| {
         var out = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("{s}", .{out.written()});
-        try t.expectEqual(0, try runStage(a, t.io, &.{root}, 5, boundary, 1, false, here, .items, true, &out.writer));
+        try t.expectEqual(0, try runStage(a, t.io, &.{root}, .{ .top = 5, .jobs = 1, .names_root = boundary, .failures = true }, .items, &out.writer));
         try t.expect(std.mem.indexOf(u8, out.written(), "items: 2/2 crates complete, 4/4 known definitions answered") != null);
     }
     // A crate that waits says for whom and why, in the words of that crate's own row.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=Absent;" });
     var waits = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{waits.written()});
-    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, here, .items, true, &waits.writer));
+    try t.expectEqual(1, try runStage(a, t.io, &.{root}, .{ .top = 5, .jobs = 1, .failures = true }, .items, &waits.writer));
     for ([_]S{ "unresolved_path: Absent", "blocked items refused name", "blocked names blocked by names: unresolved_path: Absent  leaf  ", "leaf" ++ std.fs.path.sep_str ++ "src" ++ std.fs.path.sep_str ++ "lib.rs:1: pub type T=Absent;" }) |text|
         try t.expect(std.mem.indexOf(u8, waits.written(), text) != null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=u8;" });
@@ -1024,14 +1071,14 @@ test "rust.session directory and explicit workspace select the same dependency c
     try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=extra::Absent;" });
     var starved = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{starved.written()});
-    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, here, .names, true, &starved.writer));
+    try t.expectEqual(1, try runStage(a, t.io, &.{root}, .{ .top = 5, .jobs = 1, .failures = true }, .names, &starved.writer));
     try t.expect(std.mem.indexOf(u8, starved.written(), "blocked by names: gap: build outputs") != null);
     try t.expect(std.mem.indexOf(u8, starved.written(), "blocked by names: unresolved_path") == null);
     // A script gives its own crate cfgs and variables too.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "extra/src/lib.rs", .data = "#[rustc_builtin_macro(compile_error)] macro_rules! stop {()=>{}} #[rustc_builtin_macro(env)] macro_rules! env {()=>{}} #[cfg(not(made))] stop!(\"no backend\"); const X: &str = env!(\"MADE\");" });
     var unmade = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{unmade.written()});
-    try t.expectEqual(1, try runStage(a, t.io, &.{try path.join(a, &.{ root, "extra" })}, 5, null, 1, false, here, .names, true, &unmade.writer));
+    try t.expectEqual(1, try runStage(a, t.io, &.{try path.join(a, &.{ root, "extra" })}, .{ .top = 5, .jobs = 1, .failures = true }, .names, &unmade.writer));
     try t.expect(std.mem.indexOf(u8, unmade.written(), "2 blocked by names: gap: build outputs") != null);
     try tmp.dir.deleteFile(t.io, "extra/build.rs");
     // A macro without output can hold the name that `leaf` or its user does not find. The gap is the cause.
@@ -1041,12 +1088,12 @@ test "rust.session directory and explicit workspace select the same dependency c
         try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = texts[1] });
         var short = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("{s}", .{short.written()});
-        try t.expectEqual(1, try runStage(a, t.io, &.{try path.join(a, &.{ root, "leaf" })}, 5, null, 1, false, here, .names, true, &short.writer));
+        try t.expectEqual(1, try runStage(a, t.io, &.{try path.join(a, &.{ root, "leaf" })}, .{ .top = 5, .jobs = 1, .failures = true }, .names, &short.writer));
         try t.expect(std.mem.indexOf(u8, short.written(), "blocked by names: gap: make") != null);
         try t.expect(std.mem.indexOf(u8, short.written(), "unresolved_path") == null);
     }
     for ([_]S{ "extra", "leaf" }) |dir| try tmp.dir.writeFile(t.io, .{ .sub_path = try path.join(a, &.{ dir, "src/lib.rs" }), .data = "" });
     var bad = Io.Writer.Allocating.init(a);
-    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, here, .names, false, &bad.writer));
+    try t.expectEqual(1, try runStage(a, t.io, &.{root}, .{ .top = 5, .jobs = 1 }, .names, &bad.writer));
     try t.expect(std.mem.indexOf(u8, bad.written(), "lib.rs byte 10  ") != null);
 }

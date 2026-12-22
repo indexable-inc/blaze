@@ -126,7 +126,7 @@ test "rust.code drop glue observes fields and mutates the original pointee" {
     const item = try ts.make(.{ .fn_def = .{ .def = .fromRaw(6), .args = .no_args } });
     const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(&.{ .of(.ty, receiver), .of(.ty, .unit) }), .abi = .empty, .flags = .{} } });
     var records: calls.records_api.Table = .{};
-    try records.put(a, record, .{ .info = try layout.record(a, &.{ layout.pointer(false, .none), layout.primitive(.u64) }, .{ .c = true }), .fields = &.{ ptr, word }, .c = true });
+    try records.put(a, record, .{ .info = try layout.held(a, try layout.record(a, &.{ layout.pointer(false, .none), layout.primitive(.u64) }, .{ .c = true })), .fields = &.{ ptr, word }, .c = true });
     var caller = try native.parse(a, "2 u64 u64 u64 u64 u64; 3 copy 1; 4 copy 2; goto 1; 0 copy 1; ret");
     const locals = try a.dupe(g.LocalInfo, caller.locals);
     caller.locals = locals;

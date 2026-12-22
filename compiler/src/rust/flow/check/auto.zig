@@ -204,17 +204,18 @@ pub fn Auto(comptime Q: type) type {
             for (try s.q.predicates(found.def)) |p| switch (s.ts.get(p)) {
                 .is_trait => |v| {
                     if (outlives.indifferent(s.q.langOf(v.trait))) continue;
-                    const inner = try fold.eraseVague(s.ts, try fold.subst(s.ts, v.args, args));
-                    if (v.regions != 0 or !try s.anyway(v.trait, inner, depth)) return .refused;
+                    // What holds whatever the lifetimes are holds for each that a binder names.
+                    const inner = try fold.eraseVague(s.ts, try s.unbound(try fold.subst(s.ts, v.args, args), v.regions));
+                    if (!try s.anyway(v.trait, inner, depth)) return .refused;
                 },
                 // A parameter that only the value fixes takes whatever lifetimes the value has.
                 .is_projection => |v| {
                     _ = try seen.visit(v.term.term());
-                    if (v.regions != 0) return .refused;
-                    if (!seen.sensitive or !outlives.mentions(s.ts, try fold.subst(s.ts, p, args))) continue;
+                    // One value for each lifetime of a binder can name none.
+                    if (v.regions == 0 and (!seen.sensitive or !outlives.mentions(s.ts, try fold.subst(s.ts, p, args)))) continue;
                     // The solver found it equal up to lifetimes, so one side without any is enough.
                     var worth: Plain = .{ .s = s, .depth = depth };
-                    const term = try worth.visit(try fold.erase(s.ts, try fold.subst(s.ts, v.term.term(), args)));
+                    const term = try worth.visit(try fold.erase(s.ts, try s.unbound(try fold.subst(s.ts, v.term.term(), args), v.regions)));
                     if (worth.lost or outlives.mentions(s.ts, term)) return .refused;
                 },
                 .const_has_type => {},
@@ -230,6 +231,12 @@ pub fn Auto(comptime Q: type) type {
             return .{ .impl = .{ .def = found.def, .args = args } };
         }
 
+        fn unbound(s: S, t: T, regions: u32) !T {
+            if (regions == 0) return t;
+            const binder = try s.a.alloc(ty.Arg, regions);
+            @memset(binder, .of(.region, .re_erased));
+            return fold.open(s.ts, t, try s.ts.list(binder));
+        }
         fn each(s: S, tr: Def, list: T, depth: usize) !bool {
             for (s.ts.items(list)) |arg| if (arg.sort == .ty and !try s.holds(tr, try fold.erase(s.ts, arg.term()), depth)) return false;
             return true;
@@ -273,6 +280,21 @@ pub fn Auto(comptime Q: type) type {
             return inside.holds(tr, try fold.erase(s.ts, try fold.subst(s.ts, try s.q.revealed(v.def), args)), depth);
         }
 
+        /// Whether a bound in scope for any lifetimes gives an item without its value: `for<'a> &'a mut T: Tr<'a>`.
+        /// Such a bound hides every impl, so the item stands for itself.
+        fn rigid(s: S, v: @FieldType(ty.Kind, "alias")) !bool {
+            const parent = s.q.parent(v.def) orelse return error.MissingProjectionParent;
+            const goal = try s.traitGoal(parent, try fold.erase(s.ts, try query.front(s.q, s.ts, parent, v.args)));
+            var found = false;
+            for (s.ts.items(s.env)) |p| switch (s.ts.get(p.term())) {
+                .is_trait => |x| if (!found and x.regions != 0 and x.polarity == .positive) {
+                    found = try s.says(try s.traitGoal(x.trait, try fold.erase(s.ts, try s.unbound(x.args, x.regions))), goal, 0);
+                },
+                .is_projection => |x| if (x.def == v.def) return false,
+                else => {},
+            };
+            return found;
+        }
         /// What a projection stands for whatever the lifetimes are, erased.
         fn value(s: S, v: @FieldType(ty.Kind, "alias"), depth: usize) anyerror!?T {
             const parent = s.q.parent(v.def) orelse return error.MissingProjectionParent;
@@ -353,9 +375,13 @@ pub fn Auto(comptime Q: type) type {
                     return w.visit(x);
                 };
                 // The item of a generic type stands for itself.
-                var self = ts.items(k.alias.args)[0].term();
-                while (ts.tag(self) == .alias and ts.get(self).alias.kind == .projection) self = ts.items(ts.get(self).alias.args)[0].term();
-                w.lost = ts.tag(self) != .param and outlives.mentions(ts, t);
+                var item = k.alias;
+                var self = ts.items(item.args)[0].term();
+                while (ts.tag(self) == .alias and ts.get(self).alias.kind == .projection) {
+                    item = ts.get(self).alias;
+                    self = ts.items(item.args)[0].term();
+                }
+                w.lost = ts.tag(self) != .param and outlives.mentions(ts, t) and !try w.s.rigid(item);
                 return t;
             }
         };
@@ -371,9 +397,7 @@ pub fn Auto(comptime Q: type) type {
         /// What an object type says of itself, erased.
         fn object(s: S, t: T) ![]const T {
             const v = s.ts.get(t).dynamic;
-            const binder = try s.a.alloc(ty.Arg, v.regions);
-            @memset(binder, .of(.region, .re_erased));
-            const preds = s.ts.items(try fold.open(s.ts, v.preds, try s.ts.list(binder)));
+            const preds = s.ts.items(try s.unbound(v.preds, v.regions));
             const out = try s.a.alloc(T, preds.len);
             for (out, preds) |*p, pred| p.* = try fold.erase(s.ts, try bounds.existential(s, t, pred.term(), 0));
             return out;

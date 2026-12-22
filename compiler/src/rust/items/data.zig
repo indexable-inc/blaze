@@ -291,13 +291,14 @@ pub fn impl(q: anytype, d: Def) Error!query.Impl {
     };
     if (x.trait != .none) {
         var header: u32 = @import("generics.zig").implSelfRegions(q, d);
-        var c: Context = .{ .impl_region = &header };
+        var c: Context = .{ .impl_region = &header, .shown = true };
         const tr = try paths.traitRef(q, d, &c, x.trait, out.self);
         out.trait = .{
             .def = tr.def,
             .args = tr.args,
             .polarity = if (x.flags.is_negative) .negative else .positive,
             .constness = if (x.flags.is_const) .const_ else .not,
+            .any_lifetimes = try @import("../types/outlives.zig").takesAny(q.types, tr.args),
         };
     } else if (x.flags.is_negative) return q.fail(d, "negative inherent impl");
     for (out.items) |member| {
@@ -353,6 +354,22 @@ pub fn feature(q: anytype, d: Def, comptime name: @import("../names/attrs.zig").
         }
     }
     return null;
+}
+
+/// Whether `#[target_feature(enable = "a,b")]` on `d` names this one.
+pub fn targetFeature(q: anytype, d: Def, name: []const u8) bool {
+    if (!hasAttribute(q, d, .target_feature)) return false;
+    for (q.attrs(d)) |p| {
+        var attr = Attribute.get(q, d, p) orelse continue;
+        if (!attr.is("target_feature") or !attr.eat(.l_paren)) continue;
+        while (attr.word(q)) |word| {
+            if (!std.mem.eql(u8, word, "enable") or !attr.eat(.eq)) break;
+            var each = std.mem.splitScalar(u8, std.mem.trim(u8, attr.word(q) orelse break, "\""), ',');
+            while (each.next()) |x| if (std.mem.eql(u8, x, name)) return true;
+            if (!attr.eat(.comma)) break;
+        }
+    }
+    return false;
 }
 
 /// `#[cfg(test)]` and nothing else in it.

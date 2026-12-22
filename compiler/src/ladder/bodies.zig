@@ -359,7 +359,7 @@ fn one(fault: *?Fault, a: A, ts: ty.Types, q: *DB.Worker, d: rust.ids.Def, cache
 
 pub fn run(a: A, io: std.Io, roots: []const Str, opts: ladder.Options, w: *std.Io.Writer) !u8 {
     if (opts.all_files or opts.oracle) return error.BodiesRequirePackageRoots;
-    return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.target, .bodies, opts.failures, w);
+    return names.runStage(a, io, roots, opts, .bodies, w);
 }
 
 test "rust.body rust.session body and flow measurements share one database and separate diagnostics" {

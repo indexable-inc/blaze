@@ -1,0 +1,4 @@
+//! allocator-api2 = "=0.4.0"
+use allocator_api2::{alloc::{AllocError, Allocator, Global, Layout}, boxed::Box, vec::Vec}; use std::{cell::Cell, ptr::NonNull};
+struct C<'a>(&'a Cell<(usize, usize)>); unsafe impl Allocator for C<'_> { fn allocate(&self, l: Layout) -> Result<NonNull<[u8]>, AllocError> { let (a, b) = self.0.get(); self.0.set((a + l.size(), b)); Global.allocate(l) } unsafe fn deallocate(&self, p: NonNull<u8>, l: Layout) { let (a, b) = self.0.get(); self.0.set((a, b + l.size())); unsafe { Global.deallocate(p, l) } } }
+fn main() { let n = Cell::new((0, 0)); { let mut v = Vec::new_in(C(&n)); for i in 0..50u32 { v.push(i); } v.retain(|x| x % 3 == 0); v.drain(2..5); v.insert(1, 99); println!("{v:?} {}", v.capacity()); let b = Box::new_in([1u64; 4], C(&n)); println!("{b:?}"); v.shrink_to_fit(); } println!("{:?} {}", n.get(), n.get().0 == n.get().1); }

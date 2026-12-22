@@ -33,12 +33,12 @@ test "rust.items signatures and definitions through parser tables" {
     for (db.definitions) |d| try q.answer(d);
     try q.buildIndex();
     try t.expect((try q.adt(c.named("B"))).repr.c);
-    const args = q.types.items(q.types.get(try q.typeOf(c.named("C"))).adt.args);
+    const args = q.types.items(q.types.field(try q.typeOf(c.named("C")), .adt, .args));
     try t.expectEqual(2, args.len);
     try t.expectEqual(args[0], args[1]);
     const sig = try q.signature(c.named("f"));
     try t.expectEqual(1, sig.regions);
-    const ts = q.types.items(q.types.get(sig.sig).sig.tys);
+    const ts = q.types.items(q.types.field(sig.sig, .sig, .tys));
     try t.expectEqual(ts[0], ts[1]);
     const impl = c.first(.impl);
     try items.check.orphan(&q, impl);
@@ -71,8 +71,8 @@ test "rust.items defaults, constants, objects, bounds and opacities" {
     errdefer for (q.faults.items) |f| std.debug.print("{s} {t} {s}\n", .{ q.text(q.name(f.def)), q.kind(f.def), q.text(f.reason) });
     for (db.definitions) |d| try q.answer(d);
     for ([_]u32{ 4, 3 }, [_][]const u8{ "Four", "Three" }) |expected, name| {
-        const args = q.types.get(try q.typeOf(c.named(name))).adt.args;
-        try t.expectEqual(expected, q.types.get(q.types.items(args)[0].term()).ct_int.w0);
+        const args = q.types.field(try q.typeOf(c.named(name)), .adt, .args);
+        try t.expectEqual(expected, q.types.field(q.types.items(args)[0].term(), .ct_int, .w0));
     }
     const adt = try q.adt(c.named("E"));
     try t.expectEqual(3, adt.variants.len);
@@ -188,18 +188,18 @@ test "rust.items impl elision binds independent early regions across self and tr
     try t.expectEqual(4, g.count());
     const header = try q.impl(d);
     const self = q.types.get(header.self).ref;
-    const inner = q.types.items(q.types.get(self.ty).adt.args);
+    const inner = q.types.items(q.types.field(self.ty, .adt, .args));
     const arg = q.types.items(header.trait.?.args)[1].term();
-    try t.expectEqual(0, q.types.get(self.region).re_param.index);
-    try t.expectEqual(1, q.types.get(inner[0].term()).re_param.index);
-    try t.expectEqual(2, q.types.get(q.types.get(arg).ref.region).re_param.index);
-    try t.expectEqual(3, q.types.get(inner[1].term()).param.index);
+    try t.expectEqual(0, q.types.field(self.region, .re_param, .index));
+    try t.expectEqual(1, q.types.field(inner[0].term(), .re_param, .index));
+    try t.expectEqual(2, q.types.field(q.types.field(arg, .ref, .region), .re_param, .index));
+    try t.expectEqual(3, q.types.field(inner[1].term(), .param, .index));
     for (db.definitions) |other| {
         switch (q.kind(other)) {
             .impl => if (other != d and q.types.tag((try q.impl(other)).self) == .prim) try t.expectEqual(0, (try q.generics(other)).count()),
-            .assoc_const => try t.expectEqual(ty.Term.re_static, q.types.get(try q.typeOf(other)).ref.region),
+            .assoc_const => try t.expectEqual(ty.Term.re_static, q.types.field(try q.typeOf(other), .ref, .region)),
             .assoc_fn => {
-                const terms = q.types.items(q.types.get((try q.signature(other)).sig).sig.tys);
+                const terms = q.types.items(q.types.field((try q.signature(other)).sig, .sig, .tys));
                 try t.expectEqual(terms[1], terms[2]);
             },
             .opaque_type => {
@@ -262,14 +262,14 @@ test "rust.items inline constants keep their syntactic expectation after expansi
         if (count >= expected.len) {
             const result = q.types.get(try q.typeOf(d)).adt;
             const n = q.types.items(result.args)[0].term();
-            try t.expectEqual(3, q.types.get(n).ct_int.w0);
+            try t.expectEqual(3, q.types.field(n, .ct_int, .w0));
         } else if (expected[count]) |term| try t.expectEqual(term, try q.typeOf(d)) else try t.expectError(error.Reported, q.typeOf(d));
         count += 1;
     }
     try t.expectEqual(expected.len + 3, count);
     for (db.definitions) |d| if (q.kind(d) == .type_alias) {
-        const len = q.types.get(try q.typeOf(d)).array.len;
-        try t.expectEqual(.anon_const, q.kind(q.types.get(len).ct_unevaluated.def));
+        const len = q.types.field(try q.typeOf(d), .array, .len);
+        try t.expectEqual(.anon_const, q.kind(q.types.field(len, .ct_unevaluated, .def)));
     };
 }
 

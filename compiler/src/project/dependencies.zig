@@ -33,8 +33,6 @@ pub const Root = struct {
     contents: []const verdicts.Key,
 };
 pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 2);
-/// One package or workspace needs one.
-const kept = 3;
 
 pub const Dependencies = struct {
     db: *session.Database,
@@ -155,10 +153,7 @@ pub const Dependencies = struct {
 
     fn load(a: A, backing: A, l: *const Library, place: Place, count: usize) !?Image {
         const on = l.image orelse return null;
-        const dir = try place.open();
-        defer dir.close(place.io);
-        var buf: Place.Name = .{};
-        const image = try Image.open(place.io, dir, place.name(&buf), place.key, a) orelse return null;
+        const image = try place.map(Image, a) orelse return null;
         const root = image.root;
         if (std.mem.findScalar(u64, on.root.row, root.on) == null) {
             image.close();
@@ -196,7 +191,7 @@ pub const Dependencies = struct {
         std.debug.assert(at == contents.len);
         const root: Root = .{ .contents = contents, .global = d.db.types.global, .db = d.db, .on = row[row.len - 1] };
         _ = try Image.save(library_image.Above{ .bodies = false }, strange, l.names.?.memory, backing, d.place.io, dir, d.place.name(&buf), d.place.key, &root, if (d.image) |x| x.memory.len else 0);
-        try library_names.prune(d.place.io, dir, ".dependencies", kept);
+        try @import("image_room.zig").trim(backing, d.place.io, dir, d.place.name(&buf), d.place.owner);
     }
 };
 

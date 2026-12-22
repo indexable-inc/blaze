@@ -36,6 +36,8 @@ pub const Product = struct {
     expansions: u32 = 0,
     /// The variants that no value of a tested enum can have, one list after the other.
     gone: std.ArrayList(u32) = .empty,
+    /// Of `matches`. Here, as a checked build fills a new one at each call.
+    stack: [258]Verdict = undefined,
 
     const Key = struct { base: u32, variant: u32, field: u64 };
     /// `span` is what the search still has to cover.
@@ -134,18 +136,18 @@ pub const Product = struct {
             },
             .tuple => |r| {
                 try z.code.append(z.a, .yes);
-                try z.children(q, col, 0, z.b.list(r), z.ts.items(z.ts.get(t).tuple.elems).len, null, depth);
+                try z.children(q, col, 0, z.b.list(r), z.ts.items(z.ts.field(t, .tuple, .elems)).len, null, depth);
             },
             .path, .tuple_struct, .struct_ => if (z.t.pat_resolution[i] != .variant) return z.scalar(q, p, col, t, depth) else {
                 const v = z.t.pat_resolution[i].variant;
                 try z.testVariant(q, col, t, v);
                 if (n == .tuple_struct) {
-                    const fields = (try q.adt(z.ts.get(t).adt.def)).variants[v].fields;
+                    const fields = (try q.adt(z.ts.field(t, .adt, .def))).variants[v].fields;
                     try z.children(q, col, v, z.b.list(n.tuple_struct.elems), fields.len, fields, depth);
                 }
                 if (n == .struct_) for (z.b.list(n.struct_.fields)) |f| {
                     const field = try z.project(col, v, @backingInt(f.name));
-                    if ((try q.adt(z.ts.get(t).adt.def)).kind == .union_) z.cols.items[field].valid = false;
+                    if ((try q.adt(z.ts.field(t, .adt, .def))).kind == .union_) z.cols.items[field].valid = false;
                     try z.compile(q, f.pat, field, depth + 1);
                     try z.code.append(z.a, .and_);
                 };
@@ -172,15 +174,15 @@ pub const Product = struct {
         if (depth > nesting.limit) return error.PatternDepth;
         if (z.ts.tag(v) == .ct_int) {
             // As a literal of such a type, it covers nothing that can be listed.
-            if (!patterns.listed(z.ts, z.ts.get(v).ct_int.ty)) return z.code.append(z.a, .no);
+            if (!patterns.listed(z.ts, z.ts.field(v, .ct_int, .ty))) return z.code.append(z.a, .no);
             const n = patterns.position(z.ts, v);
-            return z.testField(col, try bounds(z.ts, z.b, q, z.ts.get(v).ct_int.ty), .{ .lo = n, .end = n + 1 });
+            return z.testField(col, try bounds(z.ts, z.b, q, z.ts.field(v, .ct_int, .ty)), .{ .lo = n, .end = n + 1 });
         }
         if (z.ts.tag(v) != .ct_tree) return error.GapConstantPatternPart;
-        const t = z.ts.get(v).ct_tree.ty;
+        const t = z.ts.field(v, .ct_tree, .ty);
         // No list of strings covers the type.
         if (t == ty.Ty.prim(.str)) return z.code.append(z.a, .no);
-        var parts = z.ts.items(z.ts.get(v).ct_tree.fields);
+        var parts = z.ts.items(z.ts.field(v, .ct_tree, .fields));
         var variant: u32 = 0;
         var fields: ?[]const @import("../../ids.zig").Def = null;
         switch (z.ts.get(t)) {
@@ -201,7 +203,7 @@ pub const Product = struct {
             .adt => |x| {
                 const adt = try q.adt(x.def);
                 if (adt.kind == .enum_) {
-                    variant = z.ts.get(parts[0].term()).ct_int.w0;
+                    variant = z.ts.field(parts[0].term(), .ct_int, .w0);
                     parts = parts[1..];
                 }
                 fields = adt.variants[variant].fields;
@@ -239,7 +241,7 @@ pub const Product = struct {
         const fixed = rest == ps.len;
         const minimum = ps.len - @intFromBool(!fixed);
         const array = z.ts.tag(t) == .array;
-        const len = if (array) z.ts.get(z.ts.get(t).array.len).ct_int.w0 else minimum;
+        const len = if (array) z.ts.field(z.ts.field(t, .array, .len), .ct_int, .w0) else minimum;
         const all = try bounds(z.ts, z.b, q, t);
         if (array) try z.code.append(z.a, .yes) else try z.testField(col, all, .{ .lo = minimum, .end = if (fixed) minimum + 1 else all.end });
         for (ps, 0..) |child, j| {
@@ -274,34 +276,36 @@ pub const Product = struct {
         }
     }
 
-    /// Whether an arm matches everything, nothing or a part of the current spans. `at` is a test
-    /// that decides which.
-    const Verdict = union(enum) { yes, no, open: struct { col: u32, span: Span } };
+    /// Whether an arm matches everything, nothing or a part of the current spans. Any other number is
+    /// the place in `code` of a test that decides which.
+    const Verdict = enum(u32) { yes = std.math.maxInt(u32), no = std.math.maxInt(u32) - 1, _ };
 
-    fn matches(z: *Product, ops: []const Op) !Verdict {
-        z.steps += ops.len;
+    /// Of the arm at `code[from..end]`.
+    fn matches(z: *Product, from: usize, end: usize) !Verdict {
+        z.steps += end - from;
         if (z.steps > 4_000_000) return error.GapPatternSearch;
-        var stack: [258]Verdict = undefined;
+        const stack = &z.stack;
         var n: usize = 0;
-        for (ops) |op| {
+        for (z.code.items[from..end], from..) |*op, at| {
             if (n >= stack.len) return error.PatternDepth;
-            switch (op) {
-                .test_ => |x| {
-                    const v = z.cols.items[x.col].span;
-                    stack[n] = if (v.end <= x.span.lo or x.span.end <= v.lo) .no else if (x.span.lo <= v.lo and v.end <= x.span.end) .yes else .{ .open = .{ .col = x.col, .span = x.span } };
+            switch (op.*) {
+                .test_ => |*x| {
+                    const v = &z.cols.items[x.col].span;
+                    stack[n] = if (v.end <= x.span.lo or x.span.end <= v.lo) .no else if (x.span.lo <= v.lo and v.end <= x.span.end) .yes else @fromBackingInt(@as(u32, @intCast(at)));
                     n += 1;
                 },
                 .yes, .no => {
-                    stack[n] = if (op == .yes) .yes else .no;
+                    stack[n] = if (op.* == .yes) .yes else .no;
                     n += 1;
                 },
                 .and_, .or_ => {
                     n -= 1;
-                    const strong: std.meta.Tag(Verdict) = if (op == .and_) .no else .yes;
+                    const strong: Verdict = if (op.* == .and_) .no else .yes;
+                    const weak: Verdict = if (op.* == .and_) .yes else .no;
                     const lhs = stack[n - 1];
                     const rhs = stack[n];
                     if (lhs == strong) continue;
-                    if (rhs == strong or lhs != .open) stack[n - 1] = rhs;
+                    if (rhs == strong or lhs == weak) stack[n - 1] = rhs;
                 },
             }
         }
@@ -318,10 +322,10 @@ pub const Product = struct {
         const kept = z.live.items.len;
         defer z.live.shrinkRetainingCapacity(kept);
         const noted = z.points.items.len;
-        var split: ?@FieldType(Verdict, "open") = null;
+        var split: ?@FieldType(Op, "test_") = null;
         for (first..kept) |k| {
             const i = z.live.items[k];
-            switch (try z.matches(z.code.items[if (i == 0) 0 else ends[i - 1]..ends[i]])) {
+            switch (try z.matches(if (i == 0) 0 else ends[i - 1], ends[i])) {
                 .no => continue,
                 .yes => {
                     const last = arms[i].guard == .none;
@@ -331,7 +335,8 @@ pub const Product = struct {
                     }
                     if (last) break;
                 },
-                .open => |x| {
+                _ => |test_| {
+                    const x = z.code.items[@backingInt(test_)].test_;
                     if (split == null) split = x;
                     if (x.col == split.?.col) {
                         const own = z.cols.items[x.col].span;

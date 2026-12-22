@@ -96,7 +96,7 @@ pub fn takes(c: anytype, op: h.Op, assign: bool, left: T) !?T {
 fn accepted(c: anytype, tr: Def, left: T) !?T {
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return null;
     // `it.next() == Some(b"")` knows the item only after the goals on it.
-    if (c.ts.flags(try c.table.resolve(left)).has_infer) try calls.solve(c, false);
+    if ((try c.table.holds(left)).has_infer) try calls.solve(c, false);
     const right = try c.table.fresh(.ty, .general);
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
     // The operator itself proves the goal and owes what that takes.
@@ -107,7 +107,7 @@ fn accepted(c: anytype, tr: Def, left: T) !?T {
     if (try s.expand(try between(c, tr, left, right), &goals) == null) return null;
     // `&[u8]: PartialOrd<&?B>` leaves `[u8]: PartialOrd<?B>`, which has one answer too.
     var i: usize = 0;
-    while (i < goals.items.len and i < 8 and c.ts.flags(try c.table.resolve(right)).has_infer) : (i += 1) {
+    while (i < goals.items.len and i < 8 and (try c.table.holds(right)).has_infer) : (i += 1) {
         const goal = try c.table.resolve(goals.items[i]);
         if (c.ts.tag(goal) == .is_trait and goal.isLocal()) _ = try s.expand(goal, &goals);
     }
@@ -158,7 +158,7 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
         current = try calls.known(c, current);
         const k = c.ts.get(current);
         if (k == .array or k == .slice) {
-            if (idx == T.usize or (c.ts.tag(idx) == .infer and c.ts.get(idx).infer.kind == .int)) {
+            if (idx == T.usize or (c.ts.tag(idx) == .infer and c.ts.field(idx, .infer, .kind) == .int)) {
                 _ = try ops.coerce(c, x.index, idx, .usize);
                 return if (k == .array) k.array.elem else k.slice.elem;
             }
@@ -277,7 +277,7 @@ fn apply(c: anytype, e: E, op: Operator, left: Operand, right: ?Operand) anyerro
     try calls.bounds(c, e, d, args);
     try calls.bounds(c, e, item, args);
     const sig = try calls.deferProjections(c, e, try calls.signature(c, item, args));
-    const terms = c.ts.items(c.ts.get(sig).sig.tys);
+    const terms = c.ts.items(c.ts.field(sig, .sig, .tys));
     if (terms.len != c.ts.items(args).len + 1) return error.OperatorArity;
     try argument(c, lhs, terms[0].term(), op.lhs);
     if (rhs) |r| try argument(c, r, terms[1].term(), op.rhs);
@@ -403,7 +403,7 @@ pub fn mutate(c: anytype, s: anytype, at: E, top: E, to: usize) !void {
                 },
                 .borrow => |*b| if (borrower != null) {
                     b.mutability = .mut;
-                    change.adjustment.target = try ops.reference(c.ts, c.ts.get(change.adjustment.target).ref.ty, .mut);
+                    change.adjustment.target = try ops.reference(c.ts, c.ts.field(change.adjustment.target, .ref, .ty), .mut);
                     borrower = null;
                 },
                 .witness => if (borrower != null) return error.GapMutableWitnessPlace,

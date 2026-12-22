@@ -416,7 +416,7 @@ fn Uses(comptime Q: type) type {
     };
 }
 
-test "rust.items omitted lifetime slots in nested impl paths" {
+test "rust.items slots of unnamed lifetimes in nested impl paths" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -428,7 +428,7 @@ test "rust.items omitted lifetime slots in nested impl paths" {
     const crate = try fixture.parse(a, symbols,
         \\trait A<T> {}
         \\struct S<'a, 'b, T>(&'a T, &'b T);
-        \\impl A<S<u8>> for S<&u8> {}
+        \\impl A<S<'_, '_, u8>> for S<'_, '_, &u8> {}
     );
     var db = try @import("mod.zig").Database(fixture.Crate).init(a, symbols, global, &.{&crate}, &.{crate.count()}, 1, null);
     var q = db.worker(a, 0);
@@ -436,12 +436,12 @@ test "rust.items omitted lifetime slots in nested impl paths" {
     const g = try q.generics(d);
     try std.testing.expectEqual(5, g.count());
     const header = try q.impl(d);
-    const self = q.types.items(q.types.get(header.self).adt.args);
+    const self = q.types.items(q.types.field(header.self, .adt, .args));
     const tr = q.types.items(header.trait.?.args)[1].term();
-    const args = q.types.items(q.types.get(tr).adt.args);
-    try std.testing.expectEqual(0, q.types.get(self[0].term()).re_param.index);
-    try std.testing.expectEqual(2, q.types.get(q.types.get(self[2].term()).ref.region).re_param.index);
-    try std.testing.expectEqual(4, q.types.get(args[1].term()).re_param.index);
+    const args = q.types.items(q.types.field(tr, .adt, .args));
+    try std.testing.expectEqual(0, q.types.field(self[0].term(), .re_param, .index));
+    try std.testing.expectEqual(2, q.types.field(q.types.field(self[2].term(), .ref, .region), .re_param, .index));
+    try std.testing.expectEqual(4, q.types.field(args[1].term(), .re_param, .index));
 }
 
 test "rust.items a lifetime that only a projection has is early, however the projection is written" {

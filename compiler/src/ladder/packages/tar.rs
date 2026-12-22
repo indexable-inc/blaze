@@ -1,0 +1,3 @@
+//! tar = { version = "=0.4.47", default-features = false }
+use std::io::Read;
+fn main() { let mut b = tar::Builder::new(Vec::new()); for (n, d) in [("a.txt", &b"hi"[..]), (&"long/".repeat(30), b""), ("c", &[7; 600])] { let mut h = tar::Header::new_gnu(); h.set_size(d.len() as u64); h.set_mode(0o600); h.set_mtime(99); h.set_cksum(); b.append_data(&mut h, n, d).unwrap(); } let v = b.into_inner().unwrap(); println!("{} {:x}", v.len(), v.iter().fold(1u32, |a, b| a.wrapping_mul(31) + *b as u32)); for e in tar::Archive::new(&v[..]).entries().unwrap() { let mut e = e.unwrap(); let mut s = vec![]; e.read_to_end(&mut s).unwrap(); println!("{:?} {} {:?} {:o} {}", e.path().unwrap(), s.len(), e.header().entry_type(), e.header().mode().unwrap(), e.header().mtime().unwrap()); } }
