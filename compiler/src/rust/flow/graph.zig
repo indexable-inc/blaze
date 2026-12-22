@@ -238,6 +238,8 @@ pub const Body = struct {
     owing: u32 = std.math.maxInt(u32),
     /// Of a closure: the captures held by value whose binding is not `mut`.
     frozen: []const bool = &.{},
+    /// Of `const { .. }`: its value has its type with `'static` everywhere, and not for all lifetimes.
+    eternal: bool = false,
 
     pub fn projection(self: *const Body, p: Place) []const Projection {
         return self.projections[p.path.start..][0..p.path.len];

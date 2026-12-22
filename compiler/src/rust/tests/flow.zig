@@ -1022,6 +1022,24 @@ test "rust.flow a wrapper that coerces as its reference does shortens the object
     });
 }
 
+// Every row was run through rustc. A refused one is a lifetime error there too, but the last two, which are gaps.
+test "rust.flow the value of a const block has the lifetimes that its use needs" {
+    const n = " enum O<T>{N,V(T)} struct M; trait R{} impl R for M{} impl M{const V:M=M;} struct I<'a>(fn(&'a u8)->&'a u8); const fn two<'a>()->(O<I<'a>>,O<I<'a>>){(O::N,O::N)} const fn st()->O<I<'static>>{O::N} fn or<T>(o:O<T>,x:T)->T{x}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(x:&'a u8)->O<&'a M> {const{O::V(&M::V)}}" ++ n, 0 },
+        .{ "fn f<'a>(x:&'a u8)->O<I<'a>> {const{O::N}}" ++ n, 0 },
+        .{ "fn f<'a,T>(x:&'a T)->O<&'a T> {const{O::N}}" ++ n, 0 },
+        .{ "fn f()->O<I<'static>> {const{st()}}" ++ n, 0 },
+        .{ "fn f<'a>(x:&'a u8)->&'static u8 {or(const{O::<&u8>::N},x)}" ++ n, 1 },
+    });
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f<'a>(x:&'a u8)->O<I<'a>> {const{st()}}" ++ n, 1 },
+        .{ .refused, "fn f<'a,'b>(x:&'a u8,y:&'b u8)->(O<I<'a>>,O<I<'b>>) {const{two()}}" ++ n, 1 },
+        .{ .refused, "fn f<'a>(x:&'a u8)->O<I<'a>> {const{O::<I<'a>>::N}}" ++ n, 0 },
+        .{ .refused, "fn f<'a>(x:&'a u8)->(O<I<'a>>,O<I<'a>>) {const{two()}}" ++ n, 0 },
+    });
+}
+
 // Every row was run through rustc.
 test "rust.flow a signature proves what the arguments of its projections need" {
     const n = " fn need<'a,T:'a>(){} trait Id{type O;} impl<T> Id for T{type O=u8;} trait As<A>{type O;}";
@@ -1621,7 +1639,16 @@ fn loweredIn(edition: @import("../ids.zig").Edition, part: flow.Part, a: A, ts: 
     const terms = ts.items(ts.get(sig.sig).sig.tys);
     const output = try rust.types.fold.erase(ts, terms[terms.len - 1].term());
     var cache: flow.Cache = .{};
-    const out = flow.family(a, ts, &q, &cache, &h, &checked, output, edition, true, &children, part);
+    var out = flow.family(a, ts, &q, &cache, &h, &checked, output, edition, true, &children, part);
+    for (0..names.rows.len) |i| {
+        const d = try @import("../ids.zig").Def.init(@fromBackingInt(0), @intCast(i));
+        if (q.kind(d) != .anon_const or !rust.check.hasBody(names, d, .anon_const)) continue;
+        switch ((try @import("../flow/stored.zig").graph(&q, d, false)).*) {
+            .family => {},
+            .fault => |f| out = .{ .fault = f },
+            .refused => |r| out = r.err,
+        }
+    }
     return .{ .checked = checked, .children = children.items, .out = out };
 }
 
