@@ -449,6 +449,14 @@ pub const pread = std.c.pread;
 pub const pwrite = std.c.pwrite;
 pub const mprotect = std.c.mprotect;
 pub extern "c" fn sandbox_init(profile_text: [*:0]const u8, flags: u64, message: ?*?[*:0]u8) c_int;
+/// macOS only.
+pub const counters = struct {
+    pub const cpi = 1;
+    pub extern "c" fn thread_selfcounts(kind: c_int, out: *[2]u64, size: usize) c_int;
+    /// rusage_info_v4; v4 is the first with instructions.
+    pub const Usage = extern struct { uuid: [16]u8, before: [29]u64, instructions: u64, cycles: u64, after: [4]u64 };
+    pub extern "c" fn proc_pid_rusage(pid: c_int, flavor: c_int, out: *Usage) c_int;
+};
 pub extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
 pub extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
 pub extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
