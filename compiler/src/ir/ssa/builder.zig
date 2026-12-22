@@ -555,6 +555,23 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = .extern_addr, .ty = .ptr, .lhs = sym_id });
     }
 
+    pub fn invoke(self: *SsaBuilder, callee: ssa.Callee, sig: ssa.Signature, args: []const ValueId) !ValueId {
+        if (sig.params.len != args.len) return error.CallArity;
+        if (args.len > MAX_PARAMS) return error.TooManyCallArgs;
+        for (args, sig.params) |arg, expected| {
+            if (arg >= self.insts.len or expected == .void or self.insts.items(.ty)[self.resolve(arg)] != expected) return error.CallArgumentType;
+        }
+        return switch (callee) {
+            .direct => |id| self.call(id, sig.result, args),
+            .indirect => |ptr| blk: {
+                if (ptr >= self.insts.len) return error.InvalidCallee;
+                const t = self.insts.items(.ty)[self.resolve(ptr)];
+                if (t != .ptr and t != .u64) return error.InvalidCallee;
+                break :blk self.callIndirect(ptr, sig.result, args);
+            },
+        };
+    }
+
     pub fn callIndirect(self: *SsaBuilder, callee_ptr: ValueId, ret_type: IrType, args: []const ValueId) !ValueId {
         return self.emitCall(.call_indirect, self.resolve(callee_ptr), ret_type, args);
     }
