@@ -220,6 +220,7 @@ pub const Gap = error{
     GapLocationLayout,
     GapLocationShim,
     GapLoopCount,
+    GapMadeItem,
     GapMainAbi,
     GapMemberAssembly,
     GapMemberCapture,

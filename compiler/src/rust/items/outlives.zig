@@ -74,6 +74,8 @@ fn Checker(comptime Q: type) type {
         owner: Def,
         built: bool = false,
         facts: std.array_hash_map.Auto(Term, void) = .empty,
+        /// How many of them `close` is through with.
+        closed: usize = 0,
 
         fn declared(c: *Self, p: Term, args: Term) anyerror!?Reason {
             if (!outlives.is(c.ts, p)) return null;
@@ -185,19 +187,17 @@ fn Checker(comptime Q: type) type {
             while (i < reach.count()) : (i += 1) {
                 const from = reach.keys()[i];
                 if (from == bound or from == Term.re_static) return null;
+                if (c.ts.tag(from) == .alias) {
+                    // What is declared of it holds with all that its traits ask.
+                    const alias = c.ts.get(from).alias;
+                    for (try c.q.itemBounds(alias.def)) |p| try c.learn(try fold.subst(c.ts, p, alias.args));
+                    try c.close();
+                }
                 for (c.facts.keys()) |fact| switch (c.ts.get(fact)) {
                     .outlives_ty => |p| if (try outlives.component(c.ts, p.ty, from, 0)) try reach.put(a, p.region, {}),
                     .outlives_region => |p| if (p.a == from) try reach.put(a, p.b, {}),
                     else => {},
                 };
-                if (c.ts.tag(from) == .alias) {
-                    const alias = c.ts.get(from).alias;
-                    for (try c.q.itemBounds(alias.def)) |p| {
-                        if (!outlives.is(c.ts, p)) continue;
-                        const x = try outlives.instance(c.ts, p, alias.args);
-                        if (!x.binder and x.subject == from) try reach.put(a, x.bound, {});
-                    }
-                }
             }
             var hidden = false;
             for (reach.keys()) |from| {
@@ -263,8 +263,13 @@ fn Checker(comptime Q: type) type {
                 if (c.q.kind(d) == .trait) for (try c.q.superPredicates(d)) |p| try c.learn(p);
                 d = c.q.parent(d) orelse break;
             } else return error.PredicateParentDepth;
-            var i: usize = 0;
-            while (i < c.facts.count()) : (i += 1) {
+            try c.close();
+        }
+
+        /// Adds what the traits among the facts ask of their implementors.
+        fn close(c: *Self) anyerror!void {
+            while (c.closed < c.facts.count()) : (c.closed += 1) {
+                const i = c.closed;
                 if (i == bounds.long and try bounds.endless(c.ts.allocator(), c.ts, c.q, c.facts.keys())) return error.BoundOverflow;
                 const k = c.ts.get(c.facts.keys()[i]);
                 if (k != .is_trait or k.is_trait.polarity != .positive) continue;

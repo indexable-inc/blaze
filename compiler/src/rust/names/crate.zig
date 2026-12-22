@@ -783,6 +783,7 @@ pub const Crate = struct {
         c.mates = .fromOwnedSlice(try c.a.dupe(std.meta.Child(@TypeOf(c.mates.items)), c.mates.items));
         c.outputs = try c.outputs.clone(c.a);
         c.params = try c.params.clone(c.a);
+        c.matchers = .empty;
         c.sites = .empty;
         c.frames = .empty;
         c.history = .empty;

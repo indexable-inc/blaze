@@ -440,8 +440,7 @@ pub fn boundsCheck(queue: anytype, depth: u32) !T {
     const target = queue.ids.get(item).?;
     const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
     try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .location = target.location });
-    try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .bounds = target.id });
-    queue.out.chain = @max(queue.out.chain, depth + 1);
+    try queue.append(.{ .key = key, .depth = depth + 1, .bounds = target.id });
     return key;
 }
 

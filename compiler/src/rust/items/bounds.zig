@@ -483,6 +483,10 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
                 regions = @max(regions, proj.regions);
                 const tail = try q.types.list(args[1..]);
                 if (q.types.flags(tail).has_placeholder) return q.fail(d, "object projection references Self");
+                for (out.items) |given| switch (q.types.get(given.term())) {
+                    .exists_projection => |x| if (x.def == proj.def) return q.fail(d, "E0719"),
+                    else => {},
+                };
                 try out.append(q.a, .of(.ty, try q.types.make(.{ .exists_projection = .{ .def = proj.def, .args = tail, .term = proj.term } })));
             },
             else => return q.gap(d, "object associated outlives bound"),

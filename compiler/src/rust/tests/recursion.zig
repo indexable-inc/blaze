@@ -27,15 +27,41 @@ fn nested(a: std.mem.Allocator, n: usize) ![]const u8 {
     return out.items;
 }
 
-test "rust.recursion a goal goes as deep as the crate says" {
+test "rust.recursion a proof goes as deep as rustc's" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const text = "struct W<T>(T); trait N { fn n() -> i32; } impl N for i32 { fn n() -> i32 { 7 } } impl<T: N> N for W<T> { fn n() -> i32 { T::n() } } fn f() -> i32 { <";
-    const shallow = try std.mem.concat(a, u8, &.{ text, try nested(a, 100), " as N>::n() }" });
-    const deep = try std.mem.concat(a, u8, &.{ text, try nested(a, 200), " as N>::n() }" });
-    try run("", shallow);
-    try run("#![recursion_limit = \"300\"]", deep);
-    try refused("", deep);
-    try refused("#![recursion_limit = \"50\"]", shallow);
+    const one = "struct W<T>(T); trait N { fn n() -> i32 { 7 } } impl N for i32 {} impl<T: N> N for W<T> {} fn f() -> i32 { <";
+    // Two impls a level.
+    const two = "struct W<T>(T); trait N { fn n() -> i32 { 7 } } trait M {} impl N for i32 {} impl<T: N> M for T {} impl<T: M> N for W<T> {} fn f() -> i32 { <";
+    // A bound names an alias, whose value is no goal of its own.
+    const alias = "struct W<T>(T); trait P {} impl P for i32 {} trait Q { type R; } trait N { fn n() -> i32 { 7 } } impl Q for i32 { type R = i32; } impl<T: Q> Q for W<T> where <T as Q>::R: P { type R = i32; } impl<T: Q> N for T {} fn f() -> i32 { <";
+    inline for (.{
+        .{ "", one, 256 },
+        .{ "#![recursion_limit = \"50\"]", one, 100 },
+        .{ "#![recursion_limit = \"300\"]", one, 600 },
+        .{ "#![recursion_limit = \"50\"]", two, 50 },
+        .{ "#![recursion_limit = \"50\"]", alias, 99 },
+    }) |row| {
+        const limit, const text, const deepest = row;
+        try run(limit, try std.mem.concat(a, u8, &.{ text, try nested(a, deepest), " as N>::n() }" }));
+        try refused(limit, try std.mem.concat(a, u8, &.{ text, try nested(a, deepest + 1), " as N>::n() }" }));
+    }
+    // The size of a last field is no goal.
+    try run("#![recursion_limit = \"20\"]", try std.mem.concat(a, u8, &.{ "struct W<T>(T); fn g<T>() -> i32 { 7 } fn f() -> i32 { g::<", try nested(a, 80), ">() }" }));
+}
+
+test "rust.recursion a function has as many instances inside each other as rustc allows" {
+    // The call at `z` stops the program. The instances go on for as long as the types change.
+    const grows = "trait N { const Z: bool; type D: N; } struct E; struct W<T>(T); impl N for E { const Z: bool = true; type D = E; } impl<T: N> N for W<T> { const Z: bool = false; type D = T; } ";
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const down = grows ++ "fn g<T: N>() -> i32 { if T::Z { 7 } else { g::<T::D>() } } fn f() -> i32 { g::<";
+    // Another function between two of them does not count.
+    const pair = grows ++ "fn h<T: N>() -> i32 { g::<T>() } fn g<T: N>() -> i32 { if T::Z { 7 } else { h::<T::D>() } } fn f() -> i32 { g::<";
+    inline for (.{ down, pair }) |text| for ([_]usize{ 20, 21 }) |n| {
+        const source = try std.mem.concat(a, u8, &.{ text, try std.mem.replaceOwned(u8, a, try nested(a, n), "i32", "E"), ">() }" });
+        if (n == 20) try run("#![recursion_limit = \"20\"]", source) else try refused("#![recursion_limit = \"20\"]", source);
+    };
 }
