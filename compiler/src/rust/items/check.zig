@@ -241,7 +241,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     });
     if (q.langOf(tr.def)) |item| switch (item) {
         .plain_data, .zeroable => try @import("bytes.zig").check(q, d, i, item == .plain_data),
-        .copy => try @import("copy.zig").check(q, d, i),
+        inline .copy, .drop => |x| try @import("fieldwise.zig").check(q, d, i, if (x == .copy) .copy else .drop),
         else => {},
     };
 }

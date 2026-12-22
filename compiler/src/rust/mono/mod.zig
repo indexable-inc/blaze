@@ -173,7 +173,7 @@ const Reveal = struct {
 };
 
 /// What item queries ask of the parts above them.
-pub const above: DB.Above = .{ .checked = &bodies.stored.compute, .graph = &flows.stored.compute, .revealed = &bodies.stored.revealed, .closures = &bodies.stored.closures, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .inert = &@import("../flow/build/promote.zig").inertConstant, .dismiss = &record.Store.dismiss };
+pub const above: DB.Above = .{ .checked = &bodies.stored.compute, .graph = &flows.stored.compute, .revealed = &bodies.stored.revealed, .closures = &bodies.stored.closures, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .keeps = &flows.stored.keeps, .dismiss = &record.Store.dismiss };
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
     // It remembers the bodies and the answers behind a value, so a value depends on all that the evaluator has read.

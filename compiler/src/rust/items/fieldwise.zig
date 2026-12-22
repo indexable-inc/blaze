@@ -1,4 +1,5 @@
-//! E0204: a value is copied bit by bit, so every field of a `Copy` type is `Copy`.
+//! Impls that promise something of every field. E0204: a value is copied bit by bit, so each is `Copy`.
+//! E0367: a destructor that runs while compiling ends the fields there too, so each is `[const] Destruct`.
 const std = @import("std");
 const query = @import("../types/query.zig");
 const types = @import("../types/mod.zig");
@@ -6,12 +7,16 @@ const ty = @import("../types/ty.zig");
 const Def = @import("../ids.zig").Def;
 const propagate = @import("coherence.zig").propagate;
 
-pub fn check(q: anytype, d: Def, i: *const query.Impl) query.Error!void {
-    const at = field(q, d, i) catch |err| return propagate(q, d, err);
-    if (at) |f| return q.fail(f, "E0204");
+pub fn check(q: anytype, d: Def, i: *const query.Impl, comptime item: enum { copy, drop }) query.Error!void {
+    const need: Def = switch (item) {
+        .copy => i.trait.?.def,
+        .drop => if (i.trait.?.constness == .not) return else q.lang(.destruct) orelse return,
+    };
+    const at = field(q, d, i, need, if (item == .copy) .not else .maybe) catch |err| return propagate(q, d, err);
+    if (at) |f| return q.fail(f, if (item == .copy) "E0204" else "E0367");
 }
 
-fn field(q: anytype, d: Def, i: *const query.Impl) anyerror!?Def {
+fn field(q: anytype, d: Def, i: *const query.Impl, need: Def, constness: ty.Constness) anyerror!?Def {
     if (q.types.tag(i.self) != .adt) return null;
     const self = q.types.get(i.self).adt;
     var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.types.allocator());
@@ -29,10 +34,11 @@ fn field(q: anytype, d: Def, i: *const query.Impl) anyerror!?Def {
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &memo, try ts.list(env));
     for ((try q.adt(self.def)).variants) |variant| for (variant.fields) |f| {
         const t = try types.fold.substEraseFree(ts, try q.typeOf(f), self.args);
-        switch ((try solver.require(i.trait.?.def, t)).status) {
+        const goal = try ts.make(.{ .is_trait = .{ .regions = 0, .trait = need, .args = try ts.list(&.{.of(.ty, t)}), .polarity = .positive, .constness = constness } });
+        switch ((try solver.prove(goal)).status) {
             .yes => {},
             .no => return f,
-            .ambiguous, .overflow => return error.GapCopyField,
+            .ambiguous, .overflow => return error.GapFieldwiseImpl,
         }
     };
     return null;

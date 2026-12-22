@@ -1,0 +1,84 @@
+const std = @import("std");
+const t = std.testing;
+const rust = @import("../../mod.zig");
+
+const items =
+    \\ #[lang="pointee_sized"] trait PointeeSized {} #[lang="meta_sized"] trait MetaSized: PointeeSized {} #[lang="sized"] trait Sized: MetaSized {}
+    \\ #[lang="copy"] trait Copy {} impl<T: PointeeSized> Copy for &T {}
+    \\ #[lang="unsize"] trait Unsize<T: PointeeSized>: PointeeSized {} #[lang="coerce_unsized"] trait CoerceUnsized<T> {} impl<'a, T: PointeeSized + Unsize<U>, U: PointeeSized> CoerceUnsized<&'a mut U> for &'a mut T {}
+    \\ #[lang="freeze"] unsafe auto trait Freeze {} #[lang="unsafe_cell"] struct Cell<T> { v: T } impl<T> !Freeze for Cell<T> {}
+    \\ #[lang="drop"] const trait Drop { fn drop(&mut self); } #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="destruct"] const trait Destruct: PointeeSized {}
+    \\ enum Option<T> { None, Some(T) } struct D; impl Drop for D { fn drop(&mut self) {} } struct S(D); struct K; const impl Drop for K { fn drop(&mut self) {} }
+    \\ const N: Option<D> = Option::None; const M: Option<D> = Option::Some(D); const E: Option<Cell<u8>> = Option::None; const H: Cell<u8> = Cell { v: 1 };
+    \\ const fn keep<T>(x: T) -> T { x }
+;
+
+threadlocal var source: []const u8 = "";
+fn read(_: std.mem.Allocator, path: []const u8) error{NoFile}![]const u8 {
+    return if (std.mem.eql(u8, path, "constant.rs")) source else error.NoFile;
+}
+
+// rustc's answers, with `std::cell::Cell` and the real `Option`.
+test "rust.flow a constant runs no destructor of its own and keeps no borrow that can change" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var failed: usize = 0;
+    for ([_]struct { []const u8, u16 }{
+        .{ "const fn f(_x: D) {}", 493 },
+        .{ "fn f(_x: D) {}", 0 },
+        .{ "const fn f(x: D) -> D { x }", 0 },
+        .{ "const fn f<T>(_x: T) {}", 493 },
+        .{ "#![feature(const_destruct)] const fn f<T>(_x: T) {}", 493 },
+        .{ "#![feature(const_destruct)] const fn f<T: [const] Destruct>(_x: T) {}", 0 },
+        .{ "const fn f<T: [const] Destruct>(_x: T) {}", 493 },
+        .{ "const fn f<T: Copy>(_x: T) {}", 0 },
+        .{ "const fn f(_x: K) {}", 493 },
+        .{ "#![feature(const_destruct)] const fn f(_x: K) {}", 0 },
+        .{ "const fn f() { let _x: Option<D> = Option::None; }", 0 },
+        .{ "const fn f() { let mut _x: Option<D> = Option::None; _x = Option::Some(D); }", 493 },
+        .{ "const fn f() { let _x = N; }", 0 },
+        .{ "const fn f() { let _x = M; }", 493 },
+        .{ "const fn f() { let _x = keep(N); }", 493 },
+        .{ "const fn f(x: S) -> D { x.0 }", 493 },
+        .{ "const fn f(x: (D, u8)) -> u8 { x.1 }", 493 },
+        .{ "const F: u8 = { let _d = D; 1 };", 493 },
+        .{ "static F: u8 = (D, 3u8).1;", 493 },
+        .{ "const F: &Cell<u8> = &Cell { v: 1 };", 492 },
+        .{ "const F: &Option<Cell<u8>> = &Option::None;", 0 },
+        .{ "const F: &Option<Cell<u8>> = &E;", 0 },
+        .{ "const F: &Cell<u8> = &H;", 492 },
+        .{ "const F: u8 = { let c = Cell { v: 1u8 }; let r = &c; 2 };", 0 },
+        .{ "const F: &mut u8 = &mut 1;", 764 },
+        .{ "const F: &mut [u8; 0] = &mut [];", 764 },
+        .{ "const F: &mut [u8] = &mut [];", 764 },
+        .{ "const F: &mut [u8] = { let x: &mut [u8; 0] = &mut []; x };", 0 },
+        .{ "static mut F: &mut [u8] = &mut [];", 0 },
+        .{ "static mut F: &mut u8 = &mut 1;", 764 },
+        .{ "static mut F: &mut [u8] = &mut [1, 2];", 0 },
+        .{ "const F: u8 = { let mut x = 1; let r = &mut x; *r = 2; x };", 0 },
+    }) |row| {
+        const symbols = try a.create(rust.names.Symbols);
+        try symbols.init(a);
+        const global = try a.create(@import("../../types/ty.zig").Global);
+        try global.init(a);
+        source = try std.mem.concat(a, u8, &.{ row[0], items });
+        const names = try a.create(rust.names.Crate);
+        names.* = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "constant", .file = "constant.rs", .read = read, .edition = .rust2024 });
+        try t.expectEqual(0, names.faults().len);
+        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, global, &.{names}, &.{names.rows.len}, 1, &rust.mono.above);
+        var q = db.worker(a, 0);
+        try q.buildIndex();
+        const got: anyerror!u16 = switch ((try @import("../../flow/stored.zig").graph(&q, names.children(names.table.root)[0], false)).*) {
+            .family => 0,
+            .fault => |f| @backingInt(f.code),
+            .refused => |r| r.err,
+        };
+        if (got) |code| {
+            if (code == row[1]) continue;
+        } else |_| {}
+        failed += 1;
+        std.debug.print("row failed: expected {d}, got {any}: {s}\n", .{ row[1], got, row[0] });
+    }
+    if (failed != 0) return error.RowsFailed;
+}

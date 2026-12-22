@@ -74,8 +74,6 @@ pub const Facts = struct {
     constants: IdMap(ids.Def, void) = .empty,
     /// Expressions whose value is made once and lives forever.
     promoted: @import("promote.zig").Roots = .{},
-    /// Of a constant: see `promote.inertConstant`.
-    inert: bool = false,
     /// Borrowed expressions whose temporaries the value of a constant or static keeps.
     lasting: IdMap(hir.Expr, void) = .empty,
     /// The body's own generic arguments, which a `const` block inside it shares.
@@ -596,11 +594,11 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         .const_, .assoc_const => try facts.constants.put(a, r.item.def, {}),
         else => {},
     };
-    try @import("promote.zig").collect(&facts, &solver, h, t);
     switch (q.kind(h.owner)) {
         .static, .const_, .assoc_const, .anon_const => try keep(&facts, a, h, t, h.value, 0),
         else => {},
     }
+    try @import("promote.zig").collect(&facts, &solver, h, t);
     facts.linear = try .collect(&solver, &facts.behavior, t.resolution, h.owner, output, t.local_ty);
     return facts;
 }

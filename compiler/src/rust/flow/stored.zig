@@ -178,6 +178,14 @@ pub fn declared(ts: ty.Types, q: *Worker, d: Def) !ty.Ty {
     };
 }
 
+/// What the value of the constant `d` holds, for all of its arguments.
+pub fn keeps(q: *Worker, d: Def) query.Error!query.Keeps {
+    return switch ((try graph(q, d, false)).*) {
+        .family => |f| f.body.head.keeps,
+        .fault, .refused => q.failed(d, error.GapFaultedBody),
+    };
+}
+
 /// Computes the answer of the topics `graph` and `graphInConst`.
 pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
     if (q.reads == null) if (q.db.recordOf(d)) |record| if (Family.read(record, q.a, d.index, in_const) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.failed(d, err)) |found| {

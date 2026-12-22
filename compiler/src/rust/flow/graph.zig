@@ -251,6 +251,8 @@ pub const Body = struct {
     frame: ?Frame = null,
     /// Of `const { .. }`: its value has its type with `'static` everywhere, and not for all lifetimes.
     eternal: bool = false,
+    /// Of a constant. See `check/constant.zig`.
+    keeps: @import("../types/query.zig").Keeps = .{},
     /// What the columns ask of the arguments. Null where nothing stores the body.
     questions: ?*const @import("questions.zig").Questions = null,
 
