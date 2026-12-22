@@ -93,7 +93,7 @@ const Paths = struct {
     }
 };
 
-const Plan = @import("../../ext/effects/linear.zig").Plan;
+const Plan = @import("../linear.zig").Plan;
 const Analysis = struct {
     plan: Plan,
     body: *const g.Body,

@@ -43,7 +43,7 @@ const Subject = struct {
                     .copy, .move => |v| v,
                     .constant => return error.GapConstantProjection,
                 };
-                const value = try @import("../../ext/types/unions_flow.zig").enter(s, place, ref, p, miss);
+                const value = try @import("../unions.zig").enter(s, place, ref, p, miss);
                 current = .{ .t = s.t.pat_ty[@backingInt(p)], .value = value };
                 continue;
             }

@@ -7,7 +7,7 @@ const paths = @import("paths.zig");
 const types = @import("types.zig");
 const expr = @import("expr.zig");
 const stmts = @import("stmts.zig");
-const hazard = @import("../ext/safe/hazard.zig");
+const hazard = @import("hazard.zig");
 const I = t.Index;
 const L = t.List;
 

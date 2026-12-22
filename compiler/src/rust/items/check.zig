@@ -2,7 +2,7 @@
 const std = @import("std");
 const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
-const query = @import("query.zig");
+const query = @import("../types/query.zig");
 const ty = @import("../types/ty.zig");
 const types = @import("../types/mod.zig");
 const Def = ids.Def;
@@ -367,7 +367,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
         else => "E0438",
     });
     if (q.langOf(tr.def)) |item| switch (item) {
-        .plain_data, .zeroable => try @import("../ext/safe/bytes.zig").check(q, d, i, item == .plain_data),
+        .plain_data, .zeroable => try @import("bytes.zig").check(q, d, i, item == .plain_data),
         .copy => try @import("copy.zig").check(q, d, i),
         else => {},
     };

@@ -16,7 +16,7 @@ const Body = rust.graph.Body;
 const adapters = @import("dispatch.zig");
 const intrinsics = @import("intrinsics.zig");
 const calls = rust.code.calls;
-const unrolling = @import("../ext/comptime/expand.zig");
+const unrolling = @import("expand.zig");
 const places = @import("../code/places.zig");
 const witness = @import("../ext/types/witness.zig");
 pub const native = @import("native.zig");
@@ -40,7 +40,7 @@ pub const Product = struct {
     entry: ssa.FnId = 0,
     module: ssa.Module = .{},
     chain: u32 = 0,
-    effects: []const @import("../ext/effects/row.zig").Row = &.{},
+    effects: []const @import("../effect.zig").Row = &.{},
     fault: ?S = null,
     /// The member of an `inline for` that causes the fault.
     member: S = "",
@@ -770,7 +770,7 @@ pub const Queue = struct {
     pub fn finish(self: *Queue, workers: ?*work.WorkPool) !void {
         var i: usize = 0;
         while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
-        try @import("../ext/effects/mod.zig").check(self);
+        try @import("effects/mod.zig").check(self);
         try self.pool.finish();
         const n = self.jobs.items.len;
         try self.out.module.functions.resize(self.a, n);
@@ -970,7 +970,7 @@ pub fn onTop(a: A, s: *Session, src: S, workers: ?*work.WorkPool, out: *Product,
 
 test {
     _ = native;
-    _ = @import("../ext/effects/mod.zig");
-    _ = @import("../ext/comptime/test.zig");
-    _ = @import("../ext/safe/mod.zig");
+    _ = @import("effects/mod.zig");
+    _ = @import("../tests/comptime.zig");
+    _ = @import("../flow/range/mod.zig");
 }
