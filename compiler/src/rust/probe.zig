@@ -1,13 +1,13 @@
 //! Status-only compiler requests. The broker supplies a restricted reader for
 //! stdin and declared sources. No path or tool from argv is ever opened here.
 const std = @import("std");
-const ids = @import("../ids.zig");
-const names = @import("../names/crate.zig");
-const defs = @import("../names/defs.zig");
-const Session = @import("../session.zig").Session;
-const ty = @import("../types/ty.zig");
-const body = @import("../body/mod.zig");
-const flow = @import("../flow/mod.zig");
+const ids = @import("ids.zig");
+const names = @import("names/crate.zig");
+const defs = @import("names/defs.zig");
+const Session = @import("session.zig").Session;
+const ty = @import("types/ty.zig");
+const body = @import("body/mod.zig");
+const flow = @import("flow/mod.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
 const release = "1.102.0-nightly";
@@ -20,9 +20,9 @@ pub const Context = struct {
     sysroot: ?S = null,
     target: S,
     out_dir: S,
-    read: @import("../names/modules.zig").Read,
+    read: @import("names/modules.zig").Read,
     libraries: []const *const names.Crate = &.{},
-    cfg: @import("../names/cfg.zig").Set = .{},
+    cfg: @import("names/cfg.zig").Set = .{},
 };
 
 /// A rejected probe is a Rust error. A gap is Rust that this front end cannot
@@ -113,6 +113,7 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
     var opts: Options = .{};
     const Key = enum { @"crate-type", @"crate-name", edition, target, @"out-dir", emit, cfg, @"cap-lints" };
     var seen: std.EnumSet(Key) = .empty;
+    var named = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -120,6 +121,15 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
             if (opts.input != null) return error.MultipleProbeInputs;
             if (std.mem.findScalar(u8, arg, 0) != null or arg[0] == '@') return error.UnsupportedProbeArgument;
             opts.input = arg;
+            continue;
+        }
+        if (eql(arg, "-o")) {
+            if (named) return error.RepeatedProbeOption;
+            named = true;
+            i += 1;
+            if (i == args.len) return error.MissingProbeOptionValue;
+            // Nothing is written: the caller reads only the status.
+            if (!eql(args[i], if (@import("builtin").os.tag == .windows) "NUL" else "/dev/null") and !allowedOutput(ctx.out_dir, args[i])) return error.UndeclaredProbeOutput;
             continue;
         }
         if (!std.mem.startsWith(u8, arg, "--")) return error.UnsupportedProbeArgument;
@@ -175,8 +185,8 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
 /// architecture, and verify.sh compares both files with that compiler.
 fn targetFeatures(triple: S) !S {
     const arch = triple[0 .. std.mem.findScalar(u8, triple, '-') orelse return error.UnsupportedProbeTarget];
-    if (eql(arch, "aarch64")) return @embedFile("target_features/aarch64.txt");
-    if (eql(arch, "x86_64") or eql(arch, "i686")) return @embedFile("target_features/x86.txt");
+    if (eql(arch, "aarch64")) return @embedFile("host/target_features/aarch64.txt");
+    if (eql(arch, "x86_64") or eql(arch, "i686")) return @embedFile("host/target_features/x86.txt");
     return error.UnsupportedProbeTarget;
 }
 
@@ -241,6 +251,18 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     q.current = root.options.id;
     q.query_scratch = a;
     try q.buildIndex();
+    // Feature detection asks exactly this. A name that the library neither
+    // declares nor enables may be a language feature or an error (E0635).
+    const data = @import("items/data.zig");
+    var unknown: data.FeatureSet = .empty;
+    try data.enabledFeatures(&q, mem, top, &unknown);
+    if (unknown.count() != 0) for (context.libraries) |lib| {
+        var used: data.FeatureSet = .empty;
+        try data.enabledFeatures(&q, mem, try .init(lib.options.id, 0), &used);
+        for (used.keys()) |name| _ = unknown.swapRemove(name);
+        for (0..lib.rows.len) |i| data.declaredFeatures(&q, try .init(lib.options.id, @intCast(i)), &unknown);
+    };
+    for (unknown.keys()) |name| try verdict.note(false, try std.fmt.allocPrint(mem, "unknown feature {s}", .{name}), top, null, null);
     const local = try a.create(ty.Types.Local);
     defer a.destroy(local);
     try local.init(a);
@@ -288,7 +310,7 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
         try verdict.note(real, std.mem.trimEnd(u8, reason, " "), d, fault.origin.place, @backingInt(fault.origin.token));
     }
     if (typed.faults.len != 0) return;
-    const erased = try @import("../types/mod.zig").fold.erase(types, output);
+    const erased = try @import("types/mod.zig").fold.erase(types, output);
     switch (try flow.runWithItems(mem, types, q, cache, &h, &typed, erased, edition, true)) {
         .body => {},
         .fault => |fault| try verdict.note(@backingInt(fault.code) < 9000, @tagName(fault.code), d, fault.origin.place, @backingInt(fault.origin.token)),
@@ -338,6 +360,10 @@ test "rust.host compiler probe reports pinned identity and checks stdin through 
     try t.expectEqualStrings(version, (try run(a, &.{"--version"}, ctx)).stdout);
     const args: []const S = &.{ "--crate-name", "p", "--crate-type=lib", "--out-dir", "/out", "--emit=llvm-ir", "--target", "target", "--edition=2021", "-" };
     try t.expect((try run(a, args, ctx)) == .stdout);
+    const plain = &[_]S{ "--crate-type=rlib", "--emit=metadata", "--target", "target", "-o" };
+    try t.expect((try run(a, plain ++ &[_]S{ "/out/probe", "-" }, ctx)) == .stdout);
+    try t.expectError(error.UndeclaredProbeOutput, run(a, plain ++ &[_]S{ "/other", "-" }, ctx));
+    try t.expectError(error.MissingProbeOptionValue, run(a, plain, ctx));
     ctx.read = Input.invalid;
     const refused = (try run(a, args, ctx)).rejected;
     defer a.free(refused);
@@ -364,6 +390,25 @@ test "rust.host a compiler probe with a gap anywhere is never rejected" {
     try t.expectEqualStrings("mismatched_types in fn_ probe::wrong at -:1: pub fn wrong() -> bool { 42u8 }", (try run(a, args, ctx)).rejected);
     ctx.read = Input.both;
     try t.expectEqualStrings("async opaque definition in fn_ probe::later at -:2: pub async fn later() {}", (try run(a, args, ctx)).gap);
+    // A feature is known when a library declares or enables it.
+    const Library = struct {
+        fn read(_: A, _: S) !S {
+            return "#![feature(enabled)] #[stable(feature = \"declared\", since = \"1\")] pub struct A; #[cfg(feature = \"absent\")] pub struct B;";
+        }
+        fn known(_: A, _: S) !S {
+            return "#![allow(stable_features)] #![feature(enabled, declared)]";
+        }
+        fn unknown(_: A, _: S) !S {
+            return "#![feature(declared, absent)]";
+        }
+    };
+    var session = try Session.init(a, &.{});
+    _ = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "library", .file = "lib.rs", .read = Library.read, .edition = .rust2021 });
+    ctx.libraries = session.crates.items;
+    ctx.read = Library.known;
+    try t.expect((try run(a, args, ctx)) == .stdout);
+    ctx.read = Library.unknown;
+    try t.expect(std.mem.startsWith(u8, (try run(a, args, ctx)).gap, "unknown feature absent"));
     try t.expect(coded("E0119") and !coded("incomplete impl index") and !coded("E01") and !coded("Error"));
 }
 

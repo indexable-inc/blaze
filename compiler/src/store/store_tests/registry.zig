@@ -36,7 +36,7 @@ fn compileChain(a: std.mem.Allocator, count: usize) ![]dep.Record {
         var constants: std.ArrayList(types.RodataPatch) = .empty;
         var globals: std.ArrayList(types.GlobalPatch) = .empty;
         var externs: std.ArrayList(types.ExternPatch) = .empty;
-        const frame = try backend.compileFunction(a, scratch.allocator(), a, f, .native, null, &words, &calls, &pointers, &constants, &globals, &externs);
+        const frame = try backend.compileFunction(a, scratch.allocator(), a, f, .native, .{}, null, &words, &calls, &pointers, &constants, &globals, &externs);
         record.* = .{
             .path = path,
             .mono = mono_hash,

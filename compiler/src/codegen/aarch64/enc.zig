@@ -16,42 +16,6 @@ pub const umovX_D1 = Neon.umovX_D1;
 pub const rbit = Neon.rbit;
 pub const clz = Neon.clz;
 
-pub threadlocal var testDisableExtensions = false;
-
-fn hostFeature(comptime name: [:0]const u8) bool {
-    const builtin = @import("builtin");
-    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return false;
-    if (builtin.is_test and testDisableExtensions) return false;
-    const Cache = struct {
-        const key = name;
-        const State = enum(u8) { unknown, probing, absent, present };
-        var state = @import("std").atomic.Value(State).init(.unknown);
-    };
-    while (true) switch (Cache.state.load(.acquire)) {
-        .present => return true,
-        .absent => return false,
-        .probing => @import("std").atomic.spinLoopHint(),
-        .unknown => {
-            @branchHint(.cold);
-            if (Cache.state.cmpxchgStrong(.unknown, .probing, .acq_rel, .acquire) != null) continue;
-            var flag: c_int = 0;
-            var len: usize = @sizeOf(c_int);
-            const found = @import("std").c.sysctlbyname(Cache.key, &flag, &len, null, 0) == 0 and
-                len == @sizeOf(c_int) and flag == 1;
-            Cache.state.store(if (found) .present else .absent, .release);
-            return found;
-        },
-    };
-}
-
-pub fn hasCssc() bool {
-    return hostFeature("hw.optional.arm.FEAT_CSSC");
-}
-
-pub fn hasHbc() bool {
-    return hostFeature("hw.optional.arm.FEAT_HBC");
-}
-
 pub const cnt = TwoRegisters(0xDAC0_1C00).encode;
 pub inline fn cntW(rd: u5, rn: u5) u32 {
     return cnt(rd, rn) & 0x7FFF_FFFF;

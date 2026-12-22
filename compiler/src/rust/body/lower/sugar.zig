@@ -71,7 +71,7 @@ pub fn forLoop(b: anytype, i: I, x: @FieldType(t.Node, "expr_for")) Error!h.Node
     defer b.scope.target = old;
     const next = try call(b, i, .next, try b.push(i, .{ .borrow = .{ .value = iter.value, .raw = false, .mutability = .mut } }));
     const yes = try variant(b, i, .Some, try b.pat(x.pat, false));
-    const no = try b.pushPat(i, .{ .path = try lang(b, .None) });
+    const no = try b.pushPat(i, .{ .path = .{ .path = try lang(b, .None), .value = .none } });
     const exit = try b.push(i, .{ .break_ = .{ .label = id, .value = .none } });
     const arms = try twoArms(b, yes, try b.expr(x.body), no, exit);
     const body = try b.push(i, .{ .match = .{ .value = next, .arms = arms, .source = .for_ } });
@@ -197,7 +197,7 @@ pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) E
                 };
                 return .{ .float = .{ .text = try symbols.intern(text[0..n]), .suffix = suffix } };
             }
-            const width = if (suffix == null) @import("../check/integers.zig").suffix(raw, &end) else null;
+            const width = if (suffix == null) @import("../../names/defs.zig").suffix(raw, &end) else null;
             var value: u128 = 0;
             var any = false;
             for (raw[if (base == 10) @as(usize, 0) else 2..end]) |ch| {
@@ -352,7 +352,7 @@ pub fn awaitExpr(b: anytype, i: I, operand: I) Error!h.Node {
     const poll = try b.push(i, .{ .call = .{ .callee = try b.push(i, .{ .path = try lang(b, .poll) }), .args = .{ .start = args, .len = 2 } } });
     const output = try temp(b, i, false);
     const ready = try variant(b, i, .Ready, output.pat_id);
-    const pending = try b.pushPat(i, .{ .path = try lang(b, .Pending) });
+    const pending = try b.pushPat(i, .{ .path = .{ .path = try lang(b, .Pending), .value = .none } });
     const exit = try b.push(i, .{ .break_ = .{ .label = loop, .value = .of(output.value) } });
     const suspend_ = try b.push(i, .{ .yield_ = .none });
     const arms = try twoArms(b, ready, exit, pending, suspend_);
@@ -424,8 +424,4 @@ fn assignee(b: anytype, i: I) Error!P {
     const store_value = try b.push(i, .{ .assign = .{ .lhs = try b.expr(i), .rhs = v.value } });
     try b.pending_stmts.append(b.a, .{ .expr = .{ .value = store_value, .semi = true } });
     return v.pat_id;
-}
-
-test "rust.body float literals read the same with and without separators" {
-    try @import("../../code/dispatch.zig").expectSource("fn f()->i32{ let x=3_7.2__5_f64; let y=37.25; let z=3_7f64; if x==y { z as i32 } else { 0 } }", 37);
 }

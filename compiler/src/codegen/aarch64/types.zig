@@ -4,6 +4,9 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const BlockId = ssa.BlockId;
 const common = @import("../common.zig");
 
+/// What the machine that runs the code may execute. Emitters never ask the host.
+pub const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
+
 pub const CodegenMode = enum {
     native,
     sfi_aarch64_v1,

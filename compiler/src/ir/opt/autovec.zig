@@ -766,7 +766,7 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
             var module = ssa.Module{};
             defer module.deinit(a);
             _ = try module.addFunction(a, try @import("../verify_packet.zig").cloneFunction(a, &f));
-            var image = try @import("../../codegen/aarch64.zig").compileModule(a, &module, .native);
+            var image = try @import("../../codegen/aarch64.zig").compileModule(a, &module, .native, .native());
             defer image.deinit(a);
             for (0..32) |len| {
                 var data: [64]u64 = undefined;

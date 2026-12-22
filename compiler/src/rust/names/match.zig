@@ -577,7 +577,7 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
     const parseFragment = parse orelse return error.FragmentParserUnavailable;
     const projection = try whole.projected(a);
     const start = if (projection.forward.len == 0) at else projection.forward[at - projection.first];
-    projection.tokens_.extensions = @import("../ext/types/edition.zig").enabled(.macro_extensions, edition);
+    projection.tokens_.extensions = @import("../edition.zig").enabled(.macro_extensions, edition);
     var parsed = try parseFragment(a, &projection.tokens_, mode, start);
     defer parsed.tree.deinit(a);
     whole.remainder = parsed.remainder;

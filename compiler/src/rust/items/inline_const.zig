@@ -94,7 +94,7 @@ fn resultType(q: anytype, d: Def, call: @FieldType(tree.Node, "expr_call"), allo
     const actual = try paths.args(q, d, &ctx, def, args, .no_args);
     return fold.subst(q.types, result, actual) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        else => q.fail(d, "inline constant return type substitution"),
+        else => q.gap(d, "inline constant return type substitution"),
     };
 }
 
@@ -216,8 +216,8 @@ pub fn inlineConstant(q: anytype, d: Def) Error!?ty.Ty {
 }
 
 fn expandedType(q: anytype, d: Def, n: Index, depth: u32) Error!?ty.Ty {
-    if (depth >= 128) return q.fail(d, "inline constant expansion depth");
-    const out = q.db.crates[d.crate].output(.{ .buffer = q.bufferOf(d), .node = n }) orelse return q.fail(d, "inline constant macro tail");
+    if (depth >= 128) return q.gap(d, "inline constant expansion depth");
+    const out = q.db.crates[d.crate].output(.{ .buffer = q.bufferOf(d), .node = n }) orelse return q.gap(d, "inline constant macro tail");
     const saved = q.expansion;
     defer q.expansion = saved;
     q.expansion = .{ .owner = d, .depth = q.stack.items.len, .buffer = out.buffer };
@@ -230,8 +230,8 @@ fn blockType(q: anytype, d: Def, n: Index, depth: u32) Error!?ty.Ty {
     if (stmts.len == 0) return .unit;
     const last = stmts[stmts.len - 1];
     const tail = switch (tr.get(last)) {
-        .stmt_expr => |s| if (s.attrs.len != 0) return q.fail(d, "conditional inline constant tail") else if (s.semi == .yes) return .unit else unparen(tr, s.value),
-        .stmt_macro => |s| if (s.attrs.len != 0) return q.fail(d, "conditional inline constant tail") else if (s.semi == .yes) return .unit else return expandedType(q, d, last, depth),
+        .stmt_expr => |s| if (s.attrs.len != 0) return q.gap(d, "conditional inline constant tail") else if (s.semi == .yes) return .unit else unparen(tr, s.value),
+        .stmt_macro => |s| if (s.attrs.len != 0) return q.gap(d, "conditional inline constant tail") else if (s.semi == .yes) return .unit else return expandedType(q, d, last, depth),
         .stmt_empty, .stmt_let => return .unit,
         else => return null,
     };
@@ -241,10 +241,10 @@ fn blockType(q: anytype, d: Def, n: Index, depth: u32) Error!?ty.Ty {
 fn tailType(q: anytype, d: Def, n: Index, depth: u32) Error!?ty.Ty {
     const tr = &q.source(d).tree;
     const tail = unparen(tr, n);
-    if (tail == .none) return q.fail(d, "missing inline constant tail");
+    if (tail == .none) return q.gap(d, "missing inline constant tail");
     switch (tr.get(tail)) {
         .block => |b| if (b.kind == .plain and b.attrs.len == 0 and b.label.unwrap() == null) {
-            if (depth >= 128) return q.fail(d, "inline constant block depth");
+            if (depth >= 128) return q.gap(d, "inline constant block depth");
             return blockType(q, d, tail, depth + 1);
         },
         .expr_assign, .expr_assign_op, .expr_while, .expr_for => return .unit,
@@ -257,7 +257,7 @@ fn tailType(q: anytype, d: Def, n: Index, depth: u32) Error!?ty.Ty {
         .expr_macro => return expandedType(q, d, tail, depth),
         .expr_cast => |x| {
             if (tr.tag(x.ty) == .ty_path) {
-                const p = q.path(d, tr.as(.ty_path, x.ty).path) orelse return q.fail(d, "inline cast type");
+                const p = q.path(d, tr.as(.ty_path, x.ty).path) orelse return q.gap(d, "inline cast type");
                 if (p.unresolved == 0 and p.res == .prim) return .prim(p.res.prim);
             }
         },

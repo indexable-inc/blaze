@@ -146,7 +146,7 @@ test "peephole native module calls a compacted multiply-accumulate leaf" {
     try leaf.ret(try leaf.add(z, try leaf.mul(x, y)));
     _ = try module.addFunction(a, try leaf.finish());
 
-    var image = try compileModule(a, &module, .native);
+    var image = try compileModule(a, &module, .native, .native());
     defer image.deinit(a);
     const target = image.fn_byte_offsets.items[1] / 4;
     for (image.words.items[0..target], 0..) |word, pc| {

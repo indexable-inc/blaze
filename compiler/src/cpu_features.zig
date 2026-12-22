@@ -26,12 +26,6 @@ pub const CpuFeatures = packed struct(u64) {
     }
 };
 pub const native = CpuFeatures.native;
-pub fn nativeMask() u64 {
-    return native().mask();
-}
-pub fn portableMask() u64 {
-    return (CpuFeatures{}).mask();
-}
 
 var snapshot: @import("fast/sync.zig").Once(CpuFeatures) = .{};
 
@@ -101,9 +95,8 @@ fn decodeLinux(hw: u64, hw2: u64) CpuFeatures {
 
 test "main.cpu_features CpuFeatures mask excludes scheduling facts" {
     const topology: CpuFeatures = .{ .perflevel0_cpus = 6, .l1d_bytes = 65536 };
-    try std.testing.expectEqual(portableMask(), topology.mask());
-    try std.testing.expectEqual(native().mask(), nativeMask());
-    if (builtin.cpu.arch != .aarch64 or builtin.os.tag == .windows) try std.testing.expectEqual(portableMask(), nativeMask());
+    try std.testing.expectEqual((CpuFeatures{}).mask(), topology.mask());
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag == .windows) try std.testing.expectEqual((CpuFeatures{}).mask(), native().mask());
 }
 test "main.cpu_features CpuFeatures Linux high bits and MTE generations" {
     const cpu = decodeLinux(1 << 7, (1 << 18) | (1 << 22) | (1 << 34) | (1 << 38) | (1 << 44));
