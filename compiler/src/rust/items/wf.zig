@@ -360,6 +360,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 },
                 .alias => |x| {
                     for (try c.q.predicates(x.def)) |p| try c.declared(p, x.args);
+                    if (x.kind == .opaque_) if (query.definer(c.q, x.def)) |of| if (c.q.kind(of) == .type_alias)
+                        for (try c.q.predicates(of)) |p| try c.declared(p, x.args);
                     // The new goal has a binder of its own, which would catch the lifetime.
                     if (x.kind == .projection and c.ts.flags(x.args).outer == 0) {
                         const tr = c.q.parent(x.def) orelse return error.MissingProjectionParent;

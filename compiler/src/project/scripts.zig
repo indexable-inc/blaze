@@ -192,20 +192,29 @@ const Making = struct {
     }
 
     fn open(m: *Making, published: Place, own: ?Place) !*Live {
-        var at = published;
-        at.store.native = try host_program.Compiler.digest(m.a);
         const base = try session.pinned(m.a);
-        m.cache = try at.store.cached(m.a, false);
+        m.cache = try published.store.cached(m.a, false);
         m.prober = .{ .io = m.io, .source = base, .context = &m.live, .library = Live.probed };
         var h = std.crypto.hash.Blake3.init(.{});
         h.update(&try @import("../store/artifact_cache.zig").compilerId(m.io));
         h.update(base);
         var by: [32]u8 = undefined;
         h.final(&by);
-        try m.live.open(m.a, m.io, at, own, &m.cache, &m.prober, by, m.w, true, m.workers);
+        try m.live.open(m.a, m.io, published, own, &m.cache, &m.prober, by, m.w, true, m.workers);
         return &m.live;
     }
 };
+
+/// `store` for a command whose own back end is `native`: it makes again what another one made, and `Store.earlier`
+/// tells it which outputs stay.
+fn madeBy(store: host.images.Store, native: [32]u8) host.images.Store {
+    var result = store;
+    if (store.native) |last| if (!std.mem.eql(u8, &last, &native)) {
+        result.earlier = last;
+    };
+    result.native = native;
+    return result;
+}
 
 /// Reads outputs of earlier runs. It never compiles, and starts only macros, confined, unless it is a command's.
 pub const Replay = struct {
@@ -242,8 +251,9 @@ pub const Replay = struct {
         };
         self.making = making;
         // Programs of another version of our back end are not used, also when the store was filled with them.
-        self.store.native = try host_program.Compiler.digest(a);
-        if (try host.images.Store.open(a, io, try making.directory())) |store| self.own = try .open(a, store);
+        const native = try host_program.Compiler.digest(a);
+        self.store = madeBy(self.store, native);
+        if (try host.images.Store.open(a, io, try making.directory())) |store| self.own = try .open(a, madeBy(store, native));
         return self;
     }
 
@@ -525,7 +535,7 @@ pub const Live = struct {
         const id = host.images.macroProgram(crates[index].?);
         const guard = try l.lock(units[index], id);
         defer guard.close(l.io);
-        if (try files.hasFile(l.io, try store.program(l.a, id, .{ .native = store.native.? }))) return;
+        if (try store.ours(l.a, id, store.native.?) != null) return;
         if (try l.known(index, id)) return;
         const unit = units[index];
         const name = try std.fmt.allocPrint(l.keep, "the macros of {s}-{s}", .{ unit.package.name, unit.package.version });

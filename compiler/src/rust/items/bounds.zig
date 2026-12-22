@@ -7,6 +7,7 @@ const ty = @import("../types/ty.zig");
 const query = @import("../types/query.zig");
 const paths = @import("paths.zig");
 const lower = @import("lower.zig");
+const constrained = @import("constrained.zig");
 const Context = @import("context.zig").Context;
 const Def = ids.Def;
 const Error = query.Error;
@@ -108,11 +109,13 @@ const Set = struct {
         switch (t.get(a)) {
             .paren_args => |p| {
                 const out = if (is_async) q.lang(.async_fn_once_output) else q.lang(.fn_once_output);
+                const value: Term = if (p.output == .none) .unit else try lower.lower(q, d, outer, p.output);
+                try constrained.check(q, d, .bound, q.types.items(tr.args), value);
                 try s.add(q, .{ .is_projection = .{
                     .regions = outer.regions,
                     .def = out orelse return q.fail(d, "missing callable output"),
                     .args = tr.args,
-                    .term = .of(.ty, if (p.output == .none) .unit else try lower.lower(q, d, outer, p.output)),
+                    .term = .of(.ty, value),
                 } });
             },
             .angle_args => |angle| for (t.list(angle.args)) |child| switch (t.get(child)) {
@@ -127,11 +130,13 @@ const Set = struct {
                     if (tag == .assoc_eq) {
                         if (t.tag(binding.value) == .arg_const) return q.gap(d, "associated const equality");
                         c.object = .re_static;
+                        const value = try lower.lower(q, d, c, binding.value);
+                        try constrained.check(q, d, .bound, q.types.items(args), value);
                         try s.add(q, .{ .is_projection = .{
                             .regions = c.regions,
                             .def = m.def,
                             .args = args,
-                            .term = .of(.ty, try lower.lower(q, d, c, binding.value)),
+                            .term = .of(.ty, value),
                         } });
                     } else {
                         const proj = try q.types.make(.{ .alias = .{ .kind = .projection, .def = m.def, .args = args } });

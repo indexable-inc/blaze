@@ -7,6 +7,8 @@
 //!   HOME/tools-<tools>/toolchain  the pinned Zig that answers for them, and its digest
 //!   HOME/probes/                  see probes.zig
 //!   HOME/<module id>/<Compiler.file>
+//!   HOME/<module id>/<Compiler.file>.same
+//!                                 instead of a program: the compiler of ours that made these bytes first
 //!   HOME/<module id>/out-<compiler, tools and script environment>/
 //!   HOME/records/<transcript key>
 //! A reader never compiles or runs anything. Only the holder of HOME/lock writes.
@@ -65,6 +67,8 @@ pub const Store = struct {
     roots: usize = 0,
     /// Set when readers may use scripts that our own back end compiled.
     native: ?Digest = null,
+    /// The `native` of the last finished run, for a run that makes programs.
+    earlier: ?Digest = null,
 
     /// Null when no run of this scheme finished yet.
     pub fn open(a: A, io: std.Io, home: S) !?Store {
@@ -136,14 +140,32 @@ pub const Store = struct {
     /// The compiler whose program for `id` is used: the older one while it has one.
     pub fn compiled(self: Store, a: A, id: Digest) !?Compiler {
         if (try exists(self.io, try self.program(a, id, .older))) return .older;
-        const native = Compiler{ .native = self.native orelse return null };
-        return if (try exists(self.io, try self.program(a, id, native))) native else null;
+        return self.ours(a, id, self.native orelse return null);
+    }
+
+    /// What `native` made for `id`, under the name of the compiler of ours that made the same bytes first. A script
+    /// that did not change keeps its output directory, whose path is in its output.
+    pub fn ours(self: Store, a: A, id: Digest, native: Digest) !?Compiler {
+        const by = Compiler{ .native = native };
+        const file = try self.program(a, id, by);
+        const text = Dir.cwd().readFileAlloc(self.io, try same(a, file), a, .limited(65)) catch |err| switch (err) {
+            error.FileNotFound => return if (try exists(self.io, file)) by else null,
+            else => return err,
+        };
+        var first: Digest = undefined;
+        if (text.len != 64) return error.CorruptHostStore;
+        _ = std.fmt.hexToBytes(&first, text) catch return error.CorruptHostStore;
+        return .{ .native = first };
+    }
+
+    fn same(a: A, file: S) !S {
+        return std.mem.concat(a, u8, &.{ file, ".same" });
     }
 
     /// The program that runs the macros of the crate with this identity.
     pub fn macrosOf(self: Store, a: A, crate: Digest) !?S {
-        const file = try self.program(a, macroProgram(crate), .{ .native = self.native orelse return null });
-        return if (try exists(self.io, file)) file else null;
+        const id = macroProgram(crate);
+        return try self.program(a, id, try self.ours(a, id, self.native orelse return null) orelse return null);
     }
 
     /// Names the two files that run a macro. The shim is not one of them.
@@ -278,10 +300,10 @@ pub const Builder = struct {
         for ([_]S{ "records", "probes" }) |name| try cwd.createDirPath(io, try join(a, &.{ store.home, name }));
         store.library = try std.mem.concat(a, u8, &.{ "macros-", (try hex(a, try cache.fileHash(io, cwd, library)))[0..16] });
         _ = try cwd.updateFile(io, library, cwd, try store.macroLibrary(a), .{});
-        if (try earlier(a, store, seen)) |name| {
-            store.tools = name;
-            return .{ .store = store };
-        }
+        store.tools = try named(a, store, seen);
+        if (try Store.open(a, io, store.home)) |last| store.earlier = last.native;
+        // Those of a link are whole.
+        if (store.tools.ptr != seen.ptr) return .{ .store = store };
         try cwd.createDirPath(io, try store.tool(a, "bin"));
         _ = try cwd.updateFile(io, worker, cwd, try store.tool(a, "worker"), .{});
         for (host.tool_broker.Tools.names) |name| {
@@ -300,29 +322,17 @@ pub const Builder = struct {
         return hex(a, cache.finish(&h));
     }
 
-    /// Tools with the same content that have another name, because the macro library was once part of it. Outputs
-    /// contain the paths of their tools and of their own directory, so neither can be renamed: a link from the
-    /// name that `seen` gives keeps the tools, and with them every output, for good.
-    fn earlier(a: A, store: Store, seen: S) !?S {
-        const link = try std.mem.concat(a, u8, &.{ "tools-", seen });
-        var dir = try Dir.cwd().openDir(store.io, store.home, .{});
-        defer dir.close(store.io);
+    /// The name that these tools have for good. Outputs contain the paths of their tools and of their own directory,
+    /// so tools that were installed under another name keep it, and a link leads there from the name that `sees` gives.
+    fn named(a: A, store: Store, seen: S) !S {
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        if (dir.readLink(store.io, link, &buffer)) |size| {
-            const to = buffer[0..size];
-            if (!std.mem.startsWith(u8, to, "tools-")) return error.CorruptHostStore;
-            return try a.dupe(u8, to["tools-".len..]);
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            error.NotLink => return null,
+        const size = Dir.cwd().readLink(store.io, try store.tool(a, ""), &buffer) catch |err| switch (err) {
+            error.FileNotFound, error.NotLink => return seen,
             else => return err,
-        }
-        const old = try Store.open(a, store.io, store.home) orelse return null;
-        const tools = try old.toolchain(a) orelse return null;
-        const same = try sees(a, store.io, try old.tool(a, "worker"), try join(a, &.{ tools.shims, "rustc" }), tools.digest);
-        if (!std.mem.eql(u8, same, seen) or std.mem.eql(u8, old.tools, seen)) return null;
-        try dir.symLink(store.io, try std.mem.concat(a, u8, &.{ "tools-", old.tools }), link, .{ .is_directory = true });
-        return old.tools;
+        };
+        const to = buffer[0..size];
+        if (!std.mem.startsWith(u8, to, "tools-")) return error.CorruptHostStore;
+        return a.dupe(u8, to["tools-".len..]);
     }
 
     /// The stored image with its output directory. Null when nothing compiled it yet.
@@ -336,8 +346,16 @@ pub const Builder = struct {
     /// Readers use it once `store.native` is its digest and `Store.commit` ran.
     pub fn adopt(self: *const Builder, a: A, id: Digest, native: Digest, path: S) !void {
         const to = try self.store.program(a, id, .{ .native = native });
-        try Dir.cwd().createDirPath(self.store.io, std.fs.path.dirname(to).?);
-        try Dir.cwd().rename(path, Dir.cwd(), to, self.store.io);
+        const io = self.store.io;
+        try Dir.cwd().createDirPath(io, std.fs.path.dirname(to).?);
+        if (self.store.earlier) |last| if (!std.mem.eql(u8, &last, &native)) if (try self.store.ours(a, id, last)) |first| {
+            const file = try self.store.program(a, id, first);
+            if (std.mem.eql(u8, &try cache.fileHash(io, Dir.cwd(), file), &try cache.fileHash(io, Dir.cwd(), path))) {
+                try replace(io, try Store.same(a, to), try hex(a, first.native));
+                return Dir.cwd().deleteFile(io, path);
+            }
+        };
+        try Dir.cwd().rename(path, Dir.cwd(), to, io);
     }
 };
 
@@ -421,6 +439,18 @@ test "rust.host two compilers never share a program or an output directory" {
     try t.expectEqualDeep(Compiler{ .native = native }, try store.compiled(a, id));
     try tmp.dir.writeFile(t.io, .{ .sub_path = try join(a, &.{ try hex(a, id), "program" }), .data = "older" });
     try t.expectEqualDeep(@as(Compiler, .older), try store.compiled(a, id));
+    // A later compiler that makes the same bytes uses the first one's program, and so does the one after it.
+    var later = store;
+    var last = native;
+    for ([_]Digest{ @splat(7), @splat(8), @splat(9) }, [_]S{ "native", "native", "changed" }) |digest, bytes| {
+        later.earlier, later.native = .{ last, digest };
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "made", .data = bytes });
+        try (Builder{ .store = later }).adopt(a, id, digest, try join(a, &.{ home, "made" }));
+        const by = Compiler{ .native = if (bytes[0] == 'n') native else digest };
+        try t.expectEqualDeep(by, (try later.ours(a, id, digest)).?);
+        try t.expectEqualStrings(bytes, try Dir.cwd().readFileAlloc(t.io, try later.program(a, id, by), a, .unlimited));
+        last = digest;
+    }
     const runs = macroProgram(id);
     try t.expectEqual(null, try store.macrosOf(a, id));
     try tmp.dir.createDirPath(t.io, try hex(a, runs));
@@ -461,14 +491,13 @@ test "rust.host a new macro library keeps the tools and the output directories o
     try t.expectEqualStrings(one.tools, two.tools);
     try t.expect(!std.mem.eql(u8, try one.expanding(a), try two.expanding(a)));
     try t.expect(!std.mem.eql(u8, one.tools, (try Made.with(a, base, "one", "shim2", "zig")).tools));
-    // A store that named its tools otherwise keeps that name, also once its `ready` file is another's.
+    // A link keeps the name that tools had before.
     const old: S = &@as([64]u8, @splat('0'));
     var dir = try tmp.dir.openDir(t.io, "home", .{});
     defer dir.close(t.io);
-    try dir.rename(try std.mem.concat(a, u8, &.{ "tools-", one.tools }), dir, try std.mem.concat(a, u8, &.{ "tools-", old }), t.io);
-    try (Store{ .io = t.io, .home = home, .tools = old, .count = 1 }).commit(a);
-    try t.expectEqualStrings(old, (try Made.with(a, base, "one", "shim", "zig")).tools);
-    try dir.deleteFile(t.io, try ready(a));
+    const names = [_]S{ try std.mem.concat(a, u8, &.{ "tools-", one.tools }), try std.mem.concat(a, u8, &.{ "tools-", old }) };
+    try dir.rename(names[0], dir, names[1], t.io);
+    try dir.symLink(t.io, names[1], names[0], .{ .is_directory = true });
     const again = try Made.with(a, base, "two", "shim", "zig");
     try t.expectEqualStrings(old, again.tools);
     try again.commit(a);

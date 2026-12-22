@@ -17,7 +17,6 @@ const graph = @import("../rust/package/mod.zig");
 const session = @import("../rust/session.zig");
 const names = @import("names.zig");
 const Queue = @import("script_queue.zig").Queue;
-const files = @import("../project/files.zig");
 const host_program = @import("../project/host_program.zig");
 const pool = @import("../fast/work_pool.zig");
 const Prober = @import("../project/prober.zig").Prober;
@@ -34,7 +33,7 @@ const threads = 4;
 const lanes = 4;
 
 /// What the parent tells a lane first, and what a lane answers to each task.
-const Setup = struct { home: S, tools: S, library: ?S, by: S, macros: bool };
+const Setup = struct { home: S, tools: S, library: ?S, earlier: ?[32]u8, by: S, macros: bool };
 const Task = struct { root: S, unit: usize };
 const Done = struct { good: bool, ran: []const S, checking: []const S, refused: []const Refusal, compiled: usize, executions: usize };
 
@@ -67,7 +66,7 @@ pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
     const buffer = try keep.alloc(u8, 1 << 20);
     var in = Io.File.stdin().readerStreaming(io, buffer);
     const setup = try std.json.parseFromSliceLeaky(Setup, keep, try in.interface.takeDelimiter('\n') orelse return error.MissingScriptSetup, .{ .allocate = .alloc_always });
-    const store = host.images.Store{ .io = io, .home = setup.home, .tools = setup.tools, .library = setup.library, .native = try host_program.Compiler.digest(keep) };
+    const store = host.images.Store{ .io = io, .home = setup.home, .tools = setup.tools, .library = setup.library, .native = try host_program.Compiler.digest(keep), .earlier = setup.earlier };
     var log_buffer: [1024]u8 = undefined;
     var log = Io.File.stderr().writerStreaming(io, &log_buffer);
     var by: [32]u8 = undefined;
@@ -139,7 +138,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
     h.update(try session.pinned(keep));
     var by: [32]u8 = undefined;
     h.final(&by);
-    const setup: Setup = .{ .home = builder.store.home, .tools = builder.store.tools, .library = builder.store.library, .by = try std.fmt.allocPrint(keep, "{x}", .{&by}), .macros = compiles_macros };
+    const setup: Setup = .{ .home = builder.store.home, .tools = builder.store.tools, .library = builder.store.library, .earlier = builder.store.earlier, .by = try std.fmt.allocPrint(keep, "{x}", .{&by}), .macros = compiles_macros };
     var queue = Queue{ .a = keep, .io = io, .w = w, .store = builder.store, .roots = limit };
     {
         var live: Live = undefined;
