@@ -46,6 +46,8 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
             for (tr.list(f.params)) |n| if (tr.as(.param, n).ty == .none) return (try q.callable(d)).signature;
             return function(q, d, &c, .{ .is_const = f.flags.is_const, .is_async = f.flags.is_async, .is_gen = f.flags.is_gen }, .empty, f.params, f.ret);
         },
+        // An `async` or `gen` block. Its body says what it gives.
+        .block => return (try q.callable(d)).signature,
         else => return q.fail(d, "signature of non-function"),
     }
 }
@@ -209,6 +211,11 @@ pub const Closure = struct {
 pub fn closures(q: anytype, owner: Def) Error![]const Closure {
     const above = q.db.above orelse return q.fail(owner, "body source unavailable");
     return above.closures(q, owner);
+}
+
+pub fn checked(q: anytype, d: Def) Error!query.Stored {
+    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    return above.checked(q, d);
 }
 
 pub fn callable(q: anytype, d: Def) Error!query.Callable {

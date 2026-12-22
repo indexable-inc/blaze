@@ -219,7 +219,7 @@ const Writer = struct {
             if (!w.c.active(w.place(n))) continue;
             const field = w.t.as(.field, n).name.unwrap();
             if (w.kind == .order) try w.put("let __r=");
-            try w.out.print(w.c.a, "__Trait::{s}(", .{w.method});
+            if (w.kind == .check) try w.put("__is(") else try w.out.print(w.c.a, "__Trait::{s}(", .{w.method});
             try w.reference(name, field, "self", i);
             if (w.kind == .hash) try w.put(",__state");
             if (w.kind == .order) {

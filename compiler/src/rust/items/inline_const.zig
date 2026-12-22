@@ -21,7 +21,7 @@ fn target(q: anytype, d: Def, path: Index) ?Def {
 
 // An escaping bound region needs a call-site replacement. Static regions
 // and regions bound by a nested function pointer can be kept intact.
-fn fixed(q: anytype, t: ty.Ty) bool {
+pub fn fixed(q: anytype, t: ty.Ty) bool {
     const flags = q.types.flags(t);
     return !flags.has_param and !flags.has_infer and !flags.has_placeholder and !flags.has_err and flags.outer == 0;
 }

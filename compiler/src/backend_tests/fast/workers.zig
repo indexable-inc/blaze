@@ -5,7 +5,7 @@ const builtin = @import("builtin");
 const t = std.testing;
 const a = t.allocator;
 const smp = std.heap.smp_allocator;
-const wp = @import("../work_pool.zig");
+const wp = @import("../../fast/work_pool.zig");
 const fast = builtin.mode == .fast;
 const mode = @tagName(builtin.mode);
 const print = std.debug.print;

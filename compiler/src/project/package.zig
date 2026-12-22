@@ -17,6 +17,8 @@ pub const Unit = graph.Unit;
 
 pub const Options = struct {
     dir: S,
+    /// One program without a manifest: a file in `dir`.
+    file: ?S = null,
     /// Where sources may lie. Without any, in the packages of the plan and in `dir`.
     roots: []const S = &.{},
     /// The library alone with what it needs, or every target.
@@ -37,7 +39,7 @@ pub const Package = struct {
     pub fn open(a: A, lib: ?*const Library, cache: *graph.Cache, replay: ?*Replay, o: Options) !Package {
         const start = now();
         const meter = Meter.start(.thread);
-        const units = try graph.plan(a, cache, o.dir, o.graph);
+        const units = if (o.file) |name| try a.dupe(Unit, &.{try alone(a, o.dir, name)}) else try graph.plan(a, cache, o.dir, o.graph);
         if (units.len == 0) return error.NoTargets;
         const root = switch (o.goal) {
             .library => try session.libraryUnit(units, o.dir),
@@ -77,6 +79,29 @@ pub const Package = struct {
         return out.items;
     }
 };
+
+/// A program of the newest Rust edition that uses only the library.
+fn alone(a: A, dir: S, file: S) !Unit {
+    const name = path.stem(file);
+    const crate_name = try a.dupe(u8, name);
+    std.mem.replaceScalar(u8, crate_name, '-', '_');
+    for (crate_name, 0..) |c, i| if (c != '_' and !(if (i == 0) std.ascii.isAlphabetic(c) else std.ascii.isAlphanumeric(c))) return error.FileNameIsNoCrateName;
+    return .{
+        .package = .{ .dir = dir, .name = name, .version = "0.0.0" },
+        .target = .{ .kind = .bin, .name = name, .path = file },
+        .crate_name = crate_name,
+        .root = try path.join(a, &.{ dir, file }),
+        .edition = .rust2024,
+        .features = &.{},
+        .cfgs = &.{},
+        .env = &.{},
+        .run_env = &.{},
+        .dependencies = &.{},
+        .build_script = null,
+        .host = false,
+        .harness = false,
+    };
+}
 
 /// Published sources that were fetched before. Nothing here reaches the network.
 pub fn registry(a: A, io: std.Io) !graph.Cache {

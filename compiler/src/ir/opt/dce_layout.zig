@@ -59,6 +59,18 @@ fn computeHotColdBlockOrder(scratch: Allocator, func: *const Function, module_op
     const ops = func.insts.items(.op);
     const rhs = func.insts.items(.rhs);
     const aux = func.insts.items(.aux);
+    // Unwinding is rare: landing pads go last, with all that only they reach.
+    var pads = false;
+    for (func.blocks.items) |block| {
+        if (block.inst_end <= block.inst_start or ops[block.inst_end - 1] != .unwind) continue;
+        cold.set(rhs[block.inst_end - 1]);
+        pads = true;
+    }
+    if (pads) for (rpo[1..]) |b| {
+        for (func.predsOf(b)) |p| {
+            if (!cold.get(p)) break;
+        } else cold.set(b);
+    };
     for (0..2) |_| {
         var i = rpo.len;
         while (i > 1) {
@@ -69,11 +81,12 @@ fn computeHotColdBlockOrder(scratch: Allocator, func: *const Function, module_op
             const end = block.inst_end - 1;
             const f = aux[end];
             const t = rhs[end];
-            if (switch (ops[end]) {
+            if (switch (ops[end].terminator() orelse continue) {
                 .ret => func.isColdBlock(b, module_opt),
                 .jump => f < n and f != 0 and cold.get(f),
                 .branch => t < n and f < n and t != 0 and f != 0 and cold.get(t) and cold.get(f),
-                else => false,
+                .unwind => f < n and f != 0 and cold.get(f),
+                .trap => false,
             }) cold.set(b);
         }
     }
@@ -200,7 +213,7 @@ pub fn compactAndDce(
             }
         }
         switch (ops[id]) {
-            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .block, .trap, .jump, .atomic_fence, .nop => {},
+            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
             .add,
             .sub,
             .mul,
@@ -386,14 +399,14 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
     for (0..new_insts.len) |idx| {
         switch (n_ops[idx]) {
             .block, .phi, .jump => n_auxs[idx] = layout.map(n_auxs[idx]),
-            .branch => {
+            .branch, .unwind => {
                 n_auxs[idx] = layout.map(n_auxs[idx]);
                 n_rhss[idx] = layout.map(n_rhss[idx]);
             },
             else => {},
         }
         switch (n_ops[idx]) {
-            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .block, .trap, .jump, .atomic_fence, .nop => {},
+            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
             .add,
             .sub,
             .mul,

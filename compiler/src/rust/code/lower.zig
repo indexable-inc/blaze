@@ -17,6 +17,7 @@ const places = @import("places.zig");
 const values = @import("values.zig");
 const floats = @import("floats.zig");
 const soft = @import("soft.zig");
+pub const unwind = @import("unwind.zig");
 // The words of the widest value that lives in registers.
 pub const stride = 2;
 const V = ssa.ValueId;
@@ -90,12 +91,18 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     try places.reserve(&c, a, opts.drops);
     const entry = try calls.parameters(&c, &plan);
     c.location = entry.location;
+    const entered = try unwind.entered(&c, a, opts);
+    defer if (entered) |x| a.free(x);
     if (opts.variadic_definition) try @import("intrinsics.zig").start(&c, &plan);
     if (prologue) try b.jump(1);
     for (body.blocks, 0..) |block, i| {
-        if (block.cleanup) return error.GapCleanup;
         c.site = .{ .crate = body.owner.crate, .origin = block.origin };
+        c.block = @fromBackingInt(@as(u32, @intCast(i)));
         if (i != 0 or prologue) b.switchToBlock(@intCast(i + c.block_base));
+        if (entered) |x| if (!x[i]) {
+            try b.trap();
+            continue;
+        };
         for (try range(graph.Statement, body.statements, block.statements)) |s| switch (s) {
             .assign => |x| try c.assign(x.place, x.value),
             // Stack slots live for the entire frame.
@@ -130,20 +137,23 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
                 }
                 if (targets.len == 0) try b.jump(fallback);
             },
-            .unwind_resume => return error.GapUnwind,
+            .unwind_resume => try unwind.onward(&c, opts.unwinding),
             .unwind_terminate, .unreachable_ => try b.trap(),
             .drop => |d| try @import("dispatch.zig").emit(&c, d, opts),
             .call => |call| try calls.emit(&c, call, opts),
             .tail_call => return error.GapTailCall,
-            .assert => |check| try @import("dispatch.zig").assertion(&c, @fromBackingInt(@as(u32, @intCast(i))), check, opts),
+            .assert => |check| try @import("dispatch.zig").assertion(&c, c.block, check, opts),
             .yield, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
-            .asm_ => return error.GapAssembly,
         }
     }
     if (c.trap_block) |id| {
         b.switchToBlock(id);
         try b.trap();
     }
+    for (std.enums.values(unwind.End)) |end| if (c.ends.get(end)) |id| {
+        b.switchToBlock(id);
+        try unwind.finish(&c, end, opts);
+    };
     return b.finish();
 }
 
@@ -187,6 +197,9 @@ pub const Context = struct {
     va_list: V = ssa.NONE,
     checks: ?calls.Checks = null,
     trap_block: ?ssa.BlockId = null,
+    ends: std.EnumArray(unwind.End, ?ssa.BlockId) = .initFill(null),
+    /// The block being lowered.
+    block: graph.Block = .entry,
     vtables: ?*const virtual.Registry = null,
     pool: ?*const constants.Pool = null,
     records: ?*const records_api.Table = null,
@@ -208,6 +221,11 @@ pub const Context = struct {
     fn failure(c: *Context) !ssa.BlockId {
         if (c.trap_block == null) c.trap_block = try c.b.createBlock();
         return c.trap_block.?;
+    }
+    /// The block that reports a panic which must not go on.
+    pub fn end(c: *Context, why: unwind.End) !ssa.BlockId {
+        if (c.ends.get(why) == null) c.ends.set(why, try c.b.createBlock());
+        return c.ends.get(why).?;
     }
     pub fn blockId(c: *Context, id: graph.Block) !ssa.BlockId {
         if (@backingInt(id) >= c.body.blocks.len) return error.InvalidTarget;

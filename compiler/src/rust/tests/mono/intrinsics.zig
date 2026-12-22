@@ -300,3 +300,72 @@ test "rust.code refuses the filled values that rustc refuses" {
     };
     try std.testing.expectEqual(0, failed);
 }
+
+test "rust.code a niche of sixteen bytes in each half and across both" {
+    try @import("../programs.zig").expectSource(
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[rustc_builtin_macro(pattern_type)] macro_rules! pattern_type {($($t:tt)*)=>{}} #[rustc_intrinsic] const fn size_of<T>()->usize; #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\struct Low(pattern_type!(u128 is 1..)); struct High(pattern_type!(u128 is 0..=0xffffffffffffffff_fffffffffffffffc)); struct Mid(pattern_type!(u128 is 0..=0xfffffffffffffffe));
+        \\enum One{Empty,Full(Low)} enum Two{A,Full(High),B} enum Three{A,B,Full(Mid)} struct Held(u8,Two);
+        \\const fn one(x:One)->u128{match x {One::Empty=>1,One::Full(n)=>unsafe{transmute(n)}}}
+        \\const fn two(x:Two)->u128{match x {Two::A=>1,Two::B=>2,Two::Full(n)=>unsafe{transmute(n)}}}
+        \\const fn three(x:Three)->u128{match x {Three::A=>1,Three::B=>2,Three::Full(n)=>unsafe{transmute(n)}}}
+        \\const fn low(n:u128)->One{One::Full(unsafe{transmute(n)})} const fn high(n:u128)->Two{Two::Full(unsafe{transmute(n)})} const fn mid(n:u128)->Three{Three::Full(unsafe{transmute(n)})}
+        \\const fn run()->i32{unsafe{
+        \\  if size_of::<One>()!=16||size_of::<Two>()!=16||size_of::<Three>()!=16||size_of::<Held>()!=32 {return 1}
+        \\  if one(One::Empty)!=1||one(low(1<<64))!=1<<64||one(low(5))!=5 {return 2}
+        \\  if two(Two::A)!=1||two(Two::B)!=2||two(high(0))!=0||two(high(0xffffffffffffffff_fffffffffffffffc))!=0xffffffffffffffff_fffffffffffffffc {return 3}
+        \\  if three(Three::A)!=1||three(Three::B)!=2||three(mid(0))!=0||three(mid(0xfffffffffffffffe))!=0xfffffffffffffffe {return 4}
+        \\  let mut h=Held(3,high(9)); h.1=Two::B; if h.0!=3||two(h.1)!=2 {return 5}
+        \\  let a:u128=transmute(One::Empty); let b:u128=transmute(Two::A); let c:u128=transmute(Two::B); if a!=0||b!=0xffffffffffffffff_fffffffffffffffd||c!=0xffffffffffffffff_ffffffffffffffff {return 6}
+        \\  let a:u128=transmute(Three::A); let b:u128=transmute(Three::B); if a!=0xffffffffffffffff||b!=1<<64 {return 7}
+        \\  37}}
+        \\const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}
+    , 37);
+}
+
+test "rust.code barriers and hints are the instructions that rustc emits" {
+    const Barrier = @import("../../../ir/ssa/mod.zig").Barrier;
+    // From `rustc -O`, for each option that the library names.
+    inline for (.{
+        .{ Barrier.Kind.dmb, [_]u8{ 1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15 }, [_]u32{ 0xd50331bf, 0xd50332bf, 0xd50333bf, 0xd50335bf, 0xd50336bf, 0xd50337bf, 0xd50339bf, 0xd5033abf, 0xd5033bbf, 0xd5033dbf, 0xd5033ebf, 0xd5033fbf } },
+        .{ Barrier.Kind.dsb, [_]u8{ 1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15 }, [_]u32{ 0xd503319f, 0xd503329f, 0xd503339f, 0xd503359f, 0xd503369f, 0xd503379f, 0xd503399f, 0xd5033a9f, 0xd5033b9f, 0xd5033d9f, 0xd5033e9f, 0xd5033f9f } },
+        .{ Barrier.Kind.isb, [_]u8{15}, [_]u32{0xd5033fdf} },
+        .{ Barrier.Kind.hint, [_]u8{ 0, 1, 2, 3, 4, 5 }, [_]u32{ 0xd503201f, 0xd503203f, 0xd503205f, 0xd503207f, 0xd503209f, 0xd50320bf } },
+    }) |row| for (row[1], row[2]) |option, word| try std.testing.expectEqual(word, (Barrier{ .kind = row[0], .option = option }).aarch64().?);
+    inline for (.{ .{ Barrier.Kind.pause, "\xf3\x90" }, .{ Barrier.Kind.lfence, "\x0f\xae\xe8" }, .{ Barrier.Kind.mfence, "\x0f\xae\xf0" }, .{ Barrier.Kind.sfence, "\x0f\xae\xf8" } }) |row|
+        try std.testing.expectEqualStrings(row[1], (Barrier{ .kind = row[0] }).x86_64().?);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const native: std.meta.Tag(@FieldType(Barrier.Row, "code")) = if (@import("builtin").cpu.arch == .aarch64) .aarch64 else .x86_64;
+    var declared: std.ArrayList(u8) = .empty;
+    var calls: std.ArrayList(u8) = .empty;
+    try declared.appendSlice(a, "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} const SY:i32=15; unsafe extern \"llvm-intrinsic\"{");
+    for (Barrier.rows) |row| if (row.code == native) {
+        const n = Barrier.options(row.kind);
+        try declared.print(a, "#[link_name=\"{s}\"] fn {t}({s});", .{ row.link, row.kind, if (n == 0) "" else "_:i32" });
+        if (n == 0) try calls.print(a, "{t}();", .{row.kind});
+        // `wfe` and `wfi` wait for something that may not come.
+        for (0..n) |option| if (row.kind != .hint or (option != 2 and option != 3)) try calls.print(a, "{t}({d});", .{ row.kind, option });
+        if (n == 16) try calls.print(a, "{t}(SY);", .{row.kind});
+    };
+    try declared.appendSlice(a, "} ");
+    const programs = @import("../programs.zig");
+    try programs.expectSource(try std.mem.concat(a, u8, &.{ declared.items, "fn f()->i32{let x=37; unsafe{", calls.items, "} x}" }), 37);
+
+    const mono = @import("../../mono/mod.zig");
+    const prefix = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    const other = "#[lang=\"copy\"] trait Duplicable {} unsafe extern \"llvm-intrinsic\"{#[link_name=\"llvm.aarch64.hint\"] fn hint(_:i32); #[link_name=\"llvm.aarch64.crc32b\"] fn crc(_:i32);} fn wait(n:i32){unsafe{hint(n)}} ";
+    inline for (.{
+        // Hint 25 signs the return address: it changes a register.
+        .{ error.GapBarrierOption, "hint(25);" },
+        .{ error.GapBarrierOption, "wait(1);" },
+        .{ error.GapVendorIntrinsic, "crc(1);" },
+    }) |case| {
+        var product: mono.Product = .{};
+        const source = try std.mem.concat(a, u8, &.{ prefix, other, "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{", case[1], "} 0}" });
+        try std.testing.expectError(case[0], @import("../../compile.zig").single(a, source, null, &product));
+    }
+}

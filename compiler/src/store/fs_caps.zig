@@ -1,6 +1,6 @@
 //! Mount preferences are hints. Only a successful operation proves support.
 const std = @import("std");
-const os_fast = @import("os_fast.zig");
+const os_fast = @import("../fast/os_fast.zig");
 const os = @import("builtin").os.tag;
 const L = std.os.linux;
 const Io = std.Io;

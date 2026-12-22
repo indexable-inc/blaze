@@ -69,13 +69,14 @@ pub fn promote(a: Allocator, m: *ssa.Module, id: usize, speculate: bool) !u32 {
                 op.* = .call;
                 f.insts.items(.aux)[i] = target;
                 count += 1;
-            } else if (speculate and candidate == null and id != target and f.insts.len <= 4096 and callee.insts.len <= 155 and callee.blocks.items.len != 0) {
+            } else if (speculate and candidate == null and !f.unwinds(i) and id != target and f.insts.len <= 4096 and callee.insts.len <= 155 and callee.blocks.items.len != 0) {
                 candidate = .{ .site = i, .target = target };
             }
         }
     }
     // One diamond per caller on the first inlining round only. A mixed
     // domain provides a hint, never a proof. Retain the original slow call.
+    // Not for a call with a landing pad: both arms would need an edge to it.
     if (candidate) |c| {
         try guard(a, f, c.site, c.target);
         count += 1;

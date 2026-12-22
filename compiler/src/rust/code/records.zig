@@ -82,16 +82,23 @@ pub const Record = struct {
     pub fn compact(rec: Record) bool {
         return rec.enumeration == null and !rec.overlay and rec.info.class != .vector and (rec.fields.len == 1 or rec.fields.len == 2) and (rec.info.size == 1 or rec.info.size == 2 or rec.info.size == 4 or rec.info.size == 8);
     }
+    /// A C function sees such an enum as an integer of its size.
+    pub fn number(rec: Record) ?lower.Integer {
+        const e = rec.enumeration orelse return null;
+        return if (e.scalar()) .{ .bits = @intCast(rec.info.size * 8), .signed = e.signed() } else null;
+    }
     pub fn singles(rec: Record) bool {
         return rec.compact() and rec.fields.len == 2 and rec.fields[0] == ty.Ty.prim(.f32) and rec.fields[1] == ty.Ty.prim(.f32);
     }
     pub fn combine(rec: Record, c: *C, pair_value: Pair) !V {
+        if (rec.number()) |int| return int.extend(c.b, pair_value.lo);
         if (rec.fields.len == 1) return pair_value.lo;
         const shift = try c.b.constU64(rec.info.offsets[1] * 8);
         const low = if (rec.singles()) try c.b.bitAnd(pair_value.lo, try c.b.constU64(0xffffffff)) else pair_value.lo;
         return c.b.bitOr(low, try c.b.shl(pair_value.hi, shift));
     }
     pub fn split(rec: Record, c: *C, dest: Slot, v: V) !void {
+        if (rec.number()) |int| return values.put(c, dest, .{ .word = try int.narrow(c.b, v) });
         var parts: [2]V = @splat(ssa.NONE);
         for (rec.fields, rec.info.offsets, 0..) |field, off, i| {
             const int: lower.Integer = if (field == ty.Ty.prim(.f32)) .{ .bits = 32 } else if (@import("places.zig").pointer(c.ts, field)) .{ .bits = 64 } else try lower.Integer.of(c.ts, field);

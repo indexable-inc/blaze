@@ -18,6 +18,7 @@ const emitAddSp = emit.emitAddSp;
 const emitStoreToLoc = emit.emitStoreToLoc;
 const emitParallelMoves = emit.emitParallelMoves;
 const enc = @import("enc.zig");
+const tables = @import("../unwind_tables.zig");
 
 pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, allocation: *const regalloc.Allocation) CodegenError!void {
     const n_insts = func.insts.len;
@@ -124,6 +125,16 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
         }
         try emitStoreToLoc(allocator, code, locs[i], dst);
     };
+}
+
+/// Where `prologue` leaves what the caller needs back, from the frame pointer up.
+pub fn unwinding(mode: CodegenMode, allocation: *const regalloc.Allocation) ?tables.Frame {
+    if (mode.isSfi() or !allocation.has_calls) return null;
+    var f: tables.Frame = .{ .base = FP, .size = allocation.frame_size - allocation.outgoing_bytes };
+    f.save(FP, 0);
+    f.save(LR, 8);
+    for (allocation.saved_callee[0..allocation.saved_callee_len], 0..) |r, i| f.save(r, @intCast(allocation.lr_save_bytes + i * 8));
+    return f;
 }
 
 pub fn epilogue(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: CodegenMode, allocation: *const regalloc.Allocation) CodegenError!void {

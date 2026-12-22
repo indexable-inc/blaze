@@ -28,6 +28,10 @@ const Builder = struct {
     /// The body makes a constant: no storage in it ends and nothing in it is dropped.
     forever: bool = false,
     annotations: adjust.Annotations = .{},
+    /// The temporaries that live as long as the bindings of a `let`, made before its value.
+    extended: IdMap(E, g.Local) = .empty,
+    /// The same for what the adjustments of such a value make.
+    coerced: IdMap(E, g.Local) = .empty,
     /// Set while a promoted constant is built.
     claims: ?*std.ArrayList(g.Claim) = null,
     cleanup: List(?g.Block) = .empty,
@@ -52,6 +56,7 @@ const Builder = struct {
     projections: List(g.Projection) = .empty,
     operands: List(g.Operand) = .empty,
     targets: List(g.Target) = .empty,
+    asms: std.ArrayList(g.Asm) = .empty,
     active: List(g.Local) = .empty,
     /// Block tails being lowered whose temporaries outlive locals with a destructor: where the tail begins.
     tails: List(usize) = .empty,
@@ -167,6 +172,16 @@ const Builder = struct {
     pub fn live(s: *Builder, l: g.Local, o: O) !void {
         if (s.forever) return;
         try s.emit(.{ .storage_live = l }, o);
+        try s.activate(l, o);
+    }
+    /// The value of a temporary is complete. It ends before the temporaries that its making left,
+    /// which it can borrow from. The unwind path still meets it twice, and the flags skip one.
+    pub fn settle(s: *Builder, l: g.Local, o: O) !void {
+        const list = s.active.items;
+        if (s.forever or list.len == 0 or list[list.len - 1] == l or !s.drops(l)) return;
+        const at = std.mem.findScalarLast(g.Local, list, l) orelse return;
+        std.mem.copyForwards(g.Local, list[at..], list[at + 1 ..]);
+        s.active.items.len -= 1;
         try s.activate(l, o);
     }
     pub fn deaths(s: *Builder, mark: usize, o: O) !void {
@@ -412,6 +427,8 @@ const Builder = struct {
         }
         const d = try s.temp(t, s.h.expr_origins[i]);
         try s.into(e, d);
+        try s.settle(d.local, s.h.expr_origins[i]);
+        if (s.facts.guarded.contains(t)) return .{ .move = d };
         return s.read(t, d);
     }
     pub fn optional(s: *Builder, e: hir.Opt(E), d: P, o: O) anyerror!void {
@@ -432,7 +449,11 @@ const Builder = struct {
         const o = s.h.expr_origins[@backingInt(e)];
         switch (s.h.exprs[@backingInt(e)]) {
             .break_, .return_, .continue_ => try s.into(e, .of(.ret)),
-            else => try s.into(e, try s.temp(s.result(e), o)),
+            else => {
+                const value = try s.temp(s.result(e), o);
+                try s.into(e, value);
+                try s.settle(value.local, o);
+            },
         }
         try s.end(mark, o);
     }
@@ -700,7 +721,7 @@ const Builder = struct {
             },
             .assign_pat => return error.GapAssignmentPattern,
             .become_ => return error.GapTailCall,
-            .asm_ => return error.GapAssembly,
+            .asm_ => |v| try @import("assembly.zig").emit(s, v, d, o),
             .format => try @import("format.zig").emit(s, i, d),
             // The sum of one call for each field on the path.
             .offset_of => {
@@ -777,5 +798,5 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     s.finish(.return_, o);
     try s.fill();
     if (env) |v| try v.rewrite(&s);
-    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + facts.captured.len + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(s.annotations.written.items), .asms = &.{}, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
+    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + facts.captured.len + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(s.annotations.written.items), .asms = s.asms.items, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
 }

@@ -16,7 +16,7 @@ const supported = (arm or builtin.cpu.arch == .x86_64) and (darwin or builtin.os
 pub const Error = error{ TooManyThreadLocalImages, UnsupportedThreadLocal, OutOfMemory };
 pub const thunk_len = 80;
 
-const kernel32 = @import("../store/os_fast.zig").Win;
+const kernel32 = @import("../fast/os_fast.zig").Win;
 
 /// A word per thread for each image. Darwin and Windows clear a key in every thread when it is deleted.
 /// Linux keeps no such word at a place that generated code could know, so this executable owns some:

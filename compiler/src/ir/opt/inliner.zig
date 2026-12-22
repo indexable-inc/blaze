@@ -72,7 +72,10 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
                 }
                 if (!ok) break;
                 const term_idx = binfo.inst_end - 1;
-                switch (ops[term_idx]) {
+                switch (ops[term_idx].terminator() orelse {
+                    ok = false;
+                    break;
+                }) {
                     .jump => {
                         const tgt = aux[term_idx];
                         if (tgt >= f.blocks.items.len) {
@@ -94,7 +97,7 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
                         reached_ret = true;
                         break;
                     },
-                    else => {
+                    .branch, .unwind, .trap => {
                         ok = false;
                         break;
                     },
@@ -108,6 +111,7 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
     const last_use = try scratch.alloc(usize, if (specialize and team != null) n_fns else 0);
     @memset(last_use, 0);
     const graphs = try scratch.alloc(?Graph, n_fns);
+    var silent: ?l1.DenseBitset = null;
     for (module.functions.items, 0..) |*f, i| {
         graphs[i] = null;
         if (eligible.get(i)) continue;
@@ -118,6 +122,10 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
         if (modified) |mask| {
             mask[i] = promoted != 0;
             total += promoted;
+        }
+        if (try dropPads(allocator, scratch, module, i, &silent)) {
+            if (modified) |mask| mask[i] = true;
+            total += 1;
         }
         if (f.attrs.inlining != .never) graphs[i] = classify(f, i);
         if (last_use.len != 0) {
@@ -142,7 +150,7 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
         var edges = @import("remap.zig").Edges{ .ops = insts.items(.op) };
         while (edges.next(false)) |i| {
             const target = insts.items(.aux)[i];
-            if (!canInline(id, target, eligible, graphs)) {
+            if (!canInline(id, &module.functions.items[id], i, eligible, graphs)) {
                 if (specialize and id != target and target < n_fns) try variants.redirect(allocator, module, id, i, target);
                 continue;
             }
@@ -219,7 +227,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
         var start: u32 = @intCast(result.insts.len);
         for (blk.inst_start..blk.inst_end) |i| {
             const inst = caller.insts.get(i);
-            if (inst.op != .call or !canInline(id, inst.aux, eligible, graphs)) {
+            if (inst.op != .call or !canInline(id, caller, i, eligible, graphs)) {
                 map[i] = @intCast(result.insts.len);
                 try result.insts.append(allocator, inst);
                 continue;
@@ -299,7 +307,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
     for (params.items) |p| result.insts.items(.lhs)[p.dst] = map[p.src];
     for (map, 0..) |new, i| {
         var inst = caller.insts.get(i);
-        if (inst.op == .call and canInline(id, inst.aux, eligible, graphs)) continue;
+        if (inst.op == .call and canInline(id, caller, i, eligible, graphs)) continue;
         try relocate(allocator, &result, caller, i, &inst, map, .{ .starts = starts, .ends = ends });
         result.insts.set(new, inst);
     }
@@ -311,11 +319,42 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
 const operands = @import("remap.zig").operands;
 const Graph = struct { call: u32 = NONE };
 
-fn canInline(id: usize, target: u32, leaves: l1.DenseBitset, graphs: []const ?Graph) bool {
+fn canInline(id: usize, caller: *const ssa.Function, site: usize, leaves: l1.DenseBitset, graphs: []const ?Graph) bool {
+    const target = caller.insts.items(.aux)[site];
     if (target == id or target >= graphs.len) return false;
+    // `dropPads` took the pad from every callee that cannot unwind. The calls of any other body
+    // would each need an edge to this pad, which has one predecessor.
+    if (caller.unwinds(site)) return false;
     if (leaves.get(target)) return true;
     const graph = graphs[target] orelse return false;
     return graph.call != id;
+}
+
+/// Removes the landing pad of each direct call whose callee has a body without calls: only a call
+/// can unwind. `silent`: those callees, found once for the module and only when a pad exists.
+fn dropPads(a: Allocator, scratch: Allocator, module: *Module, id: usize, silent: *?l1.DenseBitset) !bool {
+    const f = &module.functions.items[id];
+    const ops = f.insts.items(.op);
+    if (std.mem.findScalar(ssa.Op, ops, .unwind) == null) return false;
+    if (silent.* == null) {
+        const set = try l1.DenseBitset.init(scratch, module.functions.items.len);
+        for (module.functions.items, 0..) |*g, k| {
+            const body = g.insts.items(.op);
+            if (body.len != 0 and std.mem.findScalar(ssa.Op, body, .call) == null and std.mem.findScalar(ssa.Op, body, .call_indirect) == null) set.set(k);
+        }
+        silent.* = set;
+    }
+    const cfg = @import("cfg.zig");
+    var changed = false;
+    for (f.blocks.items) |b| {
+        if (ops[b.inst_end - 1] != .unwind or ops[b.inst_end - 2] != .call) continue;
+        const target = f.insts.items(.aux)[b.inst_end - 2];
+        if (target >= module.functions.items.len or !silent.*.?.get(target)) continue;
+        cfg.dropPad(f, b.inst_end - 2);
+        changed = true;
+    }
+    if (changed) _ = try cfg.simplifyCfgWithScratch(a, f, scratch);
+    return changed;
 }
 
 fn localStack(f: *ssa.Function) bool {
@@ -364,19 +403,21 @@ fn classify(f: *ssa.Function, id: usize) ?Graph {
         const b = blocks[@ctz(pending)];
         pending &= pending - 1;
         if (b.inst_end <= b.inst_start + 1) return null;
-        const term = f.insts.get(b.inst_end - 1);
-        if (term.op == .ret) {
-            returns += 1;
-            if (returns > 16) return null;
-            continue;
+        var term = f.insts.get(b.inst_end - 1);
+        switch (term.op.terminator() orelse return null) {
+            .ret => {
+                returns += 1;
+                if (returns > 16) return null;
+                continue;
+            },
+            .jump, .branch => {},
+            .unwind, .trap => return null,
         }
-        if (term.op != .jump and term.op != .branch) return null;
-        if (term.aux == 0 or term.aux >= blocks.len) return null;
-        var targets = @as(u16, 1) << @intCast(term.aux);
-        if (term.op == .branch) {
-            if (term.rhs == 0 or term.rhs >= blocks.len) return null;
-            targets |= @as(u16, 1) << @intCast(term.rhs);
-        }
+        var targets: u16 = 0;
+        for (term.targets()) |target| if (target) |t| {
+            if (t.* == 0 or t.* >= blocks.len) return null;
+            targets |= @as(u16, 1) << @intCast(t.*);
+        };
         pending |= targets & ~seen;
         seen |= targets;
     }
@@ -399,10 +440,9 @@ pub const BlockMap = struct {
 pub fn relocate(a: Allocator, out: *ssa.Function, source: *const ssa.Function, i: usize, inst: *Inst, map: []const ValueId, blocks: BlockMap) !void {
     operands(inst, map);
     switch (inst.op) {
-        .block, .jump => inst.aux = blocks.entry(inst.aux),
-        .branch => {
-            inst.rhs = blocks.entry(inst.rhs);
-            inst.aux = blocks.entry(inst.aux);
+        .block => inst.aux = blocks.entry(inst.aux),
+        .jump, .branch, .unwind => for (inst.targets()) |target| if (target) |t| {
+            t.* = blocks.entry(t.*);
         },
         .phi => {
             inst.aux = blocks.entry(inst.aux);
