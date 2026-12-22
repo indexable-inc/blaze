@@ -46,7 +46,7 @@ pub const Registry = struct {
         defer a.free(ids);
         for (entries, slots, ids) |item, slot, *id| {
             const instance = instances.get(item) orelse return error.GapInstance;
-            if (instance.id >= module.functions.items.len or ts.tag(item) != .fn_def or ts.tag(instance.signature) != .sig) return error.InvalidVtable;
+            if (instance.symbol != null or instance.id >= module.functions.items.len or ts.tag(item) != .fn_def or ts.tag(instance.signature) != .sig) return error.InvalidVtable;
             const sig = ts.get(instance.signature).sig;
             const types = ts.items(sig.tys);
             for (types) |arg| if (arg.sort != .ty) return error.InvalidVtableSignature;

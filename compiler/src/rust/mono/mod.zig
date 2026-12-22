@@ -105,6 +105,8 @@ pub const Queue = struct {
     /// `extern "rust-call"`. Its last parameter is one tuple here, so it is Rust's own convention.
     tupled: rust.ids.Symbol,
     jobs: std.ArrayList(Job) = .empty,
+    /// Functions of other images that code calls or points to. They have no job.
+    foreign: std.ArrayList(Def) = .empty,
     ids: calls.Instances = .empty,
     locations: @import("locations.zig").Locations = .{},
     dispatch: adapters.Dispatch = .{},
@@ -398,6 +400,11 @@ pub const Queue = struct {
             if (has(q, f.def, "link_ordinal")) return error.GapForeignName;
             break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self.a, q, owner, f.def));
         } else null;
+        if (symbol != null and abi == self.c) {
+            const id = std.math.cast(u32, self.foreign.items.len) orelse return error.TooManyInstances;
+            try self.foreign.append(self.a, f.def);
+            return self.ids.put(self.a, key, .{ .id = id, .symbol = symbol, .signature = sig });
+        }
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
         try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .location = try adapters.tracked(q, f.def) });
         try self.jobs.append(self.a, .{ .external = symbol, .foreign = c_sig, .key = key, .depth = depth, .c = abi == self.c });

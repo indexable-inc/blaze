@@ -101,6 +101,71 @@ pub const all = [_]Program{
     \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
     \\}
     },
+    .{ .name = "callable", .body =
+    \\fn item(x: u32) -> u32 { x ^ 5 }
+    \\fn two(x: u32, y: u64) -> u64 { x as u64 ^ y << 3 }
+    \\fn seven() -> u32 { 7 }
+    \\fn wide(x: u128, y: u8) -> u128 { x ^ (y as u128) << 90 }
+    \\struct W(u32);
+    \\struct Bump<'a>(&'a mut u32, u32);
+    \\impl Drop for Bump<'_> { fn drop(&mut self) { *self.0 = *self.0 * 3 + self.1; } }
+    \\fn once<F: FnOnce(u32) -> u32>(f: F) -> u32 { f(9) }
+    \\fn many<F: FnMut(u32) -> u32>(mut f: F) -> u32 { f(9) ^ f(4) << 3 }
+    \\fn by<F: Fn(u32) -> u32>(f: F) -> u32 { f(9) ^ f(2) << 5 }
+    \\fn by2<F: Fn(u32, u64) -> u64>(f: F) -> u64 { f(9, 70) }
+    \\fn zero<F: Fn() -> u32>(f: &F) -> u32 { f() }
+    \\fn big<F: Fn(u128, u8) -> u128>(f: F) -> u128 { f(1 << 91 | 5, 3) }
+    \\fn object(d: &dyn Fn(u32) -> u32) -> u32 { d(8) ^ by(d) << 2 }
+    \\fn run() -> i32 {
+    \\    let mut h = by(item);
+    \\    let mut mix = |x: u32| h = h.wrapping_mul(31) ^ x;
+    \\    mix(many(item)); mix(by2(two) as u32); mix(zero(&seven)); mix(by(&item)); mix(once(&item));
+    \\    let p = item as fn(u32) -> u32;
+    \\    mix(once(p)); mix(by(p)); mix(by(&p)); mix(by2(two as fn(u32, u64) -> u64) as u32);
+    \\    let k = 6u32;
+    \\    let c = |x: u32| x ^ k;
+    \\    mix(by(&c)); mix(once(&c)); mix(many(c)); mix(object(&c)); mix(object(&item)); mix(object(&p));
+    \\    let d: &dyn Fn(u32) -> u32 = &item;
+    \\    mix(d(3));
+    \\    let mut n = 3u32;
+    \\    let mut add = |x: u32| { n = n.wrapping_add(x); n };
+    \\    mix(many(&mut add));
+    \\    let e: &mut dyn FnMut(u32) -> u32 = &mut add;
+    \\    mix(e(4)); mix(many(&mut *e));
+    \\    mix(n);
+    \\    let mut dropped = 1u32;
+    \\    { let b = Bump(&mut dropped, 5); mix(once(move |x| x ^ b.1)); }
+    \\    { let b = Bump(&mut dropped, 9); let f = move |x: u32| x ^ b.1; mix(object(&f)); }
+    \\    mix(dropped);
+    \\    mix(match Some(9u32).map(W) { Some(x) => x.0, None => 0 });
+    \\    let v = big(wide);
+    \\    mix((v >> 90) as u32 ^ v as u32);
+    \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
+    \\}
+    },
+    .{ .name = "variadic", .body =
+    \\use core::ffi::{c_char, c_double, c_int};
+    \\unsafe extern "C" { fn snprintf(b: *mut c_char, n: usize, f: *const c_char, ...) -> c_int; fn abs(x: c_int) -> c_int; }
+    \\type Print = unsafe extern "C" fn(*mut c_char, usize, *const c_char, ...) -> c_int;
+    \\fn hash(b: &[u8; 64]) -> u32 {
+    \\    let mut h = 0u32;
+    \\    let mut i = 0;
+    \\    while i < 64 { h = h.wrapping_mul(31) ^ unsafe { *b.as_ptr().add(i) } as u32; i += 1; }
+    \\    h
+    \\}
+    \\fn run() -> i32 {
+    \\    let (mut a, mut b) = ([0u8; 64], [0u8; 64]);
+    \\    let print: Print = snprintf;
+    \\    let magnitude: unsafe extern "C" fn(c_int) -> c_int = abs;
+    \\    let half: c_double = 0.5;
+    \\    let h = unsafe {
+    \\        let n = snprintf(a.as_mut_ptr().cast(), 64, c"%d %s %.3f %lld %d %d %d %d %.1f".as_ptr(), -5, c"ab".as_ptr(), 2.5, 1i64 << 40, 1, 2, 3, 4, 9.5);
+    \\        let m = print(b.as_mut_ptr().cast(), 64, c"%x-%.1f".as_ptr(), 77u32, half);
+    \\        hash(&a) ^ hash(&b).rotate_left(5) ^ n as u32 ^ (m as u32) << 9 ^ (magnitude(-9) as u32) << 13
+    \\    };
+    \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
+    \\}
+    },
     .{ .name = "bits", .body =
     \\macro_rules! mix { ($h:ident: $($t:ty),*) => { $({
     \\    let mut x = 1 as $t;

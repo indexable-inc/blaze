@@ -285,7 +285,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             }
             const instances = opts.instances orelse return error.GapInstance;
             const instance = instances.get(t) orelse return error.GapInstance;
-            callee = .{ .direct = instance.id };
+            callee = try instance.callee(c.b);
             location = instance.location;
             break :blk instance.signature;
         },

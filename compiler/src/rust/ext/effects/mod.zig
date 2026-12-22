@@ -7,6 +7,7 @@ const Sink = struct {
     ids: *const rust.code.calls.Instances,
     intrinsics: *const rust.code.calls.intrinsics.Table,
     edges: std.ArrayList(u32) = .empty,
+    jobs: u32,
     bits: row.Row = 0,
     pub fn seed(self: *Sink, e: row.Effect) void {
         self.bits |= row.bit(e);
@@ -24,18 +25,20 @@ const Sink = struct {
             .atomic => self.seed(.state),
         };
         const target = self.ids.get(op.constant.ty) orelse return self.unknown();
-        try self.edges.append(self.a, target.id);
+        try self.edges.append(self.a, if (target.symbol != null) self.jobs + target.id else target.id);
     }
 };
 
 pub fn check(queue: anytype) !void {
     const jobs = queue.jobs.items;
     const a = queue.scratch;
-    const allowed = try a.alloc(row.Row, jobs.len);
-    const local = try a.alloc(row.Row, jobs.len);
-    const starts = try a.alloc(usize, jobs.len + 1);
-    const names = try a.alloc([]const u8, jobs.len);
-    var sink: Sink = .{ .a = a, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics };
+    // Foreign functions follow the jobs.
+    const n = jobs.len + queue.foreign.items.len;
+    const allowed = try a.alloc(row.Row, n);
+    const local = try a.alloc(row.Row, n);
+    const starts = try a.alloc(usize, n + 1);
+    const names = try a.alloc([]const u8, n);
+    var sink: Sink = .{ .a = a, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .jobs = @intCast(jobs.len) };
     for (jobs, 0..) |job, i| {
         starts[i] = sink.edges.items.len;
         sink.bits = 0;
@@ -68,15 +71,22 @@ pub fn check(queue: anytype) !void {
                 var it = hooks.valueIterator();
                 while (it.next()) |key| {
                     const target = queue.ids.get(key.*) orelse return error.GapAssertInstance;
-                    try sink.edges.append(a, target.id);
+                    try sink.edges.append(a, if (target.symbol != null) sink.jobs + target.id else target.id);
                 }
             }
         }
         local[i] = sink.bits;
     }
-    starts[jobs.len] = sink.edges.items.len;
+    for (queue.foreign.items, jobs.len..) |d, i| {
+        queue.out.at = d;
+        starts[i] = sink.edges.items.len;
+        names[i] = queue.q.text(queue.q.name(d));
+        allowed[i] = try row.declared(queue.q, d, true);
+        local[i] = allowed[i];
+    }
+    starts[n] = sink.edges.items.len;
     const rows = try graph.settle(a, starts, sink.edges.items, local);
-    queue.out.effects = rows;
+    queue.out.effects = rows[0..jobs.len];
     for (rows, allowed, 0..) |actual, limit, i| {
         const forbidden = actual & ~limit;
         if (forbidden == 0) continue;
