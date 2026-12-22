@@ -205,7 +205,7 @@ pub fn words(ts: ty.Types, whole: ty.Ty, c: bool, records: ?*const records_api.T
         .array, .tuple => return error.GapCAggregate,
         .adt, .closure, .coroutine => {
             const rec = try records_api.lookup(records, t);
-            if (rec.enumeration != null) return if (rec.number() != null) 1 else error.GapCEnum;
+            if (rec.enumeration) |e| return if (rec.number() != null or e.memory) 1 else error.GapCEnum;
             // One field that is all of it is passed as the field, whatever the attribute.
             const inner = if (rec.c) null else try wrapped(ts, records, rec) orelse return error.GapCRepresentation;
             return if (inner) |field| words(ts, ts.bare(field), c, records) else if (class == .pair and !rec.compact()) 2 else 1;
