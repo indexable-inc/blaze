@@ -43,6 +43,8 @@ pub const Block = struct {
     operands: []const Operand,
     abis: []const []const u8 = &.{},
     noreturn_: bool = false,
+    /// The template is in AT&T syntax, which only x86-64 has.
+    att: bool = false,
     /// Where to store the `u64` that says where the block left. Set if and only if it has labels.
     exit: ?u32 = null,
 };
@@ -371,15 +373,22 @@ const Maker = struct {
     /// The text of the block.
     fn write(m: *Maker) Error!void {
         var text: std.ArrayList(u8) = .empty;
+        // A text that changes to AT&T's syntax itself says something with `$`.
+        const keep = m.arm or m.b.att or for (m.b.template) |piece| {
+            if (piece == .text and std.mem.find(u8, piece.text, ".att_syntax") != null) break true;
+        } else false;
         for (m.b.template) |piece| switch (piece) {
             .text => |s| {
                 // They mark symbols and labels below.
                 if (std.mem.findAny(u8, s, "\x01\x02") != null) return error.UnknownInstruction;
                 // LLVM drops every `$` of a block in Intel's syntax, and std writes `int $$0x29`.
-                if (m.arm) try text.appendSlice(m.o.a, s) else for (s) |c| if (c != '$') try text.append(m.o.a, c);
+                if (keep) try text.appendSlice(m.o.a, s) else for (s) |c| if (c != '$') try text.append(m.o.a, c);
             },
             .operand => |x| switch (m.b.operands[x.index]) {
-                .reg => |r| try text.appendSlice(m.o.a, try m.operandName(r, m.places[x.index] orelse return error.UnknownRegister, x.modifier)),
+                .reg => |r| {
+                    if (m.b.att) try text.append(m.o.a, '%');
+                    try text.appendSlice(m.o.a, try m.operandName(r, m.places[x.index] orelse return error.UnknownRegister, x.modifier));
+                },
                 .text => |s| try text.appendSlice(m.o.a, s),
                 .symbol => |n| try text.print(m.o.a, "{c}{d}", .{ asmr.symbol_mark, n }),
                 .label => |n| try text.print(m.o.a, "{c}{d}", .{ asmr.target_mark, n }),
@@ -390,7 +399,7 @@ const Maker = struct {
             try asmr.assemble(m.o, text.items, m.comments, &t);
             try t.end();
         } else {
-            var t: x86.Target = .{};
+            var t: x86.Target = .{ .att = m.b.att };
             try asmr.assemble(m.o, text.items, m.comments, &t);
         }
     }
@@ -418,8 +427,8 @@ fn maker(o: *asmr.Output, target: convention.Target, block: Block) Error!Maker {
 }
 
 /// Appends the text alone: the body of a naked function, or with `o.global` the functions of a module.
-pub fn assembleText(o: *asmr.Output, target: convention.Target, template: []const Piece, operands: []const Operand) Error!void {
-    var m = try maker(o, target, .{ .template = template, .operands = operands });
+pub fn assembleText(o: *asmr.Output, target: convention.Target, block: Block) Error!void {
+    var m = try maker(o, target, block);
     try m.write();
     // A function has to have a body even if the text is empty.
     if (o.open or o.here() == 0) try m.say("{s}", .{if (m.arm) "brk #1" else "ud2"});
@@ -472,6 +481,12 @@ test "codegen.inline_asm the registers and the frame of a block" {
             "movups [rsp+32],xmm6; movups [rsp+48],xmm7; movups [rsp+64],xmm8; movups [rsp+80],xmm9; movups [rsp+96],xmm10; movups [rsp+112],xmm11; movups [rsp+128],xmm12; movups [rsp+144],xmm13; movups [rsp+160],xmm14; movups [rsp+176],xmm15; nop; " ++
             "mov rsi,[rsp+8]; mov rdi,[rsp+16]; movups xmm6,[rsp+32]; movups xmm7,[rsp+48]; movups xmm8,[rsp+64]; movups xmm9,[rsp+80]; movups xmm10,[rsp+96]; movups xmm11,[rsp+112]; movups xmm12,[rsp+128]; movups xmm13,[rsp+144]; movups xmm14,[rsp+160]; movups xmm15,[rsp+176]; add rsp,200; ret" },
         .{ .target = .sysv, .block = .{ .template = &.{.{ .text = "int $$0x29" }}, .operands = &.{}, .noreturn_ = true }, .same = "sub rsp,24; int 0x29; ud2" },
+        // Here `$` stays, and a register has its mark.
+        .{ .target = .sysv, .block = .{
+            .att = true,
+            .template = &.{ .{ .text = "btsq $3, (" }, .{ .operand = .{ .index = 0 } }, .{ .text = ")\nsetc " }, .{ .operand = .{ .index = 1 } } },
+            .operands = &.{ .{ .reg = .{ .name = "reg", .in = eight } }, .{ .reg = .{ .name = "reg_byte", .written = true, .late = true, .out = .{ .offset = 0, .size = 1 } } } },
+        }, .same = "sub rsp,24; mov [rsp],rsi; mov r10,[rdi+8]; bts qword ptr [r10],3; setc r11b; mov r10,[rsp]; mov [r10],r11b; add rsp,24; ret" },
         // A label leaves with its number.
         .{ .target = .aapcs64, .block = .{ .template = &.{ .{ .text = "b " }, .{ .operand = .{ .index = 0 } } }, .operands = &.{.{ .label = 0 }}, .exit = 0 }, .same = "sub sp,sp,#16; str x30,[sp,#8]; str x0,[sp]; b 7f; mov w17,0; b 8f; 7: mov w17,1; b 8f; 8: ldr x16,[sp]; str x17,[x16]; ldr x30,[sp,#8]; add sp,sp,#16; ret" },
     }) |row| {

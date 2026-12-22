@@ -73,6 +73,8 @@ pub const Output = struct {
     pushed: ?Pushed = null,
     /// The names that need no definition.
     weak: std.ArrayList([]const u8) = .empty,
+    /// After `.section .note.GNU-stack`, which says that the stack holds no code, and nothing stands in it.
+    marked_stack: bool = false,
     /// Whether the code so far can run on past its end.
     open: bool = false,
     /// The statement at fault.
@@ -265,6 +267,7 @@ pub fn assemble(o: *Output, text: []const u8, comments: Comments, target: anytyp
         var s = std.mem.trim(u8, raw, " \t\r\n");
         while (labelled(s)) |n| {
             o.fault = s;
+            if (o.marked_stack) return error.UnknownInstruction;
             try o.bind(s[0..n]);
             s = std.mem.trim(u8, s[n + 1 ..], " \t\r\n");
         }
@@ -274,7 +277,7 @@ pub fn assemble(o: *Output, text: []const u8, comments: Comments, target: anytyp
         const name = try std.ascii.allocLowerString(o.a, s[0..end]);
         const args = std.mem.trim(u8, s[end..], " \t");
         if (name[0] == '.') try directive(o, name, args, target) else {
-            if (o.inData()) return error.UnknownInstruction;
+            if (o.inData() or o.marked_stack) return error.UnknownInstruction;
             try target.instruction(o, name, args);
             o.open = for (@TypeOf(target.*).last) |x| {
                 if (std.mem.eql(u8, x, name)) break false;
@@ -284,8 +287,8 @@ pub fn assemble(o: *Output, text: []const u8, comments: Comments, target: anytyp
     o.fault = "";
 }
 
-/// Every kind of image has its code on at least this many bytes.
-const max_alignment = 16;
+/// Every kind of image starts its code on a page, and pages have at least this many bytes.
+const max_alignment = 4096;
 
 /// A block comment is a space, even inside a statement.
 fn uncommented(a: A, text: []const u8, c: Comments) Error![]const u8 {
@@ -405,10 +408,17 @@ fn directive(o: *Output, name: []const u8, args: []const u8, target: anytype) Er
     // They describe the text to a debugger or allow instructions that are always allowed here. `.alt_entry` keeps
     // a linker from parting the text at a label, which nothing here does.
     for ([_][]const u8{ ".alt_entry", ".cfi_", ".arch", ".cpu", ".loc", ".file", ".type", ".size", ".hidden", ".private_extern", ".subsections_via_symbols" }) |prefix| if (std.mem.startsWith(u8, name, prefix)) return;
-    if (std.mem.eql(u8, name, ".text")) return if (o.inData()) error.UnknownInstruction;
+    if (std.mem.eql(u8, name, ".text")) {
+        o.marked_stack = false;
+        return if (o.inData()) error.UnknownInstruction;
+    }
     if (std.mem.eql(u8, name, ".section")) {
+        const note = std.mem.trimStart(u8, args, "\"");
+        o.marked_stack = std.mem.startsWith(u8, note, ".note.GNU-stack") and !o.inData();
+        if (o.marked_stack) return;
         return if (ofCode(args) and !o.inData()) {} else error.UnknownInstruction;
     }
+    if (o.marked_stack) return error.UnknownInstruction;
     if (std.mem.eql(u8, name, ".pushsection")) return o.push(if (ofCode(args)) null else args);
     if (std.mem.eql(u8, name, ".popsection")) return o.pop();
     var buffer: [64][]const u8 = undefined;
@@ -452,14 +462,19 @@ fn directive(o: *Output, name: []const u8, args: []const u8, target: anytype) Er
         return o.bytes.appendNTimes(o.a, fill, n);
     };
     if (std.mem.eql(u8, name, ".p2align") or std.mem.eql(u8, name, ".balign") or std.mem.eql(u8, name, ".align")) {
-        if (list.len == 0 or list.len > 2) return error.InvalidOperands;
+        if (list.len == 0 or list.len > 3) return error.InvalidOperands;
         const nop = @TypeOf(target.*).nop;
-        if (list.len == 2 and (nop.len != 1 or try evaluate(list[1]) != nop[0])) return error.InvalidOperands;
+        if (list.len > 1 and list[1].len != 0 and (nop.len != 1 or try evaluate(list[1]) != nop[0])) return error.InvalidOperands;
         const n = std.math.cast(u16, try evaluate(list[0])) orelse return error.ImmediateRange;
         const power = name[1] == 'p' or (name[1] == 'a' and @TypeOf(target.*).align_is_power);
         const size = if (power) @as(u32, 1) << (std.math.cast(u4, n) orelse return error.ImmediateRange) else n;
         if (size > max_alignment or (size != 0 and !std.math.isPowerOfTwo(size))) return error.ImmediateRange;
         if (size <= 1) return;
+        // `.p2align 4,,10` does nothing if it would take more than ten bytes.
+        if (list.len == 3) {
+            const most = std.math.cast(u16, try evaluate(list[2])) orelse return error.ImmediateRange;
+            if (std.mem.alignForward(u32, o.here(), size) - o.here() > most) return;
+        }
         while (o.here() % (if (o.inData()) size else nop.len) != 0) try o.bytes.append(o.a, 0);
         while (o.here() % size != 0) try o.bytes.appendSlice(o.a, nop);
         return o.aligned.append(o.a, .{ .at = o.here(), .size = size });
@@ -636,4 +651,12 @@ test "codegen.assembler statements, labels and data" {
     bad = .{ .a = arena.allocator() };
     try assemble(&bad, "jump away", .{ .line = &.{} }, &target);
     try t.expectError(error.UnknownLabel, bad.finish());
+    // The mark of the stack is a section with nothing in it.
+    bad = .{ .a = arena.allocator() };
+    try assemble(&bad, ".section .note.GNU-stack,\"\",%progbits\n.text\n.p2align 6\n.p2align 5,,7", .{ .line = &.{} }, &target);
+    try t.expectEqual(64, bad.alignment(0, 1));
+    for ([_][]const u8{ "jump 1f", "x:", ".byte 1" }) |text| {
+        bad = .{ .a = arena.allocator() };
+        try t.expectError(error.UnknownInstruction, assemble(&bad, try std.mem.concat(arena.allocator(), u8, &.{ ".section .note.GNU-stack,\"\",@progbits\n", text }), .{ .line = &.{} }, &target));
+    }
 }
