@@ -211,7 +211,7 @@ fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, exp
     var output: ?T = null;
     var parent: Def = Def.none;
     for (env) |entry| {
-        const bound = closure.bound(c, entry.term()) orelse continue;
+        const bound = try closure.useBound(c, entry.term()) orelse continue;
         if (bound.self != callee or c.ts.tag(bound.input) != .tuple) continue;
         if (inputs != null and inputs.? != bound.input) return error.AmbiguousCallBound;
         inputs = bound.input;
