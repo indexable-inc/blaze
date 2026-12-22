@@ -209,18 +209,23 @@ const Search = struct {
             if ((try s.spill.getOrPut(q.a, key)).found_existing) return;
             if (s.spill.count() > 256) return q.gap(d, "supertrait expansion limit");
         }
-        for (q.children(r.def)) |item| {
-            if (q.kind(item) != .assoc_type or q.name(item) != s.name) continue;
-            if (s.found != null) return q.fail(d, "E0221");
-            s.found = .{ .def = item, .args = r.args };
-            return;
-        }
+        if (try s.own(q, d, r)) return;
         for (try q.superPredicates(r.def)) |pred| {
             const p = q.types.get(pred);
             if (p != .is_trait or p.is_trait.polarity == .negative) continue;
             const super = p.is_trait;
             try s.visit(q, d, .{ .def = super.trait, .args = try subst(q, d, try unbound(q, d, super.regions, super.args), r.args) });
         }
+    }
+
+    fn own(s: *Search, q: anytype, d: Def, r: TraitRef) Error!bool {
+        for (q.children(r.def)) |item| {
+            if (q.kind(item) != .assoc_type or q.name(item) != s.name) continue;
+            if (s.found != null) return q.fail(d, "E0221");
+            s.found = .{ .def = item, .args = r.args };
+            return true;
+        }
+        return false;
     }
 
     // Decide whether the trait contributes before lowering any argument.
@@ -315,7 +320,9 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
     while (owner) |item| : (owner = if ((try q.generics(item)).parent == null) null else q.parent(item)) {
         const tr = &q.source(item).tree;
         const g = try q.generics(item);
-        if (q.kind(item) == .trait and try lo.selfType(q, item) == subject) try s.visit(q, d, .{ .def = item, .args = try q.identity(item) });
+        // Its supertraits are read as written: `trait T: Q + P<Self::X>` asks for the `X` of `Q`.
+        if (q.kind(item) == .trait and try lo.selfType(q, item) == subject)
+            if (!try s.own(q, d, .{ .def = item, .args = try q.identity(item) })) try s.bounds(q, item, .{}, try @import("bounds.zig").traitBounds(q, item), subject);
         for (g.own) |p| {
             if (q.kind(p.def) != .param_type or try q.param(p.def) != subject) continue;
             try s.bounds(q, p.def, .{}, q.node(p.def).param_type.bounds, subject);

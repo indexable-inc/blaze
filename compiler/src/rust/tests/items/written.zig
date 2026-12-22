@@ -72,6 +72,11 @@ test "rust.items an associated type through a higher-ranked bound" {
         .{ "fn f<T:for<'a> P<'a>>(x:&T::Y){}", null },
         .{ "trait R:V<u8>+for<'a> V<&'a u8>{} fn f<T:R>(x:&T::W){}", "E0221" },
         .{ "fn f<T:for<'a> P<'a>>(x:&T)where T::X:Copy{}", "E0212" },
+        // A supertrait's arguments name an item of another supertrait.
+        .{ "trait M:Q+for<'a> V<&'a Self::Y>{fn m(x:&Self::Y,y:&Self::W);}", "E0212" },
+        .{ "trait M:Q+for<'a> V<&'a Self::Y>{fn m(x:&Self::Y);}", null },
+        .{ "trait M:Q+V<Self::Y>{fn m(x:&Self::Y,y:&Self::W);} fn f<T:M>(x:&T::W){}", null },
+        .{ "trait M where Self:Q,Self:V<Self::Y>{fn m(x:&Self::Y,y:&Self::W);}", null },
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
     // A body infers the lifetime.
     try t.expectEqual(null, try source.checkIn(.rust2024, "fn some<A>()->*const A{loop{}} fn f<T:for<'a> P<'a>>(x:&T){let y=some::<T::X>();let z:*const T::X=some();}" ++ defs));

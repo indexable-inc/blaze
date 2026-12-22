@@ -219,7 +219,7 @@ pub fn predicates(q: anytype, d: Def) Error![]const ty.Pred {
     return s.preds.items;
 }
 
-fn traitBounds(q: anytype, d: Def) Error!tree.List {
+pub fn traitBounds(q: anytype, d: Def) Error!tree.List {
     return switch (q.node(d)) {
         .item_trait => |x| x.bounds,
         .item_trait_alias => |x| x.bounds,
