@@ -4,7 +4,7 @@
 //! roots of DIR/top5000.tsv need (every root with --all). This compiler compiles
 //! a script that has no program yet, and refuses it by the causes if it cannot.
 //! So it does with the programs that run macro crates, which later rungs start;
-//! --no-macros leaves out those that do not exist yet.
+//! --no-macros leaves out those that do not exist yet and that no script calls.
 //! Every later rung reads the stored outputs from DIR/host. Work already
 //! stored is not repeated. The scripts of all roots are collected first, and
 //! run in `lanes` processes, those that most roots wait for first: a script that
@@ -55,7 +55,7 @@ const Live = struct {
     units: []const Unit = &.{},
     id: [32]u8 = undefined,
     out_dir: ?S = null,
-    /// False leaves out macro crates that have no program yet.
+    /// False leaves out macro crates that have no program yet and that no script calls.
     compiles_macros: bool,
     compiled: usize = 0,
     /// The pinned library's directory.
@@ -127,7 +127,7 @@ const Live = struct {
         for (needed_crates, plan.needed, crates[0 .. index + 1], 0..) |*to, needed, key, i| {
             to.* = if (needed) key else null;
             // A macro crate that has no program is a named gap of the crate that calls it.
-            if (i != index and to.* != null) try l.macros(units, i, crates, outputs);
+            if (i != index and to.* != null and (list == null or l.compiles_macros)) try l.macros(units, i, crates, outputs);
         }
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
@@ -159,7 +159,7 @@ const Live = struct {
         const guard = try l.lock(id);
         defer guard.close(l.io);
         if (try files.hasFile(l.io, try store.program(l.a, id, .{ .native = store.native.? }))) return;
-        if (!l.compiles_macros or try l.known(id)) return;
+        if (try l.known(id)) return;
         const unit = units[index];
         const name = try std.fmt.allocPrint(l.keep, "the macros of {s}-{s}", .{ unit.package.name, unit.package.version });
         l.builder.diagnostic = "";
@@ -218,17 +218,28 @@ const Live = struct {
     }
 
     fn refuse(l: *Live, id: [32]u8, name: S, err: anyerror, detail: S) !void {
-        const r: Refusal = .{ .id = try std.fmt.allocPrint(l.keep, "{x}", .{&id}), .script = name, .err = @errorName(err), .detail = try l.keep.dupe(u8, detail[0..@min(detail.len, 600)]) };
+        const r: Refusal = .{ .id = try std.fmt.allocPrint(l.keep, "{x}", .{&id}), .script = name, .err = @errorName(err), .detail = try gist(l.keep, detail) };
         try l.refusals.put(l.keep, id, r);
         try l.met.append(l.keep, r);
+    }
+
+    /// The end of what a script said, where its reason is.
+    fn gist(a: A, said: S) !S {
+        var kept: [3]S = @splat("");
+        var lines = std.mem.tokenizeAny(u8, said, "\r\n");
+        while (lines.next()) |line| {
+            if (std.mem.startsWith(u8, line, "note: run with ")) continue;
+            kept = .{ kept[1], kept[2], line[0..@min(line.len, 400)] };
+        }
+        return std.mem.trim(u8, try std.mem.join(a, " | ", &kept), " |");
     }
 
     pub fn refused(l: *Live, index: usize, err: anyerror) !void {
         _ = l.ran.swapRemove(l.id);
         const detail = if (l.out_dir != null) l.cache.runner.diagnostic else l.builder.diagnostic;
         try l.refuse(l.id, try l.script(l.units[index]), err, detail);
-        // These two name a directory that another run filled.
-        if (err == error.ExpectedFreshOutput or err == error.ChangedHostOutput) return;
+        // The recorded files stay as evidence.
+        if (err == error.ChangedHostOutput) return;
         if (l.out_dir) |dir| try l.builder.discard(dir);
     }
 

@@ -149,9 +149,10 @@ pub const Runner = struct {
         var result = try ran;
         // cc-rs prints this among its directives, where no refusal looks.
         if (broker) |b| if (b.said.len != 0 and !std.meta.eql(result.term, .{ .exited = 0 })) {
-            result.stderr = try std.mem.concat(a, u8, &.{ b.said, "\n", result.stderr });
+            result.stderr = try std.mem.concat(a, u8, &.{ result.stderr, "\n", b.said });
         };
-        self.diagnostic = result.stderr;
+        // A script such as those of system-deps names the reason on its last directive.
+        self.diagnostic = if (std.mem.trim(u8, result.stderr, " \n").len != 0) result.stderr else result.stdout;
         try ended(result.term);
         return result;
     }
