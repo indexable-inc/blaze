@@ -31,6 +31,10 @@ const Key = struct {
     fn member(sym: ids.Symbol) Key {
         return .{ .owner = Def.none.raw(), .tag = 257, .payload = @backingInt(sym) };
     }
+
+    fn failed(sym: ids.Symbol) Key {
+        return .{ .owner = Def.none.raw(), .tag = 258, .payload = @backingInt(sym) };
+    }
 };
 
 const Range = struct { start: u32, len: u32 };
@@ -95,6 +99,7 @@ pub const Index = struct {
                 };
                 if (tr == Def.none and k == .any) {
                     try b.reject(q, d, "unresolved inherent impl self type");
+                    for (q.children(d)) |item| try b.add(.failed(q.name(item)), d);
                     continue;
                 }
                 try b.add(.keyed(tr, k), d);
@@ -120,6 +125,12 @@ pub const Index = struct {
 
     pub fn inherentImpls(self: *const Index, k: SelfKey) []const Def {
         return self.get(if (k == .any) .all(Def.none) else .keyed(Def.none, k));
+    }
+
+    /// Inherent impls that could belong to any type because their own failed.
+    /// Only a lookup of one of their members is in doubt.
+    pub fn failedInherent(self: *const Index, sym: ids.Symbol) []const Def {
+        return self.get(.failed(sym));
     }
 
     pub fn traitsWithMember(self: *const Index, sym: ids.Symbol) []const Def {

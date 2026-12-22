@@ -284,9 +284,48 @@ test "rust.code aarch64 single precision arithmetic rounds at each operation" {
     _ = try module.addFunction(a, try b.finish());
     var image = try compileModule(a, &module, .native);
     defer image.deinit(a);
+    var arena = try @import("../../jit.zig").JitArena.load(a, &image);
+    defer arena.deinit();
+    const run = try arena.getFn(*const fn (f32, f32) callconv(.c) f32, 0);
     for ([_]f32{ 16777216, 0, 3.5 }, [_]f32{ 1, 9, 0.125 }) |lhs, rhs| {
         const expected: f32 = -@sqrt(((lhs + rhs) - lhs) * rhs / rhs);
-        const actual = try jit.runJitRaw(image.words.items, @as(u32, @bitCast(lhs)), @as(u32, @bitCast(rhs)), 0);
-        try std.testing.expectEqual(@as(u64, @as(u32, @bitCast(expected))), actual);
+        try std.testing.expectEqual(expected, run(lhs, rhs));
+    }
+}
+
+test "rust.code aarch64 independent integer and FP argument banks spill in source order" {
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    const types = [_]ssa.IrType{ .f64, .u64, .f64, .u64, .f64, .u64, .f64, .u64, .f64, .u64, .f64, .u64, .f64, .u64, .f64, .u64, .f64, .u64 };
+    var leaf = try ssa.SsaBuilder.init(a, "leaf", &types, .f64);
+    defer leaf.deinit();
+    leaf.switchToBlock(try leaf.createBlock());
+    // The prologue must count parameters with no SSA uses.
+    const y = try leaf.param(16);
+    const flag = try leaf.param(17);
+    const x = try leaf.param(0);
+    const sign = try leaf.param(1);
+    const cond = try leaf.cmp(.cmp_eq, flag, sign);
+    try leaf.ret(try leaf.select(.f64, cond, try leaf.fadd(x, y), try leaf.fsub(x, y)));
+    const id = try module.addFunction(a, try leaf.finish());
+    var caller = try ssa.SsaBuilder.init(a, "caller", &types, .f64);
+    defer caller.deinit();
+    caller.switchToBlock(try caller.createBlock());
+    var args: [types.len]ssa.ValueId = undefined;
+    for (&args, 0..) |*v, i| v.* = try caller.param(@intCast(i));
+    const sum = try caller.call(id, .f64, &args);
+    try caller.ret(try caller.fadd(sum, args[2]));
+    const entry = try module.addFunction(a, try caller.finish());
+    var image = try compileModule(a, &module, .native);
+    defer image.deinit(a);
+    var arena = try @import("../../jit.zig").JitArena.load(a, &image);
+    defer arena.deinit();
+    const run = try arena.getFn(*const fn (f64, u64, f64, u64, f64, u64, f64, u64, f64, u64, f64, u64, f64, u64, f64, u64, f64, u64) callconv(.c) f64, entry);
+    for (0..2048) |i| {
+        const y_val: f64 = @floatFromInt(i);
+        const expected = (if (i % 2 == 0) 7.25 + y_val else 7.25 - y_val) + 3.5;
+        try std.testing.expectEqual(expected, run(7.25, 0, 3.5, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, y_val, i % 2));
     }
 }

@@ -28,10 +28,17 @@ pub fn attributes(c: *Crate, walk: anytype) !void {
         const d = try Def.init(c.options.id, @intCast(index));
         const row = c.row(d);
         if (row.kind == .constructor) continue;
+        const state = &c.builtins.attributes;
+        if (state.alloc_error) |p| if (std.meta.eql(p, row.place))
+            try @import("attributes.zig").failureShim(c, walk, d);
         for (c.attrs(d)) |at| {
             const t = c.ast(at.buffer);
             if (t.tag(at.node) != .attr or c.proc(at) != null) continue;
             const attr = t.as(.attr, at.node);
+            if (c.builtins.attributes.derives.get(at)) |is_const| {
+                try list(c, walk, d, at, attr.args, is_const);
+                continue;
+            }
             const path = t.as(.path, attr.path);
             if (path.segments.len != 1 or path.global == .yes) continue;
             const name = c.view(at.buffer).word(@backingInt(t.token(t.list(path.segments)[0])));
@@ -39,6 +46,7 @@ pub fn attributes(c: *Crate, walk: anytype) !void {
             try list(c, walk, d, at, attr.args, eq(name, "derive_const"));
         }
     }
+    try @import("attributes.zig").finish(c);
 }
 
 fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const: bool) !void {
@@ -52,6 +60,10 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
     var segments: std.ArrayList(ids.Symbol) = .empty;
     while (i < end - 1) {
         segments.clearRetainingCapacity();
+        const outer = i;
+        while (i < end - 1 and tags[i] == .open_none) i += 1;
+        if (i == end - 1) return c.fault(at, .invalid_attribute, "derive path");
+        const inner = i;
         const global = tags[i] == .colon_colon;
         if (global) i += 1;
         while (true) {
@@ -62,9 +74,17 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
             i += 1;
         }
         const tok = i - 1;
+        var open = inner;
+        while (open > outer) {
+            open -= 1;
+            if (v.mate[open] != i) return c.fault(at, .invalid_attribute, "derive path");
+            i += 1;
+        }
         if (i < end - 1 and tags[i] != .comma) return c.fault(at, .invalid_attribute, "derive separator");
         i += 1;
-        const r = c.table.resolve(scope, .macros, segments.items, global);
+        const collect = @import("../collect.zig");
+        const site = collect.definition(c, v.tokens.context(inner + @as(u32, @intFromBool(global))));
+        const r = collect.markedPath(c, scope, site, segments.items, global);
         if (r == null or r.?.res != .def or r.?.unresolved != 0) {
             try c.fault(at, .gap, v.word(tok));
             continue;
@@ -76,6 +96,20 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
             continue;
         };
         const name = c.text(if (key == .empty) c.row(m).name else key);
+        const row = c.row(d);
+        if (row.kind == .foreign_type) {
+            // An outer attribute receives the entire foreign block, including
+            // its derives. Only its output can establish the actual target.
+            const block = c.row(row.parent).place;
+            if (c.builtins.attributes.foreign_attrs.get(block)) |pending| {
+                const tree_at = c.ast(pending.buffer);
+                const path = tree_at.as(.path, tree_at.as(.attr, pending.node).path);
+                const segments_at = tree_at.list(path.segments);
+                const label = c.view(pending.buffer).word(@backingInt(tree_at.token(segments_at[segments_at.len - 1])));
+                try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: awaiting outer attribute {s}", .{ name, label }));
+            } else try c.fault(at, .invalid_attribute, "derive on foreign type");
+            continue;
+        }
         const result = derive(c, h, d, name, v.origin(tok), is_const) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ name, @errorName(err) }));
@@ -121,6 +155,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
         inline .item_struct, .item_enum, .item_union => |x| x.generics,
         else => return error.InvalidDeriveTarget,
     };
+    if (key == .From or key == .Reborrow or key == .CoerceShared) return @import("extra.zig").expand(c, h, d, name, origin, is_const);
     if (key == .CoercePointee) {
         if (is_const) return error.ConstPointee;
         return generics.pointee(c, h, d, p, g, origin);
@@ -307,7 +342,7 @@ test "rust.builtin ten field expansion" {
 
 pub const Helpers = struct { receiver: Def = Def.none, result: Def = Def.none, record: Def = Def.none, tuple: Def = Def.none };
 
-fn typePath(h: *const Crate, owner: Def, p: Place, ty: tree.Index) ?Def {
+pub fn typePath(h: *const Crate, owner: Def, p: Place, ty: tree.Index) ?Def {
     const t = h.ast(p.buffer);
     if (ty == .none or t.tag(ty) != .ty_path) return null;
     const n = t.as(.ty_path, ty).path;
@@ -319,7 +354,7 @@ fn typePath(h: *const Crate, owner: Def, p: Place, ty: tree.Index) ?Def {
 }
 
 // Only the two slice overloads on the diagnostic formatter accept arbitrary
-// field counts. Check the library's derive helper feature and reject ambiguity.
+// field counts. Reject ambiguity if the language item's interface changes.
 fn formatting(c: *Crate, h: *const Crate, method: Def) !Helpers {
     if (h.builtins.helpers.get(h.options.id)) |x| return x;
     if (c.builtins.helpers.get(h.options.id)) |x| return x;
@@ -353,21 +388,43 @@ fn formatting(c: *Crate, h: *const Crate, method: Def) !Helpers {
             if (t.tag(elem) != .ty_ref or t.tag(t.as(.ty_ref, elem).ty) != .ty_dyn) continue;
             const def = h.owners.get(.{ .buffer = place.buffer, .node = n }) orelse continue;
             if (typePath(h, def, place, fun.ret) != result.result) continue;
-            const v = h.view(place.buffer);
-            for (h.attrs(def)) |at| {
-                if (t.tag(at.node) != .attr) continue;
-                const attr = t.as(.attr, at.node);
-                if (!eq(v.word(@backingInt(t.token(attr.path))), "unstable")) continue;
-                const start = @backingInt(attr.args.start);
-                const end = @backingInt(attr.args.end);
-                if (end < start or end - start < 5 or !eq(v.word(start + 1), "feature") or !eq(v.word(start + 3), "\"fmt_helpers_for_derive\"")) continue;
-                const slot = if (params.len == 3) &result.tuple else &result.record;
-                if (slot.* != Def.none) return error.AmbiguousFormatHelper;
-                slot.* = def;
-            }
+            const slot = if (params.len == 3) &result.tuple else &result.record;
+            if (slot.* != Def.none) return error.AmbiguousFormatHelper;
+            slot.* = def;
         }
     }
     if (result.record == Def.none or result.tuple == Def.none) return error.MissingFormatHelpers;
     try c.builtins.helpers.put(c.a, h.options.id, result);
     return result;
+}
+
+test "rust.builtin foreign block derives wait for the outer attribute output" {
+    const names = @import("../crate.zig");
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, _: Str) anyerror!Str {
+            return
+            \\#[rustc_diagnostic_item="Clone"] trait Duplicate {fn dup(&self)->Self;}
+            \\#[rustc_builtin_macro(Clone)] pub macro CopyValue($t:item){}
+            \\#[transform] extern "C" { #[derive(CopyValue)] pub type Value; }
+            ;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    var options: names.Options = .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2024 };
+    var before = try names.build(a, options);
+    try t.expectEqual(2, before.faults().len);
+    try t.expectEqualStrings("Clone: awaiting outer attribute transform", before.faults()[1].text);
+    var it = before.builtins.attributes.foreign_attrs.valueIterator();
+    const call = (it.next() orelse return error.MissingOuterCall).*;
+    const out = try tt.lex(a, syms, "#[derive(CopyValue)] pub struct Value(u8);", .rust2024);
+    options.outputs = &.{.{ .call = call, .tokens = out.tokens }};
+    const after = try names.build(a, options);
+    try t.expectEqual(0, after.faults().len);
+    try t.expectEqual(1, std.mem.countScalar(@import("../defs.zig").Kind, after.rows.items(.kind), .impl));
 }

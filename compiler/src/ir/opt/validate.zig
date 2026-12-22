@@ -127,6 +127,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                 .block, .nop => {},
                 .atomic_fence => if (ty != .void) return error.TypeMismatch,
                 .const_u64, .str_ptr, .global_addr, .extern_addr, .stack_alloc => {},
+                .argument_area => if (ty != .ptr or lhss[i] == 0 or auxs[i] > 1) return error.TypeMismatch,
                 .param => {
                     if (auxs[i] >= func.param_count) return error.InvalidParamIndex;
                 },
@@ -147,7 +148,9 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         if (lhss[i] == NONE) return error.TypeMismatch;
                         if (reachable) {
                             try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
-                            if (tys[lhss[i]] != func.ret_type and !(tys[lhss[i]].isIntOrPtr() and func.ret_type.isIntOrPtr())) return error.TypeMismatch;
+                            if (func.ret_type.isPair()) {
+                                if (!func.pairSlot(lhss[i])) return error.TypeMismatch;
+                            } else if (tys[lhss[i]] != func.ret_type and !(tys[lhss[i]].isIntOrPtr() and func.ret_type.isIntOrPtr())) return error.TypeMismatch;
                         }
                     }
                 },
@@ -211,7 +214,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     }
                     if (op.isCompare() and ty != .i1) return error.TypeMismatch;
                 },
-                .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {
+                .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {
                     if (reachable) {
                         try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
                         if (!tys[lhss[i]].isIntOrPtr() and !tys[lhss[i]].isFloat()) return error.TypeMismatch;
@@ -270,12 +273,15 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     const argc = rhss[i];
                     const callee = auxs[i];
                     if (@as(usize, start) + argc > func.call_args.items.len) return error.OperandOutOfBounds;
+                    const pair = ty.isPair();
+                    if (pair and (argc == 0 or !func.pairSlot(func.call_args.items[start]))) return error.TypeMismatch;
                     if (op == .call_indirect) {
                         if (argc > ssa.MAX_PARAMS) return error.CallArgCountMismatch;
                         try checkUse(&dom, def_block, ops, i, b_idx, callee);
                     } else if (module_opt) |m| {
                         if (callee >= m.functions.items.len) return error.InvalidCallTarget;
-                        if (argc != m.functions.items[callee].param_count) return error.CallArgCountMismatch;
+                        if ((pair or m.functions.items[callee].ret_type.isPair()) and ty != m.functions.items[callee].ret_type) return error.TypeMismatch;
+                        if (argc - @intFromBool(pair) != m.functions.items[callee].param_count) return error.CallArgCountMismatch;
                     }
                     for (func.call_args.items[start .. start + argc]) |a| {
                         try checkUse(&dom, def_block, ops, i, b_idx, a);

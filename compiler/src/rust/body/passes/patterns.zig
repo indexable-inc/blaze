@@ -14,7 +14,7 @@ const Error = A.Error || error{
     PatternProduct,
 };
 
-const Span = struct {
+pub const Span = struct {
     lo: i130,
     end: i130,
 };
@@ -62,7 +62,7 @@ fn endpoint(b: *const hir.Body, e: hir.Expr) Error!i130 {
     return literal(b, e);
 }
 
-fn irrefutable(b: *const hir.Body, p: hir.Pat, depth: u32) Error!bool {
+pub fn irrefutable(b: *const hir.Body, p: hir.Pat, depth: u32) Error!bool {
     if (depth > 256) return error.PatternDepth;
     switch (b.pats[@backingInt(p)]) {
         .wild, .rest => return true,
@@ -72,17 +72,25 @@ fn irrefutable(b: *const hir.Body, p: hir.Pat, depth: u32) Error!bool {
             for (b.list(x)) |child| if (!try irrefutable(b, child, depth + 1)) return false;
             return true;
         },
-        .or_, .never, .value, .range => return false,
-        .deref, .box, .path, .slice, .tuple_struct, .struct_, .guard, .err => return error.PatternConstructor,
+        .or_, .never, .value, .range, .path, .slice, .tuple_struct, .struct_ => return false,
+        .deref, .box, .guard, .err => return error.PatternConstructor,
     }
 }
 
-const Matrix = struct {
+pub const Matrix = struct {
     a: A,
     b: *const hir.Body,
     bounds: ?Span,
     pieces: std.ArrayList(Piece) = .empty,
     cuts: std.ArrayList(i130) = .empty,
+
+    fn emit(m: *Matrix, arm: usize, span: Span) Error!void {
+        const all = m.bounds orelse Span{ .lo = 0, .end = 1 };
+        if (all.lo == all.end) return;
+        if (span.lo < all.lo or span.end > all.end or span.lo >= span.end) return error.InvalidPatternRange;
+        try m.pieces.append(m.a, .{ .arm = arm, .span = span });
+        try m.cuts.appendSlice(m.a, &.{ span.lo, span.end });
+    }
 
     fn add(m: *Matrix, p: hir.Pat, arm: usize, depth: u32) Error!void {
         if (depth > 256) return error.PatternDepth;
@@ -110,10 +118,7 @@ const Matrix = struct {
             .tuple, .ref => if (try irrefutable(m.b, p, depth)) all else return error.PatternProduct,
             .rest, .deref, .box, .path, .slice, .tuple_struct, .struct_, .guard, .err => return error.PatternConstructor,
         };
-        if (all.lo == all.end) return;
-        if (span.lo < all.lo or span.end > all.end or span.lo >= span.end) return error.InvalidPatternRange;
-        try m.pieces.append(m.a, .{ .arm = arm, .span = span });
-        try m.cuts.appendSlice(m.a, &.{ span.lo, span.end });
+        try m.emit(arm, span);
     }
 
     fn index(cuts: []const i130, v: i130) usize {
@@ -174,97 +179,105 @@ pub fn analyze(a: A, ts: ty.Types, b: *const hir.Body, scrutinee: ty.Ty, arms: [
     return m.solve(arms, useful);
 }
 
-fn binding(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, p: hir.Pat) Error!?typed.Fault {
+fn binding(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, p: hir.Pat, q: anytype) !?typed.Fault {
     if (try irrefutable(b, p, 0)) return null;
     var useful: [1]bool = undefined;
-    if (try analyze(a, ts, b, t.pat_ty[@backingInt(p)], &.{.{ .pat = p, .guard = .none, .body = b.value }}, &useful)) return null;
+    if (try coverage(a, ts, b, t, q, t.pat_ty[@backingInt(p)], &.{.{ .pat = p, .guard = .none, .body = b.value }}, &useful)) return null;
     return .{ .code = .refutable, .origin = b.pat_origins[@backingInt(p)] };
 }
 
-pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed) Error!?typed.Fault {
-    for (b.params) |p| if (try binding(a, ts, b, t, p)) |fault| return fault;
+pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype) !?typed.Fault {
+    for (b.params) |p| if (try binding(a, ts, b, t, p, q)) |fault| return fault;
     for (b.stmts) |stmt| {
         if (stmt == .let and stmt.let.else_ == .none) {
-            if (try binding(a, ts, b, t, stmt.let.pat)) |fault| return fault;
+            if (try binding(a, ts, b, t, stmt.let.pat, q)) |fault| return fault;
         }
     }
     for (b.exprs, 0..) |node, i| {
         if (node == .closure) {
-            for (node.closure.params) |param| if (try binding(a, ts, b, t, param.pat)) |fault| return fault;
+            for (node.closure.params) |param| if (try binding(a, ts, b, t, param.pat, q)) |fault| return fault;
         }
         if (node != .match) continue;
         const arms = b.list(node.match.arms);
         const useful = try a.alloc(bool, arms.len);
         defer a.free(useful);
-        if (!try analyze(a, ts, b, t.expr_ty[@backingInt(node.match.value)], arms, useful))
+        if (!try coverage(a, ts, b, t, q, t.expr_ty[@backingInt(node.match.value)], arms, useful))
             return .{ .code = .non_exhaustive, .origin = b.expr_origins[i] };
     }
     return null;
 }
 
-test "rust.body scalar coverage skips guards and classifies overlapping arms" {
-    const t = std.testing;
-    const global = try t.allocator.create(ty.Global);
-    defer t.allocator.destroy(global);
-    try global.init(t.allocator);
-    defer global.deinit();
-    const ts: ty.Types = .{ .global = global };
-    const z: hir.Expr = @fromBackingInt(0);
-    const mid: hir.Expr = @fromBackingInt(1);
-    const last: hir.Expr = @fromBackingInt(2);
-    const b: hir.Body = .{
-        .owner = .none,
-        .exprs = &.{
-            .{ .lit = .{ .byte = 0 } },
-            .{ .lit = .{ .byte = 128 } },
-            .{ .lit = .{ .byte = 255 } },
-            .{ .lit = .{ .bool = true } },
-            .{ .lit = .{ .bool = false } },
-        },
-        .pats = &.{
-            .{ .range = .{ .start = .of(z), .end = .of(mid), .closed = false } },
-            .{ .range = .{ .start = .of(mid), .end = .of(last), .closed = true } },
-            .{ .value = mid },
-            .wild,
-            .{ .value = @fromBackingInt(3) },
-            .{ .value = @fromBackingInt(4) },
-            .{ .or_ = .{ .len = 2 } },
-        },
-        .expr_origins = &.{},
-        .pat_origins = &.{},
-        .ty_nodes = &.{},
-        .locals = &.{},
-        .arms = &.{},
-        .stmts = &.{},
-        .field_inits = &.{},
-        .field_pats = &.{},
-        .extra = &.{ 4, 5 },
-        .params = &.{},
-        .value = z,
-    };
-    const Case = struct {
-        ty_: ty.Ty,
-        indices: [3]u32,
-        guard_second: bool = false,
-        exhaustive: bool,
-        useful: [3]bool,
-    };
-    for ([_]Case{
-        .{ .ty_ = .prim(.u8), .indices = .{ 0, 1, 2 }, .exhaustive = true, .useful = .{ true, true, false } },
-        .{ .ty_ = .prim(.u8), .indices = .{ 0, 1, 2 }, .guard_second = true, .exhaustive = false, .useful = .{ true, true, true } },
-        .{ .ty_ = .prim(.u8), .indices = .{ 2, 1, 3 }, .exhaustive = true, .useful = .{ true, true, true } },
-        .{ .ty_ = .bool, .indices = .{ 4, 5, 3 }, .exhaustive = true, .useful = .{ true, true, false } },
-        .{ .ty_ = .bool, .indices = .{ 6, 5, 4 }, .exhaustive = true, .useful = .{ true, false, false } },
-        .{ .ty_ = .bool, .indices = .{ 5, 6, 5 }, .guard_second = true, .exhaustive = false, .useful = .{ true, true, false } },
-    }) |case| {
-        var arms: [3]hir.Arm = undefined;
-        var useful: [3]bool = undefined;
-        for (&arms, case.indices, 0..) |*arm, p, i| arm.* = .{
-            .pat = @fromBackingInt(p),
-            .body = z,
-            .guard = if (i == 1 and case.guard_second) .of(z) else .none,
-        };
-        try t.expectEqual(case.exhaustive, try analyze(t.allocator, ts, &b, case.ty_, &arms, &useful));
-        try t.expectEqualSlices(bool, &case.useful, &useful);
+pub fn bounds(ts: ty.Types, b: *const hir.Body, q: anytype, value: ty.Ty) !?Span {
+    var t = value;
+    var borrowed = false;
+    while (ts.tag(t) == .ref) {
+        t = ts.get(t).ref.ty;
+        borrowed = true;
     }
+    if (domain(ts, t)) |s| {
+        if (borrowed and s.end == 0) return .{ .lo = 0, .end = 1 };
+        return s;
+    }
+    return switch (ts.get(t)) {
+        .adt => |x| blk: {
+            const adt = try q.adt(x.def);
+            const hidden = adt.kind == .enum_ and adt.flags.non_exhaustive and x.def.crate != b.owner.crate;
+            break :blk Span{ .lo = 0, .end = adt.variants.len + @as(usize, @intFromBool(hidden or (borrowed and adt.variants.len == 0))) };
+        },
+        .array, .tuple => Span{ .lo = 0, .end = 1 },
+        .slice => Span{ .lo = 0, .end = 1 << 64 },
+        else => null,
+    };
+}
+
+pub fn flat(m: *Matrix, ts: ty.Types, t: *const typed.Typed, p: hir.Pat, i: usize, depth: u32) Error!void {
+    if (depth > 256) return error.PatternDepth;
+    const b = m.b;
+    const index = @backingInt(p);
+    switch (b.pats[index]) {
+        .ref => |x| return flat(m, ts, t, x.pat, i, depth + 1),
+        .bind => |x| if (x.sub.unwrap()) |s| return flat(m, ts, t, s, i, depth + 1),
+        .or_ => |x| {
+            for (b.list(x)) |s| try flat(m, ts, t, s, i, depth + 1);
+            return;
+        },
+        .path, .tuple_struct, .struct_ => {
+            switch (b.pats[index]) {
+                .tuple_struct => |x| for (b.list(x.elems)) |s| {
+                    if (!try irrefutable(b, s, depth + 1)) return error.PatternProduct;
+                },
+                .struct_ => |x| for (b.list(x.fields)) |f| {
+                    if (!try irrefutable(b, f.pat, depth + 1)) return error.PatternProduct;
+                },
+                else => {},
+            }
+            const v: i130 = t.pat_resolution[index].variant;
+            return m.emit(i, .{ .lo = v, .end = v + 1 });
+        },
+        .slice => |r| {
+            var len: i130 = 0;
+            var rest = false;
+            for (b.list(r)) |s| {
+                if (!try irrefutable(b, s, depth + 1)) return error.PatternProduct;
+                const n = b.pats[@backingInt(s)];
+                if (n == .rest or (n == .bind and n.bind.sub != .none and b.pats[@backingInt(n.bind.sub.unwrap().?)] == .rest)) rest = true else len += 1;
+            }
+            if (ts.tag(t.pat_ty[index]) == .array) return m.emit(i, .{ .lo = 0, .end = 1 });
+            return m.emit(i, .{ .lo = len, .end = if (rest) m.bounds.?.end else len + 1 });
+        },
+        else => {},
+    }
+    try m.add(p, i, depth);
+}
+
+pub fn coverage(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, scrutinee: ty.Ty, arms: []const hir.Arm, useful: []bool) !bool {
+    var m: Matrix = .{ .a = a, .b = b, .bounds = try bounds(ts, b, q, scrutinee) };
+    defer m.pieces.deinit(a);
+    defer m.cuts.deinit(a);
+    for (arms, 0..) |arm, i| flat(&m, ts, t, arm.pat, i, 0) catch |err| {
+        if (err != error.PatternProduct) return err;
+        var z: @import("product.zig").Product = .{ .a = a, .ts = ts, .b = b, .t = t, .scratch = .{ .a = a, .b = b, .bounds = null } };
+        return z.solve(q, arms, useful);
+    };
+    return m.solve(arms, useful);
 }

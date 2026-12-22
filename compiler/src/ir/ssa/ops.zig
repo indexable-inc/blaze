@@ -22,13 +22,26 @@ pub const IrType = enum(u8) {
     f32x4,
     f64x1,
     f64x2,
+    // Result only. ret reads two words from its stack object. The first
+    // call operand is the destination stack object, never a physical arg.
+    pair64,
+    pair_ff,
+    pair_if,
+    pair_fi,
+    // AAPCS64 passes an indirect result pointer in x8 outside the GP bank.
+    arm_result,
+    variadic_ptr,
+
+    pub fn isPair(self: IrType) bool {
+        return self == .pair64 or self == .pair_ff or self == .pair_if or self == .pair_fi;
+    }
 
     pub fn isInt(self: IrType) bool {
         return self == .i1 or self == .u8 or self == .u16 or self == .u32 or self == .u64;
     }
 
     pub fn isIntOrPtr(self: IrType) bool {
-        return self == .ptr or self.isInt();
+        return self == .ptr or self == .arm_result or self == .variadic_ptr or self.isInt();
     }
 
     pub fn isFloat(self: IrType) bool {
@@ -47,7 +60,7 @@ pub const IrType = enum(u8) {
             .u64x1, .u64x2 => .u64,
             .f32x2, .f32x4 => .f32,
             .f64x1, .f64x2 => .f64,
-            .void, .ptr, .i1, .u8, .u16, .u32, .u64, .f32, .f64 => self,
+            .pair64, .pair_ff, .pair_if, .pair_fi, .arm_result, .variadic_ptr, .void, .ptr, .i1, .u8, .u16, .u32, .u64, .f32, .f64 => self,
         };
     }
 
@@ -57,8 +70,8 @@ pub const IrType = enum(u8) {
             .i1, .u8 => 1,
             .u16 => 2,
             .u32, .f32 => 4,
-            .u64, .ptr, .f64, .u8x8, .u16x4, .u32x2, .u64x1, .f32x2, .f64x1 => 8,
-            .u8x16, .u16x8, .u32x4, .u64x2, .f32x4, .f64x2 => 16,
+            .u64, .ptr, .arm_result, .variadic_ptr, .f64, .u8x8, .u16x4, .u32x2, .u64x1, .f32x2, .f64x1 => 8,
+            .u8x16, .u16x8, .u32x4, .u64x2, .f32x4, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi => 16,
         };
     }
 };
@@ -247,6 +260,9 @@ pub const Op = enum(u8) {
     atomic_fence = 74,
     load16 = 75,
     store16 = 76,
+    float_resize = 77,
+    reinterpret = 78,
+    argument_area = 79,
 
     // Only these positions carry ValueIds. All other fields are immediates
     // or indices into separate tables (phi inputs are visited by block).
@@ -267,14 +283,14 @@ pub const Op = enum(u8) {
             .call, .syscall => .{ .operands = .arguments, .kind = .effectful },
             .call_indirect => .{ .operands = .indirect, .kind = .effectful },
             .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr => .{ .operands = .none, .kind = .pure },
-            .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => .{ .operands = .lhs, .kind = .pure },
+            .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => .{ .operands = .lhs, .kind = .pure },
             .sub, .subs_b, .udiv, .sdiv, .urem, .shl, .lsr, .asr, .fadd, .fsub, .fmul, .fdiv => .{ .operands = .pair, .kind = .binary },
             .add, .mul, .umulh, .adds_c, .bit_and, .bit_or, .bit_xor => .{ .operands = .pair, .kind = .commutative },
             .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => .{ .operands = .pair, .kind = .comparison },
             .cmp_eq, .cmp_ne => .{ .operands = .pair, .kind = .equality },
             .gep => .{ .operands = .pair, .kind = .pure },
             .select => .{ .operands = .triple, .kind = .pure },
-            .param, .phi, .stack_alloc => .{ .operands = .none, .kind = .value },
+            .param, .phi, .argument_area, .stack_alloc => .{ .operands = .none, .kind = .value },
             .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .copy => .{ .operands = .lhs, .kind = .value },
             .memchr => .{ .operands = .triple, .kind = .value },
             .nop => .{ .operands = .none, .kind = .dead },

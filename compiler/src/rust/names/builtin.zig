@@ -1,5 +1,6 @@
 //! Dispatch only after resolution to a declaration carrying rustc_builtin_macro.
 //! The key is the attribute's argument, or the declared name for a bare attribute.
+//! Audit with python3 src/rust/names/builtin/inventory.py LIBRARY [NAMES_REPORT ...] --list
 const std = @import("std");
 const tt = @import("tt.zig");
 const ids = @import("../ids.zig");
@@ -20,6 +21,7 @@ pub const Options = struct {
     cfg: cfg.Set = .{},
     env: []const Env = &.{},
     file: ?[]const u8 = null,
+    included: ?*input.Included = null,
     source: ?[]const u8 = null,
     offset: ?u32 = null,
     module: ?[]const u8 = null,
@@ -102,6 +104,7 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
             const contents = try read(a, abs);
             if (key == .include) {
                 if (!std.unicode.utf8ValidateSlice(contents)) return error.InvalidUtf8;
+                if (opts.included) |dest| dest.* = .{ .file = abs, .source = contents };
                 return (try tt.lex(a, v.symbols, contents, v.tokens.editionAt(start))).tokens;
             }
             return string(a, v, start, contents, key == .include_bytes);
@@ -123,7 +126,7 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
     }
 }
 
-fn generated(a: A, v: tt.View, at: u32, source: []const u8) !Tokens {
+pub fn generated(a: A, v: tt.View, at: u32, source: []const u8) !Tokens {
     const origin = v.origin(at);
     const out = try tt.lex(a, v.symbols, source, origin.edition);
     const origins = try a.alloc(Tokens.Origin, out.tokens.tags.len);
@@ -199,7 +202,12 @@ fn select(a: A, v: tt.View, start: u32, end: u32, set: cfg.Set) !Tokens {
         const active = wildcard or try cfg.eval(v, i, arrow, set);
         i = arrow + 1;
         const block = tags[i] == .l_brace;
-        const close = if (block) v.mate[i] else try stop(v, i, end, .comma);
+        const close = if (block) v.mate[i] else blk: {
+            var parsed = try @import("../syntax/parse.zig").parse(a, &v.tokens, .expr, i);
+            defer parsed.tree.deinit(a);
+            if (parsed.tree.errors.items.len != 0 or parsed.end > end or (parsed.end < end and tags[parsed.end] != .comma)) return error.InvalidCfgArmExpression;
+            break :blk parsed.end;
+        };
         if (close <= i or (block and close >= end)) return error.InvalidCfgArm;
         if (from == null and active) {
             from = i + @as(u32, @intFromBool(block));
@@ -391,7 +399,7 @@ fn lang(c: *const Crate, comptime word: []const u8) ?ids.Def {
     return null;
 }
 
-fn moduleName(c: *const Crate, scope: ids.Def) ![]const u8 {
+pub fn moduleName(c: *const Crate, scope: ids.Def) ![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     var d = scope;
     while (d != ids.Def.none) : (d = c.row(d).parent) if (c.row(d).kind == .module) {
@@ -404,13 +412,19 @@ fn moduleName(c: *const Crate, scope: ids.Def) ![]const u8 {
 pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: Place, start: u32, end: u32) !Tokens {
     const v = c.view(p.buffer);
     var at = p;
-    while (c.sources()[@backingInt(at.buffer)].from == .call) at = c.sources()[@backingInt(at.buffer)].from.call;
+    while (!c.builtins.files.contains(at.buffer) and c.sources()[@backingInt(at.buffer)].from == .call) at = c.sources()[@backingInt(at.buffer)].from.call;
     const file = c.sources()[@backingInt(at.buffer)];
-    const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return error.UnsupportedBuiltin;
+    const loc = c.builtins.files.get(at.buffer) orelse input.Included{ .file = file.from.file, .source = c.data.items[@backingInt(at.buffer)].src };
+    const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return @import("builtin/special.zig").expand(c, p, name, start, end);
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
-    var options: Options = .{ .cfg = c.options.cfg, .env = c.options.env, .file = file.from.file, .source = c.data.items[@backingInt(at.buffer)].src, .offset = if (file.tokens.starts) |s| s[@backingInt(file.tree.token(at.node))] else null, .read = c.options.read };
-    if (key == .module_path) options.module = try moduleName(c, scope);
+    var options: Options = .{ .cfg = c.options.cfg, .env = c.options.env, .file = loc.file, .source = loc.source, .offset = if (file.tokens.starts) |s| s[@backingInt(file.tree.token(at.node))] else null, .read = c.options.read };
+    if (key == .module_path) options.module = try moduleName(c, c.table.enclosingModule(c.scope(scope)));
     switch (key) {
+        .line, .column => {
+            if (start != end) return error.UnexpectedArguments;
+            const n = try input.location(c, p.buffer, @backingInt(c.ast(p.buffer).token(p.node)), name);
+            return literal(c.a, v, start, .int_lit, try std.mem.concat(c.a, u8, &.{ n, "u32" }));
+        },
         .compile_error => {
             const last = if (end > start and v.tokens.tags[end - 1] == .comma) end - 1 else end;
             try c.fault(p, .compile_error, try input.message(c, scope, v, start, last));
@@ -421,11 +435,15 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
     }
     if (key == .include or key == .include_str or key == .include_bytes) {
         const last = if (start < end and v.tokens.tags[end - 1] == .comma) end - 1 else end;
-        if (last > start + 1) {
+        var included: input.Included = undefined;
+        if (key == .include) options.included = &included;
+        const result = if (last > start + 1) blk: {
             const path = try input.message(c, scope, v, start, last);
             const file_arg = try string(c.a, v, start, path, false);
-            return run(c.a, name, try tt.index(c.a, c.symbols, file_arg, p.buffer), 0, 1, options);
-        }
+            break :blk try run(c.a, name, try tt.index(c.a, c.symbols, file_arg, p.buffer), 0, 1, options);
+        } else try run(c.a, name, v, start, end, options);
+        if (key == .include) try c.builtins.files.put(c.a, target, included);
+        return result;
     }
     if (key == .concat) return string(c.a, v, start, try input.join(c, scope, v, start, end, 0), false);
     if (key == .assert) {
@@ -519,59 +537,4 @@ test "rust.builtin resolved aliases keep derive methods, user operands and progr
     try std.testing.expectEqual(7, std.mem.countScalar(@import("defs.zig").Kind, c.rows.items(.kind), .impl));
 }
 
-pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place) !enum { keep, remove, ordinary } {
-    if (c.proc(at) != null) return .ordinary;
-    const t = c.ast(at.buffer);
-    const attr = t.as(.attr, at.node);
-    const q = t.as(.path, attr.path);
-    if (q.segments.len == 0) return .ordinary;
-    var small: [8]ids.Symbol = undefined;
-    const path = Place{ .buffer = at.buffer, .node = attr.path };
-    const seg = c.segments(path, if (q.segments.len <= small.len) &small else try c.a.alloc(ids.Symbol, q.segments.len));
-    const res = c.table.resolve(scope, .macros, seg, q.global == .yes) orelse return .ordinary;
-    if (res.unresolved != 0 or res.res != .def) return .ordinary;
-    const d = res.res.def;
-    const key = c.home(d).metadata.items[d.index].builtin orelse return .ordinary;
-    const name = c.text(if (key == .empty) c.row(d).name else key);
-    const kind = std.meta.stringToEnum(enum { @"test", bench, test_case, cfg_eval }, name) orelse return .ordinary;
-    try c.record(path, res);
-    if (attr.args.start != attr.args.end) try c.fault(at, .invalid_attribute, name);
-    // Collection already applies nested cfg before derives run.
-    if (kind == .cfg_eval) return .keep;
-    for (c.options.cfg.flags) |flag| if (std.mem.eql(u8, flag, "test")) {
-        if (kind != .test_case and t.tag(place.node) != .item_fn) try c.fault(at, .invalid_attribute, name);
-        try c.builtins.tests.append(c.a, .{ .place = place, .kind = switch (kind) {
-            .@"test" => .unit,
-            .bench => .bench,
-            .test_case => .case,
-            .cfg_eval => unreachable,
-        } });
-        return .keep;
-    };
-    return .remove;
-}
-
-test "rust.builtin test collection follows attribute identity and cfg" {
-    const fixture = struct {
-        fn read(_: A, _: []const u8) anyerror![]const u8 {
-            return
-            \\#[rustc_builtin_macro(test)] pub macro sample($t:item){}
-            \\#[rustc_builtin_macro(bench)] pub macro measure($t:item){}
-            \\#[sample] fn a(){}
-            \\#[measure] fn b(x:&mut u32){}
-            \\#[cfg(any())] #[sample] fn c(){}
-            ;
-        }
-    };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const syms = try a.create(tt.Symbols);
-    try syms.init(a);
-    defer syms.deinit();
-    for ([_]bool{ false, true }) |enabled| {
-        const c = try @import("crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024, .cfg = .{ .flags = if (enabled) &.{"test"} else &.{} } });
-        try std.testing.expectEqual(0, c.faults().len);
-        try std.testing.expectEqual(@as(usize, if (enabled) 2 else 0), c.builtins.tests.items.len);
-    }
-}
+pub const attribute = @import("builtin/attributes.zig").attribute;

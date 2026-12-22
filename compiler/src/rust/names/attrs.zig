@@ -12,6 +12,7 @@ const Place = defs.Place;
 const A = std.mem.Allocator;
 const Index = tree.Index;
 const Str = []const u8;
+const builtin_attrs = @import("builtin/attributes.zig");
 const Attr = @FieldType(tree.Node, "attr");
 
 pub const Attrs = struct {
@@ -27,6 +28,7 @@ pub const Attrs = struct {
     prelude_import: bool = false,
     macro_use: bool = false,
     macro_export: bool = false,
+    local_inner_macros: bool = false,
     builtin: ?ids.Symbol = null,
 };
 
@@ -35,10 +37,10 @@ fn eq(a: Str, b: Str) bool {
 }
 
 pub fn read(c: *Crate, place: Place, list: tree.List) !?Attrs {
-    return readIn(c, place, list, null);
+    return readIn(c, place, list, null, null);
 }
 
-pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def) !?Attrs {
+pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?*?builtin_attrs.Gate) !?Attrs {
     if (list.len == 0) return Attrs{};
     const t = &c.buffers.items[@backingInt(place.buffer)].tree;
     const v = c.view(place.buffer);
@@ -93,15 +95,23 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def) !?Attrs
         }
         try places.append(c.a, at);
     }
+    // Resolve once, but delay attribute effects until all guards hold.
+    var small: [8]?builtin_attrs.Resolved = undefined;
+    const resolved = if (places.items.len <= small.len) small[0..places.items.len] else try c.a.alloc(?builtin_attrs.Resolved, places.items.len);
+    defer if (resolved.len > small.len) c.a.free(resolved);
+    if (gate) |out_gate| {
+        out_gate.* = try builtin_attrs.guard(c, scope.?, places.items, resolved);
+        if (out_gate.* != null) return null;
+    }
     var out: Attrs = .{};
-    for (places.items) |at| {
+    for (places.items, 0..) |at, i| {
         if (t.tag(at.node) == .doc) continue;
-        if (scope) |module| switch (try @import("builtin.zig").attribute(c, module, place, at)) {
+        if (scope) |module| switch (try @import("builtin.zig").attribute(c, module, place, at, resolved[i])) {
             .keep => continue,
             .remove => return null,
             .ordinary => {},
         };
-        try inspect(c, t, v, at, &out);
+        try inspect(c, t, v, place, at, &out);
     }
     out.places = try places.toOwnedSlice(c.a);
     return out;
@@ -150,7 +160,7 @@ fn synthetic(a: A, t: *tree.Tree, v: tt.View, inner: @FieldType(Attr, "inner"), 
     } });
 }
 
-fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, at: Place, out: *Attrs) !void {
+fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *Attrs) !void {
     const attr = t.as(.attr, at.node);
     const path = t.as(.path, attr.path);
     const segments = t.list(path.segments);
@@ -166,7 +176,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, at: Place, out: *Attrs) !void {
         } else if (isTool(name)) {
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         } else if (c.proc(at) == null) {
-            try c.fault(at, .gap, v.word(@backingInt(t.token(segments[segments.len - 1]))));
+            try unresolved(c, place, at, v.word(@backingInt(t.token(segments[segments.len - 1]))));
         }
         return;
     }
@@ -212,11 +222,27 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, at: Place, out: *Attrs) !void {
     }
     if (eq(name, "macro_use") or eq(name, "macro_export")) {
         if (eq(name, "macro_use")) out.macro_use = true else out.macro_export = true;
-        if (start != end) try c.fault(at, .gap, name);
+        if (start == end) return;
+        if (out.macro_export and eq(name, "macro_export") and tags[start] == .l_paren and v.mate[start] == end - 1) {
+            if (end - start == 2) return;
+            if ((end - start == 3 or (end - start == 4 and tags[start + 2] == .comma)) and eq(v.word(start + 1), "local_inner_macros")) {
+                out.local_inner_macros = true;
+                return;
+            }
+        }
+        try c.fault(at, .gap, name);
         return;
     }
     if (isInert(name) or c.proc(at) != null) return;
     if (@import("builtin.zig").deferred(name)) return;
+    try unresolved(c, place, at, name);
+}
+
+fn unresolved(c: *Crate, p: Place, at: Place, name: Str) !void {
+    if (c.ast(p.buffer).tag(p.node) == .item_foreign_mod) {
+        const entry = try c.builtins.attributes.foreign_attrs.getOrPut(c.a, p);
+        if (!entry.found_existing) entry.value_ptr.* = at;
+    }
     try c.fault(at, .gap, name);
 }
 
