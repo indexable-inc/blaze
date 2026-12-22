@@ -48,7 +48,7 @@ pub fn checkSignature(path: []const u8) !void {
 
 pub fn compileNative(gpa: std.mem.Allocator, module: *Module) !aarch64.CompiledModule {
     try optimize(gpa, module);
-    return aarch64.compileModule(gpa, module, .native);
+    return aarch64.compileModule(gpa, module, .native, .native());
 }
 
 fn optimize(gpa: std.mem.Allocator, module: *Module) !void {

@@ -66,10 +66,9 @@ pub const Opaque = struct { def: Def, ty: ty.Ty };
 pub const Outlives = struct {
     /// The call, path, method, literal or coercion that needs it.
     at: hir.Expr,
-    /// Fn, impl, trait or type. For an opaque type, `predicate` indexes its `itemBounds`.
+    /// Fn, impl, trait or type; none for a `goal`. For an opaque type, `predicate` indexes its `itemBounds`.
     def: Def,
-    /// Null: no predicate, but a `'static` in the header of impl `def`.
-    predicate: ?u32,
+    need: @import("../types/outlives.zig").Need,
     /// All arguments of `def`, regions erased.
     args: ty.List,
     /// The instantiated left side: a type or a region, erased.
@@ -117,6 +116,9 @@ pub const Fault = struct { origin: hir.Origin, code: Code, a: ty.Term = .err, b:
 pub const Code = enum(u16) {
     gap = 0,
     argument_count = 61,
+    variadic_argument_count = 60,
+    /// C passes this type to `...` only as a wider one, and Rust does not convert it silently.
+    unpromoted_variadic = 617,
     wrong_generic_count = 107,
     not_a_struct_field = 560,
     unsatisfied_bound = 277,
@@ -168,7 +170,7 @@ pub const Code = enum(u16) {
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap => .gap,
-            .argument_count, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .projection_mismatch, .type_annotations_needed, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .not_dereferencable, .not_iterable, .private, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .expected_sequence, .thin_to_wide, .invalid_operand, .integer_out_of_range, .invalid_place, .needs_unsafe, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .not_const, .member_escapes, .other => .wrong,
+            .argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .projection_mismatch, .type_annotations_needed, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .not_dereferencable, .not_iterable, .private, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .expected_sequence, .thin_to_wide, .invalid_operand, .integer_out_of_range, .invalid_place, .needs_unsafe, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .not_const, .member_escapes, .other => .wrong,
         };
     }
 };

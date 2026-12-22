@@ -3,7 +3,7 @@ const std = @import("std");
 const t = std.testing;
 const Edition = @import("../ids.zig").Edition;
 const Code = @import("../body/typed.zig").Code;
-const source = @import("../types/solve/source_test.zig");
+const source = @import("../tests/solve.zig");
 
 const lang = " #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} impl Copy for u8{} ";
 

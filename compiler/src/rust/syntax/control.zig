@@ -8,7 +8,7 @@ const paths = @import("paths.zig");
 const patterns = @import("patterns.zig");
 const stmts = @import("stmts.zig");
 const types = @import("types.zig");
-const hazard = @import("../ext/safe/hazard.zig");
+const hazard = @import("hazard.zig");
 
 pub fn atom(p: *P, restricted: bool) E!t.Index {
     const at = p.at();

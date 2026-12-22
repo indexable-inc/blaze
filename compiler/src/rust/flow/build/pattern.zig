@@ -3,6 +3,7 @@
 const hir = @import("../../body/hir.zig");
 const ty = @import("../../types/ty.zig");
 const g = @import("../graph.zig");
+const adjust = @import("adjust.zig");
 
 const Subject = struct {
     t: ty.Ty,
@@ -20,10 +21,15 @@ const Subject = struct {
         const i = @backingInt(e);
         const t = s.t.expr_ty[i];
         if (s.t.adjust_at[i] != s.t.adjust_at[i + 1]) return error.GapAdjustedScrutinee;
-        if (s.ts.tag(t) == .array or s.ts.tag(t) == .adt or s.ts.tag(t) == .tuple or s.ts.tag(t) == .ref) return .{ .t = t, .value = try scrutinee(s, e) };
-        if (s.ts.tag(t) != .prim) return error.GapAggregatePattern;
-        try scalar(s, t);
         return .{ .t = t, .value = try scrutinee(s, e) };
+    }
+
+    /// Looking into an aggregate moves nothing: only a binding does.
+    fn view(s: anytype, t: ty.Ty, p: g.Place) !g.Operand {
+        return switch (s.ts.tag(t)) {
+            .adt, .slice => .{ .move = p },
+            else => s.read(t, p),
+        };
     }
 
     fn scalar(s: anytype, t: ty.Ty) !void {
@@ -40,7 +46,7 @@ const Subject = struct {
             .constant => return error.GapPatternConstantDeref,
         };
         const q = try s.project(p, .deref);
-        return .{ .t = inner, .value = if (s.ts.tag(inner) == .adt or s.ts.tag(inner) == .slice) .{ .move = q } else try s.read(inner, q) };
+        return .{ .t = inner, .value = try view(s, inner, q) };
     }
     // `miss` is where an error union that holds another member goes.
     fn adjusted(self: Subject, s: anytype, p: hir.Pat, miss: ?g.Block) anyerror!Subject {
@@ -51,7 +57,7 @@ const Subject = struct {
                     .copy, .move => |v| v,
                     .constant => return error.GapConstantProjection,
                 };
-                const value = try @import("../../ext/types/unions_flow.zig").enter(s, place, ref, p, miss);
+                const value = try @import("../unions.zig").enter(s, place, ref, p, miss);
                 current = .{ .t = s.t.pat_ty[@backingInt(p)], .value = value };
                 continue;
             }
@@ -423,9 +429,11 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
         const arm_mark = s.active.items.len;
         try subject.decide(s, arm.pat, enter, next, 0, false);
         s.start(enter);
+        const bound = s.statements.items.len;
         try subject.bind(s, arm.pat, true, 0);
         if (arm.guard.unwrap()) |guard| {
-            if (subject.value == .move) return error.GapGuardedMove;
+            // A failed guard must leave the value whole.
+            for (s.statements.items[bound..]) |x| if (x == .assign and x.assign.value == .use and x.assign.value.use == .move) return error.GapGuardedMove;
             const go = s.h.expr_origins[@backingInt(guard)];
             const success = try s.block();
             const failure = try s.block();
@@ -450,11 +458,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
 
 pub fn scrutinee(s: anytype, e: hir.Expr) anyerror!g.Operand {
     const i = @backingInt(e);
-    if (s.t.adjust_at[i] == s.t.adjust_at[i + 1]) switch (s.h.exprs[i]) {
-        .local, .field => return s.read(s.t.expr_ty[i], try s.place(e)),
-        .path => if (s.t.resolution[i] == .local) return s.read(s.t.expr_ty[i], try s.place(e)),
-        else => {},
-    };
+    if (s.h.exprs[i] != .lit and s.t.adjust_at[i] == s.t.adjust_at[i + 1]) return Subject.view(s, s.t.expr_ty[i], try adjust.initial(s, e));
     return s.operand(e);
 }
 

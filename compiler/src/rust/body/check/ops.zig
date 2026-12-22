@@ -1,12 +1,12 @@
 //! Primitive operators constrain inference now. Legality follows numeric fallback.
 const witness = @import("../../ext/types/witness.zig");
-const scope = @import("../../ext/types/scope.zig");
+const scope = @import("scope.zig");
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const h = @import("../hir.zig");
-const omitted = @import("../../ext/safe/expected.zig").omitted;
+const omitted = @import("expected.zig").omitted;
 const T = ty.Term;
 const operator = @import("operator.zig");
 const calls = @import("calls.zig");
@@ -356,7 +356,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             for (children) |child| _ = try coerce(c, child, c.expr_ty[@backingInt(child)], elem);
             return array(c.ts, elem, r.len);
         },
-        .member => |x| return @import("../../ext/comptime/check.zig").member(c, e, x),
+        .member => |x| return @import("comptime.zig").member(c, e, x),
         .field => |x| return operator.field(c, e, x, try c.expr(x.value, null)),
         .index => |x| return operator.index(c, e, x, try c.expr(x.value, null), try c.expr(x.index, null)),
         .use_temp => |child| return c.expr(child, expected),

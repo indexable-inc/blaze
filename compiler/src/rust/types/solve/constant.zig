@@ -3,8 +3,8 @@
 const ty = @import("../ty.zig");
 const fold = @import("../fold.zig");
 const Def = @import("../../ids.zig").Def;
-const Error = @import("../../items/query.zig").Error;
-const cache = @import("../../items/cache.zig");
+const Error = @import("../query.zig").Error;
+const cache = @import("../cache.zig");
 const Worker = @import("../../session.zig").Database.Worker;
 const Queue = @import("../../mono/mod.zig").Queue;
 
@@ -57,7 +57,7 @@ test "rust.types.solve a constant in a type has the value its checked body retur
     const std = @import("std");
     const t = std.testing;
     const Code = @import("../../body/typed.zig").Code;
-    const check = @import("source_test.zig").check;
+    const check = @import("../../tests/solve.zig").check;
     const defs = " #[lang=\"drop\"] trait Drop{} #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait Copy{} impl Copy for usize{} #[rustc_intrinsic] const fn size_of<T>()->usize; " ++
         "trait P:S{const SIZE:usize=size_of::<Self>(); const N:usize=1;} impl<T> P for T{} trait Q{const N:usize=1;} impl Q for u8{const N:usize=3;} impl Q for u16{} " ++
         "const fn twice(n:usize)->usize{if n==0{0}else{2+twice(n-1)}} const M:usize=(N+1)*N; const N:usize=2; const fn bytes<T>()->usize{<T as P>::SIZE} struct W<T>(T); impl<T> W<T>{const L:usize=bytes::<T>()/2;}";

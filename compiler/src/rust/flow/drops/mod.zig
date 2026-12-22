@@ -734,7 +734,7 @@ test "rust.flow moves out of an enum payload drop the rest once" {
         .{ "fn go(l:*mut i32,c:bool){let mut i=0; while i<2 {let o=E::Two(D(l,1),D(l,2)); if c==(i==0) {if let E::Two(_,b)=o {drop(b);}} i=i+1; unsafe{*l=*l*10+6;}}}", 612261, 261612 },
         .{ "union U{a:u32,b:u8} fn go(l:*mut i32,c:bool){let u=if c {U{b:3}} else {U{a:259}}; unsafe{*l=*l*10+u.b as i32;}}", 3, 3 },
     }) |row| {
-        inline for (.{ skip, run }, .{ row[1], row[2] }) |end, expected| try @import("../../code/dispatch.zig").expectSource(traits ++ row[0] ++ end, expected);
+        inline for (.{ skip, run }, .{ row[1], row[2] }) |end, expected| try @import("../../code/dispatch.zig").expectSourceIn(.rust2024, traits ++ row[0] ++ end, expected);
     }
 }
 

@@ -19,7 +19,7 @@ const nominal = @import("facts.zig");
 const Facts = nominal.Facts;
 const adjust = @import("adjust.zig");
 const closures = @import("closure.zig");
-const teardown = @import("../../ext/effects/teardown.zig");
+const teardown = @import("../teardown.zig");
 const Builder = struct {
     env: ?*const closures.Environment = null,
     context: ?g.Local = null,
@@ -353,6 +353,8 @@ const Builder = struct {
         const t = s.result(e);
         if (s.adjustments(e).len == 0) {
             if (s.h.exprs[i] == .lit) return s.literal(t, s.h.exprs[i].lit);
+            // A shuffle takes its lane numbers from the operand itself.
+            if (s.h.exprs[i] == .const_block) return .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = s.h.exprs[i].const_block, .args = .no_args } } } };
             if (s.ts.tag(t) == .fn_def and s.h.exprs[i] == .path and s.t.resolution[i] == .item) return .{ .constant = .{ .ty = t, .value = .zero_sized } };
         }
         const d = try s.temp(t, s.h.expr_origins[i]);
@@ -480,7 +482,11 @@ const Builder = struct {
             },
             .call => |v| {
                 const callee, const args = switch (s.ts.tag(s.result(v.callee))) {
-                    .fn_def, .fn_ptr => blk: {
+                    .fn_def, .fn_ptr => |tag| blk: {
+                        // An item that stands for `F: FnOnce` is called through `call_once`: a
+                        // `#[track_caller]` one reports that method and not this call.
+                        if (tag == .fn_def and r == .item and r.item.def != s.ts.get(s.result(v.callee)).fn_def.def)
+                            break :blk try nominal.indirect(s, v.callee, v.args, r, o);
                         const callee = try s.operand(v.callee);
                         break :blk .{ callee, try nominal.taking(s, e, v.args, null) };
                     },
@@ -538,7 +544,8 @@ const Builder = struct {
                 const tail = s.active.items.len;
                 const jumps = s.exits.items.len;
                 try s.optional(v.tail, d, o);
-                if (s.edition == .rust2024 or s.edition == .blaze) {
+                const legacy = s.edition != .rust2024 and s.edition != .blaze;
+                if (!legacy or s.active.items.len == tail) {
                     try s.end(mark, o);
                 } else {
                     // Earlier editions keep tail temporaries in the enclosing statement.

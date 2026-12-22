@@ -5,7 +5,7 @@ const std = @import("std");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
 const ids = @import("../../ids.zig");
-const query = @import("../../items/query.zig");
+const query = @import("../../types/query.zig");
 const Context = @import("../../items/context.zig").Context;
 const Error = query.Error;
 const Def = ids.Def;
@@ -296,7 +296,7 @@ pub const core =
     " impl W:Eq for S{fn same(&self,o:&S)->bool{true}} impl W:Ord for S{fn cmp(&self,o:&S)->O{O::G}}";
 
 test "rust.ext_types witnesses never meet another impl" {
-    const check = @import("../../types/solve/source_test.zig").check;
+    const check = @import("../../tests/solve.zig").check;
     const Case = struct { []const u8, ?@import("../../body/typed.zig").Code };
     for ([_]Case{
         // Values convert, containers do not.
@@ -344,7 +344,7 @@ test "rust.ext_types witnesses never meet another impl" {
 }
 
 test "rust.ext_types named impls are refused by name" {
-    const items = @import("../../types/solve/source_test.zig").items;
+    const items = @import("../../tests/solve.zig").items;
     for ([_]struct { []const u8, ?[]const u8 }{
         .{ "", null },
         .{ "impl C:Copy for S{}", "named impl `C` cannot override `Copy`" },
