@@ -52,23 +52,31 @@ pub fn module(unit: Unit, inputs: Inputs, earlier: []const Digest) !Digest {
     return finish(&h);
 }
 
-/// Compute once per plan in dependency order, including scripts that
-/// generate a macro dependency. The package graph has resolved checkout paths.
-pub fn plan(a: A, io: std.Io, units: []const Unit, compiler: Digest, results: []const ?Digest) ![]const Digest {
-    if (results.len != units.len) return error.InvalidHostResultCount;
-    var roots: std.StringHashMapUnmanaged(Digest) = .empty;
-    defer roots.deinit(a);
-    const keys = try a.alloc(Digest, units.len);
-    for (units, 0..) |unit, index| {
+pub const Planner = struct {
+    roots: std.StringHashMapUnmanaged(Digest) = .empty,
+    compiler: Digest,
+    io: std.Io,
+    a: A,
+
+    pub fn next(self: *Planner, unit: Unit, earlier: []const Digest, script_result: ?Digest) !Digest {
         const path = unit.package.dir;
         if (!std.fs.path.isAbsolute(path) or path.len < 2) return error.MissingHostPackageDirectory;
-        const root = try roots.getOrPut(a, path);
-        if (!root.found_existing) root.value_ptr.* = try @import("cache.zig").snapshot(a, io, path);
+        const root = try self.roots.getOrPut(self.a, path);
+        if (!root.found_existing) root.value_ptr.* = try @import("cache.zig").snapshot(self.a, self.io, path);
+        return module(unit, .{ .compiler = self.compiler, .sources = root.value_ptr.*, .script_result = script_result }, earlier);
+    }
+};
+
+pub fn plan(a: A, io: std.Io, units: []const Unit, compiler: Digest, results: []const ?Digest) ![]const Digest {
+    if (results.len != units.len) return error.InvalidHostResultCount;
+    var planner = Planner{ .a = a, .io = io, .compiler = compiler };
+    const keys = try a.alloc(Digest, units.len);
+    for (units, 0..) |unit, index| {
         const result = if (unit.build_script) |id| blk: {
             if (id >= index or units[id].target.kind != .build) return error.InvalidBuildOrder;
             break :blk results[id] orelse return error.MissingBuildScriptOutput;
         } else null;
-        keys[index] = try module(unit, .{ .compiler = compiler, .sources = root.value_ptr.*, .script_result = result }, keys[0..index]);
+        keys[index] = try planner.next(unit, keys[0..index], result);
     }
     return keys;
 }

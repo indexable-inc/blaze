@@ -13,6 +13,7 @@ const S = []const u8;
 const A = std.mem.Allocator;
 
 pub const Output = struct {
+    digest: [32]u8,
     out_dir: S,
     ordered: []const directives.Directive,
     stderr: S,
@@ -58,7 +59,9 @@ pub const Runner = struct {
             self.diagnostic = item.err;
             return error.BuildScriptDiagnostic;
         };
-        return .{ .ordered = items, .stderr = result.stderr, .out_dir = out };
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(result.stdout, &digest, .{});
+        return .{ .digest = digest, .ordered = items, .stderr = result.stderr, .out_dir = out };
     }
 
     pub fn expand(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env, packet: S, requests: []const batch.Request) ![]const S {
@@ -168,10 +171,18 @@ test "rust.host supervised fixture" {
     const src = try std.fs.path.join(a, &.{ root, "src" });
     const out = try std.fs.path.join(a, &.{ root, "out" });
     var cache = Cache{ .arena = a, .runner = runner };
-    const script = Unit{ .package = .{ .name = "example", .version = "1.0.0" }, .target = .{ .name = "build", .path = "build.rs", .kind = .build }, .crate_name = "build", .root = "build.rs", .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
-    const images = [_]?Image{.{ .library = image, .source = src, .runtime = .{ .out_dir = out, .cargo = "/tools/build", .rustc_probe = "/tools/probe", .rustdoc = "/tools/docs", .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} } }};
-    _ = try cache.execute(a, &.{script}, &images);
-    const result = (try cache.execute(a, &.{script}, &images))[0].?;
+    const script = Unit{ .package = .{ .dir = src, .name = "example", .version = "1.0.0" }, .target = .{ .name = "build", .path = "build.rs", .kind = .build }, .crate_name = "build", .root = "build.rs", .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
+    const compiler: [32]u8 = @splat(1);
+    var helper = script;
+    helper.target.kind = .lib;
+    helper.package.dir = runner.reads[0];
+    var build = script;
+    build.dependencies = &.{.{ .unit = 0, .extern_name = "helper" }};
+    const units = [_]Unit{ helper, build };
+    const keys = try modules.plan(a, t.io, &units, compiler, &.{ null, null });
+    const images = [_]?Image{ null, .{ .module_id = keys[1], .library = image, .source = src, .runtime = .{ .out_dir = out, .cargo = "/tools/build", .rustc_probe = "/tools/probe", .rustdoc = "/tools/docs", .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} } } };
+    _ = try cache.execute(a, compiler, &units, &images);
+    const result = (try cache.execute(a, compiler, &units, &images))[1].?;
     try t.expectEqual(1, cache.executions);
     const span: bridge.Span = @fromBackingInt(1);
     const loc = server.Location{ .start = 0, .end = 1, .file = "caller.rs", .local = null, .parent = null, .source = span, .line = 1, .column = 1, .text = "!" };
@@ -187,6 +198,9 @@ test "rust.host supervised fixture" {
     const frames = try cache.expand(client, src, scratch, &.{}, &calls);
     try t.expectEqual(2, cache.executions);
     try expansion.checkGenerated(a, frames);
+    const path = try std.fs.path.join(a, &.{ helper.package.dir, "edited.rs" });
+    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = path, .data = "pub fn changed() {}", .flags = .{ .exclusive = true } });
+    try t.expectError(error.StaleHostModule, cache.execute(a, compiler, &units, &images));
     const applied = try result.apply(a, script);
     try t.expectEqualStrings("confined", applied.cfgs[0]);
     try t.expectEqualStrings("confined", result.ordered[0].cfg);

@@ -26,9 +26,11 @@ Mac monitors resident memory by sampling. It has no hard address-space cap.
 miss needs a fresh output directory. Cache reuse rechecks the entire granted
 tree, environment, worker, library and output. Explicit rerun declarations
 remain available in order. This cache is local to a compiler process.
-The compiler must provide image identities covering transitive inputs before
-lookup. The unit digest includes the actual package directory, dependency
-digests and completed script output.
+Compute each image's module_id with `host.modules.Planner.next` during
+compilation, using the compiler digest, earlier units' keys and the digest
+of any completed script output. The executor rechecks package contents
+and the transitive dependency keys before accepting that image. An edit
+requires recompilation even when the old binary is still present.
 
 Pass a dedicated fresh scratch directory to `Cache.expand`. It writes a
 bounded request packet there for the worker and checks every returned record

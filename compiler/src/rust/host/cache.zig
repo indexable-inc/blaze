@@ -69,6 +69,7 @@ pub fn snapshot(a: A, io: std.Io, path: S) !Digest {
 }
 
 pub const Image = struct {
+    module_id: Digest,
     library: S,
     source: S,
     runtime: Runtime,
@@ -121,13 +122,16 @@ pub const Cache = struct {
         return result;
     }
 
-    pub fn script(self: *Cache, image: Image, env: []const Env) !host.Output {
+    fn script(self: *Cache, image: Image, env: []const Env) !host.Output {
         var tmp = std.heap.ArenaAllocator.init(self.arena);
         defer tmp.deinit();
         const a = tmp.allocator();
         const io = self.runner.io;
         const out = image.runtime.out_dir;
-        const key = try self.inputs(a, image.library, image.source, out, env, if (image.runtime.native) |native| native.pin else null);
+        var identity = Hash.init(.{});
+        add(&identity, &image.module_id);
+        add(&identity, &try self.inputs(a, image.library, image.source, out, env, if (image.runtime.native) |native| native.pin else null));
+        const key = finish(&identity);
         if (self.records.get(key)) |record| {
             const generated = try snapshot(a, io, out);
             if (!std.mem.eql(u8, &generated, &record.generated)) return error.ChangedHostOutput;
@@ -140,24 +144,39 @@ pub const Cache = struct {
         self.executions += 1;
         var result = try self.runner.run(self.arena, image.library, image.source, out, env);
         result.out_dir = try self.arena.dupe(u8, out);
-        try self.records.put(self.arena, key, .{ .result = result, .generated = try snapshot(a, io, out) });
+        const generated = try snapshot(a, io, out);
+        var h = Hash.init(.{});
+        add(&h, &result.digest);
+        add(&h, &key);
+        add(&h, &generated);
+        result.digest = finish(&h);
+        try self.records.put(self.arena, key, .{ .result = result, .generated = generated });
         return result;
     }
 
     /// Images are supplied by unit number. Metadata comes only from earlier
     /// scripts, never from a sibling or an ambient environment variable.
-    pub fn execute(self: *Cache, a: A, units: []const Unit, images: []const ?Image) ![]const ?host.Output {
+    pub fn execute(self: *Cache, a: A, compiler: Digest, units: []const Unit, images: []const ?Image) ![]const ?host.Output {
         if (images.len != units.len) return error.InvalidHostImageCount;
         const outputs = try a.alloc(?host.Output, units.len);
         const metadata = try a.alloc(?[]const Env, units.len);
         @memset(outputs, null);
         @memset(metadata, null);
+        var planner = host.modules.Planner{ .a = a, .io = self.runner.io, .compiler = compiler };
+        const ids = try a.alloc(Digest, units.len);
         for (units, images, 0..) |unit, maybe, index| {
+            const completed = if (unit.build_script) |id| blk: {
+                if (id >= index) return error.InvalidBuildOrder;
+                break :blk (outputs[id] orelse return error.MissingBuildScriptOutput).digest;
+            } else null;
+            ids[index] = try planner.next(unit, ids[0..index], completed);
             if (unit.target.kind != .build) {
                 if (maybe != null) return error.UnexpectedHostImage;
                 continue;
             }
             const image = maybe orelse return error.MissingBuildScriptImage;
+            if (!std.mem.eql(u8, &ids[index], &image.module_id)) return error.StaleHostModule;
+            if (!std.mem.eql(u8, unit.package.dir, image.source)) return error.ManifestGrantMismatch;
             const env = try unit.scriptEnvironment(a, image.runtime, metadata[0..index]);
             const result = try self.script(image, env);
             outputs[index] = result;
