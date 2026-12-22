@@ -60,6 +60,9 @@ pub const Crate = struct {
     pub fn attrs(c: *const Crate, d: Def) []const Place {
         return c.entries.items[d.index].attrs.items;
     }
+    pub fn gated(_: *const Crate, _: Def) bool {
+        return false;
+    }
     pub fn langItems(c: *const Crate) []const Named {
         return c.lang.items;
     }
