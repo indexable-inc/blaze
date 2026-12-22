@@ -469,11 +469,24 @@ fn isOpaque(c: *Crate, p: Place, n: tree.Index) bool {
 pub fn opaqueMark(c: *Crate, site: ?Def) bool {
     const d = site orelse return false;
     const at = c.row(d).place;
-    return c.home(d).ast(at.buffer).tag(at.node) == .item_macro;
+    const h = c.home(d);
+    return h.metadata.items[d.index].local_inner_macros or h.ast(at.buffer).tag(at.node) == .item_macro;
 }
 
 fn macroPath(c: *Crate, scope: Def, p: Place, n: tree.Index, seg: []const Symbol, global: bool) ?defs.Partial {
-    return markedPath(c, scope, macroMark(c, p, n), seg, global);
+    return bangPath(c, scope, macroMark(c, p, n), seg, global);
+}
+
+// local_inner_macros prefixes only template-authored, unqualified bang calls.
+pub fn bangPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, global: bool) ?defs.Partial {
+    if (!global and seg.len == 1) {
+        if (site) |d| {
+            const h = c.home(d);
+            if (h.metadata.items[d.index].local_inner_macros)
+                return c.table.fromRoot(scope, h.table.root, .macros, &.{ c.table.crate_kw, seg[0] });
+        }
+    }
+    return markedPath(c, scope, site, seg, global);
 }
 
 pub fn markedPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, global: bool) ?defs.Partial {

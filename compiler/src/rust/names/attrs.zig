@@ -28,6 +28,7 @@ pub const Attrs = struct {
     prelude_import: bool = false,
     macro_use: bool = false,
     macro_export: bool = false,
+    local_inner_macros: bool = false,
     builtin: ?ids.Symbol = null,
 };
 
@@ -221,7 +222,15 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     }
     if (eq(name, "macro_use") or eq(name, "macro_export")) {
         if (eq(name, "macro_use")) out.macro_use = true else out.macro_export = true;
-        if (start != end) try c.fault(at, .gap, name);
+        if (start == end) return;
+        if (out.macro_export and eq(name, "macro_export") and tags[start] == .l_paren and v.mate[start] == end - 1) {
+            if (end - start == 2) return;
+            if ((end - start == 3 or (end - start == 4 and tags[start + 2] == .comma)) and eq(v.word(start + 1), "local_inner_macros")) {
+                out.local_inner_macros = true;
+                return;
+            }
+        }
+        try c.fault(at, .gap, name);
         return;
     }
     if (isInert(name) or c.proc(at) != null) return;

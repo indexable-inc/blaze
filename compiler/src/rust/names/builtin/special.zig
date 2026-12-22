@@ -182,6 +182,12 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
             return
             \\#[rustc_builtin_macro(log_syntax)] macro_rules! emit { () => {} }
             \\#[rustc_builtin_macro(trace_macros)] macro_rules! trace_it { () => {} }
+            \\#[macro_export] macro_rules! helper {()=>{11}}
+            \\#[macro_export(local_inner_macros)] macro_rules! outer {($m:ident)=>{(helper!(),$m!())}}
+            \\mod nested {
+            \\    macro_rules! helper {()=>{22}}
+            \\    const VALUE:(u32,u32)=outer!(helper);
+            \\}
             \\mod origin {
             \\    #[rustc_builtin_macro(log_syntax)] pub macro report($t:tt){}
             \\    pub macro wrapped(){report!(marked)}
@@ -207,6 +213,14 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
         .edition = .rust2024,
     });
     try t.expectEqual(0, c.faults().len);
+    var hits: [2]usize = @splat(0);
+    for (c.sources()) |source| {
+        const ts = source.tokens;
+        if (ts.tags.len != 2 or ts.tags[0] != .int_lit) continue;
+        if (std.mem.eql(u8, c.text(ts.text[0]), "11")) hits[0] += 1;
+        if (std.mem.eql(u8, c.text(ts.text[0]), "22")) hits[1] += 1;
+    }
+    try t.expectEqual([2]usize{ 1, 1 }, hits);
     const diag = c.builtins.diagnostics;
     try t.expect(!diag.tracing);
     try t.expectEqualStrings("marked", diag.events.items[0].value.syntax);
