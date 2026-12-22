@@ -1166,6 +1166,9 @@ test "rust.body the opaque type of an alias has its value where `define_opaque` 
     t.row("#[define_opaque(L)] fn f()->L<3>{1u8} type L<const N:usize>=impl Z;", true);
     t.row("#[define_opaque(L)] fn f(a:&'static u8)->L<'static>{M(a,g)} type L<'a>=impl Z;", true);
     t.row("#[define_opaque(L)] fn f<A>(a:A)->L{||1u8} type L=impl FnOnce()->u8;", true);
+    // Before 2024 the type of a function names what it captures, but an alias captures all.
+    t.in.edition = .rust2021;
+    t.row("#[define_opaque(L)] fn f<'a>(c:&'a u8)->L<'a>{M(c,g)} type L<'a>=M<'a,impl FnOnce()->u8>;", null);
     try t.end();
 }
 
