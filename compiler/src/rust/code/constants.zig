@@ -63,7 +63,13 @@ pub const Value = struct { t: ty.Ty, image: ImageId };
 /// What a caller location points at. An origin does not name its crate.
 pub const Site = struct { crate: u32, origin: @FieldType(g.BlockInfo, "origin") };
 
-const ThreadLocal = struct { resolver: ssa.FnId, t: ty.Ty, initial: u128 };
+/// What each thread's copy of a static starts as. No module data holds the image itself.
+const ThreadLocal = struct {
+    t: ty.Ty,
+    initial: ImageId,
+    /// Runs at every access and returns the address of the calling thread's copy.
+    resolver: ?ssa.FnId = null,
+};
 
 pub const Pool = struct {
     threads: IdMap(ids.Def, ThreadLocal) = .empty,
@@ -199,14 +205,20 @@ pub const Pool = struct {
         for (pool.image(id).pointers) |p| if (pool.image(p.target).home == null) try pool.place(p.target, true);
         try pool.place(id, writable);
     }
-    // The resolver runs at every access. Its address result must never
-    // be folded into shared module data, even after the first lookup.
-    pub fn threadLocal(pool: *Pool, def: ids.Def, t: ty.Ty, initial: u128, resolver: ssa.FnId) !void {
+    pub fn threadLocal(pool: *Pool, def: ids.Def, t: ty.Ty, id: ImageId, writable: bool) !void {
         if (pool.statics.contains(def) or pool.threads.contains(def)) return error.DuplicateStatic;
+        try pool.threads.put(pool.allocator, def, .{ .t = t, .initial = id });
+        pool.images.items[@backingInt(id)].writable = writable;
+        // All copies start with the same addresses, so what they point at is shared, as for a static.
+        for (pool.image(id).pointers) |p| if (pool.image(p.target).home == null) try pool.place(p.target, true);
+    }
+    pub fn resolve(pool: *Pool, def: ids.Def, resolver: ssa.FnId) !void {
+        const thread = pool.threads.getPtr(def) orelse return error.GapThreadLocal;
+        if (thread.resolver != null) return error.DuplicateTlsResolver;
         if (resolver >= pool.module.functions.items.len) return error.InvalidTlsResolver;
         const sig = pool.module.functions.items[resolver].signature();
         if (sig.params.len != 0 or sig.result != .ptr) return error.InvalidTlsResolver;
-        try pool.threads.put(pool.allocator, def, .{ .resolver = resolver, .t = t, .initial = initial });
+        thread.resolver = resolver;
     }
     pub fn literal(pool: *Pool, key: Literal, bytes: []const u8) !ImageId {
         if (pool.literals.contains(key)) return error.DuplicateLiteral;
@@ -326,40 +338,28 @@ fn threadInfo(pool: ?*const Pool, ts: ty.Types, t: ty.Ty, def: ids.Def) !ThreadL
     const p = pool orelse return error.GapThreadLocal;
     const info = p.threads.get(def) orelse return error.GapThreadLocal;
     if (try places.pointee(ts, t) != info.t) return error.PointerTypeMismatch;
-    if (ts.tag(info.t) != .prim) return error.GapThreadLocalType;
-    const size = @import("../layout/mod.zig").primitive(ts.get(info.t).prim).size;
-    if (size == 0 or size > 16 or info.t == ty.Ty.prim(.str)) return error.GapThreadLocalType;
-    if (size < 16 and info.initial >> @intCast(size * 8) != 0) return error.InvalidThreadInitializer;
     return info;
 }
 
 pub fn threadAddress(c: *lower.Context, t: ty.Ty, def: ids.Def) !ssa.ValueId {
     const info = try threadInfo(c.pool, c.ts, t, def);
-    return c.b.invoke(.{ .direct = info.resolver }, .{ .params = &.{}, .result = .ptr }, &.{});
+    return c.b.invoke(.{ .direct = info.resolver orelse return error.GapThreadStorage }, .{ .params = &.{}, .result = .ptr }, &.{});
 }
 
 pub const Loaded = struct {
-    threads: IdMap(ids.Def, memory.Pointer) = .empty,
-
     pool: ?*const Pool,
     images: IdMap(ImageId, memory.Pointer) = .empty,
     sources: IdMap(u32, ImageId) = .empty,
 
     pub fn deinit(state: *Loaded, a: A) void {
-        state.threads.deinit(a);
         state.images.deinit(a);
         state.sources.deinit(a);
     }
 
     pub fn threadAddressEval(state: *Loaded, frame: *eval.Frame, dst: eval.Slot, def: ids.Def) !void {
         const info = try threadInfo(state.pool, frame.ts, dst.t, def);
-        const addr = try state.threads.getOrPut(frame.a, def);
-        if (!addr.found_existing) {
-            const shape = try frame.shape(info.t);
-            addr.value_ptr.* = try frame.mem.alloc(frame.a, shape.size, shape.alignment);
-            try frame.write(.{ .t = info.t, .address = addr.value_ptr.* }, info.initial);
-        }
-        try frame.mem.writePointer(dst.address, dst.by(8), addr.value_ptr.*);
+        // One evaluation is one thread.
+        try frame.mem.writePointer(dst.address, dst.by(8), try state.load(frame, info.initial));
     }
 
     pub fn load(state: *Loaded, frame: *eval.Frame, id: ImageId) anyerror!memory.Pointer {
@@ -527,7 +527,10 @@ test "rust.code thread local addresses are stable per thread and per evaluator r
     stmts[2].assign.value = .{ .thread_local = def };
     stmts[3].assign.value.use.copy.path.len = 1;
     try std.testing.expectError(error.GapThreadLocal, lower.lowerWith(a, ts, &body, .{ .pool = &pool }));
-    try pool.threadLocal(def, word, 17, resolver);
+    const initial: u64 = 17;
+    try pool.threadLocal(def, word, try pool.plain(std.mem.asBytes(&initial), 8), true);
+    try std.testing.expectError(error.GapThreadStorage, lower.lowerWith(a, ts, &body, .{ .pool = &pool }));
+    try pool.resolve(def, resolver);
     const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .pool = &pool }));
     var code = try native.publish(a, &module);
     defer code.deinit();
