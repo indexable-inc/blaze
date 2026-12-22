@@ -86,6 +86,8 @@ const Source = struct {
 const Flow = struct {
     b: *const g.Body,
     ts: ty.Types,
+    target: T,
+    required: []const T,
     state: []Word,
     inputs: []Word,
     status: []Status,
@@ -161,10 +163,10 @@ const Flow = struct {
                     const dst = x.place.local;
                     if (self.ts.tag(self.b.locals[@backingInt(dst)].ty) != .ref) continue;
                     const src = self.source(x.value);
-                    if (dst == .ret) {
+                    if (self.required[@backingInt(dst)] == self.target) {
                         if (src.unknown) return error.GapReturnProvenance;
                         if (src.local or src.short) return .{
-                            .code = if (src.local) .escape else .lifetime,
+                            .code = if (src.local) (if (dst == .ret) .escape else .dangling) else .lifetime,
                             .origin = self.b.statement_origins[i],
                         };
                     }
@@ -182,7 +184,7 @@ const Flow = struct {
                 },
                 .call => |c| if (c.target) |next| {
                     if (c.dest.path.len == 0) {
-                        if (c.dest.local == .ret) return error.GapReturnCallRegions;
+                        if (self.required[@backingInt(c.dest.local)] == self.target) return error.GapReturnCallRegions;
                         self.set(c.dest.local, .{ .unknown = true });
                     }
                     self.edge(next);
@@ -200,7 +202,7 @@ const Flow = struct {
 };
 
 pub fn check(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !?Fault {
-    if (ts.tag(b.locals[0].ty) != .ref) return null;
+    if (ts.tag(b.locals[0].ty) != .ref and b.annotations.len == 0) return null;
     var args: []const ty.Arg = &.{};
     const output = switch (q.kind(b.owner)) {
         .fn_, .assoc_fn => blk: {
@@ -214,8 +216,24 @@ pub fn check(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !?Fault {
         else => return error.GapRegionOwner,
     };
     const result = ts.get(output);
-    if (result != .ref or result.ref.region == T.re_erased) return error.GapRegionSignature;
-    if (ts.flags(result.ref.ty).has_region) return error.GapNestedReturnRegion;
+    const required = try a.alloc(T, b.locals.len);
+    @memset(required, T.re_erased);
+    var targets: std.AutoArrayHashMapUnmanaged(T, void) = .empty;
+    if (result == .ref) {
+        if (result.ref.region == T.re_erased) return error.GapRegionSignature;
+        if (ts.flags(result.ref.ty).has_region) return error.GapNestedReturnRegion;
+        required[0] = result.ref.region;
+        try targets.put(a, result.ref.region, {});
+    }
+    if (b.annotations.len != 0) for (b.statements) |st| {
+        if (st != .ascribe) continue;
+        const v = st.ascribe;
+        const ann = ts.get(b.annotations[v.annotation]);
+        if (v.place.path.len != 0 or ann != .ref or v.variance != .covariant) return error.GapRegionAnnotation;
+        required[@backingInt(v.place.local)] = ann.ref.region;
+        try targets.put(a, ann.ref.region, {});
+    };
+    if (targets.count() > 64) return error.GapUniversalRegionCount;
     var bounds: Bounds = .{};
     try bounds.collect(a, ts, q, b.owner);
     for (args) |arg| {
@@ -226,26 +244,33 @@ pub fn check(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !?Fault {
             value = next;
         }
     }
-    try bounds.solve(a, result.ref.region);
     const width = (b.locals.len + 63) / 64;
     var flow = Flow{
         .b = b,
         .ts = ts,
+        .required = required,
+        .target = undefined,
         .state = try a.alloc(Word, width),
         .inputs = try a.alloc(Word, try std.math.mul(usize, width, b.blocks.len)),
         .status = try a.alloc(Status, b.blocks.len),
         .queue = try .initCapacity(a, b.blocks.len),
     };
-    @memset(flow.status, .unseen);
-    @memset(flow.inputs, .{});
-    @memset(flow.state, .{});
-    for (args, 1..) |arg, i| {
-        const v = ts.get(arg.term());
-        if (v != .ref) continue;
-        if (v.ref.region == T.re_erased) return error.GapRegionSignature;
-        flow.set(@fromBackingInt(@as(u32, @intCast(i))), .{ .short = !bounds.proven.contains(v.ref.region) });
+    for (targets.keys()) |target| {
+        flow.target = target;
+        bounds.proven.clearRetainingCapacity();
+        try bounds.solve(a, target);
+        @memset(flow.status, .unseen);
+        @memset(flow.inputs, .{});
+        @memset(flow.state, .{});
+        for (args, 1..) |arg, i| {
+            const v = ts.get(arg.term());
+            if (v != .ref) continue;
+            if (v.ref.region == T.re_erased) return error.GapRegionSignature;
+            flow.set(@fromBackingInt(@as(u32, @intCast(i))), .{ .short = !bounds.proven.contains(v.ref.region) });
+        }
+        if (try flow.run()) |fault| return fault;
     }
-    return flow.run();
+    return null;
 }
 
 test "rust.flow direct universal returns through aliases and transitive constraints" {

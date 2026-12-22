@@ -20,6 +20,7 @@ const closures = @import("closure.zig");
 const Builder = struct {
     env: ?*const closures.Environment = null,
     facts: Facts,
+    annotations: adjust.Annotations = .{},
     cleanup: List(?g.Block) = .empty,
     resume_block: ?g.Block = null,
 
@@ -221,6 +222,7 @@ const Builder = struct {
                 const l = try s.local(s.t.local_ty[at], b.mode.is_mut, info.name, info.origin);
                 s.map[at] = l;
                 try s.live(l, o);
+                if (s.annotations.patterns.get(p)) |index| try s.emit(.{ .ascribe = .{ .place = .of(l), .annotation = index, .variance = .covariant } }, o);
                 if (v) |value| switch (s.t.pat_mode[i]) {
                     .move => try s.assign(.of(l), .{ .use = value }, o),
                     .ref => |mut| {
@@ -554,9 +556,9 @@ pub fn withFacts(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, 
 }
 pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, edition: ids.Edition, overflow: bool, facts: Facts, env: ?*const closures.Environment) !g.Body {
     if (t.faults.len != 0) return error.GapFaultedBody;
-    for (t.annotations) |ann| if (ts.flags(ann.ty).has_region) return error.GapRegionAnnotation;
     const o = h.expr_origins[@backingInt(h.value)];
     var s = Builder{ .env = env, .facts = facts, .a = a, .h = h, .ts = ts, .t = t, .overflow = overflow, .edition = edition, .map = try a.alloc(?g.Local, h.locals.len), .labels = try a.alloc(?Label, h.exprs.len) };
+    try s.annotations.collect(&s);
     @memset(s.map, null);
     @memset(s.labels, null);
     try s.statements.ensureTotalCapacity(a, h.exprs.len);
@@ -589,5 +591,5 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     try s.into(h.value, .of(.ret));
     try s.end(0, o);
     s.finish(.return_, o);
-    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = &.{}, .asms = &.{}, .annotations = &.{} };
+    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = &.{}, .asms = &.{}, .annotations = s.annotations.types.items };
 }

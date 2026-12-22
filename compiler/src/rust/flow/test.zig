@@ -325,6 +325,8 @@ test "rust.flow closure environment and captured loan lifetime" {
         .{ "fn f(x:i32)->i32 {let ref y=4; x+*y}", 0 },
         .{ "fn f(x:&i32)->&i32 {&*x}", 0 },
         .{ "fn f(x:&(i32,i32))->&i32 {&x.1}", 0 },
+        .{ "fn f(x:&'static i32)->i32 {let y:&'static i32=x; *y}", 0 },
+        .{ "fn f(x:i32)->i32 {let y:&'static i32=&x; *y}", 597 },
         .{ "fn f(x:&i32)->i32 {*x=3; *x}", 594 },
         .{ "fn f(x:i32)->i32 {let _n=2.5f32; x}", 0 },
         .{ "fn f(x:i32)->i32 {let _p=&x as *const i32; x}", 0 },

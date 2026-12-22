@@ -61,6 +61,9 @@ fn finish(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, fact
     if (comptime @TypeOf(q) != @TypeOf(null)) {
         if (try @import("check/regions.zig").check(a, ts, q, b)) |f| return .{ .fault = f };
     }
+    if (comptime @TypeOf(q) == @TypeOf(null)) {
+        if (b.annotations.len != 0) return error.GapRegionSignature;
+    }
     const body = try @import("drops/mod.zig").elaborateWithFacts(a, ts, b, facts);
     try validate(&body);
     if (body.phase == .checked) return .{ .body = try coroutine.transform(a, ts, &body) };

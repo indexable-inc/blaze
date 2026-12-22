@@ -268,7 +268,8 @@ const Analysis = struct {
                 .assume => |op| try s.operand(op),
                 .mention => {},
                 .fake_read => |f| try s.place(f.place, .read),
-                .ascribe, .copy_nonoverlapping, .set_discriminant => return error.IndirectLoan,
+                .ascribe => {},
+                .copy_nonoverlapping, .set_discriminant => return error.IndirectLoan,
             }
         }
         s.origin = block.origin;

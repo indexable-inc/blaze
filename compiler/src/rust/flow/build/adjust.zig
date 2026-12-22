@@ -132,3 +132,21 @@ pub fn borrow(s: anytype, b: anytype, p: g.Place, d: g.Place, o: h.Origin) !void
     s.region += 1;
     try s.assign(d, .{ .ref = .{ .kind = if (b.mutability == .mut) .mutable else .shared, .place = p, .region = @fromBackingInt(s.region) } }, o);
 }
+
+pub const Annotations = struct {
+    types: @import("std").ArrayList(ty.Ty) = .empty,
+    patterns: @import("std").AutoHashMapUnmanaged(h.Pat, u32) = .empty,
+
+    pub fn collect(self: *Annotations, s: anytype) !void {
+        for (s.t.annotations) |ann| {
+            if (!s.ts.flags(ann.ty).has_region) continue;
+            if (s.t.closures.len != 0 or ann.on != .pat) return error.GapRegionAnnotation;
+            const t = s.ts.get(ann.ty);
+            if (t != .ref or s.ts.flags(t.ref.ty).has_region) return error.GapNestedAnnotation;
+            const p = ann.on.pat;
+            if (s.h.pats[@backingInt(p)] != .bind or s.t.pat_mode[@backingInt(p)] != .move) return error.GapPatternAnnotation;
+            try self.patterns.put(s.a, p, @intCast(self.types.items.len));
+            try self.types.append(s.a, ann.ty);
+        }
+    }
+};
