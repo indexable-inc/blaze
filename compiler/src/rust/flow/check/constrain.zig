@@ -38,15 +38,31 @@ pub const Edge = struct { from: Node, to: Node, guess: bool = false, at: @FieldT
 /// lifetime at once, so nothing made before it can depend on it. A `thread`
 /// one is the address of a thread-local: it outlives nothing but this body.
 /// A projection also outlives what everything with an edge into `args` outlives.
-/// `subject`: the erased generic type that the node stands for, when its name holds no lifetime.
+/// `subject`: the generic type that the node stands for.
 pub const Rigid = struct { node: Node, placeholder: bool = false, thread: bool = false, args: ?Node = null, subject: ?T = null };
 /// The records of `typed.Outlives` whose edges exist.
 pub const Debt = struct { def: Def, need: outlives.Need, args: T };
 pub const Paid = IdMap(Debt, void);
 
 /// A lifetime that a closure body and the body around it both know: `'static`,
-/// a rigid node of their common bounds, a hidden region of the closure's type, or a generic type.
-pub const End = union(enum) { static, shared: u32, hidden: u32, subject: T };
+/// a rigid node of their common bounds, a hidden region of the closure's type, or a generic type,
+/// in which each region variable is the `code` of an end.
+pub const End = union(enum) {
+    static,
+    shared: u32,
+    hidden: u32,
+    subject: T,
+    pub fn code(e: End) ?u32 {
+        return switch (e) {
+            .shared => |i| 2 * i,
+            .hidden => |i| 2 * i + 1,
+            .static, .subject => null,
+        };
+    }
+    fn decode(n: u32) End {
+        return if (n % 2 == 0) .{ .shared = n / 2 } else .{ .hidden = n / 2 };
+    }
+};
 /// `from` must outlive `to` for the body of a closure to be right.
 /// `guess` as for an `Edge`.
 pub const Need = struct { from: End, to: End, guess: bool };
@@ -535,7 +551,7 @@ pub fn Constraints(comptime Q: type) type {
             const n = try s.universal();
             slot.value_ptr.* = n;
             const erased = try s.erase(t);
-            if ((try s.all(erased)).len == 0) s.rigid.items[s.rigid.items.len - 1].subject = erased;
+            s.rigid.items[s.rigid.items.len - 1].subject = if ((try s.all(erased)).len == 0) erased else t;
             const k = s.ts.get(t);
             if (k == .alias and k.alias.kind == .projection) {
                 const at = s.rigid.items.len - 1;
@@ -1938,7 +1954,14 @@ pub fn Constraints(comptime Q: type) type {
             };
             for (needs.get(def) orelse return error.GapClosureNeeds) |need| {
                 s.guess = before or need.guess;
-                try s.edge(try s.end(mine, need.from), try s.end(mine, need.to));
+                const to = try s.end(mine, need.to);
+                switch (need.from) {
+                    .subject => |t| {
+                        var w: Ends = .{ .s = s, .ts = s.ts, .mine = mine };
+                        try s.outlive(try w.visit(t), to, 0);
+                    },
+                    else => try s.edge(try s.end(mine, need.from), to),
+                }
             }
         }
 
@@ -1950,6 +1973,16 @@ pub fn Constraints(comptime Q: type) type {
                 .subject => |t| s.subject(t),
             };
         }
+        const Ends = struct {
+            s: *S,
+            ts: ty.Types,
+            mine: []const Arg,
+            pub fn visit(w: *Ends, t: T) anyerror!T {
+                if (!w.ts.flags(t).has_infer) return t;
+                const k = w.ts.get(t);
+                return if (k == .re_infer) w.s.term(try w.s.end(w.mine, .decode(k.re_infer.id))) else fold.mapChildren(w.ts, t, w);
+            }
+        };
         /// A closure sees the generics of the item around it as they are.
         fn enclosed(s: *S, k: ty.Kind) !void {
             const args = s.ts.items((try madeOf(k)).args);
