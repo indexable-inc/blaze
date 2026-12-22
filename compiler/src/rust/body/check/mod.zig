@@ -9,7 +9,8 @@ const t = @import("../typed.zig");
 const calls = @import("calls.zig");
 const ops = @import("ops.zig");
 const pattern = @import("pattern.zig").pattern;
-const comptime_check = @import("../../ext/comptime/check.zig");
+const scope = @import("scope.zig");
+const comptime_check = @import("comptime.zig");
 const A = std.mem.Allocator;
 const T = ty.Term;
 const E = h.Expr;
@@ -76,7 +77,13 @@ fn columns(c: anytype) anyerror!t.Typed {
     }
     @memmove(c.adjust_at[0..n], c.adjust_at[1..]);
     c.adjust_at[n] = @intCast(adjustments.len);
-    const result: t.Typed = .{
+    // A call's arguments are checked before the call around it.
+    std.mem.sort(t.Given, c.given.items, {}, struct {
+        fn less(_: void, x: t.Given, y: t.Given) bool {
+            return @backingInt(x.call) < @backingInt(y.call);
+        }
+    }.less);
+    var result: t.Typed = .{
         .expr_ty = c.expr_ty,
         .pat_ty = c.pat_ty,
         .ty_nodes = c.ty_nodes,
@@ -87,15 +94,15 @@ fn columns(c: anytype) anyerror!t.Typed {
         .pat_derefs = c.pat_derefs,
         .adjust_at = c.adjust_at,
         .adjusts = adjustments,
+        .given = c.given.items,
         .annotations = c.annotations.items,
         .closures = c.lambda.closures.items,
         .opaque_defs = c.hidden.items,
-        .outlives = try calls.owed(c),
         .faults = &.{},
     };
-    const listed = c.table.owed.items.len;
     if (try @import("../passes/mod.zig").checked(c, &result)) |f| return rejected(a, f);
-    if (c.table.owed.items.len != listed) return error.OutlivesUnplaced;
+    // The passes prove goals of their own, which may owe too.
+    result.outlives = try calls.owed(c);
     return result;
 }
 
@@ -151,6 +158,8 @@ pub fn Context(comptime Q: type) type {
         castable: IdMap(ids.Def, void) = .empty,
         hidden: std.ArrayList(t.Opaque) = .empty,
         lambda: @import("closure.zig").State = .{},
+        scopes: scope.State = .{},
+        given: std.ArrayList(t.Given) = .empty,
         depth: u32 = 0,
         /// Some pattern met an error union, so a match has members to narrow.
         union_patterns: bool = false,
@@ -228,6 +237,7 @@ pub fn Context(comptime Q: type) type {
             child.* = try initContext(c.a, c.ts, c.q, b, c.edition, c.cache);
             child.nesting = c.nesting + 1;
             child.const_context = .const_;
+            child.scopes = .{ .now = c.scopes.now, .chosen = c.scopes.chosen };
             child.output = expected orelse try c.fresh(.general);
             child.table = c.table;
             child.waits.seen = c.table.journal.items.len;
@@ -262,6 +272,7 @@ pub fn Context(comptime Q: type) type {
                 try c.q.expectConst(child.b.owner, p.node, try child.finish(child.output));
             }
             try @import("operator.zig").decide(c);
+            try scope.finish(c);
             // Keep the origin columns cold until a variable escapes writeback.
             inline for (.{ c.expr_ty, c.pat_ty, c.local_ty, c.ty_nodes }, 0..) |col, column| for (col, 0..) |*v, i| {
                 v.* = c.finish(v.*) catch |err| {
@@ -275,7 +286,7 @@ pub fn Context(comptime Q: type) type {
                     return err;
                 };
                 if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
-                    try @import("../../ext/types/integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
+                    try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
             for (c.changes.items) |*ch| ch.adjustment.target = try c.finish(ch.adjustment.target);
             for (c.pat_derefs) |ds| for (@constCast(ds)) |*v| {
@@ -331,6 +342,7 @@ pub fn Context(comptime Q: type) type {
             c.stack[c.depth] = e;
             c.depth += 1;
             defer c.depth -= 1;
+            if (c.scopes.now) |frame| try c.scopes.at.put(c.a, e, frame);
             // An unbound result is the destination of the whole join.
             // Binding it to the first arm would prevent function reification.
             const hint = switch (c.b.exprs[@backingInt(e)]) {
@@ -358,7 +370,7 @@ pub fn Context(comptime Q: type) type {
                 },
                 .closure => |x| return @import("closure.zig").infer(c, e, x, expected),
                 .local => |l| {
-                    if (c.lambda.scope) |scope| try scope.use(c, l, e);
+                    if (c.lambda.scope) |closure| try closure.use(c, l, e);
                     c.resolution[i] = .{ .local = l };
                     const v = c.local_ty[@backingInt(l)];
                     if (v == ty.Term.err) return error.LocalBeforeBinding;
@@ -392,8 +404,8 @@ pub fn Context(comptime Q: type) type {
                             const value = if (l.init.unwrap()) |init| try c.expr(init, hint) else hint orelse try c.fresh(.general);
                             if (l.else_.unwrap()) |alt| _ = try c.expr(alt, .never);
                             try pattern(c, l.pat, value, .move);
-                            if (c.lambda.scope) |scope| if (l.init.unwrap()) |init| {
-                                try scope.patterns.put(c.a, init, l.pat);
+                            if (c.lambda.scope) |closure| if (l.init.unwrap()) |init| {
+                                try closure.patterns.put(c.a, init, l.pat);
                             };
                         },
                         .expr => |s| {
@@ -402,6 +414,8 @@ pub fn Context(comptime Q: type) type {
                         },
                         .item => |d| try c.q.answer(d),
                     };
+                    if (x.with) |with| try scope.enter(c, e, with);
+                    defer if (x.with != null) scope.leave(c);
                     if (x.tail.unwrap()) |tail| return c.expr(tail, target);
                     if (x.labelled) {
                         if (!diverges) try c.exitValue(e, .none, target.?);
@@ -526,7 +540,7 @@ pub fn project(c: anytype, e: E, v: T, name: ids.Symbol) !?T {
     return try fieldType(c, fs[i], adt.args);
 }
 
-const omitted = @import("../../ext/safe/expected.zig");
+const omitted = @import("expected.zig");
 
 fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "name")) return error.RecordFacts;

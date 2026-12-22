@@ -27,7 +27,12 @@ Stages, each one a rung of `zig build ladder`
 | code | reachable instances to SSA in `ir/` | `mono/` |
 | run | tests pass; output equals rustc's | `ladder/` |
 
-Contracts: `ids.zig`, `syntax/tokens.zig`, `syntax/tree.zig`, `types/ty.zig`, `items/query.zig`.
+Order, lowest first; a part imports itself and the parts before it, and `zig build check` refuses the rest:
+base files, `syntax`, `package`, `names`, `types`, `layout`, `items`, `body`, `flow`, `code`, `mono`, `host`,
+`session.zig`, `mod.zig`, `tests`. `layers.txt` lists the imports that still go up; it only shrinks.
+Blaze extensions: [states and tests](extensions.md).
+
+Contracts: `ids.zig`, `syntax/tokens.zig`, `syntax/tree.zig`, `types/ty.zig`, `types/query.zig`.
 Change a contract in its own commit, with every user ported.
 
 Test bottom-up: a construct alone, then std `core`, then leaf crates by downloads, then the rest.

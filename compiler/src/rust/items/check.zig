@@ -2,7 +2,7 @@
 const std = @import("std");
 const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
-const query = @import("query.zig");
+const query = @import("../types/query.zig");
 const ty = @import("../types/ty.zig");
 const types = @import("../types/mod.zig");
 const Def = ids.Def;
@@ -267,6 +267,7 @@ fn checkMethod(q: anytype, member: Def, decl: Def, args: ty.List, projections: a
     const x = q.types.get(sig.sig).sig;
     const y = q.types.get(expected.sig).sig;
     if (q.types.items(x.tys).len != q.types.items(y.tys).len) return q.fail(member, "E0050");
+    if (sig.implicit != expected.implicit) return q.fail(member, "the trait and the impl hide different parameters behind `using`");
     if (x.flags.is_unsafe != y.flags.is_unsafe or x.abi != y.abi or x.flags.variadic != y.flags.variadic) return q.fail(member, "E0053");
     // The caller proves the hazards the trait names, and no others.
     const named = q.node(decl).item_fn;
@@ -351,7 +352,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
                     searched = true;
                 }
                 if (inherited.contains(Member.key(q, decl))) continue;
-                if (trait.flags.specialization) return q.fail(d, "inherited specialized member");
+                if (trait.flags.specialization) return q.gap(d, "inherited specialized member");
                 return q.fail(d, "E0046");
             }
             continue;
@@ -367,7 +368,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
         else => "E0438",
     });
     if (q.langOf(tr.def)) |item| switch (item) {
-        .plain_data, .zeroable => try @import("../ext/safe/bytes.zig").check(q, d, i, item == .plain_data),
+        .plain_data, .zeroable => try @import("bytes.zig").check(q, d, i, item == .plain_data),
         .copy => try @import("copy.zig").check(q, d, i),
         else => {},
     };
@@ -420,7 +421,7 @@ pub fn wellFormed(q: anytype, d: Def) Error!void {
         .const_, .static => if (unsized(q.types, try q.typeOf(d))) return q.fail(d, "E0277"),
         else => {},
     }
-    if (@import("outlives.zig").check(q, d) catch |err| return propagate(q, d, err)) |reason| return q.fail(d, reason);
+    if (@import("outlives.zig").check(q, d) catch |err| return propagate(q, d, err)) |r| return q.report(d, r.state, r.text);
 }
 
 test "rust.items impl method lifetime instantiation preserves repeated and rigid regions" {

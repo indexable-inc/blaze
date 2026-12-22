@@ -9,6 +9,20 @@
          .root_module = addCompilerMod(b, options),
      });
      exe.stack_size = stack_size;
+--- a/src/codegen/x86_64/CodeGen.zig
++++ b/src/codegen/x86_64/CodeGen.zig
+@@ -173453,9 +173453,9 @@
+                             try cg.spillRegisters(&.{ .rax, .rcx });
+                         },
+                         .x86_64 => {
+-                            // `tlv_get_addr` returns in rax, preserves other GPRs
++                            // The descriptor is passed in rdi; `tlv_get_addr` returns in rax, preserves other GPRs
+                             try cg.spillEflagsIfOccupied();
+-                            try cg.spillRegisters(&.{.rax});
++                            try cg.spillRegisters(&.{ .rdi, .rax });
+                         },
+                         else => unreachable,
+                     },
 --- a/src/link/MachO.zig
 +++ b/src/link/MachO.zig
 @@ -1658,6 +1658,10 @@

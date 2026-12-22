@@ -28,9 +28,9 @@ cause (a cache hit, a count, an outcome) and measure in `test-bench`, which runs
 
 The runner prints each skipped test by name.
 
-A filter that matches nothing still passes, because the unnamed import tests always run. Compare the
-count with `-Dfilter=zzzz`: if it is the same, yours did not run. A test runs only if `src/all_tests.zig`
-or `src/bench_tests.zig` imports its file by name and the namespace list in `build.zig` selects it.
+A filter that names no test fails the run. The count includes about 30 unnamed import tests. A new file
+with tests needs its line in `src/all_tests.zig` (the test there prints the missing line) or
+`src/bench_tests.zig`, and the namespace list in `build.zig` must select it.
 
 ## How source becomes a program
 

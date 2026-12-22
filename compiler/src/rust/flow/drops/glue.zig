@@ -371,7 +371,8 @@ fn apply(a: A, ts: ty.Types, solver: anytype, b: *const g.Body) !g.Body {
                 inline .slice, .array => |arr| t = arr.elem,
                 else => return error.GapDropIndex,
             },
-            .subslice, .downcast => return error.GapDropProjection,
+            .downcast => {},
+            .subslice => return error.GapDropProjection,
         };
         // Keep the flag-guarded operation until substitution selects the glue.
         if (ts.flags(t).has_param) continue;
@@ -394,7 +395,7 @@ fn apply(a: A, ts: ty.Types, solver: anytype, b: *const g.Body) !g.Body {
 }
 
 const Fixture = struct {
-    const query = @import("../../items/query.zig");
+    const query = @import("../../types/query.zig");
     const root = Def.fromRaw(1);
     const leaf = Def.fromRaw(2);
     const tr = Def.fromRaw(3);

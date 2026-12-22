@@ -3,8 +3,8 @@
 const ty = @import("../ty.zig");
 const fold = @import("../fold.zig");
 const Def = @import("../../ids.zig").Def;
-const Error = @import("../../items/query.zig").Error;
-const cache = @import("../../items/cache.zig");
+const Error = @import("../query.zig").Error;
+const cache = @import("../cache.zig");
 const Worker = @import("../../session.zig").Database.Worker;
 const Queue = @import("../../mono/mod.zig").Queue;
 
@@ -13,7 +13,7 @@ pub const Answer = union(enum) {
     /// The body needs a parameter that has no argument yet.
     open,
     cycle,
-    fault: []const u8,
+    fault: @import("../../state.zig").Reason,
 };
 
 /// Null while the value depends on a parameter or an inference variable.
@@ -37,17 +37,17 @@ fn settle(q: *Worker, d: Def, answer: Answer) Error!?ty.Term {
         .value => |t| t,
         .open => null,
         .cycle => error.Cycle,
-        .fault => |reason| q.fail(d, reason),
+        .fault => |f| q.report(d, f.state, f.text),
     };
 }
 
 fn written(q: *Worker, d: Def) Error!Answer {
-    if (q.stack.items.len >= 96) return q.fail(d, "constant definition depth");
+    if (q.stack.items.len >= 96) return q.gap(d, "constant definition depth");
     return (try cache.ask(q, d, .scalar, Answer, compute)).*;
 }
 
 fn compute(q: *Worker, d: Def) Error!Answer {
-    const args = fold.erase(q.types, try q.identity(d)) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.fail(d, @errorName(err));
+    const args = fold.erase(q.types, try q.identity(d)) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.failed(d, err);
     const queue = Queue.evaluator(q) catch return error.OutOfMemory;
     const answer = try queue.constant(d, args);
     return if (answer == .cycle) error.Cycle else answer;
@@ -57,7 +57,7 @@ test "rust.types.solve a constant in a type has the value its checked body retur
     const std = @import("std");
     const t = std.testing;
     const Code = @import("../../body/typed.zig").Code;
-    const check = @import("source_test.zig").check;
+    const check = @import("../../tests/solve.zig").check;
     const defs = " #[lang=\"drop\"] trait Drop{} #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait Copy{} impl Copy for usize{} #[rustc_intrinsic] const fn size_of<T>()->usize; " ++
         "trait P:S{const SIZE:usize=size_of::<Self>(); const N:usize=1;} impl<T> P for T{} trait Q{const N:usize=1;} impl Q for u8{const N:usize=3;} impl Q for u16{} " ++
         "const fn twice(n:usize)->usize{if n==0{0}else{2+twice(n-1)}} const M:usize=(N+1)*N; const N:usize=2; const fn bytes<T>()->usize{<T as P>::SIZE} struct W<T>(T); impl<T> W<T>{const L:usize=bytes::<T>()/2;}";

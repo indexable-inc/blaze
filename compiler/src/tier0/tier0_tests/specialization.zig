@@ -175,7 +175,7 @@ test "neural backend poly dedup measures emitted AArch64 bytes and redirects cal
         try b.ret(if (i == 4) try b.call(2, .u64, &.{x}) else if (i == 3) try b.sub(x, try b.constU64(1)) else try b.add(x, try b.constU64(1)));
         _ = try module.addFunction(allocator, try b.finish());
     }
-    var before = try arm.compileModule(allocator, &module, .native);
+    var before = try arm.compileModule(allocator, &module, .native, .native());
     defer before.deinit(allocator);
     var sizes: [5]usize = undefined;
     const offsets = before.fn_byte_offsets.items;
@@ -190,7 +190,7 @@ test "neural backend poly dedup measures emitted AArch64 bytes and redirects cal
     const caller = &module.functions.items[2];
     const call = std.mem.indexOfScalar(ir_ssa.Op, caller.insts.items(.op), .call) orelse return error.MissingCall;
     try equal(@as(u32, 0), caller.insts.items(.aux)[call]);
-    var after = try arm.compileModule(allocator, &module, .native);
+    var after = try arm.compileModule(allocator, &module, .native, .native());
     defer after.deinit(allocator);
     try equal(report.code_bytes_saved.?, (before.code_words - after.code_words) * 4);
 }

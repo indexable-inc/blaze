@@ -5,6 +5,7 @@ const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const solver = @import("../../types/solve/root.zig");
+const scope = @import("scope.zig");
 const T = ty.Term;
 const Def = ids.Def;
 const Expr = hir.Expr;
@@ -12,7 +13,7 @@ const Expr = hir.Expr;
 const calls = @import("calls.zig");
 /// `self` is the parameter or object whose bound names the trait: only that type has the method, not a `Box` of it.
 pub const Candidate = struct { parent: Def, item: Def, is_trait: bool, self: ?T = null };
-const Match = struct { args: T, sig: T };
+const Match = struct { args: T, sig: T, receiver: ?T = null };
 
 pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot: bool, commit: bool) anyerror!?Match {
     if (dot and !(try c.q.signature(cand.item)).has_self) return null;
@@ -25,7 +26,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
             c.pending.shrinkRetainingCapacity(n);
         }
     }
-    const args = try calls.freshArgs(c, cand.item);
+    var args = try calls.freshArgs(c, cand.item);
 
     var sig: T = .err;
     const required = if (dot) blk: {
@@ -37,7 +38,20 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
     if (c.ts.flags(required).has_alias) return error.ReceiverAlias;
     if (cand.self) |self| if (!try eq(&c.table, c.ts.items(args)[0].term(), self)) return null;
     if (!try eq(&c.table, target, required)) return null;
+    var receiver: ?T = null;
+    if (commit) {
+        const wrapped = try scope.arguments(c, at, if (cand.is_trait) cand.parent else null, cand.parent, cand.item, args);
+        if (c.ts.flags(wrapped).has_via and wrapped != try c.table.resolve(args)) {
+            args = wrapped;
+            if (dot) {
+                sig = try calls.signature(c, cand.item, args);
+                receiver = c.ts.items(c.ts.get(sig).sig.tys)[0].term();
+            }
+        }
+    }
     if (cand.is_trait) {
+        const scoped = if (commit) null else try scope.mayApply(c, try traitGoal(c, cand.parent, args));
+        if (scoped) |holds| return if (holds) .{ .args = .no_args, .sig = .err } else null;
         if (!commit and !try possibleHead(c, s.env, cand.parent, c.table.shallow(c.ts.items(args)[0].term()))) return null;
         try traitBound(c, at, cand.parent, args);
     }
@@ -61,7 +75,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         .overflow => return error.MethodPredicateOverflow,
     };
     accept = commit;
-    return if (commit) .{ .args = args, .sig = sig } else .{ .args = .no_args, .sig = .err };
+    return if (commit) .{ .args = args, .sig = sig, .receiver = receiver } else .{ .args = .no_args, .sig = .err };
 }
 
 // Probe only the finite numeric family. Arguments and fallback still
@@ -79,7 +93,7 @@ fn numericCandidate(c: anytype, s: anytype, tr: Def, self: T, pred: T) !bool {
 }
 
 fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
-    const Key = @import("../../items/query.zig").SelfKey;
+    const Key = @import("../../types/query.zig").SelfKey;
     if (c.ts.tag(self) == .via) return true;
     const key = Key.of(c.ts, self);
     if (key == .dynamic or c.q.langOf(tr) != null or (try c.q.trait(tr)).flags.auto) return true;
@@ -102,7 +116,7 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
 /// Whether an impl or a where clause names a type with this constructor.
 /// Reads the index only, so a "no" costs no proof.
 pub fn headed(c: anytype, env: T, tr: Def, self: T) !bool {
-    const Key = @import("../../items/query.zig").SelfKey;
+    const Key = @import("../../types/query.zig").SelfKey;
     const key = Key.of(c.ts, self);
     var it = c.q.implsOf(tr, key);
     if (it.next() != null) return true;
@@ -129,9 +143,9 @@ fn inScope(c: anytype, at: Expr, name: ids.Symbol) ![]const Def {
     const parents = c.q.traitsWithMember(name);
     if (parents.len == 0) return parents;
     const traits = if (block.len != 0) block else c.q.traitsInScope(c.q.row(c.b.owner).place);
-    const scope = try c.scope.getOrPut(c.a, traits.ptr);
-    const set = scope.value_ptr;
-    if (!scope.found_existing) {
+    const entry = try c.scope.getOrPut(c.a, traits.ptr);
+    const set = entry.value_ptr;
+    if (!entry.found_existing) {
         set.* = .empty;
         try set.ensureTotalCapacity(c.a, @intCast(traits.len));
         for (traits) |tr| set.putAssumeCapacity(tr, {});
@@ -376,17 +390,20 @@ fn typeBase(c: anytype, e: Expr, p: *const hir.Path) !T {
 }
 
 pub fn traitBound(c: anytype, at: Expr, parent: Def, args: T) !void {
+    try c.pending.append(c.a, .{ .at = at, .pred = try traitGoal(c, parent, args) });
+}
+
+fn traitGoal(c: anytype, parent: Def, args: T) !T {
     const count = (try c.q.generics(parent)).count();
     const all = c.ts.items(args);
     if (count == 0 or count > all.len) return error.TraitMethodArguments;
-    const goal = try c.ts.make(.{ .is_trait = .{
+    return c.ts.make(.{ .is_trait = .{
         .trait = parent,
         .args = try c.ts.list(all[0..count]),
         .regions = 0,
         .polarity = .positive,
         .constness = .not,
     } });
-    try c.pending.append(c.a, .{ .at = at, .pred = goal });
 }
 
 fn direct(c: anytype, e: Expr, def: Def, subject: ?T) !T {
@@ -748,7 +765,7 @@ test "rust.body method forwarding through fields" {
 
 test "rust.body method search leaves a gated item for last" {
     const std = @import("std");
-    const across = @import("../../types/solve/source_test.zig").across;
+    const across = @import("../../tests/solve.zig").across;
     const dep = "#[lang=\"sized\"] pub trait Z{} #[stable(feature=\"s\",since=\"1\")] pub struct M; #[unstable(feature=\"gate\",issue=\"none\")] impl M{pub fn a(&self)->u8{0} pub fn u(&self)->u8{0} #[stable(feature=\"s\",since=\"1\")] pub fn s(&self)->u8{0}} " ++
         "pub trait S{#[unstable(feature=\"gate\",issue=\"none\")] fn b(&self)->u8{2}} impl S for M{}";
     const mine = " use dep::{M,S}; trait T{fn a(&self)->u16;fn b(&self)->u16;fn s(&self)->u16;} impl T for M{fn a(&self)->u16{1} fn b(&self)->u16{1} fn s(&self)->u16{1}} trait W{fn u(self)->u16;} impl W for &&M{fn u(self)->u16{1}}";

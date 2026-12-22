@@ -170,7 +170,7 @@ test "periodic reductions preserve tails, overflow and non-coprime strides" {
         try std.testing.expect(try run(a, f, a));
         try @import("validate.zig").validateFunc(a, f, null);
         if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
-            var image = try @import("../../codegen/aarch64.zig").compileModule(a, &module, .native);
+            var image = try @import("../../codegen/aarch64.zig").compileModule(a, &module, .native, .native());
             defer image.deinit(a);
             var expected: u64 = 17;
             for (0..35) |count| {
