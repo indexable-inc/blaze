@@ -88,6 +88,9 @@ test "rust.types.solve a const callable bound asks the signature of the function
         .{ "need((P,),P::n)", .unsatisfied_bound },
         .{ "need((V,),cond::<V>)", null },
         .{ "need((P,),cond::<P>)", .unsatisfied_bound },
+        // The arguments of the call say what `T` is.
+        .{ "need((V,),cond)", null },
+        .{ "need((P,),cond)", .unsatisfied_bound },
         .{ "need((0u8,),const |x| x)", null },
         .{ "need((0u8,),const |x| c(x))", null },
         .{ "need((0u8,),const |x| r(x))", .not_const },

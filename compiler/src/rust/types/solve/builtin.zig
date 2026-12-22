@@ -37,13 +37,20 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             else => return null,
         };
         if (lang != .@"fn" and lang != .fn_once and lang != .fn_mut) return null;
-        const answer = switch (k) {
-            .fn_def => |f| try constItem(s, f.def, f.args, p.is_trait.constness, goal),
-            .closure => |c| if ((try s.closure(c.def)).signature.constness == .const_) try constClosure(s, c.def, c.args, p.is_trait.constness) else return null,
+        switch (k) {
+            .fn_def => {},
+            .closure => |c| if ((try s.closure(c.def)).signature.constness != .const_) return null,
             // A pointer forgets what it points to.
             else => return null,
+        }
+        // The signature comes first: it can say what the item's own arguments are, which its bounds need.
+        const call = try callable(s, lang.?, k, goal, args) orelse return null;
+        if (call.status != .yes) return call;
+        return switch (k) {
+            .fn_def => |f| try constItem(s, f.def, f.args, p.is_trait.constness, goal),
+            .closure => |c| try constClosure(s, c.def, c.args, p.is_trait.constness),
+            else => unreachable,
         };
-        return if (answer.status == .yes) callable(s, lang.?, k, goal, args) else answer;
     }
     if (lang) |item| switch (item) {
         .pointee_trait, .discriminant_kind => {
