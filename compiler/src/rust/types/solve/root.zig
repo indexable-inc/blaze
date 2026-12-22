@@ -840,20 +840,17 @@ pub fn Solver(comptime Q: type) type {
                 const p = kind.is_projection;
                 const from = s.given(tr, trait_args, inst, p.def, args) catch |err| return if (err == error.AmbiguousImpl) ambiguous else err;
                 const subst = if (from) |i| try concat(ts, ts.items(i.args), items[ts.items(trait_args).len..]) else args;
-                var value = try s.asCompared(try fold.subst(ts, try s.q.typeOf(if (from) |i| i.def else p.def), subst));
+                const value = try s.asCompared(try fold.subst(ts, try s.q.typeOf(if (from) |i| i.def else p.def), subst));
                 // An impl's region that nothing fixes matters only where the value names it.
                 // A closure's signature brings variables of its own.
                 if (value.isLocal() and !args.isLocal() and reads == s.closure_reads) return ambiguous;
-                var expected = p.term.term();
+                const expected = p.term.term();
                 // Learning the value compares nothing.
                 const learns = uniform and ts.tag(s.table.shallow(expected)) == .infer;
                 if (value == expected) return yes;
-                const answer = try s.normalize(&value);
-                if (answer.status != .yes) return answer;
-                const rhs = try s.normalize(&expected);
-                if (rhs.status != .yes) return rhs;
-                s.uniform = learns;
-                return if (try eq(s.table, value, expected)) yes else no(g);
+                const answer = try s.says(g, value, expected);
+                if (answer.status == .yes) s.uniform = learns;
+                return answer;
             }
             if (sole) |id| if (kind == .is_projection and try s.contradicts(id, tr, trait_args, kind.is_projection)) return no(g);
             if (r) |answer| return answer;
@@ -1182,6 +1179,40 @@ pub fn Solver(comptime Q: type) type {
             if (goals.items.len == had) return false;
             try goals.append(s.table.a, try s.ts.make(kind));
             return true;
+        }
+        /// Answers the projection `g`, whose value is `value`, for the type `expected`. Where an associated type there waits
+        /// for a variable, the rest is compared first: in `Result<<?R as Role>::Final, Error<?R>>` it says what R is.
+        pub fn says(s: *Self, g: Term, value: Term, expected: Term) anyerror!Result {
+            var out = value;
+            const known = try s.normalize(&out);
+            if (known.status != .yes) return known;
+            var goals: std.ArrayList(Term) = .empty;
+            defer goals.deinit(s.table.a);
+            var wanted = expected;
+            const reduced = try s.normalize(&wanted);
+            if (reduced.status == .ambiguous) {
+                const list = try s.spread(try s.ts.list(&.{.of(.ty, expected)}), &goals, .refuse) orelse return reduced;
+                wanted = s.ts.items(list)[0].term();
+            } else if (reduced.status != .yes) return reduced;
+            if (!try eq(s.table, out, wanted)) return no(g);
+            var open = goals.items;
+            while (open.len != 0) {
+                var left: usize = 0;
+                for (open) |goal| {
+                    const r = try s.prove(try s.table.resolve(goal));
+                    switch (r.status) {
+                        .yes => {},
+                        .ambiguous => {
+                            open[left] = goal;
+                            left += 1;
+                        },
+                        .no, .overflow => return r,
+                    }
+                }
+                if (left == open.len) return ambiguous;
+                open = open[0..left];
+            }
+            return yes;
         }
         /// The values of the associated types in a trait's arguments. Where one waits for a variable,
         /// puts a variable for each, and a goal for its value. Null when that cannot be said as a goal.
