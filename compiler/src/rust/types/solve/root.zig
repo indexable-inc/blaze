@@ -1049,12 +1049,12 @@ pub fn Solver(comptime Q: type) type {
                 if ((header.polarity == .negative) != neg) return if (args.isLocal()) ambiguous else no(try s.traitGoal(tr, args));
                 if (best) |old| {
                     // Two impls that fit known arguments overlap, which only a specialization may.
-                    const split = !args.isLocal() and (try s.q.impl(old.def)).has_defaults != imp.has_defaults;
-                    if (if (split) imp.has_defaults else try s.finer(old.def, id)) {
+                    const decided = !args.isLocal() and (try s.q.impl(old.def)).has_defaults != imp.has_defaults;
+                    if (if (decided) imp.has_defaults else try s.finer(old.def, id)) {
                         if (try s.finer(widest, id)) widest = id;
                         continue;
                     }
-                    if (!split and !try s.finer(id, old.def)) {
+                    if (!decided and !try s.finer(id, old.def)) {
                         if (args.isLocal() or !(try s.q.trait(tr)).flags.marker) return ambiguous;
                         continue;
                     }
