@@ -22,6 +22,11 @@ pub const Int = struct {
     pub fn width(self: Int) u16 {
         return if (self.bits == 0) 64 else self.bits;
     }
+    pub fn holds(self: Int, value: i128) bool {
+        const bits = self.width() - @intFromBool(self.signed);
+        if (value < 0) return self.signed and (bits >= 127 or value >= -(@as(i128, 1) << @intCast(bits)));
+        return bits >= 127 or value < @as(i128, 1) << @intCast(bits);
+    }
     /// Whether every value of `self` is a value of `to`.
     pub fn fits(self: Int, to: Int) bool {
         if (self.signed and !to.signed) return false;

@@ -42,6 +42,8 @@ const X = struct {
     prec: u8 = Prec.atom,
     /// A name bound to an untyped number. The output gives it a type of its own, so each use converts it.
     konst: bool = false,
+    /// What an untyped number is, where it can be computed: a cast must not cut it.
+    value: ?i128 = null,
 };
 
 const Loop = struct {
@@ -88,6 +90,9 @@ pub const Converter = struct {
     here: ?*Inst = null,
     tried: bool = false,
     alloc_name: []const u8 = "",
+    /// Bound around the function's body: a field that every allocating call in it uses.
+    alloc_around: []const u8 = "",
+    needs_heap: bool = false,
     steps: usize = 0,
     probing: u32 = 0,
     uses_vec: bool = false,
@@ -125,6 +130,31 @@ pub const Converter = struct {
     }
     fn within(self: *Converter, file: *File, name: []const u8) Error![]const u8 {
         return if (file == self.file) name else self.print("{s}::{s}", .{ try self.module(file), name });
+    }
+    /// `using` passes on the one allocator bound in scope. Null when `x` is that one, or can
+    /// be bound around the whole function; else the binding this statement needs.
+    fn handsOn(self: *Converter, s: *Scope, node: Node.Index, x: X) Error!bool {
+        if (std.mem.eql(u8, x.text, self.alloc_name)) return true;
+        if (std.mem.indexOf(u8, x.text, "compile_error!") != null) return false;
+        if (self.alloc_name.len != 0) return false;
+        // A path from a parameter means the same at the start of the function.
+        const tree = &s.file.tree;
+        if (!simple(tree, node)) return false;
+        var root = node;
+        while (tree.nodeTag(root) == .field_access) root = tree.nodeData(root).node_and_token[0];
+        if (tree.nodeTag(root) != .identifier) return false;
+        switch (try self.types.lookup(s, s.file.token(tree.nodeMainToken(root)))) {
+            .local => |l| if (!l.is_param) return false,
+            else => return false,
+        }
+        self.alloc_name = x.text;
+        self.alloc_around = x.text;
+        return true;
+    }
+    fn allocatorArgument(self: *Converter, s: *Scope, arg: Node.Index) Error!?X {
+        const x = try self.raw(s, arg, .unknown);
+        if (try self.handsOn(s, arg, x)) return null;
+        return try self.unresolved(x, "call with a second allocator", arg);
     }
     fn unique(self: *Converter, d: *Decl, base: []const u8) Error![]const u8 {
         const slot = try self.used.getOrPut(self.a, d.file);
@@ -170,6 +200,10 @@ pub const Converter = struct {
     fn isList(self: *Converter, t: Ty) bool {
         const p = t.place();
         return p == .inst and !p.inst.decl.file.ours and p.inst.origin != null and std.mem.eql(u8, self.libraryPath(p.inst.decl), "array_list");
+    }
+    fn isArena(self: *Converter, t: Ty) bool {
+        const p = t.place();
+        return p == .inst and !p.inst.decl.file.ours and std.mem.eql(u8, self.libraryPath(p.inst.decl), "heap/ArenaAllocator");
     }
     fn isAllocator(self: *Converter, t: Ty) bool {
         return t == .inst and !t.inst.decl.file.ours and std.mem.eql(u8, self.libraryPath(t.inst.decl), "mem/Allocator");
@@ -389,11 +423,15 @@ pub const Converter = struct {
         return if (x.prec < least) self.print("({s})", .{x.text}) else x.text;
     }
     fn cast(self: *Converter, x: X, to: Ty, node: Node.Index) Error!X {
+        if (to == .int) if (x.value) |v| if (!to.int.holds(v)) return self.gap("constant outside the type it is used with", node);
         // `a < b as T` and `(a as T) < b`: the parser reads `T <` as generics.
         return .{ .text = try self.print("{s} as {s}", .{ try self.wrap(x, Prec.cast), try self.tyText(to, "", node) }), .ty = to, .prec = Prec.cast };
     }
 
     /// Zig converts at every use with a known type; this writes the conversion down.
+    fn outside(x: X, other: Ty) bool {
+        return other == .int and (x.ty == .comptime_int or x.konst) and x.value != null and !other.int.holds(x.value.?);
+    }
     fn coerce(self: *Converter, x: X, want: Ty, node: Node.Index) Error!X {
         if (x.ty == .noreturn) return x;
         switch (want) {
@@ -410,7 +448,7 @@ pub const Converter = struct {
                 else => return .{ .text = try self.print("Ok({s})", .{(try self.coerce(x, r.ok.*, node)).text}), .ty = want },
             },
             .int => |w| switch (x.ty) {
-                .comptime_int => return if (x.konst) self.cast(x, want, node) else .{ .text = x.text, .ty = want, .prec = x.prec },
+                .comptime_int => return if (x.konst or (x.value != null and !w.holds(x.value.?))) self.cast(x, want, node) else .{ .text = x.text, .ty = want, .prec = x.prec },
                 .int => |have| return if (have.eql(w)) x else if (have.fits(w) or x.konst) self.cast(x, want, node) else x,
                 else => return x,
             },
@@ -474,6 +512,12 @@ pub const Converter = struct {
             .func => |f| return .{ .text = try self.funcPath(f, node), .ty = t },
             else => {},
         }
+        if (!inst.decl.file.ours and std.mem.eql(u8, name, "allocator") and std.mem.eql(u8, self.libraryPath(inst.decl), "testing")) {
+            if (self.options.released) return self.gap("released: test with a granted heap", node);
+            self.needs_heap = true;
+            if (self.alloc_name.len == 0) self.alloc_name = "heap.alloc()";
+            return .{ .text = "heap.alloc()", .ty = t };
+        }
         if (!inst.decl.file.ours) return self.gap(try self.print("std.{s}.{s}", .{ self.libraryPath(inst.decl), name }), node);
         const tree = &inst.decl.file.tree;
         const v = tree.fullVarDecl(member).?;
@@ -528,7 +572,14 @@ pub const Converter = struct {
         }
     }
 
+    /// A gap keeps the type its Zig expression has, so that one cause is counted once.
     fn raw(self: *Converter, s: *Scope, node: Node.Index, want: Ty) Error!X {
+        var x = try self.written(s, node, want);
+        if (!x.ty.known()) x.ty = try self.types.of(s, node);
+        if (x.konst or x.ty == .comptime_int) x.value = try self.types.int(s, node);
+        return x;
+    }
+    fn written(self: *Converter, s: *Scope, node: Node.Index, want: Ty) Error!X {
         const file = s.file;
         const tree = &file.tree;
         const data = tree.nodeData(node);
@@ -849,6 +900,17 @@ pub const Converter = struct {
         return .{ .text = try self.print("&{s}{s}", .{ if (mutable) "mut " else "", text }), .prec = Prec.unary, .ty = .{ .ptr = .{ .child = try self.types.new(if (x.ty == .array and std.mem.eql(u8, x.ty.array.text, "list")) x.ty else x.ty), .size = .one, .is_const = !mutable } } };
     }
 
+    /// `builtin.os.tag == .macos` and its like are decided by the target, as `cfg!` is.
+    fn targetTest(self: *Converter, s: *Scope, l: Node.Index, r: Node.Index) Error!?[]const u8 {
+        const tree = &s.file.tree;
+        if (tree.nodeTag(r) != .enum_literal) return null;
+        const left = s.file.text(l);
+        const name = s.file.token(tree.nodeMainToken(r));
+        const ends = std.mem.endsWith;
+        const key: []const u8 = if (ends(u8, left, "builtin.os.tag") or ends(u8, left, "builtin.target.os.tag")) "target_os" else if (ends(u8, left, "builtin.cpu.arch") or ends(u8, left, "builtin.target.cpu.arch")) "target_arch" else return null;
+        return try self.print("cfg!({s} = \"{s}\")", .{ key, name });
+    }
+
     fn compare(self: *Converter, s: *Scope, node: Node.Index) Error!X {
         const tree = &s.file.tree;
         const tag = tree.nodeTag(node);
@@ -862,6 +924,7 @@ pub const Converter = struct {
             .less_or_equal => "<=",
             else => ">=",
         };
+        if (try self.targetTest(s, ln, rn)) |text| return .{ .text = if (negate) try self.print("!{s}", .{text}) else text, .ty = .bool, .prec = if (negate) Prec.unary else Prec.atom };
         const lt = try self.types.of(s, ln);
         const rt = try self.types.of(s, rn);
         if (rt == .null) {
@@ -881,9 +944,14 @@ pub const Converter = struct {
             if (v) |name| return .{ .text = try self.print("{s}matches!({s}, {s} {{ .. }})", .{ if (negate) "!" else "", l.text, try self.variant(l.ty.place().inst, name, node) }), .ty = .bool, .prec = if (negate) Prec.unary else Prec.atom };
             return self.gap("union compared with a tag held in a variable", node);
         }
+        // Elsewhere Zig has made sure that the constant fits; a comparison takes any.
+        if ((l.konst and l.value == null and r.ty == .int) or (r.konst and r.value == null and l.ty == .int)) return self.gap("comparison with a constant of unknown value", node);
         var a = l;
         var b = r;
-        if (l.ty == .optional or r.ty == .optional) {
+        if (outside(l, r.ty) or outside(r, l.ty)) {
+            a = try self.cast(l, Ty.i128_, node);
+            b = try self.cast(r, Ty.i128_, node);
+        } else if (l.ty == .optional or r.ty == .optional) {
             const to = if (l.ty == .optional) l.ty else r.ty;
             a = try self.coerce(l, to, node);
             b = try self.coerce(r, to, node);
@@ -952,8 +1020,10 @@ pub const Converter = struct {
             if (l.ty != .int and l.ty != .comptime_int) return self.unresolved(l, "shift of unresolved type", node);
             if (tag == .shl_sat) return self.gap("saturating shift", node);
             const count = self.stripCast(s, rn);
-            const r = try self.raw(s, count, Ty.u32_);
+            var r = try self.raw(s, count, Ty.u32_);
             if (!r.ty.known()) return self.unresolved(r, "shift by unresolved type", node);
+            // The released compiler compares the count with the width in the count's own type, and 64 as u6 is 0.
+            if (self.options.released and odd(r.ty)) r = try self.cast(r, Ty.u32_, node);
             // Dropping a checked cast keeps the trap only when the amount is checked at full width.
             const left = if (l.prec == Prec.cast) try self.print("({s})", .{l.text}) else try self.wrap(l, Prec.shift);
             return .{ .text = try self.print("{s} {s} {s}", .{ left, if (tag == .shl) "<<" else ">>", try self.wrap(r, Prec.shift + 1) }), .ty = l.ty, .prec = Prec.shift, .konst = l.konst };
@@ -1134,6 +1204,13 @@ pub const Converter = struct {
         return false;
     }
 
+    fn bindAround(self: *Converter, text: []const u8) Error![]const u8 {
+        if (self.alloc_around.len == 0) return text;
+        const t = try self.tab();
+        const in = try std.mem.replaceOwned(u8, self.a, text, "\n", "\n    ");
+        return self.print("{{\n{s}    with alloc = {s} {s}\n{s}}}", .{ t, self.alloc_around, in, t });
+    }
+
     /// Statements in braces. `tail` is a line put last.
     fn block(self: *Converter, s: *Scope, node: Node.Index, tail: []const u8) Error![]const u8 {
         const tree = &s.file.tree;
@@ -1147,14 +1224,40 @@ pub const Converter = struct {
             return self.print("{{\n{s}{s}\n{s}{s}\n{s}}}", .{ t, text, t, tail, t[4..] });
         };
         const sc = try self.types.scopeIn(s);
+        const last = tree.lastToken(node);
+        return self.statementList(sc, list, if (list.len != 0) tree.firstToken(list[0]) - 1 else last - 1, last, tail);
+    }
+    /// `const a = arena.allocator();`: the head of a `with` and the name it binds.
+    fn binding(self: *Converter, s: *Scope, node: Node.Index) Error!?[2][]const u8 {
+        const v = s.file.tree.fullVarDecl(node) orelse return null;
+        const init = v.ast.init_node.unwrap() orelse return null;
+        if (!self.isAllocator(try self.types.varType(s, v, null))) return null;
+        const x = try self.raw(s, init, .unknown);
+        const name = s.file.token(v.ast.mut_token + 1);
+        const text = try names.snake(self.a, name);
+        try s.names.put(self.a, name, .{ .ty = x.ty, .is_allocator = true, .text = text });
+        return .{ try self.print("with {s} = {s}", .{ text, x.text }), text };
+    }
+    fn statementList(self: *Converter, sc: *Scope, list: []const Node.Index, from: Ast.TokenIndex, last: Ast.TokenIndex, tail: []const u8) Error![]const u8 {
+        const s = sc;
+        const tree = &s.file.tree;
         self.indent += 1;
         const t = try self.tab();
         var out: std.ArrayList(u8) = .empty;
-        const last = tree.lastToken(node);
-        var after = if (list.len != 0) tree.firstToken(list[0]) - 1 else last - 1;
-        for (list) |st| {
+        var after = from;
+        const outer_alloc = self.alloc_name;
+        defer self.alloc_name = if (self.alloc_around.len != 0 and outer_alloc.len == 0) self.alloc_around else outer_alloc;
+        for (list, 0..) |st, at| {
             const first = tree.firstToken(st);
             try self.comments(&out, s.file, after, first, t, out.items.len == 0);
+            if (try self.binding(sc, st)) |head| {
+                // The binding covers the rest of the block, so the rest moves inside it.
+                self.alloc_name = head[1];
+                const rest = try self.statementList(sc, list[at + 1 ..], tree.lastToken(st) + 1, last, tail);
+                try out.print(self.a, "{s}{s} {s}\n", .{ t, head[0], rest });
+                self.indent -= 1;
+                return self.print("{{\n{s}{s}}}", .{ out.items, t[4..] });
+            }
             const text = try self.statement(sc, st);
             if (text.len != 0) try out.print(self.a, "{s}{s}\n", .{ t, text });
             after = tree.lastToken(st);
@@ -1243,7 +1346,10 @@ pub const Converter = struct {
                     return self.print("{s} = {s};", .{ to.text, x.text });
                 }
                 const shifting = op[0] == .shl or op[0] == .shr;
-                const x = if (shifting) try self.raw(s, self.stripCast(s, r), Ty.u32_) else try self.expr(s, r, to.ty);
+                const x = if (shifting) blk: {
+                    const x = try self.raw(s, self.stripCast(s, r), Ty.u32_);
+                    break :blk if (self.options.released and odd(x.ty)) try self.cast(x, Ty.u32_, node) else x;
+                } else try self.expr(s, r, to.ty);
                 return self.print("{s} {s} {s};", .{ to.text, op[1], x.text });
             },
             .assign_destructure => {
@@ -1285,7 +1391,7 @@ pub const Converter = struct {
         const base, const name = tree.nodeData(c.ast.fn_expr).node_and_token;
         if (!std.mem.eql(u8, s.file.token(name), "deinit") or tree.nodeTag(base) != .identifier) return false;
         return switch (try self.types.lookup(s, s.file.token(tree.nodeMainToken(base)))) {
-            .local => |l| self.isList(l.ty) and l.ty != .ptr and !l.is_param,
+            .local => |l| (self.isList(l.ty) or self.isArena(l.ty)) and l.ty != .ptr and !l.is_param,
             else => false,
         };
     }
@@ -1820,6 +1926,7 @@ pub const Converter = struct {
             const head = if (tree.nodeTag(callee) == .field_access) try self.print("({s})", .{f.text}) else try self.wrap(f, Prec.atom);
             return .{ .text = try self.print("{s}({s})", .{ head, out.items }), .ty = try self.types.of(s, node) };
         }
+        if (args.len == 0 and std.mem.endsWith(u8, s.file.text(callee), "builtin.os.tag.isDarwin")) return .{ .text = "cfg!(target_vendor = \"apple\")", .ty = .bool };
         if (ct != .func) return self.gap("call of an unresolved name", node);
         const f = ct.func;
         const back = try self.types.returnOf(f, s, args);
@@ -1851,9 +1958,7 @@ pub const Converter = struct {
                 continue;
             }
             if (self.isAllocator(pt)) {
-                const x = try self.raw(s, arg, .unknown);
-                // `using` hands on the allocator in scope, so only that one may be left out.
-                if (!std.mem.eql(u8, x.text, self.alloc_name)) try out.print(self.a, "{s}{s}", .{ if (out.items.len == 0) "" else ", ", (try self.unresolved(x, "call with an allocator other than the function's own", arg)).text });
+                if (try self.allocatorArgument(s, arg)) |x| try out.print(self.a, "{s}{s}", .{ if (out.items.len == 0) "" else ", ", x.text });
                 continue;
             }
             if (p.is_any) {
@@ -1907,6 +2012,12 @@ pub const Converter = struct {
             const v = try self.expr(s, args[2], t);
             return .{ .text = try self.print("{s} = {s}.to_{s}_bytes()", .{ place_text, if (v.ty == .int and std.ascii.isDigit(v.text[0])) try self.print("{s}{s}", .{ v.text, try self.intText(t.int) }) else try self.wrap(v, Prec.atom), end }), .ty = .void, .prec = Prec.jump };
         }
+        if (std.mem.eql(u8, key, "heap.ArenaAllocator.init")) {
+            if (try self.allocatorArgument(s, args[0])) |x| return x;
+            _ = try self.gap("arena over a given allocator", node);
+            return .{ .text = try self.print("Arena::new_in({s})", .{self.alloc_name}), .ty = back };
+        }
+        if (std.mem.eql(u8, key, "heap.ArenaAllocator.allocator")) return .{ .text = try self.print("{s}.alloc()", .{try self.wrap(receiver.?, Prec.atom)}), .ty = back };
         const rule = library.functions.get(key) orelse return self.gap(try self.print("std.{s}", .{key}), node);
         if (receiver) |r| if (!self.isList(r.ty) or r.ty == .ptr and r.ty.ptr.is_const) return self.gap(try self.print("std.{s}", .{key}), node);
         const cs = try self.types.callScope(f, s, args);
@@ -1926,9 +2037,8 @@ pub const Converter = struct {
                 if (args.len == 1) pt = .unknown;
             }
             if (self.isAllocator(pt)) {
-                const x = try self.raw(s, arg, .unknown);
-                if (!std.mem.eql(u8, x.text, self.alloc_name)) return self.unresolved(x, "call with an allocator other than the function's own", arg);
-                try texts.append(self.a, x);
+                if (try self.allocatorArgument(s, arg)) |x| return x;
+                try texts.append(self.a, .{ .text = self.alloc_name });
                 continue;
             }
             const x = if (pt == .err) try self.raw(s, arg, .unknown) else if (p.is_type) try self.raw(s, arg, .unknown) else try self.expr(s, arg, pt);
@@ -2065,6 +2175,22 @@ pub const Converter = struct {
             if (!r.ty.known()) return r;
             const first = if (l.ty == .comptime_int) r else l;
             const second = if (l.ty == .comptime_int) l else r;
+            if (first.ty == .int and second.ty == .comptime_int) {
+                const v = second.value orelse return self.gap(try self.print("{s} with a constant of unknown value", .{name}), node);
+                const have = first.ty.int;
+                // The constant may lie outside the other side's type, and the result takes the type that holds both.
+                if (!have.holds(v)) return if ((name[2] == 'i') == (v > 0)) first else self.gap(try self.print("{s} with a constant outside the type", .{name}), node);
+                const x: X = .{ .text = try self.print("{s}.{s}({s})", .{ try self.wrap(first, Prec.atom), name[1..], (try self.coerce(second, first.ty, node)).text }), .ty = first.ty };
+                const narrower = name[2] == 'i' and !have.signed and w == .int and !have.fits(w.int) and w.int.holds(v);
+                return if (narrower) self.cast(x, w, node) else x;
+            }
+            if (first.ty == .int and second.ty == .int and !first.ty.int.eql(second.ty.int)) {
+                const p = types.Types.peer(first.ty, second.ty);
+                if (p != .int) return self.gap(try self.print("{s} of a signed and an unsigned type", .{name}), node);
+                const x: X = .{ .text = try self.print("{s}.{s}({s})", .{ try self.wrap(try self.coerce(first, p, node), Prec.atom), name[1..], (try self.coerce(second, p, node)).text }), .ty = p };
+                const small = if (first.ty.int.eql(p.int)) second.ty else first.ty;
+                return if (name[2] == 'i' and !small.int.signed) self.cast(x, small, node) else x;
+            }
             return .{ .text = try self.print("{s}.{s}({s})", .{ try self.wrap(try self.coerce(first, t, node), Prec.atom), name[1..], (try self.coerce(second, t, node)).text }), .ty = t };
         }
         if (eql(u8, name, "@divTrunc") or eql(u8, name, "@rem")) return self.arithmetic(s, if (eql(u8, name, "@rem")) .mod else .div, args[0], args[1], node, want);
@@ -2347,7 +2473,8 @@ pub const Converter = struct {
         }
         const body = tree.nodeData(node).node_and_node[1];
         const tail: []const u8 = if (back == .result and back.result.ok.* == .void and !try self.diverges(sc, body)) "Ok(())" else "";
-        const text = try self.block(sc, body, tail);
+        self.alloc_around = "";
+        const text = try self.bindAround(try self.block(sc, body, tail));
         var gens: std.ArrayList(u8) = .empty;
         for (generics.items) |g| {
             if (gens.items.len != 0) try gens.appendSlice(self.a, ", ");
@@ -2564,8 +2691,14 @@ pub const Converter = struct {
                 self.ret = .{ .result = .{ .set = &Ty{ .err = null }, .ok = &Ty.void_ } };
                 self.tried = false;
                 const sc = try self.types.scopeIn(inst.scope);
-                const text = try self.block(sc, body, "Ok(())");
-                try free.print(self.a, "#[test]\nfn test_{s}() -> Result<(), {s}> {s}\n\n", .{ name, try self.errText(.{ .err = null }, node), text });
+                self.alloc_around = "";
+                self.needs_heap = false;
+                var text = try self.block(sc, body, "Ok(())");
+                if (self.needs_heap and std.mem.indexOf(u8, text, "= heap.alloc() {") == null) {
+                    self.alloc_around = "heap.alloc()";
+                    text = try self.bindAround(text);
+                }
+                if (self.needs_heap) try free.print(self.a, "#[test]\nfn test_{s}(heap: Heap) -> Result<(), {s}> {s}\n\n", .{ name, try self.errText(.{ .err = null }, node), text }) else try free.print(self.a, "#[test]\nfn test_{s}() -> Result<(), {s}> {s}\n\n", .{ name, try self.errText(.{ .err = null }, node), text });
                 return;
             },
             .@"comptime" => {
@@ -2644,6 +2777,7 @@ pub const Converter = struct {
             try head.print(self.a, "{s}\n", .{std.mem.trimEnd(u8, file.token(@intCast(i)), " \r\n")});
         }
         if (self.uses_vec) try head.appendSlice(self.a, "use std::cap::Vec;\n");
+        if (std.mem.indexOf(u8, self.items.items, "heap: Heap") != null) try head.appendSlice(self.a, "use std::mem::Heap;\n");
         if (self.uses_alloc) try head.appendSlice(self.a, "use std::mem::Alloc;\n");
         if (head.items.len != 0) try head.append(self.a, '\n');
         try head.appendSlice(self.a, self.items.items);
