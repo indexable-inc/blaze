@@ -477,6 +477,19 @@ test "rust.body the type behind an `impl Trait` is `Send` where its body says so
     try table.end();
 }
 
+test "rust.body a path on an open type finds the traits in scope" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait D{fn make()->Self;} struct Z; impl D for u8{fn make()->u8{0}} impl D for Z{fn make()->Z{Z}}" };
+    // Every verdict is rustc's.
+    table.row("fn f()->u8{<_>::make()}", null);
+    table.row("fn f()->u8{let g:fn()->u8=<_>::make; g()}", null);
+    table.row("fn f(){let x=<_>::make(); let _y:u8=x;}", null);
+    table.row("fn f(){<_>::make();}", .type_annotations_needed);
+    table.row("fn f()->bool{<_>::make()}", .unsatisfied_bound);
+    table.row("fn f()->u8{<_>::own()} impl Z{fn own()->u8{1}}", .no_method);
+    table.row("fn f()->u8{<_>::make()} trait N{fn make()->Self;} impl N for u8{fn make()->u8{1}}", .ambiguous_method);
+    try table.end();
+}
+
 test "rust.body inference learns from every goal that has one answer" {
     const decl =
         \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} impl Copy for u8{}

@@ -584,7 +584,6 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
                 return t;
             }
         },
-        .infer => |x| if (x.kind == .general) return error.InferredPathBase,
         else => {},
     }
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
