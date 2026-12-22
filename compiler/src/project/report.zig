@@ -282,6 +282,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .not_a_witness => return w.writeAll("`with` needs an impl here"),
                 .missing_capability => return w.writeAll("no value in scope has the type of the `using` parameter"),
                 .ambiguous_capability => return w.writeAll("several values in scope have the type of the `using` parameter"),
+                .explicit_destructor => return w.writeAll("a destructor cannot be called by name: pass the value to `drop`, or let it go out of scope"),
                 .not_const => return w.writeAll("a constant cannot call a function that is not `const`"),
                 .thread_local_in_constant => return w.writeAll("a constant cannot use a `#[thread_local]` static: each thread has its own"),
                 .member_escapes => return w.writeAll("a type of an `inline for` member is used outside the loop"),

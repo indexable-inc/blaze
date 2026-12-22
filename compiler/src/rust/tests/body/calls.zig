@@ -59,3 +59,22 @@ test "rust.body a type that only diverges is `!`, in every edition" {
         try std.testing.expectEqual(row[1], try @import("../solve.zig").checkIn(edition, row[0] ++ defs));
     };
 }
+
+// Every row was run through rustc.
+test "rust.body a destructor is not called by name" {
+    const defs = " #[lang=\"sized\"] trait Sized{} #[lang=\"drop\"] trait Drop{fn drop(&mut self){Drop::pin(self)} fn pin(&mut self){}} struct S; impl Drop for S{fn drop(&mut self){}} trait U:Drop{fn m(&mut self);} struct W(S); impl W{fn drop(&mut self){}}";
+    inline for ([_]struct { []const u8, ?typed.Code }{
+        .{ "fn f(mut s:S){s.drop()}", .explicit_destructor },
+        .{ "fn f(mut s:S){Drop::drop(&mut s)}", .explicit_destructor },
+        .{ "fn f(mut s:S){S::drop(&mut s)}", .explicit_destructor },
+        .{ "fn f(){let g=<S as Drop>::drop;}", .explicit_destructor },
+        .{ "fn f(x:&mut dyn U){x.drop()}", .explicit_destructor },
+        .{ "fn f<T:U>(x:&mut T){T::drop(x)}", .explicit_destructor },
+        .{ "impl Drop for W{fn drop(&mut self){self.0.drop()}}", .explicit_destructor },
+        .{ "fn f(mut s:W){s.drop()}", null },
+        .{ "trait Q{fn drop(&mut self);} fn f<T:Q>(s:&mut T){s.drop()}", null },
+    }) |row| {
+        errdefer std.debug.print("row failed {s}\n", .{row[0]});
+        try std.testing.expectEqual(row[1], try @import("../solve.zig").check(row[0] ++ defs));
+    }
+}

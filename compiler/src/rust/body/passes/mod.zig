@@ -544,6 +544,17 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
                 const adt = try q.adt(base.adt.def);
                 if (adt.kind == .enum_) return error.VariantField;
                 break :blk adt.variants[0].fields[r.field];
+/// Whether `d` is the destructor of a type, which runs once, when the value goes. Only the trait's own default calls one.
+fn destructor(q: anytype, owner: ids.Def, d: ids.Def) !bool {
+    if (comptime !@hasDecl(@TypeOf(q.*), "lang")) return false;
+    const drop = q.lang(.drop) orelse return false;
+    if (q.kind(d) != .assoc_fn or q.parent(owner) == drop) return false;
+    const holder = q.parent(d) orelse return false;
+    if (q.kind(holder) != .impl) return holder == drop;
+    return if ((try q.impl(holder)).trait) |tr| tr.def == drop else false;
+}
+
+/// Whether the body may name each item that it names.
             },
             .struct_ => |x| {
                 if (r != .item) return error.StructVisibility;
@@ -557,7 +568,11 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
                 continue;
             },
             .method => if (r == .item) r.item.def else return error.MethodVisibility,
-            .path => |p| if (p.rest.len != 0 and r == .item) r.item.def else continue,
+            .path => |p| if (r != .item) continue else if (p.rest.len != 0) r.item.def else {
+                // Names saw to the rest.
+                if (try destructor(q, b.owner, r.item.def)) return .{ .origin = b.expr_origins[i], .code = .explicit_destructor };
+                continue;
+            },
             else => continue,
         };
         if (!try @import("../visibility.zig").visible(q, def, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private_item };
@@ -571,6 +586,7 @@ fn run(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed
 
 pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
     const a = c.a;
+        if (try destructor(q, b.owner, def)) return .{ .origin = b.expr_origins[i], .code = .explicit_destructor };
     const ts = c.ts;
     const q = c.q;
     const b = c.b;
