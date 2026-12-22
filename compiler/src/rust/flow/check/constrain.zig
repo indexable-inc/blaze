@@ -1072,8 +1072,8 @@ pub fn Constraints(comptime Q: type) type {
                     const args = try query.front(s.q, s.ts, v.def, v.args);
                     for (try s.q.itemBounds(v.def)) |p| try preds.append(s.a, try fold.subst(s.ts, p, args));
                 },
-                .dynamic => |v| for (s.ts.items(try s.open(v.preds, v.regions, .fresh))) |p|
-                    try preds.append(s.a, try evidence.existential(s, t, p.term(), 0)),
+                .dynamic => |v| for (s.ts.items(v.preds)) |p|
+                    try preds.append(s.a, try evidence.existential(s, t, p.term(), v.regions)),
                 else => {},
             }
             var list = try s.rows(preds.items);

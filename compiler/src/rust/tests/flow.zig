@@ -1732,6 +1732,15 @@ test "rust.flow an opaque type says what holds for its own items" {
     });
 }
 
+test "rust.flow an object serves each lifetime of its binder" {
+    const more = " trait G<X>{type O;fn g(&self,_:X)->Self::O;} impl<X,F:G<X>+?S> G<X> for &F{type O=F::O;fn g(&self,x:X)->F::O{(**self).g(x)}} fn go<F>(_:F) where F:for<'x> G<&'x i32,O=&'x i32>{} fn one<'a,F:G<&'a i32,O=&'a i32>>(_:&'a i32,_:F){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(h:&dyn for<'x> G<&'x i32,O=&'x i32>){go(h)}" ++ more, 0 },
+        .{ "fn f<'a>(x:&'a i32,h:&dyn G<&'a i32,O=&'a i32>){one::<'a,_>(x,h)}" ++ more, 0 },
+        .{ "fn f<'a>(x:&'a i32,h:&dyn G<&'static i32,O=&'static i32>){one::<'a,_>(x,h)}" ++ more, 1 },
+    });
+}
+
 test "rust.flow a nested type costs one proof for each level" {
     const m = " struct L<'a>(&'a i32); struct Cn<X,Y>(X,Y); trait It{type I;} impl<'a> It for L<'a>{type I=&'a i32;} impl<X:It,Y:It<I=X::I>> It for Cn<X,Y>{type I=X::I;} fn nx<T:It>(t:T)->T::I{loop{}}";
     const deep = comptime blk: {
