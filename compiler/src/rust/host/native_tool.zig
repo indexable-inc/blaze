@@ -6,11 +6,12 @@ const std = @import("std");
 const S = []const u8;
 const A = std.mem.Allocator;
 
-/// Names that the shim is installed under. Clang is what answers to all of them.
+/// Names that the shim is installed under besides `rustc`. Clang is what answers to all of them.
 pub const names = [_]S{ "cc", "c++", "clang", "clang++", "gcc", "g++", "ar", "ranlib" };
 
 /// One command as the shim wrote it down. The script can write anything here.
-pub const Request = struct { program: S, cwd: S, args: []const S };
+/// `files` are those that a `rustc` command names.
+pub const Request = struct { program: S, cwd: S, args: []const S, files: []const @import("probes.zig").File = &.{} };
 
 pub const Call = struct {
     /// `TARGET` of the script.
@@ -84,7 +85,7 @@ fn compiler(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
             i += 1;
             if (i == r.args.len) return error.InvalidNativeArgument;
             try out.appendSlice(a, &.{ arg, r.args[i] });
-        } else if (equals(arg, &.{ "-c", "-E", "-S", "-w", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nostdlib", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM", "-v", "-?", "--version", "-dumpversion", "-dumpmachine", "-dM", "-P", "-C", "-ansi", "-pedantic", "-pedantic-errors", "-Wa,--noexecstack" }) or (arg.len != 0 and arg[0] != '-')) {
+        } else if (equals(arg, &.{ "-c", "-E", "-S", "-w", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nostdlib", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM", "-v", "-?", "--version", "-dumpversion", "-dumpmachine", "-dM", "-P", "-C", "-ansi", "-pedantic", "-pedantic-errors", "-Wa,--noexecstack", "-xassembler-with-cpp", "-xc", "-xc++" }) or (arg.len != 0 and arg[0] != '-')) {
             try out.append(a, arg);
         } else {
             // Each names a program, a plugin, or a second set of flags.

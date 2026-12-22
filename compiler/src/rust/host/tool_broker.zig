@@ -1,4 +1,5 @@
-//! Runs the C toolchain that a confined script asks for. The script can start
+//! Answers the commands that a confined script starts. `rustc` is answered by
+//! the driver itself (probes.zig), the C toolchain is run. The script can start
 //! only a shim (`src/host_tool_main.zig`), which writes a request and waits.
 //! The driver checks it and starts the pinned Zig as a guest of its own, which
 //! reads what the script reads and writes to OUT_DIR and a cache that is
@@ -12,6 +13,7 @@ const std = @import("std");
 const host = @import("mod.zig");
 const native_tool = @import("native_tool.zig");
 const cache = @import("cache.zig");
+const probes = @import("probes.zig");
 const Env = @import("../package/model.zig").Env;
 const S = []const u8;
 const A = std.mem.Allocator;
@@ -23,7 +25,7 @@ const join = std.fs.path.join;
 pub const Tools = struct {
     /// Holds `zig` and `lib`.
     zig: S,
-    /// Holds one shim for each of `native_tool.names`.
+    /// Holds one shim for `rustc` and for each of `native_tool.names`.
     shims: S,
     digest: [32]u8,
 
@@ -35,12 +37,13 @@ pub const Tools = struct {
     }
 };
 
-pub const Options = struct { worker: S, tools: Tools, source: S, out: S, reads: []const S, env: []const Env };
+pub const Options = struct { worker: S, tools: Tools, source: S, out: S, reads: []const S, env: []const Env, probes: ?probes.Records };
 
 pub const Broker = struct {
     io: Io,
     o: Options,
     dir: S,
+    host: S,
     target: S,
     ask: Dir,
     answer: Dir,
@@ -50,6 +53,8 @@ pub const Broker = struct {
     why: S = "",
     /// What the last command that failed wrote. Read it after `finish`.
     said: S = "",
+    /// What the script asked `rustc`, each once. Read it after `finish`.
+    asked: std.ArrayList(probes.Asked) = .empty,
     /// One for a request, one for what outlives it. The runner's own allocator belongs to another thread.
     kept: std.heap.ArenaAllocator,
     arena: std.heap.ArenaAllocator,
@@ -57,9 +62,6 @@ pub const Broker = struct {
     const suffix = ".json";
 
     pub fn init(a: A, io: Io, o: Options) !Broker {
-        const target = for (o.env) |v| {
-            if (std.mem.eql(u8, v.name, "TARGET")) break v.value;
-        } else return error.MissingTarget;
         const dir = try std.mem.concat(a, u8, &.{ o.out, ".tools" });
         // One that is left belongs to a run that was stopped.
         try Dir.cwd().deleteTree(io, dir);
@@ -68,12 +70,18 @@ pub const Broker = struct {
             .io = io,
             .o = o,
             .dir = dir,
-            .target = target,
+            .host = try variable(o.env, "HOST"),
+            .target = try variable(o.env, "TARGET"),
             .ask = try Dir.cwd().openDir(io, try join(a, &.{ dir, "ask" }), .{ .iterate = true }),
             .answer = try Dir.cwd().openDir(io, try join(a, &.{ dir, "answer" }), .{}),
             .kept = .init(std.heap.smp_allocator),
             .arena = .init(std.heap.smp_allocator),
         };
+    }
+
+    fn variable(env: []const Env, name: S) !S {
+        for (env) |v| if (std.mem.eql(u8, v.name, name)) return v.value;
+        return error.MissingTarget;
     }
 
     pub fn deinit(b: *Broker) void {
@@ -152,6 +160,7 @@ pub const Broker = struct {
         const request = std.json.parseFromSliceLeaky(native_tool.Request, a, text, .{}) catch return error.InvalidToolRequest;
         why.* = request.cwd;
         if (!try b.granted(a, request.cwd)) return error.ToolOutsideGrants;
+        if (std.mem.eql(u8, request.program, "rustc")) return b.probed(a, name, request, why);
         const command = try native_tool.argv(a, .{ .target = b.target, .source = b.o.source, .out = b.o.out, .nowhere = try join(a, &.{ b.dir, "cache", "null" }) }, request, why);
         why.* = request.program;
         const ran = try b.run(a, request.cwd, command);
@@ -166,6 +175,26 @@ pub const Broker = struct {
         try b.write(a, name, ".out", ran.stdout);
         try b.write(a, name, ".err", ran.stderr);
         return if (ran.term.exited == 0) "0" else "1";
+    }
+
+    fn probed(b: *Broker, a: A, name: S, r: native_tool.Request, why: *S) !S {
+        why.* = try std.fmt.allocPrint(a, "{f}", .{std.json.fmt(r.args, .{})});
+        const records = b.o.probes orelse return error.UnansweredCompilerProbe;
+        const q: probes.Question = try .placed(a, b.host, b.target, r.args, r.files, b.o.source, b.o.out);
+        var asked: probes.Asked = undefined;
+        const kind: S, const text: S, const status: S = switch (try records.answer(a, q, &asked)) {
+            .stdout => |text| .{ ".out", text, "0" },
+            .rejected => |text| .{ ".err", try std.mem.concat(a, u8, &.{ "error: ", text, "\n" }), "1" },
+            .gap => |text| {
+                why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ text, why.* });
+                return error.UnansweredCompilerProbe;
+            },
+        };
+        for (b.asked.items) |old| {
+            if (std.meta.eql(old, asked)) break;
+        } else try b.asked.append(b.kept.allocator(), asked);
+        try b.write(a, name, kind, text);
+        return status;
     }
 
     pub fn run(b: *Broker, a: A, cwd: S, command: []const S) !std.process.RunResult {
@@ -231,7 +260,7 @@ const Fixture = struct {
     fn script(f: *Fixture, case: S) !struct { S, @typeInfo(@typeInfo(@TypeOf(host.Runner.run)).@"fn".return_type.?).error_union.payload } {
         const a = f.arena.allocator();
         const dir = try f.out(case);
-        const env = [_]Env{ .{ .name = "CASE", .value = case }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" }, .{ .name = "PATH", .value = f.runner.program.?.tools.?.shims }, .{ .name = "SECRET", .value = f.secret }, .{ .name = "ZIG", .value = try join(a, &.{ f.runner.program.?.tools.?.zig, "zig" }) } };
+        const env = [_]Env{ .{ .name = "CASE", .value = case }, .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" }, .{ .name = "PATH", .value = f.runner.program.?.tools.?.shims }, .{ .name = "SECRET", .value = f.secret }, .{ .name = "ZIG", .value = try join(a, &.{ f.runner.program.?.tools.?.zig, "zig" }) } };
         const result = try f.runner.run(a, try join(a, &.{ f.root, "tool_fixture" }), try join(a, &.{ f.root, "csrc" }), dir, &env);
         try testing.expectError(error.FileNotFound, Dir.cwd().access(testing.io, try std.mem.concat(a, u8, &.{ dir, ".tools" }), .{}));
         return .{ dir, result };
@@ -292,7 +321,7 @@ test "rust.host neither a script nor its tool reaches past its grants" {
     }
     const src = try join(a, &.{ f.root, "csrc" });
     const dir = try f.out("direct");
-    var b = try Broker.init(a, testing.io, .{ .worker = f.runner.worker, .tools = f.runner.program.?.tools.?, .source = src, .out = dir, .reads = &.{}, .env = &.{.{ .name = "TARGET", .value = "aarch64-apple-darwin" }} });
+    var b = try Broker.init(a, testing.io, .{ .worker = f.runner.worker, .tools = f.runner.program.?.tools.?, .source = src, .out = dir, .reads = &.{}, .probes = null, .env = &.{ .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" } } });
     defer b.deinit();
     const inside = try join(a, &.{ dir, "x" });
     for ([_]struct { S, S, S }{

@@ -51,13 +51,12 @@ static int guest(int argc, char **argv) {
     }
     enum { MAX_ROOTS = 128 };
     // Options come before the roots. "+exec" runs IMAGE as a program,
-    // "+rustc" also lets it start one named compiler probe, "+library" open one
-    // named library. "+tools SHIMS PRIVATE" also lets it start the programs
+    // "+library" also lets it open one named library. "+tools SHIMS PRIVATE" also lets it start the programs
     // in SHIMS, which only write a request to PRIVATE/ask and wait for
     // PRIVATE/answer. "+tool CACHE CWD" runs IMAGE with the arguments after
     // "--"; it may start itself again.
     int first = 4, program = 0;
-    const char *probe = argv[1], *library = argv[1], *shims = NULL, *private = NULL, *store = NULL;
+    const char *library = argv[1], *shims = NULL, *private = NULL, *store = NULL;
     if (tool) {
         program = 1;
         store = argv[5];
@@ -66,10 +65,6 @@ static int guest(int argc, char **argv) {
     if (first < argc && !strcmp(argv[first], "+exec")) {
         program = 1;
         first++;
-        if (first + 1 < argc && !strcmp(argv[first], "+rustc")) {
-            probe = argv[first+1];
-            first += 2;
-        }
         if (first + 1 < argc && !strcmp(argv[first], "+library")) {
             library = argv[first+1];
             first += 2;
@@ -82,10 +77,10 @@ static int guest(int argc, char **argv) {
     }
     // Never NULL: the profile names every parameter's path only where it is granted.
     const char *none = argv[1];
-    enum { FIXED = 18 };
+    enum { FIXED = 16 };
     char ask[4096];
     if (snprintf(ask, sizeof(ask), "%s/ask", private ? private : none) >= (int)sizeof(ask)) return 64;
-    const char *params[FIXED+1+2*MAX_ROOTS] = {"IMAGE", argv[1], "SOURCE", argv[2], "OUT", argv[3], "PROBE", probe, "LIBRARY", library,
+    const char *params[FIXED+1+2*MAX_ROOTS] = {"IMAGE", argv[1], "SOURCE", argv[2], "OUT", argv[3], "LIBRARY", library,
         "SHIMS", shims ? shims : none, "PRIVATE", private ? private : none, "CACHE", store ? store : none, "ASK", ask};
     char names[MAX_ROOTS][16], profile[16384] =
         "(version 1)(deny default)"
@@ -95,13 +90,12 @@ static int guest(int argc, char **argv) {
     // Both programs start confined: exec keeps the profile, and a fork cannot
     // reach any other executable. The loader needs its own files and nothing else.
     if (program) strcat(profile,
-        "(allow process-exec (literal (param \"IMAGE\")) (literal (param \"PROBE\")))"
-        "(allow file-read* (literal (param \"PROBE\")) (literal \"/usr/lib/dyld\") (literal \"/\") (literal \"/dev/null\"))"
+        "(allow process-exec (literal (param \"IMAGE\")))"
+        "(allow file-read* (literal \"/usr/lib/dyld\") (literal \"/\") (literal \"/dev/null\"))"
         "(allow file-write-data (literal \"/dev/null\"))"
-        "(allow file-map-executable (literal (param \"PROBE\")))"
         // std aligns its stack guard to the page size.
         "(allow sysctl-read (sysctl-name \"hw.pagesize_compat\") (sysctl-name \"hw.pagesize\"))");
-    if (probe != argv[1] || shims || tool) strcat(profile, "(allow process-fork)");
+    if (shims || tool) strcat(profile, "(allow process-fork)");
     if (shims) strcat(profile,
         "(allow process-exec file-read* file-map-executable (subpath (param \"SHIMS\")))"
         "(allow file-read* (subpath (param \"PRIVATE\")))"
@@ -124,9 +118,9 @@ static int guest(int argc, char **argv) {
         if (n < 0 || (size_t)n >= sizeof(profile)-pos) return 64;
         pos += n;
     }
-    // The guest shall not see this variable, with or without a probe.
+    // The guest shall not see this variable, with or without tools.
     const char *most = getenv("MOST");
-    if (!most || ((probe != argv[1] || shims || tool) && limit(RLIMIT_NPROC, atoi(most))) || unsetenv("MOST")) return 65;
+    if (!most || ((shims || tool) && limit(RLIMIT_NPROC, atoi(most))) || unsetenv("MOST")) return 65;
     char *reason = NULL;
     if (sandbox_init_with_parameters(profile, 0, params, &reason)) {
         fprintf(stderr, "sandbox_init: %s\n", reason ? reason : "failed");

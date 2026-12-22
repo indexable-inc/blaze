@@ -100,7 +100,7 @@ test "rust.host an output is the same whichever tools ran the script" {
 
 const Transcript = @import("records.zig").Transcript;
 /// Raise it when `Cache.inputs`, `said` or `Store.image` puts other parts into a key.
-pub const version = "script-v2";
+pub const version = "script-v3";
 const Record = struct { result: host.Output, generated: Digest };
 pub const Cache = struct {
     arena: A,
@@ -137,10 +137,10 @@ pub const Cache = struct {
         }
         if (self.runner.program) |program| {
             add(&h, "program");
-            for ([_]?S{ program.rustc, program.library }) |grant| if (grant) |path| {
+            if (program.library) |path| {
                 add(&h, path);
                 add(&h, &try self.hashed(a, path, .file));
-            };
+            }
             if (program.tools) |tools| for ([_]S{ tools.zig, tools.shims, &tools.digest }) |part| add(&h, part);
         }
         add(&h, source);
@@ -185,7 +185,7 @@ pub const Cache = struct {
             if (!std.mem.eql(u8, &generated, &record.generated)) return error.ChangedHostOutput;
             return record.result;
         }
-        const saved = if (self.store) |dir| try Transcript.load(self.arena, dir, io, key) else null;
+        const saved = if (self.store) |dir| try self.still(a, dir, key, out) else null;
         var result = if (saved) |entry| try self.runner.parse(self.arena, out, entry.stdout, entry.stderr) else blk: {
             if (self.replay) return error.MissingHostTranscript;
             var root = try Dir.cwd().openDir(io, out, .{ .iterate = true, .follow_symlinks = false });
@@ -200,12 +200,38 @@ pub const Cache = struct {
         if (saved) |entry| {
             if (!std.mem.eql(u8, &generated, &entry.generated)) return error.ChangedHostOutput;
         } else if (self.store) |dir| {
+            // Before the transcript, which counts only with them.
+            const asked = try questions(a, key);
+            if (self.runner.asked.len == 0) dir.deleteFile(io, asked) catch |err| {
+                if (err != error.FileNotFound) return err;
+            } else try dir.writeFile(io, .{ .sub_path = asked, .data = std.mem.sliceAsBytes(self.runner.asked) });
             const transcript = Transcript{ .generated = generated, .stdout = result.stdout, .stderr = result.stderr };
             try transcript.publish(dir, io, key);
         }
         result.digest = said(result.stdout, out, &generated);
         try self.records.put(self.arena, key, .{ .result = result, .generated = generated });
         return result;
+    }
+
+    fn questions(a: A, key: Digest) !S {
+        return std.mem.concat(a, u8, &.{ &std.fmt.bytesToHex(key, .lower), ".asked" });
+    }
+
+    /// The stored run, if `rustc` would answer all that it asked as it did then. Else `out` is emptied for another.
+    fn still(self: *Cache, a: A, dir: Dir, key: Digest, out: S) !?Transcript {
+        const io = self.runner.io;
+        const found = try Transcript.load(self.arena, dir, io, key) orelse return null;
+        // A reader takes what the last run left.
+        if (self.replay) return found;
+        const text = dir.readFileAlloc(io, try questions(a, key), a, .limited(1 << 20)) catch |err| switch (err) {
+            error.FileNotFound => return found,
+            else => return err,
+        };
+        if (text.len % @sizeOf(host.probes.Asked) != 0) return error.CorruptProbeRecord;
+        if (self.runner.probes) |probes| if (try probes.same(a, @ptrCast(text))) return found;
+        try Dir.cwd().deleteTree(io, out);
+        try Dir.cwd().createDirPath(io, out);
+        return null;
     }
 
     /// By unit. A macro crate has an identity once the scripts it needs ran.
@@ -221,8 +247,8 @@ pub const Cache = struct {
         while (index != 0) {
             index -= 1;
             const unit = units[index];
-            // The crates that call a macro crate need its identity.
-            if (targets[index] and unit.target.kind == .proc_macro) need[index] = true;
+            // The crates that call a macro crate need its identity. A run over all plans asks for scripts one by one.
+            if (targets[index] and (unit.target.kind == .proc_macro or unit.target.kind == .build)) need[index] = true;
             if (!need[index] and !targets[index]) continue;
             if (unit.build_script) |id| {
                 if (id >= index or units[id].target.kind != .build) return error.InvalidBuildOrder;
