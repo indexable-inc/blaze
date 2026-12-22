@@ -509,11 +509,16 @@ pub const Live = struct {
 
     /// Runs the library's own scripts. Later ones compile against, and probe, the library that their package will see.
     pub fn libraryScripts(l: *Live) !void {
-        const plan = try library.plan(l.keep, l.io, l.base, .{});
-        l.outputs = (try l.replay(l.keep, plan.units, plan.needed, try calledMacros(l.keep, plan.units, plan.needed))).outputs;
+        l.outputs = try l.libraryScriptsFor(.{});
         l.probes = true;
         l.library = null;
         _ = l.of_library.reset(.free_all);
+    }
+
+    /// Those that a crate for the system of `options` reads. They are programs of this machine all the same.
+    pub fn libraryScriptsFor(l: *Live, options: @import("../rust/package/mod.zig").Options) ![]const ?host.Output {
+        const plan = try library.plan(l.keep, l.io, l.base, options);
+        return (try l.replay(l.keep, plan.units, plan.needed, try calledMacros(l.keep, plan.units, plan.needed))).outputs;
     }
 };
 

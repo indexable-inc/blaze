@@ -232,6 +232,10 @@ pub fn borrowed(s: anytype, e: h.Expr) anyerror!g.Place {
 pub fn initializer(s: anytype, pat: h.Pat, e: h.Expr, mark: *usize) anyerror!g.Operand {
     try extends(s, pat, e);
     mark.* = s.active.items.len;
+    return taken(s, pat, e);
+}
+/// What the pattern of a `let` takes.
+pub fn taken(s: anytype, pat: h.Pat, e: h.Expr) anyerror!g.Operand {
     const j = @backingInt(pat);
     if (s.t.pat_mode[j] == .ref) return s.read(s.result(e), try borrowed(s, e));
     if (s.h.pats[j] != .bind or s.h.pats[j].bind.sub != .none) return @import("pattern.zig").scrutinee(s, e);
@@ -287,14 +291,20 @@ pub fn super(s: anytype, l: @FieldType(h.Stmt, "let")) ?h.Expr {
 }
 
 /// Starts the `super let` bindings of a block ahead of the block, so that they
-/// live as long as a temporary that holds its value.
-pub fn outer(s: anytype, stmts: []const h.Stmt) !void {
-    for (stmts) |st| if (st == .let and super(s, st.let) != null) {
+/// live as long as a temporary that holds its value. Those before any other `let` start where they
+/// are written: what their initializers borrow is a temporary of the same scope, and ends after them.
+pub fn outer(s: anytype, stmts: []const h.Stmt, ahead: bool) !void {
+    var first = true;
+    for (stmts) |st| if (st == .let) {
+        if (super(s, st.let) == null) {
+            first = false;
+            continue;
+        }
         const p = st.let.pat;
         const pat = s.h.pats[@backingInt(p)];
         if (pat != .bind or pat.bind.sub != .none or st.let.else_ != .none) return error.GapSuperLet;
         // The enclosing `let` started them already.
-        if (s.map[@backingInt(pat.bind.local)] != null) continue;
+        if (s.map[@backingInt(pat.bind.local)] != null or first and !ahead) continue;
         try s.declare(p, s.h.pat_origins[@backingInt(p)]);
         try extends(s, p, super(s, st.let).?);
     };
@@ -305,7 +315,7 @@ fn extend(s: anytype, e: h.Expr, depth: usize) anyerror!void {
     if (depth >= nesting.limit) return error.GapExpressionDepth;
     const list = switch (s.h.exprs[@backingInt(e)]) {
         .block => |b| {
-            try outer(s, s.h.list(b.stmts));
+            try outer(s, s.h.list(b.stmts), true);
             if (b.tail.unwrap()) |tail| try extend(s, tail, depth + 1);
             return;
         },

@@ -243,10 +243,8 @@ pub const Queue = struct {
     arena: ?*std.heap.ArenaAllocator = null,
     answers: IdMap(Item, Answer) = .empty,
 
-    /// The library's instances, for a program above one.
-    shared: ?*record.Variant = null,
-    /// What makes those that are missing, until this program ends.
-    lane: ?*record.Lane = null,
+    /// The instances that other programs have too.
+    shared: [2]?record.Source = @splat(null),
     /// Makes every shared instance here as well and refuses a difference.
     compare: bool = false,
     /// In a lane: what the body being prepared asks for. Null while something else runs that a record names whole.
@@ -459,10 +457,10 @@ pub const Queue = struct {
         }
         const body = (try self.graph(try .closed(self, d, T.no_args))).body;
         const t = try self.represent(body.locals[0].ty, T.no_args);
-        const writable = mutable or !try self.frozen(t);
-        if (thread) return self.pool.threadLocal(d, t, try self.run(body, T.no_args, depth + 1), writable);
+        const writes: code.constants.Image.Writes = if (mutable) .all else if (try self.frozen(t)) .none else .own;
+        if (thread) return self.pool.threadLocal(d, t, try self.run(body, T.no_args, depth + 1), writes);
         const shape = try self.layout.get(t);
-        try self.pool.begin(d, shape.size, shape.alignment, writable);
+        try self.pool.begin(d, shape.size, shape.alignment, writes);
         self.pool.images.items[@backingInt(self.pool.statics.get(d).?)].reserved = self.sections.reserved.get(d);
         try self.pool.end(d, self.run(body, T.no_args, depth + 1));
     }
@@ -480,7 +478,7 @@ pub const Queue = struct {
             break :blk try self.pool.imported(try self.out.module.internExternSym(self.a, name), 0, 1);
         };
         const value = try self.pool.holding(&@as([8]u8, @splat(0)), 8, &.{.{ .offset = 0, .target = target }});
-        return self.pool.static(d, value, false);
+        return self.pool.static(d, value, .none);
     }
 
     pub fn staticLayout(self: *Queue, d: Def) !Shape {
@@ -1016,16 +1014,12 @@ pub const Queue = struct {
         try self.locations.body(self, &g, self.options(self.jobs.items[i]));
     }
 
-    /// Links the library's record of job `i`. False: this program makes the instance.
+    /// Links the record of job `i`. False: this program makes the instance.
     fn adopt(self: *Queue, i: usize) !bool {
         const job = self.jobs.items[i];
-        const shared = self.shared orelse return false;
-        if (!job.plain() or @backingInt(job.key) & tys.own_bit != 0) return false;
-        const known = shared.find(job.key) orelse made: {
-            const lane = self.lane orelse try shared.borrow();
-            self.lane = lane;
-            break :made try lane.make(job.key);
-        };
+        if (!job.plain()) return false;
+        const source = if (self.shared[record.Source.at(job.key) orelse return false]) |*s| s else return false;
+        const known = try source.find(self, job.key);
         if (known.result == .private) return false;
         const numbers = try self.a.alloc(Linked.Number, known.needs.len);
         for (known.needs, numbers) |need, *to| to.* = try self.provide(need, job.depth) orelse return false;
@@ -1105,7 +1099,8 @@ pub const Queue = struct {
                 const instance = self.ids.get(self.unwinding.ends.get(end).?) orelse return null;
                 return if (instance.symbol != null) null else .{ .number = instance.id };
             },
-            .site => |site| if (self.shared.?.options.code) {
+            // One without code keeps no memory either.
+            .site => |site| if ((self.shared[0] orelse self.shared[1].?).variant.options.code) {
                 try self.locations.at(self, site.site, site.called);
                 return .{ .number = self.pool.image(self.pool.locations.get(site.site).?).home.?.offset };
             },
@@ -1462,8 +1457,8 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     queue.attach();
     queue.solve_cache.wide = try .create(a);
     queue.compare = out.compare;
-    queue.shared = try record.Store.open(db, .{ .panic = queue.panic, .target = out.target, .code = measurement == null or out.compare });
-    defer if (queue.lane) |lane| queue.shared.?.giveBack(lane);
+    queue.shared = try record.Source.all(db, .{ .panic = queue.panic, .target = out.target, .code = measurement == null or out.compare, .obligations = db.obligations }, db.deps.store != null and try queue.type_names.clash(a, a, db.crates));
+    defer for (&queue.shared) |*s| if (s.*) |*source| source.close();
     try queue.assemblies(if (measurement) |m| m.coverage else null, false);
     if (measurement) |m| if (m.from == .crate) {
         queue.open = true;
