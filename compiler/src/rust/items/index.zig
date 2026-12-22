@@ -33,6 +33,10 @@ const Key = struct {
         return .{ .owner = Def.none.raw(), .tag = 257, .payload = @backingInt(sym) };
     }
 
+    fn witness(parent: Def, sym: ids.Symbol) Key {
+        return .{ .owner = parent.raw(), .tag = 259, .payload = @backingInt(sym) };
+    }
+
     fn failed(sym: ids.Symbol) Key {
         return .{ .owner = Def.none.raw(), .tag = 258, .payload = @backingInt(sym) };
     }
@@ -114,6 +118,11 @@ pub const Index = struct {
                     for (q.children(d)) |item| try b.add(.failed(q.name(item)), d);
                     continue;
                 }
+                // Selection never finds a named impl unless a type names it.
+                if (q.name(d) != .empty) {
+                    try b.add(.witness(q.parent(d) orelse .none, q.name(d)), d);
+                    continue;
+                }
                 try b.add(.keyed(tr, k), d);
                 try b.add(.all(tr), d);
             },
@@ -141,6 +150,14 @@ pub const Index = struct {
 
     pub fn blanketImpls(self: *const Index, tr: Def) ImplIterator {
         return .{ .now = self.bucket(.keyed(tr, .any)) };
+    }
+
+    pub fn witnesses(self: *const Index, parent: Def, name: ids.Symbol) []const Def {
+        return self.get(.witness(parent, name));
+    }
+
+    pub fn witnessImpls(self: *const Index, parent: Def, name: ids.Symbol) ImplIterator {
+        return .{ .now = self.bucket(.witness(parent, name)) };
     }
 
     pub fn inherentImpls(self: *const Index, k: SelfKey) []const Def {

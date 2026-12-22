@@ -34,9 +34,19 @@ const Subject = struct {
         const q = try s.project(p, .deref);
         return .{ .t = inner, .value = if (s.ts.tag(inner) == .adt or s.ts.tag(inner) == .slice) .{ .move = q } else try s.read(inner, q) };
     }
-    fn adjusted(self: Subject, s: anytype, p: hir.Pat) anyerror!Subject {
+    // `miss` is where an error union that holds another member goes.
+    fn adjusted(self: Subject, s: anytype, p: hir.Pat, miss: ?g.Block) anyerror!Subject {
         var current = self;
         for (s.t.pat_derefs[@backingInt(p)]) |ref| {
+            if (s.ts.tag(ref) == .adt) {
+                const place = switch (current.value) {
+                    .copy, .move => |v| v,
+                    .constant => return error.GapConstantProjection,
+                };
+                const value = try @import("../../ext/types/unions_flow.zig").enter(s, place, ref, p, miss);
+                current = .{ .t = s.t.pat_ty[@backingInt(p)], .value = value };
+                continue;
+            }
             if (s.ts.tag(ref) != .ref) return error.InvalidPatternAdjustment;
             current = try current.through(s, s.ts.get(ref).ref.ty);
         }
@@ -45,7 +55,7 @@ const Subject = struct {
     fn bind(raw: Subject, s: anytype, p: hir.Pat, tested: bool, depth: usize) anyerror!void {
         if (depth >= 128) return error.GapPatternDepth;
         const i = @backingInt(p);
-        const self = try raw.adjusted(s, p);
+        const self = try raw.adjusted(s, p, null);
         switch (s.h.pats[i]) {
             .bind => {
                 const value = if (self.value == .move and s.t.pat_mode[i] == .move) try s.read(self.t, self.value.move) else self.value;
@@ -166,7 +176,9 @@ const Subject = struct {
         if (depth == 128) return error.GapPatternDepth;
         const i = @backingInt(p);
         const o = s.h.pat_origins[i];
-        const self = try raw.adjusted(s, p);
+        // A plain binding fails on nothing, and may move the value it takes.
+        const plain = s.h.pats[i] == .bind and s.h.pats[i].bind.sub == .none;
+        const self = if (plain) raw else try raw.adjusted(s, p, no);
         switch (s.h.pats[i]) {
             .wild => s.finish(.{ .goto = yes }, o),
             .bind => |b| {

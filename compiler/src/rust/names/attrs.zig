@@ -26,7 +26,6 @@ pub const Attrs = struct {
     deferred: bool = false,
     no_std: bool = false,
     no_core: bool = false,
-    arbitrary_ints: bool = false,
     no_implicit_prelude: bool = false,
     prelude_import: bool = false,
     macro_use: bool = false,
@@ -187,17 +186,16 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     const tags = v.tokens.tags;
     if (segments.len != 1 or path.global == .yes) {
         const effect = if (path.global == .no and segments.len == 2 and eq(name, "blaze")) @import("../ext/effects/row.zig").mark(v.word(@backingInt(t.token(segments[1])))) else null;
-        if (path.global == .no and attr.inner == .inner and segments.len == 2 and eq(name, "blaze") and eq(v.word(@backingInt(t.token(segments[1]))), "arbitrary_ints") and start == end) {
-            out.arbitrary_ints = true;
-            try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
-        } else if (effect) |m| {
+        // Sources written for the older compiler still opt in; the widths are always on.
+        const widths = path.global == .no and attr.inner == .inner and segments.len == 2 and eq(name, "blaze") and eq(v.word(@backingInt(t.token(segments[1]))), "arbitrary_ints") and start == end;
+        if (effect) |m| {
             if (m == .linear or m == .must_handle) c.obligations = true;
             if (m == .drop_with) {
                 if (out.lang != null) return c.fault(at, .duplicate, "lang");
                 out.lang = try c.symbols.intern("drop_with");
             }
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
-        } else if (isTool(name) or c.builtins.attributes.tools.contains(name)) {
+        } else if (widths or isTool(name) or c.builtins.attributes.tools.contains(name)) {
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         } else if (c.proc(at) == null) {
             try unresolved(c, place, at, v.word(@backingInt(t.token(segments[segments.len - 1]))));

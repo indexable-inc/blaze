@@ -48,7 +48,7 @@ pub const Origin = struct { place: names.Place, token: tree.Token };
 
 pub const Lit = union(enum) {
     /// The suffix, when written, fixes the type.
-    int: struct { value: u128, suffix: ?ty.Prim },
+    int: struct { value: u128, suffix: ?ty.Prim, width: ?@FieldType(names.Res, "arbitrary_int") = null, negated: bool = false },
     /// Decimal text; parsed once the width is known.
     float: struct { text: ids.Symbol, suffix: ?ty.Prim },
     bool: bool,
@@ -157,6 +157,9 @@ pub const Unroll = struct {
     first: Mark,
     last: Mark,
     pub const Mark = struct { expr: u32, pat: u32, local: u32 };
+    pub fn holds(x: *const Unroll, e: Expr) bool {
+        return @backingInt(e) >= x.first.expr and @backingInt(e) < x.last.expr;
+    }
 };
 
 pub const MatchSource = enum { match, for_, question, await_, assign };

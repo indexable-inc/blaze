@@ -64,35 +64,17 @@ pub fn unroll(queue: anytype, a: std.mem.Allocator, h: *const hir.Body, t: *cons
         const count = @min(fields.count(u.ts), most - copies);
         copies += count;
         if (count != 0) last = try fields.name(queue.q, count - 1);
-        var annotations: List(typed.Typed.Annotation) = .empty;
-        for (u.annotations.items) |ann| {
-            const inside = switch (ann.on) {
-                .pat => |p| @backingInt(p) >= loop.first.pat and @backingInt(p) < loop.last.pat,
-                .expr => |x| @backingInt(x) >= loop.first.expr and @backingInt(x) < loop.last.expr,
-            };
-            if (inside) try annotations.append(a, ann);
-        }
+        const annotations = try u.take("annotations", loop);
+        const outlives = try u.take("outlives", loop);
         const steps = try a.alloc(hir.Stmt, count + 1);
         steps[0] = .{ .expr = .{ .value = loop.domain, .semi = true } };
         for (steps[1..], 0..) |*step, k| {
             const m = try fields.at(u.ts, queue.q, @intCast(k));
-            step.* = .{ .expr = .{ .value = try u.copy(.{ .loop = loop, .label = @fromBackingInt(@as(u32, @intCast(i))), .own = own, .to = .{ .key = m.key, .value = try queue.concrete(m.value, T.no_args) }, .field = @intCast(k), .annotations = annotations.items }), .semi = true } };
+            step.* = .{ .expr = .{ .value = try u.copy(.{ .loop = loop, .label = @fromBackingInt(@as(u32, @intCast(i))), .own = own, .to = .{ .key = m.key, .value = try queue.concrete(m.value, T.no_args) }, .field = @intCast(k), .annotations = annotations, .outlives = outlives }), .semi = true } };
         }
         u.exprs.items[i] = .{ .block = .{ .stmts = try u.append(hir.Stmt, "stmts", steps), .tail = .none, .is_unsafe = false, .labelled = true } };
         u.retire(loop);
     }
-    // The template's annotations name ids that no longer have a value.
-    var kept: usize = 0;
-    for (u.annotations.items) |ann| {
-        const dead = switch (ann.on) {
-            .pat => |p| u.pats.items[@backingInt(p)] == .err,
-            .expr => |e| u.exprs.items[@backingInt(e)] == .err,
-        };
-        if (dead) continue;
-        u.annotations.items[kept] = ann;
-        kept += 1;
-    }
-    u.annotations.shrinkRetainingCapacity(kept);
     var out: Body = .{ .h = h.*, .t = t.*, .copies = copies, .last = last };
     inline for (columns) |c| @field(if (c[1]) out.h else out.t, c[0]) = @field(u, c[0]).items;
     out.h.unrolled = 0;
@@ -106,6 +88,7 @@ const columns = .{
     .{ "field_pats", true },      .{ "extra", true },        .{ "expr_ty", false },  .{ "adjust_at", false },
     .{ "adjusts", false },        .{ "resolution", false },  .{ "pat_ty", false },   .{ "pat_derefs", false },
     .{ "pat_resolution", false }, .{ "pat_mode", false },    .{ "local_ty", false }, .{ "annotations", false },
+    .{ "outlives", false },
 };
 
 const Step = struct {
@@ -117,6 +100,7 @@ const Step = struct {
     field: u32,
     /// Those of the template.
     annotations: []const typed.Typed.Annotation,
+    outlives: []const typed.Outlives,
     /// First row of the copy, per column.
     at: hir.Unroll.Mark = undefined,
     block: E = undefined,
@@ -169,6 +153,7 @@ const Unroller = struct {
     pat_mode: List(typed.BindingMode),
     local_ty: List(T),
     annotations: List(typed.Typed.Annotation),
+    outlives: List(typed.Outlives),
 
     fn append(u: *Unroller, comptime V: type, comptime column: []const u8, items: []const V) !hir.Range(V) {
         const start = @field(u, column).items.len;
@@ -185,6 +170,27 @@ const Unroller = struct {
         try u.resolution.append(u.a, .builtin);
         try u.adjust_at.append(u.a, @intCast(u.adjusts.items.len));
         return @fromBackingInt(@as(u32, @intCast(id)));
+    }
+
+    /// Moves the rows about a loop's body out of a column that names its places.
+    fn take(u: *Unroller, comptime column: []const u8, loop: *const hir.Unroll) ![]const @typeInfo(@FieldType(@FieldType(Unroller, column), "items")).pointer.child {
+        const list = &@field(u, column);
+        var out: @TypeOf(list.*) = .empty;
+        var kept: usize = 0;
+        for (list.items) |row| {
+            const inside = if (comptime std.mem.eql(u8, column, "outlives")) loop.holds(row.at) else switch (row.on) {
+                .pat => |p| @backingInt(p) >= loop.first.pat and @backingInt(p) < loop.last.pat,
+                .expr => |e| loop.holds(e),
+            };
+            if (inside) {
+                try out.append(u.a, row);
+            } else {
+                list.items[kept] = row;
+                kept += 1;
+            }
+        }
+        list.shrinkRetainingCapacity(kept);
+        return out.items;
     }
 
     /// Returns the block of one iteration.
@@ -229,7 +235,8 @@ const Unroller = struct {
             }
             u.adjust_at.items[@backingInt(id) + 1] = @intCast(u.adjusts.items.len);
         }
-        for (s.annotations) |ann| try u.annotations.append(u.a, .{ .ty = try u.assign(&s, ann.ty), .on = try u.move(&s, ann.on) });
+        for (s.annotations) |row| try u.annotations.append(u.a, try u.move(&s, row));
+        for (s.outlives) |row| try u.outlives.append(u.a, try u.move(&s, row));
         const stmts = try u.append(hir.Stmt, "stmts", &.{
             .{ .let = .{ .pat = s.shiftPat(s.loop.pat), .ty = .none, .init = .of(value), .else_ = .none } },
             .{ .expr = .{ .value = s.shift(s.loop.body), .semi = true } },

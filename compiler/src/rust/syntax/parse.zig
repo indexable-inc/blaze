@@ -116,7 +116,7 @@ pub const Parser = struct {
         const k = p.tokens.tags[i];
         return switch (k) {
             .kw_async, .kw_await, .kw_try, .kw_dyn => if (p.tokens.editionAt(i) == .rust2015) .ident else k,
-            .kw_gen => if (p.tokens.editionAt(i) != .rust2024) .ident else k,
+            .kw_gen => if (!@import("../ext/types/edition.zig").enabled(.gen_keyword, p.tokens.editionAt(i))) .ident else k,
             else => k,
         };
     }
@@ -237,6 +237,8 @@ pub const Parser = struct {
 
 test {
     _ = @import("printer.zig");
+    _ = @import("types.zig");
+    _ = @import("../ext/types/edition.zig");
 }
 
 test "rust.syntax lazy ranges reparse independently and enforce statement boundaries" {

@@ -167,7 +167,7 @@ fn closureOrBlock(p: *P, restricted: bool) E!t.Index {
         const start = p.at();
         const outer = try attrs.attrs(p, false);
         const pat = try patterns.single(p);
-        const ty: t.Index = if (p.eat(.colon)) try types.ty(p) else .none;
+        const ty: t.Index = if (p.eat(.colon)) try types.closureParam(p) else .none;
         try p.push(try p.add(start, .{ .param = .{ .attrs = outer, .pat = pat, .ty = ty } }));
         if (!p.eat(.comma)) break;
     }

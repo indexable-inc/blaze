@@ -69,6 +69,11 @@ const accepted = [_]Case{
     .{ 4, "trait Next { type Out: Weigh; fn next(&self) -> Self::Out; } impl Next for i32 { type Out = i32; fn next(&self) -> i32 { *self + 1 } } impl Next for bool { type Out = i32; fn next(&self) -> i32 { 0 } }", "let p = p(); let mut n = 0; inline for f in fields_of::<P>() { n += p.[f].next().weigh(); } n" },
     // `match`, tuples and moves in the body.
     .{ 206, "", "let p = p(); let mut n = 0; inline for f in fields_of::<P>() { let t = (p.[f].weigh(), 2); match t { (a, 2) => n += a * 2, _ => return 0 } } n" },
+    // The inner domain is the outer member, so each copy unrolls differently.
+    .{ 126, "pub struct Two { pub p: P, pub t: (i32, i32, i32) }", "let v = Two { p: p(), t: (5, 8, 10) }; let mut n = 0; inline for f in fields_of::<Two>() { inline for g in all(&v.[f]) { n += v.[f].[g].weigh(); } } n" },
+    // Arguments of the container and of the owner.
+    .{ 107, "", "let v = G { x: true, y: 7 }; let mut n = 0; inline for f in fields_of::<G<bool>>() { n += v.[f].weigh(); } n" },
+    .{ 14, "fn twice<T: Weigh>(t: &T, p: &(i32, i32)) -> i32 { let mut n = 0; inline for f in all(p) { n += t.weigh() + p.[f].weigh(); } n }", "twice(&3, &(4, 4))" },
     // The mark opens private fields to the loop.
     .{ 1, "", "let mut n = 0; inline for _ in fields_of::<Shown>() { n += 1; } n" },
 };
@@ -89,6 +94,8 @@ const refused = [_]Refused{
     .{ "type_annotations_needed", "", "inline for _ in fields_of() {} 0", "" },
     // A value of one member's type cannot outlive its iteration.
     .{ "member_escapes", "", "let p = p(); let v; inline for f in fields_of::<P>() { v = &p.[f]; } 0", "" },
+    .{ "unsatisfied_bound", "pub struct Two { pub p: P, pub n: i32 }", "let v = Two { p: p(), n: 1 }; inline for f in fields_of::<Two>() { inline for g in all(&v.[f]) {} } 0", "n" },
+    .{ "unsatisfied_bound", "", "let t = (1, Mute(2)); let mut n = 0; inline for f in all(&t) { n += t.[f].weigh(); } n", "1" },
     // Found in one copy only, by ownership.
     .{ "moved", "struct Own<T>(T); pub struct W { pub a: i32, pub b: Mute } fn eat<T>(_t: T) {}", "let w = W { a: 1, b: Mute(2) }; inline for f in fields_of::<W>() { eat(w.[f]); eat(w.[f]); } 0", "b" },
     .{ "GapMemberCapture", "", "let p = p(); inline for f in fields_of::<P>() { let g = || { p.[f]; }; } 0", "" },
@@ -130,7 +137,9 @@ test "rust.ext_comptime refuses by name and names the field" {
         const a = arena.allocator();
         var out: mono.Product = .{};
         const got = if (mono.single(a, try source(a, case[1], case[2]), null, &out)) |_| "accepted" else |err| out.fault orelse @errorName(err);
-        if (std.mem.eql(u8, got, case[0]) and std.mem.eql(u8, out.member, case[3])) continue;
+        // A type can follow the code.
+        const code = got[0 .. std.mem.indexOfScalar(u8, got, ' ') orelse got.len];
+        if (std.mem.eql(u8, code, case[0]) and std.mem.eql(u8, out.member, case[3])) continue;
         failed += 1;
         std.debug.print("{s}\n  expected {s} '{s}', got {s} '{s}'\n", .{ case[2], case[0], case[3], got, out.member });
     }
