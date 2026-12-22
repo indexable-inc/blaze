@@ -243,7 +243,7 @@ pub const Queue = struct {
                 self.q.cycles += 1;
                 break :cycle .cycle;
             },
-            else => .{ .fault = if (self.q.since(mark)) |f| .{ .state = f.state, .text = f.reason } else .{ .state = .of(err), .text = self.out.fault orelse @errorName(err) } },
+            else => .{ .fault = if (self.q.since(mark) orelse if (err == error.Reported) self.q.why else null) |f| .{ .state = f.state, .text = f.reason } else .{ .state = .of(err), .text = self.out.fault orelse @errorName(err) } },
         };
         self.q.forget(mark);
         self.out.fault = fault;
@@ -1195,7 +1195,9 @@ fn retain(a: A, f: *ssa.Function) !void {
 pub const Step = enum { items, bodies, flow, code };
 
 pub const Coverage = struct {
-    pub const Failure = struct { def: Def, step: Step, state: @import("../state.zig").State, reason: []const u8 };
+    /// `why`: the item that was refused before and is the cause.
+    pub const Failure = struct { def: Def, step: Step, state: @import("../state.zig").State, reason: []const u8, why: ?Fault = null };
+    const Fault = @import("../types/cache.zig").Fault;
     root: ids.Crate,
     /// Functions of `root` itself that wrap a vendor intrinsic or take scalable vectors. A library offers thousands of them, so
     /// one fails only the crate that reaches it from outside.
@@ -1209,7 +1211,12 @@ pub const Coverage = struct {
 
     /// `reason: blocked by STEP: ...`, the same pointer for the same text.
     pub fn text(c: *Coverage, a: A, f: Failure) ![]const u8 {
-        const s = if (f.step == .code) f.reason else try std.fmt.allocPrint(a, "blocked by {t}: {s}", .{ f.step, f.reason });
+        // What a name's own row says needs no other.
+        const s = if (f.step == .code or f.state == .blocked) f.reason else try std.fmt.allocPrint(a, "blocked by {t}: {s}", .{ f.step, f.reason });
+        return c.shared(a, s);
+    }
+
+    pub fn shared(c: *Coverage, a: A, s: []const u8) ![]const u8 {
         const slot = try c.texts.getOrPut(a, s);
         if (!slot.found_existing) slot.value_ptr.* = s;
         return slot.value_ptr.*;
@@ -1231,7 +1238,7 @@ pub const Coverage = struct {
         // Without a fault of its own, the query met something that was refused before.
         const refused = err == error.Reported or err == error.Cycle;
         const step = q.out.step orelse if (query or refused) Step.items else .code;
-        try c.failures.append(q.a, .{ .def = d, .step = step, .state = if (query) q.q.faults.items[prior].state else .of(err), .reason = reason });
+        try c.failures.append(q.a, .{ .def = d, .step = step, .state = if (query) q.q.faults.items[prior].state else .of(err), .reason = reason, .why = if (refused and !query) q.q.why else null });
         q.out.fault = null;
         q.out.step = null;
         q.out.constant = Def.none;

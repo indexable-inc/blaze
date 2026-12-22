@@ -263,7 +263,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         var rows: std.AutoArrayHashMapUnmanaged(struct { def: Def, reason: [*]const u8, len: usize, step: mono.Step }, ledger.Row) = .empty;
         for (coverage.failures.items) |f| {
             r.code.failed.getPtr(f.step).* += 1;
-            const reason = try coverage.text(a, f);
+            const reason = if (f.why) |why| try coverage.shared(a, try keys.waits(a, why)) else try coverage.text(a, f);
             const slot = try rows.getOrPut(a, .{ .def = f.def, .reason = reason.ptr, .len = reason.len, .step = f.step });
             if (slot.found_existing) {
                 slot.value_ptr.n += 1;
