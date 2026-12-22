@@ -1852,6 +1852,14 @@ test "rust.body an inherent method whose return type has no value gives way" {
     try t.end();
 }
 
+test "rust.body a goal gives the type that an if is expected to have before its branches" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait Q{type O;} struct V; impl Q for u8{type O=V;} impl Q for u16{type O=u16;} trait N{type B;} struct B; impl N for V{type B=B;} impl N for u16{type B=u8;} impl B{fn end(self)->V{V}} struct P<T>(T); fn p<T>()->P<T>{loop{}} fn out<T>(p:P<T>)->T{loop{}} fn b<T:N>(p:P<T>)->T::B{loop{}} fn g<I:Q<O=A>,A>(i:I,a:A){}" };
+    t.row("fn f(){g(1u8,{let t=p();if false{out(t)}else{b(t).end()}})}", null);
+    t.row("fn f(){g(1u8,{let t=p();match 0{0=>out(t),_=>b(t).end()}})}", null);
+    t.row("fn f(){g(1u16,{let t=p();if false{out(t)}else{b(t).end()}})}", .no_method);
+    try t.end();
+}
+
 test "rust.body the default of an omitted argument chooses the impl of a path" {
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait R{type N;} struct F<T,N=<T as R>::N>(T,N); impl<T> F<T,u8>{fn n(v:u8)->u8{0}} impl<T> F<T,u16>{fn n(v:u16)->u16{0}} struct A; impl R for A{type N=u16;}" };
     t.row("fn f(){let x:u16=F::<A>::n(1u16);}", null);

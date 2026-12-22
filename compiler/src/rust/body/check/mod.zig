@@ -591,7 +591,7 @@ pub fn Context(comptime Q: type) type {
             // An unbound result is the destination of the whole join.
             // Binding it to the first arm would prevent function reification.
             const hint = switch (c.b.exprs[@backingInt(e)]) {
-                .if_, .match => if (expected) |v| switch (c.ts.get(c.table.shallow(v))) {
+                .if_, .match => if (expected) |v| switch (c.ts.get(try calls.known(c, v))) {
                     .infer => |x| if (x.kind == .general) null else expected,
                     else => expected,
                 } else null,
