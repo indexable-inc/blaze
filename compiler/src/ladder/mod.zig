@@ -16,7 +16,7 @@ const now = @import("../accel/platform.zig").now;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-pub const Rung = enum { lex, syntax, graph, names, items };
+pub const Rung = enum { lex, syntax, graph, names, items, bodies };
 
 const File = struct { crate: u32, edition: Edition, path: []const u8 };
 
@@ -143,6 +143,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
 }
 
 pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *Io.Writer) !u8 {
+    if (opts.rung == .bodies) return @import("bodies.zig").run(a, io, roots, opts, w);
     if (opts.rung == .names) return @import("names.zig").run(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, w);
     if (opts.names_root != null) return error.UnknownFlag;
     if (opts.rung == .items) {
@@ -246,7 +247,7 @@ pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *I
 }
 
 /// Units per microsecond: MB/s for bytes, millions per second for lines.
-fn rate(units: u64, ns: u64) f64 {
+pub fn rate(units: u64, ns: u64) f64 {
     return @as(f64, @floatFromInt(units)) * 1000 / @as(f64, @floatFromInt(@max(ns, 1)));
 }
 
@@ -380,4 +381,26 @@ test "rust.items ladder requires resolved names and reads library roots" {
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     try t.expectEqual(0, try command(a, t.io, &.{ "--rung=items", "--jobs=1", root }, &out.writer));
     try t.expect(std.mem.startsWith(u8, out.written(), "items: 1/1 crates complete, 2/2 known definitions answered"));
+}
+
+test "rust.body ladder counts functions and clusters repeated errors once per crate" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname='sample'\nversion='1.0.0'\nedition='2024'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data =
+        \\fn ok() -> u8 { 1 }
+        \\fn longer() -> bool { 2u8 }
+        \\fn x() -> bool { 3u8 }
+    });
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try t.expectEqual(1, try run(a, t.io, &.{root}, .{ .rung = .bodies, .jobs = 2 }, &out.writer));
+    for ([_][]const u8{ "1/3 known functions checked", "1 sole, 1 crates, 2 failures: mismatched_types", "fn x() -> bool { 3u8 }" }) |needle| {
+        try t.expect(std.mem.indexOf(u8, out.written(), needle) != null);
+    }
 }
