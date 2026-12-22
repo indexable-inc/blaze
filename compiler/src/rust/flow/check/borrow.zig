@@ -182,6 +182,12 @@ const Analysis = struct {
     }
 
     // Descendant loans count once, ancestors count only their exact loans.
+    /// The return place is read again only by the return itself.
+    fn returned(s: *const Analysis, bits: []const u64) bool {
+        const c = s.locals[0];
+        return (c.loan != null or c.captures != null) and bits[c.slot / 64] >> @as(u6, @truncate(c.slot)) & 1 != 0;
+    }
+
     fn conflicts(s: *Analysis, totals: []Totals, id: usize) Counts {
         var n = totals[id].subtree;
         var path = id;
@@ -481,7 +487,7 @@ const Analysis = struct {
                 if (!s.regions or s.ts.?.tag(s.b.locals[0].ty) != .ref) return error.GapEscapingClosure;
             }
             const code: ?@FieldType(Fault, "code") = switch (ev.access) {
-                .live, .dead => if (c.loan == null and n.total != 0) .dangling else null,
+                .live, .dead => if (c.loan == null and n.total != 0) (if (s.returned(bits)) .escape else .dangling) else null,
                 .write => if (id == 0 and c.loan != null and (!c.loan.?.indirect or !s.regions)) .escape else if (n.total != 0) .borrowed_assign else null,
                 .move => if (n.total != 0) .borrowed_move else null,
                 .read => if (n.exclusive != 0) .borrowed_use else null,
