@@ -138,10 +138,10 @@ const Result = struct {
         const l = &lanes[0];
         const a = l.arena.allocator();
         const keep = l.keep.allocator();
-        const symbols = try a.create(Symbols);
+        const symbols = if (pkg.libraries.len != 0) pkg.libraries[0].symbols else try a.create(Symbols);
         const shared = if (team != null) std.heap.smp_allocator else a;
-        try symbols.init(shared);
-        defer if (team != null) symbols.deinit();
+        if (pkg.libraries.len == 0) try symbols.init(shared);
+        defer if (team != null and pkg.libraries.len == 0) symbols.deinit();
         const input = try inputs.load(a, io, pkg, symbols, unlocked);
         const root = input.root;
         if (input.incomplete) |reason| try r.note(keep, reason, .{});
@@ -298,7 +298,9 @@ fn excerpt(c: *const rust.names.Crate, place: defs.Place, fallback: Example) !Ex
         }
         const starts = src.tokens.starts orelse return fallback;
         const bytes = c.data.items[i].src;
-        const at = starts[@backingInt(src.tree.token(p.node))];
+        const token = @backingInt(src.tree.token(p.node));
+        if (token >= starts.len or starts[token] >= bytes.len) return fallback;
+        const at = starts[token];
         const line = bytes[at..@min(bytes.len, @as(usize, at) + 180)];
         const text = std.mem.trim(u8, line[0 .. std.mem.indexOfScalar(u8, line, '\n') orelse line.len], " \t\r");
         if (text.len == 0) return fallback;
@@ -317,6 +319,7 @@ fn example(a: A, c: *const rust.names.Crate, indexes: []?[]Index, p: defs.Place)
     const tr = &src.tree;
     const first = @backingInt(tr.token(p.node));
     const open = @backingInt(tr.token(tr.as(.item_fn, p.node).body));
+    if (first > open or open >= pos.len) return .{};
     const close = pos[open].close;
     if (close <= open) return .{};
     const starts = src.tokens.starts.?;
@@ -347,8 +350,11 @@ const Batch = struct {
 };
 
 pub fn run(a: A, io: std.Io, roots: []const Str, opts: ladder.Options, w: *std.Io.Writer) !u8 {
-    if (opts.all_files or opts.names_root != null or opts.oracle) return error.BodiesRequirePackageRoots;
-    const packages = try inputs.collect(a, io, roots);
+    if (opts.all_files or opts.oracle) return error.BodiesRequirePackageRoots;
+    const shared = if (opts.names_root != null) try a.create(Symbols) else null;
+    if (shared) |symbols| try symbols.init(std.heap.smp_allocator);
+    defer if (shared) |symbols| symbols.deinit();
+    const packages = if (opts.names_root) |base| try inputs.withLibraries(a, io, roots, base, shared.?) else try inputs.collect(a, io, roots);
     if (packages.len == 0) return error.EmptyCorpus;
     const lease = try pool.acquirePool(io, opts.jobs);
     defer lease.release();

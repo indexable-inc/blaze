@@ -16,6 +16,7 @@ pub const Package = struct {
     root: S,
     corpus: ?S = null,
     workspace: ?S = null,
+    libraries: []const *const names.Crate = &.{},
 
     fn less(_: void, x: Package, y: Package) bool {
         return std.mem.lessThan(u8, x.root, y.root);
@@ -114,10 +115,28 @@ pub fn collect(a: A, io: Io, roots: []const S) ![]const Package {
     return packages.items;
 }
 
+// With --names-root, the first package supplies the full vendored
+// dependency closure. Preserve dense ids, including non-prelude dependencies.
+pub fn withLibraries(a: A, io: Io, roots: []const S, base: S, symbols: *names.Symbols) ![]const Package {
+    if (roots.len < 2) return error.MissingPreludeAggregate;
+    const boundary: Reader = .{ .io = io, .root = try Io.Dir.cwd().realPathFileAlloc(io, base, a) };
+    const dir = try boundary.canonical(a, try Io.Dir.cwd().realPathFileAlloc(io, roots[0], a));
+    const libs = try load(a, io, .{ .root = dir, .workspace = boundary.root }, symbols, false);
+    const targets = try collect(a, io, roots[1..]);
+    const packages = try a.dupe(Package, targets);
+    for (packages) |*pkg| pkg.libraries = libs.crates;
+    return packages;
+}
+
 pub fn load(a: A, io: Io, pkg: Package, symbols: *names.Symbols, unlocked: bool) !Input {
     const previous = active;
     defer active = previous;
     var session: Session = .{ .a = a, .symbols = symbols, .libraries = &.{} };
+    if (pkg.libraries.len != 0) {
+        if (pkg.workspace != null) return error.NestedLibraryWorkspace;
+        session = try Session.init(a, pkg.libraries);
+        if (session.symbols != symbols) return error.InvalidLibraryOrder;
+    }
     if (pkg.workspace) |base| {
         active = .{ .io = io, .root = base };
         return fromUnits(&session, try Session.vendored(a, io, base, pkg.root, Reader.read), pkg.root, null);
@@ -134,7 +153,8 @@ pub fn load(a: A, io: Io, pkg: Package, symbols: *names.Symbols, unlocked: bool)
     const name = try a.dupe(u8, m.lib_name orelse m.package.name);
     std.mem.replaceScalar(u8, name, '-', '_');
     const c = try session.add(.{
-        .id = @fromBackingInt(@as(u32, 0)),
+        .id = @fromBackingInt(@as(u32, @intCast(session.crates.items.len))),
+        .libraries = session.libraries,
         .name = name,
         .symbols = symbols,
         .file = try path.join(a, &.{ pkg.root, m.lib_path orelse "src/lib.rs" }),
