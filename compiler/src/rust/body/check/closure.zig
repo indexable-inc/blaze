@@ -171,11 +171,22 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         c.lambda.scope = scope.outer;
         if (scope.outer) |outer| outer.start = c.changes.items.len;
     }
+    var regions: u32 = 0;
     const expected: []const ty.Arg = if (hint) |v| switch (c.ts.get(c.table.shallow(v))) {
-        .fn_ptr => |p| c.ts.items(c.ts.get(p.sig).sig.tys),
+        .fn_ptr => |p| blk: {
+            // Inferred parameters inherit the binder of the expected signature.
+            // Written lifetimes require a separate higher-ranked relation.
+            if (p.regions != 0) {
+                for (x.params) |param| if (param.ty != .none) return error.HigherRankedClosureAnnotation;
+                if (x.ret != .none) return error.HigherRankedClosureAnnotation;
+                regions = p.regions;
+            }
+            break :blk c.ts.items(c.ts.get(p.sig).sig.tys);
+        },
         .infer => try expectations(c, c.table.shallow(v)),
         .dynamic => |obj| try objectSignature(c, obj),
-        else => return error.ClosureExpectation,
+        .alias => return error.UnnormalizedClosureExpectation,
+        else => &.{},
     } else &.{};
     if (expected.len != 0 and expected.len != x.params.len + 1) return c.fault(e, .mismatched_types, .err, hint.?);
     const args = try c.a.alloc(ty.Arg, x.params.len + 1);
@@ -193,7 +204,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     _ = try c.expr(x.body, c.output);
     args[x.params.len] = .of(.ty, c.output);
     const sig = try c.ts.make(.{ .sig = .{ .tys = try c.ts.list(args), .flags = .{}, .abi = .empty } });
-    var out: t.Closure = .{ .def = x.def, .kind = .fn_, .signature = .{ .regions = 0, .sig = sig }, .captures = &.{} };
+    var out: t.Closure = .{ .def = x.def, .kind = .fn_, .signature = .{ .regions = regions, .sig = sig }, .captures = &.{} };
     try capture(c, &scope, x, &out);
     const result = try @import("coroutine.zig").resultType(c, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
