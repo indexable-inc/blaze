@@ -39,6 +39,8 @@ const Pending = struct {
 const deep = 256;
 /// A call that waits for its batch, and where its answer goes.
 const Queued = struct { snapshot: Snapshot, ctx: Context, call: proc.Call };
+/// An import of one word.
+const Reexport = struct { snapshot: Snapshot, scope: Def, name: Symbol, use: u32, textual: ?Def };
 const Shadow = struct { name: Symbol, previous: ?Def };
 
 pub fn run(c: *Crate, p: Place, items: tree.List) !void {
@@ -89,6 +91,7 @@ fn solve(w: *Walk) anyerror!void {
     const c = w.c;
     var guard_rounds: u32 = 0;
     while (true) {
+        try w.reexport();
         try c.table.solve();
         if (w.prelude) |at| {
             if (c.table.imported(at)) |r| if (r.res == .def) {
@@ -213,6 +216,10 @@ const Walk = struct {
     /// Items with derives in front of the macro that replaced them.
     replaced: List(replaced.Item) = .empty,
     changes: List(Shadow) = .empty,
+    /// A call before them can still give the macro that they name.
+    reexports: List(Reexport) = .empty,
+    /// How many macros calls had given when `reexports` was last looked up.
+    seen: u32 = 0,
 
     fn lookup(w: *Walk, name: Symbol) ?Def {
         return w.c.atSite(w.boundary, name, w.c.current);
@@ -516,11 +523,26 @@ const Walk = struct {
         } else {
             var request: @import("imports.zig").Use = .{ .scope = scope, .root = root, .path = path, .global = absolute, .glob = u.kind == .glob, .alias = if (u.rename.unwrap()) |tok| try c.hygienic(scope, p, tok) else try w.imported(scope, p, u), .vis = vis, .place = p, .token = t.token(p.node) };
             if (!absolute and !request.glob and path.len == 1) {
-                if (w.lookup(path[0])) |d| {
-                    request.textual = .{ .def = d, .vis = if (c.metadata.items[d.index].macro_export) .public else .{ .restricted = c.table.root } };
-                }
+                const textual = w.lookup(path[0]);
+                if (textual) |d| request.textual = exported(c, d);
+                try w.reexports.append(c.work, .{ .snapshot = c.current, .scope = scope, .name = path[0], .use = @intCast(c.table.uses.items.len), .textual = textual });
             }
             try c.table.add(request);
+        }
+    }
+    fn exported(c: *const Crate, d: Def) @import("imports.zig").Binding {
+        return .{ .def = d, .vis = if (c.metadata.items[d.index].macro_export) .public else .{ .restricted = c.table.root } };
+    }
+    /// Gives the imports the macros that calls made since the last look.
+    fn reexport(w: *Walk) !void {
+        const c = w.c;
+        if (w.seen == c.emitted.added) return;
+        w.seen = c.emitted.added;
+        for (w.reexports.items) |*r| {
+            const d = c.emitted.lookup(c, r.scope, r.name, r.snapshot, r.textual) orelse continue;
+            if (r.textual == d) continue;
+            r.textual = d;
+            try c.table.emitted(r.use, exported(c, d));
         }
     }
     /// What an import without `as` binds, where that is not its last word.

@@ -11,6 +11,7 @@ const Key = struct { scope: Def, name: ids.Symbol };
 
 pub const Emitted = struct {
     names: IdMap(Key, std.ArrayList(Def)) = .empty,
+    added: u32 = 0,
 
     fn earlier(c: *const Crate, left: Snapshot, right: Snapshot) bool {
         var a = left;
@@ -28,6 +29,7 @@ pub const Emitted = struct {
     }
 
     pub fn add(self: *Emitted, c: *Crate, start: Def, name: ids.Symbol, d: Def) !void {
+        self.added += 1;
         var scope = start;
         while (true) {
             const slot = try self.names.getOrPut(c.a, .{ .scope = scope, .name = name });
@@ -369,6 +371,10 @@ test "rust.builtin delayed macro definitions respect invocation order, module bo
         .{ provider ++ "mod child {crate::factory::provide!();} fn sibling()->u32{fresh!()}", 1 },
         .{ provider ++ "#[macro_use] mod child {crate::factory::provide!();} fn sibling()->u32{fresh!()}", 0 },
         .{ provider ++ "factory::hidden!(); fn read()->u32{fresh!()}", 1 },
+        // An import in front of the call that makes the macro, and in a module before it.
+        .{ provider ++ "mod early {use crate::late::fresh; fn read()->u32{fresh!()}} mod late {crate::factory::provide!(); pub(crate) use fresh;} fn read()->u32{late::fresh!()}", 0 },
+        .{ provider ++ "macro_rules! fresh{(old)=>{6}} mod late {crate::factory::provide!(); pub(crate) use fresh;} fn read()->u32{late::fresh!()}", 0 },
+        .{ provider ++ "mod late {macro_rules! fresh{(old)=>{6}} pub(crate) use fresh; crate::factory::provide!();} fn read()->u32{late::fresh!(old)}", 0 },
         .{ provider ++ "factory::provide!(); macro_rules! fresh{(later)=>{6}} fn read()->u32{fresh!(later)}", 0 },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

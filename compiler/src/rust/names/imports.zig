@@ -52,7 +52,7 @@ const Module = struct {
     globs: List(u32) = .empty,
 };
 const Prim = @import("defs.zig").Prim;
-const Binding = struct {
+pub const Binding = struct {
     fn res(b: Binding) defs.Res {
         if (b.primitive) |p| return .{ .prim = p };
         return .{ .def = b.def };
@@ -237,6 +237,12 @@ pub const Table = struct {
             kept.alias = try sym(t.symbols, std.fmt.bufPrint(&buf, "_#{d}.{d}", .{ t.root.raw(), id }) catch unreachable);
         }
         try t.uses.append(t.a, .{ .use = kept });
+        try t.enqueue(id);
+    }
+
+    /// A macro in textual order in front of the import became known after it was read.
+    pub fn emitted(t: *Table, id: u32, textual: Binding) !void {
+        t.uses.items[id].use.textual = textual;
         try t.enqueue(id);
     }
 
