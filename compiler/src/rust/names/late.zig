@@ -3,6 +3,7 @@ const std = @import("std");
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const d = @import("defs.zig");
+const collect = @import("collect.zig");
 const Crate = @import("crate.zig").Crate;
 const A = std.mem.Allocator;
 const Index = tree.Index;
@@ -26,7 +27,7 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
     try w.visit(row.place.node);
 }
 
-const Space = enum { local, label, lifetime };
+const Space = enum { local, label, lifetime, macro };
 const Key = struct { name: ids.Symbol, context: ids.Context, space: Space };
 const Entry = struct { key: Key, res: Res, prev: ?usize, label_scope: u32, region: usize = 0 };
 const Region = struct {
@@ -241,13 +242,18 @@ const Walk = struct {
     }
     fn expansion(w: *Walk, n: Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) anyerror!void {
         if (w.recursion >= 128) return w.c.fault(w.at, .recursion_limit, "macro call");
-        if (w.c.output(w.at) == null) try @import("collect.zig").expandBody(w.c, w.owner, w.at, n, args, kind);
+        if (w.c.output(w.at) == null) {
+            const p = w.ast().as(.path, n);
+            const key_ = if (p.segments.len == 1) w.key(w.ast().token(w.ast().list(p.segments)[0]), .macro) else null;
+            const local = if (key_) |k| if (w.heads.get(k)) |i| w.stack.items[i].res.def else null else null;
+            try collect.expandBody(w.c, w.owner, local, w.at, n, args, kind);
+        }
         const stmt = kind == .stmts;
         if (w.c.output(w.at)) |out| {
             const prev = w.at;
             defer w.at = prev;
             w.at = out;
-            if (stmt and w.ast().tag(out.node) == .block) return w.many(w.ast().as(.block, out.node).stmts);
+            if (stmt and w.ast().tag(out.node) == .block) return w.statements(w.ast().as(.block, out.node).stmts);
             return w.visit(out.node);
         }
     }
@@ -280,28 +286,19 @@ const Walk = struct {
         return false;
     }
 
-    fn foreignItems(w: *Walk, list: tree.List) !void {
-        const c = w.c;
-        const vis: d.Visibility = .{ .restricted = c.scope(w.owner) };
-        for (0..list.len) |i| {
-            const n = w.ast().list(list)[i];
-            if (w.ast().tag(n) != .item_foreign_mod) continue;
-            const block = w.ast().as(.item_foreign_mod, n);
-            const p = Place{ .buffer = w.at.buffer, .node = n };
-            const meta = try @import("attrs.zig").read(c, p, block.attrs) orelse continue;
-            const parent = try c.add(.{ .kind = .foreign_mod, .place = p, .name = .empty, .vis = vis, .parent = w.owner }, meta);
-            for (0..block.items.len) |j| {
-                const child = w.ast().list(block.items)[j];
-                const at = Place{ .buffer = p.buffer, .node = child };
-                switch (w.ast().get(child)) {
-                    inline .item_fn, .item_static => |x, tag| {
-                        const m = try @import("attrs.zig").read(c, at, x.attrs) orelse continue;
-                        const name = c.symbol(at, x.name);
-                        const def = try c.add(.{ .kind = if (tag == .item_fn) .fn_ else .static, .place = at, .name = name, .parent = parent, .vis = vis }, m);
-                        if (tag == .item_fn and x.generics != .none) try c.fault(at, .gap, "generic block foreign function");
-                        try w.push(w.key(x.name, .local), .{ .def = def });
-                    },
-                    else => try c.fault(at, .gap, "block foreign member"),
+    fn statements(w: *Walk, list: tree.List) anyerror!void {
+        const b = w.at.buffer;
+        w.owner = try collect.block(w.c, w.owner, w.at, list);
+        for (w.ast().list(list)) |n| {
+            const tag = w.ast().tag(n);
+            if (!collect.declaration(tag)) {
+                try w.visit(n);
+            } else if (tag == .item_macro_rules) {
+                // Unlike items, textual macros are visible only after their definition.
+                const p: Place = .{ .buffer = b, .node = n };
+                if (w.c.owners.get(p)) |d_| {
+                    const name = w.ast().as(.item_macro_rules, n).name;
+                    try w.push(w.key(name, .macro), .{ .def = d_ });
                 }
             }
         }
@@ -509,11 +506,10 @@ const Walk = struct {
             .block => |p| {
                 defer w.restore(checkpoint);
                 try w.label(p.label, true);
-                try w.foreignItems(p.stmts);
-                for (0..p.stmts.len) |i| {
-                    const child = w.ast().list(p.stmts)[i];
-                    if (w.ast().tag(child) != .item_foreign_mod) try w.visit(child);
-                }
+                const owner = w.owner;
+                defer w.owner = owner;
+                if (w.enclosing == null) w.enclosing = owner;
+                try w.statements(p.stmts);
             },
             .arg_const => |p| try w.constant(p.value),
             inline .ty_typeof, .pat_lit, .stmt_expr, .expr_unary, .expr_borrow, .expr_field, .expr_try, .expr_await, .expr_return, .expr_yield, .expr_become, .expr_yeet, .expr_struct_field, .expr_paren, .expr_attrs => |p| try w.visit(p.value),

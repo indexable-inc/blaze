@@ -74,23 +74,35 @@ pub const Crate = struct {
     traits: Map(Def, []const Def) = .empty,
     foreign: Map(ids.Crate, *const Crate) = .empty,
     matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
-    history: Map(Symbol, List(Change)) = .empty,
+    history: Map(Key, List(Change)) = .empty,
     contexts: List(Def) = .empty,
 
     pub const Arm = struct { def: Def, at: u32 };
     const Change = struct { pos: usize, def: ?Def };
-    pub fn mark(c: *Crate, name: Symbol, d: ?Def) !void {
-        const e = try c.history.getOrPut(c.a, name);
+    pub fn mark(c: *Crate, boundary: Def, name: Symbol, d: ?Def) !void {
+        const e = try c.history.getOrPut(c.a, .{ .owner = boundary, .name = name });
         if (!e.found_existing) e.value_ptr.* = .empty;
         try e.value_ptr.append(c.a, .{ .pos = c.rows.len, .def = d });
     }
     pub fn textual(c: *const Crate, owner: Def, name: Symbol) ?Def {
-        const events = (c.history.get(name) orelse return null).items;
+        var pos = owner;
+        var scope_id = c.scope(owner);
+        while (scope_id != c.table.root) {
+            if (c.row(scope_id).name == .empty) {
+                if (c.previous(scope_id, pos, name)) |d| return d;
+                pos = c.row(scope_id).parent;
+            }
+            scope_id = c.scope(c.row(scope_id).parent);
+        }
+        return c.previous(.none, pos, name);
+    }
+    fn previous(c: *const Crate, boundary: Def, pos: Def, name: Symbol) ?Def {
+        const events = (c.history.get(.{ .owner = boundary, .name = name }) orelse return null).items;
         var lo: usize = 0;
         var hi = events.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            if (events[mid].pos <= owner.index) lo = mid + 1 else hi = mid;
+            if (events[mid].pos <= pos.index) lo = mid + 1 else hi = mid;
         }
         return if (lo == 0) null else events[lo - 1].def;
     }
@@ -175,6 +187,11 @@ pub const Crate = struct {
     }
     pub fn candidate(c: *const Crate, owner: Def, name: Symbol, ns: defs.Namespace) ?defs.Res {
         var d = owner;
+        // A body can still name its generics. An item declared inside it cannot.
+        while (c.row(d).kind == .module and c.row(d).name == .empty and d != c.table.root) {
+            if (c.table.blockBinding(d, ns, name)) return if (c.table.resolve(d, ns, &.{name}, false)) |r| r.res else null;
+            d = c.row(d).parent;
+        }
         while (c.row(d).kind != .module) : (d = c.row(d).parent) {
             if (c.params.get(.{ .owner = d, .name = name })) |param| {
                 if ((c.row(param).kind == .param_const) == (ns == .values)) return .{ .def = param };
@@ -256,13 +273,12 @@ pub const Crate = struct {
         return p;
     }
     fn finish(c: *Crate) !void {
+        // Blocks add definitions and imports while their bodies are walked.
+        var next: usize = 0;
+        while (next < c.rows.len) : (next += 1) try @import("late.zig").resolve(c.a, c, try Def.init(c.options.id, @intCast(next)));
         try c.table.finish();
         for (c.table.uses.items) |u| try c.record(u.use.place, c.table.imported(u.use.place).?);
         try c.issues.appendSlice(c.a, c.table.faults.items);
-        // A block can declare foreign items. Freeze the child ranges only
-        // once their signatures have joined the same queue.
-        var next: usize = 0;
-        while (next < c.rows.len) : (next += 1) try @import("late.zig").resolve(c.a, c, try Def.init(c.options.id, @intCast(next)));
         c.ranges = try c.a.alloc(Slice, c.rows.len);
         @memset(c.ranges, .{});
         c.edges = try c.a.alloc(Def, c.rows.len - 1);
@@ -281,11 +297,25 @@ pub const Crate = struct {
                     const res = c.table.resolve(d, .types, &.{key.name}, false) orelse continue;
                     if (res.res == .def and c.row(res.res.def).kind == .trait) try traits_list.append(c.a, res.res.def);
                 }
-                if (c.table.prelude) |prelude| for (c.table.names(prelude)) |key| {
-                    if (key.ns != .types) continue;
-                    const res = c.lookup(prelude, .types, key.name) orelse continue;
-                    if (c.row(res.def).kind == .trait and std.mem.indexOfScalar(Def, traits_list.items, res.def) == null) try traits_list.append(c.a, res.def);
-                };
+                if (i != 0 and c.rows.items(.name)[i] == .empty) {
+                    const inherited = c.traits.get(c.scope(parents[i])).?;
+                    if (traits_list.items.len == 0) {
+                        try c.traits.put(c.a, d, inherited);
+                        continue;
+                    }
+                    var seen: Map(Def, void) = .empty;
+                    defer seen.deinit(c.a);
+                    for (traits_list.items) |item| try seen.put(c.a, item, {});
+                    for (inherited) |item| if (!seen.contains(item)) {
+                        try traits_list.append(c.a, item);
+                    };
+                } else if (c.table.prelude) |prelude| {
+                    for (c.table.names(prelude)) |key| {
+                        if (key.ns != .types) continue;
+                        const res = c.lookup(prelude, .types, key.name) orelse continue;
+                        if (c.row(res.def).kind == .trait and std.mem.indexOfScalar(Def, traits_list.items, res.def) == null) try traits_list.append(c.a, res.def);
+                    }
+                }
                 try c.traits.put(c.a, d, traits_list.items);
             }
         }
@@ -426,4 +456,38 @@ test "rust.names builtin dispatch uses declared keys and ignores local shadows" 
         }
     }
     try std.testing.expect(seen);
+}
+
+test "rust.names block items hoist, preserve generic and module scope and stay private" {
+    const fixture = struct {
+        fn read(_: A, _: Str) anyerror!Str {
+            return
+            \\mod outer {
+            \\    pub struct A;
+            \\    fn f<T>(x: T) {
+            \\        let y: T = x;
+            \\        let k: Local = build(self::A);
+            \\        struct Local(Alias);
+            \\        use self::A as Alias;
+            \\        macro_rules! make { () => { Local(A) } }
+            \\        fn build(_: Alias) -> Local { make!() }
+            \\        { const N: u8 = 1; let n = N; let z = make!(); }
+            \\        extern "C" { fn run(a: Alias); }
+            \\        unsafe { run(A); }
+            \\    }
+            \\}
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(Symbols);
+    try syms.init(a);
+    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2021 });
+    for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
+    try std.testing.expectEqual(0, c.faults().len);
+    const outer = c.table.resolve(c.table.root, .types, &.{try c.intern("outer")}, false).?.res.def;
+    try std.testing.expect(c.table.resolve(outer, .types, &.{try c.intern("Local")}, false) == null);
+    try std.testing.expectEqual(3, c.sources().len);
 }

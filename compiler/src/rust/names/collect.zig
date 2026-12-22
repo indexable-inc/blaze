@@ -24,6 +24,11 @@ pub fn run(c: *Crate, p: Place, items: tree.List) !void {
     var w: Walk = .{ .c = c };
     const root = c.table.root;
     try w.list(.{ .parent = root, .scope = root, .dir = Dir.root(c.options.file) }, p.buffer, items);
+    try settle(&w);
+}
+
+fn settle(w: *Walk) anyerror!void {
+    const c = w.c;
     while (true) {
         try c.table.solve();
         if (w.prelude) |at| {
@@ -49,7 +54,43 @@ pub fn run(c: *Crate, p: Place, items: tree.List) !void {
         try c.fault(call.place, .gap, c.text(call.segments[call.segments.len - 1]));
     };
 }
+pub fn declaration(tag: tree.Tag) bool {
+    return switch (tag) {
+        .stmt_let, .stmt_expr, .stmt_empty, .stmt_macro, .item_macro_call => false,
+        else => true,
+    };
+}
+
+pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List) !Def {
+    const buf = at.buffer;
+    for (c.ast(buf).list(list)) |n| {
+        if (declaration(c.ast(buf).tag(n))) break;
+    } else return owner;
+    // A macro can emit another function containing the same invocation.
+    // The late queue resets its walk depth at each function.
+    var depth: u32 = 0;
+    var source = buf;
+    while (c.sources()[@backingInt(source)].from == .call) : (depth += 1) {
+        if (depth >= 128) {
+            try c.fault(at, .recursion_limit, "block item expansion");
+            return owner;
+        }
+        source = c.sources()[@backingInt(source)].from.call.buffer;
+    }
+    const outer = c.scope(owner);
+    const d = try c.add(.{ .kind = .module, .name = .empty, .parent = owner, .place = at, .vis = .{ .restricted = outer } }, .{});
+    try c.table.block(d, outer);
+    const ctx: Context = .{ .parent = d, .scope = d, .dir = Dir.root(c.sources()[@backingInt(source)].from.file) };
+    var w: Walk = .{ .c = c, .boundary = d };
+    for (c.ast(buf).list(list)) |n| {
+        if (declaration(c.ast(buf).tag(n))) try w.item(ctx, .{ .buffer = buf, .node = n });
+    }
+    try settle(&w);
+    return d;
+}
+
 const Walk = struct {
+    boundary: Def = .none,
     c: *Crate,
     prelude: ?Place = null,
     pending: List(?Pending) = .empty,
@@ -163,7 +204,7 @@ const Walk = struct {
                 if (node == .item_macro) try c.table.define(scope, .macros, name, d, vis) else {
                     try w.changes.append(c.a, .{ .name = name, .previous = w.textual.get(name) });
                     try w.textual.put(c.a, name, d);
-                    try c.mark(name, d);
+                    try c.mark(w.boundary, name, d);
                     if (m.macro_export) try c.table.define(c.table.root, .macros, name, d, .public);
                 }
             },
@@ -200,7 +241,7 @@ const Walk = struct {
                 } else try w.list(sub, p.buffer, x.items);
                 if (!m.macro_use) while (w.changes.items.len > mark) {
                     const change = w.changes.pop().?;
-                    try c.mark(change.name, change.previous);
+                    try c.mark(w.boundary, change.name, change.previous);
                     if (change.previous) |prev| try w.textual.put(c.a, change.name, prev) else _ = w.textual.remove(change.name);
                 };
             },
@@ -322,7 +363,7 @@ fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import(".
     return error.NoRuleMatched;
 }
 
-pub fn expandBody(c: *Crate, owner: Def, p: Place, n: tree.Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) !void {
+pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) !void {
     const t = c.ast(p.buffer);
     const path = Place{ .buffer = p.buffer, .node = n };
     const q = t.as(.path, n);
@@ -330,7 +371,7 @@ pub fn expandBody(c: *Crate, owner: Def, p: Place, n: tree.Index, args: tree.Ran
     var small: [16]Symbol = undefined;
     const seg = c.segments(path, if (q.segments.len <= small.len) &small else try c.a.alloc(Symbol, q.segments.len));
     const tokens = c.proc(p) orelse blk: {
-        var target: ?Def = if (seg.len == 1 and q.global == .no) c.textual(owner, seg[0]) else null;
+        var target: ?Def = if (seg.len == 1 and q.global == .no) local orelse c.textual(owner, seg[0]) else null;
         if (target == null) {
             if (c.table.resolve(c.scope(owner), .macros, seg, q.global == .yes)) |r| {
                 if (r.unresolved == 0) target = r.res.def;
@@ -341,7 +382,7 @@ pub fn expandBody(c: *Crate, owner: Def, p: Place, n: tree.Index, args: tree.Ran
             return c.fault(p, .gap, c.text(seg[seg.len - 1]));
         };
         try c.record(path, .{ .res = .{ .def = d } });
-        break :blk try checked(c, d, p, args, c.scope(owner)) orelse return;
+        break :blk try checked(c, d, p, args, c.table.enclosingModule(c.scope(owner))) orelse return;
     };
     const v = tt.index(c.a, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
     _ = try c.parse(v, "", .{ .call = p }, kind);

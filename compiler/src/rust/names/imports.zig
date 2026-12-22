@@ -28,6 +28,7 @@ pub const Use = struct {
 pub const Key = struct { scope: Def, ns: Ns, name: Symbol };
 const Module = struct {
     parent: Def = .none,
+    block: bool = false,
     keys: List(Key) = .empty,
     globs: List(u32) = .empty,
 };
@@ -111,6 +112,26 @@ pub const Table = struct {
 
     pub fn module(t: *Table, def: Def, parent: Def) !void {
         (try t.ensureModule(def)).parent = parent;
+    }
+
+    pub fn block(t: *Table, def: Def, parent: Def) !void {
+        const m = try t.ensureModule(def);
+        m.parent = parent;
+        m.block = true;
+    }
+
+    pub fn enclosingModule(t: *const Table, def: Def) Def {
+        var scope = def;
+        while (t.home(scope).modules.get(scope)) |m| {
+            if (!m.block) break;
+            scope = m.parent;
+        }
+        return scope;
+    }
+
+    pub fn blockBinding(t: *const Table, def: Def, ns: Ns, name: Symbol) bool {
+        const slot = t.slots.get(.{ .scope = def, .ns = ns, .name = name }) orelse return false;
+        return slot.winner != null;
     }
 
     fn ensureModule(t: *Table, def: Def) !*Module {
@@ -274,9 +295,10 @@ pub const Table = struct {
             i = 1;
         } else if (first == t.self_kw or first == t.super_kw) {
             lexical = false;
+            scope = t.enclosingModule(scope);
             if (first == t.self_kw) i = 1;
             while (i < q.path.len and q.path[i] == t.super_kw) : (i += 1) {
-                scope = (t.modules.get(scope) orelse return .{}).parent;
+                scope = t.enclosingModule((t.home(scope).modules.get(scope) orelse return .{}).parent);
                 if (scope == Def.none) return .{};
             }
         } else if (old and (q.use != null or q.global)) {
@@ -288,6 +310,12 @@ pub const Table = struct {
             const ns = if (i + 1 == q.path.len) q.ns else Ns.types;
             var key: Key = .{ .scope = scope, .ns = ns, .name = q.path[i] };
             var result = try t.read(key, q.use);
+            while (result == null and lexical and i == 0) {
+                const m = t.home(key.scope).modules.get(key.scope) orelse break;
+                if (!m.block) break;
+                key.scope = m.parent;
+                result = try t.read(key, q.use);
+            }
             if (result == null and lexical and i == 0 and !old and ns == .types) {
                 key.scope = .none;
                 result = try t.read(key, q.use);
