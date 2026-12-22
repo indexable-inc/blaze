@@ -319,7 +319,7 @@ const Rig = struct {
         // Each can wait for an answer of another.
         try t.expectEqual(rig.lanes, db.memo.waiting.items.len);
         const at: ?verdicts.At = if (keeping) .{ .home = rig.root, .base = place.key } else null;
-        const report = try verdicts.judge(mem, t.allocator, t.io, db, try p.crates(mem), &p.plan, p.keys, at, if (keeping) &program.own else null, .{ .pool = rig.pool }, .flow);
+        const report = try verdicts.judge(mem, t.allocator, t.io, db, try p.crates(mem), &p.plan, p.keys, at, if (keeping) &program.own else null, .{ .pool = rig.pool }, .flow, null);
         var out: std.Io.Writer.Allocating = .init(a);
         try @import("report.zig").write(mem, &out.writer, rig.root, "app", report);
         const bodies = db.memo.bodies.load(.monotonic);
