@@ -1,0 +1,322 @@
+//! What a score knows of every function: on each rung it is ok, or a row says why not.
+//! Ok is a hash of the item's stable path (keys.zig), since there are a million of them. A row keeps its text.
+const std = @import("std");
+const rust = @import("../rust/mod.zig");
+const Rung = @import("mod.zig").Rung;
+const State = rust.state.State;
+const Io = std.Io;
+const A = std.mem.Allocator;
+const S = []const u8;
+
+/// Why an item is not ok on a rung. `blocked` is no state of its own: an earlier rung, or
+/// something the item uses, already has the gap or the error.
+pub const Mark = enum(u8) {
+    gap,
+    wrong,
+    blocked,
+
+    pub fn of(state: State) Mark {
+        return switch (state) {
+            .gap => .gap,
+            .wrong => .wrong,
+        };
+    }
+};
+
+pub const Row = struct {
+    key: u64,
+    rung: Rung,
+    mark: Mark,
+    /// Empty when the row is about the whole crate or a file.
+    path: S = "",
+    reason: S,
+    /// Relative to the root's directory when the file is inside it.
+    file: S = "",
+    line: u32 = 0,
+    /// The source line, and the types that disagree.
+    detail: S = "",
+    /// How many units it stands for: the code rung counts instances.
+    n: u32 = 1,
+
+    fn less(_: void, x: Row, y: Row) bool {
+        if (x.rung != y.rung) return @backingInt(x.rung) < @backingInt(y.rung);
+        switch (std.mem.order(u8, x.path, y.path)) {
+            .lt => return true,
+            .gt => return false,
+            .eq => {},
+        }
+        if (x.key != y.key) return x.key < y.key;
+        if (x.mark != y.mark) return rank(x.mark) < rank(y.mark);
+        return std.mem.lessThan(u8, x.reason, y.reason);
+    }
+    fn rank(m: Mark) u8 {
+        return switch (m) {
+            .wrong => 0,
+            .gap => 1,
+            .blocked => 2,
+        };
+    }
+
+    pub fn print(r: Row, w: *Io.Writer) !void {
+        try w.print("{t} {t} {s}", .{ r.mark, r.rung, r.reason });
+        try r.place(w);
+        try w.writeByte('\n');
+    }
+
+    pub fn place(r: Row, w: *Io.Writer) !void {
+        if (r.path.len != 0) try w.print("  {s}", .{r.path});
+        if (r.file.len != 0) try w.print("  {s}:{d}", .{ r.file, r.line });
+        if (r.detail.len != 0) try w.print(": {s}", .{r.detail});
+    }
+};
+
+pub const Rows = struct {
+    ok: std.EnumArray(Rung, std.ArrayList(u64)) = .initFill(.empty),
+    bad: std.ArrayList(Row) = .empty,
+
+    pub fn copy(r: *Rows, a: A, part: *const Rows) !void {
+        for (&r.ok.values, part.ok.values) |*to, from| try to.appendSlice(a, from.items);
+        try r.bad.ensureUnusedCapacity(a, part.bad.items.len);
+        for (part.bad.items) |row| {
+            var own = row;
+            inline for (.{ "path", "reason", "file", "detail" }) |f| @field(own, f) = try a.dupe(u8, @field(row, f));
+            r.bad.appendAssumeCapacity(own);
+        }
+    }
+
+    /// Order does not depend on which lane found what. One row stays per item, or per reason on
+    /// the code rung, and an item with a row is not ok.
+    pub fn settle(r: *Rows, scratch: A) !void {
+        std.mem.sortUnstable(Row, r.bad.items, {}, Row.less);
+        var failing: std.AutoHashMapUnmanaged(struct { rung: Rung, key: u64 }, void) = .empty;
+        defer failing.deinit(scratch);
+        var kept: usize = 0;
+        for (r.bad.items) |row| {
+            try failing.put(scratch, .{ .rung = row.rung, .key = row.key }, {});
+            if (kept != 0) {
+                const last = &r.bad.items[kept - 1];
+                if (last.rung == row.rung and last.key == row.key) {
+                    const same = std.mem.eql(u8, last.reason, row.reason);
+                    if (same and (row.rung == .code or row.path.len == 0)) last.n += row.n;
+                    if (same or row.rung != .code) continue;
+                }
+            }
+            r.bad.items[kept] = row;
+            kept += 1;
+        }
+        r.bad.shrinkRetainingCapacity(kept);
+        for (&r.ok.values, 0..) |*ok, i| {
+            std.mem.sortUnstable(u64, ok.items, {}, std.sort.asc(u64));
+            var last: ?u64 = null;
+            var n: usize = 0;
+            for (ok.items) |key| {
+                if (last == key) continue;
+                last = key;
+                if (failing.contains(.{ .rung = @fromBackingInt(@as(@typeInfo(Rung).@"enum".tag_type, @intCast(i))), .key = key })) continue;
+                ok.items[n] = key;
+                n += 1;
+            }
+            ok.shrinkRetainingCapacity(n);
+        }
+    }
+
+    pub fn has(r: *const Rows, rung: Rung, key: u64) bool {
+        const keys = r.ok.getPtrConst(rung).items;
+        const i = std.sort.lowerBound(u64, keys, key, struct {
+            fn order(want: u64, x: u64) std.math.Order {
+                return std.math.order(want, x);
+            }
+        }.order);
+        return i < keys.len and keys[i] == key;
+    }
+};
+
+pub const Group = enum(u8) { sysroot, corpus };
+
+pub const Cell = struct {
+    measured: bool = false,
+    done: u64 = 0,
+    total: u64 = 0,
+    ns: u64 = 0,
+};
+
+pub const Root = struct {
+    /// What `blaze-ladder DIR --rung=R` takes to measure it alone.
+    dir: S,
+    cells: std.EnumArray(Rung, Cell) = .initFill(.{}),
+    rows: Rows = .{},
+
+    /// The names rung is the first that needs the whole crate.
+    pub fn loads(r: *const Root) bool {
+        return r.cells.getPtrConst(.names).measured;
+    }
+
+    pub fn clean(r: *const Root, rung: Rung) bool {
+        const c = r.cells.get(rung);
+        if (!c.measured or c.done != c.total) return false;
+        for (r.rows.bad.items) |row| if (row.rung == rung) return false;
+        return true;
+    }
+};
+
+pub const Roots = std.StringArrayHashMapUnmanaged(Root);
+pub const Table = std.EnumArray(Group, Roots);
+
+/// Layout: head, strings (length, bytes), roots. A row names its strings by number.
+const magic = "blaze ledger 1\n";
+
+const Pool = struct {
+    a: A,
+    map: std.StringArrayHashMapUnmanaged(void) = .empty,
+
+    fn id(p: *Pool, s: S) !u32 {
+        return @intCast((try p.map.getOrPut(p.a, s)).index);
+    }
+};
+
+const texts = .{ "path", "reason", "file", "detail" };
+
+pub fn write(a: A, w: *Io.Writer, table: *const Table) !void {
+    var strings: Pool = .{ .a = a };
+    for (&table.values) |*roots| for (roots.keys(), roots.values()) |name, *root| {
+        _ = try strings.id(name);
+        _ = try strings.id(root.dir);
+        for (root.rows.bad.items) |row| inline for (texts) |f| {
+            _ = try strings.id(@field(row, f));
+        };
+    };
+    try w.writeAll(magic);
+    try w.writeInt(u32, @intCast(strings.map.count()), .little);
+    for (strings.map.keys()) |s| {
+        try w.writeInt(u32, @intCast(s.len), .little);
+        try w.writeAll(s);
+    }
+    for (&table.values) |*roots| {
+        try w.writeInt(u32, @intCast(roots.count()), .little);
+        for (roots.keys(), roots.values()) |name, *root| {
+            try w.writeInt(u32, try strings.id(name), .little);
+            try w.writeInt(u32, try strings.id(root.dir), .little);
+            for (root.cells.values) |c| {
+                try w.writeByte(@intFromBool(c.measured));
+                inline for (.{ c.done, c.total, c.ns }) |n| try w.writeInt(u64, n, .little);
+            }
+            for (&root.rows.ok.values) |*ok| {
+                try w.writeInt(u32, @intCast(ok.items.len), .little);
+                for (ok.items) |key| try w.writeInt(u64, key, .little);
+            }
+            try w.writeInt(u32, @intCast(root.rows.bad.items.len), .little);
+            for (root.rows.bad.items) |row| {
+                try w.writeInt(u64, row.key, .little);
+                try w.writeByte(@backingInt(row.rung));
+                try w.writeByte(@backingInt(row.mark));
+                try w.writeInt(u32, row.line, .little);
+                try w.writeInt(u32, row.n, .little);
+                inline for (texts) |f| try w.writeInt(u32, try strings.id(@field(row, f)), .little);
+            }
+        }
+    }
+}
+
+const Input = struct {
+    bytes: S,
+
+    fn take(i: *Input, n: usize) !S {
+        if (n > i.bytes.len) return error.InvalidLedger;
+        defer i.bytes = i.bytes[n..];
+        return i.bytes[0..n];
+    }
+    fn int(i: *Input, comptime T: type) !T {
+        return std.mem.readInt(T, (try i.take(@sizeOf(T)))[0..@sizeOf(T)], .little);
+    }
+    /// How many follow, each of at least `size` bytes, so a broken file cannot ask for the world.
+    fn count(i: *Input, size: usize) !u32 {
+        const n = try i.int(u32);
+        if (n > i.bytes.len / size) return error.InvalidLedger;
+        return n;
+    }
+    fn text(i: *Input, strings: []const S) !S {
+        const n = try i.int(u32);
+        return if (n < strings.len) strings[n] else error.InvalidLedger;
+    }
+};
+
+pub fn parse(a: A, bytes: S) !Table {
+    if (!std.mem.startsWith(u8, bytes, magic)) return error.InvalidLedger;
+    var in: Input = .{ .bytes = bytes[magic.len..] };
+    const strings = try a.alloc(S, try in.count(4));
+    for (strings) |*s| s.* = try in.take(try in.int(u32));
+    var table: Table = .initFill(.empty);
+    for (&table.values) |*roots| {
+        for (0..try in.count(8)) |_| {
+            const slot = try roots.getOrPut(a, try in.text(strings));
+            if (slot.found_existing) return error.InvalidLedger;
+            const root = slot.value_ptr;
+            root.* = .{ .dir = try in.text(strings) };
+            for (&root.cells.values) |*c| c.* = .{ .measured = try in.int(u8) != 0, .done = try in.int(u64), .total = try in.int(u64), .ns = try in.int(u64) };
+            for (&root.rows.ok.values) |*ok| {
+                const keys = try a.alloc(u64, try in.count(8));
+                for (keys) |*key| key.* = try in.int(u64);
+                ok.* = .fromOwnedSlice(keys);
+            }
+            const rows = try a.alloc(Row, try in.count(34));
+            for (rows) |*row| {
+                row.* = .{
+                    .key = try in.int(u64),
+                    .rung = std.enums.fromInt(Rung, try in.int(u8)) orelse return error.InvalidLedger,
+                    .mark = std.enums.fromInt(Mark, try in.int(u8)) orelse return error.InvalidLedger,
+                    .line = try in.int(u32),
+                    .n = try in.int(u32),
+                    .reason = "",
+                };
+                inline for (texts) |f| @field(row, f) = try in.text(strings);
+            }
+            root.rows.bad = .fromOwnedSlice(rows);
+        }
+    }
+    if (in.bytes.len != 0) return error.InvalidLedger;
+    return table;
+}
+
+pub fn load(a: A, io: Io, file: S) !Table {
+    return parse(a, try Io.Dir.cwd().readFileAlloc(io, file, a, .limited(1 << 30)));
+}
+
+pub fn save(a: A, io: Io, file: S, table: *const Table) !void {
+    var output = try Io.Dir.cwd().createFileAtomic(io, file, .{ .replace = true });
+    defer output.deinit(io);
+    var buf: [1 << 16]u8 = undefined;
+    var writer = output.file.writer(io, &buf);
+    try write(a, &writer.interface, table);
+    try writer.interface.flush();
+    try output.replace(io);
+}
+
+test "rust.session ledger settles one row per item and survives its file" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var table: Table = .initFill(.empty);
+    var rows: Rows = .{};
+    try rows.ok.getPtr(.bodies).appendSlice(a, &.{ 9, 3, 7, 3 });
+    for ([_]Row{
+        .{ .key = 7, .rung = .bodies, .mark = .blocked, .path = "c::f", .reason = "Reported" },
+        .{ .key = 7, .rung = .bodies, .mark = .wrong, .path = "c::f", .reason = "mismatched_types", .file = "src/lib.rs", .line = 4 },
+        .{ .key = 1, .rung = .code, .mark = .gap, .path = "c::g", .reason = "GapAsm" },
+        .{ .key = 1, .rung = .code, .mark = .gap, .path = "c::g", .reason = "GapAsm" },
+        .{ .key = 1, .rung = .code, .mark = .gap, .path = "c::g", .reason = "GapBody" },
+    }) |row| try rows.bad.append(a, row);
+    try rows.settle(a);
+    try t.expectEqualSlices(u64, &.{ 3, 9 }, rows.ok.getPtr(.bodies).items);
+    try t.expectEqual(3, rows.bad.items.len);
+    try t.expectEqual(Mark.wrong, rows.bad.items[0].mark);
+    try t.expectEqual(2, rows.bad.items[1].n);
+    try t.expect(rows.has(.bodies, 9) and !rows.has(.bodies, 7) and !rows.has(.flow, 9));
+    try table.getPtr(.corpus).put(a, "c-1.0.0", .{ .dir = "/x/c-1.0.0", .rows = rows });
+    var out = Io.Writer.Allocating.init(a);
+    try write(a, &out.writer, &table);
+    const back = try parse(a, out.written());
+    try t.expectEqualDeep(rows.bad.items, back.getPtrConst(.corpus).get("c-1.0.0").?.rows.bad.items);
+    // Every cut of the file is refused.
+    for (0..out.written().len) |n| try t.expectError(error.InvalidLedger, parse(a, out.written()[0..n]));
+}

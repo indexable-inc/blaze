@@ -19,6 +19,10 @@ const names = @import("../rust/names/crate.zig");
 
 const Session = @import("../rust/session.zig").Session;
 const items = @import("items.zig");
+const ledger = @import("ledger.zig");
+const Keys = @import("keys.zig").Keys;
+const defs = @import("../rust/names/defs.zig");
+const Rung = @import("mod.zig").Rung;
 const Team = @import("team.zig").Team;
 pub const Reader = struct {
     io: Io,
@@ -134,11 +138,52 @@ pub const Result = struct {
     docs_retry: bool = false,
     show_sites: bool = false,
     checking: bool = false,
+    sources: usize = 0,
+    lexed: usize = 0,
+    parsed: usize = 0,
+    rows: ledger.Rows = .{},
     incomplete: bool = false,
     diagnostics: std.ArrayList(S) = .empty,
     sites: std.AutoHashMapUnmanaged(usize, S) = .empty,
 
-    pub fn countAt(self: *Result, keep: A, key: S, c: *const names.Crate, place: @import("../rust/names/defs.zig").Place, token: ?u32) !void {
+    /// What is wrong with the crate as a whole.
+    pub fn whole(self: *Result, keep: A, rung: Rung, mark: ledger.Mark, reason: S) !void {
+        try self.count(keep, reason);
+        try self.rows.bad.append(keep, .{ .key = std.hash.Wyhash.hash(0, reason), .rung = rung, .mark = mark, .reason = try keep.dupe(u8, reason) });
+    }
+
+    fn at(self: *Result, keep: A, rung: Rung, mark: ledger.Mark, reason: S, c: *const names.Crate, place: defs.Place, token: ?u32) !void {
+        const x = try @import("bodies.zig").excerpt(c, place, token, .{ .path = c.options.file });
+        const file = try keep.dupe(u8, x.path);
+        try self.rows.bad.append(keep, .{
+            .key = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, reason), file),
+            .rung = rung,
+            .mark = mark,
+            .reason = try keep.dupe(u8, reason),
+            .file = file,
+            .line = x.line,
+            .detail = try keep.dupe(u8, x.text[0..@min(x.text.len, 120)]),
+        });
+    }
+
+    fn files(self: *Result, keep: A, c: *const names.Crate) !void {
+        for (c.sources(), 0..) |*src, i| {
+            if (src.from != .file) continue;
+            self.sources += 1;
+            const buffer: defs.Place = .{ .buffer = @fromBackingInt(@as(u32, @intCast(i))), .node = .none };
+            if (std.mem.indexOfScalar(@import("../rust/syntax/tokens.zig").Tag, src.tokens.tags, .invalid)) |token| {
+                try self.at(keep, .lex, .wrong, "invalid token", c, buffer, @intCast(token));
+                continue;
+            }
+            self.lexed += 1;
+            if (src.tree.errors.items.len == 0) self.parsed += 1 else {
+                const err = src.tree.errors.items[0];
+                try self.at(keep, .syntax, .wrong, err.message, c, buffer, @backingInt(err.token));
+            }
+        }
+    }
+
+    pub fn countAt(self: *Result, keep: A, key: S, c: *const names.Crate, place: defs.Place, token: ?u32) !void {
         if (self.checking) {
             const x = try @import("bodies.zig").excerptAt(c, place, token, .{ .path = c.options.file }, false);
             try self.diagnostics.append(keep, try std.fmt.allocPrint(keep, "{s} byte {d}: {s}  {s}", .{ x.path, x.offset, key, x.text }));
@@ -166,7 +211,8 @@ pub const Result = struct {
         self.incomplete = self.incomplete or part.incomplete;
         for (part.diagnostics.items) |line| try self.diagnostics.append(keep, try keep.dupe(u8, line));
         try self.bodies.join(keep, &part.bodies);
-        try self.flow.join(keep, &part.flow);
+        self.flow.add(part.flow);
+        try self.rows.copy(keep, &part.rows);
         for (part.counts.keys(), part.counts.values()) |key, n| {
             if (self.counts.getPtr(key)) |old| old.* += n else try self.counts.put(keep, try keep.dupe(u8, key), n);
         }
@@ -184,6 +230,7 @@ pub const Result = struct {
                 ch.* = '?';
             };
             try self.countAt(keep, label, c, fault.place, @backingInt(fault.token));
+            if (!self.checking) try self.at(keep, .names, .of(fault.code.state()), label, c, fault.place, @backingInt(fault.token));
         }
         if (self.counts.count() == 0 and self.total != self.resolved) return error.UnreportedPath;
     }
@@ -196,6 +243,8 @@ const Lane = struct {
     keep: std.heap.ArenaAllocator,
     registry: std.heap.ArenaAllocator,
     cache: ?graph.Cache = null,
+    /// Keys of `libraries`, which every root shares.
+    keys: []const ?[]const u64 = &.{},
     libraries: []const *const names.Crate = &.{},
     unlocked: bool = false,
     team: Team = .{},
@@ -244,7 +293,7 @@ const Lane = struct {
         current = .{ .io = cache.io, .base = pkg.base, .outputs = if (l.scripts) |s| s.store.home else null };
         if (check == null) for (l.libraries) |lib| {
             if (lib.faults().len != 0) {
-                try root_result.count(keep, "gap: incomplete sysroot");
+                try root_result.whole(keep, .names, .blocked, "gap: incomplete sysroot");
                 break;
             }
         };
@@ -262,11 +311,11 @@ const Lane = struct {
             } else root_result;
             if (plan.missingOutput(i)) {
                 r.incomplete = true;
-                try r.count(keep, "gap: build outputs");
+                try r.whole(keep, .names, .gap, "gap: build outputs");
                 if (check != null) try r.diagnostics.append(keep, try std.fmt.allocPrint(keep, "{s}: gap: build outputs from {s}", .{ units[i].root, units[units[i].build_script.?].root }));
             }
             if (check == null and i != root) {
-                if (c.faults().len != 0 or c.total != c.resolved) try r.count(keep, "gap: incomplete dependency");
+                if (c.faults().len != 0 or c.total != c.resolved) try r.whole(keep, .names, .blocked, "gap: incomplete dependency");
                 continue;
             }
             r.ns = now() - start;
@@ -280,7 +329,7 @@ const Lane = struct {
         }
         if (l.stage != .names) {
             var db = try frontend.queries(l.team.size());
-            try items.score(&frontend, &db, keep, l.scratch.child_allocator, targets[0..frontend.crates.items.len], l.stage, l.team);
+            try items.score(&frontend, &db, keep, l.scratch.child_allocator, targets[0..frontend.crates.items.len], l.stage, l.team, l.keys);
         }
         var status: u8 = 0;
         if (check) |w| for (targets) |target| {
@@ -323,13 +372,13 @@ const Batch = struct {
                         result.failed = error.OutOfMemory;
                         return;
                     };
-                    result.count(keep, key) catch {
+                    result.whole(keep, .graph, .gap, key) catch {
                         result.failed = error.OutOfMemory;
                     };
                 } else result.failed = err;
             };
-            if (lane.report) |out| if (result.source) |c| {
-                out.source(.corpus, path.basename(self.packages[i].root), c) catch |err| {
+            if (lane.report != null) if (result.source) |c| {
+                result.files(lane.keep.allocator(), c) catch |err| {
                     result.failed = err;
                 };
             };
@@ -385,17 +434,24 @@ pub fn sysrootPlan(a: A, io: Io, dir: S) !Session.Plan {
     return plan;
 }
 
-fn record(out: *scoring.Report, group: scoring.Group, pkg: Package, r: *Result) !void {
-    const root = path.basename(pkg.root);
-    const reasons = r.counts.keys();
+fn record(out: *scoring.Report, group: ledger.Group, pkg: Package, r: *Result) !void {
+    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows };
     const planned = r.graph_ns != 0;
-    try out.record(group, root, .graph, @intFromBool(planned), 1, r.graph_ns, if (planned) &.{} else reasons);
-    if (r.ns == 0) return;
-    try out.record(group, root, .names, r.resolved, r.total, r.ns, reasons[0..r.name_faults]);
-    try out.record(group, root, .items, r.answered, r.definitions, r.query_ns, reasons[r.name_faults..@max(r.name_faults, r.item_faults)]);
-    try out.record(group, root, .bodies, r.bodies.done(), r.bodies.total(), r.bodies.ns, r.bodies.faults.keys());
-    try out.record(group, root, .flow, r.flow.done(), r.flow.total(), r.flow.ns, r.flow.faults.keys());
-    try out.record(group, root, .code, r.code.stats.count, r.code.total, r.code.ns, r.code.faults.keys());
+    root.cells.set(.graph, .{ .measured = true, .done = @intFromBool(planned), .total = 1, .ns = r.graph_ns });
+    if (r.ns != 0) {
+        root.cells.set(.lex, .{ .measured = true, .done = r.lexed, .total = r.sources });
+        root.cells.set(.syntax, .{ .measured = true, .done = r.parsed, .total = r.sources });
+        root.cells.set(.names, .{ .measured = true, .done = r.resolved, .total = r.total, .ns = r.ns });
+        root.cells.set(.items, .{ .measured = true, .done = r.answered, .total = r.definitions, .ns = r.query_ns });
+        root.cells.set(.bodies, .{ .measured = true, .done = r.bodies.done(), .total = r.bodies.total(), .ns = r.bodies.ns });
+        root.cells.set(.flow, .{ .measured = true, .done = r.flow.done(), .total = r.flow.total(), .ns = r.flow.ns });
+        root.cells.set(.code, .{ .measured = true, .done = r.code.stats.count, .total = r.code.total, .ns = r.code.ns });
+    }
+    const base = pkg.root;
+    for (root.rows.bad.items) |*row| {
+        if (row.file.len > base.len and std.mem.startsWith(u8, row.file, base) and path.isSep(row.file[base.len])) row.file = row.file[base.len + 1 ..];
+    }
+    try out.record(group, &root);
 }
 
 fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer, report: ?*scoring.Report, limit: usize) !u8 {
@@ -428,6 +484,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     const dir_scripts: ?S = corpus orelse if (@import("builtin").is_test) null else try @import("graph.zig").defaultHome(a);
     var libraries: []const *const names.Crate = &.{};
     var prefix: ?*Database = null;
+    var known: []const ?[]const u64 = &.{};
     const lease = try pool.acquirePool(io, jobs);
     defer lease.release();
     const whole: Team = .{ .pool = lease.pool };
@@ -476,14 +533,14 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             if (!all and !selected) continue;
             const r = &results[pkgs.items.len];
             try pkgs.append(a, .{ .root = unit.package.dir, .base = dir });
-            if (report) |out| try out.source(.sysroot, path.basename(unit.package.dir), c);
+            if (report != null) try r.files(a, c);
             targets[@backingInt(c.options.id)] = r;
             r.ns = elapsed;
             r.bytes = c.bytes;
             r.resolved = c.resolved;
             r.total = c.total;
-            if (scripted[index]) try r.count(a, "gap: build outputs");
-            if (incomplete) try r.count(a, "gap: incomplete dependency");
+            if (scripted[index]) try r.whole(a, .names, .gap, "gap: build outputs");
+            if (incomplete) try r.whole(a, .names, .blocked, "gap: incomplete dependency");
             r.show_sites = report == null and (stage == .items or stage == .names);
             try r.report(a, c);
             r.name_faults = r.counts.count();
@@ -491,11 +548,16 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         if (requested.count() != 0) return error.OutsideDependencyPlan;
         libraries = front.crates.items;
         const sys = results[0..pkgs.items.len];
+        if (stage != .names and stage != .check) {
+            var keys = try Keys.init(a, libraries, &.{});
+            for (0..libraries.len) |i| try keys.make(i);
+            known = keys.made;
+        }
         if (stage != .names) {
             const db = try a.create(Database);
             db.* = try front.queries(whole.size());
             if (report != null or (vendored and corpus == null)) {
-                try items.score(&front, db, a, backing, targets[0..libraries.len], stage, whole);
+                try items.score(&front, db, a, backing, targets[0..libraries.len], stage, whole, known);
             } else {
                 var q = db.worker(a, 0);
                 q.query_scratch = backing;
@@ -560,6 +622,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         lane.team = if (packages.items.len == 1) whole else .{};
         lane.libraries = libraries;
         lane.base = prefix;
+        lane.keys = known;
         if (dir_scripts) |home| lane.scripts = try scripts.Replay.open(lane.keep.allocator(), io, home);
         lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = if (corpus != null) packages.items[0].base else try path.join(a, &.{ dir, "src" }), .index_dir = try path.join(a, &.{ dir, "index" }) };
     }
@@ -576,7 +639,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     const elapsed = now() - start;
 
     if (report) |out| for (packages.items, results) |pkg, *r| {
-        if (r.failed) |err| try r.count(a, @errorName(err));
+        if (r.failed) |err| try r.whole(a, if (r.graph_ns == 0) .graph else .names, .of(.of(err)), @errorName(err));
         try record(out, .corpus, pkg, r);
     };
     return items.summarize(a, packages.items, results, elapsed, lanes.len, stage, true, corpus != null, budget.exceeded(), top, failures, w);

@@ -2,12 +2,15 @@
 //! Every file is measured alone, so one missing feature never hides another.
 //! zig build ladder -- DIR --rung=syntax [--all-files] [--failures] [--jobs=1]
 //! zig build ladder -- --score [--all] [--jobs=4]
-//! Compare the pinned sysroot and first 300 roots (all 5,000 with --all)
-//! with the last run of that size in ~/.blaze/ladder-{300,5000}.tsv.
+//! Every function of the pinned sysroot and the first 300 roots (all 5,000 with --all) on every
+//! rung: ok, gap (we say we do not support it) or wrong (we report an error, or broke our own rule).
+//! Saved to --ledger=FILE, or ~/.blaze/ladder-{300,5000}.ledger beside the one it replaces.
+//! zig build ladder -- --compare OLD NEW
+//! What was ok in ledger OLD and is not in NEW, by cause, with places. Exit 1 when there is any.
 //! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus [--all]
 //! Run that first, for build-script outputs. See scripts.zig.
 //! --failures adds path, one-based line and zero-based byte offset per failure.
-//! With --rung=bodies it lists every failing body, sorted, to compare two builds.
+//! From --rung=items on it lists every failing item: state, rung, reason, path, place, types.
 //! --all-files walks the entire tree instead of package src directories.
 //! Clusters are ranked by the crates that only they block.
 const std = @import("std");
@@ -108,10 +111,6 @@ fn faultAt(a: Allocator, kind: []const u8, src: []const u8, offset: u32) !Fault 
 
 const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole: u32 = 0, last: u32 = std.math.maxInt(u32), path: []const u8, fault: Fault };
 
-pub fn textLess(_: void, x: []const u8, y: []const u8) bool {
-    return std.mem.lessThan(u8, x, y);
-}
-
 pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, names_root: ?[]const u8 = null, host_worker: ?[]const u8 = null };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
@@ -123,12 +122,18 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var all = false;
     var explicit_rung = false;
     var build_scripts = false;
+    var compare = false;
+    var output: ?[]const u8 = null;
     for (args) |arg| {
         if (std.mem.startsWith(u8, arg, "--rung=")) {
             explicit_rung = true;
             opts.rung = std.meta.stringToEnum(Rung, arg["--rung=".len..]) orelse return error.UnknownRung;
         } else if (std.mem.eql(u8, arg, "--score")) {
             score = true;
+        } else if (std.mem.startsWith(u8, arg, "--ledger=")) {
+            output = arg["--ledger=".len..];
+        } else if (std.mem.eql(u8, arg, "--compare")) {
+            compare = true;
         } else if (std.mem.eql(u8, arg, "--all")) {
             all = true;
         } else if (std.mem.eql(u8, arg, "--fetch")) {
@@ -155,9 +160,14 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             return error.UnknownFlag;
         } else try roots.append(a, arg);
     }
+    if (compare) {
+        if (score or roots.items.len != 2) return error.ExpectedTwoLedgers;
+        return @import("compare.zig").run(a, io, roots.items[0], roots.items[1], w);
+    }
+    if (output != null and !score) return error.LedgerRequiresScore;
     if (score) {
         if (fetch or explicit_rung or opts.oracle or opts.names_root != null or opts.all_files or roots.items.len != 0) return error.ScoreUsesPinnedInputs;
-        return @import("score.zig").run(a, io, if (all) 5000 else 300, if (opts.jobs == 0) 4 else opts.jobs, w);
+        return @import("score.zig").run(a, io, if (all) 5000 else 300, if (opts.jobs == 0) 4 else opts.jobs, output, w);
     }
     if (build_scripts) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
@@ -396,6 +406,8 @@ fn collectAll(a: Allocator, io: Io, root: []const u8, crates: *std.ArrayList([]c
 
 test {
     _ = @import("graph.zig");
+    _ = @import("score.zig");
+    _ = @import("compare.zig");
     _ = @import("items.zig");
 }
 
