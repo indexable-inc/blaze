@@ -1909,6 +1909,12 @@ test "rust.body a function's signature names its own associated types, an object
     var deref: Table = .{ .after = base ++ "#[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} struct M<R>(R); struct A{x:u8} struct B{y:u8} struct Two; struct Three; impl Deref for M<Two>{type Target=A; fn deref(&self)->&A{loop{}}} impl Deref for M<Three>{type Target=B; fn deref(&self)->&B{loop{}}} struct S; trait Sm<X,Y>{type R;} impl<X> Sm<X,X> for S{type R=X;} fn c<X,Y>(x:&M<X>,y:&M<Y>)->M<<S as Sm<X,Y>>::R> where S:Sm<X,Y>{loop{}}" };
     deref.row("fn f(a:&M<Three>)->u8{let m=c(a,a); m.y}", null);
     deref.row("fn f(a:&M<Three>)->u8{let m=c(a,a); m.x}", .no_field);
+    // The projection inside the pointer is a type of its own on the way to the wanted one.
+    const class = " struct Bx<T>(T); impl<T> Deref for Bx<T>{type Target=T; fn deref(&self)->&T{loop{}}} trait Cl{type S;} struct No(u8); struct Su(No); impl Deref for Su{type Target=No; fn deref(&self)->&No{loop{}}} impl Cl for No{type S=Su;} struct Me{s:Bx<<No as Cl>::S>}";
+    deref.row("fn f(m:&Me)->&No{&m.s}" ++ class, null);
+    deref.row("fn f(m:&Me)->&Su{&m.s}" ++ class, null);
+    deref.row("fn f<'a>(m:&'a Me,n:&'a No,b:bool)->&'a No{let mut r=n; r=match b{true=>n,_=>&m.s}; r}" ++ class, null);
+    deref.row("fn f(m:&Me)->&u8{&m.s}" ++ class, true);
     try deref.end();
 }
 
