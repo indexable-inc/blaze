@@ -260,3 +260,28 @@ test "rust.body coverage of open domains and constants" {
         try std.testing.expectEqual(case[1], try check(case[0] ++ defs));
     }
 }
+
+// Each letter is one arm. Every row was run through rustc; `refused` also holds the rows that crash it.
+test "rust.body arms without an expected type convert in the order they are written" {
+    const decl =
+        \\ (i:u8,a:&A,b:&B,c:&C,d:&D,r:&&C,v:&mut A,t:&dyn T,p:*const C,q:*mut C,x:&[u8;2],y:&[u8;3],s:&[u8],m:&mut [u8;2],k:fn(u8)->u8,l:unsafe fn(u8)->u8,j:u8){let f=f0; let g=f1; let h=f2; let o=|x:u8|x; let n=|x:u8|x; let w=|x:u8|x+j;
+        \\ #[lang="sized"] trait Sized{} #[lang="unsize"] trait Unsize<T:?Sized>{} #[lang="copy"] trait Copy{} #[lang="deref"] trait Deref{#[lang="deref_target"] type Target:?Sized; fn deref(&self)->&Self::Target;}
+        \\ struct A(B); struct B(C); struct C(D); struct D; impl Deref for A{type Target=B; fn deref(&self)->&B{&self.0}} impl Deref for B{type Target=C; fn deref(&self)->&C{&self.0}} impl Deref for C{type Target=D; fn deref(&self)->&D{&self.0}}
+        \\ trait T{} impl T for A{} impl T for C{} fn f0(x:u8)->u8{x} fn f1(x:u8)->u8{x} unsafe fn f2(x:u8)->u8{x}
+    ;
+    const split = std.mem.indexOfScalar(u8, decl, '\n').?;
+    const fine = "ab ba acb bca cba cab aab bab va av vac avc acv dcba dabc at ta ct cta tac atc ac qp pq qpq xs sx ms sm xsy ysx xm mx sxy fg fgk gfk kfg fo of ofk on kl lk lkf fh hf fhl klk lfk rc cr";
+    const refused = "abc bac abd bcd acd abcd bacd ccbd ar rv acp cap xy yx xym xyy xmy mxy kh hk fgh khf fkl fol onl fgl kfl fw wf kw xk ra ap pa crd";
+    inline for (.{ fine, refused }, .{ false, true }) |rows, wrong| {
+        var each = std.mem.tokenizeScalar(u8, rows, ' ');
+        while (each.next()) |row| {
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(std.testing.allocator);
+            errdefer std.debug.print("{s}\n", .{row});
+            try text.print(std.testing.allocator, "fn arms{s} let z=match i{{", .{decl[1..split]});
+            for (row, 0..) |arm, i| if (i + 1 < row.len) try text.print(std.testing.allocator, "{d}=>{c},", .{ i, arm }) else try text.print(std.testing.allocator, "_=>{c}}};}}", .{arm});
+            try text.appendSlice(std.testing.allocator, decl[split..]);
+            try std.testing.expectEqual(wrong, try check(text.items) != null);
+        }
+    }
+}
