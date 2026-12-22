@@ -323,6 +323,7 @@ const Analysis = struct {
                     }
                     parent = try g.stepType(self.ts, parent, step);
                 }
+                if (refused == .borrowed_content and self.ts.tag(parent) == .slice) refused = .indexed_move;
                 if (refused) |code| {
                     if (self.fault == null) self.fault = .{ .origin = self.origin, .code = code, .of = parent };
                     return;
