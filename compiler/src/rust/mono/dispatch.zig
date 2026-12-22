@@ -352,7 +352,6 @@ pub const Family = struct {
 };
 
 const Def = ids.Def;
-const Item = @FieldType(@FieldType(g.Constant, "value"), "item");
 
 /// Calls the function that defines a declared symbol. Both sides must use the same registers.
 pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, c: bool, target: ?code.calls.Instance, opts: code.calls.Options) !ssa.Function {

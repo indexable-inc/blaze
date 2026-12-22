@@ -1,3 +1,0 @@
-body/lower/builtin.zig -> mod.zig
-body/mod.zig -> mod.zig
-types/outlives.zig -> tests/solve.zig

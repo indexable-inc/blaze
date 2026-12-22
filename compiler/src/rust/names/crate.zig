@@ -1,7 +1,6 @@
 test {
     _ = @import("../scratch.zig");
     _ = @import("tt.zig");
-    _ = @import("../body/check/integers.zig");
     _ = @import("imports.zig");
     _ = @import("modules.zig");
     _ = @import("cfg.zig");

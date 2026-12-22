@@ -7,7 +7,6 @@ const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
 const adapters = @import("dispatch.zig");
 const T = ty.Ty;
-const Def = ids.Def;
 
 /// Adds the body of `key` when it is one of these. A closure's own body comes from its owner,
 /// which a caller can reach later than the closure.

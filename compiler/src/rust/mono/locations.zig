@@ -6,7 +6,6 @@ const code = @import("../code/lower.zig");
 const ids = @import("../ids.zig");
 const g = @import("../flow/graph.zig");
 const constants = code.constants;
-const Def = ids.Def;
 const S = []const u8;
 
 const ImageId = constants.ImageId;

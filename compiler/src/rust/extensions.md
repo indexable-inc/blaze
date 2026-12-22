@@ -14,10 +14,10 @@ applicable stages work and link the exact Zig test name to its file.
 | Edition | `edition = "blaze-2026.11"` | done | [rust.ext_types edition](edition.zig) |
 | Error unions | `A \| B` | syntax, names, items, body | [rust.ext_types canonical sets and injection paths](tests/unions.zig) |
 | Union widening | `f()?`, coercion | body, flow | [rust.ext_types canonical sets and injection paths](tests/unions.zig) |
-| Member match and remainder | `match e { A { .. } => a, rest => b }` | body, flow (as for every enum, not yet when the payload moved out needs a drop) | [rust.ext_types member match reaches the held value](flow/unions.zig) |
+| Member match and remainder | `match e { A { .. } => a, rest => b }` | body, flow (as for every enum, not yet when the payload moved out needs a drop) | [rust.ext_types member match reaches the held value](tests/flow/unions.zig) |
 | Pattern types | `T is 1..=3` | syntax, names, items (ranges) | [rust.items range pattern endpoints and alternatives](items/lower.zig) |
 | Variant refinement | `T is T::A` | pending | — |
-| Arbitrary integers | `u1` through `u128`, `5u3`, in every edition | names, items, body, layout; code refuses them | [rust.ext_types integer literals and shadowing](body/check/integers.zig) |
+| Arbitrary integers | `u1` through `u128`, `5u3`, in every edition | names, items, body, layout; code refuses them | [rust.ext_types integer literals and shadowing](tests/body/integers.zig) |
 | Plain data and zero bytes | `impl Plain for H {}`, `impl Zeroable for H {}` for the traits marked `#[lang = "plain_data"]` and `#[lang = "zeroable"]`, every edition: the impl is safe to write because the layout proves it, or refuses it at the field at fault. Every field has to implement the trait too. A generic struct is plain data only when its fields are all one type; a generic enum is never proved zeroable. A cast between two types is library code over these traits; `TransmuteFrom` is not answered | items, body, flow, code | [rust.ext_safe the layout proves plain data and zero bytes](tests/safe.zig) |
 | Packed bits | `#[blaze::bits]` | pending | — |
 | Capability parameters | `fn f() using a: A {}` | pending | — |

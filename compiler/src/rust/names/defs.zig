@@ -323,3 +323,15 @@ test "rust.names disabled nodes stay local to their buffer across word growth" {
 }
 
 pub const Prim = enum(u32) { bool, char, str, never, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f16, f32, f64, f128 };
+
+/// The width that ends an integer literal, as in `5u7`.
+pub fn suffix(raw: []const u8, end: *usize) ?@FieldType(Res, "arbitrary_int") {
+    const start = raw.len -| 4;
+    for (raw[start..], start..) |ch, i| {
+        if (ch != 'u' and ch != 'i') continue;
+        const res = integerName(raw[i..]) orelse return null;
+        end.* = i;
+        return res.arbitrary_int;
+    }
+    return null;
+}

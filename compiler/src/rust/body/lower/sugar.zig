@@ -197,7 +197,7 @@ pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) E
                 };
                 return .{ .float = .{ .text = try symbols.intern(text[0..n]), .suffix = suffix } };
             }
-            const width = if (suffix == null) @import("../check/integers.zig").suffix(raw, &end) else null;
+            const width = if (suffix == null) @import("../../names/defs.zig").suffix(raw, &end) else null;
             var value: u128 = 0;
             var any = false;
             for (raw[if (base == 10) @as(usize, 0) else 2..end]) |ch| {
