@@ -510,7 +510,7 @@ pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.
     // `Iter::<'a> { .. }` leaves the types to inference.
     const open = for (syntax.explicit) |arg| {
         if (arg != .lifetime) break false;
-    } else true;
+    } else syntax.explicit.len != 0;
     for (g.own, g.start..) |param, position| {
         if (param.synthetic or (g.has_self and param.def == def)) continue;
         if (open and param.sort != .region) continue;
