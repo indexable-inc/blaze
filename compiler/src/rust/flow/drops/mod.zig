@@ -13,6 +13,7 @@ const types = @import("../../types/mod.zig");
 const paths = @import("../paths.zig");
 const Origin = @import("../../body/hir.zig").Origin;
 const Facts = @import("../build/facts.zig").Facts;
+const States = @import("../states.zig").States;
 const A = std.mem.Allocator;
 const Key = paths.Key;
 const none = std.math.maxInt(u32);
@@ -91,7 +92,7 @@ const Word = struct {
     gone: u64 = 0,
     split: u64 = 0,
 
-    fn join(self: *Word, src: Word) bool {
+    pub fn join(self: *Word, src: Word) bool {
         const old = self.*;
         self.live |= src.live;
         self.gone |= src.gone;
@@ -101,6 +102,7 @@ const Word = struct {
 };
 /// What a run of events does to the words it touches.
 const Effect = struct { touched: u64 = 0, live: u64 = 0, split: u64 = 0 };
+const Edit = struct { word: u32, effect: Effect };
 
 const Kind = enum { move, write };
 const Found = struct { node: u32 = none, below: bool = false };
@@ -121,10 +123,15 @@ fn Pass(comptime Q: type) type {
         /// The node of each bit.
         order: []u32 = &.{},
         width: usize = 0,
-        /// The state at the start of each block, block by block.
-        inputs: []Word = &.{},
+        /// By block.
+        states: States(Word) = undefined,
         state: []Word = &.{},
+        /// What the statements of the block at hand do so far, and the words of it that are not empty.
         effect: []Effect = &.{},
+        touched: std.ArrayList(u32) = .empty,
+        edits: std.ArrayList(Edit) = .empty,
+        /// Where the edits of each block end.
+        ends: []usize = &.{},
         flags: usize = 0,
         fields_of: IdMap(struct { t: ty.Ty, variant: u32 }, []const ty.Arg) = .empty,
         solver: if (Q == @TypeOf(null)) void else struct { q: Q, made: ?*Solver = null },
@@ -273,7 +280,7 @@ fn Pass(comptime Q: type) type {
             };
             var it: Masks = .{ .at = node.bit, .end = node.end };
             while (it.next()) |m| if (s.phase == .solve) {
-                const e = &s.effect[m.word];
+                const e = try s.touch(m.word);
                 e.touched |= m.bits;
                 e.split &= ~m.bits;
                 if (live) e.live |= m.bits else e.live &= ~m.bits;
@@ -290,7 +297,13 @@ fn Pass(comptime Q: type) type {
             };
             if (live or node.parent == none) return;
             const bit = @as(u64, 1) << @intCast(node.bit % 64);
-            if (s.phase == .solve) s.effect[node.bit / 64].split |= bit else s.state[node.bit / 64].split |= bit;
+            if (s.phase == .solve) (try s.touch(node.bit / 64)).split |= bit else s.state[node.bit / 64].split |= bit;
+        }
+
+        fn touch(s: *S, word: usize) !*Effect {
+            const e = &s.effect[word];
+            if (e.touched | e.split == 0) try s.touched.append(s.a, @intCast(word));
+            return e;
         }
 
         fn event(s: *S, kind: Kind, p: g.Place, o: Origin) !void {
@@ -325,21 +338,24 @@ fn Pass(comptime Q: type) type {
             const n = s.b.blocks.len;
             const w = s.width;
             s.phase = .solve;
-            const effects = try s.a.alloc(Effect, try std.math.mul(usize, n, w));
-            @memset(effects, .{});
-            for (0..n) |i| {
-                s.effect = effects[i * w ..][0..w];
+            s.effect = try s.a.alloc(Effect, w);
+            @memset(s.effect, .{});
+            s.ends = try s.a.alloc(usize, n);
+            for (s.ends, 0..) |*end_, i| {
                 try s.run(i);
+                for (s.touched.items) |word| {
+                    try s.edits.append(s.a, .{ .word = word, .effect = s.effect[word] });
+                    s.effect[word] = .{};
+                }
+                s.touched.clearRetainingCapacity();
+                end_.* = s.edits.items.len;
             }
             s.phase = .emit;
-            s.inputs = try s.a.alloc(Word, effects.len);
-            @memset(s.inputs, .{});
-            s.state = try s.a.alloc(Word, w);
-            @memset(s.state, .{});
+            s.states = try .init(s.a, n, w);
+            s.state = s.states.words();
             for (s.roots, 0..) |root, l| if (root != none) {
                 try s.turn(root, l > 0 and l <= s.b.args, undefined);
             };
-            @memcpy(s.inputs[0..w], s.state);
 
             const Queue = struct {
                 items: []u32,
@@ -347,82 +363,78 @@ fn Pass(comptime Q: type) type {
                 head: usize = 0,
                 len: usize = 0,
 
-                fn flow(q: *@This(), p: *S, to: g.Block) void {
+                fn flow(q: *@This(), p: *S, to: g.Block) !void {
                     const i = @backingInt(to);
-                    var changed = q.state[i] == .unseen;
-                    for (p.inputs[i * p.width ..][0..p.width], p.state) |*dest, src| {
-                        if (dest.join(src)) changed = true;
-                    }
-                    if (!changed or q.state[i] == .queued) return;
+                    const changed = try p.states.join(i);
+                    if (!changed and q.state[i] != .unseen or q.state[i] == .queued) return;
                     q.state[i] = .queued;
                     q.items[(q.head + q.len) % q.items.len] = i;
                     q.len += 1;
                 }
-                fn unwind(q: *@This(), p: *S, to: g.Unwind) void {
+                fn unwind(q: *@This(), p: *S, to: g.Unwind) !void {
                     switch (to) {
-                        .cleanup => |x| q.flow(p, x),
+                        .cleanup => |x| try q.flow(p, x),
                         .resume_, .terminate, .unreachable_ => {},
                     }
                 }
             };
             var queue: Queue = .{ .items = try s.a.alloc(u32, n), .state = try s.a.alloc(@typeInfo(@FieldType(Queue, "state")).pointer.child, n) };
             @memset(queue.state, .unseen);
-            queue.flow(s, .entry);
+            try queue.flow(s, .entry);
             while (queue.len != 0) {
                 const i = queue.items[queue.head];
                 queue.head = (queue.head + 1) % n;
                 queue.len -= 1;
                 queue.state[i] = .done;
-                for (s.state, s.inputs[i * w ..][0..w], effects[i * w ..][0..w]) |*dest, in, e| dest.* = .{
-                    .live = in.live & ~e.touched | e.live,
-                    .gone = in.gone & ~e.touched | e.touched & ~e.live,
-                    .split = in.split & ~e.touched | e.split,
-                };
+                s.before(i);
                 switch (s.b.blocks[i].terminator) {
-                    .goto => |to| queue.flow(s, to),
-                    .false_edge => |x| queue.flow(s, x.real),
-                    .false_unwind => |x| queue.flow(s, x.real),
+                    .goto => |to| try queue.flow(s, to),
+                    .false_edge => |x| try queue.flow(s, x.real),
+                    .false_unwind => |x| try queue.flow(s, x.real),
                     .switch_int => |x| {
-                        for (s.b.targets[x.targets.start..][0..x.targets.len]) |to| queue.flow(s, to.block);
-                        if (x.otherwise) |to| queue.flow(s, to);
+                        for (s.b.targets[x.targets.start..][0..x.targets.len]) |to| try queue.flow(s, to.block);
+                        if (x.otherwise) |to| try queue.flow(s, to);
                     },
                     .assert => |x| {
-                        queue.flow(s, x.target);
-                        queue.unwind(s, x.unwind);
+                        try queue.flow(s, x.target);
+                        try queue.unwind(s, x.unwind);
                     },
                     .drop => |x| {
                         const found = try s.find(x.place, false);
                         // `end` leaves nothing that could unwind of a value that is gone on every path.
                         const runs = found.node == none or s.bitOf("live", s.nodes.items[found.node].bit);
                         if (found.node != none) try s.turn(found.node, false, undefined);
-                        queue.flow(s, x.target);
-                        if (runs) queue.unwind(s, x.unwind);
+                        try queue.flow(s, x.target);
+                        if (runs) try queue.unwind(s, x.unwind);
                     },
                     .call => |x| {
-                        queue.unwind(s, x.unwind);
+                        try queue.unwind(s, x.unwind);
                         const to = x.target orelse continue;
                         try s.event(.write, x.dest, undefined);
-                        queue.flow(s, to);
+                        try queue.flow(s, to);
                     },
                     .yield => |x| {
-                        if (x.on_drop) |to| queue.flow(s, to);
+                        if (x.on_drop) |to| try queue.flow(s, to);
                         try s.event(.write, x.resume_arg, undefined);
-                        queue.flow(s, x.resume_at);
+                        try queue.flow(s, x.resume_at);
                     },
                     .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .tail_call => {},
                 }
             }
-            s.effect = effects;
         }
 
         /// The state where the block's terminator starts to act.
         fn before(s: *S, i: usize) void {
-            const w = s.width;
-            for (s.state, s.inputs[i * w ..][0..w], s.effect[i * w ..][0..w]) |*dest, in, e| dest.* = .{
-                .live = in.live & ~e.touched | e.live,
-                .gone = in.gone & ~e.touched | e.touched & ~e.live,
-                .split = in.split & ~e.touched | e.split,
-            };
+            s.states.load(i);
+            for (s.edits.items[if (i == 0) 0 else s.ends[i - 1]..s.ends[i]]) |edit| {
+                const w = &s.state[edit.word];
+                const e = edit.effect;
+                w.* = .{
+                    .live = w.live & ~e.touched | e.live,
+                    .gone = w.gone & ~e.touched | e.touched & ~e.live,
+                    .split = w.split & ~e.touched | e.split,
+                };
+            }
         }
 
         fn assignFlags(s: *S) !void {
@@ -542,7 +554,7 @@ fn Pass(comptime Q: type) type {
             const start = s.cursor();
             s.origin = source.origin;
             s.cleanup = source.cleanup;
-            if (s.width != 0) @memcpy(s.state, s.inputs[i * s.width ..][0..s.width]);
+            if (s.width != 0) s.states.load(i);
             // The builder emits a distinct loop header, never a backedge to entry.
             if (i == 0 and s.flags != 0) for (s.nodes.items) |node| if (node.flag) |f| {
                 const l = @backingInt(node.place.local);

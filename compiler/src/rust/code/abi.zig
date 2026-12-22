@@ -169,7 +169,7 @@ pub fn unwrapped(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !ty
 }
 
 /// The one field that is all the bytes of a record, or of an enum whose other variant is zero.
-pub fn wrapped(ts: ty.Types, records: ?*const records_api.Table, rec: records_api.Record) !?ty.Ty {
+pub fn wrapped(ts: ty.Types, records: ?*const records_api.Table, rec: *const records_api.Record) !?ty.Ty {
     if (rec.info.class == .vector) return null;
     const fields, const offsets = if (rec.enumeration) |e| switch (e.info.tag) {
         .niche => |n| if (n.value == 0 and e.count == 2) .{ e.variants[n.payload], e.info.variants[n.payload].offsets } else return null,

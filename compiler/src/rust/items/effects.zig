@@ -16,8 +16,8 @@ pub fn attributes(q: anytype, d: Def) !std.EnumSet(Mark) {
         const segments = tree.list(tree.as(.path, attr.path).segments);
         if (segments.len != 2) continue;
         const words = q.src(d, place).tokens.text;
-        if (!std.mem.eql(u8, q.text(words[@backingInt(tree.token(segments[0]))]), "blaze")) continue;
-        const m = effect.mark(q.text(words[@backingInt(tree.token(segments[1]))])) orelse continue;
+        if (!std.mem.eql(u8, q.text(words.at(@backingInt(tree.token(segments[0])))), "blaze")) continue;
+        const m = effect.mark(q.text(words.at(@backingInt(tree.token(segments[1]))))) orelse continue;
 
         if (attr.args.start != attr.args.end) return error.GapEffectArguments;
         result.insert(m);

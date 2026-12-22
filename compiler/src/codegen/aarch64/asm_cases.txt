@@ -416,6 +416,22 @@ e0e4004f movi v0.16b, #7
 e0e7070f movi v0.8b, #255
 00e4006f movi v0.2d, #0
 e3e7076f movi v3.2d, #0xffffffffffffffff
+0104004f movi v1.4s, 0
+e084000f movi v0.4h, #7
+e9a7074f movi v9.8h, #0xff, lsl #8
+3f64040f movi v31.2s, #129, lsl #24
+a3c4004f movi v3.4s, #5, msl #8
+a3d4002f mvni v3.2s, #5, msl #16
+0485066f mvni v4.8h, #200
+2544006f mvni v5.4s, #1, lsl #16
+3012074f fmla v16.8h, v17.8h, v7.h[0]
+41183f0f fmla v1.4h, v2.4h, v15.h[7]
+4158bf4f fmls v1.4s, v2.4s, v31.s[3]
+4190a30f fmul v1.2s, v2.2s, v3.s[1]
+4198de6f fmulx v1.2d, v2.2d, v30.d[1]
+4188534f mul v1.8h, v2.8h, v3.h[5]
+4108946f mla v1.4s, v2.4s, v20.s[2]
+4140832f mls v1.2s, v2.2s, v3.s[0]
 201c224e and v0.16b, v1.16b, v2.16b
 201c620e bic v0.8b, v1.8b, v2.8b
 201ca24e orr v0.16b, v1.16b, v2.16b

@@ -1198,7 +1198,10 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
         pub fn written(_: *@This(), _: hir.TyNode, _: @FieldType(typed.Typed.Annotation, "on")) !T {
             return error.UnexpectedAnnotation;
         }
-        pub fn lowered(_: *@This(), _: hir.TyNode) !T {
+        pub fn noted(_: *@This(), _: hir.TyNode, raw: T, _: @FieldType(typed.Typed.Annotation, "on")) !T {
+            return raw;
+        }
+        pub fn lowered(_: *@This(), _: hir.TyNode, _: ?*u32) !T {
             return error.UnexpectedAnnotation;
         }
         pub fn lifetime(_: *@This(), _: @import("../../names/defs.zig").Place) !T {

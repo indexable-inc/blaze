@@ -79,7 +79,7 @@ fn segments(p: *P, mode: Mode) E!void {
         if (mode != .simple) {
             const fish = p.tag() == .colon_colon and (lt(p.peek(1)) or (mode == .ty and p.peek(1) == .l_paren));
             if (fish) _ = p.bump();
-            const captured = lt(p.tag()) and if (p.tokens.origin) |o| o[p.pos].arguments else false;
+            const captured = lt(p.tag()) and p.tokens.origin != .file and p.tokens.origin.at(p.pos).arguments;
             if (fish or mode == .ty or captured) {
                 if (lt(p.tag())) args = try angles(p) else if (p.tag() == .l_paren) args = try parens(p);
             }
@@ -140,7 +140,7 @@ fn argument(p: *P) E!t.Index {
     // Arguments precede the segment. Discard only its enclosing
     // segment, path and type, including the one-element segment list.
     p.tree.rows.len = @backingInt(segment);
-    p.tree.extra.shrinkRetainingCapacity(prefix.segments.start);
+    p.tree.lists.shrinkRetainingCapacity(prefix.segments.start);
     return assoc(p, at, args);
 }
 

@@ -73,6 +73,8 @@ pub const Path = struct {
         on_owner: bool = false,
         explicit: []const Arg,
         inferred_lifetimes: bool,
+        /// Types that are not given are inferred when none is. In `<T as Tr<..>>` they have their defaults.
+        infers: bool = true,
     };
     pub const Arg = union(enum) { ty: TyNode, const_: Def, lifetime: names.Place, infer };
 };

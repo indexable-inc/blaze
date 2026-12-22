@@ -76,15 +76,15 @@ const Native = struct {
 };
 
 /// Where the object at the end of `rec` starts. `vtable` is its table.
-pub fn nativeTail(c: *lower.Context, rec: records.Record, start: u64, vtable: V) !V {
+pub fn nativeTail(c: *lower.Context, rec: *const records.Record, start: u64, vtable: V) !V {
     return begin(Native{ .b = c.b, .beside = vtable }, c.ts, c.records, rec, start);
 }
 
-pub fn evaluateTail(f: *eval.Frame, rec: records.Record, start: u64, vtable: @import("memory.zig").Pointer) !u64 {
+pub fn evaluateTail(f: *eval.Frame, rec: *const records.Record, start: u64, vtable: @import("memory.zig").Pointer) !u64 {
     return begin(Evaluated{ .frame = f, .vtable = vtable }, f.ts, f.table, rec, start);
 }
 
-fn begin(m: anytype, ts: ty.Types, table: ?*const records.Table, rec: records.Record, start: u64) !@TypeOf(m).Number {
+fn begin(m: anytype, ts: ty.Types, table: ?*const records.Table, rec: *const records.Record, start: u64) !@TypeOf(m).Number {
     var alignment = (try measure(m, ts, table, rec.fields[rec.fields.len - 1])).alignment;
     if (rec.pack) |most| alignment = try m.min(alignment, try m.number(most));
     return m.round(try m.number(start), alignment);

@@ -27,7 +27,7 @@ fn run(single: c.Client, pair: c.Client, generate: c.Client, pair_generate: c.Cl
         var s = Server{ .a = a, .spans = &.{.{ .start = 0, .end = 1, .file = "input", .local = null, .parent = null, .source = span, .line = 1, .column = 1, .text = "+", .context = 0 }} };
         const scratch = try a.alloc(u8, 4 << 20);
         if (i == 5) {
-            const frame = try @import("batch.zig").serve(a, &.{ .{ .entry = generate, .attribute = false }, .{ .entry = pair_generate, .attribute = true } }, packet);
+            const frame = try @import("batch.zig").serve(a, &.{ .{ .entry = generate, .attribute = false }, .{ .entry = pair_generate, .attribute = true } }, packet, null);
             if (std.c.write(1, frame.ptr, frame.len) != frame.len) return error.WriteFailed;
             return;
         }

@@ -200,7 +200,7 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
             },
             reported, cycle => {
                 const list = refusal(slot);
-                if (q.db.base == null and q.stack.items.len != 0) try q.hear(list);
+                if (q.stack.items.len != 0) try q.hear(list);
                 q.why = if (list.len != 0) list[0] else null;
                 return if (owner == cycle) error.Cycle else error.Reported;
             },
@@ -210,6 +210,7 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
                 errdefer publish(state, result);
                 const outer = q.begin();
                 defer q.heard = outer;
+                const before = q.why;
                 q.why = null;
                 try q.stack.append(q.a, step);
                 defer _ = q.stack.pop();
@@ -217,13 +218,14 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
                     if (err == error.OutOfMemory) return err;
                     const list = try q.a.create([]const Fault);
                     // A program reports a fault when it meets it, so only the cause is kept.
-                    list.* = if (q.db.base == null) try q.said() else if (q.why) |f| try q.a.dupe(Fault, &.{f}) else &.{};
+                    list.* = if (q.db.hears()) try q.said() else if (q.why) |f| try q.a.dupe(Fault, &.{f}) else &.{};
                     slot.view.* = @ptrCast(list);
+                    q.why = if (list.*.len != 0) list.*[0] else null;
                     result = if (err == error.Cycle) cycle else reported;
                     return err;
                 };
-                // A failure that the computation dealt with explains nothing later.
-                q.why = null;
+                // A failure that the computation dealt with explains nothing later. An answer from before says nothing either.
+                q.why = before;
                 const list = try q.said();
                 const view: *T = if (list.len == 0) try q.a.create(T) else with: {
                     const pair = try q.a.create(Noisy(T));
@@ -258,7 +260,8 @@ fn refusal(slot: Table.Slot) []const Fault {
 /// reported to the program as if it had computed the answer: each one once.
 fn below(q: anytype, base: anytype, d: Def, comptime topic: Topic, comptime compute: anytype) query.Error!*const Answer(topic) {
     const T = Answer(topic);
-    const slot = base.memo.slot(base.position(d), topic);
+    const home = base.homeOf(d);
+    const slot = home.memo.slot(home.position(d), topic);
     var asked: ?query.Error!*const T = null;
     while (true) {
         switch (slot.state.load(.acquire)) {

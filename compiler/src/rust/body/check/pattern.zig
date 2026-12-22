@@ -213,14 +213,14 @@ fn isConstant(c: anytype, e: h.Expr, path: *const h.Path) !bool {
             },
             .self_type, .self_constructor => |d| blk: {
                 if (c.q.kind(d) != .impl) return true;
-                const t = c.ts.get(try c.q.typeOf(d));
+                const t = c.ts.get(try associated.selfType(c, d));
                 break :blk if (t == .adt) t.adt.def else return true;
             },
             .prim => return true,
             else => return false,
         },
         .ty => |node| blk: {
-            const t = c.ts.get(try calls.normalized(c, try c.lowered(node)));
+            const t = c.ts.get(try calls.normalized(c, try c.lowered(node, null)));
             break :blk if (t == .adt) t.adt.def else return true;
         },
         .qualified => return true,
@@ -294,7 +294,7 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
             .self_type, .self_constructor => |item| blk: {
                 if (q.kind(item) != .impl) return error.AbstractSelfPattern;
                 raw = try q.typeOf(item);
-                const self = try fold.erase(c.ts, raw.?);
+                const self = try associated.selfType(c, item);
                 if (c.ts.tag(self) != .adt) return error.NonAdtSelfPattern;
                 fixed = self;
                 break :blk c.ts.get(self).adt.def;
@@ -349,10 +349,7 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
     const owed = c.table.owed.items.len;
     const goals = c.pending.items.len;
     try calls.bounds(c, c.b.value, owner, args);
-    if (made) {
-        c.table.owed.shrinkRetainingCapacity(owed);
-        for (c.pending.items[goals..]) |*g| g.owes = false;
-    }
+    if (made) forgive(c, owed, goals);
     const i: u32 = if (adt.kind == .enum_) blk: {
         const name = if (path.rest.len != 0 and variant == owner) path.rest[path.rest.len - 1] else if (path.rest.len == 0 and variant != owner) q.name(variant) else return error.EnumPatternPath;
         break :blk try variantIndex(c, owner, name) orelse return error.PatternVariant;
@@ -383,7 +380,7 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
                     next += v.fields.len - required;
                     continue;
                 }
-                try visit(c, child, try fieldType(c, v.fields[next], args), mode, depth);
+                try visit(c, child, try part(c, v.fields[next], args, made), mode, depth);
                 next += 1;
             }
         },
@@ -398,12 +395,24 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
                 if ((try seen.getOrPut(c.a, j)).found_existing) return error.DuplicatePatternField;
                 const f = v.fields[j];
                 if (adt.kind != .enum_ and !try visible(q, f, c.b.owner)) return report(c, p, .private, t, .err);
-                try visit(c, field.pat, try fieldType(c, f, args), mode, depth);
+                try visit(c, field.pat, try part(c, f, args, made), mode, depth);
             }
             if (adt.kind != .union_ and !x.rest and x.fields.len != v.fields.len) return error.MissingPatternFields;
         },
         else => unreachable,
     }
+}
+
+/// The type of a field. In a well-formed type its projections hold, and flow asks again for a field that it reads.
+fn part(c: anytype, field: Def, args: T, made: bool) !T {
+    const owed = c.table.owed.items.len;
+    const goals = c.pending.items.len;
+    defer if (made) forgive(c, owed, goals);
+    return fieldType(c, field, args);
+}
+fn forgive(c: anytype, owed: usize, goals: usize) void {
+    c.table.owed.shrinkRetainingCapacity(owed);
+    for (c.pending.items[goals..]) |*g| g.owes = false;
 }
 
 fn sequence(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, depth: u32) anyerror!void {

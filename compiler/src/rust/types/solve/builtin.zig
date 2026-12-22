@@ -131,13 +131,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
                 },
                 else => unreachable,
             };
-            var output = try s.asCompared(try fold.subst(s.ts, value, c.args));
-            const answer = try s.normalize(&output);
-            if (answer.status != .yes) return answer;
-            var wanted = p.is_projection.term.term();
-            const rhs = try s.normalize(&wanted);
-            if (rhs.status != .yes) return rhs;
-            return check(try relate.eq(s.table, wanted, output), goal);
+            return try s.says(goal, try s.asCompared(try fold.subst(s.ts, value, c.args)), p.is_projection.term.term());
         },
         else => {},
     };
@@ -463,11 +457,11 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     if (guess and requested != .fn_once) return @import("root.zig").ambiguous;
     const out = values[values.len - 1].term();
     const p = s.ts.get(goal);
-    // Only a pointer can say that it returns `dyn Trait`: such a function has no body.
-    if (k == .fn_ptr and p == .is_trait) {
-        const sized = try s.require(s.q.lang(.sized) orelse return error.MissingSized, out);
-        if (sized.status != .yes) return sized;
-    }
+    // The caller has to hold what it gets back. A closure's body has shown that already.
+    if (!closure and p == .is_trait) if (s.q.lang(.sized)) |sized| {
+        const held = try s.require(sized, out);
+        if (held.status == .no) return held;
+    };
     if (async_call) {
         const future = s.q.lang(.future_trait) orelse return error.MissingFutureTrait;
         const proof = try s.require(future, out);
@@ -485,14 +479,8 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     }
     if (p == .is_projection) {
         // A function's written output can name an associated type.
-        var value = out;
-        const answer = try s.normalize(&value);
-        if (answer.status != .yes) return answer;
-        var target = p.is_projection.term.term();
-        if (erased) target = try fold.erase(s.ts, target);
-        const expected = try s.normalize(&target);
-        if (expected.status != .yes) return expected;
-        return check(try relate.eq(s.table, target, value), goal);
+        const target = p.is_projection.term.term();
+        return try s.says(goal, out, if (erased) try fold.erase(s.ts, target) else target);
     }
     return yes;
 }

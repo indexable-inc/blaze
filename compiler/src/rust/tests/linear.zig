@@ -124,6 +124,11 @@ const teardowns = [_]Case{
     // The context is used where the value ends, and only if it is still owed.
     .{ "moved", "fn eat(_h: Heap) {}", "let mut h = Heap(0); let _b = Buf(1); eat(h); 0" },
     .{ null, "fn eat(_h: Heap) {}", "let mut h = Heap(0); let b = Buf(1); free(b, &mut h); eat(h); 0" },
+    // A call that panics ends what is owed there, whatever a later call finds.
+    .{ null, "fn eat(_h: Heap) {} fn other() {}", "let mut h = Heap(0); let b = Buf(1); other(); free(b, &mut h); other(); eat(h); other(); 0" },
+    .{ null, "fn eat(_h: Heap) {} fn other() {}", "let mut g = Heap(0); let a = Slot(1); let mut h = Heap(0); other(); 0" },
+    .{ "moved", "fn eat(_h: Heap) {} fn other() {}", "let mut h = Heap(0); let _b = Buf(1); other(); eat(h); other(); 0" },
+    .{ null, "fn other() {} fn f(h: &mut Heap) -> &i32 { let b = Buf(1); other(); free(b, h); other(); &h.0 }", "0" },
     .{ "conflict", "fn f(h: &mut Heap) -> &i32 { let _b = Buf(1); &h.0 }", "0" },
     .{ null, "fn f(h: &mut Heap) -> &i32 { let b = Buf(1); free(b, h); &h.0 }", "0" },
     // A struct or tuple without a teardown ends field by field.
@@ -230,7 +235,7 @@ test "rust.ext_effects drop_with takes the only binding that provides its contex
     for (&table) |*case| case[1] = try std.mem.concat(std.testing.allocator, u8, &.{ contexts, case[1] });
     defer for (table) |case| std.testing.allocator.free(case[1]);
     try run(&table, false);
-    try audit.expect(.{ .drop_with = 12 });
+    try audit.expect(.{ .drop_with = 15 });
 }
 test "rust.ext_effects drop_with ends each value once, in reverse order" {
     for (orders) |case| {

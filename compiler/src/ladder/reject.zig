@@ -49,6 +49,8 @@ const Skip = enum {
     codegen,
     /// rustc's own tests say that the recorded answer is wrong.
     known_bug,
+    /// Only rustc's unfinished solver gives this answer; stable Rust may accept the program.
+    next_solver,
 };
 
 const Fault = struct {
@@ -64,13 +66,19 @@ const Verdict = enum {
     right,
     /// The right code on another line.
     line,
-    /// Refused for another reason.
+    /// Refused on the right line with another code: the check for this error may be missing.
+    code,
+    /// Refused for another reason elsewhere, or for one that has no code.
     other,
     /// Refused, only for errors that rustc has too, and this one was not seen.
     missed,
     accepted,
     gap,
 };
+
+fn rank(want: Want, f: Fault) u2 {
+    return if (f.line != want.line) 0 else if (f.codes.len == 0) 1 else 2;
+}
 
 fn judge(want: Want, all: []const Want, faults: []const Fault) struct { verdict: Verdict, because: ?Fault } {
     var gap: ?Fault = null;
@@ -88,13 +96,13 @@ fn judge(want: Want, all: []const Want, faults: []const Fault) struct { verdict:
             } else {
                 if (same) elsewhere = elsewhere orelse f;
                 // The reason on the line says more than one far away.
-                if (foreign == null or (f.line == want.line and foreign.?.line != want.line)) foreign = f;
+                if (foreign == null or rank(want, f) > rank(want, foreign.?)) foreign = f;
             }
         },
     };
     if (gap) |f| return .{ .verdict = .gap, .because = f };
     if (elsewhere) |f| return .{ .verdict = .line, .because = f };
-    if (foreign) |f| return .{ .verdict = .other, .because = f };
+    if (foreign) |f| return .{ .verdict = if (f.line == want.line and f.codes.len != 0) .code else .other, .because = f };
     return .{ .verdict = if (refused) .missed else .accepted, .because = null };
 }
 
@@ -163,6 +171,8 @@ const Directives = struct {
                 } else if (eql(u8, flag, "--target") or starts(u8, flag, "--target=")) {
                     d.skip = .target;
                     return;
+                } else if (eql(u8, flag, "-Znext-solver") or eql(u8, flag, "-Znext-solver=globally")) {
+                    d.skip = .next_solver;
                 } else for ([_]S{ "-C", "-A", "-O", "-g", "--crate-type=", "--crate-name=", "--check-cfg=", "-Znext-solver", "-Zdeduplicate-diagnostics", "-Zverbose-internals", "-Zwrite-long-types-to-disk", "-Zui-testing", "-Zunstable-options" }) |known| {
                     if (starts(u8, flag, known)) break;
                 } else d.skip = .flags;
@@ -485,12 +495,15 @@ const Tally = struct {
         return if (m != n) m > n else x.code < y.code;
     }
     fn print(t: *const Tally, w: *Io.Writer, name: S) !void {
-        try w.print("{s:<9}{d:>7}{d:>7}{d:>7}{d:>7}{d:>10}{d:>7}{d:>9}{d:>8}\n", .{ name, t.verdicts.get(.right), t.verdicts.get(.line), t.verdicts.get(.other), t.verdicts.get(.missed), t.verdicts.get(.accepted), t.verdicts.get(.gap), t.stopped, t.total() });
+        try w.print("{s:<9}{d:>7}{d:>7}{d:>7}{d:>7}{d:>7}{d:>10}{d:>7}{d:>9}{d:>8}\n", .{ name, t.verdicts.get(.right), t.verdicts.get(.line), t.verdicts.get(.code), t.verdicts.get(.other), t.verdicts.get(.missed), t.verdicts.get(.accepted), t.verdicts.get(.gap), t.stopped, t.total() });
     }
 };
 
+/// How many errors of rustc's each of our reasons stands for, by verdict.
+const Clusters = std.EnumArray(Verdict, std.StringArrayHashMapUnmanaged(usize));
+
 /// A row per error of rustc's. Ok is refused, for whatever reason: only an accepted error is a lie.
-fn record(a: A, table: *ledger.Table, tallies: *std.AutoArrayHashMapUnmanaged(u16, Tally), case: Case, faults: []const Fault, others: *std.StringArrayHashMapUnmanaged(usize)) !void {
+fn record(a: A, table: *ledger.Table, tallies: *std.AutoArrayHashMapUnmanaged(u16, Tally), case: Case, faults: []const Fault, clusters: *Clusters) !void {
     const roots = table.getPtr(.corpus);
     const top = case.name[0 .. std.mem.indexOfScalar(u8, case.name, std.fs.path.sep) orelse 0];
     const end = std.mem.lastIndexOf(u8, case.file, case.name[0 .. std.mem.indexOfScalar(u8, case.name, '#') orelse case.name.len]).?;
@@ -519,10 +532,10 @@ fn record(a: A, table: *ledger.Table, tallies: *std.AutoArrayHashMapUnmanaged(u1
         tally.value_ptr.verdicts.getPtr(answer.verdict).* += 1;
         switch (answer.verdict) {
             .right, .missed => {},
-            .line, .other => {
+            .line, .code, .other => {
                 const f = answer.because.?;
-                const text = try std.fmt.allocPrint(a, "{s}: {s}{s}", .{ name, f.reason, if (answer.verdict == .line) " on another line" else "" });
-                const e = try others.getOrPut(a, text);
+                const text = try std.fmt.allocPrint(a, "{s}: {s}", .{ name, f.reason });
+                const e = try clusters.getPtr(answer.verdict).getOrPut(a, text);
                 e.value_ptr.* = if (e.found_existing) e.value_ptr.* + 1 else 1;
             },
             .accepted => row.reason = try std.fmt.allocPrint(a, "accepts {s}", .{name}),
@@ -553,13 +566,13 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, output: ?S, w: 
     try checkAll(a, &library, io, base, cases, answers, if (opts.jobs == 0) 4 else opts.jobs);
     var table: ledger.Table = .initFill(.empty);
     var tallies: std.AutoArrayHashMapUnmanaged(u16, Tally) = .empty;
-    var others: std.StringArrayHashMapUnmanaged(usize) = .empty;
-    for (cases, answers) |case, faults| try record(a, &table, &tallies, case, faults, &others);
+    var clusters: Clusters = .initFill(.empty);
+    for (cases, answers) |case, faults| try record(a, &table, &tallies, case, faults, &clusters);
 
     try w.print("{t}  {d} programs that rustc refuses  {d:.2} s wall. ACCEPTED is unsound: we report nothing at all.\n", .{ builtin.mode, cases.len, @as(f64, @floatFromInt(now() - start)) / std.time.ns_per_s });
     try w.writeAll("not scored:");
     for (std.enums.values(Skip)) |s| try w.print(" {t} {d}", .{ s, corpus.skipped.get(s) });
-    try w.print("\n{s:<9}{s:>7}{s:>7}{s:>7}{s:>7}{s:>10}{s:>7}{s:>9}{s:>8}\n", .{ "code", "right", "line", "other", "missed", "ACCEPTED", "gap", "stopped", "total" });
+    try w.print("\n{s:<9}{s:>7}{s:>7}{s:>7}{s:>7}{s:>7}{s:>10}{s:>7}{s:>9}{s:>8}\n", .{ "code", "right", "line", "wrong", "other", "missed", "ACCEPTED", "gap", "stopped", "total" });
     var sum: Tally = .{ .code = 0 };
     for (tallies.values()) |*t| {
         sum.stopped += t.stopped;
@@ -568,17 +581,25 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, output: ?S, w: 
     try sum.print(w, "all");
     std.mem.sortUnstable(Tally, tallies.values(), {}, Tally.before);
     for (tallies.values()) |*t| try t.print(w, try codeName(a, t.code));
-    // No lookup follows, so the order may leave the map's index behind.
-    const Count = struct { text: S, n: usize };
-    const counts = try a.alloc(Count, others.count());
-    for (counts, others.keys(), others.values()) |*c, text, n| c.* = .{ .text = text, .n = n };
-    std.mem.sortUnstable(Count, counts, {}, struct {
-        fn before(_: void, x: Count, y: Count) bool {
-            return if (x.n != y.n) x.n > y.n else std.mem.lessThan(u8, x.text, y.text);
-        }
-    }.before);
-    try w.writeAll("Refused for another reason (rustc's code: ours)\n");
-    for (counts[0..@min(opts.top, counts.len)]) |c| try w.print("  {d} {s}\n", .{ c.n, c.text });
+    for ([_]struct { Verdict, S }{
+        .{ .code, "Refused on the right line with another code (rustc's code: ours)" },
+        .{ .line, "The right code on another line" },
+        .{ .other, "Refused for another reason elsewhere, or for one without a code" },
+    }) |x| {
+        const Count = struct {
+            text: S,
+            n: usize,
+            fn before(_: void, l: @This(), r: @This()) bool {
+                return if (l.n != r.n) l.n > r.n else std.mem.lessThan(u8, l.text, r.text);
+            }
+        };
+        const found = clusters.getPtr(x[0]);
+        const counts = try a.alloc(Count, found.count());
+        for (counts, found.keys(), found.values()) |*c, text, n| c.* = .{ .text = text, .n = n };
+        std.mem.sortUnstable(Count, counts, {}, Count.before);
+        try w.print("{s}\n", .{x[1]});
+        for (counts[0..@min(opts.top, counts.len)]) |c| try w.print("  {d} {s}\n", .{ c.n, c.text });
+    }
     for (table.getPtr(.corpus).values()) |*root| {
         try root.rows.settle(a);
         for (root.rows.bad.items) |row| if (row.mark == .wrong or opts.failures) try row.print(w);
@@ -617,13 +638,14 @@ test "ladder.reject reads rustc's recorded errors and its tests' directives" {
     try t.expectEqual(2, found.len);
     try t.expectEqualDeep(Want{ .code = 502, .line = 24, .text = "cannot borrow" }, found[0]);
     try t.expectEqualDeep(Want{ .code = lifetime, .line = 9, .text = "lifetime may not live long enough" }, found[1]);
-    const source = "//@ revisions: old new\n//@[new] edition: 2024\n//@ edition:2018..2021\n//@ compile-flags: -Znext-solver --cfg fast\n//@[old] compile-flags: -Zpolonius\nfn main() {}\n";
+    const source = "//@ revisions: old new\n//@[new] edition: 2024\n//@ edition:2018..2021\n//@ compile-flags: -Znext-solver=coherence --cfg fast\n//@[old] compile-flags: -Zpolonius\nfn main() {}\n";
     const new = try Directives.read(a, "//@ edition:2018..2021\n" ++ source[0..], "new");
     try t.expectEqual(null, new.skip);
     try t.expectEqual(Edition.rust2018, new.edition);
     try t.expectEqual(2, new.cfgs.items.len);
     try t.expectEqual(Skip.flags, (try Directives.read(a, source, "old")).skip.?);
     try t.expectEqual(2, (try Directives.read(a, source, null)).revisions.len);
+    try t.expectEqual(Skip.next_solver, (try Directives.read(a, "//@[next] compile-flags: -Znext-solver\n", "next")).skip.?);
 }
 
 test "ladder.reject only a program without any fault is accepted" {
@@ -632,12 +654,16 @@ test "ladder.reject only a program without any fault is accepted" {
     const right: Fault = .{ .state = .wrong, .codes = &.{502}, .line = 4, .reason = "conflict" };
     const same: Fault = .{ .state = .wrong, .codes = &.{308}, .line = 7, .reason = "mismatched_types" };
     const other: Fault = .{ .state = .wrong, .codes = &.{277}, .line = 9, .reason = "unsatisfied_bound" };
+    const vague: Fault = .{ .state = .wrong, .codes = &.{}, .line = 9, .reason = "InvalidCrateRoot" };
+    const far: Fault = .{ .state = .wrong, .codes = &.{282}, .line = 1, .reason = "type_annotations_needed" };
     const gap: Fault = .{ .state = .gap, .codes = &.{}, .line = 2, .reason = "GapAsm" };
     for ([_]struct { []const Fault, Verdict, Verdict }{
         .{ &.{}, .accepted, .accepted },
         .{ &.{right}, .right, .missed },
         .{ &.{ right, same }, .right, .line },
-        .{ &.{ right, other }, .right, .other },
+        .{ &.{ right, other }, .right, .code },
+        .{ &.{ right, vague }, .right, .other },
+        .{ &.{ far, vague, other }, .other, .code },
         .{ &.{ gap, right }, .right, .gap },
         .{ &.{ gap, other }, .gap, .gap },
     }) |x| {
