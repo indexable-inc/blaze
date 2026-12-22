@@ -124,7 +124,7 @@ pub const Spot = struct {
 };
 
 pub const Crate = struct {
-    pub const unsaved = .{ "scratch", "work", "files", "reader", "raw", "expanded" };
+    pub const unsaved = .{ "scratch", "work", "files", "reader", "raw" };
     /// Other crates point to it.
     pub const pointed = .{"table"};
     a: A,
@@ -142,8 +142,6 @@ pub const Crate = struct {
     included: [32]u8 = @splat(0),
     /// Files whose very text an `include` macro gave.
     raw: List(Str) = .empty,
-    /// A procedural macro ran. It can ask where its tokens stand, and read any file.
-    expanded: bool = false,
     total: usize = 0,
     resolved: usize = 0,
     buffers: List(defs.Source) = .empty,

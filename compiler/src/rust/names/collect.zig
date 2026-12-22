@@ -657,7 +657,6 @@ const Walk = struct {
         const calls = try c.work.alloc(proc.Call, queued.len);
         for (calls, queued) |*call, q| call.* = q.call;
         const answers = try c.work.alloc(proc.Answer, queued.len);
-        c.expanded = true;
         try x.run(x.context, c, calls, answers);
         for (queued, answers) |q, answer| {
             const tokens = try proc.accept(c, q.call, answer) orelse continue;

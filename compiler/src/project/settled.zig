@@ -3,7 +3,8 @@
 //! fixed table, so they need no cleaning. Losing one costs one check.
 //!
 //! A source file whose tokens are the same as before counts as unchanged, unless something could see more than those:
-//! who asked for a line, included the text, or ran a procedural macro.
+//! who asked for a line or included the text. A procedural macro that wants its place asks for the line, and one that
+//! was given all files of its package leaves no record.
 const std = @import("std");
 const files = @import("files.zig");
 const project = @import("package.zig");
@@ -128,10 +129,9 @@ pub const Settled = struct {
         return true;
     }
 
-    /// The files that only their tokens stand for in all of `crates`, by name.
+    /// The files that only their tokens stand for in all of `crates`, by name. Not for a check with `Macros.sawAll`.
     fn plain(a: A, crates: []const *const Crate) !std.StringHashMapUnmanaged(S) {
         var out: std.StringHashMapUnmanaged(S) = .empty;
-        for (crates) |c| if (c.expanded) return out;
         for (crates) |c| {
             var texts = c.texts.iterator();
             while (texts.next()) |entry| {

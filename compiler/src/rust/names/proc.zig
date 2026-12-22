@@ -235,7 +235,6 @@ pub fn nested(c: *Crate, x: Expander, macro: Def, at: Place, v: tt.View, name: u
 
 fn one(c: *Crate, x: Expander, call: Call) !?Tokens {
     var answer: [1]Answer = undefined;
-    c.expanded = true;
     try x.run(x.context, c, &.{call}, &answer);
     return accept(c, call, answer[0]);
 }
