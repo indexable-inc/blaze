@@ -27,6 +27,30 @@ pub fn docs(a: A, manifest: S) !?toml.Table {
 /// The other systems to ask for a crate that has `root` on this one, the best first. None when it is fine here.
 pub fn others(a: A, manifest: S, root: *const ledger.Root) ![]const S {
     if (!foreign(root)) return &.{};
+    var found = try authors(a, manifest);
+    for (usual) |t| try found.put(a, t, {});
+    var out: std.ArrayList(S) = .empty;
+    for (found.keys()) |t| if (!std.mem.eql(u8, t, here) and known(t)) try out.append(a, t);
+    return out.items;
+}
+
+/// Whether the author names systems, none of them known here, and what is against the crate can be the system.
+pub fn lacking(a: A, manifest: S, root: *const ledger.Root) !bool {
+    if (!foreign(root)) return false;
+    const named = try authors(a, manifest);
+    for (named.keys()) |t| if (known(t)) return false;
+    return named.count() != 0;
+}
+
+/// Whether this compiler has cfgs and machine code for it.
+fn known(target: S) bool {
+    _ = cfg.flags(target, .target) catch return false;
+    _ = convention(target) catch return false;
+    return true;
+}
+
+/// The systems that docs.rs builds the package for, the default one first.
+fn authors(a: A, manifest: S) !std.StringArrayHashMapUnmanaged(void) {
     var found: std.StringArrayHashMapUnmanaged(void) = .empty;
     if (try docs(a, manifest)) |table| {
         if (table.field("default-target")) |f| {
@@ -35,16 +59,7 @@ pub fn others(a: A, manifest: S, root: *const ledger.Root) ![]const S {
         }
         if (table.field("targets")) |f| for (f.array orelse return error.InvalidDocsTarget) |t| try found.put(a, t, {});
     }
-    for (usual) |t| try found.put(a, t, {});
-    var out: std.ArrayList(S) = .empty;
-    for (found.keys()) |t| {
-        if (std.mem.eql(u8, t, here)) continue;
-        // Systems that this compiler has no cfgs or no machine code for.
-        _ = cfg.flags(t, .target) catch continue;
-        _ = convention(t) catch continue;
-        try out.append(a, t);
-    }
-    return out.items;
+    return found;
 }
 
 /// Whether what is against the crate can be the system.
@@ -100,6 +115,24 @@ test "rust.session a crate that is not for this system is asked about the author
         for (case.want) |name| if (!std.mem.eql(u8, name, here)) try want.append(a, name);
         try t.expectEqual(want.items.len, got.len);
         for (want.items, got) |x, y| try t.expectEqualStrings(x, y);
+    }
+}
+
+test "rust.session a crate only for unknown systems is told from one that fails here for another reason" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const start = "[package]\nname = 'a'\n[package.metadata.docs.rs]\ntargets = [";
+    const Case = struct { targets: S, reason: S = "unresolved_import: x", want: bool };
+    for ([_]Case{
+        .{ .targets = "'aarch64-linux-android', 'thumbv7em-none-eabi'", .want = true },
+        .{ .targets = "'aarch64-linux-android', 'thumbv7em-none-eabi'", .reason = "no_rule_matched: x", .want = false },
+        .{ .targets = "'aarch64-linux-android', 'x86_64-unknown-linux-gnu'", .want = false },
+        .{ .targets = "", .want = false },
+    }) |case| {
+        const root = try sample(a, case.reason, 3);
+        try t.expectEqual(case.want, try lacking(a, try std.mem.concat(a, u8, &.{ start, case.targets, "]\n" }), &root));
     }
 }
 
