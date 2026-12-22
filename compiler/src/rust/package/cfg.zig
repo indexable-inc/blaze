@@ -21,9 +21,7 @@ pub const Profile = enum {
     release,
 
     pub fn has(self: Profile, flag: S) bool {
-        if (self == .dev) return true;
-        for ([_]S{ "debug_assertions", "overflow_checks", "ub_checks" }) |x| if (std.mem.eql(u8, x, flag)) return false;
-        return true;
+        return self == .dev or @import("profile.zig").Checks.none.has(flag);
     }
 };
 
