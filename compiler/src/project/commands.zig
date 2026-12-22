@@ -170,6 +170,16 @@ pub fn keep(l: *Library, w: *Io.Writer) void {
 /// What `check` checks for. A system without native programs has the answers of Apple silicon, like the ladder.
 pub const checked: Target = Target.host orelse .aarch64_macos;
 
+/// Why a package was not looked at. What this machine lacks is named with the place where it belongs.
+fn notDone(a: A, w: *Io.Writer, what: S, dir: S, err: anyerror) !void {
+    try w.print("not {s}: {s}: ", .{ what, dir });
+    switch (err) {
+        error.MissingLibrarySource => try w.print("the source of the standard library is not on this machine. It belongs in {s}\n", .{try session.pinned(a)}),
+        error.MissingScriptCompiler => try w.print("the build scripts of the standard library run first and get Zig {s} as their C compiler, which is not on this machine. It belongs in {s}\n", .{ builtin.zig_version_string, try @import("../rust/host/mod.zig").images.Parts.compiler(a, try userHome()) }),
+        else => try w.print("{t}\n", .{err}),
+    }
+}
+
 /// 0 when every body was checked, 1 for an error, 2 when something was skipped or a system library is not here.
 pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(general);
@@ -179,7 +189,7 @@ pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
     defer lease.release();
     const l = load(a, io, null, dir, checked, lease.pool, w, from, .flow, false) catch |err| {
         if (err == error.Unchanged) return 0;
-        try w.print("not checked: {s}: {t}\n", .{ dir, err });
+        try notDone(a, w, "checked", dir, err);
         return 2;
     };
     defer if (l.library) |x| keep(x, w);
@@ -324,7 +334,7 @@ fn store(o: BuildOptions) !S {
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
     const l = load(a, io, lib, o.dir, target, workers, w, .verdicts, .graph, o.tests) catch |err| {
-        try w.print("not built: {s}: {t}\n", .{ o.dir, err });
+        try notDone(a, w, "built", o.dir, err);
         return .{ .status = 2 };
     };
     errdefer if (l.library) |x| keep(x, w);

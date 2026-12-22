@@ -368,7 +368,12 @@ pub const Parts = struct {
     /// Those that were installed with this program, whether they are there or not. `home` is the person's.
     pub fn beside(a: A, io: std.Io, home: S) !Parts {
         const bin = try std.process.executableDirPathAlloc(io, a);
-        return .{ .worker = try join(a, &.{ bin, "blaze-host-worker" }), .library = try join(a, &.{ bin, macro_library }), .shim = try join(a, &.{ bin, "blaze-host-tool" }), .parents = try join(a, &.{ bin, parents_name }), .zig = try join(a, &.{ home, ".local", "zig" }) };
+        return .{ .worker = try join(a, &.{ bin, "blaze-host-worker" }), .library = try join(a, &.{ bin, macro_library }), .shim = try join(a, &.{ bin, "blaze-host-tool" }), .parents = try join(a, &.{ bin, parents_name }), .zig = try compiler(a, home) };
+    }
+
+    /// The directory of the C compiler that scripts get.
+    pub fn compiler(a: A, home: S) !S {
+        return join(a, &.{ home, ".local", "zig" });
     }
 
     /// Those of `store`. Null for tools that were installed before scripts had a C compiler.
@@ -400,7 +405,7 @@ pub const Builder = struct {
     pub fn install(a: A, io: std.Io, home: S, from: Parts) !Builder {
         const worker, const library, const shim, const zig = .{ from.worker, from.library, from.shim, from.zig };
         const cwd = Dir.cwd();
-        const toolchain = try cwd.realPathFileAlloc(io, zig, a);
+        const toolchain = cwd.realPathFileAlloc(io, zig, a) catch |err| return if (err == error.FileNotFound) error.MissingScriptCompiler else err;
         const pinned = try host.tool_broker.Tools.measure(a, io, toolchain);
         var store = Store{ .io = io, .home = try cwd.realPathFileAlloc(io, home, a), .tools = try sees(a, io, &.{ worker, shim, from.parents }, pinned) };
         for ([_]S{ "records", "probes" }) |name| try cwd.createDirPath(io, try join(a, &.{ store.home, name }));
@@ -638,6 +643,7 @@ test "rust.host a new macro library keeps the tools and the output directories o
             return (try Builder.install(b, t.io, try join(b, &.{ root, "home" }), from)).store;
         }
     };
+    try t.expectError(error.MissingScriptCompiler, Made.with(a, base, "one", "shim", "absent"));
     const one = try Made.with(a, base, "one", "shim", "zig");
     const shimmed = try Made.with(a, base, "one", "shim2", "zig");
     const two = try Made.with(a, base, "two", "shim", "moved");
