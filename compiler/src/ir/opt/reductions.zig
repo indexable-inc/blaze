@@ -101,7 +101,7 @@ pub fn lower(a: Allocator, f: *const ssa.Function, sum: *Sum) Allocator.Error!?s
     const k = match(f) orelse return null;
     sum.* = if (k.needle != none or k.second != none or k.fill) .wrapping else if (k.scale == 1) .bytes else .words;
     return build(a, f, k) catch |err| switch (err) {
-        error.InvalidNeonOperands => unreachable, // statically fixed operand counts below
+        error.InvalidNeonOperands, error.VariableChangesType => unreachable, // operand counts are fixed below, and variables are words
         error.OutOfMemory => return error.OutOfMemory,
     };
 }

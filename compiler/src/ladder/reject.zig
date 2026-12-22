@@ -297,6 +297,7 @@ const Checker = struct {
     /// Every fault of one program. Later stages do not run over names that did not resolve.
     fn check(c: *Checker, library: *const Library, case: Case) !void {
         const a = c.a;
+        const target = @import("../rust/names/cfg.zig").appleSilicon;
         var front = try library.program(a, std.heap.smp_allocator);
         defer front.lane.deinit();
         const root = front.add(.{
@@ -307,7 +308,7 @@ const Checker = struct {
             .read = sources.Reader.read,
             .edition = case.edition,
             .libraries = library.front.crates.items,
-            .cfg = .{ .flags = case.cfgs },
+            .cfg = .{ .flags = try std.mem.concat(a, S, &.{ target.flags, case.cfgs }), .values = target.values },
         }) catch |err| return c.failed(err, null);
         c.root = root;
         var db = front.queries(1) catch |err| return c.failed(err, null);

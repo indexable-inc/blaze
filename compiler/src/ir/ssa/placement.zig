@@ -99,7 +99,7 @@ const Solver = struct {
             m.joins = epoch;
             if (m.written != epoch) try s.work.append(s.a, y);
         };
-        const ty = s.b.typeOf(v.id);
+        const ty = try s.b.typeOf(v.id);
         for (v.reads.items) |r| {
             const value = try s.start(r.block, epoch, ty);
             if (value != r.phi) try graph.forward(s.b, r.phi, value);
@@ -276,6 +276,25 @@ const Tree = struct {
         return x;
     }
 };
+
+test "ir.ssa a float that is read before a later block writes it is a float, and an undeclared one is refused" {
+    const t = std.testing;
+    for ([_]bool{ true, false }) |declared| {
+        var b: SsaBuilder = try .init(t.allocator, "f", &.{}, .f64);
+        defer b.deinit();
+        for (0..3) |_| _ = try b.createBlock();
+        if (declared) try b.declareVar(0, .f64);
+        b.switchToBlock(0);
+        try b.jump(2);
+        b.switchToBlock(1);
+        const read = try b.readVar(0, 1);
+        try t.expectEqual(@as(ssa.IrType, if (declared) .f64 else .u64), b.insts.items(.ty)[read]);
+        try b.ret(read);
+        b.switchToBlock(2);
+        const wrote = b.writeVar(0, 2, try b.constTyped(.f64, 7));
+        try if (declared) wrote else t.expectError(error.VariableChangesType, wrote);
+    }
+}
 
 test "ir.ssa reads through random graphs see the last write, and memory grows with the reads" {
     const t = std.testing;
