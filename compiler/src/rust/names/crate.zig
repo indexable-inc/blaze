@@ -159,6 +159,8 @@ pub const Crate = struct {
     builtins: builtin.State = .{},
     direct: Map(ids.Span, Def) = .empty,
     outputs: Map(Place, Place) = .empty,
+    /// The keys of `outputs`. Nearly every node is asked about, and hardly any has one.
+    called: defs.Inactive = .empty,
     provided: Map(Place, *const Proc) = .empty,
     inactive: defs.Inactive = .empty,
     params: Map(Key, Def) = .empty,
@@ -415,7 +417,7 @@ pub const Crate = struct {
         }
     }
     pub fn output(c: *const Crate, p: Place) ?Place {
-        return c.outputs.get(p);
+        return if (c.called.contains(p)) c.outputs.get(p) else null;
     }
     pub fn expansion(c: *const Crate, p: Place) ?ids.Buffer {
         return (c.output(p) orelse return null).buffer;
@@ -649,7 +651,10 @@ pub const Crate = struct {
         try c.owners.addBuffer(c.work, kept.capacity());
         c.bytes += src.len;
         for (kept.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
-        if (from == .call) try c.outputs.put(c.work, from.call, p);
+        if (from == .call) {
+            try c.outputs.put(c.work, from.call, p);
+            try c.called.put(c.a, from.call, {});
+        }
         return p;
     }
     /// Leave the lane: what later stages read moves to `c.a` at its exact size.
