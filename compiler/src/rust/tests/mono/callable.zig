@@ -39,6 +39,9 @@ test "rust.code closures as function pointers" {
     for ([_][]const u8{
         "fn f()->i32{let p:fn(i32)->i32=|x|x+1; p(36)}",
         "fn f()->i32{let p:fn()->i32=||37; p()}",
+        "fn f()->i32{let p=(||37) as for<'a> fn()->i32; p()}",
+        // The place that `x` borrows is its own, not the literal.
+        "fn f()->i32{if let ref mut x @ 30=30 {*x+=7; *x} else {0}}",
         // A constant that is an argument itself, not through a local.
         "fn at(g:fn()->i32,n:i32)->i32{g()+n} fn add()->i32{30} const J:fn()->i32=||1; const K:fn()->i32=add; fn f()->i32{at(J,2)+at(K,4)}",
         "enum O<T>{N,S(T)} impl<T> O<T>{fn or(self,d:T)->T{match self{O::S(x)=>x,O::N=>d}}} const J:fn()->i32=||37; fn f()->i32{let o:O<fn()->i32> =O::N; o.or(J)()}",

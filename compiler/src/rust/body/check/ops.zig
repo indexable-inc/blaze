@@ -194,7 +194,8 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         const target = c.ts.get(y.fn_ptr.sig).sig;
         var actual = c.ts.get(cl.signature.sig).sig;
         actual.flags.is_unsafe = target.flags.is_unsafe;
-        if ((cl.signature.regions == 0 and y.fn_ptr.regions != 0) or !try eq(&c.table, try c.ts.make(.{ .sig = actual }), try fold.erase(c.ts, y.fn_ptr.sig))) return c.fault(e, .mismatched_types, a, b);
+        // A binder whose lifetimes the signature does not name asks nothing: `|| {}` is a `for<'a> fn()`.
+        if ((cl.signature.regions == 0 and c.ts.flags(y.fn_ptr.sig).outer != 0) or !try eq(&c.table, try c.ts.make(.{ .sig = actual }), try fold.erase(c.ts, y.fn_ptr.sig))) return c.fault(e, .mismatched_types, a, b);
         try c.adjust(e, .{ .closure_fn = .{ .is_unsafe = target.flags.is_unsafe } }, b);
         return b;
     }

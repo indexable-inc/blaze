@@ -615,7 +615,12 @@ const Builder = struct {
             .ref => |mut| {
                 const src = switch (value) {
                     .copy, .move => |src| src,
-                    .constant => return error.GapRefTemporary,
+                    // The binding's own temporary: what the pattern tested is no place.
+                    .constant => temporary: {
+                        const own = try s.temp(s.ts.field(s.t.local_ty[@backingInt(s.h.pats[i].bind.local)], .ref, .ty), o);
+                        try s.assign(own, .{ .use = value }, o);
+                        break :temporary own;
+                    },
                 };
                 s.region += 1;
                 try s.assign(.of(l), .{ .ref = .{ .kind = if (mut == .mut) .mutable else .shared, .region = @fromBackingInt(s.region), .place = src } }, o);
