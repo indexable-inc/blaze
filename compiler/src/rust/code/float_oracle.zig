@@ -99,7 +99,7 @@ pub fn check(comptime convention: api.calls.Target, ts: ty.Types, target: usize,
         .annotations = &.{},
     };
     var module: ssa.Module = .{};
-    const id = try module.addFunction(a, try api.lowerWith(a, ts, &caller, .{ .c_abi = .only(abi), .target = convention }));
+    const id = try module.addFunction(a, try api.lowerWith(a, ts, &caller, .{ .c_abi = .only(abi, "C"), .target = convention }));
     var code = try @import("native_test.zig").publishAbi(a, &module, convention);
     defer code.deinit();
     const cc = comptime @import("native_test.zig").callerConvention(convention);

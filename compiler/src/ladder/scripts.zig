@@ -1,7 +1,10 @@
-//! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts DIR [--all] [--top=25]
-//! Compiles the build scripts that the pinned sysroot and the first 300 roots
-//! of DIR/top5000.tsv need (every root with --all), and runs each one confined.
-//! Compiles the programs that run their macro crates too, which later rungs start.
+//! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts DIR [--all] [--no-macros] [--top=25]
+//! --ready in place of --scripts only says whether that was done with the keys of this source.
+//! Runs, confined, the build scripts that the pinned sysroot and the first 300
+//! roots of DIR/top5000.tsv need (every root with --all). This compiler compiles
+//! a script that has no program yet, and refuses it by the causes if it cannot.
+//! The older compiler compiles the programs that run macro crates, which later
+//! rungs start; --no-macros leaves out those that do not exist yet.
 //! Every later rung reads the stored outputs from DIR/host. Work already
 //! stored is not repeated. Run the installed program, not a build step: a long
 //! run must not hold one of the Mac's build slots. A refused script keeps "gap: build outputs".
@@ -11,6 +14,9 @@ const graph = @import("../rust/package/mod.zig");
 const session = @import("../rust/session.zig");
 const names = @import("names.zig");
 const files = @import("../project/files.zig");
+const host_program = @import("../project/host_program.zig");
+const library = @import("../project/library.zig");
+const pool = @import("../fast/work_pool.zig");
 const now = @import("../accel/platform.zig").now;
 const Unit = graph.Unit;
 const Io = std.Io;
@@ -25,6 +31,8 @@ const Wanted = struct { script: S, plans: usize = 1, last: usize, ns: u64 = 0, d
 /// Compiles in flight. All commit to one store: two took 4 s a script, and six
 /// took 19 s and failed commits.
 const width = 2;
+/// Threads of one compile by this compiler.
+const threads = 4;
 
 const Live = struct {
     a: A,
@@ -33,6 +41,7 @@ const Live = struct {
     w: *Io.Writer,
     builder: host.images.Builder,
     cache: *host.Cache,
+    roots: usize,
     refusals: std.AutoArrayHashMapUnmanaged([32]u8, Refusal) = .empty,
     /// Scripts of this wave that no run compiled yet, each once.
     wanted: std.AutoArrayHashMapUnmanaged([32]u8, Wanted) = .empty,
@@ -42,7 +51,15 @@ const Live = struct {
     out_dir: ?S = null,
     package: usize = 0,
     waits: bool = false,
+    /// False leaves out macro crates that have no program yet.
+    compiles_macros: bool,
     compiled: usize = 0,
+    /// The pinned library's directory.
+    base: S,
+    workers: ?*pool.WorkPool,
+    library: ?*const library.Library = null,
+    /// Of the library's own scripts. None while those run.
+    outputs: []const ?host.Output = &.{},
 
     fn known(l: *Live, id: [32]u8) ?*Refusal {
         const r = l.refusals.getPtr(id) orelse return null;
@@ -67,7 +84,7 @@ const Live = struct {
         l.units = units;
         l.id = id;
         l.out_dir = null;
-        const result = try l.builder.image(l.a, units, index, id) orelse {
+        const result = try l.builder.image(l.a, units, index, id) orelse made: {
             // The macros a script calls run before it compiles.
             var ready = true;
             for (units[index].dependencies) |dep| {
@@ -78,16 +95,54 @@ const Live = struct {
                 }
                 if (!try l.macros(units, dep.unit, keys[dep.unit], outputs)) ready = false;
             }
-            if (ready and !try l.want(id, try l.script(units[index]))) {
-                errdefer _ = l.wanted.swapRemove(id);
-                try l.builder.prepare(l.a, units, index, keys, outputs);
+            if (!ready) {
+                l.waits = true;
+                return null;
             }
-            l.waits = true;
-            return null;
+            try l.native(units, index, keys, outputs);
+            break :made try l.builder.image(l.a, units, index, id) orelse return error.MissingHostProgram;
         };
         l.out_dir = result.runtime.out_dir;
         try l.ran.put(l.keep, id, {});
         return result;
+    }
+
+    /// Compiles script `index` with this compiler. What it cannot build is refused by its causes.
+    fn native(l: *Live, units: []const Unit, index: usize, keys: []const [32]u8, outputs: []const ?host.Output) !void {
+        const store = l.builder.store;
+        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        if (l.library == null) try l.load(l.outputs);
+        const start = now();
+        const plan = try session.Session.Plan.init(a, units, index);
+        const macro_keys = try a.alloc(?[32]u8, index + 1);
+        for (macro_keys, plan.needed, units[0 .. index + 1], keys) |*to, needed, unit, key| to.* = if (needed and unit.target.kind == .proc_macro) key else null;
+        const stored = try host.expander.Macros.stored(a, store, l.cache.store.?, macro_keys);
+        const dir = std.fs.path.dirname(try store.program(a, keys[index], .older)).?;
+        try Io.Dir.cwd().createDirPath(l.io, dir);
+        const to = try path.join(a, &.{ dir, "new" });
+        const compiler: host_program.Compiler = .{ .io = l.io, .library = l.library.?, .code = store.home, .stored = store.home, .workers = l.workers };
+        const why = try compiler.compile(a, units, index, outputs, &stored, to);
+        const seconds = @as(f64, @floatFromInt(now() - start)) / 1e9;
+        if (why) |text| {
+            l.builder.diagnostic = try std.mem.join(l.a, "; ", try host_program.causes(a, text));
+            return error.BuildScriptDoesNotCompile;
+        }
+        try l.builder.adopt(a, keys[index], store.native.?, to);
+        l.compiled += 1;
+        try l.w.print("  {s} in {d:.1} s\n", .{ try l.script(units[index]), seconds });
+        try l.w.flush();
+    }
+
+    /// The library for the scripts to come, with the outputs of its own scripts once those ran.
+    fn load(l: *Live, outputs: []const ?host.Output) !void {
+        var plan = try library.plan(l.keep, l.io, l.base, .{});
+        plan.scripts = outputs;
+        const lib = try l.keep.create(library.Library);
+        lib.* = try .build(l.keep, std.heap.smp_allocator, l.io, plan, &.{ l.base, l.builder.store.home }, l.workers);
+        _ = try lib.index(l.keep, std.heap.smp_allocator, if (l.workers) |p| @intCast(p.threadCount()) else 1);
+        l.library = lib;
     }
 
     /// True when the program that runs the macros of unit `index` exists.
@@ -95,6 +150,10 @@ const Live = struct {
         const id = host.images.macroProgram(key);
         if (try files.hasFile(l.io, try l.builder.store.program(l.a, id, .older))) return true;
         const name = try std.fmt.allocPrint(l.keep, "the macros of {s}-{s}", .{ units[index].package.name, units[index].package.version });
+        if (!l.compiles_macros) {
+            l.builder.diagnostic = name;
+            return error.MacroProgramLeftOut;
+        }
         if (try l.want(id, name)) return false;
         errdefer _ = l.wanted.swapRemove(id);
         l.builder.diagnostic = "";
@@ -119,6 +178,7 @@ const Live = struct {
             if (l.known(id) != null) continue;
             const ready = l.macros(plan.units, i, key.?, found.outputs) catch |err| {
                 if (err == error.OutOfMemory) return err;
+                if (err == error.MacroProgramLeftOut) continue;
                 const name = try std.fmt.allocPrint(l.keep, "the macros of {s}-{s}", .{ plan.units[i].package.name, plan.units[i].package.version });
                 try l.refuse(id, .{ .script = name, .err = err, .plans = 1, .last = package, .detail = l.builder.diagnostic });
                 continue;
@@ -161,6 +221,8 @@ const Live = struct {
     fn commit(l: *Live, over: bool) !void {
         var store = l.builder.store;
         store.count = l.ran.count();
+        // Until the run is over some roots still wait.
+        store.roots = if (over) l.roots else 0;
         const before = try host.images.Store.open(l.keep, l.io, store.home);
         if (before) |b| if (b.count > store.count) {
             if (over) try l.w.print("readers keep the {d} outputs of tools {s}: this run has {d}. Run it with the roots of the larger run (--all).\n", .{ b.count, b.tools[0..8], store.count });
@@ -227,7 +289,17 @@ const Crew = struct {
     }
 };
 
-pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8 {
+/// Whether a finished run of this source's keys covered the first `limit` roots. Exit 1 when it did not.
+pub fn finished(a: A, io: Io, home: S, limit: usize, w: *Io.Writer) !u8 {
+    const store = try host.images.Store.open(a, io, try path.join(a, &.{ home, "host" })) orelse {
+        try w.writeAll("no build script ran with the keys of this source\n");
+        return 1;
+    };
+    try w.print("{d} build scripts have outputs, for the first {d} of {d} crates\n", .{ store.count, store.roots, limit });
+    return @intFromBool(store.roots < limit);
+}
+
+pub fn run(gpa: A, io: Io, home: S, limit: usize, compiles_macros: bool, top: usize, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const keep = arena.allocator();
@@ -248,18 +320,21 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8
     defer guard.close(io);
     const user = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
     const bin = try std.process.executableDirPathAlloc(io, keep);
-    const builder = try host.images.Builder.install(keep, io, store_dir, try path.join(keep, &.{ user, ".blaze", "bin", "blaze" }), try path.join(keep, &.{ bin, "blaze-host-worker" }), try path.join(keep, &.{ bin, "blaze-rustc" }), try path.join(keep, &.{ bin, "libblaze-macro-host.dylib" }));
+    var builder = try host.images.Builder.install(keep, io, store_dir, try path.join(keep, &.{ user, ".blaze", "bin", "blaze" }), try path.join(keep, &.{ bin, "blaze-host-worker" }), try path.join(keep, &.{ bin, "blaze-rustc" }), try path.join(keep, &.{ bin, "libblaze-macro-host.dylib" }));
+    builder.store.native = try host_program.Compiler.digest(keep, io);
     var cache = try builder.store.cached(keep, false);
     // The library and the unpacked crates never change under a finished path.
     cache.immutable = true;
     defer cache.store.?.close(io);
-    var live = Live{ .a = scratch.allocator(), .keep = keep, .io = io, .w = w, .builder = builder, .cache = &cache };
-    var failed: usize = 0;
     const base = try session.pinned(keep);
+    const lease = try pool.acquirePool(io, threads);
+    defer lease.release();
+    var live = Live{ .a = scratch.allocator(), .keep = keep, .io = io, .w = w, .builder = builder, .cache = &cache, .base = base, .compiles_macros = compiles_macros, .workers = lease.pool, .roots = limit };
+    var failed: usize = 0;
     {
-        const plan = try @import("../project/library.zig").plan(scratch.allocator(), io, base, .{});
+        const plan = try library.plan(keep, io, base, .{});
         const outputs = while (true) {
-            const round = try live.replay(scratch.allocator(), std.math.maxInt(usize), &plan);
+            const round = try live.replay(keep, std.math.maxInt(usize), &plan);
             if (!round.waits) break round.outputs;
             try live.compile();
         };
@@ -267,6 +342,9 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8
             error.MissingBuildScriptOutput, error.LibraryScriptWroteFiles => try w.print("no library for compile probes: {t}: {s}\n", .{ err, live.builder.diagnostic }),
             else => return err,
         };
+        // A script compiles against the library that its package will see.
+        live.outputs = outputs;
+        live.library = null;
     }
     var packages: std.ArrayList(names.Package) = .empty;
     if (!try names.ranked(keep, io, dir, limit, &packages)) return error.ExpectedOneCorpus;

@@ -40,12 +40,12 @@ test "rust.flow consuming capture and partial struct move use field drop flags" 
     const result = try rust.flow.family(a, ts, &q, &cache, &h, &t, t.expr_ty[@backingInt(h.value)], .rust2024, true, &children, .whole);
     try std.testing.expect(result == .body);
     try std.testing.expectEqual(1, children.items.len);
-    // The closure hands its capture on. The caller ends the field nobody took, and the result where that panics.
-    for ([_]g.Body{ result.body, children.items[0] }, [_][2]usize{ .{ 2, 1 }, .{ 0, 0 } }) |body, expected| {
+    // The closure hands its capture on. The caller calls it and ends the field nobody took.
+    // Where that destructor panics the result is not ended: the path only resumes.
+    for ([_]g.Body{ result.body, children.items[0] }, [_][2]usize{ .{ 2, 0 }, .{ 0, 0 } }) |body, expected| {
         var calls: [2]usize = @splat(0);
         for (body.blocks) |bb| {
-            try std.testing.expect(bb.terminator != .drop);
-            if (bb.terminator == .call) calls[@intFromBool(bb.cleanup)] += 1;
+            if (bb.terminator == .call or bb.terminator == .drop) calls[@intFromBool(bb.cleanup)] += 1;
         }
         try std.testing.expectEqual(expected, calls);
     }
@@ -59,7 +59,7 @@ test "rust.flow consuming capture and partial struct move use field drop flags" 
 // The drops of rustc in the 2021 edition, then in the 2024 edition.
 test "rust.flow temporaries of a block tail end where the edition says" {
     var rows: @import("../programs.zig").Rows = .{};
-    const traits = "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} fn drop<T>(_:T){} struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} enum E{Two(D,D),One(D),No} fn peek(_:&D)->i32{8} ";
+    const traits = "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} fn drop<T>(_:T){} struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} enum E{Two(D,D),One(D),No} fn peek(_:&D)->i32{8} ";
     const skip = " fn f()->i32{let mut n=0; go(&mut n,false); n}";
     const run = " fn f()->i32{let mut n=0; go(&mut n,true); n}";
     inline for (.{
@@ -80,7 +80,7 @@ test "rust.flow temporaries of a block tail end where the edition says" {
 // Each number is the order of the drops as rustc runs them, one digit each.
 test "rust.flow a value moved or replaced in part drops the rest once" {
     var rows: @import("../programs.zig").Rows = .{};
-    const traits = "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} fn drop<T>(_:T){} struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} enum E{Two(D,D),One(D),No} enum W{In(E,D),Out} ";
+    const traits = "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} fn drop<T>(_:T){} struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} enum E{Two(D,D),One(D),No} enum W{In(E,D),Out} ";
     const run = " fn f()->i32{let mut n=0; go(&mut n,true); n}";
     const skip = " fn f()->i32{let mut n=0; go(&mut n,false); n}";
     inline for (.{
@@ -117,9 +117,18 @@ test "rust.flow a box ends what it still owns and then itself" {
         .{ "fn go(l:*mut i32,c:bool){let mut m=M(D(l,1)); let mut b=Box(&mut m.0 as *mut D,l); if c {*b=D(l,3);} unsafe{*l=*l*10+6;}}", 619, 1639 },
         .{ "fn go(l:*mut i32,c:bool){let mut m=M(P{a:D(l,1),b:D(l,2)}); let b=Box(&mut m.0 as *mut P,l); if c {drop(b.a);} else {drop((*b).b);} unsafe{*l=*l*10+6;}}", 2619, 1629 },
         .{ "fn go(l:*mut i32,c:bool){let mut m=M(L(D(l,1),O::None)); let mut n=M(L(D(l,2),O::Some(Box(&mut m.0 as *mut L,l)))); let b=Box(&mut n.0 as *mut L,l); if c {let L(_,o)=*b; unsafe{*l=*l*10+5;}} unsafe{*l=*l*10+6;}}", 62199, 519629 },
+        .{ "struct G{s:D,e:Box<K>} enum K{A(D,D),B(D)} fn go(l:*mut i32,c:bool){let mut m=M(K::A(D(l,1),D(l,2))); let g=G{s:D(l,3),e:Box(&mut m.0 as *mut K,l)}; inner(g,l,c); unsafe{*l=*l*10+6;}} fn inner(g:G,l:*mut i32,c:bool)->Q{let mut g=g; if let K::A(mut x,y)=*g.e {if c {return Q::P(x);} else {*g.e=K::A(x,y);}} return Q::G(g);} enum Q{P(D),G(G)}", 31296, 23916 },
         .{ "fn go(l:*mut i32,c:bool){let mut m=M(7); let b=Box(&mut m.0 as *mut i32,l); unsafe{if c {*l=*b;}} unsafe{*l=*l*10+6;}}", 69, 769 },
     }) |row| {
         inline for (.{ skip, run }, .{ row[1], row[2] }) |end, expected| rows.check(@import("../programs.zig").expectSourceIn(.rust2024, traits ++ row[0] ++ end, expected));
     }
     try rows.end();
+}
+
+test "rust.flow a box whose pointer has a pattern ends the part that is left in it" {
+    const traits = "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} fn drop<T>(_:T){} #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} #[lang=\"manually_drop\"] struct M<T>(T); " ++
+        "#[rustc_builtin_macro(pattern_type)] macro_rules! refined {($($t:tt)*)=>{}} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U; struct Solid<T:PointeeSized>(refined!(*const T is !null)); " ++
+        "#[lang=\"owned_box\"] struct Box<T:PointeeSized>(Solid<T>,*mut i32); impl<T:PointeeSized> Drop for Box<T>{fn drop(&mut self){unsafe{*self.1=*self.1*10+9;}}} struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} struct P{a:D,b:D} ";
+    try @import("../programs.zig").expectSourceIn(.rust2024, traits ++
+        "fn f()->i32{let mut n=0; go(&mut n); n} fn go(l:*mut i32){let mut m=M(P{a:D(l,1),b:D(l,2)}); let b=Box(Solid(unsafe{transmute::<*mut P,refined!(*const P is !null)>(&mut m.0 as *mut P)}),l); drop(b.a); unsafe{*l=*l*10+6;}}", 1629);
 }

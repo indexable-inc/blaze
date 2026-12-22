@@ -597,12 +597,9 @@ fn Analysis(comptime Q: type) type {
                 if (r.node != constrain.unknown) try index.put(s.a, r.node, i);
                 s.promise(i)[i / 64] |= @as(u64, 1) << @truncate(i);
             }
-            for (s.c.twins.items) |t| try index.put(s.a, t.node, t.rigid);
             for (s.c.known.items) |e| {
                 const from = index.get(e.from) orelse continue;
                 const to = index.get(e.to) orelse continue;
-                // Of two lifetimes from around a closure, its signature promises nothing.
-                if (from != n and s.c.rigid.items[from].node != e.from and (to == n or s.c.rigid.items[to].node != e.to)) continue;
                 if (from != n) s.promise(to)[from / 64] |= @as(u64, 1) << @truncate(from);
             }
             // Whatever outlives 'static outlives everything.
@@ -662,10 +659,26 @@ fn Analysis(comptime Q: type) type {
         fn owe(s: *S, from: usize, to: usize) !bool {
             if (s.c.own_hidden.len == 0) return false;
             const x = s.outside(from) orelse return false;
-            const y = s.outside(to) orelse return false;
             const rigid = s.c.rigid.items;
             const sure = try s.proven(rigid[from].node, if (to == rigid.len) constrain.static else rigid[to].node) != null;
-            try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
+            if (s.outside(to)) |y| {
+                try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
+                return true;
+            }
+            // Only this closure knows `to`, a lifetime of one call. Whatever the body around it can
+            // name and is known to outlive `to` is enough: each shortest one.
+            var any = false;
+            for (rigid, 0..) |_, i| if (i != to and s.outlives(i, to, 0)) {
+                const y = s.outside(i) orelse continue;
+                for (rigid, 0..) |_, k| {
+                    if (k == i or k == to or s.outside(k) == null) continue;
+                    if (s.outlives(i, k, 0) and s.outlives(k, to, 0) and (k < i or !s.outlives(k, i, 0))) break;
+                } else {
+                    try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
+                    any = true;
+                }
+            };
+            if (!any) try s.needs.put(s.a, .{ .from = x, .to = .static, .guess = !sure }, {});
             return true;
         }
         /// What the body around this closure calls rigid `i`.

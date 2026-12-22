@@ -18,8 +18,6 @@ pub const Destructors = IdMap(ty.Ty, void);
 /// An instance has no lifetimes left to check, so its loans are proved in the generic body.
 pub const Part = enum {
     whole,
-    /// Every check of a generic body, without a graph to run. The graph that comes out is not for use.
-    proof,
     /// The graph of an instance whose generic body has its proof. What its types owe is still checked.
     instance,
 };

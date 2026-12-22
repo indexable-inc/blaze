@@ -1,5 +1,6 @@
 const std = @import("std");
 const code = @import("../../code/lower.zig");
+const ends = @import("../../code/dispatch.zig");
 const g = @import("../../flow/graph.zig");
 const row = @import("../../effect.zig");
 const graph = @import("graph.zig");
@@ -7,6 +8,8 @@ const Sink = struct {
     a: std.mem.Allocator,
     ids: *const code.calls.Instances,
     intrinsics: *const code.calls.intrinsics.Table,
+    ts: @import("../../types/ty.zig").Types,
+    drops: *const ends.Table,
     edges: std.ArrayList(u32) = .empty,
     jobs: u32,
     bits: row.Row = 0,
@@ -15,6 +18,12 @@ const Sink = struct {
     }
     pub fn unknown(self: *Sink) void {
         self.bits = row.all;
+    }
+    pub fn drop(self: *Sink, b: *const g.Body, d: @FieldType(g.Terminator, "drop")) !void {
+        switch (try ends.resolve(self.drops, try g.placeType(self.ts, b.locals, b.projections, d.place), d)) {
+            .trivial => {},
+            .item => |t| try self.call(.{ .constant = .{ .ty = t, .value = .zero_sized } }),
+        }
     }
     pub fn call(self: *Sink, op: g.Operand) !void {
         if (op != .constant) return self.unknown();
@@ -42,13 +51,13 @@ pub fn check(queue: anytype) !void {
     const local = try a.alloc(row.Row, n);
     const starts = try a.alloc(usize, n + 1);
     const names = try a.alloc([]const u8, n);
-    var sink: Sink = .{ .a = a, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .jobs = @intCast(jobs.len) };
+    var sink: Sink = .{ .a = a, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .ts = queue.ts, .drops = &queue.drops, .jobs = @intCast(jobs.len) };
     for (jobs, 0..) |job, i| {
         starts[i] = sink.edges.items.len;
         sink.bits = 0;
         const d = queue.ts.get(job.key).fn_def.def;
         queue.out.at = d;
-        if (job.bounds != null or job.machine != null or job.shim != null or queue.closures.items.contains(job.key)) {
+        if (job.bounds != null or job.machine != null or job.shim != null or queue.made.contains(job.key)) {
             names[i] = if (job.bounds != null) "<bounds>" else if (job.machine != null) "<assembly>" else if (job.shim != null) "<fn pointer>" else "<closure>";
             allowed[i] = row.all;
         } else {

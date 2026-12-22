@@ -135,6 +135,7 @@ pub fn linearize(self: *const SsaBuilder) !Function {
         .param_types = self.param_types,
         .param_count = self.param_count,
         .ret_type = self.ret_type,
+        .convention = self.convention,
     };
     errdefer out.deinit(self.allocator);
 

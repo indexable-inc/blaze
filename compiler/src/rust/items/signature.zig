@@ -219,6 +219,21 @@ pub fn checked(q: anytype, d: Def) Error!query.Stored {
     return above.checked(q, d);
 }
 
+pub fn graph(q: anytype, d: Def) Error!query.Stored {
+    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    return above.graph(q, d, false);
+}
+
+pub fn graphInConst(q: anytype, d: Def) Error!query.Stored {
+    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    return above.graph(q, d, true);
+}
+
+pub fn revealed(q: anytype, d: Def) Error!ty.Ty {
+    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    return above.revealed(q, d);
+}
+
 pub fn callable(q: anytype, d: Def) Error!query.Callable {
     if (@hasField(@TypeOf(q.*), "bodies")) return q.bodies.callable(d);
     return (try closure(q, d)).value;

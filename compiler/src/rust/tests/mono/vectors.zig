@@ -6,7 +6,7 @@ test "rust.code vector lanes, instructions and the evaluator agree" {
     defer arena.deinit();
     const a = arena.allocator();
     const prelude =
-        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
         \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
         \\#[repr(simd)] struct S<E,const N:usize>([E;N]); impl<E,const N:usize> Duplicable for S<E,N> {}
         \\struct I<const N:usize>([u32;N]);
@@ -86,7 +86,7 @@ test "rust.code vector lanes, instructions and the evaluator agree" {
 test "rust.code vector shuffles, casts and lane access" {
     const dispatch = @import("../programs.zig");
     const prelude =
-        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
         \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
         \\#[rustc_intrinsic] const unsafe fn simd_shuffle<T,U,V>(x:T,y:T,i:U)->V;
         \\#[rustc_intrinsic] const unsafe fn simd_cast<T,U>(x:T)->U;
@@ -151,7 +151,7 @@ test "rust.code vector shuffles, casts and lane access" {
 test "rust.code vector square roots, fused sums and rounding at the edges" {
     const dispatch = @import("../programs.zig");
     const prelude =
-        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
         \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
         \\#[rustc_intrinsic] unsafe fn simd_fsqrt<T>(x:T)->T;
         \\#[rustc_intrinsic] const unsafe fn simd_fma<T>(x:T,y:T,z:T)->T;
@@ -185,7 +185,7 @@ test "rust.code vector square roots, fused sums and rounding at the edges" {
 test "rust.code masked and scattered vector memory" {
     const dispatch = @import("../programs.zig");
     const prelude =
-        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
         \\#[lang="structural_peq"] trait Structural {} impl Structural for Align {}
         \\impl<T> Duplicable for *const T {} impl<T> Duplicable for *mut T {}
         \\enum Align{Unaligned=0,Element=1,Vector=2}

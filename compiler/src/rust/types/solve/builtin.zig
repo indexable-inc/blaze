@@ -301,7 +301,8 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         inline .array, .slice => |a| return try req.prove(s, a.elem),
         .prim, .arbitrary_int, .fn_ptr, .fn_def, .err => return yes,
         .infer => return maybe,
-        .alias => |a| return if (a.kind == .opaque_) error.OpaqueAutoTrait else null,
+        // Whether the type behind an `impl Trait` is `Send` is no secret.
+        .alias => |a| return if (a.kind == .opaque_) try req.prove(s, try s.asCompared(try fold.subst(s.ts, try s.q.revealed(a.def), a.args))) else null,
         .dynamic, .foreign, .param, .placeholder => return null,
         else => return error.InvalidAutoSelf,
     }
@@ -446,8 +447,11 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
         var value = out;
         const answer = try s.normalize(&value);
         if (answer.status != .yes) return answer;
-        const target = p.is_projection.term.term();
-        return check(try relate.eq(s.table, if (erased) try fold.erase(s.ts, target) else target, value), goal);
+        var target = p.is_projection.term.term();
+        if (erased) target = try fold.erase(s.ts, target);
+        const expected = try s.normalize(&target);
+        if (expected.status != .yes) return expected;
+        return check(try relate.eq(s.table, target, value), goal);
     }
     return yes;
 }
