@@ -132,10 +132,21 @@ const Dependencies = struct {
 
 const chosen = "BLAZE_PROGRAM";
 
-/// Says for each program whether it does what rustc's does, and returns how many do. One that stops the build
-/// of all is built alone, for its reasons, and the others are built without it. Where no place in
-/// one is named, the set is halved instead.
+/// Says for each program whether it does what rustc's does, and returns how many do. One that did not build
+/// in the last run is built alone, so that the others are not built twice.
 pub fn run(gpa: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs: []const Program, panic: Panic, pool: *WorkPool, w: *Io.Writer) !usize {
+    var fine: std.ArrayList(Program) = .empty;
+    defer fine.deinit(gpa);
+    var matched: usize = 0;
+    for (programs) |p| {
+        if (!try oracles.marked(io, p.name)) try fine.append(gpa, p) else matched += try group(gpa, io, lib, oracles, &.{p}, panic, pool, w);
+    }
+    return matched + try group(gpa, io, lib, oracles, fine.items, panic, pool, w);
+}
+
+/// One that stops the build of all is built alone, for its reasons, and the others are built without it.
+/// Where no place in one is named, the set is halved instead.
+fn group(gpa: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs: []const Program, panic: Panic, pool: *WorkPool, w: *Io.Writer) !usize {
     if (programs.len == 0) return 0;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -148,11 +159,13 @@ pub fn run(gpa: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs
         const n = found orelse break :blk error.NotBuilt;
         try w.writeAll(out.written());
         try w.flush();
+        if (programs.len == 1) try oracles.mark(io, programs[0].name, false);
         return n;
     } else |err| err;
     if (programs.len == 1) {
         try w.print("{s}run: {s} FAILED {t}\n", .{ out.written(), programs[0].name, why });
         try w.flush();
+        try oracles.mark(io, programs[0].name, true);
         return 0;
     }
     var bad: std.ArrayList(Program) = .empty;
@@ -162,10 +175,10 @@ pub fn run(gpa: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs
         try w.print("run: {d} programs do not build together ({t}), so each half is built\n", .{ programs.len, why });
         try w.flush();
         const half = programs.len / 2;
-        return try run(gpa, io, lib, oracles, programs[0..half], panic, pool, w) + try run(gpa, io, lib, oracles, programs[half..], panic, pool, w);
+        return try group(gpa, io, lib, oracles, programs[0..half], panic, pool, w) + try group(gpa, io, lib, oracles, programs[half..], panic, pool, w);
     }
-    var matched = try run(gpa, io, lib, oracles, good.items, panic, pool, w);
-    for (bad.items) |p| matched += try run(gpa, io, lib, oracles, &.{p}, panic, pool, w);
+    var matched = try group(gpa, io, lib, oracles, good.items, panic, pool, w);
+    for (bad.items) |p| matched += try group(gpa, io, lib, oracles, &.{p}, panic, pool, w);
     return matched;
 }
 
