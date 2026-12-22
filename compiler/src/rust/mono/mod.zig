@@ -15,6 +15,8 @@ const Body = rust.graph.Body;
 const adapters = @import("dispatch.zig");
 const intrinsics = @import("intrinsics.zig");
 const calls = rust.code.calls;
+const places = @import("../code/places.zig");
+const witness = @import("../ext/types/witness.zig");
 pub const native = @import("native.zig");
 pub const foreign_fixture = @embedFile("foreign.rs");
 pub const start_fixture = @embedFile("start.rs");
@@ -126,12 +128,17 @@ const Queue = struct {
         defer _ = self.evaluating.remove(key);
         const generic = try self.graph(key.def, key.args);
         const bits = try self.scalar(generic, key.args, self.evaluating.count());
-        try self.pool.scalar(key, try self.concrete(generic.locals[0].ty, key.args), bits);
+        try self.pool.scalar(key, try self.represent(generic.locals[0].ty, key.args), bits);
     }
 
     fn normal(context: *anyopaque, t: T) anyerror!T {
         const self: *Queue = @ptrCast(@alignCast(context));
-        return self.concrete(t, T.no_args);
+        return self.represent(t, T.no_args);
+    }
+
+    /// The type a value has in code. Function items keep their witnesses, which select impls.
+    pub fn represent(self: *Queue, term: T, args: T) anyerror!T {
+        return witness.represent(self.ts, try self.concrete(term, args));
     }
 
     pub fn concrete(self: *Queue, term: T, args: T) anyerror!T {
@@ -176,7 +183,7 @@ const Queue = struct {
         const foreign = q.node(f.def).item_fn.body == .none;
         const signature = try q.signature(f.def);
         if (signature.is_async) return error.GapAsyncBody;
-        const sig = try self.concrete(signature.sig, f.args);
+        const sig = try self.represent(signature.sig, f.args);
         const abi = self.ts.get(sig).sig.abi;
         if (abi != .empty and abi != self.c) return error.GapAbi;
         const symbol = if (foreign) blk: {
@@ -286,10 +293,19 @@ const Queue = struct {
             for (src, dest) |v, *p| p.* = try self.visit(v, args, depth, body);
             @field(g, name) = dest;
         }
-        for (g.blocks) |block| for (try rust.code.range(rust.graph.Statement, g.statements, block.statements)) |stmt| {
+        for (g.blocks) |block| for (try rust.code.range(rust.graph.Statement, g.statements, block.statements), block.statements.start..) |stmt, i| {
             if (stmt != .assign) continue;
             const r = stmt.assign.value;
-            if (r == .cast and r.cast.kind == .unsize) try self.dispatch.cast(self, g, r.cast, depth);
+            if (r != .cast or r.cast.kind != .unsize) continue;
+            const old = body.statements[i].assign.value.cast;
+            const from = switch (old.value) {
+                .constant => |k| k.ty,
+                .copy, .move => |p| body.locals[@backingInt(p.local)].ty,
+            };
+            // The vtable would hold T's impl: a represented type no longer names its witness.
+            const seen = try self.concrete(from, args);
+            if (self.ts.tag(try places.pointee(self.ts, r.cast.ty)) == .dynamic and seen != try witness.represent(self.ts, seen)) return error.GapWitnessObject;
+            try self.dispatch.cast(self, g, r.cast, depth);
         };
         var rewrite: intrinsics.Rewrite = .{ .a = self.scratch, .ts = self.ts, .b = &g, .blocks = blocks };
         for (blocks, 0..) |*block, i| {
@@ -307,7 +323,18 @@ const Queue = struct {
 
     fn visit(self: *Queue, v: anytype, args: T, depth: u32, parent: ?Body) anyerror!@TypeOf(v) {
         const V = @TypeOf(v);
-        if (V == T) return if (parent == null) fold.subst(self.ts, v, args) else self.closures.physical(self.ts, try self.dispatch.resolve(self, try self.concrete(v, args)));
+        if (V == T) {
+            if (parent == null) return fold.subst(self.ts, v, args);
+            const t = try self.closures.physical(self.ts, try self.dispatch.resolve(self, try self.concrete(v, args)));
+            // A list holds the arguments of an item, which keep their witnesses.
+            if (!self.ts.flags(t).has_via or self.ts.tag(t) == .list) return t;
+            if (self.ts.tag(t) != .fn_def) return witness.represent(self.ts, t);
+            // An intrinsic works on the representation, so it has no witness to keep.
+            if (try self.dispatch.rule(self, .{ .constant = .{ .ty = t, .value = .zero_sized } }) == null) return t;
+            const item = self.ts.get(t).fn_def;
+            return self.ts.make(.{ .fn_def = .{ .def = item.def, .args = try witness.represent(self.ts, item.args) } });
+        }
+        if (V == rust.graph.Rvalue and v == .cast and v.cast.kind == .witness) return .{ .use = try self.visit(v.cast.value, args, depth, parent) };
         if (V == rust.graph.Place and self.closures.items.count() != 0) return self.closures.place(self.ts, parent.?, v);
         if (V == rust.graph.Operand and v != .constant and self.closures.items.count() != 0) {
             const p = if (v == .move) v.move else v.copy;

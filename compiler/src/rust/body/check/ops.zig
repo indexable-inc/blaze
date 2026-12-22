@@ -1,4 +1,5 @@
 //! Primitive operators constrain inference now. Legality follows numeric fallback.
+const witness = @import("../../ext/types/witness.zig");
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
@@ -82,8 +83,8 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         try c.adjust(e, .never_to_any, b);
         return b;
     }
-    if (c.ts.flags(a).has_via or c.ts.flags(b).has_via)
-        if (try @import("../../ext/types/witness.zig").convert(c, e, a, b)) |t| return t;
+    if (try witness.mentions(c, a) or try witness.mentions(c, b))
+        if (try witness.convert(c, e, a, b)) |t| return t;
     const x = c.ts.get(a);
     const y = c.ts.get(b);
     if (x == .ref and (y == .ref or y == .ptr)) {
