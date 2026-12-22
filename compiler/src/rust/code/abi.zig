@@ -202,7 +202,7 @@ pub fn words(ts: ty.Types, whole: ty.Ty, c: bool, records: ?*const records_api.T
             // One field in one register is passed as the field, whatever the attribute.
             if (!rec.c and (class != .word or rec.fields.len != 1)) return error.GapCRepresentation;
             for (rec.fields) |field| if (soft.within(ts, records, field)) return error.GapCAggregate;
-            if (class == .memory) return if (rec.info.size <= 16 or !records_api.wordsOnly(ts, rec)) error.GapCAggregate else 1;
+            if (class == .memory) return if (rec.info.size <= 16 or !records_api.holdsInteger(ts, records, t)) error.GapCAggregate else 1;
             return if (rec.fields.len == 1 or rec.compact()) 1 else 2;
         },
         else => {},

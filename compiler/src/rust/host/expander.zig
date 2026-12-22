@@ -49,6 +49,16 @@ pub const Macros = struct {
     program: *const fn (*const Macros, A, Digest) anyerror!S,
     /// By unit: the identity of each macro crate. Null where it waits for a build script.
     ids: []const ?Digest,
+    twin: ?Twin = null,
+
+    /// Runs a second program of the same macro crate on every packet, to compare what two compilers made.
+    pub const Twin = struct {
+        context: *anyopaque,
+        /// Null when there is no second program.
+        program: *const fn (*anyopaque, A, Digest) anyerror!?S,
+        /// `other` is null when the second program failed, and `why` says how.
+        compared: *const fn (*anyopaque, Digest, usize, S, ?S, S) anyerror!void,
+    };
 
     pub fn stored(a: A, store: images.Store, records: Dir, keys: []const ?Digest) !Macros {
         return .{ .io = store.io, .home = store.home, .worker = try store.tool(a, "worker"), .library = try store.tool(a, "macros"), .tools = try store.expanding(a), .records = records, .program = ofStore, .ids = keys };
@@ -326,7 +336,19 @@ const Run = struct {
         const packet = try batch.encode(a, requests, g.source, if (r.caller.output) |o| o.out_dir else null, reads, seen);
         var runner: host.Runner = .{ .io = m.io, .worker = m.worker, .reads = reads, .program = .{ .library = m.library } };
         defer detail.* = runner.diagnostic;
-        const ran = try runner.expand(a, works[0].home.program, g.source, out, try std.mem.concat(a, Env, &.{ seen, &.{.{ .name = "BLAZE_MACRO_HOST", .value = m.library }} }), packet);
+        const env = try std.mem.concat(a, Env, &.{ seen, &.{.{ .name = "BLAZE_MACRO_HOST", .value = m.library }} });
+        const ran = try runner.expand(a, works[0].home.program, g.source, out, env, packet);
+        if (m.twin) |twin| if (try twin.program(twin.context, a, works[0].home.id)) |second| {
+            const beside = try join(a, &.{ out, "twin" });
+            try Dir.cwd().createDirPath(m.io, beside);
+            var again = runner;
+            again.diagnostic = "";
+            const other: ?S = if (again.expand(a, second, g.source, beside, env, packet)) |x| x.stdout else |err| blk: {
+                again.diagnostic = try std.fmt.allocPrint(a, "{t}: {s}", .{ err, again.diagnostic });
+                break :blk null;
+            };
+            try twin.compared(twin.context, works[0].home.id, works.len, ran.stdout, other, again.diagnostic);
+        };
         var reading: batch.Reading = .{ .bytes = .{ .rest = ran.stdout } };
         const done = try a.alloc(batch.Reading.One, works.len);
         for (done, requests) |*one, q| one.* = try reading.next(a, q);
