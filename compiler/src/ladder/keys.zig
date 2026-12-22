@@ -117,15 +117,17 @@ pub const Keys = struct {
             slot.value_ptr.instructions += s.instructions;
             slot.value_ptr.n += 1;
         }
-        const Order = struct {
-            values: @TypeOf(sums.values()),
-            pub fn lessThan(o: @This(), x: usize, y: usize) bool {
-                return o.values[x].instructions > o.values[y].instructions;
+        // The map's own sort inserts one by one, which is quadratic: 20 s for 100,000 functions.
+        const order = try scratch.alloc(u32, sums.count());
+        defer scratch.free(order);
+        for (order, 0..) |*x, i| x.* = @intCast(i);
+        std.mem.sortUnstable(u32, order, sums.values(), struct {
+            fn before(values: @TypeOf(sums.values()), x: u32, y: u32) bool {
+                return if (values[x].instructions != values[y].instructions) values[x].instructions > values[y].instructions else x < y;
             }
-        };
-        sums.sort(Order{ .values = sums.values() });
-        const n = @min(ledger.Cost.kept, sums.count());
-        for (sums.keys()[0..n], sums.values()[0..n]) |unit, sum| {
+        }.before);
+        for (order[0..@min(ledger.Cost.kept, order.len)]) |i| {
+            const unit, const sum = .{ sums.keys()[i], sums.values()[i] };
             const at = try bodies.excerpt(k.crates[unit.def.crate], k.crates[unit.def.crate].row(unit.def).place, null, .{});
             try out.append(a, .{ .rung = unit.rung, .path = try k.path(a, unit.def), .file = try a.dupe(u8, at.path), .line = at.line, .instructions = sum.instructions, .n = sum.n });
         }
