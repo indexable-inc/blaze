@@ -43,11 +43,20 @@ pub const Library = struct {
         }
         const planned = now() - start;
         const instructions = meter.spent();
+        var l = try build(a, backing, io, units, roots, pool);
+        l.graph_ns = planned;
+        l.graph_instructions = instructions;
+        return l;
+    }
+
+    /// The library that `units` describes. The outputs of its scripts are below `roots`, as its sources are.
+    pub fn build(a: A, backing: A, io: std.Io, given: session.Session.Plan, roots: []const S, pool: ?*WorkPool) !Library {
+        var units = given;
         var front = try session.Session.init(a, &.{});
         front.lane = .init(backing);
         errdefer front.lane.deinit();
         const built = try files.build(&units, &front, .{ .io = io, .roots = roots }, pool);
-        return .{ .front = front, .plan = units, .graph_ns = planned, .graph_instructions = instructions, .names_instructions = built };
+        return .{ .front = front, .plan = units, .graph_ns = 0, .graph_instructions = 0, .names_instructions = built };
     }
 
     /// Finds the impls of the library. A few that it cannot place do not stop the programs on top.

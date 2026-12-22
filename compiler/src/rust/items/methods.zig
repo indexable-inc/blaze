@@ -98,7 +98,6 @@ fn Compare(comptime Q: type) type {
                 if (done.status == .yes) continue;
                 return if (try @import("wf.zig").unexpanded(q, table.ts, done.failed orelse t.*)) error.GapUnexpandedMacro else error.MethodNormalization;
             }
-            if (table.owed.items.len != 0) return error.MethodOutlives;
             try formed.append(a, y);
             return c.attempt(&solver, x, y, formed.items, &values);
         }
@@ -115,12 +114,14 @@ fn Compare(comptime Q: type) type {
 
         fn attempt(c: *S, solver: *types.solve.Solver(Q), x: ty.List, y: ty.List, formed: []const ty.Term, values: *Values) !?[]const u8 {
             const table = solver.table;
+            const debts = table.owed.items.len;
             const snap = table.snapshot();
             defer table.rollback(snap);
             var relation: subtype.Relation(Q) = .{ .table = table, .q = c.q, .cache = solver.cache };
             defer relation.deinit();
             if (!try relation.function(x, y, 0)) return "E0053";
-            const granted: []const outlives.Bound = if (values.found.items.len == 0) &.{} else try c.wellFormed(table, formed);
+            const granted: []const outlives.Bound = if (values.found.items.len == 0 and debts == 0) &.{} else try c.wellFormed(table, formed);
+            for (0..debts) |i| if (try c.pays(solver, &relation, granted, table.owed.items[i])) |code| return code;
             if (try values.bounds(solver, &relation, granted)) |code| return code;
             if (relation.edges.count() == 0 or try relation.refusal(&.{}) == null) return null;
             const a = table.a;
@@ -136,6 +137,19 @@ fn Compare(comptime Q: type) type {
             for (try c.wellFormed(table, formed)) |b| if (ty.isRegion(table.ts.tag(b.subject)))
                 try known.append(a, .{ .long = b.subject, .short = b.bound });
             return relation.refusal(known.items);
+        }
+
+        /// Normalizing the signatures used an impl that asks for this. Null when it holds here.
+        fn pays(c: *S, solver: *types.solve.Solver(Q), relation: *subtype.Relation(Q), granted: []const outlives.Bound, debt: outlives.Owed) !?[]const u8 {
+            const ts = solver.ts;
+            const said: outlives.Said = switch (debt.need) {
+                .predicate => |i| try outlives.instance(ts, (try outlives.declared(c.q, debt.def))[i], debt.args),
+                .header => .{ .subject = debt.subject, .bound = .re_static, .binder = false },
+                // Only a table that erases lifetimes owes these.
+                .goal, .result => return error.MethodOutlives,
+            };
+            if (said.binder) return error.GapQuantifiedOutlives;
+            return Parts.lack(solver, relation, granted, said);
         }
 
         /// What the caller proved to name the trait's signature and the header of the impl.
@@ -183,6 +197,7 @@ fn Compare(comptime Q: type) type {
             fn bounds(v: *Values, solver: *types.solve.Solver(Q), relation: *subtype.Relation(Q), granted: []const outlives.Bound) !?[]const u8 {
                 const ts = v.table.ts;
                 const mark = v.found.items.len;
+                const debts = v.table.owed.items.len;
                 // What a bound named goes with the attempt that made it.
                 defer {
                     v.found.shrinkRetainingCapacity(mark);
@@ -196,9 +211,7 @@ fn Compare(comptime Q: type) type {
                         if (outlives.is(ts, pred)) {
                             const said = try outlives.read(ts, pred);
                             if (said.binder) return error.GapQuantifiedOutlives;
-                            var parts: Parts = .{ .solver = solver, .relation = relation, .granted = granted, .bound = said.bound };
-                            _ = try parts.visit(try v.table.resolve(said.subject));
-                            if (parts.lacks) return if (said.bound == ty.Term.re_static) "E0310" else "E0309";
+                            if (try Parts.lack(solver, relation, granted, said)) |code| return code;
                             continue;
                         }
                         var goal = ts.get(pred);
@@ -219,7 +232,7 @@ fn Compare(comptime Q: type) type {
                         if (!try relation.same(goal.is_projection.term.term(), t)) return "E0271";
                     }
                 }
-                return if (v.table.owed.items.len != 0) error.GapTraitOpaque else null;
+                return if (v.table.owed.items.len != debts) error.GapTraitOpaque else null;
             }
         };
 
@@ -230,6 +243,15 @@ fn Compare(comptime Q: type) type {
             granted: []const outlives.Bound,
             bound: ty.Term,
             lacks: bool = false,
+
+            /// Null when `said` holds as far as types go; what it asks of lifetimes goes to `relation`.
+            fn lack(solver: *types.solve.Solver(Q), relation: *subtype.Relation(Q), granted: []const outlives.Bound, said: outlives.Said) !?[]const u8 {
+                const bound = try solver.table.resolve(said.bound);
+                var parts: Parts = .{ .solver = solver, .relation = relation, .granted = granted, .bound = bound };
+                _ = try parts.visit(try solver.table.resolve(said.subject));
+                if (!parts.lacks) return null;
+                return if (bound == ty.Term.re_static) "E0310" else "E0309";
+            }
 
             fn better(p: *Parts, best: *?ty.Term, t: ty.Term, said: outlives.Said) void {
                 if (said.binder or said.subject != t) return;

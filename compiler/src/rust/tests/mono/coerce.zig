@@ -121,6 +121,8 @@ test "rust.code pointers and integers behind a pattern" {
     var failed: usize = 0;
     for ([_][]const u8{
         "const fn run()->i32{let x=[1,30,7]; let b=many(&x); let s=see(&b); s[1]+s[2]}",
+        // A reference to a value with a pattern is one word.
+        "const fn same(x:&refined!(u32 is 1..))->&refined!(u32 is 1..){x} const fn run()->i32{let x:Pos=unsafe{transmute(37u32)}; let y=*same(&x.0); unsafe{transmute(y)}}",
         // Both operands of an operator have their types read through the pointer inside a box.
         "#[lang=\"owned_box\"] struct Own<T:PointeeSized>(Solid<T>,()); struct Held{m:Own<[i32;3]>} const fn run()->i32{let mut x=[1,30,7]; let mut h=Held{m:Own(Solid{p:unsafe{transmute(&mut x)}},())}; h.m[1]+=6; h.m[1]+1}",
         "const fn run()->i32{let x=Inner{a:1,code:37}; let b=solid(&x); let c=b; unsafe{(*transmute::<refined!(*const Inner is !null),&Inner>(c.0.p)).code}}",
