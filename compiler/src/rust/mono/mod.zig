@@ -696,7 +696,10 @@ pub const Queue = struct {
         q.current = d.owner();
         const checked = try self.checkedBody(d);
         // Flow needs concrete ownership facts before it can elaborate drops.
-        const flow: Flow = .{ .queue = self, .home = home, .output = try self.concrete(try self.declaredOutput(d), args), .overflow = self.overflows(d) };
+        const declared = try self.declaredOutput(d);
+        // The types of a closed body keep the lifetimes that they bind, and its loans are proved with them.
+        const output = if (checked.open) try self.concrete(declared, args) else try fold.erase(self.ts, declared);
+        const flow: Flow = .{ .queue = self, .home = home, .output = output, .overflow = self.overflows(d) };
         var children: std.ArrayList(Body) = .empty;
         if (checked.body.h.unrolled == 0) {
             var typed = if (checked.open) try self.visit(checked.body.t, args, 0, null) else checked.body.t;
