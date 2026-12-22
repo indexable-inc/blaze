@@ -49,7 +49,7 @@ const Carrier = struct {
 };
 const Link = struct { to: usize, next: ?usize };
 const Access = enum { read, move, write, live, dead, shared, unique, mutable, reserve, argument, activate, indirect_write };
-const Event = struct { origin: Origin, local: g.Local, access: Access, path: usize, indirect: bool = false, source: ?usize = null };
+const Event = struct { origin: Origin, local: g.Local, access: Access, path: usize, indirect: bool = false, nested_mut: ?bool = null, source: ?usize = null };
 const Totals = struct { exact: Counts = .{}, subtree: Counts = .{} };
 const Key = struct { prefix: usize, field: u32 };
 const Block = struct {
@@ -130,15 +130,35 @@ const Analysis = struct {
         try s.events.append(s.a, .{ .origin = s.origin, .local = local, .access = access, .path = @backingInt(local) });
     }
 
+    fn nestedMutable(s: *Analysis, p: g.Place) !bool {
+        const ts = s.ts orelse return error.ExternalReborrow;
+        var ty = s.b.locals[@backingInt(p.local)].ty;
+        var mutable = true;
+        for (s.b.projection(p)) |step| switch (step) {
+            .deref => {
+                const value = ts.get(ty);
+                if (value != .ref) return error.GapRawReborrow;
+                mutable = mutable and value.ref.mutability == .mut;
+                ty = value.ref.ty;
+            },
+            .field => |field| ty = field.ty,
+            .index, .constant_index => ty = switch (ts.get(ty)) {
+                .array => |v| v.elem,
+                .slice => |v| v.elem,
+                else => return error.GapIndexBase,
+            },
+            .downcast => {},
+            .subslice => return error.IndexedOrVariantLoan,
+        };
+        return mutable;
+    }
+
     fn project(s: *Analysis, p: g.Place, access: Access) !Event {
         var e: Event = .{ .origin = s.origin, .local = p.local, .access = access, .path = @backingInt(p.local) };
         for (s.b.projection(p), 0..) |proj, index| switch (proj) {
             .deref => {
-                if (index != 0) {
-                    if (access != .read) return error.NestedDeref;
-                    continue;
-                }
                 if (access == .move) return error.MoveThroughReference;
+                if (index != 0 and e.nested_mut == null) e.nested_mut = try s.nestedMutable(p);
                 e.indirect = true;
                 if (access == .write) e.access = .indirect_write;
             },
@@ -438,7 +458,7 @@ const Analysis = struct {
             const cs = counts orelse continue;
             if (s.mixed and c.loan != null) s.locals[id].origins = s.reaching.before[s.blocks[s.current].first + i];
             const n = s.conflicts(cs, ev.path);
-            const mutable = if (ev.indirect) (if (c.loan) |l| l.kind == .mutable else blk: {
+            const mutable = ev.nested_mut orelse if (ev.indirect) (if (c.loan) |l| l.kind == .mutable else blk: {
                 const ts = s.ts orelse return error.ExternalReborrow;
                 const t = ts.get(s.b.locals[id].ty);
                 if (t != .ref) return error.GapRawReborrow;
