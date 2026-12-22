@@ -37,7 +37,7 @@ pub const packaged = [_]Packaged{
 };
 
 /// Std is linked, but only what `main` reaches becomes code.
-pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, extern_types, ptr_metadata, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
+pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
 /// Whole programs as a person writes them, with std's own start.
 pub const whole = [_]Program{
     .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },
@@ -94,6 +94,20 @@ pub const all = [_]Program{
     \\    n += fabsf(new(-2.5)).1.0.0 as i32 + ldexp(new(1.5), new(3)).1.0.0 as i32 + labs(new(-7)).1.0.0 as i32;
     \\    n + less(In(&x), In(&y)).1.0.0 + small(new(-5), new(40), new(true), new(3.5)).get() as i32
     \\} }
+    },
+    .{ .name = "never_values", .body =
+    \\trait Report { fn report(self) -> i32; }
+    \\impl Report for ! { fn report(self) -> i32 { self } }
+    \\impl Report for u8 { fn report(self) -> i32 { self as i32 } }
+    \\struct Held(!);
+    \\impl Held { fn join(self) { self.0 } fn text(&self) -> &'static str { self.0 } }
+    \\fn all<T: Report>(x: Result<T, i32>) -> i32 { match x { Ok(v) => v.report(), Err(e) => e } }
+    \\fn either(x: Result<i32, !>) -> i32 { match x { Ok(v) => v, Err(e) => e } }
+    \\fn run() -> i32 {
+    \\    let held: Option<Held> = None; let text = held.as_ref().map_or("abc", Held::text);
+    \\    if let Some(h) = held { h.join(); }
+    \\    all::<!>(Err(30)) + all(Ok(4u8)) + either(Ok(7)) + text.len() as i32
+    \\}
     },
     .{ .name = "constant_checks", .body = "const ON: (bool, bool) = (core::intrinsics::overflow_checks(), core::intrinsics::ub_checks()); const HEX: u8 = { let mut n = 0u8; let mut i = 0; while i < 9 { n += i; i += 1; } n }; fn run() -> i32 { ON.0 as i32 + ON.1 as i32 * 2 + HEX as i32 }" },
     .{ .name = "foreign_types", .body =
