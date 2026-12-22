@@ -345,7 +345,7 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
     try std.testing.expectEqual(before + 2, table.bounds.builds);
 }
 
-// zig build test -Doptimize=ReleaseFast -Dfilter='rust.types adapter'
+// BLAZE_TEST_JOBS=1 zig build test -j2 -Doptimize=ReleaseFast -Dfilter='rust.types adapter'
 test "rust.types adapter chain throughput and recursion limits" {
     const a = std.testing.allocator;
     var global: ty.Global = undefined;
@@ -389,7 +389,8 @@ test "rust.types adapter chain throughput and recursion limits" {
             try std.testing.expect((try s.prove(try w.goal(text))).status == .yes);
         }
         const ns = now() - parse_start;
-        std.debug.print("text parse + cache reset + solve bytes={d} ns={d}\n", .{ rounds * text.len, ns });
+        const rate = @as(f64, rounds * text.len * 1000) / @as(f64, @floatFromInt(ns));
+        std.debug.print("synthetic adapter parse + cache reset + solve bytes={d} ns={d} {d:.2} MB/s per core\n", .{ rounds * text.len, ns, rate });
         std.debug.print("adapter bytes={d} cold_ns={d} cached_ns={d} samples={d}\n", .{ text.len, cold, elapsed, n });
     }
     try std.testing.expect((try s.prove(try w.goal("Wi"))).status == .ambiguous);
