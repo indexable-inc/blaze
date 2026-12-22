@@ -29,8 +29,9 @@ BLAZE_TEST_JOBS=2 zig build test -j2 -Dfilter=rust.host
 env -i "$root/worker" "$root/client.dylib" "$root/src" "$root/macros" "$root/dependency" >/dev/null
 zig run -j2 -O ReleaseFast src/rust/host/bench.zig
 cd src/rust/host
+printf 'test { _ = @import("src_compiler/rust/host/spawn.zig"); }\n' >"$root/spawn_test.zig"
 for arch in x86_64 aarch64; do
     zig cc -target "$arch-linux-gnu" -O2 -Wall -Werror -c linux.c -o "$root/$arch.o"
-    zig test -j2 -target "$arch-linux-gnu" -lc -fno-emit-bin spawn.zig
+    zig test -j2 -target "$arch-linux-gnu" -lc -fno-emit-bin "$root/spawn_test.zig"
 done
 zig cc -target x86_64-windows-gnu -Wall -Werror -c windows.c -o "$root/windows.o"

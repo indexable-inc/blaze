@@ -25,7 +25,7 @@ fn numericEnd(src: S) usize {
     return i;
 }
 
-fn literal(src: S, span: b.Span) !Literal {
+pub fn literal(src: S, span: b.Span) !Literal {
     if (src.len == 0) return error.InvalidMacroText;
     const negative = src[0] == '-';
     const token = src[@intFromBool(negative)..];
