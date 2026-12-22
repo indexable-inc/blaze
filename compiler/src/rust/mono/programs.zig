@@ -81,6 +81,26 @@ pub const all = [_]Program{
     \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
     \\}
     },
+    .{ .name = "caller_generic", .body =
+    \\use core::panic::Location;
+    \\#[track_caller] fn item(x: u32) -> u32 { let l = Location::caller(); x ^ l.line().wrapping_mul(31) ^ l.column() }
+    \\struct S(u32);
+    \\impl From<u32> for S { #[track_caller] fn from(x: u32) -> S { S(item2(x)) } }
+    \\#[track_caller] fn item2(x: u32) -> u32 { item(x) }
+    \\fn once<F: FnOnce(u32) -> u32>(f: F) -> u32 { f(9) }
+    \\fn many<F: FnMut(u32) -> u32>(mut f: F) -> u32 { f(9) ^ f(4) << 3 }
+    \\fn by<F: Fn(u32) -> u32>(f: &F) -> u32 { f(9) ^ f(2) << 5 }
+    \\fn run() -> i32 {
+    \\    let mut h = once(item);
+    \\    h = h.wrapping_mul(7) ^ many(item);
+    \\    h = h.wrapping_mul(7) ^ by(&item);
+    \\    h = h.wrapping_mul(7) ^ once(item as fn(u32) -> u32);
+    \\    h = h.wrapping_mul(7) ^ match Some(9u32).map(item) { Some(x) => x, None => 0 };
+    \\    let s: Option<S> = Some(8u32).map(S::from);
+    \\    h = h.wrapping_mul(7) ^ match s { Some(S(x)) => x, None => 0 };
+    \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
+    \\}
+    },
     .{ .name = "bits", .body =
     \\macro_rules! mix { ($h:ident: $($t:ty),*) => { $({
     \\    let mut x = 1 as $t;

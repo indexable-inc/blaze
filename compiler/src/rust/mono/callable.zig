@@ -108,6 +108,7 @@ const Builder = struct {
     }
 };
 
+/// A `#[track_caller]` function called from here reports where the library declares the method, as in rustc.
 fn start(queue: anytype, key: T) !Builder {
     return .{ .a = queue.a, .origin = adapters.definitionSite(queue.q, queue.ts.get(key).fn_def.def).origin };
 }
@@ -153,10 +154,7 @@ fn method(queue: anytype, key: T, wanted: ty.ClosureKind, callable: T, tuple: T)
     var owned = false;
     const callee: g.Operand = switch (ts.get(callable)) {
         .fn_ptr => .{ .copy = value },
-        .fn_def => blk: {
-            if (try adapters.tracked(q, ts.get(try queue.dispatch.resolve(queue, callable)).fn_def.def)) return error.GapGenericCallerLocation;
-            break :blk .{ .constant = .{ .ty = callable, .value = .zero_sized } };
-        },
+        .fn_def => .{ .constant = .{ .ty = callable, .value = .zero_sized } },
         .closure => |closure| blk: {
             const target = try ts.make(.{ .fn_def = .{ .def = closure.def, .args = closure.args } });
             const kind = (try q.callable(closure.def)).kind;

@@ -437,7 +437,11 @@ const Builder = struct {
             },
             .call => |v| {
                 const callee, const args = switch (s.ts.tag(s.result(v.callee))) {
-                    .fn_def, .fn_ptr => blk: {
+                    .fn_def, .fn_ptr => |tag| blk: {
+                        // An item that stands for `F: FnOnce` is called through `call_once`: a
+                        // `#[track_caller]` one reports that method and not this call.
+                        if (tag == .fn_def and r == .item and r.item.def != s.ts.get(s.result(v.callee)).fn_def.def)
+                            break :blk try nominal.indirect(s, v.callee, v.args, r, o);
                         const callee = try s.operand(v.callee);
                         break :blk .{ callee, try nominal.operands(s, v.args, null) };
                     },
