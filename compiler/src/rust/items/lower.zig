@@ -390,6 +390,7 @@ const Captures = struct {
             inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_via, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
                 const binds = self.binds;
                 defer self.binds = binds;
+                if (tag == .path and @import("generics.zig").omitted(q, d, n) != 0) try self.add(q, try q.symbol("'_"));
                 if (tag == .paren_args or tag == .ty_fn) self.binds = true;
                 inline for (comptime std.meta.fieldNames(@TypeOf(x))) |field| {
                     const child = @field(x, field);
