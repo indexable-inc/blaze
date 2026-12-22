@@ -152,7 +152,7 @@ pub const Facts = struct {
         const written = try types.fold.erase(ts, try types.fold.subst(ts, try solver.q.typeOf(field), args));
         if (!ts.flags(written).has_alias) return written;
         var concrete = written;
-        return if ((try solver.normalize(&concrete)).status == .yes) concrete else written;
+        return if ((try solver.normalize(&concrete)).status == .yes) types.fold.erase(ts, concrete) else written;
     }
     /// Records the fields that end one by one, and returns the most that one owes.
     fn divide(f: *Facts, solver: anytype, v: ty.Ty, info: anytype, depth: usize) anyerror!?Behavior {
