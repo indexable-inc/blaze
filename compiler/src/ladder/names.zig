@@ -878,7 +878,7 @@ test "rust.session directory and explicit workspace select the same dependency c
     try tmp.dir.writeFile(t.io, .{ .sub_path = "extra/src/lib.rs", .data = "#[rustc_builtin_macro(compile_error)] macro_rules! stop {()=>{}} #[rustc_builtin_macro(env)] macro_rules! env {()=>{}} #[cfg(not(made))] stop!(\"no backend\"); const X: &str = env!(\"MADE\");" });
     var unmade = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{unmade.written()});
-    try t.expectEqual(1, try runStage(a, t.io, &.{try path.join(a, &.{ root, "extra" })}, 5, null, 1, false, .names, true, &unmade.writer));
+    try t.expectEqual(1, try runStage(a, t.io, &.{try path.join(a, &.{ root, "extra" })}, 5, null, 1, false, here, .names, true, &unmade.writer));
     try t.expect(std.mem.indexOf(u8, unmade.written(), "2 blocked by names: gap: build outputs") != null);
     try tmp.dir.deleteFile(t.io, "extra/build.rs");
     // A macro without output can hold the name that `leaf` or its user does not find. The gap is the cause.
