@@ -65,6 +65,8 @@ pub const Broker = struct {
     commands: usize = 0,
     /// What the last command that failed wrote. Read it after `finish`.
     said: S = "",
+    /// Every command of the C toolchain and what it said, for `<out>.log` of a run that fails.
+    log: Io.Writer.Allocating,
     /// What the script asked `rustc`, each once. Read it after `finish`.
     asked: std.ArrayList(probes.Asked) = .empty,
     /// Says which compiles read the Apple SDK. Made for the first one.
@@ -91,6 +93,7 @@ pub const Broker = struct {
             .ask = try Dir.cwd().openDir(io, try join(a, &.{ dir, "ask" }), .{ .iterate = true }),
             .answer = try Dir.cwd().openDir(io, try join(a, &.{ dir, "answer" }), .{}),
             .kept = .init(std.heap.smp_allocator),
+            .log = .init(std.heap.smp_allocator),
             .arena = .init(std.heap.smp_allocator),
         };
     }
@@ -107,6 +110,13 @@ pub const Broker = struct {
         Dir.cwd().deleteTree(b.io, b.dir) catch |err| std.debug.print("{s}: {t}\n", .{ b.dir, err });
         b.arena.deinit();
         b.kept.deinit();
+        b.log.deinit();
+    }
+
+    /// `text`: what the script said. A configure script asks a hundred things, and a refusal has room for the last.
+    pub fn keepLog(b: *Broker, a: A, text: []const S) !void {
+        for (text) |part| try b.log.writer.writeAll(part);
+        try Dir.cwd().writeFile(b.io, .{ .sub_path = try std.mem.concat(a, u8, &.{ b.o.out, ".log" }), .data = b.log.written() });
     }
 
     pub fn start(b: *Broker) !void {
@@ -182,6 +192,10 @@ pub const Broker = struct {
         if (!try b.granted(a, request.cwd)) return error.ToolOutsideGrants;
         if (std.mem.eql(u8, request.program, "rustc")) return b.probed(a, name, request, why);
         if (std.mem.eql(u8, request.program, "pkg-config")) return b.library(a, name, request.args);
+        for (request.args) |arg| if (native_tool.unknown(arg)) {
+            try b.write(a, name, ".err", try std.fmt.allocPrint(a, "error: unknown clang option: \"{s}\"\n", .{arg}));
+            return "1";
+        };
         const command = try native_tool.argv(a, .{ .host = b.host, .source = b.o.source, .out = b.o.out, .nowhere = try join(a, &.{ b.dir, "cache", "null" }) }, request, why);
         why.* = request.program;
         // The output would be refused in the end, after all that is still to compile. The first command comes after the
@@ -196,6 +210,7 @@ pub const Broker = struct {
             try b.run(a, request.cwd, try std.mem.concat(a, S, &.{ command, &try one.flags(a) }), &.{one.dir})
         else
             try b.run(a, request.cwd, command, &.{});
+        try b.log.writer.print("+ {s} {f}\n{s}", .{ request.program, std.json.fmt(request.args, .{}), ran.stderr });
         host.Runner.ended(ran.term) catch |err| {
             why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ request.program, try host.Limits.tool.met(a, ran.term) orelse ran.stderr });
             if (err != error.HostGuestFailed) return err;
@@ -478,8 +493,9 @@ test "rust.host a script runs a configure script that starts what it compiled, a
         std.debug.print("{s}\n", .{f.runner.diagnostic});
         return err;
     };
-    try testing.expectEqualStrings("compiler works\nsize 8\nmade f\nsh=0\nran a b\nspawn 0\nran c\n", result.stdout);
+    try testing.expectEqualStrings("unknown 1\ncompiler works\nsize 8\nmade f\nsh=0\nran a b\nspawn 0\nran c\n", result.stdout);
     const a = f.arena.allocator();
+    try testing.expectError(error.FileNotFound, Dir.cwd().access(testing.io, try join(a, &.{ dir, "..", try std.mem.concat(a, u8, &.{ std.fs.path.basename(dir), ".log" }) }), .{}));
     try testing.expectEqualStrings("#define SIZE 8\n", try Dir.cwd().readFileAlloc(testing.io, try join(a, &.{ dir, "config.h" }), a, .limited(64)));
 }
 

@@ -72,6 +72,11 @@ pub fn argv(a: A, call: Call, r: Request, why: *S) Refused![]const S {
     };
 }
 
+/// What a configure script asks to see a compiler refuse it. Clang knows none of these, and Zig builds a program for some.
+pub fn unknown(arg: S) bool {
+    return equals(arg, &.{ "-V", "-version", "-qversion", "-herror_on_warning" });
+}
+
 fn starts(arg: S, list: []const S) ?S {
     for (list) |prefix| if (std.mem.startsWith(u8, arg, prefix)) return prefix;
     return null;

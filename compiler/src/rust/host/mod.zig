@@ -207,6 +207,8 @@ pub const Runner = struct {
         const ran = launch(a, self.io, .{ .argv = args.items, .timeout = timeout, .environ_map = &clean, .stdout_limit = .limited(@import("bridge.zig").most_output), .stderr_limit = .limited(1 << 20) });
         if (broker) |*b| {
             b.finish();
+            const well = if (ran) |r| b.failed == null and std.meta.eql(r.term, .{ .exited = 0 }) else |_| false;
+            if (!well) try b.keepLog(a, if (ran) |r| &.{ "+ the script\n", r.stdout, "\n", r.stderr } else |_| &.{});
             self.asked = try a.dupe(probes.Asked, b.asked.items);
             const missing = try a.alloc(S, b.missing.items.len);
             for (missing, b.missing.items) |*to, name| to.* = try a.dupe(u8, name);

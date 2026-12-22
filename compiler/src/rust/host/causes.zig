@@ -34,16 +34,22 @@ pub fn gist(a: A, said: S) !S {
     while (lines.next()) |line| {
         if (std.mem.startsWith(u8, line, "note: run with ")) continue;
         // It leaves the end here.
-        if (reason.len == 0 and kept[0].len != 0 and try precise(a, kept[0]) != null) reason = kept[0];
+        if (reason.len == 0 and (kept[0].len != 0 and try precise(a, kept[0]) != null or std.mem.startsWith(u8, kept[0], configure))) reason = kept[0];
         kept = .{ kept[1], kept[2], line[0..@min(line.len, 400)] };
     }
     return std.mem.trim(u8, try std.mem.join(a, " | ", &.{ reason, kept[0], kept[1], kept[2] }), " |");
 }
 
+const configure = "configure: error: ";
+
 /// `err` is how its run ended, and `detail` its `gist`.
 pub fn named(a: A, err: S, detail: S) !S {
     var lines = std.mem.splitSequence(u8, detail, " | ");
-    while (lines.next()) |line| if (try precise(a, line)) |text| return text;
+    while (lines.next()) |line| {
+        // The headers that it names after this are those that it looked for.
+        if (std.mem.startsWith(u8, line, configure)) return a.dupe(u8, line);
+        if (try precise(a, line)) |text| return text;
+    }
     if (std.mem.eql(u8, err, "MissingAppleSdk")) return std.mem.concat(a, u8, &.{ "needs the Apple SDK for ", detail });
     if (std.mem.eql(u8, err, "UnsupportedBaseProgram")) return std.mem.concat(a, u8, &.{ "our base programs lack ", detail });
     if (std.mem.eql(u8, err, "MissingSystemLibrary")) return "needs a system library";
@@ -126,6 +132,7 @@ test "rust.host a refusal is named by the first real cause in what the script sa
         .{ guest, "openssl: \n\nCould not find directory of OpenSSL installation, and this `-sys` crate cannot\nproceed\n$HOST = a\n$TARGET = b\nopenssl-sys = 0.9.119", "needs directory of OpenSSL installation" },
         .{ guest, "failed to lookup address information: nodename nor servname provided", "needs the network" },
         .{ guest, "Couldn't open lockfile.: Os { code: 1, kind: PermissionDenied, message: \"Operation not permitted\" }", "needs a file that it may not use" },
+        .{ guest, "configure: error: C preprocessor \"cc -E\" fails sanity check\nSee `config.log'\nx.c:1:10: fatal error: 'ac_nonexistent.h' file not found\n1\n2\n3", "configure: error: C preprocessor \"cc -E\" fails sanity check" },
         .{ guest, "Error: \"Unsupported platform.\"", "needs another system" },
         .{ guest, "could not determine cache directory", "HostGuestFailed: could not determine cache directory" },
         .{ "HostTimeExceeded", "", "HostTimeExceeded" },

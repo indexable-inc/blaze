@@ -110,6 +110,8 @@ Each of these is a case of the test "a script starts programs below its OUT_DIR"
 The base set (`src/base/`, D192, `docs/plan/design/base-tools.md`): `sh`, `make`, `sed`, `awk`, `grep`, `cp`, `patch` and
 the others in `base/names.zig` are one program of ours, the shim itself. They run in the script's own sandbox and ask
 the driver nothing:
+- a run that fails leaves `<out>.log` in the program's directory: every compiler command, what it said, and the script's
+  own words.
 - what one of them does not do fails the script with `UnsupportedBaseProgram` and the words for it. It is never a
   status, because a configure script takes that for an answer.
 - `uname`, `hostname`, `date` and the order of a directory are the same on every machine.

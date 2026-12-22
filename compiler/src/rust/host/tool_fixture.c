@@ -138,6 +138,7 @@ int main(int argc, char **argv) {
     // What configure scripts do: a probe that compiles, runs and is read back, then a header, then make.
     if (!strcmp(what, "base")) return chdir(out) || configure() || cc((char *[]){"sh", "-c",
         "PATH=$0; export PATH\n"
+        "cc -V 2>/dev/null; echo \"unknown $?\"\n"
         "cat >conftest.c <<_EOF\n#include <stdio.h>\nint main(void) { FILE *f = fopen(\"conftest.out\", \"w\"); return fprintf(f, \"%d\", (int)sizeof(void *)) < 0 || fclose(f); }\n_EOF\n"
         "if { cc -o conftest conftest.c; } 2>conftest.err && ./conftest; then echo 'compiler works'; else cat conftest.err; exit 1; fi\n"
         "size=`cat conftest.out`; echo \"size $size\"\n"
