@@ -76,6 +76,27 @@ test "rust.items a lifetime of a binder that its result names is one that its in
     }
 }
 
+// Every row was run through rustc.
+test "rust.items a type names each lifetime of an associated type" {
+    const more = " trait G{type A<'a>:H;type B<'a,Y>;type C<'a,'b>;} trait H{} struct R<'a>{x:&'a u8} impl H for R<'_>{} impl H for u8{} impl G for u8{type A<'a>=R<'a>;type B<'a,Y>=u8;type C<'a,'b>=u8;} ";
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "fn f<T:G>(x:T::A){loop{}}", "E0107" },
+        .{ "fn f<T:G>(x:T::A<'_>){loop{}}", null },
+        .{ "fn f<T:G>(x:&T::A)->u8{loop{}}", "E0107" },
+        .{ "fn f<T:G>(x:<T as G>::A){loop{}}", "E0107" },
+        .{ "fn f<T:G>(x:T::B<u8>){loop{}}", "E0107" },
+        .{ "fn f<T:G>(x:T::C<'static>){loop{}}", "E0107" },
+        .{ "fn f<T:G<A=u8>>(){}", "E0107" },
+        .{ "fn f<T:G<A<'static>=u8>>(){}", null },
+        .{ "fn f<T:G<A:H>>(){}", "E0107" },
+        .{ "struct S<T:G>(T::A);", "E0107" },
+        .{ "struct S<'a,T:G>(T::A<'a>,&'a u8);", null },
+        .{ "fn f<T:G>() where T::A:Sized{}", "E0107" },
+        .{ "trait K:G{fn k(&self)->Self::A;}", "E0107" },
+    };
+    for (cases) |case| try table(&.{.{ try std.mem.concat(std.heap.page_allocator, u8, &.{ more, case[0] }), case[1] }});
+}
+
 test "rust.items a method of an impl serves wherever the trait's is called" {
     const more = "struct Co<'a,T>(&'a T); struct In<'a>(&'a mut &'a u8,fn(&'a u8)->&'a u8); struct W<'a>(&'a u8); trait P{type V;} trait Mk<'a>{type V;} #[lang=\"send\"] unsafe auto trait Send{} enum Option<T>{None,Some(T)} ";
     // Every verdict is rustc's, and every code but the one for `+'static`, which it calls E0477.
