@@ -43,7 +43,6 @@ const Builder = struct {
     t: *const typed.Typed,
     ts: ty.Types,
     overflow: bool,
-    edition: ids.Edition,
     map: []?g.Local,
     /// `.look` leaves a value that a binding moves where it is, and `.take` binds only those.
     binding: enum { all, look, take } = .all,
@@ -700,7 +699,7 @@ const Builder = struct {
                 };
                 const tail = s.active.items.len;
                 const jumps = s.exits.items.len;
-                const legacy = s.edition != .rust2024 and s.edition != .blaze;
+                const legacy = !v.early;
                 const waits = legacy and for (s.active.items[begin..]) |l| {
                     if (s.drops(l)) break true;
                 } else false;
@@ -821,16 +820,16 @@ const Builder = struct {
         }
     }
 };
-pub fn build(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, edition: ids.Edition, overflow: bool) !g.Body {
-    return withFacts(a, ts, h, t, output, edition, overflow, .{});
+pub fn build(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, overflow: bool) !g.Body {
+    return withFacts(a, ts, h, t, output, overflow, .{});
 }
-pub fn withFacts(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, edition: ids.Edition, overflow: bool, facts: Facts) !g.Body {
-    return inner(a, ts, h, t, output, edition, overflow, facts, null);
+pub fn withFacts(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, overflow: bool, facts: Facts) !g.Body {
+    return inner(a, ts, h, t, output, overflow, facts, null);
 }
-pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, edition: ids.Edition, overflow: bool, facts: Facts, env: ?*closures.Environment) !g.Body {
+pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, overflow: bool, facts: Facts, env: ?*closures.Environment) !g.Body {
     if (t.faults.len != 0) return error.GapFaultedBody;
     const o = h.expr_origins[@backingInt(h.value)];
-    var s = Builder{ .env = env, .facts = facts, .a = a, .h = h, .ts = ts, .t = t, .overflow = overflow, .edition = edition, .map = try a.alloc(?g.Local, h.locals.len), .labels = try a.alloc(?Label, h.exprs.len) };
+    var s = Builder{ .env = env, .facts = facts, .a = a, .h = h, .ts = ts, .t = t, .overflow = overflow, .map = try a.alloc(?g.Local, h.locals.len), .labels = try a.alloc(?Label, h.exprs.len) };
     try s.annotations.collect(&s);
     @memset(s.map, null);
     @memset(s.labels, null);

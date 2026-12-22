@@ -105,7 +105,7 @@ const Fixture = struct {
                 const field = try f.expr(.i32, .{ .field = .{ .value = temp, .name = .empty } });
                 try f.pats.append(f.a, .{ .value = try f.literal(1) });
                 const cond = try f.expr(.bool, .{ .let_ = .{ .pat = @fromBackingInt(1), .value = field } });
-                return f.expr(.i32, .{ .if_ = .{ .cond = cond, .then = try f.literal(1), .else_ = .of(try f.literal(2)) } });
+                return f.expr(.i32, .{ .if_ = .{ .cond = cond, .then = try f.literal(1), .else_ = .of(try f.literal(2)), .early = count == 1 } });
             },
             .repeated => {
                 const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = @intCast(count), .w1 = 0, .w2 = 0, .w3 = 0 } });
@@ -197,7 +197,7 @@ test "rust.flow typed bodies agree with rustc diagnostics and results" {
     for (cases) |case| {
         errdefer std.debug.print("source: {s}\n", .{case[1]});
         const b = try fixture(a, ts, case[0], 0);
-        const out = try flow.run(a, ts, &b.h, &b.types, .i32, .rust2024, true);
+        const out = try flow.run(a, ts, &b.h, &b.types, .i32, true);
         switch (out) {
             .body => |body| {
                 try t.expectEqual(0, case[2]);
@@ -654,7 +654,7 @@ test "rust.flow loans through calls, aggregates and stores" {
 
 fn iteration(arena: *std.heap.ArenaAllocator, ts: ty.Types, b: *const Body) !usize {
     defer _ = arena.reset(.retain_capacity);
-    const out = try flow.run(arena.allocator(), ts, &b.h, &b.types, .i32, .rust2024, true);
+    const out = try flow.run(arena.allocator(), ts, &b.h, &b.types, .i32, true);
     if (out != .body) return error.UnexpectedFlowFault;
     std.mem.doNotOptimizeAway(out.body.statements.ptr);
     return out.body.statements.len;
@@ -719,7 +719,7 @@ test "rust.flow parameter cleanup shares suffix and unwinds in reverse order" {
     const input = try fixture(a, ts, .destructors, 0);
     var facts: @import("../flow/build/facts.zig").Facts = .{};
     try facts.behavior.put(a, input.types.local_ty[0], .drop);
-    const b = try @import("../flow/build/mod.zig").withFacts(a, ts, &input.h, &input.types, .i32, .rust2024, true, facts);
+    const b = try @import("../flow/build/mod.zig").withFacts(a, ts, &input.h, &input.types, .i32, true, facts);
     const checked = try flow.lower(a, ts, &b);
     try t.expect(checked == .body);
     const traced = try traceDrops(a, ts, checked.body);
@@ -1277,6 +1277,9 @@ test "rust.flow a type written on a pattern, a closure's result or the first par
         .{ "fn f<'a>(x:&'a u8)->&'a u8{let g=<&'a u8 as V>::M::m; g(x)} trait V{type M:W;} trait W{fn m(self)->Self;} impl<'a> V for &'a u8{type M=&'a u8;} impl<'a> W for &'a u8{fn m(self)->Self{self}}", 0 },
         .{ "fn f<'a>(x:&'a u8)->&'a u8{let g=<&'static u8 as V>::M::m; g(x)} trait V{type M:W;} trait W{fn m(self)->Self;} impl<'a> V for &'a u8{type M=&'a u8;} impl<'a> W for &'a u8{fn m(self)->Self{self}}", 1 },
         .{ "fn f<'a>(s:&'a u8)->&'a u8{let g=|k:&'a u8,j:&u8|->&'a u8{k}; g(s,s)}", 0 },
+        // An object behind a reference lives as long as that reference, for any lifetime of it.
+        .{ "fn f(){let c=|v:&dyn V|{}; is(c)} trait V{} fn is<T:FnMut(&dyn V)>(t:T){}", 0 },
+        .{ "fn f(){let c=|v:&dyn V<'_>|{}; is(c)} trait V<'a>{} fn is<T:for<'a,'b> FnMut(&'a (dyn V<'b>+'a))>(t:T){}", 0 },
         .{ "fn f()->&'static u8{let g=|k:u8|->&'static u8{&1}; g(1)}", 0 },
         .{ "fn f(s:&u8){let g=|k:u8|->&'static u8{s}; g(1);}", 1 },
     });
@@ -1943,6 +1946,38 @@ test "rust.flow an opaque result captures what its edition says, and one with a 
     if (failed) return error.RowsFailed;
 }
 
+test "rust.flow temporaries of a macro's block end by the edition of the crate that wrote it" {
+    const rust = @import("../mod.zig");
+    const ids = @import("../ids.zig");
+    const Crates = struct {
+        pub fn read(_: A, file: []const u8) anyerror![]const u8 {
+            return if (std.mem.eql(u8, file, "macros"))
+                "#[macro_export] macro_rules! tail {($e:expr)=>{{$e}}} #[macro_export] macro_rules! pick {($($e:tt)*)=>{if let 1=$($e)* {2} else {3}}}"
+            else
+                "fn f()->i32{macros::tail!({1})+macros::pick!(4)} extern crate macros;";
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(rust.names.Symbols);
+    try symbols.init(a);
+    for ([_]ids.Edition{ .rust2021, .rust2024 }, [_]ids.Edition{ .rust2024, .rust2021 }) |theirs, ours| {
+        const lib = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "macros", .file = "macros", .read = Crates.read, .edition = theirs });
+        const app = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "app", .file = "app", .read = Crates.read, .edition = ours, .libraries = &.{&lib} });
+        try t.expectEqual(0, app.faults().len);
+        const h = try rust.body.lower(a, &app, app.children(app.table.root)[0], symbols);
+        var counts: [2]usize = @splat(0);
+        for (h.exprs) |x| switch (x) {
+            .if_ => |v| counts[@intFromBool(v.early)] += 1,
+            .block => |v| counts[@intFromBool(v.early)] += 1,
+            else => {},
+        };
+        // The macros write a block, an `if` and its two arms. The caller writes `{1}` and the body.
+        try t.expectEqual(if (theirs == .rust2024) [2]usize{ 2, 4 } else [2]usize{ 4, 2 }, counts);
+    }
+}
+
 test "rust.flow tail temporaries outlive the locals of their block before edition 2024" {
     const items = " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {}" ++
         " struct Own(i32); impl D for Own {fn release(&mut self){}} struct Held(i32); impl D for Held {fn release(&mut self){}}" ++
@@ -2038,7 +2073,7 @@ test "rust.flow copy repeats keep the typed length without expanding operands" {
     const ts = try types(a);
     for ([_]usize{ 0, 1, 100000 }) |count| {
         const b = try fixture(a, ts, .repeated, count);
-        const out = try flow.run(a, ts, &b.h, &b.types, .i32, .rust2024, true);
+        const out = try flow.run(a, ts, &b.h, &b.types, .i32, true);
         try t.expect(out == .body);
         try t.expectEqual(0, out.body.operands.len);
         for (out.body.statements) |st| {
@@ -2054,11 +2089,11 @@ test "rust.flow failed if let drops the scrutinee before else starting in 2024" 
     defer arena.deinit();
     const a = arena.allocator();
     const ts = try types(a);
-    const input = try fixture(a, ts, .rescope, 0);
-    var facts: @import("../flow/build/facts.zig").Facts = .{};
-    try facts.behavior.put(a, input.types.local_ty[0], .drop);
-    for ([_]@import("../ids.zig").Edition{ .rust2021, .rust2024 }) |edition| {
-        const b = try @import("../flow/build/mod.zig").withFacts(a, ts, &input.h, &input.types, .i32, edition, true, facts);
+    for ([_]bool{ false, true }) |early| {
+        const input = try fixture(a, ts, .rescope, @intFromBool(early));
+        var facts: @import("../flow/build/facts.zig").Facts = .{};
+        try facts.behavior.put(a, input.types.local_ty[0], .drop);
+        const b = try @import("../flow/build/mod.zig").withFacts(a, ts, &input.h, &input.types, .i32, true, facts);
         try flow.validate(&b);
         const branch = b.blocks[0].terminator.switch_int;
         const temp = branch.value.copy.local;
@@ -2074,7 +2109,7 @@ test "rust.flow failed if let drops the scrutinee before else starting in 2024" 
                 .goto => |next| id = next,
                 .drop => |drop| {
                     try t.expectEqual(temp, drop.place.local);
-                    try t.expectEqual(edition == .rust2021, assigned);
+                    try t.expectEqual(!early, assigned);
                     break;
                 },
                 else => return error.MissingScrutineeDrop,
