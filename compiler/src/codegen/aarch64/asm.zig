@@ -355,7 +355,14 @@ pub const Target = struct {
                 t.counted = true;
                 const bits: u21 = @bitCast(d);
                 try o.word(0x10000000 | @as(u32, bits & 3) << 29 | @as(u32, bits >> 2) << 5 | rd);
-            } else try label(o, 0x10000000 | rd, .adr, written);
+            } else {
+                try label(o, 0x10000000 | rd, .adr, written);
+                // The label of a module's text can start another function, which lies anywhere: then this becomes an address.
+                if (o.global != null) {
+                    t.addressed = true;
+                    for (0..3) |_| try o.word(0xd503201f);
+                }
+            }
             return true;
         }
         if (eql(u8, name, "adrp")) {

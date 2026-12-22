@@ -202,11 +202,16 @@ pub const Output = struct {
             o.fault = f.label;
             const found: ?u32 = o.find(f) catch |err| if (err == error.UnknownLabel) null else return err;
             if (found == null or o.part_(found.?) != o.part_(f.at)) {
-                const name = o.source(f.label) orelse return error.UnknownLabel;
-                // A name of the text that is not global stands for a place inside a function.
-                if (found) |at| for (o.parts.items) |p| {
-                    if (p.start == at) break;
-                } else return error.UnknownLabel;
+                // A place of this text is known outside of its function only as the start of another.
+                const name = if (found) |at| for (o.parts.items) |p| {
+                    if (p.start == at) break p.names.items[0];
+                } else return error.UnknownLabel else o.source(f.label) orelse return error.UnknownLabel;
+                if (f.kind == .adr and o.global != null) {
+                    const rd: u5 = @truncate(o.bytes.items[f.at]);
+                    std.mem.writeInt(u32, o.bytes.items[f.at..][0..4], 0xd503201f, .little);
+                    try o.refs.append(o.a, .{ .at = f.at, .symbol = try o.named(name), .kind = .{ .address = rd } });
+                    continue;
+                }
                 if (f.kind != .b26 and (f.kind != .rel32 or f.end != f.at + 4)) return if (found == null) error.UnknownLabel else error.LabelRange;
                 try o.refs.append(o.a, .{ .at = f.at, .symbol = try o.named(name), .kind = if (f.goes) .call else .{ .address = 0 } });
                 continue;

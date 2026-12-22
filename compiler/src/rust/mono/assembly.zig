@@ -39,7 +39,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
 
     var labels = false;
     for (x.operands) |op| labels = labels or op == .label;
-    var text: Block = .{ .a = a, .o = .{ .a = a, .underscore = darwin }, .template = undefined, .operands = undefined };
+    var text: Block = .{ .a = a, .o = .{ .a = a, .underscore = underscored(target) }, .template = undefined, .operands = undefined };
     try text.read(queue, x, args, in, out);
     const abis = try a.alloc([]const u8, x.clobber_abis.len);
     for (x.clobber_abis, abis) |s, *to| to.* = queue.q.text(s);
@@ -93,7 +93,10 @@ pub fn invoke(queue: anytype, r: *Rewrite, block: *g.BlockInfo, machine: ssa.Mac
     if (out != null) call_.dest = try r.temporary(block, .unit, null);
 }
 
-pub const darwin = @import("builtin").os.tag.isDarwin();
+/// Whether the system that the code is for writes `_f` for the `f` of the source.
+pub fn underscored(target: ssa.convention.Target) bool {
+    return if (target == ssa.convention.host) @import("builtin").os.tag.isDarwin() else target == .apple_arm64;
+}
 
 /// What the text of a block names, found in the instance.
 pub const Block = struct {
@@ -148,7 +151,7 @@ pub const Block = struct {
     }
 
     fn refs(b: *Block, queue: anytype, list: []const asmr.Ref, depth: u32) ![]ssa.Machine.Ref {
-        const target = ssa.convention.host.?;
+        const target = queue.out.target.?;
         const result = try queue.a.alloc(ssa.Machine.Ref, list.len);
         for (list, result) |ref, *to| {
             const s: Symbol = if (ref.symbol < b.symbols.items.len) try symbol(queue, b.symbols.items[ref.symbol].item, depth) else outside: {
@@ -199,9 +202,9 @@ pub fn naked(queue: anytype, body: g.Body, args: ty.List, depth: u32) !*ssa.Mach
 }
 
 fn plain(queue: anytype, a: std.mem.Allocator, x: g.Asm, args: ty.List, global: bool) !Block {
-    const target = ssa.convention.host orelse return error.GapAssemblyTarget;
+    const target = queue.out.target orelse return error.GapAssemblyTarget;
     if (x.options.att_syntax) return error.GapAttSyntax;
-    var b: Block = .{ .a = a, .o = .{ .a = a, .underscore = darwin }, .template = undefined, .operands = undefined };
+    var b: Block = .{ .a = a, .o = .{ .a = a, .underscore = underscored(target) }, .template = undefined, .operands = undefined };
     if (global) b.o.global = .empty;
     try b.read(queue, x, args, null, null);
     maker.assembleText(&b.o, target, b.template, b.operands) catch |err| return refuse(queue, &b.o, err);

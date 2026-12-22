@@ -439,6 +439,7 @@ pub const Queue = struct {
                 try self.bind(own, depth);
                 return self.pool.statics.put(self.pool.allocator, d, self.pool.statics.get(own) orelse return error.GapForeignStatic);
             }
+            if (try self.globals.demand(self, try adapters.linkName(self.q, d), depth)) |id| return self.pool.statics.put(self.pool.allocator, d, try self.pool.code(self.jobs.items[id].key));
             const name = try adapters.importName(self, owner, d);
             const t = try self.represent(try self.q.typeOf(d), T.no_args);
             const opaque_type = self.ts.tag(t) == .foreign;
@@ -473,7 +474,7 @@ pub const Queue = struct {
             try self.bind(own, depth + 1);
             break :blk self.pool.statics.get(own) orelse return error.GapForeignStatic;
         } else blk: {
-            if (try self.globals.demand(self, try adapters.linkName(self.q, d), depth) != null) return error.GapLinkage;
+            if (try self.globals.demand(self, try adapters.linkName(self.q, d), depth)) |id| break :blk try self.pool.code(self.jobs.items[id].key);
             const name = try std.fmt.allocPrint(self.a, "{s}?", .{try adapters.importName(self, owner, d)});
             break :blk try self.pool.imported(try self.out.module.internExternSym(self.a, name), 0, 1);
         };
