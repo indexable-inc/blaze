@@ -494,6 +494,7 @@ pub fn Solver(comptime Q: type) type {
             if (ts.flags(args).has_alias) {
                 var normalized = args;
                 const answer = try s.normalize(&normalized);
+                if (answer.status == .ambiguous and kind == .is_trait and kind.is_trait.polarity == .positive and try s.refutes(kind.is_trait)) return no(g);
                 if (answer.status != .yes) return answer;
                 // What is left unchanged are aliases that nothing here defines.
                 if (normalized != try s.table.resolve(args)) {
@@ -838,6 +839,21 @@ pub fn Solver(comptime Q: type) type {
                 }
             }
             return try s.table.resolve(out);
+        }
+        /// Whether a goal holds for no value of the associated types that it names:
+        /// `W<<?S as Tr>::X>: Iterator` is false for a `W` that no impl names.
+        fn refutes(s: *Self, goal: @FieldType(ty.Kind, "is_trait")) anyerror!bool {
+            const snap = s.table.snapshot();
+            defer s.table.rollback(snap);
+            const regional = s.regional;
+            defer s.regional = regional;
+            const aliases = &s.table.obligations;
+            const mark = aliases.items.len;
+            defer aliases.shrinkRetainingCapacity(mark);
+            var open = goal;
+            open.args = relate.generalizeValues(s.table, goal.args, aliases, .refuse) catch |err| return if (err == error.EscapingAliasBinder) false else err;
+            if (aliases.items.len == mark) return false;
+            return (try s.prove(try s.ts.make(.{ .is_trait = open }))).status == .no;
         }
         fn valued(s: *Self, alias: @FieldType(ty.Kind, "alias"), value: Term) !Term {
             return s.ts.make(.{ .is_projection = .{ .regions = 0, .def = alias.def, .args = alias.args, .term = .of(.ty, value) } });
