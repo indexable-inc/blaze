@@ -23,8 +23,8 @@ const order = [_]S{
 /// Files beside the folders.
 const single = std.StaticStringMap(S).initComptime(.{
     .{ "cpu_features.zig", "fast" },        .{ "cas.zig", "store" },                 .{ "l1_frontier.zig", "ir" },
-    .{ "main.zig", "main" },                .{ "ladder_main.zig", "main" },          .{ "host_rustc_main.zig", "main" },
-    .{ "macro_host_main.zig", "main" },     .{ "all_tests.zig", "main" },            .{ "bench_tests.zig", "main" },
+    .{ "main.zig", "main" },                .{ "ladder_main.zig", "main" },          .{ "macro_host_main.zig", "main" },
+    .{ "host_tool_main.zig", "main" },      .{ "all_tests.zig", "main" },            .{ "bench_tests.zig", "main" },
     .{ "x86_64_tests.zig", "main" },        .{ "rust/edition.zig", "rust/base" },    .{ "rust/effect.zig", "rust/base" },
     .{ "rust/ids.zig", "rust/base" },       .{ "rust/intern.zig", "rust/base" },     .{ "rust/map.zig", "rust/base" },
     .{ "rust/scratch.zig", "rust/base" },   .{ "rust/state.zig", "rust/base" },      .{ "rust/paths.zig", "rust/base" },

@@ -1,0 +1,63 @@
+//! What a confined build script starts as `rustc`, `cc`, `c++`, `ar` or `ranlib`. It
+//! compiles nothing: it hands its command line, and the sources that a `rustc`
+//! command names, to the driver, waits for the
+//! answer and repeats it. See src/rust/host/tool_broker.zig.
+const std = @import("std");
+const Io = std.Io;
+const S = []const u8;
+const Request = @import("rust/host/native_tool.zig").Request;
+const File = @import("rust/host/probes.zig").File;
+
+pub fn main(init: std.process.Init) !void {
+    ask(init) catch |err| {
+        // Its own fault is no answer either.
+        std.debug.print("tool request: {t}\n", .{err});
+        while (true) try Io.sleep(init.io, .fromSeconds(60), .awake);
+    };
+}
+
+fn ask(init: std.process.Init) !void {
+    const a = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(a);
+    // Without the directory no refusal could reach the driver, and a failed
+    // status would be a wrong answer. Wait for the supervisor's limit.
+    const root = init.environ_map.get("BLAZE_TOOLS") orelse while (true) try Io.sleep(io, .fromSeconds(60), .awake);
+    const cwd = Io.Dir.cwd();
+    const program = std.fs.path.basename(args[0]);
+    var files: std.ArrayList(File) = .empty;
+    if (std.mem.eql(u8, program, "rustc")) for (args[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "-")) {
+            var buffer: [4096]u8 = undefined;
+            var in = Io.File.stdin().readerStreaming(io, &buffer);
+            try files.append(a, .{ .name = arg, .text = try in.interface.allocRemaining(a, .limited(1 << 20)) });
+        } else if (arg.len != 0 and arg[0] != '-') {
+            // A name that is no file is no source: the driver says so if it needed one.
+            const info = cwd.statFile(io, arg, .{}) catch continue;
+            if (info.kind == .file) try files.append(a, .{ .name = arg, .text = try cwd.readFileAlloc(io, arg, a, .limited(1 << 20)) });
+        }
+    };
+    const request: Request = .{ .files = files.items, .program = program, .cwd = try cwd.realPathFileAlloc(io, ".", a), .args = @ptrCast(args[1..]) };
+    const name = try std.fmt.allocPrint(a, "{d}-{d}", .{ std.c.getpid(), Io.Clock.awake.now(io).nanoseconds });
+    const part = try std.fmt.allocPrint(a, "{s}/ask/{s}.part", .{ root, name });
+    try cwd.writeFile(io, .{ .sub_path = part, .data = try std.fmt.allocPrint(a, "{f}", .{std.json.fmt(request, .{})}), .flags = .{ .exclusive = true } });
+    try cwd.rename(part, cwd, try std.fmt.allocPrint(a, "{s}/ask/{s}.json", .{ root, name }), io);
+    const status = while (true) {
+        break cwd.readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/answer/{s}.status", .{ root, name }), a, .limited(16)) catch |err| switch (err) {
+            error.FileNotFound => {
+                try Io.sleep(io, .fromMilliseconds(1), .awake);
+                continue;
+            },
+            else => return err,
+        };
+    };
+    for ([_]S{ "out", "err" }, [_]Io.File{ .stdout(), .stderr() }) |kind, to| {
+        const text = cwd.readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/answer/{s}.{s}", .{ root, name, kind }), a, .limited(64 << 20)) catch |err| switch (err) {
+            // A refused command has only a status.
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        try to.writeStreamingAll(io, text);
+    }
+    std.process.exit(try std.fmt.parseInt(u8, status, 10));
+}
