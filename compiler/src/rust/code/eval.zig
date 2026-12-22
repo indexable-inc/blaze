@@ -92,7 +92,7 @@ pub const Frame = struct {
             inline .ref, .ptr => |p| p.ty,
             else => return error.GapPointerType,
         };
-        if (slices.fat(self.ts, t)) return elem;
+        if (slices.fat(self.ts, self.table, t)) return elem;
         if ((self.ts.tag(elem) == .tuple and elem != ty.Ty.unit) or self.ts.tag(elem) == .adt) {
             try @import("places.zig").thinWith(self.ts, t, self.table);
             return elem;
@@ -118,7 +118,7 @@ pub const Frame = struct {
             return .{ .size = rec.info.size, .alignment = rec.info.alignment };
         }
         if (self.ts.tag(t) == .fn_ptr) return .{ .size = 8, .alignment = 8 };
-        if (slices.fat(self.ts, t)) return .{ .size = 16, .alignment = 8 };
+        if (slices.fat(self.ts, self.table, t)) return .{ .size = 16, .alignment = 8 };
         if (self.ts.tag(t) == .array) return (try self.array(t)).shape;
         if (t == ty.Ty.unit or t == ty.Ty.never or self.ts.tag(t) == .fn_def) return .{ .size = 0, .alignment = 1 };
         if (self.ts.tag(t) == .ptr or self.ts.tag(t) == .ref) {
@@ -153,8 +153,8 @@ pub const Frame = struct {
     }
 
     fn sequence(self: *Frame, s: Slot) !Array {
-        if (s.len) |len| {
-            if (self.ts.tag(s.t) != .slice) return error.InvalidSlice;
+        if (self.ts.tag(s.t) == .slice) {
+            const len = s.len orelse return error.InvalidSlice;
             const t = self.ts.get(s.t).slice.elem;
             const elem = try Int.storage(self.ts, t);
             const info = try layout.array(layout.primitive(self.ts.get(t).prim), len);
@@ -168,9 +168,10 @@ pub const Frame = struct {
         var slot: Slot = .{ .address = self.locals[i] orelse return error.DeadLocal, .t = self.body.locals[i].ty };
         for (try range(graph.Projection, self.body.projections, p.path)) |proj| switch (proj) {
             .deref => {
-                if (self.ts.tag(try self.pointee(slot.t)) == .dynamic) {
+                slot.len = null;
+                if (try slices.meta(self.ts, self.table, slot.t) == .vtable) {
                     slot.vtable = try self.mem.readPointer(try self.mem.offset(slot.address, 8), 8);
-                } else if (slices.fat(self.ts, slot.t)) slot.len = @intCast(try self.mem.read(try self.mem.offset(slot.address, 8), 8, 8));
+                } else if (slices.fat(self.ts, self.table, slot.t)) slot.len = @intCast(try self.mem.read(try self.mem.offset(slot.address, 8), 8, 8));
                 slot.t = try self.pointee(slot.t);
                 slot.address = try self.mem.readPointer(slot.address, 8);
             },
@@ -183,8 +184,7 @@ pub const Frame = struct {
                         slot.variant = null;
                         continue;
                     }
-                    if (f.index >= rec.fields.len or rec.fields[f.index] != f.ty) return error.InvalidField;
-                    slot.address = try self.mem.offset(slot.address, @intCast(rec.info.offsets[f.index]));
+                    slot.address = try self.mem.offset(slot.address, @intCast(try rec.offset(f)));
                     slot.t = f.ty;
                     continue;
                 }
@@ -368,8 +368,12 @@ pub const Frame = struct {
                 const src = try self.place(r.place);
                 if (try self.pointee(dst.t) != src.t) return error.InvalidReference;
                 try self.mem.writePointer(dst.address, 8, src.address);
-                if (src.vtable) |v| try self.mem.writePointer(try self.mem.offset(dst.address, 8), 8, v);
-                if (src.len) |n| try self.mem.write(try self.mem.offset(dst.address, 8), 8, 8, n);
+                // A thin field inside a wide place takes no metadata with it.
+                switch (try slices.meta(self.ts, self.table, dst.t)) {
+                    .none, .foreign => {},
+                    .length => try self.mem.write(try self.mem.offset(dst.address, 8), 8, 8, src.len orelse return error.InvalidSlice),
+                    .vtable => try self.mem.writePointer(try self.mem.offset(dst.address, 8), 8, src.vtable orelse return error.InvalidVtable),
+                }
             },
             .size_of => |t| try self.write(dst, (try self.shape(t)).size),
             .align_of => |t| try self.write(dst, (try self.shape(t)).alignment),
