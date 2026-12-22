@@ -87,19 +87,26 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
 pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !Result {
     try validate(built);
     const plan = try @import("linear.zig").plan(a, ts, built, facts);
-    if (try @import("check/init.zig").check(a, built, plan)) |f| return .{ .fault = f };
+    if (try @import("check/init.zig").check(a, ts, built, plan)) |f| return .{ .fault = f };
     const settled = try @import("teardown.zig").settle(a, built, plan.reached);
     const b = &settled;
     for (b.statements, b.statement_origins) |st, o| {
         if (st != .assign or st.assign.place.path.len == 0) continue;
         const p = st.assign.place;
         var t = b.locals[@backingInt(p.local)].ty;
+        var readonly = false;
         for (b.projection(p)) |step| switch (step) {
             .deref => switch (ts.get(t)) {
-                inline .ref, .ptr => |v| {
-                    if (v.mutability == .not) return .{ .fault = .{ .origin = o, .code = .readonly } };
+                .ref => |v| {
+                    readonly = readonly or v.mutability == .not;
                     t = v.ty;
                 },
+                // A raw pointer can be written wherever it is found.
+                .ptr => |v| {
+                    readonly = v.mutability == .not;
+                    t = v.ty;
+                },
+                .adt => t = try g.stepType(ts, t, step),
                 else => return error.GapDerefWrite,
             },
             .field => |f| t = f.ty,
@@ -109,6 +116,7 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
             },
             .constant_index, .subslice, .downcast => return error.GapProjectedWrite,
         };
+        if (readonly) return .{ .fault = .{ .origin = o, .code = .readonly } };
     }
     const regions = @import("check/regions.zig");
     var calls: regions.Calls = if (comptime @TypeOf(q) != @TypeOf(null)) try regions.callsFor(a, ts, q, b) else .empty;
@@ -143,7 +151,7 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
     if (comptime @TypeOf(q) == @TypeOf(null)) {
         if (b.annotations.len != 0) return error.GapRegionSignature;
     }
-    const body = try @import("drops/mod.zig").elaborateWithFacts(a, ts, b, facts);
+    const body = try @import("drops/mod.zig").elaborate(a, ts, q, b, facts);
     try validate(&body);
     if (facts.context != null or facts.generator) return .{ .body = body };
     if (body.phase == .checked) return .{ .body = try coroutine.transform(a, ts, &body) };

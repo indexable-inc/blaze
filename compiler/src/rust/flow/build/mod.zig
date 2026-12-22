@@ -37,6 +37,9 @@ const Builder = struct {
     overflow: bool,
     edition: ids.Edition,
     map: []?g.Local,
+    /// `.look` leaves a value that a binding moves where it is, and `.take` binds only those.
+    binding: enum { all, look, take } = .all,
+    looks: @import("../../map.zig").Map(hir.Local, P) = .empty,
     labels: []?Label,
     locals: List(g.LocalInfo) = .empty,
     blocks: List(g.BlockInfo) = .empty,
@@ -215,22 +218,27 @@ const Builder = struct {
         defer s.depth -= 1;
         return adjust.place(s, e, s.adjustments(e));
     }
+    /// Where a binding is: in its own local, or still inside the matched value while a guard looks at it.
+    pub fn bound(s: *const Builder, l: hir.Local) !P {
+        if (s.looks.get(l)) |p| return p;
+        return P.of(s.map[@backingInt(l)] orelse return error.UnboundLocal);
+    }
     pub fn rawPlace(s: *Builder, e: E) anyerror!P {
         if (s.env) |env| if (try env.lookup(s, e)) |p| return p;
         const i = @backingInt(e);
         const o = s.h.expr_origins[i];
         const r = s.t.resolution[i];
         switch (s.h.exprs[i]) {
-            .local => |l| return P.of(s.map[@backingInt(l)] orelse return error.UnboundLocal),
+            .local => |l| return s.bound(l),
             .path => {
                 if (r != .local) return adjust.address(s, e);
-                return P.of(s.map[@backingInt(r.local)] orelse return error.UnboundLocal);
+                return s.bound(r.local);
             },
             .unary => |u| {
                 if (r == .item and u.op == .deref) return nominal.projectedPlace(s, i, &.{u.value});
                 if (u.op != .deref or r != .builtin) return error.GapDerefPlace;
                 const tag = s.ts.tag(s.result(u.value));
-                if (tag != .ref and tag != .ptr) return error.GapDerefType;
+                if (tag != .ref and tag != .ptr and tag != .adt) return error.GapDerefType;
                 return s.project(try s.place(u.value), .deref);
             },
             .field => |f| {
@@ -274,6 +282,14 @@ const Builder = struct {
             .bind => |b| {
                 if (b.sub != .none) return error.GapNestedBinding;
                 const at = @backingInt(b.local);
+                const moved = v != null and v.? == .move and s.t.pat_mode[i] == .move;
+                switch (s.binding) {
+                    .all => {},
+                    .look => if (moved) return s.looks.put(s.a, b.local, v.?.move),
+                    .take => if (moved) {
+                        _ = s.looks.remove(b.local);
+                    } else return,
+                }
                 if (s.map[at] != null) return error.DuplicateBinding;
                 const info = s.h.locals[at];
                 const l = try s.local(s.t.local_ty[at], b.mode.is_mut, info.name, info.origin);
@@ -449,16 +465,21 @@ const Builder = struct {
             .assign => |v| {
                 const rhs = try s.operand(v.rhs);
                 const lhs = try s.place(v.lhs);
-                if (lhs.path.len == 0) {
+                if (lhs.path.len == 0 and s.teardowns.contains(lhs.local)) {
                     try s.destroy(lhs.local, s.active.items.len, o);
-                } else if (s.facts.behavior.get(s.result(v.lhs)) == .drop) {
-                    var parent = s.locals.items[@backingInt(lhs.local)].ty;
-                    for (s.projections.items[lhs.path.start..][0..lhs.path.len]) |step| {
-                        if (step != .field or s.ts.tag(parent) != .tuple) return error.GapProjectedDrop;
-                        parent = step.field.ty;
-                    }
-                    if (!s.drops(lhs.local)) return error.GapUntrackedDrop;
-                    try s.destroyPlace(lhs, s.active.items.len, o);
+                } else if (lhs.path.len == 0 and s.drops(lhs.local) or s.facts.behavior.get(s.result(v.lhs)) == .drop) {
+                    const next = try s.block();
+                    const failed = try s.block();
+                    s.finish(.{ .drop = .{ .place = lhs, .target = next, .unwind = .{ .cleanup = failed } } }, o);
+                    // The place may be reached again after the panic, so it gets its new value there too.
+                    s.start(failed);
+                    try s.assign(lhs, .{ .use = rhs }, o);
+                    s.finish(switch (s.unwind(s.active.items.len)) {
+                        .cleanup => |to| .{ .goto = to },
+                        .resume_, .terminate, .unreachable_ => .unwind_resume,
+                    }, o);
+                    s.blocks.items[@backingInt(failed)].cleanup = true;
+                    s.start(next);
                 }
                 try s.assign(lhs, .{ .use = rhs }, o);
                 try s.assign(d, .{ .use = unit }, o);
