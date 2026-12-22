@@ -220,9 +220,10 @@ fn elsewhere(a: A, io: Io, opts: Options, file: S, base: S, w: *Io.Writer, table
     }
     for (roots.values(), asked, refusals) |*root, list, refused| {
         if (root.age != 0 or root.system.len != 0) continue;
-        if (root.class == .source) {
-            if (list.len == 0 or refused != list.len) root.class = .ours;
-        } else if (try system.lacking(a, try manifest(a, io, root), root)) root.class = .system;
+        // Such a crate often refuses the others by a compile_error of its own.
+        if (try system.lacking(a, try manifest(a, io, root), root)) {
+            root.class = .system;
+        } else if (root.class == .source and (list.len == 0 or refused != list.len)) root.class = .ours;
     }
 }
 

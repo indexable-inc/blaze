@@ -39,11 +39,11 @@ const lanes = 4;
 
 /// What the parent tells a lane first, and what a lane answers to each task.
 const Setup = struct { home: S, tools: S, library: ?S, earlier: ?[32]u8, by: S, macros: bool };
-const Task = struct { root: S, unit: usize, target: S };
+const Task = struct { root: S, unit: usize, options: graph.Options };
 const Done = struct { good: bool, ran: []const S, checking: []const S, refused: []const Refusal, compiled: usize, executions: usize, spent: Spent };
 
 fn task(l: *Live, a: A, registry: *graph.Cache, t: Task) !Done {
-    try l.prepare(t.target);
+    try l.prepare(t.options.target);
     l.met.clearRetainingCapacity();
     l.ran.clearRetainingCapacity();
     const before: [2]usize = .{ l.compiled, l.cache.executions };
@@ -52,7 +52,7 @@ fn task(l: *Live, a: A, registry: *graph.Cache, t: Task) !Done {
     const own = platform.processor(.own).?;
     const children = platform.processor(.children).?;
     const running = l.cache.running;
-    const units = try graph.plan(a, registry, t.root, .{ .use_lock = false, .target = t.target });
+    const units = try graph.plan(a, registry, t.root, t.options);
     if (t.unit >= units.len) return error.InvalidScriptTask;
     const targets = try a.alloc(bool, units.len);
     @memset(targets, false);
@@ -140,7 +140,7 @@ fn enqueue(queue: *Queue, a: A, cache: *host.Cache, registry: *graph.Cache, root
     if (programs == .macros) for (plan.needed, plan.units) |*needed, unit| {
         if (unit.target.kind != .proc_macro) needed.* = false;
     };
-    try queue.add(a, cache, root, options.target, plan.units, plan.needed, programs != .scripts);
+    try queue.add(a, cache, root, options, plan.units, plan.needed, programs != .scripts);
 }
 
 pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize, systems: ?S, w: *Io.Writer) !u8 {
