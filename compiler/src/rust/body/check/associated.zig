@@ -403,7 +403,7 @@ const Base = struct {
 
 fn typeBase(c: anytype, e: Expr, p: *const hir.Path) !Base {
     return switch (p.base) {
-        .ty => |node| .{ .raw = try c.lowered(node), .ty = c.ty_nodes[@backingInt(node)] },
+        .ty => |node| .{ .raw = try c.lowered(node, null), .ty = c.ty_nodes[@backingInt(node)] },
         .res => |r| switch (r) {
             .prim => |prim| .both(T.prim(prim)),
             .self_type, .self_constructor => |d| .{ .ty = try selfType(c, d), .raw = if (c.q.kind(d) == .trait) try selfType(c, d) else try c.q.typeOf(d) },
@@ -542,7 +542,7 @@ fn chain(c: anytype, e: Expr, p: *const hir.Path, names: []const ids.Symbol) !Ba
     var named: ?paths.TraitRef = null;
     var subject: Base = switch (p.base) {
         .qualified => |q| blk: {
-            const self: Base = .{ .raw = try c.lowered(q.self), .ty = c.ty_nodes[@backingInt(q.self)] };
+            const self: Base = .{ .raw = try c.lowered(q.self, null), .ty = c.ty_nodes[@backingInt(q.self)] };
             const args = try calls.freshArgs(c, q.trait);
             if (!try eq(&c.table, c.ts.items(args)[0].term(), self.ty)) return error.TraitSubject;
             try c.annotate(try explicit(c, e, q.trait, args, q.args orelse &none), .{ .args = e });
@@ -587,7 +587,7 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
     if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentImpls")) return error.AssociatedFacts;
     if (p.rest.len == 1) switch (p.base) {
         .qualified => |q| {
-            const raw = try c.lowered(q.self);
+            const raw = try c.lowered(q.self, null);
             try c.annotate(try c.ts.list(&.{.of(.ty, raw)}), .{ .args = e });
             return traitPath(c, e, q.trait, name, c.ty_nodes[@backingInt(q.self)], p);
         },
@@ -658,7 +658,7 @@ pub fn explicit(c: anytype, at: anytype, def: Def, args: T, syntax: *const hir.P
             switch (arg) {
                 .ty => |node| {
                     if (param.sort != .ty) return error.GenericArgumentSort;
-                    raw[position] = .of(.ty, try c.lowered(node));
+                    raw[position] = .of(.ty, try c.lowered(node, null));
                     break :blk c.ty_nodes[@backingInt(node)];
                 },
                 .infer => if (param.sort != .region) continue else return error.GenericArgumentSort,

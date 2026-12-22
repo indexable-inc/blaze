@@ -232,12 +232,15 @@ fn capture(c: anytype, e: E, s: *Scope, x: *const h.Closure, out: *t.Closure) an
 
 /// `raw` keeps the lifetimes that the source names; those it leaves out are erased in both. The closure keeps the
 /// signature that its place expects: flow equates what is written with it, so no named lifetime meets a bound one.
-const Said = struct { value: T, raw: T };
-fn annotation(c: anytype, node: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !Said {
-    const before = c.annotations.items.len;
-    const value = try c.written(node, on);
-    const raw = if (c.annotations.items.len > before) c.annotations.items[before].ty else value;
-    return .{ .value = value, .raw = raw };
+/// In `bound` each lifetime left out has a place in the closure's binder, so that an alias that names one twice
+/// has one: the first `late` places are those of the function around, and `next` is the first free one.
+const Said = struct { value: T, raw: T, bound: T };
+fn annotation(c: anytype, node: h.TyNode, on: @FieldType(t.Typed.Annotation, "on"), late: usize, next: *u32) !Said {
+    const bound_ = try c.lowered(node, next);
+    const known = try c.a.alloc(ty.Arg, next.*);
+    for (known, 0..) |*arg, i| arg.* = .of(.region, if (i < late) try c.ts.make(.{ .re_bound = .{ .depth = 0, .index = @intCast(i) } }) else .re_erased);
+    const raw = try fold.open(c.ts, bound_, try c.ts.list(known));
+    return .{ .value = try c.noted(node, raw, on), .raw = raw, .bound = bound_ };
 }
 
 pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
@@ -272,15 +275,24 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         else => &.{},
     };
     @memset(around, .of(.region, .re_static));
+    const late: u32 = @intCast(around.len);
+    var next = late;
     var elided: Elided = .{ .ts = c.ts, .bind = true };
     // What the source writes, with the lifetimes that it names. Set once it names one.
     const raw = try c.a.alloc(ty.Arg, x.params.len + 1);
     var outside = false;
     for (x.params, 0..) |p, i| {
-        const said: ?Said = if (p.ty.unwrap()) |node| try annotation(c, node, .{ .pat = p.pat }) else null;
+        const said: ?Said = if (p.ty.unwrap()) |node| try annotation(c, node, .{ .pat = p.pat }, late, &next) else null;
         const v = if (said) |w| w.value else if (expected.len != 0) expected[i].term() else try c.fresh(.general);
         args[i] = .of(.ty, v);
-        quantified[i] = if (said) |w| .of(.ty, try fold.eraseFree(c.ts, try elided.visit(try fold.open(c.ts, w.raw, try c.ts.list(around))))) else args[i];
+        quantified[i] = if (said) |w| blk: {
+            const places = try c.a.alloc(ty.Arg, next);
+            for (places, 0..) |*arg, k| arg.* = if (k < late) around[k] else .of(.region, try c.ts.make(.{ .re_bound = .{ .depth = 0, .index = @intCast(k - late) } }));
+            elided.n = next - late;
+            const own = try elided.visit(try fold.open(c.ts, w.bound, try c.ts.list(places)));
+            next = late + elided.n;
+            break :blk .of(.ty, try fold.eraseFree(c.ts, own));
+        } else args[i];
         raw[i] = .of(.ty, if (said) |w| w.raw else v);
         outside = outside or (said != null and c.ts.flags(said.?.raw).has_region);
         try pattern(c, p.pat, v, .move);
@@ -289,7 +301,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     defer c.output = saved;
     var result_raw: ?T = null;
     c.output = if (x.ret.unwrap()) |node| blk: {
-        result_raw = try c.lowered(node);
+        result_raw = try c.lowered(node, null);
         try c.closure_results.append(c.a, node);
         const said = c.ty_nodes[@backingInt(node)];
         // `fold(0, |n, c| -> usize { n.f() })`: the bound's result is also the type of an input. A failure is reported where the closure is passed.
@@ -411,19 +423,10 @@ const Elided = struct {
                 defer w.n += 1;
                 return if (w.bind) w.bound(w.n) else x;
             },
-            .ref => |v| {
-                if (!w.bind or v.region != T.re_erased or w.ts.tag(v.ty) != .dynamic) return fold.mapChildren(w.ts, x, w);
-                var out = v;
-                out.region = try w.visit(v.region);
-                var object = w.ts.get(v.ty).dynamic;
-                // `&dyn P` is `&'a (dyn P + 'a)`: one lifetime, not two. The object's binder encloses it.
-                if (object.region == T.re_erased) object.region = try fold.shift(w.ts, out.region, 1);
-                out.ty = try w.visit(try w.ts.make(.{ .dynamic = object }));
-                return w.ts.make(.{ .ref = out });
-            },
             .dynamic => |v| {
                 if (!w.bind) return x;
                 var out = v;
+                // The object's binder encloses its own lifetime too.
                 w.depth += 1;
                 defer w.depth -= 1;
                 out.region = try w.visit(v.region);

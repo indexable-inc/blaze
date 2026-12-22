@@ -1638,6 +1638,14 @@ test "rust.flow an opaque type's bound gives its item, and what that outlives" {
     });
 }
 
+test "rust.flow a lifetime that a closure's input leaves out once is one lifetime" {
+    const more = " struct W<A,B>(A,B); type Sp<'a>=W<&'a i32,&'a mut &'a i32>; type On<'a>=W<&'a i32,u8>; fn w(_:&mut Sp<'_>){} fn go<F:for<'x> FnOnce(&'x i32,&'x i32)>(_:F){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(){let g=|i:&mut Sp<'_>|w(i);}" ++ more, 0 },
+        .{ "fn f<'a>(_:&'a i32){let g=|i:&mut On<'_>,j:&mut On<'a>|{};}" ++ more, 0 },
+    });
+}
+
 test "rust.flow the type behind an opaque one is well formed on its own" {
     const more = " enum Op<T>{N,V(T)} trait E<'a,'b>{} impl<'a,'b> E<'a,'b> for Op<&'b &'a ()>{}";
     try sources(false, [_]struct { []const u8, u16 }{

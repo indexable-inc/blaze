@@ -447,7 +447,10 @@ pub fn Context(comptime Q: type) type {
             }
         }
         pub fn written(c: *C, id: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !T {
-            const raw = try c.lowered(id);
+            return c.noted(id, try c.lowered(id, null), on);
+        }
+        /// `raw` is what `id` was lowered to.
+        pub fn noted(c: *C, id: h.TyNode, raw: T, on: @FieldType(t.Typed.Annotation, "on")) !T {
             const v = c.ty_nodes[@backingInt(id)];
             if (c.ts.tag(raw) != .infer) try c.annotate(raw, on);
             // `<i32 as O>::X` names no lifetime, but its value can.
@@ -470,7 +473,8 @@ pub fn Context(comptime Q: type) type {
             return @import("../../items/lower.zig").lifetime(c.q, c.b.owner, &context, @fromBackingInt(@backingInt(token)));
         }
         /// The written type with its lifetimes. `ty_nodes` gets it without them.
-        pub fn lowered(c: *C, id: h.TyNode) !T {
+        /// With `bind`, each lifetime left out is the next one of a binder around the type, not an erased one.
+        pub fn lowered(c: *C, id: h.TyNode, bind: ?*u32) !T {
             const i = @backingInt(id);
             const place = c.b.ty_nodes[i].place;
 
@@ -479,6 +483,13 @@ pub fn Context(comptime Q: type) type {
                 return c.ty_nodes[i];
             }
             var context: @import("../../items/context.zig").Context = .{ .output = .re_erased, .holes = &c.table };
+            if (bind) |next| {
+                context.input = true;
+                context.regions = next.*;
+            }
+            defer if (bind) |next| {
+                next.* = context.regions;
+            };
             const saved = .{ c.q.expansion, c.q.types };
             defer c.q.expansion, c.q.types = saved;
             // A type with `_` in it lives in the body's interner.
