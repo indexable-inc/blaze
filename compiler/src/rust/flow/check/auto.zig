@@ -84,7 +84,10 @@ pub fn Auto(comptime Q: type) type {
                 };
                 return true;
             }
-            if (!auto) return false;
+            // Only the language makes an object an implementor then, and it has one lifetime.
+            if (!auto) return s.ts.tag(t) == .dynamic and for (s.ts.items(list)[1..]) |arg| {
+                if (outlives.mentions(s.ts, arg.term())) break false;
+            } else true;
             switch (s.ts.get(t)) {
                 .adt => |v| {
                     const info = try s.q.adt(v.def);
@@ -118,6 +121,18 @@ pub fn Auto(comptime Q: type) type {
                 for (try s.q.itemBounds(v.def)) |p| if (try s.says(try fold.erase(s.ts, try fold.subst(s.ts, p, args)), goal, 0)) return true;
             }
             for (s.ts.items(s.env)) |p| if (p.term() == goal) return false;
+            if (v.kind == .projection) {
+                const owner = s.q.parent(v.def) orelse return error.MissingProjectionParent;
+                if (!try s.anyway(owner, try fold.erase(s.ts, try query.front(s.q, s.ts, owner, v.args)), depth)) return false;
+                const snap = s.table.snapshot();
+                defer s.table.rollback(snap);
+                var solver = solve.Solver(Q).init(s.q, s.table, s.cache, s.env);
+                solver.ts = s.ts;
+                var value = t;
+                const got = solver.normalize(&value) catch |err| return if (err == error.OutOfMemory) err else false;
+                if (got.status != .yes or value == t or s.ts.flags(value).has_infer) return false;
+                return s.holds(tr, try fold.erase(s.ts, value), depth);
+            }
             if (v.kind != .opaque_) return false;
             const owner = query.definer(s.q, v.def) orelse return false;
             if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return false;
