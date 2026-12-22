@@ -426,18 +426,30 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
 fn macroMark(c: *Crate, p: Place, n: tree.Index) ?Def {
     const t = c.ast(p.buffer);
     const tok = t.token(t.list(t.as(.path, n).segments)[0]);
-    const ctx = @backingInt(c.view(p.buffer).tokens.context(@backingInt(tok)));
+    return definition(c, c.view(p.buffer).tokens.context(@backingInt(tok)));
+}
+
+pub fn definition(c: *Crate, context: ids.Context) ?Def {
+    const ctx = @backingInt(context);
     return if (ctx != 0 and ctx <= c.contexts.items.len) c.contexts.items[ctx - 1] else null;
 }
 
 fn isOpaque(c: *Crate, p: Place, n: tree.Index) bool {
-    const d = macroMark(c, p, n) orelse return false;
+    return opaqueMark(c, macroMark(c, p, n));
+}
+
+pub fn opaqueMark(c: *Crate, site: ?Def) bool {
+    const d = site orelse return false;
     const at = c.row(d).place;
     return c.home(d).ast(at.buffer).tag(at.node) == .item_macro;
 }
 
 fn macroPath(c: *Crate, scope: Def, p: Place, n: tree.Index, seg: []const Symbol, global: bool) ?defs.Partial {
-    if (macroMark(c, p, n)) |d| {
+    return markedPath(c, scope, macroMark(c, p, n), seg, global);
+}
+
+pub fn markedPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, global: bool) ?defs.Partial {
+    if (site) |d| {
         const h = c.home(d);
         if (seg[0] == c.table.crate_kw) return c.table.fromRoot(scope, h.table.root, .macros, seg);
         const at = h.row(d).place;

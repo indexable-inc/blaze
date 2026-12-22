@@ -420,6 +420,11 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
     var options: Options = .{ .cfg = c.options.cfg, .env = c.options.env, .file = loc.file, .source = loc.source, .offset = if (file.tokens.starts) |s| s[@backingInt(file.tree.token(at.node))] else null, .read = c.options.read };
     if (key == .module_path) options.module = try moduleName(c, c.table.enclosingModule(c.scope(scope)));
     switch (key) {
+        .line, .column => {
+            if (start != end) return error.UnexpectedArguments;
+            const n = try input.location(c, p.buffer, @backingInt(c.ast(p.buffer).token(p.node)), name);
+            return literal(c.a, v, start, .int_lit, try std.mem.concat(c.a, u8, &.{ n, "u32" }));
+        },
         .compile_error => {
             const last = if (end > start and v.tokens.tags[end - 1] == .comma) end - 1 else end;
             try c.fault(p, .compile_error, try input.message(c, scope, v, start, last));

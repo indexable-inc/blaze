@@ -201,14 +201,11 @@ fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: u32,
         return builtin.decode(c.a, v, first);
     }
     var i = first;
-    var root = c.scope(scope);
+    const collect = @import("../collect.zig");
     const global = tags[i] == .colon_colon;
     if (global) i += 1;
-    const context = @backingInt(v.tokens.context(i));
-    if (!global and tags[i] == .kw_crate and context != 0 and context <= c.contexts.items.len and i + 1 < last and tags[i + 1] == .colon_colon) {
-        root = c.home(c.contexts.items[context - 1]).table.root;
-        i += 2;
-    }
+    if (i >= last) return error.ExpectedFormatLiteral;
+    const site = collect.definition(c, v.tokens.context(i));
     var path: std.ArrayList(ids.Symbol) = .empty;
     while (i < last and tt.ident(tags[i])) {
         try path.append(c.a, try c.intern(v.word(i)));
@@ -217,10 +214,10 @@ fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: u32,
         i += 1;
     }
     if (path.items.len == 0 or last - i < 3 or tags[i] != .bang or v.mate[i + 1] != last - 1) return error.ExpectedFormatLiteral;
-    if (path.items.len == 1 and !global and root == c.scope(scope)) {
+    if (path.items.len == 1 and !global and !collect.opaqueMark(c, site)) {
         if (c.textual(scope, path.items[0])) |d| return eager(c, scope, d, v, first, i + 2, last - 1, depth, scalar);
     }
-    const r = c.table.resolve(root, .macros, path.items, global) orelse return error.UnresolvedEagerMacro;
+    const r = collect.markedPath(c, c.scope(scope), site, path.items, global) orelse return error.UnresolvedEagerMacro;
     if (r.unresolved != 0 or r.res != .def) return error.UnresolvedEagerMacro;
     return eager(c, scope, r.res.def, v, first, i + 2, last - 1, depth, scalar);
 }
