@@ -575,7 +575,7 @@ fn keep(facts: *Facts, a: std.mem.Allocator, h: *const hir.Body, t: *const typed
     const list = switch (h.exprs[@backingInt(e)]) {
         .borrow => |b| {
             var base = b.value;
-            for (0..128) |_| {
+            for (0..nesting.limit) |_| {
                 try facts.lasting.put(a, base, {});
                 base = switch (h.exprs[@backingInt(base)]) {
                     .field => |f| f.value,
