@@ -30,7 +30,13 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
     var eligible = try l1.DenseBitset.init(scratch, n_fns);
     defer eligible.deinit(scratch);
     for (module.functions.items, 0..) |*f, fi| {
-        var ok = f.blocks.items.len >= 1 and f.blocks.items.len <= 64 and f.insts.len <= max_insts and f.insts.len >= 2;
+        if (f.attrs.inlining == .never) continue;
+        const limit = switch (f.attrs.inlining) {
+            .always => std.math.maxInt(usize),
+            .hint => max_insts *| 2,
+            .auto, .never => max_insts,
+        };
+        var ok = f.blocks.items.len >= 1 and f.blocks.items.len <= 64 and f.insts.len <= limit and f.insts.len >= 2;
         if (ok) {
             const ops = f.insts.items(.op);
             const lhs = f.insts.items(.lhs);
@@ -110,7 +116,7 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
             mask[i] = promoted != 0;
             total += promoted;
         }
-        graphs[i] = classify(f, i);
+        if (f.attrs.inlining != .never) graphs[i] = classify(f, i);
         if (last_use.len != 0) {
             var edges = @import("remap.zig").Edges{ .ops = f.insts.items(.op) };
             while (edges.next(false)) |site| {

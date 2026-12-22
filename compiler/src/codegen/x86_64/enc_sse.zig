@@ -1,4 +1,4 @@
-//! Scalar doubles live in GPRs between instructions. Both ABIs allow
+//! Scalar floats live in GPRs between instructions. Both ABIs allow
 //! clobbering xmm0 and xmm1 without saving them.
 const enc = @import("enc.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -48,6 +48,7 @@ fn toInteger(c: anytype, unsigned: bool) !void {
 pub fn emit(c: anytype, x: ssa.Inst) !void {
     const b = c.b;
     const a = c.a;
+    const single = x.ty == .f32;
     if (try compare(c, x)) |cc| {
         // Unordered sets both ZF and PF.
         if (cc == .e)
@@ -61,7 +62,7 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
     try c.read(x.lhs, .rax);
     switch (x.op) {
         .fneg => {
-            try enc.movImm64(b, a, .r10, 1 << 63);
+            try enc.movImmAuto(b, a, .r10, if (single) 1 << 31 else 1 << 63);
             return enc.xorReg64(b, a, .rax, .r10);
         },
         .i64_to_f64 => return b.appendSlice(a, cvtsi2sd ++ to_rax),
@@ -83,7 +84,7 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
     }
     try b.appendSlice(a, from_rax);
     switch (x.op) {
-        .fsqrt => return b.appendSlice(a, "\xf2\x0f\x51\xc0" ++ to_rax),
+        .fsqrt => return b.appendSlice(a, if (single) "\xf3\x0f\x51\xc0" ++ to_rax else "\xf2\x0f\x51\xc0" ++ to_rax),
         .f64_to_u64, .f64_to_i64 => return toInteger(c, x.op == .f64_to_u64),
         else => {},
     }
@@ -98,7 +99,7 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
                 .fdiv => 0x5e,
                 else => unreachable,
             };
-            try b.appendSlice(a, &.{ 0xf2, 0x0f, opcode, 0xc1 });
+            try b.appendSlice(a, &.{ if (single) 0xf3 else 0xf2, 0x0f, opcode, 0xc1 });
             return b.appendSlice(a, to_rax);
         },
 
@@ -118,7 +119,9 @@ pub fn compare(c: anytype, x: ssa.Inst) !?enc.Cond {
     };
     try c.read(x.lhs, .rax);
     try c.read(x.rhs, .r10);
-    try c.b.appendSlice(c.a, from_rax ++ from_r10 ++ "\x66\x0f\x2e\xc8");
+    try c.b.appendSlice(c.a, from_rax ++ from_r10);
+    if (c.f.insts.items(.ty)[x.lhs] != .f32) try c.b.append(c.a, 0x66);
+    try c.b.appendSlice(c.a, "\x0f\x2e\xc8");
     return cc;
 }
 

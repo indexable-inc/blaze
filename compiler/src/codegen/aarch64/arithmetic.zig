@@ -120,10 +120,11 @@ pub fn flags(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *co
         else => unreachable,
     };
     if (floating) {
+        const single = func.insts.items(.ty)[lhss[i]] == .f32;
         const rb = try emitLoadFromLoc(allocator, code, func, mode, rhs, SCR1);
-        try code.append(allocator, enc.fmovGprToD(0, ra));
-        try code.append(allocator, enc.fmovGprToD(1, rb));
-        try code.append(allocator, enc.fcmpD(0, 1));
+        try code.append(allocator, enc.precision(enc.fmovGprToD(0, ra), single));
+        try code.append(allocator, enc.precision(enc.fmovGprToD(1, rb), single));
+        try code.append(allocator, enc.precision(enc.fcmpD(0, 1), single));
     } else if (rhs.tag == .remat and func.constValueAt(rhs.val) <= 4095) {
         try code.append(allocator, enc.cmpImm(ra, @intCast(func.constValueAt(rhs.val))));
     } else {
@@ -154,20 +155,21 @@ pub fn floatBinary(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), fun
     const rhss = func.insts.items(.rhs);
     const op = ops[i];
     const dst = locs[i];
+    const single = func.insts.items(.ty)[i] == .f32;
     if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
     const ra = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
     const rb = try emitLoadFromLoc(allocator, code, func, mode, locs[rhss[i]], SCR1);
     const rd = dstRegOr(dst, SCR0);
-    try code.append(allocator, enc.fmovGprToD(0, ra));
-    try code.append(allocator, enc.fmovGprToD(1, rb));
+    try code.append(allocator, enc.precision(enc.fmovGprToD(0, ra), single));
+    try code.append(allocator, enc.precision(enc.fmovGprToD(1, rb), single));
     switch (op) {
-        .fadd => try code.append(allocator, enc.faddD(0, 0, 1)),
-        .fsub => try code.append(allocator, enc.fsubD(0, 0, 1)),
-        .fmul => try code.append(allocator, enc.fmulD(0, 0, 1)),
-        .fdiv => try code.append(allocator, enc.fdivD(0, 0, 1)),
+        .fadd => try code.append(allocator, enc.precision(enc.faddD(0, 0, 1), single)),
+        .fsub => try code.append(allocator, enc.precision(enc.fsubD(0, 0, 1), single)),
+        .fmul => try code.append(allocator, enc.precision(enc.fmulD(0, 0, 1), single)),
+        .fdiv => try code.append(allocator, enc.precision(enc.fdivD(0, 0, 1), single)),
         else => unreachable,
     }
-    try code.append(allocator, enc.fmovDToGpr(rd, 0));
+    try code.append(allocator, enc.precision(enc.fmovDToGpr(rd, 0), single));
     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
 }
 
@@ -176,19 +178,20 @@ pub fn convert(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
     const lhss = func.insts.items(.lhs);
     const op = ops[i];
     const dst = locs[i];
+    const single = func.insts.items(.ty)[i] == .f32;
     if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
     const ra = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
     const rd = dstRegOr(dst, SCR0);
     switch (op) {
         .fneg => {
-            try code.append(allocator, enc.fmovGprToD(0, ra));
-            try code.append(allocator, enc.fnegD(0, 0));
-            try code.append(allocator, enc.fmovDToGpr(rd, 0));
+            try code.append(allocator, enc.precision(enc.fmovGprToD(0, ra), single));
+            try code.append(allocator, enc.precision(enc.fnegD(0, 0), single));
+            try code.append(allocator, enc.precision(enc.fmovDToGpr(rd, 0), single));
         },
         .fsqrt => {
-            try code.append(allocator, enc.fmovGprToD(0, ra));
-            try code.append(allocator, enc.fsqrtD(0, 0));
-            try code.append(allocator, enc.fmovDToGpr(rd, 0));
+            try code.append(allocator, enc.precision(enc.fmovGprToD(0, ra), single));
+            try code.append(allocator, enc.precision(enc.fsqrtD(0, 0), single));
+            try code.append(allocator, enc.precision(enc.fmovDToGpr(rd, 0), single));
         },
         .u64_to_f64 => {
             try code.append(allocator, enc.ucvtfD(0, ra));
@@ -401,7 +404,7 @@ fn extremum(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Function
     var next = i + 1;
     while (next < ops.len and next - i <= 4) : (next += 1) {
         const other_signed = switch (ops[next]) {
-            .store8, .store32, .store64 => continue,
+            .store8, .store16, .store32, .store64 => continue,
             .cmp_lt, .cmp_le => true,
             .cmp_ult, .cmp_ule => false,
             else => break,

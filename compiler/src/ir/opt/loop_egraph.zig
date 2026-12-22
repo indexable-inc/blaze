@@ -198,7 +198,7 @@ fn earlier(rpo: []const u32, a: u32, b: u32) bool {
 pub fn run(scratch: std.mem.Allocator, f: *ssa.Function, module: ?*const ssa.Module) !u32 {
     const blocks = f.blocks.items;
     // Bound dominator workspace and use counts well below the 128 KiB slab.
-    if (blocks.len < 2 or blocks.len > 1024 or f.insts.len > 8192 or ssa.isColdFunctionName(f.name)) return 0;
+    if (blocks.len < 2 or blocks.len > 1024 or f.insts.len > 8192 or f.attrs.cold) return 0;
     scan: for (blocks, 0..) |blk, h| {
         if (blk.preds_len == 0) continue;
         for (f.predsOf(@intCast(h))) |p| if (p >= h) break :scan;

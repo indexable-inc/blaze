@@ -147,7 +147,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         if (lhss[i] == NONE) return error.TypeMismatch;
                         if (reachable) {
                             try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
-                            if (!tys[lhss[i]].isIntOrPtr()) return error.TypeMismatch;
+                            if (tys[lhss[i]] != func.ret_type and !(tys[lhss[i]].isIntOrPtr() and func.ret_type.isIntOrPtr())) return error.TypeMismatch;
                         }
                     }
                 },
@@ -199,14 +199,22 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     if (reachable) {
                         try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
                         try checkUse(&dom, def_block, ops, i, b_idx, rhss[i]);
-                        if (!tys[lhss[i]].isIntOrPtr() or !tys[rhss[i]].isIntOrPtr()) return error.TypeMismatch;
+                        const left = tys[lhss[i]];
+                        const right = tys[rhss[i]];
+                        const fp = switch (op) {
+                            .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => true,
+                            else => false,
+                        };
+                        if (fp and left.isFloat()) {
+                            if (left != right or (!op.isCompare() and ty != left)) return error.TypeMismatch;
+                        } else if (!left.isIntOrPtr() or !right.isIntOrPtr()) return error.TypeMismatch;
                     }
                     if (op.isCompare() and ty != .i1) return error.TypeMismatch;
                 },
                 .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {
                     if (reachable) {
                         try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
-                        if (!tys[lhss[i]].isIntOrPtr()) return error.TypeMismatch;
+                        if (!tys[lhss[i]].isIntOrPtr() and !tys[lhss[i]].isFloat()) return error.TypeMismatch;
                     }
                 },
                 .select => {
@@ -218,7 +226,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     }
                 },
                 .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => {
-                    if (ty != .u8 and ty != .u32 and ty != .u64) return error.TypeMismatch;
+                    if (ty != .u8 and ty != .u16 and ty != .u32 and ty != .u64) return error.TypeMismatch;
                     if (reachable) {
                         try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
                         if (!tys[lhss[i]].isIntOrPtr()) return error.TypeMismatch;
@@ -232,17 +240,17 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         }
                     }
                 },
-                .load8, .load32, .load64 => {
+                .load8, .load16, .load32, .load64 => {
                     if (reachable) {
                         try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
                         if (!tys[lhss[i]].isIntOrPtr()) return error.TypeMismatch;
                     }
                 },
-                .store8, .store32, .store64 => {
+                .store8, .store16, .store32, .store64 => {
                     if (reachable) {
                         try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
                         try checkUse(&dom, def_block, ops, i, b_idx, rhss[i]);
-                        if (!tys[lhss[i]].isIntOrPtr() or !tys[rhss[i]].isIntOrPtr()) return error.TypeMismatch;
+                        if (!tys[lhss[i]].isIntOrPtr() or (!tys[rhss[i]].isIntOrPtr() and !tys[rhss[i]].isFloat())) return error.TypeMismatch;
                     }
                 },
                 .gep => {

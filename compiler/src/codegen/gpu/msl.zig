@@ -1,7 +1,7 @@
 const ssa = @import("../../ir/ssa/mod.zig");
 const Allocator = std.mem.Allocator;
 
-fn spelling(t: ssa.IrType) []const u8 {
+fn spelling(t: ssa.IrType) ![]const u8 {
     return switch (t) {
         .ptr => "device uchar *",
         .u64 => "ulong",
@@ -9,6 +9,7 @@ fn spelling(t: ssa.IrType) []const u8 {
         .u8 => "uchar",
         .i1 => "bool",
         .void => "void",
+        .u16, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2 => return error.UnsupportedGpuOp,
     };
 }
 
@@ -43,7 +44,7 @@ pub fn emit(a: Allocator, f: *const ssa.Function) ![]u8 {
     const types = f.insts.items(.ty);
     for (ops, 0..) |op, i| {
         if (types[i] == .void or op == .nop) continue;
-        try out.print(a, "{s} v{d};\n", .{ spelling(types[i]), i });
+        try out.print(a, "{s} v{d};\n", .{ try spelling(types[i]), i });
     }
     try out.appendSlice(a, "uint pc = 0, prev = 0;\nwhile (true) switch(pc) {\n");
     for (f.blocks.items, 0..) |b, k| {
@@ -51,7 +52,7 @@ pub fn emit(a: Allocator, f: *const ssa.Function) ![]u8 {
         // Stage the incoming edge before mutating any loop-carried values.
         for (b.inst_start..b.inst_end) |i| {
             if (ops[i] != .phi) continue;
-            try out.print(a, "{s} t{d};\n", .{ spelling(types[i]), i });
+            try out.print(a, "{s} t{d};\n", .{ try spelling(types[i]), i });
             for (f.phiArgsOf(i)) |inc| try out.print(a, "if (prev == {d}) t{d} = v{d};\n", .{ inc.block, i, inc.value });
         }
         for (b.inst_start..b.inst_end) |i| if (ops[i] == .phi) {
