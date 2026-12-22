@@ -1061,7 +1061,8 @@ pub fn Solver(comptime Q: type) type {
         pub fn normalize(s: *Self, t: *Term) anyerror!Result {
             const flags = s.ts.flags(t.*);
             if (!flags.has_alias) return yes;
-            const closed = !flags.has_infer and !s.env.isLocal() and s.trace == null;
+            const shared = !s.env.isLocal() and s.trace == null;
+            const closed = shared and !flags.has_infer;
             const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(t.*);
             const slot = s.cache.form(k);
             if (closed) if (slot.get(k)) |hit| if (!hit.regional or s.depth != 0 or !s.table.erased) {
@@ -1119,7 +1120,7 @@ pub fn Solver(comptime Q: type) type {
                         .free => try s.table.bind(o.target, try s.asCompared(try fold.subst(s.ts, try s.q.typeOf(a.def), a.args))),
                         .projection => {
                             // Alone, it has one answer for all that name it: a goal which found it must not see it open again.
-                            if (closed and o.alias != original and !o.alias.isLocal()) {
+                            if (shared and o.alias != original and !o.alias.isLocal()) {
                                 var alone = o.alias;
                                 const r = try s.normalize(&alone);
                                 if (r.status != .yes) return r;
