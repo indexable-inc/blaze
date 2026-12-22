@@ -151,7 +151,7 @@ const Queue = struct {
         const f = ts.flags(result);
         if (f.has_err or f.has_infer or f.has_placeholder or f.has_param) return error.GapOpenInstance;
         if (f.has_alias) return error.GapInstanceNormalization;
-        if (ts.tag(result) == .adt and !self.records.contains(result))
+        if ((ts.tag(result) == .adt or (ts.tag(result) == .tuple and result != T.unit)) and !self.records.contains(result))
             try self.records.put(self.a, result, try rust.code.records_api.Record.query(&self.layout, result));
         return result;
     }
@@ -214,7 +214,14 @@ const Queue = struct {
             const h = try rust.body.lower(self.scratch, home, d, home.symbols);
             const t = try rust.body.checkCached(self.scratch, self.ts, q, &h, home.options.edition, &self.solve_cache);
             if (t.faults.len != 0) {
-                self.out.fault = @tagName(t.faults[0].code);
+                const f = t.faults[0];
+                var text: std.Io.Writer.Allocating = .init(self.a);
+                try text.writer.writeAll(@tagName(f.code));
+                if (f.a != T.err) {
+                    try text.writer.writeByte(' ');
+                    try rust.types.show.write(&text.writer, self.ts, q, f.a);
+                }
+                self.out.fault = text.written();
                 return error.BodyFault;
             }
             answer.value_ptr.* = .{ .h = h, .t = t };

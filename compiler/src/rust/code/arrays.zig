@@ -12,7 +12,7 @@ pub const length = @import("../layout/query.zig").length;
 pub fn shape(ts: ty.Types, t: ty.Ty) !layout.Layout {
     const arr = ts.get(t).array;
     if (ts.tag(arr.elem) != .prim) return error.GapArrayElement;
-    _ = try places.width(ts, arr.elem);
+    _ = try places.width(ts, arr.elem, null);
     return layout.array(layout.primitive(ts.get(arr.elem).prim), try length(ts, arr.len));
 }
 
@@ -23,7 +23,7 @@ pub const Index = union(enum) {
 
     pub fn of(c: *C, t: ty.Ty, p: g.Projection) !Index {
         if (c.ts.tag(t) == .slice) {
-            _ = try places.width(c.ts, c.ts.get(t).slice.elem);
+            _ = try places.width(c.ts, c.ts.get(t).slice.elem, c.records);
             if (p == .constant_index) {
                 const ci = p.constant_index;
                 if (ci.from_end and ci.offset == 0) return error.InvalidIndex;
@@ -53,7 +53,7 @@ pub const Index = union(enum) {
             .fixed => |i| try c.b.constU64(i),
             .dynamic => |l| try c.read(@backingInt(l) * lower.stride),
         };
-        const size = try places.width(c.ts, t);
+        const size = try places.width(c.ts, t, c.records);
         return c.b.add(base, if (size == 1) i else try c.b.mul(i, try c.b.constU64(size)));
     }
 };
@@ -74,10 +74,10 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
                 if (try c.operandType(op) != arr.elem) return error.InvalidArrayElement;
                 v.* = try c.operand(op);
             }
-            const size = try places.width(c.ts, arr.elem);
+            const size = try places.width(c.ts, arr.elem, c.records);
             for (c.scratch.items, 0..) |v, i| {
                 if (i * size > std.math.maxInt(u24)) return error.ArrayOffsetTooLarge;
-                try (try places.Home.init(c.ts, arr.elem, base, @intCast(i * size))).store(b, v);
+                try (try places.Home.init(c, arr.elem, base, @intCast(i * size))).store(b, v);
             }
         },
         .repeat => |rep| {
@@ -91,33 +91,39 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
                 .constant => return error.GapArrayConstant,
             };
             if (src.t != dest.t) return error.InvalidArrayAssignment;
-            if (shape_info.size != 0) try transfer(c, base, arr.elem, n, .{ .copy = try src.address(c) });
+            try copyBytes(c, base, try src.address(c), shape_info.size);
         },
         else => return error.GapArrayValue,
     }
 }
 
-pub fn copy(c: *C, t: ty.Ty, dest: V, src: V) !void {
-    if (c.ts.tag(t) == .adt) {
-        const rec = try @import("records.zig").lookup(c.records, t);
-        return transfer(c, dest, .prim(.u64), rec.info.size / 8, .{ .copy = src });
+/// Copy a whole value. The source is the destination itself or disjoint from it.
+pub fn copyBytes(c: *C, dest: V, src: V, size: u64) !void {
+    const b = c.b;
+    var at: u64 = 0;
+    if (size > 128) {
+        at = size & ~@as(u64, 7);
+        try transferBytes(c, dest, .prim(.u64), try b.constU64(at), .{ .copy = src }, false);
     }
-    const arr = c.ts.get(t).array;
-    const n = try length(c.ts, arr.len);
-    if (n != 0) try transfer(c, dest, arr.elem, n, .{ .copy = src });
+    while (at < size) {
+        const unit: u8 = if (size - at >= 8) 8 else if (size - at >= 4) 4 else if (size - at >= 2) 2 else 1;
+        const home: places.Home = .{ .base = src, .offset = @intCast(at), .size = unit };
+        try (places.Home{ .base = dest, .offset = @intCast(at), .size = unit }).store(b, try home.load(b));
+        at += unit;
+    }
 }
 
 const Source = union(enum) { fill: V, copy: V };
 fn transfer(c: *C, dest: V, elem: ty.Ty, n: u64, source: Source) !void {
     const b = c.b;
-    const size = try places.width(c.ts, elem);
+    const size = try places.width(c.ts, elem, c.records);
     const bytes = try b.constU64(n * size);
     return transferBytes(c, dest, elem, bytes, source, false);
 }
 
 fn transferBytes(c: *C, dest: V, elem: ty.Ty, bytes: V, source: Source, nonoverlapping: bool) !void {
     const b = c.b;
-    const step = try b.constU64(try places.width(c.ts, elem));
+    const step = try b.constU64(try places.width(c.ts, elem, c.records));
     const z = try b.constU64(0);
     const head = try b.createBlock();
     const exit = try b.createBlock();
@@ -131,9 +137,9 @@ fn transferBytes(c: *C, dest: V, elem: ty.Ty, bytes: V, source: Source, nonoverl
     const offset = if (reverse == ssa.NONE) i else try b.select(.u64, reverse, try b.sub(bytes, next), i);
     const v = switch (source) {
         .fill => |value| value,
-        .copy => |base| try (try places.Home.init(c.ts, elem, try b.add(base, offset), 0)).load(b),
+        .copy => |base| try (try places.Home.init(c, elem, try b.add(base, offset), 0)).load(b),
     };
-    try (try places.Home.init(c.ts, elem, try b.add(dest, offset), 0)).store(b, v);
+    try (try places.Home.init(c, elem, try b.add(dest, offset), 0)).store(b, v);
     try b.writeVar(var_id, head, next);
     try b.branch(try b.cmp(.cmp_ult, next, bytes), head, exit);
     b.switchToBlock(exit);
@@ -251,9 +257,9 @@ fn stride(c: *C, elem: ty.Ty) !u64 {
         .prim => |p| layout.primitive(p).size,
         .array => (try shape(c.ts, elem)).size,
         .adt => (try places.records_api.lookup(c.records, elem)).info.size,
-        .ref, .ptr => if (@import("slices.zig").fat(c.ts, elem)) 16 else try places.width(c.ts, elem),
+        .ref, .ptr => if (@import("slices.zig").fat(c.ts, elem)) 16 else try places.width(c.ts, elem, c.records),
         .fn_ptr => 8,
-        .tuple => if (elem == ty.Ty.unit) 0 else error.GapPointerStride,
+        .tuple => if (elem == ty.Ty.unit) 0 else (try places.records_api.lookup(c.records, elem)).info.size,
         else => error.GapPointerStride,
     };
 }

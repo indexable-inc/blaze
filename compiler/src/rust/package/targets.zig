@@ -60,9 +60,7 @@ fn flag(t: Table, key: S, default: bool) !bool {
 
 fn edition(t: Table) !?m.Edition {
     const value = t.get("edition") orelse return null;
-    const ed = m.Edition.fromString(value);
-    if (!eq(value, ed.name())) return error.InvalidTargetEdition;
-    return ed;
+    return @import("../ext/types/edition.zig").manifest(value) orelse error.InvalidTargetEdition;
 }
 
 fn procMacro(t: Table) !bool {
