@@ -211,7 +211,7 @@ pub const Source = struct {
         if (s.variant.find(key)) |known| return known;
         const lane = s.lane orelse if (s.variant.db != null) try s.variant.borrow() else lane: {
             const lane = try queue.a.create(Lane);
-            try lane.init(s.variant, queue.q.db, queue.a);
+            try lane.init(s.variant, queue.q.db, queue.q.query_scratch orelse queue.q.db.scratch, queue.a);
             break :lane lane;
         };
         s.lane = lane;
@@ -343,7 +343,7 @@ pub const Variant = struct {
             if (v.idle.pop()) |lane| return lane;
         }
         const lane = try db.a.create(Lane);
-        try lane.init(v, db, db.scratch);
+        try lane.init(v, db, db.scratch, db.a);
         return lane;
     }
 
@@ -369,18 +369,27 @@ pub const Lane = struct {
     queue: Queue,
     asks: Asks,
 
-    fn init(l: *Lane, v: *Variant, db: *DB, backing: A) !void {
+    fn init(l: *Lane, v: *Variant, db: *DB, backing: A, keep: A) !void {
         l.variant = v;
-        l.keep = backing;
+        l.keep = keep;
+        // `keep` can be an arena, which would hold what these give back.
         l.arena = .init(backing);
         l.scratch = .init(backing);
         l.worker = db.worker(db.a, try db.memo.join());
         l.worker.query_scratch = backing;
+        try l.start();
+    }
+
+    /// Bytes after which a lane forgets the instances it met. What it made is in the store.
+    const most = 128 << 20;
+
+    fn start(l: *Lane) !void {
+        const v = l.variant;
         l.out = .{ .target = v.options.target };
         const a = l.arena.allocator();
         try l.local.init(a);
         l.asks = .{ .a = a };
-        l.queue = .{ .layout = .{ .arena = a, .types = l.worker.types, .items = &l.worker }, .a = a, .scratch = l.scratch.allocator(), .q = &l.worker, .out = &l.out, .c = try .init(&l.worker, .symbol), .tupled = try l.worker.symbol("rust-call"), .ts = .{ .global = db.types.global, .local = &l.local }, .pool = .{ .allocator = a, .module = &l.out.module, .traced = true }, .panic = v.options.panic };
+        l.queue = .{ .layout = .{ .arena = a, .types = l.worker.types, .items = &l.worker }, .a = a, .scratch = l.scratch.allocator(), .q = &l.worker, .out = &l.out, .c = try .init(&l.worker, .symbol), .tupled = try l.worker.symbol("rust-call"), .ts = .{ .global = l.worker.types.global, .local = &l.local }, .pool = .{ .allocator = a, .module = &l.out.module, .traced = true }, .panic = v.options.panic };
         l.queue.attach();
         // One that no assembler reads defines nothing. What it would have defined is then `demanded` in another form.
         try l.queue.assemblies(null, true);
@@ -398,6 +407,10 @@ pub const Lane = struct {
         const queue = &l.queue;
         const q = &l.worker;
         _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        if (l.arena.queryCapacity() > if (l.variant.common) |c| @min(c.room, most) else most) {
+            _ = l.arena.reset(.free_all);
+            try l.start();
+        }
         l.asks.list.clearRetainingCapacity();
         l.asks.roots.clearRetainingCapacity();
         q.faults.clearRetainingCapacity();
