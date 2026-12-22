@@ -30,10 +30,23 @@ fn optional(out: *std.ArrayList(u8), a: A, v: ?S) !void {
     try out.append(a, @intFromBool(v == null));
     if (v) |bytes| try blob(out, a, bytes);
 }
-pub fn encode(a: A, requests: []const Request) !S {
+pub fn encode(a: A, requests: []const Request, source: S, out_dir: S, reads: []const S, env: anytype) !S {
     if (requests.len == 0 or requests.len > 4096) return error.InvalidMacroBatch;
     var out: std.ArrayList(u8) = .empty;
     try field(&out, a, u32, @intCast(requests.len));
+    if (reads.len > 128 or env.len > 65536) return error.TooManyMacroGrants;
+    try field(&out, a, u32, @intCast(reads.len + 1));
+    try blob(&out, a, source);
+    for (reads) |root| try blob(&out, a, root);
+    try field(&out, a, u32, @intCast(env.len + 2));
+    for (env) |v| {
+        try blob(&out, a, v.name);
+        try blob(&out, a, v.value);
+    }
+    try blob(&out, a, "CARGO_MANIFEST_DIR");
+    try blob(&out, a, source);
+    try blob(&out, a, "OUT_DIR");
+    try blob(&out, a, out_dir);
     for (requests) |request| {
         try field(&out, a, u32, request.index);
         for (request.globals) |span| {
@@ -63,6 +76,18 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
     const count = try r.number(u32);
     if (count == 0 or count > 4096) return error.InvalidMacroBatch;
     var out: std.ArrayList(u8) = .empty;
+    var base = api.Server{ .a = a, .spans = &.{} };
+    const roots = try r.number(u32);
+    if (roots == 0 or roots > 129) return error.InvalidMacroRoots;
+    const dirs = try a.alloc(S, roots);
+    for (dirs) |*dir| dir.* = try r.text();
+    base.roots = dirs;
+    const vars = try r.number(u32);
+    if (vars > 65538) return error.TooManyMacroGrants;
+    for (0..vars) |_| {
+        const name = try r.text();
+        try base.env.put(a, name, try r.text());
+    }
     const scratch = try a.alloc(u8, 4 << 20);
     for (0..count) |_| {
         var tmp = std.heap.ArenaAllocator.init(a);
@@ -89,7 +114,7 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
             loc.line = try r.number(u64);
             loc.column = try r.number(u64);
         }
-        var s = api.Server{ .a = mem, .spans = spans };
+        var s = api.Server{ .a = mem, .spans = spans, .roots = base.roots, .env = base.env };
         const attr = !try r.flag();
         if (attr != reg.attribute) return error.InvalidMacroArity;
         var ids: [2]b.Stream = undefined;

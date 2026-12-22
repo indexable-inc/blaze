@@ -112,7 +112,7 @@ pub const Cache = struct {
         var tmp = std.heap.ArenaAllocator.init(self.arena);
         defer tmp.deinit();
         const a = tmp.allocator();
-        const packet = try host.batch.encode(a, requests);
+        const packet = try host.batch.encode(a, requests, source, out, self.runner.reads, env);
         var h = Hash.init(.{});
         add(&h, &try self.inputs(a, image, source, out, env, null));
         add(&h, packet);

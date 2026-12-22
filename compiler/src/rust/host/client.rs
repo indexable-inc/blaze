@@ -1,4 +1,9 @@
-#![feature(proc_macro_internals, proc_macro_diagnostic)]
+#![feature(
+    proc_macro_internals,
+    proc_macro_diagnostic,
+    proc_macro_tracked_path,
+    proc_macro_tracked_env
+)]
 #![allow(internal_features)]
 extern crate proc_macro;
 use proc_macro::{TokenStream, bridge::client::Client};
@@ -11,8 +16,10 @@ fn rebuild(input: TokenStream) -> TokenStream {
     input.into_iter().chain([ident.into(), value.into()]).collect()
 }
 fn generate(_: TokenStream) -> TokenStream {
-    let manifest = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
-        .join("Cargo.toml");
+    let manifest =
+        std::path::PathBuf::from(proc_macro::tracked::env_var("CARGO_MANIFEST_DIR").unwrap())
+            .join("Cargo.toml");
+    proc_macro::tracked::path(&manifest);
     assert!(std::fs::read_to_string(manifest).unwrap().contains("caller"));
     let site = proc_macro::Span::call_site();
     site.warning("generated").note("caller").emit();
