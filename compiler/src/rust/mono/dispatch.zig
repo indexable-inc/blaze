@@ -4,38 +4,50 @@ const rust = @import("../mod.zig");
 const T = rust.ty.Term;
 const Worker = rust.session.Database.Worker;
 const Solver = rust.types.solve.Solver(*Worker);
+const Symbol = struct { name: rust.ids.Symbol, internal: bool };
 
 pub const Dispatch = struct {
     vtables: @import("../code/virtual.zig").Registry = .{},
     resolved: std.AutoHashMapUnmanaged(T, T) = .empty,
 
     intrinsics: @import("../code/intrinsics.zig").Table = .empty,
-    providers: std.AutoHashMapUnmanaged(rust.ids.Symbol, Def) = .empty,
+    providers: std.AutoHashMapUnmanaged(Symbol, Def) = .empty,
     indexed: bool = false,
 
     fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
         const q = queue.q;
         const has = @import("../items/data.zig").hasAttribute;
         const f = queue.ts.get(key).fn_def;
-        if (q.kind(f.def) != .fn_ or !has(q, f.def, "rustc_std_internal_symbol") or q.node(f.def).item_fn.body != .none) return key;
+        if (q.kind(f.def) != .fn_ or q.node(f.def) != .item_fn or q.node(f.def).item_fn.body != .none) return key;
+        const owner = q.parent(f.def) orelse return key;
+        if (q.kind(owner) != .foreign_mod or has(q, owner, "link") or has(q, f.def, "link_ordinal")) return key;
+        const compiler_symbol = has(q, f.def, "rustc_std_internal_symbol");
         if (!self.indexed) {
             for (q.db.crates) |crate| {
                 for (crate.rows.items(.kind), 0..) |kind, i| {
                     if (kind != .fn_) continue;
                     const d = try Def.init(crate.options.id, @intCast(i));
-                    if (!has(q, d, "rustc_std_internal_symbol") or q.node(d).item_fn.body == .none) continue;
-                    const slot = try self.providers.getOrPut(queue.a, q.name(d));
+                    if (q.node(d) != .item_fn or q.node(d).item_fn.body == .none) continue;
+                    const internal_symbol = has(q, d, "rustc_std_internal_symbol");
+                    if (!internal_symbol and !has(q, d, "no_mangle")) continue;
+                    const slot = try self.providers.getOrPut(queue.a, .{ .name = q.name(d), .internal = internal_symbol });
                     slot.value_ptr.* = if (slot.found_existing) Def.none else d;
                 }
             }
             self.indexed = true;
         }
-        const d = self.providers.get(q.name(f.def)) orelse return error.GapInternalSymbol;
+        const name = if (has(q, f.def, "link_name")) try q.symbol(try linkName(queue.scratch, q, f.def)) else q.name(f.def);
+        const d = self.providers.get(.{ .name = name, .internal = compiler_symbol }) orelse {
+            if (compiler_symbol) return error.GapInternalSymbol;
+            return key;
+        };
         if (d == Def.none) return error.DuplicateInternalSymbol;
         if (f.args != T.no_args or (try q.generics(d)).count() != 0) return error.GapGenericInternalSymbol;
         const decl = try queue.concrete((try q.signature(f.def)).sig, T.no_args);
         const impl = try queue.concrete((try q.signature(d)).sig, T.no_args);
-        if (decl != impl) return error.GapInternalSymbolAbi;
+        const a = queue.ts.get(decl).sig;
+        const b = queue.ts.get(impl).sig;
+        if (a.tys != b.tys or a.abi != b.abi or a.flags.variadic != b.flags.variadic) return error.GapInternalSymbolAbi;
         const result = try queue.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
         try self.resolved.put(queue.a, key, result);
         return result;
