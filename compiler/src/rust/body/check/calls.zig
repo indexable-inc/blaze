@@ -28,9 +28,18 @@ pub const Goal = struct {
 
 pub fn environment(c: anytype) !T {
     if (comptime @hasField(@TypeOf(c.*), "env")) if (c.env) |saved| return saved;
+    const result = try clauses(c, c.b.owner);
+    if (comptime @hasField(@TypeOf(c.*), "env")) {
+        c.env = result;
+    }
+    return result;
+}
+
+/// What the text of `of` may assume, in its own parameters.
+pub fn clauses(c: anytype, of: Def) !T {
     var list: std.ArrayList(ty.Arg) = .empty;
     defer list.deinit(c.a);
-    var d = c.b.owner;
+    var d = of;
     for (0..64) |_| {
         for (try c.q.predicates(d)) |pred| {
             if (outlives.is(c.ts, pred)) {
@@ -63,11 +72,7 @@ pub fn environment(c: anytype) !T {
         }
     } else return error.PredicateParentDepth;
     try staticSupers(c, &list);
-    const result = try c.ts.list(list.items);
-    if (comptime @hasField(@TypeOf(c.*), "env")) {
-        c.env = result;
-    }
-    return result;
+    return c.ts.list(list.items);
 }
 
 /// `T: Tr` also says `T: 'static` when `Tr` or a supertrait does.
@@ -648,7 +653,8 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
     // can still coerce, as `Box::new(f)` does for `Box<dyn Fn()>`.
     const hints = try c.a.alloc(T, inputs.len);
     for (hints, inputs) |*hint, param| hint.* = param.term();
-    if (expected) |t| if (out.isLocal()) {
+    // No result has an unsized type: in `Box::new(Clone::clone(x))` for a `Box<dyn Any>`, `x` is not a `&dyn Any`.
+    if (expected) |t| if (out.isLocal() and !try unsized(c, t)) {
         const snap = c.table.snapshot();
         defer c.table.rollback(snap);
         if (try eq(&c.table, out, t)) for (hints) |*hint| {

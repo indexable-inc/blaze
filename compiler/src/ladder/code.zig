@@ -105,7 +105,7 @@ const Stats = struct {
 pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) !u8 {
     if (opts.rung == .code) {
         if (opts.oracle or opts.all_files) return error.CodeRequiresPackageRoots;
-        return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, if (opts.twice) .twice else .code, opts.failures, w);
+        return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.target, if (opts.twice) .twice else .code, opts.failures, w);
     }
     if (!supported) return error.GapNativeTarget;
     if (roots.len != 1) return error.GapConfinedRunner;
@@ -236,7 +236,13 @@ pub const Counts = struct {
     }
 };
 
-pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, targets: []const ?*names.Result, stage: names.Stage, workers: ?*work.WorkPool, keys: *Keys) !void {
+/// How C is called on the system whose sources were read, whatever machine scores them.
+fn convention(triple: S) !@FieldType(mono.Product, "target") {
+    if (@import("../codegen/executable.zig").Target.parse(triple)) |t| return t.convention();
+    return if (std.mem.eql(u8, triple, "x86_64-pc-windows-msvc")) .win64 else error.GapNativeTarget;
+}
+
+pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, targets: []const ?*names.Result, stage: names.Stage, triple: S, workers: ?*work.WorkPool, keys: *Keys) !void {
     for (targets, 0..) |target, i| {
         const r = target orelse continue;
         const first = @import("items.zig").firstOf(targets, i) != null;
@@ -257,8 +263,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
             counts.instructions = meter.spent();
             r.code.add(counts);
         }
-        // Every session reads its crates for this one target, whatever machine scores them.
-        var out: mono.Product = .{ .bytes = root.bytes, .target = .apple_arm64, .compare = stage == .twice };
+        var out: mono.Product = .{ .bytes = root.bytes, .target = try convention(triple), .compare = stage == .twice };
         var coverage: mono.Coverage = .{ .root = root.options.id };
         try mono.fromDatabase(a, db, root, workers, &out, .{ .backing = scratch, .coverage = &coverage });
         counts.stats = .{ .count = coverage.done.items.len, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };

@@ -119,7 +119,7 @@ fn examine(q: *Worker, d: ids.Def) anyerror!bool {
 fn Search(comptime S: type) type {
     return struct {
         const W = @This();
-        const limit = 128;
+        const limit = @import("../../nesting.zig").limit;
         facts: *Facts,
         solver: S,
         h: *const hir.Body,
