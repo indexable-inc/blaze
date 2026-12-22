@@ -78,8 +78,10 @@ pub const Facts = struct {
     /// made of them: what the bounds do not prove copyable moves, and may owe a drop.
     fn abstract(solver: anytype, v: ty.Ty) !?Behavior {
         const copy = solver.q.lang(.copy) orelse return null;
+        const debts = solver.table.owed.items.len;
+        // As for `selectImpl` in `classify`.
         return switch ((try solver.require(copy, v)).status) {
-            .yes => .copy,
+            .yes => if (solver.table.owed.items.len == debts) .copy else null,
             .no => .drop,
             // Only the hidden type could still be copyable, and this body may not use that.
             .ambiguous => if (try namesOpaque(solver.table.a, solver.ts, v)) .drop else null,
@@ -133,7 +135,6 @@ pub const Facts = struct {
         if (f.behavior.get(v)) |mode| return mode;
         if (depth >= 64) return null;
         const ts = solver.ts;
-        const debts = solver.table.owed.items.len;
         const mode: Behavior = switch (ts.get(v)) {
             .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
             // The bound can come through a supertrait.
@@ -206,7 +207,13 @@ pub const Facts = struct {
                     break :blk if (mode == .drop) try f.generic(solver, v, depth) else mode;
                 }
                 const args = try ts.list(&.{.of(.ty, v)});
-                if (try solver.selectImpl(copy, args) != null) break :blk .copy;
+                // `impl Copy for S<'static>` copies only some of these values. What finding the type itself
+                // owes is not counted: the body's own check has that.
+                const debts = solver.table.owed.items.len;
+                if (try solver.selectImpl(copy, args) != null) {
+                    if (solver.table.owed.items.len != debts) return null;
+                    break :blk .copy;
+                }
                 const needs = try types.select.needsDrop(solver, v);
                 // A struct that owes a teardown for a field ends field by field too.
                 const owes = comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db");
@@ -223,8 +230,6 @@ pub const Facts = struct {
             },
             else => return null,
         };
-        // `impl Copy for S<'static>` copies only some of these values.
-        if (mode == .copy and solver.table.owed.items.len != debts) return null;
         try f.behavior.put(solver.table.a, v, mode);
         return mode;
     }
