@@ -148,7 +148,6 @@ pub const Gap = error{
     GapDropLangItem,
     GapDropProjection,
     GapDropUnwind,
-    GapDynCast,
     GapDynMetadata,
     GapEffectArguments,
     GapElementPointer,

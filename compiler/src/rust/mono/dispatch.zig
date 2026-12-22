@@ -11,6 +11,7 @@ const T = ty.Term;
 const Worker = items.CrateDatabase.Worker;
 const Solver = solving.solve.Solver(*Worker);
 const intrinsics = @import("intrinsics.zig");
+const Interface = @import("../code/virtual.zig").Interface;
 const Symbol = struct { name: ids.Symbol, kind: enum { hook, internal, exported } };
 
 /// `def` is none when the program defines the symbol twice.
@@ -213,7 +214,7 @@ pub const Dispatch = struct {
         return t;
     }
 
-    fn interface(self: *Dispatch, queue: anytype, object: T) anyerror![]const T {
+    fn interface(self: *Dispatch, queue: anytype, object: T) anyerror!Interface {
         const registry = &self.vtables;
         if (registry.interfaces.get(object)) |known| return known;
         const ts = queue.ts;
@@ -221,17 +222,18 @@ pub const Dispatch = struct {
         defer infer.deinit();
         infer.erased = true;
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
-        const slots = try solving.select.vtable(&solver, object);
-        defer queue.scratch.free(slots);
-        // A supertrait's own table has a reader only in an upcast, which `vtable` refuses.
+        const found = try solving.select.vtable(&solver, queue.scratch, object);
         var methods: std.ArrayList(solving.select.Instance) = .empty;
         defer methods.deinit(queue.scratch);
-        for (slots) |slot| switch (slot) {
-            .method => |m| try methods.append(queue.scratch, m),
-            // The glue of an object is a method that runs the glue of the value behind it.
-            .drop => if (queue.q.lang(.drop_glue)) |glue| try methods.append(queue.scratch, .{ .def = glue, .args = try ts.list(&.{.of(.ty, object)}) }),
-            .size, .alignment, .super_vptr => {},
-        };
+        // The glue of an object is a method that runs the glue of the value behind it.
+        if (queue.q.lang(.drop_glue)) |glue| try methods.append(queue.scratch, .{ .def = glue, .args = try ts.list(&.{.of(.ty, object)}) });
+        const shared: u32 = @intCast(methods.items.len);
+        const traits = try queue.scratch.alloc(T, found.shapes.len);
+        for (found.shapes, traits) |shape, *trait| {
+            const args = ts.items(try queue.concrete(shape.trait.args, T.no_args));
+            trait.* = try ts.make(.{ .exists_trait = .{ .trait = shape.trait.def, .args = try ts.list(args[1..]) } });
+        }
+        if (found.shapes.len != 0) for (found.shapes[found.shapes.len - 1].methods) |m| try methods.append(queue.scratch, found.methods[m]);
         if (methods.items.len == 0) return error.GapEmptyVtable;
         const keys = try queue.a.alloc(T, methods.items.len);
         for (methods.items, keys, 0..) |method, *key, i| {
@@ -247,11 +249,12 @@ pub const Dispatch = struct {
             } else signature;
             try registry.methods.put(queue.a, key.*, .{ .interface = object, .index = @intCast(i), .signature = taken, .owned = owned, .location = has(queue.q, method.def, "track_caller") });
         }
-        try registry.interfaces.put(queue.a, object, keys);
-        return keys;
+        const shape: Interface = try .arrange(queue.a, keys, shared, found.shapes, traits);
+        try registry.interfaces.put(queue.a, object, shape);
+        return shape;
     }
 
-    /// A pointer to one object becomes a pointer to another and keeps its table.
+    /// A pointer to one object becomes a pointer to another, so what both tables look like must be known.
     pub fn recast(self: *Dispatch, queue: anytype, from: T, to: T) !void {
         if (from == to) return;
         for ([_]T{ from, to }) |object| _ = try self.interface(queue, object);
@@ -265,12 +268,11 @@ pub const Dispatch = struct {
         const object = ends.to;
         if (ts.tag(object) != .dynamic) return;
         if (ts.tag(source) == .dynamic) {
-            try self.recast(queue, source, object);
-            if (!try self.vtables.covers(ts, source, object)) return error.GapObjectUpcast;
-            return;
+            return self.recast(queue, source, object);
         }
         if (self.vtables.tables.contains(.{ .interface = object, .source = source })) return;
-        const keys = try self.interface(queue, object);
+        const shape = try self.interface(queue, object);
+        const keys = shape.slots;
         const entries = try queue.a.alloc(T, keys.len);
         for (keys, entries) |key, *entry| {
             const f = ts.get(key).fn_def;
@@ -288,7 +290,7 @@ pub const Dispatch = struct {
         const info = try queue.layout.get(source);
         const module = &queue.out.module;
         try module.functions.resize(queue.a, queue.jobs.items.len);
-        try self.vtables.bind(queue.a, ts, module, &queue.ids, source, .{ .size = info.size, .alignment = info.alignment }, object, keys, entries);
+        try self.vtables.bind(queue.a, ts, module, &queue.ids, source, .{ .size = info.size, .alignment = info.alignment }, object, shape, entries);
     }
 };
 

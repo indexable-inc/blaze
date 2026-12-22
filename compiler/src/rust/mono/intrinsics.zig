@@ -508,7 +508,8 @@ pub const Rewrite = struct {
     }
 
     /// Integers of one width and pointers with one kind of metadata keep their
-    /// bits under a plain cast, which both engines already lower.
+    /// bits under a plain cast, which both engines already lower. A cast between objects can move to
+    /// another table, and a transmute never does.
     pub fn transmute(r: *Rewrite, queue: anytype, value: g.Operand, dest: T) !g.Rvalue {
         const src = try r.typeOf(value);
         if (src == dest) return .{ .use = value };
@@ -519,7 +520,7 @@ pub const Rewrite = struct {
         const kind: g.CastKind = if (isInteger(r.ts, src) and isInteger(r.ts, dest))
             .int_to_int
         else if (try r.metadata(queue, src)) |x|
-            if (try r.metadata(queue, dest)) |y| if (x == y) .ptr_to_ptr else .transmute else .transmute
+            if (try r.metadata(queue, dest)) |y| if (x == y and x != .vtable) .ptr_to_ptr else .transmute else .transmute
         else
             .transmute;
         return .{ .cast = .{ .kind = kind, .value = value, .ty = dest } };

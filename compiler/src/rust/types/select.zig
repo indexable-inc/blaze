@@ -56,72 +56,80 @@ pub fn resolveInstance(s: anytype, method: Def, args: Term) !Instance {
     return .{ .def = method, .args = args };
 }
 
-pub const Slot = union(enum) {
-    drop,
-    size,
-    alignment,
-    method: Instance,
-    super_vptr: Instance,
+/// One trait of an object: its own, or a supertrait at any depth.
+pub const Shape = struct {
+    /// The arguments still contain the object as Self.
+    trait: Instance,
+    /// Positions in `Object.methods`, in slot order: the direct supertraits' methods, then its own.
+    methods: []const u32,
+    /// Its direct supertraits: positions in `Object.shapes`, each before its own.
+    supers: []const u32,
+};
+pub const Object = struct {
+    /// Method arguments still contain the object as Self.
+    methods: []const Instance,
+    /// The principal is last. Empty when the object has only auto traits.
+    shapes: []const Shape,
 };
 
-/// The caller owns the slots. Method arguments still contain the object as Self.
-pub fn vtable(s: anytype, object: Term) ![]Slot {
+/// Every `for<'a>` shares one table, so a table is chosen with the binder's regions erased.
+fn erased(s: anytype, regions: u32, t: Term) !Term {
+    if (regions == 0) return t;
+    const list = try s.table.a.alloc(ty.Arg, regions);
+    defer s.table.a.free(list);
+    @memset(list, .of(.region, .re_erased));
+    return fold.open(s.ts, t, try s.ts.list(list));
+}
+
+/// The result lives in `arena`.
+pub fn vtable(s: anytype, arena: A, object: Term) !Object {
     const d = switch (s.ts.get(object)) {
         .dynamic => |d| d,
         else => return error.ExpectedObject,
     };
-    const a = s.table.a;
-    // Every `for<'a>` of the object shares one table.
-    const erased = try a.alloc(ty.Arg, d.regions);
-    defer a.free(erased);
-    @memset(erased, .of(.region, .re_erased));
-    const preds = if (d.regions == 0) d.preds else try fold.open(s.ts, d.preds, try s.ts.list(erased));
-    var b: Builder = .{ .a = a };
-    defer b.visited.deinit(a);
-    errdefer b.slots.deinit(a);
-    try b.slots.appendSlice(a, &.{ .drop, .size, .alignment });
-    var principal = false;
-    for (s.ts.items(preds)) |pred| {
+    var b: Builder = .{ .a = arena };
+    for (s.ts.items(try erased(s, d.regions, d.preds))) |pred| {
         switch (s.ts.get(pred.term())) {
             .exists_trait => |p| {
-                if (principal) return error.MultiplePrincipalTraits;
-                principal = true;
-                const args = try join(a, s.ts, &.{.of(.ty, object)}, s.ts.items(p.args));
-                try b.segment(s, .{ .def = p.trait, .args = args }, false, 0);
+                if (b.shapes.items.len != 0) return error.MultiplePrincipalTraits;
+                const args = try join(s.table.a, s.ts, &.{.of(.ty, object)}, s.ts.items(p.args));
+                _ = try b.shape(s, .{ .def = p.trait, .args = args }, 0);
             },
             .exists_auto, .exists_projection => {},
             else => return error.InvalidObjectPredicate,
         }
     }
-    return b.slots.toOwnedSlice(a);
+    return .{ .methods = b.methods.items, .shapes = b.shapes.items };
 }
 
 const Builder = struct {
     a: A,
-    slots: std.ArrayList(Slot) = .empty,
-    visited: IdMap(Instance, bool) = .empty,
+    methods: std.ArrayList(Instance) = .empty,
+    shapes: std.ArrayList(Shape) = .empty,
+    /// Null while the trait's supertraits are being read.
+    visited: IdMap(Instance, ?u32) = .empty,
 
-    fn segment(b: *Builder, s: anytype, tr: Instance, vptr: bool, depth: usize) anyerror!void {
+    fn shape(b: *Builder, s: anytype, tr: Instance, depth: usize) anyerror!u32 {
         if (depth >= 128) return error.VtableOverflow;
         const entry = try b.visited.getOrPut(b.a, tr);
-        if (entry.found_existing) {
-            if (!entry.value_ptr.*) return error.SupertraitCycle;
-            return;
-        }
-        entry.value_ptr.* = false;
-        // Only the first supertrait shares its complete prefix with this table.
-        var later = false;
+        if (entry.found_existing) return entry.value_ptr.* orelse error.SupertraitCycle;
+        entry.value_ptr.* = null;
+        var methods: std.ArrayList(u32) = .empty;
+        var supers: std.ArrayList(u32) = .empty;
         for (try s.q.superPredicates(tr.def)) |pred| {
             const p = switch (s.ts.get(try fold.subst(s.ts, pred, tr.args))) {
                 .is_trait => |p| p,
                 .outlives_ty, .outlives_region, .is_projection => continue,
                 else => return error.InvalidSuperPredicate,
             };
-            if (p.polarity != .positive or p.regions != 0) return error.UnsupportedSupertrait;
+            if (p.polarity != .positive) return error.UnsupportedSupertrait;
             if (p.trait == s.q.lang(.meta_sized) or p.trait == s.q.lang(.pointee_sized)) continue;
             if (p.trait == s.q.lang(.sized)) return error.NonDispatchableTrait;
-            try b.segment(s, .{ .def = p.trait, .args = p.args }, later, depth + 1);
-            later = true;
+            const super = try b.shape(s, .{ .def = p.trait, .args = try erased(s, p.regions, p.args) }, depth + 1);
+            try supers.append(b.a, super);
+            for (b.shapes.items[super].methods) |m| {
+                if (std.mem.indexOfScalar(u32, methods.items, m) == null) try methods.append(b.a, m);
+            }
         }
         for ((try s.q.trait(tr.def)).items) |item| {
             if (s.q.kind(item) != .assoc_fn or try sizedOnly(s, item)) continue;
@@ -130,10 +138,13 @@ const Builder = struct {
             for ((try s.q.generics(item)).own) |param| {
                 if (param.sort != .region) return error.GenericObjectMethod;
             }
-            try b.slots.append(b.a, .{ .method = .{ .def = item, .args = tr.args } });
+            try methods.append(b.a, @intCast(b.methods.items.len));
+            try b.methods.append(b.a, .{ .def = item, .args = tr.args });
         }
-        if (vptr) try b.slots.append(b.a, .{ .super_vptr = tr });
-        b.visited.getPtr(tr).?.* = true;
+        const id: u32 = @intCast(b.shapes.items.len);
+        try b.shapes.append(b.a, .{ .trait = tr, .methods = methods.items, .supers = supers.items });
+        b.visited.getPtr(tr).?.* = id;
+        return id;
     }
 
     fn sizedOnly(s: anytype, item: Def) !bool {
@@ -314,11 +325,15 @@ test "rust.types select method suffix, supertrait slots and transitive drop" {
     try t.expectEqualSlices(ty.Arg, &.{ .of(.ty, .bool), .of(.ty, .i32) }, ts.items(instance.args));
     const principal = try ts.make(.{ .exists_trait = .{ .trait = Fixture.tr, .args = .no_args } });
     const dyn = try ts.make(.{ .dynamic = .{ .regions = 0, .preds = try ts.list(&.{.of(.ty, principal)}), .region = .re_erased } });
-    const slots = try vtable(&s, dyn);
-    defer t.allocator.free(slots);
-    try t.expectEqual(6, slots.len);
-    try t.expect(slots[3] == .method and slots[4] == .method);
-    try t.expectEqual(Def.fromRaw(7), slots[5].super_vptr.def);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const object = try vtable(&s, arena.allocator(), dyn);
+    try t.expectEqual(2, object.methods.len);
+    try t.expectEqual(3, object.shapes.len);
+    try t.expectEqualSlices(u32, &.{ 0, 1 }, object.shapes[2].methods);
+    try t.expectEqualSlices(u32, &.{ 0, 1 }, object.shapes[2].supers);
+    try t.expectEqualSlices(u32, &.{1}, object.shapes[1].methods);
+    try t.expectEqual(Def.fromRaw(7), object.shapes[1].trait.def);
     const outer = try ts.make(.{ .adt = .{ .def = Def.fromRaw(8), .args = try ts.list(&.{.of(.ty, leaf)}) } });
     try t.expect(try needsDrop(&s, outer));
     const zero = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = 0, .w1 = 0, .w2 = 0, .w3 = 0 } });
