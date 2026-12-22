@@ -19,11 +19,14 @@ const Match = struct { args: T, sig: T, receiver: ?T = null };
 
 pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot: bool, commit: bool) anyerror!?Match {
     var met: Met = .{};
+    var output: ?T = null;
     if (dot) {
         const declared = try c.q.signature(cand.item);
         if (!declared.has_self) return null;
         // Most candidates take another form of receiver than the one that is tried, and are refused by what is written.
         if (!commit and !try met.receiver(c, declared.sig, cand.item, target)) return null;
+        const tys = c.ts.items(c.ts.field(declared.sig, .sig, .tys));
+        output = tys[tys.len - 1].term();
     }
     const snap = c.table.snapshot();
     const n = c.pending.items.len;
@@ -41,7 +44,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         try fold.substErase(c.ts, met.pattern, args)
     else if (dot) blk: {
         sig = try calls.signature(c, cand.item, args);
-        const tys = c.ts.items(c.ts.get(sig).sig.tys);
+        const tys = c.ts.items(c.ts.field(sig, .sig, .tys));
         if (tys.len < 2) return error.MissingReceiver;
         break :blk tys[0].term();
     } else if (cand.is_trait) c.ts.items(args)[0].term() else try fold.substErase(c.ts, (try c.q.impl(cand.parent)).self, args);
@@ -57,7 +60,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
             args = wrapped;
             if (dot) {
                 sig = try calls.signature(c, cand.item, args);
-                receiver = c.ts.items(c.ts.get(sig).sig.tys)[0].term();
+                receiver = c.ts.items(c.ts.field(sig, .sig, .tys))[0].term();
             }
         }
     }
@@ -73,12 +76,17 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         for (c.table.owed.items[mark..]) |*o| o.at = at;
     }
     if (commit or !cand.is_trait) try calls.bounds(c, at, cand.parent, args);
+    // `Either::iter(&self) -> <&L as IntoIterator>::IntoIter`: rustc passes over a method of the type's own whose result
+    // cannot be, and tries what the type dereferences to. The method's other bounds are errors at the call.
+    if (!commit and !cand.is_trait) if (output) |out| if (c.ts.flags(out).has_alias) {
+        _ = try calls.deferProjections(c, at, try fold.substErase(c.ts, out, args));
+    };
     if (commit) {
         try calls.bounds(c, at, cand.item, args);
     } else if (cand.is_trait and comptime @hasField(@TypeOf(c.*), "method_goals")) {
         const self = c.table.shallow(c.ts.items(args)[0].term());
         const pred = c.pending.items[goal].pred;
-        if (c.ts.tag(self) == .infer and c.ts.get(self).infer.kind != .general) {
+        if (c.ts.tag(self) == .infer and c.ts.field(self, .infer, .kind) != .general) {
             if (!try numericCandidate(c, s, cand.parent, self, pred)) return null;
         } else if (!try s.mayApply(pred, &c.method_goals)) return null;
     } else for (c.pending.items[n..]) |g| {
@@ -109,7 +117,7 @@ const Met = struct {
     }
     /// False if no arguments make the two equal.
     fn receiver(m: *Met, c: anytype, sig: T, item: Def, target: T) !bool {
-        const tys = c.ts.items(c.ts.get(sig).sig.tys);
+        const tys = c.ts.items(c.ts.field(sig, .sig, .tys));
         if (tys.len < 2) return error.MissingReceiver;
         m.pattern = tys[0].term();
         const n = (try c.q.generics(item)).count();
@@ -308,15 +316,17 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
         var chosen: ?Candidate = null;
         const is_trait = source != .inherent;
         const parents: []const Def = switch (source) {
-            .inherent => c.q.inherentImpls(.of(c.ts, base)),
+            // The index has these by name.
+            .inherent => &.{Def.none},
             .scope => if (indexed) try inScope(c, at, name) else c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place),
             .bound => try boundTraits(c, s.env, base),
         };
-        for (parents) |parent| {
-            const items = if (comptime @hasDecl(@TypeOf(c.q.*), "children")) c.q.children(parent) else if (is_trait) (try c.q.trait(parent)).items else (try c.q.impl(parent)).items;
+        for (parents) |group| {
+            const items = if (!is_trait) c.q.inherentItems(.of(c.ts, base), name) else if (comptime @hasDecl(@TypeOf(c.q.*), "children")) c.q.children(group) else (try c.q.trait(group)).items;
             for (items) |item| {
-                if (c.q.name(item) != name or !isValue(c.q, item)) continue;
+                if (is_trait and c.q.name(item) != name or !isValue(c.q, item)) continue;
                 if (receiver != null and c.q.kind(item) != .assoc_fn) continue;
+                const parent = if (is_trait) group else c.q.parent(item) orelse return error.AssociatedParent;
                 if (is_trait and receiver != null) {
                     const tr = try c.q.trait(parent);
                     const edition = c.b.editionAt(c.b.expr_origins[@backingInt(at)]);
@@ -468,8 +478,9 @@ fn typeBase(c: anytype, e: Expr, p: *const hir.Path) !Base {
                     // `type G<'a, T> = Guard<'a, T>` accepts what Guard does: nothing checks an alias's own bounds.
                     if (c.q.kind(d) != .type_alias) try calls.bounds(c, e, d, args);
                     const t = try instantiate(c, d, args);
-                    if (c.q.kind(d) == .type_alias and c.ts.tag(t) == .adt) try calls.bounds(c, e, c.ts.get(t).adt.def, c.ts.get(t).adt.args);
-                    break :blk .{ .ty = t, .raw = try fold.subst(c.ts, try c.q.typeOf(d), raw) };
+                    if (c.q.kind(d) == .type_alias and c.ts.tag(t) == .adt) try calls.bounds(c, e, c.ts.field(t, .adt, .def), c.ts.field(t, .adt, .args));
+                    // `Flags::<T>::f`: a parameter's default, such as `T::Bits`, is behind its variable.
+                    break :blk .{ .ty = try c.table.resolve(t), .raw = try fold.subst(c.ts, try c.q.typeOf(d), raw) };
                 },
                 else => error.PathBaseKind,
             },
@@ -617,6 +628,11 @@ fn chain(c: anytype, e: Expr, p: *const hir.Path, names: []const ids.Symbol) !Ba
     for (names, 0..) |name, i| {
         const ty_ = try c.table.resolve(subject.ty);
         const raw = try c.table.resolve(subject.raw);
+        // The bounds in scope name the members of parameters and of their members, not of other types.
+        if (trait == null and self_owner == null) switch (c.ts.tag(ty_)) {
+            .param, .alias => {},
+            else => return c.fault(e, .ambiguous_member_type, ty_, .err),
+        };
         const m = if (trait) |r| try paths.member(c.q, c.b.owner, r, name) else try paths.inferred(c.q, c.b.owner, ty_, name, self_owner);
         const from = if (named) |r| try paths.member(c.q, c.b.owner, r, name) else if (raw == ty_) m else try paths.inferred(c.q, c.b.owner, raw, name, self_owner);
         if (from.def != m.def) return error.TraitSubject;
@@ -643,7 +659,7 @@ fn replaced(c: anytype, args: T, first: []const ty.Arg) !T {
 }
 
 fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T {
-    if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentImpls")) return error.AssociatedFacts;
+    if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentItems")) return error.AssociatedFacts;
     if (p.rest.len == 1) switch (p.base) {
         .qualified => |q| {
             const raw = try c.lowered(q.self, null);

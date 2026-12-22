@@ -69,6 +69,8 @@ pub const Visibility = union(enum) {
 pub const ConstContext = union(enum) {
     argument,
     array_length,
+    /// `N` in the expression `[x; N]`.
+    repeat_count,
     condition,
     inline_body,
     parameter: Def,
@@ -145,6 +147,9 @@ pub const Code = enum {
     syntax,
     unresolved_import,
     unresolved_path,
+    /// The same, in a module that another crate marks unstable: another version of that crate may have the name. `text`
+    /// is the whole path.
+    unresolved_unstable,
     /// The name is a parameter, or `Self`, of an item around this one.
     outer_parameter,
     /// The label is outside the closure or block that would jump to it.
@@ -161,6 +166,8 @@ pub const Code = enum {
     unrelated_module,
     /// E0770: the type of a constant parameter names another parameter.
     dependent_parameter,
+    /// A parameter called `'static` or `'_`.
+    lifetime_name,
     unresolved_macro,
     no_rule_matched,
     ambiguous,
@@ -180,7 +187,7 @@ pub const Code = enum {
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap, .missing_library => .gap,
-            .syntax, .unresolved_import, .unresolved_path, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate => .wrong,
+            .syntax, .unresolved_import, .unresolved_path, .unresolved_unstable, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .lifetime_name, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate => .wrong,
         };
     }
 };

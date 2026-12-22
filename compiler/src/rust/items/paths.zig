@@ -392,7 +392,7 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
             try s.visit(q, d, .{ .def = i.trait.?.def, .args = try @import("../types/witness.zig").wrap(q.types, i.trait.?.args, i.self, item) });
         } else {
             var header: u32 = @import("generics.zig").implSelfRegions(q, item);
-            var ctx: Context = .{ .impl_region = &header };
+            var ctx: Context = .{ .impl_region = &header, .shown = true };
             try s.bound(q, item, &ctx, q.node(item).item_impl.trait, subject);
         }
         return s.found orelse q.fail(d, "E0220");

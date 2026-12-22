@@ -1,0 +1,3 @@
+//! chacha20 = "=0.10.2"
+use chacha20::{ChaCha8, ChaCha20, cipher::{KeyIvInit, StreamCipher, StreamCipherSeek}};
+fn main() { let k: [u8; 32] = std::array::from_fn(|i| i as u8); let mut b = vec![0u8; 700]; let mut c = ChaCha20::new(&k.into(), &[9; 12].into()); c.apply_keystream(&mut b[..13]); c.apply_keystream(&mut b[13..]); println!("{:02x?} {:02x?} {}", &b[..64], &b[660..], c.current_pos::<u64>()); c.seek(300u32); let mut d = [0; 20]; c.apply_keystream(&mut d); println!("{}", d[..] == b[300..320]); let mut e = [0; 33]; ChaCha8::new(&k.into(), &[1; 12].into()).apply_keystream(&mut e); println!("{e:02x?}"); }

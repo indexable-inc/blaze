@@ -454,7 +454,7 @@ fn nameCodes(code: defs.Code) []const u16 {
     return switch (code) {
         .syntax, .unresolved_macro, .no_rule_matched, .recursion_limit, .invalid_attribute, .compile_error, .missing_library, .gap => &.{},
         .unresolved_import => &.{ 432, 433, 463 },
-        .unresolved_path => &.{ 261, 405, 408, 411, 412, 416, 423, 424, 425, 426, 433, 531, 532, 573, 574, 576 },
+        .unresolved_path, .unresolved_unstable => &.{ 261, 405, 408, 411, 412, 416, 423, 424, 425, 426, 433, 531, 532, 573, 574, 576 },
         .outer_parameter => &.{401},
         .outer_label => &.{767},
         .outer_local => &.{434},
@@ -463,9 +463,10 @@ fn nameCodes(code: defs.Code) []const u16 {
         .no_module => &.{577},
         .unrelated_module => &.{742},
         .dependent_parameter => &.{770},
+        .lifetime_name => &.{ 262, 637 },
         .ambiguous => &.{659},
         .private => &.{ 603, 616, 624, 364, 365 },
-        .duplicate => &.{ 428, 403, 415, 416, 252, 254, 255, 260, 496 },
+        .duplicate => &.{ 428, 403, 415, 416, 252, 254, 255, 259, 260, 496 },
         .missing_file => &.{583},
         .feature_gate => &.{658},
     };

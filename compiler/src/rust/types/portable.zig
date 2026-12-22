@@ -216,7 +216,7 @@ pub const Record = struct {
     /// Answers that could not be read and were made again.
     missed: std.atomic.Value(u32) = .init(0),
 
-    pub const Error = error{ OutOfMemory, TornRecord, OutOfStep };
+    pub const Error = ty.Error || error{ TornRecord, OutOfStep };
     /// One reader of a record. Nobody else learns that it failed.
     pub const Reading = struct {
         of: *Record,
@@ -319,7 +319,7 @@ pub const Record = struct {
     }
 
     /// The traits of an object with its auto traits in the order of this program's numbers.
-    fn sorted(r: *Record, a: A, list: ty.List) A.Error!ty.List {
+    fn sorted(r: *Record, a: A, list: ty.List) ty.Error!ty.List {
         const items = try a.dupe(Arg, r.ts.items(list));
         defer a.free(items);
         const from = for (items, 0..) |x, i| {
@@ -334,9 +334,9 @@ pub const Record = struct {
     }
 
     /// An answer that cannot be read is one that the file does not have.
-    pub fn miss(r: *Record, comptime V: type, read: Error!V) error{OutOfMemory}!V {
+    pub fn miss(r: *Record, comptime V: type, read: Error!V) ty.Error!V {
         return read catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
+            error.OutOfMemory, error.GapTermSpace => |x| x,
             error.TornRecord, error.OutOfStep => {
                 _ = r.missed.fetchAdd(1, .monotonic);
                 return null;

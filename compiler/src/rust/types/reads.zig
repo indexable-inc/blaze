@@ -29,8 +29,8 @@ pub const Ref = packed struct(u32) {
 /// What can change in a definition without the rest: its declaration, what follows `=` or stands in its braces, which
 /// definitions lie in it, and the traits that are in scope in a module.
 pub const Part = enum(u2) { shell, body, children, scope };
-/// Owner, kind and payload, as the impl index spells its keys.
-pub const Bucket = [3]u32;
+/// Owner, kind, payload and name, as the impl index spells its keys.
+pub const Bucket = [4]u32;
 /// What `check.zig` asks about one definition.
 pub const Ask = enum(u2) { answer, rule, body };
 /// A question that found nothing wrong.
@@ -213,7 +213,7 @@ test "rust.reads a frame holds each read once, and one that was named early is f
     try t.expectEqual(early, r.close());
     r.touch(early);
     r.touch(one);
-    r.bucket(.{ 1, 2, 3 });
+    r.bucket(.{ 1, 2, 3, 0 });
     const all = r.close();
     try t.expectEqualSlices(Ref, &.{ one, .{ .kind = .step, .index = 11 } }, r.of(early.index));
     try t.expectEqualSlices(Ref, &.{ one, early, .{ .kind = .bucket, .index = 0 } }, r.of(all.index));

@@ -86,6 +86,12 @@ int main(int argc, char **argv) {
         snprintf(b, sizeof(b), "%s/ask/x.json", tools);
         return say(what, *what == 'f' ? mkfifo(b, 0600) : symlink(getenv("SECRET"), b));
     }
+    // As cxx-build: a link in the output to a header, before anything compiles.
+    if (!strcmp(what, "escape")) {
+        snprintf(b, sizeof(b), "%s/x.h", out);
+        if (symlink(getenv("SECRET"), b)) return 1;
+        return cc((char *[]){"cc", "--version", NULL});
+    }
     if (!strcmp(what, "answer")) {
         snprintf(b, sizeof(b), "%s/answer/x.status", tools);
         return common("write", b);

@@ -1,0 +1,5 @@
+//! aes = "=0.9.4"
+use aes::{Aes128, Aes192, Aes256, cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit}};
+fn go<C: BlockCipherEncrypt + BlockCipherDecrypt + KeyInit>(n: usize) { let k: Vec<u8> = (0..n as u8).collect(); let c = C::new_from_slice(&k).unwrap(); let mut b = cipher_block::<C>(); let first = b.clone(); c.encrypt_block(&mut b); println!("{:02x?}", &b[..]); c.decrypt_block(&mut b); println!("{}", b == first); let mut many = vec![first; 21]; for (i, x) in many.iter_mut().enumerate() { x[0] = i as u8; } c.encrypt_blocks(&mut many); println!("{:02x?}", many.iter().map(|x| x[3]).collect::<Vec<_>>()); c.decrypt_blocks(&mut many); println!("{:?}", many.iter().map(|x| x[0]).collect::<Vec<_>>()); }
+fn cipher_block<C: BlockCipherEncrypt>() -> aes::cipher::Block<C> { let mut b = aes::cipher::Block::<C>::default(); for (i, x) in b.iter_mut().enumerate() { *x = (i * 17) as u8; } b }
+fn main() { go::<Aes128>(16); go::<Aes192>(24); go::<Aes256>(32); println!("{}", Aes128::new_from_slice(&[0; 3]).is_err()); }

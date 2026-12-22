@@ -24,9 +24,9 @@ pub fn check(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed
     for (b.exprs, 0..) |node, i| {
         if (node != .match or node.match.source != .match) continue;
         var scrutinee = t.expr_ty[@backingInt(node.match.value)];
-        while (ts.tag(scrutinee) == .ref) scrutinee = ts.get(scrutinee).ref.ty;
+        while (ts.tag(scrutinee) == .ref) scrutinee = ts.field(scrutinee, .ref, .ty);
         if (ts.tag(scrutinee) != .adt) continue;
-        const d = ts.get(scrutinee).adt.def;
+        const d = ts.field(scrutinee, .adt, .def);
         const adt = try q.adt(d);
         if (adt.kind != .enum_ or (adt.flags.non_exhaustive and d.crate != b.owner.crate)) continue;
         // The arm may come from a macro of a crate with another edition.

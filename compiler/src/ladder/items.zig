@@ -77,7 +77,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
         ready += 1;
     }
     lanes[0].q.buildIndex() catch |err| switch (err) {
-        error.OutOfMemory => return err,
+        error.OutOfMemory, error.GapTermSpace => return err,
         error.Cycle, error.Reported => {
             for (0..targets.len) |i| if (firstOf(targets, i)) |r| try r.count(keep, "incomplete impl index");
         },
@@ -137,7 +137,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
 }
 
 pub fn run(comptime _: type, a: A, io: Io, roots: []const Str, opts: Options, w: *Io.Writer) !u8 {
-    return ladder.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.target, .items, opts.failures, w);
+    return ladder.runStage(a, io, roots, opts, .items, w);
 }
 
 fn matches(types: rust.ty.Types, t: rust.ty.Term, s: Str) bool {
@@ -279,6 +279,15 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
         try r.rows.settle(a);
         for (r.rows.bad.items) |row| try row.print(w);
     };
+    for (results) |r| {
+        if (r.failed != null) continue;
+        for (r.rows.bad.items) |row| {
+            if (row.rung == .graph) break;
+        } else break;
+    } else if (clusters.count() != 0) {
+        try w.print("error: nothing was checked: {s}\n", .{clusters.values()[0].key});
+        return ladder.nothing_checked;
+    }
     return @intFromBool(passed != results.len);
 }
 
@@ -305,8 +314,8 @@ test "rust.names ladder groups packages missing build targets" {
     var out = Io.Writer.Allocating.init(a);
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     errdefer std.debug.print("{s}", .{out.written()});
-    try t.expectEqual(1, try ladder.run(a, t.io, &.{base}, 5, null, 1, false, @import("mod.zig").here, false, &out.writer));
+    try t.expectEqual(ladder.nothing_checked, try ladder.runStage(a, t.io, &.{base}, .{ .top = 5, .jobs = 1 }, .names, &out.writer));
     try t.expect(std.mem.startsWith(u8, out.written(), "names: 0/2 crates"));
     try t.expect(std.mem.indexOf(u8, out.written(), "2 sole, 2 crates, 2 faults: NoBuildTargets") != null);
-    try t.expect(std.mem.endsWith(u8, out.written(), "a\n"));
+    try t.expect(std.mem.endsWith(u8, out.written(), "error: nothing was checked: NoBuildTargets\n"));
 }

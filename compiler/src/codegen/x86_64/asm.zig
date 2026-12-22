@@ -451,6 +451,7 @@ pub const Target = struct {
 
     /// The syntax is AT&T's.
     att: bool = false,
+    form: @FieldType(evex.Extra, "form") = .any,
 
     pub fn directive(t: *Target, _: *Output, name: []const u8, args: []const u8) Error!void {
         if (eql(u8, name, ".intel_syntax") and (args.len == 0 or eql(u8, args, "noprefix"))) {
@@ -470,7 +471,15 @@ pub const Target = struct {
             if (end == 0) return;
             return t.instruction(o, low[0..end], std.mem.trim(u8, text[end..], " \t"));
         };
-        if (t.att) return att.instruction(o, name, text);
+        if (eql(u8, name, "{vex}") or eql(u8, name, "{evex}")) {
+            const end = std.mem.findAny(u8, low, " \t") orelse return error.InvalidOperands;
+            // Only names with `v` are known to have the form that is asked for.
+            try need(low[0] == 'v' and t.form == .any);
+            t.form = if (name[1] == 'v') .vex else .evex;
+            defer t.form = .any;
+            return t.instruction(o, low[0..end], std.mem.trim(u8, text[end..], " \t"));
+        }
+        if (t.att) return att.instruction(o, name, text, .{ .form = t.form });
         if (low.len == 0) return o.bytes.appendSlice(o.a, fixedBytes(name) orelse return error.UnknownInstruction);
         var low_parts: [6][]const u8 = undefined;
         var parts: [6][]const u8 = undefined;
@@ -479,7 +488,7 @@ pub const Target = struct {
         // `movsb` and its kin may name what they move.
         var list: [6]Operand = undefined;
         var count: usize = 0;
-        var extra: evex.Extra = .{};
+        var extra: evex.Extra = .{ .form = t.form };
         for (lows, names, 0..) |l, n, i| {
             if (evex.Extra.rounding(l)) |q| {
                 try need(extra.quiet == null and i != 0);
@@ -532,6 +541,7 @@ pub fn encode(o: *Output, name: []const u8, v: []const Operand, extra: evex.Extr
         .mem => |m| wide = wide or m.upper or m.times != 0 or m.size == 64 or m.lanes == 64,
         else => {},
     };
+    if (extra.form == .vex and (wide or extra.any())) return error.InvalidOperands;
     if (wide or extra.any()) return if (!try evex.encode(o, name, v, extra)) error.UnknownInstruction;
     const at = o.bytes.items.len;
     inline for (.{ flow, integer, system, vector }) |group| if (group(o, name, v) catch |err| {

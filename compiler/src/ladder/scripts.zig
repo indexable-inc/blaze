@@ -19,8 +19,9 @@ const session = @import("../rust/session.zig");
 const names = @import("names.zig");
 const ledger = @import("ledger.zig");
 const system = @import("system.zig");
-const Queue = @import("script_queue.zig").Queue;
-const Spent = @import("script_queue.zig").Spent;
+const queued = @import("script_queue.zig");
+const Queue = queued.Queue;
+const Spent = queued.Spent;
 const platform = @import("../accel/platform.zig");
 const host_program = @import("../project/host_program.zig");
 const pool = @import("../fast/work_pool.zig");
@@ -71,6 +72,29 @@ fn task(l: *Live, a: A, registry: *graph.Cache, t: Task) !Done {
     return .{ .spent = spent, .good = good, .ran = ran[0].items, .checking = ran[1].items, .refused = l.met.items, .compiled = l.compiled - before[0], .executions = l.cache.executions - before[1] };
 }
 
+/// Seconds of the clock for one compile. The longest of 5,000 crates took 255, on a Mac with other work, and ran macros
+/// that have limits of their own.
+const longest = 900;
+
+/// A thread cannot be stopped from outside, so the lane ends. The parent refuses the task by name and starts another.
+fn watch(l: *const Live) void {
+    while (true) {
+        Io.sleep(l.io, .fromSeconds(1), .awake) catch return;
+        if (overdue(l.since.load(.acquire), @intCast(platform.now()))) std.process.exit(queued.too_long);
+    }
+}
+
+fn overdue(since: u64, now: u64) bool {
+    return since != 0 and now -| since > longest * std.time.ns_per_s;
+}
+
+test "rust.session only a compile that takes too long ends its lane" {
+    const s = std.time.ns_per_s;
+    for ([_]struct { u64, u64, bool }{ .{ 0, longest * s * 2, false }, .{ s, longest * s, false }, .{ s, (longest + 2) * s, true }, .{ 2 * s, s, false } }) |case| {
+        try std.testing.expectEqual(case[2], overdue(case[0], case[1]));
+    }
+}
+
 /// One process of a run. It reads a `Setup` and then tasks, a line each, and answers each task with a line.
 pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -94,6 +118,7 @@ pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
     cache = try store.cached(keep, false);
     try live.open(keep, io, try .open(keep, store), null, &cache, &prober, by, &log.interface, setup.macros, lease.pool);
     defer cache.store.?.close(io);
+    (try std.Thread.spawn(.{}, watch, .{&live})).detach();
     try live.libraryScripts();
     var registry: ?graph.Cache = null;
     while (try in.interface.takeDelimiter('\n')) |line| {
@@ -195,6 +220,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
         for (live.met.items) |r| try w.print("refused {s}: {s}: {s}\n", .{ r.script, r.err, r.detail });
         var packages: std.ArrayList(names.Package) = .empty;
         if (!try names.ranked(keep, io, dir, limit, &packages)) return error.ExpectedOneCorpus;
+        if (packages.items.len == 0) return error.EmptyCorpus;
         src = packages.items[0].base;
         var registry: graph.Cache = .{ .a = keep, .io = io, .src_dir = src, .index_dir = try path.join(keep, &.{ dir, "index" }) };
         for (packages.items) |pkg| {

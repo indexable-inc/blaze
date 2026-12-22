@@ -1,0 +1,2 @@
+//! fdeflate = "=0.3.7"
+fn main() { let d: Vec<u8> = (0..5000u32).map(|i| if i % 7 < 4 { 0 } else { (i * 13 >> 4) as u8 }).collect(); let z = fdeflate::compress_to_vec(&d); println!("{} {:x} {}", z.len(), z.iter().fold(7u32, |a, b| a.wrapping_mul(33) ^ *b as u32), fdeflate::decompress_to_vec(&z).unwrap() == d); println!("{:?} {:?}", fdeflate::decompress_to_vec(&z[..40]).map_err(|e| format!("{e:?}")), fdeflate::decompress_to_vec_bounded(&z, 10).is_err()); }
