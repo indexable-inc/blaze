@@ -410,6 +410,14 @@ pub fn moduleName(c: *const Crate, scope: ids.Def) ![]const u8 {
 }
 
 pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: Place, start: u32, end: u32) !Tokens {
+    return expandInner(c, h, scope, name, p, start, end) catch |err| {
+        if (err != error.EagerRecursionLimit) return err;
+        try c.fault(p, .recursion_limit, name);
+        return error.BuiltinReported;
+    };
+}
+
+fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: Place, start: u32, end: u32) !Tokens {
     const v = c.view(p.buffer);
     var at = p;
     while (!c.builtins.files.contains(at.buffer) and c.sources()[@backingInt(at.buffer)].from == .call) at = c.sources()[@backingInt(at.buffer)].from.call;

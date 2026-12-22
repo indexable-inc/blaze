@@ -294,10 +294,23 @@ test "rust.builtin 4497 crate limits count nested expansions independently of bo
     };
     const inputs: [160]u8 = @splat(',');
     const long = "macro_rules! fold { () => {0}; ($x:tt $($xs:tt)*) => {1+fold!($($xs)*)} } fn f()->u32 { fold!(" ++ inputs ++ ") }";
+    const concat = "#[rustc_builtin_macro(concat)] macro_rules! join {()=>{}} ";
+    const eager = concat ++ "macro_rules! word {()=>{\"x\"}} fn f(){let _=join!(join!(word!()));}";
+    const wrapped = concat ++ "macro_rules! outer {()=>{join!(join!(\"x\"))}} fn f(){let _=outer!();}";
+    const deep = concat ++ "fn f(){let _=" ++ (comptime blk: {
+        var x: Str = "\"x\"";
+        for (0..70) |_| x = "join!(" ++ x ++ ")";
+        break :blk x;
+    }) ++ ";}";
     const short = "macro_rules! one {()=>{7}} fn f()->u32 { (((one!()))) }";
     for ([_]struct { Str, usize }{
         .{ "#![recursion_limit=\"256\"]" ++ long, 0 },
         .{ long, 1 },
+        .{ deep, 0 },
+        .{ "#![recursion_limit=\"3\"]" ++ eager, 0 },
+        .{ "#![recursion_limit=\"2\"]" ++ eager, 1 },
+        .{ "#![recursion_limit=\"3\"]" ++ wrapped, 0 },
+        .{ "#![recursion_limit=\"2\"]" ++ wrapped, 1 },
         .{ "#![recursion_limit=\"1\"]" ++ short, 0 },
         .{ "#![recursion_limit=\"0\"]" ++ short, 1 },
     }) |case| {

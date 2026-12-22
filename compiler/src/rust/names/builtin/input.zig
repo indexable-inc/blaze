@@ -222,7 +222,7 @@ pub fn message(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32) !Str
     return part(c, scope, v, start, end, 0, false);
 }
 
-pub fn join(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: u32) anyerror!Str {
+pub fn join(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: usize) anyerror!Str {
     var out: std.ArrayList(u8) = .empty;
     var i = start;
     while (i < end) {
@@ -233,8 +233,7 @@ pub fn join(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: 
     return out.items;
 }
 
-fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: u32, scalar: bool) anyerror!Str {
-    if (depth >= 64) return error.EagerRecursionLimit;
+fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: usize, scalar: bool) anyerror!Str {
     const tags = v.tokens.tags;
     var first = start;
     var last = end;
@@ -269,7 +268,19 @@ fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: u32,
     return eager(c, scope, r.res.def, v, first, i + 2, last - 1, depth, scalar);
 }
 
-fn eager(c: *Crate, scope: ids.Def, d: ids.Def, v: tt.View, first: u32, begin: u32, stop: u32, depth: u32, scalar: bool) anyerror!Str {
+fn eager(c: *Crate, scope: ids.Def, d: ids.Def, v: tt.View, first: u32, begin: u32, stop: u32, nested: usize, scalar: bool) anyerror!Str {
+    // Eager expansions have no source buffers of their own. Count the
+    // enclosing calls once, then charge only further invocations, not literals.
+    var depth = nested;
+    if (depth == 0) {
+        depth = 1;
+        var buffer = v.buffer;
+        while (c.sources()[@backingInt(buffer)].from == .call) {
+            buffer = c.sources()[@backingInt(buffer)].from.call.buffer;
+            depth += 1;
+        }
+    }
+    if (depth >= (c.builtins.attributes.recursion_limit orelse 128)) return error.EagerRecursionLimit;
     const key = c.home(d).metadata.items[d.index].builtin orelse {
         const out = try @import("../collect.zig").declarative(c, d, v, begin, stop);
         const expanded = try tt.index(c.a, c.symbols, out, v.buffer);
