@@ -127,11 +127,11 @@ const Live = struct {
         return compiler.compile(a, units, units.len - 1, plan.scripts, plan.macros.?, try path.join(a, &.{ dir, "program" }));
     }
 
-    fn program(m: *const Macros, a: A, id: [32]u8) anyerror!S {
+    fn program(m: *const Macros, a: A, id: [32]u8) anyerror!?S {
         const l: *const Live = @fieldParentPtr("macros", m);
         const row = l.rows.get(id) orelse return error.UnknownMacroCrate;
-        if (row.oracle) return l.replay.store.program(a, host.images.macroProgram(id), .older);
-        return path.join(a, &.{ row.dir, "program" });
+        if (row.oracle) return try l.replay.store.program(a, host.images.macroProgram(id), .older);
+        return if (row.built) try path.join(a, &.{ row.dir, "program" }) else null;
     }
 
     fn second(context: *anyopaque, a: A, id: [32]u8) anyerror!?S {
