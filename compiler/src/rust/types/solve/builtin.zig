@@ -307,7 +307,7 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         .coroutine => |c| {
             if (s.table.coroutines.contains(c.def)) {
                 // Its body is not checked to the end, so nobody knows yet what it holds. The proof comes with the graph.
-                s.closure_reads +%= 1;
+                s.askedAbout(@import("../infer.zig").unknown);
                 try s.table.owed.append(s.table.a, .{ .def = .none, .need = .{ .goal = try s.traitGoal(req.tr, try s.ts.list(&.{.of(.ty, try s.ts.make(k))})) }, .args = .no_args });
                 return yes;
             }

@@ -41,7 +41,7 @@ pub fn function(c: anytype, opaque_def: Def, written: T) anyerror!void {
         if (p != .bind or p.bind.mode.by_ref or p.bind.sub != .none) return error.AsyncParameterPattern;
         cap.* = .{ .local = p.bind.local, .mode = .by_value, .ty = try declared(c, input.term()), .path = &.{} };
     }
-    try c.table.coroutines.put(c.table.a, owner, .{ .kind = .future, .resume_ty = .unit, .yield_ty = .unit, .output = output });
+    try c.table.setCoroutine(owner, .{ .kind = .future, .resume_ty = .unit, .yield_ty = .unit, .output = output });
     try c.lambda.index.put(c.a, owner, c.lambda.closures.items.len);
     try c.lambda.closures.append(c.a, .{
         .def = owner,
@@ -99,7 +99,7 @@ pub fn resultType(c: anytype, x: *const h.Closure, out: *typed.Closure) anyerror
     out.resume_ty = state.resume_ty;
     out.yield_ty = if (state.yielded) state.yield_ty else .unit;
     out.return_ty = c.output;
-    try c.table.coroutines.put(c.table.a, x.def, .{ .kind = state.kind, .resume_ty = out.resume_ty, .yield_ty = out.yield_ty, .output = out.return_ty });
+    try c.table.setCoroutine(x.def, .{ .kind = state.kind, .resume_ty = out.resume_ty, .yield_ty = out.yield_ty, .output = out.return_ty });
     const value = try c.ts.make(.{ .coroutine = .{ .def = x.def, .args = subst } });
     if (x.kind != .async_closure) return value;
     var sig = c.ts.get(out.signature.sig).sig;
