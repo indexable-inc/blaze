@@ -685,7 +685,10 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
         .prim => return number(ts, s.t, try frame.read(s)),
         // As in rustc, an address that was made from a number is a value, and one of an object is not.
         .ptr => {
-            if (slices.fat(ts, frame.table, s.t)) return error.GapStructuralReference;
+            switch (try slices.meta(ts, frame.table, s.t)) {
+                .none, .foreign => {},
+                .length, .vtable => return error.GapStructuralReference,
+            }
             return number(ts, s.t, frame.mem.read(s.address, 8, s.by(8)) catch |err| return if (err == error.PointerAsInteger) error.GapStructuralReference else err);
         },
         .array, .slice => {

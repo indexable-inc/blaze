@@ -341,17 +341,16 @@ fn same(s: anytype, o: hir.Origin, p: g.Place, declared: ty.Ty, v: ty.Term, no: 
     if (k == .ct_int) {
         const n = k.ct_int;
         const next = try s.block();
+        const bits = @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96;
         const base = s.ts.bare(t);
-        if (base != t or s.ts.tag(base) == .ptr) {
-            // The bits decide, and a switch takes a plain number.
-            const plain: ty.Ty = if (s.ts.tag(base) == .ptr) .prim(.usize) else base;
-            try Subject.scalar(s, plain);
+        if (s.ts.tag(base) == .ptr) {
+            // A switch takes a number.
             const mark = s.active.items.len;
-            const bits = try s.temp(plain, o);
-            try s.assign(bits, .{ .cast = .{ .kind = .transmute, .ty = plain, .value = .{ .copy = p } } }, o);
+            const at = try s.temp(.usize, o);
+            try s.assign(at, .{ .cast = .{ .kind = .expose_address, .ty = .usize, .value = .{ .copy = p } } }, o);
             const pass = try s.block();
             const fail = try s.block();
-            try s.branch(.{ .copy = bits }, plain, @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96, pass, fail, o);
+            try s.branch(.{ .copy = at }, .usize, bits, pass, fail, o);
             s.start(fail);
             try s.deaths(mark, o);
             s.finish(.{ .goto = no }, o);
@@ -360,15 +359,15 @@ fn same(s: anytype, o: hir.Origin, p: g.Place, declared: ty.Ty, v: ty.Term, no: 
             s.finish(.{ .goto = next }, o);
             return s.start(next);
         }
-        try Subject.scalar(s, t);
-        switch (s.ts.get(t).prim) {
+        try Subject.scalar(s, base);
+        switch (s.ts.get(base).prim) {
             .f16, .f32, .f64, .f128 => {
                 const mark = s.active.items.len;
                 const flag = try s.temp(.bool, o);
                 try s.assign(flag, .{ .binary = .{ .op = .eq, .lhs = .{ .copy = p }, .rhs = .{ .constant = .{ .ty = t, .value = .{ .term = v } } } } }, o);
                 try settle(s, o, flag, mark, next, no);
             },
-            else => try s.branch(.{ .copy = p }, t, @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96, next, no, o),
+            else => try s.branch(.{ .copy = p }, base, bits, next, no, o),
         }
         return s.start(next);
     }
