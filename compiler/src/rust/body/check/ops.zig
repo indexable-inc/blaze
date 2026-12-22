@@ -111,6 +111,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             const unsize = count == 1 and try unsizes(c, e, v, target);
             if (!unsize and !try eq(&c.table, v, target)) continue;
             if (count == 1 and !unsize and y == .ref and m == .not and x.ref.mutability == .not) return b;
+            if (y == .ref and m == .mut) try operator.mutateValue(c, e);
             var current = a;
             for (0..count) |_| {
                 current = c.table.shallow(c.ts.get(current).ref.ty);

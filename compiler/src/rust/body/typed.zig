@@ -39,7 +39,12 @@ pub const Resolution = union(enum) {
     variant: u32,
     /// A const parameter.
     const_param: ty.Const,
+    /// The path of an `offset_of!`, a range of `offsets`.
+    offset: hir.Range(Offset),
 };
+
+/// One field on the path of an `offset_of!`, from the type that holds it.
+pub const Offset = struct { ty: ty.Ty, variant: u32, field: u32 };
 
 pub const CaptureMode = union(enum) { by_value, by_ref: enum { shared, unique_immutable, mutable } };
 pub const Capture = struct {
@@ -105,6 +110,7 @@ pub const Typed = struct {
     /// Arguments that calls take from their scope; by call, then by parameter.
     given: []const Given = &.{},
     resolution: []const Resolution,
+    offsets: []const Offset = &.{},
     pat_ty: []const ty.Ty,
     /// Implicit dereferences before the pattern, outermost first. An error union can come
     /// last: the pattern then applies to the member, or smaller union, `pat_ty` names.
@@ -160,6 +166,8 @@ pub const Code = enum(u16) {
     missing_field = 63,
     array_pattern_length = 527,
     array_pattern_minimum = 528,
+    /// The length depends on a parameter, or a pattern with a rest cannot say what it is.
+    array_pattern_open = 730,
     expected_sequence = 529,
     /// A pattern names a constant whose value depends on a parameter.
     open_constant = 158,
@@ -190,7 +198,7 @@ pub const Code = enum(u16) {
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap => .gap,
-            .argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .projection_mismatch, .type_annotations_needed, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .not_dereferencable, .not_iterable, .private, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .expected_sequence, .thin_to_wide, .invalid_operand, .integer_out_of_range, .invalid_place, .needs_unsafe, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .not_const, .member_escapes, .open_constant, .other => .wrong,
+            .argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .projection_mismatch, .type_annotations_needed, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .not_dereferencable, .not_iterable, .private, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .array_pattern_open, .expected_sequence, .thin_to_wide, .invalid_operand, .integer_out_of_range, .invalid_place, .needs_unsafe, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .not_const, .member_escapes, .open_constant, .other => .wrong,
         };
     }
 };

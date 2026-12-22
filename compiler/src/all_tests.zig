@@ -153,6 +153,7 @@ comptime {
     _ = @import("rust/names/defs.zig");
     _ = @import("rust/names/format.zig");
     _ = @import("rust/names/imports.zig");
+    _ = @import("rust/names/late.zig");
     _ = @import("rust/names/match.zig");
     _ = @import("rust/names/modules.zig");
     _ = @import("rust/names/transcribe.zig");

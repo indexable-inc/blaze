@@ -37,13 +37,20 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             else => return null,
         };
         if (lang != .@"fn" and lang != .fn_once and lang != .fn_mut) return null;
-        const answer = switch (k) {
-            .fn_def => |f| try constItem(s, f.def, f.args, p.is_trait.constness, goal),
-            .closure => |c| if ((try s.closure(c.def)).signature.constness == .const_) try constClosure(s, c.def, c.args, p.is_trait.constness) else return null,
+        switch (k) {
+            .fn_def => {},
+            .closure => |c| if ((try s.closure(c.def)).signature.constness != .const_) return null,
             // A pointer forgets what it points to.
             else => return null,
+        }
+        // The signature comes first: it can say what the item's own arguments are, which its bounds need.
+        const call = try callable(s, lang.?, k, goal, args) orelse return null;
+        if (call.status != .yes) return call;
+        return switch (k) {
+            .fn_def => |f| try constItem(s, f.def, f.args, p.is_trait.constness, goal),
+            .closure => |c| try constClosure(s, c.def, c.args, p.is_trait.constness),
+            else => unreachable,
         };
-        return if (answer.status == .yes) callable(s, lang.?, k, goal, args) else answer;
     }
     if (lang) |item| switch (item) {
         .pointee_trait, .discriminant_kind => {
@@ -94,7 +101,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             if (k == .infer or dst == .infer) return maybe;
             if (dst == .dynamic) return try s.object(t, to);
             if (k == .array and dst == .slice) return check(try relate.eq(s.table, k.array.elem, dst.slice.elem), goal);
-            if (k == .adt and dst == .adt and k.adt.def == dst.adt.def) return try unsizeStruct(s, tr, k.adt, dst.adt, goal);
+            if (k == .adt and dst == .adt and k.adt.def == dst.adt.def) return if (try unsizeStruct(s, tr, k.adt, dst.adt)) |last| try s.prove(last) else check(false, goal);
             return check(false, goal);
         },
         .@"fn", .fn_mut, .fn_once, .async_fn, .async_fn_mut, .async_fn_once => return callable(s, item, k, goal, args),
@@ -209,7 +216,8 @@ fn constDestruct(s: anytype, tr: Def, t: Term, k: ty.Kind, condition: ty.Constne
             if (adt.flags.owned_box) return error.ConstOwnedPointeeDrop;
             const drop = s.q.lang(.drop) orelse return error.MissingDropLangItem;
             const args = try s.ts.list(&.{.of(.ty, t)});
-            if (try s.selectImpl(drop, args) != null) {
+            const custom = s.selectImpl(drop, args) catch |err| return if (err == error.AmbiguousImpl and t.isLocal()) maybe else err;
+            if (custom != null) {
                 const destructor: Requirement = .{ .tr = drop, .constness = condition };
                 const answer = try destructor.prove(s, t);
                 if (answer.status != .yes) return answer;
@@ -325,11 +333,30 @@ fn constBounds(s: anytype, d: Def, args: Term, condition: ty.Constness) anyerror
     }
     return yes;
 }
+/// Whether constant evaluation may run this body, under its `[const]` bounds. The signature does not
+/// say so for a method of a const trait or impl: its callers ask for the impl.
+pub fn constBody(q: anytype, d: Def) !bool {
+    if ((try q.signature(d)).constness == .const_) return true;
+    if (q.kind(d) != .assoc_fn) return false;
+    const parent = q.parent(d) orelse return error.MissingMethodOwner;
+    return switch (q.kind(parent)) {
+        .impl => if ((try q.impl(parent)).trait) |tr| tr.constness == .const_ else false,
+        .trait => (try q.trait(parent)).flags.const_ and !excluded(q, d),
+        else => false,
+    };
+}
+fn excluded(q: anytype, d: Def) bool {
+    return if (comptime @hasDecl(@import("std").meta.Child(@TypeOf(q)), "keptFromConstants")) q.keptFromConstants(d) else false;
+}
 /// Whether constant evaluation may call this item. A `[const]` bound of the
 /// item must hold as strongly as the caller needs.
 pub fn constItem(s: anytype, d: Def, args: Term, condition: ty.Constness, goal: Term) anyerror!Result {
     if (s.q.kind(d) == .constructor) return yes;
-    if ((try s.q.signature(d)).constness == .const_) return constBounds(s, d, args, condition);
+    if ((try s.q.signature(d)).constness == .const_) {
+        const answer = try constBounds(s, d, args, condition);
+        if (answer.status != .yes or s.q.kind(d) != .assoc_fn) return answer;
+        return constBounds(s, s.q.parent(d) orelse return error.MissingMethodOwner, args, condition);
+    }
     if (s.q.kind(d) != .assoc_fn) return check(false, goal);
     const parent = s.q.parent(d) orelse return error.MissingMethodOwner;
     const own = s.ts.items(args);
@@ -343,7 +370,12 @@ pub fn constItem(s: anytype, d: Def, args: Term, condition: ty.Constness, goal: 
         tr = header.def;
         trait_args = try fold.subst(s.ts, header.args, trait_args);
     }
-    if (s.q.kind(tr) != .trait or !(try s.q.trait(tr)).flags.const_) return check(false, goal);
+    if (s.q.kind(tr) != .trait) return check(false, goal);
+    const facts = try s.q.trait(tr);
+    if (!facts.flags.const_) return check(false, goal);
+    for (facts.items) |item| {
+        if (s.q.kind(item) == .assoc_fn and s.q.name(item) == s.q.name(d) and excluded(s.q, item)) return check(false, goal);
+    }
     return s.prove(try s.ts.make(.{ .is_trait = .{ .trait = tr, .args = trait_args, .regions = 0, .polarity = .positive, .constness = condition } }));
 }
 
@@ -442,11 +474,12 @@ const TailParams = struct {
     }
 };
 
-fn unsizeStruct(s: anytype, tr: Def, src: @FieldType(ty.Kind, "adt"), dst: @FieldType(ty.Kind, "adt"), goal: Term) anyerror!Result {
+/// The goal for the last fields, once the arguments that may not change agree. Null when they cannot.
+pub fn unsizeStruct(s: anytype, tr: Def, src: @FieldType(ty.Kind, "adt"), dst: @FieldType(ty.Kind, "adt")) anyerror!?Term {
     const adt = try s.q.adt(src.def);
-    if (adt.kind != .struct_) return check(false, goal);
+    if (adt.kind != .struct_) return null;
     const fields = adt.variants[0].fields;
-    if (fields.len == 0) return check(false, goal);
+    if (fields.len == 0) return null;
     const from = s.ts.items(src.args);
     const to = s.ts.items(dst.args);
     if (from.len != to.len) return error.InvalidTraitArguments;
@@ -459,15 +492,15 @@ fn unsizeStruct(s: anytype, tr: Def, src: @FieldType(ty.Kind, "adt"), dst: @Fiel
     scan.last = false;
     for (fields[0 .. fields.len - 1]) |field| _ = try scan.visit(try s.q.typeOf(field));
     for (from, to, allowed) |a, b, change| {
-        if (!change and !try relate.eq(s.table, a.term(), b.term())) return check(false, goal);
+        if (!change and !try relate.eq(s.table, a.term(), b.term())) return null;
     }
     const a = try fold.subst(s.ts, last, src.args);
     const b = try fold.subst(s.ts, last, dst.args);
-    return s.prove(try s.ts.make(.{ .is_trait = .{
+    return try s.ts.make(.{ .is_trait = .{
         .trait = tr,
         .args = try s.ts.list(&.{ .of(.ty, a), .of(.ty, b) }),
         .regions = 0,
         .constness = .not,
         .polarity = .positive,
-    } }));
+    } });
 }

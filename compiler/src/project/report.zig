@@ -197,6 +197,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .missing_field => return w.writeAll("a field of this struct is missing"),
                 .array_pattern_length => return w.writeAll("this pattern does not have the length of the array"),
                 .array_pattern_minimum => return w.writeAll("this pattern needs more elements than the array has"),
+                .array_pattern_open => return w.writeAll("a pattern needs an array whose length is known"),
                 .expected_sequence => return if (one) w.print("a slice pattern needs an array or a slice, not `{s}`", .{l}) else w.writeAll("a slice pattern needs an array or a slice"),
                 .open_constant => return w.writeAll("a pattern cannot depend on a generic parameter"),
                 .thin_to_wide => return w.writeAll("a thin pointer cannot be cast to a wide one"),

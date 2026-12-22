@@ -699,6 +699,12 @@ pub fn Solver(comptime Q: type) type {
             var it = s.q.implsOf(tr, query.SelfKey.of(s.ts, args[0].term()));
             return it.next() == null;
         }
+        /// The session also holds crates that the checked one does not use. They cannot decide a goal
+        /// without variables, by the orphan rules, so answers to those are still shared.
+        fn sees(s: *Self, id: Def) bool {
+            const home = s.table.home orelse return true;
+            return if (comptime @hasDecl(@TypeOf(s.q.*), "sees")) s.q.sees(home, id) else true;
+        }
         pub fn selectImpl(s: *Self, tr: Def, args: Term) anyerror!?Instance {
             var chosen: ?Instance = null;
             var refused: ?Result = null;
@@ -873,6 +879,12 @@ pub fn Solver(comptime Q: type) type {
             }
             if (s.q.langOf(tr) == .unsize) {
                 const target = ts.get(items[1].term());
+                const from = ts.get(self);
+                if (from == .adt and target == .adt and from.adt.def == target.adt.def) {
+                    try goals.append(s.table.a, try builtin.unsizeStruct(s, tr, from.adt, target.adt) orelse return null);
+                    if (s.sensitive(g)) try s.oweGoal(g, true);
+                    return .{};
+                }
                 if (target != .dynamic or target.dynamic.region != Term.re_erased) return null;
                 try goals.append(s.table.a, try s.traitGoal(s.q.lang(.sized) orelse return error.MissingSized, try ts.list(&.{items[0]})));
                 for (ts.items(target.dynamic.preds)) |p| try goals.append(s.table.a, try bounds.existential(s, self, p.term(), target.dynamic.regions));
@@ -899,7 +911,7 @@ pub fn Solver(comptime Q: type) type {
             if (ts.tag(self) != .via) it.want = .of(s.table, args);
             while (it.next()) |id| {
                 const header = (try s.q.impl(id)).trait orelse return error.InherentInTraitIndex;
-                if (header.def != tr) continue;
+                if (header.def != tr or !s.sees(id)) continue;
                 it.learn(.of(s.table, header.args));
                 const probe = s.table.snapshot();
                 defer s.table.rollback(probe);
@@ -1054,7 +1066,7 @@ pub fn Solver(comptime Q: type) type {
             while (it.next()) |id| {
                 const imp = try s.q.impl(id);
                 const header = imp.trait orelse return error.InherentInTraitIndex;
-                if (header.def != tr) continue;
+                if (header.def != tr or !s.sees(id)) continue;
                 if (constness != .not and header.constness != .const_) continue;
                 it.learn(.of(s.table, header.args));
                 const probe = s.table.snapshot();
