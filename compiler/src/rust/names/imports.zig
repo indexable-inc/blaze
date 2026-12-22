@@ -26,7 +26,22 @@ pub const Use = struct {
     token: @import("../syntax/tree.zig").Token,
 };
 
-pub const Key = struct { scope: Def, ns: Ns, name: Symbol };
+pub const Key = struct {
+    scope: Def,
+    ns: Ns,
+    name: Symbol,
+
+    const Context = struct {
+        pub fn hash(_: Context, k: Key) u64 {
+            const word = @as(u64, k.scope.raw()) << 32 | @backingInt(k.name);
+            const wide = std.math.mulWide(u64, word ^ 0x9e37_79b9_7f4a_7c15, 0xe703_7ed1_a0b4_28db + 2 * @as(u64, @backingInt(k.ns)));
+            return @as(u64, @truncate(wide)) ^ @as(u64, @truncate(wide >> 64));
+        }
+        pub fn eql(_: Context, a: Key, b: Key) bool {
+            return a.scope == b.scope and a.name == b.name and a.ns == b.ns;
+        }
+    };
+};
 const Module = struct {
     associated: bool = false,
     parent: Def = .none,
@@ -46,13 +61,13 @@ const Binding = struct {
     vis: Vis,
     problem: ?defs.Code = null,
 };
-const Slot = struct {
-    winner: ?Binding = null,
+/// How a slot reached its winner. Only the solver needs it.
+const Chain = struct {
     weak: bool = true,
     first: u32 = none,
     watch: u32 = none,
 };
-const Contribution = struct { key: Key, id: u32 };
+const Contribution = packed struct(u64) { slot: u32, id: u32 };
 const Candidate = struct {
     binding: ?Binding,
     next: u32,
@@ -83,6 +98,7 @@ const Answer = struct {
 };
 
 pub const Table = struct {
+    /// Valid until `settle`.
     a: A,
     symbols: *Symbols,
     root: Def,
@@ -98,7 +114,9 @@ pub const Table = struct {
     faults: List(defs.Fault) = .empty,
     modules: Map(Def, Module) = .empty,
     externs: Map(Symbol, Def) = .empty,
-    slots: Map(Key, Slot) = .empty,
+    slots: std.HashMapUnmanaged(Key, u32, Key.Context, 80) = .empty,
+    winners: List(?Binding) = .empty,
+    chains: List(Chain) = .empty,
     uses: List(Pending) = .empty,
     positions: Map(defs.Place, u32) = .empty,
     watches: List(Watch) = .empty,
@@ -146,14 +164,17 @@ pub const Table = struct {
     }
 
     pub fn blockBinding(t: *const Table, def: Def, ns: Ns, name: Symbol) bool {
-        const slot = t.slots.get(.{ .scope = def, .ns = ns, .name = name }) orelse return false;
-        return slot.winner != null;
+        return t.winner(.{ .scope = def, .ns = ns, .name = name }) != null;
     }
 
     fn ensureModule(t: *Table, def: Def) !*Module {
         const entry = try t.modules.getOrPut(t.a, def);
         if (!entry.found_existing) entry.value_ptr.* = .{};
         return entry.value_ptr;
+    }
+
+    fn winner(t: *const Table, key: Key) ?Binding {
+        return t.winners.items[t.slots.get(key) orelse return null];
     }
 
     fn home(t: *const Table, scope: Def) *const Table {
@@ -178,10 +199,17 @@ pub const Table = struct {
         try t.changed(.{ .scope = .none, .name = name, .ns = .types });
     }
 
+    /// While items are collected: `settle` drops what it reads.
+    pub fn defined(t: *const Table, scope: Def, ns: Ns, name: Symbol) ?Def {
+        const slot = t.slots.get(.{ .scope = scope, .name = name, .ns = ns }) orelse return null;
+        const i = t.contributions.get(.{ .slot = slot, .id = none }) orelse return null;
+        return t.candidates.items[i].binding.?.def;
+    }
+
     pub fn define(t: *Table, scope: Def, ns: Ns, name: Symbol, def: Def, vis: Vis) !void {
         if (name == t.underscore or name == .empty) return;
         const key: Key = .{ .scope = scope, .name = name, .ns = ns };
-        if (t.contributions.get(.{ .key = key, .id = none })) |i| {
+        if (if (t.slots.get(key)) |slot| t.contributions.get(.{ .slot = slot, .id = none }) else null) |i| {
             const old = t.candidates.items[i].binding.?;
             if (old.def != def) {
                 try t.faults.append(t.a, .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0), .code = .duplicate, .text = t.symbols.get(name) });
@@ -221,7 +249,7 @@ pub const Table = struct {
 
     fn changed(t: *Table, key: Key) !void {
         if (t.slots.get(key)) |slot| {
-            var i = slot.watch;
+            var i = t.chains.items[slot].watch;
             while (i != none) {
                 const w = t.watches.items[i];
                 try t.enqueue(w.id);
@@ -233,16 +261,21 @@ pub const Table = struct {
         }
     }
 
-    fn getSlot(t: *Table, key: Key) !*Slot {
+    fn getSlot(t: *Table, key: Key) !u32 {
         const entry = try t.slots.getOrPut(t.a, key);
-        if (!entry.found_existing) entry.value_ptr.* = .{};
-        return entry.value_ptr;
+        if (!entry.found_existing) {
+            entry.value_ptr.* = @intCast(t.winners.items.len);
+            try t.winners.append(t.a, null);
+            try t.chains.append(t.a, .{});
+        }
+        return entry.value_ptr.*;
     }
 
     fn offer(t: *Table, key: Key, id: u32, binding: ?Binding) !void {
-        const source: Contribution = .{ .key = key, .id = id };
+        const at = if (binding == null) t.slots.get(key) orelse return else try t.getSlot(key);
+        const source: Contribution = .{ .slot = at, .id = id };
         if (binding == null and !t.contributions.contains(source)) return;
-        const slot = try t.getSlot(key);
+        const slot = &t.chains.items[at];
         const entry = try t.contributions.getOrPut(t.a, source);
         if (!entry.found_existing) {
             if (slot.first == none) {
@@ -257,7 +290,7 @@ pub const Table = struct {
             if (std.meta.eql(prev.*, binding)) return;
             prev.* = binding;
         }
-        var best: ?Binding = if (entry.found_existing) null else slot.winner;
+        var best: ?Binding = if (entry.found_existing) null else t.winners.items[at];
         var weak = if (entry.found_existing) true else slot.weak;
         var i = slot.first;
         while (i != none) {
@@ -273,29 +306,30 @@ pub const Table = struct {
             } else if (t.wider(b.vis, best.?.vis)) best.?.vis = b.vis;
         }
         slot.weak = weak;
-        if (std.meta.eql(slot.winner, best)) return;
-        slot.winner = best;
+        if (std.meta.eql(t.winners.items[at], best)) return;
+        t.winners.items[at] = best;
         try t.changed(key);
     }
 
     fn read(t: *const Table, key: Key, subscriber: ?u32) A.Error!?Binding {
         if (key.scope != Def.none and key.scope.owner() != t.root.owner()) {
-            const b = (t.home(key.scope).slots.get(key) orelse return null).winner orelse return null;
+            const b = t.home(key.scope).winner(key) orelse return null;
             if (b.vis != .public) return .{ .def = b.def, .vis = b.vis, .problem = .private };
             return b;
         }
         if (subscriber) |id| {
             // Only the mutable solver supplies a subscription.
             const table = @constCast(t);
-            const entry = try table.watched.getOrPut(t.a, .{ .key = key, .id = id });
+            const at = try table.getSlot(key);
+            const entry = try table.watched.getOrPut(t.a, .{ .slot = at, .id = id });
             if (!entry.found_existing) {
-                const slot = try table.getSlot(key);
+                const slot = &table.chains.items[at];
                 try table.watches.append(t.a, .{ .id = id, .next = slot.watch });
                 slot.watch = @intCast(t.watches.items.len - 1);
             }
         }
         if (key.scope == Def.none) return .{ .def = t.externs.get(key.name) orelse return null, .vis = .public };
-        return (t.slots.get(key) orelse return null).winner;
+        return t.winner(key);
     }
 
     fn search(t: *const Table, q: Search) A.Error!Answer {
@@ -366,8 +400,7 @@ pub const Table = struct {
     }
 
     pub fn lookup(t: *const Table, scope: Def, ns: Ns, name: Symbol) ?defs.Res {
-        const slot = t.home(scope).slots.get(.{ .scope = scope, .ns = ns, .name = name }) orelse return null;
-        const b = slot.winner orelse return null;
+        const b = t.home(scope).winner(.{ .scope = scope, .ns = ns, .name = name }) orelse return null;
         if (b.problem != null or b.vis != .public) return null;
         return b.res();
     }
@@ -401,7 +434,7 @@ pub const Table = struct {
         const pending = t.uses.items[id];
         if (pending.source != key.scope) return;
         const u = pending.use;
-        const b = t.home(key.scope).slots.get(key).?.winner;
+        const b = t.home(key.scope).winner(key);
         var binding: ?Binding = null;
         if (b) |v| {
             if (t.visible(v.vis, u.scope)) {
@@ -478,6 +511,38 @@ pub const Table = struct {
         t.events.clearRetainingCapacity();
     }
 
+    /// Keep what a lookup reads, at its exact size. The solver's tables go with `t.a`.
+    /// The crate has recorded every import on its place by now.
+    pub fn settle(t: *Table, keep: A) !void {
+        const n = t.winners.items.len;
+        t.winners = .fromOwnedSlice(try keep.dupe(?Binding, t.winners.items));
+        t.slots = try t.slots.clone(keep);
+        t.externs = try t.externs.clone(keep);
+        t.dependencies = try t.dependencies.clone(keep);
+        t.macro_imports = try t.macro_imports.clone(keep);
+        t.modules = try t.modules.clone(keep);
+        const keys = try keep.alloc(Key, n);
+        var used: usize = 0;
+        var it = t.modules.valueIterator();
+        while (it.next()) |m| {
+            const own = keys[used..][0..m.keys.items.len];
+            @memcpy(own, m.keys.items);
+            used += own.len;
+            m.keys = .fromOwnedSlice(own);
+            m.globs = .empty;
+        }
+        t.uses = .empty;
+        t.positions = .empty;
+        t.chains = .empty;
+        t.watches = .empty;
+        t.watched = .empty;
+        t.candidates = .empty;
+        t.contributions = .empty;
+        t.events = .empty;
+        t.faults = .empty;
+        t.a = undefined;
+    }
+
     pub fn finish(t: *Table) !void {
         try t.solve();
         for (t.uses.items) |p| {
@@ -487,8 +552,7 @@ pub const Table = struct {
                 const name = u.alias orelse u.path[u.path.len - 1];
                 for (spaces) |ns| {
                     const key: Key = .{ .scope = u.scope, .ns = ns, .name = name };
-                    const slot = t.slots.get(key) orelse continue;
-                    if (slot.winner) |b| {
+                    if (t.winner(key)) |b| {
                         if (b.problem == .duplicate) issue = .duplicate;
                     }
                 }

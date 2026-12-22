@@ -322,4 +322,5 @@ pub fn Database(comptime Names: type) type {
 }
 test {
     _ = @import("tests.zig");
+    _ = @import("../ext/types/unions.zig");
 }

@@ -333,7 +333,10 @@ fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic")) ![]const ty.
 
 fn expectations(c: anytype, e: E, self: T, regions: *u32) ![]const ty.Arg {
     var found: ?Bound = null;
-    for (c.pending.items) |goal| {
+    const calls = @import("calls.zig");
+    try calls.solve(c, false);
+    var it = c.waits.on(c.table.root(self) orelse return &.{});
+    while (it.next()) |goal| {
         const b = try useBound(c, goal.pred) orelse continue;
         if (self != b.self or c.ts.tag(b.input) != .tuple) continue;
         found = b;
@@ -345,7 +348,6 @@ fn expectations(c: anytype, e: E, self: T, regions: *u32) ![]const ty.Arg {
     }
     const b = found orelse return &.{};
     // The body needs the type behind `I::Item`, not the projection.
-    const calls = @import("calls.zig");
     const wanted = c.pending.items.len;
     const tuple = try calls.deferProjections(c, e, b.input);
     const output = if (b.output) |o| try calls.deferProjections(c, e, o) else try c.fresh(.general);
@@ -448,7 +450,11 @@ const Places = struct {
         var id = start;
         const local = p.nodes.items[id].key.local;
         for (c.pat_derefs[i]) |ref| {
-            if (precise and !by_move) {
+            if (c.ts.tag(ref) == .adt) {
+                // Which member the union holds is read from the whole value.
+                p.record(id, out, .shared, by_move);
+                precise = false;
+            } else if (precise and !by_move) {
                 id = try p.intern(c.a, .{ .local = local, .parent = id, .field = null }, c.ts.get(ref).ref.ty);
             } else {
                 precise = false;

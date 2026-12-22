@@ -18,7 +18,7 @@ const words = blk: {
         "_",       "'_",        "'static", "abstract",    "become",            "box",              "builtin",  "catch",  "deref",
         "do",      "final",     "is",      "macro",       "override",          "priv",             "reuse",    "safe",   "typeof",
         "unsized", "virtual",   "yield",   "yeet",        "contract_requires", "contract_ensures", "null",     "bounds", "ptr",
-        "ffi",     "transmute", "uninit",  "union_field", "inline_asm",        "sync",             "contract",
+        "ffi",     "transmute", "uninit",  "union_field", "inline_asm",        "sync",             "contract", "via",
     };
 };
 

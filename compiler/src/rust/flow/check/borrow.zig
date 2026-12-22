@@ -274,7 +274,7 @@ const Analysis = struct {
                 }
             },
             .cast => |v| switch (v.kind) {
-                .unsize => return s.assign(dest, .{ .use = v.value }),
+                .unsize, .witness => return s.assign(dest, .{ .use = v.value }),
                 .transmute, .dyn_star => return error.IndirectLoan,
                 .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .int_to_float, .int_to_int, .float_to_float, .float_to_int => try s.operand(v.value),
             },
@@ -481,7 +481,7 @@ const Analysis = struct {
                 if (!s.regions or s.ts.?.tag(s.b.locals[0].ty) != .ref) return error.GapEscapingClosure;
             }
             const code: ?@FieldType(Fault, "code") = switch (ev.access) {
-                .live, .dead => if (c.loan == null and n.total != 0) .dangling else null,
+                .live, .dead => if (c.loan == null and n.total != 0) (if (s.returns(ev.local, bits)) .escape else .dangling) else null,
                 .write => if (id == 0 and c.loan != null and (!c.loan.?.indirect or !s.regions)) .escape else if (n.total != 0) .borrowed_assign else null,
                 .move => if (n.total != 0) .borrowed_move else null,
                 .read => if (n.exclusive != 0) .borrowed_use else null,
@@ -494,6 +494,19 @@ const Analysis = struct {
             if (code) |v| return .{ .code = v, .origin = ev.origin };
         }
         return null;
+    }
+
+    /// Whether the return place still carries a loan of `dying`, itself or through a reborrow.
+    fn returns(s: *const Analysis, dying: g.Local, bits: []const u64) bool {
+        const ret = s.locals[@backingInt(g.Local.ret)];
+        if (ret.loan == null or bits[ret.slot / 64] & @as(u64, 1) << @as(u6, @truncate(ret.slot)) == 0) return false;
+        var next = ret.loan;
+        for (0..64) |_| {
+            const loan = next orelse return false;
+            if (!loan.indirect) return loan.root == dying;
+            next = s.locals[@backingInt(loan.root)].loan;
+        }
+        return false;
     }
 
     fn run(s: *Analysis) !?Fault {

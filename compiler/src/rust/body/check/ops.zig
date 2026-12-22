@@ -1,4 +1,5 @@
 //! Primitive operators constrain inference now. Legality follows numeric fallback.
+const witness = @import("../../ext/types/witness.zig");
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
@@ -7,6 +8,7 @@ const h = @import("../hir.zig");
 const omitted = @import("../../ext/safe/expected.zig").omitted;
 const T = ty.Term;
 const operator = @import("operator.zig");
+const calls = @import("calls.zig");
 const E = h.Expr;
 
 pub fn reference(ts: ty.Types, v: T, m: ty.Mutability) !T {
@@ -17,9 +19,11 @@ fn pointer(ts: ty.Types, v: T, m: ty.Mutability) !T {
     return ts.make(.{ .ptr = .{ .ty = v, .mutability = m } });
 }
 
-fn unsizes(c: anytype, e: E, a: T, b: T) !bool {
-    const x = c.ts.get(c.table.shallow(a));
-    const y = c.ts.get(c.table.shallow(b));
+fn unsizes(c: anytype, e: E, from: T, to: T) !bool {
+    const a = c.table.shallow(from);
+    const b = c.table.shallow(to);
+    const x = c.ts.get(a);
+    const y = c.ts.get(b);
     const structural = x == .adt and y == .adt and x.adt.def == y.adt.def;
     if (structural and try eq(&c.table, a, b)) return false;
     if ((y == .dynamic or structural or x == .param) and x != .infer and y != .infer and a != b) {
@@ -34,7 +38,7 @@ fn unsizes(c: anytype, e: E, a: T, b: T) !bool {
     if (x != .array or y != .slice) return false;
     if (try eq(&c.table, x.array.elem, y.slice.elem)) return true;
     if (!c.ts.flags(x.array.elem).has_alias and !c.ts.flags(y.slice.elem).has_alias) return false;
-    const normalize = @import("calls.zig").deferProjections;
+    const normalize = calls.deferProjections;
     const mark = c.pending.items.len;
     const snap = c.table.snapshot();
     var accepted = false;
@@ -83,6 +87,8 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         try c.adjust(e, .never_to_any, b);
         return b;
     }
+    if (try witness.mentions(c, a) or try witness.mentions(c, b))
+        if (try witness.convert(c, e, a, b)) |t| return t;
     const x = c.ts.get(a);
     const y = c.ts.get(b);
     if (x == .ref and (y == .ref or y == .ptr)) {
@@ -154,13 +160,26 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             c.table.rollback(snap);
             c.pending.shrinkRetainingCapacity(mark);
         };
-        const normalize = @import("calls.zig").deferProjections;
+        const normalize = calls.deferProjections;
         const left = try normalize(c, e, a);
         const right = try normalize(c, e, b);
         if (try eq(&c.table, left, right)) {
             accepted = true;
             return c.table.shallow(right);
         }
+    }
+    if (y == .adt and c.q.lang(.error_union) == y.adt.def) {
+        if (c.ts.flags(a).has_infer or c.ts.flags(a).has_param) return error.UnresolvedUnionSource;
+        if (try @import("../../ext/types/unions.zig").injection(c.ts, y.adt.def, b, a) == null)
+            return c.fault(e, .mismatched_types, a, b);
+        const widen = c.q.lang(.error_union_widen) orelse return error.MissingUnionWiden;
+        const args = try c.ts.list(&.{ .of(.ty, a), .of(.ty, b) });
+        const sig = c.ts.get(try calls.signature(c, widen, args)).sig;
+        const terms = c.ts.items(sig.tys);
+        if (sig.flags.is_unsafe or sig.flags.variadic or terms.len != 2 or terms[0].term() != a or terms[1].term() != b) return error.InvalidUnionWiden;
+        try calls.bounds(c, e, widen, args);
+        try c.adjust(e, .{ .union_widen = widen }, b);
+        return b;
     }
     if (x == .adt and y == .adt and x.adt.def == y.adt.def) {
         if (c.q.lang(.coerce_unsized)) |tr| {
@@ -174,6 +193,15 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
     if (x == .ref and y == .ref and (c.ts.tag(x.ref.ty) == .adt or c.ts.tag(y.ref.ty) == .adt)) return operator.coerceReference(c, e, a, b);
     if (x == .adt or y == .adt or c.ts.flags(a).has_alias or c.ts.flags(b).has_alias) return error.UserCoercion;
     return c.fault(e, .mismatched_types, a, b);
+}
+
+/// Whether the language, not a trait, gives an operand its operators.
+fn builtin(ts: ty.Types, v: T) bool {
+    return switch (ts.get(v)) {
+        .prim => true,
+        .infer => |x| x.kind != .general,
+        else => false,
+    };
 }
 
 fn comparison(op: h.Op) bool {
@@ -204,7 +232,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             .bool => .bool,
             .char => .prim(.char),
             .byte => .prim(.u8),
-            .int => |x| if (x.suffix) |p| .prim(p) else try c.fresh(.int),
+            .int => |x| if (x.width) |w| try c.ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = w.bits, .signed = w.signed } } }) else if (x.suffix) |p| .prim(p) else try c.fresh(.int),
             .float => |x| if (x.suffix) |p| .prim(p) else try c.fresh(.float),
             .str => try reference(c.ts, .prim(.str), .not),
             .byte_str => |s| blk: {
@@ -219,23 +247,25 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             },
         },
         .unary => |x| {
-            const v = try c.expr(x.value, null);
+            const v = try calls.known(c, try c.expr(x.value, null));
             if (x.op == .deref) return switch (c.ts.get(v)) {
                 .ptr => |r| r.ty,
                 .ref => |r| r.ty,
                 .prim => c.fault(e, .not_dereferencable, v, .err),
                 else => operator.unary(c, e, x, v),
             };
-            if (c.ts.tag(v) != .prim and c.ts.tag(v) != .infer) return operator.unary(c, e, x, v);
+            if (x.op == .neg and c.ts.tag(v) == .arbitrary_int and c.b.exprs[@backingInt(x.value)] == .lit) return v;
+            if (!builtin(c.ts, v)) return operator.unary(c, e, x, v);
             return v;
         },
         inline .binary, .assign_op => |x, tag| {
             const assign = tag == .assign_op;
             if (assign) try place(c, x.lhs);
             const logical = x.op == .and_ or x.op == .or_;
-            const left = try c.expr(x.lhs, if (logical) .bool else null);
-            const right = try c.expr(x.rhs, if (logical) .bool else if (comparison(x.op) and omitted(c.b, x.rhs)) left else null);
-            if ((c.ts.tag(left) != .prim and c.ts.tag(left) != .infer) or (c.ts.tag(right) != .prim and c.ts.tag(right) != .infer)) return operator.binary(c, e, x, left, right, assign);
+            const lhs = try c.expr(x.lhs, if (logical) .bool else null);
+            const right = try calls.known(c, try c.expr(x.rhs, if (logical) .bool else if (comparison(x.op) and omitted(c.b, x.rhs)) lhs else null));
+            const left = try calls.known(c, lhs);
+            if (!builtin(c.ts, left) or !builtin(c.ts, right)) return operator.binary(c, e, x, left, right, assign);
             if (x.op != .shl and x.op != .shr and !try eq(&c.table, left, right)) return c.fault(e, .mismatched_types, right, left);
             return if (assign) .unit else if (comparison(x.op)) .bool else left;
         },
@@ -305,7 +335,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             if ((try c.q.generics(d)).count() != 1) return error.PinParameters;
             const borrow = try reference(c.ts, try c.expr(child, null), .mut);
             const args = try c.ts.list(&.{.of(.ty, borrow)});
-            try @import("calls.zig").bounds(c, e, d, args);
+            try calls.bounds(c, e, d, args);
             return c.ts.make(.{ .adt = .{ .def = d, .args = args } });
         },
         .task_context => {
@@ -313,7 +343,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             if (state.kind != .future and state.kind != .async_gen) return error.AwaitOutsideAsync;
             const d = c.q.lang(.Context) orelse return error.MissingTaskContext;
             for ((try c.q.generics(d)).own) |p| if (p.sort != .region) return error.TaskContextParameters;
-            const args = try @import("calls.zig").freshArgs(c, d);
+            const args = try calls.freshArgs(c, d);
             return reference(c.ts, try c.ts.make(.{ .adt = .{ .def = d, .args = args } }), .mut);
         },
         .yield_ => return error.BodyExpressionDispatch,
@@ -400,7 +430,7 @@ fn knownThin(c: anytype, t: T) !bool {
     if (lengthMetadata(c.ts, t) or c.ts.tag(t) == .dynamic) return false;
     const tr = c.q.lang(.sized) orelse return error.MissingSized;
     const solver = @import("../../types/solve/root.zig");
-    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try @import("calls.zig").environment(c));
+    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
     return switch ((try s.require(tr, t)).status) {
         .yes => true,
         .no => false,
@@ -490,13 +520,13 @@ pub fn validate(c: anytype) !void {
                                 return c.fault(e, .non_primitive_cast, a, b);
                             return err;
                         };
-                        try @import("calls.zig").solve(c, true);
+                        try calls.solve(c, true);
                         continue;
                     }
                     if (left == .fn_def and (integer(to) or right == .ptr)) {
                         if (right == .ptr and !try knownThin(c, right.ptr.ty)) return c.fault(e, .invalid_cast, a, b);
                         const sig = try c.q.signature(left.fn_def.def);
-                        const reified = try c.ts.make(.{ .fn_ptr = .{ .regions = sig.regions, .sig = try @import("calls.zig").signature(c, left.fn_def.def, left.fn_def.args) } });
+                        const reified = try c.ts.make(.{ .fn_ptr = .{ .regions = sig.regions, .sig = try calls.signature(c, left.fn_def.def, left.fn_def.args) } });
                         try c.adjust(x.value, .reify_fn, reified);
                         continue;
                     }
@@ -511,7 +541,7 @@ pub fn validate(c: anytype) !void {
                             // Both types are written back. A cast to an inferred
                             // pointer can now select the same coercion as a let.
                             _ = try coerce(c, x.value, a, b);
-                            try @import("calls.zig").solve(c, true);
+                            try calls.solve(c, true);
                             continue;
                         }
                     }
@@ -541,6 +571,12 @@ pub fn validate(c: anytype) !void {
                 if (x.op == .deref) continue;
                 const a = c.expr_ty[@backingInt(x.value)];
                 const k = class(c.ts, a);
+                if (k == .other and c.ts.tag(a) == .arbitrary_int) {
+                    const operand = c.b.exprs[@backingInt(x.value)];
+                    // Its range was checked with the sign, which core's `Neg` could not do.
+                    if (x.op == .neg and operand == .lit) continue;
+                    return error.GapLateIntegerOperator;
+                }
                 if (k == .other) return error.OverloadedUnary;
                 if (x.op == .neg and (k == .signed or k == .float)) continue;
                 if (x.op == .not and (integer(k) or k == .bool)) continue;
@@ -585,7 +621,7 @@ test "rust.body object unsizing requires both size and trait evidence" {
         ts: ty.Types,
         q: *world.World,
         table: infer_types.Table,
-        pending: std.ArrayList(@import("calls.zig").Goal) = .empty,
+        pending: std.ArrayList(calls.Goal) = .empty,
     }{ .a = a, .ts = ts, .q = &q, .table = .init(a, ts) };
     var cache: solve.Cache = .{};
     var solver = solve.Solver(*world.World).init(&q, &ctx.table, &cache, .no_args);

@@ -101,7 +101,8 @@ pub const Node = union(enum(u8)) {
     item_enum: struct { attrs: List, vis: Index, name: Token, generics: Index, variants: List },
     item_trait: struct { impl_vis: Index = .none, attrs: List, vis: Index, name: Token, flags: ItemFlags, generics: Index, bounds: List, items: List },
     item_trait_alias: struct { attrs: List, vis: Index, name: Token, generics: Index, bounds: List },
-    item_impl: struct { attrs: List, vis: Index, flags: ItemFlags, generics: Index, trait: Index, self: Index, items: List },
+    /// A named impl is a witness: `impl W: Trait for T`.
+    item_impl: struct { attrs: List, vis: Index, name: OptToken = .none, flags: ItemFlags, generics: Index, trait: Index, self: Index, items: List },
     /// Also associated types: `bounds` and an absent `ty` occur there.
     item_type: struct { attrs: List, vis: Index, name: Token, flags: ItemFlags, generics: Index, bounds: List, ty: Index },
     /// Also associated constants. The name may be `_`.
@@ -176,6 +177,7 @@ pub const Node = union(enum(u8)) {
     ty_slice: struct { elem: Index },
     ty_array: struct { elem: Index, len: Index },
     ty_tuple: struct { elems: List },
+    ty_union: struct { elems: List },
     ty_paren: struct { ty: Index },
     ty_never: struct {},
     ty_infer: struct {},
@@ -190,6 +192,8 @@ pub const Node = union(enum(u8)) {
     ty_unsafe_binder: struct { binder: List, ty: Index },
     /// `!null` is a pointer validity constraint, not the never pattern.
     ty_pattern: struct { ty: Index, pat: Index, non_null: OptToken = .none },
+    /// `T via W`. `witness` is a `path`.
+    ty_via: struct { ty: Index, witness: Index },
     ty_self_implicit: struct {},
 
     // Patterns
@@ -300,6 +304,18 @@ pub const Tree = struct {
         self.extra.deinit(a);
         self.errors.deinit(a);
         self.* = undefined;
+    }
+
+    /// A copy at its exact size, for a tree built in scratch memory, with room for `paths` more
+    /// attributes of one segment.
+    pub fn exact(self: *const Tree, a: A, paths: usize) A.Error!Tree {
+        var extra: std.ArrayList(u32) = try .initCapacity(a, self.extra.items.len + paths * comptime (1 + words(@FieldType(Node, "path")) + words(@FieldType(Node, "attr"))));
+        extra.appendSliceAssumeCapacity(self.extra.items);
+        return .{
+            .rows = try @import("../scratch.zig").exact(Row, a, self.rows, 3 * paths),
+            .extra = extra,
+            .errors = .fromOwnedSlice(try a.dupe(Error, self.errors.items)),
+        };
     }
 
     pub fn tag(self: *const Tree, n: Index) Tag {

@@ -547,3 +547,50 @@ test "rust.items compiler attributes permit empty primitive impls only" {
     }
     try t.expectEqual(4, count);
 }
+
+test "rust.items outlives bounds of impls and fields hold or are refused" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const decl = " #[lang=\"sized\"] trait S {} trait Long: 'static {} trait Tied<'a>: 'a {} trait Out { type X: 'static; } trait Get { type Y; } struct Own<T>(T); struct Lent<'a, T>(&'a T); struct Held<'a, T: 'a>(&'a T); struct Kept<T: 'static>(T);";
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "impl Long for u8 {}", null },
+        .{ "impl<T> Long for Own<T> {}", "E0310" },
+        .{ "impl<T: 'static> Long for Own<T> {}", null },
+        .{ "impl<T: Long> Long for Own<T> {}", null },
+        .{ "impl<'a> Long for Own<&'a u8> {}", "E0478" },
+        .{ "impl<'a: 'static> Long for Own<&'a u8> {}", null },
+        // A field's reference proves the bound that the header needs.
+        .{ "impl<'a, T> Tied<'a> for Lent<'a, T> {}", null },
+        .{ "impl<'a, T> Tied<'a> for Held<'a, T> {}", null },
+        .{ "impl<'a, T> Tied<'a> for Own<T> {}", "E0309" },
+        .{ "impl<'a, 'b: 'a> Tied<'a> for &'b u8 {}", null },
+        .{ "impl<'a, 'b> Tied<'a> for &'b u8 {}", "E0478" },
+        .{ "impl Out for u8 { type X = u8; }", null },
+        .{ "impl<T> Out for Own<T> { type X = T; }", "E0310" },
+        .{ "impl<'a> Out for &'a u8 { type X = &'a u8; }", "E0478" },
+        .{ "struct A<'a, 'b, T>(&'a &'b T, Held<'a, T>);", null },
+        .{ "struct A<T>(&'static T);", "E0310" },
+        .{ "struct A<T>(Kept<T>);", "E0310" },
+        .{ "struct A<T: 'static>(Kept<T>, &'static T);", null },
+        .{ "fn f<T>(x: &T) -> &Own<T> { loop {} }", null },
+        .{ "fn f<'a, T>(x: T) -> &'a T { loop {} }", null },
+        .{ "fn f<'a, T: 'a>(x: T) -> Held<'a, T> { loop {} }", null },
+        .{ "fn f<T>(x: T) -> Kept<T> { loop {} }", null },
+        .{ "fn f<'a, T: Get>(x: &'a T) -> &'a T::Y { loop {} }", null },
+        .{ "fn f(x: &u8) -> &dyn Get<Y = u8> { loop {} }", null },
+        .{ "fn f<'a>(x: u8) -> &'a fn(&u8) { loop {} }", null },
+    }) |case| {
+        errdefer std.debug.print("source: {s}\n", .{case[0]});
+        var db = try database(a, try std.mem.concat(a, u8, &.{ case[0], decl }));
+        var q = db.worker(a, 0);
+        try q.buildIndex();
+        const d = db.crates[0].first(if (case[0][0] == 'i') .impl else if (case[0][0] == 's') .struct_ else .fn_);
+        const result = items.check.wellFormed(&q, d);
+        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+        if (case[1]) |code| {
+            try t.expectError(error.Reported, result);
+            try t.expectEqualStrings(code, q.faults.items[0].reason);
+        } else try result;
+    }
+}

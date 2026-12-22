@@ -14,6 +14,7 @@ const ty = @import("../types/ty.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const arrays = @import("arrays.zig");
 const places = @import("places.zig");
+const values = @import("values.zig");
 const floats = @import("floats.zig");
 // Two limbs and a checked arithmetic flag.
 pub const stride = 3;
@@ -247,30 +248,26 @@ pub const Context = struct {
         if (c.ts.tag(dest.t) == .adt) return records_api.assign(c, dest, r);
         if (c.ts.tag(dest.t) == .array) return arrays.assign(c, dest, r);
         if (dest.t != ty.Ty.unit and c.ts.tag(dest.t) == .tuple and r == .use) {
-            const src = switch (r.use) {
-                .copy, .move => |place| try c.slot(place),
-                .constant => return error.GapTupleConstant,
-            };
-            if (src.t != dest.t or src.derefs != 0 or dest.derefs != 0) return error.GapNestedPair;
-            const fields = c.ts.items(c.ts.get(dest.t).tuple.elems);
-            if (fields.len != 2) return error.GapTupleAbi;
-            for (fields) |f| _ = try Integer.of(c.ts, f.term());
-            return dest.writePair(c, try src.readPair(c));
+            if (try c.operandType(r.use) != dest.t) return error.InvalidAssignment;
+            return values.put(c, dest, try values.read(c, r.use));
         }
-        if (r == .aggregate and r.aggregate.kind == .tuple and r.aggregate.fields.len == 2) {
-            if (p.path.len != 0 or c.ts.tag(dest.t) != .tuple) return error.GapNestedPair;
+        if (dest.t != ty.Ty.unit and c.ts.tag(dest.t) == .tuple and r == .aggregate) {
+            if (r.aggregate.kind != .tuple) return error.InvalidPair;
+            if (!values.registerTuple(c.ts, dest.t)) {
+                const rec = try records_api.lookup(c.records, dest.t);
+                return values.aggregate(c, dest, try range(graph.Operand, c.body.operands, r.aggregate.fields), rec.fields, rec.info.offsets);
+            }
             const elements = c.ts.items(c.ts.get(dest.t).tuple.elems);
-            if (elements.len != 2) return error.InvalidPair;
+            if (r.aggregate.fields.len != 2) return error.InvalidPair;
             const operands = try range(graph.Operand, c.body.operands, r.aggregate.fields);
             for (elements, operands) |field, op| {
                 if (field.term() != try c.operandType(op)) return error.InvalidField;
-                _ = try places.width(c.ts, field.term());
+                _ = try places.width(c.ts, field.term(), c.records);
             }
             // Either source can alias either destination.
-            const first = try c.operand(operands[0]);
-            const second = try c.operand(operands[1]);
-            try c.write(dest.id, first);
-            return c.write(dest.id + 1, second);
+            const first = try floats.bits(b, try c.operand(operands[0]), .u64);
+            const second = try floats.bits(b, try c.operand(operands[1]), .u64);
+            return values.put(c, dest, .{ .pair = .{ .lo = first, .hi = second } });
         }
         if (r == .checked) {
             if (p.path.len != 0) return error.GapNestedPair;
@@ -341,7 +338,7 @@ pub const Context = struct {
                         try places.thinWith(c.ts, item, c.records);
                         break :blk_ptr layout.primitive(.usize);
                     },
-                    .adt => (try records_api.lookup(c.records, item)).info,
+                    .adt, .tuple => (try records_api.lookup(c.records, item)).info,
                     .array => try arrays.shape(c.ts, item),
                     else => return error.GapLayoutQuery,
                 };

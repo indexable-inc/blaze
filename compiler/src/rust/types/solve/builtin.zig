@@ -36,8 +36,11 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             .infer => return maybe,
             else => return null,
         };
-        if (lang == .@"fn" or lang == .fn_once or lang == .fn_mut) return error.ConstBuiltinCallable;
-        return null;
+        if (lang != .@"fn" and lang != .fn_once and lang != .fn_mut) return null;
+        // No closure is const yet, and a pointer forgets what it points to.
+        if (k != .fn_def) return null;
+        const answer = try constItem(s, k.fn_def.def, k.fn_def.args, p.is_trait.constness, goal);
+        return if (answer.status == .yes) callable(s, lang.?, k, goal, args) else answer;
     }
     if (lang) |item| switch (item) {
         .pointee_trait, .discriminant_kind => {
@@ -254,6 +257,37 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         else => return error.InvalidAutoSelf,
     }
 }
+/// Whether constant evaluation may call this item. A `[const]` bound of the
+/// item must hold as strongly as the caller needs.
+pub fn constItem(s: anytype, d: Def, args: Term, condition: ty.Constness, goal: Term) anyerror!Result {
+    if (s.q.kind(d) == .constructor) return yes;
+    if ((try s.q.signature(d)).constness == .const_) {
+        for (try s.q.predicates(d)) |bound| {
+            var p = s.ts.get(bound);
+            if (p != .is_trait or p.is_trait.constness != .maybe) continue;
+            p.is_trait.constness = condition;
+            const answer = try s.prove(try fold.subst(s.ts, try s.ts.make(p), args));
+            if (answer.status != .yes) return answer;
+        }
+        return yes;
+    }
+    if (s.q.kind(d) != .assoc_fn) return check(false, goal);
+    const parent = s.q.parent(d) orelse return error.MissingMethodOwner;
+    const own = s.ts.items(args);
+    const count = (try s.q.generics(parent)).count();
+    if (count > own.len) return error.MissingTraitArguments;
+    var tr = parent;
+    var trait_args = try s.ts.list(own[0..count]);
+    if (s.q.kind(parent) == .impl) {
+        const header = (try s.q.impl(parent)).trait orelse return check(false, goal);
+        if (header.constness != .const_) return check(false, goal);
+        tr = header.def;
+        trait_args = try fold.subst(s.ts, header.args, trait_args);
+    }
+    if (s.q.kind(tr) != .trait or !(try s.q.trait(tr)).flags.const_) return check(false, goal);
+    return s.prove(try s.ts.make(.{ .is_trait = .{ .trait = tr, .args = trait_args, .regions = 0, .polarity = .positive, .constness = condition } }));
+}
+
 fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []const ty.Arg) anyerror!?Result {
     if (args.len < 2) return error.InvalidTraitArguments;
     const async_call = item == .async_fn or item == .async_fn_mut or item == .async_fn_once;

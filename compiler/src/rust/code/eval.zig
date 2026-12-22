@@ -87,6 +87,10 @@ pub const Frame = struct {
             else => return error.GapPointerType,
         };
         if (slices.fat(self.ts, t)) return elem;
+        if (self.ts.tag(elem) == .tuple and elem != ty.Ty.unit) {
+            if (!@import("values.zig").registerTuple(self.ts, elem) and (try records.lookup(self.table, elem)).info.metadata != .none) return error.GapMetadata;
+            return elem;
+        }
         if (self.ts.tag(elem) == .adt) {
             if ((try records.lookup(self.table, elem)).info.metadata != .none) return error.GapMetadata;
             return elem;
@@ -98,13 +102,17 @@ pub const Frame = struct {
         return elem;
     }
 
+    fn tuple(self: *Frame, t: ty.Ty) ?records.Record {
+        return if (self.table) |table| table.get(t) else null;
+    }
+
     pub fn shape(self: *Frame, t: ty.Ty) !Shape {
         if (self.ts.tag(t) == .adt) {
             const rec = try records.lookup(self.table, t);
             if (rec.emptyRecord()) return .{ .size = 0, .alignment = rec.info.alignment };
             if (rec.enumeration) |e| return .{ .size = e.info.size, .alignment = e.info.alignment };
-            const info = if (try records.large(self.ts, self.table, t)) (try records.lookup(self.table, t)).info else (try records.pair(self.ts, self.table, t, false)).info;
-            return .{ .size = info.size, .alignment = info.alignment, .offsets = .{ 0, 8 } };
+            if (rec.info.metadata != .none) return error.GapMetadata;
+            return .{ .size = rec.info.size, .alignment = rec.info.alignment };
         }
         if (self.ts.tag(t) == .fn_ptr) return .{ .size = 8, .alignment = 8 };
         if (slices.fat(self.ts, t)) return .{ .size = 16, .alignment = 8 };
@@ -116,6 +124,7 @@ pub const Frame = struct {
         }
         if (self.ts.tag(t) == .tuple) {
             const fields = self.ts.items(self.ts.get(t).tuple.elems);
+            if (self.tuple(t)) |rec| return .{ .size = rec.info.size, .alignment = rec.info.alignment, .offsets = if (fields.len == 2) .{ @intCast(rec.info.offsets[0]), @intCast(rec.info.offsets[1]) } else .{ 0, 0 } };
             if (fields.len != 2) return error.GapTupleLayout;
             var info: [2]layout.Layout = undefined;
             for (fields, 0..) |f, i| {
@@ -166,8 +175,7 @@ pub const Frame = struct {
                 if (self.ts.tag(slot.t) == .adt) {
                     const rec = try records.lookup(self.table, slot.t);
                     if (rec.enumeration) |e| {
-                        _ = try e.field(slot.variant, f);
-                        slot.address = try self.mem.offset(slot.address, @intCast(e.offset()));
+                        slot.address = try self.mem.offset(slot.address, @intCast(try e.fieldOffset(slot.variant, f)));
                         slot.t = f.ty;
                         slot.variant = null;
                         continue;
@@ -180,7 +188,8 @@ pub const Frame = struct {
                 if (self.ts.tag(slot.t) != .tuple) return error.InvalidField;
                 const fields = self.ts.items(self.ts.get(slot.t).tuple.elems);
                 if (f.index >= fields.len or f.ty != fields[f.index].term()) return error.InvalidField;
-                slot.address = try self.mem.offset(slot.address, (try self.shape(slot.t)).offsets[f.index]);
+                const off = if (self.tuple(slot.t)) |rec| @as(i64, @intCast(rec.info.offsets[f.index])) else (try self.shape(slot.t)).offsets[f.index];
+                slot.address = try self.mem.offset(slot.address, off);
                 slot.t = f.ty;
             },
             .index => |local| {
@@ -260,7 +269,7 @@ pub const Frame = struct {
     pub fn consume(self: *Frame, op: graph.Operand, s: Slot) !void {
         if (op == .move) try self.mem.uninit(s.address, (try self.shape(s.t)).size);
     }
-    fn assign(self: *Frame, dst: Slot, rv: graph.Rvalue) !void {
+    pub fn assign(self: *Frame, dst: Slot, rv: graph.Rvalue) anyerror!void {
         switch (rv) {
             .use => |op| switch (op) {
                 .copy, .move => |p| {
@@ -347,7 +356,7 @@ pub const Frame = struct {
                         if ((try Int.storage(self.ts, v.t)).bytes != (try Int.storage(self.ts, dst.t)).bytes) return error.InvalidTransmuteSize;
                         break :blk v.bits;
                     },
-                    .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .dyn_star => return error.GapNonIntegerCast,
+                    .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .dyn_star, .witness => return error.GapNonIntegerCast,
                 };
                 try self.write(dst, bits);
             },

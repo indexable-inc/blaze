@@ -23,6 +23,7 @@ pub fn runWithItems(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cach
 }
 pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body)) !Result {
     if (t.faults.len != 0) return error.GapFaultedBody;
+    if (t.outlives.len != 0) return error.GapOutlives;
     const overflow = checks or safe.proves(q, h.owner, edition);
     if (t.closures.len != 0 and t.closures[0].def == h.owner) return @import("build/future.zig").family(a, ts, q, cache, h, t, declared, edition, overflow, children);
     const output = if (t.opaque_defs.len == 0) declared else blk: {
@@ -123,6 +124,7 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
 }
 test {
     _ = @import("test.zig");
+    _ = @import("../ext/types/unions_flow.zig");
     _ = @import("drops/coroutine.zig");
 }
 

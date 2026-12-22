@@ -168,6 +168,11 @@ pub fn item(p: *P, outer: L) E!I {
             },
         };
         const g: G = if (projection) .{ .at = p.at(), .params = .{}, .explicit = false } else try G.begin(p);
+        var name: t.OptToken = .none;
+        if (p.tokens.extensions and p.ident() and p.peek(1) == .colon) {
+            name = @fromBackingInt(@backingInt(p.bump()));
+            _ = p.bump();
+        }
         if (p.eat(.kw_const)) f.is_const = true;
         if (p.tag() == .bang and p.peek(1) != .l_brace and p.peek(1) != .kw_where and p.peek(1) != .kw_for) f.is_negative = p.eat(.bang);
         var self = try types.ty(p);
@@ -176,10 +181,10 @@ pub fn item(p: *P, outer: L) E!I {
             if (p.tree.tag(self) != .ty_path) return p.fail("expected trait path");
             trait = p.tree.as(.ty_path, self).path;
             self = try types.ty(p);
-        }
+        } else if (name != .none) return p.fail("expected `for` in a named impl");
         const generics = try g.finish(p);
         const list = try members(p, &attrs);
-        return p.add(at, .{ .item_impl = .{ .attrs = attrs, .vis = vis, .flags = f, .generics = generics, .trait = trait, .self = self, .items = list } });
+        return p.add(at, .{ .item_impl = .{ .attrs = attrs, .vis = vis, .name = name, .flags = f, .generics = generics, .trait = trait, .self = self, .items = list } });
     }
     if (p.tag() == .kw_static or p.tag() == .kw_const) {
         const is_static = p.tag() == .kw_static;

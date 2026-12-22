@@ -28,8 +28,8 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 |---|---|
 | `blaze know <path\|words>` | facts about an area |
 | `tools/land.sh "Title" body.md` | merge main in, gate, PR, merge |
-| `zig build ladder -- DIR --rung=R` (in `compiler/`) | score the front end over real crates and group failures |
-| `export PATH=<checkout>/tools/bin:$PATH` | `zig` that queues heavy builds machine-wide: two test builds (`HEAVY=n`) and one optimised build (`ladder`, `-Doptimize`) at a time |
+| `zig build ladder -- DIR --rung=R` (in `compiler/`) | score the front end over real crates and group failures; unoptimised (20 s to build, whole library in 15 s), so use it after every edit |
+| `export PATH=<checkout>/tools/bin:$PATH` | `zig` that queues heavy builds machine-wide: four test builds (`HEAVY=n`), three `ladder` builds, one optimised build (`-Doptimize`) at a time |
 | `tools/round.sh OUT` | one scoring round over all merged branches: every stage, library + top 300 (`ALL=1`: 5,000), regressions, blockers with places |
 | `tools/zig-reach.sh [ROOT.zig..]` | Zig files no program or suite imports |
 | `tools/ci.sh [branch\|run\|job] [regex]` | CI state; clean log tail of each failed job, or lines matching regex |
@@ -63,7 +63,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - Codegen or kernels: + `zig build test-bench`. OS, install, release: + ReleaseFast.
 - CI: every PR, macOS + Linux + Windows. Draft PR = how to test a system you lack. Diff failures against `main`.
 - Rust code: `blaze`, never `cargo`; `rustc` only as an oracle. Native `blaze check`: exit 0 = checked, 1 = program errors, 2 = incomplete. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
-- Mac: ≤3 heavy builds, by the queue in `tools/bin/zig`; 0 on battery (use CI). Never wait idle on a build.
+- Mac: heavy builds go through the queue in `tools/bin/zig`; 0 on battery (use CI). Never wait idle on a build.
 
 ## Code
 
