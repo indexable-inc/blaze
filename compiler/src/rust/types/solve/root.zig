@@ -10,9 +10,11 @@ const match = @import("../match.zig");
 const eq = relate.eq;
 const bounds = @import("bounds.zig");
 const builtin = @import("builtin.zig");
+const integer = @import("integer.zig");
 const Term = ty.Term;
 const Arg = ty.Arg;
-pub const Result = struct { status: enum { yes, no, ambiguous, overflow }, failed: ?Term = null };
+pub const Status = enum { yes, no, ambiguous, overflow };
+pub const Result = struct { status: Status, failed: ?Term = null };
 pub const yes: Result = .{ .status = .yes };
 pub const ambiguous: Result = .{ .status = .ambiguous };
 pub fn no(t: Term) Result {
@@ -266,14 +268,15 @@ pub fn Solver(comptime Q: type) type {
             if (items.len == 0) return error.MissingSelf;
             const t = items[0].term();
             if (try bounds.search(s, g, t)) |r| return r;
-            // This sealed language trait is decided by the outer type, even
-            // for a reference containing unresolved inference variables.
-            if (kind == .is_trait and s.q.langOf(kind.is_trait.trait) == .arbitrary_int) {
-                return switch (ts.tag(t)) {
-                    .infer, .alias, .param, .placeholder => ambiguous,
-                    else => if ((ts.tag(t) == .arbitrary_int) == (kind.is_trait.polarity == .positive)) yes else no(g),
-                };
-            }
+            if (kind == .is_trait) if (s.q.langOf(kind.is_trait.trait)) |lang| {
+                var subjects: [2]Term = undefined;
+                const n = @min(items.len, 2);
+                for (items[0..n], subjects[0..n]) |arg, *subject| subject.* = s.table.shallow(arg.term());
+                if (integer.decide(ts, lang, subjects[0..n])) |status| {
+                    if (status == .ambiguous) return ambiguous;
+                    return if ((status == .yes) == (kind.is_trait.polarity == .positive)) yes else no(g);
+                }
+            };
             if (ts.tag(t) == .infer and kind == .is_trait and s.q.langOf(kind.is_trait.trait) != null)
                 return (try builtin.evaluate(s, g)) orelse ambiguous;
             if (ts.flags(args).has_alias) {
@@ -526,6 +529,7 @@ pub fn Solver(comptime Q: type) type {
     };
 }
 test {
+    _ = integer;
     _ = @import("world.zig");
 }
 
