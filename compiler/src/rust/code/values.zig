@@ -22,18 +22,23 @@ pub const Class = enum { none, word, pair, memory };
 /// tuple words are integer bits.
 pub const Value = union(Class) { none, word: V, pair: Pair, memory: V };
 
+/// No bytes: `()`, and `!`, which has no value that could be read or written.
+pub fn empty(t: ty.Ty) bool {
+    return t == ty.Ty.unit or t == ty.Ty.never;
+}
+
 pub fn classify(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !Class {
+    if (empty(t)) return .none;
     switch (ts.tag(t)) {
         .fn_def => return .none,
         .array => {
-            _ = try arrays.shape(ts, t);
+            _ = try arrays.shape(ts, table, t);
             return .memory;
         },
         .tuple => {
-            if (t == ty.Ty.unit) return .none;
             return if (registerTuple(ts, table, t)) .pair else .memory;
         },
-        .adt => {
+        .adt, .closure => {
             const rec = try records.lookup(table, t);
             if (rec.emptyRecord()) return .none;
             if (rec.enumeration) |e| return if (e.memory) .memory else if (e.words() == 2) .pair else .word;
@@ -49,7 +54,7 @@ pub fn classify(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !Class {
 
 pub fn inMemory(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !bool {
     return switch (ts.tag(t)) {
-        .array, .tuple, .adt => try classify(ts, table, t) == .memory,
+        .array, .tuple, .adt, .closure => try classify(ts, table, t) == .memory,
         else => false,
     };
 }
@@ -79,7 +84,7 @@ pub fn read(c: *C, op: g.Operand) !Value {
     const t = try c.operandType(op);
     const class = try classify(c.ts, c.records, t);
     if (class == .none) {
-        if (op == .constant and op.constant.value != .zero_sized) return error.GapConstant;
+        if (op == .constant and op.constant.value != .zero_sized and try lower.constants.find(c.pool, op.constant) == null) return error.GapConstant;
         return .none;
     }
     if (!composite(c.ts, t)) {
@@ -90,7 +95,11 @@ pub fn read(c: *C, op: g.Operand) !Value {
     }
     const s = switch (op) {
         .copy, .move => |p| try c.slot(p),
-        .constant => return error.GapAggregateConstant,
+        .constant => |k| {
+            if (class != .memory and threeWords(c.ts, t)) return error.GapWideTuple;
+            const base = try lower.constants.composite(c, k);
+            return if (class == .memory) .{ .memory = base } else load(c, t, base);
+        },
     };
     if (class == .memory) return .{ .memory = try s.address(c) };
     if (threeWords(c.ts, t)) return error.GapWideTuple;
@@ -101,7 +110,7 @@ pub fn read(c: *C, op: g.Operand) !Value {
 
 fn composite(ts: ty.Types, t: ty.Ty) bool {
     return switch (ts.tag(t)) {
-        .adt, .tuple, .array => true,
+        .adt, .closure, .tuple, .array => true,
         else => false,
     };
 }
@@ -132,7 +141,7 @@ pub fn put(c: *C, dest: places.Slot, value: Value) !void {
     if (dest.projected() or value == .memory) return store(c, dest.t, try dest.address(c), 0, value);
     switch (value) {
         .none => {},
-        .word => |v| if (c.ts.tag(dest.t) == .adt) try c.write(dest.id, v) else try dest.put(c, v),
+        .word => |v| if (records.nominal(c.ts, dest.t)) try c.write(dest.id, v) else try dest.put(c, v),
         .pair => |p| {
             try c.write(dest.id, p.lo);
             try c.write(dest.id + 1, p.hi);
@@ -148,18 +157,18 @@ pub fn store(c: *C, t: ty.Ty, at: V, offset: u64, value: Value) !void {
     switch (value) {
         .none => unreachable,
         .memory => |src| {
-            const info = if (tag == .array) try arrays.shape(c.ts, t) else (try records.lookup(c.records, t)).info;
+            const info = if (tag == .array) try arrays.shape(c.ts, c.records, t) else (try records.lookup(c.records, t)).info;
             return arrays.copyBytes(c, base, src, info.size);
         },
         .word => |v| {
-            if (tag != .adt) return (try places.Home.init(c, t, base, 0)).store(c.b, v);
+            if (tag != .adt and tag != .closure) return (try places.Home.init(c, t, base, 0)).store(c.b, v);
             const rec = try records.lookup(c.records, t);
             if (rec.enumeration) |e| return enums.store(c, e, base, .{ .lo = v, .hi = ssa.NONE });
             return (try records.fieldHome(c, rec, base, 0)).store(c.b, v);
         },
         .pair => |p| {
             const rec = switch (tag) {
-                .adt, .tuple => try records.lookup(c.records, t),
+                .adt, .closure, .tuple => try records.lookup(c.records, t),
                 else => {
                     try c.b.store64(base, p.lo, 0);
                     return c.b.store64(base, p.hi, 8);
@@ -187,10 +196,10 @@ pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand, fields: []con
         if (v.* != .memory) continue;
         const src = switch (op) {
             .copy, .move => |p| try c.slot(p),
-            .constant => unreachable,
+            .constant => continue,
         };
         if (dest.derefs == 0 and src.derefs == 0 and src.id / lower.stride != dest.id / lower.stride) continue;
-        const info = if (c.ts.tag(t) == .array) try arrays.shape(c.ts, t) else (try records.lookup(c.records, t)).info;
+        const info = if (c.ts.tag(t) == .array) try arrays.shape(c.ts, c.records, t) else (try records.lookup(c.records, t)).info;
         const temp = try reserve(c, info);
         try arrays.copyBytes(c, temp, v.memory, info.size);
         v.* = .{ .memory = temp };
@@ -200,12 +209,14 @@ pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand, fields: []con
 }
 
 pub fn layoutOf(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !layout.Layout {
-    return switch (ts.tag(t)) {
+    if (empty(t)) return .{};
+    return switch (ts.get(t)) {
+        .prim => |p| layout.primitive(p),
         .fn_def => .{},
-        .array => arrays.shape(ts, t),
-        .adt => (try records.lookup(table, t)).info,
-        .tuple => if (t == ty.Ty.unit) .{} else (try records.lookup(table, t)).info,
-        else => if (slices.fat(ts, table, t)) .{ .size = 16, .alignment = 8 } else if (lower.wide(t)) layout.primitive(.u128) else blk: {
+        .array => arrays.shape(ts, table, t),
+        .adt, .closure => (try records.lookup(table, t)).info,
+        .tuple => (try records.lookup(table, t)).info,
+        else => if (slices.fat(ts, table, t)) .{ .size = 16, .alignment = 8 } else blk: {
             const n = try places.width(ts, t, table);
             break :blk .{ .size = n, .alignment = n };
         },
@@ -242,6 +253,8 @@ pub fn reserve(c: *C, info: layout.Layout) !V {
 }
 
 test "rust.code aggregates of every layout" {
+    const dispatch = @import("dispatch.zig");
+    const mono = @import("../mono/mod.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} ";
@@ -314,10 +327,44 @@ test "rust.code aggregates of every layout" {
         "const K:isize=30; enum E{A=K+1,B} enum One{A=9} fn n(e:E)->i32{match e{E::A=>1,E::B=>36}} fn o(e:One)->i32{match e{One::A=>0}} fn f()->i32{n(E::A)+n(E::B)+o(One::A)}",
         "#[repr(i8)] enum E{A=-1,B=127} enum F{A=300,B} fn f()->i32{(E::A as i32)+(E::B as i32)+(F::B as i32)-390}",
         "#[rustc_intrinsic] const fn discriminant_value<T>(x:&T)->isize; enum E{A=-5,B=42} fn v(e:&E)->isize{discriminant_value(e)} fn f()->i32{(v(&E::A)+v(&E::B)) as i32}",
+        "struct P{x:i32,y:u64,z:u8} fn f()->i32{let mut i=1; let mut a=[P{x:1,y:2,z:3},P{x:4,y:5,z:6}]; a[i].x=30; i=0; a[1].z=5; a[i].x+a[1].x+(a[1].z as i32)+1}",
+        "fn len(s:&str)->i32{let b:&[u8]=unsafe{&*(s as *const str as *const [u8])}; match b {[_,_,_]=>3,_=>0}} fn f()->i32{let i=1; let a=[\"ab\",\"abc\"]; let s:&[&str]=&a; len(s[i])+len(a[1])+31}",
+        "fn f()->i32{let mut a=[[1,2,3],[4,5,6]]; let i=1; a[i][2]=30; let r=&mut a; r[i][0]=7; a[1][2]+a[1][0]}",
+        "fn f()->i32{let x=30; let y=7; let i=0; let a=[&x,&y]; let r=&a; *a[i]+*r[1]}",
+        "struct P{x:i32,y:u64,z:u8} impl Duplicable for P{} fn f()->i32{let n=2; let a=[P{x:9,y:2,z:3};4]; a[0].x+a[1].x+a[n].x+a[3].x+1}",
+        "struct B{b:[u64;20],x:i32} impl Duplicable for B{} fn f()->i32{let n=2; let mut v=B{b:[3;20],x:9}; v.b[19]=1; let a=[v;4]; a[0].x+a[1].x+a[n].x+a[3].x+(a[3].b[19] as i32)}",
+        "enum E{N,S(i32,u8)} fn f()->i32{let i=1; let a=[E::N,E::S(37,2)]; match &a[i] {E::S(x,_)=>*x,E::N=>0}}",
+        "enum E{N,S(i32,u8)} impl Duplicable for E{} fn f()->i32{let i=1; let a=[E::N,E::S(37,2)]; match a[i] {E::S(x,_)=>x,E::N=>0}}",
+        "struct P{x:i32,y:u64,z:u8} fn last(s:&[P])->i32{match s {[..,p]=>p.x,_=>0}} fn f()->i32{let a=[P{x:1,y:2,z:3},P{x:37,y:5,z:6}]; last(&a)}",
+        "struct S<'a>{n:u64,k:u64,s:&'a [i32]} fn f()->i32{let v=[1,37]; let i=1; let a=[S{n:1,k:2,s:&v},S{n:3,k:4,s:&v}]; let r=&a; r[i].s[i]}",
+        "fn f()->i32{let a=[(1u8,2i32),(3,37)]; let i=1; let [x,_]=[a[i],a[0]]; x.1}",
+        "fn f()->i32{let mut a=[(1i32,2i32),(3,37)]; a=[a[1],a[0]]; a[0].1}",
         "enum One{A} fn get(o:&One)->i32{match o{One::A=>37}} fn f()->i32{get(&One::A)}",
         "fn pick(t:&mut (u8,i32))->&mut i32{&mut t.1} fn f()->i32{let mut t=(1u8,3); *pick(&mut t)=37; t.1}",
         "fn put(n:&mut i32){*n=37;} fn f()->i32{let mut t=(1u8,3); put(&mut t.1); t.1}",
-    }) |source| @import("dispatch.zig").expectSource(try std.mem.concat(arena.allocator(), u8, &.{ traits, source }), 37) catch |err| {
+        "fn f()->i32{let u=(); let v=u; let w=[v;2]; let x=(w[1],37); x.1}",
+        "#[rustc_intrinsic] const unsafe fn offset<P,D>(p:P,d:D)->P; fn f()->i32{let a=[1,7,30]; let p:*const i32=&a[0]; unsafe{let q=offset(p,2usize); *q+*offset(q,-1isize)}}",
+    }) |source| dispatch.expectSource(try std.mem.concat(arena.allocator(), u8, &.{ traits, source }), 37) catch |err| {
+        std.debug.print("aggregate case {t}: {s}\n", .{ err, source });
+        failed += 1;
+    };
+    const callable = mono.closure_fixture[0..comptime std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++ "impl Duplicable for bool {} #[lang=\"drop\"] trait Dispose {} ";
+    for ([_][]const u8{
+        // A closure is a record: passed, held in a struct, captured by another.
+        "fn go<F:Fn(i32)->i32>(g:F)->i32{g(36)} fn f()->i32{go(|x:i32|x+1)}",
+        "fn up(x:i32)->i32{x+1} fn go<F:FnOnce(i32)->i32>(g:F)->i32{g(36)} fn f()->i32{go(up)}",
+        "fn up(x:i32)->i32{x+1} fn go<F:Fn(i32)->i32>(g:F)->i32{g(36)} fn f()->i32{let p:fn(i32)->i32=up; go(p)}",
+        "fn go<F:FnOnce(i32)->i32>(g:F)->i32{g(36)} fn f()->i32{let n=1; go(|x:i32|x+n)}",
+        "struct P(i32,bool); fn go<F:FnOnce(i32,bool)->P>(g:F)->P{g(37,true)} fn f()->i32{go(P).0}",
+        "enum E{A(i32),B} fn go<F:Fn(i32)->E>(g:F)->E{g(37)} fn f()->i32{match go(E::A){E::A(n)=>n,E::B=>0}}",
+        "fn go<F:FnMut(i32)>(mut g:F){g(30)} fn once<F:FnOnce(i32)>(g:F){g(6)} fn f()->i32{let mut n=1; go(|x:i32|n=n+x); once(|x:i32|n=n+x); n}",
+        "struct H<F>{n:u8,g:F} fn go<F:Fn(i32)->i32>(h:H<F>)->i32{(h.g)(30)} fn f()->i32{let a=5; let b=2; go(H{n:1,g:move |x:i32|x+a+b})}",
+        "struct H<F>{n:i32,g:F} fn go<F:Fn(i32)->i32>(h:&H<F>)->i32{(h.g)(h.n)} fn f()->i32{go(&H{n:36,g:|x:i32|x+1})}",
+        "fn f()->i32{let a=30; let b=1u8; let c=6u64; let g=move |x:i32|x+a+(b as i32)+(c as i32); let h=move |y:i32|g(y); h(0)}",
+        "fn go<F:FnMut(i32)>(mut g:F){g(30); g(6);} fn f()->i32{let mut n=1; go(|x:i32|n=n+x); n}",
+        // A function item inside a type names the item that runs, as its value does.
+        "trait Up{fn up(self)->i32;} impl Up for i32{fn up(self)->i32{self+1}} struct H<F>{n:i32,g:F} fn go<F:Fn(i32)->i32>(g:F,p:(F,i32))->i32{g(p.1)} fn f()->i32{let h=H{n:0,g:<i32 as Up>::up}; go(h.g,(<i32 as Up>::up,36))}",
+    }) |source| dispatch.expectProgram(callable, source, 37) catch |err| {
         std.debug.print("aggregate case {t}: {s}\n", .{ err, source });
         failed += 1;
     };

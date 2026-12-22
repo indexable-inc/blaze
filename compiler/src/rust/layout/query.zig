@@ -89,13 +89,11 @@ pub fn Cache(comptime Q: type) type {
                     return layout.record(self.arena, fields, .{});
                 },
                 .adt => |a| return self.adtLayout(try self.items.adt(a.def), a.args),
-                inline .closure, .coroutine_closure => |closure| {
-                    const callable = try self.items.callable(closure.def);
-                    const captures = ts.items(try self.substitute(callable.captures, closure.args));
-                    const fields = try self.arena.alloc(Layout, captures.len);
-                    for (captures, fields) |capture, *field| {
-                        if (capture.sort != .ty) return error.InvalidCaptureType;
-                        field.* = try self.get(capture.term());
+                .closure, .coroutine_closure => {
+                    const captured = try self.captures(t);
+                    const fields = try self.arena.alloc(Layout, captured.len);
+                    for (captured, fields) |capture, *field| {
+                        field.* = try self.get(capture);
                         if (field.metadata != .none) return error.UnsizedCapture;
                     }
                     return layout.record(self.arena, fields, .{});
@@ -290,6 +288,21 @@ pub fn Cache(comptime Q: type) type {
 
         pub fn fieldType(self: *Self, id: Def, args: ty.List) anyerror!ty.Ty {
             return self.normal(try self.substitute(try self.items.typeOf(id), args));
+        }
+
+        /// The types a closure's fields have, in the order its body names them.
+        pub fn captures(self: *Self, t: ty.Ty) anyerror![]const ty.Ty {
+            const args, const def = switch (self.types.get(t)) {
+                inline .closure, .coroutine_closure => |c| .{ c.args, c.def },
+                else => return error.ExpectedClosure,
+            };
+            const list = self.types.items(try self.substitute((try self.items.callable(def)).captures, args));
+            const out = try self.arena.alloc(ty.Ty, list.len);
+            for (list, out) |capture, *slot| {
+                if (capture.sort != .ty) return error.InvalidCaptureType;
+                slot.* = try @import("../types/fold.zig").erase(self.types, try self.normal(capture.term()));
+            }
+            return out;
         }
 
         fn substitute(self: *Self, t: ty.Term, args: ty.List) anyerror!ty.Term {
