@@ -20,6 +20,7 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn f()-><P as A>::X { 5u8 } trait A { type X; } struct P; impl A for P {type X=u8;}", null },
         .{ "fn f(mut a:u8,mut b:u8)->u8 {(a,b)=(b,a); _=b; a}", null },
         .{ "fn f(mut a:u8,x:[u8;3])->u8 { [_,..,a]=x; a }", null },
         .{ "fn f(mut a:u8,p:P)->u8 { P { x:a,.. }=p; a } struct P{x:u8,y:bool}", null },
@@ -141,6 +142,8 @@ test "rust.body expanded functions use item signatures" {
             \\impl Project for Wrap { type View=Pair; fn deref(&self)->&Pair {&self.0} }
             \\fn project(x:&Wrap)->u32 {x.x}
             \\fn convert(x:&Wrap)->&Pair {x}
+            \\trait Assoc { type X; }
+            \\fn normalize<T:Assoc<X=u8>>(x:T::X)->u8 { x }
             ;
         }
     };
@@ -169,5 +172,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(7, checked);
+    try std.testing.expectEqual(8, checked);
 }

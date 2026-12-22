@@ -100,6 +100,22 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         }
     }
     if (try eq(&c.table, a, b)) return c.table.shallow(b);
+    if (c.ts.flags(a).has_alias or c.ts.flags(b).has_alias) {
+        const mark = c.pending.items.len;
+        const snap = c.table.snapshot();
+        var accepted = false;
+        defer if (accepted) c.table.commit(snap) else {
+            c.table.rollback(snap);
+            c.pending.shrinkRetainingCapacity(mark);
+        };
+        const normalize = @import("calls.zig").deferProjections;
+        const left = try normalize(c, e, a);
+        const right = try normalize(c, e, b);
+        if (try eq(&c.table, left, right)) {
+            accepted = true;
+            return c.table.shallow(right);
+        }
+    }
     if (x == .ref and y == .ref and (c.ts.tag(x.ref.ty) == .adt or c.ts.tag(y.ref.ty) == .adt)) return operator.coerceReference(c, e, a, b);
     if (x == .adt or y == .adt or c.ts.flags(a).has_alias or c.ts.flags(b).has_alias) return error.UserCoercion;
     return c.fault(e, .mismatched_types, a, b);
