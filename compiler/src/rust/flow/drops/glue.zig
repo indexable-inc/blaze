@@ -99,7 +99,12 @@ const Glue = struct {
         return .{ .start = @intCast(start) };
     }
 
-    fn field(s: *Glue, solver: anytype, p: *Plan, index: usize, t: ty.Ty, depth: usize) !void {
+    fn field(s: *Glue, solver: anytype, p: *Plan, index: usize, written: ty.Ty, depth: usize) !void {
+        // A step into the field reads this type, so it must be the one that the field has.
+        var t = written;
+        if (comptime @hasDecl(@TypeOf(solver.*), "normalize")) if (s.ts.flags(t).has_alias) {
+            _ = try solver.normalize(&t);
+        };
         if ((try s.plan(solver, t, depth + 1)).empty()) return;
         s.fields.items[p.fields.start + p.fields.len] = .{ .projection = .{ .field = .{ .index = @intCast(index), .ty = t } }, .t = t };
         p.fields.len += 1;

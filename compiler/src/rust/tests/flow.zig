@@ -1120,6 +1120,13 @@ test "rust.flow a reference in a signature says that all its object or function 
     });
 }
 
+test "rust.flow a dropped field has the type that its projection stands for, and an array of unknown length may drop" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(b:V<W>){} struct W; trait L{type S;} impl L for W{type S=O<i32>;} struct V<A:L>{s:A::S} impl<A:L> D for V<A>{fn release(&mut self){}} struct O<T>(T); impl<T> D for O<T>{fn release(&mut self){}}", 0 },
+        .{ "fn f(a:R<P,u8>)->i32{match a{R::A(_)=>1,R::B(_)=>2}} enum R<T,E>{A(T),B(E)} const N:usize=2; struct P{a:[O;N]} struct O; impl D for O{fn release(&mut self){}}", 0 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },

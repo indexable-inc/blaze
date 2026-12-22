@@ -142,7 +142,7 @@ fn Checker(comptime Q: type) type {
             table.erased = true;
             var solver = solve.Solver(Q).init(c.q, &table, try c.q.memory(), c.env);
             return @import("../types/select.zig").needsDrop(&solver, t) catch |err| switch (err) {
-                error.NonConcreteDropType, error.UnnormalizedDropType, error.UnknownArrayLength => true,
+                error.NonConcreteDropType, error.UnnormalizedDropType => true,
                 else => err,
             };
         }
