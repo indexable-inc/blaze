@@ -95,10 +95,12 @@ comptime {
     _ = @import("project/confined.zig");
     _ = @import("project/files.zig");
     _ = @import("project/host_program.zig");
+    _ = @import("project/library_image.zig");
     _ = @import("project/shared.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
     _ = @import("rust/body/check/ops.zig");
+    _ = @import("rust/body/check/registers.zig");
     _ = @import("rust/body/lower/sugar.zig");
     _ = @import("rust/body/passes/mod.zig");
     _ = @import("rust/body/passes/product.zig");
@@ -151,7 +153,6 @@ comptime {
     _ = @import("rust/items/generics.zig");
     _ = @import("rust/items/index.zig");
     _ = @import("rust/items/lower.zig");
-    _ = @import("rust/items/signature.zig");
     _ = @import("rust/items/tests.zig");
     _ = @import("rust/layout/mod.zig");
     _ = @import("rust/layout/query.zig");
@@ -159,6 +160,7 @@ comptime {
     _ = @import("rust/layout/widths.zig");
     _ = @import("rust/map.zig");
     _ = @import("rust/mono/glue.zig");
+    _ = @import("rust/mono/linked.zig");
     _ = @import("rust/mono/native.zig");
     _ = @import("rust/names/attrs.zig");
     _ = @import("rust/names/builtin.zig");
@@ -283,6 +285,7 @@ comptime {
     _ = @import("store/fn_delta.zig");
     _ = @import("store/fs_caps.zig");
     _ = @import("store/gc.zig");
+    _ = @import("store/heap_image.zig");
     _ = @import("store/journal.zig");
     _ = @import("store/store_tests/cache.zig");
     _ = @import("store/store_tests/lifecycle.zig");

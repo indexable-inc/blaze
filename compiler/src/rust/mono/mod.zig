@@ -415,7 +415,7 @@ pub const Queue = struct {
                 try self.bind(own, depth);
                 return self.pool.statics.put(self.pool.allocator, d, self.pool.statics.get(own) orelse return error.GapForeignStatic);
             }
-            const name = try adapters.importName(self.a, self.q, owner, d);
+            const name = try adapters.importName(self.a, self.q, owner, d, self.out.target);
             return self.pool.foreignStatic(d, try self.out.module.internExternSym(self.a, name));
         }
         errdefer if (self.out.constant == Def.none) {
@@ -595,7 +595,7 @@ pub const Queue = struct {
             if (q.kind(owner) != .foreign_mod) return error.GapMethodDispatch;
             if (foreign_abi == null) return error.GapForeignAbi;
             if (has(q, f.def, "link_ordinal")) return error.GapForeignName;
-            break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self.a, q, owner, f.def));
+            break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self.a, q, owner, f.def, self.out.target));
         } else null;
         if (symbol != null and foreign_abi != null) {
             const id = std.math.cast(u32, self.foreign.items.len) orelse return error.TooManyInstances;
@@ -1109,7 +1109,7 @@ pub const Queue = struct {
             if (try self.adopt(i)) return if (self.compare) self.confirm(i);
             return self.instantiate(i);
         }
-        if (job.shim != null) try self.locations.at(self, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def));
+        if (job.shim != null) try self.locations.at(self, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), false);
         // Only the arguments pass through these, and their caller can be a record, which needs no layouts here.
         if (job.shim != null or job.forward != null or job.external != null) {
             for (self.ts.items(self.ts.get(self.ids.get(job.key).?.signature).sig.tys)) |t| try code.records_api.remember(&self.records, self.a, &self.layout, t.term());
@@ -1217,8 +1217,8 @@ pub const Queue = struct {
                 return if (instance.symbol != null) null else .{ .number = instance.id };
             },
             .site => |site| if (self.shared.?.options.code) {
-                try self.locations.at(self, site);
-                return .{ .number = self.pool.image(self.pool.locations.get(site).?).home.?.offset };
+                try self.locations.at(self, site.site, site.called);
+                return .{ .number = self.pool.image(self.pool.locations.get(site.site).?).home.?.offset };
             },
         }
         return .{};
@@ -1239,7 +1239,7 @@ pub const Queue = struct {
                 },
                 .need => |n| switch (c.needs[n]) {
                     .static => |s| self.pool.statics.get(s.def) orelse return error.GapThreadLocal,
-                    .site => |site| self.pool.locations.get(site).?,
+                    .site => |site| self.pool.locations.get(site.site).?,
                     else => return error.InvalidRecord,
                 },
             } };

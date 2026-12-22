@@ -174,7 +174,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         final = q.cycles == cycles and err != error.Cycle;
     }
     // A failure that met a cycle depends on where the cycle was entered, so it is not remembered.
-    return .{ .body = out, .final = final };
+    return .{ .kind = .checked, .body = out, .final = final };
 }
 
 fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {

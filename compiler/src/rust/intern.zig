@@ -114,6 +114,21 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
             return first << chunk_bits;
         }
 
+        /// For `store/heap_image.zig`. Nobody adds meanwhile.
+        pub fn imaged(self: *const Self, w: anytype, at: usize) @TypeOf(w.*).Error!void {
+            try w.later(std.heap.ArenaAllocator, at + @offsetOf(Self, "arena"), 1);
+            try w.later(Padded, at + @offsetOf(Self, "shards"), self.shards.len);
+            // Chunks in a row stay in a row: a long item lies in several.
+            const chunk = chunk_words * @sizeOf(u32);
+            const n = self.next_chunk.load(.monotonic);
+            const start = try w.room((n - 1) * chunk, @alignOf(u32));
+            for (1..n) |i| {
+                const to = start + (i - 1) * chunk;
+                @memcpy(w.bytes.items[to..][0..chunk], std.mem.sliceAsBytes(self.chunks[i].load(.monotonic).?[0..chunk_words]));
+                w.point(at + @offsetOf(Self, "chunks") + i * @sizeOf(usize), to);
+            }
+        }
+
         const k0 = 0x9e37_79b9_7f4a_7c15;
         const k1 = 0xe703_7ed1_a0b4_28db;
         fn mix(x: u64, y: u64) u64 {

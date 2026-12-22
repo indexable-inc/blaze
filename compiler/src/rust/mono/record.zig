@@ -28,6 +28,8 @@ const Queue = mono.Queue;
 const End = code.unwind.End;
 
 const Table = struct { source: T, interface: T };
+/// As `Locations.at` takes them.
+const Place = struct { site: constants.Site, called: bool };
 
 /// What a body asked its queue for, in the order of the questions.
 pub const Ask = union(enum) {
@@ -42,7 +44,7 @@ pub const Ask = union(enum) {
     personality,
     @"resume",
     end: End,
-    site: constants.Site,
+    site: Place,
 };
 
 pub const Asks = struct {
@@ -71,7 +73,7 @@ pub const Need = union(enum) {
     personality,
     @"resume",
     end: End,
-    site: constants.Site,
+    site: Place,
 
     pub const Callee = struct { key: T, signature: T, location: bool };
     pub const Form = enum { own, thread, external };
@@ -134,6 +136,7 @@ pub const Options = struct { panic: Panic, target: ?ssa.convention.Target, code:
 
 /// All records of one library.
 pub const Store = struct {
+    pub const unsaved = .{"lock"};
     lock: Lock = .{},
     variants: std.ArrayList(*Variant) = .empty,
 
@@ -142,11 +145,11 @@ pub const Store = struct {
         const base = db.base orelse return null;
         for (db.crates[base.crates.len..]) |crate| if (crate.langItems().len != 0) return null;
         base.lock.lock();
-        const self: *Store = if (base.instances) |p| @ptrCast(@alignCast(p)) else blk: {
+        const self: *Store = if (base.instances.store) |p| @ptrCast(@alignCast(p)) else blk: {
             errdefer base.lock.unlock();
             const new = try base.a.create(Store);
             new.* = .{};
-            base.instances = new;
+            base.instances.store = new;
             break :blk new;
         };
         base.lock.unlock();
@@ -161,24 +164,29 @@ pub const Store = struct {
 
     /// No program above `db` runs any more.
     pub fn dismiss(db: *DB) void {
-        const self: *Store = @ptrCast(@alignCast(db.instances orelse return));
+        const self: *Store = @ptrCast(@alignCast(db.instances.store orelse return));
         for (self.variants.items) |v| for (v.idle.items) |lane| {
             stored.release(&lane.worker);
             lane.scratch.deinit();
             lane.arena.deinit();
         };
-        db.instances = null;
+        db.instances.store = null;
     }
 };
 
 pub const Variant = struct {
+    pub const unsaved = .{ "lock", "idle" };
     db: *DB,
     options: Options,
     lock: Lock = .{},
     idle: std.ArrayList(*Lane) = .empty,
     shards: [64]Shard = @splat(.{}),
 
-    const Shard = struct { lock: Lock = .{}, made: IdMap(T, *const Record) = .empty };
+    const Shard = struct {
+        pub const unsaved = .{"lock"};
+        lock: Lock = .{},
+        made: IdMap(T, *const Record) = .empty,
+    };
 
     fn shard(v: *Variant, key: T) *Shard {
         return &v.shards[std.hash.int(@backingInt(key)) % v.shards.len];
@@ -200,7 +208,11 @@ pub const Variant = struct {
             s.lock.lock();
             defer s.lock.unlock();
             const slot = try s.made.getOrPut(v.db.a, key);
-            if (!slot.found_existing) slot.value_ptr.* = own;
+            if (!slot.found_existing) {
+                slot.value_ptr.* = own;
+                // The image of the library lacks it.
+                _ = v.db.memo.bodies.fetchAdd(1, .monotonic);
+            }
             break :new slot.value_ptr.*;
         };
         if (std.debug.runtime_safety) std.debug.assert(deep(known.*, record.*));
@@ -359,7 +371,7 @@ const Writer = struct {
                 try w.functions.put(w.a, instance.id, at);
             },
             .site => |site| {
-                const image = queue.pool.locations.get(site) orelse continue;
+                const image = queue.pool.locations.get(site.site) orelse continue;
                 const slot = try w.named.getOrPut(w.a, image);
                 if (!slot.found_existing) slot.value_ptr.* = try w.need(.{ .site = site });
             },

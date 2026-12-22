@@ -83,7 +83,7 @@ const Library = struct {
     }
 
     fn made(l: *Library) !usize {
-        const store: *record.Store = @ptrCast(@alignCast(l.db.instances orelse return 0));
+        const store: *record.Store = @ptrCast(@alignCast(l.db.instances.store orelse return 0));
         var n: usize = 0;
         for (store.variants.items) |v| for (&v.shards) |*s| {
             n += s.made.count();
