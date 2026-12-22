@@ -16,7 +16,7 @@ Use one small crate for `$fixture`. During coordinated rounds read the shared
 flow score for library and corpus results.
 
 The oracle reads literal fixture rows from `test.zig`. It checks parameterized
-functions as libraries and runs the zero-argument functions with expected
+functions and visitor impls as libraries and runs the zero-argument functions with expected
 results. It checks receiver reservations against two scalar method calls,
 runs a destructor fixture on normal and panic exits, and compares the order
 of scrutinee destruction and the else branch under Rust 2021 and 2024.
@@ -79,7 +79,8 @@ For an async function, `family` returns the constructor and appends resume
 and cancellation graphs in that order. The last resume input replaces the
 task context on each poll. The item fixture supplies the opaque definition
 required by the signature query. The names pass and native instance builder
-still need to support that path. Dropping suspended owned values, nested
+still need to support that path. Block tests use a closure definition for
+each generator or async block until the names pass supplies those children. Dropping suspended owned values, nested
 futures and loans live across suspension report gaps.
 Structural validation checks references, ranges, phase and cleanup invariants.
 It cannot prove the semantics of a graph.

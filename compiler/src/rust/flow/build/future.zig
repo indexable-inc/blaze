@@ -82,7 +82,7 @@ pub fn block(a: A, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed
     for (b.blocks) |bb| if (bb.terminator == .drop) return error.GapBlockDrop;
     const checked = try flow.finish(a, ts, &b, q, facts);
     if (checked == .fault) return checked.fault;
-    const machines = if (facts.generator) try flow.coroutine.pair(a, ts, &checked.body) else try flow.coroutine.future(a, ts, &checked.body);
+    const machines = if (facts.generator) try flow.coroutine.generator(a, ts, &checked.body, record.yield_ty) else try flow.coroutine.future(a, ts, &checked.body);
     if (children) |list| try list.appendSlice(a, &.{ machines.resume_body, machines.drop_body });
     return null;
 }
@@ -195,7 +195,7 @@ test "rust.flow generator and async block own their captured inputs and machine 
     const Fixture = struct {
         fn read(_: A, _: []const u8) anyerror![]const u8 {
             return
-            \\fn f(x:i32) { let _g=move || {yield x;yield 2i32;}; let _f=move || {x}; }
+            \\fn f(x:i32) { let _g=move || {yield x;yield 2i32;}; let _f=move || {x}; let _empty=move || {}; }
             \\#[lang="sized"] trait S {}
             \\#[lang="Context"] struct Task;
             ;
@@ -215,7 +215,7 @@ test "rust.flow generator and async block own their captured inputs and machine 
     try q.buildIndex();
     const owner = names.children(names.table.root)[0];
     var h = try rust.body.lower(a, &names, owner, symbols);
-    // Until names supplies block definitions, use the two closure owners
+    // Until names supplies block definitions, use closure owners
     // and give the type checker the block kinds produced by sugar.coroutine.
     const exprs = try a.dupe(hir.Node, h.exprs);
     h.exprs = exprs;
@@ -223,16 +223,16 @@ test "rust.flow generator and async block own their captured inputs and machine 
     for (exprs) |*node| if (node.* == .closure) {
         const cl = try a.create(hir.Closure);
         cl.* = node.closure.*;
-        cl.kind = if (seen == 0) .gen_block else .async_block;
+        cl.kind = if (seen == 1) .async_block else .gen_block;
         node.closure = cl;
         seen += 1;
     };
-    try std.testing.expectEqual(2, seen);
+    try std.testing.expectEqual(3, seen);
     const t = try rust.body.check(a, ts, &q, &h, .rust2024);
     var children: std.ArrayList(g.Body) = .empty;
     const parent = try flow.family(a, ts, &q, &h, &t, .unit, .rust2024, true, &children);
     try std.testing.expect(parent == .body);
-    try std.testing.expectEqual(4, children.items.len);
+    try std.testing.expectEqual(6, children.items.len);
     for (children.items, 0..) |child, i| {
         try flow.validate(&child);
         try std.testing.expectEqual(if (i % 2 == 0) @as(u32, 2) else 1, child.args);
