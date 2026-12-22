@@ -297,3 +297,30 @@ test "rust.body arms without an expected type convert in the order they are writ
         }
     }
 }
+
+test "rust.body inference learns from every goal that has one answer" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} impl Copy for u8{}
+        \\ enum Option<T>{Some(T),None} use Option::*;
+        \\ #[lang="fn_once"] trait FnOnce<A>{#[lang="fn_once_output"] type Output;} #[lang="fn_mut"] trait FnMut<A>:FnOnce<A>{}
+        \\ trait From<T>{} trait Into<T>{fn into(self)->T;} impl<T,U:From<T>> Into<U> for T{fn into(self)->U{loop{}}} impl From<u8> for u16{} impl From<u8> for u32{}
+        \\ trait Iterator{type Item; fn map<B,F:FnMut<(Self::Item,),Output=B>>(self,f:F)->Map<Self,F> where Self:Sized{Map(self,f)} fn collect<B:FromIterator<Self::Item>>(self)->B where Self:Sized{loop{}}}
+        \\ struct Map<I,F>(I,F); impl<B,I:Iterator,F:FnMut<(I::Item,),Output=B>> Iterator for Map<I,F>{type Item=B;} struct Bytes; impl Iterator for Bytes{type Item=u8;}
+        \\ struct Vec<T>(T); trait FromIterator<A>{} impl<T> FromIterator<T> for Vec<T>{}
+    ;
+    const sound = [_][]const u8{
+        // The closure's result holds a variable that the goal does not show.
+        "fn f(b:Bytes)->Vec<Option<u8>>{b.map(|_| None).collect()}",
+        "fn f(b:Bytes)->Vec<Option<u8>>{b.map(|_| None).collect::<Vec<_>>()}",
+    };
+    const broken = [_][]const u8{
+        "fn f(b:Bytes)->Vec<Option<u8>>{b.map(|_| Some(true)).collect()}",
+        "fn f(b:Bytes){b.map(|_| None).collect::<Vec<_>>();}",
+    };
+    inline for (.{ sound, broken }, .{ false, true }) |cases, refused| for (cases) |source| {
+        const text = try std.mem.concat(std.testing.allocator, u8, &.{ source, decl });
+        defer std.testing.allocator.free(text);
+        errdefer std.debug.print("{s}\n", .{source});
+        try std.testing.expectEqual(refused, try check(text) != null);
+    };
+}
