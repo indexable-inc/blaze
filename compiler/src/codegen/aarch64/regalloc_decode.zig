@@ -4,6 +4,7 @@ const std = @import("std");
 const check = @import("../regalloc_check.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const types = @import("types.zig");
+pub const peephole_check = @import("peephole_check.zig");
 pub const Mark = check.Mark;
 pub const on = check.on;
 const Step = check.Step;
@@ -63,14 +64,58 @@ const native = check.Abi{
 };
 
 /// Refuses the function when a register or slot does not hold what its
-/// reader expects. Runs before the word peephole, which this does not cover.
-pub fn verify(a: std.mem.Allocator, f: *const ssa.Function, mode: types.CodegenMode, allocation: anytype, masks: ?[]const u32, e: Emitted, linux: bool) types.CodegenError!void {
+/// reader expects. `peephole_check` covers what changes the words afterwards.
+pub fn verify(a: std.mem.Allocator, in: check.Input, words: []const u32) types.CodegenError!void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const in = try input(arena.allocator(), f, mode, allocation, masks, e, linux);
-    const isa = Decoder{ .words = e.code };
+    const isa = Decoder{ .words = words };
     if (@import("builtin").is_test) if (witness) |w| w.see(w, in, isa);
     try check.For(Decoder).prove(arena.allocator(), in, isa);
+}
+
+/// What each call word reads and loses, from the signatures alone.
+pub fn calls(a: std.mem.Allocator, in: check.Input, words: []const u32) ![]const peephole_check.Call {
+    var out: std.ArrayListUnmanaged(peephole_check.Call) = .empty;
+    const isa = Decoder{ .words = words };
+    const tys = in.f.insts.items(.ty);
+    var direct: usize = 0;
+    for (in.marks, 0..) |m, k| {
+        const op = in.f.insts.items(.op)[m.inst];
+        if (op != .call and op != .call_indirect and op != .syscall) continue;
+        const until = if (k + 1 < in.marks.len) in.marks[k + 1].pos else in.body_end;
+        for (m.pos..until) |pos| {
+            const kind = isa.decode(@intCast(pos)).?.kind;
+            const patched = direct < in.patches.call.len and in.patches.call[direct].pos == pos;
+            direct += @intFromBool(patched);
+            if (!patched and kind != .call_reg and kind != .syscall) continue;
+            // A stack walk started in the callee follows the frame record.
+            var reads: u64 = regs(&.{29});
+            if (op == .syscall) {
+                reads |= @as(u64, 1) << @intCast(in.abi.syscall_number);
+                for (in.abi.syscall_args[0..in.f.callArgsOf(m.inst).len]) |r| reads |= @as(u64, 1) << @intCast(r);
+            } else {
+                var cursor = check.Cursor{ .abi = &in.abi };
+                for (in.f.physicalArgs(m.inst)) |v| switch (cursor.next(tys[v])) {
+                    .reg => |r| reads |= @as(u64, 1) << @intCast(r),
+                    .stack => {},
+                };
+            }
+            try out.append(a, .{ .pos = @intCast(pos), .reads = reads, .lost = in.lost(m.inst) });
+        }
+    }
+    return out.items;
+}
+
+/// What the caller may read after a return.
+pub fn returned(in: check.Input) u64 {
+    const ty = in.f.ret_type;
+    if (ty == .void) return in.abi.preserved;
+    var out = in.abi.preserved;
+    for (0..if (ty.isPair()) 2 else 1) |half| {
+        const k: u6 = if (ty.isPair()) check.halfRegister(ty, @intCast(half)) else if (ty.isFloat()) 8 else 0;
+        out |= @as(u64, 1) << (if (k >= 8) FP + k - 8 else k);
+    }
+    return out;
 }
 
 pub fn input(a: std.mem.Allocator, f: *const ssa.Function, mode: types.CodegenMode, allocation: anytype, masks: ?[]const u32, e: Emitted, linux: bool) !check.Input {
@@ -94,13 +139,7 @@ pub fn input(a: std.mem.Allocator, f: *const ssa.Function, mode: types.CodegenMo
         .marks = e.marks,
         .starts = e.starts,
         .jumps = jumps,
-        .patches = .{
-            .call = try patches(a, e.calls, "callee"),
-            .fn_ptr = try patches(a, e.functions, "target_fn"),
-            .str_ptr = try patches(a, e.rodata, "rodata_offset"),
-            .global_addr = try patches(a, e.globals, "offset"),
-            .extern_addr = try patches(a, e.externs, "sym_id"),
-        },
+        .patches = try relocations(a, e),
         .masks = masks,
         .abi = abi,
         .entry_sp = allocation.frame_size,
@@ -108,6 +147,17 @@ pub fn input(a: std.mem.Allocator, f: *const ssa.Function, mode: types.CodegenMo
         .body_end = end - tail,
         .end = end,
         .sfi = mode.isSfi(),
+    };
+}
+
+/// `e`: any struct with the five relocation lists.
+pub fn relocations(a: std.mem.Allocator, e: anytype) !check.Patches {
+    return .{
+        .call = try patches(a, e.calls, "callee"),
+        .fn_ptr = try patches(a, e.functions, "target_fn"),
+        .str_ptr = try patches(a, e.rodata, "rodata_offset"),
+        .global_addr = try patches(a, e.globals, "offset"),
+        .extern_addr = try patches(a, e.externs, "sym_id"),
     };
 }
 

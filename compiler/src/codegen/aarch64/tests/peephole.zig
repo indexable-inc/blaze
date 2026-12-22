@@ -6,6 +6,7 @@ const compileModule = aarch64.compileModule;
 const enc = aarch64.enc;
 const SP = aarch64.SP;
 const ph = @import("../peephole.zig");
+const proof = @import("../peephole_check.zig");
 const jit = @import("../../../tier0/tier0_aarch64.zig");
 const builtin = @import("builtin");
 
@@ -13,8 +14,150 @@ fn expectStream(before: []const u32, after: []const u32) !void {
     const a = std.testing.allocator;
     const copy = try a.dupe(u32, before);
     defer a.free(copy);
-    const n = try ph.optimize(a, copy, .strict, .{});
+    const cuts = try a.alloc(u32, before.len);
+    defer a.free(cuts);
+    const n = try ph.optimize(a, copy, .strict, .{ .cuts = cuts });
     try std.testing.expectEqualSlices(u32, after, copy[0..n]);
+    try proof.prove(a, .{ .old = .{ .words = before }, .new = .{ .words = copy[0..n] }, .returned = returned, .cuts = cuts });
+}
+/// X0 and everything that a callee keeps.
+const returned: u64 = 0x7ff8_0001;
+
+fn refused(in: proof.Input) !bool {
+    var fault: proof.Fault = .{};
+    proof.run(std.testing.allocator, in, &fault) catch |err| return if (err == error.WrongPeephole) true else err;
+    return false;
+}
+
+/// Flips that keep the meaning where flags or the new target are dead: a
+/// branch's hint, SUB to SUBS, and a compare that also writes its difference.
+/// Offset zero has a scaled and an unscaled spelling.
+pub fn harmless(word: u32, bit: u5) bool {
+    if (word >> 24 == 0x54) return bit == 4;
+    if (word & 0xFFBFFC00 == 0xF9000000) return bit == 24;
+    if (word >> 24 == 0xCB or word >> 23 == 0x1A2) return bit == 29;
+    return word & 0x9F00001F == 0x9100001F and word >> 29 & 1 == 1 and bit < 5 or
+        word & 0xFF80001F == 0xF200001F and bit < 5 or word & 0xFF20001F == 0xEB00001F and bit < 5;
+}
+
+const Rewrite = struct { name: []const u8, old: []const u32, live: u64 = returned, same: u32 = 0 };
+const rewrites = [_]Rewrite{
+    .{ .name = "madd", .old = &.{ enc.mulReg(9, 1, 2), enc.addReg(0, 3, 9), enc.RET } },
+    .{ .name = "msub", .old = &.{ enc.mulReg(9, 1, 2), enc.subReg(0, 3, 9), enc.RET } },
+    .{ .name = "add shifted", .old = &.{ enc.lslImm(9, 2, 5), enc.addReg(0, 1, 9), enc.RET } },
+    .{ .name = "sub shifted", .old = &.{ enc.lslImm(9, 2, 5), enc.subReg(0, 1, 9), enc.RET } },
+    .{ .name = "ldp", .old = &.{ enc.ldr64Imm(0, 2, 6), enc.ldr64Imm(1, 2, 7), enc.RET }, .live = returned | 2 },
+    .{ .name = "stp", .old = &.{ enc.str64Imm(0, 2, 6), enc.str64Imm(1, 2, 7), enc.RET } },
+    .{ .name = "forward", .old = &.{ enc.str64Imm(1, SP, 1), enc.ldr64Imm(0, SP, 1), enc.RET } },
+    .{ .name = "cbz", .old = &.{ enc.cmpImm(3, 0), enc.bCond(.eq, 3), enc.movReg(0, 1), enc.RET, enc.movReg(0, 2), enc.RET } },
+    .{ .name = "csel", .old = &.{ enc.cmpImm(3, 7), enc.bCond(.cc, 3), enc.movReg(0, 1), enc.b(2), enc.movReg(0, 2), enc.RET } },
+    .{ .name = "cset", .old = &.{ enc.cmpImm(3, 7), enc.bCond(.cc, 3), enc.movz(0, 0, 0), enc.b(2), enc.movz(0, 1, 0), enc.RET } },
+    .{ .name = "back edge", .old = &.{ enc.cbz(0, 4), enc.subImm(0, 0, 1, false), enc.movReg(1, 1), enc.b(-3), enc.RET } },
+    // AND; CBZ; ADD shifted; ADD; MOV; B; LSR; MOV in a counted loop.
+    // Where word 3 counts, word 2 has just made both of its sources equal.
+    .{ .name = "shifted diamond", .live = returned | 3 << 9, .same = 0x9100_054b, .old = &.{
+        0x9240_0009,         enc.cbz(9, 5),     enc.addRegLsl(10, 0, 0, 1), enc.addImm(9, 10, 1, false), enc.movReg(11, 9), enc.b(3),
+        enc.lsrImm(9, 0, 1), enc.movReg(11, 9), enc.movReg(0, 11),          enc.movz(9, 1, 0),           enc.cmpImm(0, 7),  enc.cset(0, .eq),
+        enc.RET,
+    } },
+    // The retry loop of a 16-byte compare and swap, whose branch tests what its store of two registers answered.
+    .{ .name = "exclusive pair", .live = returned | 3 << 6, .old = &.{
+        enc.ldaxp(6, 7, 1),     enc.cmpReg(6, 2), enc.ccmpEq(7, 3),    enc.csel(9, 4, 6, .eq), enc.csel(10, 5, 7, .eq),
+        enc.stlxp(8, 9, 10, 1), enc.cbnzW(8, -6), enc.mulReg(9, 1, 2), enc.addReg(0, 3, 9),    enc.RET,
+    } },
+};
+
+test "peephole every rewrite is proved and every flipped bit in its words is refused" {
+    const a = std.testing.allocator;
+    var flips: usize = 0;
+    var missed: usize = 0;
+    for (rewrites) |r| {
+        errdefer std.debug.print("rewrite {s}\n", .{r.name});
+        const words = try a.dupe(u32, r.old);
+        defer a.free(words);
+        const cuts = try a.alloc(u32, words.len);
+        defer a.free(cuts);
+        const n = try ph.optimize(a, words, .strict, .{ .cuts = cuts });
+        try std.testing.expect(!std.mem.eql(u32, r.old, words[0..n]));
+        const in = proof.Input{ .old = .{ .words = r.old }, .new = .{ .words = words[0..n] }, .returned = r.live, .cuts = cuts };
+        try proof.prove(a, in);
+        for (words[0..n], 0..) |word, k| for (0..32) |bit| {
+            words[k] = word ^ @as(u32, 1) << @intCast(bit);
+            defer words[k] = word;
+            flips += 1;
+            if (!harmless(word, @intCast(bit)) and words[k] != r.same and !try refused(in)) {
+                std.debug.print("{s}: word {d} 0x{x} passed as 0x{x}\n", .{ r.name, k, word, words[k] });
+                missed += 1;
+            }
+        };
+    }
+    try std.testing.expectEqual(0, missed);
+    try std.testing.expect(flips > 1000);
+}
+
+test "peephole check refuses each unproved side condition" {
+    const x = enc.addReg(0, 0, 9);
+    const mul = enc.mulReg(9, 1, 2);
+    const Case = struct { name: []const u8, old: []const u32, new: []const u32, cuts: []const u32, calls: []const proof.Call = &.{} };
+    const none = std.math.maxInt(u32);
+    for ([_]Case{
+        .{ .name = "temporary read again", .old = &.{ mul, x, enc.addReg(0, 0, 9), enc.RET }, .new = &.{ enc.maddReg(0, 1, 2, 0), enc.addReg(0, 0, 9), enc.RET }, .cuts = &.{ 0, 0, 1, 2 } },
+        .{ .name = "temporary read in the next block", .old = &.{ mul, x, enc.cbz(3, 2), enc.movReg(0, 9), enc.RET }, .new = &.{ enc.maddReg(0, 1, 2, 0), enc.cbz(3, 2), enc.movReg(0, 9), enc.RET }, .cuts = &.{ 0, 0, 1, 2, 3 } },
+        .{ .name = "temporary is an argument", .old = &.{ mul, x, enc.blr(16), enc.RET }, .new = &.{ enc.maddReg(0, 1, 2, 0), enc.blr(16), enc.RET }, .cuts = &.{ 0, 0, 1, 2 }, .calls = &.{.{ .pos = 2, .reads = 1 << 9, .lost = 0x7ffff }} },
+        .{ .name = "temporary survives the call", .old = &.{ mul, x, enc.blr(16), enc.movReg(0, 9), enc.RET }, .new = &.{ enc.maddReg(0, 1, 2, 0), enc.blr(16), enc.movReg(0, 9), enc.RET }, .cuts = &.{ 0, 0, 1, 2, 3 }, .calls = &.{.{ .pos = 2, .reads = 1, .lost = 1 }} },
+        .{ .name = "second entry", .old = &.{ enc.cbz(3, 2), mul, x, enc.RET }, .new = &.{ enc.cbz(3, 1), enc.maddReg(0, 1, 2, 0), enc.RET }, .cuts = &.{ 0, 1, 1, 2 } },
+        .{ .name = "flags read after a register test", .old = &.{ enc.cmpImm(3, 0), enc.bCond(.eq, 2), enc.RET, enc.cset(0, .cs), enc.RET }, .new = &.{ enc.cbz(3, 2), enc.RET, enc.cset(0, .cs), enc.RET }, .cuts = &.{ 0, 0, 1, 2, 3 } },
+        .{ .name = "base lost to the first load", .old = &.{ enc.ldr64Imm(2, 2, 0), enc.ldr64Imm(0, 2, 1), enc.RET }, .new = &.{ enc.ldp64(2, 0, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
+        .{ .name = "loads in the other order", .old = &.{ enc.ldr64Imm(0, 2, 1), enc.ldr64Imm(3, 2, 0), enc.RET }, .new = &.{ enc.ldp64(3, 0, 2, 0), enc.RET }, .cuts = &.{ 0, 0, 1 } },
+        .{ .name = "load dropped", .old = &.{ enc.ldr64Imm(9, 2, 0), enc.RET }, .new = &.{enc.RET}, .cuts = &.{ 0, 0 } },
+        .{ .name = "store dropped", .old = &.{ enc.str64Imm(9, 2, 0), enc.RET }, .new = &.{enc.RET}, .cuts = &.{ 0, 0 } },
+        .{ .name = "call dropped", .old = &.{ enc.blr(16), enc.RET }, .new = &.{enc.RET}, .cuts = &.{ 0, 0 }, .calls = &.{.{ .pos = 0, .reads = 0, .lost = 0 }} },
+        .{ .name = "loop left", .old = &.{enc.b(0)}, .new = &.{enc.RET}, .cuts = &.{0} },
+        .{ .name = "loop without a cut", .old = &.{ enc.movz(0, 1, 0), enc.b(0) }, .new = &.{ enc.movz(0, 1, 0), enc.RET }, .cuts = &.{ 0, none } },
+        .{ .name = "entry moved", .old = &.{ enc.movz(0, 1, 0), enc.RET }, .new = &.{ enc.movz(0, 2, 0), enc.movz(0, 1, 0), enc.RET }, .cuts = &.{ 1, 2 } },
+        .{ .name = "wrong exit", .old = &.{enc.brk(3)}, .new = &.{enc.brk(4)}, .cuts = &.{0} },
+    }) |c| {
+        errdefer std.debug.print("side condition: {s}\n", .{c.name});
+        const same = proof.Input{ .old = .{ .words = c.old }, .new = .{ .words = c.old }, .returned = returned, .calls = c.calls, .cuts = &.{ 0, 1, 2, 3, 4 } };
+        try proof.prove(std.testing.allocator, same);
+        var in = same;
+        in.new.words = c.new;
+        in.cuts = c.cuts;
+        try std.testing.expect(try refused(in));
+    }
+}
+
+test "peephole check sees a wrong last use and a relocation left behind" {
+    const a = std.testing.allocator;
+    // The claim that word 0 has one reader is false: word 2 reads it too.
+    const old = [_]u32{ enc.mulReg(9, 1, 2), enc.addReg(0, 0, 9), enc.addReg(0, 0, 9), enc.RET };
+    var words = old;
+    var cuts: [old.len]u32 = undefined;
+    const n = try ph.optimize(a, &words, .strict, .{ .last_use = &.{0}, .cuts = &cuts });
+    try std.testing.expectEqual(3, n);
+    try std.testing.expect(try refused(.{ .old = .{ .words = &old }, .new = .{ .words = words[0..n] }, .returned = returned, .cuts = &cuts }));
+
+    const plain = [_]u32{ enc.movReg(1, 1), enc.NOP, enc.NOP, enc.NOP, enc.NOP, enc.RET };
+    const in = proof.Input{
+        .old = .{ .words = &plain, .patches = .{ .fn_ptr = &.{.{ .pos = 1, .rd = 0, .value = 9 }}, .call = &.{.{ .pos = 4, .value = 8 }} } },
+        .new = .{ .words = plain[1..], .patches = .{ .fn_ptr = &.{.{ .pos = 0, .rd = 0, .value = 9 }}, .call = &.{.{ .pos = 3, .value = 8 }} } },
+        .calls = &.{.{ .pos = 4, .reads = 1, .lost = 0x7ffff }},
+        .returned = returned,
+        .cuts = &.{ 0, 0, 1, 2, 3, 4 },
+    };
+    try proof.prove(a, in);
+    for ([_]@import("../../regalloc_check.zig").Patches{
+        .{ .call = in.new.patches.call },
+        .{ .fn_ptr = in.new.patches.fn_ptr },
+        .{ .fn_ptr = &.{.{ .pos = 1, .rd = 0, .value = 9 }}, .call = &.{.{ .pos = 4, .value = 8 }} },
+        .{ .fn_ptr = &.{.{ .pos = 0, .rd = 1, .value = 9 }}, .call = in.new.patches.call },
+        .{ .fn_ptr = &.{.{ .pos = 0, .rd = 0, .value = 8 }}, .call = in.new.patches.call },
+        .{ .fn_ptr = in.new.patches.fn_ptr, .call = &.{.{ .pos = 3, .value = 9 }} },
+    }) |patches| {
+        var bad = in;
+        bad.new.patches = patches;
+        try std.testing.expect(try refused(bad));
+    }
 }
 
 test "peephole integer, shift and explicitly contracted FP words" {

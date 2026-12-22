@@ -45,7 +45,7 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
         return enc.jccRel8(b, a, .ne, back(c, retry));
     }
     try c.read(x.rhs, .rax);
-    if (x.op == .atomic_rmw_sub) try b.appendSlice(a, &.{ 0x48, 0xf7, 0xd8 }); // neg rax
+    if (x.op == .atomic_rmw_sub) try enc.neg64(b, a, .rax);
     if (word and x.op != .atomic_cas) try b.append(a, 0x66);
     switch (x.op) {
         .atomic_store => return b.appendSlice(a, &.{ rex, if (byte) 0x88 else 0x89, 0x02 }),
