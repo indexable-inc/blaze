@@ -507,12 +507,12 @@ pub const Queue = struct {
         const foreign_abi = if (abi == .empty) null else self.follows(abi);
         if (abi != .empty and foreign_abi == null) {
             if (!std.mem.eql(u8, q.text(abi), "llvm-intrinsic")) return error.GapAbi;
-            self.out.fault = try std.fmt.allocPrint(self.a, "GapVendorIntrinsic {s}", .{try adapters.linkName(self.a, q, f.def)});
+            self.out.fault = try std.fmt.allocPrint(self.a, "GapVendorIntrinsic {s}", .{try adapters.linkName(q, f.def)});
             return error.GapVendorIntrinsic;
         }
         var c_sig = sig;
         if (foreign) if (q.parent(f.def)) |owner| if (q.kind(owner) == .foreign_mod and foreign_abi != null and !has(q, owner, "link")) {
-            if (try self.globals.demand(self, try adapters.linkName(self.scratch, q, f.def), depth)) |id| {
+            if (try self.globals.demand(self, try adapters.linkName(q, f.def), depth)) |id| {
                 return self.ids.put(self.a, key, .{ .id = id, .signature = sig });
             }
         };

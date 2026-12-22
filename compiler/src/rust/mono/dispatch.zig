@@ -131,7 +131,7 @@ pub const Dispatch = struct {
         try self.index(queue);
         const q = queue.q;
         const found = self.providers.get(.{
-            .name = try q.symbol(try linkName(queue.scratch, q, d)),
+            .name = try q.symbol(try linkName(q, d)),
             .kind = if (has(q, d, "rustc_std_internal_symbol")) .internal else .exported,
         }) orelse return null;
         if (found.def == Def.none) return error.DuplicateInternalSymbol;
@@ -152,7 +152,7 @@ pub const Dispatch = struct {
         }
         try self.index(queue);
         const wanted: Symbol = replaceable orelse if (self.hooks.get(f.def)) |item| .{ .name = item, .kind = .hook } else .{
-            .name = if (has(q, f.def, "link_name")) try q.symbol(try linkName(queue.scratch, q, f.def)) else q.name(f.def),
+            .name = if (has(q, f.def, "link_name")) try q.symbol(try linkName(q, f.def)) else q.name(f.def),
             .kind = if (has(q, f.def, "rustc_std_internal_symbol")) .internal else .exported,
         };
         const provider = self.providers.get(wanted) orelse self.providers.get(try fallback(queue, wanted)) orelse return switch (wanted.kind) {
@@ -526,7 +526,7 @@ pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32,
 
 /// The import spelling of a foreign item: `library!name` when its block links a framework.
 pub fn importName(a: std.mem.Allocator, q: *items.CrateDatabase.Worker, block: ids.Def, d: ids.Def) ![]const u8 {
-    const name = try linkName(a, q, d);
+    const name = try linkName(q, d);
     if (std.mem.findScalar(u8, name, '!') != null) return error.GapForeignName;
     const framework = try linkedFramework(a, q, block) orelse return name;
     return std.fmt.allocPrint(a, "/System/Library/Frameworks/{0s}.framework/{0s}!{1s}", .{ framework, name });
@@ -568,8 +568,15 @@ fn linkedFramework(a: std.mem.Allocator, q: *items.CrateDatabase.Worker, block: 
     return result;
 }
 
-pub fn linkName(a: std.mem.Allocator, q: *Worker, d: ids.Def) ![]const u8 {
-    return try attributeText(a, q, d, "link_name") orelse q.text(q.name(d));
+pub fn linkName(q: *Worker, d: ids.Def) ![]const u8 {
+    const name = q.db.crates[d.crate].metadata.items[d.index].link_name orelse {
+        // An attribute without a string has no name to give.
+        if (has(q, d, "link_name")) return error.GapForeignName;
+        return q.text(q.name(d));
+    };
+    const text = q.text(name);
+    if (text.len == 0 or text[0] == 1 or std.mem.findScalar(u8, text, 0) != null) return error.GapForeignName;
+    return text;
 }
 
 /// The string of `#[key = "..."]`.
