@@ -61,28 +61,10 @@ pub fn Auto(comptime Q: type) type {
                 if (!flags.has_param and !flags.has_alias) return true;
                 for (s.ts.items(s.env)) |p| if (try s.says(p.term(), goal, 0)) return true;
             }
-            const snap = s.table.snapshot();
-            defer s.table.rollback(snap);
-            var solver = solve.Solver(Q).init(s.q, s.table, s.cache, s.env);
-            solver.ts = s.ts;
-            const found = solver.selectImpl(tr, list) catch |err| return if (err == error.OutOfMemory) err else false;
-            if (found) |inst| {
-                const args = try s.table.resolve(inst.args);
-                if (s.ts.flags(args).has_infer) return false;
-                const imp = try s.q.impl(inst.def);
-                var seen: outlives.Repeats = .{ .ts = s.ts };
-                _ = try seen.visit(imp.trait.?.args);
-                if (seen.sensitive) return false;
-                for (try s.q.predicates(inst.def)) |p| switch (s.ts.get(p)) {
-                    .is_trait => |v| {
-                        if (outlives.indifferent(s.q.langOf(v.trait))) continue;
-                        const inner = try fold.erase(s.ts, try fold.subst(s.ts, v.args, args));
-                        if (v.regions != 0 or !try s.anyway(v.trait, inner, depth)) return false;
-                    },
-                    .const_has_type => {},
-                    else => return false,
-                };
-                return true;
+            switch (try s.chosen(tr, list, depth)) {
+                .impl => return true,
+                .refused => return false,
+                .none => {},
             }
             if (!auto) return false;
             switch (s.ts.get(t)) {
@@ -103,6 +85,33 @@ pub fn Auto(comptime Q: type) type {
             }
         }
 
+        const Chosen = union(enum) { none, refused, impl: struct { def: Def, args: T } };
+        /// The impl for a goal, if it is the same one whatever the lifetimes are.
+        fn chosen(s: S, tr: Def, list: T, depth: usize) !Chosen {
+            const snap = s.table.snapshot();
+            defer s.table.rollback(snap);
+            var solver = solve.Solver(Q).init(s.q, s.table, s.cache, s.env);
+            solver.ts = s.ts;
+            const inst = solver.selectImpl(tr, list) catch |err| return if (err == error.OutOfMemory) err else .refused;
+            const found = inst orelse return .none;
+            const args = try s.table.resolve(found.args);
+            if (s.ts.flags(args).has_infer) return .refused;
+            const imp = try s.q.impl(found.def);
+            var seen: outlives.Repeats = .{ .ts = s.ts };
+            _ = try seen.visit(imp.trait.?.args);
+            if (seen.sensitive) return .refused;
+            for (try s.q.predicates(found.def)) |p| switch (s.ts.get(p)) {
+                .is_trait => |v| {
+                    if (outlives.indifferent(s.q.langOf(v.trait))) continue;
+                    const inner = try fold.erase(s.ts, try fold.subst(s.ts, v.args, args));
+                    if (v.regions != 0 or !try s.anyway(v.trait, inner, depth)) return .refused;
+                },
+                .const_has_type => {},
+                else => return .refused,
+            };
+            return .{ .impl = .{ .def = found.def, .args = args } };
+        }
+
         fn each(s: S, tr: Def, list: T, depth: usize) !bool {
             for (s.ts.items(list)) |arg| if (arg.sort == .ty and !try s.holds(tr, try fold.erase(s.ts, arg.term()), depth)) return false;
             return true;
@@ -118,6 +127,17 @@ pub fn Auto(comptime Q: type) type {
                 for (try s.q.itemBounds(v.def)) |p| if (try s.says(try fold.erase(s.ts, try fold.subst(s.ts, p, args)), goal, 0)) return true;
             }
             for (s.ts.items(s.env)) |p| if (p.term() == goal) return false;
+            if (v.kind == .projection) {
+                const parent = s.q.parent(v.def) orelse return error.MissingProjectionParent;
+                const header = try query.front(s.q, s.ts, parent, v.args);
+                const inst = switch (try s.chosen(parent, header, depth)) {
+                    .impl => |x| x,
+                    .none, .refused => return false,
+                };
+                const item = (try s.q.impl(inst.def)).provides(s.q, v.def) orelse return false;
+                const args = try solve.concat(s.ts, s.ts.items(inst.args), s.ts.items(v.args)[s.ts.items(header).len..]);
+                return s.holds(tr, try fold.erase(s.ts, try fold.subst(s.ts, try s.q.typeOf(item), args)), depth);
+            }
             if (v.kind != .opaque_) return false;
             const owner = query.definer(s.q, v.def) orelse return false;
             if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return false;
