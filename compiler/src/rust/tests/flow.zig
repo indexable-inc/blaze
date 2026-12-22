@@ -995,6 +995,17 @@ test "rust.flow an auto trait can rest on a bound that names no lifetime" {
 }
 
 // Every row was run through rustc.
+test "rust.flow the signature of a closure proves its own bounds" {
+    const n = " fn id<T>(x:&mut T)->&mut T{x} fn d<T,F:FnOnce(&mut T)->&mut T>(f:F){} fn two<T,F:FnOnce(&mut T)->(&mut T,u8)>(f:F){} fn need<'a,T:'a>(x:&'a u8){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>() {d::<T,_>(|x|id(x))}" ++ n, 0 },
+        .{ "fn f<T>() {two::<T,_>(|x|(id(x),1))}" ++ n, 0 },
+        .{ "fn f<T>() {|x:&u8|need::<'_,T>(x);}" ++ n, 0 },
+        .{ "fn f<'a,T>(o:&'a u8) {||need::<'a,T>(o);}" ++ n, 1 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow a signature proves what the arguments of its projections need" {
     const n = " fn need<'a,T:'a>(){} trait Id{type O;} impl<T> Id for T{type O=u8;} trait As<A>{type O;}";
     try sources(false, [_]struct { []const u8, u16 }{
