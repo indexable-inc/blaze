@@ -352,10 +352,11 @@ pub const Queue = struct {
     }
 
     pub fn demand(self: *Queue, key: T, depth: u32) !void {
-        if (self.dispatch.vtables.methods.contains(key)) return;
         if (self.ids.contains(key)) return;
         if (depth > 1024) return error.InstanceDepth;
         const target = try self.dispatch.resolve(self, key);
+        // `resolve` registers an interface's methods when it first meets one of them.
+        if (self.dispatch.vtables.methods.contains(key)) return;
         if (target != key) {
             try self.demand(target, depth);
             if (self.ids.get(target)) |instance| try self.ids.put(self.a, key, instance);
