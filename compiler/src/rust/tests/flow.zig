@@ -892,6 +892,43 @@ test "rust.flow a copy needs the lifetimes that its impl of Copy asks for" {
     });
 }
 
+// Every row was run through rustc, in edition 2024.
+test "rust.flow a live opaque value keeps only the lifetime that it declares" {
+    const r = " struct R{n:i32} trait P{} impl P for i32{} fn h<T>(_:T){} impl R{fn both<'a>(&self,a:&'a i32)->impl P+'a{*a} fn stat(&self)->impl P+'static{1} fn none(&self)->impl P{1}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(r:&mut R,a:&i32) {let t=r.both(a); r.n=3; h(t);}" ++ r, 0 },
+        .{ "fn f(r:&mut R) {let t=r.stat(); r.n=3; h(t);}" ++ r, 0 },
+        .{ "fn f(r:&mut R) {let t=r.none(); r.n=3; h(t);}" ++ r, 506 },
+        .{ "fn f(r:&R) {let mut a=1; let t=r.both(&a); a=3; h(t);}" ++ r, 506 },
+        .{ "fn f() {let mut a=1; let t=g(&a); a=3; h(t);} fn g<T>(t:T)->impl P{1}" ++ r, 506 },
+        .{ "fn f<'b>(b:&'b i32) {let mut a=1; let t=g(&a,b); a=3; h(t);} fn g<'b,T:'b>(t:T,b:&'b i32)->impl P+'b{1}" ++ r, 506 },
+        .{ "fn f(b:&i32) {let mut a=1; let t=g(&a,b); a=3; h(t);} fn g<'b,T>(t:T,b:&'b i32)->impl P+use<'b,T>{1}" ++ r, 506 },
+        .{ "fn f(b:&i32) {let mut a=1; let t=g(b,&a); a=3; h(t);} fn g<'a>(b:&i32,a:&'a i32)->impl P+use<'a>{1}" ++ r, 506 },
+        .{ "fn f(b:&i32) {let mut a=1; let t=g(&a,b); a=3; h(t);} fn g<'a>(b:&i32,a:&'a i32)->impl P+use<'a>{1}" ++ r, 0 },
+        .{ "fn f<'s>(s:&'s i32)->i32 {match (H{s}).o() {O::S(t)=>{h(t); 1},_=>0}} enum O<T>{S(T),N} struct H<'s>{s:&'s i32} impl<'s> H<'s>{fn o(&self)->O<impl P+'s>{O::S(*self.s)}}" ++ r, 0 },
+        .{ "fn f<'s>(s:&'s i32)->i32 {let t=(H{s:&v()}).o(); h(t); 1} fn v()->i32{1} struct H<'s>{s:&'s i32} impl<'s> H<'s>{fn o(&self)->impl P+'s{*self.s}}" ++ r, 716 },
+        .{ "fn f<'s>(s:&'s i32)->i32 {let t=(H{s}).o(); h(t); 1} struct H<'s>{s:&'s i32} impl<'s> H<'s>{fn o(&self)->impl P+'s{*self.s}}" ++ r, 0 },
+    });
+}
+
+// Every row was run through rustc.
+test "rust.flow a closure hands a lifetime that a generic type owes to the body around it" {
+    const n = " struct N<'a,K>(&'a K); impl<'a,K> N<'a,K>{fn kv(&self)->&'a K{self.0}} fn go<X,R,F:Fn(&X)->R>(x:&X,f:F)->R{f(x)} fn keep<T:'static>(_:&T){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,K>(n:&N<'a,K>)->&'a K {go(n,|x| x.kv())}" ++ n, 0 },
+        .{ "fn f<'a,K>(n:&N<'a,K>)->&'a K {go(n,|x| go(x,|y| y.kv()))}" ++ n, 0 },
+        .{ "fn f<'a,K:It>(n:&N<'a,K::O>)->&'a K::O {go(n,|x| x.kv())} trait It{type O;}" ++ n, 0 },
+        .{ "fn f<K:It+'static>(k:&K::O) {go(k,|x| keep(x))} trait It{type O;}" ++ n, 0 },
+        .{ "fn f<K:It>(k:&K::O) where K::O:'static {go(k,|x| keep(x))} trait It{type O;}" ++ n, 0 },
+        .{ "fn f<'a,T,F:FnMut(&'a T)->i32>(s:&'a [T],mut f:F)->bool {by(s,|k| f(k))} fn by<'a,T,F:FnMut(&'a T)->i32>(s:&'a [T],mut f:F)->bool{f(&s[0])==0} fn m(x:&[(i32,i32)])->bool{f(x,|p| p.0)}" ++ n, 0 },
+        .{ "fn f<'a,T,F:FnMut(&'a T)>(s:&'a T,mut f:F) {let mut g=|k| f(k); g(s)}" ++ n, 0 },
+        .{ "fn f<K:'static>(k:&K) {go(k,|x| keep(x))}" ++ n, 0 },
+        .{ "fn f<K>(k:&K) {go(k,|x| keep(x))}" ++ n, 1 },
+        .{ "fn f<K>(k:&K) {go(k,|x| go(x,|y| keep(y)))}" ++ n, 1 },
+        .{ "fn f<K:It>(k:&K::O) {go(k,|x| keep(x))} trait It{type O;}" ++ n, 1 },
+    });
+}
+
 // Every row was run through rustc.
 test "rust.flow a temporary lives as long as the bindings that the source extends it to" {
     const own = " struct Own(i32); impl D for Own{fn release(&mut self){}} fn g()->Own{Own(1)}";

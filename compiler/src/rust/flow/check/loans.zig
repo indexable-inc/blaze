@@ -666,6 +666,7 @@ fn Analysis(comptime Q: type) type {
             if (i == s.c.rigid.items.len) return .static;
             if (s.c.rigid.items[i].node == constrain.unknown) return null;
             if (i < s.c.shared) return .{ .shared = @intCast(i) };
+            if (s.c.rigid.items[i].subject) |t| return .{ .subject = t };
             return if (i >= own.start and i < own.start + own.len) .{ .hidden = @intCast(i - own.start) } else null;
         }
 
