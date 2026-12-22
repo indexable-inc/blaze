@@ -59,7 +59,13 @@ const Walk = struct {
         return w.c.ast(w.at.buffer);
     }
     fn key(w: *Walk, tok: Token, space: Space) Key {
-        return .{ .name = w.c.symbol(w.at, tok), .context = w.c.view(w.at.buffer).tokens.context(@backingInt(tok)), .space = space };
+        const ctx = w.c.view(w.at.buffer).tokens.context(@backingInt(tok));
+        return .{ .name = w.c.symbol(w.at, tok), .context = if (space == .macro) w.macroContext(ctx) else ctx, .space = space };
+    }
+    // Mixed-site hygiene resolves nested macro calls at the invocation,
+    // including recursive calls and helpers declared after the definition.
+    fn macroContext(w: *Walk, ctx: ids.Context) ids.Context {
+        return if (collect.opaqueMark(w.c, collect.definition(w.c, ctx))) ctx else .root;
     }
     // A local macro can capture locals visible where it was declared.
     // Walk back through definition contexts and exclude later shadows.
@@ -73,7 +79,7 @@ const Walk = struct {
                 id = w.stack.items[i].prev;
             }
             const site = collect.localSite(w.c, k.context) orelse return null;
-            var macro = w.heads.get(.{ .space = .macro, .name = site.name, .context = site.context });
+            var macro = w.heads.get(.{ .space = .macro, .name = site.name, .context = w.macroContext(site.context) });
             while (macro) |i| {
                 if (i < limit and w.stack.items[i].res.def == site.def) {
                     limit = i;

@@ -190,7 +190,13 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
             \\macro_rules! forward { ()=>{pick![$]} }
             \\const TOKENS:[usize;3]=[forward!(),pick![($)],pick![other]];
             \\macro_rules! member { () => {fn get()->u32{5}} }
-            \\fn build() {struct Local; impl Local { member!(); } }
+            \\fn build() {
+            \\    struct Local; impl Local { member!(); }
+            \\    macro_rules! recurse {()=>{recurse!(done)}; (done)=>{42}}
+            \\    macro_rules! use_later {()=>{later!()}}
+            \\    macro_rules! later {()=>{43}}
+            \\    let pair=(recurse!(),use_later!());
+            \\}
             \\macro_rules! member { (later) => {} }
             \\mod helpers;
             \\mod nested {
