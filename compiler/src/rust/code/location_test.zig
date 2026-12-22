@@ -168,10 +168,11 @@ test "rust.code caller location follows direct calls, tracked callers and functi
         const sites = [_]lower.constants.Site{ .{ .crate = 0, .origin = direct_body.blocks[0].origin }, definition };
         const marks = [_]u64{ 0x1111_0000_0000, 0x2222_0000_0000 };
         for (sites, marks) |site, mark| {
-            const offset = try module.addAlignedRodata(a, std.mem.asBytes(&mark), 8);
-            try pool.locate(site, .{ .offset = offset, .len = 8, .alignment = 8 });
+            const image = try pool.plain(std.mem.asBytes(&mark), 8);
+            try pool.place(image, false);
+            try pool.locate(site, image);
         }
-        const other = lower.constants.Data{ .offset = 0, .len = 1, .alignment = 1 };
+        const other = try pool.plain(&.{0}, 1);
         try t.expectError(error.DuplicateLocation, pool.locate(definition, other));
         opts.location = true;
         try t.expect(!try calls.needsLocation(ts, &leaf_body, opts, entry));

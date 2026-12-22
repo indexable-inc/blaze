@@ -57,7 +57,7 @@ pub const Frame = struct {
     const Array = struct {
         elem: ty.Ty,
         len: u64,
-        stride: u8,
+        stride: u64,
         shape: Shape,
 
         fn at(arr: Array, mem: *memory.Memory, base: Pointer, index: u64) !Slot {
@@ -69,10 +69,12 @@ pub const Frame = struct {
     pub fn array(self: *Frame, t: ty.Ty) !Array {
         if (self.ts.tag(t) != .array) return error.GapArrayType;
         const arr = self.ts.get(t).array;
-        const elem = try Int.storage(self.ts, arr.elem);
-        const len = try arrays.length(self.ts, arr.len);
-        const info = try layout.array(layout.primitive(self.ts.get(arr.elem).prim), len);
-        return .{ .elem = arr.elem, .len = len, .stride = elem.bytes, .shape = .{ .elements = len, .size = info.size, .alignment = info.alignment } };
+        return self.elementsOf(arr.elem, try arrays.length(self.ts, arr.len));
+    }
+    fn elementsOf(self: *Frame, t: ty.Ty, len: u64) anyerror!Array {
+        const elem = try self.shape(t);
+        const info = try layout.array(.{ .size = elem.size, .alignment = elem.alignment }, len);
+        return .{ .elem = t, .len = len, .stride = elem.size, .shape = .{ .elements = len *| @max(1, elem.elements), .size = info.size, .alignment = info.alignment } };
     }
 
     pub fn charge(self: *Frame, len: u64) !void {
@@ -94,7 +96,7 @@ pub const Frame = struct {
             else => return error.GapPointerType,
         };
         if (slices.fat(self.ts, self.table, t)) return elem;
-        if ((self.ts.tag(elem) == .tuple and elem != ty.Ty.unit) or self.ts.tag(elem) == .adt) {
+        if ((self.ts.tag(elem) == .tuple and elem != ty.Ty.unit) or records.nominal(self.ts, elem)) {
             try @import("places.zig").thinWith(self.ts, t, self.table);
             return elem;
         }
@@ -111,7 +113,7 @@ pub const Frame = struct {
     }
 
     pub fn shape(self: *Frame, t: ty.Ty) !Shape {
-        if (self.ts.tag(t) == .adt) {
+        if (records.nominal(self.ts, t)) {
             const rec = try records.lookup(self.table, t);
             if (rec.emptyRecord()) return .{ .size = 0, .alignment = rec.info.alignment };
             if (rec.enumeration) |e| return .{ .size = e.info.size, .alignment = e.info.alignment };
@@ -156,10 +158,7 @@ pub const Frame = struct {
     fn sequence(self: *Frame, s: Slot) !Array {
         if (self.ts.tag(s.t) == .slice) {
             const len = s.len orelse return error.InvalidSlice;
-            const t = self.ts.get(s.t).slice.elem;
-            const elem = try Int.storage(self.ts, t);
-            const info = try layout.array(layout.primitive(self.ts.get(t).prim), len);
-            return .{ .elem = t, .len = len, .stride = elem.bytes, .shape = .{ .elements = len, .size = info.size, .alignment = info.alignment } };
+            return self.elementsOf(self.ts.get(s.t).slice.elem, len);
         }
         return self.array(s.t);
     }
@@ -177,7 +176,7 @@ pub const Frame = struct {
                 slot.address = try self.mem.readPointer(slot.address, 8);
             },
             .field => |f| {
-                if (self.ts.tag(slot.t) == .adt) {
+                if (records.nominal(self.ts, slot.t)) {
                     const rec = try records.lookup(self.table, slot.t);
                     if (rec.enumeration) |e| {
                         slot.address = try self.mem.offset(slot.address, @intCast(try e.fieldOffset(slot.variant, f)));
@@ -214,7 +213,7 @@ pub const Frame = struct {
                 if (sub.to > arr.len) return error.OutOfBounds;
                 const end = if (sub.from_end) arr.len - sub.to else sub.to;
                 if (sub.from > end) return error.OutOfBounds;
-                slot.address = try self.mem.offset(slot.address, @as(i64, sub.from) * arr.stride);
+                slot.address = try self.mem.offset(slot.address, @as(i64, sub.from) * @as(i64, @intCast(arr.stride)));
                 slot.len = end - sub.from;
             },
             .downcast => |index| {
@@ -262,10 +261,16 @@ pub const Frame = struct {
         }
     }
 
-    pub fn pointerOperand(self: *Frame, op: graph.Operand) !Slot {
+    pub fn pointerOperand(self: *Frame, op: graph.Operand) anyerror!Slot {
         const s = switch (op) {
             .copy, .move => |p| try self.place(p),
-            .constant => return error.GapPointerConstant,
+            .constant => |c| held: {
+                const s = try self.shape(c.ty);
+                try self.charge(1);
+                const held: Slot = .{ .address = try self.mem.alloc(self.a, s.size, s.alignment), .t = c.ty };
+                try self.assign(held, .{ .use = op });
+                break :held held;
+            },
         };
         _ = try self.pointee(s.t);
         return s;
@@ -286,7 +291,8 @@ pub const Frame = struct {
                 },
                 .constant => |c| {
                     if (c.value == .static or c.value == .bytes) return self.loaded.assign(self, dst, c);
-                    if (self.ts.tag(dst.t) == .adt and (try records.lookup(self.table, dst.t)).emptyRecord()) {
+                    if (self.ts.tag(dst.t) != .prim and try constants.find(self.loaded.pool, c) != null) return self.loaded.assign(self, dst, c);
+                    if (records.nominal(self.ts, dst.t) and (try records.lookup(self.table, dst.t)).emptyRecord()) {
                         if (c.ty != dst.t or c.value != .zero_sized) return error.InvalidRecord;
                         return;
                     }
@@ -382,6 +388,14 @@ pub const Frame = struct {
                 const arr = try self.array(dst.t);
                 if (try arrays.length(self.ts, rep.len) != arr.len) return error.InvalidArrayLength;
                 try self.charge(arr.len);
+                if (self.ts.tag(arr.elem) != .prim) {
+                    if (arr.len == 0) return;
+                    const first = try arr.at(self.mem, dst.address, 0);
+                    if (rep.value == .constant and rep.value.constant.ty != first.t) return error.InvalidArrayElement;
+                    try self.assign(first, .{ .use = rep.value });
+                    for (1..arr.len) |i| try self.mem.copy((try arr.at(self.mem, dst.address, i)).address, first.address, arr.stride, 1, true);
+                    return;
+                }
                 const val = try self.operand(rep.value);
                 if (val.t != arr.elem) return error.InvalidArrayElement;
                 for (0..arr.len) |i| try self.write(try arr.at(self.mem, dst.address, i), val.bits);
@@ -390,7 +404,7 @@ pub const Frame = struct {
             .discriminant => |src| try self.write(dst, try enums.evalDiscriminant(self, try self.place(src))),
             .aggregate => |ag| {
                 if (ag.kind == .tuple) return records.evalTuple(self, dst, ag.fields);
-                if (ag.kind == .adt) return records.evalAggregate(self, dst, ag);
+                if (ag.kind == .adt or ag.kind == .closure) return records.evalAggregate(self, dst, ag);
                 if (ag.kind == .raw_ptr) return slices.evalRaw(self, dst, ag);
                 if (ag.kind != .array) return error.GapAggregate;
                 const arr = try self.array(dst.t);
@@ -398,6 +412,17 @@ pub const Frame = struct {
                 const fields = try range(graph.Operand, self.body.operands, ag.fields);
                 if (fields.len != arr.len) return error.InvalidArrayLength;
                 try self.charge(arr.len);
+                if (self.ts.tag(arr.elem) != .prim) {
+                    const types = try self.a.alloc(ty.Ty, fields.len);
+                    defer self.a.free(types);
+                    const offsets = try self.a.alloc(u64, fields.len);
+                    defer self.a.free(offsets);
+                    for (types, offsets, 0..) |*t, *off, i| {
+                        t.* = arr.elem;
+                        off.* = i * arr.stride;
+                    }
+                    return records.evalFields(self, dst, ag.fields, types, offsets);
+                }
                 // A later operand may read the first destination element.
                 try self.elements.resize(self.a, fields.len);
                 for (fields, self.elements.items) |op, *bits| {
@@ -596,14 +621,69 @@ pub fn evalProgram(a: A, ts: ty.Types, body: *const graph.Body, args: []const u1
 }
 
 pub const Options = struct { source: ?Source = null, instances: ?*const @import("abi.zig").Instances = null, varargs: ?[]const Value = null, intrinsics: ?*const @import("intrinsics.zig").Table = null, checks: ?@import("calls.zig").Checks = null, vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, drops: ?*const dispatch.Table = null };
+/// Call a function whose arguments and result are scalars.
 pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, opts: Options) !u128 {
+    return (try start(a, ts, body, args, bodies, fuel, opts, null)).bits;
+}
+/// Evaluate the body of a constant or static, and keep its memory in `pool`.
+pub fn image(a: A, ts: ty.Types, body: *const graph.Body, bodies: *const Bodies, fuel: u64, opts: Options, pool: *constants.Pool) !constants.ImageId {
+    return (try start(a, ts, body, &.{}, bodies, fuel, opts, pool)).image;
+}
+/// The value that a type spells out: numbers at the leaves, and an enum starts with its variant.
+pub fn tree(a: A, ts: ty.Types, pool: *const constants.Pool, table: *const records.Table, value: constants.Value) !ty.Term {
+    var mem: memory.Memory = .{};
+    defer mem.deinit(a);
+    var vtables: virtual.Loaded = .{ .registry = null };
+    var functions: dispatch.Functions = .{};
+    var loaded: constants.Loaded = .{ .pool = pool };
+    defer loaded.deinit(a);
+    var fuel: u64 = std.math.maxInt(u64);
+    var frame: Frame = .{ .a = a, .ts = ts, .body = undefined, .locals = &.{}, .fuel = &fuel, .mem = &mem, .table = table, .loaded = &loaded, .vtables = &vtables, .drops = null, .checks = null, .functions = &functions };
+    return leaf(&frame, .{ .address = try loaded.load(&frame, value.image), .t = value.t });
+}
+fn number(ts: ty.Types, t: ty.Ty, bits: u128) !ty.Term {
+    return ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } });
+}
+fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
+    const ts = frame.ts;
+    var out: std.ArrayList(ty.Arg) = .empty;
+    defer out.deinit(frame.a);
+    switch (ts.get(s.t)) {
+        .prim => return number(ts, s.t, try frame.read(s)),
+        .array => |arr| {
+            const n = try arrays.length(ts, arr.len);
+            const step = if (n == 0) 0 else (try frame.shape(arr.elem)).size;
+            for (0..std.math.cast(usize, n) orelse return error.GapStructuralConstant) |i|
+                try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = arr.elem, .address = try frame.mem.offset(s.address, @intCast(i * step)) })));
+        },
+        .tuple, .adt => if (s.t != ty.Ty.unit) {
+            const rec = try records.lookup(frame.table, s.t);
+            if (rec.overlay) return error.GapStructuralUnion;
+            var fields = rec.fields;
+            var offsets = rec.info.offsets;
+            if (rec.enumeration) |e| {
+                const variant = try @import("enums.zig").evalDiscriminant(frame, s);
+                if (variant >= e.variants.len) return error.InvalidDiscriminant;
+                try out.append(frame.a, .of(.const_, try number(ts, ty.Ty.prim(.u32), variant)));
+                fields = e.variants[@intCast(variant)];
+                offsets = if (fields.len == 0) &.{} else e.info.variants[@intCast(variant)].offsets;
+            }
+            for (fields, offsets) |t, off| try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = t, .address = try frame.mem.offset(s.address, @intCast(off)) })));
+        },
+        .ref => return error.GapStructuralReference,
+        else => return error.GapStructuralConstant,
+    }
+    return ts.make(.{ .ct_tree = .{ .ty = s.t, .fields = try ts.list(out.items) } });
+}
+
+const Result = union(enum) { bits: u128, image: constants.ImageId };
+fn start(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, opts: Options, into: ?*constants.Pool) !Result {
     var vtables: virtual.Loaded = .{ .registry = opts.vtables };
     defer vtables.deinit(a);
     var functions: dispatch.Functions = .{};
     defer functions.deinit(a);
     var loaded: constants.Loaded = .{ .pool = opts.pool };
-    defer loaded.pointers.deinit(a);
-    defer loaded.threads.deinit(a);
+    defer loaded.deinit(a);
     var remaining = fuel;
     var mem: memory.Memory = .{};
     defer mem.deinit(a);
@@ -627,5 +707,6 @@ pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, 
     }
     try frame.run(&remaining, bodies, 0);
     const ret = try frame.place(.of(.ret));
-    return if ((try frame.shape(ret.t)).size == 0) 0 else frame.read(ret);
+    if (into) |pool| return .{ .image = try loaded.capture(&frame, pool, ret.address.id) };
+    return .{ .bits = if ((try frame.shape(ret.t)).size == 0) 0 else try frame.read(ret) };
 }
