@@ -300,6 +300,7 @@ pub const LangItem = enum {
     format_argument,
     panic,
     panic_fmt,
+    panic_display,
     panic_nounwind,
     panic_bounds_check,
     panic_misaligned_pointer_dereference,

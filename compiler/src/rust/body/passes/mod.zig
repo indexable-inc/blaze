@@ -247,6 +247,18 @@ pub fn constParts(a: A, b: *const hir.Body, const_body: bool) !?[]const bool {
     return parts;
 }
 
+/// A constant can show only a `&str` when it panics.
+fn panicsWithOther(c: anytype, t: *const typed.Typed, n: hir.Node) !bool {
+    if (comptime !@hasField(@TypeOf(c.*), "table")) return false;
+    if (n != .call) return false;
+    const callee = c.ts.get(adjusted(t, n.call.callee));
+    if (callee != .fn_def) return false;
+    const shows = c.q.lang(.panic_display) orelse return false;
+    if (callee.fn_def.def != shows) return false;
+    const shown = c.ts.get(c.ts.items(callee.fn_def.args)[0].term());
+    return shown != .ref or shown.ref.ty != ty.Term.prim(.str);
+}
+
 fn constCall(c: anytype, resolution: typed.Resolution) !bool {
     if (comptime !@hasField(@TypeOf(c.*), "table")) return false;
     if (resolution != .item) return false;
@@ -295,7 +307,7 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
         if (try signature(ts, q, t, n, i)) |sig| switch (sig.constness) {
             .not => if (!try constCall(c, t.resolution[i])) return fault,
             .maybe => return error.ConditionalConst,
-            .const_ => {},
+            .const_ => if (try panicsWithOther(c, t, n)) return fault,
         };
         switch (n) {
             .closure => {},
