@@ -54,6 +54,30 @@ pub const Checks = struct {
         };
     }
 };
+/// The names of C's convention. On every target here `system` is another name for it.
+pub const Foreign = struct {
+    c: Symbol,
+    system: Symbol,
+    /// A panic may leave through these.
+    c_unwind: Symbol,
+    system_unwind: Symbol,
+    const Symbol = @import("../ids.zig").Symbol;
+
+    pub fn init(from: anytype, comptime intern: @EnumLiteral()) !Foreign {
+        const f = @field(@TypeOf(from.*), @tagName(intern));
+        return .{ .c = try f(from, "C"), .system = try f(from, "system"), .c_unwind = try f(from, "C-unwind"), .system_unwind = try f(from, "system-unwind") };
+    }
+    pub fn only(c: Symbol) Foreign {
+        return .{ .c = c, .system = c, .c_unwind = c, .system_unwind = c };
+    }
+    pub fn has(f: Foreign, abi: Symbol) bool {
+        return f.holds(abi) or abi == f.c_unwind or abi == f.system_unwind;
+    }
+    /// A panic that reaches the end of such a function ends the program.
+    pub fn holds(f: Foreign, abi: Symbol) bool {
+        return abi == f.c or abi == f.system;
+    }
+};
 pub const Options = struct {
     checks: ?Checks = null,
     assertions: ?*const @import("dispatch.zig").Assertions = null,
@@ -62,7 +86,7 @@ pub const Options = struct {
     pool: ?*const lower.constants.Pool = null,
     records: ?*const records_api.Table = null,
     instances: ?*const Instances = null,
-    c_abi: ?@import("../ids.zig").Symbol = null,
+    c_abi: ?Foreign = null,
     routines: ?*const soft.Routines = null,
     intrinsics: ?*const @import("intrinsics.zig").Table = null,
     unwinding: @import("unwind.zig").Runtime = .{},

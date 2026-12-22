@@ -128,6 +128,24 @@ pub const all = [_]Program{
     \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
     \\}
     },
+    .{ .name = "raw_compare", .body =
+    \\trait Speak { fn id(&self) -> u8; }
+    \\impl Speak for u8 { fn id(&self) -> u8 { *self } }
+    \\fn same<T: ?Sized>(a: *const T, b: *const T) -> i32 { (a == b) as i32 * 2 + (a != b) as i32 }
+    \\fn run() -> i32 {
+    \\    let mut a = [1u8, 2, 3];
+    \\    let end = a.as_ptr().wrapping_add(3);
+    \\    let mut p = a.as_ptr();
+    \\    let mut n = 0;
+    \\    while p < end { n += 1; p = p.wrapping_add(1); }
+    \\    let m = a.as_mut_ptr();
+    \\    let one: *const [u8] = &a[..1];
+    \\    let two: *const [u8] = &a[..2];
+    \\    let s: *const dyn Speak = &a[0];
+    \\    n + 4 * same(one, two) + 16 * same(m as *const u8, one as *const u8) + 64 * same(s, s) / 2
+    \\        + ((one < two) as i32 + (two > one) as i32 + (m >= m) as i32 + (one >= two) as i32) * 8
+    \\}
+    },
     .{ .name = "caller_generic", .body =
     \\use core::panic::Location;
     \\#[track_caller] fn item(x: u32) -> u32 { let l = Location::caller(); x ^ l.line().wrapping_mul(31) ^ l.column() }
@@ -519,6 +537,7 @@ pub const all = [_]Program{
     \\    (h ^ (a as i32) << 3 ^ b as i32) & 127
     \\}
     },
+    // The library's personality reads our tables, the system's unwinder walks our frames.
     .{ .name = "wide_floats", .body =
     \\extern "C" fn pass(a: f128, b: f64, c: f128) -> f128 { a - c * b as f128 }
     \\fn mix(h: u64, x: u64) -> u64 { (h ^ x).wrapping_mul(0x100000001b3) }

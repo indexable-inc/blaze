@@ -1683,7 +1683,13 @@ pub fn Constraints(comptime Q: type) type {
                 .cast => |v| try s.cast(v.kind, try s.operand(v.value), into),
                 inline .binary, .checked, .unchecked => |v| {
                     const left = try s.operand(v.lhs);
-                    _ = try s.operand(v.rhs);
+                    const right = try s.operand(v.rhs);
+                    // Compared pointers have one type in common.
+                    if (s.ts.tag(left) == .ptr and s.ts.tag(right) == .ptr and !try s.quiet(left)) {
+                        const common = try s.land(try s.erase(left), .fresh);
+                        try s.sub(left, common);
+                        try s.sub(right, common);
+                    }
                     if (!try s.quiet(into)) try s.sub(left, into);
                 },
                 .unary => |v| {

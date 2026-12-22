@@ -74,7 +74,7 @@ pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @i
     try @import("../../codegen/macho.zig").writeExecutableFile(tmp, io, linked, image, entry, "fixture");
     const ours = try Runner.fixture(tmp, io, &.{linked});
     match(oracle, ours) catch |err| {
-        std.log.err("rustc's program: {f}, ours: {f}\n{s}", .{ oracle.term, ours.term, ours.stderr });
+        std.log.err("{t}: rustc's {f}, ours {f}\n--- rustc's stdout, stderr\n{s}\n{s}\n--- ours\n{s}\n{s}", .{ err, oracle.term, ours.term, oracle.stdout, oracle.stderr, ours.stdout, ours.stderr });
         return err;
     };
 }
