@@ -127,7 +127,7 @@ pub const Spot = struct {
 };
 
 pub const Crate = struct {
-    pub const unsaved = .{ "scratch", "work", "files", "reader" };
+    pub const unsaved = .{ "scratch", "work", "files", "reader", "raw" };
     /// Other crates point to it.
     pub const pointed = .{"table"};
     a: A,
@@ -143,6 +143,8 @@ pub const Crate = struct {
     bytes: usize = 0,
     /// Names the text of the files that macros read inside another macro's arguments. No buffer shows that text.
     included: [32]u8 = @splat(0),
+    /// Files whose very text an `include` macro gave.
+    raw: List(Str) = .empty,
     total: usize = 0,
     resolved: usize = 0,
     buffers: List(defs.Source) = .empty,
@@ -160,6 +162,8 @@ pub const Crate = struct {
     builtins: builtin.State = .{},
     direct: Map(ids.Span, Def) = .empty,
     outputs: Map(Place, Place) = .empty,
+    /// The keys of `outputs`. Nearly every node is asked about, and hardly any has one.
+    called: defs.Inactive = .empty,
     /// The attributes of an item that a macro replaced and that had derives, with every `cfg_attr` replaced by what it gave.
     replaced: Map(Place, []const Place) = .empty,
     provided: Map(Place, *const Proc) = .empty,
@@ -418,7 +422,7 @@ pub const Crate = struct {
         }
     }
     pub fn output(c: *const Crate, p: Place) ?Place {
-        return c.outputs.get(p);
+        return if (c.called.contains(p)) c.outputs.get(p) else null;
     }
     pub fn expansion(c: *const Crate, p: Place) ?ids.Buffer {
         return (c.output(p) orelse return null).buffer;
@@ -673,7 +677,10 @@ pub const Crate = struct {
         try c.owners.addBuffer(c.work, kept.capacity());
         c.bytes += src.len;
         for (kept.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
-        if (from == .call) try c.outputs.put(c.work, from.call, p);
+        if (from == .call) {
+            try c.outputs.put(c.work, from.call, p);
+            try c.called.put(c.a, from.call, {});
+        }
         return p;
     }
     /// Leave the lane: what later stages read moves to `c.a` at its exact size.

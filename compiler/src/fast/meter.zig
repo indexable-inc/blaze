@@ -52,6 +52,22 @@ pub const Work = packed struct(u64) {
         } };
     }
 
+    /// Whether it waits for something other than a core. Null where the system does not say.
+    pub fn blocked(w: Work) ?bool {
+        if (os != .macos) return null;
+        var info: counters.ThreadInfo = .{};
+        if (counters.proc_pidinfo(std.c.getpid(), counters.thread_info, w.thread, &info, @sizeOf(@TypeOf(info))) <= 0) return null;
+        return info.state != counters.running;
+    }
+
+    /// The processor time of the calling thread.
+    pub fn time() u64 {
+        if (os == .windows) return 0;
+        var t: std.posix.timespec = undefined;
+        if (std.posix.errno(std.posix.system.clock_gettime(.THREAD_CPUTIME_ID, &t)) != .SUCCESS) return 0;
+        return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
+    }
+
     pub fn done(w: Work) u64 {
         switch (os) {
             .macos => {

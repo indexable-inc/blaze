@@ -419,8 +419,8 @@ test "rust.flow callable parameters take one argument tuple" {
         .{ "fn f<F:FnMut()->i32>(g:F)->i32 {g()}", 596 },
         .{ " fn f(mut v:V) {v[0].m()} struct V(Sv); struct Sv{n:i32} impl Sv{fn m(&mut self){self.n=1;}} #[lang=\"index\"] trait Ix<I>{type Output; fn index(&self,i:I)->&Self::Output;} #[lang=\"index_mut\"] trait Im<I>:Ix<I>{fn index_mut(&mut self,i:I)->&mut Self::Output;} impl Ix<usize> for V{type Output=Sv; fn index(&self,_:usize)->&Sv{&self.0}}", 596 },
         .{ " fn f()->usize {builtin # offset_of(R,b.1)} struct R{a:u8,b:(u8,i64)} #[rustc_intrinsic] #[lang=\"offset_of\"] const fn at<T>(v:u32,f:u32)->usize;", 0 },
-        .{ " fn f<'a>(x:&'a u8)->usize {builtin # offset_of(R<'a>,b)} struct R<'a>{a:u8,b:&'a u8} #[rustc_intrinsic] #[lang=\"offset_of\"] const fn at<T>(v:u32,f:u32)->usize;", 0 },
         .{ " fn f<'v>()->usize {builtin # offset_of(R<'v>,b)} struct R<'v>{a:&'v u8,b:u8} #[rustc_intrinsic] #[lang=\"offset_of\"] const fn at<T>(v:u32,f:u32)->usize;", 0 },
+        .{ " fn f<'a>(x:&'a u8)->usize {builtin # offset_of(R<'a>,b)} struct R<'a>{a:u8,b:&'a u8} #[rustc_intrinsic] #[lang=\"offset_of\"] const fn at<T>(v:u32,f:u32)->usize;", 0 },
         .{ "fn f(s:&mut (i32,(i32,i32)))->i32 {let mut k=||{s.1.0=1;}; s.1.1=2; k(); s.1.1}", 0 },
         .{ "fn f(s:&mut (i32,(i32,i32)))->i32 {let mut k=||{s.1.0=1;}; s.1.0=2; k(); s.1.0}", 506 },
         .{ " fn f<'a>(mut p:P<&'a mut i32>) {g(*p)} fn g(_:&mut i32) {} #[lang=\"deref_mut\"] trait M:Deref{fn deref_mut(&mut self)->&mut Self::Target;} struct P<T>(T); impl<T> Deref for P<T>{type Target=T; fn deref(&self)->&T{&self.0}}", 596 },
@@ -874,6 +874,28 @@ test "rust.flow a loan holds while a live local has it" {
     });
 }
 
+test "rust.flow a body with more loans than one batch takes has the first conflict of all" {
+    // What rustc 1.102 says of each.
+    @setEvalBranchQuota(20_000);
+    const one = " {let n=&mut x; *n=2; look(&y);}";
+    const many = comptime many: {
+        var text: []const u8 = "";
+        for (0..100) |_| text = text ++ one;
+        break :many text;
+    };
+    const items = " fn look<T>(x:&T){} struct P(u8); impl P{fn put(&mut self,x:u8){} fn get(&self)->u8{self.0}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(){let mut x=1u8; let y=2u8;" ++ many ++ " x=3;}" ++ items, 0 },
+        .{ "fn f(){let mut x=1u8; let mut y=2u8; let r=&y;" ++ many ++ " y=3; look(r);}" ++ items, 506 },
+        .{ "fn f(){let mut x=1u8; let y=2u8;" ++ many ++ " let r=&mut x; let s=&x; look(r); look(s);}" ++ items, 502 },
+        // A two-phase loan of the last batch and what holds one of the first.
+        .{ "fn f(){let mut x=1u8; let y=2u8; let mut p=P(1); let r=&p;" ++ many ++ " p.put(1); look(r);}" ++ items, 502 },
+        .{ "fn f(){let mut x=1u8; let y=2u8; let mut p=P(1); let r=&p;" ++ many ++ " look(r); p.put(p.get());}" ++ items, 0 },
+        // The later batch has the earlier conflict, and the other way around.
+        .{ "fn f(){let mut x=1u8; let mut y=2u8; let r=&y;" ++ many ++ " let s=&mut x; let u=&mut x; look(s); look(u); y=3; look(r);}" ++ items, 499 },
+        .{ "fn f(){let mut x=1u8; let mut y=2u8; let r=&y;" ++ many ++ " y=3; look(r); let s=&mut x; let u=&mut x; look(s); look(u);}" ++ items, 506 },
+    });
+}
 test "rust.flow a closure follows references and a cast borrows again" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f(r:&mut i32)->i32 {let a=r as &mut i32; *a=1; *r}", 0 },
@@ -1503,6 +1525,10 @@ test "rust.flow an object can be coerced to itself, and a wrapper goes through i
         .{ "fn f<'a,G>(o:&'a dyn Q<G>,g:G)->E<'a,G> {E(g,o)} trait Q<G>{} struct E<'a,G:'a>(G,&'a dyn Q<G>);", 0 },
         .{ "fn f<'a,'b>(o:&'b (dyn U+'a))->&'b (dyn U+'static) {o} trait U:V{} trait V:'static{}", 0 },
         .{ "fn f<'a,'b,'l>(o:&'b (dyn L<'l>+'a))->&'b (dyn L<'l>+'l) {o} trait L<'l>:'l{}", 0 },
+        // A body that writes such an object owes it.
+        .{ "fn f<'a>(x:&'a u8) {let o:P<dyn U+'a>;} struct P<T:?S>(*const T); trait U:'static{}", 1 },
+        .{ "fn f<'a>(x:&'a u8) {let o:P<dyn U+'_>;} struct P<T:?S>(*const T); trait U:'static{}", 0 },
+        .{ "fn f<'a>(x:&'a u8) {let o:P<dyn M+'a>;} struct P<T:?S>(*const T); trait M:for<'x> L<'x>{} trait L<'l>:'l{}", 0 },
         .{ "fn f<'a,'b>(o:&'b (dyn M+'a))->&'b (dyn M+'static) {o} trait M:for<'x> L<'x>{} trait L<'l>:'l{}", 1 },
         .{ "fn f<'a,G>(o:&'a mut (dyn Q<G>+'static))->&'a mut (dyn Q<G>+'a) {o} trait Q<G>{}", 0 },
         .{ "fn f<'a,'b>(o:&'b mut (dyn Q<&'a i32>+'b))->&'b mut (dyn Q<&'b i32>+'b) where 'a:'b {o} trait Q<G>{}", 1 },

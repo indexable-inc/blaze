@@ -36,7 +36,13 @@ int first(int x) {
 }
 #elif PART == 2
 int shared[4];
-int counter = 40;
+int counter = 30;
+extern char __dso_handle;          // whoever links makes it
+// The loader calls it before main. Without its call, or with other arguments, the sum is wrong.
+__attribute__((constructor)) static void begin(int argc, char **argv, char **environment) {
+    void *volatile own = &__dso_handle;
+    if (argc == 1 && argv[0] && !argv[1] && environment == argv + 2 && own) counter += 10;
+}
 int chosen(void) { return 2000; }
 int second(int x) { return x * shared[1]; }
 #else

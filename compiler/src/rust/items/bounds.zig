@@ -154,7 +154,7 @@ const Set = struct {
     }
 
     fn outlives(s: *Set, q: anytype, d: Def, token: tree.Token, b: tree.List) Error!void {
-        var c: Context = .{};
+        var c: Context = .{ .named = true };
         const a = try region(q, d, &c, token);
         const t = &q.source(d).tree;
         for (t.list(b)) |n| {
@@ -205,7 +205,7 @@ const Set = struct {
                         }
                     },
                 }
-                var c: Context = .{ .regions = b.binder.len, .binder = b.binder };
+                var c: Context = .{ .regions = b.binder.len, .binder = b.binder, .named = true };
                 const sub = try lower.lower(q, d, &c, b.ty);
                 if (which == .of_item and sub != which.of_item.ty) continue;
                 try s.bounds(q, d, c, sub, b.bounds);
@@ -239,13 +239,13 @@ pub fn predicates(q: anytype, d: Def) Error![]const ty.Pred {
     for (g.own) |p| {
         if (p.def == d) continue;
         switch (q.node(p.def)) {
-            .param_type => |x| try s.bounds(q, p.def, .{}, try q.param(p.def), x.bounds),
+            .param_type => |x| try s.bounds(q, p.def, .{ .named = true }, try q.param(p.def), x.bounds),
             .ty_impl => |x| {
                 const elides = g.own[0].sort == .region and g.own[0].synthetic;
                 try s.bounds(q, p.def, .{ .impl_region = if (elides) &next else null }, try q.param(p.def), x.bounds);
             },
             .param_const => |x| {
-                var c: Context = .{};
+                var c: Context = .{ .named = true };
                 try s.add(q, .{ .const_has_type = .{ .value = try q.param(p.def), .ty = try lower.lower(q, p.def, &c, x.ty) } });
             },
             .param_lifetime => |x| if (x.bounds.len > 0) try s.outlives(q, p.def, x.name, x.bounds),
@@ -299,7 +299,7 @@ pub fn itemBounds(q: anytype, d: Def) Error![]const ty.Pred {
     var s: Set = .{};
     if (q.kind(d) == .assoc_type) {
         const sub = try q.types.make(.{ .alias = .{ .kind = .projection, .def = d, .args = try q.identity(d) } });
-        try s.bounds(q, d, .{}, sub, q.node(d).item_type.bounds);
+        try s.bounds(q, d, .{ .named = true }, sub, q.node(d).item_type.bounds);
         // `trait T where Self::X: B` promises that of `X` to every user, as `type X: B` does.
         const owner = q.parent(d) orelse return q.fail(d, "associated type without parent");
         if (q.kind(owner) == .trait) try s.clauses(q, owner, .{ .of_item = .{ .def = d, .ty = sub } });

@@ -157,12 +157,12 @@ avx512.dbpsadbw.256 1x32 1x32 i4 -> 2x16
 avx512.dbpsadbw.512 1x64 1x64 i4 -> 2x32
 avx512.div.pd.512 8x8 8x8 i4 -> 8x8
 avx512.div.ps.512 4x16 4x16 i4 -> 4x16
-avx512.fpclass.pd.128 8x2 i4 -> ?__mmask8
-avx512.fpclass.pd.256 8x4 i4 -> ?__mmask8
-avx512.fpclass.pd.512 8x8 i4 -> ?__mmask8
-avx512.fpclass.ps.128 4x4 i4 -> ?__mmask8
-avx512.fpclass.ps.256 4x8 i4 -> ?__mmask8
-avx512.fpclass.ps.512 4x16 i4 -> ?__mmask16
+avx512.fpclass.pd.128 8x2 i4 -> i1
+avx512.fpclass.pd.256 8x4 i4 -> i1
+avx512.fpclass.pd.512 8x8 i4 -> i1
+avx512.fpclass.ps.128 4x4 i4 -> i1
+avx512.fpclass.ps.256 4x8 i4 -> i1
+avx512.fpclass.ps.512 4x16 i4 -> i2
 avx512.gather.dpd.512 8x8 p 4x8 i1 i4 -> 8x8
 avx512.gather.dpi.512 4x16 p 4x16 i2 i4 -> 4x16
 avx512.gather.dpq.512 8x8 p 4x8 i1 i4 -> 8x8
@@ -237,51 +237,51 @@ avx512.mask.cvtpd2dq.128 8x2 4x4 i1 -> 4x4
 avx512.mask.cvtpd2dq.512 8x8 4x8 i1 i4 -> 4x8
 avx512.mask.cvtpd2ps 8x2 4x4 i1 -> 4x4
 avx512.mask.cvtpd2ps.512 8x8 4x8 i1 i4 -> 4x8
-avx512.mask.cvtpd2qq.128 8x2 8x2 ?__mmask8 -> 8x2
-avx512.mask.cvtpd2qq.256 8x4 8x4 ?__mmask8 -> 8x4
-avx512.mask.cvtpd2qq.512 8x8 8x8 ?__mmask8 i4 -> 8x8
+avx512.mask.cvtpd2qq.128 8x2 8x2 i1 -> 8x2
+avx512.mask.cvtpd2qq.256 8x4 8x4 i1 -> 8x4
+avx512.mask.cvtpd2qq.512 8x8 8x8 i1 i4 -> 8x8
 avx512.mask.cvtpd2udq.128 8x2 4x4 i1 -> 4x4
 avx512.mask.cvtpd2udq.256 8x4 4x4 i1 -> 4x4
 avx512.mask.cvtpd2udq.512 8x8 4x8 i1 i4 -> 4x8
-avx512.mask.cvtpd2uqq.128 8x2 8x2 ?__mmask8 -> 8x2
-avx512.mask.cvtpd2uqq.256 8x4 8x4 ?__mmask8 -> 8x4
-avx512.mask.cvtpd2uqq.512 8x8 8x8 ?__mmask8 i4 -> 8x8
+avx512.mask.cvtpd2uqq.128 8x2 8x2 i1 -> 8x2
+avx512.mask.cvtpd2uqq.256 8x4 8x4 i1 -> 8x4
+avx512.mask.cvtpd2uqq.512 8x8 8x8 i1 i4 -> 8x8
 avx512.mask.cvtps2dq.512 4x16 4x16 i2 i4 -> 4x16
 avx512.mask.cvtps2pd.512 4x8 8x8 i1 i4 -> 8x8
-avx512.mask.cvtps2qq.128 4x4 8x2 ?__mmask8 -> 8x2
-avx512.mask.cvtps2qq.256 4x4 8x4 ?__mmask8 -> 8x4
-avx512.mask.cvtps2qq.512 4x8 8x8 ?__mmask8 i4 -> 8x8
+avx512.mask.cvtps2qq.128 4x4 8x2 i1 -> 8x2
+avx512.mask.cvtps2qq.256 4x4 8x4 i1 -> 8x4
+avx512.mask.cvtps2qq.512 4x8 8x8 i1 i4 -> 8x8
 avx512.mask.cvtps2udq.128 4x4 4x4 i1 -> 4x4
 avx512.mask.cvtps2udq.256 4x8 4x8 i1 -> 4x8
 avx512.mask.cvtps2udq.512 4x16 4x16 i2 i4 -> 4x16
-avx512.mask.cvtps2uqq.128 4x4 8x2 ?__mmask8 -> 8x2
-avx512.mask.cvtps2uqq.256 4x4 8x4 ?__mmask8 -> 8x4
-avx512.mask.cvtps2uqq.512 4x8 8x8 ?__mmask8 i4 -> 8x8
-avx512.mask.cvtqq2ps.128 8x2 4x4 ?__mmask8 -> 4x4
+avx512.mask.cvtps2uqq.128 4x4 8x2 i1 -> 8x2
+avx512.mask.cvtps2uqq.256 4x4 8x4 i1 -> 8x4
+avx512.mask.cvtps2uqq.512 4x8 8x8 i1 i4 -> 8x8
+avx512.mask.cvtqq2ps.128 8x2 4x4 i1 -> 4x4
 avx512.mask.cvtsd2ss.round 4x4 8x2 4x4 i1 i4 -> 4x4
 avx512.mask.cvtss2sd.round 8x2 4x4 8x2 i1 i4 -> 8x2
 avx512.mask.cvttpd2dq.128 8x2 4x4 i1 -> 4x4
 avx512.mask.cvttpd2dq.512 8x8 4x8 i1 i4 -> 4x8
-avx512.mask.cvttpd2qq.128 8x2 8x2 ?__mmask8 -> 8x2
-avx512.mask.cvttpd2qq.256 8x4 8x4 ?__mmask8 -> 8x4
-avx512.mask.cvttpd2qq.512 8x8 8x8 ?__mmask8 i4 -> 8x8
+avx512.mask.cvttpd2qq.128 8x2 8x2 i1 -> 8x2
+avx512.mask.cvttpd2qq.256 8x4 8x4 i1 -> 8x4
+avx512.mask.cvttpd2qq.512 8x8 8x8 i1 i4 -> 8x8
 avx512.mask.cvttpd2udq.128 8x2 4x4 i1 -> 4x4
 avx512.mask.cvttpd2udq.256 8x4 4x4 i1 -> 4x4
 avx512.mask.cvttpd2udq.512 8x8 4x8 i1 i4 -> 4x8
-avx512.mask.cvttpd2uqq.128 8x2 8x2 ?__mmask8 -> 8x2
-avx512.mask.cvttpd2uqq.256 8x4 8x4 ?__mmask8 -> 8x4
-avx512.mask.cvttpd2uqq.512 8x8 8x8 ?__mmask8 i4 -> 8x8
+avx512.mask.cvttpd2uqq.128 8x2 8x2 i1 -> 8x2
+avx512.mask.cvttpd2uqq.256 8x4 8x4 i1 -> 8x4
+avx512.mask.cvttpd2uqq.512 8x8 8x8 i1 i4 -> 8x8
 avx512.mask.cvttps2dq.512 4x16 4x16 i2 i4 -> 4x16
-avx512.mask.cvttps2qq.128 4x4 8x2 ?__mmask8 -> 8x2
-avx512.mask.cvttps2qq.256 4x4 8x4 ?__mmask8 -> 8x4
-avx512.mask.cvttps2qq.512 4x8 8x8 ?__mmask8 i4 -> 8x8
+avx512.mask.cvttps2qq.128 4x4 8x2 i1 -> 8x2
+avx512.mask.cvttps2qq.256 4x4 8x4 i1 -> 8x4
+avx512.mask.cvttps2qq.512 4x8 8x8 i1 i4 -> 8x8
 avx512.mask.cvttps2udq.128 4x4 4x4 i1 -> 4x4
 avx512.mask.cvttps2udq.256 4x8 4x8 i1 -> 4x8
 avx512.mask.cvttps2udq.512 4x16 4x16 i2 i4 -> 4x16
-avx512.mask.cvttps2uqq.128 4x4 8x2 ?__mmask8 -> 8x2
-avx512.mask.cvttps2uqq.256 4x4 8x4 ?__mmask8 -> 8x4
-avx512.mask.cvttps2uqq.512 4x8 8x8 ?__mmask8 i4 -> 8x8
-avx512.mask.cvtuqq2ps.128 8x2 4x4 ?__mmask8 -> 4x4
+avx512.mask.cvttps2uqq.128 4x4 8x2 i1 -> 8x2
+avx512.mask.cvttps2uqq.256 4x4 8x4 i1 -> 8x4
+avx512.mask.cvttps2uqq.512 4x8 8x8 i1 i4 -> 8x8
+avx512.mask.cvtuqq2ps.128 8x2 4x4 i1 -> 4x4
 avx512.mask.div.sd.round 8x2 8x2 8x2 i1 i4 -> 8x2
 avx512.mask.div.ss.round 4x4 4x4 4x4 i1 i4 -> 4x4
 avx512.mask.expand.b.128 1x16 1x16 i2 -> 1x16
@@ -328,8 +328,8 @@ avx512.mask.fixupimm.ps.256 4x8 4x8 4x8 i4 i1 -> 4x8
 avx512.mask.fixupimm.ps.512 4x16 4x16 4x16 i4 i2 i4 -> 4x16
 avx512.mask.fixupimm.sd 8x2 8x2 8x2 i4 i1 i4 -> 8x2
 avx512.mask.fixupimm.ss 4x4 4x4 4x4 i4 i1 i4 -> 4x4
-avx512.mask.fpclass.sd 8x2 i4 ?__mmask8 -> ?__mmask8
-avx512.mask.fpclass.ss 4x4 i4 ?__mmask8 -> ?__mmask8
+avx512.mask.fpclass.sd 8x2 i4 i1 -> i1
+avx512.mask.fpclass.ss 4x4 i4 i1 -> i1
 avx512.mask.getexp.pd.128 8x2 8x2 i1 -> 8x2
 avx512.mask.getexp.pd.256 8x4 8x4 i1 -> 8x4
 avx512.mask.getexp.pd.512 8x8 8x8 i1 i4 -> 8x8
@@ -440,22 +440,22 @@ avx512.mask.pmovus.qw.mem.256 p 8x4 i1 ->
 avx512.mask.pmovus.qw.mem.512 p 8x8 i1 ->
 avx512.mask.pmovus.wb.128 2x8 1x16 i1 -> 1x16
 avx512.mask.pmovus.wb.mem.512 p 2x32 i4 ->
-avx512.mask.range.pd.128 8x2 8x2 i4 8x2 ?__mmask8 -> 8x2
-avx512.mask.range.pd.256 8x4 8x4 i4 8x4 ?__mmask8 -> 8x4
-avx512.mask.range.pd.512 8x8 8x8 i4 8x8 ?__mmask8 i4 -> 8x8
-avx512.mask.range.ps.128 4x4 4x4 i4 4x4 ?__mmask8 -> 4x4
-avx512.mask.range.ps.256 4x8 4x8 i4 4x8 ?__mmask8 -> 4x8
-avx512.mask.range.ps.512 4x16 4x16 i4 4x16 ?__mmask16 i4 -> 4x16
-avx512.mask.range.sd 8x2 8x2 8x2 ?__mmask8 i4 i4 -> 8x2
-avx512.mask.range.ss 4x4 4x4 4x4 ?__mmask8 i4 i4 -> 4x4
-avx512.mask.reduce.pd.128 8x2 i4 8x2 ?__mmask8 -> 8x2
-avx512.mask.reduce.pd.256 8x4 i4 8x4 ?__mmask8 -> 8x4
-avx512.mask.reduce.pd.512 8x8 i4 8x8 ?__mmask8 i4 -> 8x8
-avx512.mask.reduce.ps.128 4x4 i4 4x4 ?__mmask8 -> 4x4
-avx512.mask.reduce.ps.256 4x8 i4 4x8 ?__mmask8 -> 4x8
-avx512.mask.reduce.ps.512 4x16 i4 4x16 ?__mmask16 i4 -> 4x16
-avx512.mask.reduce.sd 8x2 8x2 8x2 ?__mmask8 i4 i4 -> 8x2
-avx512.mask.reduce.ss 4x4 4x4 4x4 ?__mmask8 i4 i4 -> 4x4
+avx512.mask.range.pd.128 8x2 8x2 i4 8x2 i1 -> 8x2
+avx512.mask.range.pd.256 8x4 8x4 i4 8x4 i1 -> 8x4
+avx512.mask.range.pd.512 8x8 8x8 i4 8x8 i1 i4 -> 8x8
+avx512.mask.range.ps.128 4x4 4x4 i4 4x4 i1 -> 4x4
+avx512.mask.range.ps.256 4x8 4x8 i4 4x8 i1 -> 4x8
+avx512.mask.range.ps.512 4x16 4x16 i4 4x16 i2 i4 -> 4x16
+avx512.mask.range.sd 8x2 8x2 8x2 i1 i4 i4 -> 8x2
+avx512.mask.range.ss 4x4 4x4 4x4 i1 i4 i4 -> 4x4
+avx512.mask.reduce.pd.128 8x2 i4 8x2 i1 -> 8x2
+avx512.mask.reduce.pd.256 8x4 i4 8x4 i1 -> 8x4
+avx512.mask.reduce.pd.512 8x8 i4 8x8 i1 i4 -> 8x8
+avx512.mask.reduce.ps.128 4x4 i4 4x4 i1 -> 4x4
+avx512.mask.reduce.ps.256 4x8 i4 4x8 i1 -> 4x8
+avx512.mask.reduce.ps.512 4x16 i4 4x16 i2 i4 -> 4x16
+avx512.mask.reduce.sd 8x2 8x2 8x2 i1 i4 i4 -> 8x2
+avx512.mask.reduce.ss 4x4 4x4 4x4 i1 i4 i4 -> 4x4
 avx512.mask.rndscale.pd.128 8x2 i4 8x2 i1 -> 8x2
 avx512.mask.rndscale.pd.256 8x4 i4 8x4 i1 -> 8x4
 avx512.mask.rndscale.pd.512 8x8 i4 8x8 i1 i4 -> 8x8
@@ -684,9 +684,9 @@ avx512.vpmadd52h.uq.512 8x8 8x8 8x8 -> 8x8
 avx512.vpmadd52l.uq.128 8x2 8x2 8x2 -> 8x2
 avx512.vpmadd52l.uq.256 8x4 8x4 8x4 -> 8x4
 avx512.vpmadd52l.uq.512 8x8 8x8 8x8 -> 8x8
-avx512.vpshufbitqmb.128 1x16 1x16 -> ?__mmask16
-avx512.vpshufbitqmb.256 1x32 1x32 -> ?__mmask32
-avx512.vpshufbitqmb.512 1x64 1x64 -> ?__mmask64
+avx512.vpshufbitqmb.128 1x16 1x16 -> i2
+avx512.vpshufbitqmb.256 1x32 1x32 -> i4
+avx512.vpshufbitqmb.512 1x64 1x64 -> i8
 avx512bf16.cvtne2ps2bf16.128 4x4 4x4 -> 2x8
 avx512bf16.cvtne2ps2bf16.256 4x8 4x8 -> 2x16
 avx512bf16.cvtne2ps2bf16.512 4x16 4x16 -> 2x32
@@ -695,134 +695,134 @@ avx512bf16.cvtneps2bf16.512 4x16 -> 2x16
 avx512bf16.dpbf16ps.128 4x4 2x8 2x8 -> 4x4
 avx512bf16.dpbf16ps.256 4x8 2x16 2x16 -> 4x8
 avx512bf16.dpbf16ps.512 4x16 2x32 2x32 -> 4x16
-avx512bf16.mask.cvtneps2bf16.128 4x4 2x8 ?__mmask8 -> 2x8
+avx512bf16.mask.cvtneps2bf16.128 4x4 2x8 i1 -> 2x8
 avx512fp16.add.ph.512 2x32 2x32 i4 -> 2x32
 avx512fp16.div.ph.512 2x32 2x32 i4 -> 2x32
-avx512fp16.fpclass.ph.128 2x8 i4 -> ?__mmask8
-avx512fp16.fpclass.ph.256 2x16 i4 -> ?__mmask16
-avx512fp16.fpclass.ph.512 2x32 i4 -> ?__mmask32
-avx512fp16.mask.add.sh.round 2x8 2x8 2x8 ?__mmask8 i4 -> 2x8
-avx512fp16.mask.cmp.ph.128 2x8 2x8 i4 ?__mmask8 -> ?__mmask8
-avx512fp16.mask.cmp.ph.256 2x16 2x16 i4 ?__mmask16 -> ?__mmask16
-avx512fp16.mask.cmp.ph.512 2x32 2x32 i4 ?__mmask32 i4 -> ?__mmask32
-avx512fp16.mask.cmp.sh 2x8 2x8 i4 ?__mmask8 i4 -> ?__mmask8
-avx512fp16.mask.div.sh.round 2x8 2x8 2x8 ?__mmask8 i4 -> 2x8
-avx512fp16.mask.fpclass.sh 2x8 i4 ?__mmask8 -> ?__mmask8
-avx512fp16.mask.getexp.ph.128 2x8 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.getexp.ph.256 2x16 2x16 ?__mmask16 -> 2x16
-avx512fp16.mask.getexp.ph.512 2x32 2x32 ?__mmask32 i4 -> 2x32
-avx512fp16.mask.getexp.sh 2x8 2x8 2x8 ?__mmask8 i4 -> 2x8
-avx512fp16.mask.getmant.ph.128 2x8 i4 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.getmant.ph.256 2x16 i4 2x16 ?__mmask16 -> 2x16
-avx512fp16.mask.getmant.ph.512 2x32 i4 2x32 ?__mmask32 i4 -> 2x32
-avx512fp16.mask.getmant.sh 2x8 2x8 i4 2x8 ?__mmask8 i4 -> 2x8
-avx512fp16.mask.max.sh.round 2x8 2x8 2x8 ?__mmask8 i4 -> 2x8
-avx512fp16.mask.min.sh.round 2x8 2x8 2x8 ?__mmask8 i4 -> 2x8
-avx512fp16.mask.mul.sh.round 2x8 2x8 2x8 ?__mmask8 i4 -> 2x8
-avx512fp16.mask.rcp.ph.128 2x8 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.rcp.ph.256 2x16 2x16 ?__mmask16 -> 2x16
-avx512fp16.mask.rcp.ph.512 2x32 2x32 ?__mmask32 -> 2x32
-avx512fp16.mask.rcp.sh 2x8 2x8 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.reduce.ph.128 2x8 i4 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.reduce.ph.256 2x16 i4 2x16 ?__mmask16 -> 2x16
-avx512fp16.mask.reduce.ph.512 2x32 i4 2x32 ?__mmask32 i4 -> 2x32
-avx512fp16.mask.reduce.sh 2x8 2x8 2x8 ?__mmask8 i4 i4 -> 2x8
-avx512fp16.mask.rndscale.ph.128 2x8 i4 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.rndscale.ph.256 2x16 i4 2x16 ?__mmask16 -> 2x16
-avx512fp16.mask.rndscale.ph.512 2x32 i4 2x32 ?__mmask32 i4 -> 2x32
-avx512fp16.mask.rndscale.sh 2x8 2x8 2x8 ?__mmask8 i4 i4 -> 2x8
-avx512fp16.mask.rsqrt.ph.128 2x8 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.rsqrt.ph.256 2x16 2x16 ?__mmask16 -> 2x16
-avx512fp16.mask.rsqrt.ph.512 2x32 2x32 ?__mmask32 -> 2x32
-avx512fp16.mask.rsqrt.sh 2x8 2x8 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.scalef.ph.128 2x8 2x8 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.scalef.ph.256 2x16 2x16 2x16 ?__mmask16 -> 2x16
-avx512fp16.mask.scalef.ph.512 2x32 2x32 2x32 ?__mmask32 i4 -> 2x32
-avx512fp16.mask.scalef.sh 2x8 2x8 2x8 ?__mmask8 i4 -> 2x8
-avx512fp16.mask.sqrt.sh 2x8 2x8 2x8 ?__mmask8 i4 -> 2x8
-avx512fp16.mask.sub.sh.round 2x8 2x8 2x8 ?__mmask8 i4 -> 2x8
-avx512fp16.mask.vcvtdq2ph.128 4x4 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.vcvtpd2ph.128 8x2 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.vcvtpd2ph.256 8x4 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.vcvtpd2ph.512 8x8 2x8 ?__mmask8 i4 -> 2x8
-avx512fp16.mask.vcvtph2dq.128 2x8 4x4 ?__mmask8 -> 4x4
-avx512fp16.mask.vcvtph2dq.256 2x8 4x8 ?__mmask8 -> 4x8
-avx512fp16.mask.vcvtph2dq.512 2x16 4x16 ?__mmask16 i4 -> 4x16
-avx512fp16.mask.vcvtph2pd.128 2x8 8x2 ?__mmask8 -> 8x2
-avx512fp16.mask.vcvtph2pd.256 2x8 8x4 ?__mmask8 -> 8x4
-avx512fp16.mask.vcvtph2pd.512 2x8 8x8 ?__mmask8 i4 -> 8x8
-avx512fp16.mask.vcvtph2psx.128 2x8 4x4 ?__mmask8 -> 4x4
-avx512fp16.mask.vcvtph2psx.256 2x8 4x8 ?__mmask8 -> 4x8
-avx512fp16.mask.vcvtph2psx.512 2x16 4x16 ?__mmask16 i4 -> 4x16
-avx512fp16.mask.vcvtph2qq.128 2x8 8x2 ?__mmask8 -> 8x2
-avx512fp16.mask.vcvtph2qq.256 2x8 8x4 ?__mmask8 -> 8x4
-avx512fp16.mask.vcvtph2qq.512 2x8 8x8 ?__mmask8 i4 -> 8x8
-avx512fp16.mask.vcvtph2udq.128 2x8 4x4 ?__mmask8 -> 4x4
-avx512fp16.mask.vcvtph2udq.256 2x8 4x8 ?__mmask8 -> 4x8
-avx512fp16.mask.vcvtph2udq.512 2x16 4x16 ?__mmask16 i4 -> 4x16
-avx512fp16.mask.vcvtph2uqq.128 2x8 8x2 ?__mmask8 -> 8x2
-avx512fp16.mask.vcvtph2uqq.256 2x8 8x4 ?__mmask8 -> 8x4
-avx512fp16.mask.vcvtph2uqq.512 2x8 8x8 ?__mmask8 i4 -> 8x8
-avx512fp16.mask.vcvtph2uw.128 2x8 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.vcvtph2uw.256 2x16 2x16 ?__mmask16 -> 2x16
-avx512fp16.mask.vcvtph2uw.512 2x32 2x32 ?__mmask32 i4 -> 2x32
-avx512fp16.mask.vcvtph2w.128 2x8 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.vcvtph2w.256 2x16 2x16 ?__mmask16 -> 2x16
-avx512fp16.mask.vcvtph2w.512 2x32 2x32 ?__mmask32 i4 -> 2x32
-avx512fp16.mask.vcvtps2phx.128 4x4 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.vcvtps2phx.256 4x8 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.vcvtps2phx.512 4x16 2x16 ?__mmask16 i4 -> 2x16
-avx512fp16.mask.vcvtqq2ph.128 8x2 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.vcvtqq2ph.256 8x4 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.vcvtsd2sh.round 2x8 8x2 2x8 ?__mmask8 i4 -> 2x8
-avx512fp16.mask.vcvtsh2sd.round 8x2 2x8 8x2 ?__mmask8 i4 -> 8x2
-avx512fp16.mask.vcvtsh2ss.round 4x4 2x8 4x4 ?__mmask8 i4 -> 4x4
-avx512fp16.mask.vcvtss2sh.round 2x8 4x4 2x8 ?__mmask8 i4 -> 2x8
-avx512fp16.mask.vcvttph2dq.128 2x8 4x4 ?__mmask8 -> 4x4
-avx512fp16.mask.vcvttph2dq.256 2x8 4x8 ?__mmask8 -> 4x8
-avx512fp16.mask.vcvttph2dq.512 2x16 4x16 ?__mmask16 i4 -> 4x16
-avx512fp16.mask.vcvttph2qq.128 2x8 8x2 ?__mmask8 -> 8x2
-avx512fp16.mask.vcvttph2qq.256 2x8 8x4 ?__mmask8 -> 8x4
-avx512fp16.mask.vcvttph2qq.512 2x8 8x8 ?__mmask8 i4 -> 8x8
-avx512fp16.mask.vcvttph2udq.128 2x8 4x4 ?__mmask8 -> 4x4
-avx512fp16.mask.vcvttph2udq.256 2x8 4x8 ?__mmask8 -> 4x8
-avx512fp16.mask.vcvttph2udq.512 2x16 4x16 ?__mmask16 i4 -> 4x16
-avx512fp16.mask.vcvttph2uqq.128 2x8 8x2 ?__mmask8 -> 8x2
-avx512fp16.mask.vcvttph2uqq.256 2x8 8x4 ?__mmask8 -> 8x4
-avx512fp16.mask.vcvttph2uqq.512 2x8 8x8 ?__mmask8 i4 -> 8x8
-avx512fp16.mask.vcvttph2uw.128 2x8 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.vcvttph2uw.256 2x16 2x16 ?__mmask16 -> 2x16
-avx512fp16.mask.vcvttph2uw.512 2x32 2x32 ?__mmask32 i4 -> 2x32
-avx512fp16.mask.vcvttph2w.128 2x8 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.vcvttph2w.256 2x16 2x16 ?__mmask16 -> 2x16
-avx512fp16.mask.vcvttph2w.512 2x32 2x32 ?__mmask32 i4 -> 2x32
-avx512fp16.mask.vcvtudq2ph.128 4x4 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.vcvtuqq2ph.128 8x2 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.vcvtuqq2ph.256 8x4 2x8 ?__mmask8 -> 2x8
-avx512fp16.mask.vfcmadd.cph.128 4x4 4x4 4x4 ?__mmask8 -> 4x4
-avx512fp16.mask.vfcmadd.cph.256 4x8 4x8 4x8 ?__mmask8 -> 4x8
-avx512fp16.mask.vfcmadd.cph.512 4x16 4x16 4x16 ?__mmask16 i4 -> 4x16
-avx512fp16.mask.vfcmadd.csh 4x4 4x4 4x4 ?__mmask8 i4 -> 4x4
-avx512fp16.mask.vfcmul.cph.128 4x4 4x4 4x4 ?__mmask8 -> 4x4
-avx512fp16.mask.vfcmul.cph.256 4x8 4x8 4x8 ?__mmask8 -> 4x8
-avx512fp16.mask.vfcmul.cph.512 4x16 4x16 4x16 ?__mmask16 i4 -> 4x16
-avx512fp16.mask.vfcmul.csh 4x4 4x4 4x4 ?__mmask8 i4 -> 4x4
-avx512fp16.mask.vfmadd.cph.128 4x4 4x4 4x4 ?__mmask8 -> 4x4
-avx512fp16.mask.vfmadd.cph.256 4x8 4x8 4x8 ?__mmask8 -> 4x8
-avx512fp16.mask.vfmadd.cph.512 4x16 4x16 4x16 ?__mmask16 i4 -> 4x16
-avx512fp16.mask.vfmadd.csh 4x4 4x4 4x4 ?__mmask8 i4 -> 4x4
-avx512fp16.mask.vfmul.cph.128 4x4 4x4 4x4 ?__mmask8 -> 4x4
-avx512fp16.mask.vfmul.cph.256 4x8 4x8 4x8 ?__mmask8 -> 4x8
-avx512fp16.mask.vfmul.cph.512 4x16 4x16 4x16 ?__mmask16 i4 -> 4x16
-avx512fp16.mask.vfmul.csh 4x4 4x4 4x4 ?__mmask8 i4 -> 4x4
-avx512fp16.maskz.vfcmadd.cph.128 4x4 4x4 4x4 ?__mmask8 -> 4x4
-avx512fp16.maskz.vfcmadd.cph.256 4x8 4x8 4x8 ?__mmask8 -> 4x8
-avx512fp16.maskz.vfcmadd.cph.512 4x16 4x16 4x16 ?__mmask16 i4 -> 4x16
-avx512fp16.maskz.vfcmadd.csh 4x4 4x4 4x4 ?__mmask8 i4 -> 4x4
-avx512fp16.maskz.vfmadd.cph.128 4x4 4x4 4x4 ?__mmask8 -> 4x4
-avx512fp16.maskz.vfmadd.cph.256 4x8 4x8 4x8 ?__mmask8 -> 4x8
-avx512fp16.maskz.vfmadd.cph.512 4x16 4x16 4x16 ?__mmask16 i4 -> 4x16
-avx512fp16.maskz.vfmadd.csh 4x4 4x4 4x4 ?__mmask8 i4 -> 4x4
+avx512fp16.fpclass.ph.128 2x8 i4 -> i1
+avx512fp16.fpclass.ph.256 2x16 i4 -> i2
+avx512fp16.fpclass.ph.512 2x32 i4 -> i4
+avx512fp16.mask.add.sh.round 2x8 2x8 2x8 i1 i4 -> 2x8
+avx512fp16.mask.cmp.ph.128 2x8 2x8 i4 i1 -> i1
+avx512fp16.mask.cmp.ph.256 2x16 2x16 i4 i2 -> i2
+avx512fp16.mask.cmp.ph.512 2x32 2x32 i4 i4 i4 -> i4
+avx512fp16.mask.cmp.sh 2x8 2x8 i4 i1 i4 -> i1
+avx512fp16.mask.div.sh.round 2x8 2x8 2x8 i1 i4 -> 2x8
+avx512fp16.mask.fpclass.sh 2x8 i4 i1 -> i1
+avx512fp16.mask.getexp.ph.128 2x8 2x8 i1 -> 2x8
+avx512fp16.mask.getexp.ph.256 2x16 2x16 i2 -> 2x16
+avx512fp16.mask.getexp.ph.512 2x32 2x32 i4 i4 -> 2x32
+avx512fp16.mask.getexp.sh 2x8 2x8 2x8 i1 i4 -> 2x8
+avx512fp16.mask.getmant.ph.128 2x8 i4 2x8 i1 -> 2x8
+avx512fp16.mask.getmant.ph.256 2x16 i4 2x16 i2 -> 2x16
+avx512fp16.mask.getmant.ph.512 2x32 i4 2x32 i4 i4 -> 2x32
+avx512fp16.mask.getmant.sh 2x8 2x8 i4 2x8 i1 i4 -> 2x8
+avx512fp16.mask.max.sh.round 2x8 2x8 2x8 i1 i4 -> 2x8
+avx512fp16.mask.min.sh.round 2x8 2x8 2x8 i1 i4 -> 2x8
+avx512fp16.mask.mul.sh.round 2x8 2x8 2x8 i1 i4 -> 2x8
+avx512fp16.mask.rcp.ph.128 2x8 2x8 i1 -> 2x8
+avx512fp16.mask.rcp.ph.256 2x16 2x16 i2 -> 2x16
+avx512fp16.mask.rcp.ph.512 2x32 2x32 i4 -> 2x32
+avx512fp16.mask.rcp.sh 2x8 2x8 2x8 i1 -> 2x8
+avx512fp16.mask.reduce.ph.128 2x8 i4 2x8 i1 -> 2x8
+avx512fp16.mask.reduce.ph.256 2x16 i4 2x16 i2 -> 2x16
+avx512fp16.mask.reduce.ph.512 2x32 i4 2x32 i4 i4 -> 2x32
+avx512fp16.mask.reduce.sh 2x8 2x8 2x8 i1 i4 i4 -> 2x8
+avx512fp16.mask.rndscale.ph.128 2x8 i4 2x8 i1 -> 2x8
+avx512fp16.mask.rndscale.ph.256 2x16 i4 2x16 i2 -> 2x16
+avx512fp16.mask.rndscale.ph.512 2x32 i4 2x32 i4 i4 -> 2x32
+avx512fp16.mask.rndscale.sh 2x8 2x8 2x8 i1 i4 i4 -> 2x8
+avx512fp16.mask.rsqrt.ph.128 2x8 2x8 i1 -> 2x8
+avx512fp16.mask.rsqrt.ph.256 2x16 2x16 i2 -> 2x16
+avx512fp16.mask.rsqrt.ph.512 2x32 2x32 i4 -> 2x32
+avx512fp16.mask.rsqrt.sh 2x8 2x8 2x8 i1 -> 2x8
+avx512fp16.mask.scalef.ph.128 2x8 2x8 2x8 i1 -> 2x8
+avx512fp16.mask.scalef.ph.256 2x16 2x16 2x16 i2 -> 2x16
+avx512fp16.mask.scalef.ph.512 2x32 2x32 2x32 i4 i4 -> 2x32
+avx512fp16.mask.scalef.sh 2x8 2x8 2x8 i1 i4 -> 2x8
+avx512fp16.mask.sqrt.sh 2x8 2x8 2x8 i1 i4 -> 2x8
+avx512fp16.mask.sub.sh.round 2x8 2x8 2x8 i1 i4 -> 2x8
+avx512fp16.mask.vcvtdq2ph.128 4x4 2x8 i1 -> 2x8
+avx512fp16.mask.vcvtpd2ph.128 8x2 2x8 i1 -> 2x8
+avx512fp16.mask.vcvtpd2ph.256 8x4 2x8 i1 -> 2x8
+avx512fp16.mask.vcvtpd2ph.512 8x8 2x8 i1 i4 -> 2x8
+avx512fp16.mask.vcvtph2dq.128 2x8 4x4 i1 -> 4x4
+avx512fp16.mask.vcvtph2dq.256 2x8 4x8 i1 -> 4x8
+avx512fp16.mask.vcvtph2dq.512 2x16 4x16 i2 i4 -> 4x16
+avx512fp16.mask.vcvtph2pd.128 2x8 8x2 i1 -> 8x2
+avx512fp16.mask.vcvtph2pd.256 2x8 8x4 i1 -> 8x4
+avx512fp16.mask.vcvtph2pd.512 2x8 8x8 i1 i4 -> 8x8
+avx512fp16.mask.vcvtph2psx.128 2x8 4x4 i1 -> 4x4
+avx512fp16.mask.vcvtph2psx.256 2x8 4x8 i1 -> 4x8
+avx512fp16.mask.vcvtph2psx.512 2x16 4x16 i2 i4 -> 4x16
+avx512fp16.mask.vcvtph2qq.128 2x8 8x2 i1 -> 8x2
+avx512fp16.mask.vcvtph2qq.256 2x8 8x4 i1 -> 8x4
+avx512fp16.mask.vcvtph2qq.512 2x8 8x8 i1 i4 -> 8x8
+avx512fp16.mask.vcvtph2udq.128 2x8 4x4 i1 -> 4x4
+avx512fp16.mask.vcvtph2udq.256 2x8 4x8 i1 -> 4x8
+avx512fp16.mask.vcvtph2udq.512 2x16 4x16 i2 i4 -> 4x16
+avx512fp16.mask.vcvtph2uqq.128 2x8 8x2 i1 -> 8x2
+avx512fp16.mask.vcvtph2uqq.256 2x8 8x4 i1 -> 8x4
+avx512fp16.mask.vcvtph2uqq.512 2x8 8x8 i1 i4 -> 8x8
+avx512fp16.mask.vcvtph2uw.128 2x8 2x8 i1 -> 2x8
+avx512fp16.mask.vcvtph2uw.256 2x16 2x16 i2 -> 2x16
+avx512fp16.mask.vcvtph2uw.512 2x32 2x32 i4 i4 -> 2x32
+avx512fp16.mask.vcvtph2w.128 2x8 2x8 i1 -> 2x8
+avx512fp16.mask.vcvtph2w.256 2x16 2x16 i2 -> 2x16
+avx512fp16.mask.vcvtph2w.512 2x32 2x32 i4 i4 -> 2x32
+avx512fp16.mask.vcvtps2phx.128 4x4 2x8 i1 -> 2x8
+avx512fp16.mask.vcvtps2phx.256 4x8 2x8 i1 -> 2x8
+avx512fp16.mask.vcvtps2phx.512 4x16 2x16 i2 i4 -> 2x16
+avx512fp16.mask.vcvtqq2ph.128 8x2 2x8 i1 -> 2x8
+avx512fp16.mask.vcvtqq2ph.256 8x4 2x8 i1 -> 2x8
+avx512fp16.mask.vcvtsd2sh.round 2x8 8x2 2x8 i1 i4 -> 2x8
+avx512fp16.mask.vcvtsh2sd.round 8x2 2x8 8x2 i1 i4 -> 8x2
+avx512fp16.mask.vcvtsh2ss.round 4x4 2x8 4x4 i1 i4 -> 4x4
+avx512fp16.mask.vcvtss2sh.round 2x8 4x4 2x8 i1 i4 -> 2x8
+avx512fp16.mask.vcvttph2dq.128 2x8 4x4 i1 -> 4x4
+avx512fp16.mask.vcvttph2dq.256 2x8 4x8 i1 -> 4x8
+avx512fp16.mask.vcvttph2dq.512 2x16 4x16 i2 i4 -> 4x16
+avx512fp16.mask.vcvttph2qq.128 2x8 8x2 i1 -> 8x2
+avx512fp16.mask.vcvttph2qq.256 2x8 8x4 i1 -> 8x4
+avx512fp16.mask.vcvttph2qq.512 2x8 8x8 i1 i4 -> 8x8
+avx512fp16.mask.vcvttph2udq.128 2x8 4x4 i1 -> 4x4
+avx512fp16.mask.vcvttph2udq.256 2x8 4x8 i1 -> 4x8
+avx512fp16.mask.vcvttph2udq.512 2x16 4x16 i2 i4 -> 4x16
+avx512fp16.mask.vcvttph2uqq.128 2x8 8x2 i1 -> 8x2
+avx512fp16.mask.vcvttph2uqq.256 2x8 8x4 i1 -> 8x4
+avx512fp16.mask.vcvttph2uqq.512 2x8 8x8 i1 i4 -> 8x8
+avx512fp16.mask.vcvttph2uw.128 2x8 2x8 i1 -> 2x8
+avx512fp16.mask.vcvttph2uw.256 2x16 2x16 i2 -> 2x16
+avx512fp16.mask.vcvttph2uw.512 2x32 2x32 i4 i4 -> 2x32
+avx512fp16.mask.vcvttph2w.128 2x8 2x8 i1 -> 2x8
+avx512fp16.mask.vcvttph2w.256 2x16 2x16 i2 -> 2x16
+avx512fp16.mask.vcvttph2w.512 2x32 2x32 i4 i4 -> 2x32
+avx512fp16.mask.vcvtudq2ph.128 4x4 2x8 i1 -> 2x8
+avx512fp16.mask.vcvtuqq2ph.128 8x2 2x8 i1 -> 2x8
+avx512fp16.mask.vcvtuqq2ph.256 8x4 2x8 i1 -> 2x8
+avx512fp16.mask.vfcmadd.cph.128 4x4 4x4 4x4 i1 -> 4x4
+avx512fp16.mask.vfcmadd.cph.256 4x8 4x8 4x8 i1 -> 4x8
+avx512fp16.mask.vfcmadd.cph.512 4x16 4x16 4x16 i2 i4 -> 4x16
+avx512fp16.mask.vfcmadd.csh 4x4 4x4 4x4 i1 i4 -> 4x4
+avx512fp16.mask.vfcmul.cph.128 4x4 4x4 4x4 i1 -> 4x4
+avx512fp16.mask.vfcmul.cph.256 4x8 4x8 4x8 i1 -> 4x8
+avx512fp16.mask.vfcmul.cph.512 4x16 4x16 4x16 i2 i4 -> 4x16
+avx512fp16.mask.vfcmul.csh 4x4 4x4 4x4 i1 i4 -> 4x4
+avx512fp16.mask.vfmadd.cph.128 4x4 4x4 4x4 i1 -> 4x4
+avx512fp16.mask.vfmadd.cph.256 4x8 4x8 4x8 i1 -> 4x8
+avx512fp16.mask.vfmadd.cph.512 4x16 4x16 4x16 i2 i4 -> 4x16
+avx512fp16.mask.vfmadd.csh 4x4 4x4 4x4 i1 i4 -> 4x4
+avx512fp16.mask.vfmul.cph.128 4x4 4x4 4x4 i1 -> 4x4
+avx512fp16.mask.vfmul.cph.256 4x8 4x8 4x8 i1 -> 4x8
+avx512fp16.mask.vfmul.cph.512 4x16 4x16 4x16 i2 i4 -> 4x16
+avx512fp16.mask.vfmul.csh 4x4 4x4 4x4 i1 i4 -> 4x4
+avx512fp16.maskz.vfcmadd.cph.128 4x4 4x4 4x4 i1 -> 4x4
+avx512fp16.maskz.vfcmadd.cph.256 4x8 4x8 4x8 i1 -> 4x8
+avx512fp16.maskz.vfcmadd.cph.512 4x16 4x16 4x16 i2 i4 -> 4x16
+avx512fp16.maskz.vfcmadd.csh 4x4 4x4 4x4 i1 i4 -> 4x4
+avx512fp16.maskz.vfmadd.cph.128 4x4 4x4 4x4 i1 -> 4x4
+avx512fp16.maskz.vfmadd.cph.256 4x8 4x8 4x8 i1 -> 4x8
+avx512fp16.maskz.vfmadd.cph.512 4x16 4x16 4x16 i2 i4 -> 4x16
+avx512fp16.maskz.vfmadd.csh 4x4 4x4 4x4 i1 i4 -> 4x4
 avx512fp16.max.ph.128 2x8 2x8 -> 2x8
 avx512fp16.max.ph.256 2x16 2x16 -> 2x16
 avx512fp16.max.ph.512 2x32 2x32 i4 -> 2x32
