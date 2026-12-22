@@ -285,7 +285,7 @@ fn part(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, d
     if (path.items.len == 1 and !global and !collect.opaqueMark(c, site)) {
         if (c.reader.find(c, scope, path.items[0], v.tokens.context(first))) |d| return eager(c, scope, p, d, v, first, i + 2, last - 1, depth, scalar);
     }
-    const r = collect.bangPath(c, c.scope(scope), site, path.items, global) orelse return error.UnresolvedEagerMacro;
+    const r = collect.bangPath(c, c.scope(scope), site, path.items, if (global) c.absolute(v.tokens.editionAt(first)) else .scope) orelse return error.UnresolvedEagerMacro;
     if (r.unresolved != 0 or r.res != .def) return error.UnresolvedEagerMacro;
     return eager(c, scope, p, r.res.def, v, first, i + 2, last - 1, depth, scalar);
 }

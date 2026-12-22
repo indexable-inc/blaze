@@ -332,7 +332,7 @@ pub fn pointee(c: *Crate, h: *const Crate, d: Def, p: Place, g: tree.Index, orig
     if (!bound.flags.maybe or q.segments.len != 1) return error.PointeeBounds;
     const sym = c.symbol(p, t.token(t.list(q.segments)[0]));
     const sized = lang(c, h, "sized") orelse return error.MissingSized;
-    const r = c.table.resolve(c.scope(d), .types, &.{sym}, q.global == .yes) orelse return error.PointeeBounds;
+    const r = c.table.resolve(c.scope(d), .types, &.{sym}, c.start(.{ .buffer = p.buffer, .node = bound.path })) orelse return error.PointeeBounds;
     if (r.res != .def or r.res.def != sized) return error.PointeeBounds;
     var transparent = false;
     for (c.attrs(d)) |at| {

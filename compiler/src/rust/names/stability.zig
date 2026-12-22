@@ -5,6 +5,7 @@ const tree = @import("../syntax/tree.zig");
 const defs = @import("defs.zig");
 const tt = @import("tt.zig");
 const Crate = @import("crate.zig").Crate;
+const Start = @import("imports.zig").Start;
 const Def = ids.Def;
 
 pub const Use = struct { place: defs.Place, item: Def, feature: ids.Symbol };
@@ -26,42 +27,42 @@ pub fn uses(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use)) !vo
                 if (path.segments.len < 2 or r.unresolved >= path.segments.len) continue;
                 const names = try a.alloc(ids.Symbol, path.segments.len - r.unresolved);
                 for (names, source.tree.list(path.segments)[0..names.len]) |*name, n| name.* = c.symbol(place, source.tree.token(n));
-                try through(a, c, out, place, r.res.def, c.owners.get(place) orelse continue, names, path.global == .yes);
+                try through(a, c, out, place, r.res.def, c.owners.get(place) orelse continue, names, c.start(place));
             }
         }
     }
     for (c.rows.items(.kind), c.rows.items(.place), 0..) |kind, place, i| {
         if (kind != .use or c.ast(place.buffer).tag(place.node) != .item_use) continue;
         const root = c.ast(place.buffer).as(.item_use, place.node).tree;
-        try imports(a, c, out, try Def.init(c.options.id, @intCast(i)), .{ .buffer = place.buffer, .node = root }, &.{}, c.options.edition == .rust2015);
+        try imports(a, c, out, try Def.init(c.options.id, @intCast(i)), .{ .buffer = place.buffer, .node = root }, &.{}, .scope);
     }
 }
 
-fn imports(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), owner: Def, place: defs.Place, before: []const ids.Symbol, before_global: bool) !void {
+fn imports(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), owner: Def, place: defs.Place, before: []const ids.Symbol, above: Start) !void {
     const t = c.ast(place.buffer);
     const use = t.as(.use_tree, place.node);
     var names = before;
-    var global = before_global;
+    var start = above;
     if (use.prefix != .none) {
         const path = t.as(.path, use.prefix);
-        global = global or path.global == .yes;
+        if (before.len == 0 and start == .scope) start = c.useStart(.{ .buffer = place.buffer, .node = use.prefix });
         const all = try a.alloc(ids.Symbol, before.len + path.segments.len);
         @memcpy(all[0..before.len], before);
         for (all[before.len..], t.list(path.segments)) |*name, n| name.* = c.symbol(place, t.token(n));
         names = all;
     }
-    for (t.list(use.children)) |child| try imports(a, c, out, owner, .{ .buffer = place.buffer, .node = child }, names, global);
+    for (t.list(use.children)) |child| try imports(a, c, out, owner, .{ .buffer = place.buffer, .node = child }, names, start);
     const r = c.path(place) orelse return;
     if (r.res != .def or c.needs(r.res.def) != null) return;
-    try through(a, c, out, place, r.res.def, owner, names, global);
+    try through(a, c, out, place, r.res.def, owner, names, start);
 }
 
 /// A stable item does not make the unstable modules before it usable.
-fn through(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), place: defs.Place, item: Def, owner: Def, names: []const ids.Symbol, global: bool) !void {
+fn through(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), place: defs.Place, item: Def, owner: Def, names: []const ids.Symbol, start: Start) !void {
     if (item.owner() == c.options.id or attribute(c, item, "rustc_allowed_through_unstable_modules") != null) return;
     for (1..names.len) |n| {
         // `$crate` and other marked names stand in library macros, which their own crate judges.
-        const r = c.table.resolve(c.scope(owner), .types, names[0..n], global) orelse return;
+        const r = c.table.resolve(c.scope(owner), .types, names[0..n], start) orelse return;
         if (r.res != .def or r.unresolved != 0) return;
         if (c.needs(r.res.def)) |feature| return note(a, c, out, place, r.res.def, feature);
     }
