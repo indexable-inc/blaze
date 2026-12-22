@@ -2256,6 +2256,10 @@ test "rust.flow a super let lives as long as a temporary in its place" {
         .{ " fn f(x:Own)->i32 {let p=(1,{super let mut y=x; &mut y}); p.1.0} struct Own(i32);", 0 },
         .{ " fn f(x:Own)->i32 {g({super let y=x; &y})} fn g(x:&Own)->i32{x.0} struct Own(i32);", 0 },
         .{ " fn f(x:Own)->i32 {let p=g({super let y=x; &y}); p.0} fn g(x:&Own)->&Own{x} struct Own(i32);", 597 },
+        .{ " fn f()->i32 {match {super let mut y=g(&Own(1)); &mut y} {z=>h(z)}} fn g<'a>(x:&'a Own)->V<'a>{V(x)} fn h(x:&mut V)->i32{(x.0).0} struct V<'a>(&'a Own); struct Own(i32); impl D for Own{fn release(&mut self){}} impl D for V<'_>{fn release(&mut self){}}", 0 },
+        .{ " fn f()->i32 {h({super let mut y=g(&Own(1)); &mut y})} fn g<'a>(x:&'a Own)->V<'a>{V(x)} fn h(x:&mut V)->i32{(x.0).0} struct V<'a>(&'a Own); struct Own(i32); impl D for Own{fn release(&mut self){}} impl D for V<'_>{fn release(&mut self){}}", 0 },
+        .{ " fn f()->i32 {let z={super let mut y=g(&Own(1)); &mut y}; h(z)} fn g<'a>(x:&'a Own)->V<'a>{V(x)} fn h(x:&mut V)->i32{(x.0).0} struct V<'a>(&'a Own); struct Own(i32); impl D for Own{fn release(&mut self){}} impl D for V<'_>{fn release(&mut self){}}", 716 },
+        .{ " fn f()->i32 {let z=h({super let mut y=g(&Own(1)); &mut y}); z} fn g<'a>(x:&'a Own)->V<'a>{V(x)} fn h(x:&mut V)->i32{(x.0).0} struct V<'a>(&'a Own); struct Own(i32); impl D for Own{fn release(&mut self){}} impl D for V<'_>{fn release(&mut self){}}", 0 },
     });
 }
 
