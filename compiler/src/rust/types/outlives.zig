@@ -7,7 +7,7 @@ const IdMap = @import("../map.zig").Map;
 const ty = @import("ty.zig");
 const fold = @import("fold.zig");
 const Def = @import("../ids.zig").Def;
-const Expr = @import("../body/hir.zig").Expr;
+const Expr = @import("../ids.zig").Expr;
 const Term = ty.Term;
 
 /// `predicate` indexes `declared(q, def)`; null: the impl's header wants

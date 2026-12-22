@@ -47,7 +47,7 @@ pub fn lower(b: anytype, i: I, x: @FieldType(t.Node, "expr_builtin")) Error!h.No
             if (s.kind != .inline_) return error.StaticAssembly;
             if (s.ranges.len != nodes.len) return error.BuiltinOperands;
             args.ranges = s.ranges;
-            const value = try s.lower(b.a, &args);
+            const value = try s.lower(h.Path, b.a, &args);
             if (args.index != nodes.len) return error.BuiltinOperands;
             return .{ .asm_ = try alloc(h.Asm, b.a, &b.builtins.assemblies, value) };
         },

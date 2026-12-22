@@ -307,10 +307,7 @@ pub const server = @import("server.zig");
 test {
     _ = server;
 }
-pub const probe = @import("probe.zig");
-test {
-    _ = probe;
-}
+test {}
 
 pub const Cache = @import("cache.zig").Cache;
 pub const Image = @import("cache.zig").Image;

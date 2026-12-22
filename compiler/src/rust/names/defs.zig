@@ -20,6 +20,9 @@ pub const Place = struct {
     node: tree.Index,
 };
 
+/// Where something is written: a node, and the token to point at.
+pub const Origin = struct { place: Place, token: tree.Token };
+
 pub const Kind = enum(u8) {
     module,
     struct_,
@@ -86,7 +89,7 @@ pub const Namespace = enum(u2) { types, values, macros };
 pub const Res = union(enum) {
     def: Def,
     arbitrary_int: struct { signed: bool, bits: u7 },
-    prim: @import("../types/ty.zig").Prim,
+    prim: Prim,
     /// `Self` in a trait, or in an impl.
     self_type: Def,
     /// The explicit type in <T>::member. All segments await type checking.
@@ -318,3 +321,5 @@ test "rust.names disabled nodes stay local to their buffer across word growth" {
         for (0..130) |n| try std.testing.expectEqual(b == 3 and (n == 63 or n == 128 or n == 64 or n == 0), set.contains(.{ .buffer = @fromBackingInt(@as(u32, @intCast(b))), .node = @fromBackingInt(@as(u32, @intCast(n))) }));
     }
 }
+
+pub const Prim = enum(u32) { bool, char, str, never, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f16, f32, f64, f128 };

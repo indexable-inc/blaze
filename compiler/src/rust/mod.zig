@@ -21,6 +21,7 @@ pub const code = @import("code/lower.zig");
 
 test {
     _ = ids;
+    _ = @import("probe.zig");
     _ = flow;
     _ = body;
     _ = @import("body/check/calls.zig");

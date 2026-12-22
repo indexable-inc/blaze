@@ -205,7 +205,7 @@ const Walk = struct {
         // A module shadows a primitive as a prefix, never as a bare type.
         if (ns == .types and p.global == .no and p.qself == .none and segments.len == 1 and r.res == .def and w.c.row(r.res.def).kind == .module) {
             const word = w.c.text(w.c.symbol(w.at, t.token(segments[0])));
-            if (std.meta.stringToEnum(@import("../types/ty.zig").Prim, word)) |prim| {
+            if (std.meta.stringToEnum(@import("defs.zig").Prim, word)) |prim| {
                 if (prim != .never) r.res = .{ .prim = prim };
             }
         }

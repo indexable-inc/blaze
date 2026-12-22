@@ -10,8 +10,7 @@ const A = std.mem.Allocator;
 const Def = ids.Def;
 
 const local_bit: u32 = 1 << 29;
-
-pub const Prim = enum(u32) { bool, char, str, never, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f16, f32, f64, f128 };
+pub const Prim = @import("../names/defs.zig").Prim;
 
 /// A term. The aliases below say which kinds a field holds; `Arg` carries the sort at run time.
 pub const Term = enum(u32) {

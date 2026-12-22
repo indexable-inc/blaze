@@ -4,15 +4,30 @@
 const std = @import("std");
 const ty = @import("ty.zig");
 const fold = @import("fold.zig");
-const hir = @import("../body/hir.zig");
 const ids = @import("../ids.zig");
+const Origin = @import("../names/defs.zig").Origin;
 const query = @import("query.zig");
 const solver = @import("solve/root.zig");
 const T = ty.Term;
 
+pub const Unroll = struct {
+    /// Counts the unrolled loops of the body.
+    index: u32,
+    pat: ids.Pat,
+    domain: ids.Expr,
+    body: ids.Expr,
+    /// Everything `pat` and `body` own lies between these two in each column.
+    first: Mark,
+    last: Mark,
+    pub const Mark = struct { expr: u32, pat: u32, local: u32 };
+    pub fn holds(x: *const Unroll, e: ids.Expr) bool {
+        return @backingInt(e) >= x.first.expr and @backingInt(e) < x.last.expr;
+    }
+};
+
 pub const Loop = struct {
-    unroll: *const hir.Unroll,
-    origin: hir.Origin,
+    unroll: *const Unroll,
+    origin: Origin,
     /// Can mention the parameters of the loops around this one.
     domain: T,
     /// The types of the binding and of the place it selects, or of a variant's view.
@@ -30,7 +45,7 @@ pub const Loops = struct {
     /// The furthest member at which a goal failed since the last one that held:
     /// a method probe asks about receivers that no member could have. The index
     /// is the outer loop's; the rest names the innermost loop at fault.
-    culprit: ?struct { loop: hir.Origin, index: u32, field: ids.Symbol, ty: T } = null,
+    culprit: ?struct { loop: Origin, index: u32, field: ids.Symbol, ty: T } = null,
 
     pub fn find(l: *const Loops, key: T) ?*const Loop {
         for (l.items.items) |*loop| if (loop.key == key) return loop;

@@ -48,6 +48,10 @@ pub const Span = struct { buffer: Buffer, token: u32 };
 
 pub const Edition = @import("edition.zig").Edition;
 
+/// An expression and a pattern of one body.
+pub const Expr = enum(u32) { _ };
+pub const Pat = enum(u32) { _ };
+
 test "rust.ids definitions keep their crate and refuse overflow" {
     _ = @import("edition.zig");
     const t = std.testing;
@@ -57,4 +61,17 @@ test "rust.ids definitions keep their crate and refuse overflow" {
     try t.expectError(error.TooManyDefinitions, Def.init(@fromBackingInt(1 << 11), 0));
     try t.expectError(error.TooManyDefinitions, Def.init(@fromBackingInt(0), 1 << 21));
     try t.expectError(error.TooManyDefinitions, Def.init(@fromBackingInt((1 << 11) - 1), (1 << 21) - 1));
+}
+
+pub fn Opt(comptime T: type) type {
+    return enum(u32) {
+        none = std.math.maxInt(u32),
+        _,
+        pub fn of(v: T) @This() {
+            return @fromBackingInt(@backingInt(v));
+        }
+        pub fn unwrap(self: @This()) ?T {
+            return if (self == .none) null else @fromBackingInt(@backingInt(self));
+        }
+    };
 }

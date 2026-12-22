@@ -55,7 +55,7 @@ fn placeholder(a: A, bytes: *Bytes, o: F.Options) !void {
     if (o.precision == .arg) tag |= 32;
     try bytes.append(a, tag);
     if (custom) try little(a, bytes, flags);
-    for ([_]F.Count{ o.width, o.precision }) |count| switch (count) {
+    for ([_]F.Amount{ o.width, o.precision }) |count| switch (count) {
         .none => {},
         .literal => |value| try little(a, bytes, std.math.cast(u16, value) orelse return error.GapFormatCount),
         .arg => |index| try little(a, bytes, std.math.cast(u16, index) orelse return error.GapFormatCount),
@@ -112,7 +112,7 @@ pub const Plans = struct {
             .text => |sym| try literal(a, &bytes, q.text(sym)),
             .arg => |arg| {
                 var options = arg.options;
-                for ([_]*F.Count{ &options.width, &options.precision }) |count| {
+                for ([_]*F.Amount{ &options.width, &options.precision }) |count| {
                     if (count.* != .arg) continue;
                     const index = count.arg;
                     if (index >= f.args.len or t.expr_ty[@backingInt(f.args[index])] != T.usize) return error.GapFormatCountType;

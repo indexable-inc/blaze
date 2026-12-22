@@ -240,7 +240,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     // The solver asks the closure's own item for any other closure.
     for (t.closures, 0..) |closure, index| {
         try facts.closures.put(a, closure.def, index);
-        try table.recordClosure(closure);
+        try closure.record(&table);
     }
     for (columns) |col| for (col) |v| {
         _ = try facts.classify(&solver, v, 0);

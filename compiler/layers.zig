@@ -8,9 +8,9 @@ const S = []const u8;
 const order = [_]S{ "base", "syntax", "package", "names", "types", "layout", "items", "body", "flow", "code", "mono", "host", "session", "root", "ext", "tests" };
 /// Files beside the parts.
 const single = std.StaticStringMap(S).initComptime(.{
-    .{ "edition.zig", "base" },    .{ "effect.zig", "base" },  .{ "ids.zig", "base" },       .{ "intern.zig", "base" },
-    .{ "map.zig", "base" },        .{ "scratch.zig", "base" }, .{ "symbols.zig", "syntax" }, .{ "session.zig", "session" },
-    .{ "compile.zig", "session" }, .{ "mod.zig", "root" },
+    .{ "edition.zig", "base" },    .{ "effect.zig", "base" },   .{ "ids.zig", "base" },       .{ "intern.zig", "base" },
+    .{ "map.zig", "base" },        .{ "scratch.zig", "base" },  .{ "symbols.zig", "syntax" }, .{ "session.zig", "session" },
+    .{ "compile.zig", "session" }, .{ "probe.zig", "session" }, .{ "mod.zig", "root" },
 });
 
 fn part(path: S) ?S {
