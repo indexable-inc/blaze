@@ -377,6 +377,24 @@ test "rust.flow a pattern compares with a constant part by part" {
     }) |row| try run(row[0] ++ items, row[1]);
 }
 
+// The checks see a call: they read the inputs, then write the outputs and enter a label.
+test "rust.flow inline assembly reads its inputs and writes its outputs" {
+    // The function comes first, so a path names the macro.
+    const asm_ = " #[macro_export] #[rustc_builtin_macro] macro_rules! asm{()=>{}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f()->i32 {let x:i32; unsafe{crate::asm!(\"{}\",in(reg) x);} 1}" ++ asm_, 381 },
+        .{ "fn f()->i32 {let x:i32; unsafe{crate::asm!(\"{}\",out(reg) x);} x}" ++ asm_, 0 },
+        .{ "fn f()->i32 {let x:i32; unsafe{crate::asm!(\"{}\",inout(reg) x);} x}" ++ asm_, 381 },
+        .{ "fn f()->i32 {let x:i32; unsafe{crate::asm!(\"{}\",inout(reg) 1=>_);} x}" ++ asm_, 381 },
+        .{ "fn f()->i32 {let x:i32=1; unsafe{crate::asm!(\"{}\",out(reg) x);} x}" ++ asm_, 384 },
+        .{ "fn f(mut x:i32)->i32 {let r=&x; unsafe{crate::asm!(\"{}\",out(reg) x);} *r}" ++ asm_, 506 },
+        .{ "fn f(mut x:i32)->i32 {let r=&mut x; unsafe{crate::asm!(\"{}\",in(reg) x);} *r}" ++ asm_, 503 },
+        .{ "fn f()->i32 {let x:i32; unsafe{crate::asm!(\"{}\",label{x=1;});} x}" ++ asm_, 381 },
+        .{ "fn f()->i32 {let x:i32; unsafe{crate::asm!(\"{}\",label{x=1;},options(noreturn));} x}" ++ asm_, 0 },
+        .{ "fn f()->i32 {unsafe{crate::asm!(\"\",options(noreturn));}}" ++ asm_, 0 },
+    });
+}
+
 test "rust.flow callable parameters take one argument tuple" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<F:FnOnce(i32)->i32>(g:F)->i32 {g(1)}", 0 },
