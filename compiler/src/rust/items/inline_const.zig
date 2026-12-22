@@ -26,6 +26,20 @@ pub fn fixed(q: anytype, t: ty.Ty) bool {
     return !flags.has_param and !flags.has_infer and !flags.has_placeholder and !flags.has_err and flags.outer == 0;
 }
 
+/// Whether each region of `t` is `'static`, erased or bound inside `t`. Any other one is
+/// the enclosing body's, and is lost here.
+pub fn closed(q: anytype, d: Def, t: ty.Ty) Error!bool {
+    const flags = q.types.flags(t);
+    if (!flags.has_region) return true;
+    if (flags.has_infer or flags.has_placeholder or flags.has_err or flags.outer != 0) return false;
+    if (!flags.has_param) return true;
+    const without = fold.eraseFree(q.types, t) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return q.gap(d, "regions of an inline constant"),
+    };
+    return without == t;
+}
+
 fn declared(q: anytype, d: Def, path: Index) Error!?ty.Ty {
     const def = target(q, d, path) orelse return null;
     switch (q.kind(def)) {
