@@ -1046,3 +1046,24 @@ test "rust.types a bound hides the impl that gives its associated types" {
     t.row("fn h<T>(k:I<T>)-><I<T> as J>::Item where I<T>:K {k.0}", true);
     try t.end();
 }
+
+test "rust.body a negated value and an array's later elements know the type that is expected" {
+    const P = "#[lang=\"sized\"] trait Z{} #[lang=\"unsize\"] trait U<T:?Z>:?Z{} #[lang=\"neg\"] trait Neg{type Output; fn neg(self)->Self::Output;} impl Neg for i64{type Output=i64;fn neg(self)->i64{self}} trait D{} impl D for u8{} impl D for i32{} impl D for f64{} impl<T:?Z> D for &T{} trait Q{} impl Q for bool{} trait De{fn de()->Self;} fn d<T:De>()->T{T::de()} impl De for i64{fn de()->i64{1}} struct A;struct B;impl Neg for B{type Output=A;fn neg(self)->A{A}} fn e(x:&dyn D){} fn q(x:&dyn Q){} enum O<T>{N,S(T)} ";
+    var t: Table = .{ .after = P };
+    t.row("fn a(c:bool){let x:i64=-(if c{d()}else{d()});}", null);
+    t.row("fn a(c:bool){let x:i64=-(match c{_=>d()});}", null);
+    t.row("fn a(c:bool){let x:A=-B;}", null);
+    t.row("fn a(c:bool){let x:A=-(if c{B}else{B});}", true);
+    t.row("fn a(){let v=1; e(&v); let w:u8=v;}", null);
+    t.row("fn a(){let v=1; e(&v);}", null);
+    t.row("fn a(){let v=1.0; e(&v);}", null);
+    t.row("fn a(){let v=1; q(&v);}", true);
+    t.row("fn a(s:&str,r:&u8){let x=[(1u8,O::S(r as &dyn D)),(2,O::S(&s))];}", null);
+    t.row("fn a(s:&str,r:&u8){let x=[(1u8,O::S(&s)),(2,O::S(r as &dyn D))];}", true);
+    t.row("fn a(s:&str,r:&u8){let x=[r as &dyn D,&s];}", null);
+    t.row("fn a(s:&str,r:&[u8]){let x=[(1u8,r),(2,&[1])];}", null);
+    t.row("fn a(){let x=[&[1u8,2],&[1]];}", true);
+    t.row("fn a(c:bool){let x=[O::N,O::S(1u8),O::N];}", null);
+    t.row("fn a(c:bool){let x=[loop{},O::S(1u8),O::N];}", null);
+    try t.end();
+}
