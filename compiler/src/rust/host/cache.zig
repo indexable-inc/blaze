@@ -12,13 +12,13 @@ const Hash = std.crypto.hash.Blake3;
 const Digest = [32]u8;
 const Dir = std.Io.Dir;
 
-fn add(h: *Hash, bytes: S) void {
+pub fn add(h: *Hash, bytes: S) void {
     var n: [8]u8 = undefined;
     std.mem.writeInt(u64, &n, bytes.len, .little);
     h.update(&n);
     h.update(bytes);
 }
-fn finish(h: *Hash) Digest {
+pub fn finish(h: *Hash) Digest {
     var digest: Digest = undefined;
     h.final(&digest);
     return digest;

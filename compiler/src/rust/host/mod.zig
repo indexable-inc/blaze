@@ -164,3 +164,7 @@ pub const native_tool = @import("native_tool.zig");
 test {
     _ = native_tool;
 }
+pub const modules = @import("modules.zig");
+test {
+    _ = modules;
+}
