@@ -21,6 +21,26 @@ pub const Facts = struct {
     floats: std.AutoHashMapUnmanaged(ids.Symbol, []const u8) = .empty,
     closures: std.AutoHashMapUnmanaged(ids.Def, usize) = .empty,
     missing_index: bool = false,
+    missing_copy: bool = false,
+    missing_drop: bool = false,
+
+    pub fn unknown(f: *const Facts, ts: ty.Types, t: ty.Ty) anyerror {
+        const flags = ts.flags(t);
+        return switch (ts.tag(t)) {
+            .adt => if (f.missing_index) error.GapDropImplIndex else if (f.missing_copy) error.GapCopyLangItem else if (f.missing_drop) error.GapDropLangItem else if (flags.has_unevaluated) error.GapUnevaluatedAdt else if (flags.has_alias) error.GapAdtProjection else if (flags.has_param) error.GapGenericCopyProof else error.GapNominalOwnership,
+            .alias => switch (ts.get(t).alias.kind) {
+                .opaque_ => error.GapOpaqueOwnership,
+                .projection => error.GapProjectionOwnership,
+                .inherent => error.GapInherentOwnership,
+                .free => error.GapAliasOwnership,
+            },
+            .slice, .dynamic, .foreign => error.GapUnsizedOwnership,
+            .coroutine, .coroutine_closure => error.GapCoroutineOwnership,
+            .pattern => error.GapPatternOwnership,
+            .param => error.GapParameterOwnership,
+            else => error.GapCopyAndDropQuery,
+        };
+    }
 
     // A body can mention types whose storage it never owns. Leave incomplete
     // queries absent so only a use that needs their behavior reports a gap.
@@ -49,6 +69,7 @@ pub const Facts = struct {
                 const elem = try f.classify(solver, array.elem, depth + 1) orelse return null;
                 if (elem != .drop) break :blk elem;
                 const len = ts.get(array.len);
+                if (len == .ct_param) break :blk .drop;
                 if (len != .ct_int) return null;
                 const n = len.ct_int;
                 break :blk if (n.w0 | n.w1 | n.w2 | n.w3 == 0) .move else .drop;
@@ -75,7 +96,13 @@ pub const Facts = struct {
             .adt => blk: {
                 if (f.missing_index) return null;
                 const flags = ts.flags(v);
-                if (flags.has_alias or flags.has_infer or flags.has_placeholder or flags.has_err or flags.has_unevaluated) return null;
+                if (flags.has_infer or flags.has_placeholder or flags.has_err) return null;
+                if (flags.has_alias) {
+                    var normalized = v;
+                    if ((try solver.normalize(&normalized)).status != .yes or normalized == v) return null;
+                    break :blk try f.classify(solver, normalized, depth + 1) orelse return null;
+                }
+                if (flags.has_unevaluated) return null;
                 const copy = solver.q.lang(.copy) orelse return null;
                 if (solver.q.lang(.drop) == null) return null;
                 if (flags.has_param) {
@@ -128,7 +155,7 @@ fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, own
 }
 
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
-    var facts: Facts = .{ .missing_index = !q.db.indexed };
+    var facts: Facts = .{ .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null };
     var table = types.infer.Table.init(a, ts);
     var cache: types.solve.Cache = .{};
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, .no_args);

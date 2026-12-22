@@ -254,8 +254,7 @@ const Builder = struct {
             },
             .array => |v| return if (try s.copyable(v.elem, depth + 1)) true else error.GapAggregateMove,
             .closure => return closures.copyable(s, t, depth),
-            .adt => return if (s.facts.missing_index) error.GapDropImplIndex else error.GapCopyAndDropQuery,
-            else => return error.GapCopyAndDropQuery,
+            else => return s.facts.unknown(s.ts, t),
         }
     }
     pub fn literal(s: *Builder, t: T, v: hir.Lit) !g.Operand {

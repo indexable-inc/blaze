@@ -376,6 +376,7 @@ test "rust.flow closure environment and captured loan lifetime" {
         .{ "fn f(x:&[i32])->i32 {match x { [a,..,b]=>*a+*b, [a]=>*a, []=>0 }}", 0 },
         .{ "fn f<T:Q>(x:T::V)->T::V {x} trait Q{type V;}", 0 },
         .{ "fn f(x:R)->R {x} type U=i32; struct R(U);", 0 },
+        .{ "fn f<T,const N:usize>(x:[T;N])->[T;N] {x}", 0 },
         .{ "fn f<T>(x:R<T>)->R<T> {x} struct R<T>(T);", 0 },
         .{ "fn f<T>(x:T)->T {x}", 0 },
         .{ "fn f<T>(x:T)->(T,T) {(x,x)}", 382 },
