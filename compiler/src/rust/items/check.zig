@@ -350,6 +350,19 @@ fn matchesMethod(q: anytype, left: ty.Term, actual: u32, right: ty.Term, require
     defer table.deinit();
     if (actual != 0 and try matchesBinder(&table, left, actual, right, required_count)) return true;
     if (!q.types.flags(left).has_alias and !q.types.flags(right).has_alias) return false;
+    if (actual == 0 and required_count == 0 and q.types.flags(left).has_alias) {
+        const snap = table.snapshot();
+        defer table.rollback(snap);
+        var obligations: std.ArrayList(types.relate.Deferred) = .empty;
+        defer obligations.deinit(a);
+        const shape = try types.relate.generalize(&table, left, &obligations);
+        if (try types.relate.eq(&table, shape, right)) {
+            for (obligations.items) |o| {
+                const target = table.shallow(o.target);
+                if (target.isLocal() or !try @import("inline_const.zig").equivalent(q, o.alias, target)) break;
+            } else return true;
+        }
+    }
     var cache: types.solve.Cache = .{};
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, .no_args);
     var lhs = left;

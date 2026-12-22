@@ -128,3 +128,84 @@ fn arrayConstructor(q: anytype, d: Def, def: Def, input: ty.Ty, arg: Index) Erro
     };
     return try q.types.make(.{ .adt = .{ .def = owner, .args = try q.types.list(&.{.of(.const_, len)}) } });
 }
+
+// Distinct anonymous definitions can denote the same closed expression.
+// Never compare path spellings: even identical tokens can resolve differently.
+pub fn equivalent(q: anytype, lhs: ty.Term, rhs: ty.Term) Error!bool {
+    if (lhs == rhs) return true;
+    if (q.types.tag(lhs) != .ct_unevaluated or q.types.tag(rhs) != .ct_unevaluated) return false;
+    const x = q.types.get(lhs).ct_unevaluated;
+    const y = q.types.get(rhs).ct_unevaluated;
+    if (x.args != ty.Term.no_args or y.args != ty.Term.no_args) return false;
+    if (q.kind(x.def) != .anon_const or q.kind(y.def) != .anon_const) return false;
+    return sameExpr(q, x.def, q.row(x.def).place.node, y.def, q.row(y.def).place.node, 0);
+}
+
+fn sameExpr(q: anytype, a: Def, left: Index, b: Def, right: Index, depth: usize) Error!bool {
+    if (depth >= 128) return false;
+    const l = &q.source(a).tree;
+    const r = &q.source(b).tree;
+    const i = unparen(l, left);
+    const j = unparen(r, right);
+    if (i == .none or j == .none or l.tag(i) != r.tag(j)) return false;
+    switch (l.get(i)) {
+        .block => |x| {
+            const y = r.as(.block, j);
+            if (x.kind != .plain or y.kind != .plain or x.attrs.len != 0 or y.attrs.len != 0 or
+                x.stmts.len != 1 or y.stmts.len != 1) return false;
+            return sameExpr(q, a, l.list(x.stmts)[0], b, r.list(y.stmts)[0], depth + 1);
+        },
+        .stmt_expr => |x| {
+            const y = r.as(.stmt_expr, j);
+            if (x.attrs.len != 0 or y.attrs.len != 0 or x.semi != .no or y.semi != .no) return false;
+            return sameExpr(q, a, x.value, b, y.value, depth + 1);
+        },
+        .lit => {
+            const u = @backingInt(l.token(i));
+            const v = @backingInt(r.token(j));
+            return q.source(a).tokens.tags[u] == q.source(b).tokens.tags[v] and
+                q.source(a).tokens.text[u] == q.source(b).tokens.text[v];
+        },
+        .expr_binary => |x| {
+            const y = r.as(.expr_binary, j);
+            return x.op == y.op and try sameExpr(q, a, x.lhs, b, y.lhs, depth + 1) and
+                try sameExpr(q, a, x.rhs, b, y.rhs, depth + 1);
+        },
+        .expr_call => |x| {
+            const y = r.as(.expr_call, j);
+            if (x.args.len != y.args.len or !try sameExpr(q, a, x.callee, b, y.callee, depth + 1)) return false;
+            for (l.list(x.args), r.list(y.args)) |u, v| {
+                if (!try sameExpr(q, a, u, b, v, depth + 1)) return false;
+            }
+            return true;
+        },
+        .expr_path => |x| {
+            const p = x.path;
+            const t = r.as(.expr_path, j).path;
+            const def = target(q, a, p) orelse return false;
+            if (target(q, b, t) != def or (q.kind(def) != .fn_ and q.kind(def) != .const_)) return false;
+            const lhs = try groundArgs(q, a, def, p) orelse return false;
+            const rhs = try groundArgs(q, b, def, t) orelse return false;
+            return lhs == rhs;
+        },
+        else => return false,
+    }
+}
+
+fn groundArgs(q: anytype, d: Def, def: Def, path: Index) Error!?ty.List {
+    const tr = &q.source(d).tree;
+    const p = tr.as(.path, path);
+    if (p.qself != .none or p.segments.len == 0) return null;
+    const segments = tr.list(p.segments);
+    for (segments[0 .. segments.len - 1]) |seg| if (tr.as(.segment, seg).args != .none) return null;
+    const args = tr.as(.segment, segments[segments.len - 1]).args;
+    const count = (try q.generics(def)).count();
+    if (args == .none) return if (count == 0) ty.Term.no_args else null;
+    if (tr.tag(args) != .angle_args) return null;
+    const nodes = tr.list(tr.as(.angle_args, args).args);
+    if (nodes.len != count) return null;
+    for (nodes) |n| if (tr.tag(n) != .ty_path) return null;
+    var ctx: Context = .{};
+    const actual = try paths.args(q, d, &ctx, def, args, .no_args);
+    return if (fixed(q, actual)) actual else null;
+}

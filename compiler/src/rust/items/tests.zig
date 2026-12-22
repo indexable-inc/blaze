@@ -322,3 +322,22 @@ test "rust.items disjoint impl heads need no array length evaluation" {
     }
     try t.expectEqual(3, count);
 }
+
+test "rust.items match closed constant arguments by resolved expression" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "u8", "u16" }, 0..) |arg, i| {
+        var db = try database(a, try std.mem.concat(a, u8, &.{
+            "#[lang=\"sized\"] trait S {} const fn f<T>()->usize { 1 } trait A<T> { fn g(t:T); } ",
+            "impl A<[u8; {f::<u8>() / 2}]> for u32 { fn g(t:[u8; {f::<",
+            arg,
+            ">() / 2}]) {} }",
+        }));
+        var q = db.worker(a, 0);
+        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+        try q.buildIndex();
+        const result = items.check.wellFormed(&q, db.crates[0].first(.impl));
+        if (i == 0) try result else try t.expectError(error.Reported, result);
+    }
+}
