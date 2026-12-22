@@ -11,6 +11,7 @@ const E = h.Expr;
 const P = h.Pat;
 const List = std.ArrayList;
 const sugar = @import("sugar.zig");
+const builtin = @import("builtin.zig");
 
 pub const Error = A.Error || error{
     BodyOwner,
@@ -33,6 +34,12 @@ pub const Error = A.Error || error{
     PatternSyntax,
     ExpressionSyntax,
     BuiltinExpression,
+    BuiltinOperands,
+    StaticAssembly,
+    AssemblyConstant,
+    AssemblySymbol,
+    MissingFormatTrait,
+    AmbiguousFormatTrait,
     YeetExpression,
     TryBlock,
     ForAwait,
@@ -104,6 +111,7 @@ fn Builder(comptime Names: type) type {
         bindings: std.AutoHashMapUnmanaged(Place, h.Local) = .empty,
         labels: std.AutoHashMapUnmanaged(Place, E) = .empty,
         children: std.AutoHashMapUnmanaged(Place, ids.Def) = .empty,
+        builtins: builtin.State = .{},
         closures: []h.Closure = &.{},
         paths: []h.Path = &.{},
         generics: []h.Path.Args = &.{},
@@ -148,7 +156,7 @@ fn Builder(comptime Names: type) type {
             try b.pat_origins.append(b.a, b.origin(i));
             return @fromBackingInt(id);
         }
-        fn tyNode(b: *B, i: I) Error!h.TyNode {
+        pub fn tyNode(b: *B, i: I) Error!h.TyNode {
             const id = try reserve(h.Origin, b.a, &b.types, 1);
             b.types.items[id] = b.origin(i);
             return @fromBackingInt(id);
@@ -166,7 +174,7 @@ fn Builder(comptime Names: type) type {
             p.* = data;
             return p;
         }
-        fn lookup(b: *B, i: I) Error!defs.Partial {
+        pub fn lookup(b: *B, i: I) Error!defs.Partial {
             const p = b.names.path(b.placeOf(i)) orelse return error.UnresolvedPath;
             if (p.res == .err) return error.UnresolvedPath;
             return p;
@@ -180,7 +188,7 @@ fn Builder(comptime Names: type) type {
             }
             return .{ .path = try b.path(i, p) };
         }
-        fn path(b: *B, i: I, res: defs.Partial) Error!*const h.Path {
+        pub fn path(b: *B, i: I, res: defs.Partial) Error!*const h.Path {
             const tr = b.tree();
             const x = tr.as(.path, i);
             if (x.qself != .none) return error.QualifiedPath;
@@ -472,7 +480,7 @@ fn Builder(comptime Names: type) type {
                 .expr_for => |x| try sugar.forLoop(b, i, x),
                 .expr_try => |x| try sugar.question(b, i, x.value),
                 .expr_await => return error.Await,
-                .expr_builtin => return error.BuiltinExpression,
+                .expr_builtin => |x| try builtin.lower(b, i, x),
                 .expr_infer => return error.AssignmentPattern,
                 .expr_range => |x| try sugar.rangeExpr(b, x),
                 .expr_closure => |x| try sugar.closure(b, i, x),

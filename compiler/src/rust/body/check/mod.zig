@@ -243,13 +243,16 @@ pub fn Context(comptime Q: type) type {
         pub fn written(c: *C, id: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !T {
             const i = @backingInt(id);
             const place = c.b.ty_nodes[i].place;
-            if (place.buffer != c.q.row(c.b.owner).place.buffer) return error.ExpandedBodyType;
+
             if (c.q.src(c.b.owner, place).tree.tag(place.node) == .ty_infer) {
                 c.ty_nodes[i] = try c.fresh(.general);
                 return c.ty_nodes[i];
             }
             var context: @import("../../items/context.zig").Context = .{ .output = .re_erased };
-            const raw = try @import("../../items/lower.zig").lower(c.q, c.b.owner, &context, place.node);
+            const raw = if (place.buffer == c.q.row(c.b.owner).place.buffer)
+                try @import("../../items/lower.zig").lower(c.q, c.b.owner, &context, place.node)
+            else
+                try @import("builtin.zig").expandedType(c, place);
             try c.annotations.append(c.a, .{ .ty = raw, .on = on });
             c.ty_nodes[i] = try types.fold.erase(c.ts, raw);
             return c.ty_nodes[i];
@@ -363,7 +366,7 @@ pub fn Context(comptime Q: type) type {
 const FieldKey = struct { owner: ids.Def, name: ids.Symbol };
 const FieldMap = std.AutoHashMapUnmanaged(FieldKey, u32);
 
-fn fields(c: anytype, d: ids.Def) ![]const ids.Def {
+pub fn fields(c: anytype, d: ids.Def) ![]const ids.Def {
     const adt = try c.q.adt(d);
     if (adt.kind == .enum_) return error.EnumProjection;
     const fs = adt.variants[0].fields;

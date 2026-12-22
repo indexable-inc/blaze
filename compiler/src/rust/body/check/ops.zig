@@ -111,7 +111,7 @@ fn comparison(op: h.Op) bool {
     };
 }
 
-fn place(c: anytype, e: E) !void {
+pub fn place(c: anytype, e: E) !void {
     switch (c.b.exprs[@backingInt(e)]) {
         .local, .field, .index, .path => return,
         .unary => |x| if (x.op == .deref) return,
@@ -235,16 +235,16 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             return c.ts.make(.{ .array = .{ .elem = elem, .len = len } });
         },
         .struct_ => return error.RecordConstruction,
-        .offset_of => return error.OffsetOf,
-        .format => return error.FormatArguments,
-        .asm_ => return error.InlineAssembly,
+        .offset_of => |x| return @import("builtin.zig").offset(c, e, x),
+        .format => |x| return @import("builtin.zig").format(c, x),
+        .asm_ => |x| return @import("builtin.zig").assembly(c, x),
         .err => return error.LoweringFault,
         .local, .path, .call, .method, .cast, .block, .if_, .let_, .match, .loop, .break_, .continue_, .return_ => return error.BodyExpressionDispatch,
     }
 }
 
 const Class = enum { signed, unsigned, float, bool, char, other };
-fn class(ts: ty.Types, v: T) Class {
+pub fn class(ts: ty.Types, v: T) Class {
     const k = ts.get(v);
     if (k != .prim) return .other;
     return switch (k.prim) {
@@ -256,14 +256,14 @@ fn class(ts: ty.Types, v: T) Class {
         .str, .never => .other,
     };
 }
-fn integer(k: Class) bool {
+pub fn integer(k: Class) bool {
     return k == .signed or k == .unsigned;
 }
 fn numeric(k: Class) bool {
     return integer(k) or k == .float;
 }
 
-fn thin(ts: ty.Types, pointee: T) bool {
+pub fn thin(ts: ty.Types, pointee: T) bool {
     return switch (ts.get(pointee)) {
         .prim => |p| p != .str,
         .ref, .ptr, .array, .fn_ptr, .fn_def => true,
@@ -287,6 +287,7 @@ pub fn validate(c: anytype) !void {
     for (c.b.exprs, 0..) |node, i| {
         const e: E = @fromBackingInt(@as(u32, @intCast(i)));
         switch (node) {
+            .asm_ => |x| try @import("builtin.zig").validate(c, x),
             .repeat => |x| {
                 const arr = c.ts.get(c.expr_ty[i]).array;
                 const len = c.ts.get(arr.len);
