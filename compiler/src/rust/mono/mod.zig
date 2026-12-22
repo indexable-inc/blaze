@@ -65,6 +65,7 @@ const Queue = struct {
     c: rust.ids.Symbol,
     jobs: std.ArrayList(Job) = .empty,
     ids: calls.Instances = .empty,
+    closures: @import("closures.zig").Family = .{},
     checked: std.AutoHashMapUnmanaged(Def, Checked) = .empty,
     pool: rust.code.constants.Pool,
     solve_cache: rust.types.solve.Cache = .{},
@@ -141,6 +142,13 @@ const Queue = struct {
     fn demand(self: *Queue, key: T, depth: u32) !void {
         if (self.ids.contains(key)) return;
         if (depth > 1024) return error.InstanceDepth;
+        if (self.closures.items.get(key)) |cl| {
+            const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
+            try self.ids.put(self.a, key, .{ .id = id, .signature = cl.signature });
+            try self.jobs.append(self.a, .{ .key = key, .depth = depth, .c = false });
+            self.out.chain = @max(self.out.chain, depth);
+            return;
+        }
         const f = self.ts.get(key).fn_def;
         const q = self.q;
         if (q.kind(f.def) != .fn_ and q.kind(f.def) != .assoc_fn) return error.GapCallableShim;
@@ -172,6 +180,10 @@ const Queue = struct {
     }
 
     fn graph(self: *Queue, d: Def, args: T) anyerror!Body {
+        if (self.closures.items.count() != 0) {
+            const key = try self.ts.make(.{ .fn_def = .{ .def = d, .args = args } });
+            if (self.closures.items.get(key)) |cl| return cl.body;
+        }
         const home = self.q.db.crates[d.crate];
         const q = self.q;
         const prev = q.current;
@@ -199,11 +211,13 @@ const Queue = struct {
             .const_, .assoc_const, .anon_const, .static => try q.typeOf(d),
             else => return error.GapGraphOwner,
         };
-        const result = try rust.flow.runWithItems(self.scratch, self.ts, q, &checked.h, &typed, try self.concrete(output, args), home.options.edition, self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn));
+        var children: std.ArrayList(Body) = .empty;
+        const result = try rust.flow.family(self.scratch, self.ts, q, &checked.h, &typed, try self.concrete(output, args), home.options.edition, self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn), &children);
         if (result == .fault) {
             self.out.fault = @tagName(result.fault.code);
             return error.FlowFault;
         }
+        if (children.items.len != 0) try self.closures.add(self.a, self.ts, &typed, children.items);
         return result.body;
     }
 
@@ -221,7 +235,21 @@ const Queue = struct {
 
     fn visit(self: *Queue, v: anytype, args: T, depth: u32, parent: ?Body) anyerror!@TypeOf(v) {
         const V = @TypeOf(v);
-        if (V == T) return if (parent == null) fold.subst(self.ts, v, args) else self.concrete(v, args);
+        if (V == T) return if (parent == null) fold.subst(self.ts, v, args) else self.closures.physical(self.ts, try self.concrete(v, args));
+        if (V == rust.graph.Place and self.closures.items.count() != 0) return self.closures.place(self.ts, parent.?, v);
+        if (V == rust.graph.Operand and v != .constant and self.closures.items.count() != 0) {
+            const p = if (v == .move) v.move else v.copy;
+            if (p.path.len == 0 and self.closures.envs.get(parent.?.locals[@backingInt(p.local)].ty) == T.unit)
+                return .{ .constant = .{ .ty = T.unit, .value = .zero_sized } };
+        }
+        if (V == rust.graph.Rvalue and v == .aggregate and v.aggregate.kind == .closure) {
+            const fields = try rust.code.range(rust.graph.Operand, parent.?.operands, v.aggregate.fields);
+            return switch (fields.len) {
+                0 => .{ .use = .{ .constant = .{ .ty = T.unit, .value = .zero_sized } } },
+                1 => .{ .use = try self.visit(fields[0], args, depth, parent) },
+                else => error.GapMultiCapture,
+            };
+        }
         // This tier and its oracle both use panic=abort.
         if (V == rust.graph.Unwind and v == .resume_) return .unreachable_;
         var out = v;
@@ -519,6 +547,10 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
     const entry = fixture[comptime std.mem.indexOf(u8, fixture, "#[unsafe").?..];
     const cases = [_]struct { S, usize }{
         .{ "fn leaf()->i32 { leaf() }", 2 },
+        .{ "fn leaf()->i32 { let f=|| 37; f() }", 3 },
+        .{ "fn leaf()->i32 { let x=37; let f=move || x; f() }", 3 },
+        .{ "fn leaf()->i32 { let x=37; let f=|| x; f() }", 3 },
+        .{ "fn f()->i32{37} fn leaf()->i32 { let p:fn()->i32=f; p() }", 3 },
         .{ "fn other()->i32{3} fn leaf()->i32{ if true {other()} else {other()} }", 3 },
         .{ "const N:usize=3; #[unsafe(no_mangle)] fn take(x:[u8;N])->i32{7} fn leaf()->i32{1}", 3 },
         .{ "const fn value()->i32{21} const fn nested()->i32{value()} const K:i32=nested(); fn leaf()->i32{ K }", 2 },
