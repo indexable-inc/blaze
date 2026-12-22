@@ -50,7 +50,6 @@ pub const Location = struct {
     column: u64,
     parent: ?b.Span,
     source: b.Span,
-    text: ?S,
     /// Spans with the same number have the same hygiene. 0 is that of the source as written, 1 to 3 are of the
     /// spans that every call gets, and what macros wrote is above.
     context: u32,
@@ -60,6 +59,28 @@ pub const Location = struct {
     variable: u32 = 0,
 };
 
+/// Part of a file. What stands between two tokens of one is in it, as no token has it.
+pub const Region = struct {
+    file: S,
+    start: u64,
+    text: S,
+
+    /// In order of file and start, no two touching.
+    pub fn find(all: []const Region, file: S, start: u64, end: u64) ?S {
+        const Key = struct { file: S, start: u64 };
+        const after = std.sort.upperBound(Region, all, Key{ .file = file, .start = start }, struct {
+            fn order(key: Key, r: Region) std.math.Order {
+                const files = std.mem.order(u8, key.file, r.file);
+                return if (files == .eq) std.math.order(key.start, r.start) else files;
+            }
+        }.order);
+        if (after == 0) return null;
+        const r = all[after - 1];
+        if (!std.mem.eql(u8, r.file, file) or end < start or end - r.start > r.text.len) return null;
+        return r.text[@intCast(start - r.start)..@intCast(end - r.start)];
+    }
+};
+
 pub const Diagnostic = struct {
     level: enum(u8) { err, warning, note, help },
     message: S,
@@ -67,8 +88,19 @@ pub const Diagnostic = struct {
     parent: ?usize,
 };
 
-/// A span the guest made: from the start of `place` to the end of `end`, with the hygiene of `context`. All three were sent.
-pub const Derived = struct { place: b.Span, end: b.Span, context: b.Span };
+/// A span the guest made: from the start of `place` to the end of `end`, with the hygiene of `context`. All three were
+/// sent. `skip` and `cut` bytes at its two ends are not in it.
+pub const Derived = struct {
+    place: b.Span,
+    end: b.Span,
+    context: b.Span,
+    skip: u32 = 0,
+    cut: u32 = 0,
+
+    fn sent(d: Derived) bool {
+        return d.place == d.context and d.place == d.end and d.skip == 0 and d.cut == 0;
+    }
+};
 
 /// The last context that is not of what a macro wrote.
 pub const mixed_context = 3;
@@ -80,6 +112,7 @@ pub const Server = struct {
     call_site: ?b.Span = null,
     a: std.mem.Allocator,
     spans: []const Location,
+    regions: []const Region = &.{},
     /// How many spans were sent when their places were not.
     unplaced: usize = 0,
     derived: std.ArrayList(Derived) = .empty,
@@ -196,8 +229,19 @@ pub const Server = struct {
         if (o.end != o.place) {
             const last = s.spans[@backingInt(o.end) - 1];
             loc.end = last.end;
-            loc.text = null;
             loc.source = span;
+        }
+        if (o.skip != 0 or o.cut != 0) {
+            loc.source = span;
+            const before = Region.find(s.regions, loc.file, loc.start, loc.start + o.skip) orelse return error.UnsupportedBridgeMethod;
+            const line = if (std.mem.findScalarLast(u8, before, '\n')) |at| at + 1 else 0;
+            if (line != 0) {
+                loc.line += std.mem.countScalar(u8, before, '\n');
+                loc.column = 1;
+            }
+            loc.column += std.unicode.utf8CountCodepoints(before[line..]) catch return error.InvalidMacroPosition;
+            loc.start += o.skip;
+            loc.end = std.math.sub(u64, loc.end, o.cut) catch return error.InvalidMacroPosition;
         }
         if (o.context != o.place) {
             const from = s.spans[@backingInt(o.context) - 1];
@@ -211,7 +255,49 @@ pub const Server = struct {
 
     fn resolvedAt(s: *Server, span: b.Span, at: b.Span) !b.Span {
         const from = try s.origin(span);
-        return s.derive(.{ .place = from.place, .end = from.end, .context = (try s.origin(at)).context });
+        var to = from;
+        to.context = (try s.origin(at)).context;
+        return s.derive(to);
+    }
+
+    /// From byte `first` of `span` to its byte `last`.
+    fn within(s: *Server, span: b.Span, first: u64, last: u64) !b.Span {
+        const o = try s.origin(span);
+        const loc = try s.location(span);
+        const length = loc.end - loc.start;
+        var to = o;
+        // Where one token has it all, no other is named, so that equal spans are the same.
+        if (first == length) {
+            const end = s.spans[@backingInt(o.end) - 1];
+            to.place = o.end;
+            to.skip = std.math.cast(u32, end.end - end.start - o.cut) orelse return error.InvalidMacroPosition;
+        } else to.skip = std.math.cast(u32, o.skip + first) orelse return error.InvalidMacroPosition;
+        if (last == 0) {
+            const start = s.spans[@backingInt(o.place) - 1];
+            to.end = o.place;
+            to.cut = std.math.cast(u32, start.end - start.start - o.skip) orelse return error.InvalidMacroPosition;
+        } else to.cut = std.math.cast(u32, o.cut + (length - last)) orelse return error.InvalidMacroPosition;
+        return s.derive(to);
+    }
+
+    /// `rustc_expand` gives an answer only for a literal, with a sign or without, and for a call of a macro that makes
+    /// one. Null if it gives none.
+    fn constant(s: *Server, index: u32) !?b.Stream {
+        var trees = s.streams.items[index].items;
+        while (trees.len == 1 and trees[0] == .group and trees[0].group.delimiter == .none) {
+            trees = s.streams.items[@backingInt(trees[0].group.stream orelse return null)].items;
+        }
+        const signed = trees.len == 2 and trees[0] == .punct and trees[0].punct.ch == '-';
+        const plain = trees.len == 1 and trees[0] == .ident and trees[0].ident.prefix == .normal and
+            (std.mem.eql(u8, trees[0].ident.symbol, "true") or std.mem.eql(u8, trees[0].ident.symbol, "false"));
+        if (plain or ((trees.len == 1 or signed) and trees[trees.len - 1] == .literal)) return try s.input(trees);
+        for (trees) |t| switch (t) {
+            // Only the compiler knows what the call gives.
+            .punct => |p| if (p.ch == '!') return error.UnsupportedBridgeMethod,
+            .group => return error.UnsupportedBridgeMethod,
+            .ident, .literal => {},
+        };
+        return null;
     }
 
     /// `rustc_span::Span::to`, and null for two files.
@@ -240,11 +326,13 @@ pub const Server = struct {
             .place = start.place,
             .end = if (second.end > first.end) to.end else from.end,
             .context = start.context,
+            .skip = start.skip,
+            .cut = if (second.end > first.end) to.cut else from.cut,
         });
     }
 
     fn variable(s: *const Server, o: Derived) !?struct { at: Location, from: Derived } {
-        if (o.place != o.end or o.place != o.context) return null;
+        if (!o.sent()) return null;
         const id = s.spans[@backingInt(o.place) - 1].variable;
         if (id == 0) return null;
         const span: b.Span = @fromBackingInt(id);
@@ -252,7 +340,7 @@ pub const Server = struct {
     }
 
     fn derive(s: *Server, pair: Derived) !b.Span {
-        if (pair.place == pair.context and pair.place == pair.end) return pair.place;
+        if (pair.sent()) return pair.place;
         const slot = try s.derivations.getOrPut(s.a, pair);
         if (!slot.found_existing) {
             try s.charge(1);
@@ -289,11 +377,26 @@ pub const Server = struct {
         return value;
     }
 
+    fn made(s: *Server, r: *b.Reader) !b.Tree {
+        const tree = try r.tree();
+        if (tree == .group and tree.group.delimiter == .fragment) return error.InvalidBridgeTag;
+        return s.importTree(tree);
+    }
+
     pub fn input(s: *Server, items: []const b.Tree) !b.Stream {
         try s.charge(items.len);
         var list = try Trees.initCapacity(s.a, items.len);
         for (items) |tree| list.appendAssumeCapacity(try s.importTree(tree));
         return s.store(list);
+    }
+
+    fn bound(r: *b.Reader) !union(enum) { included: u64, excluded: u64, unbounded } {
+        return switch (try r.number(u8)) {
+            0 => .{ .included = try r.number(u64) },
+            1 => .{ .excluded = try r.number(u64) },
+            2 => .unbounded,
+            else => error.InvalidBridgeTag,
+        };
     }
 
     fn optionalText(w: *b.Writer, value: ?S) !void {
@@ -337,13 +440,19 @@ pub const Server = struct {
                     for (trees) |tree| {
                         var value = tree;
                         if (value == .group) {
+                            if (value.group.delimiter == .fragment) value.group.delimiter = .none;
                             if (value.group.stream) |inner| value.group.stream = try s.expose(@backingInt(inner));
                         }
                         try w.tree(value);
                     }
                 }
             },
-            .ts_from_token_tree => try w.handle(try s.input(&.{try r.tree()})),
+            .ts_from_token_tree => {
+                try s.charge(1);
+                var list = try Trees.initCapacity(s.a, 1);
+                list.appendAssumeCapacity(try s.made(&r));
+                try w.handle(try s.store(list));
+            },
             .ts_concat_trees, .ts_concat_streams => {
                 var list: Trees = .empty;
                 if (!try r.flag()) {
@@ -361,7 +470,7 @@ pub const Server = struct {
                 for (0..@as(usize, @intCast(count))) |_| {
                     if (op == .ts_concat_trees) {
                         try s.charge(1);
-                        try list.append(s.a, try s.importTree(try r.tree()));
+                        try list.append(s.a, try s.made(&r));
                     } else {
                         const index = try s.resolve(try r.handle(b.Stream), true);
                         try s.charge(s.streams.items[index].items.len);
@@ -395,13 +504,9 @@ pub const Server = struct {
                     .span_file => try w.text(loc.file),
                     .span_local_file => try optionalText(&w, loc.local),
                     .span_source_text => {
-                        const o = try s.origin(span);
-                        // The text between two sent spans was not sent.
-                        if (o.end != o.place) {
-                            s.refused = @tagName(op);
-                            return error.UnsupportedBridgeMethod;
-                        }
-                        try optionalText(&w, loc.text);
+                        s.refused = @tagName(op);
+                        // Its ends are too far apart for one region.
+                        try optionalText(&w, Region.find(s.regions, loc.file, loc.start, loc.end) orelse return error.UnsupportedBridgeMethod);
                     },
                     else => unreachable,
                 }
@@ -437,9 +542,41 @@ pub const Server = struct {
                 try w.flag(span == null);
                 if (span) |id| try w.handle(id);
             },
-            .ts_expand_expr, .span_start, .span_end, .span_subspan => {
+            .span_start => {
                 s.refused = @tagName(op);
-                return error.UnsupportedBridgeMethod;
+                try w.handle(try s.within(try r.handle(b.Span), 0, 0));
+            },
+            .span_end => {
+                s.refused = @tagName(op);
+                const span = try r.handle(b.Span);
+                const loc = try s.location(span);
+                try w.handle(try s.within(span, loc.end - loc.start, loc.end - loc.start));
+            },
+            .span_subspan => {
+                s.refused = @tagName(op);
+                const span = try r.handle(b.Span);
+                const loc = try s.location(span);
+                const length = loc.end - loc.start;
+                // Past the last number there is no span either.
+                const first = switch (try bound(&r)) {
+                    .included => |n| n,
+                    .excluded => |n| n +| 1,
+                    .unbounded => 0,
+                };
+                const last = switch (try bound(&r)) {
+                    .included => |n| n +| 1,
+                    .excluded => |n| n,
+                    .unbounded => length,
+                };
+                const found = first < last and last <= length;
+                try w.flag(!found);
+                if (found) try w.handle(try s.within(span, first, last));
+            },
+            .ts_expand_expr => {
+                s.refused = @tagName(op);
+                const literal = try s.constant(try s.resolve(try r.handle(b.Stream), false));
+                try w.flag(literal == null);
+                if (literal) |id| try w.handle(id);
             },
         }
         if (r.rest.len != 0) return error.TrailingBridgeData;
@@ -453,7 +590,7 @@ test "rust.host bridge streams consume handles and validate tracked inputs" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const span: b.Span = @fromBackingInt(1);
-    var s = Server{ .a = arena.allocator(), .spans = &.{.{ .start = 4, .end = 5, .line = 2, .column = 3, .source = span, .parent = null, .file = "input", .local = null, .text = "+", .context = 0 }} };
+    var s = Server{ .a = arena.allocator(), .spans = &.{.{ .start = 4, .end = 5, .line = 2, .column = 3, .source = span, .parent = null, .file = "input", .local = null, .context = 0 }}, .regions = &.{.{ .file = "input", .start = 4, .text = "+" }} };
     var bytes: [512]u8 = undefined;
     const one = "\x01\x00\x00\x00";
     const two = "\x02\x00\x00\x00";
@@ -481,9 +618,9 @@ test "rust.host bridge streams consume handles and validate tracked inputs" {
     }
     var places: [5]Location = undefined;
     for (&places, 0.., [_]u32{ 0, 0, 5, 6, 2 }) |*loc, i, context| {
-        loc.* = .{ .file = "f", .local = null, .start = 10 * i, .end = 10 * i + 5, .line = 1, .column = 10 * i + 1, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(i + 1))), .text = "word_", .context = context };
+        loc.* = .{ .file = "f", .local = null, .start = 10 * i, .end = 10 * i + 5, .line = 1, .column = 10 * i + 1, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(i + 1))), .context = context };
     }
-    var placed = Server{ .a = arena.allocator(), .spans = &places };
+    var placed = Server{ .a = arena.allocator(), .spans = &places, .regions = &.{.{ .file = "f", .start = 0, .text = "wor\nd /* x */ords     " }} };
     const three = "\x03\x00\x00\x00";
     const join = "\x18";
     // A join is the same span from either end, and has the text of neither.
@@ -493,12 +630,44 @@ test "rust.host bridge streams consume handles and validate tracked inputs" {
     const all = try placed.location(@fromBackingInt(6));
     try t.expectEqual(0, all.start);
     try t.expectEqual(15, all.end);
-    try t.expectError(error.UnsupportedBridgeMethod, placed.dispatch("\x1b\x06\x00\x00\x00", &bytes));
+    // What stands between the two is in the text.
+    try t.expectEqualStrings("wor\nd /* x */or", (try placed.dispatch("\x1b\x06\x00\x00\x00", &bytes))[10..]);
     // Of two contexts the one that is not the source's stays, then the first.
     for ([_]S{ one ++ three, three ++ one, three ++ "\x05\x00\x00\x00", "\x05\x00\x00\x00" ++ three }, [_]u8{ 3, 3, 3, 5 }) |pair, id| {
         try t.expectEqualSlices(u8, &.{ 0, 0, id, 0, 0, 0 }, try placed.dispatch(try std.mem.concat(arena.allocator(), u8, &.{ join, pair }), &bytes));
     }
     const four = "\x04\x00\x00\x00";
+    // Places 0 to 5 and 10 to 15, joined. An end is empty, and a part of a part counts from its own start.
+    var two_lines = places[0..2].*;
+    two_lines[1].line = 2;
+    two_lines[1].column = 7;
+    var cuts = Server{ .a = arena.allocator(), .spans = &two_lines, .regions = placed.regions };
+    const both = try cuts.derive(.{ .place = @fromBackingInt(1), .end = @fromBackingInt(2), .context = @fromBackingInt(1) });
+    for ([_]struct { u64, u64, u64, u64, u64, u64 }{
+        .{ 0, 0, 0, 0, 1, 1 },
+        .{ 15, 15, 15, 15, 2, 12 },
+        .{ 2, 6, 2, 6, 1, 3 },
+        .{ 5, 14, 5, 14, 2, 2 },
+    }) |x| {
+        const loc = try cuts.location(try cuts.within(both, x[0], x[1]));
+        try t.expectEqual([4]u64{ x[2], x[3], x[4], x[5] }, [4]u64{ loc.start, loc.end, loc.line, loc.column });
+    }
+    const inner = try cuts.location(try cuts.within(try cuts.within(both, 2, 14), 3, 4));
+    try t.expectEqual([2]u64{ 5, 6 }, [2]u64{ inner.start, inner.end });
+    const far = "\x00\x00\x00\x00\x00\x00\x00\x00";
+    try t.expectEqualSlices(u8, "\x00\x01", try cuts.dispatch("\x19" ++ one ++ "\x01\x02" ++ far[1..] ++ "\x01\x03" ++ far[1..], &bytes));
+    try t.expectEqualSlices(u8, "\x00\x01", try cuts.dispatch("\x19" ++ one ++ "\x02\x00\x05" ++ far[1..], &bytes));
+    try t.expectEqual(0, (try cuts.dispatch("\x19" ++ one ++ "\x02\x00\x04" ++ far[1..], &bytes))[1]);
+    // `- 1` and what only a macro call could make constant.
+    const text_span: b.Span = @fromBackingInt(1);
+    const minus: b.Tree = .{ .punct = .{ .ch = '-', .joint = false, .span = text_span } };
+    const digit: b.Tree = .{ .literal = .{ .kind = .integer, .symbol = "1", .suffix = null, .span = text_span } };
+    const named: b.Tree = .{ .ident = .{ .symbol = "a", .prefix = .normal, .span = text_span } };
+    const bang: b.Tree = .{ .punct = .{ .ch = '!', .joint = false, .span = text_span } };
+    for ([_][]const b.Tree{ &.{ minus, digit }, &.{digit}, &.{named}, &.{ digit, minus, digit } }, [_]bool{ true, true, false, false }) |trees, known| {
+        try t.expectEqual(known, try cuts.constant(try cuts.resolve(try cuts.input(trees), false)) != null);
+    }
+    try t.expectError(error.UnsupportedBridgeMethod, cuts.constant(try cuts.resolve(try cuts.input(&.{ named, bang }), false)));
     // Two that macros made: the first, unless one was given to the macro that made the other, or both to one.
     for ([_][3]u32{ .{ 0, 0, 3 }, .{ 4, 0, 6 }, .{ 0, 3, 7 }, .{ 5, 5, 5 }, .{ 5, 0, 3 } }, [_]u32{ 0, 6, 5, 2, 0 }) |x, context| {
         places[2].variable = x[0];

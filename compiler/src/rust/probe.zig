@@ -58,7 +58,10 @@ const Verdict = struct {
     }
 
     fn itemFaults(v: *Verdict, faults: anytype) !void {
-        for (faults) |f| try v.note(coded(f.reason), f.reason, f.def, null, null);
+        for (faults) |f| {
+            const reason = v.crates[f.def.crate].options.symbols.get(f.reason);
+            try v.note(coded(reason), reason, f.def, null, null);
+        }
     }
 
     fn result(v: *const Verdict, a: A) !Result {
@@ -315,7 +318,7 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
 /// What a program needs besides a library: `fn main()`. A result other than `()` is not judged here.
 fn entry(q: anytype, types: ty.Types, root: *const names.Crate, top: ids.Def, verdict: *Verdict) !void {
     const name = try root.intern("main");
-    const found = root.table.resolve(root.table.root, .values, &.{name}, false) orelse return verdict.note(true, "E0601", top, null, null);
+    const found = root.table.resolve(root.table.root, .values, &.{name}, .scope) orelse return verdict.note(true, "E0601", top, null, null);
     if (found.unresolved != 0 or found.res != .def or q.kind(found.res.def) != .fn_) return verdict.note(false, "InvalidMain", top, null, null);
     const d = found.res.def;
     const sig = types.get((try q.signature(d)).sig).sig;

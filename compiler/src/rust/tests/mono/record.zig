@@ -94,6 +94,9 @@ const Library = struct {
     }
 
     fn program(l: *Library, a: A, source: S, product: *mono.Product) !void {
+        return l.measured(a, source, product, null);
+    }
+    fn measured(l: *Library, a: A, source: S, product: *mono.Product, coverage: ?*mono.Coverage) !void {
         const library = l.front.crates.items[0];
         const n = l.beside.items.len;
         var front: session.Session = try .init(a, try std.mem.concat(a, *const names.Crate, &.{ &.{library}, l.beside.items }));
@@ -109,7 +112,8 @@ const Library = struct {
         defer bodies.stored.release(&q);
         // A score goes on without the impls that have no place.
         q.buildIndex() catch |err| if (err != error.Reported) return err;
-        return mono.fromDatabase(a, &db, root, null, product, null);
+        if (coverage) |c| c.* = .{ .root = root.options.id };
+        return mono.fromDatabase(a, &db, root, null, product, if (coverage) |c| .{ .backing = t.allocator, .coverage = c } else null);
     }
 
     fn expect(l: *Library, source: S, expected: i32) !void {
@@ -200,6 +204,30 @@ test "rust.mono what fails in one program is made again in the next" {
     try t.expectError(error.Reported, l.program(arena.allocator(), "fn f()->i32{middle()}", &product));
     _ = l.beside.pop();
     try l.expect("fn f()->i32{middle()}", whole);
+}
+
+// Reduced from gix-hash. The lane that makes records for `Common` ends before the program that uses it, and it was the
+// first to evaluate the constant in the type, so the program's answer had words in the lane's memory. `t.allocator`
+// fills what is freed.
+test "rust.mono what a refused constant says outlives the lane that evaluated it" {
+    var budget: Budget = .init(t.allocator, std.math.maxInt(usize));
+    var l: Library = undefined;
+    try l.init(shared, 4);
+    defer l.deinit();
+    try l.addMiddle("#![no_core] use entry::*; const BAD:usize=1u8; pub fn holds()->i32{ let x:&[u8;BAD]; 1 }", &budget, 1 << 30);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var found: [2]mono.Coverage = undefined;
+    for (&found) |*coverage| {
+        var product: mono.Product = .{};
+        try l.measured(a, "fn f()->i32{0} fn g()->i32{holds()}", &product, coverage);
+    }
+    for (found) |coverage| {
+        errdefer for (coverage.failures.items) |f| std.debug.print("{t} {s} {?}\n", .{ f.step, f.reason, f.why });
+        try t.expectEqual(1, coverage.failures.items.len);
+        for (coverage.failures.items) |f| try t.expectEqualStrings("mismatched_types u8", l.front.symbols.get((f.why orelse return error.NoCause).reason));
+    }
 }
 
 // Reduced from tokio's semaphore: the function of a coroutine has the name of the coroutine's owner, and a record can

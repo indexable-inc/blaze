@@ -4,14 +4,14 @@
 //! What a result depends on, and so what a key that outlives the database has to hold:
 //! - the definition's syntax after expansion, with every name in it resolved. This includes the
 //!   anonymous constants inside, which are checked with it, and the traits in scope at each block;
-//! - the edition of its crate;
+//! - the edition of its crate and its `recursion_limit` (`recursion.zig`);
 //! - each item answer the check read, by (definition, topic): `types/cache.zig` answers them all;
 //! - each lookup in the impl index, by its key and not by what it found: a new impl changes an
 //!   answer that was empty;
 //! - the value of each constant that a type names, and so the bodies that evaluation read;
 //! - `obligations`, which is set for the whole database.
-//! Nothing records these reads yet. Until something does, a result is valid for its database only,
-//! where none of them can change. Terms and symbols are ids of the session's interners.
+//! `types/reads.zig` records them for the program's own crates, so that `reuse.zig` can tell which bodies
+//! an edit leaves right. Terms and symbols are ids of the session's interners.
 //!
 //! A body of the library belongs to the library's database, which every program of a run shares. The
 //! rules of Rust let it depend on nothing above: the library was checked before any program existed.
@@ -72,7 +72,7 @@ pub const Checked = union(enum) {
         pub fn list(r: Refused, q: *Worker) A.Error!void {
             q.why = r.blame();
             const cause = r.cause orelse return;
-            for (q.faults.items) |f| if (f.def == cause.def and f.state == cause.state and std.mem.eql(u8, f.reason, cause.reason)) return;
+            for (q.faults.items) |f| if (f.def == cause.def and f.state == cause.state and f.reason == cause.reason) return;
             try q.note(cause);
         }
     };
@@ -95,7 +95,7 @@ pub const Room = struct {
         const room: *Room = if (q.checker) |known| @ptrCast(@alignCast(known)) else new: {
             const backing = q.query_scratch orelse q.a;
             const room = try q.a.create(Room);
-            room.solved = .{ .wide = try .create(q.a) };
+            room.solved = .{ .wide = try .create(q.a), .sources = if (q.reads != null) try .create(q.a, .wide) else null };
             room.arena = .init(backing);
             room.depth = 0;
             try room.local.init(backing);
@@ -183,6 +183,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
 
 fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {
     const home = q.db.crates[d.crate];
+    q.whole(d);
     const h = try a.create(hir.Body);
     h.* = try lower(a, home, d, home.symbols);
     return .{ .h = h.*, .t = try checkCached(a, ts, q, h, home.options.edition, solved) };

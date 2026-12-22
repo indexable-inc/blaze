@@ -285,7 +285,7 @@ fn part(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, d
     if (path.items.len == 1 and !global and !collect.opaqueMark(c, site)) {
         if (c.reader.find(c, scope, path.items[0], v.tokens.context(first))) |d| return eager(c, scope, p, d, v, first, i + 2, last - 1, depth, scalar);
     }
-    const r = collect.bangPath(c, c.scope(scope), site, path.items, global) orelse return error.UnresolvedEagerMacro;
+    const r = collect.bangPath(c, c.scope(scope), site, path.items, if (global) c.absolute(v.tokens.editionAt(first)) else .scope) orelse return error.UnresolvedEagerMacro;
     if (r.unresolved != 0 or r.res != .def) return error.UnresolvedEagerMacro;
     return eager(c, scope, p, r.res.def, v, first, i + 2, last - 1, depth, scalar);
 }
@@ -328,7 +328,7 @@ fn eager(c: *Crate, scope: ids.Def, p: Place, d: ids.Def, v: tt.View, first: u32
             depth += 1;
         }
     }
-    if (depth >= (c.builtins.attributes.recursion_limit orelse 128)) return error.EagerRecursionLimit;
+    if (depth >= @import("../../recursion.zig").ofCrate(c)) return error.EagerRecursionLimit;
     const key = c.home(d).metadata.items[d.index].builtin orelse {
         const out = if (proc.of(c, d, .function))
             try proc.nested(c, c.options.expander orelse return error.MissingMacroOutput, d, p, v, first, begin, stop) orelse return error.BuiltinReported

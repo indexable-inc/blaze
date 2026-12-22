@@ -563,6 +563,17 @@ pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
         },
         else => return null,
     };
+    // An undecided goal must leave no bindings: they would wake it again, forever.
+    const before = c.table.snapshot();
+    const r = attempt(c, s, pred, quantified) catch |err| {
+        c.table.rollback(before);
+        return err;
+    };
+    if (r != null and r.?.status == .yes) c.table.commit(before) else c.table.rollback(before);
+    return r;
+}
+
+fn attempt(c: anytype, s: anytype, pred: T, quantified: bool) anyerror!?Result {
     var b = try useBound(c, pred) orelse return null;
     if (b.is_async) return null;
     const cl = try c.lambda.get(c.ts.get(b.self).closure.def);

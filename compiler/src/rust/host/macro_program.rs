@@ -1,5 +1,6 @@
 // The program around one macro crate. `ENTRIES` is written by host/macros.zig.
-// A program has no compiler beside it, so it opens the library that is one.
+// A program has no compiler beside it, so it opens the library that is one. All else belongs there, in macro_parents.c:
+// an edit here compiles the program of every macro crate again, and an edit there none.
 #![feature(proc_macro_internals)]
 #![allow(internal_features)]
 extern crate proc_macro;
@@ -13,7 +14,7 @@ struct Entry {
     client: Client,
     attribute: u8,
 }
-type Serve = unsafe extern "C" fn(*const Entry, usize, *const u8, usize) -> c_int;
+type Run = unsafe extern "C" fn(*const Entry, usize) -> c_int;
 unsafe extern "C" {
     fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
     fn dlsym(image: *mut c_void, name: *const c_char) -> *mut c_void;
@@ -21,30 +22,16 @@ unsafe extern "C" {
 }
 
 fn main() {
-    let library = std::env::var_os("BLAZE_MACRO_HOST").unwrap();
-    // No other thread runs yet, and no macro shall see it.
-    unsafe { std::env::remove_var("BLAZE_MACRO_HOST") };
-    let library = CString::new(library.into_vec()).unwrap();
-    let out = std::env::var_os("OUT_DIR").unwrap();
-    let packet = std::fs::read(std::path::Path::new(&out).join("requests")).unwrap();
-    // OUT_DIR held the packet. A macro shall see that of the crate that calls it, if any.
-    unsafe {
-        match std::env::var_os("BLAZE_MACRO_OUT") {
-            Some(own) => std::env::set_var("OUT_DIR", own),
-            None => std::env::remove_var("OUT_DIR"),
-        }
-        std::env::remove_var("BLAZE_MACRO_OUT");
-    }
-    // RTLD_NOW. The library exports `Serve` under this name, and both slices
-    // live throughout the call.
+    let library = CString::new(std::env::var_os("BLAZE_MACRO_HOST").unwrap().into_vec()).unwrap();
+    // RTLD_NOW. The library exports `Run` under this name, and ENTRIES lives as long as the program.
     let code = unsafe {
         let image = dlopen(library.as_ptr(), 2);
-        let entry = if image.is_null() { image } else { dlsym(image, c"blaze_macro_serve".as_ptr()) };
+        let entry = if image.is_null() { image } else { dlsym(image, c"blaze_macro_run".as_ptr()) };
         if entry.is_null() {
             eprintln!("{}", CStr::from_ptr(dlerror()).to_string_lossy());
             std::process::exit(70);
         }
-        std::mem::transmute::<*mut c_void, Serve>(entry)(ENTRIES.as_ptr(), ENTRIES.len(), packet.as_ptr(), packet.len())
+        std::mem::transmute::<*mut c_void, Run>(entry)(ENTRIES.as_ptr(), ENTRIES.len())
     };
     std::process::exit(code);
 }

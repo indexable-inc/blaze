@@ -2,6 +2,7 @@
 const std = @import("std");
 const tables = @import("unwind_tables.zig");
 const macho = @import("macho_unwind.zig");
+const elf64 = @import("elf64.zig");
 const t = std.testing;
 
 const Reader = struct {
@@ -33,7 +34,7 @@ const Reader = struct {
 const Found = struct { lsda: ?usize, personality: ?usize, size: u64, saved: [32]?u64 };
 
 /// The entry at `at` of `.eh_frame`, checked to belong to `start..end`.
-fn frame(image: []const u8, at: usize, start: usize, end: usize) !Found {
+fn frame(image: []const u8, machine: tables.Machine, at: usize, start: usize, end: usize) !Found {
     var r: Reader = .{ .b = image, .at = at };
     const stop = r.word() + r.at;
     const back = r.at;
@@ -46,7 +47,7 @@ fn frame(image: []const u8, at: usize, start: usize, end: usize) !Found {
     cie.at += augmentation.len + 1;
     try t.expectEqual(1, cie.uleb());
     try t.expectEqual(0x78, cie.byte());
-    try t.expectEqual(30, cie.byte());
+    try t.expectEqual(machine.ret, cie.byte());
     _ = cie.uleb();
     for (augmentation[1..]) |c| switch (c) {
         'P' => {
@@ -56,6 +57,8 @@ fn frame(image: []const u8, at: usize, start: usize, end: usize) !Found {
         'L', 'R' => try t.expectEqual(0x1b, cie.byte()),
         else => return error.Augmentation,
     };
+    // The call itself leaves the return address on an Intel stack.
+    if (machine.ret == 16) try t.expectEqualSlices(u8, &.{ 0x80 | 16, 1 }, image[cie.at..][0..2]);
     try t.expectEqual(start, r.relative());
     try t.expectEqual(end - start, r.word());
     const extra = r.uleb();
@@ -65,7 +68,7 @@ fn frame(image: []const u8, at: usize, start: usize, end: usize) !Found {
     while (r.at < stop) switch (r.byte()) {
         0 => {},
         0x0c => {
-            try t.expectEqual(29, r.uleb());
+            try t.expectEqual(@as(u64, if (machine.ret == 16) 6 else 29), r.uleb());
             out.size = r.uleb();
         },
         0x80...0xbf => |op| out.saved[op & 0x3f] = r.uleb() * 8,
@@ -168,7 +171,7 @@ test "rust.code unwind tables lead every address of a call to its frame and its 
                 try t.expect(f.frame == null);
                 continue;
             };
-            const got = try frame(image, made.frames + hint, f.start, f.end);
+            const got = try frame(image, .arm, made.frames + hint, f.start, f.end);
             const want = f.frame.?;
             try t.expectEqual(want.size, got.size);
             try t.expectEqual(want.size, got.saved[29]);
@@ -194,6 +197,34 @@ test "rust.code unwind tables lead every address of a call to its frame and its 
     }
     try t.expectEqual(null, indexed(info, code + at));
 
+    // In a Linux program the unwinder starts at a program header.
+    const program = try elf64.emitLinkedElf(a, .aarch64, .{ .code = image[0..at], .rodata = image[at..], .unwind = made });
+    const elf = std.elf;
+    const top = std.mem.bytesToValue(elf.Elf64_Ehdr, program[0..64]);
+    const headers = std.mem.bytesAsSlice(elf.Elf64.Phdr, program[@intCast(top.e_phoff)..][0 .. @as(usize, top.e_phnum) * 56]);
+    const base = headers[0].vaddr;
+    const header: elf.Elf64.Phdr = for (headers) |h| {
+        if (h.type == elf.PT.GNU_EH_FRAME) break h;
+    } else return error.NoUnwindHeader;
+    try t.expect(headers[0].type == .LOAD and header.offset + header.filesz <= headers[0].filesz and header.vaddr == base + header.offset);
+    const start: usize = @intCast(for (std.mem.bytesAsSlice(elf.Elf64_Shdr, program[@intCast(top.e_shoff)..][0 .. @as(usize, top.e_shnum) * 64])) |h| {
+        if (h.sh_flags & elf.SHF_EXECINSTR != 0 and h.sh_size == at) break h.sh_offset;
+    } else return error.NoText);
+    const origin: i64 = @intCast(header.offset);
+    var h: Reader = .{ .b = program, .at = @intCast(header.offset) };
+    try t.expectEqual([4]u8{ 1, 0x1b, 0x03, 0x3b }, [4]u8{ h.byte(), h.byte(), h.byte(), h.byte() });
+    try t.expectEqual(start + made.frames, h.relative());
+    var left = h.word();
+    for (functions) |f| if (f.frame) |want| {
+        left -= 1;
+        try t.expectEqual(@as(i64, @intCast(start + f.start)), origin + @as(i32, @bitCast(h.word())));
+        const got = try frame(program, .arm, @intCast(origin + @as(i32, @bitCast(h.word()))), start + f.start, start + f.end);
+        try t.expectEqual(want.size, got.size);
+        if (got.personality) |p| try t.expectEqual(start + functions[1].start, p);
+    };
+    try t.expectEqual(0, left);
+    try t.expectEqual(header.offset + header.filesz, h.at);
+
     // A pad that the personality would read as none, a return outside the function, and pads without a frame.
     const frame_: tables.Frame = .{ .base = 29, .size = 16 };
     for ([_]tables.Function{
@@ -204,5 +235,64 @@ test "rust.code unwind tables lead every address of a call to its frame and its 
     }) |bad| {
         var out: std.ArrayListUnmanaged(u8) = .empty;
         try t.expectError(error.InvalidLanding, tables.write(a, &out, 16, .arm, 0, &.{bad}));
+    }
+}
+
+test "rust.code unwind tables of x86-64 say where its prologue keeps each register" {
+    const ssa = @import("../ir/ssa/mod.zig");
+    const x86 = @import("x86_64.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]u32{ 8, 64 }) |alignment| {
+        var m: ssa.Module = .{};
+        var b = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const own = try b.stackAlloc(64, alignment);
+        const x = try b.param(0);
+        const y = try b.mul(x, x);
+        const z = try b.mul(y, x);
+        const got = try b.call(1, .u64, &.{ try b.reinterpret(own, .u64), y, z });
+        const normal = try b.createBlock();
+        const pad = try b.createBlock();
+        try b.unwind(normal, pad);
+        for ([_]u32{ normal, pad }) |block| {
+            try b.sealBlock(block);
+            b.switchToBlock(block);
+            const first = if (block == pad) try b.reinterpret(try b.caught(.cleanup), .u64) else got;
+            try b.ret(try b.add(try b.add(first, x), try b.add(y, z)));
+        }
+        _ = try m.addFunction(a, try b.finish());
+        var leaf = try ssa.SsaBuilder.init(a, "leaf", &.{ .u64, .u64, .u64 }, .u64);
+        leaf.switchToBlock(try leaf.createBlock());
+        try leaf.sealBlock(0);
+        try leaf.ret(try leaf.param(0));
+        m.personality = try m.addFunction(a, try leaf.finish());
+        const c = try x86.compileModule(a, &m, .native);
+        try t.expect(c.unwind.pads and c.unwind.entries[1].at == null);
+        const code = c.functionBytes(0);
+        const found = try frame(c.asBytes(), .x86_64, c.unwind.frames + c.unwind.entries[0].at.?, 0, code.len);
+        try t.expectEqual(c.fn_byte_offsets.items[1], found.personality);
+        try t.expectEqual(16, found.size);
+        try t.expectEqual(16, found.saved[6]);
+        const call = for (0..code.len - 5) |i| {
+            if (code[i] == 0xe8 and std.mem.readInt(i32, code[i + 1 ..][0..4], .little) + @as(i64, @intCast(i + 5)) == found.personality.?) break i;
+        } else return error.NoCall;
+        var kept: usize = 0;
+        for ([_]struct { u8, x86.Reg }{ .{ 3, .rbx }, .{ 12, .r12 }, .{ 13, .r13 }, .{ 14, .r14 } }) |r| {
+            const below = found.saved[r[0]] orelse continue;
+            var store: std.ArrayListUnmanaged(u8) = .empty;
+            try x86.enc.storeBase64(&store, a, r[1], .rbp, 16 - @as(i32, @intCast(below)));
+            const at = std.mem.indexOf(u8, code, store.items) orelse return error.NotKeptThere;
+            try t.expect(at < call);
+            kept += 1;
+        }
+        try t.expect(kept >= 3);
+        // The pad belongs to the byte before the return address.
+        const returns = call + 5;
+        try t.expect(try lookup(c.asBytes(), found.lsda.?, returns - 1) == .cleanup);
+        try t.expectEqual(Answer.pass, try lookup(c.asBytes(), found.lsda.?, returns));
+        _ = try elf64.emitExecutable(a, .{ .x86_64 = &c }, 0);
     }
 }
