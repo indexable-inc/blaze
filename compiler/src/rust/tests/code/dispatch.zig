@@ -23,6 +23,8 @@ test "rust.code patterns with alternatives, nested bindings and slice rests run"
         .{ "fn g(x:O)->i32{match x{O::A(y)|O::B(y)=>y,O::C=>5}} fn f()->i32{g(O::A(100))+g(O::B(20))+g(O::C)}", 125 },
         .{ "fn g(x:i32,y:i32)->i32{match (x,y){(1,z)|(z,1)=>z,_=>0}} fn f()->i32{g(1,40)+g(2,1)+g(3,3)}", 42 },
         .{ "fn g(x:i32)->i32{match x{-5..=-2=>1,-1=>2,y@(3|4)=>y*10,_=>0}} fn f()->i32{g(-5)+g(-1)+g(4)+g(-6)}", 43 },
+        // The value of the block after `else` is a `!` that an arm moves there.
+        .{ "enum R<T>{Yes(T),No(i32)} fn g(x:O)->i32{let O::A(y)=x else {match R::No(7) {R::Yes(v)=>v,R::No(n)=>return n}}; y} fn f()->i32{g(O::A(30))+g(O::C)}", 37 },
         .{ "fn g(x:&[i32])->i32{match x{[a,m@..,b]=>*a+*b+g(m),[a]=>*a*100,[]=>0}} fn f()->i32{g(&[1,2,3,4,5])}", 312 },
         // Part of an array is a shorter array.
         .{ "fn f()->i32{let x=[1,2,3,4,5]; let [a,m@..,b]=&x; *a+*b*10+m[1]*100+m[2]*1000}", 4351 },
