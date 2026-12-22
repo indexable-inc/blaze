@@ -1301,6 +1301,26 @@ test "rust.flow the temporaries of a matched value live as long as the statement
     });
 }
 
+test "rust.flow a let in a match guard binds for the arm, and ends before the bindings of the pattern" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(o:O<i32>)->i32 {match o{O::A(x) if let O::A(y)=g(&x)=>x+*y,O::A(x) if let O::A(y)=n(x) && y>x=>y,_=>0}} enum O<T>{A(T),B} fn g(x:&i32)->O<&i32>{O::A(x)} fn n(x:i32)->O<i32>{O::B}", 0 },
+        .{ "fn f(o:O<Own>) {match o{O::A(x) if let O::A(y)=g(&x)=>{t(x); u(y)},_=>{}}} enum O<T>{A(T),B} struct Own(i32); fn g(x:&Own)->O<&i32>{O::B} fn t(x:Own){} fn u(y:&i32){}", 505 },
+        .{ "fn f<'a>(o:O<Slot<'a>>) {match o{O::A(mut x) if let O::A(y)=n()=>{x.put(&y);},_=>{}}} enum O<T>{A(T),B} struct Slot<'a>(&'a i32); impl<'a> D for Slot<'a>{fn release(&mut self){}} impl<'a> Slot<'a>{fn put(&mut self,x:&'a i32){}} fn n()->O<i32>{O::B}", 597 },
+        .{ "fn f(s:&str) {match 1{x if let O::A(y)=h(s).get()=>u(y),_=>{}}} struct W<'a>(&'a str); fn h<'a>(s:&'a str)->W<'a>{W(s)} enum O<T>{A(T),B} impl<'a> W<'a>{fn get(&self)->O<&str>{O::B}} fn u(q:&str){}", 0 },
+        .{ "fn f(o:O<Own>) {match o{O::A(x) if let O::A(y)=k(x)=>{t(x)},_=>{}}} enum O<T>{A(T),B} struct Own(i32); fn k(x:Own)->O<i32>{O::B} fn t(x:Own){}", 507 },
+    });
+}
+
+test "rust.flow a guard sees what a binding will move through a shared reference" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(o:O<Own>,b:bool) {match o{O::A(x) if k(x)=>{},_=>{}}} enum O<T>{A(T),B} struct Own(i32); fn k(x:Own)->bool{true}", 507 },
+        .{ "fn f(o:Own) {match o{Own(1)=>{},x if {(||{k(x)})(); false}=>{},_=>{}}} struct Own(i32); fn k(x:Own)->bool{true}", 507 },
+        .{ "fn f(o:Own) {match o{mut x if k(&mut x)=>{},_=>{}}} struct Own(i32); fn k(x:&mut Own)->bool{true}", 596 },
+        .{ "fn f(o:Own) {match o{mut x if {x=Own(1); false}=>{},_=>{}}} struct Own(i32);", 594 },
+        .{ "fn f(o:Own)->Own {match o{x if k(&x) && x.0>0=>x,Own(1) if o.0>1=>o,mut y=>{y.0=2; y}}} struct Own(i32); fn k(x:&Own)->bool{true}", 0 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
