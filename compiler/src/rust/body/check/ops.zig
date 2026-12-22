@@ -495,7 +495,7 @@ fn metadataTail(c: anytype, start: T) !T {
                 if (info.kind != .struct_) return t;
                 const fields = info.variants[0].fields;
                 if (fields.len == 0) return t;
-                t = try fold.erase(c.ts, try fold.subst(c.ts, try c.q.typeOf(fields[fields.len - 1]), a.args));
+                t = try calls.normalized(c, try fold.erase(c.ts, try fold.subst(c.ts, try c.q.typeOf(fields[fields.len - 1]), a.args)));
             },
             .tuple => |tup| {
                 const fields = c.ts.items(tup.elems);
@@ -523,7 +523,10 @@ fn pointerCast(c: anytype, a: T, b: T) !bool {
             if (x.ptr.ty == y.ptr.ty) return true;
             const dst = try metadataTail(c, y.ptr.ty);
             if (lengthMetadata(ts, dst)) return lengthMetadata(ts, try metadataTail(c, x.ptr.ty));
-            if ((ts.tag(dst) == .dynamic or ts.tag(dst) == .param) and try metadataTail(c, x.ptr.ty) == dst) return true;
+            switch (ts.tag(dst)) {
+                .dynamic, .param, .alias => if (try metadataTail(c, x.ptr.ty) == dst) return true,
+                else => {},
+            }
         }
         return (x == .ptr or integer(castClass(ts, a)) or x == .fn_ptr) and try knownThin(c, y.ptr.ty);
     }
@@ -603,8 +606,13 @@ pub fn validate(c: anytype) !void {
                         return c.fault(e, .invalid_cast, a, b);
                     if (left == .ptr and right == .ptr) {
                         const end = try metadataTail(c, right.ptr.ty);
-                        if ((lengthMetadata(c.ts, end) or c.ts.tag(end) == .param) and try knownThin(c, left.ptr.ty))
+                        const rigid = c.ts.tag(end) == .param or c.ts.tag(end) == .alias;
+                        if ((lengthMetadata(c.ts, end) or rigid) and try knownThin(c, left.ptr.ty))
                             return c.fault(e, .thin_to_wide, a, b);
+                        // Nobody knows the metadata of a type that no value replaces, so it is only its own.
+                        const start = try metadataTail(c, left.ptr.ty);
+                        const known = !c.ts.flags(start).has_infer and !c.ts.flags(end).has_infer and c.ts.tag(start) != .dynamic;
+                        if (known and (rigid or c.ts.tag(start) == .param or c.ts.tag(start) == .alias)) return c.fault(e, .invalid_cast, a, b);
                     }
                     return error.NonScalarCast;
                 }
