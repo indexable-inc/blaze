@@ -326,7 +326,7 @@ const Subject = struct {
     /// The path of a constructor pattern says lifetimes too. A test says it once, for the bindings after it.
     fn ascribe(self: Subject, s: anytype, p: hir.Pat) !void {
         const index = s.annotations.constructors.get(p) orelse return;
-        try s.emit(.{ .ascribe = .{ .place = self.where() orelse return error.GapPatternAnnotation, .annotation = index, .variance = .covariant } }, s.h.pat_origins[@backingInt(p)]);
+        try s.emit(.{ .ascribe = .{ .place = try s.stand(self.value, self.t, s.h.pat_origins[@backingInt(p)]), .annotation = index, .variance = .covariant } }, s.h.pat_origins[@backingInt(p)]);
     }
 
     fn decide(raw: Subject, s: anytype, p: hir.Pat, yes: g.Block, no: g.Block, depth: usize) anyerror!void {
@@ -970,6 +970,7 @@ pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.
     try @import("adjust.zig").extends(s, p, value);
     const base = s.active.items.len;
     const subject = try Subject.evaluate(s, value);
+    try s.given(p, subject.value, subject.t, o);
     const enter = try s.block();
     const failure = try s.block();
     try subject.decide(s, p, enter, failure, 0);

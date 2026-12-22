@@ -391,9 +391,23 @@ const Builder = struct {
         return x == .bind and x.bind.sub == .none and s.t.pat_mode[@backingInt(p)] == .move;
     }
     /// The source gives what `p` takes, found at `at`, a type.
-    fn ascribe(s: *Builder, p: hir.Pat, at: ?g.Place, o: O) !void {
+    fn ascribe(s: *Builder, p: hir.Pat, at: g.Place, o: O) !void {
         const index = s.annotations.patterns.get(p) orelse return;
-        try s.emit(.{ .ascribe = .{ .place = at orelse return error.GapPatternAnnotation, .annotation = index, .variance = .covariant } }, o);
+        try s.emit(.{ .ascribe = .{ .place = at, .annotation = index, .variance = .covariant } }, o);
+    }
+    /// The same for a value of type `t`.
+    pub fn given(s: *Builder, p: hir.Pat, v: g.Operand, t: T, o: O) !void {
+        if (!s.simple(p) and s.annotations.patterns.contains(p)) try s.ascribe(p, try s.stand(v, t, o), o);
+    }
+    /// Where a value is. A constant gets a place that nothing drops: only its lifetimes count.
+    pub fn stand(s: *Builder, v: g.Operand, t: T, o: O) !g.Place {
+        switch (v) {
+            .copy, .move => |p| return p,
+            .constant => {},
+        }
+        const l = try s.local(t, true, .empty, o);
+        try s.assign(.of(l), .{ .use = v }, o);
+        return .of(l);
     }
     pub fn initialize(s: *Builder, p: hir.Pat, value: g.Operand, o: O) !void {
         const i = @backingInt(p);
@@ -496,11 +510,12 @@ const Builder = struct {
         try s.assign(d, .{ .use = unit }, o);
     }
     /// `let _ = e`. What the value borrows must still be there.
-    fn ignore(s: *Builder, e: E) anyerror!void {
+    fn ignore(s: *Builder, p: hir.Pat, e: E) anyerror!void {
         const mark = s.active.items.len;
         const o = s.h.expr_origins[@backingInt(e)];
         const value = try s.temp(s.result(e), o);
         try s.into(e, value);
+        try s.ascribe(p, value, o);
         try s.emit(.{ .mention = value }, o);
         try s.end(mark, o);
     }
@@ -689,7 +704,6 @@ const Builder = struct {
                             continue;
                         }
                         if (l.else_.unwrap()) |other| {
-                            if (!s.simple(l.pat)) try s.ascribe(l.pat, null, at);
                             try pattern.letElse(s, l.pat, l.init.unwrap() orelse return error.MissingInitializer, other, at);
                         } else {
                             if (s.h.pats[@backingInt(l.pat)] == .wild) {
@@ -706,8 +720,7 @@ const Builder = struct {
                                         try s.ascribe(l.pat, looked, at);
                                         try s.emit(.{ .mention = looked }, at);
                                     } else {
-                                        try s.ascribe(l.pat, null, at);
-                                        try s.ignore(init);
+                                        try s.ignore(l.pat, init);
                                     }
                                 }
                                 continue;
@@ -715,10 +728,7 @@ const Builder = struct {
                             var base = s.active.items.len;
                             const value = if (l.init.unwrap()) |init| try adjust.initializer(s, l.pat, init, &base) else null;
                             const before = s.active.items.len;
-                            if (!s.simple(l.pat)) try s.ascribe(l.pat, if (value) |v_| switch (v_) {
-                                .copy, .move => |from| from,
-                                .constant => null,
-                            } else null, at);
+                            if (value) |x| try s.given(l.pat, x, s.result(l.init.unwrap().?), at);
                             try s.bind(l.pat, value, at);
                             const bindings = s.active.items[before..];
                             s.active.items.len = before;
