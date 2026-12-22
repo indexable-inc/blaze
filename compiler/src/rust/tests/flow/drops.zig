@@ -66,6 +66,8 @@ test "rust.flow temporaries of a block tail end where the edition says" {
         .{ "fn go(l:*mut i32,_:bool){let x={let a=D(l,1); peek(&D(l,2))}; unsafe{*l=*l*10+x;}}", .{ 128, 128, 218, 218 } },
         .{ "fn go(l:*mut i32,_:bool){let x={let a=D(l,1); peek(&D(l,2))+{let b=D(l,3); peek(&D(l,4))}}; unsafe{*l=*l*10+x;}}", .{ 31436, 31436, 43226, 43226 } },
         .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); if c {let b=D(l,2); peek(&D(l,3)); peek(&D(l,4)); } else {let b=D(l,5); peek(&D(l,6));}}", .{ 651, 3421, 651, 3421 } },
+        // The head of a `for` keeps nothing for the block whose tail the loop is.
+        .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); for _ in one(&D(l,2)) {peek(&D(l,3)); if c {return}}} struct It(i32); fn one(_:&D)->It{It(1)} enum O<T>{#[lang=\"None\"] None,#[lang=\"Some\"] Some(T)} #[lang=\"into_iter\"] fn start(x:It)->It{x} #[lang=\"next\"] fn step(x:&mut It)->O<i32>{if x.0==0 {O::None} else {x.0=0; O::Some(1)}}", .{ 321, 321, 321, 321 } },
         .{ "fn go(l:*mut i32,c:bool){let a=D(l,1); match if c {E::One(D(l,2))} else {E::No} {E::One(d)=>{peek(&D(l,3)); drop(d)}, E::Two(..)=>{}, E::No=>{}}}", .{ 1, 321, 1, 321 } },
         .{ "fn go(l:*mut i32,c:bool){inner(l,c); unsafe{*l=*l*10+7;}} fn inner(l:*mut i32,c:bool)->i32{let a=D(l,1); peek(&D(l,2))}", .{ 127, 127, 217, 217 } },
         .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); if let E::Two(..)=(if c {E::Two(D(l,2),D(l,3))} else {E::One(D(l,4))}) {peek(&D(l,5));} else {peek(&D(l,6));} peek(&D(l,7));}", .{ 6471, 52371, 4671, 52371 } },

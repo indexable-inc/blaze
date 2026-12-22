@@ -19,6 +19,8 @@ pub const Unit = graph.Unit;
 
 pub const Options = struct {
     dir: S,
+    /// For what is needed only while a crate is built. It takes back what is freed.
+    backing: A,
     /// One program without a manifest: a file in `dir`.
     file: ?S = null,
     /// Where sources may lie. Without any, in the packages of the plan and in `dir`.
@@ -99,7 +101,9 @@ pub const Ready = struct {
     /// `lib` is null only in tests that have no library. `witness` hears of every file that is read.
     pub fn open(ready: Ready, a: A, lib: ?*const Library, io: std.Io, o: Options, witness: ?*files.Witness) !Package {
         var plan = ready.plan;
-        var front = if (lib) |l| try l.program(a) else try session.Session.init(a, &.{});
+        var front = if (lib) |l| try l.program(a, o.backing) else try session.Session.init(a, &.{});
+        if (lib == null) front.lane = .init(o.backing);
+        errdefer front.lane.deinit();
         const reader: files.Reader = .{ .io = io, .roots = ready.sources, .witness = witness };
         if (o.held) |held| try held.shared.build(&plan, ready.keys, &front, reader, held) else _ = try files.build(&plan, &front, reader, o.pool);
         return .{ .plan = plan, .front = front, .roots = ready.roots, .graph_ns = ready.graph_ns, .graph_instructions = ready.graph_instructions, .inputs = ready.inputs, .keys = ready.keys };
@@ -123,6 +127,11 @@ pub const Package = struct {
         const ready: Ready = try .of(a, cache, scripts, o);
         if (o.unless != 0 and ready.inputs == o.unless) return error.Unchanged;
         return ready.open(a, lib, cache.io, o, null);
+    }
+
+    /// Gives back what `Options.backing` holds. The crates stay.
+    pub fn release(p: *Package) void {
+        p.front.lane.release();
     }
 
     /// The system libraries that are not here, for `roots`.

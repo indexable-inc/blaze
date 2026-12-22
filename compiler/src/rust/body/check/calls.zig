@@ -867,9 +867,16 @@ fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, exp
     var inputs: ?T = null;
     var output: ?T = null;
     var parent: Def = Def.none;
+    var is_async = false;
     for (env) |entry| {
         const bound = try closure.useBound(c, entry.term()) orelse continue;
         if (bound.self != callee or c.ts.tag(bound.input) != .tuple) continue;
+        if (inputs != null and bound.is_async != is_async) {
+            // As in rustc, a callable that is both is called as `Fn`.
+            if (bound.is_async) continue;
+            best, inputs, output = .{ null, null, null };
+        }
+        is_async = bound.is_async;
         if (inputs != null and inputs.? != bound.input) return error.AmbiguousCallBound;
         inputs = bound.input;
         if (bound.output) |o| {
@@ -901,7 +908,10 @@ fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, exp
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = method_id, .args = args } };
     try bounds(c, e, method_id, args);
     const elems = c.ts.items(c.ts.get(inputs.?).tuple.elems);
-    const out = output orelse blk: {
+    const out = if (is_async) blk: {
+        const tys = c.ts.items(c.ts.get(try signature(c, method_id, args)).sig.tys);
+        break :blk try deferProjections(c, e, tys[tys.len - 1].term());
+    } else output orelse blk: {
         const target = try c.fresh(.general);
         const item = c.q.lang(.fn_once_output) orelse return error.MissingCallOutput;
         const pred = try c.ts.make(.{ .is_projection = .{ .def = item, .regions = 0, .args = args, .term = .of(.ty, target) } });

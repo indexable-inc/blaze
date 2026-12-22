@@ -246,18 +246,19 @@ const Subject = struct {
             try same(s, o, place, v, no, 0);
             return s.finish(.{ .goto = yes }, o);
         }
-        if (patterns.textual(s.ts, self.t)) return self.text(s, o, e, yes, no);
+        if (patterns.textual(s.ts, self.t)) {
+            const mark = s.active.items.len;
+            return text(s, o, self.value, try s.operand(e), mark, yes, no);
+        }
         try scalar(s, self.t);
         if (try literal(s, self.t, e)) |bits| try s.branch(self.value, self.t, bits, yes, no, o) else try self.compare(s, o, .eq, e, yes, no);
     }
 
-    fn text(self: Subject, s: anytype, o: hir.Origin, e: hir.Expr, yes: g.Block, no: g.Block) anyerror!void {
+    fn text(s: anytype, o: hir.Origin, lhs: g.Operand, rhs: g.Operand, mark: usize, yes: g.Block, no: g.Block) anyerror!void {
         const eq = s.facts.textual orelse return error.GapNonIntegerPattern;
-        const mark = s.active.items.len;
-        const rhs = try s.operand(e);
         const flag = try s.temp(.bool, o);
         const at = @import("std").math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
-        try s.operands.appendSlice(s.a, &.{ self.value, rhs });
+        try s.operands.appendSlice(s.a, &.{ lhs, rhs });
         const next = try s.block();
         s.finish(.{ .call = .{
             .callee = .{ .constant = .{ .ty = try s.ts.make(.{ .fn_def = .{ .def = eq.def, .args = eq.args } }), .value = .zero_sized } },
@@ -486,7 +487,11 @@ fn same(s: anytype, o: hir.Origin, p: g.Place, v: ty.Term, no: g.Block, depth: u
     if (k != .ct_tree) return error.GapConstantPatternPart;
     const parts = s.ts.items(k.ct_tree.fields);
     switch (s.ts.get(t)) {
-        .ref => try same(s, o, try s.project(p, .deref), parts[0].term(), no, depth + 1),
+        .ref => if (s.facts.texts.get(v)) |word| {
+            const next = try s.block();
+            try Subject.text(s, o, .{ .copy = p }, .{ .constant = .{ .ty = t, .value = .{ .bytes = .{ .text = word, .kind = .str } } } }, s.active.items.len, next, no);
+            s.start(next);
+        } else try same(s, o, try s.project(p, .deref), parts[0].term(), no, depth + 1),
         inline .array, .slice => |_, tag| {
             const n = @import("std").math.cast(u32, parts.len) orelse return error.GapConstantPatternPart;
             if (tag == .slice) try measure(s, o, p, .eq, n, no);
