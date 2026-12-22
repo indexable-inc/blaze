@@ -41,6 +41,12 @@ pub fn eraseKnown(ts: Types, t: Term) Error!Term {
     return walk.run(t);
 }
 
+/// An impl header's `'static` meets erased regions; its parameters still bind a goal's own.
+pub fn eraseStatic(ts: Types, t: Term) Error!Term {
+    var walk: Walk = .{ .ts = ts, .op = .{ .erase = .static } };
+    return walk.run(t);
+}
+
 /// Replace a free variable in all sorts without capturing escaping regions.
 pub fn replaceFree(ts: Types, t: Term, from: Term, to: Arg) Error!Term {
     const sort: ty.Sort = switch (ts.tag(from)) {
@@ -72,7 +78,7 @@ const Walk = struct {
         subst: Term,
         open: Term,
         shift: u32,
-        erase: enum { all, free, known },
+        erase: enum { all, free, known, static },
         replace: struct { from: Term, to: Term, facts: ty.Flags },
     },
 
@@ -125,8 +131,9 @@ const Walk = struct {
                 return self.ts.make(.{ .re_bound = .{ .depth = b.depth - 1, .index = b.index } });
             },
             .erase => |which| switch (kind) {
-                .re_static, .re_param, .re_infer => return .re_erased,
-                .re_placeholder => return if (which == .known) t else .re_erased,
+                .re_static => return .re_erased,
+                .re_param, .re_infer => return if (which == .static) t else .re_erased,
+                .re_placeholder => return if (which == .known or which == .static) t else .re_erased,
                 .re_bound => return if (which == .all) .re_erased else t,
                 else => {},
             },

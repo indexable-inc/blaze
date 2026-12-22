@@ -661,7 +661,9 @@ pub fn Solver(comptime Q: type) type {
             const imp = try s.q.impl(id);
             if (kind == .is_projection and !imp.settles(s.q, id, imp.provides(s.q, kind.is_projection.def))) return null;
             if (comptime witness.known(Q)) if (receiver and witness.direct(s.q, id, imp) and !try witness.agrees(s, id, tr, args)) return null;
-            const vars = try s.instance(id, args) orelse return null;
+            const head = try s.instance(id, args) orelse return null;
+            if (head.open) return null;
+            const vars = head.args;
             try s.oweHeader(id, imp.trait.?.args, vars);
             for (try s.q.predicates(id), 0..) |p, i| {
                 if (outlives.is(ts, p)) {
@@ -793,13 +795,15 @@ pub fn Solver(comptime Q: type) type {
             return yes;
         }
         fn apply(s: *Self, id: Def, args: Term, constness: ty.Constness) anyerror!Attempt {
-            const vars = try s.instance(id, args) orelse return .{ .result = .{ .status = .no } };
-            const out = try s.conditions(id, vars, constness);
+            const head = try s.instance(id, args) orelse return .{ .result = .{ .status = .no } };
+            const out = try s.conditions(id, head.args, constness);
+            if (head.open and out.result.status == .yes) return .{ .result = ambiguous };
             if (out.result.status == .yes) try s.oweHeader(id, (try s.q.impl(id)).trait.?.args, out.args);
             return out;
         }
-        /// The impl's arguments once its header matches.
-        fn instance(s: *Self, id: Def, args: Term) anyerror!?Term {
+        /// The impl's arguments once its header matches. `open` when the value of
+        /// an alias in the header is not known yet, so that it still may not.
+        fn instance(s: *Self, id: Def, args: Term) anyerror!?struct { args: Term, open: bool = false } {
             const imp = try s.q.impl(id);
             var pattern = imp.trait.?.args;
             if (comptime witness.known(Q)) {
@@ -824,16 +828,29 @@ pub fn Solver(comptime Q: type) type {
                 break :blk .of(sort, try s.table.fresh(sort, .general));
             };
             const vars = try s.ts.list(all);
-            if (answer == .unsure) {
-                var header = try s.asCompared(try fold.subst(s.ts, pattern, vars));
-                // A header may compute a length: `impl<T> Tr for [T; 4 - 1]`.
-                if (s.ts.flags(header).has_alias) switch ((try s.normalize(&header)).status) {
-                    .yes, .ambiguous => {},
+            if (answer != .unsure) return .{ .args = vars };
+            const own = if (s.table.erased) try fold.eraseStatic(s.ts, pattern) else pattern;
+            const header = try fold.subst(s.ts, own, vars);
+            if (!s.ts.flags(header).has_alias) return if (try eq(s.table, header, args)) .{ .args = vars } else null;
+            // In `impl<S: Tr> D<H<S>> for M<S::X>` the second argument says what S is, and `[T; 4 - 1]`
+            // has to be computed. So the aliases are compared once everything around them has matched.
+            const aliases = &s.table.obligations;
+            const mark = aliases.items.len;
+            defer aliases.shrinkRetainingCapacity(mark);
+            if (!try eq(s.table, try relate.generalize(s.table, header, aliases), args)) return null;
+            var undecided = false;
+            for (mark..aliases.items.len) |i| {
+                const alias = aliases.items[i];
+                var value = try s.table.resolve(alias.alias);
+                if (value == try s.table.resolve(alias.target)) continue;
+                value = try s.asCompared(value);
+                switch ((try s.normalize(&value)).status) {
+                    .yes => if (!try eq(s.table, value, alias.target)) return null,
+                    .ambiguous => undecided = true,
                     .no, .overflow => return null,
-                };
-                if (!try eq(s.table, header, args)) return null;
+                }
             }
-            return vars;
+            return .{ .args = vars, .open = undecided };
         }
         fn conditions(s: *Self, id: Def, vars: Term, constness: ty.Constness) anyerror!Attempt {
             const predicates = try s.q.predicates(id);
@@ -966,5 +983,26 @@ test "rust.types.solve settle what only a where clause, a closure or a computed 
     inline for (cases) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         try t.expectEqual(case[1], try check("fn f(){" ++ case[0] ++ "} " ++ defs));
+    }
+}
+
+test "rust.types.solve match an impl header around the associated types in it" {
+    const t = std.testing;
+    const check = @import("source_test.zig").check;
+    const defs = "#[lang=\"sized\"] trait S{} trait A{type X;} impl A for u8{type X=u16;} struct M<T>(T); struct H<T>(T); " ++
+        "trait D<'a,T>{} impl<T:A> D<'_,H<T>> for M<T::X>{} trait E<T>{} impl<T:A> E<H<T>> for M<T::X>{} " ++
+        "fn any<T,V:for<'a> D<'a,H<T>>>(){} fn one<T,V:E<H<T>>>(){} ";
+    const cases = [_]struct { []const u8, ?@import("../../body/typed.zig").Code }{
+        // The goal's own region has to reach the header, and T is known only from the second argument.
+        .{ "fn f<T:A>(){any::<T,M<T::X>>()}", null },
+        .{ "fn f<T:A,V:A>(){any::<T,M<V::X>>()}", .unsatisfied_bound },
+        .{ "fn f(){any::<u8,M<u16>>()}", null },
+        .{ "fn f(){one::<u8,M<u16>>()}", null },
+        .{ "fn f(){one::<u8,M<u8>>()}", .unsatisfied_bound },
+        .{ "fn f(){one::<u16,M<u16>>()}", .unsatisfied_bound },
+    };
+    inline for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqual(case[1], try check(case[0] ++ " " ++ defs));
     }
 }
