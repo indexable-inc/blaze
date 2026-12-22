@@ -100,7 +100,7 @@ const Walk = struct {
                 }
             },
         }
-        const m = try attrs.read(c, p, attrs_list) orelse return c.inactive.put(c.a, p, {});
+        const m = try attrs.readIn(c, p, attrs_list, ctx.scope) orelse return c.inactive.put(c.a, p, {});
         for (m.places) |at| if (c.proc(at)) |tokens| {
             try w.output(ctx, at, tokens);
             const tr = c.ast(at.buffer);

@@ -33,6 +33,10 @@ fn eq(a: Str, b: Str) bool {
 }
 
 pub fn read(c: *Crate, place: Place, list: tree.List) !?Attrs {
+    return readIn(c, place, list, null);
+}
+
+pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def) !?Attrs {
     if (list.len == 0) return Attrs{};
     const t = &c.buffers.items[@backingInt(place.buffer)].tree;
     const v = c.view(place.buffer);
@@ -90,6 +94,11 @@ pub fn read(c: *Crate, place: Place, list: tree.List) !?Attrs {
     var out: Attrs = .{};
     for (places.items) |at| {
         if (t.tag(at.node) == .doc) continue;
+        if (scope) |module| switch (try @import("builtin.zig").attribute(c, module, place, at)) {
+            .keep => continue,
+            .remove => return null,
+            .ordinary => {},
+        };
         try inspect(c, t, v, at, &out);
     }
     out.places = try places.toOwnedSlice(c.a);
