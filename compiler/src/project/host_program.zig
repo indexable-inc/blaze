@@ -53,15 +53,34 @@ pub const Compiler = struct {
     }
 };
 
-/// The causes in what `Compiler.compile` answers, without their places. Each is a count, a space and a name.
-pub fn causes(a: A, why: S) ![]const S {
-    var out: std.ArrayList(S) = .empty;
+pub const Cause = struct {
+    name: S,
+    /// The first function that it stops, with its file and line. Empty where the reason has none.
+    at: S = "",
+
+    pub fn format(c: Cause, w: *Io.Writer) Io.Writer.Error!void {
+        try w.writeAll(c.name);
+        if (c.at.len != 0) try w.print(" at {s}", .{c.at});
+    }
+};
+
+/// The causes in what `Compiler.compile` answers.
+pub fn causes(a: A, why: S) ![]const Cause {
+    var out: std.ArrayList(Cause) = .empty;
     var lines = std.mem.tokenizeScalar(u8, why, '\n');
     const head = lines.next() orelse return error.NoReason;
-    while (lines.next()) |line| if (line[0] != ' ') try out.append(a, line);
+    while (lines.next()) |line| {
+        if (line[0] != ' ') {
+            const count = std.mem.findScalar(u8, line, ' ') orelse return error.NoReason;
+            try out.append(a, .{ .name = line[count + 1 ..] });
+        } else if (out.items.len == 0) return error.NoReason else {
+            const last = &out.items[out.items.len - 1];
+            if (last.at.len == 0) last.at = std.mem.trim(u8, line, " ");
+        }
+    }
     if (out.items.len == 0) {
         const at = std.mem.find(u8, head, "`: ") orelse return error.NoReason;
-        try out.append(a, try std.mem.concat(a, u8, &.{ "1 ", head[at + 3 ..] }));
+        try out.append(a, .{ .name = head[at + 3 ..] });
     }
     return out.items;
 }
@@ -71,7 +90,7 @@ test "project.host_program every refusal has a cause" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try t.expectEqualDeep(@as([]const S, &.{ "2 GapA", "1 blocked by flow: B" }), try causes(a, "not built: `x` cannot be built yet.\n2 GapA\n    f  a.rs:1\n1 blocked by flow: B\n    g\n"));
-    try t.expectEqualDeep(@as([]const S, &.{"1 GapC"}), try causes(a, "not built: `x`: GapC\n"));
+    try t.expectEqualDeep(@as([]const Cause, &.{ .{ .name = "GapA", .at = "f  a.rs:1" }, .{ .name = "blocked by flow: B", .at = "g" } }), try causes(a, "not built: `x` cannot be built yet.\n2 GapA\n    f  a.rs:1\n    h\n1 blocked by flow: B\n    g\n"));
+    try t.expectEqualDeep(@as([]const Cause, &.{.{ .name = "GapC" }}), try causes(a, "not built: `x`: GapC\n"));
     try t.expectError(error.NoReason, causes(a, ""));
 }

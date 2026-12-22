@@ -124,7 +124,9 @@ const Live = struct {
         const why = try compiler.compile(a, units, index, outputs, &stored, to);
         const seconds = @as(f64, @floatFromInt(now() - start)) / 1e9;
         if (why) |text| {
-            l.builder.diagnostic = try std.mem.join(l.a, "; ", try host_program.causes(a, text));
+            var line = Io.Writer.Allocating.init(l.a);
+            for (try host_program.causes(a, text), 0..) |cause, i| try line.writer.print("{s}{f}", .{ if (i == 0) "" else "; ", cause });
+            l.builder.diagnostic = line.written();
             return error.BuildScriptDoesNotCompile;
         }
         try l.builder.adopt(a, keys[index], store.native.?, to);
@@ -229,7 +231,7 @@ const Live = struct {
 
     fn refuse(l: *Live, id: [32]u8, refusal: Refusal) !void {
         var r = refusal;
-        r.detail = try l.keep.dupe(u8, r.detail[0..@min(r.detail.len, 300)]);
+        r.detail = try l.keep.dupe(u8, r.detail[0..@min(r.detail.len, 600)]);
         try l.refusals.put(l.keep, id, r);
         try l.w.print("refused {s}: {t}: {s}\n", .{ r.script, r.err, std.mem.trim(u8, r.detail, " \r\n") });
         try l.w.flush();
