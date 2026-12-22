@@ -32,7 +32,7 @@ ZIG_SLOT=1 zig build ladder-score
 if ! "$ladder" --ready "$corpus" ${ALL:+--all}; then
     ZIG_SLOT=1 zig build host-scripts
     # Exit 1 is a script that was refused: its crates say so.
-    zig-out/bin/blaze-ladder-dev --scripts "$corpus" ${ALL:+--all} "$jobs" > "$out/scripts" 2>&1 || [ $? -eq 1 ] || { tail -5 "$out/scripts"; exit 1; }
+    "$ladder" --scripts "$corpus" ${ALL:+--all} "$jobs" > "$out/scripts" 2>&1 || [ $? -eq 1 ] || { tail -5 "$out/scripts"; exit 1; }
     tail -1 "$out/scripts"
 fi
 since=

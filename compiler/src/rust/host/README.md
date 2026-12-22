@@ -91,26 +91,20 @@ source and header content in artifact identity. The native tool has no live subp
 
 ## Corpus outputs
 
-`zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus` compiles and runs
+`zig build host-scripts && zig-out/bin/blaze-ladder --scripts ~/.blaze/corpus` compiles and runs
 the scripts of the top 300 (`--all`: 5,000) into `<corpus>/host/`; the ladder then replays them and
 never runs one. It also compiles the program of each macro crate that a root needs. A script it cannot run is refused by name and its crate keeps `gap: build outputs`.
-Each distinct script compiles once, two at a time, first what most crates wait for; a script whose
-dependencies need other outputs waits for a later wave. Scripts that cannot see their own package
-share one package identity, so the older compiler does not prove the library again (30 s) for each.
+Each distinct program compiles once, by this compiler, in the order of the roots.
 Rerun after the compiler changes: probe answers belong to one compiler digest.
 Checkouts share the store. A run writes beside what is there and moves readers to its outputs by
 replacing one file, `ready-<scheme>`, never to fewer outputs than they had. The scheme is computed from
 the keys this source makes, so a checkout with other keys has its own file.
 Host units see `panic="unwind"` whatever the target has, so a target's cfg reruns scripts without
 compiling them.
-A library whose own script ran is compiled with the flags, variables and files that script gave. One
-whose script linked something is refused.
-The older compiler never gets a macro crate, because it would load some into its own process. Each
-becomes a program (`macros.zig`, `macro_program.rs`) that runs confined and opens one library, our
-bridge server (`src/macro_host_main.zig`, step `host-macros`). It runs before the script compiles, and
-its answer replaces the call. Only `name::macro!(..)` as an expression or statement of a script with
-one file works. Any other mention of the crate, hygienic names in the answer, and a library dependency
-that uses macros are refused by name.
+The compiler never loads a macro crate. Each becomes a program (`macros.zig`, `macro_program.rs`) that
+runs confined and opens one library, our bridge server (`src/macro_host_main.zig`, step `host-macros`).
+`--macros-native` compares its answers with those of the programs that the older compiler left. Those
+are used only where ours does not compile.
 
 A probe answer that is wrong selects the wrong flag without a message. After a change to `probe.zig`,
 `names/gates.zig` or `names/stability.zig`, run `zig build host-rustc && python3 -I

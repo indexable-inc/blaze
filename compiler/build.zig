@@ -66,8 +66,9 @@ fn buildBlaze(b: *std.Build) void {
     if (target.result.os.tag == .macos) {
         const worker = b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true }) });
         worker.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/worker.c") });
-        const tools = b.step("host-scripts", "Install blaze-ladder-dev with the worker and probe it needs for --scripts");
-        for ([_]*std.Build.Step.Compile{ dev, worker, probe }) |tool| tools.dependOn(&b.addInstallArtifact(tool, .{}).step);
+        const tools = b.step("host-scripts", "Install the optimised ladder with the worker and probe it needs for --scripts");
+        // It compiles programs, so an unoptimised one takes minutes for each.
+        for ([_]*std.Build.Step.Compile{ ladder, worker, probe }) |tool| tools.dependOn(&b.addInstallArtifact(tool, .{}).step);
         // Beside the programs, where --scripts looks for all three.
         const macros = b.addLibrary(.{ .name = "blaze-macro-host", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .target = target, .optimize = .safe, .link_libc = true }) });
         const beside = b.addInstallArtifact(macros, .{ .dest_dir = .{ .override = .bin } });
