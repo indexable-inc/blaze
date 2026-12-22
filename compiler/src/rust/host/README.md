@@ -1,0 +1,61 @@
+# Native host
+
+From compiler/ run `src/rust/host/verify.sh` on an AC-powered Mac. This builds the
+supervisor and two private Rust libraries, runs the filtered tests with
+`BLAZE_HOST_FIXTURE`, benchmarks the wire codec, and cross-compiles the Linux
+and Windows workers. The supervised fixture skips without the temporary tree.
+Only the coordinator scores real packages. Run
+`python3 -I src/rust/host/inventory.py cc` for the read-only dependency inventory.
+A declared dependency does not establish an actual tool invocation.
+
+## Entrypoints
+
+The compiler chooses the absolute trusted worker binary. Bind it to
+`mono.Runner.confined` with `host.Confined(worker).run` for libraries exporting
+`int blaze_entry(void)`. Pass the library, immutable source directory and
+fresh private output directory. The supervisor spawns itself with a clean
+environment. The child confines itself before loading the library, including
+its initializers. Commands and arbitrary executables have no grant.
+Only use these workers with compiler fixtures pending platform validation.
+Windows requires a private copy and does not accept extra read roots.
+Mac monitors resident memory by sampling. It has no hard address-space cap.
+
+`host.Cache.execute` accepts images in unit order. Assign the result to
+`Session.Plan.scripts`. Pass the exact immutable dependency trees in
+`Runner.reads`. Keep cache storage and the outputs alive together. A cold
+miss needs a fresh output directory. Cache reuse rechecks the entire granted
+tree, environment, worker, library and output. Explicit rerun declarations
+remain available in order. This cache is local to a compiler process.
+Compute each image's module_id with `host.modules.Planner.next` during
+compilation, using the compiler digest, earlier units' keys and the digest
+of any completed script output. The executor rechecks package contents
+and the transitive dependency keys before accepting that image. An edit
+requires recompilation even when the old binary is still present.
+
+Pass a dedicated fresh scratch directory to `Cache.expand`. It writes a
+bounded request packet there for the worker and checks every returned record
+against the corresponding span table. A batch key covers the packet, both
+binaries, declared trees, paths and environment. The worker entry point
+loads the packet and calls `batch.serve` with its own client registry.
+Windows has no batch transport yet. A diagnostic in a batch currently fails
+the operation, pending a diagnostic channel.
+
+The pinned client ABI lives in the guest. The fixture links oracle.zig into
+the Rust library and compares the returned punctuation, identifier, literal,
+spans and diagnostic tree. Only wire bytes cross the process boundary.
+`expansion.tokens` checks frame boundaries and remaps span handles for names.
+Nested group frames, forced keywords, joint punctuation and nonnumeric
+literals still require support in this conversion.
+
+## Tool grants
+
+`probe.run` checks status-only requests using an explicit restricted reader.
+`native_tool.Grant` requires matching expected and measured tool tree digests.
+The pin covers Zig, libraries, sysroot and the two driver proxies. Target
+selection comes from the compiler. The driver owns linker selection.
+A broker must validate requested paths against immutable grants, give Zig
+private scratch and cache directories, run the driver under separate
+confinement and collect the object and dependency file. Normalize header
+keys only after verifying access. Include the pin, target, ordered arguments,
+source and header content in artifact identity. The worker currently denies
+subprocesses. Neither tool has a live subprocess broker.

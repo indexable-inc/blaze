@@ -14,6 +14,15 @@ pub extern "C" fn blaze_entry() -> i32 {
         }
         _ => (),
     }
+    let dep = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let caller = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    for (issue, path, want) in [
+        (3397, dep.join("data"), "bundled"),
+        (3349, caller.join("Cargo.toml"), "[package]\nname=\"caller\"\n"),
+    ] {
+        assert_eq!(fs::read_to_string(&path).unwrap(), want, "{issue}");
+        assert!(fs::write(path, b"changed").is_err());
+    }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     assert_eq!(fs::read("input").unwrap(), b"declared");
     fs::write(out.join("result"), b"generated").unwrap();

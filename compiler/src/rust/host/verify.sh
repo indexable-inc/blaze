@@ -5,11 +5,24 @@ export PATH="$(git rev-parse --show-toplevel)/tools/bin:$HOME/.local/zig:$PATH"
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 root=$(realpath "$root")
-mkdir "$root/src" "$root/out"
+mkdir "$root/macros" "$root/src" "$root/out" "$root/dependency"
+printf bundled >"$root/dependency/data"
+printf '[package]\nname="caller"\n' >"$root/src/Cargo.toml"
 printf declared >"$root/src/input"
 zig cc -O2 src/rust/host/worker.c -o "$root/worker"
-rustc +nightly-2026-11-15 --crate-type cdylib src/rust/host/hostile.rs -o "$root/script.dylib"
+CARGO_MANIFEST_DIR="$root/dependency" rustc +nightly-2026-11-15 -Ccodegen-units=1 --crate-type cdylib src/rust/host/hostile.rs -o "$root/script.dylib"
+(
+cd src/rust/host
+zig build-obj -j2 -O ReleaseFast -fPIC -lc oracle.zig -femit-bin="$root/oracle.o"
+rustc +nightly-2026-11-15 -Ccodegen-units=1 -O --crate-type cdylib client.rs -Clink-arg="$root/oracle.o" -o "$root/client.dylib"
+)
 export BLAZE_HOST_FIXTURE=$root
-zig build check
-zig build test -Dfilter=rust.host
-zig run -O ReleaseFast src/rust/host/bench.zig
+zig build check -j2
+BLAZE_TEST_JOBS=2 zig build test -j2 -Dfilter=rust.host
+zig run -j2 -O ReleaseFast src/rust/host/bench.zig
+cd src/rust/host
+for arch in x86_64 aarch64; do
+    zig cc -target "$arch-linux-gnu" -O2 -Wall -Werror -c linux.c -o "$root/$arch.o"
+    zig test -j2 -target "$arch-linux-gnu" -lc -fno-emit-bin spawn.zig
+done
+zig cc -target x86_64-windows-gnu -Wall -Werror -c windows.c -o "$root/windows.o"
