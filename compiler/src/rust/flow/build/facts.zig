@@ -9,7 +9,10 @@ const g = @import("../graph.zig");
 pub const Behavior = enum { copy, move, drop };
 pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 const Constructor = struct { index: u32, count: usize, owner: ids.Def };
+pub const Destructors = std.AutoHashMapUnmanaged(ty.Ty, void);
 pub const Facts = struct {
+    destructors: Destructors = .empty,
+    deref: [2]?ids.Def = .{ null, null },
     projected: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
     context: ?ty.Ty = null,
     generator: bool = false,
@@ -20,6 +23,7 @@ pub const Facts = struct {
     constructors: std.AutoHashMapUnmanaged(ids.Def, Constructor) = .empty,
     field_index: std.AutoHashMapUnmanaged(struct { def: ids.Def, name: ids.Symbol }, u32) = .empty,
     variants: std.AutoHashMapUnmanaged(struct { t: ty.Ty, index: u32 }, Variant) = .empty,
+    drop_fields: std.AutoHashMapUnmanaged(ty.Ty, ty.List) = .empty,
     behavior: std.AutoHashMapUnmanaged(ty.Ty, Behavior) = .empty,
     statics: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
     constants: std.AutoHashMapUnmanaged(ids.Def, void) = .empty,
@@ -123,6 +127,22 @@ pub const Facts = struct {
                     error.UnnormalizedDropType => try @import("../drops/glue.zig").needsDrop(solver, v),
                     else => return err,
                 };
+                if (needs) {
+                    const adt = ts.get(v).adt;
+                    const info = try solver.q.adt(adt.def);
+                    if (!info.flags.owned_box and try solver.selectImpl(solver.q.lang(.drop).?, args) != null) {
+                        try f.destructors.put(solver.table.a, v, {});
+                    } else if (info.kind == .struct_ and !info.flags.owned_box and !info.flags.manually_drop) {
+                        const fields = info.variants[0].fields;
+                        const elems = try solver.table.a.alloc(ty.Arg, fields.len);
+                        for (fields, elems) |field, *elem| {
+                            const ft = try types.fold.erase(ts, try types.fold.subst(ts, try solver.q.typeOf(field), adt.args));
+                            _ = try f.classify(solver, ft, depth + 1) orelse return null;
+                            elem.* = .of(.ty, ft);
+                        }
+                        try f.drop_fields.put(solver.table.a, v, try ts.list(elems));
+                    }
+                }
                 break :blk if (needs) .drop else .move;
             },
             else => return null,
@@ -194,6 +214,12 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Bod
         const plan = try facts.formats.collect(a, ts, q, t, i, node.format);
         _ = try facts.classify(&solver, plan.array, 0);
     };
+    for (t.adjusts) |adj| {
+        if (adj.kind != .deref) continue;
+        const mut = adj.kind.deref orelse continue;
+        const slot = &facts.deref[@backingInt(mut)];
+        if (slot.* == null) slot.* = try @import("adjust.zig").method(ts, q, mut);
+    }
     var indexed: std.AutoHashMapUnmanaged(ids.Def, void) = .empty;
     for (h.exprs, t.expr_ty, t.resolution) |node, value, res| {
         if (res != .item) continue;
@@ -261,6 +287,19 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Bod
     for (t.closures, 0..) |closure, index| {
         try facts.closures.put(a, closure.def, index);
         for (closure.captures) |capture| _ = try facts.classify(&solver, capture.ty, 0);
+    }
+    for (h.exprs, t.expr_ty) |node, value| {
+        if (node != .closure or ts.tag(value) != .closure) continue;
+        const index = facts.closures.get(node.closure.def) orelse return error.GapClosureInfo;
+        const captures = t.closures[index].captures;
+        for (captures) |cap| {
+            if (cap.mode != .by_value or facts.behavior.get(cap.ty) != .drop) continue;
+            const fields = try a.alloc(ty.Arg, captures.len);
+            for (captures, fields) |capture, *field| field.* = .of(.ty, capture.ty);
+            try facts.drop_fields.put(a, value, try ts.list(fields));
+            try facts.behavior.put(a, value, .drop);
+            break;
+        }
     }
     for (h.exprs) |node| if (node == .lit and node.lit == .float) {
         const sym = node.lit.float.text;

@@ -39,7 +39,7 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body
             continue;
         }
         const child = try @import("build/closure.zig").child(a, ts, h, t, i, edition, overflow, facts);
-        const out = try finish(a, ts, &child, null, facts);
+        const out = try finish(a, ts, &child, q, facts);
         if (out == .fault) return out;
         if (children) |list| try list.append(a, out.body);
     };
@@ -50,7 +50,7 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
 }
 pub fn finish(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !Result {
     try validate(b);
-    if (try @import("check/init.zig").check(a, b)) |f| return .{ .fault = f };
+    if (try @import("check/init.zig").check(a, b, facts.destructors)) |f| return .{ .fault = f };
     for (b.statements, b.statement_origins) |st, o| {
         if (st != .assign or st.assign.place.path.len == 0) continue;
         const p = st.assign.place;

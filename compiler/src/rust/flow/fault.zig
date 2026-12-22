@@ -12,6 +12,7 @@ pub const Fault = struct {
         borrowed_assign = 506,
         borrowed_content = 507,
         indexed_move = 508,
+        destructor_move = 509,
         escape = 515,
         readonly = 594,
         borrow_mut = 596,

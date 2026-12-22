@@ -11,8 +11,10 @@ cases.extend((source, "0", result) if source.startswith("fn f()") else (source, 
     r'\.\{ "((?:fn f|impl<)(?:[^"\\]|\\.)+)", (\d+) \}', fixtures))
 rows = [line for line in fixtures.splitlines() if line.lstrip().startswith(".{") and ('"fn f' in line or '"impl<' in line)]
 assert rows and len(cases) == len(rows), "unrecognized flow oracle row"
-# Mirror the two receiver-activation graphs. Both methods operate on a scalar.
+# Use the real traits for the drop and receiver-activation fixtures.
 cases.extend([
+    ("struct R(i32); struct Locked(R); impl Drop for Locked {fn drop(&mut self){}} fn invalid(x:Locked)->R{x.0}", "509", None),
+    ("struct R(i32); struct Pair(R,R); impl Drop for R {fn drop(&mut self){}} fn f(x:Pair)->R {let take=move || x; let y=take(); y.0}", "0", None),
     ("trait Set {fn set(&mut self,y:i32)->i32;} impl Set for i32 {fn set(&mut self,y:i32)->i32{*self=y;y}} fn f(mut x:i32)->i32{x.set(x)}", "0", None),
     ("trait Set {fn set(&mut self,y:&i32)->i32;} impl Set for i32 {fn set(&mut self,y:&i32)->i32{*self=*y;*y}} fn f(mut x:i32)->i32{x.set(&x)}", "502", None),
 ])
