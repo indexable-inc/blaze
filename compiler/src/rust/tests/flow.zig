@@ -806,7 +806,7 @@ fn loweredIn(edition: @import("../ids.zig").Edition, a: A, ts: ty.Types, symbols
     const terms = ts.items(ts.get(sig.sig).sig.tys);
     const output = try rust.types.fold.erase(ts, terms[terms.len - 1].term());
     var cache: flow.Cache = .{};
-    const out = flow.family(a, ts, &q, &cache, &h, &checked, output, edition, true, &children);
+    const out = flow.family(a, ts, &q, &cache, &h, &checked, output, edition, true, &children, .whole);
     return .{ .checked = checked, .children = children.items, .out = out };
 }
 
