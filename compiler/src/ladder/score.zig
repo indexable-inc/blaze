@@ -8,8 +8,8 @@ const S = []const u8;
 const Rung = @import("mod.zig").Rung;
 const now = @import("../accel/platform.zig").now;
 pub const Group = enum { sysroot, corpus };
-const rungs = [_]Rung{ .graph, .lex, .syntax, .names, .items, .bodies, .flow };
-const units = std.EnumArray(Rung, S).init(.{ .graph = "roots", .lex = "files", .syntax = "files", .names = "paths", .items = "defs", .bodies = "bodies", .flow = "bodies", .code = "crates", .run = "programs" });
+const rungs = [_]Rung{ .graph, .lex, .syntax, .names, .items, .bodies, .flow, .code };
+const units = std.EnumArray(Rung, S).init(.{ .graph = "roots", .lex = "files", .syntax = "files", .names = "paths", .items = "defs", .bodies = "bodies", .flow = "bodies", .code = "instances", .run = "programs" });
 
 const Cell = struct {
     measured: bool = false,

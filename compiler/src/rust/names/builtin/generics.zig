@@ -147,11 +147,123 @@ pub fn predicates(c: *const Crate, p: Place, g: tree.Index, out: *Bytes) !void {
     try e.range(start, i);
 }
 
+// Derive constrains shorthand projections even inside another field type.
+// Explicitly qualified projections retain only the user's predicates.
+pub fn projected(c: *const Crate, d: Def, p: Place, g: tree.Index, out: *Bytes, bound: Str, packed_bound: ?Str) !void {
+    if (g == .none or bound.len == 0) return;
+    const t = c.ast(p.buffer);
+    const generics = t.as(.generics, g);
+    if (generics.params.len == 0) return;
+    var visit: Projections = .{
+        .c = c,
+        .d = d,
+        .t = t,
+        .bound = bound,
+        .packed_bound = packed_bound,
+        .e = .{ .a = c.a, .v = c.view(p.buffer), .out = out },
+        .has_where = generics.where_.len != 0,
+    };
+    try visit.node(p.node);
+}
+
+const Projections = struct {
+    c: *const Crate,
+    d: Def,
+    t: *const tree.Tree,
+    bound: Str,
+    packed_bound: ?Str,
+    e: Emit,
+    has_where: bool,
+
+    fn list(v: *Projections, l: tree.List) anyerror!void {
+        for (v.t.list(l)) |n| try v.node(n);
+    }
+
+    fn node(v: *Projections, n: tree.Index) anyerror!void {
+        if (n == .none) return;
+        switch (v.t.get(n)) {
+            inline .item_struct, .item_union => |x| try v.node(x.data),
+            .item_enum => |x| try v.list(x.variants),
+            .variant => |x| if (v.c.active(.{ .buffer = v.e.v.buffer, .node = n })) try v.node(x.data),
+            inline .data_record, .data_tuple => |x| try v.list(x.fields),
+            .field => |x| if (v.c.active(.{ .buffer = v.e.v.buffer, .node = n })) try v.node(x.ty),
+            inline .ty_ref, .ty_ptr, .ty_paren, .ty_pattern, .ty_unsafe_binder, .param => |x| try v.node(x.ty),
+            inline .ty_slice, .ty_array => |x| try v.node(x.elem),
+            .ty_tuple => |x| try v.list(x.elems),
+            .ty_fn => |x| {
+                try v.list(x.params);
+                try v.node(x.ret);
+            },
+            inline .ty_dyn, .ty_impl => |x| try v.list(x.bounds),
+            .bound_trait => |x| try v.node(x.path),
+            .ty_path => |x| {
+                const path = v.t.as(.path, x.path);
+                const segments = v.t.list(path.segments);
+                if (path.global == .no and path.qself == .none and segments.len > 1) {
+                    const start = v.t.token(segments[0]);
+                    const name = v.e.v.tokens.text[@backingInt(start)];
+                    if (v.c.params.get(.{ .owner = v.d, .name = name })) |param| {
+                        if (v.c.row(param).kind == .param_type) try v.emit(@backingInt(start), segments[segments.len - 1]);
+                    }
+                }
+                try v.node(x.path);
+            },
+            .path => |x| {
+                try v.node(x.qself);
+                try v.list(x.segments);
+            },
+            .segment => |x| try v.node(x.args),
+            .angle_args => |x| try v.list(x.args),
+            .paren_args => |x| {
+                try v.list(x.inputs);
+                try v.node(x.output);
+            },
+            .assoc_eq => |x| {
+                try v.node(x.args);
+                try v.node(x.value);
+            },
+            .assoc_bound => |x| {
+                try v.node(x.args);
+                try v.list(x.bounds);
+            },
+            .ty_never, .ty_infer, .ty_typeof, .data_unit, .arg_const, .lifetime, .bound_outlives, .bound_use, .rtn_args => {},
+            .ty_macro => return error.DeriveFieldMacro,
+            else => return error.DeriveProjectionNode,
+        }
+    }
+
+    fn emit(v: *Projections, start: u32, last: tree.Index) !void {
+        const e = v.e;
+        if (!v.has_where) {
+            try e.out.appendSlice(e.a, " where ");
+            v.has_where = true;
+        } else if (!std.mem.endsWith(u8, std.mem.trimEnd(u8, e.out.items, " \t\n"), ",")) try e.out.append(e.a, ',');
+        if (v.t.as(.segment, last).args == .none) {
+            try e.range(start, @backingInt(v.t.token(last)) + 1);
+        } else {
+            var path = try @import("../../syntax/parse.zig").parse(e.a, &e.v.tokens, .path, start);
+            defer path.tree.deinit(e.a);
+            if (path.tree.errors.items.len != 0) return error.DeriveProjectionPath;
+            try e.range(start, path.end);
+            if (path.remainder) |rest| {
+                if (rest != .gt) return error.DeriveProjectionDelimiter;
+                try e.out.append(e.a, '>');
+            }
+        }
+        try e.out.append(e.a, ':');
+        try e.out.appendSlice(e.a, v.bound);
+        if (v.packed_bound) |other| {
+            try e.out.append(e.a, '+');
+            try e.out.appendSlice(e.a, other);
+        }
+    }
+};
+
 test "rust.builtin derive header preserves nested bounds and excludes defaults" {
     const tt = @import("../tt.zig");
     const fixture = struct {
         fn read(_: std.mem.Allocator, _: Str) anyerror!Str {
-            return "macro_rules! make { ($ty:ty) => {pub struct S<'a, r#type: A<B<C>, X=u8> = Y, const N: usize = 1>(&'a [r#type; N]) where r#type: D<'a, $ty>; } } make!(Option<u32>);";
+            return "macro_rules! make { ($ty:ty) => {pub struct S<'a, r#type: A<B<C>, X=u8> = Y, const N: usize = 1>(&'a [r#type; N], Wrap<r#type::Member<u8>>, (r#type::X,), <r#type as F>::Y) where r#type: D<'a, $ty>; } } make!(Option<u32>);";
         }
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -176,7 +288,8 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
     try out.appendSlice(a, " M for S");
     try args(&c, p, g, &out);
     try predicates(&c, p, g, &out);
-    const expected = try tt.lex(a, syms, "<'a,r#type:M+P+A<B<C>,X=u8>,const N:usize> M for S<'a,r#type,N> where r#type:D<'a,(Option<u32>)>", .rust2021);
+    try projected(&c, d.def, p, g, &out, "M", "P");
+    const expected = try tt.lex(a, syms, "<'a,r#type:M+P+A<B<C>,X=u8>,const N:usize> M for S<'a,r#type,N> where r#type:D<'a,(Option<u32>)>,r#type::Member<u8>:M+P,r#type::X:M+P", .rust2021);
     const actual = try tt.lex(a, syms, out.items, .rust2021);
     try std.testing.expectEqualSlices(@import("../../syntax/tokens.zig").Tag, expected.tokens.tags, actual.tokens.tags);
     try std.testing.expectEqualSlices(@import("../../ids.zig").Symbol, expected.tokens.text, actual.tokens.text);

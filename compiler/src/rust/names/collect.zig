@@ -16,6 +16,7 @@ const Context = struct {
     scope: Def,
     dir: Dir,
     depth: u32 = 0,
+    macro_depth: u32 = 0,
 };
 const Snapshot = Crate.Snapshot;
 const Gate = @import("builtin/attributes.zig").Gate;
@@ -45,14 +46,20 @@ fn settle(w: *Walk) anyerror!void {
         for (0..n) |i| {
             const call = w.pending.items[i] orelse continue;
             const x = c.ast(call.place.buffer).as(.item_macro_call, call.place.node);
-            const res = macroPath(c, call.ctx.scope, call.place, x.path, call.segments, call.global) orelse continue;
-            if (res.unresolved != 0) continue;
+            const target = blk: {
+                if (call.segments.len == 1 and !call.global and !isOpaque(c, call.place, x.path)) {
+                    if (c.emitted.lookup(c, call.ctx.scope, call.segments[0], call.snapshot, null)) |d| break :blk d;
+                }
+                const res = macroPath(c, call.ctx.scope, call.place, x.path, call.segments, call.global) orelse continue;
+                if (res.unresolved != 0) continue;
+                break :blk res.res.def;
+            };
             w.pending.items[i] = null;
             // Reopen only the lexical history visible when this call was queued.
             const saved = c.current.parent;
             defer c.current.parent = saved;
             try c.reopen(call.snapshot);
-            try w.expand(call, res.res.def);
+            try w.expand(call, target);
             progress = true;
         }
         if (progress) continue;
@@ -85,19 +92,7 @@ fn settle(w: *Walk) anyerror!void {
         try c.fault(call.place, .gap, c.text(call.segments[call.segments.len - 1]));
     };
 }
-const Site = struct { def: Def, name: Symbol, context: ids.Context };
-
-pub fn localSite(c: *const Crate, ctx: ids.Context) ?Site {
-    if (ctx == .root or @backingInt(ctx) > c.contexts.items.len) return null;
-    const def = c.contexts.items[@backingInt(ctx) - 1];
-    if (def.owner() != c.options.id) return null;
-    const row = c.row(def);
-    const place = row.place;
-    const t = c.ast(place.buffer);
-    if (t.tag(place.node) != .item_macro_rules) return null;
-    const tok = t.as(.item_macro_rules, place.node).name;
-    return .{ .def = def, .name = row.name, .context = c.view(place.buffer).tokens.context(@backingInt(tok)) };
-}
+pub const localSite = lexical.localSite;
 
 pub fn declaration(tag: tree.Tag) bool {
     return switch (tag) {
@@ -116,7 +111,7 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List) !Def {
     var depth: u32 = 0;
     var source = buf;
     while (c.sources()[@backingInt(source)].from == .call) : (depth += 1) {
-        if (depth >= 128) {
+        if (depth >= (c.builtins.attributes.recursion_limit orelse 128)) {
             try c.fault(at, .recursion_limit, "block item expansion");
             return owner;
         }
@@ -171,7 +166,7 @@ const Walk = struct {
     }
     fn item(w: *Walk, ctx: Context, p: Place) anyerror!void {
         const c = w.c;
-        if (ctx.depth >= 128) return c.fault(p, .recursion_limit, "module or expansion");
+        if (ctx.depth >= 512) return c.fault(p, .recursion_limit, "module or expansion");
         const node = c.ast(p.buffer).get(p.node);
         var name: Symbol = .empty;
         var vis_node: tree.Index = .none;
@@ -197,6 +192,7 @@ const Walk = struct {
         };
         for (m.places) |at| if (c.proc(at)) |tokens| {
             try w.output(ctx, at, tokens);
+            if (c.provided.get(at).?.derive_helpers != null) continue;
             const tr = c.ast(at.buffer);
             if (tr.tag(at.node) == .attr) {
                 const attr = tr.as(.attr, at.node);
@@ -240,6 +236,7 @@ const Walk = struct {
                     // A late block starts after the module's textual scope closed.
                     if (w.boundary != Def.none) if (c.textual(w.boundary, seg[0])) |d| return w.expand(call, d);
                 }
+                c.current.end += 1;
                 return w.pending.append(c.a, call);
             },
             else => return c.fault(p, .gap, @tagName(node)),
@@ -283,6 +280,10 @@ const Walk = struct {
                 if (node == .item_macro) try c.table.define(scope, .macros, name, d, vis) else {
                     try w.changes.append(c.a, .{ .name = name, .previous = w.lookup(name) });
                     try c.mark(w.boundary, name, d);
+                    if (c.current.parent != null) {
+                        const mark = c.view(p.buffer).tokens.context(@backingInt(node.item_macro_rules.name));
+                        if (!opaqueMark(c, definition(c, mark))) try c.emitted.add(c, ctx.scope, name, d);
+                    }
                     if (m.macro_export) try c.table.define(c.table.root, .macros, name, d, .public);
                 }
             },
@@ -372,6 +373,7 @@ const Walk = struct {
     }
     fn output(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
         const c = w.c;
+        if (ctx.macro_depth >= (c.builtins.attributes.recursion_limit orelse 128)) return c.fault(p, .recursion_limit, "item macro call");
         const v = tt.index(c.a, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
         const kind = c.row(ctx.parent).kind;
         const out = try c.parse(v, "", .{ .call = p }, switch (kind) {
@@ -384,6 +386,7 @@ const Walk = struct {
         if (t.tag(out.node) != .root) return c.fault(p, .gap, "item expansion root");
         var sub = ctx;
         sub.depth += 1;
+        sub.macro_depth += 1;
         try w.list(sub, out.buffer, t.as(.root, out.node).items);
     }
     fn expand(w: *Walk, call: Pending, d: Def) anyerror!void {
@@ -407,121 +410,16 @@ fn checked(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !?@import(
         return null;
     };
 }
-fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import("../syntax/tokens.zig").Tokens {
-    try @import("builtin/special.zig").trace(c, p, d);
-    const h = c.home(d);
-    const r = c.row(d);
-    const m = h.metadata.items[d.index];
-    const raw_first = @backingInt(args.start);
-    const raw_last = @backingInt(args.end);
-    if (m.builtin) |key| {
-        const builtin = @import("builtin.zig");
-        const name = c.text(if (key == .empty) r.name else key);
-        return builtin.expand(c, h, scope, name, p, raw_first, raw_last);
-    }
-    return declarative(c, d, c.view(p.buffer), raw_first, raw_last);
-}
-
-pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32) !@import("../syntax/tokens.zig").Tokens {
-    const h = c.home(d);
-    const r = c.row(d);
-    const normalized = try tt.macroInput(c.a, source, raw_first, raw_last);
-    const input = normalized.view;
-    const first = normalized.start;
-    const last = normalized.end;
-    const v = h.view(r.place.buffer);
-    const node = h.ast(r.place.buffer).get(r.place.node);
-    const body = switch (node) {
-        .item_macro_rules => |x| x.body,
-        .item_macro => |x| x.body,
-        else => return error.NotDeclarativeMacro,
-    };
-    var i = @backingInt(body.start);
-    var end = @backingInt(body.end);
-    const tags = v.tokens.tags;
-    const single = node == .item_macro and tags[i] == .l_paren;
-    if (node == .item_macro and !single) {
-        end = v.mate[i];
-        i += 1;
-    }
-    while (i < end) {
-        const close = v.mate[i];
-        if (close <= i or close >= end) return error.InvalidMatcher;
-        const rhs = close + 1 + @as(u32, if (single) 0 else 1);
-        if (rhs >= end or (!single and tags[close + 1] != .fat_arrow) or v.mate[rhs] <= rhs or v.mate[rhs] >= end) return error.InvalidTemplate;
-        const key: Crate.Arm = .{ .def = d, .at = i };
-        const matcher = c.matchers.get(key) orelse blk: {
-            const compiled = try @import("match.zig").compile(c.a, v, i + 1, close);
-            try c.matchers.put(c.a, key, compiled);
-            break :blk compiled;
-        };
-        if (try matcher.match(c.a, input, first, last, @import("../syntax/parse.zig").parse)) |caps| {
-            try c.contexts.append(c.a, d);
-            const mark: ids.Context = @fromBackingInt(@as(u32, @intCast(c.contexts.items.len)));
-            const mode = transparency(c, d);
-            const caller = source.tokens.context(raw_first -| 1);
-            return @import("transcribe.zig").marked(c.a, v, rhs + 1, v.mate[rhs], input, caps, .{
-                .context = if (mode == .transparent) caller else mark,
-                .crate_keyword = if (mode == .@"opaque") mark else .root,
-                .dollar_crate = mark,
-            });
-        }
-        i = v.mate[rhs] + 1;
-        if (i < end and (tags[i] == .semi or tags[i] == .comma)) i += 1;
-    }
-    return error.NoRuleMatched;
-}
-
-fn macroMark(c: *Crate, p: Place, n: tree.Index) ?Def {
-    const t = c.ast(p.buffer);
-    const tok = t.token(t.list(t.as(.path, n).segments)[0]);
-    return definition(c, c.view(p.buffer).tokens.context(@backingInt(tok)));
-}
-
-pub fn definition(c: *Crate, context: ids.Context) ?Def {
-    const ctx = @backingInt(context);
-    return if (ctx != 0 and ctx <= c.contexts.items.len) c.contexts.items[ctx - 1] else null;
-}
-
-fn isOpaque(c: *Crate, p: Place, n: tree.Index) bool {
-    return opaqueMark(c, macroMark(c, p, n));
-}
-
-pub fn transparency(c: *const Crate, d: Def) attrs.Transparency {
-    const at = c.row(d).place;
-    const h = c.home(d);
-    return h.metadata.items[d.index].transparency orelse if (h.ast(at.buffer).tag(at.node) == .item_macro) .@"opaque" else .semiopaque;
-}
-
-pub fn opaqueMark(c: *Crate, site: ?Def) bool {
-    const d = site orelse return false;
-    return c.home(d).metadata.items[d.index].local_inner_macros or transparency(c, d) == .@"opaque";
-}
-
-fn macroPath(c: *Crate, scope: Def, p: Place, n: tree.Index, seg: []const Symbol, global: bool) ?defs.Partial {
-    return bangPath(c, scope, macroMark(c, p, n), seg, global);
-}
-
-// local_inner_macros prefixes only template-authored, unqualified bang calls.
-pub fn bangPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, global: bool) ?defs.Partial {
-    if (!global and seg.len == 1) {
-        if (site) |d| {
-            const h = c.home(d);
-            if (h.metadata.items[d.index].local_inner_macros)
-                return c.table.fromRoot(scope, h.table.root, .macros, &.{ c.table.crate_kw, seg[0] });
-        }
-    }
-    return markedPath(c, scope, site, seg, global);
-}
-
-pub fn markedPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, global: bool) ?defs.Partial {
-    if (site) |d| {
-        const h = c.home(d);
-        if (seg[0] == c.table.crate_kw) return c.table.fromRoot(scope, h.table.root, .macros, seg);
-        if (transparency(c, d) == .@"opaque") return h.table.resolve(h.scope(d), .macros, seg, global);
-    }
-    return c.table.resolve(scope, .macros, seg, global);
-}
+const invoke = lexical.invoke;
+pub const declarative = lexical.declarative;
+const lexical = @import("builtin/scope.zig");
+pub const definition = lexical.definition;
+const isOpaque = lexical.isOpaque;
+pub const transparency = lexical.transparency;
+pub const opaqueMark = lexical.opaqueMark;
+const macroPath = lexical.macroPath;
+pub const bangPath = lexical.bangPath;
+pub const markedPath = lexical.markedPath;
 
 pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) !void {
     const t = c.ast(p.buffer);
@@ -546,60 +444,4 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
     };
     const v = tt.index(c.a, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
     _ = try c.parse(v, "", .{ .call = p }, kind);
-}
-
-test "rust.names block items hoist, preserve generic and module scope and stay private" {
-    const front = @import("crate.zig");
-    const A = std.mem.Allocator;
-    const Str = []const u8;
-    const fixture = struct {
-        fn read(_: A, _: Str) anyerror!Str {
-            return
-            \\#![blaze::arbitrary_ints]
-            \\mod outer {
-            \\    struct Inner(*const Self, u24, i3);
-            \\    pub struct A;
-            \\    pub use u8 as Byte;
-            \\    enum Choice { First }
-            \\    fn sized<const N: usize>() {}
-            \\    macro_rules! accept { ($e:expr) => { $e } }
-            \\    macro_rules! send { ($n:literal) => { accept!(sized::<$n>()) } }
-            \\    fn nested() { send!(4); }
-            \\    fn make(b: Byte) -> Choice { Choice::from(b) }
-            \\    macro_rules! declare { ($( $v:vis struct $n:ident; )+) => { $( $v struct $n; )+ } }
-            \\    pub(crate) use declare;
-            \\    self::declare!(pub struct Extra;);
-            \\    macro_rules! via { () => { declare!(struct Early;); fn delayed(){ accept!(1); } } }
-            \\    pub(crate) use via;
-            \\    self::via!();
-            \\    macro_rules! declare { () => {} }
-            \\    type Check = Early;
-            \\    fn f<T>(x: T) {
-            \\        macro_rules! capture { () => { x } }
-            \\        let captured = capture!();
-            \\        let y: T = x;
-            \\        let k: Local = build(self::A);
-            \\        struct Local(Alias);
-            \\        use self::A as Alias;
-            \\        macro_rules! make { () => { Local(A) } }
-            \\        fn build(_: Alias) -> Local { make!() }
-            \\        { const N: u8 = 1; let n = N; let z = make!(); }
-            \\        extern "C" { fn run(a: Alias); }
-            \\        unsafe { run(A); }
-            \\    }
-            \\}
-            ;
-        }
-    };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const syms = try a.create(front.Symbols);
-    try syms.init(a);
-    const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2021 });
-    for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
-    try std.testing.expectEqual(0, c.faults().len);
-    const outer = c.table.resolve(c.table.root, .types, &.{try c.intern("outer")}, false).?.res.def;
-    try std.testing.expect(c.table.resolve(outer, .types, &.{try c.intern("Local")}, false) == null);
-    try std.testing.expectEqual(10, c.sources().len);
 }

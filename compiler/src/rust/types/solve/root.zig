@@ -20,7 +20,28 @@ pub fn no(t: Term) Result {
 pub fn overflow(t: Term) Result {
     return .{ .status = .overflow, .failed = t };
 }
+// A contended slot is a miss. Never hold it across a recursive query.
+const Normal = struct {
+    busy: std.atomic.Value(bool) = .init(false),
+    key: u64 = 0,
+    value: Term = .err,
+
+    fn get(slot: *Normal, key: u64) ?Term {
+        if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return null;
+        defer slot.busy.store(false, .release);
+        return if (slot.key == key) slot.value else null;
+    }
+    fn put(slot: *Normal, key: u64, value: Term) void {
+        if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return;
+        defer slot.busy.store(false, .release);
+        slot.key = key;
+        slot.value = value;
+    }
+};
 pub const Cache = struct {
+    normalizations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
+    forms: [1024]Normal = @splat(.{}),
+    evaluations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     slots: [4096]std.atomic.Value(u64) = @splat(.init(0)),
     fn slot(c: *Cache, k: u64) *std.atomic.Value(u64) {
         return &c.slots[(k *% 0x9e3779b97f4a7c15) >> 52];
@@ -62,9 +83,12 @@ const Frame = struct { key: Term, co: bool };
 const Canonical = struct {
     ts: ty.Types,
     ids: std.AutoHashMapUnmanaged(Term, Term) = .empty,
+    small: [8]struct { Term, Term } = undefined,
+    used: usize = 0,
     count: u32 = 0,
     pub fn visit(c: *Canonical, t: Term) anyerror!Term {
-        if (!t.isLocal()) return t;
+        if (!c.ts.flags(t).has_infer) return t;
+        for (c.small[0..c.used]) |pair| if (pair[0] == t) return pair[1];
         if (c.ids.get(t)) |v| return v;
         var k = c.ts.get(t);
         const value = switch (k) {
@@ -75,7 +99,10 @@ const Canonical = struct {
             },
             else => try fold.mapChildren(c.ts, t, c),
         };
-        try c.ids.put(c.ts.allocator(), t, value);
+        if (c.used < c.small.len) {
+            c.small[c.used] = .{ t, value };
+            c.used += 1;
+        } else try c.ids.put(c.ts.allocator(), t, value);
         return value;
     }
 };
@@ -93,8 +120,14 @@ pub fn Solver(comptime Q: type) type {
         goal_limit: usize = 8192,
         remaining: usize = 0,
         cycles: usize = 0,
+        closure_reads: usize = 0,
         pub fn init(q: Q, table: *infer.Table, cache: *Cache, env: Term) Self {
             return .{ .ts = table.ts, .q = q, .table = table, .cache = cache, .env = env };
+        }
+        pub fn closure(s: *Self, d: Def) !query.Callable {
+            // Even a global closure id can hide local inference variables.
+            s.closure_reads +%= 1;
+            return s.table.closures.get(d) orelse try s.q.callable(d);
         }
         pub fn require(s: *Self, tr: Def, t: Term) anyerror!Result {
             return s.prove(try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})));
@@ -105,15 +138,51 @@ pub fn Solver(comptime Q: type) type {
         pub fn object(s: *Self, t: Term, target: Term) anyerror!Result {
             return bounds.object(s, t, target);
         }
+        // Only for speculative selection. A hit cannot replay variable bindings.
+        pub fn mayApply(s: *Self, input: Term, local: *std.AutoHashMapUnmanaged(Term, bool)) anyerror!bool {
+            const g = try s.table.resolve(input);
+            const global = !g.isLocal() and !s.env.isLocal();
+            const reusable = !global and !s.env.isLocal() and s.table.universe == 0;
+            var canonical: Canonical = .{ .ts = s.ts };
+            defer canonical.ids.deinit(s.ts.allocator());
+            const key = if (reusable and s.ts.flags(g).has_infer) try canonical.visit(g) else g;
+            const negative = (1 << 61) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(g);
+            if (global and s.cache.slot(negative).load(.monotonic) == negative) return false;
+            if (reusable) if (local.get(key)) |hit| return hit;
+            const snap = s.table.snapshot();
+            defer s.table.rollback(snap);
+            const reads = s.closure_reads;
+            const cycles = s.cycles;
+            const result = try s.prove(g);
+            const ok = switch (result.status) {
+                .yes => true,
+                .no => false,
+                .ambiguous => true,
+                .overflow => return error.MethodPredicateOverflow,
+            };
+            if (reads == s.closure_reads and cycles == s.cycles) {
+                if (global) {
+                    // prove already remembers direct rejections. A failed
+                    // subgoal can only be reused here, without diagnostics.
+                    if (!ok and result.failed != g) s.cache.slot(negative).store(negative, .monotonic);
+                } else if (reusable) try local.put(s.table.a, key, ok);
+            }
+            return ok;
+        }
         pub fn prove(s: *Self, input: Term) anyerror!Result {
             const g = if (input.isLocal()) try s.table.resolve(input) else input;
             const global = !g.isLocal() and !s.env.isLocal();
             const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(g);
-            if (global and s.cache.slot(k).load(.monotonic) == k) return yes;
+            const rejected = k | (1 << 63);
+            if (global) {
+                const hit = s.cache.slot(k).load(.monotonic);
+                if (hit == k) return yes;
+                if (hit == rejected) return no(g);
+            }
             if (s.depth == 0) s.remaining = s.goal_limit;
             if (s.depth == s.stack.len or s.remaining == 0) return overflow(g);
             s.remaining -= 1;
-            const key = if (g.isLocal()) blk: {
+            const key = if (s.ts.flags(g).has_infer) blk: {
                 var c: Canonical = .{ .ts = s.ts };
                 defer c.ids.deinit(s.ts.allocator());
                 break :blk try c.visit(g);
@@ -135,21 +204,28 @@ pub fn Solver(comptime Q: type) type {
                     return if (all and global) yes else ambiguous;
                 }
             }
+            const reads = s.closure_reads;
             const before = s.cycles;
             s.stack[s.depth] = .{ .key = key, .co = co };
             s.depth += 1;
             defer s.depth -= 1;
             const snap = s.table.snapshot();
             errdefer s.table.rollback(snap);
+            if (comptime @import("builtin").is_test) if (s.depth == 1) {
+                _ = s.cache.evaluations.fetchAdd(1, .monotonic);
+            };
             var result = s.evaluate(g) catch |err| switch (err) {
                 error.InferenceOverflow, error.FoldOverflow, error.BinderOverflow => overflow(g),
                 else => return err,
             };
-            if (result.status == .yes) {
+            const independent = reads == s.closure_reads;
+            if (independent and result.status == .yes) {
                 // Only the fixed point at the root can publish provisional successes.
                 if (global and (before == s.cycles or s.depth == 1)) s.cache.slot(k).store(k, .monotonic);
             }
-            if (global or result.status != .yes) {
+            if (global and independent and before == s.cycles and result.status == .no and result.failed == g)
+                s.cache.slot(k).store(rejected, .monotonic);
+            if ((global and independent) or result.status != .yes) {
                 if (result.failed) |f| {
                     if (f.isLocal()) result.failed = g;
                 }
@@ -189,6 +265,14 @@ pub fn Solver(comptime Q: type) type {
             if (items.len == 0) return error.MissingSelf;
             const t = items[0].term();
             if (try bounds.search(s, g, t)) |r| return r;
+            // This sealed language trait is decided by the outer type, even
+            // for a reference containing unresolved inference variables.
+            if (kind == .is_trait and s.q.langOf(kind.is_trait.trait) == .arbitrary_int) {
+                return switch (ts.tag(t)) {
+                    .infer, .alias, .param, .placeholder => ambiguous,
+                    else => if ((ts.tag(t) == .arbitrary_int) == (kind.is_trait.polarity == .positive)) yes else no(g),
+                };
+            }
             if (ts.tag(t) == .infer and kind == .is_trait and s.q.langOf(kind.is_trait.trait) != null)
                 return (try builtin.evaluate(s, g)) orelse ambiguous;
             if (ts.flags(args).has_alias) {
@@ -211,6 +295,10 @@ pub fn Solver(comptime Q: type) type {
             const trait_args = if (n == items.len) args else try ts.list(items[0..n]);
             const neg = kind == .is_trait and kind.is_trait.polarity == .negative;
             const constness = if (kind == .is_trait) kind.is_trait.constness else .not;
+            if (s.q.kind(tr) == .trait_alias) {
+                if (neg or kind != .is_trait or constness != .not) return error.UnsupportedTraitAliasGoal;
+                return (try s.conditions(tr, trait_args, constness)).result;
+            }
             var chosen: ?Instance = null;
             const r = try s.choose(tr, trait_args, neg, constness, &chosen);
             if (chosen) |inst| {
@@ -223,9 +311,13 @@ pub fn Solver(comptime Q: type) type {
                 if (imp.has_defaults and ts.flags(args).has_param) return ambiguous;
                 const subst = if (item != null) try concat(ts, ts.items(inst.args), items[n..]) else args;
                 var value = try fold.subst(ts, try s.q.typeOf(item orelse p.def), subst);
+                var expected = p.term.term();
+                if (value == expected) return yes;
                 const answer = try s.normalize(&value);
                 if (answer.status != .yes) return answer;
-                return if (try eq(s.table, value, p.term.term())) yes else no(g);
+                const rhs = try s.normalize(&expected);
+                if (rhs.status != .yes) return rhs;
+                return if (try eq(s.table, value, expected)) yes else no(g);
             }
             if (r) |answer| return answer;
             if (neg) return no(g);
@@ -234,17 +326,31 @@ pub fn Solver(comptime Q: type) type {
         }
         /// Commits the rewritten term only when every nested alias resolves.
         pub fn normalize(s: *Self, t: *Term) anyerror!Result {
-            if (!s.ts.flags(t.*).has_alias) return yes;
+            const flags = s.ts.flags(t.*);
+            if (!flags.has_alias) return yes;
+            const closed = !flags.has_infer and !s.env.isLocal();
+            const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(t.*);
+            const slot = &s.cache.forms[(k *% 0x9e3779b97f4a7c15) >> 54];
+            if (closed) if (slot.get(k)) |value| {
+                t.* = value;
+                return yes;
+            };
+            const reads = s.closure_reads;
+            const cycles = s.cycles;
+            if (@import("builtin").is_test) _ = s.cache.normalizations.fetchAdd(1, .monotonic);
             const snap = s.table.snapshot();
-            var success = false;
-            defer if (success) s.table.commit(snap) else s.table.rollback(snap);
-            var obligations: std.ArrayList(relate.Deferred) = .empty;
-            defer obligations.deinit(s.table.a);
+            var retain_bindings = false;
+            defer if (retain_bindings) s.table.commit(snap) else s.table.rollback(snap);
+            const obligations = &s.table.obligations;
+            const mark = obligations.items.len;
+            defer obligations.shrinkRetainingCapacity(mark);
             var value = t.*;
             for (0..96) |_| {
-                obligations.clearRetainingCapacity();
-                value = try relate.generalize(s.table, value, &obligations);
-                for (obligations.items) |o| {
+                obligations.shrinkRetainingCapacity(mark);
+                value = try relate.generalize(s.table, value, obligations);
+                // Recursive projections can relocate the shared buffer.
+                for (mark..obligations.items.len) |i| {
+                    const o = obligations.items[i];
                     if (s.ts.tag(o.alias) == .ct_unevaluated) {
                         const literal = try @import("constant.zig").literal(s.q, o.alias, s.ts) orelse return error.UnevaluatedConstant;
                         try s.table.bind(o.target, literal);
@@ -263,12 +369,39 @@ pub fn Solver(comptime Q: type) type {
                 }
                 value = try s.table.resolve(value);
                 if (!s.ts.flags(value).has_alias) {
-                    success = true;
+                    const independent = closed and !value.isLocal() and reads == s.closure_reads;
+                    retain_bindings = !independent;
+                    if (independent and cycles == s.cycles) slot.put(k, value);
                     t.* = value;
                     return yes;
                 }
             }
             return overflow(t.*);
+        }
+        // The orphan rules close a missing impl only if an upstream
+        // crate cannot add it and no downstream crate can own an input.
+        pub fn disjoint(s: *Self, input: Term, owner: Def) anyerror!bool {
+            const goal = s.ts.get(try s.table.resolve(input));
+            if (goal != .is_trait or goal.is_trait.polarity != .positive) return false;
+            const tr = goal.is_trait.trait;
+            if (s.q.kind(tr) != .trait or s.q.langOf(tr) != null or (try s.q.trait(tr)).flags.auto) return false;
+            const args = s.ts.items(goal.is_trait.args);
+            if (args.len == 0 or args[0].sort != .ty) return error.MissingSelf;
+            var local = tr.crate == owner.crate;
+            for (args) |arg| {
+                if (arg.sort != .ty) continue;
+                switch (s.ts.get(arg.term())) {
+                    .adt => |a| {
+                        if ((try s.q.adt(a.def)).flags.fundamental) return false;
+                        local = local or a.def.crate == owner.crate;
+                    },
+                    .prim, .arbitrary_int, .tuple, .array, .slice, .ptr, .fn_ptr => {},
+                    else => return false,
+                }
+            }
+            if (!local or s.q.db.index.unplaced.items.len != 0) return false;
+            var it = s.q.implsOf(tr, query.SelfKey.of(s.ts, args[0].term()));
+            return it.next() == null;
         }
         pub fn selectImpl(s: *Self, tr: Def, args: Term) anyerror!?Instance {
             var chosen: ?Instance = null;
@@ -281,7 +414,12 @@ pub fn Solver(comptime Q: type) type {
         }
         fn choose(s: *Self, tr: Def, args: Term, neg: bool, constness: ty.Constness, out: *?Instance) anyerror!?Result {
             const self = s.ts.items(args)[0].term();
-            var it = s.q.implsOf(tr, query.SelfKey.of(s.ts, self));
+            // A rigid parameter can match only blanket impls. Inference
+            // variables still need the unrestricted iterator.
+            var it = if (comptime @hasField(@TypeOf(s.q.*), "db")) switch (s.ts.tag(self)) {
+                .param, .placeholder => s.q.db.index.blanketImpls(tr),
+                else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),
+            } else s.q.implsOf(tr, query.SelfKey.of(s.ts, self));
             var best: ?Instance = null;
             var failure: ?Result = null;
             var uncertain = false;
@@ -341,6 +479,9 @@ pub fn Solver(comptime Q: type) type {
             const vars = try s.ts.list(fresh);
             const pattern = try fold.subst(s.ts, imp.trait.?.args, vars);
             if (!try eq(s.table, pattern, args)) return .{ .result = .{ .status = .no } };
+            return s.conditions(id, vars, constness);
+        }
+        fn conditions(s: *Self, id: Def, vars: Term, constness: ty.Constness) anyerror!Attempt {
             const predicates = try s.q.predicates(id);
             // A later projection can constrain an earlier obligation. Revisit
             // only stalled predicates while the set of answers grows.
@@ -376,4 +517,30 @@ pub fn Solver(comptime Q: type) type {
 }
 test {
     _ = @import("world.zig");
+}
+
+test "rust.types.solve trait aliases require every bound and associated equality" {
+    const t = @import("std").testing;
+    const check = @import("source_test.zig").check;
+    const defs = " #[lang=\"sized\"] trait S {} trait A {type X;} trait B {} trait Both=A<X=u8>+B; fn need<T:Both>(_:T){} struct V; impl A for V{type X=u8;}";
+    try t.expect(try check("fn f(){need(V)}" ++ defs ++ " impl B for V{}") == null);
+    try t.expect(try check("fn f(){need(V)}" ++ defs) == .unsatisfied_bound);
+    try t.expect(try check("fn f(){need(W)}" ++ defs ++ " struct W; impl B for W{} impl A for W{type X=u16;}") == .unsatisfied_bound);
+}
+test "rust.types.solve const trait calls require a const implementation or conditional bound" {
+    const t = std.testing;
+    const check = @import("source_test.zig").check;
+    const defs = " #[lang=\"sized\"] trait S{} const trait A{fn n(&self)->u8;} struct V;";
+    try t.expect(try check("const fn f(v:&V)->u8{v.n()}" ++ defs ++ " impl const A for V{fn n(&self)->u8{1}}") == null);
+    try t.expect(try check("const fn f(v:&V)->u8{v.n()}" ++ defs ++ " impl A for V{fn n(&self)->u8{1}}") == .not_const);
+    try t.expect(try check("const fn f<T:[const] A>(v:&T)->u8{v.n()}" ++ defs) == null);
+    try t.expect(try check("const fn f<T:A>(v:&T)->u8{v.n()}" ++ defs) == .not_const);
+}
+
+test "rust.types.solve compare associated types on both sides of a bound" {
+    const t = std.testing;
+    const check = @import("source_test.zig").check;
+    const defs = "fn f(){need(V)} #[lang=\"sized\"] trait S{} trait A{type X;} struct V; struct W; impl A for V{type X=u8;} fn need<T:A<X=<W as A>::X>>(_:T){}";
+    try t.expect(try check(defs ++ " impl A for W{type X=u8;}") == null);
+    try t.expect(try check(defs ++ " impl A for W{type X=u16;}") == .projection_mismatch);
 }

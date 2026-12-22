@@ -2,6 +2,7 @@
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -23,21 +24,35 @@ static int guest(int argc, char **argv) {
         perror(argv[2]);
         return 66;
     }
-    const char *params[] = {"IMAGE", argv[1], "SOURCE", argv[2], "OUT", argv[3], NULL};
+    enum { MAX_ROOTS = 128 };
+    const char *params[7+2*MAX_ROOTS] = {"IMAGE", argv[1], "SOURCE", argv[2], "OUT", argv[3]};
+    char names[MAX_ROOTS][16], profile[16384] =
+        "(version 1)(deny default)"
+        "(allow file-read* (subpath (param \"SOURCE\")) (subpath (param \"OUT\")) (literal (param \"IMAGE\")))"
+        "(allow file-map-executable (literal (param \"IMAGE\")))"
+        "(allow file-write* (subpath (param \"OUT\")))";
+    int first = 4;
+    size_t pos = strlen(profile);
+    while (first < argc && argv[first][0] == '/') {
+        int i = first - 4;
+        if (i >= MAX_ROOTS) return 64;
+        snprintf(names[i], sizeof(names[i]), "DEP%d", i);
+        params[6+2*i] = names[i];
+        params[7+2*i] = argv[first++];
+        int n = snprintf(profile+pos, sizeof(profile)-pos,
+                         "(allow file-read* (subpath (param \"%s\")))", names[i]);
+        if (n < 0 || (size_t)n >= sizeof(profile)-pos) return 64;
+        pos += n;
+    }
     char *reason = NULL;
-    if (sandbox_init_with_parameters(
-            "(version 1)(deny default)"
-            "(allow file-read* (subpath (param \"SOURCE\")) (subpath (param \"OUT\")) (literal (param \"IMAGE\")))"
-            "(allow file-map-executable (literal (param \"IMAGE\")))"
-            "(allow file-write* (subpath (param \"OUT\")))",
-            0, params, &reason)) {
+    if (sandbox_init_with_parameters(profile, 0, params, &reason)) {
         fprintf(stderr, "sandbox_init: %s\n", reason ? reason : "failed");
         return 67;
     }
-    for (int i = 4; i < argc; i++) {
+    for (int i = first; i < argc; i++) {
         if (putenv(argv[i])) return 68;
     }
-    if (setenv("OUT_DIR", argv[3], 1)) return 68;
+    if (setenv("CARGO_MANIFEST_DIR", argv[2], 1) || setenv("OUT_DIR", argv[3], 1)) return 68;
     void *image = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!image) {
         fprintf(stderr, "%s\n", dlerror());
