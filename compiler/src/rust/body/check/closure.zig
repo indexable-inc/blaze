@@ -259,6 +259,11 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
                 .eq, .ne, .lt, .le, .gt, .ge => borrow = .not,
                 else => {},
             },
+            .struct_ => |r| if (r.base == .value and r.base.value == last) {
+                // `..x` takes the fields that are not written, and no others.
+                try places.update(c, id, r, base, precise, x.by_move, out);
+                continue;
+            },
             else => {},
         };
 
@@ -683,6 +688,24 @@ const Places = struct {
         const value = if (c.pat_derefs[i].len != 0) c.pat_derefs[i][0] else c.pat_ty[i];
         const id = if (precise) try p.intern(c.a, .{ .local = p.nodes.items[base].key.local, .parent = base, .field = index }, value) else base;
         try p.destructure(c, id, child, precise, indirect, by_move, out);
+    }
+
+    fn update(p: *Places, c: anytype, base: usize, r: @FieldType(h.Node, "struct_"), whole: T, precise: bool, by_move: bool, out: *t.Closure) anyerror!void {
+        const k = c.ts.get(whole);
+        if (k != .adt) return error.CaptureUpdateType;
+        const adt = try c.q.adt(k.adt.def);
+        const variant = adt.variants[0];
+        const named = try c.a.alloc(bool, variant.fields.len);
+        @memset(named, false);
+        for (c.b.list(r.fields)) |f|
+            named[try @import("mod.zig").fieldIndex(c, variant.def, variant.fields, f.name) orelse return error.UnknownPatternField] = true;
+        const split = precise and adt.repr.pack == null;
+        for (variant.fields, named, 0..) |f, skip, i| {
+            if (skip) continue;
+            const value = c.table.shallow(try @import("mod.zig").fieldType(c, f, k.adt.args));
+            const id = if (split) try p.intern(c.a, .{ .local = p.nodes.items[base].key.local, .parent = base, .field = @intCast(i) }, value) else base;
+            p.record(id, out, if (try copied(c, value)) .shared else .value, by_move);
+        }
     }
 
     // Pattern checking has already aligned rests and chosen binding modes.

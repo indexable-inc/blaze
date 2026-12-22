@@ -111,8 +111,7 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
                 if (try c.table.loops.inside(c.ts, self)) return true;
                 var blanket = c.q.db.index.blanketImpls(tr);
                 if (blanket.next() != null) return true;
-                var buf: [2048]u8 = undefined;
-                for (try boundTraits(c, env, self, &buf)) |bound| if (bound == tr) return true;
+                for (try boundTraits(c, env, self)) |bound| if (bound == tr) return true;
                 return false;
             }
         }
@@ -182,16 +181,17 @@ fn inScope(c: anytype, at: Expr, name: ids.Symbol) ![]const Def {
 
 // Lookup needs only trait identities. The solver checks the instantiated
 // arguments, including multiple paths through the same supertrait.
-fn boundTraits(c: anytype, env: T, base: T, buf: []u8) ![]const Def {
-    const std = @import("std");
-    var fixed = std.heap.FixedBufferAllocator.init(buf);
-    const a = fixed.allocator();
-    var set: std.AutoArrayHashMapUnmanaged(Def, void) = .empty;
+fn boundTraits(c: anytype, env: T, base: T) ![]const Def {
+    const known = try c.bound_traits.getOrPut(c.a, .{ .env = env, .base = base });
+    if (known.found_existing) return known.value_ptr.*;
+    known.value_ptr.* = &.{};
+    const a = c.a;
+    var set: @import("std").array_hash_map.Auto(Def, void) = .empty;
     const kind = c.ts.get(base);
     if (kind == .dynamic) {
         for (c.ts.items(kind.dynamic.preds)) |entry| {
             const pred = c.ts.get(entry.term());
-            if (pred == .exists_trait) set.put(a, pred.exists_trait.trait, {}) catch return error.MethodBoundLimit;
+            if (pred == .exists_trait) try set.put(a, pred.exists_trait.trait, {});
         }
     } else {
         for (c.ts.items(env)) |entry| {
@@ -199,7 +199,7 @@ fn boundTraits(c: anytype, env: T, base: T, buf: []u8) ![]const Def {
             if (pred != .is_trait or pred.is_trait.polarity != .positive) continue;
             const args = c.ts.items(pred.is_trait.args);
             if (args.len == 0 or args[0].term() != base) continue;
-            set.put(a, pred.is_trait.trait, {}) catch return error.MethodBoundLimit;
+            try set.put(a, pred.is_trait.trait, {});
         }
     }
     if (comptime @hasDecl(@TypeOf(c.q.*), "superPredicates")) {
@@ -208,10 +208,12 @@ fn boundTraits(c: anytype, env: T, base: T, buf: []u8) ![]const Def {
             for (try c.q.superPredicates(set.keys()[i])) |p| {
                 const pred = c.ts.get(p);
                 if (pred != .is_trait or pred.is_trait.polarity != .positive) continue;
-                set.put(a, pred.is_trait.trait, {}) catch return error.MethodBoundLimit;
+                try set.put(a, pred.is_trait.trait, {});
             }
         }
     }
+    // The queries above can check bodies, but not with this checker.
+    known.value_ptr.* = set.keys();
     return set.keys();
 }
 
@@ -252,13 +254,12 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
         // A bound on an associated type does not bring its trait into scope.
         if (source == .bound and kind != .param and kind != .dynamic) continue;
         if (from != .all and (source == .scope) != (from == .scope)) continue;
-        var buf: [2048]u8 = undefined;
         var chosen: ?Candidate = null;
         const is_trait = source != .inherent;
         const parents: []const Def = switch (source) {
             .inherent => c.q.inherentImpls(.of(c.ts, base)),
             .scope => if (indexed) try inScope(c, at, name) else c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place),
-            .bound => try boundTraits(c, s.env, base, &buf),
+            .bound => try boundTraits(c, s.env, base),
         };
         for (parents) |parent| {
             const items = if (comptime @hasDecl(@TypeOf(c.q.*), "children")) c.q.children(parent) else if (is_trait) (try c.q.trait(parent)).items else (try c.q.impl(parent)).items;

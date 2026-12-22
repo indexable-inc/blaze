@@ -1,5 +1,6 @@
 //! Scalar, tuple and variant decision graphs. Test before binding so a failed alternative
 //! cannot initialize an arm's locals.
+const nesting = @import("../../nesting.zig");
 const hir = @import("../../body/hir.zig");
 const ty = @import("../../types/ty.zig");
 const g = @import("../graph.zig");
@@ -77,7 +78,7 @@ const Subject = struct {
     };
 
     fn bind(raw: Subject, s: anytype, p: hir.Pat, mode: Mode, depth: usize) anyerror!void {
-        if (depth >= 128) return error.GapPatternDepth;
+        if (depth >= nesting.limit) return error.GapPatternDepth;
         const i = @backingInt(p);
         const self = try raw.adjusted(s, p, null);
         switch (s.h.pats[i]) {
@@ -87,7 +88,9 @@ const Subject = struct {
                 const l = s.h.pats[i].bind.local;
                 const o = s.h.pat_origins[i];
                 const sub = if (nested(s, p)) |v| if (binds(s, v)) v else null else null;
-                const now = s.binding == .all or moved == (s.binding == .take);
+                // The guard needs no copy of its own.
+                const late = value != .constant and s.t.pat_mode[i] == .move;
+                const now = s.binding == .all or late == (s.binding == .take);
                 if (now and !mode.declared) try s.declare(p, o);
                 // The parts come first, so that `x @ P(y)` copies `y` and then moves the whole. Two that
                 // cannot both have the value are met in the order of the source, and `x` stays in use.
@@ -97,11 +100,16 @@ const Subject = struct {
                 }, 0) else false;
                 if (clash and s.binding != .all) return error.GapNestedBinding;
                 if (sub != null and !clash) try self.bind(s, sub.?, mode, depth + 1);
-                if (s.binding == .look and moved) {
-                    try look(s, l, self.t, value.move, o);
+                if (s.binding == .take) if (s.looks.get(l)) |seen| {
+                    // The guard may not change what it was shown, used or not.
+                    try s.emit(.{ .fake_read = .{ .cause = .guard_binding, .place = .of(seen.local) } }, o);
+                    _ = s.looks.remove(l);
+                };
+                if (s.binding == .look and late) {
+                    try look(s, l, self.t, self.where().?, o);
                 } else if (now) {
-                    if (s.binding == .take) _ = s.looks.remove(l);
                     try s.initialize(p, value, o);
+                    if (s.binding == .look) try look(s, l, s.t.local_ty[@backingInt(l)], .of(s.map[@backingInt(l)].?), o);
                 }
                 if (clash) {
                     try self.bind(s, sub.?, mode, depth + 1);
@@ -180,7 +188,7 @@ const Subject = struct {
     /// The alternatives have joined, so a mark ends only where each one that
     /// could have matched names it. Alternatives of other variants could not.
     fn discharge(self: Subject, s: anytype, alts: []const hir.Pat, o: hir.Origin, depth: usize) anyerror!void {
-        if (depth >= 128) return error.GapPatternDepth;
+        if (depth >= nesting.limit) return error.GapPatternDepth;
         if (s.binding == .look or self.value == .constant or !s.facts.linear.holds(self.t)) return;
         var flat: @import("std").ArrayList(hir.Pat) = .empty;
         try flat.appendSlice(s.a, alts);
@@ -272,7 +280,7 @@ const Subject = struct {
 
     /// The places that `decide` tests and `bind` goes through. Emits nothing.
     fn watch(raw: Subject, s: anytype, p: hir.Pat, out: *Fakes, depth: usize) anyerror!void {
-        if (depth == 128) return error.GapPatternDepth;
+        if (depth == nesting.limit) return error.GapPatternDepth;
         const i = @backingInt(p);
         const node = s.h.pats[i];
         var self = raw;
@@ -326,11 +334,11 @@ const Subject = struct {
     /// The path of a constructor pattern says lifetimes too. A test says it once, for the bindings after it.
     fn ascribe(self: Subject, s: anytype, p: hir.Pat) !void {
         const index = s.annotations.constructors.get(p) orelse return;
-        try s.emit(.{ .ascribe = .{ .place = self.where() orelse return error.GapPatternAnnotation, .annotation = index, .variance = .covariant } }, s.h.pat_origins[@backingInt(p)]);
+        try s.emit(.{ .ascribe = .{ .place = try s.stand(self.value, self.t, s.h.pat_origins[@backingInt(p)]), .annotation = index, .variance = .covariant } }, s.h.pat_origins[@backingInt(p)]);
     }
 
     fn decide(raw: Subject, s: anytype, p: hir.Pat, yes: g.Block, no: g.Block, depth: usize) anyerror!void {
-        if (depth == 128) return error.GapPatternDepth;
+        if (depth == nesting.limit) return error.GapPatternDepth;
         const i = @backingInt(p);
         const o = s.h.pat_origins[i];
         // A plain binding fails on nothing, and may move the value it takes.
@@ -388,7 +396,7 @@ const Subject = struct {
 
 /// What `same` tests, for a guard.
 fn watchConstant(s: anytype, p: g.Place, v: ty.Term, out: *Fakes, depth: usize) anyerror!void {
-    if (depth >= 128) return error.GapPatternDepth;
+    if (depth >= nesting.limit) return error.GapPatternDepth;
     try out.add(s, p);
     const k = s.ts.get(v);
     if (k != .ct_tree) return;
@@ -429,7 +437,7 @@ fn settle(s: anytype, o: hir.Origin, flag: g.Place, mark: usize, yes: g.Block, n
 
 /// Goes on in the current block when the value at `p` has the parts of `v`.
 fn same(s: anytype, o: hir.Origin, p: g.Place, v: ty.Term, no: g.Block, depth: usize) anyerror!void {
-    if (depth >= 128) return error.GapPatternDepth;
+    if (depth >= nesting.limit) return error.GapPatternDepth;
     const k = s.ts.get(v);
     // The value's own type is what `facts` knows its variants by. A field can be declared as
     // `T::Inner`, or with lifetimes.
@@ -707,7 +715,7 @@ fn look(s: anytype, l: hir.Local, t: ty.Ty, from: g.Place, o: hir.Origin) !void 
 
 /// Whether a binding inside `p` cannot have its part while the binding around it has the whole.
 fn clashes(s: anytype, p: hir.Pat, whole: enum { copied, owned, lent, changed }, depth: usize) anyerror!bool {
-    if (depth >= 128) return error.GapPatternDepth;
+    if (depth >= nesting.limit) return error.GapPatternDepth;
     if (whole == .copied) return false;
     const at = @backingInt(p);
     if (s.h.pats[at] == .bind) switch (s.t.pat_mode[at]) {
@@ -721,7 +729,7 @@ fn clashes(s: anytype, p: hir.Pat, whole: enum { copied, owned, lent, changed },
 }
 
 fn declare(s: anytype, p: hir.Pat, depth: usize) anyerror!void {
-    if (depth >= 128) return error.GapPatternDepth;
+    if (depth >= nesting.limit) return error.GapPatternDepth;
     const node = s.h.pats[@backingInt(p)];
     if (node == .bind) try s.declare(p, s.h.pat_origins[@backingInt(p)]);
     var i: usize = 0;
@@ -747,7 +755,7 @@ const Ways = struct {
         return w.digits.items.len != 0;
     }
     fn walk(w: *Ways, s: anytype, p: hir.Pat, depth: usize) anyerror!void {
-        if (depth >= 128) return error.GapPatternDepth;
+        if (depth >= nesting.limit) return error.GapPatternDepth;
         const node = s.h.pats[@backingInt(p)];
         if (node == .or_ and binds(s, p)) {
             const alts = s.h.list(node.or_);
@@ -826,10 +834,13 @@ fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *Fa
             own = try s.a.dupe(g.Local, s.active.items[mark..]);
             map = try s.a.dupe(?g.Local, s.map);
         }
-        // A failed guard leaves the value whole, so it looks at what a binding will move where it is.
+        // A failed guard leaves the value whole, so it looks at what a binding will take where it is, and at a
+        // reference to it through another, which allows no change.
         s.binding = .look;
         try subject.bind(s, p, mode, 0);
         s.binding = .all;
+        // After the bindings: one that borrows for a change changes nothing yet.
+        try fakes.take(s, go);
         const success = try s.block();
         const failure = try s.block();
         const before = s.active.items.len;
@@ -868,7 +879,6 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     for (s.h.list(m.arms)) |arm| {
         if (arm.guard == .none) continue;
         for (s.h.list(m.arms)) |every| try subject.watch(s, every.pat, &fakes, 0);
-        try fakes.take(s, o);
         break;
     }
     const join = try s.block();
@@ -921,7 +931,7 @@ pub fn conditional(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     s.start(join);
 }
 fn condition(s: anytype, e: hir.Expr, yes: g.Block, no: g.Block, legacy: ?*usize, depth: usize) anyerror!void {
-    if (depth >= 256) return error.GapConditionDepth;
+    if (depth >= nesting.limit) return error.GapConditionDepth;
     const i = @backingInt(e);
     const o = s.h.expr_origins[i];
     const mark = s.active.items.len;
@@ -968,7 +978,9 @@ fn condition(s: anytype, e: hir.Expr, yes: g.Block, no: g.Block, legacy: ?*usize
 pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.Origin) anyerror!void {
     const mark = s.active.items.len;
     try @import("adjust.zig").extends(s, p, value);
+    const base = s.active.items.len;
     const subject = try Subject.evaluate(s, value);
+    try s.given(p, subject.value, subject.t, o);
     const enter = try s.block();
     const failure = try s.block();
     try subject.decide(s, p, enter, failure, 0);
@@ -980,5 +992,11 @@ pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.
     try s.active.appendSlice(s.a, saved);
     s.finish(.unreachable_, o);
     s.start(enter);
+    const before = s.active.items.len;
     try subject.bind(s, p, .{ .tested = true }, 0);
+    // The other temporaries end with the statement, before what comes after it.
+    const bindings = s.active.items[before..];
+    s.active.items.len = before;
+    try s.end(base, o);
+    for (bindings) |id| try s.activate(id, o);
 }

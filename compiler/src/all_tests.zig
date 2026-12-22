@@ -96,6 +96,7 @@ comptime {
     _ = @import("project/files.zig");
     _ = @import("project/host_program.zig");
     _ = @import("project/library_image.zig");
+    _ = @import("project/scripts.zig");
     _ = @import("project/shared.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
@@ -117,6 +118,7 @@ comptime {
     _ = @import("rust/code/lower.zig");
     _ = @import("rust/code/memory.zig");
     _ = @import("rust/code/native_test.zig");
+    _ = @import("rust/code/numbers.zig");
     _ = @import("rust/code/places.zig");
     _ = @import("rust/code/records.zig");
     _ = @import("rust/code/scalar_eval.zig");
@@ -140,6 +142,7 @@ comptime {
     _ = @import("rust/host/expansion.zig");
     _ = @import("rust/host/groups.zig");
     _ = @import("rust/host/images.zig");
+    _ = @import("rust/host/libraries.zig");
     _ = @import("rust/host/macros.zig");
     _ = @import("rust/host/mod.zig");
     _ = @import("rust/host/modules.zig");
@@ -150,6 +153,7 @@ comptime {
     _ = @import("rust/host/spawn.zig");
     _ = @import("rust/host/text.zig");
     _ = @import("rust/host/tool_broker.zig");
+    _ = @import("rust/host/undecided.zig");
     _ = @import("rust/ids.zig");
     _ = @import("rust/intern.zig");
     _ = @import("rust/items/generics.zig");
@@ -164,6 +168,7 @@ comptime {
     _ = @import("rust/mono/glue.zig");
     _ = @import("rust/mono/linked.zig");
     _ = @import("rust/mono/native.zig");
+    _ = @import("rust/mono/sections.zig");
     _ = @import("rust/names/attrs.zig");
     _ = @import("rust/names/builtin.zig");
     _ = @import("rust/names/builtin/asm.zig");
@@ -244,6 +249,7 @@ comptime {
     _ = @import("rust/tests/flow/tidy.zig");
     _ = @import("rust/tests/flow/unions.zig");
     _ = @import("rust/tests/host/source.zig");
+    _ = @import("rust/tests/host/without.zig");
     _ = @import("rust/tests/items/source.zig");
     _ = @import("rust/tests/items/wf.zig");
     _ = @import("rust/tests/items/written.zig");
@@ -257,6 +263,7 @@ comptime {
     _ = @import("rust/tests/mono/intrinsics.zig");
     _ = @import("rust/tests/mono/record.zig");
     _ = @import("rust/tests/mono/vectors.zig");
+    _ = @import("rust/tests/nesting.zig");
     _ = @import("rust/tests/programs.zig");
     _ = @import("rust/tests/safe.zig");
     _ = @import("rust/tests/soft.zig");

@@ -1,5 +1,6 @@
 //! Keep a place through the dereference prefix. Materializing the receiver
 //! before the borrow would move it before the remaining arguments run.
+const nesting = @import("../../nesting.zig");
 const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const h = @import("../../body/hir.zig");
@@ -244,7 +245,7 @@ pub fn extends(s: anytype, pat: h.Pat, e: h.Expr) !void {
 }
 /// The pattern says `ref` itself. A binding that borrows by its default mode does not count.
 fn lends(s: anytype, pat: h.Pat, depth: usize) anyerror!bool {
-    if (depth >= 128) return error.GapPatternDepth;
+    if (depth >= nesting.limit) return error.GapPatternDepth;
     const list = switch (s.h.pats[@backingInt(pat)]) {
         .bind => |b| return b.mode.by_ref or if (b.sub.unwrap()) |sub| try lends(s, sub, depth + 1) else false,
         .struct_ => |x| {
@@ -262,7 +263,7 @@ fn lends(s: anytype, pat: h.Pat, depth: usize) anyerror!bool {
 /// Starts the temporary of each value that the place `e` is in, the innermost first: what
 /// borrows from another ends before it.
 fn hold(s: anytype, e: h.Expr, depth: usize) anyerror!void {
-    if (depth >= 128) return error.GapExpressionDepth;
+    if (depth >= nesting.limit) return error.GapExpressionDepth;
     const i = @backingInt(e);
     switch (s.h.exprs[i]) {
         inline .field, .index, .borrow => |x| try hold(s, x.value, depth + 1),
@@ -301,7 +302,7 @@ pub fn outer(s: anytype, stmts: []const h.Stmt) !void {
 
 /// Where a borrowed temporary would live as long as the `let` does, so does a `super let`.
 fn extend(s: anytype, e: h.Expr, depth: usize) anyerror!void {
-    if (depth >= 128) return error.GapExpressionDepth;
+    if (depth >= nesting.limit) return error.GapExpressionDepth;
     const list = switch (s.h.exprs[@backingInt(e)]) {
         .block => |b| {
             try outer(s, s.h.list(b.stmts));

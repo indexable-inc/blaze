@@ -1,4 +1,5 @@
 const std = @import("std");
+const nesting = @import("../../nesting.zig");
 const IdMap = @import("../../map.zig").Map;
 const h = @import("../hir.zig");
 const t = @import("../../syntax/tree.zig");
@@ -381,7 +382,7 @@ fn Builder(comptime Names: type) type {
             return .{ .path = .{ .path = p, .value = if (lone) .none else .of(try b.push(i, .{ .path = p })) } };
         }
         pub fn pat(b: *B, i: I, param: bool) Error!P {
-            if (b.depth >= 256) return error.BodyDepth;
+            if (b.depth >= nesting.limit) return error.BodyDepth;
             b.depth += 1;
             defer b.depth -= 1;
             const tr = b.tree();
@@ -464,12 +465,21 @@ fn Builder(comptime Names: type) type {
         // In particular let bindings must remain visible to later statements.
         // `closed` says whether a lone semicolon ended the statements so far.
         fn splice(b: *B, range: t.List, list: *List(h.Stmt), closed: *bool, terminated: bool) Error!void {
-            if (b.depth >= 256) return error.BodyDepth;
+            const outer = b.buffer;
+            defer b.buffer = outer;
+            var rest: ?Rest = .{ .range = range, .terminated = terminated };
+            while (rest) |r| rest = try b.spliced(r, list, closed);
+        }
+        const Rest = struct { range: t.List, terminated: bool };
+        /// A macro that ends its statements gives the next round instead of a deeper one: `quote!` of some crates
+        /// adds one token and calls itself for the others, which is flat code however long it is.
+        fn spliced(b: *B, r: Rest, list: *List(h.Stmt), closed: *bool) Error!?Rest {
+            if (b.depth >= nesting.limit) return error.BodyDepth;
             b.depth += 1;
             defer b.depth -= 1;
             const tr = b.tree();
-            const stmts = try b.active(range);
-            if (stmts.len == 0 and terminated) closed.* = true;
+            const stmts = try b.active(r.range);
+            if (stmts.len == 0 and r.terminated) closed.* = true;
             for (stmts, 0..) |n, j| {
                 const last = j + 1 == stmts.len;
                 const stmt: h.Stmt = switch (tr.get(n)) {
@@ -486,15 +496,18 @@ fn Builder(comptime Names: type) type {
                     },
                     .stmt_expr, .stmt_macro => blk: {
                         const is_macro = tr.tag(n) == .stmt_macro;
-                        const semi = (last and terminated) or (if (is_macro) tr.as(.stmt_macro, n).semi == .yes else tr.as(.stmt_expr, n).semi == .yes);
+                        const semi = (last and r.terminated) or (if (is_macro) tr.as(.stmt_macro, n).semi == .yes else tr.as(.stmt_expr, n).semi == .yes);
                         const v = if (is_macro) expanded: {
                             const saved = b.buffer;
-                            defer b.buffer = saved;
                             const out = try b.expand(n);
                             if (b.tree().tag(out) == .block) {
-                                try b.splice(b.tree().as(.block, out).stmts, list, closed, semi);
+                                const inner = b.tree().as(.block, out).stmts;
+                                if (last) return .{ .range = inner, .terminated = semi };
+                                try b.splice(inner, list, closed, semi);
+                                b.buffer = saved;
                                 continue;
                             }
+                            defer b.buffer = saved;
                             break :expanded try b.expr(out);
                         } else try b.expr(tr.as(.stmt_expr, n).value);
                         break :blk .{ .expr = .{ .value = v, .semi = semi } };
@@ -504,6 +517,7 @@ fn Builder(comptime Names: type) type {
                 try list.append(b.a, stmt);
                 closed.* = false;
             }
+            return null;
         }
         fn label(b: *B, i: I, tok: t.OptToken) Error!E {
             if (tok == .none) return b.scope.target orelse error.LoopTarget;
@@ -577,7 +591,7 @@ fn Builder(comptime Names: type) type {
             return b.push(i, .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(n) }, .tail = .of(body), .is_unsafe = false, .labelled = false, .with = scope } });
         }
         pub fn expr(b: *B, i: I) Error!E {
-            if (b.depth >= 256) return error.BodyDepth;
+            if (b.depth >= nesting.limit) return error.BodyDepth;
             b.depth += 1;
             defer b.depth -= 1;
             const tr = b.tree();

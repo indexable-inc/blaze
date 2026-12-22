@@ -1,6 +1,7 @@
 //! Pattern expectations flow from the scrutinee. An inherited shared
 //! borrow stays shared through any number of mutable references.
 const std = @import("std");
+const nesting = @import("../../nesting.zig");
 const IdMap = @import("../../map.zig").Map;
 const h = @import("../hir.zig");
 const typed = @import("../typed.zig");
@@ -52,7 +53,7 @@ pub fn scrutinee(c: anytype, p: h.Pat, e: h.Expr, input: T) anyerror!void {
 }
 
 fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!void {
-    if (depth >= 256) return error.PatternDepth;
+    if (depth >= nesting.limit) return error.PatternDepth;
     const index = @backingInt(p);
     const node = c.b.pats[index];
     if (node == .path) if (node.path.value.unwrap()) |e| {
