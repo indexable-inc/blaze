@@ -291,13 +291,19 @@ const Lane = struct {
         cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
     }
 
-    fn planned(l: *Lane, pkg: Package, r: *Result) !void {
+    /// What it asks for first.
+    fn first(l: *Lane, pkg: Package) graph.Options {
         const cache = &l.cache.?;
         if (l.registry.capacity() > 64 << 20) l.forget();
         // The score of the corpus takes its newest versions, and macro programs exist for those: a
         // run of one of its crates asks the same question, and not its own lockfile's.
         const own = std.mem.startsWith(u8, pkg.root, cache.src_dir) and pkg.root.len > cache.src_dir.len and pkg.root[cache.src_dir.len] == '/';
-        const defaults: graph.Options = .{ .use_lock = !l.unlocked and !own, .target = l.target };
+        return .{ .use_lock = !l.unlocked and !own, .target = l.target };
+    }
+
+    fn planned(l: *Lane, pkg: Package, r: *Result) !void {
+        const cache = &l.cache.?;
+        const defaults = l.first(pkg);
         r.show_sites = l.part == null and (l.stage == .items or l.stage == .names);
         try l.attempt(pkg, r, defaults);
         const stopped = r.compile_error or r.requests.len != 0 and !r.starved;
@@ -565,13 +571,48 @@ fn lacking(a: A, plan: *const Plan) ![]const ?Lack {
     return out;
 }
 
+/// The packages that each crate is built from. One without a plan has none here, and its row says why.
+const Families = struct {
+    packages: []const Package,
+    lanes: []Lane,
+    uses: [][]const u64,
+
+    fn work(self: *const Families, i: usize, worker: *pool.WorkerCtx) void {
+        const lane = &self.lanes[worker.worker_id];
+        self.uses[i] = &.{};
+        lane.scratch.reset(8 << 20);
+        const units = graph.plan(lane.scratch.allocator(), &lane.cache.?, self.packages[i].root, lane.first(self.packages[i])) catch return;
+        const uses = lane.keep.allocator().alloc(u64, units.len) catch return;
+        for (units, uses) |unit, *id| id.* = std.hash.Wyhash.hash(0, unit.package.dir);
+        self.uses[i] = uses;
+    }
+
+    fn order(self: *const Families, a: A) ![]const u32 {
+        var ids: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+        const uses = try a.alloc([]const u32, self.uses.len);
+        for (self.uses, uses) |hashes, *to| {
+            const list = try a.alloc(u32, hashes.len);
+            for (hashes, list) |hash, *id| {
+                const slot = try ids.getOrPut(a, hash);
+                if (!slot.found_existing) slot.value_ptr.* = ids.count() - 1;
+                id.* = slot.value_ptr.*;
+            }
+            to.* = list;
+        }
+        return @import("families.zig").order(a, uses, ids.count());
+    }
+};
+
 const Batch = struct {
     io: Io,
+    /// Null: as they come.
+    order: ?[]const u32,
     packages: []const Package,
     results: []Result,
     lanes: []Lane,
 
-    fn work(self: *const Batch, i: usize, worker: *pool.WorkerCtx) void {
+    fn work(self: *const Batch, at: usize, worker: *pool.WorkerCtx) void {
+        const i = if (self.order) |order| order[at] else at;
         const lane = &self.lanes[worker.worker_id];
         const result = &self.results[i];
         result.* = .{};
@@ -869,7 +910,14 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         lane.registry.deinit();
     };
     const results = try a.alloc(Result, packages.items.len);
-    const batch: Batch = .{ .io = io, .packages = packages.items, .results = results, .lanes = lanes };
+    const order = if (part != null and packages.items.len > 4 * lanes.len) order: {
+        const families: Families = .{ .packages = packages.items, .lanes = lanes, .uses = try a.alloc([]const u64, packages.items.len) };
+        lease.pool.parallelForSteal(families.uses.len, &families, Families.work);
+        const order = try families.order(a);
+        for (lanes) |*lane| lane.keep.reset(0);
+        break :order order;
+    } else null;
+    const batch: Batch = .{ .io = io, .order = order, .packages = packages.items, .results = results, .lanes = lanes };
     const start = now();
     lease.pool.parallelForSteal(results.len, &batch, Batch.work);
     const elapsed = now() - start;
