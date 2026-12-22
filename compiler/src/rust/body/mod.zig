@@ -21,6 +21,7 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn f()->u64{read(*b\"ABC\\0DEFG\")} fn read(x:[u8;8])->u64{0}", null },
         .{ "fn f(x:*const u8)->*const [u8]{x as _}", .thin_to_wide },
         .{ "fn f(x:[u8;2]){let [a]=x;}", .array_pattern_length },
         .{ "fn f(x:[u8;2]){let [a,b,c,..]=x;}", .array_pattern_minimum },
@@ -240,6 +241,9 @@ test "rust.body expanded functions use item signatures" {
             \\#[lang="CStr"] struct Terminated([u8]);
             \\fn terminated()->&'static Terminated { c"abc" }
             \\fn dyn_arg(y:u32) { let _: &dyn Invoke(u32)->u32 = &|x| x + y; }
+            \\auto trait Marker {}
+            \\impl dyn Parent { fn accepts<T:Parent>(&self)->bool { true } }
+            \\fn forward<T:Parent>(x:&(dyn Parent+Marker+'static))->bool { <dyn Parent>::accepts::<T>(x) }
             \\fn qualified()->Pair{ <Pair as Build<u32>>::make(7) }
             ;
         }
@@ -285,5 +289,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(22, checked);
+    try std.testing.expectEqual(23, checked);
 }
