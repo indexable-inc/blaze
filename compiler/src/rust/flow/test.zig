@@ -290,6 +290,9 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ "fn f(x:&'static i32) {put(V{x});} trait P{} impl P for &'static i32{} impl<T:P> P for V<T>{} struct V<T>{x:T} fn put<T:P>(_:T){}", 0 },
         .{ "fn f<'a>(mut x:&'a mut i32)->&'a mut i32 {x=&mut *x; x}", 0 },
         .{ "fn f(mut x:i32)->i32 {let r:&i32=cast(&x); x=2; *r} fn cast<A,B>(_:A)->B{loop{}}", 0 },
+        .{ "fn f() {at(keep);} fn at(p:fn(&i32)){let x=1; p(&x)} fn keep(_:&i32){}", 0 },
+        .{ "fn f(x:&dyn P) {x.put();} trait P{} impl<'a> dyn P+'a{fn put(&self){}}", 0 },
+        .{ "fn f(x:&(dyn P+'static)) {x.put();} trait P{} impl dyn P{fn put(&self){}}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f(mut x:i32)->i32 {let v=wrap(&x); x=2; *v.x} struct V<'a>{x:&'a i32} fn wrap<'a>(x:&'a i32)->V<'a>{V{x}}", 506 },
@@ -305,6 +308,7 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ .refused, "fn f<'a>(x:&'a i32)->V<&'static i32> {V{x}} struct V<T>{x:T}", 1 },
         .{ .refused, "fn f<'a>(x:&'a i32) {V{x};} struct V{x:&'static i32}", 1 },
         .{ .refused, "fn f(x:i32) {let k:fn(&'static i32)=keep; k(&x);} fn keep(_:&'static i32){}", 597 },
+        .{ .refused, "fn f(x:&dyn P) {x.put();} trait P{} impl dyn P{fn put(&self){}}", 521 },
         .{ .refused, "fn f(x:i32) {call(keep,&x);} fn keep(_:&'static i32){} fn call<A>(g:fn(A),a:A){g(a)}", 597 },
         .{ .refused, "fn f<'a>(x:&'a i32) {want(x);} fn want<T:'static>(_:T){}", 521 },
         .{ .refused, "fn f<'a>(x:&'a i32) {want::<&'a i32>(x);} fn want<T:'static>(_:T){}", 1 },
