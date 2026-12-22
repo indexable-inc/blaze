@@ -264,7 +264,6 @@ pub const Gap = error{
     GapNonScalar,
     GapObjectUpcast,
     GapOffset,
-    GapOpaqueAlias,
     GapOpaqueDefinition,
     GapOpaqueDepth,
     GapOpaqueDropGlue,
