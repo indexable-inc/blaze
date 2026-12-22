@@ -17,6 +17,8 @@ pub const Call = struct {
     target: S,
     source: S,
     out: S,
+    /// Stands for /dev/null, which Zig cannot replace by its output.
+    nowhere: S,
 };
 
 pub const Refused = error{ OutOfMemory, UnknownNativeTool, UnsupportedNativeFlag, UnsupportedNativeTarget, InvalidNativeArgument, NativeOutputOutsideOutDir };
@@ -75,8 +77,9 @@ fn compiler(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
             i += 1;
             if (i == r.args.len) return error.InvalidNativeArgument;
             why.* = r.args[i];
-            if (!try within(a, call.out, r.cwd, r.args[i])) return error.NativeOutputOutsideOutDir;
-            try out.appendSlice(a, &.{ "-o", r.args[i] });
+            const to = if (std.mem.eql(u8, r.args[i], "/dev/null")) call.nowhere else r.args[i];
+            if (to.ptr != call.nowhere.ptr and !try within(a, call.out, r.cwd, to)) return error.NativeOutputOutsideOutDir;
+            try out.appendSlice(a, &.{ "-o", to });
         } else if (equals(arg, &.{ "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-x", "-MF", "-MT", "-MQ", "-D", "-U", "-L" })) {
             i += 1;
             if (i == r.args.len) return error.InvalidNativeArgument;
@@ -152,12 +155,13 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
     defer arena.deinit();
     const a = arena.allocator();
     const t = std.testing;
-    const call: Call = .{ .target = "aarch64-apple-darwin", .source = "/s", .out = "/o" };
+    const call: Call = .{ .target = "aarch64-apple-darwin", .source = "/s", .out = "/o", .nowhere = "/n" };
     const head = "-fno-sanitize=undefined -ffile-prefix-map=/o=out -ffile-prefix-map=/s=src";
     const good = [_]struct { S, S, S }{
         .{ "cc", "-O3 -I include -DX=1 --target=arm64-apple-macosx -mmacosx-version-min=11.0 -c a.c -o /o/a.o", "cc -target aarch64-macos.11.0 " ++ head ++ " -O3 -I include -DX=1 -c a.c -o /o/a.o" },
         .{ "clang++", "-arch arm64 -std=c++17 -E x.cc", "c++ -target aarch64-macos " ++ head ++ " -std=c++17 -E x.cc" },
         .{ "cc", "--target=x86_64-apple-macosx10.12 -c a.c", "cc -target x86_64-macos.10.12 " ++ head ++ " -c a.c" },
+        .{ "cc", "-c a.c -o /dev/null", "cc -target aarch64-macos " ++ head ++ " -c a.c -o /n" },
         .{ "ar", "cqD /o/liba.a /o/a.o", "ar cqD /o/liba.a /o/a.o" },
         .{ "ranlib", "/o/liba.a", "ranlib /o/liba.a" },
     };

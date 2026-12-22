@@ -30,6 +30,7 @@ zig build-exe -O ReleaseSafe -lc src/host_tool_main.zig -femit-bin="$root/shim"
 for name in cc c++ clang clang++ gcc g++ ar ranlib; do cp "$root/shim" "$root/shims/$name"; done
 echo SECRET >"$root/secret"
 echo 'int f(int x) { return x + 1; }' >"$root/csrc/t.c"
+printf '#define A f\n.globl A\nA:\n' >"$root/csrc/t.S"
 echo 'int f(' >"$root/csrc/bad.c"
 echo 'char big[1500000000] = {1};' >"$root/csrc/big.c"
 sed '/^#\[proc_macro/d' src/rust/host/fixture_macros.rs >"$root/macros.rs"

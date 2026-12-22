@@ -38,7 +38,6 @@ pub const Tools = struct {
 pub const Options = struct { worker: S, tools: Tools, source: S, out: S, reads: []const S, env: []const Env };
 
 pub const Broker = struct {
-    a: A,
     io: Io,
     o: Options,
     dir: S,
@@ -49,6 +48,10 @@ pub const Broker = struct {
     task: ?Io.Future(void) = null,
     failed: ?anyerror = null,
     why: S = "",
+    /// What the last command that failed wrote. Read it after `finish`.
+    said: S = "",
+    /// One for a request, one for what outlives it. The runner's own allocator belongs to another thread.
+    kept: std.heap.ArenaAllocator,
     arena: std.heap.ArenaAllocator,
 
     const suffix = ".json";
@@ -62,13 +65,13 @@ pub const Broker = struct {
         try Dir.cwd().deleteTree(io, dir);
         for ([_]S{ "ask", "answer", "cache" }) |name| try Dir.cwd().createDirPath(io, try join(a, &.{ dir, name }));
         return .{
-            .a = a,
             .io = io,
             .o = o,
             .dir = dir,
             .target = target,
             .ask = try Dir.cwd().openDir(io, try join(a, &.{ dir, "ask" }), .{ .iterate = true }),
             .answer = try Dir.cwd().openDir(io, try join(a, &.{ dir, "answer" }), .{}),
+            .kept = .init(std.heap.smp_allocator),
             .arena = .init(std.heap.smp_allocator),
         };
     }
@@ -79,6 +82,7 @@ pub const Broker = struct {
         b.answer.close(b.io);
         Dir.cwd().deleteTree(b.io, b.dir) catch |err| std.debug.print("{s}: {t}\n", .{ b.dir, err });
         b.arena.deinit();
+        b.kept.deinit();
     }
 
     pub fn start(b: *Broker) !void {
@@ -108,7 +112,7 @@ pub const Broker = struct {
     fn fail(b: *Broker, err: anyerror, why: S) void {
         if (b.failed != null) return;
         b.failed = err;
-        b.why = b.a.dupe(u8, why[0..@min(why.len, 4096)]) catch "";
+        b.why = b.kept.allocator().dupe(u8, why[0..@min(why.len, 4096)]) catch "";
     }
 
     fn next(b: *Broker) !bool {
@@ -148,12 +152,16 @@ pub const Broker = struct {
         const request = std.json.parseFromSliceLeaky(native_tool.Request, a, text, .{}) catch return error.InvalidToolRequest;
         why.* = request.cwd;
         if (!try b.granted(a, request.cwd)) return error.ToolOutsideGrants;
-        const command = try native_tool.argv(a, .{ .target = b.target, .source = b.o.source, .out = b.o.out }, request, why);
+        const command = try native_tool.argv(a, .{ .target = b.target, .source = b.o.source, .out = b.o.out, .nowhere = try join(a, &.{ b.dir, "cache", "null" }) }, request, why);
         why.* = request.program;
         const ran = try b.run(a, request.cwd, command);
         host.Runner.ended(ran.term) catch |err| {
             why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ request.program, ran.stderr });
             if (err != error.HostGuestFailed) return err;
+            // The words of our own confinement and of a machine that ran out, never of the source.
+            for ([_]S{ "Operation not permitted", "PermissionDenied" }) |words| if (std.mem.find(u8, ran.stderr, words) != null) return error.ToolOutsideGrants;
+            for ([_]S{ "File too large", "Too many open files", "ProcessFdQuotaExceeded", "Resource temporarily unavailable", "SystemResources", "No space left", "NoSpaceLeft", "OutOfMemory" }) |words| if (std.mem.find(u8, ran.stderr, words) != null) return error.HostToolKilled;
+            b.said = try b.kept.allocator().dupe(u8, why.*[0..@min(why.len, 4096)]);
         };
         try b.write(a, name, ".out", ran.stdout);
         try b.write(a, name, ".err", ran.stderr);
@@ -167,7 +175,7 @@ pub const Broker = struct {
         var args: std.ArrayList(S) = .empty;
         try args.appendSlice(a, &.{ b.o.worker, zig, b.o.source, b.o.out, "+tool", store, cwd, lib });
         try args.appendSlice(a, b.o.reads);
-        for ([_]S{ "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR", "ZIG_LIB_DIR" }, [_]S{ store, store, lib }) |name, value| {
+        for ([_]S{ "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR", "TMPDIR", "ZIG_LIB_DIR" }, [_]S{ store, store, store, lib }) |name, value| {
             try args.append(a, try std.mem.concat(a, u8, &.{ name, "=", value }));
         }
         // The worker puts the program's own name in its place.
@@ -245,6 +253,10 @@ test "rust.host a confined script compiles C, twice with the same bytes" {
         for (files, [_]S{ "t.o", "libt.a" }) |*file, name| file.* = try Dir.cwd().readFileAlloc(testing.io, try join(a, &.{ dir, name }), a, .limited(1 << 20));
         try testing.expect(files[0].len > 0 and std.mem.find(u8, files[0], f.root) == null);
     }
+    for ([_]S{ "flags", "null" }) |case| try testing.expectEqualStrings("cc=0\n", (f.script(case) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ case, f.runner.diagnostic });
+        return err;
+    })[1].stdout);
     for (made[0], made[1]) |one, two| try testing.expectEqualStrings(one, two);
 }
 
@@ -257,8 +269,7 @@ test "rust.host a refused command or a limit fails the script by name" {
         .{ "outside", error.NativeOutputOutsideOutDir, "t.o" },
         .{ "limit", error.HostToolKilled, "cc" },
         .{ "junk", error.InvalidToolRequest, "x.json" },
-        // The tool may not read it, and says so.
-        .{ "secret", error.HostGuestFailed, "Operation not permitted" },
+        .{ "secret", error.ToolOutsideGrants, "Operation not permitted" },
     }) |case| {
         try testing.expectError(case[1], f.script(case[0]));
         errdefer std.debug.print("{s}: {s}\n", .{ case[0], f.runner.diagnostic });

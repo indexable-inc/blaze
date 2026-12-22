@@ -64,6 +64,9 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(what, "flag")) return cc((char *[]){"cc", "-fplugin=x.so", "-c", "t.c", "-o", a, NULL});
     if (!strcmp(what, "outside")) return cc((char *[]){"cc", "-c", "t.c", "-o", "t.o", NULL});
+    // Assembly with debug information goes through a temporary file.
+    if (!strcmp(what, "flags")) return cc((char *[]){"cc", "-O0", "-g", "-gdwarf-2", "-gfull", "-c", "t.S", "-o", a, NULL});
+    if (!strcmp(what, "null")) return cc((char *[]){"cc", "-c", "t.c", "-o", "/dev/null", NULL});
     if (!strcmp(what, "secret")) return cc((char *[]){"cc", "-E", "-include", getenv("SECRET"), "t.c", NULL});
     if (!strcmp(what, "limit")) return cc((char *[]){"cc", "-c", "big.c", "-o", a, NULL});
     if (!strcmp(what, "fifo") || !strcmp(what, "link")) {

@@ -142,11 +142,15 @@ pub const Runner = struct {
         if (broker) |*b| {
             b.finish();
             if (b.failed) |err| {
-                self.diagnostic = b.why;
+                self.diagnostic = try a.dupe(u8, b.why);
                 return err;
             }
         }
-        const result = try ran;
+        var result = try ran;
+        // cc-rs prints this among its directives, where no refusal looks.
+        if (broker) |b| if (b.said.len != 0 and !std.meta.eql(result.term, .{ .exited = 0 })) {
+            result.stderr = try std.mem.concat(a, u8, &.{ b.said, "\n", result.stderr });
+        };
         if (self.program != null) {
             const gap = try std.fs.path.join(a, &.{ out, probe_gap });
             if (std.Io.Dir.cwd().readFileAlloc(self.io, gap, a, .limited(4096))) |reason| {
