@@ -4,8 +4,8 @@
 //! edge `a -> b` says that a outlives b, so whatever a may be, b may be too.
 //!
 //! Two nodes are special. `static` outlives all. `unknown` stands for a
-//! constraint that this file cannot express: a loan or a lifetime of the
-//! caller that reaches it leaves the body undecided, never accepted.
+//! constraint that this file cannot express: a loan that reaches it holds to the
+//! end of the body, and a conflict that this causes leaves the body undecided.
 //!
 //! A closure or an opaque type has hidden regions. One extra region argument,
 //! its lump, stands for all of them.
@@ -36,7 +36,6 @@ pub const Edge = struct { from: Node, to: Node, guess: bool = false, at: @FieldT
 pub const Rigid = struct { node: Node, placeholder: bool = false };
 /// The records of `typed.Outlives` whose edges exist.
 pub const Paid = IdMap(struct { def: Def, need: outlives.Need, args: T }, void);
-pub const Call = struct { block: u32, args: []const T };
 
 const Row = struct { pred: T, def: Def, erased: T };
 const Sig = struct { inputs: []const Arg, output: T };
@@ -72,7 +71,6 @@ pub fn Constraints(comptime Q: type) type {
         locals: []T = &.{},
         /// The region that each borrow statement creates.
         borrows: []?Node = &.{},
-        calls: std.ArrayList(Call) = .empty,
         generic: ty.List = .no_args,
         late: ty.List = .no_args,
         /// The bounds of the body's owner and everything they imply.
@@ -1076,10 +1074,9 @@ pub fn Constraints(comptime Q: type) type {
             for (given, sig.inputs) |x, y| try s.sub(x.term(), y.term());
         }
 
-        fn call(s: *S, block: usize, callee: g.Operand, ops: []const g.Operand, dest: g.Place) !void {
+        fn call(s: *S, callee: g.Operand, ops: []const g.Operand, dest: g.Place) !void {
             const args = try s.a.alloc(T, ops.len);
             for (args, ops) |*t, op| t.* = try s.operand(op);
-            try s.calls.append(s.a, .{ .block = @intCast(block), .args = args });
             var t = try s.operand(callee);
             var given: []const T = args;
             const into = try s.place(dest);
@@ -1604,7 +1601,7 @@ pub fn Constraints(comptime Q: type) type {
 
         fn walk(s: *S) !void {
             for (s.locals) |t| try s.sized(t, 0);
-            for (s.b.blocks, 0..) |block, i| {
+            for (s.b.blocks) |block| {
                 const r = block.statements;
                 for (s.b.statements[r.start..][0..r.len], r.start..) |st, at| {
                     s.at = s.b.statement_origins[at];
@@ -1630,8 +1627,8 @@ pub fn Constraints(comptime Q: type) type {
                 }
                 s.at = block.origin;
                 switch (block.terminator) {
-                    .call => |v| try s.call(i, v.callee, s.b.operands[v.args.start..][0..v.args.len], v.dest),
-                    .tail_call => |v| try s.call(i, v.callee, s.b.operands[v.args.start..][0..v.args.len], .of(.ret)),
+                    .call => |v| try s.call(v.callee, s.b.operands[v.args.start..][0..v.args.len], v.dest),
+                    .tail_call => |v| try s.call(v.callee, s.b.operands[v.args.start..][0..v.args.len], .of(.ret)),
                     .yield => |v| {
                         try s.outlive(try s.operand(v.value), s.group, 0);
                         // Each resume passes the type that the first entry got.

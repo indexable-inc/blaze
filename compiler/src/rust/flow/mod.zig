@@ -97,40 +97,15 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
     const settled = try @import("teardown.zig").settle(a, built, plan.reached);
     const b = &settled;
     if (try @import("check/access.zig").check(a, ts, b)) |f| return .{ .fault = f };
-    const regions = @import("check/regions.zig");
-    var calls: regions.Calls = if (comptime @TypeOf(q) != @TypeOf(null)) try regions.callsFor(a, ts, q, b) else .empty;
-    if (facts.formats.sources.count() != 0) for (b.blocks, 0..) |block, i| {
-        if (block.terminator != .call) continue;
-        const c = block.terminator.call;
-        if (c.callee != .constant) continue;
-        const fn_ty = ts.get(c.callee.constant.ty);
-        if (fn_ty != .fn_def) continue;
-        const index = facts.formats.sources.get(fn_ty.fn_def.def) orelse continue;
-        if (index >= c.args.len) return error.GapFormatSignature;
-        try calls.put(a, i, .{ .argument = b.operands[c.args.start + index] });
-    };
-    const proof: @import("check/loans.zig").Proof = if (comptime @TypeOf(q) != @TypeOf(null))
-        try @import("check/loans.zig").prove(a, ts, q, facts.cache orelse return error.MissingSolverCache, b, facts.args, facts.context != null or facts.generator, facts.paid)
-    else
-        .{ .loans = .conflict };
-    if (proof.loans != .accepted) {
-        if (try @import("check/borrow.zig").check(a, b, ts, @TypeOf(q) != @TypeOf(null), calls, facts.formats.elem, facts.pin)) |f| return .{ .fault = f };
-    }
-    if (comptime @TypeOf(q) != @TypeOf(null)) if (proof.lifetimes != .held or proof.loans == .stored) {
-        if (proof.fault) |f| if (proof.lifetimes == .broken or proof.loans == .stored) return .{ .fault = f };
-        if (proof.loans == .stored) return error.GapCallStoresLoan;
-        if (proof.lifetimes == .broken) return error.GapRegionConstraint;
-        // The older check does not know what a path says.
-        if (b.written.len != 0) return if (proof.fault) |f| .{ .fault = f } else error.GapRegionAnnotation;
-        // Exact for a returned reference and for annotations.
-        const found = regions.check(a, ts, q, b, calls) catch |err| {
-            return .{ .fault = proof.fault orelse return err };
-        };
-        if (found) |f| return .{ .fault = f };
-        if (ts.tag(b.locals[0].ty) != .ref) return if (proof.fault) |f| .{ .fault = f } else error.GapRegionConstraint;
-    };
-    if (comptime @TypeOf(q) == @TypeOf(null)) {
+    if (comptime @TypeOf(q) != @TypeOf(null)) {
+        const proof = try @import("check/loans.zig").prove(a, ts, q, facts.cache orelse return error.MissingSolverCache, b, facts.args, facts.context != null or facts.generator, facts.paid);
+        if (proof.loans == .fault) return .{ .fault = proof.loans.fault };
+        if (proof.lifetimes != .held) if (try lifetimes(a, ts, b, q, facts, proof)) |f| return .{ .fault = f };
+        if (proof.loans == .gap) return proof.loans.gap;
+    } else {
+        // Fixtures without items.
         if (b.annotations.len != 0) return error.GapRegionSignature;
+        for (b.statements) |st| if (st == .assign and st.assign.value == .ref) return error.GapBorrowQuery;
     }
     const body = try @import("drops/mod.zig").elaborate(a, ts, q, b, facts);
     try validate(&body);
@@ -142,6 +117,28 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
         return .{ .body = expanded };
     }
     return .{ .body = body };
+}
+/// Decides a relation between lifetimes of the caller that did not hold for the body as a whole.
+fn lifetimes(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts, proof: @import("check/loans.zig").Proof) !?Fault {
+    if (proof.lifetimes == .broken) return proof.fault orelse error.GapRegionConstraint;
+    // The older check does not know what a path says.
+    if (b.written.len != 0) return proof.fault orelse error.GapRegionAnnotation;
+    const regions = @import("check/regions.zig");
+    var calls = try regions.callsFor(a, ts, q, b);
+    if (facts.formats.sources.count() != 0) for (b.blocks, 0..) |block, i| {
+        if (block.terminator != .call) continue;
+        const c = block.terminator.call;
+        if (c.callee != .constant) continue;
+        const fn_ty = ts.get(c.callee.constant.ty);
+        if (fn_ty != .fn_def) continue;
+        const index = facts.formats.sources.get(fn_ty.fn_def.def) orelse continue;
+        if (index >= c.args.len) return error.GapFormatSignature;
+        try calls.put(a, i, .{ .argument = b.operands[c.args.start + index] });
+    };
+    // Exact for a returned reference and for annotations.
+    if (regions.check(a, ts, q, b, calls) catch |err| return proof.fault orelse err) |f| return f;
+    if (ts.tag(b.locals[0].ty) != .ref) return proof.fault orelse error.GapRegionConstraint;
+    return null;
 }
 test {
     _ = @import("unions.zig");

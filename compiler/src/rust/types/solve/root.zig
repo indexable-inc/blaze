@@ -70,6 +70,8 @@ const Variance = struct {
 };
 pub const Cache = struct {
     variance: Variance = .{},
+    /// See `flow/check/reach.zig`.
+    reach: Variance = .{},
     normalizations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     forms: [1024]Normal = @splat(.{}),
     evaluations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},

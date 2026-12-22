@@ -65,31 +65,6 @@ const Bounds = struct {
     }
 };
 
-// Erasure clears has_region. A nominal value can still carry a loan in a
-// lifetime argument or a substituted field type.
-pub const OwnedResults = struct {
-    seen: IdMap(T, void) = .empty,
-
-    pub fn require(self: *OwnedResults, a: A, ts: ty.Types, t: T, depth: usize) anyerror!void {
-        if (depth >= 128) return error.GapCallResultDepth;
-        if (@backingInt(t) <= @backingInt(T.unit)) return;
-        if ((try self.seen.getOrPut(a, t)).found_existing) return;
-        const args = switch (ts.get(t)) {
-            .prim, .arbitrary_int, .fn_ptr, .fn_def, .ptr => return,
-            inline .pattern, .via => |v| return self.require(a, ts, v.ty, depth + 1),
-            .array => |arr| return self.require(a, ts, arr.elem, depth + 1),
-            .tuple => |v| v.elems,
-            .adt => |v| v.args,
-            else => return error.CallResultRegions,
-        };
-        for (ts.items(args)) |arg| switch (arg.sort) {
-            .region => return error.CallResultRegions,
-            .ty => try self.require(a, ts, arg.term(), depth + 1),
-            .const_ => {},
-        };
-    }
-};
-
 const Status = enum { unseen, queued, done };
 const Word = struct {
     short: u64 = 0,

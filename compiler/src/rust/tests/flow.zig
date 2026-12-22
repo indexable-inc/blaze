@@ -8,7 +8,7 @@ const ty = @import("../types/ty.zig");
 const flow = @import("../flow/mod.zig");
 const eval = @import("../code/eval.zig").eval;
 const A = std.mem.Allocator;
-const Case = enum { add, branch, labelled, binding, uninitialized, immutable, moved, conflict, nll, destructors, rescope, repeated, speed };
+const Case = enum { add, branch, labelled, binding, uninitialized, immutable, moved, destructors, rescope, repeated, speed };
 const Body = struct { h: hir.Body, types: typed.Typed };
 
 fn origin(i: usize) hir.Origin {
@@ -89,17 +89,6 @@ const Fixture = struct {
             .binding, .immutable, .uninitialized => {
                 const x = try f.bind(.i32, false, false, if (case == .uninitialized) null else try f.literal(4));
                 if (case == .immutable) try f.assign(x);
-                return f.read(x);
-            },
-            .conflict, .nll => {
-                const x = try f.bind(.i32, true, false, try f.literal(4));
-                const ref = try ts.make(.{ .ref = .{ .ty = .i32, .region = .re_erased, .mutability = .not } });
-                const r = try f.bind(ref, false, false, try f.expr(ref, .{ .borrow = .{ .raw = false, .mutability = .not, .value = try f.read(x) } }));
-                if (case == .conflict) try f.assign(x);
-                const deref = try f.expr(.i32, .{ .unary = .{ .op = .deref, .value = try f.read(r) } });
-                if (case == .conflict) return deref;
-                _ = try f.bind(.i32, false, false, deref);
-                try f.assign(x);
                 return f.read(x);
             },
             .destructors => {
@@ -204,8 +193,6 @@ test "rust.flow typed bodies agree with rustc diagnostics and results" {
         .{ .uninitialized, "fn f()->i32{let x:i32;x}", 381, 0 },
         .{ .immutable, "fn f()->i32{let x=4;x=7;x}", 384, 0 },
         .{ .moved, "fn f(x:&mut i32)->i32{let a=x;let b=x;0}", 382, 0 },
-        .{ .conflict, "fn f()->i32{let mut x=4;let r=&x;x=7;*r}", 506, 0 },
-        .{ .nll, "fn f()->i32{let mut x=4;let r=&x;let y=*r;x=7;x}", 0, 7 },
     };
     for (cases) |case| {
         errdefer std.debug.print("source: {s}\n", .{case[1]});
@@ -580,6 +567,7 @@ test "rust.flow source through lowered graphs" {
         .{ "fn f()->i32{let mut x=1;if x==1{x=8;}x}", 8 },
         .{ "fn f()->i32{let x=12;x/3}", 4 },
         .{ "fn f()->i32{let x=8;let ref y=x;*y}", 8 },
+        .{ "fn f()->i32{let mut x=4;let r=&x;let y=*r;x=7;x}", 7 },
         .{ "fn f()->i32{if let 1=1 && true {9}else{3}}", 9 },
         .{ "fn f()->i32{let 1=2 else{return 7};3}", 7 },
         .{ "fn f()->i32{if false && true {1}else{5}}", 5 },
@@ -698,6 +686,30 @@ test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
         .{ "fn f(mut x:i32)->i32 {let mut inc=|| {x+=1;}; inc(); x}", 0 },
         .{ "fn f(mut x:i32)->i32 {let get=|| x; x=2; get()}", 506 },
         .{ "fn f(mut x:i32)->i32 {let get=move || x; x=2; get()}", 0 },
+    });
+}
+
+// The leading space keeps rows with library features from the oracle.
+test "rust.flow a loan holds while a live local has it" {
+    const items = " struct N(i32); impl N{fn put(&mut self,n:i32)->i32{self.0=n;n} fn get(&self)->i32{self.0} fn copy(&mut self,n:&i32)->i32{*n}} fn made<T>(_:T)->K<T>{loop{}} struct K<T>(*mut T);";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f()->i32 {let mut x=4; let r=&x; x=7; *r}", 506 },
+        .{ "fn f(mut x:N)->i32 {x.put(x.get())} struct N(i32); impl N{fn put(&mut self,n:i32)->i32{self.0=n;n} fn get(&self)->i32{self.0}}", 0 },
+        .{ "fn f(mut x:N)->i32 {x.copy(&x.0)} struct N(i32); impl N{fn copy(&mut self,n:&i32)->i32{*n}}", 502 },
+        .{ "fn f(x:N)->i32 {let r=&x; both(x,r)} struct N(i32); fn both(_:N,r:&N)->i32{r.0}", 505 },
+        .{ "fn f(y:i32)->i32 {let mut x=&y; x=same(&x); *x} fn same<'a>(p:&'a &'a i32)->&'a i32{*p}", 506 },
+        .{ "fn f(x:&mut i32,y:&mut i32)->i32 {let mut c=x; let r=&mut *c; c=y; *r=1; *c}", 0 },
+        // The end of a value uses what its destructor can look at.
+        .{ "fn f(mut x:i32)->i32 {let g=G(&mut x); x=1; x} struct G<'a>(&'a mut i32);", 0 },
+        .{ "fn f(mut x:i32)->i32 {let g=G(&mut x); x=1; x} struct G<'a>(&'a mut i32); impl<'a> D for G<'a>{fn release(&mut self){}}", 506 },
+        .{ "fn f(mut x:i32)->i32 {let g=G(&mut x); take(g); x=1; x} struct G<'a>(&'a mut i32); impl<'a> D for G<'a>{fn release(&mut self){}} fn take(_:G){}", 0 },
+        .{ " fn f(mut x:i32)->i32 {let k=made(&mut x); x=1; x} impl<T> D for K<T>{fn release(&mut self){}}" ++ items, 506 },
+        .{ " fn f(mut x:i32)->i32 {let k=made(&mut x); x=1; x} unsafe impl<#[may_dangle] T> D for K<T>{fn release(&mut self){}}" ++ items, 0 },
+        // Parts of a slice, and fields of elements.
+        .{ "fn f(x:&mut [i32])->i32 {match x {[a,..,b]=>{*a=1; *b=2; *a+*b},_=>0}}", 0 },
+        .{ "fn f(x:&mut [i32])->i32 {match x {[a,r @ ..]=>{r[0]=1; *a=2; *a},_=>0}}", 0 },
+        .{ "fn f(x:&mut [i32])->i32 {match x {[r @ ..,b]=>{r[0]=1; *b=2; *b},_=>0}}", 0 },
+        .{ "fn f(x:&mut [(i32,i32);2],i:usize)->i32 {let a=&mut x[i].1; let [(ref mut b,_),_]=*x; *a=2; *b=1; *b}", 0 },
     });
 }
 
@@ -918,63 +930,6 @@ test "rust.flow copy repeats keep the typed length without expanding operands" {
             try t.expectEqual(count, ts.get(st.assign.value.repeat.len).ct_int.w0);
             break;
         } else return error.MissingRepeat;
-    }
-}
-
-test "rust.flow receiver reservation permits argument reads until call activation" {
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const ts = try types(a);
-    const o = origin(0);
-    const x = g.Place.of(@fromBackingInt(1));
-    const receiver = g.Place.of(@fromBackingInt(2));
-    const other = g.Place.of(@fromBackingInt(3));
-    const callee = try ts.make(.{ .fn_def = .{ .def = .fromRaw(1), .args = .no_args } });
-    const exclusive = try ts.make(.{ .ref = .{ .ty = .i32, .mutability = .mut, .region = .re_erased } });
-    const shared = try ts.make(.{ .ref = .{ .ty = .i32, .mutability = .not, .region = .re_erased } });
-    for ([_]bool{ false, true }) |overlap| {
-        const b: g.Body = .{
-            .phase = .built,
-            .owner = .fromRaw(0),
-            .args = 1,
-            .locals = &.{
-                .{ .ty = .i32, .mutable = true, .origin = o },
-                .{ .ty = .i32, .mutable = true, .origin = o },
-                .{ .ty = exclusive, .mutable = true, .origin = o },
-                .{ .ty = if (overlap) shared else .i32, .mutable = true, .origin = o },
-            },
-            .statements = &.{
-                .{ .assign = .{ .place = receiver, .value = .{ .ref = .{ .place = x, .region = @fromBackingInt(1), .kind = .two_phase } } } },
-                .{ .assign = .{ .place = other, .value = if (overlap) .{ .ref = .{ .place = x, .region = @fromBackingInt(2), .kind = .shared } } else .{ .use = .{ .copy = x } } } },
-            },
-            .statement_origins = &.{ o, origin(1) },
-            .blocks = &.{
-                .{ .origin = origin(2), .statements = .{ .len = 2 }, .terminator = .{ .call = .{
-                    .callee = .{ .constant = .{ .ty = callee, .value = .zero_sized } },
-                    .args = .{ .len = 2 },
-                    .dest = .of(.ret),
-                    .target = @fromBackingInt(1),
-                    .unwind = .resume_,
-                } } },
-                .{ .origin = o, .statements = .{}, .terminator = .return_ },
-            },
-            .operands = &.{ .{ .move = receiver }, .{ .copy = other } },
-            .targets = &.{},
-            .projections = &.{},
-            .promoted = &.{},
-            .asms = &.{},
-            .annotations = &.{},
-        };
-        const out = try flow.lower(a, ts, &b);
-        if (overlap) {
-            try t.expect(out == .fault);
-            try t.expectEqual(.conflict, out.fault.code);
-            try t.expectEqual(origin(2).token, out.fault.origin.token);
-        } else {
-            try t.expect(out == .body);
-            try t.expectEqual(.mutable, out.body.statements[0].assign.value.ref.kind);
-        }
     }
 }
 

@@ -82,7 +82,6 @@ pub const Plans = struct {
     entries: IdMap(usize, Plan) = .empty,
     sources: IdMap(ids.Def, u32) = .empty,
     constructors: IdMap(ids.Symbol, ids.Def) = .empty,
-    elem: ?T = null,
     finish: ?ids.Def = null,
 
     pub fn collect(self: *Plans, a: A, ts: ty.Types, q: anytype, t: *const typed.Typed, i: usize, f: *const F) !Plan {
@@ -98,7 +97,6 @@ pub const Plans = struct {
         }
         const finish = self.finish orelse return error.GapFormatBuilder;
         const elem = try ts.make(.{ .adt = .{ .def = slot, .args = try ts.list(&.{.of(.region, .re_erased)}) } });
-        self.elem = elem;
         // Keep all value slots first so implicit placeholder indices stay
         // consecutive even when several pieces share a dynamic count.
         var count_slots: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty;
