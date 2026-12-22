@@ -694,7 +694,9 @@ pub const Lazy = struct {
         var constants: std.ArrayList(types.RodataPatch) = .empty;
         var globals: std.ArrayList(types.GlobalPatch) = .empty;
         var externs: std.ArrayList(types.ExternPatch) = .empty;
-        _ = try @import("aarch64/function.zig").compileFunction(a, a, a, &self.module.functions.items[id], .native, .native(), &.{}, &words, &calls, &pointers, &constants, &globals, &externs);
+        var landings: std.ArrayList(types.Landing) = .empty;
+        _ = try @import("aarch64/function.zig").compileFunction(a, a, a, &self.module.functions.items[id], .native, .native(), &.{}, &words, &calls, &pointers, &constants, &globals, &externs, &landings);
+        if (landings.items.len != 0) return error.NoUnwindTables;
         const base = self.cursor;
         const bytes = std.mem.sliceAsBytes(words.items);
         if (bytes.len > data_base - base) return error.BranchOutOfRange;

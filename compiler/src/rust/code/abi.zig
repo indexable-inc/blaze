@@ -65,6 +65,7 @@ pub const Options = struct {
     c_abi: ?@import("../ids.zig").Symbol = null,
     routines: ?*const soft.Routines = null,
     intrinsics: ?*const @import("intrinsics.zig").Table = null,
+    unwinding: @import("unwind.zig").Runtime = .{},
     variadic_definition: bool = false,
     /// The body itself is `Instance.location`.
     location: bool = false,

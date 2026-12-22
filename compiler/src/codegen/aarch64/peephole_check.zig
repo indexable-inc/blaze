@@ -17,7 +17,7 @@ const NOP = 0xD503201F;
 
 /// What a call reads and loses is a fact of its signature, not of its word.
 pub const Call = struct { pos: u32, reads: u64, lost: u64 };
-pub const Program = struct { words: []const u32, patches: check.Patches = .{} };
+pub const Program = struct { words: []const u32, patches: check.Patches = .{}, landings: []const check.Landing = &.{} };
 pub const Input = struct {
     old: Program,
     new: Program,
@@ -28,7 +28,7 @@ pub const Input = struct {
     cuts: []const u32,
 };
 pub const Fault = struct {
-    kind: enum { none, undecodable, wrong_patch, bad_cut, endless, wrong_register, wrong_memory, wrong_loads, wrong_branch, wrong_call, wrong_end } = .none,
+    kind: enum { none, undecodable, wrong_patch, bad_cut, endless, wrong_register, wrong_memory, wrong_loads, wrong_branch, wrong_call, wrong_end, wrong_landing } = .none,
     old: u32 = 0,
     new: u32 = 0,
     loc: u32 = NONE,
@@ -120,7 +120,7 @@ pub fn run(gpa: Allocator, in: Input, fault: *Fault) Error!void {
     defer arena.deinit();
     const a = arena.allocator();
     const n = in.old.words.len;
-    var c = Check{ .a = a, .in = in, .live = undefined, .cut = undefined, .call_at = undefined, .notes = undefined };
+    var c = Check{ .a = a, .in = in, .live = undefined, .cut = undefined, .call_at = undefined, .landing = undefined, .notes = undefined };
     errdefer fault.* = c.fault;
     if (in.cuts.len < n or n == 0 or in.cuts[0] != 0) return c.fail(.bad_cut);
     try c.terms.appendNTimes(a, .{ .tag = .symbol }, FRESH);
@@ -130,6 +130,13 @@ pub fn run(gpa: Allocator, in: Input, fault: *Fault) Error!void {
     for (in.calls, 0..) |x, k| {
         if (x.pos >= n) return c.fail(.wrong_patch);
         c.call_at[x.pos] = @intCast(k);
+    }
+    c.landing = try a.alloc(u32, in.calls.len);
+    @memset(c.landing, NONE);
+    if (in.old.landings.len != in.new.landings.len) return c.fail(.wrong_landing);
+    for (in.old.landings, 0..) |l, k| {
+        if (l.returns == 0 or l.returns >= n or l.pad >= n or c.call_at[l.returns - 1] == NONE) return c.fail(.wrong_landing);
+        c.landing[c.call_at[l.returns - 1]] = @intCast(k);
     }
     try c.shape();
     for (0..n) |p| if (c.cut[p]) {
@@ -147,6 +154,8 @@ const Check = struct {
     live: []Mask,
     cut: []bool,
     call_at: []u32,
+    /// The landing pad of each call, by its place in both lists.
+    landing: []u32,
     notes: [2][]const ?Note,
     terms: std.ArrayListUnmanaged(Term) = .empty,
     ids: std.AutoHashMapUnmanaged(Term, u32) = .empty,
@@ -417,7 +426,12 @@ const Check = struct {
             if (used.* == p.n_calls) return c.fail(.wrong_call);
             used.* += 1;
         }
-        const facts = c.in.calls[p.calls[if (new) used.* - 1 else p.n_calls - 1]];
+        const which = p.calls[if (new) used.* - 1 else p.n_calls - 1];
+        const facts = c.in.calls[which];
+        if (new and c.landing[which] != NONE) {
+            const l = c.in.new.landings[c.landing[which]];
+            if (l.returns != pos + 1 or l.pad != c.in.cuts[c.in.old.landings[c.landing[which]].pad]) return c.fail(.wrong_landing);
+        }
         var id = try c.term(.{ .tag = .argument, .a = callee, .b = s.memory, .c = s.r[SP] });
         id = try c.term(.{ .tag = .argument, .a = id, .b = s.loads });
         var m = facts.reads;
@@ -502,7 +516,10 @@ const Check = struct {
             c.fault.new = s.pos;
             // An old loop must also advance the new words, or one could end alone.
             if (s.pos == goal and (steps != 0 or p.side.pos > p.from)) {
-                if (c.differs(p, &s, c.live[p.side.pos], used)) |kind| {
+                // A path ends right after its call, so its pad starts from the same registers.
+                var read = c.live[p.side.pos];
+                if (p.n_calls != 0 and c.landing[p.calls[0]] != NONE) read |= c.live[c.in.old.landings[c.landing[p.calls[0]]].pad];
+                if (c.differs(p, &s, read, used)) |kind| {
                     c.fault.kind = kind;
                 } else return;
             }
@@ -549,6 +566,7 @@ const Check = struct {
             // Cutting after each call keeps a path short, however many calls a block has.
             if (x.kind == .cond or x.kind == .jump or x.kind == .ret or x.kind == .trap or c.call_at[pos] != NONE) leader[pos + 1] = true;
         }
+        for (c.in.old.landings) |l| leader[l.pad] = true;
         c.cut = leader[0..n];
         c.live = try c.a.alloc(Mask, n);
         var blocks: std.ArrayListUnmanaged(Block) = .empty;
@@ -568,6 +586,8 @@ const Check = struct {
                     .ret, .trap => {},
                     else => if (pos < n and !leader[pos]) continue else {
                         b.next[0] = pos;
+                        const which = c.call_at[pos - 1];
+                        if (which != NONE and c.landing[which] != NONE) b.next[1] = c.in.old.landings[c.landing[which]].pad;
                     },
                 }
                 break;
@@ -597,6 +617,7 @@ const Check = struct {
             x.* = x.* and to != NONE;
         }
         if (!c.cut[0]) return c.fail(.bad_cut);
+        for (c.in.old.landings) |l| if (!c.cut[l.pad]) return c.fail(.bad_cut);
     }
 
     fn effect(c: *const Check, b: *Block, x: Step, pos: u32) void {

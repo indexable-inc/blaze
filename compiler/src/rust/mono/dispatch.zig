@@ -351,9 +351,9 @@ pub fn bounds(a: std.mem.Allocator, target: ssa.FnId, location: bool) !ssa.Funct
     return b.finish();
 }
 
-// Flow preserves unreachable continuations for diagnostics. On the abort
-// tier only normal edges can demand another instance or a constant.
-pub fn reachable(a: std.mem.Allocator, b: g.Body) ![]bool {
+// Flow preserves unreachable continuations for diagnostics. Only a block that `unwinds` can reach
+// may demand another instance or a constant.
+pub fn reachable(a: std.mem.Allocator, b: g.Body, unwinds: bool) ![]bool {
     const live = try a.alloc(bool, b.blocks.len);
     @memset(live, false);
     const todo = try a.alloc(g.Block, b.blocks.len);
@@ -374,19 +374,27 @@ pub fn reachable(a: std.mem.Allocator, b: g.Body) ![]bool {
     var v = Visit{ .todo = todo, .live = live };
     try v.add(.entry);
     var i: usize = 0;
-    while (i < v.n) : (i += 1) switch (b.blocks[@backingInt(todo[i])].terminator) {
-        .goto => |dest| try v.add(dest),
-        .switch_int => |sw| {
-            for (try code.range(g.Target, b.targets, sw.targets)) |t| try v.add(t.block);
-            if (sw.otherwise) |dest| try v.add(dest);
-        },
-        .call => |c| if (c.target) |dest| try v.add(dest),
-        inline .assert, .drop => |c| try v.add(c.target),
-        .unreachable_, .return_, .tail_call => {},
-        .asm_ => return error.GapAssembly,
-        .unwind_terminate => {},
-        .yield, .false_edge, .false_unwind, .unwind_resume => return error.InvalidLoweredTerminator,
-    };
+    while (i < v.n) : (i += 1) {
+        const terminator = b.blocks[@backingInt(todo[i])].terminator;
+        if (unwinds) switch (code.unwind.edge(terminator)) {
+            .cleanup => |to| try v.add(to),
+            .resume_, .terminate, .unreachable_ => {},
+        };
+        switch (terminator) {
+            .goto => |dest| try v.add(dest),
+            .switch_int => |sw| {
+                for (try code.range(g.Target, b.targets, sw.targets)) |t| try v.add(t.block);
+                if (sw.otherwise) |dest| try v.add(dest);
+            },
+            .call => |c| if (c.target) |dest| try v.add(dest),
+            inline .assert, .drop => |c| try v.add(c.target),
+            .unreachable_, .return_, .tail_call => {},
+            .asm_ => return error.GapAssembly,
+            .unwind_terminate => {},
+            .unwind_resume => if (!unwinds) return error.InvalidLoweredTerminator,
+            .yield, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
+        }
+    }
     return live;
 }
 

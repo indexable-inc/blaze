@@ -5,12 +5,21 @@ const Function = ssa.Function;
 const Inst = ssa.Inst;
 const NONE = ssa.NONE;
 
-fn edges(t: Inst) [2]u32 {
-    return switch (t.op) {
-        .branch => .{ t.aux, if (t.rhs == t.aux) NONE else t.rhs },
-        .jump => .{ t.aux, NONE },
-        else => .{ NONE, NONE },
-    };
+/// Distinct successors, the one to lay out next first.
+pub fn edges(t: Inst) [2]u32 {
+    var copy = t;
+    const other, const next = copy.targets();
+    const last = (next orelse return .{ NONE, NONE }).*;
+    const first = (other orelse return .{ last, NONE }).*;
+    return .{ last, if (first == last) NONE else first };
+}
+
+/// Lets a callee that cannot unwind return without its landing pad. The caller of this rebuilds
+/// the predecessors, which leaves the pad unreachable.
+pub fn dropPad(f: *Function, call: usize) void {
+    std.debug.assert(f.unwinds(call));
+    f.insts.items(.op)[call + 1] = .jump;
+    f.insts.items(.rhs)[call + 1] = NONE;
 }
 
 pub fn rebuildPreds(a: A, f: *Function) !void {
@@ -104,8 +113,10 @@ fn thread(f: *const Function, terms: []Inst, dest: []u32, path: []u32) void {
         for (path[0..len]) |id| dest[id] = target;
     }
     for (terms) |*t| {
-        if (t.op == .branch) t.rhs = dest[t.rhs];
-        if (t.op == .jump or t.op == .branch) t.aux = dest[t.aux];
+        // A landing pad starts with `caught`, so it is never a trampoline and keeps its place.
+        for (t.targets()) |target| if (target) |id| {
+            id.* = dest[id.*];
+        };
         t.* = fold(f, t.*);
     }
 }
@@ -167,12 +178,10 @@ pub fn simplifyCfgWithScratch(a: A, f: *Function, scratch: A) !bool {
         }
         while (i < b.inst_end) : (i += 1) {
             var inst = if (i == b.inst_end - 1) terms[old] else f.insts.get(i);
+            for (inst.targets()) |target| if (target) |block| {
+                block.* = ids[block.*];
+            };
             switch (inst.op) {
-                .branch => {
-                    inst.rhs = ids[inst.rhs];
-                    inst.aux = ids[inst.aux];
-                },
-                .jump => inst.aux = ids[inst.aux],
                 .call, .call_indirect, .syscall => {
                     const args = f.call_args.items[inst.lhs..][0..inst.rhs];
                     inst.lhs = @intCast(out.call_args.items.len);
