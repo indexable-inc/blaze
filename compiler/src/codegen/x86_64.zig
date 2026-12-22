@@ -592,7 +592,7 @@ const Lower = struct {
                             try c.refs.append(a, .{ .call = .{ .word_idx = at - 4, .callee = x.aux } });
                         }
                         if (c.f.unwinds(i)) {
-                            try c.landings.append(a, .{ .returns = std.math.cast(u32, b.items.len) orelse return error.BranchOutOfRange, .pad = c.f.insts.items(.rhs)[i + 1] });
+                            try c.landings.append(a, .of(c.f, i, std.math.cast(u32, b.items.len) orelse return error.BranchOutOfRange));
                         }
                         if (pair) {
                             const slot = c.loc[all[0]];

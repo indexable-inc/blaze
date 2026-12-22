@@ -17,7 +17,8 @@ const Symbol = struct { name: ids.Symbol, kind: enum { hook, internal, exported 
 /// `def` is none when the program defines the symbol twice.
 const Provider = struct { def: Def, weak: bool };
 
-const has = @import("../items/data.zig").hasAttribute;
+const items_data = @import("../items/data.zig");
+const has = items_data.hasAttribute;
 
 /// How `#[linkage]` places a definition. A weak one gives way to another definition of its symbol.
 /// The program is one module that exports no names, so nothing outside can replace it.
@@ -76,10 +77,23 @@ pub const Dispatch = struct {
         return .{ .name = try queue.q.symbol(try std.mem.concat(queue.scratch, u8, &.{ "__rdl_", name[start.len..] })), .kind = .internal };
     }
 
+    /// Std links one runtime for each thing a panic can do, and both define the same symbols.
+    /// The runtime itself says which it is, in the feature that its users must name.
+    fn panicRuntime(q: *Worker, crate: anytype, panic: anytype) !enum { none, chosen, other } {
+        const root = crate.table.root;
+        if (!has(q, root, "panic_runtime")) return .none;
+        const feature = items_data.feature(q, root, "unstable") orelse return error.GapPanicRuntime;
+        return if (std.mem.eql(u8, feature, switch (panic) {
+            .abort => "panic_abort",
+            .unwind => "panic_unwind",
+        })) .chosen else .other;
+    }
+
     fn index(self: *Dispatch, queue: anytype) !void {
         if (self.indexed) return;
         const q = queue.q;
         for (q.db.crates) |crate| {
+            const runtime = try panicRuntime(q, crate, queue.panic);
             for (crate.langItems()) |item| {
                 const parent = crate.row(item.def).parent;
                 if (parent != Def.none and crate.row(parent).kind == .foreign_mod) try self.hooks.put(queue.a, item.def, item.name);
@@ -89,6 +103,7 @@ pub const Dispatch = struct {
                 const d = try Def.init(crate.options.id, @intCast(i));
                 if (q.node(d) != .item_fn or q.node(d).item_fn.body == .none) continue;
                 const found = try defined(q, d) orelse continue;
+                if (runtime == .other) continue;
                 const weak = linkage(q, d) == .weak;
                 const slot = try self.providers.getOrPut(queue.a, found);
                 if (!slot.found_existing or (slot.value_ptr.weak and !weak)) {

@@ -53,7 +53,7 @@ pub fn compileFunction(
     rodata_patches: *std.ArrayListUnmanaged(RodataPatch),
     global_patches: *std.ArrayListUnmanaged(GlobalPatch),
     extern_patches: *std.ArrayListUnmanaged(ExternPatch),
-    landings: *std.ArrayListUnmanaged(types.Landing),
+    unwind: *types.Unwind,
 ) CodegenError!u32 {
     // Scalar locations cannot preserve vector lanes across spills or calls.
     if (original.ret_type.isVector()) return error.UnsupportedOp;
@@ -78,6 +78,7 @@ pub fn compileFunction(
     defer if (lowered) |*f| f.deinit(scratch);
     const scalars: []emit.Scalar = if (mode == .native and cpu.cssc) try arithmetic.scalarize(scratch, original, &lowered) else &.{};
     const func = if (lowered) |*f| f else original;
+    const landings = &unwind.landings;
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
     const cold: []const bool = if (mode == .native) try @import("branch.zig").coldBlocks(scratch, func, cpu) else &.{};
@@ -100,6 +101,7 @@ pub fn compileFunction(
     const spills_base = allocation.spills_base;
     const frame_size = allocation.frame_size;
     try frame.prologue(allocator, scratch, code, func, mode, &allocation);
+    unwind.frame = frame.unwinding(mode, &allocation);
     const block_word_off = try scratch.alloc(u32, n_blocks);
     @memset(block_word_off, 0);
 

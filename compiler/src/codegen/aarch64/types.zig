@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const ssa = @import("../../ir/ssa/mod.zig");
 const BlockId = ssa.BlockId;
 const common = @import("../common.zig");
+const tables = @import("../unwind_tables.zig");
 
 /// What the machine that runs the code may execute. Emitters never ask the host.
 pub const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
@@ -28,7 +29,8 @@ pub const CodegenError = error{
     FrameTooLarge,
     TooManyCallArgs,
     UnsupportedOp,
-    /// A call has a landing pad, and nothing writes the tables that lead the unwinder to it.
+    /// A call has a landing pad, but its module names no personality, or its image format or loader has no
+    /// place for the tables that lead the unwinder to the pad.
     NoUnwindTables,
     UnallocatedValue,
     WrongAllocation,
@@ -100,6 +102,8 @@ pub const CompiledModule = struct {
     global_patches: std.ArrayListUnmanaged(GlobalPatch) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
     extern_patches: std.ArrayListUnmanaged(ExternPatch) = .empty,
+    /// Behind the literals in `words`, if a panic of the module unwinds.
+    unwind: tables.Tables = .{},
 
     pub fn copyGlobals(self: *CompiledModule, allocator: Allocator, module: *const ssa.Module) !void {
         self.globals = try allocator.dupe(u8, module.globals.items);
@@ -123,6 +127,7 @@ pub const CompiledModule = struct {
         allocator.free(self.globals);
         allocator.free(self.data_pointers);
         allocator.free(self.threads.offsets);
+        allocator.free(self.unwind.entries);
         self.words.deinit(allocator);
         self.fn_byte_offsets.deinit(allocator);
         self.fn_frame_sizes.deinit(allocator);
@@ -148,6 +153,13 @@ pub const Loc = common.Loc;
 pub const CallPatch = common.CallPatch;
 
 pub const Landing = common.Landing;
+
+/// What the unwinder has to know about one function.
+pub const Unwind = struct {
+    landings: std.ArrayListUnmanaged(Landing) = .empty,
+    /// None if the function makes no call.
+    frame: ?tables.Frame = null,
+};
 
 pub const FnAddrPatch = common.FnAddrPatch;
 

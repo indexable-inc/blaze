@@ -310,9 +310,14 @@ pub fn hasAttribute(q: anytype, d: Def, comptime name: []const u8) bool {
 
 /// The feature without which no constant may use `d`.
 pub fn constFeature(q: anytype, d: Def) ?[]const u8 {
+    return feature(q, d, "rustc_const_unstable");
+}
+
+/// The feature in `#[<name>(feature = "...")]`.
+pub fn feature(q: anytype, d: Def, comptime name: []const u8) ?[]const u8 {
     for (q.attrs(d)) |p| {
         var attr = Attribute.get(q, d, p) orelse continue;
-        if (!attr.is("rustc_const_unstable")) continue;
+        if (!attr.is(name)) continue;
         while (attr.word(q)) |word| {
             if (std.mem.eql(u8, word, "feature") and attr.eat(.eq)) return std.mem.trim(u8, attr.word(q) orelse return null, "\"");
         }

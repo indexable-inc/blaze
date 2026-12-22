@@ -265,6 +265,9 @@ pub const Threads = struct {
 pub const Module = struct {
     threads: Threads = .{},
     functions: std.ArrayListUnmanaged(Function) = .empty,
+    /// Set if a panic unwinds: the function that the system's unwinder asks what a frame with landing pads
+    /// does. Every frame then has an entry in the image's unwind tables.
+    personality: ?FnId = null,
     vtable_entries: std.ArrayListUnmanaged(VtableEntry) = .empty,
     rodata: std.ArrayListUnmanaged(u8) = .empty,
     rodata_alignment: u32 = 1,
