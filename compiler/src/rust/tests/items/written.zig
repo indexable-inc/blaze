@@ -60,6 +60,16 @@ test "rust.items elided lifetimes inside an object and behind a wrapped self" {
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
 }
 
+test "rust.items a named lifetime of an outer binder reaches an object and a fn pointer inside it" {
+    const defs = lang ++ "trait W<'a>{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A>{#[lang=\"fn_once_output\"] type Output;} ";
+    inline for (.{
+        .{ "fn f<I>(i:I) where I:for<'x> O(&'x u8)->*const (dyn W<'x>+'x){}", null },
+        .{ "fn f<I>(i:I) where I:for<'x> O(&'x u8)->*const dyn O(&'x u8)->fn(&'x u8)->&'x u8{}", null },
+        .{ "fn f(x:for<'x> fn(&'x u8)->*const dyn for<'y> O(&'y u8)->*const (dyn W<'x>+'y)){}", null },
+        .{ "fn f(x:for<'x> fn(&'x u8,fn()->&u8)){}", "E0106" },
+    }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
+}
+
 test "rust.items a _ in a body's type is a variable and in a declaration is refused" {
     const defs = lang ++ "struct W<T>(T); struct N<'a,H>{a:&'a u8,h:H} ";
     const cases = [_]struct { []const u8, ?Code }{
