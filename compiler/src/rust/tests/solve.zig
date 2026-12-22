@@ -465,7 +465,7 @@ test "rust.body a parameter that `cfg` removes is no parameter" {
 
 test "rust.body the type behind an `impl Trait` is `Send` where its body says so" {
     var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} auto trait Send{} impl<X:?Sized> !Send for *const X{} trait P{} struct O<X>(X); struct Q; impl P for Q{} struct R(*const u8); impl P for R{} fn need<X:Send>(_:X){} trait T{fn m(&self)->O<impl P+Send>;}" };
-    // Every verdict is rustc's. For what a trait's method hides it takes the impl's type: `GapTraitOpaque`.
+    // Every verdict is rustc's. What a trait's method hides is the selected impl's type.
     table.row("fn f(){need(g())} fn g()->impl P{Q}", null);
     table.row("fn f(){need(g())} fn g()->impl P{R(loop{})}", .unsatisfied_bound);
     table.row("fn f(){need(g())} fn g()->impl P{h()} fn h()->impl P{R(loop{})}", .unsatisfied_bound);
@@ -474,8 +474,16 @@ test "rust.body the type behind an `impl Trait` is `Send` where its body says so
     table.row("fn f<X:P>(x:X){need(g(x))} fn g<X:P>(x:X)->impl P{x}", .unsatisfied_bound);
     table.row("fn f<A:P,B:P+Send>(b:B,a:A){need(g(a,b))} fn g<A:P,B:P>(_:A,b:B)->impl P{let _x=1u8; b}", null);
     table.row("fn f<'a>(x:&'a u8){need(g(x))} struct B<'a>(&'a u8); impl<'a> P for B<'a>{} fn g<'a>(x:&'a u8)->impl P+'a{B(x)}", null);
-    table.row("fn f(){need(Q.g())} trait G{fn g(&self)->impl P;} impl G for Q{fn g(&self)->impl P{Q}}", error.Reported);
-    table.row("fn f<X:G>(x:X){need(x.g())} trait G{fn g(&self)->impl P;}", error.Reported);
+    table.row("fn f(){need(Q.g())} trait G{fn g(&self)->impl P;} impl G for Q{fn g(&self)->impl P{Q}}", null);
+    table.row("fn f(){need(Q.g())} trait G{fn g(&self)->impl P;} impl G for Q{fn g(&self)->impl P{R(loop{})}}", .unsatisfied_bound);
+    table.row("fn f<X>(x:X){need(x.g())} trait G{fn g(&self)->O<impl P>;} impl<X> G for X{fn g(&self)->O<impl P>{O(Q)}}", null);
+    table.row("fn f<X>(x:X){need(x.g())} trait G{fn g(&self)->O<impl P>;} impl<X> G for X{fn g(&self)->O<impl P>{O(R(loop{}))}}", .unsatisfied_bound);
+    table.row("fn f(){need(Q.g(R(loop{})))} trait G{fn g<Y:P>(&self,y:Y)->impl P;} impl G for Q{fn g<Y:P>(&self,y:Y)->impl P{y}}", .unsatisfied_bound);
+    table.row("fn f(){need(Q.g(Q))} trait G{fn g<Y:P>(&self,y:Y)->impl P;} impl G for Q{fn g<Y:P>(&self,y:Y)->impl P{y}}", null);
+    table.row("fn f(){need(Q.g())} trait G{fn g(&self)->impl P{Q}} impl G for Q{}", null);
+    table.row("fn f(){need(Q.g())} trait G{fn g(&self)->impl P{R(loop{})}} impl G for Q{}", .unsatisfied_bound);
+    table.row("fn f<X:G>(x:X){need(x.g())} trait G{fn g(&self)->impl P{Q}} impl G for Q{}", .unsatisfied_bound);
+    table.row("fn f<X:G>(x:X){need(x.g())} trait G{fn g(&self)->impl P;}", .unsatisfied_bound);
     table.row("fn f<X:G>(x:X){need(x.g())} trait G{fn g(&self)->impl P+Send;}", null);
     table.items("impl T for u8{fn m(&self)->O<impl P>{O(Q)}}", null);
     table.items("impl T for u8{fn m(&self)->O<impl P>{O(R(loop{}))}}", "E0277");
