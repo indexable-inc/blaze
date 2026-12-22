@@ -678,6 +678,10 @@ pub fn Database(comptime Names: type) type {
                 return result;
             }
 
+            fn spare(q: *Q, d: Def) bool {
+                const p = q.parent(d) orelse return false;
+                return q.kind(p) == .closure and std.meta.eql(q.column(d, .place), q.column(p, .place));
+            }
             pub fn answer(q: *Q, d: Def) Error!void {
                 switch (q.kind(d)) {
                     .module, .use, .extern_crate, .foreign_mod, .global_asm, .macro => return,
@@ -705,7 +709,13 @@ pub fn Database(comptime Names: type) type {
                         _ = try q.adt(d);
                         _ = try q.typeOf(d);
                     },
-                    .fn_, .assoc_fn, .closure => _ = try q.signature(d),
+                    // An async closure has a second definition in its place, for the future of `call_once`. Few need it.
+                    .closure => if (!q.spare(d)) {
+                        _ = try q.signature(d);
+                    } else if ((try q.callable(q.parent(d).?)).moved != null) {
+                        _ = try q.signature(d);
+                    },
+                    .fn_, .assoc_fn => _ = try q.signature(d),
                     .constructor => {
                         if (q.types.tag(try q.typeOf(d)) == .fn_def) _ = try q.signature(d);
                     },

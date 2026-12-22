@@ -101,13 +101,15 @@ pub const Constants = struct {
                 else => return null,
             },
         };
-        return @import("../../types/solve/constant.zig").value(q, try ts.make(.{ .ct_unevaluated = .{ .def = item.def, .args = item.args } }), ts);
+        // No value depends on a lifetime.
+        const constant = try fold.erase(ts, try ts.make(.{ .ct_unevaluated = .{ .def = item.def, .args = item.args } }));
+        return @import("../../types/solve/constant.zig").value(q, constant, ts);
     }
 
     fn open(ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, e: hir.Expr) !bool {
         if (b.exprs[@backingInt(e)] != .path) return false;
         const r = t.resolution[@backingInt(e)];
-        if (r != .item or !ts.flags(r.item.args).has_param) return false;
+        if (r != .item or !ts.flags(try fold.erase(ts, try ts.make(.{ .ct_unevaluated = .{ .def = r.item.def, .args = r.item.args } }))).has_param) return false;
         return try value(ts, b, t, q, e) == null;
     }
 };

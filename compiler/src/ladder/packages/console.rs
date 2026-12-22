@@ -1,0 +1,2 @@
+//! console = "=0.16.8"
+fn main() { println!("{} {}", console::measure_text_width("\x1b[31mab中\x1b[0m"), console::strip_ansi_codes("\x1b[1;32mx\x1b[0my")); println!("{:?} {:?}", console::truncate_str("\x1b[31mhello world\x1b[0m", 7, "..."), console::pad_str("ab", 6, console::Alignment::Center, None)); println!("{}", console::Style::new().red().bold().on_blue().force_styling(true).apply_to("s")); println!("{:?}", console::AnsiCodeIterator::new("a\x1b[1mb\x1b[0m").collect::<Vec<_>>()); }

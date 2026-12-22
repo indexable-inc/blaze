@@ -1,0 +1,3 @@
+//! linked-hash-map = "=0.5.6"
+use linked_hash_map::{Entry, LinkedHashMap};
+fn main() { let mut m = LinkedHashMap::new(); for i in 0..12 { m.insert(i * 7 % 12, i.to_string()); } println!("{m:?}"); m.get_refresh(&7); m.insert(0, "z".into()); println!("{:?} {:?}", m.front(), m.back()); println!("{:?}", m.pop_front()); m.remove(&9); if let Entry::Occupied(mut e) = m.entry(3) { e.get_mut().push('!'); } m.entry(50).or_insert_with(|| "new".into()); println!("{:?} {}", m.iter().rev().collect::<Vec<_>>(), m.len()); for e in m.entries() { if e.key() % 2 == 0 { e.remove(); } } println!("{m:?} {}", m == m.clone()); }

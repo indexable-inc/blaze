@@ -1786,8 +1786,14 @@ test "rust.flow function pointers with unlike binders are one where each takes w
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f(x:Hs<for<'a,'b> fn(&'a u8,&'b u8)>)->Hs<for<'a> fn(&'a u8,&'a u8)> {x}" ++ n, 0 },
         .{ "fn f(x:Hs<for<'a> fn(&'a u8,&'a u8)>)->Hs<for<'a,'b> fn(&'a u8,&'b u8)> {x}" ++ n, 0 },
+        // Where the types have to be equal, being subtypes of each other is not enough. The order of a binder is no part of it.
+        .{ "fn f(x:Hc<for<'a> fn(&'a u8,&'a u8)>)->Hc<for<'a> fn(&'a u8,&'a u8)> {x}" ++ n, 0 },
+        .{ "fn f(x:Hc<for<'a,'b> fn(&'a u8,&'b u8)>)->Hc<for<'a,'b> fn(&'b u8,&'a u8)> {x}" ++ n, 0 },
     });
     try sources(false, [_]struct { void, []const u8, u16 }{
+        .{ {}, "fn f(x:Hc<for<'a> fn(&'a u8,&'a u8)>)->Hc<for<'a,'b> fn(&'a u8,&'b u8)> {x}" ++ n, 0 },
+        .{ {}, "fn f(x:Hc<for<'a,'b> fn(&'a u8,&'b u8)>)->Hc<for<'a> fn(&'a u8,&'a u8)> {x}" ++ n, 0 },
+        .{ {}, "fn f(x:Hc<for<'a> fn(&'a u8)>)->Hc<fn(&'static u8)> {x}" ++ n, 0 },
         .{ {}, "fn f(x:Hs<for<'a> fn(&'a u8,&'a u8)->&'a u8>)->Hs<for<'a,'b> fn(&'a u8,&'b u8)->&'a u8> {x}" ++ n, 0 },
         .{ {}, "fn f(x:Hc<for<'a,'b> fn(&'a u8,&'b u8)->&'a u8>)->Hc<for<'a> fn(&'a u8,&'a u8)->&'a u8> {x}" ++ n, 0 },
     });
@@ -2460,6 +2466,26 @@ test "rust.flow a borrowed constant lives forever" {
         .{ "fn f()->&'static [O;2] {&N} enum O{A,B(Dr)} struct Dr; impl D for Dr{fn release(&mut self){}} const N:[O;2]=[O::A,O::A];", 0 },
         .{ "fn f()->&'static R {&N} struct R{a:O,b:i32} enum O{A,B(Dr)} struct Dr; impl D for Dr{fn release(&mut self){}} const N:R=R{b:2,..M}; const M:R=R{a:O::A,b:1};", 0 },
         .{ "fn f()->&'static O {&N} enum O{A,B(Dr)} struct Dr; impl D for Dr{fn release(&mut self){}} const N:O=M.0; const M:(O,i32)=(O::A,1);", 0 },
+    });
+}
+
+test "rust.flow the type of a let without a value has to be well formed" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T:'static>() {let _:&'static T;}", 0 },
+        .{ "fn f<'a,'b:'a>(x:&'a u8,y:&'b u8) {let _:&'a &'b u8;}", 0 },
+        .{ "fn f<T>() {let _:V<T>;} struct V<T>(T); impl<T> D for V<T>{fn release(&mut self){}}", 0 },
+        .{ "fn f<T:?S>() {let _:T;}", 0 },
+        .{ "fn f()->u8 {C} const C:u8={let _:&'static u8; 1};", 0 },
+    });
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f<T>() {let _:&'static T;}", 310 },
+        .{ .refused, "fn f<'a,'b>(x:&'a u8,y:&'b u8) {let _:&'a &'b u8;}", 521 },
+        .{ .refused, "fn f<T>() {let (_,_):(u8,&'static T);}", 310 },
+        .{ .refused, "fn f<T>() {let (a,_):(u8,&'static T);}", 310 },
+        .{ .refused, "fn f<T>() {let _:S<T>;} struct S<T:'static>(T);", 310 },
+        .{ .refused, "fn f<'a>(x:&'a u8) {let _:S<&'a u8>;} struct S<T:'static>(T);", 521 },
+        .{ .refused, "fn f<T>() {let c=||{let _:&'static T;};}", 310 },
+        .{ .refused, "fn f<T>() {return; let _:&'static T;}", 310 },
     });
 }
 

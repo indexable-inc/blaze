@@ -117,6 +117,7 @@ pub const Gap = error{
     GapCoroutineAnswer,
     GapCoroutineBody,
     GapCoroutineContext,
+    GapCoroutineDepth,
     GapCoroutineKind,
     GapCoroutineResumeDrop,
     GapCoroutineSpread,

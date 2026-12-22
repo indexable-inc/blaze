@@ -14,7 +14,7 @@ const Error = query.Error;
 
 pub fn signature(q: anytype, d: Def) Error!query.Signature {
     if (q.kind(d) == .constructor) return constructor(q, d);
-    var c = Context{ .regions = (try q.generics(d)).late_regions };
+    var c = Context{ .regions = (try q.generics(d)).late_regions, .shown = lower.shows(q, d) };
     switch (q.node(d)) {
         .item_fn => |f| {
             var flags = f.flags;
@@ -52,7 +52,10 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
                 const written = tr.as(.param, n).ty;
                 if (written == .none or tr.inferred(written)) return (try q.callable(d)).signature;
             }
-            return function(q, d, &c, .{ .is_const = f.flags.is_const, .is_async = f.flags.is_async, .is_gen = f.flags.is_gen }, .empty, f.params, f.ret);
+            var unsaid = false;
+            c.unsaid = &unsaid;
+            const result = try function(q, d, &c, .{ .is_const = f.flags.is_const, .is_async = f.flags.is_async, .is_gen = f.flags.is_gen }, .empty, f.params, f.ret);
+            return if (unsaid) (try q.callable(d)).signature else result;
         },
         // An `async` or `gen` block. Its body says what it gives.
         .block => return (try q.callable(d)).signature,

@@ -1,0 +1,3 @@
+//! globset = "=0.4.22"
+use globset::{Glob, GlobBuilder, GlobSetBuilder};
+fn main() { let mut b = GlobSetBuilder::new(); for g in ["*.rs", "src/**/*.toml", "[a-c]?/x", "**/node", "{foo,bar}*", "!x"] { let g = Glob::new(g).unwrap(); println!("{} {}", g, g.regex()); b.add(g); } let s = b.build().unwrap(); for p in ["a.rs", "x/y.rs", "src/a/b/C.toml", "bz/x", "q/node", "foobar", "!x", "none"] { println!("{p} {:?}", s.matches(p)); } println!("{:?}", Glob::new("[a").map_err(|e| e.to_string())); let g = GlobBuilder::new("*.C").case_insensitive(true).literal_separator(true).build().unwrap().compile_matcher(); println!("{} {}", g.is_match("a.c"), g.is_match("d/a.c")); }
