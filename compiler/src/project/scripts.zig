@@ -12,6 +12,7 @@ const isPublished = replay.isPublished;
 const homes = replay.homes;
 const expanders = replay.expanders;
 const host_program = @import("host_program.zig");
+const commands = @import("commands.zig");
 const library = @import("library.zig");
 const pool = @import("../fast/work_pool.zig");
 const Prober = @import("prober.zig").Prober;
@@ -240,7 +241,7 @@ pub const Command = struct {
             defer making.cache.store.?.close(making.io);
             live.library = making.library orelse blk: {
                 const lib = try making.a.create(library.Library);
-                lib.* = try .load(making.a, std.heap.smp_allocator, making.io, .{}, making.workers);
+                lib.* = try .load(making.a, std.heap.smp_allocator, making.io, .{ .host = commands.checked.triple(), .target = commands.checked.triple() }, making.workers);
                 making.library = lib;
                 making.loaded = lib;
                 break :blk lib;

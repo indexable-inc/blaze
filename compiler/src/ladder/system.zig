@@ -89,12 +89,14 @@ fn empty(root: *const ledger.Root) bool {
     return root.cells.getPtrConst(.names).total == 0;
 }
 
-/// Whether `new`, on another system, says more about the crate than `old`: all its names are found there.
-pub fn better(old: *const ledger.Root, new: *const ledger.Root) bool {
-    if (!new.loads() or empty(new)) return false;
-    if (empty(old)) return true;
-    for (new.rows.bad.items) |row| if (row.rung == .graph or row.rung == .names) return false;
-    return true;
+/// Why the score `new`, on another system, says no more about the crate than `old`. Null when all its names are
+/// found there, so that it counts.
+pub fn dropped(old: *const ledger.Root, new: *const ledger.Root) ?S {
+    if (!new.loads()) return if (new.rows.bad.items.len == 0) "it was not loaded" else new.rows.bad.items[0].reason;
+    if (empty(new)) return "it is empty";
+    if (empty(old)) return null;
+    for (new.rows.bad.items) |row| if (row.rung == .graph or row.rung == .names) return row.reason;
+    return null;
 }
 
 test "rust.session a crate that is not for this system is asked about the author's and then the usual ones" {
@@ -155,8 +157,8 @@ test "rust.session the score of another system counts only when every name is fo
     const bad = try sample(a, "compile_error: x", 3);
     const none = try sample(a, "", 0);
     const good = try sample(a, "", 3);
-    try t.expect(better(&bad, &good) and better(&none, &good) and better(&none, &bad));
-    try t.expect(!better(&bad, &bad) and !better(&bad, &none) and !better(&none, &none));
+    const Case = struct { *const ledger.Root, *const ledger.Root, ?S };
+    for ([_]Case{ .{ &bad, &good, null }, .{ &none, &good, null }, .{ &none, &bad, null }, .{ &bad, &bad, "compile_error: x" }, .{ &bad, &none, "it is empty" }, .{ &none, &none, "it is empty" } }) |case| try t.expectEqualDeep(case[2], dropped(case[0], case[1]));
 }
 
 fn sample(a: A, reason: S, total: u64) !ledger.Root {

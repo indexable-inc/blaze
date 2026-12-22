@@ -183,6 +183,7 @@ fn elsewhere(a: A, io: Io, opts: Options, file: S, base: S, w: *Io.Writer, table
     // How many other systems the source refuses too.
     const refusals = try a.alloc(usize, roots.count());
     @memset(refusals, 0);
+    var lost: usize = 0;
     for (0..most) |turn| {
         var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(S)) = .empty;
         for (roots.keys(), roots.values(), asked) |name, *root, list| {
@@ -205,10 +206,11 @@ fn elsewhere(a: A, io: Io, opts: Options, file: S, base: S, w: *Io.Writer, table
             for (part.getPtr(.corpus).keys(), part.getPtr(.corpus).values()) |name, *new| {
                 const old = roots.getPtr(name) orelse return error.IncompleteScore;
                 const here = if (old.rows.bad.items.len == 0) "it is empty" else old.rows.bad.items[0].reason;
-                if (!system.better(old, new)) {
+                if (system.dropped(old, new)) |why| {
+                    lost += 1;
                     if (new.class == .source) refusals[roots.getIndex(name).?] += 1;
                     if (new.class == .tried_features and old.class == .ours) old.class = new.class;
-                    try w.print("  {s} is no better on {s}: {s}; here: {s}\n", .{ name, triple, if (new.rows.bad.items.len == 0) "it is empty" else new.rows.bad.items[0].reason, here });
+                    try w.print("  {s}: the score on {s} is dropped: {s}; here: {s}\n", .{ name, triple, why, here });
                     continue;
                 }
                 try w.print("  {s} on {s}; here: {s}\n", .{ name, triple, here });
@@ -218,6 +220,7 @@ fn elsewhere(a: A, io: Io, opts: Options, file: S, base: S, w: *Io.Writer, table
             workers.remove();
         }
     }
+    if (lost != 0) try w.print("{d} scores on other systems were dropped, for the reasons above\n", .{lost});
     for (roots.values(), asked, refusals) |*root, list, refused| {
         if (root.age != 0 or root.system.len != 0) continue;
         // Such a crate often refuses the others by a compile_error of its own.

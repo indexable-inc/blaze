@@ -14,6 +14,8 @@ pub const plan = library_names.plan;
 
 pub const Library = struct {
     front: session.Session,
+    /// The system that it is for.
+    triple: S = "",
     /// Null when the library came from an image.
     plan: ?session.Plan,
     /// The crates, on which `image` lies.
@@ -43,16 +45,18 @@ pub const Library = struct {
 
     /// Every crate of the library in `dir` with its names. `home` holds outputs of its build scripts.
     pub fn open(a: A, backing: A, io: std.Io, dir: S, o: graph.Options, home: ?S, pool: ?*WorkPool) !Library {
-        return of(try library_names.read(a, backing, io, dir, o, home, pool));
+        return of(try library_names.read(a, backing, io, dir, o, home, pool), o.target);
     }
 
     /// The library that `units` describes. The outputs of its scripts are below `roots`, as its sources are.
     pub fn build(a: A, backing: A, io: std.Io, given: session.Plan, roots: []const S, pool: ?*WorkPool) !Library {
-        return of(try library_names.build(a, backing, io, given, roots, pool));
+        // The last unit is what the others are for.
+        return of(try library_names.build(a, backing, io, given, roots, pool), given.units[given.units.len - 1].triple);
     }
 
-    fn of(r: library_names.Read) Library {
+    fn of(r: library_names.Read, triple: S) Library {
         return .{
+            .triple = triple,
             .front = .{ .a = r.front.a, .symbols = r.front.symbols, .libraries = r.front.libraries, .crates = r.front.crates, .lane = r.front.lane },
             .plan = r.plan,
             .uses = r.uses,
@@ -97,13 +101,15 @@ pub const Library = struct {
         const lanes: u32 = if (pool) |p| @intCast(p.threadCount()) else 1;
         // An image is not mapped on Windows yet, so there none is written either.
         if (@import("builtin").os.tag == .windows) {
-            var l = of(try maker.read(a));
+            var l = of(try maker.read(a), o.target);
             _ = try l.index(a, backing, lanes);
             return l;
         }
         const home = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
         const place: library_names.Place = try .of(a, io, home, maker.dir, o, try @import("replay.zig").identity(a, io, maker.home));
-        return on(a, backing, place, maker, lanes);
+        var l = try on(a, backing, place, maker, lanes);
+        l.triple = o.target;
+        return l;
     }
 
     /// The library whose names lie at `place`. `maker` reads them when none do, or when its scripts have other outputs.
@@ -128,7 +134,7 @@ pub const Library = struct {
                 }
                 break :made try maker.read(memory.allocator());
             };
-            var l = of(made);
+            var l = of(made, "");
             l.refused = refused;
             l.memory = memory;
             // With the address taken there is a good image, which another library of this process uses.
@@ -219,6 +225,7 @@ pub const Library = struct {
         var front = try session.Session.init(a, l.front.crates.items);
         front.lane = .init(backing);
         front.base = l.db;
+        front.triple = l.triple;
         return front;
     }
 };

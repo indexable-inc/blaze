@@ -46,6 +46,26 @@ pub fn listed(a: A, c: *const names.Crate) ![]const Macro {
     return out;
 }
 
+/// The source of what a session for another system has in place of `c`: its macros and nothing else. They run as a
+/// program of this system, so what they are made of means nothing there. The order is that of `registered`.
+pub fn face(a: A, c: *const names.Crate) !S {
+    var out = std.Io.Writer.Allocating.init(a);
+    const w = &out.writer;
+    for (try registered(a, c)) |m| {
+        switch (c.metadata.items[m.def.index].procedural orelse return error.MacroWithoutAttribute) {
+            .function => try w.writeAll("#[proc_macro]"),
+            .attribute => try w.writeAll("#[proc_macro_attribute]"),
+            .derive => |d| {
+                try w.print("#[proc_macro_derive({s}", .{c.text(d.name)});
+                for (d.helpers, 0..) |helper, i| try w.print("{s}{s}", .{ if (i == 0) ", attributes(" else ", ", c.text(helper) });
+                try w.writeAll(if (d.helpers.len == 0) ")]" else "))]");
+            },
+        }
+        try w.print(" pub fn r#{s}() {{}}\n", .{c.text(c.column(m.def, .name))});
+    }
+    return out.written();
+}
+
 /// The root file of the program, for a crate linked as `macros`.
 pub fn source(a: A, list: []const Macro) !S {
     var out = std.Io.Writer.Allocating.init(a);
@@ -85,6 +105,7 @@ pub fn programUnits(a: A, io: std.Io, units: []const Unit, index: usize, list: [
         .build_script = null,
         .host = true,
         .harness = false,
+        .triple = crate.triple,
     };
     return out;
 }
@@ -116,4 +137,26 @@ test "rust.host macro crates list the functions their flags leave and other crat
         \\];
         \\
     , text[program.len..]);
+}
+
+test "rust.host the face of a macro crate has the same macros in the same order" {
+    const t = std.testing;
+    const whole = "#![no_core] #[proc_macro_derive(Give, attributes(give, r#type))] pub fn give(i: u8) -> u8 { i } mod m { pub struct Give; }\n#[cfg(any())] #[proc_macro] pub fn gone(i: u8) -> u8 { i }\n#[proc_macro_attribute] pub fn at(_: u8, i: u8) -> u8 { i } #[proc_macro_derive(Bare)] pub fn bare(i: u8) -> u8 { i } #[proc_macro] pub fn r#match(i: u8) -> u8 { i }";
+    const fixture = struct {
+        fn read(_: A, _: S) !S {
+            return whole;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(names.Symbols);
+    try symbols.init(a);
+    const c = try names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "m", .file = "m", .read = fixture.read, .edition = .rust2021 });
+    const text = try face(a, &c);
+    const f = try names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "m", .file = "m", .source = text, .read = fixture.read, .edition = .rust2021 });
+    try t.expectEqual(0, f.faults().len);
+    try t.expectEqual(4, (try listed(a, &c)).len);
+    try t.expectEqualDeep(try listed(a, &c), try listed(a, &f));
+    try t.expectEqualStrings(text, try face(a, &f));
 }
