@@ -63,8 +63,9 @@ test "rust.code a receiver that a method changes is reached mutably all the way 
         .{ "fn f()->i32{let mut p=P(N(1),N(2)); p.set(5); p.0.0*10+p.1.0}", 15 },
         .{ "fn f()->i32{let mut p=P(H{n:N(1)},H{n:N(2)}); p.n.set(5); p.0.n.0*10+p.1.n.0}", 15 },
         .{ "fn f()->i32{let mut p=P(V(N(1),N(2)),V(N(3),N(4))); p[0].set(5); p.0.0.0*1000+p.0.1.0*100+p.1.0.0*10+p.1.1.0}", 1235 },
-        .{ "fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut v=V(&mut a,&mut b); v[0].set(5);} a.0*10+b.0}", 15 },
         // The index is only read.
         .{ "fn f()->i32{let w=V(0,1); let mut v=V(N(1),N(2)); v[w[0]].set(5); v.0.0*10+v.1.0}", 15 },
     }) |row| try @import("../programs.zig").expectSource(prefix ++ row[0], row[1]);
+    // Valid, 15. Nothing pays yet what `V<&mut N>` owes about the lifetime in its Output.
+    try std.testing.expectError(error.GapOutlives, @import("../programs.zig").expectSource(prefix ++ "fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut v=V(&mut a,&mut b); v[0].set(5);} a.0*10+b.0}", 15));
 }

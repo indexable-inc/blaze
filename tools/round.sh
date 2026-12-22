@@ -4,8 +4,9 @@
 # OUT/score: ok, gap and wrong per rung on the library and the crates. OUT/worse: every function the last round had and
 # this one lost, by cause; the round exits 1 when there is any. OUT/reject: rustc's own tests that must not compile,
 # and each error that we accept; one that we refused last round is a loss too. OUT/<rung>: every blocker in the
-# library with places. OUT/plan: which causes to fix together, best first, for the most whole crates. OUT/run: programs compiled and run against rustc's; one that ran last round and fails now is a
-# loss. OUT/before/: the last round. Workers read OUT and fix causes; they never score everything.
+# library with places. OUT/plan: which causes to fix together, best first, for the most whole crates, and the library
+# functions most waited for. OUT/run: programs compiled and run against rustc's; one that ran last round and fails now
+# is a loss. OUT/before/: the last round. Workers read OUT and fix causes; they never score everything.
 set -euo pipefail
 [ $# -eq 1 ] || { sed -n '2,9p' "$0" >&2; exit 2; }
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -23,9 +24,10 @@ fi
 "$here/tools/bin/mains"
 cd "$here/compiler"
 # ZIG_SLOT: every worker waits for this score, so its build does not queue behind theirs.
-{ git log -1 --format='%h %cd %s'; ZIG_SLOT=1 zig build ladder-score 2>&1; zig-out/bin/blaze-ladder --score ${ALL:+--all} --ledger="$out/ledger" "$jobs" 2>&1; } | tee "$out/score"
+{ git log -1 --date=iso --format='%h %cd %s'; ZIG_SLOT=1 zig build ladder-score 2>&1; zig-out/bin/blaze-ladder --score ${ALL:+--all} --ledger="$out/ledger" "$jobs" 2>&1; } | tee "$out/score"
 ladder=zig-out/bin/blaze-ladder
-"$ladder" --plan "$out/ledger" > "$out/plan"
+# A cause in the plan may be fixed since: the plan names the commit that was scored.
+{ git log -1 --date=iso --format='Scored at %h, %cd. What landed since may have fixed a cause: git log --oneline --no-merges %h.. -- compiler/src/rust'; "$ladder" --plan "$out/ledger"; } > "$out/plan"
 rg '^[0-9]+\. ' "$out/plan" | head -3 | cut -c1-200
 worse=0
 if [ -f "$out/before/ledger" ]; then
