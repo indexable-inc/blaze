@@ -1970,6 +1970,10 @@ test "rust.body a call through an AsyncFn bound returns a future of what the bou
     t.row("fn f(){let x:u8=h(async|n|n.n());}", null);
     t.row("fn f(){let x:N=h(async|n|n.n());}", true);
     t.row("fn f(){let x:u8=g(|n|async{n.n()});}", error.InferredMethodReceiver);
+    // What a pointer returns has a size, to be called through a trait.
+    t.row("fn f(p:fn(N)->dyn Fu<Output=u8>){let x:u8=g(p);}", .unsatisfied_bound);
+    t.row("fn f(p:fn(N)->dyn Fu<Output=u8>){q(p);} fn q<F:FnOnce<(N,)>>(f:F){}", .unsatisfied_bound);
+    t.row("fn f(p:fn(N)->&'static dyn Fu<Output=u8>){q(p);} fn q<F:FnOnce<(N,)>>(f:F){}", null);
     try t.end();
 }
 
