@@ -905,3 +905,13 @@ test "rust.body an async function or block gives a future of its result" {
     table.row("fn f(){'a:loop{let x=async{break 'a;};}}", error.NameFault);
     try table.end();
 }
+
+test "rust.zz a derived Clone of a Copy type and Eq check the fields without const" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"copy\"] trait Copy:Clone{} #[rustc_diagnostic_item=\"Copy\"] trait X{}" ++
+        " #[lang=\"clone\"] #[rustc_diagnostic_item=\"Clone\"] const trait Clone:Sz{fn clone(&self)->Self;} trait Sz{} impl<T> Sz for T{}" ++
+        " #[lang=\"eq\"] const trait PartialEq{} #[rustc_diagnostic_item=\"Eq\"] const trait Eq{#[rustc_diagnostic_item=\"assert_receiver_is_total_eq\"] fn total(&self){}}" ++
+        " #[rustc_builtin_macro] macro Clone($i:item){} #[rustc_builtin_macro] macro Copy($i:item){} #[rustc_builtin_macro] macro Eq($i:item){}" ++
+        " impl Copy for u8{} impl Clone for u8{fn clone(&self)->u8{*self}} impl Eq for u8{} fn k<T:Clone>(){} fn e<T:Eq>(){} const fn kc<T:const Clone>(){}" };
+    table.row("fn f(){kc::<S>()} #[derive_const(Clone)] struct S(u8); impl Copy for S{}", null);
+    try table.end();
+}
