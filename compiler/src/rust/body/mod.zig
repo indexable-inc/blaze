@@ -21,6 +21,8 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn f(){let unknown;}", .type_annotations_needed },
+        .{ "fn f(){let empty=[];}", .type_annotations_needed },
         .{ "fn f()->fn(&u8)->u8{|x|*x}", null },
         .{ "fn f()->for<'a> fn(&'a u8)->&'a u8{|x|x}", null },
         .{ "fn f()->bool{||true}", .mismatched_types },
@@ -143,6 +145,7 @@ test "rust.body source to erased columns and rustc UI codes" {
         if (case[1]) |code| {
             try t.expectEqual(1, out.faults.len);
             try t.expectEqual(code, out.faults[0].code);
+            if (code == .type_annotations_needed) try t.expect(out.faults[0].origin.place.node != b.expr_origins[@backingInt(b.value)].place.node);
         } else {
             if (out.faults.len != 0) std.debug.print("{s}\n", .{@tagName(out.faults[0].code)});
             try t.expectEqual(0, out.faults.len);

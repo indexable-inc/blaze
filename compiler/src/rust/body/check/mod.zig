@@ -230,8 +230,18 @@ pub fn Context(comptime Q: type) type {
                 const p = c.q.row(child.b.owner).place;
                 try c.q.expectConst(child.b.owner, p.node, try child.finish(child.output));
             }
-            for ([_][]T{ c.expr_ty, c.pat_ty, c.local_ty, c.ty_nodes }) |col| for (col) |*v| {
-                v.* = try c.finish(v.*);
+            // Keep the origin columns cold until a variable escapes writeback.
+            inline for (.{ c.expr_ty, c.pat_ty, c.local_ty, c.ty_nodes }, 0..) |col, column| for (col, 0..) |*v, i| {
+                v.* = c.finish(v.*) catch |err| {
+                    if (c.failure) |*failure| failure.origin = switch (column) {
+                        0 => c.b.expr_origins[i],
+                        1 => c.b.pat_origins[i],
+                        2 => c.b.locals[i].origin,
+                        3 => c.b.ty_nodes[i],
+                        else => unreachable,
+                    };
+                    return err;
+                };
             };
             for (c.changes.items) |*ch| ch.adjustment.target = try c.finish(ch.adjustment.target);
             for (c.pat_derefs) |ds| for (@constCast(ds)) |*v| {
