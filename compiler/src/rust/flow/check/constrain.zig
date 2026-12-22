@@ -1053,7 +1053,8 @@ pub fn Constraints(comptime Q: type) type {
         fn prove(s: *S, pred: T, depth: usize) anyerror!void {
             try s.pay(pred);
             const f = s.ts.flags(pred);
-            if (!f.has_infer and !f.has_param and !f.has_region and try s.quiet(pred)) return;
+            // Nothing can fail below a goal without lifetimes, but the type checker can owe what is there.
+            if (s.paid == null and !f.has_infer and !f.has_param and !f.has_region and try s.quiet(pred)) return;
             if ((try s.goals.getOrPut(s.a, pred)).found_existing) return;
             try s.spend();
             const goal = try s.instantiate(pred, .every);
