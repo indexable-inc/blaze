@@ -443,6 +443,17 @@ fn panicsWithOther(c: anytype, t: *const typed.Typed, n: hir.Node) !bool {
     return shown != .ref or shown.ref.ty != ty.Term.prim(.str);
 }
 
+/// Whether a constant may call `callee`, if that is a closure of this body.
+fn constClosure(ts: ty.Types, t: *const typed.Typed, callee: ty.Ty) !bool {
+    const def = switch (ts.get(callee)) {
+        .ref => |r| return constClosure(ts, t, r.ty),
+        inline .closure, .coroutine_closure => |x| x.def,
+        else => return true,
+    };
+    for (t.closures) |closure| if (closure.def == def) return closure.signature.constness == .const_;
+    return error.GapConstClosure;
+}
+
 fn constCall(c: anytype, resolution: typed.Resolution) !bool {
     if (comptime !@hasField(@TypeOf(c.*), "table")) return false;
     if (resolution != .item) return false;
@@ -493,7 +504,7 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
             .not => if (!try constCall(c, t.resolution[i])) return fault,
             .maybe => return error.ConditionalConst,
             .const_ => if (try panicsWithOther(c, t, n)) return fault,
-        };
+        } else if (n == .call and !try constClosure(ts, t, adjusted(t, n.call.callee))) return fault;
         switch (n) {
             .closure => {},
             .path => if (comptime @hasDecl(@TypeOf(q.*), "attrs")) {

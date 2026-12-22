@@ -97,6 +97,7 @@ pub const Gap = error{
     GapClosureTextPattern,
     GapClosureType,
     GapConditionDepth,
+    GapConstClosure,
     GapConstant,
     GapConstantItem,
     GapConstantPattern,

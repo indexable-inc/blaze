@@ -1819,6 +1819,11 @@ test "rust.body what follows an expression that never ends need not be const" {
         .{ "const fn f(b:bool)->u8{loop{if b{break} continue; g();} 1}", null },
         .{ "const fn f(b:u8)->u8{match b{1=>return 1,_=>loop{}} g()}", null },
         .{ "const fn f(b:u8)->u8{match b{1=>return 1,_=>{}} g()}", true },
+        // A closure is not const unless it says so.
+        .{ "const fn f()->u8{(||5u8)()}", true },
+        .{ "const fn f()->u8{let g=||5u8;g()}", true },
+        .{ "const fn f(){let g=||5u8;}", null },
+        .{ "fn f()->u8{(||5u8)()}", null },
     };
     for (cases) |case| if (case[1]) |_| t.row(case[0], .not_const) else t.row(case[0], null);
     try t.end();
