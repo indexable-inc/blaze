@@ -37,7 +37,12 @@ pub fn linkage(q: *Worker, d: Def) enum { external, weak, other } {
 fn defined(q: *Worker, d: Def) !?Symbol {
     if (has(q, d, "panic_handler")) return .{ .name = try q.symbol("panic_impl"), .kind = .hook };
     if (has(q, d, "rustc_std_internal_symbol")) return .{ .name = q.name(d), .kind = .internal };
-    return if (has(q, d, "no_mangle")) .{ .name = q.name(d), .kind = .exported } else null;
+    return if (exported(q, d)) |name| .{ .name = name, .kind = .exported } else null;
+}
+
+/// The symbol that `#[export_name]` gives a definition, or `#[no_mangle]` leaves it.
+pub fn exported(q: *Worker, d: Def) ?ids.Symbol {
+    return q.db.crates[d.crate].metadata.items[d.index].export_name orelse if (has(q, d, "no_mangle")) q.name(d) else null;
 }
 
 /// `#[track_caller]`, on the function or on the trait method it implements.
@@ -157,6 +162,7 @@ pub const Dispatch = struct {
             .name = if (has(q, f.def, "link_name")) try q.symbol(try linkName(q, f.def)) else q.name(f.def),
             .kind = if (has(q, f.def, "rustc_std_internal_symbol")) .internal else .exported,
         };
+        errdefer queue.outside = true;
         const provider = self.providers.get(wanted) orelse self.providers.get(try fallback(queue, wanted)) orelse return switch (wanted.kind) {
             .hook => error.GapRuntimeHook,
             .internal => if (std.mem.eql(u8, q.text(wanted.name), "__rust_no_alloc_shim_is_unstable_v2")) {
@@ -192,6 +198,10 @@ pub const Dispatch = struct {
         const d = queue.ts.get(callee.constant.ty).fn_def.def;
         // Bounds and promotion items use a crate number past the session's.
         if (d.crate >= queue.q.db.crates.len) return null;
+        return self.ruled(queue, d);
+    }
+
+    fn ruled(self: *Dispatch, queue: anytype, d: Def) !?intrinsics.Rule {
         const slot = try self.rules.getOrPut(queue.a, d);
         if (slot.found_existing) return slot.value_ptr.*;
         errdefer _ = self.rules.remove(d);
@@ -210,8 +220,8 @@ pub const Dispatch = struct {
     }
 
     /// The C library function that implements this item.
-    pub fn symbol(self: *Dispatch, d: Def) ?[]const u8 {
-        const found = (self.rules.get(d) orelse return null) orelse return null;
+    pub fn symbol(self: *Dispatch, queue: anytype, d: Def) !?[]const u8 {
+        const found = try self.ruled(queue, d) orelse return null;
         return if (found == .symbol) found.symbol else null;
     }
 
@@ -321,7 +331,10 @@ pub const Dispatch = struct {
         if (ts.tag(source) == .dynamic) {
             return self.recast(queue, source, object);
         }
+        if (queue.asks) |asks| try asks.add(.{ .table = .{ .source = source, .interface = object } });
         if (self.vtables.tables.contains(.{ .interface = object, .source = source })) return;
+        const asks = queue.mute();
+        defer queue.asks = asks;
         const shape = try self.interface(queue, object);
         const keys = shape.slots;
         const entries = try queue.a.alloc(T, keys.len);
@@ -372,21 +385,11 @@ pub fn assertions(queue: anytype, b: g.Body, depth: u32) !?*Assertions {
                 .gen_panicked => queue.q.lang(.panic_const_gen_fn_none_panic),
             },
         } orelse return error.GapPanicRuntime;
-        const ts = queue.ts;
-        var key = try ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
-        try queue.demand(key, depth + (if (message == .bounds) @as(u32, 2) else 1));
-        const target = queue.ids.get(key).?;
-        if (message == .bounds) {
-            // The assertion ABI supplies length first. Rust expects index first.
-            const id = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), 0);
-            key = try ts.make(.{ .fn_def = .{ .def = id, .args = T.no_args } });
-            if (!queue.ids.contains(key)) {
-                const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
-                try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .location = target.location });
-                try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .bounds = target.id });
-                queue.out.chain = @max(queue.out.chain, depth + 1);
-            }
-        }
+        const key = if (message == .bounds) try boundsCheck(queue, depth) else key: {
+            const item = try queue.ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
+            try queue.demand(item, depth + 1);
+            break :key item;
+        };
         if (result == null) {
             result = try queue.scratch.create(Assertions);
             result.?.* = .empty;
@@ -394,6 +397,29 @@ pub fn assertions(queue: anytype, b: g.Body, depth: u32) !?*Assertions {
         try result.?.put(queue.scratch, @fromBackingInt(@intCast(idx)), key);
     }
     return result;
+}
+
+/// The item of the function that a failed bounds check calls.
+pub fn boundsKey(queue: anytype) !T {
+    return queue.ts.make(.{ .fn_def = .{ .def = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), 0), .args = T.no_args } });
+}
+
+/// The assertion ABI supplies length first. Rust expects index first.
+pub fn boundsCheck(queue: anytype, depth: u32) !T {
+    if (queue.asks) |asks| try asks.add(.bounds);
+    const asks = queue.mute();
+    defer queue.asks = asks;
+    const hook = queue.q.lang(.panic_bounds_check) orelse return error.GapPanicRuntime;
+    const item = try queue.ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
+    try queue.demand(item, depth + 2);
+    const key = try boundsKey(queue);
+    if (queue.ids.contains(key)) return key;
+    const target = queue.ids.get(item).?;
+    const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
+    try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .location = target.location });
+    try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .bounds = target.id });
+    queue.out.chain = @max(queue.out.chain, depth + 1);
+    return key;
 }
 
 pub fn bounds(a: std.mem.Allocator, target: ssa.FnId, location: bool) !ssa.Function {
@@ -495,21 +521,26 @@ fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, opts: code.c
     return .{ .params = try a.dupe(ssa.IrType, result.params), .result = result.result, .convention = result.convention };
 }
 
-/// The body that a trait's method has for `args`. Where a macro that did not run may have made the impl,
-/// that no impl exists is not known.
+/// The body that a trait's method has for `args`.
 pub fn implementing(queue: anytype, solver: anytype, method: ids.Def, args: T) !solving.select.Instance {
     return solving.select.resolveInstance(solver, method, args) catch |err| {
         if (err != error.NoImplementingItem) return err;
         const ts = queue.ts;
         const tr = queue.q.parent(method) orelse return err;
         const goal = try ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try @import("../types/query.zig").front(queue.q, ts, tr, args), .constness = .not, .polarity = .positive } });
-        const waits = try @import("../items/wf.zig").unexpanded(queue.q, ts, goal);
-        const name = if (waits) "GapUnexpandedMacro" else "NoImplementingItem";
-        queue.out.fault = try std.fmt.allocPrint(queue.a, "{s} {s}", .{ name, try intrinsics.typeName(queue, try ts.make(.{ .fn_def = .{ .def = method, .args = args } })) });
-        if (!waits) return err;
-        queue.out.step = .items;
-        return error.GapUnexpandedMacro;
+        return missing(queue, goal, try ts.make(.{ .fn_def = .{ .def = method, .args = args } }), error.NoImplementingItem);
     };
+}
+
+/// The error for `what`, which needs an impl of `goal` that nothing here has. Where a macro that did not
+/// run may have made that impl, the instance waits for it.
+pub fn missing(queue: anytype, goal: T, what: T, comptime err: anytype) anyerror {
+    const waits = @import("../items/wf.zig").unexpanded(queue.q, queue.ts, goal) catch |e| return e;
+    const name = if (waits) "GapUnexpandedMacro" else @errorName(err);
+    queue.out.fault = std.fmt.allocPrint(queue.a, "{s} {s}", .{ name, intrinsics.typeName(queue, what) catch |e| return e }) catch |e| return e;
+    if (!waits) return err;
+    queue.out.step = .items;
+    return error.GapUnexpandedMacro;
 }
 
 pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32, opts: code.calls.Options) !ssa.Function {

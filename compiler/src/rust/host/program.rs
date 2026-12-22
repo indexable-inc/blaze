@@ -25,6 +25,12 @@ fn main() {
     let answer = Command::new(&rustc).arg("--version").output().unwrap();
     assert!(answer.status.success());
     let text = String::from_utf8(answer.stdout).unwrap();
+    for (text, works) in [("good", true), ("bad", false)] {
+        let source = Path::new(&out).join("probe.rs");
+        fs::write(&source, text).unwrap();
+        assert_eq!(Command::new(&rustc).arg("--emit=metadata").arg(&source).status().unwrap().success(), works);
+        fs::remove_file(source).unwrap();
+    }
     println!("cargo:rustc-env=VERSION={}", text.split(' ').nth(1).unwrap());
     fs::write(Path::new(&out).join("generated.rs"), "pub struct Generated;").unwrap();
     println!("cargo:rustc-cfg=program");

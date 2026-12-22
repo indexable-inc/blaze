@@ -73,7 +73,7 @@ pub const Package = struct {
             }
         }
         if (replay) |r| {
-            try r.outputs(a, &plan, .corpus);
+            try r.outputs(a, &plan);
             try roots.append(a, r.store.home);
         }
         var front = if (lib) |l| try l.program(a) else try session.Session.init(a, &.{});

@@ -313,7 +313,7 @@ pub fn offsetPointer(c: *C, t: ty.Ty, lhs: g.Operand, rhs: g.Operand) !V {
     const size = try c.b.constU64((try values.layoutOf(c.ts, c.records, elem)).size);
     return c.b.add(try c.operand(lhs), try c.b.mul(size, try c.operand(rhs)));
 }
-pub fn evalOffset(frame: *eval.Frame, dst: eval.Slot, lhs: g.Operand, rhs: g.Operand) !void {
+pub fn evalOffset(frame: *eval.Frame, dst: eval.Slot, lhs: g.Operand, rhs: g.Operand, inside: bool) !void {
     const elem = try element(frame.ts, frame.table, dst.t);
     const src = try frame.pointerOperand(lhs);
     if (src.t != dst.t) return error.PointerTypeMismatch;
@@ -324,7 +324,8 @@ pub fn evalOffset(frame: *eval.Frame, dst: eval.Slot, lhs: g.Operand, rhs: g.Ope
     const word: u64 = @truncate(index.bits);
     const n: i128 = if (index.t == ty.Ty.prim(.isize)) @as(i64, @bitCast(word)) else word;
     const delta = std.math.cast(i64, n * (try frame.shape(elem)).size) orelse return error.PointerOffsetOverflow;
-    try frame.mem.writePointer(dst.address, dst.by(8), try frame.mem.offset(base, delta));
+    const to = if (inside and delta != 0) try frame.mem.offset(base, delta) else base.wrapping(delta);
+    try frame.mem.writePointer(dst.address, dst.by(8), to);
 }
 
 fn copyType(ts: ty.Types, table: ?*const places.records_api.Table, from: ty.Ty, to: ty.Ty, count: ty.Ty) !ty.Ty {

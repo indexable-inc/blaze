@@ -215,6 +215,32 @@ fn implRegions(q: anytype, d: Def) E!u32 {
     return uses.elided;
 }
 
+/// How many lifetimes a path leaves out: every one or none. Reads only the declared
+/// prefix to avoid a query cycle through the target's type defaults.
+pub fn omitted(q: anytype, d: Def, n: tree.Index) u32 {
+    const t = &q.source(d).tree;
+    const segments = t.list(t.as(.path, n).segments);
+    const r = q.path(d, n) orelse return 0;
+    if (r.res != .def or r.unresolved >= segments.len) return 0;
+    const target = r.res.def;
+    switch (q.kind(target)) {
+        .struct_, .union_, .enum_, .type_alias, .trait, .trait_alias, .assoc_type => {},
+        else => return 0,
+    }
+    const args = t.as(.segment, segments[segments.len - r.unresolved - 1]).args;
+    if (args != .none) {
+        if (t.tag(args) != .angle_args) return 0;
+        const supplied = t.list(t.as(.angle_args, args).args);
+        if (supplied.len != 0 and t.tag(supplied[0]) == .lifetime) return 0;
+    }
+    var count: u32 = 0;
+    for (q.children(target)) |child| {
+        if (q.kind(child) != .param_lifetime) break;
+        count +|= 1;
+    }
+    return count;
+}
+
 const Position = enum { input, output, predicate, header };
 fn Uses(comptime Q: type) type {
     return struct {
@@ -268,29 +294,6 @@ fn Uses(comptime Q: type) type {
 
         fn list(self: *Self, nodes: tree.List, pos: Position) void {
             for (self.t.list(nodes)) |n| self.walk(n, pos);
-        }
-
-        // Path elision supplies every lifetime or none. Read only the declared
-        // prefix to avoid a query cycle through the target's type defaults.
-        fn omitted(self: *Self, n: tree.Index, segments: []const tree.Index) void {
-            const r = self.worker.path(self.owner, n) orelse return;
-            if (r.res != .def or r.unresolved >= segments.len) return;
-            const target = r.res.def;
-            switch (self.worker.kind(target)) {
-                .struct_, .union_, .enum_, .type_alias, .trait, .trait_alias, .assoc_type => {},
-                else => return,
-            }
-            const seg = segments[segments.len - r.unresolved - 1];
-            const args = self.t.as(.segment, seg).args;
-            if (args != .none) {
-                if (self.t.tag(args) != .angle_args) return;
-                const supplied = self.t.list(self.t.as(.angle_args, args).args);
-                if (supplied.len != 0 and self.t.tag(supplied[0]) == .lifetime) return;
-            }
-            for (self.worker.children(target)) |child| {
-                if (self.worker.kind(child) != .param_lifetime) break;
-                self.elided +|= 1;
-            }
         }
 
         fn expansion(self: *Self, n: tree.Index, pos: Position) void {
@@ -353,7 +356,7 @@ fn Uses(comptime Q: type) type {
                     if (pos == .input and x.qself != .none) return;
                     self.walk(x.qself, pos);
                     const segments = self.t.list(x.segments);
-                    if (pos == .header) self.omitted(n, segments);
+                    if (pos == .header) self.elided +|= omitted(self.worker, self.owner, n);
                     if (pos == .input and segments.len != 0) self.walk(segments[segments.len - 1], pos) else self.list(x.segments, pos);
                 },
                 .segment => |x| self.walk(x.args, pos),
