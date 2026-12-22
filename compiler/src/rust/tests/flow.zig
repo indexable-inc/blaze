@@ -1780,6 +1780,15 @@ test "rust.flow a reference has an auto trait for the lifetimes that its target 
     });
 }
 
+test "rust.flow a closure whose result waits for a projection under the goal's binder" {
+    const more = " struct Ca<'a>(&'a u8); trait Dr{type T;} struct Bx<V>(V); impl<V> Dr for Bx<V>{type T=V;} trait Yo<'a>{type O;} impl<'a> Yo<'a> for Ca<'static>{type O=Ca<'a>;} struct Yk<Y,K>(Y,K);" ++
+        " fn at<Y:for<'a> Yo<'a>,K:Dr,F:for<'d> FnOnce(&'d <K as Dr>::T)-><Y as Yo<'d>>::O>(k:K,f:F)->Yk<Y,K>{loop{}} fn mk<'a>(x:&'a u8)->Ca<'a>{Ca(x)}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(k:Bx<u8>)->Yk<Ca<'static>,Bx<u8>>{let r=at(k,|x|mk(x));r}" ++ more, 0 },
+        .{ "fn f<'l>(k:Bx<u8>,o:&'l u8)->Yk<Ca<'static>,Bx<u8>>{let r=at(k,|x|mk(o));r}" ++ more, 1 },
+    });
+}
+
 test "rust.flow an impl's parameter that only a projection's value names" {
     const more = " struct P2<P,Q>(P,Q); struct Bx<'a>(&'a u8); trait Into<T>{} trait Bd{type E;fn g(&self){}} trait Dc{type I;} struct G<T>(T); struct W<M:Dc>(M); impl<T:Bd> Dc for G<T>{type I=P2<T,T::E>;}" ++
         " impl<T,M> Bd for W<M> where T:Bd,T::E:Into<Bx<'static>>,M:Dc<I=P2<T,T::E>>{type E=u8;}";
