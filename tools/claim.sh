@@ -3,7 +3,8 @@
 # Usage: tools/claim.sh                 every claim, oldest first
 #        tools/claim.sh CAUSE [note]    take it, before the first edit; exit 1 names the branch that has it
 #        tools/claim.sh --done CAUSE    give it back: fixed and merged, or dropped
-# CAUSE is spelled as in the score (GapOutlives, argument_count). A claim whose branch is gone is free.
+# CAUSE is spelled as in the score (GapOutlives, argument_count). Two errors often share one bug: once you know the
+# function to change, claim that too (paths.zig.path), before the edit. Same rule for finding a claim: look for both. A claim whose branch is gone is free.
 set -euo pipefail
 dir=$(cd "$(git rev-parse --git-common-dir)" && pwd)/claims
 mkdir -p "$dir"
