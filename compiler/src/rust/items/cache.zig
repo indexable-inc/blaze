@@ -160,3 +160,87 @@ test "rust.items wait graph reconstructs nested stacks and ignores completed own
     try t.expect(memo.waiting[1] == null);
     try t.expectEqual(1, y.faults.items.len);
 }
+
+// The API returns borrowed views. Persist only words and offsets. Term and
+// symbol ids refer to the session's shared interners. The impl index is derived.
+pub const Record = struct {
+    words: []const u32,
+    const width = std.meta.fieldNames(Topic).len;
+    pub fn answer(r: Record, index: usize, topic: Topic) ?[]const u32 {
+        const slot = index * width + @as(usize, @backingInt(topic));
+        const start = r.words[slot];
+        const end = r.words[slot + 1];
+        return if (start == end) null else r.words[start..end];
+    }
+
+    const Writer = struct {
+        a: A,
+        words: std.ArrayList(u32) = .empty,
+        fn put(w: *Writer, v: u32) A.Error!void {
+            try w.words.append(w.a, v);
+        }
+        fn encode(w: *Writer, x: anytype) A.Error!void {
+            const T = @TypeOf(x);
+            if (T == Def) return w.put(x.raw());
+            if (T == @import("../types/ty.zig").Arg) return w.put(@bitCast(x));
+            switch (@typeInfo(T)) {
+                .void => {},
+                .bool => try w.put(@intFromBool(x)),
+                .int => try w.put(x),
+                .@"enum" => try w.put(@backingInt(x)),
+                .optional => {
+                    try w.put(@intFromBool(x != null));
+                    if (x) |v| try w.encode(v);
+                },
+                .pointer => |info| {
+                    if (info.size != .slice) @compileError("item pointer needs an id");
+                    try w.put(@intCast(x.len));
+                    for (x) |elem| try w.encode(elem);
+                },
+                .@"struct" => inline for (comptime std.meta.fieldNames(T)) |field| {
+                    try w.encode(@field(x, field));
+                },
+                .@"union" => switch (x) {
+                    inline else => |payload, tag| {
+                        try w.encode(tag);
+                        try w.encode(payload);
+                    },
+                },
+                else => @compileError("unhandled item field " ++ @typeName(T)),
+            }
+        }
+    };
+
+    // Call after the crate's workers join. Never persist an incomplete answer.
+    pub fn freeze(q: anytype, a: A, crate: @import("../ids.zig").Crate) !Record {
+        const i = @backingInt(crate);
+        const base = q.db.offsets[i];
+        const end = if (i + 1 < q.db.offsets.len) q.db.offsets[i + 1] else q.db.definitions.len;
+        const size = (end - base) * width;
+        var w: Writer = .{ .a = a };
+        errdefer w.words.deinit(a);
+        try w.words.resize(a, size + 1);
+        for (q.db.definitions[base..end], 0..) |d, j| {
+            inline for (comptime std.meta.fieldNames(Topic), 0..) |name, k| {
+                const pos = j * width + k;
+                w.words.items[pos] = std.math.cast(u32, w.words.items.len) orelse return error.RecordTooLarge;
+                const state = q.db.memo.states[base * width + pos].load(.acquire);
+                if (state != vacant) {
+                    if (state != ready) return error.IncompleteRecord;
+                    const value = try @field(@TypeOf(q.*), name)(q, d);
+                    if (@TypeOf(value) == *const query.Generics) {
+                        try w.encode(if (value.parent == null) Def.none else q.parent(d).?);
+                        try w.encode(value.start);
+                        try w.encode(value.own);
+                        try w.encode(value.has_self);
+                        try w.encode(value.late_regions);
+                    } else if (@TypeOf(value) == *const query.Adt or @TypeOf(value) == *const query.Trait or @TypeOf(value) == *const query.Impl) {
+                        try w.encode(value.*);
+                    } else try w.encode(value);
+                }
+            }
+        }
+        w.words.items[size] = std.math.cast(u32, w.words.items.len) orelse return error.RecordTooLarge;
+        return .{ .words = try w.words.toOwnedSlice(a) };
+    }
+};

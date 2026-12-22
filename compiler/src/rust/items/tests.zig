@@ -107,3 +107,41 @@ test "rust.items errors are cached with paths and distinct pass codes" {
     try t.expectError(error.Reported, items.check.orphan(&q, defs[defs.len - 1]));
     for (q.faults.items[1..], [_][]const u8{ "E0072", "E0119", "E0390" }) |f, code| try t.expectEqualStrings(code, f.reason);
 }
+
+test "rust.items concurrent query views export as one relocatable record" {
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\#[lang="sized"] trait S {}
+        \\struct R<T>(T);
+        \\type Alias=R<u8>;
+        \\fn f(x:&Alias)->&Alias { x }
+    );
+    // Global interning must use a thread-safe allocator even across shards.
+    const global = try a.create(ty.Global);
+    try global.init(std.heap.smp_allocator);
+    defer global.deinit();
+    db.types.global = global;
+    const Lane = struct {
+        arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator),
+        result: ?*const @import("query.zig").Generics = null,
+        fn run(self: *@This(), shared: *DB, lane: u32) void {
+            var q = shared.worker(self.arena.allocator(), lane);
+            for (shared.definitions) |d| q.answer(d) catch return;
+            self.result = q.generics(shared.crates[0].named("R")) catch return;
+        }
+    };
+    var lanes: [2]Lane = .{ .{}, .{} };
+    defer for (&lanes) |*lane| lane.arena.deinit();
+    const thread = try std.Thread.spawn(.{}, Lane.run, .{ &lanes[1], &db, @as(u32, 1) });
+    lanes[0].run(&db, 0);
+    thread.join();
+    try t.expect(lanes[0].result != null and lanes[0].result == lanes[1].result);
+    var q = db.worker(a, 0);
+    const record = try items.cache.Record.freeze(&q, a, @fromBackingInt(0));
+    const moved: items.cache.Record = .{ .words = try a.dupe(u32, record.words) };
+    const d = db.crates[0].named("Alias");
+    try t.expectEqual(@backingInt(try q.typeOf(d)), moved.answer(d.index, .typeOf).?[0]);
+    try t.expect(moved.answer(d.index, .signature) == null);
+}
