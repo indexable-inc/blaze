@@ -251,7 +251,7 @@ const Walk = struct {
             sub.dir = child.dir;
 
             if (child.source) |src| {
-                const v = tt.lex(c.a, c.symbols, src, c.options.edition) catch |err| return c.fault(p, .syntax, @errorName(err));
+                const v = tt.lexInto(c.a, c.scratch.allocator(), c.symbols, src, c.options.edition) catch |err| return c.fault(p, .syntax, @errorName(err));
                 const file = try c.parse(v, src, .{ .file = child.file.? }, .file);
                 if (c.ast(file.buffer).tag(file.node) != .root) return c.fault(p, .syntax, "module root");
                 const root = c.ast(file.buffer).as(.root, file.node);

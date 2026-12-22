@@ -341,8 +341,11 @@ pub const Crate = struct {
     pub fn parse(c: *Crate, v: tt.View, src: Str, from: @FieldType(defs.Source, "from"), kind: entry.Entry) !Place {
         var tokens = v;
         tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+        const top = c.scratch.mark();
+        defer c.scratch.rewind(top);
+        const a = c.scratch.allocator();
         const parser = @import("../syntax/parse.zig");
-        var parsed = if (kind == .file or kind == .items or kind == .impl_items or kind == .trait_items or kind == .foreign_items) try parser.parseFull(c.a, &tokens.tokens) else try parser.parse(c.a, &tokens.tokens, kind, 0);
+        var parsed = if (kind == .file or kind == .items or kind == .impl_items or kind == .trait_items or kind == .foreign_items) try parser.parseFull(a, &tokens.tokens) else try parser.parse(a, &tokens.tokens, kind, 0);
         // Fragment parsing leaves nested functions as outlines. Complete their
         // bodies in the same tree so every place keeps its buffer and index.
         if (kind == .stmts or kind == .whole_expr or kind == .whole_ty or kind == .whole_pat) {
@@ -350,12 +353,12 @@ pub const Crate = struct {
                 const n: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
                 if (parsed.tree.tag(n) != .lazy_body) continue;
                 const range = parsed.tree.as(.lazy_body, n).body;
-                var state: parser.Parser = .{ .a = c.a, .tokens = &tokens.tokens, .tree = parsed.tree, .pos = @backingInt(range.start), .current = .l_brace, .full = true };
-                defer state.scratch.deinit(c.a);
+                var state: parser.Parser = .{ .a = a, .tokens = &tokens.tokens, .tree = parsed.tree, .pos = @backingInt(range.start), .current = .l_brace, .full = true };
+                defer state.scratch.deinit(a);
                 const body = @import("../syntax/stmts.zig").block(&state, .plain, .none) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Syntax => {
-                        try state.tree.errors.append(c.a, .{ .token = state.at(), .message = state.message });
+                        try state.tree.errors.append(a, .{ .token = state.at(), .message = state.message });
                         parsed.tree = state.tree;
                         continue;
                     },
@@ -367,7 +370,7 @@ pub const Crate = struct {
             }
         }
         const p: Place = .{ .buffer = tokens.buffer, .node = parsed.node };
-        try c.buffers.append(c.a, .{ .tokens = tokens.tokens, .tree = parsed.tree, .from = from });
+        try c.buffers.append(c.a, .{ .tokens = tokens.tokens, .tree = try parsed.tree.exact(c.a), .from = from });
         try c.data.append(c.a, .{ .tokens = tokens, .src = src });
         try c.owners.addBuffer(c.a, parsed.tree.rows.len);
         c.bytes += src.len;
@@ -449,7 +452,7 @@ pub fn build(a: A, o: Options) !Crate {
     }
     for (o.outputs) |*out| try c.provided.put(a, out.call, out);
     const src = try o.read(a, o.file);
-    const v = try tt.lex(a, o.symbols, src, o.edition);
+    const v = try tt.lexInto(a, c.scratch.allocator(), o.symbols, src, o.edition);
     const p = try c.parse(v, src, .{ .file = o.file }, .file);
     if (c.ast(p.buffer).tag(p.node) != .root) return error.InvalidCrateRoot;
     const node = c.ast(p.buffer).as(.root, p.node);
