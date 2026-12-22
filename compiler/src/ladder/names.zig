@@ -24,6 +24,7 @@ const ledger = @import("ledger.zig");
 const Keys = @import("keys.zig").Keys;
 const defs = @import("../rust/names/defs.zig");
 const Rung = @import("mod.zig").Rung;
+const here = @import("mod.zig").here;
 const Team = @import("../fast/team.zig").Team;
 pub const Package = struct {
     root: []const u8,
@@ -249,6 +250,7 @@ const Lane = struct {
     /// Keys of the library's crates, which every root shares.
     keys: []const ?[]const u64 = &.{},
     unlocked: bool = false,
+    target: S,
     /// Counts what the arenas hold, in a scoring worker.
     budget: ?*items.Budget = null,
     team: Team = .{},
@@ -266,7 +268,7 @@ const Lane = struct {
             _ = l.registry.reset(.free_all);
             cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
         }
-        const defaults: graph.Options = .{ .use_lock = !l.unlocked };
+        const defaults: graph.Options = .{ .use_lock = !l.unlocked, .target = l.target };
         r.show_sites = l.part == null and (l.stage == .items or l.stage == .names);
         try l.attempt(pkg, r, defaults);
         if (!r.compile_error and r.requests.len == 0) return;
@@ -379,7 +381,7 @@ const Lane = struct {
         @memset(targets, null);
         for (roots) |c| targets[@backingInt(c.options.id)] = r;
         var db = try p.front.queries(l.team.size());
-        try items.score(&p.front, &db, keep, l.scratch.child_allocator, targets, l.stage, l.team, l.keys);
+        try items.score(&p.front, &db, keep, l.scratch.child_allocator, targets, l.stage, l.target, l.team, l.keys);
     }
 };
 
@@ -508,8 +510,8 @@ const Batch = struct {
     }
 };
 
-pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, jobs: u32, unlocked: bool, failures: bool, w: *Io.Writer) !u8 {
-    return runStage(a, io, roots, top, names_root, jobs, unlocked, .names, failures, w);
+pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, jobs: u32, unlocked: bool, target: S, failures: bool, w: *Io.Writer) !u8 {
+    return runStage(a, io, roots, top, names_root, jobs, unlocked, target, .names, failures, w);
 }
 
 const parts = @import("parts.zig");
@@ -523,12 +525,12 @@ const project = @import("../project/package.zig");
 pub const Stage = enum { names, items, bodies, flow, code, twice, score };
 const S = []const u8;
 
-pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
-    return execute(io, roots, top, boundary, jobs, unlocked, stage, failures, w, null);
+pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, target: S, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
+    return execute(io, roots, top, boundary, jobs, unlocked, target, stage, failures, w, null);
 }
 
 /// Scores what a parent asked for in `dir`.
-pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage) !u8 {
+pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, target: S) !u8 {
     var part = try parts.Part.open(a, io, dir, stage);
     const watch = try std.Thread.spawn(.{}, parts.Part.watch, .{&part});
     defer {
@@ -537,7 +539,7 @@ pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage) !u8 {
     }
     var buffer: [512]u8 = undefined;
     var discard = Io.Writer.Discarding.init(&buffer);
-    _ = try execute(io, &.{corpus}, 0, null, jobs, true, stage, false, &discard.writer, &part);
+    _ = try execute(io, &.{corpus}, 0, null, jobs, true, target, stage, false, &discard.writer, &part);
     if (part.failed) |err| return err;
     return 0;
 }
@@ -596,7 +598,7 @@ fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result
     try part.record(group, &root);
 }
 
-fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer, part: ?*parts.Part) !u8 {
+fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, target: S, stage: Stage, failures: bool, w: *Io.Writer, part: ?*parts.Part) !u8 {
     if (roots.len == 0) return error.EmptyCorpus;
     var budget = items.Budget.init(std.heap.smp_allocator, 6_000_000_000);
     const backing = budget.allocator();
@@ -638,7 +640,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     if (vendored or !@import("builtin").is_test) {
         const dir = if (vendored) base.? else try session_mod.pinned(a);
         const library = try a.create(Library);
-        library.* = try .open(a, backing, io, dir, .{}, dir_scripts, lease.pool);
+        library.* = try .open(a, backing, io, dir, .{ .target = target }, dir_scripts, lease.pool);
         base_library = library;
         defer {
             if (library.db) |db| @import("../rust/mod.zig").body.stored.dismiss(db);
@@ -702,7 +704,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
                 const db = try a.create(Database);
                 db.* = try library.front.queries(whole.size());
                 library.db = db;
-                try items.score(&library.front, db, a, backing, targets[0..libraries.len], stage, whole, known);
+                try items.score(&library.front, db, a, backing, targets[0..libraries.len], stage, target, whole, known);
             } else {
                 const q = try library.index(a, backing, whole.size());
                 if (corpus != null) try w.print("sysroot index: {d} faults, {d} unplaced impls outside root counts\n", .{ q.faults.items.len, library.db.?.index.unplaced.items.len });
@@ -736,7 +738,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     for (lanes, 0..) |*lane, i| {
         const b = if (part != null) &budgets[i] else null;
         const from = if (b) |own| own.allocator() else backing;
-        lane.* = .{ .stage = stage, .part = part, .budget = b, .scratch = .init(from), .keep = .init(from), .outputs = .init(from), .registry = .init(from) };
+        lane.* = .{ .stage = stage, .target = target, .part = part, .budget = b, .scratch = .init(from), .keep = .init(from), .outputs = .init(from), .registry = .init(from) };
     }
     const dir = corpus orelse try files.corpus(a);
     var shared: ?Shared = if (base_library != null and packages.items.len != 1) try .init(a, io, &base_library.?.front, 6_000_000_000) else null;
@@ -798,7 +800,7 @@ test "rust.builtin compile errors of a root and of its dependencies request one 
     try tmp.dir.writeFile(t.io, .{ .sub_path = "index/first", .data = "{\"name\":\"first\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{\"extra\":[]},\"yanked\":false}\n" });
     var out = Io.Writer.Allocating.init(a);
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    try t.expectEqual(1, try run(a, t.io, &.{base}, 10, null, 1, true, true, &out.writer));
+    try t.expectEqual(1, try run(a, t.io, &.{base}, 10, null, 1, true, here, true, &out.writer));
     try t.expect(std.mem.indexOf(u8, out.written(), "docs.rs features: 3 roots retried, 1 still blocked by compile_error") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "first-1.0.0 (docs.rs): resolved") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "fourth-1.0.0 (docs.rs): resolved") != null);
@@ -830,14 +832,14 @@ test "rust.session directory and explicit workspace select the same dependency c
     for ([_]?S{ null, root }) |boundary| {
         var out = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("{s}", .{out.written()});
-        try t.expectEqual(0, try runStage(a, t.io, &.{root}, 5, boundary, 1, false, .items, true, &out.writer));
+        try t.expectEqual(0, try runStage(a, t.io, &.{root}, 5, boundary, 1, false, here, .items, true, &out.writer));
         try t.expect(std.mem.indexOf(u8, out.written(), "items: 2/2 crates complete, 4/4 known definitions answered") != null);
     }
     // A crate that waits says for whom and why, in the words of that crate's own row.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=Absent;" });
     var waits = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{waits.written()});
-    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .items, true, &waits.writer));
+    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, here, .items, true, &waits.writer));
     for ([_]S{ "unresolved_path: Absent", "blocked items refused name", "blocked names blocked by names: unresolved_path: Absent  leaf  ", "leaf" ++ std.fs.path.sep_str ++ "src" ++ std.fs.path.sep_str ++ "lib.rs:1: pub type T=Absent;" }) |text|
         try t.expect(std.mem.indexOf(u8, waits.written(), text) != null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=u8;" });
@@ -850,7 +852,7 @@ test "rust.session directory and explicit workspace select the same dependency c
     try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=extra::Absent;" });
     var starved = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{starved.written()});
-    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .names, true, &starved.writer));
+    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, here, .names, true, &starved.writer));
     try t.expect(std.mem.indexOf(u8, starved.written(), "blocked by names: gap: build outputs") != null);
     try t.expect(std.mem.indexOf(u8, starved.written(), "blocked by names: unresolved_path") == null);
     try tmp.dir.deleteFile(t.io, "extra/build.rs");
@@ -861,12 +863,12 @@ test "rust.session directory and explicit workspace select the same dependency c
         try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = texts[1] });
         var short = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("{s}", .{short.written()});
-        try t.expectEqual(1, try runStage(a, t.io, &.{try path.join(a, &.{ root, "leaf" })}, 5, null, 1, false, .names, true, &short.writer));
+        try t.expectEqual(1, try runStage(a, t.io, &.{try path.join(a, &.{ root, "leaf" })}, 5, null, 1, false, here, .names, true, &short.writer));
         try t.expect(std.mem.indexOf(u8, short.written(), "blocked by names: gap: make") != null);
         try t.expect(std.mem.indexOf(u8, short.written(), "unresolved_path") == null);
     }
     for ([_]S{ "extra", "leaf" }) |dir| try tmp.dir.writeFile(t.io, .{ .sub_path = try path.join(a, &.{ dir, "src/lib.rs" }), .data = "" });
     var bad = Io.Writer.Allocating.init(a);
-    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .names, false, &bad.writer));
+    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, here, .names, false, &bad.writer));
     try t.expect(std.mem.indexOf(u8, bad.written(), "lib.rs byte 10  ") != null);
 }
