@@ -53,3 +53,7 @@ pub const session = @import("session.zig");
 test {
     _ = session;
 }
+pub const host = @import("host/mod.zig");
+test {
+    _ = host;
+}
