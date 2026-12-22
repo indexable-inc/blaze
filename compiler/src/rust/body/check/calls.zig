@@ -646,8 +646,17 @@ const Chain = struct {
             .adt, .param, .dynamic, .alias => try @import("operator.zig").deref(c, s, last) orelse return false,
             else => return false,
         };
-        try chain.items.append(c.a, try known(c, next));
+        try chain.items.append(c.a, try pointed(c, next));
         return true;
+    }
+
+    /// `&?T` would match a trait's method for every `T`, so its pointee must be known too.
+    fn pointed(c: anytype, t: T) !T {
+        const v = try known(c, t);
+        var k = c.ts.get(v);
+        if (k != .ref) return v;
+        k.ref.ty = try known(c, k.ref.ty);
+        return c.ts.make(k);
     }
 
     /// `self: Pin<&Self>` is a method of the type that the receiver points to,
@@ -681,7 +690,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     var array: ?T = null;
     var chain: Chain = .{};
     defer chain.items.deinit(c.a);
-    try chain.items.append(c.a, try known(c, initial));
+    try chain.items.append(c.a, try Chain.pointed(c, initial));
     for (0..64) |depth| {
         const base = chain.items.items[depth];
         const kind = c.ts.get(base);

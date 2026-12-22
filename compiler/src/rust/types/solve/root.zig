@@ -707,6 +707,7 @@ pub fn Solver(comptime Q: type) type {
             var best: ?Instance = null;
             var indebted = false;
             var uncertain = false;
+            const reads = s.closure_reads;
             while (it.next()) |id| {
                 const imp = try s.q.impl(id);
                 const header = imp.trait orelse return error.InherentInTraitIndex;
@@ -746,7 +747,8 @@ pub fn Solver(comptime Q: type) type {
             }
             if (uncertain) return ambiguous;
             var inst = best orelse return null;
-            if (indebted or args.isLocal() or inst.args.isLocal() or s.env.isLocal()) {
+            // Every trial was undone, and with it what one taught about a closure's signature.
+            if (indebted or reads != s.closure_reads or args.isLocal() or inst.args.isLocal() or s.env.isLocal()) {
                 const a = try s.apply(inst.def, args, constness);
                 if (a.result.status != .yes) return a.result;
                 inst.args = a.args;
@@ -789,7 +791,10 @@ pub fn Solver(comptime Q: type) type {
             if (answer == .unsure) {
                 var header = try s.asCompared(try fold.subst(s.ts, pattern, vars));
                 // A header may compute a length: `impl<T> Tr for [T; 4 - 1]`.
-                if (s.ts.flags(header).has_unevaluated and (try s.normalize(&header)).status != .yes) return null;
+                if (s.ts.flags(header).has_alias) switch ((try s.normalize(&header)).status) {
+                    .yes, .ambiguous => {},
+                    .no, .overflow => return null,
+                };
                 if (!try eq(s.table, header, args)) return null;
             }
             return vars;

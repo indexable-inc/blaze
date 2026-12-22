@@ -32,7 +32,7 @@ fn visit(table: *const Table, declared: Term, right: Term, bound: []?Arg, depth:
     const gf = ts.flags(g);
     if (!pf.has_param) {
         if (p == g) return .yes;
-        if (!pf.has_err and !gf.has_err and !gf.has_infer and !(table.erased and pf.has_region and p != Term.re_erased)) return .no;
+        if (!pf.has_alias and !pf.has_err and !gf.has_err and !gf.has_infer and !(table.erased and pf.has_region and p != Term.re_erased)) return .no;
     }
     // Unification accepts an error without learning from it: a parameter
     // that met only errors stays open.
@@ -59,6 +59,8 @@ fn visit(table: *const Table, declared: Term, right: Term, bound: []?Arg, depth:
             return if (of.has_infer or of.has_err or gf.has_infer or gf.has_err) .unsure else .no;
         },
         .err => return .yes,
+        // `[T; 4 - 1]`: only evaluation says which types it covers.
+        .alias, .ct_unevaluated => return .unsure,
         else => {},
     }
     switch (gk) {
