@@ -1,6 +1,6 @@
 """On Apple silicon run python3 src/rust/code/c_oracle.py from compiler/.
 Pass one or more of apple_arm64 aapcs64 sysv win64 to restrict the run.
-The x86 tests run under Rosetta. All generated code runs in the test process.
+Pass x86_tests to run the rust.code native suite under Rosetta. All generated code runs in the test process.
 """
 from pathlib import Path
 from random import Random
@@ -151,10 +151,21 @@ def oracle(work, abi):
     print(f"{abi} {len(names)} signatures x 2048 passed", flush=True)
 
 
+def x86_tests(work):
+    (work / "x86.zig").write_text('test { _ = @import("rust/code/native_test.zig"); }')
+    run(["zig", "test", "-target", "x86_64-macos", "--test-no-exec",
+         "-femit-bin=x86-test", "x86.zig", "-lc", "--test-filter", "rust.code"],
+        cwd=work, check=True)
+    run([str(work / "x86-test")], cwd=work, check=True)
+
+
 if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         root = Path(directory)
         for path in Path(__file__).resolve().parents[2].iterdir():
             (root / path.name).symlink_to(path)
         for convention in sys.argv[1:] or ["apple_arm64", "aapcs64", "sysv", "win64"]:
-            oracle(root, convention)
+            if convention == "x86_tests":
+                x86_tests(root)
+            else:
+                oracle(root, convention)
