@@ -393,6 +393,12 @@ const Subject = struct {
     }
 };
 
+/// Whether a type in a constant is a struct. Of an enum, `facts` may know only the variants that constants have.
+fn undivided(s: anytype, t: ty.Ty) bool {
+    const first = s.facts.variants.get(.{ .t = t, .index = 0 }) orelse return false;
+    return first.tag == null;
+}
+
 /// What `same` tests, for a guard.
 fn watchConstant(s: anytype, p: g.Place, v: ty.Term, out: *Fakes, depth: usize) anyerror!void {
     if (depth >= 128) return error.GapPatternDepth;
@@ -409,8 +415,7 @@ fn watchConstant(s: anytype, p: g.Place, v: ty.Term, out: *Fakes, depth: usize) 
         .tuple => |x| for (s.ts.items(x.elems), parts, 0..) |elem, item, i|
             try watchConstant(s, try s.project(p, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), item.term(), out, depth + 1),
         .adt => {
-            const first = s.facts.variants.get(.{ .t = t, .index = 0 }) orelse return error.GapConstantPatternPart;
-            const whole = first.tag == null;
+            const whole = undivided(s, t);
             const index: u32 = if (whole) 0 else s.ts.get(parts[0].term()).ct_int.w0;
             const info = s.facts.variants.get(.{ .t = t, .index = index }) orelse return error.GapConstantPatternPart;
             const down = if (whole) p else try s.project(p, .{ .downcast = index });
@@ -489,7 +494,7 @@ fn same(s: anytype, o: hir.Origin, p: g.Place, v: ty.Term, no: g.Block, depth: u
         .tuple => |x| for (s.ts.items(x.elems), parts, 0..) |elem, item, i|
             try same(s, o, try s.project(p, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), item.term(), no, depth + 1),
         .adt => {
-            const whole = s.facts.variants.contains(.{ .t = t, .index = 0 }) and s.facts.variants.get(.{ .t = t, .index = 0 }).?.tag == null;
+            const whole = undivided(s, t);
             const index: u32 = if (whole) 0 else s.ts.get(parts[0].term()).ct_int.w0;
             const info = s.facts.variants.get(.{ .t = t, .index = index }) orelse return error.GapConstantPatternPart;
             const down = try within(s, o, p, info, index, no);
