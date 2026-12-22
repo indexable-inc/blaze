@@ -497,12 +497,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             c.table.owed.shrinkRetainingCapacity(mark);
             // Nobody waits for a variable that this proof made: with its writes, a goal that read a closure
             // would wake itself without end.
-            var kept = moved;
-            for (c.table.journal.items[moved..]) |id| if (id < born) {
-                c.table.journal.items[kept] = id;
-                kept += 1;
-            };
-            c.table.journal.shrinkRetainingCapacity(kept);
+            try c.table.forget(moved, born);
             try c.waits.stall(c, i, special != null or s.closure_reads != reads);
         },
     }
