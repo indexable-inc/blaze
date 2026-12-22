@@ -32,11 +32,13 @@ pub const Record = struct {
         const low = if (rec.singles()) try c.b.bitAnd(pair_value.lo, try c.b.constU64(0xffffffff)) else pair_value.lo;
         return c.b.bitOr(low, try c.b.shl(pair_value.hi, shift));
     }
-    pub fn split(rec: Record, c: *C, id: u32, v: V) !void {
+    pub fn split(rec: Record, c: *C, dest: Slot, v: V) !void {
+        var parts: [2]V = @splat(ssa.NONE);
         for (rec.fields, rec.info.offsets, 0..) |field, off, i| {
             const int = if (field == ty.Ty.prim(.f32)) lower.Integer{ .bits = 32 } else try lower.Integer.of(c.ts, field);
-            try c.write(id + @as(u32, @intCast(i)), try int.narrow(c.b, try c.b.lsr(v, try c.b.constU64(off * 8))));
+            parts[i] = try int.narrow(c.b, try c.b.lsr(v, try c.b.constU64(off * 8)));
         }
+        try store(c, dest, rec, .{ .lo = parts[0], .hi = parts[1] });
     }
     pub fn query(cache: anytype, t: ty.Ty) !Record {
         if (cache.types.tag(t) != .adt) return error.ExpectedRecord;
@@ -447,6 +449,7 @@ test "rust.code scalar record arguments and returns preserve the field" {
     inline for (.{
         "struct Number { value:i32 } fn pass(n:Number)->Number { n } fn f()->i32{ pass(Number { value: 37 }).value }",
         "struct Number { value:i32 } fn put(n:&mut Number,v:Number){*n=v;} fn f()->i32{let mut x=Number{value:0}; put(&mut x,Number{value:37});x.value}",
+        "struct Number { value:i32 } fn make()->Number{Number{value:37}} fn put(n:&mut Number){*n=make();} fn f()->i32{let mut x=Number{value:0}; put(&mut x);x.value}",
         "struct Empty {} fn pass(e:Empty)->Empty { e } fn take(e:Empty,n:i32)->i32{n} fn f()->i32{ take(pass(Empty {}),37) }",
     }) |source| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
