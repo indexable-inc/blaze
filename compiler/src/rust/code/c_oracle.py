@@ -41,7 +41,7 @@ def oracle(work, abi):
     widths = [f"{s}{w}" for s in "iu" for w in (8, 16, 32, 64)]
     header.extend(f"typedef {'signed' if t[0]=='i' else 'unsigned'} {base} {t};"
                   for t, base in zip(widths, ["char", "short", "int", "long long"] * 2))
-    pairs = [("u64","u64"),("f64","f64"),("u64","f64"),("f64","u64")]
+    pairs = [("u64","u64"),("f64","f64"),("u64","f64"),("f64","u64"),("u8","u8"),("u16","u16"),("u32","u32"),("u8","u32"),("u32","u16")]
     for k,(left,right) in enumerate(pairs):
         header.append(f"typedef struct {{ {left} a; {right} b; }} Pair{k};")
     for width in (3, 4, 7):
@@ -104,8 +104,11 @@ def oracle(work, abi):
             declarations.append(signature + ";")
             c.append(signature + " { U v=1;")
             c.extend(f"v=v*31+x{j};" for j in range(n))
-            c.append("U a=__builtin_bit_cast(U,p.a)+v, b=__builtin_bit_cast(U,p.b)*3+y;")
-            c.append(f"return (Pair{k}){{__builtin_bit_cast({left},a),__builtin_bit_cast({right},b)}}; }}")
+            if left in ("u8", "u16", "u32"):
+                c.append(f"return (Pair{k}){{p.a+v,p.b*3ULL+y}}; }}")
+            else:
+                c.append("U a=__builtin_bit_cast(U,p.a)+v, b=__builtin_bit_cast(U,p.b)*3+y;")
+                c.append(f"return (Pair{k}){{__builtin_bit_cast({left},a),__builtin_bit_cast({right},b)}}; }}")
             zig.append(f'try @import("rust/code/records.zig").check(.{abi},.{{.global=global}},callee({i}),{n},.{{.{left},.{right}}});')
     for width in (3, 4, 7):
         for n in range(12):

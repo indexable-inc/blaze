@@ -271,8 +271,8 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
         homes[id + 1] = .{ .base = base, .size = 8, .offset = 8 };
     } else if (c.ts.tag(t) == .adt) {
         const rec = try records_api.pair(c.ts, c.records, t, false);
-        const base = try c.b.stackAlloc(16, 8);
-        for (rec.fields, 0..) |_, i| homes[id + i] = .{ .base = base, .size = 8, .offset = @intCast(i * 8) };
+        const base = try c.b.stackAlloc(@intCast(rec.info.size), rec.info.alignment);
+        for (rec.fields, rec.info.offsets, 0..) |field, off, i| homes[id + i] = .{ .base = base, .size = if (rec.compact()) try width(c.ts, field) else 8, .offset = @intCast(off) };
     } else if (c.ts.tag(t) == .tuple) {
         const fields = c.ts.items(c.ts.get(t).tuple.elems);
         if (fields.len != 2) return error.GapTupleHome;
